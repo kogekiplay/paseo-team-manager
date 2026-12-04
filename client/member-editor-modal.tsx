@@ -13,7 +13,7 @@ import {
   TextInput,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   pickCatalogDefaultModel,
   resolveRoleFromCatalog,
@@ -239,6 +239,7 @@ export function MemberEditorModal({
   const [controlsLoading, setControlsLoading] = useState<Bool>(false);
   const [controlsError, setControlsError] = useState<NullableStr>(null);
   const [submitting, setSubmitting] = useState<Bool>(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState<Bool>(false);
   const controlsRequestRef = useRef(0);
   const lastControlsScopeRef = useRef("");
   const wasOpenRef = useRef(false);
@@ -265,6 +266,7 @@ export function MemberEditorModal({
     setPoolError(null);
     resetControlsState();
     setSubmitting(false);
+    setModelPickerOpen(false);
   }, [open, initialMember, resetControlsState]);
 
   const isAutoProvider = draft.provider === AUTO_PROVIDER;
@@ -455,6 +457,11 @@ export function MemberEditorModal({
     }
     return list;
   }, [selectableModels, activeSlot.model, t]);
+
+  const selectedModelLabel = useMemo(() => {
+    const match = modelOptions.find((item) => item.value === draft.model);
+    return match?.label ?? t("memberModal.modelPlaceholder");
+  }, [modelOptions, draft.model, t]);
 
   const thinkingOptions = useMemo(() => {
     const base = [
@@ -819,6 +826,57 @@ export function MemberEditorModal({
         rowTextInput: {
           minWidth: layout.compact ? undefined : 220,
         },
+        selectField: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        },
+        selectFieldPressed: {
+          opacity: 0.7,
+        },
+        selectValueText: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          flexShrink: 1,
+        },
+        selectChevron: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+        },
+        pickerBackBtn: {
+          alignSelf: "flex-start",
+          paddingHorizontal: 2,
+          paddingVertical: 4,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        pickerBackText: {
+          color: theme.colors.accent,
+          fontSize: 13.5,
+          fontWeight: "500",
+        },
+        optionRow: {
+          paddingHorizontal: layout.compact ? 14 : 16,
+          paddingVertical: 12,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+        },
+        optionRowPressed: {
+          backgroundColor: theme.colors.surface2,
+        },
+        optionLabel: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          flexShrink: 1,
+        },
+        optionLabelSelected: {
+          color: theme.colors.accent,
+          fontWeight: "600",
+        },
         multilineInput: {
           width: "100%",
           minHeight: layout.compact ? 76 : 84,
@@ -999,14 +1057,79 @@ export function MemberEditorModal({
 
   return (
     <Modal
-      title={initialMember ? t("memberModal.editTitle") : t("memberModal.addTitle")}
+      title={
+        modelPickerOpen
+          ? t("memberModal.modelPickerTitle")
+          : initialMember
+            ? t("memberModal.editTitle")
+            : t("memberModal.addTitle")
+      }
       icon={<Icon icon={TEAM_MANAGER_ICON} size={18} color={theme.colors.foreground} />}
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
+        if (nextOpen) return;
+        // Compact layouts and native bottom sheets may have already dismissed themselves,
+        // so the parent must really close to keep the host visibility tracker in sync.
+        if (modelPickerOpen && Platform.OS === "web" && !layout.compact) {
+          setModelPickerOpen(false);
+          return;
+        }
+        onClose();
       }}
     >
       <Modal.Content>
+        {modelPickerOpen ? (
+          <View style={styles.body}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("memberModal.modelPickerBack")}
+              onPress={() => setModelPickerOpen(false)}
+              style={({ pressed }) => [
+                styles.pickerBackBtn,
+                pressed ? styles.selectFieldPressed : null,
+              ]}
+            >
+              <Text style={styles.pickerBackText}>
+                {t("memberModal.modelPickerBack")}
+              </Text>
+            </Pressable>
+
+            <SettingsCard>
+              {modelOptions.map((option) => {
+                const selected = option.value === draft.model;
+                return (
+                  <Pressable
+                    key={option.value}
+                    accessibilityRole="button"
+                    accessibilityLabel={option.label}
+                    accessibilityState={{ selected }}
+                    onPress={() => {
+                      handleModelChange(option.value);
+                      setModelPickerOpen(false);
+                    }}
+                    style={({ pressed }) => [
+                      styles.optionRow,
+                      pressed ? styles.optionRowPressed : null,
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={2}
+                      style={[
+                        styles.optionLabel,
+                        selected ? styles.optionLabelSelected : null,
+                      ]}
+                    >
+                      {option.label}
+                    </Text>
+                    {selected ? (
+                      <Icon name="Check" size={16} color={theme.colors.accent} />
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </SettingsCard>
+          </View>
+        ) : (
         <View style={styles.body}>
           <SettingsCard>
             <SettingsRow label={t("memberModal.nameLabel")} error={nameError}>
@@ -1230,6 +1353,26 @@ export function MemberEditorModal({
                   </Text>
                 </View>
               </View>
+            ) : modelOptions.length > 0 ? (
+              <SettingsRow label={t("memberModal.modelLabel")} error={modelError}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`${t("memberModal.modelLabel")}: ${selectedModelLabel}`}
+                  accessibilityHint={t("memberModal.modelPickerTitle")}
+                  onPress={() => setModelPickerOpen(true)}
+                  style={({ pressed }) => [
+                    styles.textInput,
+                    styles.rowTextInput,
+                    styles.selectField,
+                    pressed ? styles.selectFieldPressed : null,
+                  ]}
+                >
+                  <Text numberOfLines={1} style={styles.selectValueText}>
+                    {selectedModelLabel}
+                  </Text>
+                  <Text style={styles.selectChevron}>{"▾"}</Text>
+                </Pressable>
+              </SettingsRow>
             ) : selectableModels.length > 0 ? (
               <SettingsSelect<Str>
                 label={t("memberModal.modelLabel")}
@@ -1463,6 +1606,7 @@ export function MemberEditorModal({
             </Pressable>
           </View>
         </View>
+        )}
       </Modal.Content>
     </Modal>
   );
