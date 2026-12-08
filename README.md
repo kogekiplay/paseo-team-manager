@@ -9,7 +9,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
 - **Native Paseo collaboration**: The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with `notifyOnFinish` to preserve completion wakeups and the native Subagents track.
 - **Role isolation and configuration fallback**: Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Child sessions receive only their role instructions and do not receive Commander instructions.
-- **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
+- **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
@@ -38,7 +38,9 @@ An explicitly configured role can save up to six models. It stores its primary i
 
 The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists Carbon first with `high` thinking and Astra second with `xhigh` thinking and `service_tier: "default"` when supported. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning. Astra is the single named high-cost exception in automatic selection.
 
-Team Manager v0.5.1 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
+Team Manager v0.5.2 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
+
+In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 
 Each role supports a `maxConcurrency` limit from 1 to 6. The earlier v5 → v6 migration fills missing limits with `1` and preserves explicit values. Role IDs must be unique within a preset, ignoring case. For legacy duplicates, migration keeps the first occurrence and gives the others stable, unused suffixes. Changing capacity updates the team sync fingerprint and preserves session model overrides.
 
