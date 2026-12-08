@@ -903,6 +903,179 @@ export function hasDuplicatePoolModel(
   return false;
 }
 
+export interface ModelPickerItem {
+  readonly value: Str;
+  readonly label: Str;
+  readonly secondaryId: Str | null;
+  readonly isUnavailable: Bool;
+  readonly isSelected: Bool;
+  readonly occupiedBySlotIndex: number | null;
+}
+
+export interface BuildModelPickerItemsInput {
+  readonly selectableModels: readonly Pick<ProviderCatalogModel, "id" | "label">[];
+  readonly activeSlotModel: Str;
+  readonly activeSlotProvider: Str;
+  readonly allSlots: readonly Pick<MemberModelSpec, "provider" | "model">[];
+  readonly activeSlotIndex: number;
+  readonly formatUnavailableLabel: (modelId: Str) => Str;
+}
+
+export function shouldUseModelPicker(
+  isAutoProvider: Bool,
+  selectableModelCount: number,
+): Bool {
+  return !isAutoProvider && selectableModelCount > 0;
+}
+
+export function buildModelPickerItems({
+  selectableModels,
+  activeSlotModel,
+  activeSlotProvider,
+  allSlots,
+  activeSlotIndex,
+  formatUnavailableLabel,
+}: BuildModelPickerItemsInput): ModelPickerItem[] {
+  const normalizedProvider = activeSlotProvider.trim().toLowerCase();
+  const occupiedByModel = new Map<Str, number>();
+
+  if (normalizedProvider) {
+    for (let i = 0; i < allSlots.length; i += 1) {
+      if (i === activeSlotIndex) continue;
+      const slotProvider = allSlots[i].provider.trim().toLowerCase();
+      const slotModel = allSlots[i].model.trim();
+      if (!slotProvider || !slotModel) continue;
+      if (slotProvider === normalizedProvider && !occupiedByModel.has(slotModel)) {
+        occupiedByModel.set(slotModel, i);
+      }
+    }
+  }
+
+  const resolveOccupiedSlotIndex = (modelId: Str): number | null => {
+    const normalizedModel = modelId.trim();
+    if (!normalizedProvider || !normalizedModel) return null;
+    return occupiedByModel.get(normalizedModel) ?? null;
+  };
+
+  const items: ModelPickerItem[] = [];
+  const seenIds = new Set<Str>();
+
+  for (const model of selectableModels) {
+    if (seenIds.has(model.id)) continue;
+    seenIds.add(model.id);
+    const label = model.label || model.id;
+    const secondaryId =
+      model.label && model.label !== model.id ? model.id : null;
+    items.push({
+      value: model.id,
+      label,
+      secondaryId,
+      isUnavailable: false,
+      isSelected: model.id === activeSlotModel,
+      occupiedBySlotIndex: resolveOccupiedSlotIndex(model.id),
+    });
+  }
+
+  if (activeSlotModel.trim() && !seenIds.has(activeSlotModel)) {
+    items.unshift({
+      value: activeSlotModel,
+      label: formatUnavailableLabel(activeSlotModel),
+      secondaryId: activeSlotModel,
+      isUnavailable: true,
+      isSelected: true,
+      occupiedBySlotIndex: resolveOccupiedSlotIndex(activeSlotModel),
+    });
+  }
+
+  return items;
+}
+
+export function filterModelPickerItems(
+  items: readonly ModelPickerItem[],
+  query: Str,
+): ModelPickerItem[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) return [...items];
+  return items.filter(
+    (item) =>
+      item.label.toLowerCase().includes(normalizedQuery) ||
+      item.value.toLowerCase().includes(normalizedQuery),
+  );
+}
+
+export function shouldApplyModelPickerSelection(
+  currentModel: Str,
+  nextModel: Str,
+  occupiedBySlotIndex: number | null,
+): Bool {
+  if (occupiedBySlotIndex !== null) return false;
+  if (nextModel === currentModel) return false;
+  return true;
+}
+
+export function applyModelSelectionToSlot(
+  slot: MemberModelSpec,
+  nextModelId: Str,
+  selectableModels: readonly ProviderCatalogModel[],
+): MemberModelSpec {
+  const nextModel = selectableModels.find((item) => item.id === nextModelId);
+  const validThinking =
+    Boolean(slot.thinkingOptionId) &&
+    Boolean(
+      nextModel?.thinkingOptions.some(
+        (opt) => opt.id === slot.thinkingOptionId,
+      ),
+    );
+  return {
+    ...slot,
+    model: nextModelId,
+    thinkingOptionId: validThinking
+      ? slot.thinkingOptionId
+      : (nextModel?.defaultThinkingOptionId ?? ""),
+    features: { ...slot.features },
+  };
+}
+
+export function updateMemberSlotModel(
+  member: TeamMember,
+  slotIndex: number,
+  nextModelId: Str,
+  selectableModels: readonly ProviderCatalogModel[],
+): TeamMember {
+  if (member.provider === AUTO_PROVIDER) {
+    return member;
+  }
+  const slots: MemberModelSpec[] = [
+    {
+      provider: member.provider,
+      model: member.model,
+      thinkingOptionId: member.thinkingOptionId,
+      modeId: member.modeId,
+      features: { ...member.features },
+    },
+    ...(member.additionalModels ?? []).map(cloneModelSpec),
+  ];
+  if (slotIndex < 0 || slotIndex >= slots.length) {
+    return member;
+  }
+  const nextSlots = slots.map((slot, index) =>
+    index === slotIndex
+      ? applyModelSelectionToSlot(slot, nextModelId, selectableModels)
+      : slot,
+  );
+  const [primary, ...additionalModels] = nextSlots;
+  return TeamMemberSchema.parse({
+    ...member,
+    maxConcurrency: getMemberMaxConcurrency(member),
+    provider: primary.provider,
+    model: primary.model,
+    thinkingOptionId: primary.thinkingOptionId,
+    modeId: primary.modeId,
+    features: { ...primary.features },
+    additionalModels,
+  });
+}
+
 function pickCandidateModelFromEntry(
   entry: ProviderCatalogEntry,
   usedPairs: ReadonlySet<Str>,

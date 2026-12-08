@@ -4,6 +4,7 @@ import {
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import {
+  FlatList,
   Icon,
   Modal,
   SettingsCard,
@@ -38,6 +39,9 @@ import {
 import { messages } from "./messages.ts";
 import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import {
+  applyModelSelectionToSlot,
+  buildModelPickerItems,
+  filterModelPickerItems,
   findNextCandidateSpec,
   generateUniqueId,
   hasDuplicatePoolModel,
@@ -48,7 +52,10 @@ import {
   MAX_MODEL_POOL_SIZE,
   promotePoolSlotToPrimary,
   removePoolSlot,
+  shouldApplyModelPickerSelection,
+  shouldUseModelPicker,
   slugifyIdentifier,
+  type ModelPickerItem,
 } from "./team-state.ts";
 
 type Str = string;
@@ -73,6 +80,11 @@ interface MemberDraft {
   readonly additionalModels: MemberModelSpec[];
   readonly responsibilities: Str;
   readonly rolePrompt: Str;
+}
+
+interface ModelPickerTarget {
+  readonly slotIndex: number;
+  readonly provider: Str;
 }
 
 export interface MemberEditorModalProps {
@@ -244,9 +256,17 @@ export function MemberEditorModal({
   const [controlsLoading, setControlsLoading] = useState<Bool>(false);
   const [controlsError, setControlsError] = useState<NullableStr>(null);
   const [submitting, setSubmitting] = useState<Bool>(false);
+  const [modelPickerTarget, setModelPickerTarget] =
+    useState<ModelPickerTarget | null>(null);
+  const [modelSearchQuery, setModelSearchQuery] = useState<Str>("");
   const controlsRequestRef = useRef(0);
   const lastControlsScopeRef = useRef("");
   const wasOpenRef = useRef(false);
+
+  const closeModelPicker = useCallback(() => {
+    setModelPickerTarget(null);
+    setModelSearchQuery("");
+  }, []);
 
   const resetControlsState = useCallback(() => {
     controlsRequestRef.current += 1;
@@ -270,7 +290,8 @@ export function MemberEditorModal({
     setPoolError(null);
     resetControlsState();
     setSubmitting(false);
-  }, [open, initialMember, resetControlsState]);
+    closeModelPicker();
+  }, [open, initialMember, resetControlsState, closeModelPicker]);
 
   const isAutoProvider = draft.provider === AUTO_PROVIDER;
 
@@ -366,6 +387,37 @@ export function MemberEditorModal({
     [selectedProviderEntry],
   );
 
+  const useModelPicker = shouldUseModelPicker(
+    isAutoProvider,
+    selectableModels.length,
+  );
+
+  const isModelPickerOpen =
+    open &&
+    useModelPicker &&
+    modelPickerTarget !== null &&
+    modelPickerTarget.slotIndex === safeActiveIndex &&
+    modelPickerTarget.provider === activeSlot.provider;
+
+  useEffect(() => {
+    if (modelPickerTarget === null) return;
+    if (
+      !open ||
+      !useModelPicker ||
+      modelPickerTarget.slotIndex !== safeActiveIndex ||
+      modelPickerTarget.provider !== activeSlot.provider
+    ) {
+      closeModelPicker();
+    }
+  }, [
+    open,
+    useModelPicker,
+    modelPickerTarget,
+    safeActiveIndex,
+    activeSlot.provider,
+    closeModelPicker,
+  ]);
+
   const selectedModelEntry = useMemo(
     () => selectableModels.find((item) => item.id === effectiveModelId),
     [selectableModels, effectiveModelId],
@@ -449,19 +501,39 @@ export function MemberEditorModal({
     return list;
   }, [providers, safeActiveIndex, activeSlot.provider, t]);
 
-  const modelOptions = useMemo(() => {
-    const list = selectableModels.map((item) => ({
-      value: item.id,
-      label: item.label || item.id,
-    }));
-    if (activeSlot.model && !list.some((item) => item.value === activeSlot.model)) {
-      list.unshift({
-        value: activeSlot.model,
-        label: t("memberModal.modelUnavailable", { label: activeSlot.model }),
-      });
-    }
-    return list;
-  }, [selectableModels, activeSlot.model, t]);
+  const modelPickerItems = useMemo(
+    () =>
+      buildModelPickerItems({
+        selectableModels,
+        activeSlotModel: activeSlot.model,
+        activeSlotProvider: activeSlot.provider,
+        allSlots,
+        activeSlotIndex: safeActiveIndex,
+        formatUnavailableLabel: (modelId) =>
+          t("memberModal.modelUnavailable", { label: modelId }),
+      }),
+    [
+      selectableModels,
+      activeSlot.model,
+      activeSlot.provider,
+      allSlots,
+      safeActiveIndex,
+      t,
+    ],
+  );
+
+  const filteredModelPickerItems = useMemo(
+    () => filterModelPickerItems(modelPickerItems, modelSearchQuery),
+    [modelPickerItems, modelSearchQuery],
+  );
+
+  const selectedModelLabel = useMemo(() => {
+    const match = modelPickerItems.find((item) => item.isSelected);
+    return (
+      match?.label ??
+      (activeSlot.model.trim() || t("memberModal.modelPlaceholder"))
+    );
+  }, [modelPickerItems, activeSlot.model, t]);
 
   const thinkingOptions = useMemo(() => {
     const base = [
@@ -523,6 +595,7 @@ export function MemberEditorModal({
 
   const handleProviderChange = useCallback(
     (nextProvider: Str) => {
+      closeModelPicker();
       resetControlsState();
       setProviderError(null);
       setModelError(null);
@@ -567,30 +640,61 @@ export function MemberEditorModal({
         };
       });
     },
-    [resetControlsState, safeActiveIndex, providers, updateActiveSlot],
+    [closeModelPicker, resetControlsState, safeActiveIndex, providers, updateActiveSlot],
   );
 
   const handleModelChange = useCallback(
     (nextModelId: Str) => {
       setModelError(null);
       setPoolError(null);
-      const nextModel = selectableModels.find((item) => item.id === nextModelId);
-      updateActiveSlot((slot) => {
-        const validThinking =
-          slot.thinkingOptionId &&
-          nextModel?.thinkingOptions.some(
-            (opt) => opt.id === slot.thinkingOptionId,
-          );
-        return {
-          ...slot,
-          model: nextModelId,
-          thinkingOptionId: validThinking
-            ? slot.thinkingOptionId
-            : (nextModel?.defaultThinkingOptionId ?? ""),
-        };
-      });
+      updateActiveSlot((slot) =>
+        applyModelSelectionToSlot(slot, nextModelId, selectableModels),
+      );
     },
     [selectableModels, updateActiveSlot],
+  );
+
+  const handleOpenModelPicker = useCallback(() => {
+    if (!useModelPicker) return;
+    setModelSearchQuery("");
+    setModelPickerTarget({
+      slotIndex: safeActiveIndex,
+      provider: activeSlot.provider,
+    });
+  }, [useModelPicker, safeActiveIndex, activeSlot.provider]);
+
+  const handleSelectModelPickerItem = useCallback(
+    (item: ModelPickerItem) => {
+      if (
+        !modelPickerTarget ||
+        modelPickerTarget.slotIndex !== safeActiveIndex ||
+        modelPickerTarget.provider !== activeSlot.provider
+      ) {
+        closeModelPicker();
+        return;
+      }
+      if (item.occupiedBySlotIndex !== null) {
+        return;
+      }
+      if (
+        shouldApplyModelPickerSelection(
+          activeSlot.model,
+          item.value,
+          item.occupiedBySlotIndex,
+        )
+      ) {
+        handleModelChange(item.value);
+      }
+      closeModelPicker();
+    },
+    [
+      modelPickerTarget,
+      safeActiveIndex,
+      activeSlot.provider,
+      activeSlot.model,
+      handleModelChange,
+      closeModelPicker,
+    ],
   );
 
   const handleFeatureChange = useCallback(
@@ -619,6 +723,7 @@ export function MemberEditorModal({
     ) {
       return;
     }
+    closeModelPicker();
     setProviderError(null);
     setModelError(null);
     setPoolError(null);
@@ -626,10 +731,11 @@ export function MemberEditorModal({
     setDraft((current) =>
       applySlotsToDraft(current, autoResolvedPreview.resolvedPool),
     );
-  }, [autoResolvedPreview]);
+  }, [autoResolvedPreview, closeModelPicker]);
 
   const handleAddCandidate = useCallback(() => {
     if (isAutoProvider || allSlots.length >= MAX_MODEL_POOL_SIZE) return;
+    closeModelPicker();
     resetControlsState();
     setProviderError(null);
     setModelError(null);
@@ -654,10 +760,18 @@ export function MemberEditorModal({
       additionalModels: [...current.additionalModels, cloneSpec(nextCandidate)],
     }));
     setActiveSlotIndex(nextIndex);
-  }, [resetControlsState, isAutoProvider, allSlots, providers, draft.provider]);
+  }, [
+    closeModelPicker,
+    resetControlsState,
+    isAutoProvider,
+    allSlots,
+    providers,
+    draft.provider,
+  ]);
 
   const handlePromoteActiveSlot = useCallback(() => {
     if (safeActiveIndex <= 0) return;
+    closeModelPicker();
     resetControlsState();
     setPoolError(null);
     setDraft((current) => {
@@ -665,10 +779,11 @@ export function MemberEditorModal({
       return applySlotsToDraft(current, promotePoolSlotToPrimary(slots, safeActiveIndex));
     });
     setActiveSlotIndex(0);
-  }, [resetControlsState, safeActiveIndex]);
+  }, [closeModelPicker, resetControlsState, safeActiveIndex]);
 
   const handleRemoveActiveSlot = useCallback(() => {
     if (allSlots.length <= 1) return;
+    closeModelPicker();
     resetControlsState();
     setProviderError(null);
     setModelError(null);
@@ -679,7 +794,7 @@ export function MemberEditorModal({
       return applySlotsToDraft(current, removePoolSlot(slots, safeActiveIndex));
     });
     setActiveSlotIndex(Math.max(0, Math.min(safeActiveIndex, nextLength - 1)));
-  }, [resetControlsState, allSlots.length, safeActiveIndex]);
+  }, [closeModelPicker, resetControlsState, allSlots.length, safeActiveIndex]);
 
   const handleSave = useCallback(async () => {
     if (submitting) return;
@@ -841,6 +956,147 @@ export function MemberEditorModal({
         },
         rowTextInput: {
           minWidth: layout.compact ? undefined : 220,
+        },
+        selectField: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        },
+        selectFieldPressed: {
+          opacity: 0.7,
+        },
+        selectValueText: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          flexShrink: 1,
+        },
+        selectValuePlaceholder: {
+          color: theme.colors.foregroundMuted,
+        },
+        pickerContainer: {
+          flex: 1,
+          minHeight: 0,
+          gap: 10,
+        },
+        pickerHeader: {
+          gap: 8,
+        },
+        pickerSummaryBar: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+        },
+        pickerSummaryText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12.5,
+          fontWeight: "500",
+        },
+        pickerSearchRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+        },
+        pickerSearchInput: {
+          flex: 1,
+          minWidth: 0,
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          paddingVertical: layout.compact ? 8 : 9,
+        },
+        pickerSearchClearBtn: {
+          padding: 4,
+          borderRadius: 6,
+        },
+        pickerListCard: {
+          flex: 1,
+          minHeight: 0,
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 10,
+          overflow: "hidden",
+        },
+        pickerList: {
+          flex: 1,
+          minHeight: 0,
+        },
+        pickerListEmptyContent: {
+          flexGrow: 1,
+          justifyContent: "center",
+        },
+        pickerListEmptyContainer: {
+          alignItems: "center",
+          justifyContent: "center",
+          paddingHorizontal: 16,
+          paddingVertical: 28,
+          gap: 12,
+        },
+        pickerEmptyText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 13,
+          textAlign: "center",
+        },
+        optionRow: {
+          minHeight: 44,
+          paddingHorizontal: layout.compact ? 14 : 16,
+          paddingVertical: 10,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+        },
+        optionRowDivider: {
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+        },
+        optionRowPressed: {
+          backgroundColor: theme.colors.surface2,
+        },
+        optionRowDisabled: {
+          opacity: 0.55,
+        },
+        optionTextCol: {
+          flex: 1,
+          minWidth: 0,
+          gap: 2,
+        },
+        optionLabel: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+        },
+        optionLabelSelected: {
+          color: theme.colors.accent,
+          fontWeight: "600",
+        },
+        optionLabelDisabled: {
+          color: theme.colors.foregroundMuted,
+        },
+        optionSecondaryId: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+        },
+        occupiedPill: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 8,
+          paddingVertical: 3,
+          flexShrink: 0,
+        },
+        occupiedPillText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+          fontWeight: "500",
         },
         multilineInput: {
           width: "100%",
@@ -1019,18 +1275,120 @@ export function MemberEditorModal({
     (index: number) => t("memberModal.candidateSlotLabel", { index }),
     [t],
   );
+  const formatOccupiedSlotLabel = useCallback(
+    (slotIndex: number) =>
+      slotIndex === 0
+        ? t("memberModal.modelPickerUsedPrimary")
+        : t("memberModal.modelPickerUsedCandidate", {
+            index: slotIndex + 1,
+          }),
+    [t],
+  );
+
+  const activeSlotRankLabel =
+    safeActiveIndex === 0
+      ? primarySlotLabel
+      : formatCandidateSlotLabel(safeActiveIndex + 1);
+  const pickerSummaryText = isMultiModelPool
+    ? t("memberModal.modelPickerSlotSummary", {
+        slot: activeSlotRankLabel,
+        model: selectedModelLabel,
+      })
+    : t("memberModal.modelPickerCurrentSummary", {
+        model: selectedModelLabel,
+      });
+
+  const renderModelPickerItem = useCallback(
+    ({
+      item,
+      index,
+    }: {
+      readonly item: ModelPickerItem;
+      readonly index: number;
+    }) => {
+      const isOccupied = item.occupiedBySlotIndex !== null;
+      const occupiedLabel =
+        item.occupiedBySlotIndex !== null
+          ? formatOccupiedSlotLabel(item.occupiedBySlotIndex)
+          : null;
+      const rowA11yLabel = occupiedLabel
+        ? t("memberModal.modelPickerOptionOccupiedA11y", {
+            label: item.label,
+            status: occupiedLabel,
+          })
+        : item.label;
+
+      return (
+        <Pressable
+          disabled={isOccupied}
+          accessibilityRole="button"
+          accessibilityLabel={rowA11yLabel}
+          accessibilityState={{
+            selected: item.isSelected,
+            disabled: isOccupied,
+          }}
+          onPress={() => handleSelectModelPickerItem(item)}
+          style={({ pressed }) => [
+            styles.optionRow,
+            index > 0 ? styles.optionRowDivider : null,
+            isOccupied ? styles.optionRowDisabled : null,
+            !isOccupied && pressed ? styles.optionRowPressed : null,
+          ]}
+        >
+          <View style={styles.optionTextCol}>
+            <Text
+              numberOfLines={2}
+              style={[
+                styles.optionLabel,
+                item.isSelected ? styles.optionLabelSelected : null,
+                isOccupied ? styles.optionLabelDisabled : null,
+              ]}
+            >
+              {item.label}
+            </Text>
+            {item.secondaryId ? (
+              <Text numberOfLines={1} style={styles.optionSecondaryId}>
+                {item.secondaryId}
+              </Text>
+            ) : null}
+          </View>
+          {occupiedLabel ? (
+            <View style={styles.occupiedPill}>
+              <Text numberOfLines={1} style={styles.occupiedPillText}>
+                {occupiedLabel}
+              </Text>
+            </View>
+          ) : item.isSelected ? (
+            <Icon name="Check" size={16} color={theme.colors.accent} />
+          ) : null}
+        </Pressable>
+      );
+    },
+    [
+      formatOccupiedSlotLabel,
+      handleSelectModelPickerItem,
+      styles,
+      t,
+      theme.colors.accent,
+    ],
+  );
 
   return (
-    <Modal
-      title={initialMember ? t("memberModal.editTitle") : t("memberModal.addTitle")}
-      icon={<Icon icon={TEAM_MANAGER_ICON} size={18} color={theme.colors.foreground} />}
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen) onClose();
-      }}
-    >
-      <Modal.Content>
-        <View style={styles.body}>
+    <>
+      <Modal
+        title={
+          initialMember
+            ? t("memberModal.editTitle")
+            : t("memberModal.addTitle")
+        }
+        icon={<Icon icon={TEAM_MANAGER_ICON} size={18} color={theme.colors.foreground} />}
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) onClose();
+        }}
+      >
+        <Modal.Content>
+          <View style={styles.body}>
           <SettingsCard>
             <SettingsRow label={t("memberModal.nameLabel")} error={nameError}>
               <TextInput
@@ -1117,6 +1475,7 @@ export function MemberEditorModal({
                         accessibilityRole="button"
                         onPress={() => {
                           if (index !== safeActiveIndex) {
+                            closeModelPicker();
                             resetControlsState();
                           }
                           setActiveSlotIndex(index);
@@ -1269,14 +1628,41 @@ export function MemberEditorModal({
                   </Text>
                 </View>
               </View>
-            ) : selectableModels.length > 0 ? (
-              <SettingsSelect<Str>
-                label={t("memberModal.modelLabel")}
-                error={modelError}
-                value={activeSlot.model}
-                options={modelOptions}
-                onValueChange={handleModelChange}
-              />
+            ) : useModelPicker ? (
+              <SettingsRow label={t("memberModal.modelLabel")} error={modelError}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("memberModal.modelFieldA11y", {
+                    label: t("memberModal.modelLabel"),
+                    value: selectedModelLabel,
+                  })}
+                  accessibilityHint={t("memberModal.modelPickerTitle")}
+                  onPress={handleOpenModelPicker}
+                  style={({ pressed }) => [
+                    styles.textInput,
+                    styles.rowTextInput,
+                    styles.selectField,
+                    pressed ? styles.selectFieldPressed : null,
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.selectValueText,
+                      !activeSlot.model.trim()
+                        ? styles.selectValuePlaceholder
+                        : null,
+                    ]}
+                  >
+                    {selectedModelLabel}
+                  </Text>
+                  <Icon
+                    name="ChevronDown"
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+              </SettingsRow>
             ) : (
               <SettingsRow label={t("memberModal.modelLabel")} error={modelError}>
                 <TextInput
@@ -1501,8 +1887,115 @@ export function MemberEditorModal({
               </Text>
             </Pressable>
           </View>
-        </View>
-      </Modal.Content>
-    </Modal>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        title={t("memberModal.modelPickerTitle")}
+        icon={
+          <Icon
+            icon={TEAM_MANAGER_ICON}
+            size={18}
+            color={theme.colors.foreground}
+          />
+        }
+        open={open && isModelPickerOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) closeModelPicker();
+        }}
+      >
+        <Modal.Content scrollable={false}>
+          <View style={styles.pickerContainer}>
+            <View style={styles.pickerHeader}>
+              <View style={styles.pickerSummaryBar}>
+                <Text numberOfLines={1} style={styles.pickerSummaryText}>
+                  {pickerSummaryText}
+                </Text>
+              </View>
+
+              <View style={styles.pickerSearchRow}>
+                <Icon
+                  name="Search"
+                  size={15}
+                  color={theme.colors.foregroundMuted}
+                />
+                <TextInput
+                  value={modelSearchQuery}
+                  onChangeText={setModelSearchQuery}
+                  placeholder={t("memberModal.modelPickerSearchPlaceholder")}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  accessibilityLabel={t(
+                    "memberModal.modelPickerSearchPlaceholder",
+                  )}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  returnKeyType="search"
+                  style={styles.pickerSearchInput}
+                />
+                {modelSearchQuery.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("memberModal.modelPickerClearSearch")}
+                    hitSlop={8}
+                    onPress={() => setModelSearchQuery("")}
+                    style={({ pressed }) => [
+                      styles.pickerSearchClearBtn,
+                      pressed ? styles.selectFieldPressed : null,
+                    ]}
+                  >
+                    <Icon
+                      name="X"
+                      size={14}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+
+            <View style={styles.pickerListCard}>
+              <FlatList
+                data={filteredModelPickerItems}
+                keyExtractor={(item) => item.value}
+                renderItem={renderModelPickerItem}
+                style={styles.pickerList}
+                contentContainerStyle={
+                  filteredModelPickerItems.length === 0
+                    ? styles.pickerListEmptyContent
+                    : undefined
+                }
+                keyboardShouldPersistTaps="handled"
+                ListEmptyComponent={
+                  <View style={styles.pickerListEmptyContainer}>
+                    <Text style={styles.pickerEmptyText}>
+                      {t("memberModal.modelPickerNoMatches")}
+                    </Text>
+                    {modelSearchQuery.length > 0 ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={t(
+                          "memberModal.modelPickerClearSearch",
+                        )}
+                        onPress={() => setModelSearchQuery("")}
+                        style={({ pressed }) => [
+                          styles.chipBtn,
+                          styles.chipBtnAccent,
+                          pressed ? styles.selectFieldPressed : null,
+                        ]}
+                      >
+                        <Text style={styles.chipBtnTextAccent}>
+                          {t("memberModal.modelPickerClearSearch")}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                }
+              />
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+    </>
   );
 }

@@ -102,4 +102,25 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(zhCN.has(key), `Missing key in zh-CN.json: ${key}`);
     }
   });
+
+  it("includes all model picker keys and excludes removed legacy keys in both locales", () => {
+    const modelPickerKeys = [
+      "memberModal.modelFieldA11y",
+      "memberModal.modelPickerTitle",
+      "memberModal.modelPickerCurrentSummary",
+      "memberModal.modelPickerSlotSummary",
+      "memberModal.modelPickerSearchPlaceholder",
+      "memberModal.modelPickerClearSearch",
+      "memberModal.modelPickerNoMatches",
+      "memberModal.modelPickerUsedPrimary",
+      "memberModal.modelPickerUsedCandidate",
+      "memberModal.modelPickerOptionOccupiedA11y",
+    ];
+    for (const key of modelPickerKeys) {
+      assert.ok(en.has(key), `Missing key in en.json: ${key}`);
+      assert.ok(zhCN.has(key), `Missing key in zh-CN.json: ${key}`);
+    }
+    assert.equal(en.has("memberModal.modelPickerBack"), false);
+    assert.equal(zhCN.has("memberModal.modelPickerBack"), false);
+  });
 });

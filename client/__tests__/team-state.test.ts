@@ -17,9 +17,11 @@ import {
 } from "../../shared/settings.ts";
 import {
   addExcludedDirectory,
+  applyModelSelectionToSlot,
   applyPresetTextFieldPatches,
   applyResolvedFallbackToMember,
   buildComposerMetadataPatch,
+  buildModelPickerItems,
   buildModelSpecPills,
   COMPOSER_AUTO_VALUE,
   COMPOSER_OFF_VALUE,
@@ -30,6 +32,7 @@ import {
   deletePreset,
   duplicatePreset,
   encodeComposerTeamValue,
+  filterModelPickerItems,
   findNextCandidateSpec,
   formatMemberSummary,
   formatSessionOverrideTarget,
@@ -53,7 +56,10 @@ import {
   removeSessionMemberOverride,
   resolveProviderBrandKey,
   setAllPresetMembersAuto,
+  shouldApplyModelPickerSelection,
+  shouldUseModelPicker,
   toggleMemberEnabled,
+  updateMemberSlotModel,
   updatePreset,
   updateWorkspaceOverride,
   upsertMember,
@@ -1498,5 +1504,454 @@ describe("concurrency preservation, slot counting, subagent grouping, and worktr
     assert.equal(formatWorktreeShortPath(null, "ws-wt-9"), "ws-wt-9");
     assert.equal(formatWorktreeShortPath(undefined, "  "), null);
     assert.equal(formatWorktreeShortPath(null, null), null);
+  });
+});
+
+describe("model picker helpers and multi-model pool selection", () => {
+  const formatUnavailable = (modelId: string) =>
+    `${modelId} (Custom / Unavailable)`;
+
+  it("shouldUseModelPicker only enables picker for non-auto providers with selectable models", () => {
+    assert.equal(shouldUseModelPicker(true, 0), false);
+    assert.equal(shouldUseModelPicker(true, 5), false);
+    assert.equal(shouldUseModelPicker(false, 0), false);
+    assert.equal(shouldUseModelPicker(false, -1), false);
+    assert.equal(shouldUseModelPicker(false, 1), true);
+    assert.equal(shouldUseModelPicker(false, 25), true);
+
+    // Catalog where all models have isSelectable: false yields 0 selectable models
+    const nonSelectableCatalog = [
+      { id: "model-a", label: "Model A", isSelectable: false },
+      { id: "model-b", label: "Model B", isSelectable: false },
+    ];
+    const selectableCount = nonSelectableCatalog.filter(
+      (model) => model.isSelectable !== false,
+    ).length;
+    assert.equal(shouldUseModelPicker(false, selectableCount), false);
+
+    // Offline / empty catalog with an existing custom value typed by user stays in manual TextInput mode
+    let typedModel = "custom-model";
+    for (const ch of ["-v2", "/fast"]) {
+      typedModel += ch;
+      assert.equal(shouldUseModelPicker(false, 0), false);
+      assert.equal(typedModel.startsWith("custom-model"), true);
+    }
+  });
+
+  it("buildModelPickerItems tracks active slot selection, occupied slots, cross-provider coexistence, and unavailable top entry", () => {
+    const codexModels = [
+      { id: "auto/gpt-6.2-sol", label: "GPT-6.2 Sol" },
+      { id: "auto/gpt-6.1-terra", label: "GPT-6.1 Terra" },
+      { id: "shared-id", label: "shared-id" },
+    ];
+    const antigravityModels = [
+      { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+      { id: "shared-id", label: "Shared Model" },
+    ];
+
+    // Multi-model pool: Primary (codex/auto/gpt-6.2-sol), Candidate 2 (codex/auto/gpt-6.1-terra), Candidate 3 (antigravity/shared-id)
+    const slots: MemberModelSpec[] = [
+      {
+        provider: "codex",
+        model: "auto/gpt-6.2-sol",
+        thinkingOptionId: "xhigh",
+        modeId: "",
+        features: { service_tier: "default" },
+      },
+      {
+        provider: "codex",
+        model: "auto/gpt-6.1-terra",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+      {
+        provider: "antigravity",
+        model: "shared-id",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+    ];
+
+    // Editing Candidate 2 (index 1, same provider as Primary)
+    const candidate2Items = buildModelPickerItems({
+      selectableModels: codexModels,
+      activeSlotModel: slots[1].model,
+      activeSlotProvider: "  CODEX ",
+      allSlots: slots,
+      activeSlotIndex: 1,
+      formatUnavailableLabel: formatUnavailable,
+    });
+    assert.deepEqual(candidate2Items, [
+      {
+        value: "auto/gpt-6.2-sol",
+        label: "GPT-6.2 Sol",
+        secondaryId: "auto/gpt-6.2-sol",
+        isUnavailable: false,
+        isSelected: false,
+        occupiedBySlotIndex: 0,
+      },
+      {
+        value: "auto/gpt-6.1-terra",
+        label: "GPT-6.1 Terra",
+        secondaryId: "auto/gpt-6.1-terra",
+        isUnavailable: false,
+        isSelected: true,
+        occupiedBySlotIndex: null,
+      },
+      {
+        // Same model ID exists on antigravity (slot 2), which is a different provider -> allowed to coexist
+        value: "shared-id",
+        label: "shared-id",
+        secondaryId: null,
+        isUnavailable: false,
+        isSelected: false,
+        occupiedBySlotIndex: null,
+      },
+    ]);
+
+    // Editing Primary (index 0): Candidate 2 is marked occupied at index 1
+    const primaryItems = buildModelPickerItems({
+      selectableModels: codexModels,
+      activeSlotModel: slots[0].model,
+      activeSlotProvider: "codex",
+      allSlots: slots,
+      activeSlotIndex: 0,
+      formatUnavailableLabel: formatUnavailable,
+    });
+    assert.equal(primaryItems[0].isSelected, true);
+    assert.equal(primaryItems[0].occupiedBySlotIndex, null);
+    assert.equal(primaryItems[1].isSelected, false);
+    assert.equal(primaryItems[1].occupiedBySlotIndex, 1);
+
+    // Editing Candidate 3 (index 2, cross-provider): model ID case-sensitivity & coexistence verified
+    const candidate3Items = buildModelPickerItems({
+      selectableModels: antigravityModels,
+      activeSlotModel: slots[2].model,
+      activeSlotProvider: "antigravity",
+      allSlots: [
+        { provider: "codex", model: "shared-id" },
+        { provider: "antigravity", model: "SHARED-ID" },
+        slots[2],
+      ],
+      activeSlotIndex: 2,
+      formatUnavailableLabel: formatUnavailable,
+    });
+    const sharedItem = candidate3Items.find((item) => item.value === "shared-id");
+    assert.deepEqual(sharedItem, {
+      value: "shared-id",
+      label: "Shared Model",
+      secondaryId: "shared-id",
+      isUnavailable: false,
+      isSelected: true,
+      occupiedBySlotIndex: null,
+    });
+
+    // Out-of-catalog saved model is prepended at top and marked isUnavailable
+    const withUnavailable = buildModelPickerItems({
+      selectableModels: codexModels,
+      activeSlotModel: "legacy/gpt-5-custom",
+      activeSlotProvider: "codex",
+      allSlots: [
+        { provider: "codex", model: "legacy/gpt-5-custom" },
+        { provider: "codex", model: "auto/gpt-6.2-sol" },
+      ],
+      activeSlotIndex: 0,
+      formatUnavailableLabel: formatUnavailable,
+    });
+    assert.equal(withUnavailable.length, 4);
+    assert.deepEqual(withUnavailable[0], {
+      value: "legacy/gpt-5-custom",
+      label: "legacy/gpt-5-custom (Custom / Unavailable)",
+      secondaryId: "legacy/gpt-5-custom",
+      isUnavailable: true,
+      isSelected: true,
+      occupiedBySlotIndex: null,
+    });
+    assert.equal(withUnavailable[1].occupiedBySlotIndex, 1);
+
+    // Blank / whitespace-only activeSlotModel does not synthesize an unavailable row
+    const withBlankActive = buildModelPickerItems({
+      selectableModels: codexModels,
+      activeSlotModel: "   ",
+      activeSlotProvider: "codex",
+      allSlots: [{ provider: "codex", model: "" }],
+      activeSlotIndex: 0,
+      formatUnavailableLabel: formatUnavailable,
+    });
+    assert.equal(withBlankActive.length, 3);
+    assert.equal(withBlankActive.some((item) => item.isUnavailable), false);
+    assert.equal(withBlankActive.some((item) => item.isSelected), false);
+  });
+
+  it("shouldApplyModelPickerSelection protects current model config and blocks occupied slots", () => {
+    // Re-selecting current model (including out-of-catalog custom model) returns false to preserve thinking/features
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        "legacy/gpt-5-custom",
+        "legacy/gpt-5-custom",
+        null,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        "auto/gpt-6.2-sol",
+        "auto/gpt-6.2-sol",
+        null,
+      ),
+      false,
+    );
+
+    // Clicking a model occupied by primary (0) or candidate (1+) returns false
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        "auto/gpt-6.1-terra",
+        "auto/gpt-6.2-sol",
+        0,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        "auto/gpt-6.2-sol",
+        "auto/gpt-6.1-terra",
+        1,
+      ),
+      false,
+    );
+
+    // Selecting a different unoccupied model returns true
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        "auto/gpt-6.1-terra",
+        "auto/gpt-6.2-sol",
+        null,
+      ),
+      true,
+    );
+  });
+
+  it("filterModelPickerItems matches by label or full ID ignoring case and surrounding whitespace", () => {
+    const items = buildModelPickerItems({
+      selectableModels: [
+        { id: "auto/gpt-6.2-sol", label: "GPT-6.2 Sol" },
+        { id: "openrouter/anthropic/claude-sonnet-4", label: "Claude Sonnet 4" },
+        { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+      ],
+      activeSlotModel: "auto/gpt-6.2-sol",
+      activeSlotProvider: "codex",
+      allSlots: [{ provider: "codex", model: "auto/gpt-6.2-sol" }],
+      activeSlotIndex: 0,
+      formatUnavailableLabel: formatUnavailable,
+    });
+
+    assert.equal(filterModelPickerItems(items, "").length, 3);
+    assert.equal(filterModelPickerItems(items, "   \t  ").length, 3);
+
+    // Match by display label (case-insensitive + trimmed)
+    const byLabel = filterModelPickerItems(items, "  sOnNeT 4  ");
+    assert.deepEqual(
+      byLabel.map((item) => item.value),
+      ["openrouter/anthropic/claude-sonnet-4"],
+    );
+
+    // Match by full model ID route prefix while preserving original value
+    const byId = filterModelPickerItems(items, "OPENROUTER/ANTHROPIC");
+    assert.deepEqual(
+      byId.map((item) => item.value),
+      ["openrouter/anthropic/claude-sonnet-4"],
+    );
+
+    // Match by partial ID
+    const byShortId = filterModelPickerItems(items, "gpt-6.2-sol");
+    assert.deepEqual(
+      byShortId.map((item) => item.value),
+      ["auto/gpt-6.2-sol"],
+    );
+
+    // Zero matches returns empty array
+    assert.deepEqual(filterModelPickerItems(items, "nonexistent-xyz"), []);
+  });
+
+  it("updates only the targeted candidate slot in a multi-model pool while preserving primary, sibling slots, and maxConcurrency: 4", () => {
+    const codexCatalogModels = [
+      {
+        id: "auto/gpt-6.2-sol",
+        label: "GPT-6.2 Sol",
+        defaultThinkingOptionId: "high",
+        thinkingOptions: [
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "Extra High" },
+        ],
+      },
+      {
+        id: "auto/gpt-6.1-terra",
+        label: "GPT-6.1 Terra",
+        defaultThinkingOptionId: "medium",
+        thinkingOptions: [
+          { id: "medium", label: "Medium" },
+          { id: "high", label: "High" },
+        ],
+      },
+      {
+        id: "auto/gpt-6.2-mini",
+        label: "GPT-6.2 Mini",
+        defaultThinkingOptionId: "low",
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+    ];
+
+    const member = TeamMemberSchema.parse({
+      id: "backend",
+      roleId: "backend",
+      name: "Backend Engineer",
+      enabled: true,
+      maxConcurrency: 4,
+      provider: "codex",
+      model: "auto/gpt-6.2-sol",
+      thinkingOptionId: "xhigh",
+      modeId: "full-access",
+      features: { service_tier: "priority" },
+      additionalModels: [
+        {
+          provider: "codex",
+          model: "auto/gpt-6.1-terra",
+          thinkingOptionId: "high",
+          modeId: "auto",
+          features: { service_tier: "default" },
+        },
+        {
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          thinkingOptionId: "xhigh",
+          modeId: "plan",
+          features: {},
+        },
+      ],
+    });
+
+    const slots: MemberModelSpec[] = [
+      {
+        provider: member.provider,
+        model: member.model,
+        thinkingOptionId: member.thinkingOptionId,
+        modeId: member.modeId,
+        features: { ...member.features },
+      },
+      ...member.additionalModels,
+    ];
+
+    // Inspect candidate 2 (slotIndex = 1)
+    const pickerItems = buildModelPickerItems({
+      selectableModels: codexCatalogModels,
+      activeSlotModel: slots[1].model,
+      activeSlotProvider: slots[1].provider,
+      allSlots: slots,
+      activeSlotIndex: 1,
+      formatUnavailableLabel: formatUnavailable,
+    });
+    const primaryItem = pickerItems.find(
+      (item) => item.value === "auto/gpt-6.2-sol",
+    );
+    const currentCandidateItem = pickerItems.find(
+      (item) => item.value === "auto/gpt-6.1-terra",
+    );
+    const nextCandidateItem = pickerItems.find(
+      (item) => item.value === "auto/gpt-6.2-mini",
+    );
+    assert.equal(primaryItem?.occupiedBySlotIndex, 0);
+    assert.equal(currentCandidateItem?.isSelected, true);
+    assert.equal(nextCandidateItem?.occupiedBySlotIndex, null);
+
+    // Guard blocks primary (occupied) and current (no-op), allows new model
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        slots[1].model,
+        primaryItem!.value,
+        primaryItem!.occupiedBySlotIndex,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        slots[1].model,
+        currentCandidateItem!.value,
+        currentCandidateItem!.occupiedBySlotIndex,
+      ),
+      false,
+    );
+    assert.equal(
+      shouldApplyModelPickerSelection(
+        slots[1].model,
+        nextCandidateItem!.value,
+        nextCandidateItem!.occupiedBySlotIndex,
+      ),
+      true,
+    );
+
+    // Apply selection to candidate 2 (slotIndex = 1) and upsert into preset
+    const updatedMember = updateMemberSlotModel(
+      member,
+      1,
+      nextCandidateItem!.value,
+      codexCatalogModels,
+    );
+    const updatedPreset = upsertMember(
+      DEFAULT_TEAM_SETTINGS.presets[0],
+      updatedMember,
+    );
+    const saved = updatedPreset.members.find((m) => m.id === "backend");
+    assert.ok(saved);
+
+    // Primary slot is completely untouched
+    assert.equal(saved.provider, "codex");
+    assert.equal(saved.model, "auto/gpt-6.2-sol");
+    assert.equal(saved.thinkingOptionId, "xhigh");
+    assert.equal(saved.modeId, "full-access");
+    assert.deepEqual(saved.features, { service_tier: "priority" });
+
+    // maxConcurrency: 4 is completely preserved
+    assert.equal(saved.maxConcurrency, 4);
+
+    // Only additionalModels[0] (candidate 2) changed model while keeping valid thinking ("high"), modeId, and features
+    assert.equal(saved.additionalModels.length, 2);
+    assert.deepEqual(saved.additionalModels[0], {
+      provider: "codex",
+      model: "auto/gpt-6.2-mini",
+      thinkingOptionId: "high",
+      modeId: "auto",
+      features: { service_tier: "default" },
+    });
+
+    // Sibling candidate 3 (additionalModels[1]) is completely untouched
+    assert.deepEqual(saved.additionalModels[1], {
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      thinkingOptionId: "xhigh",
+      modeId: "plan",
+      features: {},
+    });
+
+    // Also verify applyModelSelectionToSlot falls back to defaultThinkingOptionId when old thinking is unsupported
+    const fallbackThinkingSlot = applyModelSelectionToSlot(
+      {
+        provider: "codex",
+        model: "auto/gpt-6.2-sol",
+        thinkingOptionId: "xhigh",
+        modeId: "auto",
+        features: { service_tier: "default" },
+      },
+      "auto/gpt-6.2-mini",
+      codexCatalogModels,
+    );
+    assert.equal(fallbackThinkingSlot.model, "auto/gpt-6.2-mini");
+    assert.equal(fallbackThinkingSlot.thinkingOptionId, "low");
+    assert.deepEqual(fallbackThinkingSlot.features, { service_tier: "default" });
   });
 });
