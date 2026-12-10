@@ -140,6 +140,12 @@ test("commander examples carry permission modes only for the explicitly selected
   assert.doesNotMatch(buildCommanderPrompt({ preset: auto }), /"modeId"/);
 });
 
+test("the commander's first dispatch rule uses the host's MCP conventions and preserves native collaboration", () => {
+  const [preset] = createDefaultPresets();
+  const prompt = buildCommanderPrompt({ preset });
+  assert.match(prompt, /### 调度与协作\n\n1\. 按当前宿主的 MCP 调用方式使用 Paseo 工具.*`call_mcp_tool\(ServerName="paseo", \.\.\.\)`.*勿臆造不存在的 `mcp_paseo_\*`.*用原生 `create_agent` \/ `send_agent_prompt` 保留 Paseo Subagents 轨道与唤醒。/);
+});
+
 test("the commander gets role capacity, dispatch and worktree guidance with a high-cost soft limit", () => {
   const [preset] = createDefaultPresets();
   const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolvePresetMembers(preset, catalog).resolved });

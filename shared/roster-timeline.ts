@@ -92,6 +92,7 @@ export function isRosterToolName(name: string): boolean {
   return normalized === "team_get_roster"
     || normalized === "paseo.team_get_roster"
     || /^paseo_[a-z0-9_-]*\.team_get_roster$/.test(normalized)
+    || /^paseo(?:_[a-z0-9_-]*)?\s*\/\s*team_get_roster$/.test(normalized)
     || normalized === "mcp_paseo_team_get_roster"
     || normalized === "mcp__paseo__team_get_roster"
     || /^mcp__paseo_[a-z0-9_-]*__team_get_roster$/.test(normalized);
@@ -101,6 +102,36 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : null;
+}
+
+export function resolveRosterToolCall(item: {
+  name: string;
+  detail?: { type: string; command?: string; input?: unknown; output?: unknown } | null;
+}): { toolName: string; output: unknown } | null {
+  const { name, detail } = item;
+  if (isRosterToolName(name)) {
+    return { toolName: name, output: detail?.type === "unknown" ? detail.output : undefined };
+  }
+  if (name.trim().toLowerCase() !== "call_mcp_tool") return null;
+
+  if (detail?.type === "shell" && typeof detail.command === "string") {
+    const tool = detail.command.trim().match(/^MCP\s+Tool\s+(\S+)$/i)?.[1];
+    return tool && isRosterToolName(tool) ? { toolName: tool, output: detail.output } : null;
+  }
+
+  if (detail?.type === "unknown") {
+    const input = asRecord(detail.input);
+    if (!input) return null;
+    const tool = input.ToolName ?? input.toolName ?? input.tool;
+    const server = input.ServerName ?? input.serverName ?? input.server;
+    if (typeof tool !== "string" || !isRosterToolName(tool)) return null;
+    if (server != null && (typeof server !== "string" || (server !== "" && !/^paseo(?:_[a-z0-9_-]*)?$/i.test(server)))) {
+      return null;
+    }
+    return { toolName: server ? `${server}.${tool}` : tool, output: detail.output };
+  }
+
+  return null;
 }
 
 function nonBlankText(value: unknown): string | null {
@@ -118,8 +149,17 @@ function readContentText(content: unknown): string | null {
 }
 
 export function extractEmbeddedRosterOutput(output: unknown): { snapshot: ParsedRosterSnapshot | null; text: string | null } {
-  const envelope = asRecord(output);
-  if (!envelope) return { snapshot: null, text: nonBlankText(output) };
+  const fallbackText = nonBlankText(output);
+  const json = fallbackText?.trim();
+  let envelope = asRecord(output);
+  if (json?.startsWith("{")) {
+    try {
+      envelope = asRecord(JSON.parse(json));
+    } catch {
+      return { snapshot: null, text: fallbackText };
+    }
+  }
+  if (!envelope) return { snapshot: null, text: fallbackText };
   const text = readContentText(envelope.content) ?? nonBlankText(envelope.text);
   for (const candidate of [asRecord(envelope.structuredContent), asRecord(envelope.details), envelope]) {
     if (!candidate) continue;
@@ -134,7 +174,7 @@ export function extractEmbeddedRosterOutput(output: unknown): { snapshot: Parsed
     });
     if (parsed.success) return { snapshot: parsed.data, text: text ?? markdownText };
   }
-  return { snapshot: null, text };
+  return { snapshot: null, text: text ?? fallbackText };
 }
 
 export function formatToolCallErrorText(error: unknown): string | null {

@@ -206,6 +206,12 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 - 工具记录调用起止时间与快照。`team.roster_call_detail` 按会话及时间匹配历史记录。每条快照只能绑定一个调用 ID。无可靠匹配时刷新当前会话，返回标记为 `live-fallback` 的实时快照。
 - 历史为有界内存缓存，最多保留 100 个会话，每个会话最多 20 条快照与 50 个调用绑定，按最近使用淘汰。插件清理时释放缓存，无额外磁盘持久化。
 
+#### v0.5.3 Lazy MCP 名册兼容
+
+- 名册卡片的共享入口 `resolveRosterToolCall` 保留直接调用处理，并识别 Oh My Pi 的 `paseo / team_get_roster`。Antigravity CLI 等宿主的 `call_mcp_tool` 支持两种形态：`shell` 从 `MCP Tool <name>` 取名，`unknown` 从结构化输入读取工具名和可选 server，仅接受 Paseo server。客户端接入时使用解析出的 `toolName` 与 `output`，时间线版本仍为 `1`。
+- `extractEmbeddedRosterOutput` 对 JSON 字符串沿用对象输出的 `structuredContent`、`details`、直接快照及 `content` / `text` 提取规则。无法提取快照或文本时保留原始字符串。
+- 指挥提示词要求按当前宿主的 MCP 方式调用，延迟加载时用 `call_mcp_tool(ServerName="paseo", ...)`，不臆造 `mcp_paseo_*` 工具名。与 Better Paseo 共存时可在其 `passThroughTools` 中放行 `team_get_roster`，交由 Team Manager 渲染。
+
 ### 5.3 客户端（`index.client.tsx` + `client/`）
 
 严格遵守 Paseo 插件跨端规范（仅用 React Native 原语、`theme.colors`、`layout.compact`，无 DOM/HTML/CSS/`onClick`，桌面与移动端均可用，内置中英文 i18n）：

@@ -38,7 +38,7 @@ An explicitly configured role can save up to six models. It stores its primary i
 
 The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists Carbon first with `high` thinking and Astra second with `xhigh` thinking and `service_tier: "default"` when supported. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning. Astra is the single named high-cost exception in automatic selection.
 
-Team Manager v0.5.2 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
+Team Manager v0.5.3 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 
@@ -74,7 +74,11 @@ The workspace state RPC includes live direct children of local Commanders in oth
 
 ## Roster timeline details
 
+In v0.5.3, the shared roster card parser recognizes Lazy MCP `call_mcp_tool` wrappers used by hosts such as Antigravity CLI. It handles both shell entries (`MCP Tool team_get_roster`) and structured tool input, as well as direct names such as Oh My Pi's `paseo / team_get_roster`. JSON-encoded output uses the same snapshot and text extraction as object output. Plain text is preserved.
+
 The roster card can render embedded output from `team_get_roster`. Otherwise, the read-only `team.roster_call_detail` RPC looks up the snapshot by agent and timestamp. Each recorded snapshot can bind to one call ID and serve repeat views of that call. If there is no reliable match, including after a daemon restart, the RPC returns the current roster with a live fallback label. Call snapshots and bindings are kept in a bounded, in-memory cache. Timeline data stays at version 1. Older snapshots receive schema defaults for the new capacity and worktree fields.
+
+The Commander instructions now say to follow the host's MCP calling convention. For lazy-loaded tools, use `call_mcp_tool` with `ServerName="paseo"` and use the tool names the host exposes instead of guessing `mcp_paseo_*` names. If Better Paseo also handles the timeline, allow `team_get_roster` in its `passThroughTools` so Team Manager can render the roster card.
 
 ## Installation
 

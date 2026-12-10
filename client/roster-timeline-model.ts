@@ -4,7 +4,7 @@ import type { AgentSyncStatus } from "../shared/contracts.ts";
 import {
   extractEmbeddedRosterOutput,
   formatToolCallErrorText,
-  isRosterToolName,
+  resolveRosterToolCall,
   ROSTER_TIMELINE_KIND,
   ROSTER_TIMELINE_VERSION,
   type ResolvedModelSpec,
@@ -60,20 +60,18 @@ export type AgentStatusLabelKey =
 
 export const transformRosterToolCall: PluginTimelineTransformerContribution<"tool_call">["transform"] =
   ({ item, phase }) => {
-    if (!isRosterToolName(item.name)) {
+    const resolved = resolveRosterToolCall(item);
+    if (!resolved) {
       return undefined;
     }
 
-    const embedded =
-      item.detail.type === "unknown"
-        ? extractEmbeddedRosterOutput(item.detail.output)
-        : { snapshot: null, text: null };
+    const embedded = extractEmbeddedRosterOutput(resolved.output);
     const errorText =
       item.status === "failed" ? formatToolCallErrorText(item.error) : null;
 
     const data: RosterTimelineItemData = {
       callId: item.callId,
-      toolName: item.name,
+      toolName: resolved.toolName,
       status: item.status,
       phase,
       errorText,
@@ -307,7 +305,6 @@ export function shouldAutoFetchRosterDetail(
   >,
 ): boolean {
   if (data.embeddedSnapshot !== null) return false;
-  if (data.embeddedText !== null) return false;
   if (data.status === "running") return false;
   if (data.status === "canceled") return false;
   if (data.status === "failed") return false;

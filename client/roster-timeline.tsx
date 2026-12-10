@@ -113,6 +113,7 @@ export function TeamRosterTimelineCard({
     () => toSafeIsoTimestamp(timestamp),
     [timestamp],
   );
+  const hasEmbeddedText = data.embeddedText !== null;
 
   const loadDetail = useCallback(async () => {
     const reqId = reqIdRef.current + 1;
@@ -132,19 +133,28 @@ export function TeamRosterTimelineCard({
           recordedAt: result.recordedAt,
           snapshot: result.snapshot,
         });
-        setRpcError(result.error ?? null);
-      } else {
+        setRpcError(hasEmbeddedText ? null : (result.error ?? null));
+      } else if (!hasEmbeddedText) {
         setRpcError(result.error ?? t("rosterTimeline.emptyDetail"));
       }
     } catch (err) {
       if (!mountedRef.current || reqIdRef.current !== reqId) return;
-      setRpcError(err instanceof Error ? err.message : String(err));
+      if (!hasEmbeddedText) {
+        setRpcError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (mountedRef.current && reqIdRef.current === reqId) {
         setLoading(false);
       }
     }
-  }, [fetchRosterDetail, agentId, data.callId, timestampIso, t]);
+  }, [
+    fetchRosterDetail,
+    agentId,
+    data.callId,
+    timestampIso,
+    hasEmbeddedText,
+    t,
+  ]);
 
   const autoFetchEligible = shouldAutoFetchRosterDetail(data);
 
@@ -163,17 +173,20 @@ export function TeamRosterTimelineCard({
         ? "embedded"
         : null;
   const isCallFailed = data.status === "failed";
-  const effectiveError = rpcError ?? data.errorText ?? null;
+  const effectiveError =
+    !isCallFailed && hasEmbeddedText
+      ? null
+      : (rpcError ?? data.errorText ?? null);
 
   const headerState = useMemo(
     () =>
       describeRosterCardHeaderState({
         status: data.status,
         snapshot: activeSnapshot,
-        hasEmbeddedText: data.embeddedText !== null,
+        hasEmbeddedText,
         hasError: effectiveError !== null,
       }),
-    [data.status, activeSnapshot, data.embeddedText, effectiveError],
+    [data.status, activeSnapshot, hasEmbeddedText, effectiveError],
   );
 
   const headerSummaryText = useMemo(() => {
@@ -919,15 +932,18 @@ export function TeamRosterTimelineCard({
               </>
             ) : !isWaiting && data.embeddedText ? (
               <View style={styles.section}>
-                <View style={styles.sourceLabelRow}>
-                  <Icon
-                    name="CheckCircle2"
-                    size={12}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text style={styles.sourceText}>
-                    {t("rosterTimeline.sourceEmbedded")}
-                  </Text>
+                <View style={styles.sourceRow}>
+                  <View style={styles.sourceLabelRow}>
+                    <Icon
+                      name="CheckCircle2"
+                      size={12}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Text style={styles.sourceText}>
+                      {t("rosterTimeline.sourceEmbedded")}
+                    </Text>
+                  </View>
+                  {renderRefreshButton(t("rosterTimeline.refreshAction"))}
                 </View>
                 <View style={styles.rawBox}>
                   <Text selectable style={styles.rawText}>

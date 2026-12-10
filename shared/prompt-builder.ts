@@ -121,7 +121,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
 
   lines.push(
     "", "### 调度与协作", "",
-    "1. 原生 MCP `create_agent` / `send_agent_prompt` 保留 Paseo Subagents 轨道与唤醒。",
+    '1. 按当前宿主的 MCP 调用方式使用 Paseo 工具（若工具为延迟加载则经 `call_mcp_tool(ServerName="paseo", ...)` 调用，勿臆造不存在的 `mcp_paseo_*` 工具名）；用原生 `create_agent` / `send_agent_prompt` 保留 Paseo Subagents 轨道与唤醒。',
     "2. 新建必带角色、预设 `labels`。同角色并行实例按 `[<roleId>] #2 任务简述` 命名。",
     "3. 派发或复用前查 `team_get_roster` 核对容量与同步计划，确认实时剩余槽位。**严禁超过插件设置的各角色 `最大并行` 上限。** 同一角色跨模型、跨 worktree 的运行中实例（含 `initializing`）加上本轮拟派发实例（复用与新建合计），不得超过上限。任务超出剩余槽位时须分批，等完成回调后再派下一批。禁止向 `running`/`initializing` 实例派发无关新任务。",
     "4. 优先复用目标 `provider/model` 和工作区均匹配的 `idle` 实例，同批每实例至多 1 项。优先 `in-sync`，`update-in-place` 待空闲后先 `update_agent` 再 `send_agent_prompt`。`replace-provider` 仅按实际需求新建、交接摘要并保留旧会话，勿 1:1 克隆。同模型并行用同一主模型 `create_agent` 扩容至角色上限。**任务完成后无需每次归档或销毁可复用的健康子智能体。** `idle` 会话不占并行上限，默认保留上下文供后续复用。仅用户明确要求时才归档或销毁。显式权限模式由用户选。",

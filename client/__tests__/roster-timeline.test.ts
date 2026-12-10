@@ -245,6 +245,179 @@ describe("transformRosterToolCall", () => {
     assert.equal(parsed.embeddedSnapshot, null);
     assert.equal(parsed.embeddedText, null);
   });
+
+  it("transforms Lazy MCP call_mcp_tool shell wrappers with JSON structuredContent, plain Markdown, and empty output", () => {
+    const snapshot = makeSnapshot();
+    const structuredShellItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-lazy-shell-json",
+      name: "call_mcp_tool",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "shell",
+        command: "MCP Tool team_get_roster",
+        output: JSON.stringify({
+          structuredContent: snapshot,
+          content: [{ type: "text", text: "## Team Roster" }],
+        }),
+      },
+    };
+    const structuredResult = transformRosterToolCall({
+      item: structuredShellItem,
+      phase: "complete",
+    });
+    assert.ok(structuredResult);
+    const parsedStructured = RosterTimelineItemDataSchema.parse(
+      structuredResult.items[0].data,
+    );
+    assert.equal(parsedStructured.callId, "call-lazy-shell-json");
+    assert.equal(parsedStructured.toolName, "team_get_roster");
+    assert.equal(parsedStructured.embeddedSnapshot?.presetId, "default-fullstack");
+    assert.equal(parsedStructured.embeddedSnapshot?.members.length, 3);
+    assert.equal(parsedStructured.embeddedText, "## Team Roster");
+
+    const markdownShellItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-lazy-shell-md",
+      name: "call_mcp_tool",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "shell",
+        command: "MCP Tool team_get_roster",
+        output: "## Team Roster\n- backend: codex/gpt-5.4",
+      },
+    };
+    const markdownResult = transformRosterToolCall({
+      item: markdownShellItem,
+      phase: "complete",
+    });
+    assert.ok(markdownResult);
+    const parsedMarkdown = RosterTimelineItemDataSchema.parse(
+      markdownResult.items[0].data,
+    );
+    assert.equal(parsedMarkdown.toolName, "team_get_roster");
+    assert.equal(parsedMarkdown.embeddedSnapshot, null);
+    assert.equal(
+      parsedMarkdown.embeddedText,
+      "## Team Roster\n- backend: codex/gpt-5.4",
+    );
+    assert.equal(shouldAutoFetchRosterDetail(parsedMarkdown), true);
+
+    const emptyShellItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-lazy-shell-empty",
+      name: "call_mcp_tool",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "shell",
+        command: "MCP Tool team_get_roster",
+      },
+    };
+    const emptyResult = transformRosterToolCall({
+      item: emptyShellItem,
+      phase: "complete",
+    });
+    assert.ok(emptyResult);
+    const parsedEmpty = RosterTimelineItemDataSchema.parse(
+      emptyResult.items[0].data,
+    );
+    assert.equal(parsedEmpty.toolName, "team_get_roster");
+    assert.equal(parsedEmpty.embeddedSnapshot, null);
+    assert.equal(parsedEmpty.embeddedText, null);
+  });
+
+  it("transforms Lazy MCP call_mcp_tool unknown wrappers for Paseo roster calls", () => {
+    const snapshot = makeSnapshot();
+    const unknownItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-lazy-unknown",
+      name: "call_mcp_tool",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: { ServerName: "paseo", ToolName: "team_get_roster" },
+        output: {
+          structuredContent: snapshot,
+          content: [{ type: "text", text: "## Team Roster" }],
+        },
+      },
+    };
+    const result = transformRosterToolCall({
+      item: unknownItem,
+      phase: "complete",
+    });
+    assert.ok(result);
+    const parsed = RosterTimelineItemDataSchema.parse(result.items[0].data);
+    assert.equal(parsed.callId, "call-lazy-unknown");
+    assert.equal(parsed.toolName, "paseo.team_get_roster");
+    assert.equal(parsed.embeddedSnapshot?.presetId, "default-fullstack");
+    assert.equal(parsed.embeddedText, "## Team Roster");
+  });
+
+  it("returns undefined for call_mcp_tool wrappers targeting non-roster tools or non-Paseo servers", () => {
+    const cases: ToolCallTimelineItem[] = [
+      {
+        type: "tool_call",
+        callId: "call-magpie-unknown",
+        name: "call_mcp_tool",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "unknown",
+          input: { ServerName: "magpie", ToolName: "team_get_roster" },
+          output: "## Not Paseo",
+        },
+      },
+      {
+        type: "tool_call",
+        callId: "call-non-roster-unknown",
+        name: "call_mcp_tool",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "unknown",
+          input: { ServerName: "paseo", ToolName: "create_agent" },
+          output: null,
+        },
+      },
+      {
+        type: "tool_call",
+        callId: "call-non-roster-shell",
+        name: "call_mcp_tool",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "shell",
+          command: "MCP Tool create_agent",
+          output: "ok",
+        },
+      },
+      {
+        type: "tool_call",
+        callId: "call-magpie-shell",
+        name: "call_mcp_tool",
+        status: "completed",
+        error: null,
+        detail: {
+          type: "shell",
+          command: "MCP Tool magpie.team_get_roster",
+          output: "ok",
+        },
+      },
+    ];
+
+    for (const item of cases) {
+      assert.equal(
+        transformRosterToolCall({ item, phase: "complete" }),
+        undefined,
+        `Expected undefined for ${item.callId}`,
+      );
+    }
+  });
 });
 
 describe("roster snapshot grouping and summary helpers", () => {
@@ -439,6 +612,15 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
     assert.equal(
       shouldAutoFetchRosterDetail({
         status: "completed",
+        embeddedSnapshot: null,
+        embeddedText: "raw text",
+        errorText: null,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldAutoFetchRosterDetail({
+        status: "completed",
         embeddedSnapshot: makeSnapshot(),
         embeddedText: null,
         errorText: null,
@@ -448,7 +630,7 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
     assert.equal(
       shouldAutoFetchRosterDetail({
         status: "completed",
-        embeddedSnapshot: null,
+        embeddedSnapshot: makeSnapshot(),
         embeddedText: "raw text",
         errorText: null,
       }),
@@ -459,6 +641,15 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
         status: "running",
         embeddedSnapshot: null,
         embeddedText: null,
+        errorText: null,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoFetchRosterDetail({
+        status: "running",
+        embeddedSnapshot: null,
+        embeddedText: "partial text",
         errorText: null,
       }),
       false,
@@ -476,7 +667,7 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
       shouldAutoFetchRosterDetail({
         status: "failed",
         embeddedSnapshot: null,
-        embeddedText: null,
+        embeddedText: "raw text",
         errorText: null,
       }),
       false,
@@ -486,6 +677,15 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
         status: "canceled",
         embeddedSnapshot: null,
         embeddedText: null,
+        errorText: null,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldAutoFetchRosterDetail({
+        status: "canceled",
+        embeddedSnapshot: null,
+        embeddedText: "raw text",
         errorText: null,
       }),
       false,

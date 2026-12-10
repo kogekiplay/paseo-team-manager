@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  extractEmbeddedRosterOutput, formatToolCallErrorText, isRosterToolName,
+  extractEmbeddedRosterOutput, formatToolCallErrorText, isRosterToolName, resolveRosterToolCall,
   ROSTER_TIMELINE_KIND, ROSTER_TIMELINE_VERSION, RosterTimelineItemDataSchema,
 } from "../roster-timeline.ts";
 
@@ -18,12 +18,71 @@ test("recognizes only the bare tool name and supported Paseo namespaces", () => 
   for (const name of [
     "team_get_roster", "PASEO.TEAM_GET_ROSTER \n", "paseo_checkout-2.team_get_roster",
     "mcp_paseo_team_get_roster", " mcp__paseo__team_get_roster ", "mcp__paseo_dev-test_2__team_get_roster",
+    "paseo / team_get_roster", " PASEO_dev-test_2\t/\tTEAM_GET_ROSTER ", "paseo/team_get_roster",
   ]) assert.equal(isRosterToolName(name), true, name);
 
   for (const name of [
     "", "other.team_get_roster", "paseo.team_update_member_model", "paseox.team_get_roster",
     "paseo_checkout.test.team_get_roster", "mcp__other__team_get_roster", "mcp_paseo_team_get_roster_extra",
+    "call_mcp_tool", "magpie / team_get_roster", "paseo / team_update_member_model", "paseox / team_get_roster",
   ]) assert.equal(isRosterToolName(name), false, name);
+});
+
+test("resolves direct roster calls without changing the name or reading non-unknown output", () => {
+  const name = " PASEO / TEAM_GET_ROSTER ";
+  const output = { structuredContent: roster };
+  assert.deepEqual(resolveRosterToolCall({ name, detail: { type: "unknown", output } }), { toolName: name, output });
+  for (const detail of [undefined, null, { type: "shell", command: "MCP Tool team_get_roster", output }]) {
+    assert.deepEqual(resolveRosterToolCall({ name, detail }), { toolName: name, output: undefined });
+  }
+  assert.equal(resolveRosterToolCall({ name: "magpie.team_get_roster", detail: { type: "unknown", output } }), null);
+});
+
+test("resolves Lazy MCP shell wrappers only for a recognized roster command", () => {
+  const name = " CALL_MCP_TOOL ";
+  const output = JSON.stringify({ structuredContent: roster });
+  for (const [command, toolName] of [
+    ["MCP Tool team_get_roster", "team_get_roster"],
+    ["MCP Tool paseo.team_get_roster", "paseo.team_get_roster"],
+    ["  mcp\tTOOL mcp__paseo__team_get_roster  ", "mcp__paseo__team_get_roster"],
+  ]) {
+    assert.deepEqual(resolveRosterToolCall({ name, detail: { type: "shell", command, output } }), { toolName, output });
+  }
+  for (const command of [
+    undefined, "MCP Tool paseo.team_update_member_model", "MCP Tool magpie.team_get_roster",
+    "echo MCP Tool team_get_roster", "MCP Tool team_get_roster extra",
+  ]) assert.equal(resolveRosterToolCall({ name, detail: { type: "shell", command, output } }), null, command ?? "missing command");
+});
+
+test("resolves structured Lazy MCP wrappers with the supported field aliases", () => {
+  const name = "call_mcp_tool";
+  const output = { structuredContent: roster };
+  const cases = [
+    { input: { ServerName: "paseo", ToolName: "team_get_roster" }, toolName: "paseo.team_get_roster" },
+    { input: { serverName: "PASEO_dev-2", toolName: "TEAM_GET_ROSTER" }, toolName: "PASEO_dev-2.TEAM_GET_ROSTER" },
+    { input: { server: "paseo_local", tool: "team_get_roster" }, toolName: "paseo_local.team_get_roster" },
+    { input: { server: "", tool: "paseo / team_get_roster" }, toolName: "paseo / team_get_roster" },
+    { input: { tool: "mcp__paseo__team_get_roster" }, toolName: "mcp__paseo__team_get_roster" },
+  ];
+  for (const { input, toolName } of cases) {
+    assert.deepEqual(resolveRosterToolCall({ name, detail: { type: "unknown", input, output } }), { toolName, output });
+  }
+});
+
+test("rejects structured Lazy MCP wrappers with invalid input, server or tool", () => {
+  const name = "call_mcp_tool";
+  assert.equal(resolveRosterToolCall({ name }), null);
+  for (const input of [
+    undefined, null, [], "team_get_roster", {},
+    { ServerName: "magpie", ToolName: "team_get_roster" },
+    { ServerName: "magpie", server: "paseo", ToolName: "paseo.team_get_roster" },
+    { serverName: "paseox", toolName: "team_get_roster" },
+    { server: "paseo.dev", tool: "team_get_roster" },
+    { ServerName: 1, ToolName: "team_get_roster" },
+    { ServerName: "paseo", ToolName: 1 },
+    { ServerName: "paseo", ToolName: "  ", tool: "team_get_roster" },
+    { ServerName: "paseo", ToolName: "team_update_member_model" },
+  ]) assert.equal(resolveRosterToolCall({ name, detail: { type: "unknown", input, output: roster } }), null, JSON.stringify(input));
 });
 
 test("extracts MCP structured content with the preferred members and joined Markdown", () => {
@@ -115,6 +174,26 @@ test("retains text even when structure is absent or invalid", () => {
     { snapshot: null, text: "Visible" });
   for (const value of [null, undefined, {}, " ", { content: [{ type: "image" }, null] }]) {
     assert.deepEqual(extractEmbeddedRosterOutput(value), { snapshot: null, text: null });
+  }
+});
+
+test("decodes JSON string output using the existing roster envelopes", () => {
+  const structured = {
+    structuredContent: { ...roster, preset: { name: "Full Stack" }, markdownText: "Saved roster" },
+    content: [{ type: "text", text: "Roster from Lazy MCP" }],
+  };
+  const embedded = extractEmbeddedRosterOutput(` \n${JSON.stringify(structured)}\t `);
+  assert.equal(embedded.snapshot?.presetName, "Full Stack");
+  assert.equal(embedded.snapshot?.markdownText, "Saved roster\n\nRoster from Lazy MCP");
+  assert.equal(embedded.text, "Roster from Lazy MCP");
+  for (const output of [{ details: roster }, roster, { text: "Only text" }]) {
+    assert.deepEqual(extractEmbeddedRosterOutput(JSON.stringify(output)), extractEmbeddedRosterOutput(output));
+  }
+});
+
+test("preserves raw string output when JSON decoding yields no roster or display text", () => {
+  for (const text of ["  Raw roster \n", " \t{not JSON}\n", "  {}  ", '{"structuredContent":{"enabled":true}}', '[{"text":"No envelope"}]']) {
+    assert.deepEqual(extractEmbeddedRosterOutput(text), { snapshot: null, text });
   }
 });
 
