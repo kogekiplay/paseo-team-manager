@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   extractRoleIdFromTitle, findMatchingExcludedDirectory, findMemberByRole, isSubagentLabels,
-  normalizeDirectoryPath, resolveEffectiveTeamConfig, resolveSubagentRoleId, resolveWorkspaceOverride,
+  normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, resolveWorkspaceOverride,
 } from "../policy.ts";
 import {
   applySessionMemberOverridesToPreset, computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefaultPresets,
@@ -488,6 +488,9 @@ test("preset selection falls through valid IDs and role lookups search preferred
   const labels = { [LABEL_KEYS.preset]: "label" };
   assert.equal(resolveEffectiveTeamConfig({ ...context, labels, metadata: { [METADATA_KEYS.presetId]: "metadata" } }).presetId, "metadata");
   assert.equal(resolveEffectiveTeamConfig({ ...context, labels, metadata: { [METADATA_KEYS.presetId]: "missing" } }).presetId, "label");
+  const quotedLabels = { [`"${LABEL_KEYS.preset}"`]: " label " };
+  assert.equal(resolveEffectiveTeamConfig({ ...context, labels: quotedLabels }).presetId, "label");
+  assert.equal(resolveEffectiveTeamConfig({ ...context, labels: quotedLabels, metadata: { [METADATA_KEYS.presetId]: "metadata" } }).presetId, "metadata");
   assert.equal(resolveEffectiveTeamConfig(context).presetId, "override");
   assert.equal(resolveEffectiveTeamConfig({ settings }).presetId, "default");
   assert.equal(resolveEffectiveTeamConfig({ settings: { ...settings, defaultPresetId: "missing" } }).presetId, "first");
@@ -497,11 +500,33 @@ test("preset selection falls through valid IDs and role lookups search preferred
   assert.equal(findMemberByRole(settings, "unknown"), null);
 });
 
+test("readLabelValue prefers nonblank exact keys and falls back to quoted keys", () => {
+  const key = LABEL_KEYS.role;
+  const quoted = { [`"${key}"`]: " Advisor " };
+  assert.equal(readLabelValue(undefined, key), null);
+  assert.equal(readLabelValue(null, key), null);
+  assert.equal(readLabelValue({ ...quoted, [key]: " Backend " }, key), "Backend");
+  assert.equal(readLabelValue({ ...quoted, [key]: " " }, key), "Advisor");
+  const malformedLabels = { ...quoted, [key]: 42 } as unknown as Record<string, string>;
+  assert.equal(readLabelValue(malformedLabels, key), "Advisor");
+  assert.equal(readLabelValue(quoted, key), "Advisor");
+  assert.equal(readLabelValue({ [` '${key}' `]: " REVIEWER " }, key), "REVIEWER");
+  assert.equal(readLabelValue({ [`'"${key}"'`]: " 'advisor' " }, key), "'advisor'");
+  assert.equal(readLabelValue({ [`"${key}"`]: " " }, key), null);
+});
+
+test("readLabelValue does not match asymmetric quotes or alter internal key characters", () => {
+  const key = LABEL_KEYS.role;
+  assert.equal(readLabelValue({ [`"${key}'`]: "advisor", [`"${key}`]: "advisor", [`${key}'`]: "advisor" }, key), null);
+  assert.equal(readLabelValue({ [key.replace(".", ".'")]: "advisor" }, key), null);
+});
+
 test("only parent labels identify children and role resolution prefers explicit values", () => {
   assert.equal(isSubagentLabels(undefined), false);
   assert.equal(isSubagentLabels({ [LABEL_KEYS.role]: "backend" }), false);
   assert.equal(isSubagentLabels({ [PARENT_AGENT_ID_LABEL]: "  " }), false);
   assert.equal(isSubagentLabels({ [PARENT_AGENT_ID_LABEL]: " parent " }), true);
+  assert.equal(isSubagentLabels({ [`"${PARENT_AGENT_ID_LABEL}"`]: " parent " }), true);
   assert.equal(extractRoleIdFromTitle("  [API_v2-x] work"), "api_v2-x");
   assert.equal(extractRoleIdFromTitle("work [backend]"), null);
   assert.equal(extractRoleIdFromTitle("[-backend]"), null);
@@ -509,6 +534,7 @@ test("only parent labels identify children and role resolution prefers explicit 
   const title = "[frontend] work";
   const metadata = { [METADATA_KEYS.roleId]: " QA " };
   assert.equal(resolveSubagentRoleId({ labels: { [LABEL_KEYS.role]: " BACKEND " }, metadata, title }), "backend");
+  assert.equal(resolveSubagentRoleId({ labels: { [`"${LABEL_KEYS.role}"`]: " ADVISOR " }, metadata, title }), "advisor");
   assert.equal(resolveSubagentRoleId({ labels: { [LABEL_KEYS.role]: " " }, metadata, title }), "qa");
   assert.equal(resolveSubagentRoleId({ metadata: { [METADATA_KEYS.roleId]: false }, title }), "frontend");
 });

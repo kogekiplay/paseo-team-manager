@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
-import { isSubagentLabels, resolveEffectiveTeamConfig } from "./shared/policy.ts";
+import { isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "./shared/settings.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore, resolveAgentCreateMember } from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
@@ -51,7 +51,7 @@ export default function contribute(server: PluginServerContext) {
     const effective = resolveEffectiveTeamConfig({ ...request, settings, homeDir });
     if (isSubagentLabels(request.labels)) {
       if (request.metadata?.[METADATA_KEYS.teamEnabled] === false) return;
-      const parentId = request.labels[PARENT_AGENT_ID_LABEL]?.trim();
+      const parentId = readLabelValue(request.labels, PARENT_AGENT_ID_LABEL);
       const parent = !effective.enabled && parentId ? await readParentAgent(context.paseo, parentId) : null;
       const currentSettings = cache.getSettings();
       const parentEffective = parent && resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir });

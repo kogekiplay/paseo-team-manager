@@ -21,8 +21,8 @@
    - 在 `agent.open.before` 钩子中：
      - `request.purpose === "history"` 时应跳过（Paseo 本身也忽略 history 打开的指令与工具）。
      - `request.background === true` 时应跳过（后台 helper 不应被当成指挥）。
-     - `!request.labels["paseo.parent-agent-id"]` → **顶层会话（指挥候选）**。
-     - `Boolean(request.labels["paseo.parent-agent-id"])` → **子智能体**；若带有本插件标签 `request.labels["paseo-team-manager.role"]`（或 `request.metadata["paseo-team-manager.role"]`），则为其注入对应角色专属指令，而**不要**把指挥指令注入子智能体。
+     - 有非空父 ID 标签的是**子智能体**，否则是**顶层会话（指挥候选）**。v0.5.4 起，读取标签优先使用非空精确键，兼容 Lazy MCP 宿主写入的成对外层引号，不改写存储。
+     - 子智能体依次从 `paseo-team-manager.role` 标签、同名元数据和 `[advisor]` 等标题前缀识别角色，只注入对应角色指令，不注入指挥指令。
 3. **关键避坑：`notifyOnFinish` 自动唤醒机制**：
    - 在 `packages/server/src/server/agent/create-agent/create.ts` 中，只有通过 Paseo 原生 MCP 工具 `create_agent`（`input.kind === "mcp"`）创建子智能体时，Paseo 才会自动注册 `finishSubscriptions` 实现子智能体完成后自动唤醒父指挥。
    - **架构结论**：
@@ -32,7 +32,7 @@
        1. 向指挥注入清晰、精确的团队编排 `appendSystemPrompt`（含精确的 `provider`、`settings.modeId`、`settings.thinkingOptionId`、`settings.features` 与 `labels` 模板）。
        2. 向指挥挂载 `team_get_roster` 和 `team_update_member_model`，分别用于查询实时名册与同步计划，以及按用户要求保存当前指挥会话的成员模型覆盖。
        3. 通过 `agent.create.before`，在启用范围内根据新会话自身的显式角色 metadata 补齐缺省参数。父会话的覆盖由指挥从实时名册读取，并通过原生 `create_agent` 参数传递。
-       4. 在 `agent.open.before` 中识别到子智能体带有 `paseo-team-manager.role` 标签时，自动追加该角色的专属开发规范与回报格式。
+       4. 在 `agent.open.before` 中识别子智能体的角色后，自动追加该角色的专属规范与回报格式。
 4. **插件热更新与防卡死约束**：
    - 在 `agent.open.before` 中**禁止** `await` 对当前正在打开的 agent 执行 `setMetadata` / `setLabels` / 修改配置（会导致死锁超时）；如需写入必须 fire-and-forget（`void ...catch(...)`）。
    - 修改 `agent.open.before` 或重载插件后，已有会话自动标记 stale，下次空闲发消息前自动重开生效；**绝对不要重启 Paseo daemon**。
@@ -173,8 +173,8 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
   - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:
   - 跳过 `purpose === "history"` 与 `background === true`。
-  - 判断是否为子智能体：`Boolean(request.labels["paseo.parent-agent-id"])`。
-    - **若是子智能体**：根据角色标签或元数据追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
+  - 通过 `readLabelValue` 读取非空父 ID 标签来判断是否为子智能体。钩子与名册共用标签容错，宿主 API 的子智能体列表过滤仍使用原生父 ID 键。
+    - **若是子智能体**：按角色标签、元数据、标题前缀的优先级追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
         - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒保留供后续复用。

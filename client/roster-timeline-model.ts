@@ -66,8 +66,10 @@ export const transformRosterToolCall: PluginTimelineTransformerContribution<"too
     }
 
     const embedded = extractEmbeddedRosterOutput(resolved.output);
-    const errorText =
-      item.status === "failed" ? formatToolCallErrorText(item.error) : null;
+    const isFailed = item.status === "failed";
+    const errorText = isFailed
+      ? (formatToolCallErrorText(item.error) ?? embedded.text)
+      : null;
 
     const data: RosterTimelineItemData = {
       callId: item.callId,
@@ -75,8 +77,8 @@ export const transformRosterToolCall: PluginTimelineTransformerContribution<"too
       status: item.status,
       phase,
       errorText,
-      embeddedSnapshot: embedded.snapshot,
-      embeddedText: embedded.text,
+      embeddedSnapshot: isFailed ? null : embedded.snapshot,
+      embeddedText: isFailed ? null : embedded.text,
     };
 
     return {
@@ -309,4 +311,18 @@ export function shouldAutoFetchRosterDetail(
   if (data.status === "canceled") return false;
   if (data.status === "failed") return false;
   return true;
+}
+
+export function shouldRenderEmbeddedRosterText(input: {
+  readonly status: RosterTimelineItemData["status"];
+  readonly isWaiting: boolean;
+  readonly hasActiveSnapshot: boolean;
+  readonly embeddedText: string | null;
+}): boolean {
+  return (
+    !input.isWaiting &&
+    input.status !== "failed" &&
+    !input.hasActiveSnapshot &&
+    input.embeddedText !== null
+  );
 }

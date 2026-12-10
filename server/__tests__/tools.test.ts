@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
-import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
+import type { ProviderCatalogEntry, WorkspaceTeamAgent } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
@@ -69,6 +69,29 @@ test("roster tool records a schema-valid snapshot without changing the model-fac
   assert.equal(snapshot.enabled, true);
   assert.equal(snapshot.agents[0].roleId, "backend");
   assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, DEFAULT_TEAM_SETTINGS, homeDir, []), snapshot);
+});
+
+test("roster normalizes quoted child labels returned by the host", async () => {
+  const quotedLabels = { [`"${LABEL_KEYS.role}"`]: " Advisor ", [`'${LABEL_KEYS.preset}'`]: " audit " };
+  const paseo = createHost({ children: [
+    {
+      ...child, id: "advisor-running", status: "running",
+      labels: { ...quotedLabels, [PARENT_AGENT_ID_LABEL]: commander.id },
+      metadata: { [METADATA_KEYS.presetId]: "stale-preset" },
+    },
+    { ...child, id: "advisor-idle", labels: { ...quotedLabels, [`"${PARENT_AGENT_ID_LABEL}"`]: commander.id } },
+  ] });
+  const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
+  const result = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
+  const { agents } = result.structuredContent as { agents: WorkspaceTeamAgent[] };
+  assert.deepEqual(agents.map(({ agentId, parentAgentId, roleId, presetId, isCommander }) => ({
+    agentId, parentAgentId, roleId, presetId, isCommander,
+  })), ["advisor-running", "advisor-idle"].map((agentId) => ({
+    agentId, parentAgentId: commander.id, roleId: "advisor", presetId: "audit", isCommander: false,
+  })));
+  const advisor = extractEmbeddedRosterOutput(result).snapshot?.members.find(({ roleId }) => roleId === "advisor");
+  assert.equal(advisor?.runningCount, 1);
+  assert.equal(advisor?.idleCount, 1);
 });
 
 test("the roster counts busy children by canonical role across worktrees and excludes idle agents from the slot limit", async () => {

@@ -14,6 +14,8 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
+In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrapped in quotes by Lazy MCP hosts such as Antigravity. When neither a role label nor role metadata is present, a child title starting with `[advisor]` or another role ID supplies the role for prompt injection.
+
 ## Default team
 
 The built-in `default-fullstack` preset has seven roles. Backend (`backend`), Frontend (`frontend`), Advisor (`advisor`), and DevOps and Deployment (`devops`, 运维与部署) are Core roles (常驻) and start enabled. Reviewer (`reviewer`), QA (`qa`), and Explorer (`explorer`) are On-demand roles (按需), available when a task or user calls for them.
@@ -38,7 +40,7 @@ An explicitly configured role can save up to six models. It stores its primary i
 
 The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists Carbon first with `high` thinking and Astra second with `xhigh` thinking and `service_tier: "default"` when supported. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning. Astra is the single named high-cost exception in automatic selection.
 
-Team Manager v0.5.3 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
+Team Manager v0.5.4 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 

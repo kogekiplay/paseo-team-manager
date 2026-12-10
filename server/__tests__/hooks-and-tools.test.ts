@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { PluginHookRequests } from "@getpaseo/plugin/server";
 import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
+import { buildSubagentRolePrompt } from "../../shared/prompt-builder.ts";
 import { extractEmbeddedRosterOutput, type RosterSnapshot } from "../../shared/roster-timeline.ts";
 import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
@@ -177,6 +178,37 @@ test("advisor children receive read-only advice instructions without commander t
   const prompt = result?.appendSystemPrompt?.[0] ?? "";
   assert.match(prompt, /架构顾问[\s\S]*独立第二意见/);
   assert.match(prompt, /绝不编辑、创建或删除任何文件/);
+  assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
+});
+
+test("open uses quoted role and preset labels ahead of conflicting creation metadata", () => {
+  const [preset] = createDefaultPresets();
+  const alternate = {
+    ...preset, id: "audit", members: preset.members.map((member) => member.roleId === "advisor"
+      ? { ...member, rolePrompt: `${member.rolePrompt}\nUse the audit checklist.` } : member),
+  };
+  const configured = parseTeamSettings({ presets: [preset, alternate] });
+  const auditPreset = configured.presets[1];
+  const advisor = auditPreset.members.find(({ roleId }) => roleId === "advisor");
+  assert.ok(advisor);
+  const request = {
+    ...openRequest,
+    labels: { ...parentLabel, [`"${LABEL_KEYS.role}"`]: " advisor ", [`"${LABEL_KEYS.preset}"`]: " audit " },
+    metadata: { [METADATA_KEYS.roleId]: "backend", [METADATA_KEYS.presetId]: preset.id },
+    appendSystemPrompt: ["Existing prompt"],
+  };
+  const result = applyAgentOpenBefore(request, configured, tool, homeDir);
+  assert.deepEqual(result?.appendSystemPrompt, ["Existing prompt", buildSubagentRolePrompt({ preset: auditPreset, member: advisor, cwd })]);
+  assert.equal(result?.tools, request.tools);
+});
+
+test("open falls back to a child title when role labels and metadata are absent", () => {
+  const request = { ...openRequest, labels: parentLabel, title: "[advisor] 深度审计" };
+  const result = applyAgentOpenBefore(request, settings, tool, homeDir);
+  assert.deepEqual(result?.tools, []);
+  const prompt = result?.appendSystemPrompt?.[0] ?? "";
+  assert.match(prompt, /架构顾问[\s\S]*绝不编辑、创建或删除任何文件/);
+  assert.match(prompt, /notifyOnFinish: false/);
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
 });
 

@@ -20,6 +20,7 @@ import {
   groupRosterMembers,
   isPendingSyncStatus,
   shouldAutoFetchRosterDetail,
+  shouldRenderEmbeddedRosterText,
   summarizeRosterSnapshot,
   toSafeIsoTimestamp,
   transformRosterToolCall,
@@ -418,6 +419,119 @@ describe("transformRosterToolCall", () => {
       );
     }
   });
+
+  it("drops embeddedText and embeddedSnapshot when failed tool calls duplicate error text in detail.output", () => {
+    const errorMsg = 'calling "tools/call": Tool team_get_roster not found';
+
+    const failedShellItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-failed-lazy-shell",
+      name: "call_mcp_tool",
+      status: "failed",
+      error: errorMsg,
+      detail: {
+        type: "shell",
+        command: "MCP Tool team_get_roster",
+        output: errorMsg,
+      },
+    };
+    const shellResult = transformRosterToolCall({
+      item: failedShellItem,
+      phase: "complete",
+    });
+    assert.ok(shellResult);
+    const parsedShell = RosterTimelineItemDataSchema.parse(
+      shellResult.items[0].data,
+    );
+    assert.equal(parsedShell.status, "failed");
+    assert.equal(parsedShell.errorText, errorMsg);
+    assert.equal(parsedShell.embeddedText, null);
+    assert.equal(parsedShell.embeddedSnapshot, null);
+
+    const failedDirectItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-failed-direct",
+      name: "team_get_roster",
+      status: "failed",
+      error: { message: errorMsg },
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          structuredContent: makeSnapshot(),
+          content: [{ type: "text", text: errorMsg }],
+        },
+      },
+    };
+    const directResult = transformRosterToolCall({
+      item: failedDirectItem,
+      phase: "complete",
+    });
+    assert.ok(directResult);
+    const parsedDirect = RosterTimelineItemDataSchema.parse(
+      directResult.items[0].data,
+    );
+    assert.equal(parsedDirect.status, "failed");
+    assert.equal(parsedDirect.errorText, errorMsg);
+    assert.equal(parsedDirect.embeddedText, null);
+    assert.equal(parsedDirect.embeddedSnapshot, null);
+  });
+
+  it("falls back to detail.output text for errorText when failed tool call has empty item.error", () => {
+    const outputError = 'calling "tools/call": Tool team_get_roster not found';
+
+    const failedShellWithoutError: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-failed-fallback-shell",
+      name: "call_mcp_tool",
+      status: "failed",
+      error: null,
+      detail: {
+        type: "shell",
+        command: "MCP Tool team_get_roster",
+        output: outputError,
+      },
+    };
+    const shellResult = transformRosterToolCall({
+      item: failedShellWithoutError,
+      phase: "complete",
+    });
+    assert.ok(shellResult);
+    const parsedShell = RosterTimelineItemDataSchema.parse(
+      shellResult.items[0].data,
+    );
+    assert.equal(parsedShell.status, "failed");
+    assert.equal(parsedShell.errorText, outputError);
+    assert.equal(parsedShell.embeddedText, null);
+    assert.equal(parsedShell.embeddedSnapshot, null);
+
+    const failedDirectWithBlankError: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-failed-fallback-direct",
+      name: "team_get_roster",
+      status: "failed",
+      error: { message: "   " },
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          content: [{ type: "text", text: outputError }],
+        },
+      },
+    };
+    const directResult = transformRosterToolCall({
+      item: failedDirectWithBlankError,
+      phase: "complete",
+    });
+    assert.ok(directResult);
+    const parsedDirect = RosterTimelineItemDataSchema.parse(
+      directResult.items[0].data,
+    );
+    assert.equal(parsedDirect.status, "failed");
+    assert.equal(parsedDirect.errorText, outputError);
+    assert.equal(parsedDirect.embeddedText, null);
+    assert.equal(parsedDirect.embeddedSnapshot, null);
+  });
 });
 
 describe("roster snapshot grouping and summary helpers", () => {
@@ -689,6 +803,63 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
         errorText: null,
       }),
       false,
+    );
+  });
+
+  it("guards embedded raw text rendering against failed status, active snapshots, waiting state, and null text", () => {
+    assert.equal(
+      shouldRenderEmbeddedRosterText({
+        status: "failed",
+        isWaiting: false,
+        hasActiveSnapshot: false,
+        embeddedText: 'calling "tools/call": Tool team_get_roster not found',
+      }),
+      false,
+    );
+    assert.equal(
+      shouldRenderEmbeddedRosterText({
+        status: "completed",
+        isWaiting: false,
+        hasActiveSnapshot: false,
+        embeddedText: "## Team Roster",
+      }),
+      true,
+    );
+    assert.equal(
+      shouldRenderEmbeddedRosterText({
+        status: "completed",
+        isWaiting: false,
+        hasActiveSnapshot: true,
+        embeddedText: "## Team Roster",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldRenderEmbeddedRosterText({
+        status: "completed",
+        isWaiting: true,
+        hasActiveSnapshot: false,
+        embeddedText: "## Team Roster",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldRenderEmbeddedRosterText({
+        status: "completed",
+        isWaiting: false,
+        hasActiveSnapshot: false,
+        embeddedText: null,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldRenderEmbeddedRosterText({
+        status: "canceled",
+        isWaiting: false,
+        hasActiveSnapshot: false,
+        embeddedText: "Partial output",
+      }),
+      true,
     );
   });
 

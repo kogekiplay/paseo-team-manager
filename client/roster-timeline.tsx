@@ -39,6 +39,7 @@ import {
   groupRosterMembers,
   isPendingSyncStatus,
   shouldAutoFetchRosterDetail,
+  shouldRenderEmbeddedRosterText,
   toSafeIsoTimestamp,
 } from "./roster-timeline-model.ts";
 import { formatWorktreeShortPath } from "./team-state.ts";
@@ -113,7 +114,8 @@ export function TeamRosterTimelineCard({
     () => toSafeIsoTimestamp(timestamp),
     [timestamp],
   );
-  const hasEmbeddedText = data.embeddedText !== null;
+  const isCallFailed = data.status === "failed";
+  const hasFallbackEmbeddedText = !isCallFailed && data.embeddedText !== null;
 
   const loadDetail = useCallback(async () => {
     const reqId = reqIdRef.current + 1;
@@ -133,13 +135,13 @@ export function TeamRosterTimelineCard({
           recordedAt: result.recordedAt,
           snapshot: result.snapshot,
         });
-        setRpcError(hasEmbeddedText ? null : (result.error ?? null));
-      } else if (!hasEmbeddedText) {
+        setRpcError(hasFallbackEmbeddedText ? null : (result.error ?? null));
+      } else if (!hasFallbackEmbeddedText) {
         setRpcError(result.error ?? t("rosterTimeline.emptyDetail"));
       }
     } catch (err) {
       if (!mountedRef.current || reqIdRef.current !== reqId) return;
-      if (!hasEmbeddedText) {
+      if (!hasFallbackEmbeddedText) {
         setRpcError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -152,7 +154,7 @@ export function TeamRosterTimelineCard({
     agentId,
     data.callId,
     timestampIso,
-    hasEmbeddedText,
+    hasFallbackEmbeddedText,
     t,
   ]);
 
@@ -164,29 +166,29 @@ export function TeamRosterTimelineCard({
     void loadDetail();
   }, [expanded, autoFetchEligible, loadDetail]);
 
-  const activeSnapshot = data.embeddedSnapshot ?? fetched?.snapshot ?? null;
-  const activeSource: RosterCallSource | null = data.embeddedSnapshot
-    ? "embedded"
-    : fetched?.snapshot
-      ? (fetched.source ?? "live-fallback")
-      : data.embeddedText
-        ? "embedded"
-        : null;
-  const isCallFailed = data.status === "failed";
-  const effectiveError =
-    !isCallFailed && hasEmbeddedText
-      ? null
-      : (rpcError ?? data.errorText ?? null);
+  const activeSnapshot =
+    (isCallFailed ? null : data.embeddedSnapshot) ?? fetched?.snapshot ?? null;
+  const activeSource: RosterCallSource | null =
+    !isCallFailed && data.embeddedSnapshot
+      ? "embedded"
+      : fetched?.snapshot
+        ? (fetched.source ?? "live-fallback")
+        : hasFallbackEmbeddedText
+          ? "embedded"
+          : null;
+  const effectiveError = hasFallbackEmbeddedText
+    ? null
+    : (rpcError ?? data.errorText ?? null);
 
   const headerState = useMemo(
     () =>
       describeRosterCardHeaderState({
         status: data.status,
         snapshot: activeSnapshot,
-        hasEmbeddedText,
+        hasEmbeddedText: hasFallbackEmbeddedText,
         hasError: effectiveError !== null,
       }),
-    [data.status, activeSnapshot, hasEmbeddedText, effectiveError],
+    [data.status, activeSnapshot, hasFallbackEmbeddedText, effectiveError],
   );
 
   const headerSummaryText = useMemo(() => {
@@ -930,7 +932,12 @@ export function TeamRosterTimelineCard({
                   )}
                 </View>
               </>
-            ) : !isWaiting && data.embeddedText ? (
+            ) : shouldRenderEmbeddedRosterText({
+                status: data.status,
+                isWaiting,
+                hasActiveSnapshot: Boolean(activeSnapshot && groupedMembers),
+                embeddedText: data.embeddedText,
+              }) && data.embeddedText !== null ? (
               <View style={styles.section}>
                 <View style={styles.sourceRow}>
                   <View style={styles.sourceLabelRow}>

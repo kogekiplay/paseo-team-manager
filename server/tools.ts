@@ -2,7 +2,7 @@ import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent, WorkspaceTeamAgentSchema } from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
-import { isSubagentLabels, normalizeDirectoryPath, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
+import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
@@ -70,14 +70,15 @@ export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string
   return listAgents(paseo, {
     includeBackground: false,
     filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses: activeAgentStatuses },
-  }, (agent) => agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() === commanderId && activeAgentStatuses.includes(agent.status), signal);
+  }, (agent) => readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL) === commanderId && activeAgentStatuses.includes(agent.status), signal);
 }
 
 export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: string | null): z.output<typeof WorkspaceTeamAgentSchema> {
-  const isSubagent = isSubagentLabels(agent.labels);
+  const parentAgentId = readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL);
+  const isSubagent = Boolean(parentAgentId);
   const background = agent.background === true;
   const metadataPreset = agent.metadata?.[METADATA_KEYS.presetId];
-  const labeledPreset = agent.labels?.[LABEL_KEYS.preset]?.trim();
+  const labeledPreset = readLabelValue(agent.labels, LABEL_KEYS.preset);
   const storedPreset = typeof metadataPreset === "string" ? metadataPreset.trim() : undefined;
   const presetId = (isSubagent && labeledPreset) || storedPreset || labeledPreset || null;
   return {
@@ -85,7 +86,7 @@ export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: strin
     title: agent.title,
     roleId: isSubagent ? resolveSubagentRoleId(agent) : null,
     presetId,
-    parentAgentId: agent.labels?.[PARENT_AGENT_ID_LABEL]?.trim() || null,
+    parentAgentId,
     provider: agent.provider,
     model: agent.model,
     modeId: agent.currentModeId,

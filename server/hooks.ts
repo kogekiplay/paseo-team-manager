@@ -1,7 +1,7 @@
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
-import { findMemberByRole, isSubagentLabels, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
+import { findMemberByRole, isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
 
@@ -78,10 +78,11 @@ export function applyAgentOpenBefore(
   if (isSubagentLabels(labels)) {
     if (!settings.enabled || metadata?.[METADATA_KEYS.teamEnabled] === false) return;
     if (!effective.enabled && !parentEffective?.enabled) return;
-    const roleId = resolveSubagentRoleId({ labels, metadata });
+    const roleId = resolveSubagentRoleId({ labels, metadata, title: request.title });
     if (!roleId) return;
     // Creation can infer a metadata preset before it has access to the caller's labels.
-    const labeledPreset = settings.presets.find((preset) => preset.id === labels[LABEL_KEYS.preset]?.trim());
+    const labeledPresetId = readLabelValue(labels, LABEL_KEYS.preset);
+    const labeledPreset = settings.presets.find((preset) => preset.id === labeledPresetId);
     const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? parentEffective?.presetId ?? effective.presetId);
     if (!match) return;
     return { ...request, appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd })] };

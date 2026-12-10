@@ -46,8 +46,30 @@ export function findMatchingExcludedDirectory(
   }) ?? null;
 }
 
+export function readLabelValue(labels: AgentContext["labels"], key: string): string | null {
+  if (!labels) return null;
+  const exact = labels[key];
+  const exactValue = typeof exact === "string" ? exact.trim() : "";
+  if (exactValue) return exactValue;
+
+  // Some lazy MCP hosts persist the quoting around dotted label keys.
+  for (const [label, value] of Object.entries(labels)) {
+    if (typeof value !== "string") continue;
+    let normalized = label.trim();
+    while (normalized.length >= 2) {
+      const quote = normalized[0];
+      if ((quote !== '"' && quote !== "'") || normalized[normalized.length - 1] !== quote) break;
+      normalized = normalized.slice(1, -1);
+    }
+    if (normalized !== key) continue;
+    const trimmedValue = value.trim();
+    if (trimmedValue) return trimmedValue;
+  }
+  return null;
+}
+
 export function isSubagentLabels(labels: AgentContext["labels"]): boolean {
-  return Boolean(labels?.[PARENT_AGENT_ID_LABEL]?.trim());
+  return Boolean(readLabelValue(labels, PARENT_AGENT_ID_LABEL));
 }
 
 export function extractRoleIdFromTitle(title: string | null | undefined): string | null {
@@ -57,7 +79,7 @@ export function extractRoleIdFromTitle(title: string | null | undefined): string
 export function resolveSubagentRoleId({
   labels, metadata, title,
 }: AgentContext & { title?: string | null }): string | null {
-  const role = labels?.[LABEL_KEYS.role]?.trim();
+  const role = readLabelValue(labels, LABEL_KEYS.role);
   const metadataRole = metadata?.[METADATA_KEYS.roleId];
   if (role) return role.toLowerCase();
   if (typeof metadataRole === "string" && metadataRole.trim()) return metadataRole.trim().toLowerCase();
@@ -80,7 +102,7 @@ export function resolveEffectiveTeamConfig({
 }: WorkspaceContext & AgentContext & { settings: TeamSettingsValues }): EffectiveTeamConfig {
   const override = resolveWorkspaceOverride(settings, { workspaceId, cwd, homeDir });
   const excludedByDirectory = findMatchingExcludedDirectory(cwd, settings.excludedDirectories, homeDir);
-  const presetIds = [metadata?.[METADATA_KEYS.presetId], labels?.[LABEL_KEYS.preset], override?.presetId, settings.defaultPresetId];
+  const presetIds = [metadata?.[METADATA_KEYS.presetId], readLabelValue(labels, LABEL_KEYS.preset), override?.presetId, settings.defaultPresetId];
   const basePreset = presetIds
     .map((id) => typeof id === "string" ? settings.presets.find((item) => item.id === id.trim()) : undefined)
     .find((item) => item !== undefined) ?? settings.presets[0];
