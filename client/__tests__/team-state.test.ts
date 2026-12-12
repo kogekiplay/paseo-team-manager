@@ -1300,7 +1300,7 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(autoDevops?.maxConcurrency, 1);
   });
 
-  it("locks all 7 default-3d-modeling roles to host defaults including art-director dual-model pool", () => {
+  it("locks all 7 default-3d-modeling roles to host defaults including lookdev and art-director dual-model pools", () => {
     const modelingCatalog: ProviderCatalogEntry[] = [
       {
         provider: "codex",
@@ -1414,12 +1414,20 @@ describe("semantic model spec pills and model pool helpers", () => {
     const lookdev = byRole("lookdev");
     assert.equal(lookdev.enabled, true);
     assert.equal(lookdev.maxConcurrency, 2);
-    assert.equal(lookdev.provider, "antigravity");
-    assert.equal(lookdev.model, "gemini-4-neon");
-    assert.equal(lookdev.thinkingOptionId, "high");
+    assert.equal(lookdev.provider, "codex");
+    assert.equal(lookdev.model, "gpt-6.3-astra");
+    assert.equal(lookdev.thinkingOptionId, "xhigh");
     assert.equal(lookdev.modeId, "");
-    assert.deepEqual(lookdev.features, {});
-    assert.deepEqual(lookdev.additionalModels, []);
+    assert.deepEqual(lookdev.features, { service_tier: "default" });
+    assert.deepEqual(lookdev.additionalModels, [
+      {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+    ]);
 
     const artDirector = byRole("art-director");
     assert.equal(artDirector.enabled, true);
@@ -1598,6 +1606,42 @@ describe("semantic model spec pills and model pool helpers", () => {
         features: {},
       },
     ]);
+
+    // On legacy hosts without 6.3-astra, default-3d-modeling lookdev falls back to codex/auto/gpt-6.2-sol
+    // (filtering out legacy 6.2-astra) + antigravity/gemini-4-neon candidate, while concept stays Neon single-model
+    const legacyModelingPreset = DEFAULT_TEAM_SETTINGS.presets[1];
+    assert.ok(legacyModelingPreset);
+    assert.equal(legacyModelingPreset.id, "default-3d-modeling");
+    const { preset: lockedLegacyModeling, lockedCount: legacyModelingLockedCount } =
+      lockPresetMembersToHost(legacyModelingPreset, legacyCodexCatalog);
+    assert.equal(legacyModelingLockedCount, 7);
+    assert.equal(TeamPresetSchema.safeParse(lockedLegacyModeling).success, true);
+
+    const legacyLookdev = lockedLegacyModeling.members.find((m) => m.roleId === "lookdev");
+    assert.ok(legacyLookdev, "Expected locked legacy lookdev");
+    assert.equal(legacyLookdev.provider, "codex");
+    assert.equal(legacyLookdev.model, "auto/gpt-6.2-sol");
+    assert.equal(legacyLookdev.thinkingOptionId, "xhigh");
+    assert.equal(legacyLookdev.modeId, "");
+    assert.deepEqual(legacyLookdev.features, { service_tier: "default" });
+    assert.deepEqual(legacyLookdev.additionalModels, [
+      {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+    ]);
+
+    const legacyConcept = lockedLegacyModeling.members.find((m) => m.roleId === "concept");
+    assert.ok(legacyConcept, "Expected locked legacy concept");
+    assert.equal(legacyConcept.provider, "antigravity");
+    assert.equal(legacyConcept.model, "gemini-4-neon");
+    assert.equal(legacyConcept.thinkingOptionId, "high");
+    assert.equal(legacyConcept.modeId, "");
+    assert.deepEqual(legacyConcept.features, {});
+    assert.deepEqual(legacyConcept.additionalModels, []);
 
     // findNextCandidateSpec treats gpt-6.3-astra as standard cost while still excluding legacy/unversioned astra and fable
     const v056CandidateCatalog: ProviderCatalogEntry[] = [

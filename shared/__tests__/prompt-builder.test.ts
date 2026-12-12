@@ -107,7 +107,7 @@ test("a max-capable Astra gives the advisor independent settings and keeps its C
   assert.doesNotMatch(prompt, /主模型参数同backend/);
 });
 
-test("the Blender Commander separates core and on-demand roles, both visual advisor models and scene write rules", () => {
+test("the Blender Commander separates core and on-demand roles, lookdev and art-director pools and scene write rules", () => {
   const [, modeling] = createDefaultPresets();
   const { prompt } = defaultCommander(true, modeling);
   const [core, remaining] = prompt.split("### 按需角色");
@@ -116,6 +116,8 @@ test("the Blender Commander separates core and on-demand roles, both visual advi
   assert.match(core, /3D 建模团队（default-3d-modeling）/);
   assert.deepEqual(roles(core), [["modeler", 2], ["lookdev", 2], ["art-director", 2], ["exporter", 1]]);
   assert.deepEqual(roles(onDemand), [["rigger", 1], ["concept", 2], ["scene-scout", 3]]);
+  assert.match(core, /modeler.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh".*"service_tier":"default"/);
+  assert.match(core, /lookdev.*主模型参数同modeler\n  .*\n  - 候选 2：.*antigravity\/gemini-4-neon.*"thinkingOptionId":"high"/);
   assert.match(core, /art-director.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*antigravity\/gemini-4-carbon.*"thinkingOptionId":"high"/);
   assert.doesNotMatch(prompt, /"modeId"|全栈开发团队/);
   assert.ok(rules.endsWith(`### 补充指令\n${modeling.commanderExtraInstructions}`));

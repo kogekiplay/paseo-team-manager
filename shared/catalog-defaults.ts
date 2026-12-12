@@ -102,6 +102,24 @@ const VISUAL_PREFERENCES: RolePreferences = {
   thinkingIds: ["high", "medium"],
 };
 
+const LOOKDEV_PREFERENCES: RolePreferences = {
+  providers: ["codex", "antigravity", "claude"],
+  preferredPoolTargets: [
+    {
+      provider: "codex",
+      modelIds: [...CODEX_ASTRA_MODEL_IDS, ...CODEX_SOL_MODEL_IDS],
+      thinkingIds: ["xhigh", "high", "medium"],
+    },
+    {
+      provider: "antigravity",
+      modelIds: ["gemini-4-neon", "gemini-4-carbon"],
+      thinkingIds: ["high", "medium"],
+    },
+  ],
+  modelIds: [...CODEX_MAIN_PREFERENCES.modelIds, "gemini-4-neon", "gemini-4-carbon"],
+  thinkingIds: ["xhigh", "high", "medium"],
+};
+
 const ADVISOR_PREFERENCES: RolePreferences = {
   providers: ["codex", "antigravity", "claude"],
   preferredPoolTargets: [
@@ -140,7 +158,7 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
   qa: CODEX_MAIN_PREFERENCES,
   explorer: EXPLORER_PREFERENCES,
   modeler: CODEX_MAIN_PREFERENCES,
-  lookdev: VISUAL_PREFERENCES,
+  lookdev: LOOKDEV_PREFERENCES,
   "art-director": ADVISOR_PREFERENCES,
   exporter: DEVOPS_PREFERENCES,
   rigger: CODEX_MAIN_PREFERENCES,

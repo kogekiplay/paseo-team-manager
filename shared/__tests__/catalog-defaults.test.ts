@@ -37,6 +37,9 @@ const codex = catalogEntry("codex", [
 ], {
   controls: [{ type: "select", key: "service_tier", label: "Speed", choices: [{ value: "default", label: "Default" }] }],
 });
+const legacyAstraDefault = { ...codex, models: [
+  { ...codex.models[1], isDefault: true }, { ...codex.models[0], isDefault: false },
+] };
 const antigravity = catalogEntry("antigravity", [
   { id: "gemini-4-neon", label: "Neon", isDefault: true, thinkingOptions: [thinking("high", true), thinking("medium"), thinking("xhigh")] },
   { id: "gemini-4-carbon", label: "Carbon", thinkingOptions: [thinking("high", true)] },
@@ -206,10 +209,7 @@ test("the brand icon is a valid self-contained inline SVG", () => {
 
 test("ordinary roles use Sol on legacy Codex even when Astra is the catalog default", () => {
   const [preset] = createDefaultPresets();
-  const legacyCodex = { ...codex, models: [
-    { ...codex.models[1], isDefault: true }, { ...codex.models[0], isDefault: false },
-  ] };
-  const { resolved } = resolvePresetMembers(preset, [legacyCodex, antigravity]);
+  const { resolved } = resolvePresetMembers(preset, [legacyAstraDefault, antigravity]);
   const byRole = new Map(resolved.map((item) => [item.member.roleId, item]));
   for (const role of ["backend", "reviewer", "qa"]) {
     assert.deepEqual(byRole.get(role)?.resolvedPool, [{
@@ -247,12 +247,14 @@ test("Blender roles and aliases resolve ordered pools on modern, legacy and Clau
   };
   function checkPools(providers: ProviderCatalogEntry[], expected: Record<string, string[][]>) {
     const { resolved } = resolvePresetMembers(preset, providers);
-    for (const { configured, member, resolvedPool, status } of resolved) {
+    for (const { configured, member, resolvedPool, status, fallbackReason } of resolved) {
       const { roleId } = member;
       assert.equal(status, "auto-matched", roleId);
+      assert.equal(fallbackReason, null, roleId);
       assert.equal(member.modeId, "", roleId);
-      assert.deepEqual(resolvedPool.map(({ provider, model, thinkingOptionId, modeId }) =>
-        [provider, model, thinkingOptionId, modeId]), expected[roleId], roleId);
+      assert.deepEqual(resolvedPool, expected[roleId].map(([provider, model, thinkingOptionId, modeId]) => ({
+        provider, model, thinkingOptionId, modeId, features: provider === "codex" ? { service_tier: "default" } : {},
+      })), roleId);
       assert.deepEqual(getMemberModelSpecs(member), resolvedPool);
       for (const alias of aliases[roleId]) {
         const result = resolveTeamMember({ ...configured, roleId: alias, modeId: "full-access" }, providers);
@@ -270,7 +272,7 @@ test("Blender roles and aliases resolve ordered pools on modern, legacy and Clau
   const neon = ["antigravity", "gemini-4-neon", "high", ""];
   const carbon = ["antigravity", "gemini-4-carbon", "high", ""];
   checkPools([claude, antigravity, modernCodex], {
-    modeler: [astra], lookdev: [neon], rigger: [astra], concept: [neon],
+    modeler: [astra], lookdev: [astra, neon], rigger: [astra], concept: [neon],
     "art-director": [["codex", "gpt-6.3-astra", "max", ""], carbon],
     exporter: [["codex", "gpt-6-luna", "high", ""]],
     "scene-scout": [["antigravity", "gemini-4-hydrogen", "medium", ""]],
@@ -280,7 +282,7 @@ test("Blender roles and aliases resolve ordered pools on modern, legacy and Clau
   const legacyGemini = { ...antigravity, models: antigravity.models.filter(({ id }) => !/neon|hydrogen/.test(id)) };
   const sol = ["codex", "auto/gpt-6.2-sol", "xhigh", ""];
   checkPools([legacyCodex, legacyGemini], {
-    modeler: [sol], lookdev: [carbon], rigger: [sol], concept: [carbon],
+    modeler: [sol], lookdev: [sol, carbon], rigger: [sol], concept: [carbon],
     "art-director": [["codex", "auto/gpt-6.2-astra", "xhigh", ""], carbon],
     exporter: [["codex", "auto/gpt-6.2-sol", "high", ""]],
     "scene-scout": [["antigravity", "gemini-4-argon", "medium", ""]],
@@ -292,6 +294,21 @@ test("Blender roles and aliases resolve ordered pools on modern, legacy and Clau
     modeler: [sonnet], lookdev: [sonnet], rigger: [sonnet], concept: [sonnet],
     "art-director": [sonnet], exporter: [haiku], "scene-scout": [haiku],
   });
+});
+
+test("lookdev skips legacy Astra and keeps only available Codex and Antigravity slots", () => {
+  const lookdev = createDefaultPresets()[1].members.find(({ roleId }) => roleId === "lookdev");
+  assert.ok(lookdev);
+  const neonOnly = { ...antigravity, models: [antigravity.models[0]] };
+  const modernCodex = { ...codex, models: [...legacyAstraDefault.models, { ...codex.models[1], id: "auto/gpt-6.3-astra" }] };
+  const sol = { provider: "codex", model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" } };
+  const astra = { ...sol, model: "auto/gpt-6.3-astra" };
+  const neon = { provider: "antigravity", model: "gemini-4-neon", thinkingOptionId: "high", modeId: "", features: {} };
+
+  assert.deepEqual(resolveTeamMember(lookdev, [neonOnly, modernCodex]).resolvedPool, [astra, neon]);
+  assert.deepEqual(resolveTeamMember(lookdev, [legacyAstraDefault, neonOnly]).resolvedPool, [sol, neon]);
+  assert.deepEqual(resolveTeamMember(lookdev, [legacyAstraDefault]).resolvedPool, [sol]);
+  assert.deepEqual(resolveTeamMember(lookdev, [neonOnly]).resolvedPool, [neon]);
 });
 
 test("Blender matching allows legacy Astra only in the visual advisor pool and never picks Fable", () => {
