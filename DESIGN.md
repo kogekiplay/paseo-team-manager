@@ -96,10 +96,10 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `backend` | 后端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
 | `frontend` | 前端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
-| `advisor` | 架构顾问 | `auto`，首选 `antigravity/gemini-4-carbon`，候选 `codex/auto/gpt-6.2-astra` | Carbon `high`，Astra `xhigh` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
-| `devops` | 运维与部署 | `auto`，首选 `codex/auto/gpt-6.2-sol` | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
+| `advisor` | 架构顾问 | `auto`，首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra`），候选 `antigravity/gemini-4-carbon` | Astra 首选 `xhigh`，Carbon 首选 `high` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
+| `devops` | 运维与部署 | `auto`，首选 Codex 最新 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
 
-架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位。两个目标均不可用时，按 Antigravity、Codex、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
+架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位。两个目标均不可用时，按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
 
 运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`ops`、`sre`、`deploy`、`release` 和 `infra` 共用运维角色的模型匹配偏好。无就绪的 Codex 模型时优先使用 Claude、Antigravity，再考虑其他就绪提供方，自动匹配排除 Astra 和 Fable。
 
@@ -113,7 +113,7 @@
 
 3 个按需角色默认关闭。预设用 `enabled` 区分常驻与按需角色，指挥按任务或用户要求调用按需角色。
 
-v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。指挥提示词对 Astra、Fable 等高成本实例施加跨角色软限制，单指挥默认最多同时运行一个，Carbon × 2 和 Carbon + Astra 均允许。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
+v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。指挥提示词对 Astra、Fable 等高成本实例施加跨角色软限制，单指挥默认最多同时运行一个，Astra + Carbon 和 Carbon × 2 均允许。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
 
 ---
 
@@ -168,7 +168,8 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 
 - `server.registerSettings(teamSettings)` 订阅设置并保留最后有效快照。两类生命周期钩子在尚无有效设置时暂停注入。
 - `server/provider-catalog-cache.ts` 按规范化 `cwd` 缓存目录和抓取时间，最多 32 个作用域。钩子最多等 2 秒，随后取当前目录的缓存。提供方通知和清理递增缓存代数，在途旧请求不能写回快照。目录 RPC 复用缓存和强制刷新路径。
-- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。常规自动选型排除 Astra 和 Fable，仅顾问点名的 Astra 可进入顾问自动池。默认模型选择复用 `pickCatalogDefaultModel` 与 `isAntigravityNativeModel`。目录控件只校验实际采集的默认模型，非默认模型保留显式特性。
+- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。自动匹配依次查找各偏好家族，在直连和 `auto/` 路由中按数字版本择新，同版本优先精确 ID。常规自动选型排除 Astra 和 Fable，顾问自动池允许指定的 Astra 家族。默认模型选择复用 `pickCatalogDefaultModel` 与 `isAntigravityNativeModel`。
+- 显式模型在同一就绪提供方缺失或不可选时，按家族匹配可用版本。自定义路由优先本前缀，其次尝试直连和 `auto/`。替换槽位清空 `modeId`，仅保留新模型支持的思考等级。目录控件只校验实际采集的默认模型，其他模型保留显式特性。重复目标优先保留精确槽位，多个替换目标相同时保留第一个。有效池包含替换时返回 `fallback-host`，通过 `fallbackReason` 说明原模型与替换模型。仅丢弃不可用槽位且仍有精确匹配时返回 `explicit`。
 - `server.addHook("agent.create.before", ...)`:
   - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:

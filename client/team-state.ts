@@ -381,6 +381,7 @@ const THINKING_ZH_MAP: Readonly<Record<Str, Str>> = {
   max: "最大",
   maximum: "最大",
   ultra: "Ultra",
+  persistent: "持久",
   minimal: "最低",
   none: "无",
 };
@@ -582,6 +583,7 @@ const MAX_THINKING_IDS = new Set([
   "max",
   "maximum",
   "ultra",
+  "persistent",
 ]);
 
 export function resolveProviderBrandKey(provider: Str): Str {

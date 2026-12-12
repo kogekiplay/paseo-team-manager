@@ -347,6 +347,9 @@ describe("dynamic provider label localization", () => {
     assert.equal(localizeThinkingLabel("xhigh", "Extra High", "zh-CN"), "极高");
     assert.equal(localizeThinkingLabel("max", "Max", "zh-CN"), "最大");
     assert.equal(localizeThinkingLabel("ultra", "Ultra", "zh-CN"), "Ultra");
+    assert.equal(localizeThinkingLabel("persistent", "persistent", "zh-CN"), "持久");
+    assert.equal(localizeThinkingLabel("persistent", "Persistent", "zh-CN"), "持久");
+    assert.equal(localizeThinkingLabel("persistent", "persistent", "en"), "persistent");
     assert.equal(localizeThinkingLabel("minimal", "Minimal", "zh-CN"), "最低");
     assert.equal(localizeThinkingLabel("none", "None", "zh-CN"), "无");
     assert.equal(localizeThinkingLabel("xhigh", "Extra High", "en"), "Extra High");
@@ -527,10 +530,11 @@ describe("brand SVG icon and host auto-match helpers", () => {
     assert.equal(lockedFrontend?.model, "gemini-4-neon");
     assert.equal(lockedFrontend?.modeId, "");
     assert.equal(lockedAdvisor?.enabled, true);
-    assert.equal(lockedAdvisor?.provider, "antigravity");
-    assert.equal(lockedAdvisor?.model, "gemini-4-neon");
+    assert.equal(lockedAdvisor?.provider, "codex");
+    assert.equal(lockedAdvisor?.model, "auto/gpt-6.2-sol");
     assert.equal(lockedAdvisor?.thinkingOptionId, "xhigh");
     assert.equal(lockedAdvisor?.modeId, "");
+    assert.deepEqual(lockedAdvisor?.features, { service_tier: "default" });
     assert.equal(lockedDevops?.enabled, true);
     assert.equal(lockedDevops?.maxConcurrency, 1);
     assert.equal(lockedDevops?.provider, "codex");
@@ -683,6 +687,7 @@ describe("semantic model spec pills and model pool helpers", () => {
       ["xhigh", "max"],
       ["max", "max"],
       ["ultra", "max"],
+      ["persistent", "max"],
       ["high", "high"],
       ["medium", "standard"],
       ["low", "standard"],
@@ -705,6 +710,45 @@ describe("semantic model spec pills and model pool helpers", () => {
         `Expected ${thinkingId} -> ${expectedTier}`,
       );
     }
+
+    // Persistent thinking pill gets max-tier styling and localized Chinese label
+    const persistentZhPills = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        thinkingOptionId: "persistent",
+        modeId: "",
+        features: { service_tier: "default" },
+      },
+      "zh-CN",
+    );
+    assert.deepEqual(
+      persistentZhPills.find((p) => p.kind === "thinking"),
+      {
+        key: "thinking:persistent",
+        kind: "thinking",
+        label: "持久",
+        thinkingTier: "max",
+      },
+    );
+    const persistentEnPills = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        thinkingOptionId: "persistent",
+        modeId: "",
+      },
+      "en",
+    );
+    assert.deepEqual(
+      persistentEnPills.find((p) => p.kind === "thinking"),
+      {
+        key: "thinking:persistent",
+        kind: "thinking",
+        label: "persistent",
+        thinkingTier: "max",
+      },
+    );
 
     // Mode tones & elevated flag compatibility
     const modeCases: ReadonlyArray<
@@ -1087,7 +1131,6 @@ describe("semantic model spec pills and model pool helpers", () => {
           {
             id: "auto/gpt-6.2-sol",
             label: "GPT-6.2 Sol",
-            isDefault: true,
             thinkingOptions: [
               { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
@@ -1099,6 +1142,16 @@ describe("semantic model spec pills and model pool helpers", () => {
             thinkingOptions: [
               { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "gpt-6.3-astra",
+            label: "GPT-6.3 Astra",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+              { id: "persistent", label: "Persistent" },
             ],
           },
         ],
@@ -1124,17 +1177,18 @@ describe("semantic model spec pills and model pool helpers", () => {
 
     const lockedAdvisor = locked.members.find((m) => m.roleId === "advisor");
     assert.ok(lockedAdvisor);
-    assert.equal(lockedAdvisor.provider, "antigravity");
-    assert.equal(lockedAdvisor.model, "gemini-4-carbon");
-    assert.equal(lockedAdvisor.thinkingOptionId, "high");
+    assert.equal(lockedAdvisor.provider, "codex");
+    assert.equal(lockedAdvisor.model, "gpt-6.3-astra");
+    assert.equal(lockedAdvisor.thinkingOptionId, "xhigh");
     assert.equal(lockedAdvisor.modeId, "");
+    assert.deepEqual(lockedAdvisor.features, { service_tier: "default" });
     assert.deepEqual(lockedAdvisor.additionalModels, [
       {
-        provider: "codex",
-        model: "auto/gpt-6.2-astra",
-        thinkingOptionId: "xhigh",
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
         modeId: "",
-        features: { service_tier: "default" },
+        features: {},
       },
     ]);
 
@@ -1148,10 +1202,12 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lockedDevops.modeId, "");
     assert.deepEqual(lockedDevops.features, { service_tier: "default" });
 
-    // Duplicating a preset with a multi-model pool deep-copies candidate features
+    // Duplicating a preset with a multi-model pool deep-copies primary and candidate features
     const duplicated = duplicatePreset([locked], locked.id, "Copy");
     assert.ok(duplicated);
     const dupAdvisor = duplicated.created.members.find((m) => m.roleId === "advisor");
+    assert.deepEqual(dupAdvisor?.features, lockedAdvisor.features);
+    assert.notEqual(dupAdvisor?.features, lockedAdvisor.features);
     assert.deepEqual(dupAdvisor?.additionalModels, lockedAdvisor.additionalModels);
     assert.notEqual(
       dupAdvisor?.additionalModels?.[0]?.features,
@@ -1172,6 +1228,175 @@ describe("semantic model spec pills and model pool helpers", () => {
     const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
     assert.equal(autoDevops?.enabled, true);
     assert.equal(autoDevops?.maxConcurrency, 1);
+  });
+
+  it("applyResolvedFallbackToMember saves full same-family substituted model pool, keeps maxConcurrency, and clears modeId on replaced slots", () => {
+    const upgradedCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [
+          { id: "auto", label: "Auto" },
+          { id: "full-access", label: "Full Access" },
+        ],
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            label: "GPT-6.3 Astra",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+              { id: "persistent", label: "Persistent" },
+            ],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [
+          { id: "plan", label: "Plan" },
+          { id: "full-access", label: "Full Access" },
+        ],
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini 4 Carbon",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+        controls: [],
+      },
+    ];
+
+    // Case 1: Primary slot substituted (codex/gpt-6.2-astra -> codex/gpt-6.3-astra)
+    const primaryRetiredPreset = TeamPresetSchema.parse({
+      ...DEFAULT_TEAM_SETTINGS.presets[0],
+      members: [
+        {
+          id: "advisor",
+          roleId: "advisor",
+          name: "Advisor",
+          enabled: true,
+          maxConcurrency: 3,
+          provider: "codex",
+          model: "gpt-6.2-astra",
+          thinkingOptionId: "xhigh",
+          modeId: "full-access",
+          features: { service_tier: "default" },
+          additionalModels: [
+            {
+              provider: "antigravity",
+              model: "gemini-4-carbon",
+              thinkingOptionId: "high",
+              modeId: "full-access",
+              features: {},
+            },
+          ],
+        },
+      ],
+    });
+    const primaryRes = resolvePresetMembers(primaryRetiredPreset, upgradedCatalog);
+    const primaryFallback = primaryRes.resolved[0];
+    assert.equal(primaryFallback.status, "fallback-host");
+    assert.ok(primaryFallback.fallbackReason?.includes("gpt-6.2-astra"));
+    assert.ok(primaryFallback.fallbackReason?.includes("gpt-6.3-astra"));
+
+    const appliedPrimary = applyResolvedFallbackToMember(
+      primaryRetiredPreset,
+      primaryFallback,
+    );
+    assert.equal(TeamPresetSchema.safeParse(appliedPrimary).success, true);
+    const savedPrimary = appliedPrimary.members[0];
+    assert.equal(savedPrimary.maxConcurrency, 3);
+    assert.equal(savedPrimary.provider, "codex");
+    assert.equal(savedPrimary.model, "gpt-6.3-astra");
+    assert.equal(savedPrimary.thinkingOptionId, "xhigh");
+    assert.equal(savedPrimary.modeId, "");
+    assert.deepEqual(savedPrimary.features, { service_tier: "default" });
+    assert.deepEqual(savedPrimary.additionalModels, [
+      {
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
+        modeId: "full-access",
+        features: {},
+      },
+    ]);
+
+    // Case 2: Candidate slot substituted (codex/auto/gpt-6.2-astra -> codex/gpt-6.3-astra)
+    const candidateRetiredPreset = TeamPresetSchema.parse({
+      ...DEFAULT_TEAM_SETTINGS.presets[0],
+      members: [
+        {
+          id: "advisor",
+          roleId: "advisor",
+          name: "Advisor",
+          enabled: true,
+          maxConcurrency: 4,
+          provider: "antigravity",
+          model: "gemini-4-carbon",
+          thinkingOptionId: "high",
+          modeId: "full-access",
+          features: {},
+          additionalModels: [
+            {
+              provider: "codex",
+              model: "auto/gpt-6.2-astra",
+              thinkingOptionId: "xhigh",
+              modeId: "full-access",
+              features: { service_tier: "default" },
+            },
+          ],
+        },
+      ],
+    });
+    const candidateRes = resolvePresetMembers(candidateRetiredPreset, upgradedCatalog);
+    const candidateFallback = candidateRes.resolved[0];
+    assert.equal(candidateFallback.status, "fallback-host");
+    assert.ok(candidateFallback.fallbackReason?.includes("auto/gpt-6.2-astra"));
+    assert.ok(candidateFallback.fallbackReason?.includes("gpt-6.3-astra"));
+
+    const appliedCandidate = applyResolvedFallbackToMember(
+      candidateRetiredPreset,
+      candidateFallback,
+    );
+    assert.equal(TeamPresetSchema.safeParse(appliedCandidate).success, true);
+    const savedCandidate = appliedCandidate.members[0];
+    assert.equal(savedCandidate.maxConcurrency, 4);
+    assert.equal(savedCandidate.provider, "antigravity");
+    assert.equal(savedCandidate.model, "gemini-4-carbon");
+    assert.equal(savedCandidate.thinkingOptionId, "high");
+    assert.equal(savedCandidate.modeId, "full-access");
+    assert.deepEqual(savedCandidate.additionalModels, [
+      {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        thinkingOptionId: "xhigh",
+        modeId: "",
+        features: { service_tier: "default" },
+      },
+    ]);
   });
 });
 

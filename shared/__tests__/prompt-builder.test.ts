@@ -50,7 +50,7 @@ test("the commander gets copyable native tool parameters for enabled members", (
   const [preset] = createDefaultPresets();
   const [codex, antigravity] = catalog;
   const resolvedMembers = resolvePresetMembers(preset, [
-    { ...codex, models: [...codex.models, { ...codex.models[0], id: "auto/gpt-6.2-astra", isDefault: false }] },
+    { ...codex, models: [...codex.models, { ...codex.models[0], id: "gpt-6.3-astra", isDefault: false }] },
     { ...antigravity, models: [...antigravity.models, { ...antigravity.models[0], id: "gemini-4-carbon", isDefault: false }] },
   ]).resolved;
   const prompt = buildCommanderPrompt({ preset, resolvedMembers, cwd: "/tmp/project", workspaceId: "ws-123" });
@@ -79,8 +79,8 @@ test("the commander gets copyable native tool parameters for enabled members", (
     recommendedTitlePrefix: "[frontend] ",
   });
   assert.deepEqual(advisor, {
-    provider: "antigravity/gemini-4-carbon",
-    settings: { thinkingOptionId: "high" },
+    provider: "codex/gpt-6.3-astra",
+    settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
     labels: { "paseo-team-manager.role": "advisor", "paseo-team-manager.preset": "default-fullstack" },
     recommendedTitlePrefix: "[advisor] ",
   });
@@ -97,7 +97,7 @@ test("the commander gets copyable native tool parameters for enabled members", (
   for (const text of ["按任务或用户要求启用。", "reviewer", "qa", "explorer"]) assert.ok(onDemand.includes(text));
   assert.doesNotMatch(onDemand, /`devops`/);
   const advisorText = core.split("#### 架构顾问")[1].split("#### 运维与部署")[0];
-  assert.match(advisorText, /`\n\n候选模型池.*\n- 候选 2：`\{"provider":"codex\/auto\/gpt-6\.2-astra","settings":\{"thinkingOptionId":"xhigh","features":\{"service_tier":"default"\}\}\}`/);
+  assert.match(advisorText, /`\n\n候选模型池.*\n- 候选 2：`\{"provider":"antigravity\/gemini-4-carbon","settings":\{"thinkingOptionId":"high"\}\}`/);
   assert.equal([...prompt.matchAll(/^- 候选 /gm)].length, 1);
   for (const text of ["create_agent", "send_agent_prompt", "team_get_roster", "Subagents", "worktree", "严禁循环轮询 `get_agent_status`"]) {
     assert.ok(prompt.includes(text));
@@ -171,7 +171,7 @@ test("the commander gets role capacity, dispatch and worktree guidance with a hi
   assert.match(prompt, /可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享/);
   assert.match(prompt, /禁止子智能体并发 `git commit` 或安装依赖/);
   assert.match(prompt, /文件重叠、构建测试锁冲突或多方案竞争实现时.*`create_workspace\(isolation: "worktree"\)`.*审查合入/);
-  assert.match(prompt, /单指挥默认至多同时运行 1 个高成本实例（允许 Carbon × 2 或 Carbon \+ Astra），仅用户本轮明确点名要求并行多个高成本实例时，才可在不超过该角色并行上限的前提下执行/);
+  assert.match(prompt, /单指挥默认至多同时运行 1 个高成本实例（允许 Astra \+ Carbon 或 Carbon × 2），仅用户本轮明确点名要求并行多个高成本实例时，才可在不超过该角色并行上限的前提下执行/);
 });
 
 test("the commander keeps completion callbacks one-way and stops acknowledgement loops", () => {

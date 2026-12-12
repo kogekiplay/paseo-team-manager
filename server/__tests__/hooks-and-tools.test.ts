@@ -74,6 +74,25 @@ test("create fills an explicit permission mode for a ready model and omits it on
   assert.equal(callerFallback, undefined);
 });
 
+test("create applies a replacement advisor slot's settings without copying its old permission mode", () => {
+  const [preset] = createDefaultPresets();
+  const advisor = {
+    ...preset.members[2], provider: "codex", model: "auto/gpt-6.2-astra", modeId: "full-access",
+    thinkingOptionId: "xhigh", features: { service_tier: "default" },
+  };
+  const configured = parseTeamSettings({ presets: [{ ...preset, members: [advisor] }] });
+  const model = "gpt-6.3-astra";
+  const catalog = [{ ...codexCatalog[0], models: [{ ...codexCatalog[0].models[0], id: model }] }];
+  for (const requestedModel of [undefined, model]) {
+    const result = applyAgentCreateBefore({
+      config: { provider: "codex", cwd, model: requestedModel }, metadata: { [METADATA_KEYS.roleId]: "advisor" },
+    }, configured, homeDir, catalog);
+    assert.deepEqual(result?.config, {
+      provider: "codex", cwd, model, thinkingOptionId: "xhigh", providerOptions: { service_tier: "default" },
+    });
+  }
+});
+
 test("create preserves explicit options and chooses the metadata role and preferred preset", () => {
   const [preset] = createDefaultPresets();
   const backend = { ...preset.members[0], model: "auto/gpt-6.1-terra", features: { service_tier: "default", trace: true } };
@@ -352,7 +371,11 @@ test("create matches exact models before provider order and applies only the cho
 
 test("roster outputs candidate text and preserves the same pool in tool results and snapshots", async () => {
   const providers: ProviderCatalogEntry[] = [
-    { ...codexCatalog[0], models: [...codexCatalog[0].models, { ...codexCatalog[0].models[0], id: "auto/gpt-6.2-astra" }] },
+    { ...codexCatalog[0], models: [
+      ...codexCatalog[0].models,
+      { ...codexCatalog[0].models[0], id: "auto/gpt-6.2-astra", isDefault: false },
+      { ...codexCatalog[0].models[0], id: "gpt-6.3-astra", isDefault: false },
+    ] },
     {
       ...codexCatalog[0], provider: "antigravity", label: "Antigravity", controls: [],
       models: [{ id: "gemini-4-carbon", label: "Carbon", thinkingOptions: [{ id: "high", label: "High" }] }],
@@ -369,8 +392,8 @@ test("roster outputs candidate text and preserves the same pool in tool results 
   });
   const { members, resolvedMembers } = result.structuredContent as { members: RosterSnapshot["members"]; resolvedMembers: RosterSnapshot["members"] };
   const pool = [
+    { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" } },
     { provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "", features: {} },
-    { provider: "codex", model: "auto/gpt-6.2-astra", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" } },
   ];
   assert.deepEqual(members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
   assert.deepEqual(resolvedMembers, members);
@@ -378,7 +401,7 @@ test("roster outputs candidate text and preserves the same pool in tool results 
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot, snapshots[0]);
   assert.match(result.text ?? "", /架构顾问（`advisor`，常驻，auto-matched）/);
   assert.match(result.text ?? "", /代码审查官（`reviewer`，按需，auto-matched）/);
-  assert.match(result.text ?? "", /- 候选 2：`\{"provider":"codex\/auto\/gpt-6\.2-astra","settings":\{"thinkingOptionId":"xhigh","features":\{"service_tier":"default"\}\}\}`/);
+  assert.match(result.text ?? "", /- 候选 2：`\{"provider":"antigravity\/gemini-4-carbon","settings":\{"thinkingOptionId":"high"\}\}`/);
   assert.doesNotMatch(result.text ?? "", /"modeId"/);
 });
 
