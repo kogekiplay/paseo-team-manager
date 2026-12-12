@@ -6,7 +6,7 @@ import {
   type SessionMemberOverridesMap,
 } from "../settings.ts";
 
-const [preset] = createDefaultPresets();
+const [preset, modelingPreset] = createDefaultPresets();
 const [backend, frontend, advisor, devops, reviewer] = preset.members;
 
 test("member concurrency defaults to one and the schema accepts only integers from one to six", () => {
@@ -63,6 +63,7 @@ test("v5 migration fills saved members with one while new built-in defaults opt 
       ...members.slice(3).map((member) => ({ ...member, maxConcurrency: 1 })),
     ] },
     { ...original.presets[1], members: [original.presets[1].members[0], { ...members[1], maxConcurrency: 1 }] },
+    modelingPreset,
   ] });
   assert.ok(members.every((member) => !Object.hasOwn(member, "maxConcurrency")));
   assert.strictEqual(migrateTeamSettings(migrated, 5), migrated);
@@ -96,7 +97,7 @@ test("v6 migration inserts DevOps after Advisor, then falls back to Frontend or 
     assert.deepEqual(migrated.presets[0].members, [...saved.slice(0, insertAt), devops, ...saved.slice(insertAt)]);
     assert.strictEqual(migrated.presets[1], custom);
     assert.strictEqual(migrateTeamSettings(migrated, 6), migrated);
-    assert.strictEqual(migrateTeamSettings(original, 7), original);
+    assert.deepEqual(migrateTeamSettings(original, 7), { presets: [...original.presets, modelingPreset] });
   }
 });
 
@@ -107,7 +108,7 @@ test("v6 migration preserves existing DevOps and Ops roles regardless of case", 
       provider: "claude", model: "claude-sonnet", modeId: "plan", features: { trace: true },
     };
     const original = { presets: [{ ...preset, members: [backend, advisor, existing] }] };
-    assert.strictEqual(migrateTeamSettings(original, 6), original);
+    assert.deepEqual(migrateTeamSettings(original, 6), { presets: [...original.presets, modelingPreset] });
   }
 });
 
@@ -117,7 +118,10 @@ test("v6 migration reserves DevOps IDs without filling missing saved concurrency
   const builtIn = { ...preset, members: [savedBackend, savedFrontend, reviewer] };
   const original = { presets: [builtIn] };
   const snapshot = structuredClone(original);
-  const expected = { presets: [{ ...builtIn, members: [savedBackend, savedFrontend, { ...devops, id: "devops-3" }, reviewer] }] };
+  const expected = { presets: [
+    { ...builtIn, members: [savedBackend, savedFrontend, { ...devops, id: "devops-3" }, reviewer] },
+    modelingPreset,
+  ] };
   const migrated = migrateTeamSettings(original, 6);
   assert.deepEqual(migrated, expected);
   assert.deepEqual(migrateTeamSettings(original, 6), expected);

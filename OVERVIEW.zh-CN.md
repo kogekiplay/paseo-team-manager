@@ -11,24 +11,29 @@ Paseo 团队管理（Paseo Team Manager）为 Paseo 顶层对话自动注入团�
 
 ### 零配置跨环境宿主机自适应与单角色多模型池
 
-内置的全栈开发团队模板包含 7 个角色，按「常驻 / 按需」分组管理（常驻角色为 `backend`、`frontend`、按角色指令保持只读的架构顾问 / 第二意见角色 `advisor`，以及负责将验收通过的项目构建、打包、发布与部署上线并执行健康检查与回滚验证的运维与部署角色 `devops`；按需角色为 `reviewer`、`qa`、`explorer`），默认对所有角色采用「自动匹配宿主机（`auto`）」。运行时会根据当前宿主机实际已启用且就绪的模型提供方目录，自动为每个角色匹配最适合的真实可用模型、思考深度与宿主机支持的特性选项：
+插件开箱提供 2 套内置团队预设，所有角色默认采用「自动匹配宿主机（`auto`）」：
+
+- **全栈开发团队（`default-fullstack`，默认预设）**：包含 7 个角色，按「常驻 / 按需」分组管理（常驻角色为 `backend`、`frontend`、按角色指令保持只读的架构顾问 / 第二意见角色 `advisor`，以及负责将验收通过的项目构建、打包、发布与部署上线并执行健康检查与回滚验证的运维与部署角色 `devops`；按需角色为 `reviewer`、`qa`、`explorer`）。
+- **3D 建模团队（`default-3d-modeling`）**：面向 Blender 3D 建模、材质灯光、多模态双模型视觉评审与 GLB/FBX/OBJ/STL 资产导出，内置单活跃 Blender 场景与 `.blend` 文件防并发写冲突规范；包含 4 个常驻角色（几何建模师 `modeler`、材质灯光师 `lookdev`、只读多模态视觉顾问 `art-director`、导出与验收 `exporter`）与 3 个按需角色（绑定与动画师 `rigger`、概念与参考设计 `concept`、只读场景侦察员 `scene-scout`），可在输入框选择器中切换或通过 `/team preset default-3d-modeling` 启用。
+
+运行时会根据当前宿主机实际已启用且就绪的模型提供方目录，自动为每个角色匹配最适合的真实可用模型、思考深度与宿主机支持的特性选项：
 
 - 兼容 Magpie 路由组、原生 Codex、Claude Code、Antigravity 以及宿主机上配置的其他第三方模型提供方，开箱即用。
 - 支持为单个角色配置多模型池（1 个首选模型 + 最多 5 个候选模型，可跨模型提供方并各自独立配置思考深度、会话模式与动态特性选项），并在设置页、团队状态面板与时间线展开名册卡片中统一以语义胶囊标签清晰呈现。
-- 当宿主机同时就绪 Codex Astra 与 Antigravity Carbon 时，`advisor` 自动匹配默认解析为双模型池：首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`，优先使用最高推理深度：支持时选 `max`，否则回退 `xhigh`），候选 `antigravity/gemini-4-carbon`；在其他宿主机上则静默回退至常规高性价比模型。
-- `backend`、`reviewer`、`qa` 在自动匹配时优先匹配最新 Codex Astra 6.3 及更新版（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`），在无 6.3 的旧宿主机上自然退回 Codex 最新 Sol（如 `codex/gpt-6.2-sol` 或 `codex/auto/gpt-6.2-sol`），或自动适配其他就绪提供方。
-- `devops`（运维与部署）默认开启，并发上限为 `1`（与 `qa` 一致，防止并发上线冲突），自动匹配优先选择低成本轻量模型：Codex 优先匹配 `codex/gpt-6-luna` 或 `codex/auto/gpt-6-luna`，依次回退至 Terra、Sol 与 Astra 6.3 及更新版；在无可用 Codex 模型的宿主机上自动适配 Claude Haiku、Antigravity Hydrogen / Argon 等轻量模型。
+- 当宿主机同时就绪 Codex Astra 与 Antigravity Carbon 时，`advisor` 与 `art-director` 自动匹配均默认解析为双模型池：首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`，优先使用最高推理深度：支持时选 `max`，否则回退 `xhigh`），候选 `antigravity/gemini-4-carbon`；在其他宿主机上则静默回退至常规高性价比模型。
+- 主力编码与建模角色（`backend`、`reviewer`、`qa`、`modeler`、`rigger`）在自动匹配时优先匹配最新 Codex Astra 6.3 及更新版（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`），在无 6.3 的旧宿主机上自然退回 Codex 最新 Sol（如 `codex/gpt-6.2-sol` 或 `codex/auto/gpt-6.2-sol`），或自动适配其他就绪提供方；界面与视觉角色（`frontend`、`lookdev`、`concept`）优先匹配 Antigravity Neon（`gemini-4-neon`），回退 Carbon 或其他就绪提供方。
+- `devops`（运维与部署）与 `exporter`（导出与验收）默认开启且并发上限为 `1`（与 `qa`、`rigger` 一致，防止并发上线、导出或绑定冲突），自动匹配优先选择低成本轻量模型：Codex 优先匹配 `codex/gpt-6-luna` 或 `codex/auto/gpt-6-luna`，依次回退至 Terra、Sol 与 Astra 6.3 及更新版；在无可用 Codex 模型的宿主机上自动适配 Claude Haiku、Antigravity Hydrogen / Argon 等轻量模型。只读侦察角色（`explorer` 与 `scene-scout`）优先匹配 Antigravity Hydrogen / Argon。
 - 自动匹配兼容直连模型 ID 与 `auto/` 路由前缀并按同家族版本号自动择新，常规自动匹配仅拦截 `fable`、旧版 `6.0-6.2 astra` 及版本不明的 `astra` 等超高成本模型（即使其为提供方默认模型），并仅在宿主机提供方真实支持 `service_tier` 时附带 `service_tier: "default"`。
-- 会话权限模式（`modeId`）在自动匹配、同家族顺延替换与跨提供方回退时始终保持未设置（继承宿主机默认权限），仅在用户为选定提供方显式配置且模型未发生替换时才会生效，绝不自动提升权限；若希望由权限模式强制约束 `advisor` 只读，可为其锁定具体模型提供方并显式选择只读或计划模式。
+- 会话权限模式（`modeId`）在自动匹配、同家族顺延替换与跨提供方回退时始终保持未设置（继承宿主机默认权限），仅在用户为选定提供方显式配置且模型未发生替换时才会生效，绝不自动提升权限；若希望由权限模式强制约束 `advisor` 或 `art-director` 只读，可为其锁定具体模型提供方并显式选择只读或计划模式。
 - 若显式配置的已下架模型或锁定模型在当前宿主机不可用，运行时会优先在同一就绪提供方内自动顺延至同家族最新版本（清空被替换槽位的权限模式并给出回退提示），或顺延使用池内下一个就绪候选模型、回退至当前宿主机可用模型（或调用方模型提供方），不会破坏原有保存配置，并在设置页提供一键「采用回退配置」操作。
-- 从旧版本升级时，既有预设会自动平滑迁移，同时完整保留所有既有用户配置。
+- 从旧版本升级时，既有预设会自动平滑迁移，并自动追加 `default-3d-modeling` 预设而不改变原有默认预设（`defaultPresetId`）及既有用户配置。
 
 ### 同角色同模型并行与分级 Worktree 隔离
 
-每个角色均可独立配置 `1` 至 `6` 个并行实例上限（内置默认：`backend`、`frontend`、`advisor`、`reviewer` 为 `2`，`explorer` 为 `3`，`devops` 与 `qa` 为 `1` 以防止并发上线与测试冲突；从旧版本升级的既有预设自动保持 `1` 以兼容原有行为）：
+每个角色均可独立配置 `1` 至 `6` 个并行实例上限（内置默认：`backend`、`frontend`、`advisor`、`reviewer`、`modeler`、`lookdev`、`art-director`、`concept` 为 `2`，`explorer` 与 `scene-scout` 为 `3`，`devops`、`qa`、`exporter` 与 `rigger` 为 `1` 以防止并发上线、测试、绑定或导出冲突；从旧版本升级的既有预设自动保持 `1` 以兼容原有行为）：
 
 - 空闲优先复用、严格并发上限与同模型扩容：指挥在派发前通过 `team_get_roster` 读取各角色实时槽位（`runningCount`、`idleCount` 与 `availableSlots`），优先复用该角色已有空闲子智能体，仅在现有实例均忙碌且未达上限时按同角色同模型扩容。指挥严格遵守各角色配置的 `maxConcurrency` 上限，同一角色跨模型与 worktree 的运行中实例加上本轮复用与新建派发总数均不得超过设定上限，超出部分自动分批等待完成回调后再派发。
-- 分级工作区隔离：只读角色（`advisor`、`reviewer`、`explorer`）直接共享当前工作区并行执行；可写角色（`backend`、`frontend`、`qa`、`devops`）在文件范围严格互斥时优先共享当前工作区，若并行任务存在文件写入冲突则自动通过 Paseo `worktree` 隔离到独立工作树执行（`devops` 与 `qa` 默认单实例串行，可按需调整并行度）。
+- 分级工作区隔离与单场景 Blender 防冲突规范：只读角色（`advisor`、`reviewer`、`explorer`、`art-director`、`scene-scout`）直接共享当前工作区并行执行；软件开发可写角色（`backend`、`frontend`、`qa`、`devops`）在文件范围严格互斥时优先共享当前工作区，若并行任务存在文件写入冲突则自动通过 Paseo `worktree` 隔离到独立工作树执行（`devops` 与 `qa` 默认单实例串行，可按需调整并行度）。在 `default-3d-modeling` 中内置单活跃 Blender 场景防并发写冲突规范：建模与材质串行写入主场景，或各自产出独立 `bpy` 脚本/子资产 `.blend` 文件再按序合并（`append`/`link`），避免并发修改同一活跃场景或 `.blend` 文件。
 - 高成本模型默认单并发保护：单指挥高成本单并发保护仅针对 `fable`、旧版 `6.0-6.2 astra` 及版本不明的 `astra`（默认最多同时运行 1 个实例，避免意外并发消耗过多额度），而 `gpt-6.3-astra` 及更新版可按各角色并行上限正常并行。
 - 默认保留健康空闲子智能体：明确提醒指挥在任务完成后默认保留健康可复用的空闲（`idle`）子智能体以便后续复用上下文，无需每次任务结束都归档，仅在用户明确要求时才归档或销毁。
 - 跨 Worktree 实时可见性：团队状态面板同时订阅当前工作区会话以及本工作区指挥在外部 worktree 创建的子智能体，随 `running` / `idle` 状态变化与子会话启停自动静默刷新，实时呈现成员并行上限与槽位占用、多实例同角色分组以及 `Worktree` 目录标识；时间线中的可展开名册卡片同步展示运行中数量、成员并发槽位与外部 `Worktree` 提示，并完整兼容历史 v1 快照。
@@ -51,7 +56,7 @@ Paseo 团队管理（Paseo Team Manager）为 Paseo 顶层对话自动注入团�
 
 - 通用开关：控制团队管理总开关、新顶层会话自动启用指挥模式、输入框团队模式切换控件显示，以及创建角色子智能体时自动补齐默认参数。
 - 排除目录：支持 `~/...` 与绝对路径，位于排除目录中的顶层会话默认关闭指挥模式；提供 `~/Downloads` 一键快捷排除。
-- 团队模板管理：支持多套团队预设的创建、复制、删除与默认切换，支持配置「指挥禁止直接修改业务代码」开关和自定义指挥补充指令。
+- 团队模板管理：开箱内置 2 套团队预设（默认全栈开发团队 `default-fullstack` 与面向 Blender 3D 流程的 `default-3d-modeling`），支持多套团队预设的创建、复制、删除与默认切换，支持配置「指挥禁止直接修改业务代码」开关和自定义指挥补充指令。
 - 团队成员、多模型池、并发上限与宿主机自适应：支持角色在「常驻 / 按需」之间切换、为每个角色独立配置 `1–6` 最大并行实例数以及新增与删除自定义角色，可选择「自动匹配宿主机（推荐）」并实时以胶囊视图预览本机解析结果，也可手动配置多模型池（1 首选 + 最多 5 候选、跨提供方独立思考深度、会话模式及动态特性选项）；成员编辑器针对大型模型目录提供独立弹窗 `FlatList` 滚动选择器与实时搜索过滤，支持按展示名或完整模型 ID 筛选、多模型池已占用槽位标注提示以及离线或无可选模型时自动回退手动输入；支持一键「按当前宿主机锁定推荐模型」（含完整锁定双模型池）、「全部设为自动匹配」以及不可用模型的「采用回退配置」。
 - 注入指令实时预览：在设置页随时展开查看并一键复制基于宿主机实时解析模型生成的完整指挥系统指令。
 - 单会话模型覆盖、实时槽位与同步状态：通过 `team_update_member_model` 持久化当前会话的角色模型更新，在团队状态面板查看「会话覆盖」、各角色实时运行与空闲槽位、多实例同角色分组、跨 `Worktree` 标识与子智能体同步偏移状态（「模型待更新」/「提供方已变更」），支持单角色恢复默认、一键清除全部会话覆盖或执行 `/team reset-overrides`。

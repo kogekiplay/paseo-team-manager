@@ -36,6 +36,7 @@ interface PreferredPoolTarget {
 interface RolePreferences {
   providers: string[];
   preferredPoolTargets?: PreferredPoolTarget[];
+  preferClaudeHaiku?: boolean;
   modelIds: string[];
   thinkingIds: string[];
 }
@@ -55,6 +56,30 @@ const ROLE_ALIASES: Record<string, string> = {
   audit: "reviewer",
   research: "explorer",
   recon: "explorer",
+  modeling: "modeler",
+  geometry: "modeler",
+  cad: "modeler",
+  "3d-modeler": "modeler",
+  shading: "lookdev",
+  lighting: "lookdev",
+  material: "lookdev",
+  render: "lookdev",
+  renderer: "lookdev",
+  "visual-advisor": "art-director",
+  "art-review": "art-director",
+  director: "art-director",
+  "tech-artist": "exporter",
+  export: "exporter",
+  "asset-qa": "exporter",
+  packaging: "exporter",
+  rigging: "rigger",
+  animation: "rigger",
+  animator: "rigger",
+  reference: "concept",
+  moodboard: "concept",
+  "concept-art": "concept",
+  "blender-scout": "scene-scout",
+  "asset-scout": "scene-scout",
 };
 
 const CODEX_ASTRA_MODEL_IDS = ["gpt-6.3-astra", "auto/gpt-6.3-astra"];
@@ -71,39 +96,56 @@ const CODEX_MAIN_PREFERENCES: RolePreferences = {
   thinkingIds: ["xhigh", "high", "medium"],
 };
 
+const VISUAL_PREFERENCES: RolePreferences = {
+  providers: ["antigravity", "claude", "codex"],
+  modelIds: ["gemini-4-neon", "gemini-4-carbon"],
+  thinkingIds: ["high", "medium"],
+};
+
+const ADVISOR_PREFERENCES: RolePreferences = {
+  providers: ["codex", "antigravity", "claude"],
+  preferredPoolTargets: [
+    {
+      provider: "codex",
+      modelIds: [...CODEX_ASTRA_MODEL_IDS, "gpt-6.2-astra", "auto/gpt-6.2-astra"],
+      thinkingIds: ["max", "xhigh", "high"],
+      allowHighCost: true,
+    },
+    { provider: "antigravity", modelIds: ["gemini-4-carbon"], thinkingIds: ["high", "medium"] },
+  ],
+  modelIds: ["gemini-4-carbon", "gemini-4-neon", ...CODEX_MAIN_PREFERENCES.modelIds],
+  thinkingIds: ["xhigh", "high", "medium"],
+};
+
+const DEVOPS_PREFERENCES: RolePreferences = {
+  providers: ["codex", "claude", "antigravity"],
+  preferClaudeHaiku: true,
+  modelIds: [...CODEX_LIGHT_FIRST_MODEL_IDS, ...ANTIGRAVITY_LIGHT_MODEL_IDS],
+  thinkingIds: ["high", "medium", "xhigh"],
+};
+
+const EXPLORER_PREFERENCES: RolePreferences = {
+  providers: ["antigravity", "claude", "codex"],
+  preferClaudeHaiku: true,
+  modelIds: [...ANTIGRAVITY_LIGHT_MODEL_IDS, ...CODEX_LIGHT_FIRST_MODEL_IDS],
+  thinkingIds: ["medium", "low", "high"],
+};
+
 const ROLE_PREFERENCES: Record<string, RolePreferences> = {
   backend: CODEX_MAIN_PREFERENCES,
-  frontend: {
-    providers: ["antigravity", "claude", "codex"],
-    modelIds: ["gemini-4-neon", "gemini-4-carbon"],
-    thinkingIds: ["high", "medium"],
-  },
-  advisor: {
-    providers: ["codex", "antigravity", "claude"],
-    preferredPoolTargets: [
-      {
-        provider: "codex",
-        modelIds: [...CODEX_ASTRA_MODEL_IDS, "gpt-6.2-astra", "auto/gpt-6.2-astra"],
-        thinkingIds: ["max", "xhigh", "high"],
-        allowHighCost: true,
-      },
-      { provider: "antigravity", modelIds: ["gemini-4-carbon"], thinkingIds: ["high", "medium"] },
-    ],
-    modelIds: ["gemini-4-carbon", "gemini-4-neon", ...CODEX_MAIN_PREFERENCES.modelIds],
-    thinkingIds: ["xhigh", "high", "medium"],
-  },
-  devops: {
-    providers: ["codex", "claude", "antigravity"],
-    modelIds: [...CODEX_LIGHT_FIRST_MODEL_IDS, ...ANTIGRAVITY_LIGHT_MODEL_IDS],
-    thinkingIds: ["high", "medium", "xhigh"],
-  },
+  frontend: VISUAL_PREFERENCES,
+  advisor: ADVISOR_PREFERENCES,
+  devops: DEVOPS_PREFERENCES,
   reviewer: CODEX_MAIN_PREFERENCES,
   qa: CODEX_MAIN_PREFERENCES,
-  explorer: {
-    providers: ["antigravity", "claude", "codex"],
-    modelIds: [...ANTIGRAVITY_LIGHT_MODEL_IDS, ...CODEX_LIGHT_FIRST_MODEL_IDS],
-    thinkingIds: ["medium", "low", "high"],
-  },
+  explorer: EXPLORER_PREFERENCES,
+  modeler: CODEX_MAIN_PREFERENCES,
+  lookdev: VISUAL_PREFERENCES,
+  "art-director": ADVISOR_PREFERENCES,
+  exporter: DEVOPS_PREFERENCES,
+  rigger: CODEX_MAIN_PREFERENCES,
+  concept: VISUAL_PREFERENCES,
+  "scene-scout": EXPLORER_PREFERENCES,
 };
 
 const DEFAULT_PREFERENCES: RolePreferences = {
@@ -280,7 +322,7 @@ export function resolveRoleFromCatalog(
   const preferences = ROLE_PREFERENCES[role] ?? DEFAULT_PREFERENCES;
   const entry = chooseEntry(preferences, providers);
   if (!entry) return null;
-  const modelIds = canonicalProvider(entry.provider) === "claude" && (role === "explorer" || role === "devops")
+  const modelIds = canonicalProvider(entry.provider) === "claude" && preferences.preferClaudeHaiku
     ? ["claude-haiku", ...preferences.modelIds]
     : preferences.modelIds;
   const model = pickCatalogDefaultModel(entry, { preferredIds: modelIds, excludeHighCost: true });

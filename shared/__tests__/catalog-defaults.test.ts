@@ -234,6 +234,77 @@ test("ordinary roles use Sol on legacy Codex even when Astra is the catalog defa
   assert.doesNotMatch(serialized, /astra|fable|gemini-3\.8-flash|claude/i);
 });
 
+test("Blender roles and aliases resolve ordered pools on modern, legacy and Claude-only hosts", () => {
+  const [, preset] = createDefaultPresets();
+  const aliases: Record<string, string[]> = {
+    modeler: ["modeling", "geometry", " CAD ", "3d-modeler"],
+    lookdev: ["shading", "lighting", "material", "render", "renderer"],
+    "art-director": ["visual-advisor", "art-review", "director"],
+    exporter: ["tech-artist", "export", "asset-qa", "packaging"],
+    rigger: ["rigging", "animation", "animator"],
+    concept: ["reference", "moodboard", "concept-art"],
+    "scene-scout": ["blender-scout", "asset-scout"],
+  };
+  function checkPools(providers: ProviderCatalogEntry[], expected: Record<string, string[][]>) {
+    const { resolved } = resolvePresetMembers(preset, providers);
+    for (const { configured, member, resolvedPool, status } of resolved) {
+      const { roleId } = member;
+      assert.equal(status, "auto-matched", roleId);
+      assert.equal(member.modeId, "", roleId);
+      assert.deepEqual(resolvedPool.map(({ provider, model, thinkingOptionId, modeId }) =>
+        [provider, model, thinkingOptionId, modeId]), expected[roleId], roleId);
+      assert.deepEqual(getMemberModelSpecs(member), resolvedPool);
+      for (const alias of aliases[roleId]) {
+        const result = resolveTeamMember({ ...configured, roleId: alias, modeId: "full-access" }, providers);
+        assert.deepEqual(result.resolvedPool, resolvedPool, alias);
+      }
+    }
+  }
+
+  const modernCodex = { ...codex, models: [
+    ...codex.models,
+    { id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [thinking("high", true), thinking("xhigh"), thinking("max")] },
+    { id: "gpt-6-luna", label: "Luna", thinkingOptions: [thinking("medium", true), thinking("high")] },
+  ] };
+  const astra = ["codex", "gpt-6.3-astra", "xhigh", ""];
+  const neon = ["antigravity", "gemini-4-neon", "high", ""];
+  const carbon = ["antigravity", "gemini-4-carbon", "high", ""];
+  checkPools([claude, antigravity, modernCodex], {
+    modeler: [astra], lookdev: [neon], rigger: [astra], concept: [neon],
+    "art-director": [["codex", "gpt-6.3-astra", "max", ""], carbon],
+    exporter: [["codex", "gpt-6-luna", "high", ""]],
+    "scene-scout": [["antigravity", "gemini-4-hydrogen", "medium", ""]],
+  });
+
+  const legacyCodex = { ...codex, models: codex.models.slice(0, 3) };
+  const legacyGemini = { ...antigravity, models: antigravity.models.filter(({ id }) => !/neon|hydrogen/.test(id)) };
+  const sol = ["codex", "auto/gpt-6.2-sol", "xhigh", ""];
+  checkPools([legacyCodex, legacyGemini], {
+    modeler: [sol], lookdev: [carbon], rigger: [sol], concept: [carbon],
+    "art-director": [["codex", "auto/gpt-6.2-astra", "xhigh", ""], carbon],
+    exporter: [["codex", "auto/gpt-6.2-sol", "high", ""]],
+    "scene-scout": [["antigravity", "gemini-4-argon", "medium", ""]],
+  });
+
+  const sonnet = ["claude", "claude-sonnet", "high", ""];
+  const haiku = ["claude", "claude-haiku", "low", ""];
+  checkPools([claude], {
+    modeler: [sonnet], lookdev: [sonnet], rigger: [sonnet], concept: [sonnet],
+    "art-director": [sonnet], exporter: [haiku], "scene-scout": [haiku],
+  });
+});
+
+test("Blender matching allows legacy Astra only in the visual advisor pool and never picks Fable", () => {
+  const [, preset] = createDefaultPresets();
+  const premium = { ...codex, models: codex.models.filter(({ id }) => /astra|fable/.test(id)) };
+  for (const { member, resolvedPool } of resolvePresetMembers(preset, [premium]).resolved) {
+    assert.deepEqual(resolvedPool.map(({ model }) => model), member.roleId === "art-director" ? ["auto/gpt-6.2-astra"] : []);
+  }
+  const argonOnly = { ...antigravity, models: antigravity.models.filter(({ id }) => !id.includes("hydrogen")) };
+  assert.equal(resolveRoleFromCatalog("exporter", [premium, antigravity])?.model, "gemini-4-hydrogen");
+  assert.equal(resolveRoleFromCatalog("exporter", [premium, argonOnly])?.model, "gemini-4-argon");
+});
+
 test("DevOps and its aliases prefer Codex Luna with high thinking and inherit the host mode", () => {
   const [,,, devops] = createDefaultPresets()[0].members;
   for (const prefix of ["", "auto/"]) {
@@ -367,13 +438,13 @@ test("Codex main roles and the advisor select the newest compatible Astra across
   }
 });
 
-test("DevOps and Explorer fall back from Luna to Terra, Sol and then Astra 6.3 on Codex", () => {
+test("lightweight roles fall back from Luna to Terra, Sol and then Astra 6.3 on Codex", () => {
   const preferredIds = ["auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.2-sol", "gpt-6.3-astra"];
   for (const [index, preferredId] of preferredIds.entries()) {
     const models = preferredIds.slice(index).reverse().map((id) => ({
       id, label: id, isDefault: id === "gpt-6.3-astra", thinkingOptions: [thinking("medium")],
     }));
-    for (const role of ["devops", "explorer"]) {
+    for (const role of ["devops", "explorer", "exporter", "scene-scout"]) {
       assert.equal(resolveRoleFromCatalog(role, [{ ...codex, models }])?.model, preferredId, role);
     }
   }

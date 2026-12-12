@@ -4,6 +4,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
+- **Built-in teams** — v0.6.0 adds a Blender 3D modeling team alongside the default full-stack team. Both presets match roles to the host's available models and inherit its permission mode.
 - **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
@@ -16,13 +17,13 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-With both Advisor models ready and Luna available for DevOps, the full-stack test prompt shrank from 3,440 characters in v0.5.6 to 2,046 in v0.5.8 (40.5%) when Astra supports up to `xhigh`. With `max` available, the Advisor has its own settings and the prompt takes 2,145 characters. With an empty catalog and an Antigravity caller, the same preset takes 1,729 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
+With both Advisor models ready and Luna available for DevOps, the full-stack test prompt shrank from 3,440 characters in v0.5.6 to 2,049 in v0.6.0 (40.4%) when Astra supports up to `xhigh`. With `max` available, the Advisor has its own settings and the prompt takes 2,148 characters. With an empty catalog and an Antigravity caller, the same preset takes 1,732 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
 In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrapped in quotes by Lazy MCP hosts such as Antigravity. When neither a role label nor role metadata is present, a child title starting with `[advisor]` or another role ID supplies the role for prompt injection.
 
-## Default team
+## Full-stack team (default)
 
 The built-in `default-fullstack` preset has seven roles. Backend (`backend`), Frontend (`frontend`), Advisor (`advisor`), and DevOps and Deployment (`devops`, 运维与部署) are Core roles (常驻) and start enabled. Reviewer (`reviewer`), QA (`qa`), and Explorer (`explorer`) are On-demand roles (按需), available when a task or user calls for them.
 
@@ -44,6 +45,30 @@ DevOps and its aliases (`ops`, `sre`, `deploy`, `release`, `infra`) prefer light
 
 DevOps builds, packages, releases, and deploys after explicit acceptance and a deployment target are provided. Its default limit of one keeps deployments serial within each Commander session.
 
+## Blender 3D modeling team
+
+Choose **3D 建模团队** (`default-3d-modeling`) in the Composer or run `/team preset default-3d-modeling`. New installations list `default-fullstack` first and keep it as the default. All seven Blender roles use `auto`. The table lists their preferred models and thinking levels when available.
+
+| Role | Activation | Responsibility | Preferred models and thinking | Parallel limit |
+| --- | --- | --- | --- | --- |
+| `modeler` | Core | Build geometry, topology and geometry nodes with `bpy` | Codex Astra 6.3+, then Sol · `xhigh` | 2 |
+| `lookdev` | Core | Set up UVs, PBR materials, lighting and renders | Antigravity Neon, then Carbon · `high` | 2 |
+| `art-director` | Core | Review proportions, silhouettes, lighting and composition read-only | Latest Codex Astra · `max` → `xhigh` → `high`, with Antigravity Carbon · `high` as candidate 2 | 2 |
+| `exporter` | Core | Clean up, check budgets, pack textures and validate exports | Codex Luna → Terra → Sol → Astra 6.3+ · `high`, then Claude Haiku or Antigravity Hydrogen / Argon | 1 |
+| `rigger` | On demand | Rig, weight and animate the model or camera | Codex Astra 6.3+, then Sol · `xhigh` | 1 |
+| `concept` | On demand | Prepare reference views, proportions and color palettes | Antigravity Neon, then Carbon · `high` | 2 |
+| `scene-scout` | On demand | Inspect data-blocks, hierarchy, textures and face counts read-only | Antigravity Hydrogen / Argon · `medium`, then Claude Haiku or Codex Luna / Terra | 3 |
+
+**Only one writer may touch the same live Blender scene or `.blend` file at a time.** The Commander schedules modeling and material edits in sequence. Parallel writers produce separate `bpy` scripts or asset files for sequential integration with Append or Link. The read-only roles can review renders and inspect data-blocks in parallel. These instructions guide dispatch. The plugin does not lock Blender or its files.
+
+After each key modeling, material or lighting change, render multiple angles or capture viewport screenshots for `art-director` to review. Its pool follows the Advisor's legacy Astra exception and the same high-cost limit. Once acceptance and the delivery target are clear, `exporter` applies transforms, checks normals and face counts, packs textures and tests the requested GLB, FBX, OBJ or STL export.
+
+## Settings migration
+
+v0.6.0 uses settings schema **v8**. The v7 → v8 migration appends `default-3d-modeling` once if its ID is missing, ignoring case. It preserves the selected default, preset order, customized members, parallel limits, model pools and session override fingerprints. A DevOps role removed in v7 stays removed. Deleting the Blender preset after upgrading to v8 also persists.
+
+Earlier settings still run their original migrations first. The v6 → v7 step adds DevOps only to `default-fullstack` teams missing both `devops` and `ops`. When presets were implicit before v6, the full-stack team keeps its historical limit of one per role. The Blender team always starts with the limits above.
+
 ## Ordered model pools
 
 An explicitly configured role can save up to six models. It stores its primary in `provider` and `model` and up to five candidates in `additionalModels`. Each entry has its own thinking option, permission mode, and provider features. Entries can share a provider and must have distinct provider and model pairs. The roster lists the resolved entries in order. If the primary has no usable match, the first resolved candidate becomes the effective primary. Candidates are available for rate limits, unavailability, deeper analysis, or a second opinion from a different model. Same-model parallel work uses the effective primary for each instance.
@@ -51,8 +76,6 @@ An explicitly configured role can save up to six models. It stores its primary i
 The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists the newest Codex Astra first with `max` thinking and `service_tier: "default"` when supported, then Carbon with `high` thinking when supported. The Advisor's preferred pool can still use Astra 6.2 and older on a legacy host. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning.
 
 An unavailable versioned manual slot can use the highest selectable model in the same family from its configured provider. Direct and `auto/` routes can substitute for one another, and custom routes prefer their own prefix before either standard route. For example, `codex/auto/gpt-6.2-astra` can resolve to `codex/gpt-6.3-astra`, and an older host can resolve in the other direction. Each replacement clears the saved permission mode, retains a supported thinking option, and validates features using the replacement model's catalog controls when available. If multiple slots resolve to the same provider and model, the exact slot wins, followed by the first replacement in pool order. A retained replacement produces a `fallback-host` warning with the affected model IDs.
-
-Team Manager v0.5.8 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 

@@ -90,7 +90,7 @@
 
 ### 4.2 常驻角色（Core）
 
-内置 `default-fullstack` 有 7 个角色，其中 4 个常驻角色默认开启。
+v0.6.0 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -117,6 +117,26 @@ v0.5.7 的后端、审查和验收角色继续默认使用 Codex 的 `gpt-6.3-as
 
 v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。Astra 6.3 及更新版按各角色上限并行。Fable、低于 6.3 或版本不明的 Astra 继续受跨角色软限制，单指挥默认最多同时运行一个高成本实例。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
 
+### 4.4 3D 建模团队（`default-3d-modeling`）
+
+通过输入框团队选择器或 `/team preset default-3d-modeling` 可切换到 Blender 团队。`createDefault3dModelingPreset()` 保持 `commanderNoDirectEdit: true`。成员的 `id` 与 `roleId` 相同，均保存为 `provider: "auto"`，模型、思考档位和权限模式留空，特性与手动候选池为空。解析时复用全栈团队的偏好，`modeId` 始终留空，由宿主机决定权限。
+
+| 角色 | 启用方式 | 并行上限 | 职责 | 自动匹配偏好 |
+| --- | --- | --- | --- | --- |
+| 几何建模师 `modeler` | 常驻 | 2 | 用 `bpy` 按尺寸构建几何、拓扑和几何节点 | Codex `gpt-6.3-astra` 及更新版，其次 `gpt-6.2-sol`，首选 `xhigh` |
+| 材质灯光师 `lookdev` | 常驻 | 2 | UV、PBR 材质、灯光、相机与渲染 | Antigravity `gemini-4-neon`，其次 `gemini-4-carbon`，首选 `high` |
+| 视觉顾问 `art-director` | 常驻 | 2 | 只读评审多视角图像，检查比例、剪影、穿模、光影与构图 | 复用 `advisor` 双模型池，最新 Codex Astra 优先 `max` → `xhigh` → `high`，候选 2 为 Antigravity Carbon，首选 `high` |
+| 导出与验收 `exporter` | 常驻 | 1 | 清理场景、打包贴图、核查预算、验证交付文件 | 复用 `devops` 偏好，Codex Luna → Terra → Sol → Astra 6.3 及更新版，首选 `high`，再尝试 Claude Haiku、Antigravity Hydrogen / Argon |
+| 绑定与动画师 `rigger` | 按需 | 1 | 骨骼、权重、约束、关键帧与运镜 | 同 `modeler`，Codex Astra / Sol，首选 `xhigh` |
+| 概念与参考设计 `concept` | 按需 | 2 | 整理三视图、尺寸比例、色板和参考说明 | 同 `lookdev`，Antigravity Neon / Carbon，首选 `high` |
+| 场景侦察员 `scene-scout` | 按需 | 3 | 只读盘点数据块、集合、缺图、链接库和面数 | 复用 `explorer` 偏好，Antigravity Hydrogen / Argon 首选 `medium`，再尝试 Claude Haiku、Codex Luna / Terra |
+
+角色别名只参与模型匹配，例如 `geometry`、`lighting`、`visual-advisor`、`asset-qa`、`animation`、`moodboard`、`blender-scout` 分别对应表中七个角色。常规匹配排除 Fable 和低于 6.3 或版本不明的 Astra。视觉顾问与架构顾问共享指定旧版 Astra 的例外，仍遵守单指挥高成本并发限制。
+
+**同一活跃 Blender 场景或同一 `.blend` 文件只允许一个写入者。** 实时 Blender 进程与打开的场景由成员共享。指挥通过 `commanderExtraInstructions` 串行安排建模、材质等主场景写操作。并行任务各自生成独立 `bpy` 脚本或子资产 `.blend`，随后依次执行脚本或通过 Append / Link 合并。只读角色可以并行审阅渲染图和数据块。并行上限只表示可调度实例数，插件不对场景加锁。
+
+建模、材质与灯光的关键节点完成后，先渲染或截取多角度视口图，由 `art-director` 验收。明确验收与导出目标后，`exporter` 清理场景、应用变换并核对归零状态，检查法线、面数与贴图打包情况，再按要求导出并验证 GLB、FBX、OBJ 或 STL。
+
 ---
 
 ## 5. 插件架构设计
@@ -124,13 +144,15 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 ### 5.1 共享契约（`shared/`）
 
 - `shared/settings.ts`：
-  - 使用 `defineSettings`（`scope: "host"`, `version: 7`）和 Zod schema 定义持久化配置。
+  - 使用 `defineSettings`（`scope: "host"`, `version: 8`）和 Zod schema 定义持久化配置。
     - v1 先执行既有的高成本模型迁移，替换为 `auto/gpt-6.2-sol`。
     - v2 → v3 在已保存的 `default-fullstack` 缺少 `advisor` 角色时补齐，优先插在 `frontend` 后，无 `frontend` 时追加到末尾。插入时分配未占用的稳定 ID，设 `maxConcurrency: 1`。
     - v3 → v4 只为缺少 `additionalModels` 的成员补 `[]`。单模型成员沿用 v3 指纹的序列化与哈希格式。
     - v4 → v5 保留预设内每个成员 ID 的首次出现，为后续冲突分配未占用的后缀。迁移幂等，模型配置指纹保持兼容。预设 schema 校验成员 ID 唯一性。
     - v5 → v6 为存量缺省的 `maxConcurrency` 补 `1`，保留显式值。预设内 `roleId` 忽略大小写必须唯一。迁移保留首次出现的角色 ID，为其余重名角色分配未占用的后缀。`computeTeamSyncFingerprint` 包含并发上限，`computeMemberConfigFingerprint` 沿用 v0.4.2 的单模型及有序模型池指纹，会话模型覆盖继续有效。
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
+    - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。v8 及以上原样返回。
+    - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
@@ -160,12 +182,12 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
-- `shared/prompt-builder.ts`（v0.5.7）
+- `shared/prompt-builder.ts`（v0.6.0）
   - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
   - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
-  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型和 Luna 就绪、Astra 最高支持 `xhigh` 时，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,046 字符（3,654 字节），减少 40.5%，上限为 2,100 字符。若支持 `max`，顾问单列模型参数，提示词为 2,145 字符（上限 2,150）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,729 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
+  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型和 Luna 就绪、Astra 最高支持 `xhigh` 时，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,049 字符（3,667 字节），减少 40.4%，上限为 2,100 字符。若支持 `max`，顾问单列模型参数，提示词为 2,148 字符（上限 2,150）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,732 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 

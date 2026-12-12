@@ -47,8 +47,7 @@ test("commander marks active and on-demand session overrides without adding perm
 const cwd = "/tmp/dev/projects/paseo-team-manager";
 const workspaceId = "ws-local";
 
-function defaultCommander(astraSupportsMax = false) {
-  const [preset] = createDefaultPresets();
+function defaultCommander(astraSupportsMax = false, preset = createDefaultPresets()[0]) {
   const [codex, antigravity] = catalog;
   const resolvedMembers = resolvePresetMembers(preset, [
     { ...codex, models: [
@@ -106,6 +105,27 @@ test("a max-capable Astra gives the advisor independent settings and keeps its C
   assert.match(prompt, /后端开发.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh"/);
   assert.match(prompt, /架构顾问.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*gemini-4-carbon.*"thinkingOptionId":"high"/);
   assert.doesNotMatch(prompt, /主模型参数同backend/);
+});
+
+test("the Blender Commander separates core and on-demand roles, both visual advisor models and scene write rules", () => {
+  const [, modeling] = createDefaultPresets();
+  const { prompt } = defaultCommander(true, modeling);
+  const [core, remaining] = prompt.split("### 按需角色");
+  const [onDemand, rules] = remaining.split("### 调度与协作");
+  const roles = (section: string) => Array.from(section.matchAll(/^- \S+ (\S+) 并行 (\d+)/gm), ([, role, limit]) => [role, Number(limit)]);
+  assert.match(core, /3D 建模团队（default-3d-modeling）/);
+  assert.deepEqual(roles(core), [["modeler", 2], ["lookdev", 2], ["art-director", 2], ["exporter", 1]]);
+  assert.deepEqual(roles(onDemand), [["rigger", 1], ["concept", 2], ["scene-scout", 3]]);
+  assert.match(core, /art-director.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*antigravity\/gemini-4-carbon.*"thinkingOptionId":"high"/);
+  assert.doesNotMatch(prompt, /"modeId"|全栈开发团队/);
+  assert.ok(rules.endsWith(`### 补充指令\n${modeling.commanderExtraInstructions}`));
+  const extra = modeling.commanderExtraInstructions;
+  assert.ok(extra.length <= 220);
+  assert.match(extra, /Blender.*单实例共享.*严禁并发写同一活跃场景或 \.blend 文件/);
+  assert.match(extra, /串行写主场景.*独立.*bpy.*子资产.*按序合并.*append\/link/);
+  assert.match(extra, /art-director.*scene-scout.*并行只读.*数据块/);
+  assert.match(extra, /建模、材质、灯光.*多角度渲染\/截图.*art-director 视觉验收/);
+  assert.match(extra, /exporter.*清理.*变换归零.*法线.*面数.*验收 GLB\/FBX\/OBJ\/STL 导出/);
 });
 
 test("only identical primary parameters are shared across roles", () => {
@@ -176,7 +196,7 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
   assert.match(reuse, /同模型并行用主模型扩至上限/);
   assert.match(reuse, /健康idle不占槽.*保留上下文.*仅用户明示才归档\/销毁.*显式权限模式由用户选/);
 
-  assert.match(isolation, /只读.*advisor\/reviewer\/explorer.*共享工作区并行/);
+  assert.match(isolation, /只读角色（如advisor\/reviewer\/explorer）共享工作区并行/);
   assert.match(isolation, /可写仅文件白名单严格互斥且无构建\/依赖\/提交冲突时共享.*禁子并发git commit或装依赖/);
   assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用原生`create_workspace\(isolation: "worktree"\)`隔离.*指挥审查合入/);
 

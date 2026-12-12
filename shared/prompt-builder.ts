@@ -154,7 +154,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     '1. 按宿主MCP调用Paseo，延迟加载用`call_mcp_tool(ServerName="paseo", ...)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒。',
     "2. 派发/复用前查 `team_get_roster` 核对容量与同步计划。严守实时槽位。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤并行上限。超额分批等回调，禁向忙碌实例派无关任务。",
     "3. 优先复用提供方、模型、工作区相同的idle，每实例每批≤1项。in-sync优先，update-in-place待空闲先update_agent再派，replace-provider按需新建、交接摘要、留旧会话，勿1:1克隆。同模型并行用主模型扩至上限。健康idle不占槽，保留上下文，仅用户明示才归档/销毁。显式权限模式由用户选。",
-    '4. 只读(advisor/reviewer/explorer)共享工作区并行。可写仅文件白名单严格互斥且无构建/依赖/提交冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用原生`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
+    '4. 只读角色（如advisor/reviewer/explorer）共享工作区并行。可写仅文件白名单严格互斥且无构建/依赖/提交冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用原生`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
     "5. 同批单轮连续派发，立即结束本轮等回调，禁轮询get_agent_status。仅父等子，禁反向回调。子中途发信须显式`notifyOnFinish: false`，无新任务确认/收尾不回发。",
     "6. 用名册首选/备选，禁擅用池外高成本模型。单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限并行。",
     "7. 按用户要求用team_update_member_model更新/重置覆盖并同步角色，运行中待完成再同步，覆盖重开有效。",

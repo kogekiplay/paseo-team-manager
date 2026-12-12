@@ -167,6 +167,36 @@ test("open skips history and background and adds the commander prompt and roster
   assert.equal(openRequest.tools.length, 0);
 });
 
+test("selecting the Blender team scopes its scene rules to the Commander and gives children their own roles", () => {
+  const presetId = "default-3d-modeling";
+  const metadata = { [METADATA_KEYS.presetId]: presetId };
+  const [codex] = codexCatalog;
+  const catalog = [{ ...codex, models: [...codex.models, luna] }];
+  const commander = applyAgentOpenBefore({ ...openRequest, metadata }, settings, tool, homeDir, catalog);
+  assert.match(commander?.appendSystemPrompt?.[0] ?? "", /3D 建模团队[\s\S]*Blender.*严禁并发写/);
+  const fullstack = applyAgentOpenBefore(openRequest, settings, tool, homeDir, catalog);
+  assert.doesNotMatch(fullstack?.appendSystemPrompt?.[0] ?? "", /Blender|art-director/);
+
+  const created = applyAgentCreateBefore({
+    config: { provider: "codex", cwd }, metadata: { ...metadata, [METADATA_KEYS.roleId]: "exporter" },
+  }, settings, homeDir, catalog);
+  assert.equal(created?.config.model, "gpt-6-luna");
+  assert.equal(created?.config.thinkingOptionId, "high");
+  assert.equal(created?.config.modeId, undefined);
+  for (const [role, expected] of [
+    ["exporter", /仅在收到明确验收与导出目标后执行收尾流程/],
+    ["art-director", /绝不执行修改场景、编辑或删除文件的写操作/],
+    ["scene-scout", /仅以只读方式检索 \.blend 场景结构/],
+  ] as const) {
+    const labels = { ...parentLabel, [LABEL_KEYS.preset]: presetId, [LABEL_KEYS.role]: role };
+    const child = applyAgentOpenBefore({ ...openRequest, labels }, settings, tool, homeDir);
+    assert.deepEqual(child?.tools, []);
+    const prompt = child?.appendSystemPrompt?.[0] ?? "";
+    assert.match(prompt, expected);
+    assert.doesNotMatch(prompt, /Commander|### 补充指令|team_get_roster/);
+  }
+});
+
 test("open gives identified children only role instructions and preserves the existing tool array", () => {
   const [preset] = createDefaultPresets();
   const alternate = { ...preset, id: "alternate", members: [{ ...preset.members[1], rolePrompt: "Custom role prompt" }] };

@@ -216,12 +216,12 @@ describe("excluded directory helpers", () => {
 describe("preset and member draft mutations", () => {
   it("creates, duplicates, updates, and safely deletes presets", () => {
     const createdRes = createNewPreset(DEFAULT_TEAM_SETTINGS.presets, "Backend Squad", "API focus");
-    assert.equal(createdRes.presets.length, 2);
+    assert.equal(createdRes.presets.length, 3);
     assert.equal(createdRes.created.id, "backend-squad");
 
     const dupRes = duplicatePreset(createdRes.presets, "default-fullstack", "Copy");
     assert.ok(dupRes !== null);
-    assert.equal(dupRes.presets.length, 3);
+    assert.equal(dupRes.presets.length, 4);
     assert.equal(dupRes.created.members.length, DEFAULT_TEAM_SETTINGS.presets[0].members.length);
 
     const updated = updatePreset(dupRes.presets, createdRes.created.id, {
@@ -232,7 +232,7 @@ describe("preset and member draft mutations", () => {
     assert.equal(updated.find((p) => p.id === createdRes.created.id)?.commanderNoDirectEdit, false);
 
     // Deleting the default preset shifts defaultPresetId to the first remaining preset
-    // and cleans up orphan workspaceOverrides referencing the deleted preset
+    // ("default-3d-modeling") and cleans up orphan workspaceOverrides referencing the deleted preset
     const afterDeleteDefault = deletePreset(
       {
         ...DEFAULT_TEAM_SETTINGS,
@@ -246,16 +246,22 @@ describe("preset and member draft mutations", () => {
       },
       "default-fullstack",
     );
-    assert.equal(afterDeleteDefault.presets.length, 1);
-    assert.equal(afterDeleteDefault.defaultPresetId, createdRes.created.id);
+    assert.equal(afterDeleteDefault.presets.length, 2);
+    assert.equal(afterDeleteDefault.defaultPresetId, "default-3d-modeling");
     assert.deepEqual(afterDeleteDefault.workspaceOverrides, {
       "ws-enabled-and-preset": { enabled: true },
       "ws-other-preset": { enabled: true, presetId: createdRes.created.id },
     });
 
+    // Deleting down to one preset shifts defaultPresetId to the sole remaining preset
+    const afterDeleteSecond = deletePreset(afterDeleteDefault, "default-3d-modeling");
+    assert.equal(afterDeleteSecond.presets.length, 1);
+    assert.equal(afterDeleteSecond.defaultPresetId, createdRes.created.id);
+
     // Cannot delete the last remaining preset
-    const afterRefusedDelete = deletePreset(afterDeleteDefault, createdRes.created.id);
+    const afterRefusedDelete = deletePreset(afterDeleteSecond, createdRes.created.id);
     assert.equal(afterRefusedDelete.presets.length, 1);
+    assert.equal(afterRefusedDelete.defaultPresetId, createdRes.created.id);
   });
 
   it("replays dirty preset text field patches onto newer remote settings without clobbering non-dirty fields", () => {
@@ -1292,6 +1298,193 @@ describe("semantic model spec pills and model pool helpers", () => {
     const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
     assert.equal(autoDevops?.enabled, true);
     assert.equal(autoDevops?.maxConcurrency, 1);
+  });
+
+  it("locks all 7 default-3d-modeling roles to host defaults including art-director dual-model pool", () => {
+    const modelingCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [{ id: "auto", label: "Auto" }],
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            label: "GPT-6.3 Astra",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+              { id: "max", label: "Max" },
+            ],
+          },
+          {
+            id: "gpt-6-luna",
+            label: "GPT-6 Luna",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [{ id: "full-access", label: "Full Access" }],
+        models: [
+          {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            isDefault: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini 4 Carbon",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-4-hydrogen",
+            label: "Gemini 4 Hydrogen",
+            defaultThinkingOptionId: "medium",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+        controls: [],
+      },
+    ];
+
+    const modelingPreset = DEFAULT_TEAM_SETTINGS.presets[1];
+    assert.ok(modelingPreset);
+    assert.equal(modelingPreset.id, "default-3d-modeling");
+    assert.equal(modelingPreset.members.length, 7);
+
+    const { preset: locked, lockedCount } = lockPresetMembersToHost(
+      modelingPreset,
+      modelingCatalog,
+    );
+    assert.equal(lockedCount, 7);
+    assert.equal(TeamPresetSchema.safeParse(locked).success, true);
+
+    const byRole = (roleId: string) => {
+      const member = locked.members.find((m) => m.roleId === roleId);
+      assert.ok(member, `Expected locked ${roleId}`);
+      return member;
+    };
+
+    const modeler = byRole("modeler");
+    assert.equal(modeler.enabled, true);
+    assert.equal(modeler.maxConcurrency, 2);
+    assert.equal(modeler.provider, "codex");
+    assert.equal(modeler.model, "gpt-6.3-astra");
+    assert.equal(modeler.thinkingOptionId, "xhigh");
+    assert.equal(modeler.modeId, "");
+    assert.deepEqual(modeler.features, { service_tier: "default" });
+    assert.deepEqual(modeler.additionalModels, []);
+
+    const lookdev = byRole("lookdev");
+    assert.equal(lookdev.enabled, true);
+    assert.equal(lookdev.maxConcurrency, 2);
+    assert.equal(lookdev.provider, "antigravity");
+    assert.equal(lookdev.model, "gemini-4-neon");
+    assert.equal(lookdev.thinkingOptionId, "high");
+    assert.equal(lookdev.modeId, "");
+    assert.deepEqual(lookdev.features, {});
+    assert.deepEqual(lookdev.additionalModels, []);
+
+    const artDirector = byRole("art-director");
+    assert.equal(artDirector.enabled, true);
+    assert.equal(artDirector.maxConcurrency, 2);
+    assert.equal(artDirector.provider, "codex");
+    assert.equal(artDirector.model, "gpt-6.3-astra");
+    assert.equal(artDirector.thinkingOptionId, "max");
+    assert.equal(artDirector.modeId, "");
+    assert.deepEqual(artDirector.features, { service_tier: "default" });
+    assert.deepEqual(artDirector.additionalModels, [
+      {
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+    ]);
+
+    const exporter = byRole("exporter");
+    assert.equal(exporter.enabled, true);
+    assert.equal(exporter.maxConcurrency, 1);
+    assert.equal(exporter.provider, "codex");
+    assert.equal(exporter.model, "gpt-6-luna");
+    assert.equal(exporter.thinkingOptionId, "high");
+    assert.equal(exporter.modeId, "");
+    assert.deepEqual(exporter.features, { service_tier: "default" });
+    assert.deepEqual(exporter.additionalModels, []);
+
+    const rigger = byRole("rigger");
+    assert.equal(rigger.enabled, false);
+    assert.equal(rigger.maxConcurrency, 1);
+    assert.equal(rigger.provider, "codex");
+    assert.equal(rigger.model, "gpt-6.3-astra");
+    assert.equal(rigger.thinkingOptionId, "xhigh");
+    assert.equal(rigger.modeId, "");
+    assert.deepEqual(rigger.features, { service_tier: "default" });
+    assert.deepEqual(rigger.additionalModels, []);
+
+    const concept = byRole("concept");
+    assert.equal(concept.enabled, false);
+    assert.equal(concept.maxConcurrency, 2);
+    assert.equal(concept.provider, "antigravity");
+    assert.equal(concept.model, "gemini-4-neon");
+    assert.equal(concept.thinkingOptionId, "high");
+    assert.equal(concept.modeId, "");
+    assert.deepEqual(concept.features, {});
+    assert.deepEqual(concept.additionalModels, []);
+
+    const sceneScout = byRole("scene-scout");
+    assert.equal(sceneScout.enabled, false);
+    assert.equal(sceneScout.maxConcurrency, 3);
+    assert.equal(sceneScout.provider, "antigravity");
+    assert.equal(sceneScout.model, "gemini-4-hydrogen");
+    assert.equal(sceneScout.thinkingOptionId, "medium");
+    assert.equal(sceneScout.modeId, "");
+    assert.deepEqual(sceneScout.features, {});
+    assert.deepEqual(sceneScout.additionalModels, []);
+
+    for (const member of locked.members) {
+      assert.equal(member.modeId, "", `Expected empty modeId for ${member.roleId}`);
+      for (const candidate of member.additionalModels) {
+        assert.equal(candidate.modeId, "", `Expected empty candidate modeId for ${member.roleId}`);
+      }
+    }
   });
 
   it("falls back to gpt-6.2-sol on legacy hosts without 6.3-astra and applies v0.5.6 high-cost filtering in findNextCandidateSpec", () => {

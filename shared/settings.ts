@@ -292,8 +292,62 @@ function createDefaultDevopsMember(): ParsedTeamMember {
   });
 }
 
+const MODELING_PRESET_ID = "default-3d-modeling";
+
+export function createDefault3dModelingPreset(): TeamPreset {
+  return TeamPresetSchema.parse({
+    id: MODELING_PRESET_ID,
+    name: "3D 建模团队",
+    description: "面向 Blender 3D 建模、材质灯光、视觉评审与 GLB/资产导出，单场景防并发写冲突",
+    commanderNoDirectEdit: true,
+    commanderExtraInstructions:
+      "Blender 进程单实例共享，严禁并发写同一活跃场景或 .blend 文件。" +
+      "建模、材质串行写主场景，或独立产出 bpy 脚本/子资产再按序合并（append/link）。" +
+      "art-director、scene-scout 可并行只读审阅渲染图与数据块。" +
+      "建模、材质、灯光关键节点后先多角度渲染/截图，交 art-director 视觉验收。" +
+      "交付前 exporter 清理、变换归零、核查法线与面数并验收 GLB/FBX/OBJ/STL 导出。",
+    members: [
+      {
+        roleId: "modeler", name: "几何建模师", enabled: true, maxConcurrency: 2,
+        responsibilities: "负责 Blender bpy 几何建模、硬表面/有机体结构、精确尺寸、拓扑与几何节点构建。",
+        rolePrompt: "按约定的参考比例、坐标系与单位（米制）构建干净几何结构，命名规范并按集合（Collection）清晰分层。严禁与其他可写成员并发写入同一活跃 Blender 场景；需要并行分块时输出独立 bpy 脚本或子资产 .blend。完成后执行多角度视口截图自检并确认无明显穿模、翻转法线或未应用缩放。",
+      },
+      {
+        roleId: "lookdev", name: "材质灯光师", enabled: true, maxConcurrency: 2,
+        responsibilities: "负责 PBR 材质着色器节点、UV 展开、HDRI/三点布光、Cycles/EEVEE 渲染与构图打磨。",
+        rolePrompt: "基于已定型模型完成 UV、PBR 节点材质、灯光与相机布景，避免破坏几何拓扑与命名层级。操作实时 Blender 场景时严格遵守单写串行；每轮关键调整后渲染或截取多角度预览图，记录所用渲染引擎、采样数、灯光参数与贴图路径。",
+      },
+      {
+        roleId: "art-director", name: "视觉顾问", enabled: true, maxConcurrency: 2,
+        responsibilities: "只读审视渲染图、视口截图与三视图，评估造型比例、剪影、材质光影与构图并提供独立第二意见，不修改场景。",
+        rolePrompt: "仅做只读视觉与结构评审，绝不执行修改场景、编辑或删除文件的写操作。结合多角度渲染图或视口截图，从大形比例、轮廓剪影、穿模/悬空、材质质感、灯光层次与构图给出按优先级排序的具体修正建议。",
+      },
+      {
+        roleId: "exporter", name: "导出与验收", enabled: true, maxConcurrency: 1,
+        responsibilities: "负责场景清理、应用变换与法线/面数预算核查、纹理打包及 GLB/FBX/OBJ/STL 导出与冒烟验收。",
+        rolePrompt: "仅在收到明确验收与导出目标后执行收尾流程。导出前核对单位缩放、旋转归零、法线朝向、孤立数据块、缺图与面数/材质预算，确认导出格式（GLB/FBX/OBJ/STL）与目标路径；严禁改动无关场景资产，完成后汇报文件体积、面数、材质数、贴图打包状态与核验结果。",
+      },
+      {
+        roleId: "rigger", name: "绑定与动画师", enabled: false, maxConcurrency: 1,
+        responsibilities: "负责骨骼绑定、权重绘制、控制器约束、关键帧动画与相机运镜。",
+        rolePrompt: "按模型结构搭建规范骨骼层级与命名，校验权重过渡、约束与关键帧插值，避免破坏原网格拓扑；汇报骨骼数量、动作范围与验证截图/帧段。",
+      },
+      {
+        roleId: "concept", name: "概念与参考设计", enabled: false, maxConcurrency: 2,
+        responsibilities: "负责拆解造型参考、整理三视图/风格参考图、色板与比例规范文档。",
+        rolePrompt: "围绕目标风格产出清晰的正面/侧面/俯视结构要点、关键尺寸比例、材质色板与参考说明，为建模与材质阶段提供可直接落地的视觉依据，不直接修改生产 .blend 场景。",
+      },
+      {
+        roleId: "scene-scout", name: "场景侦察员", enabled: false, maxConcurrency: 3,
+        responsibilities: "只读盘点 .blend 数据块、物体层级、材质槽、缺失贴图、链接库与场景面数统计。",
+        rolePrompt: "仅以只读方式检索 .blend 场景结构、数据块、缺失文件、集合层级与脚本依赖，汇报时附可核对的对象名、文件路径与统计数据。",
+      },
+    ].map((member) => ({ ...member, id: member.roleId, provider: AUTO_PROVIDER })),
+  });
+}
+
 export function createDefaultPresets(): TeamPreset[] {
-  return [TeamPresetSchema.parse({
+  const defaultFullstackPreset = TeamPresetSchema.parse({
     id: "default-fullstack",
     name: "全栈开发团队",
     description: "自动适配当前宿主机可用模型，指挥统筹派发不直接改代码",
@@ -368,7 +422,8 @@ export function createDefaultPresets(): TeamPreset[] {
         rolePrompt: "以只读方式定位入口、调用链和相关资料，汇报时附可核对的文件或日志位置。",
       },
     ],
-  })];
+  });
+  return [defaultFullstackPreset, createDefault3dModelingPreset()];
 }
 
 export function parseTeamSettings(raw: unknown): TeamSettingsValues {
@@ -458,22 +513,26 @@ function deduplicateMemberRoleIds(members: unknown[]): unknown[] {
 }
 
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
-  if (fromVersion >= 7 || !isSettingsRecord(values)) return values;
+  if (fromVersion >= 8 || !isSettingsRecord(values)) return values;
   if (values.presets === undefined) {
     if (fromVersion >= 6) return values;
-    // Persist the legacy default even for old settings that relied on implicit presets.
-    const presets = createDefaultPresets().map((preset) => ({
-      ...preset,
-      members: preset.members.map((member) => ({ ...member, maxConcurrency: 1 })),
-    }));
+    // Only the implicit full-stack team existed before v6.
+    const presets = createDefaultPresets();
+    for (const member of presets[0].members) member.maxConcurrency = 1;
     return { ...values, presets };
   }
   if (!Array.isArray(values.presets)) return values;
   const originalPresets = values.presets;
+  let hasModelingPreset = false;
   const presets = originalPresets.map((preset) => {
     if (!isSettingsRecord(preset)) return preset;
+    if (typeof preset.id === "string" && preset.id.trim().toLowerCase() === MODELING_PRESET_ID) {
+      hasModelingPreset = true;
+      return preset;
+    }
     const isBuiltInFullstack = preset.id === "default-fullstack";
-    const savedMembers = isBuiltInFullstack && preset.members === undefined ? [] : preset.members;
+    const migrateDevops = fromVersion < 7 && isBuiltInFullstack;
+    const savedMembers = migrateDevops && preset.members === undefined ? [] : preset.members;
     if (!Array.isArray(savedMembers)) return preset;
 
     let members: unknown[] = savedMembers;
@@ -492,22 +551,23 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
         : member);
     }
     if (fromVersion < 5) members = deduplicateMemberIds(members);
-    members = deduplicateMemberRoleIds(members);
+    if (fromVersion < 7) members = deduplicateMemberRoleIds(members);
     if (fromVersion < 6 && members.some((member) => isSettingsRecord(member) && member.maxConcurrency === undefined)) {
       members = members.map((member) => isSettingsRecord(member) && member.maxConcurrency === undefined
         ? { ...member, maxConcurrency: 1 }
         : member);
     }
-    if (isBuiltInFullstack) members = addBuiltInDevopsToV6(members);
+    if (migrateDevops) members = addBuiltInDevopsToV6(members);
     return members === preset.members ? preset : { ...preset, members };
   });
+  if (!hasModelingPreset) presets.push(createDefault3dModelingPreset());
   return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
 }
 
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 7,
+  version: 8,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });
