@@ -1667,7 +1667,7 @@ export function MemberEditorModal({
               <SettingsRow label={t("memberModal.modelLabel")} error={modelError}>
                 <TextInput
                   value={activeSlot.model}
-                  placeholder="auto/gpt-6.2-sol"
+                  placeholder="gpt-6.3-astra"
                   placeholderTextColor={theme.colors.foregroundMuted}
                   autoCapitalize="none"
                   autoCorrect={false}

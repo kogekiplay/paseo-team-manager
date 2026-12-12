@@ -57,14 +57,17 @@ const ROLE_ALIASES: Record<string, string> = {
   recon: "explorer",
 };
 
-const CODEX_SOL_PREFERENCES: RolePreferences = {
+const CODEX_ASTRA_MODEL_IDS = ["gpt-6.3-astra", "auto/gpt-6.3-astra"];
+const CODEX_SOL_MODEL_IDS = ["gpt-6.2-sol", "auto/gpt-6.2-sol"];
+
+const CODEX_MAIN_PREFERENCES: RolePreferences = {
   providers: ["codex", "claude", "antigravity"],
-  modelIds: ["gpt-6.2-sol", "auto/gpt-6.2-sol"],
+  modelIds: [...CODEX_ASTRA_MODEL_IDS, ...CODEX_SOL_MODEL_IDS],
   thinkingIds: ["xhigh", "high", "medium"],
 };
 
 const ROLE_PREFERENCES: Record<string, RolePreferences> = {
-  backend: CODEX_SOL_PREFERENCES,
+  backend: CODEX_MAIN_PREFERENCES,
   frontend: {
     providers: ["antigravity", "claude", "codex"],
     modelIds: ["gemini-4-neon", "gemini-4-carbon"],
@@ -75,23 +78,23 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
     preferredPoolTargets: [
       {
         provider: "codex",
-        modelIds: ["gpt-6.3-astra", "auto/gpt-6.3-astra", "gpt-6.2-astra", "auto/gpt-6.2-astra"],
+        modelIds: [...CODEX_ASTRA_MODEL_IDS, "gpt-6.2-astra", "auto/gpt-6.2-astra"],
         thinkingIds: ["xhigh", "high"],
         allowHighCost: true,
       },
       { provider: "antigravity", modelIds: ["gemini-4-carbon"], thinkingIds: ["high", "medium"] },
     ],
-    modelIds: ["gemini-4-carbon", "gemini-4-neon", ...CODEX_SOL_PREFERENCES.modelIds],
+    modelIds: ["gemini-4-carbon", "gemini-4-neon", ...CODEX_MAIN_PREFERENCES.modelIds],
     thinkingIds: ["xhigh", "high", "medium"],
   },
-  devops: CODEX_SOL_PREFERENCES,
-  reviewer: CODEX_SOL_PREFERENCES,
-  qa: CODEX_SOL_PREFERENCES,
+  devops: CODEX_MAIN_PREFERENCES,
+  reviewer: CODEX_MAIN_PREFERENCES,
+  qa: CODEX_MAIN_PREFERENCES,
   explorer: {
     providers: ["antigravity", "claude", "codex"],
     modelIds: [
       "gemini-4-hydrogen", "gemini-4-argon", "gpt-6-luna", "auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.1-terra",
-      ...CODEX_SOL_PREFERENCES.modelIds,
+      ...CODEX_SOL_MODEL_IDS, ...CODEX_ASTRA_MODEL_IDS,
     ],
     thinkingIds: ["medium", "low", "high"],
   },
@@ -105,7 +108,10 @@ const DEFAULT_PREFERENCES: RolePreferences = {
 const RETIRED_FLASH_MODEL = /gemini-3\.8-flash/i;
 
 export function isHighCostModelId(modelId: string): boolean {
-  return /(astra|fable)/i.test(modelId);
+  if (/fable/i.test(modelId)) return true;
+  if (!/astra/i.test(modelId)) return false;
+  const parsed = parseModelVersion(splitModelId(modelId).name);
+  return !parsed || compareModelVersions(parsed.version, [6, 3]) < 0;
 }
 
 function canonicalProvider(provider: string): string {

@@ -142,7 +142,7 @@
     "enabledLabel": "常驻角色",
     "enabledHint": "常驻角色会列入指挥主名册；按需角色作为扩展角色呈现，按需调用。",
     "maxConcurrencyLabel": "最大并行实例数",
-    "maxConcurrencyHint": "只读角色共享当前工作区并行；可写角色文件互斥时优先共享，存在写入冲突时自动用 Paseo worktree 隔离；高成本模型（astra / fable）单指挥默认最多同时运行 1 个实例。",
+    "maxConcurrencyHint": "只读角色共享当前工作区并行；可写角色文件互斥时优先共享，存在写入冲突时自动用 Paseo worktree 隔离；高成本模型（fable、旧版 6.0–6.2 astra 及版本不明的 astra）单指挥默认最多同时运行 1 个实例，gpt-6.3-astra 及更新版按各角色并发上限正常并行。",
     "maxConcurrencySingleOption": "1（单实例串行）",
     "maxConcurrencyParallelOption": "{{count}}（最多并行 {{count}} 个）",
     "providerLabel": "模型提供方",

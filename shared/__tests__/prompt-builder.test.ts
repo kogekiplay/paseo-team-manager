@@ -67,7 +67,7 @@ test("the commander gets copyable native tool parameters for enabled members", (
   const [backend, frontend, advisor, devops, ...otherExamples] = [...core.matchAll(/^`({.+})`$/gm)]
     .map(([, json]) => JSON.parse(json));
   assert.deepEqual(backend, {
-    provider: "codex/auto/gpt-6.2-sol",
+    provider: "codex/gpt-6.3-astra",
     settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
     labels: { "paseo-team-manager.role": "backend", "paseo-team-manager.preset": "default-fullstack" },
     recommendedTitlePrefix: "[backend] ",
@@ -85,7 +85,7 @@ test("the commander gets copyable native tool parameters for enabled members", (
     recommendedTitlePrefix: "[advisor] ",
   });
   assert.deepEqual(devops, {
-    provider: "codex/auto/gpt-6.2-sol",
+    provider: "codex/gpt-6.3-astra",
     settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
     labels: { "paseo-team-manager.role": "devops", "paseo-team-manager.preset": "default-fullstack" },
     recommendedTitlePrefix: "[devops] ",
@@ -103,7 +103,7 @@ test("the commander gets copyable native tool parameters for enabled members", (
     assert.ok(prompt.includes(text));
   }
   assert.match(prompt, /provider\/model/);
-  assert.match(prompt, /首选或候选.*严禁擅用池外 `astra`、`fable` 等高成本模型/);
+  assert.match(prompt, /首选或候选.*严禁擅用池外高成本模型/);
 });
 
 test("candidate lines include only the provider and settings present on that candidate", () => {
@@ -171,7 +171,9 @@ test("the commander gets role capacity, dispatch and worktree guidance with a hi
   assert.match(prompt, /可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享/);
   assert.match(prompt, /禁止子智能体并发 `git commit` 或安装依赖/);
   assert.match(prompt, /文件重叠、构建测试锁冲突或多方案竞争实现时.*`create_workspace\(isolation: "worktree"\)`.*审查合入/);
-  assert.match(prompt, /单指挥默认至多同时运行 1 个高成本实例（允许 Astra \+ Carbon 或 Carbon × 2），仅用户本轮明确点名要求并行多个高成本实例时，才可在不超过该角色并行上限的前提下执行/);
+  assert.match(prompt, /单指挥默认至多同时运行 1 个高成本实例（`fable`、旧版 `6\.0–6\.2 astra` 及版本不明的 `astra`）/);
+  assert.match(prompt, /`gpt-6\.3-astra` 及更新版按各角色并行上限正常并行/);
+  assert.match(prompt, /仅用户本轮明确点名要求时，才可在各角色并行上限内并行多个高成本实例/);
 });
 
 test("the commander keeps completion callbacks one-way and stops acknowledgement loops", () => {

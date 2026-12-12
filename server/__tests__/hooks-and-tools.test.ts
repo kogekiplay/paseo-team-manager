@@ -32,18 +32,21 @@ const openRequest: PluginHookRequests["agent.open.before"] = {
 };
 const parentLabel = { [PARENT_AGENT_ID_LABEL]: openRequest.agentId };
 
-test("create fills model defaults and role metadata while leaving auto permissions unset", () => {
+test("create fills promoted Astra defaults and role metadata while leaving auto permissions unset", () => {
   const request = {
     config: { provider: "codex", cwd, title: "[BACKEND] 新建接口" },
     metadata: { [METADATA_KEYS.roleId]: "BACKEND" },
     env: { EXISTING: "value" },
   };
-  const result = applyAgentCreateBefore(request, settings, homeDir, codexCatalog);
+  const [codex] = codexCatalog;
+  const model = "gpt-6.3-astra";
+  const catalog = [{ ...codex, models: [...codex.models, { ...codex.models[0], id: model, isDefault: false }] }];
+  const result = applyAgentCreateBefore(request, settings, homeDir, catalog);
   assert.equal(result?.config.modeId, undefined);
   assert.deepEqual(result, {
     ...request,
     config: {
-      ...request.config, model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh",
+      ...request.config, model, thinkingOptionId: "xhigh",
       providerOptions: { service_tier: "default" },
     },
     metadata: { [METADATA_KEYS.roleId]: "BACKEND", [METADATA_KEYS.presetId]: "default-fullstack" },
@@ -396,6 +399,9 @@ test("roster outputs candidate text and preserves the same pool in tool results 
     { provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "", features: {} },
   ];
   assert.deepEqual(members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
+  for (const roleId of ["backend", "devops", "reviewer", "qa"]) {
+    assert.deepEqual(members.find((member) => member.roleId === roleId)?.poolModels, [pool[0]], roleId);
+  }
   assert.deepEqual(resolvedMembers, members);
   assert.deepEqual(snapshots[0]?.members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot, snapshots[0]);

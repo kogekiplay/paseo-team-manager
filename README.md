@@ -22,27 +22,29 @@ The built-in `default-fullstack` preset has seven roles. Backend (`backend`), Fr
 
 | Role | Provider and model | Thinking | Mode | Parallel limit |
 | --- | --- | --- | --- | --- |
-| Backend | `auto` host-adaptive | host-adaptive | Inherited | 2 |
+| Backend | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
 | Frontend | `auto` host-adaptive | host-adaptive | Inherited | 2 |
 | Advisor | Latest Codex Astra (such as `codex/gpt-6.3-astra`), then `antigravity/gemini-4-carbon` | `xhigh` on Astra, `high` on Carbon when supported | Inherited | 2 |
-| DevOps and Deployment | Latest Codex Sol when available | `xhigh` when supported | Inherited | 1 |
-| Reviewer | `auto` host-adaptive | host-adaptive | Inherited | 2 |
-| QA | `auto` host-adaptive | host-adaptive | Inherited | 1 |
+| DevOps and Deployment | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 1 |
+| Reviewer | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
+| QA | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 1 |
 | Explorer | `auto` host-adaptive | host-adaptive | Inherited | 3 |
 
-The default preset stores `provider: "auto"` and resolves each role against the host's ready provider catalog. Versioned preferences choose the highest selectable version in the preferred family across direct and `auto/` routes. For example, Backend, DevOps, Reviewer, and QA prefer the latest Codex Sol, while Frontend prefers Antigravity Neon and Explorer prefers Hydrogen on Antigravity. Ordinary automatic roles exclude Astra and Fable even when one is the provider default. On-demand roles can be made Core in team settings.
+Team Manager v0.5.6 makes `gpt-6.3-astra` the default Codex model for Backend, DevOps, Reviewer, and QA. On the same Plus or Pro plan or an eligible Business seat, the included usage available at Standard speed is about 3× as much with GPT-6.3 Astra as with GPT-6.2 Astra. [OpenAI Work and Codex usage guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
-DevOps builds, packages, releases, and deploys after explicit acceptance and a deployment target are provided. Its default limit of one keeps deployments serial within each Commander session. Without a ready Codex model, it prefers Claude and then Antigravity, filtering out Astra and Fable during automatic selection.
+The default preset stores `provider: "auto"` and resolves each role against the host's ready provider catalog. Versioned preferences choose the highest selectable version in the preferred family across direct and `auto/` routes. When Codex has no selectable Astra 6.3 or later, the primary Codex roles try the `gpt-6.2-sol` family. Frontend prefers Antigravity Neon, and Explorer prefers Antigravity Hydrogen or Argon, or Luna or Terra on Codex. Ordinary automatic matching filters out Fable and Astra versions older than 6.3 or unknown, even when one is the provider default. On-demand roles can be made Core in team settings.
+
+DevOps builds, packages, releases, and deploys after explicit acceptance and a deployment target are provided. Its default limit of one keeps deployments serial within each Commander session. Without a ready Codex model that passes the automatic filters, it prefers Claude and then Antigravity.
 
 ## Ordered model pools
 
 An explicitly configured role can save up to six models. It stores its primary in `provider` and `model` and up to five candidates in `additionalModels`. Each entry has its own thinking option, permission mode, and provider features. Entries can share a provider and must have distinct provider and model pairs. The roster lists the resolved entries in order. If the primary has no usable match, the first resolved candidate becomes the effective primary. Candidates are available for rate limits, unavailability, deeper analysis, or a second opinion from a different model. Same-model parallel work uses the effective primary for each instance.
 
-The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists the newest Codex Astra first with `xhigh` thinking and `service_tier: "default"` when supported, then Carbon with `high` thinking when supported. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning. Astra is the single named high-cost exception in automatic selection.
+The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists the newest Codex Astra first with `xhigh` thinking and `service_tier: "default"` when supported, then Carbon with `high` thinking when supported. The Advisor's preferred pool can still use Astra 6.2 and older on a legacy host. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning.
 
 An unavailable versioned manual slot can use the highest selectable model in the same family from its configured provider. Direct and `auto/` routes can substitute for one another, and custom routes prefer their own prefix before either standard route. For example, `codex/auto/gpt-6.2-astra` can resolve to `codex/gpt-6.3-astra`, and an older host can resolve in the other direction. Each replacement clears the saved permission mode, retains a supported thinking option, and validates features using the replacement model's catalog controls when available. If multiple slots resolve to the same provider and model, the exact slot wins, followed by the first replacement in pool order. A retained replacement produces a `fallback-host` warning with the affected model IDs.
 
-Team Manager v0.5.5 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
+Team Manager v0.5.6 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 
@@ -62,11 +64,11 @@ Healthy, reusable `idle` subagents keep their context and are retained by defaul
 
 Read-only roles can share the current workspace. Roles that write files can share it if their writable paths are strictly disjoint and builds, dependencies, and commits do not conflict. Subagents must avoid concurrent commits or dependency installation. For overlapping files, build or test locks, or competing implementations, the Commander creates a separate worktree and reviews the changes before merging.
 
-Commander instructions apply a soft limit of one concurrent high-cost instance across roles, including Astra and Fable. Astra + Carbon and Carbon × 2 fit that limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
+Commander instructions apply a soft limit of one concurrent high-cost instance across roles. Fable and Astra versions older than 6.3 or unknown count toward this limit. Astra 6.3 and later may run in parallel up to each role's configured limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
 
 ## Changing models in an existing Commander session
 
-Ask a Commander to change a member's model, for example “Switch backend to `codex/auto/gpt-6.2-sol`.” The Commander uses `team_update_member_model` to save an override that locks the role to one model for that session. Clearing the override restores the role's full preset pool.
+Ask a Commander to change a member's model by saying “Switch backend to `codex/gpt-6.3-astra`.” The Commander uses `team_update_member_model` to save an override that locks the role to one model for that session. Clearing the override restores the role's full preset pool.
 
 Starting in v0.3.1, editing a role's model configuration or restoring its defaults in Settings supersedes a session override saved against a different configuration. Overrides from v0.3.0 stay active until reset or rewritten. On the next task, an existing Commander reads the latest roster before dispatching. When a Commander opens or resumes, its instructions also include any detected sync plans for its existing subagents. Paseo 0.17.1's reload API can interrupt a turn, so active sessions get freshness through the live roster.
 

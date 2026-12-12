@@ -48,12 +48,12 @@
   - `service_tier`（Speed）：`default`（Normal / 普通，默认）、`flex`（Flex）、`priority`（Fast）、`ultrafast`（Ultrafast，仅部分模型如 `auto/gpt-6.2-sol` 支持）
   - `plan_mode`（boolean）
 - 可用 Models（均支持 `low` / `medium` / `high` / `xhigh` / `max`，除 Luna 外支持 `ultra`）：
-  - `auto/gpt-6.2-sol`（默认，GPT-6.2 Sol · routing group）
+  - `auto/gpt-6.2-sol`（当时的默认模型，GPT-6.2 Sol · routing group）
   - `auto/gpt-6.1-terra`（GPT-6.1 Terra · routing group）
   - `auto/gpt-6-luna`（GPT-6 Luna · routing group）
 
-> 自动匹配到 Codex 时，后端成员的 `create_agent` 配置示例
-> - `provider`: `"codex/auto/gpt-6.2-sol"`
+> v0.5.6 在目录支持新版 Astra 和 `service_tier` 时，后端成员的 `create_agent` 配置示例
+> - `provider`: `"codex/gpt-6.3-astra"`
 > - `settings`: `{ "thinkingOptionId": "xhigh", "features": { "service_tier": "default" } }`
 
 ### 3.2 Antigravity（8 个模型）
@@ -94,26 +94,28 @@
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `backend` | 后端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
+| `backend` | 后端开发 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
 | `frontend` | 前端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
 | `advisor` | 架构顾问 | `auto`，首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra`），候选 `antigravity/gemini-4-carbon` | Astra 首选 `xhigh`，Carbon 首选 `high` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
-| `devops` | 运维与部署 | `auto`，首选 Codex 最新 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
+| `devops` | 运维与部署 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
 
-架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位。两个目标均不可用时，按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
+v0.5.6 将 `gpt-6.3-astra` 设为插件的 Codex 主力默认模型。Plus、Pro 与包含 Work 和 Codex 用量的 Business 席位在同一订阅和标准速度下，GPT-6.3 Astra 的包含用量约为 GPT-6.2 Astra 的 3 倍。旧宿主机缺少可选的 Astra 6.3 或更新版时，后端、运维、审查和验收优先回退到 `gpt-6.2-sol` 家族。[OpenAI Work 和 Codex 用量说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
-运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`ops`、`sre`、`deploy`、`release` 和 `infra` 共用运维角色的模型匹配偏好。无就绪的 Codex 模型时优先使用 Claude、Antigravity，再考虑其他就绪提供方，自动匹配排除 Astra 和 Fable。
+架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位，旧宿主机仍可选旧版 Astra。两个目标均不可用时，按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
+
+运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`ops`、`sre`、`deploy`、`release` 和 `infra` 共用运维角色的模型匹配偏好。无符合自动匹配条件的 Codex 模型时优先使用 Claude、Antigravity，再考虑其他就绪提供方。
 
 ### 4.3 按需角色（On-demand）
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 定位 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `reviewer` | 代码审查官 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 深度 Code Review、架构风险/边界条件/安全审计，只读审查 |
-| `qa` | 测试与验收 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 编写单元/集成/E2E 测试、复现 Bug、跑回归验证 |
-| `explorer` | 代码库侦察员 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | 代码库检索、依赖梳理、日志定位、文档整理 |
+| `reviewer` | 代码审查官 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 深度 Code Review、架构风险/边界条件/安全审计，只读审查 |
+| `qa` | 测试与验收 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 编写单元/集成/E2E 测试、复现 Bug、跑回归验证 |
+| `explorer` | 代码库侦察员 | `auto`，Antigravity 优先 Hydrogen、Argon，Codex 依次优先 Luna、Terra、Sol、Astra 6.3 及更新版 | 首选 `medium` | 继承默认权限 | 宿主机自适应 | 代码库检索、依赖梳理、日志定位、文档整理 |
 
 3 个按需角色默认关闭。预设用 `enabled` 区分常驻与按需角色，指挥按任务或用户要求调用按需角色。
 
-v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。指挥提示词对 Astra、Fable 等高成本实例施加跨角色软限制，单指挥默认最多同时运行一个，Astra + Carbon 和 Carbon × 2 均允许。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
+v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。Astra 6.3 及更新版按各角色上限并行。Fable、低于 6.3 或版本不明的 Astra 继续受跨角色软限制，单指挥默认最多同时运行一个高成本实例。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
 
 ---
 
@@ -168,7 +170,7 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 
 - `server.registerSettings(teamSettings)` 订阅设置并保留最后有效快照。两类生命周期钩子在尚无有效设置时暂停注入。
 - `server/provider-catalog-cache.ts` 按规范化 `cwd` 缓存目录和抓取时间，最多 32 个作用域。钩子最多等 2 秒，随后取当前目录的缓存。提供方通知和清理递增缓存代数，在途旧请求不能写回快照。目录 RPC 复用缓存和强制刷新路径。
-- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。自动匹配依次查找各偏好家族，在直连和 `auto/` 路由中按数字版本择新，同版本优先精确 ID。常规自动选型排除 Astra 和 Fable，顾问自动池允许指定的 Astra 家族。默认模型选择复用 `pickCatalogDefaultModel` 与 `isAntigravityNativeModel`。
+- `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。自动匹配依次查找各偏好家族，在直连和 `auto/` 路由中按数字版本择新，同版本优先精确 ID。常规自动选型排除 Fable、低于 6.3 或版本不明的 Astra，顾问自动池允许指定的旧版 Astra 家族。默认模型选择复用 `pickCatalogDefaultModel` 与 `isAntigravityNativeModel`。
 - 显式模型在同一就绪提供方缺失或不可选时，按家族匹配可用版本。自定义路由优先本前缀，其次尝试直连和 `auto/`。替换槽位清空 `modeId`，仅保留新模型支持的思考等级。目录控件只校验实际采集的默认模型，其他模型保留显式特性。重复目标优先保留精确槽位，多个替换目标相同时保留第一个。有效池包含替换时返回 `fallback-host`，通过 `fallbackReason` 说明原模型与替换模型。仅丢弃不可用槽位且仍有精确匹配时返回 `explicit`。
 - `server.addHook("agent.create.before", ...)`:
   - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
@@ -241,6 +243,6 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 - [ ] `npm test` 单元测试全绿（覆盖 prompt 生成、顶层/子智能体判定、排除目录/metadata 优先级、配置校验与默认值、工具返回结构）。
 - [ ] `rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" client/` 无任何违规命中。
 - [ ] 本地路径安装到 Paseo daemon：`paseo plugin install /path/to/paseo-team-manager`，`paseo plugin ls` 显示 `paseo-team-manager` 状态为 `running` 且无报错。
-- [ ] 新开顶层会话，确认指挥能识别自己的职责并调用 `team_get_roster`。在具备 Magpie Codex 和 Antigravity 的环境中，确认示例包含后端的 `auto/gpt-6.2-sol`、`xhigh`、`service_tier: default` 和前端的 `gemini-4-neon`、`high`，两者均继承 Paseo 默认权限。确认创建的子智能体获得角色专属指令。
+- [ ] 新开顶层会话，确认指挥能识别自己的职责并调用 `team_get_roster`。在新版 Astra 与 Antigravity 就绪的环境中，确认后端使用 `gpt-6.3-astra` 或更新版、前端使用 `gemini-4-neon`，在目录支持时分别使用 `xhigh`、`high`，两者均继承 Paseo 默认权限。确认 Codex 支持时附带 `service_tier: default`，并确认旧宿主机的后端可回退到 `gpt-6.2-sol`。确认创建的子智能体获得角色专属指令。
 - [ ] 完整撰写 `OVERVIEW.md` 与 `OVERVIEW.zh-CN.md`（遵循 Paseo 官方 listing 规范）。
 - [ ] 不重启 Paseo daemon。

@@ -142,7 +142,7 @@
     "enabledLabel": "Core role",
     "enabledHint": "Core roles appear in the commander's primary roster; on-demand roles stay available when needed.",
     "maxConcurrencyLabel": "Max parallel instances",
-    "maxConcurrencyHint": "Read-only roles share the current workspace in parallel; writable roles prefer sharing when file edits are disjoint and isolate via Paseo worktrees on conflict; high-cost models (astra / fable) default to 1 concurrent instance per commander.",
+    "maxConcurrencyHint": "Read-only roles share the current workspace in parallel; writable roles prefer sharing when file edits are disjoint and isolate via Paseo worktrees on conflict; high-cost models (fable, legacy 6.0–6.2 astra, and unversioned astra) default to 1 concurrent instance per commander, while gpt-6.3-astra and newer run in parallel up to each role's limit.",
     "maxConcurrencySingleOption": "1 (Single instance)",
     "maxConcurrencyParallelOption": "{{count}} (Up to {{count}} in parallel)",
     "providerLabel": "Provider",

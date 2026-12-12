@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findSvgIconProblem } from "@getpaseo/plugin";
-import { evaluateSubagentSync, isAntigravityNativeModel, pickCatalogDefaultModel, resolvePresetMembers, resolveRoleFromCatalog, resolveTeamMember } from "../catalog-defaults.ts";
+import { evaluateSubagentSync, isAntigravityNativeModel, isHighCostModelId, pickCatalogDefaultModel, resolvePresetMembers, resolveRoleFromCatalog, resolveTeamMember } from "../catalog-defaults.ts";
 import { TEAM_MANAGER_ICON } from "../icon.ts";
 import { applySessionMemberOverridesToPreset, createDefaultPresets, getMemberModelSpecs, TeamMemberSchema } from "../settings.ts";
 import type { ProviderCatalogEntry } from "../contracts.ts";
@@ -148,6 +148,17 @@ test("the shared default picker filters retired, foreign and non-selectable mode
   assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["auto/gpt-6.2-astra"], excludeHighCost: true })?.id, "auto/gpt-6.2-sol");
 });
 
+test("high-cost protection applies to Fable and Astra versions older than 6.3 or unknown", () => {
+  for (const id of [
+    "gpt-6.3-astra", "auto/gpt-6.3-astra", "gpt-6.4-astra", "gpt-6.10-astra", "gpt-7-astra",
+    "codex/auto/GPT-6.3-ASTRA-20261212", "gpt-6.2-sol",
+  ]) assert.equal(isHighCostModelId(id), false, id);
+  for (const id of [
+    "gpt-6.2-astra", "auto/gpt-6.2-astra", "gpt-6.2.9-astra", "gpt-6.1-astra", "gpt-6-astra", "custom-astra",
+    "claude-fable", "gpt-6.3-fable", "gpt-6.3-astra-fable",
+  ]) assert.equal(isHighCostModelId(id), true, id);
+});
+
 test("preferences select the newest compatible family model before checking the next preferred ID", () => {
   const entry = { provider: "codex", models: [
     { id: "gpt-6.2-sol", isDefault: true },
@@ -193,19 +204,24 @@ test("the brand icon is a valid self-contained inline SVG", () => {
   assert.doesNotMatch(TEAM_MANAGER_ICON.svg, /<script|<style|on[a-z]+=|https?:/i);
 });
 
-test("the default roles resolve across Magpie Codex and Antigravity", () => {
+test("ordinary roles use Sol on legacy Codex even when Astra is the catalog default", () => {
   const [preset] = createDefaultPresets();
-  const { resolved } = resolvePresetMembers(preset, [codex, antigravity]);
+  const legacyCodex = { ...codex, models: [
+    { ...codex.models[1], isDefault: true }, { ...codex.models[0], isDefault: false },
+  ] };
+  const { resolved } = resolvePresetMembers(preset, [legacyCodex, antigravity]);
   const byRole = new Map(resolved.map((item) => [item.member.roleId, item]));
-  assert.deepEqual(["backend", "qa", "reviewer"].map((role) => [byRole.get(role)?.member.provider, byRole.get(role)?.member.model, byRole.get(role)?.member.thinkingOptionId, byRole.get(role)?.member.modeId]), [
-    ["codex", "auto/gpt-6.2-sol", "xhigh", ""],
-    ["codex", "auto/gpt-6.2-sol", "xhigh", ""],
-    ["codex", "auto/gpt-6.2-sol", "xhigh", ""],
-  ]);
+  for (const role of ["backend", "devops", "reviewer", "qa"]) {
+    assert.deepEqual(byRole.get(role)?.resolvedPool, [{
+      provider: "codex", model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" },
+    }], role);
+  }
   assert.deepEqual([byRole.get("backend")?.member.features, byRole.get("frontend")?.member.features], [{ service_tier: "default" }, {}]);
   assert.deepEqual([byRole.get("frontend")?.member.model, byRole.get("explorer")?.member.model], ["gemini-4-neon", "gemini-4-hydrogen"]);
   assert.equal(byRole.get("frontend")?.member.thinkingOptionId, "high");
-  assert.equal(byRole.get("advisor")?.member.thinkingOptionId, "xhigh");
+  assert.deepEqual(byRole.get("advisor")?.resolvedPool.map(({ model, thinkingOptionId }) => [model, thinkingOptionId]), [
+    ["auto/gpt-6.2-astra", "xhigh"], ["gemini-4-carbon", "high"],
+  ]);
   assert.equal(byRole.get("explorer")?.member.thinkingOptionId, "medium");
   for (const item of resolved) {
     assert.equal(item.status, "auto-matched");
@@ -215,7 +231,7 @@ test("the default roles resolve across Magpie Codex and Antigravity", () => {
   assert.doesNotMatch(serialized, /astra|fable|gemini-3\.8-flash|claude/i);
 });
 
-test("DevOps and its aliases prefer Codex Sol with xhigh and inherit the host mode", () => {
+test("DevOps and its aliases prefer Codex Sol with xhigh on older hosts and inherit the host mode", () => {
   const [,,, devops] = createDefaultPresets()[0].members;
   const hostCodex = {
     ...codex, models: codex.models.map((model) => ({ ...model, isDefault: model.id === "gpt-5.4" })),
@@ -270,14 +286,15 @@ test("the advisor and its aliases resolve the ordered default pool with independ
   assert.deepEqual(resolvePresetMembers(preset, [codex, antigravity]).resolved[2].resolvedPool, pool);
 });
 
-test("the advisor finds the newest standard-route Astra while ordinary roles select Sol", () => {
+test("Codex main roles and the advisor select the newest compatible Astra across standard routes", () => {
   const [preset] = createDefaultPresets();
   const [, , advisor] = preset.members;
-  const astra = { id: "gpt-6.3-astra", label: "Astra", isDefault: true, thinkingOptions: [thinking("high"), thinking("xhigh")] };
-  const futureAstra = { ...astra, id: "auto/gpt-6.4-astra", isDefault: false };
-  const routedAstra = { ...astra, id: "kurumiai/gpt-6.5-astra", isDefault: false };
-  const sol = { ...codex.models[0], id: "gpt-6.3-sol", isDefault: false };
-  const hostCodex = { ...codex, models: [astra, ...codex.models.slice(1, 4), sol] };
+  const astra = { id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [thinking("high", true), thinking("xhigh")] };
+  const autoAstra = { ...astra, id: "auto/gpt-6.3-astra" };
+  const futureAstra = { ...astra, id: "auto/gpt-6.4-astra" };
+  const routedAstra = { ...astra, id: "kurumiai/gpt-6.5-astra" };
+  const sol = codex.models[0];
+  const hostCodex = { ...codex, models: [sol, astra] };
   const released = resolveTeamMember(advisor, [antigravity, hostCodex]);
   assert.deepEqual(released.resolvedPool.map(({ model }) => model), [astra.id, "gemini-4-carbon"]);
 
@@ -285,10 +302,30 @@ test("the advisor finds the newest standard-route Astra while ordinary roles sel
   assert.equal(resolveTeamMember(advisor, [futureHost]).member.model, futureAstra.id);
   assert.equal(resolveTeamMember(advisor, [{ ...futureHost, models: [routedAstra] }, antigravity]).member.model, "gemini-4-carbon");
   assert.equal(resolveTeamMember(advisor, [{ ...futureHost, enabled: false }, antigravity]).member.model, "gemini-4-carbon");
-  for (const roleId of ["backend", "devops", "reviewer", "qa", "explorer"]) {
-    assert.equal(resolveRoleFromCatalog(roleId, [futureHost])?.model, sol.id, roleId);
+  const catalogCases: [ProviderCatalogEntry, string][] = [
+    [hostCodex, astra.id], [{ ...codex, models: [sol, autoAstra] }, autoAstra.id], [futureHost, futureAstra.id],
+  ];
+  for (const [entry, expectedModel] of catalogCases) {
+    for (const roleId of ["backend", "devops", "reviewer", "qa"]) {
+      const member = preset.members.find((item) => item.roleId === roleId);
+      assert.ok(member);
+      const result = resolveTeamMember({ ...member, modeId: "full-access" }, [antigravity, entry]);
+      assert.equal(result.status, "auto-matched", roleId);
+      assert.deepEqual(result.resolvedPool, [{
+        provider: "codex", model: expectedModel, thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" },
+      }], roleId);
+    }
   }
-  assert.equal(resolveRoleFromCatalog("explorer", [codex])?.model, "auto/gpt-6-luna");
+});
+
+test("the explorer prefers Luna and Terra on Codex before Sol and Astra", () => {
+  const preferredIds = ["auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.2-sol", "gpt-6.3-astra"];
+  for (const [index, preferredId] of preferredIds.entries()) {
+    const models = preferredIds.slice(index).reverse().map((id) => ({
+      id, label: id, isDefault: id === "gpt-6.3-astra", thinkingOptions: [thinking("medium")],
+    }));
+    assert.equal(resolveRoleFromCatalog("explorer", [{ ...codex, models }])?.model, preferredId);
+  }
 });
 
 test("the advisor falls back to the preferred ready provider's affordable model", () => {
@@ -428,8 +465,13 @@ test("explicit family fallback can use an older version and respects route bound
   const otherRoute = modelFor("gpt-6.3-astra", { ...host, models: [models[4], codex.models[0]] });
   assert.equal(otherRoute.member.model, codex.models[0].id);
   assert.doesNotMatch(otherRoute.fallbackReason ?? "", /same model family/);
-  const otherProvider = resolveTeamMember({ ...advisor, model: "gpt-6.3-astra" }, [{ ...host, provider: "other" }]);
-  assert.equal(otherProvider.status, "unresolved");
+  const otherProvider = resolveTeamMember({ ...advisor, model: "gpt-6.3-astra" }, [
+    { ...host, provider: "other", models: [{ ...astra, id: "gpt-6.4-astra" }] },
+  ]);
+  assert.equal(otherProvider.status, "fallback-host");
+  assert.equal(otherProvider.member.provider, "other");
+  assert.equal(otherProvider.member.modeId, "");
+  assert.equal(otherProvider.fallbackReason, "No configured model is available. Selected an available provider and model from the host catalog.");
 });
 
 test("auto members discard a saved permission mode across all outcomes", () => {

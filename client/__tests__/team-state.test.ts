@@ -1192,15 +1192,30 @@ describe("semantic model spec pills and model pool helpers", () => {
       },
     ]);
 
+    const lockedBackend = locked.members.find((m) => m.roleId === "backend");
+    assert.ok(lockedBackend);
+    assert.equal(lockedBackend.provider, "codex");
+    assert.equal(lockedBackend.model, "gpt-6.3-astra");
+    assert.equal(lockedBackend.thinkingOptionId, "xhigh");
+    assert.equal(lockedBackend.modeId, "");
+    assert.deepEqual(lockedBackend.features, { service_tier: "default" });
+
     const lockedDevops = locked.members.find((m) => m.roleId === "devops");
     assert.ok(lockedDevops);
     assert.equal(lockedDevops.enabled, true);
     assert.equal(lockedDevops.maxConcurrency, 1);
     assert.equal(lockedDevops.provider, "codex");
-    assert.equal(lockedDevops.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedDevops.model, "gpt-6.3-astra");
     assert.equal(lockedDevops.thinkingOptionId, "xhigh");
     assert.equal(lockedDevops.modeId, "");
     assert.deepEqual(lockedDevops.features, { service_tier: "default" });
+
+    const lockedReviewer = locked.members.find((m) => m.roleId === "reviewer");
+    const lockedQa = locked.members.find((m) => m.roleId === "qa");
+    assert.equal(lockedReviewer?.provider, "codex");
+    assert.equal(lockedReviewer?.model, "gpt-6.3-astra");
+    assert.equal(lockedQa?.provider, "codex");
+    assert.equal(lockedQa?.model, "gpt-6.3-astra");
 
     // Duplicating a preset with a multi-model pool deep-copies primary and candidate features
     const duplicated = duplicatePreset([locked], locked.id, "Copy");
@@ -1228,6 +1243,176 @@ describe("semantic model spec pills and model pool helpers", () => {
     const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
     assert.equal(autoDevops?.enabled, true);
     assert.equal(autoDevops?.maxConcurrency, 1);
+  });
+
+  it("falls back to gpt-6.2-sol on legacy hosts without 6.3-astra and applies v0.5.6 high-cost filtering in findNextCandidateSpec", () => {
+    const legacyCodexCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [{ id: "auto", label: "Auto" }],
+        models: [
+          {
+            id: "auto/gpt-6.2-astra",
+            label: "GPT-6.2 Astra",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "auto/gpt-6.2-sol",
+            label: "GPT-6.2 Sol",
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "gpt-6.2-fable",
+            label: "GPT-6.2 Fable",
+            thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [{ id: "full-access", label: "Full Access" }],
+        models: [
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini 4 Carbon",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [{ id: "high", label: "High" }],
+          },
+          {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            isDefault: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [{ id: "high", label: "High" }],
+          },
+        ],
+        controls: [],
+      },
+    ];
+
+    const { preset: lockedLegacy, lockedCount } = lockPresetMembersToHost(
+      DEFAULT_TEAM_SETTINGS.presets[0],
+      legacyCodexCatalog,
+    );
+    assert.equal(lockedCount, 7);
+    assert.equal(TeamPresetSchema.safeParse(lockedLegacy).success, true);
+
+    for (const roleId of ["backend", "devops", "reviewer", "qa"] as const) {
+      const member = lockedLegacy.members.find((m) => m.roleId === roleId);
+      assert.ok(member, `Expected locked ${roleId}`);
+      assert.equal(member.provider, "codex");
+      assert.equal(member.model, "auto/gpt-6.2-sol");
+      assert.equal(member.thinkingOptionId, "xhigh");
+      assert.equal(member.modeId, "");
+      assert.deepEqual(member.features, { service_tier: "default" });
+    }
+
+    // Advisor can still lock legacy 6.2-astra primary + carbon candidate on legacy hosts
+    const lockedAdvisor = lockedLegacy.members.find((m) => m.roleId === "advisor");
+    assert.equal(lockedAdvisor?.provider, "codex");
+    assert.equal(lockedAdvisor?.model, "auto/gpt-6.2-astra");
+    assert.deepEqual(lockedAdvisor?.additionalModels, [
+      {
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
+        modeId: "",
+        features: {},
+      },
+    ]);
+
+    // findNextCandidateSpec treats gpt-6.3-astra as standard cost while still excluding legacy/unversioned astra and fable
+    const v056CandidateCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [{ id: "auto", label: "Auto" }],
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            label: "GPT-6.3 Astra",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+          {
+            id: "auto/gpt-6.2-astra",
+            label: "GPT-6.2 Astra",
+            thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+          },
+          {
+            id: "gpt-astra",
+            label: "GPT Astra",
+            thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+          },
+          {
+            id: "gpt-6.2-fable",
+            label: "GPT-6.2 Fable",
+            thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+          },
+          {
+            id: "auto/gpt-6.2-sol",
+            label: "GPT-6.2 Sol",
+            thinkingOptions: [{ id: "xhigh", label: "Extra High" }],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+    ];
+
+    const astra63Candidate = findNextCandidateSpec(v056CandidateCatalog, [
+      { provider: "codex", model: "auto/gpt-6.2-sol" },
+    ]);
+    assert.deepEqual(astra63Candidate, {
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      thinkingOptionId: "xhigh",
+      modeId: "",
+      features: { service_tier: "default" },
+    });
+
+    const onlyHighCostLeft = findNextCandidateSpec(v056CandidateCatalog, [
+      { provider: "codex", model: "auto/gpt-6.2-sol" },
+      { provider: "codex", model: "gpt-6.3-astra" },
+    ]);
+    assert.equal(onlyHighCostLeft, null);
   });
 
   it("applyResolvedFallbackToMember saves full same-family substituted model pool, keeps maxConcurrency, and clears modeId on replaced slots", () => {
