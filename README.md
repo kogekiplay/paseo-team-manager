@@ -4,13 +4,19 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
-- **Automatic Commander instructions**: New top-level sessions receive structured project coordination instructions, workspace context, active member presets, and ready-to-copy `create_agent` parameters.
+- **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
 - **Native Paseo collaboration**: The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with `notifyOnFinish` to preserve completion wakeups and the native Subagents track.
 - **Role isolation and configuration fallback**: Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Child sessions receive only their role instructions and do not receive Commander instructions.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
+
+In v0.5.7 the Commander prompt lists shared labels and title formats once. Roles with identical primary model settings can refer to the first matching role and keep their own candidates. If several Core roles need model discovery, the prompt groups them by status and target provider and gives one `list_providers / list_models` instruction per group. A host substitution still shows the affected role's reason and replacement parameters.
+
+Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
+
+With both Advisor models ready and Luna available for DevOps, the full-stack test prompt shrank from 3,440 characters in v0.5.6 to 2,046 in v0.5.7 (40.5%) when Astra supports up to `xhigh`. With `max` available, the Advisor has its own settings and the prompt takes 2,145 characters. With an empty catalog and an Antigravity caller, the same preset takes 1,729 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
@@ -24,27 +30,29 @@ The built-in `default-fullstack` preset has seven roles. Backend (`backend`), Fr
 | --- | --- | --- | --- | --- |
 | Backend | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
 | Frontend | `auto` host-adaptive | host-adaptive | Inherited | 2 |
-| Advisor | Latest Codex Astra (such as `codex/gpt-6.3-astra`), then `antigravity/gemini-4-carbon` | `xhigh` on Astra, `high` on Carbon when supported | Inherited | 2 |
-| DevOps and Deployment | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 1 |
+| Advisor | Latest Codex Astra (such as `codex/gpt-6.3-astra`), then `antigravity/gemini-4-carbon` | Astra prefers `max`, then `xhigh`, then `high`. Carbon prefers `high`, then `medium`. | Inherited | 2 |
+| DevOps and Deployment | Codex Luna, then Terra, Sol, Astra 6.3 or later | `high`, then `medium`, then `xhigh` | Inherited | 1 |
 | Reviewer | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
 | QA | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 1 |
 | Explorer | `auto` host-adaptive | host-adaptive | Inherited | 3 |
 
-Team Manager v0.5.6 makes `gpt-6.3-astra` the default Codex model for Backend, DevOps, Reviewer, and QA. On the same Plus or Pro plan or an eligible Business seat, the included usage available at Standard speed is about 3× as much with GPT-6.3 Astra as with GPT-6.2 Astra. [OpenAI Work and Codex usage guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+Team Manager v0.5.7 keeps `gpt-6.3-astra` as the default Codex model for Backend, Reviewer, and QA. On the same Plus or Pro plan or an eligible Business seat, the included usage available at Standard speed is about 3× as much with GPT-6.3 Astra as with GPT-6.2 Astra. [OpenAI Work and Codex usage guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
 The default preset stores `provider: "auto"` and resolves each role against the host's ready provider catalog. Versioned preferences choose the highest selectable version in the preferred family across direct and `auto/` routes. When Codex has no selectable Astra 6.3 or later, the primary Codex roles try the `gpt-6.2-sol` family. Frontend prefers Antigravity Neon, and Explorer prefers Antigravity Hydrogen or Argon, or Luna or Terra on Codex. Ordinary automatic matching filters out Fable and Astra versions older than 6.3 or unknown, even when one is the provider default. On-demand roles can be made Core in team settings.
 
-DevOps builds, packages, releases, and deploys after explicit acceptance and a deployment target are provided. Its default limit of one keeps deployments serial within each Commander session. Without a ready Codex model that passes the automatic filters, it prefers Claude and then Antigravity.
+DevOps and its aliases (`ops`, `sre`, `deploy`, `release`, `infra`) prefer lightweight, lower-cost models. Codex tries `gpt-6-luna` or `auto/gpt-6-luna` first, followed by Terra, Sol, and Astra 6.3 or later. If no eligible Codex model is ready, DevOps prefers Claude with Haiku first, then Antigravity with Hydrogen before Argon. Automatic matching leaves permissions to the host and adds `service_tier: "default"` only when supported.
+
+DevOps builds, packages, releases, and deploys after explicit acceptance and a deployment target are provided. Its default limit of one keeps deployments serial within each Commander session.
 
 ## Ordered model pools
 
 An explicitly configured role can save up to six models. It stores its primary in `provider` and `model` and up to five candidates in `additionalModels`. Each entry has its own thinking option, permission mode, and provider features. Entries can share a provider and must have distinct provider and model pairs. The roster lists the resolved entries in order. If the primary has no usable match, the first resolved candidate becomes the effective primary. Candidates are available for rate limits, unavailability, deeper analysis, or a second opinion from a different model. Same-model parallel work uses the effective primary for each instance.
 
-The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists the newest Codex Astra first with `xhigh` thinking and `service_tier: "default"` when supported, then Carbon with `high` thinking when supported. The Advisor's preferred pool can still use Astra 6.2 and older on a legacy host. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning.
+The Advisor gives independent, read-only second opinions on architecture, trade-offs, and root causes. Its automatic pool lists the newest Codex Astra first with `max` thinking and `service_tier: "default"` when supported, then Carbon with `high` thinking when supported. The Advisor's preferred pool can still use Astra 6.2 and older on a legacy host. A host with one preferred model uses it alone. A host with neither chooses a regular catalog model without a fallback warning.
 
 An unavailable versioned manual slot can use the highest selectable model in the same family from its configured provider. Direct and `auto/` routes can substitute for one another, and custom routes prefer their own prefix before either standard route. For example, `codex/auto/gpt-6.2-astra` can resolve to `codex/gpt-6.3-astra`, and an older host can resolve in the other direction. Each replacement clears the saved permission mode, retains a supported thinking option, and validates features using the replacement model's catalog controls when available. If multiple slots resolve to the same provider and model, the exact slot wins, followed by the first replacement in pool order. A retained replacement produces a `fallback-host` warning with the affected model IDs.
 
-Team Manager v0.5.6 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
+Team Manager v0.5.7 uses settings schema v7. The v6 → v7 migration adds DevOps to a saved `default-fullstack` preset if it has neither a `devops` nor an `ops` role, ignoring case. Existing members keep their configuration and capacity, and their session model overrides stay active.
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 

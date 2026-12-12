@@ -539,7 +539,7 @@ describe("brand SVG icon and host auto-match helpers", () => {
     assert.equal(lockedDevops?.maxConcurrency, 1);
     assert.equal(lockedDevops?.provider, "codex");
     assert.equal(lockedDevops?.model, "auto/gpt-6.2-sol");
-    assert.equal(lockedDevops?.thinkingOptionId, "xhigh");
+    assert.equal(lockedDevops?.thinkingOptionId, "high");
     assert.equal(lockedDevops?.modeId, "");
     assert.deepEqual(lockedDevops?.features, { service_tier: "default" });
 
@@ -1151,6 +1151,7 @@ describe("semantic model spec pills and model pool helpers", () => {
             thinkingOptions: [
               { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
+              { id: "max", label: "Max" },
               { id: "persistent", label: "Persistent" },
             ],
           },
@@ -1179,7 +1180,7 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.ok(lockedAdvisor);
     assert.equal(lockedAdvisor.provider, "codex");
     assert.equal(lockedAdvisor.model, "gpt-6.3-astra");
-    assert.equal(lockedAdvisor.thinkingOptionId, "xhigh");
+    assert.equal(lockedAdvisor.thinkingOptionId, "max");
     assert.equal(lockedAdvisor.modeId, "");
     assert.deepEqual(lockedAdvisor.features, { service_tier: "default" });
     assert.deepEqual(lockedAdvisor.additionalModels, [
@@ -1205,8 +1206,8 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lockedDevops.enabled, true);
     assert.equal(lockedDevops.maxConcurrency, 1);
     assert.equal(lockedDevops.provider, "codex");
-    assert.equal(lockedDevops.model, "gpt-6.3-astra");
-    assert.equal(lockedDevops.thinkingOptionId, "xhigh");
+    assert.equal(lockedDevops.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedDevops.thinkingOptionId, "high");
     assert.equal(lockedDevops.modeId, "");
     assert.deepEqual(lockedDevops.features, { service_tier: "default" });
 
@@ -1214,8 +1215,56 @@ describe("semantic model spec pills and model pool helpers", () => {
     const lockedQa = locked.members.find((m) => m.roleId === "qa");
     assert.equal(lockedReviewer?.provider, "codex");
     assert.equal(lockedReviewer?.model, "gpt-6.3-astra");
+    assert.equal(lockedReviewer?.thinkingOptionId, "xhigh");
     assert.equal(lockedQa?.provider, "codex");
     assert.equal(lockedQa?.model, "gpt-6.3-astra");
+    assert.equal(lockedQa?.thinkingOptionId, "xhigh");
+
+    // When gpt-6-luna is available on Codex, devops locks to codex/gpt-6-luna (high)
+    // while backend, reviewer, and qa keep codex/gpt-6.3-astra (xhigh)
+    const lunaPoolCatalog: ProviderCatalogEntry[] = dualPoolCatalog.map((entry) =>
+      entry.provider === "codex"
+        ? {
+            ...entry,
+            models: [
+              ...entry.models,
+              {
+                id: "gpt-6-luna",
+                label: "GPT-6 Luna",
+                thinkingOptions: [
+                  { id: "medium", label: "Medium" },
+                  { id: "high", label: "High" },
+                  { id: "xhigh", label: "Extra High" },
+                ],
+              },
+            ],
+          }
+        : entry,
+    );
+    const { preset: lockedWithLuna, lockedCount: lockedWithLunaCount } =
+      lockPresetMembersToHost(defaultPreset, lunaPoolCatalog);
+    assert.equal(lockedWithLunaCount, 7);
+    assert.equal(TeamPresetSchema.safeParse(lockedWithLuna).success, true);
+
+    const lunaDevops = lockedWithLuna.members.find((m) => m.roleId === "devops");
+    assert.ok(lunaDevops);
+    assert.equal(lunaDevops.enabled, true);
+    assert.equal(lunaDevops.maxConcurrency, 1);
+    assert.equal(lunaDevops.provider, "codex");
+    assert.equal(lunaDevops.model, "gpt-6-luna");
+    assert.equal(lunaDevops.thinkingOptionId, "high");
+    assert.equal(lunaDevops.modeId, "");
+    assert.deepEqual(lunaDevops.features, { service_tier: "default" });
+
+    for (const roleId of ["backend", "reviewer", "qa"] as const) {
+      const member = lockedWithLuna.members.find((m) => m.roleId === roleId);
+      assert.ok(member, `Expected locked ${roleId} in Luna catalog`);
+      assert.equal(member.provider, "codex");
+      assert.equal(member.model, "gpt-6.3-astra");
+      assert.equal(member.thinkingOptionId, "xhigh");
+      assert.equal(member.modeId, "");
+      assert.deepEqual(member.features, { service_tier: "default" });
+    }
 
     // Duplicating a preset with a multi-model pool deep-copies primary and candidate features
     const duplicated = duplicatePreset([locked], locked.id, "Copy");
@@ -1321,7 +1370,7 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lockedCount, 7);
     assert.equal(TeamPresetSchema.safeParse(lockedLegacy).success, true);
 
-    for (const roleId of ["backend", "devops", "reviewer", "qa"] as const) {
+    for (const roleId of ["backend", "reviewer", "qa"] as const) {
       const member = lockedLegacy.members.find((m) => m.roleId === roleId);
       assert.ok(member, `Expected locked ${roleId}`);
       assert.equal(member.provider, "codex");
@@ -1331,10 +1380,22 @@ describe("semantic model spec pills and model pool helpers", () => {
       assert.deepEqual(member.features, { service_tier: "default" });
     }
 
+    const lockedLegacyDevops = lockedLegacy.members.find((m) => m.roleId === "devops");
+    assert.ok(lockedLegacyDevops, "Expected locked devops");
+    assert.equal(lockedLegacyDevops.enabled, true);
+    assert.equal(lockedLegacyDevops.maxConcurrency, 1);
+    assert.equal(lockedLegacyDevops.provider, "codex");
+    assert.equal(lockedLegacyDevops.model, "auto/gpt-6.2-sol");
+    assert.equal(lockedLegacyDevops.thinkingOptionId, "high");
+    assert.equal(lockedLegacyDevops.modeId, "");
+    assert.deepEqual(lockedLegacyDevops.features, { service_tier: "default" });
+
     // Advisor can still lock legacy 6.2-astra primary + carbon candidate on legacy hosts
+    // and smoothly falls back to xhigh when max is not supported
     const lockedAdvisor = lockedLegacy.members.find((m) => m.roleId === "advisor");
     assert.equal(lockedAdvisor?.provider, "codex");
     assert.equal(lockedAdvisor?.model, "auto/gpt-6.2-astra");
+    assert.equal(lockedAdvisor?.thinkingOptionId, "xhigh");
     assert.deepEqual(lockedAdvisor?.additionalModels, [
       {
         provider: "antigravity",
@@ -1435,6 +1496,7 @@ describe("semantic model spec pills and model pool helpers", () => {
             thinkingOptions: [
               { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
+              { id: "max", label: "Max" },
               { id: "persistent", label: "Persistent" },
             ],
           },

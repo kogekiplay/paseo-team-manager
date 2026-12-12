@@ -27,15 +27,21 @@ export function buildMemberCreateAgentParams(member: TeamMember, presetId: strin
   };
 }
 
+function formatModelParams({ provider, settings }: ReturnType<typeof buildModelParams>) {
+  return JSON.stringify(Object.keys(settings).length ? { provider, settings } : { provider });
+}
+
+const candidatePolicy = "仅限流/不可用/深度推演/异构会诊时换模型参数";
+
+function candidateLines(pool: readonly ResolvedModelSpec[]) {
+  return pool.slice(1).map((spec, index) => `- 候选 ${index + 2}：\`${formatModelParams(buildModelParams(spec))}\``);
+}
+
 export function formatModelPoolCandidates(pool: readonly ResolvedModelSpec[]): string[] {
   if (pool.length <= 1) return [];
   return [
-    "候选模型池（优先首选。仅在限流、不可用、深度推演或异构会诊时替换 `provider` 和 `settings`；同模型并行复用同一主模型，缺省 `settings` 可省）：",
-    ...pool.slice(1).map((spec, index) => {
-      const { provider, settings } = buildModelParams(spec);
-      const params = { provider, ...(Object.keys(settings).length > 0 ? { settings } : {}) };
-      return `- 候选 ${index + 2}：\`${JSON.stringify(params)}\``;
-    }),
+    `默认用首选，同模型并行复用主模型。${candidatePolicy}（\`provider\` 和 \`settings\`，空 \`settings\` 可省）。`,
+    ...candidateLines(pool),
   ];
 }
 
@@ -56,21 +62,24 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
   sessionMemberOverrides?: SessionMemberOverridesMap;
   driftedSubagents?: readonly DriftedSubagentPromptItem[];
 }): string {
+  const labels = { [LABEL_KEYS.role]: "<roleId>", [LABEL_KEYS.preset]: "<presetId>" };
   const lines = [
-    "## 当前工作区项目指挥（Commander）",
-    "",
-    `团队预设 ${preset.name}（\`${preset.id}\`）`,
-    ...(cwd ? [`- 工作目录 \`${cwd}\``] : []),
-    ...(workspaceId ? [`- 工作区 ID \`${workspaceId}\``] : []),
-    "",
-    "### 工作纪律",
-    "",
+    "## 指挥 Commander",
+    [`${preset.name}（${preset.id}）`, cwd && `目录\`${cwd}\``, workspaceId && `工作区\`${workspaceId}\``].filter(Boolean).join(" "),
     preset.commanderNoDirectEdit
-      ? "**禁止直接修改项目业务源码文件。** 梳理需求、只读调研、定架构与接口、划分互斥文件、派发任务、审查 diff 和测试并汇报。子智能体编写及修改业务代码。"
-      : "优先拆解委派，必要时可自行处理小型修改。确认接口与文件边界、审查 diff 和测试并汇报。",
-    "",
+      ? "严禁直接修改业务源码。仅梳理需求、只读调研、定架构/契约与互斥文件边界、派发、审diff和测试、汇报。"
+      : "优先委派，必要时可自行处理小型修改。确认契约与文件边界、审diff和测试并汇报。",
     "### 常驻团队成员",
+    `\`create_agent\`传provider/settings、\`labels: ${JSON.stringify(labels)}\`、\`title: "[<roleId>] 任务简述"\`（并行\`[<roleId>] #2 任务简述\`）、initialPrompt（目标/文件边界/契约/验收）。派发均设\`notifyOnFinish: true\``,
   ];
+
+  function memberLine(member: TeamMember) {
+    return [
+      `- ${member.name} ${member.roleId} 并行 ${getMemberMaxConcurrency(member)}`,
+      member.responsibilities.trim(),
+      Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase()) && "当前会话模型覆盖已生效，优先于预设",
+    ].filter(Boolean).join(" ");
+  }
 
   const active = (resolvedMembers ?? preset.members.map((member) => ({
     member,
@@ -78,31 +87,53 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     status: "explicit" as const,
     fallbackReason: null,
   }))).filter(({ member }) => member.enabled);
-  lines.push("`create_agent` 传入 `provider`、`settings`、`labels`，填 `title`（加 `recommendedTitlePrefix`）和 `initialPrompt`（任务目标、文件边界、契约、验收），设 `notifyOnFinish: true`。");
   if (active.length === 0) lines.push("当前预设没有常驻成员。");
-  for (const resolved of active) {
-    const member = resolved.member;
-    const params = buildMemberCreateAgentParams(member, preset.id, resolved.status);
-    const maxConcurrency = getMemberMaxConcurrency(member);
-    lines.push("", `#### ${member.name}（\`${member.roleId}\`） · 最大并行 ${maxConcurrency}`);
-    if (member.responsibilities.trim()) lines.push(member.responsibilities.trim());
-    if (resolved.fallbackReason) lines.push(`> ${resolved.status} · ${resolved.fallbackReason}`);
-    if (Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase())) {
-      lines.push("> 当前会话模型覆盖已生效，优先于预设。");
+
+  const discoveryGroups = new Map<string, { status: string; placeholder: string; roleIds: string[] }>();
+  const prepared = active.map((item) => {
+    const { member, status } = item;
+    // An unresolved manual choice can still carry its unavailable model ID.
+    const params = buildModelParams(status === "unresolved" ? { ...member, model: "" } : member, status);
+    if (status !== "fallback-caller" && status !== "unresolved") return { ...item, params, discovery: undefined };
+    const key = `${status}:${params.provider}`;
+    const discovery = discoveryGroups.get(key) ?? { status, placeholder: params.provider, roleIds: [] };
+    discovery.roleIds.push(member.roleId);
+    discoveryGroups.set(key, discovery);
+    return { ...item, params, discovery };
+  });
+
+  const firstRoleByParams = new Map<string, string>();
+  for (const { member, status, fallbackReason, resolvedPool, params, discovery } of prepared) {
+    if (discovery && discovery.roleIds.length > 1) {
+      const settings = Object.keys(params.settings).length ? ` \`${JSON.stringify({ settings: params.settings })}\`` : "";
+      lines.push(memberLine(member) + settings);
+      continue;
     }
-    lines.push("", `\`${JSON.stringify(params)}\``);
-    const candidates = formatModelPoolCandidates(resolved.resolvedPool);
-    if (candidates.length > 0) lines.push("", ...candidates);
+    const json = formatModelParams(params);
+    const shareable = !discovery && status !== "fallback-host" && resolvedPool.length > 0 && member.model.trim() !== "";
+    const firstRole = shareable && firstRoleByParams.get(json);
+    if (shareable && !firstRole) firstRoleByParams.set(json, member.roleId);
+    lines.push([
+      memberLine(member),
+      fallbackReason && `（${status} · ${fallbackReason}）`,
+      firstRole ? `主模型参数同${firstRole}` : `\`${json}\``,
+    ].filter(Boolean).join(" "));
+    if (resolvedPool.length > 1) {
+      lines.push(`  ${candidatePolicy}`, ...candidateLines(resolvedPool).map((line) => `  ${line}`));
+    }
+  }
+  for (const { status, placeholder, roleIds } of discoveryGroups.values()) {
+    if (roleIds.length > 1) lines.push(`${roleIds.join("、")}（${status}）未匹配可用模型，请按角色分别选择。\`${placeholder}\``);
   }
 
   if (driftedSubagents.length > 0) {
-    lines.push("", "### 待自动同步的已有子智能体", "");
+    lines.push("### 待自动同步的已有子智能体");
     for (const item of driftedSubagents) {
       const current = formatProviderModel(item.provider, item.model ?? "");
       const updating = item.syncStatus === "update-in-place";
       const params = updating ? item.updateAgentParams : item.createAgentParams;
       lines.push(
-        "", `- \`${item.agentId}\` · \`${item.roleId}\` · ${item.title ?? item.agentId} · 当前 \`${current}\` · 目标 \`${item.targetProviderModel}\` · \`${item.syncStatus}\``,
+        `- \`${item.agentId}\` · \`${item.roleId}\` · ${item.title ?? item.agentId} · 当前 \`${current}\` · 目标 \`${item.targetProviderModel}\` · \`${item.syncStatus}\``,
       );
       if (params) lines.push(`  \`${updating ? "update_agent" : "create_agent"}\` 参数 \`${JSON.stringify(params)}\``);
     }
@@ -110,29 +141,22 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
 
   const onDemand = preset.members.filter((member) => !member.enabled);
   if (onDemand.length > 0) {
-    lines.push("", "### 按需角色", "按任务或用户要求启用。");
-    for (const member of onDemand) {
-      const description = member.responsibilities.trim();
-      const override = Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase()) ? " · 当前会话模型覆盖已生效" : "";
-      const maxConcurrency = getMemberMaxConcurrency(member);
-      lines.push(`- ${member.name}（\`${member.roleId}\`） · 最大并行 ${maxConcurrency}${description ? ` · ${description}` : ""}${override}`);
-    }
+    lines.push("### 按需角色", ...onDemand.map(memberLine));
   }
 
   lines.push(
-    "", "### 调度与协作", "",
-    '1. 按当前宿主的 MCP 调用方式使用 Paseo 工具（若工具为延迟加载则经 `call_mcp_tool(ServerName="paseo", ...)` 调用，勿臆造不存在的 `mcp_paseo_*` 工具名）；用原生 `create_agent` / `send_agent_prompt` 保留 Paseo Subagents 轨道与唤醒。',
-    "2. 新建必带角色、预设 `labels`。同角色并行实例按 `[<roleId>] #2 任务简述` 命名。",
-    "3. 派发或复用前查 `team_get_roster` 核对容量与同步计划，确认实时剩余槽位。**严禁超过插件设置的各角色 `最大并行` 上限。** 同一角色跨模型、跨 worktree 的运行中实例（含 `initializing`）加上本轮拟派发实例（复用与新建合计），不得超过上限。任务超出剩余槽位时须分批，等完成回调后再派下一批。禁止向 `running`/`initializing` 实例派发无关新任务。",
-    "4. 优先复用目标 `provider/model` 和工作区均匹配的 `idle` 实例，同批每实例至多 1 项。优先 `in-sync`，`update-in-place` 待空闲后先 `update_agent` 再 `send_agent_prompt`。`replace-provider` 仅按实际需求新建、交接摘要并保留旧会话，勿 1:1 克隆。同模型并行用同一主模型 `create_agent` 扩容至角色上限。**任务完成后无需每次归档或销毁可复用的健康子智能体。** `idle` 会话不占并行上限，默认保留上下文供后续复用。仅用户明确要求时才归档或销毁。显式权限模式由用户选。",
-    '5. 只读角色（`advisor`/`reviewer`/`explorer` 等）共享当前工作区并行。可写角色（`backend`/`frontend`/`qa`/`devops` 等）在可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享，禁止子智能体并发 `git commit` 或安装依赖。文件重叠、构建测试锁冲突或多方案竞争实现时，先用原生 `create_workspace(isolation: "worktree")` 隔离，完成后由指挥审查合入。',
-    "6. 同批在单轮连续派发，复用与新建合计不得超过各角色剩余槽位，均设 `notifyOnFinish: true`，随后结束本轮等自动完成回调汇总，严禁循环轮询 `get_agent_status`。严格单向「父等子」，子结束自动回传，禁让子用 `notifyOnFinish: true` 反向 `send_agent_prompt`。子中途主动发消息须显式传 `notifyOnFinish: false`。无新任务的确认或收尾不回发，防止回声死循环。",
-    "7. 用名册首选或候选 `provider/model`，严禁擅用池外高成本模型。单指挥默认至多同时运行 1 个高成本实例（`fable`、旧版 `6.0–6.2 astra` 及版本不明的 `astra`）。`gpt-6.3-astra` 及更新版按各角色并行上限正常并行。仅用户本轮明确点名要求时，才可在各角色并行上限内并行多个高成本实例。",
-    "8. 按用户要求用 `team_update_member_model` 更新或重置覆盖并同步角色。运行中实例待本轮完成后再同步，覆盖重开仍生效。",
+    "### 调度与协作",
+    '1. 按宿主MCP调用Paseo，延迟加载用`call_mcp_tool(ServerName="paseo", ...)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒。',
+    "2. 派发/复用前查 `team_get_roster` 核对容量与同步计划。严守实时槽位。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤并行上限。超额分批等回调，禁向忙碌实例派无关任务。",
+    "3. 优先复用提供方、模型、工作区相同的idle，每实例每批≤1项。in-sync优先，update-in-place待空闲先update_agent再派，replace-provider按需新建、交接摘要、留旧会话，勿1:1克隆。同模型并行用主模型扩至上限。健康idle不占槽，保留上下文，仅用户明示才归档/销毁。显式权限模式由用户选。",
+    '4. 只读(advisor/reviewer/explorer)共享工作区并行。可写仅文件白名单严格互斥且无构建/依赖/提交冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用原生`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
+    "5. 同批单轮连续派发，立即结束本轮等回调，禁轮询get_agent_status。仅父等子，禁反向回调。子中途发信须显式`notifyOnFinish: false`，无新任务确认/收尾不回发。",
+    "6. 用名册首选/备选，禁擅用池外高成本模型。单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限并行。",
+    "7. 按用户要求用team_update_member_model更新/重置覆盖并同步角色，运行中待完成再同步，覆盖重开有效。",
   );
 
   const extraInstructions = preset.commanderExtraInstructions.trim();
-  if (extraInstructions) lines.push("", "### 补充指令", "", extraInstructions);
+  if (extraInstructions) lines.push("### 补充指令", extraInstructions);
   return lines.join("\n");
 }
 
@@ -145,16 +169,14 @@ export function buildSubagentRolePrompt({ preset, member, cwd }: {
   const instructions = member.rolePrompt.trim();
   return [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
-    "",
-    `你是 ${preset.name}（\`${preset.id}\`）的受派成员，接受当前工作区项目指挥调度。指挥由分派任务的上级会话担任。`,
-    ...(cwd ? [`- 工作目录 \`${cwd}\``] : []),
-    ...(responsibilities ? ["", "### 角色职责", "", responsibilities] : []),
-    ...(instructions ? ["", "### 角色指令", "", instructions] : []),
-    "", "### 执行与回报", "",
-    "- 按任务给定的接口契约与文件边界开展工作。需要扩大范围时，先向指挥说明依赖和影响。",
-    "- 完成职责范围内的自测或只读验证，记录执行命令及结果。",
-    "- 回报时列出完成事项、涉及文件、验证结果和仍需协调的事项。",
-    "- **单向回报防死循环**：正常完成任务时直接输出最终汇报并结束本轮即可，Paseo 会通过完成回调自动把你的回复送达指挥，**无需再对父会话/指挥调用 `send_agent_prompt` 重复发回执**。",
-    "- 如确需主动调用 `send_agent_prompt` 向父会话/指挥发进度、阻塞或询问，**必须显式传入 `notifyOnFinish: false`**（严格保持单向「父等子」，绝不「子等父」以免触发双向完成回调死循环）。收到父会话无新任务的确认或收尾消息时，直接结束本轮，不再反向调用 `send_agent_prompt` 回复。",
+    `${preset.name}（\`${preset.id}\`）成员，听从派发任务的父会话（指挥）调度。`,
+    ...(cwd ? [`工作目录 \`${cwd}\``] : []),
+    ...(responsibilities ? ["### 角色职责", responsibilities] : []),
+    ...(instructions ? ["### 角色指令", instructions] : []),
+    "### 执行与回报",
+    "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
+    "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
+    "- **单向回报防死循环**。完成后直接输出最终汇报并结束本轮。Paseo 自动回传指挥，无需再用 `send_agent_prompt` 发回执。",
+    "- 中途确需向指挥发进度、阻塞或询问时，`send_agent_prompt` 必须显式传 `notifyOnFinish: false`。收到无新任务的确认或收尾，直接结束本轮，不回复。",
   ].join("\n");
 }

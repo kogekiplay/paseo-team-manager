@@ -26,6 +26,10 @@ const codexCatalog: ProviderCatalogEntry[] = [{
   models: [{ id: "auto/gpt-6.2-sol", label: "Sol", isDefault: true, thinkingOptions: [{ id: "xhigh", label: "XHigh", isDefault: true }] }],
   controls: [{ type: "select", key: "service_tier", label: "Speed", choices: [{ value: "default", label: "Default" }] }],
 }];
+const luna = {
+  id: "gpt-6-luna", label: "Luna",
+  thinkingOptions: [{ id: "medium", label: "Medium", isDefault: true }, { id: "high", label: "High" }],
+};
 const openRequest: PluginHookRequests["agent.open.before"] = {
   agentId: "commander", workspaceId, cwd, provider: "codex", reason: "create", purpose: "interactive",
   title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
@@ -158,7 +162,7 @@ test("open skips history and background and adds the commander prompt and roster
   assert.equal(result?.appendSystemPrompt?.[0], "Existing prompt");
   const prompt = result?.appendSystemPrompt?.[1] ?? "";
   assert.match(prompt, /Commander/);
-  assert.match(prompt.split("### 按需角色")[0], /### 常驻团队成员[\s\S]*#### 运维与部署（`devops`）/);
+  assert.match(prompt.split("### 按需角色")[0], /### 常驻团队成员[\s\S]*- 运维与部署 devops 并行 1 /);
   assert.doesNotMatch(prompt, /"modeId"/);
   assert.equal(openRequest.tools.length, 0);
 });
@@ -234,21 +238,23 @@ test("open falls back to a child title when role labels and metadata are absent"
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
 });
 
-test("DevOps children receive deployment instructions and inherit the session permission mode", () => {
+test("DevOps children default to Luna, receive deployment instructions and inherit the session permission mode", () => {
   const createRequest = {
     config: { provider: "codex", cwd, title: "[devops] 发布" },
     metadata: { [METADATA_KEYS.roleId]: "devops" },
   };
-  const created = applyAgentCreateBefore(createRequest, settings, homeDir, codexCatalog);
+  const [codex] = codexCatalog;
+  const catalog = [{ ...codex, models: [...codex.models, luna] }];
+  const created = applyAgentCreateBefore(createRequest, settings, homeDir, catalog);
   assert.deepEqual(created?.config, {
     ...createRequest.config,
-    model: "auto/gpt-6.2-sol",
-    thinkingOptionId: "xhigh",
+    model: "gpt-6-luna",
+    thinkingOptionId: "high",
     providerOptions: { service_tier: "default" },
   });
   const result = applyAgentOpenBefore({
     ...openRequest, labels: { ...parentLabel, [LABEL_KEYS.role]: "devops" }, metadata: created?.metadata ?? {},
-  }, settings, tool, homeDir, codexCatalog);
+  }, settings, tool, homeDir, catalog);
   assert.deepEqual(result?.tools, []);
   const prompt = result?.appendSystemPrompt?.[0] ?? "";
   assert.match(prompt, /运维与部署（`devops`）[\s\S]*CI\/CD/);
@@ -323,7 +329,7 @@ test("roster returns current settings, native create parameters and live team ch
   assert.match(degraded.text ?? "", /读取子智能体列表失败.*agent list unavailable/);
   const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0 }));
   assert.deepEqual(degraded.structuredContent, {
-    ...roster, members: withoutObservedAgents, resolvedMembers: withoutObservedAgents, agents: [], agentListError: "agent list unavailable",
+    ...roster, members: withoutObservedAgents, agents: [], agentListError: "agent list unavailable",
   });
 });
 
@@ -377,7 +383,10 @@ test("roster outputs candidate text and preserves the same pool in tool results 
     { ...codexCatalog[0], models: [
       ...codexCatalog[0].models,
       { ...codexCatalog[0].models[0], id: "auto/gpt-6.2-astra", isDefault: false },
-      { ...codexCatalog[0].models[0], id: "gpt-6.3-astra", isDefault: false },
+      { id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [
+        { id: "xhigh", label: "XHigh", isDefault: true }, { id: "max", label: "Max" },
+      ] },
+      luna,
     ] },
     {
       ...codexCatalog[0], provider: "antigravity", label: "Antigravity", controls: [],
@@ -393,20 +402,24 @@ test("roster outputs candidate text and preserves the same pool in tool results 
     paseo, signal: new AbortController().signal,
     agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: {} },
   });
-  const { members, resolvedMembers } = result.structuredContent as { members: RosterSnapshot["members"]; resolvedMembers: RosterSnapshot["members"] };
+  const { members, presetName } = readRosterResult(result);
+  assert.equal(presetName, settings.presets[0].name);
   const pool = [
-    { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" } },
+    { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "max", modeId: "", features: { service_tier: "default" } },
     { provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "", features: {} },
   ];
   assert.deepEqual(members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
-  for (const roleId of ["backend", "devops", "reviewer", "qa"]) {
-    assert.deepEqual(members.find((member) => member.roleId === roleId)?.poolModels, [pool[0]], roleId);
+  for (const roleId of ["backend", "reviewer", "qa"]) {
+    assert.deepEqual(members.find((member) => member.roleId === roleId)?.poolModels, [{ ...pool[0], thinkingOptionId: "xhigh" }], roleId);
   }
-  assert.deepEqual(resolvedMembers, members);
+  assert.deepEqual(members.find(({ roleId }) => roleId === "devops")?.poolModels, [
+    { provider: "codex", model: "gpt-6-luna", thinkingOptionId: "high", modeId: "", features: { service_tier: "default" } },
+  ]);
   assert.deepEqual(snapshots[0]?.members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot, snapshots[0]);
   assert.match(result.text ?? "", /架构顾问（`advisor`，常驻，auto-matched）/);
   assert.match(result.text ?? "", /代码审查官（`reviewer`，按需，auto-matched）/);
+  assert.match(result.text ?? "", /同模型并行复用主模型.*限流.*不可用.*深度推演.*异构会诊.*`provider` 和 `settings`/);
   assert.match(result.text ?? "", /- 候选 2：`\{"provider":"antigravity\/gemini-4-carbon","settings":\{"thinkingOptionId":"high"\}\}`/);
   assert.doesNotMatch(result.text ?? "", /"modeId"/);
 });
@@ -482,6 +495,16 @@ function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, 
   };
 }
 
+function readRosterResult(result: Awaited<ReturnType<ReturnType<typeof createRosterTool>["execute"]>>) {
+  assert.equal(result.isError, undefined, result.text ?? "");
+  const output = result.structuredContent as Pick<RosterSnapshot, "presetName" | "members"> & {
+    sessionMemberOverrides: Record<string, unknown>;
+  };
+  assert.equal(Object.hasOwn(output, "resolvedMembers"), false);
+  assert.equal(Object.hasOwn(output, "preset"), false);
+  return output;
+}
+
 function readSyncResult(result: ToolResult) {
   assert.equal(result.isError, undefined, result.text ?? "");
   return result.structuredContent as {
@@ -504,9 +527,9 @@ test("saved session overrides use the base preset fingerprint and the live roste
   preset.members[0] = { ...preset.members[0], provider: "codex", model: "gpt-5.4" };
   fixture.saveSettings(parseTeamSettings({ presets: [preset] }));
   const live = await fixture.roster();
-  const data = readSyncResult(live);
+  const data = readRosterResult(live);
   assert.equal(data.sessionMemberOverrides.backend, undefined);
-  assert.equal(data.resolvedMembers[0].overriddenInSession, false);
+  assert.equal(data.members[0].overriddenInSession, false);
   assert.match(live.text ?? "", /目标 `codex\/gpt-5\.4`[\s\S]*空闲漂移实例可在下次派发前/);
   assert.equal(fixture.patches.length, 2);
   const unrelated = readSyncResult(await fixture.update({ roleId: "frontend", provider: "auto" }));
@@ -732,9 +755,9 @@ test("saved updates still succeed when the agent listing is unavailable", async 
 test("a live roster does not reuse an outdated tool-context override after host metadata is cleared", async () => {
   const fixture = setupSyncTools(settings, { [METADATA_KEYS.memberOverrides]: { backend: { provider: "codex", model: "gpt-5.4" } } });
   fixture.omitMetadata();
-  const result = readSyncResult(await fixture.roster());
+  const result = readRosterResult(await fixture.roster());
   assert.deepEqual(result.sessionMemberOverrides, {});
-  assert.equal(result.resolvedMembers[0].overriddenInSession, false);
+  assert.equal(result.members[0].overriddenInSession, false);
 });
 
 test("model-only updates look up a unique catalog owner when Auto has no role match", async () => {

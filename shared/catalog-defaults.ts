@@ -59,6 +59,11 @@ const ROLE_ALIASES: Record<string, string> = {
 
 const CODEX_ASTRA_MODEL_IDS = ["gpt-6.3-astra", "auto/gpt-6.3-astra"];
 const CODEX_SOL_MODEL_IDS = ["gpt-6.2-sol", "auto/gpt-6.2-sol"];
+const CODEX_LIGHT_FIRST_MODEL_IDS = [
+  "gpt-6-luna", "auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.1-terra",
+  ...CODEX_SOL_MODEL_IDS, ...CODEX_ASTRA_MODEL_IDS,
+];
+const ANTIGRAVITY_LIGHT_MODEL_IDS = ["gemini-4-hydrogen", "gemini-4-argon"];
 
 const CODEX_MAIN_PREFERENCES: RolePreferences = {
   providers: ["codex", "claude", "antigravity"],
@@ -79,7 +84,7 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
       {
         provider: "codex",
         modelIds: [...CODEX_ASTRA_MODEL_IDS, "gpt-6.2-astra", "auto/gpt-6.2-astra"],
-        thinkingIds: ["xhigh", "high"],
+        thinkingIds: ["max", "xhigh", "high"],
         allowHighCost: true,
       },
       { provider: "antigravity", modelIds: ["gemini-4-carbon"], thinkingIds: ["high", "medium"] },
@@ -87,15 +92,16 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
     modelIds: ["gemini-4-carbon", "gemini-4-neon", ...CODEX_MAIN_PREFERENCES.modelIds],
     thinkingIds: ["xhigh", "high", "medium"],
   },
-  devops: CODEX_MAIN_PREFERENCES,
+  devops: {
+    providers: ["codex", "claude", "antigravity"],
+    modelIds: [...CODEX_LIGHT_FIRST_MODEL_IDS, ...ANTIGRAVITY_LIGHT_MODEL_IDS],
+    thinkingIds: ["high", "medium", "xhigh"],
+  },
   reviewer: CODEX_MAIN_PREFERENCES,
   qa: CODEX_MAIN_PREFERENCES,
   explorer: {
     providers: ["antigravity", "claude", "codex"],
-    modelIds: [
-      "gemini-4-hydrogen", "gemini-4-argon", "gpt-6-luna", "auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.1-terra",
-      ...CODEX_SOL_MODEL_IDS, ...CODEX_ASTRA_MODEL_IDS,
-    ],
+    modelIds: [...ANTIGRAVITY_LIGHT_MODEL_IDS, ...CODEX_LIGHT_FIRST_MODEL_IDS],
     thinkingIds: ["medium", "low", "high"],
   },
 };
@@ -274,7 +280,7 @@ export function resolveRoleFromCatalog(
   const preferences = ROLE_PREFERENCES[role] ?? DEFAULT_PREFERENCES;
   const entry = chooseEntry(preferences, providers);
   if (!entry) return null;
-  const modelIds = canonicalProvider(entry.provider) === "claude" && role === "explorer"
+  const modelIds = canonicalProvider(entry.provider) === "claude" && (role === "explorer" || role === "devops")
     ? ["claude-haiku", ...preferences.modelIds]
     : preferences.modelIds;
   const model = pickCatalogDefaultModel(entry, { preferredIds: modelIds, excludeHighCost: true });

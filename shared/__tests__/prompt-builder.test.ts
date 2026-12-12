@@ -21,7 +21,9 @@ test("the commander receives both kinds of ready sync plans without permission c
   const prompt = buildCommanderPrompt({ preset, driftedSubagents });
   const drift = prompt.split("### 待自动同步的已有子智能体")[1].split("### 按需角色")[0];
   assert.doesNotMatch(drift, /team_get_roster|归档或销毁/);
-  assert.match(prompt, /`team_get_roster` 核对容量与同步计划/);
+  assert.match(drift, /`child-codex` · `backend` · Existing backend/);
+  assert.match(drift, /`child-antigravity` · `backend` · Existing backend/);
+  assert.doesNotMatch(drift, /\n\n/);
   assert.match(drift, /当前 `codex\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `update-in-place`/);
   assert.match(drift, /`update_agent` 参数 `{"agentId":"child-codex","settings":{"model":"auto\/gpt-6\.2-sol"}}`/);
   assert.match(drift, /当前 `antigravity\/old-model` · 目标 `codex\/auto\/gpt-6\.2-sol` · `replace-provider`/);
@@ -30,80 +32,98 @@ test("the commander receives both kinds of ready sync plans without permission c
   assert.doesNotMatch(buildCommanderPrompt({ preset }), /### 待自动同步的已有子智能体/);
 });
 
-test("the commander sees the session override and uses live model sync instructions", () => {
+test("commander marks active and on-demand session overrides without adding permission modes", () => {
   const [base] = createDefaultPresets();
-  const sessionMemberOverrides = { frontend: { provider: "codex", model: "auto/gpt-6.2-sol" } };
+  const override = { provider: "codex", model: "auto/gpt-6.2-sol" };
+  const sessionMemberOverrides = { frontend: override, reviewer: override };
   const preset = applySessionMemberOverridesToPreset(base, sessionMemberOverrides);
   const { resolved } = resolvePresetMembers(preset, catalog);
   const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, sessionMemberOverrides });
-  assert.match(prompt, /前端开发[\s\S]*当前会话模型覆盖已生效[\s\S]*"provider":"codex\/auto\/gpt-6\.2-sol"/);
-  assert.match(prompt, /`team_get_roster` 核对容量与同步计划/);
-  assert.match(prompt, /`update-in-place`.*`update_agent`.*`send_agent_prompt`/);
-  assert.match(prompt, /`replace-provider`.*交接摘要并保留旧会话/);
-  assert.match(prompt, /优先 `in-sync`.*`replace-provider` 仅按实际需求新建.*勿 1:1 克隆/);
-  assert.match(prompt, /显式权限模式由用户选/);
-  assert.match(prompt, /`team_update_member_model`.*重开仍生效/);
-  assert.doesNotMatch(prompt, /"modeId"/);
+  assert.match(prompt, /前端开发.*当前会话模型覆盖已生效.*`{"provider":"codex\/auto\/gpt-6\.2-sol"}`/);
+  assert.match(prompt, /代码审查官.*当前会话模型覆盖已生效/);
+  assert.doesNotMatch(prompt, /"modeId"|"settings":{}/);
 });
 
-test("the commander gets copyable native tool parameters for enabled members", () => {
+const cwd = "/tmp/dev/projects/paseo-team-manager";
+const workspaceId = "ws-local";
+
+function defaultCommander(astraSupportsMax = false) {
   const [preset] = createDefaultPresets();
   const [codex, antigravity] = catalog;
   const resolvedMembers = resolvePresetMembers(preset, [
-    { ...codex, models: [...codex.models, { ...codex.models[0], id: "gpt-6.3-astra", isDefault: false }] },
+    { ...codex, models: [
+      ...codex.models,
+      { id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [
+        ...codex.models[0].thinkingOptions, ...(astraSupportsMax ? [{ id: "max", label: "Max" }] : []),
+      ] },
+      { id: "gpt-6-luna", label: "Luna", thinkingOptions: [{ id: "high", label: "High" }] },
+    ] },
     { ...antigravity, models: [...antigravity.models, { ...antigravity.models[0], id: "gemini-4-carbon", isDefault: false }] },
   ]).resolved;
-  const prompt = buildCommanderPrompt({ preset, resolvedMembers, cwd: "/tmp/project", workspaceId: "ws-123" });
-  assert.match(prompt, /当前工作区项目指挥（Commander）/);
-  assert.match(prompt, /禁止直接修改项目业务源码文件/);
-  assert.match(prompt, /\/tmp\/project/);
-  assert.match(prompt, /ws-123/);
-  assert.match(prompt, /后端开发/);
-  assert.match(prompt, /前端开发/);
-  assert.match(prompt, /架构顾问[\s\S]*只读提供架构方案/);
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers, cwd, workspaceId });
+  return { preset, prompt };
+}
+
+test("default full-stack prompt fits 2,100 characters with four core roles, three on demand and both advisor models", () => {
+  const { preset, prompt } = defaultCommander();
+  assert.ok(prompt.length <= 2100, `Commander prompt grew to ${prompt.length} characters`);
+  assert.ok(prompt.includes(`${preset.name}（${preset.id}） 目录\`${cwd}\` 工作区\`${workspaceId}\``));
+  assert.match(prompt, /指挥 Commander/);
+  assert.match(prompt, /严禁直接修改业务源码.*需求.*只读调研.*契约.*互斥文件边界.*派发.*diff.*测试.*汇报/);
+  assert.doesNotMatch(prompt, /\n\n|recommendedTitlePrefix|"modeId"|"settings":{}/);
   const [core, remaining] = prompt.split("### 按需角色");
-  const [onDemand] = remaining.split("### 调度与协作");
-  assert.match(core, /### 常驻团队成员[\s\S]*#### 运维与部署（`devops`） · 最大并行 1\n负责将验收通过的项目构建/);
-  const [backend, frontend, advisor, devops, ...otherExamples] = [...core.matchAll(/^`({.+})`$/gm)]
-    .map(([, json]) => JSON.parse(json));
-  assert.deepEqual(backend, {
-    provider: "codex/gpt-6.3-astra",
-    settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
-    labels: { "paseo-team-manager.role": "backend", "paseo-team-manager.preset": "default-fullstack" },
-    recommendedTitlePrefix: "[backend] ",
-  });
-  assert.deepEqual(frontend, {
-    provider: "antigravity/gemini-4-neon",
-    settings: { thinkingOptionId: "high" },
-    labels: { "paseo-team-manager.role": "frontend", "paseo-team-manager.preset": "default-fullstack" },
-    recommendedTitlePrefix: "[frontend] ",
-  });
-  assert.deepEqual(advisor, {
-    provider: "codex/gpt-6.3-astra",
-    settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
-    labels: { "paseo-team-manager.role": "advisor", "paseo-team-manager.preset": "default-fullstack" },
-    recommendedTitlePrefix: "[advisor] ",
-  });
-  assert.deepEqual(devops, {
-    provider: "codex/gpt-6.3-astra",
-    settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } },
-    labels: { "paseo-team-manager.role": "devops", "paseo-team-manager.preset": "default-fullstack" },
-    recommendedTitlePrefix: "[devops] ",
-  });
-  assert.deepEqual(otherExamples, []);
-  assert.doesNotMatch(prompt, /"modeId"/);
-  assert.match(prompt, /### 常驻团队成员\n`create_agent`.*`title`.*`recommendedTitlePrefix`.*`initialPrompt`.*`notifyOnFinish: true`/);
-  assert.equal([...prompt.matchAll(/`initialPrompt`/g)].length, 1);
-  for (const text of ["按任务或用户要求启用。", "reviewer", "qa", "explorer"]) assert.ok(onDemand.includes(text));
-  assert.doesNotMatch(onDemand, /`devops`/);
-  const advisorText = core.split("#### 架构顾问")[1].split("#### 运维与部署")[0];
-  assert.match(advisorText, /`\n\n候选模型池.*\n- 候选 2：`\{"provider":"antigravity\/gemini-4-carbon","settings":\{"thinkingOptionId":"high"\}\}`/);
-  assert.equal([...prompt.matchAll(/^- 候选 /gm)].length, 1);
-  for (const text of ["create_agent", "send_agent_prompt", "team_get_roster", "Subagents", "worktree", "严禁循环轮询 `get_agent_status`"]) {
-    assert.ok(prompt.includes(text));
+  const [onDemand, rules] = remaining.split("### 调度与协作");
+  assert.deepEqual(Array.from(rules.matchAll(/^(\d+)\. /gm), ([, n]) => Number(n)), [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(core.match(/^- /gm)?.length, 4);
+  assert.equal(onDemand.match(/^- /gm)?.length, 3);
+  const limits = [2, 2, 2, 1, 2, 1, 3];
+  for (const [i, member] of preset.members.entries()) {
+    const section = member.enabled ? core : onDemand;
+    assert.ok(section.includes(`- ${member.name} ${member.roleId} 并行 ${limits[i]} ${member.responsibilities}`), member.roleId);
   }
-  assert.match(prompt, /provider\/model/);
-  assert.match(prompt, /首选或候选.*严禁擅用池外高成本模型/);
+  assert.match(core, /`create_agent`传provider\/settings.*labels: .*title: .*initialPrompt（目标\/文件边界\/契约\/验收）.*派发均设`notifyOnFinish: true`/);
+  assert.deepEqual(Array.from(core.matchAll(/`labels: (\{.+?\})`/g), ([, json]) => JSON.parse(json)), [
+    { "paseo-team-manager.role": "<roleId>", "paseo-team-manager.preset": "<presetId>" },
+  ]);
+  assert.ok(core.includes('title: "[<roleId>] 任务简述"'));
+  assert.ok(core.includes("[<roleId>] #2 任务简述"));
+  assert.equal(core.match(/paseo-team-manager\.role/g)?.length, 1);
+  assert.deepEqual(Array.from(core.matchAll(/`(\{"provider":.+?\})`/g), ([, json]) => JSON.parse(json)), [
+    { provider: "codex/gpt-6.3-astra", settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } } },
+    { provider: "antigravity/gemini-4-neon", settings: { thinkingOptionId: "high" } },
+    { provider: "antigravity/gemini-4-carbon", settings: { thinkingOptionId: "high" } },
+    { provider: "codex/gpt-6-luna", settings: { thinkingOptionId: "high", features: { service_tier: "default" } } },
+  ]);
+  assert.match(core, /后端开发.*codex\/gpt-6\.3-astra/);
+  assert.match(core, /前端开发.*antigravity\/gemini-4-neon/);
+  assert.match(core, /架构顾问.*主模型参数同backend\n  .*\n  - 候选 2：.*antigravity\/gemini-4-carbon/);
+  assert.match(core, /运维与部署.*codex\/gpt-6-luna/);
+});
+
+test("a max-capable Astra gives the advisor independent settings and keeps its Carbon candidate", () => {
+  const { prompt } = defaultCommander(true);
+  assert.ok(prompt.length <= 2150, `Max-capable Commander prompt grew to ${prompt.length} characters`);
+  assert.match(prompt, /后端开发.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh"/);
+  assert.match(prompt, /架构顾问.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*gemini-4-carbon.*"thinkingOptionId":"high"/);
+  assert.doesNotMatch(prompt, /主模型参数同backend/);
+});
+
+test("only identical primary parameters are shared across roles", () => {
+  const [preset] = createDefaultPresets();
+  const base = { provider: "codex", model: "one", thinkingOptionId: "", modeId: "", features: {} };
+  const members = preset.members.slice(0, 4).map((member) => ({ ...member, ...base }));
+  const [first, second, third, fourth] = members;
+  const prompt = buildCommanderPrompt({ preset: { ...preset, members: [
+    first,
+    { ...second, modeId: "plan" },
+    { ...third, thinkingOptionId: "high" },
+    { ...fourth, features: { service_tier: "default" } },
+  ] } });
+  assert.doesNotMatch(prompt, /主模型参数同/);
+  assert.match(prompt, /backend.*`{"provider":"codex\/one"}`/);
+  assert.match(prompt, /frontend.*"modeId":"plan"/);
+  assert.match(prompt, /advisor.*"thinkingOptionId":"high"/);
+  assert.match(prompt, /devops.*"service_tier":"default"/);
 });
 
 test("candidate lines include only the provider and settings present on that candidate", () => {
@@ -116,11 +136,9 @@ test("candidate lines include only the provider and settings present on that can
     ],
   };
   const prompt = buildCommanderPrompt({ preset: { ...preset, members: [member] } });
-  const heading = prompt.split("\n").find((line) => line.startsWith("候选模型池"));
-  assert.match(heading ?? "", /仅在限流、不可用、深度推演或异构会诊.*同模型并行复用同一主模型，缺省 `settings` 可省/);
-  assert.doesNotMatch(heading ?? "", /并发/);
-  assert.match(prompt, /^- 候选 2：`\{"provider":"claude\/two"\}`$/m);
-  assert.match(prompt, /^- 候选 3：`\{"provider":"codex\/three","settings":\{"modeId":"plan"\}\}`$/m);
+  assert.match(prompt, /仅限流.*不可用.*深度推演.*异构会诊.*换模型参数/);
+  assert.match(prompt, /^  - 候选 2：`\{"provider":"claude\/two"\}`$/m);
+  assert.match(prompt, /^  - 候选 3：`\{"provider":"codex\/three","settings":\{"modeId":"plan"\}\}`$/m);
 });
 
 test("commander examples carry permission modes only for the explicitly selected provider", () => {
@@ -134,57 +152,43 @@ test("commander examples carry permission modes only for the explicitly selected
   const fallback = resolvePresetMembers(configured, [catalog[1]]).resolved;
   assert.equal(fallback[0].status, "fallback-host");
   assert.deepEqual(buildMemberCreateAgentParams(fallback[0].member, preset.id).settings, { thinkingOptionId: "high" });
-  assert.doesNotMatch(buildCommanderPrompt({ preset: configured, resolvedMembers: fallback }), /"modeId"/);
+  const prompt = buildCommanderPrompt({ preset: configured, resolvedMembers: fallback });
+  assert.ok(prompt.includes(`fallback-host · ${fallback[0].fallbackReason}`));
+  assert.doesNotMatch(prompt, /"modeId"/);
 
   const auto = { ...configured, members: [{ ...preset.members[0], modeId: "full-access" }] };
   assert.doesNotMatch(buildCommanderPrompt({ preset: auto }), /"modeId"/);
 });
 
-test("the commander's first dispatch rule uses the host's MCP conventions and preserves native collaboration", () => {
-  const [preset] = createDefaultPresets();
-  const prompt = buildCommanderPrompt({ preset });
-  assert.match(prompt, /### 调度与协作\n\n1\. 按当前宿主的 MCP 调用方式使用 Paseo 工具.*`call_mcp_tool\(ServerName="paseo", \.\.\.\)`.*勿臆造不存在的 `mcp_paseo_\*`.*用原生 `create_agent` \/ `send_agent_prompt` 保留 Paseo Subagents 轨道与唤醒。/);
-});
+test("seven dispatch rules preserve native tools, capacity, reuse, isolation, callbacks, cost and sync", () => {
+  const { prompt } = defaultCommander();
+  const [tools, capacity, reuse, isolation, callbacks, cost, sync] = prompt.split("### 调度与协作\n")[1].split("\n");
+  assert.match(tools, /宿主MCP.*Paseo.*延迟加载.*`call_mcp_tool\(ServerName="paseo", \.\.\.\)`.*勿臆造`mcp_paseo_\*`/);
+  assert.match(tools, /原生create_agent\/send_agent_prompt.*Subagents轨道与唤醒/);
 
-test("the commander gets role capacity, dispatch and worktree guidance with a high-cost soft limit", () => {
-  const [preset] = createDefaultPresets();
-  const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolvePresetMembers(preset, catalog).resolved });
-  assert.match(prompt, /^#### 后端开发（`backend`） · 最大并行 2$/m);
-  assert.match(prompt, /^#### 前端开发（`frontend`） · 最大并行 2$/m);
-  assert.match(prompt, /^#### 架构顾问（`advisor`） · 最大并行 2$/m);
-  assert.match(prompt, /^#### 运维与部署（`devops`） · 最大并行 1$/m);
-  assert.match(prompt, /^- 代码审查官（`reviewer`） · 最大并行 2 · /m);
-  assert.match(prompt, /^- 测试与验收（`qa`） · 最大并行 1 · /m);
-  assert.match(prompt, /^- 代码库侦察员（`explorer`） · 最大并行 3 · /m);
-  assert.deepEqual(Array.from(prompt.matchAll(/^(\d+)\. /gm), ([, number]) => Number(number)), [1, 2, 3, 4, 5, 6, 7, 8]);
-  assert.match(prompt, /新建必带角色、预设 `labels`.*`\[<roleId>\] #2 任务简述`/);
-  assert.match(prompt, /`team_get_roster`.*实时剩余槽位.*严禁超过插件设置的各角色 `最大并行` 上限/);
-  assert.match(prompt, /同一角色跨模型、跨 worktree 的运行中实例.*本轮拟派发实例（复用与新建合计），不得超过上限/);
-  assert.match(prompt, /任务超出剩余槽位时须分批，等完成回调后再派下一批/);
-  assert.match(prompt, /禁止向 `running`\/`initializing` 实例派发无关新任务/);
-  assert.match(prompt, /工作区均匹配的 `idle` 实例，同批每实例至多 1 项/);
-  assert.match(prompt, /同一主模型 `create_agent` 扩容至角色上限/);
-  assert.match(prompt, /任务完成后无需每次归档或销毁可复用的健康子智能体/);
-  assert.match(prompt, /`idle` 会话不占并行上限，默认保留上下文供后续复用。仅用户明确要求时才归档或销毁/);
-  assert.match(prompt, /只读角色.*共享当前工作区并行/);
-  assert.match(prompt, /可写角色（`backend`\/`frontend`\/`qa`\/`devops` 等）/);
-  assert.match(prompt, /可写文件白名单严格互斥且无构建、依赖、提交冲突时优先共享/);
-  assert.match(prompt, /禁止子智能体并发 `git commit` 或安装依赖/);
-  assert.match(prompt, /文件重叠、构建测试锁冲突或多方案竞争实现时.*`create_workspace\(isolation: "worktree"\)`.*审查合入/);
-  assert.match(prompt, /单指挥默认至多同时运行 1 个高成本实例（`fable`、旧版 `6\.0–6\.2 astra` 及版本不明的 `astra`）/);
-  assert.match(prompt, /`gpt-6\.3-astra` 及更新版按各角色并行上限正常并行/);
-  assert.match(prompt, /仅用户本轮明确点名要求时，才可在各角色并行上限内并行多个高成本实例/);
-});
+  assert.match(capacity, /派发\/复用前查 `team_get_roster`.*容量与同步计划.*严守实时槽位/);
+  assert.match(capacity, /同角色跨模型\/worktree运行中（含initializing）\+本轮复用\+新建≤并行上限/);
+  assert.match(capacity, /超额分批等回调.*禁向忙碌实例派无关任务/);
 
-test("the commander keeps completion callbacks one-way and stops acknowledgement loops", () => {
-  const [preset] = createDefaultPresets();
-  const prompt = buildCommanderPrompt({ preset });
-  const callbackRule = prompt.match(/^6\. .+$/m)?.[0] ?? "";
-  assert.match(callbackRule, /同批在单轮连续派发，复用与新建合计不得超过各角色剩余槽位，均设 `notifyOnFinish: true`.*结束本轮等自动完成回调.*单向「父等子」/);
-  assert.match(callbackRule, /子结束自动回传/);
-  assert.match(callbackRule, /禁让子用 `notifyOnFinish: true` 反向 `send_agent_prompt`/);
-  assert.match(callbackRule, /主动发消息须显式传 `notifyOnFinish: false`/);
-  assert.match(callbackRule, /无新任务的确认或收尾不回发，防止回声死循环/);
+  assert.match(reuse, /优先复用提供方、模型、工作区相同的idle.*每实例每批≤1项/);
+  assert.match(reuse, /in-sync优先.*update-in-place待空闲先update_agent再派/);
+  assert.match(reuse, /replace-provider按需新建.*交接摘要.*留旧会话.*勿1:1克隆/);
+  assert.match(reuse, /同模型并行用主模型扩至上限/);
+  assert.match(reuse, /健康idle不占槽.*保留上下文.*仅用户明示才归档\/销毁.*显式权限模式由用户选/);
+
+  assert.match(isolation, /只读.*advisor\/reviewer\/explorer.*共享工作区并行/);
+  assert.match(isolation, /可写仅文件白名单严格互斥且无构建\/依赖\/提交冲突时共享.*禁子并发git commit或装依赖/);
+  assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用原生`create_workspace\(isolation: "worktree"\)`隔离.*指挥审查合入/);
+
+  assert.match(callbacks, /同批单轮连续派发.*立即结束本轮等回调.*禁轮询get_agent_status/);
+  assert.match(callbacks, /仅父等子.*禁反向回调.*子中途发信须显式`notifyOnFinish: false`/);
+  assert.match(callbacks, /无新任务确认\/收尾不回发/);
+
+  assert.match(cost, /名册首选\/备选.*禁擅用池外高成本模型/);
+  assert.match(cost, /单指挥高成本.*fable.*6\.0–6\.2或版本不明的astra.*默认并行≤1/);
+  assert.match(cost, /除非用户本轮明确点名.*仍受角色上限.*gpt-6\.3-astra起按角色上限并行/);
+
+  assert.match(sync, /按用户要求.*team_update_member_model.*更新\/重置覆盖并同步角色.*运行中待完成再同步.*覆盖重开有效/);
 });
 
 test("commander can make small changes when configured and receives trimmed extra instructions", () => {
@@ -193,9 +197,9 @@ test("commander can make small changes when configured and receives trimmed extr
     ...preset, members: [], commanderNoDirectEdit: false, commanderExtraInstructions: "  使用中文汇报。\n",
   } });
   assert.match(prompt, /可自行处理小型修改/);
-  assert.doesNotMatch(prompt, /禁止直接修改/);
+  assert.doesNotMatch(prompt, /严禁直接修改/);
   assert.match(prompt, /当前预设没有常驻成员/);
-  assert.ok(prompt.endsWith("### 补充指令\n\n使用中文汇报。"));
+  assert.ok(prompt.endsWith("### 补充指令\n使用中文汇报。"));
   assert.doesNotMatch(buildCommanderPrompt({ preset: { ...preset, commanderExtraInstructions: " \n " } }), /补充指令/);
 });
 
@@ -219,28 +223,103 @@ test("fallback callers and incomplete specifications require model discovery and
   assert.deepEqual(buildMemberCreateAgentParams(blank, preset.id).settings, {});
   assert.equal(buildMemberCreateAgentParams({ ...blank, model: "model" }, preset.id, "fallback-caller").provider, placeholder);
   const prompt = buildCommanderPrompt({ preset, resolvedMembers: [fallback] });
+  assert.ok(prompt.includes(`fallback-caller · ${fallback.fallbackReason}`));
   assert.ok(prompt.includes(`"provider":"${placeholder}"`));
   assert.doesNotMatch(prompt, /"provider":"codex"|"modeId"/);
 });
 
-test("the child prompt contains role duties, file boundaries and reporting", () => {
+test("the commander shares discovery guidance across core roles when the catalog is empty", () => {
   const [preset] = createDefaultPresets();
-  const [backend, , , devops] = preset.members;
-  for (const member of [backend, devops]) {
-    const prompt = buildSubagentRolePrompt({ preset, member, cwd: "/tmp/repo" });
-    for (const text of [member.name, member.roleId, member.responsibilities, member.rolePrompt, "/tmp/repo", "文件边界", "自测", "涉及文件", "验证结果"]) {
-      assert.ok(prompt.includes(text));
+  for (const caller of ["antigravity", undefined]) {
+    const { resolved } = resolvePresetMembers(preset, [], caller);
+    const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, cwd, workspaceId });
+    assert.ok(prompt.length <= 1900, `Discovery prompt grew to ${prompt.length} characters`);
+    const [core] = prompt.split("### 按需角色");
+    assert.equal(core.match(/list_providers \/ list_models/g)?.length, 1);
+    assert.match(core, /backend、frontend、advisor、devops.*list_providers \/ list_models/);
+    assert.match(core, caller ? /fallback-caller.*选择 antigravity 的可用模型/ : /unresolved.*选择可用模型/);
+    assert.doesNotMatch(core, /主模型参数同|No ready|"provider"|"modeId"|reviewer|explorer/);
+    for (const { member } of resolved) {
+      if (member.enabled) assert.ok(core.includes(`- ${member.name} ${member.roleId} 并行 ${member.maxConcurrency} ${member.responsibilities}`));
     }
-    assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|禁止直接修改项目业务源码文件|create_agent/);
   }
+});
+
+test("model discovery groups stay separate by caller and status, preserving overrides and singleton reasons", () => {
+  const [preset] = createDefaultPresets();
+  const [backend, frontend, advisor, devops, reviewer] = preset.members;
+  const single = resolveTeamMember({ ...reviewer, enabled: true }, []);
+  const resolvedMembers = [
+    resolveTeamMember(backend, [], "codex"), resolveTeamMember(frontend, [], "claude"),
+    resolveTeamMember(advisor, [], "codex"), resolveTeamMember(devops, [], "claude"), single,
+  ];
+  const prompt = buildCommanderPrompt({
+    preset: { ...preset, members: resolvedMembers.map(({ member }) => member) },
+    resolvedMembers, sessionMemberOverrides: { backend: { provider: "auto", model: "" } },
+  });
+  assert.equal(prompt.match(/list_providers \/ list_models/g)?.length, 3);
+  assert.match(prompt, /backend、advisor.*选择 codex 的可用模型/);
+  assert.match(prompt, /frontend、devops.*选择 claude 的可用模型/);
+  assert.match(prompt, /后端开发 backend.*当前会话模型覆盖已生效/);
+  assert.ok(prompt.includes(`unresolved · ${single.fallbackReason}`));
+  assert.match(prompt, /reviewer.*unresolved.*list_providers \/ list_models 选择可用模型/);
+});
+
+test("unresolved manual choices keep per-role settings without suggesting stale models or merging with caller fallback", () => {
+  const [preset] = createDefaultPresets();
+  const [backend, frontend, advisor] = preset.members;
+  const unavailable = [{ ...catalog[0], enabled: false }];
+  const saved = { provider: "codex", model: "missing", modeId: "full-access" };
+  const resolvedMembers = [
+    resolveTeamMember({ ...backend, ...saved, thinkingOptionId: "high" }, unavailable),
+    resolveTeamMember({ ...frontend, ...saved }, unavailable),
+    resolveTeamMember(advisor, [], "codex"),
+  ];
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers });
+  assert.equal(prompt.match(/list_providers \/ list_models/g)?.length, 2);
+  assert.match(prompt, /backend、frontend.*unresolved.*选择 codex 的可用模型/);
+  assert.match(prompt, /后端开发 backend.*"thinkingOptionId":"high"/);
+  assert.match(prompt, /架构顾问 advisor.*fallback-caller.*选择 codex 的可用模型/);
+  assert.doesNotMatch(prompt, /codex\/missing|"modeId"/);
+});
+
+test("host replacements keep their own reason and full parameters even when another role uses the same model", () => {
+  const [preset] = createDefaultPresets();
+  const [backend, frontend, advisor, devops] = preset.members;
+  const host = { ...catalog[0], models: [{ ...catalog[0].models[0], id: "gpt-6.3-astra" }] };
+  const replacement = resolveTeamMember({
+    ...advisor, provider: "codex", model: "gpt-6.2-astra", modeId: "full-access", thinkingOptionId: "xhigh",
+    features: { service_tier: "default" },
+  }, [host]);
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers: [
+    resolveTeamMember(backend, [host]), resolveTeamMember(frontend, [], "codex"), replacement, resolveTeamMember(devops, [], "codex"),
+  ] });
+  assert.ok(prompt.includes(`fallback-host · ${replacement.fallbackReason}`));
+  assert.match(prompt, /架构顾问 advisor.*fallback-host.*gpt-6\.2-astra.*"provider":"codex\/gpt-6\.3-astra"/);
+  assert.match(prompt, /frontend、devops.*list_providers \/ list_models/);
+  assert.doesNotMatch(prompt, /"modeId"|主模型参数同/);
+});
+
+test("child prompts preserve role-specific instructions, boundaries and reporting within the new budget", () => {
+  const [preset] = createDefaultPresets();
+  for (const member of preset.members) {
+    const prompt = buildSubagentRolePrompt({ preset, member, cwd });
+    assert.ok(prompt.startsWith(`## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`));
+    assert.ok(prompt.includes(`工作目录 \`${cwd}\``));
+    assert.ok(prompt.includes(`### 角色职责\n${member.responsibilities}\n### 角色指令\n${member.rolePrompt}`));
+    assert.match(prompt, /接口契约和文件边界.*扩大范围前向指挥说明依赖与影响/);
+    assert.match(prompt, /自测或只读验证.*记录命令与结果.*完成事项.*涉及文件.*验证结果.*待协调项/);
+    assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent/);
+  }
+  assert.ok(buildSubagentRolePrompt({ preset, member: preset.members[0], cwd }).length <= 500);
 });
 
 test("the child reports completion through Paseo and disables callbacks on necessary parent messages", () => {
   const [preset] = createDefaultPresets();
-  const prompt = buildSubagentRolePrompt({ preset, member: preset.members[0] });
-  const [completion, proactive] = prompt.split("\n").slice(-2);
-  assert.match(completion, /单向回报防死循环.*输出最终汇报并结束本轮.*通过完成回调自动把你的回复送达指挥/);
-  assert.match(completion, /无需再对父会话\/指挥调用 `send_agent_prompt` 重复发回执/);
-  assert.match(proactive, /主动调用 `send_agent_prompt` 向父会话\/指挥.*必须显式传入 `notifyOnFinish: false`/);
-  assert.match(proactive, /无新任务的确认或收尾消息时，直接结束本轮，不再反向调用 `send_agent_prompt`/);
+  const member = { ...preset.members[0], rolePrompt: " ", responsibilities: " " };
+  const prompt = buildSubagentRolePrompt({ preset, member });
+  assert.doesNotMatch(prompt, /工作目录|角色职责|角色指令|notifyOnFinish: true/);
+  assert.match(prompt, /单向回报防死循环.*直接输出最终汇报并结束本轮.*Paseo 自动回传指挥.*无需再用 `send_agent_prompt` 发回执/);
+  assert.match(prompt, /中途确需向指挥发进度、阻塞或询问.*`send_agent_prompt` 必须显式传 `notifyOnFinish: false`/);
+  assert.match(prompt, /无新任务的确认或收尾.*直接结束本轮.*不回复/);
 });

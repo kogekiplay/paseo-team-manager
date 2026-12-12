@@ -45,7 +45,7 @@ function createHost({ children = [child], listError }: { children?: readonly Par
   } as unknown as HostPaseoApi;
 }
 
-test("roster tool records a schema-valid snapshot without changing the model-facing result", async () => {
+test("the compact roster produces the same seven-member snapshot from tool and MCP envelopes", async () => {
   const paseo = createHost();
   const entries: Parameters<RosterHistory["record"]>[] = [];
   const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, undefined, {
@@ -55,9 +55,12 @@ test("roster tool records a schema-valid snapshot without changing the model-fac
   const result = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
   const after = Date.now();
   assert.deepEqual(Object.keys(result).sort(), ["structuredContent", "text"]);
-  const output = result.structuredContent as { members: unknown[]; resolvedMembers: unknown[] };
-  assert.deepEqual(output.members, output.resolvedMembers);
-  assert.ok(output.members.every((member) => Object.hasOwn(member as object, "createAgentParams")));
+  const output = result.structuredContent as { presetName: string; members: object[] };
+  assert.equal(Object.hasOwn(output, "resolvedMembers"), false);
+  assert.equal(Object.hasOwn(output, "preset"), false);
+  assert.equal(output.presetName, DEFAULT_TEAM_SETTINGS.presets[0].name);
+  assert.equal(output.members.length, 7);
+  assert.ok(output.members.every((member) => Object.hasOwn(member, "createAgentParams") && !Object.hasOwn(member, "rolePrompt")));
 
   assert.equal(entries.length, 1);
   const [[agentId, { startedAtMs, completedAtMs, snapshot }]] = entries;
@@ -65,10 +68,31 @@ test("roster tool records a schema-valid snapshot without changing the model-fac
   assert.ok(before <= startedAtMs && startedAtMs <= completedAtMs && completedAtMs <= after);
   assert.deepEqual(RosterSnapshotSchema.parse(snapshot), snapshot);
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot, snapshot);
+  const embedded = extractEmbeddedRosterOutput({
+    structuredContent: output, content: [{ type: "text", text: result.text }],
+  });
+  assert.deepEqual(RosterSnapshotSchema.parse(embedded.snapshot), snapshot);
+  assert.equal(embedded.snapshot?.presetName, DEFAULT_TEAM_SETTINGS.presets[0].name);
+  assert.deepEqual(embedded.snapshot?.members.map(({ roleId }) => roleId), DEFAULT_TEAM_SETTINGS.presets[0].members.map(({ roleId }) => roleId));
   assert.equal(snapshot.markdownText, result.text);
   assert.equal(snapshot.enabled, true);
   assert.equal(snapshot.agents[0].roleId, "backend");
   assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, DEFAULT_TEAM_SETTINGS, homeDir, []), snapshot);
+});
+
+test("the default empty-catalog roster stays below 5,900 structured characters without live children", async () => {
+  const agent = {
+    ...commander, cwd: "/tmp/dev/projects/paseo-team-manager", workspaceId: "ws-local", provider: "antigravity", metadata: {},
+  };
+  const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir);
+  const result = await tool.execute({}, {
+    agent, paseo: createHost({ children: [] }), signal: new AbortController().signal,
+  });
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+  assert.equal(snapshot?.members.length, 7);
+  assert.ok(snapshot.members.every(({ status }) => status === "fallback-caller"));
+  const size = JSON.stringify(result.structuredContent).length;
+  assert.ok(size < 5900, `Structured roster grew to ${size} characters`);
 });
 
 test("roster normalizes quoted child labels returned by the host", async () => {

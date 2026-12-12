@@ -276,8 +276,10 @@ async function buildRosterResult(
     "### 指挥所属团队子智能体",
     ...formatTeamAgents(listing),
   ].join("\n");
-  const structuredContent = { workspaceId, cwd, enabled, source, excludedByDirectory, presetId, preset, members, resolvedMembers: members, sessionMemberOverrides, ...listing };
-  const snapshot = RosterSnapshotSchema.parse({ ...structuredContent, presetName: preset.name, markdownText: text });
+  const structuredContent = {
+    workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides, ...listing,
+  };
+  const snapshot = RosterSnapshotSchema.parse({ ...structuredContent, markdownText: text });
   return { text, structuredContent, snapshot };
 }
 

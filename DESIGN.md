@@ -52,7 +52,7 @@
   - `auto/gpt-6.1-terra`（GPT-6.1 Terra · routing group）
   - `auto/gpt-6-luna`（GPT-6 Luna · routing group）
 
-> v0.5.6 在目录支持新版 Astra 和 `service_tier` 时，后端成员的 `create_agent` 配置示例
+> v0.5.7 在目录支持新版 Astra 和 `service_tier` 时，后端成员的 `create_agent` 配置示例
 > - `provider`: `"codex/gpt-6.3-astra"`
 > - `settings`: `{ "thinkingOptionId": "xhigh", "features": { "service_tier": "default" } }`
 
@@ -96,14 +96,14 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `backend` | 后端开发 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
 | `frontend` | 前端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
-| `advisor` | 架构顾问 | `auto`，首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra`），候选 `antigravity/gemini-4-carbon` | Astra 首选 `xhigh`，Carbon 首选 `high` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
-| `devops` | 运维与部署 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
+| `advisor` | 架构顾问 | `auto`，首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra`），候选 `antigravity/gemini-4-carbon` | Astra 依次优先 `max`、`xhigh`、`high`，Carbon 优先 `high`，其次 `medium` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
+| `devops` | 运维与部署 | `auto`，Codex 依次优先 Luna、Terra、Sol、Astra 6.3 及更新版 | 依次优先 `high`、`medium`、`xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
 
-v0.5.6 将 `gpt-6.3-astra` 设为插件的 Codex 主力默认模型。Plus、Pro 与包含 Work 和 Codex 用量的 Business 席位在同一订阅和标准速度下，GPT-6.3 Astra 的包含用量约为 GPT-6.2 Astra 的 3 倍。旧宿主机缺少可选的 Astra 6.3 或更新版时，后端、运维、审查和验收优先回退到 `gpt-6.2-sol` 家族。[OpenAI Work 和 Codex 用量说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+v0.5.7 的后端、审查和验收角色继续默认使用 Codex 的 `gpt-6.3-astra`。Plus、Pro 与包含 Work 和 Codex 用量的 Business 席位在同一订阅和标准速度下，GPT-6.3 Astra 的包含用量约为 GPT-6.2 Astra 的 3 倍。旧宿主机缺少可选的 Astra 6.3 或更新版时，这三个角色优先回退到 `gpt-6.2-sol` 家族。[OpenAI Work 和 Codex 用量说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
-架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位，旧宿主机仍可选旧版 Astra。两个目标均不可用时，按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
+架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位，旧宿主机仍可选旧版 Astra。顾问的 Astra 槽位优先使用 `max`（最大），偏好列表不包含 `ultra` 和 `persistent`。用户明确指定且模型支持的思考档位优先。两个目标均不可用时，按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
 
-运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`ops`、`sre`、`deploy`、`release` 和 `infra` 共用运维角色的模型匹配偏好。无符合自动匹配条件的 Codex 模型时优先使用 Claude、Antigravity，再考虑其他就绪提供方。
+运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`devops` 及别名 `ops`、`sre`、`deploy`、`release`、`infra` 优先匹配低成本轻量模型。Codex 首选 `gpt-6-luna` 或 `auto/gpt-6-luna`，再依次尝试 `gpt-6.1-terra`、`gpt-6.2-sol`、`gpt-6.3-astra`，每个家族在直连与 `auto/` 路由中选取最新可用版本。自动匹配排除 Fable、6.3 以前及版本不明的 Astra。若 Codex 无可用模型，先尝试 Claude（首选 Haiku），再尝试 Antigravity（首选 Hydrogen，其次 Argon），最后考虑其他就绪提供方。
 
 ### 4.3 按需角色（On-demand）
 
@@ -160,11 +160,12 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
-- `shared/prompt-builder.ts`：
-  - 纯函数，生成：
-    - 指挥 `appendSystemPrompt` 包含工作纪律、常驻与按需角色。常驻成员以单行 JSON 给出 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`，共用任务参数说明和调度规则。
-    - 子智能体角色 `appendSystemPrompt`（角色定位、负责范围、与指挥汇报格式）。
-  - 附完整单元测试。
+- `shared/prompt-builder.ts`（v0.5.7）
+  - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
+  - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
+  - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
+  - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
+  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型和 Luna 就绪、Astra 最高支持 `xhigh` 时，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,046 字符（3,654 字节），减少 40.5%，上限为 2,100 字符。若支持 `max`，顾问单列模型参数，提示词为 2,145 字符（上限 2,150）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,729 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -205,6 +206,7 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 #### v0.3.4 名册调用时间线详情
 
 - 客户端通过 `addTimelineTransformer` 识别 `team_get_roster` 并生成版本为 `1` 的 `team-roster-call` 条目，再由 `addTimelineRenderer` 渲染可展开卡片。`shared/roster-timeline.ts` 统一解析提供方返回的结构化快照与 Markdown 文本。
+- v0.5.7 的 `team_get_roster` 在 `structuredContent` 中用 `presetId` 和 `presetName` 标识预设，成员只返回一份 `members`，省去整份预设和重复的 `resolvedMembers`。时间线仍能读取历史结果的 `preset.name` 和 `resolvedMembers`。默认七角色、空目录、Antigravity 调用方、无子会话的样例中，结构化结果经 `JSON.stringify` 后从 13,242 字符降至 5,595 字符（减少 57.75%）。`team_update_member_model`、`team.workspace_state` 和 `team.preview_prompt` 保留各自的 `resolvedMembers`。
 - v0.5.0 保持时间线版本 `1`。旧快照的 `maxConcurrency` 缺省为 `1`，`runningCount`、`idleCount`、`availableSlots` 缺省为 `0`，`agentWorkspaceId`、`cwd` 和 `isExternalWorktree` 缺省为 `null`、`null` 和 `false`。实时快照写入实际统计值与位置。
 - 工具记录调用起止时间与快照。`team.roster_call_detail` 按会话及时间匹配历史记录。每条快照只能绑定一个调用 ID。无可靠匹配时刷新当前会话，返回标记为 `live-fallback` 的实时快照。
 - 历史为有界内存缓存，最多保留 100 个会话，每个会话最多 20 条快照与 50 个调用绑定，按最近使用淘汰。插件清理时释放缓存，无额外磁盘持久化。

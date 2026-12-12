@@ -4,8 +4,8 @@ Paseo 团队管理（Paseo Team Manager）为 Paseo 顶层对话自动注入团�
 
 当智能体会话打开时，插件在 `agent.open.before` 钩子中检查会话标签与元数据，自动跳过历史回放（`purpose === "history"`）与后台辅助会话（`background === true`）：
 
-- 顶层会话（不含 `paseo.parent-agent-id` 标签）按以下优先级判定是否启用指挥模式：全局 `enabled` 总开关为最高优先级总闸（关闭时即便是已有单会话或工作区覆盖也会停止注入指挥指令与团队工具），其后依次为单会话元数据覆盖 > 工作区或目录覆盖 > 排除目录规则 > 新会话自动启用开关。启用时，插件向该会话追加结构化指挥系统指令，并挂载 `team_get_roster` 与 `team_update_member_model` 工具。
-- 角色子智能体（含 `paseo.parent-agent-id` 且带 `paseo-team-manager.role` 标签或元数据）不会收到指挥指令，仅追加对应角色的专属职责与回报规范。
+- 顶层会话（不含 `paseo.parent-agent-id` 标签）按以下优先级判定是否启用指挥模式：全局 `enabled` 总开关为最高优先级总闸（关闭时即便是已有单会话或工作区覆盖也会停止注入指挥指令与团队工具），其后依次为单会话元数据覆盖 > 工作区或目录覆盖 > 排除目录规则 > 新会话自动启用开关。启用时，插件向该会话追加紧凑低开销的结构化指挥系统指令，并挂载 `team_get_roster`（返回精简去重的实时名册工具载荷）与 `team_update_member_model` 工具。
+- 角色子智能体（含 `paseo.parent-agent-id` 且带 `paseo-team-manager.role` 标签或元数据）不会收到指挥指令，仅追加精简的对应角色专属职责与回报规范。
 
 指挥始终通过 Paseo 原生 MCP 工具 `create_agent`、`update_agent` 与 `send_agent_prompt` 调度子智能体，从而完整保留 Paseo 内置的 Subagents 轨道、`notifyOnFinish` 完成自动唤醒与消息队列机制。子智能体指令要求正常完成任务时直接结束本轮，由 Paseo 的完成回调自动将结果送达指挥；若确需主动调用 `send_agent_prompt` 联系父会话，必须显式传入 `notifyOnFinish: false`，保持单向「父等子」唤醒机制以防止双向回声循环。开启参数兜底后，`agent.create.before` 钩子仅在团队模式已启用的作用域内、且会话显式通过 `paseo-team-manager.role` 元数据指定角色时，才补齐未传入的模型、会话模式、思考深度与模型特性选项，不会改动普通未指派会话的配置与权限模式。
 
@@ -15,8 +15,9 @@ Paseo 团队管理（Paseo Team Manager）为 Paseo 顶层对话自动注入团�
 
 - 兼容 Magpie 路由组、原生 Codex、Claude Code、Antigravity 以及宿主机上配置的其他第三方模型提供方，开箱即用。
 - 支持为单个角色配置多模型池（1 个首选模型 + 最多 5 个候选模型，可跨模型提供方并各自独立配置思考深度、会话模式与动态特性选项），并在设置页、团队状态面板与时间线展开名册卡片中统一以语义胶囊标签清晰呈现。
-- 当宿主机同时就绪 Codex Astra 与 Antigravity Carbon 时，`advisor` 自动匹配默认解析为双模型池：首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`），候选 `antigravity/gemini-4-carbon`；在其他宿主机上则静默回退至常规高性价比模型。
-- `backend`、`devops`、`reviewer`、`qa` 在自动匹配时优先匹配最新 Codex Astra 6.3 及更新版（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`），在无 6.3 的旧宿主机上自然退回 Codex 最新 Sol（如 `codex/gpt-6.2-sol` 或 `codex/auto/gpt-6.2-sol`），或自动适配其他就绪提供方；其中 `devops`（运维与部署）默认开启，并发上限默认为 `1`（与 `qa` 一致，防止并发上线冲突）。
+- 当宿主机同时就绪 Codex Astra 与 Antigravity Carbon 时，`advisor` 自动匹配默认解析为双模型池：首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`，优先使用最高推理深度：支持时选 `max`，否则回退 `xhigh`），候选 `antigravity/gemini-4-carbon`；在其他宿主机上则静默回退至常规高性价比模型。
+- `backend`、`reviewer`、`qa` 在自动匹配时优先匹配最新 Codex Astra 6.3 及更新版（如 `codex/gpt-6.3-astra` 或 `codex/auto/gpt-6.3-astra`），在无 6.3 的旧宿主机上自然退回 Codex 最新 Sol（如 `codex/gpt-6.2-sol` 或 `codex/auto/gpt-6.2-sol`），或自动适配其他就绪提供方。
+- `devops`（运维与部署）默认开启，并发上限为 `1`（与 `qa` 一致，防止并发上线冲突），自动匹配优先选择低成本轻量模型：Codex 优先匹配 `codex/gpt-6-luna` 或 `codex/auto/gpt-6-luna`，依次回退至 Terra、Sol 与 Astra 6.3 及更新版；在无可用 Codex 模型的宿主机上自动适配 Claude Haiku、Antigravity Hydrogen / Argon 等轻量模型。
 - 自动匹配兼容直连模型 ID 与 `auto/` 路由前缀并按同家族版本号自动择新，常规自动匹配仅拦截 `fable`、旧版 `6.0-6.2 astra` 及版本不明的 `astra` 等超高成本模型（即使其为提供方默认模型），并仅在宿主机提供方真实支持 `service_tier` 时附带 `service_tier: "default"`。
 - 会话权限模式（`modeId`）在自动匹配、同家族顺延替换与跨提供方回退时始终保持未设置（继承宿主机默认权限），仅在用户为选定提供方显式配置且模型未发生替换时才会生效，绝不自动提升权限；若希望由权限模式强制约束 `advisor` 只读，可为其锁定具体模型提供方并显式选择只读或计划模式。
 - 若显式配置的已下架模型或锁定模型在当前宿主机不可用，运行时会优先在同一就绪提供方内自动顺延至同家族最新版本（清空被替换槽位的权限模式并给出回退提示），或顺延使用池内下一个就绪候选模型、回退至当前宿主机可用模型（或调用方模型提供方），不会破坏原有保存配置，并在设置页提供一键「采用回退配置」操作。
