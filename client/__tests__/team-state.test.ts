@@ -545,7 +545,7 @@ describe("brand SVG icon and host auto-match helpers", () => {
     assert.equal(lockedDevops?.maxConcurrency, 1);
     assert.equal(lockedDevops?.provider, "codex");
     assert.equal(lockedDevops?.model, "auto/gpt-6.2-sol");
-    assert.equal(lockedDevops?.thinkingOptionId, "high");
+    assert.equal(lockedDevops?.thinkingOptionId, "medium");
     assert.equal(lockedDevops?.modeId, "");
     assert.deepEqual(lockedDevops?.features, { service_tier: "default" });
 
@@ -1155,6 +1155,7 @@ describe("semantic model spec pills and model pool helpers", () => {
             label: "GPT-6.3 Astra",
             isDefault: true,
             thinkingOptions: [
+              { id: "medium", label: "Medium" },
               { id: "high", label: "High" },
               { id: "xhigh", label: "Extra High" },
               { id: "max", label: "Max" },
@@ -1212,8 +1213,8 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lockedDevops.enabled, true);
     assert.equal(lockedDevops.maxConcurrency, 1);
     assert.equal(lockedDevops.provider, "codex");
-    assert.equal(lockedDevops.model, "auto/gpt-6.2-sol");
-    assert.equal(lockedDevops.thinkingOptionId, "high");
+    assert.equal(lockedDevops.model, "gpt-6.3-astra");
+    assert.equal(lockedDevops.thinkingOptionId, "medium");
     assert.equal(lockedDevops.modeId, "");
     assert.deepEqual(lockedDevops.features, { service_tier: "default" });
 
@@ -1226,7 +1227,7 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lockedQa?.model, "gpt-6.3-astra");
     assert.equal(lockedQa?.thinkingOptionId, "xhigh");
 
-    // When gpt-6-luna is available on Codex, devops locks to codex/gpt-6-luna (high)
+    // Even when gpt-6-luna is available on Codex, devops skips Luna and locks to codex/gpt-6.3-astra (medium)
     // while backend, reviewer, and qa keep codex/gpt-6.3-astra (xhigh)
     const lunaPoolCatalog: ProviderCatalogEntry[] = dualPoolCatalog.map((entry) =>
       entry.provider === "codex"
@@ -1257,8 +1258,8 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lunaDevops.enabled, true);
     assert.equal(lunaDevops.maxConcurrency, 1);
     assert.equal(lunaDevops.provider, "codex");
-    assert.equal(lunaDevops.model, "gpt-6-luna");
-    assert.equal(lunaDevops.thinkingOptionId, "high");
+    assert.equal(lunaDevops.model, "gpt-6.3-astra");
+    assert.equal(lunaDevops.thinkingOptionId, "medium");
     assert.equal(lunaDevops.modeId, "");
     assert.deepEqual(lunaDevops.features, { service_tier: "default" });
 

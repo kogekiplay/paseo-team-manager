@@ -137,6 +137,12 @@ const ADVISOR_PREFERENCES: RolePreferences = {
 
 const DEVOPS_PREFERENCES: RolePreferences = {
   providers: ["codex", "claude", "antigravity"],
+  modelIds: [...CODEX_ASTRA_MODEL_IDS, ...CODEX_SOL_MODEL_IDS],
+  thinkingIds: ["medium", "high", "xhigh"],
+};
+
+const EXPORTER_PREFERENCES: RolePreferences = {
+  providers: ["codex", "claude", "antigravity"],
   preferClaudeHaiku: true,
   modelIds: [...CODEX_LIGHT_FIRST_MODEL_IDS, ...ANTIGRAVITY_LIGHT_MODEL_IDS],
   thinkingIds: ["high", "medium", "xhigh"],
@@ -160,7 +166,7 @@ const ROLE_PREFERENCES: Record<string, RolePreferences> = {
   modeler: CODEX_MAIN_PREFERENCES,
   lookdev: LOOKDEV_PREFERENCES,
   "art-director": ADVISOR_PREFERENCES,
-  exporter: DEVOPS_PREFERENCES,
+  exporter: EXPORTER_PREFERENCES,
   rigger: CODEX_MAIN_PREFERENCES,
   concept: VISUAL_PREFERENCES,
   "scene-scout": EXPLORER_PREFERENCES,

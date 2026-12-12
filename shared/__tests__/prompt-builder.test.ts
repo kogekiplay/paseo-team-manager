@@ -53,7 +53,8 @@ function defaultCommander(astraSupportsMax = false, preset = createDefaultPreset
     { ...codex, models: [
       ...codex.models,
       { id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [
-        ...codex.models[0].thinkingOptions, ...(astraSupportsMax ? [{ id: "max", label: "Max" }] : []),
+        ...codex.models[0].thinkingOptions, { id: "medium", label: "Medium" },
+        ...(astraSupportsMax ? [{ id: "max", label: "Max" }] : []),
       ] },
       { id: "gpt-6-luna", label: "Luna", thinkingOptions: [{ id: "high", label: "High" }] },
     ] },
@@ -91,19 +92,20 @@ test("default full-stack prompt fits 2,100 characters with four core roles, thre
     { provider: "codex/gpt-6.3-astra", settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } } },
     { provider: "antigravity/gemini-4-neon", settings: { thinkingOptionId: "high" } },
     { provider: "antigravity/gemini-4-carbon", settings: { thinkingOptionId: "high" } },
-    { provider: "codex/gpt-6-luna", settings: { thinkingOptionId: "high", features: { service_tier: "default" } } },
+    { provider: "codex/gpt-6.3-astra", settings: { thinkingOptionId: "medium", features: { service_tier: "default" } } },
   ]);
   assert.match(core, /后端开发.*codex\/gpt-6\.3-astra/);
   assert.match(core, /前端开发.*antigravity\/gemini-4-neon/);
   assert.match(core, /架构顾问.*主模型参数同backend\n  .*\n  - 候选 2：.*antigravity\/gemini-4-carbon/);
-  assert.match(core, /运维与部署.*codex\/gpt-6-luna/);
+  assert.match(core, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
 });
 
 test("a max-capable Astra gives the advisor independent settings and keeps its Carbon candidate", () => {
   const { prompt } = defaultCommander(true);
-  assert.ok(prompt.length <= 2150, `Max-capable Commander prompt grew to ${prompt.length} characters`);
+  assert.ok(prompt.length <= 2160, `Max-capable Commander prompt grew to ${prompt.length} characters`);
   assert.match(prompt, /后端开发.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh"/);
   assert.match(prompt, /架构顾问.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*gemini-4-carbon.*"thinkingOptionId":"high"/);
+  assert.match(prompt, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
   assert.doesNotMatch(prompt, /主模型参数同backend/);
 });
 
@@ -119,6 +121,7 @@ test("the Blender Commander separates core and on-demand roles, lookdev and art-
   assert.match(core, /modeler.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh".*"service_tier":"default"/);
   assert.match(core, /lookdev.*主模型参数同modeler\n  .*\n  - 候选 2：.*antigravity\/gemini-4-neon.*"thinkingOptionId":"high"/);
   assert.match(core, /art-director.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*antigravity\/gemini-4-carbon.*"thinkingOptionId":"high"/);
+  assert.match(core, /exporter.*codex\/gpt-6-luna.*"thinkingOptionId":"high".*"service_tier":"default"/);
   assert.doesNotMatch(prompt, /"modeId"|全栈开发团队/);
   assert.ok(rules.endsWith(`### 补充指令\n${modeling.commanderExtraInstructions}`));
   const extra = modeling.commanderExtraInstructions;

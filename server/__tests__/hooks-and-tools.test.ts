@@ -30,6 +30,12 @@ const luna = {
   id: "gpt-6-luna", label: "Luna",
   thinkingOptions: [{ id: "medium", label: "Medium", isDefault: true }, { id: "high", label: "High" }],
 };
+const astra = {
+  id: "gpt-6.3-astra", label: "Astra",
+  thinkingOptions: [
+    { id: "xhigh", label: "XHigh", isDefault: true }, { id: "medium", label: "Medium" }, { id: "max", label: "Max" },
+  ],
+};
 const openRequest: PluginHookRequests["agent.open.before"] = {
   agentId: "commander", workspaceId, cwd, provider: "codex", reason: "create", purpose: "interactive",
   title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
@@ -268,18 +274,18 @@ test("open falls back to a child title when role labels and metadata are absent"
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
 });
 
-test("DevOps children default to Luna, receive deployment instructions and inherit the session permission mode", () => {
+test("DevOps children prefer Astra with medium thinking, receive deployment instructions and inherit the session permission mode", () => {
   const createRequest = {
     config: { provider: "codex", cwd, title: "[devops] 发布" },
     metadata: { [METADATA_KEYS.roleId]: "devops" },
   };
   const [codex] = codexCatalog;
-  const catalog = [{ ...codex, models: [...codex.models, luna] }];
+  const catalog = [{ ...codex, models: [...codex.models, luna, astra] }];
   const created = applyAgentCreateBefore(createRequest, settings, homeDir, catalog);
   assert.deepEqual(created?.config, {
     ...createRequest.config,
-    model: "gpt-6-luna",
-    thinkingOptionId: "high",
+    model: "gpt-6.3-astra",
+    thinkingOptionId: "medium",
     providerOptions: { service_tier: "default" },
   });
   const result = applyAgentOpenBefore({
@@ -413,9 +419,7 @@ test("roster outputs candidate text and preserves the same pool in tool results 
     { ...codexCatalog[0], models: [
       ...codexCatalog[0].models,
       { ...codexCatalog[0].models[0], id: "auto/gpt-6.2-astra", isDefault: false },
-      { id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [
-        { id: "xhigh", label: "XHigh", isDefault: true }, { id: "max", label: "Max" },
-      ] },
+      astra,
       luna,
     ] },
     {
@@ -443,7 +447,7 @@ test("roster outputs candidate text and preserves the same pool in tool results 
     assert.deepEqual(members.find((member) => member.roleId === roleId)?.poolModels, [{ ...pool[0], thinkingOptionId: "xhigh" }], roleId);
   }
   assert.deepEqual(members.find(({ roleId }) => roleId === "devops")?.poolModels, [
-    { provider: "codex", model: "gpt-6-luna", thinkingOptionId: "high", modeId: "", features: { service_tier: "default" } },
+    { ...pool[0], thinkingOptionId: "medium" },
   ]);
   assert.deepEqual(snapshots[0]?.members.find(({ roleId }) => roleId === "advisor")?.poolModels, pool);
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot, snapshots[0]);

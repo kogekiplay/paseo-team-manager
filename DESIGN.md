@@ -90,20 +90,22 @@
 
 ### 4.2 常驻角色（Core）
 
-v0.6.1 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
+v0.6.2 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `backend` | 后端开发 | `auto`，Codex 优先 Astra 6.3 及更新版，其次 Sol | 首选 `xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 服务端/daemon/API/数据层/算法逻辑/单元测试 |
 | `frontend` | 前端开发 | `auto`（宿主机自适应） | 宿主机自适应 | 继承默认权限 | 宿主机自适应 | UI 组件、交互体验、样式主题、跨端响应式适配 |
 | `advisor` | 架构顾问 | `auto`，首选 Codex 最新 Astra（如 `codex/gpt-6.3-astra`），候选 `antigravity/gemini-4-carbon` | Astra 依次优先 `max`、`xhigh`、`high`，Carbon 优先 `high`，其次 `medium` | 继承默认权限 | Astra 在支持时使用 `service_tier: "default"` | 只读提供架构方案、技术取舍、根因定位与独立第二意见 |
-| `devops` | 运维与部署 | `auto`，Codex 依次优先 Luna、Terra、Sol、Astra 6.3 及更新版 | 依次优先 `high`、`medium`、`xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
+| `devops` | 运维与部署 | `auto`，Codex 首选最新 Astra 6.3 及更新版，其次最新 Sol | 依次优先 `medium`、`high`、`xhigh` | 继承默认权限 | 支持时使用 `service_tier: "default"` | 验收通过并明确部署目标后执行构建、发布与上线，并验证健康状态和回滚方案 |
 
 v0.5.7 的后端、审查和验收角色继续默认使用 Codex 的 `gpt-6.3-astra`。Plus、Pro 与包含 Work 和 Codex 用量的 Business 席位在同一订阅和标准速度下，GPT-6.3 Astra 的包含用量约为 GPT-6.2 Astra 的 3 倍。旧宿主机缺少可选的 Astra 6.3 或更新版时，这三个角色优先回退到 `gpt-6.2-sol` 家族。[OpenAI Work 和 Codex 用量说明](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
 架构顾问独立分析并提供推荐与风险依据，全程只读。默认模型池按宿主机实际就绪模型保留上述顺位，旧宿主机仍可选旧版 Astra。顾问的 Astra 槽位优先使用 `max`（最大），偏好列表不包含 `ultra` 和 `persistent`。用户明确指定且模型支持的思考档位优先。两个目标均不可用时，按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配常规模型，解析状态仍为 `auto-matched`。`architect`、`consultant`、`second-opinion` 共用顾问匹配偏好。
 
-运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`devops` 及别名 `ops`、`sre`、`deploy`、`release`、`infra` 优先匹配低成本轻量模型。Codex 首选 `gpt-6-luna` 或 `auto/gpt-6-luna`，再依次尝试 `gpt-6.1-terra`、`gpt-6.2-sol`、`gpt-6.3-astra`，每个家族在直连与 `auto/` 路由中选取最新可用版本。自动匹配排除 Fable、6.3 以前及版本不明的 Astra。若 Codex 无可用模型，先尝试 Claude（首选 Haiku），再尝试 Antigravity（首选 Hydrogen，其次 Argon），最后考虑其他就绪提供方。
+运维与部署默认并发为 `1`，在同一指挥会话内串行发布。`devops` 和别名 `ops`、`sre`、`deploy`、`release`、`infra` 共用 `DEVOPS_PREFERENCES`。自动匹配在 Codex 直连与 `auto/` 路由中选取最新可用的 Astra 6.3 及以上版本，旧宿主机回退到最新 Sol（如 `auto/gpt-6.2-sol`）。模型支持用户显式指定的思考档位时优先采用该档位，否则依次尝试 `medium`、`high`、`xhigh`。`modeId` 始终留空。
+
+若 Codex 无可用模型，按 Claude、Antigravity、其他就绪提供方的顺序选择常规默认模型，例如 `claude-sonnet` 或 `gemini-4-neon`。运维角色不再优先匹配 Luna、Terra、Haiku、Hydrogen 或 Argon。自动匹配继续排除 Fable、低于 6.3 或版本不明的 Astra。
 
 ### 4.3 按需角色（On-demand）
 
@@ -126,12 +128,14 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 | 几何建模师 `modeler` | 常驻 | 2 | 用 `bpy` 按尺寸构建几何、拓扑和几何节点 | Codex `gpt-6.3-astra` 及更新版，其次 `gpt-6.2-sol`，首选 `xhigh` |
 | 材质灯光师 `lookdev` | 常驻 | 2 | UV、PBR 材质、灯光、相机与渲染 | 首选 Codex Astra 6.3 及更新版，其次 Sol，优先 `xhigh`。候选 2 为 Antigravity Neon，其次 Carbon，优先 `high` |
 | 视觉顾问 `art-director` | 常驻 | 2 | 只读评审多视角图像，检查比例、剪影、穿模、光影与构图 | 复用 `advisor` 双模型池，最新 Codex Astra 优先 `max` → `xhigh` → `high`，候选 2 为 Antigravity Carbon，首选 `high` |
-| 导出与验收 `exporter` | 常驻 | 1 | 清理场景、打包贴图、核查预算、验证交付文件 | 复用 `devops` 偏好，Codex Luna → Terra → Sol → Astra 6.3 及更新版，首选 `high`，再尝试 Claude Haiku、Antigravity Hydrogen / Argon |
+| 导出与验收 `exporter` | 常驻 | 1 | 清理场景、打包贴图、核查预算、验证交付文件 | 独立轻量配置，Codex Luna → Terra → Sol → Astra 6.3 及更新版，首选 `high`，再尝试 Claude Haiku、Antigravity Hydrogen / Argon |
 | 绑定与动画师 `rigger` | 按需 | 1 | 骨骼、权重、约束、关键帧与运镜 | 同 `modeler`，Codex Astra / Sol，首选 `xhigh` |
 | 概念与参考设计 `concept` | 按需 | 2 | 整理三视图、尺寸比例、色板和参考说明 | 同 `frontend`，单模型优先 Antigravity Neon，其次 Carbon，首选 `high` |
 | 场景侦察员 `scene-scout` | 按需 | 3 | 只读盘点数据块、集合、缺图、链接库和面数 | 复用 `explorer` 偏好，Antigravity Hydrogen / Argon 首选 `medium`，再尝试 Claude Haiku、Codex Luna / Terra |
 
-v0.6.1 中，`lookdev` 与别名 `shading`、`lighting`、`material`、`render`、`renderer` 共用 `LOOKDEV_PREFERENCES`。首选槽位在直连与 `auto/` 路由中优先匹配 `gpt-6.3-astra` 及更新版，旧宿主机跳过高成本的 `gpt-6.2-astra`，回退到 `gpt-6.2-sol`。思考档位依次为 `xhigh`、`high`、`medium`，目录支持时设置 `service_tier: "default"`。候选 2 依次匹配 `gemini-4-neon`、`gemini-4-carbon`，思考档位依次为 `high`、`medium`。只有一个槽位可用时保留该模型。两者均未命中时，`resolveRoleFromCatalog` 按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配，命中后仍为 `auto-matched`，无回退警告。
+`lookdev` 与别名 `shading`、`lighting`、`material`、`render`、`renderer` 共用 `LOOKDEV_PREFERENCES`。首选槽位在直连与 `auto/` 路由中优先匹配 `gpt-6.3-astra` 及更新版，旧宿主机跳过高成本的 `gpt-6.2-astra`，回退到 `gpt-6.2-sol`。思考档位依次为 `xhigh`、`high`、`medium`，目录支持时设置 `service_tier: "default"`。候选 2 依次匹配 `gemini-4-neon`、`gemini-4-carbon`，思考档位依次为 `high`、`medium`。只有一个槽位可用时保留该模型。两者均未命中时，`resolveRoleFromCatalog` 按 Codex、Antigravity、Claude 及其他就绪提供方的顺序匹配，命中后仍为 `auto-matched`，无回退警告。
+
+`exporter` 与别名 `tech-artist`、`export`、`asset-qa`、`packaging` 使用独立的 `EXPORTER_PREFERENCES`，保留原有的轻量模型顺序。思考档位依次为 `high`、`medium`、`xhigh`。
 
 角色别名只参与模型匹配，例如 `geometry`、`lighting`、`visual-advisor`、`asset-qa`、`animation`、`moodboard`、`blender-scout` 分别对应表中七个角色。常规匹配排除 Fable 和低于 6.3 或版本不明的 Astra。视觉顾问与架构顾问共享指定旧版 Astra 的例外，仍遵守单指挥高成本并发限制。
 
@@ -184,13 +188,13 @@ v0.6.1 中，`lookdev` 与别名 `shading`、`lighting`、`material`、`render`�
     - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
-- `shared/prompt-builder.ts`（v0.6.1）
+- `shared/prompt-builder.ts`（v0.6.2）
   - 3D 建模团队中，`lookdev` 与 `modeler` 的首选参数相同时，提示词用“主模型参数同modeler”引用首选，并单独列出 `lookdev` 的 Antigravity 候选。
   - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
   - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
-  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型和 Luna 就绪、Astra 最高支持 `xhigh` 时，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,049 字符（3,667 字节），减少 40.4%，上限为 2,100 字符。若支持 `max`，顾问单列模型参数，提示词为 2,148 字符（上限 2,150）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,732 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
+  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型就绪、运维使用 Astra 的 `medium` 档位时，若 Astra 最高支持 `xhigh`，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,054 字符（3,672 字节，上限 2,100 字符）。若支持 `max`，顾问单列模型参数，提示词为 2,153 字符（3,759 字节，上限 2,160 字符）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,732 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -271,5 +275,6 @@ v0.6.1 中，`lookdev` 与别名 `shading`、`lighting`、`material`、`render`�
 - [ ] `rg -n "document\.|window\.|localStorage|navigator\.|<[a-z]+[ >]|className=|onClick=" client/` 无任何违规命中。
 - [ ] 本地路径安装到 Paseo daemon：`paseo plugin install /path/to/paseo-team-manager`，`paseo plugin ls` 显示 `paseo-team-manager` 状态为 `running` 且无报错。
 - [ ] 新开顶层会话，确认指挥能识别自己的职责并调用 `team_get_roster`。在新版 Astra 与 Antigravity 就绪的环境中，确认后端使用 `gpt-6.3-astra` 或更新版、前端使用 `gemini-4-neon`，在目录支持时分别使用 `xhigh`、`high`，两者均继承 Paseo 默认权限。确认 Codex 支持时附带 `service_tier: default`，并确认旧宿主机的后端可回退到 `gpt-6.2-sol`。确认创建的子智能体获得角色专属指令。
+- [ ] 在 Astra 6.3、Sol 和 Luna 同时可用的宿主机上，确认 `devops` 使用 Astra 的 `medium` 档位，`exporter` 使用 Luna 的 `high` 档位。旧宿主机只有 Astra 6.2、Sol 和 Luna 时，确认 `devops` 使用 Sol。
 - [ ] 完整撰写 `OVERVIEW.md` 与 `OVERVIEW.zh-CN.md`（遵循 Paseo 官方 listing 规范）。
 - [ ] 不重启 Paseo daemon。
