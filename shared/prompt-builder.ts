@@ -6,12 +6,14 @@ import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberMaxConcurrency
 function buildModelParams(spec: ResolvedModelSpec, status?: ResolvedTeamMember["status"]) {
   const { modeId, thinkingOptionId, features } = spec;
   const automatic = spec.provider.trim().toLowerCase() === AUTO_PROVIDER;
-  const incomplete = automatic || status === "fallback-caller" || !spec.model.trim();
+  const unresolved = status === "unresolved";
+  const incomplete = automatic || status === "fallback-caller" || unresolved || !spec.model.trim();
+  const omitProvider = automatic || unresolved || !spec.provider.trim();
   return {
     provider: incomplete
-      ? `<请先调用 list_providers / list_models 选择${automatic ? "" : ` ${spec.provider} 的`}可用模型>`
+      ? `<请先调用 list_providers / list_models 选择${omitProvider ? "" : ` ${spec.provider} 的`}可用模型>`
       : formatProviderModel(spec.provider, spec.model),
-    settings: {
+    settings: unresolved ? {} : {
       ...(!incomplete && modeId ? { modeId } : {}),
       ...(thinkingOptionId ? { thinkingOptionId } : {}),
       ...(Object.keys(features).length > 0 ? { features } : {}),
@@ -92,8 +94,7 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
   const discoveryGroups = new Map<string, { status: string; placeholder: string; roleIds: string[] }>();
   const prepared = active.map((item) => {
     const { member, status } = item;
-    // An unresolved manual choice can still carry its unavailable model ID.
-    const params = buildModelParams(status === "unresolved" ? { ...member, model: "" } : member, status);
+    const params = buildModelParams(member, status);
     if (status !== "fallback-caller" && status !== "unresolved") return { ...item, params, discovery: undefined };
     const key = `${status}:${params.provider}`;
     const discovery = discoveryGroups.get(key) ?? { status, placeholder: params.provider, roleIds: [] };
@@ -113,9 +114,13 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     const shareable = !discovery && status !== "fallback-host" && resolvedPool.length > 0 && member.model.trim() !== "";
     const firstRole = shareable && firstRoleByParams.get(json);
     if (shareable && !firstRole) firstRoleByParams.set(json, member.roleId);
+    // The diagnostic for a failed manual choice names the unavailable provider and model.
+    const reason = status === "unresolved" && member.provider.trim().toLowerCase() !== AUTO_PROVIDER
+      ? "手动配置不可用，且未找到可用的回退模型。"
+      : fallbackReason;
     lines.push([
       memberLine(member),
-      fallbackReason && `（${status} · ${fallbackReason}）`,
+      reason && `（${status} · ${reason}）`,
       firstRole ? `主模型参数同${firstRole}` : `\`${json}\``,
     ].filter(Boolean).join(" "));
     if (resolvedPool.length > 1) {

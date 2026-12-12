@@ -221,6 +221,8 @@ test("fallback callers and incomplete specifications require model discovery and
   const placeholder = "<请先调用 list_providers / list_models 选择 codex 的可用模型>";
   assert.equal(buildMemberCreateAgentParams(blank, preset.id).provider, placeholder);
   assert.deepEqual(buildMemberCreateAgentParams(blank, preset.id).settings, {});
+  assert.equal(buildMemberCreateAgentParams({ ...blank, provider: "  " }, preset.id).provider,
+    "<请先调用 list_providers / list_models 选择可用模型>");
   assert.equal(buildMemberCreateAgentParams({ ...blank, model: "model" }, preset.id, "fallback-caller").provider, placeholder);
   const prompt = buildCommanderPrompt({ preset, resolvedMembers: [fallback] });
   assert.ok(prompt.includes(`fallback-caller · ${fallback.fallbackReason}`));
@@ -265,22 +267,40 @@ test("model discovery groups stay separate by caller and status, preserving over
   assert.match(prompt, /reviewer.*unresolved.*list_providers \/ list_models 选择可用模型/);
 });
 
-test("unresolved manual choices keep per-role settings without suggesting stale models or merging with caller fallback", () => {
+test("unresolved manual choices use generic creation parameters and omit stale settings", () => {
   const [preset] = createDefaultPresets();
-  const [backend, frontend, advisor] = preset.members;
-  const unavailable = [{ ...catalog[0], enabled: false }];
-  const saved = { provider: "codex", model: "missing", modeId: "full-access" };
-  const resolvedMembers = [
-    resolveTeamMember({ ...backend, ...saved, thinkingOptionId: "high" }, unavailable),
-    resolveTeamMember({ ...frontend, ...saved }, unavailable),
-    resolveTeamMember(advisor, [], "codex"),
-  ];
-  const prompt = buildCommanderPrompt({ preset, resolvedMembers });
+  const manual = {
+    ...preset.members[0], provider: "offline-provider", model: "removed-model", modeId: "full-access",
+    thinkingOptionId: "xhigh", features: { service_tier: "default" },
+  };
+  const unavailable = [{ ...catalog[0], provider: manual.provider, enabled: false }];
+  const unresolved = resolveTeamMember(manual, unavailable);
+  assert.equal(unresolved.status, "unresolved");
+  const placeholder = "<请先调用 list_providers / list_models 选择可用模型>";
+  const params = buildMemberCreateAgentParams(unresolved.member, preset.id, unresolved.status);
+  assert.equal(params.provider, placeholder);
+  assert.deepEqual(params.settings, {});
+  assert.deepEqual(buildMemberCreateAgentParams(manual, preset.id, unresolved.status), params);
+
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers: [unresolved] });
+  assert.match(prompt, /后端开发 backend.*unresolved/);
+  assert.ok(prompt.includes(`\`{"provider":"${placeholder}"}\``));
+  assert.doesNotMatch(prompt, /offline-provider|removed-model|"settings"|modeId|thinkingOptionId|features|service_tier|full-access|xhigh/);
+});
+
+test("unresolved manual providers share generic discovery separately from caller fallback", () => {
+  const [preset] = createDefaultPresets();
+  const unavailable = catalog.map((entry) => ({ ...entry, enabled: false }));
+  const resolvedMembers = preset.members.slice(0, 2).map((member, index) => resolveTeamMember({
+    ...member, provider: catalog[index].provider, model: "removed-model", modeId: "full-access",
+    thinkingOptionId: "xhigh", features: { service_tier: "default" },
+  }, unavailable));
+  const fallback = resolveTeamMember(preset.members[2], [], "claude");
+  const prompt = buildCommanderPrompt({ preset, resolvedMembers: [...resolvedMembers, fallback] });
   assert.equal(prompt.match(/list_providers \/ list_models/g)?.length, 2);
-  assert.match(prompt, /backend、frontend.*unresolved.*选择 codex 的可用模型/);
-  assert.match(prompt, /后端开发 backend.*"thinkingOptionId":"high"/);
-  assert.match(prompt, /架构顾问 advisor.*fallback-caller.*选择 codex 的可用模型/);
-  assert.doesNotMatch(prompt, /codex\/missing|"modeId"/);
+  assert.match(prompt, /backend、frontend.*unresolved.*<请先调用 list_providers \/ list_models 选择可用模型>/);
+  assert.match(prompt, /架构顾问 advisor.*fallback-caller.*选择 claude 的可用模型/);
+  assert.doesNotMatch(prompt, /codex|antigravity|removed-model|"settings"|modeId|thinkingOptionId|features|service_tier|full-access|xhigh/);
 });
 
 test("host replacements keep their own reason and full parameters even when another role uses the same model", () => {
