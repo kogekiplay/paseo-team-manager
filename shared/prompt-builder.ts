@@ -56,13 +56,48 @@ export interface DriftedSubagentPromptItem extends SubagentSyncPlan {
   syncStatus: "update-in-place" | "replace-provider";
 }
 
-export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers, sessionMemberOverrides = {}, driftedSubagents = [] }: {
+export type FreefallRoleTier = "operator" | "observer";
+
+const freefallOperators = new Set([
+  "qa", "test", "tester", "e2e", "verify", "verification", "gui", "desktop", "computer-use", "automation",
+]);
+const freefallObservers = new Set([
+  "frontend", "ui", "web", "client", "mobile", "ux", "devops", "ops", "sre", "deploy", "release", "infra",
+]);
+
+export function resolveFreefallRoleTier(roleId: string): FreefallRoleTier | null {
+  const role = roleId.trim().toLowerCase();
+  if (freefallOperators.has(role)) return "operator";
+  if (freefallObservers.has(role)) return "observer";
+  return null;
+}
+
+const freefallRoleInstructions: Record<FreefallRoleTier, readonly string[]> = {
+  operator: [
+    "### 桌面操作（Freefall MCP）",
+    "- 按宿主 MCP 直连 `freefall_*` 或经 Magpie 调用 `freefall__freefall_*` / `call_mcp_tool`。首次 `freefall_observe` 若返回 `no screen frame`，待捕获端就绪后重试。",
+    "- 用 `freefall_observe` 获取最新画面（JPEG）、`mode` 与 `tasks`，用 `freefall_decide` 做无副作用的断言、选择或打分。",
+    "- 优先以 `dry-run` 或 `background` 调用 `freefall_run_task`，用 `freefall_task_status` / `freefall_tasks` 跟踪、`freefall_stop` 中止。仅在应用显式授权时使用 `drive`，空闲时可用 `freefall_set_mode` 切换模式。",
+    "- 短步鼠标操作优先用 `freefall_point`，精确点击和输入序列用 `freefall_act`，坐标以观察返回的 JPEG 像素为准。",
+    "- 每次关键操作后须用 `freefall_observe` 或 `freefall_decide` 验证画面变化，严禁盲操作。桌面操作串行执行，避免争抢屏幕焦点。",
+  ],
+  observer: [
+    "### 桌面观察（Freefall MCP）",
+    "- 按宿主 MCP 调用 `freefall_observe` / `freefall_decide`（或经 Magpie `freefall__freefall_*` / `call_mcp_tool`），只读观察桌面界面渲染或上线后应用状态。",
+    "- 需要多步桌面点击输入、后台驱动或完整 GUI 端到端验收时，回报指挥派发 `qa` 串行执行，避免并发争抢屏幕焦点。",
+  ],
+};
+
+export function buildCommanderPrompt({
+  preset, cwd, workspaceId, resolvedMembers, sessionMemberOverrides = {}, driftedSubagents = [], enableFreefallMcp = false,
+}: {
   preset: TeamPreset;
   cwd?: string | null;
   workspaceId?: string | null;
   resolvedMembers?: readonly ResolvedTeamMember[];
   sessionMemberOverrides?: SessionMemberOverridesMap;
   driftedSubagents?: readonly DriftedSubagentPromptItem[];
+  enableFreefallMcp?: boolean;
 }): string {
   const labels = { [LABEL_KEYS.role]: "<roleId>", [LABEL_KEYS.preset]: "<presetId>" };
   const lines = [
@@ -160,24 +195,34 @@ export function buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers
     "7. 按用户要求用team_update_member_model更新/重置覆盖并同步角色，运行中待完成再同步，覆盖重开有效。",
   );
 
+  if (enableFreefallMcp) {
+    lines.push(
+      "### 桌面操作（Freefall MCP）",
+      "已启用 Freefall MCP 桌面能力。涉及屏幕观察、后台 GUI 操作、点击输入与桌面端到端验收时，优先派发 `qa`（桌面操作单实例串行，避免多会话并发争抢屏幕与焦点）；`frontend`/`devops` 可按需只读观察界面或上线后桌面状态。",
+    );
+  }
+
   const extraInstructions = preset.commanderExtraInstructions.trim();
   if (extraInstructions) lines.push("### 补充指令", extraInstructions);
   return lines.join("\n");
 }
 
-export function buildSubagentRolePrompt({ preset, member, cwd }: {
+export function buildSubagentRolePrompt({ preset, member, cwd, enableFreefallMcp = false }: {
   preset: TeamPreset;
   member: TeamMember;
   cwd?: string | null;
+  enableFreefallMcp?: boolean;
 }): string {
   const responsibilities = member.responsibilities.trim();
   const instructions = member.rolePrompt.trim();
+  const tier = enableFreefallMcp ? resolveFreefallRoleTier(member.roleId) : null;
   return [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
     `${preset.name}（\`${preset.id}\`）成员，听从派发任务的父会话（指挥）调度。`,
     ...(cwd ? [`工作目录 \`${cwd}\``] : []),
     ...(responsibilities ? ["### 角色职责", responsibilities] : []),
     ...(instructions ? ["### 角色指令", instructions] : []),
+    ...(tier ? freefallRoleInstructions[tier] : []),
     "### 执行与回报",
     "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
     "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",

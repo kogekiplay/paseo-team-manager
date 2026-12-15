@@ -7,6 +7,7 @@ import type {
   WorkspaceTeamAgent,
 } from "../../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../../shared/icon.ts";
+import { buildCommanderPrompt } from "../../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
   DEFAULT_TEAM_SETTINGS,
@@ -2663,5 +2664,32 @@ describe("model picker helpers and multi-model pool selection", () => {
     assert.equal(fallbackThinkingSlot.model, "auto/gpt-6.2-mini");
     assert.equal(fallbackThinkingSlot.thinkingOptionId, "low");
     assert.deepEqual(fallbackThinkingSlot.features, { service_tier: "default" });
+  });
+});
+
+describe("Freefall MCP toggle defaults and commander prompt preview", () => {
+  it("defaults enableFreefallMcp to false in DEFAULT_TEAM_SETTINGS", () => {
+    assert.equal(DEFAULT_TEAM_SETTINGS.enableFreefallMcp, false);
+  });
+
+  it("toggles Freefall MCP section in buildCommanderPrompt based on enableFreefallMcp", () => {
+    const preset = DEFAULT_TEAM_SETTINGS.presets[0];
+    const promptDefault = buildCommanderPrompt({ preset });
+    const promptOff = buildCommanderPrompt({
+      preset,
+      enableFreefallMcp: false,
+    });
+    const promptOn = buildCommanderPrompt({
+      preset,
+      enableFreefallMcp: true,
+    });
+
+    assert.equal(promptDefault, promptOff);
+    assert.equal(promptOff.includes("### 桌面操作（Freefall MCP）"), false);
+    assert.equal(promptOff.includes("Freefall MCP"), false);
+
+    assert.equal(promptOn.includes("### 桌面操作（Freefall MCP）"), true);
+    assert.equal(promptOn.includes("`qa`"), true);
+    assert.equal(promptOn.includes("`frontend`/`devops`"), true);
   });
 });

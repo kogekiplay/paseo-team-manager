@@ -92,6 +92,18 @@ test("member fingerprints normalize Auto and key order and fit the metadata fiel
   assert.notEqual(bounded, computeMemberConfigFingerprint({ ...long, features: { a: `${long.features.a}y` } }));
 });
 
+test("Freefall defaults off for existing v8 settings and does not change team sync plans", () => {
+  const { enableFreefallMcp, ...legacy } = parseTeamSettings({ defaultPresetId: modelingPreset.id, showComposerControl: false });
+  assert.equal(enableFreefallMcp, false);
+  assert.equal(migrateTeamSettings(legacy, 8), legacy);
+  const restored = parseTeamSettings(legacy);
+  assert.deepEqual(restored, { ...legacy, enableFreefallMcp: false });
+  const optedIn = parseTeamSettings({ ...legacy, enableFreefallMcp: true });
+  assert.equal(optedIn.enableFreefallMcp, true);
+  assert.equal(computeTeamSyncFingerprint(restored), computeTeamSyncFingerprint(optedIn));
+  assert.throws(() => parseTeamSettings({ enableFreefallMcp: "false" }));
+});
+
 test("team sync fingerprints ignore copy edits and normalize directory and override order", () => {
   const original = parseTeamSettings({
     excludedDirectories: ["~/tmp/", "/test//files"],
@@ -204,7 +216,7 @@ test("the host setting defines the full default team and independent snapshots",
   const { defaultPresetId, presets: [preset], ...settings } = DEFAULT_TEAM_SETTINGS;
   assert.deepEqual(settings, {
     enabled: true, autoApplyToNewTopLevelAgents: true, showComposerControl: true,
-    enforceMemberDefaultsOnCreate: true, excludedDirectories: [], workspaceOverrides: {},
+    enforceMemberDefaultsOnCreate: true, enableFreefallMcp: false, excludedDirectories: [], workspaceOverrides: {},
   });
   assert.equal(defaultPresetId, "default-fullstack");
   assert.equal(preset.id, defaultPresetId);

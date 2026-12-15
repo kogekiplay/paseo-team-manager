@@ -570,9 +570,15 @@ function ReadyTeamSettingsContent({
         ? buildCommanderPrompt({
             preset: activePreset,
             resolvedMembers: resolvedPresetResult?.resolved,
+            enableFreefallMcp: localValues.enableFreefallMcp,
           })
         : "",
-    [previewExpanded, activePreset, resolvedPresetResult],
+    [
+      previewExpanded,
+      activePreset,
+      resolvedPresetResult,
+      localValues.enableFreefallMcp,
+    ],
   );
 
   useEffect(() => {
@@ -586,7 +592,10 @@ function ReadyTeamSettingsContent({
     setPreviewLoading(true);
 
     const timer = setTimeout(() => {
-      void fetchPromptPreview({ preset: activePreset })
+      void fetchPromptPreview({
+        preset: activePreset,
+        enableFreefallMcp: localValues.enableFreefallMcp,
+      })
         .then((result) => {
           if (previewReqRef.current !== reqId) return;
           setPreviewText(result.commanderPrompt);
@@ -605,7 +614,12 @@ function ReadyTeamSettingsContent({
     return () => {
       clearTimeout(timer);
     };
-  }, [previewExpanded, activePreset, fetchPromptPreview]);
+  }, [
+    previewExpanded,
+    activePreset,
+    localValues.enableFreefallMcp,
+    fetchPromptPreview,
+  ]);
 
   const handleResetDefaults = useCallback(async () => {
     clearDebounceTimer();
@@ -1294,6 +1308,17 @@ function ReadyTeamSettingsContent({
               void commitImmediate((current) => ({
                 ...current,
                 enforceMemberDefaultsOnCreate,
+              }))
+            }
+          />
+          <SettingsSwitch
+            label={t("settings.general.enableFreefallMcpLabel")}
+            hint={t("settings.general.enableFreefallMcpHint")}
+            value={localValues.enableFreefallMcp}
+            onValueChange={(enableFreefallMcp) =>
+              void commitImmediate((current) => ({
+                ...current,
+                enableFreefallMcp,
               }))
             }
           />

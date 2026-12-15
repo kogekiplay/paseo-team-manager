@@ -173,6 +173,28 @@ test("open skips history and background and adds the commander prompt and roster
   assert.equal(openRequest.tools.length, 0);
 });
 
+test("open applies the host Freefall setting to the Commander and only the designated children", () => {
+  for (const enableFreefallMcp of [false, true]) {
+    const values = { ...settings, enableFreefallMcp };
+    const commander = applyAgentOpenBefore(openRequest, values, tool, homeDir);
+    const prompt = commander?.appendSystemPrompt?.[0];
+    assert.ok(prompt);
+    assert.equal(prompt.includes("### 桌面操作（Freefall MCP）"), enableFreefallMcp);
+    assert.deepEqual(commander?.tools, [tool]);
+    assert.equal(commander?.mcpServers, openRequest.mcpServers);
+
+    for (const preset of settings.presets) {
+      for (const member of preset.members) {
+        const labels = { ...parentLabel, [LABEL_KEYS.preset]: preset.id, [LABEL_KEYS.role]: member.roleId };
+        const child = applyAgentOpenBefore({ ...openRequest, labels }, values, tool, homeDir);
+        assert.deepEqual(child?.appendSystemPrompt, [buildSubagentRolePrompt({ preset, member, cwd, enableFreefallMcp })], member.roleId);
+        assert.equal(child?.tools, openRequest.tools);
+        assert.equal(child?.mcpServers, openRequest.mcpServers);
+      }
+    }
+  }
+});
+
 test("selecting the Blender team scopes its scene rules to the Commander and gives children their own roles", () => {
   const presetId = "default-3d-modeling";
   const metadata = { [METADATA_KEYS.presetId]: presetId };

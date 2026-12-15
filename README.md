@@ -4,7 +4,8 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
-- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.6.2, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
+- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.6.3, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
+- **Optional desktop control** — Hosts with Freefall MCP can [delegate desktop tasks to QA](#optional-desktop-control-with-freefall-mcp). This feature is off by default.
 - **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
@@ -17,7 +18,7 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-In the v0.6.2 full-stack test, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,054 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,153 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,732 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
+In the v0.6.3 full-stack test with Freefall disabled, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,054 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,153 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,732 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
@@ -67,9 +68,17 @@ Choose **3D 建模团队** (`default-3d-modeling`) in the Composer or run `/team
 
 After each key modeling, material or lighting change, render multiple angles or capture viewport screenshots for `art-director` to review. Its pool follows the Advisor's legacy Astra exception and the same high-cost limit. Once acceptance and the delivery target are clear, `exporter` applies transforms, checks normals and face counts, packs textures and tests the requested GLB, FBX, OBJ or STL export.
 
+## Optional desktop control with Freefall MCP
+
+To enable Computer Use, connect Freefall MCP on the host directly (`freefall_*`) or through Magpie (`freefall__freefall_*` or `call_mcp_tool`), then set the host team setting `enableFreefallMcp` to `true`. It defaults to `false`, including for existing v8 settings. With it off, the plugin requires no Freefall installation and adds no prompt text.
+
+The Commander assigns desktop work to one QA agent at a time to avoid competing for screen focus. QA can observe the screen, run background tasks, click and type, and verify each key action against the resulting screen. QA starts with `dry-run` or `background` and uses `drive` only with explicit app authorization.
+
+Frontend and DevOps receive read-only instructions for checking rendering and post-deployment state. They refer interactive workflows to QA. Other built-in roles, including the Blender team, receive no extra prompt tokens. The switch changes instructions only. The host controls tool access and the plugin does not lock the desktop.
+
 ## Settings migration
 
-v0.6.2 keeps settings schema **v8**. The v7 → v8 migration appends `default-3d-modeling` once if its ID is missing, ignoring case. It preserves the selected default, preset order, customized members, parallel limits, model pools and session override fingerprints. A DevOps role removed in v7 stays removed. Deleting the Blender preset after upgrading to v8 also persists.
+v0.6.3 keeps settings schema **v8**. The v7 → v8 migration appends `default-3d-modeling` once if its ID is missing, ignoring case. It preserves the selected default, preset order, customized members, parallel limits, model pools and session override fingerprints. A DevOps role removed in v7 stays removed. Deleting the Blender preset after upgrading to v8 also persists.
 
 Earlier settings still run their original migrations first. The v6 → v7 step adds DevOps only to `default-fullstack` teams missing both `devops` and `ops`. When presets were implicit before v6, the full-stack team keeps its historical limit of one per role. The Blender team always starts with the limits above.
 

@@ -168,7 +168,7 @@ export async function handleWorkspaceTeamState(
 }
 
 export function handlePreviewCommanderPrompt(
-  { preset: draft, presetId, cwd, workspaceId, roleId }: PreviewCommanderPromptInput,
+  { preset: draft, presetId, cwd, workspaceId, roleId, enableFreefallMcp: previewFreefall }: PreviewCommanderPromptInput,
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
@@ -176,14 +176,17 @@ export function handlePreviewCommanderPrompt(
   const preset = draft ?? resolveEffectiveTeamConfig({
     settings, cwd, workspaceId, homeDir, metadata: { [METADATA_KEYS.presetId]: presetId },
   }).preset;
-  const role = roleId?.trim().toLowerCase();
-  const member = role && preset.members.find((item) => item.roleId.toLowerCase() === role);
+  const enableFreefallMcp = previewFreefall ?? settings.enableFreefallMcp;
   const { resolved } = resolvePresetMembers(preset, catalogProviders);
-  const resolvedRoleMember = role && resolved.find((item) => item.member.roleId.toLowerCase() === role);
+  const role = roleId?.trim().toLowerCase();
+  const member = role && (
+    resolved.find((item) => item.member.roleId.toLowerCase() === role)?.member
+    ?? preset.members.find((item) => item.roleId.toLowerCase() === role)
+  );
   return {
     presetId: preset.id,
-    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved }),
-    rolePrompt: resolvedRoleMember ? buildSubagentRolePrompt({ preset, member: resolvedRoleMember.member, cwd }) : member ? buildSubagentRolePrompt({ preset, member, cwd }) : null,
+    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, enableFreefallMcp }),
+    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, enableFreefallMcp }) : null,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item)),
   };
 }

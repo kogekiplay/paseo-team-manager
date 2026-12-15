@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { evaluateSubagentSync, resolvePresetMembers, resolveTeamMember } from "../catalog-defaults.ts";
-import { buildCommanderPrompt, buildMemberCreateAgentParams, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../prompt-builder.ts";
+import {
+  buildCommanderPrompt, buildMemberCreateAgentParams, buildSubagentRolePrompt, resolveFreefallRoleTier, type DriftedSubagentPromptItem,
+} from "../prompt-builder.ts";
 import { applySessionMemberOverridesToPreset, createDefaultPresets } from "../settings.ts";
 
 const catalog = [
@@ -226,6 +228,77 @@ test("commander can make small changes when configured and receives trimmed extr
   assert.match(prompt, /当前预设没有常驻成员/);
   assert.ok(prompt.endsWith("### 补充指令\n使用中文汇报。"));
   assert.doesNotMatch(buildCommanderPrompt({ preset: { ...preset, commanderExtraInstructions: " \n " } }), /补充指令/);
+});
+
+test("Freefall matches only explicit role IDs, ignoring case and surrounding whitespace", () => {
+  for (const role of ["qa", "test", "tester", "e2e", "verify", "verification", "gui", "desktop", "computer-use", "automation"]) {
+    assert.equal(resolveFreefallRoleTier(` ${role.toUpperCase()} `), "operator", role);
+  }
+  for (const role of ["frontend", "ui", "web", "client", "mobile", "ux", "devops", "ops", "sre", "deploy", "release", "infra"]) {
+    assert.equal(resolveFreefallRoleTier(` ${role.toUpperCase()} `), "observer", role);
+  }
+  const blenderRoles = createDefaultPresets()[1].members.map(({ roleId }) => roleId);
+  for (const role of ["backend", "advisor", "reviewer", "explorer", ...blenderRoles, "qa-lead", "custom", "", "constructor"]) {
+    assert.equal(resolveFreefallRoleTier(role), null, role);
+  }
+});
+
+test("Freefall adds only the desktop dispatch section between collaboration and extra instructions", () => {
+  const [base] = createDefaultPresets();
+  const preset = { ...base, commanderExtraInstructions: "使用中文汇报。" };
+  const prompt = buildCommanderPrompt({ preset });
+  assert.equal(buildCommanderPrompt({ preset, enableFreefallMcp: false }), prompt);
+  assert.doesNotMatch(prompt, /freefall/i);
+  const section = [
+    "### 桌面操作（Freefall MCP）",
+    "已启用 Freefall MCP 桌面能力。涉及屏幕观察、后台 GUI 操作、点击输入与桌面端到端验收时，优先派发 `qa`（桌面操作单实例串行，避免多会话并发争抢屏幕与焦点）；`frontend`/`devops` 可按需只读观察界面或上线后桌面状态。",
+  ].join("\n");
+  assert.equal(buildCommanderPrompt({ preset, enableFreefallMcp: true }), prompt.replace("### 补充指令", `${section}\n### 补充指令`));
+  const noExtra = { ...preset, commanderExtraInstructions: "" };
+  assert.equal(buildCommanderPrompt({ preset: noExtra, enableFreefallMcp: true }), `${buildCommanderPrompt({ preset: noExtra })}\n${section}`);
+});
+
+test("Freefall leaves all opt-out prompts and unrelated opt-in child prompts unchanged", () => {
+  for (const preset of createDefaultPresets()) {
+    for (const member of [...preset.members, { ...preset.members[0], roleId: "custom" }]) {
+      const args = { preset, member, cwd };
+      const prompt = buildSubagentRolePrompt(args);
+      assert.equal(buildSubagentRolePrompt({ ...args, enableFreefallMcp: false }), prompt);
+      assert.doesNotMatch(prompt, /freefall/i);
+      if (!["qa", "frontend", "devops"].includes(member.roleId)) {
+        assert.equal(buildSubagentRolePrompt({ ...args, enableFreefallMcp: true }), prompt, member.roleId);
+      }
+    }
+  }
+});
+
+test("Freefall operators receive observation, background tasks, input and verification before reporting", () => {
+  const [preset] = createDefaultPresets();
+  const qa = preset.members.find(({ roleId }) => roleId === "qa")!;
+  for (const roleId of ["qa", "E2E"]) {
+    const member = { ...qa, roleId };
+    const prompt = buildSubagentRolePrompt({ preset, member, enableFreefallMcp: true });
+    assert.ok(prompt.includes(`${member.rolePrompt}\n### 桌面操作（Freefall MCP）`));
+    assert.match(prompt, /freefall_\*.*Magpie.*freefall__freefall_\*.*call_mcp_tool.*freefall_observe.*no screen frame.*就绪后重试/);
+    assert.match(prompt, /freefall_observe.*JPEG.*mode.*tasks.*freefall_decide.*无副作用.*断言.*选择.*打分/);
+    assert.match(prompt, /dry-run.*background.*freefall_run_task.*freefall_task_status.*freefall_tasks.*freefall_stop/);
+    assert.match(prompt, /仅在应用显式授权时.*drive.*空闲时.*freefall_set_mode/);
+    assert.match(prompt, /短步鼠标.*freefall_point.*freefall_act.*坐标.*JPEG 像素/);
+    assert.match(prompt, /关键操作后.*freefall_observe.*freefall_decide.*验证画面变化.*严禁盲操作.*串行.*焦点。\n### 执行与回报/);
+    assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent|notifyOnFinish: true|### 桌面观察/);
+  }
+});
+
+test("Freefall observers use read-only tools and refer desktop actions to QA", () => {
+  const [preset] = createDefaultPresets();
+  for (const roleId of ["frontend", "devops", "ui", "sre"]) {
+    const member = preset.members.find((item) => item.roleId === roleId) ?? { ...preset.members[0], roleId };
+    const prompt = buildSubagentRolePrompt({ preset, member, enableFreefallMcp: true });
+    assert.ok(prompt.includes(`${member.rolePrompt}\n### 桌面观察（Freefall MCP）`));
+    assert.match(prompt, /freefall_observe.*freefall_decide.*Magpie.*freefall__freefall_\*.*call_mcp_tool.*只读.*界面渲染.*上线后/);
+    assert.match(prompt, /点击输入.*后台驱动.*GUI 端到端.*指挥派发 `qa` 串行.*焦点。\n### 执行与回报/);
+    assert.doesNotMatch(prompt, /### 桌面操作|freefall_(run_task|task_status|tasks|stop|point|act|set_mode)|drive/);
+  }
 });
 
 test("the member template omits blank options and supplies a title prefix", () => {

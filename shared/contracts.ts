@@ -132,6 +132,7 @@ export const previewCommanderPromptInputSchema = z.object({
   cwd: z.string().optional(),
   workspaceId: z.string().optional(),
   roleId: z.string().optional(),
+  enableFreefallMcp: z.boolean().optional(),
 });
 export const previewCommanderPromptOutputSchema = z.object({
   presetId: z.string(),

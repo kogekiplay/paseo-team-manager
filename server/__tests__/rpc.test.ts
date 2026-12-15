@@ -48,6 +48,29 @@ test("the preview RPC round-trips manual pools and capacity and fills older summ
   assert.equal(parsed.maxConcurrency, 1);
 });
 
+test("prompt previews use the host Freefall setting unless a draft explicitly overrides it in either direction", () => {
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  for (const hostValue of [false, true]) {
+    const values = { ...DEFAULT_TEAM_SETTINGS, enableFreefallMcp: hostValue };
+    for (const draft of [{}, { preset, enableFreefallMcp: !hostValue }]) {
+      const enabled = draft.enableFreefallMcp ?? hostValue;
+      for (const [roleId, heading] of [
+        ["qa", "### 桌面操作"], ["frontend", "### 桌面观察"], ["devops", "### 桌面观察"], ["backend", null],
+      ] as const) {
+        const input = previewCommanderPromptRpc.input.parse({ ...draft, roleId });
+        const { commanderPrompt, rolePrompt } = handlePreviewCommanderPrompt(input, values, homeDir);
+        assert.equal(commanderPrompt.includes("### 桌面操作（Freefall MCP）"), enabled);
+        assert.ok(rolePrompt);
+        if (enabled && heading) assert.ok(rolePrompt.includes(`${heading}（Freefall MCP）`), roleId);
+        else assert.doesNotMatch(rolePrompt, /freefall/i);
+      }
+      assert.equal(values.enableFreefallMcp, hostValue);
+    }
+  }
+  assert.equal(handlePreviewCommanderPrompt({ enableFreefallMcp: true }, DEFAULT_TEAM_SETTINGS, homeDir).rolePrompt, null);
+  assert.throws(() => previewCommanderPromptRpc.input.parse({ enableFreefallMcp: "false" }));
+});
+
 test("the registered RPC returns a recorded snapshot without accessing settings, catalog, or the agent", async () => {
   const history = createRosterHistory();
   const completedAtMs = Date.parse(recordedAt);

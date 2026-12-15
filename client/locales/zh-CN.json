@@ -28,7 +28,9 @@
       "showComposerLabel": "输入框显示团队模式切换控件",
       "showComposerHint": "在新建工作区、草稿和会话输入框工具栏显示团队模式选择器。",
       "enforceDefaultsLabel": "创建角色子智能体时自动补齐默认参数",
-      "enforceDefaultsHint": "仅对显式携带 paseo-team-manager.role 元数据的会话创建生效，自动补齐未传的模型、模式、思考深度与特性选项。"
+      "enforceDefaultsHint": "仅对显式携带 paseo-team-manager.role 元数据的会话创建生效，自动补齐未传的模型、模式、思考深度与特性选项。",
+      "enableFreefallMcpLabel": "启用 Freefall MCP 桌面操作",
+      "enableFreefallMcpHint": "可选开关（默认关闭，仅在已安装 Freefall MCP 的宿主机启用）。开启后指挥会将桌面端到端验收优先派发给 QA，为 QA 注入屏幕观察、后台操作、输入点击与结果核验指南，并允许 Frontend/DevOps 只读观察界面状态。"
     },
     "excludedDirs": {
       "listLabel": "已排除目录",

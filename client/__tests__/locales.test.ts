@@ -123,4 +123,17 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.equal(en.has("memberModal.modelPickerBack"), false);
     assert.equal(zhCN.has("memberModal.modelPickerBack"), false);
   });
+
+  it("includes Freefall MCP toggle keys with non-empty translations in both locales", () => {
+    const freefallKeys = [
+      "settings.general.enableFreefallMcpLabel",
+      "settings.general.enableFreefallMcpHint",
+    ];
+    for (const key of freefallKeys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+  });
 });

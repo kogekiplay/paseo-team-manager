@@ -90,7 +90,7 @@
 
 ### 4.2 常驻角色（Core）
 
-v0.6.2 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
+v0.6.3 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -161,6 +161,7 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
+    - `enableFreefallMcp` 控制宿主机的 Freefall MCP 桌面操作指引，默认 `false`。旧 v8 设置缺少该字段时由 schema 补齐，无需迁移。`computeTeamSyncFingerprint` 忽略该字段，切换开关不会触发模型同步。
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
     - `defaultPresetId`: 当前默认团队模板 ID
     - `presets`: 团队模板数组，每个模板包含：
@@ -185,15 +186,19 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
     - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。工作区视图恰有一个活跃指挥时返回 `activeCommanderId` 和该会话的覆盖。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
-    - `previewCommanderPromptRpc`：实时预览当前配置会注入给指挥的完整系统指令，方便用户调试。
+    - `previewCommanderPromptRpc`（`team.preview_prompt`）同时预览指挥和指定角色的指令。请求的可选布尔字段 `enableFreefallMcp` 优先于宿主设置，显式 `false` 可预览关闭效果。省略时沿用宿主值。预览不写回设置。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
-- `shared/prompt-builder.ts`（v0.6.2）
+- `shared/prompt-builder.ts`（v0.6.3）
   - 3D 建模团队中，`lookdev` 与 `modeler` 的首选参数相同时，提示词用“主模型参数同modeler”引用首选，并单独列出 `lookdev` 的 Antigravity 候选。
   - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
   - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
+  - Freefall MCP 默认关闭，既有提示词逐字节不变。开启后，指挥在调度规则与补充指令之间收到桌面调度指引。为避免多个会话争抢屏幕焦点，指挥优先派发单个 QA 实例串行操作。子智能体在“执行与回报”之前按 `resolveFreefallRoleTier(roleId)` 分层注入，角色 ID 去除首尾空白并转小写后精确匹配。
+    - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。主责屏幕观察、后台任务、点击输入及结果验证。优先使用 `dry-run` 或 `background`，仅在应用显式授权时使用 `drive`。每次关键操作后重新观察或断言画面变化。
+    - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用 `freefall_observe` 和 `freefall_decide` 观察界面渲染或上线状态，交互流程交由指挥派发 QA。
+    - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
   - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型就绪、运维使用 Astra 的 `medium` 档位时，若 Astra 最高支持 `xhigh`，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,054 字符（3,672 字节，上限 2,100 字符）。若支持 `max`，顾问单列模型参数，提示词为 2,153 字符（3,759 字节，上限 2,160 字符）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,732 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
@@ -206,6 +211,7 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
   - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:
   - 跳过 `purpose === "history"` 与 `background === true`。
+  - 指挥和子智能体分支均将宿主的 `enableFreefallMcp` 传给提示词构建函数。宿主可直连 `freefall_*`，也可经 Magpie 的 `freefall__freefall_*` 或 `call_mcp_tool` 调用。插件不探测或注册 Freefall 服务。角色分工与串行执行由提示词约定，插件不授予桌面权限，也不对屏幕加锁。
   - 通过 `readLabelValue` 读取非空父 ID 标签来判断是否为子智能体。钩子与名册共用标签容错，宿主 API 的子智能体列表过滤仍使用原生父 ID 键。
     - **若是子智能体**：按角色标签、元数据、标题前缀的优先级追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。

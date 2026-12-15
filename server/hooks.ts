@@ -85,7 +85,10 @@ export function applyAgentOpenBefore(
     const labeledPreset = settings.presets.find((preset) => preset.id === labeledPresetId);
     const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? parentEffective?.presetId ?? effective.presetId);
     if (!match) return;
-    return { ...request, appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd })] };
+    return {
+      ...request,
+      appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, enableFreefallMcp: settings.enableFreefallMcp })],
+    };
   }
 
   if (!effective.enabled) return;
@@ -94,6 +97,7 @@ export function applyAgentOpenBefore(
     ...request,
     appendSystemPrompt: [...prompts, buildCommanderPrompt({
       preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
+      enableFreefallMcp: settings.enableFreefallMcp,
     })],
     tools: [...request.tools, ...("execute" in commanderTools ? [commanderTools] : commanderTools)],
   };

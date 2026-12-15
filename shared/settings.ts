@@ -101,6 +101,7 @@ export const teamSettingsSchema = z.object({
   autoApplyToNewTopLevelAgents: z.boolean().default(true),
   showComposerControl: z.boolean().default(true),
   enforceMemberDefaultsOnCreate: z.boolean().default(true),
+  enableFreefallMcp: z.boolean().default(false),
   excludedDirectories: z.array(z.string().trim().min(1)).default([]),
   defaultPresetId: z.string().trim().min(1).default("default-fullstack"),
   presets: z.array(TeamPresetSchema).min(1).default(createDefaultPresets),

@@ -28,7 +28,9 @@
       "showComposerLabel": "Show composer team selector",
       "showComposerHint": "Display a team mode selector in new workspace, draft, and agent composers.",
       "enforceDefaultsLabel": "Fill member defaults on creation",
-      "enforceDefaultsHint": "Applies only when creating sessions with explicit paseo-team-manager.role metadata, filling in omitted model, mode, thinking, and provider options."
+      "enforceDefaultsHint": "Applies only when creating sessions with explicit paseo-team-manager.role metadata, filling in omitted model, mode, thinking, and provider options.",
+      "enableFreefallMcpLabel": "Enable Freefall MCP computer use",
+      "enableFreefallMcpHint": "Optional host switch (off by default for hosts without Freefall MCP). When enabled, the commander routes GUI/desktop verification to QA, equips QA with screen observation, background tasks, pointer/click input, and verification guidance, and allows read-only screen observation for Frontend and DevOps."
     },
     "excludedDirs": {
       "listLabel": "Skipped directories",
