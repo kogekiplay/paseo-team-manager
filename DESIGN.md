@@ -90,7 +90,7 @@
 
 ### 4.2 常驻角色（Core）
 
-v0.8.0 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
+v0.8.1 的 `createDefaultPresets()` 依次返回全栈开发团队（`default-fullstack`）和 3D 建模团队（`default-3d-modeling`）。新设置的 `defaultPresetId` 仍为 `default-fullstack`。全栈团队有 7 个角色，其中 4 个常驻角色默认开启。
 
 | 角色 ID | 名称 | Provider / Model | Thinking | Mode | Features | 职责 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -117,7 +117,7 @@ v0.5.7 的后端、审查和验收角色继续默认使用 Codex 的 `gpt-6.3-as
 
 3 个按需角色默认关闭。预设用 `enabled` 区分常驻与按需角色，指挥按任务或用户要求调用按需角色。
 
-v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/1/3`。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。Astra 6.3 及更新版按各角色上限并行。Fable、低于 6.3 或版本不明的 Astra 继续受跨角色软限制，单指挥默认最多同时运行一个高成本实例。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
+v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advisor`、`devops`、`reviewer`、`qa`、`explorer` 顺序为 `2/2/2/1/2/3/3`。设置仍为 v9，保留 v6、v8、v9 已保存的 QA 上限。v5 隐式全栈预设迁移后各角色仍为 1。同模型并行使用同一首选模型，候选用于限流、不可用、深度推演或异构会诊。Astra 6.3 及更新版按各角色上限并行。Fable、低于 6.3 或版本不明的 Astra 继续受跨角色软限制，单指挥默认最多同时运行一个高成本实例。用户本轮明确点名时可以并行多个高成本实例，仍受各角色上限约束。
 
 ### 4.4 3D 建模团队（`default-3d-modeling`）
 
@@ -190,15 +190,15 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `previewCommanderPromptRpc`（`team.preview_prompt`）同时预览指挥和指定角色的指令。可选 `desktopQA` 是无默认值的局部补丁，按字段合并并重新校验超时。开关优先级依次为 `desktopQA.enabled`、旧请求字段 `enableFreefallMcp`、宿主值，显式 `false` 生效。预览不写回设置。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
-- `shared/prompt-builder.ts`（v0.8.0）
+- `shared/prompt-builder.ts`（v0.8.1）
   - 3D 建模团队中，`lookdev` 与 `modeler` 的首选参数相同时，提示词用“主模型参数同modeler”引用首选，并单独列出 `lookdev` 的 Antigravity 候选。
   - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
   - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
-  - Freefall MCP 默认关闭，既有提示词逐字节不变。开启后，指挥在调度规则与补充指令之间收到桌面调度指引。为避免多个会话争抢屏幕焦点，同一目标与授权范围的完整流程只派一个 QA 串行执行。子智能体在“执行与回报”之前按 `resolveFreefallRoleTier(roleId)` 分层注入，角色 ID 去除首尾空白并转小写后精确匹配。
-    - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。申请同机桌面锁，预检后一次规划完整场景，按策略走批次或一次自主提交。仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
-    - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用 `freefall_observe` 和 `freefall_decide` 只读观察已隔离的测试目标，遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
+  - Freefall MCP 默认关闭，提示词不含 Freefall 指令。新建全栈预设仅将指挥提示词中 QA 的并行数从 1 改为 3，长度不变。开启后，指挥在调度规则与补充指令之间收到按宿主机 OS 生成的多路 QA 调度指引。为避免多个会话争抢屏幕焦点，同一目标与授权范围的完整流程只派一个 QA 串行执行。子智能体在“执行与回报”之前按 `resolveFreefallRoleTier(roleId)` 分层注入，角色 ID 去除首尾空白并转小写后精确匹配。
+    - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
+    - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
   - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型就绪、运维使用 Astra 的 `medium` 档位时，若 Astra 最高支持 `xhigh`，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,054 字符（3,672 字节，上限 2,100 字符）。若支持 `max`，顾问单列模型参数，提示词为 2,153 字符（3,759 字节，上限 2,160 字符）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,732 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
 
@@ -212,7 +212,7 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
   - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:
   - 跳过 `purpose === "history"` 与 `background === true`。
-  - 指挥和子智能体分支均将宿主的 `desktopQA` 和兼容镜像传给提示词构建函数。开关开启时，仅给带可信角色标签或角色元数据的操作员子会话追加 `team_desktop_qa_lock`。标题回退只用于恢复提示词。插件沿用宿主的 Freefall 服务与权限。
+  - 指挥和子智能体分支均将宿主的 `hostPlatform`、`desktopQA` 和兼容镜像传给提示词构建函数。开关开启时，仅给带可信角色标签或角色元数据的操作员子会话追加 `team_desktop_qa_lock`。标题回退只用于恢复提示词。插件沿用宿主已有的桌面工具与权限。
   - 通过 `readLabelValue` 读取非空父 ID 标签来判断是否为子智能体。钩子与名册共用标签容错，宿主 API 的子智能体列表过滤仍使用原生父 ID 键。
     - **若是子智能体**：按角色标签、元数据、标题前缀的优先级追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
@@ -221,7 +221,25 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
-#### v0.8.0 桌面 QA 策略与执行
+#### v0.8.1 按宿主机平台分配 QA 通道
+
+`shared/freefall-qa.ts` 的 `detectHostPlatform()` 在运行时读取宿主机的 `process.platform`，由 `normalizeHostPlatform` 仅保留 `darwin`、`win32`、`linux`。其他值和缺少该属性的 Web、React Native 客户端均回退到 `other`。会话打开、名册和已连接的设置预览通过 `describeHostQaLanes(hostPlatform)` 获取同一套工具说明和计分通道。平台由宿主确定，预览请求不携带平台选项。
+
+`resolveQaExecutionLane(kind, hostPlatform)` 区分平台支持和桌面互斥。派发前先检查 `supported`，再核实工具与权限。平台不支持时返回 `runner: null` 和 `fallbackAdvice`，保留原通道的锁标志。指挥按 `team_get_roster` 的实时槽位并行安排任务，例如同时测 Web、直连模拟器和共享桌面。
+
+| 通道 | macOS | Windows | Linux | 同机桌面锁 |
+| --- | --- | --- | --- | --- |
+| `web-browser` | `bsk` 或 Playwright | 同左 | 同左 | 不占用 |
+| `desktop-gui` | Freefall MCP | UIA（WinAppDriver、FlaUI、pywinauto）或已安装的桌面 MCP | AT-SPI、X11、Wayland 或已安装的桌面 MCP | 共享桌面独占 |
+| `macos-desktop-freefall` | Freefall MCP | 不支持，改用 Windows 桌面工具 | 不支持，改用 Linux 桌面工具 | 独占 |
+| `ios-simulator-native` | `xcrun simctl` 配合 XCUITest、Maestro 或 Appium | 不支持 | 不支持 | 不占用 |
+| `ios-simulator-freefall` | Freefall MCP 视觉操作 | 不支持 | 不支持 | 桌面 QA 顺延切换目标或 FIFO 排队 |
+| `android-emulator-native` | `adb`、UI Automator、Maestro 或 Appium | 同左 | 同左 | 不占用 |
+| `unit-api` | 本地测试工具 | 同左 | 同左 | 不占用 |
+
+未知平台先确认宿主机可用的桌面工具。Windows、Linux 和未知平台均不得在本机调度 macOS 专属 Freefall 或 iOS 模拟器。需要 iOS 时可转到获授权的远程 Mac，测试范围允许时也可另测 Android。汇总时按平台分别列出桌面自动化、独立浏览器、实际模拟器和模拟测试的证据与得分。
+
+`desktopQA.maxDesktopConcurrency` 固定为 `1`。同一共享桌面的操作必须持锁串行，剩余角色槽位不能绕过互斥。Linux 的独立 Xvfb 会话仅在测试目标确实隔离时可并行，通用 `desktop-gui` 通道仍按共享桌面处理。Windows 和 Linux 用现有的本机工具执行，遵守申请、续约、接管冻结和释放协议。缺工具或权限就报告阻塞。以下 AX、Explore 与 Luna 步骤仅适用于 macOS Freefall。
 
 **配置及开销**。宿主默认关闭。每次 `contribute()` 最多创建一个协调器。只有设置缓存 `getStatus() === "ready"` 且团队及桌面开关同时生效，才惰性创建协调器、存储对象和工具。初始关闭时无桌面定时器、文件访问、名册增量或提示词变化。缓存进入 `invalid`、关闭或桌面配置变化时重置队列、撤销租约、取消在途批次。普通团队功能可继续使用最近的有效快照。
 
@@ -236,23 +254,23 @@ v0.5.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 | `maxStepRetries`、`batchVerification` | `1`（可为 0）和 `true`，Fast 始终要求 Luna 核验 |
 | `planner`、`decider`、`performanceReport` | 固定 `inherit`、`inherit`，默认开启分段指标 |
 
-**派发与互斥**。指挥调用 `team_get_roster` 获取 `desktopQaDispatch` 和 `desktopQa`。摘要包含 `state`、`queueLength`、`ownedByCurrentTeam`、`occupiedByOtherWorkspace`、`strategy`、`settleMs`、`reuseWorkflows`、`axAdapterAvailable`，不暴露其他团队身份、租约或路径。按实时 `availableSlots` 复用匹配的空闲 QA 或只新建一名，桌面忙时原 QA 排队。满槽或容量未知则等待。同一目标和授权的整条业务流不可按检查点拆分。
+**派发与互斥**。指挥调用 `team_get_roster` 获取 `desktopQaDispatch` 和 `desktopQa`。摘要包含 `hostPlatform`、`state`、`queueLength`、`ownedByCurrentTeam`、`occupiedByOtherWorkspace`、`strategy`、`settleMs`、`reuseWorkflows`、`axAdapterAvailable`，不暴露其他团队身份、租约或路径。实时回退快照缺少协调器，仅展示平台与策略，标注占用未知，不生成派发计划。时间线通过 `markdownText` 保留平台说明。按实时 `availableSlots` 复用匹配的空闲 QA 或只新建一名，桌面忙时原 QA 排队。满槽或容量未知则等待。同一目标和授权的整条业务流不可按检查点拆分。
 
 `team_desktop_qa_lock` 对外提供单个严格对象，内部按 11 个 action 判别并检查额外字段。每次调用重查缓存、宿主角色、父会话及团队使能。无效输入最多回显五个脱敏路径和简短错误。协调器只约束本插件实例内配合协议的会话。用户、其他进程与其他实例仍能影响桌面，持有租约也要独立确认空闲。
 
 1. **租约**。`acquire` 按跨工作区 FIFO 非阻塞申请。`status` 返回等待位置与 `retryAfterMs` 或持有者的随机令牌和递增代数。票据 10 分钟无活动失效，租约 120 秒，每 30 秒 `renew`。持有时每 15 秒检查活跃性，刷新上限 1 秒，异步完成后重新比较代数。空闲停止定时器。
-2. **发现与预检**。先查 `freefall_tasks` 排除活动任务与未知命令，再用 `freefall_observe` 核对 Private mode、后台模式、目标应用、页面、合成标记和权限。网页须使用独立浏览器且只打开一个已选中目标标签。空帧、整屏隐私、错误或无关目标、Freefall 未运行、用户接管均阻塞。`prepare_plan` 接收场景、预检、`discovery.routes[]` 和可选 `workflowTarget` 或 `semanticPlan`。直连、Magpie 及 `run_code` 的明确同名工具按 `routeId + sessionIdentity` 分组。旧的无会话列表按传输方式隔离。无法拼凑不同组的工具。
+2. **发现与预检**。先查 `freefall_tasks` 排除活动任务与未知命令，再用 `freefall_observe` 核对 Private mode、后台模式、目标应用、页面、合成标记和权限。通过 Freefall 观察网页时须使用独立浏览器且只打开一个已选中目标标签。空帧、整屏隐私、错误或无关目标、Freefall 未运行、用户接管均阻塞。`prepare_plan` 接收场景、预检、`discovery.routes[]` 和可选 `workflowTarget` 或 `semanticPlan`。直连、Magpie 及 `run_code` 的明确同名工具按 `routeId + sessionIdentity` 分组。旧的无会话列表按传输方式隔离。无法拼凑不同组的工具。
 3. **选择策略**。`shared/freefall-strategy.ts` 要求 Explore 具备 tasks、observe、run_task、task_status、decide、stop。Fast 需要 tasks、observe、act、decide、有效语义计划与可信 AX 证明。Hybrid 还需已验证的同范围流程命中。官方 Freefall v0.2.0 未提供可信同会话 AX 表，默认 `unavailableFreefallAxAdapter` 返回 `ax-table-unavailable`。无可靠表、禁用批量或流程失效时，安全可用则降级 Explore，否则阻塞。服务端扩展 `FreefallAxAdapter` 的 `probe`、`snapshot`、`resolve`、`executeBoundBatch`、`waitForState` 仅供可信实现注入，Agent 无法通过参数声明证明或注册新 MCP 工具。
 4. **Explore**。`prepare_submit` 同步消耗许可进入 `submit-unknown`。只用返回的后台模式和场景文本调用一次 `freefall_run_task`，省略 provider 和 decider，立即 `bind_task` 绑定数字 ID。未知响应禁重发。按 2、3、5、8、10 秒退避，此后每 10 秒查询 `freefall_task_status`，受总截止时间约束。阻塞后诊断并提交完整进度，只能在原授权内重试确认未执行且安全的步骤。
 5. **Fast**。`prepare_batch` 按当前应用、进程、窗口、会话、表 ID 和帧解析唯一且启用的语义控件。仅生成 type、press、focus，输入参数只在本批使用，直接输入可省略无副作用的同控件聚焦。按 `endsBatch` 切分，下一批重新解析表。先进入 `batch-reserved`、`batch-unknown`，再由适配器复核表和租约后执行。调用方只拿到批次 ID 与步骤 ID。`record_batch` 使用适配器实际返回的数组逐条标识已执行、未执行或未知，不能按长度推断。过期控件仅重定位未执行步骤，耗尽预算后仅允许剩余步骤降级，未知副作用直接阻塞。成功批次进入 `settling`，单调时钟检查预期语义变化和目标有效性，结构再次变化重置稳定窗口，心跳帧无法单独推进。稳定后进入 `next-batch`，超时保留进度并限制恢复。
-6. **核验**。结束后重新观察新帧，将计划返回的正向断言和 `unexpected_error` 一次提交 `freefall_decide`，将回答及前后帧与控件状态交给 `verify`。Luna 正向概率至少 0.9，负向至多 0.1。缺答、置信度不足、帧变化或画面与控件冲突均不能通过。中间检查点接受单独帧、任务记录或应用事件，终态仅接受最终新帧。禁止仅凭 done 或 ok 通过。Fast、预检阻塞和响应未知可带 `taskId: null`。报告按 passed、failed、blocked、unverified 分类，原生、独立浏览器和模拟通道分别计分。
+6. **核验**。结束后重新观察新帧，将计划返回的正向断言和 `unexpected_error` 一次提交 `freefall_decide`，将回答及前后帧与控件状态交给 `verify`。Luna 正向概率至少 0.9，负向至多 0.1。缺答、置信度不足、帧变化或画面与控件冲突均不能通过。中间检查点接受单独帧、任务记录或应用事件，终态仅接受最终新帧。禁止仅凭 done 或 ok 通过。Fast、预检阻塞和响应未知可带 `taskId: null`。报告按 passed、failed、blocked、unverified 分类，汇总时分别列出原生 Freefall、独立浏览器、iOS/Android 模拟器及模拟测试的得分与证据。执行通道与桌面计分键独立，`DesktopQaScenarioSchema` 和 `evaluateDesktopQaReport` 继续使用 `native-freefall`、`isolated-browser`、`simulated` 三个键。
 7. **取消与收尾**。`check_stop` 校验会话、轮次、令牌、场景和代数，任务列表须在绑定后取得且不超过 10 秒。仅唯一匹配的已绑定活动任务、无未知命令且未接管时允许 `freefall_stop`。接管立即冻结输入、重试、停止和抢焦点。所有退出路径均须 `release`，仅清理本次资源，安全时恢复模式与焦点。轮次结束、关闭、归档、过期及卸载回收租约和队列，在途批次撤销。本轮已发出的许可不能靠释放再申请重放。异常失联进入 recovering 或 waiting-external，下一位须预检。卸载执行 `dispose()` 并等待写队列排空。
 
 **语义流程**。`shared/freefall-workflow.ts` 对流程、步骤和定位器逐层白名单校验，只允许语义键、UI 标签、参数引用、预期状态和统计，排除原始任务字段、坐标、临时编号、截图和凭证。以工作区和授权域派生作用域摘要，再匹配通道、应用标识、版本、页面签名、流程 ID 和版本。页面局部变化使受影响步骤及后续步骤失效，应用版本变化需重新验证。Explore 必须有完整有序步骤证据并通过终态核验才可入库。`WorkflowStore` 使用服务端确定的 `<paseoHome>/plugin-data/paseo-team-manager/workflows.v1.json`，默认取 `PASEO_HOME` 或 `~/.paseo`。串行队列、同目录临时文件、0600 权限和原子重命名，最多 100 条。损坏时视为未命中。禁用桌面或复用时零流程文件读写。
 
 **性能指标**。每项记录值与来源 plugin、executor、freefall 或 unavailable。总耗时、排队、外层规划次数、Freefall 内部规划轮次、MCP 调用、批次数、首响应、首动作、Luna 决策、稳定等待、风险检查超时、降级和重试次数、请求与实际策略及降级原因独立记录。同批共享的 `latency_ms` 只计一次。无法观测时值为 null，不按题数、帧数或耗时推算内部规划轮次。
 
-**验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。12 项场景覆盖策略、两批执行、复用、重定位、稳定等待、假成功、Luna 冲突、互斥、接管、预检、工具缺失和迁移。测试注入可信适配器，真机验收另在隔离 FixtureApp 上执行。回滚前安全结束任务、确认空闲、停宿主并备份 v9 设置。按 README 示例在 v0.8.0 下对导出的 values 或信封运行 `downgradeTeamSettingsV9ToV8`，确认移除 `desktopQA`、镜像等于原开关、信封版本为 8，其余配置保留。离线恢复投影文件，重新安装 v0.7.0 并重启。保留 v9 备份以恢复高级策略参数。
+**验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。显式注入四种平台，覆盖七类通道、提示词、名册、预览、并行与锁冲突。原有 12 项场景覆盖策略、两批执行、复用、重定位、稳定等待、假成功、Luna 冲突、互斥、接管、预检、工具缺失和迁移。测试注入可信适配器，真机验收另在隔离 FixtureApp 上执行。回滚前安全结束任务、确认空闲、停宿主并备份 v9 设置。按 README 示例在 v0.8.1 下对导出的 values 或信封运行 `downgradeTeamSettingsV9ToV8`，确认移除 `desktopQA`、镜像等于原开关、信封版本为 8，其余配置保留。离线恢复投影文件，重新安装 v0.7.0 并重启。保留 v9 备份以恢复高级策略参数。
 
 #### v0.3.0 子智能体同步
 

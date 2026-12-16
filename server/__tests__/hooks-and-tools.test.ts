@@ -1,7 +1,7 @@
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
-import { requiredFreefallTools } from "../../shared/freefall-qa.ts";
+import { describeHostQaLanes, requiredFreefallTools } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginHookRequests } from "@getpaseo/plugin/server";
@@ -180,7 +180,7 @@ test("open skips history and background and adds the commander prompt and roster
 test("open applies the host Freefall setting to the Commander and only the designated children", () => {
   for (const enableFreefallMcp of [false, true]) {
     const values = applyDesktopQaPatch(settings, { enabled: enableFreefallMcp });
-    const commander = applyAgentOpenBefore(openRequest, values, tool, homeDir);
+    const commander = applyAgentOpenBefore(openRequest, values, tool, homeDir, [], [], null, undefined, "darwin");
     const prompt = commander?.appendSystemPrompt?.[0];
     assert.ok(prompt);
     assert.equal(prompt.includes("### 桌面操作（Freefall MCP）"), enableFreefallMcp);
@@ -190,12 +190,32 @@ test("open applies the host Freefall setting to the Commander and only the desig
     for (const preset of settings.presets) {
       for (const member of preset.members) {
         const labels = { ...parentLabel, [LABEL_KEYS.preset]: preset.id, [LABEL_KEYS.role]: member.roleId };
-        const child = applyAgentOpenBefore({ ...openRequest, labels }, values, tool, homeDir);
-        assert.deepEqual(child?.appendSystemPrompt, [buildSubagentRolePrompt({ preset, member, cwd, enableFreefallMcp })], member.roleId);
+        const child = applyAgentOpenBefore({ ...openRequest, labels }, values, tool, homeDir, [], [], null, undefined, "darwin");
+        assert.deepEqual(child?.appendSystemPrompt, [
+          buildSubagentRolePrompt({ preset, member, cwd, enableFreefallMcp, hostPlatform: "darwin" }),
+        ], member.roleId);
         assert.equal(child?.tools, openRequest.tools);
         assert.equal(child?.mcpServers, openRequest.mcpServers);
       }
     }
+  }
+});
+
+test("open injects the same host QA lanes for the commander and the authorized desktop operator", (t) => {
+  const values = applyDesktopQaPatch(settings, { enabled: true });
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  const desktop = createDesktopQaLockTool(() => values, homeDir, lock);
+  const labels = { ...parentLabel, [LABEL_KEYS.role]: "qa" };
+  for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
+    const { commanderLine, qaOperatorLead, scoringChannels } = describeHostQaLanes(hostPlatform);
+    const commander = applyAgentOpenBefore(openRequest, values, tool, homeDir, [], [], null, desktop, hostPlatform);
+    const qa = applyAgentOpenBefore({ ...openRequest, labels }, values, tool, homeDir, [], [], null, desktop, hostPlatform);
+    assert.ok(commander?.appendSystemPrompt?.[0].includes(commanderLine));
+    assert.ok(qa?.appendSystemPrompt?.[0].includes(qaOperatorLead));
+    assert.ok(qa?.appendSystemPrompt?.[0].includes(scoringChannels));
+    assert.deepEqual(commander?.tools, [tool]);
+    assert.deepEqual(qa?.tools, [...openRequest.tools, desktop]);
   }
 });
 
@@ -837,7 +857,7 @@ test("the desktop tool is appended only for trusted operators, independent from 
   const desktop = createDesktopQaLockTool(() => values, homeDir, new DesktopQaCoordinator());
   const open = (patch: Partial<typeof openRequest>, current = values) => applyAgentOpenBefore({
     ...openRequest, labels: parentLabel, title: "[qa] screen", tools: [tool], ...patch,
-  }, current, tool, homeDir, [], [], null, desktop);
+  }, current, tool, homeDir, [], [], null, desktop, "darwin");
   const labels = { ...parentLabel, [LABEL_KEYS.role]: "QA" };
   assert.deepEqual(open({ labels })?.tools, [tool, desktop]);
   assert.deepEqual(open({ metadata: { [METADATA_KEYS.roleId]: "qa" } })?.tools, [tool, desktop]);
@@ -942,7 +962,7 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   t.after(() => lock.dispose());
   let values = { ...settings };
   const cache = { ensureFresh: async () => codexCatalog };
-  const roster = createRosterTool(() => values, homeDir, cache, undefined, lock);
+  const roster = createRosterTool(() => values, homeDir, cache, undefined, lock, "darwin");
   const legacy = createRosterTool(() => values, homeDir, cache);
   const agent = {
     id: "commander", parentAgentId: null, provider: "codex", title: null, cwd, workspaceId, background: false, metadata: {},
@@ -962,17 +982,19 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   const call = async () => {
     const result = await roster.execute({}, context);
     assert.match(result.text!, /同机桌面验收[\s\S]*完整场景只派发一个 QA/);
+    assert.ok(result.text!.includes(describeHostQaLanes("darwin").rosterNote));
     return result.structuredContent as {
-      desktopQa: { occupiedByOtherWorkspace: boolean }; desktopQaDispatch: { count: number; action: string; agentId: string };
+      desktopQa: { hostPlatform: string; occupiedByOtherWorkspace: boolean }; desktopQaDispatch: { count: number; action: string; agentId: string };
       members: { roleId: string; availableSlots: number }[];
     };
   };
   const original = await legacy.execute({}, context);
+  assert.doesNotMatch(original.text!, /同机桌面验收|bsk|xcrun simctl|Freefall/);
   assert.deepEqual(await roster.execute({}, context), original);
   values = applyDesktopQaPatch(values, { enabled: true });
   const plan = await call();
   assert.partialDeepStrictEqual(plan.desktopQa, {
-    strategy: "hybrid", settleMs: 350, reuseWorkflows: true, axAdapterAvailable: false,
+    hostPlatform: "darwin", strategy: "hybrid", settleMs: 350, reuseWorkflows: true, axAdapterAvailable: false,
   });
   assert.deepEqual(plan.desktopQaDispatch, { action: "reuse", roleId: "qa", agentId: "selected", count: 1 });
   assert.deepEqual(plan.members, (original.structuredContent as typeof plan).members);
@@ -990,7 +1012,12 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   children.pop();
   assert.equal((await call()).desktopQaDispatch.action, "create");
   const slots = plan.members.find(({ roleId }) => roleId === "qa")!.availableSlots;
-  for (let index = 0; index < slots; index++) children.push({ ...child, id: String(index), status: "running" });
+  assert.equal(slots, 3);
+  for (const id of ["web", "ios"]) children.push({ ...child, id, status: "running" });
+  const remaining = await call();
+  assert.equal(remaining.members.find(({ roleId }) => roleId === "qa")!.availableSlots, 1);
+  assert.partialDeepStrictEqual(remaining.desktopQaDispatch, { action: "create", count: 1 });
+  children.push({ ...child, id: "desktop", status: "running" });
   assert.equal((await call()).desktopQaDispatch.action, "wait");
   values = applyDesktopQaPatch(values, { enabled: false });
   assert.deepEqual(await roster.execute({}, context), await legacy.execute({}, context));

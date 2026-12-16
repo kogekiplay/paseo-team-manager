@@ -1,4 +1,5 @@
 import { applyDesktopQaPatch } from "../shared/desktop-qa-settings.ts";
+import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
@@ -173,6 +174,7 @@ export function handlePreviewCommanderPrompt(
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
+  hostPlatform: HostPlatform = detectHostPlatform(),
 ): PreviewCommanderPromptOutput {
   const preset = draft ?? resolveEffectiveTeamConfig({
     settings, cwd, workspaceId, homeDir, metadata: { [METADATA_KEYS.presetId]: presetId },
@@ -188,8 +190,8 @@ export function handlePreviewCommanderPrompt(
   );
   return {
     presetId: preset.id,
-    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp }),
-    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp }) : null,
+    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform }),
+    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp, hostPlatform }) : null,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item)),
   };
 }

@@ -81,8 +81,21 @@ test("v6 settings using implicit presets keep the current default capacities", (
   assert.strictEqual(migrated, original);
   assert.deepEqual(parseTeamSettings(migrated).presets[0].members, preset.members);
   assert.deepEqual(parseTeamSettings({}).presets[0].members.map(({ roleId, maxConcurrency }) => [roleId, maxConcurrency]), [
-    ["backend", 2], ["frontend", 2], ["advisor", 2], ["devops", 1], ["reviewer", 2], ["qa", 1], ["explorer", 3],
+    ["backend", 2], ["frontend", 2], ["advisor", 2], ["devops", 1], ["reviewer", 2], ["qa", 3], ["explorer", 3],
   ]);
+});
+
+test("the three-slot QA default preserves saved v6, v8 and v9 limits and a single desktop lease", () => {
+  assert.equal(parseTeamSettings({}).desktopQA.maxDesktopConcurrency, 1);
+  for (const version of [6, 8, 9]) {
+    for (let maxConcurrency = 1; maxConcurrency <= MAX_MEMBER_CONCURRENCY; maxConcurrency++) {
+      const members = preset.members.map((member) => member.roleId === "qa" ? { ...member, maxConcurrency } : member);
+      const saved = { presets: [{ ...preset, members }] };
+      const settings = parseTeamSettings(migrateTeamSettings(saved, version));
+      assert.equal(settings.presets[0].members.find(({ roleId }) => roleId === "qa")!.maxConcurrency, maxConcurrency);
+      assert.equal(settings.desktopQA.maxDesktopConcurrency, 1);
+    }
+  }
 });
 
 test("v6 migration inserts DevOps after Advisor, then falls back to Frontend or the end", () => {

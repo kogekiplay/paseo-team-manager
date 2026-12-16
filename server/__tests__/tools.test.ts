@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry, WorkspaceTeamAgent } from "../../shared/contracts.ts";
+import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
+import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import type { RosterHistory } from "../roster-history.ts";
 import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot } from "../tools.ts";
 
@@ -78,6 +81,39 @@ test("the compact roster produces the same seven-member snapshot from tool and M
   assert.equal(snapshot.enabled, true);
   assert.equal(snapshot.agents[0].roleId, "backend");
   assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, DEFAULT_TEAM_SETTINGS, homeDir, []), snapshot);
+});
+
+test("the roster tool and live fallback expose host lanes only when enabled, without guessing lock state", async (t) => {
+  const paseo = createHost();
+  const context = { agent: commander, paseo, signal: new AbortController().signal };
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  let settings = DEFAULT_TEAM_SETTINGS;
+  const baseline = await createRosterTool(() => settings, homeDir, catalogCache).execute({}, context);
+  for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
+    const { rosterNote } = describeHostQaLanes(hostPlatform);
+    const roster = createRosterTool(() => settings, homeDir, catalogCache, undefined, () => lock, hostPlatform);
+    const live = () => resolveAgentLiveRosterSnapshot(paseo, commander.id, settings, homeDir, catalog, hostPlatform);
+    settings = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: false });
+    assert.deepEqual(await roster.execute({}, context), baseline);
+    const off = await live();
+    assert.ok(off && !Object.hasOwn(off, "desktopQa"));
+    assert.doesNotMatch(off.markdownText!, /hostPlatform|desktopQa|bsk\/Playwright/);
+
+    settings = applyDesktopQaPatch(settings, { enabled: true });
+    const result = await roster.execute({}, context);
+    assert.ok(result.text?.includes(rosterNote));
+    assert.partialDeepStrictEqual(result.structuredContent, {
+      desktopQa: { hostPlatform, state: "idle", queueLength: 0 }, desktopQaDispatch: { count: 1 },
+    });
+    const snapshot = await live();
+    assert.equal(snapshot?.desktopQa?.hostPlatform, hostPlatform);
+    assert.ok(snapshot?.markdownText);
+    assert.ok(snapshot.markdownText.includes(rosterNote));
+    assert.match(snapshot.markdownText, /桌面占用未知/);
+    assert.doesNotMatch(snapshot.markdownText, /派发计划|"state":"idle"/);
+    assert.ok(!Object.hasOwn(snapshot.desktopQa!, "state"));
+  }
 });
 
 test("the default empty-catalog roster stays below 5,900 structured characters without live children", async () => {
@@ -168,7 +204,7 @@ test("the roster counts busy children by canonical role across worktrees and exc
   assert.ok(full.text?.includes(`worktree \`${external.cwd}\``));
 });
 
-test("the roster shows single-slot capacity for core and on-demand roles and omits the retention reminder without idle children", async () => {
+test("the roster shows one DevOps slot and three QA slots and omits the retention reminder without idle children", async () => {
   const paseo = createHost({ children: [{
     ...child,
     id: "devops-running",
@@ -178,7 +214,7 @@ test("the roster shows single-slot capacity for core and on-demand roles and omi
   const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
   const { text = "" } = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
   assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 空闲 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
-  assert.match(text, /^- .*`qa`，按需.*\n  并行上限 1 · 运行中 0\/1 · 空闲 0 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
+  assert.match(text, /^- .*`qa`，按需.*\n  并行上限 3 · 运行中 0\/3 · 空闲 0 · 剩余槽位 3（本轮复用\+新建合计不超过 3）$/m);
   assert.doesNotMatch(text, /空闲（idle）可复用子智能体/);
 });
 

@@ -8,6 +8,107 @@ import { z } from "zod";
 
 export type FreefallRoleTier = "operator" | "observer";
 
+export type HostPlatform = "darwin" | "win32" | "linux" | "other";
+
+export function normalizeHostPlatform(platform?: string | null): HostPlatform {
+  return platform === "darwin" || platform === "win32" || platform === "linux" ? platform : "other";
+}
+
+export function detectHostPlatform(): HostPlatform {
+  return normalizeHostPlatform(globalThis.process?.platform);
+}
+
+// Execution lanes describe scheduling independently of the desktop report's scoring channel.
+export type QaLaneKind = "web-browser" | "desktop-gui" | "macos-desktop-freefall" | "ios-simulator-native"
+  | "ios-simulator-freefall" | "android-emulator-native" | "unit-api";
+
+const desktopRunners = {
+  darwin: "freefall-mcp", win32: "windows-uia-or-desktop-mcp",
+  linux: "linux-atspi-xvfb-or-desktop-mcp", other: "host-desktop-automation",
+} as const;
+
+const directRunners = {
+  "web-browser": "bsk-or-playwright", "unit-api": "local-test-runner",
+  "android-emulator-native": "adb-uiautomator-maestro-appium", "ios-simulator-native": "xcrun-simctl-xcuitest-maestro-appium",
+} as const;
+
+type QaRunner = (typeof desktopRunners)[HostPlatform] | (typeof directRunners)[keyof typeof directRunners];
+type QaExecutionLane = {
+  hostPlatform: HostPlatform;
+  requiresDesktopLock: boolean;
+  canRunInParallelWithDesktop: boolean;
+  queueOnDesktopLock: boolean;
+} & (
+  | { supported: true; runner: QaRunner; fallbackAdvice?: string }
+  | { supported: false; runner: null; fallbackAdvice: string }
+);
+
+export function resolveQaExecutionLane(kind: QaLaneKind, hostPlatform: HostPlatform = detectHostPlatform()): QaExecutionLane {
+  const parallel = { hostPlatform, requiresDesktopLock: false, canRunInParallelWithDesktop: true, queueOnDesktopLock: false } as const;
+  const desktop = { hostPlatform, requiresDesktopLock: true, canRunInParallelWithDesktop: false, queueOnDesktopLock: true } as const;
+  const mac = hostPlatform === "darwin";
+  switch (kind) {
+    case "web-browser":
+    case "unit-api":
+    case "android-emulator-native":
+    case "ios-simulator-native":
+      if (kind === "ios-simulator-native" && !mac) return {
+        ...parallel, supported: false, runner: null, fallbackAdvice: "requires-macos-host-use-android-emulator-or-remote-mac",
+      };
+      return { ...parallel, supported: true, runner: directRunners[kind] };
+    case "desktop-gui":
+    case "macos-desktop-freefall":
+      if (kind === "macos-desktop-freefall" && !mac) return {
+        ...desktop, supported: false, runner: null, fallbackAdvice: `use-${desktopRunners[hostPlatform]}`,
+      };
+      return { ...desktop, supported: true, runner: desktopRunners[hostPlatform] };
+    case "ios-simulator-freefall":
+      return mac
+        ? { ...desktop, supported: true, runner: desktopRunners.darwin, fallbackAdvice: "sequence-after-desktop-or-queue" }
+        : { ...desktop, supported: false, runner: null, fallbackAdvice: "requires-macos-host" };
+  }
+}
+
+export function describeHostQaLanes(hostPlatform: HostPlatform = detectHostPlatform()) {
+  const web = "Web 用 bsk/Playwright";
+  const lock = "独占同机锁（maxDesktopConcurrency=1）";
+  if (hostPlatform === "darwin") {
+    const direct = `${web}，iOS 模拟器直连用 xcrun simctl + XCUITest/Maestro/Appium，Android 模拟器用 adb/Maestro/Appium`;
+    const desktop = `macOS 桌面用 Freefall MCP ${lock}。确需 Freefall 看 iOS 模拟器时，由桌面 QA 顺延切换目标或 FIFO 排队。`;
+    return {
+      hostPlatform, platformLabel: "macOS",
+      commanderLine: `按槽位派多名 QA 三路并行。${direct}，均不占 Freefall 与桌面锁。${desktop}`,
+      qaOperatorLead: `${direct}。这些直连任务及单测/API 不占 Freefall 与桌面锁，可与其他 QA 三路并行，跳过第 2–7 条。${desktop}`,
+      rosterNote: `${direct}，不占 Freefall 与桌面锁，可按 QA 槽位并行。${desktop}`,
+      scoringChannels: "原生 Freefall / 独立浏览器 / iOS/Android 模拟器 / 模拟测试",
+    };
+  }
+  if (hostPlatform === "other") {
+    const routes = `按宿主机 OS 动态适配。${web}，移动模拟器直连用 macOS 的 xcrun simctl 或跨平台 Android 的 adb，均不占桌面锁。` +
+      `宿主机桌面 GUI（macOS Freefall / Windows UIA / Linux AT-SPI）${lock}。先确认平台与可用工具，禁止虚构工具。`;
+    return {
+      hostPlatform, platformLabel: "通用",
+      commanderLine: `按 QA 槽位并行，${routes}`,
+      qaOperatorLead: `${routes}单测/API 也不占桌面锁。以上免锁任务跳过第 2–7 条。`,
+      rosterNote: routes,
+      scoringChannels: "宿主机桌面自动化 / 独立浏览器 / 移动模拟器 / 模拟测试",
+    };
+  }
+  const platformLabel = hostPlatform === "win32" ? "Windows" : "Linux";
+  const desktop = hostPlatform === "win32"
+    ? `Windows 桌面 GUI（WinAppDriver/FlaUI/pywinauto 或宿主已安装的桌面 MCP）${lock}。`
+    : `Linux 共享桌面 GUI（AT-SPI/X11/Wayland 或宿主已安装的桌面 MCP）${lock}。独立 Xvfb 会话可按隔离目标并行。`;
+  const routes = `${web}，Android 模拟器/设备用 adb + uiautomator/Maestro/Appium，两者不占桌面锁。${desktop}` +
+    "本机不支持 iOS 模拟器（xcrun simctl）与 macOS 专属 Freefall，严禁虚构工具。";
+  return {
+    hostPlatform, platformLabel,
+    commanderLine: `按 QA 槽位并行。${routes}`,
+    qaOperatorLead: `${routes}单测/API 也不占桌面锁。Web、Android 直连及单测/API 跳过第 2–7 条。`,
+    rosterNote: routes,
+    scoringChannels: `${platformLabel} 桌面自动化 / 独立浏览器 / Android 模拟器 / 模拟测试`,
+  };
+}
+
 const freefallOperators = new Set([
   "qa", "test", "tester", "e2e", "verify", "verification", "gui", "desktop", "computer-use", "automation",
 ]);

@@ -193,11 +193,26 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
     const enNotice = en.get("settings.desktopQA.readonlyNotice") ?? "";
     const zhNotice = zhCN.get("settings.desktopQA.readonlyNotice") ?? "";
-    assert.ok(enNotice.includes("Background"));
-    assert.ok(enNotice.includes("inherit"));
-    assert.ok(enNotice.includes("explore"));
-    assert.ok(zhNotice.includes("Background"));
-    assert.ok(zhNotice.includes("inherit"));
-    assert.ok(zhNotice.includes("explore"));
+    for (const token of [
+      "Background",
+      "inherit",
+      "explore",
+      "xcrun simctl",
+      "iOS",
+      "bsk",
+      "Playwright",
+      "Windows",
+      "Linux",
+      "adb",
+    ]) {
+      assert.ok(
+        enNotice.includes(token),
+        `en.json readonlyNotice missing token: ${token}`,
+      );
+      assert.ok(
+        zhNotice.includes(token),
+        `zh-CN.json readonlyNotice missing token: ${token}`,
+      );
+    }
   });
 });

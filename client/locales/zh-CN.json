@@ -30,11 +30,11 @@
       "enforceDefaultsLabel": "创建角色子智能体时自动补齐默认参数",
       "enforceDefaultsHint": "仅对显式携带 paseo-team-manager.role 元数据的会话创建生效，自动补齐未传的模型、模式、思考深度与特性选项。",
       "enableFreefallMcpLabel": "启用 Freefall MCP 桌面操作",
-      "enableFreefallMcpHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区互斥锁工具 team_desktop_qa_lock 并在名册暴露占用状态；指挥将完整验收流程单次派发给 1 个 QA（一次提交 background 任务、结束后重取新帧防假成功、支持安全取消与不重复副作用的剩余步骤重试），Frontend/DevOps 仅按需只读观察隔离目标并在忙时避让。"
+      "enableFreefallMcpHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区互斥锁工具 team_desktop_qa_lock 并在名册暴露占用状态，按宿主机 OS 动态适配多路并行 QA：Web（bsk/Playwright）与直连移动模拟器（macOS 支持 iOS xcrun simctl + Android adb，Windows/Linux 支持 Android adb）不占桌面锁可并行，宿主机共享桌面 GUI（macOS Freefall MCP background 任务、Windows UIA、Linux AT-SPI/X11/Wayland）独占单槽锁（maxDesktopConcurrency = 1），Frontend/DevOps 仅按需只读观察隔离目标并在忙时避让。"
     },
     "desktopQA": {
       "enabledLabel": "桌面 QA 自动化（Freefall MCP）",
-      "enabledHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区互斥锁工具 team_desktop_qa_lock 与策略参数；可信 AX 扩展不可用时自动降级为 explore（background）模式。",
+      "enabledHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区单槽互斥锁 team_desktop_qa_lock（maxDesktopConcurrency = 1）与策略参数，并按宿主机 OS（macOS / Windows / Linux）动态适配多路并行通道：Web 与直连移动模拟器不占桌面锁，共享桌面 GUI 独占单槽锁；macOS 上可信 AX 扩展不可用时自动降级为 explore（background）模式。",
       "strategyLabel": "执行策略",
       "strategyOptions": {
         "hybrid": "混合 · 推荐（hybrid）",
@@ -75,7 +75,7 @@
       "validationRange": "请输入 {{min}} 到 {{max}} 之间的整数。",
       "validationTimeoutExceedsSettle": "帧超时必须大于稳定等待（当前 {{settleMs}} ms）。",
       "validationSettleBelowTimeout": "稳定等待必须小于帧超时（当前 {{frameTimeoutMs}} ms）。",
-      "readonlyNotice": "固定 Background 模式 · 同机最多 1 个任务 · planner/decider 沿用本机 Freefall 配置（inherit）· 官方 Freefall v0.2.0 MCP 尚未暴露同会话 AX 控件表，可信 AX 扩展不可用时 fast/hybrid 会自动降级为 explore（freefall_run_task(mode=\"background\")），不会虚构不存在的 MCP 工具。"
+      "readonlyNotice": "固定 Background 模式 · 同机共享桌面最多 1 个任务（maxDesktopConcurrency = 1）· planner/decider 沿用本机 Freefall 配置（inherit）· 多路并行 QA 按宿主机 OS 动态适配：Web（bsk/Playwright）与直连移动模拟器（macOS 支持 iOS xcrun simctl + Android adb，Windows / Linux 支持 Android adb）不占桌面锁可按 QA 槽位并行，共享桌面 GUI（macOS Freefall MCP、Windows UIA、Linux AT-SPI/X11/Wayland）独占单槽锁 · 官方 Freefall v0.2.0 MCP 尚未暴露同会话 AX 控件表，可信 AX 扩展不可用时 fast/hybrid 会自动降级为 explore（freefall_run_task(mode=\"background\")），绝不虚构跨平台或不存在的 MCP 工具。"
     },
     "excludedDirs": {
       "listLabel": "已排除目录",

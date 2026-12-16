@@ -20,7 +20,10 @@ const singleStep = z.strictObject({
 
 const parameters = z.array(z.strictObject({ ref: id, value: z.string().max(4096) })).max(128).optional();
 const planFields = {
-  workflowTarget: WorkflowTargetSchema.optional(), semanticPlan: SemanticPlanSchema.optional(),
+  workflowTarget: WorkflowTargetSchema.optional().describe(
+    "Optional structured workflow target object { workflowId, workflowVersion, channel, bundleId, appVersion, pageSignature } (not a plain string); omit when not looking up a reusable workflow.",
+  ),
+  semanticPlan: SemanticPlanSchema.optional(),
 };
 const stepEvidence = WorkflowEvidenceSchema.optional();
 

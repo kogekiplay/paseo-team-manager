@@ -4,8 +4,8 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
-- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.8.0, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
-- **Optional desktop control** — Hosts with Freefall MCP can [delegate desktop tasks to QA](#optional-desktop-control-with-freefall-mcp). This feature is off by default.
+- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
+- **Optional desktop control** — [Delegate desktop tasks to QA](#optional-desktop-control) using tools available on the Paseo host. This feature is off by default.
 - **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
@@ -35,7 +35,7 @@ The built-in `default-fullstack` preset has seven roles. Backend (`backend`), Fr
 | Advisor | Latest Codex Astra (such as `codex/gpt-6.3-astra`), then `antigravity/gemini-4-carbon` | Astra prefers `max`, then `xhigh`, then `high`. Carbon prefers `high`, then `medium`. | Inherited | 2 |
 | DevOps and Deployment | Latest Codex Astra 6.3+, then latest Sol | `medium`, then `high`, then `xhigh` | Inherited | 1 |
 | Reviewer | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
-| QA | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 1 |
+| QA | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 3 |
 | Explorer | `auto` host-adaptive | host-adaptive | Inherited | 3 |
 
 Team Manager v0.5.8 keeps `gpt-6.3-astra` as the default Codex model for Backend, Reviewer, and QA. On the same Plus or Pro plan or an eligible Business seat, the included usage available at Standard speed is about 3× as much with GPT-6.3 Astra as with GPT-6.2 Astra. [OpenAI Work and Codex usage guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
@@ -68,11 +68,26 @@ Choose **3D 建模团队** (`default-3d-modeling`) in the Composer or run `/team
 
 After each key modeling, material or lighting change, render multiple angles or capture viewport screenshots for `art-director` to review. Its pool follows the Advisor's legacy Astra exception and the same high-cost limit. Once acceptance and the delivery target are clear, `exporter` applies transforms, checks normals and face counts, packs textures and tests the requested GLB, FBX, OBJ or STL export.
 
-## Optional desktop control with Freefall MCP
+## Optional desktop control
 
-**v0.8.0 delegates one complete acceptance flow to one QA session.** The host setting `desktopQA.enabled` defaults to `false`. With it off, prompts retain their original bytes, the roster keeps its original shape, and the plugin creates no coordinator, desktop tool, timer or workflow store. A loading or invalid settings snapshot also freezes desktop work. Reopen sessions after enabling the feature to attach the instructions and tool.
+**v0.8.1 gives new full-stack teams three QA slots.** Check `team_get_roster` for available slots and `desktopQa.hostPlatform`. A typical team can run a browser test, a direct emulator test and a desktop flow together. Keep each complete flow for one target and authorization scope with a single QA session.
 
-### Choosing a strategy
+The connected Paseo host supplies its OS at runtime for session prompts, the roster and settings previews. A browser or React Native client without a host platform uses the generic guidance. Verify tool availability and permissions before dispatch. If no suitable runner is installed, report the task as blocked.
+
+| Host | Shared desktop GUI, exclusive lock | Direct mobile testing, no desktop lock |
+| --- | --- | --- |
+| macOS (`darwin`) | Freefall MCP | iOS Simulator via `xcrun simctl` with XCUITest, Maestro or Appium. Android via `adb`, Maestro or Appium |
+| Windows (`win32`) | Windows UI Automation with WinAppDriver, FlaUI or pywinauto, or an installed desktop MCP | Android emulator or device via `adb` with UI Automator, Maestro or Appium |
+| Linux (`linux`) | AT-SPI, X11, Wayland or an installed desktop MCP | Android emulator or device via `adb` with UI Automator, Maestro or Appium |
+| Unknown or offline (`other`) | Confirm the host and its installed desktop automation first | Android via `adb`. Confirm a Mac host before scheduling iOS |
+
+On every host, isolated web tests with `bsk` or Playwright and local unit or API tests can run alongside the desktop. Windows and Linux cannot run the iOS Simulator or macOS Freefall locally. For iOS, use a remote Mac. Use Android only if the test scope allows it. On a Mac, Freefall visual control of the simulator shares the desktop lock. Finish the desktop flow before switching targets or queue in FIFO order. On Linux, independent Xvfb sessions can run in parallel when their targets are isolated.
+
+`desktopQA.maxDesktopConcurrency` stays fixed at `1`. For shared desktop work, acquire `team_desktop_qa_lock`, wait for the lease, renew it at `renewAfterMs` and release it on every exit. Windows and Linux QA use available local tools under this lease. Keep evidence and scores separate for the host desktop, isolated browser, mobile simulator or emulator, and simulated tests. The macOS Freefall workflow below has its own verification protocol.
+
+The host setting `desktopQA.enabled` defaults to `false`. With it off, prompts contain no Freefall instructions, the roster keeps its original shape, and the plugin creates no coordinator, desktop tool, timer or workflow store. A loading or invalid settings snapshot also freezes desktop work. Reopen sessions after enabling the feature to attach the instructions and tool.
+
+### Choosing a Freefall strategy on macOS
 
 | Requested strategy | Execution |
 | --- | --- |
@@ -83,8 +98,8 @@ After each key modeling, material or lighting change, render multiple angles or 
 **Official Freefall v0.2.0 lacks a trusted, same-session AX table.** Its `freefall_act` tool alone cannot prove what a numbered control represents. The plugin ships with an unavailable adapter. Both Fast and Hybrid normally select Explore with `ax-table-unavailable` on that release. The adapter interface is internal. No extra MCP tool, Freefall modification or runtime package is required.
 
 1. The Commander checks `team_get_roster` for live slots, the anonymous `desktopQa` occupancy and policy summary, and `desktopQaDispatch`. Give a single QA the app and page, authorization, synthetic data, prerequisites, ordered actions, side effects, checkpoints, final assertions, prohibitions, recovery and cleanup. Frontend and DevOps only observe isolated targets and yield when busy.
-2. A trusted QA child uses `team_desktop_qa_lock`. Call `acquire`, wait via `status` at `retryAfterMs` if queued, and `renew` every 30 seconds. The 120-second lease and FIFO queue span workspaces within one host plugin instance. Other processes and the user can still control the desktop.
-3. Discover real tools under the same route and session. Check `freefall_tasks` for idle state, then `freefall_observe` for a private background app, page and synthetic marker. Web tests need a dedicated browser with just the selected test tab. Stop on missing permissions, unrelated content or user takeover. Call `prepare_plan` with the scenario, discovery, preflight and optional semantic plan or workflow target. The result includes the effective strategy, fallback reason and verification questions. A missing safe route blocks execution.
+2. Call `acquire`, wait via `status` at `retryAfterMs` if queued, and `renew` every 30 seconds. The 120-second lease and FIFO queue span workspaces within one host plugin instance. Other processes and the user can still control the desktop.
+3. Discover real tools under the same route and session. Check `freefall_tasks` for idle state, then `freefall_observe` for a private background app, page and synthetic marker. For Freefall observation of a web page, use a dedicated browser with just the selected test tab. Stop on missing permissions, unrelated content or user takeover. Call `prepare_plan` with the scenario, discovery, preflight and optional semantic plan or workflow target. The result includes the effective strategy, fallback reason and verification questions. A missing safe route blocks execution.
 4. In Explore, `prepare_submit` consumes the permit before returning `freefallRunTaskParams`. Use those parameters once, `bind_task` to the numeric task ID and poll `freefall_task_status` at 2, 3, 5, 8 and then 10 seconds until the deadline. Never resubmit an unknown response. Before cancellation, refresh tasks and use `check_stop`. Only stop the sole freshly matched task when authorized. User takeover freezes all input and cancellation.
 5. In Fast, `prepare_batch` resolves the current table and the trusted adapter executes the bound lines once. Call `record_batch` with its batch ID, wait for semantic change and stability, then resolve the next table anew. A stale target allows bounded relocation. Fallback includes only remaining safe steps. Never replay executed steps or uncertain side effects.
 6. Observe a fresh final frame and submit the returned predicates together to `freefall_decide`. Use `verify` with consistent frame and control observations, individual checkpoint evidence and the Luna answers. If Explore discovered a new flow, include its `semanticPlan` and complete `stepEvidence` matching the original `workflowTarget`. Completion alone cannot pass. Report actual strategy, measured timings and separate native, isolated-browser and simulated scores. Always `release`, including on failure or cancellation. Clean up only this run’s resources and restore focus when safe.
@@ -114,7 +129,7 @@ Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 →
 ### Offline rollback to v0.7.0
 
 1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
-2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.8.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
+2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.8.1** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
@@ -140,7 +155,7 @@ An unavailable versioned manual slot can use the highest selectable model in the
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 
-Each role supports a `maxConcurrency` limit from 1 to 6. The earlier v5 → v6 migration fills missing limits with `1` and preserves explicit values. Role IDs must be unique within a preset, ignoring case. For legacy duplicates, migration keeps the first occurrence and gives the others stable, unused suffixes. Changing capacity updates the team sync fingerprint and preserves session model overrides.
+Each role supports a `maxConcurrency` limit from 1 to 6. The new QA default of `3` keeps settings at v9 and preserves saved QA limits. The earlier v5 → v6 migration fills missing limits with `1` and preserves explicit values. Role IDs must be unique within a preset, ignoring case. For legacy duplicates, migration keeps the first occurrence and gives the others stable, unused suffixes. Changing capacity updates the team sync fingerprint and preserves session model overrides.
 
 Auto-match and fallback inherit Paseo's session permission defaults. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it.
 

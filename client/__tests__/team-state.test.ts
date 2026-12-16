@@ -2676,20 +2676,27 @@ describe("model picker helpers and multi-model pool selection", () => {
 });
 
 describe("Freefall MCP toggle defaults and commander prompt preview", () => {
-  it("defaults enableFreefallMcp to false in DEFAULT_TEAM_SETTINGS", () => {
+  it("defaults enableFreefallMcp to false and sets built-in qa maxConcurrency to 3 while keeping devops at 1", () => {
     assert.equal(DEFAULT_TEAM_SETTINGS.enableFreefallMcp, false);
+    const fullstack = DEFAULT_TEAM_SETTINGS.presets[0];
+    const qa = fullstack.members.find((member) => member.roleId === "qa");
+    const devops = fullstack.members.find((member) => member.roleId === "devops");
+    assert.equal(qa?.maxConcurrency, 3);
+    assert.equal(devops?.maxConcurrency, 1);
   });
 
-  it("toggles Freefall MCP section in buildCommanderPrompt based on enableFreefallMcp", () => {
+  it("toggles macOS Freefall MCP and multi-lane QA section in buildCommanderPrompt when hostPlatform is darwin", () => {
     const preset = DEFAULT_TEAM_SETTINGS.presets[0];
-    const promptDefault = buildCommanderPrompt({ preset });
+    const promptDefault = buildCommanderPrompt({ preset, hostPlatform: "darwin" });
     const promptOff = buildCommanderPrompt({
       preset,
       enableFreefallMcp: false,
+      hostPlatform: "darwin",
     });
     const promptOn = buildCommanderPrompt({
       preset,
       enableFreefallMcp: true,
+      hostPlatform: "darwin",
     });
 
     assert.equal(promptDefault, promptOff);
@@ -2697,16 +2704,107 @@ describe("Freefall MCP toggle defaults and commander prompt preview", () => {
     assert.equal(promptOff.includes("Freefall MCP"), false);
     assert.equal(promptOff.includes("team_get_roster 桌面占用"), false);
     assert.equal(promptOff.includes("跨工作区占用"), false);
+    assert.equal(promptOff.includes("bsk/Playwright"), false);
+    assert.equal(promptOff.includes("xcrun simctl"), false);
+    assert.equal(promptOff.includes("adb/Maestro/Appium"), false);
+    assert.equal(promptOff.includes("maxDesktopConcurrency=1"), false);
+    assert.equal(
+      promptOff.includes("原生 Freefall / 独立浏览器 / iOS/Android 模拟器 / 模拟测试分别计分附证"),
+      false,
+    );
 
     assert.equal(promptOn.includes("### 桌面操作（Freefall MCP）"), true);
     assert.equal(promptOn.includes("team_get_roster 桌面占用"), true);
     assert.equal(promptOn.includes("只派 1 个 `qa`"), true);
     assert.equal(promptOn.includes("跨工作区占用时原QA排队"), true);
-    assert.equal(promptOn.includes("原生 Freefall/独立浏览器/模拟分别计分附证"), true);
     assert.equal(promptOn.includes("`frontend`/`devops`按需只读隔离目标，忙时避让"), true);
+    assert.equal(promptOn.includes("bsk/Playwright"), true);
+    assert.equal(promptOn.includes("xcrun simctl"), true);
+    assert.equal(promptOn.includes("adb/Maestro/Appium"), true);
+    assert.equal(promptOn.includes("maxDesktopConcurrency=1"), true);
+    assert.equal(
+      promptOn.includes("原生 Freefall / 独立浏览器 / iOS/Android 模拟器 / 模拟测试分别计分附证"),
+      true,
+    );
   });
 
-  it("collaborates via resolveDesktopQaSettings/applyDesktopQaPatch and syncs commander/subagent prompts with desktopQA strategy", () => {
+  it("adapts commander prompt desktop QA lanes dynamically for win32, linux, and other platforms and stays silent when disabled", () => {
+    const preset = DEFAULT_TEAM_SETTINGS.presets[0];
+    const enabledQa = { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true };
+    const disabledQa = { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: false };
+
+    // Disabled desktopQA injects zero desktop QA instructions across all host platforms
+    for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
+      const offPrompt = buildCommanderPrompt({
+        preset,
+        enableFreefallMcp: true,
+        desktopQA: disabledQa,
+        hostPlatform,
+      });
+      assert.equal(offPrompt.includes("### 桌面操作（"), false, `Expected no desktop QA header on ${hostPlatform}`);
+      assert.equal(offPrompt.includes("team_get_roster 桌面占用"), false, `Expected no roster lock hint on ${hostPlatform}`);
+      assert.equal(offPrompt.includes("bsk/Playwright"), false, `Expected no web lane hint on ${hostPlatform}`);
+      assert.equal(offPrompt.includes("maxDesktopConcurrency=1"), false, `Expected no concurrency lock hint on ${hostPlatform}`);
+    }
+
+    // Windows (win32)
+    const winPrompt = buildCommanderPrompt({
+      preset,
+      desktopQA: enabledQa,
+      hostPlatform: "win32",
+    });
+    assert.equal(winPrompt.includes("### 桌面操作（Windows）"), true);
+    assert.equal(winPrompt.includes("WinAppDriver"), true);
+    assert.equal(winPrompt.includes("adb"), true);
+    assert.equal(winPrompt.includes("bsk/Playwright"), true);
+    assert.equal(winPrompt.includes("maxDesktopConcurrency=1"), true);
+    assert.equal(
+      winPrompt.includes("本机不支持 iOS 模拟器（xcrun simctl）与 macOS 专属 Freefall"),
+      true,
+    );
+    assert.equal(
+      winPrompt.includes("Windows 桌面自动化 / 独立浏览器 / Android 模拟器 / 模拟测试分别计分附证"),
+      true,
+    );
+
+    // Linux (linux)
+    const linuxPrompt = buildCommanderPrompt({
+      preset,
+      desktopQA: enabledQa,
+      hostPlatform: "linux",
+    });
+    assert.equal(linuxPrompt.includes("### 桌面操作（Linux）"), true);
+    assert.equal(linuxPrompt.includes("AT-SPI"), true);
+    assert.equal(linuxPrompt.includes("Xvfb"), true);
+    assert.equal(linuxPrompt.includes("adb"), true);
+    assert.equal(linuxPrompt.includes("bsk/Playwright"), true);
+    assert.equal(linuxPrompt.includes("maxDesktopConcurrency=1"), true);
+    assert.equal(
+      linuxPrompt.includes("本机不支持 iOS 模拟器（xcrun simctl）与 macOS 专属 Freefall"),
+      true,
+    );
+    assert.equal(
+      linuxPrompt.includes("Linux 桌面自动化 / 独立浏览器 / Android 模拟器 / 模拟测试分别计分附证"),
+      true,
+    );
+
+    // Generic / offline fallback (other)
+    const otherPrompt = buildCommanderPrompt({
+      preset,
+      desktopQA: enabledQa,
+      hostPlatform: "other",
+    });
+    assert.equal(otherPrompt.includes("### 桌面操作（通用）"), true);
+    assert.equal(otherPrompt.includes("按宿主机 OS 动态适配"), true);
+    assert.equal(otherPrompt.includes("bsk/Playwright"), true);
+    assert.equal(otherPrompt.includes("maxDesktopConcurrency=1"), true);
+    assert.equal(
+      otherPrompt.includes("宿主机桌面自动化 / 独立浏览器 / 移动模拟器 / 模拟测试分别计分附证"),
+      true,
+    );
+  });
+
+  it("collaborates via resolveDesktopQaSettings/applyDesktopQaPatch and syncs commander/subagent prompts with desktopQA strategy on darwin", () => {
     const preset = DEFAULT_TEAM_SETTINGS.presets[0];
 
     // Defaults start disabled with hybrid strategy and standard wait timings
@@ -2760,33 +2858,53 @@ describe("Freefall MCP toggle defaults and commander prompt preview", () => {
       preset,
       enableFreefallMcp: true,
       desktopQA: resolveDesktopQaSettings(step3),
+      hostPlatform: "darwin",
     });
     assert.equal(suppressedPrompt.includes("### 桌面操作（Freefall MCP）"), false);
+    assert.equal(suppressedPrompt.includes("bsk/Playwright"), false);
+    assert.equal(suppressedPrompt.includes("xcrun simctl"), false);
+    assert.equal(suppressedPrompt.includes("maxDesktopConcurrency=1"), false);
+    assert.equal(
+      suppressedPrompt.includes("原生 Freefall / 独立浏览器 / iOS/Android 模拟器 / 模拟测试分别计分附证"),
+      false,
+    );
 
-    // Commander prompt reflects desktopQA.strategy dynamically
+    // Commander prompt reflects desktopQA.strategy dynamically along with macOS multi-lane QA guidance
     const hybridPrompt = buildCommanderPrompt({
       preset,
       desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "hybrid" },
+      hostPlatform: "darwin",
     });
     const fastPrompt = buildCommanderPrompt({
       preset,
       desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "fast" },
+      hostPlatform: "darwin",
     });
     const explorePrompt = buildCommanderPrompt({
       preset,
       desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "explore" },
+      hostPlatform: "darwin",
     });
     assert.equal(hybridPrompt.includes("按hybrid自动降级"), true);
+    assert.equal(hybridPrompt.includes("bsk/Playwright"), true);
+    assert.equal(hybridPrompt.includes("xcrun simctl"), true);
+    assert.equal(hybridPrompt.includes("adb/Maestro/Appium"), true);
+    assert.equal(hybridPrompt.includes("maxDesktopConcurrency=1"), true);
+    assert.equal(
+      hybridPrompt.includes("原生 Freefall / 独立浏览器 / iOS/Android 模拟器 / 模拟测试分别计分附证"),
+      true,
+    );
     assert.equal(fastPrompt.includes("按fast自动降级"), true);
     assert.equal(explorePrompt.includes("按explore自动降级"), true);
 
-    // Subagent QA role prompt reflects strategy and settleMs
+    // Subagent QA role prompt reflects strategy and settleMs on darwin
     const qaMember = preset.members.find((member) => member.roleId === "qa");
     assert.ok(qaMember);
     const qaPrompt = buildSubagentRolePrompt({
       preset,
       member: qaMember,
       desktopQA: resolveDesktopQaSettings(step1),
+      hostPlatform: "darwin",
     });
     assert.equal(qaPrompt.includes("策略 fast，settleMs=600"), true);
   });

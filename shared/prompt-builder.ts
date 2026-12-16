@@ -1,5 +1,5 @@
 import { DEFAULT_DESKTOP_QA_SETTINGS, type DesktopQaSettings } from "./desktop-qa-settings.ts";
-import { desktopQaPollDelaysMs, resolveFreefallRoleTier, type FreefallRoleTier } from "./freefall-qa.ts";
+import { describeHostQaLanes, desktopQaPollDelaysMs, detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "./freefall-qa.ts";
 export { resolveFreefallRoleTier, type FreefallRoleTier } from "./freefall-qa.ts";
 import type { ResolvedTeamMember } from "./catalog-defaults.ts";
 import type { ResolvedModelSpec } from "./roster-timeline.ts";
@@ -59,26 +59,49 @@ export interface DriftedSubagentPromptItem extends SubagentSyncPlan {
   syncStatus: "update-in-place" | "replace-provider";
 }
 
-const freefallRoleInstructions: Record<FreefallRoleTier, readonly string[]> = {
-  operator: [
-    "### 桌面操作（Freefall MCP）",
-    '1. 一次规划完整场景，写清场景 ID、授权范围、目标应用与页面标识、前置条件、合成数据、有序步骤与副作用、检查点与成功证据、禁止动作、停止条件和清理。先用 team_desktop_qa_lock(action="acquire") 取得同机跨工作区锁，保存租约与轮次。占用则按 retryAfterMs 用 status 等 FIFO，禁止抢占。缺锁不执行。',
+function desktopRoleInstructions(roleId: string, hostPlatform: HostPlatform, settings: DesktopQaSettings) {
+  const tier = resolveFreefallRoleTier(roleId);
+  if (!tier) return [];
+  const { platformLabel, qaOperatorLead, scoringChannels } = describeHostQaLanes(hostPlatform);
+  const mac = hostPlatform === "darwin";
+  const label = mac ? "Freefall MCP" : platformLabel;
+  if (tier === "observer") return [
+    `### 桌面观察（${label}）`,
+    (mac ? "- 仅用 freefall_observe / freefall_decide " : "- 仅用宿主已提供的工具") +
+      "只读观察已隔离的测试目标。有活动任务时避让，遇无关或隐私画面立即停止，禁止保存或转发。多步桌面操作交指挥派发 `qa` 串行执行。",
+  ];
+  const policy = `策略 ${settings.strategy}，settleMs=${settings.settleMs}。`;
+  const steps = mac ? [
     "2. 动态发现直连 freefall_* 或 Magpie freefall__freefall_*（含 run_code 同名路由）。按路由与会话分组，缺必需工具即阻塞，禁止虚构 AX 工具。",
     "3. 先 freefall_tasks 确认无活动任务或待执行命令，再 freefall_observe 核对 background、Private mode 绑定专用测试应用、页面及合成标记。网页须用独立浏览器应用，仅一个目标标签且已选中，不假设后台标签可见。无关应用、整屏隐私、空帧、错误标签或缺权限立即停止并报告，禁保存或转发无关画面。",
-    "4. prepare_plan 提交场景、预检与 discovery，按 workflowTarget 查已验证流程，或提供脱敏 semanticPlan。fast 用 prepare_batch 由可信适配器一次执行同界面 freefall_act，禁止自行重发。record_batch 按 batchId 检测变化并等稳定，新界面重新解析，异常仅重定位未执行步骤，禁止重放副作用。",
+    "4. prepare_plan 提交场景、预检与 discovery，按 workflowTarget 查已验证流程，或提供脱敏 semanticPlan。fast 用 prepare_batch 由可信适配器一次执行同界面 freefall_act，禁止自行重发。record_batch 按 batchId 检测变化并等稳定，新界面重新解析，异常仅重定位未执行步骤，禁止重放副作用。" + policy,
     '5. 无可靠 AX 表或陌生页面按返回策略降级 explore。team_desktop_qa_lock(action="prepare_submit") 先消耗许可，严格按返回参数只调用一次 freefall_run_task({"mode":"background","text":"<完整场景>"})。省略 provider/decider，沿用本机 Terra 规划与官方 Luna 决策。立即 bind_task 绑定数字 task_id，响应未知禁重发。定位、等待、重规划与逐步风险判断交 Freefall。外层禁止逐帧指挥、逐次点击、自动重提、切 drive、绕过确认、操作生产数据、发消息、付款或改权限。',
     `6. 设总截止时间，以 freefall_task_status(id=task_id) 按 ${desktopQaPollDelaysMs.map((ms) => ms / 1000 + "s").join("→")} 退避，随后每 10s 轮询，按 renewAfterMs 定期 renew。Magpie run_code 限 50s 且无定时器，勿在单次调用中等待。超时或目标异常先重新查 freefall_tasks，立即用 team_desktop_qa_lock(action="check_stop") 核验仍持有本轮租约、唯一活动任务是自己绑定的 ID 且无未知命令，仅 allowed=true 可 freefall_stop。用户接管立即冻结，禁输入、抢焦点、重提或停止任务，直接 release(reason="user-takeover")，未确认空闲标记 externalTaskStillRunning。`,
     "7. 结束后重新 freefall_observe 取新帧并确认目标，按 questions 调 freefall_decide 一次批量核验，verify 携带 lunaVerification 综合画面、控件与断言，陌生页面仅凭完整 stepEvidence 与匹配的 semanticPlan 申请复用，冲突或低置信度须复核。done/ok 不能单独判通过，中间检查点须有对应证据，禁止由终态倒推。阻塞先保存已验证进度并诊断，仅原授权内可用 prepare_submit 带 retry 和逐步进度重试一次，只执行确认未执行且安全的剩余步骤，剔除已执行或副作用未知步骤。手动 freefall_act 仅限完全空闲时单步定位或用户指定操作，先用 status.singleStep 核准，禁止与整项任务并发。",
-    "8. 脱敏报告 passed/failed/blocked/unverified，列应用版本、目标、实际策略与降级原因、分段实测耗时（缺失标不可用）、task_id、证据及未覆盖项。原生 Freefall / 独立浏览器 / 模拟测试分别计分。只清理本次创建的测试资源，安全时恢复原模式与焦点，接管后不操作。完成、失败、取消或异常均须 release，附 report，未确认空闲标记 externalTaskStillRunning。",
-  ],
-  observer: [
-    "### 桌面观察（Freefall MCP）",
-    "- 仅用 freefall_observe / freefall_decide 只读观察已隔离的测试目标。有活动任务时避让，遇无关或隐私画面立即停止，禁止保存或转发。多步桌面操作交指挥派发 `qa` 串行执行。",
-  ],
-};
+  ] : [
+    "2. 核实本机已安装的桌面工具及权限。未安装 Freefall MCP 时用本机可用桌面工具，共享桌面须持锁串行执行。缺少所需工具、权限或锁就报 blocked，禁止虚构工具。",
+    "3. 确认桌面空闲、目标应用与页面匹配且仅使用隔离的合成数据。发现其他活动、隐私画面或目标不符立即停止，禁保存或转发无关画面。",
+    "4. 仅 macOS 宿主已安装 Freefall MCP 时才走 Freefall 预检、单次提交、新帧核验路径，" + policy + "本机工具按实际能力执行。",
+    "5. 在授权范围内按顺序执行并记录检查点。禁止绕过确认、操作生产数据、发消息、付款或改权限，禁止重放已执行或副作用未知的步骤。",
+    '6. 设总截止时间，持锁期间按 renewAfterMs 定期 renew。超时、失锁或用户接管立即冻结，禁输入、抢焦点、重提或停止他人任务。接管时 release(reason="user-takeover")。',
+    "7. 重新确认目标与终态，逐项核对断言与中间证据。禁止由终态倒推或仅凭 done/ok 判通过，证据不足标记 unverified。",
+  ];
+  return [
+    `### 桌面操作（${label}）`,
+    `1. ${qaOperatorLead}` +
+      (mac ? "仅用 Freefall 操作 macOS 桌面或驱动 iOS 模拟器时才" : "使用共享桌面时须") +
+      '申请 team_desktop_qa_lock(action="acquire") 取得同机跨工作区锁，保存租约与轮次。占用则按 retryAfterMs 用 status 等 FIFO 排队，禁止抢占或无锁执行。' +
+      "一次规划完整场景，写清场景 ID、授权范围、目标应用与页面标识、前置条件、合成数据、有序步骤与副作用、检查点与成功证据、禁止动作、停止条件和清理。",
+    ...steps,
+    `8. 脱敏报告 passed/failed/blocked/unverified，列应用版本、目标、实际策略与降级原因、分段实测耗时（缺失标不可用）、task_id（如有）、证据及未覆盖项。${scoringChannels}分别计分。` +
+      "只清理本次创建的测试资源，安全时恢复原模式与焦点，接管后不操作。持锁者完成、失败、取消或异常均须 release，" +
+      (mac ? "附 report，" : "") + "未确认空闲标记 externalTaskStillRunning。",
+  ];
+}
 
 export function buildCommanderPrompt({
   preset, cwd, workspaceId, resolvedMembers, sessionMemberOverrides = {}, driftedSubagents = [], desktopQA, enableFreefallMcp = false,
+  hostPlatform = detectHostPlatform(),
 }: {
   preset: TeamPreset;
   cwd?: string | null;
@@ -86,6 +109,7 @@ export function buildCommanderPrompt({
   resolvedMembers?: readonly ResolvedTeamMember[];
   sessionMemberOverrides?: SessionMemberOverridesMap;
   driftedSubagents?: readonly DriftedSubagentPromptItem[];
+  hostPlatform?: HostPlatform;
   enableFreefallMcp?: boolean;
   desktopQA?: DesktopQaSettings;
 }): string {
@@ -186,11 +210,14 @@ export function buildCommanderPrompt({
   );
 
   if (desktopQA?.enabled ?? enableFreefallMcp) {
+    const { commanderLine, platformLabel, scoringChannels } = describeHostQaLanes(hostPlatform);
+    const strategy = hostPlatform === "darwin" ? `持同机锁按${desktopQA?.strategy ?? "hybrid"}自动降级。` : "";
     lines.push(
-      "### 桌面操作（Freefall MCP）",
-      `查team_get_roster 桌面占用与角色容量。同目标同授权只派 1 个 \`qa\`，含应用页、前置条件、数据、有序步骤、检查点、断言及成功证据、禁令、恢复与超时清理。持同机锁按${desktopQA?.strategy ?? "hybrid"}自动降级。禁拆检查点、抢占、虚构工具，跨工作区占用时原QA排队。原生 Freefall/独立浏览器/模拟分别计分附证。` +
+      `### 桌面操作（${hostPlatform === "darwin" ? "Freefall MCP" : platformLabel}）`,
+      `查team_get_roster 桌面占用与角色容量。同目标同授权只派 1 个 \`qa\`，含应用页、前置条件、数据、有序步骤、检查点、断言及成功证据、禁令、恢复与超时清理。${strategy}禁拆检查点、抢占、虚构工具，跨工作区占用时原QA排队。` +
         "`frontend`/`devops`按需只读隔离目标，忙时避让。",
-      "报策略、分段实测耗时或不可用。",
+      commanderLine,
+      `${scoringChannels}分别计分附证。报策略、分段实测耗时或不可用。`,
     );
   }
 
@@ -199,25 +226,24 @@ export function buildCommanderPrompt({
   return lines.join("\n");
 }
 
-export function buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp = false }: {
+export function buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp = false, hostPlatform = detectHostPlatform() }: {
   preset: TeamPreset;
   member: TeamMember;
   cwd?: string | null;
+  hostPlatform?: HostPlatform;
   enableFreefallMcp?: boolean;
   desktopQA?: DesktopQaSettings;
 }): string {
   const responsibilities = member.responsibilities.trim();
   const instructions = member.rolePrompt.trim();
-  const tier = (desktopQA?.enabled ?? enableFreefallMcp) ? resolveFreefallRoleTier(member.roleId) : null;
   return [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
     `${preset.name}（\`${preset.id}\`）成员，听从派发任务的父会话（指挥）调度。`,
     ...(cwd ? [`工作目录 \`${cwd}\``] : []),
     ...(responsibilities ? ["### 角色职责", responsibilities] : []),
     ...(instructions ? ["### 角色指令", instructions] : []),
-    ...(tier ? freefallRoleInstructions[tier].map((line) => tier === "operator" && line.startsWith("4.")
-      ? line + ` 策略 ${desktopQA?.strategy ?? DEFAULT_DESKTOP_QA_SETTINGS.strategy}，settleMs=${desktopQA?.settleMs ?? DEFAULT_DESKTOP_QA_SETTINGS.settleMs}。`
-      : line) : []),
+    ...((desktopQA?.enabled ?? enableFreefallMcp)
+      ? desktopRoleInstructions(member.roleId, hostPlatform, desktopQA ?? DEFAULT_DESKTOP_QA_SETTINGS) : []),
     "### 执行与回报",
     "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
     "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",

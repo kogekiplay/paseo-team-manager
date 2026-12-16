@@ -408,7 +408,7 @@ export function createDefaultPresets(): TeamPreset[] {
         id: "qa",
         roleId: "qa",
         name: "测试与验收",
-        maxConcurrency: 1,
+        maxConcurrency: 3,
         enabled: false,
         provider: AUTO_PROVIDER,
         model: "",

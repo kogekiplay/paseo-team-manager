@@ -30,11 +30,11 @@
       "enforceDefaultsLabel": "Fill member defaults on creation",
       "enforceDefaultsHint": "Applies only when creating sessions with explicit paseo-team-manager.role metadata, filling in omitted model, mode, thinking, and provider options.",
       "enableFreefallMcpLabel": "Enable Freefall MCP computer use",
-      "enableFreefallMcpHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock to QA and surfaces desktop occupancy in the roster; the commander dispatches the full verification flow once to a single QA (one background task submission, fresh post-run frame verification to prevent false passes, safe cancellation, and retry of remaining steps without duplicating side effects), while Frontend/DevOps only run on-demand read-only observation on isolated targets and yield when busy."
+      "enableFreefallMcpHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock to QA and surfaces desktop occupancy in the roster, adapting multi-lane parallel QA dynamically to the host OS: Web (bsk/Playwright) and direct mobile emulators (iOS xcrun simctl + Android adb on macOS; Android adb on Windows/Linux) bypass the desktop lock, while host shared desktop GUI (macOS Freefall MCP background tasks, Windows UIA, Linux AT-SPI/X11/Wayland) holds the exclusive single-slot lock (maxDesktopConcurrency = 1), and Frontend/DevOps only run on-demand read-only observation on isolated targets and yield when busy."
     },
     "desktopQA": {
       "enabledLabel": "Desktop QA Automation (Freefall MCP)",
-      "enabledHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock and strategy controls for QA, falling back automatically to explore (background) when trusted AX controls are unavailable.",
+      "enabledHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the exclusive host-wide single-slot mutex team_desktop_qa_lock (maxDesktopConcurrency = 1) and strategy controls for QA, dynamically adapting multi-lane parallel QA to the connected host OS (macOS / Windows / Linux): Web and direct mobile emulators bypass the desktop lock while shared desktop GUI holds the single-slot lock, falling back automatically to explore (background) on macOS when trusted AX controls are unavailable.",
       "strategyLabel": "Execution strategy",
       "strategyOptions": {
         "hybrid": "Hybrid · Recommended (hybrid)",
@@ -75,7 +75,7 @@
       "validationRange": "Enter a whole number between {{min}} and {{max}}.",
       "validationTimeoutExceedsSettle": "Frame timeout must exceed settle wait (currently {{settleMs}} ms).",
       "validationSettleBelowTimeout": "Settle wait must be less than frame timeout (currently {{frameTimeoutMs}} ms).",
-      "readonlyNotice": "Fixed Background mode · Max 1 desktop task per host · planner/decider inherit local Freefall config (inherit) · Official Freefall v0.2.0 MCP does not yet expose a same-session AX control tree; when no trusted AX extension is available, fast/hybrid automatically fall back to explore (freefall_run_task(mode=\"background\")) without fabricating MCP tools."
+      "readonlyNotice": "Fixed Background mode · Max 1 shared desktop GUI task per host (maxDesktopConcurrency = 1) · planner/decider inherit local Freefall config (inherit) · Multi-lane parallel QA adapts dynamically to the host OS: Web (bsk/Playwright) and direct mobile emulators (iOS xcrun simctl + Android adb on macOS; Android adb on Windows / Linux) bypass the desktop lock across QA slots, while shared desktop GUI (macOS Freefall MCP, Windows UIA, Linux AT-SPI/X11/Wayland) holds the exclusive single-slot lock · Official Freefall v0.2.0 MCP does not yet expose a same-session AX control tree; when no trusted AX extension is available, fast/hybrid automatically fall back to explore (freefall_run_task(mode=\"background\")) without fabricating cross-platform or nonexistent MCP tools."
     },
     "excludedDirs": {
       "listLabel": "Skipped directories",

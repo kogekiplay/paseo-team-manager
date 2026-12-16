@@ -1,4 +1,5 @@
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
+import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -59,7 +60,7 @@ test("prompt previews use the host Freefall setting unless a draft explicitly ov
         ["qa", "### 桌面操作"], ["frontend", "### 桌面观察"], ["devops", "### 桌面观察"], ["backend", null],
       ] as const) {
         const input = previewCommanderPromptRpc.input.parse({ ...draft, roleId });
-        const { commanderPrompt, rolePrompt } = handlePreviewCommanderPrompt(input, values, homeDir);
+        const { commanderPrompt, rolePrompt } = handlePreviewCommanderPrompt(input, values, homeDir, [], "darwin");
         assert.equal(commanderPrompt.includes("### 桌面操作（Freefall MCP）"), enabled);
         assert.ok(rolePrompt);
         if (enabled && heading) assert.ok(rolePrompt.includes(`${heading}（Freefall MCP）`), roleId);
@@ -68,8 +69,23 @@ test("prompt previews use the host Freefall setting unless a draft explicitly ov
       assert.equal(values.enableFreefallMcp, hostValue);
     }
   }
-  assert.equal(handlePreviewCommanderPrompt({ enableFreefallMcp: true }, DEFAULT_TEAM_SETTINGS, homeDir).rolePrompt, null);
+  assert.equal(handlePreviewCommanderPrompt({ enableFreefallMcp: true }, DEFAULT_TEAM_SETTINGS, homeDir, [], "darwin").rolePrompt, null);
   assert.throws(() => previewCommanderPromptRpc.input.parse({ enableFreefallMcp: "false" }));
+});
+
+test("draft commander and QA previews follow the connected host platform", () => {
+  const input = previewCommanderPromptRpc.input.parse({ roleId: "qa", desktopQA: { enabled: true } });
+  for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
+    const lanes = describeHostQaLanes(hostPlatform);
+    const result = handlePreviewCommanderPrompt(input, DEFAULT_TEAM_SETTINGS, homeDir, [], hostPlatform);
+    const { commanderPrompt, rolePrompt } = previewCommanderPromptRpc.output.parse(result);
+    assert.ok(commanderPrompt.includes(lanes.commanderLine));
+    assert.ok(rolePrompt?.includes(lanes.qaOperatorLead));
+    assert.ok(commanderPrompt.includes(lanes.scoringChannels));
+    assert.ok(rolePrompt?.includes(lanes.scoringChannels));
+    const off = handlePreviewCommanderPrompt({ roleId: "qa" }, DEFAULT_TEAM_SETTINGS, homeDir, [], hostPlatform);
+    assert.doesNotMatch(off.commanderPrompt + off.rolePrompt, /bsk\/Playwright|simctl|Freefall|WinAppDriver|AT-SPI/);
+  }
 });
 
 test("the registered RPC returns a recorded snapshot without accessing settings, catalog, or the agent", async () => {
@@ -319,7 +335,7 @@ test("missing agents and host refresh errors return data-level failures", async 
 test("v9 preview merges partial settings with the host and explicit desktopQA.enabled wins", () => {
   const values = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: true, settleMs: 709, strategy: "fast" });
   const preview = (desktopQA: object, enableFreefallMcp?: boolean) => handlePreviewCommanderPrompt(
-    previewCommanderPromptRpc.input.parse({ roleId: "qa", desktopQA, enableFreefallMcp }), values, homeDir);
+    previewCommanderPromptRpc.input.parse({ roleId: "qa", desktopQA, enableFreefallMcp }), values, homeDir, [], "darwin");
   assert.doesNotMatch(preview({ enabled: false }, true).commanderPrompt, /Freefall/);
   assert.match(preview({ enabled: true }, false).rolePrompt!, /fast，settleMs=709/);
   assert.match(preview({ strategy: "explore" }).rolePrompt!, /explore，settleMs=709/);

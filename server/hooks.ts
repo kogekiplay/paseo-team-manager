@@ -2,7 +2,7 @@ import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
-import { resolveFreefallRoleTier } from "../shared/freefall-qa.ts";
+import { detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import { findMemberByRole, isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
@@ -72,6 +72,7 @@ export function applyAgentOpenBefore(
   driftedSubagents: readonly DriftedSubagentPromptItem[] = [],
   parentEffective?: EffectiveTeamConfig | null,
   desktopQaTool?: AgentToolDefinition,
+  hostPlatform: HostPlatform = detectHostPlatform(),
 ): PluginHookRequests["agent.open.before"] | undefined {
   if (request.purpose === "history" || request.background) return;
   const { labels, metadata, cwd, workspaceId } = request;
@@ -95,7 +96,7 @@ export function applyAgentOpenBefore(
     return {
       ...request,
       ...(attachDesktop ? { tools: [...request.tools, desktopQaTool] } : {}),
-      appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled })],
+      appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform })],
     };
   }
 
@@ -105,7 +106,7 @@ export function applyAgentOpenBefore(
     ...request,
     appendSystemPrompt: [...prompts, buildCommanderPrompt({
       preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
-      desktopQA, enableFreefallMcp: desktopQA.enabled,
+      desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform,
     })],
     tools: [...request.tools, ...("execute" in commanderTools ? [commanderTools] : commanderTools)],
   };

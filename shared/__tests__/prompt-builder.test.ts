@@ -1,4 +1,5 @@
 import { DEFAULT_DESKTOP_QA_SETTINGS } from "../desktop-qa-settings.ts";
+import { describeHostQaLanes } from "../freefall-qa.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
@@ -80,7 +81,7 @@ test("default full-stack prompt fits 2,100 characters with four core roles, thre
   assert.deepEqual(Array.from(rules.matchAll(/^(\d+)\. /gm), ([, n]) => Number(n)), [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(core.match(/^- /gm)?.length, 4);
   assert.equal(onDemand.match(/^- /gm)?.length, 3);
-  const limits = [2, 2, 2, 1, 2, 1, 3];
+  const limits = [2, 2, 2, 1, 2, 3, 3];
   for (const [i, member] of preset.members.entries()) {
     const section = member.enabled ? core : onDemand;
     assert.ok(section.includes(`- ${member.name} ${member.roleId} 并行 ${limits[i]} ${member.responsibilities}`), member.roleId);
@@ -248,23 +249,27 @@ test("Freefall matches only explicit role IDs, ignoring case and surrounding whi
 test("Freefall adds only the desktop dispatch section between collaboration and extra instructions", () => {
   const [base] = createDefaultPresets();
   const preset = { ...base, commanderExtraInstructions: "使用中文汇报。" };
-  const prompt = buildCommanderPrompt({ preset });
-  assert.equal(buildCommanderPrompt({ preset, enableFreefallMcp: false }), prompt);
+  const hostPlatform = "darwin";
+  const prompt = buildCommanderPrompt({ preset, hostPlatform });
+  assert.equal(buildCommanderPrompt({ preset, hostPlatform, enableFreefallMcp: false }), prompt);
   assert.doesNotMatch(prompt, /freefall/i);
-  const enabled = buildCommanderPrompt({ preset, enableFreefallMcp: true });
+  const enabled = buildCommanderPrompt({ preset, hostPlatform, enableFreefallMcp: true });
   const section = enabled.slice(enabled.indexOf("### 桌面操作"), enabled.indexOf("\n### 补充指令"));
   assert.match(section, /team_get_roster.*角色容量.*同目标同授权.*1 个 `qa`.*前置条件.*成功证据.*清理/);
-  assert.match(section, /禁拆检查点.*跨工作区.*排队.*原生 Freefall.*独立浏览器.*模拟.*分别计分.*只读.*避让/);
+  assert.match(section, /禁拆检查点.*跨工作区.*排队.*只读.*避让/);
+  assert.match(section, /多名 QA 三路并行.*Web.*bsk\/Playwright.*iOS 模拟器.*xcrun simctl \+ XCUITest\/Maestro\/Appium.*不占 Freefall 与桌面锁/);
+  assert.match(section, /macOS 桌面.*Freefall MCP 独占同机锁.*maxDesktopConcurrency=1.*Freefall 看 iOS 模拟器.*桌面 QA.*切换目标或 FIFO 排队/);
+  assert.match(section, /原生 Freefall.*独立浏览器.*iOS\/Android 模拟器.*模拟测试分别计分附证.*分段实测耗时或不可用/);
   assert.ok(section.split("\n")[1].length <= 190);
-  assert.equal(buildCommanderPrompt({ preset, enableFreefallMcp: true }), prompt.replace("### 补充指令", `${section}\n### 补充指令`));
+  assert.equal(enabled, prompt.replace("### 补充指令", `${section}\n### 补充指令`));
   const noExtra = { ...preset, commanderExtraInstructions: "" };
-  assert.equal(buildCommanderPrompt({ preset: noExtra, enableFreefallMcp: true }), `${buildCommanderPrompt({ preset: noExtra })}\n${section}`);
+  assert.equal(buildCommanderPrompt({ preset: noExtra, hostPlatform, enableFreefallMcp: true }), `${buildCommanderPrompt({ preset: noExtra, hostPlatform })}\n${section}`);
 });
 
 test("Freefall leaves all opt-out prompts and unrelated opt-in child prompts unchanged", () => {
   for (const preset of createDefaultPresets()) {
     for (const member of [...preset.members, { ...preset.members[0], roleId: "custom" }]) {
-      const args = { preset, member, cwd };
+      const args = { preset, member, cwd, hostPlatform: "darwin" as const };
       const prompt = buildSubagentRolePrompt(args);
       assert.equal(buildSubagentRolePrompt({ ...args, enableFreefallMcp: false }), prompt);
       assert.doesNotMatch(prompt, /freefall/i);
@@ -275,13 +280,50 @@ test("Freefall leaves all opt-out prompts and unrelated opt-in child prompts unc
   }
 });
 
+for (const [hostPlatform, tools] of [
+  ["darwin", /xcrun simctl.*adb.*macOS 桌面.*Freefall MCP/],
+  ["win32", /adb.*Windows 桌面 GUI.*WinAppDriver\/FlaUI\/pywinauto/],
+  ["linux", /adb.*Linux 共享桌面 GUI.*AT-SPI.*Xvfb/],
+  ["other", /按宿主机 OS 动态适配.*macOS Freefall.*Windows UIA.*Linux AT-SPI/],
+] as const) {
+  test(`desktop QA on ${hostPlatform} uses host-specific tools and scoring in both prompts`, () => {
+    const [preset] = createDefaultPresets();
+    const args = { preset, hostPlatform, desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true } };
+    const role = (roleId: string) => buildSubagentRolePrompt({ ...args, member: preset.members.find((m) => m.roleId === roleId)! });
+    const { commanderLine, qaOperatorLead, scoringChannels } = describeHostQaLanes(hostPlatform);
+    const commander = buildCommanderPrompt(args);
+    const qa = role("qa");
+    assert.ok(commander.includes(commanderLine));
+    assert.ok(qa.includes(`1. ${qaOperatorLead}`));
+    assert.deepEqual([...qa.matchAll(/^(\d)\. /gm)].map((m) => Number(m[1])), [1,2,3,4,5,6,7,8]);
+    assert.ok(qa.split("\n").find((line) => line.startsWith("8. "))?.includes(scoringChannels));
+    assert.match(qa, /team_desktop_qa_lock.*acquire.*FIFO[\s\S]*renewAfterMs[\s\S]*release/);
+    for (const prompt of [commander, qa]) {
+      assert.match(prompt, tools);
+      assert.ok(prompt.includes(`${scoringChannels}分别计分`));
+      if (hostPlatform === "win32" || hostPlatform === "linux") {
+        assert.match(prompt, /本机不支持 iOS 模拟器（xcrun simctl）与 macOS 专属 Freefall.*严禁虚构工具/);
+        assert.doesNotMatch(prompt, /xcrun simctl \+|原生 Freefall|freefall_(tasks|observe|run_task|act)/);
+      }
+    }
+    if (hostPlatform !== "darwin") {
+      assert.match(qa, /未安装 Freefall MCP.*本机可用桌面工具.*持锁串行.*blocked/);
+      assert.match(qa, /仅 macOS 宿主已安装 Freefall MCP.*预检.*单次提交.*核验/);
+      assert.match(role("frontend"), /只读观察.*避让/);
+      assert.doesNotMatch(role("frontend"), /freefall_|team_desktop_qa_lock/);
+    }
+  });
+}
+
 test("Freefall operators receive observation, background tasks, input and verification before reporting", () => {
   const [preset] = createDefaultPresets();
   const qa = preset.members.find(({ roleId }) => roleId === "qa")!;
   for (const roleId of ["qa", "E2E"]) {
     const member = { ...qa, roleId };
-    const prompt = buildSubagentRolePrompt({ preset, member, enableFreefallMcp: true });
+    const prompt = buildSubagentRolePrompt({ preset, member, hostPlatform: "darwin", enableFreefallMcp: true });
     assert.ok(prompt.includes(`${member.rolePrompt}\n### 桌面操作（Freefall MCP）`));
+    assert.match(prompt, /^1\. .*bsk\/Playwright.*iOS 模拟器直连.*xcrun simctl \+ XCUITest\/Maestro\/Appium.*单测\/API 不占 Freefall 与桌面锁.*三路并行/m);
+    assert.match(prompt, /^1\. .*桌面 QA.*切换目标.*仅用 Freefall 操作 macOS 桌面或驱动 iOS 模拟器时才申请 team_desktop_qa_lock.*FIFO 排队/m);
     assert.match(prompt, /team_desktop_qa_lock.*acquire.*跨工作区.*retryAfterMs.*FIFO/);
     assert.match(prompt, /freefall_\*.*Magpie.*freefall__freefall_\*.*run_code.*缺必需工具/);
     assert.match(prompt, /freefall_tasks.*freefall_observe.*background.*Private mode.*合成标记.*独立浏览器.*已选中.*禁保存/);
@@ -290,6 +332,7 @@ test("Freefall operators receive observation, background tasks, input and verifi
     assert.match(prompt, /截止时间.*freefall_task_status.*2s→3s→5s→8s→10s.*renew.*50s.*freefall_tasks.*check_stop.*allowed=true.*freefall_stop.*接管.*冻结/);
     assert.match(prompt, /重新 freefall_observe.*freefall_decide.*done.*中间检查点.*禁止.*倒推.*retry.*重试一次.*未知步骤.*freefall_act.*完全空闲/);
     assert.match(prompt, /脱敏报告 passed\/failed\/blocked\/unverified.*task_id.*分别计分.*清理.*焦点.*release/);
+    assert.match(prompt, /^8\. .*分段实测耗时.*原生 Freefall \/ 独立浏览器 \/ iOS\/Android 模拟器 \/ 模拟测试分别计分.*持锁者.*release/m);
     assert.doesNotMatch(prompt, /freefall_set_mode|freefall_point|dry-run/);
     assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent|notifyOnFinish: true|### 桌面观察/);
   }
@@ -299,7 +342,7 @@ test("Freefall observers use read-only tools and refer desktop actions to QA", (
   const [preset] = createDefaultPresets();
   for (const roleId of ["frontend", "devops", "ui", "sre"]) {
     const member = preset.members.find((item) => item.roleId === roleId) ?? { ...preset.members[0], roleId };
-    const prompt = buildSubagentRolePrompt({ preset, member, enableFreefallMcp: true });
+    const prompt = buildSubagentRolePrompt({ preset, member, hostPlatform: "darwin", enableFreefallMcp: true });
     assert.ok(prompt.includes(`${member.rolePrompt}\n### 桌面观察（Freefall MCP）`));
     assert.match(prompt, /freefall_observe.*freefall_decide.*只读.*隔离.*避让.*隐私.*禁止保存或转发.*指挥派发 `qa` 串行/);
     assert.doesNotMatch(prompt, /team_desktop_qa_lock|team_get_roster|create_agent/);
@@ -448,22 +491,28 @@ test("the child reports completion through Paseo and disables callbacks on neces
   assert.match(prompt, /无新任务的确认或收尾.*直接结束本轮.*不回复/);
 });
 
-test("Freefall off retains the exact v0.6.3 commander and child prompt bytes", () => {
+test("Freefall off changes only the default QA capacity digit from the v0.6.3 prompt bytes", () => {
   const hashes = ["9e23d72a2aa305cea78f92433d6b5c6f6b7cceb6336d2d6809c440160706b77a",
     "c809cc97e5b06dbde6af75a8cb71f8507401970e416407eca2c73e0c3eea944e"];
   for (const [index, preset] of createDefaultPresets().entries()) {
-    const args = { preset, enableFreefallMcp: false };
-    const prompts = [buildCommanderPrompt(args), ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
-    assert.equal(createHash("sha256").update(JSON.stringify(prompts)).digest("hex"), hashes[index]);
+    for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
+      const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
+      const commander = buildCommanderPrompt(args);
+      const baseline = preset.id === "default-fullstack" ? commander.replace(" qa 并行 3 ", " qa 并行 1 ") : commander;
+      assert.equal(commander.length, baseline.length);
+      const prompts = [baseline, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
+      assert.equal(createHash("sha256").update(JSON.stringify(prompts)).digest("hex"), hashes[index], hostPlatform);
+    }
   }
 });
 
 test("explicit v9 disable overrides a legacy opt-in and QA sees eight ordered, policy-aware instructions", () => {
   const [preset] = createDefaultPresets();
   const member = preset.members.find((item) => item.roleId === "qa")!;
-  const off = { preset, member, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
-  assert.equal(buildCommanderPrompt(off), buildCommanderPrompt({ preset }));
-  assert.equal(buildSubagentRolePrompt(off), buildSubagentRolePrompt({ preset, member }));
+  const hostPlatform = "darwin" as const;
+  const off = { preset, member, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
+  assert.equal(buildCommanderPrompt(off), buildCommanderPrompt({ preset, hostPlatform }));
+  assert.equal(buildSubagentRolePrompt(off), buildSubagentRolePrompt({ preset, member, hostPlatform }));
   const on = { ...off, desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "fast" as const, settleMs: 420 } };
   const qa = buildSubagentRolePrompt(on);
   assert.deepEqual([...qa.matchAll(/^(\d)\. /gm)].map((m) => Number(m[1])), [1,2,3,4,5,6,7,8]);

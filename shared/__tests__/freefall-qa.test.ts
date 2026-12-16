@@ -3,8 +3,10 @@ import { test } from "node:test";
 import {
   canActDesktopQa, canStopDesktopQaTask, createDesktopQaRunState, DesktopQaReportSchema, DesktopQaScenarioSchema, evaluateDesktopQaReport,
   nextDesktopQaPollDelayMs, parseFreefallActResults, planDesktopQaDispatch, planRemainingDesktopQaRetry, requiredFreefallTools, transitionDesktopQa,
+  describeHostQaLanes, detectHostPlatform, normalizeHostPlatform, resolveQaExecutionLane,
   validateDesktopQaPreflight, validateFreefallCapabilities, type DesktopQaScenario,
 } from "../freefall-qa.ts";
+import { createDefaultPresets, getMemberMaxConcurrency } from "../settings.ts";
 
 const scenario: DesktopQaScenario = {
   scenarioId: "search", authorizationScope: "FixtureApp only",
@@ -47,6 +49,79 @@ test("the strict contract requires a complete, ordered scenario with unambiguous
     { steps: [{ ...scenario.steps[0], hasSideEffect: undefined }] }, { target: { ...scenario.target, syntheticMarker: "" } },
     { checkpoints: [{ ...scenario.checkpoints[0], requiredEvidence: [] }] }, { provider: "unexpected" },
   ]) assert.equal(DesktopQaScenarioSchema.safeParse({ ...scenario, ...patch }).success, false);
+});
+
+test("only exact Node host platform IDs are recognized", () => {
+  for (const platform of ["darwin", "win32", "linux"]) assert.equal(normalizeHostPlatform(platform), platform);
+  for (const value of [null, undefined, "", "Darwin", " macos", "windows", "freebsd", "android"]) {
+    assert.equal(normalizeHostPlatform(value), "other");
+  }
+  assert.equal(detectHostPlatform(), normalizeHostPlatform(process.platform));
+});
+
+for (const [hostPlatform, label, runner, tools, channels] of [
+  ["darwin", "macOS", "freefall-mcp", /xcrun simctl \+ XCUITest\/Maestro\/Appium.*adb.*Freefall MCP.*切换目标.*FIFO/,
+    "原生 Freefall / 独立浏览器 / iOS/Android 模拟器 / 模拟测试"],
+  ["win32", "Windows", "windows-uia-or-desktop-mcp", /WinAppDriver\/FlaUI\/pywinauto/,
+    "Windows 桌面自动化 / 独立浏览器 / Android 模拟器 / 模拟测试"],
+  ["linux", "Linux", "linux-atspi-xvfb-or-desktop-mcp", /AT-SPI\/X11\/Wayland.*独立 Xvfb.*隔离目标并行/,
+    "Linux 桌面自动化 / 独立浏览器 / Android 模拟器 / 模拟测试"],
+  ["other", "通用", "host-desktop-automation", /宿主机 OS.*macOS.*xcrun simctl.*Android.*adb.*macOS Freefall.*Windows UIA.*Linux AT-SPI/,
+    "宿主机桌面自动化 / 独立浏览器 / 移动模拟器 / 模拟测试"],
+] as const) {
+  test(`${hostPlatform} routes all seven QA lanes and keeps shared desktop work exclusive`, () => {
+    const parallel = { hostPlatform, requiresDesktopLock: false, canRunInParallelWithDesktop: true, queueOnDesktopLock: false };
+    const exclusive = { hostPlatform, requiresDesktopLock: true, canRunInParallelWithDesktop: false, queueOnDesktopLock: true };
+    for (const [kind, name] of [
+      ["web-browser", "bsk-or-playwright"], ["android-emulator-native", "adb-uiautomator-maestro-appium"],
+      ["unit-api", "local-test-runner"],
+    ] as const) {
+      assert.deepEqual(resolveQaExecutionLane(kind, hostPlatform), { ...parallel, supported: true, runner: name });
+    }
+    assert.deepEqual(resolveQaExecutionLane("desktop-gui", hostPlatform), { ...exclusive, supported: true, runner });
+    const mac = hostPlatform === "darwin";
+    const unsupported = { supported: false, runner: null };
+    assert.deepEqual(resolveQaExecutionLane("macos-desktop-freefall", hostPlatform), mac
+      ? { ...exclusive, supported: true, runner: "freefall-mcp" }
+      : { ...exclusive, ...unsupported, fallbackAdvice: `use-${runner}` });
+    assert.deepEqual(resolveQaExecutionLane("ios-simulator-native", hostPlatform), mac
+      ? { ...parallel, supported: true, runner: "xcrun-simctl-xcuitest-maestro-appium" }
+      : { ...parallel, ...unsupported, fallbackAdvice: "requires-macos-host-use-android-emulator-or-remote-mac" });
+    assert.deepEqual(resolveQaExecutionLane("ios-simulator-freefall", hostPlatform), mac
+      ? { ...exclusive, supported: true, runner: "freefall-mcp", fallbackAdvice: "sequence-after-desktop-or-queue" }
+      : { ...exclusive, ...unsupported, fallbackAdvice: "requires-macos-host" });
+  });
+
+  test(`${hostPlatform} uses the same tool and lock rules in all three QA descriptions`, () => {
+    const lanes = describeHostQaLanes(hostPlatform);
+    assert.equal(lanes.hostPlatform, hostPlatform);
+    assert.equal(lanes.platformLabel, label);
+    assert.equal(lanes.scoringChannels, channels);
+    for (const line of [lanes.commanderLine, lanes.qaOperatorLead, lanes.rosterNote]) {
+      assert.match(line, /bsk\/Playwright.*adb.*不占.*桌面锁.*独占同机锁.*maxDesktopConcurrency=1/);
+      assert.match(line, tools);
+      if (hostPlatform === "win32" || hostPlatform === "linux") {
+        assert.match(line, /adb \+ uiautomator\/Maestro\/Appium.*已安装的桌面 MCP.*本机不支持 iOS 模拟器（xcrun simctl）与 macOS 专属 Freefall.*严禁虚构工具/);
+      }
+    }
+  });
+}
+
+test("two direct QA runs leave the third slot for Freefall, but spare slots never bypass a held desktop", () => {
+  const qa = createDefaultPresets()[0].members.find(({ roleId }) => roleId === "qa")!;
+  assert.equal(qa.maxConcurrency, 3);
+  const agents = ["bsk", "xcrun simctl"].map((agentId) => ({ agentId, roleId: qa.roleId, status: "running" }));
+  const availableSlots = getMemberMaxConcurrency(qa) - agents.length;
+  assert.equal(availableSlots, 1);
+  const members = [{ roleId: qa.roleId, availableSlots }];
+  const desktopQa = { state: "idle", queueLength: 0, ownedByCurrentTeam: false, occupiedByOtherWorkspace: false } as const;
+  assert.deepEqual(planDesktopQaDispatch({ members, agents, desktopQa }), {
+    action: "create", count: 1, roleId: "qa", agentId: null,
+  });
+  const queued = planDesktopQaDispatch({ members, agents, desktopQa: {
+    ...desktopQa, state: "held", occupiedByOtherWorkspace: true,
+  } });
+  assert.partialDeepStrictEqual(queued, { action: "queue", reason: "desktop-busy", count: 0 });
 });
 
 test("dispatch selects exactly one matching idle operator, creates only one or waits for capacity and the desktop", () => {

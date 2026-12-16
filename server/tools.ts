@@ -1,7 +1,7 @@
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { planDesktopQaDispatch, resolveFreefallRoleTier } from "../shared/freefall-qa.ts";
+import { describeHostQaLanes, detectHostPlatform, planDesktopQaDispatch, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent, WorkspaceTeamAgentSchema } from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
@@ -237,6 +237,7 @@ async function buildRosterResult(
   catalogProviders: readonly ProviderCatalogEntry[],
   signal?: AbortSignal,
   desktopQaCoordinator?: DesktopQaCoordinator,
+  hostPlatform: HostPlatform = detectHostPlatform(),
 ) {
   const { workspaceId, cwd, provider, metadata, labels } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
@@ -268,12 +269,14 @@ async function buildRosterResult(
       createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
     };
   });
-  const desktopQa = desktopOperators && desktopQaCoordinator && {
-    ...desktopQaCoordinator.getRosterSummary(agent.id, workspaceId), strategy, settleMs, reuseWorkflows,
+  // Live history fallbacks know the platform and policy, but have no lock coordinator.
+  const occupancy = desktopOperators && desktopQaCoordinator && {
+    ...desktopQaCoordinator.getRosterSummary(agent.id, workspaceId),
     axAdapterAvailable: await desktopQaCoordinator.axAdapterAvailable(),
   };
-  const desktopQaDispatch = desktopQa && desktopOperators && planDesktopQaDispatch({
-    members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa,
+  const desktopQa = desktopEnabled ? { hostPlatform, strategy, settleMs, reuseWorkflows, ...occupancy } : undefined;
+  const desktopQaDispatch = occupancy && desktopOperators && planDesktopQaDispatch({
+    members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa: occupancy,
     capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
   });
   const text = [
@@ -299,12 +302,16 @@ async function buildRosterResult(
     ...(desktopQa ? [
       "", "### 同机桌面验收",
       `desktopQa ${JSON.stringify(desktopQa)}`,
-      `同一目标与授权范围的完整场景只派发一个 QA，禁止按检查点拆分。占用时由同一 QA 排队。派发计划 ${JSON.stringify(desktopQaDispatch)}`,
+      describeHostQaLanes(hostPlatform).rosterNote,
+      desktopQaDispatch
+        ? `同一目标与授权范围的完整场景只派发一个 QA，禁止按检查点拆分。占用时由同一 QA 排队。派发计划 ${JSON.stringify(desktopQaDispatch)}`
+        : "桌面占用未知，请查 team_get_roster 确认后再派发。",
     ] : []),
   ].join("\n");
   const structuredContent = {
     workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides, ...listing,
-    ...(desktopQa ? { desktopQa, desktopQaDispatch } : {}),
+    ...(desktopQa ? { desktopQa } : {}),
+    ...(desktopQaDispatch ? { desktopQaDispatch } : {}),
   };
   const snapshot = RosterSnapshotSchema.parse({ ...structuredContent, markdownText: text });
   return { text, structuredContent, snapshot };
@@ -316,15 +323,17 @@ export async function resolveAgentLiveRosterSnapshot(
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
+  hostPlatform: HostPlatform = detectHostPlatform(),
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent) return null;
   const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
-  const { snapshot } = await buildRosterResult(
-    paseo, { ...agent, workspaceId: agent.workspaceId ?? null }, settings, homeDir, providers,
+  const { snapshot, structuredContent } = await buildRosterResult(
+    paseo, { ...agent, workspaceId: agent.workspaceId ?? null }, settings, homeDir, providers, undefined, undefined, hostPlatform,
   );
-  return snapshot;
+  // The compact timeline schema only preserves the markdown representation of desktop QA.
+  return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
 }
 
 export function createRosterTool(
@@ -333,6 +342,7 @@ export function createRosterTool(
   catalogCache?: CatalogCache,
   rosterHistory?: Pick<RosterHistory, "record">,
   desktopQaCoordinator?: DesktopQaCoordinator | (() => DesktopQaCoordinator | undefined),
+  hostPlatform: HostPlatform = detectHostPlatform(),
 ) {
   return defineAgentTool({
     name: "team_get_roster",
@@ -347,6 +357,7 @@ export function createRosterTool(
         paseo, { ...agent, metadata: current ? current.metadata : agent.metadata, labels: current?.labels },
         getSettings(), homeDir, catalogProviders, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
+        hostPlatform,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };
