@@ -73,7 +73,11 @@ const controls = [
     choices: [{ value: "default", label: "Normal" }, { value: "priority", label: "Fast" }] },
 ];
 
-test("entry registers both hooks and all RPCs, uses a racing settings update and cleans up", async (t) => {
+const hookNames = [
+  "agent.create.before", "agent.open.before", "agent.turn.before", "agent.turn.after", "agent.close.after", "agent.archive.after",
+];
+
+test("entry registers all hooks and all RPCs, uses a racing settings update and cleans up", async (t) => {
   let resolveInitial!: (state: SettingsState) => void;
   const initial = new Promise<SettingsState>((resolve) => { resolveInitial = resolve; });
   const fixture = createServerFixture(() => initial);
@@ -81,7 +85,7 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   t.after(async () => {
     if (fixture.cleanupEvents.length === 0) await dispose();
   });
-  assert.deepEqual([...fixture.hooks.keys()], ["agent.create.before", "agent.open.before"]);
+  assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
   ]);
@@ -238,7 +242,7 @@ test("entry registers both hooks and all RPCs, uses a racing settings update and
   assert.equal(recorded.snapshot?.members.find(({ roleId }) => roleId === "frontend")?.model, "other");
 
   await dispose();
-  assert.deepEqual(fixture.cleanupEvents.sort(), ["agent.create.before", "agent.open.before", "settings"]);
+  assert.deepEqual(fixture.cleanupEvents.sort(), [...hookNames, "settings"].sort());
   assert.equal(fixture.hooks.size, 0);
   entries[0] = { ...entries[0], metadata: { [METADATA_KEYS.teamEnabled]: false } };
   const fallback = getRosterCallDetailRpc.output.parse(await call(getRosterCallDetailRpc.name, rosterQuery));
@@ -472,4 +476,56 @@ test("workspace state still resolves directory policy when either host lookup is
   assert.equal(fromAgent.cwd, cwd);
   assert.equal(fromAgent.effectiveEnabled, true);
   assert.equal(fromAgent.decisionSource, "agent-metadata");
+});
+
+test("one host contribution coordinates QA across workspaces, turn end, close, archive, switch-off and unload", async (t) => {
+  const values = parseTeamSettings({ enableFreefallMcp: true });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  const dispose = contribute(fixture.context);
+  t.after(async () => { if (fixture.hooks.size) await dispose(); });
+  const agents = ["A", "B", "C"].map((id) => ({
+    id, workspaceId: "ws-" + id, provider: "codex", cwd, title: id, background: false, metadata: {},
+    parentAgentId: "parent-" + id, labels: { [PARENT_AGENT_ID_LABEL]: "parent-" + id, [LABEL_KEYS.role]: "qa" },
+  }));
+  const [a, b, c] = agents;
+  const paseo = { agents: { ref: (id: string) => ({ refresh: async () => ({
+    agent: { ...agents.find((agent) => agent.id === id), status: "running" },
+  }) }) } } as unknown as PaseoApi;
+  const hook = (name: string, payload: object) => fixture.hooks.get(name)!(payload, { paseo });
+  const open = async (agent: typeof a) => {
+    const result = await hook("agent.open.before", { request: {
+      ...agent, agentId: agent.id, reason: "create", purpose: "interactive", tools: [], env: {}, mcpServers: {},
+    } }) as { tools: AgentToolDefinition[] };
+    return result.tools;
+  };
+  const [desktop] = await open(a);
+  assert.equal(desktop.name, "team_desktop_qa_lock");
+  const call = async (agent: typeof a, input: object = { action: "status" }) => {
+    const result = await desktop.execute(input, { agent, paseo, signal: new AbortController().signal });
+    return result.structuredContent as { status: string; reason?: string; turnId: string };
+  };
+  const acquire = { action: "acquire", scenarioId: "test" };
+  for (const agent of agents) await hook("agent.turn.before", { agent, turnId: "turn-" + agent.id });
+  assert.equal((await call(a, acquire)).turnId, "turn-A");
+  assert.equal((await call(b, acquire)).status, "queued");
+  assert.equal((await call(c, acquire)).status, "queued");
+  await hook("agent.turn.after", { agent: a, turnId: "old" });
+  assert.equal((await call(a)).status, "held");
+  await hook("agent.turn.after", { agent: a, turnId: "turn-A" });
+  assert.equal((await call(b)).status, "held");
+  await hook("agent.close.after", { agent: b });
+  assert.equal((await call(c)).status, "held");
+  await hook("agent.archive.after", { agent: c });
+  assert.equal((await call(c)).status, "idle");
+  assert.equal((await call(a, acquire)).status, "held");
+  fixture.updateSettings({ status: "ready", revision: "2", values: { ...values, enableFreefallMcp: false } });
+  assert.deepEqual(await open(a), []);
+  assert.equal((await call(a)).reason, "desktop-qa-disabled");
+  fixture.updateSettings({ status: "ready", revision: "3", values });
+  assert.equal((await call(a)).status, "idle");
+  assert.equal((await call(b, acquire)).status, "held");
+  assert.equal((await call(a, acquire)).status, "queued");
+  await dispose();
+  assert.equal(fixture.hooks.size, 0);
+  assert.equal((await call(c, acquire)).reason, "disposed");
 });

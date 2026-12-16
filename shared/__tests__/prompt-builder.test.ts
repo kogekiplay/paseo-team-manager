@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { evaluateSubagentSync, resolvePresetMembers, resolveTeamMember } from "../catalog-defaults.ts";
 import {
@@ -249,10 +250,11 @@ test("Freefall adds only the desktop dispatch section between collaboration and 
   const prompt = buildCommanderPrompt({ preset });
   assert.equal(buildCommanderPrompt({ preset, enableFreefallMcp: false }), prompt);
   assert.doesNotMatch(prompt, /freefall/i);
-  const section = [
-    "### 桌面操作（Freefall MCP）",
-    "已启用 Freefall MCP 桌面能力。涉及屏幕观察、后台 GUI 操作、点击输入与桌面端到端验收时，优先派发 `qa`（桌面操作单实例串行，避免多会话并发争抢屏幕与焦点）；`frontend`/`devops` 可按需只读观察界面或上线后桌面状态。",
-  ].join("\n");
+  const enabled = buildCommanderPrompt({ preset, enableFreefallMcp: true });
+  const section = enabled.slice(enabled.indexOf("### 桌面操作"), enabled.indexOf("\n### 补充指令"));
+  assert.match(section, /team_get_roster.*角色容量.*同目标同授权.*1 个 `qa`.*前置条件.*成功证据.*清理/);
+  assert.match(section, /禁拆检查点.*跨工作区.*排队.*原生 Freefall.*独立浏览器.*模拟.*分别计分.*只读.*避让/);
+  assert.ok(section.split("\n")[1].length <= 190);
   assert.equal(buildCommanderPrompt({ preset, enableFreefallMcp: true }), prompt.replace("### 补充指令", `${section}\n### 补充指令`));
   const noExtra = { ...preset, commanderExtraInstructions: "" };
   assert.equal(buildCommanderPrompt({ preset: noExtra, enableFreefallMcp: true }), `${buildCommanderPrompt({ preset: noExtra })}\n${section}`);
@@ -279,12 +281,15 @@ test("Freefall operators receive observation, background tasks, input and verifi
     const member = { ...qa, roleId };
     const prompt = buildSubagentRolePrompt({ preset, member, enableFreefallMcp: true });
     assert.ok(prompt.includes(`${member.rolePrompt}\n### 桌面操作（Freefall MCP）`));
-    assert.match(prompt, /freefall_\*.*Magpie.*freefall__freefall_\*.*call_mcp_tool.*freefall_observe.*no screen frame.*就绪后重试/);
-    assert.match(prompt, /freefall_observe.*JPEG.*mode.*tasks.*freefall_decide.*无副作用.*断言.*选择.*打分/);
-    assert.match(prompt, /dry-run.*background.*freefall_run_task.*freefall_task_status.*freefall_tasks.*freefall_stop/);
-    assert.match(prompt, /仅在应用显式授权时.*drive.*空闲时.*freefall_set_mode/);
-    assert.match(prompt, /短步鼠标.*freefall_point.*freefall_act.*坐标.*JPEG 像素/);
-    assert.match(prompt, /关键操作后.*freefall_observe.*freefall_decide.*验证画面变化.*严禁盲操作.*串行.*焦点。\n### 执行与回报/);
+    assert.match(prompt, /team_desktop_qa_lock.*acquire.*跨工作区.*retryAfterMs.*FIFO/);
+    assert.match(prompt, /freefall_\*.*Magpie.*freefall__freefall_\*.*run_code.*缺必需工具/);
+    assert.match(prompt, /freefall_tasks.*freefall_observe.*background.*Private mode.*合成标记.*独立浏览器.*已选中.*禁保存/);
+    assert.match(prompt, /prepare_submit.*消耗许可.*只调用一次 freefall_run_task.*"mode":"background".*Terra.*Luna.*bind_task.*响应未知禁重发/);
+    assert.match(prompt, /禁止逐帧指挥.*切 drive.*绕过确认.*付款.*权限/);
+    assert.match(prompt, /截止时间.*freefall_task_status.*2s→3s→5s→8s→10s.*renew.*50s.*freefall_tasks.*check_stop.*allowed=true.*freefall_stop.*接管.*冻结/);
+    assert.match(prompt, /重新 freefall_observe.*freefall_decide.*done.*中间检查点.*禁止.*倒推.*retry.*重试一次.*未知步骤.*freefall_act.*完全空闲/);
+    assert.match(prompt, /脱敏报告 passed\/failed\/blocked\/unverified.*task_id.*分别计分.*清理.*焦点.*release/);
+    assert.doesNotMatch(prompt, /freefall_set_mode|freefall_point|dry-run/);
     assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent|notifyOnFinish: true|### 桌面观察/);
   }
 });
@@ -295,8 +300,8 @@ test("Freefall observers use read-only tools and refer desktop actions to QA", (
     const member = preset.members.find((item) => item.roleId === roleId) ?? { ...preset.members[0], roleId };
     const prompt = buildSubagentRolePrompt({ preset, member, enableFreefallMcp: true });
     assert.ok(prompt.includes(`${member.rolePrompt}\n### 桌面观察（Freefall MCP）`));
-    assert.match(prompt, /freefall_observe.*freefall_decide.*Magpie.*freefall__freefall_\*.*call_mcp_tool.*只读.*界面渲染.*上线后/);
-    assert.match(prompt, /点击输入.*后台驱动.*GUI 端到端.*指挥派发 `qa` 串行.*焦点。\n### 执行与回报/);
+    assert.match(prompt, /freefall_observe.*freefall_decide.*只读.*隔离.*避让.*隐私.*禁止保存或转发.*指挥派发 `qa` 串行/);
+    assert.doesNotMatch(prompt, /team_desktop_qa_lock|team_get_roster|create_agent/);
     assert.doesNotMatch(prompt, /### 桌面操作|freefall_(run_task|task_status|tasks|stop|point|act|set_mode)|drive/);
   }
 });
@@ -440,4 +445,14 @@ test("the child reports completion through Paseo and disables callbacks on neces
   assert.match(prompt, /单向回报防死循环.*直接输出最终汇报并结束本轮.*Paseo 自动回传指挥.*无需再用 `send_agent_prompt` 发回执/);
   assert.match(prompt, /中途确需向指挥发进度、阻塞或询问.*`send_agent_prompt` 必须显式传 `notifyOnFinish: false`/);
   assert.match(prompt, /无新任务的确认或收尾.*直接结束本轮.*不回复/);
+});
+
+test("Freefall off retains the exact v0.6.3 commander and child prompt bytes", () => {
+  const hashes = ["9e23d72a2aa305cea78f92433d6b5c6f6b7cceb6336d2d6809c440160706b77a",
+    "c809cc97e5b06dbde6af75a8cb71f8507401970e416407eca2c73e0c3eea944e"];
+  for (const [index, preset] of createDefaultPresets().entries()) {
+    const args = { preset, enableFreefallMcp: false };
+    const prompts = [buildCommanderPrompt(args), ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
+    assert.equal(createHash("sha256").update(JSON.stringify(prompts)).digest("hex"), hashes[index]);
+  }
 });

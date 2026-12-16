@@ -1,5 +1,7 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { planDesktopQaDispatch, resolveFreefallRoleTier } from "../shared/freefall-qa.ts";
+import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent, WorkspaceTeamAgentSchema } from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
@@ -126,12 +128,13 @@ async function listTeamAgents(
   commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { enabled, affectedRoles, signal, catalogProviders, panelWorkspaceId }: {
+  { enabled, affectedRoles, signal, catalogProviders, panelWorkspaceId, desktopOperators }: {
     enabled: boolean;
     affectedRoles?: ReadonlySet<string>;
     signal?: AbortSignal;
     catalogProviders: readonly ProviderCatalogEntry[];
     panelWorkspaceId?: string | null;
+    desktopOperators?: Set<string>;
   },
 ) {
   try {
@@ -141,6 +144,10 @@ async function listTeamAgents(
         const view = toWorkspaceTeamAgent(agent, panelWorkspaceId);
         const { roleId } = view;
         if (!roleId) return [];
+        if (desktopOperators && agent.metadata?.[METADATA_KEYS.teamEnabled] !== false &&
+            resolveFreefallRoleTier(resolveSubagentRoleId({ labels: agent.labels, metadata: agent.metadata }) ?? "") === "operator") {
+          desktopOperators.add(agent.id);
+        }
         const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders) : null;
         if (affectedRoles && (!plan || !affectedRoles.has(roleId))) return [];
         if (plan && isBusyAgentStatus(view.status)) {
@@ -228,13 +235,17 @@ async function buildRosterResult(
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[],
   signal?: AbortSignal,
+  desktopQaCoordinator?: DesktopQaCoordinator,
 ) {
   const { workspaceId, cwd, provider, metadata, labels } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
     settings, workspaceId, cwd, metadata, labels, homeDir,
   });
   const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
-  const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, { enabled, catalogProviders, panelWorkspaceId: workspaceId, signal });
+  const desktopOperators = settings.enableFreefallMcp && desktopQaCoordinator ? new Set<string>() : undefined;
+  const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, {
+    enabled, catalogProviders, panelWorkspaceId: workspaceId, signal, desktopOperators,
+  });
   const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
   for (const { roleId, status } of listing.agents) {
     const counts = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
@@ -254,6 +265,11 @@ async function buildRosterResult(
       responsibilities: item.member.responsibilities,
       createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
     };
+  });
+  const desktopQa = desktopOperators && desktopQaCoordinator?.getRosterSummary(agent.id, workspaceId);
+  const desktopQaDispatch = desktopQa && desktopOperators && planDesktopQaDispatch({
+    members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa,
+    capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
   });
   const text = [
     `## ${preset.name}（\`${presetId}\`）`,
@@ -275,9 +291,15 @@ async function buildRosterResult(
     "",
     "### 指挥所属团队子智能体",
     ...formatTeamAgents(listing),
+    ...(desktopQa ? [
+      "", "### 同机桌面验收",
+      `desktopQa ${JSON.stringify(desktopQa)}`,
+      `同一目标与授权范围的完整场景只派发一个 QA，禁止按检查点拆分。占用时由同一 QA 排队。派发计划 ${JSON.stringify(desktopQaDispatch)}`,
+    ] : []),
   ].join("\n");
   const structuredContent = {
     workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides, ...listing,
+    ...(desktopQa ? { desktopQa, desktopQaDispatch } : {}),
   };
   const snapshot = RosterSnapshotSchema.parse({ ...structuredContent, markdownText: text });
   return { text, structuredContent, snapshot };
@@ -305,6 +327,7 @@ export function createRosterTool(
   homeDir: string,
   catalogCache?: CatalogCache,
   rosterHistory?: Pick<RosterHistory, "record">,
+  desktopQaCoordinator?: DesktopQaCoordinator,
 ) {
   return defineAgentTool({
     name: "team_get_roster",
@@ -317,7 +340,7 @@ export function createRosterTool(
       const current = await Promise.resolve().then(() => paseo.agents.ref(agent.id).refresh()).then((result) => result?.agent).catch(() => undefined);
       const { text, structuredContent, snapshot } = await buildRosterResult(
         paseo, { ...agent, metadata: current ? current.metadata : agent.metadata, labels: current?.labels },
-        getSettings(), homeDir, catalogProviders, signal,
+        getSettings(), homeDir, catalogProviders, signal, desktopQaCoordinator,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };

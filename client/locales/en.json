@@ -30,7 +30,7 @@
       "enforceDefaultsLabel": "Fill member defaults on creation",
       "enforceDefaultsHint": "Applies only when creating sessions with explicit paseo-team-manager.role metadata, filling in omitted model, mode, thinking, and provider options.",
       "enableFreefallMcpLabel": "Enable Freefall MCP computer use",
-      "enableFreefallMcpHint": "Optional host switch (off by default for hosts without Freefall MCP). When enabled, the commander routes GUI/desktop verification to QA, equips QA with screen observation, background tasks, pointer/click input, and verification guidance, and allows read-only screen observation for Frontend and DevOps."
+      "enableFreefallMcpHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock to QA and surfaces desktop occupancy in the roster; the commander dispatches the full verification flow once to a single QA (one background task submission, fresh post-run frame verification to prevent false passes, safe cancellation, and retry of remaining steps without duplicating side effects), while Frontend/DevOps only run on-demand read-only observation on isolated targets and yield when busy."
     },
     "excludedDirs": {
       "listLabel": "Skipped directories",

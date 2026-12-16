@@ -2687,9 +2687,14 @@ describe("Freefall MCP toggle defaults and commander prompt preview", () => {
     assert.equal(promptDefault, promptOff);
     assert.equal(promptOff.includes("### 桌面操作（Freefall MCP）"), false);
     assert.equal(promptOff.includes("Freefall MCP"), false);
+    assert.equal(promptOff.includes("team_get_roster 桌面占用"), false);
+    assert.equal(promptOff.includes("跨工作区占用"), false);
 
     assert.equal(promptOn.includes("### 桌面操作（Freefall MCP）"), true);
-    assert.equal(promptOn.includes("`qa`"), true);
-    assert.equal(promptOn.includes("`frontend`/`devops`"), true);
+    assert.equal(promptOn.includes("team_get_roster 桌面占用"), true);
+    assert.equal(promptOn.includes("只派 1 个 `qa`"), true);
+    assert.equal(promptOn.includes("跨工作区占用时原QA排队"), true);
+    assert.equal(promptOn.includes("原生 Freefall/独立浏览器/模拟分别计分附证"), true);
+    assert.equal(promptOn.includes("`frontend`/`devops`按需只读隔离目标，忙时避让"), true);
   });
 });

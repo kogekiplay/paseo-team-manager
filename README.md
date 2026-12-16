@@ -4,7 +4,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
-- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.6.3, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
+- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.7.0, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
 - **Optional desktop control** — Hosts with Freefall MCP can [delegate desktop tasks to QA](#optional-desktop-control-with-freefall-mcp). This feature is off by default.
 - **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
@@ -18,7 +18,7 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-In the v0.6.3 full-stack test with Freefall disabled, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,054 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,153 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,732 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
+In the v0.7.0 full-stack test with Freefall disabled, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,054 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,153 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,732 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
@@ -70,15 +70,24 @@ After each key modeling, material or lighting change, render multiple angles or 
 
 ## Optional desktop control with Freefall MCP
 
-To enable Computer Use, connect Freefall MCP on the host directly (`freefall_*`) or through Magpie (`freefall__freefall_*` or `call_mcp_tool`), then set the host team setting `enableFreefallMcp` to `true`. It defaults to `false`, including for existing v8 settings. With it off, the plugin requires no Freefall installation and adds no prompt text.
+**v0.7.0 sends one complete acceptance scenario to one QA session.** Connect Freefall on the host and set the host team setting `enableFreefallMcp` to `true`. It defaults to `false`, including for existing v8 settings. With it off, prompts and roster results stay unchanged, no desktop tool is attached and no lock timer runs.
 
-The Commander assigns desktop work to one QA agent at a time to avoid competing for screen focus. QA can observe the screen, run background tasks, click and type, and verify each key action against the resulting screen. QA starts with `dry-run` or `background` and uses `drive` only with explicit app authorization.
+1. The Commander checks `team_get_roster` for live capacity, `desktopQa` occupancy and `desktopQaDispatch`. Reuse a matching idle QA or create one when a slot is available. Give that QA the entire flow for one target and authorization scope. Include the app and page, synthetic marker and data, prerequisites, ordered actions, side effects, checkpoints, visible evidence, prohibitions, stop conditions and cleanup.
+2. A child with a trusted operator label or metadata uses `team_desktop_qa_lock`. All teams and workspaces on one Paseo host share one FIFO queue. Call `acquire`, wait via `status` at `retryAfterMs` if queued, then `renew` every 30 seconds while working. Leases last 120 seconds. Frontend and DevOps may observe only isolated targets and must yield to active tasks.
+3. Discover the direct `freefall_*` tools or Magpie’s `freefall__freefall_*` tools, including named routes through `run_code`. Check `freefall_tasks` for idle state before `freefall_observe`. Require background mode, Private mode bound to the test app and a matching synthetic marker. Web tests require a dedicated browser app with only the selected test tab. Stop on a wrong, blank, private or inaccessible frame. Never save or relay unrelated content.
+4. Use `prepare_submit` once. It consumes the permit before returning `freefallRunTaskParams`. Pass just `mode: "background"` and the complete `text` to `freefall_run_task`. This keeps the host’s Terra planner and Luna decider. Bind the numeric task ID immediately with `bind_task`. An unknown response consumes the permit. Never resubmit automatically or direct individual clicks.
+5. Poll `freefall_task_status` after 2, 3, 5, 8 and then 10 seconds up to a fixed deadline. On timeout or a target change, refresh the task list and call `check_stop`. Stop only the sole matching task when authorized. User takeover freezes automation. After diagnosing a block, one retry may include only confirmed unexecuted, safe steps in the same scope.
+6. Obtain a fresh final frame and verify visible assertions with `freefall_decide` or equivalent evidence. Each intermediate checkpoint needs its own evidence. Always `release` on completion, failure or cancellation. Attach a redacted `report` for checkpoint verdicts, coverage and separate native Freefall, isolated-browser and simulated scores. Clean up only resources created for this run and restore mode and focus when safe.
 
-Frontend and DevOps receive read-only instructions for checking rendering and post-deployment state. They refer interactive workflows to QA. Other built-in roles, including the Blender team, receive no extra prompt tokens. The switch changes instructions only. The host controls tool access and the plugin does not lock the desktop.
+The lock coordinates cooperating agents in one host plugin instance. QA calls Freefall directly. Other processes can still operate the desktop, so each new owner must independently verify idle state. The plugin never stops another task on lease expiry or unload.
+
+**Verification.** Run `npm run typecheck`, `npm test` and `git diff --check`. The automated suite covers 11 scenarios — single-QA dispatch, single submission, cross-workspace exclusion, missing tools, wrong targets, invisible background tabs, timeout, safe cancellation, user takeover, false success and retries without duplicate side effects. These tests use synthetic inputs. A live FixtureApp run requires an isolated device target.
+
+**Rollback.** Finish or safely cancel the current QA task and confirm Freefall is idle. Disable `enableFreefallMcp` and reopen the sessions to remove the tool and instructions. To roll back the package, reinstall v0.6.3 and reload the plugin with the switch off. Both versions use settings v8.
 
 ## Settings migration
 
-v0.6.3 keeps settings schema **v8**. The v7 → v8 migration appends `default-3d-modeling` once if its ID is missing, ignoring case. It preserves the selected default, preset order, customized members, parallel limits, model pools and session override fingerprints. A DevOps role removed in v7 stays removed. Deleting the Blender preset after upgrading to v8 also persists.
+v0.7.0 keeps settings schema **v8**. The v7 → v8 migration appends `default-3d-modeling` once if its ID is missing, ignoring case. It preserves the selected default, preset order, customized members, parallel limits, model pools and session override fingerprints. A DevOps role removed in v7 stays removed. Deleting the Blender preset after upgrading to v8 also persists.
 
 Earlier settings still run their original migrations first. The v6 → v7 step adds DevOps only to `default-fullstack` teams missing both `devops` and `ops`. When presets were implicit before v6, the full-stack team keeps its historical limit of one per role. The Blender team always starts with the limits above.
 
@@ -96,7 +105,7 @@ Each role supports a `maxConcurrency` limit from 1 to 6. The earlier v5 → v6 m
 
 Auto-match and fallback inherit Paseo's session permission defaults. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it.
 
-Both lifecycle hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. On Paseo 0.18.x, the create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Paseo 0.17.1 uses directory policy when the request has no workspace ID. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. A role session can inherit enablement from its parent Commander unless it explicitly opts out.
+The create and open hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. On Paseo 0.18.x, the create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Paseo 0.17.1 uses directory policy when the request has no workspace ID. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. A role session can inherit enablement from its parent Commander unless it explicitly opts out.
 
 The host provider catalog caches up to 32 directory scopes and invalidates them when providers change. Automatic selection filters retired Gemini Flash entries and foreign models in Antigravity. When a role has no resolved model, the Commander receives instructions to discover one through `list_providers` and `list_models`.
 

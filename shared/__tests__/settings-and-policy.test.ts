@@ -638,3 +638,32 @@ test("only parent labels identify children and role resolution prefers explicit 
   assert.equal(resolveSubagentRoleId({ labels: { [LABEL_KEYS.role]: " " }, metadata, title }), "qa");
   assert.equal(resolveSubagentRoleId({ metadata: { [METADATA_KEYS.roleId]: false }, title }), "frontend");
 });
+
+test("v1–v8 custom teams preserve model pools, modes, capacity and workspace/session overrides with Freefall off", () => {
+  const member = TeamMemberSchema.parse({
+    id: "my-id", roleId: "my-tester", name: "Custom", provider: "local", model: "preferred",
+    modeId: "explicit", maxConcurrency: 5, features: { trace: true }, rolePrompt: "Custom instructions",
+    additionalModels: [{ provider: "other", model: "fallback", modeId: "explicit-2", thinkingOptionId: "high" }],
+  });
+  const preset = TeamPresetSchema.parse({ id: "custom", name: "My preset", members: [member] });
+  const saved = parseTeamSettings({
+    presets: [preset, modelingPreset], defaultPresetId: preset.id,
+    workspaceOverrides: { "project-A": { enabled: true, presetId: preset.id }, "project-B": { enabled: false } },
+  });
+  const { enableFreefallMcp, ...raw } = saved;
+  const overrides = { "my-tester": { provider: "other", model: "fallback", baseFingerprint: computeMemberConfigFingerprint(member) } };
+  const metadata = { [METADATA_KEYS.memberOverrides]: overrides };
+  assert.equal(teamSettings.version, 8);
+  assert.equal(enableFreefallMcp, false);
+  for (let version = 1; version <= 8; version++) {
+    const settings = parseTeamSettings(migrateTeamSettings(structuredClone(raw), version));
+    assert.deepEqual(settings, saved, "v" + version);
+    const effective = resolveEffectiveTeamConfig({ settings, homeDir, workspaceId: "project-A", metadata });
+    assert.deepEqual(effective.sessionMemberOverrides, overrides);
+    assert.deepEqual(effective.basePreset.members, [member]);
+    assert.equal(effective.preset.members[0].model, "fallback");
+    assert.equal(effective.basePreset.members[0].modeId, "explicit");
+    assert.equal(effective.preset.members[0].modeId, "explicit-2");
+    assert.equal(computeTeamSyncFingerprint(settings), computeTeamSyncFingerprint({ ...settings, enableFreefallMcp: true }));
+  }
+});

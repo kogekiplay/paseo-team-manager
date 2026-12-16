@@ -1,0 +1,376 @@
+import { z } from "zod";
+
+export type FreefallRoleTier = "operator" | "observer";
+
+const freefallOperators = new Set([
+  "qa", "test", "tester", "e2e", "verify", "verification", "gui", "desktop", "computer-use", "automation",
+]);
+const freefallObservers = new Set([
+  "frontend", "ui", "web", "client", "mobile", "ux", "devops", "ops", "sre", "deploy", "release", "infra",
+]);
+
+export function resolveFreefallRoleTier(roleId: string): FreefallRoleTier | null {
+  const role = roleId.trim().toLowerCase();
+  if (freefallOperators.has(role)) return "operator";
+  if (freefallObservers.has(role)) return "observer";
+  return null;
+}
+
+const field = z.string().trim().min(1);
+const checklist = z.array(field).min(1);
+const uniqueIds = (items: { id: string }[]) => new Set(items.map(({ id }) => id)).size === items.length;
+const browser = {
+  isolatedBrowserApp: z.boolean().optional(),
+  openTabCount: z.int().nonnegative().optional(),
+  targetTabSelected: z.boolean().optional(),
+};
+export const DesktopQaScenarioSchema = z.strictObject({
+  scenarioId: field,
+  authorizationScope: field,
+  target: z.strictObject({
+    channel: z.enum(["native-freefall", "isolated-browser", "simulated"]),
+    appName: field,
+    appVersion: field.optional(),
+    pageIdentifier: field.optional(),
+    syntheticMarker: field,
+    privateModeBound: z.boolean(),
+    ...browser,
+  }),
+  preconditions: checklist,
+  syntheticData: checklist,
+  steps: z.array(z.strictObject({ id: field, description: field, hasSideEffect: z.boolean() }))
+    .min(1).refine(uniqueIds, "Duplicate step ID"),
+  checkpoints: z.array(z.strictObject({ id: field, description: field, requiredEvidence: checklist }))
+    .min(1).refine(uniqueIds, "Duplicate checkpoint ID"),
+  forbiddenActions: checklist,
+  stopConditions: checklist,
+  cleanupSteps: z.array(field),
+});
+export type DesktopQaScenario = z.infer<typeof DesktopQaScenarioSchema>;
+
+export interface DesktopQaSummary {
+  state: "idle" | "held" | "waiting-external" | "recovering";
+  queueLength: number;
+  ownedByCurrentTeam: boolean;
+  occupiedByOtherWorkspace: boolean;
+}
+
+export function planDesktopQaDispatch({ members, agents, desktopQa, capacityKnown = true }: {
+  members: readonly { roleId: string; availableSlots: number }[];
+  agents: readonly { agentId: string; roleId: string; status: string; syncStatus?: string | null; isExternalWorktree?: boolean }[];
+  desktopQa: DesktopQaSummary;
+  capacityKnown?: boolean;
+}) {
+  const roles = members.filter(({ roleId }) => resolveFreefallRoleTier(roleId) === "operator");
+  const available = roles.filter(({ availableSlots }) => availableSlots > 0);
+  const role = available.find(({ roleId }) => roleId === "qa") ?? available[0];
+  if (!capacityKnown || !role) return { action: "wait", reason: "capacity", count: 0 } as const;
+  const idle = agents.find((agent) => agent.status === "idle" && !agent.isExternalWorktree &&
+    (!agent.syncStatus || agent.syncStatus === "in-sync") && available.some(({ roleId }) => roleId === agent.roleId));
+  const assignment = { roleId: idle?.roleId ?? role.roleId, agentId: idle?.agentId ?? null };
+  if (desktopQa.state !== "idle" || desktopQa.queueLength) {
+    return { action: "queue", reason: "desktop-busy", count: 0, ...assignment } as const;
+  }
+  return { action: idle ? "reuse" : "create", count: 1, ...assignment } as const;
+}
+
+export const requiredFreefallTools = [
+  "freefall_tasks", "freefall_observe", "freefall_run_task", "freefall_task_status", "freefall_decide", "freefall_stop",
+] as const;
+export const FreefallCapabilitiesSchema = z.array(z.union([
+  field, z.strictObject({ via: z.literal("run_code"), name: field }),
+]));
+
+export function validateFreefallCapabilities(capabilities: z.infer<typeof FreefallCapabilitiesSchema>) {
+  const discovered = new Set(capabilities.map((tool) =>
+    (typeof tool === "string" ? tool : tool.name).replace(/^(?:mcp__magpie__)?freefall__|^mcp__freefall__/, "")));
+  const missing = requiredFreefallTools.filter((name) => !discovered.has(name));
+  return { ready: missing.length === 0, missing };
+}
+
+const taskIdSchema = z.int().positive();
+const taskSnapshot = { activeTaskIds: z.array(taskIdSchema), unknownPendingCommands: z.boolean() };
+export const DesktopQaPreflightSchema = z.strictObject({
+  ...taskSnapshot,
+  mode: field,
+  frameSeq: z.int().nonnegative(),
+  blankFrame: z.boolean(),
+  fullScreenPrivacy: z.boolean(),
+  missingPermissions: z.boolean(),
+  errorLabel: z.boolean(),
+  privateModeBound: z.boolean(),
+  appName: z.string(),
+  pageIdentifier: z.string().optional(),
+  syntheticMarker: z.string().optional(),
+  userTakeover: z.boolean().optional(),
+  ...browser,
+});
+type Preflight = z.infer<typeof DesktopQaPreflightSchema>;
+
+export function validateDesktopQaPreflight({ target }: DesktopQaScenario, observation: Preflight) {
+  if (observation.userTakeover) return { ready: false, blocked: "user-takeover" } as const;
+  if (observation.activeTaskIds.length || observation.unknownPendingCommands) {
+    return { ready: false, blocked: "external-task-active" } as const;
+  }
+  if (observation.mode !== "background") return { ready: false, blocked: "background-required" } as const;
+  if (observation.blankFrame || observation.fullScreenPrivacy || observation.missingPermissions || observation.errorLabel) {
+    return { ready: false, blocked: "invalid-frame" } as const;
+  }
+  if (!target.privateModeBound || !observation.privateModeBound || observation.appName !== target.appName ||
+      (target.pageIdentifier && target.pageIdentifier !== observation.pageIdentifier) ||
+      observation.syntheticMarker !== target.syntheticMarker) {
+    return { ready: false, blocked: "target-mismatch" } as const;
+  }
+  if (target.channel === "isolated-browser" && (!observation.isolatedBrowserApp || observation.openTabCount !== 1 ||
+      !observation.targetTabSelected || target.isolatedBrowserApp === false || target.targetTabSelected === false ||
+      (target.openTabCount !== undefined && target.openTabCount !== 1))) {
+    return { ready: false, blocked: "background-tab-invisible" } as const;
+  }
+  return { ready: true } as const;
+}
+
+export const desktopQaPollDelaysMs = [2000, 3000, 5000, 8000, 10000] as const;
+
+export function nextDesktopQaPollDelayMs(poll: number, nowMs: number, deadlineMs: number) {
+  const remaining = deadlineMs - nowMs;
+  if (!Number.isFinite(remaining) || remaining <= 0 || !Number.isSafeInteger(poll) || poll < 0) {
+    return { timedOut: true } as const;
+  }
+  const delay = desktopQaPollDelaysMs[Math.min(poll, desktopQaPollDelaysMs.length - 1)];
+  return { timedOut: false, delayMs: Math.min(delay, remaining) } as const;
+}
+
+export interface DesktopQaIdentity {
+  ownerAgentId: string;
+  turnId: string | null;
+  leaseToken: string;
+  generation: number;
+  scenarioId: string;
+}
+
+export const DesktopQaRetrySchema = z.strictObject({
+  blockedTaskId: taskIdSchema,
+  diagnosis: field,
+  authorizationScope: field,
+  steps: z.array(z.strictObject({
+    id: field, status: z.enum(["executed", "not-executed", "unknown"]), safeToRetry: z.boolean(),
+  })).min(1).refine(uniqueIds),
+});
+type Retry = z.infer<typeof DesktopQaRetrySchema>;
+
+export interface DesktopQaRunState extends DesktopQaIdentity {
+  phase: "ready" | "submit-unknown" | "running" | "blocked" | "user-takeover";
+  submissions: number;
+  taskId: number | null;
+  previousTaskId: number | null;
+  boundAtMs: number | null;
+  scenario: DesktopQaScenario | null;
+}
+
+export function createDesktopQaRunState(identity: DesktopQaIdentity): DesktopQaRunState {
+  return {
+    ...identity, phase: "ready", submissions: 0, taskId: null, previousTaskId: null, boundAtMs: null, scenario: null,
+  };
+}
+
+export function planRemainingDesktopQaRetry(state: DesktopQaRunState, retry: Retry) {
+  const { scenario } = state;
+  if (state.phase !== "blocked" || state.submissions !== 1 || !scenario || !retry.diagnosis.trim() ||
+      state.taskId !== retry.blockedTaskId || scenario.authorizationScope !== retry.authorizationScope) {
+    return { allowed: false, reason: "retry-not-authorized" } as const;
+  }
+  const progress = new Map(retry.steps.map((entry) => [entry.id, entry]));
+  if (progress.size !== retry.steps.length || progress.size !== scenario.steps.length ||
+      scenario.steps.some(({ id }) => !progress.has(id))) {
+    return { allowed: false, reason: "incomplete-progress" } as const;
+  }
+  const steps = scenario.steps.filter(({ id }) => {
+    const entry = progress.get(id)!;
+    return entry.status === "not-executed" && entry.safeToRetry;
+  });
+  if (!steps.length) return { allowed: false, reason: "no-safe-steps" } as const;
+  return { allowed: true, steps } as const;
+}
+
+type DesktopQaEvent =
+  | { type: "prepare-submit"; scenario: DesktopQaScenario; retry?: Retry }
+  | { type: "submit-unknown" | "user-takeover" | "blocked" }
+  | { type: "bind-task"; taskId: number; nowMs: number };
+
+export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEvent): {
+  state: DesktopQaRunState;
+  blocked?: string;
+  freefallRunTaskParams?: { mode: "background"; text: string };
+} {
+  if (event.type === "user-takeover") return { state: { ...state, phase: "user-takeover" } };
+  if (state.phase === "user-takeover") return { state, blocked: state.phase };
+  switch (event.type) {
+    case "prepare-submit": {
+      const { scenario, retry } = event;
+      if (state.scenarioId !== scenario.scenarioId) return { state, blocked: "scenario-mismatch" };
+      let steps = scenario.steps;
+      if (retry) {
+        // Both scenarios are normalized by the same strict schema. Pin all fields, including the action text.
+        if (JSON.stringify(state.scenario) !== JSON.stringify(scenario)) return { state, blocked: "scenario-changed" };
+        const plan = planRemainingDesktopQaRetry(state, retry);
+        if (!plan.allowed) return { state, blocked: plan.reason };
+        steps = plan.steps;
+      } else if (state.phase !== "ready" || state.submissions !== 0) {
+        return { state, blocked: "permit-consumed" };
+      }
+      // Reserve synchronously, before returning anything the caller can submit. Only a real ID resolves uncertainty.
+      return {
+        state: {
+          ...state, phase: "submit-unknown", scenario, submissions: state.submissions + 1,
+          previousTaskId: state.taskId, taskId: null, boundAtMs: null,
+        },
+        freefallRunTaskParams: {
+          mode: "background",
+          text: (retry ? "仅执行剩余安全步骤，禁止重做此前操作。" : "只在指定隔离目标执行。") +
+            "仅按 steps 顺序各执行一次，逐项记录可见证据。遇目标不符、意外确认或权限不足立即停止。" +
+            JSON.stringify({ ...scenario, steps }),
+        },
+      };
+    }
+    case "submit-unknown":
+      return state.phase === "submit-unknown" ? { state } : { state, blocked: "no-pending-submit" };
+    case "bind-task":
+      if (state.taskId === event.taskId && state.phase === "running") return { state };
+      if (state.phase !== "submit-unknown" || !taskIdSchema.safeParse(event.taskId).success ||
+          event.taskId === state.previousTaskId) return { state, blocked: "invalid-task-binding" };
+      return { state: { ...state, phase: "running", taskId: event.taskId, boundAtMs: event.nowMs } };
+    case "blocked":
+      return state.phase === "running" ? { state: { ...state, phase: "blocked" } } : { state, blocked: "no-running-task" };
+  }
+}
+
+export function canActDesktopQa(state: DesktopQaRunState, observation: z.infer<typeof DesktopQaPreflightSchema>,
+  purpose: "diagnose" | "user-request" | "normal") {
+  return state.phase === "ready" && !observation.userTakeover && !observation.activeTaskIds.length &&
+    !observation.unknownPendingCommands && (purpose === "diagnose" || purpose === "user-request");
+}
+
+export const DesktopQaObservedTasksSchema = z.strictObject({
+  ...taskSnapshot,
+  turnId: field.nullable(),
+  scenarioId: field,
+  generation: z.int().positive(),
+  observedAtMs: z.int().nonnegative(),
+});
+
+export function canStopDesktopQaTask(state: DesktopQaRunState, caller: DesktopQaIdentity,
+  observed: z.infer<typeof DesktopQaObservedTasksSchema>, nowMs: number, userTakeover = false) {
+  if (userTakeover || state.phase === "user-takeover") return { allowed: false, reason: "user-takeover" };
+  if (caller.ownerAgentId !== state.ownerAgentId) return { allowed: false, reason: "owner-mismatch" };
+  if (caller.leaseToken !== state.leaseToken) return { allowed: false, reason: "token-mismatch" };
+  if (!state.turnId || caller.turnId !== state.turnId || observed.turnId !== state.turnId) {
+    return { allowed: false, reason: "turn-mismatch" };
+  }
+  if (caller.scenarioId !== state.scenarioId || observed.scenarioId !== state.scenarioId) {
+    return { allowed: false, reason: "scenario-mismatch" };
+  }
+  if (caller.generation !== state.generation || observed.generation !== state.generation) {
+    return { allowed: false, reason: "generation-mismatch" };
+  }
+  if (state.phase !== "running" || state.boundAtMs === null || !taskIdSchema.safeParse(state.taskId).success) {
+    return { allowed: false, reason: "unbound-task" };
+  }
+  if (!Number.isFinite(observed.observedAtMs) || observed.observedAtMs < state.boundAtMs ||
+      observed.observedAtMs > nowMs || nowMs - observed.observedAtMs > 10_000) {
+    return { allowed: false, reason: "stale-task-list" };
+  }
+  if (observed.unknownPendingCommands !== false) return { allowed: false, reason: "pending-commands" };
+  if (observed.activeTaskIds.length !== 1 || observed.activeTaskIds[0] !== state.taskId) {
+    return { allowed: false, reason: "active-task-mismatch" };
+  }
+  return { allowed: true, reason: "sole-bound-task" };
+}
+
+export const DesktopQaReportSchema = z.strictObject({
+  taskStatus: z.enum(["done", "failed", "blocked", "stopped", "timeout", "unknown"]),
+  toolOk: z.boolean().optional(),
+  postFrameSeq: z.int().nonnegative().optional(),
+  targetMatches: z.boolean(),
+  assertions: z.array(z.strictObject({
+    checkpointId: field,
+    requirement: field,
+    status: z.enum(["passed", "failed", "blocked", "unverified"]),
+    source: z.enum(["frame", "task-record", "app-event"]).optional()
+      .describe("Defaults to frame. Task records and app events are only valid for intermediate checkpoints."),
+    frameSeq: z.int().nonnegative().optional().describe("Required for frame evidence, including the final checkpoint."),
+    evidence: field.optional(),
+  }).refine((item) => (item.source ?? "frame") !== "frame" || item.frameSeq !== undefined, {
+    path: ["frameSeq"], message: "Frame evidence requires frameSeq.",
+    // Report this omission even when a sibling such as requirement is also missing.
+    when: ({ value }) => typeof value === "object" && value !== null && !Array.isArray(value),
+  })),
+});
+
+function redact(value: string) {
+  return value
+    .replace(/\bBearer\s+[\w.+/=-]+/gi, "[redacted]")
+    .replace(/\b(?:[\w-]*token|api[_-]?key|password|secret|access[_-]?key)["']?\s*[:=]\s*["']?[^"'\s,;]+/gi, "[redacted]")
+    .replace(/\b(?:sk-[\w-]{6,}|gh[pousr]_[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[redacted]")
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "[redacted]")
+    .replace(/\+?\d(?:[ ().-]*\d){7,14}/g, "[redacted]");
+}
+
+type Verdict = "passed" | "failed" | "blocked" | "unverified";
+function verdict(statuses: Verdict[]): Verdict {
+  if (statuses.includes("failed")) return "failed";
+  if (statuses.includes("blocked")) return "blocked";
+  return statuses.length && statuses.every((s) => s === "passed") ? "passed" : "unverified";
+}
+
+export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: z.infer<typeof DesktopQaReportSchema> & {
+  preFrameSeq: number; initialFrameSeq?: number; taskId: number; elapsedMs: number;
+}) {
+  const { target, checkpoints } = scenario;
+  const { postFrameSeq, preFrameSeq, targetMatches, taskStatus, assertions } = report;
+  const initialFrameSeq = report.initialFrameSeq ?? preFrameSeq;
+  const fresh = postFrameSeq !== undefined && postFrameSeq > preFrameSeq;
+  const results = checkpoints.map(({ id, requiredEvidence }, index) => {
+    const evidence: string[] = [];
+    const final = index === checkpoints.length - 1;
+    const statuses = requiredEvidence.map((requirement): Verdict => {
+      if (targetMatches !== true) return "blocked";
+      const matches = assertions.filter((item) => {
+        if (item.checkpointId !== id || item.requirement !== requirement) return false;
+        const { source = "frame", frameSeq } = item;
+        if (final) return fresh && source === "frame" && frameSeq === postFrameSeq;
+        if (source === "frame") {
+          return frameSeq !== undefined && frameSeq > initialFrameSeq && postFrameSeq !== undefined && frameSeq < postFrameSeq;
+        }
+        if (source !== "task-record" && source !== "app-event") return false;
+        // A record can arrive with the last frame, but a completion flag alone describes no intermediate event.
+        const detail = item.evidence?.trim();
+        if (!detail || /^(?:done|ok)(?:[\s/,]+(?:done|ok))*[.!。]?$/i.test(detail)) return false;
+        return frameSeq === undefined ||
+          (frameSeq > initialFrameSeq && postFrameSeq !== undefined && frameSeq <= postFrameSeq);
+      });
+      if (matches.length !== 1) return "unverified";
+      const assertion = matches[0];
+      if (assertion.status === "passed") {
+        if (!assertion.evidence?.trim()) return "unverified";
+        evidence.push(redact(assertion.evidence));
+      }
+      return assertion.status;
+    });
+    return { id: redact(id), status: verdict(statuses), evidence };
+  });
+  const completion: Verdict = taskStatus === "failed" ? "failed"
+    : !targetMatches || ["blocked", "stopped", "timeout"].includes(taskStatus) ? "blocked"
+    : fresh && taskStatus === "done" && report.toolOk !== false ? "passed" : "unverified";
+  const scores = {
+    "native-freefall": { passed: 0, total: 0 },
+    "isolated-browser": { passed: 0, total: 0 },
+    simulated: { passed: 0, total: 0 },
+  };
+  scores[target.channel] = { passed: results.filter((item) => item.status === "passed").length, total: results.length };
+  return {
+    status: verdict([completion, ...results.map((item) => item.status)]),
+    channel: target.channel, target: redact([target.appName, target.pageIdentifier].filter(Boolean).join(" / ")),
+    appVersion: target.appVersion ? redact(target.appVersion) : null, elapsedMs: report.elapsedMs, taskId: report.taskId,
+    checkpoints: results, uncovered: results.filter((item) => item.status !== "passed").map(({ id }) => id), scores,
+  };
+}

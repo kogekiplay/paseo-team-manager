@@ -1,3 +1,6 @@
+import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
+import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
+import { requiredFreefallTools } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginHookRequests } from "@getpaseo/plugin/server";
@@ -826,4 +829,165 @@ test("model-only updates look up a unique catalog owner when Auto has no role ma
   const match = readSyncResult(await fixture.update({ roleId: "frontend", model: "claude-sonnet" }));
   assert.equal(match.sessionMemberOverrides.frontend.provider, "antigravity");
   assert.equal(match.sessionMemberOverrides.frontend.model, "claude-sonnet");
+});
+
+test("the desktop tool is appended only for trusted operators, independent from title-based prompt recovery", () => {
+  const values = { ...settings, enableFreefallMcp: true };
+  const desktop = createDesktopQaLockTool(() => values, homeDir, new DesktopQaCoordinator());
+  const open = (patch: Partial<typeof openRequest>, current = values) => applyAgentOpenBefore({
+    ...openRequest, labels: parentLabel, title: "[qa] screen", tools: [tool], ...patch,
+  }, current, tool, homeDir, [], [], null, desktop);
+  const labels = { ...parentLabel, [LABEL_KEYS.role]: "QA" };
+  assert.deepEqual(open({ labels })?.tools, [tool, desktop]);
+  assert.deepEqual(open({ metadata: { [METADATA_KEYS.roleId]: "qa" } })?.tools, [tool, desktop]);
+  assert.deepEqual(open({ labels }, settings)?.tools, [tool]);
+  assert.deepEqual(open({})?.tools, [tool]);
+  assert.match(open({})!.appendSystemPrompt![0], /Freefall MCP/);
+  for (const role of ["frontend", "devops", "backend"]) {
+    assert.deepEqual(open({ labels: { ...parentLabel, [LABEL_KEYS.role]: role } })?.tools, [tool]);
+  }
+  assert.equal(open({ labels, purpose: "history" }), undefined);
+  assert.equal(open({ labels, background: true }), undefined);
+  assert.equal(open({ labels, metadata: { [METADATA_KEYS.teamEnabled]: false } }), undefined);
+});
+
+test("desktop tool refreshes host roles, rejects forged fields and rechecks live settings before granting access", async (t) => {
+  let values = { ...settings, enableFreefallMcp: true };
+  const lock = new DesktopQaCoordinator({ now: () => 100 });
+  t.after(() => lock.dispose());
+  const desktop = createDesktopQaLockTool(() => values, homeDir, lock);
+  const agent = {
+    id: "qa-1", parentAgentId: "commander", provider: "codex", title: "[qa] screen", cwd, workspaceId,
+    background: false, metadata: {},
+  };
+  let labels: Record<string, string> = parentLabel;
+  let metadata: Record<string, string> = {};
+  let onRefresh = () => {};
+  const paseo = { agents: { ref: (id: string) => ({ refresh: async () => {
+    assert.equal(id, agent.id);
+    onRefresh();
+    return { agent: { ...agent, labels, metadata, status: "running" } };
+  } }) } } as unknown as PaseoApi;
+  const call = async (input: object) => {
+    const result = await desktop.execute(input, { agent, signal: new AbortController().signal, paseo });
+    assert.equal(result.text, JSON.stringify(result.structuredContent));
+    return result.structuredContent as {
+      status: string; reason?: string; leaseToken: string; generation: number; turnId: string;
+      allowed?: boolean; actAllowed?: boolean; freefallRunTaskParams?: { mode: string; text: string };
+      report?: { status: string };
+    };
+  };
+  const acquire = { action: "acquire", scenarioId: "case" };
+  assert.equal(desktop.name, "team_desktop_qa_lock");
+  assert.equal((await call({ ...acquire, agentId: "other" })).reason, "invalid-input");
+  assert.equal((await call(acquire)).reason, "operator-required");
+  labels = { ...parentLabel, [LABEL_KEYS.role]: "frontend" };
+  assert.equal((await call(acquire)).reason, "operator-required");
+  labels = parentLabel;
+  metadata = { [METADATA_KEYS.roleId]: "qa" };
+  onRefresh = () => { values = { ...values, enableFreefallMcp: false }; };
+  assert.equal((await call(acquire)).reason, "desktop-qa-disabled");
+  onRefresh = () => { throw new Error("disabled must not read host"); };
+  assert.equal((await call(acquire)).reason, "desktop-qa-disabled");
+  values = { ...values, enableFreefallMcp: true, enabled: false };
+  assert.equal((await call(acquire)).reason, "desktop-qa-disabled");
+  values = { ...values, enabled: true };
+  onRefresh = () => {};
+  lock.onAgentTurnBefore(agent.id, "actual-turn");
+  assert.equal((await call({ ...acquire, turnId: "invented" })).reason, "turn-mismatch");
+  const held = await call(acquire);
+  assert.equal(held.status, "held");
+  assert.equal(held.turnId, "actual-turn");
+  const { leaseToken, generation, turnId } = held;
+  assert.equal((await call({ action: "renew", leaseToken: "invalid" })).status, "blocked");
+  assert.equal((await call({ action: "renew", leaseToken })).status, "held");
+  const scenario = {
+    scenarioId: "case", authorizationScope: "fixture", preconditions: ["Empty"], syntheticData: ["QA-9827"],
+    target: { channel: "native-freefall", privateModeBound: true, syntheticMarker: "QA-9827", appName: "FixtureApp" },
+    steps: [{ id: "1", description: "Check", hasSideEffect: false }],
+    checkpoints: [{ id: "1", description: "Visible", requiredEvidence: ["status"] }],
+    forbiddenActions: ["Send"], stopConditions: ["Wrong target"], cleanupSteps: [],
+  };
+  const preflight = {
+    activeTaskIds: [], unknownPendingCommands: false, mode: "background", appName: "FixtureApp",
+    syntheticMarker: "QA-9827", privateModeBound: true, frameSeq: 1,
+    blankFrame: false, errorLabel: false, missingPermissions: false, fullScreenPrivacy: false,
+  };
+  const status = { action: "status", singleStep: { purpose: "diagnose", scenario, preflight } };
+  assert.equal((await call(status)).actAllowed, true);
+  const capabilities = requiredFreefallTools.map((name) => ({ via: "run_code", name: "freefall__" + name }));
+  const prepare = { action: "prepare_submit", leaseToken, scenario, preflight, capabilities };
+  assert.equal((await call({ ...prepare, capabilities: capabilities.slice(1) })).reason, "missing-tools");
+  assert.equal((await call({ ...prepare, preflight: { ...preflight, screenshot: "no" } })).reason, "invalid-input");
+  assert.equal((await call(prepare)).freefallRunTaskParams?.mode, "background");
+  assert.equal((await call(status)).actAllowed, false);
+  assert.equal((await call(prepare)).reason, "permit-consumed");
+  assert.equal((await call({ action: "bind_task", leaseToken, taskId: "7" })).reason, "invalid-input");
+  assert.equal((await call({ action: "bind_task", leaseToken, taskId: 7 })).status, "held");
+  const observedTasks = {
+    generation, turnId, scenarioId: "case", activeTaskIds: [7], unknownPendingCommands: false, observedAtMs: 100,
+  };
+  assert.equal((await call({ action: "check_stop", leaseToken, observedTasks })).allowed, true);
+  const released = await call({
+    action: "release", leaseToken, externalTaskStillRunning: false,
+    report: { taskStatus: "done", toolOk: true, targetMatches: true, postFrameSeq: 2, assertions: [] },
+  });
+  assert.equal(released.report?.status, "unverified");
+  assert.equal((await call({ action: "status" })).status, "idle");
+});
+
+test("roster offers one trusted idle QA, respects live slots and suppresses all desktop fields when disabled", async (t) => {
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  let values = { ...settings };
+  const cache = { ensureFresh: async () => codexCatalog };
+  const roster = createRosterTool(() => values, homeDir, cache, undefined, lock);
+  const legacy = createRosterTool(() => values, homeDir, cache);
+  const agent = {
+    id: "commander", parentAgentId: null, provider: "codex", title: null, cwd, workspaceId, background: false, metadata: {},
+  };
+  const { resolved } = resolvePresetMembers(settings.presets[0], codexCatalog, agent.provider);
+  const qa = resolved.find((item) => item.member.roleId === "qa")!.member;
+  const child = {
+    ...agent, id: "selected", title: "[qa] tests", labels: { ...parentLabel, [LABEL_KEYS.role]: "qa" },
+    model: qa.model, thinkingOptionId: qa.thinkingOptionId, currentModeId: "auto",
+    status: "idle", updatedAt: "2026-11-23T00:00:00.000Z",
+  };
+  const children = [{ ...child, id: "title-only", labels: parentLabel }, child];
+  const paseo = { agents: { list: async () => ({
+    entries: children.map((agent) => ({ agent })), pageInfo: { nextCursor: null },
+  }) } } as unknown as PaseoApi;
+  const context = { agent, signal: new AbortController().signal, paseo };
+  const call = async () => {
+    const result = await roster.execute({}, context);
+    assert.match(result.text!, /同机桌面验收[\s\S]*完整场景只派发一个 QA/);
+    return result.structuredContent as {
+      desktopQa: { occupiedByOtherWorkspace: boolean }; desktopQaDispatch: { count: number; action: string; agentId: string };
+      members: { roleId: string; availableSlots: number }[];
+    };
+  };
+  const original = await legacy.execute({}, context);
+  assert.deepEqual(await roster.execute({}, context), original);
+  values = { ...values, enableFreefallMcp: true };
+  const plan = await call();
+  assert.deepEqual(plan.desktopQaDispatch, { action: "reuse", roleId: "qa", agentId: "selected", count: 1 });
+  assert.deepEqual(plan.members, (original.structuredContent as typeof plan).members);
+  const external = lock.acquire({
+    ownerAgentId: "private-agent", parentAgentId: "external", workspaceId: "private-path", scenarioId: "secret", turnId: "private-turn",
+  });
+  assert.equal(external.status, "held");
+  const queued = await call();
+  assert.equal(queued.desktopQa.occupiedByOtherWorkspace, true);
+  assert.equal(queued.desktopQaDispatch.action, "queue");
+  const output = JSON.stringify(await roster.execute({}, context));
+  assert.ok(!output.includes(external.leaseToken));
+  assert.doesNotMatch(output, /private-agent|private-path|private-turn|secret/);
+  lock.onAgentEnded("private-agent");
+  children.pop();
+  assert.equal((await call()).desktopQaDispatch.action, "create");
+  const slots = plan.members.find(({ roleId }) => roleId === "qa")!.availableSlots;
+  for (let index = 0; index < slots; index++) children.push({ ...child, id: String(index), status: "running" });
+  assert.equal((await call()).desktopQaDispatch.action, "wait");
+  values = { ...values, enableFreefallMcp: false };
+  assert.deepEqual(await roster.execute({}, context), await legacy.execute({}, context));
 });

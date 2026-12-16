@@ -1,6 +1,7 @@
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
+import { resolveFreefallRoleTier } from "../shared/freefall-qa.ts";
 import { findMemberByRole, isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
@@ -69,6 +70,7 @@ export function applyAgentOpenBefore(
   catalogProviders: readonly ProviderCatalogEntry[] = [],
   driftedSubagents: readonly DriftedSubagentPromptItem[] = [],
   parentEffective?: EffectiveTeamConfig | null,
+  desktopQaTool?: AgentToolDefinition,
 ): PluginHookRequests["agent.open.before"] | undefined {
   if (request.purpose === "history" || request.background) return;
   const { labels, metadata, cwd, workspaceId } = request;
@@ -85,8 +87,12 @@ export function applyAgentOpenBefore(
     const labeledPreset = settings.presets.find((preset) => preset.id === labeledPresetId);
     const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? parentEffective?.presetId ?? effective.presetId);
     if (!match) return;
+    // Historical title fallback is for prompt recovery only.
+    const attachDesktop = settings.enableFreefallMcp && desktopQaTool &&
+      resolveFreefallRoleTier(resolveSubagentRoleId({ labels, metadata }) ?? "") === "operator";
     return {
       ...request,
+      ...(attachDesktop ? { tools: [...request.tools, desktopQaTool] } : {}),
       appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, enableFreefallMcp: settings.enableFreefallMcp })],
     };
   }

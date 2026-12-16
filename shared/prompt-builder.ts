@@ -1,3 +1,5 @@
+import { desktopQaPollDelaysMs, resolveFreefallRoleTier, type FreefallRoleTier } from "./freefall-qa.ts";
+export { resolveFreefallRoleTier, type FreefallRoleTier } from "./freefall-qa.ts";
 import type { ResolvedTeamMember } from "./catalog-defaults.ts";
 import type { ResolvedModelSpec } from "./roster-timeline.ts";
 import type { SubagentSyncPlan } from "./team-sync.ts";
@@ -56,35 +58,20 @@ export interface DriftedSubagentPromptItem extends SubagentSyncPlan {
   syncStatus: "update-in-place" | "replace-provider";
 }
 
-export type FreefallRoleTier = "operator" | "observer";
-
-const freefallOperators = new Set([
-  "qa", "test", "tester", "e2e", "verify", "verification", "gui", "desktop", "computer-use", "automation",
-]);
-const freefallObservers = new Set([
-  "frontend", "ui", "web", "client", "mobile", "ux", "devops", "ops", "sre", "deploy", "release", "infra",
-]);
-
-export function resolveFreefallRoleTier(roleId: string): FreefallRoleTier | null {
-  const role = roleId.trim().toLowerCase();
-  if (freefallOperators.has(role)) return "operator";
-  if (freefallObservers.has(role)) return "observer";
-  return null;
-}
-
 const freefallRoleInstructions: Record<FreefallRoleTier, readonly string[]> = {
   operator: [
     "### 桌面操作（Freefall MCP）",
-    "- 按宿主 MCP 直连 `freefall_*` 或经 Magpie 调用 `freefall__freefall_*` / `call_mcp_tool`。首次 `freefall_observe` 若返回 `no screen frame`，待捕获端就绪后重试。",
-    "- 用 `freefall_observe` 获取最新画面（JPEG）、`mode` 与 `tasks`，用 `freefall_decide` 做无副作用的断言、选择或打分。",
-    "- 优先以 `dry-run` 或 `background` 调用 `freefall_run_task`，用 `freefall_task_status` / `freefall_tasks` 跟踪、`freefall_stop` 中止。仅在应用显式授权时使用 `drive`，空闲时可用 `freefall_set_mode` 切换模式。",
-    "- 短步鼠标操作优先用 `freefall_point`，精确点击和输入序列用 `freefall_act`，坐标以观察返回的 JPEG 像素为准。",
-    "- 每次关键操作后须用 `freefall_observe` 或 `freefall_decide` 验证画面变化，严禁盲操作。桌面操作串行执行，避免争抢屏幕焦点。",
+    '1. 一次写清场景 ID、授权范围、目标应用与页面标识、前置条件、合成数据、有序步骤与副作用、检查点与成功证据、禁止动作、停止条件和清理。先用 team_desktop_qa_lock(action="acquire") 取得同机跨工作区锁，保存租约与轮次。占用则按 retryAfterMs 用 status 等 FIFO，禁止抢占。缺锁不执行。',
+    "2. 动态发现直连 freefall_* 或 Magpie freefall__freefall_*（含 run_code 同名路由）。缺必需工具即阻塞，不编造窗口绑定接口。",
+    "3. 先 freefall_tasks 确认无活动任务或待执行命令，再 freefall_observe 核对 background、Private mode 绑定专用测试应用、页面及合成标记。网页须用独立浏览器应用，仅一个目标标签且已选中，不假设后台标签可见。无关应用、整屏隐私、空帧、错误标签或缺权限立即停止并报告，禁保存或转发无关画面。",
+    '4. team_desktop_qa_lock(action="prepare_submit") 先消耗许可，严格按返回参数只调用一次 freefall_run_task({"mode":"background","text":"<完整场景>"})。省略 provider/decider，沿用本机 Terra 规划与官方 Luna 决策。立即 bind_task 绑定数字 task_id，响应未知禁重发。定位、等待、重规划与逐步风险判断交 Freefall。外层禁止逐帧指挥、逐次点击、自动重提、切 drive、绕过确认、操作生产数据、发消息、付款或改权限。',
+    `5. 设总截止时间，以 freefall_task_status(id=task_id) 按 ${desktopQaPollDelaysMs.map((ms) => ms / 1000 + "s").join("→")} 退避，随后每 10s 轮询，按 renewAfterMs 定期 renew。Magpie run_code 限 50s 且无定时器，勿在单次调用中等待。超时或目标异常先重新查 freefall_tasks，立即用 team_desktop_qa_lock(action="check_stop") 核验仍持有本轮租约、唯一活动任务是自己绑定的 ID 且无未知命令，仅 allowed=true 可 freefall_stop。用户接管立即冻结，禁输入、抢焦点、重提或停止任务，直接 release(reason="user-takeover")，未确认空闲标记 externalTaskStillRunning。`,
+    "6. 结束后重新 freefall_observe 取新帧并确认目标，必要时 freefall_decide 核验可见断言。done/ok 不能单独判通过，中间检查点须有对应证据，禁止由终态倒推。阻塞先保存已验证进度并诊断，仅原授权内可用 prepare_submit 带 retry 和逐步进度重试一次，只执行确认未执行且安全的剩余步骤，剔除已执行或副作用未知步骤。freefall_act 仅限完全空闲时单步定位或用户指定操作，先用 status.singleStep 核准，禁止与整项任务并发。",
+    "7. 脱敏报告 passed/failed/blocked/unverified，列应用版本、目标、耗时、task_id、证据及未覆盖项。原生 Freefall / 独立浏览器 / 模拟测试分别计分。只清理本次创建的测试资源，安全时恢复原模式与焦点，接管后不操作。完成、失败、取消或异常均须 release，附 report，未确认空闲标记 externalTaskStillRunning。",
   ],
   observer: [
     "### 桌面观察（Freefall MCP）",
-    "- 按宿主 MCP 调用 `freefall_observe` / `freefall_decide`（或经 Magpie `freefall__freefall_*` / `call_mcp_tool`），只读观察桌面界面渲染或上线后应用状态。",
-    "- 需要多步桌面点击输入、后台驱动或完整 GUI 端到端验收时，回报指挥派发 `qa` 串行执行，避免并发争抢屏幕焦点。",
+    "- 仅用 freefall_observe / freefall_decide 只读观察已隔离的测试目标。有活动任务时避让，遇无关或隐私画面立即停止，禁止保存或转发。多步桌面操作交指挥派发 `qa` 串行执行。",
   ],
 };
 
@@ -198,7 +185,7 @@ export function buildCommanderPrompt({
   if (enableFreefallMcp) {
     lines.push(
       "### 桌面操作（Freefall MCP）",
-      "已启用 Freefall MCP 桌面能力。涉及屏幕观察、后台 GUI 操作、点击输入与桌面端到端验收时，优先派发 `qa`（桌面操作单实例串行，避免多会话并发争抢屏幕与焦点）；`frontend`/`devops` 可按需只读观察界面或上线后桌面状态。",
+      "先查 team_get_roster 桌面占用和角色容量。同目标同授权全程只派 1 个 `qa`，写全前置条件、应用/页面标识、合成数据、有序步骤、检查点与成功证据、禁令、停止及清理。禁拆检查点或并发。跨工作区占用时原QA排队，禁抢占或停他人任务。原生 Freefall/独立浏览器/模拟分别计分附证。`frontend`/`devops`按需只读隔离目标，忙时避让。",
     );
   }
 

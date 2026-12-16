@@ -124,7 +124,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.equal(zhCN.has("memberModal.modelPickerBack"), false);
   });
 
-  it("includes Freefall MCP toggle keys with non-empty translations in both locales", () => {
+  it("includes Freefall MCP toggle keys with v0.7.0 copy in both locales", () => {
     const freefallKeys = [
       "settings.general.enableFreefallMcpLabel",
       "settings.general.enableFreefallMcpHint",
@@ -135,5 +135,11 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
       assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
     }
+    const enHint = en.get("settings.general.enableFreefallMcpHint") ?? "";
+    const zhHint = zhCN.get("settings.general.enableFreefallMcpHint") ?? "";
+    assert.ok(enHint.includes("team_desktop_qa_lock"));
+    assert.ok(enHint.includes("background"));
+    assert.ok(zhHint.includes("team_desktop_qa_lock"));
+    assert.ok(zhHint.includes("background"));
   });
 });

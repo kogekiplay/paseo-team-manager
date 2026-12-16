@@ -10,6 +10,8 @@ import { createRosterHistory } from "./server/roster-history.ts";
 import { createSettingsCache } from "./server/settings-cache.ts";
 import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "./server/tools.ts";
 import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
+import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
+import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
 
 async function readParentAgent(paseo: HostPaseoApi, parentId: string) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -27,13 +29,16 @@ async function readParentAgent(paseo: HostPaseoApi, parentId: string) {
 export default function contribute(server: PluginServerContext) {
   const homeDir = homedir();
   const cache = createSettingsCache(server);
+  const desktopQaCoordinator = new DesktopQaCoordinator();
+  const desktopQaTool = createDesktopQaLockTool(cache.getSettings, homeDir, desktopQaCoordinator);
   let syncRevision = 0;
   const unsubscribeSettings = cache.subscribe((next, prev) => {
+    if (prev.enabled && prev.enableFreefallMcp && (!next.enabled || !next.enableFreefallMcp)) desktopQaCoordinator.reset();
     if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) syncRevision++;
   });
   const catalogCache = createProviderCatalogCache(homeDir);
   const rosterHistory = createRosterHistory();
-  const rosterTool = createRosterTool(cache.getSettings, homeDir, catalogCache, rosterHistory);
+  const rosterTool = createRosterTool(cache.getSettings, homeDir, catalogCache, rosterHistory, desktopQaCoordinator);
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const commanderTools = [rosterTool, updateMemberModelTool];
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
@@ -55,7 +60,7 @@ export default function contribute(server: PluginServerContext) {
       const parent = !effective.enabled && parentId ? await readParentAgent(context.paseo, parentId) : null;
       const currentSettings = cache.getSettings();
       const parentEffective = parent && resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir });
-      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective);
+      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopQaTool);
     }
     if (!effective.enabled) return;
     const providers = await catalogCache.ensureFresh(context.paseo, { cwd: request.cwd });
@@ -70,12 +75,25 @@ export default function contribute(server: PluginServerContext) {
     return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, providers,
       revision === syncRevision ? driftedSubagents : []);
   });
+  const desktopHooks = [
+    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+      const settings = cache.getSettings();
+      if (settings.enabled && settings.enableFreefallMcp && agent.parentAgentId && !agent.background) {
+        desktopQaCoordinator.onAgentTurnBefore(agent.id, turnId);
+      }
+    }),
+    server.addHook("agent.turn.after", async ({ agent, turnId }) => desktopQaCoordinator.onAgentTurnAfter(agent.id, turnId)),
+    server.addHook("agent.close.after", async ({ agent }) => desktopQaCoordinator.onAgentEnded(agent.id)),
+    server.addHook("agent.archive.after", async ({ agent }) => desktopQaCoordinator.onAgentEnded(agent.id)),
+  ];
   registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory);
 
   return async () => {
+    desktopQaCoordinator.dispose();
     const results = await Promise.allSettled([
       Promise.resolve().then(removeCreateHook),
       Promise.resolve().then(removeOpenHook),
+      ...desktopHooks.map((remove) => Promise.resolve().then(remove)),
       Promise.resolve().then(unsubscribeSettings),
       cache.dispose(),
       Promise.resolve().then(() => catalogCache.dispose()),
