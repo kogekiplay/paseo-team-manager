@@ -6,8 +6,16 @@ import type {
   ProviderCatalogEntry,
   WorkspaceTeamAgent,
 } from "../../shared/contracts.ts";
+import {
+  DEFAULT_DESKTOP_QA_SETTINGS,
+  applyDesktopQaPatch,
+  resolveDesktopQaSettings,
+} from "../../shared/desktop-qa-settings.ts";
 import { TEAM_MANAGER_ICON } from "../../shared/icon.ts";
-import { buildCommanderPrompt } from "../../shared/prompt-builder.ts";
+import {
+  buildCommanderPrompt,
+  buildSubagentRolePrompt,
+} from "../../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
   DEFAULT_TEAM_SETTINGS,
@@ -2696,5 +2704,90 @@ describe("Freefall MCP toggle defaults and commander prompt preview", () => {
     assert.equal(promptOn.includes("跨工作区占用时原QA排队"), true);
     assert.equal(promptOn.includes("原生 Freefall/独立浏览器/模拟分别计分附证"), true);
     assert.equal(promptOn.includes("`frontend`/`devops`按需只读隔离目标，忙时避让"), true);
+  });
+
+  it("collaborates via resolveDesktopQaSettings/applyDesktopQaPatch and syncs commander/subagent prompts with desktopQA strategy", () => {
+    const preset = DEFAULT_TEAM_SETTINGS.presets[0];
+
+    // Defaults start disabled with hybrid strategy and standard wait timings
+    assert.deepEqual(DEFAULT_TEAM_SETTINGS.desktopQA, DEFAULT_DESKTOP_QA_SETTINGS);
+    assert.equal(DEFAULT_TEAM_SETTINGS.desktopQA.enabled, false);
+    assert.equal(DEFAULT_TEAM_SETTINGS.desktopQA.strategy, "hybrid");
+    assert.equal(DEFAULT_TEAM_SETTINGS.desktopQA.settleMs, 350);
+    assert.equal(DEFAULT_TEAM_SETTINGS.desktopQA.framePollMs, 80);
+    assert.equal(DEFAULT_TEAM_SETTINGS.desktopQA.frameTimeoutMs, 3000);
+    assert.equal(DEFAULT_TEAM_SETTINGS.desktopQA.maxStepRetries, 1);
+
+    // Legacy enableFreefallMcp=true resolves cleanly when desktopQA is omitted
+    const fromLegacy = resolveDesktopQaSettings({ enableFreefallMcp: true });
+    assert.equal(fromLegacy.enabled, true);
+    assert.equal(fromLegacy.strategy, "hybrid");
+
+    // Sequential patches preserve sibling fields and keep enableFreefallMcp mirrored
+    const step1 = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, {
+      enabled: true,
+      strategy: "fast",
+      settleMs: 600,
+    });
+    assert.equal(step1.enableFreefallMcp, true);
+    assert.equal(step1.desktopQA.enabled, true);
+    assert.equal(step1.desktopQA.strategy, "fast");
+    assert.equal(step1.desktopQA.settleMs, 600);
+    assert.equal(step1.desktopQA.frameTimeoutMs, 3000);
+
+    const step2 = applyDesktopQaPatch(step1, {
+      strategy: "explore",
+      reuseWorkflows: false,
+    });
+    assert.equal(step2.enableFreefallMcp, true);
+    assert.equal(step2.desktopQA.strategy, "explore");
+    assert.equal(step2.desktopQA.settleMs, 600);
+    assert.equal(step2.desktopQA.reuseWorkflows, false);
+
+    const step3 = applyDesktopQaPatch(step2, { enabled: false });
+    assert.equal(step3.enableFreefallMcp, false);
+    assert.equal(step3.desktopQA.enabled, false);
+    assert.equal(step3.desktopQA.strategy, "explore");
+    assert.equal(step3.desktopQA.settleMs, 600);
+
+    // Invalid bounds (frameTimeoutMs <= settleMs) throw during validation
+    assert.throws(() =>
+      applyDesktopQaPatch(step1, { settleMs: 1200, frameTimeoutMs: 1000 }),
+    );
+
+    // Explicit desktopQA.enabled=false suppresses prompt even if enableFreefallMcp=true is passed
+    const suppressedPrompt = buildCommanderPrompt({
+      preset,
+      enableFreefallMcp: true,
+      desktopQA: resolveDesktopQaSettings(step3),
+    });
+    assert.equal(suppressedPrompt.includes("### 桌面操作（Freefall MCP）"), false);
+
+    // Commander prompt reflects desktopQA.strategy dynamically
+    const hybridPrompt = buildCommanderPrompt({
+      preset,
+      desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "hybrid" },
+    });
+    const fastPrompt = buildCommanderPrompt({
+      preset,
+      desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "fast" },
+    });
+    const explorePrompt = buildCommanderPrompt({
+      preset,
+      desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "explore" },
+    });
+    assert.equal(hybridPrompt.includes("按hybrid自动降级"), true);
+    assert.equal(fastPrompt.includes("按fast自动降级"), true);
+    assert.equal(explorePrompt.includes("按explore自动降级"), true);
+
+    // Subagent QA role prompt reflects strategy and settleMs
+    const qaMember = preset.members.find((member) => member.roleId === "qa");
+    assert.ok(qaMember);
+    const qaPrompt = buildSubagentRolePrompt({
+      preset,
+      member: qaMember,
+      desktopQA: resolveDesktopQaSettings(step1),
+    });
+    assert.equal(qaPrompt.includes("策略 fast，settleMs=600"), true);
   });
 });

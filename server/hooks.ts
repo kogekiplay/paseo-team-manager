@@ -1,3 +1,4 @@
+import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
@@ -75,6 +76,7 @@ export function applyAgentOpenBefore(
   if (request.purpose === "history" || request.background) return;
   const { labels, metadata, cwd, workspaceId } = request;
   const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd, metadata, labels, homeDir });
+  const desktopQA = resolveDesktopQaSettings(settings);
   const prompts = request.appendSystemPrompt ?? [];
 
   if (isSubagentLabels(labels)) {
@@ -88,12 +90,12 @@ export function applyAgentOpenBefore(
     const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? parentEffective?.presetId ?? effective.presetId);
     if (!match) return;
     // Historical title fallback is for prompt recovery only.
-    const attachDesktop = settings.enableFreefallMcp && desktopQaTool &&
+    const attachDesktop = desktopQA.enabled && desktopQaTool &&
       resolveFreefallRoleTier(resolveSubagentRoleId({ labels, metadata }) ?? "") === "operator";
     return {
       ...request,
       ...(attachDesktop ? { tools: [...request.tools, desktopQaTool] } : {}),
-      appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, enableFreefallMcp: settings.enableFreefallMcp })],
+      appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled })],
     };
   }
 
@@ -103,7 +105,7 @@ export function applyAgentOpenBefore(
     ...request,
     appendSystemPrompt: [...prompts, buildCommanderPrompt({
       preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
-      enableFreefallMcp: settings.enableFreefallMcp,
+      desktopQA, enableFreefallMcp: desktopQA.enabled,
     })],
     tools: [...request.tools, ...("execute" in commanderTools ? [commanderTools] : commanderTools)],
   };

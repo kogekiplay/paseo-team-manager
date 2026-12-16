@@ -1,3 +1,4 @@
+import { DesktopQaSettingsPatchSchema } from "./desktop-qa-settings.ts";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
@@ -133,6 +134,7 @@ export const previewCommanderPromptInputSchema = z.object({
   workspaceId: z.string().optional(),
   roleId: z.string().optional(),
   enableFreefallMcp: z.boolean().optional(),
+  desktopQA: DesktopQaSettingsPatchSchema.optional(),
 });
 export const previewCommanderPromptOutputSchema = z.object({
   presetId: z.string(),

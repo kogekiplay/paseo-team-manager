@@ -1,8 +1,13 @@
+import {
+  applyDesktopQaPatch, DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaSettingsSchema, downgradeTeamSettingsV9ToV8,
+  resolveDesktopQaSettings,
+} from "../desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefaultPresets, filterActiveSessionMemberOverrides,
-  getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY, migrateTeamSettings, parseTeamSettings, TeamMemberSchema, TeamPresetSchema,
+  getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY, migrateTeamSettings, migrateToV8, parseTeamSettings, TeamMemberSchema, TeamPresetSchema,
+  teamSettings, teamSettingsSchema,
   type SessionMemberOverridesMap,
 } from "../settings.ts";
 
@@ -42,11 +47,11 @@ test("v6 migration repairs case-insensitive role duplicates without claiming res
     })));
   }
   const saved = structuredClone(original);
-  const migrated = migrateTeamSettings(original, 5);
+  const migrated = migrateToV8(original, 5);
   assert.deepEqual(parseTeamSettings(migrated).presets[0].members.map(({ roleId }) => roleId),
     ["backend", "backend-3", "Backend-2", longRole, `${longRole.slice(0, 46)}-2`, "devops"]);
   assert.deepEqual(original, saved);
-  assert.strictEqual(migrateTeamSettings(migrated, 5), migrated);
+  assert.strictEqual(migrateToV8(migrated, 5), migrated);
 });
 
 test("v5 migration fills saved members with one while new built-in defaults opt into parallelism", () => {
@@ -55,7 +60,7 @@ test("v5 migration fills saved members with one while new built-in defaults opt 
   const original = { presets: [{ ...preset, members }, { ...preset, id: "custom", members: [
     { ...members[0], maxConcurrency: 4 }, members[1],
   ] }] };
-  const migrated = migrateTeamSettings(original, 5);
+  const migrated = migrateToV8(original, 5);
   assert.deepEqual(migrated, { presets: [
     { ...original.presets[0], members: [
       ...members.slice(0, 3).map((member) => ({ ...member, maxConcurrency: 1 })),
@@ -66,13 +71,13 @@ test("v5 migration fills saved members with one while new built-in defaults opt 
     modelingPreset,
   ] });
   assert.ok(members.every((member) => !Object.hasOwn(member, "maxConcurrency")));
-  assert.strictEqual(migrateTeamSettings(migrated, 5), migrated);
-  assert.deepEqual(parseTeamSettings(migrateTeamSettings({}, 5)).presets[0].members.map(getMemberMaxConcurrency), [1, 1, 1, 1, 1, 1, 1]);
+  assert.strictEqual(migrateToV8(migrated, 5), migrated);
+  assert.deepEqual(parseTeamSettings(migrateToV8({}, 5)).presets[0].members.map(getMemberMaxConcurrency), [1, 1, 1, 1, 1, 1, 1]);
 });
 
 test("v6 settings using implicit presets keep the current default capacities", () => {
   const original = { showComposerControl: false };
-  const migrated = migrateTeamSettings(original, 6);
+  const migrated = migrateToV8(original, 6);
   assert.strictEqual(migrated, original);
   assert.deepEqual(parseTeamSettings(migrated).presets[0].members, preset.members);
   assert.deepEqual(parseTeamSettings({}).presets[0].members.map(({ roleId, maxConcurrency }) => [roleId, maxConcurrency]), [
@@ -92,12 +97,12 @@ test("v6 migration inserts DevOps after Advisor, then falls back to Frontend or 
   ];
   for (const { members, insertAt } of scenarios) {
     const original = { presets: [{ ...preset, members }, custom] };
-    const migrated = migrateTeamSettings(original, 6) as typeof original;
+    const migrated = migrateToV8(original, 6) as typeof original;
     const saved = members ?? [];
     assert.deepEqual(migrated.presets[0].members, [...saved.slice(0, insertAt), devops, ...saved.slice(insertAt)]);
     assert.strictEqual(migrated.presets[1], custom);
-    assert.strictEqual(migrateTeamSettings(migrated, 6), migrated);
-    assert.deepEqual(migrateTeamSettings(original, 7), { presets: [...original.presets, modelingPreset] });
+    assert.strictEqual(migrateToV8(migrated, 6), migrated);
+    assert.deepEqual(migrateToV8(original, 7), { presets: [...original.presets, modelingPreset] });
   }
 });
 
@@ -108,7 +113,7 @@ test("v6 migration preserves existing DevOps and Ops roles regardless of case", 
       provider: "claude", model: "claude-sonnet", modeId: "plan", features: { trace: true },
     };
     const original = { presets: [{ ...preset, members: [backend, advisor, existing] }] };
-    assert.deepEqual(migrateTeamSettings(original, 6), { presets: [...original.presets, modelingPreset] });
+    assert.deepEqual(migrateToV8(original, 6), { presets: [...original.presets, modelingPreset] });
   }
 });
 
@@ -122,10 +127,10 @@ test("v6 migration reserves DevOps IDs without filling missing saved concurrency
     { ...builtIn, members: [savedBackend, savedFrontend, { ...devops, id: "devops-3" }, reviewer] },
     modelingPreset,
   ] };
-  const migrated = migrateTeamSettings(original, 6);
+  const migrated = migrateToV8(original, 6);
   assert.deepEqual(migrated, expected);
-  assert.deepEqual(migrateTeamSettings(original, 6), expected);
-  assert.strictEqual(migrateTeamSettings(migrated, 6), migrated);
+  assert.deepEqual(migrateToV8(original, 6), expected);
+  assert.strictEqual(migrateToV8(migrated, 6), migrated);
   assert.deepEqual(original, snapshot);
 });
 
@@ -140,7 +145,7 @@ test("capacity changes the team sync fingerprint and preserves model fingerprint
   for (const [member, expectedFingerprint] of samples) {
     const { maxConcurrency: _maxConcurrency, ...legacy } = member;
     const oldSettings = { presets: [{ ...preset, members: [legacy] }] };
-    const upgraded = parseTeamSettings(migrateTeamSettings(oldSettings, 5));
+    const upgraded = parseTeamSettings(migrateToV8(oldSettings, 5));
     const latest = parseTeamSettings({ presets: [{ ...preset, members: [{ ...member, maxConcurrency: 5 }] }] });
     const fingerprint = computeMemberConfigFingerprint(legacy);
     assert.equal(fingerprint, expectedFingerprint);
@@ -150,5 +155,56 @@ test("capacity changes the team sync fingerprint and preserves model fingerprint
       assert.equal(computeMemberConfigFingerprint(parsed.members[0]), fingerprint);
       assert.deepEqual(filterActiveSessionMemberOverrides(parsed, overrides).active, overrides);
     }
+  }
+});
+
+test("v9 preserves the v1–7 pipeline and projects custom v8 values and envelopes without restoring deleted roles", () => {
+  assert.equal(teamSettings.version, 9);
+  for (let version = 1; version < 8; version++) {
+    const old = { presets: [preset], enableFreefallMcp: true };
+    const migrated = migrateTeamSettings(old, version);
+    assert.deepEqual(migrated, { ...migrateToV8(old, version) as object,
+      desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true } });
+    assert.equal(parseTeamSettings(migrated).desktopQA.enabled, true);
+  }
+  for (const enabled of [true, false]) {
+    const original = {
+      defaultPresetId: "custom", excludedDirectories: ["/tmp/private"],
+      workspaceOverrides: { isolated: { enabled: false, presetId: "custom" } },
+      presets: [{ ...preset, id: "custom", members: [
+        { ...backend, roleId: "custom-role", modeId: "prompt", maxConcurrency: 6, model: "custom/model" },
+        advisor,
+      ] }], enableFreefallMcp: enabled,
+    };
+    const upgraded = migrateTeamSettings(original, 8) as typeof original & { desktopQA: typeof DEFAULT_DESKTOP_QA_SETTINGS };
+    assert.deepEqual(upgraded, { ...original, desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled } });
+    assert.equal(upgraded.presets, original.presets);
+    assert.equal(migrateTeamSettings(upgraded, 9), upgraded);
+    assert.deepEqual(downgradeTeamSettingsV9ToV8(upgraded), original);
+    const projected = downgradeTeamSettingsV9ToV8({ version: 9, values: upgraded, revision: 42 });
+    assert.deepEqual(projected, { version: 8, values: original, revision: 42 });
+    assert.deepEqual(migrateTeamSettings(projected.values, projected.version), upgraded);
+  }
+});
+
+test("desktopQA is authoritative and patches never reset unrelated policy or team fields", () => {
+  assert.equal(parseTeamSettings({}).desktopQA.enabled, false);
+  const enabled = parseTeamSettings({ enableFreefallMcp: true });
+  assert.equal(enabled.desktopQA.enabled, true);
+  assert.equal(resolveDesktopQaSettings({ enableFreefallMcp: true }).enabled, true);
+  const changed = applyDesktopQaPatch(enabled, { strategy: "fast", settleMs: 201 });
+  const disabled = applyDesktopQaPatch(changed, { enabled: false });
+  assert.deepEqual(disabled.desktopQA, { ...DEFAULT_DESKTOP_QA_SETTINGS, strategy: "fast", settleMs: 201 });
+  assert.equal(disabled.enableFreefallMcp, false);
+  assert.equal(computeTeamSyncFingerprint(disabled), computeTeamSyncFingerprint(enabled));
+  const conflict = { enableFreefallMcp: true, desktopQA: { enabled: false } };
+  assert.equal(teamSettingsSchema.parse(conflict).enableFreefallMcp, false);
+  assert.equal(parseTeamSettings(conflict).desktopQA.enabled, false);
+  assert.deepEqual(migrateTeamSettings(conflict, 8), { ...conflict, enableFreefallMcp: false });
+  assert.deepEqual(downgradeTeamSettingsV9ToV8(conflict), { enableFreefallMcp: false });
+  for (const patch of [{ frameTimeoutMs: 500, settleMs: 500 }, { framePollMs: 49 }, { framePollMs: 101 },
+    { settleMs: 2001 }, { frameTimeoutMs: 30001 }, { maxDesktopConcurrency: 2 }, { maxStepRetries: 2 },
+    { mode: "foreground" }, { planner: "external" }, { decider: "external" }]) {
+    assert.equal(DesktopQaSettingsSchema.safeParse(patch).success, false);
   }
 });

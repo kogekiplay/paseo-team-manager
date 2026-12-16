@@ -1,3 +1,4 @@
+import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import { requiredFreefallTools } from "../../shared/freefall-qa.ts";
@@ -178,7 +179,7 @@ test("open skips history and background and adds the commander prompt and roster
 
 test("open applies the host Freefall setting to the Commander and only the designated children", () => {
   for (const enableFreefallMcp of [false, true]) {
-    const values = { ...settings, enableFreefallMcp };
+    const values = applyDesktopQaPatch(settings, { enabled: enableFreefallMcp });
     const commander = applyAgentOpenBefore(openRequest, values, tool, homeDir);
     const prompt = commander?.appendSystemPrompt?.[0];
     assert.ok(prompt);
@@ -832,7 +833,7 @@ test("model-only updates look up a unique catalog owner when Auto has no role ma
 });
 
 test("the desktop tool is appended only for trusted operators, independent from title-based prompt recovery", () => {
-  const values = { ...settings, enableFreefallMcp: true };
+  const values = applyDesktopQaPatch(settings, { enabled: true });
   const desktop = createDesktopQaLockTool(() => values, homeDir, new DesktopQaCoordinator());
   const open = (patch: Partial<typeof openRequest>, current = values) => applyAgentOpenBefore({
     ...openRequest, labels: parentLabel, title: "[qa] screen", tools: [tool], ...patch,
@@ -852,7 +853,7 @@ test("the desktop tool is appended only for trusted operators, independent from 
 });
 
 test("desktop tool refreshes host roles, rejects forged fields and rechecks live settings before granting access", async (t) => {
-  let values = { ...settings, enableFreefallMcp: true };
+  let values = applyDesktopQaPatch(settings, { enabled: true });
   const lock = new DesktopQaCoordinator({ now: () => 100 });
   t.after(() => lock.dispose());
   const desktop = createDesktopQaLockTool(() => values, homeDir, lock);
@@ -885,11 +886,11 @@ test("desktop tool refreshes host roles, rejects forged fields and rechecks live
   assert.equal((await call(acquire)).reason, "operator-required");
   labels = parentLabel;
   metadata = { [METADATA_KEYS.roleId]: "qa" };
-  onRefresh = () => { values = { ...values, enableFreefallMcp: false }; };
+  onRefresh = () => { values = applyDesktopQaPatch(values, { enabled: false }); };
   assert.equal((await call(acquire)).reason, "desktop-qa-disabled");
   onRefresh = () => { throw new Error("disabled must not read host"); };
   assert.equal((await call(acquire)).reason, "desktop-qa-disabled");
-  values = { ...values, enableFreefallMcp: true, enabled: false };
+  values = { ...applyDesktopQaPatch(values, { enabled: true }), enabled: false };
   assert.equal((await call(acquire)).reason, "desktop-qa-disabled");
   values = { ...values, enabled: true };
   onRefresh = () => {};
@@ -968,8 +969,11 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   };
   const original = await legacy.execute({}, context);
   assert.deepEqual(await roster.execute({}, context), original);
-  values = { ...values, enableFreefallMcp: true };
+  values = applyDesktopQaPatch(values, { enabled: true });
   const plan = await call();
+  assert.partialDeepStrictEqual(plan.desktopQa, {
+    strategy: "hybrid", settleMs: 350, reuseWorkflows: true, axAdapterAvailable: false,
+  });
   assert.deepEqual(plan.desktopQaDispatch, { action: "reuse", roleId: "qa", agentId: "selected", count: 1 });
   assert.deepEqual(plan.members, (original.structuredContent as typeof plan).members);
   const external = lock.acquire({
@@ -988,6 +992,6 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   const slots = plan.members.find(({ roleId }) => roleId === "qa")!.availableSlots;
   for (let index = 0; index < slots; index++) children.push({ ...child, id: String(index), status: "running" });
   assert.equal((await call()).desktopQaDispatch.action, "wait");
-  values = { ...values, enableFreefallMcp: false };
+  values = applyDesktopQaPatch(values, { enabled: false });
   assert.deepEqual(await roster.execute({}, context), await legacy.execute({}, context));
 });

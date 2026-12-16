@@ -6,7 +6,7 @@ import {
 } from "../policy.ts";
 import {
   applySessionMemberOverridesToPreset, computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefault3dModelingPreset, createDefaultPresets,
-  DEFAULT_TEAM_SETTINGS, filterActiveSessionMemberOverrides, formatProviderModel, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, migrateTeamSettings,
+  DEFAULT_TEAM_SETTINGS, filterActiveSessionMemberOverrides, formatProviderModel, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, migrateTeamSettings, migrateToV8,
   PARENT_AGENT_ID_LABEL, parseSessionMemberOverrides, parseTeamSettings, teamSettings, TeamMemberSchema, TeamPresetSchema,
 } from "../settings.ts";
 
@@ -93,11 +93,11 @@ test("member fingerprints normalize Auto and key order and fit the metadata fiel
 });
 
 test("Freefall defaults off for existing v8 settings and does not change team sync plans", () => {
-  const { enableFreefallMcp, ...legacy } = parseTeamSettings({ defaultPresetId: modelingPreset.id, showComposerControl: false });
+  const { enableFreefallMcp, desktopQA, ...legacy } = parseTeamSettings({ defaultPresetId: modelingPreset.id, showComposerControl: false });
   assert.equal(enableFreefallMcp, false);
-  assert.equal(migrateTeamSettings(legacy, 8), legacy);
+  assert.equal(migrateToV8(legacy, 8), legacy);
   const restored = parseTeamSettings(legacy);
-  assert.deepEqual(restored, { ...legacy, enableFreefallMcp: false });
+  assert.deepEqual(restored, { ...legacy, desktopQA, enableFreefallMcp: false });
   const optedIn = parseTeamSettings({ ...legacy, enableFreefallMcp: true });
   assert.equal(optedIn.enableFreefallMcp, true);
   assert.equal(computeTeamSyncFingerprint(restored), computeTeamSyncFingerprint(optedIn));
@@ -210,13 +210,13 @@ test("session overrides inherit defaults from the exact provider/model pair", ()
 test("the host setting defines the full default team and independent snapshots", () => {
   assert.equal(teamSettings.id, "team");
   assert.equal(teamSettings.scope, "host");
-  assert.equal(teamSettings.version, 8);
+  assert.equal(teamSettings.version, 9);
   assert.equal(teamSettings.migrate, migrateTeamSettings);
   assert.deepEqual(parseTeamSettings({}), DEFAULT_TEAM_SETTINGS);
   const { defaultPresetId, presets: [preset], ...settings } = DEFAULT_TEAM_SETTINGS;
   assert.deepEqual(settings, {
     enabled: true, autoApplyToNewTopLevelAgents: true, showComposerControl: true,
-    enforceMemberDefaultsOnCreate: true, enableFreefallMcp: false, excludedDirectories: [], workspaceOverrides: {},
+    enforceMemberDefaultsOnCreate: true, desktopQA: DEFAULT_TEAM_SETTINGS.desktopQA, enableFreefallMcp: false, excludedDirectories: [], workspaceOverrides: {},
   });
   assert.equal(defaultPresetId, "default-fullstack");
   assert.equal(preset.id, defaultPresetId);
@@ -291,10 +291,10 @@ test("v7 adds only the Blender team, preserving a deleted DevOps role, custom de
   const original = { defaultPresetId: custom.id, presets: [saved, custom], workspaceOverrides: { repo: { presetId: saved.id } } };
   const snapshot = structuredClone(original);
   const overrides = { backend: { provider: "claude", model: "second", baseFingerprint: computeMemberConfigFingerprint(backend) } };
-  const migrated = migrateTeamSettings(original, 7);
+  const migrated = migrateToV8(original, 7);
   assert.deepEqual(migrated, { ...snapshot, presets: [...snapshot.presets, modelingPreset] });
   assert.deepEqual(original, snapshot);
-  assert.strictEqual(migrateTeamSettings(migrated, 7), migrated);
+  assert.strictEqual(migrateToV8(migrated, 7), migrated);
   const settings = parseTeamSettings(migrated);
   assert.equal(resolveEffectiveTeamConfig({ settings }).presetId, custom.id);
   const effective = resolveEffectiveTeamConfig({ settings, workspaceId: "repo", metadata: { [METADATA_KEYS.memberOverrides]: overrides } });
@@ -313,19 +313,19 @@ test("older settings keep a customized Blender preset in place and v8 never rein
     const original = { defaultPresetId: id, presets: [custom, fullstack] };
     const snapshot = structuredClone(original);
     for (const version of [1, 5, 6, 7]) {
-      assert.deepEqual(migrateTeamSettings(original, version), snapshot);
+      assert.deepEqual(migrateToV8(original, version), snapshot);
     }
-    assert.strictEqual(migrateTeamSettings(original, 7), original);
+    assert.strictEqual(migrateToV8(original, 7), original);
   }
   const current = { presets: [fullstack] };
-  for (const version of [8, 9]) assert.strictEqual(migrateTeamSettings(current, version), current);
-  for (const invalid of [null, [], "broken", { presets: null }]) assert.strictEqual(migrateTeamSettings(invalid, 7), invalid);
+  for (const version of [8, 9]) assert.strictEqual(migrateToV8(current, version), current);
+  for (const invalid of [null, [], "broken", { presets: null }]) assert.strictEqual(migrateToV8(invalid, 7), invalid);
 });
 
 test("implicit presets preserve pre-v6 full-stack limits and always use the Blender team's own limits", () => {
   for (const version of [1, 5, 6, 7]) {
     const original = { enabled: false };
-    const migrated = migrateTeamSettings(original, version);
+    const migrated = migrateToV8(original, version);
     if (version >= 6) assert.strictEqual(migrated, original);
     const settings = parseTeamSettings(migrated);
     assert.equal(settings.enabled, false);
@@ -358,7 +358,7 @@ test("settings migration replaces legacy high-cost models while preserving custo
   assert.equal(migrated.presets[0].members[2].model, "auto/gpt-6.1-terra");
   assert.equal((legacy.presets[0].members[0] as { model: string }).model, "auto/gpt-6.2-AsTrA");
   assert.deepEqual(teamSettings.migrate!(legacy, 2), {
-    ...legacy,
+    ...legacy, desktopQA: DEFAULT_TEAM_SETTINGS.desktopQA, enableFreefallMcp: false,
     presets: [...legacy.presets.map((preset) => ({
       ...preset, members: preset.members.map((member) => ({ ...member, additionalModels: [], maxConcurrency: 1 })),
     })), modelingPreset],
@@ -377,7 +377,7 @@ test("v3 settings gain missing model arrays and DevOps while keeping active over
     { ...preset, id: "custom", members: [backend] },
   ] };
   const snapshot = structuredClone(original);
-  const migrated = migrateTeamSettings(original, 3);
+  const migrated = migrateToV8(original, 3);
   assert.deepEqual(migrated, { ...original, presets: [
     { ...original.presets[0], members: [{ ...backend, additionalModels: [] }, explicit, devops] },
     { ...original.presets[1], members: [{ ...backend, additionalModels: [] }] },
@@ -386,7 +386,7 @@ test("v3 settings gain missing model arrays and DevOps while keeping active over
   const override = { provider: "codex", model: "session-model", baseFingerprint: computeMemberConfigFingerprint(backend) };
   assert.deepEqual(filterActiveSessionMemberOverrides(parseTeamSettings(migrated).presets[0], { backend: override }).active, { backend: override });
   assert.deepEqual(original, snapshot);
-  assert.equal(migrateTeamSettings(migrated, 4), migrated);
+  assert.equal(migrateToV8(migrated, 4), migrated);
 });
 
 test("v2 settings add the advisor after frontend and preserve all existing configuration", () => {
@@ -398,13 +398,13 @@ test("v2 settings add the advisor after frontend and preserve all existing confi
   const customPreset = { ...savedPreset, id: "custom" };
   const original = { enabled: false, defaultPresetId: customPreset.id, customSetting: true, presets: [savedPreset, customPreset] };
   const snapshot = structuredClone(original);
-  const migrated = migrateTeamSettings(original, 2);
+  const migrated = migrateToV8(original, 2);
   assert.deepEqual(migrated, { ...original, presets: [
     { ...savedPreset, members: [backend, frontend, advisor, devops, reviewer] }, customPreset, modelingPreset,
   ] });
   assert.deepEqual(original, snapshot);
-  assert.deepEqual(migrateTeamSettings(migrated, 2), migrated);
-  assert.deepEqual(migrateTeamSettings(original, 3), {
+  assert.deepEqual(migrateToV8(migrated, 2), migrated);
+  assert.deepEqual(migrateToV8(original, 3), {
     ...original, presets: [{ ...savedPreset, members: [backend, frontend, devops, reviewer] }, customPreset, modelingPreset],
   });
 });
@@ -414,11 +414,11 @@ test("v2 settings keep an existing customized advisor and append when frontend i
   const [backend, , advisor, devops] = preset.members;
   const existing = { ...advisor, roleId: "AdViSoR", name: "Second opinion", enabled: false, provider: "codex", model: "gpt-5.4" };
   const customized = { presets: [{ ...preset, members: [existing, backend] }] };
-  assert.deepEqual(migrateTeamSettings(customized, 2), {
+  assert.deepEqual(migrateToV8(customized, 2), {
     presets: [{ ...preset, members: [existing, devops, backend] }, modelingPreset],
   });
   const withoutFrontend = { ...preset, members: [backend] };
-  assert.deepEqual(migrateTeamSettings({ presets: [withoutFrontend] }, 2), {
+  assert.deepEqual(migrateToV8({ presets: [withoutFrontend] }, 2), {
     presets: [{ ...withoutFrontend, members: [backend, { ...advisor, maxConcurrency: 1 }, devops] }, modelingPreset],
   });
 });
@@ -430,10 +430,10 @@ test("v2 advisor insertion chooses a stable ID without claiming existing member 
   const other = { ...reviewer, id: "advisor-2" };
   const saved = { ...preset, members: [frontend, architect, other] };
   const original = { presets: [saved] };
-  const migrated = migrateTeamSettings(original, 2);
+  const migrated = migrateToV8(original, 2);
   assert.deepEqual(parseTeamSettings(migrated).presets[0].members, [frontend, { ...advisor, id: "advisor-3", maxConcurrency: 1 }, devops, architect, other]);
   assert.deepEqual(saved.members, [frontend, architect, other]);
-  assert.strictEqual(migrateTeamSettings(migrated, 2), migrated);
+  assert.strictEqual(migrateToV8(migrated, 2), migrated);
 });
 
 test("v4 duplicate member repair reserves existing IDs and preserves single-model fingerprints", () => {
@@ -455,14 +455,14 @@ test("v4 duplicate member repair reserves existing IDs and preserves single-mode
   if (!invalid.success) {
     assert.deepEqual(invalid.error.issues.map(({ path }) => path), [["members", 1, "id"], ["members", 4, "id"]]);
   }
-  const migrated = migrateTeamSettings(original, 4);
+  const migrated = migrateToV8(original, 4);
   const repaired = parseTeamSettings(migrated).presets[0];
   assert.deepEqual(repaired.members.map(({ id }) => id), ["advisor", "advisor-3", "devops", "advisor-2", longId, `${longId.slice(0, 62)}-2`]);
   assert.deepEqual(repaired.members.filter(({ roleId }) => roleId !== devops.roleId).map(computeMemberConfigFingerprint),
     members.map(computeMemberConfigFingerprint));
   assert.deepEqual(original, snapshot);
-  assert.strictEqual(migrateTeamSettings(migrated, 4), migrated);
-  assert.strictEqual(migrateTeamSettings(migrated, 5), migrated);
+  assert.strictEqual(migrateToV8(migrated, 4), migrated);
+  assert.strictEqual(migrateToV8(migrated, 5), migrated);
 });
 
 test("v1 settings migrate legacy models before adding the advisor without mutating the input", () => {
@@ -473,7 +473,7 @@ test("v1 settings migrate legacy models before adding the advisor without mutati
   const savedPreset = { ...preset, members: [oldBackend, frontend, oldReviewer] };
   const legacy = { presets: [savedPreset] };
   const snapshot = structuredClone(legacy);
-  assert.deepEqual(migrateTeamSettings(legacy, 1), {
+  assert.deepEqual(migrateToV8(legacy, 1), {
     presets: [{ ...savedPreset, members: [
       { ...oldBackend, model: "auto/gpt-6.2-sol" }, frontend,
       { ...advisor, maxConcurrency: 1 }, devops, { ...oldReviewer, model: "auto/gpt-6.2-sol" },
@@ -500,7 +500,7 @@ test("v6 migration preserves saved capacities, model pools, and single-session o
     backend: { provider: "codex", model: "session-backend", baseFingerprint: computeMemberConfigFingerprint(single) },
     frontend: { provider: "claude", model: "three", baseFingerprint: computeMemberConfigFingerprint(pooled) },
   };
-  const settings = parseTeamSettings(migrateTeamSettings(original, 6));
+  const settings = parseTeamSettings(migrateToV8(original, 6));
   assert.deepEqual(settings.presets[1], modelingPreset);
   const effective = resolveEffectiveTeamConfig({ settings, metadata: { [METADATA_KEYS.memberOverrides]: overrides } });
   assert.deepEqual(effective.basePreset.members, [single, pooled, advisor, devops, ...onDemand]);
@@ -639,7 +639,7 @@ test("only parent labels identify children and role resolution prefers explicit 
   assert.equal(resolveSubagentRoleId({ metadata: { [METADATA_KEYS.roleId]: false }, title }), "frontend");
 });
 
-test("v1–v8 custom teams preserve model pools, modes, capacity and workspace/session overrides with Freefall off", () => {
+test("v1–v9 custom teams preserve model pools, modes, capacity and workspace/session overrides with Freefall off", () => {
   const member = TeamMemberSchema.parse({
     id: "my-id", roleId: "my-tester", name: "Custom", provider: "local", model: "preferred",
     modeId: "explicit", maxConcurrency: 5, features: { trace: true }, rolePrompt: "Custom instructions",
@@ -650,13 +650,14 @@ test("v1–v8 custom teams preserve model pools, modes, capacity and workspace/s
     presets: [preset, modelingPreset], defaultPresetId: preset.id,
     workspaceOverrides: { "project-A": { enabled: true, presetId: preset.id }, "project-B": { enabled: false } },
   });
-  const { enableFreefallMcp, ...raw } = saved;
+  const { enableFreefallMcp, desktopQA, ...raw } = saved;
   const overrides = { "my-tester": { provider: "other", model: "fallback", baseFingerprint: computeMemberConfigFingerprint(member) } };
   const metadata = { [METADATA_KEYS.memberOverrides]: overrides };
-  assert.equal(teamSettings.version, 8);
+  assert.equal(teamSettings.version, 9);
   assert.equal(enableFreefallMcp, false);
-  for (let version = 1; version <= 8; version++) {
-    const settings = parseTeamSettings(migrateTeamSettings(structuredClone(raw), version));
+  assert.equal(desktopQA.enabled, false);
+  for (let version = 1; version <= 9; version++) {
+    const settings = parseTeamSettings(migrateTeamSettings(structuredClone(version === 9 ? saved : raw), version));
     assert.deepEqual(settings, saved, "v" + version);
     const effective = resolveEffectiveTeamConfig({ settings, homeDir, workspaceId: "project-A", metadata });
     assert.deepEqual(effective.sessionMemberOverrides, overrides);

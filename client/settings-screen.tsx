@@ -32,6 +32,10 @@ import {
   type ProviderCatalogEntry,
   type ProviderCatalogOutput,
 } from "../shared/contracts.ts";
+import {
+  applyDesktopQaPatch,
+  resolveDesktopQaSettings,
+} from "../shared/desktop-qa-settings.ts";
 import { buildCommanderPrompt } from "../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
@@ -43,6 +47,7 @@ import {
   type TeamPreset,
   type TeamSettingsValues,
 } from "../shared/settings.ts";
+import { DesktopQaSettingsSection } from "./desktop-qa-settings.tsx";
 import { MemberEditorModal } from "./member-editor-modal.tsx";
 import { messages } from "./messages.ts";
 import {
@@ -102,8 +107,11 @@ const CONFIRM_ACTION_TIMEOUT_MS = 3000;
 const REVISION_WAIT_FALLBACK_MS = 250;
 
 function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
+  const desktopQA = resolveDesktopQaSettings(values);
   return {
     ...values,
+    desktopQA: { ...desktopQA },
+    enableFreefallMcp: desktopQA.enabled,
     excludedDirectories: [...values.excludedDirectories],
     presets: values.presets.map((preset) => ({
       ...preset,
@@ -564,21 +572,25 @@ function ReadyTeamSettingsContent({
     [activePreset],
   );
 
+  const resolvedDesktopQa = useMemo(
+    () =>
+      resolveDesktopQaSettings({
+        desktopQA: localValues.desktopQA,
+        enableFreefallMcp: localValues.enableFreefallMcp,
+      }),
+    [localValues.desktopQA, localValues.enableFreefallMcp],
+  );
+
   const localFallbackPreview = useMemo(
     () =>
       previewExpanded && activePreset
         ? buildCommanderPrompt({
             preset: activePreset,
             resolvedMembers: resolvedPresetResult?.resolved,
-            enableFreefallMcp: localValues.enableFreefallMcp,
+            desktopQA: resolvedDesktopQa,
           })
         : "",
-    [
-      previewExpanded,
-      activePreset,
-      resolvedPresetResult,
-      localValues.enableFreefallMcp,
-    ],
+    [previewExpanded, activePreset, resolvedPresetResult, resolvedDesktopQa],
   );
 
   useEffect(() => {
@@ -594,7 +606,7 @@ function ReadyTeamSettingsContent({
     const timer = setTimeout(() => {
       void fetchPromptPreview({
         preset: activePreset,
-        enableFreefallMcp: localValues.enableFreefallMcp,
+        desktopQA: resolvedDesktopQa,
       })
         .then((result) => {
           if (previewReqRef.current !== reqId) return;
@@ -614,12 +626,7 @@ function ReadyTeamSettingsContent({
     return () => {
       clearTimeout(timer);
     };
-  }, [
-    previewExpanded,
-    activePreset,
-    localValues.enableFreefallMcp,
-    fetchPromptPreview,
-  ]);
+  }, [previewExpanded, activePreset, resolvedDesktopQa, fetchPromptPreview]);
 
   const handleResetDefaults = useCallback(async () => {
     clearDebounceTimer();
@@ -1311,15 +1318,12 @@ function ReadyTeamSettingsContent({
               }))
             }
           />
-          <SettingsSwitch
-            label={t("settings.general.enableFreefallMcpLabel")}
-            hint={t("settings.general.enableFreefallMcpHint")}
-            value={localValues.enableFreefallMcp}
-            onValueChange={(enableFreefallMcp) =>
-              void commitImmediate((current) => ({
-                ...current,
-                enableFreefallMcp,
-              }))
+          <DesktopQaSettingsSection
+            value={resolvedDesktopQa}
+            theme={theme}
+            layout={layout}
+            onPatch={(patch) =>
+              commitImmediate((current) => applyDesktopQaPatch(current, patch))
             }
           />
         </SettingsCard>

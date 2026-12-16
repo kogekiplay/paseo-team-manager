@@ -1,3 +1,4 @@
+import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { test } from "node:test";
@@ -257,7 +258,7 @@ test("cache keeps the last valid values across read failures, invalid updates an
   assert.equal(cache.getStatus(), "loading");
   assert.equal(cache.isReady(), false);
   await cache.waitReady();
-  assert.equal(cache.getStatus(), "error");
+  assert.equal(cache.getStatus(), "invalid");
   assert.equal(cache.isReady(), false);
   assert.equal(cache.getSettings().enabled, true);
   fixture.updateSettings({ status: "ready", revision: "1", values: parseTeamSettings({ enabled: false }) });
@@ -285,7 +286,7 @@ test("a subscription's early invalid event does not discard a valid initial read
   const values = parseTeamSettings({ enabled: false });
   resolveRead({ status: "ready", revision: "1", values });
   await cache.waitReady();
-  assert.equal(cache.getStatus(), "ready");
+  assert.equal(cache.getStatus(), "invalid");
   assert.equal(cache.isReady(), true);
   assert.deepEqual(cache.getSettings(), values);
 });
@@ -518,7 +519,13 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   await hook("agent.archive.after", { agent: c });
   assert.equal((await call(c)).status, "idle");
   assert.equal((await call(a, acquire)).status, "held");
-  fixture.updateSettings({ status: "ready", revision: "2", values: { ...values, enableFreefallMcp: false } });
+  fixture.updateSettings({ status: "invalid", revision: "1-bad", error: "invalid" });
+  assert.equal((await call(a, acquire)).reason, "desktop-qa-disabled");
+  assert.deepEqual(await open(a), []);
+  fixture.updateSettings({ status: "ready", revision: "1-good", values });
+  assert.equal((await call(a)).status, "idle");
+  assert.equal((await call(a, acquire)).status, "held");
+  fixture.updateSettings({ status: "ready", revision: "2", values: applyDesktopQaPatch(values, { enabled: false }) });
   assert.deepEqual(await open(a), []);
   assert.equal((await call(a)).reason, "desktop-qa-disabled");
   fixture.updateSettings({ status: "ready", revision: "3", values });

@@ -1,3 +1,4 @@
+import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { planDesktopQaDispatch, resolveFreefallRoleTier } from "../shared/freefall-qa.ts";
@@ -242,7 +243,8 @@ async function buildRosterResult(
     settings, workspaceId, cwd, metadata, labels, homeDir,
   });
   const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
-  const desktopOperators = settings.enableFreefallMcp && desktopQaCoordinator ? new Set<string>() : undefined;
+  const { enabled: desktopEnabled, strategy, settleMs, reuseWorkflows } = resolveDesktopQaSettings(settings);
+  const desktopOperators = desktopEnabled && desktopQaCoordinator ? new Set<string>() : undefined;
   const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, {
     enabled, catalogProviders, panelWorkspaceId: workspaceId, signal, desktopOperators,
   });
@@ -266,7 +268,10 @@ async function buildRosterResult(
       createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
     };
   });
-  const desktopQa = desktopOperators && desktopQaCoordinator?.getRosterSummary(agent.id, workspaceId);
+  const desktopQa = desktopOperators && desktopQaCoordinator && {
+    ...desktopQaCoordinator.getRosterSummary(agent.id, workspaceId), strategy, settleMs, reuseWorkflows,
+    axAdapterAvailable: await desktopQaCoordinator.axAdapterAvailable(),
+  };
   const desktopQaDispatch = desktopQa && desktopOperators && planDesktopQaDispatch({
     members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa,
     capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
@@ -327,7 +332,7 @@ export function createRosterTool(
   homeDir: string,
   catalogCache?: CatalogCache,
   rosterHistory?: Pick<RosterHistory, "record">,
-  desktopQaCoordinator?: DesktopQaCoordinator,
+  desktopQaCoordinator?: DesktopQaCoordinator | (() => DesktopQaCoordinator | undefined),
 ) {
   return defineAgentTool({
     name: "team_get_roster",
@@ -340,7 +345,8 @@ export function createRosterTool(
       const current = await Promise.resolve().then(() => paseo.agents.ref(agent.id).refresh()).then((result) => result?.agent).catch(() => undefined);
       const { text, structuredContent, snapshot } = await buildRosterResult(
         paseo, { ...agent, metadata: current ? current.metadata : agent.metadata, labels: current?.labels },
-        getSettings(), homeDir, catalogProviders, signal, desktopQaCoordinator,
+        getSettings(), homeDir, catalogProviders, signal,
+        typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };

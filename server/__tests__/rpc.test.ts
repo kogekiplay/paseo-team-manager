@@ -1,3 +1,4 @@
+import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -51,7 +52,7 @@ test("the preview RPC round-trips manual pools and capacity and fills older summ
 test("prompt previews use the host Freefall setting unless a draft explicitly overrides it in either direction", () => {
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   for (const hostValue of [false, true]) {
-    const values = { ...DEFAULT_TEAM_SETTINGS, enableFreefallMcp: hostValue };
+    const values = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: hostValue });
     for (const draft of [{}, { preset, enableFreefallMcp: !hostValue }]) {
       const enabled = draft.enableFreefallMcp ?? hostValue;
       for (const [roleId, heading] of [
@@ -313,4 +314,15 @@ test("missing agents and host refresh errors return data-level failures", async 
     { ...noResult, error: `Agent ${agentId} was not found.` });
   assert.deepEqual(await handleRosterCallDetail({ agentId }, failed, settings, homeDir),
     { ...noResult, error: "Refresh failed" });
+});
+
+test("v9 preview merges partial settings with the host and explicit desktopQA.enabled wins", () => {
+  const values = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: true, settleMs: 709, strategy: "fast" });
+  const preview = (desktopQA: object, enableFreefallMcp?: boolean) => handlePreviewCommanderPrompt(
+    previewCommanderPromptRpc.input.parse({ roleId: "qa", desktopQA, enableFreefallMcp }), values, homeDir);
+  assert.doesNotMatch(preview({ enabled: false }, true).commanderPrompt, /Freefall/);
+  assert.match(preview({ enabled: true }, false).rolePrompt!, /fast，settleMs=709/);
+  assert.match(preview({ strategy: "explore" }).rolePrompt!, /explore，settleMs=709/);
+  assert.throws(() => preview({ frameTimeoutMs: 700 }));
+  assert.equal(values.desktopQA.strategy, "fast");
 });

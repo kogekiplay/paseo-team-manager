@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   canActDesktopQa, canStopDesktopQaTask, createDesktopQaRunState, DesktopQaReportSchema, DesktopQaScenarioSchema, evaluateDesktopQaReport,
-  nextDesktopQaPollDelayMs, planDesktopQaDispatch, planRemainingDesktopQaRetry, requiredFreefallTools, transitionDesktopQa,
+  nextDesktopQaPollDelayMs, parseFreefallActResults, planDesktopQaDispatch, planRemainingDesktopQaRetry, requiredFreefallTools, transitionDesktopQa,
   validateDesktopQaPreflight, validateFreefallCapabilities, type DesktopQaScenario,
 } from "../freefall-qa.ts";
 
@@ -303,4 +303,35 @@ test("reports redact sensitive values and only score the tested channel", () => 
       assert.deepEqual(score, key === channel ? { passed: 2, total: 2 } : { passed: 0, total: 0 });
     }
   }
+});
+
+test("act parsing keeps per-command evidence and fails closed on ambiguous side effects", () => {
+  const groups = [["type"], ["search"], ["count"], ["open"]];
+  const partial = parseFreefallActResults(groups, ["ok", "stale_target", { status: "skipped" }]);
+  assert.deepEqual(partial, { staleStep: "search", progress: {
+    type: "executed", search: "not-executed", count: "not-executed", open: "unknown",
+  } });
+  assert.deepEqual(parseFreefallActResults(groups, [
+    { status: "ok", error: "failed" }, { status: "success", ok: false }, "rejected", "error",
+  ]).progress, { type: "unknown", search: "unknown", count: "not-executed", open: "unknown" });
+  assert.deepEqual(parseFreefallActResults([["type"]], ["ok","ok"]).progress, { type: "unknown" });
+  assert.deepEqual(parseFreefallActResults([["focus","type"]], ["executed"]).progress, { focus: "executed", type: "executed" });
+});
+
+test("a taskless report requires Luna plus the terminal frame and gives no credit to conflicting controls", () => {
+  const before = { frameSeq: 4, signature: "view", controlsMatch: true, screenMatches: true };
+  const lunaVerification = { before, after: before, answers: ["assertion_0", "assertion_1", "unexpected_error"]
+    .map((name) => ({ name, probability: name === "unexpected_error" ? 0.01 : 0.98, latency_ms: 120 })) };
+  const fast = { ...report, taskId: null, performanceReport: true };
+  assert.equal(evaluateDesktopQaReport(scenario, fast).status, "unverified");
+  const accepted = evaluateDesktopQaReport(scenario, { ...fast, lunaVerification });
+  assert.equal(accepted.status, "passed");
+  assert.equal(accepted.taskId, null);
+  assert.deepEqual(accepted.metrics?.lunaDecisionMs, { value: 120, source: "freefall" });
+  const conflict = evaluateDesktopQaReport(scenario, { ...fast, lunaVerification, controlsMatch: false });
+  assert.equal(conflict.status, "failed");
+  assert.deepEqual(conflict.uncovered, ["opened"]);
+  assert.equal(conflict.scores["native-freefall"].passed, 1);
+  const bare = report.assertions.map((item) => ({ ...item, evidence: "ok / done" }));
+  assert.equal(evaluateDesktopQaReport(scenario, { ...fast, lunaVerification, assertions: bare }).status, "unverified");
 });

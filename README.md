@@ -4,7 +4,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
-- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.7.0, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
+- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.8.0, DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
 - **Optional desktop control** — Hosts with Freefall MCP can [delegate desktop tasks to QA](#optional-desktop-control-with-freefall-mcp). This feature is off by default.
 - **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
@@ -70,26 +70,65 @@ After each key modeling, material or lighting change, render multiple angles or 
 
 ## Optional desktop control with Freefall MCP
 
-**v0.7.0 sends one complete acceptance scenario to one QA session.** Connect Freefall on the host and set the host team setting `enableFreefallMcp` to `true`. It defaults to `false`, including for existing v8 settings. With it off, prompts and roster results stay unchanged, no desktop tool is attached and no lock timer runs.
+**v0.8.0 delegates one complete acceptance flow to one QA session.** The host setting `desktopQA.enabled` defaults to `false`. With it off, prompts retain their original bytes, the roster keeps its original shape, and the plugin creates no coordinator, desktop tool, timer or workflow store. A loading or invalid settings snapshot also freezes desktop work. Reopen sessions after enabling the feature to attach the instructions and tool.
 
-1. The Commander checks `team_get_roster` for live capacity, `desktopQa` occupancy and `desktopQaDispatch`. Reuse a matching idle QA or create one when a slot is available. Give that QA the entire flow for one target and authorization scope. Include the app and page, synthetic marker and data, prerequisites, ordered actions, side effects, checkpoints, visible evidence, prohibitions, stop conditions and cleanup.
-2. A child with a trusted operator label or metadata uses `team_desktop_qa_lock`. All teams and workspaces on one Paseo host share one FIFO queue. Call `acquire`, wait via `status` at `retryAfterMs` if queued, then `renew` every 30 seconds while working. Leases last 120 seconds. Frontend and DevOps may observe only isolated targets and must yield to active tasks.
-3. Discover the direct `freefall_*` tools or Magpie’s `freefall__freefall_*` tools, including named routes through `run_code`. Check `freefall_tasks` for idle state before `freefall_observe`. Require background mode, Private mode bound to the test app and a matching synthetic marker. Web tests require a dedicated browser app with only the selected test tab. Stop on a wrong, blank, private or inaccessible frame. Never save or relay unrelated content.
-4. Use `prepare_submit` once. It consumes the permit before returning `freefallRunTaskParams`. Pass just `mode: "background"` and the complete `text` to `freefall_run_task`. This keeps the host’s Terra planner and Luna decider. Bind the numeric task ID immediately with `bind_task`. An unknown response consumes the permit. Never resubmit automatically or direct individual clicks.
-5. Poll `freefall_task_status` after 2, 3, 5, 8 and then 10 seconds up to a fixed deadline. On timeout or a target change, refresh the task list and call `check_stop`. Stop only the sole matching task when authorized. User takeover freezes automation. After diagnosing a block, one retry may include only confirmed unexecuted, safe steps in the same scope.
-6. Obtain a fresh final frame and verify visible assertions with `freefall_decide` or equivalent evidence. Each intermediate checkpoint needs its own evidence. Always `release` on completion, failure or cancellation. Attach a redacted `report` for checkpoint verdicts, coverage and separate native Freefall, isolated-browser and simulated scores. Clean up only resources created for this run and restore mode and focus when safe.
+### Choosing a strategy
 
-The lock coordinates cooperating agents in one host plugin instance. QA calls Freefall directly. Other processes can still operate the desktop, so each new owner must independently verify idle state. The plugin never stops another task on lease expiry or unload.
+| Requested strategy | Execution |
+| --- | --- |
+| `explore` | Submit the authorized flow once with `freefall_run_task` in background mode. Freefall handles planning and waits internally. |
+| `fast` | Run semantic batches through a trusted, session-bound accessibility (AX) adapter. A valid semantic plan and batch permission are required. Fall back to Explore when available. |
+| `hybrid` (default) | Use Fast only for a verified workflow matching the scope, application version and page. Explore unfamiliar or invalidated flows. |
 
-**Verification.** Run `npm run typecheck`, `npm test` and `git diff --check`. The automated suite covers 11 scenarios — single-QA dispatch, single submission, cross-workspace exclusion, missing tools, wrong targets, invisible background tabs, timeout, safe cancellation, user takeover, false success and retries without duplicate side effects. These tests use synthetic inputs. A live FixtureApp run requires an isolated device target.
+**Official Freefall v0.2.0 lacks a trusted, same-session AX table.** Its `freefall_act` tool alone cannot prove what a numbered control represents. The plugin ships with an unavailable adapter. Both Fast and Hybrid normally select Explore with `ax-table-unavailable` on that release. The adapter interface is internal. No extra MCP tool, Freefall modification or runtime package is required.
 
-**Rollback.** Finish or safely cancel the current QA task and confirm Freefall is idle. Disable `enableFreefallMcp` and reopen the sessions to remove the tool and instructions. To roll back the package, reinstall v0.6.3 and reload the plugin with the switch off. Both versions use settings v8.
+1. The Commander checks `team_get_roster` for live slots, the anonymous `desktopQa` occupancy and policy summary, and `desktopQaDispatch`. Give a single QA the app and page, authorization, synthetic data, prerequisites, ordered actions, side effects, checkpoints, final assertions, prohibitions, recovery and cleanup. Frontend and DevOps only observe isolated targets and yield when busy.
+2. A trusted QA child uses `team_desktop_qa_lock`. Call `acquire`, wait via `status` at `retryAfterMs` if queued, and `renew` every 30 seconds. The 120-second lease and FIFO queue span workspaces within one host plugin instance. Other processes and the user can still control the desktop.
+3. Discover real tools under the same route and session. Check `freefall_tasks` for idle state, then `freefall_observe` for a private background app, page and synthetic marker. Web tests need a dedicated browser with just the selected test tab. Stop on missing permissions, unrelated content or user takeover. Call `prepare_plan` with the scenario, discovery, preflight and optional semantic plan or workflow target. The result includes the effective strategy, fallback reason and verification questions. A missing safe route blocks execution.
+4. In Explore, `prepare_submit` consumes the permit before returning `freefallRunTaskParams`. Use those parameters once, `bind_task` to the numeric task ID and poll `freefall_task_status` at 2, 3, 5, 8 and then 10 seconds until the deadline. Never resubmit an unknown response. Before cancellation, refresh tasks and use `check_stop`. Only stop the sole freshly matched task when authorized. User takeover freezes all input and cancellation.
+5. In Fast, `prepare_batch` resolves the current table and the trusted adapter executes the bound lines once. Call `record_batch` with its batch ID, wait for semantic change and stability, then resolve the next table anew. A stale target allows bounded relocation. Fallback includes only remaining safe steps. Never replay executed steps or uncertain side effects.
+6. Observe a fresh final frame and submit the returned predicates together to `freefall_decide`. Use `verify` with consistent frame and control observations, individual checkpoint evidence and the Luna answers. If Explore discovered a new flow, include its `semanticPlan` and complete `stepEvidence` matching the original `workflowTarget`. Completion alone cannot pass. Report actual strategy, measured timings and separate native, isolated-browser and simulated scores. Always `release`, including on failure or cancellation. Clean up only this run’s resources and restore focus when safe.
+
+### Host policy
+
+Use `resolveDesktopQaSettings(settings)` to read policy and `applyDesktopQaPatch(settings, patch)` to update it. Both are exported by `shared/desktop-qa-settings.ts`.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled`, `strategy` | `false`, `hybrid` | Host opt-in and requested strategy |
+| `mode`, `maxDesktopConcurrency` | `background`, `1` | Fixed execution mode and desktop capacity |
+| `preferPrivateMode`, `preferAccessibility` | `true`, `true` | Prefer private capture and AX. Isolated target checks always apply. |
+| `batchActions`, `planOnce`, `reuseWorkflows` | `true`, `true`, `true` | Batch eligibility, single-plan preference and local workflow caching |
+| `settleMs`, `adaptiveWait` | `350`, `true` | Stable window of 0–2,000 ms and adaptive final polling interval |
+| `framePollMs`, `frameTimeoutMs` | `80`, `3000` | Poll every 50–100 ms. Timeout must be 500–30,000 ms and exceed the stable window. |
+| `maxStepRetries`, `batchVerification` | `1`, `true` | Zero or one recovery attempt and batched predicates. Fast always requires Luna evidence. |
+| `planner`, `decider` | `inherit`, `inherit` | Use the installed Freefall configuration |
+| `performanceReport` | `true` | Include source-tagged timings and counts. Unavailable values are null. |
+
+Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/workflows.v1.json` with file mode `0600`. The store keeps up to 100 semantic workflows, scoped by workspace and authorization. It excludes runtime parameters, numbered handles, screenshots and raw task fields. Turning off reuse stops workflow reads and writes. The file stays on the host.
 
 ## Settings migration
 
-v0.7.0 keeps settings schema **v8**. The v7 → v8 migration appends `default-3d-modeling` once if its ID is missing, ignoring case. It preserves the selected default, preset order, customized members, parallel limits, model pools and session override fingerprints. A DevOps role removed in v7 stays removed. Deleting the Blender preset after upgrading to v8 also persists.
+Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
-Earlier settings still run their original migrations first. The v6 → v7 step adds DevOps only to `default-fullstack` teams missing both `devops` and `ops`. When presets were implicit before v6, the full-stack team keeps its historical limit of one per role. The Blender team always starts with the limits above.
+### Offline rollback to v0.7.0
+
+1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
+2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.8.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
+
+```sh
+node --experimental-strip-types --input-type=module <<'JS'
+import { readFile, writeFile } from "node:fs/promises"
+import { downgradeTeamSettingsV9ToV8 } from "./shared/desktop-qa-settings.ts"
+const input = JSON.parse(await readFile("team-v9.json", "utf8"))
+const output = downgradeTeamSettingsV9ToV8(input)
+await writeFile("team-v8.json", JSON.stringify(output, null, 2), { mode: 0o600, flag: "wx" })
+JS
+```
+
+3. Check that the envelope version is 8, `desktopQA` is absent and `enableFreefallMcp` matches the old `desktopQA.enabled`. Restore the projected settings through the host’s offline settings procedure, reinstall v0.7.0 and restart. The separate workflow cache is unused by v0.7.0.
+
+Run `npm run typecheck`, `npm test` and `git diff --check` to verify the change. The 12 acceptance scenarios exercise the real tool and state machine with synthetic observations, an injected AX adapter and temporary workflow directories. Live FixtureApp acceptance requires an isolated test target.
 
 ## Ordered model pools
 

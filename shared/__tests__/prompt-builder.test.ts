@@ -1,3 +1,4 @@
+import { DEFAULT_DESKTOP_QA_SETTINGS } from "../desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
@@ -455,4 +456,17 @@ test("Freefall off retains the exact v0.6.3 commander and child prompt bytes", (
     const prompts = [buildCommanderPrompt(args), ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
     assert.equal(createHash("sha256").update(JSON.stringify(prompts)).digest("hex"), hashes[index]);
   }
+});
+
+test("explicit v9 disable overrides a legacy opt-in and QA sees eight ordered, policy-aware instructions", () => {
+  const [preset] = createDefaultPresets();
+  const member = preset.members.find((item) => item.roleId === "qa")!;
+  const off = { preset, member, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
+  assert.equal(buildCommanderPrompt(off), buildCommanderPrompt({ preset }));
+  assert.equal(buildSubagentRolePrompt(off), buildSubagentRolePrompt({ preset, member }));
+  const on = { ...off, desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "fast" as const, settleMs: 420 } };
+  const qa = buildSubagentRolePrompt(on);
+  assert.deepEqual([...qa.matchAll(/^(\d)\. /gm)].map((m) => Number(m[1])), [1,2,3,4,5,6,7,8]);
+  assert.match(qa, /prepare_plan[\s\S]*settleMs=420/);
+  assert.match(buildCommanderPrompt(on), /fast自动降级/);
 });

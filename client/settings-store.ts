@@ -2,6 +2,10 @@ import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import {
+  applyDesktopQaPatch,
+  type DesktopQaSettingsPatch,
+} from "../shared/desktop-qa-settings.ts";
+import {
   DEFAULT_TEAM_SETTINGS,
   SETTINGS_ID,
   teamSettings,
@@ -24,9 +28,16 @@ export interface SettingsStoreSnapshot {
   readonly saving: boolean;
 }
 
+export type TeamSettingsPatchInput = Omit<
+  Partial<TeamSettingsValues>,
+  "desktopQA"
+> & {
+  desktopQA?: DesktopQaSettingsPatch;
+};
+
 export type TeamSettingsPatch =
-  | Partial<TeamSettingsValues>
-  | ((current: TeamSettingsValues) => Partial<TeamSettingsValues>);
+  | TeamSettingsPatchInput
+  | ((current: TeamSettingsValues) => TeamSettingsPatchInput);
 
 const rpcContracts = settingsRpc(teamSettings.id);
 
@@ -176,7 +187,7 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
 
       const resolvePatch = (
         current: TeamSettingsValues,
-      ): Partial<TeamSettingsValues> =>
+      ): TeamSettingsPatchInput =>
         typeof patchOrUpdater === "function"
           ? patchOrUpdater(current)
           : patchOrUpdater;
@@ -198,10 +209,34 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
 
         const revision = snapshot.revision;
         const patch = resolvePatch(snapshot.values);
-        const parsed = teamSettingsSchema.safeParse({
-          ...snapshot.values,
-          ...patch,
-        });
+        let mergedValues: unknown;
+        try {
+          const { desktopQA, enableFreefallMcp, ...restPatch } = patch;
+          const baseValues = {
+            ...snapshot.values,
+            ...restPatch,
+          };
+          if (desktopQA !== undefined) {
+            const effectiveDesktopQaPatch: DesktopQaSettingsPatch =
+              desktopQA.enabled === undefined &&
+              enableFreefallMcp !== undefined
+                ? { ...desktopQA, enabled: enableFreefallMcp }
+                : desktopQA;
+            mergedValues = applyDesktopQaPatch(
+              baseValues,
+              effectiveDesktopQaPatch,
+            );
+          } else if (enableFreefallMcp !== undefined) {
+            mergedValues = applyDesktopQaPatch(baseValues, {
+              enabled: enableFreefallMcp,
+            });
+          } else {
+            mergedValues = baseValues;
+          }
+        } catch {
+          return "failed";
+        }
+        const parsed = teamSettingsSchema.safeParse(mergedValues);
         if (!parsed.success) {
           return "failed";
         }

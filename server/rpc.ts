@@ -1,3 +1,4 @@
+import { applyDesktopQaPatch } from "../shared/desktop-qa-settings.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
@@ -168,7 +169,7 @@ export async function handleWorkspaceTeamState(
 }
 
 export function handlePreviewCommanderPrompt(
-  { preset: draft, presetId, cwd, workspaceId, roleId, enableFreefallMcp: previewFreefall }: PreviewCommanderPromptInput,
+  { preset: draft, presetId, cwd, workspaceId, roleId, desktopQA: preview, enableFreefallMcp: previewFreefall }: PreviewCommanderPromptInput,
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
@@ -176,7 +177,9 @@ export function handlePreviewCommanderPrompt(
   const preset = draft ?? resolveEffectiveTeamConfig({
     settings, cwd, workspaceId, homeDir, metadata: { [METADATA_KEYS.presetId]: presetId },
   }).preset;
-  const enableFreefallMcp = previewFreefall ?? settings.enableFreefallMcp;
+  const { desktopQA, enableFreefallMcp } = applyDesktopQaPatch(settings, {
+    ...preview, enabled: preview?.enabled ?? previewFreefall,
+  });
   const { resolved } = resolvePresetMembers(preset, catalogProviders);
   const role = roleId?.trim().toLowerCase();
   const member = role && (
@@ -185,8 +188,8 @@ export function handlePreviewCommanderPrompt(
   );
   return {
     presetId: preset.id,
-    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, enableFreefallMcp }),
-    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, enableFreefallMcp }) : null,
+    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp }),
+    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp }) : null,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item)),
   };
 }

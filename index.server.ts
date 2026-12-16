@@ -1,3 +1,5 @@
+import { applyDesktopQaPatch } from "./shared/desktop-qa-settings.ts";
+import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
@@ -28,17 +30,33 @@ async function readParentAgent(paseo: HostPaseoApi, parentId: string) {
 
 export default function contribute(server: PluginServerContext) {
   const homeDir = homedir();
-  const cache = createSettingsCache(server);
-  const desktopQaCoordinator = new DesktopQaCoordinator();
-  const desktopQaTool = createDesktopQaLockTool(cache.getSettings, homeDir, desktopQaCoordinator);
+  let desktopQaCoordinator: DesktopQaCoordinator | undefined;
+  const cache = createSettingsCache(server, () => desktopQaCoordinator?.reset());
+  const desktopEnabled = () => cache.getStatus() === "ready" && cache.getSettings().enabled && cache.getSettings().desktopQA.enabled;
+  const effectiveSettings = () => cache.getStatus() === "ready" ? cache.getSettings()
+    : applyDesktopQaPatch(cache.getSettings(), { enabled: false });
+  let workflowStore: WorkflowStore | undefined;
+  let desktopQaTool: ReturnType<typeof createDesktopQaLockTool> | undefined;
+  const coordinator = () => {
+    if (!desktopEnabled()) return;
+    if (!desktopQaCoordinator) {
+      workflowStore = new WorkflowStore({ enabled: () => desktopEnabled() && cache.getSettings().desktopQA.reuseWorkflows });
+      desktopQaCoordinator = new DesktopQaCoordinator({ workflowStore, isEnabled: desktopEnabled });
+    }
+    return desktopQaCoordinator;
+  };
+  const desktopTool = () => {
+    const lock = coordinator();
+    if (lock) return desktopQaTool ??= createDesktopQaLockTool(cache.getSettings, homeDir, lock, cache.getStatus);
+  };
   let syncRevision = 0;
   const unsubscribeSettings = cache.subscribe((next, prev) => {
-    if (prev.enabled && prev.enableFreefallMcp && (!next.enabled || !next.enableFreefallMcp)) desktopQaCoordinator.reset();
+    if (!desktopEnabled() || JSON.stringify(next.desktopQA) !== JSON.stringify(prev.desktopQA)) desktopQaCoordinator?.reset();
     if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) syncRevision++;
   });
   const catalogCache = createProviderCatalogCache(homeDir);
   const rosterHistory = createRosterHistory();
-  const rosterTool = createRosterTool(cache.getSettings, homeDir, catalogCache, rosterHistory, desktopQaCoordinator);
+  const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator);
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const commanderTools = [rosterTool, updateMemberModelTool];
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
@@ -58,9 +76,9 @@ export default function contribute(server: PluginServerContext) {
       if (request.metadata?.[METADATA_KEYS.teamEnabled] === false) return;
       const parentId = readLabelValue(request.labels, PARENT_AGENT_ID_LABEL);
       const parent = !effective.enabled && parentId ? await readParentAgent(context.paseo, parentId) : null;
-      const currentSettings = cache.getSettings();
+      const currentSettings = effectiveSettings();
       const parentEffective = parent && resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir });
-      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopQaTool);
+      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool());
     }
     if (!effective.enabled) return;
     const providers = await catalogCache.ensureFresh(context.paseo, { cwd: request.cwd });
@@ -71,25 +89,23 @@ export default function contribute(server: PluginServerContext) {
     const driftedSubagents = await listCommanderDriftedSubagents(
       context.paseo, request.agentId, resolved, presetId, { catalogProviders: providers },
     );
-    const currentSettings = cache.getSettings();
+    const currentSettings = effectiveSettings();
     return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, providers,
       revision === syncRevision ? driftedSubagents : []);
   });
   const desktopHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
-      const settings = cache.getSettings();
-      if (settings.enabled && settings.enableFreefallMcp && agent.parentAgentId && !agent.background) {
-        desktopQaCoordinator.onAgentTurnBefore(agent.id, turnId);
-      }
+      if (agent.parentAgentId && !agent.background) coordinator()?.onAgentTurnBefore(agent.id, turnId);
     }),
-    server.addHook("agent.turn.after", async ({ agent, turnId }) => desktopQaCoordinator.onAgentTurnAfter(agent.id, turnId)),
-    server.addHook("agent.close.after", async ({ agent }) => desktopQaCoordinator.onAgentEnded(agent.id)),
-    server.addHook("agent.archive.after", async ({ agent }) => desktopQaCoordinator.onAgentEnded(agent.id)),
+    server.addHook("agent.turn.after", async ({ agent, turnId }) => desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId)),
+    server.addHook("agent.close.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
+    server.addHook("agent.archive.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
   ];
   registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory);
 
   return async () => {
-    desktopQaCoordinator.dispose();
+    desktopQaCoordinator?.dispose();
+    await workflowStore?.flush();
     const results = await Promise.allSettled([
       Promise.resolve().then(removeCreateHook),
       Promise.resolve().then(removeOpenHook),

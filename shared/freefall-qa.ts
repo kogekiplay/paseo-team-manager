@@ -1,3 +1,9 @@
+import {
+  buildBatchVerificationQuestions, buildDesktopQaPerformanceSummary, DesktopQaMetricsSchema, evaluateLunaBatchVerification,
+  FreefallToolsSchema, legacyFreefallSnapshot, LunaBatchVerificationSchema, validateScopedFreefallCapabilities,
+} from "./freefall-strategy.ts";
+import type { DesktopQaSettings } from "./desktop-qa-settings.ts";
+export { requiredFreefallTools } from "./freefall-strategy.ts";
 import { z } from "zod";
 
 export type FreefallRoleTier = "operator" | "observer";
@@ -31,6 +37,7 @@ export const DesktopQaScenarioSchema = z.strictObject({
     channel: z.enum(["native-freefall", "isolated-browser", "simulated"]),
     appName: field,
     appVersion: field.optional(),
+    bundleId: field.optional(),
     pageIdentifier: field.optional(),
     syntheticMarker: field,
     privateModeBound: z.boolean(),
@@ -74,24 +81,19 @@ export function planDesktopQaDispatch({ members, agents, desktopQa, capacityKnow
   return { action: idle ? "reuse" : "create", count: 1, ...assignment } as const;
 }
 
-export const requiredFreefallTools = [
-  "freefall_tasks", "freefall_observe", "freefall_run_task", "freefall_task_status", "freefall_decide", "freefall_stop",
-] as const;
-export const FreefallCapabilitiesSchema = z.array(z.union([
-  field, z.strictObject({ via: z.literal("run_code"), name: field }),
-]));
-
+export const FreefallCapabilitiesSchema = FreefallToolsSchema;
 export function validateFreefallCapabilities(capabilities: z.infer<typeof FreefallCapabilitiesSchema>) {
-  const discovered = new Set(capabilities.map((tool) =>
-    (typeof tool === "string" ? tool : tool.name).replace(/^(?:mcp__magpie__)?freefall__|^mcp__freefall__/, "")));
-  const missing = requiredFreefallTools.filter((name) => !discovered.has(name));
-  return { ready: missing.length === 0, missing };
+  const { exploreReady, missing } = validateScopedFreefallCapabilities(legacyFreefallSnapshot(capabilities));
+  return { ready: exploreReady, missing };
 }
 
 const taskIdSchema = z.int().positive();
 const taskSnapshot = { activeTaskIds: z.array(taskIdSchema), unknownPendingCommands: z.boolean() };
 export const DesktopQaPreflightSchema = z.strictObject({
   ...taskSnapshot,
+  freefallRunning: z.boolean().optional(),
+  targetBound: z.boolean().optional(),
+  bundleId: field.optional(),
   mode: field,
   frameSeq: z.int().nonnegative(),
   blankFrame: z.boolean(),
@@ -109,6 +111,10 @@ type Preflight = z.infer<typeof DesktopQaPreflightSchema>;
 
 export function validateDesktopQaPreflight({ target }: DesktopQaScenario, observation: Preflight) {
   if (observation.userTakeover) return { ready: false, blocked: "user-takeover" } as const;
+  if (observation.freefallRunning === false) return { ready: false, blocked: "freefall-unavailable" } as const;
+  if (observation.targetBound === false || (target.bundleId && observation.bundleId !== target.bundleId)) {
+    return { ready: false, blocked: "target-mismatch" } as const;
+  }
   if (observation.activeTaskIds.length || observation.unknownPendingCommands) {
     return { ready: false, blocked: "external-task-active" } as const;
   }
@@ -158,8 +164,44 @@ export const DesktopQaRetrySchema = z.strictObject({
 });
 type Retry = z.infer<typeof DesktopQaRetrySchema>;
 
+export type StepProgress = "pending" | "executed" | "not-executed" | "unknown" | "verified";
+type Progress = Record<string, StepProgress>;
+export function remainingDesktopQaSteps(state: DesktopQaRunState) {
+  return state.scenario?.steps.filter(({ id }) => ["pending", "not-executed"].includes(state.stepProgress[id])) ?? [];
+}
+
+export function parseFreefallActResults(groups: readonly string[][], result: readonly unknown[]) {
+  const entries: [string, StepProgress][] = [];
+  let staleStep: string | undefined;
+  for (const [index, group] of groups.entries()) {
+    const item = result[index];
+    const status = typeof item === "string" ? item : item && typeof item === "object" && "status" in item
+      ? String(item.status) : "";
+    // An error or absent response cannot establish that a side effect didn't happen.
+    const contradictory = item && typeof item === "object" &&
+      (("error" in item && item.error) || ("ok" in item && item.ok === false));
+    const normalized = contradictory ? "" : status.trim().toLowerCase();
+    const stale = /^stale[_ -]target\b/.test(normalized);
+    const progress = stale || /^(?:skipped|rejected|denied|refused|not-executed)\b/.test(normalized) ? "not-executed"
+      : /^(?:executed|ok|success|succeeded)$/.test(normalized) ? "executed" : "unknown";
+    if (stale) staleStep ??= group[0];
+    for (const id of group) entries.push([id, result.length > groups.length ? "unknown" : progress]);
+  }
+  return { progress: Object.fromEntries(entries), staleStep };
+}
+
 export interface DesktopQaRunState extends DesktopQaIdentity {
-  phase: "ready" | "submit-unknown" | "running" | "blocked" | "user-takeover";
+  phase: "ready" | "submit-unknown" | "running" | "blocked" | "user-takeover" |
+    "batch-reserved" | "batch-unknown" | "settling" | "next-batch" | "verified";
+  batchCount: number;
+  stepProgress: Progress;
+  requestedStrategy: DesktopQaSettings["strategy"];
+  effectiveStrategy: "fast" | "explore" | "blocked";
+  fallbackReason: string | null;
+  workflowId: string | null;
+  workflowVersion: number | null;
+  planDigest: string | null;
+  retryCount: number;
   submissions: number;
   taskId: number | null;
   previousTaskId: number | null;
@@ -169,7 +211,9 @@ export interface DesktopQaRunState extends DesktopQaIdentity {
 
 export function createDesktopQaRunState(identity: DesktopQaIdentity): DesktopQaRunState {
   return {
-    ...identity, phase: "ready", submissions: 0, taskId: null, previousTaskId: null, boundAtMs: null, scenario: null,
+    ...identity, phase: "ready", batchCount: 0, stepProgress: {}, retryCount: 0,
+    requestedStrategy: "explore", effectiveStrategy: "explore", fallbackReason: null,
+    workflowId: null, workflowVersion: null, planDigest: null, submissions: 0, taskId: null, previousTaskId: null, boundAtMs: null, scenario: null,
   };
 }
 
@@ -186,13 +230,18 @@ export function planRemainingDesktopQaRetry(state: DesktopQaRunState, retry: Ret
   }
   const steps = scenario.steps.filter(({ id }) => {
     const entry = progress.get(id)!;
-    return entry.status === "not-executed" && entry.safeToRetry;
+    return entry.status === "not-executed" && entry.safeToRetry &&
+      !["executed", "verified", "unknown"].includes(state.stepProgress[id]);
   });
   if (!steps.length) return { allowed: false, reason: "no-safe-steps" } as const;
   return { allowed: true, steps } as const;
 }
 
 type DesktopQaEvent =
+  | { type: "prepare-batch"; ids: string[] }
+  | { type: "batch-unknown" | "settled" }
+  | { type: "record-batch"; progress: Progress }
+  | { type: "recover-batch"; fallback: boolean; reason: string; maxStepRetries: number }
   | { type: "prepare-submit"; scenario: DesktopQaScenario; retry?: Retry }
   | { type: "submit-unknown" | "user-takeover" | "blocked" }
   | { type: "bind-task"; taskId: number; nowMs: number };
@@ -205,10 +254,44 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
   if (event.type === "user-takeover") return { state: { ...state, phase: "user-takeover" } };
   if (state.phase === "user-takeover") return { state, blocked: state.phase };
   switch (event.type) {
+    case "prepare-batch": {
+      const remaining = remainingDesktopQaSteps(state);
+      if (state.effectiveStrategy !== "fast" || !["ready", "next-batch"].includes(state.phase) ||
+          !event.ids.length || event.ids.some((id, i) => remaining[i]?.id !== id)) return { state, blocked: "invalid-batch" };
+      const stepProgress = { ...state.stepProgress };
+      for (const id of event.ids) stepProgress[id] = "unknown";
+      return { state: { ...state, phase: "batch-reserved", batchCount: state.batchCount + 1, stepProgress } };
+    }
+    case "batch-unknown":
+      return state.phase === "batch-reserved" ? { state: { ...state, phase: "batch-unknown" } }
+        : { state, blocked: "no-reservation" };
+    case "record-batch": {
+      const unknown = Object.keys(state.stepProgress).filter((id) => state.stepProgress[id] === "unknown");
+      if (state.phase !== "batch-unknown" || !unknown.length || Object.keys(event.progress).length !== unknown.length ||
+          unknown.some((id) => !["unknown", "executed", "not-executed"].includes(event.progress[id]))) {
+        return { state, blocked: "invalid-progress" };
+      }
+      const stepProgress = { ...state.stepProgress, ...event.progress };
+      const incomplete = Object.values(event.progress).some((value) => value !== "executed");
+      return { state: { ...state, phase: incomplete ? "blocked" : "settling", stepProgress } };
+    }
+    case "settled":
+      return state.phase === "settling" ? { state: { ...state, phase: "next-batch" } } : { state, blocked: "not-settling" };
+    case "recover-batch": {
+      if (state.effectiveStrategy !== "fast" || !["ready", "next-batch", "blocked"].includes(state.phase) ||
+          Object.values(state.stepProgress).includes("unknown") || !remainingDesktopQaSteps(state).length) {
+        return { state, blocked: "no-safe-steps" };
+      }
+      if (event.fallback) return { state: { ...state, effectiveStrategy: "explore", fallbackReason: event.reason, phase: "ready" } };
+      if (state.retryCount >= event.maxStepRetries) return { state, blocked: "retry-exhausted" };
+      return { state: { ...state, retryCount: state.retryCount + 1, phase: "next-batch" } };
+    }
     case "prepare-submit": {
+      if (state.effectiveStrategy !== "explore") return { state, blocked: "strategy-mismatch" };
       const { scenario, retry } = event;
       if (state.scenarioId !== scenario.scenarioId) return { state, blocked: "scenario-mismatch" };
-      let steps = scenario.steps;
+      if (state.scenario && JSON.stringify(state.scenario) !== JSON.stringify(scenario)) return { state, blocked: "scenario-changed" };
+      let steps = state.scenario ? remainingDesktopQaSteps(state) : scenario.steps;
       if (retry) {
         // Both scenarios are normalized by the same strict schema. Pin all fields, including the action text.
         if (JSON.stringify(state.scenario) !== JSON.stringify(scenario)) return { state, blocked: "scenario-changed" };
@@ -218,15 +301,20 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
       } else if (state.phase !== "ready" || state.submissions !== 0) {
         return { state, blocked: "permit-consumed" };
       }
+      if (!steps.length) return { state, blocked: "no-safe-steps" };
+      const stepProgress: Progress = state.scenario ? { ...state.stepProgress } : Object.fromEntries(steps.map(({ id }) => [id, "pending"]));
+      for (const item of retry?.steps ?? []) {
+        if (stepProgress[item.id] === "pending") stepProgress[item.id] = item.status;
+      }
       // Reserve synchronously, before returning anything the caller can submit. Only a real ID resolves uncertainty.
       return {
         state: {
-          ...state, phase: "submit-unknown", scenario, submissions: state.submissions + 1,
+          ...state, phase: "submit-unknown", scenario, stepProgress, retryCount: state.retryCount + (retry ? 1 : 0), submissions: state.submissions + 1,
           previousTaskId: state.taskId, taskId: null, boundAtMs: null,
         },
         freefallRunTaskParams: {
           mode: "background",
-          text: (retry ? "仅执行剩余安全步骤，禁止重做此前操作。" : "只在指定隔离目标执行。") +
+          text: (retry || state.batchCount ? "仅执行剩余安全步骤，禁止重做此前操作。" : "只在指定隔离目标执行。") +
             "仅按 steps 顺序各执行一次，逐项记录可见证据。遇目标不符、意外确认或权限不足立即停止。" +
             JSON.stringify({ ...scenario, steps }),
         },
@@ -246,7 +334,7 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
 
 export function canActDesktopQa(state: DesktopQaRunState, observation: z.infer<typeof DesktopQaPreflightSchema>,
   purpose: "diagnose" | "user-request" | "normal") {
-  return state.phase === "ready" && !observation.userTakeover && !observation.activeTaskIds.length &&
+  return state.phase === "ready" && !state.scenario && !observation.userTakeover && !observation.activeTaskIds.length &&
     !observation.unknownPendingCommands && (purpose === "diagnose" || purpose === "user-request");
 }
 
@@ -287,6 +375,10 @@ export function canStopDesktopQaTask(state: DesktopQaRunState, caller: DesktopQa
 }
 
 export const DesktopQaReportSchema = z.strictObject({
+  taskId: taskIdSchema.nullable().optional(),
+  controlsMatch: z.boolean().optional(),
+  lunaVerification: LunaBatchVerificationSchema.optional(),
+  metrics: DesktopQaMetricsSchema.partial().optional(),
   taskStatus: z.enum(["done", "failed", "blocked", "stopped", "timeout", "unknown"]),
   toolOk: z.boolean().optional(),
   postFrameSeq: z.int().nonnegative().optional(),
@@ -323,7 +415,7 @@ function verdict(statuses: Verdict[]): Verdict {
 }
 
 export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: z.infer<typeof DesktopQaReportSchema> & {
-  preFrameSeq: number; initialFrameSeq?: number; taskId: number; elapsedMs: number;
+  preFrameSeq: number; initialFrameSeq?: number; taskId: number | null; elapsedMs: number; performanceReport?: boolean; requireLuna?: boolean;
 }) {
   const { target, checkpoints } = scenario;
   const { postFrameSeq, preFrameSeq, targetMatches, taskStatus, assertions } = report;
@@ -351,16 +443,25 @@ export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: z.i
       if (matches.length !== 1) return "unverified";
       const assertion = matches[0];
       if (assertion.status === "passed") {
-        if (!assertion.evidence?.trim()) return "unverified";
+        if (!assertion.evidence?.trim() || /^(?:done|ok)(?:[\s/,]+(?:done|ok))*[.!。]?$/i.test(assertion.evidence.trim())) return "unverified";
         evidence.push(redact(assertion.evidence));
       }
       return assertion.status;
     });
     return { id: redact(id), status: verdict(statuses), evidence };
   });
+  const verification = report.lunaVerification;
+  const luna = verification && evaluateLunaBatchVerification(
+    buildBatchVerificationQuestions(checkpoints.at(-1)!.requiredEvidence), verification);
+  const verified: Verdict = report.controlsMatch === false || luna?.status === "failed" ? "failed"
+    : ((report.requireLuna || report.taskId === null) && !luna) ||
+      (luna && (luna.status !== "passed" || verification?.after.frameSeq !== postFrameSeq))
+      ? "unverified" : "passed";
   const completion: Verdict = taskStatus === "failed" ? "failed"
     : !targetMatches || ["blocked", "stopped", "timeout"].includes(taskStatus) ? "blocked"
     : fresh && taskStatus === "done" && report.toolOk !== false ? "passed" : "unverified";
+  const final = results.at(-1)!;
+  final.status = verdict([final.status, verified]);
   const scores = {
     "native-freefall": { passed: 0, total: 0 },
     "isolated-browser": { passed: 0, total: 0 },
@@ -368,7 +469,12 @@ export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: z.i
   };
   scores[target.channel] = { passed: results.filter((item) => item.status === "passed").length, total: results.length };
   return {
-    status: verdict([completion, ...results.map((item) => item.status)]),
+    ...(luna ? { lunaVerification: luna.status } : {}),
+    ...(report.performanceReport ? { metrics: buildDesktopQaPerformanceSummary({
+      ...report.metrics, totalDurationMs: { value: report.elapsedMs, source: "plugin" },
+      ...(luna?.latencyMs != null ? { lunaDecisionMs: { value: luna.latencyMs, source: "freefall" } } : {}),
+    }) } : {}),
+    status: verdict([completion, verified, ...results.map((item) => item.status)]),
     channel: target.channel, target: redact([target.appName, target.pageIdentifier].filter(Boolean).join(" / ")),
     appVersion: target.appVersion ? redact(target.appVersion) : null, elapsedMs: report.elapsedMs, taskId: report.taskId,
     checkpoints: results, uncovered: results.filter((item) => item.status !== "passed").map(({ id }) => id), scores,

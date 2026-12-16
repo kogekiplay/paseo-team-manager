@@ -4,12 +4,12 @@ import { parseTeamSettings, teamSettings, type TeamSettingsValues } from "../sha
 
 type SettingsListener = (next: TeamSettingsValues, prev: TeamSettingsValues) => void;
 
-export function createSettingsCache(server: Pick<PluginServerContext, "registerSettings">) {
+export function createSettingsCache(server: Pick<PluginServerContext, "registerSettings">, onInvalid?: () => void) {
   const registration = server.registerSettings(teamSettings);
   let settings = parseTeamSettings({});
   let observedUpdate = false;
   let hasValidSettings = false;
-  let status: "loading" | "ready" | "invalid" | "error" = "loading";
+  let status: "loading" | "ready" | "invalid" = "loading";
   let disposed = false;
   let initialized = false;
   const listeners = new Set<SettingsListener>();
@@ -17,7 +17,10 @@ export function createSettingsCache(server: Pick<PluginServerContext, "registerS
   const unsubscribe = registration.subscribe((state) => {
     if (disposed) return;
     status = state.status;
-    if (state.status !== "ready") return;
+    if (state.status !== "ready") {
+      onInvalid?.();
+      return;
+    }
     observedUpdate = true;
     hasValidSettings = true;
     const prev = settings;
@@ -28,13 +31,14 @@ export function createSettingsCache(server: Pick<PluginServerContext, "registerS
   });
   const ready = Promise.resolve().then(() => registration.read()).then((state) => {
     if (disposed || observedUpdate) return;
-    status = state.status;
+    // A later invalid event freezes desktop commands even when an older valid read completes.
+    if (status !== "invalid") status = state.status;
     if (state.status === "ready") {
       settings = state.values;
       hasValidSettings = true;
     }
   }).catch(() => {
-    if (!disposed && !observedUpdate) status = "error";
+    if (!disposed && !observedUpdate) status = "invalid";
   }).finally(() => { initialized = true; });
 
   return {

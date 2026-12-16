@@ -1,3 +1,4 @@
+import { DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaSettingsSchema } from "./desktop-qa-settings.ts";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
@@ -96,7 +97,15 @@ export const WorkspaceOverrideSchema = z.object({
   enabled: z.boolean().optional(),
   presetId: z.string().trim().min(1).max(64).optional(),
 });
-export const teamSettingsSchema = z.object({
+export const teamSettingsSchema = z.preprocess((values) => {
+  if (!isSettingsRecord(values)) return values;
+  if (values.desktopQA === undefined) {
+    return { ...values, desktopQA: { enabled: values.enableFreefallMcp } };
+  }
+  if (!isSettingsRecord(values.desktopQA)) return values;
+  return { ...values, enableFreefallMcp: values.desktopQA.enabled };
+}, z.object({
+  desktopQA: DesktopQaSettingsSchema.default(() => ({ ...DEFAULT_DESKTOP_QA_SETTINGS })),
   enabled: z.boolean().default(true),
   autoApplyToNewTopLevelAgents: z.boolean().default(true),
   showComposerControl: z.boolean().default(true),
@@ -106,7 +115,7 @@ export const teamSettingsSchema = z.object({
   defaultPresetId: z.string().trim().min(1).default("default-fullstack"),
   presets: z.array(TeamPresetSchema).min(1).default(createDefaultPresets),
   workspaceOverrides: z.record(z.string(), WorkspaceOverrideSchema).default({}),
-});
+}));
 
 export type FeatureValue = z.infer<typeof FeatureValueSchema>;
 export type SessionMemberOverride = z.infer<typeof SessionMemberOverrideSchema>;
@@ -513,7 +522,7 @@ function deduplicateMemberRoleIds(members: unknown[]): unknown[] {
   return deduplicated.every((member, index) => member === members[index]) ? members : deduplicated;
 }
 
-export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
+export function migrateToV8(values: unknown, fromVersion: number): unknown {
   if (fromVersion >= 8 || !isSettingsRecord(values)) return values;
   if (values.presets === undefined) {
     if (fromVersion >= 6) return values;
@@ -565,10 +574,25 @@ export function migrateTeamSettings(values: unknown, fromVersion: number): unkno
   return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
 }
 
+export function migrateV8ToV9(values: unknown): unknown {
+  if (!isSettingsRecord(values)) return values;
+  const desktopQA = values.desktopQA === undefined
+    ? { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: values.enableFreefallMcp === true }
+    : values.desktopQA;
+  const enabled = isSettingsRecord(desktopQA) && desktopQA.enabled === true;
+  if (values.desktopQA === desktopQA && values.enableFreefallMcp === enabled) return values;
+  return { ...values, desktopQA, enableFreefallMcp: enabled };
+}
+
+export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
+  const saved = fromVersion < 8 ? migrateToV8(values, fromVersion) : values;
+  return fromVersion < 9 ? migrateV8ToV9(saved) : saved;
+}
+
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 8,
+  version: 9,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });

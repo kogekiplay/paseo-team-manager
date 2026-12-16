@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import {
   DEFAULT_TEAM_SETTINGS,
   type TeamSettingsValues,
@@ -249,5 +250,95 @@ describe("client settings-store hardening", () => {
     assert.equal(writeRevisions[0], "rev-1");
     assert.equal(writeRevisions[1], "rev-remote");
     assert.equal(writeRevisions[2], "rev-saved-3");
+  });
+
+  it("deep-merges nested desktopQA patches, mirrors legacy enableFreefallMcp toggles, and replays safely on conflict", async () => {
+    let serverRevision = "rev-1";
+    let serverValues: TeamSettingsValues = applyDesktopQaPatch(
+      DEFAULT_TEAM_SETTINGS,
+      {
+        enabled: true,
+        strategy: "hybrid",
+        settleMs: 500,
+        reuseWorkflows: false,
+      },
+    );
+    let forceConflictOnce = true;
+    const writePayloads: TeamSettingsValues[] = [];
+
+    const client = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "ready",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        const req = input as { revision: string; values: TeamSettingsValues };
+        writePayloads.push(req.values);
+
+        if (forceConflictOnce) {
+          forceConflictOnce = false;
+          // Remote updates a sibling desktopQA field concurrently
+          serverRevision = "rev-remote-2";
+          serverValues = applyDesktopQaPatch(serverValues, {
+            frameTimeoutMs: 4500,
+            performanceReport: false,
+          });
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+
+        if (req.revision !== serverRevision) {
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+
+        serverRevision = `rev-saved-${writePayloads.length}`;
+        serverValues = req.values;
+        return {
+          status: "saved",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    await refreshTeamSettings();
+
+    // 1. Partial nested desktopQA patch triggers conflict, refreshes remote sibling changes, and preserves both
+    const strategyOk = await patchTeamSettings({
+      desktopQA: { strategy: "fast" },
+    });
+    assert.equal(strategyOk, true);
+    const afterStrategy = getSettingsStoreSnapshot().values;
+    assert.equal(afterStrategy.desktopQA.enabled, true);
+    assert.equal(afterStrategy.enableFreefallMcp, true);
+    assert.equal(afterStrategy.desktopQA.strategy, "fast");
+    assert.equal(afterStrategy.desktopQA.settleMs, 500);
+    assert.equal(afterStrategy.desktopQA.reuseWorkflows, false);
+    assert.equal(afterStrategy.desktopQA.frameTimeoutMs, 4500);
+    assert.equal(afterStrategy.desktopQA.performanceReport, false);
+
+    // 2. Legacy enableFreefallMcp=false patch without desktopQA cleanly turns off desktopQA.enabled while preserving siblings
+    const legacyDisableOk = await patchTeamSettings({
+      enableFreefallMcp: false,
+    });
+    assert.equal(legacyDisableOk, true);
+    const afterDisable = getSettingsStoreSnapshot().values;
+    assert.equal(afterDisable.enableFreefallMcp, false);
+    assert.equal(afterDisable.desktopQA.enabled, false);
+    assert.equal(afterDisable.desktopQA.strategy, "fast");
+    assert.equal(afterDisable.desktopQA.settleMs, 500);
+    assert.equal(afterDisable.desktopQA.frameTimeoutMs, 4500);
+
+    // 3. Invalid nested desktopQA patch (frameTimeoutMs <= settleMs) fails without issuing an invalid RPC write
+    const writesBeforeInvalid = writePayloads.length;
+    const invalidOk = await patchTeamSettings({
+      desktopQA: { settleMs: 1200, frameTimeoutMs: 1000 },
+    });
+    assert.equal(invalidOk, false);
+    assert.equal(writePayloads.length, writesBeforeInvalid);
   });
 });

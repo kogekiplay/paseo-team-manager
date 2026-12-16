@@ -142,4 +142,62 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.ok(zhHint.includes("team_desktop_qa_lock"));
     assert.ok(zhHint.includes("background"));
   });
+
+  it("includes all v0.8.0 desktopQA configuration, validation, and fallback notice keys in both locales", () => {
+    const desktopQaKeys = [
+      "settings.desktopQA.enabledLabel",
+      "settings.desktopQA.enabledHint",
+      "settings.desktopQA.strategyLabel",
+      "settings.desktopQA.strategyOptions.hybrid",
+      "settings.desktopQA.strategyOptions.fast",
+      "settings.desktopQA.strategyOptions.explore",
+      "settings.desktopQA.strategyHints.hybrid",
+      "settings.desktopQA.strategyHints.fast",
+      "settings.desktopQA.strategyHints.explore",
+      "settings.desktopQA.reuseWorkflowsLabel",
+      "settings.desktopQA.reuseWorkflowsHint",
+      "settings.desktopQA.performanceReportLabel",
+      "settings.desktopQA.performanceReportHint",
+      "settings.desktopQA.advancedToggleShow",
+      "settings.desktopQA.advancedToggleHide",
+      "settings.desktopQA.advancedSummary",
+      "settings.desktopQA.settleMsLabel",
+      "settings.desktopQA.settleMsHint",
+      "settings.desktopQA.framePollMsLabel",
+      "settings.desktopQA.framePollMsHint",
+      "settings.desktopQA.frameTimeoutMsLabel",
+      "settings.desktopQA.frameTimeoutMsHint",
+      "settings.desktopQA.maxStepRetriesLabel",
+      "settings.desktopQA.maxStepRetriesHint",
+      "settings.desktopQA.adaptiveWaitLabel",
+      "settings.desktopQA.adaptiveWaitHint",
+      "settings.desktopQA.preferPrivateModeLabel",
+      "settings.desktopQA.preferPrivateModeHint",
+      "settings.desktopQA.preferAccessibilityLabel",
+      "settings.desktopQA.preferAccessibilityHint",
+      "settings.desktopQA.batchActionsLabel",
+      "settings.desktopQA.batchActionsHint",
+      "settings.desktopQA.batchVerificationLabel",
+      "settings.desktopQA.batchVerificationHint",
+      "settings.desktopQA.validationInteger",
+      "settings.desktopQA.validationRange",
+      "settings.desktopQA.validationTimeoutExceedsSettle",
+      "settings.desktopQA.validationSettleBelowTimeout",
+      "settings.desktopQA.readonlyNotice",
+    ];
+    for (const key of desktopQaKeys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    const enNotice = en.get("settings.desktopQA.readonlyNotice") ?? "";
+    const zhNotice = zhCN.get("settings.desktopQA.readonlyNotice") ?? "";
+    assert.ok(enNotice.includes("Background"));
+    assert.ok(enNotice.includes("inherit"));
+    assert.ok(enNotice.includes("explore"));
+    assert.ok(zhNotice.includes("Background"));
+    assert.ok(zhNotice.includes("inherit"));
+    assert.ok(zhNotice.includes("explore"));
+  });
 });
