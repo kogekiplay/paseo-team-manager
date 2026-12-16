@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, WorkspaceTeamAgentSchema,
+  clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, reloadIdleSessionsRpc, WorkspaceTeamAgentSchema,
   type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
@@ -237,12 +237,55 @@ test("agent panel prefers the session directory and accepts an explicit cwd over
   assert.equal((await handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, values, homeDir)).cwd, cwd);
 });
 
-test("registered clear RPC validates inputs, clears one or all and returns structured host errors", async () => {
+function registeredHandlers() {
   const handlers = new Map<string, (input: unknown, context: { paseo: HostPaseoApi }) => unknown>();
   const server = {
     handle: (rpc: { name: string }, handler: NonNullable<ReturnType<typeof handlers.get>>) => handlers.set(rpc.name, handler),
   } as unknown as Pick<PluginServerContext, "handle">;
   registerTeamRpcs(server, { ...settings, isReady: () => true }, homeDir);
+  return handlers;
+}
+
+test("registered reload RPC scans all workspaces and reloads only distinct foreground idle sessions", async () => {
+  const handler = registeredHandlers().get("team.reload_idle_sessions");
+  assert.ok(handler);
+  assert.equal(reloadIdleSessionsRpc.name, "team.reload_idle_sessions");
+  const first = { id: "one", workspaceId: "local", status: "idle" };
+  const pages = [
+    [first, { id: "busy", status: "running" }, { id: "closed", status: "closed" },
+      { id: "archived", status: "idle", archivedAt: recordedAt }, { id: "background", status: "idle", background: true }],
+    [first, { id: "two", workspaceId: "other", status: "idle", labels: { [PARENT_AGENT_ID_LABEL]: first.id } },
+      { id: "starting", status: "initializing" }, { id: "error", status: "error" },
+      { id: "hidden-busy", status: "running", background: true }, { id: "archived-busy", status: "running", archivedAt: recordedAt }],
+  ];
+  const queries: HostAgentListOptions[] = [];
+  const calls: string[] = [];
+  const paseo = { agents: {
+    list: async (options: HostAgentListOptions) => {
+      queries.push(options);
+      const page = options.page?.cursor ? 1 : 0;
+      return { entries: pages[page].map((agent) => ({ agent })), pageInfo: { nextCursor: page ? null : "next" } };
+    },
+    ref: (id: string) => ({
+      refresh: async () => {
+        calls.push(`refresh ${id}`);
+        return { agent: { id, status: "idle" } };
+      },
+      reload: async () => { calls.push(`reload ${id}`); },
+    }),
+  } } as unknown as HostPaseoApi;
+  const result = reloadIdleSessionsRpc.output.parse(await handler(reloadIdleSessionsRpc.input.parse({}), { paseo }));
+  assert.deepEqual(queries.map((query) => query.page?.cursor), [undefined, "next"]);
+  for (const query of queries) {
+    assert.equal(query.includeBackground, false);
+    assert.deepEqual(query.filter, { statuses: ["idle", "running", "initializing"] });
+  }
+  assert.deepEqual(calls, ["refresh one", "reload one", "refresh two", "reload two"]);
+  assert.deepEqual(result, { ok: true, reloadedCount: 2, skippedRunningCount: 2, failedCount: 0, error: null });
+});
+
+test("registered clear RPC validates inputs, clears one or all and returns structured host errors", async () => {
+  const handlers = registeredHandlers();
   const frontend = { provider: "codex", model: "frontend-model" };
   let metadata = {
     retained: true,

@@ -89,6 +89,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
+    "team.reload_idle_sessions",
   ]);
 
   const defaults = parseTeamSettings({});

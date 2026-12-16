@@ -29,8 +29,10 @@ import {
 import {
   getProviderCatalogRpc,
   previewCommanderPromptRpc,
+  reloadIdleSessionsRpc,
   type ProviderCatalogEntry,
   type ProviderCatalogOutput,
+  type ReloadIdleSessionsOutput,
 } from "../shared/contracts.ts";
 import {
   applyDesktopQaPatch,
@@ -170,6 +172,7 @@ function ReadyTeamSettingsContent({
 
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const fetchPromptPreview = useRpc(previewCommanderPromptRpc);
+  const reloadIdleSessions = useRpc(reloadIdleSessionsRpc);
 
   useEffect(() => {
     syncSettingsSnapshot(settings.values, settings.revision);
@@ -203,6 +206,8 @@ function ReadyTeamSettingsContent({
 
   const [autoSaving, setAutoSaving] = useState<Bool>(false);
   const [localSaveError, setLocalSaveError] = useState<NullableStr>(null);
+  const [reloadingIdleSessions, setReloadingIdleSessions] = useState<Bool>(false);
+  const reloadingIdleSessionsRef = useRef<Bool>(false);
   const [armedConfirm, setArmedConfirm] = useState<ConfirmActionKind | null>(
     null,
   );
@@ -627,6 +632,77 @@ function ReadyTeamSettingsContent({
       clearTimeout(timer);
     };
   }, [previewExpanded, activePreset, resolvedDesktopQa, fetchPromptPreview]);
+
+  const handleReloadIdleSessions = useCallback(async () => {
+    if (reloadingIdleSessionsRef.current) return;
+    reloadingIdleSessionsRef.current = true;
+    setReloadingIdleSessions(true);
+    try {
+      const result: ReloadIdleSessionsOutput = await reloadIdleSessions({});
+      if (!result.ok || result.failedCount > 0) {
+        const errorMessage =
+          result.error ??
+          t("settings.general.reloadIdleSessionsFallbackError");
+        if (result.failedCount > 0) {
+          toast.error(
+            t("settings.general.reloadIdleSessionsPartialErrorToast", {
+              reloaded: result.reloadedCount,
+              failed: result.failedCount,
+              skipped: result.skippedRunningCount,
+              error: errorMessage,
+            }),
+          );
+        } else {
+          toast.error(
+            t("settings.general.reloadIdleSessionsErrorToast", {
+              error: errorMessage,
+            }),
+          );
+        }
+      } else if (result.reloadedCount > 0) {
+        if (result.skippedRunningCount > 0) {
+          toast.show(
+            t("settings.general.reloadIdleSessionsSuccessWithSkippedToast", {
+              reloaded: result.reloadedCount,
+              skipped: result.skippedRunningCount,
+            }),
+            { variant: "success" },
+          );
+        } else {
+          toast.show(
+            t("settings.general.reloadIdleSessionsSuccessToast", {
+              reloaded: result.reloadedCount,
+            }),
+            { variant: "success" },
+          );
+        }
+      } else if (result.skippedRunningCount > 0) {
+        toast.show(
+          t("settings.general.reloadIdleSessionsNoneWithSkippedToast", {
+            skipped: result.skippedRunningCount,
+          }),
+          { variant: "info" },
+        );
+      } else {
+        toast.show(t("settings.general.reloadIdleSessionsNoneToast"), {
+          variant: "info",
+        });
+      }
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+      toast.error(
+        t("settings.general.reloadIdleSessionsErrorToast", {
+          error: errorMessage,
+        }),
+      );
+    } finally {
+      reloadingIdleSessionsRef.current = false;
+      if (mountedRef.current) {
+        setReloadingIdleSessions(false);
+      }
+    }
+  }, [reloadIdleSessions, toast, t]);
 
   const handleResetDefaults = useCallback(async () => {
     clearDebounceTimer();
@@ -1325,6 +1401,17 @@ function ReadyTeamSettingsContent({
             onPatch={(patch) =>
               commitImmediate((current) => applyDesktopQaPatch(current, patch))
             }
+          />
+          <SettingsAction
+            label={t("settings.general.reloadIdleSessionsLabel")}
+            hint={t("settings.general.reloadIdleSessionsHint")}
+            actionLabel={
+              reloadingIdleSessions
+                ? t("settings.general.reloadingIdleSessionsAction")
+                : t("settings.general.reloadIdleSessionsAction")
+            }
+            disabled={reloadingIdleSessions || settings.saving || autoSaving}
+            onPress={() => void handleReloadIdleSessions()}
           />
         </SettingsCard>
       </SettingsSection>

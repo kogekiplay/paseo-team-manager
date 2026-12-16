@@ -30,7 +30,18 @@
       "enforceDefaultsLabel": "创建角色子智能体时自动补齐默认参数",
       "enforceDefaultsHint": "仅对显式携带 paseo-team-manager.role 元数据的会话创建生效，自动补齐未传的模型、模式、思考深度与特性选项。",
       "enableFreefallMcpLabel": "启用 Freefall MCP 桌面操作",
-      "enableFreefallMcpHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区互斥锁工具 team_desktop_qa_lock 并在名册暴露占用状态，按宿主机 OS 动态适配多路并行 QA：Web（bsk/Playwright）与直连移动模拟器（macOS 支持 iOS xcrun simctl + Android adb，Windows/Linux 支持 Android adb）不占桌面锁可并行，宿主机共享桌面 GUI（macOS Freefall MCP background 任务、Windows UIA、Linux AT-SPI/X11/Wayland）独占单槽锁（maxDesktopConcurrency = 1），Frontend/DevOps 仅按需只读观察隔离目标并在忙时避让。"
+      "enableFreefallMcpHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区互斥锁工具 team_desktop_qa_lock 并在名册暴露占用状态，按宿主机 OS 动态适配多路并行 QA：Web（bsk/Playwright）与直连移动模拟器（macOS 支持 iOS xcrun simctl + Android adb，Windows/Linux 支持 Android adb）不占桌面锁可并行，宿主机共享桌面 GUI（macOS Freefall MCP background 任务、Windows UIA、Linux AT-SPI/X11/Wayland）独占单槽锁（maxDesktopConcurrency = 1），Frontend/DevOps 仅按需只读观察隔离目标并在忙时避让。",
+      "reloadIdleSessionsLabel": "重载全部空闲会话",
+      "reloadIdleSessionsHint": "立即重载当前宿主机所有工作区的空闲会话，使最新团队指令与配置马上生效；正在运行的会话会自动跳过，不会被中断。",
+      "reloadIdleSessionsAction": "重载全部空闲会话",
+      "reloadingIdleSessionsAction": "重载中…",
+      "reloadIdleSessionsSuccessToast": "已重载 {{reloaded}} 个空闲会话",
+      "reloadIdleSessionsSuccessWithSkippedToast": "已重载 {{reloaded}} 个空闲会话，跳过 {{skipped}} 个运行中会话",
+      "reloadIdleSessionsNoneToast": "当前宿主机没有需要重载的空闲会话",
+      "reloadIdleSessionsNoneWithSkippedToast": "暂无可重载的空闲会话（已跳过 {{skipped}} 个运行中会话）",
+      "reloadIdleSessionsPartialErrorToast": "重载部分失败：成功 {{reloaded}} 个，失败 {{failed}} 个，跳过运行中 {{skipped}} 个（{{error}}）",
+      "reloadIdleSessionsErrorToast": "重载空闲会话失败：{{error}}",
+      "reloadIdleSessionsFallbackError": "未知错误"
     },
     "desktopQA": {
       "enabledLabel": "桌面 QA 自动化（Freefall MCP）",

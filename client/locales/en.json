@@ -30,7 +30,18 @@
       "enforceDefaultsLabel": "Fill member defaults on creation",
       "enforceDefaultsHint": "Applies only when creating sessions with explicit paseo-team-manager.role metadata, filling in omitted model, mode, thinking, and provider options.",
       "enableFreefallMcpLabel": "Enable Freefall MCP computer use",
-      "enableFreefallMcpHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock to QA and surfaces desktop occupancy in the roster, adapting multi-lane parallel QA dynamically to the host OS: Web (bsk/Playwright) and direct mobile emulators (iOS xcrun simctl + Android adb on macOS; Android adb on Windows/Linux) bypass the desktop lock, while host shared desktop GUI (macOS Freefall MCP background tasks, Windows UIA, Linux AT-SPI/X11/Wayland) holds the exclusive single-slot lock (maxDesktopConcurrency = 1), and Frontend/DevOps only run on-demand read-only observation on isolated targets and yield when busy."
+      "enableFreefallMcpHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock to QA and surfaces desktop occupancy in the roster, adapting multi-lane parallel QA dynamically to the host OS: Web (bsk/Playwright) and direct mobile emulators (iOS xcrun simctl + Android adb on macOS; Android adb on Windows/Linux) bypass the desktop lock, while host shared desktop GUI (macOS Freefall MCP background tasks, Windows UIA, Linux AT-SPI/X11/Wayland) holds the exclusive single-slot lock (maxDesktopConcurrency = 1), and Frontend/DevOps only run on-demand read-only observation on isolated targets and yield when busy.",
+      "reloadIdleSessionsLabel": "Reload all idle sessions",
+      "reloadIdleSessionsHint": "Reopens all idle sessions across workspaces on this host so updated team instructions and settings take effect immediately. Running sessions are automatically skipped and never interrupted.",
+      "reloadIdleSessionsAction": "Reload all idle",
+      "reloadingIdleSessionsAction": "Reloading…",
+      "reloadIdleSessionsSuccessToast": "Reloaded {{reloaded}} idle session(s)",
+      "reloadIdleSessionsSuccessWithSkippedToast": "Reloaded {{reloaded}} idle session(s), skipped {{skipped}} running",
+      "reloadIdleSessionsNoneToast": "No idle sessions to reload on this host",
+      "reloadIdleSessionsNoneWithSkippedToast": "No idle sessions to reload (skipped {{skipped}} running)",
+      "reloadIdleSessionsPartialErrorToast": "Reload partially failed: {{reloaded}} reloaded, {{failed}} failed, {{skipped}} running skipped ({{error}})",
+      "reloadIdleSessionsErrorToast": "Failed to reload idle sessions: {{error}}",
+      "reloadIdleSessionsFallbackError": "Unknown error"
     },
     "desktopQA": {
       "enabledLabel": "Desktop QA Automation (Freefall MCP)",

@@ -9,7 +9,9 @@ import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import type { RosterHistory } from "../roster-history.ts";
-import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot } from "../tools.ts";
+import {
+  createRosterTool, createUpdateMemberModelTool, handleReloadIdleSessions, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
+} from "../tools.ts";
 
 const homeDir = "/Users/tester";
 const cwd = `${homeDir}/project`;
@@ -47,6 +49,79 @@ function createHost({ children = [child], listError }: { children?: readonly Par
     },
   } as unknown as HostPaseoApi;
 }
+
+function idleHost(ids: string[], ref: (id: string) => { refresh?: () => Promise<unknown>; reload: () => Promise<void> }): HostPaseoApi {
+  const agents = createHost({ children: ids.map((id) => ({ id, status: "idle" })) }).agents;
+  return { agents: { list: agents.list, ref } } as unknown as HostPaseoApi;
+}
+
+test("idle reload rechecks each session and skips newly busy, closed, archived or background sessions", async () => {
+  const latest: Record<string, Partial<HostAgent>> = {
+    running: { status: "running" }, starting: { status: "initializing" }, closed: { status: "closed" },
+    error: { status: "error" }, archived: { status: "idle", archivedAt: "2026-12-01T10:00:00.000Z" },
+    background: { status: "idle", background: true }, ready: { status: "idle" },
+  };
+  const reloaded: string[] = [];
+  const paseo = idleHost(Object.keys(latest), (id) => ({
+    refresh: async () => ({ agent: latest[id] }),
+    reload: async () => { reloaded.push(id); },
+  }));
+  assert.deepEqual(await handleReloadIdleSessions(paseo),
+    { ok: true, reloadedCount: 1, skippedRunningCount: 2, failedCount: 0, error: null });
+  assert.deepEqual(reloaded, ["ready"]);
+});
+
+test("idle reload uses the listed state when refresh is missing, empty or rejected", async () => {
+  const ids = ["missing", "empty", "rejected"];
+  const reloaded: string[] = [];
+  const paseo = idleHost(ids, (id) => ({
+    refresh: id === "missing" ? undefined : async () => {
+      if (id === "rejected") throw new Error("refresh failed");
+      return null;
+    },
+    reload: async () => { reloaded.push(id); },
+  }));
+  assert.deepEqual(await handleReloadIdleSessions(paseo),
+    { ok: true, reloadedCount: 3, skippedRunningCount: 0, failedCount: 0, error: null });
+  assert.deepEqual(reloaded, ids);
+});
+
+test("idle reload continues after individual failures and reports only the first formatted error", async () => {
+  const ids = ["first", "second", "third", "last"];
+  const firstError = "  provider unavailable  ";
+  const attempted: string[] = [];
+  const paseo = idleHost(ids, (id) => ({
+    reload: async () => {
+      attempted.push(id);
+      if (id === "first") throw { content: firstError };
+      if (id === "third") throw new Error("later failure");
+    },
+  }));
+  assert.deepEqual(await handleReloadIdleSessions(paseo),
+    { ok: false, reloadedCount: 2, skippedRunningCount: 0, failedCount: 2, error: firstError });
+  assert.deepEqual(attempted, ids);
+});
+
+test("idle reload succeeds with no idle candidates and counts only busy sessions", async () => {
+  const paseo = createHost({ children: [{ id: "busy", status: "running" }, { id: "closed", status: "closed" }] });
+  assert.deepEqual(await handleReloadIdleSessions(paseo),
+    { ok: true, reloadedCount: 0, skippedRunningCount: 1, failedCount: 0, error: null });
+});
+
+test("a later listing failure prevents any reload and returns zero counts", async () => {
+  let pages = 0;
+  const attempted: string[] = [];
+  const paseo = { agents: {
+    list: async () => {
+      if (++pages === 2) throw new Error("listing failed");
+      return { entries: [{ agent: child }, { agent: { id: "busy", status: "running" } }], pageInfo: { nextCursor: "more" } };
+    },
+    ref: (id: string) => ({ reload: async () => { attempted.push(id); } }),
+  } } as unknown as HostPaseoApi;
+  assert.deepEqual(await handleReloadIdleSessions(paseo),
+    { ok: false, reloadedCount: 0, skippedRunningCount: 0, failedCount: 0, error: "listing failed" });
+  assert.deepEqual(attempted, []);
+});
 
 test("the compact roster produces the same seven-member snapshot from tool and MCP envelopes", async () => {
   const paseo = createHost();

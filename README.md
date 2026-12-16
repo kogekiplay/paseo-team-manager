@@ -129,7 +129,7 @@ Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 →
 ### Offline rollback to v0.7.0
 
 1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
-2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.8.1** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
+2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.8.2** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
@@ -184,6 +184,14 @@ The Commander checks the live roster before assigning work. An existing session 
 Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured mode from the exact provider/model slot, including a candidate slot. Automatic matching, fallback and sync plans leave permission mode selection to Paseo or the user. When a controlled feature is cleared, an in-place sync restores its catalog default if the current value differs and the target model's catalog describes that control.
 
 The workspace state RPC includes live direct children of local Commanders in other worktrees. It returns their actual workspace IDs and directories, marks them with `isExternalWorktree`, and computes drift against their parent Commander's plan. A panel scoped to an active local Commander loads that Commander's external children. A workspace-wide view loads them for all active local Commanders, excluding unrelated external agents. When the workspace has exactly one active Commander, the RPC includes its `activeCommanderId` and session overrides. The `team.clear_session_overrides` RPC clears one role or all overrides and serializes the write with `team_update_member_model` for that Commander.
+
+## Reloading idle sessions across the host
+
+v0.8.2 adds the `team.reload_idle_sessions` RPC for an explicit action in global Team Manager Settings. Call it with `{}` to reopen idle sessions with the current configuration across **all workspaces on the connected host**. This includes sessions outside the current team. Saving settings alone does not trigger a reload.
+
+The server skips archived, background, closed and errored sessions. It counts running and initializing sessions as busy and rechecks each idle candidate just before reloading it. If a refresh is unavailable, fails or returns no snapshot, the server uses the listed state. Paseo checks and reloads in separate calls, so a turn that starts in between could still be interrupted.
+
+The response gives `reloadedCount`, `skippedRunningCount` and `failedCount`. Individual failures leave the remaining sessions eligible and return `ok: false` with the first message in `error`. A listing failure returns `ok: false` and zero counts before any reload. A successful scan with no idle sessions returns `ok: true` and `reloadedCount: 0`.
 
 ## Roster timeline details
 

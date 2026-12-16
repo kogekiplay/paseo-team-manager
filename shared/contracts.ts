@@ -164,6 +164,14 @@ export const clearSessionOverridesOutputSchema = z.object({
   sessionMemberOverrides: SessionMemberOverridesMapSchema,
   error: z.string().nullable(),
 });
+export const reloadIdleSessionsInputSchema = z.object({});
+export const reloadIdleSessionsOutputSchema = z.object({
+  ok: z.boolean(),
+  reloadedCount: z.number().int().min(0),
+  skippedRunningCount: z.number().int().min(0),
+  failedCount: z.number().int().min(0),
+  error: z.string().nullable(),
+});
 
 export const getProviderCatalogRpc = defineRpc({
   name: "team.provider_catalog", input: providerCatalogInputSchema, output: providerCatalogOutputSchema,
@@ -182,6 +190,9 @@ export const getRosterCallDetailRpc = defineRpc({
 });
 export const clearSessionOverridesRpc = defineRpc({
   name: "team.clear_session_overrides", input: clearSessionOverridesInputSchema, output: clearSessionOverridesOutputSchema,
+});
+export const reloadIdleSessionsRpc = defineRpc({
+  name: "team.reload_idle_sessions", input: reloadIdleSessionsInputSchema, output: reloadIdleSessionsOutputSchema,
 });
 
 export type ProviderCatalogControl = z.infer<typeof ProviderCatalogControlSchema>;
@@ -207,3 +218,5 @@ export type RosterCallDetailInput = z.infer<typeof rosterCallDetailInputSchema>;
 export type RosterCallDetailOutput = z.infer<typeof rosterCallDetailOutputSchema>;
 export type ClearSessionOverridesInput = z.infer<typeof clearSessionOverridesInputSchema>;
 export type ClearSessionOverridesOutput = z.infer<typeof clearSessionOverridesOutputSchema>;
+export type ReloadIdleSessionsInput = z.infer<typeof reloadIdleSessionsInputSchema>;
+export type ReloadIdleSessionsOutput = z.infer<typeof reloadIdleSessionsOutputSchema>;

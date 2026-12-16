@@ -187,6 +187,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
     - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。工作区视图恰有一个活跃指挥时返回 `activeCommanderId` 和该会话的覆盖。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
+    - `reloadIdleSessionsRpc`（`team.reload_idle_sessions`）供全局团队管理设置页显式调用。输入为 `{}`，作用范围覆盖当前宿主机所有工作区，包括团队外会话。
     - `previewCommanderPromptRpc`（`team.preview_prompt`）同时预览指挥和指定角色的指令。可选 `desktopQA` 是无默认值的局部补丁，按字段合并并重新校验超时。开关优先级依次为 `desktopQA.enabled`、旧请求字段 `enableFreefallMcp`、宿主值，显式 `false` 生效。预览不写回设置。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
@@ -289,6 +290,12 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 - 生效的会话覆盖把该角色锁定为单模型。清除覆盖后恢复完整模型池，候选配置与顺位参与有序模型池的指纹。
 - 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取其存活子智能体，只将非忙碌实例的偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
 - Paseo 0.17.1 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
+
+#### v0.8.2 一键重载全部空闲会话
+
+- `registerTeamRpcs` 将请求交给 `handleReloadIdleSessions`。沿用 `listAgents` 分页并按会话 ID 去重，限前台、未归档的 `idle`、`running` 和 `initializing` 会话。全部页面读取成功后才开始重载。任何一页查询失败均返回 `ok: false`、三个零计数和格式化错误。
+- 服务端逐个处理空闲候选，在每次 `reload()` 前调用可用的 `refresh()`。新快照显示已归档、转入后台或不再空闲时跳过。列表和复核中发现的 `running`、`initializing` 均计入 `skippedRunningCount`。缺少刷新接口、刷新请求被拒绝或未返回快照时沿用列表状态。复核与重载之间仍有竞态，设置页应由用户主动触发，等待期间禁用重复点击。
+- `reloadedCount` 统计成功次数。单个会话失败时递增 `failedCount` 并继续，仅保留首条经 `formatToolCallErrorText` 格式化的 `error`。扫描成功且无重载失败时返回 `ok: true` 和 `error: null`，包括没有空闲候选的情况。
 
 #### v0.3.4 名册调用时间线详情
 

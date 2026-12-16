@@ -3,11 +3,14 @@ import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { describeHostQaLanes, detectHostPlatform, planDesktopQaDispatch, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
-import type { ClearSessionOverridesInput, ClearSessionOverridesOutput, ProviderCatalogEntry, WorkspaceTeamAgent, WorkspaceTeamAgentSchema } from "../shared/contracts.ts";
+import {
+  reloadIdleSessionsOutputSchema, type ClearSessionOverridesInput, type ClearSessionOverridesOutput, type ProviderCatalogEntry,
+  type ReloadIdleSessionsOutput, type WorkspaceTeamAgent, type WorkspaceTeamAgentSchema,
+} from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
+import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
@@ -51,6 +54,51 @@ async function listAgents(
     else break;
   } while (cursor);
   return [...agents.values()];
+}
+
+export async function handleReloadIdleSessions(paseo: PaseoApi): Promise<ReloadIdleSessionsOutput> {
+  const statuses: HostAgent["status"][] = ["idle", "running", "initializing"];
+  let agents: PaseoAgent[];
+  try {
+    // Finish every page before changing any sessions, even if a later page fails.
+    agents = await listAgents(paseo, { includeBackground: false, filter: { statuses } },
+      (agent) => statuses.includes(agent.status));
+  } catch (error) {
+    return reloadIdleSessionsOutputSchema.parse({
+      ok: false, reloadedCount: 0, skippedRunningCount: 0, failedCount: 0,
+      error: formatToolCallErrorText(error) ?? "无法获取会话列表。",
+    });
+  }
+
+  let reloadedCount = 0;
+  let skippedRunningCount = 0;
+  let failedCount = 0;
+  let firstError: string | null = null;
+  for (const agent of agents) {
+    if (isBusyAgentStatus(agent.status)) {
+      skippedRunningCount++;
+      continue;
+    }
+    try {
+      const ref = paseo.agents.ref(agent.id);
+      // reload() can interrupt a turn. Recheck each candidate immediately before calling it.
+      const latest = typeof ref.refresh === "function" ? await ref.refresh().catch(() => null) : null;
+      const current = latest?.agent ?? agent;
+      if (current.archivedAt || current.background) continue;
+      if (current.status !== "idle") {
+        if (isBusyAgentStatus(current.status)) skippedRunningCount++;
+        continue;
+      }
+      await ref.reload();
+      reloadedCount++;
+    } catch (error) {
+      failedCount++;
+      firstError ??= formatToolCallErrorText(error) ?? "无法重载空闲会话。";
+    }
+  }
+  return reloadIdleSessionsOutputSchema.parse({
+    ok: failedCount === 0, reloadedCount, skippedRunningCount, failedCount, error: firstError,
+  });
 }
 
 export function listWorkspaceAgents(

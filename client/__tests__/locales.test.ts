@@ -215,4 +215,26 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
     }
   });
+
+  it("includes all v0.8.2 reload-all-idle-sessions action and toast keys in both locales", () => {
+    const reloadKeys = [
+      "settings.general.reloadIdleSessionsLabel",
+      "settings.general.reloadIdleSessionsHint",
+      "settings.general.reloadIdleSessionsAction",
+      "settings.general.reloadingIdleSessionsAction",
+      "settings.general.reloadIdleSessionsSuccessToast",
+      "settings.general.reloadIdleSessionsSuccessWithSkippedToast",
+      "settings.general.reloadIdleSessionsNoneToast",
+      "settings.general.reloadIdleSessionsNoneWithSkippedToast",
+      "settings.general.reloadIdleSessionsPartialErrorToast",
+      "settings.general.reloadIdleSessionsErrorToast",
+      "settings.general.reloadIdleSessionsFallbackError",
+    ];
+    for (const key of reloadKeys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+  });
 });

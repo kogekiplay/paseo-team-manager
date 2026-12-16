@@ -3,7 +3,7 @@ import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts"
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
-  ProviderCatalogEntrySchema, ProviderCatalogControlSchema,
+  ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc,
   type ProviderCatalogEntry, type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
@@ -18,7 +18,7 @@ import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
-  clearCommanderSessionOverrides, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
+  clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
   resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
 import type { HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
@@ -257,4 +257,5 @@ export function registerTeamRpcs(
     if (!cache.isReady()) return { ok: false, sessionMemberOverrides: {}, error: "团队设置尚未就绪。" };
     return clearCommanderSessionOverrides(paseo, input, cache.getSettings, homeDir);
   });
+  server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => handleReloadIdleSessions(paseo));
 }
