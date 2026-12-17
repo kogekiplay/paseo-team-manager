@@ -278,6 +278,7 @@
     "allowDirectEditBadge": "Commander can edit",
     "sources": {
       "agent-metadata": "Session override",
+      "scheduled-agent": "Scheduled task",
       "workspace-override": "Workspace override",
       "excluded-directory": "Excluded directory",
       "global-default": "Global default"

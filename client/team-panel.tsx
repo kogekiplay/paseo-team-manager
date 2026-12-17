@@ -107,10 +107,12 @@ function getSourceLabelKey(
   source: WorkspaceTeamStateOutput["decisionSource"],
 ):
   | "panel.sources.agent-metadata"
+  | "panel.sources.scheduled-agent"
   | "panel.sources.workspace-override"
   | "panel.sources.excluded-directory"
   | "panel.sources.global-default" {
   if (source === "agent-metadata") return "panel.sources.agent-metadata";
+  if (source === "scheduled-agent") return "panel.sources.scheduled-agent";
   if (source === "workspace-override") return "panel.sources.workspace-override";
   if (source === "excluded-directory") return "panel.sources.excluded-directory";
   return "panel.sources.global-default";

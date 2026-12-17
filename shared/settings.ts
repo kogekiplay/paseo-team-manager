@@ -7,6 +7,8 @@ export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
 export const MAX_MEMBER_CONCURRENCY = 6;
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+export const SCHEDULE_ID_LABEL = "paseo.schedule-id";
+export const SCHEDULE_RUN_LABEL = "paseo.schedule-run";
 export const METADATA_KEYS = {
   teamEnabled: "paseo-team-manager.enabled",
   presetId: "paseo-team-manager.presetId",
