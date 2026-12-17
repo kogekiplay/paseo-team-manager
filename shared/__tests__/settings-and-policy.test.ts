@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  extractRoleIdFromTitle, findMatchingExcludedDirectory, findMemberByRole, isSubagentLabels,
+  extractRoleIdFromTitle, findMatchingExcludedDirectory, findMemberByRole, isScheduledAgentLabels, isSubagentLabels,
   normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, resolveWorkspaceOverride,
 } from "../policy.ts";
 import {
   applySessionMemberOverridesToPreset, computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefault3dModelingPreset, createDefaultPresets,
   DEFAULT_TEAM_SETTINGS, filterActiveSessionMemberOverrides, formatProviderModel, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, migrateTeamSettings, migrateToV8,
-  PARENT_AGENT_ID_LABEL, parseSessionMemberOverrides, parseTeamSettings, teamSettings, TeamMemberSchema, TeamPresetSchema,
+  PARENT_AGENT_ID_LABEL, parseSessionMemberOverrides, parseTeamSettings, SCHEDULE_ID_LABEL, SCHEDULE_RUN_LABEL, teamSettings, TeamMemberSchema, TeamPresetSchema,
 } from "../settings.ts";
 
 const homeDir = "/Users/tester";
@@ -667,4 +667,36 @@ test("v1–v9 custom teams preserve model pools, modes, capacity and workspace/s
     assert.equal(effective.preset.members[0].modeId, "explicit-2");
     assert.equal(computeTeamSyncFingerprint(settings), computeTeamSyncFingerprint({ ...settings, enableFreefallMcp: true }));
   }
+});
+
+test("scheduled agents skip auto-apply and workspace overrides unless explicitly opted in via agent metadata", () => {
+  const settings = parseTeamSettings({
+    enabled: true,
+    autoApplyToNewTopLevelAgents: true,
+    workspaceOverrides: { "workspace-1": { enabled: true } },
+  });
+  assert.equal(isScheduledAgentLabels({ [SCHEDULE_ID_LABEL]: "sched-1" }), true);
+  assert.equal(isScheduledAgentLabels({ [SCHEDULE_RUN_LABEL]: "run-1" }), true);
+  assert.equal(isScheduledAgentLabels({}), false);
+
+  const byScheduleId = resolveEffectiveTeamConfig({
+    settings,
+    homeDir,
+    workspaceId: "workspace-1",
+    cwd: "/repo",
+    labels: { [SCHEDULE_ID_LABEL]: "sched-1", [SCHEDULE_RUN_LABEL]: "run-1" },
+  });
+  assert.equal(byScheduleId.enabled, false);
+  assert.equal(byScheduleId.source, "scheduled-agent");
+
+  const optedIn = resolveEffectiveTeamConfig({
+    settings,
+    homeDir,
+    workspaceId: "workspace-1",
+    cwd: "/repo",
+    labels: { [SCHEDULE_ID_LABEL]: "sched-1" },
+    metadata: { [METADATA_KEYS.teamEnabled]: true },
+  });
+  assert.equal(optedIn.enabled, true);
+  assert.equal(optedIn.source, "agent-metadata");
 });

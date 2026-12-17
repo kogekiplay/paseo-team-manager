@@ -278,6 +278,7 @@
     "allowDirectEditBadge": "允许指挥直接修改",
     "sources": {
       "agent-metadata": "单会话覆盖",
+      "scheduled-agent": "定时任务",
       "workspace-override": "工作区覆盖",
       "excluded-directory": "排除目录",
       "global-default": "全局默认"

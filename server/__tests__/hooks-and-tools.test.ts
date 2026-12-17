@@ -10,7 +10,7 @@ import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import { buildSubagentRolePrompt } from "../../shared/prompt-builder.ts";
 import { extractEmbeddedRosterOutput, type RosterSnapshot } from "../../shared/roster-timeline.ts";
 import {
-  computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
+  computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, SCHEDULE_ID_LABEL, SCHEDULE_RUN_LABEL,
 } from "../../shared/settings.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
 import { clearCommanderSessionOverrides, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
@@ -1021,4 +1021,26 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   assert.equal((await call()).desktopQaDispatch.action, "wait");
   values = applyDesktopQaPatch(values, { enabled: false });
   assert.deepEqual(await roster.execute({}, context), await legacy.execute({}, context));
+});
+
+test("agent.open.before does not inject commander prompt or tools into scheduled agents unless explicitly enabled", () => {
+  const roster = createRosterTool(() => settings, homeDir);
+  const baseRequest: PluginHookRequests["agent.open.before"] = {
+    ...openRequest,
+    agentId: "scheduled-agent-1",
+    provider: "claude",
+    title: "Daily check",
+    labels: { [SCHEDULE_ID_LABEL]: "sched-1", [SCHEDULE_RUN_LABEL]: "run-1" },
+  };
+  assert.equal(applyAgentOpenBefore(baseRequest, settings, roster, homeDir), undefined);
+
+  const optedIn = applyAgentOpenBefore(
+    { ...baseRequest, metadata: { [METADATA_KEYS.teamEnabled]: true } },
+    settings,
+    roster,
+    homeDir,
+  );
+  assert.ok(optedIn);
+  assert.equal(optedIn.tools.length, 1);
+  assert.match(optedIn.appendSystemPrompt?.[0] ?? "", /指挥 Commander/);
 });

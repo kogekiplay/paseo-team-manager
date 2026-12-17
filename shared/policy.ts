@@ -1,5 +1,5 @@
 import {
-  LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
+  LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, SCHEDULE_ID_LABEL, SCHEDULE_RUN_LABEL,
   applySessionMemberOverridesToPreset, filterActiveSessionMemberOverrides, normalizeDirectoryPath, parseSessionMemberOverrides,
   type SessionMemberOverridesMap, type TeamMember, type TeamPreset, type TeamSettingsValues, type WorkspaceOverride,
 } from "./settings.ts";
@@ -8,6 +8,7 @@ export { normalizeDirectoryPath } from "./settings.ts";
 
 export type EffectiveDecisionSource =
   | "agent-metadata"
+  | "scheduled-agent"
   | "workspace-override"
   | "excluded-directory"
   | "global-default";
@@ -72,6 +73,10 @@ export function isSubagentLabels(labels: AgentContext["labels"]): boolean {
   return Boolean(readLabelValue(labels, PARENT_AGENT_ID_LABEL));
 }
 
+export function isScheduledAgentLabels(labels: AgentContext["labels"]): boolean {
+  return Boolean(readLabelValue(labels, SCHEDULE_ID_LABEL) || readLabelValue(labels, SCHEDULE_RUN_LABEL));
+}
+
 export function extractRoleIdFromTitle(title: string | null | undefined): string | null {
   return title?.match(/^\s*\[([a-z0-9][a-z0-9_-]*)(?:[\s#/|:][^\]]*)?\]/i)?.[1].toLowerCase() ?? null;
 }
@@ -114,6 +119,7 @@ export function resolveEffectiveTeamConfig({
 
   const metadataEnabled = metadata?.[METADATA_KEYS.teamEnabled];
   if (typeof metadataEnabled === "boolean") return { ...selection, enabled: metadataEnabled, source: "agent-metadata" };
+  if (isScheduledAgentLabels(labels)) return { ...selection, enabled: false, source: "scheduled-agent" };
   if (typeof override?.enabled === "boolean") return { ...selection, enabled: override.enabled, source: "workspace-override" };
   if (excludedByDirectory !== null) return { ...selection, enabled: false, source: "excluded-directory" };
   return { ...selection, enabled: settings.enabled && settings.autoApplyToNewTopLevelAgents, source: "global-default" };

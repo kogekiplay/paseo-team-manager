@@ -7,7 +7,7 @@ export const ROSTER_TIMELINE_VERSION = 1;
 export const MemberResolutionStatusSchema = z.enum(["explicit", "auto-matched", "fallback-host", "fallback-caller", "unresolved"]);
 export const AgentSyncStatusSchema = z.enum(["in-sync", "update-in-place", "replace-provider", "unresolved"]);
 export const EffectiveDecisionSourceSchema = z.enum([
-  "agent-metadata", "workspace-override", "excluded-directory", "global-default",
+  "agent-metadata", "scheduled-agent", "workspace-override", "excluded-directory", "global-default",
 ]);
 
 export const RosterCallSourceSchema = z.enum(["embedded", "recorded", "live-fallback"]);
