@@ -1,3 +1,4 @@
+import { DesktopQaStatusOutputSchema } from "./freefall-contracts.ts";
 import { DesktopQaSettingsPatchSchema } from "./desktop-qa-settings.ts";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
@@ -238,3 +239,10 @@ export type ReloadIdleSessionsInput = z.infer<typeof reloadIdleSessionsInputSche
 export type ReloadIdleSessionsOutput = z.infer<typeof reloadIdleSessionsOutputSchema>;
 export type ArchiveStaleSubagentsInput = z.infer<typeof archiveStaleSubagentsInputSchema>;
 export type ArchiveStaleSubagentsOutput = z.infer<typeof archiveStaleSubagentsOutputSchema>;
+
+export { DesktopQaHealthSnapshotSchema, DesktopQaMetricsSummarySchema, DesktopQaStatusOutputSchema,
+  type DesktopQaHealthSnapshot, type DesktopQaMetricsSummary, type DesktopQaStatusOutput } from "./freefall-contracts.ts";
+export const getDesktopQaStatusRpc = defineRpc({
+  name: "team.desktop_qa_status", input: z.strictObject({ workspaceId: z.string().trim().min(1).optional() }),
+  output: DesktopQaStatusOutputSchema,
+});

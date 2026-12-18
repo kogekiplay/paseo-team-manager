@@ -1,4 +1,7 @@
-import { applyDesktopQaPatch } from "./shared/desktop-qa-settings.ts";
+import { join } from "node:path";
+import { FreefallHealthService } from "./server/freefall-health.ts";
+import { MacAccessibilityReader } from "./server/macos-ax-reader.ts";
+import { applyDesktopQaPatch, resolveDesktopQaSettings } from "./shared/desktop-qa-settings.ts";
 import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
 import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
@@ -53,8 +56,12 @@ export default function contribute(server: PluginServerContext) {
   const coordinator = () => {
     if (!desktopEnabled()) return;
     if (!desktopQaCoordinator) {
-      workflowStore = new WorkflowStore({ enabled: () => desktopEnabled() && cache.getSettings().desktopQA.reuseWorkflows });
-      desktopQaCoordinator = new DesktopQaCoordinator({ workflowStore, isEnabled: desktopEnabled });
+      const directory = join(process.env.PASEO_HOME || join(homeDir, ".paseo"), "plugin-data", "paseo-team-manager", "v2");
+      workflowStore = new WorkflowStore({ directory, enabled: () => desktopEnabled() && cache.getSettings().desktopQA.reuseWorkflows });
+      desktopQaCoordinator = new DesktopQaCoordinator({ workflowStore, isEnabled: desktopEnabled,
+        health: new FreefallHealthService(), reader: new MacAccessibilityReader(),
+        getPolicy: () => resolveDesktopQaSettings(cache.getSettings()),
+      });
     }
     return desktopQaCoordinator;
   };
@@ -64,7 +71,7 @@ export default function contribute(server: PluginServerContext) {
   };
   let syncRevision = 0;
   const unsubscribeSettings = cache.subscribe((next, prev) => {
-    if (!desktopEnabled() || JSON.stringify(next.desktopQA) !== JSON.stringify(prev.desktopQA)) desktopQaCoordinator?.reset();
+    if (!desktopEnabled() || JSON.stringify(resolveDesktopQaSettings(next)) !== JSON.stringify(resolveDesktopQaSettings(prev))) desktopQaCoordinator?.reset();
     if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) {
       syncRevision++;
       cancelAutoArchive();
@@ -142,7 +149,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.close.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
     server.addHook("agent.archive.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
   ];
-  registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds);
+  registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, coordinator);
 
   return async () => {
     disposed = true;

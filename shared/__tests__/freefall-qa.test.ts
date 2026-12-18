@@ -28,6 +28,7 @@ const scenario: DesktopQaScenario = {
   forbiddenActions: ["Send"], stopConditions: ["Unexpected confirmation"], cleanupSteps: ["Close fixture"],
 };
 const preflight = {
+  freefallRunning: true, clientConnected: true, targetBound: true, dryRun: false,
   activeTaskIds: [], unknownPendingCommands: false, frameSeq: 2, mode: "background",
   blankFrame: false, fullScreenPrivacy: false, errorLabel: false, missingPermissions: false,
   privateModeBound: true, syntheticMarker: "QA-9827", appName: "FixtureApp", pageIdentifier: "Search",
@@ -69,14 +70,16 @@ for (const [hostPlatform, label, runner, tools, channels] of [
   ["other", "通用", "host-desktop-automation", /宿主机 OS.*macOS.*xcrun simctl.*Android.*adb.*macOS Freefall.*Windows UIA.*Linux AT-SPI/,
     "宿主机桌面自动化 / 独立浏览器 / 移动模拟器 / 模拟测试"],
 ] as const) {
-  test(`${hostPlatform} routes all seven QA lanes and keeps shared desktop work exclusive`, () => {
-    const parallel = { hostPlatform, requiresDesktopLock: false, canRunInParallelWithDesktop: true, queueOnDesktopLock: false };
-    const exclusive = { hostPlatform, requiresDesktopLock: true, canRunInParallelWithDesktop: false, queueOnDesktopLock: true };
+  test(`${hostPlatform} routes all eight QA lanes and keeps shared desktop work exclusive`, () => {
+    const parallel = { hostPlatform, requiresDeviceLock: false, deviceKind: null, requiresDesktopLock: false, canRunInParallelWithDesktop: true, queueOnDesktopLock: false };
+    const exclusive = { hostPlatform, requiresDeviceLock: false, deviceKind: null, requiresDesktopLock: true, canRunInParallelWithDesktop: false, queueOnDesktopLock: true };
+    const ios = { requiresDeviceLock: true, deviceKind: "ios-simulator" };
+    const android = { requiresDeviceLock: true, deviceKind: "android-emulator" };
     for (const [kind, name] of [
       ["web-browser", "bsk-or-playwright"], ["android-emulator-native", "adb-uiautomator-maestro-appium"],
       ["unit-api", "local-test-runner"],
     ] as const) {
-      assert.deepEqual(resolveQaExecutionLane(kind, hostPlatform), { ...parallel, supported: true, runner: name });
+      assert.deepEqual(resolveQaExecutionLane(kind, hostPlatform), { ...parallel, ...(kind === "android-emulator-native" ? android : {}), supported: true, runner: name });
     }
     assert.deepEqual(resolveQaExecutionLane("desktop-gui", hostPlatform), { ...exclusive, supported: true, runner });
     const mac = hostPlatform === "darwin";
@@ -85,11 +88,13 @@ for (const [hostPlatform, label, runner, tools, channels] of [
       ? { ...exclusive, supported: true, runner: "freefall-mcp" }
       : { ...exclusive, ...unsupported, fallbackAdvice: `use-${runner}` });
     assert.deepEqual(resolveQaExecutionLane("ios-simulator-native", hostPlatform), mac
-      ? { ...parallel, supported: true, runner: "xcrun-simctl-xcuitest-maestro-appium" }
-      : { ...parallel, ...unsupported, fallbackAdvice: "requires-macos-host-use-android-emulator-or-remote-mac" });
-    assert.deepEqual(resolveQaExecutionLane("ios-simulator-freefall", hostPlatform), mac
-      ? { ...exclusive, supported: true, runner: "freefall-mcp", fallbackAdvice: "sequence-after-desktop-or-queue" }
-      : { ...exclusive, ...unsupported, fallbackAdvice: "requires-macos-host" });
+      ? { ...parallel, ...ios, supported: true, runner: "xcrun-simctl-xcuitest-maestro-appium" }
+      : { ...parallel, ...ios, ...unsupported, fallbackAdvice: "requires-macos-host-use-android-emulator-or-remote-mac" });
+    for (const [kind, device] of [["ios-simulator-freefall", ios], ["android-emulator-freefall", android]] as const) {
+      assert.deepEqual(resolveQaExecutionLane(kind, hostPlatform), mac
+        ? { ...exclusive, ...device, supported: true, runner: "freefall-mcp", fallbackAdvice: "sequence-after-desktop-or-queue" }
+        : { ...exclusive, ...device, ...unsupported, fallbackAdvice: "requires-macos-host" });
+    }
   });
 
   test(`${hostPlatform} uses the same tool and lock rules in all three QA descriptions`, () => {
@@ -267,7 +272,12 @@ test("one diagnosed retry excludes completed, unknown and unsafe actions and pre
   assert.ok(transitionDesktopQa(stopped, { ...prepare, retry: { ...retry, blockedTaskId: 43 } }).blocked);
 });
 
+const view = { frameSeq: 4, signature: "view", controlsMatch: true, screenMatches: true };
 const report = {
+  taskOutcome: "completed" as const,
+  lunaVerification: { before: view, after: view, answers: ["assertion_0", "assertion_1", "unexpected_error"]
+    .map((name) => ({ name, probability: name === "unexpected_error" ? 0.01 : 0.98,
+      latency_ms: 120, backend: "openai:gpt-6-luna" })) },
   taskStatus: "done" as const, toolOk: true, preFrameSeq: 2, postFrameSeq: 4, targetMatches: true, taskId: 42, elapsedMs: 100,
   assertions: [
     { checkpointId: "results", requirement: "count", status: "passed" as const, frameSeq: 3, evidence: "3 results" },
@@ -366,16 +376,16 @@ test("reports redact sensitive values and only score the tested channel", () => 
         ...item, evidence: item.evidence + " token=abc123 api_key=testkey Bearer private user@example.org +1 (202) 555-0101",
       })),
     });
-    assert.equal(result.status, "passed");
+    assert.equal(result.status, channel === "simulated" ? "blocked" : "passed");
     assert.equal(result.elapsedMs, 100);
     assert.equal(result.appVersion, "1.2");
     assert.equal(result.target, "FixtureApp / Search");
     assert.equal(result.taskId, 42);
-    assert.deepEqual(result.uncovered, []);
+    assert.deepEqual(result.uncovered, channel === "simulated" ? ["results", "opened"] : []);
     assert.match(result.checkpoints[0].evidence[0], /3 results.*redacted/);
     assert.doesNotMatch(JSON.stringify(result), /abc123|testkey|private|example.org|555-0101/);
     for (const [key, score] of Object.entries(result.scores)) {
-      assert.deepEqual(score, key === channel ? { passed: 2, total: 2 } : { passed: 0, total: 0 });
+      assert.deepEqual(score, key === channel ? { passed: channel === "simulated" ? 0 : 2, total: 2 } : { passed: 0, total: 0 });
     }
   }
 });
@@ -394,10 +404,9 @@ test("act parsing keeps per-command evidence and fails closed on ambiguous side 
 });
 
 test("a taskless report requires Luna plus the terminal frame and gives no credit to conflicting controls", () => {
-  const before = { frameSeq: 4, signature: "view", controlsMatch: true, screenMatches: true };
-  const lunaVerification = { before, after: before, answers: ["assertion_0", "assertion_1", "unexpected_error"]
-    .map((name) => ({ name, probability: name === "unexpected_error" ? 0.01 : 0.98, latency_ms: 120 })) };
-  const fast = { ...report, taskId: null, performanceReport: true };
+  const { lunaVerification } = report;
+  const fast = { ...report, taskId: null, taskOutcome: "not-applicable" as const, actStatus: "executed" as const,
+    lunaVerification: undefined, performanceReport: true };
   assert.equal(evaluateDesktopQaReport(scenario, fast).status, "unverified");
   const accepted = evaluateDesktopQaReport(scenario, { ...fast, lunaVerification });
   assert.equal(accepted.status, "passed");
@@ -405,8 +414,8 @@ test("a taskless report requires Luna plus the terminal frame and gives no credi
   assert.deepEqual(accepted.metrics?.lunaDecisionMs, { value: 120, source: "freefall" });
   const conflict = evaluateDesktopQaReport(scenario, { ...fast, lunaVerification, controlsMatch: false });
   assert.equal(conflict.status, "failed");
-  assert.deepEqual(conflict.uncovered, ["opened"]);
-  assert.equal(conflict.scores["native-freefall"].passed, 1);
+  assert.deepEqual(conflict.uncovered, ["results", "opened"]);
+  assert.equal(conflict.scores["native-freefall"].passed, 0);
   const bare = report.assertions.map((item) => ({ ...item, evidence: "ok / done" }));
   assert.equal(evaluateDesktopQaReport(scenario, { ...fast, lunaVerification, assertions: bare }).status, "unverified");
 });

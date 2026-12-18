@@ -28,10 +28,12 @@ import {
 } from "../shared/catalog-defaults.ts";
 import {
   archiveStaleSubagentsRpc,
+  getDesktopQaStatusRpc,
   getProviderCatalogRpc,
   previewCommanderPromptRpc,
   reloadIdleSessionsRpc,
   type ArchiveStaleSubagentsOutput,
+  type DesktopQaStatusOutput,
   type ProviderCatalogEntry,
   type ProviderCatalogOutput,
   type ReloadIdleSessionsOutput,
@@ -112,12 +114,16 @@ const CONFIRM_ACTION_TIMEOUT_MS = 3000;
 const REVISION_WAIT_FALLBACK_MS = 250;
 
 function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
-  const desktopQA = resolveDesktopQaSettings(values);
+  const resolved = resolveDesktopQaSettings(values);
+  const { desktopQAOptions, ...rest } = values;
   return {
-    ...values,
+    ...rest,
     autoArchiveStaleSubagents: values.autoArchiveStaleSubagents,
-    desktopQA: { ...desktopQA },
-    enableFreefallMcp: desktopQA.enabled,
+    desktopQA: { ...values.desktopQA },
+    ...(desktopQAOptions !== undefined
+      ? { desktopQAOptions: { ...desktopQAOptions } }
+      : {}),
+    enableFreefallMcp: resolved.enabled,
     excludedDirectories: [...values.excludedDirectories],
     presets: values.presets.map((preset) => ({
       ...preset,
@@ -175,6 +181,7 @@ function ReadyTeamSettingsContent({
   const toast = useToast();
 
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
+  const fetchDesktopQaStatus = useRpc(getDesktopQaStatusRpc);
   const fetchPromptPreview = useRpc(previewCommanderPromptRpc);
   const reloadIdleSessions = useRpc(reloadIdleSessionsRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
@@ -208,6 +215,14 @@ function ReadyTeamSettingsContent({
   const [previewText, setPreviewText] = useState<NullableStr>(null);
   const [previewLoading, setPreviewLoading] = useState<Bool>(false);
   const previewReqRef = useRef(0);
+
+  const [desktopQaStatus, setDesktopQaStatus] =
+    useState<DesktopQaStatusOutput | null>(null);
+  const [desktopQaStatusLoading, setDesktopQaStatusLoading] =
+    useState<Bool>(false);
+  const [desktopQaStatusError, setDesktopQaStatusError] =
+    useState<NullableStr>(null);
+  const desktopQaStatusReqRef = useRef(0);
 
   const [autoSaving, setAutoSaving] = useState<Bool>(false);
   const [localSaveError, setLocalSaveError] = useState<NullableStr>(null);
@@ -589,10 +604,61 @@ function ReadyTeamSettingsContent({
     () =>
       resolveDesktopQaSettings({
         desktopQA: localValues.desktopQA,
+        desktopQAOptions: localValues.desktopQAOptions,
         enableFreefallMcp: localValues.enableFreefallMcp,
       }),
-    [localValues.desktopQA, localValues.enableFreefallMcp],
+    [
+      localValues.desktopQA,
+      localValues.desktopQAOptions,
+      localValues.enableFreefallMcp,
+    ],
   );
+
+  const loadDesktopQaStatus = useCallback(async () => {
+    if (!resolvedDesktopQa.enabled) {
+      desktopQaStatusReqRef.current += 1;
+      setDesktopQaStatus(null);
+      setDesktopQaStatusLoading(false);
+      setDesktopQaStatusError(null);
+      return;
+    }
+    const reqId = desktopQaStatusReqRef.current + 1;
+    desktopQaStatusReqRef.current = reqId;
+    setDesktopQaStatusLoading(true);
+    setDesktopQaStatusError(null);
+    try {
+      const result = await fetchDesktopQaStatus({});
+      if (!mountedRef.current || desktopQaStatusReqRef.current !== reqId) {
+        return;
+      }
+      setDesktopQaStatus(result);
+    } catch (error) {
+      if (!mountedRef.current || desktopQaStatusReqRef.current !== reqId) {
+        return;
+      }
+      setDesktopQaStatusError(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      if (mountedRef.current && desktopQaStatusReqRef.current === reqId) {
+        setDesktopQaStatusLoading(false);
+      }
+    }
+  }, [resolvedDesktopQa.enabled, fetchDesktopQaStatus]);
+
+  useEffect(() => {
+    if (!resolvedDesktopQa.enabled) {
+      desktopQaStatusReqRef.current += 1;
+      setDesktopQaStatus(null);
+      setDesktopQaStatusLoading(false);
+      setDesktopQaStatusError(null);
+      return;
+    }
+    void loadDesktopQaStatus();
+    return () => {
+      desktopQaStatusReqRef.current += 1;
+    };
+  }, [resolvedDesktopQa.enabled, loadDesktopQaStatus]);
 
   const localFallbackPreview = useMemo(
     () =>
@@ -1533,6 +1599,10 @@ function ReadyTeamSettingsContent({
             value={resolvedDesktopQa}
             theme={theme}
             layout={layout}
+            status={desktopQaStatus}
+            statusLoading={desktopQaStatusLoading}
+            statusError={desktopQaStatusError}
+            onRefreshStatus={loadDesktopQaStatus}
             onPatch={(patch) =>
               commitImmediate((current) => applyDesktopQaPatch(current, patch))
             }

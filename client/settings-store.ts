@@ -3,6 +3,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import {
   applyDesktopQaPatch,
+  type DesktopQaOptions,
   type DesktopQaSettingsPatch,
 } from "../shared/desktop-qa-settings.ts";
 import {
@@ -30,9 +31,10 @@ export interface SettingsStoreSnapshot {
 
 export type TeamSettingsPatchInput = Omit<
   Partial<TeamSettingsValues>,
-  "desktopQA"
+  "desktopQA" | "desktopQAOptions"
 > & {
   desktopQA?: DesktopQaSettingsPatch;
+  desktopQAOptions?: Partial<DesktopQaOptions>;
 };
 
 export type TeamSettingsPatch =
@@ -211,25 +213,41 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
         const patch = resolvePatch(snapshot.values);
         let mergedValues: unknown;
         try {
-          const { desktopQA, enableFreefallMcp, ...restPatch } = patch;
+          const {
+            desktopQA,
+            desktopQAOptions,
+            enableFreefallMcp,
+            ...restPatch
+          } = patch;
           const baseValues = {
             ...snapshot.values,
             ...restPatch,
           };
-          if (desktopQA !== undefined) {
-            const effectiveDesktopQaPatch: DesktopQaSettingsPatch =
-              desktopQA.enabled === undefined &&
+          if (
+            desktopQA !== undefined ||
+            desktopQAOptions !== undefined ||
+            enableFreefallMcp !== undefined
+          ) {
+            const definedOptionsPatch =
+              desktopQAOptions !== undefined
+                ? (Object.fromEntries(
+                    Object.entries(desktopQAOptions).filter(
+                      ([, value]) => value !== undefined,
+                    ),
+                  ) as DesktopQaSettingsPatch)
+                : undefined;
+            const effectiveDesktopQaPatch: DesktopQaSettingsPatch = {
+              ...(desktopQA ?? {}),
+              ...(definedOptionsPatch ?? {}),
+              ...(desktopQA?.enabled === undefined &&
               enableFreefallMcp !== undefined
-                ? { ...desktopQA, enabled: enableFreefallMcp }
-                : desktopQA;
+                ? { enabled: enableFreefallMcp }
+                : {}),
+            };
             mergedValues = applyDesktopQaPatch(
               baseValues,
               effectiveDesktopQaPatch,
             );
-          } else if (enableFreefallMcp !== undefined) {
-            mergedValues = applyDesktopQaPatch(baseValues, {
-              enabled: enableFreefallMcp,
-            });
           } else {
             mergedValues = baseValues;
           }

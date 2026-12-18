@@ -9,11 +9,16 @@ import {
 } from "../shared/freefall-qa.ts";
 import { readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import { METADATA_KEYS, PARENT_AGENT_ID_LABEL, type TeamSettingsValues } from "../shared/settings.ts";
-import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
+import { createHash } from "node:crypto";
+import type { HostPaseoApi } from "./paseo-types.ts";
+import type { DesktopQaCoordinator, OfficialTrace, TraceFailure, TraceRead } from "./desktop-qa-lock.ts";
 
 const id = z.string().trim().min(1);
 const leaseToken = id;
-const taskId = z.int().positive();
+const taskId = z.union([z.int().positive(), z.string().regex(/^[1-9]\d*$/)]);
+const channel = z.enum(["ios-simulator-device", "android-emulator-device"]);
+const device = { channel, deviceId: id };
+const reportSchema = DesktopQaReportSchema.omit({ metrics: true, lunaVerification: true });
 const singleStep = z.strictObject({
   purpose: z.enum(["diagnose", "user-request"]), scenario: DesktopQaScenarioSchema, preflight: DesktopQaPreflightSchema,
 }).optional();
@@ -30,7 +35,8 @@ const stepEvidence = WorkflowEvidenceSchema.optional();
 // MCP clients can lose nested properties under a top-level oneOf. Publish one object and validate the action below.
 const desktopQaInput = z.strictObject({
   action: z.enum(["acquire", "status", "renew", "prepare_submit", "bind_task", "check_stop", "release",
-    "prepare_plan", "prepare_batch", "record_batch", "verify"]),
+    "prepare_plan", "prepare_batch", "record_batch", "verify", "device_acquire", "device_release", "sync_task"]),
+  channel: channel.optional(), deviceId: id.optional(), idleConfirmed: z.boolean().optional(),
   discovery: FreefallCapabilitySnapshotSchema.optional(),
   ...planFields,
   parameters,
@@ -49,7 +55,7 @@ const desktopQaInput = z.strictObject({
   userTakeover: z.boolean().optional(),
   reason: id.optional(),
   externalTaskStillRunning: z.boolean().optional(),
-  report: DesktopQaReportSchema.optional(),
+  report: reportSchema.optional(),
 });
 
 const desktopQaActionSchema = z.discriminatedUnion("action", [
@@ -59,8 +65,12 @@ const desktopQaActionSchema = z.discriminatedUnion("action", [
   }),
   z.strictObject({ action: z.literal("prepare_batch"), leaseToken, preflight: DesktopQaPreflightSchema, parameters }),
   z.strictObject({ action: z.literal("record_batch"), leaseToken, batchId: id }),
-  z.strictObject({ action: z.literal("verify"), leaseToken, report: DesktopQaReportSchema, stepEvidence, semanticPlan: planFields.semanticPlan }),
-  z.strictObject({ action: z.literal("acquire"), scenarioId: id, turnId: id.optional() }),
+  z.strictObject({ action: z.literal("verify"), leaseToken, report: reportSchema, stepEvidence, semanticPlan: planFields.semanticPlan }),
+  z.strictObject({ action: z.literal("device_acquire"), ...device, idleConfirmed: z.boolean().optional() }),
+  z.strictObject({ action: z.literal("device_release"), leaseToken: leaseToken.optional(), externalTaskStillRunning: z.boolean().optional() }),
+  z.strictObject({ action: z.literal("sync_task"), leaseToken }),
+  z.strictObject({ action: z.literal("acquire"), scenarioId: id, turnId: id.optional(),
+    channel: channel.optional(), deviceId: id.optional() }),
   z.strictObject({ action: z.literal("status"), singleStep }),
   z.strictObject({ action: z.literal("renew"), leaseToken }),
   z.strictObject({
@@ -73,7 +83,7 @@ const desktopQaActionSchema = z.discriminatedUnion("action", [
   }),
   z.strictObject({
     action: z.literal("release"), leaseToken: leaseToken.optional(), reason: id.optional(),
-    externalTaskStillRunning: z.boolean().optional(), report: DesktopQaReportSchema.optional(),
+    externalTaskStillRunning: z.boolean().optional(), report: reportSchema.optional(),
   }),
 ]);
 
@@ -99,12 +109,161 @@ function invalidInput(error: z.ZodError) {
   return result({ status: "blocked", reason: "invalid-input", issues });
 }
 
+function decode(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try { return JSON.parse(value); } catch { return value; }
+}
+function object(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+type Timeline = ReturnType<HostPaseoApi["agents"]["ref"]>["timeline"];
+type Entry = Awaited<ReturnType<Timeline["refetch"]>>["entries"][number];
+type ToolCall = Extract<Entry["item"], { type: "tool_call" }>;
+
+const freefallName = /^(magpie\.freefall__|freefall\.|mcp__freefall__|(?:mcp__magpie__)?freefall__)?(freefall_[a-z_]+)$/;
+function officialName({ name, mcp }: ToolCall) {
+  if (typeof name === "string" && name.includes("run_code")) return;
+  const byName = typeof name === "string" ? freefallName.exec(name) : null;
+  if (!object(mcp) || typeof mcp.tool !== "string") return byName;
+  if (mcp.server !== "magpie" && mcp.server !== "freefall") return;
+  const byMcp = freefallName.exec(mcp.server + "." + mcp.tool);
+  if (!byMcp || (byName && byMcp[2] !== byName[2])) return;
+  if (byName?.[1] && (byName[1].includes("magpie") || byName[1] === "freefall__") !== (mcp.server === "magpie")) return;
+  return byMcp;
+}
+
+function parseOutput(value: unknown) {
+  const raw = decode(value);
+  const blocks = Array.isArray(raw) && raw.some(v => object(v) && v.type === "text") ? raw :
+    object(raw) && Array.isArray(raw.content) ? raw.content : [];
+  const texts = blocks.filter(v => object(v) && v.type === "text");
+  const payloadTexts = texts.filter(t => t.text !== "[image]");
+  let output = raw;
+  if (object(raw) && raw.structuredContent != null) output = raw.structuredContent;
+  else if (payloadTexts.length === 1) output = decode(payloadTexts[0].text);
+  else if (payloadTexts.length > 1) {
+    const records = payloadTexts.map(t => decode(t.text));
+    if (records.every(object)) output = records;
+  }
+  const failed = object(raw) && raw.isError === true || object(output) && (output.isError === true || output.error != null);
+  if (!failed && object(output) && "result" in output) output = decode(output.result);
+  return { output, failed, blocks };
+}
+
+function imageEvidence(blocks: unknown[]) {
+  const images = blocks.filter(object).filter(v => v.type === "image");
+  if (!images.length) return { imagePresent: blocks.some(v => object(v) && v.type === "text" && v.text === "[image]") };
+  if (images.length !== 1) return { imagePresent: false };
+  const { data } = images[0];
+  if (data == null) return { imagePresent: true };
+  if (typeof data !== "string" || !data) return { imagePresent: false };
+  // Buffer.from tolerates arbitrary junk. Only a round-tripping payload is image evidence.
+  const bytes = Buffer.from(data, "base64");
+  const encoded = bytes.toString("base64");
+  if (!bytes.length || (encoded !== data && encoded.replace(/=+$/, "") !== data)) return { imagePresent: false };
+  return { imagePresent: true, imageDigest: createHash("sha256").update(bytes).digest("hex") };
+}
+
+function acquiredLease({ item }: Entry, token: string) {
+  if (item.type !== "tool_call" || item.status !== "completed" || item.detail?.type !== "unknown" ||
+      !/^(?:paseo\.|mcp__paseo__)?team_desktop_qa_lock$/.test(item.name)) return false;
+  const input = decode(item.detail.input);
+  if (!object(input) || input.action !== "acquire") return false;
+  const { output, failed } = parseOutput(item.detail.output);
+  return !failed && object(output) && output.leaseToken === token;
+}
+
+// Both projections come from the daemon. Never mine assistant text, run_code stdout or caller-provided evidence.
+async function officialTrace(paseo: HostPaseoApi, agentId: string, turnId: string | null, token: string): Promise<TraceRead> {
+  const counts = { entryCount: 0, turnIdPresentCount: 0, matchedEntryCount: 0, freefallCallCount: 0 };
+  let actualProjection: TraceRead["actualProjection"];
+  const fail = (traceReason: TraceFailure): TraceRead => ({ traceReason, counts, actualProjection });
+  if (!turnId) return fail("missing-turn-id");
+  const entries: Entry[] = [];
+  let epoch: string | undefined;
+  try {
+    const timeline = paseo.agents.ref(agentId).timeline;
+    // Older daemons silently drop wholeTurns. Read entries and page back to a trusted boundary.
+    const limit = 200;
+    let page = await timeline.refetch({ limit, projection: "canonical", direction: "tail" });
+    const firstProjection = page.projection;
+    let beforeSeq = Infinity;
+    while (true) {
+      const projection = page.projection;
+      actualProjection = projection === "canonical" || projection === "projected" ? projection :
+        projection == null ? "missing" : "other";
+      if (page.agentId !== agentId) return fail("agent-id-mismatch");
+      if (typeof page.epoch !== "string" || !page.epoch.trim()) return fail("missing-epoch");
+      if (actualProjection === "missing" || actualProjection === "other") return fail("unsupported-projection");
+      if (projection !== firstProjection) return fail("projection-mismatch");
+      if (epoch && epoch !== page.epoch) return fail("epoch-mismatch");
+      epoch = page.epoch;
+      if (!page.entries.length) return fail(entries.length ? "incomplete-page" : "empty-entries");
+      if (page.staleCursor || page.gap || page.entries.some(e => e.seqEnd >= beforeSeq)) {
+        return fail("incomplete-page");
+      }
+      counts.entryCount += page.entries.length;
+      counts.turnIdPresentCount += page.entries.filter(e => e.turnId).length;
+      entries.push(...page.entries);
+      if (!page.hasOlder || page.entries.some(e => e.item.type === "user_message" ||
+          (e.turnId && e.turnId !== turnId) || acquiredLease(e, token))) break;
+      const cursor = page.startCursor;
+      if (!cursor || cursor.epoch !== epoch || !Number.isSafeInteger(cursor.seq) || cursor.seq >= beforeSeq) {
+        return fail("incomplete-page");
+      }
+      beforeSeq = cursor.seq;
+      page = await timeline.refetch({ limit, projection: firstProjection, direction: "before", cursor });
+    }
+  } catch { return fail("refetch-failed"); }
+
+  entries.sort((a, b) => a.seqEnd - b.seqEnd);
+  let matched: Entry[];
+  if (counts.turnIdPresentCount) {
+    const start = entries.findIndex(e => e.turnId === turnId);
+    if (start < 0) return fail("no-matching-turn");
+    const end = entries.findIndex((e, i) => i > start && e.turnId && e.turnId !== turnId);
+    matched = entries.slice(start, end < 0 ? undefined : end);
+  } else {
+    // A newer user message always cuts off evidence, even if an older lease is still visible.
+    const anchor = entries.findLastIndex(e => e.item.type === "user_message" || acquiredLease(e, token));
+    if (anchor < 0) return fail("no-matching-turn");
+    matched = entries.slice(anchor + 1);
+  }
+  counts.matchedEntryCount = matched.length;
+  const candidates = matched.flatMap(({ item, seqEnd, timestamp }) => {
+    if (item.type !== "tool_call") return [];
+    const match = officialName(item);
+    return match ? [{ item, seq: seqEnd, timestamp, name: match[2], transport: match[1] ?? "direct" }] : [];
+  });
+  // Pages are already sorted by seqEnd. Only an official call in this turn can supersede
+  // an earlier lifecycle entry. Calls without IDs remain distinct.
+  const latest = new Map<string, number>();
+  candidates.forEach(({ item }, index) => {
+    if (typeof item.callId === "string" && item.callId.trim()) latest.set(item.callId, index);
+  });
+  const official = candidates.filter(({ item }, index) => (latest.get(item.callId) ?? index) === index);
+  counts.freefallCallCount = official.length;
+  if (official.some(({ item }) => item.status === "running")) return fail("running-freefall-call");
+  const calls: OfficialTrace["calls"] = [];
+  for (const { item, seq, timestamp, name, transport } of official) {
+    const at = typeof timestamp === "number" ? timestamp : Date.parse(timestamp);
+    if (item.detail?.type !== "unknown" || !Number.isFinite(at)) return fail("invalid-freefall-call");
+    const zeroArgs = name === "freefall_tasks" || name === "freefall_observe";
+    const input = decode(item.detail.input) ?? (zeroArgs ? {} : undefined);
+    if (!object(input)) return fail("invalid-freefall-call");
+    const { output, failed, blocks } = parseOutput(item.detail.output ?? item.error);
+    calls.push({ seq, at, name, transport, input, output, ...imageEvidence(blocks), failed: item.status !== "completed" || failed });
+  }
+  return { epoch, cursor: matched.at(-1)?.seqEnd ?? 0, calls, counts, actualProjection };
+}
+
 export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, homeDir: string, coordinator: DesktopQaCoordinator,
   getStatus: () => "loading" | "ready" | "invalid" = () => "ready") {
   return defineAgentTool({
     name: "team_desktop_qa_lock",
     title: "同机桌面验收锁",
-    description: "仅 QA 使用。FIFO 申请桌面。prepare_plan 按 discovery 路由与会话选择策略。Fast 用 prepare_batch 由可信适配器执行、record_batch 按 batchId 结算，Explore 用 prepare_submit 后绑定 task_id。verify 后释放。只传脱敏状态与证据，禁止传截图。时间为 Unix 毫秒。",
+    description: "仅 QA 使用。直连设备用 device_acquire/device_release。驱动模拟器用 acquire 同传 channel 和 deviceId。FIFO 申请桌面。prepare_plan 按 discovery 路由与会话选择策略。Fast 用 prepare_batch 由可信适配器执行、record_batch 按 batchId 结算，Explore 用 prepare_submit 后绑定 task_id，查状态后 sync_task。observe→decide→observe 后 verify，服务端取同轮官方记录，最后释放。只传脱敏状态与证据，禁止传截图。时间为 Unix 毫秒。",
     input: desktopQaInput,
     async execute(raw, { agent, paseo, signal }) {
       const settings = getSettings();
@@ -133,15 +292,24 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
             !resolveEffectiveTeamConfig({ ...parent.agent, settings, homeDir }).enabled) return reject("desktop-qa-disabled");
         if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return reject("turn-ended");
       }
-      if (input.action === "acquire") {
+      if (input.action === "device_release") return result(coordinator.deviceRelease(ownerAgentId, turn ?? null,
+        input.leaseToken, input.externalTaskStillRunning));
+      if (input.action === "device_acquire" || input.action === "acquire") {
+        if (!!input.channel !== !!input.deviceId) return reject("invalid-device");
+        const deviceResource = input.channel && input.deviceId ? {
+          kind: input.channel === "ios-simulator-device" ? "ios-simulator" as const : "android-emulator" as const,
+          deviceId: input.deviceId,
+        } : undefined;
+        if (input.action === "device_acquire") return result(coordinator.deviceAcquire(ownerAgentId, turn ?? null,
+          deviceResource!, input.idleConfirmed));
         if (turn !== undefined && input.turnId !== undefined && turn !== input.turnId) return reject("turn-mismatch");
         return result(coordinator.acquire({
-          ownerAgentId, parentAgentId, workspaceId: current.workspaceId ?? agent.workspaceId, refresh,
+          ownerAgentId, parentAgentId, deviceResource, workspaceId: current.workspaceId ?? agent.workspaceId, refresh,
           desktopQA: resolveDesktopQaSettings(getSettings()),
           scenarioId: input.scenarioId, turnId: turn === undefined ? input.turnId ?? null : turn,
         }));
       }
-      if (input.action === "release") return result(coordinator.release({ ...input, ownerAgentId, turnId: turn }));
+      if (input.action === "release" && !input.report) return result(coordinator.release({ ...input, ownerAgentId, turnId: turn }));
       const status = coordinator.status(ownerAgentId);
       if (status.status !== "held") return input.action === "status" ? result(status) : reject("invalid-lease");
       const { leaseToken, generation, scenarioId, turnId } = status;
@@ -150,29 +318,38 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
       if (input.action === "status") {
         if (!input.singleStep) return result(status);
         const { purpose, scenario, preflight } = input.singleStep;
-        const actAllowed = coordinator.checkAct(identity, preflight, purpose) &&
+        const issue = await coordinator.precheck(identity, preflight, await officialTrace(paseo, ownerAgentId, turnId, leaseToken));
+        const actAllowed = !issue && coordinator.checkAct(identity, preflight, purpose) &&
           scenario.scenarioId === scenarioId && validateDesktopQaPreflight(scenario, preflight).ready;
         return result({ ...coordinator.status(ownerAgentId), actAllowed });
       }
       if (leaseToken !== input.leaseToken) return reject("invalid-lease");
       // A cancelled host call may be the only notification while the adapter is awaiting a live table.
       const cancel = () => coordinator.release({ ...identity, reason: "cancelled" });
-      if (input.action === "prepare_plan" || input.action === "prepare_batch" || input.action === "record_batch") {
-        signal?.addEventListener("abort", cancel, { once: true });
-        try {
+      if (input.action === "renew") return result(coordinator.renew(identity));
+      signal?.addEventListener("abort", cancel, { once: true });
+      try {
+        if (input.action === "record_batch") return result(await coordinator.recordBatch({ ...identity, ...input }));
+        const read = await officialTrace(paseo, ownerAgentId, turnId, leaseToken);
+        if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return reject("turn-ended");
+        if (input.action === "prepare_plan" || input.action === "prepare_submit" || input.action === "prepare_batch") {
+          const issue = await coordinator.precheck(identity, input.preflight, read);
+          if (issue) return result(issue);
           if (input.action === "prepare_plan") return result(await coordinator.preparePlan({ ...identity, ...input }));
-          if (input.action === "prepare_batch") return result(await coordinator.prepareBatch({ ...identity, ...input }));
-          return result(await coordinator.recordBatch({ ...identity, ...input }));
-        } finally {
-          signal?.removeEventListener("abort", cancel);
+          if (input.action === "prepare_submit") return result(coordinator.prepareSubmit({ ...identity, ...input }));
+          return result(await coordinator.prepareBatch({ ...identity, ...input }));
         }
-      }
-      switch (input.action) {
-        case "verify": return result(await coordinator.verify({ ...identity, ...input }));
-        case "renew": return result(coordinator.renew(identity));
-        case "prepare_submit": return result(coordinator.prepareSubmit({ ...identity, ...input }));
-        case "bind_task": return result(coordinator.bindTask({ ...identity, taskId: input.taskId }));
-        case "check_stop": return result(coordinator.checkStop({ ...identity, ...input }));
+        const trace = "traceReason" in read ? undefined : read;
+        if (input.action === "bind_task") return result(coordinator.bindTask({ ...identity, taskId: input.taskId }, trace));
+        const synced = await coordinator.syncEvidence(identity, trace);
+        switch (input.action) {
+          case "sync_task": return result(synced);
+          case "verify": return result(await coordinator.verify({ ...identity, ...input }));
+          case "release": return result(coordinator.release({ ...identity, ...input }));
+          case "check_stop": return result(coordinator.checkStop({ ...identity, ...input }));
+        }
+      } finally {
+        signal?.removeEventListener("abort", cancel);
       }
     },
   });

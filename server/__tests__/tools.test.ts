@@ -64,7 +64,7 @@ test("idle reload rechecks each session and skips newly busy, closed, archived o
   };
   const reloaded: string[] = [];
   const paseo = idleHost(Object.keys(latest), (id) => ({
-    refresh: async () => ({ agent: latest[id] }),
+    refresh: async () => ({ agent: { id, ...latest[id] } }),
     reload: async () => { reloaded.push(id); },
   }));
   assert.deepEqual(await handleReloadIdleSessions(paseo),
@@ -72,7 +72,7 @@ test("idle reload rechecks each session and skips newly busy, closed, archived o
   assert.deepEqual(reloaded, ["ready"]);
 });
 
-test("idle reload uses the listed state when refresh is missing, empty or rejected", async () => {
+test("idle reload fails closed when refresh is missing, empty or rejected", async () => {
   const ids = ["missing", "empty", "rejected"];
   const reloaded: string[] = [];
   const paseo = idleHost(ids, (id) => ({
@@ -83,8 +83,8 @@ test("idle reload uses the listed state when refresh is missing, empty or reject
     reload: async () => { reloaded.push(id); },
   }));
   assert.deepEqual(await handleReloadIdleSessions(paseo),
-    { ok: true, reloadedCount: 3, skippedRunningCount: 0, failedCount: 0, error: null });
-  assert.deepEqual(reloaded, ids);
+    { ok: false, reloadedCount: 0, skippedRunningCount: 0, failedCount: 3, error: "无法确认会话仍为空闲。" });
+  assert.deepEqual(reloaded, []);
 });
 
 test("idle reload continues after individual failures and reports only the first formatted error", async () => {
@@ -92,6 +92,7 @@ test("idle reload continues after individual failures and reports only the first
   const firstError = "  provider unavailable  ";
   const attempted: string[] = [];
   const paseo = idleHost(ids, (id) => ({
+    refresh: async () => ({ agent: { id, status: "idle" } }),
     reload: async () => {
       attempted.push(id);
       if (id === "first") throw { content: firstError };
@@ -427,7 +428,7 @@ test("archive workers recheck changing statuses, worktrees, ownership and newly 
   assert.deepEqual(archived, ["unchanged"]);
 });
 
-test("archive workers cap concurrency at four and isolate failures, reporting the first formatted error", async () => {
+test("archive workers cap concurrency at six and isolate failures, reporting the first formatted error", async () => {
   const children = Array.from({ length: 40 }, (_, i) => closedHelper(String(i)));
   const attempted = new Set<string>();
   let active = 0;
@@ -435,6 +436,7 @@ test("archive workers cap concurrency at four and isolate failures, reporting th
   const paseo = { agents: {
     list: createHost({ children }).agents.list,
     ref: (id: string) => ({
+      refresh: async () => ({ agent: closedHelper(id) }),
       archive: async () => {
         attempted.add(id);
         peak = Math.max(peak, ++active);
@@ -449,5 +451,48 @@ test("archive workers cap concurrency at four and isolate failures, reporting th
     ok: false, archivedCount: 38, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0, failedCount: 2, error: "first failure",
   });
   assert.equal(attempted.size, 40);
-  assert.ok(peak > 1 && peak <= 4);
+  assert.equal(peak, 6);
+});
+
+test("12 idle reloads run in two concurrent waves with six workers", async () => {
+  const ids = Array.from({ length: 12 }, (_, n) => String(n));
+  let active = 0, peak = 0;
+  const host = idleHost(ids, id => ({
+    refresh: async () => ({ agent: { id, status: "idle" } }),
+    reload: async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active--;
+    },
+  }));
+  assert.equal((await handleReloadIdleSessions(host)).reloadedCount, 12);
+  assert.equal(peak, 6);
+});
+
+test("stuck refresh, reload or archive is bounded, redacted and never resumed into a late mutation", async () => {
+  const options = { concurrency: 2, timeoutMs: 15 };
+  for (const operation of ["refresh", "reload", "archive"]) {
+    const ids = ["private-frozen", "next", "last"];
+    const done: string[] = [];
+    let resume!: () => void;
+    const stuck = new Promise<void>(resolve => { resume = resolve; });
+    const ref = (id: string) => ({
+      refresh: async () => {
+        if (id === ids[0] && operation === "refresh") await stuck;
+        return { agent: operation === "archive" ? closedHelper(id) : { id, status: "idle" } };
+      },
+      archive: async () => { if (id === ids[0]) return stuck; done.push(id); },
+      reload: async () => { if (id === ids[0]) return stuck; done.push(id); },
+    });
+    const result = operation === "archive"
+      ? await handleArchiveStaleSubagents({ agents: { list: createHost({ children: ids.map(id => closedHelper(id)) }).agents.list,
+          ref } } as unknown as HostPaseoApi, {}, DEFAULT_TEAM_SETTINGS, homeDir, options)
+      : await handleReloadIdleSessions(idleHost(ids, ref), options);
+    resume();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(result.failedCount, 1);
+    assert.match(result.error!, new RegExp(operation + " 超时"));
+    assert.doesNotMatch(result.error!, /private/);
+    assert.deepEqual(done, ids.slice(1));
+  }
 });

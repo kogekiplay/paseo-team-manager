@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import * as ts from "typescript";
 import { findSvgIconProblem } from "@getpaseo/plugin";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import type {
+  DesktopQaStatusOutput,
   ProviderCatalogEntry,
   WorkspaceTeamAgent,
 } from "../../shared/contracts.ts";
+import * as desktopQaSettingsShared from "../../shared/desktop-qa-settings.ts";
 import {
   DEFAULT_DESKTOP_QA_SETTINGS,
+  DesktopQaSettingsPatchSchema,
+  ResolvedDesktopQaSettingsSchema,
   applyDesktopQaPatch,
   resolveDesktopQaSettings,
 } from "../../shared/desktop-qa-settings.ts";
@@ -23,7 +32,15 @@ import {
   TeamMemberSchema,
   TeamPresetSchema,
   type MemberModelSpec,
+  type TeamSettingsValues,
 } from "../../shared/settings.ts";
+import type * as DesktopQaSettingsModule from "../desktop-qa-settings.tsx";
+import {
+  bindSettingsStore,
+  getSettingsStoreSnapshot,
+  patchTeamSettings,
+  refreshTeamSettings,
+} from "../settings-store.ts";
 import {
   addExcludedDirectory,
   applyModelSelectionToSlot,
@@ -2996,5 +3013,475 @@ describe("v0.9.0 stale subagent auto-archive defaults and toast classification",
         error: "host offline",
       },
     );
+  });
+});
+
+function loadDesktopQaSettingsHelpers(): Pick<
+  typeof DesktopQaSettingsModule,
+  | "classifyDesktopQaGeminiStatus"
+  | "classifyDesktopQaLockHolder"
+  | "formatDesktopQaDuration"
+  | "formatDesktopQaPercent"
+  | "parseNonNegativeInt"
+  | "summarizeDesktopQaStatusView"
+  | "validateDesktopQaNumericDrafts"
+> {
+  const filePath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../desktop-qa-settings.tsx",
+  );
+  const source = fs.readFileSync(filePath, "utf8");
+  const { outputText } = ts.transpileModule(source, {
+    fileName: filePath,
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  });
+  const mod: { exports: Record<string, unknown> } = { exports: {} };
+  const stubRequire = (specifier: string): unknown => {
+    if (specifier === "../shared/desktop-qa-settings.ts") {
+      return desktopQaSettingsShared;
+    }
+    if (specifier === "react" || specifier === "react/jsx-runtime") {
+      return {};
+    }
+    if (specifier === "react-native") {
+      return { StyleSheet: { create: (s: unknown) => s, hairlineWidth: 1 } };
+    }
+    if (
+      specifier === "@getpaseo/plugin/client" ||
+      specifier === "@getpaseo/plugin/client/ui" ||
+      specifier === "./messages.ts"
+    ) {
+      return {};
+    }
+    throw new Error(`Unexpected require in desktop-qa-settings helper test: ${specifier}`);
+  };
+  const fn = new Function("require", "module", "exports", outputText);
+  fn(stubRequire, mod, mod.exports);
+  return mod.exports as Pick<
+    typeof DesktopQaSettingsModule,
+    | "classifyDesktopQaGeminiStatus"
+    | "classifyDesktopQaLockHolder"
+    | "formatDesktopQaDuration"
+    | "formatDesktopQaPercent"
+    | "parseNonNegativeInt"
+    | "summarizeDesktopQaStatusView"
+    | "validateDesktopQaNumericDrafts"
+  >;
+}
+
+describe("v0.10.0 desktopQA options, settings-store persistence, and status diagnostics helpers", () => {
+  it("resolves and patches v0.10.0 desktopQA options while preserving v0.9 wire compatibility", () => {
+    const defaults = resolveDesktopQaSettings({});
+    assert.equal(defaults.planner, "inherit");
+    assert.equal(defaults.decider, "inherit");
+    assert.equal(defaults.requireOutcomeCheck, true);
+    assert.equal(defaults.requireVisualVerification, true);
+    assert.equal(defaults.allowLocalRecovery, true);
+
+    // Patching v0.9-only fields does not invent desktopQAOptions
+    const v09Patched = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, {
+      enabled: true,
+      strategy: "fast",
+      settleMs: 500,
+    });
+    assert.equal(Object.hasOwn(v09Patched, "desktopQAOptions"), false);
+    assert.equal(v09Patched.desktopQA.strategy, "fast");
+    assert.equal(v09Patched.enableFreefallMcp, true);
+
+    // Patching v0.10.0 options keeps v0.9 wire placeholders on desktopQA and persists desktopQAOptions
+    const v010Patched = applyDesktopQaPatch(v09Patched, {
+      planner: "ollama:codex/gpt-6.1-terra",
+      decider: "gemini:gemini-decision-2",
+      requireOutcomeCheck: false,
+      requireVisualVerification: false,
+      allowLocalRecovery: false,
+    });
+    assert.equal(v010Patched.desktopQA.planner, "inherit");
+    assert.equal(v010Patched.desktopQA.decider, "inherit");
+    assert.deepEqual(v010Patched.desktopQAOptions, {
+      planner: "ollama:codex/gpt-6.1-terra",
+      decider: "gemini:gemini-decision-2",
+      requireOutcomeCheck: false,
+      requireVisualVerification: false,
+      allowLocalRecovery: false,
+    });
+
+    const resolved = resolveDesktopQaSettings(v010Patched);
+    assert.equal(resolved.enabled, true);
+    assert.equal(resolved.strategy, "fast");
+    assert.equal(resolved.settleMs, 500);
+    assert.equal(resolved.planner, "ollama:codex/gpt-6.1-terra");
+    assert.equal(resolved.decider, "gemini:gemini-decision-2");
+    assert.equal(resolved.requireOutcomeCheck, false);
+    assert.equal(resolved.requireVisualVerification, false);
+    assert.equal(resolved.allowLocalRecovery, false);
+
+    // Subsequent v0.9-only patch preserves existing desktopQAOptions untouched
+    const followUp = applyDesktopQaPatch(v010Patched, { strategy: "hybrid" });
+    assert.equal(followUp.desktopQA.strategy, "hybrid");
+    assert.deepEqual(followUp.desktopQAOptions, v010Patched.desktopQAOptions);
+  });
+
+  it("retains and writes desktopQAOptions through client/settings-store without inventing it for v0.9 patches", async () => {
+    let serverRevision = "rev-1";
+    let serverValues: TeamSettingsValues = { ...DEFAULT_TEAM_SETTINGS };
+    const writtenPayloads: TeamSettingsValues[] = [];
+
+    const client = {
+      rpc: (async (
+        contract: { readonly name: string },
+        input: unknown,
+      ): Promise<unknown> => {
+        if (contract.name === "settings.team.read") {
+          return {
+            status: "ready",
+            revision: serverRevision,
+            values: serverValues,
+          };
+        }
+        if (contract.name === "settings.team.write") {
+          const req = input as { revision: string; values: TeamSettingsValues };
+          writtenPayloads.push(req.values);
+          serverRevision = `rev-${writtenPayloads.length + 1}`;
+          serverValues = req.values;
+          return {
+            status: "saved",
+            revision: serverRevision,
+            values: serverValues,
+          };
+        }
+        throw new Error(`Unexpected RPC: ${contract.name}`);
+      }) as PluginClientContext["rpc"],
+      openSettings: () => {},
+    } as unknown as PluginClientContext;
+
+    const unbind = bindSettingsStore(client);
+    try {
+      await refreshTeamSettings();
+
+      // 1. v0.9-only patch must not invent desktopQAOptions
+      assert.equal(
+        await patchTeamSettings({ desktopQA: { enabled: true, strategy: "fast" } }),
+        true,
+      );
+      assert.equal(writtenPayloads.length, 1);
+      assert.equal(Object.hasOwn(writtenPayloads[0], "desktopQAOptions"), false);
+      assert.equal(writtenPayloads[0].enableFreefallMcp, true);
+
+      // 2. Patching v0.10.0 options via desktopQA writes desktopQAOptions alongside desktopQA & enableFreefallMcp
+      assert.equal(
+        await patchTeamSettings({
+          desktopQA: {
+            decider: "gemini:gemini-decision-2",
+            requireOutcomeCheck: false,
+          },
+        }),
+        true,
+      );
+      assert.equal(writtenPayloads.length, 2);
+      assert.equal(writtenPayloads[1].desktopQA.decider, "inherit");
+      assert.equal(writtenPayloads[1].enableFreefallMcp, true);
+      assert.deepEqual(writtenPayloads[1].desktopQAOptions, {
+        planner: "inherit",
+        decider: "gemini:gemini-decision-2",
+        requireOutcomeCheck: false,
+        requireVisualVerification: true,
+        allowLocalRecovery: true,
+      });
+
+      // 3. Subsequent v0.9 field patch retains desktopQAOptions
+      assert.equal(
+        await patchTeamSettings({ desktopQA: { strategy: "hybrid" } }),
+        true,
+      );
+      assert.equal(writtenPayloads.length, 3);
+      assert.equal(writtenPayloads[2].desktopQA.strategy, "hybrid");
+      assert.deepEqual(writtenPayloads[2].desktopQAOptions, {
+        planner: "inherit",
+        decider: "gemini:gemini-decision-2",
+        requireOutcomeCheck: false,
+        requireVisualVerification: true,
+        allowLocalRecovery: true,
+      });
+
+      // 4. Partial desktopQAOptions patch merges cleanly without clobbering sibling options
+      assert.equal(
+        await patchTeamSettings({
+          desktopQAOptions: {
+            planner: "openai-compatible:codex/gpt-6.1-terra",
+            allowLocalRecovery: false,
+          },
+        }),
+        true,
+      );
+      assert.equal(writtenPayloads.length, 4);
+      assert.deepEqual(getSettingsStoreSnapshot().values.desktopQAOptions, {
+        planner: "openai-compatible:codex/gpt-6.1-terra",
+        decider: "gemini:gemini-decision-2",
+        requireOutcomeCheck: false,
+        requireVisualVerification: true,
+        allowLocalRecovery: false,
+      });
+    } finally {
+      unbind();
+    }
+  });
+
+  it("validates numeric drafts against v0.10.0 resolved settings and maps status, lock, Gemini, and metrics views accurately", () => {
+    const helpers = loadDesktopQaSettingsHelpers();
+
+    // Numeric validation works cleanly with non-inherit v0.10.0 decider/planner options
+    const v010Resolved = resolveDesktopQaSettings({
+      desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true },
+      desktopQAOptions: {
+        planner: "ollama:codex/gpt-6.1-terra",
+        decider: "gemini:gemini-decision-2",
+        requireOutcomeCheck: false,
+        requireVisualVerification: true,
+        allowLocalRecovery: true,
+      },
+    });
+    const validRes = helpers.validateDesktopQaNumericDrafts(
+      {
+        settleMs: "450",
+        framePollMs: "75",
+        frameTimeoutMs: "4500",
+        maxStepRetries: "0",
+      },
+      v010Resolved,
+    );
+    assert.deepEqual(validRes.errors, {});
+    assert.deepEqual(validRes.parsed, {
+      settleMs: 450,
+      framePollMs: 75,
+      frameTimeoutMs: 4500,
+      maxStepRetries: 0,
+    });
+    assert.equal(
+      ResolvedDesktopQaSettingsSchema.safeParse({
+        ...v010Resolved,
+        ...DesktopQaSettingsPatchSchema.parse(validRes.parsed),
+      }).success,
+      true,
+    );
+
+    const invalidRes = helpers.validateDesktopQaNumericDrafts(
+      {
+        settleMs: "1500",
+        framePollMs: "20",
+        frameTimeoutMs: "1000",
+        maxStepRetries: "3",
+      },
+      v010Resolved,
+    );
+    assert.deepEqual(invalidRes.errors.framePollMs, { kind: "range", min: 50, max: 100 });
+    assert.deepEqual(invalidRes.errors.maxStepRetries, { kind: "range", min: 0, max: 1 });
+    assert.deepEqual(invalidRes.errors.settleMs, {
+      kind: "settle-gte-timeout",
+      frameTimeoutMs: 1000,
+    });
+    assert.deepEqual(invalidRes.errors.frameTimeoutMs, {
+      kind: "timeout-lte-settle",
+      settleMs: 1500,
+    });
+
+    // Formatting & classification helpers
+    assert.equal(helpers.formatDesktopQaDuration(null), null);
+    assert.equal(helpers.formatDesktopQaDuration(350), "350 ms");
+    assert.equal(helpers.formatDesktopQaDuration(2450), "2.5 s");
+    assert.equal(helpers.formatDesktopQaDuration(65000), "1m 5s");
+    assert.equal(helpers.formatDesktopQaPercent(null), null);
+    assert.equal(helpers.formatDesktopQaPercent(0.925), "92.5%");
+    assert.equal(helpers.formatDesktopQaPercent(1), "100%");
+
+    assert.equal(
+      helpers.classifyDesktopQaGeminiStatus({
+        geminiConfigured: false,
+        geminiAuthorized: false,
+      }),
+      "not-configured",
+    );
+    assert.equal(
+      helpers.classifyDesktopQaGeminiStatus({
+        geminiConfigured: true,
+        geminiAuthorized: false,
+      }),
+      "pending-auth",
+    );
+    assert.equal(
+      helpers.classifyDesktopQaGeminiStatus({
+        geminiConfigured: true,
+        geminiAuthorized: true,
+      }),
+      "ready",
+    );
+
+    assert.equal(
+      helpers.classifyDesktopQaLockHolder({
+        state: "idle",
+        queueLength: 0,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: false,
+        waitMs: null,
+      }),
+      "idle",
+    );
+    assert.equal(
+      helpers.classifyDesktopQaLockHolder({
+        state: "held",
+        queueLength: 1,
+        ownedByCurrentTeam: true,
+        occupiedByOtherWorkspace: false,
+        waitMs: 500,
+      }),
+      "current-team",
+    );
+    assert.equal(
+      helpers.classifyDesktopQaLockHolder({
+        state: "held",
+        queueLength: 2,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: true,
+        waitMs: 2500,
+      }),
+      "other-workspace",
+    );
+    assert.equal(
+      helpers.classifyDesktopQaLockHolder({
+        state: "waiting-external",
+        queueLength: 1,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: false,
+        waitMs: 1200,
+      }),
+      "external-busy",
+    );
+    assert.equal(
+      helpers.classifyDesktopQaLockHolder({
+        state: "recovering",
+        queueLength: 0,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: false,
+        waitMs: null,
+      }),
+      "recovering",
+    );
+
+    // Status summary when disabled or absent
+    assert.deepEqual(helpers.summarizeDesktopQaStatusView(null), {
+      available: false,
+    });
+    assert.deepEqual(helpers.summarizeDesktopQaStatusView({ enabled: false }), {
+      available: false,
+    });
+
+    // Status summary when enabled without metrics & Gemini unconfigured (Luna unaffected)
+    const noMetricsStatus: DesktopQaStatusOutput = {
+      enabled: true,
+      health: {
+        checkedAt: 1700000000000,
+        ageMs: 120,
+        platform: "darwin",
+        source: "live",
+        installed: true,
+        appVersion: "0.3.0",
+        build: "42",
+        freefallRunning: true,
+        brainOnline: true,
+        clientConnected: true,
+        mcpAvailable: true,
+        routeVerified: true,
+        mode: "background",
+        screenRecording: "granted",
+        accessibility: "granted",
+        microphone: "denied",
+        talkShortcut: "conflict",
+        diagnosticFreshness: "recent",
+        privateBinding: "verified",
+        targetVerified: true,
+        frameAvailable: true,
+        configuredPlanner: "inherit",
+        runningPlanner: "ollama:codex/gpt-6.1-terra",
+        configuredDecider: "inherit",
+        runningDecider: "openai:gpt-6-luna",
+        decisionBackend: "openai:gpt-6-luna",
+        geminiConfigured: false,
+        geminiAuthorized: false,
+        axCapabilities: {
+          axTrusted: true,
+          semanticTreeAvailable: true,
+          targetValidated: true,
+          coordinateMappingAvailable: true,
+          freefallElementTableAvailable: false,
+          fastExecutionAvailable: false,
+          failureReason: "ax-table-unavailable",
+        },
+        axAdapterAvailable: false,
+        blockedReason: null,
+      },
+      metrics: null,
+      lock: {
+        state: "held",
+        queueLength: 2,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: true,
+        waitMs: 2500,
+      },
+    };
+    const noMetricsView = helpers.summarizeDesktopQaStatusView(noMetricsStatus);
+    assert.equal(noMetricsView.available, true);
+    if (noMetricsView.available) {
+      assert.equal(noMetricsView.versionLabel, "v0.3.0 (42)");
+      assert.equal(noMetricsView.models.geminiStatus, "not-configured");
+      assert.equal(noMetricsView.models.effectiveDecider, "openai:gpt-6-luna");
+      assert.equal(noMetricsView.ax.available, false);
+      assert.equal(noMetricsView.ax.failureReason, "ax-table-unavailable");
+      assert.equal(noMetricsView.lock.holder, "other-workspace");
+      assert.equal(noMetricsView.lock.waitFormatted, "2.5 s");
+      assert.equal(noMetricsView.metrics.hasData, false);
+      assert.equal(noMetricsView.metrics.sampleCount, 0);
+    }
+
+    // Status summary with real metrics
+    const withMetricsStatus: DesktopQaStatusOutput = {
+      ...noMetricsStatus,
+      metrics: {
+        sampleCount: 12,
+        successRate: 0.9167,
+        firstAttemptPassRate: 0.75,
+        p50Ms: 920,
+        p95Ms: 2800,
+        operationToVisibleP50Ms: 310,
+        lastDurationMs: 1450,
+        lastFailureReason: null,
+        lastTaskOutcome: "completed",
+        lastVerificationResult: "passed",
+      },
+    };
+    const withMetricsView = helpers.summarizeDesktopQaStatusView(withMetricsStatus);
+    assert.equal(withMetricsView.available, true);
+    if (withMetricsView.available) {
+      assert.equal(withMetricsView.metrics.hasData, true);
+      assert.equal(withMetricsView.metrics.sampleCount, 12);
+      assert.equal(withMetricsView.metrics.lastDurationFormatted, "1.5 s");
+      assert.equal(withMetricsView.metrics.p50Formatted, "920 ms");
+      assert.equal(withMetricsView.metrics.p95Formatted, "2.8 s");
+      assert.equal(
+        withMetricsView.metrics.operationToVisibleP50Formatted,
+        "310 ms",
+      );
+      assert.equal(withMetricsView.metrics.successRateFormatted, "91.7%");
+      assert.equal(
+        withMetricsView.metrics.firstAttemptPassRateFormatted,
+        "75%",
+      );
+      assert.equal(withMetricsView.metrics.lastTaskOutcome, "completed");
+      assert.equal(withMetricsView.metrics.lastVerificationResult, "passed");
+      assert.equal(withMetricsView.metrics.lastFailureReason, null);
+    }
   });
 });

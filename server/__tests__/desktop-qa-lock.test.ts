@@ -35,6 +35,7 @@ const scenario: DesktopQaScenario = {
   forbiddenActions: ["Send"], stopConditions: ["Wrong app"], cleanupSteps: [],
 };
 const preflight = {
+  freefallRunning: true, targetBound: true, clientConnected: true, dryRun: false,
   activeTaskIds: [], unknownPendingCommands: false, mode: "background", appName: "FixtureApp",
   syntheticMarker: "QA-9827", privateModeBound: true, frameSeq: 1,
   blankFrame: false, errorLabel: false, missingPermissions: false, fullScreenPrivacy: false,
@@ -49,33 +50,40 @@ function toolFixture(lock: DesktopQaCoordinator, policy: DesktopQaSettingsPatch 
     title: "[qa] fixture", cwd: "/tmp/fixture", background: false, metadata: {},
   };
   const labels = { [LABEL_KEYS.role]: "qa", [PARENT_AGENT_ID_LABEL]: agent.parentAgentId };
-  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { ...agent, labels, status: "running" } }) }) } } as unknown as HostPaseoApi;
+  const entries: object[] = [];
+  const emit = (name: string, input: object, output: unknown) => {
+    entries.push({ turnId: "turn-" + owner, seqEnd: entries.length + 1, timestamp: new Date(0).toISOString(),
+      item: { type: "tool_call", name, status: "completed", detail: { type: "unknown", input, output } } });
+  };
+  const timeline = { refetch: async () => ({ agentId: owner, projection: "canonical", epoch: "test", entries }) };
+  const paseo = { agents: { ref: () => ({ timeline, refresh: async () => ({ agent: { ...agent, labels, status: "running" } }) }) } } as unknown as HostPaseoApi;
   const context = { agent, paseo, signal };
-  return { tool, call: (input: object) => tool.execute(input, context) };
+  return { tool, emit, call: (input: object) => tool.execute(input, context) };
 }
 
 test("MCP input is one closed object with discoverable nested report and action fields", () => {
   const { tool } = toolFixture(new DesktopQaCoordinator());
   const schema = z.toJSONSchema(tool.input, { io: "input" });
   assert.equal(schema.type, "object");
+  const json = JSON.stringify(schema);
+  assert.doesNotMatch(json, /"\$ref"|"lunaVerification"|"metrics"/);
+  assert.ok(json.length < 25000);
   assert.ok(!("oneOf" in schema) && !("anyOf" in schema));
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, ["action"]);
   assert.deepEqual(Object.keys(schema.properties!).sort(), [
     "action", "scenarioId", "turnId", "leaseToken", "singleStep", "scenario", "capabilities", "preflight", "retry",
     "taskId", "observedTasks", "userTakeover", "reason", "externalTaskStillRunning", "report",
-    "discovery", "workflowTarget", "semanticPlan", "parameters", "stepEvidence", "batchId",
+    "channel", "deviceId", "idleConfirmed", "discovery", "workflowTarget", "semanticPlan", "parameters", "stepEvidence", "batchId",
   ].sort());
   assert.partialDeepStrictEqual(schema.properties, {
-    action: { enum: ["acquire", "status", "renew", "prepare_submit", "bind_task", "check_stop", "release", "prepare_plan", "prepare_batch", "record_batch", "verify"] },
+    action: { enum: ["acquire", "status", "renew", "prepare_submit", "bind_task", "check_stop", "release", "prepare_plan", "prepare_batch", "record_batch", "verify", "device_acquire", "device_release", "sync_task"] },
     discovery: { properties: { routes: { items: { properties: { sessionIdentity: { type: "string" } } } } } },
     semanticPlan: { properties: { steps: { items: { properties: { semanticLocator: { properties: { role: { type: "string" } } } } } } } },
     parameters: { items: { properties: { ref: { type: "string" }, value: { type: "string" } } } },
     scenario: { properties: { steps: { items: { properties: { hasSideEffect: { type: "boolean" } } } } } },
     preflight: { properties: { frameSeq: { type: "integer" } } },
     report: { type: "object", properties: {
-      lunaVerification: { properties: { answers: { items: { properties: { probability: { type: "number" } } } } } },
-      metrics: { properties: { batchCount: {} } },
       assertions: { type: "array", items: {
       type: "object", properties: {
         checkpointId: { type: "string" }, requirement: { type: "string" }, status: { type: "string" },
@@ -112,7 +120,7 @@ test("action validation rejects unrelated fields and limits diagnostics to five 
   assert.equal(issues.length, 5);
 });
 
-test("release accepts intermediate task records and app events without frame numbers after a single bound submission", async (t) => {
+test("release cannot promote self-reported intermediate records or done without official task and frame evidence", async (t) => {
   for (const source of ["task-record", "app-event"]) {
     const lock = new DesktopQaCoordinator();
     t.after(() => lock.dispose());
@@ -132,7 +140,8 @@ test("release accepts intermediate task records and app events without frame num
       { checkpointId: "input", requirement: "typed", status: "passed", source, evidence: "Typed QA-9827 once" },
       { ...final, frameSeq: 2 },
     ] } });
-    assert.partialDeepStrictEqual(response.structuredContent, { status: "released", report: { status: "passed", taskId: 42 } });
+    assert.partialDeepStrictEqual(response.structuredContent, { status: "released", report: { taskId: null } });
+    assert.notEqual((response.structuredContent as { report: { status: string } }).report.status, "passed");
     assert.equal(lock.status("A").status, "idle");
   }
 });
@@ -241,7 +250,7 @@ test("parallel preparations consume one permit, missing tools, bad target or inv
   assert.deepEqual(lock.acquire(applicant("A")), { status: "blocked", reason: "permit-consumed" });
 });
 
-test("binding is idempotent per attempt, retry cannot change the scenario or repeat a completed side effect", (t) => {
+test("untrusted binding and retry cannot change the scenario or repeat a completed side effect", (t) => {
   let now = 0;
   const lock = new DesktopQaCoordinator({ now: () => now });
   t.after(() => lock.dispose());
@@ -252,9 +261,7 @@ test("binding is idempotent per attempt, retry cannot change the scenario or rep
   assert.equal(lock.checkAct(held, preflight, "diagnose"), true);
   lock.prepareSubmit(input);
   assert.equal(lock.checkAct(held, preflight, "diagnose"), false);
-  assert.equal(lock.bindTask(bind).status, "held");
-  assert.equal(lock.bindTask(bind).status, "held");
-  assert.equal(lock.bindTask({ ...bind, taskId: 8 }).status, "blocked");
+  assert.equal(lock.bindTask(bind).status, "blocked");
   const retry = {
     diagnosis: "Blocked on render", blockedTaskId: 7, authorizationScope: scenario.authorizationScope,
     steps: [
@@ -264,14 +271,7 @@ test("binding is idempotent per attempt, retry cannot change the scenario or rep
   };
   assert.equal(lock.prepareSubmit({ ...input, retry, scenario: { ...scenario, syntheticData: ["changed"] } }).status, "blocked");
   assert.equal(lock.prepareSubmit({ ...input, retry: { ...retry, authorizationScope: "another" } }).status, "blocked");
-  const second = lock.prepareSubmit({ ...input, retry, preflight: { ...preflight, frameSeq: 3 } });
-  assert.equal(second.status, "prepared");
-  assert.equal(second.attempt, 2);
-  assert.doesNotMatch(second.freefallRunTaskParams.text, /Enter once/);
-  assert.match(second.freefallRunTaskParams.text, /Read result/);
-  assert.equal(lock.bindTask(bind).status, "blocked");
-  assert.equal(lock.bindTask({ ...bind, taskId: 8 }).status, "held");
-  assert.equal(lock.prepareSubmit({ ...input, retry: { ...retry, blockedTaskId: 8 } }).status, "blocked");
+  assert.equal(lock.prepareSubmit({ ...input, retry, preflight: { ...preflight, frameSeq: 3 } }).status, "blocked");
   now = 9_000;
   const result = lock.release({ ...held, externalTaskStillRunning: false, report: {
     taskStatus: "done", targetMatches: true, postFrameSeq: 4, assertions: [
@@ -279,11 +279,12 @@ test("binding is idempotent per attempt, retry cannot change the scenario or rep
     ],
   } });
   assert.equal(result.status, "released");
-  assert.equal(result.report?.status, "passed");
-  assert.equal(result.report.taskId, 8);
+  assert.ok(result.report);
+  assert.notEqual(result.report.status, "passed");
+  assert.equal(result.report.taskId, null);
   assert.equal(result.report.elapsedMs, now);
   assert.doesNotMatch(JSON.stringify(result.report), /masked/);
-  assert.equal(lock.getRosterSummary("team-A").state, "idle");
+  assert.equal(lock.getRosterSummary("team-A").state, "recovering");
 });
 
 test("stop validation denies mismatched callers and permanently freezes a taken-over lease", (t) => {
@@ -303,7 +304,7 @@ test("stop validation denies mismatched callers and permanently freezes a taken-
     { observedTasks: { ...observedTasks, activeTaskIds: [7, 9] } }]) {
     assert.equal(lock.checkStop({ ...input, ...patch }).allowed, false);
   }
-  assert.equal(lock.checkStop(input).allowed, true);
+  assert.equal(lock.checkStop(input).allowed, false);
   assert.equal(lock.checkStop({ ...input, userTakeover: true }).allowed, false);
   assert.equal(lock.checkStop(input).reason, "user-takeover");
   assert.equal(lock.checkAct(held, preflight, "user-request"), false);
@@ -417,8 +418,7 @@ test("reporting at a TTL boundary cannot release the next holder", (t) => {
   assert.equal(current.status, "held");
   now = current.expiresAt - 1;
   const result = lock.release({ ...held, report: { taskStatus: "blocked", targetMatches: true, assertions: [] } });
-  assert.equal(result.status, "released");
-  assert.equal(result.report?.status, "blocked");
+  assert.deepEqual(result, { status: "blocked", reason: "invalid-lease" });
   assert.equal(lock.status("B").status, "held");
 });
 
@@ -448,7 +448,7 @@ const answers = [
 const finalReport = {
   taskStatus: "done", toolOk: true, postFrameSeq: 3, targetMatches: true, controlsMatch: true,
   assertions: [{ checkpointId: "result", requirement: "status", frameSeq: 3, status: "passed", evidence: "Visible result" }],
-  lunaVerification: { before: view, after: view, answers },
+
 };
 
 function qaHarness(t: TestContext, options: {
@@ -478,8 +478,9 @@ function qaHarness(t: TestContext, options: {
       assert.equal(input.binding.tableId, "t" + frameSeq);
       batches.push(input.lines);
       if (options.onExecute) return options.onExecute(input);
-      if (options.replies?.length) return options.replies.shift()!;
-      return { result: input.lines.map(() => "ok") };
+      const reply = options.replies?.length ? options.replies.shift()! : { result: input.lines.map(() => "ok") };
+      if (!reply || "reason" in reply) return reply;
+      return { result: reply.result.map((v, i) => input.lines[i] + " (" + v + ")") };
     },
     async waitForState({ delayMs, binding }) {
       delays.push(delayMs);
@@ -493,10 +494,41 @@ function qaHarness(t: TestContext, options: {
     axAdapter: options.official ? undefined : adapter });
   t.after(() => lock.dispose());
   function session(policy: DesktopQaSettingsPatch = { strategy: "fast" }, owner = "A", signal?: AbortSignal) {
-    const { call } = toolFixture(lock, policy, owner, signal);
+    const { call, emit } = toolFixture(lock, policy, owner, signal);
+    const frameAt = (seq: number, content: string) => emit("freefall_observe", {}, { content: [
+      { type: "text", text: JSON.stringify({ mode: "background", seq }) },
+      { type: "image", data: Buffer.from(content).toString("base64") },
+    ] });
+    let params: object | undefined;
+    let questions: object[] = [];
+    let task: object | undefined;
     lock.onAgentTurnBefore(owner, "turn-" + owner);
     let leaseToken: string | undefined;
     return async (action: string, data: object = {}) => {
+      if (["prepare_plan", "prepare_batch", "prepare_submit"].includes(action)) {
+        emit("freefall_tasks", {}, []);
+        frameAt((data as { preflight: typeof frame }).preflight.frameSeq, "frame" + frameSeq);
+      }
+      if (action === "bind_task" && params) {
+        task = { task_id: (data as {taskId: number}).taskId, title: "fixture", state: "active", notes: [], origin: "user" };
+        emit("freefall_run_task", params, task);
+      }
+      if (action === "check_stop" && task) emit("freefall_tasks", {}, [task]);
+      if (action === "verify") {
+        if (task) {
+          emit("freefall_tasks", {}, [{ ...task, state: "done", outcome: "completed" }]);
+          frameAt(2, "typed");
+        }
+        const { visual, ...rest } = data as { visual?: { answers: typeof answers; after: typeof view } | null };
+        data = rest;
+        if (visual !== null) {
+          frameAt(3, "visible");
+          emit("freefall_decide", { questions }, (visual?.answers ?? answers).map(a => ({
+            ...a, backend: "openai:gpt-6-luna", kind: "predicate",
+          })));
+          frameAt(visual?.after.frameSeq ?? 3, !visual || visual.after.screenMatches ? "visible" : "other");
+        }
+      }
       const response = await call({
         action, ...(action === "acquire" ? { scenarioId: "fixture" } : action === "status" ? {} : { leaseToken }), ...data,
       });
@@ -504,6 +536,8 @@ function qaHarness(t: TestContext, options: {
         status: string; leaseToken: string; batchId: string; reason: string; workflowSaved: boolean;
         questions: { name: string }[]; freefallRunTaskParams: { text: string }; report: { status: string };
       };
+      if (result.questions) questions = result.questions;
+      if (result.freefallRunTaskParams) params = result.freefallRunTaskParams;
       if (result.status === "held") leaseToken = result.leaseToken;
       return result;
     };
@@ -582,14 +616,15 @@ test("hybrid learns only from complete Explore evidence and a fresh store rebind
 });
 
 test("partial stale AX response relocates only untouched steps once then allows remaining-only Explore", async (t) => {
-  const { session, batches } = qaHarness(t, { replies: [{ result: ["ok", "stale_target"] }, { reason: "stale_target" }] });
+  const { session, batches } = qaHarness(t, { replies: [{ result: ["ok", "stale_target"] }] });
   const call = session();
   await call("acquire");
   const plan = { ...semanticPlan, steps: semanticPlan.steps.map((step) => ({ ...step, endsBatch: false })) };
   await call("prepare_plan", { ...planInput, semanticPlan: plan });
   assert.partialDeepStrictEqual(await executeBatch(call, 1), { status: "relocate", stepId: "2", remaining: ["2"] });
-  assert.partialDeepStrictEqual(await executeBatch(call, 1), { status: "fallback", remaining: ["2"], effectiveStrategy: "explore" });
-  assert.deepEqual(batches, [['type #10 "QA-9827"', "press #11"], ["press #11"]]);
+  assert.partialDeepStrictEqual(await call("prepare_batch", { preflight: frame }),
+    { status: "fallback", remaining: ["2"], effectiveStrategy: "explore" });
+  assert.deepEqual(batches, [['type #10 "QA-9827"', "press #11"]], "unchanged stale command must not be resent");
   const next = await call("prepare_submit", submit);
   assert.equal(next.status, "prepared");
   assert.doesNotMatch(next.freefallRunTaskParams.text, /Enter once/);
@@ -634,11 +669,13 @@ test("preflight failures and route mixing block both strategies, return taskless
     const { session, batches } = qaHarness(t);
     const call = session();
     await call("acquire");
-    assert.partialDeepStrictEqual(await call("prepare_plan", { ...planInput, ...patch }), { status: "blocked", effectiveStrategy: "blocked" });
+    const takeover = patch.preflight && "userTakeover" in patch.preflight;
+    assert.partialDeepStrictEqual(await call("prepare_plan", { ...planInput, ...patch }), takeover ?
+      { status: "blocked", reason: "user-takeover" } : { status: "blocked", effectiveStrategy: "blocked" });
     assert.equal((await call("prepare_batch", { preflight: frame })).status, "blocked");
     assert.equal((await call("prepare_submit", submit)).status, "blocked");
     assert.partialDeepStrictEqual(await call("release", { report: finalReport }), {
-      status: "released", report: { taskId: null, status: "blocked" },
+      status: "released", ...(takeover ? {} : { report: { taskId: null, status: "blocked" } }),
     });
     assert.equal((await call("status")).status, "idle");
     assert.equal(batches.length, 0);
@@ -653,7 +690,7 @@ test("official adapter degrades to Explore and an unknown submission cannot pass
   assert.equal((await call("prepare_submit", submit)).status, "prepared");
   assert.equal((await call("prepare_submit", submit)).status, "blocked");
   const result = await call("release", { report: finalReport });
-  assert.partialDeepStrictEqual(result.report, { taskId: null, status: "unverified" });
+  assert.partialDeepStrictEqual(result.report, { taskId: null, status: "blocked" });
   assert.equal("metrics" in result.report, false);
   assert.equal(batches.length, 0);
 });
@@ -684,17 +721,18 @@ test("Fast heartbeat timeout and partial or absent results can never be converte
 
 test("low probability, missing answers, frame changes, negative predicates and control conflicts veto toolOk", async (t) => {
   const { session } = qaHarness(t);
-  const cases = [{ controlsMatch: false }, { lunaVerification: undefined },
+  const cases = [{ controlsMatch: false }, { visual: null },
     ...[{ answers: answers.slice(0,1) }, { answers: [{ ...answers[0], probability: 0.83 }, answers[1]] },
-      { answers: [answers[0], { ...answers[1], probability: 0.99 }] }, { after: { ...view, frameSeq: 4 } },
-      { after: { ...view, screenMatches: false } }].map((change) => ({ lunaVerification: { ...finalReport.lunaVerification, ...change } }))];
+      { answers: [answers[0], { ...answers[1], probability: 0.99 }] }, { after: { ...view, frameSeq: 2 } },
+      { after: { ...view, screenMatches: false } }].map((change) => ({ visual: { answers, after: view, ...change } }))];
   for (const [index, patch] of cases.entries()) {
     const call = session({ strategy: "explore" }, "QA-" + index);
     await call("acquire");
     await call("prepare_plan", planInput);
     await call("prepare_submit", submit);
     await call("bind_task", { taskId: index + 1 });
-    const result = await call("verify", { report: { ...finalReport, ...patch } });
+    const result = await call("verify", { report: { ...finalReport, ...("controlsMatch" in patch ? patch : {}) },
+      ...("visual" in patch ? patch : {}) });
     assert.notEqual(result.report.status, "passed");
     assert.deepEqual((await call("release", { report: finalReport })).report, result.report);
   }

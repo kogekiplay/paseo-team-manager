@@ -1,8 +1,10 @@
-import { DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaSettingsSchema } from "./desktop-qa-settings.ts";
+import { DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaSettingsSchema, DesktopQaOptionsSchema, promoteDesktopQaOptions, type DesktopQaSettings } from "./desktop-qa-settings.ts";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const PLUGIN_ID = "paseo-team-manager";
+export { downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8 } from "./desktop-qa-settings.ts";
+export const SETTINGS_VERSION = 9;
 export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
 export const MAX_MEMBER_CONCURRENCY = 6;
@@ -97,7 +99,10 @@ export const WorkspaceOverrideSchema = z.object({
   enabled: z.boolean().optional(),
   presetId: z.string().trim().min(1).max(64).optional(),
 });
-export const teamSettingsSchema = z.preprocess((values) => {
+// Host and client share a draft type. Validation still projects to the frozen v9 wire shape.
+const desktopQaDraftSchema: z.ZodType<DesktopQaSettings> = DesktopQaSettingsSchema;
+export const teamSettingsSchema = z.preprocess((raw) => {
+  const values = promoteDesktopQaOptions(raw);
   if (!isSettingsRecord(values)) return values;
   if (values.desktopQA === undefined) {
     return { ...values, desktopQA: { enabled: values.enableFreefallMcp } };
@@ -105,7 +110,8 @@ export const teamSettingsSchema = z.preprocess((values) => {
   if (!isSettingsRecord(values.desktopQA)) return values;
   return { ...values, enableFreefallMcp: values.desktopQA.enabled };
 }, z.object({
-  desktopQA: DesktopQaSettingsSchema.default(() => ({ ...DEFAULT_DESKTOP_QA_SETTINGS })),
+  desktopQAOptions: DesktopQaOptionsSchema.optional(),
+  desktopQA: desktopQaDraftSchema.default(() => ({ ...DEFAULT_DESKTOP_QA_SETTINGS })),
   enabled: z.boolean().default(true),
   autoApplyToNewTopLevelAgents: z.boolean().default(true),
   autoArchiveStaleSubagents: z.boolean().default(true),
@@ -131,6 +137,7 @@ export type TeamMember = Omit<ParsedTeamMember, "additionalModels" | "maxConcurr
 };
 export type TeamPreset = z.infer<typeof TeamPresetSchema>;
 export type WorkspaceOverride = z.infer<typeof WorkspaceOverrideSchema>;
+export const TeamSettingsValuesSchema = teamSettingsSchema;
 export type TeamSettingsValues = z.infer<typeof teamSettingsSchema>;
 
 export function normalizeDirectoryPath(input: string, homeDir?: string): string {
@@ -575,7 +582,8 @@ export function migrateToV8(values: unknown, fromVersion: number): unknown {
   return presets.every((preset, index) => preset === originalPresets[index]) ? values : { ...values, presets };
 }
 
-export function migrateV8ToV9(values: unknown): unknown {
+export function migrateV8ToV9(raw: unknown): unknown {
+  const values = promoteDesktopQaOptions(raw);
   if (!isSettingsRecord(values)) return values;
   const desktopQA = values.desktopQA === undefined
     ? { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: values.enableFreefallMcp === true }
@@ -587,13 +595,13 @@ export function migrateV8ToV9(values: unknown): unknown {
 
 export function migrateTeamSettings(values: unknown, fromVersion: number): unknown {
   const saved = fromVersion < 8 ? migrateToV8(values, fromVersion) : values;
-  return fromVersion < 9 ? migrateV8ToV9(saved) : saved;
+  return fromVersion < 9 ? migrateV8ToV9(saved) : promoteDesktopQaOptions(saved);
 }
 
 export const teamSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 9,
+  version: SETTINGS_VERSION,
   schema: teamSettingsSchema,
   migrate: migrateTeamSettings,
 });

@@ -274,4 +274,67 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.ok((en.get("slash.invalidArgs") ?? "").includes("prune"));
     assert.ok((zhCN.get("slash.invalidArgs") ?? "").includes("prune"));
   });
+
+  it("includes all v0.10.0 desktopQA status panel, decider/planner, reliability switches, and v0.3.0 copy in both locales", () => {
+    const v010Keys = [
+      "settings.desktopQA.deciderLabel",
+      "settings.desktopQA.deciderHint",
+      "settings.desktopQA.deciderOptions.inherit",
+      "settings.desktopQA.deciderOptions.openaiLuna",
+      "settings.desktopQA.deciderOptions.geminiDecision2",
+      "settings.desktopQA.plannerLabel",
+      "settings.desktopQA.plannerHint",
+      "settings.desktopQA.plannerOptions.inherit",
+      "settings.desktopQA.plannerOptions.ollamaTerra",
+      "settings.desktopQA.plannerOptions.openaiCompatibleTerra",
+      "settings.desktopQA.requireOutcomeCheckLabel",
+      "settings.desktopQA.requireOutcomeCheckHint",
+      "settings.desktopQA.requireVisualVerificationLabel",
+      "settings.desktopQA.requireVisualVerificationHint",
+      "settings.desktopQA.allowLocalRecoveryLabel",
+      "settings.desktopQA.allowLocalRecoveryHint",
+      "settings.desktopQA.statusPanel.title",
+      "settings.desktopQA.statusPanel.refreshAction",
+      "settings.desktopQA.statusPanel.refreshingAction",
+      "settings.desktopQA.statusPanel.loading",
+      "settings.desktopQA.statusPanel.unavailable",
+      "settings.desktopQA.statusPanel.errorPrefix",
+      "settings.desktopQA.statusPanel.notInstalled",
+      "settings.desktopQA.statusPanel.connectionTitle",
+      "settings.desktopQA.statusPanel.permissionsTitle",
+      "settings.desktopQA.statusPanel.modelsAxTitle",
+      "settings.desktopQA.statusPanel.lockTitle",
+      "settings.desktopQA.statusPanel.metricsTitle",
+      "settings.desktopQA.statusPanel.microphoneNote",
+      "settings.desktopQA.statusPanel.talkShortcutNote",
+      "settings.desktopQA.statusPanel.geminiStates.not-configured",
+      "settings.desktopQA.statusPanel.geminiStates.pending-auth",
+      "settings.desktopQA.statusPanel.geminiStates.ready",
+      "settings.desktopQA.statusPanel.lockHolders.idle",
+      "settings.desktopQA.statusPanel.lockHolders.current-team",
+      "settings.desktopQA.statusPanel.lockHolders.other-workspace",
+      "settings.desktopQA.statusPanel.lockHolders.external-busy",
+      "settings.desktopQA.statusPanel.lockHolders.recovering",
+      "settings.desktopQA.statusPanel.noMetrics",
+      "settings.desktopQA.statusPanel.p50P95Value",
+      "settings.desktopQA.statusPanel.axReasons.ax-table-unavailable",
+      "settings.desktopQA.statusPanel.reasons.awaiting-confirmation",
+      "settings.desktopQA.statusPanel.outcomes.needs_input",
+      "settings.desktopQA.statusPanel.verifications.passed",
+    ];
+    for (const key of v010Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    const enHint = en.get("settings.general.enableFreefallMcpHint") ?? "";
+    const zhHint = zhCN.get("settings.general.enableFreefallMcpHint") ?? "";
+    const enNotice = en.get("settings.desktopQA.readonlyNotice") ?? "";
+    const zhNotice = zhCN.get("settings.desktopQA.readonlyNotice") ?? "";
+    for (const text of [enHint, zhHint, enNotice, zhNotice]) {
+      assert.ok(text.includes("outcome"), `Expected v0.3.0 outcome wording in: ${text}`);
+      assert.ok(text.includes("v0.3.0"), `Expected v0.3.0 version wording in: ${text}`);
+    }
+  });
 });

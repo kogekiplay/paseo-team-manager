@@ -7,7 +7,7 @@ import { test } from "node:test";
 import {
   computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefaultPresets, filterActiveSessionMemberOverrides,
   getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY, migrateTeamSettings, migrateToV8, parseTeamSettings, TeamMemberSchema, TeamPresetSchema,
-  teamSettings, teamSettingsSchema,
+  teamSettings, teamSettingsSchema, SETTINGS_VERSION, downgradeTeamSettingsV010ToV090,
   type SessionMemberOverridesMap,
 } from "../settings.ts";
 
@@ -232,5 +232,66 @@ test("desktopQA is authoritative and patches never reset unrelated policy or tea
     { settleMs: 2001 }, { frameTimeoutMs: 30001 }, { maxDesktopConcurrency: 2 }, { maxStepRetries: 2 },
     { mode: "foreground" }, { planner: "external" }, { decider: "external" }]) {
     assert.equal(DesktopQaSettingsSchema.safeParse(patch).success, false);
+  }
+});
+
+test("v0.10 policy resolves 21 defaults without expanding the frozen v0.9 desktopQA wire object", () => {
+  const current = parseTeamSettings({});
+  assert.equal(SETTINGS_VERSION, 9);
+  assert.equal(current.desktopQAOptions, undefined);
+  assert.deepEqual(resolveDesktopQaSettings(current), {
+    enabled: false, strategy: "hybrid", mode: "background", preferPrivateMode: true, preferAccessibility: true,
+    batchActions: true, planOnce: true, reuseWorkflows: true, settleMs: 350, adaptiveWait: true, framePollMs: 80,
+    frameTimeoutMs: 3000, maxStepRetries: 1, maxDesktopConcurrency: 1, batchVerification: true, planner: "inherit",
+    decider: "inherit", requireOutcomeCheck: true, requireVisualVerification: true, allowLocalRecovery: true,
+    performanceReport: true,
+  });
+  const old = parseTeamSettings({ enableFreefallMcp: true, excludedDirectories: ["/tmp/demo"] });
+  const policy = { ...resolveDesktopQaSettings(old), planner: "ollama:codex/gpt-6.1-terra" as const,
+    decider: "gemini:gemini-decision-2" as const, allowLocalRecovery: false, requireOutcomeCheck: false };
+  assert.equal(DesktopQaSettingsSchema.safeParse(policy).success, false);
+  const patched = applyDesktopQaPatch(old, policy);
+  assert.deepEqual(resolveDesktopQaSettings(patched), policy);
+  assert.deepEqual(patched.desktopQA, old.desktopQA);
+  assert.deepEqual(patched.desktopQAOptions, { planner: policy.planner, decider: policy.decider, requireOutcomeCheck: false,
+    requireVisualVerification: true, allowLocalRecovery: false });
+  assert.equal(computeTeamSyncFingerprint(old), computeTeamSyncFingerprint(patched));
+  const changed = applyDesktopQaPatch(patched, { enabled: false, requireVisualVerification: false });
+  assert.equal(changed.enableFreefallMcp, false);
+  assert.equal(changed.desktopQAOptions?.requireVisualVerification, false);
+  assert.equal(changed.desktopQAOptions?.decider, policy.decider);
+  assert.equal(changed.desktopQA.decider, "inherit");
+  assert.deepEqual(parseTeamSettings(changed), changed);
+  const envelope = { version: 9, values: patched, revision: 11 };
+  const previous = downgradeTeamSettingsV010ToV090(envelope);
+  assert.deepEqual(previous, { ...envelope, values: old });
+  assert.equal(previous.values.presets, old.presets);
+  assert.deepEqual(DesktopQaSettingsSchema.parse(previous.values.desktopQA), old.desktopQA);
+  assert.deepEqual(downgradeTeamSettingsV9ToV8(envelope), downgradeTeamSettingsV9ToV8(previous));
+  assert.deepEqual(downgradeTeamSettingsV010ToV090(patched), old);
+  assert.equal("desktopQAOptions" in downgradeTeamSettingsV9ToV8(patched), false);
+  assert.throws(() => downgradeTeamSettingsV010ToV090({ ...envelope, version: 8 }));
+});
+
+test("hand-edited options are lifted once, keep explicit overrides and reject credentials", () => {
+  const desktopQA = { enabled: true, settleMs: 233, decider: "gemini:gemini-decision-2",
+    requireOutcomeCheck: true, requireVisualVerification: false, allowLocalRecovery: false };
+  const input = { desktopQA, desktopQAOptions: { allowLocalRecovery: true } };
+  const values = teamSettingsSchema.parse(input);
+  assert.equal(values.enableFreefallMcp, true);
+  assert.deepEqual(values.desktopQA, { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, settleMs: 233 });
+  assert.deepEqual(values.desktopQAOptions, { planner: "inherit", decider: desktopQA.decider,
+    requireOutcomeCheck: true, requireVisualVerification: false, allowLocalRecovery: true });
+  assert.equal(desktopQA.allowLocalRecovery, false);
+  for (const version of [8, 9]) {
+    const migrated = migrateTeamSettings(input, version);
+    assert.deepEqual(parseTeamSettings(migrated), values);
+    assert.equal(migrateTeamSettings(migrated, 9), migrated);
+  }
+  for (const patch of [{ planner: "sk-test" }, { decider: "local" }, { apiKey: "fake" },
+    { planner: "ollama:codex/gpt-6.1-terra?key=api" }, { requireVisualVerification: "false" }]) {
+    for (const key of ["desktopQA", "desktopQAOptions"]) {
+      assert.equal(teamSettingsSchema.safeParse({ [key]: patch }).success, false);
+    }
   }
 });

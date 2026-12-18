@@ -59,7 +59,32 @@ async function listAgents(
   return [...agents.values()];
 }
 
-export async function handleReloadIdleSessions(paseo: PaseoApi): Promise<ReloadIdleSessionsOutput> {
+interface BatchOptions { concurrency?: number; timeoutMs?: number }
+
+async function processBatch<T>(items: T[], options: BatchOptions, processItem: (item: T) => Promise<void>) {
+  const queue = items.values();
+  const limit = options.concurrency ?? 6;
+  async function worker() {
+    for (const item of queue) await processItem(item);
+  }
+  await Promise.all(Array.from({ length: Math.min(items.length, Number.isSafeInteger(limit) && limit > 0 ? limit : 6) }, worker));
+}
+
+class SessionTimeout extends Error {}
+async function sessionCall<T>(op: "refresh" | "reload" | "archive", call: () => Promise<T>, { timeoutMs = 6000 }: BatchOptions) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new SessionTimeout(`${op} 超时（${timeoutMs} ms），未自动重试。`)), timeoutMs);
+    });
+    // The host does not expose cancellation. Never continue a timed-out refresh into a mutation.
+    return await Promise.race([call(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function handleReloadIdleSessions(paseo: PaseoApi, options: BatchOptions = {}): Promise<ReloadIdleSessionsOutput> {
   const statuses: HostAgent["status"][] = ["idle", "running", "initializing"];
   let agents: PaseoAgent[];
   try {
@@ -77,28 +102,29 @@ export async function handleReloadIdleSessions(paseo: PaseoApi): Promise<ReloadI
   let skippedRunningCount = 0;
   let failedCount = 0;
   let firstError: string | null = null;
-  for (const agent of agents) {
+  await processBatch(agents, options, async agent => {
     if (isBusyAgentStatus(agent.status)) {
       skippedRunningCount++;
-      continue;
+      return;
     }
     try {
       const ref = paseo.agents.ref(agent.id);
       // reload() can interrupt a turn. Recheck each candidate immediately before calling it.
-      const latest = typeof ref.refresh === "function" ? await ref.refresh().catch(() => null) : null;
-      const current = latest?.agent ?? agent;
-      if (current.archivedAt || current.background) continue;
+      if (typeof ref.refresh !== "function") throw new Error("无法确认会话仍为空闲。");
+      const current = (await sessionCall("refresh", () => ref.refresh(), options))?.agent;
+      if (!current || current.id !== agent.id) throw new Error("无法确认会话仍为空闲。");
+      if (current.archivedAt || current.background) return;
       if (current.status !== "idle") {
         if (isBusyAgentStatus(current.status)) skippedRunningCount++;
-        continue;
+        return;
       }
-      await ref.reload();
+      await sessionCall("reload", () => ref.reload(), options);
       reloadedCount++;
     } catch (error) {
       failedCount++;
       firstError ??= formatToolCallErrorText(error) ?? "无法重载空闲会话。";
     }
-  }
+  });
   return reloadIdleSessionsOutputSchema.parse({
     ok: failedCount === 0, reloadedCount, skippedRunningCount, failedCount, error: firstError,
   });
@@ -188,7 +214,7 @@ function hygieneCandidate(agent: PaseoAgent, syncStatus?: string | null): Subage
   };
 }
 
-interface ArchiveOptions {
+interface ArchiveOptions extends BatchOptions {
   catalogCache?: CatalogCache;
   protectedAgentIds?: ReadonlySet<string>;
   getProtectedAgentIds?: () => ReadonlySet<string>;
@@ -244,8 +270,13 @@ async function archiveSubagents(
       let listed = byId.get(parentId);
       if (!opening && commanderId) {
         try {
-          listed = (await paseo.agents.ref(parentId).refresh())?.agent;
-        } catch {
+          listed = (await sessionCall("refresh", () => paseo.agents.ref(parentId).refresh(), options))?.agent;
+        } catch (error) {
+          if (error instanceof SessionTimeout) {
+            result.ok = false;
+            result.failedCount++;
+            result.error ??= error.message;
+          }
           listed = undefined; // A removed parent still permits manual cleanup of closed helpers.
         }
       }
@@ -281,37 +312,36 @@ async function archiveSubagents(
     return { ...result, ok: false, error: formatToolCallErrorText(error) ?? "无法获取子智能体列表。" };
   }
 
-  const queue = pending.values();
-  async function worker() {
-    for (const { agent, parentId, commanderWorkspaceId } of queue) {
-      if (signal?.aborted) return;
-      try {
-        const ref = paseo.agents.ref(agent.id);
-        const current = typeof ref.refresh === "function" ? (await ref.refresh().catch(() => null))?.agent : agent;
-        if (!current || signal?.aborted || current.archivedAt || current.background) continue;
-        if (isBusyAgentStatus(current.status)) {
-          result.skippedBusyCount++;
-          continue;
-        }
-        if (current.status !== agent.status || protectedIds()?.has(agent.id)) continue;
-        if (current.labels && readLabelValue(current.labels, PARENT_AGENT_ID_LABEL) !== parentId) continue;
-        if (current.status === "idle") {
-          if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
-            result.skippedWorktreeCount++;
-            continue;
-          }
-          if (hygieneCandidate(current).roleId !== hygieneCandidate(agent).roleId || current.updatedAt !== agent.updatedAt) continue;
-        } else if (closedGraceMs && Date.now() - Date.parse(current.updatedAt) < closedGraceMs) continue;
-        await ref.archive();
-        result.archivedCount++;
-      } catch (error) {
-        result.ok = false;
-        result.failedCount++;
-        result.error ??= formatToolCallErrorText(error) ?? "无法归档子智能体。";
+  await processBatch(pending, options, async ({ agent, parentId, commanderWorkspaceId }) => {
+    if (signal?.aborted) return;
+    try {
+      const ref = paseo.agents.ref(agent.id);
+      const current = (await sessionCall("refresh", () => ref.refresh(), options).catch(error => {
+        if (error instanceof SessionTimeout) throw error;
+        return null;
+      }))?.agent;
+      if (!current || current.id !== agent.id || signal?.aborted || current.archivedAt || current.background) return;
+      if (isBusyAgentStatus(current.status)) {
+        result.skippedBusyCount++;
+        return;
       }
+      if (current.status !== agent.status || protectedIds()?.has(agent.id)) return;
+      if (current.labels && readLabelValue(current.labels, PARENT_AGENT_ID_LABEL) !== parentId) return;
+      if (current.status === "idle") {
+        if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
+          result.skippedWorktreeCount++;
+          return;
+        }
+        if (hygieneCandidate(current).roleId !== hygieneCandidate(agent).roleId || current.updatedAt !== agent.updatedAt) return;
+      } else if (closedGraceMs && Date.now() - Date.parse(current.updatedAt) < closedGraceMs) return;
+      await sessionCall("archive", () => ref.archive(), options);
+      result.archivedCount++;
+    } catch (error) {
+      result.ok = false;
+      result.failedCount++;
+      result.error ??= formatToolCallErrorText(error) ?? "无法归档子智能体。";
     }
-  }
-  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+  });
   return archiveStaleSubagentsOutputSchema.parse(result);
 }
 
@@ -503,7 +533,7 @@ async function buildRosterResult(
     ...(desktopQa ? [
       "", "### 同机桌面验收",
       `desktopQa ${JSON.stringify(desktopQa)}`,
-      describeHostQaLanes(hostPlatform).rosterNote,
+      describeHostQaLanes(hostPlatform).rosterNote + "同一模拟器/仿真器须按设备 ID 互斥。",
       desktopQaDispatch
         ? `同一目标与授权范围的完整场景只派发一个 QA，禁止按检查点拆分。占用时由同一 QA 排队。派发计划 ${JSON.stringify(desktopQaDispatch)}`
         : "桌面占用未知，请查 team_get_roster 确认后再派发。",

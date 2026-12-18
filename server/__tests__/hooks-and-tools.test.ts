@@ -886,7 +886,16 @@ test("desktop tool refreshes host roles, rejects forged fields and rechecks live
   let labels: Record<string, string> = parentLabel;
   let metadata: Record<string, string> = {};
   let onRefresh = () => {};
-  const paseo = { agents: { ref: (id: string) => ({ refresh: async () => {
+  const timeline = { refetch: async () => ({
+    agentId: agent.id, projection: "canonical", epoch: "one",
+    entries: [[], { content: [{ type: "text", text: '{"mode":"background","seq":1}' },
+      { type: "image", data: "YWJj" }] }].map((output, index) => ({
+        turnId: "actual-turn", seqEnd: index + 1, timestamp: new Date(100).toISOString(),
+        item: { type: "tool_call", status: "completed", name: index ? "freefall_observe" : "freefall_tasks",
+          detail: { type: "unknown", input: {}, output } },
+      })),
+  }) };
+  const paseo = { agents: { ref: (id: string) => ({ timeline, refresh: async () => {
     assert.equal(id, agent.id);
     onRefresh();
     return { agent: { ...agent, labels, metadata, status: "running" } };
@@ -932,6 +941,7 @@ test("desktop tool refreshes host roles, rejects forged fields and rechecks live
     forbiddenActions: ["Send"], stopConditions: ["Wrong target"], cleanupSteps: [],
   };
   const preflight = {
+    freefallRunning: true, clientConnected: true, dryRun: false, targetBound: true,
     activeTaskIds: [], unknownPendingCommands: false, mode: "background", appName: "FixtureApp",
     syntheticMarker: "QA-9827", privateModeBound: true, frameSeq: 1,
     blankFrame: false, errorLabel: false, missingPermissions: false, fullScreenPrivacy: false,
@@ -944,18 +954,18 @@ test("desktop tool refreshes host roles, rejects forged fields and rechecks live
   assert.equal((await call({ ...prepare, preflight: { ...preflight, screenshot: "no" } })).reason, "invalid-input");
   assert.equal((await call(prepare)).freefallRunTaskParams?.mode, "background");
   assert.equal((await call(status)).actAllowed, false);
-  assert.equal((await call(prepare)).reason, "permit-consumed");
-  assert.equal((await call({ action: "bind_task", leaseToken, taskId: "7" })).reason, "invalid-input");
-  assert.equal((await call({ action: "bind_task", leaseToken, taskId: 7 })).status, "held");
+  assert.equal((await call(prepare)).reason, "plan-locked");
+  assert.equal((await call({ action: "bind_task", leaseToken, taskId: "7" })).reason, "reconciliation-required");
+  assert.equal((await call({ action: "bind_task", leaseToken, taskId: 7 })).status, "blocked");
   const observedTasks = {
     generation, turnId, scenarioId: "case", activeTaskIds: [7], unknownPendingCommands: false, observedAtMs: 100,
   };
-  assert.equal((await call({ action: "check_stop", leaseToken, observedTasks })).allowed, true);
+  assert.equal((await call({ action: "check_stop", leaseToken, observedTasks })).allowed, false);
   const released = await call({
     action: "release", leaseToken, externalTaskStillRunning: false,
     report: { taskStatus: "done", toolOk: true, targetMatches: true, postFrameSeq: 2, assertions: [] },
   });
-  assert.equal(released.report?.status, "unverified");
+  assert.equal(released.report?.status, "blocked");
   assert.equal((await call({ action: "status" })).status, "idle");
 });
 

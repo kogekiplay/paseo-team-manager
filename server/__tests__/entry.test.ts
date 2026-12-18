@@ -88,7 +88,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   });
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
-    "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
+    "team.desktop_qa_status", "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
     "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
@@ -135,6 +135,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
     },
   } as unknown as PaseoApi;
   const call = (name: string, input: unknown) => fixture.handlers.get(name)!(input, { paseo });
+  assert.deepEqual(await call("team.desktop_qa_status", {}), { enabled: false });
   const open = {
     agentId: "root", workspaceId: "workspace", provider: "codex", cwd, reason: "create", purpose: "interactive",
     title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},

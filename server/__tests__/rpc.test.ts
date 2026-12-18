@@ -361,7 +361,7 @@ test("registered reload RPC scans all workspaces and reloads only distinct foreg
     assert.equal(query.includeBackground, false);
     assert.deepEqual(query.filter, { statuses: ["idle", "running", "initializing"] });
   }
-  assert.deepEqual(calls, ["refresh one", "reload one", "refresh two", "reload two"]);
+  assert.deepEqual(calls, ["refresh one", "refresh two", "reload one", "reload two"]);
   assert.deepEqual(result, { ok: true, reloadedCount: 2, skippedRunningCount: 2, failedCount: 0, error: null });
 });
 

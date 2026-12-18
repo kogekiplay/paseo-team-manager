@@ -1,8 +1,9 @@
-import { applyDesktopQaPatch } from "../shared/desktop-qa-settings.ts";
+import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
+import { applyDesktopQaPatch, resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+  getDesktopQaStatusRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
   type ProviderCatalogEntry, type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
@@ -179,9 +180,11 @@ export function handlePreviewCommanderPrompt(
   const preset = draft ?? resolveEffectiveTeamConfig({
     settings, cwd, workspaceId, homeDir, metadata: { [METADATA_KEYS.presetId]: presetId },
   }).preset;
-  const { desktopQA, enableFreefallMcp } = applyDesktopQaPatch(settings, {
+  const patched = applyDesktopQaPatch(settings, {
     ...preview, enabled: preview?.enabled ?? previewFreefall,
   });
+  const desktopQA = resolveDesktopQaSettings(patched);
+  const enableFreefallMcp = desktopQA.enabled;
   const { resolved } = resolvePresetMembers(preset, catalogProviders);
   const role = roleId?.trim().toLowerCase();
   const member = role && (
@@ -231,7 +234,13 @@ export function registerTeamRpcs(
   catalogCache?: ProviderCatalogCache,
   rosterHistory?: RosterHistory,
   getProtectedAgentIds?: () => ReadonlySet<string>,
+  getDesktopCoordinator?: () => Pick<DesktopQaCoordinator, "getManagementStatus"> | undefined,
 ): void {
+  server.handle(getDesktopQaStatusRpc, async ({ workspaceId }) => {
+    const settings = cache.getSettings();
+    if (!cache.isReady() || !settings.enabled || !resolveDesktopQaSettings(settings).enabled) return { enabled: false as const };
+    return getDesktopCoordinator?.()?.getManagementStatus(workspaceId) ?? { enabled: false as const };
+  });
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
     if (!catalogCache) return handleProviderCatalog(input, paseo, homeDir);
     const snapshot = await catalogCache.refresh(paseo, { cwd: input.cwd, forceRefresh: input.refresh });

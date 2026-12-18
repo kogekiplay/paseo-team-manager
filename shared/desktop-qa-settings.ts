@@ -25,37 +25,119 @@ const validTimeout = ({ frameTimeoutMs, settleMs }: { frameTimeoutMs?: number; s
   frameTimeoutMs === undefined || settleMs === undefined || frameTimeoutMs > settleMs;
 const timeoutIssue = { path: ["frameTimeoutMs"], message: "frameTimeoutMs must exceed settleMs." };
 export const DesktopQaSettingsSchema = z.strictObject(fields).refine(validTimeout, timeoutIssue);
-// Zod 4 disallows partial() after refine, and defaults inside optional fields would overwrite host settings.
-const patchFields = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.removeDefault()])) as {
-  [K in keyof typeof fields]: ReturnType<typeof fields[K]["removeDefault"]>;
-};
-export const DesktopQaSettingsPatchSchema = z.strictObject(patchFields).partial().refine(validTimeout, timeoutIssue);
-export type DesktopQaSettings = z.infer<typeof DesktopQaSettingsSchema>;
-export type DesktopQaSettingsPatch = z.infer<typeof DesktopQaSettingsPatchSchema>;
 export const DEFAULT_DESKTOP_QA_SETTINGS = Object.freeze(DesktopQaSettingsSchema.parse({}));
 
-type Settings = { desktopQA?: DesktopQaSettingsPatch; enableFreefallMcp?: boolean };
-export function resolveDesktopQaSettings(settings: Settings): DesktopQaSettings {
-  return DesktopQaSettingsSchema.parse(settings.desktopQA === undefined
-    ? { enabled: settings.enableFreefallMcp === true } : settings.desktopQA);
+// Keep the v0.9 wire format above frozen. Model selections are identifiers, never credentials.
+export const DesktopQaPlannerSchema = z.enum([
+  "inherit", "ollama:codex/gpt-6.1-terra", "openai-compatible:codex/gpt-6.1-terra",
+]);
+export const DesktopQaDeciderSchema = z.enum(["inherit", "openai:gpt-6-luna", "gemini:gemini-decision-2"]);
+const options = {
+  planner: DesktopQaPlannerSchema.default("inherit"),
+  decider: DesktopQaDeciderSchema.default("inherit"),
+  requireOutcomeCheck: z.boolean().default(true),
+  requireVisualVerification: z.boolean().default(true),
+  allowLocalRecovery: z.boolean().default(true),
+};
+export const DesktopQaOptionsSchema = z.strictObject(options);
+const resolvedFields = { ...fields, ...options };
+export const ResolvedDesktopQaSettingsSchema = z.strictObject(resolvedFields).refine(validTimeout, timeoutIssue);
+// Zod 4 defaults inside optional fields would overwrite unrelated host settings.
+const patchFields = Object.fromEntries(Object.entries(resolvedFields).map(([key, field]) => [key, field.removeDefault()])) as {
+  [K in keyof typeof resolvedFields]: ReturnType<typeof resolvedFields[K]["removeDefault"]>;
+};
+export const DesktopQaSettingsPatchSchema = z.strictObject(patchFields).partial().refine(validTimeout, timeoutIssue);
+export type DesktopQaSettingsPatch = z.infer<typeof DesktopQaSettingsPatchSchema>;
+export type DesktopQaOptions = z.infer<typeof DesktopQaOptionsSchema>;
+export type ResolvedDesktopQaSettings = z.infer<typeof ResolvedDesktopQaSettingsSchema>;
+export type PersistedDesktopQaSettings = z.infer<typeof DesktopQaSettingsSchema>;
+// Older callers also pass v9 defaults or an unsaved draft directly.
+export type DesktopQaSettings = Omit<PersistedDesktopQaSettings, keyof DesktopQaOptions> &
+  Pick<DesktopQaOptions, "planner" | "decider"> & Partial<DesktopQaOptions>;
+
+type Settings = { desktopQA?: DesktopQaSettingsPatch; desktopQAOptions?: Partial<DesktopQaOptions>; enableFreefallMcp?: boolean };
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function applyDesktopQaPatch<T extends Settings>(settings: T, patch: DesktopQaSettingsPatch) {
-  const changes = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
-  const desktopQA = DesktopQaSettingsSchema.parse({ ...resolveDesktopQaSettings(settings), ...changes });
-  return { ...settings, desktopQA, enableFreefallMcp: desktopQA.enabled };
+// Also accept hand-edited v0.10 values. Explicit top-level options win over legacy placeholders.
+export function promoteDesktopQaOptions(values: unknown): unknown {
+  if (!record(values) || !record(values.desktopQA) ||
+      (values.desktopQAOptions !== undefined && !record(values.desktopQAOptions))) return values;
+  const desktopQA = { ...values.desktopQA };
+  const lifted: Record<string, unknown> = {};
+  for (const key of Object.keys(options)) {
+    if (!Object.hasOwn(desktopQA, key)) continue;
+    if (key === "planner" || key === "decider") {
+      if (desktopQA[key] === "inherit") continue;
+      lifted[key] = desktopQA[key];
+      desktopQA[key] = "inherit";
+    } else {
+      lifted[key] = desktopQA[key];
+      delete desktopQA[key];
+    }
+  }
+  return Object.keys(lifted).length
+    ? { ...values, desktopQA, desktopQAOptions: { ...lifted, ...values.desktopQAOptions } } : values;
 }
 
-type Legacy<T> = Omit<T, "desktopQA" | "enableFreefallMcp"> & { enableFreefallMcp: boolean };
-export function downgradeTeamSettingsV9ToV8<T extends { version: number; values: Settings }>(
+export function resolveDesktopQaSettings(settings: Settings): ResolvedDesktopQaSettings {
+  const base = settings.desktopQA === undefined ? { enabled: settings.enableFreefallMcp === true } : settings.desktopQA;
+  const resolved = ResolvedDesktopQaSettingsSchema.parse(base);
+  if (settings.desktopQAOptions === undefined) return resolved;
+  const overrides = DesktopQaOptionsSchema.parse({ ...pickOptions(resolved), ...settings.desktopQAOptions });
+  return { ...resolved, ...overrides };
+}
+
+function pickOptions({ planner, decider, requireOutcomeCheck, requireVisualVerification, allowLocalRecovery }: ResolvedDesktopQaSettings) {
+  return { planner, decider, requireOutcomeCheck, requireVisualVerification, allowLocalRecovery };
+}
+
+type V090<T> = Omit<T, "desktopQA" | "desktopQAOptions" | "enableFreefallMcp"> &
+  { desktopQA: PersistedDesktopQaSettings; enableFreefallMcp: boolean };
+function projectV090<T extends Settings>(settings: T, resolved: ResolvedDesktopQaSettings): V090<T> {
+  const { desktopQAOptions, desktopQA: old, enableFreefallMcp, ...rest } = settings;
+  const { requireOutcomeCheck, requireVisualVerification, allowLocalRecovery, ...base } = resolved;
+  const desktopQA = DesktopQaSettingsSchema.parse({ ...base, planner: "inherit", decider: "inherit" });
+  return { ...rest, desktopQA, enableFreefallMcp: desktopQA.enabled };
+}
+
+export function applyDesktopQaPatch<T extends Settings>(settings: T, patch: DesktopQaSettingsPatch):
+  Omit<T, "desktopQA" | "desktopQAOptions" | "enableFreefallMcp"> &
+  { desktopQA: DesktopQaSettings; desktopQAOptions?: DesktopQaOptions; enableFreefallMcp: boolean } {
+  const changes = Object.fromEntries(Object.entries(DesktopQaSettingsPatchSchema.parse(patch))
+    .filter(([, value]) => value !== undefined));
+  const resolved = ResolvedDesktopQaSettingsSchema.parse({ ...resolveDesktopQaSettings(settings), ...changes });
+  const hasOptions = settings.desktopQAOptions !== undefined ||
+    Object.keys(options).some((key) => Object.hasOwn(changes, key) ||
+      (settings.desktopQA && Object.hasOwn(settings.desktopQA, key) &&
+        settings.desktopQA[key as keyof DesktopQaOptions] !== "inherit"));
+  return { ...projectV090(settings, resolved), ...(hasOptions ? { desktopQAOptions: pickOptions(resolved) } : {}) };
+}
+
+type Envelope = { version: number; values: Settings };
+export function downgradeTeamSettingsV010ToV090<T extends Envelope>(
+  envelope: T,
+): Omit<T, "version" | "values"> & { version: 9; values: V090<T["values"]> };
+export function downgradeTeamSettingsV010ToV090<T extends Settings>(values: T): V090<T>;
+export function downgradeTeamSettingsV010ToV090(input: Settings | Envelope) {
+  if ("version" in input) {
+    if (input.version !== 9) throw new Error("Expected a v9 settings envelope.");
+    return { ...input, version: 9, values: downgradeTeamSettingsV010ToV090(input.values) };
+  }
+  return projectV090(input, resolveDesktopQaSettings(input));
+}
+
+type Legacy<T> = Omit<T, "desktopQA" | "desktopQAOptions" | "enableFreefallMcp"> & { enableFreefallMcp: boolean };
+export function downgradeTeamSettingsV9ToV8<T extends Envelope>(
   envelope: T,
 ): Omit<T, "version" | "values"> & { version: 8; values: Legacy<T["values"]> };
 export function downgradeTeamSettingsV9ToV8<T extends Settings>(values: T): Legacy<T>;
-export function downgradeTeamSettingsV9ToV8(input: Settings | { version: number; values: Settings }) {
+export function downgradeTeamSettingsV9ToV8(input: Settings | Envelope) {
   if ("version" in input) {
     if (input.version !== 9) throw new Error("Expected a v9 settings envelope.");
     return { ...input, version: 8, values: downgradeTeamSettingsV9ToV8(input.values) };
   }
-  const { desktopQA, ...rest } = input;
-  return { ...rest, enableFreefallMcp: resolveDesktopQaSettings(input).enabled };
+  const { desktopQA, ...rest } = downgradeTeamSettingsV010ToV090(input);
+  return rest;
 }

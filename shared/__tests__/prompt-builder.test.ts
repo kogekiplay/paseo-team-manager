@@ -519,3 +519,20 @@ test("explicit v9 disable overrides a legacy opt-in and QA sees eight ordered, p
   assert.match(qa, /prepare_plan[\s\S]*settleMs=420/);
   assert.match(buildCommanderPrompt(on), /fast自动降级/);
 });
+
+test("v0.3 desktop prompts bind outcomes, safety, device ownership and measured verification", () => {
+  const [preset] = createDefaultPresets();
+  const args = { preset, hostPlatform: "darwin" as const, enableFreefallMcp: true };
+  const qa = buildSubagentRolePrompt({ ...args, member: preset.members.find(m => m.roleId === "qa")! });
+  for (const prompt of [qa, buildCommanderPrompt(args)]) {
+    assert.match(prompt, /Hybrid.*Fast.*Explore.*Recover.*局部恢复/);
+    assert.match(prompt, /task_id.*outcome.*done.*completed.*needs_input.*禁编造.*stopped.*unknown task.*核屏/);
+    assert.match(prompt, /Private Drive.*暂停.*禁自动批准.*重发.*切 Drive.*密码/);
+    assert.match(prompt, /inherit.*freefall_run_task.*decider[\s\S]*freefall_decide.*local 不算视觉核验/);
+    assert.match(prompt, /同一模拟器或仿真器禁止多 QA/);
+    assert.match(prompt, /调度.*内部任务.*操作至可见.*独立核验.*总耗时.*并行段禁相加.*unavailable/);
+  }
+  assert.match(qa, /device_acquire.*device_release.*deviceId/);
+  assert.match(qa, /sync_task[\s\S]*freefall_observe.*freefall_decide.*再 freefall_observe.*verify/);
+  assert.doesNotMatch(qa, /verify 携带 lunaVerification/);
+});
