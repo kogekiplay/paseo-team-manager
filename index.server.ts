@@ -1,7 +1,7 @@
 import { applyDesktopQaPatch } from "./shared/desktop-qa-settings.ts";
 import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "./shared/settings.ts";
@@ -10,7 +10,7 @@ import type { HostPaseoApi } from "./server/paseo-types.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
 import { createRosterHistory } from "./server/roster-history.ts";
 import { createSettingsCache } from "./server/settings-cache.ts";
-import { createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "./server/tools.ts";
+import { autoArchiveCommanderSubagents, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "./server/tools.ts";
 import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
@@ -31,7 +31,20 @@ async function readParentAgent(paseo: HostPaseoApi, parentId: string) {
 export default function contribute(server: PluginServerContext) {
   const homeDir = homedir();
   let desktopQaCoordinator: DesktopQaCoordinator | undefined;
-  const cache = createSettingsCache(server, () => desktopQaCoordinator?.reset());
+  const getProtectedAgentIds = () => desktopQaCoordinator?.getProtectedAgentIds() ?? new Set<string>();
+  const archiveJobs = new Map<string, AbortController>();
+  const archiveCooldowns = new Map<string, ReturnType<typeof setTimeout>>();
+  let disposed = false;
+  function cancelAutoArchive() {
+    for (const job of archiveJobs.values()) job.abort();
+    archiveJobs.clear();
+    for (const timer of archiveCooldowns.values()) clearTimeout(timer);
+    archiveCooldowns.clear();
+  }
+  const cache = createSettingsCache(server, () => {
+    desktopQaCoordinator?.reset();
+    cancelAutoArchive();
+  });
   const desktopEnabled = () => cache.getStatus() === "ready" && cache.getSettings().enabled && cache.getSettings().desktopQA.enabled;
   const effectiveSettings = () => cache.getStatus() === "ready" ? cache.getSettings()
     : applyDesktopQaPatch(cache.getSettings(), { enabled: false });
@@ -52,13 +65,37 @@ export default function contribute(server: PluginServerContext) {
   let syncRevision = 0;
   const unsubscribeSettings = cache.subscribe((next, prev) => {
     if (!desktopEnabled() || JSON.stringify(next.desktopQA) !== JSON.stringify(prev.desktopQA)) desktopQaCoordinator?.reset();
-    if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) syncRevision++;
+    if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) {
+      syncRevision++;
+      cancelAutoArchive();
+    } else if (!next.autoArchiveStaleSubagents) cancelAutoArchive();
   });
   const catalogCache = createProviderCatalogCache(homeDir);
   const rosterHistory = createRosterHistory();
   const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator);
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const commanderTools = [rosterTool, updateMemberModelTool];
+  function scheduleAutoArchive(paseo: HostPaseoApi, commanderId: string, openingCommander?: PluginHookRequests["agent.open.before"]) {
+    void cache.waitReady().then(async () => {
+      const settings = cache.getSettings();
+      if (disposed || cache.getStatus() !== "ready" || !settings.enabled || !settings.autoArchiveStaleSubagents ||
+          archiveJobs.has(commanderId) || archiveCooldowns.has(commanderId)) return;
+      const job = new AbortController();
+      archiveJobs.set(commanderId, job);
+      try {
+        await autoArchiveCommanderSubagents(paseo, commanderId, settings, homeDir, {
+          catalogCache, getProtectedAgentIds, signal: job.signal, openingCommander,
+        });
+      } finally {
+        if (!job.signal.aborted) {
+          archiveJobs.delete(commanderId);
+          const timer = setTimeout(() => archiveCooldowns.delete(commanderId), 30_000);
+          timer.unref();
+          archiveCooldowns.set(commanderId, timer);
+        }
+      }
+    }).catch(() => {}); // Cleanup must never delay or fail a lifecycle hook.
+  }
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
     await cache.waitReady();
     if (!cache.isReady() || !resolveAgentCreateMember(request, cache.getSettings(), homeDir)) return;
@@ -90,6 +127,7 @@ export default function contribute(server: PluginServerContext) {
       context.paseo, request.agentId, resolved, presetId, { catalogProviders: providers },
     );
     const currentSettings = effectiveSettings();
+    if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
     return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, providers,
       revision === syncRevision ? driftedSubagents : []);
   });
@@ -97,13 +135,18 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
       if (agent.parentAgentId && !agent.background) coordinator()?.onAgentTurnBefore(agent.id, turnId);
     }),
-    server.addHook("agent.turn.after", async ({ agent, turnId }) => desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId)),
+    server.addHook("agent.turn.after", async ({ agent, turnId }, context) => {
+      desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
+      if (agent.parentAgentId && !agent.background) scheduleAutoArchive(context.paseo, agent.parentAgentId);
+    }),
     server.addHook("agent.close.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
     server.addHook("agent.archive.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
   ];
-  registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory);
+  registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds);
 
   return async () => {
+    disposed = true;
+    cancelAutoArchive();
     desktopQaCoordinator?.dispose();
     await workflowStore?.flush();
     const results = await Promise.allSettled([

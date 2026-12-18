@@ -55,7 +55,7 @@ export function evaluateSubagentSync(
     return {
       ...emptyPlan,
       syncStatus: "replace-provider",
-      syncReason: "提供方已变更，Paseo 无法原地切换。若无匹配会话可复用，仅按实际任务需求新建替代会话，交接上下文摘要，并保留旧会话。若 Paseo 要求显式权限模式，请由用户为目标提供方选择。",
+      syncReason: "提供方已变更，Paseo 无法原地切换。若无匹配会话可复用，仅按实际任务需求新建替代会话，交接上下文摘要，接管后归档旧会话。若 Paseo 要求显式权限模式，请由用户为目标提供方选择。",
       targetProviderModel,
       createAgentParams: buildMemberCreateAgentParams({ ...target.member, ...spec, modeId: "" }, presetId),
     };

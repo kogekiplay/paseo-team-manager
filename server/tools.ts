@@ -1,9 +1,10 @@
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
-import { defineAgentTool } from "@getpaseo/plugin/server";
+import { defineAgentTool, type PluginHookRequests } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { describeHostQaLanes, detectHostPlatform, planDesktopQaDispatch, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import {
+  archiveStaleSubagentsOutputSchema, type ArchiveStaleSubagentsInput, type ArchiveStaleSubagentsOutput,
   reloadIdleSessionsOutputSchema, type ClearSessionOverridesInput, type ClearSessionOverridesOutput, type ProviderCatalogEntry,
   type ReloadIdleSessionsOutput, type WorkspaceTeamAgent, type WorkspaceTeamAgentSchema,
 } from "../shared/contracts.ts";
@@ -12,6 +13,7 @@ import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffect
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
+import { CLOSED_ARCHIVE_GRACE_MS, selectSubagentsToArchive, type SubagentHygieneCandidate } from "../shared/subagent-hygiene.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
   parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
@@ -24,6 +26,7 @@ type PaseoApi = HostPaseoApi;
 type CatalogCache = Pick<import("./provider-catalog-cache.ts").ProviderCatalogCache, "ensureFresh">;
 type CommanderLocation = { id: string; workspaceId: string | null; cwd: string };
 const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "running", "error"];
+const cleanupStatuses: HostAgent["status"][] = [...activeAgentStatuses, "closed"];
 
 export function isActiveCommander(agent: PaseoAgent): boolean {
   return !agent.background && !agent.archivedAt && !isSubagentLabels(agent.labels) && activeAgentStatuses.includes(agent.status);
@@ -117,11 +120,15 @@ export function listWorkspaceAgents(
     : Boolean(directory && normalizeDirectoryPath(agent.cwd, homeDir) === directory), signal);
 }
 
-export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string, signal?: AbortSignal): Promise<PaseoAgent[]> {
+function listCommanderChildren(paseo: PaseoApi, commanderId: string, statuses: HostAgent["status"][], signal?: AbortSignal) {
   return listAgents(paseo, {
     includeBackground: false,
-    filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses: activeAgentStatuses },
-  }, (agent) => readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL) === commanderId && activeAgentStatuses.includes(agent.status), signal);
+    filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses },
+  }, (agent) => readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL) === commanderId && statuses.includes(agent.status), signal);
+}
+
+export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string, signal?: AbortSignal): Promise<PaseoAgent[]> {
+  return listCommanderChildren(paseo, commanderId, activeAgentStatuses, signal);
 }
 
 export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: string | null): z.output<typeof WorkspaceTeamAgentSchema> {
@@ -172,24 +179,163 @@ export function planWorkspaceAgentSync(
   }, target, presetId, spec && getCatalogControlDefaults(spec, catalogProviders));
 }
 
+function hygieneCandidate(agent: PaseoAgent, syncStatus?: string | null): SubagentHygieneCandidate {
+  // A title prefix helps display a role but does not establish ownership for cleanup.
+  const { id, labels, metadata, status, archivedAt, background, workspaceId, updatedAt } = agent;
+  return {
+    agentId: id, roleId: resolveSubagentRoleId({ labels, metadata }),
+    status, archivedAt, background, workspaceId, updatedAt, syncStatus,
+  };
+}
+
+interface ArchiveOptions {
+  catalogCache?: CatalogCache;
+  protectedAgentIds?: ReadonlySet<string>;
+  getProtectedAgentIds?: () => ReadonlySet<string>;
+  signal?: AbortSignal;
+  openingCommander?: PluginHookRequests["agent.open.before"];
+}
+
+export function handleArchiveStaleSubagents(
+  paseo: PaseoApi, input: ArchiveStaleSubagentsInput, settings: TeamSettingsValues, homeDir: string, options: ArchiveOptions = {},
+) {
+  const commanderId = input.includeAllCommanders ? undefined : input.commanderId;
+  return archiveSubagents(paseo, commanderId, settings, homeDir, "manual", options);
+}
+
+export function autoArchiveCommanderSubagents(
+  paseo: PaseoApi, commanderId: string, settings: TeamSettingsValues, homeDir: string, options: ArchiveOptions = {},
+) {
+  return archiveSubagents(paseo, commanderId, settings, homeDir, "auto", options);
+}
+
+async function archiveSubagents(
+  paseo: PaseoApi, commanderId: string | undefined, settings: TeamSettingsValues, homeDir: string,
+  mode: "manual" | "auto", options: ArchiveOptions,
+): Promise<ArchiveStaleSubagentsOutput> {
+  const result: ArchiveStaleSubagentsOutput = {
+    ok: true, archivedCount: 0, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0, failedCount: 0, error: null,
+  };
+  if (mode === "auto" && (!commanderId || !settings.enabled || !settings.autoArchiveStaleSubagents)) return result;
+  const { signal, catalogCache } = options;
+  const protectedIds = () => options.getProtectedAgentIds?.() ?? options.protectedAgentIds;
+  const closedGraceMs = mode === "auto" ? CLOSED_ARCHIVE_GRACE_MS : 0;
+  const pending: { agent: PaseoAgent; parentId: string; commanderWorkspaceId?: string | null }[] = [];
+  try {
+    // Read every page before modifying the directory. Host scans also supply the parent snapshots.
+    const agents = commanderId
+      ? await listCommanderChildren(paseo, commanderId, cleanupStatuses, signal)
+      : await listAgents(paseo, { includeBackground: false, filter: { statuses: cleanupStatuses } },
+        (agent) => cleanupStatuses.includes(agent.status), signal);
+    const byId = new Map(agents.map((agent) => [agent.id, agent]));
+    const groups = new Map<string, PaseoAgent[]>();
+    for (const agent of agents) {
+      const parentId = readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL);
+      if (!parentId) continue;
+      const group = groups.get(parentId) ?? [];
+      group.push(agent);
+      groups.set(parentId, group);
+    }
+
+    for (const [parentId, children] of groups) {
+      if (signal?.aborted) return result;
+      // A resumed commander can still appear closed in the directory during agent.open.before.
+      const opening = mode === "auto" && options.openingCommander?.agentId === parentId ? options.openingCommander : undefined;
+      let listed = byId.get(parentId);
+      if (!opening && commanderId) {
+        try {
+          listed = (await paseo.agents.ref(parentId).refresh())?.agent;
+        } catch {
+          listed = undefined; // A removed parent still permits manual cleanup of closed helpers.
+        }
+      }
+      if (signal?.aborted) return result;
+      const parent = opening ?? listed;
+      const active = Boolean(opening) || (listed && isActiveCommander(listed));
+      const effective = parent && active ? resolveEffectiveTeamConfig({ ...parent, settings, homeDir }) : undefined;
+      if (mode === "auto" && !effective?.enabled) continue;
+      const commanderWorkspaceId = parent?.workspaceId;
+      const candidates = children.map((agent) => hygieneCandidate(agent));
+      // Manual cleanup can still reach closed children when a parent is missing or no longer active.
+      if (parent && effective?.enabled && candidates.some((item) => item.status === "idle" && item.roleId)) {
+        const providers = await catalogCache?.ensureFresh(paseo, { cwd: parent.cwd }) ?? [];
+        const { resolved } = resolvePresetMembers(effective.preset, providers, parent.provider);
+        for (const [index, candidate] of candidates.entries()) {
+          if (candidate.status !== "idle" || !candidate.roleId) continue;
+          const child = children[index];
+          candidate.syncStatus = planWorkspaceAgentSync(child, toWorkspaceTeamAgent(child), parentId,
+            resolved, effective.presetId, providers)?.syncStatus;
+        }
+      } else {
+        for (const candidate of candidates) candidate.roleId = null;
+      }
+      const plan = selectSubagentsToArchive({
+        agents: candidates, mode, commanderWorkspaceId, protectedAgentIds: protectedIds(), nowMs: Date.now(), closedGraceMs,
+      });
+      result.keptWarmCount += plan.keptWarmIds.length;
+      result.skippedBusyCount += plan.skippedBusyIds.length;
+      result.skippedWorktreeCount += plan.skippedWorktreeIds.length;
+      for (const { agentId } of plan.archiveCandidates) pending.push({ agent: byId.get(agentId)!, parentId, commanderWorkspaceId });
+    }
+  } catch (error) {
+    return { ...result, ok: false, error: formatToolCallErrorText(error) ?? "无法获取子智能体列表。" };
+  }
+
+  const queue = pending.values();
+  async function worker() {
+    for (const { agent, parentId, commanderWorkspaceId } of queue) {
+      if (signal?.aborted) return;
+      try {
+        const ref = paseo.agents.ref(agent.id);
+        const current = typeof ref.refresh === "function" ? (await ref.refresh().catch(() => null))?.agent : agent;
+        if (!current || signal?.aborted || current.archivedAt || current.background) continue;
+        if (isBusyAgentStatus(current.status)) {
+          result.skippedBusyCount++;
+          continue;
+        }
+        if (current.status !== agent.status || protectedIds()?.has(agent.id)) continue;
+        if (current.labels && readLabelValue(current.labels, PARENT_AGENT_ID_LABEL) !== parentId) continue;
+        if (current.status === "idle") {
+          if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
+            result.skippedWorktreeCount++;
+            continue;
+          }
+          if (hygieneCandidate(current).roleId !== hygieneCandidate(agent).roleId || current.updatedAt !== agent.updatedAt) continue;
+        } else if (closedGraceMs && Date.now() - Date.parse(current.updatedAt) < closedGraceMs) continue;
+        await ref.archive();
+        result.archivedCount++;
+      } catch (error) {
+        result.ok = false;
+        result.failedCount++;
+        result.error ??= formatToolCallErrorText(error) ?? "无法归档子智能体。";
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+  return archiveStaleSubagentsOutputSchema.parse(result);
+}
+
 async function listTeamAgents(
   paseo: PaseoApi,
   commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { enabled, affectedRoles, signal, catalogProviders, panelWorkspaceId, desktopOperators }: {
+  { enabled, affectedRoles, signal, catalogProviders, panelWorkspaceId, desktopOperators, includeClosed }: {
     enabled: boolean;
     affectedRoles?: ReadonlySet<string>;
     signal?: AbortSignal;
     catalogProviders: readonly ProviderCatalogEntry[];
     panelWorkspaceId?: string | null;
     desktopOperators?: Set<string>;
+    includeClosed?: boolean;
   },
 ) {
   try {
-    const agents = await listCommanderActiveChildren(paseo, commanderId, signal);
+    const children = await listCommanderChildren(paseo, commanderId, includeClosed ? cleanupStatuses : activeAgentStatuses, signal);
     return {
-      agents: agents.flatMap((agent) => {
+      children,
+      agents: children.flatMap((agent) => {
+        if (agent.status === "closed") return [];
         const view = toWorkspaceTeamAgent(agent, panelWorkspaceId);
         const { roleId } = view;
         if (!roleId) return [];
@@ -207,7 +353,7 @@ async function listTeamAgents(
       agentListError: null,
     };
   } catch (error) {
-    return { agents: [], agentListError: error instanceof Error ? error.message : String(error) };
+    return { children: [], agents: [], agentListError: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -245,7 +391,7 @@ export async function listCommanderDriftedSubagents(
   }
 }
 
-type TeamAgentListing = Awaited<ReturnType<typeof listTeamAgents>>;
+type TeamAgentListing = Omit<Awaited<ReturnType<typeof listTeamAgents>>, "children">;
 
 function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[] {
   if (agentListError !== null) return [`读取子智能体列表失败（${agentListError}）。请重新查询，核实容量和同步状态后再派发。`];
@@ -272,7 +418,7 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
     }
   }
   if (agents.some(({ status }) => status === "idle")) {
-    lines.push("", "空闲（idle）可复用子智能体不占并行上限，默认保留供后续复用，无需每次任务完成后归档。");
+    lines.push("", "空闲（idle）不占并行上限。每角色仅留最新 1 个健康 idle，多余副本、已合入 worktree 和已关闭子智能体及时用 archive_agent 归档。");
   }
   return lines;
 }
@@ -286,6 +432,7 @@ async function buildRosterResult(
   signal?: AbortSignal,
   desktopQaCoordinator?: DesktopQaCoordinator,
   hostPlatform: HostPlatform = detectHostPlatform(),
+  getProtectedAgentIds?: () => ReadonlySet<string>,
 ) {
   const { workspaceId, cwd, provider, metadata, labels } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
@@ -294,8 +441,8 @@ async function buildRosterResult(
   const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
   const { enabled: desktopEnabled, strategy, settleMs, reuseWorkflows } = resolveDesktopQaSettings(settings);
   const desktopOperators = desktopEnabled && desktopQaCoordinator ? new Set<string>() : undefined;
-  const listing = await listTeamAgents(paseo, agent.id, resolved, presetId, {
-    enabled, catalogProviders, panelWorkspaceId: workspaceId, signal, desktopOperators,
+  const { children, ...listing } = await listTeamAgents(paseo, agent.id, resolved, presetId, {
+    enabled, catalogProviders, panelWorkspaceId: workspaceId, signal, desktopOperators, includeClosed: true,
   });
   const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
   for (const { roleId, status } of listing.agents) {
@@ -327,6 +474,12 @@ async function buildRosterResult(
     members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa: occupancy,
     capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
   });
+  const syncById = new Map(listing.agents.map((item) => [item.agentId, item.syncStatus]));
+  const { archiveCandidates } = selectSubagentsToArchive({
+    agents: children.map((child) => hygieneCandidate(child, syncById.get(child.id))),
+    commanderWorkspaceId: workspaceId, mode: "manual", nowMs: Date.now(), closedGraceMs: 0,
+    protectedAgentIds: desktopQaCoordinator?.getProtectedAgentIds() ?? getProtectedAgentIds?.(),
+  });
   const text = [
     `## ${preset.name}（\`${presetId}\`）`,
     "",
@@ -355,6 +508,8 @@ async function buildRosterResult(
         ? `同一目标与授权范围的完整场景只派发一个 QA，禁止按检查点拆分。占用时由同一 QA 排队。派发计划 ${JSON.stringify(desktopQaDispatch)}`
         : "桌面占用未知，请查 team_get_roster 确认后再派发。",
     ] : []),
+    ...(archiveCandidates.length ? [`可归档 ${archiveCandidates.length} 个（archive_agent）：` +
+      archiveCandidates.slice(0, 8).map(({ agentId, reason }) => `${agentId}(${reason})`).join(" ")] : []),
   ].join("\n");
   const structuredContent = {
     workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides, ...listing,
@@ -372,13 +527,14 @@ export async function resolveAgentLiveRosterSnapshot(
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
   hostPlatform: HostPlatform = detectHostPlatform(),
+  getProtectedAgentIds?: () => ReadonlySet<string>,
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent) return null;
   const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, { ...agent, workspaceId: agent.workspaceId ?? null }, settings, homeDir, providers, undefined, undefined, hostPlatform,
+    paseo, { ...agent, workspaceId: agent.workspaceId ?? null }, settings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };

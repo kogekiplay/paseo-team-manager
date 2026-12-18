@@ -172,6 +172,19 @@ export const reloadIdleSessionsOutputSchema = z.object({
   failedCount: z.number().int().min(0),
   error: z.string().nullable(),
 });
+export const archiveStaleSubagentsInputSchema = z.object({
+  commanderId: z.string().trim().min(1).optional(),
+  includeAllCommanders: z.boolean().optional(),
+});
+export const archiveStaleSubagentsOutputSchema = z.object({
+  ok: z.boolean(),
+  archivedCount: z.number().int().min(0),
+  keptWarmCount: z.number().int().min(0),
+  skippedBusyCount: z.number().int().min(0),
+  skippedWorktreeCount: z.number().int().min(0),
+  failedCount: z.number().int().min(0),
+  error: z.string().nullable(),
+});
 
 export const getProviderCatalogRpc = defineRpc({
   name: "team.provider_catalog", input: providerCatalogInputSchema, output: providerCatalogOutputSchema,
@@ -193,6 +206,9 @@ export const clearSessionOverridesRpc = defineRpc({
 });
 export const reloadIdleSessionsRpc = defineRpc({
   name: "team.reload_idle_sessions", input: reloadIdleSessionsInputSchema, output: reloadIdleSessionsOutputSchema,
+});
+export const archiveStaleSubagentsRpc = defineRpc({
+  name: "team.archive_stale_subagents", input: archiveStaleSubagentsInputSchema, output: archiveStaleSubagentsOutputSchema,
 });
 
 export type ProviderCatalogControl = z.infer<typeof ProviderCatalogControlSchema>;
@@ -220,3 +236,5 @@ export type ClearSessionOverridesInput = z.infer<typeof clearSessionOverridesInp
 export type ClearSessionOverridesOutput = z.infer<typeof clearSessionOverridesOutputSchema>;
 export type ReloadIdleSessionsInput = z.infer<typeof reloadIdleSessionsInputSchema>;
 export type ReloadIdleSessionsOutput = z.infer<typeof reloadIdleSessionsOutputSchema>;
+export type ArchiveStaleSubagentsInput = z.infer<typeof archiveStaleSubagentsInputSchema>;
+export type ArchiveStaleSubagentsOutput = z.infer<typeof archiveStaleSubagentsOutputSchema>;

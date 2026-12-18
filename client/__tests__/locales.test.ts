@@ -237,4 +237,41 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
     }
   });
+
+  it("includes all v0.9.0 stale subagent auto-archive switch, action, toast, panel, and slash keys in both locales", () => {
+    const v090Keys = [
+      "settings.general.autoArchiveStaleLabel",
+      "settings.general.autoArchiveStaleHint",
+      "settings.general.archiveStaleSubagentsLabel",
+      "settings.general.archiveStaleSubagentsHint",
+      "settings.general.archiveStaleSubagentsAction",
+      "settings.general.archivingStaleSubagentsAction",
+      "settings.general.archiveStaleSubagentsSuccessToast",
+      "settings.general.archiveStaleSubagentsSuccessWithSkippedToast",
+      "settings.general.archiveStaleSubagentsNoneToast",
+      "settings.general.archiveStaleSubagentsNoneWithDetailsToast",
+      "settings.general.archiveStaleSubagentsPartialErrorToast",
+      "settings.general.archiveStaleSubagentsErrorToast",
+      "settings.general.archiveStaleSubagentsFallbackError",
+      "settings.general.archiveKeptWarmPart",
+      "settings.general.archiveSkippedBusyPart",
+      "settings.general.archiveSkippedWorktreePart",
+      "settings.general.archiveListSeparator",
+      "panel.archiveStaleSubagentsAction",
+      "panel.archivingStaleSubagentsAction",
+      "slash.argumentHint",
+      "slash.invalidArgs",
+      "slash.pruneRequiresCommander",
+    ];
+    for (const key of v090Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    assert.ok((en.get("slash.argumentHint") ?? "").includes("prune"));
+    assert.ok((zhCN.get("slash.argumentHint") ?? "").includes("prune"));
+    assert.ok((en.get("slash.invalidArgs") ?? "").includes("prune"));
+    assert.ok((zhCN.get("slash.invalidArgs") ?? "").includes("prune"));
+  });
 });

@@ -19,8 +19,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
   getWorkspaceTeamStateRpc,
+  type ArchiveStaleSubagentsOutput,
   type ResolvedMemberSummary,
   type ResolvedModelSpec,
   type WorkspaceTeamAgent,
@@ -50,6 +52,7 @@ import {
   useTeamSettingsStore,
 } from "./settings-store.ts";
 import {
+  classifyArchiveStaleOutcome,
   computeRoleSlotCounts,
   formatSessionOverrideTarget,
   formatWorktreeShortPath,
@@ -71,6 +74,7 @@ interface TeamPanelViewProps {
   readonly agentId?: Str;
   readonly agentStatus?: Str | null;
   readonly agentDisplaySignature?: Str | null;
+  readonly isCommanderSession?: Bool | null;
   readonly revision: number;
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
@@ -145,6 +149,7 @@ function TeamPanelView({
   agentId,
   agentStatus,
   agentDisplaySignature,
+  isCommanderSession,
   revision,
   theme,
   layout,
@@ -155,6 +160,7 @@ function TeamPanelView({
   const paseo = usePaseo();
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
+  const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
   const { revision: settingsRevision } = useTeamSettingsStore();
 
   const workspaceName = useWorkspace(
@@ -171,10 +177,20 @@ function TeamPanelView({
   const [refreshing, setRefreshing] = useState<Bool>(false);
   const [error, setError] = useState<NullableStr>(null);
   const [busyAction, setBusyAction] = useState<Bool>(false);
+  const [archivingStale, setArchivingStale] = useState<Bool>(false);
+  const archivingStaleRef = useRef<Bool>(false);
+  const mountedRef = useRef<Bool>(true);
   const stateRef = useRef<NullableState>(null);
   stateRef.current = state;
   const reqIdRef = useRef(0);
   const scopeKeyRef = useRef<Str>("");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const workspaceCommanderQuery = useMemo(
     () => ({
@@ -303,6 +319,22 @@ function TeamPanelView({
 
   const targetCommanderId = agentId ?? state?.activeCommanderId ?? null;
 
+  const currentAgentRecord = useMemo(
+    () =>
+      agentId && state
+        ? (state.agents.find((item) => item.agentId === agentId) ?? null)
+        : null,
+    [agentId, state],
+  );
+
+  const canArchiveStaleForCommander = useMemo(() => {
+    const trimmedId = agentId?.trim();
+    if (!trimmedId) return false;
+    if (isCommanderSession === false) return false;
+    if (currentAgentRecord) return currentAgentRecord.isCommander;
+    return isCommanderSession === true;
+  }, [agentId, currentAgentRecord, isCommanderSession]);
+
   const handleSessionMetadata = useCallback(
     async (enabled: Bool | null) => {
       if (!agentId) return;
@@ -346,6 +378,133 @@ function TeamPanelView({
       setBusyAction(false);
     }
   }, [agentId, paseo, toast, t, loadState]);
+
+  const handleArchiveStaleSubagents = useCallback(async () => {
+    const commanderId = agentId?.trim();
+    if (!commanderId || !canArchiveStaleForCommander || archivingStaleRef.current) {
+      return;
+    }
+    archivingStaleRef.current = true;
+    setArchivingStale(true);
+    setBusyAction(true);
+    try {
+      const result: ArchiveStaleSubagentsOutput = await archiveStaleSubagents({
+        commanderId,
+      });
+      const outcome = classifyArchiveStaleOutcome(result);
+      const separator = t("settings.general.archiveListSeparator");
+
+      if (outcome.variant === "error") {
+        const errorMessage =
+          outcome.error ??
+          t("settings.general.archiveStaleSubagentsFallbackError");
+        if (outcome.kind === "partial") {
+          toast.error(
+            t("settings.general.archiveStaleSubagentsPartialErrorToast", {
+              archived: outcome.archivedCount,
+              failed: outcome.failedCount,
+              error: errorMessage,
+            }),
+          );
+        } else {
+          toast.error(
+            t("settings.general.archiveStaleSubagentsErrorToast", {
+              error: errorMessage,
+            }),
+          );
+        }
+      } else if (outcome.variant === "success") {
+        const skippedParts: Str[] = [];
+        if (outcome.skippedBusyCount > 0) {
+          skippedParts.push(
+            t("settings.general.archiveSkippedBusyPart", {
+              count: outcome.skippedBusyCount,
+            }),
+          );
+        }
+        if (outcome.skippedWorktreeCount > 0) {
+          skippedParts.push(
+            t("settings.general.archiveSkippedWorktreePart", {
+              count: outcome.skippedWorktreeCount,
+            }),
+          );
+        }
+        if (skippedParts.length > 0) {
+          toast.show(
+            t("settings.general.archiveStaleSubagentsSuccessWithSkippedToast", {
+              archived: outcome.archivedCount,
+              kept: outcome.keptWarmCount,
+              skipped: skippedParts.join(separator),
+            }),
+            { variant: "success" },
+          );
+        } else {
+          toast.show(
+            t("settings.general.archiveStaleSubagentsSuccessToast", {
+              archived: outcome.archivedCount,
+              kept: outcome.keptWarmCount,
+            }),
+            { variant: "success" },
+          );
+        }
+      } else {
+        const detailParts: Str[] = [];
+        if (outcome.keptWarmCount > 0) {
+          detailParts.push(
+            t("settings.general.archiveKeptWarmPart", {
+              count: outcome.keptWarmCount,
+            }),
+          );
+        }
+        if (outcome.skippedBusyCount > 0) {
+          detailParts.push(
+            t("settings.general.archiveSkippedBusyPart", {
+              count: outcome.skippedBusyCount,
+            }),
+          );
+        }
+        if (outcome.skippedWorktreeCount > 0) {
+          detailParts.push(
+            t("settings.general.archiveSkippedWorktreePart", {
+              count: outcome.skippedWorktreeCount,
+            }),
+          );
+        }
+        if (detailParts.length > 0) {
+          toast.show(
+            t("settings.general.archiveStaleSubagentsNoneWithDetailsToast", {
+              details: detailParts.join(separator),
+            }),
+            { variant: "info" },
+          );
+        } else {
+          toast.show(t("settings.general.archiveStaleSubagentsNoneToast"), {
+            variant: "info",
+          });
+        }
+      }
+      await loadState({ silent: true });
+    } catch (err) {
+      toast.error(
+        t("settings.general.archiveStaleSubagentsErrorToast", {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      archivingStaleRef.current = false;
+      if (mountedRef.current) {
+        setArchivingStale(false);
+        setBusyAction(false);
+      }
+    }
+  }, [
+    agentId,
+    canArchiveStaleForCommander,
+    archiveStaleSubagents,
+    toast,
+    t,
+    loadState,
+  ]);
 
   const handleWorkspaceOverride = useCallback(
     async (enabled: Bool | null) => {
@@ -1279,6 +1438,30 @@ function TeamPanelView({
                     {t("panel.reloadSessionAction")}
                   </Text>
                 </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={
+                    busyAction || archivingStale || !canArchiveStaleForCommander
+                  }
+                  onPress={() => void handleArchiveStaleSubagents()}
+                  style={[
+                    styles.btn,
+                    busyAction || archivingStale || !canArchiveStaleForCommander
+                      ? styles.btnDisabled
+                      : null,
+                  ]}
+                >
+                  <Icon
+                    name="Archive"
+                    size={13}
+                    color={theme.colors.foreground}
+                  />
+                  <Text style={styles.btnText}>
+                    {archivingStale
+                      ? t("panel.archivingStaleSubagentsAction")
+                      : t("panel.archiveStaleSubagentsAction")}
+                  </Text>
+                </Pressable>
               </View>
               <Text style={styles.mutedText}>
                 {isSessionRunning
@@ -1490,6 +1673,10 @@ export function TeamAgentPanel({
   navigation,
 }: PluginAgentPanelProps) {
   const agentStatus = useAgent(params.agentId, (agent) => agent.status);
+  const isCommanderSession = useAgent(
+    params.agentId,
+    (agent) => !agent.background && !isSubagentLabels(agent.labels),
+  );
   const agentDisplaySignature = useAgent(params.agentId, (agent) => {
     const meta = agent.metadata;
     const enabled = meta[METADATA_KEYS.teamEnabled];
@@ -1513,6 +1700,7 @@ export function TeamAgentPanel({
       agentId={params.agentId}
       agentStatus={agentStatus}
       agentDisplaySignature={agentDisplaySignature}
+      isCommanderSession={isCommanderSession}
       revision={revision}
       theme={theme}
       layout={layout}

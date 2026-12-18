@@ -89,7 +89,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
-    "team.reload_idle_sessions",
+    "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
   const defaults = parseTeamSettings({});
@@ -149,7 +149,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   const childOpen = await openHook({ request: { ...open, agentId: "child", labels: childLabels } }, { paseo }) as typeof openResult;
   assert.deepEqual(childOpen.tools, []);
   assert.doesNotMatch(childOpen.appendSystemPrompt[0], /team_get_roster|team_update_member_model/);
-  assert.deepEqual(listingCalls, [false]);
+  assert.deepEqual(listingCalls, [false, false]); // Drift and automatic cleanup both exclude background work.
   const createResult = await fixture.hooks.get("agent.create.before")!({ request: {
     config: { provider: "codex", cwd, title: "[backend] task" },
     metadata: { [METADATA_KEYS.roleId]: "backend" },
@@ -536,4 +536,115 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   await dispose();
   assert.equal(fixture.hooks.size, 0);
   assert.equal((await call(c, acquire)).reason, "disposed");
+});
+
+test("automatic cleanup is nonblocking, per commander, deduplicated during work and for 30s after completion", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const values = parseTeamSettings({});
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  const dispose = contribute(fixture.context);
+  t.after(async () => { if (fixture.hooks.size) await dispose(); });
+  let unblock!: () => void;
+  const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+  const scans: string[] = [];
+  const archived: string[] = [];
+  const child = (parent: string) => ({
+    id: parent + "-old", status: "closed", updatedAt: snapshotDate, labels: { [PARENT_AGENT_ID_LABEL]: parent },
+  });
+  const paseo = {
+    providers: { snapshot: async () => ({ generatedAt: snapshotDate, entries: [] }) },
+    agents: {
+      list: async ({ filter }: { filter: { statuses: string[]; labels: Record<string, string> } }) => {
+        if (!filter.statuses.includes("closed")) return { entries: [], pageInfo: { nextCursor: null } };
+        const parent = filter.labels[PARENT_AGENT_ID_LABEL];
+        scans.push(parent);
+        if (parent === "commander") await blocked;
+        if (parent === "failed") throw new Error("cleanup unavailable");
+        return { entries: [{ agent: child(parent) }], pageInfo: { nextCursor: null } };
+      },
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id.endsWith("-old") ? child(id.slice(0, -4)) : {
+          id, status: id === "commander" && !archived.includes("commander-old") ? "closed" : "running",
+          workspaceId: "workspace", cwd, labels: {}, metadata: { [METADATA_KEYS.teamEnabled]: id !== "disabled" },
+        } }),
+        archive: async () => { archived.push(id); },
+      }),
+    },
+  } as unknown as PaseoApi;
+  const open = (request: typeof interactiveOpen) => fixture.hooks.get("agent.open.before")!({ request }, { paseo });
+  const turn = (parentAgentId: string | null, background = false) => fixture.hooks.get("agent.turn.after")!({
+    agent: { id: "child", parentAgentId, background }, turnId: "turn",
+  }, { paseo });
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await open({ ...interactiveOpen, purpose: "history" });
+  await open({ ...interactiveOpen, background: true });
+  await open({ ...interactiveOpen, metadata: { [METADATA_KEYS.teamEnabled]: false } });
+  await turn(null);
+  await turn("background", true);
+  await flush();
+  assert.deepEqual(scans, []);
+  assert.ok(await open(interactiveOpen));
+  await flush();
+  assert.deepEqual(scans, ["commander"]);
+  t.mock.timers.tick(60_000);
+  await turn("commander");
+  await turn("another");
+  await turn("failed");
+  await turn("disabled");
+  await flush();
+  assert.deepEqual(scans, ["commander", "another", "failed", "disabled"]);
+  assert.deepEqual(archived, ["another-old"]);
+  unblock();
+  await flush();
+  assert.deepEqual(archived, ["another-old", "commander-old"]);
+  t.mock.timers.tick(29_999);
+  await turn("commander");
+  await flush();
+  assert.equal(scans.length, 4);
+  t.mock.timers.tick(1);
+  await turn("commander");
+  await flush();
+  assert.equal(scans.length, 5);
+  assert.equal(archived.length, 3);
+  for (const patch of [{ autoArchiveStaleSubagents: false }, { enabled: false }]) {
+    fixture.updateSettings({ status: "ready", revision: "off", values: parseTeamSettings(patch) });
+    await open(interactiveOpen);
+    await turn("off");
+    await flush();
+    assert.equal(scans.length, 5);
+  }
+});
+
+test("disabling automatic cleanup or unloading while refresh is pending prevents further archives", async () => {
+  for (const unload of [true, false]) {
+    const values = parseTeamSettings({});
+    const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+    const dispose = contribute(fixture.context);
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const agent = { id: "old", labels: { [PARENT_AGENT_ID_LABEL]: "parent" }, status: "closed", updatedAt: snapshotDate };
+    let refreshing = false;
+    let archived = false;
+    const paseo = { agents: {
+      list: async () => ({ entries: [{ agent }], pageInfo: { nextCursor: null } }),
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (id === "parent") return { agent: { id, status: "idle", cwd, labels: {} } };
+          refreshing = true;
+          await blocked;
+          return { agent };
+        },
+        archive: async () => { archived = true; },
+      }),
+    } } as unknown as PaseoApi;
+    await fixture.hooks.get("agent.turn.after")!({ agent: { id: "child", parentAgentId: "parent" } }, { paseo });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.ok(refreshing);
+    if (unload) await dispose();
+    else fixture.updateSettings({ status: "ready", revision: "2", values: { ...values, autoArchiveStaleSubagents: false } });
+    release();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(archived, false);
+    if (!unload) await dispose();
+  }
 });

@@ -118,7 +118,7 @@ export function buildCommanderPrompt({
     "## 指挥 Commander",
     [`${preset.name}（${preset.id}）`, cwd && `目录\`${cwd}\``, workspaceId && `工作区\`${workspaceId}\``].filter(Boolean).join(" "),
     preset.commanderNoDirectEdit
-      ? "严禁直接修改业务源码。仅梳理需求、只读调研、定架构/契约与互斥文件边界、派发、审diff和测试、汇报。"
+      ? "严禁直接修改业务源码。仅管需求、只读调研、架构/契约/互斥文件边界、派发、审diff与测试、汇报。"
       : "优先委派，必要时可自行处理小型修改。确认契约与文件边界、审diff和测试并汇报。",
     "### 常驻团队成员",
     `\`create_agent\`传provider/settings、\`labels: ${JSON.stringify(labels)}\`、\`title: "[<roleId>] 任务简述"\`（并行\`[<roleId>] #2 任务简述\`）、initialPrompt（目标/文件边界/契约/验收）。派发均设\`notifyOnFinish: true\``,
@@ -200,13 +200,13 @@ export function buildCommanderPrompt({
 
   lines.push(
     "### 调度与协作",
-    '1. 按宿主MCP调用Paseo，延迟加载用`call_mcp_tool(ServerName="paseo", ...)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒。',
-    "2. 派发/复用前查 `team_get_roster` 核对容量与同步计划。严守实时槽位。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤并行上限。超额分批等回调，禁向忙碌实例派无关任务。",
-    "3. 优先复用提供方、模型、工作区相同的idle，每实例每批≤1项。in-sync优先，update-in-place待空闲先update_agent再派，replace-provider按需新建、交接摘要、留旧会话，勿1:1克隆。同模型并行用主模型扩至上限。健康idle不占槽，保留上下文，仅用户明示才归档/销毁。显式权限模式由用户选。",
-    '4. 只读角色（如advisor/reviewer/explorer）共享工作区并行。可写仅文件白名单严格互斥且无构建/依赖/提交冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用原生`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
-    "5. 同批单轮连续派发，立即结束本轮等回调，禁轮询get_agent_status。仅父等子，禁反向回调。子中途发信须显式`notifyOnFinish: false`，无新任务确认/收尾不回发。",
-    "6. 用名册首选/备选，禁擅用池外高成本模型。单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限并行。",
-    "7. 按用户要求用team_update_member_model更新/重置覆盖并同步角色，运行中待完成再同步，覆盖重开有效。",
+    '1. 宿主MCP调Paseo，延迟加载用`call_mcp_tool(ServerName="paseo", ...)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒。',
+    "2. 派发/复用前查 `team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤并行上限。超额等回调，忙时禁派无关任务。",
+    "3. 优先复用同提供方/模型/工作区idle，每实例每批≤1项。in-sync优先，update-in-place空闲先update_agent，replace-provider按需新建交接摘要，接管后归档旧会话，勿1:1克隆。权限模式由用户选。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle复用上下文。多余#2/#3、已合入worktree、closed及时用archive_agent归档，禁堆积。禁归档运行中、持桌面锁/排队或未合入worktree会话。",
+    '4. 只读可共享并行。写仅限文件白名单互斥且构建/依赖/提交无冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
+    "5. 同批单轮连派，立即结束本轮等回调，禁轮询get_agent_status。仅父等子，禁反向回调。子中途发信须`notifyOnFinish: false`，无新任务确认/收尾不回发。",
+    "6. 按名册首选/备选，禁擅用池外高成本模型。单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限。",
+    "7. 按用户要求用team_update_member_model更新/重置覆盖并同步，忙则完成后同步，重开有效。",
   );
 
   if (desktopQA?.enabled ?? enableFreefallMcp) {

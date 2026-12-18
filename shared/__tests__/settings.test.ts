@@ -14,6 +14,19 @@ import {
 const [preset, modelingPreset] = createDefaultPresets();
 const [backend, frontend, advisor, devops, reviewer] = preset.members;
 
+test("existing v9 settings gain automatic archiving without invalidating either sync fingerprint", () => {
+  const { autoArchiveStaleSubagents, ...legacy } = parseTeamSettings({});
+  assert.equal(autoArchiveStaleSubagents, true);
+  assert.equal(teamSettings.version, 9);
+  const current = parseTeamSettings(migrateTeamSettings(legacy, 9));
+  assert.deepEqual(current, { ...legacy, autoArchiveStaleSubagents: true });
+  const disabled = parseTeamSettings({ ...legacy, autoArchiveStaleSubagents: false });
+  assert.equal(disabled.autoArchiveStaleSubagents, false);
+  assert.equal(computeTeamSyncFingerprint(current), computeTeamSyncFingerprint(disabled));
+  assert.equal(computeMemberConfigFingerprint(current.presets[0].members[0]), computeMemberConfigFingerprint(disabled.presets[0].members[0]));
+  assert.equal(teamSettingsSchema.safeParse({ autoArchiveStaleSubagents: "false" }).success, false);
+});
+
 test("member concurrency defaults to one and the schema accepts only integers from one to six", () => {
   assert.equal(MAX_MEMBER_CONCURRENCY, 6);
   assert.equal(TeamMemberSchema.parse({ ...backend, maxConcurrency: undefined }).maxConcurrency, 1);

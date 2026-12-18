@@ -32,6 +32,7 @@ import {
   buildComposerMetadataPatch,
   buildModelPickerItems,
   buildModelSpecPills,
+  classifyArchiveStaleOutcome,
   COMPOSER_AUTO_VALUE,
   COMPOSER_OFF_VALUE,
   computeRoleSlotCounts,
@@ -182,6 +183,9 @@ describe("parseTeamSlashArgs", () => {
     assert.deepEqual(parseTeamSlashArgs("RESET"), {
       kind: "reset-overrides",
     });
+    assert.deepEqual(parseTeamSlashArgs("prune"), { kind: "prune" });
+    assert.deepEqual(parseTeamSlashArgs("PRUNE"), { kind: "prune" });
+    assert.deepEqual(parseTeamSlashArgs("clean"), { kind: "prune" });
     assert.deepEqual(parseTeamSlashArgs("preset default-fullstack"), {
       kind: "preset",
       presetId: "default-fullstack",
@@ -2907,5 +2911,90 @@ describe("Freefall MCP toggle defaults and commander prompt preview", () => {
       hostPlatform: "darwin",
     });
     assert.equal(qaPrompt.includes("策略 fast，settleMs=600"), true);
+  });
+});
+
+describe("v0.9.0 stale subagent auto-archive defaults and toast classification", () => {
+  it("defaults autoArchiveStaleSubagents to true in DEFAULT_TEAM_SETTINGS", () => {
+    assert.equal(DEFAULT_TEAM_SETTINGS.autoArchiveStaleSubagents, true);
+  });
+
+  it("classifies archiveStaleSubagentsRpc outcomes cleanly for success, no-op, partial error, and failure", () => {
+    assert.deepEqual(
+      classifyArchiveStaleOutcome({
+        ok: true,
+        archivedCount: 3,
+        keptWarmCount: 2,
+        skippedBusyCount: 1,
+        skippedWorktreeCount: 1,
+        failedCount: 0,
+        error: null,
+      }),
+      {
+        variant: "success",
+        kind: "archived",
+        archivedCount: 3,
+        keptWarmCount: 2,
+        skippedBusyCount: 1,
+        skippedWorktreeCount: 1,
+      },
+    );
+
+    assert.deepEqual(
+      classifyArchiveStaleOutcome({
+        ok: true,
+        archivedCount: 0,
+        keptWarmCount: 2,
+        skippedBusyCount: 0,
+        skippedWorktreeCount: 1,
+        failedCount: 0,
+        error: null,
+      }),
+      {
+        variant: "info",
+        kind: "none",
+        keptWarmCount: 2,
+        skippedBusyCount: 0,
+        skippedWorktreeCount: 1,
+      },
+    );
+
+    assert.deepEqual(
+      classifyArchiveStaleOutcome({
+        ok: false,
+        archivedCount: 2,
+        keptWarmCount: 1,
+        skippedBusyCount: 0,
+        skippedWorktreeCount: 0,
+        failedCount: 1,
+        error: "archive failed",
+      }),
+      {
+        variant: "error",
+        kind: "partial",
+        archivedCount: 2,
+        failedCount: 1,
+        error: "archive failed",
+      },
+    );
+
+    assert.deepEqual(
+      classifyArchiveStaleOutcome({
+        ok: false,
+        archivedCount: 0,
+        keptWarmCount: 0,
+        skippedBusyCount: 0,
+        skippedWorktreeCount: 0,
+        failedCount: 0,
+        error: "host offline",
+      }),
+      {
+        variant: "error",
+        kind: "failed",
+        archivedCount: 0,
+        failedCount: 0,
+        error: "host offline",
+      },
+    );
   });
 });

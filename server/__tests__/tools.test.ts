@@ -10,7 +10,8 @@ import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import type { RosterHistory } from "../roster-history.ts";
 import {
-  createRosterTool, createUpdateMemberModelTool, handleReloadIdleSessions, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
+  autoArchiveCommanderSubagents, createRosterTool, createUpdateMemberModelTool, handleArchiveStaleSubagents,
+  handleReloadIdleSessions, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
 } from "../tools.ts";
 
 const homeDir = "/Users/tester";
@@ -254,7 +255,8 @@ test("the roster counts busy children by canonical role across worktrees and exc
   assert.equal(backend?.idleCount, 1);
   assert.equal(backend?.availableSlots, 1);
   assert.match(spare.text ?? "", /^  并行上限 2 · 运行中 1\/2 · 空闲 1 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
-  assert.match(spare.text ?? "", /^空闲（idle）可复用子智能体不占并行上限，默认保留供后续复用，无需每次任务完成后归档。$/m);
+  assert.match(spare.text ?? "", /^空闲（idle）不占并行上限。每角色仅留最新 1 个健康 idle.*多余副本.*已合入.*已关闭.*archive_agent/m);
+  assert.doesNotMatch(spare.text ?? "", /可归档|无需每次任务完成后归档/);
 
   const full = await getResult([running, idle, initializing,
     { ...running, id: "unrelated", labels: { [PARENT_AGENT_ID_LABEL]: "other" } },
@@ -290,7 +292,7 @@ test("the roster shows one DevOps slot and three QA slots and omits the retentio
   const { text = "" } = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
   assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 空闲 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
   assert.match(text, /^- .*`qa`，按需.*\n  并行上限 3 · 运行中 0\/3 · 空闲 0 · 剩余槽位 3（本轮复用\+新建合计不超过 3）$/m);
-  assert.doesNotMatch(text, /空闲（idle）可复用子智能体/);
+  assert.doesNotMatch(text, /空闲（idle）不占并行上限/);
 });
 
 test("busy children are skipped on reopen and defer both kinds of sync in the roster and update tool", async () => {
@@ -348,4 +350,104 @@ test("canceled roster executions leave no historical snapshot", async () => {
   controller.abort();
   const result = await tool.execute({}, { agent: commander, paseo: createHost(), signal: controller.signal });
   assert.ok(result.text);
+});
+
+const closedHelper = (id: string, updatedAt = "2020-01-01T00:00:00Z") => ({
+  ...child, id, updatedAt, status: "closed" as const, labels: { [PARENT_AGENT_ID_LABEL]: commander.id },
+});
+
+test("auto archive honors grace and model resolution, preserving the active worktree, errors, locks and title-only roles", async () => {
+  const children = [
+    closedHelper("old"), closedHelper("recent", new Date().toISOString()), closedHelper("locked"),
+    { ...child, id: "best", model: "main", updatedAt: "2020-01-01" },
+    { ...child, id: "replacement", provider: "claude", model: "alternate", updatedAt: "2021-01-01" },
+    { ...child, id: "parallel", model: "old", updatedAt: "2022-01-01" },
+    { ...child, id: "title", title: "[backend] #3", labels: { [PARENT_AGENT_ID_LABEL]: commander.id } },
+    { ...child, id: "branch", ...external }, { ...child, id: "busy", status: "running" as const },
+    { ...child, id: "error", status: "error" as const },
+  ];
+  const base = createHost({ children });
+  const archived: string[] = [];
+  const paseo = { agents: {
+    list: base.agents.list,
+    ref: (id: string) => id === commander.id ? base.agents.ref(id) : {
+      refresh: async () => ({ agent: children.find((item) => item.id === id) }),
+      archive: async () => { archived.push(id); },
+    },
+  } } as unknown as HostPaseoApi;
+  const settings = DEFAULT_TEAM_SETTINGS;
+  const options = { catalogCache: { ensureFresh: async () => catalog.slice(0, 1) }, protectedAgentIds: new Set(["locked"]) };
+  for (const inactive of [{ ...settings, enabled: false }, { ...settings, autoArchiveStaleSubagents: false }]) {
+    await autoArchiveCommanderSubagents(paseo, commander.id, inactive, homeDir, options);
+  }
+  assert.deepEqual(archived, []);
+  assert.deepEqual(await autoArchiveCommanderSubagents(paseo, commander.id, settings, homeDir, options), {
+    ok: true, archivedCount: 3, keptWarmCount: 1, skippedBusyCount: 1, skippedWorktreeCount: 1, failedCount: 0, error: null,
+  });
+  assert.deepEqual(archived.sort(), ["old", "parallel", "replacement"]);
+  const roster = await createRosterTool(() => settings, homeDir, options.catalogCache).execute({}, {
+    agent: commander, paseo, signal: new AbortController().signal,
+  });
+  assert.match(roster.text!.split("\n").at(-1)!, /可归档 5 个.*recent\(closed\).*parallel\(surplus-idle\).*replacement\(superseded-provider\)/);
+});
+
+test("archive workers recheck changing statuses, worktrees, ownership and newly acquired locks right before archiving", async () => {
+  const changes: Record<string, Partial<HostAgent>> = {
+    "now-busy": { status: "running" }, "now-starting": { status: "initializing" }, "now-archived": { archivedAt: "2026-01-01" },
+    "now-background": { background: true }, "now-broken": { status: "error" }, "now-open": { status: "idle" },
+    "new-parent": { labels: { [PARENT_AGENT_ID_LABEL]: "other" } }, "now-locked": {}, "unchanged": {}, "missing": {}, "rejected": {},
+  };
+  const children = [
+    ...Object.keys(changes).map((id) => closedHelper(id)),
+    { ...child, id: "warm", updatedAt: "2022-01-01" }, { ...child, id: "moved", updatedAt: "2020-01-01" },
+    { ...child, id: "updated", updatedAt: "2021-01-01" },
+  ];
+  changes.moved = external;
+  changes.updated = { updatedAt: "2023-01-01" };
+  const base = createHost({ children });
+  const protectedIds = new Set<string>();
+  const archived: string[] = [];
+  const paseo = { agents: {
+    list: base.agents.list,
+    ref: (id: string) => id === commander.id ? base.agents.ref(id) : {
+      refresh: async () => {
+        if (id === "now-locked") protectedIds.add(id);
+        if (id === "missing") return null;
+        if (id === "rejected") throw new Error("unavailable");
+        return { agent: { ...children.find((item) => item.id === id), ...changes[id] } };
+      },
+      archive: async () => { archived.push(id); },
+    },
+  } } as unknown as HostPaseoApi;
+  const output = await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, DEFAULT_TEAM_SETTINGS, homeDir,
+    { getProtectedAgentIds: () => new Set(protectedIds) });
+  assert.deepEqual(output, {
+    ok: true, archivedCount: 1, keptWarmCount: 1, skippedBusyCount: 2, skippedWorktreeCount: 1, failedCount: 0, error: null,
+  });
+  assert.deepEqual(archived, ["unchanged"]);
+});
+
+test("archive workers cap concurrency at four and isolate failures, reporting the first formatted error", async () => {
+  const children = Array.from({ length: 40 }, (_, i) => closedHelper(String(i)));
+  const attempted = new Set<string>();
+  let active = 0;
+  let peak = 0;
+  const paseo = { agents: {
+    list: createHost({ children }).agents.list,
+    ref: (id: string) => ({
+      archive: async () => {
+        attempted.add(id);
+        peak = Math.max(peak, ++active);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        active--;
+        if (id === "0") throw { content: "first failure" };
+        if (id === "20") throw new Error("later failure");
+      },
+    }),
+  } } as unknown as HostPaseoApi;
+  assert.deepEqual(await handleArchiveStaleSubagents(paseo, {}, DEFAULT_TEAM_SETTINGS, homeDir), {
+    ok: false, archivedCount: 38, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0, failedCount: 2, error: "first failure",
+  });
+  assert.equal(attempted.size, 40);
+  assert.ok(peak > 1 && peak <= 4);
 });

@@ -27,9 +27,11 @@ import {
   type ResolvedTeamMember,
 } from "../shared/catalog-defaults.ts";
 import {
+  archiveStaleSubagentsRpc,
   getProviderCatalogRpc,
   previewCommanderPromptRpc,
   reloadIdleSessionsRpc,
+  type ArchiveStaleSubagentsOutput,
   type ProviderCatalogEntry,
   type ProviderCatalogOutput,
   type ReloadIdleSessionsOutput,
@@ -62,6 +64,7 @@ import {
   addExcludedDirectory,
   applyPresetTextFieldPatches,
   applyResolvedFallbackToMember,
+  classifyArchiveStaleOutcome,
   createNewPreset,
   deleteMember,
   deletePreset,
@@ -112,6 +115,7 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
   const desktopQA = resolveDesktopQaSettings(values);
   return {
     ...values,
+    autoArchiveStaleSubagents: values.autoArchiveStaleSubagents,
     desktopQA: { ...desktopQA },
     enableFreefallMcp: desktopQA.enabled,
     excludedDirectories: [...values.excludedDirectories],
@@ -173,6 +177,7 @@ function ReadyTeamSettingsContent({
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const fetchPromptPreview = useRpc(previewCommanderPromptRpc);
   const reloadIdleSessions = useRpc(reloadIdleSessionsRpc);
+  const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
 
   useEffect(() => {
     syncSettingsSnapshot(settings.values, settings.revision);
@@ -208,6 +213,9 @@ function ReadyTeamSettingsContent({
   const [localSaveError, setLocalSaveError] = useState<NullableStr>(null);
   const [reloadingIdleSessions, setReloadingIdleSessions] = useState<Bool>(false);
   const reloadingIdleSessionsRef = useRef<Bool>(false);
+  const [archivingStaleSubagents, setArchivingStaleSubagents] =
+    useState<Bool>(false);
+  const archivingStaleSubagentsRef = useRef<Bool>(false);
   const [armedConfirm, setArmedConfirm] = useState<ConfirmActionKind | null>(
     null,
   );
@@ -703,6 +711,122 @@ function ReadyTeamSettingsContent({
       }
     }
   }, [reloadIdleSessions, toast, t]);
+
+  const handleArchiveStaleSubagents = useCallback(async () => {
+    if (archivingStaleSubagentsRef.current) return;
+    archivingStaleSubagentsRef.current = true;
+    setArchivingStaleSubagents(true);
+    try {
+      const result: ArchiveStaleSubagentsOutput = await archiveStaleSubagents({
+        includeAllCommanders: true,
+      });
+      const outcome = classifyArchiveStaleOutcome(result);
+      const separator = t("settings.general.archiveListSeparator");
+
+      if (outcome.variant === "error") {
+        const errorMessage =
+          outcome.error ??
+          t("settings.general.archiveStaleSubagentsFallbackError");
+        if (outcome.kind === "partial") {
+          toast.error(
+            t("settings.general.archiveStaleSubagentsPartialErrorToast", {
+              archived: outcome.archivedCount,
+              failed: outcome.failedCount,
+              error: errorMessage,
+            }),
+          );
+        } else {
+          toast.error(
+            t("settings.general.archiveStaleSubagentsErrorToast", {
+              error: errorMessage,
+            }),
+          );
+        }
+      } else if (outcome.variant === "success") {
+        const skippedParts: Str[] = [];
+        if (outcome.skippedBusyCount > 0) {
+          skippedParts.push(
+            t("settings.general.archiveSkippedBusyPart", {
+              count: outcome.skippedBusyCount,
+            }),
+          );
+        }
+        if (outcome.skippedWorktreeCount > 0) {
+          skippedParts.push(
+            t("settings.general.archiveSkippedWorktreePart", {
+              count: outcome.skippedWorktreeCount,
+            }),
+          );
+        }
+        if (skippedParts.length > 0) {
+          toast.show(
+            t("settings.general.archiveStaleSubagentsSuccessWithSkippedToast", {
+              archived: outcome.archivedCount,
+              kept: outcome.keptWarmCount,
+              skipped: skippedParts.join(separator),
+            }),
+            { variant: "success" },
+          );
+        } else {
+          toast.show(
+            t("settings.general.archiveStaleSubagentsSuccessToast", {
+              archived: outcome.archivedCount,
+              kept: outcome.keptWarmCount,
+            }),
+            { variant: "success" },
+          );
+        }
+      } else {
+        const detailParts: Str[] = [];
+        if (outcome.keptWarmCount > 0) {
+          detailParts.push(
+            t("settings.general.archiveKeptWarmPart", {
+              count: outcome.keptWarmCount,
+            }),
+          );
+        }
+        if (outcome.skippedBusyCount > 0) {
+          detailParts.push(
+            t("settings.general.archiveSkippedBusyPart", {
+              count: outcome.skippedBusyCount,
+            }),
+          );
+        }
+        if (outcome.skippedWorktreeCount > 0) {
+          detailParts.push(
+            t("settings.general.archiveSkippedWorktreePart", {
+              count: outcome.skippedWorktreeCount,
+            }),
+          );
+        }
+        if (detailParts.length > 0) {
+          toast.show(
+            t("settings.general.archiveStaleSubagentsNoneWithDetailsToast", {
+              details: detailParts.join(separator),
+            }),
+            { variant: "info" },
+          );
+        } else {
+          toast.show(t("settings.general.archiveStaleSubagentsNoneToast"), {
+            variant: "info",
+          });
+        }
+      }
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : String(error);
+      toast.error(
+        t("settings.general.archiveStaleSubagentsErrorToast", {
+          error: errorMessage,
+        }),
+      );
+    } finally {
+      archivingStaleSubagentsRef.current = false;
+      if (mountedRef.current) {
+        setArchivingStaleSubagents(false);
+      }
+    }
+  }, [archiveStaleSubagents, toast, t]);
 
   const handleResetDefaults = useCallback(async () => {
     clearDebounceTimer();
@@ -1394,6 +1518,17 @@ function ReadyTeamSettingsContent({
               }))
             }
           />
+          <SettingsSwitch
+            label={t("settings.general.autoArchiveStaleLabel")}
+            hint={t("settings.general.autoArchiveStaleHint")}
+            value={localValues.autoArchiveStaleSubagents}
+            onValueChange={(autoArchiveStaleSubagents) =>
+              void commitImmediate((current) => ({
+                ...current,
+                autoArchiveStaleSubagents,
+              }))
+            }
+          />
           <DesktopQaSettingsSection
             value={resolvedDesktopQa}
             theme={theme}
@@ -1412,6 +1547,17 @@ function ReadyTeamSettingsContent({
             }
             disabled={reloadingIdleSessions || settings.saving || autoSaving}
             onPress={() => void handleReloadIdleSessions()}
+          />
+          <SettingsAction
+            label={t("settings.general.archiveStaleSubagentsLabel")}
+            hint={t("settings.general.archiveStaleSubagentsHint")}
+            actionLabel={
+              archivingStaleSubagents
+                ? t("settings.general.archivingStaleSubagentsAction")
+                : t("settings.general.archiveStaleSubagentsAction")
+            }
+            disabled={archivingStaleSubagents || settings.saving || autoSaving}
+            onPress={() => void handleArchiveStaleSubagents()}
           />
         </SettingsCard>
       </SettingsSection>

@@ -26,6 +26,7 @@ import {
   type ComposerTeamValue,
 } from "./client/team-state.ts";
 import {
+  archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
   getWorkspaceTeamStateRpc,
 } from "./shared/contracts.ts";
@@ -217,6 +218,82 @@ export default function contribute(client: PluginClientContext) {
           }
         } else {
           openPanel("team-workspace");
+        }
+        return;
+      }
+
+      if (parsed.kind === "prune") {
+        let targetCommanderId: string | null = null;
+        if (focusedComposer) {
+          const directAgentId = (
+            focusedComposer as { readonly agentId?: unknown }
+          ).agentId;
+          let candidateAgentId =
+            typeof directAgentId === "string" && directAgentId.trim()
+              ? directAgentId.trim()
+              : null;
+
+          const teamState = await rpc(getWorkspaceTeamStateRpc, {
+            workspaceId: workspace.id,
+            ...(candidateAgentId ? { agentId: candidateAgentId } : {}),
+          }).catch(() => null);
+
+          if (!candidateAgentId && focusedComposer.context === "agent" && teamState) {
+            const matched = teamState.agents.find(
+              (item) => composers({ agentId: item.agentId })[0] === focusedComposer,
+            );
+            candidateAgentId =
+              matched?.agentId ?? teamState.activeCommanderId ?? null;
+          }
+
+          if (candidateAgentId) {
+            const agentEntry = teamState?.agents.find(
+              (item) => item.agentId === candidateAgentId,
+            );
+            if (agentEntry) {
+              targetCommanderId = agentEntry.isCommander
+                ? agentEntry.agentId
+                : null;
+            } else if (focusedComposer.context === "agent") {
+              targetCommanderId = candidateAgentId;
+            }
+          }
+        }
+
+        if (!targetCommanderId) {
+          throw new Error(client.i18n.t(messages, "slash.pruneRequiresCommander"));
+        }
+
+        const result = await rpc(archiveStaleSubagentsRpc, {
+          commanderId: targetCommanderId,
+        });
+        if (!result.ok || result.failedCount > 0) {
+          const errorMessage =
+            result.error ??
+            client.i18n.t(
+              messages,
+              "settings.general.archiveStaleSubagentsFallbackError",
+            );
+          if (result.failedCount > 0) {
+            throw new Error(
+              client.i18n.t(
+                messages,
+                "settings.general.archiveStaleSubagentsPartialErrorToast",
+                {
+                  archived: result.archivedCount,
+                  failed: result.failedCount,
+                  error: errorMessage,
+                },
+              ),
+            );
+          }
+          throw new Error(
+            client.i18n.t(
+              messages,
+              "settings.general.archiveStaleSubagentsErrorToast",
+              { error: errorMessage },
+            ),
+          );
         }
         return;
       }

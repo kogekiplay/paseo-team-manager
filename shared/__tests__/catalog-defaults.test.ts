@@ -86,7 +86,7 @@ test("a sync plan suggests a replacement for a different provider and handles un
   const target = resolveTeamMember(preset.members[1], [codex, antigravity]);
   const replacement = evaluateSubagentSync(agent, target, preset.id);
   assert.equal(replacement.syncStatus, "replace-provider");
-  assert.match(replacement.syncReason ?? "", /交接上下文摘要.*保留旧会话/);
+  assert.match(replacement.syncReason ?? "", /交接上下文摘要.*接管后归档旧会话/);
   assert.equal(replacement.updateAgentParams, null);
   assert.deepEqual(replacement.createAgentParams?.settings, { thinkingOptionId: "high" });
   assert.equal(replacement.createAgentParams?.provider, "antigravity/gemini-4-neon");

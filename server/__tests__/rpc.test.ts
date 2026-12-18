@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, reloadIdleSessionsRpc, WorkspaceTeamAgentSchema,
+  archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+  reloadIdleSessionsRpc, WorkspaceTeamAgentSchema,
   type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
@@ -237,14 +238,94 @@ test("agent panel prefers the session directory and accepts an explicit cwd over
   assert.equal((await handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, values, homeDir)).cwd, cwd);
 });
 
-function registeredHandlers() {
+function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>) {
   const handlers = new Map<string, (input: unknown, context: { paseo: HostPaseoApi }) => unknown>();
   const server = {
     handle: (rpc: { name: string }, handler: NonNullable<ReturnType<typeof handlers.get>>) => handlers.set(rpc.name, handler),
   } as unknown as Pick<PluginServerContext, "handle">;
-  registerTeamRpcs(server, { ...settings, isReady: () => true }, homeDir);
+  registerTeamRpcs(server, { ...settings, isReady: () => true }, homeDir, undefined, undefined, getProtectedAgentIds);
   return handlers;
 }
+
+test("archive RPC scopes by parent, deduplicates pages and keeps one matching idle per enabled commander", async () => {
+  const rpc = archiveStaleSubagentsRpc;
+  assert.equal(rpc.name, "team.archive_stale_subagents");
+  assert.equal(rpc.input.safeParse({ commanderId: "  " }).success, false);
+  assert.equal(rpc.input.safeParse({ includeAllCommanders: "false" }).success, false);
+  const handle = registeredHandlers(() => new Set(["held", "queued"])).get(rpc.name);
+  assert.ok(handle);
+  const parent = (id: string, provider: string) => ({
+    id, provider, cwd, workspaceId: id, status: "idle", labels: {},
+    metadata: { [METADATA_KEYS.memberOverrides]: { backend: { provider, model: "current" } } },
+  });
+  const child = (id: string, parentId: string, fields: Partial<HostAgent> = {}) => ({
+    id, workspaceId: parentId, cwd, status: "idle", provider: "codex", model: "current", updatedAt: recordedAt,
+    labels: { [PARENT_AGENT_ID_LABEL]: parentId, [LABEL_KEYS.role]: "backend" }, ...fields,
+  });
+  const closed = (id: string, parentId: string) => child(id, parentId, {
+    status: "closed", updatedAt: new Date().toISOString(), labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+  });
+  const pages = [
+    [parent("one", "codex"), child("one-match", "one"), child("one-stale", "one", { provider: "claude", updatedAt: "2027-01-01" }),
+      child("two-stale", "two"), child("busy", "one", { status: "initializing" }), child("tree", "one", { workspaceId: "branch" }),
+      closed("process", "one"), closed("queued", "one"), closed("held", "one"), { ...parent("former", "codex"), status: "closed" }],
+    [parent("two", "claude"), child("two-match", "two", { provider: "claude" }), closed("process", "one"),
+      closed("panel", "former"), closed("review", "missing"), child("former-a", "former"), child("former-b", "former"),
+      child("two-running", "two", { status: "running" }), child("bad", "two", { status: "error" }),
+      { ...closed("background", "one"), background: true }, { ...closed("archived", "one"), archivedAt: recordedAt }],
+  ];
+  const calls: HostAgentListOptions[] = [];
+  const archived: string[] = [];
+  const paseo = { agents: {
+    list: async (options: HostAgentListOptions) => {
+      calls.push(options);
+      const second = Boolean(options.page?.cursor);
+      return { entries: pages[second ? 1 : 0].map((agent) => ({ agent })), pageInfo: { nextCursor: second ? null : "more" } };
+    },
+    ref: (id: string) => ({
+      refresh: async () => ({ agent: pages.flat().find((agent) => agent.id === id) }),
+      archive: async () => { archived.push(id); },
+    }),
+  } } as unknown as HostPaseoApi;
+  const call = async (input: unknown) => rpc.output.parse(await handle(rpc.input.parse(input), { paseo }));
+  assert.deepEqual(await call({ commanderId: " one " }), {
+    ok: true, archivedCount: 2, keptWarmCount: 1, skippedBusyCount: 1, skippedWorktreeCount: 1, failedCount: 0, error: null,
+  });
+  assert.deepEqual(archived.sort(), ["one-stale", "process"]);
+  assert.deepEqual(calls.map(({ filter }) => filter?.labels), Array(2).fill({ [PARENT_AGENT_ID_LABEL]: "one" }));
+  for (const input of [{}, { commanderId: "one", includeAllCommanders: true }]) {
+    archived.length = calls.length = 0;
+    assert.deepEqual(await call(input), {
+      ok: true, archivedCount: 5, keptWarmCount: 2, skippedBusyCount: 2, skippedWorktreeCount: 1, failedCount: 0, error: null,
+    });
+    assert.deepEqual(archived.sort(), ["one-stale", "panel", "process", "review", "two-stale"]);
+    assert.deepEqual(calls.map(({ page }) => page?.cursor), [undefined, "more"]);
+    for (const { filter, includeBackground } of calls) {
+      assert.equal(includeBackground, false);
+      assert.equal(filter?.labels, undefined);
+      assert.ok(filter?.statuses?.includes("closed"));
+    }
+  }
+});
+
+test("archive RPC does not mutate a partial directory after a page failure", async () => {
+  const rpc = archiveStaleSubagentsRpc;
+  const touched: string[] = [];
+  const paseo = { agents: {
+    list: async ({ page }: HostAgentListOptions) => {
+      if (page?.cursor) throw new Error("archive listing failed");
+      const agent = { id: "stale", status: "closed", labels: { [PARENT_AGENT_ID_LABEL]: agentId } };
+      return { entries: [{ agent }], pageInfo: { nextCursor: "more" } };
+    },
+    ref: (id: string) => { touched.push(id); },
+  } } as unknown as HostPaseoApi;
+  const output = rpc.output.parse(await registeredHandlers().get(rpc.name)!({}, { paseo }));
+  assert.deepEqual(output, {
+    ok: false, archivedCount: 0, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0, failedCount: 0,
+    error: "archive listing failed",
+  });
+  assert.deepEqual(touched, []);
+});
 
 test("registered reload RPC scans all workspaces and reloads only distinct foreground idle sessions", async () => {
   const handler = registeredHandlers().get("team.reload_idle_sessions");

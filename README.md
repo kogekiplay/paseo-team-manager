@@ -18,7 +18,7 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-In the v0.7.0 full-stack test with Freefall disabled, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,054 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,153 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,732 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
+In the v0.9.0 full-stack test with Freefall disabled, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,061 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,160 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,739 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
@@ -129,7 +129,7 @@ Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 →
 ### Offline rollback to v0.7.0
 
 1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
-2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.8.2** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
+2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.9.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. It writes a separate file and refuses to overwrite an existing one.
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
@@ -167,7 +167,7 @@ The host provider catalog caches up to 32 directory scopes and invalidates them 
 
 The Commander prompt and `team_get_roster` show the configured parallel limit for every Core and On-demand role, including roles limited to one instance. Before dispatching, the Commander checks the live roster for remaining slots and sync plans. `running` and `initializing` instances of the same role count toward its limit across models and worktrees. Reused and newly created instances together must fit within the role's remaining slots. When a role is at capacity, the Commander must wait for a completion callback before assigning more work.
 
-Healthy, reusable `idle` subagents keep their context and are retained by default. They occupy no parallel slots and need no archiving after each task. The Commander archives or destroys them only when the user explicitly requests it. It prefers idle instances whose provider, model, and workspace match the task, gives each instance one task per batch, and names additional instances like `[backend] #2 API tests`.
+Idle subagents occupy no parallel slots. The Commander prefers an idle instance whose provider, model and workspace match the task, assigns one task per instance in each batch, and names parallel copies like `[backend] #2 API tests`. It keeps the latest healthy idle context per role and calls `archive_agent` for excess copies and closed helpers. After reviewing and merging a worktree, the Commander explicitly archives its idle session.
 
 Read-only roles can share the current workspace. Roles that write files can share it if their writable paths are strictly disjoint and builds, dependencies, and commits do not conflict. Subagents must avoid concurrent commits or dependency installation. For overlapping files, build or test locks, or competing implementations, the Commander creates a separate worktree and reviews the changes before merging.
 
@@ -179,11 +179,30 @@ Ask a Commander to change a member's model by saying “Switch backend to `codex
 
 Starting in v0.3.1, editing a role's model configuration or restoring its defaults in Settings supersedes a session override saved against a different configuration. Overrides from v0.3.0 stay active until reset or rewritten. On the next task, an existing Commander reads the latest roster before dispatching. When a Commander opens or resumes, its instructions also include any detected sync plans for its existing subagents. Paseo 0.17.1's reload API can interrupt a turn, so active sessions get freshness through the live roster.
 
-The Commander checks the live roster before assigning work. An existing session is compared with its exact model in the pool. If that model is unavailable and its provider has another candidate, the Commander waits for the session to become idle before using native `update_agent` to sync it. Both team tools report drift for busy instances as deferred and omit executable sync parameters. When a different provider is needed, the Commander creates replacements only for actual tasks, hands off a context summary, and keeps the original sessions available.
+The Commander checks the live roster before assigning work. An existing session is compared with its exact model in the pool. If that model is unavailable and its provider has another candidate, the Commander waits for the session to become idle before using native `update_agent` to sync it. Both team tools report drift for busy instances as deferred and omit executable sync parameters. When a different provider is needed, the Commander creates replacements only for actual tasks, hands off a context summary, and archives the previous session once its replacement takes over.
 
 Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured mode from the exact provider/model slot, including a candidate slot. Automatic matching, fallback and sync plans leave permission mode selection to Paseo or the user. When a controlled feature is cleared, an in-place sync restores its catalog default if the current value differs and the target model's catalog describes that control.
 
 The workspace state RPC includes live direct children of local Commanders in other worktrees. It returns their actual workspace IDs and directories, marks them with `isExternalWorktree`, and computes drift against their parent Commander's plan. A panel scoped to an active local Commander loads that Commander's external children. A workspace-wide view loads them for all active local Commanders, excluding unrelated external agents. When the workspace has exactly one active Commander, the RPC includes its `activeCommanderId` and session overrides. The `team.clear_session_overrides` RPC clears one role or all overrides and serializes the write with `team_update_member_model` for that Commander.
+
+## Archiving stale subagents
+
+Starting in v0.9.0, `autoArchiveStaleSubagents` defaults to `true` for new and existing v9 settings. Set it to `false` to disable automatic scans. This setting leaves model overrides and sync fingerprints intact. An enabled Commander opening or resuming and a foreground child finishing a turn trigger background scans. Each Commander gets one scan at a time and a 30-second cooldown after it finishes.
+
+- **Closed sessions** become eligible five minutes after their last update, including helpers without a role. A missing or invalid timestamp counts as old. The next scan handles them. Archiving a conversation leaves Git worktree files intact.
+- **Idle sessions** with a role label or role metadata compete within their Commander's workspace. Each role keeps one session, preferring an in-sync instance, then one that can update in place, then an unresolved or old-provider instance. Within each group the newest wins. A lone old-provider instance stays available for handoff.
+- **Protected sessions** include running, initializing, errored and background agents, desktop lock holders and waiters, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
+
+The server exposes `team.archive_stale_subagents` for immediate cleanup without the five-minute grace period. This phase adds the RPC and setting to the shared and server layers. Client controls are pending.
+
+| Input | Scope |
+| --- | --- |
+| `{ commanderId: "…" }` | Direct children of one Commander |
+| `{}` or `{ includeAllCommanders: true }` | All workspaces on the host, grouped by parent. The flag takes precedence over an ID. |
+
+Manual cleanup reaches closed children even when their parent is closed or missing. Only active, team-enabled Commanders participate in idle cleanup. The server refreshes each candidate when supported and skips unavailable snapshots. Refresh and archive are separate host operations, so a turn can still begin between them.
+
+The response includes `ok`, `archivedCount`, `keptWarmCount`, `skippedBusyCount`, `skippedWorktreeCount`, `failedCount` and nullable `error`. A page read failure stops the scan before any archive. Individual archive failures let the batch continue and return `ok: false` with the first error and the actual counts.
 
 ## Reloading idle sessions across the host
 

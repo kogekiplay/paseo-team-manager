@@ -4,6 +4,7 @@ import {
   type ResolvedTeamMember,
 } from "../shared/catalog-defaults.ts";
 import type {
+  ArchiveStaleSubagentsOutput,
   ProviderCatalogControl,
   ProviderCatalogEntry,
   ProviderCatalogModel,
@@ -50,6 +51,7 @@ export type ParsedTeamSlashCommand =
   | { readonly kind: "off" }
   | { readonly kind: "auto" }
   | { readonly kind: "reset-overrides" }
+  | { readonly kind: "prune" }
   | { readonly kind: "preset"; readonly presetId: Str }
   | { readonly kind: "invalid"; readonly raw: Str };
 
@@ -146,6 +148,7 @@ export function parseTeamSlashArgs(rawArgs: Str): ParsedTeamSlashCommand {
     if (head === "reset-overrides" || head === "reset") {
       return { kind: "reset-overrides" };
     }
+    if (head === "prune" || head === "clean") return { kind: "prune" };
     return { kind: "invalid", raw: trimmed };
   }
 
@@ -1546,4 +1549,59 @@ export function formatWorktreeShortPath(
   }
   const trimmedFallback = fallbackId?.trim() ?? "";
   return trimmedFallback || null;
+}
+
+export type ArchiveStaleToastOutcome =
+  | {
+      readonly variant: "error";
+      readonly kind: "partial" | "failed";
+      readonly archivedCount: number;
+      readonly failedCount: number;
+      readonly error: Str | null;
+    }
+  | {
+      readonly variant: "success";
+      readonly kind: "archived";
+      readonly archivedCount: number;
+      readonly keptWarmCount: number;
+      readonly skippedBusyCount: number;
+      readonly skippedWorktreeCount: number;
+    }
+  | {
+      readonly variant: "info";
+      readonly kind: "none";
+      readonly keptWarmCount: number;
+      readonly skippedBusyCount: number;
+      readonly skippedWorktreeCount: number;
+    };
+
+export function classifyArchiveStaleOutcome(
+  result: ArchiveStaleSubagentsOutput,
+): ArchiveStaleToastOutcome {
+  if (!result.ok || result.failedCount > 0) {
+    return {
+      variant: "error",
+      kind: result.failedCount > 0 ? "partial" : "failed",
+      archivedCount: result.archivedCount,
+      failedCount: result.failedCount,
+      error: result.error,
+    };
+  }
+  if (result.archivedCount > 0) {
+    return {
+      variant: "success",
+      kind: "archived",
+      archivedCount: result.archivedCount,
+      keptWarmCount: result.keptWarmCount,
+      skippedBusyCount: result.skippedBusyCount,
+      skippedWorktreeCount: result.skippedWorktreeCount,
+    };
+  }
+  return {
+    variant: "info",
+    kind: "none",
+    keptWarmCount: result.keptWarmCount,
+    skippedBusyCount: result.skippedBusyCount,
+    skippedWorktreeCount: result.skippedWorktreeCount,
+  };
 }

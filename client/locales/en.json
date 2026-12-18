@@ -29,6 +29,8 @@
       "showComposerHint": "Display a team mode selector in new workspace, draft, and agent composers.",
       "enforceDefaultsLabel": "Fill member defaults on creation",
       "enforceDefaultsHint": "Applies only when creating sessions with explicit paseo-team-manager.role metadata, filling in omitted model, mode, thinking, and provider options.",
+      "autoArchiveStaleLabel": "Auto-archive stale subagents",
+      "autoArchiveStaleHint": "Keeps the latest healthy warm idle instance per role and automatically archives excess parallel copies and closed stale subagents without interrupting running, error, or unmerged external worktree sessions.",
       "enableFreefallMcpLabel": "Enable Freefall MCP computer use",
       "enableFreefallMcpHint": "Optional host switch (off by default with zero prompt overhead, no extra tools, and no lock timers when disabled). When enabled, attaches the host-wide cross-workspace mutex tool team_desktop_qa_lock to QA and surfaces desktop occupancy in the roster, adapting multi-lane parallel QA dynamically to the host OS: Web (bsk/Playwright) and direct mobile emulators (iOS xcrun simctl + Android adb on macOS; Android adb on Windows/Linux) bypass the desktop lock, while host shared desktop GUI (macOS Freefall MCP background tasks, Windows UIA, Linux AT-SPI/X11/Wayland) holds the exclusive single-slot lock (maxDesktopConcurrency = 1), and Frontend/DevOps only run on-demand read-only observation on isolated targets and yield when busy.",
       "reloadIdleSessionsLabel": "Reload all idle sessions",
@@ -41,7 +43,22 @@
       "reloadIdleSessionsNoneWithSkippedToast": "No idle sessions to reload (skipped {{skipped}} running)",
       "reloadIdleSessionsPartialErrorToast": "Reload partially failed: {{reloaded}} reloaded, {{failed}} failed, {{skipped}} running skipped ({{error}})",
       "reloadIdleSessionsErrorToast": "Failed to reload idle sessions: {{error}}",
-      "reloadIdleSessionsFallbackError": "Unknown error"
+      "reloadIdleSessionsFallbackError": "Unknown error",
+      "archiveStaleSubagentsLabel": "Archive stale subagents",
+      "archiveStaleSubagentsHint": "Archives excess idle copies and closed stale subagents across all workspaces on this host while keeping the latest healthy warm idle instance per role and skipping running, error, or unmerged external worktree sessions.",
+      "archiveStaleSubagentsAction": "Archive stale subagents",
+      "archivingStaleSubagentsAction": "Archiving…",
+      "archiveStaleSubagentsSuccessToast": "Archived {{archived}} stale subagent(s), kept {{kept}} warm idle",
+      "archiveStaleSubagentsSuccessWithSkippedToast": "Archived {{archived}} stale subagent(s), kept {{kept}} warm idle (skipped: {{skipped}})",
+      "archiveStaleSubagentsNoneToast": "No stale subagents to archive",
+      "archiveStaleSubagentsNoneWithDetailsToast": "No stale subagents to archive ({{details}})",
+      "archiveStaleSubagentsPartialErrorToast": "Archive partially failed: {{archived}} archived, {{failed}} failed ({{error}})",
+      "archiveStaleSubagentsErrorToast": "Failed to archive stale subagents: {{error}}",
+      "archiveStaleSubagentsFallbackError": "Unknown error",
+      "archiveKeptWarmPart": "kept {{count}} warm idle",
+      "archiveSkippedBusyPart": "{{count}} busy",
+      "archiveSkippedWorktreePart": "{{count}} external worktree",
+      "archiveListSeparator": ", "
     },
     "desktopQA": {
       "enabledLabel": "Desktop QA Automation (Freefall MCP)",
@@ -287,6 +304,8 @@
     "sessionDisableAction": "Disable for session",
     "sessionAutoAction": "Follow default",
     "reloadSessionAction": "Reload session to apply",
+    "archiveStaleSubagentsAction": "Archive stale",
+    "archivingStaleSubagentsAction": "Archiving…",
     "reloadSessionHint": "Reopens the provider session immediately so updated team instructions take effect.",
     "reloadRunningHint": "Wait for the current turn to finish before reloading.",
     "reloadedToast": "Session reloaded with updated team instructions",
@@ -340,10 +359,11 @@
     "toggleSessionTitle": "Team Manager: Toggle team mode for current session"
   },
   "slash": {
-    "description": "Manage team mode, presets, session overrides, and status panel",
-    "argumentHint": "[status|on|off|auto|preset ID|reset-overrides|settings]",
-    "invalidArgs": "Unknown option \"{{arg}}\". Use status, on, off, auto, preset ID, reset-overrides, or settings.",
-    "presetNotFound": "Team preset \"{{presetId}}\" was not found."
+    "description": "Manage team mode, presets, session overrides, stale subagents, and status panel",
+    "argumentHint": "[status|on|off|auto|preset ID|reset-overrides|prune|settings]",
+    "invalidArgs": "Unknown option \"{{arg}}\". Use status, on, off, auto, preset ID, reset-overrides, prune, or settings.",
+    "presetNotFound": "Team preset \"{{presetId}}\" was not found.",
+    "pruneRequiresCommander": "Focus a commander session to run /team prune, or use Team Manager Settings to archive stale subagents globally."
   },
   "rosterTimeline": {
     "title": "Team roster",

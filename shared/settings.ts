@@ -108,6 +108,7 @@ export const teamSettingsSchema = z.preprocess((values) => {
   desktopQA: DesktopQaSettingsSchema.default(() => ({ ...DEFAULT_DESKTOP_QA_SETTINGS })),
   enabled: z.boolean().default(true),
   autoApplyToNewTopLevelAgents: z.boolean().default(true),
+  autoArchiveStaleSubagents: z.boolean().default(true),
   showComposerControl: z.boolean().default(true),
   enforceMemberDefaultsOnCreate: z.boolean().default(true),
   enableFreefallMcp: z.boolean().default(false),

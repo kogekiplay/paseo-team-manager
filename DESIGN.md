@@ -85,7 +85,7 @@
 - **协作约定**：
   - 新建子智能体时用 `labels` 标明 `paseo-team-manager.role` 和 `paseo-team-manager.preset`。同角色并行实例用 `[<roleId>] #2 任务简述` 格式命名。
   - 指挥提示词和 `team_get_roster` 均明示常驻与按需角色的并行上限，包括上限为 `1` 的角色。派发前查实时剩余槽位与同步计划。各角色跨模型、跨 worktree 汇总占用，本轮复用与新建合计严禁超过该角色的剩余槽位。满额后等完成回调再派下一批。
-  - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。健康的 `idle` 子智能体不占并行槽位，默认保留上下文供后续复用，无需每次任务完成后归档。仅在用户明确要求时归档或销毁。
+  - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。`idle` 不占并行槽位，每角色仅保留最新的一个健康上下文。指挥及时调用 `archive_agent` 归档多余副本、已交接的旧提供方会话和已关闭的子会话。外部 worktree 的空闲会话由指挥审查合入后显式归档。
   - 只读角色共享工作区。可写角色（`backend`、`frontend`、`qa`、`devops` 等）仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。
 
 ### 4.2 常驻角色（Core）
@@ -162,6 +162,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
+    - `autoArchiveStaleSubagents` 控制自动清理，缺省为 `true`。沿用设置版本 9，旧 v9 值通过 schema 补齐，显式 `false` 保留。该字段不参与成员或团队同步指纹。
     - `shared/desktop-qa-settings.ts` 导出纯函数 `resolveDesktopQaSettings` 和 `applyDesktopQaPatch`。显式 `desktopQA` 为权威来源，`enableFreefallMcp` 仅作兼容镜像，缺少新对象才读取旧布尔值。解析与写入均同步镜像。开关不参与成员或团队同步指纹。
     - `excludedDirectories`: 排除目录列表（如 `~/Downloads` 默认可配置跳过，避免闲聊目录也被当成开发项目，默认可留空或提供快捷排除提示，按设置开关决定）
     - `defaultPresetId`: 当前默认团队模板 ID
@@ -187,21 +188,22 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
     - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。工作区视图恰有一个活跃指挥时返回 `activeCommanderId` 和该会话的覆盖。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
+    - `archiveStaleSubagentsRpc`（`team.archive_stale_subagents`）使用 `ArchiveStaleSubagentsInput` 和 `ArchiveStaleSubagentsOutput`。传入非空 `commanderId` 仅处理该指挥的直属子会话。省略 ID 或设置 `includeAllCommanders: true` 扫描全宿主机，后者优先。
     - `reloadIdleSessionsRpc`（`team.reload_idle_sessions`）供全局团队管理设置页显式调用。输入为 `{}`，作用范围覆盖当前宿主机所有工作区，包括团队外会话。
     - `previewCommanderPromptRpc`（`team.preview_prompt`）同时预览指挥和指定角色的指令。可选 `desktopQA` 是无默认值的局部补丁，按字段合并并重新校验超时。开关优先级依次为 `desktopQA.enabled`、旧请求字段 `enableFreefallMcp`、宿主值，显式 `false` 生效。预览不写回设置。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
-- `shared/prompt-builder.ts`（v0.8.1）
+- `shared/prompt-builder.ts`（v0.9.0）
   - 3D 建模团队中，`lookdev` 与 `modeler` 的首选参数相同时，提示词用“主模型参数同modeler”引用首选，并单独列出 `lookdev` 的 Antigravity 候选。
   - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
   - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
-  - Freefall MCP 默认关闭，提示词不含 Freefall 指令。新建全栈预设仅将指挥提示词中 QA 的并行数从 1 改为 3，长度不变。开启后，指挥在调度规则与补充指令之间收到按宿主机 OS 生成的多路 QA 调度指引。为避免多个会话争抢屏幕焦点，同一目标与授权范围的完整流程只派一个 QA 串行执行。子智能体在“执行与回报”之前按 `resolveFreefallRoleTier(roleId)` 分层注入，角色 ID 去除首尾空白并转小写后精确匹配。
+  - Freefall MCP 默认关闭，提示词不含 Freefall 指令。新建全栈预设的 QA 并行数为 3。开启后，指挥在调度规则与补充指令之间收到按宿主机 OS 生成的多路 QA 调度指引。为避免多个会话争抢屏幕焦点，同一目标与授权范围的完整流程只派一个 QA 串行执行。子智能体在“执行与回报”之前按 `resolveFreefallRoleTier(roleId)` 分层注入，角色 ID 去除首尾空白并转小写后精确匹配。
     - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
     - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
-  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型就绪、运维使用 Astra 的 `medium` 档位时，若 Astra 最高支持 `xhigh`，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,054 字符（3,672 字节，上限 2,100 字符）。若支持 `max`，顾问单列模型参数，提示词为 2,153 字符（3,759 字节，上限 2,160 字符）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,732 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
+  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。顾问双模型就绪、运维使用 Astra 的 `medium` 档位时，若 Astra 最高支持 `xhigh`，指挥提示词从 v0.5.6 的 3,440 字符（5,856 UTF-8 字节）降至 2,061 字符（3,647 字节，上限 2,100 字符）。若支持 `max`，顾问单列模型参数，提示词为 2,160 字符（3,734 字节，上限 2,160 字符）。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,739 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -218,7 +220,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - **若是子智能体**：按角色标签、元数据、标题前缀的优先级追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
-        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒保留供后续复用。
+        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
@@ -277,7 +279,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 
 - `in-sync` 表示现有会话与池内对应模型的思考等级及可比较的目标特性一致。
 - `update-in-place` 为可同步的实例返回原生 `update_agent` 参数。指挥仅同步有差异的模型、思考等级和特性，保留会话上下文和当前权限模式。
-- `replace-provider` 为可同步的实例返回原生 `create_agent` 参数。没有匹配会话可复用时，指挥只按实际任务需求新建替代会话、交接摘要并保留旧会话，避免逐个克隆。归档须经用户明确要求。
+- `replace-provider` 为可同步的实例返回原生 `create_agent` 参数。没有匹配会话可复用时，指挥只按实际任务需求新建替代会话、交接摘要，接管后归档旧会话，避免逐个克隆。服务端 `planWorkspaceAgentSync` 统一提供给名册、更新工具和面板的交接说明。
 - 两个团队工具均保留忙碌实例的偏移状态与目标，标明待本轮完成后再同步。`running` 和 `initializing` 的可执行更新及替代参数均为空。
 - `unresolved` 表示当前角色缺少可用目标，包括目录未就绪时的裸提供方。创建模板提示先通过 `list_providers` / `list_models` 选定模型。
 - 模型不在池内时，优先向同提供方的首个候选原地同步。跨提供方替代使用池首选，替代参数省略 `modeId`。
@@ -290,6 +292,15 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 - 生效的会话覆盖把该角色锁定为单模型。清除覆盖后恢复完整模型池，候选配置与顺位参与有序模型池的指纹。
 - 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取其存活子智能体，只将非忙碌实例的偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
 - Paseo 0.17.1 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
+
+#### v0.9.0 子智能体归档
+
+- **触发与回收**。设置有效且全局团队模式和自动归档均开启时，`agent.open.before` 在顶层指挥启用团队模式后异步调度，使用打开请求避免恢复期间列表仍显示 `closed`。非后台子智能体的 `agent.turn.after` 先释放本轮桌面租约，再按父 ID 调度。每位指挥最多一个在途任务，完成后冷却 30 秒。钩子不等待清理结果。设置失效、关闭自动清理、同步配置变化或卸载会取消待执行的归档并清理计时器。
+- **范围**。手动 RPC 与自动任务共用 `server/tools.ts` 的分页扫描器。每页 200 条，按 ID 去重，忽略后台和已归档会话。全宿主机扫描按 `paseo.parent-agent-id` 分组，父会话已关闭或缺失仍可手动处理 `closed` 子会话。仅对启用团队模式的活跃指挥按其预设、会话覆盖和提供方目录计算空闲实例的同步状态。
+- **判定**。`shared/subagent-hygiene.ts` 的 `selectSubagentsToArchive` 保护 `running`、`initializing`、`error`、桌面锁持有者和 FIFO 等待者。自动模式给 `closed` 会话 5 分钟宽限，按 `updatedAt` 计时，缺失或无效按旧记录处理。手动模式立即纳入，包括无角色的临时会话。仅归档会话，不删除 Git worktree 文件。
+- **复用顺序**。外部工作区的 `idle` 以及缺少角色标签和元数据的 `idle` 均保留。其余按小写角色分组，依次优先 `in-sync` 或无同步信息、`update-in-place`、`replace-provider` 或 `unresolved`。同级按更新时间降序、ID 升序排列。每组保留首个，旧提供方被更高优先级实例取代时标记 `superseded-provider`，其余多余副本标记 `surplus-idle`。
+- **执行与计数**。读完所有页才执行，最多 4 个并发归档。每条调用 `ref.archive()` 前重查锁与可用的 `ref.refresh()` 快照，刷新失败或无快照时跳过。宿主没有刷新接口时沿用列表。刷新与归档之间仍存在竞态。返回 `archivedCount`、`keptWarmCount`、`skippedBusyCount`、`skippedWorktreeCount` 和 `failedCount`。分页失败时各计数为零。单条失败继续处理其余候选，`ok` 为 `false` 并由 `error` 返回首条格式化错误，成功时为 `null`。
+- **名册与客户端**。`team_get_roster` 复用一次含 `closed` 的扫描，结构化名册和容量仍只含存活的团队子会话。按手动策略得到候选时，文本末行提示总数及前 8 个 ID 和原因。第二阶段由设置页接入自动开关和全宿主机操作，团队面板仅在明确指挥 ID 时发起单指挥请求，避免空对象扩大范围。
 
 #### v0.8.2 一键重载全部空闲会话
 

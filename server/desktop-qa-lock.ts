@@ -666,6 +666,12 @@ export class DesktopQaCoordinator {
     return { status: "withdrawn" } as const;
   }
 
+  getProtectedAgentIds(): ReadonlySet<string> {
+    const ids = new Set(this.queue.map((ticket) => ticket.ownerAgentId));
+    if (this.holder) ids.add(this.holder.applicant.ownerAgentId);
+    return ids;
+  }
+
   getRosterSummary(currentCommanderId: string, workspaceId?: string | null): DesktopQaSummary {
     this.reconcile();
     const owner = this.holder?.applicant;

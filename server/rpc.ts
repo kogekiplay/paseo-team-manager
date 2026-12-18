@@ -3,7 +3,7 @@ import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts"
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
-  ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc,
+  ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
   type ProviderCatalogEntry, type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
@@ -19,7 +19,7 @@ import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
   clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
-  resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
+  handleArchiveStaleSubagents, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
 import type { HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
 
@@ -203,6 +203,7 @@ export async function handleRosterCallDetail(
   homeDir: string,
   catalogCache?: Pick<ProviderCatalogCache, "bind" | "ensureFresh">,
   rosterHistory?: Pick<RosterHistory, "findMatch">,
+  getProtectedAgentIds?: () => ReadonlySet<string>,
 ): Promise<RosterCallDetailOutput> {
   const missing = { found: false, source: null, recordedAt: null, snapshot: null } as const;
   try {
@@ -214,7 +215,7 @@ export async function handleRosterCallDetail(
       paseo, agentId, settings.getSettings(), homeDir, catalogCache ? (cwd) => {
         catalogCache.bind(paseo);
         return catalogCache.ensureFresh(paseo, { cwd });
-      } : [],
+      } : [], undefined, getProtectedAgentIds,
     );
     if (!snapshot) return { ...missing, error: `Agent ${agentId} was not found.` };
     return { found: true, source: "live-fallback", recordedAt: new Date().toISOString(), snapshot, error: null };
@@ -229,6 +230,7 @@ export function registerTeamRpcs(
   homeDir: string,
   catalogCache?: ProviderCatalogCache,
   rosterHistory?: RosterHistory,
+  getProtectedAgentIds?: () => ReadonlySet<string>,
 ): void {
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
     if (!catalogCache) return handleProviderCatalog(input, paseo, homeDir);
@@ -251,11 +253,21 @@ export function registerTeamRpcs(
     return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, providers);
   });
   server.handle(getRosterCallDetailRpc, (input, { paseo }) =>
-    handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory));
+    handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds));
   server.handle(clearSessionOverridesRpc, async (input, { paseo }) => {
     await cache.waitReady();
     if (!cache.isReady()) return { ok: false, sessionMemberOverrides: {}, error: "团队设置尚未就绪。" };
     return clearCommanderSessionOverrides(paseo, input, cache.getSettings, homeDir);
   });
   server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => handleReloadIdleSessions(paseo));
+  server.handle(archiveStaleSubagentsRpc, async (input, { paseo }) => {
+    await cache.waitReady();
+    if (!cache.isReady()) {
+      return {
+        ok: false, archivedCount: 0, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0, failedCount: 0,
+        error: "团队设置尚未就绪。",
+      };
+    }
+    return handleArchiveStaleSubagents(paseo, input, cache.getSettings(), homeDir, { catalogCache, getProtectedAgentIds });
+  });
 }

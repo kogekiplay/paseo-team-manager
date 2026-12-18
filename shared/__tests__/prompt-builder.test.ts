@@ -196,29 +196,31 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
   assert.match(tools, /宿主MCP.*Paseo.*延迟加载.*`call_mcp_tool\(ServerName="paseo", \.\.\.\)`.*勿臆造`mcp_paseo_\*`/);
   assert.match(tools, /原生create_agent\/send_agent_prompt.*Subagents轨道与唤醒/);
 
-  assert.match(capacity, /派发\/复用前查 `team_get_roster`.*容量与同步计划.*严守实时槽位/);
+  assert.match(capacity, /派发\/复用前查 `team_get_roster`.*容量与同步计划/);
   assert.match(capacity, /同角色跨模型\/worktree运行中（含initializing）\+本轮复用\+新建≤并行上限/);
-  assert.match(capacity, /超额分批等回调.*禁向忙碌实例派无关任务/);
+  assert.match(capacity, /超额等回调.*忙时禁派无关任务/);
 
-  assert.match(reuse, /优先复用提供方、模型、工作区相同的idle.*每实例每批≤1项/);
-  assert.match(reuse, /in-sync优先.*update-in-place待空闲先update_agent再派/);
-  assert.match(reuse, /replace-provider按需新建.*交接摘要.*留旧会话.*勿1:1克隆/);
-  assert.match(reuse, /同模型并行用主模型扩至上限/);
-  assert.match(reuse, /健康idle不占槽.*保留上下文.*仅用户明示才归档\/销毁.*显式权限模式由用户选/);
+  assert.match(reuse, /优先复用同提供方\/模型\/工作区idle.*每实例每批≤1项/);
+  assert.match(reuse, /in-sync优先.*update-in-place空闲先update_agent/);
+  assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿1:1克隆.*权限模式由用户选/);
+  assert.match(reuse, /同模型并行用主模型.*idle不占槽.*每角色仅留最新1个健康idle复用上下文/);
+  assert.match(reuse, /多余#2\/#3.*已合入worktree.*closed.*archive_agent归档.*禁堆积/);
+  assert.match(reuse, /禁归档运行中.*持桌面锁.*排队.*未合入worktree/);
+  assert.doesNotMatch(prompt, /仅用户明示才归档|留旧会话/);
 
-  assert.match(isolation, /只读角色（如advisor\/reviewer\/explorer）共享工作区并行/);
-  assert.match(isolation, /可写仅文件白名单严格互斥且无构建\/依赖\/提交冲突时共享.*禁子并发git commit或装依赖/);
-  assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用原生`create_workspace\(isolation: "worktree"\)`隔离.*指挥审查合入/);
+  assert.match(isolation, /只读可共享并行/);
+  assert.match(isolation, /写仅限文件白名单互斥且构建\/依赖\/提交无冲突时共享.*禁子并发git commit或装依赖/);
+  assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用`create_workspace\(isolation: "worktree"\)`隔离.*指挥审查合入/);
 
-  assert.match(callbacks, /同批单轮连续派发.*立即结束本轮等回调.*禁轮询get_agent_status/);
-  assert.match(callbacks, /仅父等子.*禁反向回调.*子中途发信须显式`notifyOnFinish: false`/);
+  assert.match(callbacks, /同批单轮连派.*立即结束本轮等回调.*禁轮询get_agent_status/);
+  assert.match(callbacks, /仅父等子.*禁反向回调.*子中途发信须`notifyOnFinish: false`/);
   assert.match(callbacks, /无新任务确认\/收尾不回发/);
 
   assert.match(cost, /名册首选\/备选.*禁擅用池外高成本模型/);
   assert.match(cost, /单指挥高成本.*fable.*6\.0–6\.2或版本不明的astra.*默认并行≤1/);
-  assert.match(cost, /除非用户本轮明确点名.*仍受角色上限.*gpt-6\.3-astra起按角色上限并行/);
+  assert.match(cost, /除非用户本轮明确点名.*仍受角色上限.*gpt-6\.3-astra起按角色上限/);
 
-  assert.match(sync, /按用户要求.*team_update_member_model.*更新\/重置覆盖并同步角色.*运行中待完成再同步.*覆盖重开有效/);
+  assert.match(sync, /按用户要求.*team_update_member_model.*更新\/重置覆盖并同步.*忙则完成后同步.*重开有效/);
 });
 
 test("commander can make small changes when configured and receives trimmed extra instructions", () => {
@@ -491,16 +493,14 @@ test("the child reports completion through Paseo and disables callbacks on neces
   assert.match(prompt, /无新任务的确认或收尾.*直接结束本轮.*不回复/);
 });
 
-test("Freefall off changes only the default QA capacity digit from the v0.6.3 prompt bytes", () => {
-  const hashes = ["9e23d72a2aa305cea78f92433d6b5c6f6b7cceb6336d2d6809c440160706b77a",
-    "c809cc97e5b06dbde6af75a8cb71f8507401970e416407eca2c73e0c3eea944e"];
+test("Freefall off preserves v0.9.0 prompt bytes across all host platforms", () => {
+  const hashes = ["e463ed27655af074b7d83197ee9c5538d1a8bd324a5b33f72c078eaa96be7431",
+    "6a96435f07db95f2bc8019cfa58ba39382de59a204919035e4e20e0fd5498bdf"];
   for (const [index, preset] of createDefaultPresets().entries()) {
     for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
       const commander = buildCommanderPrompt(args);
-      const baseline = preset.id === "default-fullstack" ? commander.replace(" qa 并行 3 ", " qa 并行 1 ") : commander;
-      assert.equal(commander.length, baseline.length);
-      const prompts = [baseline, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
+      const prompts = [commander, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
       assert.equal(createHash("sha256").update(JSON.stringify(prompts)).digest("hex"), hashes[index], hostPlatform);
     }
   }

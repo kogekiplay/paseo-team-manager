@@ -356,7 +356,7 @@ test("roster returns current settings, native create parameters and live team ch
     agents: { list: async ({ page, filter }: HostAgentListOptions) => {
       assert.ok(page);
       assert.deepEqual(filter, {
-        labels: parentLabel, statuses: ["initializing", "idle", "running", "error"],
+        labels: parentLabel, statuses: ["initializing", "idle", "running", "error", "closed"],
       });
       seenCursors.push(page.cursor);
       assert.equal(page.limit, 200);
@@ -402,6 +402,7 @@ test("roster returns current settings, native create parameters and live team ch
     labels: { [LABEL_KEYS.role]: "advisor", [LABEL_KEYS.preset]: "updated" }, recommendedTitlePrefix: "[advisor] ",
   });
   assert.deepEqual(roster.agents.map(({ agentId }) => agentId), ["other-workspace", "live"]);
+  assert.match(result.text ?? "", /\n可归档 1 个（archive_agent）：closed\(closed\)$/);
   assert.equal(roster.agentListError, null);
   assert.match(result.text ?? "", /团队成员[\s\S]*codex\/auto\/gpt-6\.2-sol[\s\S]*`live`/);
   assert.doesNotMatch(result.text ?? "", /"modeId"/);
@@ -700,7 +701,8 @@ test("only an exact preset slot contributes a mode and all sync plans leave perm
     provider: "claude/claude-sonnet", settings: { thinkingOptionId: "high" },
     labels: { [LABEL_KEYS.role]: "backend", [LABEL_KEYS.preset]: preset.id }, recommendedTitlePrefix: "[backend] ",
   });
-  assert.match(replacement.text ?? "", /交接上下文摘要，并保留旧会话/);
+  assert.match(replacement.text ?? "", /交接上下文摘要，接管后归档旧会话/);
+  assert.doesNotMatch(JSON.stringify(replacement), /保留旧会话/);
 
   const automatic = readSyncResult(await fixture.update({ roleId: "backend", provider: "auto", model: "" }));
   assert.equal(automatic.sessionMemberOverrides.backend.provider, "auto");
@@ -989,6 +991,7 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
     };
   };
   const original = await legacy.execute({}, context);
+  assert.doesNotMatch(original.text!, /可归档/);
   assert.doesNotMatch(original.text!, /同机桌面验收|bsk|xcrun simctl|Freefall/);
   assert.deepEqual(await roster.execute({}, context), original);
   values = applyDesktopQaPatch(values, { enabled: true });
@@ -1021,4 +1024,42 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   assert.equal((await call()).desktopQaDispatch.action, "wait");
   values = applyDesktopQaPatch(values, { enabled: false });
   assert.deepEqual(await roster.execute({}, context), await legacy.execute({}, context));
+});
+
+test("roster cleanup hint excludes the lock holder and FIFO, caps IDs at eight and leaves the live roster unchanged", async (t) => {
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  const values = applyDesktopQaPatch(settings, { enabled: true });
+  const roster = createRosterTool(() => values, homeDir, undefined, undefined, lock);
+  const agent = { id: "commander", parentAgentId: null, provider: "codex", title: null, cwd, workspaceId, background: false, metadata: {} };
+  const ids = ["holder", "queued"];
+  const paseo = { agents: {
+    list: async () => ({
+      entries: ids.map((id) => ({ agent: { id, labels: parentLabel, status: "closed", updatedAt: new Date().toISOString() } })),
+      pageInfo: { nextCursor: null },
+    }),
+  } } as unknown as PaseoApi;
+  const call = () => roster.execute({}, { agent, paseo, signal: new AbortController().signal });
+  assert.equal(lock.getProtectedAgentIds().size, 0);
+  for (const ownerAgentId of ids) {
+    const result = lock.acquire({ ownerAgentId, turnId: ownerAgentId, scenarioId: "scenario", parentAgentId: agent.id, workspaceId });
+    assert.equal(result.status, ownerAgentId === "holder" ? "held" : "queued");
+  }
+  const protectedIds = lock.getProtectedAgentIds();
+  assert.deepEqual(protectedIds, new Set(ids));
+  const clean = await call();
+  assert.doesNotMatch(clean.text!, /可归档/);
+  ids.push(...Array.from({ length: 12 }, (_, index) => "helper-" + index));
+  const stale = await call();
+  const line = stale.text!.split("\n").at(-1)!;
+  assert.equal(stale.text, clean.text + "\n" + line);
+  assert.match(line, /^可归档 12 个（archive_agent）：helper-0\(closed\).*helper-7\(closed\)$/);
+  assert.equal(line.match(/\(closed\)/g)?.length, 8);
+  assert.doesNotMatch(line, /holder|queued|helper-8/);
+  assert.deepEqual(stale.structuredContent, clean.structuredContent);
+  lock.onAgentEnded("holder");
+  assert.deepEqual(lock.getProtectedAgentIds(), new Set(["queued"]));
+  assert.deepEqual(protectedIds, new Set(["holder", "queued"]));
+  lock.onAgentEnded("queued");
+  assert.equal(lock.getProtectedAgentIds().size, 0);
 });
