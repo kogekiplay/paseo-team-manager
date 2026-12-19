@@ -215,7 +215,7 @@ test("the host setting defines the full default team and independent snapshots",
   assert.deepEqual(parseTeamSettings({}), DEFAULT_TEAM_SETTINGS);
   const { defaultPresetId, presets: [preset], ...settings } = DEFAULT_TEAM_SETTINGS;
   assert.deepEqual(settings, {
-    enabled: true, autoApplyToNewTopLevelAgents: true, autoArchiveStaleSubagents: true, showComposerControl: true,
+    enabled: true, autoApplyToNewTopLevelAgents: true, autoArchiveStaleSubagents: true, allowCommanderSessionRename: false, showComposerControl: true,
     enforceMemberDefaultsOnCreate: true, desktopQA: DEFAULT_TEAM_SETTINGS.desktopQA, enableFreefallMcp: false, excludedDirectories: [], workspaceOverrides: {},
   });
   assert.equal(defaultPresetId, "default-fullstack");

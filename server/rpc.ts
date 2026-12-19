@@ -102,7 +102,9 @@ async function getSessionTitleManagementSummary(
   writer?: SessionTitleWriter,
 ): Promise<SessionTitleManagementSummary | undefined> {
   if (!commander) return;
-  const state = resolveSessionTitleManagementState(commander.title, commander.metadata, commander.id);
+  const state = resolveSessionTitleManagementState(commander.title, commander.metadata, commander.id, {
+    allowByDefault: settings.allowCommanderSessionRename === true,
+  });
   if (!writer) return { ...state, capabilityAvailable: false, capabilityReason: "settings-not-ready" };
   if (!isSessionTitleTeamEnabled(commander, settings, homeDir)) {
     return { ...state, capabilityAvailable: false, capabilityReason: "team-disabled" };
@@ -216,7 +218,8 @@ export async function handleSetSessionTitleManagement(
     const handle = paseo.agents.ref(agentId);
     const current = (await handle.refresh())?.agent;
     if (!current || current.id !== agentId || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
-    state = resolveSessionTitleManagementState(current.title, current.metadata, agentId);
+    const allowByDefault = getSettings?.().allowCommanderSessionRename === true;
+    state = resolveSessionTitleManagementState(current.title, current.metadata, agentId, { allowByDefault });
     const teamEnabled = () => getSettings !== undefined && homeDir !== undefined &&
       isSessionTitleTeamEnabled(current, getSettings(), homeDir);
     const teamDisabled = () => fail("当前工作区或会话未启用团队模式。");
@@ -229,7 +232,11 @@ export async function handleSetSessionTitleManagement(
     if (getStatus() !== "ready") return fail("团队设置尚未就绪。");
     if (enabled && !teamEnabled()) return teamDisabled();
     capabilityAvailable = enabled;
-    const patch = enabled ? managedSessionTitlePatch(agentId, state.currentTitle) : { [METADATA_KEYS.managedTitle]: null };
+    const patch = enabled
+      ? managedSessionTitlePatch(agentId, state.currentTitle, { origin: allowByDefault ? "global" : "session" })
+      : allowByDefault
+        ? managedSessionTitlePatch(agentId, null, { disabled: true })
+        : { [METADATA_KEYS.managedTitle]: null };
     if (!patch) return fail("当前会话标识或标题过长，无法保存管理基准。");
     try {
       await handle.setMetadata(patch);
@@ -252,7 +259,7 @@ export async function handleSetSessionTitleManagement(
       }
     }
     return {
-      ...resolveSessionTitleManagementState(currentTitle, patch, agentId),
+      ...resolveSessionTitleManagementState(currentTitle, patch, agentId, { allowByDefault }),
       ok: true, capabilityAvailable, reloaded, reloadRequired: !reloaded, error: null,
     };
   }).catch(() => fail("无法读取当前团队指挥会话。"));

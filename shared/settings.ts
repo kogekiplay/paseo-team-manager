@@ -116,6 +116,7 @@ export const teamSettingsSchema = z.preprocess((raw) => {
   enabled: z.boolean().default(true),
   autoApplyToNewTopLevelAgents: z.boolean().default(true),
   autoArchiveStaleSubagents: z.boolean().default(true),
+  allowCommanderSessionRename: z.boolean().default(false),
   showComposerControl: z.boolean().default(true),
   enforceMemberDefaultsOnCreate: z.boolean().default(true),
   enableFreefallMcp: z.boolean().default(false),

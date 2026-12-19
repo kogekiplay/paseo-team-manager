@@ -5,11 +5,25 @@ import {
   MAX_SESSION_TITLE_CHARS, normalizeStoredSessionTitle, parseManagedSessionTitle, resolveSessionTitleManagementState,
   sanitizeCommanderSessionTitle,
 } from "../session-title.ts";
-import { METADATA_KEYS } from "../settings.ts";
+import {
+  computeMemberConfigFingerprint, computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, METADATA_KEYS, parseTeamSettings,
+  SETTINGS_VERSION, teamSettingsSchema,
+} from "../settings.ts";
 
 const key = METADATA_KEYS.managedTitle;
 const agentId = "commander";
 const record = { version: 1, agentId, managedTitle: "会话标题", updatedAt: "2026-12-19T00:00:00Z" };
+
+test("Commander renaming defaults off in v9 and never changes team or member sync fingerprints", () => {
+  assert.equal(SETTINGS_VERSION, 9);
+  assert.equal(DEFAULT_TEAM_SETTINGS.allowCommanderSessionRename, false);
+  assert.equal(teamSettingsSchema.safeParse({ allowCommanderSessionRename: "true" }).success, false);
+  const enabled = parseTeamSettings({ ...DEFAULT_TEAM_SETTINGS, allowCommanderSessionRename: true });
+  assert.equal(enabled.allowCommanderSessionRename, true);
+  assert.equal(computeTeamSyncFingerprint(enabled), computeTeamSyncFingerprint(DEFAULT_TEAM_SETTINGS));
+  assert.deepEqual(enabled.presets[0].members.map(computeMemberConfigFingerprint),
+    DEFAULT_TEAM_SETTINGS.presets[0].members.map(computeMemberConfigFingerprint));
+});
 
 test("managed title metadata is versioned, bounded and bound to a single session", () => {
   assert.equal(key, "paseo-team-manager.managedTitle");
@@ -20,9 +34,37 @@ test("managed title metadata is versioned, bounded and bound to a single session
     null, [], "title", { ...record, version: 2 }, { ...record, agentId: "" }, { ...record, agentId: "a".repeat(129) },
     { ...record, managedTitle: "x".repeat(201) }, { ...record, managedTitle: undefined },
     { ...record, updatedAt: " " }, { ...record, updatedAt: "x".repeat(65) },
+    { ...record, disabled: "false" }, { ...record, origin: "workspace" },
   ]) {
     assert.equal(parseManagedSessionTitle({ [key]: invalid }, agentId), null);
     assert.equal(resolveSessionTitleManagementState("会话标题", { [key]: invalid }, agentId).status, "disabled");
+  }
+});
+
+test("global authorization covers sessions without a baseline and yields to explicit opt-outs", () => {
+  const inherited = { allowByDefault: true };
+  for (const metadata of [undefined, { [key]: null }, { [key]: { ...record, agentId: "other", disabled: true } }]) {
+    assert.deepEqual(resolveSessionTitleManagementState(" A ", metadata, agentId, inherited),
+      { status: "active", currentTitle: "A", managedTitle: null });
+  }
+  const disabled = { [key]: { ...record, disabled: true, origin: "session" } };
+  for (const allowByDefault of [true, false]) {
+    assert.deepEqual(resolveSessionTitleManagementState(" A ", disabled, agentId, { allowByDefault }),
+      { status: "disabled", currentTitle: "A", managedTitle: null });
+  }
+});
+
+test("only inherited baselines are suspended by turning off the global setting", () => {
+  for (const origin of [undefined, "session", "global"]) {
+    const metadata = { [key]: origin ? { ...record, origin, disabled: false } : record };
+    for (const allowByDefault of [true, false]) {
+      const disabled = origin === "global" && !allowByDefault;
+      const state = (title: string) => resolveSessionTitleManagementState(title, metadata, agentId, { allowByDefault });
+      assert.equal(state(record.managedTitle).status, disabled ? "disabled" : "active");
+      assert.deepEqual(state("手动标题"), {
+        status: disabled ? "disabled" : "paused_external", currentTitle: "手动标题", managedTitle: record.managedTitle,
+      });
+    }
   }
 });
 

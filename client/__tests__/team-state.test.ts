@@ -31,10 +31,13 @@ import {
 } from "../../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
+  computeTeamSyncFingerprint,
   DEFAULT_TEAM_SETTINGS,
   METADATA_KEYS,
+  SETTINGS_VERSION,
   TeamMemberSchema,
   TeamPresetSchema,
+  teamSettingsSchema,
   type MemberModelSpec,
   type TeamSettingsValues,
 } from "../../shared/settings.ts";
@@ -4075,5 +4078,62 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
     assert.ok(teamPanelSource.includes("buildPanelAgentGroupKey(agent)"));
     assert.ok(teamPanelSource.includes("buildAgentDisplaySignature(agent)"));
     assert.ok(teamPanelSource.includes("setSessionTitleManagementRpc"));
+  });
+
+  it("validates global allowCommanderSessionRename default, schema parsing, and unchanged sync fingerprint (v0.11.1)", () => {
+    assert.equal(SETTINGS_VERSION, 9);
+    assert.equal(DEFAULT_TEAM_SETTINGS.allowCommanderSessionRename, false);
+
+    const parsedDefault = teamSettingsSchema.parse(DEFAULT_TEAM_SETTINGS);
+    assert.equal(parsedDefault.allowCommanderSessionRename, false);
+
+    const parsedEnabled = teamSettingsSchema.parse({
+      ...DEFAULT_TEAM_SETTINGS,
+      allowCommanderSessionRename: true,
+    });
+    assert.equal(parsedEnabled.allowCommanderSessionRename, true);
+
+    // Other fields remain intact when toggling allowCommanderSessionRename
+    const {
+      allowCommanderSessionRename: defaultFlag,
+      ...defaultRest
+    } = parsedDefault;
+    const {
+      allowCommanderSessionRename: enabledFlag,
+      ...enabledRest
+    } = parsedEnabled;
+    assert.equal(defaultFlag, false);
+    assert.equal(enabledFlag, true);
+    assert.deepEqual(enabledRest, defaultRest);
+
+    // Sync fingerprint must remain unaffected by allowCommanderSessionRename
+    assert.equal(
+      computeTeamSyncFingerprint(parsedEnabled),
+      computeTeamSyncFingerprint(parsedDefault),
+    );
+
+    // Verify settings-screen explicitly preserves and renders the global switch
+    const settingsScreenSource = fs.readFileSync(
+      path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../settings-screen.tsx",
+      ),
+      "utf8",
+    );
+    assert.ok(
+      settingsScreenSource.includes(
+        "allowCommanderSessionRename: values.allowCommanderSessionRename",
+      ),
+    );
+    assert.ok(
+      settingsScreenSource.includes(
+        'settings.general.allowCommanderSessionRenameLabel',
+      ),
+    );
+    assert.ok(
+      settingsScreenSource.includes(
+        'settings.general.allowCommanderSessionRenameHint',
+      ),
+    );
   });
 });

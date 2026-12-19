@@ -161,7 +161,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.11.0 保持 `SETTINGS_VERSION = 9`。设置分页沿用现有字段，指挥改名授权单独保存在会话上。已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
+    - v0.11.1 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -183,7 +183,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
       - `presetId`: `"paseo-team-manager.presetId"`（`string`，单会话显式指定模板）
       - `roleId`: `"paseo-team-manager.role"`（`string`，子智能体角色标识）
       - `memberOverrides`: `"paseo-team-manager.memberOverrides"`（指挥会话的角色模型覆盖，按小写 `roleId` 存储）
-      - `managedTitle` 对应 `"paseo-team-manager.managedTitle"`，保存 `{ version: 1, agentId, managedTitle, updatedAt }`。空标题基准记作 `null`。
+      - `managedTitle` 对应 `"paseo-team-manager.managedTitle"`，保存 `{ version: 1, agentId, managedTitle, updatedAt, origin?, disabled? }`。空标题基准记作 `null`。
     - `LABEL_KEYS`:
       - `role`: `"paseo-team-manager.role"`
       - `preset`: `"paseo-team-manager.preset"`
@@ -230,17 +230,17 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
-#### v0.11.0 指挥自主重命名会话
+#### v0.11.1 指挥自主重命名会话
 
-`shared/session-title.ts` 根据当前标题和 `METADATA_KEYS.managedTitle` 计算状态。标题去掉首尾空白后比较，空白与无标题等价。能力是否可用单独判断。
+`shared/session-title.ts` 优先尊重单会话的 `disabled: true`。没有有效记录时继承全局开关 `allowCommanderSessionRename`，首次改名确认后写入 `origin: "global"` 和标题基准。关闭全局开关立即停用全局授权，保留基准。单会话授权（`origin: "session"`）及 v0.11.0 无 `origin` 的记录继续有效。比较标题时去掉首尾空白，空白与无标题等价。
 
 | 状态 | 判定与行为 |
 | --- | --- |
-| `disabled` | 默认状态。记录缺失、格式错误或与当前指挥 ID 不符时禁止改名。 |
-| `active` | 当前标题与授权基准一致。开启或重新授权以当时的标题为基准，开关本身不改名。 |
+| `disabled` | 单会话明确关闭，或全局开关关闭且无单会话授权。 |
+| `active` | 继承全局授权且尚无基准，或授权有效且当前标题与基准一致。 |
 | `paused_external` | 手动或其他外部改名导致标题与基准不符。工具拒绝覆盖，用户可重新授权接受当前标题，或直接撤权。 |
 
-1. **授权与撤权**。RPC 严格校验输入，按指挥 ID 与其他元数据写入串行执行。设置就绪后刷新并核实活跃顶层指挥。开启时与工作区摘要、改名工具共用 `isSessionTitleTeamEnabled`。全局关闭、会话未生效或工作区显式禁用均拒绝授权，即使会话显式开启也不能绕过工作区禁用。通过后才探测同宿主 CLI，写入前复查设置。撤权跳过团队模式和 CLI 检查，仅将授权键置为 `null`。写入后仅对再次确认为空闲的活跃指挥调用 `reload()`。未重载时返回 `reloadRequired: true`，保留已写入的授权变更。
+1. **授权与撤权**。RPC 严格校验输入，按指挥 ID 串行写入。设置就绪后核实活跃顶层指挥。开启或恢复时，先用 `isSessionTitleTeamEnabled` 校验团队模式，工作区显式禁用时拒绝授权。探测同宿主 CLI 后复查设置，保存当前标题作为基准，标题本身不变。全局改名开启时记录来源为 `global`，关闭时为 `session`。撤权跳过团队模式和 CLI 检查，全局改名开启时写入 `disabled: true` 防止重新继承，关闭时将授权键置为 `null`。写入后仅对再次确认为空闲的活跃指挥调用 `reload()`。未重载时返回 `reloadRequired: true`，保留已写入的授权变更。
 2. **工具范围**。只为已授权、团队模式生效且 CLI 可用的前台交互式顶层指挥提供 `team_rename_session`。调用时机写在工具描述中，Commander 的 `appendSystemPrompt` 增量为 0 字节。工具只接受 `{ title }`，从调用上下文取得目标会话。标题规范化为单行，拒绝空值、角色前缀、非法控制字符及超过 200 个 UTF-16 码元的标题。每轮最多成功改名一次。
 3. **宿主校验与回读**。`server/session-title.ts` 用 SDK 的 `execCommand` 分参数调用 CLI，关闭 shell。先用 `daemon status` 核对 `serverId` 和守护进程可用性，探测限时 5 秒，按 Paseo home 与宿主缓存成功结果 60 秒、失败结果 15 秒。工具在探测前后核实运行中的指挥、授权和标题，使用相同的 `--home` 执行一次 `agent update --name`，限时 8 秒，不自动重试。回读确认新标题后才更新基准。CLI 无原子条件写入，最后一次检查与实际改名之间仍可能发生并发编辑。
 

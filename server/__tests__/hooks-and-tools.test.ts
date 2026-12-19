@@ -1160,7 +1160,7 @@ test("a confirmed rename patches only the managed baseline, same titles are idem
   assert.deepEqual(Object.keys(patch), [METADATA_KEYS.managedTitle]);
   const { updatedAt } = patch[METADATA_KEYS.managedTitle] as { updatedAt: string };
   assert.equal(new Date(updatedAt).toISOString(), updatedAt);
-  assert.deepEqual(patch[METADATA_KEYS.managedTitle], { version: 1, agentId: current.id, managedTitle: title, updatedAt });
+  assert.deepEqual(patch[METADATA_KEYS.managedTitle], { version: 1, agentId: current.id, managedTitle: title, updatedAt, origin: "session" });
   assert.deepEqual((await execute(title)).structuredContent, { ok: true, changed: false, title });
   expectRenameFailure(await execute(), "turn-limit-reached");
   assert.equal(calls.length, 1);

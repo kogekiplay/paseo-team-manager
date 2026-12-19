@@ -79,6 +79,8 @@
       "enforceDefaultsHint": "仅对显式携带 paseo-team-manager.role 元数据的会话创建生效，自动补齐未传的模型、模式、思考深度与特性选项。",
       "autoArchiveStaleLabel": "自动归档旧子智能体",
       "autoArchiveStaleHint": "每角色仅保留最新 1 个健康空闲热实例，自动归档多余并行副本与已关闭旧子智能体，绝不打断运行中、报错排查或未合入的外部 worktree 会话。",
+      "allowCommanderSessionRenameLabel": "允许指挥随任务改名",
+      "allowCommanderSessionRenameHint": "默认关闭。开启后，所有启用团队模式的指挥会话在同宿主机官方 paseo CLI 可用时，默认授权通过 team_rename_session 随新任务自动更新会话标题；手动改名后仍自动暂停保护，也可在单个指挥会话的「团队状态」面板单独关闭；已有空闲会话可通过上方「重载全部空闲会话」立即生效。",
       "enableFreefallMcpLabel": "启用 Freefall MCP 桌面操作",
       "enableFreefallMcpHint": "可选宿主机开关（默认关闭；关闭时零提示词开销、不注入工具且不启锁定时器）。开启后为 QA 挂载同机跨工作区互斥锁工具 team_desktop_qa_lock 并在名册暴露占用状态，适配 Freefall v0.3.0 官方 outcome 严格校验、安全确认暂停与用户接管停机；按宿主机 OS 动态适配多路并行 QA：Web（bsk/Playwright）与直连移动模拟器（macOS 支持 iOS xcrun simctl + Android adb，Windows/Linux 支持 Android adb；不同设备可并行，同一模拟器/设备须互斥串行）不占桌面锁，宿主机共享桌面 GUI（macOS Freefall MCP background 任务、Windows UIA、Linux AT-SPI/X11/Wayland）独占单槽锁（maxDesktopConcurrency = 1），Frontend/DevOps 仅按需只读观察隔离目标并在忙时避让。",
       "reloadIdleSessionsLabel": "重载全部空闲会话",

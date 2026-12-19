@@ -25,7 +25,7 @@ Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish
 
 In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrapped in quotes by Lazy MCP hosts such as Antigravity. When neither a role label nor role metadata is present, a child title starting with `[advisor]` or another role ID supplies the role for prompt injection.
 
-## Settings and session panel in v0.11.0
+## Settings and session panel in v0.11.1
 
 Team Manager settings now have three tabs. **Team orchestration** groups presets and roles, **Desktop QA** holds automation settings, and **General & maintenance** groups host preferences and cleanup actions. Two-line role cards keep the roster compact. Expand details as needed.
 
@@ -33,13 +33,15 @@ Open `/team` in a Commander session to see its status first. The panel combines 
 
 ### Commander session titles
 
-Renaming is off by default. Turn it on for the current Commander in the team panel. The panel calls `team.set_session_title_management` with `{ agentId, enabled }`. Enabling it saves the current title as a reference in session metadata (`METADATA_KEYS.managedTitle`). It leaves the title itself unchanged.
+The global plugin setting `allowCommanderSessionRename` defaults to `false`. Turn it on to let eligible Commanders rename their sessions as tasks change. The first confirmed rename saves a title for comparison. A session you turn off in the team panel stays off even if you switch the global setting off and back on.
+
+Use the team panel to enable or resume renaming for one session. This saves the current title without changing it. With the global setting on, the session follows that setting. Turning it off globally immediately stops inherited renames. Sessions enabled individually while the global setting was off and existing v0.11.0 grants keep their authorization.
 
 | State | What it means |
 | --- | --- |
-| `disabled` | This session has no valid authorization. |
-| `active` | The current title matches the saved title. The Commander can rename it when team mode and the host CLI are available. |
-| `paused_external` | The title changed outside the tool. Reauthorize to adopt the new title, or turn the feature off to clear the saved reference. |
+| `disabled` | The session is opted out, or it has no applicable authorization. |
+| `active` | The session inherits permission with no saved title yet, or its title matches the saved one. Team mode and the host CLI must be available. |
+| `paused_external` | A manual or external change differs from the saved title. Renaming pauses even with the global setting on. Resume in the panel to accept the new title. |
 
 Only the interactive top-level Commander gets `team_rename_session`. It accepts a title for its own session and allows one successful change per turn. The tool description carries the guidance for choosing a title, so the Commander prompt stays byte-for-byte unchanged.
 
@@ -159,7 +161,7 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v2/workflows.
 
 ## Settings migration
 
-v0.11.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. Title authorization belongs to each Commander session, and the new tabs use the existing settings and model overrides.
+v0.11.1 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 

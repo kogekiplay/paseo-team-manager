@@ -70,7 +70,10 @@ export function canOfferSessionRename(
   homeDir: string,
 ) {
   if (request.purpose !== "interactive" || request.background || request.parentAgentId || isSubagentLabels(request.labels)) return false;
-  if (resolveSessionTitleManagementState(request.title, request.metadata, request.agentId).status !== "active") return false;
+  const state = resolveSessionTitleManagementState(request.title, request.metadata, request.agentId, {
+    allowByDefault: settings.allowCommanderSessionRename === true,
+  });
+  if (state.status !== "active") return false;
   return isSessionTitleTeamEnabled(request, settings, homeDir);
 }
 

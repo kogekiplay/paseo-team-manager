@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { parseManagedSessionTitle } from "../../shared/session-title.ts";
 import { METADATA_KEYS, parseTeamSettings, type TeamSettingsValues } from "../../shared/settings.ts";
-import type { HostPaseoApi } from "../paseo-types.ts";
-import { handleSetSessionTitleManagement } from "../rpc.ts";
+import { canOfferSessionRename } from "../hooks.ts";
+import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import { handleSetSessionTitleManagement, handleWorkspaceTeamState } from "../rpc.ts";
 import { createPaseoCliSessionTitleWriter, managedSessionTitlePatch, type SessionTitleWriter } from "../session-title.ts";
+import { createRenameSessionTool, SessionTitleTurns } from "../tools.ts";
 
 const homeDir = "/Users/fixture";
 const serverId = "srv_local";
@@ -13,17 +16,26 @@ const defaults = { homeDir, env: {}, existsSync: () => false };
 
 function titleAuthorizationFixture(getSettings: () => TeamSettingsValues, teamEnabled = true) {
   const agentId = "commander";
+  type Metadata = NonNullable<HostAgent["metadata"]>;
+  const metadata: Metadata = { ...managedSessionTitlePatch(agentId, "旧标题"), [METADATA_KEYS.teamEnabled]: teamEnabled };
   const agent = {
     id: agentId, title: "手动标题", status: "running", workspaceId: "workspace", cwd: homeDir + "/project",
-    metadata: { ...managedSessionTitlePatch(agentId, "旧标题"), [METADATA_KEYS.teamEnabled]: teamEnabled },
+    metadata, labels: {}, provider: "codex", background: false, parentAgentId: null,
   };
-  const patches: unknown[] = [];
+  const patches: Metadata[] = [];
   const handle = {
     address: { serverId },
-    refresh: async () => ({ agent }),
-    setMetadata: async (patch: object) => { patches.push(patch); },
+    refresh: async () => ({ agent: { ...agent } }),
+    setMetadata: async (patch: Metadata) => {
+      patches.push(patch);
+      agent.metadata = { ...agent.metadata, ...patch };
+      if (patch[METADATA_KEYS.managedTitle] === null) delete agent.metadata[METADATA_KEYS.managedTitle];
+    },
   };
-  const paseo = { agents: { ref: () => handle } } as unknown as HostPaseoApi;
+  const paseo = {
+    agents: { ref: () => handle, list: async () => ({ entries: [{ agent }], pageInfo: { nextCursor: null } }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: agent.cwd }) }) },
+  } as unknown as HostPaseoApi;
   const probes: unknown[] = [];
   const writer: SessionTitleWriter = {
     async probe(id) { probes.push(id); return { available: false, reason: "cli-unavailable" }; },
@@ -33,8 +45,130 @@ function titleAuthorizationFixture(getSettings: () => TeamSettingsValues, teamEn
   const toggle = (enabled: boolean) => handleSetSessionTitleManagement(
     { agentId, enabled }, paseo, () => "ready", writer, getSettings, homeDir,
   );
-  return { toggle, probes, patches, writer };
+  return { toggle, probes, patches, writer, agent, paseo };
 }
+
+function inheritedTitleFixture() {
+  const settings = parseTeamSettings({ allowCommanderSessionRename: true });
+  const f = titleAuthorizationFixture(() => settings);
+  const { agent, paseo, writer } = f;
+  delete agent.metadata[METADATA_KEYS.managedTitle];
+  const titles: string[] = [];
+  writer.probe = async (id) => { f.probes.push(id); return { available: true }; };
+  writer.rename = async ({ title }) => {
+    titles.push(title);
+    agent.title = title;
+    return { ok: true };
+  };
+  const turns = new SessionTitleTurns();
+  const tool = createRenameSessionTool(() => settings, homeDir, writer, () => "ready", turns);
+  const execute = (title: string) => {
+    turns.end(agent.id);
+    return tool.execute({ title }, { agent, paseo, signal: new AbortController().signal });
+  };
+  const offered = () => canOfferSessionRename({
+    ...agent, agentId: agent.id, purpose: "interactive", reason: "create", tools: [], env: {}, mcpServers: {},
+  }, settings, homeDir);
+  const summary = async () => (await handleWorkspaceTeamState(
+    { workspaceId: agent.workspaceId, agentId: agent.id }, paseo, settings, homeDir, [], writer,
+  )).sessionTitleManagement;
+  const baseline = () => parseManagedSessionTitle(agent.metadata, agent.id);
+  return { ...f, settings, titles, execute, offered, summary, baseline };
+}
+
+test("global renaming offers the tool immediately and protects manual edits after the first rename", async () => {
+  const f = inheritedTitleFixture();
+  assert.equal(f.offered(), true);
+  assert.equal((await f.summary())?.status, "active");
+  assert.equal(f.baseline(), null);
+  assert.deepEqual((await f.execute("新任务")).structuredContent, { ok: true, changed: true, title: "新任务" });
+  assert.equal(f.baseline()?.origin, "global");
+  assert.equal(f.baseline()?.managedTitle, "新任务");
+  f.agent.title = "用户改名";
+  assert.equal(f.offered(), false);
+  assert.equal((await f.summary())?.status, "paused_external");
+  assert.partialDeepStrictEqual((await f.execute("另一个任务")).structuredContent, { ok: false, reason: "protected-external-title" });
+  assert.deepEqual(f.titles, ["新任务"]);
+
+  const resumed = await f.toggle(true);
+  assert.equal(resumed.status, "active");
+  assert.equal(resumed.managedTitle, "用户改名");
+  assert.equal(f.baseline()?.origin, "global");
+  assert.equal(f.offered(), true);
+  assert.deepEqual(f.titles, ["新任务"]);
+});
+
+test("turning off global renaming blocks inherited tools immediately but retains session grants", async () => {
+  const f = inheritedTitleFixture();
+  await f.execute("继承授权");
+  await f.execute("新标题");
+  assert.equal(f.baseline()?.origin, "global");
+  f.settings.allowCommanderSessionRename = false;
+  assert.equal(f.offered(), false);
+  assert.equal((await f.summary())?.status, "disabled");
+  assert.partialDeepStrictEqual((await f.execute("无权限")).structuredContent, { ok: false, reason: "not-authorized" });
+  assert.deepEqual(f.titles, ["继承授权", "新标题"]);
+
+  assert.equal((await f.toggle(true)).status, "active");
+  assert.equal(f.baseline()?.origin, "session");
+  f.settings.allowCommanderSessionRename = true;
+  await f.execute("会话授权");
+  assert.equal(f.baseline()?.origin, "session");
+  f.settings.allowCommanderSessionRename = false;
+  assert.equal(f.offered(), true);
+  assert.equal((await f.summary())?.status, "active");
+  await f.execute("保留授权");
+  assert.deepEqual(f.titles, ["继承授权", "新标题", "会话授权", "保留授权"]);
+});
+
+test("a per-session opt-out persists across global toggles without requiring team mode or a CLI", async () => {
+  const f = inheritedTitleFixture();
+  f.settings.enabled = false;
+  const revoked = await f.toggle(false);
+  assert.equal(revoked.ok, true);
+  assert.equal(revoked.status, "disabled");
+  assert.deepEqual(f.probes, []);
+  const saved = f.baseline();
+  assert.ok(saved);
+  assert.deepEqual(f.patches, [{ [METADATA_KEYS.managedTitle]: {
+    agentId: f.agent.id, version: 1, disabled: true, managedTitle: null, updatedAt: saved.updatedAt,
+  } }]);
+  f.settings.enabled = true;
+  for (const global of [true, false, true]) {
+    f.settings.allowCommanderSessionRename = global;
+    assert.equal(f.offered(), false);
+    assert.equal((await f.summary())?.status, "disabled");
+    assert.partialDeepStrictEqual((await f.execute("无权限")).structuredContent, { ok: false, reason: "not-authorized" });
+  }
+  assert.deepEqual(f.titles, []);
+  assert.equal((await f.toggle(true)).status, "active");
+  assert.equal(f.baseline()?.disabled, undefined);
+  assert.equal(f.baseline()?.origin, "global");
+  assert.equal(f.offered(), true);
+});
+
+test("global revocation during a cold probe blocks the first rename", async () => {
+  const f = inheritedTitleFixture();
+  f.writer.probe = async () => {
+    f.settings.allowCommanderSessionRename = false;
+    return { available: true };
+  };
+  assert.partialDeepStrictEqual((await f.execute("无权限")).structuredContent, { ok: false, reason: "not-authorized" });
+  assert.deepEqual(f.titles, []);
+  assert.deepEqual(f.patches, []);
+});
+
+test("the first inherited rename skips an external edit during the probe even without a saved baseline", async () => {
+  const f = inheritedTitleFixture();
+  f.writer.probe = async () => {
+    f.agent.title = "用户的并发编辑";
+    return { available: true };
+  };
+  assert.partialDeepStrictEqual((await f.execute("新任务")).structuredContent, { ok: false, reason: "protected-external-title" });
+  assert.equal(f.agent.title, "用户的并发编辑");
+  assert.deepEqual(f.titles, []);
+  assert.deepEqual(f.patches, []);
+});
 
 for (const [scope, settings] of [
   ["global", { enabled: false }],

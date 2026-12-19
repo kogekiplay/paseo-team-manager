@@ -13,8 +13,14 @@ export interface SessionTitleWriter {
   clearCache(): void;
 }
 
-export function managedSessionTitlePatch(agentId: string, managedTitle: string | null) {
-  const parsed = ManagedSessionTitleSchema.safeParse({ version: 1, agentId, managedTitle, updatedAt: new Date().toISOString() });
+export function managedSessionTitlePatch(
+  agentId: string, managedTitle: string | null, options?: { disabled?: boolean; origin?: "session" | "global" },
+) {
+  const parsed = ManagedSessionTitleSchema.safeParse({
+    version: 1, agentId, managedTitle, updatedAt: new Date().toISOString(),
+    ...(options?.disabled === true ? { disabled: true } : {}),
+    ...(options?.origin !== undefined ? { origin: options.origin } : {}),
+  });
   return parsed.success ? { [METADATA_KEYS.managedTitle]: parsed.data } : null;
 }
 

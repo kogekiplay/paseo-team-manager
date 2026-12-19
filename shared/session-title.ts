@@ -8,6 +8,8 @@ export const ManagedSessionTitleSchema = z.object({
   agentId: z.string().trim().min(1).max(128),
   managedTitle: z.string().max(MAX_SESSION_TITLE_CHARS).nullable(),
   updatedAt: z.string().trim().min(1).max(64),
+  disabled: z.boolean().optional(),
+  origin: z.enum(["session", "global"]).optional(),
 });
 export const SessionTitleManagementStatusSchema = z.enum(["disabled", "active", "paused_external"]);
 export type ManagedSessionTitle = z.infer<typeof ManagedSessionTitleSchema>;
@@ -34,12 +36,17 @@ export function parseManagedSessionTitle(metadata: Metadata, expectedAgentId: st
   return parsed.success && parsed.data.agentId === expectedAgentId ? parsed.data : null;
 }
 
-export function resolveSessionTitleManagementState(title: unknown, metadata: Metadata, agentId: string) {
+export function resolveSessionTitleManagementState(
+  title: unknown, metadata: Metadata, agentId: string, options?: { allowByDefault?: boolean },
+): { status: SessionTitleManagementStatus; managedTitle: string | null; currentTitle: string | null } {
   const managed = parseManagedSessionTitle(metadata, agentId);
+  const allowByDefault = options?.allowByDefault === true;
   const currentTitle = normalizeStoredSessionTitle(title);
-  const managedTitle = normalizeStoredSessionTitle(managed?.managedTitle);
-  const status: SessionTitleManagementStatus = !managed ? "disabled"
-    : currentTitle === managedTitle ? "active" : "paused_external";
+  if (managed?.disabled) return { status: "disabled", managedTitle: null, currentTitle };
+  if (!managed) return { status: allowByDefault ? "active" : "disabled", managedTitle: null, currentTitle };
+  const managedTitle = normalizeStoredSessionTitle(managed.managedTitle);
+  if (managed.origin === "global" && !allowByDefault) return { status: "disabled", managedTitle, currentTitle };
+  const status = currentTitle === managedTitle ? "active" : "paused_external";
   return { status, managedTitle, currentTitle };
 }
 

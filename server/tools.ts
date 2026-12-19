@@ -11,7 +11,8 @@ import {
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import {
-  isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, normalizeStoredSessionTitle, resolveSessionTitleManagementState, sanitizeCommanderSessionTitle,
+  isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, normalizeStoredSessionTitle, parseManagedSessionTitle,
+  resolveSessionTitleManagementState, sanitizeCommanderSessionTitle,
 } from "../shared/session-title.ts";
 import { managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter } from "./session-title.ts";
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
@@ -768,15 +769,22 @@ export function createRenameSessionTool(
       const unavailable = () => fail("commander-unavailable", "当前指挥会话未在运行。");
       const isRunningCommander = (current: PaseoAgent | undefined): current is PaseoAgent =>
         current?.id === agent.id && current.status === "running" && isActiveCommander(current);
-      const checkTitle = (current: PaseoAgent) => {
+      const checkTitle = (current: PaseoAgent, titleBeforeProbe?: string | null) => {
         if (signal?.aborted || !turns.isCurrent(agent.id, turn)) return cancelled();
         if (getStatus() !== "ready") return notReady();
-        if (!isSessionTitleTeamEnabled(current, getSettings(), homeDir)) {
+        const settings = getSettings();
+        if (!isSessionTitleTeamEnabled(current, settings, homeDir)) {
           return fail("team-disabled", "当前会话或工作区的团队模式已关闭。");
         }
-        const state = resolveSessionTitleManagementState(current.title, current.metadata, agent.id);
+        const state = resolveSessionTitleManagementState(current.title, current.metadata, agent.id, {
+          allowByDefault: settings.allowCommanderSessionRename === true,
+        });
         if (state.status === "disabled") return fail("not-authorized", "当前会话未授权自动改名。");
         if (state.status === "paused_external") return fail("protected-external-title", "标题已由外部修改，自动改名已暂停。");
+        // Inherited permission has no saved baseline before the first successful rename.
+        if (titleBeforeProbe !== undefined && state.currentTitle !== titleBeforeProbe) {
+          return fail("protected-external-title", "检查期间标题已由外部修改，已跳过本次改名。");
+        }
         if (state.currentTitle === title) return success(false);
         if (turn.renamed) return fail("turn-limit-reached", "本轮已改名。");
       };
@@ -785,6 +793,7 @@ export function createRenameSessionTool(
         const handle = paseo.agents.ref(agent.id);
         const current = (await handle.refresh())?.agent;
         if (!isRunningCommander(current)) return unavailable();
+        const titleBeforeProbe = normalizeStoredSessionTitle(current.title);
         if (current.workspaceId && paseo.workspaces) {
           const workspace = await paseo.workspaces.ref(current.workspaceId).refresh();
           if (workspaceUnavailable(workspace)) return fail("workspace-unavailable", "当前工作区不可用。");
@@ -800,7 +809,7 @@ export function createRenameSessionTool(
         if (!isRunningCommander(latest) || latest.workspaceId !== current.workspaceId || handle.address?.serverId !== expectedServerId) {
           return unavailable();
         }
-        const finalResult = checkTitle(latest);
+        const finalResult = checkTitle(latest, titleBeforeProbe);
         if (finalResult) return finalResult;
         const result = await sessionTitleWriter.rename({ agentId: agent.id, title, expectedServerId, signal });
         if (!result.ok) return fail(result.reason, result.message);
@@ -809,7 +818,10 @@ export function createRenameSessionTool(
           return fail("write-unconfirmed", "无法确认新标题，未更新管理基准。");
         }
         try {
-          const patch = managedSessionTitlePatch(agent.id, title);
+          const existing = parseManagedSessionTitle(latest.metadata, agent.id);
+          const patch = managedSessionTitlePatch(agent.id, title, {
+            origin: existing && existing.origin !== "global" ? "session" : "global",
+          });
           if (!patch) return fail("metadata-update-failed", "会话标题管理记录无效。");
           await handle.setMetadata(patch);
         } catch {

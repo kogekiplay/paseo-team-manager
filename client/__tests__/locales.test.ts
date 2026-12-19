@@ -416,4 +416,23 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
     }
   });
+
+  it("includes v0.11.1 global allowCommanderSessionRename settings keys in both locales", () => {
+    const v0111Keys = [
+      "settings.general.allowCommanderSessionRenameLabel",
+      "settings.general.allowCommanderSessionRenameHint",
+    ];
+    for (const key of v0111Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    const enHint = en.get("settings.general.allowCommanderSessionRenameHint") ?? "";
+    const zhHint = zhCN.get("settings.general.allowCommanderSessionRenameHint") ?? "";
+    assert.ok(enHint.includes("team_rename_session"));
+    assert.ok(enHint.includes("paseo"));
+    assert.ok(zhHint.includes("team_rename_session"));
+    assert.ok(zhHint.includes("paseo"));
+  });
 });

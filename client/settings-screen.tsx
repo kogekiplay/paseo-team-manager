@@ -140,6 +140,7 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
   return {
     ...rest,
     autoArchiveStaleSubagents: values.autoArchiveStaleSubagents,
+    allowCommanderSessionRename: values.allowCommanderSessionRename,
     desktopQA: { ...values.desktopQA },
     ...(desktopQAOptions !== undefined
       ? { desktopQAOptions: { ...desktopQAOptions } }
@@ -2665,6 +2666,17 @@ function ReadyTeamSettingsContent({
                   void commitImmediate((current) => ({
                     ...current,
                     autoArchiveStaleSubagents,
+                  }))
+                }
+              />
+              <SettingsSwitch
+                label={t("settings.general.allowCommanderSessionRenameLabel")}
+                hint={t("settings.general.allowCommanderSessionRenameHint")}
+                value={localValues.allowCommanderSessionRename}
+                onValueChange={(allowCommanderSessionRename) =>
+                  void commitImmediate((current) => ({
+                    ...current,
+                    allowCommanderSessionRename,
                   }))
                 }
               />
