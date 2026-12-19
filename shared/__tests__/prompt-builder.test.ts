@@ -11,7 +11,13 @@ import { applySessionMemberOverridesToPreset, createDefaultPresets } from "../se
 
 const catalog = [
   { provider: "codex", label: "Codex", enabled: true, status: "ready" as const, defaultModeId: "full-access", modes: [{ id: "full-access", label: "Full Access" }], models: [{ id: "auto/gpt-6.2-sol", label: "Sol", isDefault: true, thinkingOptions: [{ id: "xhigh", label: "XHigh", isDefault: true }] }], controls: [{ type: "select" as const, key: "service_tier", label: "Speed", choices: [{ value: "default", label: "Default" }] }] },
-  { provider: "antigravity", label: "Antigravity", enabled: true, status: "ready" as const, defaultModeId: "full-access", modes: [{ id: "full-access", label: "Full Access" }], models: [{ id: "gemini-4-neon", label: "Neon", isDefault: true, thinkingOptions: [{ id: "high", label: "High", isDefault: true }] }, { id: "gemini-4-hydrogen", label: "Hydrogen", thinkingOptions: [{ id: "medium", label: "Medium", isDefault: true }] }], controls: [] },
+  { provider: "antigravity", label: "Antigravity", enabled: true, status: "ready" as const, defaultModeId: "full-access", modes: [{ id: "full-access", label: "Full Access" }], models: [
+    { id: "gemini-4-neon", label: "Neon", isDefault: true, thinkingOptions: [{ id: "high", label: "High", isDefault: true }] },
+    { id: "gemini-helium", label: "Helium", thinkingOptions: [
+      { id: "low", label: "Low" }, { id: "medium", label: "Medium" },
+      { id: "high", label: "High", isDefault: true }, { id: "xhigh", label: "XHigh" },
+    ] },
+  ], controls: [] },
 ];
 
 test("the commander receives both kinds of ready sync plans without permission changes", () => {
@@ -52,7 +58,7 @@ test("commander marks active and on-demand session overrides without adding perm
 const cwd = "/tmp/dev/projects/paseo-team-manager";
 const workspaceId = "ws-local";
 
-function defaultCommander(astraSupportsMax = false, preset = createDefaultPresets()[0]) {
+function defaultCommander({ astraSupportsMax = false, preset = createDefaultPresets()[0], withHelium = true } = {}) {
   const [codex, antigravity] = catalog;
   const resolvedMembers = resolvePresetMembers(preset, [
     { ...codex, models: [
@@ -63,15 +69,28 @@ function defaultCommander(astraSupportsMax = false, preset = createDefaultPreset
       ] },
       { id: "gpt-6-luna", label: "Luna", thinkingOptions: [{ id: "high", label: "High" }] },
     ] },
-    { ...antigravity, models: [...antigravity.models, { ...antigravity.models[0], id: "gemini-4-carbon", isDefault: false }] },
+    { ...antigravity, models: [
+      ...antigravity.models.filter(({ id }) => withHelium || id !== "gemini-helium"),
+      { ...antigravity.models[0], id: "gemini-4-carbon", isDefault: false },
+    ] },
   ]).resolved;
   const prompt = buildCommanderPrompt({ preset, resolvedMembers, cwd, workspaceId });
   return { preset, prompt };
 }
 
-test("default full-stack prompt fits 2,100 characters with four core roles, three on demand and both advisor models", () => {
+test("the DevOps pool adds at most 117 characters to the single-model Commander prompt", () => {
+  for (const astraSupportsMax of [false, true]) {
+    const single = defaultCommander({ astraSupportsMax, withHelium: false }).prompt;
+    const dual = defaultCommander({ astraSupportsMax }).prompt;
+    assert.ok(single.length <= (astraSupportsMax ? 2160 : 2100), `Commander prompt grew to ${single.length} characters`);
+    assert.match(single, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium"/);
+    assert.ok(dual.length <= single.length + 117, `DevOps pool added ${dual.length - single.length} characters`);
+    assert.match(dual, /运维与部署.*antigravity\/gemini-helium.*"thinkingOptionId":"high".*\n  .*\n  - 候选 2：.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
+  }
+});
+
+test("default full-stack prompt lists four core roles, three on demand and both Advisor and DevOps pools", () => {
   const { preset, prompt } = defaultCommander();
-  assert.ok(prompt.length <= 2100, `Commander prompt grew to ${prompt.length} characters`);
   assert.ok(prompt.includes(`${preset.name}（${preset.id}） 目录\`${cwd}\` 工作区\`${workspaceId}\``));
   assert.match(prompt, /指挥 Commander/);
   assert.match(prompt, /严禁直接修改业务源码.*需求.*只读调研.*契约.*互斥文件边界.*派发.*diff.*测试.*汇报/);
@@ -97,26 +116,24 @@ test("default full-stack prompt fits 2,100 characters with four core roles, thre
     { provider: "codex/gpt-6.3-astra", settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } } },
     { provider: "antigravity/gemini-4-neon", settings: { thinkingOptionId: "high" } },
     { provider: "antigravity/gemini-4-carbon", settings: { thinkingOptionId: "high" } },
+    { provider: "antigravity/gemini-helium", settings: { thinkingOptionId: "high" } },
     { provider: "codex/gpt-6.3-astra", settings: { thinkingOptionId: "medium", features: { service_tier: "default" } } },
   ]);
   assert.match(core, /后端开发.*codex\/gpt-6\.3-astra/);
   assert.match(core, /前端开发.*antigravity\/gemini-4-neon/);
   assert.match(core, /架构顾问.*主模型参数同backend\n  .*\n  - 候选 2：.*antigravity\/gemini-4-carbon/);
-  assert.match(core, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
 });
 
 test("a max-capable Astra gives the advisor independent settings and keeps its Carbon candidate", () => {
-  const { prompt } = defaultCommander(true);
-  assert.ok(prompt.length <= 2160, `Max-capable Commander prompt grew to ${prompt.length} characters`);
+  const { prompt } = defaultCommander({ astraSupportsMax: true });
   assert.match(prompt, /后端开发.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh"/);
   assert.match(prompt, /架构顾问.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*gemini-4-carbon.*"thinkingOptionId":"high"/);
-  assert.match(prompt, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
   assert.doesNotMatch(prompt, /主模型参数同backend/);
 });
 
 test("the Blender Commander separates core and on-demand roles, lookdev and art-director pools and scene write rules", () => {
   const [, modeling] = createDefaultPresets();
-  const { prompt } = defaultCommander(true, modeling);
+  const { prompt } = defaultCommander({ astraSupportsMax: true, preset: modeling });
   const [core, remaining] = prompt.split("### 按需角色");
   const [onDemand, rules] = remaining.split("### 调度与协作");
   const roles = (section: string) => Array.from(section.matchAll(/^- \S+ (\S+) 并行 (\d+)/gm), ([, role, limit]) => [role, Number(limit)]);

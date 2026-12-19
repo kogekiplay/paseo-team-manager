@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import * as ts from "typescript";
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
+import {
+  isAntigravityNativeModel,
+  pickCatalogDefaultModel,
+  resolvePresetMembers,
+} from "../../shared/catalog-defaults.ts";
 import type {
   DesktopQaStatusOutput,
   ProviderCatalogEntry,
@@ -1035,7 +1039,14 @@ describe("semantic model spec pills and model pool helpers", () => {
     ]);
     assert.equal(exhausted, null);
 
-    // Filters retired gemini-3.8-flash and non-native Antigravity models via pickCatalogDefaultModel
+    // Filters retired gemini-3.8-flash, gemini-4-hydrogen, gemini-hydrogen, and non-native Antigravity models
+    assert.equal(isAntigravityNativeModel({ id: "claude-sonnet-4-5" }), false);
+    assert.equal(isAntigravityNativeModel({ id: "gemini-3.8-flash" }), false);
+    assert.equal(isAntigravityNativeModel({ id: "gemini-4-hydrogen" }), false);
+    assert.equal(isAntigravityNativeModel({ id: "gemini-hydrogen" }), false);
+    assert.equal(isAntigravityNativeModel({ id: "gemini-helium" }), true);
+    assert.equal(isAntigravityNativeModel({ id: "gemini-4-neon" }), true);
+
     const antigravityFilteredCatalog: ProviderCatalogEntry[] = [
       {
         provider: "antigravity",
@@ -1047,14 +1058,60 @@ describe("semantic model spec pills and model pool helpers", () => {
         models: [
           { id: "claude-sonnet-4-5", label: "Claude Sonnet", isDefault: true, thinkingOptions: [] },
           { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", thinkingOptions: [] },
+          { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", thinkingOptions: [] },
+          { id: "gemini-hydrogen", label: "Gemini Hydrogen", thinkingOptions: [] },
           { id: "gemini-4-neon", label: "Gemini 4 Neon", thinkingOptions: [] },
         ],
         controls: [],
       },
     ];
+    assert.equal(pickCatalogDefaultModel(antigravityFilteredCatalog[0])?.id, "gemini-4-neon");
     const nativeCandidate = findNextCandidateSpec(antigravityFilteredCatalog, []);
     assert.equal(nativeCandidate?.provider, "antigravity");
     assert.equal(nativeCandidate?.model, "gemini-4-neon");
+    assert.equal(
+      findNextCandidateSpec(antigravityFilteredCatalog, [
+        { provider: "antigravity", model: "gemini-4-neon" },
+      ]),
+      null,
+    );
+
+    const antigravityWithHeliumCatalog: ProviderCatalogEntry[] = [
+      {
+        ...antigravityFilteredCatalog[0],
+        models: [
+          ...antigravityFilteredCatalog[0].models,
+          {
+            id: "gemini-helium",
+            label: "Gemini Helium",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+      },
+    ];
+    const heliumCandidate = findNextCandidateSpec(antigravityWithHeliumCatalog, [
+      { provider: "antigravity", model: "gemini-4-neon" },
+    ]);
+    assert.deepEqual(heliumCandidate, {
+      provider: "antigravity",
+      model: "gemini-helium",
+      thinkingOptionId: "high",
+      modeId: "",
+      features: {},
+    });
+    assert.equal(
+      findNextCandidateSpec(antigravityWithHeliumCatalog, [
+        { provider: "antigravity", model: "gemini-4-neon" },
+        { provider: "antigravity", model: "gemini-helium" },
+      ]),
+      null,
+    );
   });
 
   it("detects unavailable slots and active primary promotion in manual multi-model pools", () => {
@@ -1244,9 +1301,11 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lockedDevops.maxConcurrency, 1);
     assert.equal(lockedDevops.provider, "codex");
     assert.equal(lockedDevops.model, "gpt-6.3-astra");
+    assert.notEqual(lockedDevops.model, "gemini-4-neon");
     assert.equal(lockedDevops.thinkingOptionId, "medium");
     assert.equal(lockedDevops.modeId, "");
     assert.deepEqual(lockedDevops.features, { service_tier: "default" });
+    assert.deepEqual(lockedDevops.additionalModels, []);
 
     const lockedReviewer = locked.members.find((m) => m.roleId === "reviewer");
     const lockedQa = locked.members.find((m) => m.roleId === "qa");
@@ -1289,9 +1348,11 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(lunaDevops.maxConcurrency, 1);
     assert.equal(lunaDevops.provider, "codex");
     assert.equal(lunaDevops.model, "gpt-6.3-astra");
+    assert.notEqual(lunaDevops.model, "gemini-4-neon");
     assert.equal(lunaDevops.thinkingOptionId, "medium");
     assert.equal(lunaDevops.modeId, "");
     assert.deepEqual(lunaDevops.features, { service_tier: "default" });
+    assert.deepEqual(lunaDevops.additionalModels, []);
 
     for (const roleId of ["backend", "reviewer", "qa"] as const) {
       const member = lockedWithLuna.members.find((m) => m.roleId === roleId);
@@ -1329,6 +1390,154 @@ describe("semantic model spec pills and model pool helpers", () => {
     const autoDevops = allAuto.members.find((m) => m.roleId === "devops");
     assert.equal(autoDevops?.enabled, true);
     assert.equal(autoDevops?.maxConcurrency, 1);
+  });
+
+  it("locks default-fullstack devops to Helium + Codex Astra dual-model pool and explorer to Helium while excluding retired Hydrogen", () => {
+    const modernHeliumCatalog: ProviderCatalogEntry[] = [
+      {
+        provider: "antigravity",
+        label: "Antigravity",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "full-access",
+        modes: [{ id: "full-access", label: "Full Access" }],
+        models: [
+          {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            isDefault: true,
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-4-carbon",
+            label: "Gemini 4 Carbon",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-4-hydrogen",
+            label: "Gemini 4 Hydrogen",
+            defaultThinkingOptionId: "medium",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-helium",
+            label: "Gemini Helium",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+        controls: [],
+      },
+      {
+        provider: "codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [{ id: "auto", label: "Auto" }],
+        models: [
+          {
+            id: "gpt-6.3-astra",
+            label: "GPT-6.3 Astra",
+            isDefault: true,
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+              { id: "max", label: "Max" },
+            ],
+          },
+          {
+            id: "gpt-6-luna",
+            label: "GPT-6 Luna",
+            thinkingOptions: [
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High" },
+            ],
+          },
+        ],
+        controls: [
+          {
+            type: "select",
+            key: "service_tier",
+            label: "Speed",
+            defaultValue: "default",
+            choices: [{ value: "default", label: "Normal" }],
+          },
+        ],
+      },
+    ];
+
+    const defaultPreset = DEFAULT_TEAM_SETTINGS.presets[0];
+    const { preset: locked, lockedCount } = lockPresetMembersToHost(
+      defaultPreset,
+      modernHeliumCatalog,
+    );
+    assert.equal(lockedCount, 7);
+    assert.equal(TeamPresetSchema.safeParse(locked).success, true);
+
+    const lockedDevops = locked.members.find((m) => m.roleId === "devops");
+    assert.ok(lockedDevops);
+    assert.equal(lockedDevops.enabled, true);
+    assert.equal(lockedDevops.maxConcurrency, 1);
+    assert.equal(lockedDevops.provider, "antigravity");
+    assert.equal(lockedDevops.model, "gemini-helium");
+    assert.equal(lockedDevops.thinkingOptionId, "high");
+    assert.equal(lockedDevops.modeId, "");
+    assert.deepEqual(lockedDevops.features, {});
+    assert.deepEqual(lockedDevops.additionalModels, [
+      {
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        thinkingOptionId: "medium",
+        modeId: "",
+        features: { service_tier: "default" },
+      },
+    ]);
+
+    const lockedExplorer = locked.members.find((m) => m.roleId === "explorer");
+    assert.ok(lockedExplorer);
+    assert.equal(lockedExplorer.enabled, false);
+    assert.equal(lockedExplorer.maxConcurrency, 3);
+    assert.equal(lockedExplorer.provider, "antigravity");
+    assert.equal(lockedExplorer.model, "gemini-helium");
+    assert.notEqual(lockedExplorer.model, "gemini-4-hydrogen");
+    assert.equal(lockedExplorer.thinkingOptionId, "medium");
+    assert.equal(lockedExplorer.modeId, "");
+    assert.deepEqual(lockedExplorer.features, {});
+    assert.deepEqual(lockedExplorer.additionalModels, []);
+
+    const duplicated = duplicatePreset([locked], locked.id, "Helium Copy");
+    assert.ok(duplicated);
+    const dupDevops = duplicated.created.members.find((m) => m.roleId === "devops");
+    assert.deepEqual(dupDevops?.additionalModels, lockedDevops.additionalModels);
+    assert.notEqual(
+      dupDevops?.additionalModels?.[0]?.features,
+      lockedDevops.additionalModels[0]?.features,
+    );
+
+    const resetAuto = setAllPresetMembersAuto(locked);
+    assert.equal(TeamPresetSchema.safeParse(resetAuto).success, true);
+    const autoDevops = resetAuto.members.find((m) => m.roleId === "devops");
+    assert.equal(autoDevops?.provider, AUTO_PROVIDER);
+    assert.deepEqual(autoDevops?.additionalModels, []);
   });
 
   it("locks all 7 default-3d-modeling roles to host defaults including lookdev and art-director dual-model pools", () => {
@@ -1397,6 +1606,17 @@ describe("semantic model spec pills and model pool helpers", () => {
             thinkingOptions: [
               { id: "medium", label: "Medium" },
               { id: "high", label: "High" },
+            ],
+          },
+          {
+            id: "gemini-helium",
+            label: "Gemini Helium",
+            defaultThinkingOptionId: "high",
+            thinkingOptions: [
+              { id: "low", label: "Low" },
+              { id: "medium", label: "Medium" },
+              { id: "high", label: "High", isDefault: true },
+              { id: "xhigh", label: "Extra High" },
             ],
           },
           {
@@ -1512,7 +1732,8 @@ describe("semantic model spec pills and model pool helpers", () => {
     assert.equal(sceneScout.enabled, false);
     assert.equal(sceneScout.maxConcurrency, 3);
     assert.equal(sceneScout.provider, "antigravity");
-    assert.equal(sceneScout.model, "gemini-4-hydrogen");
+    assert.equal(sceneScout.model, "gemini-helium");
+    assert.notEqual(sceneScout.model, "gemini-4-hydrogen");
     assert.equal(sceneScout.thinkingOptionId, "medium");
     assert.equal(sceneScout.modeId, "");
     assert.deepEqual(sceneScout.features, {});

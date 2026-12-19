@@ -40,14 +40,20 @@ const codex = catalogEntry("codex", [
 const legacyAstraDefault = { ...codex, models: [
   { ...codex.models[1], isDefault: true }, { ...codex.models[0], isDefault: false },
 ] };
+const helium = {
+  id: "gemini-helium", label: "Helium",
+  thinkingOptions: [thinking("low"), thinking("medium"), thinking("high", true), thinking("xhigh")],
+};
 const antigravity = catalogEntry("antigravity", [
   { id: "gemini-4-neon", label: "Neon", isDefault: true, thinkingOptions: [thinking("high", true), thinking("medium"), thinking("xhigh")] },
   { id: "gemini-4-carbon", label: "Carbon", thinkingOptions: [thinking("high", true)] },
   { id: "gemini-4-hydrogen", label: "Hydrogen", thinkingOptions: [thinking("medium", true)] },
   { id: "gemini-4-argon", label: "Argon", thinkingOptions: [thinking("medium", true)] },
+  helium,
   { id: "gemini-3.8-flash", label: "Old Flash", thinkingOptions: [thinking("high", true)] },
   { id: "claude-sonnet", label: "Claude", thinkingOptions: [thinking("high", true)] },
 ]);
+const antigravityWithoutHelium = { ...antigravity, models: antigravity.models.filter(({ id }) => id !== helium.id) };
 const claude = catalogEntry("claude", [
   { id: "claude-sonnet", label: "Sonnet", isDefault: true, thinkingOptions: [thinking("high", true), thinking("medium")] },
   { id: "claude-haiku", label: "Haiku", thinkingOptions: [thinking("low", true)] },
@@ -138,17 +144,39 @@ test("sync restores omitted controlled features to their defaults and preserves 
 
 test("the shared default picker filters retired, foreign and non-selectable models", () => {
   const foreign = { id: "claude-sonnet", isDefault: true };
-  const retired = { id: "gemini-3.8-flash", isDefault: true };
+  const retired = ["gemini-3.8-flash", "gemini-4-hydrogen", "gemini-hydrogen", "auto/Gemini-4.1-Hydrogen"]
+    .map((id) => ({ id, isDefault: true }));
   const hidden = { id: "gemini-hidden", isSelectable: false };
   const native = { id: "gemini-4-carbon" };
   assert.equal(isAntigravityNativeModel(foreign), false);
-  assert.equal(isAntigravityNativeModel(retired), false);
+  for (const model of retired) assert.equal(isAntigravityNativeModel(model), false, model.id);
+  assert.equal(isAntigravityNativeModel(helium), true);
   assert.equal(isAntigravityNativeModel(native), true);
-  assert.equal(pickCatalogDefaultModel({ provider: " Antigravity ", models: [foreign, retired, hidden, native] }), native);
-  assert.equal(pickCatalogDefaultModel({ provider: "antigravity", models: [retired, foreign] }), undefined);
-  assert.equal(pickCatalogDefaultModel({ provider: "other", models: [retired, native] }), native);
+  assert.equal(pickCatalogDefaultModel({ provider: " Antigravity ", models: [foreign, ...retired, hidden, native] }), native);
+  assert.equal(pickCatalogDefaultModel({ provider: "antigravity", models: [...retired, foreign] }), undefined);
+  assert.equal(pickCatalogDefaultModel({ provider: "other", models: [...retired, native] }), native);
   assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["gpt-5.4"] })?.id, "gpt-5.4");
   assert.equal(pickCatalogDefaultModel(codex, { preferredIds: ["auto/gpt-6.2-astra"], excludeHighCost: true })?.id, "auto/gpt-6.2-sol");
+});
+
+test("Hydrogen is excluded from automatic matching but an explicit pin survives until the host removes it", () => {
+  const explorer = createDefaultPresets()[0].members.find(({ roleId }) => roleId === "explorer");
+  assert.ok(explorer);
+  for (const id of ["gemini-4-hydrogen", "gemini-hydrogen"]) {
+    const host = catalogEntry("antigravity", [{ id, label: "Hydrogen", isDefault: true, thinkingOptions: [] }]);
+    assert.equal(pickCatalogDefaultModel(host, { preferredIds: [id] }), undefined);
+    assert.equal(resolveRoleFromCatalog("explorer", [host]), null);
+    assert.deepEqual(resolveTeamMember(explorer, [host]).resolvedPool, []);
+
+    const pinned = TeamMemberSchema.parse({ ...explorer, provider: "antigravity", model: id });
+    const explicit = resolveTeamMember(pinned, [host]);
+    assert.equal(explicit.status, "explicit");
+    assert.equal(explicit.member.model, id);
+    const fallback = resolveTeamMember(pinned, [{ ...host, models: [antigravity.models[0], helium] }]);
+    assert.equal(fallback.status, "fallback-host");
+    assert.equal(fallback.member.model, "gemini-helium");
+    assert.equal(fallback.configured.model, id);
+  }
 });
 
 test("high-cost protection applies to Fable and Astra versions older than 6.3 or unknown", () => {
@@ -217,10 +245,12 @@ test("ordinary roles use Sol on legacy Codex even when Astra is the catalog defa
     }], role);
   }
   assert.deepEqual(byRole.get("devops")?.resolvedPool, [{
+    provider: "antigravity", model: "gemini-helium", thinkingOptionId: "high", modeId: "", features: {},
+  }, {
     provider: "codex", model: "auto/gpt-6.2-sol", thinkingOptionId: "high", modeId: "", features: { service_tier: "default" },
   }]);
   assert.deepEqual([byRole.get("backend")?.member.features, byRole.get("frontend")?.member.features], [{ service_tier: "default" }, {}]);
-  assert.deepEqual([byRole.get("frontend")?.member.model, byRole.get("explorer")?.member.model], ["gemini-4-neon", "gemini-4-hydrogen"]);
+  assert.deepEqual([byRole.get("frontend")?.member.model, byRole.get("explorer")?.member.model], ["gemini-4-neon", "gemini-helium"]);
   assert.equal(byRole.get("frontend")?.member.thinkingOptionId, "high");
   assert.deepEqual(byRole.get("advisor")?.resolvedPool.map(({ model, thinkingOptionId }) => [model, thinkingOptionId]), [
     ["auto/gpt-6.2-astra", "xhigh"], ["gemini-4-carbon", "high"],
@@ -231,7 +261,7 @@ test("ordinary roles use Sol on legacy Codex even when Astra is the catalog defa
     assert.equal(item.member.modeId, "");
   }
   const serialized = JSON.stringify(resolved.filter(({ member }) => member.roleId !== "advisor"));
-  assert.doesNotMatch(serialized, /astra|fable|gemini-3\.8-flash|claude/i);
+  assert.doesNotMatch(serialized, /astra|fable|gemini-3\.8-flash|hydrogen|claude/i);
 });
 
 test("Blender roles and aliases resolve ordered pools on modern, legacy and Claude-only hosts", () => {
@@ -275,11 +305,11 @@ test("Blender roles and aliases resolve ordered pools on modern, legacy and Clau
     modeler: [astra], lookdev: [astra, neon], rigger: [astra], concept: [neon],
     "art-director": [["codex", "gpt-6.3-astra", "max", ""], carbon],
     exporter: [["codex", "gpt-6-luna", "high", ""]],
-    "scene-scout": [["antigravity", "gemini-4-hydrogen", "medium", ""]],
+    "scene-scout": [["antigravity", "gemini-helium", "medium", ""]],
   });
 
   const legacyCodex = { ...codex, models: codex.models.slice(0, 3) };
-  const legacyGemini = { ...antigravity, models: antigravity.models.filter(({ id }) => !/neon|hydrogen/.test(id)) };
+  const legacyGemini = { ...antigravity, models: antigravityWithoutHelium.models.filter(({ id }) => !id.includes("neon")) };
   const sol = ["codex", "auto/gpt-6.2-sol", "xhigh", ""];
   checkPools([legacyCodex, legacyGemini], {
     modeler: [sol], lookdev: [sol, carbon], rigger: [sol], concept: [carbon],
@@ -317,29 +347,63 @@ test("Blender matching allows legacy Astra only in the visual advisor pool and n
   for (const { member, resolvedPool } of resolvePresetMembers(preset, [premium]).resolved) {
     assert.deepEqual(resolvedPool.map(({ model }) => model), member.roleId === "art-director" ? ["auto/gpt-6.2-astra"] : []);
   }
-  const argonOnly = { ...antigravity, models: antigravity.models.filter(({ id }) => !id.includes("hydrogen")) };
-  assert.equal(resolveRoleFromCatalog("exporter", [premium, antigravity])?.model, "gemini-4-hydrogen");
-  assert.equal(resolveRoleFromCatalog("exporter", [premium, argonOnly])?.model, "gemini-4-argon");
+  assert.equal(resolveRoleFromCatalog("exporter", [premium, antigravity])?.model, "gemini-helium");
+  assert.equal(resolveRoleFromCatalog("exporter", [premium, antigravityWithoutHelium])?.model, "gemini-4-argon");
 });
 
-test("DevOps and its aliases prefer Codex Astra 6.3 with medium thinking and inherit the host mode", () => {
+test("DevOps and its aliases prefer Helium high followed by Astra 6.3 medium and inherit the host mode", () => {
   const [,,, devops] = createDefaultPresets()[0].members;
+  const primary = { provider: "antigravity", model: "gemini-helium", thinkingOptionId: "high", modeId: "", features: {} };
+  const neonAndCarbon = { ...antigravity, models: antigravity.models.slice(0, 2) };
   for (const prefix of ["", "auto/"]) {
     const models = ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"].map((id) => ({
       id: prefix + id, label: id, isDefault: id === "gpt-6-luna",
       thinkingOptions: [thinking("xhigh", true), thinking("medium"), thinking("high")],
     }));
-    const providers = [antigravity, claude, { ...codex, models }];
-    const expected = {
+    const hostCodex = { ...codex, models };
+    const astra = {
       provider: "codex", model: prefix + "gpt-6.3-astra", thinkingOptionId: "medium", modeId: "", features: { service_tier: "default" },
     };
-    for (const roleId of ["devops", "ops", " OPS ", "deploy", "sre", "release", "infra"]) {
-      const result = resolveTeamMember({ ...devops, roleId, modeId: "full-access" }, providers);
-      assert.equal(result.status, "auto-matched", roleId);
-      assert.deepEqual(result.resolvedPool, [expected], roleId);
-      assert.deepEqual(getMemberModelSpecs(result.member), [expected], roleId);
+    for (const [providers, expected] of [
+      [[hostCodex, claude, antigravity], [primary, astra]],
+      [[neonAndCarbon, hostCodex], [astra]],
+      [[{ ...antigravity, enabled: false }, hostCodex], [astra]],
+      [[antigravity], [primary]],
+      [[hostCodex], [astra]],
+    ] as const) {
+      for (const roleId of ["devops", "ops", " OPS ", "deploy", "sre", "release", "infra"]) {
+        const result = resolveTeamMember({ ...devops, roleId, modeId: "full-access" }, providers);
+        assert.equal(result.status, "auto-matched", roleId);
+        assert.deepEqual(result.resolvedPool, expected, roleId);
+        assert.deepEqual(getMemberModelSpecs(result.member), expected, roleId);
+        assert.deepEqual(resolveRoleFromCatalog(roleId, providers), expected[0], roleId);
+      }
     }
-    assert.deepEqual(resolveRoleFromCatalog("devops", [{ ...codex, models, controls: [] }]), { ...expected, features: {} });
+    assert.deepEqual(resolveRoleFromCatalog("devops", [{ ...hostCodex, controls: [] }]), { ...astra, features: {} });
+  }
+});
+
+test("DevOps honors supported thinking overrides and an automatic session override fixes the pool to one model", () => {
+  const [preset] = createDefaultPresets();
+  const providers = [antigravity, codex];
+  const locked = applySessionMemberOverridesToPreset(preset, {
+    devops: { provider: "auto", model: "", thinkingOptionId: "xhigh" },
+  });
+  const expected = { provider: "antigravity", model: "gemini-helium", thinkingOptionId: "xhigh", modeId: "", features: {} };
+  assert.deepEqual(resolveTeamMember(locked.members[3], providers).resolvedPool, [expected]);
+  assert.deepEqual(resolveRoleFromCatalog("devops", providers, { preferredThinking: "xhigh" }), expected);
+  assert.equal(resolveRoleFromCatalog("devops", providers, { preferredThinking: "max" })?.thinkingOptionId, "high");
+});
+
+test("DevOps falls back to the regular Claude or generic Codex default when neither pool target matches", () => {
+  const [,,, devops] = createDefaultPresets()[0].members;
+  const generic = catalogEntry("codex", codex.models.filter(({ id }) => id === "gpt-5.4"));
+  for (const [providers, expected] of [
+    [[claude], { provider: "claude", model: "claude-sonnet", thinkingOptionId: "medium", modeId: "", features: {} }],
+    [[generic], { provider: "codex", model: "gpt-5.4", thinkingOptionId: "high", modeId: "", features: {} }],
+  ] as const) {
+    assert.deepEqual(resolveRoleFromCatalog("devops", providers), expected);
+    assert.deepEqual(resolveTeamMember(devops, providers).resolvedPool, [expected]);
   }
 });
 
@@ -355,6 +419,7 @@ test("DevOps selects the newest Astra across standard routes and honors explicit
 });
 
 test("DevOps prefers medium, high, then xhigh on modern Astra and the legacy host's Sol fallback", () => {
+  const [,,, devops] = createDefaultPresets()[0].members;
   for (const model of ["gpt-6.3-astra", "auto/gpt-6.2-sol"]) {
     const alternatives = codex.models
       .filter(({ id }) => id !== model)
@@ -364,9 +429,12 @@ test("DevOps prefers medium, high, then xhigh on modern Astra and the legacy hos
     ] as const) {
       const thinkingOptions = [thinking("low", true), ...choices.map((choice) => thinking(choice))];
       const models = [...alternatives, { id: model, label: model, thinkingOptions }];
-      assert.deepEqual(resolveRoleFromCatalog("devops", [{ ...codex, models }]), {
+      const providers = [{ ...codex, models }];
+      const spec = {
         provider: "codex", model, thinkingOptionId: expected, modeId: "", features: { service_tier: "default" },
-      });
+      };
+      assert.deepEqual(resolveRoleFromCatalog("devops", providers), spec);
+      assert.deepEqual(resolveTeamMember(devops, providers).resolvedPool, [spec]);
     }
   }
 });
@@ -399,7 +467,7 @@ test("without eligible Codex, DevOps uses regular defaults from Claude, Antigrav
     { id: "foo-model", label: "Foo", isDefault: true, thinkingOptions: [thinking("high", true), thinking("medium")] },
   ]);
   const hostClaude = { ...claude, models: [...claude.models].reverse() };
-  const hostAntigravity = { ...antigravity, models: [...antigravity.models].reverse() };
+  const hostAntigravity = { ...antigravity, models: [...antigravityWithoutHelium.models].reverse() };
   assert.deepEqual(resolveRoleFromCatalog("devops", [other, hostAntigravity, hostClaude, blockedCodex]), {
     provider: "claude", model: "claude-sonnet", thinkingOptionId: "medium", modeId: "", features: {},
   });
@@ -485,6 +553,65 @@ test("Codex main roles and the advisor select the newest compatible Astra across
   }
 });
 
+test("Helium roles prefer the host ID, then the newest selectable version in the family", () => {
+  const versioned = [
+    { ...helium, id: "gemini-4-helium" }, { ...helium, id: "auto/gemini-4.1-helium" },
+    { ...helium, id: "gemini-5-helium", isSelectable: false },
+  ];
+  const host = catalogEntry("antigravity", [...antigravityWithoutHelium.models, ...versioned]);
+  for (const role of ["devops", "explorer", "scene-scout", "exporter"]) {
+    assert.equal(resolveRoleFromCatalog(role, [{ ...host, models: [...host.models, helium] }])?.model, helium.id, role);
+    assert.equal(resolveRoleFromCatalog(role, [host])?.model, "auto/gemini-4.1-helium", role);
+  }
+});
+
+test("Helium thinking follows each role's preference when the host offers fewer levels", () => {
+  for (const [choices, devops, scout, exporter] of [
+    [["low", "medium"], "medium", "medium", "medium"],
+    [["low", "high"], "high", "low", "high"],
+    [["low"], "low", "low", "xhigh"],
+  ] as const) {
+    const thinkingOptions = [thinking("xhigh", true), ...choices.map((id) => thinking(id))];
+    const host = catalogEntry("antigravity", [{ ...helium, thinkingOptions }]);
+    for (const [roleId, expected] of Object.entries({ devops, explorer: scout, "scene-scout": scout, exporter })) {
+      assert.equal(resolveRoleFromCatalog(roleId, [host])?.thinkingOptionId, expected, roleId);
+    }
+  }
+});
+
+test("lightweight roles use Helium before Argon and skip retired Hydrogen on Antigravity", () => {
+  const members = createDefaultPresets().flatMap(({ members }) => members);
+  for (const roleId of ["explorer", "scene-scout", "exporter"]) {
+    const member = members.find((candidate) => candidate.roleId === roleId);
+    assert.ok(member);
+    const fallbackProviders = roleId === "exporter" ? [] : [codex, claude];
+    for (const [entry, model, thinkingOptionId] of [
+      [antigravity, "gemini-helium", roleId === "exporter" ? "high" : "medium"],
+      [antigravityWithoutHelium, "gemini-4-argon", "medium"],
+    ] as const) {
+      const providers = [...fallbackProviders, entry];
+      const spec = { provider: "antigravity", model, thinkingOptionId, modeId: "", features: {} };
+      assert.deepEqual(resolveRoleFromCatalog(roleId, providers), spec, roleId);
+      assert.deepEqual(resolveTeamMember(member, providers).resolvedPool, [spec], roleId);
+    }
+  }
+});
+
+test("lightweight roles try the next preferred provider before a regular Neon or Sonnet default", () => {
+  const neon = { ...antigravity, models: [antigravity.models[0]] };
+  const sonnet = { ...claude, models: [claude.models[0]] };
+  for (const roleId of ["explorer", "scene-scout"]) {
+    assert.equal(resolveRoleFromCatalog(roleId, [neon, codex, claude])?.model, "claude-haiku", roleId);
+    assert.equal(resolveRoleFromCatalog(roleId, [neon, sonnet, codex])?.model, "auto/gpt-6-luna", roleId);
+    assert.equal(resolveRoleFromCatalog(roleId, [sonnet, neon])?.model, "gemini-4-neon", roleId);
+  }
+  const genericCodex = catalogEntry("codex", codex.models.filter(({ id }) => id === "gpt-5.4"));
+  assert.equal(resolveRoleFromCatalog("exporter", [antigravity, claude, genericCodex])?.model, "gpt-5.4");
+  assert.equal(resolveRoleFromCatalog("exporter", [antigravity, claude])?.model, "claude-haiku");
+  assert.equal(resolveRoleFromCatalog("exporter", [antigravity, sonnet])?.model, "gemini-helium");
+  assert.equal(resolveRoleFromCatalog("exporter", [neon, sonnet])?.model, "claude-sonnet");
+});
+
 test("lightweight roles fall back from Luna to Terra, Sol and then Astra 6.3 on Codex", () => {
   const preferredIds = ["auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.2-sol", "gpt-6.3-astra"];
   for (const [index, preferredId] of preferredIds.entries()) {
@@ -498,6 +625,7 @@ test("lightweight roles fall back from Luna to Terra, Sol and then Astra 6.3 on 
 });
 
 test("the advisor falls back to the preferred ready provider's affordable model", () => {
+  assert.equal(resolveRoleFromCatalog("advisor", [legacyAstraDefault, antigravity])?.model, "gemini-4-carbon");
   assert.deepEqual(resolveRoleFromCatalog("advisor", [codex]), {
     provider: "codex", model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh", modeId: "", features: { service_tier: "default" },
   });

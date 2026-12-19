@@ -4,7 +4,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 
 ## Features
 
-- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. DevOps prefers the latest Codex Astra 6.3+ with `medium` thinking. Blender's `exporter` keeps its own lightweight preferences.
+- **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.10.1, DevOps prefers Gemini Helium with Codex Astra as its second choice. Explorer, `scene-scout` and `exporter` prefer Helium when using Antigravity.
 - **Optional desktop control** — [Delegate desktop tasks to QA](#optional-desktop-control) using tools available on the Paseo host. This feature is off by default.
 - **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
@@ -18,7 +18,7 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-In the v0.9.0 full-stack test with Freefall disabled, both Advisor models are ready and DevOps uses Astra at `medium`. When Astra supports up to `xhigh`, the Commander prompt measures 2,061 characters (limit 2,100), down from 3,440 in v0.5.6. When Astra supports `max`, the Advisor has its own settings and the prompt measures 2,160 characters (limit 2,160). With an empty catalog and an Antigravity caller, the same preset takes 1,739 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
+In the v0.10.1 full-stack test with Freefall disabled and both the Advisor and DevOps pools available, the Commander prompt measures 2,178 characters when Astra supports up to `xhigh` and 2,277 when it supports `max`. The DevOps pool adds 117 characters compared with the same catalog without Helium. With an empty catalog and an Antigravity caller, the same preset takes 1,739 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
 
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
@@ -33,16 +33,18 @@ The built-in `default-fullstack` preset has seven roles. Backend (`backend`), Fr
 | Backend | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
 | Frontend | `auto` host-adaptive | host-adaptive | Inherited | 2 |
 | Advisor | Latest Codex Astra (such as `codex/gpt-6.3-astra`), then `antigravity/gemini-4-carbon` | Astra prefers `max`, then `xhigh`, then `high`. Carbon prefers `high`, then `medium`. | Inherited | 2 |
-| DevOps and Deployment | Latest Codex Astra 6.3+, then latest Sol | `medium`, then `high`, then `xhigh` | Inherited | 1 |
+| DevOps and Deployment | `antigravity/gemini-helium`, then `codex/gpt-6.3-astra` or newer (Sol on older hosts) | Helium `high` → `medium` → `low`. Codex `medium` → `high` → `xhigh`. | Inherited | 1 |
 | Reviewer | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 2 |
 | QA | Codex Astra 6.3 or later, then Sol | `xhigh` when supported | Inherited | 3 |
-| Explorer | `auto` host-adaptive | host-adaptive | Inherited | 3 |
+| Explorer | Antigravity Helium → Argon, then Claude Haiku or Codex Luna / Terra | `medium` → `low` → `high` | Inherited | 3 |
 
 Team Manager v0.5.8 keeps `gpt-6.3-astra` as the default Codex model for Backend, Reviewer, and QA. On the same Plus or Pro plan or an eligible Business seat, the included usage available at Standard speed is about 3× as much with GPT-6.3 Astra as with GPT-6.2 Astra. [OpenAI Work and Codex usage guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
 
-The default preset stores `provider: "auto"` and resolves each role against the host's ready provider catalog. Versioned preferences choose the highest selectable version in the preferred family across direct and `auto/` routes. When Codex has no selectable Astra 6.3 or later, the primary Codex roles try the `gpt-6.2-sol` family. Frontend prefers Antigravity Neon, and Explorer prefers Antigravity Hydrogen or Argon, or Luna or Terra on Codex. Ordinary automatic matching filters out Fable and Astra versions older than 6.3 or unknown, even when one is the provider default. On-demand roles can be made Core in team settings.
+The default preset stores `provider: "auto"` and resolves each role against the host's ready provider catalog. Versioned preferences choose the highest selectable version in the preferred family across direct and `auto/` routes. When Codex has no selectable Astra 6.3 or later, the primary Codex roles try the `gpt-6.2-sol` family. Frontend prefers Antigravity Neon. A Helium preference checks `gemini-helium` first, then versioned models such as `gemini-4-helium`. Ordinary automatic matching filters out Fable and Astra versions older than 6.3 or unknown, even when one is the provider default. On-demand roles can be made Core in team settings.
 
-DevOps and its aliases (`ops`, `sre`, `deploy`, `release`, `infra`) choose the latest Codex Astra 6.3+ across direct and `auto/` routes, even when Luna or Terra is available. Older hosts fall back to the latest Codex Sol, such as `auto/gpt-6.2-sol`. If Codex has no eligible model, DevOps tries the regular catalog default from Claude, then Antigravity, then another ready provider. DevOps no longer gives Luna, Terra, Haiku, Hydrogen or Argon priority. A supported explicit thinking level takes precedence over `medium` → `high` → `xhigh`. Automatic matching leaves permissions to the host and adds `service_tier: "default"` only when supported.
+DevOps and its aliases (`ops`, `sre`, `deploy`, `release`, `infra`) use an ordered pool. The primary model is `antigravity/gemini-helium` at `high`. Candidate 2 is `codex/gpt-6.3-astra` or newer at `medium`, with `service_tier: "default"` when supported. This Codex slot falls back to the latest Sol, such as `auto/gpt-6.2-sol`. A supported explicit thinking level takes precedence in either slot.
+
+DevOps keeps only the available slots. For example, a host with Neon, Carbon and Astra but no Helium uses Astra alone. If neither slot matches, DevOps tries the regular catalog default from Codex, Claude, Antigravity and then any other ready provider, in that order.
 
 DevOps builds, packages, releases, and deploys after explicit acceptance and a deployment target are provided. Its default limit of one keeps deployments serial within each Commander session.
 
@@ -55,14 +57,16 @@ Choose **3D 建模团队** (`default-3d-modeling`) in the Composer or run `/team
 | `modeler` | Core | Build geometry, topology and geometry nodes with `bpy` | Codex Astra 6.3+, then Sol · `xhigh` | 2 |
 | `lookdev` | Core | Set up UVs, PBR materials, lighting and renders | Codex Astra 6.3+ or Sol · `xhigh`, with Antigravity Neon or Carbon · `high` as candidate 2 | 2 |
 | `art-director` | Core | Review proportions, silhouettes, lighting and composition read-only | Latest Codex Astra · `max` → `xhigh` → `high`, with Antigravity Carbon · `high` as candidate 2 | 2 |
-| `exporter` | Core | Clean up, check budgets, pack textures and validate exports | Codex Luna → Terra → Sol → Astra 6.3+ · `high`, then Claude Haiku or Antigravity Hydrogen / Argon | 1 |
+| `exporter` | Core | Clean up, check budgets, pack textures and validate exports | Codex Luna → Terra → Sol → Astra 6.3+ · `high`, then Claude Haiku or Antigravity Helium → Argon | 1 |
 | `rigger` | On demand | Rig, weight and animate the model or camera | Codex Astra 6.3+, then Sol · `xhigh` | 1 |
 | `concept` | On demand | Prepare reference views, proportions and color palettes | Antigravity Neon, then Carbon · `high` | 2 |
-| `scene-scout` | On demand | Inspect data-blocks, hierarchy, textures and face counts read-only | Antigravity Hydrogen / Argon · `medium`, then Claude Haiku or Codex Luna / Terra | 3 |
+| `scene-scout` | On demand | Inspect data-blocks, hierarchy, textures and face counts read-only | Same as Explorer. Antigravity Helium → Argon · `medium`, then Claude Haiku or Codex Luna / Terra | 3 |
 
 `lookdev` and its aliases (`shading`, `lighting`, `material`, `render`, `renderer`) prefer `codex/gpt-6.3-astra` or newer with `xhigh` thinking and `service_tier: "default"` when supported. On older hosts, the Codex slot skips high-cost Astra 6.2 and tries `gpt-6.2-sol`. The second slot prefers `antigravity/gemini-4-neon`, then `gemini-4-carbon`, with `high` thinking. If only one slot matches, it becomes the sole model. If neither matches, the role accepts any regular catalog match without a warning.
 
-`exporter` and its aliases (`tech-artist`, `export`, `asset-qa`, `packaging`) keep an independent lightweight policy. They prefer Codex Luna with `high` thinking. If Codex is unavailable, they try Claude Haiku, then Antigravity Hydrogen or Argon. Thinking falls back from `high` to `medium` to `xhigh`.
+Explorer and `scene-scout` try Claude Haiku if Antigravity has neither Helium nor Argon. They then try Codex Luna, Terra, Sol and Astra 6.3+ before accepting a provider's regular default.
+
+`exporter` and its aliases (`tech-artist`, `export`, `asset-qa`, `packaging`) prefer Codex Luna with `high` thinking. If Codex is unavailable, they try Claude Haiku, then Antigravity `gemini-helium` at `high`, then `gemini-4-argon`. Thinking falls back from `high` to `medium` to `xhigh`.
 
 **Only one writer may touch the same live Blender scene or `.blend` file at a time.** The Commander schedules modeling and material edits in sequence. Parallel writers produce separate `bpy` scripts or asset files for sequential integration with Append or Link. The read-only roles can review renders and inspect data-blocks in parallel. These instructions guide dispatch. The plugin does not lock Blender or its files.
 
@@ -174,7 +178,7 @@ Auto-match and fallback inherit Paseo's session permission defaults. When the ca
 
 The create and open hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. On Paseo 0.18.x, the create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Paseo 0.17.1 uses directory policy when the request has no workspace ID. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. A role session can inherit enablement from its parent Commander unless it explicitly opts out.
 
-The host provider catalog caches up to 32 directory scopes and invalidates them when providers change. Automatic selection filters retired Gemini Flash entries and foreign models in Antigravity. When a role has no resolved model, the Commander receives instructions to discover one through `list_providers` and `list_models`.
+The host provider catalog caches up to 32 directory scopes and invalidates them when providers change. Automatic selection excludes `gemini-3.8-flash` and all Gemini Hydrogen versions, including `gemini-hydrogen` and `gemini-4-hydrogen`. Antigravity also excludes foreign models from automatic selection. An explicit pin remains valid while the host still offers that model. When a role has no resolved model, the Commander receives instructions to discover one through `list_providers` and `list_models`.
 
 ## Parallel dispatch and worktrees
 

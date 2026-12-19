@@ -36,7 +36,7 @@ interface PreferredPoolTarget {
 interface RolePreferences {
   providers: string[];
   preferredPoolTargets?: PreferredPoolTarget[];
-  preferClaudeHaiku?: boolean;
+  preferredModelsByProvider?: Record<string, string[]>;
   modelIds: string[];
   thinkingIds: string[];
 }
@@ -88,7 +88,12 @@ const CODEX_LIGHT_FIRST_MODEL_IDS = [
   "gpt-6-luna", "auto/gpt-6-luna", "gpt-6.1-terra", "auto/gpt-6.1-terra",
   ...CODEX_SOL_MODEL_IDS, ...CODEX_ASTRA_MODEL_IDS,
 ];
-const ANTIGRAVITY_LIGHT_MODEL_IDS = ["gemini-4-hydrogen", "gemini-4-argon"];
+const ANTIGRAVITY_HELIUM_MODEL_IDS = ["gemini-helium", "gemini-4-helium"];
+const ANTIGRAVITY_LIGHT_MODEL_IDS = [...ANTIGRAVITY_HELIUM_MODEL_IDS, "gemini-4-argon"];
+const LIGHT_MODEL_IDS_BY_PROVIDER = {
+  antigravity: ANTIGRAVITY_LIGHT_MODEL_IDS,
+  claude: ["claude-haiku"],
+};
 
 const CODEX_MAIN_PREFERENCES: RolePreferences = {
   providers: ["codex", "claude", "antigravity"],
@@ -137,20 +142,32 @@ const ADVISOR_PREFERENCES: RolePreferences = {
 
 const DEVOPS_PREFERENCES: RolePreferences = {
   providers: ["codex", "claude", "antigravity"],
-  modelIds: [...CODEX_ASTRA_MODEL_IDS, ...CODEX_SOL_MODEL_IDS],
+  preferredPoolTargets: [
+    {
+      provider: "antigravity",
+      modelIds: ANTIGRAVITY_HELIUM_MODEL_IDS,
+      thinkingIds: ["high", "medium", "low"],
+    },
+    {
+      provider: "codex",
+      modelIds: [...CODEX_ASTRA_MODEL_IDS, ...CODEX_SOL_MODEL_IDS],
+      thinkingIds: ["medium", "high", "xhigh"],
+    },
+  ],
+  modelIds: [...ANTIGRAVITY_HELIUM_MODEL_IDS, ...CODEX_ASTRA_MODEL_IDS, ...CODEX_SOL_MODEL_IDS],
   thinkingIds: ["medium", "high", "xhigh"],
 };
 
 const EXPORTER_PREFERENCES: RolePreferences = {
   providers: ["codex", "claude", "antigravity"],
-  preferClaudeHaiku: true,
+  preferredModelsByProvider: LIGHT_MODEL_IDS_BY_PROVIDER,
   modelIds: [...CODEX_LIGHT_FIRST_MODEL_IDS, ...ANTIGRAVITY_LIGHT_MODEL_IDS],
   thinkingIds: ["high", "medium", "xhigh"],
 };
 
 const EXPLORER_PREFERENCES: RolePreferences = {
   providers: ["antigravity", "claude", "codex"],
-  preferClaudeHaiku: true,
+  preferredModelsByProvider: { ...LIGHT_MODEL_IDS_BY_PROVIDER, codex: CODEX_LIGHT_FIRST_MODEL_IDS },
   modelIds: [...ANTIGRAVITY_LIGHT_MODEL_IDS, ...CODEX_LIGHT_FIRST_MODEL_IDS],
   thinkingIds: ["medium", "low", "high"],
 };
@@ -177,7 +194,7 @@ const DEFAULT_PREFERENCES: RolePreferences = {
   modelIds: [],
   thinkingIds: ["xhigh", "high", "medium"],
 };
-const RETIRED_FLASH_MODEL = /gemini-3\.8-flash/i;
+const RETIRED_ANTIGRAVITY_MODEL = /gemini-3\.8-flash|gemini(?:-\d+(?:\.\d+)*)?-hydrogen/i;
 
 export function isHighCostModelId(modelId: string): boolean {
   if (/fable/i.test(modelId)) return true;
@@ -191,7 +208,7 @@ function canonicalProvider(provider: string): string {
 }
 
 export function isAntigravityNativeModel(model: Pick<ProviderCatalogModel, "id">): boolean {
-  return /gemini/i.test(model.id) && !RETIRED_FLASH_MODEL.test(model.id) && !/claude/i.test(model.id);
+  return /gemini/i.test(model.id) && !RETIRED_ANTIGRAVITY_MODEL.test(model.id) && !/claude/i.test(model.id);
 }
 
 function splitModelId(id: string) {
@@ -254,7 +271,7 @@ type CatalogModels<Model> = { provider: string; models?: readonly Model[] };
 function catalogDefaultCandidates<Model extends CatalogDefaultModel>(entry: CatalogModels<Model>, excludeHighCost: boolean): Model[] {
   const antigravity = canonicalProvider(entry.provider) === "antigravity";
   return (entry.models ?? []).filter((model) =>
-    model.isSelectable !== false && !RETIRED_FLASH_MODEL.test(model.id) &&
+    model.isSelectable !== false && !RETIRED_ANTIGRAVITY_MODEL.test(model.id) &&
     (!antigravity || isAntigravityNativeModel(model)) && (!excludeHighCost || !isHighCostModelId(model.id)));
 }
 
@@ -300,11 +317,16 @@ function isReady(entry: ProviderCatalogEntry): boolean {
 function chooseEntry(preferences: RolePreferences, providers: readonly ProviderCatalogEntry[]): ProviderCatalogEntry | null {
   const available = providers.filter((entry) => isReady(entry) &&
     pickCatalogDefaultModel(entry, { excludeHighCost: true }) !== undefined);
+  let fallback: ProviderCatalogEntry | undefined;
   for (const preferredProvider of preferences.providers) {
     const entry = available.find((candidate) => canonicalProvider(candidate.provider) === preferredProvider);
-    if (entry) return entry;
+    if (!entry) continue;
+    const ids = preferences.preferredModelsByProvider?.[preferredProvider];
+    if (!ids || findCatalogPreference(catalogDefaultCandidates(entry, true), ids)) return entry;
+    // Try the next provider's lightweight models before using a regular default.
+    fallback ??= entry;
   }
-  return available[0] ?? null;
+  return fallback ?? available[0] ?? null;
 }
 
 function canonicalRole(roleId: string): string {
@@ -322,16 +344,27 @@ function resolveCatalogModel(entry: ProviderCatalogEntry, model: ProviderCatalog
   };
 }
 
+function resolvePoolTarget(
+  target: PreferredPoolTarget,
+  providers: readonly ProviderCatalogEntry[],
+  preferredThinking: string | undefined,
+  excludeHighCost: boolean,
+): ResolvedModelSpec | null {
+  const entry = providers.find((candidate) => canonicalProvider(candidate.provider) === target.provider && isReady(candidate));
+  if (!entry) return null;
+  const model = findCatalogPreference(catalogDefaultCandidates(entry, excludeHighCost), target.modelIds);
+  if (!model) return null;
+  const thinkingIds = preferredThinking ? [preferredThinking, ...target.thinkingIds] : target.thinkingIds;
+  return resolveCatalogModel(entry, model, thinkingIds);
+}
+
 function resolvePreferredPool(member: TeamMember, providers: readonly ProviderCatalogEntry[]): ResolvedModelSpec[] {
   const targets = ROLE_PREFERENCES[canonicalRole(member.roleId)]?.preferredPoolTargets ?? [];
   const pool: ResolvedModelSpec[] = [];
   for (const target of targets) {
-    const entry = providers.find((candidate) => canonicalProvider(candidate.provider) === target.provider && isReady(candidate));
-    if (!entry) continue;
-    const model = findCatalogPreference(catalogDefaultCandidates(entry, !target.allowHighCost), target.modelIds);
-    if (!model) continue;
-    const thinkingIds = member.thinkingOptionId ? [member.thinkingOptionId, ...target.thinkingIds] : target.thinkingIds;
-    pool.push(resolveCatalogModel(entry, model, thinkingIds));
+    const spec = resolvePoolTarget(target, providers, member.thinkingOptionId, !target.allowHighCost);
+    if (!spec) continue;
+    pool.push(spec);
     if (hasAutoModelOverride(member)) break;
   }
   return pool;
@@ -344,11 +377,14 @@ export function resolveRoleFromCatalog(
 ): ResolvedModelSpec | null {
   const role = canonicalRole(roleId);
   const preferences = ROLE_PREFERENCES[role] ?? DEFAULT_PREFERENCES;
+  for (const target of preferences.preferredPoolTargets ?? []) {
+    // Only a member's automatic pool can opt into legacy high-cost Astra.
+    const spec = resolvePoolTarget(target, providers, options.preferredThinking, true);
+    if (spec) return spec;
+  }
   const entry = chooseEntry(preferences, providers);
   if (!entry) return null;
-  const modelIds = canonicalProvider(entry.provider) === "claude" && preferences.preferClaudeHaiku
-    ? ["claude-haiku", ...preferences.modelIds]
-    : preferences.modelIds;
+  const modelIds = preferences.preferredModelsByProvider?.[canonicalProvider(entry.provider)] ?? preferences.modelIds;
   const model = pickCatalogDefaultModel(entry, { preferredIds: modelIds, excludeHighCost: true });
   if (!model) return null;
   return resolveCatalogModel(entry, model, options.preferredThinking ? [options.preferredThinking, ...preferences.thinkingIds] : preferences.thinkingIds);
