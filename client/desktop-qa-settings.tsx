@@ -4,12 +4,19 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   Icon,
+  SettingsCard,
   SettingsSelect,
   SettingsSwitch,
   TextInput,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   DesktopQaSettingsPatchSchema,
   ResolvedDesktopQaSettingsSchema,
@@ -378,7 +385,22 @@ export function DesktopQaSettingsSection({
   onRefreshStatus,
 }: DesktopQaSettingsSectionProps) {
   const { t } = useTranslation(messages);
+  const [healthOpen, setHealthOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [noticeOpen, setNoticeOpen] = useState(false);
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+
+  const handleLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    if (nextWidth > 0) {
+      setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    }
+  }, []);
+
+  const isNarrow =
+    containerWidth !== null ? containerWidth < 480 : layout.compact;
+  const isCompactLayout =
+    containerWidth !== null ? containerWidth < 720 : layout.compact;
 
   const [drafts, setDrafts] = useState<DesktopQaNumericDrafts>(() => ({
     settleMs: String(value.settleMs),
@@ -568,46 +590,114 @@ export function DesktopQaSettingsSection({
   const styles = useMemo(
     () =>
       StyleSheet.create({
-        subContainer: {
+        root: {
+          gap: isNarrow ? 12 : 14,
+        },
+        guideHeader: {
+          paddingHorizontal: isNarrow ? 14 : 16,
+          paddingTop: 14,
+          paddingBottom: 10,
+          gap: 6,
+        },
+        guideTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        },
+        guideTitle: {
+          color: theme.colors.foreground,
+          fontSize: 14,
+          fontWeight: "600",
+        },
+        guideBody: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12.5,
+          lineHeight: 18,
+        },
+        alertBanner: {
+          flexDirection: isNarrow ? "column" : "row",
+          alignItems: isNarrow ? "flex-start" : "center",
+          justifyContent: "space-between",
+          gap: 8,
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusWarning,
+          borderWidth: 1,
+          borderRadius: 10,
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+        },
+        alertBannerDanger: {
+          borderColor: theme.colors.statusDanger,
+        },
+        alertBannerLeft: {
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          flex: 1,
+        },
+        alertBannerText: {
+          flex: 1,
+          color: theme.colors.statusWarning,
+          fontSize: 12.5,
+          lineHeight: 17,
+          fontWeight: "500",
+        },
+        alertBannerTextDanger: {
+          color: theme.colors.statusDanger,
+        },
+        accordionHeaderBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 14 : 16,
+          paddingVertical: 12,
+          gap: 8,
+        },
+        accordionHeaderLeft: {
+          flex: 1,
+          gap: 3,
+        },
+        accordionTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexWrap: "wrap",
+        },
+        accordionHeaderTitle: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          fontWeight: "600",
+        },
+        accordionHeaderSummary: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          lineHeight: 16,
+        },
+        accordionBody: {
           borderTopColor: theme.colors.border,
           borderTopWidth: StyleSheet.hairlineWidth,
         },
-        statusWrap: {
-          paddingHorizontal: layout.compact ? 14 : 16,
+        statusInner: {
+          paddingHorizontal: isNarrow ? 14 : 16,
           paddingVertical: 12,
-          borderBottomColor: theme.colors.border,
-          borderBottomWidth: StyleSheet.hairlineWidth,
-        },
-        statusCard: {
-          backgroundColor: theme.colors.surface2,
-          borderColor: theme.colors.border,
-          borderWidth: 1,
-          borderRadius: 10,
-          padding: layout.compact ? 10 : 12,
           gap: 10,
         },
-        statusHeader: {
+        statusToolbar: {
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
         },
-        statusTitleRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          flex: 1,
-        },
         statusTitle: {
           color: theme.colors.foreground,
-          fontSize: 13.5,
+          fontSize: 13,
           fontWeight: "600",
         },
         refreshBtn: {
           flexDirection: "row",
           alignItems: "center",
           gap: 5,
-          backgroundColor: theme.colors.surface0,
+          backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 8,
@@ -657,10 +747,10 @@ export function DesktopQaSettingsSection({
           letterSpacing: 0.2,
         },
         diagRow: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isNarrow ? "column" : "row",
           justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
-          gap: layout.compact ? 2 : 10,
+          alignItems: isNarrow ? "flex-start" : "center",
+          gap: isNarrow ? 2 : 10,
         },
         diagLabelWrap: {
           flexDirection: "row",
@@ -682,7 +772,7 @@ export function DesktopQaSettingsSection({
           fontSize: 12.5,
           fontWeight: "500",
           flexShrink: 1,
-          textAlign: layout.compact ? "left" : "right",
+          textAlign: isNarrow ? "left" : "right",
         },
         diagValueDanger: {
           color: theme.colors.statusDanger,
@@ -736,40 +826,13 @@ export function DesktopQaSettingsSection({
           color: theme.colors.accent,
           fontWeight: "600",
         },
-        advancedHeaderBtn: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: layout.compact ? 14 : 16,
-          paddingVertical: 12,
-          gap: 8,
-          borderTopColor: theme.colors.border,
-          borderTopWidth: StyleSheet.hairlineWidth,
-        },
-        advancedHeaderLeft: {
-          flex: 1,
-          gap: 2,
-        },
-        advancedHeaderTitle: {
-          color: theme.colors.foreground,
-          fontSize: 13.5,
-          fontWeight: "500",
-        },
-        advancedHeaderSummary: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 12,
-        },
-        advancedBody: {
-          borderTopColor: theme.colors.border,
-          borderTopWidth: StyleSheet.hairlineWidth,
-        },
         numericGrid: {
-          paddingHorizontal: layout.compact ? 14 : 16,
+          paddingHorizontal: isNarrow ? 14 : 16,
           paddingVertical: 12,
           gap: 12,
         },
         numericRow: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isCompactLayout ? "column" : "row",
           gap: 12,
         },
         numericField: {
@@ -796,7 +859,7 @@ export function DesktopQaSettingsSection({
           color: theme.colors.foreground,
           fontSize: 13.5,
           paddingHorizontal: 10,
-          paddingVertical: layout.compact ? 8 : 9,
+          paddingVertical: isNarrow ? 8 : 9,
           width: "100%",
         },
         numericInputError: {
@@ -807,10 +870,8 @@ export function DesktopQaSettingsSection({
           fontSize: 12,
         },
         noticeWrap: {
-          paddingHorizontal: layout.compact ? 14 : 16,
+          paddingHorizontal: isNarrow ? 14 : 16,
           paddingVertical: 12,
-          borderTopColor: theme.colors.border,
-          borderTopWidth: StyleSheet.hairlineWidth,
         },
         noticeBox: {
           flexDirection: "row",
@@ -833,7 +894,7 @@ export function DesktopQaSettingsSection({
           lineHeight: 17,
         },
       }),
-    [theme, layout.compact],
+    [theme, isNarrow, isCompactLayout],
   );
 
   const renderBadge = useCallback(
@@ -909,31 +970,253 @@ export function DesktopQaSettingsSection({
   const timeoutError = formatNumericError(validation.errors.frameTimeoutMs);
   const retryError = formatNumericError(validation.errors.maxStepRetries);
 
-  return (
-    <View>
-      <SettingsSwitch
-        label={t("settings.desktopQA.enabledLabel")}
-        hint={t("settings.desktopQA.enabledHint")}
-        value={value.enabled}
-        onValueChange={(enabled) => void onPatch({ enabled })}
-      />
+  const healthAlert = useMemo((): {
+    readonly severity: "danger" | "warning";
+    readonly message: string;
+  } | null => {
+    if (statusError) {
+      return {
+        severity: "danger",
+        message: t("settings.desktopQA.statusPanel.errorPrefix", {
+          error: statusError,
+        }),
+      };
+    }
+    if (!statusView.available) return null;
+    if (!statusView.installed) {
+      return {
+        severity: "danger",
+        message: t("settings.desktopQA.healthAlertNotInstalled"),
+      };
+    }
+    if (statusView.connection.blockedReason) {
+      return {
+        severity: "danger",
+        message: t("settings.desktopQA.healthAlertBlocked", {
+          reason: t(
+            `settings.desktopQA.statusPanel.reasons.${statusView.connection.blockedReason}`,
+          ),
+        }),
+      };
+    }
+    if (
+      statusView.permissions.screenRecording === "denied" ||
+      statusView.permissions.accessibility === "denied"
+    ) {
+      return {
+        severity: "danger",
+        message: t("settings.desktopQA.healthAlertPermission"),
+      };
+    }
+    if (
+      !statusView.connection.freefallRunning ||
+      !statusView.connection.clientConnected ||
+      !statusView.connection.mcpAvailable
+    ) {
+      return {
+        severity: "danger",
+        message: t("settings.desktopQA.healthAlertDisconnected"),
+      };
+    }
+    if (
+      value.decider === "gemini:gemini-decision-2" &&
+      statusView.models.geminiStatus !== "ready"
+    ) {
+      return {
+        severity: "warning",
+        message: t("settings.desktopQA.healthAlertGeminiUnready"),
+      };
+    }
+    return null;
+  }, [statusError, statusView, value.decider, t]);
 
-      {value.enabled ? (
-        <View style={styles.subContainer}>
-          {/* Real-time status & diagnostics panel */}
-          <View style={styles.statusWrap}>
-            <View style={styles.statusCard}>
-              <View style={styles.statusHeader}>
-                <View style={styles.statusTitleRow}>
-                  <Icon
-                    name="ShieldCheck"
-                    size={15}
-                    color={theme.colors.accent}
-                  />
-                  <Text style={styles.statusTitle}>
-                    {t("settings.desktopQA.statusPanel.title")}
-                  </Text>
-                </View>
+  const healthSummaryLine = useMemo(() => {
+    if (!statusView.available) {
+      return statusLoading
+        ? t("settings.desktopQA.healthSummaryLoading")
+        : t("settings.desktopQA.healthSummaryUnavailable");
+    }
+    const connText = !statusView.installed
+      ? t("settings.desktopQA.healthSummaryNotInstalled")
+      : statusView.connection.freefallRunning &&
+          statusView.connection.clientConnected &&
+          statusView.connection.mcpAvailable
+        ? t("settings.desktopQA.healthSummaryConnected")
+        : t("settings.desktopQA.healthSummaryDisconnected");
+    const lockText = t("settings.desktopQA.healthSummaryLock", {
+      holder: t(
+        `settings.desktopQA.statusPanel.lockHolders.${statusView.lock.holder}`,
+      ),
+    });
+    const metricsText = statusView.metrics.hasData
+      ? t("settings.desktopQA.healthSummaryMetrics", {
+          rate: statusView.metrics.successRateFormatted ?? "-",
+          p50: statusView.metrics.p50Formatted ?? "-",
+        })
+      : t("settings.desktopQA.healthSummaryNoMetrics");
+    return `${connText} · ${lockText} · ${metricsText}`;
+  }, [statusView, statusLoading, t]);
+
+  if (!value.enabled) {
+    return (
+      <View onLayout={handleLayout} style={styles.root}>
+        <SettingsCard>
+          <View style={styles.guideHeader}>
+            <View style={styles.guideTitleRow}>
+              <Icon name="Monitor" size={16} color={theme.colors.accent} />
+              <Text style={styles.guideTitle}>
+                {t("settings.desktopQA.disabledGuideTitle")}
+              </Text>
+            </View>
+            <Text style={styles.guideBody}>
+              {t("settings.desktopQA.disabledGuideBody")}
+            </Text>
+          </View>
+          <SettingsSwitch
+            label={t("settings.desktopQA.enabledLabel")}
+            hint={t("settings.desktopQA.enabledHint")}
+            value={value.enabled}
+            onValueChange={(enabled) => void onPatch({ enabled })}
+          />
+        </SettingsCard>
+      </View>
+    );
+  }
+
+  return (
+    <View onLayout={handleLayout} style={styles.root}>
+      {/* 1. Core high-frequency configuration */}
+      <SettingsCard>
+        <SettingsSelect<ResolvedDesktopQaSettings["strategy"]>
+          label={t("settings.desktopQA.strategyLabel")}
+          hint={strategyHint}
+          value={value.strategy}
+          options={strategyOptions}
+          onValueChange={(strategy) => void onPatch({ strategy })}
+        />
+
+        <SettingsSelect<ResolvedDesktopQaSettings["decider"]>
+          label={t("settings.desktopQA.deciderLabel")}
+          hint={t("settings.desktopQA.deciderHint")}
+          value={value.decider}
+          options={deciderOptions}
+          onValueChange={(decider) => void onPatch({ decider })}
+        />
+
+        <SettingsSwitch
+          label={t("settings.desktopQA.reuseWorkflowsLabel")}
+          hint={t("settings.desktopQA.reuseWorkflowsHint")}
+          value={value.reuseWorkflows}
+          onValueChange={(reuseWorkflows) => void onPatch({ reuseWorkflows })}
+        />
+
+        <SettingsSwitch
+          label={t("settings.desktopQA.performanceReportLabel")}
+          hint={t("settings.desktopQA.performanceReportHint")}
+          value={value.performanceReport}
+          onValueChange={(performanceReport) =>
+            void onPatch({ performanceReport })
+          }
+        />
+      </SettingsCard>
+
+      {/* 2. Compact alert strip (only when abnormal) + Health & Metrics accordion (default collapsed) */}
+      {healthAlert ? (
+        <View
+          accessibilityRole="alert"
+          style={[
+            styles.alertBanner,
+            healthAlert.severity === "danger" ? styles.alertBannerDanger : null,
+          ]}
+        >
+          <View style={styles.alertBannerLeft}>
+            <Icon
+              name="AlertCircle"
+              size={15}
+              color={
+                healthAlert.severity === "danger"
+                  ? theme.colors.statusDanger
+                  : theme.colors.statusWarning
+              }
+            />
+            <Text
+              style={[
+                styles.alertBannerText,
+                healthAlert.severity === "danger"
+                  ? styles.alertBannerTextDanger
+                  : null,
+              ]}
+            >
+              {healthAlert.message}
+            </Text>
+          </View>
+          {onRefreshStatus ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={statusLoading}
+              onPress={() => void onRefreshStatus()}
+              style={[
+                styles.refreshBtn,
+                statusLoading ? styles.refreshBtnDisabled : null,
+              ]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={12}
+                color={theme.colors.foreground}
+              />
+              <Text style={styles.refreshBtnText}>
+                {statusLoading
+                  ? t("settings.desktopQA.statusPanel.refreshingAction")
+                  : t("settings.desktopQA.statusPanel.refreshAction")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      <SettingsCard>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: healthOpen }}
+          onPress={() => setHealthOpen((open) => !open)}
+          style={styles.accordionHeaderBtn}
+        >
+          <View style={styles.accordionHeaderLeft}>
+            <View style={styles.accordionTitleRow}>
+              <Icon
+                name="ShieldCheck"
+                size={15}
+                color={
+                  healthAlert?.severity === "danger"
+                    ? theme.colors.statusDanger
+                    : healthAlert?.severity === "warning"
+                      ? theme.colors.statusWarning
+                      : theme.colors.accent
+                }
+              />
+              <Text style={styles.accordionHeaderTitle}>
+                {t("settings.desktopQA.healthAccordionTitle")}
+              </Text>
+            </View>
+            <Text numberOfLines={2} style={styles.accordionHeaderSummary}>
+              {healthSummaryLine}
+            </Text>
+          </View>
+          <Icon
+            name={healthOpen ? "ChevronDown" : "ChevronRight"}
+            size={16}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+
+        {healthOpen ? (
+          <View style={styles.accordionBody}>
+            <View style={styles.statusInner}>
+              <View style={styles.statusToolbar}>
+                <Text style={styles.statusTitle}>
+                  {t("settings.desktopQA.statusPanel.title")}
+                </Text>
                 {onRefreshStatus ? (
                   <Pressable
                     accessibilityRole="button"
@@ -1405,303 +1688,305 @@ export function DesktopQaSettingsSection({
               )}
             </View>
           </View>
+        ) : null}
+      </SettingsCard>
 
-          <SettingsSelect<ResolvedDesktopQaSettings["strategy"]>
-            label={t("settings.desktopQA.strategyLabel")}
-            hint={strategyHint}
-            value={value.strategy}
-            options={strategyOptions}
-            onValueChange={(strategy) => void onPatch({ strategy })}
+      {/* 3. Advanced wait & reliability parameters (default collapsed) */}
+      <SettingsCard>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: advancedOpen }}
+          onPress={() => setAdvancedOpen((open) => !open)}
+          style={styles.accordionHeaderBtn}
+        >
+          <View style={styles.accordionHeaderLeft}>
+            <Text style={styles.accordionHeaderTitle}>
+              {advancedOpen
+                ? t("settings.desktopQA.advancedToggleHide")
+                : t("settings.desktopQA.advancedToggleShow")}
+            </Text>
+            <Text style={styles.accordionHeaderSummary}>
+              {t("settings.desktopQA.advancedSummary", {
+                settleMs: value.settleMs,
+                framePollMs: value.framePollMs,
+                frameTimeoutMs: value.frameTimeoutMs,
+                maxStepRetries: value.maxStepRetries,
+              })}
+            </Text>
+          </View>
+          <Icon
+            name={advancedOpen ? "ChevronDown" : "ChevronRight"}
+            size={16}
+            color={theme.colors.foregroundMuted}
           />
+        </Pressable>
 
-          <SettingsSelect<ResolvedDesktopQaSettings["decider"]>
-            label={t("settings.desktopQA.deciderLabel")}
-            hint={t("settings.desktopQA.deciderHint")}
-            value={value.decider}
-            options={deciderOptions}
-            onValueChange={(decider) => void onPatch({ decider })}
-          />
-
-          <SettingsSwitch
-            label={t("settings.desktopQA.reuseWorkflowsLabel")}
-            hint={t("settings.desktopQA.reuseWorkflowsHint")}
-            value={value.reuseWorkflows}
-            onValueChange={(reuseWorkflows) => void onPatch({ reuseWorkflows })}
-          />
-
-          <SettingsSwitch
-            label={t("settings.desktopQA.performanceReportLabel")}
-            hint={t("settings.desktopQA.performanceReportHint")}
-            value={value.performanceReport}
-            onValueChange={(performanceReport) =>
-              void onPatch({ performanceReport })
-            }
-          />
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: advancedOpen }}
-            onPress={() => setAdvancedOpen((open) => !open)}
-            style={styles.advancedHeaderBtn}
-          >
-            <View style={styles.advancedHeaderLeft}>
-              <Text style={styles.advancedHeaderTitle}>
-                {advancedOpen
-                  ? t("settings.desktopQA.advancedToggleHide")
-                  : t("settings.desktopQA.advancedToggleShow")}
-              </Text>
-              <Text style={styles.advancedHeaderSummary}>
-                {t("settings.desktopQA.advancedSummary", {
-                  settleMs: value.settleMs,
-                  framePollMs: value.framePollMs,
-                  frameTimeoutMs: value.frameTimeoutMs,
-                  maxStepRetries: value.maxStepRetries,
-                })}
-              </Text>
-            </View>
-            <Icon
-              name={advancedOpen ? "ChevronDown" : "ChevronRight"}
-              size={16}
-              color={theme.colors.foregroundMuted}
+        {advancedOpen ? (
+          <View style={styles.accordionBody}>
+            <SettingsSelect<ResolvedDesktopQaSettings["planner"]>
+              label={t("settings.desktopQA.plannerLabel")}
+              hint={t("settings.desktopQA.plannerHint")}
+              value={value.planner}
+              options={plannerOptions}
+              onValueChange={(planner) => void onPatch({ planner })}
             />
-          </Pressable>
 
-          {advancedOpen ? (
-            <View style={styles.advancedBody}>
-              <View style={styles.numericGrid}>
-                <View style={styles.numericRow}>
-                  <View style={styles.numericField}>
-                    <View style={styles.fieldHeader}>
-                      <Text style={styles.fieldLabel}>
-                        {t("settings.desktopQA.settleMsLabel")}
-                      </Text>
-                      <Text style={styles.fieldHint}>
-                        {t("settings.desktopQA.settleMsHint")}
-                      </Text>
-                    </View>
-                    <TextInput
-                      accessibilityLabel={t("settings.desktopQA.settleMsLabel")}
-                      value={drafts.settleMs}
-                      keyboardType="number-pad"
-                      placeholder="350"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={[
-                        styles.numericInput,
-                        settleError ? styles.numericInputError : null,
-                      ]}
-                      onChangeText={(text) => updateDraft("settleMs", text)}
-                      onBlur={() => commitNumericField("settleMs")}
-                      onSubmitEditing={() => commitNumericField("settleMs")}
-                    />
-                    {settleError ? (
-                      <Text accessibilityRole="alert" style={styles.errorText}>
-                        {settleError}
-                      </Text>
-                    ) : null}
+            <View style={styles.numericGrid}>
+              <View style={styles.numericRow}>
+                <View style={styles.numericField}>
+                  <View style={styles.fieldHeader}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.desktopQA.settleMsLabel")}
+                    </Text>
+                    <Text style={styles.fieldHint}>
+                      {t("settings.desktopQA.settleMsHint")}
+                    </Text>
                   </View>
-
-                  <View style={styles.numericField}>
-                    <View style={styles.fieldHeader}>
-                      <Text style={styles.fieldLabel}>
-                        {t("settings.desktopQA.framePollMsLabel")}
-                      </Text>
-                      <Text style={styles.fieldHint}>
-                        {t("settings.desktopQA.framePollMsHint")}
-                      </Text>
-                    </View>
-                    <TextInput
-                      accessibilityLabel={t(
-                        "settings.desktopQA.framePollMsLabel",
-                      )}
-                      value={drafts.framePollMs}
-                      keyboardType="number-pad"
-                      placeholder="80"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={[
-                        styles.numericInput,
-                        pollError ? styles.numericInputError : null,
-                      ]}
-                      onChangeText={(text) => updateDraft("framePollMs", text)}
-                      onBlur={() => commitNumericField("framePollMs")}
-                      onSubmitEditing={() => commitNumericField("framePollMs")}
-                    />
-                    {pollError ? (
-                      <Text accessibilityRole="alert" style={styles.errorText}>
-                        {pollError}
-                      </Text>
-                    ) : null}
-                  </View>
+                  <TextInput
+                    accessibilityLabel={t("settings.desktopQA.settleMsLabel")}
+                    value={drafts.settleMs}
+                    keyboardType="number-pad"
+                    placeholder="350"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.numericInput,
+                      settleError ? styles.numericInputError : null,
+                    ]}
+                    onChangeText={(text) => updateDraft("settleMs", text)}
+                    onBlur={() => commitNumericField("settleMs")}
+                    onSubmitEditing={() => commitNumericField("settleMs")}
+                  />
+                  {settleError ? (
+                    <Text accessibilityRole="alert" style={styles.errorText}>
+                      {settleError}
+                    </Text>
+                  ) : null}
                 </View>
 
-                <View style={styles.numericRow}>
-                  <View style={styles.numericField}>
-                    <View style={styles.fieldHeader}>
-                      <Text style={styles.fieldLabel}>
-                        {t("settings.desktopQA.frameTimeoutMsLabel")}
-                      </Text>
-                      <Text style={styles.fieldHint}>
-                        {t("settings.desktopQA.frameTimeoutMsHint")}
-                      </Text>
-                    </View>
-                    <TextInput
-                      accessibilityLabel={t(
-                        "settings.desktopQA.frameTimeoutMsLabel",
-                      )}
-                      value={drafts.frameTimeoutMs}
-                      keyboardType="number-pad"
-                      placeholder="3000"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={[
-                        styles.numericInput,
-                        timeoutError ? styles.numericInputError : null,
-                      ]}
-                      onChangeText={(text) =>
-                        updateDraft("frameTimeoutMs", text)
-                      }
-                      onBlur={() => commitNumericField("frameTimeoutMs")}
-                      onSubmitEditing={() =>
-                        commitNumericField("frameTimeoutMs")
-                      }
-                    />
-                    {timeoutError ? (
-                      <Text accessibilityRole="alert" style={styles.errorText}>
-                        {timeoutError}
-                      </Text>
-                    ) : null}
+                <View style={styles.numericField}>
+                  <View style={styles.fieldHeader}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.desktopQA.framePollMsLabel")}
+                    </Text>
+                    <Text style={styles.fieldHint}>
+                      {t("settings.desktopQA.framePollMsHint")}
+                    </Text>
                   </View>
-
-                  <View style={styles.numericField}>
-                    <View style={styles.fieldHeader}>
-                      <Text style={styles.fieldLabel}>
-                        {t("settings.desktopQA.maxStepRetriesLabel")}
-                      </Text>
-                      <Text style={styles.fieldHint}>
-                        {t("settings.desktopQA.maxStepRetriesHint")}
-                      </Text>
-                    </View>
-                    <TextInput
-                      accessibilityLabel={t(
-                        "settings.desktopQA.maxStepRetriesLabel",
-                      )}
-                      value={drafts.maxStepRetries}
-                      keyboardType="number-pad"
-                      placeholder="1"
-                      placeholderTextColor={theme.colors.foregroundMuted}
-                      style={[
-                        styles.numericInput,
-                        retryError ? styles.numericInputError : null,
-                      ]}
-                      onChangeText={(text) =>
-                        updateDraft("maxStepRetries", text)
-                      }
-                      onBlur={() => commitNumericField("maxStepRetries")}
-                      onSubmitEditing={() =>
-                        commitNumericField("maxStepRetries")
-                      }
-                    />
-                    {retryError ? (
-                      <Text accessibilityRole="alert" style={styles.errorText}>
-                        {retryError}
-                      </Text>
-                    ) : null}
-                  </View>
+                  <TextInput
+                    accessibilityLabel={t(
+                      "settings.desktopQA.framePollMsLabel",
+                    )}
+                    value={drafts.framePollMs}
+                    keyboardType="number-pad"
+                    placeholder="80"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.numericInput,
+                      pollError ? styles.numericInputError : null,
+                    ]}
+                    onChangeText={(text) => updateDraft("framePollMs", text)}
+                    onBlur={() => commitNumericField("framePollMs")}
+                    onSubmitEditing={() => commitNumericField("framePollMs")}
+                  />
+                  {pollError ? (
+                    <Text accessibilityRole="alert" style={styles.errorText}>
+                      {pollError}
+                    </Text>
+                  ) : null}
                 </View>
               </View>
 
-              <SettingsSelect<ResolvedDesktopQaSettings["planner"]>
-                label={t("settings.desktopQA.plannerLabel")}
-                hint={t("settings.desktopQA.plannerHint")}
-                value={value.planner}
-                options={plannerOptions}
-                onValueChange={(planner) => void onPatch({ planner })}
-              />
+              <View style={styles.numericRow}>
+                <View style={styles.numericField}>
+                  <View style={styles.fieldHeader}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.desktopQA.frameTimeoutMsLabel")}
+                    </Text>
+                    <Text style={styles.fieldHint}>
+                      {t("settings.desktopQA.frameTimeoutMsHint")}
+                    </Text>
+                  </View>
+                  <TextInput
+                    accessibilityLabel={t(
+                      "settings.desktopQA.frameTimeoutMsLabel",
+                    )}
+                    value={drafts.frameTimeoutMs}
+                    keyboardType="number-pad"
+                    placeholder="3000"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.numericInput,
+                      timeoutError ? styles.numericInputError : null,
+                    ]}
+                    onChangeText={(text) =>
+                      updateDraft("frameTimeoutMs", text)
+                    }
+                    onBlur={() => commitNumericField("frameTimeoutMs")}
+                    onSubmitEditing={() =>
+                      commitNumericField("frameTimeoutMs")
+                    }
+                  />
+                  {timeoutError ? (
+                    <Text accessibilityRole="alert" style={styles.errorText}>
+                      {timeoutError}
+                    </Text>
+                  ) : null}
+                </View>
 
-              <SettingsSwitch
-                label={t("settings.desktopQA.requireOutcomeCheckLabel")}
-                hint={t("settings.desktopQA.requireOutcomeCheckHint")}
-                value={value.requireOutcomeCheck}
-                onValueChange={(requireOutcomeCheck) =>
-                  void onPatch({ requireOutcomeCheck })
-                }
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.requireVisualVerificationLabel")}
-                hint={t("settings.desktopQA.requireVisualVerificationHint")}
-                value={value.requireVisualVerification}
-                onValueChange={(requireVisualVerification) =>
-                  void onPatch({ requireVisualVerification })
-                }
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.allowLocalRecoveryLabel")}
-                hint={t("settings.desktopQA.allowLocalRecoveryHint")}
-                value={value.allowLocalRecovery}
-                onValueChange={(allowLocalRecovery) =>
-                  void onPatch({ allowLocalRecovery })
-                }
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.adaptiveWaitLabel")}
-                hint={t("settings.desktopQA.adaptiveWaitHint")}
-                value={value.adaptiveWait}
-                onValueChange={(adaptiveWait) => void onPatch({ adaptiveWait })}
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.preferPrivateModeLabel")}
-                hint={t("settings.desktopQA.preferPrivateModeHint")}
-                value={value.preferPrivateMode}
-                onValueChange={(preferPrivateMode) =>
-                  void onPatch({ preferPrivateMode })
-                }
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.preferAccessibilityLabel")}
-                hint={t("settings.desktopQA.preferAccessibilityHint")}
-                value={value.preferAccessibility}
-                onValueChange={(preferAccessibility) =>
-                  void onPatch({ preferAccessibility })
-                }
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.batchActionsLabel")}
-                hint={t("settings.desktopQA.batchActionsHint")}
-                value={value.batchActions}
-                onValueChange={(batchActions) => void onPatch({ batchActions })}
-              />
-
-              <SettingsSwitch
-                label={t("settings.desktopQA.batchVerificationLabel")}
-                hint={t("settings.desktopQA.batchVerificationHint")}
-                value={value.batchVerification}
-                onValueChange={(batchVerification) =>
-                  void onPatch({ batchVerification })
-                }
-              />
+                <View style={styles.numericField}>
+                  <View style={styles.fieldHeader}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.desktopQA.maxStepRetriesLabel")}
+                    </Text>
+                    <Text style={styles.fieldHint}>
+                      {t("settings.desktopQA.maxStepRetriesHint")}
+                    </Text>
+                  </View>
+                  <TextInput
+                    accessibilityLabel={t(
+                      "settings.desktopQA.maxStepRetriesLabel",
+                    )}
+                    value={drafts.maxStepRetries}
+                    keyboardType="number-pad"
+                    placeholder="1"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[
+                      styles.numericInput,
+                      retryError ? styles.numericInputError : null,
+                    ]}
+                    onChangeText={(text) =>
+                      updateDraft("maxStepRetries", text)
+                    }
+                    onBlur={() => commitNumericField("maxStepRetries")}
+                    onSubmitEditing={() =>
+                      commitNumericField("maxStepRetries")
+                    }
+                  />
+                  {retryError ? (
+                    <Text accessibilityRole="alert" style={styles.errorText}>
+                      {retryError}
+                    </Text>
+                  ) : null}
+                </View>
+              </View>
             </View>
-          ) : null}
 
-          <View style={styles.noticeWrap}>
-            <View style={styles.noticeBox}>
-              <View style={styles.noticeIconWrap}>
-                <Icon
-                  name="Info"
-                  size={14}
-                  color={theme.colors.foregroundMuted}
-                />
-              </View>
-              <Text style={styles.noticeText}>
-                {t("settings.desktopQA.readonlyNotice")}
+            <SettingsSwitch
+              label={t("settings.desktopQA.requireOutcomeCheckLabel")}
+              hint={t("settings.desktopQA.requireOutcomeCheckHint")}
+              value={value.requireOutcomeCheck}
+              onValueChange={(requireOutcomeCheck) =>
+                void onPatch({ requireOutcomeCheck })
+              }
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.requireVisualVerificationLabel")}
+              hint={t("settings.desktopQA.requireVisualVerificationHint")}
+              value={value.requireVisualVerification}
+              onValueChange={(requireVisualVerification) =>
+                void onPatch({ requireVisualVerification })
+              }
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.allowLocalRecoveryLabel")}
+              hint={t("settings.desktopQA.allowLocalRecoveryHint")}
+              value={value.allowLocalRecovery}
+              onValueChange={(allowLocalRecovery) =>
+                void onPatch({ allowLocalRecovery })
+              }
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.adaptiveWaitLabel")}
+              hint={t("settings.desktopQA.adaptiveWaitHint")}
+              value={value.adaptiveWait}
+              onValueChange={(adaptiveWait) => void onPatch({ adaptiveWait })}
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.preferPrivateModeLabel")}
+              hint={t("settings.desktopQA.preferPrivateModeHint")}
+              value={value.preferPrivateMode}
+              onValueChange={(preferPrivateMode) =>
+                void onPatch({ preferPrivateMode })
+              }
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.preferAccessibilityLabel")}
+              hint={t("settings.desktopQA.preferAccessibilityHint")}
+              value={value.preferAccessibility}
+              onValueChange={(preferAccessibility) =>
+                void onPatch({ preferAccessibility })
+              }
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.batchActionsLabel")}
+              hint={t("settings.desktopQA.batchActionsHint")}
+              value={value.batchActions}
+              onValueChange={(batchActions) => void onPatch({ batchActions })}
+            />
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.batchVerificationLabel")}
+              hint={t("settings.desktopQA.batchVerificationHint")}
+              value={value.batchVerification}
+              onValueChange={(batchVerification) =>
+                void onPatch({ batchVerification })
+              }
+            />
+          </View>
+        ) : null}
+      </SettingsCard>
+
+      {/* 4. Usage notes & cross-platform limits (default collapsed) */}
+      <SettingsCard>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: noticeOpen }}
+          onPress={() => setNoticeOpen((open) => !open)}
+          style={styles.accordionHeaderBtn}
+        >
+          <View style={styles.accordionHeaderLeft}>
+            <View style={styles.accordionTitleRow}>
+              <Icon name="Info" size={14} color={theme.colors.foregroundMuted} />
+              <Text style={styles.accordionHeaderTitle}>
+                {t("settings.desktopQA.noticeAccordionTitle")}
               </Text>
+            </View>
+            <Text style={styles.accordionHeaderSummary}>
+              {t("settings.desktopQA.noticeAccordionSummary")}
+            </Text>
+          </View>
+          <Icon
+            name={noticeOpen ? "ChevronDown" : "ChevronRight"}
+            size={16}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+
+        {noticeOpen ? (
+          <View style={styles.accordionBody}>
+            <View style={styles.noticeWrap}>
+              <View style={styles.noticeBox}>
+                <View style={styles.noticeIconWrap}>
+                  <Icon
+                    name="Info"
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
+                <Text style={styles.noticeText}>
+                  {t("settings.desktopQA.readonlyNotice")}
+                </Text>
+              </View>
             </View>
           </View>
-        </View>
-      ) : null}
+        ) : null}
+      </SettingsCard>
     </View>
   );
 }

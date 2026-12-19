@@ -40,6 +40,19 @@ import {
 } from "../../shared/settings.ts";
 import type * as DesktopQaSettingsModule from "../desktop-qa-settings.tsx";
 import {
+  buildAgentDisplaySignature,
+  buildPanelAgentGroupKey,
+  classifyDesktopQaTabIndicator,
+  classifyResponsiveWidth,
+  classifySessionTitleMutationFeedback,
+  DEFAULT_SETTINGS_TAB,
+  deriveSessionModeSegment,
+  deriveSessionTitlePanelView,
+  getCompactMemberPoolSummary,
+  shouldFetchDesktopQaStatus,
+  splitPresetMembers,
+} from "../settings-layout-model.ts";
+import {
   bindSettingsStore,
   getSettingsStoreSnapshot,
   patchTeamSettings,
@@ -3704,5 +3717,363 @@ describe("v0.10.0 desktopQA options, settings-store persistence, and status diag
       assert.equal(withMetricsView.metrics.lastVerificationResult, "passed");
       assert.equal(withMetricsView.metrics.lastFailureReason, null);
     }
+  });
+});
+
+describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model helpers", () => {
+  it("classifies responsive width tiers and desktop QA tab fetch gating", () => {
+    assert.equal(DEFAULT_SETTINGS_TAB, "orchestration");
+    assert.equal(classifyResponsiveWidth(820, false), "wide");
+    assert.equal(classifyResponsiveWidth(720, true), "wide");
+    assert.equal(classifyResponsiveWidth(640, false), "medium");
+    assert.equal(classifyResponsiveWidth(480, true), "medium");
+    assert.equal(classifyResponsiveWidth(479, false), "narrow");
+    assert.equal(classifyResponsiveWidth(null, true), "narrow");
+    assert.equal(classifyResponsiveWidth(null, false), "wide");
+
+    // Lazy RPC gating: only fetch when enabled AND on desktop-qa tab
+    assert.equal(shouldFetchDesktopQaStatus(false, "desktop-qa"), false);
+    assert.equal(shouldFetchDesktopQaStatus(true, "orchestration"), false);
+    assert.equal(shouldFetchDesktopQaStatus(true, "general"), false);
+    assert.equal(shouldFetchDesktopQaStatus(true, "desktop-qa"), true);
+
+    assert.equal(
+      classifyDesktopQaTabIndicator(false, null, null, "inherit"),
+      "off",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(true, null, null, "inherit"),
+      "ok",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(true, null, "rpc timeout", "inherit"),
+      "error",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(
+        true,
+        {
+          enabled: true,
+          health: {
+            checkedAt: 1700000000000,
+            ageMs: 120,
+            platform: "darwin",
+            source: "live",
+            installed: true,
+            appVersion: "0.3.0",
+            build: "42",
+            freefallRunning: true,
+            brainOnline: true,
+            clientConnected: true,
+            mcpAvailable: true,
+            routeVerified: true,
+            mode: "background",
+            screenRecording: "granted",
+            accessibility: "granted",
+            microphone: "unknown",
+            talkShortcut: "unknown",
+            diagnosticFreshness: "recent",
+            privateBinding: "verified",
+            targetVerified: true,
+            frameAvailable: true,
+            configuredPlanner: "inherit",
+            runningPlanner: "ollama:codex/gpt-6.1-terra",
+            configuredDecider: "gemini:gemini-decision-2",
+            runningDecider: "openai:gpt-6-luna",
+            decisionBackend: "openai:gpt-6-luna",
+            geminiConfigured: false,
+            geminiAuthorized: false,
+            axCapabilities: {
+              axTrusted: true,
+              semanticTreeAvailable: true,
+              targetValidated: true,
+              coordinateMappingAvailable: true,
+              freefallElementTableAvailable: true,
+              fastExecutionAvailable: true,
+              failureReason: null,
+            },
+            axAdapterAvailable: true,
+            blockedReason: null,
+          },
+          lock: {
+            state: "idle",
+            queueLength: 0,
+            ownedByCurrentTeam: false,
+            occupiedByOtherWorkspace: false,
+            waitMs: 0,
+          },
+          metrics: null,
+        },
+        null,
+        "gemini:gemini-decision-2",
+      ),
+      "warning",
+    );
+  });
+
+  it("splits preset members and summarizes compact model pools", () => {
+    const preset = DEFAULT_TEAM_SETTINGS.presets[0]!;
+    const { core, onDemand } = splitPresetMembers(preset.members);
+    assert.ok(core.length > 0);
+    assert.ok(onDemand.length > 0);
+    assert.equal(core.every((m) => m.enabled), true);
+    assert.equal(onDemand.every((m) => !m.enabled), true);
+
+    const summary = getCompactMemberPoolSummary([
+      { provider: "codex", model: "gpt-6.3-astra", thinkingOptionId: "xhigh", modeId: "" },
+      { provider: "antigravity", model: "gemini-4-carbon", thinkingOptionId: "high", modeId: "" },
+      { provider: "claude", model: "claude-sonnet", thinkingOptionId: "", modeId: "" },
+    ]);
+    assert.equal(summary.primarySpec?.provider, "codex");
+    assert.equal(summary.extraCount, 2);
+    assert.deepEqual(getCompactMemberPoolSummary([]), {
+      primarySpec: null,
+      extraCount: 0,
+    });
+  });
+
+  it("enforces strict visibility and state transitions for commander session auto-rename UI", () => {
+    const activeSummary = {
+      status: "active" as const,
+      capabilityAvailable: true,
+      capabilityReason: null,
+      managedTitle: "Wave 2B",
+      currentTitle: "Wave 2B",
+    };
+
+    // Hidden in TeamWorkspacePanel (no explicit agentId) — never falls back to activeCommanderId
+    assert.equal(
+      deriveSessionTitlePanelView({
+        agentId: undefined,
+        isCommanderSession: true,
+        agentStatus: "idle",
+        effectiveEnabled: true,
+        summary: activeSummary,
+      }).visible,
+      false,
+    );
+    // Hidden in subagent sessions
+    assert.equal(
+      deriveSessionTitlePanelView({
+        agentId: "subagent-1",
+        isCommanderSession: false,
+        agentStatus: "idle",
+        effectiveEnabled: true,
+        summary: activeSummary,
+      }).visible,
+      false,
+    );
+    // Hidden in closed sessions
+    assert.equal(
+      deriveSessionTitlePanelView({
+        agentId: "cmd-1",
+        isCommanderSession: true,
+        agentStatus: "closed",
+        effectiveEnabled: true,
+        summary: activeSummary,
+      }).visible,
+      false,
+    );
+    // Hidden when team mode is effectively disabled
+    assert.equal(
+      deriveSessionTitlePanelView({
+        agentId: "cmd-1",
+        isCommanderSession: true,
+        agentStatus: "idle",
+        effectiveEnabled: false,
+        summary: activeSummary,
+      }).visible,
+      false,
+    );
+
+    // Disabled + CLI unavailable -> cannot enable, cannot disable
+    const disabledNoCli = deriveSessionTitlePanelView({
+      agentId: "cmd-1",
+      isCommanderSession: true,
+      agentStatus: "idle",
+      effectiveEnabled: true,
+      summary: {
+        status: "disabled",
+        capabilityAvailable: false,
+        capabilityReason: "cli-unavailable",
+        managedTitle: null,
+        currentTitle: "Initial",
+      },
+    });
+    assert.equal(disabledNoCli.visible, true);
+    assert.equal(disabledNoCli.canEnable, false);
+    assert.equal(disabledNoCli.canDisable, false);
+    assert.equal(disabledNoCli.capabilityReason, "cli-unavailable");
+
+    // Active + CLI unavailable -> MUST still allow disabling authorization
+    const activeNoCli = deriveSessionTitlePanelView({
+      agentId: "cmd-1",
+      isCommanderSession: true,
+      agentStatus: "idle",
+      effectiveEnabled: true,
+      summary: {
+        status: "active",
+        capabilityAvailable: false,
+        capabilityReason: "host-mismatch",
+        managedTitle: "Wave 2B",
+        currentTitle: "Wave 2B",
+      },
+    });
+    assert.equal(activeNoCli.visible, true);
+    assert.equal(activeNoCli.canEnable, false);
+    assert.equal(activeNoCli.canDisable, true);
+
+    // Paused external + CLI unavailable -> reauthorize disabled, disable ALWAYS allowed
+    const pausedNoCli = deriveSessionTitlePanelView({
+      agentId: "cmd-1",
+      isCommanderSession: true,
+      agentStatus: "running",
+      effectiveEnabled: true,
+      summary: {
+        status: "paused_external",
+        capabilityAvailable: false,
+        capabilityReason: "cli-unavailable",
+        managedTitle: "Wave 2B",
+        currentTitle: "Manual Title",
+      },
+    });
+    assert.equal(pausedNoCli.visible, true);
+    assert.equal(pausedNoCli.status, "paused_external");
+    assert.equal(pausedNoCli.canEnable, false);
+    assert.equal(pausedNoCli.canDisable, true);
+
+    // Paused external + CLI available -> both reauthorize and disable allowed
+    const pausedReady = deriveSessionTitlePanelView({
+      agentId: "cmd-1",
+      isCommanderSession: true,
+      agentStatus: "idle",
+      effectiveEnabled: true,
+      summary: {
+        status: "paused_external",
+        capabilityAvailable: true,
+        capabilityReason: null,
+        managedTitle: "Wave 2B",
+        currentTitle: "Manual Title",
+      },
+    });
+    assert.equal(pausedReady.canEnable, true);
+    assert.equal(pausedReady.canDisable, true);
+  });
+
+  it("classifies setSessionTitleManagement mutation feedback and session mode segments", () => {
+    assert.equal(deriveSessionModeSegment(null), "auto");
+    assert.equal(deriveSessionModeSegment(undefined), "auto");
+    assert.equal(deriveSessionModeSegment(true), "on");
+    assert.equal(deriveSessionModeSegment(false), "off");
+
+    assert.deepEqual(
+      classifySessionTitleMutationFeedback(true, {
+        ok: true,
+        reloaded: true,
+        reloadRequired: false,
+        error: null,
+      }),
+      { kind: "enabled-reloaded", variant: "success", error: null },
+    );
+    assert.deepEqual(
+      classifySessionTitleMutationFeedback(true, {
+        ok: true,
+        reloaded: false,
+        reloadRequired: true,
+        error: null,
+      }),
+      { kind: "enabled-pending-reload", variant: "info", error: null },
+    );
+    assert.deepEqual(
+      classifySessionTitleMutationFeedback(false, {
+        ok: true,
+        reloaded: true,
+        reloadRequired: false,
+        error: null,
+      }),
+      { kind: "disabled-reloaded", variant: "success", error: null },
+    );
+    assert.deepEqual(
+      classifySessionTitleMutationFeedback(false, {
+        ok: true,
+        reloaded: false,
+        reloadRequired: true,
+        error: null,
+      }),
+      { kind: "disabled-pending-reload", variant: "info", error: null },
+    );
+    assert.deepEqual(
+      classifySessionTitleMutationFeedback(true, {
+        ok: false,
+        reloaded: false,
+        reloadRequired: false,
+        error: "CLI unavailable",
+      }),
+      { kind: "error", variant: "error", error: "CLI unavailable" },
+    );
+  });
+
+  it("tracks title and managedTitle changes in panel agent group keys and display signatures", () => {
+    const baseAgent = {
+      id: "cmd-1",
+      status: "idle",
+      workspaceId: "ws-1",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      currentModeId: null,
+      thinkingOptionId: "high",
+      title: "Initial Session",
+      metadata: {
+        [METADATA_KEYS.teamEnabled]: true,
+        [METADATA_KEYS.presetId]: "default-fullstack",
+        [METADATA_KEYS.managedTitle]: {
+          enabled: true,
+          lastManagedTitle: "Initial Session",
+          updatedAt: "2026-12-19T00:00:00Z",
+        },
+      },
+    };
+
+    const renamedAgent = { ...baseAgent, title: "User Manual Title" };
+    const updatedMetaAgent = {
+      ...baseAgent,
+      metadata: {
+        ...baseAgent.metadata,
+        [METADATA_KEYS.managedTitle]: {
+          enabled: false,
+          lastManagedTitle: "Initial Session",
+          updatedAt: "2026-12-19T00:05:00Z",
+        },
+      },
+    };
+
+    assert.notEqual(
+      buildPanelAgentGroupKey(baseAgent),
+      buildPanelAgentGroupKey(renamedAgent),
+    );
+    assert.notEqual(
+      buildPanelAgentGroupKey(baseAgent),
+      buildPanelAgentGroupKey(updatedMetaAgent),
+    );
+    assert.notEqual(
+      buildAgentDisplaySignature(baseAgent),
+      buildAgentDisplaySignature(renamedAgent),
+    );
+    assert.notEqual(
+      buildAgentDisplaySignature(baseAgent),
+      buildAgentDisplaySignature(updatedMetaAgent),
+    );
+
+    // Ensure client/team-panel.tsx wires both helpers into live hooks
+    const teamPanelSource = fs.readFileSync(
+      path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "../team-panel.tsx",
+      ),
+      "utf8",
+    );
+    assert.ok(teamPanelSource.includes("buildPanelAgentGroupKey(agent)"));
+    assert.ok(teamPanelSource.includes("buildAgentDisplaySignature(agent)"));
+    assert.ok(teamPanelSource.includes("setSessionTitleManagementRpc"));
   });
 });

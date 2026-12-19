@@ -17,11 +17,18 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
   getWorkspaceTeamStateRpc,
+  setSessionTitleManagementRpc,
   type ArchiveStaleSubagentsOutput,
   type ResolvedMemberSummary,
   type ResolvedModelSpec,
@@ -47,6 +54,15 @@ import {
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
 import {
+  buildAgentDisplaySignature,
+  buildPanelAgentGroupKey,
+  classifyResponsiveWidth,
+  classifySessionTitleMutationFeedback,
+  deriveSessionModeSegment,
+  deriveSessionTitlePanelView,
+  type SessionModeSegment,
+} from "./settings-layout-model.ts";
+import {
   openPluginSettings,
   patchTeamSettings,
   useTeamSettingsStore,
@@ -69,12 +85,25 @@ type NullableState = WorkspaceTeamStateOutput | null;
 
 const PANEL_REFRESH_DEBOUNCE_MS = 250;
 
+const TITLE_CAPABILITY_REASON_KEYS = {
+  "server-id-unavailable": "panel.sessionTitle.reasons.server-id-unavailable",
+  "host-mismatch": "panel.sessionTitle.reasons.host-mismatch",
+  "cli-unavailable": "panel.sessionTitle.reasons.cli-unavailable",
+  "cli-timeout": "panel.sessionTitle.reasons.cli-timeout",
+  "invalid-response": "panel.sessionTitle.reasons.invalid-response",
+  aborted: "panel.sessionTitle.reasons.aborted",
+  "cli-failed": "panel.sessionTitle.reasons.cli-failed",
+} as const;
+
+type TitleCapabilityReasonKey = keyof typeof TITLE_CAPABILITY_REASON_KEYS;
+
 interface TeamPanelViewProps {
   readonly workspaceId: Str;
   readonly agentId?: Str;
   readonly agentStatus?: Str | null;
   readonly agentDisplaySignature?: Str | null;
   readonly isCommanderSession?: Bool | null;
+  readonly sessionTeamOverride?: Bool | null;
   readonly revision: number;
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
@@ -150,6 +179,7 @@ function TeamPanelView({
   agentStatus,
   agentDisplaySignature,
   isCommanderSession,
+  sessionTeamOverride,
   revision,
   theme,
   layout,
@@ -161,7 +191,9 @@ function TeamPanelView({
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
-  const { revision: settingsRevision } = useTeamSettingsStore();
+  const setSessionTitleManagement = useRpc(setSessionTitleManagementRpc);
+  const { values: storeSettingsValues, revision: settingsRevision } =
+    useTeamSettingsStore();
 
   const workspaceName = useWorkspace(
     workspaceId,
@@ -172,6 +204,7 @@ function TeamPanelView({
     (workspace) => workspace.directory,
   );
 
+  const [panelWidth, setPanelWidth] = useState<number | null>(null);
   const [state, setState] = useState<NullableState>(null);
   const [loading, setLoading] = useState<Bool>(true);
   const [refreshing, setRefreshing] = useState<Bool>(false);
@@ -179,11 +212,28 @@ function TeamPanelView({
   const [busyAction, setBusyAction] = useState<Bool>(false);
   const [archivingStale, setArchivingStale] = useState<Bool>(false);
   const archivingStaleRef = useRef<Bool>(false);
+  const [titleAuthBusy, setTitleAuthBusy] = useState<Bool>(false);
+  const titleAuthBusyRef = useRef<Bool>(false);
+  const [rosterOpen, setRosterOpen] = useState<Bool>(false);
+  const [moreInfoOpen, setMoreInfoOpen] = useState<Bool>(false);
   const mountedRef = useRef<Bool>(true);
   const stateRef = useRef<NullableState>(null);
   stateRef.current = state;
   const reqIdRef = useRef(0);
   const scopeKeyRef = useRef<Str>("");
+
+  const handlePanelLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    if (nextWidth > 0) {
+      setPanelWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    }
+  }, []);
+
+  const widthTier = useMemo(
+    () => classifyResponsiveWidth(panelWidth, layout.compact),
+    [panelWidth, layout.compact],
+  );
+  const isNarrow = widthTier === "narrow";
 
   useEffect(() => {
     mountedRef.current = true;
@@ -234,8 +284,7 @@ function TeamPanelView({
           "";
         return Boolean(parentId && trackedCommanderIdSet.has(parentId));
       },
-      groupBy: (agent: PluginAgentSnapshot) =>
-        `${agent.id}|${agent.status}|${agent.workspaceId}`,
+      groupBy: (agent: PluginAgentSnapshot) => buildPanelAgentGroupKey(agent),
     }),
     [workspaceId, trackedCommanderIdSet],
   );
@@ -327,6 +376,14 @@ function TeamPanelView({
     [agentId, state],
   );
 
+  const effectiveAgentStatus = useMemo(() => {
+    if (agentStatus) return agentStatus;
+    if (!agentId || !state) return null;
+    return state.agents.find((item) => item.agentId === agentId)?.status ?? null;
+  }, [agentStatus, agentId, state]);
+
+  const isSessionRunning = effectiveAgentStatus === "running";
+
   const canArchiveStaleForCommander = useMemo(() => {
     const trimmedId = agentId?.trim();
     if (!trimmedId) return false;
@@ -334,6 +391,35 @@ function TeamPanelView({
     if (currentAgentRecord) return currentAgentRecord.isCommander;
     return isCommanderSession === true;
   }, [agentId, currentAgentRecord, isCommanderSession]);
+
+  // Strict security boundary: NEVER falls back to state.activeCommanderId.
+  const titleAuthView = useMemo(
+    () =>
+      deriveSessionTitlePanelView({
+        agentId,
+        isCommanderSession,
+        agentStatus: effectiveAgentStatus,
+        effectiveEnabled: Boolean(state?.effectiveEnabled),
+        summary: state?.sessionTitleManagement ?? null,
+      }),
+    [
+      agentId,
+      isCommanderSession,
+      effectiveAgentStatus,
+      state?.effectiveEnabled,
+      state?.sessionTitleManagement,
+    ],
+  );
+
+  const workspaceOverrideEnabled =
+    storeSettingsValues.workspaceOverrides[workspaceId]?.enabled ?? null;
+  const activeModeSegment: SessionModeSegment = useMemo(
+    () =>
+      deriveSessionModeSegment(
+        agentId ? sessionTeamOverride : workspaceOverrideEnabled,
+      ),
+    [agentId, sessionTeamOverride, workspaceOverrideEnabled],
+  );
 
   const handleSessionMetadata = useCallback(
     async (enabled: Bool | null) => {
@@ -359,6 +445,60 @@ function TeamPanelView({
       }
     },
     [agentId, paseo, toast, t, loadState],
+  );
+
+  const handleSetSessionTitleManagement = useCallback(
+    async (enabled: Bool) => {
+      const explicitAgentId = agentId?.trim();
+      if (
+        !explicitAgentId ||
+        !titleAuthView.visible ||
+        titleAuthBusyRef.current
+      ) {
+        return;
+      }
+      titleAuthBusyRef.current = true;
+      setTitleAuthBusy(true);
+      try {
+        const result = await setSessionTitleManagement({
+          agentId: explicitAgentId,
+          enabled,
+        });
+        const feedback = classifySessionTitleMutationFeedback(enabled, result);
+        if (feedback.variant === "error") {
+          toast.error(
+            t("panel.sessionTitle.failedToast", {
+              error:
+                feedback.error ??
+                t("settings.general.reloadIdleSessionsFallbackError"),
+            }),
+          );
+          return;
+        }
+        const toastKey =
+          feedback.kind === "enabled-reloaded"
+            ? "panel.sessionTitle.enabledReloadedToast"
+            : feedback.kind === "enabled-pending-reload"
+              ? "panel.sessionTitle.enabledPendingReloadToast"
+              : feedback.kind === "disabled-reloaded"
+                ? "panel.sessionTitle.disabledReloadedToast"
+                : "panel.sessionTitle.disabledPendingReloadToast";
+        toast.show(t(toastKey), { variant: feedback.variant });
+        await loadState({ silent: true });
+      } catch (err) {
+        toast.error(
+          t("panel.sessionTitle.failedToast", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      } finally {
+        titleAuthBusyRef.current = false;
+        if (mountedRef.current) {
+          setTitleAuthBusy(false);
+        }
+      }
+    },
+    [agentId, titleAuthView.visible, setSessionTitleManagement, toast, t, loadState],
   );
 
   const handleReloadSession = useCallback(async () => {
@@ -669,14 +809,6 @@ function TeamPanelView({
   );
   const totalAgentCount = state?.agents.length ?? 0;
 
-  const effectiveAgentStatus = useMemo(() => {
-    if (agentStatus) return agentStatus;
-    if (!agentId || !state) return null;
-    return state.agents.find((item) => item.agentId === agentId)?.status ?? null;
-  }, [agentStatus, agentId, state]);
-
-  const isSessionRunning = effectiveAgentStatus === "running";
-
   const poolBadgePalette = useMemo(
     () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
     [theme.colors.surface0, theme.colors.foreground],
@@ -694,6 +826,18 @@ function TeamPanelView({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const formatCapabilityReason = useCallback(
+    (reason: NullableStr): Str => {
+      if (reason && reason in TITLE_CAPABILITY_REASON_KEYS) {
+        return t(
+          TITLE_CAPABILITY_REASON_KEYS[reason as TitleCapabilityReasonKey],
+        );
+      }
+      return t("panel.sessionTitle.unavailableFallback");
+    },
+    [t],
+  );
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
@@ -702,65 +846,150 @@ function TeamPanelView({
           backgroundColor: theme.colors.surface0,
         },
         content: {
-          padding: layout.compact ? 14 : 20,
-          gap: layout.compact ? 14 : 18,
+          padding: isNarrow ? 12 : 16,
+          gap: isNarrow ? 12 : 14,
         },
         card: {
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 12,
-          padding: layout.compact ? 12 : 16,
-          gap: 12,
+          padding: isNarrow ? 12 : 14,
+          gap: 10,
+        },
+        accordionCard: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 12,
+          overflow: "hidden",
+        },
+        accordionHeaderBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 12 : 14,
+          paddingVertical: 11,
+          gap: 8,
+        },
+        accordionBody: {
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          padding: isNarrow ? 12 : 14,
+          gap: 10,
         },
         headerRow: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isNarrow ? "column" : "row",
           justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
-          gap: 10,
+          alignItems: isNarrow ? "flex-start" : "center",
+          gap: 8,
         },
         headerTitleRow: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 8,
+          gap: 7,
           flexWrap: "wrap",
+          flex: 1,
         },
         headerActions: {
           flexDirection: "row",
           flexWrap: "wrap",
-          gap: 8,
+          gap: 6,
         },
         titleText: {
           color: theme.colors.foreground,
-          fontSize: layout.compact ? 16 : 18,
+          fontSize: isNarrow ? 15 : 16,
           fontWeight: "600",
         },
         sectionTitle: {
           color: theme.colors.foreground,
-          fontSize: 14,
+          fontSize: 13.5,
           fontWeight: "600",
         },
         subSectionTitle: {
           color: theme.colors.foregroundMuted,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "600",
         },
         metaRow: {
           flexDirection: "row",
           flexWrap: "wrap",
-          gap: 8,
+          gap: 6,
           alignItems: "center",
+        },
+        segmentBar: {
+          flexDirection: "row",
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 9,
+          padding: 3,
+          gap: 3,
+        },
+        segmentBtn: {
+          flex: 1,
+          alignItems: "center",
+          justifyContent: "center",
+          borderRadius: 6,
+          paddingHorizontal: 8,
+          paddingVertical: 6,
+          minHeight: 30,
+        },
+        segmentBtnActive: {
+          backgroundColor: theme.colors.accent,
+        },
+        segmentText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          fontWeight: "500",
+        },
+        segmentTextActive: {
+          color: theme.colors.accentForeground,
+          fontWeight: "600",
+        },
+        titleAuthBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 9,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          gap: 6,
+        },
+        titleAuthRow: {
+          flexDirection: isNarrow ? "column" : "row",
+          alignItems: isNarrow ? "flex-start" : "center",
+          justifyContent: "space-between",
+          gap: 8,
+        },
+        titleAuthLeft: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+          flex: 1,
+        },
+        titleAuthLabel: {
+          color: theme.colors.foreground,
+          fontSize: 12.5,
+          fontWeight: "600",
+        },
+        titleAuthActions: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
         },
         pillBadge: {
           borderRadius: 999,
           borderWidth: 1,
-          paddingHorizontal: 9,
-          paddingVertical: 3,
+          paddingHorizontal: 8,
+          paddingVertical: 2.5,
           flexDirection: "row",
           alignSelf: "center",
           alignItems: "center",
           justifyContent: "center",
-          gap: 5,
+          gap: 4,
         },
         pillEnabled: {
           backgroundColor: theme.colors.surface2,
@@ -792,70 +1021,75 @@ function TeamPanelView({
         },
         pillTextSuccess: {
           color: theme.colors.statusSuccess,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
         },
         pillTextMuted: {
           color: theme.colors.foregroundMuted,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "500",
         },
         pillTextAccent: {
           color: theme.colors.accent,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
         },
         pillTextPool: {
           color: poolBadgePalette.text,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
         },
         pillTextParallel: {
           color: parallelBadgePalette.text,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
         },
         pillTextWorktree: {
           color: worktreeBadgePalette.text,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
         },
         pillTextWarning: {
           color: theme.colors.statusWarning,
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: "600",
         },
         infoLine: {
           color: theme.colors.foreground,
-          fontSize: 13,
+          fontSize: 12.5,
         },
         mutedText: {
           color: theme.colors.foregroundMuted,
-          fontSize: 12.5,
+          fontSize: 12,
         },
         warningText: {
           color: theme.colors.statusWarning,
-          fontSize: 12.5,
+          fontSize: 12,
         },
         errorText: {
           color: theme.colors.statusDanger,
-          fontSize: 13,
+          fontSize: 12.5,
         },
         buttonRow: {
           flexDirection: "row",
           flexWrap: "wrap",
-          gap: 8,
+          gap: 6,
+          alignItems: "center",
         },
         btn: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 8,
-          paddingHorizontal: layout.compact ? 10 : 12,
-          paddingVertical: 7,
+          paddingHorizontal: isNarrow ? 9 : 11,
+          paddingVertical: 6,
           flexDirection: "row",
           alignItems: "center",
-          gap: 6,
+          gap: 5,
+        },
+        btnCompact: {
+          paddingHorizontal: 8,
+          paddingVertical: 5,
         },
         btnPrimary: {
           backgroundColor: theme.colors.accent,
@@ -866,38 +1100,38 @@ function TeamPanelView({
         },
         btnText: {
           color: theme.colors.foreground,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "500",
         },
         btnTextPrimary: {
           color: theme.colors.accentForeground,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "600",
         },
         itemCard: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
           borderWidth: 1,
-          borderRadius: 10,
-          padding: layout.compact ? 10 : 12,
+          borderRadius: 9,
+          padding: isNarrow ? 9 : 11,
           gap: 5,
         },
         itemHeader: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isNarrow ? "column" : "row",
           justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
+          alignItems: isNarrow ? "flex-start" : "center",
           gap: 6,
         },
         itemTitleRow: {
           flexDirection: "row",
           alignItems: "center",
           flexWrap: "wrap",
-          gap: 6,
+          gap: 5,
           flex: 1,
         },
         itemTitle: {
           color: theme.colors.foreground,
-          fontSize: 13.5,
+          fontSize: 13,
           fontWeight: "600",
         },
         statusDot: {
@@ -908,18 +1142,18 @@ function TeamPanelView({
         listGap: {
           gap: 8,
         },
-        overrideBox: {
-          backgroundColor: theme.colors.surface2,
+        overrideCard: {
+          backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.accent,
           borderWidth: 1,
-          borderRadius: 10,
-          padding: layout.compact ? 10 : 12,
+          borderRadius: 12,
+          padding: isNarrow ? 12 : 14,
           gap: 8,
         },
         overrideRow: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isNarrow ? "column" : "row",
           justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
+          alignItems: isNarrow ? "flex-start" : "center",
           gap: 6,
         },
         roleGroupBox: {
@@ -927,13 +1161,13 @@ function TeamPanelView({
           borderWidth: 1,
           borderRadius: 10,
           backgroundColor: theme.colors.surface0,
-          padding: layout.compact ? 8 : 10,
+          padding: isNarrow ? 8 : 10,
           gap: 8,
         },
         roleGroupHeader: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isNarrow ? "column" : "row",
           justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
+          alignItems: isNarrow ? "flex-start" : "center",
           gap: 6,
         },
         roleGroupTitleRow: {
@@ -954,13 +1188,16 @@ function TeamPanelView({
         },
         worktreeMetaText: {
           color: worktreeBadgePalette.text,
-          fontSize: 12,
+          fontSize: 11.5,
           flexShrink: 1,
+        },
+        metaDetailRow: {
+          gap: 2,
         },
       }),
     [
       theme,
-      layout.compact,
+      isNarrow,
       poolBadgePalette,
       parallelBadgePalette,
       worktreeBadgePalette,
@@ -1060,7 +1297,7 @@ function TeamPanelView({
           <ModelPoolPillsList
             specs={poolSpecs}
             theme={theme}
-            compact={layout.compact}
+            compact={true}
             locale={locale}
             primaryLabel={t("settings.members.primaryRankLabel")}
             candidateLabel={(index) =>
@@ -1084,7 +1321,9 @@ function TeamPanelView({
           </Text>
         ) : null}
         {!isOptional && member.responsibilities.trim() ? (
-          <Text style={styles.mutedText}>{member.responsibilities.trim()}</Text>
+          <Text numberOfLines={2} style={styles.mutedText}>
+            {member.responsibilities.trim()}
+          </Text>
         ) : null}
       </View>
     );
@@ -1169,11 +1408,11 @@ function TeamPanelView({
             <Pressable
               accessibilityRole="button"
               onPress={() => navigation.openAgent({ agentId: item.agentId })}
-              style={styles.btn}
+              style={[styles.btn, styles.btnCompact]}
             >
               <Icon
                 name="ExternalLink"
-                size={13}
+                size={12}
                 color={theme.colors.foreground}
               />
               <Text style={styles.btnText}>{t("panel.openAgentAction")}</Text>
@@ -1232,7 +1471,11 @@ function TeamPanelView({
 
   if (error && !state) {
     return (
-      <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      <ScrollView
+        onLayout={handlePanelLayout}
+        style={styles.screen}
+        contentContainerStyle={styles.content}
+      >
         <View style={styles.card}>
           <Text style={styles.sectionTitle}>{t("panel.loadError")}</Text>
           <Text style={styles.errorText}>{error}</Text>
@@ -1257,18 +1500,36 @@ function TeamPanelView({
     );
   }
 
+  const segmentItems: readonly {
+    readonly id: SessionModeSegment;
+    readonly label: Str;
+    readonly value: Bool | null;
+  }[] = [
+    { id: "auto", label: t("panel.segmentAuto"), value: null },
+    { id: "on", label: t("panel.segmentOn"), value: true },
+    { id: "off", label: t("panel.segmentOff"), value: false },
+  ];
+
+  const hasMoreInfo = Boolean(
+    state && (state.cwd || state.excludedByDirectory || state.activePresetId),
+  );
+
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      {/* Top Status Card */}
+    <ScrollView
+      onLayout={handlePanelLayout}
+      style={styles.screen}
+      contentContainerStyle={styles.content}
+    >
+      {/* 1. Merged Status & Quick Controls Card */}
       <View style={styles.card}>
         <View style={styles.headerRow}>
           <View style={styles.headerTitleRow}>
             <Icon
               icon={TEAM_MANAGER_ICON}
-              size={18}
+              size={17}
               color={theme.colors.foreground}
             />
-            <Text style={styles.titleText}>
+            <Text numberOfLines={1} style={styles.titleText}>
               {workspaceName ??
                 (agentId ? t("panel.title") : t("panel.workspaceTitle"))}
             </Text>
@@ -1278,182 +1539,318 @@ function TeamPanelView({
               accessibilityRole="button"
               disabled={refreshing}
               onPress={() => void loadState({ silent: false })}
-              style={[styles.btn, refreshing ? styles.btnDisabled : null]}
+              style={[
+                styles.btn,
+                styles.btnCompact,
+                refreshing ? styles.btnDisabled : null,
+              ]}
             >
-              <Icon name="RefreshCw" size={13} color={theme.colors.foreground} />
+              <Icon name="RefreshCw" size={12} color={theme.colors.foreground} />
               <Text style={styles.btnText}>{t("panel.refreshAction")}</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
               onPress={() => openPluginSettings("team")}
-              style={styles.btn}
+              style={[styles.btn, styles.btnCompact]}
             >
-              <Icon name="Settings" size={13} color={theme.colors.foreground} />
+              <Icon name="Settings" size={12} color={theme.colors.foreground} />
               <Text style={styles.btnText}>{t("panel.openSettingsAction")}</Text>
             </Pressable>
           </View>
         </View>
 
         {state ? (
-          <>
-            <View style={styles.metaRow}>
-              <View
-                style={[
-                  styles.pillBadge,
+          <View style={styles.metaRow}>
+            <View
+              style={[
+                styles.pillBadge,
+                state.effectiveEnabled
+                  ? styles.pillEnabled
+                  : styles.pillDisabled,
+              ]}
+            >
+              <Text
+                style={
                   state.effectiveEnabled
-                    ? styles.pillEnabled
-                    : styles.pillDisabled,
-                ]}
+                    ? styles.pillTextSuccess
+                    : styles.pillTextMuted
+                }
               >
-                <Text
-                  style={
-                    state.effectiveEnabled
-                      ? styles.pillTextSuccess
-                      : styles.pillTextMuted
-                  }
-                >
-                  {state.effectiveEnabled
-                    ? t("panel.statusEnabled")
-                    : t("panel.statusDisabled")}
-                </Text>
-              </View>
-
-              <View style={[styles.pillBadge, styles.pillDisabled]}>
-                <Text style={styles.pillTextMuted}>
-                  {t("panel.decisionSourceLabel")}:{" "}
-                  {t(getSourceLabelKey(state.decisionSource))}
-                </Text>
-              </View>
-
-              <View
-                style={[
-                  styles.pillBadge,
-                  state.activePreset.commanderNoDirectEdit
-                    ? styles.pillAccent
-                    : styles.pillDisabled,
-                ]}
-              >
-                <Icon
-                  name="ShieldCheck"
-                  size={13}
-                  color={
-                    state.activePreset.commanderNoDirectEdit
-                      ? theme.colors.accent
-                      : theme.colors.foregroundMuted
-                  }
-                />
-                <Text
-                  style={
-                    state.activePreset.commanderNoDirectEdit
-                      ? styles.pillTextAccent
-                      : styles.pillTextMuted
-                  }
-                >
-                  {state.activePreset.commanderNoDirectEdit
-                    ? t("panel.noDirectEditBadge")
-                    : t("panel.allowDirectEditBadge")}
-                </Text>
-              </View>
+                {state.effectiveEnabled
+                  ? t("panel.statusEnabled")
+                  : t("panel.statusDisabled")}
+              </Text>
             </View>
 
-            <Text style={styles.infoLine}>
-              {t("panel.activePresetLabel")}: {state.activePreset.name} (
-              {state.activePresetId})
-            </Text>
-
-            {state.excludedByDirectory ? (
-              <Text style={styles.warningText}>
-                {t("panel.excludedByLabel", {
-                  rule: state.excludedByDirectory,
-                })}
+            <View style={[styles.pillBadge, styles.pillAccent]}>
+              <Text style={styles.pillTextAccent}>
+                {state.activePreset.name}
               </Text>
-            ) : null}
+            </View>
 
-            {state.cwd ? (
-              <Text style={styles.mutedText}>{state.cwd}</Text>
-            ) : null}
-          </>
+            <View style={[styles.pillBadge, styles.pillDisabled]}>
+              <Text style={styles.pillTextMuted}>
+                {t(getSourceLabelKey(state.decisionSource))}
+              </Text>
+            </View>
+
+            <View
+              style={[
+                styles.pillBadge,
+                state.activePreset.commanderNoDirectEdit
+                  ? styles.pillAccent
+                  : styles.pillDisabled,
+              ]}
+            >
+              <Icon
+                name="ShieldCheck"
+                size={12}
+                color={
+                  state.activePreset.commanderNoDirectEdit
+                    ? theme.colors.accent
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                style={
+                  state.activePreset.commanderNoDirectEdit
+                    ? styles.pillTextAccent
+                    : styles.pillTextMuted
+                }
+              >
+                {state.activePreset.commanderNoDirectEdit
+                  ? t("panel.noDirectEditBadge")
+                  : t("panel.allowDirectEditBadge")}
+              </Text>
+            </View>
+          </View>
         ) : null}
-      </View>
 
-      {/* Quick Actions Card */}
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>{t("panel.quickActionsTitle")}</Text>
-        {agentId ? (
-          <>
-            <View style={styles.buttonRow}>
+        {state?.excludedByDirectory && !state.effectiveEnabled ? (
+          <Text style={styles.warningText}>
+            {t("panel.excludedByLabel", {
+              rule: state.excludedByDirectory,
+            })}
+          </Text>
+        ) : null}
+
+        {/* 3-Segment Session / Workspace Team Mode Switcher */}
+        <View accessibilityRole="tablist" style={styles.segmentBar}>
+          {segmentItems.map((seg) => {
+            const selected = activeModeSegment === seg.id;
+            return (
               <Pressable
-                accessibilityRole="button"
+                key={seg.id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
                 disabled={busyAction}
-                onPress={() => void handleSessionMetadata(true)}
+                onPress={() =>
+                  void (agentId
+                    ? handleSessionMetadata(seg.value)
+                    : handleWorkspaceOverride(seg.value))
+                }
                 style={[
-                  styles.btn,
-                  styles.btnPrimary,
+                  styles.segmentBtn,
+                  selected ? styles.segmentBtnActive : null,
                   busyAction ? styles.btnDisabled : null,
                 ]}
               >
-                <Text style={styles.btnTextPrimary}>
-                  {t("panel.sessionEnableAction")}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={busyAction}
-                onPress={() => void handleSessionMetadata(false)}
-                style={[styles.btn, busyAction ? styles.btnDisabled : null]}
-              >
-                <Text style={styles.btnText}>
-                  {t("panel.sessionDisableAction")}
-                </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={busyAction}
-                onPress={() => void handleSessionMetadata(null)}
-                style={[styles.btn, busyAction ? styles.btnDisabled : null]}
-              >
-                <Text style={styles.btnText}>
-                  {t("panel.sessionAutoAction")}
-                </Text>
-              </Pressable>
-            </View>
-
-            <View style={styles.listGap}>
-              <View style={styles.buttonRow}>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busyAction || isSessionRunning}
-                  onPress={() => void handleReloadSession()}
+                <Text
+                  numberOfLines={1}
                   style={[
-                    styles.btn,
-                    busyAction || isSessionRunning ? styles.btnDisabled : null,
+                    styles.segmentText,
+                    selected ? styles.segmentTextActive : null,
                   ]}
                 >
-                  <Icon
-                    name="RefreshCw"
-                    size={13}
-                    color={theme.colors.foreground}
-                  />
-                  <Text style={styles.btnText}>
-                    {t("panel.reloadSessionAction")}
+                  {seg.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        {/* Conditional Commander Session Auto-Rename Authorization Row */}
+        {titleAuthView.visible ? (
+          <View style={styles.titleAuthBox}>
+            <View style={styles.titleAuthRow}>
+              <View style={styles.titleAuthLeft}>
+                <Icon
+                  name="PenLine"
+                  size={13}
+                  color={
+                    titleAuthView.status === "active"
+                      ? theme.colors.statusSuccess
+                      : titleAuthView.status === "paused_external"
+                        ? theme.colors.statusWarning
+                        : theme.colors.foregroundMuted
+                  }
+                />
+                <Text style={styles.titleAuthLabel}>
+                  {t("panel.sessionTitle.label")}
+                </Text>
+                <View
+                  style={[
+                    styles.pillBadge,
+                    titleAuthView.status === "active"
+                      ? styles.pillEnabled
+                      : titleAuthView.status === "paused_external"
+                        ? styles.pillWarning
+                        : styles.pillDisabled,
+                  ]}
+                >
+                  <Text
+                    style={
+                      titleAuthView.status === "active"
+                        ? styles.pillTextSuccess
+                        : titleAuthView.status === "paused_external"
+                          ? styles.pillTextWarning
+                          : styles.pillTextMuted
+                    }
+                  >
+                    {titleAuthView.status === "active"
+                      ? t("panel.sessionTitle.statusActive")
+                      : titleAuthView.status === "paused_external"
+                        ? t("panel.sessionTitle.statusPausedExternal")
+                        : t("panel.sessionTitle.statusDisabled")}
                   </Text>
-                </Pressable>
+                </View>
+              </View>
+
+              <View style={styles.titleAuthActions}>
+                {titleAuthView.status === "disabled" ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={titleAuthBusy || !titleAuthView.canEnable}
+                    onPress={() => void handleSetSessionTitleManagement(true)}
+                    style={[
+                      styles.btn,
+                      styles.btnCompact,
+                      styles.btnPrimary,
+                      titleAuthBusy || !titleAuthView.canEnable
+                        ? styles.btnDisabled
+                        : null,
+                    ]}
+                  >
+                    <Text style={styles.btnTextPrimary}>
+                      {titleAuthBusy
+                        ? t("panel.sessionTitle.updatingAction")
+                        : t("panel.sessionTitle.enableAction")}
+                    </Text>
+                  </Pressable>
+                ) : titleAuthView.status === "active" ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={titleAuthBusy || !titleAuthView.canDisable}
+                    onPress={() => void handleSetSessionTitleManagement(false)}
+                    style={[
+                      styles.btn,
+                      styles.btnCompact,
+                      titleAuthBusy || !titleAuthView.canDisable
+                        ? styles.btnDisabled
+                        : null,
+                    ]}
+                  >
+                    <Text style={styles.btnText}>
+                      {titleAuthBusy
+                        ? t("panel.sessionTitle.updatingAction")
+                        : t("panel.sessionTitle.disableAction")}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={titleAuthBusy || !titleAuthView.canEnable}
+                      onPress={() => void handleSetSessionTitleManagement(true)}
+                      style={[
+                        styles.btn,
+                        styles.btnCompact,
+                        styles.btnPrimary,
+                        titleAuthBusy || !titleAuthView.canEnable
+                          ? styles.btnDisabled
+                          : null,
+                      ]}
+                    >
+                      <Text style={styles.btnTextPrimary}>
+                        {titleAuthBusy
+                          ? t("panel.sessionTitle.updatingAction")
+                          : t("panel.sessionTitle.reauthorizeAction")}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={titleAuthBusy || !titleAuthView.canDisable}
+                      onPress={() =>
+                        void handleSetSessionTitleManagement(false)
+                      }
+                      style={[
+                        styles.btn,
+                        styles.btnCompact,
+                        titleAuthBusy || !titleAuthView.canDisable
+                          ? styles.btnDisabled
+                          : null,
+                      ]}
+                    >
+                      <Text style={styles.btnText}>
+                        {t("panel.sessionTitle.disableAction")}
+                      </Text>
+                    </Pressable>
+                  </>
+                )}
+              </View>
+            </View>
+
+            {!titleAuthView.capabilityAvailable &&
+            titleAuthView.status !== "active" ? (
+              <Text style={styles.mutedText}>
+                {t("panel.sessionTitle.unavailableHint", {
+                  reason: formatCapabilityReason(
+                    titleAuthView.capabilityReason,
+                  ),
+                })}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Compact Session Actions (Reload & Prune Stale) */}
+        {agentId ? (
+          <View style={styles.listGap}>
+            <View style={styles.buttonRow}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={busyAction || isSessionRunning}
+                onPress={() => void handleReloadSession()}
+                style={[
+                  styles.btn,
+                  styles.btnCompact,
+                  busyAction || isSessionRunning ? styles.btnDisabled : null,
+                ]}
+              >
+                <Icon
+                  name="RefreshCw"
+                  size={12}
+                  color={theme.colors.foreground}
+                />
+                <Text style={styles.btnText}>
+                  {t("panel.compactReloadAction")}
+                </Text>
+              </Pressable>
+
+              {canArchiveStaleForCommander ? (
                 <Pressable
                   accessibilityRole="button"
-                  disabled={
-                    busyAction || archivingStale || !canArchiveStaleForCommander
-                  }
+                  disabled={busyAction || archivingStale}
                   onPress={() => void handleArchiveStaleSubagents()}
                   style={[
                     styles.btn,
-                    busyAction || archivingStale || !canArchiveStaleForCommander
-                      ? styles.btnDisabled
-                      : null,
+                    styles.btnCompact,
+                    busyAction || archivingStale ? styles.btnDisabled : null,
                   ]}
                 >
                   <Icon
                     name="Archive"
-                    size={13}
+                    size={12}
                     color={theme.colors.foreground}
                   />
                   <Text style={styles.btnText}>
@@ -1462,145 +1859,86 @@ function TeamPanelView({
                       : t("panel.archiveStaleSubagentsAction")}
                   </Text>
                 </Pressable>
-              </View>
-              <Text style={styles.mutedText}>
-                {isSessionRunning
-                  ? t("panel.reloadRunningHint")
-                  : t("panel.reloadSessionHint")}
-              </Text>
-            </View>
-          </>
-        ) : (
-          <View style={styles.buttonRow}>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busyAction}
-              onPress={() => void handleWorkspaceOverride(true)}
-              style={[
-                styles.btn,
-                styles.btnPrimary,
-                busyAction ? styles.btnDisabled : null,
-              ]}
-            >
-              <Text style={styles.btnTextPrimary}>
-                {t("panel.workspaceEnableAction")}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busyAction}
-              onPress={() => void handleWorkspaceOverride(false)}
-              style={[styles.btn, busyAction ? styles.btnDisabled : null]}
-            >
-              <Text style={styles.btnText}>
-                {t("panel.workspaceDisableAction")}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              disabled={busyAction}
-              onPress={() => void handleWorkspaceOverride(null)}
-              style={[styles.btn, busyAction ? styles.btnDisabled : null]}
-            >
-              <Text style={styles.btnText}>
-                {t("panel.workspaceClearAction")}
-              </Text>
-            </Pressable>
-          </View>
-        )}
-      </View>
-
-      {/* Team Roster Card */}
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>{t("panel.rosterTitle")}</Text>
-
-        {sessionOverrideEntries.length > 0 ? (
-          <View style={styles.overrideBox}>
-            <View style={styles.itemHeader}>
-              <Text style={styles.itemTitle}>
-                {t("panel.sessionOverridesTitle", {
-                  count: sessionOverrideEntries.length,
-                })}
-              </Text>
-              {targetCommanderId ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={busyAction}
-                  onPress={() => void handleClearAllSessionOverrides()}
-                  style={[styles.btn, busyAction ? styles.btnDisabled : null]}
-                >
-                  <Icon
-                    name="Trash2"
-                    size={13}
-                    color={theme.colors.foreground}
-                  />
-                  <Text style={styles.btnText}>
-                    {t("panel.clearAllOverridesAction")}
-                  </Text>
-                </Pressable>
               ) : null}
             </View>
 
-            <View style={styles.listGap}>
-              {sessionOverrideEntries.map(([roleId, override]) => (
-                <View key={roleId} style={styles.overrideRow}>
-                  <View style={styles.itemTitleRow}>
-                    <View style={[styles.pillBadge, styles.pillAccent]}>
-                      <Text style={styles.pillTextAccent}>{roleId}</Text>
-                    </View>
-                    <Text style={styles.infoLine}>
-                      {formatSessionOverrideTarget(override, locale)}
-                    </Text>
-                  </View>
-                  {targetCommanderId ? (
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={busyAction}
-                      onPress={() =>
-                        void handleResetSingleSessionOverride(roleId)
-                      }
-                      style={[
-                        styles.btn,
-                        busyAction ? styles.btnDisabled : null,
-                      ]}
-                    >
-                      <Text style={styles.btnText}>
-                        {t("panel.resetSingleOverrideAction")}
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              ))}
-            </View>
+            {isSessionRunning ? (
+              <Text style={styles.mutedText}>
+                {t("panel.reloadRunningHint")}
+              </Text>
+            ) : null}
           </View>
-        ) : null}
-
-        <Text style={styles.subSectionTitle}>
-          {t("panel.activeMembersTitle", { count: activeMembers.length })}
-        </Text>
-        {activeMembers.length === 0 ? (
-          <Text style={styles.mutedText}>{t("panel.noMembers")}</Text>
-        ) : (
-          <View style={styles.listGap}>
-            {activeMembers.map((member) => renderMemberCard(member, false))}
-          </View>
-        )}
-
-        {optionalMembers.length > 0 ? (
-          <>
-            <Text style={styles.subSectionTitle}>
-              {t("panel.optionalMembersTitle", {
-                count: optionalMembers.length,
-              })}
-            </Text>
-            <View style={styles.listGap}>
-              {optionalMembers.map((member) => renderMemberCard(member, true))}
-            </View>
-          </>
         ) : null}
       </View>
 
-      {/* Workspace Sessions & Subagents Card */}
+      {/* 2. Highlighted Session Model Overrides (hidden when empty) */}
+      {sessionOverrideEntries.length > 0 ? (
+        <View style={styles.overrideCard}>
+          <View style={styles.itemHeader}>
+            <Text style={styles.sectionTitle}>
+              {t("panel.sessionOverridesTitle", {
+                count: sessionOverrideEntries.length,
+              })}
+            </Text>
+            {targetCommanderId ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={busyAction}
+                onPress={() => void handleClearAllSessionOverrides()}
+                style={[
+                  styles.btn,
+                  styles.btnCompact,
+                  busyAction ? styles.btnDisabled : null,
+                ]}
+              >
+                <Icon
+                  name="Trash2"
+                  size={12}
+                  color={theme.colors.foreground}
+                />
+                <Text style={styles.btnText}>
+                  {t("panel.clearAllOverridesAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+
+          <View style={styles.listGap}>
+            {sessionOverrideEntries.map(([roleId, override]) => (
+              <View key={roleId} style={styles.overrideRow}>
+                <View style={styles.itemTitleRow}>
+                  <View style={[styles.pillBadge, styles.pillAccent]}>
+                    <Text style={styles.pillTextAccent}>{roleId}</Text>
+                  </View>
+                  <Text style={styles.infoLine}>
+                    {formatSessionOverrideTarget(override, locale)}
+                  </Text>
+                </View>
+                {targetCommanderId ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busyAction}
+                    onPress={() =>
+                      void handleResetSingleSessionOverride(roleId)
+                    }
+                    style={[
+                      styles.btn,
+                      styles.btnCompact,
+                      busyAction ? styles.btnDisabled : null,
+                    ]}
+                  >
+                    <Text style={styles.btnText}>
+                      {t("panel.resetSingleOverrideAction")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : null}
+
+      {/* 3. Workspace Sessions & Subagents Card (Promoted above Team Roster) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>
           {t("panel.agentsTitle", { count: totalAgentCount })}
@@ -1660,6 +1998,103 @@ function TeamPanelView({
           </View>
         )}
       </View>
+
+      {/* 4. Collapsible Team Roster Accordion (default collapsed) */}
+      <View style={styles.accordionCard}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: rosterOpen }}
+          onPress={() => setRosterOpen((open) => !open)}
+          style={styles.accordionHeaderBtn}
+        >
+          <Text style={styles.sectionTitle}>
+            {t("panel.rosterAccordionTitle", {
+              core: activeMembers.length,
+              onDemand: optionalMembers.length,
+            })}
+          </Text>
+          <Icon
+            name={rosterOpen ? "ChevronDown" : "ChevronRight"}
+            size={16}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+
+        {rosterOpen ? (
+          <View style={styles.accordionBody}>
+            <Text style={styles.subSectionTitle}>
+              {t("panel.activeMembersTitle", { count: activeMembers.length })}
+            </Text>
+            {activeMembers.length === 0 ? (
+              <Text style={styles.mutedText}>{t("panel.noMembers")}</Text>
+            ) : (
+              <View style={styles.listGap}>
+                {activeMembers.map((member) => renderMemberCard(member, false))}
+              </View>
+            )}
+
+            {optionalMembers.length > 0 ? (
+              <>
+                <Text style={styles.subSectionTitle}>
+                  {t("panel.optionalMembersTitle", {
+                    count: optionalMembers.length,
+                  })}
+                </Text>
+                <View style={styles.listGap}>
+                  {optionalMembers.map((member) =>
+                    renderMemberCard(member, true),
+                  )}
+                </View>
+              </>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+
+      {/* 5. Collapsible More Info Accordion (default collapsed) */}
+      {hasMoreInfo && state ? (
+        <View style={styles.accordionCard}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: moreInfoOpen }}
+            onPress={() => setMoreInfoOpen((open) => !open)}
+            style={styles.accordionHeaderBtn}
+          >
+            <Text style={styles.sectionTitle}>{t("panel.moreInfoTitle")}</Text>
+            <Icon
+              name={moreInfoOpen ? "ChevronDown" : "ChevronRight"}
+              size={16}
+              color={theme.colors.foregroundMuted}
+            />
+          </Pressable>
+
+          {moreInfoOpen ? (
+            <View style={styles.accordionBody}>
+              <View style={styles.metaDetailRow}>
+                <Text style={styles.subSectionTitle}>
+                  {t("panel.presetIdLabel")}
+                </Text>
+                <Text style={styles.mutedText}>{state.activePresetId}</Text>
+              </View>
+              {state.cwd ? (
+                <View style={styles.metaDetailRow}>
+                  <Text style={styles.subSectionTitle}>
+                    {t("panel.workspacePathLabel")}
+                  </Text>
+                  <Text style={styles.mutedText}>{state.cwd}</Text>
+                </View>
+              ) : null}
+              {state.excludedByDirectory ? (
+                <Text style={styles.warningText}>
+                  {t("panel.excludedByLabel", {
+                    rule: state.excludedByDirectory,
+                  })}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
     </ScrollView>
   );
 }
@@ -1677,22 +2112,13 @@ export function TeamAgentPanel({
     params.agentId,
     (agent) => !agent.background && !isSubagentLabels(agent.labels),
   );
-  const agentDisplaySignature = useAgent(params.agentId, (agent) => {
-    const meta = agent.metadata;
-    const enabled = meta[METADATA_KEYS.teamEnabled];
-    const preset = meta[METADATA_KEYS.presetId];
-    const overrides = meta[METADATA_KEYS.memberOverrides];
-    return [
-      agent.status,
-      agent.provider,
-      agent.model ?? "",
-      agent.currentModeId ?? "",
-      agent.thinkingOptionId ?? "",
-      String(enabled ?? ""),
-      String(preset ?? ""),
-      overrides ? JSON.stringify(overrides) : "",
-    ].join("|");
+  const sessionTeamOverride = useAgent(params.agentId, (agent) => {
+    const raw = agent.metadata[METADATA_KEYS.teamEnabled];
+    return typeof raw === "boolean" ? raw : null;
   });
+  const agentDisplaySignature = useAgent(params.agentId, (agent) =>
+    buildAgentDisplaySignature(agent),
+  );
 
   return (
     <TeamPanelView
@@ -1701,6 +2127,7 @@ export function TeamAgentPanel({
       agentStatus={agentStatus}
       agentDisplaySignature={agentDisplaySignature}
       isCommanderSession={isCommanderSession}
+      sessionTeamOverride={sessionTeamOverride}
       revision={revision}
       theme={theme}
       layout={layout}

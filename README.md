@@ -13,6 +13,7 @@ Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project 
 - **Role isolation and configuration fallback**: Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Child sessions receive only their role instructions and do not receive Commander instructions.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
+- **Optional session renaming** — [Let a Commander update its own title](#commander-session-titles) when you switch tasks. A manual rename pauses automatic changes.
 
 In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles with identical primary model settings can refer to the first matching role and keep their own candidates. If several Core roles need model discovery, the prompt groups them by status and target provider and gives one `list_providers / list_models` instruction per group. A host substitution still shows the affected role's reason and replacement parameters. If a saved model is unavailable and neither the host nor the caller provides a fallback, the Commander prompt and roster creation parameters ask for a new provider and model and omit the saved settings.
 
@@ -23,6 +24,26 @@ In the v0.10.1 full-stack test with Freefall disabled and both the Advisor and D
 Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
 
 In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrapped in quotes by Lazy MCP hosts such as Antigravity. When neither a role label nor role metadata is present, a child title starting with `[advisor]` or another role ID supplies the role for prompt injection.
+
+## Settings and session panel in v0.11.0
+
+Team Manager settings now have three tabs. **Team orchestration** groups presets and roles, **Desktop QA** holds automation settings, and **General & maintenance** groups host preferences and cleanup actions. Two-line role cards keep the roster compact. Expand details as needed.
+
+Open `/team` in a Commander session to see its status first. The panel combines the team summaries and refreshes the current title and manual rename protection together.
+
+### Commander session titles
+
+Renaming is off by default. Turn it on for the current Commander in the team panel. The panel calls `team.set_session_title_management` with `{ agentId, enabled }`. Enabling it saves the current title as a reference in session metadata (`METADATA_KEYS.managedTitle`). It leaves the title itself unchanged.
+
+| State | What it means |
+| --- | --- |
+| `disabled` | This session has no valid authorization. |
+| `active` | The current title matches the saved title. The Commander can rename it when team mode and the host CLI are available. |
+| `paused_external` | The title changed outside the tool. Reauthorize to adopt the new title, or turn the feature off to clear the saved reference. |
+
+Only the interactive top-level Commander gets `team_rename_session`. It accepts a title for its own session and allows one successful change per turn. The tool description carries the guidance for choosing a title, so the Commander prompt stays byte-for-byte unchanged.
+
+The host adapter in [server/session-title.ts](server/session-title.ts) checks that the Paseo CLI connects to the session's daemon before allowing a rename. An explicit workspace opt-out blocks authorization even if the session has team mode on. You can still revoke access when team mode is off or the CLI is unavailable. After a change, the plugin reloads the session only if it confirms the session is still idle. Otherwise, reopen it when convenient to refresh the available tools.
 
 ## Full-stack team (default)
 
@@ -138,6 +159,8 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v2/workflows.
 
 ## Settings migration
 
+v0.11.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. Title authorization belongs to each Commander session, and the new tabs use the existing settings and model overrides.
+
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
 v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only. The v2 workflow directory is separate from the old cache.
@@ -210,7 +233,7 @@ Starting in v0.9.0, `autoArchiveStaleSubagents` defaults to `true` for new and e
 - **Idle sessions** with a role label or role metadata compete within their Commander's workspace. Each role keeps one session, preferring an in-sync instance, then one that can update in place, then an unresolved or old-provider instance. Within each group the newest wins. A lone old-provider instance stays available for handoff.
 - **Protected sessions** include running, initializing, errored and background agents, desktop lock holders and waiters, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
 
-The server exposes `team.archive_stale_subagents` for immediate cleanup without the five-minute grace period. This phase adds the RPC and setting to the shared and server layers. Client controls are pending.
+For immediate cleanup without the five-minute grace period, use General & maintenance for the whole host or the team panel for one Commander. Both call `team.archive_stale_subagents`.
 
 | Input | Scope |
 | --- | --- |

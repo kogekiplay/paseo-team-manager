@@ -4,6 +4,7 @@ import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defau
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
 import { detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import { findMemberByRole, isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
+import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
 
@@ -61,6 +62,16 @@ export function applyAgentCreateBefore(
       [METADATA_KEYS.presetId]: metadata?.[METADATA_KEYS.presetId] ?? preset.id,
     },
   };
+}
+
+export function canOfferSessionRename(
+  request: PluginHookRequests["agent.open.before"] & { parentAgentId?: string | null },
+  settings: TeamSettingsValues,
+  homeDir: string,
+) {
+  if (request.purpose !== "interactive" || request.background || request.parentAgentId || isSubagentLabels(request.labels)) return false;
+  if (resolveSessionTitleManagementState(request.title, request.metadata, request.agentId).status !== "active") return false;
+  return isSessionTitleTeamEnabled(request, settings, homeDir);
 }
 
 export function applyAgentOpenBefore(

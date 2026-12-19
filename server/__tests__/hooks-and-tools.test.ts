@@ -4,6 +4,7 @@ import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import { describeHostQaLanes, requiredFreefallTools } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { z } from "zod";
 import type { PluginHookRequests } from "@getpaseo/plugin/server";
 import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
@@ -13,7 +14,9 @@ import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
 } from "../../shared/settings.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
-import { clearCommanderSessionOverrides, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
+import { clearCommanderSessionOverrides, createRenameSessionTool, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
+import { handleSetSessionTitleManagement } from "../rpc.ts";
+import type { SessionTitleWriter } from "../session-title.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 
 type PaseoAgent = HostAgent;
@@ -1072,4 +1075,243 @@ test("roster cleanup hint excludes the lock holder and FIFO, caps IDs at eight a
   assert.deepEqual(protectedIds, new Set(["holder", "queued"]));
   lock.onAgentEnded("queued");
   assert.equal(lock.getProtectedAgentIds().size, 0);
+});
+
+function setupRenameTool() {
+  const key = METADATA_KEYS.managedTitle;
+  const id = "commander";
+  const metadata: AgentMetadata = { [key]: { version: 1, agentId: id, managedTitle: "原名", updatedAt: "initial" }, retained: true };
+  const current = {
+    id, cwd, workspaceId, status: "running", background: false, parentAgentId: null as string | null,
+    provider: "codex", labels: {}, metadata, title: "原名",
+  };
+  const patches: AgentMetadata[] = [];
+  const calls: Parameters<SessionTitleWriter["rename"]>[0][] = [];
+  const handle = {
+    address: { serverId: "srv_test" },
+    refresh: async () => ({ agent: { ...current } }),
+    setMetadata: async (patch: AgentMetadata) => {
+      patches.push(patch);
+      current.metadata = { ...current.metadata, ...patch };
+    },
+  };
+  const workspace: Record<string, unknown> = {};
+  const paseo = {
+    agents: { ref: () => handle },
+    workspaces: { ref: () => ({ refresh: async () => workspace }) },
+  } as unknown as PaseoApi;
+  const writer: SessionTitleWriter = {
+    probe: async () => ({ available: true }),
+    clearCache() {},
+    async rename(input) {
+      calls.push(input);
+      current.title = input.title;
+      return { ok: true };
+    },
+  };
+  const status = { value: "ready" as "loading" | "ready" | "invalid", settings };
+  const getStatus = () => status.value;
+  const renameTool = createRenameSessionTool(() => status.settings, homeDir, writer, getStatus);
+  const controller = new AbortController();
+  const context = { agent: { ...current }, paseo, signal: controller.signal };
+  const execute = (title = "新任务") => renameTool.execute({ title }, context);
+  const toggle = (enabled: boolean) => handleSetSessionTitleManagement({ agentId: id, enabled }, paseo, getStatus, writer);
+  return { current, context, workspace, controller, handle, writer, calls, patches, status, renameTool, execute, toggle };
+}
+
+function expectRenameFailure(result: ToolResult, reason: string) {
+  assert.equal(result.isError, true, result.text ?? "");
+  assert.equal((result.structuredContent as { reason: string }).reason, reason, result.text ?? "");
+}
+
+test("team_rename_session exports a flat, strict title-only schema and validates raw calls before host access", async () => {
+  const { renameTool, context, handle, calls } = setupRenameTool();
+  assert.equal(renameTool.name, "team_rename_session");
+  assert.equal(renameTool.title, "更新当前指挥会话名称");
+  const schema = z.toJSONSchema(renameTool.input);
+  assert.doesNotMatch(JSON.stringify(schema), /\$(ref|defs)/);
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ["title"]);
+  assert.deepEqual(schema.properties, { title: { type: "string", minLength: 1, maxLength: 200 } });
+  let reads = 0;
+  handle.refresh = async () => { reads++; throw new Error(); };
+  for (const key of ["agentId", "workspaceId", "serverId", "labels", "settings", "force", "unknown"]) {
+    const input = { title: "任务", [key]: true };
+    assert.equal(renameTool.input.safeParse(input).success, false);
+    expectRenameFailure(await renameTool.execute(input, context), "invalid-input");
+  }
+  for (const title of ["", "x".repeat(201), " \n ", "[Handoff] task", "a\u200bb"]) {
+    assert.ok((await renameTool.execute({ title }, context)).isError);
+  }
+  assert.equal(reads, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("a confirmed rename patches only the managed baseline, same titles are idempotent before and after a write", async () => {
+  const { execute, context, current, calls, patches } = setupRenameTool();
+  current.title = " 原名 ";
+  assert.deepEqual((await execute("原名")).structuredContent, { ok: true, changed: false, title: "原名" });
+  assert.equal(calls.length, 0);
+  assert.equal(patches.length, 0);
+  const title = "处理 待办事项";
+  assert.deepEqual((await execute(" 处理\n\t待办事项 ")).structuredContent, { ok: true, changed: true, title });
+  assert.deepEqual(calls, [{ agentId: current.id, title, expectedServerId: "srv_test", signal: context.signal }]);
+  const patch = patches[0];
+  assert.deepEqual(Object.keys(patch), [METADATA_KEYS.managedTitle]);
+  const { updatedAt } = patch[METADATA_KEYS.managedTitle] as { updatedAt: string };
+  assert.equal(new Date(updatedAt).toISOString(), updatedAt);
+  assert.deepEqual(patch[METADATA_KEYS.managedTitle], { version: 1, agentId: current.id, managedTitle: title, updatedAt });
+  assert.deepEqual((await execute(title)).structuredContent, { ok: true, changed: false, title });
+  expectRenameFailure(await execute(), "turn-limit-reached");
+  assert.equal(calls.length, 1);
+  assert.equal(patches.length, 1);
+});
+
+test("execution validates the caller and the refreshed commander independently", async () => {
+  const fixture = setupRenameTool();
+  for (const change of [{ background: true }, { parentAgentId: "parent" }]) {
+    const { context, renameTool } = fixture;
+    expectRenameFailure(await renameTool.execute({ title: "任务" }, { ...context, agent: { ...context.agent, ...change } }), "commander-required");
+  }
+  for (const change of [
+    { id: "other" }, { background: true }, { parentAgentId: "parent" }, { labels: parentLabel }, { archivedAt: "now" },
+    ...["idle", "closed", "archived", "error", "initializing"].map((status) => ({ status })),
+  ]) {
+    const { current, execute, calls } = setupRenameTool();
+    Object.assign(current, change);
+    expectRenameFailure(await execute(), "commander-unavailable");
+    assert.equal(calls.length, 0);
+  }
+  fixture.handle.address.serverId = "";
+  expectRenameFailure(await fixture.execute(), "server-id-unavailable");
+  assert.equal(fixture.calls.length, 0);
+});
+
+test("settings, workspace and live session vetoes supersede the original authorization", async () => {
+  const { execute, status, calls, current, patches } = setupRenameTool();
+  status.value = "invalid";
+  expectRenameFailure(await execute(), "settings-not-ready");
+  status.value = "ready";
+  current.metadata[METADATA_KEYS.teamEnabled] = true;
+  for (const values of [
+    { ...settings, enabled: false },
+    parseTeamSettings({ workspaceOverrides: { [workspaceId]: { enabled: false } } }),
+    parseTeamSettings({ workspaceOverrides: { [cwd]: { enabled: false } } }),
+  ]) {
+    status.settings = values;
+    expectRenameFailure(await execute(), "team-disabled");
+  }
+  status.settings = settings;
+  current.metadata[METADATA_KEYS.teamEnabled] = false;
+  expectRenameFailure(await execute(), "team-disabled");
+  current.metadata = {};
+  expectRenameFailure(await execute(), "not-authorized");
+  current.metadata = { [METADATA_KEYS.managedTitle]: { version: 1, agentId: "other", managedTitle: "原名", updatedAt: "now" } };
+  expectRenameFailure(await execute(), "not-authorized");
+  assert.equal(calls.length, 0);
+  assert.equal(patches.length, 0);
+  for (const state of [{ archivingAt: "now" }, { archiving: true }, { background: true }, { status: "archiving" }]) {
+    const f = setupRenameTool();
+    Object.assign(f.workspace, state);
+    expectRenameFailure(await f.execute(), "workspace-unavailable");
+    assert.equal(f.calls.length, 0);
+  }
+  const f = setupRenameTool();
+  Reflect.deleteProperty(f.context.paseo, "workspaces");
+  assert.equal((await f.execute()).isError, undefined);
+});
+
+test("external renames are protected even if the requested title is identical", async () => {
+  const f = setupRenameTool();
+  f.current.title = "手动改名";
+  expectRenameFailure(await f.execute(), "protected-external-title");
+  expectRenameFailure(await f.execute(f.current.title), "protected-external-title");
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.patches.length, 0);
+});
+
+test("failed CLI writes, unconfirmed readback and metadata failures do not advance the baseline", async () => {
+  const f = setupRenameTool();
+  let writes = 0;
+  f.writer.rename = async () => { writes++; return { ok: false, reason: "cli-timeout", message: "超时" }; };
+  expectRenameFailure(await f.execute(), "cli-timeout");
+  assert.equal(writes, 1);
+  f.writer.rename = async () => ({ ok: true });
+  expectRenameFailure(await f.execute(), "write-unconfirmed");
+  f.writer.rename = async () => {
+    f.handle.refresh = async () => { throw new Error("unavailable"); };
+    return { ok: true };
+  };
+  expectRenameFailure(await f.execute(), "write-unconfirmed");
+  assert.equal(f.patches.length, 0);
+  const g = setupRenameTool();
+  g.handle.setMetadata = async () => { throw new Error("private"); };
+  expectRenameFailure(await g.execute(), "metadata-update-failed");
+  expectRenameFailure(await g.execute("另一个任务"), "protected-external-title");
+  assert.equal(g.calls.length, 1);
+});
+
+test("a queued write checks cancellation and settings again immediately before writing", async () => {
+  for (const trigger of ["cancel", "invalid"]) {
+    const f = setupRenameTool();
+    const refresh = f.handle.refresh;
+    f.handle.refresh = async () => {
+      if (trigger === "cancel") f.controller.abort();
+      else f.status.value = "invalid";
+      return refresh();
+    };
+    expectRenameFailure(await f.execute(), trigger === "cancel" ? "aborted" : "settings-not-ready");
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.patches.length, 0);
+  }
+});
+
+test("concurrent requests share a single successful rename per turn", async () => {
+  const f = setupRenameTool();
+  const [first, same, second] = await Promise.all([f.execute(), f.execute(), f.execute("另一标题")]);
+  assert.deepEqual(first.structuredContent, { ok: true, changed: true, title: "新任务" });
+  assert.deepEqual(same.structuredContent, { ok: true, changed: false, title: "新任务" });
+  expectRenameFailure(second, "turn-limit-reached");
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.patches.length, 1);
+});
+
+test("authorization changes, queued cancellations and renames serialize on the commander write queue", async () => {
+  const f = setupRenameTool();
+  const started = deferred();
+  const release = deferred();
+  const apply = f.handle.setMetadata;
+  f.handle.setMetadata = async (patch) => {
+    started.resolve();
+    await release.promise;
+    await apply(patch);
+  };
+  const revoke = f.toggle(false);
+  await started.promise;
+  const rename = f.execute();
+  const controller = new AbortController();
+  const cancelled = f.renameTool.execute({ title: "已取消" }, { ...f.context, signal: controller.signal });
+  controller.abort();
+  release.resolve();
+  assert.equal((await revoke).ok, true);
+  expectRenameFailure(await rename, "not-authorized");
+  expectRenameFailure(await cancelled, "aborted");
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.patches, [{ [METADATA_KEYS.managedTitle]: null }]);
+});
+
+test("an external edit or loss of authorization during the host probe blocks the pending write", async () => {
+  for (const reason of ["protected-external-title", "not-authorized", "settings-not-ready", "commander-unavailable"]) {
+    const f = setupRenameTool();
+    f.writer.probe = async () => {
+      if (reason === "protected-external-title") f.current.title = "手动改名";
+      if (reason === "not-authorized") f.current.metadata = {};
+      if (reason === "settings-not-ready") f.status.value = "invalid";
+      if (reason === "commander-unavailable") f.current.status = "closed";
+      return { available: true };
+    };
+    expectRenameFailure(await f.execute(), reason);
+    assert.deepEqual(f.calls, []);
+    assert.deepEqual(f.patches, []);
+  }
 });

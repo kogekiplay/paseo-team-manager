@@ -10,6 +10,7 @@ import {
   copyText,
   Icon,
   Markdown,
+  Modal,
   ScrollView,
   SettingsAction,
   SettingsCard,
@@ -21,7 +22,13 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   resolvePresetMembers,
   type ResolvedTeamMember,
@@ -42,6 +49,7 @@ import {
   applyDesktopQaPatch,
   resolveDesktopQaSettings,
 } from "../shared/desktop-qa-settings.ts";
+import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
 import { buildCommanderPrompt } from "../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
@@ -59,8 +67,17 @@ import { messages } from "./messages.ts";
 import {
   getParallelBadgePalette,
   getPoolBadgePalette,
-  ModelPoolPillsList,
+  ModelSpecPillsRow,
 } from "./model-spec-pills.tsx";
+import {
+  classifyDesktopQaTabIndicator,
+  classifyResponsiveWidth,
+  DEFAULT_SETTINGS_TAB,
+  getCompactMemberPoolSummary,
+  shouldFetchDesktopQaStatus,
+  splitPresetMembers,
+  type SettingsTabId,
+} from "./settings-layout-model.ts";
 import { syncSettingsSnapshot } from "./settings-store.ts";
 import {
   addExcludedDirectory,
@@ -98,8 +115,12 @@ type VoidResult = void;
 type SaveResolver = (ok: Bool) => VoidResult;
 type AsyncBool = Promise<Bool>;
 type AsyncVoid = Promise<VoidResult>;
+type ConfirmActionKind =
+  | "reset-defaults"
+  | "delete-preset"
+  | "set-all-auto"
+  | `delete-member:${Str}`;
 type SettingsUpdater = (latest: TeamSettingsValues) => TeamSettingsValues;
-type ConfirmActionKind = "reset-defaults" | "delete-preset" | "set-all-auto";
 
 interface QueuedSave {
   readonly updaters: SettingsUpdater[];
@@ -197,6 +218,9 @@ function ReadyTeamSettingsContent({
   const settingsRef = useRef<ReadySettings>(settings);
   settingsRef.current = settings;
 
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(DEFAULT_SETTINGS_TAB);
+  const [containerWidth, setContainerWidth] = useState<number | null>(null);
+
   const [selectedPresetId, setSelectedPresetId] = useState<Str>(
     () => settings.values.defaultPresetId || settings.values.presets[0]?.id || "",
   );
@@ -208,10 +232,16 @@ function ReadyTeamSettingsContent({
   const catalogHomeDirRef = useRef<Str | undefined>(undefined);
   catalogHomeDirRef.current = catalog?.homeDir;
 
+  // Modals & default-collapsed accordions
   const [memberModalOpen, setMemberModalOpen] = useState<Bool>(false);
   const [editingMember, setEditingMember] = useState<NullableMember>(null);
+  const [presetModalOpen, setPresetModalOpen] = useState<Bool>(false);
+  const [rulesModalOpen, setRulesModalOpen] = useState<Bool>(false);
+  const [previewModalOpen, setPreviewModalOpen] = useState<Bool>(false);
+  const [onDemandOpen, setOnDemandOpen] = useState<Bool>(false);
+  const [catalogSyncOpen, setCatalogSyncOpen] = useState<Bool>(false);
+  const [excludedDirsOpen, setExcludedDirsOpen] = useState<Bool>(false);
 
-  const [previewExpanded, setPreviewExpanded] = useState<Bool>(false);
   const [previewText, setPreviewText] = useState<NullableStr>(null);
   const [previewLoading, setPreviewLoading] = useState<Bool>(false);
   const previewReqRef = useRef(0);
@@ -244,6 +274,20 @@ function ReadyTeamSettingsContent({
   const revisionFallbackTimerRef = useRef<TimerHandle>(null);
   const lastSyncedRevisionRef = useRef<Str>(settings.revision);
   const mountedRef = useRef<Bool>(true);
+
+  const handleContainerLayout = useCallback((event: LayoutChangeEvent) => {
+    const nextWidth = Math.round(event.nativeEvent.layout.width);
+    if (nextWidth > 0) {
+      setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+    }
+  }, []);
+
+  const widthTier = useMemo(
+    () => classifyResponsiveWidth(containerWidth, layout.compact),
+    [containerWidth, layout.compact],
+  );
+  const isNarrow = widthTier === "narrow";
+  const isCompactLayout = widthTier !== "wide";
 
   const clearDebounceTimer = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -411,6 +455,27 @@ function ReadyTeamSettingsContent({
     void enqueueSave((latest) => applyPresetTextFieldPatches(latest, patches));
   }, [enqueueSave]);
 
+  const flushTextOnBlur = useCallback(() => {
+    if (
+      debounceTimerRef.current === null &&
+      dirtyTextEditsRef.current.size === 0
+    ) {
+      return;
+    }
+    clearDebounceTimer();
+    flushDirtyTextEdits();
+  }, [clearDebounceTimer, flushDirtyTextEdits]);
+
+  const handleSelectTab = useCallback(
+    (nextTab: SettingsTabId) => {
+      if (nextTab === activeTab) return;
+      flushTextOnBlur();
+      clearArmedConfirm();
+      setActiveTab(nextTab);
+    },
+    [activeTab, flushTextOnBlur, clearArmedConfirm],
+  );
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -482,9 +547,7 @@ function ReadyTeamSettingsContent({
   );
 
   const commitImmediate = useCallback(
-    async (
-      updater: SettingsUpdater,
-    ): AsyncBool => {
+    async (updater: SettingsUpdater): AsyncBool => {
       clearDebounceTimer();
       const next = updater(localValuesRef.current);
       localValuesRef.current = next;
@@ -524,17 +587,6 @@ function ReadyTeamSettingsContent({
     [clearDebounceTimer, flushDirtyTextEdits],
   );
 
-  const flushTextOnBlur = useCallback(() => {
-    if (
-      debounceTimerRef.current === null &&
-      dirtyTextEditsRef.current.size === 0
-    ) {
-      return;
-    }
-    clearDebounceTimer();
-    flushDirtyTextEdits();
-  }, [clearDebounceTimer, flushDirtyTextEdits]);
-
   const loadCatalog = useCallback(
     async (refresh = false) => {
       setCatalogLoading(true);
@@ -572,6 +624,11 @@ function ReadyTeamSettingsContent({
     }
     return map;
   }, [resolvedPresetResult]);
+
+  const { core: coreMembers, onDemand: onDemandMembers } = useMemo(
+    () => splitPresetMembers(activePreset?.members ?? EMPTY_MEMBERS),
+    [activePreset?.members],
+  );
 
   const hasLockableMembers = useMemo(
     () =>
@@ -646,6 +703,12 @@ function ReadyTeamSettingsContent({
     }
   }, [resolvedDesktopQa.enabled, fetchDesktopQaStatus]);
 
+  // Lazy RPC gating: only query team.desktop_qa_status when enabled AND on the Desktop QA tab.
+  const shouldLoadDesktopQaStatus = shouldFetchDesktopQaStatus(
+    resolvedDesktopQa.enabled,
+    activeTab,
+  );
+
   useEffect(() => {
     if (!resolvedDesktopQa.enabled) {
       desktopQaStatusReqRef.current += 1;
@@ -654,26 +717,51 @@ function ReadyTeamSettingsContent({
       setDesktopQaStatusError(null);
       return;
     }
+    if (!shouldLoadDesktopQaStatus) {
+      desktopQaStatusReqRef.current += 1;
+      setDesktopQaStatusLoading(false);
+      return;
+    }
     void loadDesktopQaStatus();
     return () => {
       desktopQaStatusReqRef.current += 1;
     };
-  }, [resolvedDesktopQa.enabled, loadDesktopQaStatus]);
+  }, [
+    resolvedDesktopQa.enabled,
+    shouldLoadDesktopQaStatus,
+    loadDesktopQaStatus,
+  ]);
+
+  const desktopQaTabIndicator = useMemo(
+    () =>
+      classifyDesktopQaTabIndicator(
+        resolvedDesktopQa.enabled,
+        desktopQaStatus,
+        desktopQaStatusError,
+        resolvedDesktopQa.decider,
+      ),
+    [
+      resolvedDesktopQa.enabled,
+      desktopQaStatus,
+      desktopQaStatusError,
+      resolvedDesktopQa.decider,
+    ],
+  );
 
   const localFallbackPreview = useMemo(
     () =>
-      previewExpanded && activePreset
+      previewModalOpen && activePreset
         ? buildCommanderPrompt({
             preset: activePreset,
             resolvedMembers: resolvedPresetResult?.resolved,
             desktopQA: resolvedDesktopQa,
           })
         : "",
-    [previewExpanded, activePreset, resolvedPresetResult, resolvedDesktopQa],
+    [previewModalOpen, activePreset, resolvedPresetResult, resolvedDesktopQa],
   );
 
   useEffect(() => {
-    if (!previewExpanded || !activePreset) {
+    if (!previewModalOpen || !activePreset) {
       previewReqRef.current += 1;
       setPreviewLoading(false);
       return;
@@ -705,7 +793,7 @@ function ReadyTeamSettingsContent({
     return () => {
       clearTimeout(timer);
     };
-  }, [previewExpanded, activePreset, resolvedDesktopQa, fetchPromptPreview]);
+  }, [previewModalOpen, activePreset, resolvedDesktopQa, fetchPromptPreview]);
 
   const handleReloadIdleSessions = useCallback(async () => {
     if (reloadingIdleSessionsRef.current) return;
@@ -1218,15 +1306,151 @@ function ReadyTeamSettingsContent({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const effectiveSaveError = localSaveError ?? settings.saveError ?? null;
+  const saveStatusTone: "danger" | "warning" | "muted" | "success" =
+    effectiveSaveError
+      ? "danger"
+      : hasEmptyPresetName
+        ? "warning"
+        : autoSaving || settings.saving
+          ? "muted"
+          : "success";
+  const saveStatusLabel = effectiveSaveError
+    ? t("settings.overview.statusError")
+    : hasEmptyPresetName
+      ? t("settings.overview.statusPaused")
+      : autoSaving || settings.saving
+        ? t("settings.overview.statusSaving")
+        : t("settings.overview.statusSaved");
+
+  const catalogSummaryText = catalogLoading
+    ? t("settings.orchestration.catalogSyncSummaryLoading")
+    : catalogError
+      ? t("settings.orchestration.catalogSyncSummaryError")
+      : catalog
+        ? t("settings.orchestration.catalogSyncSummaryReady", {
+            count: catalog.providers.length,
+          })
+        : t("settings.orchestration.catalogSyncSummaryLoading");
+
   const styles = useMemo(
     () =>
       StyleSheet.create({
         container: {
-          gap: layout.compact ? 16 : 20,
+          gap: isNarrow ? 12 : 16,
+        },
+        overviewCard: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 12,
+          overflow: "hidden",
+        },
+        overviewTopRow: {
+          flexDirection: isNarrow ? "column" : "row",
+          alignItems: isNarrow ? "flex-start" : "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 12 : 16,
+          paddingVertical: 10,
+          gap: 8,
+          borderBottomColor: theme.colors.border,
+          borderBottomWidth: StyleSheet.hairlineWidth,
+        },
+        overviewTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        },
+        overviewTitle: {
+          color: theme.colors.foreground,
+          fontSize: 15,
+          fontWeight: "600",
+        },
+        overviewSwitchesRow: {
+          flexDirection: isCompactLayout ? "column" : "row",
+        },
+        overviewSwitchCell: {
+          flex: 1,
+        },
+        overviewSwitchCellBorder: {
+          borderTopColor: theme.colors.border,
+          borderTopWidth: isCompactLayout ? StyleSheet.hairlineWidth : 0,
+          borderLeftColor: theme.colors.border,
+          borderLeftWidth: isCompactLayout ? 0 : StyleSheet.hairlineWidth,
+        },
+        bannerBox: {
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusWarning,
+          borderWidth: 1,
+          borderRadius: 10,
+          paddingHorizontal: 12,
+          paddingVertical: 9,
+        },
+        bannerBoxDanger: {
+          borderColor: theme.colors.statusDanger,
+        },
+        bannerTextWarning: {
+          flex: 1,
+          color: theme.colors.statusWarning,
+          fontSize: 12.5,
+          lineHeight: 17,
+          fontWeight: "500",
+        },
+        bannerTextDanger: {
+          flex: 1,
+          color: theme.colors.statusDanger,
+          fontSize: 12.5,
+          lineHeight: 17,
+          fontWeight: "500",
+        },
+        tabBar: {
+          flexDirection: "row",
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 10,
+          padding: 4,
+          gap: 4,
+        },
+        tabBtn: {
+          flex: 1,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: isNarrow ? 4 : 6,
+          borderRadius: 7,
+          paddingHorizontal: isNarrow ? 6 : 10,
+          paddingVertical: isNarrow ? 7 : 8,
+          minHeight: 34,
+        },
+        tabBtnActive: {
+          backgroundColor: theme.colors.accent,
+        },
+        tabText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: isNarrow ? 12 : 13,
+          fontWeight: "500",
+          flexShrink: 1,
+        },
+        tabTextActive: {
+          color: theme.colors.accentForeground,
+          fontWeight: "600",
+        },
+        tabDot: {
+          width: 7,
+          height: 7,
+          borderRadius: 999,
+          flexShrink: 0,
+        },
+        tabPanel: {
+          gap: isNarrow ? 12 : 14,
         },
         fieldBlock: {
-          paddingHorizontal: layout.compact ? 14 : 16,
-          paddingVertical: 12,
+          paddingHorizontal: isNarrow ? 12 : 16,
+          paddingVertical: 11,
           gap: 8,
           borderTopColor: theme.colors.border,
           borderTopWidth: StyleSheet.hairlineWidth,
@@ -1236,6 +1460,12 @@ function ReadyTeamSettingsContent({
         },
         fieldHeader: {
           gap: 2,
+        },
+        fieldHeaderInline: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
         },
         fieldLabel: {
           color: theme.colors.foreground,
@@ -1254,25 +1484,25 @@ function ReadyTeamSettingsContent({
           color: theme.colors.foreground,
           fontSize: 13.5,
           paddingHorizontal: 10,
-          paddingVertical: layout.compact ? 8 : 9,
+          paddingVertical: isNarrow ? 8 : 9,
         },
         fullWidthInput: {
           width: "100%",
         },
         descriptionInput: {
           width: "100%",
-          minHeight: 76,
+          minHeight: 72,
           textAlignVertical: "top",
         },
         extraInstructionsInput: {
           width: "100%",
-          minHeight: 112,
+          minHeight: 160,
           textAlignVertical: "top",
         },
         inlineInputRow: {
-          flexDirection: layout.compact ? "column" : "row",
+          flexDirection: isNarrow ? "column" : "row",
           gap: 8,
-          alignItems: layout.compact ? "stretch" : "center",
+          alignItems: isNarrow ? "stretch" : "center",
           width: "100%",
         },
         flexInput: {
@@ -1283,19 +1513,28 @@ function ReadyTeamSettingsContent({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 8,
-          paddingTop: 2,
+        },
+        presetBarFooter: {
+          flexDirection: isCompactLayout ? "column" : "row",
+          alignItems: isCompactLayout ? "flex-start" : "center",
+          justifyContent: "space-between",
+          gap: 8,
         },
         chipBtn: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 8,
-          paddingHorizontal: layout.compact ? 10 : 12,
-          paddingVertical: 7,
+          paddingHorizontal: isNarrow ? 9 : 11,
+          paddingVertical: 6,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
-          gap: 6,
+          gap: 5,
+        },
+        chipBtnCompact: {
+          paddingHorizontal: 8,
+          paddingVertical: 5,
         },
         chipBtnPrimary: {
           backgroundColor: theme.colors.accent,
@@ -1317,22 +1556,22 @@ function ReadyTeamSettingsContent({
         },
         chipBtnText: {
           color: theme.colors.foreground,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "500",
         },
         chipBtnTextPrimary: {
           color: theme.colors.accentForeground,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "600",
         },
         chipBtnTextDanger: {
           color: theme.colors.statusDanger,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "500",
         },
         dirList: {
           gap: 8,
-          paddingTop: 4,
+          paddingTop: 2,
         },
         dirRow: {
           flexDirection: "row",
@@ -1343,7 +1582,7 @@ function ReadyTeamSettingsContent({
           borderWidth: 1,
           borderRadius: 8,
           paddingHorizontal: 10,
-          paddingVertical: 8,
+          paddingVertical: 7,
           gap: 8,
         },
         dirLeft: {
@@ -1359,165 +1598,189 @@ function ReadyTeamSettingsContent({
         },
         mutedText: {
           color: theme.colors.foregroundMuted,
-          fontSize: 12.5,
+          fontSize: 12,
         },
         errorText: {
           color: theme.colors.statusDanger,
-          fontSize: 12.5,
+          fontSize: 12,
         },
         warningText: {
           color: theme.colors.statusWarning,
-          fontSize: 12.5,
+          fontSize: 12,
           fontWeight: "500",
         },
-        successBadge: {
+        badgeBase: {
           backgroundColor: theme.colors.surface2,
-          borderColor: theme.colors.statusSuccess,
           borderWidth: 1,
           borderRadius: 999,
-          paddingHorizontal: 10,
-          paddingVertical: 4,
-          alignSelf: "center",
+          paddingHorizontal: 8,
+          paddingVertical: 2.5,
+          flexDirection: "row",
           alignItems: "center",
-          justifyContent: "center",
+          gap: 4,
+        },
+        successBadge: {
+          borderColor: theme.colors.statusSuccess,
         },
         successBadgeText: {
           color: theme.colors.statusSuccess,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "600",
         },
         accentBadge: {
-          backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.accent,
-          borderWidth: 1,
-          borderRadius: 999,
-          paddingHorizontal: 10,
-          paddingVertical: 4,
-          alignSelf: "center",
-          alignItems: "center",
-          justifyContent: "center",
         },
         accentBadgeText: {
           color: theme.colors.accent,
-          fontSize: 11.5,
+          fontSize: 11,
+          fontWeight: "600",
+        },
+        warningBadge: {
+          borderColor: theme.colors.statusWarning,
+        },
+        warningBadgeText: {
+          color: theme.colors.statusWarning,
+          fontSize: 11,
+          fontWeight: "600",
+        },
+        dangerBadge: {
+          borderColor: theme.colors.statusDanger,
+        },
+        dangerBadgeText: {
+          color: theme.colors.statusDanger,
+          fontSize: 11,
           fontWeight: "600",
         },
         poolBadge: {
           backgroundColor: poolBadgePalette.bg,
           borderColor: poolBadgePalette.border,
-          borderWidth: 1,
-          borderRadius: 999,
-          paddingHorizontal: 10,
-          paddingVertical: 4,
-          alignSelf: "center",
-          alignItems: "center",
-          justifyContent: "center",
         },
         poolBadgeText: {
           color: poolBadgePalette.text,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "600",
         },
         parallelBadge: {
           backgroundColor: parallelBadgePalette.bg,
           borderColor: parallelBadgePalette.border,
-          borderWidth: 1,
-          borderRadius: 999,
-          paddingHorizontal: 10,
-          paddingVertical: 4,
-          alignSelf: "center",
-          alignItems: "center",
-          justifyContent: "center",
         },
         parallelBadgeText: {
           color: parallelBadgePalette.text,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "600",
         },
         mutedBadge: {
-          backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
-          borderWidth: 1,
-          borderRadius: 999,
-          paddingHorizontal: 10,
-          paddingVertical: 4,
-          alignSelf: "center",
-          alignItems: "center",
-          justifyContent: "center",
         },
         mutedBadgeText: {
           color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
+          fontSize: 11,
           fontWeight: "500",
         },
-        memberList: {
-          gap: 10,
-          paddingHorizontal: layout.compact ? 10 : 14,
-          paddingVertical: 10,
+        cardHeaderRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 12 : 16,
+          paddingVertical: 11,
+          gap: 8,
         },
-        memberCard: {
+        cardHeaderTitle: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          fontWeight: "600",
+        },
+        accordionHeaderBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 12 : 16,
+          paddingVertical: 11,
+          gap: 8,
+        },
+        accordionHeaderLeft: {
+          flex: 1,
+          gap: 2,
+        },
+        accordionTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          flexWrap: "wrap",
+        },
+        accordionBody: {
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+        },
+        memberList: {
+          gap: 8,
+          paddingHorizontal: isNarrow ? 10 : 14,
+          paddingBottom: 12,
+          paddingTop: 2,
+        },
+        memberRowCard: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
           borderWidth: 1,
-          borderRadius: 10,
-          padding: layout.compact ? 10 : 12,
-          gap: 8,
+          borderRadius: 9,
+          paddingHorizontal: isNarrow ? 10 : 12,
+          paddingVertical: 9,
+          gap: 6,
         },
-        memberHeader: {
-          flexDirection: layout.compact ? "column" : "row",
+        memberLine1: {
+          flexDirection: isNarrow ? "column" : "row",
           justifyContent: "space-between",
-          alignItems: layout.compact ? "flex-start" : "center",
-          gap: 8,
+          alignItems: isNarrow ? "flex-start" : "center",
+          gap: 6,
         },
         memberTitleRow: {
           flexDirection: "row",
           flexWrap: "wrap",
           alignItems: "center",
-          gap: 6,
-        },
-        memberName: {
-          color: theme.colors.foreground,
-          fontSize: 14,
-          fontWeight: "600",
-        },
-        memberRoleTag: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 12,
-        },
-        memberSummary: {
-          color: theme.colors.foreground,
-          fontSize: 12.5,
-        },
-        memberActions: {
-          flexDirection: "row",
-          flexWrap: "wrap",
-          gap: 8,
-          alignItems: "center",
-        },
-        previewHeaderBtn: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: layout.compact ? 12 : 14,
-          paddingVertical: 12,
-          gap: 8,
-        },
-        previewHeaderLeft: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
+          gap: 5,
           flex: 1,
         },
-        previewHeaderTitle: {
+        memberName: {
           color: theme.colors.foreground,
           fontSize: 13.5,
           fontWeight: "600",
         },
-        previewBody: {
-          borderTopColor: theme.colors.border,
-          borderTopWidth: 1,
-          padding: layout.compact ? 12 : 14,
-          gap: 10,
+        memberRoleTag: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+        },
+        memberActions: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 5,
+          alignItems: "center",
+        },
+        memberLine2: {
+          flexDirection: isCompactLayout ? "column" : "row",
+          alignItems: isCompactLayout ? "flex-start" : "center",
+          gap: 6,
+        },
+        memberModelSummaryRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 5,
+          flexShrink: 0,
+        },
+        memberRespLine: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          flex: 1,
+          minWidth: 0,
+        },
+        modalBody: {
+          gap: 12,
+        },
+        modalFooter: {
+          flexDirection: "row",
+          justifyContent: "flex-end",
+          gap: 8,
+          paddingTop: 4,
         },
         previewToolbar: {
           flexDirection: "row",
@@ -1530,71 +1793,786 @@ function ReadyTeamSettingsContent({
           borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 8,
-          padding: layout.compact ? 10 : 12,
+          padding: isNarrow ? 10 : 12,
         },
       }),
-    [theme, layout.compact, poolBadgePalette, parallelBadgePalette],
+    [theme, isNarrow, isCompactLayout, poolBadgePalette, parallelBadgePalette],
   );
 
   const displayedPreview = previewText ?? localFallbackPreview;
 
+  const renderCompactMemberRow = (member: TeamMember, isOptional: Bool) => {
+    const resolved = resolvedByMemberId.get(member.id);
+    const isAuto = member.provider === AUTO_PROVIDER;
+    const configuredSpecs = isAuto ? [] : getMemberModelSpecs(member);
+    const maxConcurrency = getMemberMaxConcurrency(member);
+    const poolAvailability = isAuto
+      ? null
+      : inspectManualPoolAvailability(
+          configuredSpecs,
+          resolved,
+          !catalogLoading && (catalog?.providers.length ?? 0) > 0,
+        );
+
+    const activePoolSpecs = isAuto
+      ? resolved?.status === "auto-matched"
+        ? resolved.resolvedPool
+        : []
+      : configuredSpecs;
+
+    const { primarySpec, extraCount } = getCompactMemberPoolSummary(
+      activePoolSpecs,
+      !isAuto ? (poolAvailability?.activeSpec ?? null) : null,
+    );
+
+    const hasPoolIssue = Boolean(poolAvailability?.activeSpec);
+    const hasFallback = !hasPoolIssue && resolved?.status === "fallback-host";
+    const hasUnresolved =
+      !hasPoolIssue &&
+      !isAuto &&
+      resolved?.status === "unresolved" &&
+      !catalogLoading &&
+      (catalog?.providers.length ?? 0) > 0;
+
+    const deleteConfirmKind: ConfirmActionKind = `delete-member:${member.id}`;
+    const deleteArmed = armedConfirm === deleteConfirmKind;
+
+    return (
+      <View key={member.id} style={styles.memberRowCard}>
+        {/* Line 1: Identity, compact badges, lightweight actions */}
+        <View style={styles.memberLine1}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              setEditingMember(member);
+              setMemberModalOpen(true);
+            }}
+            style={styles.memberTitleRow}
+          >
+            <Text style={styles.memberName}>{member.name}</Text>
+            <Text style={styles.memberRoleTag}>{member.roleId}</Text>
+            {maxConcurrency >= 2 ? (
+              <View style={[styles.badgeBase, styles.parallelBadge]}>
+                <Text style={styles.parallelBadgeText}>×{maxConcurrency}</Text>
+              </View>
+            ) : null}
+            {isAuto ? (
+              <View style={[styles.badgeBase, styles.accentBadge]}>
+                <Text style={styles.accentBadgeText}>
+                  {t("settings.members.autoBadge")}
+                </Text>
+              </View>
+            ) : null}
+            {hasFallback ? (
+              <View style={[styles.badgeBase, styles.warningBadge]}>
+                <Text style={styles.warningBadgeText}>
+                  {t("settings.orchestration.memberFallbackShort")}
+                </Text>
+              </View>
+            ) : hasPoolIssue ? (
+              <View style={[styles.badgeBase, styles.warningBadge]}>
+                <Text style={styles.warningBadgeText}>
+                  {t("settings.orchestration.memberPoolIssueShort")}
+                </Text>
+              </View>
+            ) : hasUnresolved ? (
+              <View style={[styles.badgeBase, styles.dangerBadge]}>
+                <Text style={styles.dangerBadgeText}>
+                  {t("settings.orchestration.memberUnresolvedShort")}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
+
+          <View style={styles.memberActions}>
+            {resolved?.status === "fallback-host" ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handleApplyFallback(resolved)}
+                style={[
+                  styles.chipBtn,
+                  styles.chipBtnCompact,
+                  styles.chipBtnPrimary,
+                ]}
+              >
+                <Icon
+                  name="Check"
+                  size={12}
+                  color={theme.colors.accentForeground}
+                />
+                <Text style={styles.chipBtnTextPrimary}>
+                  {t("settings.members.applyFallbackAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setEditingMember(member);
+                setMemberModalOpen(true);
+              }}
+              style={[styles.chipBtn, styles.chipBtnCompact]}
+            >
+              <Icon name="Pencil" size={12} color={theme.colors.foreground} />
+              <Text style={styles.chipBtnText}>
+                {t("settings.members.editAction")}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("settings.members.toggleA11y", {
+                name: member.name,
+              })}
+              onPress={() =>
+                void handleToggleMember(member.id, !member.enabled)
+              }
+              style={[styles.chipBtn, styles.chipBtnCompact]}
+            >
+              <Text style={styles.chipBtnText}>
+                {member.enabled
+                  ? t("settings.members.disableAction")
+                  : t("settings.members.enableAction")}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                deleteArmed
+                  ? t("settings.orchestration.deleteMemberConfirmAction")
+                  : t("settings.members.deleteAction")
+              }
+              onPress={() =>
+                armOrRunConfirm(deleteConfirmKind, () =>
+                  handleDeleteMember(member),
+                )
+              }
+              style={[
+                styles.chipBtn,
+                styles.chipBtnCompact,
+                deleteArmed ? styles.chipBtnDangerArmed : styles.chipBtnDanger,
+              ]}
+            >
+              <Icon
+                name="Trash2"
+                size={12}
+                color={
+                  deleteArmed
+                    ? theme.colors.accentForeground
+                    : theme.colors.statusDanger
+                }
+              />
+              {deleteArmed ? (
+                <Text style={styles.chipBtnTextPrimary}>
+                  {t("settings.orchestration.deleteMemberConfirmAction")}
+                </Text>
+              ) : null}
+            </Pressable>
+          </View>
+        </View>
+
+        {/* Line 2: Compact active primary model spec + candidate count + 1-line summary */}
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            setEditingMember(member);
+            setMemberModalOpen(true);
+          }}
+          style={styles.memberLine2}
+        >
+          <View style={styles.memberModelSummaryRow}>
+            {primarySpec ? (
+              <ModelSpecPillsRow
+                spec={primarySpec}
+                theme={theme}
+                compact={true}
+                locale={locale}
+                muted={isOptional}
+              />
+            ) : (
+              <Text style={styles.mutedText}>
+                {catalogLoading
+                  ? t("settings.members.autoResolving")
+                  : t("settings.members.autoUnresolved")}
+              </Text>
+            )}
+            {extraCount > 0 ? (
+              <View style={[styles.badgeBase, styles.poolBadge]}>
+                <Text style={styles.poolBadgeText}>
+                  {t("settings.orchestration.extraCandidatesBadge", {
+                    count: extraCount,
+                  })}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {member.responsibilities.trim() ? (
+            <Text numberOfLines={1} style={styles.memberRespLine}>
+              {member.responsibilities.trim()}
+            </Text>
+          ) : null}
+        </Pressable>
+
+        {/* Compact fallback / pool warning when active */}
+        {!isAuto && poolAvailability && poolAvailability.activeSpec ? (
+          <Text numberOfLines={2} style={styles.warningText}>
+            {poolAvailability.primaryPromoted
+              ? t("settings.members.poolPrimaryPromotedWarning", {
+                  unavailable: poolAvailability.unavailableLabels.join(", "),
+                  active: formatProviderModel(
+                    poolAvailability.activeSpec.provider,
+                    poolAvailability.activeSpec.model,
+                  ),
+                })
+              : t("settings.members.poolCandidatesUnavailableWarning", {
+                  unavailable: poolAvailability.unavailableLabels.join(", "),
+                  active: formatProviderModel(
+                    poolAvailability.activeSpec.provider,
+                    poolAvailability.activeSpec.model,
+                  ),
+                })}
+          </Text>
+        ) : !isAuto && hasFallback && resolved ? (
+          <Text numberOfLines={2} style={styles.warningText}>
+            {t("settings.members.fallbackHostWarning", {
+              configured: formatProviderModel(member.provider, member.model),
+              fallback: formatMemberSummary(resolved.member, locale),
+            })}
+          </Text>
+        ) : hasUnresolved ? (
+          <Text numberOfLines={1} style={styles.warningText}>
+            {t("settings.members.unresolvedWarning")}
+          </Text>
+        ) : null}
+      </View>
+    );
+  };
+
+  const tabItems: readonly {
+    readonly id: SettingsTabId;
+    readonly label: Str;
+    readonly icon: Str;
+    readonly dotColor?: Str;
+  }[] = [
+    {
+      id: "orchestration",
+      label: t("settings.tabs.orchestration"),
+      icon: "Users",
+    },
+    {
+      id: "desktop-qa",
+      label: t("settings.tabs.desktopQa"),
+      icon: "Monitor",
+      dotColor:
+        desktopQaTabIndicator === "error"
+          ? theme.colors.statusDanger
+          : desktopQaTabIndicator === "warning"
+            ? theme.colors.statusWarning
+            : desktopQaTabIndicator === "ok"
+              ? theme.colors.statusSuccess
+              : undefined,
+    },
+    {
+      id: "general",
+      label: t("settings.tabs.general"),
+      icon: "SlidersHorizontal",
+    },
+  ];
+
   return (
-    <View style={styles.container}>
-      {/* Section 1: General Settings */}
-      <SettingsSection title={t("settings.sections.general")}>
-        <SettingsCard>
-          <SettingsSwitch
-            label={t("settings.general.enabledLabel")}
-            hint={t("settings.general.enabledHint")}
-            value={localValues.enabled}
-            onValueChange={(enabled) =>
-              void commitImmediate((current) => ({ ...current, enabled }))
-            }
+    <View onLayout={handleContainerLayout} style={styles.container}>
+      {/* Top Compact Overview Bar */}
+      <View style={styles.overviewCard}>
+        <View style={styles.overviewTopRow}>
+          <View style={styles.overviewTitleRow}>
+            <Icon
+              icon={TEAM_MANAGER_ICON}
+              size={18}
+              color={theme.colors.foreground}
+            />
+            <Text style={styles.overviewTitle}>{t("settings.title")}</Text>
+          </View>
+          <View
+            style={[
+              styles.badgeBase,
+              saveStatusTone === "danger"
+                ? styles.dangerBadge
+                : saveStatusTone === "warning"
+                  ? styles.warningBadge
+                  : saveStatusTone === "success"
+                    ? styles.successBadge
+                    : styles.mutedBadge,
+            ]}
+          >
+            <Text
+              style={
+                saveStatusTone === "danger"
+                  ? styles.dangerBadgeText
+                  : saveStatusTone === "warning"
+                    ? styles.warningBadgeText
+                    : saveStatusTone === "success"
+                      ? styles.successBadgeText
+                      : styles.mutedBadgeText
+              }
+            >
+              {saveStatusLabel}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.overviewSwitchesRow}>
+          <View style={styles.overviewSwitchCell}>
+            <SettingsSwitch
+              label={t("settings.overview.teamModeLabel")}
+              value={localValues.enabled}
+              onValueChange={(enabled) =>
+                void commitImmediate((current) => ({ ...current, enabled }))
+              }
+            />
+          </View>
+          <View
+            style={[styles.overviewSwitchCell, styles.overviewSwitchCellBorder]}
+          >
+            <SettingsSwitch
+              label={t("settings.overview.desktopQaLabel")}
+              value={resolvedDesktopQa.enabled}
+              onValueChange={(enabled) =>
+                void commitImmediate((current) =>
+                  applyDesktopQaPatch(current, { enabled }),
+                )
+              }
+            />
+          </View>
+        </View>
+      </View>
+
+      {/* Persistent Top-level Save / Validation Error Banner */}
+      {hasEmptyPresetName ? (
+        <View accessibilityRole="alert" style={styles.bannerBox}>
+          <Icon
+            name="AlertCircle"
+            size={15}
+            color={theme.colors.statusWarning}
           />
-          <SettingsSwitch
-            label={t("settings.general.autoApplyLabel")}
-            hint={t("settings.general.autoApplyHint")}
-            value={localValues.autoApplyToNewTopLevelAgents}
-            onValueChange={(autoApplyToNewTopLevelAgents) =>
-              void commitImmediate((current) => ({
-                ...current,
-                autoApplyToNewTopLevelAgents,
-              }))
-            }
+          <Text style={styles.bannerTextWarning}>
+            {t("settings.actions.autoSavePausedEmptyName")}
+          </Text>
+        </View>
+      ) : null}
+
+      {effectiveSaveError ? (
+        <View
+          accessibilityRole="alert"
+          style={[styles.bannerBox, styles.bannerBoxDanger]}
+        >
+          <Icon
+            name="AlertCircle"
+            size={15}
+            color={theme.colors.statusDanger}
           />
-          <SettingsSwitch
-            label={t("settings.general.showComposerLabel")}
-            hint={t("settings.general.showComposerHint")}
-            value={localValues.showComposerControl}
-            onValueChange={(showComposerControl) =>
-              void commitImmediate((current) => ({
-                ...current,
-                showComposerControl,
-              }))
-            }
-          />
-          <SettingsSwitch
-            label={t("settings.general.enforceDefaultsLabel")}
-            hint={t("settings.general.enforceDefaultsHint")}
-            value={localValues.enforceMemberDefaultsOnCreate}
-            onValueChange={(enforceMemberDefaultsOnCreate) =>
-              void commitImmediate((current) => ({
-                ...current,
-                enforceMemberDefaultsOnCreate,
-              }))
-            }
-          />
-          <SettingsSwitch
-            label={t("settings.general.autoArchiveStaleLabel")}
-            hint={t("settings.general.autoArchiveStaleHint")}
-            value={localValues.autoArchiveStaleSubagents}
-            onValueChange={(autoArchiveStaleSubagents) =>
-              void commitImmediate((current) => ({
-                ...current,
-                autoArchiveStaleSubagents,
-              }))
-            }
-          />
+          <Text style={styles.bannerTextDanger}>{effectiveSaveError}</Text>
+        </View>
+      ) : null}
+
+      {/* 3-Segment Primary Tab Bar */}
+      <View accessibilityRole="tablist" style={styles.tabBar}>
+        {tabItems.map((tab) => {
+          const selected = activeTab === tab.id;
+          return (
+            <Pressable
+              key={tab.id}
+              accessibilityRole="tab"
+              accessibilityState={{ selected }}
+              onPress={() => handleSelectTab(tab.id)}
+              style={[styles.tabBtn, selected ? styles.tabBtnActive : null]}
+            >
+              <Icon
+                name={tab.icon}
+                size={14}
+                color={
+                  selected
+                    ? theme.colors.accentForeground
+                    : theme.colors.foregroundMuted
+                }
+              />
+              <Text
+                numberOfLines={1}
+                style={[styles.tabText, selected ? styles.tabTextActive : null]}
+              >
+                {tab.label}
+              </Text>
+              {tab.dotColor ? (
+                <View
+                  style={[
+                    styles.tabDot,
+                    {
+                      backgroundColor: selected
+                        ? theme.colors.accentForeground
+                        : tab.dotColor,
+                    },
+                  ]}
+                />
+              ) : null}
+            </Pressable>
+          );
+        })}
+      </View>
+
+      {/* Tab 1: Team Orchestration */}
+      {activeTab === "orchestration" ? (
+        <View style={styles.tabPanel}>
+          {/* Compact Preset Selector & Action Bar */}
+          <SettingsCard>
+            <SettingsSelect<Str>
+              label={t("settings.orchestration.editingPresetLabel")}
+              hint={t("settings.orchestration.editingPresetHint")}
+              value={activePreset?.id ?? ""}
+              options={presetOptions}
+              onValueChange={setSelectedPresetId}
+            />
+
+            <View style={styles.fieldBlock}>
+              <View style={styles.presetBarFooter}>
+                <View style={styles.actionRow}>
+                  {activePreset?.id === localValues.defaultPresetId ? (
+                    <View style={[styles.badgeBase, styles.successBadge]}>
+                      <Icon
+                        name="Check"
+                        size={11}
+                        color={theme.colors.statusSuccess}
+                      />
+                      <Text style={styles.successBadgeText}>
+                        {t("settings.presets.isDefaultBadge")}
+                      </Text>
+                    </View>
+                  ) : (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => void handleSetDefaultPreset()}
+                      style={[styles.chipBtn, styles.chipBtnPrimary]}
+                    >
+                      <Icon
+                        name="Check"
+                        size={12}
+                        color={theme.colors.accentForeground}
+                      />
+                      <Text style={styles.chipBtnTextPrimary}>
+                        {t("settings.presets.setDefaultAction")}
+                      </Text>
+                    </Pressable>
+                  )}
+
+                  {activePreset ? (
+                    <View
+                      style={[
+                        styles.badgeBase,
+                        activePreset.commanderNoDirectEdit
+                          ? styles.accentBadge
+                          : styles.mutedBadge,
+                      ]}
+                    >
+                      <Text
+                        style={
+                          activePreset.commanderNoDirectEdit
+                            ? styles.accentBadgeText
+                            : styles.mutedBadgeText
+                        }
+                      >
+                        {activePreset.commanderNoDirectEdit
+                          ? t("settings.orchestration.noDirectEditOnTag")
+                          : t("settings.orchestration.noDirectEditOffTag")}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {activePreset?.commanderExtraInstructions.trim() ? (
+                    <View style={[styles.badgeBase, styles.mutedBadge]}>
+                      <Text style={styles.mutedBadgeText}>
+                        {t("settings.orchestration.customRulesSetTag")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+
+                <View style={styles.actionRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setPresetModalOpen(true)}
+                    style={styles.chipBtn}
+                  >
+                    <Icon
+                      name="Layers"
+                      size={12}
+                      color={theme.colors.foreground}
+                    />
+                    <Text style={styles.chipBtnText}>
+                      {t("settings.orchestration.managePresetsAction")}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setRulesModalOpen(true)}
+                    style={styles.chipBtn}
+                  >
+                    <Icon
+                      name="ShieldCheck"
+                      size={12}
+                      color={theme.colors.foreground}
+                    />
+                    <Text style={styles.chipBtnText}>
+                      {t("settings.orchestration.commanderRulesAction")}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setPreviewModalOpen(true)}
+                    style={styles.chipBtn}
+                  >
+                    <Icon
+                      name="Sparkles"
+                      size={12}
+                      color={theme.colors.accent}
+                    />
+                    <Text style={styles.chipBtnText}>
+                      {t("settings.orchestration.previewPromptAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          </SettingsCard>
+
+          {/* Core Members Compact List */}
+          <SettingsCard>
+            <View style={styles.cardHeaderRow}>
+              <Text style={styles.cardHeaderTitle}>
+                {t("settings.orchestration.coreMembersTitle", {
+                  count: coreMembers.length,
+                })}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setEditingMember(null);
+                  setMemberModalOpen(true);
+                }}
+                style={[styles.chipBtn, styles.chipBtnPrimary]}
+              >
+                <Icon
+                  name="Plus"
+                  size={13}
+                  color={theme.colors.accentForeground}
+                />
+                <Text style={styles.chipBtnTextPrimary}>
+                  {t("settings.members.addRoleAction")}
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.memberList}>
+              {coreMembers.length === 0 ? (
+                <Text style={styles.mutedText}>
+                  {t("settings.members.empty")}
+                </Text>
+              ) : (
+                coreMembers.map((member) =>
+                  renderCompactMemberRow(member, false),
+                )
+              )}
+            </View>
+          </SettingsCard>
+
+          {/* On-demand Roles Accordion (default collapsed) */}
+          <SettingsCard>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: onDemandOpen }}
+              onPress={() => setOnDemandOpen((open) => !open)}
+              style={styles.accordionHeaderBtn}
+            >
+              <View style={styles.accordionHeaderLeft}>
+                <Text style={styles.cardHeaderTitle}>
+                  {t("settings.orchestration.onDemandMembersTitle", {
+                    count: onDemandMembers.length,
+                  })}
+                </Text>
+              </View>
+              <Icon
+                name={onDemandOpen ? "ChevronDown" : "ChevronRight"}
+                size={16}
+                color={theme.colors.foregroundMuted}
+              />
+            </Pressable>
+
+            {onDemandOpen ? (
+              <View style={styles.accordionBody}>
+                <View style={styles.memberList}>
+                  {onDemandMembers.length === 0 ? (
+                    <Text style={styles.mutedText}>
+                      {t("settings.orchestration.onDemandMembersEmpty")}
+                    </Text>
+                  ) : (
+                    onDemandMembers.map((member) =>
+                      renderCompactMemberRow(member, true),
+                    )
+                  )}
+
+                  <View style={styles.actionRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setEditingMember(null);
+                        setMemberModalOpen(true);
+                      }}
+                      style={styles.chipBtn}
+                    >
+                      <Icon
+                        name="Plus"
+                        size={13}
+                        color={theme.colors.foreground}
+                      />
+                      <Text style={styles.chipBtnText}>
+                        {t("settings.members.addRoleAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+            ) : null}
+          </SettingsCard>
+
+          {/* Host Model Catalog & Bulk Sync Accordion (default collapsed) */}
+          <SettingsCard>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: catalogSyncOpen }}
+              onPress={() => setCatalogSyncOpen((open) => !open)}
+              style={styles.accordionHeaderBtn}
+            >
+              <View style={styles.accordionHeaderLeft}>
+                <View style={styles.accordionTitleRow}>
+                  <Text style={styles.cardHeaderTitle}>
+                    {t("settings.orchestration.catalogSyncTitle")}
+                  </Text>
+                  {catalogError ? (
+                    <View style={[styles.badgeBase, styles.dangerBadge]}>
+                      <Text style={styles.dangerBadgeText}>
+                        {t("settings.orchestration.catalogSyncSummaryError")}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+                <Text numberOfLines={1} style={styles.mutedText}>
+                  {catalogError
+                    ? t("settings.members.catalogError", {
+                        error: catalogError,
+                      })
+                    : catalogSummaryText}
+                </Text>
+              </View>
+              <Icon
+                name={catalogSyncOpen ? "ChevronDown" : "ChevronRight"}
+                size={16}
+                color={theme.colors.foregroundMuted}
+              />
+            </Pressable>
+
+            {catalogSyncOpen ? (
+              <View style={styles.accordionBody}>
+                <SettingsAction
+                  label={t("settings.members.catalogStatusLabel")}
+                  hint={
+                    catalogLoading
+                      ? t("settings.members.catalogLoading")
+                      : catalogError
+                        ? t("settings.members.catalogError", {
+                            error: catalogError,
+                          })
+                        : catalog
+                          ? t("settings.members.catalogReady", {
+                              count: catalog.providers.length,
+                            })
+                          : t("settings.members.catalogLoading")
+                  }
+                  actionLabel={t("settings.members.refreshCatalogAction")}
+                  disabled={catalogLoading}
+                  onPress={() => void loadCatalog(true)}
+                />
+
+                <View style={styles.fieldBlock}>
+                  <View style={styles.actionRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={catalogLoading || !hasLockableMembers}
+                      onPress={() => void handleLockHostDefaults()}
+                      style={[
+                        styles.chipBtn,
+                        catalogLoading || !hasLockableMembers
+                          ? styles.chipBtnDisabled
+                          : null,
+                      ]}
+                    >
+                      <Icon
+                        name="Check"
+                        size={13}
+                        color={theme.colors.foreground}
+                      />
+                      <Text style={styles.chipBtnText}>
+                        {t("settings.members.lockHostAction")}
+                      </Text>
+                    </Pressable>
+
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={!hasNonAutoMembers}
+                      onPress={() =>
+                        armOrRunConfirm("set-all-auto", handleSetAllAuto)
+                      }
+                      style={[
+                        styles.chipBtn,
+                        armedConfirm === "set-all-auto"
+                          ? styles.chipBtnWarningArmed
+                          : null,
+                        !hasNonAutoMembers ? styles.chipBtnDisabled : null,
+                      ]}
+                    >
+                      <Icon
+                        name="Sparkles"
+                        size={13}
+                        color={
+                          armedConfirm === "set-all-auto"
+                            ? theme.colors.accentForeground
+                            : theme.colors.foreground
+                        }
+                      />
+                      <Text
+                        style={
+                          armedConfirm === "set-all-auto"
+                            ? styles.chipBtnTextPrimary
+                            : styles.chipBtnText
+                        }
+                      >
+                        {armedConfirm === "set-all-auto"
+                          ? t("settings.members.setAllAutoConfirmAction")
+                          : t("settings.members.setAllAutoAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+            ) : null}
+          </SettingsCard>
+        </View>
+      ) : null}
+
+      {/* Tab 2: Desktop QA */}
+      {activeTab === "desktop-qa" ? (
+        <View style={styles.tabPanel}>
           <DesktopQaSettingsSection
             value={resolvedDesktopQa}
             theme={theme}
@@ -1607,774 +2585,524 @@ function ReadyTeamSettingsContent({
               commitImmediate((current) => applyDesktopQaPatch(current, patch))
             }
           />
-          <SettingsAction
-            label={t("settings.general.reloadIdleSessionsLabel")}
-            hint={t("settings.general.reloadIdleSessionsHint")}
-            actionLabel={
-              reloadingIdleSessions
-                ? t("settings.general.reloadingIdleSessionsAction")
-                : t("settings.general.reloadIdleSessionsAction")
-            }
-            disabled={reloadingIdleSessions || settings.saving || autoSaving}
-            onPress={() => void handleReloadIdleSessions()}
-          />
-          <SettingsAction
-            label={t("settings.general.archiveStaleSubagentsLabel")}
-            hint={t("settings.general.archiveStaleSubagentsHint")}
-            actionLabel={
-              archivingStaleSubagents
-                ? t("settings.general.archivingStaleSubagentsAction")
-                : t("settings.general.archiveStaleSubagentsAction")
-            }
-            disabled={archivingStaleSubagents || settings.saving || autoSaving}
-            onPress={() => void handleArchiveStaleSubagents()}
-          />
-        </SettingsCard>
-      </SettingsSection>
+        </View>
+      ) : null}
 
-      {/* Section 2: Excluded Directories */}
-      <SettingsSection title={t("settings.sections.excludedDirs")}>
-        <SettingsCard>
-          <View style={[styles.fieldBlock, styles.fieldBlockFirst]}>
-            <View style={styles.fieldHeader}>
-              <Text style={styles.fieldLabel}>
-                {t("settings.excludedDirs.listLabel")}
-              </Text>
-              <Text style={styles.fieldHint}>
-                {t("settings.excludedDirs.listHint")}
-              </Text>
-            </View>
-            {localValues.excludedDirectories.length === 0 ? (
-              <Text style={styles.mutedText}>
-                {t("settings.excludedDirs.empty")}
-              </Text>
-            ) : (
-              <View style={styles.dirList}>
-                {localValues.excludedDirectories.map((dir) => (
-                  <View key={dir} style={styles.dirRow}>
-                    <View style={styles.dirLeft}>
-                      <Icon
-                        name="FolderX"
-                        size={15}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <Text style={styles.dirText}>{dir}</Text>
+      {/* Tab 3: General & Maintenance */}
+      {activeTab === "general" ? (
+        <View style={styles.tabPanel}>
+          {/* High-frequency Maintenance */}
+          <SettingsSection title={t("settings.generalTab.maintenanceTitle")}>
+            <SettingsCard>
+              <SettingsAction
+                label={t("settings.general.reloadIdleSessionsLabel")}
+                hint={t("settings.general.reloadIdleSessionsHint")}
+                actionLabel={
+                  reloadingIdleSessions
+                    ? t("settings.general.reloadingIdleSessionsAction")
+                    : t("settings.general.reloadIdleSessionsAction")
+                }
+                disabled={reloadingIdleSessions || settings.saving || autoSaving}
+                onPress={() => void handleReloadIdleSessions()}
+              />
+              <SettingsAction
+                label={t("settings.general.archiveStaleSubagentsLabel")}
+                hint={t("settings.general.archiveStaleSubagentsHint")}
+                actionLabel={
+                  archivingStaleSubagents
+                    ? t("settings.general.archivingStaleSubagentsAction")
+                    : t("settings.general.archiveStaleSubagentsAction")
+                }
+                disabled={
+                  archivingStaleSubagents || settings.saving || autoSaving
+                }
+                onPress={() => void handleArchiveStaleSubagents()}
+              />
+            </SettingsCard>
+          </SettingsSection>
+
+          {/* Behavior Defaults */}
+          <SettingsSection title={t("settings.generalTab.behaviorTitle")}>
+            <SettingsCard>
+              <SettingsSwitch
+                label={t("settings.general.autoApplyLabel")}
+                hint={t("settings.general.autoApplyHint")}
+                value={localValues.autoApplyToNewTopLevelAgents}
+                onValueChange={(autoApplyToNewTopLevelAgents) =>
+                  void commitImmediate((current) => ({
+                    ...current,
+                    autoApplyToNewTopLevelAgents,
+                  }))
+                }
+              />
+              <SettingsSwitch
+                label={t("settings.general.showComposerLabel")}
+                hint={t("settings.general.showComposerHint")}
+                value={localValues.showComposerControl}
+                onValueChange={(showComposerControl) =>
+                  void commitImmediate((current) => ({
+                    ...current,
+                    showComposerControl,
+                  }))
+                }
+              />
+              <SettingsSwitch
+                label={t("settings.general.enforceDefaultsLabel")}
+                hint={t("settings.general.enforceDefaultsHint")}
+                value={localValues.enforceMemberDefaultsOnCreate}
+                onValueChange={(enforceMemberDefaultsOnCreate) =>
+                  void commitImmediate((current) => ({
+                    ...current,
+                    enforceMemberDefaultsOnCreate,
+                  }))
+                }
+              />
+              <SettingsSwitch
+                label={t("settings.general.autoArchiveStaleLabel")}
+                hint={t("settings.general.autoArchiveStaleHint")}
+                value={localValues.autoArchiveStaleSubagents}
+                onValueChange={(autoArchiveStaleSubagents) =>
+                  void commitImmediate((current) => ({
+                    ...current,
+                    autoArchiveStaleSubagents,
+                  }))
+                }
+              />
+            </SettingsCard>
+          </SettingsSection>
+
+          {/* Excluded Directories Accordion (default collapsed) */}
+          <SettingsCard>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: excludedDirsOpen }}
+              onPress={() => setExcludedDirsOpen((open) => !open)}
+              style={styles.accordionHeaderBtn}
+            >
+              <View style={styles.accordionHeaderLeft}>
+                <Text style={styles.cardHeaderTitle}>
+                  {t("settings.generalTab.excludedDirsAccordionTitle", {
+                    count: localValues.excludedDirectories.length,
+                  })}
+                </Text>
+                <Text numberOfLines={1} style={styles.mutedText}>
+                  {t("settings.excludedDirs.listHint")}
+                </Text>
+              </View>
+              <Icon
+                name={excludedDirsOpen ? "ChevronDown" : "ChevronRight"}
+                size={16}
+                color={theme.colors.foregroundMuted}
+              />
+            </Pressable>
+
+            {excludedDirsOpen ? (
+              <View style={styles.accordionBody}>
+                <View style={[styles.fieldBlock, styles.fieldBlockFirst]}>
+                  {localValues.excludedDirectories.length === 0 ? (
+                    <Text style={styles.mutedText}>
+                      {t("settings.excludedDirs.empty")}
+                    </Text>
+                  ) : (
+                    <View style={styles.dirList}>
+                      {localValues.excludedDirectories.map((dir) => (
+                        <View key={dir} style={styles.dirRow}>
+                          <View style={styles.dirLeft}>
+                            <Icon
+                              name="FolderX"
+                              size={15}
+                              color={theme.colors.foregroundMuted}
+                            />
+                            <Text style={styles.dirText}>{dir}</Text>
+                          </View>
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => void handleRemoveExcludedDir(dir)}
+                            style={[styles.chipBtn, styles.chipBtnCompact]}
+                          >
+                            <Icon
+                              name="Trash2"
+                              size={12}
+                              color={theme.colors.statusDanger}
+                            />
+                            <Text style={styles.chipBtnTextDanger}>
+                              {t("settings.excludedDirs.removeAction")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ))}
                     </View>
+                  )}
+                </View>
+
+                <View style={styles.fieldBlock}>
+                  <View style={styles.fieldHeader}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.excludedDirs.inputLabel")}
+                    </Text>
+                    <Text style={styles.fieldHint}>
+                      {t("settings.excludedDirs.inputHint")}
+                    </Text>
+                  </View>
+                  <View style={styles.inlineInputRow}>
+                    <TextInput
+                      value={newDirInput}
+                      placeholder={t("settings.excludedDirs.inputPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      style={[styles.textInput, styles.flexInput]}
+                      onChangeText={setNewDirInput}
+                      onSubmitEditing={() =>
+                        void handleAddExcludedDir(newDirInput)
+                      }
+                    />
                     <Pressable
                       accessibilityRole="button"
-                      onPress={() => void handleRemoveExcludedDir(dir)}
-                      style={styles.chipBtn}
+                      disabled={!newDirInput.trim()}
+                      onPress={() => void handleAddExcludedDir(newDirInput)}
+                      style={[
+                        styles.chipBtn,
+                        styles.chipBtnPrimary,
+                        !newDirInput.trim() ? styles.chipBtnDisabled : null,
+                      ]}
                     >
                       <Icon
-                        name="Trash2"
-                        size={13}
-                        color={theme.colors.statusDanger}
+                        name="Plus"
+                        size={14}
+                        color={theme.colors.accentForeground}
                       />
-                      <Text style={styles.chipBtnTextDanger}>
-                        {t("settings.excludedDirs.removeAction")}
+                      <Text style={styles.chipBtnTextPrimary}>
+                        {t("settings.excludedDirs.addAction")}
                       </Text>
                     </Pressable>
                   </View>
-                ))}
-              </View>
-            )}
-          </View>
-
-          <View style={styles.fieldBlock}>
-            <View style={styles.fieldHeader}>
-              <Text style={styles.fieldLabel}>
-                {t("settings.excludedDirs.inputLabel")}
-              </Text>
-              <Text style={styles.fieldHint}>
-                {t("settings.excludedDirs.inputHint")}
-              </Text>
-            </View>
-            <View style={styles.inlineInputRow}>
-              <TextInput
-                value={newDirInput}
-                placeholder={t("settings.excludedDirs.inputPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-                style={[styles.textInput, styles.flexInput]}
-                onChangeText={setNewDirInput}
-                onSubmitEditing={() => void handleAddExcludedDir(newDirInput)}
-              />
-              <Pressable
-                accessibilityRole="button"
-                disabled={!newDirInput.trim()}
-                onPress={() => void handleAddExcludedDir(newDirInput)}
-                style={[
-                  styles.chipBtn,
-                  styles.chipBtnPrimary,
-                  !newDirInput.trim() ? styles.chipBtnDisabled : null,
-                ]}
-              >
-                <Icon
-                  name="Plus"
-                  size={14}
-                  color={theme.colors.accentForeground}
-                />
-                <Text style={styles.chipBtnTextPrimary}>
-                  {t("settings.excludedDirs.addAction")}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-
-          <SettingsAction
-            label={t("settings.excludedDirs.quickDownloadsLabel")}
-            hint={
-              catalog?.homeDir
-                ? t("settings.excludedDirs.quickDownloadsHint", {
-                    resolved: `${catalog.homeDir}/Downloads`,
-                  })
-                : t("settings.excludedDirs.quickDownloadsHintSimple")
-            }
-            actionLabel={
-              downloadsExcluded
-                ? t("settings.excludedDirs.quickDownloadsDone")
-                : t("settings.excludedDirs.quickDownloadsAction")
-            }
-            disabled={downloadsExcluded}
-            onPress={() => void handleAddExcludedDir("~/Downloads")}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* Section 3: Team Presets */}
-      <SettingsSection title={t("settings.sections.presets")}>
-        <SettingsCard>
-          <SettingsSelect<Str>
-            label={t("settings.presets.selectLabel")}
-            hint={t("settings.presets.selectHint")}
-            value={activePreset?.id ?? ""}
-            options={presetOptions}
-            onValueChange={setSelectedPresetId}
-          />
-
-          <View style={styles.fieldBlock}>
-            {activePreset?.name ? (
-              <Text style={styles.fieldLabel}>{activePreset.name}</Text>
-            ) : null}
-            <View style={styles.actionRow}>
-              {activePreset?.id === localValues.defaultPresetId ? (
-                <View style={styles.successBadge}>
-                  <Text style={styles.successBadgeText}>
-                    {t("settings.presets.isDefaultBadge")}
-                  </Text>
                 </View>
-              ) : (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => void handleSetDefaultPreset()}
-                  style={[styles.chipBtn, styles.chipBtnPrimary]}
-                >
-                  <Icon
-                    name="Check"
-                    size={13}
-                    color={theme.colors.accentForeground}
-                  />
-                  <Text style={styles.chipBtnTextPrimary}>
-                    {t("settings.presets.setDefaultAction")}
-                  </Text>
-                </Pressable>
-              )}
 
+                <SettingsAction
+                  label={t("settings.excludedDirs.quickDownloadsLabel")}
+                  hint={
+                    catalog?.homeDir
+                      ? t("settings.excludedDirs.quickDownloadsHint", {
+                          resolved: `${catalog.homeDir}/Downloads`,
+                        })
+                      : t("settings.excludedDirs.quickDownloadsHintSimple")
+                  }
+                  actionLabel={
+                    downloadsExcluded
+                      ? t("settings.excludedDirs.quickDownloadsDone")
+                      : t("settings.excludedDirs.quickDownloadsAction")
+                  }
+                  disabled={downloadsExcluded}
+                  onPress={() => void handleAddExcludedDir("~/Downloads")}
+                />
+              </View>
+            ) : null}
+          </SettingsCard>
+
+          {/* Danger Zone */}
+          <SettingsSection title={t("settings.generalTab.dangerZoneTitle")}>
+            <SettingsCard>
+              <SettingsAction
+                label={t("settings.resetLabel")}
+                hint={t("settings.resetHint")}
+                actionLabel={
+                  armedConfirm === "reset-defaults"
+                    ? t("settings.resetConfirmAction")
+                    : t("settings.resetAction")
+                }
+                disabled={settings.saving || autoSaving}
+                onPress={() =>
+                  armOrRunConfirm("reset-defaults", handleResetDefaults)
+                }
+              />
+            </SettingsCard>
+          </SettingsSection>
+        </View>
+      ) : null}
+
+      {/* Modal: Preset Management */}
+      <Modal
+        title={t("settings.orchestration.managePresetsTitle")}
+        icon={
+          <Icon name="Layers" size={18} color={theme.colors.foreground} />
+        }
+        open={presetModalOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) flushTextOnBlur();
+          setPresetModalOpen(nextOpen);
+        }}
+      >
+        <Modal.Content>
+          <View style={styles.modalBody}>
+            <SettingsCard>
+              <View style={[styles.fieldBlock, styles.fieldBlockFirst]}>
+                <View style={styles.actionRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => void handleCreatePreset()}
+                    style={[styles.chipBtn, styles.chipBtnPrimary]}
+                  >
+                    <Icon
+                      name="Plus"
+                      size={13}
+                      color={theme.colors.accentForeground}
+                    />
+                    <Text style={styles.chipBtnTextPrimary}>
+                      {t("settings.presets.newAction")}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => void handleDuplicatePreset()}
+                    style={styles.chipBtn}
+                  >
+                    <Icon
+                      name="Copy"
+                      size={13}
+                      color={theme.colors.foreground}
+                    />
+                    <Text style={styles.chipBtnText}>
+                      {t("settings.presets.duplicateAction")}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={localValues.presets.length <= 1}
+                    onPress={() => {
+                      if (localValuesRef.current.presets.length <= 1) {
+                        toast.show(t("settings.presets.cannotDeleteLastToast"), {
+                          variant: "warning",
+                        });
+                        return;
+                      }
+                      armOrRunConfirm("delete-preset", handleDeletePreset);
+                    }}
+                    style={[
+                      styles.chipBtn,
+                      armedConfirm === "delete-preset"
+                        ? styles.chipBtnDangerArmed
+                        : styles.chipBtnDanger,
+                      localValues.presets.length <= 1
+                        ? styles.chipBtnDisabled
+                        : null,
+                    ]}
+                  >
+                    <Icon
+                      name="Trash2"
+                      size={13}
+                      color={
+                        armedConfirm === "delete-preset"
+                          ? theme.colors.accentForeground
+                          : theme.colors.statusDanger
+                      }
+                    />
+                    <Text
+                      style={
+                        armedConfirm === "delete-preset"
+                          ? styles.chipBtnTextPrimary
+                          : styles.chipBtnTextDanger
+                      }
+                    >
+                      {armedConfirm === "delete-preset"
+                        ? t("settings.presets.deleteConfirmAction")
+                        : t("settings.presets.deleteAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              {activePreset ? (
+                <>
+                  <View style={styles.fieldBlock}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.presets.nameLabel")}
+                    </Text>
+                    <TextInput
+                      value={activePreset.name}
+                      placeholder={t("settings.presets.namePlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      style={[styles.textInput, styles.fullWidthInput]}
+                      onChangeText={(name) =>
+                        updatePresetTextField(activePreset.id, "name", name)
+                      }
+                      onBlur={flushTextOnBlur}
+                    />
+                    {activePresetNameEmpty ? (
+                      <Text accessibilityRole="alert" style={styles.errorText}>
+                        {t("settings.presets.nameEmptyError")}
+                      </Text>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.fieldBlock}>
+                    <Text style={styles.fieldLabel}>
+                      {t("settings.presets.descriptionLabel")}
+                    </Text>
+                    <TextInput
+                      value={activePreset.description}
+                      placeholder={t("settings.presets.descriptionPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      multiline={true}
+                      numberOfLines={3}
+                      style={[styles.textInput, styles.descriptionInput]}
+                      onChangeText={(description) =>
+                        updatePresetTextField(
+                          activePreset.id,
+                          "description",
+                          description,
+                        )
+                      }
+                      onBlur={flushTextOnBlur}
+                    />
+                  </View>
+                </>
+              ) : null}
+            </SettingsCard>
+
+            <View style={styles.modalFooter}>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => void handleCreatePreset()}
-                style={styles.chipBtn}
+                onPress={() => {
+                  flushTextOnBlur();
+                  setPresetModalOpen(false);
+                }}
+                style={[styles.chipBtn, styles.chipBtnPrimary]}
               >
-                <Icon name="Plus" size={13} color={theme.colors.foreground} />
-                <Text style={styles.chipBtnText}>
-                  {t("settings.presets.newAction")}
+                <Text style={styles.chipBtnTextPrimary}>
+                  {t("settings.orchestration.closeModalAction")}
                 </Text>
               </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
 
+      {/* Modal: Commander Rules */}
+      <Modal
+        title={t("settings.orchestration.commanderRulesTitle")}
+        icon={
+          <Icon name="ShieldCheck" size={18} color={theme.colors.foreground} />
+        }
+        open={rulesModalOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) flushTextOnBlur();
+          setRulesModalOpen(nextOpen);
+        }}
+      >
+        <Modal.Content>
+          <View style={styles.modalBody}>
+            {activePreset ? (
+              <SettingsCard>
+                <SettingsSwitch
+                  label={t("settings.presets.noDirectEditLabel")}
+                  hint={t("settings.presets.noDirectEditHint")}
+                  value={activePreset.commanderNoDirectEdit}
+                  onValueChange={(commanderNoDirectEdit) =>
+                    void commitImmediate((current) => ({
+                      ...current,
+                      presets: updatePreset(current.presets, activePreset.id, {
+                        commanderNoDirectEdit,
+                      }),
+                    }))
+                  }
+                />
+
+                <View style={styles.fieldBlock}>
+                  <View style={styles.fieldHeader}>
+                    <View style={styles.fieldHeaderInline}>
+                      <Text style={styles.fieldLabel}>
+                        {t("settings.presets.extraInstructionsLabel")}
+                      </Text>
+                      <Text style={styles.mutedText}>
+                        {t("settings.orchestration.extraInstructionsCharCount", {
+                          count: activePreset.commanderExtraInstructions.length,
+                        })}
+                      </Text>
+                    </View>
+                    <Text style={styles.fieldHint}>
+                      {t("settings.presets.extraInstructionsHint")}
+                    </Text>
+                  </View>
+                  <TextInput
+                    value={activePreset.commanderExtraInstructions}
+                    placeholder={t(
+                      "settings.presets.extraInstructionsPlaceholder",
+                    )}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    multiline={true}
+                    maxLength={4000}
+                    numberOfLines={6}
+                    style={[styles.textInput, styles.extraInstructionsInput]}
+                    onChangeText={(commanderExtraInstructions) =>
+                      updatePresetTextField(
+                        activePreset.id,
+                        "commanderExtraInstructions",
+                        commanderExtraInstructions,
+                      )
+                    }
+                    onBlur={flushTextOnBlur}
+                  />
+                </View>
+              </SettingsCard>
+            ) : null}
+
+            <View style={styles.modalFooter}>
               <Pressable
                 accessibilityRole="button"
-                onPress={() => void handleDuplicatePreset()}
+                onPress={() => {
+                  flushTextOnBlur();
+                  setRulesModalOpen(false);
+                }}
+                style={[styles.chipBtn, styles.chipBtnPrimary]}
+              >
+                <Text style={styles.chipBtnTextPrimary}>
+                  {t("settings.orchestration.closeModalAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Modal: Live Commander Prompt Preview */}
+      <Modal
+        title={t("settings.orchestration.previewPromptTitle")}
+        icon={<Icon name="Sparkles" size={18} color={theme.colors.accent} />}
+        open={previewModalOpen}
+        onOpenChange={setPreviewModalOpen}
+      >
+        <Modal.Content>
+          <View style={styles.modalBody}>
+            <View style={styles.previewToolbar}>
+              <Text style={styles.mutedText}>
+                {previewLoading
+                  ? t("settings.preview.loadingHint")
+                  : previewText === null
+                    ? t("settings.preview.fallbackHint")
+                    : activePreset?.name ?? ""}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handleCopyPreview()}
                 style={styles.chipBtn}
               >
                 <Icon name="Copy" size={13} color={theme.colors.foreground} />
                 <Text style={styles.chipBtnText}>
-                  {t("settings.presets.duplicateAction")}
+                  {t("settings.preview.copyAction")}
                 </Text>
               </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                disabled={localValues.presets.length <= 1}
-                onPress={() => {
-                  if (localValuesRef.current.presets.length <= 1) {
-                    toast.show(t("settings.presets.cannotDeleteLastToast"), {
-                      variant: "warning",
-                    });
-                    return;
-                  }
-                  armOrRunConfirm("delete-preset", handleDeletePreset);
-                }}
-                style={[
-                  styles.chipBtn,
-                  armedConfirm === "delete-preset"
-                    ? styles.chipBtnDangerArmed
-                    : styles.chipBtnDanger,
-                  localValues.presets.length <= 1 ? styles.chipBtnDisabled : null,
-                ]}
-              >
-                <Icon
-                  name="Trash2"
-                  size={13}
-                  color={
-                    armedConfirm === "delete-preset"
-                      ? theme.colors.accentForeground
-                      : theme.colors.statusDanger
-                  }
-                />
-                <Text
-                  style={
-                    armedConfirm === "delete-preset"
-                      ? styles.chipBtnTextPrimary
-                      : styles.chipBtnTextDanger
-                  }
-                >
-                  {armedConfirm === "delete-preset"
-                    ? t("settings.presets.deleteConfirmAction")
-                    : t("settings.presets.deleteAction")}
-                </Text>
-              </Pressable>
+            </View>
+            <View style={styles.previewMarkdownBox}>
+              <Markdown>{displayedPreview}</Markdown>
             </View>
           </View>
+        </Modal.Content>
+      </Modal>
 
-          {activePreset ? (
-            <>
-              <View style={styles.fieldBlock}>
-                <Text style={styles.fieldLabel}>
-                  {t("settings.presets.nameLabel")}
-                </Text>
-                <TextInput
-                  value={activePreset.name}
-                  placeholder={t("settings.presets.namePlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  style={[styles.textInput, styles.fullWidthInput]}
-                  onChangeText={(name) =>
-                    updatePresetTextField(activePreset.id, "name", name)
-                  }
-                  onBlur={flushTextOnBlur}
-                />
-                {activePresetNameEmpty ? (
-                  <Text accessibilityRole="alert" style={styles.errorText}>
-                    {t("settings.presets.nameEmptyError")}
-                  </Text>
-                ) : null}
-              </View>
-
-              <View style={styles.fieldBlock}>
-                <Text style={styles.fieldLabel}>
-                  {t("settings.presets.descriptionLabel")}
-                </Text>
-                <TextInput
-                  value={activePreset.description}
-                  placeholder={t("settings.presets.descriptionPlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  multiline={true}
-                  numberOfLines={3}
-                  style={[styles.textInput, styles.descriptionInput]}
-                  onChangeText={(description) =>
-                    updatePresetTextField(
-                      activePreset.id,
-                      "description",
-                      description,
-                    )
-                  }
-                  onBlur={flushTextOnBlur}
-                />
-              </View>
-
-              <SettingsSwitch
-                label={t("settings.presets.noDirectEditLabel")}
-                hint={t("settings.presets.noDirectEditHint")}
-                value={activePreset.commanderNoDirectEdit}
-                onValueChange={(commanderNoDirectEdit) =>
-                  void commitImmediate((current) => ({
-                    ...current,
-                    presets: updatePreset(current.presets, activePreset.id, {
-                      commanderNoDirectEdit,
-                    }),
-                  }))
-                }
-              />
-
-              <View style={styles.fieldBlock}>
-                <View style={styles.fieldHeader}>
-                  <Text style={styles.fieldLabel}>
-                    {t("settings.presets.extraInstructionsLabel")}
-                  </Text>
-                  <Text style={styles.fieldHint}>
-                    {t("settings.presets.extraInstructionsHint")}
-                  </Text>
-                </View>
-                <TextInput
-                  value={activePreset.commanderExtraInstructions}
-                  placeholder={t("settings.presets.extraInstructionsPlaceholder")}
-                  placeholderTextColor={theme.colors.foregroundMuted}
-                  multiline={true}
-                  numberOfLines={4}
-                  style={[styles.textInput, styles.extraInstructionsInput]}
-                  onChangeText={(commanderExtraInstructions) =>
-                    updatePresetTextField(
-                      activePreset.id,
-                      "commanderExtraInstructions",
-                      commanderExtraInstructions,
-                    )
-                  }
-                  onBlur={flushTextOnBlur}
-                />
-              </View>
-            </>
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* Section 4: Team Members */}
-      <SettingsSection title={t("settings.sections.members")}>
-        <SettingsCard>
-          <SettingsAction
-            label={t("settings.members.catalogStatusLabel")}
-            hint={
-              catalogLoading
-                ? t("settings.members.catalogLoading")
-                : catalogError
-                  ? t("settings.members.catalogError", { error: catalogError })
-                  : catalog
-                    ? t("settings.members.catalogReady", {
-                        count: catalog.providers.length,
-                      })
-                    : t("settings.members.catalogLoading")
-            }
-            actionLabel={t("settings.members.refreshCatalogAction")}
-            disabled={catalogLoading}
-            onPress={() => void loadCatalog(true)}
-          />
-
-          <View style={styles.memberList}>
-            {!activePreset || activePreset.members.length === 0 ? (
-              <Text style={styles.mutedText}>{t("settings.members.empty")}</Text>
-            ) : (
-              activePreset.members.map((member) => {
-                const resolved = resolvedByMemberId.get(member.id);
-                const isAuto = member.provider === AUTO_PROVIDER;
-                const configuredSpecs = isAuto ? [] : getMemberModelSpecs(member);
-                const effectivePoolSpecs = isAuto
-                  ? resolved?.status === "auto-matched"
-                    ? resolved.resolvedPool
-                    : []
-                  : configuredSpecs;
-                const poolCount = effectivePoolSpecs.length;
-                const maxConcurrency = getMemberMaxConcurrency(member);
-                const poolAvailability = isAuto
-                  ? null
-                  : inspectManualPoolAvailability(
-                      configuredSpecs,
-                      resolved,
-                      !catalogLoading && (catalog?.providers.length ?? 0) > 0,
-                    );
-                const unavailableIndicesSet = poolAvailability
-                  ? new Set(poolAvailability.unavailableIndices)
-                  : undefined;
-                return (
-                  <View key={member.id} style={styles.memberCard}>
-                    <View style={styles.memberHeader}>
-                      <View style={styles.memberTitleRow}>
-                        <Text style={styles.memberName}>{member.name}</Text>
-                        <Text style={styles.memberRoleTag}>{member.roleId}</Text>
-                        <View
-                          style={
-                            member.enabled
-                              ? styles.successBadge
-                              : styles.mutedBadge
-                          }
-                        >
-                          <Text
-                            style={
-                              member.enabled
-                                ? styles.successBadgeText
-                                : styles.mutedBadgeText
-                            }
-                          >
-                            {member.enabled
-                              ? t("settings.members.enabledBadge")
-                              : t("settings.members.optionalBadge")}
-                          </Text>
-                        </View>
-                        {isAuto ? (
-                          <View style={styles.accentBadge}>
-                            <Text style={styles.accentBadgeText}>
-                              {t("settings.members.autoBadge")}
-                            </Text>
-                          </View>
-                        ) : null}
-                        {poolCount >= 2 ? (
-                          <View style={styles.poolBadge}>
-                            <Text style={styles.poolBadgeText}>
-                              {t("settings.members.poolCountBadge", {
-                                count: poolCount,
-                              })}
-                            </Text>
-                          </View>
-                        ) : null}
-                        {maxConcurrency >= 2 ? (
-                          <View style={styles.parallelBadge}>
-                            <Text style={styles.parallelBadgeText}>
-                              {t("settings.members.parallelBadge", {
-                                count: maxConcurrency,
-                              })}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
-
-                      <View style={styles.memberActions}>
-                        {resolved?.status === "fallback-host" ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() => void handleApplyFallback(resolved)}
-                            style={[styles.chipBtn, styles.chipBtnPrimary]}
-                          >
-                            <Icon
-                              name="Check"
-                              size={13}
-                              color={theme.colors.accentForeground}
-                            />
-                            <Text style={styles.chipBtnTextPrimary}>
-                              {t("settings.members.applyFallbackAction")}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={t("settings.members.toggleA11y", {
-                            name: member.name,
-                          })}
-                          onPress={() =>
-                            void handleToggleMember(member.id, !member.enabled)
-                          }
-                          style={styles.chipBtn}
-                        >
-                          <Text style={styles.chipBtnText}>
-                            {member.enabled
-                              ? t("settings.members.disableAction")
-                              : t("settings.members.enableAction")}
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => {
-                            setEditingMember(member);
-                            setMemberModalOpen(true);
-                          }}
-                          style={styles.chipBtn}
-                        >
-                          <Icon
-                            name="Pencil"
-                            size={13}
-                            color={theme.colors.foreground}
-                          />
-                          <Text style={styles.chipBtnText}>
-                            {t("settings.members.editAction")}
-                          </Text>
-                        </Pressable>
-
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => void handleDeleteMember(member)}
-                          style={[styles.chipBtn, styles.chipBtnDanger]}
-                        >
-                          <Icon
-                            name="Trash2"
-                            size={13}
-                            color={theme.colors.statusDanger}
-                          />
-                          <Text style={styles.chipBtnTextDanger}>
-                            {t("settings.members.deleteAction")}
-                          </Text>
-                        </Pressable>
-                      </View>
-                    </View>
-
-                    {isAuto ? (
-                      resolved?.status === "auto-matched" &&
-                      resolved.resolvedPool.length > 0 ? (
-                        <ModelPoolPillsList
-                          specs={resolved.resolvedPool}
-                          theme={theme}
-                          compact={layout.compact}
-                          locale={locale}
-                          primaryLabel={t("settings.members.primaryRankLabel")}
-                          candidateLabel={(index) =>
-                            t("settings.members.candidateRankLabel", { index })
-                          }
-                        />
-                      ) : (
-                        <Text style={styles.mutedText}>
-                          {catalogLoading
-                            ? t("settings.members.autoResolving")
-                            : t("settings.members.autoUnresolved")}
-                        </Text>
-                      )
-                    ) : (
-                      <>
-                        <ModelPoolPillsList
-                          specs={configuredSpecs}
-                          theme={theme}
-                          compact={layout.compact}
-                          locale={locale}
-                          primaryLabel={t("settings.members.primaryRankLabel")}
-                          candidateLabel={(index) =>
-                            t("settings.members.candidateRankLabel", { index })
-                          }
-                          unavailableIndices={unavailableIndicesSet}
-                          unavailableLabel={t(
-                            "settings.members.poolSlotUnavailableBadge",
-                          )}
-                        />
-                        {poolAvailability && poolAvailability.activeSpec ? (
-                          <Text style={styles.warningText}>
-                            {poolAvailability.primaryPromoted
-                              ? t(
-                                  "settings.members.poolPrimaryPromotedWarning",
-                                  {
-                                    unavailable:
-                                      poolAvailability.unavailableLabels.join(
-                                        ", ",
-                                      ),
-                                    active: formatProviderModel(
-                                      poolAvailability.activeSpec.provider,
-                                      poolAvailability.activeSpec.model,
-                                    ),
-                                  },
-                                )
-                              : t(
-                                  "settings.members.poolCandidatesUnavailableWarning",
-                                  {
-                                    unavailable:
-                                      poolAvailability.unavailableLabels.join(
-                                        ", ",
-                                      ),
-                                    active: formatProviderModel(
-                                      poolAvailability.activeSpec.provider,
-                                      poolAvailability.activeSpec.model,
-                                    ),
-                                  },
-                                )}
-                          </Text>
-                        ) : resolved?.status === "fallback-host" ? (
-                          <Text style={styles.warningText}>
-                            {t("settings.members.fallbackHostWarning", {
-                              configured: formatProviderModel(
-                                member.provider,
-                                member.model,
-                              ),
-                              fallback: formatMemberSummary(
-                                resolved.member,
-                                locale,
-                              ),
-                            })}
-                          </Text>
-                        ) : resolved?.status === "unresolved" &&
-                          !catalogLoading &&
-                          (catalog?.providers.length ?? 0) > 0 ? (
-                          <Text style={styles.warningText}>
-                            {t("settings.members.unresolvedWarning")}
-                          </Text>
-                        ) : null}
-                      </>
-                    )}
-
-                    {member.responsibilities.trim() ? (
-                      <Text style={styles.mutedText}>
-                        {member.responsibilities.trim()}
-                      </Text>
-                    ) : null}
-                  </View>
-                );
-              })
-            )}
-
-            <View style={styles.actionRow}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  setEditingMember(null);
-                  setMemberModalOpen(true);
-                }}
-                style={[styles.chipBtn, styles.chipBtnPrimary]}
-              >
-                <Icon
-                  name="Plus"
-                  size={14}
-                  color={theme.colors.accentForeground}
-                />
-                <Text style={styles.chipBtnTextPrimary}>
-                  {t("settings.members.addRoleAction")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                disabled={catalogLoading || !hasLockableMembers}
-                onPress={() => void handleLockHostDefaults()}
-                style={[
-                  styles.chipBtn,
-                  catalogLoading || !hasLockableMembers
-                    ? styles.chipBtnDisabled
-                    : null,
-                ]}
-              >
-                <Icon name="Check" size={13} color={theme.colors.foreground} />
-                <Text style={styles.chipBtnText}>
-                  {t("settings.members.lockHostAction")}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                accessibilityRole="button"
-                disabled={!hasNonAutoMembers}
-                onPress={() => armOrRunConfirm("set-all-auto", handleSetAllAuto)}
-                style={[
-                  styles.chipBtn,
-                  armedConfirm === "set-all-auto"
-                    ? styles.chipBtnWarningArmed
-                    : null,
-                  !hasNonAutoMembers ? styles.chipBtnDisabled : null,
-                ]}
-              >
-                <Icon
-                  name="Sparkles"
-                  size={13}
-                  color={
-                    armedConfirm === "set-all-auto"
-                      ? theme.colors.accentForeground
-                      : theme.colors.foreground
-                  }
-                />
-                <Text
-                  style={
-                    armedConfirm === "set-all-auto"
-                      ? styles.chipBtnTextPrimary
-                      : styles.chipBtnText
-                  }
-                >
-                  {armedConfirm === "set-all-auto"
-                    ? t("settings.members.setAllAutoConfirmAction")
-                    : t("settings.members.setAllAutoAction")}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* Section 5: Live Commander Prompt Preview */}
-      <SettingsSection title={t("settings.sections.preview")}>
-        <SettingsCard>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setPreviewExpanded((open) => !open)}
-            style={styles.previewHeaderBtn}
-          >
-            <View style={styles.previewHeaderLeft}>
-              <Icon
-                name="Sparkles"
-                size={16}
-                color={theme.colors.accent}
-              />
-              <Text style={styles.previewHeaderTitle}>
-                {previewExpanded
-                  ? t("settings.preview.toggleHide")
-                  : t("settings.preview.toggleShow")}
-              </Text>
-            </View>
-            <Icon
-              name={previewExpanded ? "ChevronDown" : "ChevronRight"}
-              size={16}
-              color={theme.colors.foregroundMuted}
-            />
-          </Pressable>
-
-          {previewExpanded ? (
-            <View style={styles.previewBody}>
-              <View style={styles.previewToolbar}>
-                <Text style={styles.mutedText}>
-                  {previewLoading
-                    ? t("settings.preview.loadingHint")
-                    : previewText === null
-                      ? t("settings.preview.fallbackHint")
-                      : activePreset?.name ?? ""}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => void handleCopyPreview()}
-                  style={styles.chipBtn}
-                >
-                  <Icon name="Copy" size={13} color={theme.colors.foreground} />
-                  <Text style={styles.chipBtnText}>
-                    {t("settings.preview.copyAction")}
-                  </Text>
-                </Pressable>
-              </View>
-              <View style={styles.previewMarkdownBox}>
-                <Markdown>{displayedPreview}</Markdown>
-              </View>
-            </View>
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
-
-      {/* Section 6: Auto-save Status & Reset */}
-      <SettingsSection title={t("settings.sections.actions")}>
-        <SettingsCard>
-          <SettingsRow label={t("settings.actions.autoSaveLabel")}>
-            {hasEmptyPresetName ? (
-              <Text style={styles.warningText}>
-                {t("settings.actions.autoSavePausedEmptyName")}
-              </Text>
-            ) : autoSaving || settings.saving ? (
-              <Text style={styles.mutedText}>
-                {t("settings.actions.autoSaveSaving")}
-              </Text>
-            ) : (
-              <Text style={styles.mutedText}>
-                {t("settings.actions.autoSaveIdle")}
-              </Text>
-            )}
-          </SettingsRow>
-
-          <SettingsAction
-            label={t("settings.resetLabel")}
-            hint={t("settings.resetHint")}
-            actionLabel={
-              armedConfirm === "reset-defaults"
-                ? t("settings.resetConfirmAction")
-                : t("settings.resetAction")
-            }
-            disabled={settings.saving || autoSaving}
-            onPress={() =>
-              armOrRunConfirm("reset-defaults", handleResetDefaults)
-            }
-          />
-        </SettingsCard>
-
-        {localSaveError || settings.saveError ? (
-          <Text accessibilityRole="alert" style={styles.errorText}>
-            {localSaveError ?? settings.saveError}
-          </Text>
-        ) : null}
-      </SettingsSection>
-
+      {/* Modal: Member Editor */}
       <MemberEditorModal
         open={memberModalOpen}
         initialMember={editingMember}

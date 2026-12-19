@@ -5,10 +5,11 @@ import { test } from "node:test";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import {
-  clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
+  clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, setSessionTitleManagementRpc,
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { createSettingsCache } from "../settings-cache.ts";
+import type { SessionTitleWriter } from "../session-title.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput, HostProviderSnapshotResult } from "../paseo-types.ts";
 
 type PaseoAgent = HostAgent;
@@ -89,7 +90,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.desktop_qa_status", "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
-    "team.reload_idle_sessions", "team.archive_stale_subagents",
+    "team.set_session_title_management", "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
   const defaults = parseTeamSettings({});
@@ -648,4 +649,238 @@ test("disabling automatic cleanup or unloading while refresh is pending prevents
     assert.equal(archived, false);
     if (!unload) await dispose();
   }
+});
+
+function setupSessionTitleEntry() {
+  const values = parseTeamSettings({ autoArchiveStaleSubagents: false, workspaceOverrides: { off: { enabled: false } } });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  const { agentId, workspaceId, provider } = interactiveOpen;
+  type Metadata = NonNullable<PaseoAgent["metadata"]>;
+  const current = {
+    id: agentId, workspaceId, provider, cwd, title: " 初始标题 " as string | null,
+    labels: {}, metadata: { retained: true } as Metadata, background: false, parentAgentId: null as string | null,
+    model: null, currentModeId: null, status: "idle", updatedAt: snapshotDate,
+  };
+  const agents = [current];
+  const calls = { probes: [] as unknown[], patches: [] as Metadata[], reloads: 0, clears: 0, titles: [] as string[] };
+  const handle = {
+    address: { serverId: "srv_test" },
+    refresh: async () => ({ agent: { ...current } }),
+    async setMetadata(patch: Metadata) {
+      calls.patches.push(patch);
+      current.metadata = { ...current.metadata, ...patch };
+      if (patch[METADATA_KEYS.managedTitle] === null) delete current.metadata[METADATA_KEYS.managedTitle];
+    },
+    reload: async () => { calls.reloads++; },
+  };
+  const writer: SessionTitleWriter = {
+    async probe(id) {
+      calls.probes.push(id);
+      return id === "srv_test" ? { available: true } : { available: false, reason: "host-mismatch" };
+    },
+    async rename({ title }) {
+      calls.titles.push(title);
+      current.title = title;
+      return { ok: true };
+    },
+    clearCache() { calls.clears++; },
+  };
+  const dispose = contribute(fixture.context, writer);
+  const paseo = {
+    agents: {
+      ref: () => handle,
+      list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo: { nextCursor: null } }),
+    },
+    providers: { snapshot: async () => ({ generatedAt: snapshotDate, entries: [] }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }) }) },
+  } as unknown as PaseoApi;
+  const hook = (name: string, payload: object) => fixture.hooks.get(name)!(payload, { paseo });
+  const open = (fields: object = {}) => hook("agent.open.before", { request: {
+    ...interactiveOpen, metadata: current.metadata, title: current.title, ...fields,
+  } }) as Promise<typeof interactiveOpen | undefined>;
+  const toggle = async (enabled: boolean) => setSessionTitleManagementRpc.output.parse(
+    await fixture.handlers.get(setSessionTitleManagementRpc.name)!({ agentId, enabled }, { paseo }));
+  const state = async (fields: object = {}) => getWorkspaceTeamStateRpc.output.parse(
+    await fixture.handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId, ...fields }, { paseo }));
+  return { fixture, calls, handle, writer, paseo, current, agents, open, toggle, state, hook, dispose };
+}
+
+test("entry exposes renaming only to an authorized interactive commander without changing its prompt", async (t) => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const baseline = await f.open();
+  assert.deepEqual(baseline?.tools.map(({ name }) => name), ["team_get_roster", "team_update_member_model"]);
+  assert.deepEqual(f.calls.probes, []);
+  assert.equal((await f.toggle(true)).ok, true);
+  const authorized = await f.open();
+  assert.deepEqual(authorized?.tools.map(({ name }) => name), ["team_get_roster", "team_update_member_model", "team_rename_session"]);
+  assert.deepEqual(authorized?.appendSystemPrompt, baseline?.appendSystemPrompt);
+  const hasTool = async (overrides: object) =>
+    !!(await f.open(overrides))?.tools.some(({ name }) => name === "team_rename_session");
+  const metadata = f.current.metadata;
+  for (const change of [
+    { background: true }, { purpose: "history" }, { parentAgentId: "parent" },
+    { labels: { [PARENT_AGENT_ID_LABEL]: "parent", [LABEL_KEYS.role]: "backend" } },
+    { metadata: {} }, { agentId: "another" }, { title: "外部改名" },
+    { metadata: { ...metadata, [METADATA_KEYS.teamEnabled]: false } },
+    { workspaceId: "off", metadata: { ...metadata, [METADATA_KEYS.teamEnabled]: true } },
+  ]) assert.equal(await hasTool(change), false);
+  f.handle.address.serverId = "";
+  assert.equal(await hasTool({}), false);
+  assert.deepEqual(f.calls.probes, ["srv_test", "srv_test"]);
+  f.handle.address.serverId = "srv_other";
+  assert.equal(await hasTool({}), false);
+  f.writer.probe = async () => { throw new Error("unavailable"); };
+  assert.equal(await hasTool({}), false);
+  f.paseo.agents.ref = () => { throw new Error("missing address"); };
+  assert.equal(await hasTool({}), false);
+});
+
+test("workspace title summary tracks authorization, manual edits, renewed consent and revocation", async (t) => {
+  const { dispose, current, calls, state, toggle, handle } = setupSessionTitleEntry();
+  t.after(dispose);
+  const { id: agentId } = current;
+  const available = { capabilityAvailable: true, capabilityReason: null };
+  assert.deepEqual((await state({ agentId })).sessionTitleManagement, {
+    ...available, status: "disabled", managedTitle: null, currentTitle: "初始标题",
+  });
+  const enabled = await toggle(true);
+  assert.deepEqual(enabled, {
+    ok: true, capabilityAvailable: true, status: "active", managedTitle: "初始标题", currentTitle: "初始标题",
+    reloaded: true, reloadRequired: false, error: null,
+  });
+  const activated = await state();
+  assert.equal(activated.activeCommanderId, agentId);
+  assert.deepEqual(activated.sessionTitleManagement, {
+    ...available, status: "active", managedTitle: "初始标题", currentTitle: "初始标题",
+  });
+  assert.deepEqual(Object.keys(calls.patches[0]), [METADATA_KEYS.managedTitle]);
+  assert.equal(current.metadata.retained, true);
+  current.title = " 手动设置 ";
+  assert.deepEqual((await state({ agentId })).sessionTitleManagement, {
+    ...available, status: "paused_external", managedTitle: "初始标题", currentTitle: "手动设置",
+  });
+  assert.equal((await toggle(true)).managedTitle, "手动设置");
+  handle.address.serverId = "srv_wrong";
+  const unavailable = (await state()).sessionTitleManagement;
+  assert.equal(unavailable?.capabilityAvailable, false);
+  assert.equal(unavailable?.capabilityReason, "host-mismatch");
+  const probes = calls.probes.length;
+  const disabled = await toggle(false);
+  assert.equal(disabled.ok, true);
+  assert.equal(disabled.status, "disabled");
+  assert.equal(disabled.managedTitle, null);
+  assert.equal(disabled.currentTitle, "手动设置");
+  assert.equal(disabled.reloaded, true);
+  assert.deepEqual(calls.patches.at(-1), { [METADATA_KEYS.managedTitle]: null });
+  assert.equal(calls.probes.length, probes);
+  assert.equal(calls.reloads, 3);
+  assert.deepEqual(calls.titles, []);
+});
+
+test("workspace state only probes enabled teams with an unambiguous active commander", async (t) => {
+  const { dispose, state, current, agents, calls, fixture } = setupSessionTitleEntry();
+  t.after(dispose);
+  agents.push({ ...current, id: "another" });
+  assert.equal((await state()).sessionTitleManagement, undefined);
+  agents.pop();
+  current.labels = { [PARENT_AGENT_ID_LABEL]: "parent" };
+  assert.equal((await state({ agentId: current.id })).sessionTitleManagement, undefined);
+  current.labels = {};
+  current.metadata[METADATA_KEYS.teamEnabled] = false;
+  assert.equal((await state()).sessionTitleManagement?.capabilityReason, "team-disabled");
+  current.metadata[METADATA_KEYS.teamEnabled] = true;
+  fixture.updateSettings({ status: "ready", revision: "2", values: parseTeamSettings({
+    workspaceOverrides: { workspace: { enabled: false } },
+  }) });
+  assert.equal((await state({ agentId: current.id })).sessionTitleManagement?.capabilityReason, "team-disabled");
+  assert.deepEqual(calls.probes, []);
+});
+
+test("authorization fails closed on invalid settings, unavailable sessions, host mismatch or metadata errors", async (t) => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  for (const fields of [
+    { status: "closed" }, { archivedAt: snapshotDate }, { parentAgentId: "parent" },
+    { labels: { [PARENT_AGENT_ID_LABEL]: "parent" } }, { background: true }, { id: "other" },
+  ]) {
+    const original = f.handle.refresh;
+    f.handle.refresh = async () => ({ agent: { ...f.current, ...fields } });
+    assert.equal((await f.toggle(true)).ok, false);
+    f.handle.refresh = original;
+  }
+  f.handle.address.serverId = "";
+  assert.equal((await f.toggle(true)).ok, false);
+  assert.deepEqual(f.calls.probes, []);
+  f.handle.address.serverId = "srv_wrong";
+  const mismatch = await f.toggle(true);
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.error ?? "", /宿主/);
+  f.handle.address.serverId = "srv_test";
+  f.handle.setMetadata = async () => { throw new Error("private"); };
+  const failure = await f.toggle(true);
+  assert.equal(failure.ok, false);
+  assert.doesNotMatch(failure.error ?? "", /private/);
+  f.fixture.updateSettings({ status: "invalid", revision: "2", error: "broken" });
+  assert.equal((await f.toggle(true)).ok, false);
+  assert.equal((await f.state()).sessionTitleManagement?.capabilityReason, "settings-not-ready");
+  assert.deepEqual(f.calls.probes, ["srv_wrong", "srv_test"]);
+  assert.equal(f.calls.reloads, 0);
+  assert.equal(f.calls.patches.length, 0);
+});
+
+test("metadata survives failed reload, running sessions and idle-to-running races require a later reload", async (t) => {
+  const { dispose, current, toggle, handle, calls } = setupSessionTitleEntry();
+  t.after(dispose);
+  current.title = " ";
+  handle.reload = async () => { calls.reloads++; throw new Error("busy"); };
+  const first = await toggle(true);
+  assert.deepEqual(first, {
+    ok: true, status: "active", managedTitle: null, currentTitle: null, capabilityAvailable: true,
+    reloaded: false, reloadRequired: true, error: null,
+  });
+  assert.ok(current.metadata[METADATA_KEYS.managedTitle]);
+  const write = handle.setMetadata;
+  handle.setMetadata = async (patch) => { current.status = "running"; await write(patch); };
+  for (const enabled of [false, true]) {
+    const outcome = await toggle(enabled);
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.reloaded, false);
+    assert.equal(outcome.reloadRequired, true);
+  }
+  assert.equal(calls.reloads, 1);
+  assert.equal(calls.patches.length, 3);
+});
+
+test("entry enforces turn IDs and fallback tokens, clearing on turn end, close, archive and disposal", async (t) => {
+  const f = setupSessionTitleEntry();
+  t.after(async () => { if (f.fixture.hooks.size) await f.dispose(); });
+  f.current.status = "running";
+  assert.equal((await f.toggle(true)).ok, true);
+  const tool = (await f.open())?.tools.find(({ name }) => name === "team_rename_session");
+  assert.ok(tool);
+  const context = { agent: { ...f.current }, paseo: f.paseo, signal: new AbortController().signal };
+  const rename = async (title: string) => {
+    const result = await tool.execute({ title }, context);
+    return result.isError ? (result.structuredContent as { reason: string }).reason : "success";
+  };
+  const lifecycle = (name: string, turnId?: string) => f.hook(name, { agent: f.current, turnId });
+  await lifecycle("agent.turn.before", "one");
+  assert.equal(await rename("第一轮"), "success");
+  await lifecycle("agent.turn.before", "one");
+  await lifecycle("agent.turn.after", "older");
+  assert.equal(await rename("同轮"), "turn-limit-reached");
+  await lifecycle("agent.turn.before", "two");
+  assert.equal(await rename("第二轮"), "success");
+  await lifecycle("agent.turn.after", "two");
+  assert.equal(await rename("无轮次标识"), "success");
+  assert.equal(await rename("同一无标识轮次"), "turn-limit-reached");
+  for (const event of ["agent.turn.after", "agent.close.after", "agent.archive.after"]) {
+    await lifecycle(event);
+    assert.equal(await rename(event), "success");
+  }
+  await f.dispose();
+  assert.equal(await rename("已卸载"), "settings-not-ready");
+  assert.equal(f.calls.titles.length, 6);
+  assert.equal(f.calls.clears, 1);
 });

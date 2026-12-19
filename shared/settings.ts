@@ -14,6 +14,7 @@ export const METADATA_KEYS = {
   presetId: "paseo-team-manager.presetId",
   roleId: "paseo-team-manager.role",
   memberOverrides: "paseo-team-manager.memberOverrides",
+  managedTitle: "paseo-team-manager.managedTitle",
 } as const;
 export const LABEL_KEYS = {
   role: "paseo-team-manager.role",

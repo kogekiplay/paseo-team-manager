@@ -160,7 +160,8 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v5 → v6 为存量缺省的 `maxConcurrency` 补 `1`，保留显式值。预设内 `roleId` 忽略大小写必须唯一。迁移保留首次出现的角色 ID，为其余重名角色分配未占用的后缀。`computeTeamSyncFingerprint` 包含并发上限，`computeMemberConfigFingerprint` 沿用 v0.4.2 的单模型及有序模型池指纹，会话模型覆盖继续有效。
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
-    - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上原样返回。
+    - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
+    - v0.11.0 保持 `SETTINGS_VERSION = 9`。设置分页沿用现有字段，指挥改名授权单独保存在会话上。已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -182,6 +183,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
       - `presetId`: `"paseo-team-manager.presetId"`（`string`，单会话显式指定模板）
       - `roleId`: `"paseo-team-manager.role"`（`string`，子智能体角色标识）
       - `memberOverrides`: `"paseo-team-manager.memberOverrides"`（指挥会话的角色模型覆盖，按小写 `roleId` 存储）
+      - `managedTitle` 对应 `"paseo-team-manager.managedTitle"`，保存 `{ version: 1, agentId, managedTitle, updatedAt }`。空标题基准记作 `null`。
     - `LABEL_KEYS`:
       - `role`: `"paseo-team-manager.role"`
       - `preset`: `"paseo-team-manager.preset"`
@@ -190,6 +192,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
     - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。工作区视图恰有一个活跃指挥时返回 `activeCommanderId` 和该会话的覆盖。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
+    - `setSessionTitleManagementRpc`（`team.set_session_title_management`）只接收 `{ agentId, enabled }`，返回授权状态、当前标题、管理基准、能力可用性、`ok`、`error`、`reloaded` 与 `reloadRequired`。`team.workspace_state` 在能确定活跃指挥时提供可选的 `sessionTitleManagement` 摘要，并用 `capabilityReason` 解释不可用的原因。
     - `archiveStaleSubagentsRpc`（`team.archive_stale_subagents`）使用 `ArchiveStaleSubagentsInput` 和 `ArchiveStaleSubagentsOutput`。传入非空 `commanderId` 仅处理该指挥的直属子会话。省略 ID 或设置 `includeAllCommanders: true` 扫描全宿主机，后者优先。
     - `reloadIdleSessionsRpc`（`team.reload_idle_sessions`）供全局团队管理设置页显式调用。输入为 `{}`，作用范围覆盖当前宿主机所有工作区，包括团队外会话。
     - `previewCommanderPromptRpc`（`team.preview_prompt`）同时预览指挥和指定角色的指令。可选 `desktopQA` 是无默认值的局部补丁，按字段合并并重新校验超时。开关优先级依次为 `desktopQA.enabled`、旧请求字段 `enableFreefallMcp`、宿主值，显式 `false` 生效。预览不写回设置。
@@ -222,10 +225,24 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
   - 通过 `readLabelValue` 读取非空父 ID 标签来判断是否为子智能体。钩子与名册共用标签容错，宿主 API 的子智能体列表过滤仍使用原生父 ID 键。
     - **若是子智能体**：按角色标签、元数据、标题前缀的优先级追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
     - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
-      - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载两个工具。
+      - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载以下两个基础工具。满足会话授权条件时额外挂载 `team_rename_session`。
         - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
+
+#### v0.11.0 指挥自主重命名会话
+
+`shared/session-title.ts` 根据当前标题和 `METADATA_KEYS.managedTitle` 计算状态。标题去掉首尾空白后比较，空白与无标题等价。能力是否可用单独判断。
+
+| 状态 | 判定与行为 |
+| --- | --- |
+| `disabled` | 默认状态。记录缺失、格式错误或与当前指挥 ID 不符时禁止改名。 |
+| `active` | 当前标题与授权基准一致。开启或重新授权以当时的标题为基准，开关本身不改名。 |
+| `paused_external` | 手动或其他外部改名导致标题与基准不符。工具拒绝覆盖，用户可重新授权接受当前标题，或直接撤权。 |
+
+1. **授权与撤权**。RPC 严格校验输入，按指挥 ID 与其他元数据写入串行执行。设置就绪后刷新并核实活跃顶层指挥。开启时与工作区摘要、改名工具共用 `isSessionTitleTeamEnabled`。全局关闭、会话未生效或工作区显式禁用均拒绝授权，即使会话显式开启也不能绕过工作区禁用。通过后才探测同宿主 CLI，写入前复查设置。撤权跳过团队模式和 CLI 检查，仅将授权键置为 `null`。写入后仅对再次确认为空闲的活跃指挥调用 `reload()`。未重载时返回 `reloadRequired: true`，保留已写入的授权变更。
+2. **工具范围**。只为已授权、团队模式生效且 CLI 可用的前台交互式顶层指挥提供 `team_rename_session`。调用时机写在工具描述中，Commander 的 `appendSystemPrompt` 增量为 0 字节。工具只接受 `{ title }`，从调用上下文取得目标会话。标题规范化为单行，拒绝空值、角色前缀、非法控制字符及超过 200 个 UTF-16 码元的标题。每轮最多成功改名一次。
+3. **宿主校验与回读**。`server/session-title.ts` 用 SDK 的 `execCommand` 分参数调用 CLI，关闭 shell。先用 `daemon status` 核对 `serverId` 和守护进程可用性，探测限时 5 秒，按 Paseo home 与宿主缓存成功结果 60 秒、失败结果 15 秒。工具在探测前后核实运行中的指挥、授权和标题，使用相同的 `--home` 执行一次 `agent update --name`，限时 8 秒，不自动重试。回读确认新标题后才更新基准。CLI 无原子条件写入，最后一次检查与实际改名之间仍可能发生并发编辑。
 
 #### v0.8.1 按宿主机平台分配 QA 通道
 
@@ -341,12 +358,14 @@ v0.10.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
    - 在 `new-workspace`、`draft` 和 `agent` 的输入框工具栏显示紧凑的 **团队模式选择/开关**（例如 `Select`：`关闭` / 各个团队模板，或一键 `Toggle`），直接读写 `composer.agent.metadata["paseo-team-manager.enabled"]` 与 `["paseo-team-manager.presetId"]`。
    - 新开对话时默认按设置自动生效，用户也可在发消息前一键切换模板或临时关闭（比如在 Downloads 随手聊个问题时顺手关掉）。
 2. **设置页面 (`client.addSettingsScreen`)**：
+   - v0.11.0 将设置分为「团队编排」「桌面 QA」「通用与维护」三页，分别集中模板与成员、桌面自动化、全局偏好与维护操作。角色列表使用紧凑两行卡片，详细配置按需展开。
    - 全局总开关 & 新顶层会话默认启用开关。
    - 排除目录管理（例如一键添加 `~/Downloads` 排除，避免非项目目录触发指挥模式）。
    - 团队模板管理：切换默认模板、编辑「指挥不直接改代码」开关与自定义指挥补充指令。
    - 成员列表管理：启用/停用角色、新增/删除自定义角色、从 host 实时目录选择 Provider / Model / Thinking / Mode / Codex Speed (`service_tier`)、编辑职责描述。
    - **注入指令实时预览**：可折叠查看最终注入给指挥的 `appendSystemPrompt` 原文。
 3. **团队状态工作区/Agent 面板 (`client.addAgentPanel` / `client.addWorkspacePanel`)**：
+   - v0.11.0 合并团队摘要，优先展示会话状态。指挥会话的授权开关调用 `team.set_session_title_management`，面板根据同一份 `sessionTitleManagement` 摘要同步刷新当前标题与手动改名保护状态。
    - 在当前会话显示团队成员名册、已派发子智能体的实时状态、一键跳转到对应子智能体或打开团队设置。
    - 输入框上方沿用 Paseo 原生 Subagents 胶囊结构，团队状态通过原生子智能体轨道和团队面板展示。
 4. **快捷入口**：

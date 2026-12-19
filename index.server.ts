@@ -8,12 +8,13 @@ import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/s
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "./shared/settings.ts";
-import { applyAgentCreateBefore, applyAgentOpenBefore, resolveAgentCreateMember } from "./server/hooks.ts";
+import { applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember } from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
 import { createRosterHistory } from "./server/roster-history.ts";
 import { createSettingsCache } from "./server/settings-cache.ts";
-import { autoArchiveCommanderSubagents, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "./server/tools.ts";
+import { autoArchiveCommanderSubagents, createRenameSessionTool, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents, SessionTitleTurns } from "./server/tools.ts";
+import { createPaseoCliSessionTitleWriter, probeSessionTitleCapability, type SessionTitleWriter } from "./server/session-title.ts";
 import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
@@ -31,7 +32,7 @@ async function readParentAgent(paseo: HostPaseoApi, parentId: string) {
   }
 }
 
-export default function contribute(server: PluginServerContext) {
+export default function contribute(server: PluginServerContext, sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter()) {
   const homeDir = homedir();
   let desktopQaCoordinator: DesktopQaCoordinator | undefined;
   const getProtectedAgentIds = () => desktopQaCoordinator?.getProtectedAgentIds() ?? new Set<string>();
@@ -82,6 +83,9 @@ export default function contribute(server: PluginServerContext) {
   const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator);
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const commanderTools = [rosterTool, updateMemberModelTool];
+  const titleTurns = new SessionTitleTurns();
+  const titleSettingsStatus = () => disposed ? "invalid" : cache.getStatus();
+  const renameTool = createRenameSessionTool(cache.getSettings, homeDir, sessionTitleWriter, titleSettingsStatus, titleTurns);
   function scheduleAutoArchive(paseo: HostPaseoApi, commanderId: string, openingCommander?: PluginHookRequests["agent.open.before"]) {
     void cache.waitReady().then(async () => {
       const settings = cache.getSettings();
@@ -133,33 +137,45 @@ export default function contribute(server: PluginServerContext) {
     const driftedSubagents = await listCommanderDriftedSubagents(
       context.paseo, request.agentId, resolved, presetId, { catalogProviders: providers },
     );
+    const canRename = titleSettingsStatus() === "ready" && canOfferSessionRename(request, cache.getSettings(), homeDir) &&
+      (await probeSessionTitleCapability(sessionTitleWriter, () => context.paseo.agents.ref(request.agentId)?.address?.serverId, context.signal)).available;
     const currentSettings = effectiveSettings();
+    const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
+      ? [...commanderTools, renameTool] : commanderTools;
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
-    return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, providers,
+    return applyAgentOpenBefore(request, currentSettings, tools, homeDir, providers,
       revision === syncRevision ? driftedSubagents : []);
   });
-  const desktopHooks = [
+  function onAgentEnded(agentId: string) {
+    titleTurns.end(agentId);
+    desktopQaCoordinator?.onAgentEnded(agentId);
+  }
+  const lifecycleHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+      if (!agent.parentAgentId && !agent.background) titleTurns.begin(agent.id, turnId);
       if (agent.parentAgentId && !agent.background) coordinator()?.onAgentTurnBefore(agent.id, turnId);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId }, context) => {
+      titleTurns.end(agent.id, turnId);
       desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
       if (agent.parentAgentId && !agent.background) scheduleAutoArchive(context.paseo, agent.parentAgentId);
     }),
-    server.addHook("agent.close.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
-    server.addHook("agent.archive.after", async ({ agent }) => desktopQaCoordinator?.onAgentEnded(agent.id)),
+    server.addHook("agent.close.after", async ({ agent }) => onAgentEnded(agent.id)),
+    server.addHook("agent.archive.after", async ({ agent }) => onAgentEnded(agent.id)),
   ];
-  registerTeamRpcs(server, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, coordinator);
+  registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, coordinator, sessionTitleWriter);
 
   return async () => {
     disposed = true;
+    titleTurns.clear();
+    sessionTitleWriter.clearCache();
     cancelAutoArchive();
     desktopQaCoordinator?.dispose();
     await workflowStore?.flush();
     const results = await Promise.allSettled([
       Promise.resolve().then(removeCreateHook),
       Promise.resolve().then(removeOpenHook),
-      ...desktopHooks.map((remove) => Promise.resolve().then(remove)),
+      ...lifecycleHooks.map((remove) => Promise.resolve().then(remove)),
       Promise.resolve().then(unsubscribeSettings),
       cache.dispose(),
       Promise.resolve().then(() => catalogCache.dispose()),

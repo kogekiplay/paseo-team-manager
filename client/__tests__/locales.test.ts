@@ -337,4 +337,83 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(text.includes("v0.3.0"), `Expected v0.3.0 version wording in: ${text}`);
     }
   });
+
+  it("includes v0.11.0 3-tab settings and commander session auto-rename locale keys", () => {
+    const v011Keys = [
+      "settings.overview.teamModeLabel",
+      "settings.overview.desktopQaLabel",
+      "settings.overview.statusSaved",
+      "settings.overview.statusSaving",
+      "settings.overview.statusPaused",
+      "settings.overview.statusError",
+      "settings.tabs.orchestration",
+      "settings.tabs.desktopQa",
+      "settings.tabs.general",
+      "settings.tabs.desktopQaBadgeOn",
+      "settings.tabs.desktopQaBadgeAlert",
+      "settings.orchestration.editingPresetLabel",
+      "settings.orchestration.editingPresetHint",
+      "settings.orchestration.managePresetsAction",
+      "settings.orchestration.managePresetsTitle",
+      "settings.orchestration.commanderRulesAction",
+      "settings.orchestration.commanderRulesTitle",
+      "settings.orchestration.previewPromptAction",
+      "settings.orchestration.previewPromptTitle",
+      "settings.orchestration.extraInstructionsCharCount",
+      "settings.orchestration.coreMembersTitle",
+      "settings.orchestration.onDemandMembersTitle",
+      "settings.orchestration.extraCandidatesBadge",
+      "settings.orchestration.catalogSyncTitle",
+      "settings.orchestration.catalogSyncSummaryError",
+      "settings.desktopQA.disabledGuideTitle",
+      "settings.desktopQA.disabledGuideBody",
+      "settings.desktopQA.coreSectionTitle",
+      "settings.desktopQA.healthAccordionTitle",
+      "settings.desktopQA.healthSummaryConnected",
+      "settings.desktopQA.healthSummaryDisconnected",
+      "settings.desktopQA.healthAlertNotInstalled",
+      "settings.desktopQA.healthAlertGeminiUnready",
+      "settings.desktopQA.noticeAccordionTitle",
+      "settings.generalTab.maintenanceTitle",
+      "settings.generalTab.behaviorTitle",
+      "settings.generalTab.excludedDirsAccordionTitle",
+      "settings.generalTab.dangerZoneTitle",
+      "panel.segmentAuto",
+      "panel.segmentOn",
+      "panel.segmentOff",
+      "panel.compactReloadAction",
+      "panel.rosterAccordionTitle",
+      "panel.moreInfoTitle",
+      "panel.workspacePathLabel",
+      "panel.presetIdLabel",
+      "panel.sessionTitle.label",
+      "panel.sessionTitle.statusDisabled",
+      "panel.sessionTitle.statusActive",
+      "panel.sessionTitle.statusPausedExternal",
+      "panel.sessionTitle.enableAction",
+      "panel.sessionTitle.reauthorizeAction",
+      "panel.sessionTitle.disableAction",
+      "panel.sessionTitle.updatingAction",
+      "panel.sessionTitle.unavailableHint",
+      "panel.sessionTitle.unavailableFallback",
+      "panel.sessionTitle.reasons.server-id-unavailable",
+      "panel.sessionTitle.reasons.host-mismatch",
+      "panel.sessionTitle.reasons.cli-unavailable",
+      "panel.sessionTitle.reasons.cli-timeout",
+      "panel.sessionTitle.reasons.invalid-response",
+      "panel.sessionTitle.reasons.aborted",
+      "panel.sessionTitle.reasons.cli-failed",
+      "panel.sessionTitle.enabledReloadedToast",
+      "panel.sessionTitle.enabledPendingReloadToast",
+      "panel.sessionTitle.disabledReloadedToast",
+      "panel.sessionTitle.disabledPendingReloadToast",
+      "panel.sessionTitle.failedToast",
+    ];
+    for (const key of v011Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+  });
 });

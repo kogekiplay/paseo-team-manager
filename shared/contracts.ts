@@ -7,6 +7,7 @@ import {
   ResolvedModelSpecSchema, RosterCallSourceSchema, RosterSnapshotSchema,
 } from "./roster-timeline.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
+import { SessionTitleManagementStatusSchema } from "./session-title.ts";
 
 export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema, ResolvedModelSpecSchema };
 export type { ResolvedModelSpec } from "./roster-timeline.ts";
@@ -114,6 +115,13 @@ export const workspaceTeamStateInputSchema = z.object({
   agentId: z.string().optional(),
   cwd: z.string().optional(),
 });
+export const SessionTitleManagementSummarySchema = z.object({
+  capabilityAvailable: z.boolean(),
+  capabilityReason: z.string().nullable(),
+  status: SessionTitleManagementStatusSchema,
+  managedTitle: z.string().nullable(),
+  currentTitle: z.string().nullable(),
+});
 export const workspaceTeamStateOutputSchema = z.object({
   workspaceId: z.string(),
   cwd: z.string().nullable(),
@@ -124,6 +132,7 @@ export const workspaceTeamStateOutputSchema = z.object({
   activePresetId: z.string(),
   activePreset: TeamPresetSchema,
   activeCommanderId: z.string().nullable().optional(),
+  sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
   resolvedMembers: z.array(ResolvedMemberSummarySchema),
   agents: z.array(WorkspaceTeamAgentSchema),
@@ -163,6 +172,16 @@ export const clearSessionOverridesInputSchema = z.object({
 export const clearSessionOverridesOutputSchema = z.object({
   ok: z.boolean(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema,
+  error: z.string().nullable(),
+});
+export const setSessionTitleManagementInputSchema = z.strictObject({
+  agentId: z.string().trim().min(1),
+  enabled: z.boolean(),
+});
+export const setSessionTitleManagementOutputSchema = SessionTitleManagementSummarySchema.omit({ capabilityReason: true }).extend({
+  ok: z.boolean(),
+  reloaded: z.boolean(),
+  reloadRequired: z.boolean(),
   error: z.string().nullable(),
 });
 export const reloadIdleSessionsInputSchema = z.object({});
@@ -205,6 +224,9 @@ export const getRosterCallDetailRpc = defineRpc({
 export const clearSessionOverridesRpc = defineRpc({
   name: "team.clear_session_overrides", input: clearSessionOverridesInputSchema, output: clearSessionOverridesOutputSchema,
 });
+export const setSessionTitleManagementRpc = defineRpc({
+  name: "team.set_session_title_management", input: setSessionTitleManagementInputSchema, output: setSessionTitleManagementOutputSchema,
+});
 export const reloadIdleSessionsRpc = defineRpc({
   name: "team.reload_idle_sessions", input: reloadIdleSessionsInputSchema, output: reloadIdleSessionsOutputSchema,
 });
@@ -229,6 +251,9 @@ export type ProviderControlsInput = z.infer<typeof providerControlsInputSchema>;
 export type ProviderControlsOutput = z.infer<typeof providerControlsOutputSchema>;
 export type WorkspaceTeamStateInput = z.infer<typeof workspaceTeamStateInputSchema>;
 export type WorkspaceTeamStateOutput = z.infer<typeof workspaceTeamStateOutputSchema>;
+export type SessionTitleManagementSummary = z.infer<typeof SessionTitleManagementSummarySchema>;
+export type SetSessionTitleManagementInput = z.infer<typeof setSessionTitleManagementInputSchema>;
+export type SetSessionTitleManagementOutput = z.infer<typeof setSessionTitleManagementOutputSchema>;
 export type PreviewCommanderPromptInput = z.infer<typeof previewCommanderPromptInputSchema>;
 export type PreviewCommanderPromptOutput = z.infer<typeof previewCommanderPromptOutputSchema>;
 export type RosterCallDetailInput = z.infer<typeof rosterCallDetailInputSchema>;

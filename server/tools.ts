@@ -10,6 +10,10 @@ import {
 } from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
+import {
+  isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, normalizeStoredSessionTitle, resolveSessionTitleManagementState, sanitizeCommanderSessionTitle,
+} from "../shared/session-title.ts";
+import { managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter } from "./session-title.ts";
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
@@ -28,8 +32,8 @@ type CommanderLocation = { id: string; workspaceId: string | null; cwd: string }
 const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "running", "error"];
 const cleanupStatuses: HostAgent["status"][] = [...activeAgentStatuses, "closed"];
 
-export function isActiveCommander(agent: PaseoAgent): boolean {
-  return !agent.background && !agent.archivedAt && !isSubagentLabels(agent.labels) && activeAgentStatuses.includes(agent.status);
+export function isActiveCommander(agent: PaseoAgent & { parentAgentId?: string | null }): boolean {
+  return !agent.background && !agent.archivedAt && !agent.parentAgentId && !isSubagentLabels(agent.labels) && activeAgentStatuses.includes(agent.status);
 }
 
 export function isBusyAgentStatus(status: string): boolean {
@@ -674,7 +678,7 @@ function resolveModelOverride(
 
 const pendingCommanderWrites = new Map<string, Promise<unknown>>();
 
-async function queueCommanderWrite<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
+export async function queueCommanderWrite<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
   const previous = pendingCommanderWrites.get(agentId);
   const pending = previous ? previous.then(operation, operation) : Promise.resolve().then(operation);
   pendingCommanderWrites.set(agentId, pending);
@@ -683,6 +687,139 @@ async function queueCommanderWrite<T>(agentId: string, operation: () => Promise<
   } finally {
     if (pendingCommanderWrites.get(agentId) === pending) pendingCommanderWrites.delete(agentId);
   }
+}
+
+type SessionTitleTurn = { turnId: string | null; renamed: boolean };
+
+// Each contribution owns its turn tokens. Hosts may omit turn.before or supply a null turnId.
+export class SessionTitleTurns {
+  private readonly turns = new Map<string, SessionTitleTurn>();
+
+  current(agentId: string) {
+    let turn = this.turns.get(agentId);
+    if (!turn) {
+      turn = { turnId: null, renamed: false };
+      this.turns.set(agentId, turn);
+    }
+    return turn;
+  }
+
+  begin(agentId: string, turnId: string | null) {
+    const turn = this.current(agentId);
+    if (!turn.turnId) turn.turnId = turnId;
+    else if (turn.turnId !== turnId) this.turns.set(agentId, { turnId, renamed: false });
+  }
+
+  isCurrent(agentId: string, turn: SessionTitleTurn) {
+    return this.turns.get(agentId) === turn;
+  }
+
+  end(agentId: string, turnId?: string | null) {
+    const currentId = this.turns.get(agentId)?.turnId;
+    if (!turnId || !currentId || currentId === turnId) this.turns.delete(agentId);
+  }
+
+  clear() {
+    this.turns.clear();
+  }
+}
+
+const renameSessionInput = z.strictObject({ title: z.string().min(1).max(MAX_SESSION_TITLE_CHARS) });
+
+function workspaceUnavailable(workspace: {
+  background?: boolean; archiving?: boolean; archivingAt?: string | null; archivedAt?: string | null; status?: string;
+} | null) {
+  return workspace && (workspace.background || workspace.archiving || workspace.archivingAt || workspace.archivedAt ||
+    workspace.status === "archiving" || workspace.status === "archived");
+}
+
+export function createRenameSessionTool(
+  getSettings: () => TeamSettingsValues,
+  homeDir: string,
+  sessionTitleWriter: SessionTitleWriter,
+  getStatus: () => "loading" | "ready" | "invalid",
+  turns = new SessionTitleTurns(),
+) {
+  return defineAgentTool({
+    name: "team_rename_session",
+    title: "更新当前指挥会话名称",
+    description: "仅修改当前指挥会话标题。切换独立新任务、旧标题明显过时或用户明确要求时调用。使用简短单行任务名（建议 8–24 字，不加角色前缀）。同一任务的追问、修 bug、测试验收、发布及子智能体回报均不改名。若返回受保护或失败则立即停止，不要重试。",
+    input: renameSessionInput,
+    async execute(input, { agent, paseo, signal }) {
+      const fail = (reason: string, message: string) => {
+        const structuredContent = { ok: false, reason, message };
+        return { isError: true, text: JSON.stringify(structuredContent), structuredContent };
+      };
+      const notReady = () => fail("settings-not-ready", "团队设置尚未就绪。");
+      const cancelled = () => fail("aborted", "已取消会话改名。");
+      if (getStatus() !== "ready") return notReady();
+      if (agent.background || agent.parentAgentId?.trim()) return fail("commander-required", "只有指挥会话可以改名。");
+      const parsed = renameSessionInput.safeParse(input);
+      if (!parsed.success) return fail("invalid-input", "请仅提供 1 到 200 个字符的会话标题。");
+      const cleaned = sanitizeCommanderSessionTitle(parsed.data.title);
+      if (!cleaned.ok) return fail(cleaned.reason, cleaned.message);
+      const { title } = cleaned;
+      const success = (changed: boolean) => {
+        const structuredContent = { ok: true, changed, title };
+        return { text: JSON.stringify(structuredContent), structuredContent };
+      };
+
+      const turn = turns.current(agent.id);
+      const unavailable = () => fail("commander-unavailable", "当前指挥会话未在运行。");
+      const isRunningCommander = (current: PaseoAgent | undefined): current is PaseoAgent =>
+        current?.id === agent.id && current.status === "running" && isActiveCommander(current);
+      const checkTitle = (current: PaseoAgent) => {
+        if (signal?.aborted || !turns.isCurrent(agent.id, turn)) return cancelled();
+        if (getStatus() !== "ready") return notReady();
+        if (!isSessionTitleTeamEnabled(current, getSettings(), homeDir)) {
+          return fail("team-disabled", "当前会话或工作区的团队模式已关闭。");
+        }
+        const state = resolveSessionTitleManagementState(current.title, current.metadata, agent.id);
+        if (state.status === "disabled") return fail("not-authorized", "当前会话未授权自动改名。");
+        if (state.status === "paused_external") return fail("protected-external-title", "标题已由外部修改，自动改名已暂停。");
+        if (state.currentTitle === title) return success(false);
+        if (turn.renamed) return fail("turn-limit-reached", "本轮已改名。");
+      };
+      return queueCommanderWrite(agent.id, async () => {
+        if (signal?.aborted || !turns.isCurrent(agent.id, turn)) return cancelled();
+        const handle = paseo.agents.ref(agent.id);
+        const current = (await handle.refresh())?.agent;
+        if (!isRunningCommander(current)) return unavailable();
+        if (current.workspaceId && paseo.workspaces) {
+          const workspace = await paseo.workspaces.ref(current.workspaceId).refresh();
+          if (workspaceUnavailable(workspace)) return fail("workspace-unavailable", "当前工作区不可用。");
+        }
+        const earlyResult = checkTitle(current);
+        if (earlyResult) return earlyResult;
+
+        // A cold CLI probe can take seconds. Refresh after it to catch manual edits during either lookup.
+        const expectedServerId = handle.address?.serverId;
+        const capability = await probeSessionTitleCapability(sessionTitleWriter, () => expectedServerId, signal);
+        if (!capability.available) return fail(capability.reason, sessionTitleFailureMessage(capability.reason));
+        const latest = (await handle.refresh())?.agent;
+        if (!isRunningCommander(latest) || latest.workspaceId !== current.workspaceId || handle.address?.serverId !== expectedServerId) {
+          return unavailable();
+        }
+        const finalResult = checkTitle(latest);
+        if (finalResult) return finalResult;
+        const result = await sessionTitleWriter.rename({ agentId: agent.id, title, expectedServerId, signal });
+        if (!result.ok) return fail(result.reason, result.message);
+        const after = (await Promise.resolve().then(() => handle.refresh()).catch(() => null))?.agent;
+        if (after?.id !== agent.id || normalizeStoredSessionTitle(after.title) !== title) {
+          return fail("write-unconfirmed", "无法确认新标题，未更新管理基准。");
+        }
+        try {
+          const patch = managedSessionTitlePatch(agent.id, title);
+          if (!patch) return fail("metadata-update-failed", "会话标题管理记录无效。");
+          await handle.setMetadata(patch);
+        } catch {
+          return fail("metadata-update-failed", "标题已更改，但无法更新管理基准。");
+        }
+        turn.renamed = true;
+        return success(true);
+      }).catch(() => fail("session-unavailable", "无法核实当前指挥会话或完成改名。"));
+    },
+  });
 }
 
 function overrideMetadataPatch(overrides: SessionMemberOverridesMap) {

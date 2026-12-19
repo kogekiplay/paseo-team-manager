@@ -5,6 +5,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   getDesktopQaStatusRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
+  setSessionTitleManagementRpc, type SessionTitleManagementSummary, type SetSessionTitleManagementInput, type SetSessionTitleManagementOutput,
   type ProviderCatalogEntry, type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
@@ -12,6 +13,10 @@ import {
 } from "../shared/contracts.ts";
 import { pickCatalogDefaultModel, resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
 import { resolveEffectiveTeamConfig } from "../shared/policy.ts";
+import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
+import {
+  createPaseoCliSessionTitleWriter, managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter,
+} from "./session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
@@ -20,9 +25,9 @@ import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
   clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
-  handleArchiveStaleSubagents, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
+  handleArchiveStaleSubagents, queueCommanderWrite, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
-import type { HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
+import type { HostAgent, HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
 
 type PaseoApi = HostPaseoApi;
 const providerDefaultValueSchema = FeatureValueSchema.nullable();
@@ -89,12 +94,30 @@ export async function handleProviderCatalog(
   return { homeDir, ...snapshot };
 }
 
+async function getSessionTitleManagementSummary(
+  commander: HostAgent | undefined,
+  paseo: PaseoApi,
+  settings: TeamSettingsValues,
+  homeDir: string,
+  writer?: SessionTitleWriter,
+): Promise<SessionTitleManagementSummary | undefined> {
+  if (!commander) return;
+  const state = resolveSessionTitleManagementState(commander.title, commander.metadata, commander.id);
+  if (!writer) return { ...state, capabilityAvailable: false, capabilityReason: "settings-not-ready" };
+  if (!isSessionTitleTeamEnabled(commander, settings, homeDir)) {
+    return { ...state, capabilityAvailable: false, capabilityReason: "team-disabled" };
+  }
+  const capability = await probeSessionTitleCapability(writer, () => paseo.agents.ref(commander.id)?.address?.serverId);
+  return { ...state, capabilityAvailable: capability.available, capabilityReason: capability.available ? null : capability.reason };
+}
+
 export async function handleWorkspaceTeamState(
   { workspaceId, agentId, cwd }: WorkspaceTeamStateInput,
   paseo: PaseoApi,
   settings: TeamSettingsValues,
   homeDir: string,
   catalog: readonly ProviderCatalogEntry[] | ((cwd?: string) => Promise<readonly ProviderCatalogEntry[]>) = [],
+  sessionTitleWriter?: SessionTitleWriter,
 ): Promise<WorkspaceTeamStateOutput> {
   const [workspace, agents] = await Promise.all([
     Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).refresh()).catch(() => null),
@@ -131,8 +154,9 @@ export async function handleWorkspaceTeamState(
   }));
   const activeCommander = !agentId && contexts.length === 1 ? contexts[0] : undefined;
   const parentIds = new Set(views.map(({ view }) => view.parentAgentId));
-  const [catalogProviders, parentPlans] = await Promise.all([
+  const [catalogProviders, sessionTitleManagement, parentPlans] = await Promise.all([
     getProviders(directory),
+    getSessionTitleManagementSummary(selectedCommander ?? activeCommander?.commander, paseo, settings, homeDir, sessionTitleWriter),
     Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
       .map(async ({ commander, effective }) => {
         const providers = await getProviders(commander.cwd);
@@ -155,6 +179,7 @@ export async function handleWorkspaceTeamState(
     activePresetId: presetId,
     activePreset: preset,
     ...(!agentId ? { activeCommanderId: activeCommander?.commander.id ?? null } : {}),
+    ...(sessionTitleManagement ? { sessionTitleManagement } : {}),
     sessionMemberOverrides: activeCommander?.effective.sessionMemberOverrides ?? effective.sessionMemberOverrides,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase()))),
     agents: views.map(({ item, view }) => {
@@ -168,6 +193,69 @@ export async function handleWorkspaceTeamState(
       return { ...view, syncStatus, syncReason, targetProviderModel };
     }),
   };
+}
+
+export async function handleSetSessionTitleManagement(
+  input: SetSessionTitleManagementInput,
+  paseo: PaseoApi,
+  getStatus: () => string,
+  sessionTitleWriter: SessionTitleWriter,
+  getSettings?: () => TeamSettingsValues,
+  homeDir?: string,
+): Promise<SetSessionTitleManagementOutput> {
+  let state = resolveSessionTitleManagementState(null, null, "");
+  let capabilityAvailable = false;
+  const fail = (error: string): SetSessionTitleManagementOutput => ({
+    ...state, ok: false, capabilityAvailable, reloaded: false, reloadRequired: false, error,
+  });
+  const parsed = setSessionTitleManagementRpc.input.safeParse(input);
+  if (!parsed.success) return fail("会话标题授权参数无效。");
+  const { agentId, enabled } = parsed.data;
+  return queueCommanderWrite(agentId, async () => {
+    if (getStatus() !== "ready") return fail("团队设置尚未就绪。");
+    const handle = paseo.agents.ref(agentId);
+    const current = (await handle.refresh())?.agent;
+    if (!current || current.id !== agentId || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
+    state = resolveSessionTitleManagementState(current.title, current.metadata, agentId);
+    const teamEnabled = () => getSettings !== undefined && homeDir !== undefined &&
+      isSessionTitleTeamEnabled(current, getSettings(), homeDir);
+    const teamDisabled = () => fail("当前工作区或会话未启用团队模式。");
+    if (enabled) {
+      if (!teamEnabled()) return teamDisabled();
+      const capability = await probeSessionTitleCapability(sessionTitleWriter, () => handle.address?.serverId);
+      if (!capability.available) return fail(sessionTitleFailureMessage(capability.reason));
+    }
+    // Settings can change during a cold probe. Revocation needs neither team mode nor the CLI.
+    if (getStatus() !== "ready") return fail("团队设置尚未就绪。");
+    if (enabled && !teamEnabled()) return teamDisabled();
+    capabilityAvailable = enabled;
+    const patch = enabled ? managedSessionTitlePatch(agentId, state.currentTitle) : { [METADATA_KEYS.managedTitle]: null };
+    if (!patch) return fail("当前会话标识或标题过长，无法保存管理基准。");
+    try {
+      await handle.setMetadata(patch);
+    } catch {
+      return fail("无法保存会话标题授权。");
+    }
+    let reloaded = false;
+    let currentTitle = current.title;
+    if (current.status === "idle") {
+      try {
+        // A turn may have started during the probe or metadata write. Reload interrupts running turns.
+        const latest = (await handle.refresh())?.agent;
+        if (latest?.id === agentId) currentTitle = latest.title;
+        if (latest?.id === agentId && latest.status === "idle" && isActiveCommander(latest)) {
+          await handle.reload();
+          reloaded = true;
+        }
+      } catch {
+        // The authorization is already persisted. The next session open will pick it up.
+      }
+    }
+    return {
+      ...resolveSessionTitleManagementState(currentTitle, patch, agentId),
+      ok: true, capabilityAvailable, reloaded, reloadRequired: !reloaded, error: null,
+    };
+  }).catch(() => fail("无法读取当前团队指挥会话。"));
 }
 
 export function handlePreviewCommanderPrompt(
@@ -229,12 +317,14 @@ export async function handleRosterCallDetail(
 
 export function registerTeamRpcs(
   server: Pick<PluginServerContext, "handle">,
-  cache: Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings" | "isReady">,
+  cache: Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings" | "isReady"> &
+    Partial<Pick<ReturnType<typeof createSettingsCache>, "getStatus">>,
   homeDir: string,
   catalogCache?: ProviderCatalogCache,
   rosterHistory?: RosterHistory,
   getProtectedAgentIds?: () => ReadonlySet<string>,
   getDesktopCoordinator?: () => Pick<DesktopQaCoordinator, "getManagementStatus"> | undefined,
+  sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter({ homeDir }),
 ): void {
   server.handle(getDesktopQaStatusRpc, async ({ workspaceId }) => {
     const settings = cache.getSettings();
@@ -253,7 +343,8 @@ export function registerTeamRpcs(
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings(), homeDir,
-      catalogCache && ((cwd) => catalogCache.ensureFresh(paseo, { cwd })));
+      catalogCache && ((cwd) => catalogCache.ensureFresh(paseo, { cwd })),
+      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined);
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
     await cache.waitReady();
@@ -267,6 +358,12 @@ export function registerTeamRpcs(
     await cache.waitReady();
     if (!cache.isReady()) return { ok: false, sessionMemberOverrides: {}, error: "团队设置尚未就绪。" };
     return clearCommanderSessionOverrides(paseo, input, cache.getSettings, homeDir);
+  });
+  server.handle(setSessionTitleManagementRpc, async (input, { paseo }) => {
+    await cache.waitReady();
+    return handleSetSessionTitleManagement(
+      input, paseo, () => cache.getStatus?.() ?? "invalid", sessionTitleWriter, cache.getSettings, homeDir,
+    );
   });
   server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => handleReloadIdleSessions(paseo));
   server.handle(archiveStaleSubagentsRpc, async (input, { paseo }) => {
