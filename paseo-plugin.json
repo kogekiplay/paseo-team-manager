@@ -2,18 +2,19 @@
   "id": "paseo-team-manager",
   "icon": "assets/icon.png",
   "name": "Paseo Team Manager",
-  "description": "Automatically equips top-level Paseo commander sessions with team roster instructions, role-based subagent presets, and composer/settings controls.",
+  "description": "Manage teams, rosters, and role presets for top-level and nested Paseo commanders.",
   "media": [
     "assets/preview-settings.png",
     "assets/preview-panel.png"
   ],
   "requirements": {
-    "paseo": ">=0.17.1"
+    "paseo": ">=0.22.0",
+    "app": ">=0.22.0"
   },
   "translations": {
     "zh-CN": {
       "name": "Paseo 团队管理",
-      "description": "自动为 Paseo 顶层指挥会话注入团队编排规范与角色配置，支持一键开关、团队模板管理和成员状态视图。"
+      "description": "为 Paseo 顶层与下级指挥独立管理团队、名册和角色模板。"
     }
   }
 }

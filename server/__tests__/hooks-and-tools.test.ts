@@ -1,3 +1,4 @@
+import { commanderSnapshot, capabilities, createScope, notifications } from "./test-helpers.ts";
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
@@ -44,6 +45,7 @@ const astra = {
   ],
 };
 const openRequest: PluginHookRequests["agent.open.before"] = {
+  capabilities,
   agentId: "commander", workspaceId, cwd, provider: "codex", reason: "create", purpose: "interactive",
   title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
 };
@@ -51,6 +53,7 @@ const parentLabel = { [PARENT_AGENT_ID_LABEL]: openRequest.agentId };
 
 test("create fills promoted Astra defaults and role metadata while leaving auto permissions unset", () => {
   const request = {
+    ...createScope,
     config: { provider: "codex", cwd, title: "[BACKEND] 新建接口" },
     metadata: { [METADATA_KEYS.roleId]: "BACKEND" },
     env: { EXISTING: "value" },
@@ -75,7 +78,7 @@ test("create fills an explicit permission mode for a ready model and omits it on
   const [preset] = createDefaultPresets();
   const backend = { ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access" };
   const configured = parseTeamSettings({ presets: [{ ...preset, members: [backend] }] });
-  const request = { config: { provider: "codex", cwd }, metadata: { [METADATA_KEYS.roleId]: "backend" } };
+  const request = { ...createScope, config: { provider: "codex", cwd }, metadata: { [METADATA_KEYS.roleId]: "backend" } };
   const explicit = applyAgentCreateBefore(request, configured, homeDir, codexCatalog);
   assert.equal(explicit?.config.modeId, "full-access");
 
@@ -105,6 +108,7 @@ test("create applies a replacement advisor slot's settings without copying its o
   const catalog = [{ ...codexCatalog[0], models: [{ ...codexCatalog[0].models[0], id: model }] }];
   for (const requestedModel of [undefined, model]) {
     const result = applyAgentCreateBefore({
+      ...createScope,
       config: { provider: "codex", cwd, model: requestedModel }, metadata: { [METADATA_KEYS.roleId]: "advisor" },
     }, configured, homeDir, catalog);
     assert.deepEqual(result?.config, {
@@ -119,6 +123,7 @@ test("create preserves explicit options and chooses the metadata role and prefer
   const alternate = { ...preset, id: "alternate", members: [backend] };
   const configured = parseTeamSettings({ presets: [preset, alternate], workspaceOverrides: { "~/src/example/": { presetId: "alternate" } } });
   const request = {
+    ...createScope,
     config: {
       provider: "codex", cwd, title: "[frontend] 实现接口", modeId: "auto", thinkingOptionId: "low",
       providerOptions: { service_tier: "priority", custom: false },
@@ -127,40 +132,44 @@ test("create preserves explicit options and chooses the metadata role and prefer
   };
   const result = applyAgentCreateBefore(request, configured, homeDir, codexCatalog);
   assert.deepEqual(result, {
+    ...createScope,
     metadata: request.metadata,
     config: { ...request.config, model: "auto/gpt-6.2-sol" },
   });
   const byDirectory = applyAgentCreateBefore({
+    ...createScope,
     config: { provider: "codex", cwd, title: "[backend] scope" },
     metadata: { [METADATA_KEYS.roleId]: "backend" },
   }, configured, homeDir, codexCatalog);
   assert.equal(byDirectory?.metadata?.[METADATA_KEYS.presetId], "alternate");
   assert.equal(byDirectory?.config.model, "auto/gpt-6.2-sol");
-  const withExplicitModel = applyAgentCreateBefore({ config: { ...request.config, model: "caller-model" }, metadata: request.metadata }, configured, homeDir, codexCatalog);
+  const withExplicitModel = applyAgentCreateBefore({ ...createScope, config: { ...request.config, model: "caller-model" }, metadata: request.metadata }, configured, homeDir, codexCatalog);
   assert.equal(withExplicitModel, undefined);
 });
 
 test("create skips ordinary and unknown titles, provider mismatches and disabled enforcement", () => {
   const config = { provider: "codex", cwd, title: "[backend] task" };
   for (const request of [
-    { config: { ...config, title: "普通对话" } },
-    { config: { ...config, title: "[unknown] 普通对话" } },
-    { config: { ...config, title: "[frontend] provider mismatch" } },
+    { ...createScope, config: { ...config, title: "普通对话" } },
+    { ...createScope, config: { ...config, title: "[unknown] 普通对话" } },
+    { ...createScope, config: { ...config, title: "[frontend] provider mismatch" } },
   ]) assert.equal(applyAgentCreateBefore(request, settings, homeDir, codexCatalog), undefined);
   for (const off of [{ enabled: false }, { enforceMemberDefaultsOnCreate: false }]) {
-    assert.equal(applyAgentCreateBefore({ config }, { ...settings, ...off }, homeDir, codexCatalog), undefined);
+    assert.equal(applyAgentCreateBefore({ ...createScope, config }, { ...settings, ...off }, homeDir, codexCatalog), undefined);
   }
 });
 
 test("create requires explicit role metadata and an enabled directory scope", () => {
-  assert.equal(applyAgentCreateBefore({ config: { provider: "codex", cwd, title: "[backend] Fix tests" } }, settings, homeDir, codexCatalog), undefined);
+  assert.equal(applyAgentCreateBefore({ ...createScope, config: { provider: "codex", cwd, title: "[backend] Fix tests" } }, settings, homeDir, codexCatalog), undefined);
   const excluded = parseTeamSettings({ excludedDirectories: ["~/src"] });
   assert.equal(applyAgentCreateBefore({
+    ...createScope,
     config: { provider: "codex", cwd, title: "[backend] Fix tests" },
     metadata: { [METADATA_KEYS.roleId]: "backend" },
   }, excluded, homeDir, codexCatalog), undefined);
   const workspaceDisabled = parseTeamSettings({ workspaceOverrides: { "~/src/example": { enabled: false } } });
   assert.equal(applyAgentCreateBefore({
+    ...createScope,
     config: { provider: "codex", cwd, title: "[backend] Fix tests" },
     metadata: { [METADATA_KEYS.roleId]: "backend" },
   }, workspaceDisabled, homeDir, codexCatalog), undefined);
@@ -233,6 +242,7 @@ test("selecting the Blender team scopes its scene rules to the Commander and giv
   assert.doesNotMatch(fullstack?.appendSystemPrompt?.[0] ?? "", /Blender|art-director/);
 
   const created = applyAgentCreateBefore({
+    ...createScope,
     config: { provider: "codex", cwd }, metadata: { ...metadata, [METADATA_KEYS.roleId]: "exporter" },
   }, settings, homeDir, catalog);
   assert.equal(created?.config.model, "gpt-6-luna");
@@ -319,12 +329,14 @@ test("open falls back to a child title when role labels and metadata are absent"
   assert.deepEqual(result?.tools, []);
   const prompt = result?.appendSystemPrompt?.[0] ?? "";
   assert.match(prompt, /架构顾问[\s\S]*绝不编辑、创建或删除任何文件/);
-  assert.match(prompt, /notifyOnFinish: false/);
+  assert.match(prompt, /不反向订阅/);
+  assert.doesNotMatch(prompt, /notifyOnFinish/);
   assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model/);
 });
 
 test("DevOps children prefer Astra with medium thinking, receive deployment instructions and inherit the session permission mode", () => {
   const createRequest = {
+    ...createScope,
     config: { provider: "codex", cwd, title: "[devops] 发布" },
     metadata: { [METADATA_KEYS.roleId]: "devops" },
   };
@@ -356,7 +368,9 @@ test("roster returns current settings, native create parameters and live team ch
   });
   const seenCursors: (string | undefined)[] = [];
   const paseo = {
-    agents: { list: async ({ page, filter }: HostAgentListOptions) => {
+    agents: { ref: () => ({ refresh: async () => ({ agent: commanderSnapshot("commander", cwd, workspaceId) }) }),
+      list: async ({ page, filter }: HostAgentListOptions) => {
+      if (!filter?.labels) return { entries: [], pageInfo: { nextCursor: null } };
       assert.ok(page);
       assert.deepEqual(filter, {
         labels: parentLabel, statuses: ["initializing", "idle", "running", "error", "closed"],
@@ -380,6 +394,7 @@ test("roster returns current settings, native create parameters and live team ch
   const liveTool = createRosterTool(() => currentSettings, homeDir, { ensureFresh: async () => codexCatalog });
   currentSettings = parseTeamSettings({ defaultPresetId: "updated", presets: [{ ...preset, id: "updated" }] });
   const context = {
+    notifications,
     paseo, signal: new AbortController().signal,
     agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: {} },
   };
@@ -410,7 +425,7 @@ test("roster returns current settings, native create parameters and live team ch
   assert.match(result.text ?? "", /团队成员[\s\S]*codex\/auto\/gpt-6\.2-sol[\s\S]*`live`/);
   assert.doesNotMatch(result.text ?? "", /"modeId"/);
 
-  const unavailable = { agents: { list: async () => { throw new Error("agent list unavailable"); } } } as unknown as PaseoApi;
+  const unavailable = { agents: { ref: paseo.agents.ref, list: async () => { throw new Error("agent list unavailable"); } } } as unknown as PaseoApi;
   const degraded = await liveTool.execute({}, { ...context, paseo: unavailable });
   assert.match(degraded.text ?? "", /读取子智能体列表失败.*agent list unavailable/);
   const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0 }));
@@ -446,7 +461,7 @@ test("create matches exact models before provider order and applies only the cho
   }] }] });
   const metadata = { [METADATA_KEYS.roleId]: "backend" };
   const create = (config: PluginHookRequests["agent.create.before"]["config"]) =>
-    applyAgentCreateBefore({ config, metadata }, configured, homeDir, syncCatalog)?.config;
+    applyAgentCreateBefore({ ...createScope, config, metadata }, configured, homeDir, syncCatalog)?.config;
   const exact = { provider: "CODEX", cwd, model: "gpt-5.4", providerOptions: { trace: false } };
   assert.deepEqual(create(exact), { ...exact, modeId: "auto", thinkingOptionId: "high", providerOptions: { trace: false, service_tier: "default" } });
   assert.deepEqual(create({ provider: "codex", cwd }), {
@@ -458,6 +473,7 @@ test("create matches exact models before provider order and applies only the cho
   assert.equal(create({ provider: "another", cwd }), undefined);
   assert.equal(create({ provider: "codex", cwd, model: "pool-external" }), undefined);
   const overridden = applyAgentCreateBefore({
+    ...createScope,
     config: { provider: "codex", cwd },
     metadata: { ...metadata, [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "claude-sonnet" } } },
   }, configured, homeDir, syncCatalog);
@@ -481,8 +497,9 @@ test("roster outputs candidate text and preserves the same pool in tool results 
   const rosterTool = createRosterTool(() => settings, homeDir, { ensureFresh: async () => providers }, {
     record: (_agentId, { snapshot }) => { snapshots.push(snapshot); },
   });
-  const paseo = { agents: { list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) } } as unknown as PaseoApi;
+  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: commanderSnapshot("commander", cwd, workspaceId) }) }), list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) } } as unknown as PaseoApi;
   const result = await rosterTool.execute({}, {
+    notifications,
     paseo, signal: new AbortController().signal,
     agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: {} },
   });
@@ -562,6 +579,7 @@ function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, 
     },
   } as unknown as PaseoApi;
   const context = {
+    notifications,
     paseo, signal: new AbortController().signal,
     agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: initialMetadata },
   };
@@ -899,12 +917,13 @@ test("desktop tool refreshes host roles, rejects forged fields and rechecks live
       })),
   }) };
   const paseo = { agents: { ref: (id: string) => ({ timeline, refresh: async () => {
+    if (id === agent.parentAgentId) return { agent: commanderSnapshot(id) };
     assert.equal(id, agent.id);
     onRefresh();
     return { agent: { ...agent, labels, metadata, status: "running" } };
   } }) } } as unknown as PaseoApi;
   const call = async (input: object) => {
-    const result = await desktop.execute(input, { agent, signal: new AbortController().signal, paseo });
+    const result = await desktop.execute(input, { notifications, agent, signal: new AbortController().signal, paseo });
     assert.equal(result.text, JSON.stringify(result.structuredContent));
     return result.structuredContent as {
       status: string; reason?: string; leaseToken: string; generation: number; turnId: string;
@@ -990,10 +1009,10 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
     status: "idle", updatedAt: "2026-11-23T00:00:00.000Z",
   };
   const children = [{ ...child, id: "title-only", labels: parentLabel }, child];
-  const paseo = { agents: { list: async () => ({
+  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: commanderSnapshot("commander", cwd, workspaceId) }) }), list: async () => ({
     entries: children.map((agent) => ({ agent })), pageInfo: { nextCursor: null },
   }) } } as unknown as PaseoApi;
-  const context = { agent, signal: new AbortController().signal, paseo };
+  const context = { notifications, agent, signal: new AbortController().signal, paseo };
   const call = async () => {
     const result = await roster.execute({}, context);
     assert.match(result.text!, /同机桌面验收[\s\S]*完整场景只派发一个 QA/);
@@ -1014,6 +1033,7 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   });
   assert.deepEqual(plan.desktopQaDispatch, { action: "reuse", roleId: "qa", agentId: "selected", count: 1 });
   assert.deepEqual(plan.members, (original.structuredContent as typeof plan).members);
+  lock.onAgentTurnBefore("private-agent", "private-turn");
   const external = lock.acquire({
     ownerAgentId: "private-agent", parentAgentId: "external", workspaceId: "private-path", scenarioId: "secret", turnId: "private-turn",
   });
@@ -1047,14 +1067,16 @@ test("roster cleanup hint excludes the lock holder and FIFO, caps IDs at eight a
   const agent = { id: "commander", parentAgentId: null, provider: "codex", title: null, cwd, workspaceId, background: false, metadata: {} };
   const ids = ["holder", "queued"];
   const paseo = { agents: {
+    ref: () => ({ refresh: async () => ({ agent: commanderSnapshot("commander", cwd, workspaceId) }) }),
     list: async () => ({
       entries: ids.map((id) => ({ agent: { id, labels: parentLabel, status: "closed", updatedAt: new Date().toISOString() } })),
       pageInfo: { nextCursor: null },
     }),
   } } as unknown as PaseoApi;
-  const call = () => roster.execute({}, { agent, paseo, signal: new AbortController().signal });
+  const call = () => roster.execute({}, { notifications, agent, paseo, signal: new AbortController().signal });
   assert.equal(lock.getProtectedAgentIds().size, 0);
   for (const ownerAgentId of ids) {
+    lock.onAgentTurnBefore(ownerAgentId, ownerAgentId);
     const result = lock.acquire({ ownerAgentId, turnId: ownerAgentId, scenarioId: "scenario", parentAgentId: agent.id, workspaceId });
     assert.equal(result.status, ownerAgentId === "holder" ? "held" : "queued");
   }
@@ -1113,7 +1135,7 @@ function setupRenameTool() {
   const getStatus = () => status.value;
   const renameTool = createRenameSessionTool(() => status.settings, homeDir, writer, getStatus);
   const controller = new AbortController();
-  const context = { agent: { ...current }, paseo, signal: controller.signal };
+  const context = { notifications, agent: { ...current }, paseo, signal: controller.signal };
   const execute = (title = "新任务") => renameTool.execute({ title }, context);
   const toggle = (enabled: boolean) => handleSetSessionTitleManagement({ agentId: id, enabled }, paseo, getStatus, writer);
   return { current, context, workspace, controller, handle, writer, calls, patches, status, renameTool, execute, toggle };
@@ -1314,4 +1336,21 @@ test("an external edit or loss of authorization during the host probe blocks the
     assert.deepEqual(f.calls, []);
     assert.deepEqual(f.patches, []);
   }
+});
+
+test("a custom commander role stays a member and explicit kind conflicts never receive creation defaults", () => {
+  const [base] = createDefaultPresets();
+  const member = { ...base.members[0], roleId: "commander", name: "Custom role", provider: "codex", model: "auto/gpt-6.2-sol" };
+  const values = parseTeamSettings({ presets: [{ ...base, members: [member] }] });
+  const request = { workspaceId, config: { provider: "codex", cwd }, metadata: { [METADATA_KEYS.roleId]: "commander" } };
+  assert.equal(applyAgentCreateBefore(request, values, homeDir, codexCatalog)?.config.model, member.model);
+  assert.equal(applyAgentCreateBefore({
+    ...request, metadata: { ...request.metadata, [METADATA_KEYS.kind]: " Commander " },
+  }, values, homeDir, codexCatalog), undefined);
+  const labels = { ...parentLabel, [LABEL_KEYS.role]: "commander" };
+  const result = applyAgentOpenBefore({ ...openRequest, labels }, values, tool, homeDir);
+  assert.match(result?.appendSystemPrompt?.[0] ?? "", /Custom role/);
+  assert.deepEqual(result?.tools, []);
+  assert.equal(applyAgentOpenBefore({ ...openRequest, labels: { ...labels, [LABEL_KEYS.kind]: "commander" } },
+    values, tool, homeDir), undefined);
 });

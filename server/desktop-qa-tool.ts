@@ -7,10 +7,11 @@ import {
   DesktopQaObservedTasksSchema, DesktopQaPreflightSchema, DesktopQaReportSchema, DesktopQaRetrySchema,
   DesktopQaScenarioSchema, FreefallCapabilitiesSchema, resolveFreefallRoleTier, validateDesktopQaPreflight,
 } from "../shared/freefall-qa.ts";
-import { readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
-import { METADATA_KEYS, PARENT_AGENT_ID_LABEL, type TeamSettingsValues } from "../shared/settings.ts";
+import { isActiveCommander } from "./tools.ts";
+import { resolveSessionIdentity, resolveEffectiveTeamConfig } from "../shared/policy.ts";
+import { METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
 import { createHash } from "node:crypto";
-import type { HostPaseoApi } from "./paseo-types.ts";
+import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
 import type { DesktopQaCoordinator, OfficialTrace, TraceFailure, TraceRead } from "./desktop-qa-lock.ts";
 
 const id = z.string().trim().min(1);
@@ -259,57 +260,81 @@ async function officialTrace(paseo: HostPaseoApi, agentId: string, turnId: strin
 }
 
 export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, homeDir: string, coordinator: DesktopQaCoordinator,
-  getStatus: () => "loading" | "ready" | "invalid" = () => "ready") {
+  getStatus: () => "loading" | "ready" | "invalid" = () => "ready",
+  getSessionConfigGeneration: (agentId: string) => number = () => 0,
+) {
   return defineAgentTool({
     name: "team_desktop_qa_lock",
     title: "同机桌面验收锁",
     description: "仅 QA 使用。直连设备用 device_acquire/device_release。驱动模拟器用 acquire 同传 channel 和 deviceId。FIFO 申请桌面。prepare_plan 按 discovery 路由与会话选择策略。Fast 用 prepare_batch 由可信适配器执行、record_batch 按 batchId 结算，Explore 用 prepare_submit 后绑定 task_id，查状态后 sync_task。observe→decide→observe 后 verify，服务端取同轮官方记录，最后释放。只传脱敏状态与证据，禁止传截图。时间为 Unix 毫秒。",
     input: desktopQaInput,
     async execute(raw, { agent, paseo, signal }) {
-      const settings = getSettings();
-      if (getStatus() !== "ready" || !settings.enabled || !resolveDesktopQaSettings(settings).enabled) return reject("desktop-qa-disabled");
       const parsed = desktopQaActionSchema.safeParse(raw);
       if (!parsed.success) return invalidInput(parsed.error);
       const input = parsed.data;
       const ownerAgentId = agent.id;
       const turn = coordinator.currentTurn(ownerAgentId);
-      const refresh = async () => (await paseo.agents.ref(ownerAgentId).refresh())?.agent ?? null;
-      const current = await refresh().catch(() => null);
-      const latest = getSettings();
-      if (getStatus() !== "ready" || !latest.enabled || !resolveDesktopQaSettings(latest).enabled) return reject("desktop-qa-disabled");
-      if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return reject("turn-ended");
-      if (!current || current.id !== ownerAgentId || current.background || agent.background || current.archivedAt ||
-          current.status === "closed" || current.metadata?.[METADATA_KEYS.teamEnabled] === false) return reject("inactive-agent");
-      const { labels } = current;
-      const metadata = current.metadata ?? agent.metadata;
-      const parentAgentId = readLabelValue(labels, PARENT_AGENT_ID_LABEL) ?? agent.parentAgentId;
-      const roleId = resolveSubagentRoleId({ labels, metadata });
-      if (!parentAgentId || !roleId || resolveFreefallRoleTier(roleId) !== "operator") return reject("operator-required");
-      if (!resolveEffectiveTeamConfig({ ...current, metadata, settings: latest, homeDir }).enabled) {
-        const parent = await paseo.agents.ref(parentAgentId).refresh().catch(() => null);
-        const settings = getSettings();
-        if (getStatus() !== "ready" || !settings.enabled || !resolveDesktopQaSettings(settings).enabled || !parent?.agent ||
-            !resolveEffectiveTeamConfig({ ...parent.agent, settings, homeDir }).enabled) return reject("desktop-qa-disabled");
-        if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return reject("turn-ended");
-      }
+      // Releasing an owned lease (or withdrawing from the queue) must survive revocation.
       if (input.action === "device_release") return result(coordinator.deviceRelease(ownerAgentId, turn ?? null,
         input.leaseToken, input.externalTaskStillRunning));
+      const denied = (reason: string) => input.action === "release"
+        ? result(coordinator.release({ ...input, ownerAgentId, turnId: turn, report: undefined }))
+        : reject(reason);
+      if (input.action === "release" && !input.report) return result(coordinator.release({ ...input, ownerAgentId, turnId: turn }));
+      const enabled = () => {
+        const settings = getSettings();
+        return getStatus() === "ready" && settings.enabled && resolveDesktopQaSettings(settings).enabled;
+      };
+      if (!enabled()) return denied("desktop-qa-disabled");
+      const refresh = async (): Promise<HostAgent | null> => (await paseo.agents.ref(ownerAgentId).refresh())?.agent ?? null;
+      const current = await refresh().catch(() => null);
+      if (!enabled()) return denied("desktop-qa-disabled");
+      if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return denied("turn-ended");
+      const liveOperator = (snapshot: HostAgent | null) => {
+        if (!snapshot || snapshot.id !== ownerAgentId || snapshot.background || agent.background || snapshot.archivedAt ||
+            snapshot.status !== "running" || snapshot.metadata?.[METADATA_KEYS.teamEnabled] === false) return null;
+        // The caller context predates detach/reparent events. It may constrain
+        // the live parent but must never supply a missing parent signal.
+        const member = resolveSessionIdentity(snapshot);
+        if (member.kind !== "team-member" || !member.parentAgentId || member.parentAgentId !== agent.parentAgentId ||
+            !member.roleId || member.roleSource === "title" || resolveFreefallRoleTier(member.roleId) !== "operator") return null;
+        return member;
+      };
+      const member = liveOperator(current);
+      if (!member?.parentAgentId || !current) return denied("operator-required");
+      const { parentAgentId } = member;
+      const parentGenBefore = getSessionConfigGeneration(parentAgentId);
+      const parent = await Promise.resolve().then(() => paseo.agents.ref(parentAgentId).refresh()).catch(() => null);
+      if (parent?.agent?.id !== parentAgentId || !isActiveCommander(parent.agent)) return denied("desktop-qa-disabled");
+      const latest = await refresh().catch(() => null);
+      const confirmed = liveOperator(latest);
+      if (!confirmed || confirmed.roleId !== member.roleId || confirmed.roleSource !== member.roleSource ||
+          confirmed.parentAgentId !== parentAgentId || current.workspaceId !== latest?.workspaceId) return denied("operator-required");
+      // A mode write during the second operator refresh invalidates the parent snapshot.
+      if (getSessionConfigGeneration(parentAgentId) !== parentGenBefore || !enabled() ||
+          !resolveEffectiveTeamConfig({ ...parent.agent, settings: getSettings(), homeDir }).enabled) {
+        return denied("desktop-qa-disabled");
+      }
+      if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return denied("turn-ended");
       if (input.action === "device_acquire" || input.action === "acquire") {
+        if (!turn?.trim()) {
+          const status = coordinator.status(ownerAgentId);
+          return status.status === "blocked" ? result(status) : reject("missing-turn-id");
+        }
         if (!!input.channel !== !!input.deviceId) return reject("invalid-device");
         const deviceResource = input.channel && input.deviceId ? {
           kind: input.channel === "ios-simulator-device" ? "ios-simulator" as const : "android-emulator" as const,
           deviceId: input.deviceId,
         } : undefined;
-        if (input.action === "device_acquire") return result(coordinator.deviceAcquire(ownerAgentId, turn ?? null,
+        if (input.action === "device_acquire") return result(coordinator.deviceAcquire(ownerAgentId, turn,
           deviceResource!, input.idleConfirmed));
-        if (turn !== undefined && input.turnId !== undefined && turn !== input.turnId) return reject("turn-mismatch");
+        if (input.turnId !== undefined && turn !== input.turnId) return reject("turn-mismatch");
         return result(coordinator.acquire({
           ownerAgentId, parentAgentId, deviceResource, workspaceId: current.workspaceId ?? agent.workspaceId, refresh,
           desktopQA: resolveDesktopQaSettings(getSettings()),
-          scenarioId: input.scenarioId, turnId: turn === undefined ? input.turnId ?? null : turn,
+          scenarioId: input.scenarioId, turnId: turn,
         }));
       }
-      if (input.action === "release" && !input.report) return result(coordinator.release({ ...input, ownerAgentId, turnId: turn }));
       const status = coordinator.status(ownerAgentId);
       if (status.status !== "held") return input.action === "status" ? result(status) : reject("invalid-lease");
       const { leaseToken, generation, scenarioId, turnId } = status;

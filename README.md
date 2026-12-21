@@ -1,16 +1,16 @@
 # Paseo Team Manager
 
-Paseo Team Manager is a Paseo plugin (`>=0.17.1`) that equips top-level project conversations with a configurable Commander role and a reusable team roster. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.12.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.1`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
 - **Built-in teams** — The default full-stack team and the Blender 3D modeling team match roles to the host's available models and inherit its permission mode. In v0.10.1, DevOps prefers Gemini Helium with Codex Astra as its second choice. Explorer, `scene-scout` and `exporter` prefer Helium when using Antigravity.
 - **Optional desktop control** — [Delegate desktop tasks to QA](#optional-desktop-control) using tools available on the Paseo host. This feature is off by default.
-- **Automatic Commander instructions**: Top-level sessions receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
+- **Automatic Commander instructions** — Enabled top-level and nested Commanders receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
-- **Native Paseo collaboration**: The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with `notifyOnFinish` to preserve completion wakeups and the native Subagents track.
-- **Role isolation and configuration fallback**: Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Child sessions receive only their role instructions and do not receive Commander instructions.
+- **Native Paseo collaboration** — The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with persistent subscriptions for completion reports and the native Subagents track.
+- **Role isolation and configuration fallback** — Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Team members receive only their role instructions.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
 - **Optional session renaming** — [Let a Commander update its own title](#commander-session-titles) when you switch tasks. A manual rename pauses automatic changes.
@@ -19,13 +19,33 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-In the v0.10.1 full-stack test with Freefall disabled and both the Advisor and DevOps pools available, the Commander prompt measures 2,178 characters when Astra supports up to `xhigh` and 2,277 when it supports `max`. The DevOps pool adds 117 characters compared with the same catalog without Helium. With an empty catalog and an Antigravity caller, the same preset takes 1,739 characters. The Backend prompt went from 652 to 484 characters and keeps the role instructions, file boundaries, verification and reporting requirements. Workspace paths, overrides and pending sync plans can change prompt length.
+## Nested Commanders and subscriptions in v0.12.0
 
-Completion callbacks flow one way. The Commander dispatches with `notifyOnFinish: true`, and Paseo delivers the subagent's final report when its turn ends. If a subagent needs to send progress, a blocker, or a question to the Commander through `send_agent_prompt`, it must pass `notifyOnFinish: false`. Acknowledgements and closing messages without a new task end the exchange.
+To delegate a separate team, use Paseo's native `create_agent` from the parent. Include these fields alongside your chosen provider and initial prompt. Paseo supplies the parent ID. The preset label is optional.
+
+```json
+{
+  "title": "Release coordination",
+  "labels": {
+    "paseo-team-manager.kind": "commander",
+    "paseo-team-manager.preset": "default-fullstack"
+  }
+}
+```
+
+Omit the role label, role metadata and any `[role]` title prefix. Combining a role with the explicit Commander marker creates an identity conflict and disables team tools. A custom member role called `commander` remains a normal role. A different workspace, a title containing “Commander” or an old team toggle cannot promote a child. A roleless child with both a saved enabled flag and preset stays protected from cleanup pending confirmation.
+
+Each Commander uses its own workspace, directory and model overrides. The global switch gates all teams. A session choice takes priority over workspace ID, directory overrides and exclusions. Otherwise nested Commanders default to enabled and roots follow `autoApplyToNewTopLevelAgents`. The Commander checks session metadata, the preset label, the workspace override and the default in order, using the first valid preset. If A delegates to Commander B and B dispatches C, only B counts C in capacity, drift and cleanup.
+
+For a single session, `team.session_state` refreshes the target and may read its direct parent's title. `team.set_session_mode` accepts `auto`, `off`, `preset`, `enable_nested_commander`, `disable_nested_commander` and `reload_if_idle`. Confirm an unmanaged child with `enable_nested_commander`. Turning it off preserves its identity. Only metadata-managed Commanders can relinquish that identity. Use `off` for label-managed Commanders. A change reloads only the affected idle session after a fresh check. For a busy session, `pendingReload` stays set until the matching configuration opens. To apply it later, call `team.set_session_mode` with `{ agentId, action: "reload_if_idle" }`. The server checks the current status without changing metadata. A busy session returns `agent-busy`. A failed launch returns `reload-failed` and preserves the pending change even if the open hook ran. Providers can limit tools or prompt injection independently.
+
+Only a parent subscribes to its direct children. Attaching a child defaults to `subscribe=true`. Before reusing a child, call `subscribe_agent`. Sending a message leaves subscriptions unchanged. Dispatch a batch, end the turn and wait for Paseo to deliver final reports. Children may use `send_agent_prompt` for progress, blockers or questions. Avoid polling, reverse subscriptions and acknowledgement messages.
+
+Use the injected roster and `team_get_roster` for dispatch. Skip `list_profiles`. Build the title with `recommendedTitlePrefix` and pass only the supported creation fields to `create_agent`. The full roster template contains extra fields.
 
 In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrapped in quotes by Lazy MCP hosts such as Antigravity. When neither a role label nor role metadata is present, a child title starting with `[advisor]` or another role ID supplies the role for prompt injection.
 
-## Settings and session panel in v0.11.1
+## Settings and session panel
 
 Team Manager settings now have three tabs. **Team orchestration** groups presets and roles, **Desktop QA** holds automation settings, and **General & maintenance** groups host preferences and cleanup actions. Two-line role cards keep the roster compact. Expand details as needed.
 
@@ -43,7 +63,7 @@ Use the team panel to enable or resume renaming for one session. This saves the 
 | `active` | The session inherits permission with no saved title yet, or its title matches the saved one. Team mode and the host CLI must be available. |
 | `paused_external` | A manual or external change differs from the saved title. Renaming pauses even with the global setting on. Resume in the panel to accept the new title. |
 
-Only the interactive top-level Commander gets `team_rename_session`. It accepts a title for its own session and allows one successful change per turn. The tool description carries the guidance for choosing a title, so the Commander prompt stays byte-for-byte unchanged.
+An authorized interactive top-level or nested Commander gets `team_rename_session`. It accepts a title for its own session and allows one successful change per turn. The tool description carries the guidance for choosing a title, so the Commander prompt stays byte-for-byte unchanged.
 
 The host adapter in [server/session-title.ts](server/session-title.ts) checks that the Paseo CLI connects to the session's daemon before allowing a rename. An explicit workspace opt-out blocks authorization even if the session has team mode on. You can still revoke access when team mode is off or the CLI is unavailable. After a change, the plugin reloads the session only if it confirms the session is still idle. Otherwise, reopen it when convenient to refresh the available tools.
 
@@ -161,7 +181,7 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v2/workflows.
 
 ## Settings migration
 
-v0.11.1 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
+v0.12.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
@@ -201,7 +221,7 @@ Each role supports a `maxConcurrency` limit from 1 to 6. The new QA default of `
 
 Auto-match and fallback inherit Paseo's session permission defaults. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it.
 
-The create and open hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. On Paseo 0.18.x, the create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Paseo 0.17.1 uses directory policy when the request has no workspace ID. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. A role session can inherit enablement from its parent Commander unless it explicitly opts out.
+The create and open hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. The create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. Unless a member explicitly opts out, it can inherit enablement from its direct Commander. Both the member prompt and session state choose the first valid preset from the member’s label, saved metadata, direct Commander (up to 500 ms even across workspaces), workspace and default. Desktop QA requires a host-confirmed turn, trusted role label or metadata and a live, enabled direct Commander. The tool checks the operator’s live assignment before and after reading the parent. Revoking permission still allows lease release.
 
 The host provider catalog caches up to 32 directory scopes and invalidates them when providers change. Automatic selection excludes `gemini-3.8-flash` and all Gemini Hydrogen versions, including `gemini-hydrogen` and `gemini-4-hydrogen`. Antigravity also excludes foreign models from automatic selection. An explicit pin remains valid while the host still offers that model. When a role has no resolved model, the Commander receives instructions to discover one through `list_providers` and `list_models`.
 
@@ -225,24 +245,28 @@ The Commander checks the live roster before assigning work. An existing session 
 
 Model updates preserve existing session permission modes. A new agent can inherit an explicitly configured mode from the exact provider/model slot, including a candidate slot. Automatic matching, fallback and sync plans leave permission mode selection to Paseo or the user. When a controlled feature is cleared, an in-place sync restores its catalog default if the current value differs and the target model's catalog describes that control.
 
-The workspace state RPC includes live direct children of local Commanders in other worktrees. It returns their actual workspace IDs and directories, marks them with `isExternalWorktree`, and computes drift against their parent Commander's plan. A panel scoped to an active local Commander loads that Commander's external children. A workspace-wide view loads them for all active local Commanders, excluding unrelated external agents. When the workspace has exactly one active Commander, the RPC includes its `activeCommanderId` and session overrides. The `team.clear_session_overrides` RPC clears one role or all overrides and serializes the write with `team_update_member_model` for that Commander.
+The workspace state RPC includes live direct children of local Commanders in other worktrees. It returns their actual workspace IDs and directories, marks them with `isExternalWorktree`, and computes drift against their parent Commander's plan. A panel scoped to an active local Commander loads that Commander's external children. A workspace-wide view loads them for all active local Commanders, excluding unrelated external agents. Only local Commanders participate in automatic selection. A unique Commander supplies its `activeCommanderId`, effective preset, resolved members and session overrides. A selected agent’s own directory takes precedence over a workspace path. The `team.clear_session_overrides` RPC clears one role or all overrides and serializes the write with `team_update_member_model` for that Commander.
 
 ## Archiving stale subagents
 
-Starting in v0.9.0, `autoArchiveStaleSubagents` defaults to `true` for new and existing v9 settings. Set it to `false` to disable automatic scans. This setting leaves model overrides and sync fingerprints intact. An enabled Commander opening or resuming and a foreground child finishing a turn trigger background scans. Each Commander gets one scan at a time and a 30-second cooldown after it finishes.
+Starting in v0.9.0, `autoArchiveStaleSubagents` defaults to `true` for new and existing v9 settings. Set it to `false` to disable automatic scans. This setting leaves model overrides and sync fingerprints intact. An enabled Commander opening or resuming and a confirmed member or unmanaged child finishing a turn trigger background scans. Nested Commanders never trigger their own parent’s scan on turn completion. Each Commander gets one scan at a time and a 30-second cooldown after it finishes. Changing team mode cancels that Commander's current automatic scan.
+
+**Only leaf sessions are eligible.** Paseo 0.22.1 can recursively archive descendants in the same workspace or detach descendants with an open tab or a different workspace. The roster and cleanup therefore protect every session with an unarchived child, including background and closed children. Before archiving, the server checks the target and its children again in the same per-session queue used for promotions and mode changes.
 
 - **Closed sessions** become eligible five minutes after their last update, including helpers without a role. A missing or invalid timestamp counts as old. The next scan handles them. Archiving a conversation leaves Git worktree files intact.
 - **Idle sessions** with a role label or role metadata compete within their Commander's workspace. Each role keeps one session, preferring an in-sync instance, then one that can update in place, then an unresolved or old-provider instance. Within each group the newest wins. A lone old-provider instance stays available for handoff.
-- **Protected sessions** include running, initializing, errored and background agents, desktop lock holders and waiters, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
+- **Protected sessions** include nested Commanders, conflicting identities, unconfirmed historical teams and the intermediate sessions above them. The plugin also skips running, initializing, errored and background agents, desktop lock holders and waiters, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
 
 For immediate cleanup without the five-minute grace period, use General & maintenance for the whole host or the team panel for one Commander. Both call `team.archive_stale_subagents`.
 
 | Input | Scope |
 | --- | --- |
 | `{ commanderId: "…" }` | Direct children of one Commander |
-| `{}` or `{ includeAllCommanders: true }` | All workspaces on the host, grouped by parent. The flag takes precedence over an ID. |
+| `{}` or `{ includeAllCommanders: true }` | All workspaces on the host, grouped by parent. The empty object is retained for compatibility. |
 
-Manual cleanup reaches closed children even when their parent is closed or missing. Only active, team-enabled Commanders participate in idle cleanup. The server refreshes each candidate when supported and skips unavailable snapshots. Refresh and archive are separate host operations, so a turn can still begin between them.
+Unknown keys, `includeAllCommanders: false` without an ID, and an ID combined with `includeAllCommanders: true` are rejected before scanning.
+
+Host-wide manual cleanup reaches closed children even when their parent is closed or missing. A targeted cleanup requires an active Commander. Only active, team-enabled Commanders participate in idle cleanup. The server refreshes each closed or idle candidate, checks its ownership and QA locks, and skips unavailable or changed snapshots. Refresh and archive are separate host operations, so a turn can still begin between them.
 
 The response includes `ok`, `archivedCount`, `keptWarmCount`, `skippedBusyCount`, `skippedWorktreeCount`, `failedCount` and nullable `error`. A page read failure stops the scan before any archive. Individual archive failures let the batch continue and return `ok: false` with the first error and the actual counts.
 

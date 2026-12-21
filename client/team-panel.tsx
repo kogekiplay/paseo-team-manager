@@ -2,7 +2,6 @@ import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {
   useAgent,
   useAgents,
-  usePaseo,
   useRpc,
   useTranslation,
   useWorkspace,
@@ -28,15 +27,20 @@ import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
   getWorkspaceTeamStateRpc,
+  setSessionTeamModeRpc,
   setSessionTitleManagementRpc,
   type ArchiveStaleSubagentsOutput,
   type ResolvedMemberSummary,
   type ResolvedModelSpec,
+  type SessionKind,
   type WorkspaceTeamAgent,
   type WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
-import { isSubagentLabels } from "../shared/policy.ts";
+import {
+  resolveSessionIdentity,
+  type SessionIdentity,
+} from "../shared/policy.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
@@ -47,6 +51,12 @@ import {
   type TeamMember,
 } from "../shared/settings.ts";
 import { messages } from "./messages.ts";
+import {
+  notifySessionStateRefresh,
+  runWithSessionActionLock,
+  subscribeSessionStateRefresh,
+  useIsSessionActionLocked,
+} from "./session-action-lock.ts";
 import {
   getParallelBadgePalette,
   getPoolBadgePalette,
@@ -69,6 +79,7 @@ import {
 } from "./settings-store.ts";
 import {
   classifyArchiveStaleOutcome,
+  collectLocalCommanderIds,
   computeRoleSlotCounts,
   formatSessionOverrideTarget,
   formatWorktreeShortPath,
@@ -102,12 +113,32 @@ interface TeamPanelViewProps {
   readonly agentId?: Str;
   readonly agentStatus?: Str | null;
   readonly agentDisplaySignature?: Str | null;
+  readonly sessionIdentity?: SessionIdentity | null;
   readonly isCommanderSession?: Bool | null;
   readonly sessionTeamOverride?: Bool | null;
   readonly revision: number;
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
   readonly navigation: PluginSurfaceProps["navigation"];
+}
+
+function shallowEqualSessionIdentity(
+  left: SessionIdentity | null,
+  right: SessionIdentity | null,
+): Bool {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.kind === right.kind &&
+    left.isCommander === right.isCommander &&
+    left.isNestedCommander === right.isNestedCommander &&
+    left.parentAgentId === right.parentAgentId &&
+    left.roleId === right.roleId &&
+    left.roleSource === right.roleSource &&
+    left.commanderSource === right.commanderSource &&
+    left.conflictReason === right.conflictReason &&
+    left.protectedFromParentArchive === right.protectedFromParentArchive
+  );
 }
 
 function getStatusColor(
@@ -178,6 +209,7 @@ function TeamPanelView({
   agentId,
   agentStatus,
   agentDisplaySignature,
+  sessionIdentity,
   isCommanderSession,
   sessionTeamOverride,
   revision,
@@ -187,8 +219,8 @@ function TeamPanelView({
 }: TeamPanelViewProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
-  const paseo = usePaseo();
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
+  const setSessionTeamMode = useRpc(setSessionTeamModeRpc);
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
   const setSessionTitleManagement = useRpc(setSessionTitleManagementRpc);
@@ -242,31 +274,95 @@ function TeamPanelView({
     };
   }, []);
 
+  const currentAgentRecord = useMemo(
+    () =>
+      agentId && state
+        ? (state.agents.find((item) => item.agentId === agentId) ?? null)
+        : null,
+    [agentId, state],
+  );
+
+  const effectiveSessionKind = useMemo<SessionKind | null>(() => {
+    if (!agentId) return null;
+    if (currentAgentRecord?.sessionKind) {
+      return currentAgentRecord.sessionKind;
+    }
+    if (sessionIdentity) {
+      return sessionIdentity.kind;
+    }
+    if (currentAgentRecord) {
+      if (currentAgentRecord.background) return "background";
+      if (currentAgentRecord.isCommander) {
+        return currentAgentRecord.parentAgentId
+          ? "nested-commander"
+          : "root-commander";
+      }
+      return currentAgentRecord.roleId ? "team-member" : "unmanaged-child";
+    }
+    return null;
+  }, [agentId, currentAgentRecord, sessionIdentity]);
+
+  const effectiveIsCommander = useMemo<Bool | null>(() => {
+    if (!agentId) return null;
+    if (currentAgentRecord) return currentAgentRecord.isCommander;
+    if (sessionIdentity) return sessionIdentity.isCommander;
+    return isCommanderSession ?? null;
+  }, [agentId, currentAgentRecord, sessionIdentity, isCommanderSession]);
+
+  const effectiveConflictReason =
+    currentAgentRecord?.conflictReason ??
+    sessionIdentity?.conflictReason ??
+    null;
+
+  const effectiveCommanderSource =
+    currentAgentRecord?.commanderSource ??
+    sessionIdentity?.commanderSource ??
+    null;
+
+  const effectiveProtectedFromParentArchive =
+    currentAgentRecord?.protectedFromParentArchive ??
+    sessionIdentity?.protectedFromParentArchive ??
+    false;
+
+  const effectiveParentAgentId =
+    currentAgentRecord?.parentAgentId ??
+    sessionIdentity?.parentAgentId ??
+    null;
+
+  const effectiveRoleId =
+    currentAgentRecord?.roleId ?? sessionIdentity?.roleId ?? null;
+
   const workspaceCommanderQuery = useMemo(
     () => ({
       where: (agent: PluginAgentSnapshot) =>
         agent.workspaceId === workspaceId &&
-        !agent.background &&
-        !isSubagentLabels(agent.labels),
+        resolveSessionIdentity(agent).isCommander,
     }),
     [workspaceId],
   );
   const workspaceCommanderRefs = useAgents(workspaceCommanderQuery);
 
-  const trackedCommanderIdsKey = useMemo(() => {
-    const ids = new Set<Str>();
-    if (agentId) ids.add(agentId);
-    if (state?.activeCommanderId) ids.add(state.activeCommanderId);
-    for (const ref of workspaceCommanderRefs) {
-      ids.add(ref.id);
-    }
-    if (state?.agents) {
-      for (const item of state.agents) {
-        if (item.isCommander) ids.add(item.agentId);
-      }
-    }
-    return [...ids].sort().join(",");
-  }, [agentId, state?.activeCommanderId, state?.agents, workspaceCommanderRefs]);
+  const trackedCommanderIdsKey = useMemo(
+    () =>
+      collectLocalCommanderIds({
+        workspaceId,
+        agentId,
+        isAgentCommander: effectiveIsCommander,
+        currentAgentRecord,
+        activeCommanderId: state?.activeCommanderId ?? null,
+        workspaceCommanderIds: workspaceCommanderRefs.map((ref) => ref.id),
+        agents: state?.agents,
+      }).join(","),
+    [
+      workspaceId,
+      agentId,
+      effectiveIsCommander,
+      currentAgentRecord,
+      state?.activeCommanderId,
+      state?.agents,
+      workspaceCommanderRefs,
+    ],
+  );
 
   const trackedCommanderIdSet = useMemo(
     () =>
@@ -366,15 +462,25 @@ function TeamPanelView({
     agentDisplaySignature,
   ]);
 
-  const targetCommanderId = agentId ?? state?.activeCommanderId ?? null;
+  const targetCommanderId =
+    agentId && effectiveIsCommander === true
+      ? agentId
+      : !agentId
+        ? (state?.activeCommanderId ?? null)
+        : null;
 
-  const currentAgentRecord = useMemo(
-    () =>
-      agentId && state
-        ? (state.agents.find((item) => item.agentId === agentId) ?? null)
-        : null,
-    [agentId, state],
-  );
+  const lockTargetAgentId = agentId ?? targetCommanderId;
+  const sessionActionLocked = useIsSessionActionLocked(lockTargetAgentId);
+  const isBusyAction = busyAction || sessionActionLocked;
+
+  useEffect(() => {
+    if (!lockTargetAgentId) return;
+    return subscribeSessionStateRefresh(lockTargetAgentId, () => {
+      if (mountedRef.current) {
+        void loadState({ silent: true });
+      }
+    });
+  }, [lockTargetAgentId, loadState]);
 
   const effectiveAgentStatus = useMemo(() => {
     if (agentStatus) return agentStatus;
@@ -382,29 +488,29 @@ function TeamPanelView({
     return state.agents.find((item) => item.agentId === agentId)?.status ?? null;
   }, [agentStatus, agentId, state]);
 
-  const isSessionRunning = effectiveAgentStatus === "running";
+  const canReloadSession = effectiveAgentStatus === "idle";
 
   const canArchiveStaleForCommander = useMemo(() => {
     const trimmedId = agentId?.trim();
     if (!trimmedId) return false;
-    if (isCommanderSession === false) return false;
-    if (currentAgentRecord) return currentAgentRecord.isCommander;
-    return isCommanderSession === true;
-  }, [agentId, currentAgentRecord, isCommanderSession]);
+    return effectiveIsCommander === true;
+  }, [agentId, effectiveIsCommander]);
 
   // Strict security boundary: NEVER falls back to state.activeCommanderId.
   const titleAuthView = useMemo(
     () =>
       deriveSessionTitlePanelView({
         agentId,
-        isCommanderSession,
+        isCommanderSession: effectiveIsCommander,
+        sessionKind: effectiveSessionKind,
         agentStatus: effectiveAgentStatus,
         effectiveEnabled: Boolean(state?.effectiveEnabled),
         summary: state?.sessionTitleManagement ?? null,
       }),
     [
       agentId,
-      isCommanderSession,
+      effectiveIsCommander,
+      effectiveSessionKind,
       effectiveAgentStatus,
       state?.effectiveEnabled,
       state?.sessionTitleManagement,
@@ -423,16 +529,97 @@ function TeamPanelView({
 
   const handleSessionMetadata = useCallback(
     async (enabled: Bool | null) => {
-      if (!agentId) return;
-      setBusyAction(true);
+      if (!agentId || effectiveIsCommander !== true) return;
+      await runWithSessionActionLock(agentId, async () => {
+        if (mountedRef.current) setBusyAction(true);
+        try {
+          const result = await setSessionTeamMode(
+            enabled === null
+              ? { agentId, action: "auto" }
+              : enabled === false
+                ? { agentId, action: "off" }
+                : {
+                    agentId,
+                    action: "preset",
+                    presetId:
+                      stateRef.current?.activePresetId ??
+                      storeSettingsValues.defaultPresetId,
+                  },
+          );
+          if (!result.ok) {
+            toast.error(
+              t("composer.modeUpdateFailedToast", {
+                error:
+                  result.error ??
+                  t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+            notifySessionStateRefresh(agentId);
+            await loadState({ silent: true });
+            return;
+          }
+          toast.show(
+            result.reloaded
+              ? t("composer.modeSavedReloadedToast")
+              : t("composer.modeSavedPendingReloadToast"),
+            { variant: result.reloaded ? "success" : "info" },
+          );
+          notifySessionStateRefresh(agentId);
+          await loadState({ silent: true });
+        } catch (err) {
+          toast.error(
+            t("panel.actionFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+          notifySessionStateRefresh(agentId);
+        } finally {
+          if (mountedRef.current) setBusyAction(false);
+        }
+      });
+    },
+    [
+      agentId,
+      effectiveIsCommander,
+      setSessionTeamMode,
+      storeSettingsValues.defaultPresetId,
+      toast,
+      t,
+      loadState,
+    ],
+  );
+
+  const handlePromoteNestedCommander = useCallback(async () => {
+    if (!agentId) return;
+    await runWithSessionActionLock(agentId, async () => {
+      if (mountedRef.current) setBusyAction(true);
       try {
-        await paseo.agents.ref(agentId).setMetadata({
-          [METADATA_KEYS.teamEnabled]: enabled,
-          ...(enabled === null || enabled === false
-            ? { [METADATA_KEYS.presetId]: null }
-            : {}),
+        const result = await setSessionTeamMode({
+          agentId,
+          action: "enable_nested_commander",
+          presetId:
+            stateRef.current?.activePresetId ??
+            storeSettingsValues.defaultPresetId,
         });
-        toast.show(t("panel.metadataUpdatedToast"), { variant: "success" });
+        if (!result.ok) {
+          toast.error(
+            t("composer.modeUpdateFailedToast", {
+              error:
+                result.error ??
+                t("settings.general.reloadIdleSessionsFallbackError"),
+            }),
+          );
+          notifySessionStateRefresh(agentId);
+          await loadState({ silent: true });
+          return;
+        }
+        toast.show(
+          result.reloaded
+            ? t("composer.modeSavedReloadedToast")
+            : t("composer.modeSavedPendingReloadToast"),
+          { variant: result.reloaded ? "success" : "info" },
+        );
+        notifySessionStateRefresh(agentId);
         await loadState({ silent: true });
       } catch (err) {
         toast.error(
@@ -440,12 +627,65 @@ function TeamPanelView({
             error: err instanceof Error ? err.message : String(err),
           }),
         );
+        notifySessionStateRefresh(agentId);
       } finally {
-        setBusyAction(false);
+        if (mountedRef.current) setBusyAction(false);
       }
-    },
-    [agentId, paseo, toast, t, loadState],
-  );
+    });
+  }, [
+    agentId,
+    setSessionTeamMode,
+    storeSettingsValues.defaultPresetId,
+    toast,
+    t,
+    loadState,
+  ]);
+
+  const handleDemoteNestedCommander = useCallback(async () => {
+    if (!agentId || effectiveCommanderSource === "label") return;
+    await runWithSessionActionLock(agentId, async () => {
+      if (mountedRef.current) setBusyAction(true);
+      try {
+        const result = await setSessionTeamMode({
+          agentId,
+          action: "disable_nested_commander",
+        });
+        if (!result.ok) {
+          if (result.reason === "label-managed") {
+            toast.error(t("composer.labelManagedBlockedToast"));
+          } else {
+            toast.error(
+              t("composer.modeUpdateFailedToast", {
+                error:
+                  result.error ??
+                  t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+          }
+          notifySessionStateRefresh(agentId);
+          await loadState({ silent: true });
+          return;
+        }
+        toast.show(
+          result.reloaded
+            ? t("composer.modeSavedReloadedToast")
+            : t("composer.modeSavedPendingReloadToast"),
+          { variant: result.reloaded ? "success" : "info" },
+        );
+        notifySessionStateRefresh(agentId);
+        await loadState({ silent: true });
+      } catch (err) {
+        toast.error(
+          t("panel.actionFailedToast", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        notifySessionStateRefresh(agentId);
+      } finally {
+        if (mountedRef.current) setBusyAction(false);
+      }
+    });
+  }, [agentId, effectiveCommanderSource, setSessionTeamMode, toast, t, loadState]);
 
   const handleSetSessionTitleManagement = useCallback(
     async (enabled: Bool) => {
@@ -457,186 +697,219 @@ function TeamPanelView({
       ) {
         return;
       }
-      titleAuthBusyRef.current = true;
-      setTitleAuthBusy(true);
-      try {
-        const result = await setSessionTitleManagement({
-          agentId: explicitAgentId,
-          enabled,
-        });
-        const feedback = classifySessionTitleMutationFeedback(enabled, result);
-        if (feedback.variant === "error") {
+      await runWithSessionActionLock(explicitAgentId, async () => {
+        titleAuthBusyRef.current = true;
+        if (mountedRef.current) setTitleAuthBusy(true);
+        try {
+          const result = await setSessionTitleManagement({
+            agentId: explicitAgentId,
+            enabled,
+          });
+          const feedback = classifySessionTitleMutationFeedback(
+            enabled,
+            result,
+          );
+          if (feedback.variant === "error") {
+            toast.error(
+              t("panel.sessionTitle.failedToast", {
+                error:
+                  feedback.error ??
+                  t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+            notifySessionStateRefresh(explicitAgentId);
+            return;
+          }
+          const toastKey =
+            feedback.kind === "enabled-reloaded"
+              ? "panel.sessionTitle.enabledReloadedToast"
+              : feedback.kind === "enabled-pending-reload"
+                ? "panel.sessionTitle.enabledPendingReloadToast"
+                : feedback.kind === "disabled-reloaded"
+                  ? "panel.sessionTitle.disabledReloadedToast"
+                  : "panel.sessionTitle.disabledPendingReloadToast";
+          toast.show(t(toastKey), { variant: feedback.variant });
+          notifySessionStateRefresh(explicitAgentId);
+          await loadState({ silent: true });
+        } catch (err) {
           toast.error(
             t("panel.sessionTitle.failedToast", {
-              error:
-                feedback.error ??
-                t("settings.general.reloadIdleSessionsFallbackError"),
+              error: err instanceof Error ? err.message : String(err),
             }),
           );
-          return;
+          notifySessionStateRefresh(explicitAgentId);
+        } finally {
+          titleAuthBusyRef.current = false;
+          if (mountedRef.current) {
+            setTitleAuthBusy(false);
+          }
         }
-        const toastKey =
-          feedback.kind === "enabled-reloaded"
-            ? "panel.sessionTitle.enabledReloadedToast"
-            : feedback.kind === "enabled-pending-reload"
-              ? "panel.sessionTitle.enabledPendingReloadToast"
-              : feedback.kind === "disabled-reloaded"
-                ? "panel.sessionTitle.disabledReloadedToast"
-                : "panel.sessionTitle.disabledPendingReloadToast";
-        toast.show(t(toastKey), { variant: feedback.variant });
-        await loadState({ silent: true });
-      } catch (err) {
-        toast.error(
-          t("panel.sessionTitle.failedToast", {
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      } finally {
-        titleAuthBusyRef.current = false;
-        if (mountedRef.current) {
-          setTitleAuthBusy(false);
-        }
-      }
+      });
     },
     [agentId, titleAuthView.visible, setSessionTitleManagement, toast, t, loadState],
   );
 
   const handleReloadSession = useCallback(async () => {
-    if (!agentId) return;
-    setBusyAction(true);
-    try {
-      await paseo.agents.ref(agentId).reload();
-      toast.show(t("panel.reloadedToast"), { variant: "success" });
-      await loadState({ silent: true });
-    } catch (err) {
-      toast.error(
-        t("panel.actionFailedToast", {
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    } finally {
-      setBusyAction(false);
-    }
-  }, [agentId, paseo, toast, t, loadState]);
+    if (!agentId || !canReloadSession) return;
+    await runWithSessionActionLock(agentId, async () => {
+      if (mountedRef.current) setBusyAction(true);
+      try {
+        const result = await setSessionTeamMode({
+          agentId,
+          action: "reload_if_idle",
+        });
+        if (result.ok && result.reloaded) {
+          toast.show(t("panel.reloadedToast"), { variant: "success" });
+        } else if (result.reason === "agent-busy") {
+          toast.show(result.error ?? t("panel.reloadRunningHint"), {
+            variant: "warning",
+          });
+        } else {
+          toast.error(
+            result.error ??
+              t("panel.actionFailedToast", {
+                error: t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+          );
+        }
+        notifySessionStateRefresh(agentId);
+        await loadState({ silent: true });
+      } catch (err) {
+        toast.error(
+          t("panel.actionFailedToast", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        notifySessionStateRefresh(agentId);
+      } finally {
+        if (mountedRef.current) setBusyAction(false);
+      }
+    });
+  }, [agentId, canReloadSession, setSessionTeamMode, toast, t, loadState]);
 
   const handleArchiveStaleSubagents = useCallback(async () => {
     const commanderId = agentId?.trim();
     if (!commanderId || !canArchiveStaleForCommander || archivingStaleRef.current) {
       return;
     }
-    archivingStaleRef.current = true;
-    setArchivingStale(true);
-    setBusyAction(true);
-    try {
-      const result: ArchiveStaleSubagentsOutput = await archiveStaleSubagents({
-        commanderId,
-      });
-      const outcome = classifyArchiveStaleOutcome(result);
-      const separator = t("settings.general.archiveListSeparator");
-
-      if (outcome.variant === "error") {
-        const errorMessage =
-          outcome.error ??
-          t("settings.general.archiveStaleSubagentsFallbackError");
-        if (outcome.kind === "partial") {
-          toast.error(
-            t("settings.general.archiveStaleSubagentsPartialErrorToast", {
-              archived: outcome.archivedCount,
-              failed: outcome.failedCount,
-              error: errorMessage,
-            }),
-          );
-        } else {
-          toast.error(
-            t("settings.general.archiveStaleSubagentsErrorToast", {
-              error: errorMessage,
-            }),
-          );
-        }
-      } else if (outcome.variant === "success") {
-        const skippedParts: Str[] = [];
-        if (outcome.skippedBusyCount > 0) {
-          skippedParts.push(
-            t("settings.general.archiveSkippedBusyPart", {
-              count: outcome.skippedBusyCount,
-            }),
-          );
-        }
-        if (outcome.skippedWorktreeCount > 0) {
-          skippedParts.push(
-            t("settings.general.archiveSkippedWorktreePart", {
-              count: outcome.skippedWorktreeCount,
-            }),
-          );
-        }
-        if (skippedParts.length > 0) {
-          toast.show(
-            t("settings.general.archiveStaleSubagentsSuccessWithSkippedToast", {
-              archived: outcome.archivedCount,
-              kept: outcome.keptWarmCount,
-              skipped: skippedParts.join(separator),
-            }),
-            { variant: "success" },
-          );
-        } else {
-          toast.show(
-            t("settings.general.archiveStaleSubagentsSuccessToast", {
-              archived: outcome.archivedCount,
-              kept: outcome.keptWarmCount,
-            }),
-            { variant: "success" },
-          );
-        }
-      } else {
-        const detailParts: Str[] = [];
-        if (outcome.keptWarmCount > 0) {
-          detailParts.push(
-            t("settings.general.archiveKeptWarmPart", {
-              count: outcome.keptWarmCount,
-            }),
-          );
-        }
-        if (outcome.skippedBusyCount > 0) {
-          detailParts.push(
-            t("settings.general.archiveSkippedBusyPart", {
-              count: outcome.skippedBusyCount,
-            }),
-          );
-        }
-        if (outcome.skippedWorktreeCount > 0) {
-          detailParts.push(
-            t("settings.general.archiveSkippedWorktreePart", {
-              count: outcome.skippedWorktreeCount,
-            }),
-          );
-        }
-        if (detailParts.length > 0) {
-          toast.show(
-            t("settings.general.archiveStaleSubagentsNoneWithDetailsToast", {
-              details: detailParts.join(separator),
-            }),
-            { variant: "info" },
-          );
-        } else {
-          toast.show(t("settings.general.archiveStaleSubagentsNoneToast"), {
-            variant: "info",
-          });
-        }
-      }
-      await loadState({ silent: true });
-    } catch (err) {
-      toast.error(
-        t("settings.general.archiveStaleSubagentsErrorToast", {
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    } finally {
-      archivingStaleRef.current = false;
+    await runWithSessionActionLock(commanderId, async () => {
+      archivingStaleRef.current = true;
       if (mountedRef.current) {
-        setArchivingStale(false);
-        setBusyAction(false);
+        setArchivingStale(true);
+        setBusyAction(true);
       }
-    }
+      try {
+        const result: ArchiveStaleSubagentsOutput = await archiveStaleSubagents({
+          commanderId,
+        });
+        const outcome = classifyArchiveStaleOutcome(result);
+        const separator = t("settings.general.archiveListSeparator");
+
+        if (outcome.variant === "error") {
+          const errorMessage =
+            outcome.error ??
+            t("settings.general.archiveStaleSubagentsFallbackError");
+          if (outcome.kind === "partial") {
+            toast.error(
+              t("settings.general.archiveStaleSubagentsPartialErrorToast", {
+                archived: outcome.archivedCount,
+                failed: outcome.failedCount,
+                error: errorMessage,
+              }),
+            );
+          } else {
+            toast.error(
+              t("settings.general.archiveStaleSubagentsErrorToast", {
+                error: errorMessage,
+              }),
+            );
+          }
+        } else if (outcome.variant === "success") {
+          const skippedParts: Str[] = [];
+          if (outcome.skippedBusyCount > 0) {
+            skippedParts.push(
+              t("settings.general.archiveSkippedBusyPart", {
+                count: outcome.skippedBusyCount,
+              }),
+            );
+          }
+          if (outcome.skippedWorktreeCount > 0) {
+            skippedParts.push(
+              t("settings.general.archiveSkippedWorktreePart", {
+                count: outcome.skippedWorktreeCount,
+              }),
+            );
+          }
+          if (skippedParts.length > 0) {
+            toast.show(
+              t("settings.general.archiveStaleSubagentsSuccessWithSkippedToast", {
+                archived: outcome.archivedCount,
+                kept: outcome.keptWarmCount,
+                skipped: skippedParts.join(separator),
+              }),
+              { variant: "success" },
+            );
+          } else {
+            toast.show(
+              t("settings.general.archiveStaleSubagentsSuccessToast", {
+                archived: outcome.archivedCount,
+                kept: outcome.keptWarmCount,
+              }),
+              { variant: "success" },
+            );
+          }
+        } else {
+          const detailParts: Str[] = [];
+          if (outcome.keptWarmCount > 0) {
+            detailParts.push(
+              t("settings.general.archiveKeptWarmPart", {
+                count: outcome.keptWarmCount,
+              }),
+            );
+          }
+          if (outcome.skippedBusyCount > 0) {
+            detailParts.push(
+              t("settings.general.archiveSkippedBusyPart", {
+                count: outcome.skippedBusyCount,
+              }),
+            );
+          }
+          if (outcome.skippedWorktreeCount > 0) {
+            detailParts.push(
+              t("settings.general.archiveSkippedWorktreePart", {
+                count: outcome.skippedWorktreeCount,
+              }),
+            );
+          }
+          if (detailParts.length > 0) {
+            toast.show(
+              t("settings.general.archiveStaleSubagentsNoneWithDetailsToast", {
+                details: detailParts.join(separator),
+              }),
+              { variant: "info" },
+            );
+          } else {
+            toast.show(t("settings.general.archiveStaleSubagentsNoneToast"), {
+              variant: "info",
+            });
+          }
+        }
+        notifySessionStateRefresh(commanderId);
+        await loadState({ silent: true });
+      } catch (err) {
+        toast.error(
+          t("settings.general.archiveStaleSubagentsErrorToast", {
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      } finally {
+        archivingStaleRef.current = false;
+        if (mountedRef.current) {
+          setArchivingStale(false);
+          setBusyAction(false);
+        }
+      }
+    });
   }, [
     agentId,
     canArchiveStaleForCommander,
@@ -683,43 +956,12 @@ function TeamPanelView({
 
   const handleClearAllSessionOverrides = useCallback(async () => {
     if (!targetCommanderId) return;
-    setBusyAction(true);
-    try {
-      const result = await clearSessionOverrides({
-        agentId: targetCommanderId,
-        clearAll: true,
-      });
-      if (!result.ok) {
-        toast.error(
-          t("panel.actionFailedToast", {
-            error: result.error ?? "save failed",
-          }),
-        );
-        return;
-      }
-      toast.show(t("panel.sessionOverridesClearedToast"), {
-        variant: "success",
-      });
-      await loadState({ silent: true });
-    } catch (err) {
-      toast.error(
-        t("panel.actionFailedToast", {
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    } finally {
-      setBusyAction(false);
-    }
-  }, [targetCommanderId, clearSessionOverrides, toast, t, loadState]);
-
-  const handleResetSingleSessionOverride = useCallback(
-    async (roleId: Str) => {
-      if (!targetCommanderId) return;
-      setBusyAction(true);
+    await runWithSessionActionLock(targetCommanderId, async () => {
+      if (mountedRef.current) setBusyAction(true);
       try {
         const result = await clearSessionOverrides({
           agentId: targetCommanderId,
-          roleId,
+          clearAll: true,
         });
         if (!result.ok) {
           toast.error(
@@ -729,9 +971,10 @@ function TeamPanelView({
           );
           return;
         }
-        toast.show(t("panel.sessionOverrideResetToast", { roleId }), {
+        toast.show(t("panel.sessionOverridesClearedToast"), {
           variant: "success",
         });
+        notifySessionStateRefresh(targetCommanderId);
         await loadState({ silent: true });
       } catch (err) {
         toast.error(
@@ -740,8 +983,44 @@ function TeamPanelView({
           }),
         );
       } finally {
-        setBusyAction(false);
+        if (mountedRef.current) setBusyAction(false);
       }
+    });
+  }, [targetCommanderId, clearSessionOverrides, toast, t, loadState]);
+
+  const handleResetSingleSessionOverride = useCallback(
+    async (roleId: Str) => {
+      if (!targetCommanderId) return;
+      await runWithSessionActionLock(targetCommanderId, async () => {
+        if (mountedRef.current) setBusyAction(true);
+        try {
+          const result = await clearSessionOverrides({
+            agentId: targetCommanderId,
+            roleId,
+          });
+          if (!result.ok) {
+            toast.error(
+              t("panel.actionFailedToast", {
+                error: result.error ?? "save failed",
+              }),
+            );
+            return;
+          }
+          toast.show(t("panel.sessionOverrideResetToast", { roleId }), {
+            variant: "success",
+          });
+          notifySessionStateRefresh(targetCommanderId);
+          await loadState({ silent: true });
+        } catch (err) {
+          toast.error(
+            t("panel.actionFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        } finally {
+          if (mountedRef.current) setBusyAction(false);
+        }
+      });
     },
     [targetCommanderId, clearSessionOverrides, toast, t, loadState],
   );
@@ -777,21 +1056,27 @@ function TeamPanelView({
   }, [state]);
 
   const slotCommanderId = useMemo(() => {
-    if (!state) return agentId ?? null;
+    if (!state) return agentId && effectiveIsCommander ? agentId : null;
     if (agentId) {
-      const current = state.agents.find((item) => item.agentId === agentId);
-      if (current && !current.isCommander) {
-        return current.parentAgentId ?? null;
+      if (effectiveIsCommander === true) return agentId;
+      if (effectiveSessionKind === "team-member") {
+        return effectiveParentAgentId;
       }
-      return agentId;
+      return null;
     }
     return state.activeCommanderId ?? null;
-  }, [state, agentId]);
+  }, [state, agentId, effectiveIsCommander, effectiveSessionKind, effectiveParentAgentId]);
 
-  const roleSlotCounts = useMemo(
-    () => computeRoleSlotCounts(state?.agents ?? [], slotCommanderId),
-    [state?.agents, slotCommanderId],
-  );
+  const roleSlotCounts = useMemo(() => {
+    if (
+      agentId &&
+      effectiveIsCommander !== true &&
+      effectiveSessionKind !== "team-member"
+    ) {
+      return {};
+    }
+    return computeRoleSlotCounts(state?.agents ?? [], slotCommanderId);
+  }, [agentId, effectiveIsCommander, effectiveSessionKind, state?.agents, slotCommanderId]);
 
   const memberNameByRoleId = useMemo(() => {
     const map = new Map<Str, Str>();
@@ -803,11 +1088,45 @@ function TeamPanelView({
     return map;
   }, [state?.activePreset.members]);
 
+  const agentTitleById = useMemo(() => {
+    const map = new Map<Str, Str>();
+    if (state?.agents) {
+      for (const item of state.agents) {
+        map.set(item.agentId, item.title || item.agentId);
+      }
+    }
+    return map;
+  }, [state?.agents]);
+
+  const commanderCount = useMemo(
+    () =>
+      state?.agents.filter(
+        (item) =>
+          item.sessionKind === "root-commander" ||
+          item.sessionKind === "nested-commander" ||
+          (item.sessionKind === undefined && item.isCommander),
+      ).length ?? 0,
+    [state?.agents],
+  );
+
   const groupedAgentEntries = useMemo(
     () => (state ? groupPanelSubagents(state.agents) : []),
     [state],
   );
   const totalAgentCount = state?.agents.length ?? 0;
+
+  const formatConflictReasonText = useCallback(
+    (reason: WorkspaceTeamAgent["conflictReason"] | undefined): Str => {
+      if (reason === "parent-mismatch") {
+        return t("composer.conflictReasons.parent-mismatch");
+      }
+      if (reason === "role-and-commander-conflict") {
+        return t("composer.conflictReasons.role-and-commander-conflict");
+      }
+      return t("composer.conflictReasons.unknown");
+    },
+    [t],
+  );
 
   const poolBadgePalette = useMemo(
     () => getPoolBadgePalette(theme.colors.surface0, theme.colors.foreground),
@@ -1007,6 +1326,26 @@ function TeamPanelView({
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.statusWarning,
         },
+        pillDanger: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusDanger,
+        },
+        noticeBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusWarning,
+          borderWidth: 1,
+          borderRadius: 9,
+          padding: 10,
+          gap: 6,
+        },
+        dangerBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusDanger,
+          borderWidth: 1,
+          borderRadius: 9,
+          padding: 10,
+          gap: 6,
+        },
         pillPool: {
           backgroundColor: poolBadgePalette.bg,
           borderColor: poolBadgePalette.border,
@@ -1051,6 +1390,11 @@ function TeamPanelView({
         },
         pillTextWarning: {
           color: theme.colors.statusWarning,
+          fontSize: 11.5,
+          fontWeight: "600",
+        },
+        pillTextDanger: {
+          color: theme.colors.statusDanger,
           fontSize: 11.5,
           fontWeight: "600",
         },
@@ -1343,6 +1687,20 @@ function TeamPanelView({
     const worktreePath = isExternalWorktree
       ? formatWorktreeShortPath(item.cwd, item.agentWorkspaceId)
       : null;
+    const isNestedCommander =
+      item.sessionKind === "nested-commander" ||
+      (item.sessionKind === undefined &&
+        item.isCommander &&
+        Boolean(item.parentAgentId));
+    const isRootCommander =
+      !isNestedCommander &&
+      (item.sessionKind === "root-commander" ||
+        (item.sessionKind === undefined && item.isCommander));
+    const isConflict = item.sessionKind === "conflict";
+    const isUnmanagedChild = item.sessionKind === "unmanaged-child";
+    const parentDisplay = item.parentAgentId
+      ? (agentTitleById.get(item.parentAgentId) ?? item.parentAgentId)
+      : null;
 
     return (
       <View key={item.agentId} style={styles.itemCard}>
@@ -1355,12 +1713,39 @@ function TeamPanelView({
               {item.title || item.agentId}
             </Text>
 
-            {item.isCommander ? (
+            {isNestedCommander ? (
+              <View style={[styles.pillBadge, styles.pillAccent]}>
+                <Text style={styles.pillTextAccent}>
+                  {t("panel.nestedCommanderBadge")}
+                </Text>
+              </View>
+            ) : isRootCommander ? (
               <View style={[styles.pillBadge, styles.pillAccent]}>
                 <Text style={styles.pillTextAccent}>
                   {t("panel.commanderBadge")}
                 </Text>
               </View>
+            ) : isConflict ? (
+              <View style={[styles.pillBadge, styles.pillDanger]}>
+                <Text style={styles.pillTextDanger}>
+                  {t("panel.conflictBadge")}
+                </Text>
+              </View>
+            ) : isUnmanagedChild ? (
+              <>
+                <View style={[styles.pillBadge, styles.pillDisabled]}>
+                  <Text style={styles.pillTextMuted}>
+                    {t("panel.unmanagedChildBadge")}
+                  </Text>
+                </View>
+                {item.protectedFromParentArchive ? (
+                  <View style={[styles.pillBadge, styles.pillWarning]}>
+                    <Text style={styles.pillTextWarning}>
+                      {t("panel.historicalPendingBadge")}
+                    </Text>
+                  </View>
+                ) : null}
+              </>
             ) : item.roleId ? (
               <View style={[styles.pillBadge, styles.pillEnabled]}>
                 <Text style={styles.pillTextSuccess}>{item.roleId}</Text>
@@ -1429,6 +1814,18 @@ function TeamPanelView({
             ? ` · ${localizeModeLabel(item.modeId, item.modeId, locale)}`
             : ""}
         </Text>
+
+        {isNestedCommander && parentDisplay ? (
+          <Text numberOfLines={1} style={styles.mutedText}>
+            {t("panel.parentAssociationLabel", { parent: parentDisplay })}
+          </Text>
+        ) : null}
+
+        {isConflict ? (
+          <Text style={styles.errorText}>
+            {formatConflictReasonText(item.conflictReason)}
+          </Text>
+        ) : null}
 
         {worktreePath ? (
           <Text
@@ -1634,40 +2031,158 @@ function TeamPanelView({
           </Text>
         ) : null}
 
-        {/* 3-Segment Session / Workspace Team Mode Switcher */}
-        <View accessibilityRole="tablist" style={styles.segmentBar}>
-          {segmentItems.map((seg) => {
-            const selected = activeModeSegment === seg.id;
-            return (
+        {agentId && effectiveSessionKind === "nested-commander" ? (
+          <View style={styles.metaRow}>
+            <View style={[styles.pillBadge, styles.pillAccent]}>
+              <Text style={styles.pillTextAccent}>
+                {t("panel.nestedCommanderBadge")}
+              </Text>
+            </View>
+            {effectiveParentAgentId ? (
+              <Text numberOfLines={1} style={styles.mutedText}>
+                {t("panel.parentAssociationLabel", {
+                  parent:
+                    agentTitleById.get(effectiveParentAgentId) ??
+                    effectiveParentAgentId,
+                })}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Identity-aware session controls vs workspace override switcher */}
+        {agentId && effectiveSessionKind === "unmanaged-child" ? (
+          <View style={styles.noticeBox}>
+            <Text style={styles.sectionTitle}>
+              {t("panel.unmanagedChildNoticeTitle")}
+            </Text>
+            <Text style={styles.mutedText}>
+              {t("panel.unmanagedChildNoticeBody")}
+            </Text>
+            {effectiveProtectedFromParentArchive && state ? (
+              <Text style={styles.warningText}>
+                {t("panel.unmanagedChildHistoricalHint", {
+                  preset: state.activePreset.name,
+                })}
+              </Text>
+            ) : null}
+            <View style={styles.buttonRow}>
               <Pressable
-                key={seg.id}
-                accessibilityRole="tab"
-                accessibilityState={{ selected }}
-                disabled={busyAction}
-                onPress={() =>
-                  void (agentId
-                    ? handleSessionMetadata(seg.value)
-                    : handleWorkspaceOverride(seg.value))
-                }
+                accessibilityRole="button"
+                disabled={isBusyAction}
+                onPress={() => void handlePromoteNestedCommander()}
                 style={[
-                  styles.segmentBtn,
-                  selected ? styles.segmentBtnActive : null,
-                  busyAction ? styles.btnDisabled : null,
+                  styles.btn,
+                  styles.btnCompact,
+                  styles.btnPrimary,
+                  isBusyAction ? styles.btnDisabled : null,
                 ]}
               >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.segmentText,
-                    selected ? styles.segmentTextActive : null,
-                  ]}
-                >
-                  {seg.label}
+                <Icon
+                  icon={TEAM_MANAGER_ICON}
+                  size={12}
+                  color={theme.colors.accentForeground}
+                />
+                <Text style={styles.btnTextPrimary}>
+                  {isBusyAction
+                    ? t("panel.enablingNestedCommanderAction")
+                    : t("panel.enableNestedCommanderAction")}
                 </Text>
               </Pressable>
-            );
-          })}
-        </View>
+            </View>
+          </View>
+        ) : agentId && effectiveSessionKind === "conflict" ? (
+          <View style={styles.dangerBox}>
+            <Text style={styles.sectionTitle}>
+              {t("panel.conflictNoticeTitle")}
+            </Text>
+            <Text style={styles.errorText}>
+              {formatConflictReasonText(effectiveConflictReason)}
+            </Text>
+          </View>
+        ) : agentId && effectiveSessionKind === "team-member" ? (
+          <View style={styles.titleAuthBox}>
+            <Text style={styles.mutedText}>
+              {t("panel.memberSessionHint", {
+                role: effectiveRoleId ?? "member",
+              })}
+            </Text>
+            {effectiveParentAgentId ? (
+              <Text numberOfLines={1} style={styles.mutedText}>
+                {t("panel.parentAssociationLabel", {
+                  parent:
+                    agentTitleById.get(effectiveParentAgentId) ??
+                    effectiveParentAgentId,
+                })}
+              </Text>
+            ) : null}
+          </View>
+        ) : !agentId || effectiveIsCommander === true ? (
+          <>
+            <View accessibilityRole="tablist" style={styles.segmentBar}>
+              {segmentItems.map((seg) => {
+                const selected = activeModeSegment === seg.id;
+                return (
+                  <Pressable
+                    key={seg.id}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected }}
+                    disabled={isBusyAction}
+                    onPress={() =>
+                      void (agentId
+                        ? handleSessionMetadata(seg.value)
+                        : handleWorkspaceOverride(seg.value))
+                    }
+                    style={[
+                      styles.segmentBtn,
+                      selected ? styles.segmentBtnActive : null,
+                      isBusyAction ? styles.btnDisabled : null,
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.segmentText,
+                        selected ? styles.segmentTextActive : null,
+                      ]}
+                    >
+                      {seg.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {agentId && effectiveSessionKind === "nested-commander" ? (
+              <View style={styles.listGap}>
+                <View style={styles.buttonRow}>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={
+                      isBusyAction || effectiveCommanderSource === "label"
+                    }
+                    onPress={() => void handleDemoteNestedCommander()}
+                    style={[
+                      styles.btn,
+                      styles.btnCompact,
+                      isBusyAction || effectiveCommanderSource === "label"
+                        ? styles.btnDisabled
+                        : null,
+                    ]}
+                  >
+                    <Text style={styles.btnText}>
+                      {t("panel.disableNestedCommanderAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+                {effectiveCommanderSource === "label" ? (
+                  <Text style={styles.mutedText}>
+                    {t("panel.disableNestedCommanderLabelHint")}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+          </>
+        ) : null}
 
         {/* Conditional Commander Session Auto-Rename Authorization Row */}
         {titleAuthView.visible ? (
@@ -1819,12 +2334,12 @@ function TeamPanelView({
             <View style={styles.buttonRow}>
               <Pressable
                 accessibilityRole="button"
-                disabled={busyAction || isSessionRunning}
+                disabled={isBusyAction || !canReloadSession}
                 onPress={() => void handleReloadSession()}
                 style={[
                   styles.btn,
                   styles.btnCompact,
-                  busyAction || isSessionRunning ? styles.btnDisabled : null,
+                  isBusyAction || !canReloadSession ? styles.btnDisabled : null,
                 ]}
               >
                 <Icon
@@ -1840,12 +2355,12 @@ function TeamPanelView({
               {canArchiveStaleForCommander ? (
                 <Pressable
                   accessibilityRole="button"
-                  disabled={busyAction || archivingStale}
+                  disabled={isBusyAction || archivingStale}
                   onPress={() => void handleArchiveStaleSubagents()}
                   style={[
                     styles.btn,
                     styles.btnCompact,
-                    busyAction || archivingStale ? styles.btnDisabled : null,
+                    isBusyAction || archivingStale ? styles.btnDisabled : null,
                   ]}
                 >
                   <Icon
@@ -1862,9 +2377,15 @@ function TeamPanelView({
               ) : null}
             </View>
 
-            {isSessionRunning ? (
+            {effectiveAgentStatus === "running" ? (
               <Text style={styles.mutedText}>
                 {t("panel.reloadRunningHint")}
+              </Text>
+            ) : effectiveAgentStatus && !canReloadSession ? (
+              <Text style={styles.mutedText}>
+                {t("panel.reloadIdleOnlyHint", {
+                  status: t(getStatusLabelKey(effectiveAgentStatus)),
+                })}
               </Text>
             ) : null}
           </View>
@@ -1883,12 +2404,12 @@ function TeamPanelView({
             {targetCommanderId ? (
               <Pressable
                 accessibilityRole="button"
-                disabled={busyAction}
+                disabled={isBusyAction}
                 onPress={() => void handleClearAllSessionOverrides()}
                 style={[
                   styles.btn,
                   styles.btnCompact,
-                  busyAction ? styles.btnDisabled : null,
+                  isBusyAction ? styles.btnDisabled : null,
                 ]}
               >
                 <Icon
@@ -1917,14 +2438,14 @@ function TeamPanelView({
                 {targetCommanderId ? (
                   <Pressable
                     accessibilityRole="button"
-                    disabled={busyAction}
+                    disabled={isBusyAction}
                     onPress={() =>
                       void handleResetSingleSessionOverride(roleId)
                     }
                     style={[
                       styles.btn,
                       styles.btnCompact,
-                      busyAction ? styles.btnDisabled : null,
+                      isBusyAction ? styles.btnDisabled : null,
                     ]}
                   >
                     <Text style={styles.btnText}>
@@ -1953,9 +2474,13 @@ function TeamPanelView({
                 return renderAgentCard(entry.agent);
               }
               const roleDisplayName = memberNameByRoleId.get(entry.roleId);
+              const ownerDisplayName = entry.parentAgentId
+                ? (agentTitleById.get(entry.parentAgentId) ??
+                  entry.parentAgentId)
+                : null;
               return (
                 <View
-                  key={`role-group:${entry.roleId}`}
+                  key={`role-group:${entry.parentAgentId ?? "none"}:${entry.roleId}`}
                   style={styles.roleGroupBox}
                 >
                   <View style={styles.roleGroupHeader}>
@@ -1975,6 +2500,15 @@ function TeamPanelView({
                           ×{entry.agents.length}
                         </Text>
                       </View>
+                      {commanderCount > 1 && ownerDisplayName ? (
+                        <View style={[styles.pillBadge, styles.pillDisabled]}>
+                          <Text style={styles.pillTextMuted}>
+                            {t("panel.roleGroupOwnerLabel", {
+                              parent: ownerDisplayName,
+                            })}
+                          </Text>
+                        </View>
+                      ) : null}
                     </View>
                     <Text
                       style={
@@ -2108,9 +2642,10 @@ export function TeamAgentPanel({
   navigation,
 }: PluginAgentPanelProps) {
   const agentStatus = useAgent(params.agentId, (agent) => agent.status);
-  const isCommanderSession = useAgent(
+  const sessionIdentity = useAgent(
     params.agentId,
-    (agent) => !agent.background && !isSubagentLabels(agent.labels),
+    (agent) => resolveSessionIdentity(agent),
+    shallowEqualSessionIdentity,
   );
   const sessionTeamOverride = useAgent(params.agentId, (agent) => {
     const raw = agent.metadata[METADATA_KEYS.teamEnabled];
@@ -2126,7 +2661,8 @@ export function TeamAgentPanel({
       agentId={params.agentId}
       agentStatus={agentStatus}
       agentDisplaySignature={agentDisplaySignature}
-      isCommanderSession={isCommanderSession}
+      sessionIdentity={sessionIdentity}
+      isCommanderSession={sessionIdentity?.isCommander ?? null}
       sessionTeamOverride={sessionTeamOverride}
       revision={revision}
       theme={theme}

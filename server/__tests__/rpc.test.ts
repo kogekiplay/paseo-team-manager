@@ -218,7 +218,7 @@ test("legacy workspace agent payloads receive the worktree defaults", () => {
   });
 });
 
-test("agent panel prefers the session directory and accepts an explicit cwd override", async () => {
+test("agent panel prefers the session directory even with an explicit workspace cwd", async () => {
   const agentCwd = `${cwd}/excluded/place`;
   const paseo = {
     workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }) }) },
@@ -234,7 +234,7 @@ test("agent panel prefers the session directory and accepts an explicit cwd over
   assert.equal(panel.effectiveEnabled, false);
   assert.equal(panel.decisionSource, "excluded-directory");
   assert.equal(panel.activeCommanderId, undefined);
-  assert.equal((await handleWorkspaceTeamState({ ...input, cwd }, paseo, values, homeDir)).effectiveEnabled, true);
+  assert.equal((await handleWorkspaceTeamState({ ...input, cwd }, paseo, values, homeDir)).effectiveEnabled, false);
   assert.equal((await handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, values, homeDir)).cwd, cwd);
 });
 
@@ -292,17 +292,21 @@ test("archive RPC scopes by parent, deduplicates pages and keeps one matching id
     ok: true, archivedCount: 2, keptWarmCount: 1, skippedBusyCount: 1, skippedWorktreeCount: 1, failedCount: 0, error: null,
   });
   assert.deepEqual(archived.sort(), ["one-stale", "process"]);
-  assert.deepEqual(calls.map(({ filter }) => filter?.labels), Array(2).fill({ [PARENT_AGENT_ID_LABEL]: "one" }));
-  for (const input of [{}, { commanderId: "one", includeAllCommanders: true }]) {
+  assert.deepEqual(calls.slice(0, 4).map(({ filter }) => filter?.labels),
+    [{ [PARENT_AGENT_ID_LABEL]: "one" }, { [PARENT_AGENT_ID_LABEL]: "one" }, undefined, undefined]);
+  const parentsChecked = () => calls.filter(({ filter }) => filter?.labels && filter.labels[PARENT_AGENT_ID_LABEL] !== "one")
+    .map(({ filter }) => filter?.labels?.[PARENT_AGENT_ID_LABEL]).sort();
+  assert.deepEqual(parentsChecked(), archived.flatMap(id => [id, id]));
+  for (const input of [{}, { includeAllCommanders: true }]) {
     archived.length = calls.length = 0;
     assert.deepEqual(await call(input), {
       ok: true, archivedCount: 5, keptWarmCount: 2, skippedBusyCount: 2, skippedWorktreeCount: 1, failedCount: 0, error: null,
     });
     assert.deepEqual(archived.sort(), ["one-stale", "panel", "process", "review", "two-stale"]);
-    assert.deepEqual(calls.map(({ page }) => page?.cursor), [undefined, "more"]);
+    assert.deepEqual(calls.filter(({ filter }) => !filter?.labels).map(({ page }) => page?.cursor), [undefined, "more"]);
+    assert.deepEqual(parentsChecked(), archived.flatMap(id => [id, id]));
     for (const { filter, includeBackground } of calls) {
-      assert.equal(includeBackground, false);
-      assert.equal(filter?.labels, undefined);
+      assert.equal(includeBackground, true);
       assert.ok(filter?.statuses?.includes("closed"));
     }
   }
@@ -409,7 +413,7 @@ test("a cache miss waits for settings, refreshes the session once, and uses its 
         return { refresh: async () => {
           calls.push("refresh");
           return { agent: {
-            id, cwd, workspaceId: "workspace", provider: "codex", labels: {},
+            id, cwd, workspaceId: "workspace", provider: "codex", labels: {}, status: "idle",
             metadata: { [METADATA_KEYS.teamEnabled]: false },
           } };
         } };
@@ -465,4 +469,23 @@ test("v9 preview merges partial settings with the host and explicit desktopQA.en
   assert.match(preview({ strategy: "explore" }).rolePrompt!, /explore，settleMs=709/);
   assert.throws(() => preview({ frameTimeoutMs: 700 }));
   assert.equal(values.desktopQA.strategy, "fast");
+});
+
+test("malformed archive scopes cannot silently widen to host cleanup, including direct handler calls", async () => {
+  const rpc = archiveStaleSubagentsRpc;
+  const handler = registeredHandlers().get(rpc.name)!;
+  let scans = 0, archives = 0;
+  const paseo = { agents: {
+    list: async () => { scans++; return { entries: [], pageInfo: { nextCursor: null } }; },
+    ref: () => ({ archive: async () => { archives++; } }),
+  } } as unknown as HostPaseoApi;
+  for (const input of [
+    { agentId: "A" }, { includeAllCommanders: false }, { commanderId: "A", includeAllCommanders: true },
+    { commanderId: "A", extra: false }, { commanderId: undefined },
+  ]) {
+    assert.equal(rpc.input.safeParse(input).success, false);
+    assert.partialDeepStrictEqual(rpc.output.parse(await handler(input, { paseo })), { ok: false, archivedCount: 0 });
+  }
+  assert.equal(scans, 0);
+  assert.equal(archives, 0);
 });

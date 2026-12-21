@@ -1,3 +1,4 @@
+import { capabilities, notifications } from "./test-helpers.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseManagedSessionTitle } from "../../shared/session-title.ts";
@@ -64,9 +65,10 @@ function inheritedTitleFixture() {
   const tool = createRenameSessionTool(() => settings, homeDir, writer, () => "ready", turns);
   const execute = (title: string) => {
     turns.end(agent.id);
-    return tool.execute({ title }, { agent, paseo, signal: new AbortController().signal });
+    return tool.execute({ title }, { notifications, agent, paseo, signal: new AbortController().signal });
   };
   const offered = () => canOfferSessionRename({
+    capabilities,
     ...agent, agentId: agent.id, purpose: "interactive", reason: "create", tools: [], env: {}, mcpServers: {},
   }, settings, homeDir);
   const summary = async () => (await handleWorkspaceTeamState(

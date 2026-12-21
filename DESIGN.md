@@ -2,37 +2,17 @@
 
 ## 1. 背景与目标
 
-让 Paseo 新开的顶层对话（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
+让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-本插件面向 Paseo `>=0.17.1`，需要同时兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.12.0 使用 `@getpaseo/plugin@0.22.1`，daemon 和 app 均要求 Paseo `>=0.22.0`，需要同时兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
-## 2. 已验证的 Paseo 0.17.1 技术可行性与关键约束
+## 2. v0.12.0 会话身份与持久订阅
 
-以下结论均已针对 Paseo 源码与 CLI 验证：
-
-1. **所有已启用 Provider 均原生支持 `agent.open.before` 的 `appendSystemPrompt`**：
-   - **Antigravity (`agy 1.5.14`)**：实测 `agy acp --disable-telemetry` 的 `initialize` 响应明确返回 `_meta.antigravity.systemPrompt.append: true`；Paseo 内置 `plugins/antigravity-provider/server/provider.ts` 会将组合后的 `systemPrompt`（含 `appendSystemPrompt`）透传给 Antigravity ACP。
-   - **Codex (`codex-cli 0.171.0`)**：版本远高于最低要求 `0.121.0`，Paseo 会将 `pluginAppendSystemPrompt` 写入 `developerInstructions` 并支持会话更新。
-   - **Claude**：原生支持 `systemPrompt` 追加，且不污染持久化配置。
-2. **顶层指挥 vs 子智能体的精确识别**：
-   - Paseo 内部给所有子智能体自动写入标签 `PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id"`（见 `packages/protocol/src/agent-labels.ts`）。
-   - 在 `agent.open.before` 钩子中：
-     - `request.purpose === "history"` 时应跳过（Paseo 本身也忽略 history 打开的指令与工具）。
-     - `request.background === true` 时应跳过（后台 helper 不应被当成指挥）。
-     - 有非空父 ID 标签的是**子智能体**，否则是**顶层会话（指挥候选）**。v0.5.4 起，读取标签优先使用非空精确键，兼容 Lazy MCP 宿主写入的成对外层引号，不改写存储。
-     - 子智能体依次从 `paseo-team-manager.role` 标签、同名元数据和 `[advisor]` 等标题前缀识别角色，只注入对应角色指令，不注入指挥指令。
-3. **关键避坑：`notifyOnFinish` 自动唤醒机制**：
-   - 在 `packages/server/src/server/agent/create-agent/create.ts` 中，只有通过 Paseo 原生 MCP 工具 `create_agent`（`input.kind === "mcp"`）创建子智能体时，Paseo 才会自动注册 `finishSubscriptions` 实现子智能体完成后自动唤醒父指挥。
-   - **架构结论**：
-     - **主链路必须让指挥使用 Paseo 原生 MCP 工具 `create_agent` / `send_agent_prompt`** 建小弟与派发任务（从而完整复用原生 `notifyOnFinish`、Subagents 轨道、消息队列 `steer`/`interrupt`）。
-     - **完成回调保持单向「父等子」**。指挥派发时传 `notifyOnFinish: true`。子智能体输出最终汇报并结束本轮后，Paseo 自动将结果送达指挥。子智能体若确需用 `send_agent_prompt` 主动向父会话报告进度、阻塞或提问，必须显式传 `notifyOnFinish: false`。仅含确认或收尾且无新任务的消息直接结束，避免双向回声循环。
-     - 插件在 `agent.open.before` 中：
-       1. 向指挥注入清晰、精确的团队编排 `appendSystemPrompt`（含精确的 `provider`、`settings.modeId`、`settings.thinkingOptionId`、`settings.features` 与 `labels` 模板）。
-       2. 向指挥挂载 `team_get_roster` 和 `team_update_member_model`，分别用于查询实时名册与同步计划，以及按用户要求保存当前指挥会话的成员模型覆盖。
-       3. 通过 `agent.create.before`，在启用范围内根据新会话自身的显式角色 metadata 补齐缺省参数。父会话的覆盖由指挥从实时名册读取，并通过原生 `create_agent` 参数传递。
-       4. 在 `agent.open.before` 中识别子智能体的角色后，自动追加该角色的专属规范与回报格式。
+1. **身份判定**。共享纯函数 `resolveSessionIdentity` 优先排除后台会话。非空 `parentAgentId` 与 `paseo.parent-agent-id` 冲突时返回 `parent-mismatch`。读取标签兼容带成对引号的键。无父级为顶层指挥。有父级时，角色依次取 role 标签、role 元数据、标题的 `[role]` 前缀。指挥信号取 kind 标签或元数据，去掉首尾空白并忽略大小写。两种信号并存时返回 `role-and-commander-conflict`。冲突一律停用团队权限。
+2. **显式创建下级指挥**。父指挥用原生 `create_agent`，传入 `{"title":"发布协调","labels":{"paseo-team-manager.kind":"commander","paseo-team-manager.preset":"default-fullstack"}}`。父 ID 由宿主写入，模板标签可省略。禁止同时指定角色或角色标题前缀。自定义成员角色 `commander` 仍有效。跨工作区、标题含“指挥”、单独的启用标志均不能晋升无角色子会话。历史无角色子会话同时带有显式启用和模板时保留，等待用户确认。
+3. **单向持久订阅**。仅父订阅直属子会话，挂接默认 `subscribe=true`，复用先调用 `subscribe_agent`，`send_agent_prompt` 发信不改订阅。同批连派后结束本轮，等待 Paseo 通知已订阅的指挥。禁止轮询、反向订阅和另发回执。子会话仅在报告进度、阻塞或询问时主动联系指挥。派发以注入名册和 `team_get_roster` 为准，无需查询 `list_profiles`。`recommendedTitlePrefix` 仅用于拼装标题，不能原样传整个模板给 `create_agent`。
 4. **插件热更新与防卡死约束**：
    - 在 `agent.open.before` 中**禁止** `await` 对当前正在打开的 agent 执行 `setMetadata` / `setLabels` / 修改配置（会导致死锁超时）；如需写入必须 fire-and-forget（`void ...catch(...)`）。
    - 修改 `agent.open.before` 或重载插件后，已有会话自动标记 stale，下次空闲发消息前自动重开生效；**绝对不要重启 Paseo daemon**。
@@ -78,7 +58,7 @@
 
 ## 4. 默认团队预设与推荐角色
 
-### 4.1 指挥（Commander / 顶层对话本身）
+### 4.1 顶层与下级指挥（Commander）
 
 - **职责**：统筹当前工作区项目；理解需求、调研范围、拆解模块、制定接口契约、派发任务给子智能体、验收测试与 diff、向用户汇报。
 - **红线（可配置）**：**指挥默认不直接修改项目业务代码**（允许只读检查、查看 diff/日志、跑只读诊断或验收命令），所有代码编写与修改交由对应小弟完成。
@@ -161,7 +141,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.11.1 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
+    - v0.12.0 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -190,10 +170,12 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 - `shared/contracts.ts`：
   - 插件 RPC 契约（`defineRpc`）：
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
-    - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。工作区视图恰有一个活跃指挥时返回 `activeCommanderId` 和该会话的覆盖。
+    - `getSessionTeamStateRpc`（`team.session_state`）按 `agentId` 直接刷新，可带 `workspaceId` 和 `cwd` 作为缺省值。返回扁平的 `sessionKind`、角色和指挥来源、冲突原因、归档保护、父 ID、有效策略与显式设置、模板、历史确认、待重载及能力摘要。读直接父标题限 500 ms，失败为 `null`。目标不存在或已归档时读取失败。无打开记录时 `capabilities` 为 `null`。
+    - `setSessionTeamModeRpc`（`team.set_session_mode`）按会话串行，直接刷新后验证身份。合法指挥可选 `auto` 清除会话开关与模板、`off` 关闭、`preset` 启用指定有效模板，均保留身份。无管理子会话仅可 `enable_nested_commander`，同时写入 kind、启用和指定或当前有效模板。`disable_nested_commander` 清除这三项，标签管理返回 `label-managed` 并建议关闭。失败返回 `ok: false`、`reason` 与 `error`。写后复核，仍为空闲且身份符合预期才重载单一目标，其他情形保留 `pendingReload` 和 `reloadRequired`。前端单会话重载统一传 `{ agentId, action: "reload_if_idle" }`。队列内刷新，非空闲返回 `agent-busy`，重载失败返回 `reload-failed`，均保留 `reloadRequired: true`。此操作不写 metadata。两个 RPC 都不扫描工作区或拉取模型目录。
+    - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。指定会话时优先使用自身目录。工作区视图仅按本地活跃指挥推断，唯一时返回 `activeCommanderId`、完整生效模板、覆盖和解析后的成员。下级指挥保留真实父 ID，归属独立。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
     - `setSessionTitleManagementRpc`（`team.set_session_title_management`）只接收 `{ agentId, enabled }`，返回授权状态、当前标题、管理基准、能力可用性、`ok`、`error`、`reloaded` 与 `reloadRequired`。`team.workspace_state` 在能确定活跃指挥时提供可选的 `sessionTitleManagement` 摘要，并用 `capabilityReason` 解释不可用的原因。
-    - `archiveStaleSubagentsRpc`（`team.archive_stale_subagents`）使用 `ArchiveStaleSubagentsInput` 和 `ArchiveStaleSubagentsOutput`。传入非空 `commanderId` 仅处理该指挥的直属子会话。省略 ID 或设置 `includeAllCommanders: true` 扫描全宿主机，后者优先。
+    - `archiveStaleSubagentsRpc`（`team.archive_stale_subagents`）使用 `ArchiveStaleSubagentsInput` 和 `ArchiveStaleSubagentsOutput`。传入非空 `commanderId` 仅处理该指挥的直属子会话。全宿主机只接受 `{ includeAllCommanders: true }` 或兼容旧调用的 `{}`。严格拒绝未知键、无 ID 的 false 和同时指定 ID 与全量的请求。
     - `reloadIdleSessionsRpc`（`team.reload_idle_sessions`）供全局团队管理设置页显式调用。输入为 `{}`，作用范围覆盖当前宿主机所有工作区，包括团队外会话。
     - `previewCommanderPromptRpc`（`team.preview_prompt`）同时预览指挥和指定角色的指令。可选 `desktopQA` 是无默认值的局部补丁，按字段合并并重新校验超时。开关优先级依次为 `desktopQA.enabled`、旧请求字段 `enableFreefallMcp`、宿主值，显式 `false` 生效。预览不写回设置。
     - `ResolvedModelSpec` 统一描述解析后的池成员。工作区状态、预览、实时名册和名册快照中的 `poolModels` 以当前首选为第一项。旧负载缺少该字段时解析为 `[]`。
@@ -208,7 +190,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
     - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
-  - `shared/__tests__/prompt-builder.test.ts` 固定默认全栈预设、工作目录和工作区 ID。v0.10.1 顾问和运维双模型池均就绪时，若 Astra 最高支持 `xhigh`，指挥提示词为 2,178 字符（3,810 UTF-8 字节）。若支持 `max`，顾问单列模型参数，提示词为 2,277 字符（3,897 字节）。无 Helium 时仍分别限制为 2,100 和 2,160 字符，运维双模型池最多增加 117 字符。目录为空、调用方为 Antigravity 时，合并指引使提示词从 2,413 字符降至 1,739 字符（上限 1,900）。后端子提示词从 652 字符（1,491 字节）降至 484 字符（1,077 字节）。额外指令、会话覆盖和同步计划按需完整追加。
+  - v0.12.0 保留 Freefall 关闭时的长度预算。单模型 Astra xhigh 最多 2,100 字符，max 最多 2,160，运维双模型最多增加 117。空目录最多 1,900，后端子提示词最多 500，空目录名册结构化结果小于 5,900。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -218,13 +200,14 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 - 自动匹配在直连和 `auto/` 路由中按数字版本择新，同版本优先精确 ID。Helium 先匹配 `gemini-helium`，再按 `gemini-4-helium` 匹配版本化家族。`explorer`、`scene-scout`、`exporter` 在 Antigravity 上均优先匹配 Helium，其次 `gemini-4-argon`。`pickCatalogDefaultModel` 与 `isAntigravityNativeModel` 均排除 `gemini-3.8-flash` 和所有 Gemini Hydrogen 版本（包括 `gemini-4-hydrogen`、`gemini-hydrogen`）。目录仍提供的显式固定模型继续生效。
 - 显式模型在同一就绪提供方缺失或不可选时，按家族匹配可用版本。自定义路由优先本前缀，其次尝试直连和 `auto/`。替换槽位清空 `modeId`，仅保留新模型支持的思考等级。目录控件只校验实际采集的默认模型，其他模型保留显式特性。重复目标优先保留精确槽位，多个替换目标相同时保留第一个。有效池包含替换时返回 `fallback-host`，通过 `fallbackReason` 说明原模型与替换模型。仅丢弃不可用槽位且仍有精确匹配时返回 `explicit`。
 - `server.addHook("agent.create.before", ...)`:
-  - 0.18.x 按请求 `workspaceId` 判定策略。0.17.1 缺省时使用目录政策。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
+  - 直接读取请求 `workspaceId` 判定策略，排除显式指挥和冲突身份。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:
   - 跳过 `purpose === "history"` 与 `background === true`。
   - 指挥和子智能体分支均将宿主的 `hostPlatform`、`desktopQA` 和兼容镜像传给提示词构建函数。开关开启时，仅给带可信角色标签或角色元数据的操作员子会话追加 `team_desktop_qa_lock`。标题回退只用于恢复提示词。插件沿用宿主已有的桌面工具与权限。
-  - 通过 `readLabelValue` 读取非空父 ID 标签来判断是否为子智能体。钩子与名册共用标签容错，宿主 API 的子智能体列表过滤仍使用原生父 ID 键。
-    - **若是子智能体**：按角色标签、元数据、标题前缀的优先级追加专属指令。无本地使能且未显式关闭时，最多等待 500 毫秒读取父指挥并继承使能。预设依次取子标签、父指挥配置和子会话有效配置。子角色提示无需目录。
-    - **若是顶层指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 全局 `autoApplyToNewTopLevelAgents`）。
+  - 按实例缓存会话身份和 `request.capabilities`。独立检查 `tools`、`disabledTools` 和 `appendSystemPrompt`，跳过受限部分并记录原因。按会话记录配置代次与已打开代次，只有匹配当前配置的打开事件可确认该代次。重载期间由 `reload()` 的完成结果确认，失败保持待重载。关闭清理打开缓存，归档或卸载清理代次。所有前台轮次登记改名令牌，子会话的 QA 轮次同步记录，不等待身份查询。租约必须绑定服务端活跃轮次，申请时独立读取成员、直属指挥、成员三次快照，角色或归属变化即拒绝。
+  - 使用统一身份分支。名册和写操作实时刷新核验，避免依赖缺少标签的工具上下文。名册拉取目录后再核验身份与团队使能。A → B → C 中，B 为下级指挥时 C 的容量、漂移和归档仅归 B。
+    - **若是团队成员**：按角色标签、元数据、标题前缀的优先级追加专属指令。未显式关闭且本地未启用或缺少有效模板标签时，最多等待 500 毫秒读取直接父指挥，不再递归。成员提示词与单会话状态共用模板解析，依次取有效子标签、成员元数据、直属父指挥配置、工作区和默认模板。子角色提示无需目录。
+    - **若是顶层或下级指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 下级默认开启，顶层遵从 `autoApplyToNewTopLevelAgents`）。模板依次取有效的会话元数据、标签、工作区覆盖和默认模板。下级指挥只使用自身配置。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载以下两个基础工具。满足会话授权条件时额外挂载 `team_rename_session`。
         - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
@@ -240,8 +223,8 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 | `active` | 继承全局授权且尚无基准，或授权有效且当前标题与基准一致。 |
 | `paused_external` | 手动或其他外部改名导致标题与基准不符。工具拒绝覆盖，用户可重新授权接受当前标题，或直接撤权。 |
 
-1. **授权与撤权**。RPC 严格校验输入，按指挥 ID 串行写入。设置就绪后核实活跃顶层指挥。开启或恢复时，先用 `isSessionTitleTeamEnabled` 校验团队模式，工作区显式禁用时拒绝授权。探测同宿主 CLI 后复查设置，保存当前标题作为基准，标题本身不变。全局改名开启时记录来源为 `global`，关闭时为 `session`。撤权跳过团队模式和 CLI 检查，全局改名开启时写入 `disabled: true` 防止重新继承，关闭时将授权键置为 `null`。写入后仅对再次确认为空闲的活跃指挥调用 `reload()`。未重载时返回 `reloadRequired: true`，保留已写入的授权变更。
-2. **工具范围**。只为已授权、团队模式生效且 CLI 可用的前台交互式顶层指挥提供 `team_rename_session`。调用时机写在工具描述中，Commander 的 `appendSystemPrompt` 增量为 0 字节。工具只接受 `{ title }`，从调用上下文取得目标会话。标题规范化为单行，拒绝空值、角色前缀、非法控制字符及超过 200 个 UTF-16 码元的标题。每轮最多成功改名一次。
+1. **授权与撤权**。RPC 严格校验输入，按指挥 ID 串行写入。设置就绪后核实活跃的顶层或下级指挥。开启或恢复时，先用 `isSessionTitleTeamEnabled` 校验团队模式，工作区显式禁用时拒绝授权。探测同宿主 CLI 后复查设置，保存当前标题作为基准，标题本身不变。全局改名开启时记录来源为 `global`，关闭时为 `session`。撤权跳过团队模式和 CLI 检查，全局改名开启时写入 `disabled: true` 防止重新继承，关闭时将授权键置为 `null`。写入后仅对再次确认为空闲的活跃指挥调用 `reload()`。未重载时返回 `reloadRequired: true`，保留已写入的授权变更。
+2. **工具范围**。只为已授权、团队模式生效且 CLI 可用的前台交互式顶层或下级指挥提供 `team_rename_session`。调用时机写在工具描述中，Commander 的 `appendSystemPrompt` 增量为 0 字节。工具只接受 `{ title }`，从调用上下文取得目标会话。标题规范化为单行，拒绝空值、角色前缀、非法控制字符及超过 200 个 UTF-16 码元的标题。每轮最多成功改名一次。
 3. **宿主校验与回读**。`server/session-title.ts` 用 SDK 的 `execCommand` 分参数调用 CLI，关闭 shell。先用 `daemon status` 核对 `serverId` 和守护进程可用性，探测限时 5 秒，按 Paseo home 与宿主缓存成功结果 60 秒、失败结果 15 秒。工具在探测前后核实运行中的指挥、授权和标题，使用相同的 `--home` 执行一次 `agent update --name`，限时 8 秒，不自动重试。回读确认新标题后才更新基准。CLI 无原子条件写入，最后一次检查与实际改名之间仍可能发生并发编辑。
 
 #### v0.8.1 按宿主机平台分配 QA 通道
@@ -285,7 +268,7 @@ v0.10.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **派发与互斥**。指挥调用 `team_get_roster` 获取 `desktopQaDispatch` 和 `desktopQa`。摘要包含 `hostPlatform`、`state`、`queueLength`、`ownedByCurrentTeam`、`occupiedByOtherWorkspace`、`strategy`、`settleMs`、`reuseWorkflows`、`axAdapterAvailable`，不暴露其他团队身份、租约或路径。实时回退快照缺少协调器，仅展示平台与策略，标注占用未知，不生成派发计划。时间线通过 `markdownText` 保留平台说明。按实时 `availableSlots` 复用匹配的空闲 QA 或只新建一名，桌面忙时原 QA 排队。满槽或容量未知则等待。同一目标和授权的整条业务流不可按检查点拆分。
 
-`team_desktop_qa_lock` 对外提供单个严格对象，内部按 14 个 action 判别并检查额外字段。每次调用重查缓存、宿主角色、父会话及团队使能。无效输入最多回显五个脱敏路径和简短错误。协调器只约束本插件实例内配合协议的会话。用户、其他进程与其他实例仍能影响桌面，持有租约也要独立确认空闲。
+`team_desktop_qa_lock` 对外提供单个严格对象，内部按 14 个 action 判别并检查额外字段。敏感操作始终刷新操作者及直接父级，要求可信角色、父级活跃且为团队模式已启用的合法指挥。标题回退仅恢复提示词，撤权不阻断释放或清理。无效输入最多回显五个脱敏路径和简短错误。协调器只约束本插件实例内配合协议的会话。用户、其他进程与其他实例仍能影响桌面，持有租约也要独立确认空闲。
 
 1. **租约**。`acquire` 按跨工作区 FIFO 非阻塞申请。`status` 返回等待位置与 `retryAfterMs` 或持有者的随机令牌和递增代数。票据 10 分钟无活动失效，租约 120 秒，每 30 秒 `renew`。持有时每 15 秒检查活跃性，刷新上限 1 秒，异步完成后重新比较代数。空闲停止定时器。`QaResourceLock` 在同一宿主协调桌面和设备。直连用 `device_acquire` / `device_release`，桌面驱动模拟器用 `acquire` 同传 `channel` 与明确的 `deviceId` 原子申请两把锁。异常回收后须确认空闲，设备处于 recovering 时以 `idleConfirmed` 显式恢复。
 2. **发现与预检**。先查 `freefall_tasks` 排除活动任务与未知命令，再用 `freefall_observe` 核对 Private mode、后台模式、目标应用、页面、合成标记和权限。通过 Freefall 观察网页时须使用独立浏览器且只打开一个已选中目标标签。空帧、整屏隐私、错误或无关目标、Freefall 未运行、用户接管均阻塞。`prepare_plan` 接收场景、预检、`discovery.routes[]` 和可选 `workflowTarget` 或 `semanticPlan`。直连、Magpie 及 `run_code` 的明确同名工具按 `routeId + sessionIdentity` 分组。旧的无会话列表按传输方式隔离。无法拼凑不同组的工具。服务端按 QA 身份和当前轮次读取 Paseo canonical 时间线，固定 epoch、路由和序号。仅接受可核对的官方调用和结果，拒绝以 `run_code` 输出或 Agent 自报记录作证。Freefall 运行、客户端连接、后台模式、非 dry-run、权限和 Private 目标均须核实，麦克风及语音快捷键仅告警。
@@ -319,15 +302,16 @@ v0.10.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 - 新会话覆盖记录基础成员的模型配置指纹。设置页修改或恢复默认后，当前基础配置指纹与记录不符的覆盖从生效预设中剔除。v0.3.0 中没有指纹的旧覆盖继续有效，直到重置或重新写入。
 - 生效的会话覆盖把该角色锁定为单模型。清除覆盖后恢复完整模型池，候选配置与顺位参与有序模型池的指纹。
 - 指挥每次派发前通过 `team_get_roster` 获取修改后的设置和同步计划。指挥打开或恢复时，钩子以最多 1 秒的预算读取其存活子智能体，只将非忙碌实例的偏移计划写入当次打开的指令。查询期间若运行时配置再次变化，指挥使用实时名册重新取得计划。
-- Paseo 0.17.1 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
+- Paseo 的 `reload()` 能取消运行轮次。空闲检查和重载之间也可能开始新轮次。静默重载需要宿主提供原子的空闲检查与重载能力，现有会话通过每次派发前的实时查询获取更新。
 
 #### v0.9.0 子智能体归档
 
-- **触发与回收**。设置有效且全局团队模式和自动归档均开启时，`agent.open.before` 在顶层指挥启用团队模式后异步调度，使用打开请求避免恢复期间列表仍显示 `closed`。非后台子智能体的 `agent.turn.after` 先释放本轮桌面租约，再按父 ID 调度。每位指挥最多一个在途任务，完成后冷却 30 秒。钩子不等待清理结果。设置失效、关闭自动清理、同步配置变化或卸载会取消待执行的归档并清理计时器。
-- **范围**。手动 RPC 与自动任务共用 `server/tools.ts` 的分页扫描器。每页 200 条，按 ID 去重，忽略后台和已归档会话。全宿主机扫描按 `paseo.parent-agent-id` 分组，父会话已关闭或缺失仍可手动处理 `closed` 子会话。仅对启用团队模式的活跃指挥按其预设、会话覆盖和提供方目录计算空闲实例的同步状态。
+- **触发与回收**。设置有效且全局团队模式和自动归档均开启时，`agent.open.before` 在任一合法指挥启用团队模式后异步调度，使用打开请求避免恢复期间列表仍显示 `closed`。非后台子智能体的 `agent.turn.after` 先结束改名令牌与 QA 轮次，再按缓存身份判断。缓存缺失最多等 500 毫秒刷新。仅确认是直属成员或无管理子会话时才按父 ID 调度。每位指挥最多一个在途任务，完成后冷却 30 秒。钩子不等待清理结果。设置失效、关闭自动清理、同步配置变化或卸载会取消待执行的归档并清理计时器。修改单个指挥的团队模式会取消该指挥的在途自动清理。
+- **范围**。手动 RPC 与自动任务共用 `server/tools.ts` 的分页扫描器。每页 200 条，按 ID 去重，跳过已归档会话。后台会话仅用于保护父链。全宿主机扫描按 `paseo.parent-agent-id` 分组，父会话已关闭或缺失仍可手动处理 `closed` 子会话。仅对启用团队模式的活跃指挥按其预设、会话覆盖和提供方目录计算空闲实例的同步状态。
+- **归档防线**。Paseo 0.22.1 会递归归档同工作区无打开标签页的后代，跨工作区或有打开标签页的后代会解除归属。自动、手动清理和名册建议均只选择叶节点。索引逐条标记所有未归档会话的父节点，覆盖每层祖先。选择器优先跳过 `protectedFromParentArchive` 或 `hasLiveChildren`。定向清理和全量清理都保留下级指挥、身份冲突与待确认历史会话。归档与模式切换共用目标 ID 写队列，在队列内复核身份、归属、状态、快照、取消和 QA 锁，并再次分页确认没有存活直属子会话。查询失败时跳过该候选。
 - **判定**。`shared/subagent-hygiene.ts` 的 `selectSubagentsToArchive` 保护 `running`、`initializing`、`error`、桌面锁持有者和 FIFO 等待者。自动模式给 `closed` 会话 5 分钟宽限，按 `updatedAt` 计时，缺失或无效按旧记录处理。手动模式立即纳入，包括无角色的临时会话。仅归档会话，不删除 Git worktree 文件。
 - **复用顺序**。外部工作区的 `idle` 以及缺少角色标签和元数据的 `idle` 均保留。其余按小写角色分组，依次优先 `in-sync` 或无同步信息、`update-in-place`、`replace-provider` 或 `unresolved`。同级按更新时间降序、ID 升序排列。每组保留首个，旧提供方被更高优先级实例取代时标记 `superseded-provider`，其余多余副本标记 `surplus-idle`。
-- **执行与计数**。读完所有页才执行，最多 4 个并发归档。每条调用 `ref.archive()` 前重查锁与可用的 `ref.refresh()` 快照，刷新失败或无快照时跳过。宿主没有刷新接口时沿用列表。刷新与归档之间仍存在竞态。返回 `archivedCount`、`keptWarmCount`、`skippedBusyCount`、`skippedWorktreeCount` 和 `failedCount`。分页失败时各计数为零。单条失败继续处理其余候选，`ok` 为 `false` 并由 `error` 返回首条格式化错误，成功时为 `null`。
+- **执行与计数**。读完所有页才执行，最多 6 个并发归档。每条调用 `ref.archive()` 前重查锁与可用的 `ref.refresh()` 快照，刷新失败或无快照时跳过。没有刷新接口时跳过。刷新与归档之间仍存在竞态。返回 `archivedCount`、`keptWarmCount`、`skippedBusyCount`、`skippedWorktreeCount` 和 `failedCount`。分页失败时各计数为零。单条失败继续处理其余候选，`ok` 为 `false` 并由 `error` 返回首条格式化错误，成功时为 `null`。
 - **名册与客户端**。`team_get_roster` 复用一次含 `closed` 的扫描，结构化名册和容量仍只含存活的团队子会话。按手动策略得到候选时，文本末行提示总数及前 8 个 ID 和原因。第二阶段由设置页接入自动开关和全宿主机操作，团队面板仅在明确指挥 ID 时发起单指挥请求，避免空对象扩大范围。
 
 #### v0.8.2 一键重载全部空闲会话

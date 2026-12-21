@@ -2362,8 +2362,16 @@ describe("concurrency preservation, slot counting, subagent grouping, and worktr
       frontend: { runningCount: 0, idleCount: 1, totalActiveCount: 1 },
     });
 
-    assert.deepEqual(computeRoleSlotCounts(agents), {
-      backend: { runningCount: 3, idleCount: 1, totalActiveCount: 5 },
+    // Multiple commanders present with no selected commander -> never mixes capacities across commanders.
+    assert.deepEqual(computeRoleSlotCounts(agents), {});
+    assert.deepEqual(computeRoleSlotCounts(agents, null), {});
+
+    // Single commander present with no commanderId still aggregates that commander's direct children.
+    const singleCommanderAgents = agents.filter(
+      (agent) => agent.agentId !== "cmd-2" && agent.parentAgentId !== "cmd-2",
+    );
+    assert.deepEqual(computeRoleSlotCounts(singleCommanderAgents), {
+      backend: { runningCount: 2, idleCount: 1, totalActiveCount: 4 },
       frontend: { runningCount: 0, idleCount: 1, totalActiveCount: 1 },
     });
   });

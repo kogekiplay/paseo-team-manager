@@ -1,3 +1,4 @@
+import { commanderSnapshot, capabilities, createScope, notifications } from "./test-helpers.ts";
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { homedir } from "node:os";
@@ -5,7 +6,7 @@ import { test } from "node:test";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import {
-  clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, setSessionTitleManagementRpc,
+  getSessionTeamStateRpc, setSessionTeamModeRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, setSessionTitleManagementRpc,
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { createSettingsCache } from "../settings-cache.ts";
@@ -89,7 +90,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   });
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
-    "team.desktop_qa_status", "team.provider_catalog", "team.provider_controls", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
+    "team.desktop_qa_status", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
     "team.set_session_title_management", "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
@@ -138,6 +139,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   const call = (name: string, input: unknown) => fixture.handlers.get(name)!(input, { paseo });
   assert.deepEqual(await call("team.desktop_qa_status", {}), { enabled: false });
   const open = {
+    capabilities,
     agentId: "root", workspaceId: "workspace", provider: "codex", cwd, reason: "create", purpose: "interactive",
     title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
   };
@@ -153,6 +155,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.doesNotMatch(childOpen.appendSystemPrompt[0], /team_get_roster|team_update_member_model/);
   assert.deepEqual(listingCalls, [false, false]); // Drift and automatic cleanup both exclude background work.
   const createResult = await fixture.hooks.get("agent.create.before")!({ request: {
+    ...createScope,
     config: { provider: "codex", cwd, title: "[backend] task" },
     metadata: { [METADATA_KEYS.roleId]: "backend" },
   } }, { paseo });
@@ -231,6 +234,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.ok(rosterTool);
   const rosterQuery = { agentId: open.agentId, callId: "roster-call", timestamp: new Date().toISOString() };
   const rosterResult = await rosterTool.execute({}, {
+    notifications,
     agent: {
       id: open.agentId, workspaceId: open.workspaceId, parentAgentId: null, provider: open.provider,
       cwd: open.cwd, title: open.title, background: open.background, metadata,
@@ -294,11 +298,13 @@ test("a subscription's early invalid event does not discard a valid initial read
   assert.deepEqual(cache.getSettings(), values);
 });
 
-const createRequest0171: PluginHookRequests["agent.create.before"] = {
+const createRequest: PluginHookRequests["agent.create.before"] = {
+  ...createScope,
   config: { provider: "codex", cwd },
   metadata: { [METADATA_KEYS.roleId]: "backend" },
 };
 const interactiveOpen: PluginHookRequests["agent.open.before"] = {
+  capabilities,
   agentId: "commander", workspaceId: "workspace", provider: "codex", cwd, reason: "resume", purpose: "interactive",
   title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
 };
@@ -315,7 +321,7 @@ test("both waiting hooks skip invalid initial settings and recover on a valid su
       providers: { snapshot: async () => { catalogCalls++; return { generatedAt: snapshotDate, entries: [] }; } },
       agents: { list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) },
     } as unknown as PaseoApi;
-    const create = () => fixture.hooks.get("agent.create.before")!({ request: createRequest0171 }, { paseo });
+    const create = () => fixture.hooks.get("agent.create.before")!({ request: createRequest }, { paseo });
     const open = () => fixture.hooks.get("agent.open.before")!({ request: interactiveOpen }, { paseo });
     assert.equal(await create(), undefined);
     assert.equal(await open(), undefined);
@@ -328,7 +334,7 @@ test("both waiting hooks skip invalid initial settings and recover on a valid su
   }
 });
 
-test("0.17.1 and 0.18.x create requests scope defaults before fetching the catalog", async (t) => {
+test("0.22.1 create requests scope defaults before fetching the catalog", async (t) => {
   const fixture = createServerFixture(async () => ({
     status: "ready", revision: "1",
     values: parseTeamSettings({ workspaceOverrides: { off: { enabled: false }, on: { enabled: true } } }),
@@ -341,20 +347,19 @@ test("0.17.1 and 0.18.x create requests scope defaults before fetching the catal
   } } as unknown as PaseoApi;
   const create = (request: unknown) => fixture.hooks.get("agent.create.before")!({ request }, { paseo });
   const open = (request: unknown) => fixture.hooks.get("agent.open.before")!({ request }, { paseo });
-  const createRequest0182 = { ...createRequest0171, workspaceId: "off" };
-  assert.equal(await create(createRequest0182), undefined);
-  assert.equal(await create({ ...createRequest0171, config: { ...createRequest0171.config, workspaceId: "off" } }), undefined);
-  assert.equal(await create({ ...createRequest0171, metadata: { [METADATA_KEYS.roleId]: "  " } }), undefined);
+  const disabledRequest = { ...createRequest, workspaceId: "off" };
+  assert.equal(await create(disabledRequest), undefined);
+  assert.equal(await create({ ...createRequest, metadata: { [METADATA_KEYS.roleId]: "  " } }), undefined);
   assert.equal(await open({ ...interactiveOpen, workspaceId: "off" }), undefined);
   assert.deepEqual(snapshots, []);
-  const otherWorkspace = { ...createRequest0182, workspaceId: "on", config: { ...createRequest0171.config, workspaceId: "off" } };
+  const otherWorkspace = { ...disabledRequest, workspaceId: "on", config: { ...createRequest.config, workspaceId: "off" } };
   assert.equal((await create(otherWorkspace) as typeof otherWorkspace).workspaceId, "on");
-  assert.equal((await create(createRequest0171) as typeof createRequest0171).config.model, "auto/gpt-6.2-sol");
+  assert.equal((await create(createRequest) as typeof createRequest).config.model, "auto/gpt-6.2-sol");
   assert.deepEqual(snapshots, [cwd]);
   fixture.updateSettings({ status: "ready", revision: "2", values: parseTeamSettings({ enforceMemberDefaultsOnCreate: false }) });
-  assert.equal(await create({ ...createRequest0171, config: { ...createRequest0171.config, cwd: "/other" } }), undefined);
+  assert.equal(await create({ ...createRequest, config: { ...createRequest.config, cwd: "/other" } }), undefined);
   fixture.updateSettings({ status: "ready", revision: "3", values: parseTeamSettings({ enabled: false }) });
-  assert.equal(await create({ ...createRequest0171, config: { ...createRequest0171.config, cwd: "/other" } }), undefined);
+  assert.equal(await create({ ...createRequest, config: { ...createRequest.config, cwd: "/other" } }), undefined);
   assert.equal(await open({ ...interactiveOpen, cwd: "/other" }), undefined);
   assert.deepEqual(snapshots, [cwd]);
 });
@@ -394,7 +399,7 @@ test("children inherit parent enablement and preset through a bounded lookup wit
   for (const id of ["rejected", "stalled"]) {
     assert.equal(await open({ ...request, labels: { ...request.labels, [PARENT_AGENT_ID_LABEL]: id } }), undefined);
   }
-  assert.deepEqual(parentIds, ["parent", "parent", "rejected", "stalled"]);
+  assert.deepEqual(parentIds, ["parent", "parent", "parent", "rejected", "stalled"]);
 });
 
 test("cache subscriptions start after the first read and only report changed ready values", async () => {
@@ -426,6 +431,7 @@ test("opening commanders discard a drift snapshot if scheduling settings change 
   const changed = parseTeamSettings(initial);
   changed.presets[0].members[0] = { ...changed.presets[0].members[0], provider: "codex", model: "other" };
   const request = {
+    capabilities,
     agentId: "root", workspaceId: "workspace", provider: "codex", cwd, reason: "resume", purpose: "interactive",
     title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
   };
@@ -493,11 +499,12 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   }));
   const [a, b, c] = agents;
   const paseo = { agents: { ref: (id: string) => ({ refresh: async () => ({
-    agent: { ...agents.find((agent) => agent.id === id), status: "running" },
+    agent: id.startsWith("parent-") ? commanderSnapshot(id) : { ...agents.find((agent) => agent.id === id), status: "running" },
   }) }) } } as unknown as PaseoApi;
   const hook = (name: string, payload: object) => fixture.hooks.get(name)!(payload, { paseo });
   const open = async (agent: typeof a) => {
     const result = await hook("agent.open.before", { request: {
+      capabilities,
       ...agent, agentId: agent.id, reason: "create", purpose: "interactive", tools: [], env: {}, mcpServers: {},
     } }) as { tools: AgentToolDefinition[] };
     return result.tools;
@@ -505,7 +512,7 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   const [desktop] = await open(a);
   assert.equal(desktop.name, "team_desktop_qa_lock");
   const call = async (agent: typeof a, input: object = { action: "status" }) => {
-    const result = await desktop.execute(input, { agent, paseo, signal: new AbortController().signal });
+    const result = await desktop.execute(input, { notifications, agent, paseo, signal: new AbortController().signal });
     return result.structuredContent as { status: string; reason?: string; turnId: string };
   };
   const acquire = { action: "acquire", scenarioId: "test" };
@@ -521,6 +528,8 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   assert.equal((await call(c)).status, "held");
   await hook("agent.archive.after", { agent: c });
   assert.equal((await call(c)).status, "idle");
+  for (const agent of agents) assert.equal((await call(agent, acquire)).reason, "missing-turn-id");
+  await hook("agent.turn.before", { agent: a, turnId: "new-A" });
   assert.equal((await call(a, acquire)).status, "held");
   fixture.updateSettings({ status: "invalid", revision: "1-bad", error: "invalid" });
   assert.equal((await call(a, acquire)).reason, "desktop-qa-disabled");
@@ -533,6 +542,7 @@ test("one host contribution coordinates QA across workspaces, turn end, close, a
   assert.equal((await call(a)).reason, "desktop-qa-disabled");
   fixture.updateSettings({ status: "ready", revision: "3", values });
   assert.equal((await call(a)).status, "idle");
+  await hook("agent.turn.before", { agent: b, turnId: "new-B" });
   assert.equal((await call(b, acquire)).status, "held");
   assert.equal((await call(a, acquire)).status, "queued");
   await dispose();
@@ -557,15 +567,17 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
     providers: { snapshot: async () => ({ generatedAt: snapshotDate, entries: [] }) },
     agents: {
       list: async ({ filter }: { filter: { statuses: string[]; labels: Record<string, string> } }) => {
-        if (!filter.statuses.includes("closed")) return { entries: [], pageInfo: { nextCursor: null } };
+        if (!filter.labels || !filter.statuses.includes("closed")) return { entries: [], pageInfo: { nextCursor: null } };
         const parent = filter.labels[PARENT_AGENT_ID_LABEL];
+        if (parent.endsWith("-old")) return { entries: [], pageInfo: { nextCursor: null } };
         scans.push(parent);
         if (parent === "commander") await blocked;
         if (parent === "failed") throw new Error("cleanup unavailable");
         return { entries: [{ agent: child(parent) }], pageInfo: { nextCursor: null } };
       },
       ref: (id: string) => ({
-        refresh: async () => ({ agent: id.endsWith("-old") ? child(id.slice(0, -4)) : {
+        refresh: async () => ({ agent: id.startsWith("child-") ? { id, labels: { [PARENT_AGENT_ID_LABEL]: id.slice(6) } }
+          : id.endsWith("-old") ? child(id.slice(0, -4)) : {
           id, status: id === "commander" && !archived.includes("commander-old") ? "closed" : "running",
           workspaceId: "workspace", cwd, labels: {}, metadata: { [METADATA_KEYS.teamEnabled]: id !== "disabled" },
         } }),
@@ -575,7 +587,7 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
   } as unknown as PaseoApi;
   const open = (request: typeof interactiveOpen) => fixture.hooks.get("agent.open.before")!({ request }, { paseo });
   const turn = (parentAgentId: string | null, background = false) => fixture.hooks.get("agent.turn.after")!({
-    agent: { id: "child", parentAgentId, background }, turnId: "turn",
+    agent: { id: "child-" + parentAgentId, parentAgentId, background }, turnId: "turn",
   }, { paseo });
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
   await open({ ...interactiveOpen, purpose: "history" });
@@ -631,6 +643,7 @@ test("disabling automatic cleanup or unloading while refresh is pending prevents
       list: async () => ({ entries: [{ agent }], pageInfo: { nextCursor: null } }),
       ref: (id: string) => ({
         refresh: async () => {
+          if (id === "child") return { agent: { id, labels: { [PARENT_AGENT_ID_LABEL]: "parent" } } };
           if (id === "parent") return { agent: { id, status: "idle", cwd, labels: {} } };
           refreshing = true;
           await blocked;
@@ -859,7 +872,7 @@ test("entry enforces turn IDs and fallback tokens, clearing on turn end, close, 
   assert.equal((await f.toggle(true)).ok, true);
   const tool = (await f.open())?.tools.find(({ name }) => name === "team_rename_session");
   assert.ok(tool);
-  const context = { agent: { ...f.current }, paseo: f.paseo, signal: new AbortController().signal };
+  const context = { notifications, agent: { ...f.current }, paseo: f.paseo, signal: new AbortController().signal };
   const rename = async (title: string) => {
     const result = await tool.execute({ title }, context);
     return result.isError ? (result.structuredContent as { reason: string }).reason : "success";
@@ -883,4 +896,338 @@ test("entry enforces turn IDs and fallback tokens, clearing on turn end, close, 
   assert.equal(await rename("已卸载"), "settings-not-ready");
   assert.equal(f.calls.titles.length, 6);
   assert.equal(f.calls.clears, 1);
+});
+
+test("nested commanders use their own title turns, restricted launch capabilities and scoped pending reloads", async t => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const { current, paseo, fixture } = f;
+  const agentId = current.id;
+  current.parentAgentId = "A";
+  current.labels = { [PARENT_AGENT_ID_LABEL]: "A" };
+  current.metadata[METADATA_KEYS.kind] = "commander";
+  const state = async () => getSessionTeamStateRpc.output.parse(
+    await fixture.handlers.get(getSessionTeamStateRpc.name)!({ agentId }, { paseo }));
+  const open = (overrides = {}) => f.open({ labels: current.labels, capabilities: { ...capabilities, ...overrides } });
+  assert.equal((await f.toggle(true)).ok, true);
+  const promptOnly = await open({ tools: false });
+  assert.match(promptOnly?.appendSystemPrompt?.[0] ?? "", /指挥 Commander/);
+  assert.deepEqual(promptOnly?.tools, []);
+  assert.partialDeepStrictEqual((await state()).capabilities, { limited: true, reasons: ["tools-unavailable"] });
+  const toolsOnly = await open({ appendSystemPrompt: false, disabledTools: ["team_rename_session"] });
+  assert.equal(toolsOnly?.appendSystemPrompt, undefined);
+  assert.deepEqual(toolsOnly?.tools.map(tool => tool.name), ["team_get_roster", "team_update_member_model"]);
+  assert.partialDeepStrictEqual((await state()).capabilities, {
+    appendSystemPrompt: false, disabledTools: ["team_rename_session"], limited: true, reasons: ["prompt-unavailable", "disabled-tools"],
+  });
+  assert.equal(await open({ tools: false, appendSystemPrompt: false }), undefined);
+  const commander = await open();
+  const rename = commander?.tools.find(tool => tool.name === "team_rename_session");
+  assert.ok(rename);
+  current.status = "running";
+  const call = (title: string) => rename.execute({ title }, { notifications, agent: current, paseo, signal: new AbortController().signal });
+  await f.hook("agent.turn.before", { agent: current, turnId: "one" });
+  assert.equal((await call("任务一")).isError, undefined);
+  assert.equal((await call("同轮")).isError, true);
+  await f.hook("agent.turn.before", { agent: current, turnId: "two" });
+  assert.equal((await call("任务二")).isError, undefined);
+  const change = await fixture.handlers.get(setSessionTeamModeRpc.name)!({ agentId, action: "off" }, { paseo });
+  assert.partialDeepStrictEqual(setSessionTeamModeRpc.output.parse(change), { ok: true, reloaded: false, reloadRequired: true });
+  assert.partialDeepStrictEqual(await state(), { sessionKind: "nested-commander", effectiveEnabled: false, pendingReload: true });
+  await f.hook("agent.close.after", { agent: current });
+  assert.partialDeepStrictEqual(await state(), { pendingReload: true, capabilities: null });
+  assert.equal(await open(), undefined);
+  assert.equal((await state()).pendingReload, false);
+  for (const event of ["agent.close.after", "agent.archive.after"]) {
+    await open();
+    await f.hook(event, { agent: current });
+    assert.equal((await state()).capabilities, null);
+  }
+  current.title = "[qa] conflict";
+  assert.equal((await f.toggle(false)).ok, false);
+  assert.equal((await call("冲突")).isError, true);
+});
+
+test("turn completion never triggers the parent of a nested commander, conflict, or unconfirmed child", async t => {
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values: parseTeamSettings({}) }));
+  t.after(contribute(fixture.context));
+  const scans: string[] = [];
+  const reads: string[] = [];
+  const nested = { [PARENT_AGENT_ID_LABEL]: "A", [LABEL_KEYS.kind]: "commander" };
+  const paseo = { agents: {
+    list: async ({ filter }: { filter: { statuses: string[]; labels: Record<string, string> } }) => {
+      if (filter.statuses.includes("closed")) scans.push(filter.labels[PARENT_AGENT_ID_LABEL]);
+      return { entries: [], pageInfo: { nextCursor: null } };
+    },
+    ref: (id: string) => ({ refresh: async () => {
+      reads.push(id);
+      if (id === "unknown") return null;
+      if (id === "broken") throw new Error("unavailable");
+      return { agent: { ...commanderSnapshot(id), labels: id === "C"
+        ? { [PARENT_AGENT_ID_LABEL]: "B", [LABEL_KEYS.role]: "qa" } : nested } };
+    } }),
+  } } as unknown as PaseoApi;
+  const end = (id: string, parentAgentId = "A") =>
+    fixture.hooks.get("agent.turn.after")!({ agent: { id, parentAgentId, background: false }, turnId: id }, { paseo });
+  for (const [id, title] of [["B", "B"], ["conflict", "[qa]"]]) {
+    await fixture.hooks.get("agent.open.before")!({ request: { ...interactiveOpen, agentId: id, title, labels: nested,
+      metadata: { [METADATA_KEYS.teamEnabled]: false } } }, { paseo });
+    await end(id);
+  }
+  assert.deepEqual(reads, []);
+  await end("uncached");
+  await end("unknown");
+  await end("broken");
+  await end("C", "B");
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.deepEqual(scans, ["B"]);
+  assert.deepEqual(reads, ["uncached", "unknown", "broken", "C", "B"]);
+});
+
+test("even locally enabled children without a valid preset label look up their immediate commander only", async t => {
+  const [base] = parseTeamSettings({}).presets;
+  const alternate = { ...base, id: "alt", name: "Nested preset" };
+  const values = parseTeamSettings({ presets: [base, alternate], workspaceOverrides: { parent: { presetId: "alt" } } });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  t.after(contribute(fixture.context));
+  const reads: string[] = [];
+  const paseo = { agents: { ref: (id: string) => ({ refresh: async () => {
+    reads.push(id);
+    return { agent: { ...commanderSnapshot(id, "/other", "parent"), labels: {
+      [PARENT_AGENT_ID_LABEL]: "A", [LABEL_KEYS.kind]: "commander",
+    } } };
+  } }) } } as unknown as PaseoApi;
+  const request = { ...interactiveOpen, agentId: "C", labels: {
+    [PARENT_AGENT_ID_LABEL]: "B", [LABEL_KEYS.role]: "backend", [LABEL_KEYS.preset]: "deleted",
+  } };
+  const response = await fixture.hooks.get("agent.open.before")!({ request }, { paseo }) as typeof interactiveOpen;
+  assert.match(response.appendSystemPrompt![0], /Nested preset/);
+  assert.deepEqual(reads, ["B"]);
+});
+
+test("title authorization revalidates the direct commander after a slow probe", async t => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  f.current.labels = { [PARENT_AGENT_ID_LABEL]: "A", [LABEL_KEYS.kind]: "commander" };
+  f.writer.probe = async () => {
+    f.current.title = "[backend] concurrent assignment";
+    return { available: true };
+  };
+  assert.equal((await f.toggle(true)).ok, false);
+  assert.deepEqual(f.calls.patches, []);
+  assert.equal(f.calls.reloads, 0);
+});
+
+test("a failed reload after open.before retains its generation and old opens cannot acknowledge a new mode", async t => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const agentId = f.current.id;
+  const state = async () => getSessionTeamStateRpc.output.parse(
+    await f.fixture.handlers.get(getSessionTeamStateRpc.name)!({ agentId }, { paseo: f.paseo }));
+  const change = async (action: string) => setSessionTeamModeRpc.output.parse(
+    await f.fixture.handlers.get(setSessionTeamModeRpc.name)!({ agentId, action }, { paseo: f.paseo }));
+  f.handle.reload = async () => {
+    await f.open();
+    throw new Error("provider launch failed after open.before");
+  };
+  assert.deepEqual(await change("off"), { ok: true, reason: null, error: null, reloaded: false, reloadRequired: true });
+  assert.equal((await state()).pendingReload, true);
+  assert.equal((await change("reload_if_idle")).reason, "reload-failed");
+  assert.equal((await state()).pendingReload, true);
+  const old = { ...f.current.metadata };
+  f.current.status = "running";
+  assert.equal((await change("auto")).reloadRequired, true);
+  await f.open({ metadata: old });
+  assert.equal((await state()).pendingReload, true);
+  await f.open();
+  assert.equal((await state()).pendingReload, false);
+  assert.equal(f.calls.patches.length, 2);
+});
+
+test("switching a commander off cancels a child archive waiting for its final refresh", async t => {
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values: parseTeamSettings({}) }));
+  t.after(contribute(fixture.context));
+  const agent = commanderSnapshot("A");
+  const child = { id: "B", labels: { [PARENT_AGENT_ID_LABEL]: "A" }, status: "closed", updatedAt: snapshotDate };
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let archived = false;
+  const paseo = { agents: {
+    list: async () => ({ entries: [{ agent: child }], pageInfo: { nextCursor: null } }),
+    ref: (id: string) => ({
+      refresh: async () => {
+        if (id === "A") return { agent };
+        if (id === "trigger") return { agent: { ...child, id } };
+        start();
+        await blocked;
+        return { agent: child };
+      },
+      setMetadata: async (patch: object) => { agent.metadata = { ...agent.metadata, ...patch }; },
+      archive: async () => { archived = true; },
+    }),
+  } } as unknown as PaseoApi;
+  await fixture.hooks.get("agent.turn.after")!({ agent: { id: "trigger", parentAgentId: "A" } }, { paseo });
+  await started;
+  const outcome = await fixture.handlers.get(setSessionTeamModeRpc.name)!({ agentId: "A", action: "off" }, { paseo });
+  assert.equal(setSessionTeamModeRpc.output.parse(outcome).ok, true);
+  release();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(archived, false);
+});
+
+test("a cache miss cannot delay QA turn registration or resurrect a lease after a late event", async t => {
+  const values = parseTeamSettings({ enableFreefallMcp: true, autoArchiveStaleSubagents: false });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  t.after(contribute(fixture.context));
+  const agent = { ...commanderSnapshot("C"), parentAgentId: "B",
+    labels: { [PARENT_AGENT_ID_LABEL]: "B", [LABEL_KEYS.role]: "qa" } };
+  let stalled = true;
+  let reads = 0;
+  const paseo = { agents: { ref: (id: string) => ({ refresh: async () => {
+    reads++;
+    if (stalled) return new Promise<never>(() => {});
+    return { agent: id === "B" ? commanderSnapshot("B") : agent };
+  } }) } } as unknown as PaseoApi;
+  const hook = (name: string, turnId: string) => fixture.hooks.get(name)!({ agent, turnId }, { paseo });
+  // No opened identity yet. A 500ms host read in turn.before would lose this token.
+  await hook("agent.turn.before", "real-turn");
+  assert.equal(reads, 0);
+  stalled = false;
+  const opened = await fixture.hooks.get("agent.open.before")!({ request: {
+    ...interactiveOpen, ...agent, agentId: "C",
+  } }, { paseo }) as typeof interactiveOpen;
+  const [tool] = opened.tools;
+  const call = async (input: object) => (await tool.execute(input, {
+    agent, paseo, notifications, signal: new AbortController().signal,
+  })).structuredContent;
+  const acquire = { action: "acquire", scenarioId: "test" };
+  assert.partialDeepStrictEqual(await call(acquire), { status: "held", turnId: "real-turn" });
+  await hook("agent.turn.after", "late-old-turn");
+  assert.partialDeepStrictEqual(await call({ action: "status" }), { status: "held" });
+  await hook("agent.turn.after", "real-turn");
+  assert.partialDeepStrictEqual(await call({ action: "status" }), { status: "idle" });
+  assert.partialDeepStrictEqual(await call({ ...acquire, turnId: "real-turn" }), { status: "blocked", reason: "missing-turn-id" });
+  await hook("agent.turn.before", "next");
+  assert.partialDeepStrictEqual(await call(acquire), { status: "held", turnId: "next" });
+  await hook("agent.turn.after", "real-turn");
+  assert.partialDeepStrictEqual(await call({ action: "status" }), { status: "held", turnId: "next" });
+});
+
+test("member session_state uses the same label, metadata, parent and workspace precedence as the open prompt", async t => {
+  const [preset] = parseTeamSettings({}).presets;
+  const presets = ["default", "workspace", "parent", "saved", "labeled"].map(id => ({ ...preset, id, name: "Template-" + id }));
+  const values = parseTeamSettings({ presets, defaultPresetId: "default", workspaceOverrides: { workspace: { presetId: "workspace" } } });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  t.after(contribute(fixture.context));
+  for (const [label, saved, parentEnabled, expected] of [
+    ["labeled", "saved", true, "labeled"], ["deleted", "saved", true, "saved"],
+    ["deleted", "deleted", true, "parent"], ["deleted", "deleted", false, "workspace"],
+  ] as const) {
+    const member = { ...commanderSnapshot("C", cwd), labels: {
+      [PARENT_AGENT_ID_LABEL]: "B", [LABEL_KEYS.role]: "backend", [LABEL_KEYS.preset]: label,
+    }, metadata: { [METADATA_KEYS.presetId]: saved } };
+    const parent = { ...commanderSnapshot("B", "/other", "other"), labels: {
+      [PARENT_AGENT_ID_LABEL]: "A", [LABEL_KEYS.kind]: "commander", [LABEL_KEYS.preset]: "parent",
+    } };
+    const paseo = { agents: { ref: (id: string) => ({ refresh: async () => {
+      assert.ok(["B", "C"].includes(id));
+      return id === "C" ? { agent: member } : parentEnabled ? { agent: parent } : null;
+    } }) } } as unknown as PaseoApi;
+    const response = await fixture.hooks.get("agent.open.before")!({ request: {
+      ...interactiveOpen, ...member, agentId: "C",
+    } }, { paseo }) as typeof interactiveOpen;
+    const state = getSessionTeamStateRpc.output.parse(
+      await fixture.handlers.get(getSessionTeamStateRpc.name)!({ agentId: "C" }, { paseo }));
+    assert.equal(state.activePresetId, expected);
+    assert.equal(state.activePresetName, "Template-" + expected);
+    assert.ok(response.appendSystemPrompt![0].includes(state.activePresetName));
+  }
+});
+
+test("QA cannot acquire when its parent turns off during the second operator refresh", async t => {
+  const values = parseTeamSettings({ enableFreefallMcp: true, autoArchiveStaleSubagents: false });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  t.after(contribute(fixture.context));
+  const parent = { ...commanderSnapshot("B"), labels: { [PARENT_AGENT_ID_LABEL]: "A", [LABEL_KEYS.kind]: "commander" } };
+  const agent = { ...commanderSnapshot("C"), parentAgentId: "B", labels: {
+    [PARENT_AGENT_ID_LABEL]: "B", [LABEL_KEYS.role]: "qa", [LABEL_KEYS.preset]: values.defaultPresetId,
+  } };
+  const reads: string[] = [];
+  let revoked = false;
+  const paseo = { agents: { ref: (id: string) => ({
+    refresh: async () => {
+      reads.push(id);
+      if (id === "C" && reads.length === 3) {
+        const change = await fixture.handlers.get(setSessionTeamModeRpc.name)!({ agentId: "B", action: "off" }, { paseo });
+        revoked = setSessionTeamModeRpc.output.parse(change).ok;
+      }
+      return { agent: structuredClone(id === "B" ? parent : agent) };
+    },
+    setMetadata: async (patch: object) => { parent.metadata = { ...parent.metadata, ...patch }; },
+  }) } } as unknown as PaseoApi;
+  const opened = await fixture.hooks.get("agent.open.before")!({ request: {
+    ...interactiveOpen, ...agent, agentId: "C",
+  } }, { paseo }) as typeof interactiveOpen;
+  await fixture.hooks.get("agent.turn.before")!({ agent, turnId: "real-turn" }, { paseo });
+  const result = await opened.tools[0].execute({ action: "acquire", scenarioId: "case" }, {
+    agent, paseo, notifications, signal: new AbortController().signal,
+  });
+  assert.deepEqual(reads.slice(0, 3), ["C", "B", "C"]);
+  assert.ok(revoked);
+  assert.partialDeepStrictEqual(result.structuredContent, { status: "blocked", reason: "desktop-qa-disabled" });
+});
+
+for (const path of ["team.reload_idle_sessions", "team.set_session_title_management"]) {
+  test(path + " preserves a pending generation when the provider fails after open.before", async t => {
+    const f = setupSessionTitleEntry();
+    t.after(f.dispose);
+    const agentId = f.current.id;
+    const call = (name: string, input: object) => f.fixture.handlers.get(name)!(input, { paseo: f.paseo });
+    const state = async () => getSessionTeamStateRpc.output.parse(await call(getSessionTeamStateRpc.name, { agentId }));
+    f.current.status = "running";
+    await call(setSessionTeamModeRpc.name, { agentId, action: "auto" });
+    assert.equal((await state()).pendingReload, true);
+    f.current.status = "idle";
+    let pendingInOpen: boolean | undefined;
+    f.handle.reload = async () => {
+      await f.open();
+      pendingInOpen = (await state()).pendingReload;
+      throw new Error("provider failed");
+    };
+    if (path === "team.reload_idle_sessions") {
+      assert.partialDeepStrictEqual(await call(path, {}), { ok: false, reloadedCount: 0, failedCount: 1 });
+    } else {
+      assert.partialDeepStrictEqual(await f.toggle(true), { ok: true, reloaded: false, reloadRequired: true });
+    }
+    assert.equal((await state()).pendingReload, true);
+    assert.equal(pendingInOpen, true);
+    f.handle.reload = async () => { await f.open(); };
+    assert.partialDeepStrictEqual(await call("team.reload_idle_sessions", {}), { ok: true, reloadedCount: 1 });
+    assert.equal((await state()).pendingReload, false);
+  });
+}
+
+test("batch reload refreshes inside the target write queue after a concurrent mode change", async t => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const agentId = f.current.id;
+  let resume!: () => void, started!: () => void;
+  const gate = new Promise<void>(resolve => { resume = resolve; });
+  const writing = new Promise<void>(resolve => { started = resolve; });
+  const write = f.handle.setMetadata;
+  f.handle.setMetadata = async patch => {
+    started();
+    await gate;
+    f.current.status = "running";
+    await write(patch);
+  };
+  const change = f.fixture.handlers.get(setSessionTeamModeRpc.name)!({ agentId, action: "off" }, { paseo: f.paseo });
+  await writing;
+  const batch = f.fixture.handlers.get("team.reload_idle_sessions")!({}, { paseo: f.paseo });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  resume();
+  await change;
+  assert.partialDeepStrictEqual(await batch, { ok: true, reloadedCount: 0, skippedRunningCount: 1 });
+  assert.equal(f.calls.reloads, 0);
 });

@@ -1,5 +1,5 @@
 import {
-  LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
+  LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, SESSION_KIND_COMMANDER,
   applySessionMemberOverridesToPreset, filterActiveSessionMemberOverrides, normalizeDirectoryPath, parseSessionMemberOverrides,
   type SessionMemberOverridesMap, type TeamMember, type TeamPreset, type TeamSettingsValues, type WorkspaceOverride,
 } from "./settings.ts";
@@ -29,6 +29,9 @@ interface WorkspaceContext {
 }
 
 interface AgentContext {
+  background?: boolean;
+  parentAgentId?: string | null;
+  title?: string | null;
   labels?: Readonly<Record<string, string>> | null;
   metadata?: Readonly<Record<string, unknown>> | null;
 }
@@ -76,14 +79,61 @@ export function extractRoleIdFromTitle(title: string | null | undefined): string
   return title?.match(/^\s*\[([a-z0-9][a-z0-9_-]*)(?:[\s#/|:][^\]]*)?\]/i)?.[1].toLowerCase() ?? null;
 }
 
-export function resolveSubagentRoleId({
-  labels, metadata, title,
-}: AgentContext & { title?: string | null }): string | null {
-  const role = readLabelValue(labels, LABEL_KEYS.role);
-  const metadataRole = metadata?.[METADATA_KEYS.roleId];
-  if (role) return role.toLowerCase();
-  if (typeof metadataRole === "string" && metadataRole.trim()) return metadataRole.trim().toLowerCase();
-  return extractRoleIdFromTitle(title);
+export interface SessionIdentity {
+  kind: "root-commander" | "nested-commander" | "team-member" | "unmanaged-child" | "conflict" | "background";
+  isCommander: boolean;
+  isNestedCommander: boolean;
+  parentAgentId: string | null;
+  roleId: string | null;
+  roleSource: "label" | "metadata" | "title" | null;
+  commanderSource: "top-level" | "label" | "metadata" | null;
+  conflictReason: "parent-mismatch" | "role-and-commander-conflict" | null;
+  protectedFromParentArchive: boolean;
+}
+
+function normalizedString(value: unknown) {
+  return typeof value === "string" ? value.trim().toLowerCase() || null : null;
+}
+
+function roleSignal({ labels, metadata, title }: AgentContext): Pick<SessionIdentity, "roleId" | "roleSource"> {
+  const label = normalizedString(readLabelValue(labels, LABEL_KEYS.role));
+  if (label) return { roleId: label, roleSource: "label" };
+  const role = normalizedString(metadata?.[METADATA_KEYS.roleId]);
+  if (role) return { roleId: role, roleSource: "metadata" };
+  const roleId = extractRoleIdFromTitle(title);
+  return { roleId, roleSource: roleId ? "title" : null };
+}
+
+export function resolveSubagentRoleId(context: AgentContext): string | null {
+  return roleSignal(context).roleId;
+}
+
+export function resolveSessionIdentity(context: AgentContext): SessionIdentity {
+  const { labels, metadata } = context;
+  const parent = context.parentAgentId?.trim();
+  const labelParent = readLabelValue(labels, PARENT_AGENT_ID_LABEL);
+  const parentAgentId = parent || labelParent;
+  const base = {
+    parentAgentId, isCommander: false, isNestedCommander: false, roleId: null, roleSource: null,
+    commanderSource: null, conflictReason: null, protectedFromParentArchive: true,
+  };
+  if (context.background) return { ...base, kind: "background" };
+  if (parent && labelParent && parent !== labelParent) {
+    return { ...base, kind: "conflict", conflictReason: "parent-mismatch" };
+  }
+  if (!parentAgentId) return { ...base, kind: "root-commander", isCommander: true, commanderSource: "top-level" };
+  const role = roleSignal(context);
+  const commanderSource = normalizedString(readLabelValue(labels, LABEL_KEYS.kind)) === SESSION_KIND_COMMANDER ? "label"
+    : normalizedString(metadata?.[METADATA_KEYS.kind]) === SESSION_KIND_COMMANDER ? "metadata" : null;
+  if (commanderSource && role.roleId) {
+    return { ...base, ...role, commanderSource, kind: "conflict", conflictReason: "role-and-commander-conflict" };
+  }
+  if (commanderSource) {
+    return { ...base, commanderSource, kind: "nested-commander", isCommander: true, isNestedCommander: true };
+  }
+  if (role.roleId) return { ...base, ...role, kind: "team-member", protectedFromParentArchive: false };
+  const historical = metadata?.[METADATA_KEYS.teamEnabled] === true && !!normalizedString(metadata[METADATA_KEYS.presetId]);
+  return { ...base, kind: "unmanaged-child", protectedFromParentArchive: historical };
 }
 
 export function resolveWorkspaceOverride(
@@ -97,9 +147,9 @@ export function resolveWorkspaceOverride(
   return Object.entries(overrides).find(([key]) => normalizeDirectoryPath(key, homeDir) === path)?.[1] ?? null;
 }
 
-export function resolveEffectiveTeamConfig({
-  settings, workspaceId, cwd, metadata, labels, homeDir,
-}: WorkspaceContext & AgentContext & { settings: TeamSettingsValues }): EffectiveTeamConfig {
+export function resolveEffectiveTeamConfig(context: WorkspaceContext & AgentContext & { settings: TeamSettingsValues }): EffectiveTeamConfig {
+  const { settings, workspaceId, cwd, metadata, labels, homeDir } = context;
+  const identity = resolveSessionIdentity(context);
   const override = resolveWorkspaceOverride(settings, { workspaceId, cwd, homeDir });
   const excludedByDirectory = findMatchingExcludedDirectory(cwd, settings.excludedDirectories, homeDir);
   const presetIds = [metadata?.[METADATA_KEYS.presetId], readLabelValue(labels, LABEL_KEYS.preset), override?.presetId, settings.defaultPresetId];
@@ -110,13 +160,13 @@ export function resolveEffectiveTeamConfig({
   const preset = applySessionMemberOverridesToPreset(basePreset, sessionMemberOverrides);
   const selection = { preset, basePreset, presetId: preset.id, excludedByDirectory, sessionMemberOverrides };
 
-  if (!settings.enabled) return { ...selection, enabled: false, source: "global-default" };
+  if (!settings.enabled || !identity.isCommander) return { ...selection, enabled: false, source: "global-default" };
 
   const metadataEnabled = metadata?.[METADATA_KEYS.teamEnabled];
   if (typeof metadataEnabled === "boolean") return { ...selection, enabled: metadataEnabled, source: "agent-metadata" };
   if (typeof override?.enabled === "boolean") return { ...selection, enabled: override.enabled, source: "workspace-override" };
   if (excludedByDirectory !== null) return { ...selection, enabled: false, source: "excluded-directory" };
-  return { ...selection, enabled: settings.enabled && settings.autoApplyToNewTopLevelAgents, source: "global-default" };
+  return { ...selection, enabled: identity.isNestedCommander || settings.autoApplyToNewTopLevelAgents, source: "global-default" };
 }
 
 export function findMemberByRole(

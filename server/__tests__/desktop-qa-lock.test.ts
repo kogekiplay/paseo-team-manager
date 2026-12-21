@@ -1,3 +1,4 @@
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,13 +16,14 @@ import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 
-function applicant(ownerAgentId: string) {
+function applicant(lock: DesktopQaCoordinator, ownerAgentId: string) {
+  lock.onAgentTurnBefore(ownerAgentId, "turn-" + ownerAgentId);
   return { ownerAgentId, turnId: "turn-" + ownerAgentId, parentAgentId: "team-" + ownerAgentId,
     workspaceId: "workspace-" + ownerAgentId, scenarioId: "fixture" };
 }
 
 function lease(lock: DesktopQaCoordinator, ownerAgentId = "A"): DesktopQaIdentity {
-  const result = lock.acquire(applicant(ownerAgentId));
+  const result = lock.acquire(applicant(lock, ownerAgentId));
   assert.equal(result.status, "held");
   const { generation, leaseToken, turnId, scenarioId } = result;
   return { ownerAgentId, generation, leaseToken, turnId, scenarioId };
@@ -43,6 +45,7 @@ const preflight = {
 const request = { scenario, preflight, capabilities: [...requiredFreefallTools] };
 
 function toolFixture(lock: DesktopQaCoordinator, policy: DesktopQaSettingsPatch = {}, owner = "A", signal = new AbortController().signal) {
+  lock.onAgentTurnBefore(owner, "turn-" + owner);
   const settings = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: true, ...policy });
   const tool = createDesktopQaLockTool(() => settings, "/tmp", lock);
   const agent = {
@@ -56,8 +59,8 @@ function toolFixture(lock: DesktopQaCoordinator, policy: DesktopQaSettingsPatch 
       item: { type: "tool_call", name, status: "completed", detail: { type: "unknown", input, output } } });
   };
   const timeline = { refetch: async () => ({ agentId: owner, projection: "canonical", epoch: "test", entries }) };
-  const paseo = { agents: { ref: () => ({ timeline, refresh: async () => ({ agent: { ...agent, labels, status: "running" } }) }) } } as unknown as HostPaseoApi;
-  const context = { agent, paseo, signal };
+  const paseo = { agents: { ref: (id: string) => ({ timeline, refresh: async () => ({ agent: id === agent.parentAgentId ? commanderSnapshot(id) : { ...agent, labels, status: "running" } }) }) } } as unknown as HostPaseoApi;
+  const context = { notifications, agent, paseo, signal };
   return { tool, emit, call: (input: object) => tool.execute(input, context) };
 }
 
@@ -150,14 +153,14 @@ test("simultaneous A/B/C requests across workspaces share one holder and FIFO, w
   const lock = new DesktopQaCoordinator();
   t.after(() => lock.dispose());
   const names = ["A", "B", "C"];
-  const results = await Promise.all(names.map(async (id) => lock.acquire(applicant(id))));
+  const results = await Promise.all(names.map(async (id) => lock.acquire(applicant(lock, id))));
   assert.deepEqual(results.map((result) => result.status), ["held", "queued", "queued"]);
   const first = lease(lock);
   assert.equal(results[0].status, "held");
   assert.equal(results[0].leaseToken, first.leaseToken);
   assert.equal(results[0].renewAfterMs, 30_000);
   for (const [index, id] of ["B", "C"].entries()) {
-    const ticket = lock.acquire(applicant(id));
+    const ticket = lock.acquire(applicant(lock, id));
     assert.equal(ticket.status, "queued");
     assert.equal(ticket.position, index + 1);
     assert.ok(ticket.retryAfterMs > 0);
@@ -193,8 +196,8 @@ test("renewal validates token, owner and generation, stale queue tickets expire,
   for (const patch of [{ leaseToken: "bad" }, { ownerAgentId: "B" }, { generation: 0 }, { turnId: "other" }]) {
     assert.equal(lock.renew({ ...held, ...patch }).status, "blocked");
   }
-  lock.acquire(applicant("B"));
-  lock.acquire(applicant("C"));
+  lock.acquire(applicant(lock, "B"));
+  lock.acquire(applicant(lock, "C"));
   assert.equal(lock.release({ ownerAgentId: "B" }).status, "withdrawn");
   for (now = 100_000; now <= 600_000; now += 100_000) {
     const renewal = lock.renew(held);
@@ -202,7 +205,7 @@ test("renewal validates token, owner and generation, stale queue tickets expire,
     assert.equal(renewal.expiresAt, now + 120_000);
   }
   assert.equal(lock.status("C").status, "idle");
-  assert.equal(lock.acquire(applicant("D")).status, "queued");
+  assert.equal(lock.acquire(applicant(lock, "D")).status, "queued");
   now = 720_000;
   assert.equal(lock.status("D").status, "held");
   assert.equal(lock.release(held).status, "blocked");
@@ -213,7 +216,7 @@ test("external activity and abnormal expiry require fresh idle preflight, never 
   const lock = new DesktopQaCoordinator({ now: () => now, ttlMs: 200 });
   t.after(() => lock.dispose());
   const first = lease(lock);
-  lock.acquire(applicant("B"));
+  lock.acquire(applicant(lock, "B"));
   const external = { ...request, preflight: { ...preflight, activeTaskIds: [87] } };
   assert.deepEqual(lock.prepareSubmit({ ...first, ...external }), { status: "blocked", reason: "external-task-active" });
   assert.equal(lock.getRosterSummary("team-B").state, "waiting-external");
@@ -222,7 +225,7 @@ test("external activity and abnormal expiry require fresh idle preflight, never 
   assert.equal(lock.prepareSubmit({ ...second, ...external }).status, "blocked");
   assert.equal(lock.prepareSubmit({ ...second, ...request }).status, "prepared");
   assert.equal(lock.getRosterSummary("team-A").state, "held");
-  lock.acquire(applicant("C"));
+  lock.acquire(applicant(lock, "C"));
   now += 201;
   assert.equal(lock.getRosterSummary("team-A").state, "recovering");
   const third = lease(lock, "C");
@@ -247,7 +250,7 @@ test("parallel preparations consume one permit, missing tools, bad target or inv
   assert.equal(lock.prepareSubmit(input).status, "blocked");
   assert.equal(lock.release({ ...held, externalTaskStillRunning: false }).status, "released");
   assert.equal(lock.getRosterSummary("team-A").state, "recovering");
-  assert.deepEqual(lock.acquire(applicant("A")), { status: "blocked", reason: "permit-consumed" });
+  assert.deepEqual(lock.acquire(applicant(lock, "A")), { status: "blocked", reason: "permit-consumed" });
 });
 
 test("untrusted binding and retry cannot change the scenario or repeat a completed side effect", (t) => {
@@ -318,7 +321,7 @@ test("late liveness result cannot revoke a newer generation owned by the same ag
   t.after(() => lock.dispose());
   let finish!: (result: null) => void;
   const pending = new Promise<null>((resolve) => { finish = resolve; });
-  lock.acquire({ ...applicant("A"), refresh: () => pending });
+  lock.acquire({ ...applicant(lock, "A"), refresh: () => pending });
   const first = lease(lock);
   const check = lock.checkLiveness();
   finish(null);
@@ -345,8 +348,8 @@ test("idle has no timers, liveness failure/timeout preserves TTL and confirmed c
     if (calls === 2) return new Promise<never>(() => {});
     return { status: "closed" };
   };
-  lock.acquire({ ...applicant("A"), refresh });
-  lock.acquire(applicant("B"));
+  lock.acquire({ ...applicant(lock, "A"), refresh });
+  lock.acquire(applicant(lock, "B"));
   assert.equal(set.mock.callCount(), 1);
   await lock.checkLiveness();
   assert.equal(lock.status("A").status, "held");
@@ -363,16 +366,16 @@ test("idle has no timers, liveness failure/timeout preserves TTL and confirmed c
   assert.equal(lock.status("B").status, "idle");
   assert.equal(clear.mock.callCount(), 1);
   lock.dispose();
-  assert.deepEqual(lock.acquire(applicant("A")), { status: "blocked", reason: "disposed" });
+  assert.deepEqual(lock.acquire(applicant(lock, "A")), { status: "blocked", reason: "disposed" });
 });
 
 test("turn identity, end hooks and disposal clear holders and tickets, including pending liveness", async () => {
   const lock = new DesktopQaCoordinator();
   const pending = () => new Promise<never>(() => {});
-  lock.acquire({ ...applicant("A"), refresh: pending });
+  lock.acquire({ ...applicant(lock, "A"), refresh: pending });
   const check = lock.checkLiveness();
-  lock.acquire(applicant("B"));
-  lock.acquire(applicant("C"));
+  lock.acquire(applicant(lock, "B"));
+  lock.acquire(applicant(lock, "C"));
   lock.onAgentTurnAfter("A", "old");
   lock.onAgentTurnAfter("B", "turn-B");
   assert.equal(lock.status("B").status, "idle");
@@ -381,14 +384,14 @@ test("turn identity, end hooks and disposal clear holders and tickets, including
   assert.equal(lock.status("C").status, "held");
   lock.onAgentEnded("C");
   await check;
-  lock.acquire({ ...applicant("A"), refresh: pending });
-  lock.acquire(applicant("B"));
+  lock.acquire({ ...applicant(lock, "A"), refresh: pending });
+  lock.acquire(applicant(lock, "B"));
   const final = lock.checkLiveness();
   lock.dispose();
   await final;
   assert.equal(lock.getRosterSummary("team-A").queueLength, 0);
   assert.equal(lock.getRosterSummary("team-A").state, "idle");
-  assert.equal(lock.acquire(applicant("C")).status, "blocked");
+  assert.equal(lock.acquire(applicant(lock, "C")).status, "blocked");
 });
 
 test("takeover even before submission freezes this turn across release and changes of scenario", (t) => {
@@ -396,14 +399,14 @@ test("takeover even before submission freezes this turn across release and chang
   t.after(() => lock.dispose());
   const held = lease(lock);
   assert.equal(lock.release({ ...held, reason: "user-takeover" }).status, "released");
-  assert.deepEqual(lock.acquire({ ...applicant("A"), scenarioId: "other" }), { status: "blocked", reason: "user-takeover" });
+  assert.deepEqual(lock.acquire({ ...applicant(lock, "A"), scenarioId: "other" }), { status: "blocked", reason: "user-takeover" });
   lock.onAgentTurnAfter("A", held.turnId);
   const next = lease(lock);
   const taken = lock.prepareSubmit({ ...next, ...request, preflight: { ...preflight, userTakeover: true } });
   assert.deepEqual(taken, { status: "blocked", reason: "user-takeover" });
   assert.equal(lock.checkAct(next, preflight, "user-request"), false);
   assert.equal(lock.release(next).status, "released");
-  assert.deepEqual(lock.acquire(applicant("A")), { status: "blocked", reason: "user-takeover" });
+  assert.deepEqual(lock.acquire(applicant(lock, "A")), { status: "blocked", reason: "user-takeover" });
 });
 
 test("reporting at a TTL boundary cannot release the next holder", (t) => {
@@ -413,7 +416,7 @@ test("reporting at a TTL boundary cannot release the next holder", (t) => {
   const held = lease(lock);
   lock.prepareSubmit({ ...held, ...request });
   lock.bindTask({ ...held, taskId: 42 });
-  lock.acquire(applicant("B"));
+  lock.acquire(applicant(lock, "B"));
   const current = lock.status("A");
   assert.equal(current.status, "held");
   now = current.expiresAt - 1;
@@ -812,4 +815,22 @@ test("Explore submission rechecks the selected scope, including confirmed run_co
   assert.partialDeepStrictEqual(await call("prepare_plan", { ...planInput, discovery }), { effectiveStrategy: "explore" });
   assert.equal((await call("prepare_submit", submit)).reason, "missing-tools");
   assert.equal((await call("prepare_submit", { ...submit, capabilities: [...direct, ...delegated] })).status, "prepared");
+});
+
+test("acquiring either kind of lease requires a live host turn, never an untrusted or null token", t => {
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  const device = { kind: "android-emulator" as const, deviceId: "emulator-5554" };
+  for (const turnId of ["forged", null]) {
+    assert.deepEqual(lock.acquire({ ownerAgentId: "C", parentAgentId: "B", workspaceId: null, scenarioId: "test", turnId }),
+      { status: "blocked", reason: "missing-turn-id" });
+    assert.deepEqual(lock.deviceAcquire("C", turnId, device), { status: "blocked", reason: "missing-turn-id" });
+  }
+  lock.onAgentTurnBefore("C", null);
+  assert.equal(lock.deviceAcquire("C", null, device).status, "blocked");
+  lock.onAgentTurnBefore("C", "real");
+  assert.equal(lock.deviceAcquire("C", "forged", device).status, "blocked");
+  assert.equal(lock.deviceAcquire("C", "real", device).status, "held");
+  lock.onAgentTurnAfter("C", "real");
+  assert.equal(lock.getProtectedAgentIds().size, 0);
 });

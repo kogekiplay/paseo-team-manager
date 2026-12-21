@@ -1,10 +1,14 @@
 import type {
   DesktopQaStatusOutput,
+  SessionKind,
+  SessionTeamStateOutput,
   SessionTitleManagementSummary,
   SetSessionTitleManagementOutput,
 } from "../shared/contracts.ts";
+import { readLabelValue, resolveSessionIdentity } from "../shared/policy.ts";
 import type { SessionTitleManagementStatus } from "../shared/session-title.ts";
 import {
+  LABEL_KEYS,
   METADATA_KEYS,
   type MemberModelSpec,
   type TeamMember,
@@ -116,6 +120,7 @@ export function getCompactMemberPoolSummary<T extends CompactSpecLike>(
 export interface SessionTitlePanelContext {
   readonly agentId?: string | null;
   readonly isCommanderSession?: boolean | null;
+  readonly sessionKind?: SessionKind | null;
   readonly agentStatus?: string | null;
   readonly effectiveEnabled: boolean;
   readonly summary?: SessionTitleManagementSummary | null;
@@ -137,9 +142,15 @@ export function deriveSessionTitlePanelView(
 ): SessionTitlePanelViewModel {
   const hasExplicitAgent = Boolean(ctx.agentId?.trim());
   const summary = ctx.summary ?? null;
+  const isValidCommander =
+    ctx.sessionKind !== undefined && ctx.sessionKind !== null
+      ? (ctx.sessionKind === "root-commander" ||
+          ctx.sessionKind === "nested-commander") &&
+        ctx.isCommanderSession !== false
+      : ctx.isCommanderSession === true;
   const visible =
     hasExplicitAgent &&
-    ctx.isCommanderSession === true &&
+    isValidCommander &&
     ctx.agentStatus !== "closed" &&
     ctx.effectiveEnabled === true &&
     summary !== null;
@@ -210,20 +221,62 @@ export function deriveSessionModeSegment(
   return "auto";
 }
 
+function serializeStableJson(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => serializeStableJson(item)).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, entryValue]) => entryValue !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([key, entryValue]) => `${JSON.stringify(key)}:${serializeStableJson(entryValue)}`)
+    .join(",")}}`;
+}
+
 export function buildPanelAgentGroupKey(agent: {
   readonly id: string;
   readonly status: string;
   readonly workspaceId: string;
+  readonly provider?: string | null;
+  readonly model?: string | null;
+  readonly currentModeId?: string | null;
+  readonly modeId?: string | null;
+  readonly thinkingOptionId?: string | null;
   readonly title?: string | null;
+  readonly background?: boolean;
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
   readonly metadata?: Readonly<Record<string, unknown>> | null;
 }): string {
-  const managedTitle = agent.metadata?.[METADATA_KEYS.managedTitle] ?? null;
+  const identity = resolveSessionIdentity(agent);
+  const meta = agent.metadata ?? {};
+  const managedTitle = meta[METADATA_KEYS.managedTitle] ?? null;
+  const overrides = meta[METADATA_KEYS.memberOverrides];
+  const rawPreset = meta[METADATA_KEYS.presetId];
+  const presetFromMeta = typeof rawPreset === "string" ? rawPreset.trim() : "";
+  const presetFromLabel = readLabelValue(agent.labels, LABEL_KEYS.preset) ?? "";
+  const presetId = presetFromMeta || presetFromLabel;
   return [
     agent.id,
     agent.status,
     agent.workspaceId,
+    agent.provider ?? "",
+    agent.model ?? "",
+    agent.currentModeId ?? agent.modeId ?? "",
+    agent.thinkingOptionId ?? "",
+    identity.parentAgentId ?? "",
+    identity.kind,
+    identity.commanderSource ?? "",
+    identity.roleId ?? "",
+    presetId,
+    identity.conflictReason ?? "",
+    identity.protectedFromParentArchive ? "1" : "0",
+    String(meta[METADATA_KEYS.teamEnabled] ?? ""),
+    overrides ? serializeStableJson(overrides) : "",
     agent.title ?? "",
-    JSON.stringify(managedTitle),
+    managedTitle ? serializeStableJson(managedTitle) : "",
   ].join("|");
 }
 
@@ -232,25 +285,407 @@ export function buildAgentDisplaySignature(agent: {
   readonly provider: string;
   readonly model?: string | null;
   readonly currentModeId?: string | null;
+  readonly modeId?: string | null;
   readonly thinkingOptionId?: string | null;
   readonly title?: string | null;
+  readonly background?: boolean;
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
   readonly metadata?: Readonly<Record<string, unknown>> | null;
 }): string {
+  const identity = resolveSessionIdentity(agent);
   const meta = agent.metadata ?? {};
   const enabled = meta[METADATA_KEYS.teamEnabled];
-  const preset = meta[METADATA_KEYS.presetId];
+  const rawPreset = meta[METADATA_KEYS.presetId];
+  const presetFromMeta = typeof rawPreset === "string" ? rawPreset.trim() : "";
+  const presetFromLabel = readLabelValue(agent.labels, LABEL_KEYS.preset) ?? "";
+  const preset = presetFromMeta || presetFromLabel;
   const overrides = meta[METADATA_KEYS.memberOverrides];
   const managedTitle = meta[METADATA_KEYS.managedTitle];
   return [
     agent.status,
     agent.provider,
     agent.model ?? "",
-    agent.currentModeId ?? "",
+    agent.currentModeId ?? agent.modeId ?? "",
     agent.thinkingOptionId ?? "",
+    identity.parentAgentId ?? "",
+    identity.kind,
+    identity.commanderSource ?? "",
+    identity.roleId ?? "",
+    identity.conflictReason ?? "",
+    identity.protectedFromParentArchive ? "1" : "0",
     String(enabled ?? ""),
-    String(preset ?? ""),
-    overrides ? JSON.stringify(overrides) : "",
+    preset,
+    overrides ? serializeStableJson(overrides) : "",
     agent.title ?? "",
-    managedTitle ? JSON.stringify(managedTitle) : "",
+    managedTitle ? serializeStableJson(managedTitle) : "",
   ].join("|");
+}
+
+export function buildSessionPillRefreshSignature(agent: {
+  readonly status: string;
+  readonly workspaceId: string;
+  readonly cwd?: string | null;
+  readonly title?: string | null;
+  readonly background?: boolean;
+  readonly parentAgentId?: string | null;
+  readonly labels?: Readonly<Record<string, string>> | null;
+  readonly metadata?: Readonly<Record<string, unknown>> | null;
+}): string {
+  const identity = resolveSessionIdentity(agent);
+  const meta = agent.metadata ?? {};
+  const rawPreset = meta[METADATA_KEYS.presetId];
+  const presetFromMeta = typeof rawPreset === "string" ? rawPreset.trim() : "";
+  const presetFromLabel = readLabelValue(agent.labels, LABEL_KEYS.preset) ?? "";
+  return [
+    agent.status,
+    agent.workspaceId,
+    agent.cwd ?? "",
+    identity.parentAgentId ?? "",
+    identity.kind,
+    identity.commanderSource ?? "",
+    identity.roleId ?? "",
+    identity.roleSource ?? "",
+    identity.conflictReason ?? "",
+    identity.protectedFromParentArchive ? "1" : "0",
+    String(meta[METADATA_KEYS.teamEnabled] ?? ""),
+    presetFromMeta,
+    presetFromLabel,
+    agent.title ?? "",
+  ].join("|");
+}
+
+export type ComposerPillDisplayState =
+  | "loading"
+  | "error"
+  | "background"
+  | "global-disabled"
+  | "root-commander"
+  | "nested-commander"
+  | "unmanaged-child"
+  | "team-member"
+  | "conflict";
+
+export type ComposerPillTone =
+  | "neutral"
+  | "active"
+  | "muted"
+  | "warning"
+  | "danger";
+
+export type ComposerCommanderModeSelection =
+  | "auto"
+  | "off"
+  | `preset:${string}`;
+
+export interface ComposerTeamPillViewInput {
+  readonly globalEnabled: boolean;
+  readonly settingsLoaded: boolean;
+  readonly agentReady: boolean;
+  readonly liveStatus?: string | null;
+  readonly sessionState: SessionTeamStateOutput | null;
+  readonly loading: boolean;
+  readonly error: string | null;
+}
+
+export interface ComposerTeamPillViewModel {
+  readonly visible: boolean;
+  readonly state: ComposerPillDisplayState;
+  readonly tone: ComposerPillTone;
+  readonly pillDisabled: boolean;
+  readonly canMutate: boolean;
+  readonly canSwitchCommanderMode: boolean;
+  readonly canEnableNestedCommander: boolean;
+  readonly canDisableNestedCommander: boolean;
+  readonly disableNestedCommanderBlockedByLabel: boolean;
+  readonly showPendingReload: boolean;
+  readonly canReloadNow: boolean;
+  readonly liveStatus: string | null;
+  readonly capabilitiesLimited: boolean;
+  readonly capabilityReasons: readonly string[];
+  readonly disabledTools: readonly string[];
+  readonly hasPendingHistoricalConfirmation: boolean;
+  readonly conflictReason: SessionTeamStateOutput["conflictReason"];
+  readonly activeModeSelection: ComposerCommanderModeSelection | null;
+  readonly isFollowingDefault: boolean;
+  readonly effectiveEnabled: boolean;
+  readonly activePresetId: string | null;
+  readonly activePresetName: string | null;
+  readonly autoModePreview: SessionTeamStateOutput["autoModePreview"];
+  readonly parentAgentId: string | null;
+  readonly parentTitle: string | null;
+  readonly roleId: string | null;
+  readonly commanderSource: SessionTeamStateOutput["commanderSource"];
+  readonly excludedByDirectory: string | null;
+}
+
+export function deriveComposerTeamPillView(
+  input: ComposerTeamPillViewInput,
+): ComposerTeamPillViewModel {
+  const s = input.sessionState;
+  const liveStatus = input.liveStatus ?? s?.status ?? null;
+  const baseEmpty: ComposerTeamPillViewModel = {
+    visible: true,
+    state: "loading",
+    tone: "neutral",
+    pillDisabled: true,
+    canMutate: false,
+    canSwitchCommanderMode: false,
+    canEnableNestedCommander: false,
+    canDisableNestedCommander: false,
+    disableNestedCommanderBlockedByLabel: false,
+    showPendingReload: false,
+    canReloadNow: false,
+    liveStatus,
+    capabilitiesLimited: false,
+    capabilityReasons: [],
+    disabledTools: [],
+    hasPendingHistoricalConfirmation: false,
+    conflictReason: null,
+    activeModeSelection: null,
+    isFollowingDefault: false,
+    effectiveEnabled: false,
+    activePresetId: null,
+    activePresetName: null,
+    autoModePreview: null,
+    parentAgentId: null,
+    parentTitle: null,
+    roleId: null,
+    commanderSource: null,
+    excludedByDirectory: null,
+  };
+
+  if (
+    !input.agentReady ||
+    (!input.settingsLoaded && !s) ||
+    (input.loading && !s)
+  ) {
+    return baseEmpty;
+  }
+
+  if (input.error && !s) {
+    return {
+      ...baseEmpty,
+      state: "error",
+      tone: "danger",
+      pillDisabled: false,
+    };
+  }
+
+  if (!s) {
+    return baseEmpty;
+  }
+
+  if (s.sessionKind === "background") {
+    return {
+      ...baseEmpty,
+      visible: false,
+      state: "background",
+      tone: "muted",
+      pillDisabled: true,
+      parentAgentId: s.parentAgentId,
+      parentTitle: s.parentTitle ?? null,
+    };
+  }
+
+  const effectiveGlobalEnabled = input.globalEnabled && s.globalEnabled;
+  const showPendingReload = s.pendingReload === true;
+  const canReloadNow = showPendingReload && liveStatus === "idle";
+  const capabilitiesLimited = s.capabilities?.limited === true;
+  const capabilityReasons = s.capabilities?.reasons ?? [];
+  const disabledTools = s.capabilities?.disabledTools ?? [];
+
+  const common: ComposerTeamPillViewModel = {
+    ...baseEmpty,
+    visible: true,
+    pillDisabled: false,
+    showPendingReload,
+    canReloadNow,
+    capabilitiesLimited,
+    capabilityReasons,
+    disabledTools,
+    hasPendingHistoricalConfirmation: s.hasPendingHistoricalConfirmation,
+    conflictReason: s.conflictReason,
+    activePresetId: s.activePresetId,
+    activePresetName: s.activePresetName,
+    autoModePreview: s.autoModePreview ?? null,
+    parentAgentId: s.parentAgentId,
+    parentTitle: s.parentTitle ?? null,
+    roleId: s.roleId,
+    commanderSource: s.commanderSource,
+    excludedByDirectory: s.excludedByDirectory,
+  };
+
+  if (!effectiveGlobalEnabled) {
+    return {
+      ...common,
+      state: "global-disabled",
+      tone: "muted",
+      canMutate: false,
+      effectiveEnabled: false,
+      showPendingReload: false,
+      canReloadNow: false,
+    };
+  }
+
+  if (s.sessionKind === "conflict") {
+    return {
+      ...common,
+      state: "conflict",
+      tone: "danger",
+      canMutate: false,
+      effectiveEnabled: false,
+    };
+  }
+
+  if (s.sessionKind === "team-member") {
+    return {
+      ...common,
+      state: "team-member",
+      tone: capabilitiesLimited ? "warning" : "neutral",
+      canMutate: false,
+      effectiveEnabled: s.effectiveEnabled,
+    };
+  }
+
+  if (s.sessionKind === "unmanaged-child") {
+    return {
+      ...common,
+      state: "unmanaged-child",
+      tone: s.hasPendingHistoricalConfirmation ? "warning" : "muted",
+      canMutate: true,
+      canEnableNestedCommander: true,
+      effectiveEnabled: false,
+    };
+  }
+
+  const isFollowingDefault =
+    s.explicitTeamEnabled === null && s.explicitPresetId === null;
+  const activeModeSelection: ComposerCommanderModeSelection =
+    s.explicitTeamEnabled === false
+      ? "off"
+      : !isFollowingDefault
+        ? `preset:${s.activePresetId}`
+        : "auto";
+
+  if (s.sessionKind === "nested-commander") {
+    const blockedByLabel = s.commanderSource === "label";
+    return {
+      ...common,
+      state: "nested-commander",
+      tone:
+        showPendingReload || (s.effectiveEnabled && capabilitiesLimited)
+          ? "warning"
+          : s.effectiveEnabled
+            ? "active"
+            : "muted",
+      canMutate: true,
+      canSwitchCommanderMode: true,
+      canDisableNestedCommander: !blockedByLabel,
+      disableNestedCommanderBlockedByLabel: blockedByLabel,
+      activeModeSelection,
+      isFollowingDefault,
+      effectiveEnabled: s.effectiveEnabled,
+    };
+  }
+
+  return {
+    ...common,
+    state: "root-commander",
+    tone:
+      showPendingReload || (s.effectiveEnabled && capabilitiesLimited)
+        ? "warning"
+        : s.effectiveEnabled
+          ? "active"
+          : "muted",
+    canMutate: true,
+    canSwitchCommanderMode: true,
+    activeModeSelection,
+    isFollowingDefault,
+    effectiveEnabled: s.effectiveEnabled,
+  };
+}
+
+export type ComposerAutoOptionDescriptionKind =
+  | "default"
+  | "nested-default"
+  | "workspace-disabled"
+  | "excluded-directory"
+  | "disabled";
+
+export interface ComposerAutoOptionDisplay {
+  readonly kind: ComposerAutoOptionDescriptionKind;
+  readonly presetName: string | null;
+}
+
+export function deriveComposerAutoOptionDescriptionKind(input: {
+  readonly state: ComposerPillDisplayState;
+  readonly globalEnabled: boolean;
+  readonly autoApplyToNewTopLevelAgents: boolean;
+  readonly workspaceOverrideEnabled?: boolean | null;
+  readonly excludedByDirectory?: string | null;
+  readonly hasDefaultPreset: boolean;
+  readonly autoModePreview?: SessionTeamStateOutput["autoModePreview"];
+}): ComposerAutoOptionDescriptionKind {
+  if (!input.globalEnabled) return "disabled";
+  const preview = input.autoModePreview;
+  if (preview) {
+    if (!preview.effectiveEnabled) {
+      if (preview.decisionSource === "workspace-override") {
+        return "workspace-disabled";
+      }
+      if (
+        preview.decisionSource === "excluded-directory" ||
+        Boolean(preview.excludedByDirectory)
+      ) {
+        return "excluded-directory";
+      }
+      return "disabled";
+    }
+    const hasPreset = Boolean(
+      preview.presetName?.trim() || preview.presetId?.trim() || input.hasDefaultPreset,
+    );
+    if (!hasPreset) return "disabled";
+    return input.state === "nested-commander" ? "nested-default" : "default";
+  }
+
+  if (input.workspaceOverrideEnabled === false) return "workspace-disabled";
+  if (input.workspaceOverrideEnabled === true) {
+    if (!input.hasDefaultPreset) return "disabled";
+    return input.state === "nested-commander" ? "nested-default" : "default";
+  }
+  if (input.excludedByDirectory) return "excluded-directory";
+  if (input.state === "nested-commander") {
+    return input.hasDefaultPreset ? "nested-default" : "disabled";
+  }
+  return input.autoApplyToNewTopLevelAgents && input.hasDefaultPreset
+    ? "default"
+    : "disabled";
+}
+
+export function deriveComposerAutoOptionDisplay(input: {
+  readonly state: ComposerPillDisplayState;
+  readonly globalEnabled: boolean;
+  readonly autoApplyToNewTopLevelAgents: boolean;
+  readonly workspaceOverrideEnabled?: boolean | null;
+  readonly excludedByDirectory?: string | null;
+  readonly defaultPresetName?: string | null;
+  readonly autoModePreview?: SessionTeamStateOutput["autoModePreview"];
+}): ComposerAutoOptionDisplay {
+  const preview = input.autoModePreview;
+  const presetName =
+    preview?.presetName?.trim() ||
+    preview?.presetId?.trim() ||
+    input.defaultPresetName?.trim() ||
+    null;
+  const kind = deriveComposerAutoOptionDescriptionKind({
+    state: input.state,
+    globalEnabled: input.globalEnabled,
+    autoApplyToNewTopLevelAgents: input.autoApplyToNewTopLevelAgents,
+    workspaceOverrideEnabled: input.workspaceOverrideEnabled,
+    excludedByDirectory: input.excludedByDirectory,
+    hasDefaultPreset: Boolean(presetName),
+    autoModePreview: preview,
+  });
+  return { kind, presetName };
 }

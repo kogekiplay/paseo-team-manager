@@ -1,12 +1,68 @@
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
-import type { ProviderCatalogEntry } from "../shared/contracts.ts";
+import type { HostPaseoApi } from "./paseo-types.ts";
+import type { ProviderCatalogEntry, SessionCapabilitiesSummary } from "../shared/contracts.ts";
 import { detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
-import { findMemberByRole, isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig } from "../shared/policy.ts";
+import { findMemberByRole, resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig, type SessionIdentity } from "../shared/policy.ts";
 import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { LABEL_KEYS, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
+import { LABEL_KEYS, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
+
+type OpenRequest = PluginHookRequests["agent.open.before"];
+
+export interface SessionRuntime {
+  opened: Map<string, { identity: SessionIdentity; capabilities: SessionCapabilitiesSummary }>;
+  configGeneration: Map<string, {
+    generation: number;
+    openedGeneration: number;
+    mode: string;
+    reloading: boolean;
+  }>;
+  cancelAutoArchive?: (agentId: string) => void;
+}
+
+// Compare only the metadata written by set_session_mode. A delayed open may
+// carry a snapshot from before the last write. Missing and cleared keys agree.
+export function sessionModeKey(metadata?: Readonly<Record<string, unknown>> | null) {
+  return JSON.stringify([METADATA_KEYS.kind, METADATA_KEYS.teamEnabled, METADATA_KEYS.presetId]
+    .map(key => metadata?.[key] ?? null));
+}
+
+export function resolveMemberTemplate(
+  settings: TeamSettingsValues, roleId: string, scope: Pick<OpenRequest, "labels"> & {
+    metadata?: Readonly<Record<string, unknown>> | null;
+    workspaceId?: string | null;
+    cwd?: string | null;
+  }, homeDir: string, parent?: EffectiveTeamConfig | null,
+) {
+  const { labels, metadata, workspaceId, cwd } = scope;
+  const ids = [readLabelValue(labels, LABEL_KEYS.preset), metadata?.[METADATA_KEYS.presetId], parent?.presetId];
+  const preferred = ids.map(id => typeof id === "string" ? settings.presets.find(p => p.id === id.trim()) : undefined)
+    .find(preset => preset !== undefined) ?? resolveEffectiveTeamConfig({ settings, workspaceId, cwd, homeDir }).basePreset;
+  return findMemberByRole(settings, roleId, preferred);
+}
+
+export function summarizeCapabilities({ tools, appendSystemPrompt, disabledTools }: OpenRequest["capabilities"]): SessionCapabilitiesSummary {
+  const reasons = [];
+  if (!tools) reasons.push("tools-unavailable");
+  if (!appendSystemPrompt) reasons.push("prompt-unavailable");
+  if (disabledTools.length) reasons.push("disabled-tools");
+  return { tools, appendSystemPrompt, disabledTools: [...disabledTools], limited: reasons.length > 0, reasons };
+}
+
+export async function readAgentBounded(paseo: HostPaseoApi, id: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 500); });
+  try {
+    const result = await Promise.race([paseo.agents.ref(id).refresh(), timeout]);
+    return result?.agent?.id === id ? result.agent : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function resolveAgentCreateMember(
   request: PluginHookRequests["agent.create.before"],
@@ -18,9 +74,10 @@ export function resolveAgentCreateMember(
   const metadataRole = metadata?.[METADATA_KEYS.roleId];
   if (typeof metadataRole !== "string" || !metadataRole.trim()) return;
   const roleId = metadataRole.trim().toLowerCase();
-  // The 0.17.1 hook type predates workspaceId.
-  const scopedRequest = request as { workspaceId?: string | null; config: { workspaceId?: string | null } };
-  const workspaceId = scopedRequest.workspaceId ?? scopedRequest.config.workspaceId;
+  const kind = metadata?.[METADATA_KEYS.kind];
+  if ((typeof kind === "string" && kind.trim().toLowerCase() === SESSION_KIND_COMMANDER) ||
+      resolveSessionIdentity(request).kind === "conflict") return;
+  const { workspaceId } = request;
   const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd: config.cwd, metadata, homeDir });
   if (!effective.enabled) return;
   return findMemberByRole(settings, roleId, effective.preset);
@@ -69,7 +126,8 @@ export function canOfferSessionRename(
   settings: TeamSettingsValues,
   homeDir: string,
 ) {
-  if (request.purpose !== "interactive" || request.background || request.parentAgentId || isSubagentLabels(request.labels)) return false;
+  if (request.purpose !== "interactive" || !resolveSessionIdentity(request).isCommander ||
+      !request.capabilities.tools || request.capabilities.disabledTools.includes("team_rename_session")) return false;
   const state = resolveSessionTitleManagementState(request.title, request.metadata, request.agentId, {
     allowByDefault: settings.allowCommanderSessionRename === true,
   });
@@ -89,39 +147,40 @@ export function applyAgentOpenBefore(
   hostPlatform: HostPlatform = detectHostPlatform(),
 ): PluginHookRequests["agent.open.before"] | undefined {
   if (request.purpose === "history" || request.background) return;
-  const { labels, metadata, cwd, workspaceId } = request;
-  const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd, metadata, labels, homeDir });
+  const { labels, metadata, cwd, workspaceId, capabilities } = request;
+  const identity = resolveSessionIdentity(request);
+  const attach = (tools: readonly AgentToolDefinition[], prompt: () => string) => {
+    const allowed = capabilities.tools ? tools.filter((tool) => !capabilities.disabledTools.includes(tool.name)) : [];
+    if (!allowed.length && !capabilities.appendSystemPrompt) return;
+    return {
+      ...request,
+      ...(allowed.length ? { tools: [...request.tools, ...allowed] } : {}),
+      ...(capabilities.appendSystemPrompt ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt()] } : {}),
+    };
+  };
   const desktopQA = resolveDesktopQaSettings(settings);
-  const prompts = request.appendSystemPrompt ?? [];
 
-  if (isSubagentLabels(labels)) {
+  if (identity.kind === "team-member") {
+    // A member may recover its own prompt under the local policy, but never commander tools.
+    const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd, metadata, homeDir });
     if (!settings.enabled || metadata?.[METADATA_KEYS.teamEnabled] === false) return;
     if (!effective.enabled && !parentEffective?.enabled) return;
-    const roleId = resolveSubagentRoleId({ labels, metadata, title: request.title });
+    const { roleId } = identity;
     if (!roleId) return;
-    // Creation can infer a metadata preset before it has access to the caller's labels.
-    const labeledPresetId = readLabelValue(labels, LABEL_KEYS.preset);
-    const labeledPreset = settings.presets.find((preset) => preset.id === labeledPresetId);
-    const match = findMemberByRole(settings, roleId, labeledPreset?.id ?? parentEffective?.presetId ?? effective.presetId);
+    const match = resolveMemberTemplate(settings, roleId, request, homeDir, parentEffective);
     if (!match) return;
     // Historical title fallback is for prompt recovery only.
     const attachDesktop = desktopQA.enabled && desktopQaTool &&
       resolveFreefallRoleTier(resolveSubagentRoleId({ labels, metadata }) ?? "") === "operator";
-    return {
-      ...request,
-      ...(attachDesktop ? { tools: [...request.tools, desktopQaTool] } : {}),
-      appendSystemPrompt: [...prompts, buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform })],
-    };
+    return attach(attachDesktop ? [desktopQaTool] : [], () =>
+      buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform }));
   }
 
+  const effective = resolveEffectiveTeamConfig({ ...request, settings, homeDir });
   if (!effective.enabled) return;
   const { resolved } = resolvePresetMembers(effective.preset, catalogProviders, request.provider);
-  return {
-    ...request,
-    appendSystemPrompt: [...prompts, buildCommanderPrompt({
-      preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
-      desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform,
-    })],
-    tools: [...request.tools, ...("execute" in commanderTools ? [commanderTools] : commanderTools)],
-  };
+  return attach("execute" in commanderTools ? [commanderTools] : commanderTools, () => buildCommanderPrompt({
+    preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
+    desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform,
+  }));
 }

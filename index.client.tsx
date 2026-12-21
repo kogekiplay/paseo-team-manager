@@ -5,39 +5,56 @@ import type {
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ComposerTeamControl } from "./client/composer-control.tsx";
+import { ComposerTeamPill } from "./client/composer-team-pill.tsx";
 import { messages } from "./client/messages.ts";
 import { transformRosterToolCall } from "./client/roster-timeline-model.ts";
 import { TeamRosterTimelineCard } from "./client/roster-timeline.tsx";
+import {
+  notifySessionStateRefresh,
+  runWithSessionActionLock,
+} from "./client/session-action-lock.ts";
 import { TeamMainScreen, TeamSettingsScreen } from "./client/settings-screen.tsx";
 import {
   bindSettingsStore,
   getSettingsStoreSnapshot,
-  patchTeamSettings,
   subscribeSettingsStore,
 } from "./client/settings-store.ts";
 import { TeamAgentPanel, TeamWorkspacePanel } from "./client/team-panel.tsx";
 import {
-  buildComposerMetadataPatch,
-  COMPOSER_AUTO_VALUE,
-  COMPOSER_OFF_VALUE,
-  COMPOSER_PRESET_PREFIX,
-  parseTeamSlashArgs,
-  updateWorkspaceOverride,
-  type ComposerTeamValue,
+  planTeamSlashExecution,
+  planToggleSessionTeamMode,
+  resolveTeamSlashCommand,
 } from "./client/team-state.ts";
 import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
-  getWorkspaceTeamStateRpc,
+  getSessionTeamStateRpc,
+  setSessionTeamModeRpc,
+  type SessionTeamStateOutput,
 } from "./shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "./shared/icon.ts";
-import { resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import {
   ROSTER_TIMELINE_KIND,
   ROSTER_TIMELINE_VERSION,
   RosterTimelineItemDataSchema,
 } from "./shared/roster-timeline.ts";
-import { METADATA_KEYS, SETTINGS_ID } from "./shared/settings.ts";
+import { SETTINGS_ID } from "./shared/settings.ts";
+
+function formatConflictReasonForClient(
+  client: PluginClientContext,
+  reason: SessionTeamStateOutput["conflictReason"] | undefined,
+): string {
+  if (reason === "parent-mismatch") {
+    return client.i18n.t(messages, "composer.conflictReasons.parent-mismatch");
+  }
+  if (reason === "role-and-commander-conflict") {
+    return client.i18n.t(
+      messages,
+      "composer.conflictReasons.role-and-commander-conflict",
+    );
+  }
+  return client.i18n.t(messages, "composer.conflictReasons.unknown");
+}
 
 function TeamSidebarItem({
   currentScreen,
@@ -55,6 +72,7 @@ function TeamSidebarItem({
 export default function contribute(client: PluginClientContext) {
   let disposed = false;
   let removeComposerItem: PluginCleanup | null = null;
+  let removeComposerPillItem: PluginCleanup | null = null;
 
   const unbindStore = bindSettingsStore(client);
 
@@ -62,15 +80,31 @@ export default function contribute(client: PluginClientContext) {
     if (disposed) return;
     const { values } = getSettingsStoreSnapshot();
 
-    if (values.showComposerControl && !removeComposerItem) {
-      removeComposerItem = client.addComposerItem({
-        id: "team-mode",
-        Component: ComposerTeamControl,
-      });
-    } else if (!values.showComposerControl && removeComposerItem) {
-      const remover = removeComposerItem;
-      removeComposerItem = null;
-      void remover();
+    if (values.showComposerControl) {
+      if (!removeComposerItem) {
+        removeComposerItem = client.addComposerItem({
+          id: "team-mode",
+          Component: ComposerTeamControl,
+        });
+      }
+      if (!removeComposerPillItem) {
+        removeComposerPillItem = client.addComposerPillItem({
+          id: "team-mode-pill",
+          title: messages.message("composer.title"),
+          Component: ComposerTeamPill,
+        });
+      }
+    } else {
+      if (removeComposerItem) {
+        const remover = removeComposerItem;
+        removeComposerItem = null;
+        void remover();
+      }
+      if (removeComposerPillItem) {
+        const remover = removeComposerPillItem;
+        removeComposerPillItem = null;
+        void remover();
+      }
     }
   };
 
@@ -138,18 +172,62 @@ export default function contribute(client: PluginClientContext) {
     icon: TEAM_MANAGER_ICON,
     keywords: ["team", "toggle", "commander", "session", "团队", "切换", "指挥"],
     context: "agent",
-    async onSelect({ paseo, workspace, agent }) {
-      const { values: settings } = getSettingsStoreSnapshot();
-      const effective = resolveEffectiveTeamConfig({
-        settings,
-        workspaceId: workspace.id,
-        cwd: agent.cwd,
-        metadata: agent.metadata,
-        labels: agent.labels,
+    async onSelect({ rpc, workspace, agent }) {
+      const outcome = await runWithSessionActionLock(agent.id, async () => {
+        const sessionState = await rpc(getSessionTeamStateRpc, {
+          agentId: agent.id,
+          workspaceId: workspace.id,
+          cwd: agent.cwd,
+        });
+        const plan = planToggleSessionTeamMode(sessionState);
+        if (plan.kind === "error") {
+          if (plan.code === "global-disabled") {
+            throw new Error(
+              client.i18n.t(messages, "commands.toggleGlobalDisabled"),
+            );
+          }
+          if (plan.code === "member-cannot-switch") {
+            throw new Error(
+              client.i18n.t(messages, "commands.toggleBlockedMember"),
+            );
+          }
+          if (plan.code === "conflict-cannot-switch") {
+            throw new Error(
+              client.i18n.t(messages, "commands.toggleBlockedConflict", {
+                reason: formatConflictReasonForClient(
+                  client,
+                  plan.conflictReason,
+                ),
+              }),
+            );
+          }
+          if (plan.code === "unmanaged-child-confirm-required") {
+            throw new Error(
+              client.i18n.t(messages, "commands.toggleUnmanagedChildConfirm"),
+            );
+          }
+          throw new Error(
+            client.i18n.t(messages, "commands.toggleBlockedUnsupported"),
+          );
+        }
+
+        const result = await rpc(setSessionTeamModeRpc, plan.input);
+        notifySessionStateRefresh(agent.id);
+        if (!result.ok) {
+          throw new Error(
+            result.error ??
+              client.i18n.t(
+                messages,
+                "settings.general.reloadIdleSessionsFallbackError",
+              ),
+          );
+        }
       });
-      await paseo.agents.ref(agent.id).setMetadata({
-        [METADATA_KEYS.teamEnabled]: !effective.enabled,
-      });
+      if (!outcome.acquired) {
+        throw new Error(
+          client.i18n.t(messages, "commands.sessionActionInProgress"),
+        );
+      }
     },
   });
 
@@ -157,12 +235,28 @@ export default function contribute(client: PluginClientContext) {
     name: "team",
     description: messages.message("slash.description"),
     argumentHint: messages.message("slash.argumentHint"),
-    context: "workspace",
-    async onSubmit({ args, workspace, composers, rpc, openPanel, openSettings }) {
-      const parsed = parseTeamSlashArgs(args);
+    context: "agent",
+    async onSubmit({
+      args,
+      workspace,
+      agent,
+      rpc,
+      workspaceLayout,
+      openPanel,
+      openSettings,
+    }) {
+      const { values: settings } = getSettingsStoreSnapshot();
+      const parsed = resolveTeamSlashCommand(args, settings.presets);
 
       if (parsed.kind === "panel") {
-        openPanel("team-workspace");
+        if (workspaceLayout?.open) {
+          workspaceLayout.open({
+            panelId: "team-status",
+            params: { agentId: agent.id },
+          });
+        } else {
+          openPanel("team-status");
+        }
         return;
       }
 
@@ -177,197 +271,139 @@ export default function contribute(client: PluginClientContext) {
         );
       }
 
-      const { values: settings } = getSettingsStoreSnapshot();
-      const focusedComposer = composers({ focused: true })[0] ?? null;
-
-      if (parsed.kind === "reset-overrides") {
-        if (focusedComposer) {
-          const directAgentId = (
-            focusedComposer as { readonly agentId?: unknown }
-          ).agentId;
-          let targetAgentId =
-            typeof directAgentId === "string" && directAgentId.trim()
-              ? directAgentId.trim()
-              : null;
-
-          if (!targetAgentId && focusedComposer.context === "agent") {
-            const teamState = await rpc(getWorkspaceTeamStateRpc, {
-              workspaceId: workspace.id,
-            }).catch(() => null);
-            if (teamState) {
-              const matched = teamState.agents.find(
-                (item) => composers({ agentId: item.agentId })[0] === focusedComposer,
-              );
-              targetAgentId =
-                matched?.agentId ?? teamState.activeCommanderId ?? null;
-            }
-          }
-
-          if (targetAgentId) {
-            const cleared = await rpc(clearSessionOverridesRpc, {
-              agentId: targetAgentId,
-              clearAll: true,
-            });
-            if (!cleared.ok && cleared.error) {
-              throw new Error(cleared.error);
-            }
-          } else {
-            await focusedComposer.setMetadata({
-              [METADATA_KEYS.memberOverrides]: null,
-            });
-          }
-        } else {
-          openPanel("team-workspace");
-        }
-        return;
-      }
-
-      if (parsed.kind === "prune") {
-        let targetCommanderId: string | null = null;
-        if (focusedComposer) {
-          const directAgentId = (
-            focusedComposer as { readonly agentId?: unknown }
-          ).agentId;
-          let candidateAgentId =
-            typeof directAgentId === "string" && directAgentId.trim()
-              ? directAgentId.trim()
-              : null;
-
-          const teamState = await rpc(getWorkspaceTeamStateRpc, {
-            workspaceId: workspace.id,
-            ...(candidateAgentId ? { agentId: candidateAgentId } : {}),
-          }).catch(() => null);
-
-          if (!candidateAgentId && focusedComposer.context === "agent" && teamState) {
-            const matched = teamState.agents.find(
-              (item) => composers({ agentId: item.agentId })[0] === focusedComposer,
-            );
-            candidateAgentId =
-              matched?.agentId ?? teamState.activeCommanderId ?? null;
-          }
-
-          if (candidateAgentId) {
-            const agentEntry = teamState?.agents.find(
-              (item) => item.agentId === candidateAgentId,
-            );
-            if (agentEntry) {
-              targetCommanderId = agentEntry.isCommander
-                ? agentEntry.agentId
-                : null;
-            } else if (focusedComposer.context === "agent") {
-              targetCommanderId = candidateAgentId;
-            }
-          }
-        }
-
-        if (!targetCommanderId) {
-          throw new Error(client.i18n.t(messages, "slash.pruneRequiresCommander"));
-        }
-
-        const result = await rpc(archiveStaleSubagentsRpc, {
-          commanderId: targetCommanderId,
+      const outcome = await runWithSessionActionLock(agent.id, async () => {
+        const sessionState = await rpc(getSessionTeamStateRpc, {
+          agentId: agent.id,
+          workspaceId: workspace.id,
+          cwd: agent.cwd,
         });
-        if (!result.ok || result.failedCount > 0) {
-          const errorMessage =
-            result.error ??
-            client.i18n.t(
-              messages,
-              "settings.general.archiveStaleSubagentsFallbackError",
+
+        const plan = planTeamSlashExecution(
+          parsed,
+          sessionState,
+          settings.presets,
+        );
+
+        if (plan.kind === "error") {
+          if (plan.code === "invalid-args") {
+            throw new Error(
+              client.i18n.t(messages, "slash.invalidArgs", {
+                arg: plan.raw ?? args.trim(),
+              }),
             );
-          if (result.failedCount > 0) {
+          }
+          if (plan.code === "preset-not-found") {
+            throw new Error(
+              client.i18n.t(messages, "slash.presetNotFound", {
+                presetId: plan.presetId ?? "",
+              }),
+            );
+          }
+          if (plan.code === "prune-requires-commander") {
+            throw new Error(
+              client.i18n.t(messages, "slash.pruneRequiresCommander"),
+            );
+          }
+          if (plan.code === "reset-requires-commander") {
+            throw new Error(
+              client.i18n.t(messages, "slash.resetOverridesRequiresCommander"),
+            );
+          }
+          if (plan.code === "member-cannot-switch") {
+            throw new Error(
+              client.i18n.t(messages, "slash.memberCannotSwitchMode"),
+            );
+          }
+          if (plan.code === "conflict-cannot-switch") {
+            throw new Error(
+              client.i18n.t(messages, "slash.conflictCannotSwitchMode", {
+                reason: formatConflictReasonForClient(
+                  client,
+                  plan.conflictReason,
+                ),
+              }),
+            );
+          }
+          if (plan.code === "unmanaged-child-confirm-required") {
+            throw new Error(
+              client.i18n.t(messages, "slash.unmanagedChildConfirmRequired"),
+            );
+          }
+          if (plan.code === "global-disabled") {
+            throw new Error(client.i18n.t(messages, "slash.globalDisabled"));
+          }
+          throw new Error(
+            client.i18n.t(messages, "slash.unsupportedSessionKind"),
+          );
+        }
+
+        if (plan.kind === "reset-overrides") {
+          const cleared = await rpc(clearSessionOverridesRpc, {
+            agentId: plan.agentId,
+            clearAll: true,
+          });
+          notifySessionStateRefresh(agent.id);
+          if (!cleared.ok && cleared.error) {
+            throw new Error(cleared.error);
+          }
+          return;
+        }
+
+        if (plan.kind === "prune") {
+          const result = await rpc(archiveStaleSubagentsRpc, {
+            commanderId: plan.commanderId,
+          });
+          notifySessionStateRefresh(agent.id);
+          if (!result.ok || result.failedCount > 0) {
+            const errorMessage =
+              result.error ??
+              client.i18n.t(
+                messages,
+                "settings.general.archiveStaleSubagentsFallbackError",
+              );
+            if (result.failedCount > 0) {
+              throw new Error(
+                client.i18n.t(
+                  messages,
+                  "settings.general.archiveStaleSubagentsPartialErrorToast",
+                  {
+                    archived: result.archivedCount,
+                    failed: result.failedCount,
+                    error: errorMessage,
+                  },
+                ),
+              );
+            }
             throw new Error(
               client.i18n.t(
                 messages,
-                "settings.general.archiveStaleSubagentsPartialErrorToast",
-                {
-                  archived: result.archivedCount,
-                  failed: result.failedCount,
-                  error: errorMessage,
-                },
+                "settings.general.archiveStaleSubagentsErrorToast",
+                { error: errorMessage },
               ),
             );
           }
-          throw new Error(
-            client.i18n.t(
-              messages,
-              "settings.general.archiveStaleSubagentsErrorToast",
-              { error: errorMessage },
-            ),
-          );
+          return;
         }
-        return;
-      }
 
-      if (parsed.kind === "preset") {
-        const matched = settings.presets.find(
-          (item) => item.id.toLowerCase() === parsed.presetId.toLowerCase(),
+        if (plan.kind === "set-mode") {
+          const result = await rpc(setSessionTeamModeRpc, plan.input);
+          notifySessionStateRefresh(agent.id);
+          if (!result.ok) {
+            throw new Error(
+              result.error ??
+                client.i18n.t(
+                  messages,
+                  "settings.general.reloadIdleSessionsFallbackError",
+                ),
+            );
+          }
+        }
+      });
+
+      if (!outcome.acquired) {
+        throw new Error(
+          client.i18n.t(messages, "commands.sessionActionInProgress"),
         );
-        if (!matched) {
-          throw new Error(
-            client.i18n.t(messages, "slash.presetNotFound", {
-              presetId: parsed.presetId,
-            }),
-          );
-        }
-        if (focusedComposer) {
-          const val = `${COMPOSER_PRESET_PREFIX}${matched.id}` as ComposerTeamValue;
-          await focusedComposer.setMetadata(buildComposerMetadataPatch(val));
-        } else {
-          await patchTeamSettings((current) => ({
-            workspaceOverrides: updateWorkspaceOverride(current, workspace.id, {
-              enabled: true,
-              presetId: matched.id,
-            }).workspaceOverrides,
-          }));
-        }
-        return;
-      }
-
-      if (parsed.kind === "on") {
-        if (focusedComposer) {
-          await focusedComposer.setMetadata({
-            [METADATA_KEYS.teamEnabled]: true,
-          });
-        } else {
-          await patchTeamSettings((current) => ({
-            workspaceOverrides: updateWorkspaceOverride(current, workspace.id, {
-              ...current.workspaceOverrides[workspace.id],
-              enabled: true,
-            }).workspaceOverrides,
-          }));
-        }
-        return;
-      }
-
-      if (parsed.kind === "off") {
-        if (focusedComposer) {
-          await focusedComposer.setMetadata(
-            buildComposerMetadataPatch(COMPOSER_OFF_VALUE),
-          );
-        } else {
-          await patchTeamSettings((current) => ({
-            workspaceOverrides: updateWorkspaceOverride(current, workspace.id, {
-              ...current.workspaceOverrides[workspace.id],
-              enabled: false,
-            }).workspaceOverrides,
-          }));
-        }
-        return;
-      }
-
-      // parsed.kind === "auto"
-      if (focusedComposer) {
-        await focusedComposer.setMetadata(
-          buildComposerMetadataPatch(COMPOSER_AUTO_VALUE),
-        );
-      } else {
-        await patchTeamSettings((current) => ({
-          workspaceOverrides: updateWorkspaceOverride(
-            current,
-            workspace.id,
-            null,
-          ).workspaceOverrides,
-        }));
       }
     },
   });
@@ -391,6 +427,11 @@ export default function contribute(client: PluginClientContext) {
     if (removeComposerItem) {
       const remover = removeComposerItem;
       removeComposerItem = null;
+      void remover();
+    }
+    if (removeComposerPillItem) {
+      const remover = removeComposerPillItem;
+      removeComposerPillItem = null;
       void remover();
     }
     void removeRosterTimelineRenderer();

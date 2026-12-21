@@ -95,6 +95,11 @@ export function ComposerTeamControl(props: PluginComposerItemProps) {
     [composer],
   );
 
+  // Existing agent sessions are rendered via the identity-aware ComposerTeamPill.
+  if (composer.context === "agent") {
+    return null;
+  }
+
   return (
     <Select<ComposerTeamValue>
       title={t("composer.title")}

@@ -7,6 +7,8 @@ export interface SubagentHygieneCandidate {
   status: string;
   archivedAt?: string | null;
   background?: boolean;
+  protectedFromParentArchive?: boolean;
+  hasLiveChildren?: boolean;
   workspaceId?: string | null;
   updatedAt?: string | null;
   syncStatus?: string | null;
@@ -47,7 +49,9 @@ export function selectSubagentsToArchive({
   for (const agent of agents) {
     const { agentId, status, workspaceId } = agent;
     if (agent.archivedAt || agent.background) continue;
-    if (status === "running" || status === "initializing") {
+    if (agent.protectedFromParentArchive || agent.hasLiveChildren) {
+      skippedProtectedIds.push(agentId);
+    } else if (status === "running" || status === "initializing") {
       skippedBusyIds.push(agentId);
     } else if (protectedAgentIds?.has(agentId)) {
       skippedProtectedIds.push(agentId);

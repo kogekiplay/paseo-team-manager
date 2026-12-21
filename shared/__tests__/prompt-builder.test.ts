@@ -105,7 +105,8 @@ test("default full-stack prompt lists four core roles, three on demand and both 
     const section = member.enabled ? core : onDemand;
     assert.ok(section.includes(`- ${member.name} ${member.roleId} 并行 ${limits[i]} ${member.responsibilities}`), member.roleId);
   }
-  assert.match(core, /`create_agent`传provider\/settings.*labels: .*title: .*initialPrompt（目标\/文件边界\/契约\/验收）.*派发均设`notifyOnFinish: true`/);
+  assert.match(core, /`create_agent`传provider\/settings.*labels: .*title: .*initialPrompt（目标\/文件边界\/契约\/验收）/);
+  assert.doesNotMatch(prompt, /notifyOnFinish/);
   assert.deepEqual(Array.from(core.matchAll(/`labels: (\{.+?\})`/g), ([, json]) => JSON.parse(json)), [
     { "paseo-team-manager.role": "<roleId>", "paseo-team-manager.preset": "<presetId>" },
   ]);
@@ -213,6 +214,7 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
   assert.match(tools, /宿主MCP.*Paseo.*延迟加载.*`call_mcp_tool\(ServerName="paseo", \.\.\.\)`.*勿臆造`mcp_paseo_\*`/);
   assert.match(tools, /原生create_agent\/send_agent_prompt.*Subagents轨道与唤醒/);
 
+  assert.match(capacity, /以注入名册为准，勿查list_profiles。/);
   assert.match(capacity, /派发\/复用前查 `team_get_roster`.*容量与同步计划/);
   assert.match(capacity, /同角色跨模型\/worktree运行中（含initializing）\+本轮复用\+新建≤并行上限/);
   assert.match(capacity, /超额等回调.*忙时禁派无关任务/);
@@ -222,16 +224,16 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
   assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿1:1克隆.*权限模式由用户选/);
   assert.match(reuse, /同模型并行用主模型.*idle不占槽.*每角色仅留最新1个健康idle复用上下文/);
   assert.match(reuse, /多余#2\/#3.*已合入worktree.*closed.*archive_agent归档.*禁堆积/);
-  assert.match(reuse, /禁归档运行中.*持桌面锁.*排队.*未合入worktree/);
+  assert.match(reuse, /禁归档运行中.*下级指挥.*持桌面锁.*排队.*未合入worktree/);
   assert.doesNotMatch(prompt, /仅用户明示才归档|留旧会话/);
 
   assert.match(isolation, /只读可共享并行/);
   assert.match(isolation, /写仅限文件白名单互斥且构建\/依赖\/提交无冲突时共享.*禁子并发git commit或装依赖/);
   assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用`create_workspace\(isolation: "worktree"\)`隔离.*指挥审查合入/);
 
-  assert.match(callbacks, /同批单轮连派.*立即结束本轮等回调.*禁轮询get_agent_status/);
-  assert.match(callbacks, /仅父等子.*禁反向回调.*子中途发信须`notifyOnFinish: false`/);
-  assert.match(callbacks, /无新任务确认\/收尾不回发/);
+  assert.match(callbacks, /仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。/);
+  assert.match(callbacks, /同批连派即结束本轮等回调，禁轮询、反向订阅和回执。/);
+  assert.doesNotMatch(prompt, /notifyOnFinish/);
 
   assert.match(cost, /名册首选\/备选.*禁擅用池外高成本模型/);
   assert.match(cost, /单指挥高成本.*fable.*6\.0–6\.2或版本不明的astra.*默认并行≤1/);
@@ -353,7 +355,7 @@ test("Freefall operators receive observation, background tasks, input and verifi
     assert.match(prompt, /脱敏报告 passed\/failed\/blocked\/unverified.*task_id.*分别计分.*清理.*焦点.*release/);
     assert.match(prompt, /^8\. .*分段实测耗时.*原生 Freefall \/ 独立浏览器 \/ iOS\/Android 模拟器 \/ 模拟测试分别计分.*持锁者.*release/m);
     assert.doesNotMatch(prompt, /freefall_set_mode|freefall_point|dry-run/);
-    assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent|notifyOnFinish: true|### 桌面观察/);
+    assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent|notifyOnFinish|### 桌面观察/);
   }
 });
 
@@ -500,19 +502,19 @@ test("child prompts preserve role-specific instructions, boundaries and reportin
   assert.ok(buildSubagentRolePrompt({ preset, member: preset.members[0], cwd }).length <= 500);
 });
 
-test("the child reports completion through Paseo and disables callbacks on necessary parent messages", () => {
+test("the child reports completion through Paseo and never subscribes to the parent", () => {
   const [preset] = createDefaultPresets();
   const member = { ...preset.members[0], rolePrompt: " ", responsibilities: " " };
   const prompt = buildSubagentRolePrompt({ preset, member });
-  assert.doesNotMatch(prompt, /工作目录|角色职责|角色指令|notifyOnFinish: true/);
-  assert.match(prompt, /单向回报防死循环.*直接输出最终汇报并结束本轮.*Paseo 自动回传指挥.*无需再用 `send_agent_prompt` 发回执/);
-  assert.match(prompt, /中途确需向指挥发进度、阻塞或询问.*`send_agent_prompt` 必须显式传 `notifyOnFinish: false`/);
-  assert.match(prompt, /无新任务的确认或收尾.*直接结束本轮.*不回复/);
+  assert.doesNotMatch(prompt, /工作目录|角色职责|角色指令|notifyOnFinish/);
+  assert.match(prompt, /完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。/);
+  assert.match(prompt, /仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。/);
+  assert.match(prompt, /无新任务的确认或收尾不回复。/);
 });
 
-test("Freefall off preserves v0.9.0 prompt bytes across all host platforms", () => {
-  const hashes = ["e463ed27655af074b7d83197ee9c5538d1a8bd324a5b33f72c078eaa96be7431",
-    "6a96435f07db95f2bc8019cfa58ba39382de59a204919035e4e20e0fd5498bdf"];
+test("Freefall off preserves v0.12.0 prompt bytes across all host platforms", () => {
+  const hashes = ["8ba70781f5f80a5190c2cd469969ea0874025a34a0c0b5e79801cbdb68fce937",
+    "3ec1438268a980af96ad5f3f988fb3cce5f622e4d449b00bb60e7ae747cbe55e"];
   for (const [index, preset] of createDefaultPresets().entries()) {
     for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };

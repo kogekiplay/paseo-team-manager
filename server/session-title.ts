@@ -51,7 +51,7 @@ interface WriterOptions {
   now?: () => number;
 }
 
-// The 0.17.1 plugin SDK forwards "timeout" to execFile.
+// The plugin SDK forwards "timeout" to execFile.
 const runCli: Exec = (command, args, options) =>
   execCommand(command, args, { ...options, timeout: options.timeoutMs, shell: false });
 

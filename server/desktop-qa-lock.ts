@@ -403,7 +403,7 @@ export class DesktopQaCoordinator {
     const state = this.holder?.state;
     if (state && state.ownerAgentId === input.ownerAgentId && state.leaseToken === input.leaseToken &&
         state.generation === input.generation && state.turnId === input.turnId && state.scenarioId === input.scenarioId &&
-        (!this.turns.has(input.ownerAgentId) || this.turns.get(input.ownerAgentId) === input.turnId)) return this.holder;
+        this.turns.get(input.ownerAgentId) === input.turnId) return this.holder;
   }
 
   acquire(applicant: Applicant) {
@@ -416,7 +416,8 @@ export class DesktopQaCoordinator {
       try { applicant = { ...applicant, deviceResource: normalizeQaDevice(applicant.deviceResource) }; }
       catch { return denied("invalid-device"); }
     }
-    if (this.turns.has(ownerAgentId) && this.turns.get(ownerAgentId) !== turnId) return denied("turn-mismatch");
+    if (!this.currentTurn(ownerAgentId)?.trim()) return denied("missing-turn-id");
+    if (this.currentTurn(ownerAgentId) !== turnId) return denied("turn-mismatch");
     const existing = this.holder?.applicant.ownerAgentId === ownerAgentId
       ? this.holder.applicant : this.queue.find((ticket) => ticket.ownerAgentId === ownerAgentId);
     if (existing) {
@@ -1291,7 +1292,8 @@ export class DesktopQaCoordinator {
   deviceAcquire(ownerAgentId: string, turnId: string | null, device: QaDeviceResource, idleConfirmed = false) {
     if (this.disposed || !this.isEnabled()) return denied("desktop-qa-disabled");
     this.reconcile();
-    if (this.turns.has(ownerAgentId) && this.currentTurn(ownerAgentId) !== turnId) return denied("turn-mismatch");
+    if (!this.currentTurn(ownerAgentId)?.trim()) return denied("missing-turn-id");
+    if (this.currentTurn(ownerAgentId) !== turnId) return denied("turn-mismatch");
     try { device = normalizeQaDevice(device); } catch { return denied("invalid-device"); }
     const prior = this.devices.get(ownerAgentId);
     if (prior && (prior.turnId !== turnId || !isDeepStrictEqual(device, prior.device))) return denied("already-requested");

@@ -70,6 +70,72 @@ export const ProviderCatalogEntrySchema = z.object({
   models: z.array(ProviderCatalogModelSchema),
   controls: z.array(ProviderCatalogControlSchema),
 });
+export const SessionKindSchema = z.enum([
+  "root-commander", "nested-commander", "team-member", "unmanaged-child", "conflict", "background",
+]);
+const commanderSource = z.enum(["top-level", "label", "metadata"]).nullable();
+const conflictReason = z.enum(["parent-mismatch", "role-and-commander-conflict"]).nullable();
+
+export const SessionCapabilitiesSummarySchema = z.object({
+  tools: z.boolean(),
+  appendSystemPrompt: z.boolean(),
+  disabledTools: z.array(z.string()),
+  limited: z.boolean(),
+  reasons: z.array(z.string()),
+});
+
+export const sessionTeamStateInputSchema = z.strictObject({
+  agentId: z.string().trim().min(1),
+  workspaceId: z.string().trim().min(1).optional(),
+  cwd: z.string().optional(),
+});
+export const sessionTeamStateOutputSchema = z.object({
+  agentId: z.string(),
+  sessionKind: SessionKindSchema,
+  isCommander: z.boolean(),
+  isNestedCommander: z.boolean(),
+  commanderSource,
+  conflictReason,
+  protectedFromParentArchive: z.boolean(),
+  parentAgentId: z.string().nullable(),
+  parentTitle: z.string().nullable().optional(),
+  roleId: z.string().nullable(),
+  roleSource: z.enum(["label", "metadata", "title"]).nullable(),
+  globalEnabled: z.boolean(),
+  effectiveEnabled: z.boolean(),
+  decisionSource: EffectiveDecisionSourceSchema,
+  excludedByDirectory: z.string().nullable(),
+  activePresetId: z.string(),
+  activePresetName: z.string(),
+  autoModePreview: z.object({
+    effectiveEnabled: z.boolean(),
+    decisionSource: EffectiveDecisionSourceSchema,
+    excludedByDirectory: z.string().nullable(),
+    presetId: z.string(),
+    presetName: z.string(),
+  }).nullable().optional(),
+  explicitTeamEnabled: z.boolean().nullable(),
+  explicitPresetId: z.string().nullable(),
+  hasPendingHistoricalConfirmation: z.boolean(),
+  pendingReload: z.boolean(),
+  capabilities: SessionCapabilitiesSummarySchema.nullable(),
+  status: z.string(),
+  workspaceId: z.string().nullable(),
+  cwd: z.string().nullable(),
+});
+export const setSessionTeamModeInputSchema = z.strictObject({
+  agentId: z.string().trim().min(1),
+  action: z.enum(["auto", "off", "preset", "enable_nested_commander", "disable_nested_commander", "reload_if_idle"]),
+  presetId: z.string().trim().min(1).optional(),
+});
+export const setSessionTeamModeOutputSchema = z.object({
+  ok: z.boolean(),
+  reason: z.string().nullable(),
+  error: z.string().nullable(),
+  reloaded: z.boolean(),
+  reloadRequired: z.boolean(),
+});
+
 export const WorkspaceTeamAgentSchema = z.object({
   agentId: z.string(),
   title: z.string().nullable(),
@@ -85,6 +151,10 @@ export const WorkspaceTeamAgentSchema = z.object({
   cwd: z.string().nullable().default(null),
   isExternalWorktree: z.boolean().default(false),
   isCommander: z.boolean(),
+  sessionKind: SessionKindSchema.optional(),
+  commanderSource: commanderSource.optional(),
+  conflictReason: conflictReason.optional(),
+  protectedFromParentArchive: z.boolean().optional(),
   background: z.boolean(),
   updatedAt: z.string(),
   syncStatus: AgentSyncStatusSchema.nullable().optional(),
@@ -192,10 +262,15 @@ export const reloadIdleSessionsOutputSchema = z.object({
   failedCount: z.number().int().min(0),
   error: z.string().nullable(),
 });
-export const archiveStaleSubagentsInputSchema = z.object({
+export const archiveStaleSubagentsInputSchema = z.strictObject({
   commanderId: z.string().trim().min(1).optional(),
   includeAllCommanders: z.boolean().optional(),
-});
+}).refine(input => {
+  // Only a literally empty object may use the legacy host-wide default.
+  if (Object.keys(input).length === 0) return true;
+  if (input.commanderId) return input.includeAllCommanders !== true;
+  return !Object.hasOwn(input, "commanderId") && input.includeAllCommanders === true;
+}, "请指定单个指挥或明确选择全部指挥。");
 export const archiveStaleSubagentsOutputSchema = z.object({
   ok: z.boolean(),
   archivedCount: z.number().int().min(0),
@@ -211,6 +286,12 @@ export const getProviderCatalogRpc = defineRpc({
 });
 export const getProviderControlsRpc = defineRpc({
   name: "team.provider_controls", input: providerControlsInputSchema, output: providerControlsOutputSchema,
+});
+export const getSessionTeamStateRpc = defineRpc({
+  name: "team.session_state", input: sessionTeamStateInputSchema, output: sessionTeamStateOutputSchema,
+});
+export const setSessionTeamModeRpc = defineRpc({
+  name: "team.set_session_mode", input: setSessionTeamModeInputSchema, output: setSessionTeamModeOutputSchema,
 });
 export const getWorkspaceTeamStateRpc = defineRpc({
   name: "team.workspace_state", input: workspaceTeamStateInputSchema, output: workspaceTeamStateOutputSchema,
@@ -249,6 +330,12 @@ export type ProviderCatalogInput = z.infer<typeof providerCatalogInputSchema>;
 export type ProviderCatalogOutput = z.infer<typeof providerCatalogOutputSchema>;
 export type ProviderControlsInput = z.infer<typeof providerControlsInputSchema>;
 export type ProviderControlsOutput = z.infer<typeof providerControlsOutputSchema>;
+export type SessionKind = z.infer<typeof SessionKindSchema>;
+export type SessionCapabilitiesSummary = z.infer<typeof SessionCapabilitiesSummarySchema>;
+export type SessionTeamStateInput = z.infer<typeof sessionTeamStateInputSchema>;
+export type SessionTeamStateOutput = z.infer<typeof sessionTeamStateOutputSchema>;
+export type SetSessionTeamModeInput = z.infer<typeof setSessionTeamModeInputSchema>;
+export type SetSessionTeamModeOutput = z.infer<typeof setSessionTeamModeOutputSchema>;
 export type WorkspaceTeamStateInput = z.infer<typeof workspaceTeamStateInputSchema>;
 export type WorkspaceTeamStateOutput = z.infer<typeof workspaceTeamStateOutputSchema>;
 export type SessionTitleManagementSummary = z.infer<typeof SessionTitleManagementSummarySchema>;

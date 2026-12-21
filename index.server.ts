@@ -6,9 +6,9 @@ import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
 import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
-import { isSubagentLabels, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
-import { computeTeamSyncFingerprint, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "./shared/settings.ts";
-import { applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember } from "./server/hooks.ts";
+import { resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
+import { computeTeamSyncFingerprint, METADATA_KEYS, LABEL_KEYS } from "./shared/settings.ts";
+import { applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded, sessionModeKey, summarizeCapabilities, type SessionRuntime } from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
 import { createRosterHistory } from "./server/roster-history.ts";
@@ -19,25 +19,22 @@ import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
 
-async function readParentAgent(paseo: HostPaseoApi, parentId: string) {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 500); });
-  try {
-    const result = await Promise.race([paseo.agents.ref(parentId).refresh(), timeout]);
-    return result?.agent ?? null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export default function contribute(server: PluginServerContext, sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter()) {
   const homeDir = homedir();
   let desktopQaCoordinator: DesktopQaCoordinator | undefined;
+  const earlyTurns = new Map<string, string | null>();
   const getProtectedAgentIds = () => desktopQaCoordinator?.getProtectedAgentIds() ?? new Set<string>();
   const archiveJobs = new Map<string, AbortController>();
   const archiveCooldowns = new Map<string, ReturnType<typeof setTimeout>>();
+  const runtime: SessionRuntime = {
+    opened: new Map(), configGeneration: new Map(),
+    cancelAutoArchive(id) {
+      archiveJobs.get(id)?.abort();
+      archiveJobs.delete(id);
+      clearTimeout(archiveCooldowns.get(id));
+      archiveCooldowns.delete(id);
+    },
+  };
   let disposed = false;
   function cancelAutoArchive() {
     for (const job of archiveJobs.values()) job.abort();
@@ -63,12 +60,15 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         health: new FreefallHealthService(), reader: new MacAccessibilityReader(),
         getPolicy: () => resolveDesktopQaSettings(cache.getSettings()),
       });
+      for (const [id, turn] of earlyTurns) desktopQaCoordinator.onAgentTurnBefore(id, turn);
+      earlyTurns.clear();
     }
     return desktopQaCoordinator;
   };
   const desktopTool = () => {
     const lock = coordinator();
-    if (lock) return desktopQaTool ??= createDesktopQaLockTool(cache.getSettings, homeDir, lock, cache.getStatus);
+    if (lock) return desktopQaTool ??= createDesktopQaLockTool(cache.getSettings, homeDir, lock, cache.getStatus,
+      id => runtime.configGeneration.get(id)?.generation ?? 0);
   };
   let syncRevision = 0;
   const unsubscribeSettings = cache.subscribe((next, prev) => {
@@ -87,7 +87,9 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const titleSettingsStatus = () => disposed ? "invalid" : cache.getStatus();
   const renameTool = createRenameSessionTool(cache.getSettings, homeDir, sessionTitleWriter, titleSettingsStatus, titleTurns);
   function scheduleAutoArchive(paseo: HostPaseoApi, commanderId: string, openingCommander?: PluginHookRequests["agent.open.before"]) {
+    const generation = runtime.configGeneration.get(commanderId);
     void cache.waitReady().then(async () => {
+      if (generation !== runtime.configGeneration.get(commanderId)) return;
       const settings = cache.getSettings();
       if (disposed || cache.getStatus() !== "ready" || !settings.enabled || !settings.autoArchiveStaleSubagents ||
           archiveJobs.has(commanderId) || archiveCooldowns.has(commanderId)) return;
@@ -114,21 +116,29 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     return applyAgentCreateBefore(request, cache.getSettings(), homeDir, providers);
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
-    if (request.purpose === "history" || request.background) return;
+    if (request.purpose === "history" || disposed) return;
+    const config = runtime.configGeneration.get(request.agentId);
+    if (config && config.openedGeneration < config.generation && config.mode !== sessionModeKey(request.metadata)) return;
+    if (config && !config.reloading) config.openedGeneration = config.generation;
+    const identity = resolveSessionIdentity(request);
+    runtime.opened.set(request.agentId, { identity, capabilities: summarizeCapabilities(request.capabilities) });
+    if (request.background) return;
     await cache.waitReady();
     if (!cache.isReady()) return;
     const settings = cache.getSettings();
     if (!settings.enabled) return;
-    const effective = resolveEffectiveTeamConfig({ ...request, settings, homeDir });
-    if (isSubagentLabels(request.labels)) {
+    if (identity.kind === "team-member") {
       if (request.metadata?.[METADATA_KEYS.teamEnabled] === false) return;
-      const parentId = readLabelValue(request.labels, PARENT_AGENT_ID_LABEL);
-      const parent = !effective.enabled && parentId ? await readParentAgent(context.paseo, parentId) : null;
+      const presetLabel = readLabelValue(request.labels, LABEL_KEYS.preset);
+      const local = resolveEffectiveTeamConfig({ settings, workspaceId: request.workspaceId, cwd: request.cwd, metadata: request.metadata, homeDir });
+      const needParent = !local.enabled || !settings.presets.some(({ id }) => id === presetLabel);
+      const parent = needParent && identity.parentAgentId ? await readAgentBounded(context.paseo, identity.parentAgentId) : null;
       const currentSettings = effectiveSettings();
-      const parentEffective = parent && resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir });
+      const parentEffective = parent && !parent.archivedAt && resolveSessionIdentity(parent).isCommander
+        ? resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir }) : null;
       return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool());
     }
-    if (!effective.enabled) return;
+    if (!identity.isCommander || !resolveEffectiveTeamConfig({ ...request, settings, homeDir }).enabled) return;
     const providers = await catalogCache.ensureFresh(context.paseo, { cwd: request.cwd });
     const revision = syncRevision;
     const { enabled, preset, presetId } = resolveEffectiveTeamConfig({ ...request, settings: cache.getSettings(), homeDir });
@@ -142,31 +152,61 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const currentSettings = effectiveSettings();
     const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
       ? [...commanderTools, renameTool] : commanderTools;
+    if (runtime.configGeneration.get(request.agentId) !== config) return;
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
     return applyAgentOpenBefore(request, currentSettings, tools, homeDir, providers,
       revision === syncRevision ? driftedSubagents : []);
   });
-  function onAgentEnded(agentId: string) {
+  function onAgentEnded(agentId: string, archived = false) {
+    runtime.opened.delete(agentId);
+    if (archived) {
+      runtime.configGeneration.delete(agentId);
+      runtime.cancelAutoArchive?.(agentId);
+    }
+    earlyTurns.delete(agentId);
     titleTurns.end(agentId);
     desktopQaCoordinator?.onAgentEnded(agentId);
   }
+  async function turnIdentity(paseo: HostPaseoApi, agent: { id: string; parentAgentId: string | null }) {
+    const cached = runtime.opened.get(agent.id)?.identity;
+    if (cached) return cached.parentAgentId === agent.parentAgentId ? cached : null;
+    const current = await readAgentBounded(paseo, agent.id);
+    if (!current || current.archivedAt) return null;
+    const identity = resolveSessionIdentity(current);
+    return identity.parentAgentId === agent.parentAgentId ? identity : null;
+  }
   const lifecycleHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
-      if (!agent.parentAgentId && !agent.background) titleTurns.begin(agent.id, turnId);
-      if (agent.parentAgentId && !agent.background) coordinator()?.onAgentTurnBefore(agent.id, turnId);
+      if (agent.background || disposed) return;
+      titleTurns.begin(agent.id, turnId);
+      if (!agent.parentAgentId) return;
+      // Record the host turn synchronously, even before settings or labels
+      // are available. This token alone never authorizes a QA operation.
+      const identity = runtime.opened.get(agent.id)?.identity ?? resolveSessionIdentity(agent);
+      if (identity.isCommander || identity.kind === "conflict" || identity.kind === "background") return;
+      if (desktopQaCoordinator) desktopQaCoordinator.onAgentTurnBefore(agent.id, turnId);
+      else earlyTurns.set(agent.id, turnId);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId }, context) => {
       titleTurns.end(agent.id, turnId);
+      if (earlyTurns.get(agent.id) === turnId) earlyTurns.delete(agent.id);
       desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
-      if (agent.parentAgentId && !agent.background) scheduleAutoArchive(context.paseo, agent.parentAgentId);
+      if (!agent.parentAgentId || agent.background) return;
+      const identity = await turnIdentity(context.paseo, agent);
+      if (identity && (identity.kind === "team-member" || identity.kind === "unmanaged-child")) {
+        scheduleAutoArchive(context.paseo, agent.parentAgentId);
+      }
     }),
     server.addHook("agent.close.after", async ({ agent }) => onAgentEnded(agent.id)),
-    server.addHook("agent.archive.after", async ({ agent }) => onAgentEnded(agent.id)),
+    server.addHook("agent.archive.after", async ({ agent }) => onAgentEnded(agent.id, true)),
   ];
-  registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, coordinator, sessionTitleWriter);
+  registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, coordinator, sessionTitleWriter, runtime);
 
   return async () => {
     disposed = true;
+    runtime.opened.clear();
+    runtime.configGeneration.clear();
+    earlyTurns.clear();
     titleTurns.clear();
     sessionTitleWriter.clearCache();
     cancelAutoArchive();

@@ -9,7 +9,9 @@ export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
 export const MAX_MEMBER_CONCURRENCY = 6;
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
+export const SESSION_KIND_COMMANDER = "commander";
 export const METADATA_KEYS = {
+  kind: "paseo-team-manager.kind",
   teamEnabled: "paseo-team-manager.enabled",
   presetId: "paseo-team-manager.presetId",
   roleId: "paseo-team-manager.role",
@@ -17,6 +19,7 @@ export const METADATA_KEYS = {
   managedTitle: "paseo-team-manager.managedTitle",
 } as const;
 export const LABEL_KEYS = {
+  kind: "paseo-team-manager.kind",
   role: "paseo-team-manager.role",
   preset: "paseo-team-manager.preset",
 } as const;

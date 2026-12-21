@@ -1,8 +1,11 @@
+import { readAgentBounded, resolveMemberTemplate, sessionModeKey, type SessionRuntime } from "./hooks.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  getSessionTeamStateRpc, setSessionTeamModeRpc, type SessionTeamStateInput, type SessionTeamStateOutput,
+  type SetSessionTeamModeInput, type SetSessionTeamModeOutput,
   getDesktopQaStatusRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
   setSessionTitleManagementRpc, type SessionTitleManagementSummary, type SetSessionTitleManagementInput, type SetSessionTitleManagementOutput,
@@ -12,20 +15,20 @@ import {
   type RosterCallDetailInput, type RosterCallDetailOutput,
 } from "../shared/contracts.ts";
 import { pickCatalogDefaultModel, resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
-import { resolveEffectiveTeamConfig } from "../shared/policy.ts";
-import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
+import { resolveEffectiveTeamConfig, resolveSessionIdentity } from "../shared/policy.ts";
+import { isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import {
   createPaseoCliSessionTitleWriter, managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter,
 } from "./session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
-import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, type TeamSettingsValues } from "../shared/settings.ts";
+import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
 import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
   clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
-  handleArchiveStaleSubagents, queueCommanderWrite, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
+  handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, reloadGeneration, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
 
@@ -130,15 +133,16 @@ export async function handleWorkspaceTeamState(
     const result = await Promise.resolve().then(() => paseo.agents.ref(agentId).refresh()).catch(() => null);
     if (result?.agent?.workspaceId === workspaceId) agent = result.agent;
   }
-  const directory = cwd ?? (agentId ? agent?.cwd : undefined) ?? workspace?.workspaceDirectory ?? agents[0]?.cwd ?? null;
-  const getProviders = (directory: string | null) => typeof catalog === "function" ? catalog(directory ?? undefined) : catalog;
-  const scope = { settings, workspaceId, homeDir };
-  const effective = resolveEffectiveTeamConfig({
-    ...scope, cwd: directory, metadata: agent?.metadata, labels: agent?.labels,
-  });
-  const { preset, presetId, enabled } = effective;
   const selectedCommander = agent && isActiveCommander(agent) ? agent : undefined;
   const commanders = selectedCommander ? [] : agents.filter(isActiveCommander);
+  // Infer only from local snapshots, before appending cross-workspace children.
+  const inferred = !agentId && commanders.length === 1 ? commanders[0] : undefined;
+  const target = agent ?? inferred;
+  const directory = target?.cwd || cwd || workspace?.workspaceDirectory || agents[0]?.cwd || null;
+  const getProviders = (directory: string | null) => typeof catalog === "function" ? catalog(directory ?? undefined) : catalog;
+  const scope = { settings, workspaceId, homeDir };
+  const effective = resolveEffectiveTeamConfig({ ...target, ...scope, cwd: directory });
+  const { preset, presetId, enabled } = effective;
   const childLists = await Promise.all((selectedCommander ? [selectedCommander] : commanders)
     .map(({ id }) => listCommanderActiveChildren(paseo, id).catch(() => [])));
   const visibleAgents = new Map(agents.map((item) => [item.id, item]));
@@ -150,15 +154,14 @@ export async function handleWorkspaceTeamState(
     }
   }
   const views = [...visibleAgents.values()].map((item) => ({ item, view: toWorkspaceTeamAgent(item, workspaceId) }));
-  const contexts = commanders.map((commander) => ({
+  const contexts = commanders.filter(commander => commander !== inferred).map((commander) => ({
     commander,
     effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
   }));
-  const activeCommander = !agentId && contexts.length === 1 ? contexts[0] : undefined;
   const parentIds = new Set(views.map(({ view }) => view.parentAgentId));
   const [catalogProviders, sessionTitleManagement, parentPlans] = await Promise.all([
     getProviders(directory),
-    getSessionTitleManagementSummary(selectedCommander ?? activeCommander?.commander, paseo, settings, homeDir, sessionTitleWriter),
+    getSessionTitleManagementSummary(selectedCommander ?? inferred, paseo, settings, homeDir, sessionTitleWriter),
     Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
       .map(async ({ commander, effective }) => {
         const providers = await getProviders(commander.cwd);
@@ -166,10 +169,11 @@ export async function handleWorkspaceTeamState(
         return [commander.id, { resolved, presetId: effective.presetId, providers }] as const;
       })),
   ]);
-  const { resolved } = resolvePresetMembers(preset, catalogProviders, agent?.provider ?? null);
+  const { resolved } = resolvePresetMembers(preset, catalogProviders, target?.provider ?? null);
   const plansByCommander = new Map(parentPlans);
-  if (enabled && selectedCommander) {
-    plansByCommander.set(selectedCommander.id, { resolved, presetId, providers: catalogProviders });
+  const active = selectedCommander ?? inferred;
+  if (enabled && active) {
+    plansByCommander.set(active.id, { resolved, presetId, providers: catalogProviders });
   }
   return {
     workspaceId,
@@ -180,9 +184,9 @@ export async function handleWorkspaceTeamState(
     excludedByDirectory: effective.excludedByDirectory,
     activePresetId: presetId,
     activePreset: preset,
-    ...(!agentId ? { activeCommanderId: activeCommander?.commander.id ?? null } : {}),
+    ...(!agentId ? { activeCommanderId: inferred?.id ?? null } : {}),
     ...(sessionTitleManagement ? { sessionTitleManagement } : {}),
-    sessionMemberOverrides: activeCommander?.effective.sessionMemberOverrides ?? effective.sessionMemberOverrides,
+    sessionMemberOverrides: effective.sessionMemberOverrides,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase()))),
     agents: views.map(({ item, view }) => {
       const parentId = view.parentAgentId;
@@ -197,6 +201,125 @@ export async function handleWorkspaceTeamState(
   };
 }
 
+export async function handleSessionTeamState(
+  input: SessionTeamStateInput, paseo: PaseoApi, settings: TeamSettingsValues, homeDir: string, runtime?: SessionRuntime,
+): Promise<SessionTeamStateOutput> {
+  const { agentId } = input;
+  const current = (await paseo.agents.ref(agentId).refresh())?.agent;
+  if (!current || current.id !== agentId || current.archivedAt) throw new Error("当前会话不可用。");
+  const { kind, ...identity } = resolveSessionIdentity(current);
+  const workspaceId = current.workspaceId ?? input.workspaceId ?? null;
+  const cwd = current.cwd || input.cwd || null;
+  const scope = { ...current, workspaceId, cwd, settings, homeDir };
+  const effective = resolveEffectiveTeamConfig(scope);
+  const auto = identity.isCommander ? resolveEffectiveTeamConfig({
+    ...scope,
+    metadata: { ...current.metadata, [METADATA_KEYS.teamEnabled]: null, [METADATA_KEYS.presetId]: null },
+  }) : null;
+  const parent = identity.parentAgentId ? await readAgentBounded(paseo, identity.parentAgentId) : null;
+  const parentEffective = parent && !parent.archivedAt && resolveSessionIdentity(parent).isCommander
+    ? resolveEffectiveTeamConfig({ ...parent, settings, homeDir }) : null;
+  const activePreset = kind === "team-member" && identity.roleId
+    ? resolveMemberTemplate(settings, identity.roleId, { ...current, workspaceId, cwd }, homeDir, parentEffective)?.preset ?? effective.preset
+    : effective.preset;
+  const config = runtime?.configGeneration.get(agentId);
+  const enabled = current.metadata?.[METADATA_KEYS.teamEnabled];
+  const preset = current.metadata?.[METADATA_KEYS.presetId];
+  return {
+    agentId, sessionKind: kind, ...identity, parentTitle: parent?.title?.slice(0, MAX_SESSION_TITLE_CHARS) ?? null,
+    globalEnabled: settings.enabled, effectiveEnabled: effective.enabled, decisionSource: effective.source,
+    excludedByDirectory: effective.excludedByDirectory, activePresetId: activePreset.id, activePresetName: activePreset.name,
+    autoModePreview: auto && {
+      effectiveEnabled: auto.enabled, decisionSource: auto.source, excludedByDirectory: auto.excludedByDirectory,
+      presetId: auto.presetId, presetName: auto.preset.name,
+    },
+    explicitTeamEnabled: typeof enabled === "boolean" ? enabled : null,
+    explicitPresetId: typeof preset === "string" ? preset.trim() || null : null,
+    hasPendingHistoricalConfirmation: kind === "unmanaged-child" && identity.protectedFromParentArchive,
+    pendingReload: !!config && config.openedGeneration < config.generation,
+    capabilities: runtime?.opened.get(agentId)?.capabilities ?? null, status: current.status, workspaceId, cwd,
+  };
+}
+
+function modeFailure(reason: string, error: string, reloadRequired = false): SetSessionTeamModeOutput {
+  return { ok: false, reason, error, reloaded: false, reloadRequired };
+}
+
+export async function handleSetSessionTeamMode(
+  input: SetSessionTeamModeInput, paseo: PaseoApi, getSettings: () => TeamSettingsValues, homeDir: string,
+  runtime?: SessionRuntime, ready: () => boolean = () => true,
+): Promise<SetSessionTeamModeOutput> {
+  const parsed = setSessionTeamModeRpc.input.safeParse(input);
+  if (!parsed.success) return modeFailure("invalid-input", "团队模式参数无效。");
+  const { action, agentId, presetId } = parsed.data;
+  return queueCommanderWrite(agentId, async (): Promise<SetSessionTeamModeOutput> => {
+    const handle = paseo.agents.ref(agentId);
+    const current = (await handle.refresh())?.agent;
+    if (!current || current.id !== agentId || current.archivedAt) return modeFailure("not-found", "当前会话不可用。");
+    if (current.background) return modeFailure("background", "后台会话不能切换或重载团队模式。");
+    if (action === "reload_if_idle") {
+      if (current.status !== "idle") return modeFailure("agent-busy", "会话当前正在运行，请等待空闲后再重载。", true);
+      try {
+        await reloadGeneration(handle, current, runtime);
+      } catch {
+        return modeFailure("reload-failed", "重载会话失败，请稍后重试。", true);
+      }
+      return { ok: true, reason: null, error: null, reloaded: true, reloadRequired: false };
+    }
+    if (!ready()) return modeFailure("settings-not-ready", "团队设置尚未就绪。");
+    const identity = resolveSessionIdentity(current);
+    if (!identity.isCommander && identity.kind !== "unmanaged-child") {
+      return modeFailure(identity.kind, "后台会话、团队成员和身份冲突会话不能切换团队模式。");
+    }
+    const promote = action === "enable_nested_commander";
+    const demote = action === "disable_nested_commander";
+    if (identity.kind === "unmanaged-child" && !promote) {
+      return modeFailure("unmanaged-child", "请先确认启用下级指挥。");
+    }
+    if ((promote && identity.kind !== "unmanaged-child") || (demote && !identity.isNestedCommander)) {
+      return modeFailure("invalid-action", "当前指挥身份不支持该操作。");
+    }
+    if (demote && identity.commanderSource === "label") {
+      return modeFailure("label-managed", "指挥身份由标签指定，无法移除，请改用“关闭”。");
+    }
+    const settings = getSettings();
+    const select = action === "preset" || promote;
+    if ((action === "preset" && !presetId) || (select && presetId && !settings.presets.some(p => p.id === presetId))) {
+      return modeFailure("invalid-preset", "请选择有效的团队模板。");
+    }
+    const patch = {
+      ...(promote || demote ? { [METADATA_KEYS.kind]: promote ? SESSION_KIND_COMMANDER : null } : {}),
+      [METADATA_KEYS.teamEnabled]: select ? true : action === "off" ? false : null,
+      [METADATA_KEYS.presetId]: select ? presetId ?? resolveEffectiveTeamConfig({ ...current, settings, homeDir }).presetId : null,
+    };
+    runtime?.cancelAutoArchive?.(agentId);
+    try {
+      await handle.setMetadata(patch);
+    } catch {
+      return modeFailure("write-failed", "无法保存团队模式。");
+    }
+    runtime?.cancelAutoArchive?.(agentId);
+    markConfiguration(runtime, agentId, sessionModeKey({ ...current.metadata, ...patch }));
+    const opened = runtime?.opened.get(agentId);
+    const expected = resolveSessionIdentity({ ...current, metadata: { ...current.metadata, ...patch } });
+    if (opened) opened.identity = expected;
+    let reloaded = false;
+    try {
+      const latest = (await handle.refresh())?.agent;
+      if (latest?.id === agentId && !latest.archivedAt && latest.status === "idle") {
+        const live = resolveSessionIdentity(latest);
+        if (live.kind === expected.kind && live.parentAgentId === expected.parentAgentId) {
+          await reloadGeneration(handle, latest, runtime);
+          reloaded = true;
+        }
+      }
+    } catch {
+      // A persisted change survives a failed refresh/reload. The next open applies it.
+    }
+    return { ok: true, reason: null, error: null, reloaded, reloadRequired: !reloaded };
+  }).catch(() => modeFailure("read-failed", "无法读取当前会话。"));
+}
+
 export async function handleSetSessionTitleManagement(
   input: SetSessionTitleManagementInput,
   paseo: PaseoApi,
@@ -204,6 +327,7 @@ export async function handleSetSessionTitleManagement(
   sessionTitleWriter: SessionTitleWriter,
   getSettings?: () => TeamSettingsValues,
   homeDir?: string,
+  runtime?: SessionRuntime,
 ): Promise<SetSessionTitleManagementOutput> {
   let state = resolveSessionTitleManagementState(null, null, "");
   let capabilityAvailable = false;
@@ -220,17 +344,21 @@ export async function handleSetSessionTitleManagement(
     if (!current || current.id !== agentId || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
     const allowByDefault = getSettings?.().allowCommanderSessionRename === true;
     state = resolveSessionTitleManagementState(current.title, current.metadata, agentId, { allowByDefault });
-    const teamEnabled = () => getSettings !== undefined && homeDir !== undefined &&
-      isSessionTitleTeamEnabled(current, getSettings(), homeDir);
+    const teamEnabled = (target: HostAgent) => getSettings !== undefined && homeDir !== undefined &&
+      isSessionTitleTeamEnabled(target, getSettings(), homeDir);
     const teamDisabled = () => fail("当前工作区或会话未启用团队模式。");
     if (enabled) {
-      if (!teamEnabled()) return teamDisabled();
+      if (!teamEnabled(current)) return teamDisabled();
       const capability = await probeSessionTitleCapability(sessionTitleWriter, () => handle.address?.serverId);
       if (!capability.available) return fail(sessionTitleFailureMessage(capability.reason));
+      // A cold CLI probe may outlive the caller's identity or its team authorization.
+      const live = (await handle.refresh())?.agent;
+      if (live?.id !== agentId || !isActiveCommander(live) ||
+          resolveSessionIdentity(live).parentAgentId !== resolveSessionIdentity(current).parentAgentId ||
+          live.title !== current.title) return fail("当前指挥身份或标题已变化，请刷新后重试。");
+      if (!teamEnabled(live)) return teamDisabled();
     }
-    // Settings can change during a cold probe. Revocation needs neither team mode nor the CLI.
     if (getStatus() !== "ready") return fail("团队设置尚未就绪。");
-    if (enabled && !teamEnabled()) return teamDisabled();
     capabilityAvailable = enabled;
     const patch = enabled
       ? managedSessionTitlePatch(agentId, state.currentTitle, { origin: allowByDefault ? "global" : "session" })
@@ -243,6 +371,7 @@ export async function handleSetSessionTitleManagement(
     } catch {
       return fail("无法保存会话标题授权。");
     }
+    markConfiguration(runtime, agentId, sessionModeKey(current.metadata));
     let reloaded = false;
     let currentTitle = current.title;
     if (current.status === "idle") {
@@ -251,7 +380,7 @@ export async function handleSetSessionTitleManagement(
         const latest = (await handle.refresh())?.agent;
         if (latest?.id === agentId) currentTitle = latest.title;
         if (latest?.id === agentId && latest.status === "idle" && isActiveCommander(latest)) {
-          await handle.reload();
+          await reloadGeneration(handle, latest, runtime);
           reloaded = true;
         }
       } catch {
@@ -332,6 +461,7 @@ export function registerTeamRpcs(
   getProtectedAgentIds?: () => ReadonlySet<string>,
   getDesktopCoordinator?: () => Pick<DesktopQaCoordinator, "getManagementStatus"> | undefined,
   sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter({ homeDir }),
+  runtime: SessionRuntime = { opened: new Map(), configGeneration: new Map() },
 ): void {
   server.handle(getDesktopQaStatusRpc, async ({ workspaceId }) => {
     const settings = cache.getSettings();
@@ -346,6 +476,15 @@ export function registerTeamRpcs(
   server.handle(getProviderControlsRpc, (input, { paseo }) => {
     catalogCache?.bind(paseo);
     return handleProviderControls(input, paseo, homeDir);
+  });
+  server.handle(getSessionTeamStateRpc, async (input, { paseo }) => {
+    await cache.waitReady();
+    return handleSessionTeamState(input, paseo, cache.getSettings(), homeDir, runtime);
+  });
+  server.handle(setSessionTeamModeRpc, async (input, { paseo }) => {
+    await cache.waitReady();
+    return handleSetSessionTeamMode(input, paseo, cache.getSettings, homeDir, runtime,
+      () => cache.getStatus ? cache.getStatus() === "ready" : cache.isReady());
   });
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
     await cache.waitReady();
@@ -369,10 +508,10 @@ export function registerTeamRpcs(
   server.handle(setSessionTitleManagementRpc, async (input, { paseo }) => {
     await cache.waitReady();
     return handleSetSessionTitleManagement(
-      input, paseo, () => cache.getStatus?.() ?? "invalid", sessionTitleWriter, cache.getSettings, homeDir,
+      input, paseo, () => cache.getStatus?.() ?? "invalid", sessionTitleWriter, cache.getSettings, homeDir, runtime,
     );
   });
-  server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => handleReloadIdleSessions(paseo));
+  server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => handleReloadIdleSessions(paseo, { runtime }));
   server.handle(archiveStaleSubagentsRpc, async (input, { paseo }) => {
     await cache.waitReady();
     if (!cache.isReady()) {

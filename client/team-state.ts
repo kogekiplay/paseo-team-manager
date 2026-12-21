@@ -8,6 +8,8 @@ import type {
   ProviderCatalogControl,
   ProviderCatalogEntry,
   ProviderCatalogModel,
+  SessionTeamStateOutput,
+  SetSessionTeamModeInput,
   WorkspaceTeamAgent,
 } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/policy.ts";
@@ -1377,6 +1379,7 @@ export type PanelAgentListEntry =
   | { readonly kind: "agent"; readonly agent: WorkspaceTeamAgent }
   | {
       readonly kind: "role-group";
+      readonly parentAgentId: Str | null;
       readonly roleId: Str;
       readonly agents: readonly WorkspaceTeamAgent[];
       readonly runningCount: number;
@@ -1387,18 +1390,127 @@ export function isBusyAgentStatus(status: Str): Bool {
   return status === "running" || status === "initializing";
 }
 
+function isCommanderWorkspaceAgent(agent: WorkspaceTeamAgent): Bool {
+  if (
+    agent.sessionKind === "root-commander" ||
+    agent.sessionKind === "nested-commander"
+  ) {
+    return true;
+  }
+  if (
+    agent.sessionKind === "team-member" ||
+    agent.sessionKind === "unmanaged-child" ||
+    agent.sessionKind === "conflict" ||
+    agent.sessionKind === "background"
+  ) {
+    return false;
+  }
+  return agent.isCommander === true;
+}
+
+export function collectLocalCommanderIds(input: {
+  readonly workspaceId: Str;
+  readonly agentId?: Str | null;
+  readonly isAgentCommander?: Bool | null;
+  readonly currentAgentRecord?: WorkspaceTeamAgent | null;
+  readonly activeCommanderId?: Str | null;
+  readonly workspaceCommanderIds: readonly Str[];
+  readonly agents?: readonly WorkspaceTeamAgent[];
+}): Str[] {
+  const ids = new Set<Str>();
+  const localWorkspaceId = input.workspaceId.trim();
+
+  for (const id of input.workspaceCommanderIds) {
+    const trimmed = id.trim();
+    if (trimmed) ids.add(trimmed);
+  }
+
+  const activeCommander = input.activeCommanderId?.trim();
+  if (activeCommander) ids.add(activeCommander);
+
+  const explicitAgentId = input.agentId?.trim();
+  if (explicitAgentId) {
+    const record = input.currentAgentRecord ?? null;
+    if (record) {
+      const recordWorkspace = record.agentWorkspaceId?.trim() || localWorkspaceId;
+      if (
+        isCommanderWorkspaceAgent(record) &&
+        record.isExternalWorktree !== true &&
+        recordWorkspace === localWorkspaceId
+      ) {
+        ids.add(explicitAgentId);
+      }
+    } else if (input.isAgentCommander === true) {
+      ids.add(explicitAgentId);
+    }
+  }
+
+  if (input.agents) {
+    for (const item of input.agents) {
+      if (!isCommanderWorkspaceAgent(item)) continue;
+      if (item.isExternalWorktree === true) continue;
+      const itemWorkspace = item.agentWorkspaceId?.trim();
+      if (itemWorkspace && itemWorkspace !== localWorkspaceId) continue;
+      ids.add(item.agentId);
+    }
+  }
+
+  return [...ids].sort();
+}
+
 export function computeRoleSlotCounts(
   agents: readonly WorkspaceTeamAgent[],
   commanderId?: Str | null,
 ): Record<Str, RoleSlotCounts> {
-  const targetCommander = commanderId?.trim() || null;
+  let targetCommander = commanderId?.trim() || null;
+
+  if (targetCommander === null) {
+    const commanderIds = new Set<Str>();
+    const activeParentIds = new Set<Str>();
+    for (const agent of agents) {
+      if (isCommanderWorkspaceAgent(agent)) {
+        if (!agent.background && agent.status !== "closed") {
+          commanderIds.add(agent.agentId);
+        }
+        continue;
+      }
+      if (
+        agent.background ||
+        agent.status === "closed" ||
+        agent.sessionKind === "conflict"
+      ) {
+        continue;
+      }
+      const roleKey = agent.roleId?.trim().toLowerCase();
+      const parentId = agent.parentAgentId?.trim();
+      if (roleKey && parentId) {
+        activeParentIds.add(parentId);
+      }
+    }
+
+    // Never mix capacities across multiple commanders when no commander is selected.
+    if (commanderIds.size > 1 || activeParentIds.size > 1) {
+      return {};
+    }
+    if (commanderIds.size === 1) {
+      targetCommander = [...commanderIds][0];
+    } else if (activeParentIds.size === 1) {
+      targetCommander = [...activeParentIds][0];
+    }
+  }
+
   const counts: Record<
     Str,
     { runningCount: number; idleCount: number; totalActiveCount: number }
   > = {};
 
   for (const agent of agents) {
-    if (agent.isCommander || agent.background || agent.status === "closed") {
+    if (
+      isCommanderWorkspaceAgent(agent) ||
+      agent.background ||
+      agent.status === "closed" ||
+      agent.sessionKind === "conflict"
+    ) {
       continue;
     }
     const roleKey = agent.roleId?.trim().toLowerCase();
@@ -1453,20 +1565,20 @@ function compareCommanders(a: WorkspaceTeamAgent, b: WorkspaceTeamAgent): number
   return a.agentId.localeCompare(b.agentId);
 }
 
-export function groupPanelSubagents(
-  agents: readonly WorkspaceTeamAgent[],
+function buildOwnerSubagentEntries(
+  ownerAgents: readonly WorkspaceTeamAgent[],
+  parentAgentId: Str | null,
 ): PanelAgentListEntry[] {
-  const commanders: WorkspaceTeamAgent[] = [];
   const roleBuckets = new Map<Str, WorkspaceTeamAgent[]>();
   const flatSubagents: WorkspaceTeamAgent[] = [];
 
-  for (const agent of agents) {
-    if (agent.isCommander) {
-      commanders.push(agent);
-      continue;
-    }
+  for (const agent of ownerAgents) {
     const roleKey = agent.roleId?.trim().toLowerCase();
-    if (!agent.background && roleKey) {
+    const isConflictOrUnmanaged =
+      agent.sessionKind === "conflict" ||
+      agent.sessionKind === "unmanaged-child" ||
+      agent.sessionKind === "background";
+    if (!agent.background && !isConflictOrUnmanaged && roleKey) {
       const bucket = roleBuckets.get(roleKey);
       if (bucket) {
         bucket.push(agent);
@@ -1477,8 +1589,6 @@ export function groupPanelSubagents(
       flatSubagents.push(agent);
     }
   }
-
-  commanders.sort(compareCommanders);
 
   const subagentEntries: Array<{
     readonly entry: PanelAgentListEntry;
@@ -1497,6 +1607,7 @@ export function groupPanelSubagents(
       subagentEntries.push({
         entry: {
           kind: "role-group",
+          parentAgentId,
           roleId,
           agents: sortedBucket,
           runningCount,
@@ -1526,12 +1637,331 @@ export function groupPanelSubagents(
     return compareSubagents(a.lead, b.lead);
   });
 
-  return [
-    ...commanders.map(
-      (agent): PanelAgentListEntry => ({ kind: "agent", agent }),
-    ),
-    ...subagentEntries.map((item) => item.entry),
-  ];
+  return subagentEntries.map((item) => item.entry);
+}
+
+export function groupPanelSubagents(
+  agents: readonly WorkspaceTeamAgent[],
+): PanelAgentListEntry[] {
+  const commanders: WorkspaceTeamAgent[] = [];
+  const commanderById = new Map<Str, WorkspaceTeamAgent>();
+  const nonCommanders: WorkspaceTeamAgent[] = [];
+
+  for (const agent of agents) {
+    if (isCommanderWorkspaceAgent(agent)) {
+      commanders.push(agent);
+      commanderById.set(agent.agentId, agent);
+    } else {
+      nonCommanders.push(agent);
+    }
+  }
+
+  commanders.sort(compareCommanders);
+
+  const childCommandersByParent = new Map<Str, WorkspaceTeamAgent[]>();
+  const rootCommanders: WorkspaceTeamAgent[] = [];
+  for (const commander of commanders) {
+    const parentId = commander.parentAgentId?.trim() || "";
+    if (parentId && parentId !== commander.agentId && commanderById.has(parentId)) {
+      const list = childCommandersByParent.get(parentId);
+      if (list) list.push(commander);
+      else childCommandersByParent.set(parentId, [commander]);
+    } else {
+      rootCommanders.push(commander);
+    }
+  }
+
+  const childrenByOwner = new Map<Str, WorkspaceTeamAgent[]>();
+  const orphanOwners = new Map<Str, WorkspaceTeamAgent[]>();
+  for (const agent of nonCommanders) {
+    const ownerId = agent.parentAgentId?.trim() || "";
+    if (ownerId && commanderById.has(ownerId)) {
+      const list = childrenByOwner.get(ownerId);
+      if (list) list.push(agent);
+      else childrenByOwner.set(ownerId, [agent]);
+    } else {
+      const list = orphanOwners.get(ownerId);
+      if (list) list.push(agent);
+      else orphanOwners.set(ownerId, [agent]);
+    }
+  }
+
+  const result: PanelAgentListEntry[] = [];
+  const visitedCommanders = new Set<Str>();
+
+  const emitCommanderBlock = (commander: WorkspaceTeamAgent) => {
+    if (visitedCommanders.has(commander.agentId)) return;
+    visitedCommanders.add(commander.agentId);
+
+    result.push({ kind: "agent", agent: commander });
+
+    const directSubagents = childrenByOwner.get(commander.agentId);
+    if (directSubagents && directSubagents.length > 0) {
+      result.push(
+        ...buildOwnerSubagentEntries(directSubagents, commander.agentId),
+      );
+    }
+
+    const nestedCommanders = childCommandersByParent.get(commander.agentId);
+    if (nestedCommanders) {
+      for (const nested of nestedCommanders) {
+        emitCommanderBlock(nested);
+      }
+    }
+  };
+
+  for (const commander of rootCommanders) {
+    emitCommanderBlock(commander);
+  }
+  // Defensive fallback for any cyclic parent links in malformed snapshots.
+  for (const commander of commanders) {
+    emitCommanderBlock(commander);
+  }
+
+  if (orphanOwners.size > 0) {
+    const orphanBlocks: Array<{
+      readonly entries: PanelAgentListEntry[];
+      readonly lead: WorkspaceTeamAgent;
+    }> = [];
+    for (const [ownerKey, groupAgents] of orphanOwners.entries()) {
+      const entries = buildOwnerSubagentEntries(groupAgents, ownerKey || null);
+      if (entries.length === 0) continue;
+      const firstEntry = entries[0];
+      const lead =
+        firstEntry.kind === "agent" ? firstEntry.agent : firstEntry.agents[0];
+      orphanBlocks.push({ entries, lead });
+    }
+    orphanBlocks.sort((a, b) => {
+      if (a.lead.background !== b.lead.background) {
+        return a.lead.background ? 1 : -1;
+      }
+      return compareSubagents(a.lead, b.lead);
+    });
+    for (const block of orphanBlocks) {
+      result.push(...block.entries);
+    }
+  }
+
+  return result;
+}
+
+export function resolveTeamSlashCommand(
+  rawArgs: Str,
+  presets: readonly Pick<TeamPreset, "id">[],
+): ParsedTeamSlashCommand {
+  const parsed = parseTeamSlashArgs(rawArgs);
+  if (parsed.kind !== "invalid") return parsed;
+  const trimmed = rawArgs.trim();
+  if (!trimmed || /\s/.test(trimmed)) return parsed;
+  const matched = presets.find(
+    (item) => item.id.toLowerCase() === trimmed.toLowerCase(),
+  );
+  if (matched) {
+    return { kind: "preset", presetId: matched.id };
+  }
+  return parsed;
+}
+
+export type TeamCommandErrorCode =
+  | "invalid-args"
+  | "preset-not-found"
+  | "prune-requires-commander"
+  | "reset-requires-commander"
+  | "member-cannot-switch"
+  | "conflict-cannot-switch"
+  | "unmanaged-child-confirm-required"
+  | "unsupported-session"
+  | "global-disabled";
+
+export type TeamSlashExecutionPlan =
+  | { readonly kind: "open-panel" }
+  | { readonly kind: "open-settings" }
+  | { readonly kind: "prune"; readonly commanderId: Str }
+  | { readonly kind: "reset-overrides"; readonly agentId: Str }
+  | { readonly kind: "set-mode"; readonly input: SetSessionTeamModeInput }
+  | {
+      readonly kind: "error";
+      readonly code: TeamCommandErrorCode;
+      readonly raw?: Str;
+      readonly presetId?: Str;
+      readonly conflictReason?: SessionTeamStateOutput["conflictReason"];
+    };
+
+export function planTeamSlashExecution(
+  parsed: ParsedTeamSlashCommand,
+  sessionState: Pick<
+    SessionTeamStateOutput,
+    | "agentId"
+    | "sessionKind"
+    | "isCommander"
+    | "globalEnabled"
+    | "activePresetId"
+    | "conflictReason"
+  >,
+  presets: readonly Pick<TeamPreset, "id">[],
+): TeamSlashExecutionPlan {
+  if (parsed.kind === "panel") return { kind: "open-panel" };
+  if (parsed.kind === "settings") return { kind: "open-settings" };
+  if (parsed.kind === "invalid") {
+    return { kind: "error", code: "invalid-args", raw: parsed.raw };
+  }
+
+  if (parsed.kind === "prune") {
+    if (!sessionState.isCommander) {
+      return { kind: "error", code: "prune-requires-commander" };
+    }
+    return { kind: "prune", commanderId: sessionState.agentId };
+  }
+
+  if (parsed.kind === "reset-overrides") {
+    if (!sessionState.isCommander) {
+      return { kind: "error", code: "reset-requires-commander" };
+    }
+    return { kind: "reset-overrides", agentId: sessionState.agentId };
+  }
+
+  if (!sessionState.globalEnabled) {
+    return { kind: "error", code: "global-disabled" };
+  }
+
+  if (sessionState.sessionKind === "team-member") {
+    return { kind: "error", code: "member-cannot-switch" };
+  }
+  if (sessionState.sessionKind === "conflict") {
+    return {
+      kind: "error",
+      code: "conflict-cannot-switch",
+      conflictReason: sessionState.conflictReason,
+    };
+  }
+  if (sessionState.sessionKind === "background") {
+    return { kind: "error", code: "unsupported-session" };
+  }
+
+  if (parsed.kind === "preset") {
+    const matched = presets.find(
+      (item) => item.id.toLowerCase() === parsed.presetId.toLowerCase(),
+    );
+    if (!matched) {
+      return {
+        kind: "error",
+        code: "preset-not-found",
+        presetId: parsed.presetId,
+      };
+    }
+    if (sessionState.sessionKind === "unmanaged-child") {
+      return {
+        kind: "set-mode",
+        input: {
+          agentId: sessionState.agentId,
+          action: "enable_nested_commander",
+          presetId: matched.id,
+        },
+      };
+    }
+    return {
+      kind: "set-mode",
+      input: {
+        agentId: sessionState.agentId,
+        action: "preset",
+        presetId: matched.id,
+      },
+    };
+  }
+
+  if (sessionState.sessionKind === "unmanaged-child") {
+    if (parsed.kind === "on") {
+      return {
+        kind: "set-mode",
+        input: {
+          agentId: sessionState.agentId,
+          action: "enable_nested_commander",
+        },
+      };
+    }
+    return { kind: "error", code: "unmanaged-child-confirm-required" };
+  }
+
+  if (parsed.kind === "on") {
+    return {
+      kind: "set-mode",
+      input: {
+        agentId: sessionState.agentId,
+        action: "preset",
+        presetId: sessionState.activePresetId,
+      },
+    };
+  }
+  if (parsed.kind === "off") {
+    return {
+      kind: "set-mode",
+      input: { agentId: sessionState.agentId, action: "off" },
+    };
+  }
+  return {
+    kind: "set-mode",
+    input: { agentId: sessionState.agentId, action: "auto" },
+  };
+}
+
+export type ToggleSessionTeamModePlan =
+  | { readonly kind: "set-mode"; readonly input: SetSessionTeamModeInput }
+  | {
+      readonly kind: "error";
+      readonly code:
+        | "global-disabled"
+        | "member-cannot-switch"
+        | "conflict-cannot-switch"
+        | "unmanaged-child-confirm-required"
+        | "unsupported-session";
+      readonly conflictReason?: SessionTeamStateOutput["conflictReason"];
+    };
+
+export function planToggleSessionTeamMode(
+  sessionState: Pick<
+    SessionTeamStateOutput,
+    | "agentId"
+    | "sessionKind"
+    | "isCommander"
+    | "globalEnabled"
+    | "effectiveEnabled"
+    | "activePresetId"
+    | "conflictReason"
+  >,
+): ToggleSessionTeamModePlan {
+  if (!sessionState.globalEnabled) {
+    return { kind: "error", code: "global-disabled" };
+  }
+  if (sessionState.sessionKind === "team-member") {
+    return { kind: "error", code: "member-cannot-switch" };
+  }
+  if (sessionState.sessionKind === "conflict") {
+    return {
+      kind: "error",
+      code: "conflict-cannot-switch",
+      conflictReason: sessionState.conflictReason,
+    };
+  }
+  if (sessionState.sessionKind === "unmanaged-child") {
+    return { kind: "error", code: "unmanaged-child-confirm-required" };
+  }
+  if (!sessionState.isCommander) {
+    return { kind: "error", code: "unsupported-session" };
+  }
+  if (sessionState.effectiveEnabled) {
+    return {
+      kind: "set-mode",
+      input: { agentId: sessionState.agentId, action: "off" },
+    };
+  }
+  return {
+    kind: "set-mode",
+    input: {
+      agentId: sessionState.agentId,
+      action: "preset",
+      presetId: sessionState.activePresetId,
+    },
+  };
 }
 
 export function formatWorktreeShortPath(

@@ -1,15 +1,16 @@
+import { isDeepStrictEqual } from "node:util";
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { defineAgentTool, type PluginHookRequests } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { describeHostQaLanes, detectHostPlatform, planDesktopQaDispatch, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import {
-  archiveStaleSubagentsOutputSchema, type ArchiveStaleSubagentsInput, type ArchiveStaleSubagentsOutput,
+  archiveStaleSubagentsInputSchema, archiveStaleSubagentsOutputSchema, type ArchiveStaleSubagentsInput, type ArchiveStaleSubagentsOutput,
   reloadIdleSessionsOutputSchema, type ClearSessionOverridesInput, type ClearSessionOverridesOutput, type ProviderCatalogEntry,
   type ReloadIdleSessionsOutput, type WorkspaceTeamAgent, type WorkspaceTeamAgentSchema,
 } from "../shared/contracts.ts";
 import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
-import { isSubagentLabels, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
+import { resolveSessionIdentity, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import {
   isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, normalizeStoredSessionTitle, parseManagedSessionTitle,
   resolveSessionTitleManagementState, sanitizeCommanderSessionTitle,
@@ -23,18 +24,23 @@ import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
   parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
 } from "../shared/settings.ts";
+import { sessionModeKey, type SessionRuntime } from "./hooks.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "./paseo-types.ts";
 import type { RosterHistory } from "./roster-history.ts";
 
 type PaseoAgent = HostAgent;
 type PaseoApi = HostPaseoApi;
 type CatalogCache = Pick<import("./provider-catalog-cache.ts").ProviderCatalogCache, "ensureFresh">;
-type CommanderLocation = { id: string; workspaceId: string | null; cwd: string };
 const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "running", "error"];
 const cleanupStatuses: HostAgent["status"][] = [...activeAgentStatuses, "closed"];
 
-export function isActiveCommander(agent: PaseoAgent & { parentAgentId?: string | null }): boolean {
-  return !agent.background && !agent.archivedAt && !agent.parentAgentId && !isSubagentLabels(agent.labels) && activeAgentStatuses.includes(agent.status);
+export function isActiveCommander(agent: PaseoAgent): boolean {
+  return !agent.archivedAt && resolveSessionIdentity(agent).isCommander && activeAgentStatuses.includes(agent.status);
+}
+
+function matchesCommander(current: PaseoAgent | undefined, caller: { id: string; parentAgentId: string | null; background: boolean }): current is PaseoAgent {
+  return !!current && current.id === caller.id && !caller.background && isActiveCommander(current) &&
+    (!caller.parentAgentId || resolveSessionIdentity(current).parentAgentId === caller.parentAgentId);
 }
 
 export function isBusyAgentStatus(status: string): boolean {
@@ -58,8 +64,9 @@ async function listAgents(
       if (matches(agent) && !agent.archivedAt && (options.includeBackground || !agent.background)) agents.set(agent.id, agent);
     }
     cursor = pageInfo.nextCursor ?? undefined;
-    if (cursor && !seenCursors.has(cursor)) seenCursors.add(cursor);
-    else break;
+    if (!cursor) break;
+    if (seenCursors.has(cursor)) throw new Error("会话列表分页重复，无法确认列表完整。");
+    seenCursors.add(cursor);
   } while (cursor);
   return [...agents.values()];
 }
@@ -89,7 +96,38 @@ async function sessionCall<T>(op: "refresh" | "reload" | "archive", call: () => 
   }
 }
 
-export async function handleReloadIdleSessions(paseo: PaseoApi, options: BatchOptions = {}): Promise<ReloadIdleSessionsOutput> {
+export function markConfiguration(runtime: SessionRuntime | undefined, agentId: string, mode: string) {
+  const previous = runtime?.configGeneration.get(agentId);
+  const config = {
+    generation: (previous?.generation ?? 0) + 1,
+    openedGeneration: previous?.openedGeneration ?? 0,
+    mode, reloading: false,
+  };
+  runtime?.configGeneration.set(agentId, config);
+  return config;
+}
+
+// An open.before callback is only an attempted launch. Keep this generation
+// pending until the host actually completes it, including after a batch timeout.
+export async function reloadGeneration(
+  handle: ReturnType<PaseoApi["agents"]["ref"]>, current: PaseoAgent, runtime?: SessionRuntime,
+) {
+  const mode = sessionModeKey(current.metadata);
+  const config = runtime?.configGeneration.get(current.id) ?? markConfiguration(runtime, current.id, mode);
+  config.mode = mode;
+  config.reloading = true;
+  config.openedGeneration = Math.min(config.openedGeneration, config.generation - 1);
+  try {
+    await handle.reload();
+    config.openedGeneration = config.generation;
+  } finally {
+    config.reloading = false;
+  }
+}
+
+export async function handleReloadIdleSessions(
+  paseo: PaseoApi, options: BatchOptions & { runtime?: SessionRuntime } = {},
+): Promise<ReloadIdleSessionsOutput> {
   const statuses: HostAgent["status"][] = ["idle", "running", "initializing"];
   let agents: PaseoAgent[];
   try {
@@ -107,7 +145,7 @@ export async function handleReloadIdleSessions(paseo: PaseoApi, options: BatchOp
   let skippedRunningCount = 0;
   let failedCount = 0;
   let firstError: string | null = null;
-  await processBatch(agents, options, async agent => {
+  await processBatch(agents, options, agent => queueCommanderWrite(agent.id, async hold => {
     if (isBusyAgentStatus(agent.status)) {
       skippedRunningCount++;
       return;
@@ -123,13 +161,15 @@ export async function handleReloadIdleSessions(paseo: PaseoApi, options: BatchOp
         if (isBusyAgentStatus(current.status)) skippedRunningCount++;
         return;
       }
-      await sessionCall("reload", () => ref.reload(), options);
+      const reload = reloadGeneration(ref, current, options.runtime);
+      hold(reload);
+      await sessionCall("reload", () => reload, options);
       reloadedCount++;
     } catch (error) {
       failedCount++;
       firstError ??= formatToolCallErrorText(error) ?? "无法重载空闲会话。";
     }
-  });
+  }));
   return reloadIdleSessionsOutputSchema.parse({
     ok: failedCount === 0, reloadedCount, skippedRunningCount, failedCount, error: firstError,
   });
@@ -155,7 +195,7 @@ function listCommanderChildren(paseo: PaseoApi, commanderId: string, statuses: H
   return listAgents(paseo, {
     includeBackground: false,
     filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses },
-  }, (agent) => readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL) === commanderId && statuses.includes(agent.status), signal);
+  }, (agent) => resolveSessionIdentity(agent).parentAgentId === commanderId && statuses.includes(agent.status), signal);
 }
 
 export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string, signal?: AbortSignal): Promise<PaseoAgent[]> {
@@ -163,17 +203,16 @@ export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string
 }
 
 export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: string | null): z.output<typeof WorkspaceTeamAgentSchema> {
-  const parentAgentId = readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL);
-  const isSubagent = Boolean(parentAgentId);
+  const { parentAgentId, roleId, kind, isCommander, commanderSource, conflictReason, protectedFromParentArchive } = resolveSessionIdentity(agent);
   const background = agent.background === true;
   const metadataPreset = agent.metadata?.[METADATA_KEYS.presetId];
   const labeledPreset = readLabelValue(agent.labels, LABEL_KEYS.preset);
   const storedPreset = typeof metadataPreset === "string" ? metadataPreset.trim() : undefined;
-  const presetId = (isSubagent && labeledPreset) || storedPreset || labeledPreset || null;
+  const presetId = (kind === "team-member" && labeledPreset) || storedPreset || labeledPreset || null;
   return {
     agentId: agent.id,
     title: agent.title,
-    roleId: isSubagent ? resolveSubagentRoleId(agent) : null,
+    roleId, sessionKind: kind, commanderSource, conflictReason, protectedFromParentArchive,
     presetId,
     parentAgentId,
     provider: agent.provider,
@@ -184,7 +223,7 @@ export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: strin
     agentWorkspaceId: agent.workspaceId ?? null,
     cwd: agent.cwd || null,
     isExternalWorktree: Boolean(panelWorkspaceId && agent.workspaceId && agent.workspaceId !== panelWorkspaceId),
-    isCommander: !background && !isSubagent,
+    isCommander,
     background,
     updatedAt: agent.updatedAt,
   };
@@ -198,8 +237,8 @@ export function planWorkspaceAgentSync(
   presetId: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
 ) {
-  const { roleId, parentAgentId, background, status } = view;
-  if (!roleId || parentAgentId !== commanderId || background || status === "closed" || agent.archivedAt) return null;
+  const { roleId, parentAgentId, kind } = resolveSessionIdentity(agent);
+  if (kind !== "team-member" || !roleId || parentAgentId !== commanderId || agent.status === "closed" || agent.archivedAt) return null;
   const target = resolved.find(({ member }) => member.roleId.toLowerCase() === roleId);
   const spec = selectSubagentTargetSpec(agent, target);
   return evaluateSubagentSync({
@@ -216,7 +255,53 @@ function hygieneCandidate(agent: PaseoAgent, syncStatus?: string | null): Subage
   return {
     agentId: id, roleId: resolveSubagentRoleId({ labels, metadata }),
     status, archivedAt, background, workspaceId, updatedAt, syncStatus,
+    protectedFromParentArchive: resolveSessionIdentity(agent).protectedFromParentArchive,
   };
+}
+
+function listCleanupDirectory(paseo: PaseoApi, signal?: AbortSignal) {
+  // Background descendants can cascade too, even though they are never candidates.
+  return listAgents(paseo, { includeBackground: true, filter: { statuses: cleanupStatuses } },
+    (agent) => cleanupStatuses.includes(agent.status), signal);
+}
+
+function liveParents(directory: readonly PaseoAgent[]) {
+  const ids = new Set<string>();
+  // Every ancestor has at least one outgoing edge. Include both sides of
+  // conflicting parent signals: the daemon follows the stored label.
+  for (const child of directory) {
+    const label = readLabelValue(child.labels, PARENT_AGENT_ID_LABEL);
+    if (label) ids.add(label);
+    if (child.parentAgentId?.trim()) ids.add(child.parentAgentId.trim());
+  }
+  return ids;
+}
+
+async function cleanupCandidates(
+  paseo: PaseoApi, children: readonly PaseoAgent[], signal?: AbortSignal, indexed?: ReadonlySet<string>,
+) {
+  const candidates = children.map(child => hygieneCandidate(child));
+  const roles = new Set<string>();
+  const needsIndex = candidates.some(child => {
+    if (child.protectedFromParentArchive) return false;
+    if (child.status === "closed") return true;
+    if (child.status !== "idle" || !child.roleId) return false;
+    if (roles.has(child.roleId)) return true;
+    roles.add(child.roleId);
+    return false;
+  });
+  if (needsIndex || indexed) {
+    const parents = indexed ?? liveParents(await listCleanupDirectory(paseo, signal));
+    for (const candidate of candidates) candidate.hasLiveChildren = parents.has(candidate.agentId);
+  }
+  return candidates;
+}
+
+async function hasLiveChildren(paseo: PaseoApi, id: string, signal?: AbortSignal) {
+  const children = await listAgents(paseo, {
+    includeBackground: true, filter: { labels: { [PARENT_AGENT_ID_LABEL]: id }, statuses: cleanupStatuses },
+  }, child => readLabelValue(child.labels, PARENT_AGENT_ID_LABEL) === id || child.parentAgentId?.trim() === id, signal);
+  return children.length > 0;
 }
 
 interface ArchiveOptions extends BatchOptions {
@@ -230,8 +315,12 @@ interface ArchiveOptions extends BatchOptions {
 export function handleArchiveStaleSubagents(
   paseo: PaseoApi, input: ArchiveStaleSubagentsInput, settings: TeamSettingsValues, homeDir: string, options: ArchiveOptions = {},
 ) {
-  const commanderId = input.includeAllCommanders ? undefined : input.commanderId;
-  return archiveSubagents(paseo, commanderId, settings, homeDir, "manual", options);
+  const parsed = archiveStaleSubagentsInputSchema.safeParse(input);
+  if (!parsed.success) return Promise.resolve({
+    ok: false, archivedCount: 0, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0,
+    failedCount: 0, error: "归档范围无效，请指定单个指挥或明确选择全部指挥。",
+  });
+  return archiveSubagents(paseo, parsed.data.commanderId, settings, homeDir, "manual", options);
 }
 
 export function autoArchiveCommanderSubagents(
@@ -256,49 +345,46 @@ async function archiveSubagents(
     // Read every page before modifying the directory. Host scans also supply the parent snapshots.
     const agents = commanderId
       ? await listCommanderChildren(paseo, commanderId, cleanupStatuses, signal)
-      : await listAgents(paseo, { includeBackground: false, filter: { statuses: cleanupStatuses } },
-        (agent) => cleanupStatuses.includes(agent.status), signal);
+      : await listCleanupDirectory(paseo, signal);
+    const indexed = commanderId ? undefined : liveParents(agents);
     const byId = new Map(agents.map((agent) => [agent.id, agent]));
     const groups = new Map<string, PaseoAgent[]>();
+    if (commanderId) groups.set(commanderId, []);
     for (const agent of agents) {
-      const parentId = readLabelValue(agent.labels, PARENT_AGENT_ID_LABEL);
+      const { parentAgentId: parentId, protectedFromParentArchive } = resolveSessionIdentity(agent);
+      if (protectedFromParentArchive) continue;
       if (!parentId) continue;
       const group = groups.get(parentId) ?? [];
       group.push(agent);
       groups.set(parentId, group);
     }
 
-    for (const [parentId, children] of groups) {
+    for (const [parentId, group] of groups) {
       if (signal?.aborted) return result;
       // A resumed commander can still appear closed in the directory during agent.open.before.
       const opening = mode === "auto" && options.openingCommander?.agentId === parentId ? options.openingCommander : undefined;
-      let listed = byId.get(parentId);
-      if (!opening && commanderId) {
-        try {
-          listed = (await sessionCall("refresh", () => paseo.agents.ref(parentId).refresh(), options))?.agent;
-        } catch (error) {
-          if (error instanceof SessionTimeout) {
-            result.ok = false;
-            result.failedCount++;
-            result.error ??= error.message;
-          }
-          listed = undefined; // A removed parent still permits manual cleanup of closed helpers.
-        }
-      }
+      const listed = !opening && commanderId
+        ? (await sessionCall("refresh", () => paseo.agents.ref(parentId).refresh(), options))?.agent
+        : byId.get(parentId);
       if (signal?.aborted) return result;
       const parent = opening ?? listed;
+      if ((parent && !resolveSessionIdentity(parent).isCommander) ||
+          (commanderId && !opening && (!listed || listed.id !== parentId || !isActiveCommander(listed)))) {
+        if (commanderId) return { ...result, ok: false, error: "当前团队指挥会话不可用。" };
+        continue;
+      }
       const active = Boolean(opening) || (listed && isActiveCommander(listed));
       const effective = parent && active ? resolveEffectiveTeamConfig({ ...parent, settings, homeDir }) : undefined;
       if (mode === "auto" && !effective?.enabled) continue;
       const commanderWorkspaceId = parent?.workspaceId;
-      const candidates = children.map((agent) => hygieneCandidate(agent));
+      const candidates = await cleanupCandidates(paseo, group, signal, indexed);
       // Manual cleanup can still reach closed children when a parent is missing or no longer active.
       if (parent && effective?.enabled && candidates.some((item) => item.status === "idle" && item.roleId)) {
         const providers = await catalogCache?.ensureFresh(paseo, { cwd: parent.cwd }) ?? [];
         const { resolved } = resolvePresetMembers(effective.preset, providers, parent.provider);
         for (const [index, candidate] of candidates.entries()) {
           if (candidate.status !== "idle" || !candidate.roleId) continue;
-          const child = children[index];
+          const child = group[index];
           candidate.syncStatus = planWorkspaceAgentSync(child, toWorkspaceTeamAgent(child), parentId,
             resolved, effective.presetId, providers)?.syncStatus;
         }
@@ -311,42 +397,56 @@ async function archiveSubagents(
       result.keptWarmCount += plan.keptWarmIds.length;
       result.skippedBusyCount += plan.skippedBusyIds.length;
       result.skippedWorktreeCount += plan.skippedWorktreeIds.length;
-      for (const { agentId } of plan.archiveCandidates) pending.push({ agent: byId.get(agentId)!, parentId, commanderWorkspaceId });
+      for (const { agentId } of plan.archiveCandidates) {
+        pending.push({ agent: structuredClone(byId.get(agentId)!), parentId, commanderWorkspaceId });
+      }
     }
   } catch (error) {
     return { ...result, ok: false, error: formatToolCallErrorText(error) ?? "无法获取子智能体列表。" };
   }
 
-  await processBatch(pending, options, async ({ agent, parentId, commanderWorkspaceId }) => {
+  await processBatch(pending, options, ({ agent, parentId, commanderWorkspaceId }) => queueCommanderWrite(agent.id, async hold => {
     if (signal?.aborted) return;
     try {
       const ref = paseo.agents.ref(agent.id);
-      const current = (await sessionCall("refresh", () => ref.refresh(), options).catch(error => {
+      const refresh = async () => (await sessionCall("refresh", () => ref.refresh(), options).catch(error => {
         if (error instanceof SessionTimeout) throw error;
         return null;
       }))?.agent;
-      if (!current || current.id !== agent.id || signal?.aborted || current.archivedAt || current.background) return;
-      if (isBusyAgentStatus(current.status)) {
-        result.skippedBusyCount++;
-        return;
-      }
-      if (current.status !== agent.status || protectedIds()?.has(agent.id)) return;
-      if (current.labels && readLabelValue(current.labels, PARENT_AGENT_ID_LABEL) !== parentId) return;
-      if (current.status === "idle") {
-        if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
-          result.skippedWorktreeCount++;
-          return;
+      const eligible = (current: PaseoAgent | undefined) => {
+        if (!current || current.id !== agent.id || signal?.aborted || current.archivedAt || current.background) return false;
+        if (isBusyAgentStatus(current.status)) {
+          result.skippedBusyCount++;
+          return false;
         }
-        if (hygieneCandidate(current).roleId !== hygieneCandidate(agent).roleId || current.updatedAt !== agent.updatedAt) return;
-      } else if (closedGraceMs && Date.now() - Date.parse(current.updatedAt) < closedGraceMs) return;
-      await sessionCall("archive", () => ref.archive(), options);
+        if (current.status !== agent.status || protectedIds()?.has(agent.id)) return false;
+        const identity = resolveSessionIdentity(current);
+        if (identity.protectedFromParentArchive || identity.parentAgentId !== parentId) return false;
+        if (current.status === "idle") {
+          if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
+            result.skippedWorktreeCount++;
+            return false;
+          }
+        } else if (current.status !== "closed" || (closedGraceMs && Date.now() - Date.parse(current.updatedAt) < closedGraceMs)) {
+          return false;
+        }
+        return isDeepStrictEqual(current, agent);
+      };
+      if (!eligible(await refresh())) return;
+      // The child lookup may span several pages. A turn can start during that
+      // read, so validate the target again with no further awaits before archive.
+      if (await sessionCall("refresh", () => hasLiveChildren(paseo, agent.id, signal), options)) return;
+      if (signal?.aborted || !eligible(await refresh())) return;
+      const archive = ref.archive();
+      hold(archive);
+      await sessionCall("archive", () => archive, options);
       result.archivedCount++;
     } catch (error) {
       result.ok = false;
       result.failedCount++;
       result.error ??= formatToolCallErrorText(error) ?? "无法归档子智能体。";
     }
-  });
+  }));
   return archiveStaleSubagentsOutputSchema.parse(result);
 }
 
@@ -373,7 +473,7 @@ async function listTeamAgents(
         if (agent.status === "closed") return [];
         const view = toWorkspaceTeamAgent(agent, panelWorkspaceId);
         const { roleId } = view;
-        if (!roleId) return [];
+        if (view.sessionKind !== "team-member" || !roleId) return [];
         if (desktopOperators && agent.metadata?.[METADATA_KEYS.teamEnabled] !== false &&
             resolveFreefallRoleTier(resolveSubagentRoleId({ labels: agent.labels, metadata: agent.metadata }) ?? "") === "operator") {
           desktopOperators.add(agent.id);
@@ -460,7 +560,7 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
 
 async function buildRosterResult(
   paseo: PaseoApi,
-  agent: CommanderLocation & Pick<PaseoAgent, "provider" | "metadata"> & Partial<Pick<PaseoAgent, "labels">>,
+  agent: PaseoAgent,
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[],
@@ -469,9 +569,9 @@ async function buildRosterResult(
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
 ) {
-  const { workspaceId, cwd, provider, metadata, labels } = agent;
+  const { workspaceId = null, cwd, provider } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
-    settings, workspaceId, cwd, metadata, labels, homeDir,
+    ...agent, settings, homeDir,
   });
   const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
   const { enabled: desktopEnabled, strategy, settleMs, reuseWorkflows } = resolveDesktopQaSettings(settings);
@@ -510,8 +610,10 @@ async function buildRosterResult(
     capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
   });
   const syncById = new Map(listing.agents.map((item) => [item.agentId, item.syncStatus]));
+  const candidates = await cleanupCandidates(paseo, children, signal).catch(() => []);
+  for (const item of candidates) item.syncStatus = syncById.get(item.agentId);
   const { archiveCandidates } = selectSubagentsToArchive({
-    agents: children.map((child) => hygieneCandidate(child, syncById.get(child.id))),
+    agents: candidates.filter(child => enabled || child.status === "closed"),
     commanderWorkspaceId: workspaceId, mode: "manual", nowMs: Date.now(), closedGraceMs: 0,
     protectedAgentIds: desktopQaCoordinator?.getProtectedAgentIds() ?? getProtectedAgentIds?.(),
   });
@@ -566,10 +668,10 @@ export async function resolveAgentLiveRosterSnapshot(
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
-  if (!agent) return null;
+  if (!agent || agent.id !== agentId || !isActiveCommander(agent)) return null;
   const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, { ...agent, workspaceId: agent.workspaceId ?? null }, settings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds,
+    paseo, agent, settings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
@@ -586,15 +688,24 @@ export function createRosterTool(
   return defineAgentTool({
     name: "team_get_roster",
     title: "当前工作区团队名册",
-    description: "只读查询当前团队预设、成员的 create_agent 参数及本指挥已有的团队子智能体。新建前可据此复用同角色会话。",
+    description: "团队派发依据，无需查 list_profiles。只读查询预设、容量、同步计划及可复用直属成员。recommendedTitlePrefix 仅用于拼装 title，不可把整个模板对象原样传给 create_agent。",
     input: z.object({}),
     async execute(_input, { agent, paseo, signal }) {
       const startedAtMs = Date.now();
-      const catalogProviders = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: agent.cwd }) : [];
-      const current = await Promise.resolve().then(() => paseo.agents.ref(agent.id).refresh()).then((result) => result?.agent).catch(() => undefined);
+      const read = async () => {
+        const current = (await paseo.agents.ref(agent.id).refresh())?.agent;
+        if (!matchesCommander(current, agent) || !resolveEffectiveTeamConfig({ ...current, settings: getSettings(), homeDir }).enabled) return;
+        return current;
+      };
+      const unavailable = { isError: true, text: "当前团队指挥会话不可用或已关闭团队模式。" };
+      const initial = await read().catch(() => undefined);
+      if (!initial) return unavailable;
+      const catalogProviders = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: initial.cwd }) : [];
+      const current = catalogCache ? await read().catch(() => undefined) : initial;
+      if (!current || current.cwd !== initial.cwd || current.workspaceId !== initial.workspaceId ||
+          resolveSessionIdentity(current).parentAgentId !== resolveSessionIdentity(initial).parentAgentId) return unavailable;
       const { text, structuredContent, snapshot } = await buildRosterResult(
-        paseo, { ...agent, metadata: current ? current.metadata : agent.metadata, labels: current?.labels },
-        getSettings(), homeDir, catalogProviders, signal,
+        paseo, current, getSettings(), homeDir, catalogProviders, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
         hostPlatform,
       );
@@ -679,15 +790,20 @@ function resolveModelOverride(
 
 const pendingCommanderWrites = new Map<string, Promise<unknown>>();
 
-export async function queueCommanderWrite<T>(agentId: string, operation: () => Promise<T>): Promise<T> {
-  const previous = pendingCommanderWrites.get(agentId);
-  const pending = previous ? previous.then(operation, operation) : Promise.resolve().then(operation);
-  pendingCommanderWrites.set(agentId, pending);
-  try {
-    return await pending;
-  } finally {
-    if (pendingCommanderWrites.get(agentId) === pending) pendingCommanderWrites.delete(agentId);
-  }
+// The SDK cannot cancel an archive or reload. A caller can time out, but another write
+// must not enter the same session until that host operation actually settles.
+export function queueCommanderWrite<T>(
+  agentId: string, operation: (hold: (hostMutation: Promise<unknown>) => void) => Promise<T>,
+): Promise<T> {
+  const previous = pendingCommanderWrites.get(agentId) ?? Promise.resolve();
+  let mutation: Promise<unknown> | undefined;
+  const pending = previous.then(() => operation(hostMutation => { mutation = hostMutation.catch(() => {}); }));
+  const settled = pending.then(() => mutation, () => mutation);
+  pendingCommanderWrites.set(agentId, settled);
+  void settled.then(() => {
+    if (pendingCommanderWrites.get(agentId) === settled) pendingCommanderWrites.delete(agentId);
+  });
+  return pending;
 }
 
 type SessionTitleTurn = { turnId: string | null; renamed: boolean };
@@ -754,7 +870,7 @@ export function createRenameSessionTool(
       const notReady = () => fail("settings-not-ready", "团队设置尚未就绪。");
       const cancelled = () => fail("aborted", "已取消会话改名。");
       if (getStatus() !== "ready") return notReady();
-      if (agent.background || agent.parentAgentId?.trim()) return fail("commander-required", "只有指挥会话可以改名。");
+      if (agent.background) return fail("commander-required", "只有指挥会话可以改名。");
       const parsed = renameSessionInput.safeParse(input);
       if (!parsed.success) return fail("invalid-input", "请仅提供 1 到 200 个字符的会话标题。");
       const cleaned = sanitizeCommanderSessionTitle(parsed.data.title);
@@ -768,7 +884,7 @@ export function createRenameSessionTool(
       const turn = turns.current(agent.id);
       const unavailable = () => fail("commander-unavailable", "当前指挥会话未在运行。");
       const isRunningCommander = (current: PaseoAgent | undefined): current is PaseoAgent =>
-        current?.id === agent.id && current.status === "running" && isActiveCommander(current);
+        matchesCommander(current, agent) && current.status === "running";
       const checkTitle = (current: PaseoAgent, titleBeforeProbe?: string | null) => {
         if (signal?.aborted || !turns.isCurrent(agent.id, turn)) return cancelled();
         if (getStatus() !== "ready") return notReady();
@@ -792,6 +908,7 @@ export function createRenameSessionTool(
         if (signal?.aborted || !turns.isCurrent(agent.id, turn)) return cancelled();
         const handle = paseo.agents.ref(agent.id);
         const current = (await handle.refresh())?.agent;
+        if (agent.parentAgentId && !matchesCommander(current, agent)) return fail("commander-required", "只有指挥会话可以改名。");
         if (!isRunningCommander(current)) return unavailable();
         const titleBeforeProbe = normalizeStoredSessionTitle(current.title);
         if (current.workspaceId && paseo.workspaces) {
@@ -814,7 +931,7 @@ export function createRenameSessionTool(
         const result = await sessionTitleWriter.rename({ agentId: agent.id, title, expectedServerId, signal });
         if (!result.ok) return fail(result.reason, result.message);
         const after = (await Promise.resolve().then(() => handle.refresh()).catch(() => null))?.agent;
-        if (after?.id !== agent.id || normalizeStoredSessionTitle(after.title) !== title) {
+        if (!matchesCommander(after, agent) || normalizeStoredSessionTitle(after.title) !== title) {
           return fail("write-unconfirmed", "无法确认新标题，未更新管理基准。");
         }
         try {
@@ -850,7 +967,7 @@ export async function clearCommanderSessionOverrides(
   return queueCommanderWrite(agentId, async () => {
     const handle = paseo.agents.ref(agentId);
     const current = (await handle.refresh())?.agent;
-    if (!current || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
+    if (!current || current.id !== agentId || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
     const overrides = clearAll ? {} : parseSessionMemberOverrides(current.metadata);
     if (role) delete overrides[role];
     const patch = overrideMetadataPatch(overrides);
@@ -877,18 +994,22 @@ export function createUpdateMemberModelTool(
       const fail = (text: string) => ({ isError: true, text });
       const request = updateMemberModelInput.safeParse(input);
       if (!request.success) return fail(`成员模型更新参数无效。${request.error.issues.map(({ message }) => message).join(" ")}`);
-      if (agent.background || agent.parentAgentId?.trim()) return fail("只有团队指挥会话可以更新成员模型。");
+      if (agent.background) return fail("只有团队指挥会话可以更新成员模型。");
       const cancelled = "已取消会话成员模型更新。";
       const { clear, clearAll } = request.data;
       const roleId = request.data.roleId?.toLowerCase() ?? "";
       const outcome = await queueCommanderWrite(agent.id, async () => {
         if (signal?.aborted) return { error: cancelled };
         const handle = paseo.agents.ref(agent.id);
-        const current = (await handle.refresh())?.agent;
-        if (!current || !isActiveCommander(current)) return { error: "当前团队指挥会话不可用。" };
-        const { cwd, workspaceId } = current;
+        let current = (await handle.refresh())?.agent;
+        if (!matchesCommander(current, agent)) return { error: "当前团队指挥会话不可用。" };
+        const { cwd } = current;
         const providers = !clear && !clearAll && catalogCache ? await catalogCache.ensureFresh(paseo, { cwd }) : [];
-        const context = { settings: getSettings(), cwd, workspaceId, homeDir, labels: current.labels };
+        if (!clear && !clearAll && catalogCache) {
+          current = (await handle.refresh())?.agent;
+          if (!matchesCommander(current, agent) || current.cwd !== cwd) return { error: "当前团队指挥会话不可用。" };
+        }
+        const context = { ...current, settings: getSettings(), homeDir };
         const effective = resolveEffectiveTeamConfig({ ...context, metadata: current.metadata });
         if (!effective.enabled) return { error: "当前会话的团队模式已关闭。" };
 

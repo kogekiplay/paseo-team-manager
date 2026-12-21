@@ -1,3 +1,4 @@
+import { notifications } from "./test-helpers.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
@@ -132,7 +133,7 @@ test("the compact roster produces the same seven-member snapshot from tool and M
     record: (...args) => { entries.push(args); },
   });
   const before = Date.now();
-  const result = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
+  const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
   const after = Date.now();
   assert.deepEqual(Object.keys(result).sort(), ["structuredContent", "text"]);
   const output = result.structuredContent as { presetName: string; members: object[] };
@@ -162,7 +163,7 @@ test("the compact roster produces the same seven-member snapshot from tool and M
 
 test("the roster tool and live fallback expose host lanes only when enabled, without guessing lock state", async (t) => {
   const paseo = createHost();
-  const context = { agent: commander, paseo, signal: new AbortController().signal };
+  const context = { notifications, agent: commander, paseo, signal: new AbortController().signal };
   const lock = new DesktopQaCoordinator();
   t.after(() => lock.dispose());
   let settings = DEFAULT_TEAM_SETTINGS;
@@ -199,6 +200,7 @@ test("the default empty-catalog roster stays below 5,900 structured characters w
   };
   const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir);
   const result = await tool.execute({}, {
+    notifications,
     agent, paseo: createHost({ children: [] }), signal: new AbortController().signal,
   });
   const snapshot = extractEmbeddedRosterOutput(result).snapshot;
@@ -219,7 +221,7 @@ test("roster normalizes quoted child labels returned by the host", async () => {
     { ...child, id: "advisor-idle", labels: { ...quotedLabels, [`"${PARENT_AGENT_ID_LABEL}"`]: commander.id } },
   ] });
   const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
-  const result = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
+  const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
   const { agents } = result.structuredContent as { agents: WorkspaceTeamAgent[] };
   assert.deepEqual(agents.map(({ agentId, parentAgentId, roleId, presetId, isCommander }) => ({
     agentId, parentAgentId, roleId, presetId, isCommander,
@@ -246,6 +248,7 @@ test("the roster counts busy children by canonical role across worktrees and exc
   };
   const tool = createRosterTool(() => settings, homeDir, catalogCache);
   const getResult = (children: readonly Partial<HostAgent>[]) => tool.execute({}, {
+    notifications,
     agent: commander, paseo: createHost({ children }), signal: new AbortController().signal,
   });
 
@@ -290,7 +293,7 @@ test("the roster shows one DevOps slot and three QA slots and omits the retentio
     labels: { ...child.labels, [LABEL_KEYS.role]: "devops" },
   }] });
   const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
-  const { text = "" } = await tool.execute({}, { agent: commander, paseo, signal: new AbortController().signal });
+  const { text = "" } = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
   assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 空闲 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
   assert.match(text, /^- .*`qa`，按需.*\n  并行上限 3 · 运行中 0\/3 · 空闲 0 · 剩余槽位 3（本轮复用\+新建合计不超过 3）$/m);
   assert.doesNotMatch(text, /空闲（idle）不占并行上限/);
@@ -309,7 +312,7 @@ test("busy children are skipped on reopen and defer both kinds of sync in the ro
   const openPlan = await listCommanderDriftedSubagents(paseo, commander.id, resolved, preset.id);
   assert.deepEqual(openPlan.map(({ agentId }) => agentId), ["idle-update"]);
 
-  const context = { agent: commander, paseo, signal: new AbortController().signal };
+  const context = { notifications, agent: commander, paseo, signal: new AbortController().signal };
   const roster = await createRosterTool(getSettings, homeDir, catalogCache).execute({}, context);
   const update = await createUpdateMemberModelTool(getSettings, homeDir, catalogCache)
     .execute({ roleId: "backend", provider: "codex/main" }, context);
@@ -349,7 +352,7 @@ test("canceled roster executions leave no historical snapshot", async () => {
   });
   const controller = new AbortController();
   controller.abort();
-  const result = await tool.execute({}, { agent: commander, paseo: createHost(), signal: controller.signal });
+  const result = await tool.execute({}, { notifications, agent: commander, paseo: createHost(), signal: controller.signal });
   assert.ok(result.text);
 });
 
@@ -387,6 +390,7 @@ test("auto archive honors grace and model resolution, preserving the active work
   });
   assert.deepEqual(archived.sort(), ["old", "parallel", "replacement"]);
   const roster = await createRosterTool(() => settings, homeDir, options.catalogCache).execute({}, {
+    notifications,
     agent: commander, paseo, signal: new AbortController().signal,
   });
   assert.match(roster.text!.split("\n").at(-1)!, /可归档 5 个.*recent\(closed\).*parallel\(surplus-idle\).*replacement\(superseded-provider\)/);

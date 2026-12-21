@@ -1,3 +1,4 @@
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -130,7 +131,7 @@ function fixture(t: TestContext, options: Options = {}) {
   const timeline = { refetch: async (request: HistoryRequest) => ({
     agentId: agent.id, epoch: "epoch", projection: options.lifecycle ?? "canonical", entries, ...options.refetch?.(request),
   }) };
-  const paseo = { agents: { ref: () => ({ timeline, refresh: async () => ({ agent: { ...agent, status: "running" } }) }) } } as unknown as HostPaseoApi;
+  const paseo = { agents: { ref: (id: string) => ({ timeline, refresh: async () => ({ agent: id === agent.parentAgentId ? commanderSnapshot(id) : { ...agent, status: "running" } }) }) } } as unknown as HostPaseoApi;
   lock.onAgentTurnBefore("qa", "turn");
   function emitTool(name: string, input: object, output: unknown, failed = false) {
     time += 50;
@@ -159,7 +160,7 @@ function fixture(t: TestContext, options: Options = {}) {
   let questions: Reply["questions"] = [];
   async function call(action: string, args: object = {}) {
     const res = await tool.execute({ action, ...(!["acquire", "device_acquire", "status"].includes(action) ? { leaseToken: token } : {}), ...args },
-      { agent, paseo, signal: new AbortController().signal });
+      { notifications, agent, paseo, signal: new AbortController().signal });
     const reply = res.structuredContent as Reply;
     token = reply.leaseToken ?? token;
     questions = reply.questions ?? questions;
@@ -721,7 +722,10 @@ const applicant = (ownerAgentId: string) => ({ ownerAgentId, turnId: "turn", wor
 
 test("13 cross-workspace FIFO, anonymous occupancy and abnormal reclamation", async t => {
   const { lock } = fixture(t);
-  for (const owner of ["private-holder", "second", "third"]) lock.acquire(applicant(owner));
+  for (const owner of ["private-holder", "second", "third"]) {
+    lock.onAgentTurnBefore(owner, "turn");
+    lock.acquire(applicant(owner));
+  }
   const status = await lock.getManagementStatus("second");
   assert.partialDeepStrictEqual(status, { lock: { occupiedByOtherWorkspace: true, queueLength: 2 } });
   assert.doesNotMatch(JSON.stringify(status), /private-holder|leaseToken|second|third/);
@@ -737,6 +741,7 @@ test("14 independent Web, iOS, Android and desktop lanes run concurrently with s
   const ios = { kind: "ios-simulator" as const, deviceId: "12345678-abcd-abcd-abcd-123456789012" };
   const android = { kind: "android-emulator" as const, deviceId: "emulator-5554" };
   assert.equal(resolveQaExecutionLane("web-browser", "darwin").requiresDesktopLock, false);
+  for (const id of ["desktop", "ios", "android", "both"]) lock.onAgentTurnBefore(id, "turn");
   assert.equal(lock.acquire(applicant("desktop")).status, "held");
   assert.equal(lock.deviceAcquire("ios", "turn", ios).status, "held");
   assert.equal(lock.deviceAcquire("android", "turn", android).status, "held");
@@ -764,6 +769,7 @@ test("15 check_stop needs a fresh sole task, takeover freezes cancellation and r
   assert.equal((await f.call("check_stop", { observedTasks, userTakeover: true })).allowed, false);
   assert.equal((await f.call("status")).intervention, "user-takeover");
   f.lock.onAgentEnded("qa");
+  f.lock.onAgentTurnBefore("next", "turn");
   assert.partialDeepStrictEqual(f.lock.acquire(applicant("next")), { status: "held", recovery: "recovering" });
 });
 

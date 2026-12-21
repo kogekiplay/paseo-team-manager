@@ -78,3 +78,27 @@ for (const mode of ["manual", "auto"] as const) {
     });
   });
 }
+
+test("protected identities never enter closed or idle selection, even with zero warm slots", () => {
+  const agents = [closed("nested"), idle("conflict")].map(agent => ({ ...agent, protectedFromParentArchive: true }));
+  for (const mode of ["manual", "auto"] as const) {
+    const plan = selectSubagentsToArchive({ agents, mode, nowMs, keepWarmPerRole: 0 });
+    assert.deepEqual(plan.archiveCandidates, []);
+    assert.deepEqual(plan.skippedProtectedIds, ["nested", "conflict"]);
+    assert.deepEqual(plan.keptWarmIds, []);
+  }
+});
+
+test("parents with live children are protected before closed eligibility and warm-slot ranking", () => {
+  const agents = [
+    { ...closed("closed-parent"), hasLiveChildren: true },
+    idle("idle-parent", { hasLiveChildren: true, updatedAt: ago(0) }),
+    idle("leaf", { updatedAt: ago(100) }),
+  ];
+  for (const mode of ["auto", "manual"] as const) {
+    const plan = selectSubagentsToArchive({ mode, agents, nowMs });
+    assert.deepEqual(plan.skippedProtectedIds, ["closed-parent", "idle-parent"]);
+    assert.deepEqual(plan.keptWarmIds, ["leaf"]);
+    assert.deepEqual(plan.archiveCandidates, []);
+  }
+});
