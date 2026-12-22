@@ -2035,3 +2035,72 @@ export function classifyArchiveStaleOutcome(
     skippedWorktreeCount: result.skippedWorktreeCount,
   };
 }
+
+function isDirectTeamMemberOfCommander(
+  agent: WorkspaceTeamAgent,
+  commanderId: Str,
+): Bool {
+  if (agent.background || !isBusyAgentStatus(agent.status)) return false;
+  if (agent.parentAgentId?.trim() !== commanderId) return false;
+  if (agent.messageQueue === undefined) return false;
+  if (agent.sessionKind !== undefined) {
+    return agent.sessionKind === "team-member";
+  }
+  return !agent.isCommander && Boolean(agent.roleId?.trim());
+}
+
+export function hasEligibleBusyQueueMembers(
+  state:
+    | {
+        readonly activeCommanderId?: Str | null;
+        readonly agents: readonly WorkspaceTeamAgent[];
+      }
+    | null
+    | undefined,
+  explicitAgentId?: Str | null,
+): Bool {
+  if (!state || !Array.isArray(state.agents) || state.agents.length === 0) {
+    return false;
+  }
+
+  const trimmedExplicit = explicitAgentId?.trim() || "";
+  let targetCommanderId: Str | null = null;
+
+  if (trimmedExplicit) {
+    const explicitRecord = state.agents.find(
+      (agent) => agent.agentId === trimmedExplicit,
+    );
+    if (
+      !explicitRecord ||
+      explicitRecord.background ||
+      explicitRecord.status === "closed" ||
+      !isCommanderWorkspaceAgent(explicitRecord)
+    ) {
+      return false;
+    }
+    targetCommanderId = explicitRecord.agentId;
+  } else {
+    const activeCommander = state.activeCommanderId?.trim() || "";
+    if (!activeCommander) {
+      return false;
+    }
+    const activeRecord = state.agents.find(
+      (agent) => agent.agentId === activeCommander,
+    );
+    if (
+      activeRecord &&
+      (activeRecord.background ||
+        activeRecord.status === "closed" ||
+        !isCommanderWorkspaceAgent(activeRecord))
+    ) {
+      return false;
+    }
+    targetCommanderId = activeCommander;
+  }
+
+  const resolvedCommanderId = targetCommanderId;
+  if (!resolvedCommanderId) return false;
+  return state.agents.some((agent) =>
+    isDirectTeamMemberOfCommander(agent, resolvedCommanderId),
+  );
+}

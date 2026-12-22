@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AgentMessageQueueSummarySchema } from "./message-queue.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY } from "./settings.ts";
 
 export const ROSTER_TIMELINE_KIND = "team-roster-call";
@@ -45,6 +46,7 @@ export const RosterSnapshotAgentSchema = z.object({
   provider: z.string(),
   model: z.string().nullable(),
   status: z.string(),
+  messageQueue: AgentMessageQueueSummarySchema.nullable().optional(),
   agentWorkspaceId: z.string().nullable().default(null),
   cwd: z.string().nullable().default(null),
   isExternalWorktree: z.boolean().default(false),

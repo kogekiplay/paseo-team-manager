@@ -1,7 +1,7 @@
 {
   "name": "paseo-team-manager",
   "private": true,
-  "version": "0.12.0",
+  "version": "0.13.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -29,7 +29,7 @@
     "test:client": "node --test client/__tests__/*.test.ts"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.22.1",
+    "@getpaseo/plugin": "0.22.3",
     "@tanstack/react-query": "^5.90.11",
     "@types/react": "~19.2.0",
     "react": "19.1.0",

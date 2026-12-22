@@ -1231,3 +1231,69 @@ test("batch reload refreshes inside the target write queue after a concurrent mo
   assert.partialDeepStrictEqual(await batch, { ok: true, reloadedCount: 0, skippedRunningCount: 1 });
   assert.equal(f.calls.reloads, 0);
 });
+
+test("live queues require a ready cache and stop on invalidation, disable or disposal during scans", async t => {
+  const fixture = createServerFixture(async () => { throw new Error("initial settings unavailable"); });
+  const dispose = contribute(fixture.context);
+  t.after(async () => { if (fixture.hooks.size) await dispose(); });
+  const agent = commanderSnapshot("A", cwd);
+  const busy = { ...agent, id: "busy", labels: { [PARENT_AGENT_ID_LABEL]: "A", [LABEL_KEYS.role]: "qa" }, model: null };
+  let onList: (() => void | Promise<void>) | undefined;
+  const reads: string[] = [];
+  const paseo = {
+    providers: { snapshot: async () => snapshot, listControls: async () => ({ controls }) },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id === agent.id ? agent : busy }),
+        queue: { list: async () => { reads.push(id); return { held: false, items: [] }; } },
+      }),
+      list: async () => {
+        await onList?.();
+        return { entries: [{ agent }, { agent: busy }], pageInfo: { nextCursor: null } };
+      },
+    },
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }) }) },
+  } as unknown as PaseoApi;
+  const call = (name: string) => fixture.handlers.get(name)!({ workspaceId: agent.workspaceId, agentId: agent.id }, { paseo });
+  const panel = () => call(getWorkspaceTeamStateRpc.name);
+  const history = () => call(getRosterCallDetailRpc.name);
+  const verifyUnqueried = async (run: () => unknown) => {
+    const result = JSON.stringify(await run());
+    assert.match(result, /"agentId":"busy"/);
+    assert.doesNotMatch(result, /messageQueue|消息队列状态未知/);
+    assert.deepEqual(reads, []);
+  };
+  await verifyUnqueried(panel);
+  await verifyUnqueried(history);
+
+  const values = parseTeamSettings({ autoArchiveStaleSubagents: false });
+  const ready = () => fixture.updateSettings({ status: "ready", revision: "ok", values });
+  const invalid = () => fixture.updateSettings({ status: "invalid", revision: "bad", error: "invalid settings" });
+  ready();
+  const opened = await fixture.hooks.get("agent.open.before")!({ request: {
+    ...agent, agentId: agent.id, capabilities, reason: "create", purpose: "interactive", tools: [], env: {}, mcpServers: {},
+  } }, { paseo }) as { tools: AgentToolDefinition[] };
+  const tool = opened.tools.find(({ name }) => name === "team_get_roster")!;
+  const roster = () => tool.execute({}, { agent, notifications, paseo, signal: new AbortController().signal });
+  for (const run of [panel, history, roster]) {
+    assert.match(JSON.stringify(await run()), /"messageQueue":\{"queuedCount":0/);
+    assert.deepEqual(reads.splice(0), ["busy"]);
+  }
+  invalid();
+  for (const run of [panel, history, roster]) await verifyUnqueried(run);
+
+  for (const run of [panel, history, roster]) {
+    ready();
+    onList = async () => {
+      await Promise.resolve();
+      fixture.updateSettings({ status: "ready", revision: "off", values: { ...values, enabled: false } });
+    };
+    await verifyUnqueried(run);
+  }
+  ready();
+  onList = dispose;
+  await verifyUnqueried(roster);
+  onList = undefined;
+  await verifyUnqueried(panel);
+  await verifyUnqueried(history);
+});

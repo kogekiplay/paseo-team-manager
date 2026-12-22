@@ -1,10 +1,18 @@
+import type { PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import type {
   DesktopQaStatusOutput,
   SessionKind,
   SessionTeamStateOutput,
   SessionTitleManagementSummary,
   SetSessionTitleManagementOutput,
+  WorkspaceTeamAgent,
 } from "../shared/contracts.ts";
+import {
+  buildMessageQueueSignature,
+  formatQueueWaitMinutes,
+  isQueueAttentionNeeded,
+  type AgentMessageQueueSummary,
+} from "../shared/message-queue.ts";
 import { readLabelValue, resolveSessionIdentity } from "../shared/policy.ts";
 import type { SessionTitleManagementStatus } from "../shared/session-title.ts";
 import {
@@ -267,9 +275,11 @@ export function buildPanelAgentGroupKey(agent: {
     agent.currentModeId ?? agent.modeId ?? "",
     agent.thinkingOptionId ?? "",
     identity.parentAgentId ?? "",
+    identity.parentServerId ?? "",
     identity.kind,
     identity.commanderSource ?? "",
     identity.roleId ?? "",
+    identity.roleSource ?? "",
     presetId,
     identity.conflictReason ?? "",
     identity.protectedFromParentArchive ? "1" : "0",
@@ -309,9 +319,11 @@ export function buildAgentDisplaySignature(agent: {
     agent.currentModeId ?? agent.modeId ?? "",
     agent.thinkingOptionId ?? "",
     identity.parentAgentId ?? "",
+    identity.parentServerId ?? "",
     identity.kind,
     identity.commanderSource ?? "",
     identity.roleId ?? "",
+    identity.roleSource ?? "",
     identity.conflictReason ?? "",
     identity.protectedFromParentArchive ? "1" : "0",
     String(enabled ?? ""),
@@ -342,6 +354,7 @@ export function buildSessionPillRefreshSignature(agent: {
     agent.workspaceId,
     agent.cwd ?? "",
     identity.parentAgentId ?? "",
+    identity.parentServerId ?? "",
     identity.kind,
     identity.commanderSource ?? "",
     identity.roleId ?? "",
@@ -688,4 +701,658 @@ export function deriveComposerAutoOptionDisplay(input: {
     autoModePreview: preview,
   });
   return { kind, presetName };
+}
+
+export const WORKSPACE_QUEUE_POLL_BASE_MS = 10_000;
+export const WORKSPACE_QUEUE_POLL_MAX_MS = 60_000;
+
+export type AgentQueueBadge =
+  | {
+      readonly kind: "unknown";
+      readonly tone: "muted";
+    }
+  | {
+      readonly kind: "held" | "queued";
+      readonly tone: "warning" | "neutral";
+      readonly queuedCount: number;
+      readonly commanderQueuedCount: number;
+      readonly humanQueuedCount: number;
+      readonly waitMinutes: string | null;
+    };
+
+export function deriveAgentQueueBadge(
+  summary: AgentMessageQueueSummary | null | undefined,
+): AgentQueueBadge | null {
+  if (summary === undefined) return null;
+  if (summary === null) {
+    return { kind: "unknown", tone: "muted" };
+  }
+  const waitMinutes = formatQueueWaitMinutes(summary.oldestWaitMs);
+  if (summary.held) {
+    return {
+      kind: "held",
+      tone: "warning",
+      queuedCount: summary.queuedCount,
+      commanderQueuedCount: summary.commanderQueuedCount,
+      humanQueuedCount: summary.humanQueuedCount,
+      waitMinutes,
+    };
+  }
+  if (summary.queuedCount > 0) {
+    return {
+      kind: "queued",
+      tone: isQueueAttentionNeeded(summary) ? "warning" : "neutral",
+      queuedCount: summary.queuedCount,
+      commanderQueuedCount: summary.commanderQueuedCount,
+      humanQueuedCount: summary.humanQueuedCount,
+      waitMinutes,
+    };
+  }
+  return null;
+}
+
+export type AgentQueueBadgeLabelDescriptor =
+  | { readonly key: "panel.queueUnknownBadge" }
+  | { readonly key: "panel.queueHeldBadge" }
+  | {
+      readonly key: "panel.queueHeldCountBadge";
+      readonly params: { readonly count: number };
+    }
+  | {
+      readonly key: "panel.queueQueuedBadge";
+      readonly params: { readonly count: number };
+    }
+  | {
+      readonly key: "panel.queueQueuedCommanderBadge";
+      readonly params: { readonly count: number; readonly commander: number };
+    };
+
+export type AgentQueueDetailPartDescriptor =
+  | {
+      readonly key: "panel.queueHumanDetail";
+      readonly params: { readonly count: number };
+    }
+  | { readonly key: "panel.queueWaitLessThanMinute" }
+  | {
+      readonly key: "panel.queueWaitMinutes";
+      readonly params: { readonly minutes: string };
+    };
+
+export function describeAgentQueueBadge(badge: AgentQueueBadge): {
+  readonly label: AgentQueueBadgeLabelDescriptor;
+  readonly detailParts: readonly AgentQueueDetailPartDescriptor[];
+} {
+  if (badge.kind === "unknown") {
+    return {
+      label: { key: "panel.queueUnknownBadge" },
+      detailParts: [],
+    };
+  }
+
+  const label: AgentQueueBadgeLabelDescriptor =
+    badge.kind === "held"
+      ? badge.queuedCount > 0
+        ? {
+            key: "panel.queueHeldCountBadge",
+            params: { count: badge.queuedCount },
+          }
+        : { key: "panel.queueHeldBadge" }
+      : badge.commanderQueuedCount > 0
+        ? {
+            key: "panel.queueQueuedCommanderBadge",
+            params: {
+              count: badge.queuedCount,
+              commander: badge.commanderQueuedCount,
+            },
+          }
+        : {
+            key: "panel.queueQueuedBadge",
+            params: { count: badge.queuedCount },
+          };
+
+  const detailParts: AgentQueueDetailPartDescriptor[] = [];
+  if (badge.humanQueuedCount > 0) {
+    detailParts.push({
+      key: "panel.queueHumanDetail",
+      params: { count: badge.humanQueuedCount },
+    });
+  }
+  if (badge.waitMinutes === "<1") {
+    detailParts.push({ key: "panel.queueWaitLessThanMinute" });
+  } else if (badge.waitMinutes !== null) {
+    detailParts.push({
+      key: "panel.queueWaitMinutes",
+      params: { minutes: badge.waitMinutes },
+    });
+  }
+
+  return { label, detailParts };
+}
+
+export function buildWorkspaceQueueDisplaySignature(
+  agents: readonly Pick<WorkspaceTeamAgent, "agentId" | "messageQueue">[],
+): string {
+  return JSON.stringify(
+    [...agents]
+      .sort((a, b) => a.agentId.localeCompare(b.agentId))
+      .map((agent) => [
+        agent.agentId,
+        buildMessageQueueSignature(agent.messageQueue),
+      ]),
+  );
+}
+
+export function isPanelTabVisible(
+  layoutState: PluginWorkspaceLayoutState | null | undefined,
+  tabId: string | null | undefined,
+): boolean {
+  const normalizedTabId = tabId?.trim();
+  if (!layoutState || !normalizedTabId) return false;
+
+  const focusedTabId = layoutState.focusedTabId?.trim() || "";
+  if (focusedTabId) {
+    const focusedTab = layoutState.tabs.find(
+      (item) => item.id === focusedTabId,
+    );
+    if (focusedTab && focusedTab.paneId === null) {
+      return normalizedTabId === focusedTabId;
+    }
+  }
+
+  const activePane = layoutState.panes.find(
+    (pane) => pane.activeTabId === normalizedTabId,
+  );
+  if (activePane) {
+    return activePane.kind === "explorer"
+      ? layoutState.explorer.visible === true
+      : true;
+  }
+
+  if (focusedTabId === normalizedTabId) {
+    const tab = layoutState.tabs.find((item) => item.id === normalizedTabId);
+    if (!tab) {
+      return true;
+    }
+    const ownerPane = layoutState.panes.find((pane) => pane.id === tab.paneId);
+    if (!ownerPane) return false;
+    return ownerPane.kind === "explorer"
+      ? layoutState.explorer.visible === true
+      : true;
+  }
+
+  return false;
+}
+
+export function shouldPollWorkspaceMessageQueues(input: {
+  readonly visible: boolean;
+  readonly effectiveEnabled: boolean;
+  readonly hasEligibleBusyMembers: boolean;
+}): boolean {
+  return (
+    input.visible === true &&
+    input.effectiveEnabled === true &&
+    input.hasEligibleBusyMembers === true
+  );
+}
+
+export function computeQueuePollDelayMs(consecutiveFailures: number): number {
+  const failures =
+    typeof consecutiveFailures === "number" &&
+    Number.isFinite(consecutiveFailures) &&
+    consecutiveFailures > 0
+      ? Math.floor(consecutiveFailures)
+      : 0;
+  if (failures === 0) return WORKSPACE_QUEUE_POLL_BASE_MS;
+  const delay = WORKSPACE_QUEUE_POLL_BASE_MS * 2 ** Math.min(failures, 10);
+  return Math.min(delay, WORKSPACE_QUEUE_POLL_MAX_MS);
+}
+
+export type WorkspaceQueuePollOutcome = "ok" | "error" | "skipped";
+
+export interface WorkspaceQueuePollerOptions<TimerId = ReturnType<typeof setTimeout>> {
+  readonly runSilentRefresh: () => Promise<WorkspaceQueuePollOutcome>;
+  readonly scheduleTimeout?: (fn: () => void, ms: number) => TimerId;
+  readonly cancelTimeout?: (id: TimerId) => void;
+}
+
+export interface WorkspaceQueuePoller {
+  setActive(active: boolean): void;
+  noteExternalSuccess(): void;
+  resetScope(): void;
+  dispose(): void;
+  getState(): {
+    readonly active: boolean;
+    readonly running: boolean;
+    readonly consecutiveFailures: number;
+    readonly hasPendingTimer: boolean;
+  };
+}
+
+export function createWorkspaceQueuePoller<TimerId = ReturnType<typeof setTimeout>>(
+  options: WorkspaceQueuePollerOptions<TimerId>,
+): WorkspaceQueuePoller {
+  const scheduleTimeout =
+    options.scheduleTimeout ??
+    ((fn: () => void, ms: number) => setTimeout(fn, ms) as unknown as TimerId);
+  const cancelTimeout =
+    options.cancelTimeout ??
+    ((id: TimerId) => clearTimeout(id as unknown as ReturnType<typeof setTimeout>));
+
+  let active = false;
+  let disposed = false;
+  let running = false;
+  let consecutiveFailures = 0;
+  let timer: TimerId | null = null;
+  let generation = 0;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      cancelTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleNext = () => {
+    if (!active || disposed || running || timer !== null) return;
+    const gen = generation;
+    const delay = computeQueuePollDelayMs(consecutiveFailures);
+    timer = scheduleTimeout(() => {
+      timer = null;
+      void tick(gen);
+    }, delay);
+  };
+
+  const tick = async (gen: number) => {
+    if (disposed || !active || gen !== generation || running) return;
+    running = true;
+    let outcome: WorkspaceQueuePollOutcome = "error";
+    try {
+      outcome = await options.runSilentRefresh();
+    } catch {
+      outcome = "error";
+    } finally {
+      running = false;
+    }
+    if (disposed || !active) return;
+    if (gen !== generation) {
+      if (timer === null) {
+        scheduleNext();
+      }
+      return;
+    }
+    if (outcome === "ok") {
+      consecutiveFailures = 0;
+    } else if (outcome === "error") {
+      consecutiveFailures += 1;
+    }
+    scheduleNext();
+  };
+
+  return {
+    setActive(nextActive: boolean) {
+      if (disposed) return;
+      if (nextActive === active) {
+        if (active && !running && timer === null) {
+          scheduleNext();
+        }
+        return;
+      }
+      active = nextActive;
+      if (!active) {
+        generation += 1;
+        clearTimer();
+        consecutiveFailures = 0;
+      } else {
+        scheduleNext();
+      }
+    },
+    noteExternalSuccess() {
+      if (disposed) return;
+      consecutiveFailures = 0;
+      if (active && !running && timer !== null) {
+        clearTimer();
+        scheduleNext();
+      }
+    },
+    resetScope() {
+      if (disposed) return;
+      generation += 1;
+      clearTimer();
+      consecutiveFailures = 0;
+      active = false;
+    },
+    dispose() {
+      disposed = true;
+      active = false;
+      generation += 1;
+      clearTimer();
+    },
+    getState() {
+      return {
+        active,
+        running,
+        consecutiveFailures,
+        hasPendingTimer: timer !== null,
+      };
+    },
+  };
+}
+
+export function resolveEffectiveParentAgentId(
+  serverAgent:
+    | { readonly parentAgentId: string | null }
+    | null
+    | undefined,
+  fallbackIdentity?: { readonly parentAgentId: string | null } | null,
+): string | null {
+  if (serverAgent !== null && serverAgent !== undefined) {
+    return serverAgent.parentAgentId ?? null;
+  }
+  return fallbackIdentity?.parentAgentId ?? null;
+}
+
+export function buildPanelActionScopeKey(
+  workspaceId: string,
+  explicitAgentId?: string | null,
+  effectiveCommanderId?: string | null,
+): string {
+  const normalizedWorkspace = workspaceId.trim();
+  const normalizedExplicit = explicitAgentId?.trim() ?? "";
+  const normalizedCommander = effectiveCommanderId?.trim() ?? "";
+  return `${normalizedWorkspace}:${normalizedExplicit}:${normalizedCommander}`;
+}
+
+export interface PanelActionScopeToken {
+  readonly actionScopeKey: string;
+  readonly generation: number;
+}
+
+export interface ScopedPanelActionOptions<TResult> {
+  readonly onStart?: () => void;
+  readonly execute: () => Promise<TResult>;
+  readonly onAlwaysAfterSuccess?: (result: TResult) => void;
+  readonly onScopedSuccess?: (result: TResult) => void | Promise<void>;
+  readonly onAlwaysAfterError?: (error: unknown) => void;
+  readonly onScopedError?: (error: unknown) => void | Promise<void>;
+  readonly onScopedFinally?: () => void;
+}
+
+export interface PanelActionScopeGuard {
+  setMounted(nextMounted: boolean): void;
+  syncActionScope(actionScopeKey: string): void;
+  captureToken(expectedActionScopeKey?: string): PanelActionScopeToken;
+  isTokenActive(token: PanelActionScopeToken): boolean;
+  isActionScopeActive(expectedActionScopeKey: string): boolean;
+  runScopedAction<TResult>(
+    scopeOrToken: string | PanelActionScopeToken,
+    options: ScopedPanelActionOptions<TResult>,
+  ): Promise<void>;
+  getSnapshot(): {
+    readonly mounted: boolean;
+    readonly activeActionScopeKey: string;
+    readonly generation: number;
+  };
+}
+
+export function createPanelActionScopeGuard(
+  initialActionScopeKey: string,
+): PanelActionScopeGuard {
+  let mounted = true;
+  let activeActionScopeKey = initialActionScopeKey;
+  let generation = 0;
+
+  const isActionScopeActive = (expectedActionScopeKey: string) =>
+    mounted && activeActionScopeKey === expectedActionScopeKey;
+
+  const isTokenActive = (token: PanelActionScopeToken) =>
+    mounted &&
+    activeActionScopeKey === token.actionScopeKey &&
+    generation === token.generation;
+
+  const captureToken = (
+    expectedActionScopeKey?: string,
+  ): PanelActionScopeToken => ({
+    actionScopeKey: expectedActionScopeKey ?? activeActionScopeKey,
+    generation,
+  });
+
+  return {
+    setMounted(nextMounted: boolean) {
+      if (!nextMounted) {
+        generation += 1;
+      }
+      mounted = nextMounted;
+    },
+    syncActionScope(actionScopeKey: string) {
+      if (actionScopeKey !== activeActionScopeKey) {
+        activeActionScopeKey = actionScopeKey;
+        generation += 1;
+      }
+    },
+    captureToken,
+    isTokenActive,
+    isActionScopeActive,
+    async runScopedAction<TResult>(
+      scopeOrToken: string | PanelActionScopeToken,
+      options: ScopedPanelActionOptions<TResult>,
+    ): Promise<void> {
+      const token: PanelActionScopeToken =
+        typeof scopeOrToken === "string"
+          ? captureToken(scopeOrToken)
+          : scopeOrToken;
+      if (!isTokenActive(token)) {
+        return;
+      }
+      options.onStart?.();
+      try {
+        const result = await options.execute();
+        options.onAlwaysAfterSuccess?.(result);
+        if (isTokenActive(token)) {
+          await options.onScopedSuccess?.(result);
+        }
+      } catch (err) {
+        options.onAlwaysAfterError?.(err);
+        if (isTokenActive(token)) {
+          await options.onScopedError?.(err);
+        }
+      } finally {
+        if (isTokenActive(token)) {
+          options.onScopedFinally?.();
+        }
+      }
+    },
+    getSnapshot() {
+      return {
+        mounted,
+        activeActionScopeKey,
+        generation,
+      };
+    },
+  };
+}
+
+export type ScopedPanelLoadSource = "manual" | "auto" | "poll";
+
+export interface ScopedPanelLoadOptions {
+  readonly silent?: boolean;
+  readonly source?: ScopedPanelLoadSource;
+}
+
+export interface ScopedPanelLoaderCallbacks<TState> {
+  readonly onState: (next: TState | null) => void;
+  readonly onLoadingChange: (loading: boolean) => void;
+  readonly onRefreshingChange: (refreshing: boolean) => void;
+  readonly onErrorChange: (error: string | null) => void;
+  readonly onExternalSuccess?: () => void;
+}
+
+export interface ScopedPanelLoader<TState> {
+  setMounted(nextMounted: boolean): void;
+  syncActiveScope(scopeKey: string): void;
+  switchScope(nextScopeKey: string): void;
+  isScopeActive(scopeKey: string): boolean;
+  load(
+    expectedScopeKey: string,
+    fetcher: () => Promise<TState>,
+    options?: ScopedPanelLoadOptions,
+  ): Promise<WorkspaceQueuePollOutcome>;
+  getSnapshot(): {
+    readonly mounted: boolean;
+    readonly activeScopeKey: string;
+    readonly reqId: number;
+    readonly inFlightScope: string | null;
+    readonly hasPendingRefresh: boolean;
+    readonly state: TState | null;
+  };
+}
+
+export function createScopedPanelLoader<TState>(
+  initialScopeKey: string,
+  callbacks: ScopedPanelLoaderCallbacks<TState>,
+): ScopedPanelLoader<TState> {
+  let mounted = true;
+  let activeScopeKey = initialScopeKey;
+  let reqId = 0;
+  let inFlightScope: string | null = null;
+  let currentState: TState | null = null;
+  let pendingRefresh: {
+    readonly silent: boolean;
+    readonly fetcher: () => Promise<TState>;
+  } | null = null;
+
+  const takePendingRefresh = () => {
+    const next = pendingRefresh;
+    pendingRefresh = null;
+    return next;
+  };
+
+  const load = async (
+    expectedScopeKey: string,
+    fetcher: () => Promise<TState>,
+    options?: ScopedPanelLoadOptions,
+  ): Promise<WorkspaceQueuePollOutcome> => {
+    if (!mounted || activeScopeKey !== expectedScopeKey) {
+      return "skipped";
+    }
+
+    const silent = options?.silent ?? false;
+    const source: ScopedPanelLoadSource =
+      options?.source ?? (silent ? "auto" : "manual");
+
+    if (inFlightScope === expectedScopeKey) {
+      if (source === "poll") {
+        return "skipped";
+      }
+      pendingRefresh = {
+        silent: pendingRefresh ? pendingRefresh.silent && silent : silent,
+        fetcher,
+      };
+      if (!silent && currentState !== null) {
+        callbacks.onRefreshingChange(true);
+      }
+      return "skipped";
+    }
+
+    pendingRefresh = null;
+    const myReqId = reqId + 1;
+    reqId = myReqId;
+    inFlightScope = expectedScopeKey;
+
+    if (currentState === null) {
+      callbacks.onLoadingChange(true);
+    } else if (!silent) {
+      callbacks.onRefreshingChange(true);
+    }
+    if (!silent) {
+      callbacks.onErrorChange(null);
+    }
+
+    try {
+      const next = await fetcher();
+      if (
+        !mounted ||
+        reqId !== myReqId ||
+        activeScopeKey !== expectedScopeKey
+      ) {
+        return "skipped";
+      }
+      currentState = next;
+      callbacks.onState(next);
+      callbacks.onErrorChange(null);
+      if (source !== "poll") {
+        callbacks.onExternalSuccess?.();
+      }
+      return "ok";
+    } catch (err) {
+      if (
+        !mounted ||
+        reqId !== myReqId ||
+        activeScopeKey !== expectedScopeKey
+      ) {
+        return "skipped";
+      }
+      if (currentState === null || !silent) {
+        callbacks.onErrorChange(
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+      return "error";
+    } finally {
+      if (reqId === myReqId) {
+        inFlightScope = null;
+        if (mounted && activeScopeKey === expectedScopeKey) {
+          const queued = takePendingRefresh();
+          if (queued) {
+            if (queued.silent) {
+              callbacks.onLoadingChange(false);
+              callbacks.onRefreshingChange(false);
+            }
+            void load(expectedScopeKey, queued.fetcher, {
+              silent: queued.silent,
+              source: queued.silent ? "auto" : "manual",
+            });
+          } else {
+            callbacks.onLoadingChange(false);
+            callbacks.onRefreshingChange(false);
+          }
+        }
+      }
+    }
+  };
+
+  return {
+    setMounted(nextMounted: boolean) {
+      mounted = nextMounted;
+    },
+    syncActiveScope(scopeKey: string) {
+      activeScopeKey = scopeKey;
+    },
+    switchScope(nextScopeKey: string) {
+      activeScopeKey = nextScopeKey;
+      reqId += 1;
+      inFlightScope = null;
+      pendingRefresh = null;
+      currentState = null;
+      if (mounted) {
+        callbacks.onState(null);
+        callbacks.onLoadingChange(true);
+        callbacks.onRefreshingChange(false);
+        callbacks.onErrorChange(null);
+      }
+    },
+    isScopeActive(scopeKey: string) {
+      return mounted && activeScopeKey === scopeKey;
+    },
+    load,
+    getSnapshot() {
+      return {
+        mounted,
+        activeScopeKey,
+        reqId,
+        inFlightScope,
+        hasPendingRefresh: pendingRefresh !== null,
+        state: currentState,
+      };
+    },
+  };
 }

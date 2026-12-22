@@ -29,8 +29,11 @@ import {
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
 import {
+  deriveAgentQueueBadge,
+  describeAgentQueueBadge,
   describeRosterCardHeaderState,
   formatLocalTimeHms,
+  getAgentQueueBadgeTone,
   getAgentRuntimeStatusTone,
   getAgentStatusLabelKey,
   getAgentSyncStatusTone,
@@ -863,6 +866,27 @@ export function TeamRosterTimelineCard({
                               agent.agentWorkspaceId,
                             )
                           : null;
+                        const queueBadge = deriveAgentQueueBadge(
+                          agent.messageQueue,
+                        );
+                        const queueDesc = queueBadge
+                          ? describeAgentQueueBadge(queueBadge)
+                          : null;
+                        const queueLabelText = queueDesc
+                          ? "params" in queueDesc.label
+                            ? t(queueDesc.label.key, queueDesc.label.params)
+                            : t(queueDesc.label.key)
+                          : null;
+                        const queueDetailText =
+                          queueDesc && queueDesc.detailParts.length > 0
+                            ? queueDesc.detailParts
+                                .map((part) =>
+                                  "params" in part
+                                    ? t(part.key, part.params)
+                                    : t(part.key),
+                                )
+                                .join(" · ")
+                            : null;
 
                         return (
                           <View key={agent.agentId} style={styles.itemCard}>
@@ -894,11 +918,34 @@ export function TeamRosterTimelineCard({
                                     syncColor,
                                   )
                                 : null}
+                              {queueBadge && queueLabelText
+                                ? renderPill(
+                                    queueLabelText,
+                                    theme.colors[
+                                      getAgentQueueBadgeTone(queueBadge.tone)
+                                    ],
+                                    undefined,
+                                    queueBadge.tone === "warning"
+                                      ? theme.colors.statusWarning
+                                      : theme.colors.border,
+                                  )
+                                : null}
                             </View>
                             <Text style={styles.mutedText}>
                               {t(getAgentStatusLabelKey(agent.status))} ·{" "}
                               {providerLabel}
                             </Text>
+                            {queueBadge && queueDetailText ? (
+                              <Text
+                                style={
+                                  queueBadge.tone === "warning"
+                                    ? styles.warningText
+                                    : styles.mutedText
+                                }
+                              >
+                                {queueDetailText}
+                              </Text>
+                            ) : null}
                             {worktreePath ? (
                               <Text
                                 style={[

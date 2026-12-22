@@ -9,7 +9,7 @@ import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import type { SessionRuntime } from "../hooks.ts";
-import { handleSessionTeamState, handleSetSessionTeamMode, handleWorkspaceTeamState } from "../rpc.ts";
+import { handleRosterCallDetail, handleSessionTeamState, handleSetSessionTeamMode, handleWorkspaceTeamState } from "../rpc.ts";
 import {
   autoArchiveCommanderSubagents, clearCommanderSessionOverrides, createRosterTool, createUpdateMemberModelTool,
   handleArchiveStaleSubagents, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
@@ -33,7 +33,9 @@ function host(...rows: Row[]) {
   const byId = new Map(rows.map(item => [item.id, item]));
   const reads: string[] = [], archived: string[] = [], reloaded: string[] = [], writes: string[] = [];
   const scans: HostAgentListOptions[] = [];
+  const queueReads: string[] = [];
   const hooks = {
+    serverId: undefined as string | undefined,
     onRead: (_id: string) => {}, onWrite: (_id: string): void | Promise<void> => {}, onReload: () => {},
     nextCursor: (_parent?: string): string | null => null,
     onList: (_parent?: string): void | Promise<void> => {}, onArchive: (_id: string): void | Promise<void> => {},
@@ -41,6 +43,8 @@ function host(...rows: Row[]) {
   const paseo = {
     agents: {
       ref: (id: string) => ({
+        address: { serverId: hooks.serverId },
+        queue: { list: async () => { queueReads.push(id); return { held: false, items: [] }; } },
         refresh: async () => {
           reads.push(id);
           hooks.onRead(id);
@@ -76,7 +80,7 @@ function host(...rows: Row[]) {
     { agentId, cwd: "/ignored", workspaceId: "ignored" }, paseo, settings, home, runtime));
   const change = async (agentId: string, action: SetSessionTeamModeInput["action"], presetId?: string) =>
     setSessionTeamModeRpc.output.parse(await handleSetSessionTeamMode({ agentId, action, presetId }, paseo, () => settings, home, runtime));
-  return { paseo, context, reads, archived, reloaded, writes, scans, state, change, hooks, byId };
+  return { paseo, context, reads, queueReads, archived, reloaded, writes, scans, state, change, hooks, byId };
 }
 
 test("single-session RPCs confirm historical children, preserve kind on off/auto/preset, and demote explicitly", async () => {
@@ -517,4 +521,100 @@ test("auto preview clears only the explicit switch and preset and retains nested
   }
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.scans, []);
+});
+
+test("A → B → C only B can inspect C, even with the whole tree visible in one workspace", async () => {
+  const f = host(row("A"), row("B", nested("A"), { status: "running" }),
+    row("C", role("B", "qa"), { status: "initializing" }),
+    row("title-only", child("A"), { title: "[qa] #3", status: "running" }),
+    row("conflict", nested("A"), { metadata: { [METADATA_KEYS.roleId]: "qa" }, status: "running" }));
+  const panel = async (agentId?: string) => getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
+    { workspaceId: "workspace", agentId }, f.paseo, settings, home));
+  const roster = createRosterTool(() => settings, home);
+  await roster.execute({}, f.context("A"));
+  assert.equal((await roster.execute({}, f.context("C", "B"))).isError, true);
+  await resolveAgentLiveRosterSnapshot(f.paseo, "A", settings, home, []);
+  for (const id of [undefined, "A", "C", "conflict", "missing"]) {
+    const result = await panel(id);
+    assert.ok(result.agents.some(agent => agent.agentId === "C"));
+    assert.ok(result.agents.every(agent => !Object.hasOwn(agent, "messageQueue")));
+  }
+  assert.deepEqual(f.queueReads, []);
+  assert.equal((await panel("B")).agents.find(agent => agent.agentId === "C")?.messageQueue?.queuedCount, 0);
+  await roster.execute({}, f.context("B", "A"));
+  assert.deepEqual(f.queueReads, ["C", "C"]);
+  f.byId.get("B")!.metadata = { [METADATA_KEYS.teamEnabled]: false };
+  await panel("B");
+  await resolveAgentLiveRosterSnapshot(f.paseo, "B", settings, home, []);
+  assert.equal((await roster.execute({}, f.context("B", "A"))).isError, true);
+  assert.deepEqual(f.queueReads, ["C", "C"]);
+});
+
+test("a remote parent with the same ID cannot grant queue, roster, sync or archive access", async () => {
+  for (const serverId of ["local", undefined]) {
+    const labels = { ...role("A"), "paseo.parent-server-id": "remote" };
+    const f = host(row("A"), row("busy", labels, { status: "running" }),
+      row("worktree", labels, { status: "initializing", workspaceId: "other" }),
+      row("stale", labels, { status: "closed" }));
+    f.hooks.serverId = serverId;
+    const roster = await createRosterTool(() => settings, home).execute({}, f.context("A"));
+    assert.partialDeepStrictEqual(roster.structuredContent, { agents: [], members: [{ runningCount: 0 }] });
+    assert.doesNotMatch(roster.text!, /可归档|消息排队|队列状态未知/);
+    const cache = {
+      getSettings: () => settings, waitReady: async () => {}, isReady: () => true, getStatus: () => "ready" as const,
+    };
+    const detail = await handleRosterCallDetail({ agentId: "A" }, f.paseo, cache, home);
+    assert.equal(detail.source, "live-fallback");
+    assert.deepEqual(detail.snapshot?.agents, []);
+    for (const agentId of [undefined, "A"]) {
+      const panel = await handleWorkspaceTeamState({ workspaceId: "workspace", agentId }, f.paseo, settings, home);
+      const busy = panel.agents.find(view => view.agentId === "busy")!;
+      assert.equal(busy.parentAgentId, null);
+      assert.equal(busy.syncStatus, undefined);
+      assert.equal(busy.protectedFromParentArchive, true);
+      assert.ok(!panel.agents.some(view => view.agentId === "worktree" || Object.hasOwn(view, "messageQueue")));
+    }
+    const session = await f.state("busy");
+    assert.equal(session.parentAgentId, null);
+    assert.equal(session.parentTitle, null);
+    assert.equal(session.protectedFromParentArchive, true);
+    for (const scope of [{ commanderId: "A" }, { includeAllCommanders: true }] as const) {
+      const result = await handleArchiveStaleSubagents(f.paseo, scope, settings, home);
+      assert.ok(result.ok);
+    }
+    assert.deepEqual(f.archived, []);
+    assert.deepEqual(f.queueReads, []);
+  }
+});
+
+test("the roster rechecks its commander's current metadata after listing children", async () => {
+  const f = host(row("A"), row("busy", role("A"), { status: "running" }));
+  f.hooks.onList = () => { f.byId.get("A")!.metadata = { [METADATA_KEYS.teamEnabled]: false }; };
+  const result = await createRosterTool(() => settings, home).execute({}, f.context("A"));
+  assert.doesNotMatch(JSON.stringify(result), /messageQueue|消息队列状态未知/);
+  assert.deepEqual(f.queueReads, []);
+});
+
+test("a Commander disabled while history waits for models or between worker waves loses queue access", async () => {
+  const root = row("A");
+  const busy = Array.from({ length: 7 }, (_, i) => row("busy-" + i, role("A"), { status: "running" }));
+  const f = host(root, ...busy);
+  const cache = {
+    getSettings: () => settings, waitReady: async () => {}, isReady: () => true, getStatus: () => "ready" as const,
+  };
+  const disable = () => { root.metadata = { [METADATA_KEYS.teamEnabled]: false }; };
+  const result = await handleRosterCallDetail({ agentId: "A" }, f.paseo, cache, home, {
+    bind() {},
+    ensureFresh: async () => { await Promise.resolve(); disable(); return []; },
+  });
+  assert.equal(result.source, "live-fallback");
+  assert.equal(result.snapshot?.agents.length, 7);
+  assert.doesNotMatch(JSON.stringify(result), /messageQueue|消息队列状态未知/);
+  assert.deepEqual(f.queueReads, []);
+
+  root.metadata = {};
+  f.hooks.onRead = () => { if (f.queueReads.length) disable(); };
+  const roster = await createRosterTool(() => settings, home).execute({}, f.context("A"));
+  assert.deepEqual(f.queueReads, ["busy-0", "busy-1", "busy-2", "busy-3"]);
+  assert.doesNotMatch(JSON.stringify(roster), /messageQueue|消息队列状态未知/);
 });

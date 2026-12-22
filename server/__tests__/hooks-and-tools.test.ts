@@ -427,10 +427,11 @@ test("roster returns current settings, native create parameters and live team ch
 
   const unavailable = { agents: { ref: paseo.agents.ref, list: async () => { throw new Error("agent list unavailable"); } } } as unknown as PaseoApi;
   const degraded = await liveTool.execute({}, { ...context, paseo: unavailable });
-  assert.match(degraded.text ?? "", /读取子智能体列表失败.*agent list unavailable/);
+  assert.match(degraded.text ?? "", /读取子智能体列表失败/);
+  assert.doesNotMatch(JSON.stringify(degraded), /agent list unavailable/);
   const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0 }));
   assert.deepEqual(degraded.structuredContent, {
-    ...roster, members: withoutObservedAgents, agents: [], agentListError: "agent list unavailable",
+    ...roster, members: withoutObservedAgents, agents: [], agentListError: "agent-list-unavailable",
   });
 });
 
@@ -852,7 +853,7 @@ test("saved updates still succeed when the agent listing is unavailable", async 
   const result = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex/gpt-5.4" }));
   assert.equal(result.sessionMemberOverrides.backend.model, "gpt-5.4");
   assert.deepEqual(result.affectedAgents, []);
-  assert.equal(result.agentListError, "agent directory unavailable");
+  assert.equal(result.agentListError, "agent-list-unavailable");
 });
 
 test("a live roster does not reuse an outdated tool-context override after host metadata is cleared", async () => {
@@ -1353,4 +1354,94 @@ test("a custom commander role stays a member and explicit kind conflicts never r
   assert.deepEqual(result?.tools, []);
   assert.equal(applyAgentOpenBefore({ ...openRequest, labels: { ...labels, [LABEL_KEYS.kind]: "commander" } },
     values, tool, homeDir), undefined);
+});
+
+test("opening and model updates use the drift scan without reading a busy member's queue or adding tools", async () => {
+  const fixture = setupSyncTools();
+  const { paseo } = fixture.context;
+  const original = paseo.agents;
+  const reads: string[] = [];
+  const withQueue = { agents: {
+    ref: (id: string) => ({
+      ...(id === "commander" ? original.ref(id) : {}),
+      queue: { list: async () => { reads.push(id); return { held: false, items: [] }; } },
+    }),
+    list: async () => {
+      const result = await original.list();
+      result.entries[0].agent.status = "running";
+      return result;
+    },
+  } } as unknown as PaseoApi;
+  const [preset] = settings.presets;
+  const { resolved } = resolvePresetMembers(preset, syncCatalog);
+  const drift = await listCommanderDriftedSubagents(withQueue, "commander", resolved, preset.id);
+  const opened = applyAgentOpenBefore(openRequest, settings, [tool, fixture.updateTool], homeDir, syncCatalog, drift);
+  assert.deepEqual(opened?.tools.map(t => t.name), ["team_get_roster", "team_update_member_model"]);
+  const update = await fixture.updateTool.execute({ roleId: "backend", provider: "codex/gpt-5.4" }, {
+    ...fixture.context, paseo: withQueue,
+  });
+  assert.equal(update.isError, undefined);
+  assert.match(JSON.stringify(update.structuredContent), /"agentId":"child"/);
+  assert.doesNotMatch(JSON.stringify(update), /messageQueue/);
+  assert.deepEqual(reads, []);
+});
+
+test("Antigravity [qa] #3 with three Commander prompts and human input stays protected through queue drain", async t => {
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  const values = applyDesktopQaPatch(settings, { enabled: true });
+  const roster = createRosterTool(() => values, homeDir, undefined, undefined, lock, "darwin");
+  const agent = { ...commanderSnapshot("commander", cwd, workspaceId), provider: "antigravity" };
+  const qa = {
+    ...agent, id: "qa-3", title: "[qa] #3", model: null, status: "running" as string,
+    labels: { ...parentLabel, [`"${LABEL_KEYS.role}"`]: "qa" }, updatedAt: new Date().toISOString(),
+  };
+  lock.onAgentTurnBefore(qa.id, "turn");
+  const lease = lock.acquire({ ownerAgentId: qa.id, parentAgentId: agent.id, turnId: "turn", scenarioId: "flow", workspaceId });
+  assert.equal(lease.status, "held");
+  const messages = ["agent_message", "agent_message", "agent_message", "user"].map((kind, i) => ({
+    id: "PRIVATE-ID", seq: 987654, text: "PRIVATE-TEXT", state: "queued", attachments: [{ url: "PRIVATE-URL" }],
+    providerSwitch: { model: "PRIVATE-MODEL" }, enqueuedAt: new Date(Date.now() - 135_000 + i).toISOString(),
+    sender: { kind, agentId: agent.id, serverId: "local", title: "PRIVATE-TITLE" },
+  }));
+  const reads: string[] = [], writes: string[] = [];
+  const paseo = { agents: {
+    ref: (id: string) => ({
+      address: { serverId: "local" }, refresh: async () => ({ agent: id === qa.id ? qa : agent }),
+      queue: {
+        list: async () => { reads.push(id); return { held: false, items: messages }; },
+        withdraw: () => writes.push("withdraw"), promote: () => writes.push("promote"),
+      },
+      interrupt: () => writes.push("interrupt"),
+    }),
+    list: async () => ({ entries: [{ agent: qa }, { agent: { ...qa, id: "stale", status: "closed" } }], pageInfo: { nextCursor: null } }),
+  } } as unknown as PaseoApi;
+  const call = () => roster.execute({}, { notifications, agent, paseo, signal: new AbortController().signal });
+  const first = await call();
+  const before = extractEmbeddedRosterOutput(first).snapshot!;
+  assert.partialDeepStrictEqual(before.agents[0], {
+    agentId: qa.id, provider: "antigravity", title: "[qa] #3",
+    messageQueue: { queuedCount: 4, commanderQueuedCount: 3, humanQueuedCount: 1, dispatchingCount: 0, held: false },
+  });
+  assert.partialDeepStrictEqual(before.members.find(member => member.roleId === "qa"), { runningCount: 1, availableSlots: 2 });
+  assert.match(first.text!, /  消息排队 4（指挥 3、人类 1），最早等待 2 分钟/);
+  assert.equal(first.text!.match(/忙时合并指令/g)?.length, 1);
+  assert.ok(first.text!.includes('忙时合并指令，已有积压勿再发 steer。目标作废或紧急止损，确认可安全切向后仅发一次 send_agent_prompt(..., activeTurnBehavior: "interrupt")。持锁、外部任务或人类排队先核实。'));
+  assert.match(first.text!, /\n可归档 1 个（archive_agent）：stale\(closed\)$/);
+  assert.doesNotMatch(JSON.stringify(first), /PRIVATE|987654|providerSwitch|attachments/);
+  assert.ok(!JSON.stringify(first).includes(lease.leaseToken));
+  messages.length = 0;
+  const drained = await call();
+  const after = extractEmbeddedRosterOutput(drained).snapshot!;
+  assert.deepEqual(after.agents[0].messageQueue, {
+    queuedCount: 0, commanderQueuedCount: 0, humanQueuedCount: 0, dispatchingCount: 0, held: false, oldestWaitMs: null,
+  });
+  assert.equal(before.agents[0].messageQueue?.queuedCount, 4);
+  assert.deepEqual(before.members, after.members);
+  assert.doesNotMatch(drained.text!, /消息排队|消息队列/);
+  assert.ok(lock.getProtectedAgentIds().has(qa.id));
+  qa.status = "closed";
+  assert.match((await call()).text!, /\n可归档 1 个（archive_agent）：stale\(closed\)$/);
+  assert.deepEqual(reads, [qa.id, qa.id]);
+  assert.deepEqual(writes, []);
 });

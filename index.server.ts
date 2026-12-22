@@ -10,6 +10,7 @@ import { resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig } fr
 import { computeTeamSyncFingerprint, METADATA_KEYS, LABEL_KEYS } from "./shared/settings.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded, sessionModeKey, summarizeCapabilities, type SessionRuntime } from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
+import { hasLocalParent } from "./server/agent-message-queue.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
 import { createRosterHistory } from "./server/roster-history.ts";
 import { createSettingsCache } from "./server/settings-cache.ts";
@@ -80,7 +81,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   });
   const catalogCache = createProviderCatalogCache(homeDir);
   const rosterHistory = createRosterHistory();
-  const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator);
+  const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator, undefined,
+    () => !disposed && cache.isReady() && cache.getStatus() === "ready");
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const commanderTools = [rosterTool, updateMemberModelTool];
   const titleTurns = new SessionTitleTurns();
@@ -132,7 +134,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const presetLabel = readLabelValue(request.labels, LABEL_KEYS.preset);
       const local = resolveEffectiveTeamConfig({ settings, workspaceId: request.workspaceId, cwd: request.cwd, metadata: request.metadata, homeDir });
       const needParent = !local.enabled || !settings.presets.some(({ id }) => id === presetLabel);
-      const parent = needParent && identity.parentAgentId ? await readAgentBounded(context.paseo, identity.parentAgentId) : null;
+      const parent = needParent && identity.parentAgentId && hasLocalParent(context.paseo, identity, identity.parentAgentId)
+        ? await readAgentBounded(context.paseo, identity.parentAgentId) : null;
       const currentSettings = effectiveSettings();
       const parentEffective = parent && !parent.archivedAt && resolveSessionIdentity(parent).isCommander
         ? resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir }) : null;
@@ -193,7 +196,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
       if (!agent.parentAgentId || agent.background) return;
       const identity = await turnIdentity(context.paseo, agent);
-      if (identity && (identity.kind === "team-member" || identity.kind === "unmanaged-child")) {
+      if (identity && (identity.kind === "team-member" || identity.kind === "unmanaged-child") &&
+          hasLocalParent(context.paseo, identity, agent.parentAgentId)) {
         scheduleAutoArchive(context.paseo, agent.parentAgentId);
       }
     }),

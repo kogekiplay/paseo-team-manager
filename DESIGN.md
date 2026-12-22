@@ -4,11 +4,11 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.12.0 使用 `@getpaseo/plugin@0.22.1`，daemon 和 app 均要求 Paseo `>=0.22.0`，需要同时兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.13.0 使用 `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`，需要同时兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
-## 2. v0.12.0 会话身份与持久订阅
+## 2. 会话身份与持久订阅
 
 1. **身份判定**。共享纯函数 `resolveSessionIdentity` 优先排除后台会话。非空 `parentAgentId` 与 `paseo.parent-agent-id` 冲突时返回 `parent-mismatch`。读取标签兼容带成对引号的键。无父级为顶层指挥。有父级时，角色依次取 role 标签、role 元数据、标题的 `[role]` 前缀。指挥信号取 kind 标签或元数据，去掉首尾空白并忽略大小写。两种信号并存时返回 `role-and-commander-conflict`。冲突一律停用团队权限。
 2. **显式创建下级指挥**。父指挥用原生 `create_agent`，传入 `{"title":"发布协调","labels":{"paseo-team-manager.kind":"commander","paseo-team-manager.preset":"default-fullstack"}}`。父 ID 由宿主写入，模板标签可省略。禁止同时指定角色或角色标题前缀。自定义成员角色 `commander` 仍有效。跨工作区、标题含“指挥”、单独的启用标志均不能晋升无角色子会话。历史无角色子会话同时带有显式启用和模板时保留，等待用户确认。
@@ -141,7 +141,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.12.0 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
+    - v0.13.0 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，已有 v9 配置无需迁移，成员配置和团队同步指纹均不变。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -190,7 +190,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
     - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
-  - v0.12.0 保留 Freefall 关闭时的长度预算。单模型 Astra xhigh 最多 2,100 字符，max 最多 2,160，运维双模型最多增加 117。空目录最多 1,900，后端子提示词最多 500，空目录名册结构化结果小于 5,900。
+  - v0.13.0 保留 Freefall 关闭时的长度预算。单模型 Astra xhigh 实测 2,059 字符（上限 2,100），max 实测 2,158（上限 2,160）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,737 和 1,718（上限 1,900），后端子提示词为 436（上限 500）。空目录且无子会话时，刷新后调用方为 Codex 的既有样例为 5,455，Antigravity 为 5,595，均小于 5,900。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -212,6 +212,15 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
         - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
+
+#### v0.13.0 忙碌成员的消息排队
+
+- **调度规则**。指挥合并忙时指令，已有积压时不连发 `steer`。仅在目标作废或紧急止损时考虑中断，先核实桌面锁、外部任务与人类排队，确认能安全切向后再由指挥通过原生 `send_agent_prompt` 发送一次 `activeTurnBehavior: "interrupt"`。成员阶段汇报后同轮不再接长任务，需决策或可能改向时先结束本轮。插件只读取队列，不调用撤回、提升或中断操作，不新增 MCP 工具。
+- **查询范围**。`server/agent-message-queue.ts` 要求团队模式生效、目标指挥有效。仅采样 `resolveSessionIdentity` 判定为 `team-member` 且父级为目标指挥、角色来自标签或元数据的未归档前台成员，状态限于 `running` 和 `initializing`。跳过仅标题匹配、身份冲突、未管理会话、下级指挥及其后代。A → B → C 中只有 B 能查询 C，直属成员可位于其他 worktree。
+- **入口**。`team_get_roster` 在列出成员后补充摘要，`team.roster_call_detail` 命中历史时保留采样值，只有实时回退会重新核验指挥并按相同规则查询。`team.workspace_state` 只对显式有效的本地指挥查询，未提供 ID 时仅允许从本地工作区唯一推断。多指挥未指定目标时不查。`listTeamAgents`、打开钩子、漂移扫描和模型更新均不读取队列。
+- **时限与隔离**。从宿主插件 API 推导类型，运行时检测 `agents.ref(id)?.queue?.list`。按宿主 API 实例隔离、每实例最多 4 个受管理逻辑槽，单个底层请求悬挂超过 10 秒自动回收逻辑槽（因 SDK 底层 `queue.list` 不可物理取消）。派发前刷新成员并复核身份与状态，返回摘要前再次核验指挥和团队模式。成员刷新及队列读取的单次时限为 250 ms，整批 500 ms，不重试。并发请求按成员、指挥和本地 server ID 合并在途读取。取消或截止时停止派发。只共享投影结果，不缓存原始消息，队列异常不进入日志、名册、RPC 或历史，且不改变 `agentListError`、容量、同步计划或桌面锁保护。
+- **脱敏契约**。`shared/message-queue.ts` 只输出六项。所有待投递消息计入 `queuedCount`，其中 `agent_message` 的发送者 ID 与直属指挥一致且双方 server ID 都存在时相同才计入 `commanderQueuedCount`，`user` 计入 `humanQueuedCount`。通知和变更更新仅计入总数。投递中的消息单列为 `dispatchingCount`。`held` 表示暂停，`oldestWaitMs` 为采样时刻与最早有效待投递时间之差，未来时间按零处理，无有效时间为 `null`。正文、附件、消息 ID、序号、发送者详情、URL 和提供方切换参数均丢弃。
+- **兼容与显示**。`WorkspaceTeamAgent` 和 `RosterSnapshotAgent` 的可选字段 `messageQueue` 缺失表示未查询、不适用或旧数据，`null` 表示应查但宿主不支持、查询失败或超时。对象中 `queuedCount: 0` 表示确认没有待投递消息。无积压且未暂停时省略文本行。名册仅在有忙碌实例时追加一次引导，归档建议仍在末行。面板可用 `buildMessageQueueSignature` 区分三态并按分钟更新，`formatQueueWaitMinutes` 返回不带单位的分钟数、`<1` 或 `null`。`isQueueAttentionNeeded` 在暂停、指挥积压至少 2 条或最早等待至少 2 分钟时返回真。
 
 #### v0.11.1 指挥自主重命名会话
 

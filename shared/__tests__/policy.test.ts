@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDefaultPresets, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, SESSION_KIND_COMMANDER } from "../settings.ts";
-import { extractRoleIdFromTitle, isSubagentLabels, resolveEffectiveTeamConfig, resolveSessionIdentity } from "../policy.ts";
+import { extractRoleIdFromTitle, isSubagentLabels, matchesParentAddress, resolveEffectiveTeamConfig, resolveSessionIdentity } from "../policy.ts";
 
 test("extracts the canonical role from parallel and qualified titles", () => {
   for (const title of ["[backend] #2 task", "[backend #2] task", "[backend/rpc] task", "  [BACKEND#2] task", "[BACKEND|rpc] task", "[BACKEND:rpc] task"]) {
@@ -16,7 +16,7 @@ test("session identity resolves parent precedence, quoted labels, sources and ex
   const historical = { [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: "old" };
   const root = resolveSessionIdentity({ parentAgentId: " ", labels: { [LABEL_KEYS.role]: "backend" }, title: "[QA]" });
   assert.deepEqual(root, {
-    kind: "root-commander", parentAgentId: null, isCommander: true, isNestedCommander: false,
+    kind: "root-commander", parentAgentId: null, parentServerId: null, isCommander: true, isNestedCommander: false,
     roleId: null, roleSource: null, commanderSource: "top-level", conflictReason: null, protectedFromParentArchive: true,
   });
   assert.equal(isSubagentLabels(nested), true);
@@ -82,4 +82,18 @@ test("nested commanders resolve their own switches and skip invalid presets in p
       labels: { ...labels, [LABEL_KEYS.preset]: label } });
     assert.equal(plan.presetId, expected);
   }
+});
+
+test("parent addresses trim quoted labels, preserve server case and require proof for explicit hosts", () => {
+  const identity = (server: string) => resolveSessionIdentity({ labels: {
+    [PARENT_AGENT_ID_LABEL]: " A ", ['"paseo.parent-server-id"']: server, [LABEL_KEYS.role]: "qa",
+  } });
+  const remote = identity(" Server-A ");
+  assert.equal(remote.parentServerId, "Server-A");
+  assert.equal(matchesParentAddress(remote, "A", "Server-A"), true);
+  assert.equal(matchesParentAddress(remote, "B", "Server-A"), false);
+  assert.equal(matchesParentAddress(remote, "A", "server-a"), false);
+  assert.equal(matchesParentAddress(remote, "A", undefined), false);
+  assert.equal(identity(" ").parentServerId, null);
+  assert.equal(matchesParentAddress(identity(" "), "A", undefined), true);
 });

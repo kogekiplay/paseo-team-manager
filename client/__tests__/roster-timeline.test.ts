@@ -9,9 +9,12 @@ import {
   type RosterSnapshotMember,
 } from "../../shared/roster-timeline.ts";
 import {
+  deriveAgentQueueBadge,
+  describeAgentQueueBadge,
   describeRosterCardHeaderState,
   formatLocalTimeHms,
   formatRosterMemberConfig,
+  getAgentQueueBadgeTone,
   getAgentRuntimeStatusTone,
   getAgentStatusLabelKey,
   getAgentSyncStatusTone,
@@ -1088,5 +1091,108 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
       summarizeRosterSnapshot(parsed.embeddedSnapshot!).runningAgentCount,
       0,
     );
+  });
+
+  it("handles v0.13.0 messageQueue summaries, null unknown state, and omitted legacy snapshots cleanly", () => {
+    const queueSnapshot = makeSnapshot({
+      agents: [
+        {
+          agentId: "ag-queued",
+          roleId: "backend",
+          title: "Backend worker",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          status: "running",
+          messageQueue: {
+            queuedCount: 3,
+            commanderQueuedCount: 2,
+            humanQueuedCount: 1,
+            dispatchingCount: 0,
+            held: false,
+            oldestWaitMs: 420_000,
+          },
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+        {
+          agentId: "ag-unknown",
+          roleId: "frontend",
+          title: "Frontend worker",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          status: "running",
+          messageQueue: null,
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+        {
+          agentId: "ag-legacy",
+          roleId: "qa",
+          title: "Legacy worker",
+          provider: "codex",
+          model: "gpt-6.3-astra",
+          status: "idle",
+          syncStatus: "in-sync",
+          syncReason: null,
+          targetProviderModel: null,
+        },
+      ],
+    });
+
+    const item: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-v013-queue",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: { structuredContent: queueSnapshot },
+      },
+    };
+    const transformed = transformRosterToolCall({ item, phase: "complete" });
+    assert.ok(transformed);
+    const parsed = RosterTimelineItemDataSchema.parse(transformed.items[0].data);
+    const agents = parsed.embeddedSnapshot?.agents ?? [];
+    assert.equal(agents.length, 3);
+
+    // 1. Populated messageQueue -> warning badge + human/wait detail
+    const queuedBadge = deriveAgentQueueBadge(agents[0].messageQueue);
+    assert.deepEqual(queuedBadge, {
+      kind: "queued",
+      tone: "warning",
+      queuedCount: 3,
+      commanderQueuedCount: 2,
+      humanQueuedCount: 1,
+      waitMinutes: "7",
+    });
+    assert.equal(getAgentQueueBadgeTone(queuedBadge!.tone), "statusWarning");
+    assert.deepEqual(describeAgentQueueBadge(queuedBadge!), {
+      label: {
+        key: "panel.queueQueuedCommanderBadge",
+        params: { count: 3, commander: 2 },
+      },
+      detailParts: [
+        { key: "panel.queueHumanDetail", params: { count: 1 } },
+        { key: "panel.queueWaitMinutes", params: { minutes: "7" } },
+      ],
+    });
+
+    // 2. messageQueue === null -> muted unknown badge
+    const unknownBadge = deriveAgentQueueBadge(agents[1].messageQueue);
+    assert.deepEqual(unknownBadge, { kind: "unknown", tone: "muted" });
+    assert.equal(getAgentQueueBadgeTone(unknownBadge!.tone), "foregroundMuted");
+    assert.deepEqual(describeAgentQueueBadge(unknownBadge!), {
+      label: { key: "panel.queueUnknownBadge" },
+      detailParts: [],
+    });
+
+    // 3. Omitted legacy snapshot -> undefined -> null (no badge rendered)
+    assert.equal(agents[2].messageQueue, undefined);
+    assert.equal(deriveAgentQueueBadge(agents[2].messageQueue), null);
+    assert.equal(getAgentQueueBadgeTone("neutral"), "foreground");
   });
 });

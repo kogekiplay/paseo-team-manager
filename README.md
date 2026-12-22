@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.12.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.1`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.13.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.3`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -19,7 +19,17 @@ In v0.5.8 the Commander prompt lists shared labels and title formats once. Roles
 
 Before dispatch, the Commander checks `team_get_roster` for each role's full creation parameters, available slots and sync plan. Its structured output now uses `presetId`, `presetName` and one `members` list. The timeline can also read older results with `preset` or `resolvedMembers`.
 
-## Nested Commanders and subscriptions in v0.12.0
+## Busy members and queued messages in v0.13.0
+
+Combine instructions for a busy member. If messages are already waiting, avoid another `steer`. When a goal is obsolete or urgent damage control is needed, check for desktop locks, external work and waiting human input. Once it is safe to change direction, send a single native `send_agent_prompt` with `activeTurnBehavior` set to `"interrupt"`. After a progress report, members leave new long tasks for another turn. If a decision or change of direction is pending, they end the current turn first.
+
+`team_get_roster` reports queued messages, the direct Commander's share, human input, the oldest known wait and any pause. It omits the line for an unpaused queue with no pending messages. A missing queue API, timeout or host error shows up as an unknown queue state. Capacity, sync plans and desktop lock protection stay independent of the counts.
+
+The roster and `team.workspace_state` expose a read-only `agents[].messageQueue` summary for running or initializing direct team members with a role label or role metadata. A title such as `[qa] #3` alone grants no access. Team mode must be enabled. The workspace request must identify a valid Commander or have exactly one local Commander to infer. In A → B → C, only Commander B can inspect C.
+
+An absent field means no sample was requested or the data predates this feature. `null` means the sample was unavailable. A summary with `queuedCount: 0` confirms no pending messages at sampling time. Recorded roster details preserve the original sample. Message content, attachments, sender details, message IDs and raw queue errors stay out of results and logs. The plugin adds no MCP tools and never changes the queue or interrupts a turn.
+
+## Nested Commanders and subscriptions
 
 To delegate a separate team, use Paseo's native `create_agent` from the parent. Include these fields alongside your chosen provider and initial prompt. Paseo supplies the parent ID. The preset label is optional.
 
@@ -181,7 +191,7 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v2/workflows.
 
 ## Settings migration
 
-v0.12.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
+v0.13.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 

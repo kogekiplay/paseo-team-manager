@@ -977,6 +977,14 @@ describe("v0.12.0 agent-context /team slash command and toggle command planning"
     assert.ok(teamPanel.includes('action: "reload_if_idle"'));
     assert.equal(teamPanel.includes(".reload("), false);
     assert.ok(teamPanel.includes("runWithSessionActionLock"));
+    assert.ok(teamPanel.includes("useWorkspaceLayout"));
+    assert.ok(teamPanel.includes("createWorkspaceQueuePoller"));
+    assert.ok(teamPanel.includes("createScopedPanelLoader"));
+    assert.ok(teamPanel.includes("createPanelActionScopeGuard"));
+    assert.ok(teamPanel.includes("buildPanelActionScopeKey"));
+    assert.ok(teamPanel.includes("resolveEffectiveParentAgentId"));
+    assert.equal(teamPanel.includes("setInterval"), false);
+    assert.equal(teamPanel.includes("workspaceQueueDisplaySignature"), false);
 
     const pillSource = fs.readFileSync(
       path.join(REPO_ROOT, "client/composer-team-pill.tsx"),

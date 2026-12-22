@@ -36,12 +36,14 @@ const catalog: ProviderCatalogEntry[] = [
 const catalogCache = { ensureFresh: async () => catalog };
 const external = { workspaceId: "worktree-2", cwd: `${cwd}-worktree-2` };
 
-function createHost({ children = [child], listError }: { children?: readonly Partial<HostAgent>[]; listError?: string } = {}): HostPaseoApi {
-  let metadata: HostAgent["metadata"] = currentCommander.metadata;
+function createHost({ children = [child], listError, current = currentCommander }: {
+  children?: readonly Partial<HostAgent>[]; listError?: string; current?: Omit<typeof currentCommander, "metadata"> & { metadata: HostAgent["metadata"] };
+} = {}): HostPaseoApi {
+  let metadata: HostAgent["metadata"] = current.metadata;
   return {
     agents: {
       ref: (id: string) => ({
-        refresh: async () => id === commander.id ? { agent: { ...currentCommander, metadata } } : null,
+        refresh: async () => id === commander.id ? { agent: { ...current, metadata } } : null,
         setMetadata: async (patch: HostAgent["metadata"]) => { metadata = { ...metadata, ...patch }; },
       }),
       list: async () => {
@@ -207,7 +209,26 @@ test("the default empty-catalog roster stays below 5,900 structured characters w
   assert.equal(snapshot?.members.length, 7);
   assert.ok(snapshot.members.every(({ status }) => status === "fallback-caller"));
   const size = JSON.stringify(result.structuredContent).length;
+  assert.equal(size, 5455);
   assert.ok(size < 5900, `Structured roster grew to ${size} characters`);
+});
+
+test("the refreshed Antigravity commander keeps the empty roster at 5,595 characters", async () => {
+  const agent = {
+    ...currentCommander, cwd: "/tmp/dev/projects/paseo-team-manager", workspaceId: "ws-local", provider: "antigravity", metadata: {},
+  };
+  const paseo = createHost({ children: [], current: agent });
+  const result = await createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir).execute({}, {
+    notifications, agent, paseo, signal: new AbortController().signal,
+  });
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+  assert.equal(snapshot?.members.length, 7);
+  assert.ok(snapshot.members.every(({ provider, status }) => provider === "antigravity" && status === "fallback-caller"));
+  assert.deepEqual(snapshot.agents, []);
+  assert.doesNotMatch(JSON.stringify(result), /messageQueue|忙时合并指令/);
+  const size = JSON.stringify(result.structuredContent).length;
+  assert.equal(size, 5595);
+  assert.ok(size < 5900);
 });
 
 test("roster normalizes quoted child labels returned by the host", async () => {
@@ -342,8 +363,9 @@ test("live roster reports a missing agent or a degraded agent listing", async ()
   assert.equal(await resolveAgentLiveRosterSnapshot(paseo, "missing", DEFAULT_TEAM_SETTINGS, homeDir, []), null);
   const snapshot = await resolveAgentLiveRosterSnapshot(paseo, commander.id, DEFAULT_TEAM_SETTINGS, homeDir, []);
   assert.deepEqual(snapshot?.agents, []);
-  assert.equal(snapshot?.agentListError, "List unavailable");
-  assert.match(snapshot?.markdownText ?? "", /List unavailable/);
+  assert.equal(snapshot?.agentListError, "agent-list-unavailable");
+  assert.match(snapshot?.markdownText ?? "", /读取子智能体列表失败/);
+  assert.doesNotMatch(JSON.stringify(snapshot), /List unavailable/);
 });
 
 test("canceled roster executions leave no historical snapshot", async () => {
@@ -499,4 +521,38 @@ test("stuck refresh, reload or archive is bounded, redacted and never resumed in
     assert.doesNotMatch(result.error!, /private/);
     assert.deepEqual(done, ids.slice(1));
   }
+});
+
+test("queue text distinguishes a pause, a short wait, dispatching only and missing support without changing capacity", async () => {
+  const ids = ["paused", "young", "dispatching", "unsupported", "failed"];
+  const children = ids.map(id => ({ ...child, id, status: "initializing" as const }));
+  const { agents } = createHost({ children });
+  const paseo = { agents: {
+    list: agents.list,
+    ref: (id: string) => {
+      if (id === commander.id) return agents.ref(id);
+      const refresh = async () => ({ agent: children.find(child => child.id === id) });
+      if (id === "unsupported") return { refresh };
+      return { refresh, queue: { list: () => {
+        if (id === "failed") throw new Error("PRIVATE-FAILURE");
+        return { held: id !== "dispatching", items: id === "paused" ? [] : [{
+          state: id === "young" ? "queued" : "dispatching", sender: { kind: "user" },
+          text: "PRIVATE-BODY", enqueuedAt: new Date().toISOString(),
+        }] };
+      } } };
+    },
+  } } as unknown as HostPaseoApi;
+  const roster = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
+  const result = await roster.execute({}, { agent: commander, notifications, paseo, signal: new AbortController().signal });
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot!;
+  assert.equal(snapshot.agentListError, null);
+  assert.deepEqual(snapshot.agents.map(a => a.messageQueue?.dispatchingCount ?? a.messageQueue), [0, 0, 1, null, null]);
+  assert.ok(snapshot.agents.every(a => a.syncStatus === snapshot.agents[0].syncStatus));
+  assert.equal(snapshot.members.find(m => m.roleId === "backend")?.runningCount, ids.length);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+  assert.deepEqual(result.text!.split("\n").filter(line => line.startsWith("  消息")), [
+    "  消息队列已暂停", "  消息排队 1（指挥 0、人类 1），最早等待 <1 分钟，队列已暂停",
+    "  消息队列状态未知", "  消息队列状态未知",
+  ]);
+  assert.equal(result.text!.match(/忙时合并指令/g)?.length, 1);
 });

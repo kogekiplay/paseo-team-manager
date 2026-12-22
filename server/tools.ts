@@ -1,3 +1,5 @@
+import { formatQueueWaitMinutes, type AgentMessageQueueSummary } from "../shared/message-queue.ts";
+import { hasLocalParent, readLiveAgentMessageQueues, type QueueSettings } from "./agent-message-queue.ts";
 import { isDeepStrictEqual } from "node:util";
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { defineAgentTool, type PluginHookRequests } from "@getpaseo/plugin/server";
@@ -52,6 +54,7 @@ async function listAgents(
   options: Pick<HostAgentListOptions, "includeBackground" | "filter">,
   matches: (agent: PaseoAgent) => boolean,
   signal?: AbortSignal,
+  includeArchived = false,
 ): Promise<PaseoAgent[]> {
   const agents = new Map<string, PaseoAgent>();
   const seenCursors = new Set<string>();
@@ -61,7 +64,7 @@ async function listAgents(
     const { entries, pageInfo } = await paseo.agents.list({ ...options, page: { limit: 200, cursor } });
     if (signal?.aborted) return [];
     for (const { agent } of entries) {
-      if (matches(agent) && !agent.archivedAt && (options.includeBackground || !agent.background)) agents.set(agent.id, agent);
+      if (matches(agent) && (includeArchived || !agent.archivedAt) && (options.includeBackground || !agent.background)) agents.set(agent.id, agent);
     }
     cursor = pageInfo.nextCursor ?? undefined;
     if (!cursor) break;
@@ -195,11 +198,25 @@ function listCommanderChildren(paseo: PaseoApi, commanderId: string, statuses: H
   return listAgents(paseo, {
     includeBackground: false,
     filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses },
-  }, (agent) => resolveSessionIdentity(agent).parentAgentId === commanderId && statuses.includes(agent.status), signal);
+  }, agent => hasLocalParent(paseo, resolveSessionIdentity(agent), commanderId) && statuses.includes(agent.status), signal);
 }
 
 export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string, signal?: AbortSignal): Promise<PaseoAgent[]> {
   return listCommanderChildren(paseo, commanderId, activeAgentStatuses, signal);
+}
+
+// A second scan can invalidate an earlier workspace row. Keep tombstones and
+// changed identities for existing IDs, only appending verified active children.
+export function listCommanderPanelSnapshots(
+  paseo: PaseoApi, commanderId: string, workspaceAgents: ReadonlyMap<string, PaseoAgent>,
+): Promise<PaseoAgent[]> {
+  return listAgents(paseo, {
+    includeBackground: true,
+    filter: { labels: { [PARENT_AGENT_ID_LABEL]: commanderId }, statuses: cleanupStatuses },
+  }, agent => workspaceAgents.has(agent.id) || (
+    !agent.archivedAt && !agent.background && activeAgentStatuses.includes(agent.status) &&
+    hasLocalParent(paseo, resolveSessionIdentity(agent), commanderId)
+  ), undefined, true);
 }
 
 export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: string | null): z.output<typeof WorkspaceTeamAgentSchema> {
@@ -236,9 +253,12 @@ export function planWorkspaceAgentSync(
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
+  paseo?: PaseoApi,
 ) {
-  const { roleId, parentAgentId, kind } = resolveSessionIdentity(agent);
+  const identity = resolveSessionIdentity(agent);
+  const { roleId, parentAgentId, kind } = identity;
   if (kind !== "team-member" || !roleId || parentAgentId !== commanderId || agent.status === "closed" || agent.archivedAt) return null;
+  if (identity.parentServerId && (!paseo || !hasLocalParent(paseo, identity, commanderId))) return null;
   const target = resolved.find(({ member }) => member.roleId.toLowerCase() === roleId);
   const spec = selectSubagentTargetSpec(agent, target);
   return evaluateSubagentSync({
@@ -351,9 +371,10 @@ async function archiveSubagents(
     const groups = new Map<string, PaseoAgent[]>();
     if (commanderId) groups.set(commanderId, []);
     for (const agent of agents) {
-      const { parentAgentId: parentId, protectedFromParentArchive } = resolveSessionIdentity(agent);
-      if (protectedFromParentArchive) continue;
-      if (!parentId) continue;
+      const identity = resolveSessionIdentity(agent);
+      const parentId = identity.parentAgentId;
+      if (identity.protectedFromParentArchive || !parentId) continue;
+      if (!hasLocalParent(paseo, identity, parentId)) continue;
       const group = groups.get(parentId) ?? [];
       group.push(agent);
       groups.set(parentId, group);
@@ -386,7 +407,7 @@ async function archiveSubagents(
           if (candidate.status !== "idle" || !candidate.roleId) continue;
           const child = group[index];
           candidate.syncStatus = planWorkspaceAgentSync(child, toWorkspaceTeamAgent(child), parentId,
-            resolved, effective.presetId, providers)?.syncStatus;
+            resolved, effective.presetId, providers, paseo)?.syncStatus;
         }
       } else {
         for (const candidate of candidates) candidate.roleId = null;
@@ -421,7 +442,7 @@ async function archiveSubagents(
         }
         if (current.status !== agent.status || protectedIds()?.has(agent.id)) return false;
         const identity = resolveSessionIdentity(current);
-        if (identity.protectedFromParentArchive || identity.parentAgentId !== parentId) return false;
+        if (identity.protectedFromParentArchive || !hasLocalParent(paseo, identity, parentId)) return false;
         if (current.status === "idle") {
           if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
             result.skippedWorktreeCount++;
@@ -466,7 +487,9 @@ async function listTeamAgents(
   },
 ) {
   try {
-    const children = await listCommanderChildren(paseo, commanderId, includeClosed ? cleanupStatuses : activeAgentStatuses, signal);
+    const children = includeClosed
+      ? await listCommanderChildren(paseo, commanderId, cleanupStatuses, signal)
+      : await listCommanderActiveChildren(paseo, commanderId, signal);
     return {
       children,
       agents: children.flatMap((agent) => {
@@ -478,7 +501,7 @@ async function listTeamAgents(
             resolveFreefallRoleTier(resolveSubagentRoleId({ labels: agent.labels, metadata: agent.metadata }) ?? "") === "operator") {
           desktopOperators.add(agent.id);
         }
-        const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders) : null;
+        const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders, paseo) : null;
         if (affectedRoles && (!plan || !affectedRoles.has(roleId))) return [];
         if (plan && isBusyAgentStatus(view.status)) {
           return [{ ...view, ...plan, roleId, updateAgentParams: null, createAgentParams: null }];
@@ -487,8 +510,8 @@ async function listTeamAgents(
       }),
       agentListError: null,
     };
-  } catch (error) {
-    return { children: [], agents: [], agentListError: error instanceof Error ? error.message : String(error) };
+  } catch {
+    return { children: [], agents: [], agentListError: "agent-list-unavailable" };
   }
 }
 
@@ -528,8 +551,17 @@ export async function listCommanderDriftedSubagents(
 
 type TeamAgentListing = Omit<Awaited<ReturnType<typeof listTeamAgents>>, "children">;
 
+function formatMessageQueue(summary: AgentMessageQueueSummary | null | undefined): string[] {
+  if (summary === undefined) return [];
+  if (summary === null) return ["  消息队列状态未知"];
+  if (!summary.queuedCount) return summary.held ? ["  消息队列已暂停"] : [];
+  const minutes = formatQueueWaitMinutes(summary.oldestWaitMs);
+  return [`  消息排队 ${summary.queuedCount}（指挥 ${summary.commanderQueuedCount}、人类 ${summary.humanQueuedCount}）` +
+    (minutes === null ? "" : `，最早等待 ${minutes} 分钟`) + (summary.held ? "，队列已暂停" : "")];
+}
+
 function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[] {
-  if (agentListError !== null) return [`读取子智能体列表失败（${agentListError}）。请重新查询，核实容量和同步状态后再派发。`];
+  if (agentListError !== null) return ["读取子智能体列表失败。请重新查询，核实容量和同步状态后再派发。"];
   if (agents.length === 0) return ["当前没有匹配的存活团队子智能体。"];
   const lines = agents.map((agent) => {
     const { agentId, roleId, title, provider, model, status, syncStatus, syncReason, targetProviderModel,
@@ -537,6 +569,7 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
     const deferred = isBusyAgentStatus(status) && (syncStatus === "update-in-place" || syncStatus === "replace-provider");
     return [
       `- \`${agentId}\` · \`${roleId}\` · ${title ?? agentId} · ${status} · 当前 \`${formatProviderModel(provider, model ?? "")}\`${isExternalWorktree ? ` · worktree \`${cwd ?? agentWorkspaceId}\`` : ""}`,
+      ...formatMessageQueue(agent.messageQueue),
       ...(syncStatus ? [`  同步 \`${syncStatus}\`${targetProviderModel ? ` · 目标 \`${targetProviderModel}\`` : ""}` +
         (deferred ? " · 运行中（待本轮完成后再同步，切勿中途变更）" : syncReason ? ` · ${syncReason}` : "")] : []),
       ...(updateAgentParams ? [`  \`update_agent\` 参数 \`${JSON.stringify(updateAgentParams)}\``] : []),
@@ -551,6 +584,9 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
     if (drifted.some(({ syncStatus }) => syncStatus === "replace-provider")) {
       lines.push("仅按实际任务需求新建替代会话，勿 1:1 克隆多个旧会话。");
     }
+  }
+  if (agents.some(({ status }) => isBusyAgentStatus(status))) {
+    lines.push("", '忙时合并指令，已有积压勿再发 steer。目标作废或紧急止损，确认可安全切向后仅发一次 send_agent_prompt(..., activeTurnBehavior: "interrupt")。持锁、外部任务或人类排队先核实。');
   }
   if (agents.some(({ status }) => status === "idle")) {
     lines.push("", "空闲（idle）不占并行上限。每角色仅留最新 1 个健康 idle，多余副本、已合入 worktree 和已关闭子智能体及时用 archive_agent 归档。");
@@ -568,6 +604,7 @@ async function buildRosterResult(
   desktopQaCoordinator?: DesktopQaCoordinator,
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
+  queueSettings: QueueSettings = () => settings,
 ) {
   const { workspaceId = null, cwd, provider } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
@@ -617,6 +654,13 @@ async function buildRosterResult(
     commanderWorkspaceId: workspaceId, mode: "manual", nowMs: Date.now(), closedGraceMs: 0,
     protectedAgentIds: desktopQaCoordinator?.getProtectedAgentIds() ?? getProtectedAgentIds?.(),
   });
+  if (enabled && children.length) {
+    const queues = await readLiveAgentMessageQueues(paseo, children, agent, homeDir, queueSettings, signal);
+    for (const view of listing.agents) {
+      const summary = queues.get(view.agentId);
+      if (summary !== undefined) view.messageQueue = summary;
+    }
+  }
   const text = [
     `## ${preset.name}（\`${presetId}\`）`,
     "",
@@ -665,13 +709,14 @@ export async function resolveAgentLiveRosterSnapshot(
   catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
+  queueSettings: QueueSettings = () => settings,
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent || agent.id !== agentId || !isActiveCommander(agent)) return null;
   const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, agent, settings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds,
+    paseo, agent, settings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
@@ -684,6 +729,7 @@ export function createRosterTool(
   rosterHistory?: Pick<RosterHistory, "record">,
   desktopQaCoordinator?: DesktopQaCoordinator | (() => DesktopQaCoordinator | undefined),
   hostPlatform: HostPlatform = detectHostPlatform(),
+  isQueueReady: () => boolean = () => true,
 ) {
   return defineAgentTool({
     name: "team_get_roster",
@@ -702,12 +748,14 @@ export function createRosterTool(
       if (!initial) return unavailable;
       const catalogProviders = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: initial.cwd }) : [];
       const current = catalogCache ? await read().catch(() => undefined) : initial;
-      if (!current || current.cwd !== initial.cwd || current.workspaceId !== initial.workspaceId ||
-          resolveSessionIdentity(current).parentAgentId !== resolveSessionIdentity(initial).parentAgentId) return unavailable;
+      if (!current || current.cwd !== initial.cwd || current.workspaceId !== initial.workspaceId) return unavailable;
+      const before = resolveSessionIdentity(initial);
+      const after = resolveSessionIdentity(current);
+      if (before.parentAgentId !== after.parentAgentId || before.parentServerId !== after.parentServerId) return unavailable;
       const { text, structuredContent, snapshot } = await buildRosterResult(
         paseo, current, getSettings(), homeDir, catalogProviders, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
-        hostPlatform,
+        hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };

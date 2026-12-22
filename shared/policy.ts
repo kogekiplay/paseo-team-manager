@@ -84,6 +84,7 @@ export interface SessionIdentity {
   isCommander: boolean;
   isNestedCommander: boolean;
   parentAgentId: string | null;
+  parentServerId: string | null;
   roleId: string | null;
   roleSource: "label" | "metadata" | "title" | null;
   commanderSource: "top-level" | "label" | "metadata" | null;
@@ -113,8 +114,9 @@ export function resolveSessionIdentity(context: AgentContext): SessionIdentity {
   const parent = context.parentAgentId?.trim();
   const labelParent = readLabelValue(labels, PARENT_AGENT_ID_LABEL);
   const parentAgentId = parent || labelParent;
+  const parentServerId = readLabelValue(labels, "paseo.parent-server-id");
   const base = {
-    parentAgentId, isCommander: false, isNestedCommander: false, roleId: null, roleSource: null,
+    parentAgentId, parentServerId, isCommander: false, isNestedCommander: false, roleId: null, roleSource: null,
     commanderSource: null, conflictReason: null, protectedFromParentArchive: true,
   };
   if (context.background) return { ...base, kind: "background" };
@@ -134,6 +136,15 @@ export function resolveSessionIdentity(context: AgentContext): SessionIdentity {
   if (role.roleId) return { ...base, ...role, kind: "team-member", protectedFromParentArchive: false };
   const historical = metadata?.[METADATA_KEYS.teamEnabled] === true && !!normalizedString(metadata[METADATA_KEYS.presetId]);
   return { ...base, kind: "unmanaged-child", protectedFromParentArchive: historical };
+}
+
+// Paseo omits the parent server for same-host delegation. An explicit server
+// requires a verified local match, even when the agent IDs are identical.
+export function matchesParentAddress(
+  identity: SessionIdentity, commanderId: string, localServerId: string | undefined,
+): boolean {
+  return identity.parentAgentId === commanderId &&
+    (identity.parentServerId === null || identity.parentServerId === localServerId);
 }
 
 export function resolveWorkspaceOverride(

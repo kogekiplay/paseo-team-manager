@@ -8,13 +8,15 @@ import {
   reloadIdleSessionsRpc, WorkspaceTeamAgentSchema,
   type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
-import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
+import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import {
   DEFAULT_TEAM_SETTINGS, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, TeamPresetSchema,
 } from "../../shared/settings.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import { createRosterHistory } from "../roster-history.ts";
 import { handlePreviewCommanderPrompt, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
+import { createRosterTool } from "../tools.ts";
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
 
 const homeDir = "/Users/tester";
 const cwd = `${homeDir}/project`;
@@ -31,7 +33,10 @@ const savedSnapshot = RosterSnapshotSchema.parse({
     ],
   }],
 });
-const settings = { getSettings: () => DEFAULT_TEAM_SETTINGS, waitReady: async () => {} };
+const settings = {
+  getSettings: () => DEFAULT_TEAM_SETTINGS, waitReady: async () => {},
+  isReady: () => true, getStatus: () => "ready" as const,
+};
 const unusedPaseo = {} as HostPaseoApi;
 
 test("the preview RPC round-trips manual pools and capacity and fills older summary defaults", () => {
@@ -452,12 +457,12 @@ test("missing agents and host refresh errors return data-level failures", async 
     agents: { ref: () => ({ refresh: async () => null }) },
   } as unknown as HostPaseoApi;
   const failed = {
-    agents: { ref: () => ({ refresh: async () => { throw new Error("Refresh failed"); } }) },
+    agents: { ref: () => ({ refresh: async () => { throw new Error("Refresh failed PRIVATE"); } }) },
   } as unknown as HostPaseoApi;
   assert.deepEqual(await handleRosterCallDetail({ agentId }, missing, settings, homeDir),
     { ...noResult, error: `Agent ${agentId} was not found.` });
   assert.deepEqual(await handleRosterCallDetail({ agentId }, failed, settings, homeDir),
-    { ...noResult, error: "Refresh failed" });
+    { ...noResult, error: "Unable to load the roster." });
 });
 
 test("v9 preview merges partial settings with the host and explicit desktopQA.enabled wins", () => {
@@ -488,4 +493,231 @@ test("malformed archive scopes cannot silently widen to host cleanup, including 
   }
   assert.equal(scans, 0);
   assert.equal(archives, 0);
+});
+
+test("the sole local Commander sees sanitized queues across worktrees through both panel and live fallback", async () => {
+  const root = {
+    id: agentId, cwd, workspaceId: "workspace", provider: "codex", title: null, labels: {}, metadata: {},
+    model: "old", currentModeId: null, updatedAt: recordedAt, status: "idle",
+  };
+  const labels = { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "backend" };
+  const entries = [root,
+    { ...root, id: "local", labels, status: "running" },
+    { ...root, id: "remote", labels: { ...labels, "paseo.parent-server-id": " local " },
+      status: "initializing", workspaceId: "worktree" },
+    { ...root, id: "other", workspaceId: "another" },
+    { ...root, id: "foreign", labels: { ...labels, [PARENT_AGENT_ID_LABEL]: "other" }, status: "running" },
+    { ...root, id: "idle", labels },
+  ];
+  const reads: string[] = [];
+  const paseo = { agents: {
+    list: async () => ({ entries: entries.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+    ref: (id: string) => ({
+      address: { serverId: "local" },
+      refresh: async () => ({ agent: entries.find(agent => agent.id === id) ?? root }),
+      queue: { list: async () => {
+        reads.push(id);
+        if (id === "local") throw new Error("PRIVATE-ERROR");
+        return { held: true, items: ["local", "other"].map(serverId => ({
+          id: "PRIVATE-ID", text: "PRIVATE-TEXT", seq: 989182, state: "queued", enqueuedAt: "invalid",
+          sender: { kind: "agent_message", agentId, serverId, title: "PRIVATE-TITLE" },
+          attachments: [{ url: "PRIVATE-URL" }], providerSwitch: { provider: "PRIVATE-PROVIDER" },
+        })) };
+      } },
+    }),
+  } } as unknown as HostPaseoApi;
+  const panel = async (agentId?: string, enabled = true) => {
+    const raw = await handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId }, paseo, { ...DEFAULT_TEAM_SETTINGS, enabled }, homeDir);
+    assert.doesNotMatch(JSON.stringify(raw), /PRIVATE|989182|providerSwitch|attachments/);
+    return getWorkspaceTeamStateRpc.output.parse(raw);
+  };
+  for (const result of [await panel("local"), await panel("absent"), await panel("other"), await panel(agentId, false)]) {
+    assert.ok(result.agents.every(agent => !Object.hasOwn(agent, "messageQueue")));
+  }
+  assert.deepEqual(reads, []);
+  const expected = {
+    queuedCount: 2, commanderQueuedCount: 1, humanQueuedCount: 0, dispatchingCount: 0, held: true, oldestWaitMs: null,
+  };
+  const inferred = await panel();
+  assert.equal(inferred.activeCommanderId, agentId);
+  for (const state of [inferred, await panel(agentId)]) {
+    const view = (id: string) => state.agents.find(agent => agent.agentId === id)!;
+    assert.deepEqual(view("remote").messageQueue, expected);
+    assert.ok(view("remote").isExternalWorktree);
+    assert.equal(view("local").messageQueue, null);
+    assert.equal(view("local").syncStatus, view("remote").syncStatus);
+    for (const id of ["foreign", "idle", agentId]) assert.ok(!Object.hasOwn(view(id), "messageQueue"));
+  }
+  const raw = await handleRosterCallDetail({ agentId }, paseo, settings, homeDir);
+  assert.doesNotMatch(JSON.stringify(raw), /PRIVATE|989182|providerSwitch|attachments/);
+  const detail = getRosterCallDetailRpc.output.parse(raw);
+  assert.equal(detail.source, "live-fallback");
+  assert.equal(detail.error, null);
+  assert.equal(detail.snapshot?.agentListError, null);
+  assert.deepEqual(detail.snapshot?.agents.map(agent => agent.messageQueue), [null, expected, undefined]);
+  assert.match(detail.snapshot!.markdownText!, /消息排队 2（指挥 1、人类 0），队列已暂停/);
+  assert.match(detail.snapshot!.markdownText!, /消息队列状态未知/);
+  assert.doesNotMatch(detail.snapshot!.markdownText!, /最早等待/);
+  assert.deepEqual(reads, ["local", "remote", "local", "remote", "local", "remote"]);
+});
+
+test("a newer panel scan supersedes stale running snapshots, including removed or reassigned children", async () => {
+  const root = {
+    id: agentId, cwd, workspaceId: "workspace", provider: "codex", title: null, labels: {}, metadata: {},
+    model: "old", currentModeId: null, updatedAt: recordedAt, status: "idle",
+  };
+  const labels = { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "qa" };
+  const busy = { ...root, labels, status: "running" };
+  const changes = [
+    { id: "idle", status: "idle" }, { id: "closed", status: "closed" },
+    { id: "archived", archivedAt: recordedAt }, { id: "background", background: true },
+    { id: "detached", labels: {} }, { id: "other", labels: { ...labels, [PARENT_AGENT_ID_LABEL]: "other-parent" } },
+    { id: "conflict", labels: { ...labels, [LABEL_KEYS.kind]: "commander" } },
+    { id: "title", labels: { [PARENT_AGENT_ID_LABEL]: agentId }, title: "[qa] #3" },
+  ];
+  const older = [root, ...changes.map(({ id }) => ({ ...busy, id })), { ...busy, id: "missing" }];
+  const latest = changes.map(change => ({ ...busy, ...change }));
+  const reads: string[] = [];
+  const paseo = { agents: {
+    list: async ({ filter }: HostAgentListOptions) => ({
+      entries: (filter?.labels ? latest : older).map(agent => ({ agent })), pageInfo: { nextCursor: null },
+    }),
+    ref: (id: string) => ({
+      refresh: async () => ({ agent: root }),
+      queue: { list: async () => { reads.push(id); return { held: false, items: [] }; } },
+    }),
+  } } as unknown as HostPaseoApi;
+  const state = await handleWorkspaceTeamState({ workspaceId: "workspace", agentId }, paseo, DEFAULT_TEAM_SETTINGS, homeDir);
+  const view = (id: string) => state.agents.find(agent => agent.agentId === id);
+  assert.equal(view("idle")?.status, "idle");
+  assert.equal(view("closed")?.status, "closed");
+  assert.equal(view("archived"), undefined);
+  assert.equal(view("background")?.background, true);
+  assert.equal(view("detached")?.parentAgentId, null);
+  assert.equal(view("other")?.parentAgentId, "other-parent");
+  assert.equal(view("conflict")?.sessionKind, "conflict");
+  assert.ok(state.agents.every(agent => !Object.hasOwn(agent, "messageQueue")));
+  assert.deepEqual(reads, []);
+});
+
+for (const entry of ["team_get_roster", "team.workspace_state", "live-fallback"]) {
+  for (const change of ["remote parent", "detached", "idle", "disabled during member refresh", "disabled during queue.list"]) {
+    test(`${entry} omits queue data after a late change: ${change}`, async () => {
+      const root = commanderSnapshot("A", cwd);
+      const labels = { [PARENT_AGENT_ID_LABEL]: root.id, [LABEL_KEYS.role]: "qa" };
+      const child = { ...root, id: "M", labels, model: null, currentModeId: null, updatedAt: recordedAt };
+      const latest = {
+        "remote parent": { ...child, labels: { ...labels, "paseo.parent-server-id": "remote" } },
+        detached: { ...child, labels: { [LABEL_KEYS.role]: "qa" } },
+        idle: { ...child, status: "idle" },
+        "disabled during member refresh": child,
+        "disabled during queue.list": child,
+      }[change];
+      const reads: string[] = [];
+      let refreshed = 0, enabled = true;
+      const paseo = { agents: {
+        list: async () => ({ entries: [{ agent: root }, { agent: child }], pageInfo: { nextCursor: null } }),
+        ref: (id: string) => ({
+          address: { serverId: "local" },
+          refresh: async () => {
+            if (id === root.id) return { agent: { ...root, metadata: { [METADATA_KEYS.teamEnabled]: enabled } } };
+            refreshed++;
+            if (change === "disabled during member refresh") enabled = false;
+            return { agent: latest };
+          },
+          queue: { list: async () => {
+            reads.push(id);
+            if (change === "disabled during queue.list") enabled = false;
+            return { held: true, items: [] };
+          } },
+        }),
+      } } as unknown as HostPaseoApi;
+      const run = async () => {
+        if (entry === "team.workspace_state") {
+          return handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId: root.id }, paseo, DEFAULT_TEAM_SETTINGS, homeDir);
+        }
+        if (entry === "live-fallback") {
+          const detail = await handleRosterCallDetail({ agentId: root.id }, paseo, settings, homeDir);
+          assert.equal(detail.source, "live-fallback");
+          return detail.snapshot!;
+        }
+        const result = await createRosterTool(settings.getSettings, homeDir).execute({}, {
+          agent: root, notifications, paseo, signal: new AbortController().signal,
+        });
+        return extractEmbeddedRosterOutput(result).snapshot!;
+      };
+      const result = await run();
+      const row = result.agents.find(agent => agent.agentId === child.id);
+      assert.ok(row);
+      assert.equal(refreshed, 1);
+      assert.deepEqual(reads, change === "disabled during queue.list" ? [child.id] : []);
+      assert.ok(!Object.hasOwn(row, "messageQueue"));
+      assert.doesNotMatch(JSON.stringify(result), /消息队列已暂停|消息队列状态未知/);
+    });
+  }
+}
+
+test("panel infers a Commander after merging a child promoted to local or worktree Commander", async () => {
+  const root = commanderSnapshot("A", cwd);
+  const parent = { [PARENT_AGENT_ID_LABEL]: root.id };
+  const busy = { ...root, id: "M", labels: { ...parent, [LABEL_KEYS.role]: "qa" } };
+  const plain = { ...root, id: "B", labels: parent };
+  for (const workspaceId of [root.workspaceId, "other-worktree"]) {
+    const promoted = { ...plain, workspaceId, labels: { ...parent, [LABEL_KEYS.kind]: "commander" } };
+    const reads: string[] = [];
+    const paseo = { agents: {
+      list: async ({ filter }: HostAgentListOptions) => ({
+        entries: (filter?.labels ? [promoted, busy] : [root, plain, busy]).map(agent => ({ agent })),
+        pageInfo: { nextCursor: null },
+      }),
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id === root.id ? root : busy }),
+        queue: { list: async () => { reads.push(id); return { held: false, items: [] }; } },
+      }),
+    } } as unknown as HostPaseoApi;
+    const panel = (agentId?: string) => handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId },
+      paseo, DEFAULT_TEAM_SETTINGS, homeDir);
+    const result = await panel();
+    const local = workspaceId === root.workspaceId;
+    assert.equal(result.agents.find(agent => agent.agentId === plain.id)?.sessionKind, "nested-commander");
+    assert.equal(result.activeCommanderId, local ? null : root.id);
+    assert.deepEqual(reads, local ? [] : [busy.id]);
+    assert.equal(Object.hasOwn(result.agents.find(agent => agent.agentId === busy.id)!, "messageQueue"), !local);
+    if (local) {
+      await panel(root.id);
+      assert.deepEqual(reads, [busy.id]);
+    }
+  }
+});
+
+test("live roster fallback and panel recheck settings after provider discovery", async () => {
+  const root = {
+    id: agentId, cwd, workspaceId: "workspace", provider: "codex", title: null, labels: {}, metadata: {},
+    model: null, currentModeId: null, updatedAt: recordedAt, status: "running",
+  };
+  const child = { ...root, id: "busy", labels: { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "qa" } };
+  const reads: string[] = [];
+  const paseo = { agents: {
+    list: async () => ({ entries: [root, child].map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+    ref: (id: string) => ({
+      refresh: async () => ({ agent: root }),
+      queue: { list: async () => { reads.push(id); return { held: false, items: [] }; } },
+    }),
+  } } as unknown as HostPaseoApi;
+  let values = DEFAULT_TEAM_SETTINGS;
+  const cache = { ...settings, getSettings: () => values };
+  const listModels = async () => {
+    await Promise.resolve();
+    values = { ...DEFAULT_TEAM_SETTINGS, enabled: false };
+    return [];
+  };
+  const detail = await handleRosterCallDetail({ agentId }, paseo, cache, homeDir, { bind() {}, ensureFresh: listModels });
+  assert.equal(detail.source, "live-fallback");
+  assert.equal(detail.snapshot?.agents[0].agentId, "busy");
+  assert.doesNotMatch(JSON.stringify(detail), /messageQueue|消息队列状态未知/);
+  values = DEFAULT_TEAM_SETTINGS;
+  const state = await handleWorkspaceTeamState({ agentId, workspaceId: root.workspaceId }, paseo, values, homeDir,
+    listModels, undefined, cache.getSettings);
+  assert.ok(state.agents.every(agent => !Object.hasOwn(agent, "messageQueue")));
+  assert.deepEqual(reads, []);
 });

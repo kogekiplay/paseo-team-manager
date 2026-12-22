@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
+import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
+import type { HostPaseoApi } from "../paseo-types.ts";
+import { createRosterTool } from "../tools.ts";
+import { handleRosterCallDetail } from "../rpc.ts";
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
 import { createRosterHistory } from "../roster-history.ts";
 
 const base = Date.parse("2026-12-01T10:00:00.000Z");
@@ -84,4 +89,44 @@ test("bounds call ID bindings independently of entries and clears all history", 
   assert.equal(history.findMatch("agent", { callId: "old", timestamp: timestamp(10_000) })?.snapshot.presetId, "second");
   history.clear();
   assert.equal(history.findMatch("agent", { callId: "new", timestamp: timestamp(0) }), null);
+});
+
+test("recorded rosters retain only the sampled queue summary and never fetch current messages on playback", async () => {
+  const history = createRosterHistory();
+  const agent = commanderSnapshot("A");
+  const labels = { [PARENT_AGENT_ID_LABEL]: agent.id, [LABEL_KEYS.role]: "qa" };
+  const entries = ["B", "C"].map(id => ({ agent: { ...agent, id, labels, model: null } }));
+  const items = [{
+    state: "queued", sender: { kind: "user", title: "PRIVATE-SENDER" }, text: "PRIVATE-BODY", id: "PRIVATE-ID", seq: 989182,
+    attachments: [{ url: "PRIVATE-URL" }], providerSwitch: { model: "PRIVATE-MODEL" },
+  }];
+  const reads: string[] = [];
+  const paseo = { agents: {
+    ref: (id: string) => ({
+      refresh: async () => id === agent.id ? { agent } : entries.find(entry => entry.agent.id === id),
+      queue: { list: async () => {
+        reads.push(id);
+        if (id === "C") throw new Error("PRIVATE-ERROR");
+        return { held: false, items };
+      } },
+    }),
+    list: async () => ({ entries, pageInfo: { nextCursor: null } }),
+  } } as unknown as HostPaseoApi;
+  const settings = { getSettings: () => DEFAULT_TEAM_SETTINGS, waitReady: async () => {} };
+  const roster = createRosterTool(settings.getSettings, "/tmp", undefined, history);
+  const input = { agentId: agent.id, callId: "call", timestamp: new Date().toISOString() };
+  const result = await roster.execute({}, { agent, paseo, notifications, signal: new AbortController().signal });
+  items.length = 0;
+  const saved = history.findMatch(agent.id, input);
+  const replay = await handleRosterCallDetail(input, paseo, {
+    ...settings, isReady: () => false, getStatus: () => "invalid",
+    waitReady: async () => assert.fail("recorded history must not wait for settings"),
+  }, "/tmp", undefined, history);
+  assert.equal(replay.source, "recorded");
+  assert.deepEqual(replay.snapshot, saved?.snapshot);
+  assert.deepEqual(replay.snapshot?.agents.map(a => a.messageQueue), [{
+    queuedCount: 1, commanderQueuedCount: 0, humanQueuedCount: 1, dispatchingCount: 0, held: false, oldestWaitMs: null,
+  }, null]);
+  assert.doesNotMatch(JSON.stringify([result, saved, replay]), /PRIVATE|989182|attachments|providerSwitch/);
+  assert.deepEqual(reads, ["B", "C"]);
 });

@@ -78,13 +78,14 @@ function defaultCommander({ astraSupportsMax = false, preset = createDefaultPres
   return { preset, prompt };
 }
 
-test("the DevOps pool adds at most 117 characters to the single-model Commander prompt", () => {
+test("the DevOps pool adds exactly 117 characters to the single-model Commander prompt", () => {
   for (const astraSupportsMax of [false, true]) {
     const single = defaultCommander({ astraSupportsMax, withHelium: false }).prompt;
     const dual = defaultCommander({ astraSupportsMax }).prompt;
+    assert.equal(single.length, astraSupportsMax ? 2158 : 2059);
     assert.ok(single.length <= (astraSupportsMax ? 2160 : 2100), `Commander prompt grew to ${single.length} characters`);
     assert.match(single, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium"/);
-    assert.ok(dual.length <= single.length + 117, `DevOps pool added ${dual.length - single.length} characters`);
+    assert.equal(dual.length - single.length, 117, `DevOps pool added ${dual.length - single.length} characters`);
     assert.match(dual, /运维与部署.*antigravity\/gemini-helium.*"thinkingOptionId":"high".*\n  .*\n  - 候选 2：.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
   }
 });
@@ -221,9 +222,9 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
 
   assert.match(reuse, /优先复用同提供方\/模型\/工作区idle.*每实例每批≤1项/);
   assert.match(reuse, /in-sync优先.*update-in-place空闲先update_agent/);
-  assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿1:1克隆.*权限模式由用户选/);
-  assert.match(reuse, /同模型并行用主模型.*idle不占槽.*每角色仅留最新1个健康idle复用上下文/);
-  assert.match(reuse, /多余#2\/#3.*已合入worktree.*closed.*archive_agent归档.*禁堆积/);
+  assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿1:1克隆.*用户选权限模式/);
+  assert.match(reuse, /同模型并行用主模型.*idle不占槽.*每角色仅留最新1个健康idle。/);
+  assert.match(reuse, /多余、已合入worktree、closed用archive_agent归档。/);
   assert.match(reuse, /禁归档运行中.*下级指挥.*持桌面锁.*排队.*未合入worktree/);
   assert.doesNotMatch(prompt, /仅用户明示才归档|留旧会话/);
 
@@ -233,6 +234,7 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
 
   assert.match(callbacks, /仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。/);
   assert.match(callbacks, /同批连派即结束本轮等回调，禁轮询、反向订阅和回执。/);
+  assert.match(callbacks, /忙时勿连发steer，目标作废或止损用interrupt。$/);
   assert.doesNotMatch(prompt, /notifyOnFinish/);
 
   assert.match(cost, /名册首选\/备选.*禁擅用池外高成本模型/);
@@ -403,6 +405,7 @@ test("the commander shares discovery guidance across core roles when the catalog
   for (const caller of ["antigravity", undefined]) {
     const { resolved } = resolvePresetMembers(preset, [], caller);
     const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, cwd, workspaceId });
+    assert.equal(prompt.length, caller ? 1737 : 1718);
     assert.ok(prompt.length <= 1900, `Discovery prompt grew to ${prompt.length} characters`);
     const [core] = prompt.split("### 按需角色");
     assert.equal(core.match(/list_providers \/ list_models/g)?.length, 1);
@@ -499,7 +502,9 @@ test("child prompts preserve role-specific instructions, boundaries and reportin
     assert.match(prompt, /自测或只读验证.*记录命令与结果.*完成事项.*涉及文件.*验证结果.*待协调项/);
     assert.doesNotMatch(prompt, /Commander|team_get_roster|team_update_member_model|严禁直接修改业务源码|create_agent/);
   }
-  assert.ok(buildSubagentRolePrompt({ preset, member: preset.members[0], cwd }).length <= 500);
+  const backend = buildSubagentRolePrompt({ preset, member: preset.members[0], cwd });
+  assert.equal(backend.length, 436);
+  assert.ok(backend.length <= 500);
 });
 
 test("the child reports completion through Paseo and never subscribes to the parent", () => {
@@ -509,12 +514,13 @@ test("the child reports completion through Paseo and never subscribes to the par
   assert.doesNotMatch(prompt, /工作目录|角色职责|角色指令|notifyOnFinish/);
   assert.match(prompt, /完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。/);
   assert.match(prompt, /仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。/);
-  assert.match(prompt, /无新任务的确认或收尾不回复。/);
+  assert.match(prompt, /成员，听从父会话（指挥）调度。/);
+  assert.match(prompt, /不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。/);
 });
 
-test("Freefall off preserves v0.12.0 prompt bytes across all host platforms", () => {
-  const hashes = ["8ba70781f5f80a5190c2cd469969ea0874025a34a0c0b5e79801cbdb68fce937",
-    "3ec1438268a980af96ad5f3f988fb3cce5f622e4d449b00bb60e7ae747cbe55e"];
+test("Freefall off preserves v0.13.0 prompt bytes across all host platforms", () => {
+  const hashes = ["0a88dc5618ef3dcf38e1618b9c01272a4a41158e1bb2411205f65802d2968a5f",
+    "61dba078e7288b6a3fda4db3061727e702c2ba31b554dfc4a5d9544a7e6bd07a"];
   for (const [index, preset] of createDefaultPresets().entries()) {
     for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };

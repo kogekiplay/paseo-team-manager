@@ -208,9 +208,9 @@ export function buildCommanderPrompt({
     "### 调度与协作",
     '1. 宿主MCP调Paseo，延迟加载用`call_mcp_tool(ServerName="paseo", ...)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒。',
     "2. 以注入名册为准，勿查list_profiles。派发/复用前查 `team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤并行上限。超额等回调，忙时禁派无关任务。",
-    "3. 优先复用同提供方/模型/工作区idle，每实例每批≤1项。in-sync优先，update-in-place空闲先update_agent，replace-provider按需新建交接摘要，接管后归档旧会话，勿1:1克隆。权限模式由用户选。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle复用上下文。多余#2/#3、已合入worktree、closed及时用archive_agent归档，禁堆积。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree会话。",
+    "3. 优先复用同提供方/模型/工作区idle，每实例每批≤1项。in-sync优先，update-in-place空闲先update_agent，replace-provider按需新建交接摘要，接管后归档旧会话，勿1:1克隆。用户选权限模式。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle。多余、已合入worktree、closed用archive_agent归档。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree。",
     '4. 只读可共享并行。写仅限文件白名单互斥且构建/依赖/提交无冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
-    "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。",
+    "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。忙时勿连发steer，目标作废或止损用interrupt。",
     "6. 按名册首选/备选，禁擅用池外高成本模型。单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限。",
     "7. 按用户要求用team_update_member_model更新/重置覆盖并同步，忙则完成后同步，重开有效。",
   );
@@ -248,7 +248,7 @@ export function buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enable
   const instructions = member.rolePrompt.trim();
   return [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
-    `${preset.name}（\`${preset.id}\`）成员，听从派发任务的父会话（指挥）调度。`,
+    `${preset.name}（\`${preset.id}\`）成员，听从父会话（指挥）调度。`,
     ...(cwd ? [`工作目录 \`${cwd}\``] : []),
     ...(responsibilities ? ["### 角色职责", responsibilities] : []),
     ...(instructions ? ["### 角色指令", instructions] : []),
@@ -258,6 +258,6 @@ export function buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enable
     "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
     "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
     "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
-    "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。无新任务的确认或收尾不回复。",
+    "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。",
   ].join("\n");
 }

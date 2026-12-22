@@ -527,4 +527,29 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
     }
   });
+
+  it("includes all v0.13.0 read-only message queue badge and detail keys in both locales", () => {
+    const v013QueueKeys = [
+      "panel.queueUnknownBadge",
+      "panel.queueHeldBadge",
+      "panel.queueHeldCountBadge",
+      "panel.queueQueuedBadge",
+      "panel.queueQueuedCommanderBadge",
+      "panel.queueHumanDetail",
+      "panel.queueWaitLessThanMinute",
+      "panel.queueWaitMinutes",
+    ];
+    for (const key of v013QueueKeys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    assert.equal(en.get("panel.queueUnknownBadge"), "Queue unknown");
+    assert.equal(zhCN.get("panel.queueUnknownBadge"), "队列未知");
+    assert.equal(en.get("panel.queueHeldBadge"), "Queue paused");
+    assert.equal(zhCN.get("panel.queueHeldBadge"), "队列暂停");
+    assert.equal(en.get("panel.queueWaitLessThanMinute"), "Oldest <1m");
+    assert.equal(zhCN.get("panel.queueWaitLessThanMinute"), "最早等待 <1 分钟");
+  });
 });

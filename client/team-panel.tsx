@@ -5,8 +5,10 @@ import {
   useRpc,
   useTranslation,
   useWorkspace,
+  useWorkspaceLayout,
   type PluginAgentPanelProps,
   type PluginSurfaceProps,
+  type PluginWorkspaceLayoutState,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import {
@@ -65,12 +67,26 @@ import {
 } from "./model-spec-pills.tsx";
 import {
   buildAgentDisplaySignature,
+  buildPanelActionScopeKey,
   buildPanelAgentGroupKey,
   classifyResponsiveWidth,
   classifySessionTitleMutationFeedback,
+  createPanelActionScopeGuard,
+  createScopedPanelLoader,
+  createWorkspaceQueuePoller,
+  deriveAgentQueueBadge,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
+  describeAgentQueueBadge,
+  isPanelTabVisible,
+  resolveEffectiveParentAgentId,
+  shouldPollWorkspaceMessageQueues,
+  type AgentQueueBadge,
+  type PanelActionScopeGuard,
+  type ScopedPanelLoader,
   type SessionModeSegment,
+  type WorkspaceQueuePoller,
+  type WorkspaceQueuePollOutcome,
 } from "./settings-layout-model.ts";
 import {
   openPluginSettings,
@@ -84,6 +100,7 @@ import {
   formatSessionOverrideTarget,
   formatWorktreeShortPath,
   groupPanelSubagents,
+  hasEligibleBusyQueueMembers,
   localizeModeLabel,
   localizeThinkingLabel,
   updateWorkspaceOverride,
@@ -110,6 +127,7 @@ type TitleCapabilityReasonKey = keyof typeof TITLE_CAPABILITY_REASON_KEYS;
 
 interface TeamPanelViewProps {
   readonly workspaceId: Str;
+  readonly tabId?: Str;
   readonly agentId?: Str;
   readonly agentStatus?: Str | null;
   readonly agentDisplaySignature?: Str | null;
@@ -120,6 +138,22 @@ interface TeamPanelViewProps {
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
   readonly navigation: PluginSurfaceProps["navigation"];
+}
+
+function usePanelTabVisible(workspaceId: Str, tabId?: Str): Bool {
+  const selectVisible = useCallback(
+    (layoutState: PluginWorkspaceLayoutState) =>
+      isPanelTabVisible(layoutState, tabId),
+    [tabId],
+  );
+  if (typeof useWorkspaceLayout !== "function") {
+    return false;
+  }
+  try {
+    return useWorkspaceLayout(workspaceId, selectVisible);
+  } catch {
+    return false;
+  }
 }
 
 function shallowEqualSessionIdentity(
@@ -133,6 +167,7 @@ function shallowEqualSessionIdentity(
     left.isCommander === right.isCommander &&
     left.isNestedCommander === right.isNestedCommander &&
     left.parentAgentId === right.parentAgentId &&
+    left.parentServerId === right.parentServerId &&
     left.roleId === right.roleId &&
     left.roleSource === right.roleSource &&
     left.commanderSource === right.commanderSource &&
@@ -206,6 +241,7 @@ function getPanelMemberPoolSpecs(
 
 function TeamPanelView({
   workspaceId,
+  tabId,
   agentId,
   agentStatus,
   agentDisplaySignature,
@@ -248,11 +284,45 @@ function TeamPanelView({
   const titleAuthBusyRef = useRef<Bool>(false);
   const [rosterOpen, setRosterOpen] = useState<Bool>(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState<Bool>(false);
-  const mountedRef = useRef<Bool>(true);
+  const panelVisible = usePanelTabVisible(workspaceId, tabId);
+  const currentScopeKey = `${workspaceId}:${agentId ?? ""}`;
   const stateRef = useRef<NullableState>(null);
   stateRef.current = state;
-  const reqIdRef = useRef(0);
   const scopeKeyRef = useRef<Str>("");
+  const pollerRef = useRef<WorkspaceQueuePoller | null>(null);
+  const actionScopeGuardRef = useRef<PanelActionScopeGuard | null>(null);
+  if (!actionScopeGuardRef.current) {
+    actionScopeGuardRef.current = createPanelActionScopeGuard(
+      buildPanelActionScopeKey(workspaceId, agentId, null),
+    );
+  }
+  const loaderRef = useRef<ScopedPanelLoader<WorkspaceTeamStateOutput> | null>(
+    null,
+  );
+  if (!loaderRef.current) {
+    loaderRef.current = createScopedPanelLoader<WorkspaceTeamStateOutput>(
+      currentScopeKey,
+      {
+        onState: (next) => {
+          stateRef.current = next;
+          setState(next);
+        },
+        onLoadingChange: (nextLoading) => {
+          setLoading(nextLoading);
+        },
+        onRefreshingChange: (nextRefreshing) => {
+          setRefreshing(nextRefreshing);
+        },
+        onErrorChange: (nextError) => {
+          setError(nextError);
+        },
+        onExternalSuccess: () => {
+          pollerRef.current?.noteExternalSuccess();
+        },
+      },
+    );
+  }
+  loaderRef.current.syncActiveScope(currentScopeKey);
 
   const handlePanelLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
@@ -268,9 +338,11 @@ function TeamPanelView({
   const isNarrow = widthTier === "narrow";
 
   useEffect(() => {
-    mountedRef.current = true;
+    loaderRef.current?.setMounted(true);
+    actionScopeGuardRef.current?.setMounted(true);
     return () => {
-      mountedRef.current = false;
+      loaderRef.current?.setMounted(false);
+      actionScopeGuardRef.current?.setMounted(false);
     };
   }, []);
 
@@ -324,13 +396,44 @@ function TeamPanelView({
     sessionIdentity?.protectedFromParentArchive ??
     false;
 
-  const effectiveParentAgentId =
-    currentAgentRecord?.parentAgentId ??
-    sessionIdentity?.parentAgentId ??
-    null;
+  const effectiveParentAgentId = resolveEffectiveParentAgentId(
+    currentAgentRecord,
+    sessionIdentity,
+  );
 
   const effectiveRoleId =
     currentAgentRecord?.roleId ?? sessionIdentity?.roleId ?? null;
+
+  const targetCommanderId =
+    agentId && effectiveIsCommander === true
+      ? agentId
+      : !agentId
+        ? (state?.activeCommanderId ?? null)
+        : null;
+
+  const currentActionScopeKey = buildPanelActionScopeKey(
+    workspaceId,
+    agentId,
+    targetCommanderId,
+  );
+  actionScopeGuardRef.current?.syncActionScope(currentActionScopeKey);
+  const currentActionScopeGeneration =
+    actionScopeGuardRef.current?.getSnapshot().generation ?? 0;
+
+  const prevActionScopeGenerationRef = useRef<number>(
+    currentActionScopeGeneration,
+  );
+  useEffect(() => {
+    if (prevActionScopeGenerationRef.current === currentActionScopeGeneration) {
+      return;
+    }
+    prevActionScopeGenerationRef.current = currentActionScopeGeneration;
+    archivingStaleRef.current = false;
+    titleAuthBusyRef.current = false;
+    setBusyAction(false);
+    setArchivingStale(false);
+    setTitleAuthBusy(false);
+  }, [currentActionScopeGeneration]);
 
   const workspaceCommanderQuery = useMemo(
     () => ({
@@ -394,44 +497,48 @@ function TeamPanelView({
     [panelAgentGroups],
   );
 
+  const isCurrentScope = useCallback(
+    (expectedScopeKey: Str): Bool =>
+      Boolean(loaderRef.current?.isScopeActive(expectedScopeKey)),
+    [],
+  );
+
   const loadState = useCallback(
-    async (options?: { readonly silent?: Bool }) => {
-      const silent = options?.silent ?? false;
-      const reqId = reqIdRef.current + 1;
-      reqIdRef.current = reqId;
-
-      if (!stateRef.current) {
-        setLoading(true);
-      } else if (!silent) {
-        setRefreshing(true);
-      }
-      if (!silent) {
-        setError(null);
-      }
-
-      try {
-        const next = await fetchTeamState({
-          workspaceId,
-          agentId,
-          cwd: workspaceDirectory ?? undefined,
-        });
-        if (reqIdRef.current !== reqId) return;
-        setState(next);
-        setError(null);
-      } catch (err) {
-        if (reqIdRef.current !== reqId) return;
-        if (!stateRef.current || !silent) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (reqIdRef.current === reqId) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-      }
+    async (options?: {
+      readonly silent?: Bool;
+      readonly source?: "manual" | "auto" | "poll";
+    }): Promise<WorkspaceQueuePollOutcome> => {
+      const loader = loaderRef.current;
+      if (!loader) return "skipped";
+      const expectedScope = `${workspaceId}:${agentId ?? ""}`;
+      return loader.load(
+        expectedScope,
+        () =>
+          fetchTeamState({
+            workspaceId,
+            agentId,
+            cwd: workspaceDirectory ?? undefined,
+          }),
+        options,
+      );
     },
     [fetchTeamState, workspaceId, agentId, workspaceDirectory],
   );
+
+  const loadStateRef = useRef(loadState);
+  loadStateRef.current = loadState;
+
+  useEffect(() => {
+    const poller = createWorkspaceQueuePoller({
+      runSilentRefresh: () =>
+        loadStateRef.current({ silent: true, source: "poll" }),
+    });
+    pollerRef.current = poller;
+    return () => {
+      poller.dispose();
+      pollerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const scopeKey = `${workspaceId}:${agentId ?? ""}`;
@@ -439,15 +546,19 @@ function TeamPanelView({
     scopeKeyRef.current = scopeKey;
 
     if (scopeChanged) {
-      stateRef.current = null;
-      setState(null);
-      setLoading(true);
-      void loadState({ silent: false });
+      pollerRef.current?.resetScope();
+      archivingStaleRef.current = false;
+      titleAuthBusyRef.current = false;
+      setBusyAction(false);
+      setArchivingStale(false);
+      setTitleAuthBusy(false);
+      loaderRef.current?.switchScope(scopeKey);
+      void loadState({ silent: false, source: "auto" });
       return;
     }
 
     const timer = setTimeout(() => {
-      void loadState({ silent: true });
+      void loadState({ silent: true, source: "auto" });
     }, PANEL_REFRESH_DEBOUNCE_MS);
     return () => {
       clearTimeout(timer);
@@ -462,25 +573,45 @@ function TeamPanelView({
     agentDisplaySignature,
   ]);
 
-  const targetCommanderId =
-    agentId && effectiveIsCommander === true
-      ? agentId
-      : !agentId
-        ? (state?.activeCommanderId ?? null)
-        : null;
+  const hasEligibleBusyMembers = useMemo(
+    () => hasEligibleBusyQueueMembers(state, agentId),
+    [state, agentId],
+  );
+  const shouldPollQueues = shouldPollWorkspaceMessageQueues({
+    visible: panelVisible,
+    effectiveEnabled: Boolean(state?.effectiveEnabled),
+    hasEligibleBusyMembers,
+  });
+
+  useEffect(() => {
+    pollerRef.current?.setActive(shouldPollQueues);
+  }, [shouldPollQueues, currentScopeKey]);
 
   const lockTargetAgentId = agentId ?? targetCommanderId;
   const sessionActionLocked = useIsSessionActionLocked(lockTargetAgentId);
   const isBusyAction = busyAction || sessionActionLocked;
 
   useEffect(() => {
-    if (!lockTargetAgentId) return;
+    const guard = actionScopeGuardRef.current;
+    if (!lockTargetAgentId || !guard) return;
+    const expectedActionToken = guard.captureToken(currentActionScopeKey);
+    const expectedLoaderScopeKey = currentScopeKey;
     return subscribeSessionStateRefresh(lockTargetAgentId, () => {
-      if (mountedRef.current) {
+      if (
+        guard.isTokenActive(expectedActionToken) &&
+        isCurrentScope(expectedLoaderScopeKey)
+      ) {
         void loadState({ silent: true });
       }
     });
-  }, [lockTargetAgentId, loadState]);
+  }, [
+    lockTargetAgentId,
+    currentActionScopeKey,
+    currentActionScopeGeneration,
+    currentScopeKey,
+    isCurrentScope,
+    loadState,
+  ]);
 
   const effectiveAgentStatus = useMemo(() => {
     if (agentStatus) return agentStatus;
@@ -530,57 +661,74 @@ function TeamPanelView({
   const handleSessionMetadata = useCallback(
     async (enabled: Bool | null) => {
       if (!agentId || effectiveIsCommander !== true) return;
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
       await runWithSessionActionLock(agentId, async () => {
-        if (mountedRef.current) setBusyAction(true);
-        try {
-          const result = await setSessionTeamMode(
-            enabled === null
-              ? { agentId, action: "auto" }
-              : enabled === false
-                ? { agentId, action: "off" }
-                : {
-                    agentId,
-                    action: "preset",
-                    presetId:
-                      stateRef.current?.activePresetId ??
-                      storeSettingsValues.defaultPresetId,
-                  },
-          );
-          if (!result.ok) {
+        await guard.runScopedAction(actionToken, {
+          onStart: () => setBusyAction(true),
+          execute: () =>
+            setSessionTeamMode(
+              enabled === null
+                ? { agentId, action: "auto" }
+                : enabled === false
+                  ? { agentId, action: "off" }
+                  : {
+                      agentId,
+                      action: "preset",
+                      presetId:
+                        stateRef.current?.activePresetId ??
+                        storeSettingsValues.defaultPresetId,
+                    },
+            ),
+          onAlwaysAfterSuccess: () => {
+            notifySessionStateRefresh(agentId);
+          },
+          onScopedSuccess: async (result) => {
+            if (!result.ok) {
+              toast.error(
+                t("composer.modeUpdateFailedToast", {
+                  error:
+                    result.error ??
+                    t("settings.general.reloadIdleSessionsFallbackError"),
+                }),
+              );
+              if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+                await loadState({ silent: true });
+              }
+              return;
+            }
+            toast.show(
+              result.reloaded
+                ? t("composer.modeSavedReloadedToast")
+                : t("composer.modeSavedPendingReloadToast"),
+              { variant: result.reloaded ? "success" : "info" },
+            );
+            if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+              await loadState({ silent: true });
+            }
+          },
+          onAlwaysAfterError: () => {
+            notifySessionStateRefresh(agentId);
+          },
+          onScopedError: (err) => {
             toast.error(
-              t("composer.modeUpdateFailedToast", {
-                error:
-                  result.error ??
-                  t("settings.general.reloadIdleSessionsFallbackError"),
+              t("panel.actionFailedToast", {
+                error: err instanceof Error ? err.message : String(err),
               }),
             );
-            notifySessionStateRefresh(agentId);
-            await loadState({ silent: true });
-            return;
-          }
-          toast.show(
-            result.reloaded
-              ? t("composer.modeSavedReloadedToast")
-              : t("composer.modeSavedPendingReloadToast"),
-            { variant: result.reloaded ? "success" : "info" },
-          );
-          notifySessionStateRefresh(agentId);
-          await loadState({ silent: true });
-        } catch (err) {
-          toast.error(
-            t("panel.actionFailedToast", {
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-          notifySessionStateRefresh(agentId);
-        } finally {
-          if (mountedRef.current) setBusyAction(false);
-        }
+          },
+          onScopedFinally: () => setBusyAction(false),
+        });
       });
     },
     [
       agentId,
+      currentActionScopeKey,
+      currentScopeKey,
       effectiveIsCommander,
+      isCurrentScope,
       setSessionTeamMode,
       storeSettingsValues.defaultPresetId,
       toast,
@@ -591,49 +739,66 @@ function TeamPanelView({
 
   const handlePromoteNestedCommander = useCallback(async () => {
     if (!agentId) return;
+    const guard = actionScopeGuardRef.current;
+    if (!guard) return;
+    const actionToken = guard.captureToken(currentActionScopeKey);
+    const loaderScopeKey = currentScopeKey;
     await runWithSessionActionLock(agentId, async () => {
-      if (mountedRef.current) setBusyAction(true);
-      try {
-        const result = await setSessionTeamMode({
-          agentId,
-          action: "enable_nested_commander",
-          presetId:
-            stateRef.current?.activePresetId ??
-            storeSettingsValues.defaultPresetId,
-        });
-        if (!result.ok) {
+      await guard.runScopedAction(actionToken, {
+        onStart: () => setBusyAction(true),
+        execute: () =>
+          setSessionTeamMode({
+            agentId,
+            action: "enable_nested_commander",
+            presetId:
+              stateRef.current?.activePresetId ??
+              storeSettingsValues.defaultPresetId,
+          }),
+        onAlwaysAfterSuccess: () => {
+          notifySessionStateRefresh(agentId);
+        },
+        onScopedSuccess: async (result) => {
+          if (!result.ok) {
+            toast.error(
+              t("composer.modeUpdateFailedToast", {
+                error:
+                  result.error ??
+                  t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+            if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+              await loadState({ silent: true });
+            }
+            return;
+          }
+          toast.show(
+            result.reloaded
+              ? t("composer.modeSavedReloadedToast")
+              : t("composer.modeSavedPendingReloadToast"),
+            { variant: result.reloaded ? "success" : "info" },
+          );
+          if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+            await loadState({ silent: true });
+          }
+        },
+        onAlwaysAfterError: () => {
+          notifySessionStateRefresh(agentId);
+        },
+        onScopedError: (err) => {
           toast.error(
-            t("composer.modeUpdateFailedToast", {
-              error:
-                result.error ??
-                t("settings.general.reloadIdleSessionsFallbackError"),
+            t("panel.actionFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
             }),
           );
-          notifySessionStateRefresh(agentId);
-          await loadState({ silent: true });
-          return;
-        }
-        toast.show(
-          result.reloaded
-            ? t("composer.modeSavedReloadedToast")
-            : t("composer.modeSavedPendingReloadToast"),
-          { variant: result.reloaded ? "success" : "info" },
-        );
-        notifySessionStateRefresh(agentId);
-        await loadState({ silent: true });
-      } catch (err) {
-        toast.error(
-          t("panel.actionFailedToast", {
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-        notifySessionStateRefresh(agentId);
-      } finally {
-        if (mountedRef.current) setBusyAction(false);
-      }
+        },
+        onScopedFinally: () => setBusyAction(false),
+      });
     });
   }, [
     agentId,
+    currentActionScopeKey,
+    currentScopeKey,
+    isCurrentScope,
     setSessionTeamMode,
     storeSettingsValues.defaultPresetId,
     toast,
@@ -643,49 +808,73 @@ function TeamPanelView({
 
   const handleDemoteNestedCommander = useCallback(async () => {
     if (!agentId || effectiveCommanderSource === "label") return;
+    const guard = actionScopeGuardRef.current;
+    if (!guard) return;
+    const actionToken = guard.captureToken(currentActionScopeKey);
+    const loaderScopeKey = currentScopeKey;
     await runWithSessionActionLock(agentId, async () => {
-      if (mountedRef.current) setBusyAction(true);
-      try {
-        const result = await setSessionTeamMode({
-          agentId,
-          action: "disable_nested_commander",
-        });
-        if (!result.ok) {
-          if (result.reason === "label-managed") {
-            toast.error(t("composer.labelManagedBlockedToast"));
-          } else {
-            toast.error(
-              t("composer.modeUpdateFailedToast", {
-                error:
-                  result.error ??
-                  t("settings.general.reloadIdleSessionsFallbackError"),
-              }),
-            );
-          }
-          notifySessionStateRefresh(agentId);
-          await loadState({ silent: true });
-          return;
-        }
-        toast.show(
-          result.reloaded
-            ? t("composer.modeSavedReloadedToast")
-            : t("composer.modeSavedPendingReloadToast"),
-          { variant: result.reloaded ? "success" : "info" },
-        );
-        notifySessionStateRefresh(agentId);
-        await loadState({ silent: true });
-      } catch (err) {
-        toast.error(
-          t("panel.actionFailedToast", {
-            error: err instanceof Error ? err.message : String(err),
+      await guard.runScopedAction(actionToken, {
+        onStart: () => setBusyAction(true),
+        execute: () =>
+          setSessionTeamMode({
+            agentId,
+            action: "disable_nested_commander",
           }),
-        );
-        notifySessionStateRefresh(agentId);
-      } finally {
-        if (mountedRef.current) setBusyAction(false);
-      }
+        onAlwaysAfterSuccess: () => {
+          notifySessionStateRefresh(agentId);
+        },
+        onScopedSuccess: async (result) => {
+          if (!result.ok) {
+            if (result.reason === "label-managed") {
+              toast.error(t("composer.labelManagedBlockedToast"));
+            } else {
+              toast.error(
+                t("composer.modeUpdateFailedToast", {
+                  error:
+                    result.error ??
+                    t("settings.general.reloadIdleSessionsFallbackError"),
+                }),
+              );
+            }
+            if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+              await loadState({ silent: true });
+            }
+            return;
+          }
+          toast.show(
+            result.reloaded
+              ? t("composer.modeSavedReloadedToast")
+              : t("composer.modeSavedPendingReloadToast"),
+            { variant: result.reloaded ? "success" : "info" },
+          );
+          if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+            await loadState({ silent: true });
+          }
+        },
+        onAlwaysAfterError: () => {
+          notifySessionStateRefresh(agentId);
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("panel.actionFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => setBusyAction(false),
+      });
     });
-  }, [agentId, effectiveCommanderSource, setSessionTeamMode, toast, t, loadState]);
+  }, [
+    agentId,
+    currentActionScopeKey,
+    currentScopeKey,
+    effectiveCommanderSource,
+    isCurrentScope,
+    setSessionTeamMode,
+    toast,
+    t,
+    loadState,
+  ]);
 
   const handleSetSessionTitleManagement = useCallback(
     async (enabled: Bool) => {
@@ -697,222 +886,280 @@ function TeamPanelView({
       ) {
         return;
       }
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
       await runWithSessionActionLock(explicitAgentId, async () => {
-        titleAuthBusyRef.current = true;
-        if (mountedRef.current) setTitleAuthBusy(true);
-        try {
-          const result = await setSessionTitleManagement({
-            agentId: explicitAgentId,
-            enabled,
-          });
-          const feedback = classifySessionTitleMutationFeedback(
-            enabled,
-            result,
-          );
-          if (feedback.variant === "error") {
+        await guard.runScopedAction(actionToken, {
+          onStart: () => {
+            titleAuthBusyRef.current = true;
+            setTitleAuthBusy(true);
+          },
+          execute: () =>
+            setSessionTitleManagement({
+              agentId: explicitAgentId,
+              enabled,
+            }),
+          onAlwaysAfterSuccess: () => {
+            notifySessionStateRefresh(explicitAgentId);
+          },
+          onScopedSuccess: async (result) => {
+            const feedback = classifySessionTitleMutationFeedback(
+              enabled,
+              result,
+            );
+            if (feedback.variant === "error") {
+              toast.error(
+                t("panel.sessionTitle.failedToast", {
+                  error:
+                    feedback.error ??
+                    t("settings.general.reloadIdleSessionsFallbackError"),
+                }),
+              );
+              return;
+            }
+            const toastKey =
+              feedback.kind === "enabled-reloaded"
+                ? "panel.sessionTitle.enabledReloadedToast"
+                : feedback.kind === "enabled-pending-reload"
+                  ? "panel.sessionTitle.enabledPendingReloadToast"
+                  : feedback.kind === "disabled-reloaded"
+                    ? "panel.sessionTitle.disabledReloadedToast"
+                    : "panel.sessionTitle.disabledPendingReloadToast";
+            toast.show(t(toastKey), { variant: feedback.variant });
+            if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+              await loadState({ silent: true });
+            }
+          },
+          onAlwaysAfterError: () => {
+            notifySessionStateRefresh(explicitAgentId);
+          },
+          onScopedError: (err) => {
             toast.error(
               t("panel.sessionTitle.failedToast", {
-                error:
-                  feedback.error ??
-                  t("settings.general.reloadIdleSessionsFallbackError"),
+                error: err instanceof Error ? err.message : String(err),
               }),
             );
-            notifySessionStateRefresh(explicitAgentId);
-            return;
-          }
-          const toastKey =
-            feedback.kind === "enabled-reloaded"
-              ? "panel.sessionTitle.enabledReloadedToast"
-              : feedback.kind === "enabled-pending-reload"
-                ? "panel.sessionTitle.enabledPendingReloadToast"
-                : feedback.kind === "disabled-reloaded"
-                  ? "panel.sessionTitle.disabledReloadedToast"
-                  : "panel.sessionTitle.disabledPendingReloadToast";
-          toast.show(t(toastKey), { variant: feedback.variant });
-          notifySessionStateRefresh(explicitAgentId);
-          await loadState({ silent: true });
-        } catch (err) {
-          toast.error(
-            t("panel.sessionTitle.failedToast", {
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-          notifySessionStateRefresh(explicitAgentId);
-        } finally {
-          titleAuthBusyRef.current = false;
-          if (mountedRef.current) {
+          },
+          onScopedFinally: () => {
+            titleAuthBusyRef.current = false;
             setTitleAuthBusy(false);
-          }
-        }
+          },
+        });
       });
     },
-    [agentId, titleAuthView.visible, setSessionTitleManagement, toast, t, loadState],
+    [
+      agentId,
+      currentActionScopeKey,
+      currentScopeKey,
+      isCurrentScope,
+      titleAuthView.visible,
+      setSessionTitleManagement,
+      toast,
+      t,
+      loadState,
+    ],
   );
 
   const handleReloadSession = useCallback(async () => {
     if (!agentId || !canReloadSession) return;
+    const guard = actionScopeGuardRef.current;
+    if (!guard) return;
+    const actionToken = guard.captureToken(currentActionScopeKey);
+    const loaderScopeKey = currentScopeKey;
     await runWithSessionActionLock(agentId, async () => {
-      if (mountedRef.current) setBusyAction(true);
-      try {
-        const result = await setSessionTeamMode({
-          agentId,
-          action: "reload_if_idle",
-        });
-        if (result.ok && result.reloaded) {
-          toast.show(t("panel.reloadedToast"), { variant: "success" });
-        } else if (result.reason === "agent-busy") {
-          toast.show(result.error ?? t("panel.reloadRunningHint"), {
-            variant: "warning",
-          });
-        } else {
-          toast.error(
-            result.error ??
-              t("panel.actionFailedToast", {
-                error: t("settings.general.reloadIdleSessionsFallbackError"),
-              }),
-          );
-        }
-        notifySessionStateRefresh(agentId);
-        await loadState({ silent: true });
-      } catch (err) {
-        toast.error(
-          t("panel.actionFailedToast", {
-            error: err instanceof Error ? err.message : String(err),
+      await guard.runScopedAction(actionToken, {
+        onStart: () => setBusyAction(true),
+        execute: () =>
+          setSessionTeamMode({
+            agentId,
+            action: "reload_if_idle",
           }),
-        );
-        notifySessionStateRefresh(agentId);
-      } finally {
-        if (mountedRef.current) setBusyAction(false);
-      }
+        onAlwaysAfterSuccess: () => {
+          notifySessionStateRefresh(agentId);
+        },
+        onScopedSuccess: async (result) => {
+          if (result.ok && result.reloaded) {
+            toast.show(t("panel.reloadedToast"), { variant: "success" });
+          } else if (result.reason === "agent-busy") {
+            toast.show(result.error ?? t("panel.reloadRunningHint"), {
+              variant: "warning",
+            });
+          } else {
+            toast.error(
+              result.error ??
+                t("panel.actionFailedToast", {
+                  error: t("settings.general.reloadIdleSessionsFallbackError"),
+                }),
+            );
+          }
+          if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+            await loadState({ silent: true });
+          }
+        },
+        onAlwaysAfterError: () => {
+          notifySessionStateRefresh(agentId);
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("panel.actionFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => setBusyAction(false),
+      });
     });
-  }, [agentId, canReloadSession, setSessionTeamMode, toast, t, loadState]);
+  }, [
+    agentId,
+    canReloadSession,
+    currentActionScopeKey,
+    currentScopeKey,
+    isCurrentScope,
+    setSessionTeamMode,
+    toast,
+    t,
+    loadState,
+  ]);
 
   const handleArchiveStaleSubagents = useCallback(async () => {
     const commanderId = agentId?.trim();
     if (!commanderId || !canArchiveStaleForCommander || archivingStaleRef.current) {
       return;
     }
+    const guard = actionScopeGuardRef.current;
+    if (!guard) return;
+    const actionToken = guard.captureToken(currentActionScopeKey);
+    const loaderScopeKey = currentScopeKey;
     await runWithSessionActionLock(commanderId, async () => {
-      archivingStaleRef.current = true;
-      if (mountedRef.current) {
-        setArchivingStale(true);
-        setBusyAction(true);
-      }
-      try {
-        const result: ArchiveStaleSubagentsOutput = await archiveStaleSubagents({
-          commanderId,
-        });
-        const outcome = classifyArchiveStaleOutcome(result);
-        const separator = t("settings.general.archiveListSeparator");
+      await guard.runScopedAction<ArchiveStaleSubagentsOutput>(actionToken, {
+        onStart: () => {
+          archivingStaleRef.current = true;
+          setArchivingStale(true);
+          setBusyAction(true);
+        },
+        execute: () => archiveStaleSubagents({ commanderId }),
+        onAlwaysAfterSuccess: () => {
+          notifySessionStateRefresh(commanderId);
+        },
+        onScopedSuccess: async (result) => {
+          const outcome = classifyArchiveStaleOutcome(result);
+          const separator = t("settings.general.archiveListSeparator");
 
-        if (outcome.variant === "error") {
-          const errorMessage =
-            outcome.error ??
-            t("settings.general.archiveStaleSubagentsFallbackError");
-          if (outcome.kind === "partial") {
-            toast.error(
-              t("settings.general.archiveStaleSubagentsPartialErrorToast", {
-                archived: outcome.archivedCount,
-                failed: outcome.failedCount,
-                error: errorMessage,
-              }),
-            );
+          if (outcome.variant === "error") {
+            const errorMessage =
+              outcome.error ??
+              t("settings.general.archiveStaleSubagentsFallbackError");
+            if (outcome.kind === "partial") {
+              toast.error(
+                t("settings.general.archiveStaleSubagentsPartialErrorToast", {
+                  archived: outcome.archivedCount,
+                  failed: outcome.failedCount,
+                  error: errorMessage,
+                }),
+              );
+            } else {
+              toast.error(
+                t("settings.general.archiveStaleSubagentsErrorToast", {
+                  error: errorMessage,
+                }),
+              );
+            }
+          } else if (outcome.variant === "success") {
+            const skippedParts: Str[] = [];
+            if (outcome.skippedBusyCount > 0) {
+              skippedParts.push(
+                t("settings.general.archiveSkippedBusyPart", {
+                  count: outcome.skippedBusyCount,
+                }),
+              );
+            }
+            if (outcome.skippedWorktreeCount > 0) {
+              skippedParts.push(
+                t("settings.general.archiveSkippedWorktreePart", {
+                  count: outcome.skippedWorktreeCount,
+                }),
+              );
+            }
+            if (skippedParts.length > 0) {
+              toast.show(
+                t("settings.general.archiveStaleSubagentsSuccessWithSkippedToast", {
+                  archived: outcome.archivedCount,
+                  kept: outcome.keptWarmCount,
+                  skipped: skippedParts.join(separator),
+                }),
+                { variant: "success" },
+              );
+            } else {
+              toast.show(
+                t("settings.general.archiveStaleSubagentsSuccessToast", {
+                  archived: outcome.archivedCount,
+                  kept: outcome.keptWarmCount,
+                }),
+                { variant: "success" },
+              );
+            }
           } else {
-            toast.error(
-              t("settings.general.archiveStaleSubagentsErrorToast", {
-                error: errorMessage,
-              }),
-            );
+            const detailParts: Str[] = [];
+            if (outcome.keptWarmCount > 0) {
+              detailParts.push(
+                t("settings.general.archiveKeptWarmPart", {
+                  count: outcome.keptWarmCount,
+                }),
+              );
+            }
+            if (outcome.skippedBusyCount > 0) {
+              detailParts.push(
+                t("settings.general.archiveSkippedBusyPart", {
+                  count: outcome.skippedBusyCount,
+                }),
+              );
+            }
+            if (outcome.skippedWorktreeCount > 0) {
+              detailParts.push(
+                t("settings.general.archiveSkippedWorktreePart", {
+                  count: outcome.skippedWorktreeCount,
+                }),
+              );
+            }
+            if (detailParts.length > 0) {
+              toast.show(
+                t("settings.general.archiveStaleSubagentsNoneWithDetailsToast", {
+                  details: detailParts.join(separator),
+                }),
+                { variant: "info" },
+              );
+            } else {
+              toast.show(t("settings.general.archiveStaleSubagentsNoneToast"), {
+                variant: "info",
+              });
+            }
           }
-        } else if (outcome.variant === "success") {
-          const skippedParts: Str[] = [];
-          if (outcome.skippedBusyCount > 0) {
-            skippedParts.push(
-              t("settings.general.archiveSkippedBusyPart", {
-                count: outcome.skippedBusyCount,
-              }),
-            );
+          if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+            await loadState({ silent: true });
           }
-          if (outcome.skippedWorktreeCount > 0) {
-            skippedParts.push(
-              t("settings.general.archiveSkippedWorktreePart", {
-                count: outcome.skippedWorktreeCount,
-              }),
-            );
-          }
-          if (skippedParts.length > 0) {
-            toast.show(
-              t("settings.general.archiveStaleSubagentsSuccessWithSkippedToast", {
-                archived: outcome.archivedCount,
-                kept: outcome.keptWarmCount,
-                skipped: skippedParts.join(separator),
-              }),
-              { variant: "success" },
-            );
-          } else {
-            toast.show(
-              t("settings.general.archiveStaleSubagentsSuccessToast", {
-                archived: outcome.archivedCount,
-                kept: outcome.keptWarmCount,
-              }),
-              { variant: "success" },
-            );
-          }
-        } else {
-          const detailParts: Str[] = [];
-          if (outcome.keptWarmCount > 0) {
-            detailParts.push(
-              t("settings.general.archiveKeptWarmPart", {
-                count: outcome.keptWarmCount,
-              }),
-            );
-          }
-          if (outcome.skippedBusyCount > 0) {
-            detailParts.push(
-              t("settings.general.archiveSkippedBusyPart", {
-                count: outcome.skippedBusyCount,
-              }),
-            );
-          }
-          if (outcome.skippedWorktreeCount > 0) {
-            detailParts.push(
-              t("settings.general.archiveSkippedWorktreePart", {
-                count: outcome.skippedWorktreeCount,
-              }),
-            );
-          }
-          if (detailParts.length > 0) {
-            toast.show(
-              t("settings.general.archiveStaleSubagentsNoneWithDetailsToast", {
-                details: detailParts.join(separator),
-              }),
-              { variant: "info" },
-            );
-          } else {
-            toast.show(t("settings.general.archiveStaleSubagentsNoneToast"), {
-              variant: "info",
-            });
-          }
-        }
-        notifySessionStateRefresh(commanderId);
-        await loadState({ silent: true });
-      } catch (err) {
-        toast.error(
-          t("settings.general.archiveStaleSubagentsErrorToast", {
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      } finally {
-        archivingStaleRef.current = false;
-        if (mountedRef.current) {
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("settings.general.archiveStaleSubagentsErrorToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => {
+          archivingStaleRef.current = false;
           setArchivingStale(false);
           setBusyAction(false);
-        }
-      }
+        },
+      });
     });
   }, [
     agentId,
     canArchiveStaleForCommander,
+    currentActionScopeKey,
+    currentScopeKey,
+    isCurrentScope,
     archiveStaleSubagents,
     toast,
     t,
@@ -921,83 +1168,76 @@ function TeamPanelView({
 
   const handleWorkspaceOverride = useCallback(
     async (enabled: Bool | null) => {
-      setBusyAction(true);
-      try {
-        const ok = await patchTeamSettings((current) => ({
-          workspaceOverrides: updateWorkspaceOverride(
-            current,
-            workspaceId,
-            enabled === null
-              ? null
-              : {
-                  ...current.workspaceOverrides[workspaceId],
-                  enabled,
-                },
-          ).workspaceOverrides,
-        }));
-        if (ok) {
-          toast.show(t("panel.overrideUpdatedToast"), { variant: "success" });
-          await loadState({ silent: true });
-        } else {
-          toast.error(t("panel.actionFailedToast", { error: "save failed" }));
-        }
-      } catch (err) {
-        toast.error(
-          t("panel.actionFailedToast", {
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      } finally {
-        setBusyAction(false);
-      }
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
+      await guard.runScopedAction(actionToken, {
+        onStart: () => setBusyAction(true),
+        execute: () =>
+          patchTeamSettings((current) => ({
+            workspaceOverrides: updateWorkspaceOverride(
+              current,
+              workspaceId,
+              enabled === null
+                ? null
+                : {
+                    ...current.workspaceOverrides[workspaceId],
+                    enabled,
+                  },
+            ).workspaceOverrides,
+          })),
+        onScopedSuccess: async (ok) => {
+          if (ok) {
+            toast.show(t("panel.overrideUpdatedToast"), { variant: "success" });
+            if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+              await loadState({ silent: true });
+            }
+          } else {
+            toast.error(t("panel.actionFailedToast", { error: "save failed" }));
+          }
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("panel.actionFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => setBusyAction(false),
+      });
     },
-    [workspaceId, toast, t, loadState],
+    [
+      workspaceId,
+      currentActionScopeKey,
+      currentScopeKey,
+      isCurrentScope,
+      toast,
+      t,
+      loadState,
+    ],
   );
 
   const handleClearAllSessionOverrides = useCallback(async () => {
     if (!targetCommanderId) return;
+    const guard = actionScopeGuardRef.current;
+    if (!guard) return;
+    const actionToken = guard.captureToken(currentActionScopeKey);
+    const loaderScopeKey = currentScopeKey;
     await runWithSessionActionLock(targetCommanderId, async () => {
-      if (mountedRef.current) setBusyAction(true);
-      try {
-        const result = await clearSessionOverrides({
-          agentId: targetCommanderId,
-          clearAll: true,
-        });
-        if (!result.ok) {
-          toast.error(
-            t("panel.actionFailedToast", {
-              error: result.error ?? "save failed",
-            }),
-          );
-          return;
-        }
-        toast.show(t("panel.sessionOverridesClearedToast"), {
-          variant: "success",
-        });
-        notifySessionStateRefresh(targetCommanderId);
-        await loadState({ silent: true });
-      } catch (err) {
-        toast.error(
-          t("panel.actionFailedToast", {
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      } finally {
-        if (mountedRef.current) setBusyAction(false);
-      }
-    });
-  }, [targetCommanderId, clearSessionOverrides, toast, t, loadState]);
-
-  const handleResetSingleSessionOverride = useCallback(
-    async (roleId: Str) => {
-      if (!targetCommanderId) return;
-      await runWithSessionActionLock(targetCommanderId, async () => {
-        if (mountedRef.current) setBusyAction(true);
-        try {
-          const result = await clearSessionOverrides({
+      await guard.runScopedAction(actionToken, {
+        onStart: () => setBusyAction(true),
+        execute: () =>
+          clearSessionOverrides({
             agentId: targetCommanderId,
-            roleId,
-          });
+            clearAll: true,
+          }),
+        onAlwaysAfterSuccess: (result) => {
+          if (result.ok) {
+            notifySessionStateRefresh(targetCommanderId);
+          }
+        },
+        onScopedSuccess: async (result) => {
           if (!result.ok) {
             toast.error(
               t("panel.actionFailedToast", {
@@ -1006,23 +1246,91 @@ function TeamPanelView({
             );
             return;
           }
-          toast.show(t("panel.sessionOverrideResetToast", { roleId }), {
+          toast.show(t("panel.sessionOverridesClearedToast"), {
             variant: "success",
           });
-          notifySessionStateRefresh(targetCommanderId);
-          await loadState({ silent: true });
-        } catch (err) {
+          if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+            await loadState({ silent: true });
+          }
+        },
+        onScopedError: (err) => {
           toast.error(
             t("panel.actionFailedToast", {
               error: err instanceof Error ? err.message : String(err),
             }),
           );
-        } finally {
-          if (mountedRef.current) setBusyAction(false);
-        }
+        },
+        onScopedFinally: () => setBusyAction(false),
+      });
+    });
+  }, [
+    targetCommanderId,
+    currentActionScopeKey,
+    currentScopeKey,
+    isCurrentScope,
+    clearSessionOverrides,
+    toast,
+    t,
+    loadState,
+  ]);
+
+  const handleResetSingleSessionOverride = useCallback(
+    async (roleId: Str) => {
+      if (!targetCommanderId) return;
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
+      await runWithSessionActionLock(targetCommanderId, async () => {
+        await guard.runScopedAction(actionToken, {
+          onStart: () => setBusyAction(true),
+          execute: () =>
+            clearSessionOverrides({
+              agentId: targetCommanderId,
+              roleId,
+            }),
+          onAlwaysAfterSuccess: (result) => {
+            if (result.ok) {
+              notifySessionStateRefresh(targetCommanderId);
+            }
+          },
+          onScopedSuccess: async (result) => {
+            if (!result.ok) {
+              toast.error(
+                t("panel.actionFailedToast", {
+                  error: result.error ?? "save failed",
+                }),
+              );
+              return;
+            }
+            toast.show(t("panel.sessionOverrideResetToast", { roleId }), {
+              variant: "success",
+            });
+            if (guard.isTokenActive(actionToken) && isCurrentScope(loaderScopeKey)) {
+              await loadState({ silent: true });
+            }
+          },
+          onScopedError: (err) => {
+            toast.error(
+              t("panel.actionFailedToast", {
+                error: err instanceof Error ? err.message : String(err),
+              }),
+            );
+          },
+          onScopedFinally: () => setBusyAction(false),
+        });
       });
     },
-    [targetCommanderId, clearSessionOverrides, toast, t, loadState],
+    [
+      targetCommanderId,
+      currentActionScopeKey,
+      currentScopeKey,
+      isCurrentScope,
+      clearSessionOverrides,
+      toast,
+      t,
+      loadState,
+    ],
   );
 
   const sessionOverrideEntries = useMemo(
@@ -1318,6 +1626,10 @@ function TeamPanelView({
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
         },
+        pillNeutral: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+        },
         pillAccent: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.accent,
@@ -1367,6 +1679,11 @@ function TeamPanelView({
           color: theme.colors.foregroundMuted,
           fontSize: 11.5,
           fontWeight: "500",
+        },
+        pillTextNeutral: {
+          color: theme.colors.foreground,
+          fontSize: 11.5,
+          fontWeight: "600",
         },
         pillTextAccent: {
           color: theme.colors.accent,
@@ -1673,6 +1990,24 @@ function TeamPanelView({
     );
   };
 
+  const formatQueueBadgeText = useCallback(
+    (badge: AgentQueueBadge): { readonly label: Str; readonly detail: NullableStr } => {
+      const { label, detailParts } = describeAgentQueueBadge(badge);
+      const labelText =
+        "params" in label ? t(label.key, label.params) : t(label.key);
+      const detailText =
+        detailParts.length > 0
+          ? detailParts
+              .map((part) =>
+                "params" in part ? t(part.key, part.params) : t(part.key),
+              )
+              .join(" · ")
+          : null;
+      return { label: labelText, detail: detailText };
+    },
+    [t],
+  );
+
   const renderAgentCard = (item: WorkspaceTeamAgent) => {
     const dotColor = getStatusColor(item.status, theme.colors);
     const providerLabel = formatProviderModel(
@@ -1687,6 +2022,8 @@ function TeamPanelView({
     const worktreePath = isExternalWorktree
       ? formatWorktreeShortPath(item.cwd, item.agentWorkspaceId)
       : null;
+    const queueBadge = deriveAgentQueueBadge(item.messageQueue);
+    const queueText = queueBadge ? formatQueueBadgeText(queueBadge) : null;
     const isNestedCommander =
       item.sessionKind === "nested-commander" ||
       (item.sessionKind === undefined &&
@@ -1787,6 +2124,31 @@ function TeamPanelView({
                 </Text>
               </View>
             ) : null}
+
+            {queueBadge && queueText ? (
+              <View
+                style={[
+                  styles.pillBadge,
+                  queueBadge.tone === "warning"
+                    ? styles.pillWarning
+                    : queueBadge.tone === "neutral"
+                      ? styles.pillNeutral
+                      : styles.pillDisabled,
+                ]}
+              >
+                <Text
+                  style={
+                    queueBadge.tone === "warning"
+                      ? styles.pillTextWarning
+                      : queueBadge.tone === "neutral"
+                        ? styles.pillTextNeutral
+                        : styles.pillTextMuted
+                  }
+                >
+                  {queueText.label}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
           {navigation?.openAgent ? (
@@ -1814,6 +2176,18 @@ function TeamPanelView({
             ? ` · ${localizeModeLabel(item.modeId, item.modeId, locale)}`
             : ""}
         </Text>
+
+        {queueBadge && queueText?.detail ? (
+          <Text
+            style={
+              queueBadge.tone === "warning"
+                ? styles.warningText
+                : styles.mutedText
+            }
+          >
+            {queueText.detail}
+          </Text>
+        ) : null}
 
         {isNestedCommander && parentDisplay ? (
           <Text numberOfLines={1} style={styles.mutedText}>
@@ -2637,6 +3011,7 @@ export function TeamAgentPanel({
   workspaceId,
   params,
   revision,
+  tab,
   theme,
   layout,
   navigation,
@@ -2658,6 +3033,7 @@ export function TeamAgentPanel({
   return (
     <TeamPanelView
       workspaceId={workspaceId}
+      tabId={tab?.id}
       agentId={params.agentId}
       agentStatus={agentStatus}
       agentDisplaySignature={agentDisplaySignature}
@@ -2675,6 +3051,7 @@ export function TeamAgentPanel({
 export function TeamWorkspacePanel({
   workspaceId,
   revision,
+  tab,
   theme,
   layout,
   navigation,
@@ -2682,6 +3059,7 @@ export function TeamWorkspacePanel({
   return (
     <TeamPanelView
       workspaceId={workspaceId}
+      tabId={tab?.id}
       revision={revision}
       theme={theme}
       layout={layout}

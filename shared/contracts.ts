@@ -2,6 +2,7 @@ import { DesktopQaStatusOutputSchema } from "./freefall-contracts.ts";
 import { DesktopQaSettingsPatchSchema } from "./desktop-qa-settings.ts";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { AgentMessageQueueSummarySchema } from "./message-queue.ts";
 import {
   AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema,
   ResolvedModelSpecSchema, RosterCallSourceSchema, RosterSnapshotSchema,
@@ -147,6 +148,7 @@ export const WorkspaceTeamAgentSchema = z.object({
   modeId: z.string().nullable(),
   thinkingOptionId: z.string().nullable(),
   status: z.string(),
+  messageQueue: AgentMessageQueueSummarySchema.nullable().optional(),
   agentWorkspaceId: z.string().nullable().default(null),
   cwd: z.string().nullable().default(null),
   isExternalWorktree: z.boolean().default(false),

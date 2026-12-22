@@ -86,6 +86,7 @@ import {
   formatWorktreeShortPath,
   groupPanelSubagents,
   hasDuplicatePoolModel,
+  hasEligibleBusyQueueMembers,
   hasExcludedDirectory,
   inspectManualPoolAvailability,
   isBusyAgentStatus,
@@ -4143,5 +4144,150 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
         'settings.general.allowCommanderSessionRenameHint',
       ),
     );
+  });
+
+  it("evaluates hasEligibleBusyQueueMembers strictly by resolved commander and direct busy team-members (v0.13.0)", () => {
+    const makeAgent = (
+      overrides: Partial<WorkspaceTeamAgent> & { readonly agentId: string },
+    ): WorkspaceTeamAgent => ({
+      title: overrides.agentId,
+      roleId: null,
+      presetId: "default-fullstack",
+      parentAgentId: null,
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      modeId: null,
+      thinkingOptionId: "xhigh",
+      status: "idle",
+      agentWorkspaceId: "ws-1",
+      cwd: "/repo",
+      isExternalWorktree: false,
+      isCommander: false,
+      background: false,
+      updatedAt: "2026-12-22T12:00:00.000Z",
+      ...overrides,
+    });
+
+    const baseAgents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "cmd-root",
+        isCommander: true,
+        sessionKind: "root-commander",
+        status: "idle",
+      }),
+      makeAgent({
+        agentId: "cmd-nested",
+        isCommander: true,
+        sessionKind: "nested-commander",
+        parentAgentId: "cmd-root",
+        status: "running",
+      }),
+      makeAgent({
+        agentId: "be-busy-wt",
+        roleId: "backend",
+        parentAgentId: "cmd-root",
+        sessionKind: "team-member",
+        status: "running",
+        agentWorkspaceId: "ws-wt-1",
+        isExternalWorktree: true,
+        messageQueue: {
+          queuedCount: 0,
+          commanderQueuedCount: 0,
+          humanQueuedCount: 0,
+          dispatchingCount: 0,
+          held: false,
+          oldestWaitMs: null,
+        },
+      }),
+      makeAgent({
+        agentId: "fe-init-nested",
+        roleId: "frontend",
+        parentAgentId: "cmd-nested",
+        sessionKind: "team-member",
+        status: "initializing",
+        messageQueue: null,
+      }),
+      makeAgent({
+        agentId: "qa-title-only",
+        roleId: "qa",
+        parentAgentId: "cmd-root",
+        sessionKind: "team-member",
+        status: "running",
+        messageQueue: undefined,
+      }),
+      makeAgent({
+        agentId: "bg-busy",
+        roleId: "explorer",
+        parentAgentId: "cmd-root",
+        sessionKind: "team-member",
+        status: "running",
+        background: true,
+        messageQueue: null,
+      }),
+      makeAgent({
+        agentId: "unmanaged-busy",
+        parentAgentId: "cmd-root",
+        sessionKind: "unmanaged-child",
+        status: "running",
+        messageQueue: null,
+      }),
+      makeAgent({
+        agentId: "conflict-busy",
+        roleId: "qa",
+        parentAgentId: "cmd-root",
+        sessionKind: "conflict",
+        status: "running",
+        messageQueue: null,
+      }),
+    ];
+
+    assert.equal(
+      hasEligibleBusyQueueMembers(
+        { activeCommanderId: null, agents: baseAgents },
+        "cmd-root",
+      ),
+      true,
+    );
+    assert.equal(
+      hasEligibleBusyQueueMembers(
+        { activeCommanderId: null, agents: baseAgents },
+        "cmd-nested",
+      ),
+      true,
+    );
+    assert.equal(
+      hasEligibleBusyQueueMembers(
+        { activeCommanderId: null, agents: baseAgents },
+        undefined,
+      ),
+      false,
+    );
+    assert.equal(
+      hasEligibleBusyQueueMembers(
+        { activeCommanderId: "cmd-root", agents: baseAgents },
+        undefined,
+      ),
+      true,
+    );
+    assert.equal(
+      hasEligibleBusyQueueMembers(
+        { activeCommanderId: "cmd-root", agents: baseAgents },
+        "be-busy-wt",
+      ),
+      false,
+    );
+
+    // Removing the sampled direct busy member leaves only title-only (messageQueue: undefined) + bg/unmanaged/conflict -> false
+    const noSampledDirectBusyMembers = baseAgents.filter(
+      (agent) => agent.agentId !== "be-busy-wt",
+    );
+    assert.equal(
+      hasEligibleBusyQueueMembers(
+        { activeCommanderId: "cmd-root", agents: noSampledDirectBusyMembers },
+        "cmd-root",
+      ),
+      false,
+    );
+    assert.equal(hasEligibleBusyQueueMembers(null, "cmd-root"), false);
   });
 });

@@ -220,3 +220,14 @@ test("formats tool errors from strings, error objects, and serializable data", (
     assert.equal(formatToolCallErrorText(value), null);
   }
 });
+
+test("embedded snapshots preserve missing, unknown and confirmed empty queues and strip raw fields", () => {
+  const summary = { queuedCount: 0, commanderQueuedCount: 0, humanQueuedCount: 0, dispatchingCount: 0, held: false, oldestWaitMs: null };
+  const result = extractEmbeddedRosterOutput({ structuredContent: { ...roster, agents: [
+    agent, { ...agent, messageQueue: null }, { ...agent, messageQueue: { ...summary, items: [{ text: "PRIVATE" }] } },
+  ] } });
+  assert.ok(result.snapshot);
+  assert.equal(Object.hasOwn(result.snapshot.agents[0], "messageQueue"), false);
+  assert.deepEqual(result.snapshot.agents.map(agent => agent.messageQueue), [undefined, null, summary]);
+  assert.doesNotMatch(JSON.stringify(result.snapshot), /PRIVATE/);
+});

@@ -14,10 +14,17 @@ import {
 } from "../shared/roster-timeline.ts";
 import { AUTO_PROVIDER, formatProviderModel } from "../shared/settings.ts";
 import {
+  deriveAgentQueueBadge,
+  describeAgentQueueBadge,
+  type AgentQueueBadge,
+} from "./settings-layout-model.ts";
+import {
   isBusyAgentStatus,
   localizeModeLabel,
   localizeThinkingLabel,
 } from "./team-state.ts";
+
+export { deriveAgentQueueBadge, describeAgentQueueBadge, type AgentQueueBadge };
 
 export type ThemeColorToken = keyof PluginTheme["colors"];
 
@@ -218,6 +225,14 @@ export function getAgentRuntimeStatusTone(status: string): ThemeColorToken {
   if (status === "idle") return "statusSuccess";
   if (status === "initializing") return "statusWarning";
   if (status === "error") return "statusDanger";
+  return "foregroundMuted";
+}
+
+export function getAgentQueueBadgeTone(
+  tone: AgentQueueBadge["tone"],
+): ThemeColorToken {
+  if (tone === "warning") return "statusWarning";
+  if (tone === "neutral") return "foreground";
   return "foregroundMuted";
 }
 

@@ -1,3 +1,4 @@
+import { hasLocalParent, readLiveAgentMessageQueues, type QueueSettings } from "./agent-message-queue.ts";
 import { readAgentBounded, resolveMemberTemplate, sessionModeKey, type SessionRuntime } from "./hooks.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
@@ -21,13 +22,13 @@ import {
   createPaseoCliSessionTitleWriter, managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter,
 } from "./session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
-import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
+import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
 import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
-  clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderActiveChildren, listWorkspaceAgents, planWorkspaceAgentSync,
+  clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
   handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, reloadGeneration, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
@@ -123,6 +124,7 @@ export async function handleWorkspaceTeamState(
   homeDir: string,
   catalog: readonly ProviderCatalogEntry[] | ((cwd?: string) => Promise<readonly ProviderCatalogEntry[]>) = [],
   sessionTitleWriter?: SessionTitleWriter,
+  queueSettings: QueueSettings = () => settings,
 ): Promise<WorkspaceTeamStateOutput> {
   const [workspace, agents] = await Promise.all([
     Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).refresh()).catch(() => null),
@@ -131,37 +133,63 @@ export async function handleWorkspaceTeamState(
   let agent = agents.find((item) => item.id === agentId);
   if (!agent && agentId) {
     const result = await Promise.resolve().then(() => paseo.agents.ref(agentId).refresh()).catch(() => null);
-    if (result?.agent?.workspaceId === workspaceId) agent = result.agent;
+    if (result?.agent?.id === agentId && result.agent.workspaceId === workspaceId) agent = result.agent;
   }
-  const selectedCommander = agent && isActiveCommander(agent) ? agent : undefined;
-  const commanders = selectedCommander ? [] : agents.filter(isActiveCommander);
-  // Infer only from local snapshots, before appending cross-workspace children.
+  const visibleAgents = new Map(agents.map((item) => [item.id, item]));
+  const scanTargets = agent && isActiveCommander(agent) ? [agent] : agents.filter(isActiveCommander);
+  const scannedIds = new Set(scanTargets.map(({ id }) => id));
+  const childLists = await Promise.all([...scannedIds].map(id =>
+    listCommanderPanelSnapshots(paseo, id, visibleAgents).catch(() => [])));
+  const refreshed = new Set<string>();
+  for (const children of childLists) {
+    for (const child of children) {
+      refreshed.add(child.id);
+      if (child.archivedAt) {
+        visibleAgents.delete(child.id);
+        continue;
+      }
+      if (child.workspaceId !== workspaceId) {
+        const identity = resolveSessionIdentity(child);
+        const parent = identity.parentAgentId;
+        if (!child.workspaceId || child.background || child.status === "closed" ||
+            !parent || !scannedIds.has(parent) || !hasLocalParent(paseo, identity, parent)) {
+          visibleAgents.delete(child.id);
+          continue;
+        }
+      }
+      visibleAgents.set(child.id, child);
+    }
+  }
+  // The child scan can promote or remove a local Commander. Worktree rows
+  // remain visible but cannot determine this workspace's active Commander.
+  const merged = [...visibleAgents.values()];
+  const commanders = merged.filter(item => item.workspaceId === workspaceId && isActiveCommander(item));
   const inferred = !agentId && commanders.length === 1 ? commanders[0] : undefined;
-  const target = agent ?? inferred;
+  const selected = agentId && refreshed.has(agentId) ? visibleAgents.get(agentId) : agent;
+  const target = selected?.workspaceId === workspaceId ? selected : inferred;
+  const active = target && isActiveCommander(target) ? target : undefined;
   const directory = target?.cwd || cwd || workspace?.workspaceDirectory || agents[0]?.cwd || null;
   const getProviders = (directory: string | null) => typeof catalog === "function" ? catalog(directory ?? undefined) : catalog;
   const scope = { settings, workspaceId, homeDir };
   const effective = resolveEffectiveTeamConfig({ ...target, ...scope, cwd: directory });
   const { preset, presetId, enabled } = effective;
-  const childLists = await Promise.all((selectedCommander ? [selectedCommander] : commanders)
-    .map(({ id }) => listCommanderActiveChildren(paseo, id).catch(() => [])));
-  const visibleAgents = new Map(agents.map((item) => [item.id, item]));
-  for (const children of childLists) {
-    for (const child of children) {
-      if (child.workspaceId && child.workspaceId !== workspaceId && !visibleAgents.has(child.id)) {
-        visibleAgents.set(child.id, child);
-      }
+  const views = merged.map(item => {
+    const view = toWorkspaceTeamAgent(item, workspaceId);
+    if (view.parentAgentId && !hasLocalParent(paseo, resolveSessionIdentity(item), view.parentAgentId)) {
+      // A local workspace row may belong to a remote Commander with the same ID.
+      view.parentAgentId = null;
+      view.protectedFromParentArchive = true;
     }
-  }
-  const views = [...visibleAgents.values()].map((item) => ({ item, view: toWorkspaceTeamAgent(item, workspaceId) }));
-  const contexts = commanders.filter(commander => commander !== inferred).map((commander) => ({
+    return { item, view };
+  });
+  const contexts = (active ? [] : commanders).map((commander) => ({
     commander,
     effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
   }));
   const parentIds = new Set(views.map(({ view }) => view.parentAgentId));
   const [catalogProviders, sessionTitleManagement, parentPlans] = await Promise.all([
     getProviders(directory),
-    getSessionTitleManagementSummary(selectedCommander ?? inferred, paseo, settings, homeDir, sessionTitleWriter),
+    getSessionTitleManagementSummary(active, paseo, settings, homeDir, sessionTitleWriter),
     Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
       .map(async ({ commander, effective }) => {
         const providers = await getProviders(commander.cwd);
@@ -169,9 +197,13 @@ export async function handleWorkspaceTeamState(
         return [commander.id, { resolved, presetId: effective.presetId, providers }] as const;
       })),
   ]);
+  // A stale workspace-only row is never sufficient to authorize a queue read.
+  const queues = enabled && active ? await readLiveAgentMessageQueues(
+    paseo, views.filter(({ item, view }) => view.parentAgentId === active.id && refreshed.has(item.id)).map(({ item }) => item),
+    active, homeDir, queueSettings,
+  ) : undefined;
   const { resolved } = resolvePresetMembers(preset, catalogProviders, target?.provider ?? null);
   const plansByCommander = new Map(parentPlans);
-  const active = selectedCommander ?? inferred;
   if (enabled && active) {
     plansByCommander.set(active.id, { resolved, presetId, providers: catalogProviders });
   }
@@ -192,8 +224,10 @@ export async function handleWorkspaceTeamState(
       const parentId = view.parentAgentId;
       const parentPlan = parentId ? plansByCommander.get(parentId) : undefined;
       const plan = parentId && parentPlan
-        ? planWorkspaceAgentSync(item, view, parentId, parentPlan.resolved, parentPlan.presetId, parentPlan.providers)
+        ? planWorkspaceAgentSync(item, view, parentId, parentPlan.resolved, parentPlan.presetId, parentPlan.providers, paseo)
         : null;
+      const summary = queues?.get(item.id);
+      if (summary !== undefined) view.messageQueue = summary;
       if (!plan) return view;
       const { syncStatus, syncReason, targetProviderModel } = plan;
       return { ...view, syncStatus, syncReason, targetProviderModel };
@@ -207,7 +241,12 @@ export async function handleSessionTeamState(
   const { agentId } = input;
   const current = (await paseo.agents.ref(agentId).refresh())?.agent;
   if (!current || current.id !== agentId || current.archivedAt) throw new Error("当前会话不可用。");
-  const { kind, ...identity } = resolveSessionIdentity(current);
+  const address = resolveSessionIdentity(current);
+  const { kind, parentServerId, ...identity } = address;
+  if (parentServerId && identity.parentAgentId && !hasLocalParent(paseo, address, identity.parentAgentId)) {
+    identity.parentAgentId = null;
+    identity.protectedFromParentArchive = true;
+  }
   const workspaceId = current.workspaceId ?? input.workspaceId ?? null;
   const cwd = current.cwd || input.cwd || null;
   const scope = { ...current, workspaceId, cwd, settings, homeDir };
@@ -423,10 +462,17 @@ export function handlePreviewCommanderPrompt(
   };
 }
 
+type RosterSettingsCache = Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings"> &
+  Partial<Pick<ReturnType<typeof createSettingsCache>, "isReady" | "getStatus">>;
+
+function liveQueueSettings(cache: RosterSettingsCache): QueueSettings {
+  return () => cache.isReady?.() && cache.getStatus?.() === "ready" ? cache.getSettings() : undefined;
+}
+
 export async function handleRosterCallDetail(
   { agentId, callId, timestamp }: RosterCallDetailInput,
   paseo: PaseoApi,
-  settings: Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings">,
+  settings: RosterSettingsCache,
   homeDir: string,
   catalogCache?: Pick<ProviderCatalogCache, "bind" | "ensureFresh">,
   rosterHistory?: Pick<RosterHistory, "findMatch">,
@@ -442,12 +488,12 @@ export async function handleRosterCallDetail(
       paseo, agentId, settings.getSettings(), homeDir, catalogCache ? (cwd) => {
         catalogCache.bind(paseo);
         return catalogCache.ensureFresh(paseo, { cwd });
-      } : [], undefined, getProtectedAgentIds,
+      } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings),
     );
     if (!snapshot) return { ...missing, error: `Agent ${agentId} was not found.` };
     return { found: true, source: "live-fallback", recordedAt: new Date().toISOString(), snapshot, error: null };
-  } catch (error) {
-    return { ...missing, error: formatToolCallErrorText(error) ?? `Unable to load the roster for agent ${agentId}.` };
+  } catch {
+    return { ...missing, error: "Unable to load the roster." };
   }
 }
 
@@ -490,7 +536,7 @@ export function registerTeamRpcs(
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings(), homeDir,
       catalogCache && ((cwd) => catalogCache.ensureFresh(paseo, { cwd })),
-      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined);
+      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache));
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
     await cache.waitReady();
