@@ -38,8 +38,10 @@ import {
   getDesktopQaStatusRpc,
   getProviderCatalogRpc,
   previewCommanderPromptRpc,
+  refreshDesktopQaRpc,
   reloadIdleSessionsRpc,
   type ArchiveStaleSubagentsOutput,
+  type DesktopQaRecheckState,
   type DesktopQaStatusOutput,
   type ProviderCatalogEntry,
   type ProviderCatalogOutput,
@@ -47,6 +49,7 @@ import {
 } from "../shared/contracts.ts";
 import {
   applyDesktopQaPatch,
+  resolveDesktopQaDeciderPolicy,
   resolveDesktopQaSettings,
 } from "../shared/desktop-qa-settings.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
@@ -61,7 +64,11 @@ import {
   type TeamPreset,
   type TeamSettingsValues,
 } from "../shared/settings.ts";
-import { DesktopQaSettingsSection } from "./desktop-qa-settings.tsx";
+import {
+  classifyDesktopQaRefreshFeedback,
+  DesktopQaSettingsSection,
+  type RefreshDesktopQaError,
+} from "./desktop-qa-settings.tsx";
 import { MemberEditorModal } from "./member-editor-modal.tsx";
 import { messages } from "./messages.ts";
 import {
@@ -136,7 +143,7 @@ const REVISION_WAIT_FALLBACK_MS = 250;
 
 function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
   const resolved = resolveDesktopQaSettings(values);
-  const { desktopQAOptions, ...rest } = values;
+  const { desktopQAOptions, desktopQADeciderPolicy, ...rest } = values;
   return {
     ...rest,
     autoArchiveStaleSubagents: values.autoArchiveStaleSubagents,
@@ -144,6 +151,17 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
     desktopQA: { ...values.desktopQA },
     ...(desktopQAOptions !== undefined
       ? { desktopQAOptions: { ...desktopQAOptions } }
+      : {}),
+    ...(desktopQADeciderPolicy !== undefined
+      ? {
+          desktopQADeciderPolicy: {
+            ...desktopQADeciderPolicy,
+            fallbackProviders: [...desktopQADeciderPolicy.fallbackProviders],
+            authorizedProviders: [
+              ...desktopQADeciderPolicy.authorizedProviders,
+            ],
+          },
+        }
       : {}),
     enableFreefallMcp: resolved.enabled,
     excludedDirectories: [...values.excludedDirectories],
@@ -204,6 +222,7 @@ function ReadyTeamSettingsContent({
 
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const fetchDesktopQaStatus = useRpc(getDesktopQaStatusRpc);
+  const refreshDesktopQa = useRpc(refreshDesktopQaRpc);
   const fetchPromptPreview = useRpc(previewCommanderPromptRpc);
   const reloadIdleSessions = useRpc(reloadIdleSessionsRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
@@ -253,7 +272,17 @@ function ReadyTeamSettingsContent({
     useState<Bool>(false);
   const [desktopQaStatusError, setDesktopQaStatusError] =
     useState<NullableStr>(null);
+  const [desktopQaDiagnosticsRefreshing, setDesktopQaDiagnosticsRefreshing] =
+    useState<Bool>(false);
+  const [desktopQaModelRechecking, setDesktopQaModelRechecking] =
+    useState<Bool>(false);
+  const [desktopQaLastRecheckState, setDesktopQaLastRecheckState] =
+    useState<DesktopQaRecheckState | null>(null);
+  const [desktopQaLastRecheckError, setDesktopQaLastRecheckError] =
+    useState<RefreshDesktopQaError | null>(null);
   const desktopQaStatusReqRef = useRef(0);
+  const desktopQaRefreshInFlightRef = useRef<Bool>(false);
+  const desktopQaRefreshGenRef = useRef(0);
 
   const [autoSaving, setAutoSaving] = useState<Bool>(false);
   const [localSaveError, setLocalSaveError] = useState<NullableStr>(null);
@@ -481,6 +510,9 @@ function ReadyTeamSettingsContent({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      desktopQaStatusReqRef.current += 1;
+      desktopQaRefreshGenRef.current += 1;
+      desktopQaRefreshInFlightRef.current = false;
       clearConfirmTimer();
       clearRevisionFallbackTimer();
       if (debounceTimerRef.current !== null) {
@@ -672,12 +704,28 @@ function ReadyTeamSettingsContent({
     ],
   );
 
+  const resolvedDeciderPolicy = useMemo(
+    () =>
+      resolveDesktopQaDeciderPolicy({
+        desktopQA: localValues.desktopQA,
+        desktopQAOptions: localValues.desktopQAOptions,
+        desktopQADeciderPolicy: localValues.desktopQADeciderPolicy,
+      }),
+    [
+      localValues.desktopQA,
+      localValues.desktopQAOptions,
+      localValues.desktopQADeciderPolicy,
+    ],
+  );
+
   const loadDesktopQaStatus = useCallback(async () => {
     if (!resolvedDesktopQa.enabled) {
       desktopQaStatusReqRef.current += 1;
       setDesktopQaStatus(null);
       setDesktopQaStatusLoading(false);
       setDesktopQaStatusError(null);
+      setDesktopQaLastRecheckState(null);
+      setDesktopQaLastRecheckError(null);
       return;
     }
     const reqId = desktopQaStatusReqRef.current + 1;
@@ -685,7 +733,7 @@ function ReadyTeamSettingsContent({
     setDesktopQaStatusLoading(true);
     setDesktopQaStatusError(null);
     try {
-      const result = await fetchDesktopQaStatus({});
+      const result = await fetchDesktopQaStatus({ detailVersion: 2 });
       if (!mountedRef.current || desktopQaStatusReqRef.current !== reqId) {
         return;
       }
@@ -704,7 +752,98 @@ function ReadyTeamSettingsContent({
     }
   }, [resolvedDesktopQa.enabled, fetchDesktopQaStatus]);
 
+  const runDesktopQaRefresh = useCallback(
+    async (scope: "diagnostics" | "model_recheck") => {
+      if (!resolvedDesktopQa.enabled) {
+        toast.show(t("settings.desktopQA.refresh.message.disabled"), {
+          variant: "info",
+        });
+        return;
+      }
+      if (desktopQaRefreshInFlightRef.current) {
+        return;
+      }
+      desktopQaRefreshInFlightRef.current = true;
+      const gen = desktopQaRefreshGenRef.current + 1;
+      desktopQaRefreshGenRef.current = gen;
+      desktopQaStatusReqRef.current += 1;
+      setDesktopQaStatusLoading(false);
+      if (scope === "diagnostics") {
+        setDesktopQaDiagnosticsRefreshing(true);
+      } else {
+        setDesktopQaModelRechecking(true);
+      }
+      try {
+        const result = await refreshDesktopQa(
+          scope === "model_recheck"
+            ? { scope: "model_recheck", service: "all" }
+            : { scope: "diagnostics" },
+        );
+        if (!mountedRef.current || desktopQaRefreshGenRef.current !== gen) {
+          return;
+        }
+        if (result.status) {
+          setDesktopQaStatus(result.status);
+          setDesktopQaStatusError(null);
+        } else if (result.ok && result.enabled) {
+          void loadDesktopQaStatus();
+        }
+        if (scope === "model_recheck") {
+          setDesktopQaLastRecheckState(result.recheckState);
+          setDesktopQaLastRecheckError(result.error ?? null);
+        }
+        const feedback = classifyDesktopQaRefreshFeedback(result);
+        const toastMsg = t(feedback.messageKey);
+        if (feedback.variant === "success") {
+          toast.show(toastMsg, { variant: "success" });
+        } else if (feedback.variant === "info") {
+          toast.show(toastMsg, { variant: "info" });
+        } else {
+          toast.error(toastMsg);
+        }
+      } catch {
+        if (!mountedRef.current || desktopQaRefreshGenRef.current !== gen) {
+          return;
+        }
+        if (scope === "model_recheck") {
+          setDesktopQaLastRecheckState("unavailable");
+          setDesktopQaLastRecheckError("refresh_failed");
+        }
+        toast.error(t("settings.desktopQA.refresh.error.refresh_failed"));
+      } finally {
+        if (desktopQaRefreshGenRef.current === gen) {
+          desktopQaRefreshInFlightRef.current = false;
+          if (mountedRef.current) {
+            if (scope === "diagnostics") {
+              setDesktopQaDiagnosticsRefreshing(false);
+            } else {
+              setDesktopQaModelRechecking(false);
+            }
+          }
+        }
+      }
+    },
+    [
+      resolvedDesktopQa.enabled,
+      refreshDesktopQa,
+      loadDesktopQaStatus,
+      toast,
+      t,
+    ],
+  );
+
+  const handleRefreshDesktopQaDiagnostics = useCallback(
+    () => runDesktopQaRefresh("diagnostics"),
+    [runDesktopQaRefresh],
+  );
+
+  const handleRecheckDesktopQaModels = useCallback(
+    () => runDesktopQaRefresh("model_recheck"),
+    [runDesktopQaRefresh],
+  );
+
   // Lazy RPC gating: only query team.desktop_qa_status when enabled AND on the Desktop QA tab.
+  // Never triggers model_recheck passively.
   const shouldLoadDesktopQaStatus = shouldFetchDesktopQaStatus(
     resolvedDesktopQa.enabled,
     activeTab,
@@ -713,9 +852,15 @@ function ReadyTeamSettingsContent({
   useEffect(() => {
     if (!resolvedDesktopQa.enabled) {
       desktopQaStatusReqRef.current += 1;
+      desktopQaRefreshGenRef.current += 1;
+      desktopQaRefreshInFlightRef.current = false;
       setDesktopQaStatus(null);
       setDesktopQaStatusLoading(false);
       setDesktopQaStatusError(null);
+      setDesktopQaDiagnosticsRefreshing(false);
+      setDesktopQaModelRechecking(false);
+      setDesktopQaLastRecheckState(null);
+      setDesktopQaLastRecheckError(null);
       return;
     }
     if (!shouldLoadDesktopQaStatus) {
@@ -2576,12 +2721,18 @@ function ReadyTeamSettingsContent({
         <View style={styles.tabPanel}>
           <DesktopQaSettingsSection
             value={resolvedDesktopQa}
+            deciderPolicy={resolvedDeciderPolicy}
             theme={theme}
             layout={layout}
             status={desktopQaStatus}
             statusLoading={desktopQaStatusLoading}
             statusError={desktopQaStatusError}
-            onRefreshStatus={loadDesktopQaStatus}
+            diagnosticsRefreshing={desktopQaDiagnosticsRefreshing}
+            modelRechecking={desktopQaModelRechecking}
+            lastRecheckState={desktopQaLastRecheckState}
+            lastRecheckError={desktopQaLastRecheckError}
+            onRefreshStatus={handleRefreshDesktopQaDiagnostics}
+            onRecheckModels={handleRecheckDesktopQaModels}
             onPatch={(patch) =>
               commitImmediate((current) => applyDesktopQaPatch(current, patch))
             }

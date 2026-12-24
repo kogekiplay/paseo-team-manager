@@ -283,6 +283,7 @@ test("Freefall adds only the desktop dispatch section between collaboration and 
   assert.match(section, /多名 QA 三路并行.*Web.*bsk\/Playwright.*iOS 模拟器.*xcrun simctl \+ XCUITest\/Maestro\/Appium.*不占 Freefall 与桌面锁/);
   assert.match(section, /macOS 桌面.*Freefall MCP 独占同机锁.*maxDesktopConcurrency=1.*Freefall 看 iOS 模拟器.*桌面 QA.*切换目标或 FIFO 排队/);
   assert.match(section, /原生 Freefall.*独立浏览器.*iOS\/Android 模拟器.*模拟测试分别计分附证.*分段实测耗时或不可用/);
+  assert.ok(section.length <= 1050);
   assert.ok(section.split("\n")[1].length <= 190);
   assert.equal(enabled, prompt.replace("### 补充指令", `${section}\n### 补充指令`));
   const noExtra = { ...preset, commanderExtraInstructions: "" };
@@ -526,7 +527,9 @@ test("Freefall off preserves v0.13.0 prompt bytes across all host platforms", ()
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
       const commander = buildCommanderPrompt(args);
       const prompts = [commander, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
-      assert.equal(createHash("sha256").update(JSON.stringify(prompts)).digest("hex"), hashes[index], hostPlatform);
+      const serialized = JSON.stringify(prompts);
+      assert.equal(Buffer.byteLength(serialized), [10364, 11930][index]);
+      assert.equal(createHash("sha256").update(serialized).digest("hex"), hashes[index], hostPlatform);
     }
   }
 });
@@ -549,7 +552,20 @@ test("v0.3 desktop prompts bind outcomes, safety, device ownership and measured 
   const [preset] = createDefaultPresets();
   const args = { preset, hostPlatform: "darwin" as const, enableFreefallMcp: true };
   const qa = buildSubagentRolePrompt({ ...args, member: preset.members.find(m => m.roleId === "qa")! });
+  const section = qa.slice(qa.indexOf("### 桌面操作")).split("\n### ")[0];
+  assert.ok(section.length <= 3150);
+  const longest = { ...args, desktopQA: { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true, strategy: "explore" as const, settleMs: 2000 } };
+  const desktop = (prompt: string) => prompt.slice(prompt.indexOf("### 桌面操作")).split("\n### ")[0];
+  const commander = desktop(buildCommanderPrompt(longest));
+  assert.ok(commander.length <= 1050);
+  assert.ok(commander.split("\n")[1].length <= 190);
+  assert.ok(desktop(buildSubagentRolePrompt({ ...longest, member: preset.members.find(m => m.roleId === "qa")! })).length <= 3150);
+  assert.equal(section.match(/^\d\. /gm)?.length, 8);
+  assert.match(section, /prepare_verification.*freefall_decide/);
+  assert.match(section, /滚动无变化不算到底.*最多重定位一次/);
   for (const prompt of [qa, buildCommanderPrompt(args)]) {
+    assert.match(prompt, /后台启动仅一次.*禁重复 open.*新窗分批.*无进展即停.*确认暂停禁重放/);
+    assert.match(prompt, /滚动核验.*额度耗尽立即停发禁重试.*valueRef.*\[typed N chars: kind\].*隐私遮蔽.*十态.*三类独立超时/);
     assert.match(prompt, /Hybrid.*Fast.*Explore.*Recover.*局部恢复/);
     assert.match(prompt, /task_id.*outcome.*done.*completed.*needs_input.*禁编造.*stopped.*unknown task.*核屏/);
     assert.match(prompt, /Private Drive.*暂停.*禁自动批准.*重发.*切 Drive.*密码/);

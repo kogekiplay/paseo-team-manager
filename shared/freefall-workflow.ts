@@ -3,8 +3,10 @@ import { DesktopQaSettingsSchema } from "./desktop-qa-settings.ts";
 
 // Store short semantic keys and UI labels only. Commands, coordinates, task prose, captures and
 // parameter values have no representation here. Scope keys are derived by the server.
-const forbidden = /#\s*\d|@|(?:\d[ ().+-]*){8}|(?:\d+\s*[,x×]\s*\d+)|(?:^|\s)\d+(?:\.\d+)?\s+\d+(?:\.\d+)?(?:\s|$)|secure(?:text|field)|sensitive|passcode|password|token|secret|bearer|api[ _-]?key|access[ _-]?key|sk-|gh[pousr]_|eyJ|screenshot|base64|data:image|密码|令牌|密钥|截图|[A-Za-z0-9]{32,}/i;
+const forbidden = /#\s*\d|@|(?:\d[ ().+-]*){8}|(?:\d+\s*[,x×]\s*\d+)|(?:^|\s)\d+(?:\.\d+)?\s+\d+(?:\.\d+)?(?:\s|$)|secure(?:text|field)|sensitive|passcode|password|token|secret|bearer|api[ _-]?key|access[ _-]?key|sk-|AIza[\w-]{20,}|gh[pousr]_|eyJ|screenshot|base64|data:image|密码|令牌|密钥|截图|[A-Za-z0-9]{32,}/i;
 const key = z.string().min(1).max(96).regex(/^[\p{L}\p{N}_.-]+$/u).refine((s) => !forbidden.test(s));
+export const WorkflowValueRefSchema = key.regex(/^[\p{L}_][\p{L}\p{N}_-]*(?:\.[\p{L}_][\p{L}\p{N}_-]*)*$/u)
+  .refine((ref) => !/(?:^|\.)(?:__proto__|constructor|prototype|env|process|sh|bash|zsh|exec|eval|sudo|curl|wget|cmd|powershell)(?:\.|$)/i.test(ref));
 const label = z.string().trim().min(1).max(72).regex(/^[\p{L}\p{N} _.…-]+$/u).refine((s) => !forbidden.test(s));
 const ratio = z.number().min(0).max(1);
 const normalizedBounds = z.strictObject({
@@ -23,13 +25,21 @@ export const SemanticLocatorSchema = z.strictObject({
 }).refine(({ role, title }) => !title || !/textfield|textarea|searchfield|combobox/i.test(role),
   "Use a stable label or placeholder for editable controls.");
 export const WorkflowStepSchema = z.strictObject({
-  id: key, operation: z.enum(["type", "press", "focus"]), semanticLocator: SemanticLocatorSchema,
-  parameterRef: key.optional(), expectedState: key, endsBatch: z.boolean().optional(), hasSideEffect: z.boolean(),
+  id: key, operation: z.enum(["type", "press", "focus", "scroll"]), semanticLocator: SemanticLocatorSchema,
+  parameterRef: WorkflowValueRefSchema.optional(), valueRef: WorkflowValueRefSchema.optional(), sensitive: z.boolean().optional(),
+  direction: z.enum(["up", "down", "left", "right"]).optional(), maxScrollSteps: z.int().min(1).max(20).optional(),
+  expectedState: key, endsBatch: z.boolean().optional(), hasSideEffect: z.boolean(),
   dependsOn: z.array(key).max(127).optional(),
   sideEffect: z.enum(["read-only", "reversible", "side-effect"]).optional(),
   verificationStatus: z.enum(["unverified", "verified", "failed", "pending-recovery"]).optional(),
   expectChange: z.boolean().optional(),
-}).refine((step) => (step.operation === "type") === !!step.parameterRef, "Only type requires a parameter reference.")
+}).refine(({ operation, parameterRef, valueRef, sensitive }) => operation === "type"
+  ? !!(parameterRef || valueRef) && (!parameterRef || !valueRef || parameterRef === valueRef) &&
+    (!valueRef || sensitive !== undefined || !!parameterRef)
+  : parameterRef === undefined && valueRef === undefined && sensitive === undefined, "Invalid type reference.")
+  .refine(({ operation, direction, maxScrollSteps }) => operation === "scroll"
+    ? !!direction && maxScrollSteps !== undefined : direction === undefined && maxScrollSteps === undefined,
+  "Scroll requires a direction and a bounded step count.")
   .refine((step) => step.sideEffect === undefined || step.sideEffect === "reversible" ||
     step.hasSideEffect === (step.sideEffect === "side-effect"), "Contradictory side effect classification.");
 
@@ -51,7 +61,7 @@ export const SemanticPlanSchema = WorkflowTargetSchema.extend({
   return true;
 }, "Step IDs must be unique and dependencies must reference earlier steps.");
 export const ReusableQaWorkflowSchema = SemanticPlanSchema.safeExtend({
-  schemaVersion: z.union([z.literal(1), z.literal(2)]), scopeKey: z.union([key, z.string().regex(/^scope-[a-f0-9]{64}$/)]),
+  schemaVersion: z.union([z.literal(1), z.literal(2), z.literal(3)]), scopeKey: z.union([key, z.string().regex(/^scope-[a-f0-9]{64}$/)]),
   settlePolicy: z.strictObject({
     settleMs: settings.settleMs, framePollMs: settings.framePollMs,
     frameTimeoutMs: settings.frameTimeoutMs, adaptiveWait: settings.adaptiveWait,
@@ -61,11 +71,40 @@ export const ReusableQaWorkflowSchema = SemanticPlanSchema.safeExtend({
   recentDurationsMs: z.array(z.number().nonnegative()).max(20).optional(),
   successRate: ratio.nullable().optional(),
   invalidSteps: z.array(key).max(128),
-}).refine(({ invalidSteps, steps }) => invalidSteps.every((id) => steps.some((step) => step.id === id)));
+}).refine(({ invalidSteps, steps }) => invalidSteps.every((id) => steps.some((step) => step.id === id)))
+  .refine(({ schemaVersion, steps }) => schemaVersion !== 3 ||
+    steps.every((step) => step.operation !== "type" || (!!step.valueRef && step.sensitive !== undefined)));
 export type ReusableQaWorkflow = z.infer<typeof ReusableQaWorkflowSchema>;
 export type SemanticPlan = z.infer<typeof SemanticPlanSchema>;
 export type WorkflowTarget = z.infer<typeof WorkflowTargetSchema>;
 export type WorkflowStep = z.infer<typeof WorkflowStepSchema>;
+
+export function normalizeWorkflowV3(candidate: unknown): ReusableQaWorkflow | null {
+  const workflow = sanitizeWorkflowForStorage(candidate);
+  if (!workflow) return null;
+  const steps = workflow.steps.map(({ parameterRef, ...step }) => step.operation !== "type" ? step : {
+    ...step, valueRef: step.valueRef ?? parameterRef, sensitive: step.sensitive ?? false,
+  });
+  return ReusableQaWorkflowSchema.parse({ ...workflow, schemaVersion: 3, steps });
+}
+
+const inputKind = z.enum(["text", "password", "credential", "payment", "card number", "unknown"]);
+export type InputKind = z.infer<typeof inputKind>;
+const inputResult = z.enum(["executed", "refused", "unknown"]);
+const typedMarker = /^(?:type\s+#\d+\s+)?(?:\[typed\s+(\d+)\s+chars?(?::\s*([^\]]+))?\]|typed\s+(\d+)\s+chars?|\[redacted\])(?:\s+\(ok\))?$/i;
+export function parseTypedPlaceholder(text: string): { kind: InputKind; length: number | null } | null {
+  const match = typedMarker.exec(text.trim());
+  if (!match) return null;
+  const length = Number(match[1] ?? match[3]);
+  const kind = inputKind.safeParse(match[2]?.toLowerCase()).data ?? "unknown";
+  return { kind, length: Number.isSafeInteger(length) ? length : null };
+}
+
+export function projectTypedInputLog(value: string, kind: InputKind, result: z.infer<typeof inputResult>) {
+  const marker = parseTypedPlaceholder(value);
+  return { kind: marker?.kind ?? inputKind.parse(kind), length: marker ? marker.length : Array.from(value).length,
+    result: inputResult.parse(result) };
+}
 
 export function sanitizeWorkflowForStorage(candidate: unknown): ReusableQaWorkflow | null {
   const parsed = ReusableQaWorkflowSchema.safeParse(candidate);
@@ -114,8 +153,49 @@ function matchesLocator(expected: unknown, actual: unknown): boolean {
 }
 
 export type AxParameters = readonly { ref: string; value: string }[];
+export type ParameterStep = Pick<WorkflowStep, "id" | "operation" | "valueRef" | "parameterRef" | "sensitive">;
+export type TrustedValueResolver = (step: { stepId: string; valueRef: string }) => string | undefined;
+
+function parameterKey(step: ParameterStep) {
+  if (step.valueRef !== undefined && step.parameterRef !== undefined && step.valueRef !== step.parameterRef) return;
+  if (step.parameterRef === undefined && typeof step.sensitive !== "boolean") return;
+  return WorkflowValueRefSchema.safeParse(step.valueRef ?? step.parameterRef).data;
+}
+function usableValue(value: string | undefined) {
+  return typeof value === "string" && value.length > 0 && value.length <= 4096 && !/[\r\n\0]/.test(value) &&
+    !/\[redacted\]|\[typed\b|\btyped\s+\d+\s+chars?\b|^type\s+#\d+\s/i.test(value.trim());
+}
+function runtimeValue(step: ParameterStep, ref: string, parameters: AxParameters, trusted?: TrustedValueResolver) {
+  if (step.sensitive) {
+    const value = trusted?.({ stepId: step.id, valueRef: ref });
+    return usableValue(value) ? value : undefined;
+  }
+  const values = parameters.filter((item) => item.ref === ref);
+  if (values.length !== 1) return;
+  const { value } = values[0];
+  if (!usableValue(value) || /(?:bearer\s|sk-|AIza[\w-]{20,}|gh[pousr]_|eyJ|password|secret|token|api.?key|^\s*\d{4,8}\s*$|(?:\d[ -]*){13,19})/i.test(value)) return;
+  return value;
+}
+
+// History may lack references. Only parameters for this invocation can satisfy them.
+export function checkWorkflowParameters(steps: readonly ParameterStep[], parameters: AxParameters = [],
+  trusted?: TrustedValueResolver) {
+  const missingRefs = new Set<string>();
+  const missingStepIds = new Set<string>();
+  for (const step of steps) {
+    if (step.operation !== "type") continue;
+    const ref = parameterKey(step);
+    if (!ref) missingStepIds.add(key.parse(step.id));
+    else if (!runtimeValue(step, ref, parameters, trusted)) missingRefs.add(ref);
+  }
+  const ok = missingRefs.size === 0 && missingStepIds.size === 0;
+  return { ok, missingRefs: [...missingRefs], missingStepIds: [...missingStepIds],
+    resultStatus: ok ? null : "needs_user_input" as const };
+}
+
 export function resolveWorkflowBatchFromAxTable(
   steps: readonly WorkflowStep[], table: AxTableSnapshot, binding: AxTableBinding, parameters: AxParameters = [],
+  trusted?: TrustedValueResolver,
 ) {
   const fail = (reason: "stale_target" | "ambiguous_target" | "invalid_parameter", stepId: string) =>
     ({ ok: false, reason, stepId } as const);
@@ -128,6 +208,11 @@ export function resolveWorkflowBatchFromAxTable(
   }
   const commands: { stepIds: string[]; line: string; index: number }[] = [];
   for (const step of steps) {
+    // Freefall scroll is a coordinate operation. Only a verified pixel adapter can compile it.
+    if (step.operation === "scroll") return fail("stale_target", step.id);
+    const ref = step.operation === "type" ? parameterKey(step) : undefined;
+    if (step.operation === "type" && !ref) return { ...fail("invalid_parameter", step.id),
+      resultStatus: "needs_user_input", missingRefs: [], missingStepIds: [step.id] } as const;
     if (!WorkflowStepSchema.safeParse(step).success || step.verificationStatus === "pending-recovery" ||
         step.verificationStatus === "failed") return fail("stale_target", step.id);
     const matches = table.elements.filter((element) => matchesLocator(step.semanticLocator, element));
@@ -139,10 +224,11 @@ export function resolveWorkflowBatchFromAxTable(
     const { index } = element;
     let line = step.operation + " #" + index;
     const stepIds = [step.id];
-    if (step.operation === "type") {
-      const values = parameters.filter((param) => param.ref === step.parameterRef);
-      if (values.length !== 1 || !values[0].value || /[\r\n\0]/.test(values[0].value)) return fail("invalid_parameter", step.id);
-      line += " " + JSON.stringify(values[0].value);
+    if (ref) {
+      const value = runtimeValue(step, ref, parameters, trusted);
+      if (!value) return { ...fail("invalid_parameter", step.id), resultStatus: "needs_user_input",
+        missingRefs: [ref], missingStepIds: [] } as const;
+      line += " " + JSON.stringify(value);
       const last = commands.at(-1);
       if (last?.index === index && last.line.startsWith("focus ") &&
           !steps.find((prev) => prev.id === last.stepIds[0])?.hasSideEffect) {

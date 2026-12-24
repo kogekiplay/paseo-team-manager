@@ -2,35 +2,42 @@ import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { z } from "zod";
 import {
-  detectHostPlatform, remainingDesktopQaSteps, canActDesktopQa, canStopDesktopQaTask, createDesktopQaRunState, DesktopQaScenarioSchema, evaluateDesktopQaReport,
+  classifyConfirmationCategory, evaluateTargetReadiness, detectHostPlatform, remainingDesktopQaSteps, canActDesktopQa, canStopDesktopQaTask, createDesktopQaRunState, DesktopQaScenarioSchema, evaluateDesktopQaReport,
   nextDesktopQaPollDelayMs, requiredFreefallTools, transitionDesktopQa, validateDesktopQaPreflight, validateFreefallCapabilities,
   type DesktopQaIdentity, type StepProgress, type DesktopQaObservedTasksSchema, type DesktopQaPreflightSchema, type DesktopQaReportSchema,
   type DesktopQaRetrySchema, type DesktopQaRunState, type DesktopQaSummary, type FreefallCapabilitiesSchema,
 } from "../shared/freefall-qa.ts";
 
-import { DesktopQaPlannerSchema, DEFAULT_DESKTOP_QA_SETTINGS, type DesktopQaSettings } from "../shared/desktop-qa-settings.ts";
+import type { DesktopQaStatusInput, RefreshDesktopQaInput, RefreshDesktopQaOutput } from "../shared/contracts.ts";
+import { classifyModelHealthSignal } from "../shared/freefall-model-health.ts";
+import { classifyFrameHealth, type FrameHealth, type FrameHealthSignal } from "../shared/freefall-frame-health.ts";
+import { evaluateBusinessProgress, evaluateScrollResult, parseFreefallStopReason, type BusinessProgressRecord,
+  type DesktopQaStopReason, type ScrollResult } from "../shared/freefall-progress.ts";
+import { FreefallModelHealthService, modelFailureSignal, type ModelIdentity, type VerificationPermit } from "./freefall-model-health.ts";
+import { FreefallPixelAdapter, type PixelFailure, type PixelSnapshot } from "./freefall-pixel-adapter.ts";
+import { DesktopQaPlannerSchema, DEFAULT_DESKTOP_QA_SETTINGS, DEFAULT_LAUNCH_TIMEOUT_MS, DesktopQaDeciderProviderSchema, type DesktopQaSettings,
+  type ResolvedDesktopQaDeciderPolicy, type DesktopQaDeciderProvider } from "../shared/desktop-qa-settings.ts";
 import {
   buildBatchVerificationQuestions, evaluateFrameProgress, nextSettleDelay, resolveRunTaskDeciderParam, selectDesktopQaStrategy,
   validateScopedFreefallCapabilities, type FrameProgress, type FreefallCapabilitySnapshot,
 } from "../shared/freefall-strategy.ts";
 import {
-  extractCandidateWorkflowFromExplore, invalidateWorkflowSteps, recordWorkflowExecution, resolveWorkflowBatchFromAxTable, sanitizeWorkflowForStorage, SemanticPlanSchema,
+  extractCandidateWorkflowFromExplore, invalidateWorkflowSteps, recordWorkflowExecution, resolveWorkflowBatchFromAxTable, normalizeWorkflowV3, checkWorkflowParameters, SemanticPlanSchema, type TrustedValueResolver,
   type AxParameters, type AxTableBinding, type ReusableQaWorkflow, type SemanticPlan, type WorkflowTarget,
   type WorkflowEvidenceSchema,
 } from "../shared/freefall-workflow.ts";
-import { unavailableFreefallAxAdapter, type FreefallAxAdapter, type AxBatchResult } from "./freefall-ax-adapter.ts";
+import { executionCapabilities, unavailableFreefallAxAdapter, type FreefallAxAdapter, type AxBatchResult } from "./freefall-ax-adapter.ts";
 import type { WorkflowStore } from "./workflow-store.ts";
 
 import {
-  classifyOfficialTaskStatus, classifyTaskLookupError, DecisionBackendSchema, DesktopQaStatusOutputSchema,
+  resolveAxExecutionCapabilities, type TargetReadinessPhase, type ExecutionPath, type DesktopQaStatusV2, classifyOfficialTaskStatus, classifyTaskLookupError, DecisionBackendSchema, DesktopQaHealthSnapshotSchema, DesktopQaStatusOutputSchema,
   normalizeOpaqueTaskId, parseOfficialActReceipt, parseOfficialDecisionAnswers, parseOfficialTaskList,
   parseOfficialTaskRecord, toOfficialMcpTaskId, type AxCapabilities, type DesktopQaHealthSnapshot, type DesktopQaStatusOutput,
 } from "../shared/freefall-contracts.ts";
 import type { FreefallHealthService, FreefallHealthReport } from "./freefall-health.ts";
 import { DesktopQaMetrics } from "./desktop-qa-metrics.ts";
 import { QaResourceLock, normalizeQaDevice, type QaResourceLease, type QaDeviceResource } from "./qa-resource-lock.ts";
-import { findSemanticControl, type MacAccessibilityReader, type AxTree } from "./macos-ax-reader.ts";
-import { compileSafeActBatch, resolveSafeJpegTarget, type MappingContext, type JpegTarget, type SafeActStep } from "./freefall-coordinate-mapping.ts";
+import { formatProcessIdentity, matchesProcessIdentity, type MacAccessibilityReader, type AxReadResult } from "./macos-ax-reader.ts";
 
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 // The only producer is the server-side Paseo timeline reader. This type is
@@ -98,11 +105,14 @@ interface CoordinatorOptions {
   metrics?: DesktopQaMetrics;
   health?: Pick<FreefallHealthService, "check" | "clearCache">;
   reader?: Pick<MacAccessibilityReader, "readTree">;
+  modelHealth?: FreefallModelHealthService;
+  getDeciderPolicy?: () => ResolvedDesktopQaDeciderPolicy;
+  allowedProviders?: () => readonly DesktopQaDeciderProvider[];
+  resolveSensitive?: TrustedValueResolver;
+  pixelAdapter?: FreefallPixelAdapter;
   getPolicy?: () => DesktopQaSettings;
   geminiAuthorized?: () => boolean;
   axAdapter?: FreefallAxAdapter;
-  // Optional extension bound to the same executor. No client geometry is ever accepted.
-  pixelMapping?: (tree: AxTree, binding: AxTableBinding, signal: AbortSignal) => Promise<MappingContext | null>;
   workflowStore?: WorkflowStore;
   desktopQA?: DesktopQaSettings;
   monotonicNow?: () => number;
@@ -123,6 +133,7 @@ interface Applicant {
   workspaceId: string | null;
   parentAgentId: string;
   desktopQA?: DesktopQaSettings;
+  deciderPolicy?: ResolvedDesktopQaDeciderPolicy;
   refresh?: () => Promise<{ status: string; archivedAt?: string | null } | null>;
 }
 type Ticket = Applicant;
@@ -135,10 +146,46 @@ interface PendingBatch {
   signature: string;
   expectedState: string;
   result?: AxBatchResult | null;
+  pixel?: PixelSnapshot;
 }
 interface Holder {
   resource: QaResourceLease;
   canonicalId?: string;
+  deciderPolicy?: ResolvedDesktopQaDeciderPolicy;
+  healthGeneration?: number;
+  targetPhase?: TargetReadinessPhase;
+  targetCheckAt?: number;
+  targetWindow?: string;
+  targetBundle?: string;
+  launch?: { command: string; seq: number; confirmed: boolean };
+  targetRead?: AxReadResult;
+  executionPath?: ExecutionPath;
+  pixelFailure?: PixelFailure;
+  displayIdentity?: string;
+  frameHealth?: FrameHealth;
+  maskedFrameSeq?: number;
+  scrollResult?: ScrollResult;
+  stopReason?: DesktopQaStopReason;
+  progress?: BusinessProgressRecord[];
+  preflightFailure?: string;
+  preflightScenario?: z.infer<typeof DesktopQaScenarioSchema>;
+  verifiedCheckpoints?: Set<string>;
+  plannerPermit?: { identity: ModelIdentity; permit: VerificationPermit };
+  verificationPermit?: {
+    identity: ModelIdentity;
+    permit: VerificationPermit;
+    cursor: number;
+    issuedAt: number;
+    healthOnly: boolean;
+    questions: ReturnType<typeof buildBatchVerificationQuestions>;
+  };
+  verificationAttempts?: number;
+  decisionSeq?: number;
+  settleTimeouts?: number;
+  quotaEvents?: number;
+  rateLimitEvents?: number;
+  outerPlanCount?: number;
+  cancelled?: boolean;
   runParams?: { mode: "background"; text: string; decider?: string };
   epoch?: string;
   controlIdentity?: string;
@@ -261,7 +308,7 @@ function scopeFor(holder: Holder, authorizationScope: string) {
 
 function newWorkflow(plan: SemanticPlan, scopeKey: string, policy: DesktopQaSettings) {
   const { settleMs, adaptiveWait, framePollMs, frameTimeoutMs } = policy;
-  return sanitizeWorkflowForStorage({
+  return normalizeWorkflowV3({
     ...plan, scopeKey, schemaVersion: 2, settlePolicy: { settleMs, adaptiveWait, framePollMs, frameTimeoutMs },
     lastDurationMs: null, successCount: 0, failureCount: 0, lastVerifiedAt: null, invalidSteps: [],
   });
@@ -277,9 +324,13 @@ export class DesktopQaCoordinator {
   private readonly legacyChecks: ("first-pass" | "retry-pass" | "failed" | null)[] = [];
   private readonly options: CoordinatorOptions;
   private lastHealth?: FreefallHealthReport;
+  private lastDecisionBackend?: DesktopQaDeciderProvider;
   private lastCheckedAt = 0;
   private lastFailure: DesktopQaHealthSnapshot["blockedReason"] = null;
   private readonly adapter: FreefallAxAdapter;
+  private readonly models: FreefallModelHealthService;
+  private healthGeneration = 0;
+  private readonly stoppedTasks = new Set<string>();
   private readonly store?: WorkflowStore;
   private readonly policy: DesktopQaSettings;
   private readonly clock: () => number;
@@ -304,6 +355,7 @@ export class DesktopQaCoordinator {
     this.options = options;
     this.resources = options.resources ?? new QaResourceLock(options);
     this.metrics = options.metrics ?? new DesktopQaMetrics();
+    this.models = options.modelHealth ?? new FreefallModelHealthService({ now: options.now });
     this.adapter = options.axAdapter ?? unavailableFreefallAxAdapter;
     this.store = options.workflowStore;
     this.policy = options.desktopQA ?? { ...DEFAULT_DESKTOP_QA_SETTINGS, enabled: true };
@@ -332,7 +384,8 @@ export class DesktopQaCoordinator {
         this.queue.shift();
         if (resource.status === "recovering") this.recovery ??= "recovering";
         this.holder = {
-          applicant, resource, controller: new AbortController(), policy: applicant.desktopQA ?? this.policy,
+          applicant, resource, deciderPolicy: applicant.deciderPolicy ?? this.options.getDeciderPolicy?.(),
+          controller: new AbortController(), policy: applicant.desktopQA ?? this.policy,
           queueWaitMs: resource.queueWaitMs, expiresAt: resource.expiresAt, acquiredAt: this.clock(),
           state: createDesktopQaRunState({ ownerAgentId, scenarioId, turnId, generation: ++this.generation, leaseToken: randomUUID() }),
         };
@@ -360,6 +413,10 @@ export class DesktopQaCoordinator {
       this.recovery ??= "recovering";
     }
     if (this.holder) {
+      const { state, pending } = this.holder;
+      if (pending || state.intervention === "awaiting-confirmation" || state.intervention === "confirmation-denied" ||
+          Object.values(state.stepProgress).includes("unknown")) this.guardRepeatedTask(this.holder);
+      this.cancelPermit(this.holder);
       this.sample(this.holder, this.holder.verification);
       if (this.holder.state.intervention !== "none" || this.holder.state.submissions && !this.holder.terminalSeq)
         this.recovery ??= "recovering";
@@ -367,11 +424,12 @@ export class DesktopQaCoordinator {
     }
     this.healthEpoch++;
     this.options.health?.clearCache();
-    this.lastHealth = undefined;
+    this.lastCheckedAt = -Infinity;
     this.holder = undefined;
   }
 
-  private held({ state, expiresAt, canonicalId }: Holder) {
+  private held(holder: Holder) {
+    const { state, expiresAt, canonicalId } = holder;
     const { leaseToken, generation, scenarioId, turnId, phase, taskId, submissions } = state;
     return {
       status: "held", leaseToken, generation, scenarioId, turnId, expiresAt, renewAfterMs: this.renewAfterMs,
@@ -379,7 +437,10 @@ export class DesktopQaCoordinator {
       executionResult: state.executionResult, submissions, batchCount: state.batchCount, stepProgress: { ...state.stepProgress },
       requestedStrategy: state.requestedStrategy, effectiveStrategy: state.effectiveStrategy, fallbackReason: state.fallbackReason,
       workflowId: state.workflowId, workflowVersion: state.workflowVersion, planDigest: state.planDigest,
-      recovery: this.recovery ?? null,
+      recovery: this.recovery ?? null, targetPhase: holder.targetPhase ?? "unverified",
+      executionPath: holder.executionPath, confirmation: state.confirmation, stopReason: holder.stopReason,
+      rawTaskEvidence: state.rawTaskEvidence, scrollResult: holder.scrollResult,
+      resultStatus: holder.verification?.resultStatus ?? null,
     } as const;
   }
 
@@ -393,6 +454,7 @@ export class DesktopQaCoordinator {
   }
 
   private freeze(holder: Holder) {
+    this.cancelPermit(holder);
     holder.controller.abort();
     holder.state = transitionDesktopQa(holder.state, { type: "user-takeover" }).state;
     this.remember(holder.state);
@@ -461,40 +523,174 @@ export class DesktopQaCoordinator {
     if (!this.options.health || this.disposed || !this.isEnabled()) return;
     const result = await this.options.health.check({ enabled: true, forceRefresh }).catch(() => null);
     if (epoch !== this.healthEpoch || !this.isEnabled() || this.disposed) return;
-    this.lastHealth = result?.status === "checked" ? result : undefined;
+    const health = result?.status === "checked" ? result : undefined;
+    const generation = health?.healthGeneration ?? this.healthGeneration;
+    if (generation < this.healthGeneration) return;
+    if (generation !== this.healthGeneration) {
+      this.healthGeneration = generation;
+      this.lastDecisionBackend = undefined;
+      this.models.setGeneration(generation);
+      const holder = this.holder;
+      if (holder?.healthGeneration !== undefined && holder.healthGeneration !== generation) this.invalidateTarget(holder);
+    }
+    this.lastHealth = health;
     this.lastCheckedAt = this.now();
     return this.lastHealth;
   }
 
   private sameControl(holder: Holder, health: FreefallHealthReport) {
     const { brainPort, brainPid } = health.control;
-    const identity = digest([brainPid, brainPort, health.privateApp]);
+    const identity = digest([brainPid, brainPort, health.runtimeIdentity, health.healthGeneration, health.privateApp]);
+    holder.healthGeneration ??= this.healthGeneration;
     holder.controlIdentity ??= identity;
     return holder.controlIdentity === identity;
   }
 
-  private decider(holder: Holder) {
-    return resolveRunTaskDeciderParam(holder.policy, { geminiConfigured: this.lastHealth?.keys.gemini === "saved",
-      geminiAuthorized: this.options.geminiAuthorized?.() === true });
+  private modelIdentity(service: ModelIdentity["service"], override?: string): ModelIdentity {
+    const h = this.lastHealth;
+    const policy = this.holder?.policy ?? this.options.getPolicy?.() ?? this.policy;
+    const selected = policy[service] === "inherit" ? undefined : policy[service];
+    const lastBackend = h?.lastDecisionBackend?.replace(/^gemini-decision:/, "gemini:");
+    const fallback = service === "decider" ? DesktopQaDeciderProviderSchema.safeParse(lastBackend).data ??
+      this.lastDecisionBackend ?? (h?.control.clientConnected ? "openai:gpt-6-luna" : undefined) : undefined;
+    const spec = (override ?? h?.runtime[service] ?? h?.configured[service] ?? selected ?? fallback ?? "unknown")
+      .replace(/^gemini-decision:/, "gemini:");
+    const [provider, ...rest] = spec.split(":");
+    return { service, provider, model: rest.join(":") || "unknown", healthGeneration: this.healthGeneration };
   }
 
-  async getManagementStatus(workspaceId?: string | null): Promise<DesktopQaStatusOutput> {
-    if (this.disposed || !this.isEnabled()) return { enabled: false };
-    const policy = this.options.getPolicy?.() ?? this.policy;
-    if (!policy.enabled) return { enabled: false };
-    const cached = !!this.lastHealth && this.now() - this.lastCheckedAt < 3000;
-    const h = cached ? this.lastHealth : await this.health();
-    if (this.disposed || !this.isEnabled()) return { enabled: false };
-    const lock = this.getRosterSummary("", workspaceId);
+  private modelSnapshot() {
+    return { decider: this.models.snapshot(this.modelIdentity("decider")),
+      planner: this.models.snapshot(this.modelIdentity("planner")) };
+  }
+
+  private cancelPermit(holder: Holder) {
+    const planner = holder.plannerPermit;
+    if (planner) this.models.cancel(planner.identity, planner.permit);
+    holder.plannerPermit = undefined;
+    const verification = holder.verificationPermit;
+    if (verification) this.models.cancel(verification.identity, verification.permit);
+    holder.verificationPermit = undefined;
+  }
+
+  private invalidateTarget(holder: Holder) {
+    this.cancelPermit(holder);
+    holder.targetPhase = "lost";
+    holder.checkedTarget = false;
+    holder.ax = undefined;
+    holder.axSession = holder.axProcess = holder.targetWindow = holder.transport = holder.initialSignature = undefined;
+    holder.targetRead = holder.visual = holder.exploreRoute = holder.frames = holder.stopEvidence = undefined;
+    holder.preflightSeq = holder.preFrameSeq = holder.settledFrameSeq = holder.boundSeq = holder.terminalSeq = undefined;
+    holder.canonicalId = holder.runParams = undefined;
+    holder.executionPath = "blocked";
+    if (holder.state.submissions || holder.pending) {
+      this.reconcileTask(holder);
+      holder.state = { ...holder.state, taskId: null, boundAtMs: null };
+    } else holder.state = { ...holder.state, phase: "blocked" };
+    holder.pending = undefined;
+  }
+
+  private allowedProviders() {
+    // The Brain checks exact egress specs. Backend aliases are only equivalent for
+    // health attribution, never evidence that a different spelling is allowed.
+    const current = DesktopQaDeciderProviderSchema.safeParse(this.lastHealth?.runtime.decider).data;
+    return this.options.allowedProviders?.() ?? (current ? [current] : []);
+  }
+
+  private geminiAuthorized(policy: ResolvedDesktopQaDeciderPolicy | undefined, allowed = this.allowedProviders()) {
+    return this.options.geminiAuthorized?.() === true || (allowed.includes("gemini:gemini-decision-2") &&
+      policy?.authorizedProviders.includes("gemini:gemini-decision-2") === true);
+  }
+
+  private decider(holder: Holder) {
+    const h = this.lastHealth;
+    const policy = holder.deciderPolicy;
+    const runningDecider = DesktopQaDeciderProviderSchema.safeParse(h?.runtime.decider).data;
+    const primary = holder.policy.decider === "inherit" ? runningDecider : holder.policy.decider;
+    const identity = this.modelIdentity("decider", primary);
+    const configuredProviders = DesktopQaDeciderProviderSchema.options.filter(provider =>
+      provider.startsWith("gemini:") ? h?.keys.gemini === "saved" : h?.keys.openai === "saved");
+    const allowedProviders = this.allowedProviders();
+    const unavailableProviders = DesktopQaDeciderProviderSchema.options.filter(provider =>
+      this.models.blocked(this.modelIdentity("decider", provider)));
+    const health = {
+      geminiConfigured: h?.keys.gemini === "saved",
+      geminiAuthorized: this.geminiAuthorized(policy, allowedProviders),
+      runningDecider, configuredProviders, allowedProviders, unavailableProviders, submitted: !!holder.state.submissions,
+      primaryState: this.models.blocked(identity) ? this.models.snapshot(identity).state : undefined,
+    };
+    if (holder.policy.decider === "gemini:gemini-decision-2" && !health.geminiConfigured &&
+        !this.models.blocked(this.modelIdentity("decider"))) {
+      return { params: {}, fallbackReason: "gemini-not-configured" };
+    }
+    return resolveRunTaskDeciderParam(holder.policy, health, policy);
+  }
+
+  rosterDiagnostics() {
+    const holder = this.holder;
+    const layers = executionCapabilities(holder?.checkedTarget && holder.ax ? holder.ax : emptyAx, !!holder?.exploreRoute);
+    const models = this.modelSnapshot();
+    return { ...layers, executionPath: holder?.executionPath ?? layers.executionPath,
+      modelHealth: { planner: models.planner.state, decider: models.decider.state } };
+  }
+
+  async getStatus({ workspaceId, detailVersion }: DesktopQaStatusInput = {}) {
+    return this.getManagementStatus(workspaceId, detailVersion);
+  }
+
+  async refreshDiagnostics(input: RefreshDesktopQaInput = { scope: "diagnostics" }): Promise<RefreshDesktopQaOutput> {
+    const { scope, workspaceId } = input;
+    const disabled = (): RefreshDesktopQaOutput => ({ ok: false, enabled: false, scope, refreshedAt: this.now(),
+      recheckState: "not_requested", message: "disabled", error: "disabled" });
+    if (this.disposed || !this.isEnabled() || !(this.options.getPolicy?.() ?? this.policy).enabled) return disabled();
+    const health = await this.health(true);
+    if (this.disposed || !this.isEnabled()) return disabled();
+    if (!health) return { ok: false, enabled: true, scope, refreshedAt: this.now(),
+      recheckState: scope === "diagnostics" ? "not_requested" : "unavailable", message: "refresh_failed", error: "unavailable" };
+    const status = await this.getManagementStatus(workspaceId, 2);
+    if (!status.enabled) return disabled();
+    return { ok: true, enabled: true, scope, refreshedAt: this.now(), recheckState: "not_requested",
+      message: "diagnostics_refreshed", error: null, status };
+  }
+
+  async recheckModelHealth(input: RefreshDesktopQaInput = { scope: "model_recheck" }): Promise<RefreshDesktopQaOutput> {
+    const result = await this.refreshDiagnostics(input);
+    if (!result.ok || input.scope !== "model_recheck") return result;
+    const current = this.modelIdentity("decider");
+    const planner = this.modelIdentity("planner");
+    const spec = current.provider + ":" + current.model;
+    const unavailable = (error: RefreshDesktopQaOutput["error"]): RefreshDesktopQaOutput =>
+      ({ ...result, ok: false, message: "unavailable", recheckState: "unavailable", error });
+    const check = (identity: ModelIdentity): RefreshDesktopQaOutput => {
+      const recheckState = this.models.recheck(identity);
+      if (recheckState === "unavailable") return unavailable("unavailable");
+      const { state } = this.models.snapshot(identity);
+      const error = state === "available" || state === "local_fallback" ? "unavailable" : state;
+      return { ...result, ok: recheckState === "pending_authorized_check", message: recheckState, recheckState,
+        error: recheckState === "still_blocked" ? error : null };
+    };
+    if (input.service === "planner") {
+      if (input.provider && input.provider !== planner.provider + ":" + planner.model) return unavailable("not_authorized");
+      return check(planner);
+    }
+    // "all" checks both blocked services independently. A specific provider only authorizes that model.
+    const plannerCheck = input.service === "all" && !input.provider && this.models.blocked(planner) ? check(planner) : undefined;
+    if (plannerCheck && !this.models.blocked(current)) return plannerCheck;
+    if (input.provider === "gemini:gemini-decision-2" && this.lastHealth?.keys.gemini !== "saved")
+      return unavailable("not_configured");
+    if (input.provider && input.provider !== spec) return unavailable("not_authorized");
+    if (!DesktopQaDeciderProviderSchema.safeParse(spec).success) return unavailable("unavailable");
+    if (this.lastHealth?.keys[current.provider === "openai" ? "openai" : "gemini"] === "not-configured")
+      return unavailable("not_configured");
+    const deciderCheck = check(current);
+    return plannerCheck && !plannerCheck.ok ? plannerCheck : deciderCheck;
+  }
+
+  private snapshot(policy: DesktopQaSettings, cached: boolean, lastBackend?: string | null): DesktopQaHealthSnapshot {
+    const h = this.lastHealth;
     const holder = this.holder;
     const ready = h?.readiness;
     const platform = detectHostPlatform();
-    const summary = this.metrics.summary();
-    const last = summary.recentRuns[0];
-    const legacy = this.legacyChecks.slice(-summary.sampleCount);
-    const rate = (value: number | null, extra: number) => !summary.sampleCount || value === null ? null :
-      (Math.round(value * summary.sampleCount) + extra) / summary.sampleCount;
-    const outcome = legacy.at(-1) ? "missing" : last?.taskOutcome;
     const permission = (value?: boolean | null) => value == null ? "unknown" : value ? "granted" : "denied";
     const planner = DesktopQaPlannerSchema.safeParse(h?.runtime.planner).data;
     const backend = (value?: string | null) => value ? DecisionBackendSchema.safeParse(value).data ?? "other" : null;
@@ -505,8 +701,10 @@ export class DesktopQaCoordinator {
       source: h ? cached ? "cached" : "live" : "unavailable", installed: !!h?.installation.installed,
       appVersion: h?.installation.version && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(h.installation.version) ? h.installation.version : null,
       build: h?.installation.build && /^\d{1,10}$/.test(h.installation.build) ? h.installation.build : null,
-      freefallRunning: !!h?.control.clientConnected, brainOnline: !!h?.control.brainOnline,
-      clientConnected: !!h?.control.clientConnected, mcpAvailable: !!holder?.transport, routeVerified: !!holder?.transport,
+      freefallRunning: Boolean(h?.control.appProcessRunning ?? h?.control.clientConnected), brainOnline: !!h?.control.brainOnline,
+      clientConnected: !!h?.control.clientConnected, routeVerified: !!holder?.transport,
+      mcpAvailable: holder ? !!holder.transport :
+        blockedReason === null && !!h?.control.clientConnected && h.control.mcpPortMatches !== false,
       mode: h?.mode ?? "unknown", screenRecording: permission(ready?.screenRecording), accessibility: permission(ready?.accessibility),
       microphone: permission(ready?.microphone === "allowed" ? true : ready?.microphone === "denied" ? false : null),
       talkShortcut: !ready ? "unknown" : ready.talkShortcutProblem ? "conflict" : "available",
@@ -515,14 +713,65 @@ export class DesktopQaCoordinator {
       privateBinding: targetVerified ? "verified" : "unverified", targetVerified, frameAvailable: !!holder?.initialSignature,
       configuredPlanner: policy.planner, runningPlanner: planner ?? (h?.runtime.planner ? "other" : null),
       configuredDecider: policy.decider, runningDecider: backend(h?.runtime.decider),
-      decisionBackend: backend(last?.decisionBackend ?? h?.lastDecisionBackend),
-      geminiConfigured: h?.keys.gemini === "saved", geminiAuthorized: this.options.geminiAuthorized?.() === true,
-      axCapabilities: targetVerified && holder?.ax ? holder.ax : emptyAx, axAdapterAvailable: false, blockedReason,
+      decisionBackend: backend(lastBackend ?? h?.lastDecisionBackend),
+      geminiConfigured: h?.keys.gemini === "saved",
+      geminiAuthorized: this.geminiAuthorized(holder?.deciderPolicy ?? this.options.getDeciderPolicy?.()),
+      axCapabilities: targetVerified && holder?.ax ? holder.ax : emptyAx,
+      axAdapterAvailable: targetVerified && !!holder?.ax?.officialTableExecutionAvailable, blockedReason,
     };
-    return DesktopQaStatusOutputSchema.parse({ enabled: true, health,
+    return health;
+  }
+
+  private diagnostics(health: DesktopQaHealthSnapshot): DesktopQaStatusV2 {
+    const h = this.lastHealth;
+    const installation = h?.installationIdentity;
+    const diagnosticAt = Date.parse(h?.diagnosticCheckedAt ?? "");
+    const exploreReady = health.blockedReason === null && health.installed && health.clientConnected && health.mode !== "dry-run";
+    const layers = resolveAxExecutionCapabilities(health.axCapabilities, exploreReady);
+    const latest = this.metrics.latest();
+    return {
+      cliVersion: installation?.cliVersion ?? null, coreVersion: installation?.coreVersion ?? null,
+      diagnosticCheckedAt: Number.isFinite(diagnosticAt) && diagnosticAt >= 0 ? diagnosticAt : null,
+      clientRestarted: h?.restartDetected, clientUpgraded: h?.upgradeDetected, readerAxTrusted: h?.readerAxTrusted ?? null,
+      versionMismatch: [installation?.cliVersion, installation?.coreVersion].some(v => v && health.appVersion && v !== health.appVersion),
+      actualDecisionBackend: health.decisionBackend, modelHealth: this.modelSnapshot(), frameHealth: this.holder?.frameHealth,
+      targetPhase: this.holder?.targetPhase ?? "unverified", axFailureReason: this.holder?.pixelFailure ?? null,
+      executionCapabilities: health.targetVerified && this.holder?.executionPath ?
+        { ...layers, executionPath: this.holder.executionPath } : layers,
+      resultStatus: latest?.resultStatus.value ?? null,
+      counts: latest ? { outerPlanCount: latest.outerPlanCount.value, freefallInternalPlanTurns: latest.plannerTurns.value,
+        batchCount: latest.batchCount.value, settleTimeouts: latest.settleTimeouts.value, decisionTimeouts: latest.decisionTimeouts.value,
+        riskTimeouts: latest.riskTimeouts.value, noProgressStreak: latest.noProgressStreak.value,
+        confirmationCount: latest.confirmationCount.value, observedConfirmationCount: latest.observedConfirmationCount.value,
+        quotaEvents: latest.quotaEvents.value, rateLimitEvents: latest.rateLimitEvents.value } : undefined,
+    };
+  }
+
+  async getManagementStatus(workspaceId?: string | null, detailVersion: 1 | 2 = 1): Promise<DesktopQaStatusOutput> {
+    if (this.disposed || !this.isEnabled()) return { enabled: false };
+    const policy = this.options.getPolicy?.() ?? this.policy;
+    if (!policy.enabled) return { enabled: false };
+    const cached = !!this.lastHealth && this.now() - this.lastCheckedAt < 3000;
+    if (!cached) await this.health();
+    if (this.disposed || !this.isEnabled()) return { enabled: false };
+    const lock = this.getRosterSummary("", workspaceId);
+    const holder = this.holder;
+    const summary = this.metrics.summary();
+    const last = summary.recentRuns[0];
+    const legacy = this.legacyChecks.slice(-summary.sampleCount);
+    const rate = (value: number | null, extra: number) => !summary.sampleCount || value === null ? null :
+      (Math.round(value * summary.sampleCount) + extra) / summary.sampleCount;
+    const outcome = legacy.at(-1) ? "missing" : last?.taskOutcome;
+    const health = this.snapshot(policy, cached, last?.decisionBackend);
+    const v2 = detailVersion === 2 ? this.diagnostics(health) : undefined;
+    if (!v2) {
+      const { executionPath, semanticDiscoveryAvailable, officialTableExecutionAvailable, pixelExecutionAvailable, ...legacyAx } = health.axCapabilities;
+      health.axCapabilities = legacyAx;
+    }
+    return DesktopQaStatusOutputSchema.parse({ enabled: true, health, ...(v2 ? { v2 } : {}),
       lock: { ...lock, waitMs: holder?.queueWaitMs ?? null },
       metrics: policy.performanceReport ? {
-        sampleCount: summary.sampleCount,
+        ...(v2 ? { ...v2.counts, lastResultStatus: v2.resultStatus } : {}), sampleCount: summary.sampleCount,
         successRate: rate(summary.passRate, legacy.filter(v => v === "first-pass" || v === "retry-pass").length),
         firstAttemptPassRate: rate(summary.firstAttemptPassRate, legacy.filter(v => v === "first-pass").length),
         p50Ms: summary.p50TotalMs, p95Ms: summary.p95TotalMs, operationToVisibleP50Ms: summary.p50OperationToVisibleMs,
@@ -532,27 +781,168 @@ export class DesktopQaCoordinator {
       } : null });
   }
 
+  private inspectFrame(holder: Holder, call: OfficialCall) {
+    const data = call.output as { seq?: number; label?: string; held?: boolean; privacy_masked?: boolean;
+      mask_covers_assertion?: boolean; empty_capture?: boolean } | null;
+    const h = this.lastHealth;
+    const signal: FrameHealthSignal = {
+      held: data?.held === true, connected: h?.control.clientConnected ?? undefined, targetBound: holder.checkedTarget,
+      image: call.imageDigest ? "valid" : data?.empty_capture === true ? "empty" : call.imagePresent ? "[image]" : undefined,
+      screenRecording: h?.readiness.screenRecording === false ? "denied" : "unknown",
+      permissionFresh: h?.readiness.freshness === "fresh", recentRealFrame: !!call.imageDigest,
+      frameSeq: data?.seq, previousSeq: holder.preFrameSeq,
+      contentStable: !!call.imageDigest && call.imageDigest === holder.initialSignature,
+      trustedMask: data?.privacy_masked === true, coversAssertion: data?.mask_covers_assertion,
+    };
+    const diagnostic = classifyFrameHealth(signal);
+    if (diagnostic.state === "privacy_masked") {
+      holder.maskedFrameSeq = Math.max(holder.maskedFrameSeq ?? -1, data?.seq ?? -1);
+    } else if (holder.maskedFrameSeq !== undefined) {
+      const fresh = observedFrame(call);
+      if (signal.image !== "valid" || !fresh || fresh.frameSeq <= holder.maskedFrameSeq || diagnostic.affectsAssertion) return;
+      holder.maskedFrameSeq = undefined;
+    }
+    if (diagnostic.state !== "unknown" || !diagnostic.affectsAssertion || !holder.frameHealth?.affectsAssertion)
+      holder.frameHealth = diagnostic;
+  }
+
+  private pause(holder: Holder, data?: unknown) {
+    const prompt = data as { action?: string; field?: string; duplicate_send?: boolean;
+      repeated_message?: boolean; sensitive?: boolean } | undefined;
+    const category = classifyConfirmationCategory({ action: prompt?.action, field: prompt?.field,
+      duplicateSend: prompt?.duplicate_send === true, repeatedMessage: prompt?.repeated_message === true,
+      sensitive: prompt?.sensitive === true });
+    this.cancelPermit(holder);
+    holder.state = transitionDesktopQa(holder.state, { type: "record-intervention", intervention: "awaiting-confirmation",
+      category, verifiedCheckpoints: [...(holder.verifiedCheckpoints ?? [])].map(id => ({ id, sensitive: false })) }).state;
+    return { ...denied("awaiting-confirmation"), phase: holder.state.phase, confirmation: holder.state.confirmation,
+      resultStatus: "blocked_by_confirmation", canResubmit: false };
+  }
+
+  private async readTarget(holder: Holder, bundleId: string) {
+    const reader = this.options.reader;
+    if (!reader) return;
+    const read = await reader.readTree({ bundleId }).catch(() => null);
+    if (holder !== this.holder || holder.controller.signal.aborted || holder.targetPhase === "lost") return;
+    holder.targetRead = read ?? undefined;
+    const tree = read?.tree;
+    const process = read?.pid && read.launchTime ? formatProcessIdentity(read.pid, read.launchTime) : undefined;
+    const window = read?.windowIdentity ?? tree?.window.windowIdentity;
+    if (read?.failureReason === "target-process-changed" || read && read.bundleId !== bundleId ||
+        holder.targetPhase === "ready" && !read?.targetValidated ||
+        holder.targetBundle && holder.targetBundle !== bundleId ||
+        holder.axProcess && holder.axProcess !== process || holder.targetWindow && holder.targetWindow !== window) {
+      this.invalidateTarget(holder);
+      return;
+    }
+    if (process) holder.axProcess = process;
+    if (window) holder.targetWindow = window;
+    holder.targetBundle = bundleId;
+    return read;
+  }
+
+  private async targetReadiness(holder: Holder, input: DesktopQaIdentity, preflight: Preflight,
+      scenario?: z.infer<typeof DesktopQaScenarioSchema>, launchIfNeeded = false) {
+    const target = scenario?.target ?? holder.state.scenario?.target;
+    const bundleId = preflight.bundleId ?? target?.bundleId ?? holder.targetBundle;
+    if (this.options.reader && !bundleId) {
+      this.invalidateTarget(holder);
+      return denied("target-unavailable");
+    }
+    const authorized = !!target && target.privateModeBound && target.appName === preflight.appName &&
+      (!target.bundleId || bundleId === target.bundleId);
+    const read = bundleId && this.options.reader ? await this.readTarget(holder, bundleId) : undefined;
+    if (!this.active(holder, input)) return denied("invalid-lease");
+    if (holder.targetPhase === "lost") return denied("target-unavailable");
+    // Older hosts can supply a verified Private observation without a native reader. It can
+    // support Explore, never a launch, invented PID or pixel binding.
+    if (!this.options.reader) {
+      holder.targetPhase = holder.checkedTarget ? "ready" : "unverified";
+      return;
+    }
+    const missing = read?.failureReason === "target-not-running";
+    const running = missing ? false : read?.pid && read.launchTime ? true : undefined;
+    holder.targetCheckAt ??= this.clock();
+    const result = evaluateTargetReadiness({ phase: holder.targetPhase, mode: preflight.mode, authorized,
+      privateModeBound: preflight.privateModeBound, connected: !!preflight.clientConnected, leaseValid: true,
+      otherTaskActive: !!preflight.activeTaskIds.length, unknownPendingCommands: preflight.unknownPendingCommands,
+      running, pid: read?.pid ?? undefined, windowBound: read?.targetValidated && holder.checkedTarget,
+      pageMatches: !target?.pageIdentifier || target.pageIdentifier === preflight.pageIdentifier,
+      markerMatches: target?.syntheticMarker === preflight.syntheticMarker,
+      launchAllowed: launchIfNeeded && !!this.lastHealth && preflight.dryRun === false && preflight.freefallRunning === true &&
+        missing && !holder.state.scenario && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,79}$/u.test(preflight.appName),
+      launchAttempted: !!holder.launch, elapsedMs: this.clock() - holder.targetCheckAt,
+    });
+    holder.targetPhase = result.phase;
+    if (result.allowInput && (!holder.launch || holder.launch.confirmed)) {
+      holder.targetCheckAt = undefined;
+      return;
+    }
+    holder.checkedTarget = false;
+    if (result.allowOpen) {
+      const command = "open " + preflight.appName;
+      holder.launch = { command, seq: holder.preflightSeq!, confirmed: false };
+      this.remember(holder.state);
+      return { status: "launching", targetPhase: result.phase, endsBatch: true, allowInput: false, allowForeground: false,
+        freefallActParams: { lines: [command] } } as const;
+    }
+    if (result.phase === "lost") this.invalidateTarget(holder);
+    return { ...denied(result.reason ?? "target-not-ready"), targetPhase: result.phase,
+      resultStatus: result.phase === "blocked" || result.phase === "lost" ? "target_unavailable" : null,
+      allowInput: false, allowOpen: false, endsBatch: true };
+  }
+
   // Only the daemon supplies the trace. Agents cannot submit task records, receipt strings,
   // backend names or fabricated probabilities as execution evidence.
-  async precheck(input: DesktopQaIdentity, preflight: Preflight, trace?: TraceRead) {
+  async precheck(input: DesktopQaIdentity, preflight: Preflight, trace?: TraceRead,
+    scenario?: z.infer<typeof DesktopQaScenarioSchema>, launchIfNeeded = false) {
+    const holder = this.match(input);
+    if (!holder) return denied("invalid-lease");
+    if (scenario && scenario.scenarioId !== holder.state.scenarioId) return denied("scenario-mismatch");
+    holder.preflightScenario ??= scenario;
+    if (holder.launch && scenario && !isDeepStrictEqual(holder.preflightScenario, scenario)) return denied("scenario-changed");
+    if (preflight.userTakeover) { this.freeze(holder); return denied("user-takeover"); }
+    if (holder.busy) return denied("plan-locked");
+    holder.busy = true;
+    try {
+      const issue = await this.checkRoute(input, preflight, trace, scenario, launchIfNeeded);
+      holder.preflightFailure = issue?.status === "blocked" ? issue.reason : undefined;
+      return issue;
+    } finally {
+      holder.busy = false;
+    }
+  }
+
+  private async checkRoute(input: DesktopQaIdentity, preflight: Preflight, trace?: TraceRead,
+    scenario?: z.infer<typeof DesktopQaScenarioSchema>, launchIfNeeded = false) {
     const holder = this.match(input);
     if (!holder) return denied("invalid-lease");
     if (holder.state.phase === "user-takeover") return denied("user-takeover");
     if (!this.active(holder, input)) return denied("invalid-lease");
     if (preflight.userTakeover) { this.freeze(holder); return denied("user-takeover"); }
-    if (preflight.label === "Waiting for you") {
-      holder.state = transitionDesktopQa(holder.state, { type: "record-intervention", intervention: "awaiting-confirmation" }).state;
-      return denied("awaiting-confirmation");
+    if (preflight.label === "Waiting for you") return this.pause(holder);
+    if (scenario && this.stoppedTasks.has(this.taskKey(holder, scenario))) {
+      return { ...denied("reconciliation-required"), canResubmit: false };
+    }
+    if (holder.targetPhase === "lost" || holder.targetPhase === "blocked") return denied("target-unavailable");
+    if (holder.targetBundle && preflight.bundleId !== holder.targetBundle) {
+      this.invalidateTarget(holder);
+      return denied("target-unavailable");
     }
     if (holder.state.intervention !== "none") return denied(holder.state.intervention);
-    if (holder.busy || holder.state.submissions || holder.verification) return denied("plan-locked");
+    if (holder.state.submissions || holder.verification) return denied("plan-locked");
     if (this.options.health) {
-      const health = await this.health();
+      const health = await this.health(true);
       if (!this.active(holder, input)) return denied("invalid-lease");
       const failure = healthBlock(health);
-      if (failure || !health) return denied(failure ?? "freefall-unavailable");
+      if (failure || !health) {
+        if (holder.checkedTarget) this.invalidateTarget(holder);
+        return denied(failure ?? "freefall-unavailable");
+      }
+      if (this.holder?.targetPhase === "lost") return denied("target-unavailable");
       if (health.control.activeTaskCount !== 0) return denied("external-task-active");
-      if (![preflight.bundleId, preflight.appName].some(name => name?.trim() && name === health.privateApp)) {
+      if (![preflight.bundleId ?? scenario?.target.bundleId, preflight.appName].some(name => name?.trim() && name === health.privateApp)) {
+        if (holder.checkedTarget) this.invalidateTarget(holder);
         return denied("target-mismatch");
       }
       if (!this.sameControl(holder, health)) return this.reconcileTask(holder);
@@ -561,15 +951,39 @@ export class DesktopQaCoordinator {
     if (!trace) return block("refetch-failed");
     if ("traceReason" in trace) return block(trace.traceReason);
     if (holder.epoch && trace.epoch !== holder.epoch) return block("epoch-mismatch");
+    const invalidPrecheck = (call: OfficialCall) => call.transport !== holder.transport ||
+      !["freefall_tasks", "freefall_observe"].includes(call.name);
+    const launch = holder.launch;
+    if (launch && !launch.confirmed) {
+      const calls = trace.calls.filter(call => call.seq > launch.seq);
+      const actions = calls.filter(call => call.name === "freefall_act");
+      const action = actions[0];
+      if (actions.length > 1 || calls.some(call => (!action || call.seq < action.seq) && invalidPrecheck(call))) {
+        return this.reconcileTask(holder);
+      }
+      if (actions.length === 0) {
+        if (this.clock() - holder.targetCheckAt! < DEFAULT_LAUNCH_TIMEOUT_MS) return denied("launch-pending");
+        this.invalidateTarget(holder);
+        return { ...denied("launch-timeout"), resultStatus: "target_unavailable", canResubmit: false };
+      }
+      const expected = [launch.command];
+      if (action.failed || action.transport !== holder.transport ||
+          !isDeepStrictEqual(action.input, { lines: expected }) ||
+          parseOfficialActReceipt(expected, action.output).status !== "executed") {
+        holder.stopReason = "open_not_found";
+        this.invalidateTarget(holder);
+        return denied("target-unavailable");
+      }
+      launch.confirmed = true;
+      holder.preflightSeq = action.seq;
+    }
     if (holder.preflightSeq !== undefined && (trace.cursor < holder.preflightSeq || trace.calls.some(call =>
-        call.seq > holder.preflightSeq! && (call.transport !== holder.transport ||
-          !["freefall_tasks", "freefall_observe", "freefall_decide"].includes(call.name))))) {
+        call.seq > holder.preflightSeq! && invalidPrecheck(call)))) {
       return this.reconcileTask(holder);
     }
     const last = trace.calls.at(-1);
     if ((last?.output as { label?: string } | null)?.label === "Waiting for you") {
-      holder.state = transitionDesktopQa(holder.state, { type: "record-intervention", intervention: "awaiting-confirmation" }).state;
-      return denied("awaiting-confirmation");
+      return this.pause(holder, last?.output);
     }
     if (!last) return block("no-freefall-calls");
     if (last.name !== "freefall_observe") return block("last-call-not-observe");
@@ -597,10 +1011,14 @@ export class DesktopQaCoordinator {
     holder.checkedTarget = preflight.targetBound === true && preflight.privateModeBound === true &&
       preflight.freefallRunning === true && preflight.clientConnected === true && preflight.dryRun === false;
     holder.startupMs ??= this.clock() - holder.acquiredAt;
+    const issue = await this.targetReadiness(holder, input, preflight, scenario, launchIfNeeded);
+    if (issue) return issue;
+    this.inspectFrame(holder, last);
+    if (holder.frameHealth?.state === "stream_interrupted") return denied("invalid-frame");
   }
 
   async axAdapterAvailable() {
-    if (this.options.pixelMapping || !this.isEnabled()) return false;
+    if (!this.isEnabled()) return false;
     const probe = await this.adapter.probe().catch(() => null);
     return Boolean(probe?.available && probe.sameSessionConsistent && probe.axAdapterReady &&
       probe.sameSessionBound && probe.tableConsistentOnSubmit);
@@ -621,16 +1039,22 @@ export class DesktopQaCoordinator {
     if (preflight.userTakeover) this.freeze(holder);
     if (holder.busy || holder.state.scenario) return denied("plan-locked");
     if (this.options.health && !holder.checkedTarget) return denied("route-unverified");
+    if (holder.state.intervention !== "none") return denied(holder.state.intervention);
+    holder.outerPlanCount = (holder.outerPlanCount ?? 0) + 1;
     const planningAt = this.clock();
     const policy = holder.policy;
     const target = input.workflowTarget ?? semanticPlan;
-    let check = validateDesktopQaPreflight(scenario, preflight);
+    const bundleId = preflight.bundleId ?? holder.targetBundle;
+    let check = validateDesktopQaPreflight(scenario, { ...preflight, bundleId });
     const targetsDisagree = input.workflowTarget && semanticPlan && !matchesTarget(input.workflowTarget, semanticPlan);
-    if (target && (targetsDisagree || target.channel !== scenario.target.channel || target.bundleId !== preflight.bundleId ||
+    if (target && (targetsDisagree || target.channel !== scenario.target.channel || target.bundleId !== bundleId ||
         target.appVersion !== scenario.target.appVersion || target.pageSignature !== preflight.pageIdentifier)) {
       check = { ready: false, blocked: "target-mismatch" };
     }
-    if (!check.ready && check.blocked === "external-task-active") this.recovery = "waiting-external";
+    if (!check.ready) {
+      holder.preflightFailure = check.blocked;
+      if (check.blocked === "external-task-active") this.recovery = "waiting-external";
+    }
     const scopeKey = scopeFor(holder, scenario.authorizationScope);
     holder.busy = true;
     holder.startedAt = this.now();
@@ -643,30 +1067,41 @@ export class DesktopQaCoordinator {
           policy.batchActions && policy.preferAccessibility
         ? await this.adapter.probe(target).catch(() => null) : null;
       if (!preflight.userTakeover && !this.active(holder, input)) return denied("invalid-lease");
-      if (check.ready && policy.preferAccessibility && this.options.reader && preflight.bundleId && holder.checkedTarget) {
-        const read = await this.options.reader.readTree({ bundleId: preflight.bundleId }).catch(() => null);
-        if (!this.active(holder, input)) return denied("invalid-lease");
-        holder.ax = { ...emptyAx, axTrusted: read?.axTrusted === true,
-          semanticTreeAvailable: !!read?.semanticTreeAvailable, targetValidated: !!read?.targetValidated,
-          failureReason: !read ? "probe-failed" : read.failureReason ?? "mapping-unavailable" };
-        if (read?.tree && read.targetValidated) holder.axProcess = read.tree.pid + ":" + read.tree.launchTime;
-      }
-      const proof = probe?.available && probe.sameSessionConsistent ? probe : undefined;
-      const capabilities = validateScopedFreefallCapabilities(discovery, proof);
-      if (this.options.pixelMapping && !(holder.ax?.axTrusted && holder.ax.targetValidated && holder.ax.semanticTreeAvailable))
-        capabilities.fastActReady = false;
       const supplied = semanticPlan && newWorkflow(semanticPlan, scopeKey, policy);
       const workflow = supplied ?? cached;
+      const needsPixel = workflow?.steps.some(step => step.operation === "scroll");
+      const official = !needsPixel && probe?.available && probe.sameSessionConsistent ? probe : undefined;
+      const pixel = !official && check.ready && target && policy.strategy !== "explore" && policy.batchActions &&
+          policy.preferAccessibility && this.options.pixelAdapter
+        ? await this.options.pixelAdapter.snapshot(target, preflight.frameSeq, holder.controller.signal) : undefined;
+      if (!this.active(holder, input) || this.holder?.targetPhase === "lost") return denied("invalid-lease");
+      const proof = official ?? (pixel?.ok ? pixel.snapshot.proof : undefined);
+      const capabilities = validateScopedFreefallCapabilities(discovery, proof);
+      holder.pixelFailure = pixel && !pixel.ok ? pixel.reason : undefined;
+      if (pixel?.ok) holder.displayIdentity = pixel.snapshot.capture.expected.displayIdentity;
+      const read = holder.targetRead;
+      const semantic = !!read?.semanticTreeAvailable && read.readerAxTrusted !== false && !read.tree?.truncated;
+      holder.ax = proof?.axCapabilities ?? (capabilities.officialTableExecutionAvailable
+        ? { ...emptyAx, axTrusted: true, semanticTreeAvailable: true, targetValidated: true,
+            freefallElementTableAvailable: true, fastExecutionAvailable: true, failureReason: null }
+        : { ...emptyAx, axTrusted: !!read?.axTrusted, semanticTreeAvailable: semantic,
+            targetValidated: !!read?.targetValidated, failureReason: read?.failureReason ?? "ax-table-unavailable" });
+      // The legacy flag lives on the enclosing health object, not in the strict capability schema.
+      const { axAdapterAvailable: _legacy, ...ax } = executionCapabilities(holder.ax, capabilities.exploreReady);
+      holder.ax = { ...holder.ax, ...ax };
       const matches = !!workflow && matchesSteps(workflow, scenario);
       const equivalent = cached && (!supplied ||
-        digest(SemanticPlanSchema.parse(semanticPlan)) === digest(this.semanticPart(cached)));
+        isDeepStrictEqual(this.semanticPart(supplied), this.semanticPart(cached)));
       const workflowVerified = !!(matches && cached && equivalent && cached.successCount && cached.lastVerifiedAt !== null &&
         !cached.invalidSteps.length);
       const selection = selectDesktopQaStrategy({
         desktopQA: policy, capabilities, preflight: check, validSemanticPlan: matches, workflowVerified,
         workflowInvalid: !!cached && (!equivalent || !matches || cached.invalidSteps.length > 0),
       });
+      if (holder.pixelFailure && selection.fallbackReason === "ax-table-unavailable") selection.fallbackReason = holder.pixelFailure;
       const { requestedStrategy, effectiveStrategy, fallbackReason } = selection;
+      holder.executionPath = selection.executionPath;
+      holder.ax.executionPath = selection.executionPath;
       holder.workflowTarget = target;
       holder.workflow = matches ? (workflowVerified ? cached! : workflow!) : undefined;
       const route = effectiveStrategy === "fast" ? capabilities.fastRoute : capabilities.exploreRoute;
@@ -688,7 +1123,10 @@ export class DesktopQaCoordinator {
       if (!this.confirmIdle(holder)) return denied("invalid-lease");
       holder.planningMs = this.clock() - planningAt;
       return {
-        runTaskDecider: this.decider(holder), axCapabilities: holder.ax ?? emptyAx,
+        recheckPending: this.models.pendingRecheck(this.modelIdentity("decider")),
+        runTaskDecider: this.decider(holder), axCapabilities: holder.ax, axAdapterAvailable: capabilities.axAdapterAvailable,
+        targetPhase: holder.targetPhase ?? "unverified", axFailureReason: holder.pixelFailure,
+        ...checkWorkflowParameters(holder.workflow?.steps ?? []),
         status: "planned", ...selection, planDigest: holder.state.planDigest, routeId: route?.routeId,
         sessionIdentity: route?.sessionIdentity,
         questions: buildBatchVerificationQuestions(scenario.checkpoints.at(-1)!.requiredEvidence),
@@ -721,51 +1159,31 @@ export class DesktopQaCoordinator {
       return { ...denied(reason), stepId };
     }
     holder.state = next.state;
+    if (fallback) holder.executionPath = "explore";
     return { status: fallback ? "fallback" : "relocate", reason, stepId,
       remaining: remainingDesktopQaSteps(holder.state).map((step) => step.id), effectiveStrategy: holder.state.effectiveStrategy };
   }
 
-  // Pixel execution is opt-in for a trusted capture provider with real frame geometry.
-  // Reject constraints the local reader cannot prove. Re-read before every batch.
-  private async pixelBatch(holder: Holder, steps: ReusableQaWorkflow["steps"], binding: AxTableBinding, params: AxParameters) {
-    const failure = (stepId: string) => ({ ok: false, reason: "mapping-unverified", stepId } as const);
-    const read = await this.options.reader?.readTree({ bundleId: binding.targetBundleId }).catch(() => null);
-    const tree = read?.tree;
-    if (!tree || !read?.axTrusted || !read.targetValidated || !read.semanticTreeAvailable ||
-        tree.bundleId !== binding.targetBundleId || tree.pid + ":" + tree.launchTime !== binding.processIdentity ||
-        tree.launchTime === null || tree.truncated || holder.controller.signal.aborted) return failure(steps[0].id);
-    const context = await this.options.pixelMapping!(tree, binding, holder.controller.signal).catch(() => null);
-    if (!context || !tree.window.position || !tree.window.size ||
-        !isDeepStrictEqual(context.targetWindow, { ...tree.window.position, ...tree.window.size })) return failure(steps[0].id);
-    const targets = new Map<string, JpegTarget>();
-    const actions: SafeActStep[] = [];
-    const groups: string[][] = [];
-    for (const step of steps) {
-      const l = step.semanticLocator;
-      if (l.window || l.hierarchyPath || l.isModal != null || l.placeholder || l.ancestor || l.relativePosition ||
-          step.verificationStatus === "pending-recovery" || step.verificationStatus === "failed") return failure(step.id);
-      const match = findSemanticControl(tree, { identifier: l.axIdentifier, role: l.role, title: l.title, label: l.label });
-      if (match.status !== "matched") return failure(step.id);
-      const c = match.control;
-      if (c.role !== l.role || l.axIdentifier && c.identifier !== l.axIdentifier ||
-          l.isOverlay != null && l.isOverlay !== c.overlay || l.title && l.title !== c.title ||
-          l.label && l.label !== c.title && l.label !== c.description) return failure(step.id);
-      const point = resolveSafeJpegTarget({ ...c, secure: false }, context); // reader excludes all secure controls
-      if (!point.ok) return failure(step.id);
-      targets.set(step.id, point);
-      if (step.operation === "type") {
-        const matches = params.filter(p => p.ref === step.parameterRef);
-        if (matches.length !== 1) return { ok: false, reason: "invalid_parameter", stepId: step.id } as const;
-        actions.push({ kind: "type", target: step.id, text: matches[0].value });
-      } else actions.push({ kind: "click", target: step.id });
-      groups.push([step.id]);
-      if (step.endsBatch) break;
+  private progress(holder: Holder, stepId: string, effectStatus: BusinessProgressRecord["effectStatus"],
+      transitionObserved: boolean, refused = false) {
+    const step = holder.workflow?.steps.find(item => item.id === stepId);
+    if (!step) return;
+    const history = holder.progress ??= [];
+    const locator = step.semanticLocator;
+    const result = evaluateBusinessProgress({
+      stepId, operation: step.operation, semanticTarget: locator.axIdentifier ?? locator.role,
+      parameterFeature: step.operation === "type" ? { valueRef: step.valueRef, kind: step.sensitive ? "credential" : "text" } : null,
+      beforeState: history.at(-1)?.afterState ?? {},
+      afterState: transitionObserved ? { controlState: step.expectedState } : history.at(-1)?.afterState ?? {},
+      expectedTransition: step.expectedState, effectStatus, transitionObserved, allRefused: refused,
+    }, history);
+    history.push(result.record);
+    if (result.stopReason) {
+      holder.stopReason = result.stopReason;
+      this.guardRepeatedTask(holder);
     }
-    try {
-      const lines = compileSafeActBatch(actions, targets).split("\n");
-      holder.ax = { ...holder.ax!, coordinateMappingAvailable: true, fastExecutionAvailable: true, failureReason: null };
-      return { ok: true, lines, groups } as const;
-    } catch { return failure(steps[0].id); }
+    if (result.progressed && !step.sensitive) (holder.verifiedCheckpoints ??= new Set()).add(stepId);
+    return result;
   }
 
   async prepareBatch(input: DesktopQaIdentity & { preflight: Preflight; parameters?: AxParameters }) {
@@ -773,12 +1191,17 @@ export class DesktopQaCoordinator {
     if (!holder || !this.active(holder, input)) return denied("invalid-lease");
     const { workflow, state, controller } = holder;
     if (input.preflight.userTakeover) this.freeze(holder);
+    if (holder.stopReason || holder.targetPhase && holder.targetPhase !== "ready") return denied(holder.stopReason ?? "target-not-ready");
     if (controller.signal.aborted) return denied("user-takeover");
+    if (holder.verificationPermit) return denied("verification-pending");
     if (holder.busy || holder.verification || !workflow || !state.scenario || state.effectiveStrategy !== "fast" ||
         !["ready", "next-batch"].includes(state.phase)) return denied("invalid-batch");
     const check = validateDesktopQaPreflight(state.scenario, input.preflight);
     if (!check.ready) return denied(check.blocked);
-    const steps = workflow.steps.filter(({ id }) => ["pending", "not-executed"].includes(state.stepProgress[id]));
+    const remaining = workflow.steps.filter(({ id }) => ["pending", "not-executed"].includes(state.stepProgress[id]));
+    const boundary = remaining.findIndex(step => step.endsBatch || step.operation === "scroll" ||
+      step.operation === "focus" || step.operation === "press" || step.sensitive);
+    const steps = boundary < 0 ? remaining : remaining.slice(0, boundary + 1);
     if (!steps.length) return denied("no-safe-steps");
     const { frameSeq, bundleId } = input.preflight;
     if (bundleId !== workflow.bundleId || frameSeq < Math.max(holder.preFrameSeq ?? 0, holder.settledFrameSeq ?? 0)) {
@@ -786,20 +1209,53 @@ export class DesktopQaCoordinator {
     }
     holder.busy = true;
     try {
-      const table = await this.adapter.snapshot(workflow, controller.signal).catch(() => null);
-      if (!this.active(holder, input)) return denied("invalid-lease");
-      if (!table || table.sessionId !== holder.axSession || table.targetBundleId !== workflow.bundleId ||
-          table.frameSeq !== frameSeq || table.captureMode !== "private" ||
-          (holder.axProcess && holder.axProcess !== table.processIdentity)) return this.recover(holder, "stale_target", steps[0].id);
-      holder.axProcess = table.processIdentity;
-      const { sessionId, targetBundleId, processIdentity, windowId, captureMode, tableId } = table;
+      const parameters = input.parameters ?? [];
+      const request = checkWorkflowParameters(steps, parameters, this.options.resolveSensitive);
+      if (!request.ok) {
+        holder.preflightFailure = "missing-parameters";
+        return { ...denied("invalid_parameter"), ...request };
+      }
+      // Batch-level progress records cover the final transition only. Check every
+      // reserved input, including earlier lines and completed steps of prior batches.
+      const typed = new Set<string>();
+      for (const step of workflow.steps) {
+        if (step.operation !== "type") continue;
+        const prior = state.stepProgress[step.id];
+        const submitting = steps.includes(step);
+        if (!submitting && (prior === "pending" || prior === "not-executed")) continue;
+        const locator = step.semanticLocator;
+        const key = JSON.stringify([locator.axIdentifier ?? locator, step.valueRef]);
+        if (submitting && typed.has(key)) {
+          holder.stopReason = "repeated-input";
+          holder.state = { ...state, phase: "blocked" };
+          this.guardRepeatedTask(holder);
+          return { ...denied(holder.stopReason), resultStatus: "stopped_no_progress", canResubmit: false };
+        }
+        typed.add(key);
+      }
+      const usePixel = holder.executionPath === "verified-pixel";
+      const live = usePixel ? await this.options.pixelAdapter?.snapshot(workflow, frameSeq, controller.signal) : undefined;
+      const pixel = live?.ok ? live.snapshot : undefined;
+      const table = usePixel ? undefined : await this.adapter.snapshot(workflow, controller.signal).catch(() => null);
+      if (!this.active(holder, input) || this.holder?.targetPhase === "lost") return denied("invalid-lease");
+      if (live && !live.ok) {
+        holder.pixelFailure = live.reason;
+        return this.recover(holder, live.reason, steps[0].id);
+      }
+      const snapshot = pixel?.binding ?? table;
+      if (!snapshot || snapshot.sessionId !== holder.axSession || snapshot.targetBundleId !== workflow.bundleId ||
+          snapshot.frameSeq !== frameSeq || snapshot.captureMode !== "private" ||
+          (pixel && (holder.displayIdentity !== pixel.capture.expected.displayIdentity ||
+            holder.targetWindow && holder.targetWindow !== snapshot.windowId)) ||
+          (holder.axProcess && !matchesProcessIdentity(holder.axProcess, snapshot.processIdentity))) return this.recover(holder, "stale_target", steps[0].id);
+      holder.axProcess ??= snapshot.processIdentity;
+      const { sessionId, targetBundleId, processIdentity, windowId, captureMode, tableId } = snapshot;
       const binding = { sessionId, targetBundleId, processIdentity, windowId, captureMode, tableId, frameSeq };
-      const batch = this.options.pixelMapping
-        ? await this.pixelBatch(holder, steps, binding, input.parameters ?? [])
-        : resolveWorkflowBatchFromAxTable(steps, table, binding, input.parameters);
-      if (!this.active(holder, input)) return denied("invalid-lease");
-      if (!batch.ok) return batch.reason === "invalid_parameter" ? denied(batch.reason)
-        : this.recover(holder, batch.reason, batch.stepId);
+      const batch = pixel
+        ? this.options.pixelAdapter!.compile(pixel, steps, parameters, this.options.resolveSensitive)
+        : resolveWorkflowBatchFromAxTable(steps, table!, binding, parameters, this.options.resolveSensitive);
+      if (!batch.ok) return batch.reason === "invalid_parameter" ? { ...denied(batch.reason), ...batch }
+        : this.recover(holder, batch.reason, batch.stepId || steps[0].id);
       // Relocation is not permission to resend the rejected command. Keep only
       // a transient digest, never the text or temporary handle in a workflow.
       for (const [index, group] of batch.groups.entries()) {
@@ -813,7 +1269,7 @@ export class DesktopQaCoordinator {
       this.remember(holder.state);
       holder.preFrameSeq = frameSeq;
       const pending: PendingBatch = {
-        batchId: randomUUID(), groups: batch.groups, binding, signature: table.signature,
+        batchId: randomUUID(), groups: batch.groups, binding, pixel, signature: pixel?.signature ?? table!.signature,
         lines: [...batch.lines], expectChange: steps.slice(0, ids.length).some(step => step.expectChange !== false),
         expectedState: steps[ids.length - 1].expectedState,
       };
@@ -823,9 +1279,10 @@ export class DesktopQaCoordinator {
       const operation = this.clock();
       holder.operationAt ??= operation;
       this.finishRecovery(holder);
-      pending.result = await this.adapter.executeBoundBatch({
+      pending.result = await (pixel ? this.options.pixelAdapter!.execute(workflow, pixel, batch.lines, controller.signal, isCurrent)
+        : this.adapter.executeBoundBatch({
         binding, lines: batch.lines, signal: controller.signal, isCurrent,
-      }).catch(() => null);
+      })).catch(() => null);
       holder.executionMs = (holder.executionMs ?? 0) + this.clock() - operation;
       if (!isCurrent()) return denied("invalid-lease");
       if (pending.result && "reason" in pending.result && pending.result.reason === "user-takeover") {
@@ -864,6 +1321,18 @@ export class DesktopQaCoordinator {
     holder.state = next.state;
     holder.pending = undefined;
     if (holder.state.phase === "blocked") {
+      // A stale binding rejected before execution is not a business attempt.
+      const affected = Object.entries(progress).filter(([, effect]) => effect === "executed" || effect === "unknown");
+      if (affected.length) {
+        const [id, effect] = affected.at(-1)!;
+        this.progress(holder, id, effect === "unknown" ? "unknown" : "executed", false);
+      } else if (receipt.results.every(value => value === "refused")) {
+        this.progress(holder, groups[0][0], "not-executed", false, true);
+      }
+      if (receipt.status === "confirmation-denied") {
+        holder.stopReason = "confirmation-denied";
+        this.guardRepeatedTask(holder);
+      }
       if (receipt.status === "stale-target" && !receipt.results.includes("skipped")) {
         const step = groups[receipt.results.indexOf("stale-target")][0];
         return this.recover(holder, "stale_target", refusal?.stepId ?? step);
@@ -872,6 +1341,11 @@ export class DesktopQaCoordinator {
         stepProgress: { ...holder.state.stepProgress } };
     }
     const startedAt = this.clock();
+    const lastId = groups.at(-1)!.at(-1)!;
+    const lastStep = holder.workflow?.steps.find(step => step.id === lastId);
+    const scroll = lastStep?.operation === "scroll" ? lastStep : undefined;
+    if (scroll) holder.scrollResult = undefined;
+    const executor = pending.pixel ? this.options.pixelAdapter! : this.adapter;
     let frameProgress: FrameProgress = { startedAt, initialFrameSeq: binding.frameSeq, initialSignature: signature,
       expectChange: pending.expectChange };
     // Bound a stalled adapter too. The monotonic clock below remains authoritative for frame observations.
@@ -889,13 +1363,23 @@ export class DesktopQaCoordinator {
           frameProgress.timedOut ||= this.clock() - startedAt >= policy.frameTimeoutMs;
           break;
         }
-        const frame = await Promise.race([interrupted, this.adapter.waitForState({
+        const frame = await Promise.race([interrupted, executor.waitForState({
           binding, expectedState, delayMs, signal: waitSignal,
         }).catch(() => null)]);
-        if (!this.active(holder, input)) return denied("invalid-lease");
+        if (!this.active(holder, input) || holder.targetPhase === "lost") return denied("invalid-lease");
         if (!frame) {
           frameProgress.timedOut = deadline.signal.aborted;
           break;
+        }
+        if (scroll && pending.pixel && frame.frameSeq > binding.frameSeq && !frame.userTakeover) {
+          const scrollResult = await Promise.race([interrupted, this.options.pixelAdapter!.verifyScroll(
+            pending.pixel, scroll, holder.state.retryCount)]);
+          if (!this.active(holder, input) || this.holder?.targetPhase === "lost") return denied("invalid-lease");
+          holder.scrollResult = scrollResult ?? evaluateScrollResult({ relocationCount: holder.state.retryCount });
+          const verified = holder.scrollResult.certainty === "verified" &&
+            ["scrolled", "at_end"].includes(holder.scrollResult.outcome);
+          frame.expectedChangeObserved = verified;
+          frame.expectedStateReached &&= verified;
         }
         frameProgress = evaluateFrameProgress(frameProgress, frame, policy, this.clock);
         if (frameProgress.blocked === "user-takeover") {
@@ -904,14 +1388,34 @@ export class DesktopQaCoordinator {
         }
         if (frameProgress.expectedChangeObserved) holder.visibleAt ??= this.clock();
         if (frameProgress.stable) {
+          this.progress(holder, lastId, "executed", !!frameProgress.expectedChangeObserved);
+          if (holder.stopReason) {
+            holder.state = { ...holder.state, phase: "blocked" };
+            return { ...denied(holder.stopReason), resultStatus: "stopped_no_progress", canResubmit: false };
+          }
           holder.settledFrameSeq = frame.frameSeq;
+          (holder.frames ??= new Set()).add(frame.frameSeq);
           holder.state = transitionDesktopQa(holder.state, { type: "settled" }).state;
-          return { status: "next-batch", frameSeq: frame.frameSeq,
+          return { status: "next-batch", frameSeq: frame.frameSeq, scrollResult: holder.scrollResult,
             remaining: remainingDesktopQaSteps(holder.state).map((step) => step.id) } as const;
         }
       }
       holder.state = { ...holder.state, phase: "blocked" };
-      if (frameProgress.timedOut) holder.riskTimeouts = (holder.riskTimeouts ?? 0) + 1;
+      if (frameProgress.timedOut) holder.settleTimeouts = (holder.settleTimeouts ?? 0) + 1;
+      this.progress(holder, lastId, "executed", false);
+      if (scroll) {
+        holder.scrollResult ??= evaluateScrollResult({ relocationCount: holder.state.retryCount });
+        // Only a verified lack of movement on a reversible scroll may reopen this step.
+        if (!frameProgress.blocked && !scroll.hasSideEffect && !holder.stopReason && holder.scrollResult.canRelocate &&
+            holder.scrollResult.certainty === "verified" && policy.allowLocalRecovery !== false && policy.maxStepRetries > 0) {
+          holder.state.stepProgress[lastId] = "not-executed";
+          return { ...this.recover(holder, "stale_target", lastId), scrollResult: holder.scrollResult };
+        }
+        holder.stopReason ??= "nothing-moved";
+        this.guardRepeatedTask(holder);
+        return { ...denied(holder.stopReason), scrollResult: holder.scrollResult, canResubmit: false };
+      }
+      if (holder.stopReason) return denied(holder.stopReason);
       const remaining = remainingDesktopQaSteps(holder.state);
       if (!frameProgress.blocked && frameProgress.timedOut && remaining.length) {
         return this.recover(holder, "settle-timeout", remaining[0].id);
@@ -932,6 +1436,18 @@ export class DesktopQaCoordinator {
     holder.recoveryAt = undefined;
   }
 
+  private taskKey(holder: Holder, scenario: z.infer<typeof DesktopQaScenarioSchema>) {
+    return digest([scopeFor(holder, scenario.authorizationScope), scenario.target, scenario.steps, scenario.syntheticData]);
+  }
+
+  private guardRepeatedTask(holder: Holder) {
+    const scenario = holder.state.scenario ?? holder.preflightScenario;
+    if (!scenario) return;
+    const key = this.taskKey(holder, scenario);
+    if (this.stoppedTasks.size >= 128) this.stoppedTasks.delete(this.stoppedTasks.values().next().value!);
+    this.stoppedTasks.add(key);
+  }
+
   prepareSubmit(input: PrepareInput) {
     const holder = this.match(input);
     if (!holder) return denied("invalid-lease");
@@ -939,6 +1455,8 @@ export class DesktopQaCoordinator {
     if (preflight.userTakeover) this.freeze(holder);
     if (holder.state.phase === "user-takeover") return denied("user-takeover");
     if (holder.busy || holder.verification) return denied("plan-locked");
+    if (holder.verificationPermit) return denied("verification-pending");
+    if (holder.stopReason || holder.targetPhase && holder.targetPhase !== "ready") return denied(holder.stopReason ?? "target-not-ready");
     if (retry && holder.state.retryCount >= holder.policy.maxStepRetries) return denied("retry-exhausted");
     if (preflight.frameSeq < Math.max(holder.preFrameSeq ?? 0, holder.settledFrameSeq ?? 0)) return denied("stale-frame");
     const parsed = DesktopQaScenarioSchema.safeParse(input.scenario);
@@ -960,15 +1478,30 @@ export class DesktopQaCoordinator {
     }
     // Never manufacture a blocked task from an agent's retry claim.
     if (retry) return denied("reconciliation-required");
+    if (this.stoppedTasks.has(this.taskKey(holder, parsed.data))) return { ...denied("reconciliation-required"), canResubmit: false };
     const next = transitionDesktopQa(holder.state, { type: "prepare-submit", scenario: parsed.data });
     if (this.options.health && !holder.checkedTarget) return denied("route-unverified");
     if (!next.freefallRunTaskParams) return denied(next.blocked ?? "permit-consumed");
-    if (!this.confirmIdle(holder)) return denied("invalid-lease");
-    holder.state = next.state;
     const runTaskDecider = this.decider(holder);
+    const planner = this.modelIdentity("planner");
+    if (!this.confirmIdle(holder)) return denied("invalid-lease");
+    // Consume a pending planner check only after every other submission gate succeeds.
+    const submission = "blocked" in runTaskDecider && runTaskDecider.blocked ? undefined :
+      this.models.preparePlannerSubmission(planner, holder.expiresAt);
+    if (!submission?.allowed) {
+      const health = this.modelSnapshot();
+      const quota = health.planner.state === "quota_exhausted" || health.decider.state === "quota_exhausted";
+      return { ...denied(quota ? "quota-exhausted" : "model-unavailable"), modelHealth: health,
+        resultStatus: quota ? "blocked_by_quota" : "needs_user_input", canResubmit: false };
+    }
+    if (submission.permit) holder.plannerPermit = { identity: planner, permit: submission.permit };
+    holder.state = next.state;
+    holder.executionPath = "explore";
+    holder.outerPlanCount ??= 1;
+    next.freefallRunTaskParams.text = "后台目标已绑定，禁止再次 open、切换前台或重复输入。遇新窗口或确认即停。"
+      + next.freefallRunTaskParams.text;
     holder.runParams = { ...next.freefallRunTaskParams, ...runTaskDecider.params };
     this.finishRecovery(holder);
-    holder.operationAt ??= this.clock();
     this.remember(next.state);
     holder.startedAt ??= this.now();
     holder.initialFrameSeq ??= preflight.frameSeq;
@@ -982,15 +1515,33 @@ export class DesktopQaCoordinator {
 
   private reconcileTask(holder: Holder, error?: unknown) {
     const issue = classifyTaskLookupError(error);
+    this.cancelPermit(holder);
+    this.guardRepeatedTask(holder);
     holder.state = transitionDesktopQa(holder.state, { type: "record-intervention", intervention: issue.intervention }).state;
     holder.visual = undefined;
     this.recovery = "recovering";
-    return { ...denied(holder.state.intervention), lookup: issue.reason, canResubmit: false };
+    return { ...denied(holder.state.intervention), lookup: issue.reason, canResubmit: false,
+      resultStatus: issue.resultStatus, reasonCode: issue.reasonCode, executionConfirmed: false };
+  }
+
+  private matchesSubmission(holder: Holder, call: OfficialCall) {
+    return !!holder.runParams && call.transport === holder.transport &&
+      isDeepStrictEqual(normalizedParams(call.input, ["mode", "text", "decider", "provider"], ["decider", "provider"]),
+        holder.runParams);
+  }
+
+  private failedSubmission(holder: Holder, call: OfficialCall) {
+    const source = (call.output as { source?: string } | null)?.source;
+    if (source === "planner" || source === "decider") {
+      this.recordModelError(holder, call.output, source === "planner" ? "planner" : "risk");
+    }
+    return this.reconcileTask(holder, call.output);
   }
 
   bindTask(input: DesktopQaIdentity & { taskId: number | string }, trace?: OfficialTrace) {
     const holder = this.match(input);
     if (!holder || !this.active(holder, input)) return denied("invalid-lease");
+    if (holder.state.intervention !== "none") return denied(holder.state.intervention);
     if (!holder.runParams || holder.preflightSeq === undefined || !trace || trace.epoch !== holder.epoch) {
       return denied("missing-task-evidence");
     }
@@ -1000,21 +1551,81 @@ export class DesktopQaCoordinator {
       if (holder.canonicalId) return canonicalId === holder.canonicalId && holder.state.taskId !== null ? this.held(holder) : denied("invalid-task-binding");
       const runs = trace.calls.filter(c => c.seq > holder.preflightSeq! && c.name === "freefall_run_task");
       const run = runs[0];
-      if (runs.length !== 1 || run.failed || run.transport !== holder.transport ||
-          !isDeepStrictEqual(normalizedParams(run.input, ["mode", "text", "decider", "provider"], ["decider", "provider"]),
-            holder.runParams)) return this.reconcileTask(holder, run?.output);
+      if (runs.length !== 1 || !this.matchesSubmission(holder, run)) return this.reconcileTask(holder, run?.output);
+      if (run.failed) return this.failedSubmission(holder, run);
       const task = parseOfficialTaskRecord(run.output, "freefall_run_task");
       if (task.task_id !== canonicalId) return denied("invalid-task-binding");
       holder.canonicalId = canonicalId;
       taskId = toOfficialMcpTaskId(canonicalId);
       holder.boundSeq = run.seq;
+      holder.operationAt = this.clock() - Math.max(0, this.now() - run.at);
       holder.observedSeq = run.seq;
       const next = transitionDesktopQa(holder.state, { type: "bind-task", taskId, nowMs: this.now() });
       if (next.blocked) return denied(next.blocked);
       holder.state = next.state;
-      if (task.outcome != null) holder.state = transitionDesktopQa(holder.state, { type: "record-task-status", task }).state;
+      holder.state = transitionDesktopQa(holder.state, { type: "record-task-status", task }).state;
+      const planner = holder.plannerPermit;
+      if (planner) {
+        if (task.state !== "stopped" && (task.state !== "done" || task.outcome === "completed")) {
+          this.models.record(planner.identity, { source: "planner", purpose: "planner", success: true }, planner.permit);
+        } else {
+          this.models.cancel(planner.identity, planner.permit);
+        }
+        holder.plannerPermit = undefined;
+      }
+      if (classifyOfficialTaskStatus(task).canVerify) holder.terminalSeq = run.seq;
     } catch { return this.reconcileTask(holder); }
     return this.held(holder);
+  }
+
+  async prepareVerificationPermit(input: DesktopQaIdentity, trace?: OfficialTrace) {
+    const holder = this.match(input);
+    if (!holder || !trace || !this.active(holder, input) || holder.busy || holder.verification) return denied("invalid-lease");
+    const { state } = holder;
+    const done = state.effectiveStrategy === "fast" ? state.phase === "next-batch" &&
+      !remainingDesktopQaSteps(state).length : !!holder.terminalSeq && state.phase === "running";
+    const identity = this.modelIdentity("decider");
+    // When quota blocks Explore, a manually armed check on the initial page can reopen
+    // the circuit without submitting a business task or granting any execution credit.
+    const healthOnly = !done && state.phase === "ready" && !state.submissions && !state.batchCount &&
+      this.models.pendingRecheck(identity);
+    if (!state.scenario || !holder.checkedTarget || (!done && !healthOnly) || state.intervention !== "none" ||
+        holder.stopReason || holder.targetPhase !== "ready" || trace.epoch !== holder.epoch ||
+        holder.frameHealth?.affectsAssertion && holder.frameHealth.state !== "unknown") return denied("verification-unavailable");
+    if (holder.verificationPermit && holder.verificationPermit.permit.expiresAt > this.now()) return denied("verification-pending");
+    this.cancelPermit(holder);
+    if (this.options.health) {
+      const health = await this.health(true);
+      if (!this.active(holder, input) || !health || healthBlock(health) || !this.sameControl(holder, health) ||
+          !holder.checkedTarget || health.control.activeTaskCount !== 0) return denied("verification-unavailable");
+    }
+    if (holder.targetBundle && !await this.readTarget(holder, holder.targetBundle)) return denied("target-unavailable");
+    if (!this.active(holder, input) || holder.state !== state || holder.visual || holder.verification ||
+        (holder.observedSeq ?? 0) > trace.cursor) return denied("verification-unavailable");
+    const result = this.models.prepareVerificationPermit(identity, { attempts: holder.verificationAttempts,
+      maxRetries: holder.deciderPolicy?.maxRetries, deadline: holder.expiresAt });
+    if (!result.allowed) return { ...denied(result.reason), retryAt: result.retryAt,
+      modelHealth: this.modelSnapshot(), canResubmit: false };
+    const questions = buildBatchVerificationQuestions(healthOnly ? [] : state.scenario.checkpoints.at(-1)!.requiredEvidence);
+    holder.verificationPermit = { identity, permit: result.permit, cursor: trace.cursor, issuedAt: this.now(), questions, healthOnly };
+    if (!healthOnly) holder.verificationAttempts = (holder.verificationAttempts ?? 0) + 1;
+    return { status: "prepared", allowed: true, expiresAt: result.permit.expiresAt, healthOnly, questions } as const;
+  }
+
+  private recordModelError(holder: Holder, output: unknown, purpose: "verification" | "planner" | "risk") {
+    const check = purpose === "verification" ? holder.verificationPermit : purpose === "planner" ? holder.plannerPermit : undefined;
+    const identity = check?.identity ?? this.modelIdentity(purpose === "planner" ? "planner" : "decider",
+      purpose === "risk" ? holder.runParams?.decider : undefined);
+    const signal = modelFailureSignal(output, purpose, this.now());
+    // Count the new event once, even if a higher-priority circuit state remains latched.
+    const health = classifyModelHealthSignal(signal);
+    this.models.record(identity, signal, check?.permit);
+    if (purpose === "verification") holder.verificationPermit = undefined;
+    if (purpose === "planner") holder.plannerPermit = undefined;
+    if (health.state === "quota_exhausted") holder.quotaEvents = (holder.quotaEvents ?? 0) + 1;
+    if (health.state === "rate_limited") holder.rateLimitEvents = (holder.rateLimitEvents ?? 0) + 1;
+    if (health.state === "timeout" && purpose === "verification") holder.decisionTimeouts = (holder.decisionTimeouts ?? 0) + 1;
+    if (health.state === "timeout" && purpose === "risk") holder.riskTimeouts = (holder.riskTimeouts ?? 0) + 1;
   }
 
   async syncEvidence(input: DesktopQaIdentity, trace?: OfficialTrace) {
@@ -1023,11 +1634,29 @@ export class DesktopQaCoordinator {
     holder.visual = undefined;
     holder.stopEvidence = undefined;
     const { state, canonicalId, preflightSeq } = holder;
+    if (state.intervention === "reconciliation-required") {
+      return { ...denied(state.intervention), intervention: state.intervention, resultStatus: "needs_user_input",
+        reasonCode: state.intervention, canResubmit: false, executionConfirmed: false };
+    }
     if (!state.scenario || !trace || preflightSeq === undefined || trace.epoch !== holder.epoch) {
       return canonicalId ? this.reconcileTask(holder) : denied("missing-evidence");
     }
+    if (this.options.health) {
+      const current = await this.health(true);
+      if (!this.active(holder, input) || holder.verification) return denied("invalid-lease");
+      if (!current || !this.sameControl(holder, current) || !holder.checkedTarget || healthBlock(current))
+        return this.reconcileTask(holder);
+    }
     const calls = trace.calls.filter(c => c.seq > preflightSeq);
     holder.mcpCalls = trace.calls.filter(c => c.seq >= (holder.firstCallSeq ?? preflightSeq)).length;
+    // A failed run_task may have no task_id, so sync_task must handle its receipt
+    // directly. Never require a synthetic ID or attribute another route's failure.
+    if (!canonicalId && holder.runParams && trace.cursor >= (holder.observedSeq ?? preflightSeq)) {
+      const runs = calls.filter(call => call.name === "freefall_run_task");
+      if (runs.length === 1 && runs[0].failed && this.matchesSubmission(holder, runs[0])) {
+        return this.failedSubmission(holder, runs[0]);
+      }
+    }
     if (trace.cursor < (holder.observedSeq ?? preflightSeq) ||
         calls.some(c => c.transport !== holder.transport ||
           (c.name === "freefall_run_task" ? c.seq !== holder.boundSeq :
@@ -1039,15 +1668,40 @@ export class DesktopQaCoordinator {
       if (call.seq <= previous) continue;
       previous = holder.observedSeq = call.seq;
       if (call.name === "freefall_observe") {
+        this.inspectFrame(holder, call);
         if ((call.output as { label?: string } | null)?.label === "Waiting for you") {
-          holder.state = transitionDesktopQa(holder.state, { type: "record-intervention", intervention: "awaiting-confirmation" }).state;
+          this.pause(holder, call.output);
         }
         const frame = observedFrame(call);
         if (frame) frames.add(frame.frameSeq);
       }
-      if (call.name === "freefall_decide" && call.failed && /timed? ?out|timeout/i.test(JSON.stringify(call.output))) {
-        holder.decisionTimeouts = (holder.decisionTimeouts ?? 0) + 1;
-        holder.riskTimeouts = (holder.riskTimeouts ?? 0) + 1;
+      if (call.name === "freefall_decide") {
+        const prepared = holder.verificationPermit;
+        if (!prepared || call.seq <= prepared.cursor || call.at < prepared.issuedAt || call.at > this.now() ||
+            prepared.permit.expiresAt <= this.now() || !matchesDecisionInput(call.input, prepared.questions) || holder.state.intervention !== "none") {
+          this.cancelPermit(holder);
+          holder.decisionSeq = undefined;
+          continue;
+        }
+        const { questions, healthOnly } = prepared;
+        if (healthOnly) holder.preflightSeq = call.seq;
+        if (call.failed) {
+          this.recordModelError(holder, call.output, "verification");
+          continue;
+        }
+        let answers;
+        try { answers = parseOfficialDecisionAnswers(call.output); }
+        catch { this.cancelPermit(holder); return denied("invalid-decision"); }
+        const backend = answers.backend?.replace(/^gemini-decision:/, "gemini:");
+        const expected = prepared.identity.provider + ":" + prepared.identity.model;
+        const matching = answers.independentVisualVerified && (expected === "unknown:unknown" || backend === expected) &&
+          answers.answers.length === questions.length && questions.every(q => answers.answers.filter(a =>
+            a.name === q.name && a.kind === "predicate" && a.probability != null).length === 1);
+        if (matching) this.lastDecisionBackend = DesktopQaDeciderProviderSchema.safeParse(backend).data;
+        this.models.record(prepared.identity, { source: "answer", success: matching, backend: backend ?? null,
+          elapsedMs: answers.latencyMs ?? undefined }, prepared.permit);
+        holder.verificationPermit = undefined;
+        holder.decisionSeq = !healthOnly && (matching || !answers.independentVisualVerified) ? call.seq : undefined;
       }
       if (!canonicalId || (call.name !== "freefall_task_status" && call.name !== "freefall_tasks")) continue;
       if (call.failed) return this.reconcileTask(holder, call.output);
@@ -1064,12 +1718,20 @@ export class DesktopQaCoordinator {
         }
         if (holder.terminalSeq && (task.outcome ?? "missing") !== holder.state.taskOutcome) return this.reconcileTask(holder);
         holder.state = transitionDesktopQa(holder.state, { type: "record-task-status", task }).state;
+        if (task.state === "stopped" || task.state === "done" && task.outcome !== "completed") {
+          holder.stopReason ??= parseFreefallStopReason(task.notes) ?? undefined;
+          if (holder.stopReason === "nothing-moved") holder.scrollResult = evaluateScrollResult({ commandResult: "no_change" });
+          if (holder.stopReason || task.state === "stopped") this.guardRepeatedTask(holder);
+        }
         if (status.canVerify && !holder.terminalSeq) {
           holder.terminalSeq = call.seq;
           holder.taskMs = Math.max(0, call.at - (calls.find(c => c.seq === holder.boundSeq)?.at ?? call.at));
         }
         if (!status.canVerify && status.status !== "queued" && status.status !== "running") {
-          return { ...denied(status.intervention === "none" ? status.status : status.intervention), canResubmit: false };
+          const intervention = holder.state.intervention;
+          return { ...denied(intervention === "none" ? status.status : intervention), intervention, canResubmit: false,
+            stopReason: holder.stopReason, rawTaskEvidence: holder.state.rawTaskEvidence,
+            resultStatus: this.fallbackReport(holder)?.resultStatus };
         }
       } catch { return this.reconcileTask(holder, call.output); }
     }
@@ -1077,20 +1739,22 @@ export class DesktopQaCoordinator {
     const decision = calls.at(-2);
     const before = observedFrame(calls.at(-3));
     const questions = buildBatchVerificationQuestions(state.scenario.checkpoints.at(-1)!.requiredEvidence);
-    if (before && after && decision?.name === "freefall_decide" && !decision.failed &&
+    if (before && after && decision?.name === "freefall_decide" && holder.decisionSeq === decision.seq && !decision.failed &&
         calls.at(-3)!.at <= decision.at && decision.at <= calls.at(-1)!.at &&
         calls.at(-1)!.at <= this.now() && this.now() - calls.at(-1)!.at <= 30_000 &&
         calls.at(-3)!.seq > (canonicalId ? holder.terminalSeq ?? Infinity : preflightSeq) &&
         matchesDecisionInput(decision.input, questions)) {
       try {
         const parsed = parseOfficialDecisionAnswers(decision.output);
-        if (this.options.health) {
-          const health = await this.health(true);
-          if (!this.active(holder, input) || holder.verification) return denied("invalid-lease");
-          if (!health || healthBlock(health) || health.control.activeTaskCount !== 0 ||
-              !this.sameControl(holder, health)) return this.reconcileTask(holder);
-        }
+        if (this.lastHealth && this.lastHealth.control.activeTaskCount !== 0) return this.reconcileTask(holder);
+        if (holder.targetBundle && !await this.readTarget(holder, holder.targetBundle)) return denied("target-unavailable");
         if (!parsed.independentVisualVerified) holder.fallbackCount = 1;
+        // A valid later observation can retire an earlier transient mask, but cannot
+        // certify what the model saw between these two specific observations.
+        if ([calls.at(-3), calls.at(-1)].some(frame =>
+          (frame?.output as { privacy_masked?: boolean } | null)?.privacy_masked === true)) {
+          holder.frameHealth = classifyFrameHealth({ trustedMask: true, coversAssertion: true });
+        }
         holder.visual = { before, after, answers: parsed.answers };
         holder.verificationMs = Math.max(0, calls.at(-1)!.at - calls.at(-3)!.at);
         const now = this.clock();
@@ -1101,7 +1765,9 @@ export class DesktopQaCoordinator {
     }
     return { status: holder.state.intervention === "none" ? "observed" : "blocked",
       taskOutcome: holder.state.taskOutcome, executionResult: holder.state.executionResult,
-      intervention: holder.state.intervention, canResubmit: false };
+      intervention: holder.state.intervention, phase: holder.state.phase, confirmation: holder.state.confirmation,
+      rawTaskEvidence: holder.state.rawTaskEvidence, stopReason: holder.stopReason,
+      resultStatus: this.fallbackReport(holder)?.resultStatus, modelHealth: this.modelSnapshot(), canResubmit: false };
   }
 
   checkStop(input: DesktopQaIdentity & { observedTasks: z.infer<typeof DesktopQaObservedTasksSchema>; userTakeover?: boolean }) {
@@ -1132,9 +1798,18 @@ export class DesktopQaCoordinator {
     if (holder) return this.reportFor(holder, report);
   }
 
+  private fallbackReport(holder: Holder) {
+    const state = holder.state;
+    const taskStatus = state.executionResult === "stopped" ? "stopped" :
+      state.executionResult === "completed" || state.taskOutcome === "missing" || state.phase === "next-batch" ? "done" : "blocked";
+    return this.reportFor(holder, { taskStatus, targetMatches: holder.checkedTarget !== false,
+      assertions: [], intervention: holder.preflightFailure === "missing-parameters" ? "needs-input" : undefined });
+  }
+
   private reportFor(holder: Holder, report: Report) {
     const { state, policy } = holder;
-    if (!state.scenario || holder.startedAt === undefined || holder.preFrameSeq === undefined) return;
+    const scenario = state.scenario ?? holder.preflightScenario;
+    if (!scenario) return;
     const fast = state.effectiveStrategy === "fast";
     const incomplete = fast && (state.phase !== "next-batch" || (report.postFrameSeq ?? -1) < (holder.settledFrameSeq ?? 0) ||
       Object.values(state.stepProgress).some((value) => value !== "executed" && value !== "verified"));
@@ -1153,18 +1828,31 @@ export class DesktopQaCoordinator {
     const fallback = Number(!!state.fallbackReason && state.effectiveStrategy === "explore") +
       (holder.fallbackCount ?? 0) + Number(!!this.decider(holder).fallbackReason);
     const taskMismatch = report.taskId !== undefined && report.taskId !== state.taskId;
-    const result = evaluateDesktopQaReport(state.scenario, {
-      ...report, runState: state, lunaVerification: trusted ? visual : undefined,
+    const base = this.lastHealth && this.snapshot(policy, false);
+    const details = base && this.diagnostics(base);
+    const health = base && details && { ...base, cliVersion: details.cliVersion, coreVersion: details.coreVersion,
+      readerAxTrusted: details.readerAxTrusted, diagnosticCheckedAt: details.diagnosticCheckedAt };
+    const result = evaluateDesktopQaReport(scenario, {
+      ...report, runState: state, lunaVerification: trusted ? visual : undefined, health,
+      targetPhase: holder.targetPhase, frameHealth: holder.frameHealth?.state === "unknown" ? undefined : holder.frameHealth,
+      scrollResult: holder.scrollResult, stopReason: holder.stopReason, executionPath: holder.executionPath,
+      modelHealth: this.modelSnapshot(), requestedDecider: DesktopQaDeciderProviderSchema.safeParse(holder.runParams?.decider).data ?? policy.decider,
+      dryRun: this.lastHealth?.isDryRun || holder.preflightFailure === "dry-run",
+      cancelled: holder.cancelled, permissionMissing: holder.preflightFailure === "permission-missing",
       assertions: report.assertions.filter(a => (a.source ?? "frame") !== "frame" || holder.frames?.has(a.frameSeq!)),
-      taskStatus: blocked ? "blocked" : incomplete || unbound || taskMismatch ? "unknown" : report.taskStatus,
-      initialFrameSeq: holder.initialFrameSeq, preFrameSeq: holder.preFrameSeq,
+      taskStatus: state.executionResult === "stopped" ? "stopped" : blocked ? "blocked" :
+        incomplete || unbound || taskMismatch ? "unknown" : report.taskStatus,
+      initialFrameSeq: holder.initialFrameSeq, preFrameSeq: holder.preFrameSeq ?? 0,
       taskId: state.taskId, elapsedMs: elapsed,
       performanceReport: policy.performanceReport, requireLuna: true,
       metrics: {
-        startupMs: duration(holder.startupMs),
+        startupMs: duration(holder.startupMs), outerPlanCount: duration(holder.outerPlanCount),
+        noProgressStreak: duration(holder.progress?.at(-1)?.noProgressStreak), settleTimeouts: duration(holder.settleTimeouts),
+        quotaEvents: duration(holder.quotaEvents), rateLimitEvents: duration(holder.rateLimitEvents),
         planningMs: duration(holder.planningMs), verificationMs: duration(holder.verificationMs),
         recoveryMs: duration(holder.recoveryMs), freefallTaskMs: duration(holder.taskMs),
-        mcpCalls: duration(holder.mcpCalls), decisionTimeouts: duration(holder.decisionTimeouts),
+        mcpCalls: duration(holder.mcpCalls), mcpCallCount: duration(holder.mcpCalls),
+        decisionTimeouts: duration(holder.decisionTimeouts), riskCheckTimeouts: duration(holder.riskTimeouts),
         riskTimeouts: duration(holder.riskTimeouts), firstAttemptPassed: { value: !retries && holder.recoveryMs === undefined, source: "plugin" },
         operationToVisibleMs: duration(operationAt != null && holder.visibleAt != null ? holder.visibleAt - operationAt : undefined),
         operationToVerifiedMs: duration(operationAt != null && trusted ? this.clock() - operationAt : undefined),
@@ -1180,19 +1868,41 @@ export class DesktopQaCoordinator {
       },
     });
     return {
-      ...result, requestedStrategy: state.requestedStrategy, effectiveStrategy: state.effectiveStrategy,
+      ...result, targetPhase: holder.targetPhase, confirmation: state.confirmation,
+      frameHealth: holder.frameHealth ?? result.frameHealth,
+      requestedStrategy: state.requestedStrategy, effectiveStrategy: state.effectiveStrategy,
       fallbackReason: state.fallbackReason,
     };
   }
 
+  private failureReason(holder: Holder, report?: ReturnType<typeof evaluateDesktopQaReport>): DesktopQaHealthSnapshot["blockedReason"] {
+    const { state, preflightFailure } = holder;
+    if (state.intervention !== "none") return state.intervention;
+    if (report?.resultStatus === "cancelled") return "cancelled";
+    if (preflightFailure === "launch-timeout" || holder.decisionTimeouts || holder.riskTimeouts ||
+        holder.settleTimeouts || report?.reasonCode === "timeout") return "timeout";
+    const preflight = DesktopQaHealthSnapshotSchema.shape.blockedReason.safeParse(preflightFailure);
+    if (preflight.success) return preflight.data;
+    if (report?.reasonCode === "blocked_by_quota") return "quota-exhausted";
+    if (report?.actualDecisionBackend === "local") return "local";
+    switch (report?.resultStatus) {
+      case "blocked_by_permission": return "permission-missing";
+      case "blocked_by_quota": return "quota-exhausted";
+      case "target_unavailable": return "target-mismatch";
+      case "blocked_by_confirmation": return "confirmation-denied";
+      case "needs_user_input": return "needs-input";
+      case "stopped_no_progress": return "stopped";
+      default: return state.executionResult === "stopped" ? "stopped" : "verification-failed";
+    }
+  }
+
   private sample(holder: Holder, report?: ReturnType<typeof evaluateDesktopQaReport>) {
-    if (!holder.policy.performanceReport || holder.sampled || !holder.state.scenario) return;
-    holder.sampled = true;
     const { state } = holder;
+    if (!holder.policy.performanceReport || holder.sampled || !(state.scenario ?? holder.preflightScenario)) return;
+    holder.sampled = true;
     const passed = report?.status === "passed";
-    const reason = state.intervention !== "none" ? state.intervention : state.executionResult === "stopped" ? "stopped" :
-      holder.decisionTimeouts ? "timeout" : report?.metrics?.decisionBackend.value === "local" ? "local" : "verification-failed";
-    this.lastFailure = passed ? null : reason;
+    const reason = passed ? null : this.failureReason(holder, report);
+    this.lastFailure = reason;
     const m = report?.metrics;
     if (this.legacyChecks.length === 100) this.legacyChecks.shift();
     this.legacyChecks.push(state.taskOutcome !== "missing" ? null : !passed ? "failed" :
@@ -1205,6 +1915,11 @@ export class DesktopQaCoordinator {
       operationToVisibleMs: m?.operationToVisibleMs.value, operationToVerifiedMs: m?.operationToVerifiedMs.value,
       freefallTaskMs: holder.taskMs, plannerTurns: m?.plannerTurns.value, mcpCalls: holder.mcpCalls,
       batchCount: state.batchCount, retries: state.retryCount, riskTimeouts: holder.riskTimeouts,
+      settleTimeouts: holder.settleTimeouts, outerPlanCount: holder.outerPlanCount,
+      quotaEvents: holder.quotaEvents, rateLimitEvents: holder.rateLimitEvents,
+      noProgressStreak: holder.progress?.at(-1)?.noProgressStreak, observedConfirmationCount: state.observedConfirmationCount,
+      confirmationCount: m?.confirmationCount.value, resultStatus: report?.resultStatus, executionPath: report?.executionPath,
+      actualDecisionBackend: m?.decisionBackend, actualPlanner: report?.actualPlanner, modelHealth: report?.modelHealth?.decider?.state,
       fallbackCount: m?.fallbackCount.value, decisionTimeouts: holder.decisionTimeouts,
       executionStrategy: state.effectiveStrategy, taskOutcome: state.taskOutcome === "missing" ? null : state.taskOutcome,
       verificationResult: report?.verificationResult ?? "blocked", decisionBackend: m?.decisionBackend.value == null ? null :
@@ -1271,7 +1986,8 @@ export class DesktopQaCoordinator {
           (input.turnId !== undefined && state.turnId !== input.turnId)) return denied("invalid-lease");
       if (input.reason === "user-takeover") this.freeze(holder);
       // Do not reconcile again between checking this lease and dropping it. A TTL boundary could promote the next owner.
-      const report = holder.verification ?? (input.report && this.reportFor(holder, input.report));
+      holder.cancelled = input.reason === "cancelled";
+      const report = holder.verification ?? (input.report ? this.reportFor(holder, input.report) : this.fallbackReport(holder));
       this.sample(holder, report);
       this.drop(input.externalTaskStillRunning);
       this.reconcile();
@@ -1404,12 +2120,17 @@ export class DesktopQaCoordinator {
     }
   }
 
-  reset() {
+  reset(modelChanged = false) {
     for (const id of this.resources.getProtectedAgentIds()) this.resources.cancel(id);
     this.devices.clear();
     this.queue = [];
     this.drop();
+    if (modelChanged) {
+      this.models.clear();
+      this.lastDecisionBackend = undefined;
+    }
     this.metrics.clear();
+    this.lastHealth = undefined;
     this.legacyChecks.length = 0;
     this.lastFailure = null;
     this.reconcile();
@@ -1417,7 +2138,8 @@ export class DesktopQaCoordinator {
 
   dispose() {
     this.disposed = true;
-    this.reset();
+    this.reset(true);
+    this.stoppedTasks.clear();
     this.resources.dispose();
     this.turns.clear();
     this.spent.clear();

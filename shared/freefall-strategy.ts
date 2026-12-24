@@ -1,9 +1,13 @@
 import { z } from "zod";
-import { DesktopQaStrategySchema, type DesktopQaSettings } from "./desktop-qa-settings.ts";
+import {
+  DesktopQaStrategySchema, DesktopQaDeciderPolicySchema, type DesktopQaSettings, type ResolvedDesktopQaDeciderPolicy,
+  type DesktopQaDeciderPolicy, type DesktopQaDeciderProvider,
+} from "./desktop-qa-settings.ts";
+import type { ModelHealthState } from "./freefall-model-health.ts";
 
 import {
   AxCapabilitiesSchema, DecisionBackendSchema, OfficialDecisionAnswerSchema, TaskOutcomeSchema, VerificationResultSchema,
-  decisionBatchMetadata, isAxAdapterAvailable, type AxCapabilities,
+  decisionBatchMetadata, isAxAdapterAvailable, resolveAxExecutionCapabilities, type AxCapabilities, type ExecutionPath,
 } from "./freefall-contracts.ts";
 export { AxCapabilitiesSchema, isAxAdapterAvailable, type AxCapabilities };
 
@@ -23,6 +27,9 @@ export interface AxBindingProof {
   sameSessionBound: boolean;
   targetBound: boolean;
   tableConsistentOnSubmit: boolean;
+  pixelBindingVerified?: boolean;
+  geometryVerified?: boolean;
+  pixelConsistentOnSubmit?: boolean;
   axCapabilities?: AxCapabilities;
 }
 
@@ -49,16 +56,28 @@ export function validateScopedFreefallCapabilities(snapshot: FreefallCapabilityS
   }
   const routes = [...groups.values()].map(({ names, routeId, sessionIdentity }) => {
     const missing = requiredFreefallTools.filter((name) => !names.has(name));
-    const fastActReady = Boolean(proof && proof.routeId === routeId && proof.sessionIdentity === sessionIdentity &&
-      proof.axAdapterReady && proof.sameSessionBound && proof.targetBound && proof.tableConsistentOnSubmit &&
-      (!proof.axCapabilities || isAxAdapterAvailable(proof.axCapabilities)) &&
-      fastTools.every((name) => names.has(name)));
-    return { routeId, sessionIdentity, missing, exploreReady: !missing.length, fastActReady };
+    const bound = proof?.routeId === routeId && proof.sessionIdentity === sessionIdentity &&
+      proof.sameSessionBound && proof.targetBound && fastTools.every((name) => names.has(name));
+    const officialTableExecutionAvailable = !!(bound && proof.axAdapterReady && proof.tableConsistentOnSubmit &&
+      (!proof.axCapabilities || isAxAdapterAvailable(proof.axCapabilities)));
+    const pixelExecutionAvailable = !!(bound && proof.axCapabilities && proof.pixelBindingVerified &&
+      proof.geometryVerified && proof.pixelConsistentOnSubmit &&
+      resolveAxExecutionCapabilities(proof.axCapabilities).pixelExecutionAvailable);
+    return { routeId, sessionIdentity, missing, exploreReady: !missing.length,
+      officialTableExecutionAvailable, pixelExecutionAvailable,
+      fastActReady: officialTableExecutionAvailable || pixelExecutionAvailable };
   }).sort((a, b) => a.missing.length - b.missing.length);
   const exploreRoute = routes.find((route) => route.exploreReady);
-  const fastRoute = routes.find((route) => route.fastActReady);
+  const table = routes.find((route) => route.officialTableExecutionAvailable);
+  const pixel = routes.find((route) => route.pixelExecutionAvailable);
+  const fastRoute = table ?? pixel;
+  const executionPath: ExecutionPath = table ? "official-table" : pixel ? "verified-pixel" : exploreRoute ? "explore" : "blocked";
   return {
-    axCapabilities: proof?.axCapabilities, axAdapterAvailable: !!fastRoute,
+    axCapabilities: proof?.axCapabilities, axAdapterAvailable: !!table,
+    semanticDiscoveryAvailable: proof?.axCapabilities
+      ? resolveAxExecutionCapabilities(proof.axCapabilities).semanticDiscoveryAvailable : !!table,
+    officialTableExecutionAvailable: !!table, pixelExecutionAvailable: !!pixel,
+    fastExecutionAvailable: !!fastRoute, executionPath,
     exploreReady: !!exploreRoute, fastActReady: !!fastRoute, exploreRoute, fastRoute,
     missing: routes[0]?.missing ?? [...requiredFreefallTools],
   };
@@ -68,15 +87,29 @@ export function selectDesktopQaStrategy({
   desktopQA, capabilities, preflight, validSemanticPlan = false, workflowVerified = false, workflowInvalid = false,
 }: {
   desktopQA: DesktopQaSettings;
-  capabilities: { exploreReady: boolean; fastActReady: boolean };
+  capabilities: {
+    exploreReady: boolean; fastActReady?: boolean; fastExecutionAvailable?: boolean;
+    officialTableExecutionAvailable?: boolean; pixelExecutionAvailable?: boolean;
+    semanticDiscoveryAvailable?: boolean; axCapabilities?: AxCapabilities;
+  };
   preflight: { ready: boolean; blocked?: string };
   validSemanticPlan?: boolean;
   workflowVerified?: boolean;
   workflowInvalid?: boolean;
 }) {
   const requestedStrategy = desktopQA.strategy;
+  const { fastActReady, fastExecutionAvailable, axCapabilities } = capabilities;
+  const layered = fastExecutionAvailable !== undefined || capabilities.pixelExecutionAvailable !== undefined ||
+    capabilities.officialTableExecutionAvailable !== undefined || axCapabilities !== undefined;
+  const layers = axCapabilities && resolveAxExecutionCapabilities(axCapabilities);
+  const table = capabilities.officialTableExecutionAvailable ?? (layers?.officialTableExecutionAvailable ?? !layered);
+  const pixel = capabilities.pixelExecutionAvailable === true && layers?.pixelExecutionAvailable !== false;
+  const fastReady = fastActReady !== false && capabilities.semanticDiscoveryAvailable !== false &&
+    (fastExecutionAvailable ?? fastActReady) === true && ((table && layers?.officialTableExecutionAvailable !== false) || pixel);
+  const path: ExecutionPath = table && layers?.officialTableExecutionAvailable !== false ? "official-table" : "verified-pixel";
   const decision = (effectiveStrategy: "fast" | "explore" | "blocked", fallbackReason: string | null) => ({
     requestedStrategy, effectiveStrategy, fallbackReason, batchActionsAllowed: effectiveStrategy === "fast",
+    ...(layered ? { executionPath: effectiveStrategy === "fast" ? path : effectiveStrategy } : {}),
     workflowCandidateUsed: effectiveStrategy === "fast" && desktopQA.reuseWorkflows && workflowVerified,
   });
   if (!desktopQA.enabled) return decision("blocked", "desktop-qa-disabled");
@@ -85,7 +118,9 @@ export function selectDesktopQaStrategy({
     ? decision("explore", null) : decision("blocked", "missing-tools");
   const reason = !desktopQA.batchActions ? "batch-disabled"
     : !desktopQA.preferAccessibility ? "accessibility-disabled"
-    : !capabilities.fastActReady ? "ax-table-unavailable"
+    : !fastReady ? axCapabilities?.failureReason ?? (!axCapabilities ? "ax-table-unavailable"
+      : capabilities.semanticDiscoveryAvailable === false ? "ax-tree-unavailable"
+      : capabilities.pixelExecutionAvailable === false ? "pixel-unavailable" : "ax-table-unavailable")
     : workflowInvalid ? "workflow-invalid"
     : requestedStrategy === "hybrid" && !(desktopQA.reuseWorkflows && workflowVerified) ? "workflow-miss"
     : !validSemanticPlan ? "missing-semantic-plan" : null;
@@ -94,10 +129,47 @@ export function selectDesktopQaStrategy({
 }
 
 // Only freefall_run_task accepts these params. freefall_decide always uses the session backend.
+export interface RunTaskDeciderHealth {
+  geminiConfigured?: boolean;
+  geminiAuthorized?: boolean;
+  primaryState?: ModelHealthState;
+  runningDecider?: DesktopQaDeciderProvider;
+  configuredProviders?: readonly DesktopQaDeciderProvider[];
+  allowedProviders?: readonly DesktopQaDeciderProvider[];
+  unavailableProviders?: readonly DesktopQaDeciderProvider[];
+  submitted?: boolean;
+}
 export function resolveRunTaskDeciderParam(
-  { decider }: Pick<DesktopQaSettings, "decider">,
-  health: { geminiConfigured?: boolean; geminiAuthorized?: boolean },
+  { decider, desktopQADeciderPolicy }: Pick<DesktopQaSettings, "decider"> & {
+    desktopQADeciderPolicy?: Partial<DesktopQaDeciderPolicy>;
+  },
+  health: RunTaskDeciderHealth,
+  policy: Partial<ResolvedDesktopQaDeciderPolicy> | undefined = desktopQADeciderPolicy,
 ) {
+  const primary = decider === "inherit" ? health.runningDecider : decider;
+  if (policy || health.primaryState || health.unavailableProviders?.length) {
+    const { strategy, ...fields } = policy ?? {};
+    if (strategy !== undefined && strategy !== decider) {
+      return { params: {}, fallbackReason: "decider-policy-mismatch", blocked: true };
+    }
+    const rules = DesktopQaDeciderPolicySchema.parse(fields);
+    const permitted = (provider: DesktopQaDeciderProvider) => rules.authorizedProviders.includes(provider) &&
+      health.configuredProviders?.includes(provider) && health.allowedProviders?.includes(provider) &&
+      (provider !== "gemini:gemini-decision-2" || (health.geminiConfigured !== false && health.geminiAuthorized !== false)) &&
+      !health.unavailableProviders?.includes(provider);
+    const blocked = (health.primaryState && !["available", "unknown"].includes(health.primaryState)) ||
+      (primary && health.unavailableProviders?.includes(primary));
+    if (blocked) {
+      const backup = rules.fallbackEnabled && primary && !health.submitted &&
+        rules.fallbackProviders.find((provider) => provider !== primary && permitted(provider));
+      if (backup) return { params: { decider: backup }, fallbackReason: "authorized-fallback" };
+      return { params: {}, fallbackReason: "decider-unavailable", blocked: true };
+    }
+    if (decider !== "inherit" && (decider === health.runningDecider || permitted(decider))) {
+      return { params: { decider }, fallbackReason: null };
+    }
+    if (decider !== "inherit") return { params: {}, fallbackReason: "decider-not-authorized", blocked: true };
+  }
   const fallbackReason = decider !== "gemini:gemini-decision-2" ? null :
     health.geminiConfigured !== true ? "gemini-not-configured" :
     health.geminiAuthorized !== true ? "gemini-not-authorized" : null;
@@ -232,6 +304,8 @@ export const DesktopQaMetricsSchema = z.strictObject({
   verificationMs: duration, recoveryMs: duration, totalMs: duration, operationToVisibleMs: duration,
   operationToVerifiedMs: duration, freefallTaskMs: duration, plannerTurns: count, mcpCalls: count,
   retries: count, riskTimeouts: count, executionStrategy: metric(z.enum(["fast", "explore", "blocked"])),
+  settleTimeouts: count, noProgressStreak: count, confirmationCount: count, observedConfirmationCount: count,
+  quotaEvents: count, rateLimitEvents: count,
   taskOutcome: metric(TaskOutcomeSchema), verificationResult: metric(VerificationResultSchema),
   decisionBackend: metric(DecisionBackendSchema), decisionLatencyMs: duration, decisionTimeouts: count,
   firstAttemptPassed: metric(z.boolean()),
@@ -248,10 +322,12 @@ export function createEmptyDesktopQaMetrics(): DesktopQaMetrics {
     .map((name) => [name, { value: null, source: "unavailable" }])));
 }
 export function buildDesktopQaPerformanceSummary(metrics: Partial<DesktopQaMetrics>) {
-  const summary = DesktopQaMetricsSchema.parse({ ...createEmptyDesktopQaMetrics(), ...metrics });
+  const supplied = Object.fromEntries(Object.entries(metrics).filter(([, value]) => value !== undefined));
+  const summary = DesktopQaMetricsSchema.parse({ ...createEmptyDesktopQaMetrics(), ...supplied });
   summary.totalMs = metrics.totalMs ?? summary.totalDurationMs;
   summary.settleMs = metrics.settleMs ?? summary.settleWaitMs;
   summary.plannerTurns = metrics.plannerTurns ?? summary.freefallInternalPlanTurns;
+  summary.freefallInternalPlanTurns = metrics.freefallInternalPlanTurns ?? summary.plannerTurns;
   summary.mcpCalls = metrics.mcpCalls ?? summary.mcpCallCount;
   summary.retries = metrics.retries ?? summary.retryCount;
   summary.riskTimeouts = metrics.riskTimeouts ?? summary.riskCheckTimeouts;

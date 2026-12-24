@@ -54,17 +54,17 @@ test("serialized atomic writes, private mode, scope isolation and a maximum of 1
   const paseoHome = await temporaryHome(t);
   const store = new WorkflowStore({ paseoHome });
   const directory = join(paseoHome, "plugin-data", "paseo-team-manager");
-  const file = join(directory, "workflows.v1.json");
+  const file = join(directory, "v3", "workflows.v1.json");
   assert.ok((await Promise.all(Array.from({ length: 101 }, (_, i) =>
     store.save({ ...workflow, workflowId: "send-" + i }, enabled)))).every(Boolean));
   await store.flush();
   assert.equal((await stat(file)).mode & 0o777, 0o600);
-  assert.deepEqual(await readdir(directory), ["workflows.v1.json"]);
+  assert.deepEqual(await readdir(join(directory, "v3")), ["workflows.v1.json"]);
   assert.equal(JSON.parse(await readFile(file, "utf8")).length, 100);
   const other = new WorkflowStore({ directory });
   assert.equal(await other.lookup({ ...workflow, workflowId: "send-0" }, enabled), null);
   const key = { ...workflow, workflowId: "send-100" };
-  assert.deepEqual(await other.lookup(key, enabled), key);
+  assert.deepEqual(await other.lookup(key, enabled), { ...key, schemaVersion: 3 });
   for (const change of [{ scopeKey: "other" }, { channel: "simulated" as const }, { appVersion: "2" },
     { pageSignature: "new" }, { workflowVersion: 2 }, { bundleId: "other" }]) {
     assert.equal(await other.lookup({ ...key, ...change }, enabled), null);
@@ -80,5 +80,5 @@ test("corrupt or polluted workflow files are cache misses and the next valid sav
     assert.equal(await store.lookup(workflow, enabled), null);
   }
   assert.equal(await store.save(workflow, enabled), true);
-  assert.deepEqual(await store.lookup(workflow, enabled), workflow);
+  assert.deepEqual(await store.lookup(workflow, enabled), { ...workflow, schemaVersion: 3 });
 });

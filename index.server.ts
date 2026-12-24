@@ -1,7 +1,10 @@
 import { join } from "node:path";
+import { FreefallModelHealthService } from "./server/freefall-model-health.ts";
+import { FreefallPixelAdapter } from "./server/freefall-pixel-adapter.ts";
+import { createFreefallAxAdapter } from "./server/freefall-ax-adapter.ts";
 import { FreefallHealthService } from "./server/freefall-health.ts";
 import { MacAccessibilityReader } from "./server/macos-ax-reader.ts";
-import { applyDesktopQaPatch, resolveDesktopQaSettings } from "./shared/desktop-qa-settings.ts";
+import { applyDesktopQaPatch, resolveDesktopQaSettings, resolveDesktopQaDeciderPolicy } from "./shared/desktop-qa-settings.ts";
 import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
 import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
@@ -47,7 +50,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     desktopQaCoordinator?.reset();
     cancelAutoArchive();
   });
-  const desktopEnabled = () => cache.getStatus() === "ready" && cache.getSettings().enabled && cache.getSettings().desktopQA.enabled;
+  const desktopEnabled = () => !disposed && cache.getStatus() === "ready" && cache.getSettings().enabled && cache.getSettings().desktopQA.enabled;
   const effectiveSettings = () => cache.getStatus() === "ready" ? cache.getSettings()
     : applyDesktopQaPatch(cache.getSettings(), { enabled: false });
   let workflowStore: WorkflowStore | undefined;
@@ -55,10 +58,15 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const coordinator = () => {
     if (!desktopEnabled()) return;
     if (!desktopQaCoordinator) {
-      const directory = join(process.env.PASEO_HOME || join(homeDir, ".paseo"), "plugin-data", "paseo-team-manager", "v2");
+      const directory = join(process.env.PASEO_HOME || join(homeDir, ".paseo"), "plugin-data", "paseo-team-manager");
+      const reader = new MacAccessibilityReader();
       workflowStore = new WorkflowStore({ directory, enabled: () => desktopEnabled() && cache.getSettings().desktopQA.reuseWorkflows });
       desktopQaCoordinator = new DesktopQaCoordinator({ workflowStore, isEnabled: desktopEnabled,
-        health: new FreefallHealthService(), reader: new MacAccessibilityReader(),
+        health: new FreefallHealthService({ baselinePath: join(directory, "v3", "health-baseline.json"),
+          checkAccessibilityTrusted: () => reader.checkAccessibilityTrusted() }),
+        reader, axAdapter: createFreefallAxAdapter(), pixelAdapter: new FreefallPixelAdapter({ reader }),
+        modelHealth: new FreefallModelHealthService(),
+        getDeciderPolicy: () => resolveDesktopQaDeciderPolicy(cache.getSettings()),
         getPolicy: () => resolveDesktopQaSettings(cache.getSettings()),
       });
       for (const [id, turn] of earlyTurns) desktopQaCoordinator.onAgentTurnBefore(id, turn);
@@ -72,8 +80,16 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       id => runtime.configGeneration.get(id)?.generation ?? 0);
   };
   let syncRevision = 0;
+  function modelAuthorization(settings: ReturnType<typeof cache.getSettings>) {
+    const { planner, decider } = resolveDesktopQaSettings(settings);
+    const { fallbackEnabled, fallbackProviders, authorizedProviders } = resolveDesktopQaDeciderPolicy(settings);
+    // Fallback order is significant, authorization membership is not ordered.
+    return JSON.stringify([planner, decider, fallbackEnabled, fallbackProviders, [...authorizedProviders].sort()]);
+  }
   const unsubscribeSettings = cache.subscribe((next, prev) => {
-    if (!desktopEnabled() || JSON.stringify(resolveDesktopQaSettings(next)) !== JSON.stringify(resolveDesktopQaSettings(prev))) desktopQaCoordinator?.reset();
+    const modelChanged = modelAuthorization(next) !== modelAuthorization(prev);
+    if (!desktopEnabled() || modelChanged || JSON.stringify(resolveDesktopQaSettings(next)) !== JSON.stringify(resolveDesktopQaSettings(prev)))
+      desktopQaCoordinator?.reset(modelChanged);
     if (computeTeamSyncFingerprint(next) !== computeTeamSyncFingerprint(prev)) {
       syncRevision++;
       cancelAutoArchive();
@@ -139,7 +155,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const currentSettings = effectiveSettings();
       const parentEffective = parent && !parent.archivedAt && resolveSessionIdentity(parent).isCommander
         ? resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir }) : null;
-      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool());
+      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool);
     }
     if (!identity.isCommander || !resolveEffectiveTeamConfig({ ...request, settings, homeDir }).enabled) return;
     const providers = await catalogCache.ensureFresh(context.paseo, { cwd: request.cwd });

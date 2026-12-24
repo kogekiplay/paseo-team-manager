@@ -1031,6 +1031,8 @@ test("roster offers one trusted idle QA, respects live slots and suppresses all 
   const plan = await call();
   assert.partialDeepStrictEqual(plan.desktopQa, {
     hostPlatform: "darwin", strategy: "hybrid", settleMs: 350, reuseWorkflows: true, axAdapterAvailable: false,
+    semanticDiscoveryAvailable: false, officialTableExecutionAvailable: false, pixelExecutionAvailable: false,
+    fastExecutionAvailable: false, executionPath: "blocked", modelHealth: { planner: "unknown", decider: "unknown" },
   });
   assert.deepEqual(plan.desktopQaDispatch, { action: "reuse", roleId: "qa", agentId: "selected", count: 1 });
   assert.deepEqual(plan.members, (original.structuredContent as typeof plan).members);

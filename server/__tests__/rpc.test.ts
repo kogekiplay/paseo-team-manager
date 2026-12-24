@@ -5,7 +5,7 @@ import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
-  reloadIdleSessionsRpc, WorkspaceTeamAgentSchema,
+  reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc,
   type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
@@ -243,14 +243,60 @@ test("agent panel prefers the session directory even with an explicit workspace 
   assert.equal((await handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, values, homeDir)).cwd, cwd);
 });
 
-function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>) {
+function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
+    desktop?: Parameters<typeof registerTeamRpcs>[6], getSettings = settings.getSettings) {
   const handlers = new Map<string, (input: unknown, context: { paseo: HostPaseoApi }) => unknown>();
   const server = {
     handle: (rpc: { name: string }, handler: NonNullable<ReturnType<typeof handlers.get>>) => handlers.set(rpc.name, handler),
   } as unknown as Pick<PluginServerContext, "handle">;
-  registerTeamRpcs(server, { ...settings, isReady: () => true }, homeDir, undefined, undefined, getProtectedAgentIds);
+  registerTeamRpcs(server, { ...settings, getSettings }, homeDir, undefined, undefined, getProtectedAgentIds, desktop);
   return handlers;
 }
+
+test("desktop RPCs short-circuit when disabled, route v2 and separate refresh from authorized rechecks", async () => {
+  const calls: unknown[] = [];
+  let enabled = false;
+  const handlers = registeredHandlers(undefined, () => {
+    calls.push("factory");
+    return {
+      async getManagementStatus(workspaceId, detailVersion) {
+        calls.push({ workspaceId, detailVersion });
+        return { enabled: false };
+      },
+      async refreshDiagnostics(input) {
+        calls.push(input);
+        if (input?.workspaceId === "error") throw new Error("Bearer private");
+        return { ok: true, enabled: true, refreshedAt: 5, scope: "diagnostics", message: "diagnostics_refreshed",
+          error: null, recheckState: "not_requested" };
+      },
+      async recheckModelHealth(input) {
+        calls.push(input);
+        throw new Error("Bearer raw-provider-error");
+      },
+    };
+  }, () => applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled }));
+  const status = handlers.get(getDesktopQaStatusRpc.name)!;
+  const refresh = handlers.get(refreshDesktopQaRpc.name)!;
+  const ctx = { paseo: unusedPaseo };
+  const query = { workspaceId: "fixture", detailVersion: 2 };
+  const diagnostic = { scope: "diagnostics" };
+  const model = { scope: "model_recheck", provider: "openai:gpt-6-luna" };
+  assert.deepEqual(await status(query, ctx), { enabled: false });
+  assert.partialDeepStrictEqual(refreshDesktopQaRpc.output.parse(await refresh(model, ctx)),
+    { enabled: false, message: "disabled", recheckState: "not_requested" });
+  assert.deepEqual(calls, []);
+  enabled = true;
+  await status(query, ctx);
+  assert.deepEqual(calls, ["factory", query]);
+  assert.equal(refreshDesktopQaRpc.output.parse(await refresh(diagnostic, ctx)).message, "diagnostics_refreshed");
+  const failed = refreshDesktopQaRpc.output.parse(await refresh(model, ctx));
+  assert.partialDeepStrictEqual(failed, { ok: false, error: "refresh_failed", recheckState: "unavailable" });
+  assert.doesNotMatch(JSON.stringify(failed), /Bearer|raw-provider/);
+  assert.deepEqual(calls, ["factory", query, "factory", diagnostic, "factory", model]);
+  const failedDiagnostics = refreshDesktopQaRpc.output.parse(await refresh({ ...diagnostic, workspaceId: "error" }, ctx));
+  assert.partialDeepStrictEqual(failedDiagnostics, { ok: false, error: "refresh_failed", recheckState: "not_requested" });
+  assert.throws(() => refreshDesktopQaRpc.input.parse({ ...model, provider: "https://untrusted.invalid" }));
+});
 
 test("archive RPC scopes by parent, deduplicates pages and keeps one matching idle per enabled commander", async () => {
   const rpc = archiveStaleSubagentsRpc;

@@ -12,6 +12,8 @@ import { resolveWorkflowBatchFromAxTable, type SemanticPlan } from "../../shared
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import { parseControlReply } from "../freefall-control-probe.ts";
+import { FreefallPixelAdapter } from "../freefall-pixel-adapter.ts";
+import type { MacAccessibilityReader } from "../macos-ax-reader.ts";
 import type { FreefallAxAdapter } from "../freefall-ax-adapter.ts";
 import type { FreefallHealthReport } from "../freefall-health.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
@@ -102,23 +104,28 @@ function fixture(t: TestContext, options: Options = {}) {
         expectedStateReached: true, targetValid: true, appValid: true, windowValid: true };
     },
   };
-  const lock = new DesktopQaCoordinator({ now: () => time, workflowStore: options.store, isEnabled: () => options.enabled !== false,
-    reader: options.pixel ? { readTree: async ({ bundleId }) => ({
+  const reader: Pick<MacAccessibilityReader, "readTree"> = { readTree: async ({ bundleId }) => ({
       bundleId, axTrusted: true, semanticTreeAvailable: true, targetValidated: true, freefallElementTableAvailable: false,
       failureReason: null, pid: 1, launchTime: 100, windows: [],
       tree: { bundleId, pid: 1, launchTime: 100, truncated: false, treeVersion: "version",
-        window: { index: 0, title: "fixture", identifier: "window", position: { x: 20, y: 20 }, size: { width: 400, height: 300 } },
+        window: { windowIdentity: "w", index: 0, title: "fixture", identifier: "window", position: { x: 20, y: 20 }, size: { width: 400, height: 300 } },
         nodes: semanticPlan.steps.map(({ id }, i) => ({ role: "AXButton", title: id, identifier: id, subrole: null,
           description: null, help: null, enabled: true, focused: false, visible: true, overlay: false, ancestorRoles: [],
           siblingIndex: i, position: { x: 60 + i * 40, y: 60 }, size: { width: 20, height: 20 } })),
       },
-    }) } : undefined,
-    pixelMapping: options.pixel ? async () => ({
-      isolationVerified: true, windowValidated: true, unobstructed: true,
-      targetWindow: { x: options.pixel === "moved" ? 30 : 20, y: 20, width: 400, height: 300 },
-      captureRegion: { x: 20, y: 20, widthPt: 400, heightPt: 300 }, jpegSize: { width: 800, height: 600 },
-    }) : undefined,
-    axAdapter: options.receipts ? adapter : undefined, health: {
+    }) };
+  const lock = new DesktopQaCoordinator({ now: () => time, workflowStore: options.store, isEnabled: () => options.enabled !== false,
+    reader: options.pixel ? reader : undefined,
+    pixelAdapter: options.pixel ? new FreefallPixelAdapter({ reader, executor: adapter, capture: async () => {
+      const expected = { sessionIdentity: "one", windowIdentity: "w", displayIdentity: "display", frameSeq: seq };
+      return { expected, processIdentity: "1:100", routeId: "magpie", signature: "page" + seq, context: {
+        geometry: { source: "trusted-capture", ...expected },
+        isolationVerified: true, windowValidated: true, unobstructed: true,
+        targetWindow: { x: options.pixel === "moved" ? 30 : 20, y: 20, width: 400, height: 300 },
+        captureRegion: { x: 20, y: 20, widthPt: 400, heightPt: 300 }, jpegSize: { width: 800, height: 600 },
+      } };
+    } }) : undefined,
+    axAdapter: options.pixel ? undefined : options.receipts ? adapter : undefined, health: {
       check: async () => { checks++; return health; }, clearCache() {},
     } });
   t.after(() => lock.dispose());
@@ -189,7 +196,8 @@ function fixture(t: TestContext, options: Options = {}) {
     emit("task_status", { id }, { ...task, state, ...(outcome === undefined ? {} : { outcome }) });
     return call("sync_task");
   }
-  function visual(backend = "openai:gpt-6-luna", image = "changed", questionFields: object = {}, decisionFields: object = {}) {
+  async function visual(backend = "openai:gpt-6-luna", image = "changed", questionFields: object = {}, decisionFields: object = {}) {
+    await call("prepare_verification");
     observe(3, image);
     emit("decide", { questions: questions.map(q => ({ ...q, ...questionFields })), ...decisionFields },
       questions.map(({ name }) => ({ name, kind: "predicate",
@@ -242,6 +250,7 @@ function codexTimeline(t: TestContext, server: "magpie" | "freefall", privateApp
     assert.equal((await f.call("bind_task", { taskId: String(id) })).canonicalTaskId, String(id));
     f.emitTool(prefix + "task_status", { id }, { structuredContent: { result: { ...task, state: "done", outcome: "completed" } } });
     assert.equal((await f.call("sync_task")).executionResult, "completed");
+    assert.equal((await f.call("prepare_verification")).allowed, true);
     observe(before);
     const questions = lifecycle ? issued.questions.map(q => ({ ...q, options: null, levels: null })) : issued.questions;
     const answers = questions.map(({ name }) => ({ name, kind: "predicate", backend, latency_ms: 45,
@@ -306,7 +315,7 @@ test("Decision input only permits nullable options and levels on unchanged predi
     const f = fixture(t);
     await f.start();
     await f.status("completed");
-    f.visual(undefined, undefined, question, outer);
+    await f.visual(undefined, undefined, question, outer);
     const result = await f.call("verify", { report });
     if (accepted) assert.equal(result.report.status, "passed");
     else noPass(result);
@@ -515,7 +524,7 @@ test("01 v0.3.0 background task, opaque wide ID, completed and independent Luna 
   assert.equal((await f.call("bind_task", { taskId: id + 1 })).status, "blocked");
   assert.equal((await f.status(null, "active")).status, "observed");
   assert.equal((await f.status("completed")).executionResult, "completed");
-  f.visual();
+  await f.visual();
   const result = await f.call("verify", { report });
   assert.partialDeepStrictEqual(result.report, { status: "passed", taskId: id, independentVisualVerified: true,
     metrics: { decisionLatencyMs: { value: 45 }, decisionBackend: { value: "openai:gpt-6-luna" },
@@ -531,7 +540,7 @@ test("02 v0.2.0 missing outcome requires task list and independent verification"
     const f = fixture(t);
     await f.start();
     f.emit("tasks", {}, [{ ...task, state: "done" }]);
-    if (proof) f.visual();
+    if (proof) await f.visual();
     const result = await f.call("verify", { report });
     assert.equal(result.report.taskOutcome, "missing");
     if (proof) assert.equal(result.report.status, "passed");
@@ -547,7 +556,7 @@ test("03 completed or forged done cannot bypass frame and business checks throug
     const f = fixture(t);
     await f.start();
     await f.status("completed");
-    if (withVisual) f.visual();
+    if (withVisual) await f.visual();
     for (const field of ["runState", "taskOutcome", "actStatus", "lunaVerification"]) {
       assert.equal((await f.call(action, { report: { ...report, [field]: "completed" } })).reason, "invalid-input");
     }
@@ -567,7 +576,7 @@ test("03 completed or forged done cannot bypass frame and business checks throug
     const drift = fixture(t);
     await drift.start();
     await drift.status("completed");
-    drift.visual();
+    await drift.visual();
     Object.assign(drift.health, change);
     const result = await drift.call("release", { report });
     noPass(result);
@@ -576,7 +585,7 @@ test("03 completed or forged done cannot bypass frame and business checks throug
   const stale = fixture(t);
   await stale.start();
   await stale.status("completed");
-  stale.visual();
+  await stale.visual();
   stale.advance(30_001);
   noPass(await stale.call("verify", { report }));
 });
@@ -587,7 +596,7 @@ test("04 needs_input freezes retries and stays sticky across later completion", 
   assert.equal((await f.status("needs_input")).reason, "needs-input");
   assert.equal((await f.call("prepare_submit", submit)).status, "blocked");
   await f.status("completed");
-  f.visual();
+  await f.visual();
   const result = await f.call("verify", { report });
   noPass(result);
   assert.equal(result.report.intervention, "needs-input");
@@ -598,7 +607,7 @@ test("05 stopped and contradictory outcome cannot score", async t => {
     const f = fixture(t);
     await f.start();
     assert.equal((await f.status("stopped", state)).status, "blocked");
-    f.visual();
+    await f.visual();
     noPass(await f.call("release", { report }));
   }
 });
@@ -620,7 +629,7 @@ test("07 ok and a static heartbeat cannot prove an expected change", async t => 
   const g = fixture(t);
   await g.start();
   await g.status("completed");
-  g.visual(undefined, "initial");
+  await g.visual(undefined, "initial");
   noPass(await g.call("verify", { report }));
 });
 
@@ -649,7 +658,7 @@ test("09 verified workflow is saved semantically, rebound to new controls, and s
   await f.start();
   f.observe(2, "opened");
   await f.status("completed");
-  f.visual();
+  await f.visual();
   const evidence = semanticPlan.steps.map(({ id, expectedState }, i) => ({ id, expectedState, observed: true, frameSeq: i + 2 }));
   const unsafe = { ...semanticPlan, steps: [{ ...semanticPlan.steps[0], semanticLocator: { role: "AXSecureTextField", label: "password" } }] };
   assert.equal((await f.call("verify", { report, semanticPlan: unsafe })).reason, "invalid-input");
@@ -660,18 +669,19 @@ test("09 verified workflow is saved semantically, rebound to new controls, and s
     assert.equal((await g.batch()).reason, "confirmation-denied");
     assert.deepEqual(g.sent, ["press #" + (10 + offset)]);
   }
-  const saved = await readFile(join(directory, "workflows.v1.json"), "utf8");
+  const saved = await readFile(join(directory, "v3", "workflows.v1.json"), "utf8");
   assert.doesNotMatch(saved, /#\d|password|securetext|private-workspace|task_id/i);
-  assert.equal(JSON.parse(saved)[0].schemaVersion, 2);
+  assert.equal(JSON.parse(saved)[0].schemaVersion, 3);
   for (const pixel of ["verified", "moved"] as const) {
     const replay = fixture(t, { store, pixel, receipts: [] });
-    assert.equal((await replay.plan(true)).workflowCandidateUsed, true);
-    const result = await replay.batch();
+    const selected = await replay.plan(true);
+    assert.equal(selected.workflowCandidateUsed, pixel === "verified", JSON.stringify(selected));
     if (pixel === "moved") {
-      assert.equal(result.reason, "mapping-unverified");
+      assert.partialDeepStrictEqual(selected, { effectiveStrategy: "explore", axFailureReason: "mapping-unverified" });
+      assert.equal((await replay.batch()).status, "blocked");
       assert.deepEqual(replay.sent, []);
     } else {
-      assert.equal(result.status, "next-batch");
+      assert.equal((await replay.batch()).status, "next-batch");
       assert.deepEqual(replay.sent, ["click 100 100"]);
       assert.partialDeepStrictEqual(await replay.lock.getManagementStatus(), { health: {
         axAdapterAvailable: false, axCapabilities: { freefallElementTableAvailable: false, coordinateMappingAvailable: true },
@@ -680,15 +690,18 @@ test("09 verified workflow is saved semantically, rebound to new controls, and s
   }
 });
 
-test("10 decision timeout and local fallback count risk without accepting offline answers", async t => {
+test("10 verification timeout and local fallback stay independent of risk and settle timeouts", async t => {
   const f = fixture(t);
   await f.start();
   await f.status("completed");
-  f.emit("decide", {}, "timeout", true);
-  f.visual("local");
+  const permit = await f.call("prepare_verification");
+  f.emit("decide", { questions: permit.questions }, "timeout", true);
+  await f.call("sync_task");
+  f.advance(1500);
+  await f.visual("local");
   const result = await f.call("verify", { report });
   noPass(result);
-  assert.partialDeepStrictEqual(result.report.metrics, { decisionTimeouts: { value: 1 }, riskTimeouts: { value: 1 },
+  assert.partialDeepStrictEqual(result.report.metrics, { decisionTimeouts: { value: 1 }, riskTimeouts: { value: null, source: "unavailable" },
     decisionBackend: { value: "local" } });
   assert.ok(result.report.metrics!.fallbackCount.value! >= 1);
 });
@@ -699,7 +712,7 @@ test("11 unconfigured Gemini falls back to inheritance and Luna remains usable",
   for (const reply of [planned, issued]) assert.deepEqual(reply.runTaskDecider, { params: {}, fallbackReason: "gemini-not-configured" });
   assert.ok(!("decider" in issued.freefallRunTaskParams));
   await f.status("completed");
-  f.visual();
+  await f.visual();
   assert.equal((await f.call("verify", { report })).report.status, "passed");
 });
 
@@ -713,7 +726,7 @@ test("12 microphone and talk-shortcut warnings allow desktop verification, disab
     microphone: "denied", talkShortcut: "conflict", axAdapterAvailable: false, targetVerified: true,
   } });
   await f.status("completed");
-  f.visual();
+  await f.visual();
   assert.equal((await f.call("release", { report })).report.status, "passed");
 });
 

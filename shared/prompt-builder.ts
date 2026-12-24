@@ -62,6 +62,7 @@ export interface DriftedSubagentPromptItem extends SubagentSyncPlan {
 const outcomeRules = "核对不透明 task_id 和 outcome，禁凭 done 判通过。completed 或旧版缺字段仍须画面和业务断言，needs_input 暂停禁编造，stopped 禁算通过，unknown task 先核屏禁重提。";
 const safetyRules = "关闭、Return、重放或 Private Drive 触发确认即暂停上报，禁自动批准、重发、切 Drive 绕过或记录密码。";
 const performanceRules = "分列调度、内部任务、操作至可见、独立核验、总耗时，并行段禁相加，缺失标 unavailable。";
+const freefall031 = "后台启动仅一次，已运行禁重复 open，新窗分批。重复动作或无进展即停，确认暂停禁重放。滚动核验目标位置，额度耗尽立即停发禁重试。用 valueRef 替换 [typed N chars: kind]，隐私遮蔽不关密码管理器。报十态结果及等待、决策、风险三类独立超时。";
 const deviceRules = "同一模拟器或仿真器禁止多 QA 并发操作。";
 
 function desktopRoleInstructions(roleId: string, hostPlatform: HostPlatform, settings: DesktopQaSettings) {
@@ -77,12 +78,12 @@ function desktopRoleInstructions(roleId: string, hostPlatform: HostPlatform, set
   ];
   const policy = `策略 ${settings.strategy}，settleMs=${settings.settleMs}。`;
   const steps = mac ? [
-    "2. 动态发现直连 freefall_* 或 Magpie freefall__freefall_*（含 run_code 同名路由）。按路由与会话分组，缺必需工具即阻塞，禁止虚构 AX 工具。仅同轮可核实的官方调用可作证，run_code 自报无效。",
-    "3. 先 freefall_tasks 确认无活动任务或待执行命令，再 freefall_observe 核对 background、Private mode 绑定专用测试应用、页面及合成标记。网页须用独立浏览器应用，仅一个目标标签且已选中，不假设后台标签可见。无关应用、整屏隐私、空帧、错误标签或缺桌面权限立即停止并报告，禁保存或转发无关画面。麦克风或语音快捷键异常不阻塞。",
-    "4. Hybrid 按 Fast / Explore / Recover 局部恢复。prepare_plan 提交场景、预检与 discovery，按 workflowTarget 查已验证流程，或提供脱敏 semanticPlan。fast 用 prepare_batch 由可信适配器一次执行同界面 freefall_act，禁止自行重发。record_batch 按 batchId 检测变化并等稳定，新界面重新解析，异常仅重定位未执行步骤，禁止重放副作用。" + policy,
-    '5. 无可靠 AX 表或陌生页面按返回策略降级 explore。team_desktop_qa_lock(action="prepare_submit") 先消耗许可，严格按返回参数只调用一次 freefall_run_task({"mode":"background","text":"<完整场景>"})。默认 inherit 省略 provider/decider，沿用本机 Terra 规划与官方 Luna 决策，仅 freefall_run_task 按返回参数传 decider。立即 bind_task 原样绑定 task_id，响应未知禁重发。定位、等待、重规划与逐步风险判断交 Freefall。外层禁止逐帧指挥、逐次点击、自动重提、切 drive、绕过确认、操作生产数据、发消息、付款或改权限。' + safetyRules,
+    "2. 动态发现直连 freefall_* 或 Magpie freefall__freefall_*（含 run_code 同名路由）。按路由与会话分组，缺必需工具即阻塞，禁止虚构 AX 工具。只认同轮官方调用证据，run_code 自报无效。",
+    "3. 先 freefall_tasks 确认无活动任务或待执行命令，再 freefall_observe 核对 background、Private mode 绑定专用测试应用、页面及合成标记。网页须用独立浏览器应用，仅一个目标标签且已选中，不假设后台标签可见。无关应用、整屏隐私、空帧、错误标签或缺桌面权限立即停止并报告，禁保存或转发无关画面。麦克风或语音快捷键异常不阻塞。启动须 prepare_plan(launchIfNeeded=true)，仅执行返回的单独 open；新窗就绪重检，进程变化即停。",
+    "4. Hybrid 用 Fast/Explore/Recover 局部恢复。prepare_plan 交场景、预检、discovery、workflowTarget 或脱敏 semanticPlan。recheckPending 按第7条核验，以 sync_task 代 verify，重查任务与帧。fast 用 prepare_batch 经可信适配器执行同页 freefall_act，禁重发。record_batch 按 batchId 等稳定，换页重解析，仅重定位未执行步骤。仅用官方同会话表或可信像素，禁将外部 AX 编号当 #N。滚动无变化不算到底，最多重定位一次。缺参暂停。" + policy,
+    '5. 按返回策略降级 explore。team_desktop_qa_lock(action="prepare_submit") 先消耗许可，严格按返回参数只调用一次 freefall_run_task({"mode":"background","text":"<完整场景>"})。默认 inherit 省略 provider/decider，沿用 Terra 规划与 Luna 决策，仅 freefall_run_task 按许可传 decider。立即 bind_task 绑定 task_id，失败无 ID 用 sync_task，响应未知禁重发。定位、等待、重规划与逐步风险判断交 Freefall。外层禁止逐帧指挥、逐次点击、自动重提、切 drive、绕过确认、操作生产数据、发消息、付款或改权限。' + safetyRules,
     `6. 设总截止时间，以 freefall_task_status(id=task_id) 按 ${desktopQaPollDelaysMs.map((ms) => ms / 1000 + "s").join("→")} 退避，随后每 10s 轮询，每次查后 sync_task，按 renewAfterMs 定期 renew。Magpie run_code 限 50s 且无定时器，勿在单次调用中等待。超时或目标异常先重新查 freefall_tasks，立即用 team_desktop_qa_lock(action="check_stop") 核验仍持有本轮租约、唯一活动任务是自己绑定的 ID 且无未知命令，仅 allowed=true 可 freefall_stop。用户接管立即冻结，禁输入、抢焦点、重提或停止任务，直接 release(reason="user-takeover")，未确认空闲标记 externalTaskStillRunning。` + outcomeRules,
-    "7. 结束后重新 freefall_observe 取新帧并确认目标，按 questions 调 freefall_decide 一次批量核验（不传 decider，local 不算视觉核验），再 freefall_observe，verify 交脱敏 report 含 controlsMatch、postFrameSeq 与断言，陌生页面仅凭完整 stepEvidence 与匹配的 semanticPlan 申请复用，冲突或低置信度须复核。done/ok 不能单独判通过，中间检查点须有对应证据，禁止由终态倒推。阻塞先保存已验证进度并诊断，仅按 Recover 返回的安全定位许可 retry 最多重试一次，只执行确认未执行且安全的剩余步骤，剔除已执行或副作用未知步骤。手动 freefall_act 仅限完全空闲时单步定位或用户指定操作，先用 status.singleStep 核准，禁止与整项任务并发。",
+    "7. 结束后先取 prepare_verification 许可，获准才重新 freefall_observe 取新帧并确认目标，按 questions 调 freefall_decide 一次批量核验（不传 decider，local 不算视觉核验），再 freefall_observe，verify 交脱敏 report 含 controlsMatch、postFrameSeq 与断言，陌生页面仅凭完整 stepEvidence 与匹配的 semanticPlan 申请复用，冲突或低置信度须复核。done/ok 不能单独判通过，中间检查点须有对应证据，禁止由终态倒推。阻塞先保存已验证进度并诊断，仅按 Recover 返回的安全定位许可 retry 最多重试一次，只执行确认未执行且安全的剩余步骤，剔除已执行或副作用未知步骤。手动 freefall_act 仅限完全空闲时单步定位或用户指定操作，先用 status.singleStep 核准，禁止与整项任务并发。",
   ] : [
     "2. 核实本机已安装的桌面工具及权限。未安装 Freefall MCP 时用本机可用桌面工具，共享桌面须持锁串行执行。缺少所需工具、权限或锁就报 blocked，禁止虚构工具。",
     "3. 确认桌面空闲、目标应用与页面匹配且仅使用隔离的合成数据。发现其他活动、隐私画面或目标不符立即停止，禁保存或转发无关画面。麦克风或语音快捷键异常不阻塞。",
@@ -99,7 +100,7 @@ function desktopRoleInstructions(roleId: string, hostPlatform: HostPlatform, set
       "直连用 device_acquire 申请及续租，device_release 释放。Freefall 驱动 iOS 或 Android 均须 acquire 同传 channel 和具体 deviceId。" +
       "一次规划完整场景，写清场景 ID、授权范围、目标应用与页面标识、前置条件、合成数据、有序步骤与副作用、检查点与成功证据、禁止动作、停止条件和清理。",
     ...steps,
-    `8. 脱敏报告 passed/failed/blocked/unverified，列应用版本、目标、实际策略与降级原因、分段实测耗时、task_id（如有）、证据及未覆盖项。${scoringChannels}分别计分。` + performanceRules +
+    `8. 脱敏报告 passed/failed/blocked/unverified，列应用版本、目标、实际策略与降级原因、分段实测耗时、task_id（如有）、证据及未覆盖项。${scoringChannels}分别计分。` + performanceRules + (mac ? freefall031 : "") +
       "只清理本次创建的测试资源，安全时恢复原模式与焦点，接管后不操作。持锁者完成、失败、取消或异常均须 release，" +
       (mac ? "附 report，" : "") + "未确认空闲标记 externalTaskStillRunning。",
   ];
@@ -225,7 +226,7 @@ export function buildCommanderPrompt({
       commanderLine + deviceRules,
       ...(hostPlatform === "darwin" ? [
         "Hybrid 用 Fast / Explore / Recover 局部恢复，副作用禁盲目重发。" + outcomeRules + safetyRules +
-        "默认 inherit，仅 freefall_run_task 按需传 decider，freefall_decide 批量核验，local 不算视觉核验。",
+        "默认 inherit，仅 freefall_run_task 按需传 decider，freefall_decide 批量核验，local 不算视觉核验。" + freefall031,
       ] : []),
       `${scoringChannels}分别计分附证。报策略、分段实测耗时或不可用。` + performanceRules,
     );

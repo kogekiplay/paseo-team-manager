@@ -44,7 +44,8 @@ const preflight = {
 };
 const request = { scenario, preflight, capabilities: [...requiredFreefallTools] };
 
-function toolFixture(lock: DesktopQaCoordinator, policy: DesktopQaSettingsPatch = {}, owner = "A", signal = new AbortController().signal) {
+function toolFixture(lock: DesktopQaCoordinator, policy: DesktopQaSettingsPatch = {}, owner = "A", signal = new AbortController().signal,
+    now = () => 0) {
   lock.onAgentTurnBefore(owner, "turn-" + owner);
   const settings = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: true, ...policy });
   const tool = createDesktopQaLockTool(() => settings, "/tmp", lock);
@@ -55,7 +56,7 @@ function toolFixture(lock: DesktopQaCoordinator, policy: DesktopQaSettingsPatch 
   const labels = { [LABEL_KEYS.role]: "qa", [PARENT_AGENT_ID_LABEL]: agent.parentAgentId };
   const entries: object[] = [];
   const emit = (name: string, input: object, output: unknown) => {
-    entries.push({ turnId: "turn-" + owner, seqEnd: entries.length + 1, timestamp: new Date(0).toISOString(),
+    entries.push({ turnId: "turn-" + owner, seqEnd: entries.length + 1, timestamp: new Date(now()).toISOString(),
       item: { type: "tool_call", name, status: "completed", detail: { type: "unknown", input, output } } });
   };
   const timeline = { refetch: async () => ({ agentId: owner, projection: "canonical", epoch: "test", entries }) };
@@ -69,7 +70,7 @@ test("MCP input is one closed object with discoverable nested report and action 
   const schema = z.toJSONSchema(tool.input, { io: "input" });
   assert.equal(schema.type, "object");
   const json = JSON.stringify(schema);
-  assert.doesNotMatch(json, /"\$ref"|"lunaVerification"|"metrics"/);
+  assert.doesNotMatch(json, /"\$ref"|"\$defs"|"lunaVerification"|"metrics"|"rawTaskEvidence"|"quotaExhausted"/);
   assert.ok(json.length < 25000);
   assert.ok(!("oneOf" in schema) && !("anyOf" in schema));
   assert.equal(schema.additionalProperties, false);
@@ -77,10 +78,10 @@ test("MCP input is one closed object with discoverable nested report and action 
   assert.deepEqual(Object.keys(schema.properties!).sort(), [
     "action", "scenarioId", "turnId", "leaseToken", "singleStep", "scenario", "capabilities", "preflight", "retry",
     "taskId", "observedTasks", "userTakeover", "reason", "externalTaskStillRunning", "report",
-    "channel", "deviceId", "idleConfirmed", "discovery", "workflowTarget", "semanticPlan", "parameters", "stepEvidence", "batchId",
+    "channel", "deviceId", "idleConfirmed", "launchIfNeeded", "discovery", "workflowTarget", "semanticPlan", "parameters", "stepEvidence", "batchId",
   ].sort());
   assert.partialDeepStrictEqual(schema.properties, {
-    action: { enum: ["acquire", "status", "renew", "prepare_submit", "bind_task", "check_stop", "release", "prepare_plan", "prepare_batch", "record_batch", "verify", "device_acquire", "device_release", "sync_task"] },
+    action: { enum: ["acquire", "status", "renew", "prepare_submit", "bind_task", "check_stop", "release", "prepare_plan", "prepare_batch", "record_batch", "verify", "device_acquire", "device_release", "sync_task", "prepare_verification"] },
     discovery: { properties: { routes: { items: { properties: { sessionIdentity: { type: "string" } } } } } },
     semanticPlan: { properties: { steps: { items: { properties: { semanticLocator: { properties: { role: { type: "string" } } } } } } } },
     parameters: { items: { properties: { ref: { type: "string" }, value: { type: "string" } } } },
@@ -497,7 +498,7 @@ function qaHarness(t: TestContext, options: {
     axAdapter: options.official ? undefined : adapter });
   t.after(() => lock.dispose());
   function session(policy: DesktopQaSettingsPatch = { strategy: "fast" }, owner = "A", signal?: AbortSignal) {
-    const { call, emit } = toolFixture(lock, policy, owner, signal);
+    const { call, emit } = toolFixture(lock, policy, owner, signal, () => time);
     const frameAt = (seq: number, content: string) => emit("freefall_observe", {}, { content: [
       { type: "text", text: JSON.stringify({ mode: "background", seq }) },
       { type: "image", data: Buffer.from(content).toString("base64") },
@@ -505,6 +506,7 @@ function qaHarness(t: TestContext, options: {
     let params: object | undefined;
     let questions: object[] = [];
     let task: object | undefined;
+    let decisionSent = false;
     lock.onAgentTurnBefore(owner, "turn-" + owner);
     let leaseToken: string | undefined;
     return async (action: string, data: object = {}) => {
@@ -517,7 +519,7 @@ function qaHarness(t: TestContext, options: {
         emit("freefall_run_task", params, task);
       }
       if (action === "check_stop" && task) emit("freefall_tasks", {}, [task]);
-      if (action === "verify") {
+      if (action === "verify" && !decisionSent) {
         if (task) {
           emit("freefall_tasks", {}, [{ ...task, state: "done", outcome: "completed" }]);
           frameAt(2, "typed");
@@ -525,6 +527,8 @@ function qaHarness(t: TestContext, options: {
         const { visual, ...rest } = data as { visual?: { answers: typeof answers; after: typeof view } | null };
         data = rest;
         if (visual !== null) {
+          decisionSent = true;
+          await call({ action: "prepare_verification", leaseToken });
           frameAt(3, "visible");
           emit("freefall_decide", { questions }, (visual?.answers ?? answers).map(a => ({
             ...a, backend: "openai:gpt-6-luna", kind: "predicate",
@@ -554,6 +558,27 @@ async function executeBatch(call: QaSession, frameSeq: number, value = "QA-9827"
   assert.equal((await call("record_batch", { batchId: "wrong" })).reason, "invalid-batch");
   return call("record_batch", { batchId: issued.batchId });
 }
+
+test("duplicate inputs in a single batch or across fresh tables stop before the repeated dispatch", async t => {
+  for (const endsBatch of [false, true]) {
+    const { session, batches } = qaHarness(t);
+    const call = session();
+    await call("acquire");
+    const steps = [
+      { ...semanticPlan.steps[0], endsBatch },
+      { ...semanticPlan.steps[0], id: "2", hasSideEffect: false },
+    ];
+    const plan = await call("prepare_plan", { ...planInput, semanticPlan: { ...semanticPlan, steps } });
+    assert.partialDeepStrictEqual(plan, { effectiveStrategy: "fast" });
+    if (endsBatch) assert.equal((await executeBatch(call, 1)).status, "next-batch");
+    const blocked = await call("prepare_batch", {
+      preflight: { ...frame, frameSeq: endsBatch ? 2 : 1 }, parameters: [{ ref: "value", value: "QA-9827" }],
+    });
+    assert.partialDeepStrictEqual(blocked, { reason: "repeated-input", resultStatus: "stopped_no_progress", canResubmit: false });
+    assert.equal(batches.length, Number(endsBatch));
+    assert.equal((await call("prepare_submit", submit)).reason, "reconciliation-required");
+  }
+});
 
 test("trusted AX resolves two batches against distinct tables, then verifies once with one Luna latency and no task", async (t) => {
   const { session, batches, delays } = qaHarness(t);
@@ -610,7 +635,7 @@ test("hybrid learns only from complete Explore evidence and a fresh store rebind
   assert.deepEqual(batches, [['type #50 "QA-4567"'], ["press #61"]]);
   assert.equal((await call("verify", { report: finalReport })).workflowSaved, true);
   await call("release");
-  const serialized = await readFile(file, "utf8");
+  const serialized = await readFile(join(directory, "v3", "workflows.v1.json"), "utf8");
   assert.doesNotMatch(serialized, /#\d|QA-4567|QA-9827|Enter once|workspace-A|test window/);
   assert.equal(JSON.parse(serialized)[0].successCount, 2);
   const other = session({}, "B");

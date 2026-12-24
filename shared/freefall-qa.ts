@@ -1,6 +1,9 @@
 import {
-  DecisionBackendSchema, DesktopQaInterventionSchema, VisualDecisionBackendSchema,
-  classifyDesktopQaIntervention, classifyOfficialTaskStatus, normalizeOpaqueTaskId,
+  DecisionBackendSchema, DesktopQaInterventionSchema, VisualDecisionBackendSchema, DesktopQaHealthSnapshotSchema,
+  RawTaskEvidenceSchema,
+  classifyDesktopQaIntervention, classifyOfficialTaskStatus, normalizeOpaqueTaskId, projectRawTaskEvidence,
+  type ConfirmationCategory, type DesktopQaHealthSnapshot, type DesktopQaResultStatus, type ExecutionPath,
+  type RawTaskEvidence, type TargetReadinessPhase,
   type ActReceiptStatus, type DesktopQaIntervention, type ExecutionResult, type OfficialTaskRecord,
   type TaskOutcome, type VerificationResult,
 } from "./freefall-contracts.ts";
@@ -9,7 +12,10 @@ import {
   buildBatchVerificationQuestions, buildDesktopQaPerformanceSummary, DesktopQaMetricsSchema, evaluateLunaBatchVerification,
   FreefallToolsSchema, legacyFreefallSnapshot, LunaBatchVerificationSchema, validateScopedFreefallCapabilities,
 } from "./freefall-strategy.ts";
-import type { DesktopQaSettings } from "./desktop-qa-settings.ts";
+import { DEFAULT_LAUNCH_TIMEOUT_MS, type DesktopQaSettings } from "./desktop-qa-settings.ts";
+import { FrameHealthSchema, type FrameHealth } from "./freefall-frame-health.ts";
+import { classifyModelHealthSignal, mergeModelHealth } from "./freefall-model-health.ts";
+import { DesktopQaStopReasonSchema, ScrollResultSchema, type DesktopQaStopReason, type ScrollResult } from "./freefall-progress.ts";
 export { requiredFreefallTools } from "./freefall-strategy.ts";
 import { z } from "zod";
 
@@ -243,6 +249,80 @@ export const DesktopQaPreflightSchema = z.strictObject({
 });
 type Preflight = z.infer<typeof DesktopQaPreflightSchema>;
 
+export interface TargetReadinessInput {
+  phase?: TargetReadinessPhase;
+  mode: string;
+  authorized: boolean;
+  privateModeBound: boolean;
+  connected: boolean;
+  leaseValid: boolean;
+  otherTaskActive: boolean;
+  unknownPendingCommands: boolean;
+  running?: boolean;
+  launchAllowed?: boolean;
+  launchAttempted?: boolean;
+  elapsedMs: number;
+  launchTimeoutMs?: number;
+  previousPid?: number;
+  pid?: number;
+  processChanged?: boolean;
+  windowBound?: boolean;
+  windowChanged?: boolean;
+  pageMatches?: boolean;
+  markerMatches?: boolean;
+  targetExited?: boolean;
+}
+
+export function evaluateTargetReadiness(input: TargetReadinessInput) {
+  const launched = input.launchAttempted === true || input.phase === "launching";
+  const result = (phase: TargetReadinessPhase, reason: string | null = null) => ({
+    phase, reason, allowInput: phase === "ready", allowOpen: phase === "launching",
+    launchAttempted: phase === "launching" || launched,
+    endsBatch: phase !== "ready", allowForeground: false as const,
+    discardExecutionProof: phase !== "ready",
+  });
+  if (input.phase === "lost" || input.phase === "blocked") return result(input.phase, "target-unavailable");
+  const wasBound = input.phase === "ready" || input.phase === "waiting-page" || input.previousPid !== undefined;
+  if (input.leaseValid !== true || input.otherTaskActive !== false || input.unknownPendingCommands !== false) {
+    return result("blocked", "lease-unavailable");
+  }
+  if (!input.authorized || !input.connected || input.mode !== "background" || !input.privateModeBound) {
+    return result(wasBound ? "lost" : "blocked", "binding-unverified");
+  }
+  if (input.targetExited || input.processChanged || input.windowChanged ||
+      (input.previousPid !== undefined && input.pid !== input.previousPid) ||
+      (wasBound && input.running === false) || (input.phase === "waiting-page" && input.windowBound === false) ||
+      (input.phase === "ready" && (!input.windowBound || !input.running || !input.pid))) {
+    return result("lost", "target-changed");
+  }
+  const timeout = input.launchTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS;
+  if (!Number.isFinite(input.elapsedMs) || input.elapsedMs < 0 || !Number.isFinite(timeout) || timeout <= 0 ||
+      (input.phase !== "ready" && input.elapsedMs >= timeout)) return result("blocked", "launch-timeout");
+  if (input.running === undefined) return result(launched || input.phase === "waiting-window" ? "waiting-window" : "checking");
+  if (!input.running) {
+    if (launched || input.phase === "waiting-window") return result("waiting-window");
+    return input.launchAllowed ? result("launching") : result("blocked", "launch-unavailable");
+  }
+  if (!input.pid || !Number.isSafeInteger(input.pid) || input.pid <= 0 || !input.windowBound) return result("waiting-window");
+  if (!input.pageMatches || !input.markerMatches) return result("waiting-page");
+  return result("ready");
+}
+
+export function classifyConfirmationCategory(signal: {
+  duplicateSend?: boolean; repeatedMessage?: boolean; field?: string; action?: string; sensitive?: boolean;
+}): ConfirmationCategory {
+  if (signal.duplicateSend) return "duplicate_send";
+  if (signal.repeatedMessage) return "repeated_message";
+  const field = signal.field ?? "";
+  const action = signal.action ?? "";
+  if (/password|user[ _-]?name|passcode|verification.?code|\botp\b|密码|用户名|验证码/i.test(field) ||
+      /\b(?:sign|log)[ -]?in\b|登录/i.test(action)) return "login_credentials";
+  if (/\b(?:sign|e-sign|signature)\b|签署|签名/i.test(action)) return "document_sign";
+  if (/card[ _-]?(?:number|no)|\b(?:card|cvv|cvc|payment)\b|卡号|支付/i.test(field) ||
+      /\b(?:pay|buy|checkout|check out|place order|kharido)\b|购买|支付|下单|结账/i.test(action)) return "payment_checkout";
+  return signal.sensitive ? "sensitive_field" : "destructive_or_other";
+}
+
 function hasValidDesktopFrame(observation: Preflight) {
   const missing = observation.missingPermissions;
   return Number.isSafeInteger(observation.frameSeq) && observation.frameSeq >= 0 &&
@@ -336,7 +416,17 @@ export function parseFreefallActResults(groups: readonly string[][], result: rea
 
 export interface DesktopQaRunState extends DesktopQaIdentity {
   phase: "ready" | "submit-unknown" | "running" | "blocked" | "user-takeover" |
-    "batch-reserved" | "batch-unknown" | "settling" | "next-batch" | "verified";
+    "batch-reserved" | "batch-unknown" | "settling" | "next-batch" | "verified" | "paused-confirmation";
+  rawTaskEvidence?: RawTaskEvidence;
+  observedConfirmationCount?: number;
+  confirmation?: {
+    category: ConfirmationCategory;
+    waitingReason: "awaiting-confirmation";
+    pending: "task" | "batch" | null;
+    verifiedCheckpointIds: string[];
+    canAutoApprove: false;
+    canBypass: false;
+  };
   taskOutcome: TaskOutcome;
   executionResult: ExecutionResult;
   verificationResult: VerificationResult;
@@ -391,7 +481,8 @@ export function planRemainingDesktopQaRetry(state: DesktopQaRunState, retry: Ret
 
 export type DesktopQaEvent =
   | { type: "record-task-status"; task: OfficialTaskRecord }
-  | { type: "record-intervention"; intervention: Exclude<DesktopQaIntervention, "none"> }
+  | { type: "record-intervention"; intervention: Exclude<DesktopQaIntervention, "none">;
+      category?: ConfirmationCategory; verifiedCheckpoints?: readonly { id: string; sensitive: boolean }[] }
   | { type: "prepare-batch"; ids: string[] }
   | { type: "batch-unknown" | "settled" }
   | { type: "record-batch"; progress: Progress; actStatus?: ActReceiptStatus }
@@ -406,31 +497,45 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
   freefallRunTaskParams?: { mode: "background"; text: string };
 } {
   if (event.type === "user-takeover" || (event.type === "record-intervention" && event.intervention === "user-takeover")) {
-    return { state: { ...state, phase: "user-takeover", intervention: "user-takeover" } };
+    return { state: { ...state, phase: "user-takeover", intervention: "user-takeover", confirmation: undefined } };
   }
   if (state.phase === "user-takeover") return { state, blocked: state.phase };
   if (state.needsInputRecorded) return { state, blocked: "needs-input" };
   if (event.type === "record-intervention") {
     if (event.intervention === state.intervention) return { state };
-    const waiting = event.intervention === "awaiting-confirmation" && state.intervention === "none";
-    return { state: { ...state, phase: waiting ? state.phase : "blocked", intervention: event.intervention,
+    if (state.intervention !== "none" && state.intervention !== "awaiting-confirmation") return { state, blocked: state.intervention };
+    if (event.intervention === "awaiting-confirmation") {
+      const verified = new Set(event.verifiedCheckpoints?.filter((item) => item.sensitive === false).map((item) => item.id));
+      const verifiedCheckpointIds = (state.scenario?.checkpoints ?? []).map(({ id }) => id)
+        .filter((id) => verified.has(id) && /^[\p{L}\p{N}_.-]{1,64}$/u.test(id) && !/sk-|AIza[\w-]{20,}|token|secret|password|\d{8}/i.test(id));
+      return { state: { ...state, phase: "paused-confirmation", intervention: event.intervention,
+        observedConfirmationCount: (state.observedConfirmationCount ?? 0) + 1,
+        confirmation: { category: event.category ?? "destructive_or_other", waitingReason: event.intervention,
+          pending: state.phase === "batch-unknown" ? "batch" : state.phase === "running" ? "task" : null,
+          verifiedCheckpointIds, canAutoApprove: false, canBypass: false } } };
+    }
+    return { state: { ...state, phase: "blocked", confirmation: undefined, intervention: event.intervention,
       needsInputRecorded: event.intervention === "needs-input" } };
   }
   // A label disappearing is insufficient. Only the actual in-flight receipt or a terminal
   // status observation can resolve a confirmation without operator reconciliation.
   const resolving = state.intervention === "awaiting-confirmation" &&
-    ((event.type === "record-batch" && event.actStatus !== undefined) ||
-      (event.type === "record-task-status" && event.task.state !== "active" && event.task.state !== "queued"));
+    ((state.confirmation?.pending === "batch" && event.type === "record-batch" && event.actStatus !== undefined) ||
+      (state.confirmation?.pending === "task" && event.type === "record-task-status" &&
+        (event.task.state === "done" || event.task.state === "stopped")));
   if (state.intervention !== "none" && !resolving) return { state, blocked: state.intervention };
   if (state.executionResult === "stopped") return { state, blocked: "stopped" };
   switch (event.type) {
     case "record-task-status": {
       const { task } = event;
-      if (state.phase !== "running" || state.taskId === null ||
+      if ((state.phase !== "running" && !resolving) || state.taskId === null ||
           normalizeOpaqueTaskId(state.taskId).canonicalId !== task.task_id) {
         return { state: { ...state, phase: "blocked", intervention: "reconciliation-required" }, blocked: "task-mismatch" };
       }
-      const { status, intervention } = classifyOfficialTaskStatus(task);
+      const rawTaskEvidence = projectRawTaskEvidence(task);
+      const { status, intervention: original } = classifyOfficialTaskStatus(task);
+      const denied = rawTaskEvidence.stopReason === "confirmation-denied" || rawTaskEvidence.stopReason === "duplicate-send-denied";
+      const intervention = denied ? "confirmation-denied" : original;
       const needsInputRecorded = task.outcome === "needs_input";
       const executionResult = status === "awaiting-verification" ? "completed" :
         status === "needs-input" || status === "stopped" ? status : "unknown";
@@ -438,6 +543,7 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
         task.outcome === null || task.outcome === "completed" || task.outcome === "needs_input" || task.outcome === "stopped"
           ? task.outcome : "unknown";
       return { state: { ...state, taskOutcome, executionResult, intervention, needsInputRecorded,
+        rawTaskEvidence, confirmation: undefined,
         phase: intervention !== "none" || status === "stopped" ? "blocked" : "running" } };
     }
     case "prepare-batch": {
@@ -453,7 +559,7 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
         : { state, blocked: "no-reservation" };
     case "record-batch": {
       const unknown = Object.keys(state.stepProgress).filter((id) => state.stepProgress[id] === "unknown");
-      if (state.phase !== "batch-unknown" || !unknown.length || Object.keys(event.progress).length !== unknown.length ||
+      if ((state.phase !== "batch-unknown" && !resolving) || !unknown.length || Object.keys(event.progress).length !== unknown.length ||
           unknown.some((id) => !["unknown", "executed", "not-executed"].includes(event.progress[id]))) {
         return { state, blocked: "invalid-progress" };
       }
@@ -463,6 +569,7 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
       const intervention = classifyDesktopQaIntervention({ actStatus });
       const incomplete = (actStatus && actStatus !== "executed") || Object.values(event.progress).some((v) => v !== "executed");
       return { state: { ...state, phase: incomplete ? "blocked" : "settling", stepProgress, actStatus, intervention,
+        confirmation: undefined,
         executionResult: "not-applicable", taskOutcome: "not-applicable" } };
     }
     case "settled":
@@ -502,7 +609,7 @@ export function transitionDesktopQa(state: DesktopQaRunState, event: DesktopQaEv
         state: {
           ...state, phase: "submit-unknown", scenario, stepProgress, retryCount: state.retryCount + (retry ? 1 : 0), submissions: state.submissions + 1,
           previousTaskId: state.taskId, taskId: null, boundAtMs: null, taskOutcome: "unknown",
-          executionResult: "unknown", actStatus: undefined,
+          executionResult: "unknown", actStatus: undefined, rawTaskEvidence: undefined,
         },
         freefallRunTaskParams: {
           mode: "background",
@@ -597,8 +704,13 @@ export const DesktopQaReportSchema = z.strictObject({
 
 function redact(value: string) {
   return value
+    .replace(/\btype\s+#\d+\s+[^\r\n]*/gi, "[redacted]")
+    .replace(/^\s*type\s+["'][^\r\n]*/gim, "[redacted]")
+    .replace(/(?:\botp\b|verification[ _-]?code|passcode|cvv|cvc|验证码|密码|卡号)\s*[:=：]?\s*\d{3,}/gi, "[redacted]")
+    .replace(/\bhttps?:\/\/[^\s]+/gi, "[redacted]")
     .replace(/\bBearer\s+[\w.+/=-]+/gi, "[redacted]")
     .replace(/\b(?:[\w-]*token|api[_-]?key|password|secret|access[_-]?key)["']?\s*[:=]\s*["']?[^"'\s,;]+/gi, "[redacted]")
+    .replace(/AIza[\w-]{20,}/g, "[redacted]")
     .replace(/\b(?:sk-[\w-]{6,}|gh[pousr]_[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[redacted]")
     .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/gi, "[redacted]")
     .replace(/\+?\d(?:[ ().-]*\d){7,14}/g, "[redacted]");
@@ -613,7 +725,9 @@ function verdict(statuses: Verdict[]): Verdict {
 
 type Report = z.infer<typeof DesktopQaReportSchema>;
 type RunEvidence = Pick<DesktopQaRunState, "taskOutcome" | "intervention" | "needsInputRecorded" |
-  "actStatus" | "taskId" | "phase" | "stepProgress">;
+  "actStatus" | "taskId" | "phase" | "stepProgress" | "rawTaskEvidence" | "observedConfirmationCount"> &
+  Partial<Pick<DesktopQaRunState, "requestedStrategy" | "effectiveStrategy" | "fallbackReason" |
+    "workflowId" | "workflowVersion" | "batchCount">>;
 
 // Trusted run evidence belongs to the lease. Never let a later report clear an earlier intervention.
 // "missing" permits compatibility verification only after a five-field status/list observation.
@@ -653,12 +767,16 @@ export function evaluateDesktopQaOutcome(input: {
   const executed = taskStatus === "done" && (taskId === null
     ? taskOutcome === "not-applicable" && actStatus === "executed"
     : taskIdSchema.safeParse(taskId).success && (executionResult === "completed" || legacy));
-  const canScore = !blocked && executed && input.toolOk !== false && input.independentVisualVerified &&
+  const executionConfirmed = !input.simulated && !mismatch && !contradictory && !needsInput &&
+    intervention !== "reconciliation-required" && intervention !== "command-result-unknown" &&
+    (taskId !== null ? taskIdSchema.safeParse(taskId).success && (legacy || taskOutcome === "completed") :
+      actStatus === "executed" && taskOutcome === "not-applicable" && !incomplete);
+  const canScore = !blocked && executed && executionConfirmed && input.toolOk !== false && input.independentVisualVerified &&
     VisualDecisionBackendSchema.safeParse(input.decisionBackend).success;
   const verificationResult: VerificationResult = blocked ? "blocked" :
     input.verificationResult === "passed" && !canScore ? "unverified" : input.verificationResult;
   const status: Verdict = executionResult === "failed" ? "failed" : verificationResult;
-  return { status, executionResult, verificationResult, taskOutcome, intervention, canScore };
+  return { status, executionResult, verificationResult, taskOutcome, intervention, canScore, executionConfirmed };
 }
 
 export type DesktopQaReportInput = Report & {
@@ -666,10 +784,88 @@ export type DesktopQaReportInput = Report & {
   runState?: RunEvidence; taskOutcome?: TaskOutcome; actStatus?: ActReceiptStatus;
   preFrameSeq: number; initialFrameSeq?: number; taskId: number | null; elapsedMs: number;
   performanceReport?: boolean; requireLuna?: boolean;
+  health?: DesktopQaHealthSnapshot;
+  actualPlanner?: Exclude<DesktopQaHealthSnapshot["runningPlanner"], "inherit" | null>;
+  requestedDecider?: DesktopQaHealthSnapshot["configuredDecider"];
+  modelHealth?: DesktopQaHealthSnapshot["modelHealth"];
+  executionPath?: ExecutionPath;
+  targetPhase?: TargetReadinessPhase;
+  frameHealth?: FrameHealth;
+  scrollResult?: ScrollResult;
+  stopReason?: DesktopQaStopReason;
+  dryRun?: boolean;
+  permissionMissing?: boolean;
+  cancelled?: boolean;
 };
+
+function reportDiagnostics(report: DesktopQaReportInput) {
+  const health = report.health && DesktopQaHealthSnapshotSchema.parse(report.health);
+  const current = DesktopQaHealthSnapshotSchema.shape.modelHealth.parse(report.modelHealth);
+  const modelHealth = current ? { ...health?.modelHealth } : health?.modelHealth;
+  if (modelHealth && current) {
+    for (const service of ["planner", "decider"] as const) {
+      const signal = current[service];
+      if (signal) modelHealth[service] = mergeModelHealth(modelHealth[service], signal);
+    }
+  }
+  const frameHealth = report.frameHealth ? FrameHealthSchema.parse(report.frameHealth) : health?.frameHealth;
+  const scrollResult = report.scrollResult && ScrollResultSchema.parse(report.scrollResult);
+  const rawTaskEvidence = report.runState?.rawTaskEvidence
+    ? RawTaskEvidenceSchema.parse(report.runState.rawTaskEvidence) : null;
+  const stopReason = rawTaskEvidence?.stopReason ?? (report.stopReason && DesktopQaStopReasonSchema.parse(report.stopReason));
+  const phase = report.targetPhase ?? health?.targetPhase;
+  const permissionMissing = report.permissionMissing || frameHealth?.state === "screen_permission_missing" ||
+    health?.blockedReason === "permission-missing" || (health?.diagnosticFreshness === "recent" &&
+      (health.accessibility === "denied" || (health.screenRecording === "denied" && !health.frameAvailable)));
+  const targetLost = !report.targetMatches || (phase !== undefined && phase !== "ready") ||
+    health?.privateBinding === "mismatch" || health?.targetVerified === false || health?.mode === "drive" ||
+    health?.mode === "guide" ||
+    frameHealth?.state === "target_unbound" || stopReason === "no_target_app" ||
+    stopReason === "off_target_app" || stopReason === "open_not_found";
+  const quota = modelHealth?.decider?.state === "quota_exhausted" || modelHealth?.planner?.state === "quota_exhausted";
+  const actStatus = report.runState ? report.runState.actStatus : report.actStatus;
+  const simulated = !!report.dryRun || health?.mode === "dry-run" || actStatus === "simulated";
+  const inFlight = (rawTaskEvidence?.rawState === "active" || rawTaskEvidence?.rawState === "queued") &&
+    rawTaskEvidence.rawOutcome == null && report.runState?.phase === "running";
+  return { health, modelHealth, frameHealth, scrollResult, rawTaskEvidence, stopReason, permissionMissing,
+    targetLost, quota, actStatus, simulated, inFlight };
+}
+
+function resolveReportResult(report: DesktopQaReportInput, outcome: ReturnType<typeof evaluateDesktopQaOutcome>,
+  facts: ReturnType<typeof reportDiagnostics>, visualReason: string | null) {
+  const result = (resultStatus: DesktopQaResultStatus | null, reasonCode: string | null = resultStatus) =>
+    ({ resultStatus, reasonCode });
+  const { stopReason, actStatus } = facts;
+  const { intervention, executionConfirmed } = outcome;
+  if (intervention === "needs-input") return result("needs_user_input", intervention);
+  if (intervention === "awaiting-confirmation" || intervention === "confirmation-denied" ||
+      stopReason === "confirmation-denied" || stopReason === "duplicate-send-denied") {
+    return result("blocked_by_confirmation", stopReason ?? intervention);
+  }
+  if (intervention === "user-takeover" || report.cancelled || stopReason === "cancelled") return result("cancelled");
+  if (actStatus === "isolation-violation" || actStatus === "stale-target") return result("target_unavailable", actStatus);
+  if (intervention === "reconciliation-required" || intervention === "command-result-unknown") {
+    return result("needs_user_input", intervention);
+  }
+  if (facts.permissionMissing) return result("blocked_by_permission");
+  if (facts.targetLost) return result("target_unavailable", stopReason ?? "target-mismatch");
+  if (facts.inFlight) return result(null);
+  if (outcome.verificationResult === "failed") return result("failed", "verification-failed");
+  if (facts.quota) return result(executionConfirmed ? "execution_completed_unverified" : "blocked_by_quota", "blocked_by_quota");
+  if (stopReason && stopReason !== "not-verified") return result("stopped_no_progress", stopReason);
+  if (outcome.executionResult === "failed") return result("failed", "execution-failed");
+  if (outcome.status === "passed") return result("passed", null);
+  if (executionConfirmed) return result("execution_completed_unverified", visualReason ?? stopReason ?? "unverified");
+  return result("failed", visualReason ?? stopReason ?? actStatus ?? report.taskStatus);
+}
+
 export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: DesktopQaReportInput) {
   const { target, checkpoints } = scenario;
-  const { postFrameSeq, preFrameSeq, targetMatches, assertions } = report;
+  const { postFrameSeq, preFrameSeq, assertions, runState } = report;
+  const facts = reportDiagnostics(report);
+  const { health, frameHealth, scrollResult, rawTaskEvidence, stopReason } = facts;
+  const targetMatches = !facts.targetLost;
+  const simulated = facts.simulated || target.channel === "simulated";
   const initialFrameSeq = report.initialFrameSeq ?? preFrameSeq;
   const fresh = Number.isSafeInteger(preFrameSeq) && preFrameSeq >= 0 && postFrameSeq !== undefined &&
     Number.isSafeInteger(postFrameSeq) && postFrameSeq > preFrameSeq;
@@ -705,19 +901,40 @@ export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: Des
   const verification = report.lunaVerification;
   const luna = verification && evaluateLunaBatchVerification(
     buildBatchVerificationQuestions(checkpoints.at(-1)!.requiredEvidence), verification);
+  const actualDecisionBackend = luna?.backend ? DecisionBackendSchema.safeParse(luna.backend).data ?? "other" : null;
+  const modelHealth = actualDecisionBackend === "local" && !facts.modelHealth?.decider?.localReason
+    ? { ...facts.modelHealth, decider: mergeModelHealth(facts.modelHealth?.decider,
+        classifyModelHealthSignal({ source: "answer", backend: "local" })) }
+    : facts.modelHealth;
+  const deciderState = modelHealth?.decider?.state;
+  const visualReason = simulated ? "simulated" : facts.quota ? "blocked_by_quota" :
+    frameHealth?.affectsAssertion ? frameHealth.state :
+    actualDecisionBackend === "local" ? "local_fallback" :
+    deciderState && deciderState !== "available" && deciderState !== "unknown" ? deciderState :
+    scrollResult && (scrollResult.certainty !== "verified" || !["scrolled", "at_end"].includes(scrollResult.outcome))
+      ? "scroll-unverified" : null;
+  const reconciliation = stopReason === "reconciliation-required" || stopReason === "unknown-side-effect" ||
+    runState?.phase === "submit-unknown" || runState?.phase === "batch-unknown" ||
+    (report.taskStatus === "unknown" && report.taskId !== null && !facts.inFlight);
+  const blocked = facts.targetLost || facts.permissionMissing || report.cancelled || facts.inFlight ||
+    (stopReason && stopReason !== "not-verified");
   // The official decision has no frame ID. Bracket it with two consistent, fresh observations.
-  const independentVisualVerified = !!(targetMatches && target.channel !== "simulated" &&
+  const independentVisualVerified = !!(!blocked && !visualReason && !stopReason &&
     fresh && luna?.independentVisualVerified && verification &&
     verification.before.frameSeq > preFrameSeq && verification.before.frameSeq <= postFrameSeq &&
     verification.after.frameSeq >= postFrameSeq && report.controlsMatch !== false);
-  const verified: Verdict = report.controlsMatch === false || luna?.status === "failed" ? "failed" :
+  const verified: Verdict = report.controlsMatch === false || (!visualReason && luna?.status === "failed") ? "failed" :
     independentVisualVerified ? "passed" : "unverified";
   const final = results.at(-1)!;
   final.status = verdict([final.status, verified]);
-  const { canScore, ...outcome } = evaluateDesktopQaOutcome({
-    ...report, simulated: target.channel === "simulated", independentVisualVerified, decisionBackend: luna?.backend,
-    verificationResult: !targetMatches ? "blocked" : verdict(results.map((item) => item.status)),
+  const evaluation = evaluateDesktopQaOutcome({
+    ...report, taskStatus: facts.inFlight ? "blocked" : report.taskStatus,
+    simulated, independentVisualVerified, decisionBackend: actualDecisionBackend,
+    intervention: reconciliation ? "reconciliation-required" : report.intervention,
+    verificationResult: blocked ? "blocked" : verdict(results.map((item) => item.status)),
   });
+  const { canScore, ...outcome } = evaluation;
+  const result = resolveReportResult(report, evaluation, facts, visualReason);
   if (!canScore) {
     for (const item of results) {
       if (item.status === "passed") item.status = outcome.status === "blocked" ? "blocked" : "unverified";
@@ -731,19 +948,46 @@ export function evaluateDesktopQaReport(scenario: DesktopQaScenario, report: Des
   scores[target.channel] = { passed: results.filter((item) => item.status === "passed").length, total: results.length };
   const latency = luna?.latencyMs != null ? { value: luna.latencyMs, source: "freefall" } as const
     : { value: null, source: "unavailable" } as const;
+  const requestedStrategy = runState?.requestedStrategy ?? report.metrics?.requestedStrategy?.value ?? null;
+  const effectiveStrategy = runState?.effectiveStrategy ?? report.metrics?.effectiveStrategy?.value ?? null;
+  const fallbackReason = runState?.fallbackReason ?? report.metrics?.fallbackReason?.value ?? null;
   return {
-    ...outcome, independentVisualVerified,
+    ...outcome, ...result, independentVisualVerified, rawTaskEvidence,
+    rawState: rawTaskEvidence?.rawState ?? null, rawOutcome: rawTaskEvidence?.rawOutcome ?? null,
+    outcomePresent: rawTaskEvidence?.outcomePresent ?? null, actStatus: facts.actStatus ?? null,
+    errorType: stopReason ?? visualReason ?? result.reasonCode, scenarioId: redact(scenario.scenarioId),
+    workflowId: runState?.workflowId ? redact(runState.workflowId) : null, workflowVersion: runState?.workflowVersion ?? null,
+    requestedStrategy, effectiveStrategy, executionPath: report.executionPath ??
+      (effectiveStrategy === "fast" ? null : effectiveStrategy), fallbackReason,
+    platform: health?.platform ?? detectHostPlatform(), clientVersion: health?.appVersion ?? null,
+    build: health?.build ?? null, cliVersion: health?.cliVersion ?? null, coreVersion: health?.coreVersion ?? null,
+    diagnosticCheckedAt: health?.diagnosticCheckedAt ?? null, diagnosticFreshness: health?.diagnosticFreshness ?? "unknown",
+    screenRecording: health?.screenRecording ?? "unknown", accessibility: health?.accessibility ?? "unknown",
+    readerAxTrusted: health?.readerAxTrusted ?? null, microphone: health?.microphone ?? "unknown",
+    talkShortcut: health?.talkShortcut ?? "unknown", mode: health?.mode ?? "unknown",
+    ...(health ? { privateBinding: health.privateBinding } : {}), targetVerified: health?.targetVerified ?? null,
+    configuredPlanner: health?.configuredPlanner ?? null, runningPlanner: health?.runningPlanner ?? null,
+    actualPlanner: report.actualPlanner ?? null, configuredDecider: health?.configuredDecider ?? null,
+    requestedDecider: report.requestedDecider ?? null, actualDecisionBackend, modelHealth: modelHealth ?? null,
+    frameSeq: postFrameSeq ?? null, frameHealth: frameHealth ?? null, scrollResult: scrollResult ?? null,
+    finalAssertions: checkpoints.at(-1)!.requiredEvidence.map(redact),
+    evidence: results.filter((item) => item.status === "passed").flatMap((item) => item.evidence),
     ...(luna ? { lunaVerification: luna.status } : {}),
-    ...(report.performanceReport ? { metrics: buildDesktopQaPerformanceSummary({
+    ...(report.performanceReport !== false ? { metrics: buildDesktopQaPerformanceSummary({
       ...report.metrics, totalDurationMs: { value: report.elapsedMs, source: "plugin" },
+      ...(runState?.observedConfirmationCount !== undefined ? {
+        observedConfirmationCount: { value: runState.observedConfirmationCount, source: "plugin" },
+      } : {}),
+      ...(runState?.batchCount !== undefined ? { batchCount: { value: runState.batchCount, source: "plugin" } } : {}),
       totalMs: { value: report.elapsedMs, source: "plugin" },
-      firstAttemptPassed: outcome.status === "passed" ? report.metrics?.firstAttemptPassed ?? { value: null, source: "unavailable" }
-        : { value: false, source: "plugin" },
+      firstAttemptPassed: result.resultStatus === null ? { value: null, source: "unavailable" } :
+        outcome.status === "passed" ? report.metrics?.firstAttemptPassed ?? { value: null, source: "unavailable" }
+          : { value: false, source: "plugin" },
       verificationResult: { value: outcome.verificationResult, source: "plugin" },
       taskOutcome: outcome.taskOutcome === "missing" || outcome.taskOutcome === "unknown"
         ? { value: null, source: "unavailable" }
         : { value: outcome.taskOutcome, source: report.taskId === null ? "plugin" : "freefall" },
-      decisionBackend: luna?.backend ? { value: DecisionBackendSchema.safeParse(luna.backend).data ?? "other", source: "freefall" }
+      decisionBackend: actualDecisionBackend ? { value: actualDecisionBackend, source: "freefall" }
         : { value: null, source: "unavailable" },
       lunaDecisionMs: latency, decisionLatencyMs: latency,
     }) } : {}),

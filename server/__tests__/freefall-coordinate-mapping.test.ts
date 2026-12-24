@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   computePrivateCaptureRegion, quartzPointToJpegPixel, jpegPixelToQuartzPoint,
-  resolveSafeJpegTarget, compileSafeActBatch, type MappableControl, type MappingContext, type SafeActStep,
+  resolveSafeJpegTarget, compileSafeActBatch, isTrustedCaptureGeometry,
+  type MappableControl, type MappingContext, type SafeActStep,
 } from "../freefall-coordinate-mapping.ts";
 
 const region = { x: -1000, y: 50, widthPt: 800, heightPt: 600 };
@@ -93,4 +94,63 @@ test("reject forged or unfocused input, raw lines, numbered targets, invalid key
     { kind: "type", target: "unfocused", text: "a" },
     ...["", "x".repeat(2001), "a\nb", "a\rb", "a\u0085b", "a\u2028b", "a\u2029b"].map(text => ({ kind: "type", target: "input", text })),
   ]) assert.throws(() => compileSafeActBatch([step as SafeActStep], targets));
+});
+
+test("directional scrolling maps to signed deltas and remains bound to the verified area after quantization", () => {
+  const targets = new Map([["list", resolveSafeJpegTarget(control, context)]]);
+  const targetRegion = { x: -620, y: 340, width: 40, height: 20 };
+  for (const [direction, delta] of [["up", "0 -240"], ["down", "0 240"], ["left", "-240 0"], ["right", "240 0"]] as const) {
+    assert.equal(compileSafeActBatch([{ kind: "scroll", target: "list", targetRegion, direction, steps: 2 }], targets),
+      "scroll 600 450 " + delta);
+  }
+  const step = { kind: "scroll", target: "list", direction: "down", steps: 20 } as const;
+  assert.equal(compileSafeActBatch([step], targets), "scroll 600 450 0 2400");
+  for (const invalid of [null, { ...targetRegion, x: Infinity }, { ...targetRegion, width: 0 },
+    { ...targetRegion, y: 360 }, { ...targetRegion, height: 999 },
+    { x: -600, y: 350, width: 0.1, height: 0.1 }]) {
+    assert.throws(() => compileSafeActBatch([{ ...step, targetRegion: invalid } as SafeActStep], targets), /invalid-scroll-region/);
+  }
+  for (const invalid of [{ direction: "other" }, { dx: 0, dy: 1 },
+    ...[0, 0.2, 21, NaN, Infinity, -1].map(steps => ({ steps }))]) {
+    assert.throws(() => compileSafeActBatch([{ ...step, ...invalid } as SafeActStep], targets), /invalid-scroll/);
+  }
+  for (const dy of [0, 2401, -2401, NaN, 1.1]) {
+    assert.throws(() => compileSafeActBatch([{ kind: "scroll", target: "list", dx: 0, dy }], targets), /invalid-scroll/);
+  }
+  assert.throws(() => compileSafeActBatch([step], new Map([["list", { ...targets.get("list")! }]])), /mapping-unverified/);
+});
+
+test("endsBatch, window transitions, switching keys and frame changes force new proofs before input", () => {
+  const targets = new Map([["input", resolveSafeJpegTarget(control, context)]]);
+  const input = { kind: "type", target: "input", text: "fixture" } as const;
+  const click = { kind: "click", target: "input" } as const;
+  for (const boundary of [{ ...click, endsBatch: true },
+    ...(["launch", "switch", "popup", "navigation", "focus"] as const).map(windowChange => ({ ...click, windowChange })),
+    { kind: "press" as const, key: "cmd+tab" }]) {
+    assert.throws(() => compileSafeActBatch([boundary, input], targets), /batch-boundary/);
+    assert.throws(() => compileSafeActBatch([boundary, { kind: "wait", ms: 20 }, click], targets), /batch-boundary/);
+    assert.doesNotThrow(() => compileSafeActBatch([boundary], targets));
+  }
+  assert.throws(() => compileSafeActBatch([{ kind: "open" } as unknown as SafeActStep, input], targets));
+  targets.set("moved", resolveSafeJpegTarget(control, { ...context, targetWindow: { ...windowBounds, x: -980 } }));
+  assert.throws(() => compileSafeActBatch([click, { ...click, target: "moved" }], targets), /batch-boundary/);
+});
+
+test("require same-frame capture evidence when provenance is provided, preserving legacy geometry", () => {
+  const binding = { sessionIdentity: "brain", windowIdentity: "main", displayIdentity: "display", frameSeq: 10 };
+  const verified: MappingContext = { ...context, geometry: { source: "trusted-capture", ...binding } };
+  assert.equal(isTrustedCaptureGeometry(context), false);
+  assert.equal(isTrustedCaptureGeometry(verified, binding), true);
+  assert.equal(isTrustedCaptureGeometry({ ...verified, jpegSize: null }), false);
+  assert.equal(isTrustedCaptureGeometry(verified, { ...binding, windowIdentity: "other" }), false);
+  assert.equal(isTrustedCaptureGeometry(verified, { ...binding, frameSeq: 11 }), false);
+  for (const source of ["inferred", "unknown"] as const) {
+    const unsafe = { ...context, geometry: { source } };
+    assert.equal(isTrustedCaptureGeometry(unsafe), false);
+    assert.deepEqual(resolveSafeJpegTarget(control, unsafe), { ok: false, reason: "mapping-unverified" });
+  }
+  const next: MappingContext = { ...verified, geometry: { source: "trusted-capture", ...binding, frameSeq: 11 } };
+  const targets = new Map([["one", resolveSafeJpegTarget(control, verified)], ["two", resolveSafeJpegTarget(control, next)]]);
+  assert.throws(() => compileSafeActBatch([{ kind: "click", target: "one" }, { kind: "click", target: "two" }], targets),
+    /batch-boundary/);
 });

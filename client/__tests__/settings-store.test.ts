@@ -341,4 +341,102 @@ describe("client settings-store hardening", () => {
     assert.equal(invalidOk, false);
     assert.equal(writePayloads.length, writesBeforeInvalid);
   });
+
+  it("merges desktopQADeciderPolicy via applyDesktopQaPatch without injecting it on v0.13 patches", async () => {
+    let serverRevision = "rev-v14-1";
+    let serverValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enableFreefallMcp: true,
+      desktopQA: {
+        ...DEFAULT_TEAM_SETTINGS.desktopQA,
+        enabled: true,
+      },
+    };
+    let forceConflictOnce = true;
+    const writePayloads: TeamSettingsValues[] = [];
+
+    const client = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "ready",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        const req = input as { revision: string; values: TeamSettingsValues };
+        writePayloads.push(req.values);
+
+        if (forceConflictOnce) {
+          forceConflictOnce = false;
+          serverRevision = "rev-v14-2";
+          serverValues = applyDesktopQaPatch(serverValues, {
+            desktopQADeciderPolicy: {
+              detectQuotaExhaustion: false,
+            },
+          });
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+
+        if (req.revision !== serverRevision) {
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+
+        serverRevision = `rev-v14-saved-${writePayloads.length}`;
+        serverValues = req.values;
+        return {
+          status: "saved",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    await refreshTeamSettings();
+
+    // 1. Unrelated v0.13 patch MUST NOT invent desktopQADeciderPolicy (disable conflict first for clean check)
+    forceConflictOnce = false;
+    const unrelatedOk = await patchTeamSettings({
+      desktopQA: { strategy: "explore" },
+    });
+    assert.equal(unrelatedOk, true);
+    assert.equal(
+      "desktopQADeciderPolicy" in writePayloads[writePayloads.length - 1]!,
+      false,
+    );
+    assert.equal(getSettingsStoreSnapshot().values.desktopQADeciderPolicy, undefined);
+
+    // 2. Patching desktopQADeciderPolicy under conflict merges remote sibling policy changes cleanly
+    forceConflictOnce = true;
+    const policyOk = await patchTeamSettings({
+      desktopQADeciderPolicy: {
+        fallbackEnabled: true,
+        fallbackProviders: ["openai:gpt-6-luna", "gemini:gemini-decision-2"],
+        authorizedProviders: ["openai:gpt-6-luna"],
+        maxRetries: 1,
+      },
+    });
+    assert.equal(policyOk, true);
+    const saved = getSettingsStoreSnapshot().values;
+    assert.deepEqual(saved.desktopQADeciderPolicy, {
+      fallbackEnabled: true,
+      fallbackProviders: ["openai:gpt-6-luna", "gemini:gemini-decision-2"],
+      authorizedProviders: ["openai:gpt-6-luna"],
+      maxRetries: 1,
+      detectQuotaExhaustion: false,
+      reportActualBackend: true,
+    });
+
+    // 3. Subsequent unrelated patch preserves existing desktopQADeciderPolicy
+    const keepOk = await patchTeamSettings({
+      autoArchiveStaleSubagents: false,
+    });
+    assert.equal(keepOk, true);
+    assert.deepEqual(
+      getSettingsStoreSnapshot().values.desktopQADeciderPolicy,
+      saved.desktopQADeciderPolicy,
+    );
+  });
 });

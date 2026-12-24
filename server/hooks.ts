@@ -143,7 +143,7 @@ export function applyAgentOpenBefore(
   catalogProviders: readonly ProviderCatalogEntry[] = [],
   driftedSubagents: readonly DriftedSubagentPromptItem[] = [],
   parentEffective?: EffectiveTeamConfig | null,
-  desktopQaTool?: AgentToolDefinition,
+  desktopQaTool?: AgentToolDefinition | (() => AgentToolDefinition | undefined),
   hostPlatform: HostPlatform = detectHostPlatform(),
 ): PluginHookRequests["agent.open.before"] | undefined {
   if (request.purpose === "history" || request.background) return;
@@ -172,7 +172,9 @@ export function applyAgentOpenBefore(
     // Historical title fallback is for prompt recovery only.
     const attachDesktop = desktopQA.enabled && desktopQaTool &&
       resolveFreefallRoleTier(resolveSubagentRoleId({ labels, metadata }) ?? "") === "operator";
-    return attach(attachDesktop ? [desktopQaTool] : [], () =>
+    const operatorTool = attachDesktop && capabilities.tools && !capabilities.disabledTools.includes("team_desktop_qa_lock")
+      ? typeof desktopQaTool === "function" ? desktopQaTool() : desktopQaTool : undefined;
+    return attach(operatorTool ? [operatorTool] : [], () =>
       buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform }));
   }
 

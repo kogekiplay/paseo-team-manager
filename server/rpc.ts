@@ -7,6 +7,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   getSessionTeamStateRpc, setSessionTeamModeRpc, type SessionTeamStateInput, type SessionTeamStateOutput,
   type SetSessionTeamModeInput, type SetSessionTeamModeOutput,
+  refreshDesktopQaRpc, RefreshDesktopQaOutputSchema, type RefreshDesktopQaOutput,
   getDesktopQaStatusRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
   setSessionTitleManagementRpc, type SessionTitleManagementSummary, type SetSessionTitleManagementInput, type SetSessionTitleManagementOutput,
@@ -505,14 +506,30 @@ export function registerTeamRpcs(
   catalogCache?: ProviderCatalogCache,
   rosterHistory?: RosterHistory,
   getProtectedAgentIds?: () => ReadonlySet<string>,
-  getDesktopCoordinator?: () => Pick<DesktopQaCoordinator, "getManagementStatus"> | undefined,
+  getDesktopCoordinator?: () => Pick<DesktopQaCoordinator, "getManagementStatus" | "refreshDiagnostics" | "recheckModelHealth"> | undefined,
   sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter({ homeDir }),
   runtime: SessionRuntime = { opened: new Map(), configGeneration: new Map() },
 ): void {
-  server.handle(getDesktopQaStatusRpc, async ({ workspaceId }) => {
+  const desktop = () => {
     const settings = cache.getSettings();
-    if (!cache.isReady() || !settings.enabled || !resolveDesktopQaSettings(settings).enabled) return { enabled: false as const };
-    return getDesktopCoordinator?.()?.getManagementStatus(workspaceId) ?? { enabled: false as const };
+    if (cache.isReady() && settings.enabled && resolveDesktopQaSettings(settings).enabled)
+      return getDesktopCoordinator?.();
+  };
+  server.handle(getDesktopQaStatusRpc, async ({ workspaceId, detailVersion }) =>
+    desktop()?.getManagementStatus(workspaceId, detailVersion) ?? { enabled: false as const });
+  server.handle(refreshDesktopQaRpc, async (input): Promise<RefreshDesktopQaOutput> => {
+    const { scope } = input;
+    try {
+      const lock = desktop();
+      if (!lock) return { ok: false, enabled: false, scope, refreshedAt: Date.now(), recheckState: "not_requested",
+        message: "disabled", error: "disabled" };
+      return RefreshDesktopQaOutputSchema.parse(await (scope === "diagnostics"
+        ? lock.refreshDiagnostics(input) : lock.recheckModelHealth(input)));
+    } catch {
+      return { ok: false, enabled: true, scope, refreshedAt: Date.now(),
+        recheckState: scope === "diagnostics" ? "not_requested" : "unavailable",
+        message: "refresh_failed", error: "refresh_failed" };
+    }
   });
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
     if (!catalogCache) return handleProviderCatalog(input, paseo, homeDir);

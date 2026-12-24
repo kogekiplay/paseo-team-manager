@@ -7,6 +7,7 @@ import type {
   SetSessionTitleManagementOutput,
   WorkspaceTeamAgent,
 } from "../shared/contracts.ts";
+import type { ModelHealth } from "../shared/freefall-model-health.ts";
 import {
   buildMessageQueueSignature,
   formatQueueWaitMinutes,
@@ -50,6 +51,29 @@ export function shouldFetchDesktopQaStatus(
   return desktopQaEnabled && activeTab === "desktop-qa";
 }
 
+function isModelHealthBlockingError(model: ModelHealth | undefined): boolean {
+  if (!model) return false;
+  return (
+    model.state === "quota_exhausted" ||
+    model.state === "authentication_failed"
+  );
+}
+
+function isModelHealthWarning(model: ModelHealth | undefined): boolean {
+  if (!model) return false;
+  if (
+    model.state === "rate_limited" ||
+    model.state === "provider_unavailable" ||
+    model.state === "timeout"
+  ) {
+    return true;
+  }
+  if (model.state === "local_fallback") {
+    return model.localReason !== "configured";
+  }
+  return false;
+}
+
 export function classifyDesktopQaTabIndicator(
   desktopQaEnabled: boolean,
   status: DesktopQaStatusOutput | null | undefined,
@@ -60,23 +84,57 @@ export function classifyDesktopQaTabIndicator(
   if (statusError) return "error";
   if (!status || !status.enabled) return "ok";
 
-  const { health, lock } = status;
+  const { health, lock, v2 } = status;
+  const modelHealth = v2?.modelHealth ?? health.modelHealth;
+  const clientUpgraded = Boolean(v2?.clientUpgraded ?? health.clientUpgraded);
+  const clientRestarted = Boolean(
+    v2?.clientRestarted ?? health.clientRestarted,
+  );
+  const versionMismatch = Boolean(
+    v2?.versionMismatch ?? health.versionMismatch,
+  );
+  const frameHealth = v2?.frameHealth ?? health.frameHealth;
+  const executionPath =
+    v2?.executionCapabilities?.executionPath ??
+    health.executionCapabilities?.executionPath;
+  const targetPhase = v2?.targetPhase ?? health.targetPhase;
+
+  const isIdle = lock.state === "idle";
+  const activeRouteBroken =
+    !isIdle && (!health.mcpAvailable || !health.routeVerified);
+
   if (
     !health.installed ||
     health.blockedReason !== null ||
-    !health.freefallRunning ||
     !health.clientConnected ||
-    !health.mcpAvailable ||
+    activeRouteBroken ||
     health.screenRecording === "denied" ||
     health.accessibility === "denied" ||
-    lock.state === "recovering"
+    lock.state === "recovering" ||
+    isModelHealthBlockingError(modelHealth?.planner) ||
+    isModelHealthBlockingError(modelHealth?.decider) ||
+    (clientUpgraded &&
+      (health.accessibility !== "granted" ||
+        health.screenRecording !== "granted")) ||
+    frameHealth?.state === "screen_permission_missing" ||
+    executionPath === "blocked" ||
+    targetPhase === "blocked"
   ) {
     return "error";
   }
 
   if (
-    configuredDecider === "gemini:gemini-decision-2" &&
-    (!health.geminiConfigured || !health.geminiAuthorized)
+    (configuredDecider === "gemini:gemini-decision-2" &&
+      (!health.geminiConfigured || !health.geminiAuthorized)) ||
+    isModelHealthWarning(modelHealth?.planner) ||
+    isModelHealthWarning(modelHealth?.decider) ||
+    clientUpgraded ||
+    clientRestarted ||
+    versionMismatch ||
+    frameHealth?.state === "privacy_masked" ||
+    frameHealth?.state === "empty_capture" ||
+    frameHealth?.state === "stream_interrupted" ||
+    targetPhase === "lost"
   ) {
     return "warning";
   }

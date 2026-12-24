@@ -1,6 +1,6 @@
-import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
+import { resolveDesktopQaSettings, resolveDesktopQaDeciderPolicy } from "../shared/desktop-qa-settings.ts";
 import { FreefallCapabilitySnapshotSchema } from "../shared/freefall-strategy.ts";
-import { SemanticPlanSchema, WorkflowTargetSchema, WorkflowEvidenceSchema } from "../shared/freefall-workflow.ts";
+import { SemanticPlanSchema, WorkflowValueRefSchema, WorkflowTargetSchema, WorkflowEvidenceSchema } from "../shared/freefall-workflow.ts";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -24,7 +24,7 @@ const singleStep = z.strictObject({
   purpose: z.enum(["diagnose", "user-request"]), scenario: DesktopQaScenarioSchema, preflight: DesktopQaPreflightSchema,
 }).optional();
 
-const parameters = z.array(z.strictObject({ ref: id, value: z.string().max(4096) })).max(128).optional();
+const parameters = z.array(z.strictObject({ ref: WorkflowValueRefSchema, value: z.string().max(4096) })).max(128).optional();
 const planFields = {
   workflowTarget: WorkflowTargetSchema.optional().describe(
     "Optional structured workflow target object { workflowId, workflowVersion, channel, bundleId, appVersion, pageSignature } (not a plain string); omit when not looking up a reusable workflow.",
@@ -36,7 +36,8 @@ const stepEvidence = WorkflowEvidenceSchema.optional();
 // MCP clients can lose nested properties under a top-level oneOf. Publish one object and validate the action below.
 const desktopQaInput = z.strictObject({
   action: z.enum(["acquire", "status", "renew", "prepare_submit", "bind_task", "check_stop", "release",
-    "prepare_plan", "prepare_batch", "record_batch", "verify", "device_acquire", "device_release", "sync_task"]),
+    "prepare_plan", "prepare_batch", "record_batch", "verify", "device_acquire", "device_release", "sync_task", "prepare_verification"]),
+  launchIfNeeded: z.boolean().optional(),
   channel: channel.optional(), deviceId: id.optional(), idleConfirmed: z.boolean().optional(),
   discovery: FreefallCapabilitySnapshotSchema.optional(),
   ...planFields,
@@ -62,7 +63,7 @@ const desktopQaInput = z.strictObject({
 const desktopQaActionSchema = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("prepare_plan"), leaseToken, scenario: DesktopQaScenarioSchema,
-    discovery: FreefallCapabilitySnapshotSchema, preflight: DesktopQaPreflightSchema, ...planFields,
+    discovery: FreefallCapabilitySnapshotSchema, preflight: DesktopQaPreflightSchema, launchIfNeeded: z.boolean().optional(), ...planFields,
   }),
   z.strictObject({ action: z.literal("prepare_batch"), leaseToken, preflight: DesktopQaPreflightSchema, parameters }),
   z.strictObject({ action: z.literal("record_batch"), leaseToken, batchId: id }),
@@ -70,6 +71,7 @@ const desktopQaActionSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("device_acquire"), ...device, idleConfirmed: z.boolean().optional() }),
   z.strictObject({ action: z.literal("device_release"), leaseToken: leaseToken.optional(), externalTaskStillRunning: z.boolean().optional() }),
   z.strictObject({ action: z.literal("sync_task"), leaseToken }),
+  z.strictObject({ action: z.literal("prepare_verification"), leaseToken }),
   z.strictObject({ action: z.literal("acquire"), scenarioId: id, turnId: id.optional(),
     channel: channel.optional(), deviceId: id.optional() }),
   z.strictObject({ action: z.literal("status"), singleStep }),
@@ -266,7 +268,7 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
   return defineAgentTool({
     name: "team_desktop_qa_lock",
     title: "同机桌面验收锁",
-    description: "仅 QA 使用。直连设备用 device_acquire/device_release。驱动模拟器用 acquire 同传 channel 和 deviceId。FIFO 申请桌面。prepare_plan 按 discovery 路由与会话选择策略。Fast 用 prepare_batch 由可信适配器执行、record_batch 按 batchId 结算，Explore 用 prepare_submit 后绑定 task_id，查状态后 sync_task。observe→decide→observe 后 verify，服务端取同轮官方记录，最后释放。只传脱敏状态与证据，禁止传截图。时间为 Unix 毫秒。",
+    description: "仅 QA 使用。直连设备用 device_acquire/device_release。驱动模拟器用 acquire 同传 channel 和 deviceId。FIFO 申请桌面。prepare_plan 按 discovery 路由与会话选择策略。Fast 用 prepare_batch 由可信适配器执行、record_batch 按 batchId 结算，Explore 用 prepare_submit 后绑定 task_id，查状态后 sync_task。后台启动仅用 launchIfNeeded 申请一次，独立执行返回的 open，再预检。prepare_verification 许可后 observe→decide→observe，随后 verify，服务端取同轮官方记录，最后释放。只传脱敏状态与证据，禁止传截图。时间为 Unix 毫秒。",
     input: desktopQaInput,
     async execute(raw, { agent, paseo, signal }) {
       const parsed = desktopQaActionSchema.safeParse(raw);
@@ -331,7 +333,7 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
         if (input.turnId !== undefined && turn !== input.turnId) return reject("turn-mismatch");
         return result(coordinator.acquire({
           ownerAgentId, parentAgentId, deviceResource, workspaceId: current.workspaceId ?? agent.workspaceId, refresh,
-          desktopQA: resolveDesktopQaSettings(getSettings()),
+          desktopQA: resolveDesktopQaSettings(getSettings()), deciderPolicy: resolveDesktopQaDeciderPolicy(getSettings()),
           scenarioId: input.scenarioId, turnId: turn,
         }));
       }
@@ -343,7 +345,7 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
       if (input.action === "status") {
         if (!input.singleStep) return result(status);
         const { purpose, scenario, preflight } = input.singleStep;
-        const issue = await coordinator.precheck(identity, preflight, await officialTrace(paseo, ownerAgentId, turnId, leaseToken));
+        const issue = await coordinator.precheck(identity, preflight, await officialTrace(paseo, ownerAgentId, turnId, leaseToken), scenario);
         const actAllowed = !issue && coordinator.checkAct(identity, preflight, purpose) &&
           scenario.scenarioId === scenarioId && validateDesktopQaPreflight(scenario, preflight).ready;
         return result({ ...coordinator.status(ownerAgentId), actAllowed });
@@ -358,7 +360,11 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
         const read = await officialTrace(paseo, ownerAgentId, turnId, leaseToken);
         if (signal?.aborted || turn !== coordinator.currentTurn(ownerAgentId)) return reject("turn-ended");
         if (input.action === "prepare_plan" || input.action === "prepare_submit" || input.action === "prepare_batch") {
-          const issue = await coordinator.precheck(identity, input.preflight, read);
+          const launch = input.action === "prepare_plan" && input.launchIfNeeded === true &&
+            input.discovery.routes.some(route => route.tools.some(tool =>
+              typeof tool === "string" && /^(?:(?:mcp__magpie__)?freefall__|mcp__freefall__)?freefall_act$/.test(tool)));
+          const issue = await coordinator.precheck(identity, input.preflight, read,
+            input.action === "prepare_batch" ? undefined : input.scenario, launch);
           if (issue) return result(issue);
           if (input.action === "prepare_plan") return result(await coordinator.preparePlan({ ...identity, ...input }));
           if (input.action === "prepare_submit") return result(coordinator.prepareSubmit({ ...identity, ...input }));
@@ -369,6 +375,8 @@ export function createDesktopQaLockTool(getSettings: () => TeamSettingsValues, h
         const synced = await coordinator.syncEvidence(identity, trace);
         switch (input.action) {
           case "sync_task": return result(synced);
+          case "prepare_verification": return result(synced.status === "blocked" ? synced :
+            await coordinator.prepareVerificationPermit(identity, trace));
           case "verify": return result(await coordinator.verify({ ...identity, ...input }));
           case "release": return result(coordinator.release({ ...identity, ...input }));
           case "check_stop": return result(coordinator.checkStop({ ...identity, ...input }));

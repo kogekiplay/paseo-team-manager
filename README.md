@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.13.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.3`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.14.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.3`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -144,9 +144,17 @@ On every host, isolated web tests with `bsk` or Playwright and local unit or API
 
 The host setting `desktopQA.enabled` defaults to `false`. With it off, prompts contain no Freefall instructions, the roster keeps its original shape, and the plugin creates no coordinator, desktop tool, timer or workflow store. A loading or invalid settings snapshot also freezes desktop work. Reopen sessions after enabling the feature to attach the instructions and tool.
 
-### Freefall desktop QA in v0.10.0
+### Freefall desktop QA in v0.14.0
 
 Use `team.desktop_qa_status` with an optional `workspaceId` for cached health, lock occupancy and aggregate timings. When disabled it returns only `{ "enabled": false }` without probing the host. When enabled it exposes no keys, screenshots, raw logs, task IDs or lease tokens. A working MCP route alone does not prove the desktop client is connected. Background mode, a verified private target, actual frames, accessibility and screen access are required. Microphone and talk-shortcut warnings are informational.
+
+Set `detailVersion: 2` for client, CLI and core versions, permission freshness, restart and upgrade signals, model health, execution layers, frame diagnosis and counters. A new health generation invalidates the old route, frame, window and task binding. Reconcile in-flight work before another submission. Use `team.desktop_qa_refresh` with `scope: "diagnostics"` to refresh local evidence. Status and diagnostic reads never request a paid model check.
+
+| Freefall release | Compatibility |
+| --- | --- |
+| v0.3.1 | Nine official tools, background launch, redacted typing, repeated-action stops, protected windows and confirmation pauses |
+| v0.3.0 | Same tool discovery and state/outcome checks. New signals are optional |
+| v0.2.0 | Five-field terminal lookup enters legacy verification. An initial five-field reply alone leaves the version unknown |
 
 Use `device_acquire` with `channel` set to `ios-simulator-device` or `android-emulator-device` and a concrete `deviceId` for direct mobile tests. Repeat to poll or renew. After abnormal exit, inspect the device for idle state before sending `idleConfirmed: true` on a recovering lease. Use `device_release` with its token when finished. For visual desktop control of that device, pass both fields to `acquire` to reserve both resources together. Web and separate devices can run in parallel.
 
@@ -158,17 +166,31 @@ Use `device_acquire` with `channel` set to `ios-simulator-device` or `android-em
 | `fast` | Run semantic batches through a trusted, session-bound accessibility (AX) adapter. A valid semantic plan and batch permission are required. Fall back to Explore when available. |
 | `hybrid` (default) | Use Fast only for a verified workflow matching the scope, application version and page. Explore unfamiliar or invalidated flows. |
 
-Freefall v0.3.0 and v0.2.0 both lack a trusted same-session element table. Local AX can identify semantic controls, but its indices cannot be sent as Freefall `#N` handles. Pixel batches require a trusted executor with verified private capture geometry, window identity and an unobstructed target. The stock integration falls back to Explore when these guarantees are unavailable. It requires no Freefall modification.
+`executionPath` is `official-table`, `verified-pixel`, `explore` or `blocked`. The legacy `axAdapterAvailable` flag covers only the official table. Freefall through v0.3.1 supplies neither a trusted same-session table nor a complete capture binding. Local AX can identify semantic controls, but its indices cannot be sent as Freefall `#N` handles. Pixel batches require a trusted executor with verified private capture geometry, window identity and an unobstructed target. The stock integration falls back to Explore when these guarantees are unavailable. It requires no Freefall modification.
 
 The server reads the current QA turn’s canonical Paseo tool records. Use direct Freefall or Magpie calls with inspectable arguments, results and observation images. Missing records, a route change or only `run_code` text leave the task unverified. The plugin hashes frames in memory and excludes image data from reports and workflows.
 
 1. The Commander checks `team_get_roster` for live slots, the anonymous `desktopQa` occupancy and policy summary, and `desktopQaDispatch`. Give a single QA the app and page, authorization, synthetic data, prerequisites, ordered actions, side effects, checkpoints, final assertions, prohibitions, recovery and cleanup. Frontend and DevOps only observe isolated targets and yield when busy.
 2. Call `acquire`, wait via `status` at `retryAfterMs` if queued, and `renew` every 30 seconds. The 120-second lease and FIFO queue span workspaces within one host plugin instance. Other processes and the user can still control the desktop.
-3. Discover real tools under the same route and session. Check `freefall_tasks` for idle state, then `freefall_observe` for a private background app, page and synthetic marker. For Freefall observation of a web page, use a dedicated browser with just the selected test tab. Stop on missing permissions, unrelated content or user takeover. Call `prepare_plan` with the scenario, discovery, preflight and optional semantic plan or workflow target. The result includes the effective strategy, fallback reason and verification questions. A missing safe route blocks execution.
-4. In Explore, `prepare_submit` consumes the permit. Call `freefall_run_task` once with the exact `freefallRunTaskParams`, then `bind_task` with its opaque decimal `task_id`. Poll `freefall_task_status` after 2, 3, 5, 8 and then 10 seconds until the deadline. Use `sync_task` after each lookup. Keep IDs as decimal strings and convert only exact safe integers for official MCP calls. On `unknown task`, disconnection or contradictory state, inspect the target and reconcile before any new work. Never automatically resubmit. For cancellation, refresh tasks and use `check_stop`. Only stop the sole freshly matched active task when authorized. User takeover freezes input and cancellation.
+3. Discover real tools under the same route and session. Check `freefall_tasks` for idle state, then `freefall_observe` for a private background app, page and synthetic marker. For Freefall observation of a web page, use a dedicated browser with just the selected test tab. Stop on missing permissions, unrelated content or user takeover. Call `prepare_plan` with the scenario, discovery, preflight and optional semantic plan or workflow target. The result includes the effective strategy, fallback reason and verification questions. A missing safe route blocks execution. For an authorized, stopped private app, request `launchIfNeeded: true`. Submit the returned `open` line alone once. Recheck the PID, launch time, window, page and synthetic marker before input. A running app skips launch. Stop after 5 seconds or on target loss. Never bring the target to the foreground.
+4. In Explore, `prepare_submit` consumes the permit. Call `freefall_run_task` once with the exact `freefallRunTaskParams`, then `bind_task` with its opaque decimal `task_id`. If submission fails without an ID, call `sync_task` for the original receipt and reconcile the target. Poll `freefall_task_status` after 2, 3, 5, 8 and then 10 seconds until the deadline. Use `sync_task` after each lookup. Keep IDs as decimal strings and convert only exact safe integers for official MCP calls. On `unknown task`, disconnection or contradictory state, inspect the target and reconcile before any new work. Never automatically resubmit. For cancellation, refresh tasks and use `check_stop`. Only stop the sole freshly matched active task when authorized. User takeover freezes input and cancellation.
 5. In Fast, `prepare_batch` resolves the current controls and a trusted adapter executes the bound lines once. Call `record_batch` with its batch ID. Static heartbeats do not reset the stable window or prove expected changes. Recover can relocate a safe unexecuted step once, preserving completed checkpoints. A missing acknowledgement freezes uncertain side effects. Stop on denied, refused, skipped, simulated or Private Drive errors. Never approve prompts, resend commands or switch to Drive to bypass a restriction.
-6. Freefall v0.3.0 requires checking both state and outcome. Only `done + completed` advances to verification. Pause on `needs_input` for a real user answer. A stopped task cannot pass. A v0.2.0 five-field terminal status or task list enters legacy verification. The initial run response alone cannot establish compatibility or completion.
-7. Observe a fresh frame, submit the returned predicates together to `freefall_decide`, then observe again. Give `verify` redacted business assertions and frame references. Both verification and `release` use the same server-side outcome and visual checks. A local checker cannot establish independent visual success. For new workflows include a matching semantic plan and complete ordered `stepEvidence`. Always `release` on exit. Report queue, task, operation-to-visible, verification and total elapsed times separately. Overlapping intervals must never be summed.
+6. Freefall v0.3.1 and v0.3.0 require checking both state and outcome. Only `done + completed` advances to verification. Pause on `needs_input` for a real user answer. A stopped task cannot pass. A v0.2.0 five-field terminal status or task list enters legacy verification. The initial run response alone cannot establish compatibility or completion.
+7. Request `prepare_verification`. Only after a permit, observe a fresh frame, submit the returned predicates together to `freefall_decide`, then observe again. Give `verify` redacted business assertions and frame references. Both verification and `release` use the same server-side outcome and visual checks. A local checker cannot establish independent visual success. For new workflows include a matching semantic plan and complete ordered `stepEvidence`. Always `release` on exit. Report queue, task, operation-to-visible, verification and total elapsed times separately. Overlapping intervals must never be summed.
+
+#### Interpreting QA results
+
+| `resultStatus` | Action |
+| --- | --- |
+| `passed`, `failed` | Inspect final assertions, execution evidence and independent visual checks. Only verified real runs earn native credit |
+| `needs_user_input`, `blocked_by_confirmation` | Preserve verified checkpoints and wait. Reconcile unknown tasks. A refused confirmation ends work |
+| `blocked_by_permission`, `blocked_by_quota`, `target_unavailable` | Resolve the reported prerequisite before retrying |
+| `execution_completed_unverified` | Execution finished with missing or insufficient visual proof, local fallback, exhausted verification quota or a masked assertion |
+| `stopped_no_progress`, `cancelled` | Stop and inspect the last business transition or takeover |
+
+Repeated inputs, drawings and completed steps, or three fully refused rounds, stop the flow. A changing video or a new frame cannot establish progress. Verify scroll position on the target, allow at most one relocation and require boundary evidence for `at_end`. A black region alone has no diagnostic meaning. Keep password-manager masking enabled. Duplicate sends, repeated messages, credentials, signatures, payments, sensitive fields and other risky actions can enter `paused-confirmation`. Never approve or replay them automatically.
+
+The host shares model health across workspaces, keyed by service, provider and model. A rate limit uses Retry-After or exponential backoff. Explicit upstream quota exhaustion and authentication failures block automatic retries. After restoring service, explicitly request `team.desktop_qa_refresh` with `scope: "model_recheck"`. A pending check permits one subsequent authorized verification on the active decider. When `prepare_plan` returns `recheckPending`, use `prepare_verification`, observe the isolated page, ask the returned question once, observe again and call `sync_task`. This `healthOnly` check grants zero execution credit. Repeat the preflight before submission. Only a matching remote Answer confirms recovery. The public interface offers no independent planner probe. A generic control failure leaves model health unknown. Decision, risk-check and settle timeouts have separate counters. Missing metrics carry `{ value: null, source: "unavailable" }`.
 
 ### Host policy
 
@@ -183,37 +205,40 @@ Use `resolveDesktopQaSettings(settings)` to read policy and `applyDesktopQaPatch
 | `settleMs`, `adaptiveWait` | `350`, `true` | Stable window of 0–2,000 ms and adaptive final polling interval |
 | `framePollMs`, `frameTimeoutMs` | `80`, `3000` | Poll every 50–100 ms. Timeout must be 500–30,000 ms and exceed the stable window. |
 | `maxStepRetries`, `batchVerification` | `1`, `true` | Zero or one recovery attempt and batched predicates. Fast always requires Luna evidence. |
-| `planner`, `decider` | `inherit`, `inherit` | Only `freefall_run_task` gets an explicit decider. Gemini requires both configuration and authorization. Otherwise inherit. |
+| `planner`, `decider` | `inherit`, `inherit` | Only `freefall_run_task` accepts an explicit decider. Missing Gemini configuration can retain the active backend. An unauthorized switch is blocked. |
 | `requireOutcomeCheck`, `requireVisualVerification`, `allowLocalRecovery` | `true`, `true`, `true` | Local recovery can be disabled. A passing score always needs outcome and independent evidence. |
 | `performanceReport` | `true` | Include source-tagged timings and counts. Unavailable values are null. |
 
-Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v2/workflows.v1.json` with file mode `0600`. The store keeps up to 100 semantic workflows, scoped by workspace and authorization. It excludes runtime parameters, numbered handles, screenshots and raw task fields. Turning off reuse stops workflow reads and writes. The file stays on the host.
+The optional `desktopQADeciderPolicy` defaults to fallback disabled with empty provider and authorization lists. Switching requires explicit opt-in, a listed and authorized provider, local configuration and Freefall permission. The allowlist contains `openai:gpt-6-luna` and `gemini:gemini-decision-2`. The stock host verifies the exact running Freefall model name. An additional egress grant requires a trusted host adapter. Only a new `freefall_run_task` accepts a decider override. `freefall_decide` always uses the running backend.
+
+Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.v1.json` with file mode `0600`. The store keeps up to 100 semantic workflows, scoped by workspace and authorization. It excludes runtime parameters, numbered handles, screenshots and raw task fields. Turning off reuse stops workflow reads and writes. The file stays on the host. v1/v2 stores are read-only fallbacks. Parameterized steps use `valueRef` (legacy `parameterRef`), `sensitive`, `expectedState` and `endsBatch`. Supply fresh synthetic parameters at execution. Sensitive steps require a trusted runtime resolver. Redacted markers such as `[typed 1 char: text]` cannot supply values. Missing references pause execution.
 
 ## Settings migration
 
-v0.13.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
+v0.14.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
-v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only. The v2 workflow directory is separate from the old cache.
+v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only.
 
-### Offline rollback to v0.9.0 or v0.7.0
+### Offline rollback from v0.14 to v0.13, v0.9 or settings v8
 
 1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
-2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.10.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. This example writes the v0.9.0 projection. Set `target` to `"v8"` for v0.7.0. Existing files are never overwritten.
+2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.14.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. The default writes the v0.13.0 projection. Set `target` to `"v090"` for v0.9.0 or `"v8"` for v0.7.0. Existing files are never overwritten.
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
 import { readFile, writeFile } from "node:fs/promises"
-import { downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8 } from "./shared/desktop-qa-settings.ts"
+import { downgradeTeamSettingsV014ToV013, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8 } from "./shared/desktop-qa-settings.ts"
 const input = JSON.parse(await readFile("team-v9.json", "utf8"))
-const target = "v090"
-const output = target === "v090" ? downgradeTeamSettingsV010ToV090(input) : downgradeTeamSettingsV9ToV8(input)
+const target = "v013"
+const output = target === "v013" ? downgradeTeamSettingsV014ToV013(input)
+  : target === "v090" ? downgradeTeamSettingsV010ToV090(input) : downgradeTeamSettingsV9ToV8(input)
 await writeFile(`team-${target}.json`, JSON.stringify(output, null, 2), { mode: 0o600, flag: "wx" })
 JS
 ```
 
-3. For v0.9.0 check that the envelope stays at version 9, `desktopQAOptions` is absent and both model placeholders are `inherit`. For v0.7.0 check version 8 and the absence of both desktop objects. In either case `enableFreefallMcp` must match the original enable switch. Restore the projection offline, reinstall the target release and restart. Retain the original backup to restore extended settings later.
+3. For v0.13.0 verify that only `desktopQADeciderPolicy` was removed and the envelope stays at version 9. Leave v3 workflows separate from the previous cache. For v0.9.0 check that the envelope stays at version 9, `desktopQAOptions` is absent and both model placeholders are `inherit`. For v0.7.0 check version 8 and the absence of both desktop objects. In either case `enableFreefallMcp` must match the original enable switch. Restore the projection offline, reinstall the target release and restart. Retain the original backup to restore extended settings later.
 
 Run `npm run typecheck`, `npm test` and `git diff --check`. The 16 cases in `server/__tests__/freefall-v030-acceptance.test.ts` replay contract fixtures through the real tool and coordinator with a synthetic host timeline, temporary storage and injected adapters. Live acceptance needs an isolated target.
 

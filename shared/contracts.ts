@@ -1,5 +1,5 @@
 import { DesktopQaStatusOutputSchema } from "./freefall-contracts.ts";
-import { DesktopQaSettingsPatchSchema } from "./desktop-qa-settings.ts";
+import { DesktopQaDeciderProviderSchema, DesktopQaSettingsPatchSchema } from "./desktop-qa-settings.ts";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AgentMessageQueueSummarySchema } from "./message-queue.ts";
@@ -354,9 +354,38 @@ export type ReloadIdleSessionsOutput = z.infer<typeof reloadIdleSessionsOutputSc
 export type ArchiveStaleSubagentsInput = z.infer<typeof archiveStaleSubagentsInputSchema>;
 export type ArchiveStaleSubagentsOutput = z.infer<typeof archiveStaleSubagentsOutputSchema>;
 
-export { DesktopQaHealthSnapshotSchema, DesktopQaMetricsSummarySchema, DesktopQaStatusOutputSchema,
-  type DesktopQaHealthSnapshot, type DesktopQaMetricsSummary, type DesktopQaStatusOutput } from "./freefall-contracts.ts";
+export { DesktopQaHealthSnapshotSchema, DesktopQaMetricsSummarySchema, DesktopQaStatusOutputSchema, DesktopQaStatusV2Schema,
+  type DesktopQaHealthSnapshot, type DesktopQaMetricsSummary, type DesktopQaStatusOutput, type DesktopQaStatusV2,
+} from "./freefall-contracts.ts";
+const qaWorkspace = z.string().trim().min(1).optional();
+export const DesktopQaStatusInputSchema = z.strictObject({
+  workspaceId: qaWorkspace, detailVersion: z.union([z.literal(1), z.literal(2)]).optional(),
+});
+export type DesktopQaStatusInput = z.infer<typeof DesktopQaStatusInputSchema>;
 export const getDesktopQaStatusRpc = defineRpc({
-  name: "team.desktop_qa_status", input: z.strictObject({ workspaceId: z.string().trim().min(1).optional() }),
+  name: "team.desktop_qa_status", input: DesktopQaStatusInputSchema,
   output: DesktopQaStatusOutputSchema,
+});
+const refreshScope = z.enum(["diagnostics", "model_recheck"]);
+export const DesktopQaRecheckStateSchema = z.enum([
+  "not_requested", "pending_authorized_check", "verified_available", "still_blocked", "unavailable",
+]);
+export const RefreshDesktopQaInputSchema = z.strictObject({
+  workspaceId: qaWorkspace, scope: refreshScope, service: z.enum(["decider", "planner", "all"]).optional(),
+  provider: DesktopQaDeciderProviderSchema.optional(),
+});
+// Codes only. The UI localizes these without forwarding provider, command or diagnostic text.
+export const RefreshDesktopQaOutputSchema = z.strictObject({
+  ok: z.boolean(), enabled: z.boolean(), scope: refreshScope, refreshedAt: z.int().nonnegative(),
+  recheckState: DesktopQaRecheckStateSchema, status: DesktopQaStatusOutputSchema.optional(),
+  message: z.enum(["disabled", "diagnostics_refreshed", "refresh_failed", ...DesktopQaRecheckStateSchema.options]).nullable(),
+  error: z.enum(["disabled", "not_configured", "not_authorized", "unavailable", "timeout", "refresh_failed",
+    "quota_exhausted", "rate_limited", "authentication_failed", "provider_unavailable", "unknown"]).nullable(),
+}).refine(({ status, enabled, scope, recheckState }) =>
+  (!status || status.enabled === enabled) && (scope === "model_recheck" || recheckState === "not_requested"));
+export type DesktopQaRecheckState = z.infer<typeof DesktopQaRecheckStateSchema>;
+export type RefreshDesktopQaInput = z.infer<typeof RefreshDesktopQaInputSchema>;
+export type RefreshDesktopQaOutput = z.infer<typeof RefreshDesktopQaOutputSchema>;
+export const refreshDesktopQaRpc = defineRpc({
+  name: "team.desktop_qa_refresh", input: RefreshDesktopQaInputSchema, output: RefreshDesktopQaOutputSchema,
 });

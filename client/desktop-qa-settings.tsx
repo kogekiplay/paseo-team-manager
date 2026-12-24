@@ -20,17 +20,38 @@ import {
 import {
   DesktopQaSettingsPatchSchema,
   ResolvedDesktopQaSettingsSchema,
+  resolveDesktopQaDeciderPolicy,
+  type DesktopQaDeciderPolicy,
+  type DesktopQaDeciderProvider,
   type DesktopQaSettings,
   type DesktopQaSettingsPatch,
+  type ResolvedDesktopQaDeciderPolicy,
   type ResolvedDesktopQaSettings,
 } from "../shared/desktop-qa-settings.ts";
 import type {
+  DesktopQaRecheckState,
+  RefreshDesktopQaOutput,
+} from "../shared/contracts.ts";
+import type {
   AxCapabilities,
+  AxExecutionCapabilities,
   DesktopQaHealthSnapshot,
+  DesktopQaResultStatus,
   DesktopQaStatusOutput,
+  DesktopQaStatusV2,
+  ExecutionPath,
+  TargetReadinessPhase,
   TaskOutcome,
   VerificationResult,
 } from "../shared/freefall-contracts.ts";
+import type {
+  FrameHealth,
+  FrameHealthState,
+} from "../shared/freefall-frame-health.ts";
+import type {
+  ModelHealth,
+  ModelHealthState,
+} from "../shared/freefall-model-health.ts";
 import { messages } from "./messages.ts";
 
 export type DesktopQaNumericField =
@@ -74,6 +95,41 @@ export type DesktopQaEnabledStatus = Extract<
 >;
 
 export type DesktopQaLockStatus = DesktopQaEnabledStatus["lock"];
+export type DesktopQaV2AxFailureReason = NonNullable<
+  DesktopQaStatusV2["axFailureReason"]
+>;
+
+export interface DesktopQaSplitCountsView {
+  readonly settleTimeouts: number | null;
+  readonly decisionTimeouts: number | null;
+  readonly riskTimeouts: number | null;
+  readonly outerPlanCount: number | null;
+  readonly noProgressStreak: number | null;
+  readonly confirmationCount: number | null;
+  readonly quotaEvents: number | null;
+  readonly rateLimitEvents: number | null;
+}
+
+export type RefreshDesktopQaError = NonNullable<
+  RefreshDesktopQaOutput["error"]
+>;
+export type RefreshDesktopQaMessage = NonNullable<
+  RefreshDesktopQaOutput["message"]
+>;
+export type DesktopQaRefreshMessageKey =
+  | `settings.desktopQA.refresh.message.${RefreshDesktopQaMessage}`
+  | `settings.desktopQA.refresh.error.${RefreshDesktopQaError}`
+  | `settings.desktopQA.refresh.recheckState.${DesktopQaRecheckState}`;
+
+export interface DesktopQaRefreshFeedback {
+  readonly variant: "success" | "info" | "error";
+  readonly messageKey: DesktopQaRefreshMessageKey;
+  readonly recheckState: DesktopQaRecheckState;
+  readonly errorCode: RefreshDesktopQaError | null;
+}
+
+export const DESKTOP_QA_DECIDER_PROVIDERS: readonly DesktopQaDeciderProvider[] =
+  ["openai:gpt-6-luna", "gemini:gemini-decision-2"] as const;
 
 export type DesktopQaStatusViewSummary =
   | { readonly available: false }
@@ -81,17 +137,33 @@ export type DesktopQaStatusViewSummary =
       readonly available: true;
       readonly installed: boolean;
       readonly versionLabel: string | null;
+      readonly versions: {
+        readonly appVersion: string | null;
+        readonly build: string | null;
+        readonly cliVersion: string | null;
+        readonly coreVersion: string | null;
+        readonly diagnosticCheckedAt: number | null;
+        readonly diagnosticCheckedAtFormatted: string | null;
+        readonly clientUpgraded: boolean;
+        readonly clientRestarted: boolean;
+        readonly versionMismatch: boolean;
+        readonly needsPermissionRecheck: boolean;
+      };
       readonly connection: {
         readonly freefallRunning: boolean;
         readonly brainOnline: boolean;
         readonly clientConnected: boolean;
         readonly mcpAvailable: boolean;
+        readonly routeVerified: boolean;
+        readonly activeRouteBroken: boolean;
+        readonly idleRoutePending: boolean;
         readonly mode: DesktopQaHealthSnapshot["mode"];
         readonly blockedReason: DesktopQaHealthSnapshot["blockedReason"];
       };
       readonly permissions: {
         readonly screenRecording: DesktopQaHealthSnapshot["screenRecording"];
         readonly accessibility: DesktopQaHealthSnapshot["accessibility"];
+        readonly readerAxTrusted: boolean | null;
         readonly microphone: DesktopQaHealthSnapshot["microphone"];
         readonly talkShortcut: DesktopQaHealthSnapshot["talkShortcut"];
         readonly diagnosticFreshness: DesktopQaHealthSnapshot["diagnosticFreshness"];
@@ -102,15 +174,27 @@ export type DesktopQaStatusViewSummary =
         readonly configuredDecider: DesktopQaHealthSnapshot["configuredDecider"];
         readonly runningDecider: DesktopQaHealthSnapshot["runningDecider"];
         readonly decisionBackend: DesktopQaHealthSnapshot["decisionBackend"];
+        readonly actualDecisionBackend:
+          | DesktopQaHealthSnapshot["actualDecisionBackend"]
+          | null;
         readonly effectiveDecider:
           | DesktopQaHealthSnapshot["runningDecider"]
           | DesktopQaHealthSnapshot["decisionBackend"];
         readonly geminiStatus: DesktopQaGeminiStatusKind;
+        readonly plannerHealth: ModelHealth;
+        readonly deciderHealth: ModelHealth;
+        readonly hasModelHealthData: boolean;
+        readonly quotaOrAuthBlocked: boolean;
+        readonly hasModelDegradedWarning: boolean;
       };
       readonly ax: {
         readonly available: boolean;
         readonly failureReason: AxCapabilities["failureReason"];
+        readonly v2FailureReason: DesktopQaV2AxFailureReason | null;
+        readonly executionCapabilities: AxExecutionCapabilities;
       };
+      readonly frameHealth: FrameHealth | null;
+      readonly targetPhase: TargetReadinessPhase | null;
       readonly lock: {
         readonly state: DesktopQaLockStatus["state"];
         readonly holder: DesktopQaLockHolderKind;
@@ -129,7 +213,9 @@ export type DesktopQaStatusViewSummary =
         readonly firstAttemptPassRateFormatted: string | null;
         readonly lastTaskOutcome: Exclude<TaskOutcome, null> | null;
         readonly lastVerificationResult: VerificationResult | null;
+        readonly lastResultStatus: DesktopQaResultStatus | null;
         readonly lastFailureReason: DesktopQaHealthSnapshot["blockedReason"];
+        readonly counts: DesktopQaSplitCountsView;
       };
     };
 
@@ -170,6 +256,330 @@ export function formatDesktopQaPercent(
   return `${Math.round(clamped * 1000) / 10}%`;
 }
 
+export function formatDesktopQaTimestamp(
+  ms: number | null | undefined,
+): string | null {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return null;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return null;
+  return `${date.toISOString().replace("T", " ").slice(0, 19)} UTC`;
+}
+
+export function toggleDeciderPolicyProvider(
+  current: readonly DesktopQaDeciderProvider[],
+  provider: DesktopQaDeciderProvider,
+): DesktopQaDeciderProvider[] {
+  const nextSet = new Set<DesktopQaDeciderProvider>(current);
+  if (nextSet.has(provider)) {
+    nextSet.delete(provider);
+  } else {
+    nextSet.add(provider);
+  }
+  return DESKTOP_QA_DECIDER_PROVIDERS.filter((item) => nextSet.has(item));
+}
+
+export function classifyDesktopQaRefreshFeedback(
+  output: RefreshDesktopQaOutput | null | undefined,
+): DesktopQaRefreshFeedback {
+  if (!output) {
+    return {
+      variant: "error",
+      messageKey: "settings.desktopQA.refresh.error.refresh_failed",
+      recheckState: "unavailable",
+      errorCode: "refresh_failed",
+    };
+  }
+  const recheckState = output.recheckState;
+  const errorCode = output.error ?? null;
+
+  if (
+    !output.enabled ||
+    output.message === "disabled" ||
+    errorCode === "disabled"
+  ) {
+    return {
+      variant: "info",
+      messageKey: "settings.desktopQA.refresh.message.disabled",
+      recheckState,
+      errorCode,
+    };
+  }
+
+  if (output.scope === "diagnostics") {
+    if (output.ok && output.message === "diagnostics_refreshed") {
+      return {
+        variant: "success",
+        messageKey: "settings.desktopQA.refresh.message.diagnostics_refreshed",
+        recheckState,
+        errorCode,
+      };
+    }
+    if (errorCode) {
+      return {
+        variant: "error",
+        messageKey: `settings.desktopQA.refresh.error.${errorCode}`,
+        recheckState,
+        errorCode,
+      };
+    }
+    if (output.message) {
+      return {
+        variant: output.ok ? "success" : "error",
+        messageKey: `settings.desktopQA.refresh.message.${output.message}`,
+        recheckState,
+        errorCode,
+      };
+    }
+    return {
+      variant: output.ok ? "success" : "error",
+      messageKey: output.ok
+        ? "settings.desktopQA.refresh.message.diagnostics_refreshed"
+        : "settings.desktopQA.refresh.message.refresh_failed",
+      recheckState,
+      errorCode,
+    };
+  }
+
+  // scope === "model_recheck"
+  if (output.ok && recheckState === "verified_available") {
+    return {
+      variant: "success",
+      messageKey: "settings.desktopQA.refresh.message.verified_available",
+      recheckState,
+      errorCode,
+    };
+  }
+
+  if (output.ok && recheckState === "pending_authorized_check") {
+    return {
+      variant: "info",
+      messageKey:
+        "settings.desktopQA.refresh.message.pending_authorized_check",
+      recheckState,
+      errorCode,
+    };
+  }
+
+  if (recheckState === "still_blocked") {
+    return {
+      variant: "error",
+      messageKey: errorCode
+        ? `settings.desktopQA.refresh.error.${errorCode}`
+        : "settings.desktopQA.refresh.recheckState.still_blocked",
+      recheckState,
+      errorCode,
+    };
+  }
+
+  if (errorCode) {
+    return {
+      variant: "error",
+      messageKey: `settings.desktopQA.refresh.error.${errorCode}`,
+      recheckState,
+      errorCode,
+    };
+  }
+
+  if (recheckState === "unavailable" || recheckState === "not_requested") {
+    return {
+      variant: "info",
+      messageKey: `settings.desktopQA.refresh.recheckState.${recheckState}`,
+      recheckState,
+      errorCode,
+    };
+  }
+
+  if (output.message) {
+    return {
+      variant: output.ok ? "info" : "error",
+      messageKey: `settings.desktopQA.refresh.message.${output.message}`,
+      recheckState,
+      errorCode,
+    };
+  }
+
+  return {
+    variant: "error",
+    messageKey: "settings.desktopQA.refresh.error.unknown",
+    recheckState,
+    errorCode,
+  };
+}
+
+function deriveExecutionCapabilitiesFallback(
+  health: DesktopQaHealthSnapshot,
+  lock: DesktopQaLockStatus,
+): AxExecutionCapabilities {
+  const ax = health.axCapabilities;
+  const semanticDiscoveryAvailable = ax.axTrusted && ax.semanticTreeAvailable;
+  const officialTableExecutionAvailable =
+    ax.axTrusted && ax.targetValidated && ax.freefallElementTableAvailable;
+  const pixelExecutionAvailable =
+    ax.axTrusted && ax.targetValidated && ax.coordinateMappingAvailable;
+  const fastExecutionAvailable =
+    officialTableExecutionAvailable || pixelExecutionAvailable;
+  const activeRouteBroken =
+    lock.state !== "idle" && (!health.mcpAvailable || !health.routeVerified);
+  const exploreReady =
+    health.installed &&
+    health.clientConnected &&
+    !activeRouteBroken &&
+    health.screenRecording === "granted" &&
+    health.blockedReason === null;
+  const executionPath: ExecutionPath = !exploreReady
+    ? "blocked"
+    : officialTableExecutionAvailable
+      ? "official-table"
+      : pixelExecutionAvailable
+        ? "verified-pixel"
+        : "explore";
+  return {
+    semanticDiscoveryAvailable,
+    officialTableExecutionAvailable,
+    pixelExecutionAvailable,
+    fastExecutionAvailable,
+    executionPath,
+  };
+}
+
+export type DesktopQaHealthAlertDescriptor =
+  | {
+      readonly severity: "danger";
+      readonly kind: "rpc-error";
+      readonly error: string;
+    }
+  | { readonly severity: "danger"; readonly kind: "not-installed" }
+  | { readonly severity: "danger"; readonly kind: "upgrade-permission" }
+  | {
+      readonly severity: "danger";
+      readonly kind: "blocked";
+      readonly reason: NonNullable<DesktopQaHealthSnapshot["blockedReason"]>;
+    }
+  | { readonly severity: "danger"; readonly kind: "permission" }
+  | { readonly severity: "danger"; readonly kind: "model-quota-or-auth" }
+  | { readonly severity: "danger"; readonly kind: "disconnected" }
+  | { readonly severity: "danger"; readonly kind: "execution-blocked" }
+  | { readonly severity: "warning"; readonly kind: "upgrade-permission" }
+  | { readonly severity: "warning"; readonly kind: "gemini-unready" }
+  | { readonly severity: "warning"; readonly kind: "model-degraded" }
+  | { readonly severity: "warning"; readonly kind: "frame-or-target" };
+
+export type DesktopQaConnectionSummaryKind =
+  | "not-installed"
+  | "ready-pending-route"
+  | "connected"
+  | "disconnected";
+
+export function classifyDesktopQaHealthAlert(
+  statusView: DesktopQaStatusViewSummary,
+  statusError: string | null | undefined,
+  configuredDecider?: string,
+): DesktopQaHealthAlertDescriptor | null {
+  if (statusError) {
+    return { severity: "danger", kind: "rpc-error", error: statusError };
+  }
+  if (!statusView.available) return null;
+  if (!statusView.installed) {
+    return { severity: "danger", kind: "not-installed" };
+  }
+  if (
+    statusView.versions.needsPermissionRecheck &&
+    (statusView.permissions.accessibility !== "granted" ||
+      statusView.permissions.screenRecording !== "granted")
+  ) {
+    return { severity: "danger", kind: "upgrade-permission" };
+  }
+  if (statusView.connection.blockedReason) {
+    return {
+      severity: "danger",
+      kind: "blocked",
+      reason: statusView.connection.blockedReason,
+    };
+  }
+  if (
+    statusView.permissions.screenRecording === "denied" ||
+    statusView.permissions.accessibility === "denied"
+  ) {
+    return { severity: "danger", kind: "permission" };
+  }
+  if (statusView.models.quotaOrAuthBlocked) {
+    return { severity: "danger", kind: "model-quota-or-auth" };
+  }
+  if (
+    !statusView.connection.clientConnected ||
+    statusView.connection.activeRouteBroken
+  ) {
+    return { severity: "danger", kind: "disconnected" };
+  }
+  if (
+    statusView.frameHealth?.state === "screen_permission_missing" ||
+    statusView.ax.executionCapabilities.executionPath === "blocked" ||
+    statusView.targetPhase === "blocked"
+  ) {
+    return { severity: "danger", kind: "execution-blocked" };
+  }
+  if (statusView.versions.needsPermissionRecheck) {
+    return { severity: "warning", kind: "upgrade-permission" };
+  }
+  if (
+    configuredDecider === "gemini:gemini-decision-2" &&
+    statusView.models.geminiStatus !== "ready"
+  ) {
+    return { severity: "warning", kind: "gemini-unready" };
+  }
+  if (statusView.models.hasModelDegradedWarning) {
+    return { severity: "warning", kind: "model-degraded" };
+  }
+  if (
+    statusView.frameHealth?.state === "privacy_masked" ||
+    statusView.frameHealth?.state === "empty_capture" ||
+    statusView.frameHealth?.state === "stream_interrupted" ||
+    statusView.targetPhase === "lost"
+  ) {
+    return { severity: "warning", kind: "frame-or-target" };
+  }
+  return null;
+}
+
+export function classifyDesktopQaConnectionSummary(
+  statusView: Extract<DesktopQaStatusViewSummary, { available: true }>,
+): DesktopQaConnectionSummaryKind {
+  if (!statusView.installed) return "not-installed";
+  if (statusView.connection.idleRoutePending) return "ready-pending-route";
+  if (
+    statusView.connection.clientConnected &&
+    !statusView.connection.activeRouteBroken
+  ) {
+    return "connected";
+  }
+  return "disconnected";
+}
+
+function isModelHealthBlocked(health: ModelHealth): boolean {
+  return (
+    health.state === "quota_exhausted" ||
+    health.state === "authentication_failed"
+  );
+}
+
+function isModelHealthDegradedWarning(health: ModelHealth): boolean {
+  if (
+    health.state === "rate_limited" ||
+    health.state === "provider_unavailable" ||
+    health.state === "timeout"
+  ) {
+    return true;
+  }
+  if (health.state === "local_fallback") {
+    return health.localReason !== "configured";
+  }
+  return false;
+}
+
+function normalizeOptionalCount(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function classifyDesktopQaGeminiStatus(
   health: Pick<
     DesktopQaHealthSnapshot,
@@ -199,29 +609,123 @@ export function summarizeDesktopQaStatusView(
     return { available: false };
   }
 
-  const { health, metrics, lock } = status;
+  const { health, metrics, lock, v2 } = status;
   const versionLabel = health.appVersion
     ? health.build
       ? `v${health.appVersion} (${health.build})`
       : `v${health.appVersion}`
     : null;
   const hasMetricsData = Boolean(metrics && metrics.sampleCount > 0);
+  const cliVersion = v2?.cliVersion ?? health.cliVersion ?? null;
+  const coreVersion = v2?.coreVersion ?? health.coreVersion ?? null;
+  const diagnosticCheckedAt =
+    v2?.diagnosticCheckedAt ??
+    health.diagnosticCheckedAt ??
+    health.checkedAt ??
+    null;
+  const clientUpgraded = Boolean(v2?.clientUpgraded ?? health.clientUpgraded);
+  const clientRestarted = Boolean(v2?.clientRestarted ?? health.clientRestarted);
+  const versionMismatch = Boolean(v2?.versionMismatch ?? health.versionMismatch);
+  const needsPermissionRecheck =
+    clientUpgraded || clientRestarted || versionMismatch;
+
+  const rawModelHealth = v2?.modelHealth ?? health.modelHealth;
+  const plannerHealth: ModelHealth = rawModelHealth?.planner ?? {
+    state: "unknown",
+  };
+  const deciderHealth: ModelHealth = rawModelHealth?.decider ?? {
+    state: "unknown",
+  };
+  const hasModelHealthData = Boolean(
+    rawModelHealth?.planner || rawModelHealth?.decider,
+  );
+  const quotaOrAuthBlocked =
+    isModelHealthBlocked(plannerHealth) || isModelHealthBlocked(deciderHealth);
+  const hasModelDegradedWarning =
+    isModelHealthDegradedWarning(plannerHealth) ||
+    isModelHealthDegradedWarning(deciderHealth);
+
+  const executionCapabilities =
+    v2?.executionCapabilities ??
+    health.executionCapabilities ??
+    deriveExecutionCapabilitiesFallback(health, lock);
+
+  const v2Counts = v2?.counts;
+  const counts: DesktopQaSplitCountsView = {
+    settleTimeouts: normalizeOptionalCount(
+      v2Counts?.settleTimeouts ?? metrics?.settleTimeouts,
+    ),
+    decisionTimeouts: normalizeOptionalCount(
+      v2Counts?.decisionTimeouts ?? metrics?.decisionTimeouts,
+    ),
+    riskTimeouts: normalizeOptionalCount(
+      v2Counts?.riskTimeouts ?? metrics?.riskTimeouts,
+    ),
+    outerPlanCount: normalizeOptionalCount(
+      v2Counts?.outerPlanCount ?? metrics?.outerPlanCount,
+    ),
+    noProgressStreak: normalizeOptionalCount(
+      v2Counts?.noProgressStreak ?? metrics?.noProgressStreak,
+    ),
+    confirmationCount: normalizeOptionalCount(
+      v2Counts?.observedConfirmationCount ??
+        metrics?.observedConfirmationCount ??
+        v2Counts?.confirmationCount ??
+        metrics?.confirmationCount,
+    ),
+    quotaEvents: normalizeOptionalCount(
+      v2Counts?.quotaEvents ?? metrics?.quotaEvents,
+    ),
+    rateLimitEvents: normalizeOptionalCount(
+      v2Counts?.rateLimitEvents ?? metrics?.rateLimitEvents,
+    ),
+  };
+
+  const isIdle = lock.state === "idle";
+  const activeRouteBroken =
+    !isIdle && (!health.mcpAvailable || !health.routeVerified);
+  const idleRoutePending =
+    isIdle &&
+    health.blockedReason === null &&
+    health.installed &&
+    health.clientConnected &&
+    !health.routeVerified;
+
+  const lastResultStatus =
+    v2?.resultStatus ?? metrics?.lastResultStatus ?? null;
 
   return {
     available: true,
     installed: health.installed,
     versionLabel,
+    versions: {
+      appVersion: health.appVersion,
+      build: health.build ?? null,
+      cliVersion,
+      coreVersion,
+      diagnosticCheckedAt,
+      diagnosticCheckedAtFormatted:
+        formatDesktopQaTimestamp(diagnosticCheckedAt),
+      clientUpgraded,
+      clientRestarted,
+      versionMismatch,
+      needsPermissionRecheck,
+    },
     connection: {
       freefallRunning: health.freefallRunning,
       brainOnline: health.brainOnline,
       clientConnected: health.clientConnected,
       mcpAvailable: health.mcpAvailable,
+      routeVerified: health.routeVerified,
+      activeRouteBroken,
+      idleRoutePending,
       mode: health.mode,
       blockedReason: health.blockedReason,
     },
     permissions: {
       screenRecording: health.screenRecording,
       accessibility: health.accessibility,
+      readerAxTrusted: v2?.readerAxTrusted ?? health.readerAxTrusted ?? null,
       microphone: health.microphone,
       talkShortcut: health.talkShortcut,
       diagnosticFreshness: health.diagnosticFreshness,
@@ -232,13 +736,24 @@ export function summarizeDesktopQaStatusView(
       configuredDecider: health.configuredDecider,
       runningDecider: health.runningDecider,
       decisionBackend: health.decisionBackend,
+      actualDecisionBackend:
+        v2?.actualDecisionBackend ?? health.actualDecisionBackend ?? null,
       effectiveDecider: health.runningDecider ?? health.decisionBackend,
       geminiStatus: classifyDesktopQaGeminiStatus(health),
+      plannerHealth,
+      deciderHealth,
+      hasModelHealthData,
+      quotaOrAuthBlocked,
+      hasModelDegradedWarning,
     },
     ax: {
       available: health.axAdapterAvailable,
       failureReason: health.axCapabilities.failureReason,
+      v2FailureReason: v2?.axFailureReason ?? null,
+      executionCapabilities,
     },
+    frameHealth: v2?.frameHealth ?? health.frameHealth ?? null,
+    targetPhase: v2?.targetPhase ?? health.targetPhase ?? null,
     lock: {
       state: lock.state,
       holder: classifyDesktopQaLockHolder(lock),
@@ -265,7 +780,9 @@ export function summarizeDesktopQaStatusView(
             ),
             lastTaskOutcome: metrics.lastTaskOutcome ?? null,
             lastVerificationResult: metrics.lastVerificationResult ?? null,
+            lastResultStatus,
             lastFailureReason: metrics.lastFailureReason,
+            counts,
           }
         : {
             hasData: false,
@@ -278,7 +795,9 @@ export function summarizeDesktopQaStatusView(
             firstAttemptPassRateFormatted: null,
             lastTaskOutcome: null,
             lastVerificationResult: null,
+            lastResultStatus,
             lastFailureReason: null,
+            counts,
           },
   };
 }
@@ -361,6 +880,7 @@ export function validateDesktopQaNumericDrafts(
 
 export interface DesktopQaSettingsSectionProps {
   readonly value: ResolvedDesktopQaSettings;
+  readonly deciderPolicy?: ResolvedDesktopQaDeciderPolicy;
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
   readonly onPatch: (
@@ -369,26 +889,94 @@ export interface DesktopQaSettingsSectionProps {
   readonly status?: DesktopQaStatusOutput | null;
   readonly statusLoading?: boolean;
   readonly statusError?: string | null;
+  readonly diagnosticsRefreshing?: boolean;
+  readonly modelRechecking?: boolean;
+  readonly lastRecheckState?: DesktopQaRecheckState | null;
+  readonly lastRecheckError?: RefreshDesktopQaError | null;
   readonly onRefreshStatus?: () => void | Promise<void>;
+  readonly onRecheckModels?: () => void | Promise<void>;
 }
 
 type StatusTone = "success" | "warning" | "danger" | "accent" | "muted";
 
 export function DesktopQaSettingsSection({
   value,
+  deciderPolicy,
   theme,
   layout,
   onPatch,
   status,
   statusLoading = false,
   statusError = null,
+  diagnosticsRefreshing = false,
+  modelRechecking = false,
+  lastRecheckState = null,
+  lastRecheckError = null,
   onRefreshStatus,
+  onRecheckModels,
 }: DesktopQaSettingsSectionProps) {
   const { t } = useTranslation(messages);
+  const [deciderPolicyOpen, setDeciderPolicyOpen] = useState(false);
   const [healthOpen, setHealthOpen] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [noticeOpen, setNoticeOpen] = useState(false);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
+
+  const resolvedPolicy = useMemo(
+    () =>
+      deciderPolicy ??
+      resolveDesktopQaDeciderPolicy({
+        desktopQA: value,
+      }),
+    [deciderPolicy, value],
+  );
+
+  const patchDeciderPolicy = useCallback(
+    (patch: Partial<DesktopQaDeciderPolicy>) => {
+      void onPatch({ desktopQADeciderPolicy: patch });
+    },
+    [onPatch],
+  );
+
+  const deciderMaxRetryOptions = useMemo(
+    () =>
+      [
+        {
+          value: "0",
+          label: t("settings.desktopQA.deciderPolicy.maxRetriesOptions.zero"),
+        },
+        {
+          value: "1",
+          label: t("settings.desktopQA.deciderPolicy.maxRetriesOptions.one"),
+        },
+      ] as const,
+    [t],
+  );
+
+  const eligibleFallbackProviders = useMemo(() => {
+    const authSet = new Set(resolvedPolicy.authorizedProviders);
+    return resolvedPolicy.fallbackProviders.filter((p) => authSet.has(p));
+  }, [resolvedPolicy.fallbackProviders, resolvedPolicy.authorizedProviders]);
+
+  const deciderPolicySummary = useMemo(() => {
+    if (!resolvedPolicy.fallbackEnabled) {
+      return t("settings.desktopQA.deciderPolicy.summaryDisabled");
+    }
+    return t("settings.desktopQA.deciderPolicy.summaryEnabled", {
+      configured: resolvedPolicy.fallbackProviders.length,
+      authorized: eligibleFallbackProviders.length,
+      retries: resolvedPolicy.maxRetries,
+    });
+  }, [
+    resolvedPolicy.fallbackEnabled,
+    resolvedPolicy.fallbackProviders.length,
+    resolvedPolicy.maxRetries,
+    eligibleFallbackProviders.length,
+    t,
+  ]);
+
+  const isRefreshBusy =
+    statusLoading || diagnosticsRefreshing || modelRechecking;
 
   const handleLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.round(event.nativeEvent.layout.width);
@@ -893,6 +1481,133 @@ export function DesktopQaSettingsSection({
           fontSize: 12,
           lineHeight: 17,
         },
+        policyToggleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 14 : 16,
+          paddingVertical: 11,
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          gap: 8,
+        },
+        policyBody: {
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+        },
+        providerGroup: {
+          paddingHorizontal: isNarrow ? 14 : 16,
+          paddingVertical: 10,
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          gap: 6,
+        },
+        baselineRow: {
+          flexDirection: isCompactLayout ? "column" : "row",
+          alignItems: isCompactLayout ? "flex-start" : "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 14 : 16,
+          paddingVertical: 10,
+          borderTopColor: theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          gap: 8,
+        },
+        baselineInfo: {
+          flex: 1,
+          gap: 2,
+        },
+        baselineTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
+        providerChipWrap: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+          marginTop: 2,
+        },
+        providerChip: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+        },
+        providerChipActive: {
+          borderColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface0,
+        },
+        providerChipText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 12,
+          fontWeight: "500",
+        },
+        providerChipTextActive: {
+          color: theme.colors.accent,
+          fontWeight: "600",
+        },
+        calloutBox: {
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 7,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.statusWarning,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+        },
+        calloutBoxDanger: {
+          borderColor: theme.colors.statusDanger,
+        },
+        calloutText: {
+          flex: 1,
+          color: theme.colors.statusWarning,
+          fontSize: 12,
+          lineHeight: 16,
+        },
+        calloutTextDanger: {
+          color: theme.colors.statusDanger,
+        },
+        actionRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          marginTop: 2,
+        },
+        countsGrid: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+          marginTop: 4,
+        },
+        countCell: {
+          minWidth: isNarrow ? "46%" : "23%",
+          flexGrow: 1,
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 8,
+          paddingVertical: 6,
+          gap: 2,
+        },
+        countLabel: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+        },
+        countValue: {
+          color: theme.colors.foreground,
+          fontSize: 12.5,
+          fontWeight: "600",
+        },
       }),
     [theme, isNarrow, isCompactLayout],
   );
@@ -965,6 +1680,110 @@ export function DesktopQaSettingsSection({
     }
   };
 
+  const modelHealthTone = (health: ModelHealth): StatusTone => {
+    switch (health.state) {
+      case "available":
+        return "success";
+      case "quota_exhausted":
+      case "authentication_failed":
+        return "danger";
+      case "rate_limited":
+      case "provider_unavailable":
+      case "timeout":
+        return "warning";
+      case "local_fallback":
+        return health.localReason === "configured" ? "accent" : "warning";
+      case "unknown":
+        return "muted";
+    }
+  };
+
+  const executionPathTone = (execPath: ExecutionPath): StatusTone => {
+    switch (execPath) {
+      case "official-table":
+        return "success";
+      case "verified-pixel":
+        return "accent";
+      case "explore":
+        return "warning";
+      case "blocked":
+        return "danger";
+    }
+  };
+
+  const frameHealthTone = (state: FrameHealthState): StatusTone => {
+    switch (state) {
+      case "screen_permission_missing":
+        return "danger";
+      case "privacy_masked":
+      case "empty_capture":
+      case "stream_interrupted":
+      case "static_frame":
+      case "target_unbound":
+        return "warning";
+      case "dark_ui":
+        return "accent";
+      case "unknown":
+        return "muted";
+    }
+  };
+
+  const targetPhaseTone = (phase: TargetReadinessPhase): StatusTone => {
+    switch (phase) {
+      case "ready":
+        return "success";
+      case "checking":
+      case "launching":
+      case "waiting-window":
+      case "waiting-page":
+        return "accent";
+      case "lost":
+        return "warning";
+      case "blocked":
+        return "danger";
+      case "unverified":
+        return "muted";
+    }
+  };
+
+  const resultStatusTone = (resultStatus: DesktopQaResultStatus): StatusTone => {
+    switch (resultStatus) {
+      case "passed":
+        return "success";
+      case "failed":
+      case "blocked_by_permission":
+      case "blocked_by_quota":
+      case "target_unavailable":
+        return "danger";
+      case "needs_user_input":
+      case "blocked_by_confirmation":
+      case "execution_completed_unverified":
+      case "stopped_no_progress":
+        return "warning";
+      case "cancelled":
+        return "muted";
+    }
+  };
+
+  const recheckStateTone = (state: DesktopQaRecheckState): StatusTone => {
+    switch (state) {
+      case "verified_available":
+        return "success";
+      case "pending_authorized_check":
+        return "accent";
+      case "still_blocked":
+        return "danger";
+      case "unavailable":
+      case "not_requested":
+        return "muted";
+    }
+  };
+
+  const providerLabel = (provider: DesktopQaDeciderProvider): string =>
+    provider === "openai:gpt-6-luna"
+      ? t("settings.desktopQA.deciderOptions.openaiLuna")
+      : t("settings.desktopQA.deciderOptions.geminiDecision2");
+
   const settleError = formatNumericError(validation.errors.settleMs);
   const pollError = formatNumericError(validation.errors.framePollMs);
   const timeoutError = formatNumericError(validation.errors.frameTimeoutMs);
@@ -974,60 +1793,75 @@ export function DesktopQaSettingsSection({
     readonly severity: "danger" | "warning";
     readonly message: string;
   } | null => {
-    if (statusError) {
-      return {
-        severity: "danger",
-        message: t("settings.desktopQA.statusPanel.errorPrefix", {
-          error: statusError,
-        }),
-      };
+    const descriptor = classifyDesktopQaHealthAlert(
+      statusView,
+      statusError,
+      value.decider,
+    );
+    if (!descriptor) return null;
+    switch (descriptor.kind) {
+      case "rpc-error":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.statusPanel.errorPrefix", {
+            error: descriptor.error,
+          }),
+        };
+      case "not-installed":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertNotInstalled"),
+        };
+      case "upgrade-permission":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertUpgradePermission"),
+        };
+      case "blocked":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertBlocked", {
+            reason: t(
+              `settings.desktopQA.statusPanel.reasons.${descriptor.reason}`,
+            ),
+          }),
+        };
+      case "permission":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertPermission"),
+        };
+      case "model-quota-or-auth":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertModelQuotaOrAuth"),
+        };
+      case "disconnected":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertDisconnected"),
+        };
+      case "execution-blocked":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertExecutionBlocked"),
+        };
+      case "gemini-unready":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertGeminiUnready"),
+        };
+      case "model-degraded":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertModelDegraded"),
+        };
+      case "frame-or-target":
+        return {
+          severity: descriptor.severity,
+          message: t("settings.desktopQA.healthAlertFrameOrTarget"),
+        };
     }
-    if (!statusView.available) return null;
-    if (!statusView.installed) {
-      return {
-        severity: "danger",
-        message: t("settings.desktopQA.healthAlertNotInstalled"),
-      };
-    }
-    if (statusView.connection.blockedReason) {
-      return {
-        severity: "danger",
-        message: t("settings.desktopQA.healthAlertBlocked", {
-          reason: t(
-            `settings.desktopQA.statusPanel.reasons.${statusView.connection.blockedReason}`,
-          ),
-        }),
-      };
-    }
-    if (
-      statusView.permissions.screenRecording === "denied" ||
-      statusView.permissions.accessibility === "denied"
-    ) {
-      return {
-        severity: "danger",
-        message: t("settings.desktopQA.healthAlertPermission"),
-      };
-    }
-    if (
-      !statusView.connection.freefallRunning ||
-      !statusView.connection.clientConnected ||
-      !statusView.connection.mcpAvailable
-    ) {
-      return {
-        severity: "danger",
-        message: t("settings.desktopQA.healthAlertDisconnected"),
-      };
-    }
-    if (
-      value.decider === "gemini:gemini-decision-2" &&
-      statusView.models.geminiStatus !== "ready"
-    ) {
-      return {
-        severity: "warning",
-        message: t("settings.desktopQA.healthAlertGeminiUnready"),
-      };
-    }
-    return null;
   }, [statusError, statusView, value.decider, t]);
 
   const healthSummaryLine = useMemo(() => {
@@ -1036,13 +1870,15 @@ export function DesktopQaSettingsSection({
         ? t("settings.desktopQA.healthSummaryLoading")
         : t("settings.desktopQA.healthSummaryUnavailable");
     }
-    const connText = !statusView.installed
-      ? t("settings.desktopQA.healthSummaryNotInstalled")
-      : statusView.connection.freefallRunning &&
-          statusView.connection.clientConnected &&
-          statusView.connection.mcpAvailable
-        ? t("settings.desktopQA.healthSummaryConnected")
-        : t("settings.desktopQA.healthSummaryDisconnected");
+    const connState = classifyDesktopQaConnectionSummary(statusView);
+    const connText =
+      connState === "not-installed"
+        ? t("settings.desktopQA.healthSummaryNotInstalled")
+        : connState === "ready-pending-route"
+          ? t("settings.desktopQA.healthSummaryReadyPendingRoute")
+          : connState === "connected"
+            ? t("settings.desktopQA.healthSummaryConnected")
+            : t("settings.desktopQA.healthSummaryDisconnected");
     const lockText = t("settings.desktopQA.healthSummaryLock", {
       holder: t(
         `settings.desktopQA.statusPanel.lockHolders.${statusView.lock.holder}`,
@@ -1118,6 +1954,242 @@ export function DesktopQaSettingsSection({
             void onPatch({ performanceReport })
           }
         />
+
+        {/* Collapsible Fallback Decider Policy inside Core Model Card */}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: deciderPolicyOpen }}
+          onPress={() => setDeciderPolicyOpen((open) => !open)}
+          style={styles.policyToggleRow}
+        >
+          <View style={styles.accordionHeaderLeft}>
+            <View style={styles.accordionTitleRow}>
+              <Icon name="Sliders" size={14} color={theme.colors.accent} />
+              <Text style={styles.accordionHeaderTitle}>
+                {t("settings.desktopQA.deciderPolicy.title")}
+              </Text>
+            </View>
+            <Text numberOfLines={2} style={styles.accordionHeaderSummary}>
+              {deciderPolicySummary}
+            </Text>
+          </View>
+          <Icon
+            name={deciderPolicyOpen ? "ChevronDown" : "ChevronRight"}
+            size={16}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+
+        {deciderPolicyOpen ? (
+          <View style={styles.policyBody}>
+            <View style={styles.noticeWrap}>
+              <View style={styles.noticeBox}>
+                <View style={styles.noticeIconWrap}>
+                  <Icon
+                    name="Info"
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </View>
+                <Text style={styles.noticeText}>
+                  {t("settings.desktopQA.deciderPolicy.scopeNotice")}
+                </Text>
+              </View>
+            </View>
+
+            <SettingsSwitch
+              label={t("settings.desktopQA.deciderPolicy.fallbackEnabledLabel")}
+              hint={t("settings.desktopQA.deciderPolicy.fallbackEnabledHint")}
+              value={resolvedPolicy.fallbackEnabled}
+              onValueChange={(fallbackEnabled) =>
+                patchDeciderPolicy({ fallbackEnabled })
+              }
+            />
+
+            <View style={styles.providerGroup}>
+              <View style={styles.fieldHeader}>
+                <Text style={styles.fieldLabel}>
+                  {t("settings.desktopQA.deciderPolicy.fallbackProvidersLabel")}
+                </Text>
+                <Text style={styles.fieldHint}>
+                  {t("settings.desktopQA.deciderPolicy.fallbackProvidersHint")}
+                </Text>
+              </View>
+              <View style={styles.providerChipWrap}>
+                {DESKTOP_QA_DECIDER_PROVIDERS.map((provider) => {
+                  const selected =
+                    resolvedPolicy.fallbackProviders.includes(provider);
+                  return (
+                    <Pressable
+                      key={`fallback-${provider}`}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: selected }}
+                      onPress={() =>
+                        patchDeciderPolicy({
+                          fallbackProviders: toggleDeciderPolicyProvider(
+                            resolvedPolicy.fallbackProviders,
+                            provider,
+                          ),
+                        })
+                      }
+                      style={[
+                        styles.providerChip,
+                        selected ? styles.providerChipActive : null,
+                      ]}
+                    >
+                      <Icon
+                        name={selected ? "CheckSquare" : "Square"}
+                        size={13}
+                        color={
+                          selected
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.providerChipText,
+                          selected ? styles.providerChipTextActive : null,
+                        ]}
+                      >
+                        {providerLabel(provider)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.providerGroup}>
+              <View style={styles.fieldHeader}>
+                <Text style={styles.fieldLabel}>
+                  {t(
+                    "settings.desktopQA.deciderPolicy.authorizedProvidersLabel",
+                  )}
+                </Text>
+                <Text style={styles.fieldHint}>
+                  {t(
+                    "settings.desktopQA.deciderPolicy.authorizedProvidersHint",
+                  )}
+                </Text>
+              </View>
+              <View style={styles.providerChipWrap}>
+                {DESKTOP_QA_DECIDER_PROVIDERS.map((provider) => {
+                  const authorized =
+                    resolvedPolicy.authorizedProviders.includes(provider);
+                  return (
+                    <Pressable
+                      key={`authorized-${provider}`}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: authorized }}
+                      onPress={() =>
+                        patchDeciderPolicy({
+                          authorizedProviders: toggleDeciderPolicyProvider(
+                            resolvedPolicy.authorizedProviders,
+                            provider,
+                          ),
+                        })
+                      }
+                      style={[
+                        styles.providerChip,
+                        authorized ? styles.providerChipActive : null,
+                      ]}
+                    >
+                      <Icon
+                        name={authorized ? "ShieldCheck" : "Shield"}
+                        size={13}
+                        color={
+                          authorized
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted
+                        }
+                      />
+                      <Text
+                        style={[
+                          styles.providerChipText,
+                          authorized ? styles.providerChipTextActive : null,
+                        ]}
+                      >
+                        {providerLabel(provider)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {resolvedPolicy.fallbackEnabled &&
+              eligibleFallbackProviders.length === 0 ? (
+                <Text style={styles.calloutText}>
+                  {t(
+                    "settings.desktopQA.deciderPolicy.noAuthorizedOverlapHint",
+                  )}
+                </Text>
+              ) : null}
+            </View>
+
+            <SettingsSelect<"0" | "1">
+              label={t("settings.desktopQA.deciderPolicy.maxRetriesLabel")}
+              hint={t("settings.desktopQA.deciderPolicy.maxRetriesHint")}
+              value={String(resolvedPolicy.maxRetries) as "0" | "1"}
+              options={deciderMaxRetryOptions}
+              onValueChange={(next) =>
+                patchDeciderPolicy({ maxRetries: next === "0" ? 0 : 1 })
+              }
+            />
+
+            {/* Read-only enforced security baselines (always active on server) */}
+            <View style={styles.baselineRow}>
+              <View style={styles.baselineInfo}>
+                <View style={styles.baselineTitleRow}>
+                  <Icon
+                    name="ShieldCheck"
+                    size={13}
+                    color={theme.colors.statusSuccess}
+                  />
+                  <Text style={styles.fieldLabel}>
+                    {t(
+                      "settings.desktopQA.deciderPolicy.detectQuotaExhaustionLabel",
+                    )}
+                  </Text>
+                </View>
+                <Text style={styles.fieldHint}>
+                  {t(
+                    "settings.desktopQA.deciderPolicy.detectQuotaExhaustionHint",
+                  )}
+                </Text>
+              </View>
+              {renderBadge(
+                t("settings.desktopQA.deciderPolicy.enforcedBaselineBadge"),
+                "success",
+              )}
+            </View>
+
+            <View style={styles.baselineRow}>
+              <View style={styles.baselineInfo}>
+                <View style={styles.baselineTitleRow}>
+                  <Icon
+                    name="ShieldCheck"
+                    size={13}
+                    color={theme.colors.statusSuccess}
+                  />
+                  <Text style={styles.fieldLabel}>
+                    {t(
+                      "settings.desktopQA.deciderPolicy.reportActualBackendLabel",
+                    )}
+                  </Text>
+                </View>
+                <Text style={styles.fieldHint}>
+                  {t(
+                    "settings.desktopQA.deciderPolicy.reportActualBackendHint",
+                  )}
+                </Text>
+              </View>
+              {renderBadge(
+                t("settings.desktopQA.deciderPolicy.enforcedBaselineBadge"),
+                "success",
+              )}
+            </View>
+          </View>
+        ) : null}
       </SettingsCard>
 
       {/* 2. Compact alert strip (only when abnormal) + Health & Metrics accordion (default collapsed) */}
@@ -1153,11 +2225,11 @@ export function DesktopQaSettingsSection({
           {onRefreshStatus ? (
             <Pressable
               accessibilityRole="button"
-              disabled={statusLoading}
+              disabled={isRefreshBusy}
               onPress={() => void onRefreshStatus()}
               style={[
                 styles.refreshBtn,
-                statusLoading ? styles.refreshBtnDisabled : null,
+                isRefreshBusy ? styles.refreshBtnDisabled : null,
               ]}
             >
               <Icon
@@ -1166,7 +2238,7 @@ export function DesktopQaSettingsSection({
                 color={theme.colors.foreground}
               />
               <Text style={styles.refreshBtnText}>
-                {statusLoading
+                {statusLoading || diagnosticsRefreshing
                   ? t("settings.desktopQA.statusPanel.refreshingAction")
                   : t("settings.desktopQA.statusPanel.refreshAction")}
               </Text>
@@ -1220,11 +2292,11 @@ export function DesktopQaSettingsSection({
                 {onRefreshStatus ? (
                   <Pressable
                     accessibilityRole="button"
-                    disabled={statusLoading}
+                    disabled={isRefreshBusy}
                     onPress={() => void onRefreshStatus()}
                     style={[
                       styles.refreshBtn,
-                      statusLoading ? styles.refreshBtnDisabled : null,
+                      isRefreshBusy ? styles.refreshBtnDisabled : null,
                     ]}
                   >
                     <Icon
@@ -1233,7 +2305,7 @@ export function DesktopQaSettingsSection({
                       color={theme.colors.foreground}
                     />
                     <Text style={styles.refreshBtnText}>
-                      {statusLoading
+                      {statusLoading || diagnosticsRefreshing
                         ? t("settings.desktopQA.statusPanel.refreshingAction")
                         : t("settings.desktopQA.statusPanel.refreshAction")}
                     </Text>
@@ -1267,11 +2339,46 @@ export function DesktopQaSettingsSection({
                 </Text>
               ) : (
                 <>
-                  {/* 1. Freefall version & connection */}
+                  {/* 1. Freefall version, upgrade notice & connection */}
                   <View style={styles.diagGroup}>
                     <Text style={styles.diagGroupTitle}>
                       {t("settings.desktopQA.statusPanel.connectionTitle")}
                     </Text>
+                    {statusView.versions.needsPermissionRecheck ? (
+                      <View
+                        style={[
+                          styles.calloutBox,
+                          statusView.permissions.accessibility !== "granted" ||
+                          statusView.permissions.screenRecording !== "granted"
+                            ? styles.calloutBoxDanger
+                            : null,
+                        ]}
+                      >
+                        <Icon
+                          name="AlertTriangle"
+                          size={14}
+                          color={
+                            statusView.permissions.accessibility !==
+                              "granted" ||
+                            statusView.permissions.screenRecording !== "granted"
+                              ? theme.colors.statusDanger
+                              : theme.colors.statusWarning
+                          }
+                        />
+                        <Text
+                          style={[
+                            styles.calloutText,
+                            statusView.permissions.accessibility !==
+                              "granted" ||
+                            statusView.permissions.screenRecording !== "granted"
+                              ? styles.calloutTextDanger
+                              : null,
+                          ]}
+                        >
+                          {t("settings.desktopQA.statusPanel.upgradeReminder")}
+                        </Text>
+                      </View>
+                    ) : null}
                     <View style={styles.diagRow}>
                       <Text style={styles.diagLabel}>
                         {t("settings.desktopQA.statusPanel.versionLabel")}
@@ -1285,6 +2392,63 @@ export function DesktopQaSettingsSection({
                             : t("settings.desktopQA.statusPanel.notInstalled"))}
                       </Text>
                     </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
+                        {t("settings.desktopQA.statusPanel.cliVersionLabel")}
+                      </Text>
+                      <Text style={styles.diagValue}>
+                        {statusView.versions.cliVersion ??
+                          t("settings.desktopQA.statusPanel.unavailableValue")}
+                      </Text>
+                    </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
+                        {t("settings.desktopQA.statusPanel.coreVersionLabel")}
+                      </Text>
+                      <Text style={styles.diagValue}>
+                        {statusView.versions.coreVersion ??
+                          t("settings.desktopQA.statusPanel.unavailableValue")}
+                      </Text>
+                    </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
+                        {t(
+                          "settings.desktopQA.statusPanel.diagnosticCheckedAtLabel",
+                        )}
+                      </Text>
+                      <Text style={styles.diagValue}>
+                        {statusView.versions.diagnosticCheckedAtFormatted ??
+                          t("settings.desktopQA.statusPanel.unavailableValue")}
+                      </Text>
+                    </View>
+                    {statusView.versions.needsPermissionRecheck ? (
+                      <View style={styles.pillWrap}>
+                        {statusView.versions.clientUpgraded
+                          ? renderBadge(
+                              t(
+                                "settings.desktopQA.statusPanel.upgradeFlags.clientUpgraded",
+                              ),
+                              "warning",
+                            )
+                          : null}
+                        {statusView.versions.clientRestarted
+                          ? renderBadge(
+                              t(
+                                "settings.desktopQA.statusPanel.upgradeFlags.clientRestarted",
+                              ),
+                              "warning",
+                            )
+                          : null}
+                        {statusView.versions.versionMismatch
+                          ? renderBadge(
+                              t(
+                                "settings.desktopQA.statusPanel.upgradeFlags.versionMismatch",
+                              ),
+                              "danger",
+                            )
+                          : null}
+                      </View>
+                    ) : null}
                     <View style={styles.pillWrap}>
                       {renderBadge(
                         `${t("settings.desktopQA.statusPanel.freefallRunningLabel")}: ${
@@ -1316,15 +2480,25 @@ export function DesktopQaSettingsSection({
                       )}
                       {renderBadge(
                         `${t("settings.desktopQA.statusPanel.mcpAvailableLabel")}: ${
-                          statusView.connection.mcpAvailable
-                            ? t("settings.desktopQA.statusPanel.available")
-                            : t(
-                                "settings.desktopQA.statusPanel.unavailableValue",
+                          statusView.connection.idleRoutePending
+                            ? t(
+                                "settings.desktopQA.statusPanel.routePendingOnTask",
                               )
+                            : statusView.connection.mcpAvailable &&
+                                !statusView.connection.activeRouteBroken
+                              ? t("settings.desktopQA.statusPanel.available")
+                              : t(
+                                  "settings.desktopQA.statusPanel.unavailableValue",
+                                )
                         }`,
-                        statusView.connection.mcpAvailable
-                          ? "success"
-                          : "warning",
+                        statusView.connection.idleRoutePending
+                          ? "accent"
+                          : statusView.connection.mcpAvailable &&
+                              !statusView.connection.activeRouteBroken
+                            ? "success"
+                            : statusView.connection.activeRouteBroken
+                              ? "danger"
+                              : "warning",
                       )}
                     </View>
                     <View style={styles.diagRow}>
@@ -1355,17 +2529,24 @@ export function DesktopQaSettingsSection({
                     ) : null}
                   </View>
 
-                  {/* 2. Permission health */}
+                  {/* 2. Layered permission health (Client App vs Host Process AX vs Non-blocking) */}
                   <View style={styles.diagGroup}>
                     <Text style={styles.diagGroupTitle}>
                       {t("settings.desktopQA.statusPanel.permissionsTitle")}
                     </Text>
                     <View style={styles.diagRow}>
-                      <Text style={styles.diagLabel}>
-                        {t(
-                          "settings.desktopQA.statusPanel.screenRecordingLabel",
-                        )}
-                      </Text>
+                      <View style={styles.diagLabelWrap}>
+                        <Text style={styles.diagLabel}>
+                          {t(
+                            "settings.desktopQA.statusPanel.screenRecordingLabel",
+                          )}
+                        </Text>
+                        <Text style={styles.diagNote}>
+                          {t(
+                            "settings.desktopQA.statusPanel.clientAppPermissionNote",
+                          )}
+                        </Text>
+                      </View>
                       {renderBadge(
                         t(
                           `settings.desktopQA.statusPanel.permissions.${statusView.permissions.screenRecording}`,
@@ -1377,9 +2558,18 @@ export function DesktopQaSettingsSection({
                       )}
                     </View>
                     <View style={styles.diagRow}>
-                      <Text style={styles.diagLabel}>
-                        {t("settings.desktopQA.statusPanel.accessibilityLabel")}
-                      </Text>
+                      <View style={styles.diagLabelWrap}>
+                        <Text style={styles.diagLabel}>
+                          {t(
+                            "settings.desktopQA.statusPanel.accessibilityLabel",
+                          )}
+                        </Text>
+                        <Text style={styles.diagNote}>
+                          {t(
+                            "settings.desktopQA.statusPanel.clientAppPermissionNote",
+                          )}
+                        </Text>
+                      </View>
                       {renderBadge(
                         t(
                           `settings.desktopQA.statusPanel.permissions.${statusView.permissions.accessibility}`,
@@ -1388,6 +2578,38 @@ export function DesktopQaSettingsSection({
                           statusView.permissions.accessibility,
                           true,
                         ),
+                      )}
+                    </View>
+                    <View style={styles.diagRow}>
+                      <View style={styles.diagLabelWrap}>
+                        <Text style={styles.diagLabel}>
+                          {t(
+                            "settings.desktopQA.statusPanel.readerAxTrustedLabel",
+                          )}
+                        </Text>
+                        <Text style={styles.diagNote}>
+                          {t(
+                            "settings.desktopQA.statusPanel.readerAxTrustedNote",
+                          )}
+                        </Text>
+                      </View>
+                      {renderBadge(
+                        statusView.permissions.readerAxTrusted === true
+                          ? t(
+                              "settings.desktopQA.statusPanel.axTrustStates.trusted",
+                            )
+                          : statusView.permissions.readerAxTrusted === false
+                            ? t(
+                                "settings.desktopQA.statusPanel.axTrustStates.untrusted",
+                              )
+                            : t(
+                                "settings.desktopQA.statusPanel.unavailableValue",
+                              ),
+                        statusView.permissions.readerAxTrusted === true
+                          ? "success"
+                          : statusView.permissions.readerAxTrusted === false
+                            ? "warning"
+                            : "muted",
                       )}
                     </View>
                     <View style={styles.diagRow}>
@@ -1441,10 +2663,10 @@ export function DesktopQaSettingsSection({
                     </View>
                   </View>
 
-                  {/* 3. Models & AX adapter */}
+                  {/* 3. 8-State Model Health, Quota & Manual Recheck */}
                   <View style={styles.diagGroup}>
                     <Text style={styles.diagGroupTitle}>
-                      {t("settings.desktopQA.statusPanel.modelsAxTitle")}
+                      {t("settings.desktopQA.statusPanel.modelHealthTitle")}
                     </Text>
                     <View style={styles.diagRow}>
                       <Text style={styles.diagLabel}>
@@ -1460,6 +2682,17 @@ export function DesktopQaSettingsSection({
                     </View>
                     <View style={styles.diagRow}>
                       <Text style={styles.diagLabel}>
+                        {t("settings.desktopQA.statusPanel.plannerHealthLabel")}
+                      </Text>
+                      {renderBadge(
+                        t(
+                          `settings.desktopQA.statusPanel.modelHealthStates.${statusView.models.plannerHealth.state}`,
+                        ),
+                        modelHealthTone(statusView.models.plannerHealth),
+                      )}
+                    </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
                         {t("settings.desktopQA.statusPanel.deciderLabel")}
                       </Text>
                       <Text style={styles.diagValue}>
@@ -1472,6 +2705,28 @@ export function DesktopQaSettingsSection({
                     </View>
                     <View style={styles.diagRow}>
                       <Text style={styles.diagLabel}>
+                        {t(
+                          "settings.desktopQA.statusPanel.actualDecisionBackendLabel",
+                        )}
+                      </Text>
+                      <Text style={styles.diagValue}>
+                        {statusView.models.actualDecisionBackend ??
+                          t("settings.desktopQA.statusPanel.unavailableValue")}
+                      </Text>
+                    </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
+                        {t("settings.desktopQA.statusPanel.deciderHealthLabel")}
+                      </Text>
+                      {renderBadge(
+                        t(
+                          `settings.desktopQA.statusPanel.modelHealthStates.${statusView.models.deciderHealth.state}`,
+                        ),
+                        modelHealthTone(statusView.models.deciderHealth),
+                      )}
+                    </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
                         {t("settings.desktopQA.statusPanel.geminiLabel")}
                       </Text>
                       {renderBadge(
@@ -1481,19 +2736,146 @@ export function DesktopQaSettingsSection({
                         geminiTone(statusView.models.geminiStatus),
                       )}
                     </View>
+                    {statusView.models.quotaOrAuthBlocked ? (
+                      <View style={[styles.calloutBox, styles.calloutBoxDanger]}>
+                        <Icon
+                          name="AlertCircle"
+                          size={14}
+                          color={theme.colors.statusDanger}
+                        />
+                        <Text
+                          style={[styles.calloutText, styles.calloutTextDanger]}
+                        >
+                          {t(
+                            "settings.desktopQA.statusPanel.retryPausedNotice",
+                          )}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {onRecheckModels ? (
+                      <View style={styles.actionRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          disabled={isRefreshBusy}
+                          onPress={() => void onRecheckModels()}
+                          style={[
+                            styles.refreshBtn,
+                            isRefreshBusy ? styles.refreshBtnDisabled : null,
+                          ]}
+                        >
+                          <Icon
+                            name="Activity"
+                            size={12}
+                            color={theme.colors.foreground}
+                          />
+                          <Text style={styles.refreshBtnText}>
+                            {modelRechecking
+                              ? t(
+                                  "settings.desktopQA.statusPanel.recheckingModelsAction",
+                                )
+                              : t(
+                                  "settings.desktopQA.statusPanel.recheckModelsAction",
+                                )}
+                          </Text>
+                        </Pressable>
+                        {lastRecheckState ? (
+                          <View style={styles.pillWrap}>
+                            {renderBadge(
+                              t(
+                                `settings.desktopQA.refresh.recheckState.${lastRecheckState}`,
+                              ),
+                              recheckStateTone(lastRecheckState),
+                            )}
+                            {lastRecheckError
+                              ? renderBadge(
+                                  t(
+                                    `settings.desktopQA.refresh.error.${lastRecheckError}`,
+                                  ),
+                                  "danger",
+                                )
+                              : null}
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </View>
+
+                  {/* 4. Honest AX & Execution Path Layering */}
+                  <View style={styles.diagGroup}>
+                    <Text style={styles.diagGroupTitle}>
+                      {t("settings.desktopQA.statusPanel.axLayeringTitle")}
+                    </Text>
                     <View style={styles.diagRow}>
                       <Text style={styles.diagLabel}>
-                        {t("settings.desktopQA.statusPanel.axAdapterLabel")}
+                        {t("settings.desktopQA.statusPanel.executionPathLabel")}
                       </Text>
                       {renderBadge(
-                        statusView.ax.available
-                          ? t("settings.desktopQA.statusPanel.available")
-                          : t(
-                              "settings.desktopQA.statusPanel.unavailableValue",
-                            ),
-                        statusView.ax.available ? "success" : "muted",
+                        t(
+                          `settings.desktopQA.statusPanel.executionPaths.${statusView.ax.executionCapabilities.executionPath}`,
+                        ),
+                        executionPathTone(
+                          statusView.ax.executionCapabilities.executionPath,
+                        ),
                       )}
                     </View>
+                    <View style={styles.pillWrap}>
+                      {renderBadge(
+                        `${t("settings.desktopQA.statusPanel.semanticDiscoveryLabel")}: ${
+                          statusView.ax.executionCapabilities
+                            .semanticDiscoveryAvailable
+                            ? t("settings.desktopQA.statusPanel.available")
+                            : t(
+                                "settings.desktopQA.statusPanel.unavailableValue",
+                              )
+                        }`,
+                        statusView.ax.executionCapabilities
+                          .semanticDiscoveryAvailable
+                          ? "success"
+                          : "muted",
+                      )}
+                      {renderBadge(
+                        `${t("settings.desktopQA.statusPanel.officialTableExecutionLabel")}: ${
+                          statusView.ax.executionCapabilities
+                            .officialTableExecutionAvailable
+                            ? t("settings.desktopQA.statusPanel.available")
+                            : t(
+                                "settings.desktopQA.statusPanel.unavailableValue",
+                              )
+                        }`,
+                        statusView.ax.executionCapabilities
+                          .officialTableExecutionAvailable
+                          ? "success"
+                          : "muted",
+                      )}
+                      {renderBadge(
+                        `${t("settings.desktopQA.statusPanel.pixelExecutionLabel")}: ${
+                          statusView.ax.executionCapabilities
+                            .pixelExecutionAvailable
+                            ? t("settings.desktopQA.statusPanel.available")
+                            : t(
+                                "settings.desktopQA.statusPanel.unavailableValue",
+                              )
+                        }`,
+                        statusView.ax.executionCapabilities
+                          .pixelExecutionAvailable
+                          ? "accent"
+                          : "muted",
+                      )}
+                    </View>
+                    {statusView.ax.v2FailureReason ? (
+                      <View style={styles.diagRow}>
+                        <Text style={styles.diagLabel}>
+                          {t("settings.desktopQA.statusPanel.axV2ReasonLabel")}
+                        </Text>
+                        <Text
+                          style={[styles.diagValue, styles.diagValueWarning]}
+                        >
+                          {t(
+                            `settings.desktopQA.statusPanel.axV2Reasons.${statusView.ax.v2FailureReason}`,
+                          )}
+                        </Text>
+                      </View>
+                    ) : null}
                     {!statusView.ax.available && statusView.ax.failureReason ? (
                       <View style={styles.diagRow}>
                         <Text style={styles.diagLabel}>
@@ -1510,7 +2892,59 @@ export function DesktopQaSettingsSection({
                     ) : null}
                   </View>
 
-                  {/* 4. Desktop lock & wait queue */}
+                  {/* 5. Frame Health (7+1 states) & Target Lifecycle */}
+                  <View style={styles.diagGroup}>
+                    <Text style={styles.diagGroupTitle}>
+                      {t("settings.desktopQA.statusPanel.frameTargetTitle")}
+                    </Text>
+                    <View style={styles.diagRow}>
+                      <View style={styles.diagLabelWrap}>
+                        <Text style={styles.diagLabel}>
+                          {t("settings.desktopQA.statusPanel.frameHealthLabel")}
+                        </Text>
+                        {statusView.frameHealth?.affectsAssertion ? (
+                          <Text style={styles.diagNote}>
+                            {t(
+                              "settings.desktopQA.statusPanel.frameAffectsAssertionNote",
+                            )}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {statusView.frameHealth
+                        ? renderBadge(
+                            t(
+                              `settings.desktopQA.statusPanel.frameHealthStates.${statusView.frameHealth.state}`,
+                            ),
+                            frameHealthTone(statusView.frameHealth.state),
+                          )
+                        : renderBadge(
+                            t(
+                              "settings.desktopQA.statusPanel.unavailableValue",
+                            ),
+                            "muted",
+                          )}
+                    </View>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
+                        {t("settings.desktopQA.statusPanel.targetPhaseLabel")}
+                      </Text>
+                      {statusView.targetPhase
+                        ? renderBadge(
+                            t(
+                              `settings.desktopQA.statusPanel.targetPhases.${statusView.targetPhase}`,
+                            ),
+                            targetPhaseTone(statusView.targetPhase),
+                          )
+                        : renderBadge(
+                            t(
+                              "settings.desktopQA.statusPanel.unavailableValue",
+                            ),
+                            "muted",
+                          )}
+                    </View>
+                  </View>
+
+                  {/* 6. Desktop lock & wait queue */}
                   <View style={styles.diagGroup}>
                     <Text style={styles.diagGroupTitle}>
                       {t("settings.desktopQA.statusPanel.lockTitle")}
@@ -1548,11 +2982,33 @@ export function DesktopQaSettingsSection({
                     ) : null}
                   </View>
 
-                  {/* 5. Recent execution timing & metrics */}
+                  {/* 7. 10-State Recent Result & Split Execution Metrics */}
                   <View style={styles.diagGroup}>
                     <Text style={styles.diagGroupTitle}>
                       {t("settings.desktopQA.statusPanel.metricsTitle")}
                     </Text>
+                    <View style={styles.diagRow}>
+                      <Text style={styles.diagLabel}>
+                        {t(
+                          "settings.desktopQA.statusPanel.lastResultStatusLabel",
+                        )}
+                      </Text>
+                      {statusView.metrics.lastResultStatus
+                        ? renderBadge(
+                            t(
+                              `settings.desktopQA.statusPanel.resultStatuses.${statusView.metrics.lastResultStatus}`,
+                            ),
+                            resultStatusTone(
+                              statusView.metrics.lastResultStatus,
+                            ),
+                          )
+                        : renderBadge(
+                            t(
+                              "settings.desktopQA.statusPanel.unavailableValue",
+                            ),
+                            "muted",
+                          )}
+                    </View>
                     {!statusView.metrics.hasData ? (
                       <Text style={styles.statusMutedText}>
                         {t("settings.desktopQA.statusPanel.noMetrics")}
@@ -1683,6 +3139,59 @@ export function DesktopQaSettingsSection({
                         ) : null}
                       </>
                     )}
+                    <View style={styles.countsGrid}>
+                      {(
+                        [
+                          [
+                            "settleTimeouts",
+                            statusView.metrics.counts.settleTimeouts,
+                          ],
+                          [
+                            "decisionTimeouts",
+                            statusView.metrics.counts.decisionTimeouts,
+                          ],
+                          [
+                            "riskTimeouts",
+                            statusView.metrics.counts.riskTimeouts,
+                          ],
+                          [
+                            "outerPlanCount",
+                            statusView.metrics.counts.outerPlanCount,
+                          ],
+                          [
+                            "noProgressStreak",
+                            statusView.metrics.counts.noProgressStreak,
+                          ],
+                          [
+                            "confirmationCount",
+                            statusView.metrics.counts.confirmationCount,
+                          ],
+                          [
+                            "quotaEvents",
+                            statusView.metrics.counts.quotaEvents,
+                          ],
+                          [
+                            "rateLimitEvents",
+                            statusView.metrics.counts.rateLimitEvents,
+                          ],
+                        ] as const
+                      ).map(([key, count]) => (
+                        <View key={key} style={styles.countCell}>
+                          <Text style={styles.countLabel}>
+                            {t(
+                              `settings.desktopQA.statusPanel.splitCounts.${key}`,
+                            )}
+                          </Text>
+                          <Text style={styles.countValue}>
+                            {count !== null
+                              ? String(count)
+                              : t(
+                                  "settings.desktopQA.statusPanel.unavailableValue",
+                                )}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
                   </View>
                 </>
               )}

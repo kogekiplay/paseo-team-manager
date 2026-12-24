@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import { test } from "node:test";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
+import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
+import { FreefallModelHealthService } from "../freefall-model-health.ts";
 import {
   getSessionTeamStateRpc, setSessionTeamModeRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, setSessionTitleManagementRpc,
 } from "../../shared/contracts.ts";
@@ -90,7 +92,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   });
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
-    "team.desktop_qa_status", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
+    "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
     "team.set_session_title_management", "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
@@ -138,6 +140,8 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   } as unknown as PaseoApi;
   const call = (name: string, input: unknown) => fixture.handlers.get(name)!(input, { paseo });
   assert.deepEqual(await call("team.desktop_qa_status", {}), { enabled: false });
+  assert.partialDeepStrictEqual(await call("team.desktop_qa_refresh", { scope: "model_recheck" }),
+    { enabled: false, message: "disabled", recheckState: "not_requested" });
   const open = {
     capabilities,
     agentId: "root", workspaceId: "workspace", provider: "codex", cwd, reason: "create", purpose: "interactive",
@@ -486,6 +490,34 @@ test("workspace state still resolves directory policy when either host lookup is
   assert.equal(fromAgent.cwd, cwd);
   assert.equal(fromAgent.effectiveEnabled, true);
   assert.equal(fromAgent.decisionSource, "agent-metadata");
+});
+
+test("only effective provider selection, authorization or fallback changes reset model circuits", async t => {
+  const values = parseTeamSettings({ enableFreefallMcp: true });
+  const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  const clear = t.mock.method(FreefallModelHealthService.prototype, "clear");
+  t.mock.method(DesktopQaCoordinator.prototype, "getManagementStatus", async () => ({ enabled: false }));
+  const dispose = contribute(fixture.context);
+  t.after(dispose);
+  await new Promise(resolve => setImmediate(resolve));
+  await fixture.handlers.get("team.desktop_qa_status")!({}, { paseo: {} as PaseoApi });
+  let revision = 1;
+  let current = values;
+  function update(patch: Parameters<typeof applyDesktopQaPatch>[1]) {
+    current = applyDesktopQaPatch(current, patch);
+    fixture.updateSettings({ status: "ready", revision: String(++revision), values: current });
+  }
+  update({ desktopQADeciderPolicy: { maxRetries: 0 } });
+  update({ desktopQADeciderPolicy: { detectQuotaExhaustion: false, reportActualBackend: false } });
+  update({ planner: "inherit", decider: "inherit" });
+  assert.equal(clear.mock.callCount(), 0);
+  update({ planner: "ollama:codex/gpt-6.1-terra" });
+  update({ decider: "openai:gpt-6-luna" });
+  update({ desktopQADeciderPolicy: { fallbackEnabled: true } });
+  update({ desktopQADeciderPolicy: { fallbackProviders: ["gemini:gemini-decision-2"] } });
+  update({ desktopQADeciderPolicy: { authorizedProviders: ["gemini:gemini-decision-2", "openai:gpt-6-luna"] } });
+  update({ desktopQADeciderPolicy: { authorizedProviders: ["openai:gpt-6-luna", "gemini:gemini-decision-2"] } });
+  assert.equal(clear.mock.callCount(), 5);
 });
 
 test("one host contribution coordinates QA across workspaces, turn end, close, archive, switch-off and unload", async (t) => {

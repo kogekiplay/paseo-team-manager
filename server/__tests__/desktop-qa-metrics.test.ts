@@ -96,3 +96,73 @@ test("bounded sanitized history, detached outputs and independent verification",
   assert.equal(metrics.summary().sampleCount, 0);
   assert.throws(() => new DesktopQaMetrics(101));
 });
+
+test("timeouts, observed confirmations and planner counts preserve independent sources and measured zeros", () => {
+  const metrics = new DesktopQaMetrics();
+  const run = metrics.record({
+    passed: false, settleTimeouts: 1, decisionTimeouts: { value: 2, source: "mcp" },
+    outerPlanCount: 3, noProgressStreak: 0, observedConfirmationCount: 1, quotaEvents: 1, rateLimitEvents: 0,
+  });
+  assert.deepEqual(run.riskTimeouts, { value: null, source: "unavailable" });
+  assert.deepEqual(run.plannerTurns, { value: null, source: "unavailable" });
+  assert.deepEqual(run.confirmationCount, { value: null, source: "unavailable" });
+  assert.equal(run.observedConfirmationCount.value, 1);
+  assert.equal(run.settleTimeouts.value, 1);
+  assert.deepEqual(run.decisionTimeouts, { value: 2, source: "mcp" });
+  assert.equal(run.outerPlanCount.value, 3);
+  assert.equal(run.noProgressStreak.value, 0);
+  assert.equal(run.quotaEvents.value, 1);
+  assert.equal(run.rateLimitEvents.value, 0);
+  const other = metrics.record({ passed: false, confirmationCount: { value: 2, source: "freefall" },
+    riskTimeouts: { value: 1, source: "freefall" }, outerPlanCount: -1, noProgressStreak: 2.5 });
+  assert.equal(other.riskTimeouts.value, 1);
+  assert.equal(other.confirmationCount.value, 2);
+  for (const key of ["settleTimeouts", "decisionTimeouts", "observedConfirmationCount", "outerPlanCount",
+    "noProgressStreak", "actualPlanner", "actualDecisionBackend", "resultStatus", "executionPath", "modelHealth"] as const)
+    assert.deepEqual(other[key], { value: null, source: "unavailable" });
+});
+
+test("actual models, result and execution evidence remain whitelisted, independent and detached", () => {
+  const metrics = new DesktopQaMetrics();
+  assert.equal(metrics.latest(), null);
+  const record = metrics.record({ ...pass, resultStatus: { value: "passed", source: "plugin" },
+    executionPath: { value: "verified-pixel", source: "executor" }, modelHealth: "available",
+    actualPlanner: { value: "ollama:codex/gpt-6.1-terra", source: "freefall" },
+    actualDecisionBackend: { value: "gemini-decision:gemini-decision-2", source: "mcp" } });
+  assert.equal(record.passed, true);
+  assert.equal(record.actualPlanner.source, "freefall");
+  assert.equal(record.executionPath.source, "executor");
+  assert.equal(record.decisionBackend.value, "openai:gpt-6-luna");
+  assert.equal(record.actualDecisionBackend.value, "gemini-decision:gemini-decision-2");
+  assert.deepEqual(record, metrics.latest());
+  metrics.latest()!.actualPlanner.value = null;
+  assert.equal(metrics.latest()!.actualPlanner.value, "ollama:codex/gpt-6.1-terra");
+  for (const change of [{ modelHealth: "local_fallback" }, { actualDecisionBackend: "local" },
+    { resultStatus: "execution_completed_unverified" }, { executionPath: "blocked" }] as const)
+    assert.equal(metrics.record({ ...pass, ...change }).passed, false);
+  for (const value of ["private notes", "sk-private", "openai:sk-private", "https://private", "ollama:token-private"]) {
+    const bad = metrics.record({ ...pass, actualPlanner: value, actualDecisionBackend: value,
+      executionPath: value, resultStatus: value, modelHealth: value } as DesktopQaSample);
+    for (const key of ["actualPlanner", "actualDecisionBackend", "executionPath", "resultStatus", "modelHealth"] as const)
+      assert.deepEqual(bad[key], { value: null, source: "unavailable" });
+    assert.doesNotMatch(JSON.stringify(bad), /private/);
+  }
+});
+
+test("all ten results, eight model states and known failure reasons survive normalization", () => {
+  const metrics = new DesktopQaMetrics();
+  for (const resultStatus of ["passed", "failed", "needs_user_input", "blocked_by_permission", "blocked_by_quota",
+    "blocked_by_confirmation", "execution_completed_unverified", "stopped_no_progress", "target_unavailable", "cancelled"] as const)
+    assert.equal(metrics.record({ ...pass, resultStatus }).resultStatus.value, resultStatus);
+  for (const modelHealth of ["available", "rate_limited", "quota_exhausted", "authentication_failed",
+    "timeout", "provider_unavailable", "local_fallback", "unknown"] as const)
+    assert.equal(metrics.record({ passed: false, modelHealth }).modelHealth.value, modelHealth);
+  for (const executionPath of ["official-table", "verified-pixel", "explore", "blocked"] as const)
+    assert.equal(metrics.record({ passed: false, executionPath }).executionPath.value, executionPath);
+  for (const failureReason of ["quota-exhausted", "rate-limited", "stopped-no-progress", "target-unavailable",
+    "blocked-by-confirmation", "blocked-by-permission", "execution-completed-unverified", "reconciliation-required",
+    "scroll-no-change", "privacy-masked", "version-upgraded", "settle-timeout"]) {
+    assert.equal(metrics.record({ passed: false, failureReason }).failureReason, failureReason);
+    assert.equal(metrics.summary().failureReasonCounts[failureReason], 1);
+  }
+});

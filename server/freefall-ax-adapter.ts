@@ -1,3 +1,4 @@
+import { resolveAxExecutionCapabilities, type AxCapabilities } from "../shared/freefall-contracts.ts";
 import type { AxBindingProof, FrameObservation } from "../shared/freefall-strategy.ts";
 import type {
   AxParameters, AxTableBinding, AxTableSnapshot, resolveWorkflowBatchFromAxTable, WorkflowStep, WorkflowTarget,
@@ -21,6 +22,16 @@ export interface FreefallAxAdapter {
   waitForState(request: {
     binding: AxTableBinding; expectedState: string; delayMs: number; signal: AbortSignal;
   }): Promise<FrameObservation | null>;
+}
+
+export function executionCapabilities(ax: AxCapabilities, exploreReady: boolean) {
+  const layers = resolveAxExecutionCapabilities(ax, exploreReady);
+  return { ...layers, axAdapterAvailable: layers.officialTableExecutionAvailable };
+}
+
+// The public nine-tool release exposes no bound table snapshot or native submit API.
+export function createFreefallAxAdapter(official?: FreefallAxAdapter): FreefallAxAdapter {
+  return official ?? unavailableFreefallAxAdapter;
 }
 
 export const unavailableFreefallAxAdapter: FreefallAxAdapter = {

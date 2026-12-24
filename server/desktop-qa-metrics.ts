@@ -3,10 +3,14 @@ const timings = [
   "verificationMs", "recoveryMs", "totalMs", "operationToVisibleMs", "operationToVerifiedMs",
   "freefallTaskMs", "decisionLatencyMs",
 ] as const;
-const counts = ["plannerTurns", "mcpCalls", "batchCount", "retries", "riskTimeouts", "fallbackCount", "decisionTimeouts"] as const;
+const counts = [
+  "plannerTurns", "mcpCalls", "batchCount", "retries", "fallbackCount",
+  "settleTimeouts", "decisionTimeouts", "riskTimeouts", "outerPlanCount", "noProgressStreak",
+  "confirmationCount", "observedConfirmationCount", "quotaEvents", "rateLimitEvents",
+] as const;
 
 export type DesktopQaMetricName = typeof timings[number] | typeof counts[number];
-export type MetricSource = "plugin" | "freefall" | "mcp" | "agent" | "unavailable";
+export type MetricSource = "plugin" | "executor" | "freefall" | "mcp" | "agent" | "unavailable";
 export type Metric<T> = { value: T; source: Exclude<MetricSource, "unavailable"> }
   | { value: null; source: "unavailable" };
 type Input<T> = Metric<T> | T | null;
@@ -14,12 +18,29 @@ type Input<T> = Metric<T> | T | null;
 const strategies = ["fast", "explore", "blocked", "workflow", "auto", "hybrid"] as const;
 const outcomes = ["completed", "needs_input", "stopped", "unknown", "failed", "not-applicable"] as const;
 const verification = ["passed", "failed", "blocked", "unknown", "unverified", "timeout", "skipped"] as const;
+const resultStatuses = [
+  "passed", "failed", "needs_user_input", "blocked_by_permission", "blocked_by_quota", "blocked_by_confirmation",
+  "execution_completed_unverified", "stopped_no_progress", "target_unavailable", "cancelled",
+] as const;
+const executionPaths = ["official-table", "verified-pixel", "explore", "blocked"] as const;
+const modelStates = [
+  "available", "rate_limited", "quota_exhausted", "authentication_failed", "timeout",
+  "provider_unavailable", "local_fallback", "unknown",
+] as const;
 const reasons = new Set([
   "timeout", "decision-timeout", "risk-timeout", "verification-failed", "execution-failed", "needs-input",
   "stopped", "blocked", "cancelled", "user-takeover", "stale-frame", "backend-mismatch", "no-new-frame",
   "control-disabled", "control-not-visible", "window-ambiguous", "mapping-unverified", "out-of-bounds",
   "secure-field", "ax-permission-denied", "target-process-changed", "target-not-running", "reader-timeout",
   "reader-error", "private-binding-unverified", "multi-client-conflict", "port-conflict", "offline",
+  "settle-timeout", "quota-exhausted", "rate-limited", "authentication-failed", "provider-unavailable",
+  "local-fallback", "local", "stopped-no-progress", "target-unavailable", "blocked-by-confirmation",
+  "blocked-by-permission", "blocked-by-quota", "execution-completed-unverified", "reconciliation-required",
+  "awaiting-confirmation", "confirmation-denied", "command-result-unknown", "needs-user-input",
+  "scroll-no-change", "scroll-at-end", "scroll-wrong-target", "not-scrollable", "scroll-failed",
+  "privacy-masked", "version-upgraded", "client-restarted", "screen-permission-missing", "empty-capture",
+  "target-unbound", "stream-interrupted", "permission-missing", "permissions-unverified", "route-unverified",
+  "target-mismatch", "dry-run", "dry-run-suspected", "simulated", "isolation-violation", "invalid-frame",
   "lease-expired", "task-failed", "unknown-task", "unknown", "other",
 ]);
 
@@ -29,6 +50,11 @@ export interface DesktopQaSample extends Partial<Record<DesktopQaMetricName, Inp
   executionStrategy?: Input<typeof strategies[number]>;
   taskOutcome?: Input<typeof outcomes[number]>;
   verificationResult?: Input<typeof verification[number]>;
+  resultStatus?: Input<typeof resultStatuses[number]>;
+  executionPath?: Input<typeof executionPaths[number]>;
+  modelHealth?: Input<typeof modelStates[number]>;
+  actualPlanner?: Input<string>;
+  actualDecisionBackend?: Input<string>;
   decisionBackend?: Input<string>;
   failureReason?: string | null;
   /** Unix epoch milliseconds. Durations must be measured independently with a monotonic clock. */
@@ -41,7 +67,7 @@ function metric<T extends string | boolean | number>(input: Input<T> | undefined
   if (input == null) return unavailable();
   const source = typeof input === "object" ? input.source : "plugin";
   const value = typeof input === "object" ? input.value : input;
-  if (source === "unavailable" || !["plugin", "freefall", "mcp", "agent"].includes(source) ||
+  if (source === "unavailable" || !["plugin", "executor", "freefall", "mcp", "agent"].includes(source) ||
       value == null || !valid(value)) return unavailable();
   return { source, value };
 }
@@ -65,10 +91,20 @@ function normalize(sample: DesktopQaSample, now: () => number) {
   const executionStrategy = metric(sample.executionStrategy, v => strategies.includes(v));
   const taskOutcome = metric(sample.taskOutcome, v => outcomes.includes(v));
   const verificationResult = metric(sample.verificationResult, v => verification.includes(v));
-  const decisionBackend = metric(sample.decisionBackend, v => typeof v === "string" &&
-    /^(?:openai|gemini|gemini-decision|ollama|openai-compatible|structured|local|jev|nemotron)(?::[a-zA-Z\d./_-]{1,80})?$/.test(v)
-    && !/(?:sk-|AIza|secret|token|api[_-]?key|[a-zA-Z\d_-]{40})/i.test(v));
+  const resultStatus = metric(sample.resultStatus, v => resultStatuses.includes(v));
+  const executionPath = metric(sample.executionPath, v => executionPaths.includes(v));
+  const modelHealth = metric(sample.modelHealth, v => modelStates.includes(v));
+  const safeModel = (v: string) => typeof v === "string" &&
+    !/(?:sk-|AIza|secret|token|api[_-]?key|[a-zA-Z\d_-]{40}|\.\.|\/\/)/i.test(v);
+  const backend = (v: string) => safeModel(v) &&
+    /^(?:openai|gemini|gemini-decision|ollama|openai-compatible|structured|local|jev|nemotron)(?::[a-zA-Z\d./_-]{1,80})?$/.test(v);
+  const decisionBackend = metric(sample.decisionBackend, backend);
+  const actualDecisionBackend = metric(sample.actualDecisionBackend, backend);
+  const actualPlanner = metric(sample.actualPlanner, v => safeModel(v) &&
+    /^(?:(?:openai|ollama|openai-compatible|gemini|codex):[a-zA-Z\d][a-zA-Z\d./_-]{0,79}|codex\/[a-zA-Z\d._-]{1,80})$/.test(v));
   const passed = sample.passed === true && verificationResult.value === "passed" &&
+    (sample.resultStatus == null || resultStatus.value === "passed") && executionPath.value !== "blocked" &&
+    modelHealth.value !== "local_fallback" && actualDecisionBackend.value !== "local" && decisionBackend.value !== "local" &&
     executionStrategy.value !== "blocked" && !["needs_input", "stopped", "failed", "unknown"].includes(taskOutcome.value ?? "") &&
     (executionStrategy.value !== "explore" || taskOutcome.value === "completed");
   const first = metric(sample.firstAttemptPassed, v => typeof v === "boolean");
@@ -78,6 +114,7 @@ function normalize(sample: DesktopQaSample, now: () => number) {
   const failureReason = passed ? null : sample.failureReason && reasons.has(sample.failureReason) ? sample.failureReason : "other";
   const completedAt = sample.completedAt;
   return { ...values, passed, firstAttemptPassed, executionStrategy, taskOutcome, verificationResult,
+    resultStatus, executionPath, modelHealth, actualPlanner, actualDecisionBackend,
     decisionBackend, failureReason, completedAt: completedAt !== undefined && Number.isSafeInteger(completedAt) && completedAt >= 0
       ? completedAt : now() };
 }
@@ -109,6 +146,11 @@ export class DesktopQaMetrics {
   }
 
   clear() { this.samples = []; }
+
+  /** Detailed evidence remains available independently of the legacy management summary. */
+  latest(): DesktopQaMeasurement | null {
+    return structuredClone(this.samples.at(-1) ?? null);
+  }
 
   summary() {
     const sampleCount = this.samples.length;

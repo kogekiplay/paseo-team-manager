@@ -31,7 +31,25 @@ export const DEFAULT_DESKTOP_QA_SETTINGS = Object.freeze(DesktopQaSettingsSchema
 export const DesktopQaPlannerSchema = z.enum([
   "inherit", "ollama:codex/gpt-6.1-terra", "openai-compatible:codex/gpt-6.1-terra",
 ]);
-export const DesktopQaDeciderSchema = z.enum(["inherit", "openai:gpt-6-luna", "gemini:gemini-decision-2"]);
+export const DEFAULT_LAUNCH_TIMEOUT_MS = 5000;
+export const DesktopQaDeciderProviderSchema = z.enum(["openai:gpt-6-luna", "gemini:gemini-decision-2"]);
+export type DesktopQaDeciderProvider = z.infer<typeof DesktopQaDeciderProviderSchema>;
+export const DesktopQaDeciderSchema = z.enum(["inherit", ...DesktopQaDeciderProviderSchema.options]);
+const providers = z.array(DesktopQaDeciderProviderSchema).overwrite((items) => [...new Set(items)]);
+const retries = z.union([z.literal(0), z.literal(1)]);
+export const DesktopQaDeciderPolicySchema = z.strictObject({
+  fallbackEnabled: z.boolean().default(false),
+  fallbackProviders: providers.default(() => []),
+  authorizedProviders: providers.default(() => []),
+  maxRetries: retries.default(1),
+  detectQuotaExhaustion: z.boolean().default(true),
+  reportActualBackend: z.boolean().default(true),
+});
+export type DesktopQaDeciderPolicy = z.infer<typeof DesktopQaDeciderPolicySchema>;
+export const DesktopQaDeciderPolicyPatchSchema = z.strictObject({
+  fallbackEnabled: z.boolean(), fallbackProviders: providers, authorizedProviders: providers,
+  maxRetries: retries, detectQuotaExhaustion: z.boolean(), reportActualBackend: z.boolean(),
+}).partial();
 const options = {
   planner: DesktopQaPlannerSchema.default("inherit"),
   decider: DesktopQaDeciderSchema.default("inherit"),
@@ -46,7 +64,9 @@ export const ResolvedDesktopQaSettingsSchema = z.strictObject(resolvedFields).re
 const patchFields = Object.fromEntries(Object.entries(resolvedFields).map(([key, field]) => [key, field.removeDefault()])) as {
   [K in keyof typeof resolvedFields]: ReturnType<typeof resolvedFields[K]["removeDefault"]>;
 };
-export const DesktopQaSettingsPatchSchema = z.strictObject(patchFields).partial().refine(validTimeout, timeoutIssue);
+export const DesktopQaSettingsPatchSchema = z.strictObject({
+  ...patchFields, desktopQADeciderPolicy: DesktopQaDeciderPolicyPatchSchema,
+}).partial().refine(validTimeout, timeoutIssue);
 export type DesktopQaSettingsPatch = z.infer<typeof DesktopQaSettingsPatchSchema>;
 export type DesktopQaOptions = z.infer<typeof DesktopQaOptionsSchema>;
 export type ResolvedDesktopQaSettings = z.infer<typeof ResolvedDesktopQaSettingsSchema>;
@@ -55,13 +75,18 @@ export type PersistedDesktopQaSettings = z.infer<typeof DesktopQaSettingsSchema>
 export type DesktopQaSettings = Omit<PersistedDesktopQaSettings, keyof DesktopQaOptions> &
   Pick<DesktopQaOptions, "planner" | "decider"> & Partial<DesktopQaOptions>;
 
-type Settings = { desktopQA?: DesktopQaSettingsPatch; desktopQAOptions?: Partial<DesktopQaOptions>; enableFreefallMcp?: boolean };
+type Settings = {
+  desktopQA?: DesktopQaSettingsPatch;
+  desktopQAOptions?: Partial<DesktopQaOptions>;
+  desktopQADeciderPolicy?: Partial<DesktopQaDeciderPolicy>;
+  enableFreefallMcp?: boolean;
+};
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 // Also accept hand-edited v0.10 values. Explicit top-level options win over legacy placeholders.
-export function promoteDesktopQaOptions(values: unknown): unknown {
+function liftLegacyOptions(values: unknown): unknown {
   if (!record(values) || !record(values.desktopQA) ||
       (values.desktopQAOptions !== undefined && !record(values.desktopQAOptions))) return values;
   const desktopQA = { ...values.desktopQA };
@@ -81,6 +106,33 @@ export function promoteDesktopQaOptions(values: unknown): unknown {
     ? { ...values, desktopQA, desktopQAOptions: { ...lifted, ...values.desktopQAOptions } } : values;
 }
 
+export function promoteDesktopQaOptions(raw: unknown): unknown {
+  if (record(raw) && record(raw.desktopQA) && record(raw.desktopQA.decider) &&
+      record(raw.desktopQAOptions) && raw.desktopQAOptions.decider !== undefined) {
+    return { ...raw, desktopQADeciderPolicy: null };
+  }
+  const values = liftLegacyOptions(raw);
+  if (!record(values)) return values;
+  const current = values.desktopQAOptions;
+  const nested = record(current) ? current.decider : undefined;
+  const decider = record(nested) ? nested : values.decider;
+  if (!record(decider)) return values;
+  // Do not combine independently supplied consent and routing rules.
+  if (!DesktopQaDeciderSchema.safeParse(decider.strategy).success ||
+      values.desktopQADeciderPolicy !== undefined || (nested !== undefined && values.decider !== undefined) ||
+      (current !== undefined && !record(current))) return { ...values, desktopQADeciderPolicy: null };
+  const { strategy, ...policy } = decider;
+  const { decider: _import, ...rest } = values;
+  return { ...rest, desktopQAOptions: { ...(record(current) ? current : {}), decider: strategy },
+    desktopQADeciderPolicy: policy };
+}
+
+export function resolveDesktopQaDeciderPolicy(settings: Settings) {
+  const strategy = DesktopQaDeciderSchema.parse(settings.desktopQAOptions?.decider ?? settings.desktopQA?.decider ?? "inherit");
+  return { strategy, ...DesktopQaDeciderPolicySchema.parse(settings.desktopQADeciderPolicy ?? {}) };
+}
+export type ResolvedDesktopQaDeciderPolicy = ReturnType<typeof resolveDesktopQaDeciderPolicy>;
+
 export function resolveDesktopQaSettings(settings: Settings): ResolvedDesktopQaSettings {
   const base = settings.desktopQA === undefined ? { enabled: settings.enableFreefallMcp === true } : settings.desktopQA;
   const resolved = ResolvedDesktopQaSettingsSchema.parse(base);
@@ -93,29 +145,49 @@ function pickOptions({ planner, decider, requireOutcomeCheck, requireVisualVerif
   return { planner, decider, requireOutcomeCheck, requireVisualVerification, allowLocalRecovery };
 }
 
-type V090<T> = Omit<T, "desktopQA" | "desktopQAOptions" | "enableFreefallMcp"> &
+type V090<T> = Omit<T, "desktopQA" | "desktopQAOptions" | "desktopQADeciderPolicy" | "enableFreefallMcp"> &
   { desktopQA: PersistedDesktopQaSettings; enableFreefallMcp: boolean };
 function projectV090<T extends Settings>(settings: T, resolved: ResolvedDesktopQaSettings): V090<T> {
-  const { desktopQAOptions, desktopQA: old, enableFreefallMcp, ...rest } = settings;
+  const { desktopQAOptions, desktopQA: old, desktopQADeciderPolicy, enableFreefallMcp, ...rest } = settings;
   const { requireOutcomeCheck, requireVisualVerification, allowLocalRecovery, ...base } = resolved;
   const desktopQA = DesktopQaSettingsSchema.parse({ ...base, planner: "inherit", decider: "inherit" });
   return { ...rest, desktopQA, enableFreefallMcp: desktopQA.enabled };
 }
 
 export function applyDesktopQaPatch<T extends Settings>(settings: T, patch: DesktopQaSettingsPatch):
-  Omit<T, "desktopQA" | "desktopQAOptions" | "enableFreefallMcp"> &
-  { desktopQA: DesktopQaSettings; desktopQAOptions?: DesktopQaOptions; enableFreefallMcp: boolean } {
-  const changes = Object.fromEntries(Object.entries(DesktopQaSettingsPatchSchema.parse(patch))
+  Omit<T, "desktopQA" | "desktopQAOptions" | "desktopQADeciderPolicy" | "enableFreefallMcp"> &
+  { desktopQA: DesktopQaSettings; desktopQAOptions?: DesktopQaOptions; enableFreefallMcp: boolean;
+    desktopQADeciderPolicy?: DesktopQaDeciderPolicy } {
+  const { desktopQADeciderPolicy: policyPatch, ...fields } = DesktopQaSettingsPatchSchema.parse(patch);
+  const changes = Object.fromEntries(Object.entries(fields)
     .filter(([, value]) => value !== undefined));
   const resolved = ResolvedDesktopQaSettingsSchema.parse({ ...resolveDesktopQaSettings(settings), ...changes });
   const hasOptions = settings.desktopQAOptions !== undefined ||
     Object.keys(options).some((key) => Object.hasOwn(changes, key) ||
       (settings.desktopQA && Object.hasOwn(settings.desktopQA, key) &&
         settings.desktopQA[key as keyof DesktopQaOptions] !== "inherit"));
-  return { ...projectV090(settings, resolved), ...(hasOptions ? { desktopQAOptions: pickOptions(resolved) } : {}) };
+  const policy = settings.desktopQADeciderPolicy || policyPatch
+    ? DesktopQaDeciderPolicySchema.parse({ ...settings.desktopQADeciderPolicy,
+        ...Object.fromEntries(Object.entries(policyPatch ?? {}).filter(([, value]) => value !== undefined)) })
+    : undefined;
+  return { ...projectV090(settings, resolved), ...(hasOptions ? { desktopQAOptions: pickOptions(resolved) } : {}),
+    ...(policy ? { desktopQADeciderPolicy: policy } : {}) };
 }
 
 type Envelope = { version: number; values: Settings };
+export function downgradeTeamSettingsV014ToV013<T extends Envelope>(
+  envelope: T,
+): Omit<T, "version" | "values"> & { version: 9; values: Omit<T["values"], "desktopQADeciderPolicy"> };
+export function downgradeTeamSettingsV014ToV013<T extends Settings>(values: T): Omit<T, "desktopQADeciderPolicy">;
+export function downgradeTeamSettingsV014ToV013(input: Settings | Envelope) {
+  if ("version" in input) {
+    if (input.version !== 9) throw new Error("Expected a v9 settings envelope.");
+    return { ...input, version: 9, values: downgradeTeamSettingsV014ToV013(input.values) };
+  }
+  const { desktopQADeciderPolicy, ...rest } = input;
+  return rest;
+}
+
 export function downgradeTeamSettingsV010ToV090<T extends Envelope>(
   envelope: T,
 ): Omit<T, "version" | "values"> & { version: 9; values: V090<T["values"]> };
@@ -128,7 +200,7 @@ export function downgradeTeamSettingsV010ToV090(input: Settings | Envelope) {
   return projectV090(input, resolveDesktopQaSettings(input));
 }
 
-type Legacy<T> = Omit<T, "desktopQA" | "desktopQAOptions" | "enableFreefallMcp"> & { enableFreefallMcp: boolean };
+type Legacy<T> = Omit<T, "desktopQA" | "desktopQAOptions" | "desktopQADeciderPolicy" | "enableFreefallMcp"> & { enableFreefallMcp: boolean };
 export function downgradeTeamSettingsV9ToV8<T extends Envelope>(
   envelope: T,
 ): Omit<T, "version" | "values"> & { version: 8; values: Legacy<T["values"]> };

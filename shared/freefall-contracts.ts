@@ -1,5 +1,23 @@
 import { z } from "zod";
 import { DesktopQaDeciderSchema, DesktopQaPlannerSchema } from "./desktop-qa-settings.ts";
+import { ModelHealthSchema } from "./freefall-model-health.ts";
+import { DesktopQaStopReasonSchema, parseFreefallStopReason } from "./freefall-progress.ts";
+import { FrameHealthSchema } from "./freefall-frame-health.ts";
+
+export const DesktopQaResultStatusSchema = z.enum([
+  "passed", "failed", "needs_user_input", "blocked_by_permission", "blocked_by_quota",
+  "blocked_by_confirmation", "execution_completed_unverified", "stopped_no_progress", "target_unavailable", "cancelled",
+]);
+export type DesktopQaResultStatus = z.infer<typeof DesktopQaResultStatusSchema>;
+export const TargetReadinessPhaseSchema = z.enum([
+  "unverified", "checking", "launching", "waiting-window", "waiting-page", "ready", "lost", "blocked",
+]);
+export type TargetReadinessPhase = z.infer<typeof TargetReadinessPhaseSchema>;
+export const ConfirmationCategorySchema = z.enum([
+  "duplicate_send", "repeated_message", "login_credentials", "document_sign",
+  "payment_checkout", "sensitive_field", "destructive_or_other",
+]);
+export type ConfirmationCategory = z.infer<typeof ConfirmationCategorySchema>;
 
 export function normalizeOpaqueTaskId(value: unknown) {
   const canonicalId = typeof value === "number" && Number.isSafeInteger(value) && value > 0
@@ -53,6 +71,26 @@ export function parseOfficialTaskRecord(value: unknown, source: TaskSource = "fr
 }
 export type OfficialTaskRecord = ReturnType<typeof parseOfficialTaskRecord>;
 
+export const RawTaskEvidenceSchema = z.strictObject({
+  taskId: z.string().regex(/^[1-9]\d*$/),
+  source: z.enum(["freefall_run_task", "freefall_task_status", "freefall_tasks"]),
+  rawState: z.enum(["queued", "active", "done", "stopped", "unknown"]),
+  rawOutcome: z.union([OfficialOutcomeSchema, z.literal("unknown")]).optional(),
+  outcomePresent: z.boolean(),
+  stopReason: DesktopQaStopReasonSchema.nullable(),
+});
+export type RawTaskEvidence = z.infer<typeof RawTaskEvidenceSchema>;
+export function projectRawTaskEvidence(task: OfficialTaskRecord): RawTaskEvidence {
+  return RawTaskEvidenceSchema.parse({
+    taskId: task.task_id, source: task.source,
+    rawState: ["queued", "active", "done", "stopped"].includes(task.state) ? task.state : "unknown",
+    outcomePresent: task.outcome !== undefined,
+    ...(task.outcome === undefined ? {} :
+      { rawOutcome: OfficialOutcomeSchema.safeParse(task.outcome).success ? task.outcome : "unknown" }),
+    stopReason: task.state === "stopped" ? parseFreefallStopReason(task.notes) : null,
+  });
+}
+
 export function parseOfficialTaskList(value: unknown): OfficialTaskRecord[] {
   const records = z.array(task).parse(unwrap(value)).map((item) => parseOfficialTaskRecord(item, "freefall_tasks"));
   if (new Set(records.map((r) => r.task_id)).size !== records.length) throw new Error("Duplicate Freefall task ID.");
@@ -87,7 +125,8 @@ export function classifyTaskLookupError(value: unknown) {
   const unknownTask = messages.some((text) => typeof text === "string" &&
     /\bunknown task\b/i.test(text));
   return { status: "reconciliation-required", intervention: "reconciliation-required",
-    reason: unknownTask ? "unknown-task" : "lookup-failed", canResubmit: false } as const;
+    reason: unknownTask ? "unknown-task" : "lookup-failed", canResubmit: false,
+    resultStatus: "needs_user_input", reasonCode: "reconciliation-required", executionConfirmed: false } as const;
 }
 
 export const ActReceiptStatusSchema = z.enum([
@@ -118,6 +157,7 @@ function parseActLine(command: string, receipt: unknown): ActReceiptStatus {
     case "refused": return "refused";
     case "skipped": return "skipped";
     case "off_target_window": case "target_not_front": case "target_changed": case "no_target_app":
+    case "open_not_found": case "off_target_app":
       return "isolation-violation";
     default: return "unknown-side-effect";
   }
@@ -179,7 +219,20 @@ export function parseOfficialDecisionAnswers(value: unknown) {
 }
 
 // The management RPC only admits bounded identifiers, enumerated reasons and measurements.
+export const ExecutionPathSchema = z.enum(["official-table", "verified-pixel", "explore", "blocked"]);
+export type ExecutionPath = z.infer<typeof ExecutionPathSchema>;
+const executionLayers = {
+  semanticDiscoveryAvailable: z.boolean(), officialTableExecutionAvailable: z.boolean(),
+  pixelExecutionAvailable: z.boolean(), fastExecutionAvailable: z.boolean(), executionPath: ExecutionPathSchema,
+};
+export const AxExecutionCapabilitiesSchema = z.strictObject(executionLayers).refine((ax) =>
+  ax.fastExecutionAvailable === (ax.officialTableExecutionAvailable || ax.pixelExecutionAvailable) &&
+  (!ax.fastExecutionAvailable || ax.semanticDiscoveryAvailable) &&
+  (ax.executionPath !== "official-table" || ax.officialTableExecutionAvailable) &&
+  (ax.executionPath !== "verified-pixel" || ax.pixelExecutionAvailable));
+export type AxExecutionCapabilities = z.infer<typeof AxExecutionCapabilitiesSchema>;
 export const AxCapabilitiesSchema = z.strictObject({
+  ...z.strictObject(executionLayers).partial().shape,
   axTrusted: z.boolean(), semanticTreeAvailable: z.boolean(), targetValidated: z.boolean(),
   coordinateMappingAvailable: z.boolean(), freefallElementTableAvailable: z.boolean(), fastExecutionAvailable: z.boolean(),
   failureReason: z.enum(["ax-untrusted", "ax-tree-unavailable", "ax-table-unavailable", "target-unverified",
@@ -190,7 +243,23 @@ export const AxCapabilitiesSchema = z.strictObject({
 export type AxCapabilities = z.infer<typeof AxCapabilitiesSchema>;
 export function isAxAdapterAvailable(ax: AxCapabilities): boolean {
   return ax.axTrusted && ax.semanticTreeAvailable && ax.targetValidated && ax.fastExecutionAvailable &&
+    ax.semanticDiscoveryAvailable !== false && ax.officialTableExecutionAvailable !== false &&
     ax.freefallElementTableAvailable && ax.failureReason === null;
+}
+export function resolveAxExecutionCapabilities(ax: AxCapabilities, exploreReady = true): AxExecutionCapabilities {
+  const semanticDiscoveryAvailable = ax.axTrusted && ax.semanticTreeAvailable && ax.targetValidated &&
+    ax.semanticDiscoveryAvailable !== false;
+  const officialTableExecutionAvailable = isAxAdapterAvailable(ax);
+  // A coordinate transform alone cannot attest to a same-session, bound pixel executor.
+  const pixelExecutionAvailable = semanticDiscoveryAvailable && ax.pixelExecutionAvailable === true &&
+    ax.coordinateMappingAvailable && ax.fastExecutionAvailable &&
+    (ax.failureReason === null || ax.failureReason === "ax-table-unavailable");
+  return {
+    semanticDiscoveryAvailable, officialTableExecutionAvailable, pixelExecutionAvailable,
+    fastExecutionAvailable: officialTableExecutionAvailable || pixelExecutionAvailable,
+    executionPath: officialTableExecutionAvailable ? "official-table" :
+      pixelExecutionAvailable ? "verified-pixel" : exploreReady ? "explore" : "blocked",
+  };
 }
 
 const duration = z.number().nonnegative();
@@ -200,11 +269,23 @@ const reason = z.enum(["disabled", "unsupported", "not-installed", "freefall-una
   "missing-tools", "route-unverified", "permission-missing", "private-binding-unverified", "target-mismatch",
   "background-required", "dry-run", "invalid-frame", "external-task-active", "user-takeover", "awaiting-confirmation",
   "confirmation-denied", "needs-input", "reconciliation-required", "command-result-unknown", "outcome-unknown",
-  "isolation-violation", "verification-failed", "timeout", "stopped", "simulated", "local", "unknown"]);
+  "isolation-violation", "verification-failed", "timeout", "stopped", "simulated", "local", "unknown",
+  "quota-exhausted", "cancelled"]);
+const version = z.string().regex(/^\d{1,5}\.\d{1,5}\.\d{1,5}$/).nullable();
+const modelServices = z.strictObject({ planner: ModelHealthSchema.optional(), decider: ModelHealthSchema.optional() });
+const diagnostics = {
+  cliVersion: version.optional(), coreVersion: version.optional(), diagnosticCheckedAt: count.nullable().optional(),
+  readerAxTrusted: z.boolean().nullable().optional(), clientRestarted: z.boolean().optional(),
+  clientUpgraded: z.boolean().optional(), versionMismatch: z.boolean().optional(),
+  actualDecisionBackend: DecisionBackendSchema.nullable().optional(),
+  modelHealth: modelServices.optional(), frameHealth: FrameHealthSchema.optional(),
+  executionCapabilities: AxExecutionCapabilitiesSchema.optional(), targetPhase: TargetReadinessPhaseSchema.optional(),
+};
 export const DesktopQaHealthSnapshotSchema = z.strictObject({
+  ...diagnostics,
   checkedAt: count, ageMs: duration, platform: z.enum(["darwin", "win32", "linux", "other"]),
   source: z.enum(["live", "cached", "diagnostic", "unavailable"]),
-  installed: z.boolean(), appVersion: z.string().regex(/^\d{1,5}\.\d{1,5}\.\d{1,5}$/).nullable(),
+  installed: z.boolean(), appVersion: version,
   build: z.string().regex(/^\d{1,10}$/).nullable().optional(),
   freefallRunning: z.boolean(), brainOnline: z.boolean(), clientConnected: z.boolean(), mcpAvailable: z.boolean(),
   routeVerified: z.boolean(), mode: z.enum(["background", "dry-run", "drive", "guide", "unknown"]),
@@ -219,17 +300,34 @@ export const DesktopQaHealthSnapshotSchema = z.strictObject({
 }).refine((snapshot) => !snapshot.axAdapterAvailable || isAxAdapterAvailable(snapshot.axCapabilities),
   "AX execution requires a verified target, official element table and execution capability.");
 
+const additionalCounts = {
+  outerPlanCount: count.nullable().optional(), freefallInternalPlanTurns: count.nullable().optional(),
+  batchCount: count.nullable().optional(), settleTimeouts: count.nullable().optional(),
+  decisionTimeouts: count.nullable().optional(), riskTimeouts: count.nullable().optional(),
+  noProgressStreak: count.nullable().optional(), confirmationCount: count.nullable().optional(),
+  observedConfirmationCount: count.nullable().optional(), quotaEvents: count.nullable().optional(),
+  rateLimitEvents: count.nullable().optional(),
+};
 export const DesktopQaMetricsSummarySchema = z.strictObject({
+  ...additionalCounts, lastResultStatus: DesktopQaResultStatusSchema.nullable().optional(),
   sampleCount: count, successRate: probability.nullable(), firstAttemptPassRate: probability.nullable(),
   p50Ms: duration.nullable(), p95Ms: duration.nullable(), operationToVisibleP50Ms: duration.nullable().optional(),
   lastDurationMs: duration.nullable(), lastFailureReason: reason.nullable(),
   lastTaskOutcome: TaskOutcomeSchema.optional(), lastVerificationResult: VerificationResultSchema.optional(),
   failures: z.array(z.strictObject({ reason, count })).max(reason.options.length).optional(),
 });
+export const DesktopQaStatusV2Schema = z.strictObject({
+  ...diagnostics, counts: z.strictObject(additionalCounts).optional(),
+  axFailureReason: z.enum(["geometry-unverified", "session-mismatch", "stale-frame",
+    "mapping-unverified", "target-ambiguous", "target-occluded", "target-not-visible"]).nullable().optional(),
+  resultStatus: DesktopQaResultStatusSchema.nullable().optional(),
+});
+export type DesktopQaStatusV2 = z.infer<typeof DesktopQaStatusV2Schema>;
 export const DesktopQaStatusOutputSchema = z.discriminatedUnion("enabled", [
   z.strictObject({ enabled: z.literal(false) }),
   z.strictObject({
     enabled: z.literal(true), health: DesktopQaHealthSnapshotSchema, metrics: DesktopQaMetricsSummarySchema.nullable(),
+    v2: DesktopQaStatusV2Schema.optional(),
     lock: z.strictObject({
       state: z.enum(["idle", "held", "waiting-external", "recovering"]), queueLength: count,
       ownedByCurrentTeam: z.boolean(), occupiedByOtherWorkspace: z.boolean(), waitMs: duration.nullable(),

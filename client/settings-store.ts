@@ -3,6 +3,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import {
   applyDesktopQaPatch,
+  type DesktopQaDeciderPolicy,
   type DesktopQaOptions,
   type DesktopQaSettingsPatch,
 } from "../shared/desktop-qa-settings.ts";
@@ -31,10 +32,11 @@ export interface SettingsStoreSnapshot {
 
 export type TeamSettingsPatchInput = Omit<
   Partial<TeamSettingsValues>,
-  "desktopQA" | "desktopQAOptions"
+  "desktopQA" | "desktopQAOptions" | "desktopQADeciderPolicy"
 > & {
   desktopQA?: DesktopQaSettingsPatch;
   desktopQAOptions?: Partial<DesktopQaOptions>;
+  desktopQADeciderPolicy?: Partial<DesktopQaDeciderPolicy>;
 };
 
 export type TeamSettingsPatch =
@@ -216,6 +218,7 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
           const {
             desktopQA,
             desktopQAOptions,
+            desktopQADeciderPolicy,
             enableFreefallMcp,
             ...restPatch
           } = patch;
@@ -226,6 +229,7 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
           if (
             desktopQA !== undefined ||
             desktopQAOptions !== undefined ||
+            desktopQADeciderPolicy !== undefined ||
             enableFreefallMcp !== undefined
           ) {
             const definedOptionsPatch =
@@ -236,9 +240,31 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
                     ),
                   ) as DesktopQaSettingsPatch)
                 : undefined;
+            const definedPolicyPatch =
+              desktopQADeciderPolicy !== undefined
+                ? (Object.fromEntries(
+                    Object.entries(desktopQADeciderPolicy).filter(
+                      ([, value]) => value !== undefined,
+                    ),
+                  ) as NonNullable<
+                    DesktopQaSettingsPatch["desktopQADeciderPolicy"]
+                  >)
+                : undefined;
+            const nestedPolicyPatch = desktopQA?.desktopQADeciderPolicy;
+            const mergedPolicyPatch =
+              nestedPolicyPatch !== undefined ||
+              definedPolicyPatch !== undefined
+                ? {
+                    ...(nestedPolicyPatch ?? {}),
+                    ...(definedPolicyPatch ?? {}),
+                  }
+                : undefined;
             const effectiveDesktopQaPatch: DesktopQaSettingsPatch = {
               ...(desktopQA ?? {}),
               ...(definedOptionsPatch ?? {}),
+              ...(mergedPolicyPatch !== undefined
+                ? { desktopQADeciderPolicy: mergedPolicyPatch }
+                : {}),
               ...(desktopQA?.enabled === undefined &&
               enableFreefallMcp !== undefined
                 ? { enabled: enableFreefallMcp }

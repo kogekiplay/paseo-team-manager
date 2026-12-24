@@ -81,6 +81,29 @@ export interface MappingContext {
   captureRegion: CaptureRegion | null;
   jpegSize: JpegSize | null;
   unobstructed: boolean | null;
+  geometry?: CaptureGeometryMetadata;
+}
+
+export interface CaptureBinding {
+  sessionIdentity: string;
+  windowIdentity: string;
+  displayIdentity: string;
+  frameSeq: number;
+}
+
+export type CaptureGeometryMetadata =
+  | ({ source: "trusted-capture" } & CaptureBinding)
+  | { source: "inferred" | "unknown" };
+
+/** The source must come from the capture provider. Compare it with the live binding before submission. */
+export function isTrustedCaptureGeometry(context: MappingContext, expected?: CaptureBinding): boolean {
+  const { geometry, captureRegion, jpegSize, targetWindow } = context;
+  if (geometry?.source !== "trusted-capture" || !captureRegion || !validRect(rect(captureRegion)) ||
+      !jpegSize || !validSize(jpegSize) || !targetWindow || !validRect(targetWindow) ||
+      !Number.isSafeInteger(geometry.frameSeq) || geometry.frameSeq < 0) return false;
+  return (!expected || expected.frameSeq === geometry.frameSeq) &&
+    (["sessionIdentity", "windowIdentity", "displayIdentity"] as const).every(key =>
+      typeof geometry[key] === "string" && geometry[key].trim().length > 0 && (!expected || expected[key] === geometry[key]));
 }
 
 export type JpegTarget = Readonly<{ ok: true; x: number; y: number; captureRegion: CaptureRegion }>
@@ -88,11 +111,19 @@ export type JpegTarget = Readonly<{ ok: true; x: number; y: number; captureRegio
       | "control-not-visible" | "out-of-bounds" | "obstruction-unknown" };
 
 // Keep provenance local to this process. Caller-supplied JSON cannot stand in for a verified target.
-const resolved = new WeakMap<JpegTarget, { acceptsText: boolean }>();
+interface ResolvedTarget {
+  acceptsText: boolean;
+  bounds: QuartzRect;
+  window: QuartzRect;
+  jpegSize: JpegSize;
+  frame: string;
+}
+const resolved = new WeakMap<JpegTarget, ResolvedTarget>();
 
 export function resolveSafeJpegTarget(control: MappableControl, context: MappingContext): JpegTarget {
   const { captureRegion: region, jpegSize, targetWindow } = context;
-  if (context.isolationVerified !== true || !region || !validRect(rect(region)) || !jpegSize || !validSize(jpegSize))
+  if ((context.geometry !== undefined && !isTrustedCaptureGeometry(context)) ||
+      context.isolationVerified !== true || !region || !validRect(rect(region)) || !jpegSize || !validSize(jpegSize))
     return { ok: false, reason: "mapping-unverified" };
   if (context.windowValidated !== true || !targetWindow || !validRect(targetWindow))
     return { ok: false, reason: "window-ambiguous" };
@@ -111,25 +142,81 @@ export function resolveSafeJpegTarget(control: MappableControl, context: Mapping
       !contains(rect(region), landing) || !contains(bounds, landing))
     return { ok: false, reason: "out-of-bounds" };
   const target = Object.freeze({ ok: true as const, ...pixel, captureRegion: Object.freeze({ ...region }) });
-  resolved.set(target, { acceptsText: control.focused === true && ["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role ?? "") });
+  const geometry = context.geometry?.source === "trusted-capture" ? context.geometry : null;
+  const frame = JSON.stringify([region.x, region.y, region.widthPt, region.heightPt, jpegSize.width, jpegSize.height,
+    targetWindow.x, targetWindow.y, targetWindow.width, targetWindow.height,
+    geometry?.sessionIdentity, geometry?.windowIdentity, geometry?.displayIdentity, geometry?.frameSeq]);
+  resolved.set(target, {
+    acceptsText: control.focused === true && ["AXTextField", "AXTextArea", "AXComboBox"].includes(control.role ?? ""),
+    bounds, window: { ...targetWindow }, jpegSize: { ...jpegSize }, frame,
+  });
   return target;
 }
 
-export type SafeActStep =
+type ScrollStep = { kind: "scroll"; target: string; targetRegion?: QuartzRect } & (
+  | { dx: number; dy: number }
+  | { direction: "up" | "down" | "left" | "right"; steps: number }
+);
+
+export type SafeActStep = {
+  endsBatch?: boolean;
+  windowChange?: "launch" | "switch" | "popup" | "navigation" | "focus";
+} & (
   | { kind: "click" | "double"; target: string }
   | { kind: "type"; target: string; text: string }
   | { kind: "press"; key: string }
-  | { kind: "scroll"; target: string; dx: number; dy: number }
-  | { kind: "wait"; ms: number };
+  | ScrollStep
+  | { kind: "wait"; ms: number }
+);
+
+// Freefall instant.py uses 120 screenshot pixels per notch. Match the workflow's 20-step limit.
+const notchPixels = 120;
+const maxScrollSteps = 20;
+function scrollDelta(step: ScrollStep): [number, number] {
+  if ("direction" in step) {
+    if ("dx" in step || "dy" in step || !int32(step.steps) || step.steps < 1 || step.steps > maxScrollSteps)
+      throw new Error("invalid-scroll");
+    const distance = step.steps * notchPixels;
+    switch (step.direction) {
+      case "up": return [0, -distance];
+      case "down": return [0, distance];
+      case "left": return [-distance, 0];
+      case "right": return [distance, 0];
+      default: throw new Error("invalid-scroll");
+    }
+  }
+  if ("steps" in step || !int32(step.dx) || !int32(step.dy) || (!step.dx && !step.dy) ||
+      Math.max(Math.abs(step.dx), Math.abs(step.dy)) > notchPixels * maxScrollSteps) throw new Error("invalid-scroll");
+  return [step.dx, step.dy];
+}
+
+function encloses(outer: QuartzRect, inner: QuartzRect) {
+  return inner.x >= outer.x && inner.y >= outer.y &&
+    inner.x + inner.width <= outer.x + outer.width && inner.y + inner.height <= outer.y + outer.height;
+}
+
+function compileScroll(step: ScrollStep, target: Extract<JpegTarget, { ok: true }>, proof: ResolvedTarget) {
+  const area = step.targetRegion === undefined ? proof.bounds : step.targetRegion;
+  const point = jpegPixelToQuartzPoint(target, target.captureRegion, proof.jpegSize);
+  if (!area || !validRect(area) || !point || !contains(area, point) ||
+      !encloses(proof.window, area) || !encloses(rect(target.captureRegion), area))
+    throw new Error("invalid-scroll-region");
+  const [dx, dy] = scrollDelta(step);
+  return `scroll ${target.x} ${target.y} ${dx} ${dy}`;
+}
 
 const keyPattern = /^(?:(?:cmd|command|ctrl|control|option|alt|shift|fn)\+){0,5}(?:[a-z0-9]|f[1-9]|f1[0-2]|return|enter|tab|space|delete|backspace|forwarddelete|escape|esc|home|end|pageup|pagedown|left|right|up|down)$/i;
+const windowShortcut = /^(?:(?:cmd|command)\+(?:shift\+)?(?:tab|n|w|o|q|h|m|space)|(?:ctrl|control)\+(?:shift\+)?tab)$/i;
 
 /** Compile one newline-separated freefall_act payload or throw before returning any commands. */
 export function compileSafeActBatch(steps: readonly SafeActStep[], resolvedTargets: ReadonlyMap<string, JpegTarget>): string {
   if (!Array.isArray(steps) || !steps.length) throw new Error("empty-batch");
   const lines: string[] = [];
   let focus: JpegTarget | null | undefined;
+  let frame: string | undefined;
   for (const step of steps) {
+    if (lines.length < steps.length - 1 && (step?.endsBatch || step?.windowChange !== undefined ||
+        (step?.kind === "press" && windowShortcut.test(step.key)))) throw new Error("batch-boundary");
     if (step?.kind === "wait") {
       if (!int32(step.ms) || step.ms < 0 || step.ms > 10000) throw new Error("invalid-wait");
       lines.push("wait " + step.ms);
@@ -140,17 +227,20 @@ export function compileSafeActBatch(steps: readonly SafeActStep[], resolvedTarge
     } else if (["click", "double", "scroll", "type"].includes(step?.kind)) {
       if (typeof step.target !== "string" || !step.target || /^#\d/.test(step.target)) throw new Error("invalid-target");
       const t = resolvedTargets.get(step.target);
-      if (!t?.ok || !resolved.has(t)) throw new Error("mapping-unverified");
+      const proof = t?.ok ? resolved.get(t) : null;
+      if (!t?.ok || !proof) throw new Error("mapping-unverified");
+      frame ??= proof.frame;
+      if (frame !== proof.frame) throw new Error("batch-boundary");
       if (step.kind === "type") {
-        if (!resolved.get(t)?.acceptsText || (focus !== undefined && focus !== t)) throw new Error("unsafe-input");
+        if (!proof.acceptsText || (focus !== undefined && focus !== t)) throw new Error("unsafe-input");
         focus = t;
         // Python splitlines also splits on NEL, VT, FF, and Unicode line/paragraph separators.
         if (typeof step.text !== "string" || !step.text || [...step.text].length > 2000 ||
             /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]/.test(step.text)) throw new Error("invalid-text");
         lines.push("type " + JSON.stringify(step.text));
       } else if (step.kind === "scroll") {
-        if (!int32(step.dx) || !int32(step.dy)) throw new Error("invalid-scroll");
-        lines.push(`scroll ${t.x} ${t.y} ${step.dx} ${step.dy}`);
+        lines.push(compileScroll(step, t, proof));
+        focus = null;
       } else {
         focus = t;
         lines.push(`${step.kind} ${t.x} ${t.y}`);

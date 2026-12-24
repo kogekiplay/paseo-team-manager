@@ -1,9 +1,14 @@
-import { DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaSettingsSchema, DesktopQaOptionsSchema, promoteDesktopQaOptions, type DesktopQaSettings } from "./desktop-qa-settings.ts";
+import {
+  DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaDeciderPolicySchema, DesktopQaSettingsSchema,
+  DesktopQaOptionsSchema, promoteDesktopQaOptions, type DesktopQaSettings,
+} from "./desktop-qa-settings.ts";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const PLUGIN_ID = "paseo-team-manager";
-export { downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8 } from "./desktop-qa-settings.ts";
+export {
+  downgradeTeamSettingsV014ToV013, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8,
+} from "./desktop-qa-settings.ts";
 export const SETTINGS_VERSION = 9;
 export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
@@ -115,6 +120,7 @@ export const teamSettingsSchema = z.preprocess((raw) => {
   return { ...values, enableFreefallMcp: values.desktopQA.enabled };
 }, z.object({
   desktopQAOptions: DesktopQaOptionsSchema.optional(),
+  desktopQADeciderPolicy: DesktopQaDeciderPolicySchema.optional(),
   desktopQA: desktopQaDraftSchema.default(() => ({ ...DEFAULT_DESKTOP_QA_SETTINGS })),
   enabled: z.boolean().default(true),
   autoApplyToNewTopLevelAgents: z.boolean().default(true),

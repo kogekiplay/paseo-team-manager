@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { DesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import {
-  sanitizeWorkflowForStorage, type ReusableQaWorkflow, type WorkflowTarget,
+  normalizeWorkflowV3, type ReusableQaWorkflow, type WorkflowTarget,
 } from "../shared/freefall-workflow.ts";
 
 type Policy = Pick<DesktopQaSettings, "enabled" | "reuseWorkflows">;
@@ -19,21 +19,24 @@ function matches(workflow: ReusableQaWorkflow, key: Lookup) {
 export class WorkflowStore {
   private readonly directory: string;
   private readonly file: string;
+  private readonly legacyFiles: string[];
   private writes = Promise.resolve();
   private readonly enabled: () => boolean;
 
   constructor(options: { paseoHome?: string; directory?: string; enabled?: () => boolean } = {}) {
     const home = options.paseoHome ?? (process.env.PASEO_HOME || join(homedir(), ".paseo"));
-    this.directory = options.directory ?? join(home, "plugin-data", "paseo-team-manager");
+    const root = options.directory ?? join(home, "plugin-data", "paseo-team-manager");
+    this.directory = join(root, "v3");
+    this.legacyFiles = ["v2", "v1", ""].map(version => join(root, version, "workflows.v1.json"));
     this.file = join(this.directory, "workflows.v1.json");
     this.enabled = options.enabled ?? (() => true);
   }
 
-  private async read(): Promise<ReusableQaWorkflow[]> {
+  private async read(file = this.file): Promise<ReusableQaWorkflow[]> {
     if (!this.enabled()) return [];
     try {
-      const items: unknown = JSON.parse(await readFile(this.file, "utf8"));
-      return Array.isArray(items) ? items.slice(0, 100).map(sanitizeWorkflowForStorage)
+      const items: unknown = JSON.parse(await readFile(file, "utf8"));
+      return Array.isArray(items) ? items.slice(0, 100).map(normalizeWorkflowV3)
         .filter((item): item is ReusableQaWorkflow => item !== null) : [];
     } catch (error) {
       if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -44,12 +47,17 @@ export class WorkflowStore {
   async lookup(key: Lookup, policy: Policy) {
     if (!permitted(policy) || !this.enabled()) return null;
     await this.writes;
-    return (await this.read().catch(() => [])).find((workflow) => matches(workflow, key)) ?? null;
+    for (const file of [this.file, ...this.legacyFiles]) {
+      const match = (await this.read(file).catch(() => [])).find(workflow => matches(workflow, key));
+      if (!this.enabled()) return null;
+      if (match) return match;
+    }
+    return null;
   }
 
   save(candidate: unknown, policy: Policy): Promise<boolean> {
     if (!permitted(policy) || !this.enabled()) return Promise.resolve(false);
-    const workflow = sanitizeWorkflowForStorage(candidate);
+    const workflow = normalizeWorkflowV3(candidate);
     if (!workflow) return Promise.resolve(false);
     const operation = this.writes.then(async () => {
       if (!this.enabled()) return false;

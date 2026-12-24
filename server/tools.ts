@@ -639,7 +639,7 @@ async function buildRosterResult(
   // Live history fallbacks know the platform and policy, but have no lock coordinator.
   const occupancy = desktopOperators && desktopQaCoordinator && {
     ...desktopQaCoordinator.getRosterSummary(agent.id, workspaceId),
-    axAdapterAvailable: await desktopQaCoordinator.axAdapterAvailable(),
+    ...desktopQaCoordinator.rosterDiagnostics(),
   };
   const desktopQa = desktopEnabled ? { hostPlatform, strategy, settleMs, reuseWorkflows, ...occupancy } : undefined;
   const desktopQaDispatch = occupancy && desktopOperators && planDesktopQaDispatch({

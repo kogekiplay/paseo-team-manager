@@ -4290,4 +4290,137 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
     );
     assert.equal(hasEligibleBusyQueueMembers(null, "cmd-root"), false);
   });
+
+  it("classifies v0.14.0 desktop QA tab indicators for quota/auth, upgrade permissions, executionPath, and frame health", () => {
+    const baseEnabledStatus: Extract<DesktopQaStatusOutput, { enabled: true }> = {
+      enabled: true,
+      health: {
+        checkedAt: 1735000000000,
+        ageMs: 100,
+        platform: "darwin",
+        source: "live",
+        installed: true,
+        appVersion: "0.3.1",
+        build: "310",
+        freefallRunning: true,
+        brainOnline: true,
+        clientConnected: true,
+        mcpAvailable: true,
+        routeVerified: true,
+        mode: "background",
+        screenRecording: "granted",
+        accessibility: "granted",
+        microphone: "unknown",
+        talkShortcut: "unknown",
+        diagnosticFreshness: "recent",
+        privateBinding: "verified",
+        targetVerified: true,
+        frameAvailable: true,
+        configuredPlanner: "inherit",
+        runningPlanner: "ollama:codex/gpt-6.1-terra",
+        configuredDecider: "inherit",
+        runningDecider: "openai:gpt-6-luna",
+        decisionBackend: "openai:gpt-6-luna",
+        geminiConfigured: false,
+        geminiAuthorized: false,
+        axCapabilities: {
+          axTrusted: true,
+          semanticTreeAvailable: true,
+          targetValidated: true,
+          coordinateMappingAvailable: true,
+          freefallElementTableAvailable: true,
+          fastExecutionAvailable: true,
+          failureReason: null,
+        },
+        axAdapterAvailable: true,
+        blockedReason: null,
+      },
+      metrics: null,
+      lock: {
+        state: "idle",
+        queueLength: 0,
+        ownedByCurrentTeam: false,
+        occupiedByOtherWorkspace: false,
+        waitMs: null,
+      },
+    };
+
+    assert.equal(
+      classifyDesktopQaTabIndicator(true, baseEnabledStatus, null),
+      "ok",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(
+        true,
+        {
+          ...baseEnabledStatus,
+          v2: {
+            modelHealth: {
+              decider: { state: "quota_exhausted" },
+            },
+          },
+        },
+        null,
+      ),
+      "error",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(
+        true,
+        {
+          ...baseEnabledStatus,
+          health: {
+            ...baseEnabledStatus.health,
+            accessibility: "denied",
+          },
+          v2: { clientUpgraded: true },
+        },
+        null,
+      ),
+      "error",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(
+        true,
+        {
+          ...baseEnabledStatus,
+          v2: {
+            clientUpgraded: true,
+          },
+        },
+        null,
+      ),
+      "warning",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(
+        true,
+        {
+          ...baseEnabledStatus,
+          v2: {
+            modelHealth: {
+              decider: { state: "local_fallback", localReason: "configured" },
+            },
+          },
+        },
+        null,
+      ),
+      "ok",
+    );
+    assert.equal(
+      classifyDesktopQaTabIndicator(
+        true,
+        {
+          ...baseEnabledStatus,
+          v2: {
+            modelHealth: {
+              decider: { state: "local_fallback", localReason: "remote-failed" },
+            },
+          },
+        },
+        null,
+      ),
+      "warning",
+    );
+  });
 });
