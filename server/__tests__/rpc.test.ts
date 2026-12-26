@@ -5,8 +5,8 @@ import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
-  reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc,
-  type RosterCallDetailInput,
+  reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc, getProviderCatalogRpc,
+  type ProviderCatalogEntry, type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import {
@@ -284,7 +284,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   );
   const baseline = await preview();
   assert.partialDeepStrictEqual(baseline.swarmMode, { enabled: false, active: false, expired: false });
-  const { swarmMode: _swarmMode, ...legacy } = baseline;
+  const { swarmMode: _swarmMode, catalogFresh: _fresh, catalogVersion: _version, ...legacy } = baseline;
   assert.deepEqual(previewCommanderPromptRpc.output.parse(legacy), legacy);
   assert.partialDeepStrictEqual((await workspace()).swarmMode, { enabled: false, active: false, expired: false });
   const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: 2, multiplier: 4 });
@@ -292,6 +292,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   const state = await workspace();
   assert.deepEqual(state.swarmMode, { ...swarmMode, active: true, expired: false, remainingMs: 7_200_000 });
   assert.equal(state.activePreset.members[0].maxConcurrency, 2);
+  assert.equal(Object.hasOwn(state, "swarmCapacity"), false);
   assert.partialDeepStrictEqual(state.resolvedMembers[0], {
     baseMaxConcurrency: 2, maxConcurrency: 8, runningCount: 3, idleCount: 1, availableSlots: 5,
   });
@@ -303,9 +304,9 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   const draft = await preview({ swarmMode: { enabled: true, concurrencyMode: "target", targetConcurrency: 128, durationHours: null } });
   assert.deepEqual(draft.swarmMode, {
     enabled: true, active: true, expired: false, concurrencyMode: "target", multiplier: 4, targetConcurrency: 128,
-    durationHours: null, activatedAt: null, expiresAt: null, remainingMs: null,
+    providers: [], providerPolicy: "filter", durationHours: null, activatedAt: null, expiresAt: null, remainingMs: null,
   });
-  assert.match(draft.commanderPrompt, /backend 并行 128[\s\S]*目标 128，手动关闭/);
+  assert.match(draft.commanderPrompt, /backend 并行 128[\s\S]*总上限 128，手动关闭/);
   assert.partialDeepStrictEqual(draft.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 128 });
   assert.equal(previewCommanderPromptRpc.input.safeParse({ swarmMode: { targetConcurrency: 129 } }).success, false);
   t.mock.timers.tick(7_200_000);
@@ -319,12 +320,521 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   assert.equal((await workspace()).resolvedMembers[0].availableSlots, undefined);
 });
 
+test("workspace Swarm target counts direct foreground children across presets and fails closed on an unreadable scan", async () => {
+  const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+  const child = { ...root, labels: { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "qa" } };
+  const entries = [
+    root, { ...child, id: "busy" }, { ...child, id: "ready", status: "idle" },
+    { ...child, id: "retired", workspaceId: "elsewhere", status: "initializing",
+      labels: { ...child.labels, [LABEL_KEYS.role]: "old-role", [LABEL_KEYS.preset]: "previous" } },
+    { ...child, id: "background", background: true },
+    { ...child, id: "other", labels: { ...child.labels, [PARENT_AGENT_ID_LABEL]: "another" } },
+  ].map(agent => ({ agent }));
+  let fail = false;
+  const paseo = { agents: { list: async (options: HostAgentListOptions) => {
+    if (fail && options.filter?.labels) throw new Error("child listing unavailable");
+    return { entries, pageInfo: { nextCursor: null } };
+  } } } as unknown as HostPaseoApi;
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, concurrencyMode: "target", targetConcurrency: 128,
+  });
+  const read = async (id = agentId) => getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
+    { agentId: id, workspaceId: root.workspaceId }, paseo, { ...DEFAULT_TEAM_SETTINGS, swarmMode }, homeDir,
+  ));
+  const state = await read();
+  assert.deepEqual(state.swarmCapacity, {
+    totalCap: 128, totalRunning: 2, totalIdle: 1, totalAvailableSlots: 126, capacityKnown: true,
+  });
+  assert.ok(state.resolvedMembers.every(member => member.availableSlots === 126));
+  assert.equal(Object.hasOwn(await read("busy"), "swarmCapacity"), false);
+  fail = true;
+  const unknown = await read();
+  assert.deepEqual(unknown.swarmCapacity, {
+    totalCap: 128, totalRunning: 0, totalIdle: 0, totalAvailableSlots: 0, capacityKnown: false,
+  });
+  assert.ok(unknown.resolvedMembers.every(member => member.availableSlots === undefined));
+});
+
+test("workspace and roster count untagged external children in the shared pool but exclude nested Commander trees", async () => {
+  const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+  const parent = { [PARENT_AGENT_ID_LABEL]: agentId };
+  const backend = { ...root, id: "backend", labels: { ...parent, [LABEL_KEYS.role]: "backend" } };
+  const entries = [
+    root, backend,
+    { ...backend, id: "retired", labels: { ...parent, [LABEL_KEYS.role]: "old-role", [LABEL_KEYS.preset]: "old-preset" } },
+    { ...root, id: "untagged", labels: parent, workspaceId: "worktree", cwd: cwd + "-worktree", status: "initializing" },
+    { ...root, id: "nested", labels: { ...parent, [LABEL_KEYS.kind]: "commander" } },
+    { ...backend, id: "nested-child", labels: { ...backend.labels, [PARENT_AGENT_ID_LABEL]: "nested" } },
+    { ...backend, id: "background", background: true }, { ...backend, id: "archived", archivedAt: recordedAt },
+    { ...backend, id: "closed", status: "closed" },
+  ].map(agent => ({ agent }));
+  const paseo = { agents: {
+    ref: () => ({ refresh: async () => ({ agent: root }) }),
+    list: async () => ({ entries, pageInfo: { nextCursor: null } }),
+  } } as unknown as HostPaseoApi;
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, concurrencyMode: "target", targetConcurrency: 3,
+  });
+  const values = { ...DEFAULT_TEAM_SETTINGS, swarmMode };
+  const state = getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
+    { agentId, workspaceId: root.workspaceId }, paseo, values, homeDir,
+  ));
+  const roster = await createRosterTool(() => values, homeDir).execute({}, {
+    agent: root, notifications, paseo, signal: new AbortController().signal,
+  });
+  const snapshot = extractEmbeddedRosterOutput(roster).snapshot;
+  assert.ok(snapshot);
+  const full = { totalCap: 3, totalRunning: 3, totalIdle: 0, totalAvailableSlots: 0, capacityKnown: true };
+  assert.deepEqual(state.swarmCapacity, full);
+  assert.deepEqual(snapshot.swarmCapacity, full);
+  assert.match(roster.text ?? "", /运行中 3\/3 · 待命 0 · 剩余总槽位 0/);
+  assert.partialDeepStrictEqual(state.agents.find(agent => agent.agentId === "untagged"),
+    { roleId: null, isExternalWorktree: true, status: "initializing" });
+  assert.deepEqual(snapshot.agents.map(agent => agent.agentId), ["backend", "retired"]);
+  assert.ok(roster.structuredContent && !Object.hasOwn(roster.structuredContent, "poolAgents"));
+  for (const members of [state.resolvedMembers, snapshot.members]) {
+    assert.ok(members.every(member => member.availableSlots === 0));
+    for (const member of members) assert.equal(member.runningCount, member.roleId === "backend" ? 1 : 0);
+  }
+});
+
+test("workspace and roster keep role conflicts out of backend counts while sharing Swarm slots", async () => {
+  const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+  const labels = { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "backend", [LABEL_KEYS.kind]: "commander" };
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const members = preset.members.map(member => member.roleId === "backend" ? { ...member, maxConcurrency: 1 } : member);
+  for (const enabled of [false, true]) {
+    const swarmMode = buildSwarmModeTogglePatch(undefined, enabled, {
+      concurrencyMode: "target", targetConcurrency: 2, durationHours: null,
+    });
+    const values = { ...DEFAULT_TEAM_SETTINGS, presets: [{ ...preset, members }], swarmMode };
+    const conflicts = (enabled ? ["running"] : ["running", "idle"]).map(status => ({ ...root, labels, status, id: status }));
+    const paseo = { agents: {
+      ref: () => ({ refresh: async () => ({ agent: root }) }),
+      list: async () => ({ entries: [root, ...conflicts].map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+    } } as unknown as HostPaseoApi;
+    const state = getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
+      { agentId, workspaceId: root.workspaceId }, paseo, values, homeDir,
+    ));
+    const roster = await createRosterTool(() => values, homeDir).execute({}, {
+      agent: root, notifications, paseo, signal: new AbortController().signal,
+    });
+    const snapshot = extractEmbeddedRosterOutput(roster).snapshot;
+    assert.ok(snapshot);
+    assert.deepEqual(snapshot.agents, []);
+    assert.equal(state.agents.filter(view => view.sessionKind === "conflict" && view.roleId === "backend").length, conflicts.length);
+    for (const rows of [state.resolvedMembers, snapshot.members]) {
+      assert.partialDeepStrictEqual(rows.find(member => member.roleId === "backend"), {
+        maxConcurrency: enabled ? 2 : 1, runningCount: 0, idleCount: 0, availableSlots: 1,
+      });
+    }
+    const expected = enabled
+      ? { totalCap: 2, totalRunning: 1, totalIdle: 0, totalAvailableSlots: 1, capacityKnown: true }
+      : undefined;
+    assert.deepEqual(state.swarmCapacity, expected);
+    assert.deepEqual(snapshot.swarmCapacity, expected);
+  }
+});
+
+test("roster tool, live fallback and recorded history share the timed target's ISO deadline", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(recordedAt) });
+  const root = commanderSnapshot(agentId, cwd);
+  const paseo = { agents: {
+    ref: () => ({ refresh: async () => ({ agent: root }) }),
+    list: async () => ({ entries: [], pageInfo: { nextCursor: null } }),
+  } } as unknown as HostPaseoApi;
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { concurrencyMode: "target", durationHours: 2 });
+  const getSettings = () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode });
+  const history = createRosterHistory();
+  const tool = createRosterTool(getSettings, homeDir, undefined, history);
+  const result = await tool.execute({}, { agent: root, notifications, paseo, signal: new AbortController().signal });
+  const swarmExpiresAt = "2026-12-01T12:00:00.000Z";
+  assert.partialDeepStrictEqual(result.structuredContent, { swarmExpiresAt });
+  assert.equal(extractEmbeddedRosterOutput(result).snapshot?.swarmExpiresAt, swarmExpiresAt);
+  const detail = async (timestamp?: string) => getRosterCallDetailRpc.output.parse(await handleRosterCallDetail(
+    { agentId, timestamp }, paseo, { ...settings, getSettings }, homeDir, undefined, history,
+  ));
+  assert.partialDeepStrictEqual(await detail(), { source: "live-fallback", snapshot: { swarmExpiresAt } });
+  t.mock.timers.tick(7_200_000);
+  const expired = await detail();
+  assert.ok(expired.snapshot && !Object.hasOwn(expired.snapshot, "swarmExpiresAt") && !Object.hasOwn(expired.snapshot, "swarmCapacity"));
+  assert.partialDeepStrictEqual(await detail(recordedAt), { source: "recorded", snapshot: { swarmExpiresAt } });
+});
+
 function pauseHostRead() {
   let start!: () => void, resume!: () => void;
   const started = new Promise<void>(resolve => { start = resolve; });
   const pending = new Promise<void>(resolve => { resume = resolve; });
   return { started, resume, wait() { start(); return pending; } };
 }
+
+const swarmCatalog: ProviderCatalogEntry[] = [
+  {
+    provider: "codex", label: "Codex", enabled: true, status: "ready", defaultModeId: "plan", modes: [], controls: [],
+    models: [{ id: "gpt-6.3-astra", label: "Astra", thinkingOptions: [] }],
+  },
+  {
+    provider: "antigravity", label: "Antigravity", enabled: true, status: "ready", defaultModeId: null, modes: [], controls: [],
+    models: [{ id: "gemini-4-neon", label: "Neon", thinkingOptions: [] }],
+  },
+];
+
+function swarmCatalogHost() {
+  const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+  let invalidate!: () => void;
+  const host = {
+    read: async () => swarmCatalog,
+    invalidate: () => invalidate(),
+    root,
+    paseo: {
+      providers: {
+        subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+        refresh: async () => ({ acknowledged: true }),
+        snapshot: async () => ({ entries: await host.read(), generatedAt: recordedAt }),
+        listControls: async () => ({ controls: [] }),
+      },
+      agents: {
+        list: async () => ({ entries: [{ agent: root }], pageInfo: { nextCursor: null } }),
+        ref: () => ({ refresh: async () => ({ agent: root }) }),
+      },
+    } as unknown as HostPaseoApi,
+  };
+  return host;
+}
+
+test("catalog and preview RPCs share committed versions across consecutive refreshes in the same millisecond", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(recordedAt) });
+  const { paseo } = swarmCatalogHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, cache);
+  for (const catalogVersion of ["0:1", "0:2"]) {
+    const catalog = getProviderCatalogRpc.output.parse(
+      await handlers.get(getProviderCatalogRpc.name)!({ cwd, refresh: true }, { paseo }),
+    );
+    const preview = previewCommanderPromptRpc.output.parse(
+      await handlers.get(previewCommanderPromptRpc.name)!({ cwd: "~/project//" }, { paseo }),
+    );
+    assert.partialDeepStrictEqual(catalog, { fetchedAt: recordedAt, catalogFresh: true, catalogVersion });
+    assert.partialDeepStrictEqual(preview, { catalogFresh: true, catalogVersion });
+  }
+});
+
+test("catalog and preview RPCs return null versions when their reads are invalidated in flight", async (t) => {
+  const host = swarmCatalogHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, cache);
+  const handle = handlers.get(getProviderCatalogRpc.name)!;
+  const read = async () => getProviderCatalogRpc.output.parse(await handle({ cwd, refresh: true }, { paseo: host.paseo }));
+  const scan = pauseHostRead();
+  host.read = async () => { await scan.wait(); return swarmCatalog; };
+  const pending = read();
+  await scan.started;
+  host.invalidate();
+  scan.resume();
+  const stale = await pending;
+  assert.partialDeepStrictEqual(stale, { catalogFresh: false, catalogVersion: null });
+  assert.equal(stale.providers[0].provider, "codex");
+  assert.deepEqual(cache.getCachedProviders(cwd), []);
+  const current = await read();
+  assert.partialDeepStrictEqual(current, { catalogFresh: true, catalogVersion: "1:1" });
+  assert.deepEqual(current.providers, cache.getCachedProviders(cwd));
+
+  host.invalidate();
+  const previewScan = pauseHostRead();
+  host.read = async () => { await previewScan.wait(); return swarmCatalog; };
+  const pendingPreview = handlers.get(previewCommanderPromptRpc.name)!({ cwd }, { paseo: host.paseo });
+  await previewScan.started;
+  host.invalidate();
+  previewScan.resume();
+  const preview = previewCommanderPromptRpc.output.parse(await pendingPreview);
+  assert.partialDeepStrictEqual(preview, { catalogFresh: false, catalogVersion: null });
+});
+
+test("superseded reads adopt the committed snapshot and only replacements in the same directory revoke freshness", async (t) => {
+  const host = swarmCatalogHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const scan = pauseHostRead();
+  host.read = async () => { await scan.wait(); return swarmCatalog; };
+  const pending = cache.ensureFreshDetailed(host.paseo, { cwd });
+  await scan.started;
+  host.read = async () => [swarmCatalog[1]];
+  const committed = await cache.refreshDetailed(host.paseo, { cwd, forceRefresh: true });
+  scan.resume();
+  const read = await pending;
+  assert.equal(read.providers, committed.providers);
+  assert.equal(read.fresh, true);
+  assert.equal(read.unchanged, true);
+  assert.equal(read.version, committed.version);
+
+  await cache.refresh(host.paseo, { cwd: "/other", forceRefresh: true });
+  assert.equal(read.fresh, true);
+  assert.equal(read.version, "0:1");
+  await cache.refresh(host.paseo, { cwd: "~/project//", forceRefresh: true });
+  assert.equal(read.fresh, false);
+  assert.equal(read.unchanged, false);
+  assert.equal(read.version, null);
+  assert.equal(committed.version, null);
+});
+
+test("catalog reads distinguish a cached fallback from the current epoch across timeouts and in-flight invalidations", async (t) => {
+  const host = swarmCatalogHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const read = (timeoutMs?: number) => cache.ensureFreshDetailed(host.paseo, { cwd, timeoutMs });
+  const initial = await read();
+  assert.equal(initial.fresh, true);
+  assert.equal(initial.providers[0].provider, "codex");
+  const current = { providers: initial.providers, fresh: true, version: "0:1" };
+  assert.deepEqual(await read(), current);
+
+  const force = pauseHostRead();
+  host.read = async () => { await force.wait(); return swarmCatalog; };
+  const refreshing = cache.refresh(host.paseo, { cwd, forceRefresh: true });
+  await force.started;
+  assert.deepEqual(await read(1), current);
+  host.invalidate();
+  force.resume();
+  await refreshing;
+  assert.equal(initial.fresh, false);
+  assert.equal(initial.version, null);
+  const scan = pauseHostRead();
+  host.read = async () => { await scan.wait(); return [swarmCatalog[1]]; };
+  const pending = read();
+  await scan.started;
+  const fallback = { providers: initial.providers, fresh: false, version: null };
+  assert.deepEqual(await read(1), fallback);
+  assert.deepEqual(await cache.ensureFresh(host.paseo, { cwd, timeoutMs: 1 }), initial.providers);
+  host.invalidate();
+  scan.resume();
+  assert.deepEqual(await pending, fallback);
+  assert.equal(cache.getCachedProviders(cwd), initial.providers);
+  host.read = async () => { throw new Error("catalog unavailable"); };
+  assert.deepEqual(await read(), fallback);
+  host.read = async () => [swarmCatalog[1]];
+  const recovered = await read();
+  assert.equal(recovered.fresh, true);
+  assert.equal(recovered.version, "2:2");
+  assert.deepEqual(recovered.providers.map(entry => entry.provider), ["antigravity"]);
+});
+
+for (const providerPolicy of ["filter", "override"] as const) {
+  test(`stale provider snapshots preserve explicit models but never authorize ${providerPolicy} in workspace, preview or roster`, async (t) => {
+    const host = swarmCatalogHost();
+    const { root, paseo } = host;
+    const catalog = createProviderCatalogCache(homeDir);
+    t.after(() => catalog.dispose());
+    const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+    const members = preset.members.slice(0, 2).map((member, i) => ({
+      ...member, provider: swarmCatalog[i].provider, model: swarmCatalog[i].models[0].id,
+    }));
+    const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], providerPolicy, concurrencyMode: "target", targetConcurrency: 8, durationHours: null });
+    const values = { ...DEFAULT_TEAM_SETTINGS, swarmMode, presets: [{ ...preset, members }] };
+    const handlers = registeredHandlers(undefined, undefined, () => values, catalog);
+    const preview = async () => previewCommanderPromptRpc.output.parse(
+      await handlers.get(previewCommanderPromptRpc.name)!({ cwd }, { paseo }),
+    );
+    const workspace = async () => getWorkspaceTeamStateRpc.output.parse(
+      await handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId, agentId }, { paseo }),
+    );
+    const warm = await preview();
+    assert.equal(warm.resolvedMembers[0].maxConcurrency, 8);
+    assert.equal(warm.resolvedMembers[1].maxConcurrency, providerPolicy === "override" ? 8 : 2);
+    assert.partialDeepStrictEqual(await workspace(), {
+      catalogFresh: true, catalogVersion: "0:1", swarmCapacity: { totalCap: 8 },
+    });
+    host.invalidate();
+    host.read = async () => { throw new Error("catalog unavailable"); };
+    const stale = await preview();
+    const panel = await workspace();
+    assert.partialDeepStrictEqual(panel, { catalogFresh: false, catalogVersion: null });
+    const roster = await createRosterTool(() => values, homeDir, catalog).execute({}, {
+      notifications, agent: root, paseo, signal: new AbortController().signal,
+    });
+    const snapshot = extractEmbeddedRosterOutput(roster).snapshot;
+    const detail = await handleRosterCallDetail({ agentId }, paseo, { ...settings, getSettings: () => values }, homeDir, catalog);
+    assert.ok(snapshot && detail.snapshot);
+    for (const output of [panel, snapshot, detail.snapshot, roster.structuredContent]) {
+      assert.ok(output && !Object.hasOwn(output, "swarmCapacity"));
+    }
+    for (const rows of [stale.resolvedMembers, panel.resolvedMembers, snapshot.members, detail.snapshot.members]) {
+      assert.partialDeepStrictEqual(rows[0], { provider: "codex", model: "gpt-6.3-astra", status: "explicit", maxConcurrency: 2 });
+      assert.partialDeepStrictEqual(rows[1], { provider: "antigravity", model: "gemini-4-neon", status: "explicit", maxConcurrency: 2 });
+      assert.ok(rows.every(item => !Object.hasOwn(item, "swarmProviderVerified") && !Object.hasOwn(item, "swarmProviderOverridden")));
+    }
+    assert.equal(panel.resolvedMembers[0].availableSlots, 2);
+    assert.equal(snapshot.members[0].availableSlots, 2);
+    for (const text of [stale.commanderPrompt, roster.text ?? ""]) {
+      assert.doesNotMatch(text, /已将非|Swarm\s*临时切至|Swarm 生效|共享总池|Swarm 总并发/);
+      if (providerPolicy === "override") assert.match(text, /当前目录未确认可用 codex 模型，暂保持原模型与常规上限/);
+    }
+    host.read = async () => swarmCatalog;
+    assert.partialDeepStrictEqual(await workspace(), {
+      catalogFresh: true, catalogVersion: "1:2", swarmCapacity: { totalCap: 8 },
+    });
+  });
+}
+
+test("uncached workspace and preview RPCs use direct provider reads and handle host failure", async () => {
+  const host = swarmCatalogHost();
+  const { root, paseo } = host;
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], durationHours: null });
+  const handlers = registeredHandlers(undefined, undefined, () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }));
+  const limits = async () => {
+    const preview = previewCommanderPromptRpc.output.parse(await handlers.get(previewCommanderPromptRpc.name)!({ cwd }, { paseo }));
+    const state = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!(
+      { workspaceId: root.workspaceId, agentId }, { paseo },
+    ));
+    return [preview, state].map(output => output.resolvedMembers[0].maxConcurrency);
+  };
+  assert.deepEqual(await limits(), [8, 8]);
+  host.read = async () => { throw new Error("catalog unavailable"); };
+  assert.deepEqual(await limits(), [2, 2]);
+});
+
+test("registered workspace and preview RPCs resolve the selected provider after async reads and respect draft scope", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(recordedAt) });
+  const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+  const child = {
+    ...root, id: "front", provider: "antigravity", model: "gemini-4-neon",
+    labels: { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "frontend" },
+  };
+  const filter = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], durationHours: 2 });
+  const override = { ...filter, providerPolicy: "override" as const };
+  let values = { ...DEFAULT_TEAM_SETTINGS, swarmMode: filter };
+  let duringQueue: (() => void) | undefined;
+  const paseo = { agents: {
+    list: async () => ({ entries: [{ agent: root }, { agent: child }], pageInfo: { nextCursor: null } }),
+    ref: (id: string) => ({
+      refresh: async () => ({ agent: id === agentId ? root : child }),
+      queue: { list: async () => { duringQueue?.(); return { held: false, items: [] }; } },
+    }),
+  } } as unknown as HostPaseoApi;
+  const catalog = createProviderCatalogCache(homeDir);
+  t.after(() => catalog.dispose());
+  catalog.ensureFreshDetailed = async () => ({ providers: swarmCatalog, fresh: true });
+  const handlers = registeredHandlers(undefined, undefined, () => values, catalog);
+  const workspace = async () => getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!(
+    { workspaceId: root.workspaceId, agentId }, { paseo },
+  ));
+  const preview = async (input: unknown = {}) => previewCommanderPromptRpc.output.parse(
+    await handlers.get(previewCommanderPromptRpc.name)!(previewCommanderPromptRpc.input.parse(input), { paseo }),
+  );
+  const filtered = await workspace();
+  assert.partialDeepStrictEqual(filtered.resolvedMembers[0], { provider: "codex", swarmProviderVerified: true, maxConcurrency: 8 });
+  assert.partialDeepStrictEqual(filtered.resolvedMembers[1], { provider: "antigravity", maxConcurrency: 2, availableSlots: 1 });
+  assert.equal(filtered.agents[1].syncStatus, "in-sync");
+  duringQueue = () => { values = { ...values, swarmMode: override }; };
+  const switched = await workspace();
+  assert.partialDeepStrictEqual(switched.swarmMode, { active: true, providers: ["codex"], providerPolicy: "override" });
+  assert.partialDeepStrictEqual(switched.resolvedMembers[1], {
+    provider: "codex", model: "gpt-6.3-astra", swarmProviderVerified: true, swarmProviderOverridden: true, maxConcurrency: 8, availableSlots: 7,
+  });
+  assert.partialDeepStrictEqual(switched.agents[1], { syncStatus: "replace-provider", targetProviderModel: "codex/gpt-6.3-astra" });
+  assert.deepEqual(switched.activePreset, filtered.activePreset);
+  values = { ...values, swarmMode: filter };
+  const scan = pauseHostRead();
+  catalog.ensureFreshDetailed = async () => { await scan.wait(); return { providers: swarmCatalog, fresh: true }; };
+  const live = preview();
+  const draft = preview({ swarmMode: filter });
+  await scan.started;
+  values = { ...values, swarmMode: override };
+  scan.resume();
+  const current = await live;
+  assert.match(current.commanderPrompt, /frontend 并行 8.*Swarm临时切至codex/);
+  assert.partialDeepStrictEqual(current.resolvedMembers[1], { provider: "codex", swarmProviderOverridden: true });
+  const explicit = await draft;
+  assert.match(explicit.commanderPrompt, /frontend 并行 2[\s\S]*仅限提供商：codex/);
+  assert.equal(Object.hasOwn(explicit.resolvedMembers[1], "swarmProviderOverridden"), false);
+  assert.equal(previewCommanderPromptRpc.input.safeParse({ swarmMode: { providers: ["auto"] } }).success, false);
+  t.mock.timers.tick(7_200_000 - 1);
+  duringQueue = () => t.mock.timers.tick(1);
+  const expired = await workspace();
+  assert.equal(expired.swarmMode?.expired, true);
+  assert.deepEqual(expired.resolvedMembers[1], filtered.resolvedMembers[1]);
+  assert.equal(expired.agents[1].syncStatus, "in-sync");
+  assert.doesNotMatch((await preview()).commanderPrompt, /Swarm/);
+});
+
+test("workspace sync flags compare each child's actual and base plans under its own Commander", async () => {
+  const codex = { provider: "codex", model: "gpt-6.3-astra" };
+  const antigravity = { provider: "antigravity", model: "gemini-4-neon" };
+  const [base] = DEFAULT_TEAM_SETTINGS.presets;
+  const preset = TeamPresetSchema.parse({ ...base, members: base.members.map(member =>
+    member.roleId === "advisor" ? { ...member, ...codex, additionalModels: [antigravity] } : member) });
+  const root = (id: string, frontend: typeof codex) => ({
+    ...commanderSnapshot(id, cwd), model: null, currentModeId: null, updatedAt: recordedAt,
+    metadata: { [METADATA_KEYS.memberOverrides]: { frontend } },
+  });
+  const first = root("A", codex);
+  const second = root("B", antigravity);
+  const child = (id: string, parentId: string, spec: typeof codex, role = "Frontend") => ({
+    ...commanderSnapshot(id, cwd), ...spec, currentModeId: null, updatedAt: recordedAt,
+    labels: { [PARENT_AGENT_ID_LABEL]: parentId, [LABEL_KEYS.role]: role },
+  });
+  const entries = [
+    first, second, child("A-front", "A", { ...codex, model: "old" }), child("B-front", "B", antigravity),
+    child("A-current", "A", codex), child("A-pool", "A", antigravity, "advisor"),
+    child("A-primary", "A", { ...codex, model: "old" }, "advisor"), child("unknown", "B", codex, "removed"),
+  ].map(agent => ({ agent }));
+  const paseo = { agents: { list: async () => ({ entries, pageInfo: { nextCursor: null } }) } } as unknown as HostPaseoApi;
+  const panel = async (providerPolicy: "override" | "filter") => {
+    const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], providerPolicy, durationHours: null });
+    return getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
+      { workspaceId: "workspace" }, paseo, { ...DEFAULT_TEAM_SETTINGS, presets: [preset], swarmMode }, homeDir, swarmCatalog,
+    ));
+  };
+  const multiple = await panel("override");
+  assert.equal(multiple.activeCommanderId, null);
+  const row = (id: string) => multiple.agents.find(item => item.agentId === id);
+  assert.partialDeepStrictEqual(row("A-front"), { parentAgentId: "A", syncStatus: "update-in-place", swarmSyncAffected: false });
+  assert.partialDeepStrictEqual(row("B-front"), {
+    parentAgentId: "B", syncStatus: "replace-provider", targetProviderModel: "codex/gpt-6.3-astra", swarmSyncAffected: true,
+  });
+  const filtered = await panel("filter");
+  const baseRow = (id: string) => filtered.agents.find(item => item.agentId === id);
+  assert.equal(baseRow("A-pool")?.syncStatus, "in-sync");
+  assert.partialDeepStrictEqual(row("A-pool"), {
+    syncStatus: "replace-provider", targetProviderModel: "codex/gpt-6.3-astra", swarmSyncAffected: true,
+  });
+  assert.partialDeepStrictEqual(baseRow("A-primary"), {
+    syncStatus: "update-in-place", targetProviderModel: "codex/gpt-6.3-astra",
+  });
+  assert.deepEqual(row("A-primary"), { ...baseRow("A-primary"), swarmSyncAffected: false });
+  assert.equal(row("A-current")?.syncStatus, "in-sync");
+  assert.equal(row("unknown")?.syncStatus, "unresolved");
+  for (const id of ["A", "B", "A-current", "unknown"]) assert.equal(Object.hasOwn(row(id)!, "swarmSyncAffected"), false);
+  assert.ok(filtered.agents.every(item => !Object.hasOwn(item, "swarmSyncAffected")));
+});
+
+test("workspace plans for every Commander use the final Swarm selection even when catalogs resolve at different times", async () => {
+  const entries = ["first", "second"].flatMap(id => {
+    const root = { ...commanderSnapshot(id, `${cwd}/${id}`), model: null, currentModeId: null, updatedAt: recordedAt };
+    const child = {
+      ...root, id: `${id}-child`, provider: "antigravity", model: "gemini-4-neon",
+      labels: { [PARENT_AGENT_ID_LABEL]: id, [LABEL_KEYS.role]: "frontend" },
+    };
+    return [{ agent: root }, { agent: child }];
+  });
+  const paseo = { agents: { list: async () => ({ entries, pageInfo: { nextCursor: null } }) } } as unknown as HostPaseoApi;
+  const scan = pauseHostRead();
+  let swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: null, providers: ["codex"] });
+  const pending = handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }),
+    homeDir, async (directory) => {
+      if (directory === `${cwd}/second`) await scan.wait();
+      return swarmCatalog;
+    });
+  await scan.started;
+  swarmMode = { ...swarmMode, providerPolicy: "override" };
+  scan.resume();
+  const result = getWorkspaceTeamStateRpc.output.parse(await pending);
+  assert.equal(result.activeCommanderId, null);
+  assert.equal(result.resolvedMembers[1].swarmProviderOverridden, true);
+  assert.deepEqual(result.agents.filter(agent => agent.parentAgentId).map(agent => agent.targetProviderModel),
+    ["codex/gpt-6.3-astra", "codex/gpt-6.3-astra"]);
+});
 
 for (const rpc of [getRosterCallDetailRpc, getWorkspaceTeamStateRpc]) {
   test(`${rpc.name} restores base slots when Swarm is disabled during the last queue read`, async () => {
@@ -499,6 +1009,61 @@ test("archive RPC scopes by parent, deduplicates pages and keeps one matching id
       assert.ok(filter?.statuses?.includes("closed"));
     }
   }
+});
+
+test("host-wide archive RPC rereads settings and replans only idle children of affected commanders", async (t) => {
+  const initial = buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, providers: ["codex"], providerPolicy: "override",
+  });
+  let values = { ...DEFAULT_TEAM_SETTINGS, swarmMode: initial };
+  const catalog = createProviderCatalogCache(homeDir);
+  t.after(() => catalog.dispose());
+  catalog.ensureFreshDetailed = async () => ({
+    fresh: true,
+    providers: [swarmCatalog[0], { ...swarmCatalog[1], provider: "claude", models: [{ id: "sonnet", label: "Sonnet", thinkingOptions: [] }] }],
+  });
+  const root = {
+    ...commanderSnapshot(agentId, cwd),
+    metadata: { [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "sonnet" } } },
+  };
+  const regular = {
+    ...commanderSnapshot("regular", cwd), status: "idle", provider: "claude", model: "sonnet", updatedAt: recordedAt,
+    labels: { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "backend" },
+  };
+  const directory = [
+    root, regular, { ...regular, id: "temporary", provider: "codex", model: "gpt-6.3-astra" },
+    // The host keeps returning this older idle session even after the first batch archives it.
+    { ...regular, id: "surplus", provider: "codex", model: "gpt-6.3-astra", updatedAt: "2026-11-01" },
+    { ...regular, id: "closed", status: "closed" }, { ...regular, id: "busy", status: "running" },
+    { ...regular, id: "branch", workspaceId: "external" },
+    commanderSnapshot("unaffected", cwd),
+    { ...regular, id: "other", labels: { ...regular.labels, [PARENT_AGENT_ID_LABEL]: "unaffected" } },
+  ];
+  const archived: string[] = [];
+  const replanned: string[] = [];
+  let refreshes = 0;
+  const paseo = { agents: {
+    list: async ({ filter }: HostAgentListOptions) => {
+      const parent = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+      if (parent && filter?.statuses?.length === 1 && filter.statuses[0] === "idle") replanned.push(parent);
+      return { entries: directory.map(agent => ({ agent })), pageInfo: { nextCursor: null } };
+    },
+    ref: (id: string) => ({
+      refresh: async () => {
+        if (id === "regular" && ++refreshes === 2) values = { ...values, swarmMode: buildSwarmModeTogglePatch(initial, false) };
+        return { agent: directory.find(item => item.id === id) };
+      },
+      archive: async () => { archived.push(id); },
+    }),
+  } } as unknown as HostPaseoApi;
+  const rpc = archiveStaleSubagentsRpc;
+  const handler = registeredHandlers(undefined, undefined, () => values, catalog).get(rpc.name)!;
+  const result = rpc.output.parse(await handler({ includeAllCommanders: true }, { paseo }));
+  assert.deepEqual(replanned, [agentId]);
+  assert.deepEqual(archived.sort(), ["closed", "surplus", "temporary"]);
+  assert.deepEqual(result, {
+    ok: true, archivedCount: 3, keptWarmCount: 2, skippedBusyCount: 1, skippedWorktreeCount: 1, failedCount: 0, error: null,
+  });
 });
 
 test("archive RPC does not mutate a partial directory after a page failure", async () => {

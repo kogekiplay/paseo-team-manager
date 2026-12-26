@@ -766,4 +766,87 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.ok((en.get("memberModal.maxConcurrencyHint") ?? "").includes("1–128"));
     assert.ok((zhCN.get("memberModal.maxConcurrencyHint") ?? "").includes("1–128"));
   });
+
+  it("includes all v0.16.0 Swarm provider scope and policy keys in both locales", () => {
+    const v016Keys = [
+      "settings.orchestration.swarmProviderOverriddenBadge",
+      "settings.orchestration.swarmProviderOverriddenHint",
+      "settings.orchestration.swarmPoolTrimmedBadge",
+      "settings.orchestration.swarmPoolTrimmedHint",
+      "settings.swarm.providerScopeLabel",
+      "settings.swarm.providerScopeHint",
+      "settings.swarm.providerAllOption",
+      "settings.swarm.providerOfflineTag",
+      "settings.swarm.useAllProvidersToClearToast",
+      "settings.swarm.providerPolicyLabel",
+      "settings.swarm.providerPolicyFilter",
+      "settings.swarm.providerPolicyOverride",
+      "settings.swarm.providerPolicyFilterHint",
+      "settings.swarm.providerPolicyOverrideHint",
+      "panel.swarm.scopeUpdatedToast",
+      "panel.swarm.providerOverriddenBadge",
+      "panel.swarm.poolTrimmedBadge",
+      "panel.swarm.scopeToggleAction",
+      "panel.swarm.providerAllOption",
+      "panel.swarm.providerOfflineTag",
+      "panel.swarm.useAllProvidersHint",
+      "panel.swarm.useAllProvidersToClearToast",
+      "panel.swarm.loadingProvidersHint",
+      "panel.swarm.catalogLoadFailedHint",
+      "panel.swarm.retryProvidersAction",
+      "panel.swarm.expirySyncingModelHint",
+      "panel.swarm.expiryRefreshFailedHint",
+      "panel.swarm.refreshAfterExpiryAction",
+      "panel.swarm.providerPolicyFilter",
+      "panel.swarm.providerPolicyOverride",
+      "panel.swarm.providerPolicyFilterHint",
+      "panel.swarm.providerPolicyOverrideHint",
+      "rosterTimeline.swarmProviderOverriddenBadge",
+    ];
+    for (const key of v016Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+  });
+
+  it("includes v0.16.0 Wave 11 shared total team cap, total capacity badges, and Standby/待命 slot copy in both locales", () => {
+    const wave11Keys = [
+      "panel.swarm.totalCapacityBadge",
+      "panel.swarm.totalCapacityUnknownBadge",
+      "rosterTimeline.swarmTotalCapacityBadge",
+      "rosterTimeline.swarmTotalCapacityUnknownBadge",
+    ];
+    for (const key of wave11Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+
+    // Slot summary badges use 待命 / Standby while single-agent idle status stays 空闲 / Idle
+    assert.equal(zhCN.get("panel.slotSummaryBadge"), "运行 {{running}}/{{max}} · 待命 {{idle}}");
+    assert.equal(en.get("panel.slotSummaryBadge"), "Running {{running}}/{{max}} · Standby {{idle}}");
+    assert.equal(zhCN.get("panel.roleGroupSlots"), "运行 {{running}} · 待命 {{idle}}");
+    assert.equal(en.get("panel.roleGroupSlots"), "Running {{running}} · Standby {{idle}}");
+    assert.equal(zhCN.get("rosterTimeline.slotSummaryBadge"), "运行 {{running}}/{{max}} · 待命 {{idle}}");
+    assert.equal(en.get("rosterTimeline.slotSummaryBadge"), "Running {{running}}/{{max}} · Standby {{idle}}");
+    assert.equal(zhCN.get("rosterTimeline.slotSummaryUnknownBadge"), "上限 {{max}} · 占用未知");
+    assert.equal(en.get("rosterTimeline.slotSummaryUnknownBadge"), "Cap {{max}} · Usage unknown");
+    assert.equal(zhCN.get("panel.agentStatuses.idle"), "空闲");
+    assert.equal(en.get("panel.agentStatuses.idle"), "Idle");
+
+    // Swarm target mode uses Total team cap / 全团队总上限 and keeps {{max}} placeholder
+    assert.equal(zhCN.get("settings.swarm.modeTarget"), "全团队总上限");
+    assert.equal(en.get("settings.swarm.modeTarget"), "Total team cap");
+    assert.equal(zhCN.get("settings.swarm.strategyTargetShort"), "总上限 {{target}}");
+    assert.equal(en.get("settings.swarm.strategyTargetShort"), "Total cap {{target}}");
+    assert.equal(zhCN.get("panel.swarm.strategyTargetShort"), "总上限 {{target}}");
+    assert.equal(en.get("panel.swarm.strategyTargetShort"), "Total cap {{target}}");
+    assert.ok((zhCN.get("settings.swarm.targetLabel") ?? "").includes("{{max}}"));
+    assert.ok((en.get("settings.swarm.targetLabel") ?? "").includes("{{max}}"));
+    assert.ok((zhCN.get("settings.swarm.targetHint") ?? "").includes("总池"));
+    assert.ok((en.get("settings.swarm.targetHint") ?? "").includes("shared pool"));
+  });
 });

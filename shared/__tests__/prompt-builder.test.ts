@@ -8,6 +8,7 @@ import {
   buildCommanderPrompt, buildMemberCreateAgentParams, buildSubagentRolePrompt, resolveFreefallRoleTier, type DriftedSubagentPromptItem,
 } from "../prompt-builder.ts";
 import { applySessionMemberOverridesToPreset, createDefaultPresets } from "../settings.ts";
+import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../swarm-mode.ts";
 
 const catalog = [
   { provider: "codex", label: "Codex", enabled: true, status: "ready" as const, defaultModeId: "full-access", modes: [{ id: "full-access", label: "Full Access" }], models: [{ id: "auto/gpt-6.2-sol", label: "Sol", isDefault: true, thinkingOptions: [{ id: "xhigh", label: "XHigh", isDefault: true }] }], controls: [{ type: "select" as const, key: "service_tier", label: "Speed", choices: [{ value: "default", label: "Default" }] }] },
@@ -82,12 +83,23 @@ test("the DevOps pool adds exactly 117 characters to the single-model Commander 
   for (const astraSupportsMax of [false, true]) {
     const single = defaultCommander({ astraSupportsMax, withHelium: false }).prompt;
     const dual = defaultCommander({ astraSupportsMax }).prompt;
-    assert.equal(single.length, astraSupportsMax ? 2158 : 2059);
+    assert.match(single, /未用可选字段省略勿传null/);
+    assert.equal(single.length, astraSupportsMax ? 2160 : 2061);
     assert.ok(single.length <= (astraSupportsMax ? 2160 : 2100), `Commander prompt grew to ${single.length} characters`);
     assert.match(single, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium"/);
     assert.equal(dual.length - single.length, 117, `DevOps pool added ${dual.length - single.length} characters`);
     assert.match(dual, /运维与部署.*antigravity\/gemini-helium.*"thinkingOptionId":"high".*\n  .*\n  - 候选 2：.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium".*"service_tier":"default"/);
   }
+});
+
+test("Commander dispatch omits unused optional fields and shares a target across all running children", () => {
+  const [preset] = createDefaultPresets();
+  const swarmMode = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, {
+    concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
+  }));
+  const prompt = buildCommanderPrompt({ preset, swarmMode });
+  assert.match(prompt, /### 常驻团队成员\n`create_agent`.*未用可选字段省略勿传null/);
+  assert.match(prompt, /### Swarm 并行模式\n.*总上限 128.*本指挥下所有运行中子智能体合计≤128，范围内角色共享总池/);
 });
 
 test("default full-stack prompt lists four core roles, three on demand and both Advisor and DevOps pools", () => {
@@ -112,7 +124,7 @@ test("default full-stack prompt lists four core roles, three on demand and both 
     { "paseo-team-manager.role": "<roleId>", "paseo-team-manager.preset": "<presetId>" },
   ]);
   assert.ok(core.includes('title: "[<roleId>] 任务简述"'));
-  assert.ok(core.includes("[<roleId>] #2 任务简述"));
+  assert.ok(core.includes("（并行在]后加 #2）"));
   assert.equal(core.match(/paseo-team-manager\.role/g)?.length, 1);
   assert.deepEqual(Array.from(core.matchAll(/`(\{"provider":.+?\})`/g), ([, json]) => JSON.parse(json)), [
     { provider: "codex/gpt-6.3-astra", settings: { thinkingOptionId: "xhigh", features: { service_tier: "default" } } },
@@ -212,36 +224,36 @@ test("commander examples carry permission modes only for the explicitly selected
 test("seven dispatch rules preserve native tools, capacity, reuse, isolation, callbacks, cost and sync", () => {
   const { prompt } = defaultCommander();
   const [tools, capacity, reuse, isolation, callbacks, cost, sync] = prompt.split("### 调度与协作\n")[1].split("\n");
-  assert.match(tools, /宿主MCP.*Paseo.*延迟加载.*`call_mcp_tool\(ServerName="paseo", \.\.\.\)`.*勿臆造`mcp_paseo_\*`/);
+  assert.match(tools, /宿主MCP.*Paseo.*懒加载.*`call_mcp_tool\(ServerName="paseo",…\)`.*勿臆造`mcp_paseo_\*`/);
   assert.match(tools, /原生create_agent\/send_agent_prompt.*Subagents轨道与唤醒/);
 
-  assert.match(capacity, /以注入名册为准，勿查list_profiles。/);
-  assert.match(capacity, /派发\/复用前查 `team_get_roster`.*容量与同步计划/);
-  assert.match(capacity, /同角色跨模型\/worktree运行中（含initializing）\+本轮复用\+新建≤并行上限/);
+  assert.match(capacity, /按注入名册，勿查list_profiles。/);
+  assert.match(capacity, /派发\/复用前查`team_get_roster`.*容量与同步计划/);
+  assert.match(capacity, /同角色跨模型\/worktree运行中（含initializing）\+本轮复用\+新建≤上限/);
   assert.match(capacity, /超额等回调.*忙时禁派无关任务/);
 
   assert.match(reuse, /优先复用同提供方\/模型\/工作区idle.*每实例每批≤1项/);
   assert.match(reuse, /in-sync优先.*update-in-place空闲先update_agent/);
   assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿1:1克隆.*用户选权限模式/);
   assert.match(reuse, /同模型并行用主模型.*idle不占槽.*每角色仅留最新1个健康idle。/);
-  assert.match(reuse, /多余、已合入worktree、closed用archive_agent归档。/);
+  assert.match(reuse, /多余\/已合入worktree\/closed用archive_agent。/);
   assert.match(reuse, /禁归档运行中.*下级指挥.*持桌面锁.*排队.*未合入worktree/);
   assert.doesNotMatch(prompt, /仅用户明示才归档|留旧会话/);
 
-  assert.match(isolation, /只读可共享并行/);
-  assert.match(isolation, /写仅限文件白名单互斥且构建\/依赖\/提交无冲突时共享.*禁子并发git commit或装依赖/);
-  assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用`create_workspace\(isolation: "worktree"\)`隔离.*指挥审查合入/);
+  assert.match(isolation, /只读共享并行/);
+  assert.match(isolation, /共享写须文件白名单互斥且构建\/依赖\/提交无冲突.*禁子并发git commit或装依赖/);
+  assert.match(isolation, /冲突.*测试锁.*方案竞争.*先用`create_workspace\(isolation:"worktree"\)`隔离，新分支传branchName勿传branch，基线baseBranch。指挥审查合入/);
 
   assert.match(callbacks, /仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。/);
   assert.match(callbacks, /同批连派即结束本轮等回调，禁轮询、反向订阅和回执。/);
   assert.match(callbacks, /忙时勿连发steer，目标作废或止损用interrupt。$/);
   assert.doesNotMatch(prompt, /notifyOnFinish/);
 
-  assert.match(cost, /名册首选\/备选.*禁擅用池外高成本模型/);
-  assert.match(cost, /单指挥高成本.*fable.*6\.0–6\.2或版本不明的astra.*默认并行≤1/);
-  assert.match(cost, /除非用户本轮明确点名.*仍受角色上限.*gpt-6\.3-astra起按角色上限/);
+  assert.match(cost, /名册主备.*禁擅用池外高成本模型/);
+  assert.match(cost, /单指挥fable、astra（6\.0–6\.2\/未知版）合计并行≤1/);
+  assert.match(cost, /用户本轮点名或gpt-6\.3-astra起按角色上限/);
 
-  assert.match(sync, /按用户要求.*team_update_member_model.*更新\/重置覆盖并同步.*忙则完成后同步.*重开有效/);
+  assert.match(sync, /按用户要求.*team_update_member_model.*更新\/重置覆盖并同步.*忙则完成后.*重开有效/);
 });
 
 test("commander can make small changes when configured and receives trimmed extra instructions", () => {
@@ -406,7 +418,7 @@ test("the commander shares discovery guidance across core roles when the catalog
   for (const caller of ["antigravity", undefined]) {
     const { resolved } = resolvePresetMembers(preset, [], caller);
     const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, cwd, workspaceId });
-    assert.equal(prompt.length, caller ? 1737 : 1718);
+    assert.equal(prompt.length, caller ? 1739 : 1720);
     assert.ok(prompt.length <= 1900, `Discovery prompt grew to ${prompt.length} characters`);
     const [core] = prompt.split("### 按需角色");
     assert.equal(core.match(/list_providers \/ list_models/g)?.length, 1);
@@ -519,16 +531,16 @@ test("the child reports completion through Paseo and never subscribes to the par
   assert.match(prompt, /不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。/);
 });
 
-test("Freefall off preserves v0.13.0 prompt bytes across all host platforms", () => {
-  const hashes = ["0a88dc5618ef3dcf38e1618b9c01272a4a41158e1bb2411205f65802d2968a5f",
-    "61dba078e7288b6a3fda4db3061727e702c2ba31b554dfc4a5d9544a7e6bd07a"];
+test("disabled Swarm and Freefall produce consistent v0.16.0 prompt bytes across all host platforms", () => {
+  const hashes = ["226814109ae63d1d659b2330fcd3bf13d7d4e80dd245829969a6c85092b46d38",
+    "55b7004b8bbfd59dcbcce58dca2a8347b30d01247530e9072e0350ec71aaafe5"];
   for (const [index, preset] of createDefaultPresets().entries()) {
     for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
       const commander = buildCommanderPrompt(args);
       const prompts = [commander, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
       const serialized = JSON.stringify(prompts);
-      assert.equal(Buffer.byteLength(serialized), [10364, 11930][index]);
+      assert.equal(Buffer.byteLength(serialized), [10340, 11906][index]);
       assert.equal(createHash("sha256").update(serialized).digest("hex"), hashes[index], hostPlatform);
     }
   }

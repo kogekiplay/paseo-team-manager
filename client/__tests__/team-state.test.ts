@@ -4424,3 +4424,67 @@ describe("v0.11.0 Wave 2B layout, tab, and commander auto-rename view-model help
     );
   });
 });
+
+describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
+  it("keeps OVERVIEW.md em-dash free and documents shared total team cap and Standby/待命 slot semantics", () => {
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+    );
+    const overviewEn = fs.readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8");
+    const overviewZh = fs.readFileSync(
+      path.join(repoRoot, "OVERVIEW.zh-CN.md"),
+      "utf8",
+    );
+
+    assert.equal(overviewEn.includes("—"), false, "OVERVIEW.md must not contain em-dash (—)");
+    assert.match(overviewEn, /Total team cap/);
+    assert.match(overviewEn, /Standby/);
+    assert.match(overviewZh, /全团队总上限/);
+    assert.match(overviewZh, /待命/);
+  });
+
+  it("[Wave 12B] wires P1-1 pool child filter, P2-1/P2-4 timeline capacity guards, P2-2 panel catalog sync, and zero setInterval across client/", () => {
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+    );
+    const panelSrc = fs.readFileSync(
+      path.join(repoRoot, "client", "team-panel.tsx"),
+      "utf8",
+    );
+    const rosterSrc = fs.readFileSync(
+      path.join(repoRoot, "client", "roster-timeline.tsx"),
+      "utf8",
+    );
+    const clientDir = path.join(repoRoot, "client");
+    for (const entry of fs.readdirSync(clientDir)) {
+      if (!entry.endsWith(".ts") && !entry.endsWith(".tsx")) continue;
+      const content = fs.readFileSync(path.join(clientDir, entry), "utf8");
+      assert.doesNotMatch(
+        content,
+        /\bsetInterval\b/,
+        `client/${entry} must not use setInterval`,
+      );
+    }
+
+    assert.match(panelSrc, /isCommanderSwarmPoolChild\(item\)/);
+    assert.match(panelSrc, /effectivePanelCatalogFresh/);
+    assert.match(panelSrc, /resolveEffectivePanelCatalogFresh/);
+    assert.match(panelSrc, /shouldForceReloadPanelCatalogOnOpen/);
+    assert.match(
+      panelSrc,
+      /panelCatalogError !== null \|\|\s*panelCatalog\?\.catalogFresh === false/,
+    );
+    assert.match(panelSrc, /evaluatePanelCatalogWorkspaceSync/);
+    assert.match(rosterSrc, /deriveRosterTimelineCapacityView/);
+    assert.match(rosterSrc, /rosterTimeline\.slotSummaryUnknownBadge/);
+    assert.match(rosterSrc, /activeSnapshot\.agentListError !== null/);
+    assert.match(
+      rosterSrc,
+      /const refreshKey = `\$\{agentId\}:\$\{data\.callId\}:\$\{activeSnapshot\.swarmExpiresAt\}`;/,
+    );
+  });
+});

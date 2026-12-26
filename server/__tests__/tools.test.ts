@@ -8,12 +8,13 @@ import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
-import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
+import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import type { RosterHistory } from "../roster-history.ts";
 import {
-  autoArchiveCommanderSubagents, createRosterTool, createUpdateMemberModelTool, handleArchiveStaleSubagents,
-  handleReloadIdleSessions, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
+  autoArchiveCommanderSubagents, createRoleCapacityLookup, createRosterTool, createUpdateMemberModelTool, handleArchiveStaleSubagents,
+  handleReloadIdleSessions, listCommanderActiveChildren, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
 } from "../tools.ts";
 
 const homeDir = "/Users/tester";
@@ -34,7 +35,7 @@ const catalog: ProviderCatalogEntry[] = [
   { provider: "claude", label: "Claude", enabled: true, status: "ready", defaultModeId: null, modes: [],
     models: [{ id: "alternate", label: "Alternate", thinkingOptions: [] }], controls: [] },
 ];
-const catalogCache = { ensureFresh: async () => catalog };
+const catalogCache = { ensureFreshDetailed: async () => ({ providers: catalog, fresh: true, unchanged: true }) };
 const external = { workspaceId: "worktree-2", cwd: `${cwd}-worktree-2` };
 
 function createHost({ children = [child], listError, current = currentCommander }: {
@@ -213,6 +214,8 @@ test("an existing roster tool and live fallback follow Swarm activation and expi
     const snapshot = extractEmbeddedRosterOutput(result).snapshot;
     assert.ok(snapshot);
     assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, settings, homeDir, []), snapshot);
+    assert.ok(result.structuredContent && !Object.hasOwn(result.structuredContent, "swarmExpiresAt"));
+    assert.equal(Object.hasOwn(snapshot, "swarmExpiresAt"), false);
     const backend = snapshot.members.find(({ roleId }) => roleId === "backend");
     assert.ok(backend);
     assert.equal(backend.baseMaxConcurrency, 2);
@@ -226,12 +229,163 @@ test("an existing roster tool and live fallback follow Swarm activation and expi
   const active = await read();
   assert.partialDeepStrictEqual(active, { running: 3, limit: 16, slots: 13 });
   assert.match(active.text, /^## Swarm 并行模式\n.*倍率 ×8.*剩余约120分钟.*解除.*≤1.*扇出.*worktree.*Freefall=1/);
-  assert.match(active.text, /并行上限 16（常规 2，Swarm 生效） · 运行中 3\/16 · 空闲 1 · 剩余槽位 13/);
+  assert.match(active.text, /并行上限 16（常规 2，Swarm 生效） · 运行中 3\/16 · 待命 1 · 剩余槽位 13/);
   t.mock.timers.tick(2 * 3_600_000);
   assert.deepEqual(await read(), baseline);
   assert.equal(settings.swarmMode?.enabled, true);
   children.splice(1, 2);
   assert.partialDeepStrictEqual(await read(), { running: 1, limit: 2, slots: 1 });
+});
+
+test("team_get_roster derives providers, actions, capacity and cleanup from the same post-scan Swarm scope", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const filter = buildSwarmModeTogglePatch(undefined, true, { providers: ["claude"], durationHours: 2 });
+  const override = { ...filter, providerPolicy: "override" as const };
+  let settings = { ...DEFAULT_TEAM_SETTINGS, swarmMode: filter };
+  const paseo = createHost({ children: [
+    { ...child, model: "old" }, { ...child, id: "warm", provider: "claude", model: "alternate" },
+    { ...child, id: "busy", status: "running", model: "old" },
+  ] });
+  const list = paseo.agents.list;
+  let duringScan: (() => void) | undefined;
+  t.mock.method(paseo.agents, "list", async (options: Parameters<typeof list>[0]) => {
+    if (options?.includeBackground) duringScan?.();
+    return list(options);
+  });
+  const tool = createRosterTool(() => settings, homeDir, catalogCache);
+  const read = async (edit?: () => void) => {
+    duringScan = edit;
+    const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
+    const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+    assert.ok(snapshot);
+    const output = result.structuredContent as { agents: WorkspaceTeamAgent[] };
+    return { text: result.text ?? "", backend: snapshot.members[0], frontend: snapshot.members[1], agents: output.agents };
+  };
+  const filtered = await read();
+  assert.match(filtered.text, /仅限提供商：claude/);
+  assert.doesNotMatch(filtered.text, /Swarm 临时切至/);
+  assert.partialDeepStrictEqual(filtered.backend, { provider: "codex", maxConcurrency: 2, availableSlots: 1 });
+  assert.partialDeepStrictEqual(filtered.frontend, { provider: "claude", maxConcurrency: 8 });
+  assert.partialDeepStrictEqual(filtered.agents[0], {
+    syncStatus: "update-in-place", targetProviderModel: "codex/main",
+    updateAgentParams: { agentId: child.id, settings: { model: "main" } }, createAgentParams: null,
+  });
+  const switched = await read(() => { settings = { ...settings, swarmMode: override }; });
+  assert.match(switched.text, /临时改用提供商：claude/);
+  assert.match(switched.text, /已将非 claude 角色临时切至 claude/);
+  assert.match(switched.text, /后端开发.* · Swarm 临时切至 claude/);
+  assert.match(switched.text, /backend\(superseded-provider\)/);
+  assert.partialDeepStrictEqual(switched.backend, {
+    provider: "claude", model: "alternate", swarmProviderOverridden: true, baseMaxConcurrency: 2, maxConcurrency: 8, availableSlots: 7,
+  });
+  assert.partialDeepStrictEqual(switched.agents[0], {
+    syncStatus: "replace-provider", targetProviderModel: "claude/alternate", updateAgentParams: null,
+    createAgentParams: { provider: "claude/alternate" },
+  });
+  assert.match(switched.agents[0].syncReason ?? "", /提供方已变更/);
+  assert.equal(switched.agents[1].syncStatus, "in-sync");
+  assert.partialDeepStrictEqual(switched.agents[2], { syncStatus: "replace-provider", updateAgentParams: null, createAgentParams: null });
+  const retargeted = await read(() => { settings = { ...settings, swarmMode: { ...override, providers: ["codex"] } }; });
+  assert.partialDeepStrictEqual(retargeted.backend, { provider: "codex", maxConcurrency: 8 });
+  assert.deepEqual(retargeted.agents, filtered.agents);
+  settings = { ...settings, swarmMode: override };
+  const expired = await read(() => t.mock.timers.tick(7_200_000));
+  assert.doesNotMatch(expired.text, /Swarm/);
+  assert.deepEqual(expired.backend, filtered.backend);
+  assert.deepEqual(expired.agents, filtered.agents);
+  assert.match(expired.text, /warm\(superseded-provider\)/);
+});
+
+function catalogReplacementFixture() {
+  const cache = createProviderCatalogCache(homeDir);
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    providers: ["codex"], providerPolicy: "override", durationHours: null,
+  });
+  const current = { ...currentCommander, metadata: {
+    ...currentCommander.metadata,
+    [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "alternate" } },
+  } };
+  const children = [
+    { ...child, id: "regular", provider: "claude", model: "alternate", updatedAt: "2026-11-01" },
+    { ...child, id: "temporary", model: "main", updatedAt: "2026-11-02" },
+  ];
+  const base = createHost({ current, children });
+  const archived: string[] = [];
+  const refreshed: string[] = [];
+  let entries = catalog;
+  let invalidate!: () => void;
+  const host = {
+    offline: false,
+    invalidate: () => invalidate(),
+    onChildRefresh: async (count: number) => {
+      if (count === 2) await replaceCodex();
+    },
+  };
+  const paseo = {
+    providers: {
+      subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+      refresh: async () => { entries = [{ ...catalog[0], status: "unavailable" }, catalog[1]]; },
+      snapshot: async () => {
+        if (host.offline) throw new Error("catalog unavailable");
+        return { entries, generatedAt: "2026-12-01" };
+      },
+      listControls: async () => ({ controls: [] }),
+    },
+    agents: {
+      list: base.agents.list,
+      ref: (id: string) => id === commander.id ? base.agents.ref(id) : {
+        refresh: async () => {
+          refreshed.push(id);
+          await host.onChildRefresh(refreshed.length);
+          return { agent: children.find(item => item.id === id) };
+        },
+        archive: async () => { archived.push(id); },
+      },
+    },
+  } as unknown as HostPaseoApi;
+  async function replaceCodex() {
+    assert.equal(cache.getCachedProviders(cwd)[0].status, "ready");
+    await cache.refresh(paseo, { cwd: "~/project//", forceRefresh: true });
+    assert.equal(cache.getCachedProviders(cwd)[0].status, "unavailable");
+  }
+  return { cache, paseo, host, settings: { ...DEFAULT_TEAM_SETTINGS, swarmMode }, replaceCodex, archived, refreshed };
+}
+
+test("team_get_roster revokes the previous snapshot when a forced refresh replaces Codex during the child scan", async (t) => {
+  const { cache, paseo, settings, replaceCodex } = catalogReplacementFixture();
+  t.after(() => cache.dispose());
+  const list = paseo.agents.list;
+  t.mock.method(paseo.agents, "list", async (options: Parameters<typeof list>[0]) => {
+    await replaceCodex();
+    return list(options);
+  }, { times: 1 });
+  const result = await createRosterTool(() => settings, homeDir, cache).execute({}, {
+    notifications, agent: commander, paseo, signal: new AbortController().signal,
+  });
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+  assert.ok(snapshot);
+  assert.partialDeepStrictEqual(snapshot.members[0], { provider: "claude", model: "alternate", maxConcurrency: 2, availableSlots: 2 });
+  assert.equal(snapshot.members[0].swarmProviderOverridden, undefined);
+  assert.match(result.text ?? "", /当前目录未确认可用 codex 模型/);
+  assert.doesNotMatch(result.text ?? "", /Swarm 临时切至|Swarm 生效/);
+});
+
+test("team_get_roster keeps normal limits for caller fallbacks when the override catalog is empty", async () => {
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, providers: ["codex"], providerPolicy: "override",
+  });
+  const tool = createRosterTool(() => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }), homeDir);
+  const result = await tool.execute({}, {
+    notifications, agent: commander, paseo: createHost(), signal: new AbortController().signal,
+  });
+  assert.match(result.text ?? "", /当前目录未确认可用 codex 模型，暂保持原模型与常规上限/);
+  assert.doesNotMatch(result.text ?? "", /已将非|Swarm 临时切至|Swarm 生效/);
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+  assert.ok(snapshot);
+  assert.partialDeepStrictEqual(snapshot.members[0], { status: "fallback-caller", provider: "codex", maxConcurrency: 2 });
+  assert.partialDeepStrictEqual(snapshot.members.find(member => member.roleId === "explorer"), {
+    status: "fallback-caller", provider: "codex", maxConcurrency: 3,
+  });
 });
 
 test("team_get_roster drops Swarm slots and the banner when disabled during the child scan", async (t) => {
@@ -256,7 +410,7 @@ test("team_get_roster drops Swarm slots and the banner when disabled during the 
   const snapshot = extractEmbeddedRosterOutput(result).snapshot;
   assert.ok(snapshot);
   assert.doesNotMatch(result.text ?? "", /Swarm/);
-  assert.match(result.text ?? "", /并行上限 2 · 运行中 1\/2 · 空闲 0 · 剩余槽位 1/);
+  assert.match(result.text ?? "", /并行上限 2 · 运行中 1\/2 · 待命 0 · 剩余槽位 1/);
   assert.partialDeepStrictEqual(snapshot.members.find(({ roleId }) => roleId === "backend"),
     { baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 1, availableSlots: 1 });
 });
@@ -291,7 +445,7 @@ test("Swarm target 128 preserves the single desktop dispatch and can be manually
   });
   settings = { ...settings, swarmMode };
   const result = await roster.execute({}, context);
-  assert.match(result.text ?? "", /^## Swarm 并行模式\n.*目标 128，手动关闭/);
+  assert.match(result.text ?? "", /^## Swarm 并行模式\n.*总上限 128，手动关闭/);
   const qa = extractEmbeddedRosterOutput(result).snapshot?.members.find(({ roleId }) => roleId === "qa");
   assert.partialDeepStrictEqual(qa, { baseMaxConcurrency: 3, maxConcurrency: 128, availableSlots: 128 });
   assert.equal(settings.desktopQA.maxDesktopConcurrency, 1);
@@ -299,8 +453,152 @@ test("Swarm target 128 preserves the single desktop dispatch and can be manually
   settings = { ...settings, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
   const off = await roster.execute({}, context);
   assert.doesNotMatch(off.text ?? "", /Swarm/);
+  assert.match(off.text ?? "", /`worktree` 隔离拉新分支传 `branchName`（基线 `baseBranch`），勿传 `branch`（仅 `checkout-branch` 用）。/);
   assert.partialDeepStrictEqual(extractEmbeddedRosterOutput(off).snapshot?.members.find(({ roleId }) => roleId === "qa"),
     { baseMaxConcurrency: 3, maxConcurrency: 3, availableSlots: 3 });
+});
+
+test("role capacity counts legacy and team members but charges role conflicts only to the shared pool", () => {
+  const roleId = "backend";
+  const capacity = createRoleCapacityLookup([
+    { roleId, status: "running" },
+    { roleId, status: "idle", sessionKind: "team-member" },
+    { roleId, status: "running", sessionKind: "conflict" },
+    { roleId, status: "idle", sessionKind: "conflict" },
+  ], 3);
+  assert.deepEqual(capacity({ roleId, maxConcurrency: 3 }), { runningCount: 1, idleCount: 1, availableSlots: 1 });
+});
+
+test("Swarm target shares 128 slots across roles, including out-of-scope QA and former preset members", async () => {
+  const preset = DEFAULT_TEAM_SETTINGS.presets[0];
+  const members = preset.members.map(member => member.roleId === "qa"
+    ? { ...member, provider: "claude", model: "alternate" }
+    : { ...member, provider: "codex", model: "main" });
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    concurrencyMode: "target", targetConcurrency: 128, providers: ["codex"], durationHours: null,
+  });
+  const values = { ...DEFAULT_TEAM_SETTINGS, presets: [{ ...preset, members }], swarmMode };
+  const tool = createRosterTool(() => values, homeDir, catalogCache);
+  const qa = { ...child, id: "qa", provider: "claude", model: "alternate", status: "running" as const,
+    labels: { ...child.labels, [LABEL_KEYS.role]: "qa" } };
+  const read = async (children: Partial<HostAgent>[]) => {
+    const paseo = createHost({ children });
+    const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
+    const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+    assert.ok(snapshot?.swarmCapacity);
+    assert.partialDeepStrictEqual(result.structuredContent, { swarmCapacity: snapshot.swarmCapacity, swarmExpiresAt: null });
+    assert.equal(snapshot.swarmExpiresAt, null);
+    assert.ok(snapshot.members.every(member => member.availableSlots <= snapshot.swarmCapacity!.totalAvailableSlots));
+    return snapshot;
+  };
+  const spare = await read([qa, child]);
+  assert.deepEqual(spare.swarmCapacity, {
+    totalCap: 128, totalRunning: 1, totalIdle: 1, totalAvailableSlots: 127, capacityKnown: true,
+  });
+  for (const member of spare.members) {
+    assert.partialDeepStrictEqual(member, member.roleId === "qa"
+      ? { maxConcurrency: 3, availableSlots: 2 }
+      : { maxConcurrency: 128, availableSlots: 127 });
+  }
+  const text = spare.markdownText ?? "";
+  assert.match(text, /^## Swarm 并行模式\n.*总上限 128.*\nSwarm 总并发：运行中 1\/128 · 待命 1 · 剩余总槽位 127（本指挥下全部运行中子智能体合计不超过 128）/);
+  assert.match(text, /运行中 0\/128 · 待命 1 · 剩余槽位 127（受 Swarm 总上限 128 约束，本轮复用\+新建合计不超过 127）/);
+  assert.match(text, /### 团队成员\n调用 `create_agent` \/ `update_agent` 时未使用的可选字段（`settings` \/ `features` \/ `labels` \/ `modeId`）直接省略，禁止传 `null`。/);
+  assert.match(text, /^## Swarm 并行模式\n.*create_workspace.*新分支传branchName勿传branch/);
+  assert.doesNotMatch(text, /· 空闲/);
+
+  const backends = Array.from({ length: 127 }, (_, i) => ({ ...child, id: `backend-${i}`, status: "running" as const }));
+  const full = await read([...backends, qa]);
+  assert.equal(full.swarmCapacity?.totalRunning, 128);
+  assert.ok(full.members.every(member => member.availableSlots === 0));
+  assert.match(full.markdownText ?? "", /运行中 1\/3 · 待命 0 · 剩余槽位 0（已达 Swarm 总并发上限 128，严禁再派发，请等完成回调）/);
+
+  const previous = { ...child, ...external, id: "old", status: "initializing" as const,
+    labels: { ...child.labels, [LABEL_KEYS.role]: "retired", [LABEL_KEYS.preset]: "old-preset" } };
+  const over = await read([...backends, qa, previous]);
+  assert.partialDeepStrictEqual(over.swarmCapacity, { totalRunning: 129, totalAvailableSlots: 0 });
+  assert.ok(over.members.every(member => member.availableSlots === 0));
+});
+
+test("Swarm target reports unknown occupancy and no dispatch slots when the roster scan fails", async () => {
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: null, concurrencyMode: "target" });
+  const tool = createRosterTool(() => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }), homeDir);
+  const result = await tool.execute({}, {
+    notifications, agent: commander, paseo: createHost({ listError: "offline" }), signal: new AbortController().signal,
+  });
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+  assert.equal(snapshot?.agentListError, "agent-list-unavailable");
+  assert.deepEqual(snapshot.swarmCapacity, {
+    totalCap: 16, totalRunning: 0, totalIdle: 0, totalAvailableSlots: 0, capacityKnown: false,
+  });
+  assert.ok(snapshot.members.every(member => member.availableSlots === 0));
+  assert.match(result.text ?? "", /Swarm 总并发上限：16（子智能体列表读取失败，当前总占用未知，请重新查询后再派发）/);
+  assert.doesNotMatch(result.text ?? "", /本轮复用\+新建|已达.*上限/);
+});
+
+test("a Commander scan rejects cancellation before and after a page read", async t => {
+  const controller = new AbortController();
+  const paseo = createHost();
+  const list = paseo.agents.list;
+  const read = t.mock.method(paseo.agents, "list", async (options: HostAgentListOptions) => {
+    controller.abort();
+    return list(options);
+  });
+  const scan = () => listCommanderActiveChildren(paseo, commander.id, controller.signal);
+  await assert.rejects(scan(), { name: "AbortError" });
+  await assert.rejects(scan(), { name: "AbortError" });
+  assert.equal(read.mock.callCount(), 1);
+});
+
+for (const phase of ["second page", "cleanup scan"]) {
+  test(`Swarm roster discards all counts on cancellation during the ${phase}`, async () => {
+    const controller = new AbortController();
+    const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: null, concurrencyMode: "target", targetConcurrency: 128,
+    });
+    const tool = createRosterTool(() => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }), homeDir, undefined, {
+      record: () => assert.fail("canceled call was recorded"),
+    });
+    const firstPage = [{ agent: { ...child, status: "running" } }, { agent: closedHelper("closed") }];
+    const cursors: (string | undefined)[] = [];
+    const paseo = { agents: {
+      ref: createHost().agents.ref,
+      list: async ({ page }: HostAgentListOptions) => {
+        cursors.push(page?.cursor);
+        if (cursors.length === 1) {
+          return { entries: firstPage, pageInfo: { nextCursor: phase === "second page" ? "more" : null } };
+        }
+        controller.abort();
+        return { entries: [], pageInfo: { nextCursor: null } };
+      },
+    } } as unknown as HostPaseoApi;
+    const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: controller.signal });
+    assert.deepEqual(cursors, [undefined, phase === "second page" ? "more" : undefined]);
+    const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+    assert.equal(snapshot?.agentListError, "agent-list-unavailable");
+    assert.deepEqual(snapshot.agents, []);
+    assert.deepEqual(snapshot.swarmCapacity, {
+      totalCap: 128, totalRunning: 0, totalIdle: 0, totalAvailableSlots: 0, capacityKnown: false,
+    });
+    assert.ok(snapshot.members.every(member => member.availableSlots === 0));
+    assert.match(result.text ?? "", /当前总占用未知/);
+    assert.doesNotMatch(result.text ?? "", /运行中 \d+\/128|剩余总槽位|本轮复用\+新建/);
+  });
+}
+
+test("a failed roster scan closes every role slot even without a shared Swarm target", async () => {
+  const paseo = createHost({ listError: "offline" });
+  for (const enabled of [false, true]) {
+    const swarmMode = buildSwarmModeTogglePatch(undefined, enabled, { durationHours: null, concurrencyMode: "multiplier" });
+    const tool = createRosterTool(() => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }), homeDir);
+    const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
+    const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+    assert.equal(snapshot?.agentListError, "agent-list-unavailable");
+    assert.equal(Object.hasOwn(snapshot, "swarmCapacity"), false);
+    assert.ok(snapshot.members.every(member => member.availableSlots === 0));
+    assert.equal(result.text?.match(/当前占用未知，请重新查询后再派发（可派槽位 0）/g)?.length, snapshot.members.length);
+    assert.doesNotMatch(result.text ?? "", /运行中 \d+\/|剩余槽位|本轮复用\+新建|已达.*上限/);
+  }
 });
 
 test("the default empty-catalog roster stays below 5,900 structured characters without live children", async () => {
@@ -386,8 +684,8 @@ test("the roster counts busy children by canonical role across worktrees and exc
   assert.equal(backend?.runningCount, 1);
   assert.equal(backend?.idleCount, 1);
   assert.equal(backend?.availableSlots, 1);
-  assert.match(spare.text ?? "", /^  并行上限 2 · 运行中 1\/2 · 空闲 1 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
-  assert.match(spare.text ?? "", /^空闲（idle）不占并行上限。每角色仅留最新 1 个健康 idle.*多余副本.*已合入.*已关闭.*archive_agent/m);
+  assert.match(spare.text ?? "", /^  并行上限 2 · 运行中 1\/2 · 待命 1 · 剩余槽位 1（本轮复用\+新建合计不超过 1）$/m);
+  assert.match(spare.text ?? "", /^待命（idle）不占并行上限。每角色仅留最新 1 个健康 idle.*多余副本.*已合入.*已关闭.*archive_agent/m);
   assert.doesNotMatch(spare.text ?? "", /可归档|无需每次任务完成后归档/);
 
   const full = await getResult([running, idle, initializing,
@@ -408,8 +706,8 @@ test("the roster counts busy children by canonical role across worktrees and exc
   assert.equal(remote?.agentWorkspaceId, external.workspaceId);
   assert.equal(remote?.cwd, external.cwd);
   assert.equal(remote?.isExternalWorktree, true);
-  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 2\/2 · 空闲 1 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
-  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 0\/2 · 空闲 0 · 剩余槽位 2（本轮复用\+新建合计不超过 2）$/m);
+  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 2\/2 · 待命 1 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
+  assert.match(full.text ?? "", /^  并行上限 2 · 运行中 0\/2 · 待命 0 · 剩余槽位 2（本轮复用\+新建合计不超过 2）$/m);
   assert.ok(full.text?.includes(`worktree \`${external.cwd}\``));
 });
 
@@ -422,9 +720,9 @@ test("the roster shows one DevOps slot and three QA slots and omits the retentio
   }] });
   const tool = createRosterTool(() => DEFAULT_TEAM_SETTINGS, homeDir, catalogCache);
   const { text = "" } = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
-  assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 空闲 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
-  assert.match(text, /^- .*`qa`，按需.*\n  并行上限 3 · 运行中 0\/3 · 空闲 0 · 剩余槽位 3（本轮复用\+新建合计不超过 3）$/m);
-  assert.doesNotMatch(text, /空闲（idle）不占并行上限/);
+  assert.match(text, /^- .*`devops`，常驻.*\n  并行上限 1 · 运行中 1\/1 · 待命 0 · 剩余槽位 0（已达并行上限，严禁再派发，请等完成回调）$/m);
+  assert.match(text, /^- .*`qa`，按需.*\n  并行上限 3 · 运行中 0\/3 · 待命 0 · 剩余槽位 3（本轮复用\+新建合计不超过 3）$/m);
+  assert.doesNotMatch(text, /待命（idle）不占并行上限/);
 });
 
 test("busy children are skipped on reopen and defer both kinds of sync in the roster and update tool", async () => {
@@ -489,6 +787,30 @@ const closedHelper = (id: string, updatedAt = "2020-01-01T00:00:00Z") => ({
   ...child, id, updatedAt, status: "closed" as const, labels: { [PARENT_AGENT_ID_LABEL]: commander.id },
 });
 
+test("canceling archive scans during planning or the last child check stops without reporting a failure", async () => {
+  for (const phase of ["plan", "descendants"]) {
+    const controller = new AbortController();
+    const target = closedHelper("old");
+    const archived: string[] = [];
+    const paseo = { agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id === commander.id ? currentCommander : target }),
+        archive: async () => { archived.push(id); },
+      }),
+      list: async ({ filter }: HostAgentListOptions) => {
+        const parentId = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+        if (parentId === (phase === "plan" ? commander.id : target.id)) controller.abort();
+        return { entries: [{ agent: target }], pageInfo: { nextCursor: null } };
+      },
+    } } as unknown as HostPaseoApi;
+    const result = await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, DEFAULT_TEAM_SETTINGS, homeDir,
+      { signal: controller.signal });
+    assert.equal(controller.signal.aborted, true);
+    assert.deepEqual(archived, []);
+    assert.partialDeepStrictEqual(result, { ok: true, failedCount: 0, archivedCount: 0, error: null });
+  }
+});
+
 test("auto archive honors grace and model resolution, preserving the active worktree, errors, locks and title-only roles", async () => {
   const children = [
     closedHelper("old"), closedHelper("recent", new Date().toISOString()), closedHelper("locked"),
@@ -524,6 +846,183 @@ test("auto archive honors grace and model resolution, preserving the active work
   });
   assert.match(roster.text!.split("\n").at(-1)!, /可归档 5 个.*recent\(closed\).*parallel\(surplus-idle\).*replacement\(superseded-provider\)/);
 });
+
+test("auto archive keeps the Swarm target while fresh and replans if the catalog expires before the write", async (t) => {
+  const children = [
+    { ...child, model: "main", updatedAt: "2026-11-02" },
+    { ...child, id: "warm", provider: "claude", model: "alternate", updatedAt: "2026-11-01" },
+  ];
+  const base = createHost({ children });
+  const archived: string[] = [];
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  let invalidate!: () => void;
+  let offline = false;
+  let reads = 0;
+  const paseo = {
+    providers: {
+      subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+      snapshot: async () => {
+        if (offline) throw new Error("catalog unavailable");
+        return { entries: catalog, generatedAt: "2026-12-01" };
+      },
+      listControls: async () => ({ controls: [] }),
+    },
+    agents: {
+      list: base.agents.list,
+      ref: (id: string) => id === commander.id ? base.agents.ref(id) : {
+        refresh: async () => {
+          if (offline && ++reads === 2) invalidate();
+          return { agent: children.find(item => item.id === id) };
+        },
+        archive: async () => { archived.push(id); },
+      },
+    },
+  } as unknown as HostPaseoApi;
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["claude"], providerPolicy: "override", durationHours: null });
+  const archive = () => autoArchiveCommanderSubagents(paseo, commander.id, { ...DEFAULT_TEAM_SETTINGS, swarmMode }, homeDir, { catalogCache: cache });
+  assert.equal((await archive()).ok, true);
+  assert.deepEqual(archived, [child.id]);
+  archived.length = 0;
+  offline = true;
+  assert.partialDeepStrictEqual(await archive(), { ok: true, keptWarmCount: 1, archivedCount: 1 });
+  assert.deepEqual(archived, ["warm"]);
+});
+
+for (const mode of ["auto", "manual"]) {
+  test(`${mode} archive keeps temporary Codex when the recovered catalog commits before the old read returns`, async (t) => {
+    const { cache, paseo, host, settings, archived, refreshed } = catalogReplacementFixture();
+    t.after(() => cache.dispose());
+    host.onChildRefresh = async () => {};
+    let start!: () => void, resume!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const blocked = new Promise<void>(resolve => { resume = resolve; });
+    t.mock.method(paseo.providers, "snapshot", async () => {
+      start();
+      await blocked;
+      return { entries: [catalog[1]], generatedAt: "2026-12-01" };
+    }, { times: 1 });
+
+    const options = { catalogCache: cache };
+    const pending = mode === "auto"
+      ? autoArchiveCommanderSubagents(paseo, commander.id, settings, homeDir, options)
+      : handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, settings, homeDir, options);
+    await started;
+    host.invalidate();
+    await cache.refresh(paseo, { cwd });
+    assert.equal(cache.getCachedProviders(cwd)[0].status, "ready");
+    resume();
+
+    assert.partialDeepStrictEqual(await pending, { ok: true, archivedCount: 1, keptWarmCount: 1, failedCount: 0 });
+    assert.deepEqual(archived, ["regular"]);
+    assert.deepEqual(refreshed, ["regular", "regular"]);
+  });
+
+  for (const invalidateAgain of [false, true]) {
+    const scenario = invalidateAgain ? "vetoes a second catalog change" : "keeps the recovered Codex session";
+    test(`${mode} archive replans once on catalog recovery and ${scenario}`, async (t) => {
+      const { cache, paseo, host, settings, archived, refreshed } = catalogReplacementFixture();
+      t.after(() => cache.dispose());
+      await cache.refresh(paseo, { cwd });
+      host.invalidate();
+      host.offline = true;
+      host.onChildRefresh = async (count) => {
+        if (count === 2) {
+          // Recover in the same epoch at the last check before archiving Codex.
+          host.offline = false;
+          await cache.refresh(paseo, { cwd });
+        }
+        if (count === 4 && invalidateAgain) host.invalidate();
+      };
+      const planFreshness: boolean[] = [];
+      const ensureFreshDetailed = cache.ensureFreshDetailed;
+      cache.ensureFreshDetailed = async (api, options) => {
+        const read = await ensureFreshDetailed(api, options);
+        planFreshness.push(read.fresh);
+        return read;
+      };
+      const options = { catalogCache: cache };
+      const result = mode === "auto"
+        ? await autoArchiveCommanderSubagents(paseo, commander.id, settings, homeDir, options)
+        : await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, settings, homeDir, options);
+      assert.deepEqual(planFreshness, [false, true]);
+      assert.deepEqual(refreshed, ["temporary", "temporary", "regular", "regular"]);
+      assert.deepEqual(archived, invalidateAgain ? [] : ["regular"]);
+      assert.partialDeepStrictEqual(result, { ok: true, archivedCount: archived.length, keptWarmCount: 1, failedCount: 0 });
+    });
+  }
+
+  test(`${mode} archive replans when a forced refresh replaces the snapshot before the idle write`, async (t) => {
+    const { cache, paseo, settings, archived, refreshed } = catalogReplacementFixture();
+    t.after(() => cache.dispose());
+    const options = { catalogCache: cache };
+    const result = mode === "auto"
+      ? await autoArchiveCommanderSubagents(paseo, commander.id, settings, homeDir, options)
+      : await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, settings, homeDir, options);
+    assert.partialDeepStrictEqual(result, { ok: true, archivedCount: 1, keptWarmCount: 1, failedCount: 0 });
+    assert.deepEqual(refreshed, ["regular", "regular", "temporary", "temporary"]);
+    assert.deepEqual(archived, ["temporary"]);
+  });
+
+  for (const change of ["expiry", "disable", "providers", "policy", "second change"]) {
+    test(`${mode} archive rechecks idle choices and replans at most once on Swarm ${change}`, async (t) => {
+      t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+      const initial = buildSwarmModeTogglePatch(undefined, true, {
+        providers: ["codex"], providerPolicy: "override", durationHours: 2,
+      });
+      let swarmMode = initial;
+      const getSettings = () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode });
+      const current = { ...currentCommander, metadata: {
+        ...currentCommander.metadata,
+        [METADATA_KEYS.memberOverrides]: { backend: { provider: "claude", model: "alternate" } },
+      } };
+      const children = [
+        { ...child, id: "regular", provider: "claude", model: "alternate", updatedAt: "2026-11-01" },
+        { ...child, id: "temporary", model: "main", updatedAt: "2026-11-02" },
+      ];
+      const base = createHost({ current, children });
+      const archived: string[] = [];
+      const refreshed: string[] = [];
+      let plans = 0;
+      const options = { catalogCache: { ensureFreshDetailed: async () => {
+        plans++;
+        return { providers: catalog, fresh: true, unchanged: true };
+      } } };
+      const paseo = { agents: {
+        list: base.agents.list,
+        ref: (id: string) => id === commander.id ? base.agents.ref(id) : {
+          refresh: async () => {
+            refreshed.push(id);
+            if (change === "second change") {
+              // Veto the original plan before checking descendants, then veto the new plan at the final refresh.
+              if (refreshed.length === 1) swarmMode = buildSwarmModeTogglePatch(initial, false);
+              if (refreshed.length === 3) swarmMode = initial;
+            } else if (refreshed.length === 2) {
+              assert.equal(id, "regular");
+              if (change === "expiry") t.mock.timers.tick(7_200_000);
+              if (change === "disable") swarmMode = buildSwarmModeTogglePatch(initial, false);
+              if (change === "providers") swarmMode = { ...initial, providers: ["claude"] };
+              if (change === "policy") swarmMode = { ...initial, providerPolicy: "filter" };
+            }
+            return { agent: children.find(item => item.id === id) };
+          },
+          archive: async () => { archived.push(id); },
+        },
+      } } as unknown as HostPaseoApi;
+      const result = mode === "auto"
+        ? await autoArchiveCommanderSubagents(paseo, commander.id, getSettings, homeDir, options)
+        : await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, getSettings, homeDir, options);
+      assert.equal(plans, 2);
+      assert.deepEqual(refreshed, change === "second change"
+        ? ["regular", "temporary", "temporary"] : ["regular", "regular", "temporary", "temporary"]);
+      assert.deepEqual(archived, change === "second change" ? [] : ["temporary"]);
+      assert.deepEqual(result, {
+        ok: true, archivedCount: archived.length, keptWarmCount: 1, skippedBusyCount: 0, skippedWorktreeCount: 0,
+        failedCount: 0, error: null,
+      });
+    });
+  }
+}
 
 test("archive workers recheck changing statuses, worktrees, ownership and newly acquired locks right before archiving", async () => {
   const changes: Record<string, Partial<HostAgent>> = {

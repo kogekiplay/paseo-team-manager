@@ -14,6 +14,18 @@ import {
 const [preset, modelingPreset] = createDefaultPresets();
 const [backend, frontend, advisor, devops, reviewer] = preset.members;
 
+test("v9 Swarm settings accept v0.15 data and exclude provider preferences from sync fingerprints", () => {
+  const legacy = parseTeamSettings({ swarmMode: { enabled: true, durationHours: null } });
+  assert.deepEqual(legacy.swarmMode?.providers, []);
+  assert.equal(legacy.swarmMode?.providerPolicy, "filter");
+  const scoped = parseTeamSettings({ ...legacy, swarmMode: { ...legacy.swarmMode, providers: ["codex"], providerPolicy: "override" } });
+  assert.deepEqual(scoped.swarmMode, { ...legacy.swarmMode, providers: ["codex"], providerPolicy: "override" });
+  assert.equal(computeTeamSyncFingerprint(scoped), computeTeamSyncFingerprint(legacy));
+  assert.deepEqual(scoped.presets, legacy.presets);
+  assert.equal(teamSettingsSchema.safeParse({ swarmMode: { providers: ["codex", " AUTO "] } }).success, false);
+  assert.equal(teamSettingsSchema.safeParse({ swarmMode: { providerPolicy: "unknown" } }).success, false);
+});
+
 test("existing v9 settings gain automatic archiving without invalidating either sync fingerprint", () => {
   const { autoArchiveStaleSubagents, ...legacy } = parseTeamSettings({});
   assert.equal(autoArchiveStaleSubagents, true);

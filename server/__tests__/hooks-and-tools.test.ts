@@ -14,8 +14,9 @@ import { extractEmbeddedRosterOutput, type RosterSnapshot } from "../../shared/r
 import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
 } from "../../shared/settings.ts";
-import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
+import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { clearCommanderSessionOverrides, createRenameSessionTool, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
 import { handleSetSessionTitleManagement } from "../rpc.ts";
 import type { SessionTitleWriter } from "../session-title.ts";
@@ -186,6 +187,7 @@ test("open skips history and background and adds the commander prompt and roster
   const prompt = result?.appendSystemPrompt?.[1] ?? "";
   assert.match(prompt, /Commander/);
   assert.match(prompt.split("### 按需角色")[0], /### 常驻团队成员[\s\S]*- 运维与部署 devops 并行 1 /);
+  assert.match(prompt, /### 常驻团队成员\n.*未用可选字段省略勿传null/);
   assert.doesNotMatch(prompt, /"modeId"/);
   assert.equal(openRequest.tools.length, 0);
 });
@@ -198,6 +200,20 @@ test("open injects the current Swarm capacity until the exact deadline", (t) => 
   t.mock.timers.tick(2 * 3_600_000);
   const baseline = applyAgentOpenBefore(openRequest, settings, tool, homeDir, codexCatalog);
   assert.deepEqual(open()?.appendSystemPrompt, baseline?.appendSystemPrompt);
+});
+
+test("open describes the shared Swarm target only when a scoped role is verified", () => {
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    concurrencyMode: "target", targetConcurrency: 1, providers: ["codex"], durationHours: null,
+  });
+  const open = (catalog: ProviderCatalogEntry[]) =>
+    applyAgentOpenBefore(openRequest, { ...settings, swarmMode }, tool, homeDir, catalog)?.appendSystemPrompt?.[0] ?? "";
+  const active = open(codexCatalog);
+  assert.match(active, /backend 并行 1[\s\S]*总上限 1.*本指挥下所有运行中子智能体合计≤1，范围内角色共享总池/);
+  assert.match(active, /未用可选字段省略勿传null/);
+  const offline = open([]);
+  assert.match(offline, /backend 并行 2[\s\S]*当前目录未确认可用 codex 模型，暂保持原模型与常规上限/);
+  assert.doesNotMatch(offline, /共享总池|临时解除/);
 });
 
 test("open applies the host Freefall setting to the Commander and only the designated children", () => {
@@ -440,7 +456,7 @@ test("roster returns current settings, native create parameters and live team ch
   const degraded = await liveTool.execute({}, { ...context, paseo: unavailable });
   assert.match(degraded.text ?? "", /读取子智能体列表失败/);
   assert.doesNotMatch(JSON.stringify(degraded), /agent list unavailable/);
-  const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0 }));
+  const withoutObservedAgents = roster.members.map((member) => ({ ...member, idleCount: 0, availableSlots: 0 }));
   assert.deepEqual(degraded.structuredContent, {
     ...roster, members: withoutObservedAgents, agents: [], agentListError: "agent-list-unavailable",
   });
@@ -461,6 +477,89 @@ const syncCatalog: ProviderCatalogEntry[] = [
     models: [{ id: "claude-sonnet", label: "Sonnet", thinkingOptions: [{ id: "high", label: "High" }] }],
   },
 ];
+
+test("create, open and model updates keep base models and limits after a provider cache invalidation", async (t) => {
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const [preset] = createDefaultPresets();
+  preset.members[0] = { ...preset.members[0], provider: "codex", model: "gpt-5.4" };
+  preset.members[1] = { ...preset.members[1], provider: "claude", model: "claude-sonnet" };
+  const fixture = setupSyncTools();
+  const { paseo } = fixture.context;
+  let invalidate!: () => void;
+  let offline = false;
+  Object.assign(paseo, { providers: {
+    subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+    snapshot: async () => {
+      if (offline) throw new Error("snapshot failed");
+      return { entries: syncCatalog, generatedAt: "2026-12-01" };
+    },
+    listControls: async () => ({ controls: [] }),
+  } });
+  const warm = await cache.ensureFreshDetailed(paseo, { cwd });
+  assert.equal(warm.fresh, true);
+  offline = true;
+  invalidate();
+  for (const providerPolicy of ["filter", "override"] as const) {
+    const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], providerPolicy, durationHours: null });
+    const values = { ...settings, presets: [preset], swarmMode };
+    const catalog = await cache.ensureFreshDetailed(paseo, { cwd });
+    assert.equal(catalog.providers, warm.providers);
+    assert.equal(catalog.fresh, false);
+    const prompt = applyAgentOpenBefore(openRequest, values, tool, homeDir, catalog)?.appendSystemPrompt?.[0] ?? "";
+    assert.match(prompt, /backend 并行 2.*codex\/gpt-5\.4/);
+    assert.match(prompt, /frontend 并行 2.*claude\/claude-sonnet/);
+    assert.doesNotMatch(prompt, /已将非|Swarm临时切至/);
+    if (providerPolicy === "override") assert.match(prompt, /当前目录未确认可用 codex 模型，暂保持原模型与常规上限/);
+    const create = (roleId: string) => applyAgentCreateBefore({
+      ...createScope, config: { provider: "codex", cwd }, metadata: { [METADATA_KEYS.roleId]: roleId },
+    }, values, homeDir, catalog);
+    assert.equal(create("backend")?.config.model, "gpt-5.4");
+    assert.equal(create("frontend"), undefined);
+
+    const update = createUpdateMemberModelTool(() => values, homeDir, cache);
+    const saved = readSyncResult(await update.execute({ roleId: "backend", provider: "claude/claude-sonnet" }, fixture.context));
+    assert.partialDeepStrictEqual(saved.resolvedMembers[0], { provider: "claude", maxConcurrency: 2 });
+    assert.equal(saved.affectedAgents[0].targetProviderModel, "claude/claude-sonnet");
+    const cleared = readSyncResult(await update.execute({ roleId: "backend", clear: true }, fixture.context));
+    assert.partialDeepStrictEqual(cleared.resolvedMembers[0], { provider: "codex", model: "gpt-5.4", maxConcurrency: 2 });
+  }
+});
+
+test("create and open follow the live Swarm provider policy and discard drift plans after expiry or a scope change", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const filter = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], durationHours: 2 });
+  const override = { ...filter, providerPolicy: "override" as const };
+  const request = { ...createScope, config: { provider: "codex", cwd }, metadata: { [METADATA_KEYS.roleId]: "frontend" } };
+  const create = (swarmMode: typeof filter) => applyAgentCreateBefore(request, { ...settings, swarmMode }, homeDir, syncCatalog);
+  assert.equal(create(filter), undefined);
+  assert.deepEqual(create(override), {
+    ...request,
+    config: { ...request.config, model: "auto/gpt-6.2-sol", thinkingOptionId: "xhigh", providerOptions: { service_tier: "default" } },
+    metadata: { ...request.metadata, [METADATA_KEYS.presetId]: "default-fullstack" },
+  });
+  const fixture = setupSyncTools();
+  const swarmMode = resolveSwarmModeState(override);
+  const [preset] = createDefaultPresets();
+  preset.members[0] = { ...preset.members[0], provider: "codex", model: "gpt-5.4" };
+  const { resolved } = resolvePresetMembers(preset, syncCatalog, openRequest.provider, swarmMode);
+  const driftedSubagents = await listCommanderDriftedSubagents(
+    fixture.context.paseo, openRequest.agentId, resolved, preset.id, { catalogProviders: syncCatalog },
+  );
+  assert.deepEqual(driftedSubagents.map(item => item.agentId), ["child"]);
+  const open = (current: typeof filter) => applyAgentOpenBefore(openRequest, { ...settings, presets: [preset], swarmMode: current },
+    tool, homeDir, syncCatalog, { swarmMode, driftedSubagents })?.appendSystemPrompt?.[0] ?? "";
+  t.mock.timers.tick(1);
+  assert.match(open(override), /frontend 并行 8.*Swarm临时切至codex[\s\S]*待自动同步[\s\S]*临时改用提供商：codex/);
+  const filtered = open(filter);
+  assert.match(filtered, /frontend 并行 2[\s\S]*仅限提供商：codex/);
+  assert.doesNotMatch(filtered, /待自动同步|Swarm临时切至/);
+  assert.doesNotMatch(open({ ...override, providers: ["claude"] }), /待自动同步/);
+  t.mock.timers.tick(7_200_000 - 1);
+  assert.equal(create(override), undefined);
+  assert.doesNotMatch(open(override), /待自动同步|Swarm/);
+  assert.match(open(override), /frontend 并行 2.*claude\/claude-sonnet/);
+});
 
 test("create matches exact models before provider order and applies only the chosen candidate defaults", () => {
   const [preset] = createDefaultPresets();
@@ -595,7 +694,7 @@ function setupSyncTools(values = settings, initialMetadata: AgentMetadata = {}, 
     paseo, signal: new AbortController().signal,
     agent: { id: "commander", workspaceId, parentAgentId: null, provider: "codex", cwd, title: null, background: false, metadata: initialMetadata },
   };
-  const cache = { ensureFresh: async () => { await beforeCatalog?.(); return providers; } };
+  const cache = { ensureFreshDetailed: async () => { await beforeCatalog?.(); return { providers, fresh: true }; } };
   const updateTool = createUpdateMemberModelTool(() => currentSettings, homeDir, cache);
   const rosterTool = createRosterTool(() => currentSettings, homeDir, cache);
   return {
@@ -628,6 +727,24 @@ function readSyncResult(result: ToolResult) {
     agentListError: string | null;
   };
 }
+
+test("team_update_member_model saves the requested model while reporting the temporary Swarm target", async () => {
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, providers: ["codex"], providerPolicy: "override",
+  });
+  const fixture = setupSyncTools({ ...settings, swarmMode });
+  const result = readSyncResult(await fixture.update({ roleId: "backend", provider: "claude/claude-sonnet" }));
+  assert.equal(result.sessionMemberOverrides.backend.provider, "claude");
+  assert.partialDeepStrictEqual(result.resolvedMembers[0], {
+    overriddenInSession: true, configuredProvider: "claude", provider: "codex", model: "auto/gpt-6.2-sol",
+    swarmProviderOverridden: true, maxConcurrency: 8,
+  });
+  assert.partialDeepStrictEqual(result.affectedAgents[0], { syncStatus: "in-sync", targetProviderModel: "codex/auto/gpt-6.2-sol" });
+  fixture.saveSettings(settings);
+  const restored = readRosterResult(await fixture.roster()).members[0];
+  assert.partialDeepStrictEqual(restored, { provider: "claude", model: "claude-sonnet", maxConcurrency: 2, overriddenInSession: true });
+  assert.equal(Object.hasOwn(restored, "swarmProviderOverridden"), false);
+});
 
 test("saved session overrides use the base preset fingerprint and the live roster picks up settings edits", async () => {
   const fixture = setupSyncTools();

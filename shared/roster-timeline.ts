@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { AgentMessageQueueSummarySchema } from "./message-queue.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY } from "./settings.ts";
+import { SwarmCapacitySummarySchema } from "./swarm-mode.ts";
 
 export const ROSTER_TIMELINE_KIND = "team-roster-call";
 export const ROSTER_TIMELINE_VERSION = 1;
@@ -39,6 +40,7 @@ export const RosterSnapshotMemberSchema = z.object({
   availableSlots: z.number().int().min(0).default(0),
   fallbackReason: z.string().nullable().default(null),
   overriddenInSession: z.boolean().default(false),
+  swarmProviderOverridden: z.boolean().optional(),
 });
 export const RosterSnapshotAgentSchema = z.object({
   agentId: z.string(),
@@ -64,6 +66,8 @@ export const RosterSnapshotSchema = z.object({
   members: z.array(RosterSnapshotMemberSchema),
   agents: z.array(RosterSnapshotAgentSchema),
   agentListError: z.string().nullable().default(null),
+  swarmCapacity: SwarmCapacitySummarySchema.optional(),
+  swarmExpiresAt: z.string().nullable().optional(),
   markdownText: z.string().nullable().default(null),
 });
 export const RosterTimelineItemDataSchema = z.object({

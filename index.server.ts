@@ -11,6 +11,7 @@ import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/s
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, LABEL_KEYS } from "./shared/settings.ts";
+import { resolveSwarmModeState } from "./shared/swarm-mode.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded, sessionModeKey, summarizeCapabilities, type SessionRuntime } from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
 import { hasLocalParent } from "./server/agent-message-queue.ts";
@@ -114,7 +115,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const job = new AbortController();
       archiveJobs.set(commanderId, job);
       try {
-        await autoArchiveCommanderSubagents(paseo, commanderId, settings, homeDir, {
+        await autoArchiveCommanderSubagents(paseo, commanderId, cache.getSettings, homeDir, {
           catalogCache, getProtectedAgentIds, signal: job.signal, openingCommander,
         });
       } finally {
@@ -130,8 +131,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
     await cache.waitReady();
     if (!cache.isReady() || !resolveAgentCreateMember(request, cache.getSettings(), homeDir)) return;
-    const providers = await catalogCache.ensureFresh(context.paseo, { cwd: request.config.cwd });
-    return applyAgentCreateBefore(request, cache.getSettings(), homeDir, providers);
+    const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.config.cwd });
+    return applyAgentCreateBefore(request, cache.getSettings(), homeDir, catalog);
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (request.purpose === "history" || disposed) return;
@@ -158,11 +159,14 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool);
     }
     if (!identity.isCommander || !resolveEffectiveTeamConfig({ ...request, settings, homeDir }).enabled) return;
-    const providers = await catalogCache.ensureFresh(context.paseo, { cwd: request.cwd });
+    const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.cwd });
     const revision = syncRevision;
-    const { enabled, preset, presetId } = resolveEffectiveTeamConfig({ ...request, settings: cache.getSettings(), homeDir });
+    const openSettings = cache.getSettings();
+    const { enabled, preset, presetId } = resolveEffectiveTeamConfig({ ...request, settings: openSettings, homeDir });
     if (!enabled) return;
-    const { resolved } = resolvePresetMembers(preset, providers, request.provider);
+    const openSwarm = resolveSwarmModeState(openSettings.swarmMode);
+    const { providers, fresh } = catalog;
+    const { resolved } = resolvePresetMembers(preset, providers, request.provider, openSwarm, { catalogFresh: fresh });
     const driftedSubagents = await listCommanderDriftedSubagents(
       context.paseo, request.agentId, resolved, presetId, { catalogProviders: providers },
     );
@@ -173,8 +177,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       ? [...commanderTools, renameTool] : commanderTools;
     if (runtime.configGeneration.get(request.agentId) !== config) return;
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
-    return applyAgentOpenBefore(request, currentSettings, tools, homeDir, providers,
-      revision === syncRevision ? driftedSubagents : []);
+    return applyAgentOpenBefore(request, currentSettings, tools, homeDir, catalog,
+      revision === syncRevision && fresh === catalog.fresh ? { driftedSubagents, swarmMode: openSwarm } : []);
   });
   function onAgentEnded(agentId: string, archived = false) {
     runtime.opened.delete(agentId);

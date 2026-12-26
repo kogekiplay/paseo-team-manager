@@ -28,10 +28,12 @@ import {
 import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
+  getProviderCatalogRpc,
   getWorkspaceTeamStateRpc,
   setSessionTeamModeRpc,
   setSessionTitleManagementRpc,
   type ArchiveStaleSubagentsOutput,
+  type ProviderCatalogOutput,
   type ResolvedMemberSummary,
   type ResolvedModelSpec,
   type SessionKind,
@@ -53,8 +55,12 @@ import {
   type TeamMember,
 } from "../shared/settings.ts";
 import {
+  applySwarmModePatch,
   buildSwarmModeTogglePatch,
+  isCommanderSwarmPoolChild,
   resolveSwarmModeState,
+  SWARM_PROVIDER_POLICIES,
+  type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
 import { messages } from "./messages.ts";
 import {
@@ -71,38 +77,62 @@ import {
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
 import {
+  applySwarmProviderMutation,
+  areSwarmProviderListsEqual,
   buildAgentDisplaySignature,
   buildPanelActionScopeKey,
   buildPanelAgentGroupKey,
+  buildPanelCatalogScopeKey,
+  buildSwarmProviderOptions,
   classifyResponsiveWidth,
   classifySessionTitleMutationFeedback,
   createPanelActionScopeGuard,
+  createScopedCatalogLoader,
   createScopedPanelLoader,
   createWorkspaceQueuePoller,
   deriveAgentQueueBadge,
+  deriveLiveSwarmCapacityView,
   derivePanelMemberConcurrencyView,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
   deriveSwarmBannerView,
+  deriveSwarmOverrideResolutionStatus,
   describeAgentQueueBadge,
+  evaluatePanelCatalogWorkspaceSync,
+  formatSwarmProviderScope,
   formatSwarmRemainingTime,
+  hasStaleSwarmOverrideModels,
   isPanelTabVisible,
+  isSwarmSnapshotStaleAfterExpiry,
   planSwarmCountdownSchedule,
+  planSwarmExpiryRefreshRetry,
+  resolveEffectivePanelCatalogFresh,
   resolveEffectiveParentAgentId,
+  resolveScopedCatalogCwd,
   resolveSwarmTimerTickNowMs,
+  shouldForceReloadPanelCatalogOnOpen,
+  shouldHideStaleSwarmAgentSyncAdvice,
+  shouldHideStaleSwarmMemberOverride,
   shouldPollWorkspaceMessageQueues,
   shouldRunSwarmCountdownTimer,
   subscribeSwarmVisibilityRefresh,
   type AgentQueueBadge,
   type PanelActionScopeGuard,
+  type ScopedCatalogLoader,
+  type ScopedCatalogState,
+  type ScopedCatalogStatus,
   type ScopedPanelLoader,
   type SessionModeSegment,
+  type SwarmModePatchInput,
+  type SwarmProviderMutation,
   type WorkspaceQueuePoller,
   type WorkspaceQueuePollOutcome,
 } from "./settings-layout-model.ts";
 import {
+  getBoundClient,
   openPluginSettings,
   patchTeamSettings,
+  readFreshTeamSettings,
   useTeamSettingsStore,
 } from "./settings-store.ts";
 import {
@@ -268,6 +298,7 @@ function TeamPanelView({
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
+  const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const setSessionTeamMode = useRpc(setSessionTeamModeRpc);
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
@@ -277,15 +308,22 @@ function TeamPanelView({
 
   const workspaceName = useWorkspace(
     workspaceId,
-    (workspace) => workspace.title || workspace.name,
+    (workspace) =>
+      workspace.id && workspace.id !== workspaceId
+        ? undefined
+        : workspace.title || workspace.name,
   );
   const workspaceDirectory = useWorkspace(
     workspaceId,
-    (workspace) => workspace.directory,
+    (workspace) =>
+      workspace.id && workspace.id !== workspaceId
+        ? undefined
+        : workspace.directory,
   );
 
   const [panelWidth, setPanelWidth] = useState<number | null>(null);
   const [state, setState] = useState<NullableState>(null);
+  const [stateScopeKey, setStateScopeKey] = useState<NullableStr>(null);
   const [loading, setLoading] = useState<Bool>(true);
   const [refreshing, setRefreshing] = useState<Bool>(false);
   const [error, setError] = useState<NullableStr>(null);
@@ -297,10 +335,86 @@ function TeamPanelView({
   const [swarmToggling, setSwarmToggling] = useState<Bool>(false);
   const swarmTogglingRef = useRef<Bool>(false);
   const [swarmNowMs, setSwarmNowMs] = useState<number>(() => Date.now());
+  const [swarmScopeExpanded, setSwarmScopeExpanded] = useState<Bool>(false);
+  const [panelCatalogState, setPanelCatalogState] = useState<
+    ScopedCatalogState<ProviderCatalogOutput>
+  >(() => ({
+    scopeKey: buildPanelCatalogScopeKey(
+      workspaceId,
+      agentId,
+      workspaceDirectory,
+    ),
+    status: "idle",
+    data: null,
+    error: null,
+  }));
+  const currentScopeKey = `${workspaceId}:${agentId ?? ""}`;
+  const currentScopeKeyRef = useRef<Str>(currentScopeKey);
+  currentScopeKeyRef.current = currentScopeKey;
+  const catalogFreshSeqRef = useRef<{ scopeKey: Str; seq: number }>({
+    scopeKey: currentScopeKey,
+    seq: 0,
+  });
+  if (catalogFreshSeqRef.current.scopeKey !== currentScopeKey) {
+    catalogFreshSeqRef.current = { scopeKey: currentScopeKey, seq: 0 };
+  }
+  const bumpCatalogFreshSeq = (scopeKey: Str): number => {
+    if (catalogFreshSeqRef.current.scopeKey !== scopeKey) {
+      catalogFreshSeqRef.current = { scopeKey, seq: 0 };
+    }
+    catalogFreshSeqRef.current.seq += 1;
+    return catalogFreshSeqRef.current.seq;
+  };
+  const [panelCatalogUpdated, setPanelCatalogUpdated] = useState<{
+    readonly scopeKey: Str;
+    readonly seq: number;
+  }>({
+    scopeKey: "",
+    seq: 0,
+  });
+  const [workspaceUpdated, setWorkspaceUpdated] = useState<{
+    readonly scopeKey: Str;
+    readonly seq: number;
+  }>({
+    scopeKey: currentScopeKey,
+    seq: 0,
+  });
+  const catalogLoaderRef =
+    useRef<ScopedCatalogLoader<ProviderCatalogOutput> | null>(null);
+  if (!catalogLoaderRef.current) {
+    catalogLoaderRef.current = createScopedCatalogLoader<ProviderCatalogOutput>(
+      panelCatalogState.scopeKey,
+      (nextState) => {
+        setPanelCatalogState(nextState);
+        if (nextState.status === "loaded" || nextState.status === "error") {
+          const nextSeq = bumpCatalogFreshSeq(currentScopeKeyRef.current);
+          setPanelCatalogUpdated({
+            scopeKey: nextState.scopeKey,
+            seq: nextSeq,
+          });
+        } else if (nextState.status === "idle") {
+          setPanelCatalogUpdated({
+            scopeKey: nextState.scopeKey,
+            seq: 0,
+          });
+        }
+      },
+    );
+  }
+  const panelMountedRef = useRef<Bool>(true);
+  const [expirySyncState, setExpirySyncState] = useState<{
+    readonly scopeKey: Str;
+    readonly retryAttempt: number;
+    readonly exhausted: Bool;
+  }>({
+    scopeKey: `${workspaceId}:${agentId ?? ""}`,
+    retryAttempt: 0,
+    exhausted: false,
+  });
+  const expiryInitialSyncScopeRef = useRef<NullableStr>(null);
   const [rosterOpen, setRosterOpen] = useState<Bool>(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState<Bool>(false);
   const panelVisible = usePanelTabVisible(workspaceId, tabId);
-  const currentScopeKey = `${workspaceId}:${agentId ?? ""}`;
   const stateRef = useRef<NullableState>(null);
   stateRef.current = state;
   const scopeKeyRef = useRef<Str>("");
@@ -318,9 +432,25 @@ function TeamPanelView({
     loaderRef.current = createScopedPanelLoader<WorkspaceTeamStateOutput>(
       currentScopeKey,
       {
-        onState: (next) => {
+        onState: (next, scopeKey) => {
           stateRef.current = next;
           setState(next);
+          const resolvedScope = next
+            ? (scopeKey ?? currentScopeKeyRef.current)
+            : null;
+          setStateScopeKey(resolvedScope);
+          if (next && resolvedScope) {
+            const nextSeq = bumpCatalogFreshSeq(resolvedScope);
+            setWorkspaceUpdated({
+              scopeKey: resolvedScope,
+              seq: nextSeq,
+            });
+          } else {
+            setWorkspaceUpdated({
+              scopeKey: currentScopeKeyRef.current,
+              seq: 0,
+            });
+          }
         },
         onLoadingChange: (nextLoading) => {
           setLoading(nextLoading);
@@ -353,21 +483,103 @@ function TeamPanelView({
   const isNarrow = widthTier === "narrow";
 
   useEffect(() => {
+    panelMountedRef.current = true;
     loaderRef.current?.setMounted(true);
     actionScopeGuardRef.current?.setMounted(true);
+    catalogLoaderRef.current?.setMounted(true);
     return () => {
+      panelMountedRef.current = false;
       loaderRef.current?.setMounted(false);
       actionScopeGuardRef.current?.setMounted(false);
+      catalogLoaderRef.current?.setMounted(false);
     };
   }, []);
 
+  const scopedState =
+    state && stateScopeKey === currentScopeKey ? state : null;
+
   const currentAgentRecord = useMemo(
     () =>
-      agentId && state
-        ? (state.agents.find((item) => item.agentId === agentId) ?? null)
+      agentId && scopedState
+        ? (scopedState.agents.find((item) => item.agentId === agentId) ?? null)
         : null,
-    [agentId, state],
+    [agentId, scopedState],
   );
+
+  const effectiveCatalogCwd = resolveScopedCatalogCwd({
+    currentScopeKey,
+    stateScopeKey,
+    state,
+    agentId,
+    workspaceDirectory,
+  });
+
+  const catalogScopeKey = useMemo(
+    () => buildPanelCatalogScopeKey(workspaceId, agentId, effectiveCatalogCwd),
+    [workspaceId, agentId, effectiveCatalogCwd],
+  );
+
+  useEffect(() => {
+    catalogLoaderRef.current?.syncScope(catalogScopeKey);
+  }, [catalogScopeKey]);
+
+  const loadPanelCatalog = useCallback(
+    (options?: { readonly force?: Bool; readonly refresh?: Bool }) => {
+      const loader = catalogLoaderRef.current;
+      if (!loader) return Promise.resolve(false);
+      const requestCwd = effectiveCatalogCwd || undefined;
+      return loader.load(
+        catalogScopeKey,
+        () =>
+          fetchProviderCatalog({
+            refresh: options?.refresh ?? false,
+            ...(requestCwd ? { cwd: requestCwd } : {}),
+          }),
+        { force: options?.force },
+      );
+    },
+    [catalogScopeKey, effectiveCatalogCwd, fetchProviderCatalog],
+  );
+
+  const workspaceCatalogVersionRef = useRef<NullableStr>(null);
+  workspaceCatalogVersionRef.current = scopedState?.catalogVersion ?? null;
+  const workspaceCatalogFreshRef = useRef<Bool | undefined>(undefined);
+  workspaceCatalogFreshRef.current = scopedState?.catalogFresh;
+  const effectivePanelCatalogFreshRef = useRef<Bool | null>(null);
+
+  useEffect(() => {
+    if (!swarmScopeExpanded) return;
+    const loaderState = catalogLoaderRef.current?.getState();
+    const sameScope = loaderState?.scopeKey === catalogScopeKey;
+    const currentStatus: ScopedCatalogStatus = sameScope
+      ? loaderState.status
+      : "idle";
+    const currentData = sameScope ? loaderState.data : null;
+    const currentFresh: Bool | null =
+      currentStatus === "error"
+        ? false
+        : currentData !== null
+          ? currentData.catalogFresh !== false
+          : null;
+    const forceReload = shouldForceReloadPanelCatalogOnOpen({
+      panelCatalogStatus: currentStatus,
+      panelCatalogFresh: currentFresh,
+      panelCatalogVersion: currentData?.catalogVersion ?? null,
+      workspaceCatalogVersion: workspaceCatalogVersionRef.current,
+      workspaceCatalogFresh: workspaceCatalogFreshRef.current,
+      effectivePanelCatalogFresh: effectivePanelCatalogFreshRef.current,
+    });
+    if (forceReload) {
+      const needsServerRefresh =
+        currentStatus === "error" ||
+        currentFresh === false ||
+        workspaceCatalogFreshRef.current === false ||
+        effectivePanelCatalogFreshRef.current === false;
+      void loadPanelCatalog({ force: true, refresh: needsServerRefresh });
+      return;
+    }
+    void loadPanelCatalog();
+  }, [swarmScopeExpanded, catalogScopeKey, loadPanelCatalog]);
 
   const effectiveSessionKind = useMemo<SessionKind | null>(() => {
     if (!agentId) return null;
@@ -718,6 +930,355 @@ function TeamPanelView({
     },
     [currentActionScopeKey, currentScopeKey, isCurrentScope, loadState, toast, t],
   );
+
+  const handlePatchSwarmMode = useCallback(
+    async (patchOrFn: SwarmModePatchInput) => {
+      if (swarmTogglingRef.current) return;
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
+      await guard.runScopedAction(actionToken, {
+        onStart: () => {
+          swarmTogglingRef.current = true;
+          setSwarmToggling(true);
+        },
+        execute: () =>
+          patchTeamSettings((current) => {
+            const resolvedPatch =
+              typeof patchOrFn === "function"
+                ? patchOrFn(current.swarmMode)
+                : patchOrFn;
+            return {
+              swarmMode: applySwarmModePatch(
+                current.swarmMode,
+                resolvedPatch,
+                Date.now(),
+              ),
+            };
+          }),
+        onScopedSuccess: async (ok) => {
+          if (ok) {
+            setSwarmNowMs(Date.now());
+            toast.show(t("panel.swarm.scopeUpdatedToast"), {
+              variant: "success",
+            });
+            if (
+              guard.isTokenActive(actionToken) &&
+              isCurrentScope(loaderScopeKey)
+            ) {
+              await loadState({ silent: true });
+            }
+          } else {
+            toast.error(
+              t("panel.swarm.failedToast", {
+                error: t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+          }
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("panel.swarm.failedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => {
+          swarmTogglingRef.current = false;
+          setSwarmToggling(false);
+        },
+      });
+    },
+    [currentActionScopeKey, currentScopeKey, isCurrentScope, loadState, toast, t],
+  );
+
+  const handleMutateSwarmProviders = useCallback(
+    async (mutation: SwarmProviderMutation) => {
+      if (swarmTogglingRef.current) return;
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
+
+      let providersUnchanged = false;
+      await guard.runScopedAction(actionToken, {
+        onStart: () => {
+          swarmTogglingRef.current = true;
+          setSwarmToggling(true);
+        },
+        execute: async () => {
+          const localProviders = storeSettingsValues.swarmMode?.providers;
+          const localCandidate = applySwarmProviderMutation(
+            localProviders,
+            mutation,
+          );
+          if (
+            mutation.kind === "set_provider" &&
+            !mutation.selected &&
+            areSwarmProviderListsEqual(localCandidate, localProviders) &&
+            getBoundClient() !== null
+          ) {
+            const fresh = await readFreshTeamSettings();
+            if (fresh.ok) {
+              const freshProviders = fresh.values.swarmMode?.providers;
+              const freshNext = applySwarmProviderMutation(
+                freshProviders,
+                mutation,
+              );
+              if (areSwarmProviderListsEqual(freshNext, freshProviders)) {
+                providersUnchanged = true;
+                return true;
+              }
+            }
+          }
+
+          return patchTeamSettings((current) => {
+            const nextProviders = applySwarmProviderMutation(
+              current.swarmMode?.providers,
+              mutation,
+            );
+            providersUnchanged = areSwarmProviderListsEqual(
+              nextProviders,
+              current.swarmMode?.providers,
+            );
+            return {
+              swarmMode: applySwarmModePatch(
+                current.swarmMode,
+                { providers: nextProviders },
+                Date.now(),
+              ),
+            };
+          });
+        },
+        onScopedSuccess: async (ok) => {
+          if (ok) {
+            setSwarmNowMs(Date.now());
+            if (
+              providersUnchanged &&
+              mutation.kind === "set_provider" &&
+              !mutation.selected
+            ) {
+              toast.show(t("panel.swarm.useAllProvidersToClearToast"), {
+                variant: "info",
+              });
+            } else {
+              toast.show(t("panel.swarm.scopeUpdatedToast"), {
+                variant: "success",
+              });
+            }
+            if (
+              guard.isTokenActive(actionToken) &&
+              isCurrentScope(loaderScopeKey)
+            ) {
+              await loadState({ silent: true });
+            }
+          } else {
+            toast.error(
+              t("panel.swarm.failedToast", {
+                error: t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+          }
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("panel.swarm.failedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => {
+          swarmTogglingRef.current = false;
+          setSwarmToggling(false);
+        },
+      });
+    },
+    [
+      currentActionScopeKey,
+      currentScopeKey,
+      isCurrentScope,
+      loadState,
+      storeSettingsValues.swarmMode?.providers,
+      toast,
+      t,
+    ],
+  );
+
+  const swarmSnapshotStaleAfterExpiry = isSwarmSnapshotStaleAfterExpiry({
+    serverSwarm: state?.swarmMode,
+    liveSwarm: resolvedSwarmState,
+  });
+  const staleSwarmOverrideModels = hasStaleSwarmOverrideModels({
+    serverSwarm: state?.swarmMode,
+    liveSwarm: resolvedSwarmState,
+  });
+
+  const handleManualExpiryRefresh = useCallback(() => {
+    expiryInitialSyncScopeRef.current = currentScopeKey;
+    setExpirySyncState({
+      scopeKey: currentScopeKey,
+      retryAttempt: 0,
+      exhausted: false,
+    });
+    void loadState({ silent: false, source: "manual" }).finally(() => {
+      if (
+        !panelMountedRef.current ||
+        !isCurrentScope(currentScopeKey) ||
+        stateRef.current?.swarmMode?.active !== true
+      ) {
+        return;
+      }
+      setExpirySyncState((prev) =>
+        prev.scopeKey === currentScopeKey
+          ? { scopeKey: currentScopeKey, retryAttempt: 1, exhausted: false }
+          : prev,
+      );
+    });
+  }, [currentScopeKey, isCurrentScope, loadState]);
+
+  // Reset expiry retry state when scope changes or the server snapshot catches up.
+  useEffect(() => {
+    if (!swarmSnapshotStaleAfterExpiry) {
+      expiryInitialSyncScopeRef.current = null;
+      setExpirySyncState((prev) =>
+        prev.scopeKey === currentScopeKey &&
+        prev.retryAttempt === 0 &&
+        !prev.exhausted
+          ? prev
+          : {
+              scopeKey: currentScopeKey,
+              retryAttempt: 0,
+              exhausted: false,
+            },
+      );
+      return;
+    }
+    setExpirySyncState((prev) =>
+      prev.scopeKey === currentScopeKey
+        ? prev
+        : {
+            scopeKey: currentScopeKey,
+            retryAttempt: 0,
+            exhausted: false,
+          },
+    );
+  }, [swarmSnapshotStaleAfterExpiry, currentScopeKey]);
+
+  // Bounded single-shot silent refresh & exponential backoff retry when a timed
+  // Swarm window has expired locally but the server snapshot still reports active.
+  useEffect(() => {
+    if (!swarmSnapshotStaleAfterExpiry || !panelVisible) {
+      return;
+    }
+    if (expirySyncState.scopeKey !== currentScopeKey) {
+      return;
+    }
+
+    let cancelled = false;
+    const expectedScopeKey = currentScopeKey;
+
+    if (
+      expirySyncState.retryAttempt === 0 &&
+      expiryInitialSyncScopeRef.current !== expectedScopeKey
+    ) {
+      let initialSettled = false;
+      expiryInitialSyncScopeRef.current = expectedScopeKey;
+      void loadState({ silent: true }).finally(() => {
+        initialSettled = true;
+        if (
+          cancelled ||
+          !panelMountedRef.current ||
+          !isCurrentScope(expectedScopeKey) ||
+          stateRef.current?.swarmMode?.active !== true
+        ) {
+          return;
+        }
+        setExpirySyncState((prev) =>
+          prev.scopeKey === expectedScopeKey && prev.retryAttempt === 0
+            ? { scopeKey: expectedScopeKey, retryAttempt: 1, exhausted: false }
+            : prev,
+        );
+      });
+      return () => {
+        cancelled = true;
+        if (
+          !initialSettled &&
+          expiryInitialSyncScopeRef.current === expectedScopeKey
+        ) {
+          expiryInitialSyncScopeRef.current = null;
+        }
+      };
+    }
+
+    if (expirySyncState.retryAttempt <= 0) {
+      return;
+    }
+
+    const plan = planSwarmExpiryRefreshRetry({
+      isStaleAfterExpiry: swarmSnapshotStaleAfterExpiry,
+      isVisible: panelVisible,
+      attemptCount: expirySyncState.retryAttempt - 1,
+    });
+    if (plan.action === "exhausted") {
+      if (!expirySyncState.exhausted) {
+        setExpirySyncState({
+          scopeKey: expectedScopeKey,
+          retryAttempt: expirySyncState.retryAttempt,
+          exhausted: true,
+        });
+      }
+      return;
+    }
+    if (plan.action !== "schedule" || plan.delayMs === null) {
+      return;
+    }
+
+    const scheduledAttempt = expirySyncState.retryAttempt;
+    const timer = setTimeout(() => {
+      if (
+        cancelled ||
+        !panelMountedRef.current ||
+        !isCurrentScope(expectedScopeKey)
+      ) {
+        return;
+      }
+      void loadState({ silent: true }).finally(() => {
+        if (
+          cancelled ||
+          !panelMountedRef.current ||
+          !isCurrentScope(expectedScopeKey) ||
+          stateRef.current?.swarmMode?.active !== true
+        ) {
+          return;
+        }
+        setExpirySyncState((prev) =>
+          prev.scopeKey === expectedScopeKey &&
+          prev.retryAttempt === scheduledAttempt
+            ? {
+                scopeKey: expectedScopeKey,
+                retryAttempt: scheduledAttempt + 1,
+                exhausted: false,
+              }
+            : prev,
+        );
+      });
+    }, plan.delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    swarmSnapshotStaleAfterExpiry,
+    panelVisible,
+    currentScopeKey,
+    expirySyncState.scopeKey,
+    expirySyncState.retryAttempt,
+    expirySyncState.exhausted,
+    isCurrentScope,
+    loadState,
+  ]);
 
   const lockTargetAgentId = agentId ?? targetCommanderId;
   const sessionActionLocked = useIsSessionActionLocked(lockTargetAgentId);
@@ -1590,6 +2151,205 @@ function TeamPanelView({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const panelMemberProviders = useMemo(() => {
+    const providers: (Str | null | undefined)[] = [];
+    for (const member of scopedState?.activePreset.members ?? []) {
+      providers.push(member.provider);
+      for (const spec of member.additionalModels ?? []) {
+        providers.push(spec.provider);
+      }
+    }
+    for (const item of scopedState?.resolvedMembers ?? []) {
+      providers.push(item.provider);
+    }
+    return providers;
+  }, [scopedState?.activePreset.members, scopedState?.resolvedMembers]);
+
+  const panelCatalog =
+    panelCatalogState.scopeKey === catalogScopeKey
+      ? panelCatalogState.data
+      : null;
+  const panelCatalogLoading =
+    panelCatalogState.scopeKey === catalogScopeKey &&
+    panelCatalogState.status === "loading";
+  const panelCatalogError =
+    panelCatalogState.scopeKey === catalogScopeKey &&
+    panelCatalogState.status === "error"
+      ? panelCatalogState.error
+      : null;
+  const rawPanelCatalogFresh: Bool | null =
+    panelCatalogError !== null
+      ? false
+      : panelCatalog !== null
+        ? panelCatalog.catalogFresh === true
+          ? true
+          : panelCatalog.catalogFresh === false
+            ? false
+            : true
+        : null;
+  const panelCatalogUpdatedSeq =
+    panelCatalogUpdated.scopeKey === catalogScopeKey
+      ? panelCatalogUpdated.seq
+      : 0;
+  const workspaceUpdatedSeq =
+    workspaceUpdated.scopeKey === currentScopeKey ? workspaceUpdated.seq : 0;
+  const effectivePanelCatalogFresh = resolveEffectivePanelCatalogFresh({
+    panelCatalogFresh: rawPanelCatalogFresh,
+    panelCatalogVersion: panelCatalog?.catalogVersion ?? null,
+    panelCatalogUpdatedSeq,
+    workspaceCatalogFresh: scopedState?.catalogFresh,
+    workspaceCatalogVersion: scopedState?.catalogVersion,
+    workspaceUpdatedSeq,
+  });
+  effectivePanelCatalogFreshRef.current = effectivePanelCatalogFresh;
+
+  const panelCatalogSyncRef = useRef<{
+    scopeKey: Str;
+    lastKnownCatalogVersion: NullableStr;
+    lastTriggeredDedupeKey: NullableStr;
+  }>({
+    scopeKey: "",
+    lastKnownCatalogVersion: null,
+    lastTriggeredDedupeKey: null,
+  });
+
+  useEffect(() => {
+    const syncState = panelCatalogSyncRef.current;
+    if (syncState.scopeKey !== catalogScopeKey) {
+      syncState.scopeKey = catalogScopeKey;
+      syncState.lastKnownCatalogVersion = null;
+      syncState.lastTriggeredDedupeKey = null;
+    }
+    const decision = evaluatePanelCatalogWorkspaceSync({
+      catalogScopeKey,
+      panelCatalog,
+      panelCatalogFresh: effectivePanelCatalogFresh,
+      liveSwarm: resolvedSwarmState,
+      scopedState,
+      lastKnownCatalogVersion: syncState.lastKnownCatalogVersion,
+      lastTriggeredDedupeKey: syncState.lastTriggeredDedupeKey,
+    });
+    if (decision.shouldRefresh && decision.dedupeKey) {
+      if (panelVisible && isCurrentScope(currentScopeKey)) {
+        syncState.lastKnownCatalogVersion = decision.nextKnownVersion;
+        syncState.lastTriggeredDedupeKey = decision.dedupeKey;
+        void loadState({ silent: true });
+      }
+    } else {
+      syncState.lastKnownCatalogVersion = decision.nextKnownVersion;
+    }
+  }, [
+    catalogScopeKey,
+    panelCatalog,
+    effectivePanelCatalogFresh,
+    resolvedSwarmState,
+    scopedState,
+    panelVisible,
+    currentScopeKey,
+    isCurrentScope,
+    loadState,
+  ]);
+
+  const availableSwarmProviders = useMemo(
+    () =>
+      buildSwarmProviderOptions({
+        catalogProviders: panelCatalog?.providers,
+        configuredProviders: swarmBanner.providers,
+        memberProviders: panelMemberProviders,
+      }),
+    [panelCatalog?.providers, swarmBanner.providers, panelMemberProviders],
+  );
+
+  const swarmProviderLabels = useMemo(
+    () =>
+      new Map<Str, Str>(
+        availableSwarmProviders.map((option) => [option.id, option.label]),
+      ),
+    [availableSwarmProviders],
+  );
+
+  const swarmOverrideResolution = useMemo(
+    () =>
+      deriveSwarmOverrideResolutionStatus({
+        swarm: resolvedSwarmState,
+        members: scopedState?.resolvedMembers,
+        panelCatalogFresh: effectivePanelCatalogFresh,
+      }),
+    [
+      resolvedSwarmState,
+      scopedState?.resolvedMembers,
+      effectivePanelCatalogFresh,
+    ],
+  );
+
+  const commanderTeamChildren = useMemo(() => {
+    if (!scopedState || !slotCommanderId) return [];
+    return scopedState.agents.filter(
+      (item) =>
+        item.parentAgentId === slotCommanderId &&
+        isCommanderSwarmPoolChild(item),
+    );
+  }, [scopedState, slotCommanderId]);
+
+  const serverMembersHaveCapacity = useMemo(
+    () =>
+      Boolean(
+        scopedState?.resolvedMembers.some(
+          (item) => item.runningCount !== undefined,
+        ),
+      ),
+    [scopedState?.resolvedMembers],
+  );
+
+  const liveSwarmCapacity = useMemo(
+    () =>
+      deriveLiveSwarmCapacityView({
+        liveSwarm: resolvedSwarmState,
+        resolvedMembers: scopedState?.resolvedMembers ?? [],
+        serverSwarmCapacity: scopedState?.swarmCapacity,
+        serverMembersHaveCapacity,
+        commanderTeamChildren,
+        panelCatalogFresh: effectivePanelCatalogFresh,
+      }),
+    [
+      resolvedSwarmState,
+      scopedState?.resolvedMembers,
+      scopedState?.swarmCapacity,
+      serverMembersHaveCapacity,
+      commanderTeamChildren,
+      effectivePanelCatalogFresh,
+    ],
+  );
+
+  const swarmScopeLabel = useMemo(
+    () =>
+      formatSwarmProviderScope({
+        providers: swarmBanner.providers,
+        providerPolicy: swarmBanner.providerPolicy,
+        providerLabels: swarmProviderLabels,
+        locale,
+        overrideResolution: swarmOverrideResolution,
+      }),
+    [
+      swarmBanner.providers,
+      swarmBanner.providerPolicy,
+      swarmProviderLabels,
+      locale,
+      swarmOverrideResolution,
+    ],
+  );
+
+  const swarmPolicyOptions: readonly {
+    readonly id: SwarmProviderPolicy;
+    readonly label: Str;
+  }[] = SWARM_PROVIDER_POLICIES.map((policy) => ({
+    id: policy,
+    label:
+      policy === "override"
+        ? t("panel.swarm.providerPolicyOverride")
+        : t("panel.swarm.providerPolicyFilter"),
+  }));
+
   const swarmStrategyLabel =
     swarmBanner.concurrencyMode === "multiplier"
       ? t("panel.swarm.strategyMultiplierShort", {
@@ -1849,6 +2609,9 @@ function TeamPanelView({
           borderRadius: 9,
           paddingHorizontal: 10,
           paddingVertical: 8,
+          gap: 8,
+        },
+        swarmBarTopRow: {
           flexDirection: isNarrow ? "column" : "row",
           alignItems: isNarrow ? "flex-start" : "center",
           justifyContent: "space-between",
@@ -1861,12 +2624,71 @@ function TeamPanelView({
           gap: 6,
           flex: 1,
         },
+        swarmBarActions: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+        },
         swarmBarLabel: {
           color: swarmBanner.active
             ? swarmBadgePalette.text
             : theme.colors.foreground,
           fontSize: 12.5,
           fontWeight: "600",
+        },
+        swarmScopeDrawer: {
+          borderTopColor: swarmBanner.active
+            ? swarmBadgePalette.border
+            : theme.colors.border,
+          borderTopWidth: StyleSheet.hairlineWidth,
+          paddingTop: 8,
+          gap: 8,
+        },
+        swarmProviderRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 6,
+          alignItems: "center",
+        },
+        swarmProviderPill: {
+          backgroundColor: theme.colors.surface1,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 9,
+          paddingVertical: 4,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+        },
+        swarmProviderPillActive: {
+          backgroundColor: swarmBadgePalette.bg,
+          borderColor: swarmBadgePalette.border,
+        },
+        swarmProviderPillText: {
+          color: theme.colors.foreground,
+          fontSize: 11.5,
+          fontWeight: "500",
+        },
+        swarmProviderPillTextActive: {
+          color: swarmBadgePalette.text,
+          fontSize: 11.5,
+          fontWeight: "700",
+        },
+        swarmProviderOfflineTag: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10,
+          fontWeight: "500",
+        },
+        segmentBtnSwarmActive: {
+          backgroundColor: swarmBadgePalette.bg,
+          borderColor: swarmBadgePalette.border,
+          borderWidth: 1,
+        },
+        segmentTextSwarmActive: {
+          color: swarmBadgePalette.text,
+          fontWeight: "700",
         },
         btnSwarm: {
           backgroundColor: swarmBadgePalette.bg,
@@ -2082,10 +2904,19 @@ function TeamPanelView({
 
   const renderMemberCard = (member: TeamMember, isOptional: Bool) => {
     const resolved = resolvedByMemberId.get(member.id);
+    const hideStaleOverride = shouldHideStaleSwarmMemberOverride({
+      hasStaleOverrideModels: staleSwarmOverrideModels,
+      resolved,
+    });
     const isFallback =
-      resolved?.status === "fallback-host" ||
-      resolved?.status === "fallback-caller";
-    const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
+      !hideStaleOverride &&
+      (resolved?.status === "fallback-host" ||
+        resolved?.status === "fallback-caller");
+    const poolSpecs = hideStaleOverride
+      ? member.provider !== AUTO_PROVIDER
+        ? getMemberModelSpecs(member)
+        : []
+      : getPanelMemberPoolSpecs(member, resolved);
     const slotCounts = roleSlotCounts[member.roleId.toLowerCase()];
     const {
       baseMaxConcurrency,
@@ -2099,14 +2930,19 @@ function TeamPanelView({
       member,
       resolved,
       swarm: resolvedSwarmState,
+      liveSwarmCapacity,
+      serverSwarm: scopedState?.swarmMode,
+      serverSwarmCapacity: scopedState?.swarmCapacity,
       slotCounts,
+      panelCatalogFresh: effectivePanelCatalogFresh,
     });
-    const slotPillStyle = isAtCapacity
+    const slotPillFull = isAtCapacity;
+    const slotPillStyle = slotPillFull
       ? styles.pillWarning
       : runningCount > 0
         ? styles.pillAccent
         : styles.pillDisabled;
-    const slotTextStyle = isAtCapacity
+    const slotTextStyle = slotPillFull
       ? styles.pillTextWarning
       : runningCount > 0
         ? styles.pillTextAccent
@@ -2132,6 +2968,23 @@ function TeamPanelView({
             <View style={[styles.pillBadge, styles.pillAccent]}>
               <Text style={styles.pillTextAccent}>
                 {t("panel.sessionOverrideBadge")}
+              </Text>
+            </View>
+          ) : null}
+          {swarmBanner.active && resolved?.swarmProviderOverridden ? (
+            <View style={[styles.pillBadge, styles.pillSwarm]}>
+              <Icon name="Zap" size={11} color={swarmBadgePalette.text} />
+              <Text style={styles.pillTextSwarm}>
+                {t("panel.swarm.providerOverriddenBadge", {
+                  provider: resolved.provider,
+                })}
+              </Text>
+            </View>
+          ) : swarmBanner.active && resolved?.swarmPoolTrimmed ? (
+            <View style={[styles.pillBadge, styles.pillSwarm]}>
+              <Icon name="Zap" size={11} color={swarmBadgePalette.text} />
+              <Text style={styles.pillTextSwarm}>
+                {t("panel.swarm.poolTrimmedBadge")}
               </Text>
             </View>
           ) : null}
@@ -2174,7 +3027,7 @@ function TeamPanelView({
               </Text>
             </View>
           ) : null}
-          {resolved?.status === "auto-matched" ? (
+          {!hideStaleOverride && resolved?.status === "auto-matched" ? (
             <View style={[styles.pillBadge, styles.pillAccent]}>
               <Text style={styles.pillTextAccent}>{t("panel.autoBadge")}</Text>
             </View>
@@ -2200,7 +3053,9 @@ function TeamPanelView({
           />
         ) : (
           <Text style={isOptional ? styles.mutedText : styles.infoLine}>
-            {t("panel.autoUnresolvedHint")}
+            {hideStaleOverride
+              ? t("panel.swarm.expirySyncingModelHint")
+              : t("panel.autoUnresolvedHint")}
           </Text>
         )}
         {isFallback && resolved ? (
@@ -2246,10 +3101,18 @@ function TeamPanelView({
       item.provider,
       item.model ?? "",
     );
+    const hideStaleSyncAdvice = shouldHideStaleSwarmAgentSyncAdvice({
+      hasStaleOverrideModels: staleSwarmOverrideModels,
+      item,
+    });
     const showUpdateInPlace =
-      item.status !== "closed" && item.syncStatus === "update-in-place";
+      !hideStaleSyncAdvice &&
+      item.status !== "closed" &&
+      item.syncStatus === "update-in-place";
     const showReplaceProvider =
-      item.status !== "closed" && item.syncStatus === "replace-provider";
+      !hideStaleSyncAdvice &&
+      item.status !== "closed" &&
+      item.syncStatus === "replace-provider";
     const isExternalWorktree = item.isExternalWorktree === true;
     const worktreePath = isExternalWorktree
       ? formatWorktreeShortPath(item.cwd, item.agentWorkspaceId)
@@ -2631,67 +3494,344 @@ function TeamPanelView({
 
         {/* Swarm Mode One-Click Quick Bar */}
         <View style={styles.swarmBarBox}>
-          <View style={styles.swarmBarLeft}>
-            <Icon
-              name="Zap"
-              size={13}
-              color={
-                swarmBanner.active
-                  ? swarmBadgePalette.text
-                  : swarmBanner.expired
-                    ? theme.colors.statusWarning
-                    : theme.colors.foregroundMuted
-              }
-            />
-            <Text style={styles.swarmBarLabel}>{t("panel.swarm.label")}</Text>
-            <View
-              style={[
-                styles.pillBadge,
-                swarmBanner.active
-                  ? styles.pillSwarm
-                  : swarmBanner.expired
-                    ? styles.pillWarning
-                    : styles.pillDisabled,
-              ]}
-            >
-              <Text
-                style={
+          <View style={styles.swarmBarTopRow}>
+            <View style={styles.swarmBarLeft}>
+              <Icon
+                name="Zap"
+                size={13}
+                color={
                   swarmBanner.active
-                    ? styles.pillTextSwarm
+                    ? swarmBadgePalette.text
                     : swarmBanner.expired
-                      ? styles.pillTextWarning
-                      : styles.pillTextMuted
+                      ? theme.colors.statusWarning
+                      : theme.colors.foregroundMuted
                 }
+              />
+              <Text style={styles.swarmBarLabel}>{t("panel.swarm.label")}</Text>
+              <View
+                style={[
+                  styles.pillBadge,
+                  swarmBanner.active
+                    ? styles.pillSwarm
+                    : swarmBanner.expired
+                      ? styles.pillWarning
+                      : styles.pillDisabled,
+                ]}
               >
-                {panelSwarmStatusText}
-              </Text>
+                <Text
+                  style={
+                    swarmBanner.active
+                      ? styles.pillTextSwarm
+                      : swarmBanner.expired
+                        ? styles.pillTextWarning
+                        : styles.pillTextMuted
+                  }
+                >
+                  {panelSwarmStatusText}
+                </Text>
+              </View>
+              {swarmScopeLabel !== null ? (
+                <View
+                  style={[
+                    styles.pillBadge,
+                    swarmBanner.active &&
+                    swarmOverrideResolution === "unverified"
+                      ? styles.pillWarning
+                      : swarmBanner.active
+                        ? styles.pillSwarm
+                        : styles.pillDisabled,
+                  ]}
+                >
+                  <Text
+                    style={
+                      swarmBanner.active &&
+                      swarmOverrideResolution === "unverified"
+                        ? styles.pillTextWarning
+                        : swarmBanner.active
+                          ? styles.pillTextSwarm
+                          : styles.pillTextMuted
+                    }
+                  >
+                    {swarmScopeLabel}
+                  </Text>
+                </View>
+              ) : null}
+              {liveSwarmCapacity !== null ? (
+                <View
+                  style={[
+                    styles.pillBadge,
+                    liveSwarmCapacity.capacityKnown &&
+                    liveSwarmCapacity.totalAvailableSlots === 0
+                      ? styles.pillWarning
+                      : styles.pillSwarm,
+                  ]}
+                >
+                  <Icon
+                    name="Zap"
+                    size={11}
+                    color={
+                      liveSwarmCapacity.capacityKnown &&
+                      liveSwarmCapacity.totalAvailableSlots === 0
+                        ? theme.colors.statusWarning
+                        : swarmBadgePalette.text
+                    }
+                  />
+                  <Text
+                    style={
+                      liveSwarmCapacity.capacityKnown &&
+                      liveSwarmCapacity.totalAvailableSlots === 0
+                        ? styles.pillTextWarning
+                        : styles.pillTextSwarm
+                    }
+                  >
+                    {liveSwarmCapacity.capacityKnown
+                      ? t("panel.swarm.totalCapacityBadge", {
+                          running: liveSwarmCapacity.totalRunning,
+                          cap: liveSwarmCapacity.totalCap,
+                          available: liveSwarmCapacity.totalAvailableSlots,
+                        })
+                      : t("panel.swarm.totalCapacityUnknownBadge", {
+                          cap: liveSwarmCapacity.totalCap,
+                        })}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+
+            <View style={styles.swarmBarActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: swarmScopeExpanded }}
+                onPress={() => setSwarmScopeExpanded((prev) => !prev)}
+                style={[styles.btn, styles.btnCompact]}
+              >
+                <Text style={styles.btnText}>
+                  {t("panel.swarm.scopeToggleAction")}
+                </Text>
+                <Icon
+                  name={swarmScopeExpanded ? "ChevronDown" : "ChevronRight"}
+                  size={12}
+                  color={theme.colors.foregroundMuted}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={swarmToggling}
+                onPress={() => void handleToggleSwarmMode(!swarmBanner.active)}
+                style={[
+                  styles.btn,
+                  styles.btnCompact,
+                  swarmBanner.active ? null : styles.btnSwarm,
+                  swarmToggling ? styles.btnDisabled : null,
+                ]}
+              >
+                <Text
+                  style={
+                    swarmBanner.active ? styles.btnText : styles.btnTextSwarm
+                  }
+                >
+                  {swarmToggling
+                    ? t("panel.swarm.updatingAction")
+                    : swarmBanner.active
+                      ? t("panel.swarm.disableAction")
+                      : swarmBanner.expired
+                        ? t("panel.swarm.reenableAction")
+                        : t("panel.swarm.enableAction")}
+                </Text>
+              </Pressable>
             </View>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            disabled={swarmToggling}
-            onPress={() => void handleToggleSwarmMode(!swarmBanner.active)}
-            style={[
-              styles.btn,
-              styles.btnCompact,
-              swarmBanner.active ? null : styles.btnSwarm,
-              swarmToggling ? styles.btnDisabled : null,
-            ]}
-          >
-            <Text
-              style={
-                swarmBanner.active ? styles.btnText : styles.btnTextSwarm
-              }
-            >
-              {swarmToggling
-                ? t("panel.swarm.updatingAction")
-                : swarmBanner.active
-                  ? t("panel.swarm.disableAction")
-                  : swarmBanner.expired
-                    ? t("panel.swarm.reenableAction")
-                    : t("panel.swarm.enableAction")}
-            </Text>
-          </Pressable>
+
+          {swarmSnapshotStaleAfterExpiry && expirySyncState.exhausted ? (
+            <View style={styles.swarmBarTopRow}>
+              <Text style={styles.warningText}>
+                {t("panel.swarm.expiryRefreshFailedHint")}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                disabled={refreshing}
+                onPress={handleManualExpiryRefresh}
+                style={[
+                  styles.btn,
+                  styles.btnCompact,
+                  refreshing ? styles.btnDisabled : null,
+                ]}
+              >
+                <Icon
+                  name="RefreshCw"
+                  size={12}
+                  color={theme.colors.foreground}
+                />
+                <Text style={styles.btnText}>
+                  {t("panel.swarm.refreshAfterExpiryAction")}
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {swarmScopeExpanded ? (
+            <View style={styles.swarmScopeDrawer}>
+              <View style={styles.swarmProviderRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{
+                    selected: swarmBanner.providers.length === 0,
+                  }}
+                  disabled={swarmToggling}
+                  onPress={() => {
+                    if (swarmBanner.providers.length > 0) {
+                      void handleMutateSwarmProviders({ kind: "clear_all" });
+                    }
+                  }}
+                  style={[
+                    styles.swarmProviderPill,
+                    swarmBanner.providers.length === 0
+                      ? styles.swarmProviderPillActive
+                      : null,
+                    swarmToggling ? styles.btnDisabled : null,
+                  ]}
+                >
+                  <Text
+                    style={
+                      swarmBanner.providers.length === 0
+                        ? styles.swarmProviderPillTextActive
+                        : styles.swarmProviderPillText
+                    }
+                  >
+                    {t("panel.swarm.providerAllOption")}
+                  </Text>
+                </Pressable>
+
+                {availableSwarmProviders.map((option) => {
+                  const selected = swarmBanner.providers.includes(option.id);
+                  return (
+                    <Pressable
+                      key={`panel-swarm-provider-${option.id}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      disabled={swarmToggling}
+                      onPress={() => {
+                        void handleMutateSwarmProviders({
+                          kind: "set_provider",
+                          provider: option.id,
+                          selected: !selected,
+                        });
+                      }}
+                      style={[
+                        styles.swarmProviderPill,
+                        selected ? styles.swarmProviderPillActive : null,
+                        swarmToggling ? styles.btnDisabled : null,
+                      ]}
+                    >
+                      <Text
+                        style={
+                          selected
+                            ? styles.swarmProviderPillTextActive
+                            : styles.swarmProviderPillText
+                        }
+                      >
+                        {option.label}
+                      </Text>
+                      {!option.ready ? (
+                        <Text style={styles.swarmProviderOfflineTag}>
+                          {t("panel.swarm.providerOfflineTag")}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+
+                {panelCatalogLoading && availableSwarmProviders.length === 0 ? (
+                  <Text style={styles.mutedText}>
+                    {t("panel.swarm.loadingProvidersHint")}
+                  </Text>
+                ) : null}
+              </View>
+
+              {panelCatalogError !== null ||
+              panelCatalog?.catalogFresh === false ||
+              effectivePanelCatalogFresh === false ? (
+                <View style={styles.swarmBarTopRow}>
+                  <Text style={styles.warningText}>
+                    {t("panel.swarm.catalogLoadFailedHint")}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={panelCatalogLoading}
+                    onPress={() =>
+                      void loadPanelCatalog({ force: true, refresh: true })
+                    }
+                    style={[
+                      styles.btn,
+                      styles.btnCompact,
+                      panelCatalogLoading ? styles.btnDisabled : null,
+                    ]}
+                  >
+                    <Icon
+                      name="RefreshCw"
+                      size={12}
+                      color={theme.colors.foreground}
+                    />
+                    <Text style={styles.btnText}>
+                      {t("panel.swarm.retryProvidersAction")}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
+              {swarmBanner.providers.length === 1 ? (
+                <Text style={styles.mutedText}>
+                  {t("panel.swarm.useAllProvidersHint")}
+                </Text>
+              ) : null}
+
+              {swarmBanner.providers.length > 0 ? (
+                <>
+                  <View accessibilityRole="tablist" style={styles.segmentBar}>
+                    {swarmPolicyOptions.map((option) => {
+                      const selected = swarmBanner.providerPolicy === option.id;
+                      return (
+                        <Pressable
+                          key={`panel-swarm-policy-${option.id}`}
+                          accessibilityRole="tab"
+                          accessibilityState={{ selected }}
+                          disabled={swarmToggling}
+                          onPress={() => {
+                            if (swarmBanner.providerPolicy !== option.id) {
+                              void handlePatchSwarmMode({
+                                providerPolicy: option.id,
+                              });
+                            }
+                          }}
+                          style={[
+                            styles.segmentBtn,
+                            selected ? styles.segmentBtnSwarmActive : null,
+                            swarmToggling ? styles.btnDisabled : null,
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.segmentText,
+                              selected ? styles.segmentTextSwarmActive : null,
+                            ]}
+                          >
+                            {option.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <Text style={styles.mutedText}>
+                    {swarmBanner.providerPolicy === "override"
+                      ? t("panel.swarm.providerPolicyOverrideHint")
+                      : t("panel.swarm.providerPolicyFilterHint")}
+                  </Text>
+                </>
+              ) : null}
+            </View>
+          ) : null}
         </View>
 
         {state?.excludedByDirectory && !state.effectiveEnabled ? (
@@ -3227,6 +4367,48 @@ function TeamPanelView({
 
         {rosterOpen ? (
           <View style={styles.accordionBody}>
+            {liveSwarmCapacity !== null ? (
+              <View style={styles.metaRow}>
+                <View
+                  style={[
+                    styles.pillBadge,
+                    liveSwarmCapacity.capacityKnown &&
+                    liveSwarmCapacity.totalAvailableSlots === 0
+                      ? styles.pillWarning
+                      : styles.pillSwarm,
+                  ]}
+                >
+                  <Icon
+                    name="Zap"
+                    size={11}
+                    color={
+                      liveSwarmCapacity.capacityKnown &&
+                      liveSwarmCapacity.totalAvailableSlots === 0
+                        ? theme.colors.statusWarning
+                        : swarmBadgePalette.text
+                    }
+                  />
+                  <Text
+                    style={
+                      liveSwarmCapacity.capacityKnown &&
+                      liveSwarmCapacity.totalAvailableSlots === 0
+                        ? styles.pillTextWarning
+                        : styles.pillTextSwarm
+                    }
+                  >
+                    {liveSwarmCapacity.capacityKnown
+                      ? t("panel.swarm.totalCapacityBadge", {
+                          running: liveSwarmCapacity.totalRunning,
+                          cap: liveSwarmCapacity.totalCap,
+                          available: liveSwarmCapacity.totalAvailableSlots,
+                        })
+                      : t("panel.swarm.totalCapacityUnknownBadge", {
+                          cap: liveSwarmCapacity.totalCap,
+                        })}
+                  </Text>
+                </View>
+              </View>
+            ) : null}
             <Text style={styles.subSectionTitle}>
               {t("panel.activeMembersTitle", { count: activeMembers.length })}
             </Text>

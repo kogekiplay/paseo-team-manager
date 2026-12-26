@@ -70,7 +70,6 @@ import {
   normalizeSwarmModeSettings,
   resolveEffectiveMemberConcurrency,
   resolveSwarmModeState,
-  type SwarmModeSettingsPatch,
 } from "../shared/swarm-mode.ts";
 import {
   classifyDesktopQaRefreshFeedback,
@@ -87,24 +86,35 @@ import {
 } from "./model-spec-pills.tsx";
 import {
   acceptPreviewRpcResult,
+  applySwarmProviderMutation,
+  areSwarmProviderListsEqual,
+  buildCatalogPreviewContextKey,
   buildSwarmPreviewStateKey,
+  buildSwarmProviderOptions,
   classifyDesktopQaTabIndicator,
   classifyResponsiveWidth,
   commitIndependentSwarmUpdate,
   DEFAULT_SETTINGS_TAB,
   deriveSwarmBannerView,
+  deriveSwarmOverrideResolutionStatus,
+  formatSwarmProviderScope,
   formatSwarmRemainingTime,
   getCompactMemberPoolSummary,
+  isCatalogVerifiedForSwarm,
+  isPreviewRpcResultFresh,
   planSwarmCountdownSchedule,
   reconcileLocalSettingsAfterQueueSettle,
   resolveDisplayedPreviewText,
   resolvePreviewTextForCopy,
   resolveSwarmTimerTickNowMs,
   shouldFetchDesktopQaStatus,
+  shouldInvalidateClientCatalogFromPreview,
   shouldRunSwarmCountdownTimer,
   splitPresetMembers,
   subscribeSwarmVisibilityRefresh,
   type SettingsTabId,
+  type SwarmModePatchInput,
+  type SwarmProviderMutation,
   type TaggedPreviewResult,
 } from "./settings-layout-model.ts";
 import {
@@ -194,7 +204,14 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
           },
         }
       : {}),
-    ...(swarmMode !== undefined ? { swarmMode: { ...swarmMode } } : {}),
+    ...(swarmMode !== undefined
+      ? {
+          swarmMode: {
+            ...swarmMode,
+            providers: [...swarmMode.providers],
+          },
+        }
+      : {}),
     enableFreefallMcp: resolved.enabled,
     excludedDirectories: [...values.excludedDirectories],
     presets: values.presets.map((preset) => ({
@@ -277,10 +294,22 @@ function ReadyTeamSettingsContent({
   const [newDirInput, setNewDirInput] = useState<Str>("");
 
   const [catalog, setCatalog] = useState<NullableCatalog>(null);
+  const [catalogRevision, setCatalogRevision] = useState<number>(0);
   const [catalogLoading, setCatalogLoading] = useState<Bool>(false);
   const [catalogError, setCatalogError] = useState<NullableStr>(null);
+  const catalogReqRef = useRef(0);
   const catalogHomeDirRef = useRef<Str | undefined>(undefined);
   catalogHomeDirRef.current = catalog?.homeDir;
+  const catalogFresh = isCatalogVerifiedForSwarm({
+    catalog,
+    catalogLoading,
+    catalogError,
+  });
+  const catalogVersion = catalog?.catalogVersion ?? null;
+  const catalogFreshRef = useRef<boolean>(catalogFresh);
+  catalogFreshRef.current = catalogFresh;
+  const catalogVersionRef = useRef<string | null>(catalogVersion);
+  catalogVersionRef.current = catalogVersion;
 
   // Modals & default-collapsed accordions
   const [memberModalOpen, setMemberModalOpen] = useState<Bool>(false);
@@ -582,6 +611,8 @@ function ReadyTeamSettingsContent({
     queueDriver.activate();
     return () => {
       mountedRef.current = false;
+      catalogReqRef.current += 1;
+      previewReqRef.current += 1;
       desktopQaStatusReqRef.current += 1;
       desktopQaRefreshGenRef.current += 1;
       desktopQaRefreshInFlightRef.current = false;
@@ -686,15 +717,27 @@ function ReadyTeamSettingsContent({
 
   const loadCatalog = useCallback(
     async (refresh = false) => {
+      const reqId = catalogReqRef.current + 1;
+      catalogReqRef.current = reqId;
+      catalogFreshRef.current = false;
+      previewReqRef.current += 1;
       setCatalogLoading(true);
       setCatalogError(null);
+      setPreviewResult(null);
+      setCatalogRevision((rev) => rev + 1);
       try {
         const result = await fetchProviderCatalog({ refresh });
+        if (catalogReqRef.current !== reqId) return;
         setCatalog(result);
+        setCatalogRevision((rev) => rev + 1);
       } catch (error) {
+        if (catalogReqRef.current !== reqId) return;
         setCatalogError(error instanceof Error ? error.message : String(error));
+        setCatalogRevision((rev) => rev + 1);
       } finally {
-        setCatalogLoading(false);
+        if (catalogReqRef.current === reqId) {
+          setCatalogLoading(false);
+        }
       }
     },
     [fetchProviderCatalog],
@@ -704,7 +747,10 @@ function ReadyTeamSettingsContent({
     void loadCatalog(false);
   }, [loadCatalog]);
 
-  const resolvedPresetResult = useMemo(
+  // Base host resolution without Swarm override: used exclusively by
+  // hasLockableMembers, lockPresetMembersToHost, handleApplyFallback, and
+  // MemberEditorModal so temporary Swarm overrides are never persisted back.
+  const baseResolvedPresetResult = useMemo(
     () =>
       activePreset
         ? resolvePresetMembers(activePreset, catalog?.providers ?? EMPTY_PROVIDERS)
@@ -712,15 +758,15 @@ function ReadyTeamSettingsContent({
     [activePreset, catalog?.providers],
   );
 
-  const resolvedByMemberId = useMemo(() => {
+  const baseResolvedByMemberId = useMemo(() => {
     const map = new Map<Str, ResolvedTeamMember>();
-    if (resolvedPresetResult) {
-      for (const item of resolvedPresetResult.resolved) {
+    if (baseResolvedPresetResult) {
+      for (const item of baseResolvedPresetResult.resolved) {
         map.set(item.configured.id, item);
       }
     }
     return map;
-  }, [resolvedPresetResult]);
+  }, [baseResolvedPresetResult]);
 
   const { core: coreMembers, onDemand: onDemandMembers } = useMemo(
     () => splitPresetMembers(activePreset?.members ?? EMPTY_MEMBERS),
@@ -730,12 +776,12 @@ function ReadyTeamSettingsContent({
   const hasLockableMembers = useMemo(
     () =>
       Boolean(
-        resolvedPresetResult?.resolved.some(
+        baseResolvedPresetResult?.resolved.some(
           (item) =>
             item.status === "auto-matched" || item.status === "fallback-host",
         ),
       ),
-    [resolvedPresetResult],
+    [baseResolvedPresetResult],
   );
 
   const hasNonAutoMembers = useMemo(
@@ -968,6 +1014,86 @@ function ReadyTeamSettingsContent({
     [localValues.swarmMode, swarmNowMs],
   );
 
+  // Effective runtime resolution including live Swarm provider policy: used
+  // ONLY for member card display and live prompt preview, never template saves.
+  const effectiveResolvedPresetResult = useMemo(
+    () =>
+      activePreset
+        ? resolvePresetMembers(
+            activePreset,
+            catalog?.providers ?? EMPTY_PROVIDERS,
+            undefined,
+            resolvedSwarmState,
+            { catalogFresh },
+          )
+        : null,
+    [activePreset, catalog?.providers, resolvedSwarmState, catalogFresh],
+  );
+
+  const effectiveResolvedByMemberId = useMemo(() => {
+    const map = new Map<Str, ResolvedTeamMember>();
+    if (effectiveResolvedPresetResult) {
+      for (const item of effectiveResolvedPresetResult.resolved) {
+        map.set(item.configured.id, item);
+      }
+    }
+    return map;
+  }, [effectiveResolvedPresetResult]);
+
+  const activePresetMemberProviders = useMemo(
+    () =>
+      (activePreset?.members ?? EMPTY_MEMBERS).flatMap((member) => [
+        member.provider,
+        ...(member.additionalModels ?? []).map((spec) => spec.provider),
+      ]),
+    [activePreset?.members],
+  );
+
+  const availableSwarmProviders = useMemo(
+    () =>
+      buildSwarmProviderOptions({
+        catalogProviders: catalog?.providers ?? EMPTY_PROVIDERS,
+        configuredProviders: swarmBanner.providers,
+        memberProviders: activePresetMemberProviders,
+      }),
+    [catalog?.providers, swarmBanner.providers, activePresetMemberProviders],
+  );
+
+  const swarmProviderLabels = useMemo(
+    () =>
+      new Map<Str, Str>(
+        availableSwarmProviders.map((option) => [option.id, option.label]),
+      ),
+    [availableSwarmProviders],
+  );
+
+  const swarmOverrideResolution = useMemo(
+    () =>
+      deriveSwarmOverrideResolutionStatus({
+        swarm: resolvedSwarmState,
+        members: effectiveResolvedPresetResult?.resolved,
+      }),
+    [resolvedSwarmState, effectiveResolvedPresetResult?.resolved],
+  );
+
+  const swarmScopeLabel = useMemo(
+    () =>
+      formatSwarmProviderScope({
+        providers: swarmBanner.providers,
+        providerPolicy: swarmBanner.providerPolicy,
+        providerLabels: swarmProviderLabels,
+        locale,
+        overrideResolution: swarmOverrideResolution,
+      }),
+    [
+      swarmBanner.providers,
+      swarmBanner.providerPolicy,
+      swarmProviderLabels,
+      locale,
+      swarmOverrideResolution,
+    ],
+  );
+
   useEffect(() => {
     setSwarmNowMs(Date.now());
   }, [localValues.swarmMode, activeTab]);
@@ -1130,11 +1256,88 @@ function ReadyTeamSettingsContent({
   );
 
   const handlePatchSwarmMode = useCallback(
-    (patch: SwarmModeSettingsPatch) =>
-      commitSwarmModeUpdate((confirmedSwarm, now) =>
-        applySwarmModePatch(confirmedSwarm, patch, now),
-      ),
+    (patchOrFn: SwarmModePatchInput) =>
+      commitSwarmModeUpdate((confirmedSwarm, now) => {
+        const resolvedPatch =
+          typeof patchOrFn === "function"
+            ? patchOrFn(confirmedSwarm)
+            : patchOrFn;
+        return applySwarmModePatch(confirmedSwarm, resolvedPatch, now);
+      }),
     [commitSwarmModeUpdate],
+  );
+
+  const handleMutateSwarmProviders = useCallback(
+    async (mutation: SwarmProviderMutation): AsyncBool => {
+      const confirmed = getLatestConfirmedBaseline().values.swarmMode;
+      const candidate = applySwarmProviderMutation(
+        confirmed?.providers,
+        mutation,
+      );
+      if (
+        mutation.kind === "set_provider" &&
+        !mutation.selected &&
+        areSwarmProviderListsEqual(candidate, confirmed?.providers)
+      ) {
+        // Re-read authoritative settings in case another window added a 2nd provider.
+        if (getBoundClient() !== null) {
+          const fresh = await readFreshTeamSettings();
+          if (fresh.ok) {
+            const freshSwarm = fresh.values.swarmMode;
+            const freshNext = applySwarmProviderMutation(
+              freshSwarm?.providers,
+              mutation,
+            );
+            if (areSwarmProviderListsEqual(freshNext, freshSwarm?.providers)) {
+              const nextLocal: TeamSettingsValues = {
+                ...localValuesRef.current,
+              };
+              if (freshSwarm !== undefined) {
+                nextLocal.swarmMode = {
+                  ...freshSwarm,
+                  providers: [...freshSwarm.providers],
+                };
+              } else {
+                delete nextLocal.swarmMode;
+              }
+              localValuesRef.current = nextLocal;
+              if (mountedRef.current) {
+                setLocalValues(nextLocal);
+                toast.show(t("settings.swarm.useAllProvidersToClearToast"), {
+                  variant: "info",
+                });
+              }
+              return true;
+            }
+          }
+        } else {
+          await settingsRef.current.reload();
+          const reloadedSwarm = getLatestConfirmedBaseline().values.swarmMode;
+          const reloadedNext = applySwarmProviderMutation(
+            reloadedSwarm?.providers,
+            mutation,
+          );
+          if (
+            areSwarmProviderListsEqual(reloadedNext, reloadedSwarm?.providers)
+          ) {
+            if (mountedRef.current) {
+              toast.show(t("settings.swarm.useAllProvidersToClearToast"), {
+                variant: "info",
+              });
+            }
+            return true;
+          }
+        }
+      }
+
+      return handlePatchSwarmMode((confirmedSwarm) => ({
+        providers: applySwarmProviderMutation(
+          confirmedSwarm?.providers,
+          mutation,
+        ),
+      }));
+    },
+    [getLatestConfirmedBaseline, handlePatchSwarmMode, toast, t],
   );
 
   const swarmPreviewStateKey = useMemo(
@@ -1142,12 +1345,21 @@ function ReadyTeamSettingsContent({
     [resolvedSwarmState],
   );
 
+  const catalogPreviewContextKey = useMemo(
+    () => buildCatalogPreviewContextKey(catalog, catalogRevision, catalogFresh),
+    [catalog, catalogRevision, catalogFresh],
+  );
+
+  useEffect(() => {
+    setPreviewResult(null);
+  }, [catalogPreviewContextKey]);
+
   const localFallbackPreview = useMemo(
     () =>
       previewModalOpen && activePreset
         ? buildCommanderPrompt({
             preset: activePreset,
-            resolvedMembers: resolvedPresetResult?.resolved,
+            resolvedMembers: effectiveResolvedPresetResult?.resolved,
             desktopQA: resolvedDesktopQa,
             swarmMode: resolvedSwarmState,
           })
@@ -1155,23 +1367,34 @@ function ReadyTeamSettingsContent({
     [
       previewModalOpen,
       activePreset,
-      resolvedPresetResult,
+      effectiveResolvedPresetResult,
       resolvedDesktopQa,
       resolvedSwarmState,
     ],
   );
 
   useEffect(() => {
-    if (!previewModalOpen || !activePreset) {
+    if (!previewModalOpen || !activePreset || !catalogFresh) {
       previewReqRef.current += 1;
+      setPreviewResult(null);
       setPreviewLoading(false);
       return;
     }
     const expectedStateKey = swarmPreviewStateKey;
+    const expectedCatalogContextKey = catalogPreviewContextKey;
+    const expectedCatalogVersion = catalogVersion;
     const reqId = previewReqRef.current + 1;
     previewReqRef.current = reqId;
     setPreviewResult((current) =>
-      current && current.stateKey === expectedStateKey ? current : null,
+      isPreviewRpcResultFresh({
+        rpcPreview: current,
+        currentStateKey: expectedStateKey,
+        currentCatalogContextKey: expectedCatalogContextKey,
+        currentCatalogFresh: catalogFresh,
+        currentCatalogVersion: expectedCatalogVersion,
+      })
+        ? current
+        : null,
     );
     setPreviewLoading(true);
 
@@ -1183,10 +1406,35 @@ function ReadyTeamSettingsContent({
       })
         .then((result) => {
           if (previewReqRef.current !== reqId) return;
+          const liveCatalogFresh = catalogFreshRef.current;
+          const liveCatalogVersion = catalogVersionRef.current;
+          if (
+            shouldInvalidateClientCatalogFromPreview({
+              result,
+              currentCatalogFresh: liveCatalogFresh,
+              currentCatalogVersion: liveCatalogVersion,
+            })
+          ) {
+            catalogFreshRef.current = false;
+            catalogVersionRef.current = null;
+            setPreviewResult(null);
+            setPreviewLoading(false);
+            setCatalog((prev) =>
+              prev
+                ? { ...prev, catalogFresh: false, catalogVersion: null }
+                : prev,
+            );
+            setCatalogRevision((rev) => rev + 1);
+            void loadCatalog(false);
+            return;
+          }
           setPreviewResult(
             acceptPreviewRpcResult({
               result,
               expectedStateKey,
+              expectedCatalogContextKey,
+              currentCatalogFresh: liveCatalogFresh,
+              expectedCatalogVersion: liveCatalogVersion,
             }),
           );
         })
@@ -1210,7 +1458,11 @@ function ReadyTeamSettingsContent({
     resolvedDesktopQa,
     localValues.swarmMode,
     swarmPreviewStateKey,
+    catalogPreviewContextKey,
+    catalogFresh,
+    catalogVersion,
     fetchPromptPreview,
+    loadCatalog,
   ]);
 
   const handleReloadIdleSessions = useCallback(async () => {
@@ -1670,6 +1922,9 @@ function ReadyTeamSettingsContent({
   const displayedPreview = resolveDisplayedPreviewText({
     rpcPreview: previewResult,
     currentStateKey: swarmPreviewStateKey,
+    currentCatalogContextKey: catalogPreviewContextKey,
+    currentCatalogFresh: catalogFresh,
+    currentCatalogVersion: catalogVersion,
     localFallbackPreview,
   });
 
@@ -1682,7 +1937,13 @@ function ReadyTeamSettingsContent({
         activePreset
           ? buildCommanderPrompt({
               preset: activePreset,
-              resolvedMembers: resolvedPresetResult?.resolved,
+              resolvedMembers: resolvePresetMembers(
+                activePreset,
+                catalog?.providers ?? EMPTY_PROVIDERS,
+                undefined,
+                liveSwarmState,
+                { catalogFresh },
+              ).resolved,
               desktopQA: resolvedDesktopQa,
               swarmMode: liveSwarmState,
             })
@@ -1704,7 +1965,8 @@ function ReadyTeamSettingsContent({
     swarmPreviewStateKey,
     displayedPreview,
     activePreset,
-    resolvedPresetResult,
+    catalog?.providers,
+    catalogFresh,
     resolvedDesktopQa,
     toast,
     t,
@@ -1762,7 +2024,7 @@ function ReadyTeamSettingsContent({
     locale,
   );
 
-  const overviewSwarmBadgeText = swarmBanner.active
+  const baseOverviewSwarmBadgeText = swarmBanner.active
     ? swarmBanner.manual || swarmRemainingLabel === null
       ? t("settings.overview.swarmStatusActiveManual", {
           strategy: swarmStrategyLabel,
@@ -1774,6 +2036,11 @@ function ReadyTeamSettingsContent({
     : swarmBanner.expired
       ? t("settings.overview.swarmStatusExpired")
       : t("settings.overview.swarmStatusOff");
+
+  const overviewSwarmBadgeText =
+    swarmScopeLabel !== null
+      ? `${baseOverviewSwarmBadgeText} · ${swarmScopeLabel}`
+      : baseOverviewSwarmBadgeText;
 
   const effectiveSaveError = localSaveError ?? settings.saveError ?? null;
   const saveStatusTone: "danger" | "warning" | "muted" | "success" =
@@ -2318,41 +2585,61 @@ function ReadyTeamSettingsContent({
   );
 
   const renderCompactMemberRow = (member: TeamMember, isOptional: Bool) => {
-    const resolved = resolvedByMemberId.get(member.id);
+    const baseResolved = baseResolvedByMemberId.get(member.id);
+    const effectiveResolved = effectiveResolvedByMemberId.get(member.id);
     const isAuto = member.provider === AUTO_PROVIDER;
     const configuredSpecs = isAuto ? [] : getMemberModelSpecs(member);
+    const isSwarmProviderOverridden =
+      resolvedSwarmState.active &&
+      effectiveResolved?.swarmProviderOverridden === true;
+    const isSwarmPoolTrimmed =
+      resolvedSwarmState.active &&
+      effectiveResolved?.swarmPoolTrimmed === true;
+    const usesSwarmEffectivePool =
+      isSwarmProviderOverridden || isSwarmPoolTrimmed;
     const maxConcurrency = getMemberMaxConcurrency(member);
     const effectiveMaxConcurrency = resolveEffectiveMemberConcurrency(
       member,
       resolvedSwarmState,
+      effectiveResolved?.catalogVerifiedProvider ?? null,
     );
     const isSwarmBoosted =
       resolvedSwarmState.active && effectiveMaxConcurrency > maxConcurrency;
-    const poolAvailability = isAuto
-      ? null
-      : inspectManualPoolAvailability(
-          configuredSpecs,
-          resolved,
-          !catalogLoading && (catalog?.providers.length ?? 0) > 0,
-        );
+    const poolAvailability =
+      isAuto || usesSwarmEffectivePool
+        ? null
+        : inspectManualPoolAvailability(
+            configuredSpecs,
+            baseResolved,
+            !catalogLoading && (catalog?.providers.length ?? 0) > 0,
+          );
 
-    const activePoolSpecs = isAuto
-      ? resolved?.status === "auto-matched"
-        ? resolved.resolvedPool
-        : []
-      : configuredSpecs;
+    const activePoolSpecs =
+      usesSwarmEffectivePool && effectiveResolved
+        ? effectiveResolved.resolvedPool
+        : isAuto
+          ? effectiveResolved?.status === "auto-matched"
+            ? effectiveResolved.resolvedPool
+            : []
+          : configuredSpecs;
 
     const { primarySpec, extraCount } = getCompactMemberPoolSummary(
       activePoolSpecs,
-      !isAuto ? (poolAvailability?.activeSpec ?? null) : null,
+      !isAuto && !usesSwarmEffectivePool
+        ? (poolAvailability?.activeSpec ?? null)
+        : null,
     );
 
     const hasPoolIssue = Boolean(poolAvailability?.activeSpec);
-    const hasFallback = !hasPoolIssue && resolved?.status === "fallback-host";
+    const hasFallback =
+      !usesSwarmEffectivePool &&
+      !hasPoolIssue &&
+      baseResolved?.status === "fallback-host";
     const hasUnresolved =
+      !usesSwarmEffectivePool &&
       !hasPoolIssue &&
       !isAuto &&
-      resolved?.status === "unresolved" &&
+      baseResolved?.status === "unresolved" &&
       !catalogLoading &&
       (catalog?.providers.length ?? 0) > 0;
 
@@ -2373,6 +2660,23 @@ function ReadyTeamSettingsContent({
           >
             <Text style={styles.memberName}>{member.name}</Text>
             <Text style={styles.memberRoleTag}>{member.roleId}</Text>
+            {isSwarmProviderOverridden && effectiveResolved ? (
+              <View style={[styles.badgeBase, styles.swarmBadge]}>
+                <Icon name="Zap" size={10} color={swarmBadgePalette.text} />
+                <Text style={styles.swarmBadgeText}>
+                  {t("settings.orchestration.swarmProviderOverriddenBadge", {
+                    provider: effectiveResolved.member.provider,
+                  })}
+                </Text>
+              </View>
+            ) : isSwarmPoolTrimmed ? (
+              <View style={[styles.badgeBase, styles.swarmBadge]}>
+                <Icon name="Zap" size={10} color={swarmBadgePalette.text} />
+                <Text style={styles.swarmBadgeText}>
+                  {t("settings.orchestration.swarmPoolTrimmedBadge")}
+                </Text>
+              </View>
+            ) : null}
             {isSwarmBoosted ? (
               <View style={[styles.badgeBase, styles.swarmBadge]}>
                 <Icon name="Zap" size={10} color={swarmBadgePalette.text} />
@@ -2383,9 +2687,11 @@ function ReadyTeamSettingsContent({
                   })}
                 </Text>
               </View>
-            ) : maxConcurrency >= 2 ? (
+            ) : effectiveMaxConcurrency >= 2 ? (
               <View style={[styles.badgeBase, styles.parallelBadge]}>
-                <Text style={styles.parallelBadgeText}>×{maxConcurrency}</Text>
+                <Text style={styles.parallelBadgeText}>
+                  ×{effectiveMaxConcurrency}
+                </Text>
               </View>
             ) : null}
             {isAuto ? (
@@ -2417,10 +2723,11 @@ function ReadyTeamSettingsContent({
           </Pressable>
 
           <View style={styles.memberActions}>
-            {resolved?.status === "fallback-host" ? (
+            {!usesSwarmEffectivePool &&
+            baseResolved?.status === "fallback-host" ? (
               <Pressable
                 accessibilityRole="button"
-                onPress={() => void handleApplyFallback(resolved)}
+                onPress={() => void handleApplyFallback(baseResolved)}
                 style={[
                   styles.chipBtn,
                   styles.chipBtnCompact,
@@ -2548,8 +2855,18 @@ function ReadyTeamSettingsContent({
           ) : null}
         </Pressable>
 
-        {/* Compact fallback / pool warning when active */}
-        {!isAuto && poolAvailability && poolAvailability.activeSpec ? (
+        {/* Compact temporary Swarm override/trim note or fallback / pool warning */}
+        {isSwarmProviderOverridden && effectiveResolved ? (
+          <Text numberOfLines={2} style={styles.mutedText}>
+            {t("settings.orchestration.swarmProviderOverriddenHint", {
+              provider: effectiveResolved.member.provider,
+            })}
+          </Text>
+        ) : isSwarmPoolTrimmed ? (
+          <Text numberOfLines={2} style={styles.mutedText}>
+            {t("settings.orchestration.swarmPoolTrimmedHint")}
+          </Text>
+        ) : !isAuto && poolAvailability && poolAvailability.activeSpec ? (
           <Text numberOfLines={2} style={styles.warningText}>
             {poolAvailability.primaryPromoted
               ? t("settings.members.poolPrimaryPromotedWarning", {
@@ -2567,11 +2884,11 @@ function ReadyTeamSettingsContent({
                   ),
                 })}
           </Text>
-        ) : !isAuto && hasFallback && resolved ? (
+        ) : !isAuto && hasFallback && baseResolved ? (
           <Text numberOfLines={2} style={styles.warningText}>
             {t("settings.members.fallbackHostWarning", {
               configured: formatProviderModel(member.provider, member.model),
-              fallback: formatMemberSummary(resolved.member, locale),
+              fallback: formatMemberSummary(baseResolved.member, locale),
             })}
           </Text>
         ) : hasUnresolved ? (
@@ -2957,6 +3274,9 @@ function ReadyTeamSettingsContent({
           {/* Swarm High-Concurrency Mode Card */}
           <SwarmModeCard
             banner={swarmBanner}
+            availableProviders={availableSwarmProviders}
+            overrideResolution={swarmOverrideResolution}
+            locale={locale}
             theme={theme}
             isNarrow={isNarrow}
             isCompactLayout={isCompactLayout}
@@ -2964,6 +3284,7 @@ function ReadyTeamSettingsContent({
             resetRevision={swarmResetRevision}
             onToggle={handleToggleSwarmMode}
             onPatch={handlePatchSwarmMode}
+            onMutateProviders={handleMutateSwarmProviders}
           />
 
           {/* Core Members Compact List */}
@@ -3716,8 +4037,13 @@ function ReadyTeamSettingsContent({
               <Text style={styles.mutedText}>
                 {previewLoading
                   ? t("settings.preview.loadingHint")
-                  : previewResult === null ||
-                      previewResult.stateKey !== swarmPreviewStateKey
+                  : !isPreviewRpcResultFresh({
+                        rpcPreview: previewResult,
+                        currentStateKey: swarmPreviewStateKey,
+                        currentCatalogContextKey: catalogPreviewContextKey,
+                        currentCatalogFresh: catalogFresh,
+                        currentCatalogVersion: catalogVersion,
+                      })
                     ? t("settings.preview.fallbackHint")
                     : activePreset?.name ?? ""}
               </Text>

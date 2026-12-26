@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.15.0 使用 `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`，需要同时兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.16.0 使用 `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`，需要同时兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
@@ -64,21 +64,37 @@ v0.15.0 使用 `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.2
 - **红线（可配置）**：**指挥默认不直接修改项目业务代码**（允许只读检查、查看 diff/日志、跑只读诊断或验收命令），所有代码编写与修改交由对应小弟完成。
 - **协作约定**：
   - 新建子智能体时用 `labels` 标明 `paseo-team-manager.role` 和 `paseo-team-manager.preset`。同角色并行实例用 `[<roleId>] #2 任务简述` 格式命名。
+  - 调用 `create_agent` 或 `update_agent` 时直接省略未使用的可选字段（`settings`、`settings.features`、`settings.modeId`、`labels`），禁止传 `null`。宿主 MCP 在 `agent.create.before` 之前校验输入，`settings.features: null` 会被拒绝。指挥提示词与实时名册均提醒调用方。
   - 指挥提示词和 `team_get_roster` 均明示常驻与按需角色的并行上限，包括上限为 `1` 的角色。派发前查实时剩余槽位与同步计划。各角色跨模型、跨 worktree 汇总占用，本轮复用与新建合计严禁超过该角色的剩余槽位。满额后等完成回调再派下一批。
-  - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。`idle` 不占并行槽位，每角色仅保留最新的一个健康上下文。指挥及时调用 `archive_agent` 归档多余副本、已交接的旧提供方会话和已关闭的子会话。外部 worktree 的空闲会话由指挥审查合入后显式归档。
-  - 只读角色共享工作区。可写角色（`backend`、`frontend`、`qa`、`devops` 等）仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。
+  - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。“待命”表示已有的 `idle` 实例数，这些实例不占并行槽位，每角色仅保留最新的一个健康上下文。指挥及时调用 `archive_agent` 归档多余副本、已交接的旧提供方会话和已关闭的子会话。外部 worktree 的空闲会话由指挥审查合入后显式归档。
+  - 只读角色共享工作区。可写角色（`backend`、`frontend`、`qa`、`devops` 等）仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。默认 `mode: "branch-off"` 新建分支时用 `branchName` 指定新分支名，用 `baseBranch` 指定基线。仅在 `mode: "checkout-branch"` 检出已有分支时传 `branch`。
 
-#### Swarm 临时并行模式（v0.15.0）
+#### Swarm 临时并行模式（v0.16.0）
 
-宿主设置的可选字段 `swarmMode` 作用于所有团队，省略时按关闭处理。全栈与 Blender 预设的基础并行上限依次为 `2/2/2/1/2/3/3`、`2/2/2/1/1/2/3`。角色保存的 `maxConcurrency` 作为基础值，倍率模式将其乘以 2–16（默认 4），目标模式指定 1–128（默认 16）。两种模式均以基础值为下限、128 为上限。团队同步指纹只计入角色基础值，成员模型指纹只取模型配置。
+宿主设置的可选字段 `swarmMode` 作用于所有团队，省略时按关闭处理。全栈与 Blender 预设的基础并行上限依次为 `2/2/2/1/2/3/3`、`2/2/2/1/1/2/3`。角色保存的 `maxConcurrency` 作为基础值，倍率模式（`multiplier`）按角色乘以 2–16（默认 4），每个角色最多 128 个并发实例。团队同步指纹只计入角色基础值，成员模型指纹只取模型配置。
+
+目标模式（`target`）按指挥设置 1–128 的共享总上限（默认 16）。范围内角色的 `maxConcurrency` 与总上限对齐，即使保存值高于总上限也以总上限为准。范围外角色保留常规并发，同样占用总池。本指挥下所有处于 `running` 或 `initializing` 的直属前台子智能体都计入 `totalRunning`，包括未标注角色的子智能体、旧预设角色和跨工作区或外部 worktree 的实例。未标注角色的子智能体只占用总池。独立下级指挥及其子树由下级指挥单独计数。
+
+总池余量为 `totalAvailableSlots = max(0, totalCap - totalRunning)`。每个角色先按 `max(0, min(maxConcurrency, totalCap) - runningCount)` 计算，再取与总池余量的较小值。本轮跨角色复用和新建的合计受总池余量约束，各角色余量不可相加。例如总上限 128，范围外 QA 常规上限为 3，已有 1 个 QA 运行时，QA 还可派 2 个，范围内的后端最多可派 127 个。已有 127 个后端和 1 个 QA 运行时，所有角色均为 0 个剩余槽位。
+
+`swarmMode.providers` 默认 `[]`，表示全部提供商，沿用常规模型池。指定范围后，`resolveSwarmTotalConcurrencyCap` 要求最新目录至少确认一名角色的实际主模型在范围内。离线、目录失效或全员未命中时使用常规上限。传输层允许最多 32 个提供商 ID，每项去除两端空白后长度为 1–64，保留字 `auto` 无效。`normalizeSwarmProviders` 将 ID 转为小写，逐项剔除非法值，按首次出现顺序去重。`providerPolicy` 决定非空范围的处理方式。
+
+- `filter`（默认）按角色实际解析的主模型提供商计算并发，包含按需角色。提供商未知、仍为 `auto` 或未选中时采用基础上限，角色可继续使用原模型池。
+- `override` 先按原顺序保留已解析模型池中命中的候选。例如只选 Codex 时，运维可将原候选 Astra 提为首选，架构顾问仅隐藏 Antigravity 候选。没有命中时在所选目录中依次尝试角色首选池、角色普通匹配和可选的就绪默认模型。最后一步允许高成本模型，目录自动匹配始终使用 `modeId: ""`。没有可用模型时回到常规解析结果。
+
+临时切换只作用于本次解析。成员摘要和名册快照仅在主模型切换时增加 `swarmProviderOverridden: true`，会话覆盖仍由 `overriddenInSession` 表示。角色模板和会话保存值用于关闭或到期后的恢复。创建角色时按临时模型池补全思考档位、特性和团队元数据。
 
 `shared/swarm-mode.ts` 提供开关和局部更新函数。显式开启或在 `active: true` 时变更时长，以当前毫秒时间戳为 `activatedAt`，加 2、6、12 或 24 小时（默认 24）得到 `expiresAt`。只有显式设置 `durationHours: null` 且截止时间为 `null` 才会持续运行到手动关闭。关闭时清空两个时间戳并保留偏好。限时配置缺少截止时间时，按激活时间与时长推算。若两个时间戳都缺失，即使 `enabled: true` 也按未生效处理，返回 `active: false, expired: false, expiresAt: null, remainingMs: null`。
 
-每次打开指挥、预览提示词、查询实时名册或工作区时按当前时间计算 `active`，无需后台定时器或到期写回。到达截止时间即返回 `enabled: true, active: false, expired: true, remainingMs: null`。到期后编辑时长、倍率或目标并发仅更新偏好，保留原激活时间和已过期的截止时间（含推算值）。调用 `buildSwarmModeTogglePatch(current, true)` 或显式传入 `applySwarmModePatch(current, { enabled: true })` 才会重新开启。
+每次打开指挥、预览提示词、查询实时名册或工作区时按当前时间计算 `active`，无需后台定时器或到期写回。到达截止时间即返回 `enabled: true, active: false, expired: true, remainingMs: null`。切换提供商范围或策略沿用原窗口。到期后编辑时长、倍率、目标并发、提供商或策略仅更新偏好，保留原激活时间和已过期的截止时间（含推算值）。调用 `buildSwarmModeTogglePatch(current, true)` 或显式传入 `applySwarmModePatch(current, { enabled: true })` 才会重新开启。
 
-实时名册、历史缺失时的实时回退和工作区查询在宿主异步读取结束后重新取缓存中的 `swarmMode`。每次响应按同一份状态计算成员容量、横幅或摘要，扫描期间手动关闭也能立即恢复基础上限。预览优先取表单传入的 `swarmMode`，省略时在模型目录读取完成后取最新设置。工作区返回去掉 `configured` 的状态摘要。成员摘要的 `baseMaxConcurrency` 为保存值，`maxConcurrency` 为生效值。工作区在合并指挥直属会话和外部 worktree 快照后统计容量，缺少明确指挥或读取子会话失败时省略槽位。
+实时名册、历史缺失时的实时回退和工作区查询在宿主异步读取结束后重新取缓存中的 `swarmMode`。每次响应按同一份状态计算模型池、成员容量、各指挥的子会话同步计划和横幅。打开指挥时若预计算期间发生设置变更或到期，跳过旧的漂移提示，下一次实时名册提供新计划。预览优先取表单传入的 `swarmMode`，省略时在模型目录读取完成后取最新设置。工作区返回去掉 `configured` 的状态摘要。成员摘要的 `baseMaxConcurrency` 为保存值，`maxConcurrency` 为生效值。工作区在合并指挥直属会话和外部 worktree 快照后统计容量，缺少明确指挥或读取子会话失败时省略槽位。
 
-激活时，指挥提示词在调度规则后加入 Swarm 段，已有指挥在下一次 `team_get_roster` 调用时读到同样的横幅。临时解除 Fable、Astra 6.0–6.2 或版本不明 Astra 的跨角色并行软限制，独立模块、文件、测试和审查可并行扇出。写入冲突先分配 worktree，指挥统一审查合入。Freefall 同机独占 `maxDesktopConcurrency = 1`，移动设备按 ID 串行。关闭或到期后回到常规上限，运行中的实例继续执行。名册按 `max(0, 生效上限 - runningCount)` 计算剩余槽位，`runningCount` 包括启动中的实例。
+激活时，指挥提示词在调度规则后加入 Swarm 段，已有指挥在下一次 `team_get_roster` 调用时读到同样的横幅。仅在生效提供商范围内临时解除 Fable、Astra 6.0–6.2 或版本不明 Astra 的跨角色并行软限制，独立模块、文件、测试和审查可并行扇出。写入冲突先分配 worktree，指挥统一审查合入。Freefall 同机独占 `maxDesktopConcurrency = 1`，移动设备按 ID 串行。关闭或到期后回到常规上限，运行中的实例继续执行。
+
+共享总池生效时，`team_get_roster`、名册快照与明确指挥的 `team.workspace_state` 返回可选 `swarmCapacity`，包含 `totalCap`、`totalRunning`、`totalIdle`、`totalAvailableSlots` 和 `capacityKnown`（默认 `true`）。名册与快照同时返回 `swarmExpiresAt`，定时模式为 ISO 8601 截止时间，手动模式为 `null`。总池未生效时省略这两个字段。实时回退（`live-fallback`）按当前窗口生成，历史记录（`recorded`）保留采样时的截止时间和容量。
+
+子会话扫描失败或取消时，名册在所有模式下均返回 `agentListError: "agent-list-unavailable"`，将各角色的 `availableSlots` 置零，并提示当前占用未知、重新查询后再派发。工作区省略各角色容量统计。共享总池生效时，`swarmCapacity` 保留总上限，将 `capacityKnown` 设为 `false`，三个计数以 0 占位。
 
 ### 4.2 常驻角色（Core）
 
@@ -153,7 +169,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.15.0 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，两项设置都排除在成员配置和团队同步指纹之外。
+    - v0.16.0 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，两项设置都排除在成员配置和团队同步指纹之外。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -202,7 +218,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
     - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
-  - v0.15.0 在 Swarm 关闭或到期时沿用 v0.14.0 的提示词字节与长度预算。开启 Freefall 后 macOS 指挥桌面段上限 1,050，规则 1 上限 190。QA 桌面段仍为八条，上限 3,150。单模型 Astra xhigh 实测 2,059 字符（上限 2,100），max 实测 2,158（上限 2,160）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,737 和 1,718（上限 1,900），后端子提示词为 436（上限 500）。名册每个成员增加 `baseMaxConcurrency`，空目录且无子会话时，刷新后调用方为 Codex 的结构化结果为 5,616 字符，Antigravity 为 5,756，均小于 5,900。
+  - v0.16.0 在 Swarm 关闭或到期时沿用原长度预算。开启 Freefall 后 macOS 指挥桌面段上限 1,050，规则 1 上限 190。QA 桌面段仍为八条，上限 3,150。单模型 Astra xhigh 实测 2,061 字符（上限 2,100），max 实测 2,160（上限 2,160）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,739 和 1,720（上限 1,900），后端子提示词为 436（上限 500）。名册每个成员增加 `baseMaxConcurrency`，空目录且无子会话时，刷新后调用方为 Codex 的结构化结果为 5,616 字符，Antigravity 为 5,756，均小于 5,900。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -221,7 +237,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - **若是团队成员**：按角色标签、元数据、标题前缀的优先级追加专属指令。未显式关闭且本地未启用或缺少有效模板标签时，最多等待 500 毫秒读取直接父指挥，不再递归。成员提示词与单会话状态共用模板解析，依次取有效子标签、成员元数据、直属父指挥配置、工作区和默认模板。子角色提示无需目录。
     - **若是顶层或下级指挥**：全局 `enabled: false` 是硬总闸。全局开启时再按优先级计算生效状态（会话 `metadata["paseo-team-manager.enabled"]` > 工作区/目录覆盖 > 排除目录规则 > 下级默认开启，顶层遵从 `autoApplyToNewTopLevelAgents`）。模板依次取有效的会话元数据、标签、工作区覆盖和默认模板。下级指挥只使用自身配置。
       - 若生效，追加指挥团队编排 `appendSystemPrompt` 并挂载以下两个基础工具。满足会话授权条件时额外挂载 `team_rename_session`。
-        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，`idleCount` 仅包含 `idle`。`availableSlots = Math.max(0, maxConcurrency - runningCount)`。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
+        - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，“待命”计数 `idleCount` 仅包含 `idle`。常规与倍率模式按 `availableSlots = Math.max(0, maxConcurrency - runningCount)` 计算剩余槽位，目标模式同时受共享总池余量约束。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
@@ -283,7 +299,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 | `planner`、`decider`、`performanceReport` | 模型默认 `inherit`，默认开启分段指标 |
 | `requireOutcomeCheck`、`requireVisualVerification`、`allowLocalRecovery` | 默认均开启。关闭恢复后不自动重定位，计分始终要求独立证据 |
 
-v0.15.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和两个 `inherit` 占位值。可选顶层 `desktopQAOptions` 单独保存两个模型标识和三个扩展开关。读取时提升内联扩展，顶层显式值优先。预览、名册及会话提示词读取合并策略。禁止保存密钥。
+v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和两个 `inherit` 占位值。可选顶层 `desktopQAOptions` 单独保存两个模型标识和三个扩展开关。读取时提升内联扩展，顶层显式值优先。预览、名册及会话提示词读取合并策略。禁止保存密钥。
 
 管理 RPC `team.desktop_qa_status` 关闭时直接返回 `{ enabled: false }`。开启后惰性创建协调器，按短 TTL 合并健康检查。响应经 `DesktopQaStatusOutputSchema` 白名单投影，仅含健康摘要、匿名占用与聚合指标，排除凭据、截图、日志、原始任务与租约令牌。
 
@@ -325,7 +341,9 @@ v0.15.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
 
-从 v0.15.0 降级到 v0.14.0 时，按 README 对设置值或 `{ version: 9, values }` 运行 `downgradeTeamSettingsV015ToV014`。函数移除 `swarmMode`，把所有预设中超过 6 的角色并行上限截为 6，保留设置版本 9。降至 v0.13.0 时在此基础上运行 `downgradeTeamSettingsV014ToV013` 移除 `desktopQADeciderPolicy`。更早版本可运行 `downgradeTeamSettingsV010ToV090` 保留 v9、剥离扩展并校验严格对象，或运行 `downgradeTeamSettingsV9ToV8` 移除两套桌面字段并降至 v8。两者都保留开关镜像。离线恢复投影后再启动对应版本。保留独立 v3 目录，v0.13.0 使用原 v2 缓存。
+从 v0.16.0 降级到 v0.15.0 时，对设置值或 `{ version: 9, values }` 运行 `shared/swarm-mode.ts` 中的 `downgradeTeamSettingsV016ToV015`。函数仅移除 `swarmMode.providers` 和 `swarmMode.providerPolicy`，原有激活窗口在 v0.15.0 下覆盖全部提供商。
+
+继续降级到 v0.14.0 时，按 README 运行 `downgradeTeamSettingsV015ToV014`。函数移除 `swarmMode`，把所有预设中超过 6 的角色并行上限截为 6，保留设置版本 9。降至 v0.13.0 时在此基础上运行 `downgradeTeamSettingsV014ToV013` 移除 `desktopQADeciderPolicy`。更早版本可运行 `downgradeTeamSettingsV010ToV090` 保留 v9、剥离扩展并校验严格对象，或运行 `downgradeTeamSettingsV9ToV8` 移除两套桌面字段并降至 v8。两者都保留开关镜像。离线恢复投影后再启动对应版本。保留独立 v3 目录，v0.13.0 使用原 v2 缓存。
 
 **批量维护**。`team.reload_idle_sessions` 与批量归档共用默认 6 个并发任务，每次 refresh、reload、archive 最多等 6000 ms。刷新后再次确认身份、状态和归档条件。超时计入失败、释放定时器且不自动重试，宿主已接收的操作仍可能稍后完成。
 

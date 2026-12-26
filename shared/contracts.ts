@@ -9,7 +9,7 @@ import {
 } from "./roster-timeline.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 import { SessionTitleManagementStatusSchema } from "./session-title.ts";
-import { SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
+import { SwarmCapacitySummarySchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
 
 export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema, ResolvedModelSpecSchema };
 export type { ResolvedModelSpec } from "./roster-timeline.ts";
@@ -61,6 +61,9 @@ export const ResolvedMemberSummarySchema = z.object({
   baseMaxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).optional(),
   fallbackReason: z.string().nullable(),
   overriddenInSession: z.boolean().default(false),
+  swarmProviderVerified: z.boolean().optional(),
+  swarmProviderOverridden: z.boolean().optional(),
+  swarmPoolTrimmed: z.boolean().optional(),
 });
 export const ProviderCatalogEntrySchema = z.object({
   provider: z.string(),
@@ -164,6 +167,7 @@ export const WorkspaceTeamAgentSchema = z.object({
   syncStatus: AgentSyncStatusSchema.nullable().optional(),
   syncReason: z.string().nullable().optional(),
   targetProviderModel: z.string().nullable().optional(),
+  swarmSyncAffected: z.boolean().optional(),
 });
 
 export const providerCatalogInputSchema = z.object({ cwd: z.string().optional(), refresh: z.boolean().optional() });
@@ -171,6 +175,8 @@ export const providerCatalogOutputSchema = z.object({
   homeDir: z.string(),
   fetchedAt: z.string(),
   providers: z.array(ProviderCatalogEntrySchema),
+  catalogFresh: z.boolean().optional(),
+  catalogVersion: z.string().nullable().optional(),
 });
 export const providerControlsInputSchema = z.object({
   provider: z.string().min(1),
@@ -200,12 +206,15 @@ export const workspaceTeamStateOutputSchema = z.object({
   workspaceId: z.string(),
   cwd: z.string().nullable(),
   homeDir: z.string(),
+  catalogFresh: z.boolean().optional(),
+  catalogVersion: z.string().nullable().optional(),
   effectiveEnabled: z.boolean(),
   decisionSource: EffectiveDecisionSourceSchema,
   excludedByDirectory: z.string().nullable(),
   activePresetId: z.string(),
   activePreset: TeamPresetSchema,
   swarmMode: SwarmModeSummarySchema.optional(),
+  swarmCapacity: SwarmCapacitySummarySchema.optional(),
   activeCommanderId: z.string().nullable().optional(),
   sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
@@ -232,6 +241,8 @@ export {
 };
 export const previewCommanderPromptOutputSchema = z.object({
   presetId: z.string(),
+  catalogFresh: z.boolean().optional(),
+  catalogVersion: z.string().nullable().optional(),
   swarmMode: SwarmModeSummarySchema.optional(),
   commanderPrompt: z.string(),
   rolePrompt: z.string().nullable(),

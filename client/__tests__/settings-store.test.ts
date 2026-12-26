@@ -7,6 +7,11 @@ import {
   type TeamSettingsValues,
 } from "../../shared/settings.ts";
 import {
+  applySwarmModePatch,
+  buildSwarmModeTogglePatch,
+} from "../../shared/swarm-mode.ts";
+import {
+  applySwarmProviderMutation,
   reconcileLocalSettingsAfterQueueSettle,
 } from "../settings-layout-model.ts";
 import {
@@ -503,6 +508,8 @@ describe("client settings-store hardening", () => {
     const swarmOk = await patchTeamSettings({
       swarmMode: {
         enabled: true,
+        providers: [],
+        providerPolicy: "filter",
         concurrencyMode: "multiplier",
         multiplier: 999 as number,
         targetConcurrency: 16,
@@ -570,6 +577,8 @@ describe("client settings-store hardening", () => {
     const panelPromise = patchTeamSettings({
       swarmMode: {
         enabled: true,
+        providers: [],
+        providerPolicy: "filter",
         concurrencyMode: "multiplier",
         multiplier: 4,
         targetConcurrency: 16,
@@ -689,6 +698,8 @@ describe("client settings-store hardening", () => {
             ...hostValues,
             swarmMode: {
               enabled: true,
+              providers: [],
+              providerPolicy: "filter",
               concurrencyMode: "target",
               multiplier: 4,
               targetConcurrency: 32,
@@ -3831,6 +3842,186 @@ describe("client settings-store hardening", () => {
       assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, r3RpcSeq);
     } finally {
       driver.dispose();
+    }
+  });
+
+  it("[P1-3] patchTeamSettings CAS retry with applySwarmProviderMutation keeps sole provider and only widens on clear_all", async () => {
+    const t0 = 1_700_000_000_000;
+    const makeValues = (providers: string[]): TeamSettingsValues => ({
+      ...DEFAULT_TEAM_SETTINGS,
+      swarmMode: buildSwarmModeTogglePatch(undefined, true, {
+        providers,
+        providerPolicy: "override",
+        nowMs: t0,
+      }),
+    });
+
+    // Scenario 1: Local starts at ["codex"], concurrent window already saved ["codex", "claude"] on server.
+    // Deselecting "codex" conflicts on r1, refreshes r2 (["codex", "claude"]), and writes ["claude"].
+    let serverRev = "r2";
+    let serverValues = makeValues(["codex", "claude"]);
+    let readCount = 0;
+    const writtenProviderHistory: string[][] = [];
+
+    const mockClient1 = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          if (input.revision !== serverRev) {
+            return { status: "conflict" };
+          }
+          serverRev = "r3";
+          serverValues = structuredClone(input.values);
+          writtenProviderHistory.push([
+            ...(input.values.swarmMode?.providers ?? []),
+          ]);
+          return {
+            status: "saved",
+            revision: serverRev,
+            values: structuredClone(serverValues),
+          };
+        }
+        readCount += 1;
+        // Initial bind read sees stale r1=["codex"]; conflict refresh sees r2=["codex", "claude"]
+        if (readCount === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: makeValues(["codex"]),
+          };
+        }
+        return {
+          status: "ready",
+          revision: serverRev,
+          values: structuredClone(serverValues),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind1 = bindSettingsStore(mockClient1);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(
+        getSettingsStoreSnapshot().values.swarmMode?.providers,
+        ["codex"],
+      );
+
+      const ok = await patchTeamSettings((current) => ({
+        swarmMode: applySwarmModePatch(
+          current.swarmMode,
+          {
+            providers: applySwarmProviderMutation(
+              current.swarmMode?.providers,
+              { kind: "set_provider", provider: "codex", selected: false },
+            ),
+          },
+          t0 + 1000,
+        ),
+      }));
+      assert.equal(ok, true);
+      assert.deepEqual(writtenProviderHistory, [["claude"]]);
+      assert.deepEqual(
+        getSettingsStoreSnapshot().values.swarmMode?.providers,
+        ["claude"],
+      );
+    } finally {
+      unbind1();
+    }
+
+    // Scenario 2: Local starts at ["codex", "claude"], concurrent window already removed "claude" (server has ["codex"]).
+    // Deselecting "codex" conflicts on r1, refreshes r2 (["codex"]), and MUST keep ["codex"] — NEVER write []!
+    let serverRev2 = "r2";
+    let serverValues2 = makeValues(["codex"]);
+    let readCount2 = 0;
+    const writtenProviderHistory2: string[][] = [];
+
+    const mockClient2 = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          if (input.revision !== serverRev2) {
+            return { status: "conflict" };
+          }
+          serverRev2 = `r-${writtenProviderHistory2.length + 3}`;
+          serverValues2 = structuredClone(input.values);
+          writtenProviderHistory2.push([
+            ...(input.values.swarmMode?.providers ?? []),
+          ]);
+          return {
+            status: "saved",
+            revision: serverRev2,
+            values: structuredClone(serverValues2),
+          };
+        }
+        readCount2 += 1;
+        if (readCount2 === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: makeValues(["codex", "claude"]),
+          };
+        }
+        return {
+          status: "ready",
+          revision: serverRev2,
+          values: structuredClone(serverValues2),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind2 = bindSettingsStore(mockClient2);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(
+        getSettingsStoreSnapshot().values.swarmMode?.providers,
+        ["codex", "claude"],
+      );
+
+      const okKeep = await patchTeamSettings((current) => ({
+        swarmMode: applySwarmModePatch(
+          current.swarmMode,
+          {
+            providers: applySwarmProviderMutation(
+              current.swarmMode?.providers,
+              { kind: "set_provider", provider: "codex", selected: false },
+            ),
+          },
+          t0 + 2000,
+        ),
+      }));
+      assert.equal(okKeep, true);
+      // Never wrote [] on CAS retry; preserved ["codex"]
+      assert.deepEqual(writtenProviderHistory2, [["codex"]]);
+      assert.deepEqual(
+        getSettingsStoreSnapshot().values.swarmMode?.providers,
+        ["codex"],
+      );
+
+      // Explicit clear_all is the only path that writes []
+      const okClear = await patchTeamSettings((current) => ({
+        swarmMode: applySwarmModePatch(
+          current.swarmMode,
+          {
+            providers: applySwarmProviderMutation(
+              current.swarmMode?.providers,
+              { kind: "clear_all" },
+            ),
+          },
+          t0 + 3000,
+        ),
+      }));
+      assert.equal(okClear, true);
+      assert.deepEqual(writtenProviderHistory2, [["codex"], []]);
+      assert.deepEqual(
+        getSettingsStoreSnapshot().values.swarmMode?.providers,
+        [],
+      );
+    } finally {
+      unbind2();
     }
   });
 });

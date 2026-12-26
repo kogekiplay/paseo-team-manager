@@ -15,17 +15,24 @@ import {
   MAX_SWARM_MULTIPLIER,
   SWARM_DURATION_PRESETS_HOURS,
   SWARM_MULTIPLIER_PRESETS,
+  SWARM_PROVIDER_POLICIES,
   SWARM_TARGET_PRESETS,
   type SwarmConcurrencyMode,
   type SwarmDurationHours,
-  type SwarmModeSettingsPatch,
+  type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
 import { messages } from "./messages.ts";
 import { getSwarmBadgePalette } from "./model-spec-pills.tsx";
 import {
+  applySwarmProviderMutation,
+  formatSwarmProviderScope,
   formatSwarmRemainingTime,
   parseMemberConcurrencyInput,
   type SwarmBannerView,
+  type SwarmModePatchInput,
+  type SwarmOverrideResolutionStatus,
+  type SwarmProviderMutation,
+  type SwarmProviderOption,
 } from "./settings-layout-model.ts";
 
 type Str = string;
@@ -33,13 +40,19 @@ type Bool = boolean;
 
 export interface SwarmModeCardProps {
   readonly banner: SwarmBannerView;
+  readonly availableProviders: readonly SwarmProviderOption[];
+  readonly overrideResolution?: SwarmOverrideResolutionStatus;
+  readonly locale: Str;
   readonly theme: PluginSurfaceProps["theme"];
   readonly isNarrow: Bool;
   readonly isCompactLayout: Bool;
   readonly disabled?: Bool;
   readonly resetRevision?: number;
   readonly onToggle: (enabled: Bool) => Promise<Bool> | void;
-  readonly onPatch: (patch: SwarmModeSettingsPatch) => Promise<Bool> | void;
+  readonly onPatch: (patch: SwarmModePatchInput) => Promise<Bool> | void;
+  readonly onMutateProviders?: (
+    mutation: SwarmProviderMutation,
+  ) => Promise<Bool> | void;
 }
 
 const DURATION_OPTIONS: readonly SwarmDurationHours[] = [
@@ -72,6 +85,9 @@ export function clampSwarmTargetInput(raw: Str, fallback: number): number {
 
 export function SwarmModeCard({
   banner,
+  availableProviders,
+  overrideResolution,
+  locale,
   theme,
   isNarrow,
   isCompactLayout,
@@ -79,8 +95,10 @@ export function SwarmModeCard({
   resetRevision = 0,
   onToggle,
   onPatch,
+  onMutateProviders,
 }: SwarmModeCardProps) {
-  const { t, locale } = useTranslation(messages);
+  const { t, locale: translationLocale } = useTranslation(messages);
+  const effectiveLocale = locale || translationLocale;
   const [expanded, setExpanded] = useState<Bool>(
     () => banner.active || banner.expired,
   );
@@ -110,6 +128,32 @@ export function SwarmModeCard({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const providerLabels = useMemo(
+    () =>
+      new Map<Str, Str>(
+        availableProviders.map((option) => [option.id, option.label]),
+      ),
+    [availableProviders],
+  );
+
+  const scopeLabel = useMemo(
+    () =>
+      formatSwarmProviderScope({
+        providers: banner.providers,
+        providerPolicy: banner.providerPolicy,
+        providerLabels,
+        locale: effectiveLocale,
+        overrideResolution,
+      }),
+    [
+      banner.providers,
+      banner.providerPolicy,
+      providerLabels,
+      effectiveLocale,
+      overrideResolution,
+    ],
+  );
+
   const strategyLabel =
     banner.concurrencyMode === "multiplier"
       ? t("settings.swarm.strategyMultiplierShort", {
@@ -119,9 +163,12 @@ export function SwarmModeCard({
           target: banner.targetConcurrency,
         });
 
-  const remainingLabel = formatSwarmRemainingTime(banner.remainingMs, locale);
+  const remainingLabel = formatSwarmRemainingTime(
+    banner.remainingMs,
+    effectiveLocale,
+  );
 
-  const summarySubtitle = banner.active
+  const baseSummarySubtitle = banner.active
     ? banner.manual || remainingLabel === null
       ? t("settings.swarm.subtitleActiveManual", { strategy: strategyLabel })
       : t("settings.swarm.subtitleActiveTimed", {
@@ -132,6 +179,11 @@ export function SwarmModeCard({
       ? t("settings.swarm.subtitleExpired")
       : t("settings.swarm.subtitleOff");
 
+  const summarySubtitle =
+    scopeLabel !== null
+      ? `${baseSummarySubtitle} · ${scopeLabel}`
+      : baseSummarySubtitle;
+
   const handleToggleSwitch = useCallback(
     (nextEnabled: Bool) => {
       if (nextEnabled) {
@@ -140,6 +192,22 @@ export function SwarmModeCard({
       void onToggle(nextEnabled);
     },
     [onToggle],
+  );
+
+  const dispatchProviderMutation = useCallback(
+    (mutation: SwarmProviderMutation) => {
+      if (onMutateProviders) {
+        void onMutateProviders(mutation);
+        return;
+      }
+      void onPatch((confirmedSwarm) => ({
+        providers: applySwarmProviderMutation(
+          confirmedSwarm?.providers,
+          mutation,
+        ),
+      }));
+    },
+    [onMutateProviders, onPatch],
   );
 
   const handleCommitMultiplier = useCallback(() => {
@@ -335,6 +403,30 @@ export function SwarmModeCard({
           fontSize: 12,
           fontWeight: "700",
         },
+        providerPill: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+        },
+        providerPillActive: {
+          backgroundColor: swarmPalette.bg,
+          borderColor: swarmPalette.border,
+        },
+        providerPillOfflineTag: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10.5,
+          fontWeight: "500",
+        },
+        policySubBlock: {
+          gap: 6,
+          paddingTop: 4,
+        },
         customInputRow: {
           flexDirection: "row",
           alignItems: "center",
@@ -436,6 +528,17 @@ export function SwarmModeCard({
     { id: "target", label: t("settings.swarm.modeTarget") },
   ];
 
+  const policyOptions: readonly {
+    readonly id: SwarmProviderPolicy;
+    readonly label: Str;
+  }[] = SWARM_PROVIDER_POLICIES.map((policy) => ({
+    id: policy,
+    label:
+      policy === "override"
+        ? t("settings.swarm.providerPolicyOverride")
+        : t("settings.swarm.providerPolicyFilter"),
+  }));
+
   return (
     <View style={styles.cardWrapper}>
       <SettingsCard>
@@ -485,6 +588,30 @@ export function SwarmModeCard({
                       : t("settings.swarm.badgeOff")}
                 </Text>
               </View>
+              {scopeLabel !== null ? (
+                <View
+                  style={[
+                    styles.badgeBase,
+                    banner.active && overrideResolution === "unverified"
+                      ? styles.warningBadge
+                      : banner.active
+                        ? styles.swarmBadge
+                        : styles.mutedBadge,
+                  ]}
+                >
+                  <Text
+                    style={
+                      banner.active && overrideResolution === "unverified"
+                        ? styles.warningBadgeText
+                        : banner.active
+                          ? styles.swarmBadgeText
+                          : styles.mutedBadgeText
+                    }
+                  >
+                    {scopeLabel}
+                  </Text>
+                </View>
+              ) : null}
             </View>
             <Text numberOfLines={2} style={styles.mutedText}>
               {summarySubtitle}
@@ -568,6 +695,135 @@ export function SwarmModeCard({
                 </View>
               </View>
             ) : null}
+
+            {/* Target provider scope & policy */}
+            <View style={styles.fieldBlock}>
+              <Text style={styles.fieldLabel}>
+                {t("settings.swarm.providerScopeLabel")}
+              </Text>
+              <Text style={styles.mutedText}>
+                {t("settings.swarm.providerScopeHint")}
+              </Text>
+              <View style={styles.presetsRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{
+                    selected: banner.providers.length === 0,
+                  }}
+                  disabled={disabled}
+                  onPress={() => {
+                    if (banner.providers.length > 0) {
+                      dispatchProviderMutation({ kind: "clear_all" });
+                    }
+                  }}
+                  style={[
+                    styles.providerPill,
+                    banner.providers.length === 0
+                      ? styles.providerPillActive
+                      : null,
+                    disabled ? styles.chipBtnDisabled : null,
+                  ]}
+                >
+                  <Text
+                    style={
+                      banner.providers.length === 0
+                        ? styles.presetPillTextActive
+                        : styles.presetPillText
+                    }
+                  >
+                    {t("settings.swarm.providerAllOption")}
+                  </Text>
+                </Pressable>
+
+                {availableProviders.map((option) => {
+                  const selected = banner.providers.includes(option.id);
+                  return (
+                    <Pressable
+                      key={`swarm-provider-${option.id}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      disabled={disabled}
+                      onPress={() => {
+                        dispatchProviderMutation({
+                          kind: "set_provider",
+                          provider: option.id,
+                          selected: !selected,
+                        });
+                      }}
+                      style={[
+                        styles.providerPill,
+                        selected ? styles.providerPillActive : null,
+                        disabled ? styles.chipBtnDisabled : null,
+                      ]}
+                    >
+                      <Text
+                        style={
+                          selected
+                            ? styles.presetPillTextActive
+                            : styles.presetPillText
+                        }
+                      >
+                        {option.label}
+                      </Text>
+                      {!option.ready ? (
+                        <Text style={styles.providerPillOfflineTag}>
+                          {t("settings.swarm.providerOfflineTag")}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {banner.providers.length > 0 ? (
+                <View style={styles.policySubBlock}>
+                  <Text style={styles.fieldLabel}>
+                    {t("settings.swarm.providerPolicyLabel")}
+                  </Text>
+                  <View
+                    accessibilityRole="tablist"
+                    style={[styles.segmentBar, styles.segmentBarWrap]}
+                  >
+                    {policyOptions.map((option) => {
+                      const selected = banner.providerPolicy === option.id;
+                      return (
+                        <Pressable
+                          key={`policy-${option.id}`}
+                          accessibilityRole="tab"
+                          accessibilityState={{ selected }}
+                          disabled={disabled}
+                          onPress={() => {
+                            if (banner.providerPolicy !== option.id) {
+                              void onPatch({ providerPolicy: option.id });
+                            }
+                          }}
+                          style={[
+                            styles.segmentBtn,
+                            selected ? styles.segmentBtnSwarmActive : null,
+                            disabled ? styles.chipBtnDisabled : null,
+                          ]}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.segmentText,
+                              selected ? styles.segmentTextSwarmActive : null,
+                            ]}
+                          >
+                            {option.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <Text style={styles.mutedText}>
+                    {banner.providerPolicy === "override"
+                      ? t("settings.swarm.providerPolicyOverrideHint")
+                      : t("settings.swarm.providerPolicyFilterHint")}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
 
             {/* Scaling mode segmented switcher */}
             <View style={styles.fieldBlock}>

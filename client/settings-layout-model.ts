@@ -1,11 +1,16 @@
 import type { PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import type {
   DesktopQaStatusOutput,
+  PreviewCommanderPromptOutput,
+  ProviderCatalogEntry,
+  ProviderCatalogOutput,
+  ResolvedMemberSummary,
   SessionKind,
   SessionTeamStateOutput,
   SessionTitleManagementSummary,
   SetSessionTitleManagementOutput,
   WorkspaceTeamAgent,
+  WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
 import type { ModelHealth } from "../shared/freefall-model-health.ts";
 import {
@@ -15,6 +20,10 @@ import {
   type AgentMessageQueueSummary,
 } from "../shared/message-queue.ts";
 import { readLabelValue, resolveSessionIdentity } from "../shared/policy.ts";
+import type {
+  RosterCallSource,
+  RosterSnapshot,
+} from "../shared/roster-timeline.ts";
 import type { SessionTitleManagementStatus } from "../shared/session-title.ts";
 import {
   getMemberMaxConcurrency,
@@ -26,14 +35,23 @@ import {
   type TeamSettingsValues,
 } from "../shared/settings.ts";
 import {
+  computeSwarmCapacitySummary,
+  isCommanderSwarmPoolChild,
+  isProviderIncludedInSwarm,
+  MAX_SWARM_PROVIDERS,
   normalizeSwarmModeSettings,
+  normalizeSwarmProviders,
   resolveEffectiveMemberConcurrency,
   resolveSwarmModeState,
+  resolveSwarmTotalConcurrencyCap,
   type ResolvedSwarmModeState,
+  type SwarmCapacitySummary,
   type SwarmConcurrencyMode,
   type SwarmDurationHours,
   type SwarmModeSettings,
+  type SwarmModeSettingsPatch,
   type SwarmModeSummary,
+  type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
 
 export type ResponsiveWidthTier = "wide" | "medium" | "narrow";
@@ -1250,7 +1268,7 @@ export interface ScopedPanelLoadOptions {
 }
 
 export interface ScopedPanelLoaderCallbacks<TState> {
-  readonly onState: (next: TState | null) => void;
+  readonly onState: (next: TState | null, scopeKey?: string | null) => void;
   readonly onLoadingChange: (loading: boolean) => void;
   readonly onRefreshingChange: (refreshing: boolean) => void;
   readonly onErrorChange: (error: string | null) => void;
@@ -1348,7 +1366,7 @@ export function createScopedPanelLoader<TState>(
         return "skipped";
       }
       currentState = next;
-      callbacks.onState(next);
+      callbacks.onState(next, expectedScopeKey);
       callbacks.onErrorChange(null);
       if (source !== "poll") {
         callbacks.onExternalSuccess?.();
@@ -1405,7 +1423,7 @@ export function createScopedPanelLoader<TState>(
       pendingRefresh = null;
       currentState = null;
       if (mounted) {
-        callbacks.onState(null);
+        callbacks.onState(null, null);
         callbacks.onLoadingChange(true);
         callbacks.onRefreshingChange(false);
         callbacks.onErrorChange(null);
@@ -1441,10 +1459,178 @@ export interface SwarmBannerView {
   readonly manual: boolean;
   readonly remainingMs: number | null;
   readonly expiresAt: number | null;
+  readonly providers: readonly string[];
+  readonly providerPolicy: SwarmProviderPolicy;
   readonly concurrencyMode: SwarmConcurrencyMode;
   readonly multiplier: number;
   readonly targetConcurrency: number;
   readonly durationHours: SwarmDurationHours;
+}
+
+export interface SwarmProviderOption {
+  readonly id: string;
+  readonly label: string;
+  readonly ready: boolean;
+  readonly modelCount: number;
+  readonly configuredOnly?: boolean;
+}
+
+export function buildSwarmProviderOptions(params: {
+  readonly catalogProviders?: readonly ProviderCatalogEntry[];
+  readonly configuredProviders?: readonly string[];
+  readonly memberProviders?: readonly (string | null | undefined)[];
+}): SwarmProviderOption[] {
+  const optionsById = new Map<string, SwarmProviderOption>();
+
+  for (const entry of params.catalogProviders ?? []) {
+    const id = normalizeSwarmProviders([entry.provider])[0];
+    if (!id) continue;
+    const ready = entry.enabled && entry.status === "ready";
+    const modelCount = (entry.models ?? []).filter(
+      (model) => model.isSelectable !== false,
+    ).length;
+    const existing = optionsById.get(id);
+    if (!existing || (!existing.ready && ready)) {
+      optionsById.set(id, {
+        id,
+        label: entry.label.trim() || id,
+        ready,
+        modelCount,
+      });
+    }
+  }
+
+  for (const id of normalizeSwarmProviders(params.memberProviders ?? [])) {
+    if (!optionsById.has(id)) {
+      optionsById.set(id, {
+        id,
+        label: id,
+        ready: false,
+        modelCount: 0,
+      });
+    }
+  }
+
+  for (const id of normalizeSwarmProviders(params.configuredProviders ?? [])) {
+    if (!optionsById.has(id)) {
+      optionsById.set(id, {
+        id,
+        label: id,
+        ready: false,
+        modelCount: 0,
+        configuredOnly: true,
+      });
+    }
+  }
+
+  return [...optionsById.values()];
+}
+
+export type SwarmOverrideResolutionStatus =
+  | "not-applicable"
+  | "applied"
+  | "partial"
+  | "unverified";
+
+export function deriveSwarmOverrideResolutionStatus(params: {
+  readonly swarm: Pick<
+    ResolvedSwarmModeState,
+    "active" | "providers" | "providerPolicy"
+  >;
+  readonly members?:
+    | readonly {
+        readonly provider?: string | null;
+        readonly swarmProviderVerified?: boolean;
+        readonly catalogVerifiedProvider?: string | null;
+        readonly swarmProviderOverridden?: boolean;
+      }[]
+    | null;
+  readonly panelCatalogFresh?: boolean | null;
+}): SwarmOverrideResolutionStatus {
+  const normalizedProviders = normalizeSwarmProviders(params.swarm.providers);
+  if (
+    !params.swarm.active ||
+    normalizedProviders.length === 0 ||
+    params.swarm.providerPolicy !== "override"
+  ) {
+    return "not-applicable";
+  }
+  if (params.panelCatalogFresh === false) {
+    return "unverified";
+  }
+  const members = params.members;
+  if (!members || members.length === 0) {
+    return "unverified";
+  }
+  const swarmScope = {
+    active: params.swarm.active,
+    providers: normalizedProviders,
+  };
+  let matchedCount = 0;
+  for (const member of members) {
+    const verifiedProvider =
+      "catalogVerifiedProvider" in member
+        ? (member.catalogVerifiedProvider ?? null)
+        : member.swarmProviderVerified === true
+          ? (member.provider ?? null)
+          : null;
+    if (isProviderIncludedInSwarm(verifiedProvider, swarmScope)) {
+      matchedCount += 1;
+    }
+  }
+  if (matchedCount === 0) {
+    return "unverified";
+  }
+  if (matchedCount === members.length) {
+    return "applied";
+  }
+  return "partial";
+}
+
+export function toggleSwarmProviderSelection(
+  currentProviders: readonly string[],
+  targetProvider: string | null,
+): string[] {
+  if (targetProvider === null) return [];
+  const current = normalizeSwarmProviders(currentProviders);
+  const target = normalizeSwarmProviders([targetProvider])[0];
+  if (!target) return current;
+  return applySwarmProviderMutation(current, {
+    kind: "set_provider",
+    provider: target,
+    selected: !current.includes(target),
+  });
+}
+
+export function formatSwarmProviderScope(params: {
+  readonly providers: readonly string[];
+  readonly providerPolicy: SwarmProviderPolicy;
+  readonly providerLabels?: ReadonlyMap<string, string>;
+  readonly locale: string;
+  readonly overrideResolution?: SwarmOverrideResolutionStatus;
+}): string | null {
+  const normalized = normalizeSwarmProviders(params.providers);
+  if (normalized.length === 0) return null;
+  const isZh = params.locale.trim().toLowerCase().startsWith("zh");
+  const displayNames = normalized.map(
+    (id) => params.providerLabels?.get(id)?.trim() || id,
+  );
+  const joined = isZh ? displayNames.join("、") : displayNames.join(", ");
+  if (params.providerPolicy === "override") {
+    if (params.overrideResolution === "applied") {
+      return isZh ? `全员 ${joined}` : `Switch all → ${joined}`;
+    }
+    if (params.overrideResolution === "partial") {
+      return isZh ? `部分切至 ${joined}` : `Partial → ${joined}`;
+    }
+    if (params.overrideResolution === "unverified") {
+      return isZh
+        ? `目标 ${joined} 不可用（保持原模型）`
+        : `${joined} unavailable (base models)`;
+    }
+    return isZh ? `开启后切至 ${joined}` : `On enable → ${joined}`;
+  }
+  return isZh ? `仅 ${joined}` : `${joined} only`;
 }
 
 export function formatSwarmRemainingTime(
@@ -1490,6 +1676,8 @@ export function deriveSwarmBannerView(
       manual: resolved.durationHours === null,
       remainingMs: resolved.remainingMs,
       expiresAt: resolved.expiresAt,
+      providers: [...resolved.providers],
+      providerPolicy: resolved.providerPolicy,
       concurrencyMode: resolved.concurrencyMode,
       multiplier: resolved.multiplier,
       targetConcurrency: resolved.targetConcurrency,
@@ -1511,6 +1699,9 @@ export function deriveSwarmBannerView(
         (swarm.active && swarm.expiresAt === null),
       remainingMs: swarm.active ? swarm.remainingMs : null,
       expiresAt: null,
+      providers: normalizeSwarmProviders(swarm.providers),
+      providerPolicy:
+        swarm.providerPolicy === "override" ? "override" : "filter",
       concurrencyMode: swarm.concurrencyMode,
       multiplier: swarm.multiplier,
       targetConcurrency: swarm.targetConcurrency,
@@ -1528,6 +1719,8 @@ export function deriveSwarmBannerView(
       (resolved.active && resolved.expiresAt === null),
     remainingMs: resolved.remainingMs,
     expiresAt: resolved.expiresAt,
+    providers: [...resolved.providers],
+    providerPolicy: resolved.providerPolicy,
     concurrencyMode: resolved.concurrencyMode,
     multiplier: resolved.multiplier,
     targetConcurrency: resolved.targetConcurrency,
@@ -1724,18 +1917,386 @@ export interface PanelMemberConcurrencyView {
   readonly isAtCapacity: boolean;
 }
 
+export function deriveLiveSwarmCapacityView(params: {
+  readonly liveSwarm: Pick<
+    ResolvedSwarmModeState,
+    "active" | "concurrencyMode" | "targetConcurrency" | "providers"
+  > | null | undefined;
+  readonly resolvedMembers: readonly {
+    readonly catalogVerifiedProvider?: string | null;
+    readonly provider?: string | null;
+    readonly swarmProviderVerified?: boolean;
+  }[];
+  readonly serverSwarmCapacity?: SwarmCapacitySummary | null;
+  readonly serverMembersHaveCapacity: boolean;
+  readonly commanderTeamChildren: readonly {
+    readonly status: string;
+    readonly sessionKind?: string | null;
+    readonly isCommander?: boolean;
+    readonly background?: boolean;
+    readonly archivedAt?: string | null;
+  }[];
+  readonly panelCatalogFresh?: boolean | null;
+}): SwarmCapacitySummary | null {
+  if (
+    (params.liveSwarm?.providers.length ?? 0) > 0 &&
+    params.panelCatalogFresh === false
+  ) {
+    return null;
+  }
+  const liveTotalCap = resolveSwarmTotalConcurrencyCap(
+    params.liveSwarm,
+    params.resolvedMembers,
+  );
+  if (liveTotalCap === null) {
+    return null;
+  }
+  if (params.serverSwarmCapacity != null) {
+    if (!params.serverSwarmCapacity.capacityKnown) {
+      return {
+        totalCap: liveTotalCap,
+        totalRunning: 0,
+        totalIdle: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+      };
+    }
+    const totalRunning = Math.max(
+      0,
+      Math.trunc(params.serverSwarmCapacity.totalRunning),
+    );
+    const totalIdle = Math.max(
+      0,
+      Math.trunc(params.serverSwarmCapacity.totalIdle),
+    );
+    return {
+      totalCap: liveTotalCap,
+      totalRunning,
+      totalIdle,
+      totalAvailableSlots: Math.max(0, liveTotalCap - totalRunning),
+      capacityKnown: true,
+    };
+  }
+  if (params.serverMembersHaveCapacity) {
+    const teamChildren = params.commanderTeamChildren.filter(
+      (child) =>
+        isCommanderSwarmPoolChild(child) &&
+        child.sessionKind !== "nested-commander" &&
+        child.sessionKind !== "root-commander" &&
+        child.sessionKind !== "background",
+    );
+    return (
+      computeSwarmCapacitySummary(teamChildren, liveTotalCap, true) ?? null
+    );
+  }
+  return {
+    totalCap: liveTotalCap,
+    totalRunning: 0,
+    totalIdle: 0,
+    totalAvailableSlots: 0,
+    capacityKnown: false,
+  };
+}
+
+export function isLiveFallbackSwarmExpired(
+  source: RosterCallSource | string | null | undefined,
+  swarmExpiresAt: string | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (source !== "live-fallback") {
+    return false;
+  }
+  if (typeof swarmExpiresAt !== "string") {
+    return false;
+  }
+  const trimmed = swarmExpiresAt.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const expiresAtMs = Date.parse(trimmed);
+  if (!Number.isFinite(expiresAtMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  return nowMs >= expiresAtMs;
+}
+
+export interface RosterTimelineCapacityView {
+  readonly isLiveSwarmExpired: boolean;
+  readonly effectiveSwarmCapacity: SwarmCapacitySummary | null;
+  readonly isCapacityUnknown: boolean;
+  readonly isTotalPoolFull: boolean;
+}
+
+export function deriveRosterTimelineCapacityView(params: {
+  readonly source: RosterCallSource | string | null | undefined;
+  readonly snapshot:
+    | Pick<RosterSnapshot, "swarmCapacity" | "swarmExpiresAt" | "agentListError">
+    | null
+    | undefined;
+  readonly nowMs?: number;
+}): RosterTimelineCapacityView {
+  if (!params.snapshot) {
+    return {
+      isLiveSwarmExpired: false,
+      effectiveSwarmCapacity: null,
+      isCapacityUnknown: false,
+      isTotalPoolFull: false,
+    };
+  }
+  const isLiveSwarmExpired = isLiveFallbackSwarmExpired(
+    params.source,
+    params.snapshot.swarmExpiresAt,
+    params.nowMs,
+  );
+  const effectiveSwarmCapacity = isLiveSwarmExpired
+    ? null
+    : (params.snapshot.swarmCapacity ?? null);
+  const isCapacityUnknown =
+    params.snapshot.agentListError !== null ||
+    params.snapshot.swarmCapacity?.capacityKnown === false;
+  const isTotalPoolFull =
+    !isCapacityUnknown &&
+    Boolean(
+      effectiveSwarmCapacity?.capacityKnown &&
+        effectiveSwarmCapacity.totalAvailableSlots === 0,
+    );
+  return {
+    isLiveSwarmExpired,
+    effectiveSwarmCapacity,
+    isCapacityUnknown,
+    isTotalPoolFull,
+  };
+}
+
+export function resolveEffectivePanelCatalogFresh(params: {
+  readonly panelCatalogFresh: boolean | null;
+  readonly panelCatalogVersion: string | null;
+  readonly panelCatalogUpdatedSeq: number;
+  readonly workspaceCatalogFresh: boolean | undefined;
+  readonly workspaceCatalogVersion: string | null | undefined;
+  readonly workspaceUpdatedSeq: number;
+}): boolean | null {
+  if (params.workspaceCatalogFresh === false) {
+    return false;
+  }
+  const versionCmp = compareCatalogVersions(
+    params.workspaceCatalogVersion,
+    params.panelCatalogVersion,
+  );
+  if (versionCmp === 1) {
+    return params.workspaceCatalogFresh ?? true;
+  }
+  if (versionCmp === -1) {
+    return params.panelCatalogFresh;
+  }
+  if (versionCmp === 0) {
+    if (params.panelCatalogFresh === false) {
+      return false;
+    }
+    return params.workspaceCatalogFresh ?? params.panelCatalogFresh;
+  }
+  if (
+    params.panelCatalogFresh === false &&
+    params.workspaceCatalogFresh === true &&
+    params.workspaceUpdatedSeq > params.panelCatalogUpdatedSeq
+  ) {
+    return true;
+  }
+  return params.panelCatalogFresh ?? (params.workspaceCatalogFresh ?? null);
+}
+
+export function shouldForceReloadPanelCatalogOnOpen(params: {
+  readonly panelCatalogStatus: ScopedCatalogStatus;
+  readonly panelCatalogFresh: boolean | null;
+  readonly panelCatalogVersion: string | null;
+  readonly workspaceCatalogVersion: string | null | undefined;
+  readonly workspaceCatalogFresh?: boolean | undefined;
+  readonly effectivePanelCatalogFresh?: boolean | null;
+}): boolean {
+  if (params.panelCatalogStatus === "loading") {
+    return false;
+  }
+  if (params.panelCatalogStatus === "error") {
+    return true;
+  }
+  if (
+    params.panelCatalogFresh === false ||
+    params.workspaceCatalogFresh === false ||
+    params.effectivePanelCatalogFresh === false
+  ) {
+    return true;
+  }
+  if (
+    params.panelCatalogStatus === "loaded" &&
+    compareCatalogVersions(
+      params.workspaceCatalogVersion,
+      params.panelCatalogVersion,
+    ) === 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface PanelCatalogWorkspaceSyncDecision {
+  readonly shouldRefresh: boolean;
+  readonly reason: "stale-catalog" | "newer-version" | "recovered-catalog" | null;
+  readonly dedupeKey: string | null;
+  readonly nextKnownVersion: string | null;
+}
+
+export function evaluatePanelCatalogWorkspaceSync(params: {
+  readonly catalogScopeKey: string;
+  readonly panelCatalog:
+    | Pick<ProviderCatalogOutput, "catalogFresh" | "catalogVersion" | "fetchedAt">
+    | null;
+  readonly panelCatalogFresh: boolean | null;
+  readonly liveSwarm:
+    | Pick<ResolvedSwarmModeState, "active" | "providers">
+    | null
+    | undefined;
+  readonly scopedState:
+    | {
+        readonly catalogFresh?: WorkspaceTeamStateOutput["catalogFresh"];
+        readonly swarmCapacity?: WorkspaceTeamStateOutput["swarmCapacity"];
+        readonly resolvedMembers: readonly Pick<
+          ResolvedMemberSummary,
+          "swarmProviderVerified" | "swarmProviderOverridden"
+        >[];
+        readonly swarmMode?: WorkspaceTeamStateOutput["swarmMode"];
+      }
+    | null;
+  readonly lastKnownCatalogVersion: string | null;
+  readonly lastTriggeredDedupeKey: string | null;
+}): PanelCatalogWorkspaceSyncDecision {
+  const incomingVersion =
+    typeof params.panelCatalog?.catalogVersion === "string" &&
+    params.panelCatalog.catalogVersion.trim().length > 0
+      ? params.panelCatalog.catalogVersion.trim()
+      : null;
+
+  let nextKnownVersion = params.lastKnownCatalogVersion;
+  let hasStrictlyNewerVersion = false;
+  if (incomingVersion !== null) {
+    if (params.lastKnownCatalogVersion === null) {
+      nextKnownVersion = incomingVersion;
+    } else if (
+      compareCatalogVersions(incomingVersion, params.lastKnownCatalogVersion) ===
+      1
+    ) {
+      hasStrictlyNewerVersion = true;
+      nextKnownVersion = incomingVersion;
+    }
+  }
+
+  if (!params.panelCatalog || !params.scopedState) {
+    return {
+      shouldRefresh: false,
+      reason: null,
+      dedupeKey: null,
+      nextKnownVersion,
+    };
+  }
+
+  const isScopedSwarmActive =
+    params.liveSwarm?.active === true && params.liveSwarm.providers.length > 0;
+  const scopedStateHasVerifiedSwarm =
+    Boolean(params.scopedState.swarmCapacity) ||
+    params.scopedState.resolvedMembers.some(
+      (member) =>
+        member.swarmProviderVerified === true ||
+        member.swarmProviderOverridden === true,
+    );
+
+  if (
+    params.panelCatalogFresh === false &&
+    params.panelCatalog.catalogFresh === false &&
+    isScopedSwarmActive &&
+    scopedStateHasVerifiedSwarm
+  ) {
+    const dedupeKey = `${params.catalogScopeKey}:stale:${params.panelCatalog.fetchedAt ?? ""}:${incomingVersion ?? ""}`;
+    if (params.lastTriggeredDedupeKey !== dedupeKey) {
+      return {
+        shouldRefresh: true,
+        reason: "stale-catalog",
+        dedupeKey,
+        nextKnownVersion,
+      };
+    }
+    return {
+      shouldRefresh: false,
+      reason: null,
+      dedupeKey: null,
+      nextKnownVersion,
+    };
+  }
+
+  if (
+    params.scopedState.catalogFresh === false &&
+    params.panelCatalog.catalogFresh === true
+  ) {
+    const dedupeKey = `${params.catalogScopeKey}:recovered:${params.panelCatalog.fetchedAt ?? ""}:${incomingVersion ?? ""}`;
+    if (params.lastTriggeredDedupeKey !== dedupeKey) {
+      return {
+        shouldRefresh: true,
+        reason: "recovered-catalog",
+        dedupeKey,
+        nextKnownVersion,
+      };
+    }
+    return {
+      shouldRefresh: false,
+      reason: null,
+      dedupeKey: null,
+      nextKnownVersion,
+    };
+  }
+
+  if (hasStrictlyNewerVersion && incomingVersion !== null) {
+    const dedupeKey = `${params.catalogScopeKey}:version:${incomingVersion}`;
+    if (params.lastTriggeredDedupeKey !== dedupeKey) {
+      return {
+        shouldRefresh: true,
+        reason: "newer-version",
+        dedupeKey,
+        nextKnownVersion,
+      };
+    }
+  }
+
+  return {
+    shouldRefresh: false,
+    reason: null,
+    dedupeKey: null,
+    nextKnownVersion,
+  };
+}
+
 export function derivePanelMemberConcurrencyView(params: {
-  readonly member: Pick<TeamMember, "maxConcurrency">;
+  readonly member: Pick<TeamMember, "maxConcurrency"> & {
+    readonly provider?: string | null;
+  };
   readonly resolved?: {
+    readonly provider?: string | null;
+    readonly swarmProviderVerified?: boolean;
     readonly baseMaxConcurrency?: number;
+    readonly maxConcurrency?: number;
     readonly runningCount?: number;
     readonly idleCount?: number;
+    readonly availableSlots?: number;
   };
   readonly swarm: ResolvedSwarmModeState;
+  readonly liveSwarmCapacity?: SwarmCapacitySummary | null;
+  readonly serverSwarm?: Pick<
+    SwarmModeSummary,
+    "active" | "concurrencyMode" | "multiplier" | "targetConcurrency"
+  > | null;
+  readonly serverSwarmCapacity?: SwarmCapacitySummary | null;
   readonly slotCounts?: {
     readonly runningCount: number;
     readonly idleCount: number;
   };
+  readonly panelCatalogFresh?: boolean | null;
 }): PanelMemberConcurrencyView {
   const baseMaxConcurrency =
     params.resolved?.baseMaxConcurrency !== undefined
@@ -1743,9 +2304,20 @@ export function derivePanelMemberConcurrencyView(params: {
           maxConcurrency: params.resolved.baseMaxConcurrency,
         })
       : getMemberMaxConcurrency(params.member);
+  const scopedCatalogStale =
+    params.swarm.providers.length > 0 && params.panelCatalogFresh === false;
+  const resolvedProvider =
+    params.swarm.providers.length > 0
+      ? scopedCatalogStale
+        ? null
+        : params.resolved?.swarmProviderVerified === true
+          ? params.resolved.provider
+          : null
+      : (params.resolved?.provider ?? params.member.provider);
   const effectiveMaxConcurrency = resolveEffectiveMemberConcurrency(
     { maxConcurrency: baseMaxConcurrency },
     params.swarm,
+    resolvedProvider,
   );
   const isSwarmBoosted =
     params.swarm.active && effectiveMaxConcurrency > baseMaxConcurrency;
@@ -1755,7 +2327,40 @@ export function derivePanelMemberConcurrencyView(params: {
     params.slotCounts?.idleCount ?? params.resolved?.idleCount ?? 0;
   const showSlotSummary =
     effectiveMaxConcurrency >= 2 || runningCount > 0 || idleCount > 0;
-  const isAtCapacity = runningCount >= effectiveMaxConcurrency;
+  const isTotalPoolFull = Boolean(
+    params.liveSwarmCapacity?.capacityKnown &&
+      params.liveSwarmCapacity.totalAvailableSlots === 0,
+  );
+  const serverSwarmChangedLocally =
+    params.serverSwarm != null &&
+    (params.serverSwarm.active !== params.swarm.active ||
+      params.serverSwarm.concurrencyMode !== params.swarm.concurrencyMode ||
+      (params.swarm.active &&
+        params.swarm.concurrencyMode === "target" &&
+        params.serverSwarm.targetConcurrency !==
+          params.swarm.targetConcurrency) ||
+      (params.swarm.active &&
+        params.swarm.concurrencyMode === "multiplier" &&
+        params.serverSwarm.multiplier !== params.swarm.multiplier));
+  const serverTotalCapRevoked =
+    params.serverSwarmCapacity != null && params.liveSwarmCapacity == null;
+  const serverTotalCapChanged =
+    params.serverSwarmCapacity != null &&
+    params.liveSwarmCapacity != null &&
+    params.serverSwarmCapacity.totalCap !== params.liveSwarmCapacity.totalCap;
+  const serverCapMatches =
+    !serverSwarmChangedLocally &&
+    !scopedCatalogStale &&
+    !serverTotalCapRevoked &&
+    !serverTotalCapChanged &&
+    (params.resolved?.maxConcurrency === undefined ||
+      params.resolved.maxConcurrency === effectiveMaxConcurrency);
+  const serverReportsNoSlots =
+    serverCapMatches && params.resolved?.availableSlots === 0;
+  const isAtCapacity =
+    isTotalPoolFull ||
+    runningCount >= effectiveMaxConcurrency ||
+    serverReportsNoSlots;
 
   return {
     baseMaxConcurrency,
@@ -1768,11 +2373,319 @@ export function derivePanelMemberConcurrencyView(params: {
   };
 }
 
+export type SwarmProviderMutation =
+  | { readonly kind: "clear_all" }
+  | {
+      readonly kind: "set_provider";
+      readonly provider: string;
+      readonly selected: boolean;
+    };
+
+export type SwarmModePatchInput =
+  | SwarmModeSettingsPatch
+  | ((
+      confirmedSwarm: SwarmModeSettings | undefined,
+    ) => SwarmModeSettingsPatch);
+
+export function areSwarmProviderListsEqual(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  const a = normalizeSwarmProviders(left);
+  const b = normalizeSwarmProviders(right);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function applySwarmProviderMutation(
+  confirmedProviders: readonly string[] | undefined,
+  mutation: SwarmProviderMutation,
+): string[] {
+  if (mutation.kind === "clear_all") {
+    return [];
+  }
+  const normalizedCurrent = normalizeSwarmProviders(confirmedProviders);
+  const [normalizedTarget] = normalizeSwarmProviders([mutation.provider]);
+  if (!normalizedTarget) {
+    return normalizedCurrent;
+  }
+  if (mutation.selected) {
+    if (normalizedCurrent.includes(normalizedTarget)) {
+      return normalizedCurrent;
+    }
+    if (normalizedCurrent.length >= MAX_SWARM_PROVIDERS) {
+      return normalizedCurrent;
+    }
+    return [...normalizedCurrent, normalizedTarget];
+  }
+  const remaining = normalizedCurrent.filter(
+    (entry) => entry !== normalizedTarget,
+  );
+  return remaining.length > 0 ? remaining : normalizedCurrent;
+}
+
+export function resolveScopedCatalogCwd(params: {
+  readonly currentScopeKey: string;
+  readonly stateScopeKey: string | null;
+  readonly state: Pick<WorkspaceTeamStateOutput, "cwd" | "agents"> | null;
+  readonly agentId?: string | null;
+  readonly workspaceDirectory?: string | null;
+}): string {
+  const scopedState =
+    params.state && params.stateScopeKey === params.currentScopeKey
+      ? params.state
+      : null;
+  const currentAgentRecord =
+    params.agentId && scopedState
+      ? (scopedState.agents.find((item) => item.agentId === params.agentId) ??
+        null)
+      : null;
+  return (
+    currentAgentRecord?.cwd?.trim() ||
+    scopedState?.cwd?.trim() ||
+    params.workspaceDirectory?.trim() ||
+    ""
+  );
+}
+
+export function buildPanelCatalogScopeKey(
+  workspaceId: string,
+  agentId?: string | null,
+  cwd?: string | null,
+): string {
+  return JSON.stringify([workspaceId, agentId ?? "", cwd ?? ""]);
+}
+
+export type ScopedCatalogStatus = "idle" | "loading" | "loaded" | "error";
+
+export interface ScopedCatalogState<TCatalog> {
+  readonly scopeKey: string;
+  readonly status: ScopedCatalogStatus;
+  readonly data: TCatalog | null;
+  readonly error: string | null;
+}
+
+export interface ScopedCatalogLoader<TCatalog> {
+  syncScope(scopeKey: string): boolean;
+  setMounted(mounted: boolean): void;
+  load(
+    scopeKey: string,
+    fetcher: () => Promise<TCatalog>,
+    options?: { readonly force?: boolean },
+  ): Promise<boolean>;
+  getState(): ScopedCatalogState<TCatalog>;
+}
+
+export function createScopedCatalogLoader<TCatalog>(
+  initialScopeKey: string,
+  onChange?: (state: ScopedCatalogState<TCatalog>) => void,
+): ScopedCatalogLoader<TCatalog> {
+  let mounted = true;
+  let generation = 0;
+  let state: ScopedCatalogState<TCatalog> = {
+    scopeKey: initialScopeKey,
+    status: "idle",
+    data: null,
+    error: null,
+  };
+
+  const emit = (next: ScopedCatalogState<TCatalog>) => {
+    state = next;
+    if (mounted) {
+      onChange?.(next);
+    }
+  };
+
+  return {
+    syncScope(nextScopeKey: string): boolean {
+      if (state.scopeKey === nextScopeKey) {
+        return false;
+      }
+      generation += 1;
+      emit({
+        scopeKey: nextScopeKey,
+        status: "idle",
+        data: null,
+        error: null,
+      });
+      return true;
+    },
+    setMounted(nextMounted: boolean): void {
+      mounted = nextMounted;
+      if (!nextMounted) {
+        generation += 1;
+      }
+    },
+    async load(
+      scopeKey: string,
+      fetcher: () => Promise<TCatalog>,
+      options?: { readonly force?: boolean },
+    ): Promise<boolean> {
+      if (!mounted) return false;
+      if (state.scopeKey !== scopeKey) {
+        generation += 1;
+        emit({
+          scopeKey,
+          status: "idle",
+          data: null,
+          error: null,
+        });
+      }
+      if (!options?.force && state.status !== "idle") {
+        return false;
+      }
+      const reqGeneration = ++generation;
+      emit({
+        scopeKey,
+        status: "loading",
+        data: state.data,
+        error: null,
+      });
+      try {
+        const result = await fetcher();
+        if (!mounted || reqGeneration !== generation || state.scopeKey !== scopeKey) {
+          return false;
+        }
+        emit({
+          scopeKey,
+          status: "loaded",
+          data: result,
+          error: null,
+        });
+        return true;
+      } catch (err) {
+        if (!mounted || reqGeneration !== generation || state.scopeKey !== scopeKey) {
+          return false;
+        }
+        emit({
+          scopeKey,
+          status: "error",
+          data: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      }
+    },
+    getState(): ScopedCatalogState<TCatalog> {
+      return state;
+    },
+  };
+}
+
+export const SWARM_EXPIRY_RETRY_DELAYS_MS = [2_000, 5_000, 10_000] as const;
+
+export function isSwarmSnapshotStaleAfterExpiry(params: {
+  readonly serverSwarm: SwarmModeSummary | null | undefined;
+  readonly liveSwarm: Pick<ResolvedSwarmModeState, "active">;
+}): boolean {
+  return params.serverSwarm?.active === true && !params.liveSwarm.active;
+}
+
+export function hasStaleSwarmOverrideModels(params: {
+  readonly serverSwarm: SwarmModeSummary | null | undefined;
+  readonly liveSwarm: Pick<ResolvedSwarmModeState, "active">;
+}): boolean {
+  if (!isSwarmSnapshotStaleAfterExpiry(params)) {
+    return false;
+  }
+  const providers = normalizeSwarmProviders(params.serverSwarm?.providers);
+  return (
+    providers.length > 0 && params.serverSwarm?.providerPolicy === "override"
+  );
+}
+
+export interface SwarmExpiryRetryPlan {
+  readonly action: "none" | "schedule" | "exhausted";
+  readonly delayMs: number | null;
+  readonly nextAttempt: number;
+}
+
+export function planSwarmExpiryRefreshRetry(params: {
+  readonly isStaleAfterExpiry: boolean;
+  readonly isVisible: boolean;
+  readonly attemptCount: number;
+  readonly maxAttempts?: number;
+  readonly delaysMs?: readonly number[];
+}): SwarmExpiryRetryPlan {
+  if (!params.isStaleAfterExpiry || !params.isVisible) {
+    return {
+      action: "none",
+      delayMs: null,
+      nextAttempt: 0,
+    };
+  }
+  const delays =
+    params.delaysMs && params.delaysMs.length > 0
+      ? params.delaysMs
+      : SWARM_EXPIRY_RETRY_DELAYS_MS;
+  const maxAttempts =
+    params.maxAttempts !== undefined && params.maxAttempts >= 0
+      ? Math.trunc(params.maxAttempts)
+      : delays.length;
+  const safeAttempt = Math.max(0, Math.trunc(params.attemptCount));
+  if (safeAttempt >= maxAttempts) {
+    return {
+      action: "exhausted",
+      delayMs: null,
+      nextAttempt: safeAttempt,
+    };
+  }
+  const delayMs = delays[Math.min(safeAttempt, delays.length - 1)] ?? 2_000;
+  return {
+    action: "schedule",
+    delayMs,
+    nextAttempt: safeAttempt + 1,
+  };
+}
+
+export function shouldHideStaleSwarmMemberOverride(params: {
+  readonly hasStaleOverrideModels: boolean;
+  readonly resolved?: Pick<
+    ResolvedMemberSummary,
+    "swarmProviderOverridden" | "swarmPoolTrimmed"
+  > | null;
+}): boolean {
+  if (!params.hasStaleOverrideModels) {
+    return false;
+  }
+  return Boolean(
+    params.resolved?.swarmProviderOverridden ||
+      params.resolved?.swarmPoolTrimmed,
+  );
+}
+
+export function shouldHideStaleSwarmAgentSyncAdvice(params: {
+  readonly hasStaleOverrideModels: boolean;
+  readonly item: Pick<WorkspaceTeamAgent, "syncStatus" | "swarmSyncAffected">;
+}): boolean {
+  if (!params.hasStaleOverrideModels) {
+    return false;
+  }
+  if (
+    params.item.syncStatus !== "update-in-place" &&
+    params.item.syncStatus !== "replace-provider"
+  ) {
+    return false;
+  }
+  if (params.item.swarmSyncAffected === true) {
+    return true;
+  }
+  if (params.item.swarmSyncAffected === false) {
+    return false;
+  }
+  return true;
+}
+
 export function buildSwarmPreviewStateKey(
   state: Pick<
     ResolvedSwarmModeState,
     | "active"
     | "expired"
+    | "providers"
+    | "providerPolicy"
     | "concurrencyMode"
     | "multiplier"
     | "targetConcurrency"
@@ -1785,31 +2698,217 @@ export function buildSwarmPreviewStateKey(
     : state.remainingMs === null
       ? "manual"
       : String(Math.max(1, Math.ceil(state.remainingMs / 60_000)));
-  return [
-    state.active ? "1" : "0",
-    state.expired ? "1" : "0",
+  const normalizedProviders = normalizeSwarmProviders(state.providers);
+  const policyToken =
+    state.providerPolicy === "override" ? "override" : "filter";
+  return JSON.stringify([
+    state.active,
+    state.expired,
+    normalizedProviders,
+    policyToken,
     state.concurrencyMode,
-    String(state.multiplier),
-    String(state.targetConcurrency),
-    state.durationHours === null ? "manual" : String(state.durationHours),
+    state.multiplier,
+    state.targetConcurrency,
+    state.durationHours,
     remainingToken,
-  ].join(":");
+  ]);
+}
+
+export function isCatalogVerifiedForSwarm(params: {
+  readonly catalog: Pick<ProviderCatalogOutput, "catalogFresh"> | null;
+  readonly catalogLoading: boolean;
+  readonly catalogError: string | null;
+}): boolean {
+  if (
+    params.catalog === null ||
+    params.catalogLoading ||
+    params.catalogError !== null
+  ) {
+    return false;
+  }
+  return params.catalog.catalogFresh !== false;
+}
+
+export function parseCatalogVersion(
+  version: string | null | undefined,
+): { epoch: number; seq: number } | null {
+  if (typeof version !== "string") {
+    return null;
+  }
+  const match = /^(\d+):(\d+)$/.exec(version);
+  if (!match) {
+    return null;
+  }
+  const epoch = Number(match[1]);
+  const seq = Number(match[2]);
+  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq)) {
+    return null;
+  }
+  return { epoch, seq };
+}
+
+export function compareCatalogVersions(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): number | null {
+  const parsedA = parseCatalogVersion(a);
+  const parsedB = parseCatalogVersion(b);
+  if (!parsedA || !parsedB) {
+    return null;
+  }
+  if (parsedA.epoch !== parsedB.epoch) {
+    return parsedA.epoch < parsedB.epoch ? -1 : 1;
+  }
+  if (parsedA.seq !== parsedB.seq) {
+    return parsedA.seq < parsedB.seq ? -1 : 1;
+  }
+  return 0;
+}
+
+export function shouldInvalidateClientCatalogFromPreview(params: {
+  readonly result: Pick<
+    PreviewCommanderPromptOutput,
+    "catalogFresh" | "catalogVersion"
+  >;
+  readonly currentCatalogFresh: boolean;
+  readonly currentCatalogVersion: string | null;
+}): boolean {
+  if (!params.currentCatalogFresh) {
+    return false;
+  }
+  if (params.result.catalogFresh === false) {
+    return true;
+  }
+  const resultVersion = params.result.catalogVersion;
+  if (typeof resultVersion === "string" && resultVersion.length > 0) {
+    if (params.currentCatalogVersion === null) {
+      return true;
+    }
+    return (
+      compareCatalogVersions(resultVersion, params.currentCatalogVersion) === 1
+    );
+  }
+  return false;
+}
+
+export function buildCatalogPreviewContextKey(
+  catalog:
+    | Pick<
+        ProviderCatalogOutput,
+        "fetchedAt" | "catalogFresh" | "catalogVersion" | "providers"
+      >
+    | null
+    | undefined,
+  catalogRevision = 0,
+  catalogFreshOverride?: boolean,
+): string {
+  const effectiveFresh =
+    catalogFreshOverride !== undefined
+      ? catalogFreshOverride
+      : catalog != null && catalog.catalogFresh !== false;
+  if (!catalog) {
+    return JSON.stringify([catalogRevision, effectiveFresh, null, "none"]);
+  }
+  const providerSummary = [...catalog.providers]
+    .sort((a, b) => a.provider.localeCompare(b.provider))
+    .map((entry) => [
+      entry.provider,
+      entry.enabled,
+      entry.status,
+      entry.defaultModeId ?? null,
+      [...entry.models]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((model) => [
+          model.id,
+          model.isSelectable !== false,
+          model.isDefault === true,
+          model.defaultThinkingOptionId ?? null,
+        ]),
+    ]);
+  return JSON.stringify([
+    catalogRevision,
+    effectiveFresh,
+    catalog.catalogVersion ?? null,
+    catalog.fetchedAt,
+    providerSummary,
+  ]);
 }
 
 export interface TaggedPreviewResult {
   readonly stateKey: string;
+  readonly catalogContextKey?: string;
+  readonly catalogVersion?: string | null;
   readonly text: string;
+}
+
+export type PreviewRpcResultCache = TaggedPreviewResult;
+
+export function isPreviewRpcResultFresh(params: {
+  readonly rpcPreview: TaggedPreviewResult | null;
+  readonly currentStateKey: string;
+  readonly currentCatalogContextKey?: string;
+  readonly currentCatalogFresh?: boolean;
+  readonly currentCatalogVersion?: string | null;
+}): boolean {
+  if (params.rpcPreview === null) {
+    return false;
+  }
+  if (params.currentCatalogFresh === false) {
+    return false;
+  }
+  if (params.rpcPreview.stateKey !== params.currentStateKey) {
+    return false;
+  }
+  if (
+    params.currentCatalogContextKey !== undefined &&
+    params.rpcPreview.catalogContextKey !== params.currentCatalogContextKey
+  ) {
+    return false;
+  }
+  if (
+    params.currentCatalogVersion !== undefined &&
+    (params.rpcPreview.catalogVersion ?? null) !== params.currentCatalogVersion
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function acceptPreviewRpcResult(params: {
   readonly result: {
     readonly commanderPrompt: string;
     readonly swarmMode?: SwarmModeSummary | null;
+    readonly catalogFresh?: boolean;
+    readonly catalogVersion?: string | null;
   };
   readonly expectedStateKey: string;
+  readonly expectedCatalogContextKey?: string;
+  readonly currentCatalogFresh?: boolean;
+  readonly expectedCatalogVersion?: string | null;
 }): TaggedPreviewResult | null {
   if (params.result.swarmMode == null) {
     return null;
+  }
+  if (params.currentCatalogFresh === false) {
+    return null;
+  }
+  if (params.result.catalogFresh === false) {
+    return null;
+  }
+  if (params.expectedCatalogVersion !== undefined) {
+    if (params.expectedCatalogVersion !== null) {
+      if (
+        params.result.catalogFresh !== true ||
+        params.result.catalogVersion !== params.expectedCatalogVersion
+      ) {
+        return null;
+      }
+    } else if (
+      params.result.catalogVersion !== undefined &&
+      params.result.catalogVersion !== null
+    ) {
+      return null;
+    }
   }
   const actualStateKey = buildSwarmPreviewStateKey(params.result.swarmMode);
   if (actualStateKey !== params.expectedStateKey) {
@@ -1817,6 +2916,10 @@ export function acceptPreviewRpcResult(params: {
   }
   return {
     stateKey: actualStateKey,
+    ...(params.expectedCatalogContextKey !== undefined
+      ? { catalogContextKey: params.expectedCatalogContextKey }
+      : {}),
+    catalogVersion: params.result.catalogVersion ?? null,
     text: params.result.commanderPrompt,
   };
 }
@@ -1824,13 +2927,13 @@ export function acceptPreviewRpcResult(params: {
 export function resolveDisplayedPreviewText(params: {
   readonly rpcPreview: TaggedPreviewResult | null;
   readonly currentStateKey: string;
+  readonly currentCatalogContextKey?: string;
+  readonly currentCatalogFresh?: boolean;
+  readonly currentCatalogVersion?: string | null;
   readonly localFallbackPreview: string;
 }): string {
-  if (
-    params.rpcPreview !== null &&
-    params.rpcPreview.stateKey === params.currentStateKey
-  ) {
-    return params.rpcPreview.text;
+  if (isPreviewRpcResultFresh(params)) {
+    return params.rpcPreview!.text;
   }
   return params.localFallbackPreview;
 }
@@ -2109,7 +3212,14 @@ export async function commitIndependentSwarmUpdate(params: {
       savedSwarm ?? params.getConfirmedSwarm();
     params.setLocalValues({
       ...currentLocal,
-      ...(confirmedNext !== undefined ? { swarmMode: confirmedNext } : {}),
+      ...(confirmedNext !== undefined
+        ? {
+            swarmMode: {
+              ...confirmedNext,
+              providers: [...confirmedNext.providers],
+            },
+          }
+        : {}),
     });
     return true;
   }
@@ -2117,7 +3227,10 @@ export async function commitIndependentSwarmUpdate(params: {
   const confirmedHostSwarm = params.getConfirmedSwarm();
   const rolledBack: TeamSettingsValues = { ...currentLocal };
   if (confirmedHostSwarm !== undefined) {
-    rolledBack.swarmMode = { ...confirmedHostSwarm };
+    rolledBack.swarmMode = {
+      ...confirmedHostSwarm,
+      providers: [...confirmedHostSwarm.providers],
+    };
   } else {
     delete rolledBack.swarmMode;
   }

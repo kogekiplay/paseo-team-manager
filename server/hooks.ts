@@ -1,14 +1,16 @@
+import { isDeepStrictEqual } from "node:util";
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
 import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
+import type { ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { ProviderCatalogEntry, SessionCapabilitiesSummary } from "../shared/contracts.ts";
 import { detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
 import { findMemberByRole, resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig, type SessionIdentity } from "../shared/policy.ts";
 import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
-import { resolveSwarmModeState } from "../shared/swarm-mode.ts";
+import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
 
 type OpenRequest = PluginHookRequests["agent.open.before"];
 
@@ -84,16 +86,24 @@ export function resolveAgentCreateMember(
   return findMemberByRole(settings, roleId, effective.preset);
 }
 
+export type CatalogSnapshotInput = readonly ProviderCatalogEntry[] | ProviderCatalogReadResult;
+
+export function asCatalogRead(catalog: CatalogSnapshotInput): ProviderCatalogReadResult {
+  return "providers" in catalog ? catalog : { providers: catalog, fresh: true };
+}
+
 export function applyAgentCreateBefore(
   request: PluginHookRequests["agent.create.before"],
   settings: TeamSettingsValues,
   homeDir: string,
-  catalogProviders: readonly ProviderCatalogEntry[] = [],
+  catalog: CatalogSnapshotInput = [],
 ): PluginHookRequests["agent.create.before"] | undefined {
   const match = resolveAgentCreateMember(request, settings, homeDir);
   if (!match) return;
   const { config, metadata } = request;
-  const resolved = resolveTeamMember(match.member, catalogProviders, config.provider);
+  const swarmMode = resolveSwarmModeState(settings.swarmMode);
+  const { providers, fresh } = asCatalogRead(catalog);
+  const resolved = resolveTeamMember(match.member, providers, config.provider, swarmMode, { catalogFresh: fresh });
   const provider = config.provider.trim().toLowerCase();
   const providerPool = resolved.resolvedPool.filter((spec) => spec.provider.trim().toLowerCase() === provider);
   const model = config.model?.trim();
@@ -136,13 +146,21 @@ export function canOfferSessionRename(
   return isSessionTitleTeamEnabled(request, settings, homeDir);
 }
 
+export function sameSwarmSnapshot(initial: ResolvedSwarmModeState, current: ResolvedSwarmModeState): boolean {
+  // The countdown advances during every scan. Only expiry or a settings change invalidates the plan.
+  return initial.active === current.active && isDeepStrictEqual(initial.configured, current.configured);
+}
+
 export function applyAgentOpenBefore(
   request: PluginHookRequests["agent.open.before"],
   settings: TeamSettingsValues,
   commanderTools: AgentToolDefinition | readonly AgentToolDefinition[],
   homeDir: string,
-  catalogProviders: readonly ProviderCatalogEntry[] = [],
-  driftedSubagents: readonly DriftedSubagentPromptItem[] = [],
+  catalog: CatalogSnapshotInput = [],
+  drift: readonly DriftedSubagentPromptItem[] | {
+    driftedSubagents: readonly DriftedSubagentPromptItem[];
+    swarmMode: ResolvedSwarmModeState;
+  } = [],
   parentEffective?: EffectiveTeamConfig | null,
   desktopQaTool?: AgentToolDefinition | (() => AgentToolDefinition | undefined),
   hostPlatform: HostPlatform = detectHostPlatform(),
@@ -181,9 +199,14 @@ export function applyAgentOpenBefore(
 
   const effective = resolveEffectiveTeamConfig({ ...request, settings, homeDir });
   if (!effective.enabled) return;
-  const { resolved } = resolvePresetMembers(effective.preset, catalogProviders, request.provider);
+  const swarmMode = resolveSwarmModeState(settings.swarmMode);
+  const { providers, fresh } = asCatalogRead(catalog);
+  const { resolved } = resolvePresetMembers(effective.preset, providers, request.provider, swarmMode, { catalogFresh: fresh });
+  const driftedSubagents = "swarmMode" in drift
+    ? sameSwarmSnapshot(drift.swarmMode, swarmMode) ? drift.driftedSubagents : []
+    : drift;
   return attach("execute" in commanderTools ? [commanderTools] : commanderTools, () => buildCommanderPrompt({
     preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
-    desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform, swarmMode: resolveSwarmModeState(settings.swarmMode),
+    desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform, swarmMode,
   }));
 }

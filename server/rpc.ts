@@ -1,5 +1,5 @@
 import { hasLocalParent, readLiveAgentMessageQueues, type QueueSettings } from "./agent-message-queue.ts";
-import { readAgentBounded, resolveMemberTemplate, sessionModeKey, type SessionRuntime } from "./hooks.ts";
+import { asCatalogRead, readAgentBounded, resolveMemberTemplate, sessionModeKey, type CatalogSnapshotInput, type SessionRuntime } from "./hooks.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts";
@@ -11,7 +11,7 @@ import {
   getDesktopQaStatusRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
   setSessionTitleManagementRpc, type SessionTitleManagementSummary, type SetSessionTitleManagementInput, type SetSessionTitleManagementOutput,
-  type ProviderCatalogEntry, type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
+  type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
   type RosterCallDetailInput, type RosterCallDetailOutput,
@@ -25,14 +25,18 @@ import {
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
 import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
-import { resolveSwarmModeState, toSwarmModeSummary } from "../shared/swarm-mode.ts";
-import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
+import {
+  computeSwarmCapacitySummary, isCommanderSwarmPoolChild, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
+  shouldOverrideMemberProviderForSwarm, toSwarmModeSummary,
+} from "../shared/swarm-mode.ts";
+import type { ProviderCatalogCache, ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
   clearCommanderSessionOverrides, createRoleCapacityLookup, handleReloadIdleSessions, isActiveCommander,
   listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
-  handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, reloadGeneration, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
+  handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, readToolCatalog, reloadGeneration, resolveAgentLiveRosterSnapshot,
+  toWorkspaceTeamAgent, type CatalogCache,
 } from "./tools.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
 
@@ -98,7 +102,7 @@ export async function handleProviderCatalog(
   homeDir: string,
 ): Promise<ProviderCatalogOutput> {
   const snapshot = await fetchProviderCatalogSnapshot(paseo, { cwd, refresh, homeDir });
-  return { homeDir, ...snapshot };
+  return { homeDir, ...snapshot, catalogFresh: true, catalogVersion: null };
 }
 
 async function getSessionTitleManagementSummary(
@@ -125,7 +129,7 @@ export async function handleWorkspaceTeamState(
   paseo: PaseoApi,
   settingsSource: TeamSettingsValues | (() => TeamSettingsValues),
   homeDir: string,
-  catalog: readonly ProviderCatalogEntry[] | ((cwd?: string) => Promise<readonly ProviderCatalogEntry[]>) = [],
+  catalog: CatalogSnapshotInput | ((cwd?: string) => Promise<CatalogSnapshotInput>) = [],
   sessionTitleWriter?: SessionTitleWriter,
   queueSettings?: QueueSettings,
 ): Promise<WorkspaceTeamStateOutput> {
@@ -176,7 +180,8 @@ export async function handleWorkspaceTeamState(
   const target = selected?.workspaceId === workspaceId ? selected : inferred;
   const active = target && isActiveCommander(target) ? target : undefined;
   const directory = target?.cwd || cwd || workspace?.workspaceDirectory || agents[0]?.cwd || null;
-  const getProviders = (directory: string | null) => typeof catalog === "function" ? catalog(directory ?? undefined) : catalog;
+  const getCatalog = async (directory: string | null) =>
+    asCatalogRead(typeof catalog === "function" ? await catalog(directory ?? undefined) : catalog);
   const scope = { settings, workspaceId, homeDir };
   const effective = resolveEffectiveTeamConfig({ ...target, ...scope, cwd: directory });
   const { preset, presetId, enabled } = effective;
@@ -194,35 +199,43 @@ export async function handleWorkspaceTeamState(
     effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
   }));
   const parentIds = new Set(views.map(({ view }) => view.parentAgentId));
-  const [catalogProviders, sessionTitleManagement, parentPlans] = await Promise.all([
-    getProviders(directory),
+  const [targetCatalog, sessionTitleManagement, parentCatalogs] = await Promise.all([
+    getCatalog(directory),
     getSessionTitleManagementSummary(active, paseo, settings, homeDir, sessionTitleWriter),
     Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
-      .map(async ({ commander, effective }) => {
-        const providers = await getProviders(commander.cwd);
-        const { resolved } = resolvePresetMembers(effective.preset, providers, commander.provider);
-        return [commander.id, { resolved, presetId: effective.presetId, providers }] as const;
-      })),
+      .map(async ({ commander, effective }) => ({ commander, effective, read: await getCatalog(commander.cwd) }))),
   ]);
   // A stale workspace-only row is never sufficient to authorize a queue read.
   const queues = enabled && active ? await readLiveAgentMessageQueues(
     paseo, views.filter(({ item, view }) => view.parentAgentId === active.id && refreshed.has(item.id)).map(({ item }) => item),
     active, homeDir, queueSettings ?? getSettings,
   ) : undefined;
-  const { resolved } = resolvePresetMembers(preset, catalogProviders, target?.provider ?? null);
-  const plansByCommander = new Map(parentPlans);
-  if (enabled && active) {
-    plansByCommander.set(active.id, { resolved, presetId, providers: catalogProviders });
-  }
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
-  const capacity = active && childLists.some(({ id, children }) => id === active.id && children !== null)
-    ? createRoleCapacityLookup(views.flatMap(({ view }) =>
-        view.parentAgentId === active.id && view.sessionKind === "team-member" && !view.background ? [view] : []))
-    : undefined;
+  const compareSwarm = shouldOverrideMemberProviderForSwarm(swarmMode);
+  function resolvePlan(config: typeof effective, provider: string | null, { providers, fresh }: ProviderCatalogReadResult) {
+    const options = { catalogFresh: fresh };
+    const { resolved } = resolvePresetMembers(config.preset, providers, provider, swarmMode, options);
+    const baseResolved = compareSwarm
+      ? resolvePresetMembers(config.preset, providers, provider, null, options).resolved
+      : undefined;
+    return { resolved, baseResolved, presetId: config.presetId, providers };
+  }
+  const targetPlan = resolvePlan(effective, target?.provider ?? null, targetCatalog);
+  const plansByCommander = new Map(parentCatalogs.map(({ commander, effective, read }) =>
+    [commander.id, resolvePlan(effective, commander.provider, read)] as const));
+  if (enabled && active) plansByCommander.set(active.id, targetPlan);
+  const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, targetPlan.resolved);
+  const capacityKnown = Boolean(active && childLists.some(({ id, children }) => id === active.id && children !== null));
+  const activePoolChildren = capacityKnown && active ? views.flatMap(({ view }) =>
+    view.parentAgentId === active.id && isCommanderSwarmPoolChild(view) ? [view] : []) : [];
+  const capacity = capacityKnown ? createRoleCapacityLookup(activePoolChildren, totalCap) : undefined;
+  const swarmCapacity = active ? computeSwarmCapacitySummary(activePoolChildren, totalCap, capacityKnown) : undefined;
   return {
     workspaceId,
     cwd: directory,
     homeDir,
+    catalogFresh: targetCatalog.fresh,
+    catalogVersion: targetCatalog.version,
     effectiveEnabled: enabled,
     decisionSource: effective.source,
     excludedByDirectory: effective.excludedByDirectory,
@@ -232,21 +245,29 @@ export async function handleWorkspaceTeamState(
     ...(sessionTitleManagement ? { sessionTitleManagement } : {}),
     sessionMemberOverrides: effective.sessionMemberOverrides,
     swarmMode: toSwarmModeSummary(swarmMode),
-    resolvedMembers: resolved.map((item) => {
+    ...(swarmCapacity ? { swarmCapacity } : {}),
+    resolvedMembers: targetPlan.resolved.map((item) => {
       const overridden = Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase());
       const summary = summarizeResolvedMember(item, overridden, swarmMode);
       return { ...summary, ...capacity?.(summary) };
     }),
     agents: views.map(({ item, view }) => {
-      const parentId = view.parentAgentId;
-      const parentPlan = parentId ? plansByCommander.get(parentId) : undefined;
-      const plan = parentId && parentPlan
-        ? planWorkspaceAgentSync(item, view, parentId, parentPlan.resolved, parentPlan.presetId, parentPlan.providers, paseo)
-        : null;
       const summary = queues?.get(item.id);
       if (summary !== undefined) view.messageQueue = summary;
+      const parentId = view.parentAgentId;
+      const parentPlan = parentId ? plansByCommander.get(parentId) : undefined;
+      if (!parentId || !parentPlan) return view;
+      const { resolved, baseResolved, presetId, providers } = parentPlan;
+      const plan = planWorkspaceAgentSync(item, view, parentId, resolved, presetId, providers, paseo);
       if (!plan) return view;
       const { syncStatus, syncReason, targetProviderModel } = plan;
+      if (baseResolved && (syncStatus === "update-in-place" || syncStatus === "replace-provider")) {
+        const basePlan = planWorkspaceAgentSync(item, view, parentId, baseResolved, presetId, providers, paseo);
+        if (basePlan) {
+          view.swarmSyncAffected = basePlan.syncStatus !== syncStatus || basePlan.syncReason !== syncReason ||
+            basePlan.targetProviderModel !== targetProviderModel;
+        }
+      }
       return { ...view, syncStatus, syncReason, targetProviderModel };
     }),
   };
@@ -455,7 +476,7 @@ export function handlePreviewCommanderPrompt(
     enableFreefallMcp: previewFreefall, swarmMode: previewSwarm }: PreviewCommanderPromptInput,
   settings: TeamSettingsValues,
   homeDir: string,
-  catalogProviders: readonly ProviderCatalogEntry[] = [],
+  catalog: CatalogSnapshotInput = [],
   hostPlatform: HostPlatform = detectHostPlatform(),
 ): PreviewCommanderPromptOutput {
   const preset = draft ?? resolveEffectiveTeamConfig({
@@ -467,7 +488,8 @@ export function handlePreviewCommanderPrompt(
   const desktopQA = resolveDesktopQaSettings(patched);
   const swarmMode = resolveSwarmModeState(previewSwarm ?? settings.swarmMode);
   const enableFreefallMcp = desktopQA.enabled;
-  const { resolved } = resolvePresetMembers(preset, catalogProviders);
+  const { providers, fresh, version } = asCatalogRead(catalog);
+  const { resolved } = resolvePresetMembers(preset, providers, undefined, swarmMode, { catalogFresh: fresh });
   const role = roleId?.trim().toLowerCase();
   const member = role && (
     resolved.find((item) => item.member.roleId.toLowerCase() === role)?.member
@@ -475,6 +497,8 @@ export function handlePreviewCommanderPrompt(
   );
   return {
     presetId: preset.id,
+    catalogFresh: fresh,
+    catalogVersion: version,
     swarmMode: toSwarmModeSummary(swarmMode),
     commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform, swarmMode }),
     rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp, hostPlatform }) : null,
@@ -494,7 +518,7 @@ export async function handleRosterCallDetail(
   paseo: PaseoApi,
   settings: RosterSettingsCache,
   homeDir: string,
-  catalogCache?: Pick<ProviderCatalogCache, "bind" | "ensureFresh">,
+  catalogCache?: Pick<ProviderCatalogCache, "bind"> & CatalogCache,
   rosterHistory?: Pick<RosterHistory, "findMatch">,
   getProtectedAgentIds?: () => ReadonlySet<string>,
 ): Promise<RosterCallDetailOutput> {
@@ -507,7 +531,7 @@ export async function handleRosterCallDetail(
     const snapshot = await resolveAgentLiveRosterSnapshot(
       paseo, agentId, settings.getSettings, homeDir, catalogCache ? (cwd) => {
         catalogCache.bind(paseo);
-        return catalogCache.ensureFresh(paseo, { cwd });
+        return readToolCatalog(catalogCache, paseo, cwd);
       } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings),
     );
     if (!snapshot) return { ...missing, error: `Agent ${agentId} was not found.` };
@@ -552,8 +576,11 @@ export function registerTeamRpcs(
   });
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
     if (!catalogCache) return handleProviderCatalog(input, paseo, homeDir);
-    const snapshot = await catalogCache.refresh(paseo, { cwd: input.cwd, forceRefresh: input.refresh });
-    return { homeDir, ...snapshot };
+    const snapshot = await catalogCache.refreshDetailed(paseo, { cwd: input.cwd, forceRefresh: input.refresh });
+    return {
+      homeDir, fetchedAt: snapshot.fetchedAt, providers: snapshot.providers,
+      catalogFresh: snapshot.fresh, catalogVersion: snapshot.fresh ? snapshot.version : null,
+    };
   });
   server.handle(getProviderControlsRpc, (input, { paseo }) => {
     catalogCache?.bind(paseo);
@@ -568,17 +595,27 @@ export function registerTeamRpcs(
     return handleSetSessionTeamMode(input, paseo, cache.getSettings, homeDir, runtime,
       () => cache.getStatus ? cache.getStatus() === "ready" : cache.isReady());
   });
+  async function readCatalog(paseo: PaseoApi, cwd?: string): Promise<ProviderCatalogReadResult> {
+    if (catalogCache) return catalogCache.ensureFreshDetailed(paseo, { cwd });
+    try {
+      const { providers } = await fetchProviderCatalogSnapshot(paseo, { cwd, homeDir });
+      return { providers, fresh: true };
+    } catch {
+      return { providers: [], fresh: false };
+    }
+  }
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
-      catalogCache && ((cwd) => catalogCache.ensureFresh(paseo, { cwd })),
+      (cwd) => readCatalog(paseo, cwd),
       cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache));
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
     await cache.waitReady();
-    catalogCache?.bind(paseo);
-    const providers = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: input.cwd }) : [];
-    return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, providers);
+    const catalog = await readCatalog(paseo, input.cwd);
+    const fresh = catalog.fresh;
+    const version = fresh ? catalog.version ?? null : null;
+    return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, { providers: catalog.providers, fresh, version });
   });
   server.handle(getRosterCallDetailRpc, (input, { paseo }) =>
     handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds));
@@ -602,6 +639,6 @@ export function registerTeamRpcs(
         error: "团队设置尚未就绪。",
       };
     }
-    return handleArchiveStaleSubagents(paseo, input, cache.getSettings(), homeDir, { catalogCache, getProtectedAgentIds });
+    return handleArchiveStaleSubagents(paseo, input, cache.getSettings, homeDir, { catalogCache, getProtectedAgentIds });
   });
 }

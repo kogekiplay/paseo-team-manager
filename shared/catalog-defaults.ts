@@ -7,7 +7,10 @@ import {
   type TeamMember,
   type TeamPreset,
 } from "./settings.ts";
-import { resolveEffectiveMemberConcurrency, type ResolvedSwarmModeState } from "./swarm-mode.ts";
+import {
+  isProviderIncludedInSwarm, resolveEffectiveMemberConcurrency, shouldOverrideMemberProviderForSwarm,
+  type ResolvedSwarmModeState,
+} from "./swarm-mode.ts";
 import type {
   ProviderCatalogControl,
   ProviderCatalogEntry,
@@ -23,8 +26,11 @@ export interface ResolvedTeamMember<Configured extends TeamMember = TeamMember> 
   member: TeamMember & { additionalModels: ResolvedModelSpec[]; maxConcurrency: number };
   configured: Configured;
   resolvedPool: ResolvedModelSpec[];
+  catalogVerifiedProvider: string | null;
   status: MemberResolutionStatus;
   fallbackReason: string | null;
+  swarmProviderOverridden?: boolean;
+  swarmPoolTrimmed?: boolean;
 }
 
 interface PreferredPoolTarget {
@@ -433,7 +439,14 @@ function modelSpecKey(spec: ResolvedModelSpec): string {
   return JSON.stringify([canonicalProvider(spec.provider), spec.model]);
 }
 
-export function resolveTeamMember<Configured extends TeamMember>(
+function verifiedPoolProvider(pool: readonly ResolvedModelSpec[], providers: readonly ProviderCatalogEntry[]): string | null {
+  const primary = pool[0];
+  if (!primary) return null;
+  const provider = canonicalProvider(primary.provider);
+  return providers.some(entry => isReady(entry) && canonicalProvider(entry.provider) === provider) ? primary.provider : null;
+}
+
+function resolveBaseTeamMember<Configured extends TeamMember>(
   member: Configured,
   providers: readonly ProviderCatalogEntry[],
   fallbackProvider?: string | null,
@@ -451,6 +464,7 @@ export function resolveTeamMember<Configured extends TeamMember>(
       },
       configured: member,
       resolvedPool,
+      catalogVerifiedProvider: verifiedPoolProvider(resolvedPool, providers),
       status,
       fallbackReason,
     };
@@ -503,12 +517,61 @@ export function resolveTeamMember<Configured extends TeamMember>(
   return withPool([], "unresolved", `Configured provider ${member.provider} and model ${member.model} are unavailable.`, { modeId: "" });
 }
 
+function resolveSwarmCatalogPool(member: TeamMember, providers: readonly ProviderCatalogEntry[]): ResolvedModelSpec[] {
+  const preferred = resolvePreferredPool(member, providers);
+  if (preferred.length) return preferred;
+  const preferredThinking = member.thinkingOptionId || undefined;
+  const roleModel = resolveRoleFromCatalog(member.roleId, providers, { preferredThinking });
+  if (roleModel) return [roleModel];
+  // An explicit Swarm override may opt into a catalog with only high-cost models.
+  for (const entry of providers) {
+    if (!isReady(entry)) continue;
+    const model = pickCatalogDefaultModel(entry, { excludeHighCost: false });
+    if (model) return [resolveCatalogModel(entry, model, preferredThinking ? [preferredThinking] : [])];
+  }
+  return [];
+}
+
+export function resolveTeamMember<Configured extends TeamMember>(
+  member: Configured,
+  providers: readonly ProviderCatalogEntry[],
+  fallbackProvider?: string | null,
+  swarmMode?: ResolvedSwarmModeState | null,
+  { catalogFresh = true }: { catalogFresh?: boolean } = {},
+): ResolvedTeamMember<Configured> {
+  const base = resolveBaseTeamMember(member, providers, fallbackProvider);
+  // An earlier catalog can resolve the normal model, but cannot authorize scoped Swarm.
+  if (!catalogFresh) return { ...base, catalogVerifiedProvider: null };
+  // An explicit pool from an empty catalog is usable as a fallback, but cannot authorize a switch.
+  if (!providers.length || !shouldOverrideMemberProviderForSwarm(swarmMode)) return base;
+
+  const matchingPool = base.resolvedPool.filter((spec) => isProviderIncludedInSwarm(spec.provider, swarmMode));
+  const resolvedPool = matchingPool.length ? matchingPool : resolveSwarmCatalogPool(
+    member, providers.filter((entry) => isProviderIncludedInSwarm(entry.provider, swarmMode)),
+  );
+  if (!resolvedPool.length) return base;
+  const switchedPrimary = resolvedPool[0] !== base.resolvedPool[0];
+  if (!switchedPrimary && resolvedPool.length === base.resolvedPool.length) return base;
+  return {
+    ...base,
+    member: { ...base.member, ...resolvedPool[0], additionalModels: resolvedPool.slice(1) },
+    resolvedPool,
+    catalogVerifiedProvider: verifiedPoolProvider(resolvedPool, providers),
+    status: matchingPool.length ? base.status : "auto-matched",
+    fallbackReason: matchingPool.length ? base.fallbackReason : null,
+    ...(switchedPrimary ? { swarmProviderOverridden: true } : { swarmPoolTrimmed: true }),
+  };
+}
+
 export function resolvePresetMembers(
   preset: TeamPreset,
   providers: readonly ProviderCatalogEntry[],
   fallbackProvider?: string | null,
+  swarmMode?: ResolvedSwarmModeState | null,
+  options?: { catalogFresh?: boolean },
 ) {
-  return { preset, resolved: preset.members.map((member) => resolveTeamMember(member, providers, fallbackProvider)) };
+  const resolved = preset.members.map(member => resolveTeamMember(member, providers, fallbackProvider, swarmMode, options));
+  return { preset, resolved };
 }
 
 export function summarizeResolvedMember(
@@ -527,8 +590,11 @@ export function summarizeResolvedMember(
     features: resolved.member.features,
     poolModels: resolved.resolvedPool,
     baseMaxConcurrency: getMemberMaxConcurrency(resolved.configured),
-    maxConcurrency: resolveEffectiveMemberConcurrency(resolved.configured, swarmMode),
+    maxConcurrency: resolveEffectiveMemberConcurrency(resolved.configured, swarmMode, resolved.catalogVerifiedProvider),
     fallbackReason: resolved.fallbackReason,
     overriddenInSession,
+    ...(resolved.catalogVerifiedProvider !== null ? { swarmProviderVerified: true } : {}),
+    ...(resolved.swarmProviderOverridden === true ? { swarmProviderOverridden: true } : {}),
+    ...(resolved.swarmPoolTrimmed === true ? { swarmPoolTrimmed: true } : {}),
   };
 }

@@ -19,7 +19,10 @@ import {
 } from "../shared/session-title.ts";
 import { managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter } from "./session-title.ts";
 import { buildMemberCreateAgentParams, formatModelPoolCandidates, formatSwarmModeInstructions, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { resolveSwarmModeState } from "../shared/swarm-mode.ts";
+import {
+  computeSwarmCapacitySummary, isCommanderSwarmPoolChild, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
+  shouldOverrideMemberProviderForSwarm, type ResolvedSwarmModeState, type SwarmCapacitySummary,
+} from "../shared/swarm-mode.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
 import { CLOSED_ARCHIVE_GRACE_MS, selectSubagentsToArchive, type SubagentHygieneCandidate } from "../shared/subagent-hygiene.ts";
@@ -27,13 +30,25 @@ import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
   parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
 } from "../shared/settings.ts";
-import { sessionModeKey, type SessionRuntime } from "./hooks.ts";
+import { asCatalogRead, sameSwarmSnapshot, sessionModeKey, type CatalogSnapshotInput, type SessionRuntime } from "./hooks.ts";
+import type { ProviderCatalogCache, ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "./paseo-types.ts";
 import type { RosterHistory } from "./roster-history.ts";
 
 type PaseoAgent = HostAgent;
 type PaseoApi = HostPaseoApi;
-type CatalogCache = Pick<import("./provider-catalog-cache.ts").ProviderCatalogCache, "ensureFresh">;
+export type CatalogCache = Pick<ProviderCatalogCache, "ensureFreshDetailed"> | Pick<ProviderCatalogCache, "ensureFresh">;
+const emptyCatalog: ProviderCatalogReadResult = { providers: [], fresh: false, unchanged: true };
+
+export async function readToolCatalog(
+  cache: CatalogCache | undefined, paseo: PaseoApi, cwd: string,
+): Promise<ProviderCatalogReadResult> {
+  if (!cache) return emptyCatalog;
+  if ("ensureFreshDetailed" in cache) return cache.ensureFreshDetailed(paseo, { cwd });
+  // Older catalog sources have no way to confirm the snapshot's epoch.
+  return { providers: await cache.ensureFresh(paseo, { cwd }), fresh: false, unchanged: true };
+}
+
 const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "running", "error"];
 const cleanupStatuses: HostAgent["status"][] = [...activeAgentStatuses, "closed"];
 
@@ -50,6 +65,10 @@ export function isBusyAgentStatus(status: string): boolean {
   return status === "running" || status === "initializing";
 }
 
+class AgentListAbortedError extends Error {
+  readonly name = "AbortError";
+}
+
 async function listAgents(
   paseo: PaseoApi,
   options: Pick<HostAgentListOptions, "includeBackground" | "filter">,
@@ -61,9 +80,9 @@ async function listAgents(
   const seenCursors = new Set<string>();
   let cursor: string | undefined;
   do {
-    if (signal?.aborted) return [];
+    if (signal?.aborted) throw new AgentListAbortedError();
     const { entries, pageInfo } = await paseo.agents.list({ ...options, page: { limit: 200, cursor } });
-    if (signal?.aborted) return [];
+    if (signal?.aborted) throw new AgentListAbortedError();
     for (const { agent } of entries) {
       if (matches(agent) && (includeArchived || !agent.archivedAt) && (options.includeBackground || !agent.background)) agents.set(agent.id, agent);
     }
@@ -221,18 +240,27 @@ export function listCommanderPanelSnapshots(
 }
 
 // Panel scans can return tombstones. Count only after the caller merges and scopes the rows.
-export function createRoleCapacityLookup(agents: readonly Pick<WorkspaceTeamAgent, "roleId" | "status">[]) {
+export function createRoleCapacityLookup(
+  agents: readonly Pick<WorkspaceTeamAgent, "roleId" | "status" | "sessionKind">[], totalCap?: number | null,
+) {
   const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
-  for (const { roleId, status } of agents) {
-    if (!roleId) continue;
-    const counts = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
-    if (isBusyAgentStatus(status)) counts.runningCount++;
+  let totalRunning = 0;
+  for (const { roleId, status, sessionKind } of agents) {
+    const busy = isBusyAgentStatus(status);
+    if (busy) totalRunning++;
+    if (!roleId || (sessionKind !== undefined && sessionKind !== "team-member")) continue;
+    const key = roleId.toLowerCase();
+    const counts = countsByRole.get(key) ?? { runningCount: 0, idleCount: 0 };
+    if (busy) counts.runningCount++;
     if (status === "idle") counts.idleCount++;
-    countsByRole.set(roleId, counts);
+    countsByRole.set(key, counts);
   }
+  const totalAvailableSlots = totalCap == null ? Infinity : Math.max(0, totalCap - totalRunning);
   return ({ roleId, maxConcurrency }: { roleId: string; maxConcurrency: number }) => {
     const { runningCount, idleCount } = countsByRole.get(roleId.toLowerCase()) ?? { runningCount: 0, idleCount: 0 };
-    return { runningCount, idleCount, availableSlots: Math.max(0, maxConcurrency - runningCount) };
+    const effectiveCap = Math.min(maxConcurrency, totalCap ?? Infinity);
+    const availableSlots = Math.min(Math.max(0, effectiveCap - runningCount), totalAvailableSlots);
+    return { runningCount, idleCount, availableSlots };
   };
 }
 
@@ -341,6 +369,16 @@ async function hasLiveChildren(paseo: PaseoApi, id: string, signal?: AbortSignal
   return children.length > 0;
 }
 
+type ArchiveSettings = TeamSettingsValues | (() => TeamSettingsValues);
+
+interface PendingArchive {
+  agent: PaseoAgent;
+  parentId: string;
+  commanderWorkspaceId?: string | null;
+  plannedSwarm?: ResolvedSwarmModeState;
+  overrideCatalog?: ProviderCatalogReadResult;
+}
+
 interface ArchiveOptions extends BatchOptions {
   catalogCache?: CatalogCache;
   protectedAgentIds?: ReadonlySet<string>;
@@ -350,7 +388,7 @@ interface ArchiveOptions extends BatchOptions {
 }
 
 export function handleArchiveStaleSubagents(
-  paseo: PaseoApi, input: ArchiveStaleSubagentsInput, settings: TeamSettingsValues, homeDir: string, options: ArchiveOptions = {},
+  paseo: PaseoApi, input: ArchiveStaleSubagentsInput, settings: ArchiveSettings, homeDir: string, options: ArchiveOptions = {},
 ) {
   const parsed = archiveStaleSubagentsInputSchema.safeParse(input);
   if (!parsed.success) return Promise.resolve({
@@ -361,33 +399,44 @@ export function handleArchiveStaleSubagents(
 }
 
 export function autoArchiveCommanderSubagents(
-  paseo: PaseoApi, commanderId: string, settings: TeamSettingsValues, homeDir: string, options: ArchiveOptions = {},
+  paseo: PaseoApi, commanderId: string, settings: ArchiveSettings, homeDir: string, options: ArchiveOptions = {},
 ) {
   return archiveSubagents(paseo, commanderId, settings, homeDir, "auto", options);
 }
 
 async function archiveSubagents(
-  paseo: PaseoApi, commanderId: string | undefined, settings: TeamSettingsValues, homeDir: string,
+  paseo: PaseoApi, commanderId: string | undefined, settings: ArchiveSettings, homeDir: string,
   mode: "manual" | "auto", options: ArchiveOptions,
 ): Promise<ArchiveStaleSubagentsOutput> {
   const result: ArchiveStaleSubagentsOutput = {
     ok: true, archivedCount: 0, keptWarmCount: 0, skippedBusyCount: 0, skippedWorktreeCount: 0, failedCount: 0, error: null,
   };
-  if (mode === "auto" && (!commanderId || !settings.enabled || !settings.autoArchiveStaleSubagents)) return result;
+  const readSettings = typeof settings === "function" ? settings : () => settings;
+  if (mode === "auto") {
+    const initial = readSettings();
+    if (!commanderId || !initial.enabled || !initial.autoArchiveStaleSubagents) return result;
+  }
   const { signal, catalogCache } = options;
+  const cancelled = (error: unknown) => signal?.aborted || error instanceof AgentListAbortedError;
   const protectedIds = () => options.getProtectedAgentIds?.() ?? options.protectedAgentIds;
   const closedGraceMs = mode === "auto" ? CLOSED_ARCHIVE_GRACE_MS : 0;
-  const pending: { agent: PaseoAgent; parentId: string; commanderWorkspaceId?: string | null }[] = [];
-  try {
+  const pending: PendingArchive[] = [];
+  const warmByParent = new Map<string, number>();
+  const replanParents = new Set<string>();
+  const attempted = new Set<string>();
+
+  async function planArchive(targetId: string | undefined, idleOnly = false) {
     // Read every page before modifying the directory. Host scans also supply the parent snapshots.
-    const agents = commanderId
-      ? await listCommanderChildren(paseo, commanderId, cleanupStatuses, signal)
+    const agents = targetId
+      ? await listCommanderChildren(paseo, targetId, idleOnly ? ["idle"] : cleanupStatuses, signal)
       : await listCleanupDirectory(paseo, signal);
-    const indexed = commanderId ? undefined : liveParents(agents);
+    const indexed = targetId ? undefined : liveParents(agents);
     const byId = new Map(agents.map((agent) => [agent.id, agent]));
     const groups = new Map<string, PaseoAgent[]>();
-    if (commanderId) groups.set(commanderId, []);
+    if (targetId) groups.set(targetId, []);
     for (const agent of agents) {
+      // A lagging directory can still list a child whose archive succeeded or timed out.
+      if (attempted.has(agent.id)) continue;
       const identity = resolveSessionIdentity(agent);
       const parentId = identity.parentAgentId;
       if (identity.protectedFromParentArchive || !parentId) continue;
@@ -398,28 +447,35 @@ async function archiveSubagents(
     }
 
     for (const [parentId, group] of groups) {
-      if (signal?.aborted) return result;
+      if (signal?.aborted) return;
       // A resumed commander can still appear closed in the directory during agent.open.before.
       const opening = mode === "auto" && options.openingCommander?.agentId === parentId ? options.openingCommander : undefined;
-      const listed = !opening && commanderId
+      const listed = !opening && targetId
         ? (await sessionCall("refresh", () => paseo.agents.ref(parentId).refresh(), options))?.agent
         : byId.get(parentId);
-      if (signal?.aborted) return result;
+      if (signal?.aborted) return;
       const parent = opening ?? listed;
       if ((parent && !resolveSessionIdentity(parent).isCommander) ||
-          (commanderId && !opening && (!listed || listed.id !== parentId || !isActiveCommander(listed)))) {
-        if (commanderId) return { ...result, ok: false, error: "当前团队指挥会话不可用。" };
+          (targetId && !opening && (!listed || listed.id !== parentId || !isActiveCommander(listed)))) {
+        if (targetId && !idleOnly) throw new Error("当前团队指挥会话不可用。");
         continue;
       }
       const active = Boolean(opening) || (listed && isActiveCommander(listed));
-      const effective = parent && active ? resolveEffectiveTeamConfig({ ...parent, settings, homeDir }) : undefined;
+      const effective = parent && active ? resolveEffectiveTeamConfig({ ...parent, settings: readSettings(), homeDir }) : undefined;
       if (mode === "auto" && !effective?.enabled) continue;
       const commanderWorkspaceId = parent?.workspaceId;
       const candidates = await cleanupCandidates(paseo, group, signal, indexed);
+      if (signal?.aborted) return;
+      let plannedSwarm: ResolvedSwarmModeState | undefined;
+      let overrideCatalog: ProviderCatalogReadResult | undefined;
       // Manual cleanup can still reach closed children when a parent is missing or no longer active.
       if (parent && effective?.enabled && candidates.some((item) => item.status === "idle" && item.roleId)) {
-        const providers = await catalogCache?.ensureFresh(paseo, { cwd: parent.cwd }) ?? [];
-        const { resolved } = resolvePresetMembers(effective.preset, providers, parent.provider);
+        const catalog = await readToolCatalog(catalogCache, paseo, parent.cwd);
+        if (signal?.aborted) return;
+        const { providers, fresh } = catalog;
+        plannedSwarm = resolveSwarmModeState(readSettings().swarmMode);
+        if (shouldOverrideMemberProviderForSwarm(plannedSwarm)) overrideCatalog = catalog;
+        const { resolved } = resolvePresetMembers(effective.preset, providers, parent.provider, plannedSwarm, { catalogFresh: fresh });
         for (const [index, candidate] of candidates.entries()) {
           if (candidate.status !== "idle" || !candidate.roleId) continue;
           const child = group[index];
@@ -432,18 +488,21 @@ async function archiveSubagents(
       const plan = selectSubagentsToArchive({
         agents: candidates, mode, commanderWorkspaceId, protectedAgentIds: protectedIds(), nowMs: Date.now(), closedGraceMs,
       });
-      result.keptWarmCount += plan.keptWarmIds.length;
-      result.skippedBusyCount += plan.skippedBusyIds.length;
-      result.skippedWorktreeCount += plan.skippedWorktreeIds.length;
-      for (const { agentId } of plan.archiveCandidates) {
-        pending.push({ agent: structuredClone(byId.get(agentId)!), parentId, commanderWorkspaceId });
+      warmByParent.set(parentId, plan.keptWarmIds.length);
+      if (!idleOnly) {
+        result.skippedBusyCount += plan.skippedBusyIds.length;
+        result.skippedWorktreeCount += plan.skippedWorktreeIds.length;
+      }
+      for (const { agentId, reason } of plan.archiveCandidates) {
+        pending.push({
+          agent: structuredClone(byId.get(agentId)!), parentId, commanderWorkspaceId,
+          ...(reason === "closed" ? {} : { plannedSwarm, overrideCatalog }),
+        });
       }
     }
-  } catch (error) {
-    return { ...result, ok: false, error: formatToolCallErrorText(error) ?? "无法获取子智能体列表。" };
   }
 
-  await processBatch(pending, options, ({ agent, parentId, commanderWorkspaceId }) => queueCommanderWrite(agent.id, async hold => {
+  const archiveOne = ({ agent, parentId, commanderWorkspaceId, plannedSwarm, overrideCatalog }: PendingArchive) => queueCommanderWrite(agent.id, async hold => {
     if (signal?.aborted) return;
     try {
       const ref = paseo.agents.ref(agent.id);
@@ -461,6 +520,11 @@ async function archiveSubagents(
         const identity = resolveSessionIdentity(current);
         if (identity.protectedFromParentArchive || !hasLocalParent(paseo, identity, parentId)) return false;
         if (current.status === "idle") {
+          if (overrideCatalog?.unchanged === false ||
+              (plannedSwarm && !sameSwarmSnapshot(plannedSwarm, resolveSwarmModeState(readSettings().swarmMode)))) {
+            replanParents.add(parentId);
+            return false;
+          }
           if (commanderWorkspaceId && current.workspaceId && current.workspaceId !== commanderWorkspaceId) {
             result.skippedWorktreeCount++;
             return false;
@@ -475,60 +539,79 @@ async function archiveSubagents(
       // read, so validate the target again with no further awaits before archive.
       if (await sessionCall("refresh", () => hasLiveChildren(paseo, agent.id, signal), options)) return;
       if (signal?.aborted || !eligible(await refresh())) return;
+      attempted.add(agent.id);
       const archive = ref.archive();
       hold(archive);
       await sessionCall("archive", () => archive, options);
       result.archivedCount++;
     } catch (error) {
+      if (cancelled(error)) return;
       result.ok = false;
       result.failedCount++;
       result.error ??= formatToolCallErrorText(error) ?? "无法归档子智能体。";
     }
-  }));
+  });
+
+  try {
+    await planArchive(commanderId);
+    await processBatch(pending, options, archiveOne);
+    if (replanParents.size && !signal?.aborted) {
+      // Re-rank only affected idle groups once. A second change simply vetoes the write.
+      pending.length = 0;
+      for (const parentId of replanParents) {
+        warmByParent.delete(parentId);
+        await planArchive(parentId, true);
+      }
+      await processBatch(pending, options, archiveOne);
+    }
+  } catch (error) {
+    if (!cancelled(error)) {
+      result.ok = false;
+      result.error ??= formatToolCallErrorText(error) ?? "无法获取子智能体列表。";
+    }
+  }
+  for (const count of warmByParent.values()) result.keptWarmCount += count;
   return archiveStaleSubagentsOutputSchema.parse(result);
 }
 
-async function listTeamAgents(
+function planTeamAgents(
   paseo: PaseoApi,
   commanderId: string,
+  children: readonly PaseoAgent[] | null,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { enabled, affectedRoles, signal, catalogProviders, panelWorkspaceId, desktopOperators, includeClosed }: {
+  { enabled, affectedRoles, catalogProviders, panelWorkspaceId, desktopOperators }: {
     enabled: boolean;
     affectedRoles?: ReadonlySet<string>;
-    signal?: AbortSignal;
     catalogProviders: readonly ProviderCatalogEntry[];
     panelWorkspaceId?: string | null;
     desktopOperators?: Set<string>;
-    includeClosed?: boolean;
   },
 ) {
+  const unavailable = { agents: [], poolAgents: [], agentListError: "agent-list-unavailable" };
+  if (!children) return unavailable;
   try {
-    const children = includeClosed
-      ? await listCommanderChildren(paseo, commanderId, cleanupStatuses, signal)
-      : await listCommanderActiveChildren(paseo, commanderId, signal);
-    return {
-      children,
-      agents: children.flatMap((agent) => {
-        if (agent.status === "closed") return [];
-        const view = toWorkspaceTeamAgent(agent, panelWorkspaceId);
-        const { roleId } = view;
-        if (view.sessionKind !== "team-member" || !roleId) return [];
-        if (desktopOperators && agent.metadata?.[METADATA_KEYS.teamEnabled] !== false &&
-            resolveFreefallRoleTier(resolveSubagentRoleId({ labels: agent.labels, metadata: agent.metadata }) ?? "") === "operator") {
-          desktopOperators.add(agent.id);
-        }
-        const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders, paseo) : null;
-        if (affectedRoles && (!plan || !affectedRoles.has(roleId))) return [];
-        if (plan && isBusyAgentStatus(view.status)) {
-          return [{ ...view, ...plan, roleId, updateAgentParams: null, createAgentParams: null }];
-        }
-        return [{ ...view, ...plan, roleId }];
-      }),
-      agentListError: null,
-    };
+    const poolAgents: WorkspaceTeamAgent[] = [];
+    const agents = children.flatMap((agent) => {
+      const view = toWorkspaceTeamAgent(agent, panelWorkspaceId);
+      if (!isCommanderSwarmPoolChild(view)) return [];
+      poolAgents.push(view);
+      const { roleId } = view;
+      if (view.sessionKind !== "team-member" || !roleId) return [];
+      if (desktopOperators && agent.metadata?.[METADATA_KEYS.teamEnabled] !== false &&
+          resolveFreefallRoleTier(resolveSubagentRoleId({ labels: agent.labels, metadata: agent.metadata }) ?? "") === "operator") {
+        desktopOperators.add(agent.id);
+      }
+      const plan = enabled ? planWorkspaceAgentSync(agent, view, commanderId, resolved, presetId, catalogProviders, paseo) : null;
+      if (affectedRoles && (!plan || !affectedRoles.has(roleId))) return [];
+      if (plan && isBusyAgentStatus(view.status)) {
+        return [{ ...view, ...plan, roleId, updateAgentParams: null, createAgentParams: null }];
+      }
+      return [{ ...view, ...plan, roleId }];
+    });
+    return { agents, poolAgents, agentListError: null };
   } catch {
-    return { children: [], agents: [], agentListError: "agent-list-unavailable" };
+    return unavailable;
   }
 }
 
@@ -542,9 +625,8 @@ export async function listCommanderDriftedSubagents(
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const listing = listTeamAgents(paseo, commanderId, resolved, presetId, {
-      enabled: true, signal: controller.signal, catalogProviders,
-    });
+    const listing = listCommanderActiveChildren(paseo, commanderId, controller.signal)
+      .then(children => planTeamAgents(paseo, commanderId, children, resolved, presetId, { enabled: true, catalogProviders }));
     const deadline = new Promise<DriftedSubagentPromptItem[]>((resolve) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -566,7 +648,7 @@ export async function listCommanderDriftedSubagents(
   }
 }
 
-type TeamAgentListing = Omit<Awaited<ReturnType<typeof listTeamAgents>>, "children">;
+type TeamAgentListing = ReturnType<typeof planTeamAgents>;
 
 function formatMessageQueue(summary: AgentMessageQueueSummary | null | undefined): string[] {
   if (summary === undefined) return [];
@@ -606,9 +688,35 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
     lines.push("", '忙时合并指令，已有积压勿再发 steer。目标作废或紧急止损，确认可安全切向后仅发一次 send_agent_prompt(..., activeTurnBehavior: "interrupt")。持锁、外部任务或人类排队先核实。');
   }
   if (agents.some(({ status }) => status === "idle")) {
-    lines.push("", "空闲（idle）不占并行上限。每角色仅留最新 1 个健康 idle，多余副本、已合入 worktree 和已关闭子智能体及时用 archive_agent 归档。");
+    lines.push("", "待命（idle）不占并行上限。每角色仅留最新 1 个健康 idle，多余副本、已合入 worktree 和已关闭子智能体及时用 archive_agent 归档。");
   }
   return lines;
+}
+
+function formatSwarmCapacity({ totalCap, totalRunning, totalIdle, totalAvailableSlots, capacityKnown }: SwarmCapacitySummary) {
+  if (!capacityKnown) return `Swarm 总并发上限：${totalCap}（子智能体列表读取失败，当前总占用未知，请重新查询后再派发）`;
+  return `Swarm 总并发：运行中 ${totalRunning}/${totalCap} · 待命 ${totalIdle} · 剩余总槽位 ${totalAvailableSlots}（本指挥下全部运行中子智能体合计不超过 ${totalCap}）`;
+}
+
+function formatRoleCapacity(
+  { maxConcurrency, baseMaxConcurrency, runningCount, idleCount, availableSlots }: {
+    maxConcurrency: number; baseMaxConcurrency?: number; runningCount: number; idleCount: number; availableSlots: number;
+  },
+  swarmCapacity: SwarmCapacitySummary | undefined,
+  capacityKnown: boolean,
+) {
+  const limit = `  并行上限 ${maxConcurrency}` +
+    (baseMaxConcurrency !== undefined && maxConcurrency !== baseMaxConcurrency ? `（常规 ${baseMaxConcurrency}，Swarm 生效）` : "");
+  if (!capacityKnown) return limit + " · 当前占用未知，请重新查询后再派发（可派槽位 0）";
+  const counts = `${limit} · 运行中 ${runningCount}/${maxConcurrency} · 待命 ${idleCount} · 剩余槽位 ${availableSlots}`;
+  if (swarmCapacity && availableSlots < maxConcurrency - runningCount) {
+    return counts + (availableSlots === 0
+      ? `（已达 Swarm 总并发上限 ${swarmCapacity.totalCap}，严禁再派发，请等完成回调）`
+      : `（受 Swarm 总上限 ${swarmCapacity.totalCap} 约束，本轮复用+新建合计不超过 ${availableSlots}）`);
+  }
+  return counts + (availableSlots === 0
+    ? "（已达并行上限，严禁再派发，请等完成回调）"
+    : `（本轮复用+新建合计不超过 ${availableSlots}）`);
 }
 
 async function buildRosterResult(
@@ -616,7 +724,7 @@ async function buildRosterResult(
   agent: PaseoAgent,
   getSettings: () => TeamSettingsValues,
   homeDir: string,
-  catalogProviders: readonly ProviderCatalogEntry[],
+  catalog: ProviderCatalogReadResult,
   signal?: AbortSignal,
   desktopQaCoordinator?: DesktopQaCoordinator,
   hostPlatform: HostPlatform = detectHostPlatform(),
@@ -628,36 +736,42 @@ async function buildRosterResult(
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
     ...agent, settings, homeDir,
   });
-  const { resolved } = resolvePresetMembers(preset, catalogProviders, provider);
   const { enabled: desktopEnabled, strategy, settleMs, reuseWorkflows } = resolveDesktopQaSettings(settings);
   const desktopOperators = desktopEnabled && desktopQaCoordinator ? new Set<string>() : undefined;
-  const { children, ...listing } = await listTeamAgents(paseo, agent.id, resolved, presetId, {
-    enabled, catalogProviders, panelWorkspaceId: workspaceId, signal, desktopOperators, includeClosed: true,
+  const children = await listCommanderChildren(paseo, agent.id, cleanupStatuses, signal).catch(() => null);
+  const candidates = await cleanupCandidates(paseo, children ?? [], signal).catch(() => []);
+  const queues = enabled && children?.length
+    ? await readLiveAgentMessageQueues(paseo, children, agent, homeDir, queueSettings, signal)
+    : undefined;
+  // Plan only after the final host read, so expiry or a provider change cannot leave stale sync actions.
+  const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
+  const { providers: catalogProviders, fresh } = catalog;
+  const { resolved } = resolvePresetMembers(preset, catalogProviders, provider, swarmMode, { catalogFresh: fresh });
+  const listing = planTeamAgents(paseo, agent.id, signal?.aborted ? null : children, resolved, presetId, {
+    enabled, catalogProviders, panelWorkspaceId: workspaceId, desktopOperators,
   });
+  for (const view of listing.agents) {
+    const summary = queues?.get(view.agentId);
+    if (summary !== undefined) view.messageQueue = summary;
+  }
+  const capacityKnown = listing.agentListError === null;
   const syncById = new Map(listing.agents.map((item) => [item.agentId, item.syncStatus]));
-  const candidates = await cleanupCandidates(paseo, children, signal).catch(() => []);
   for (const item of candidates) item.syncStatus = syncById.get(item.agentId);
   const { archiveCandidates } = selectSubagentsToArchive({
-    agents: candidates.filter(child => enabled || child.status === "closed"),
+    agents: capacityKnown ? candidates.filter(child => enabled || child.status === "closed") : [],
     commanderWorkspaceId: workspaceId, mode: "manual", nowMs: Date.now(), closedGraceMs: 0,
     protectedAgentIds: desktopQaCoordinator?.getProtectedAgentIds() ?? getProtectedAgentIds?.(),
   });
-  if (enabled && children.length) {
-    const queues = await readLiveAgentMessageQueues(paseo, children, agent, homeDir, queueSettings, signal);
-    for (const view of listing.agents) {
-      const summary = queues.get(view.agentId);
-      if (summary !== undefined) view.messageQueue = summary;
-    }
-  }
-  // A host read can span both a manual toggle and the deadline. Resolve once for all output.
-  const capacity = createRoleCapacityLookup(listing.agents);
-  const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
+  const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, resolved);
+  const swarmCapacity = computeSwarmCapacitySummary(listing.poolAgents, totalCap, capacityKnown);
+  const capacity = createRoleCapacityLookup(listing.poolAgents, capacityKnown ? totalCap : null);
   const members = resolved.map((item) => {
     const roleId = item.member.roleId.toLowerCase();
     const summary = summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, roleId), swarmMode);
     return {
       ...summary,
       ...capacity(summary),
+      ...(!capacityKnown ? { availableSlots: 0 } : {}),
       name: item.member.name,
       enabled: item.member.enabled,
       responsibilities: item.member.responsibilities,
@@ -672,24 +786,27 @@ async function buildRosterResult(
   const desktopQa = desktopEnabled ? { hostPlatform, strategy, settleMs, reuseWorkflows, ...occupancy } : undefined;
   const desktopQaDispatch = occupancy && desktopOperators && planDesktopQaDispatch({
     members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa: occupancy,
-    capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
+    capacityKnown: enabled && capacityKnown && !signal?.aborted,
   });
   const text = [
-    ...(swarmMode.active ? ["## Swarm 并行模式", formatSwarmModeInstructions(swarmMode), ""] : []),
+    ...(swarmMode.active ? [
+      "## Swarm 并行模式",
+      formatSwarmModeInstructions(swarmMode, resolved),
+      ...(swarmCapacity ? [formatSwarmCapacity(swarmCapacity)] : []),
+      "",
+    ] : []),
     `## ${preset.name}（\`${presetId}\`）`,
     "",
     `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
     "",
     "### 团队成员",
+    "调用 `create_agent` / `update_agent` 时未使用的可选字段（`settings` / `features` / `labels` / `modeId`）直接省略，禁止传 `null`。",
+    "`worktree` 隔离拉新分支传 `branchName`（基线 `baseBranch`），勿传 `branch`（仅 `checkout-branch` 用）。",
     ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason,
-      overriddenInSession, poolModels, maxConcurrency, baseMaxConcurrency, runningCount, idleCount, availableSlots }) => [
-      `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}`,
-      `  并行上限 ${maxConcurrency}` +
-        (baseMaxConcurrency !== undefined && maxConcurrency > baseMaxConcurrency ? `（常规 ${baseMaxConcurrency}，Swarm 生效）` : "") +
-        ` · 运行中 ${runningCount}/${maxConcurrency} · 空闲 ${idleCount} · 剩余槽位 ${availableSlots}` +
-        (availableSlots === 0
-          ? "（已达并行上限，严禁再派发，请等完成回调）"
-          : `（本轮复用+新建合计不超过 ${availableSlots}）`),
+      overriddenInSession, swarmProviderOverridden, provider, poolModels, ...limits }) => [
+      `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}` +
+        (swarmProviderOverridden ? ` · Swarm 临时切至 ${provider}` : "") + (responsibilities ? ` · ${responsibilities}` : ""),
+      formatRoleCapacity(limits, swarmCapacity, capacityKnown),
       `  \`${JSON.stringify(createAgentParams)}\``,
       ...formatModelPoolCandidates(poolModels).map((line) => `  ${line}`),
       ...(fallbackReason ? [`  提示：${fallbackReason}`] : []),
@@ -709,7 +826,12 @@ async function buildRosterResult(
       archiveCandidates.slice(0, 8).map(({ agentId, reason }) => `${agentId}(${reason})`).join(" ")] : []),
   ].join("\n");
   const structuredContent = {
-    workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides, ...listing,
+    workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides,
+    agents: listing.agents, agentListError: listing.agentListError,
+    ...(swarmCapacity ? {
+      swarmCapacity,
+      swarmExpiresAt: swarmMode.expiresAt === null ? null : new Date(swarmMode.expiresAt).toJSON(),
+    } : {}),
     ...(desktopQa ? { desktopQa } : {}),
     ...(desktopQaDispatch ? { desktopQaDispatch } : {}),
   };
@@ -722,7 +844,7 @@ export async function resolveAgentLiveRosterSnapshot(
   agentId: string,
   settings: TeamSettingsValues | (() => TeamSettingsValues),
   homeDir: string,
-  catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
+  catalog: CatalogSnapshotInput | ((cwd: string) => Promise<CatalogSnapshotInput>),
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
   queueSettings?: QueueSettings,
@@ -730,10 +852,10 @@ export async function resolveAgentLiveRosterSnapshot(
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent || agent.id !== agentId || !isActiveCommander(agent)) return null;
-  const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
+  const read = asCatalogRead(typeof catalog === "function" ? await catalog(agent.cwd) : catalog);
   const getSettings = typeof settings === "function" ? settings : () => settings;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, agent, getSettings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
+    paseo, agent, getSettings, homeDir, read, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
@@ -763,14 +885,14 @@ export function createRosterTool(
       const unavailable = { isError: true, text: "当前团队指挥会话不可用或已关闭团队模式。" };
       const initial = await read().catch(() => undefined);
       if (!initial) return unavailable;
-      const catalogProviders = catalogCache ? await catalogCache.ensureFresh(paseo, { cwd: initial.cwd }) : [];
+      const catalog = await readToolCatalog(catalogCache, paseo, initial.cwd);
       const current = catalogCache ? await read().catch(() => undefined) : initial;
       if (!current || current.cwd !== initial.cwd || current.workspaceId !== initial.workspaceId) return unavailable;
       const before = resolveSessionIdentity(initial);
       const after = resolveSessionIdentity(current);
       if (before.parentAgentId !== after.parentAgentId || before.parentServerId !== after.parentServerId) return unavailable;
       const { text, structuredContent, snapshot } = await buildRosterResult(
-        paseo, current, getSettings, homeDir, catalogProviders, signal,
+        paseo, current, getSettings, homeDir, catalog, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
         hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined,
       );
@@ -1069,7 +1191,7 @@ export function createUpdateMemberModelTool(
         let current = (await handle.refresh())?.agent;
         if (!matchesCommander(current, agent)) return { error: "当前团队指挥会话不可用。" };
         const { cwd } = current;
-        const providers = !clear && !clearAll && catalogCache ? await catalogCache.ensureFresh(paseo, { cwd }) : [];
+        const catalog = clear || clearAll ? emptyCatalog : await readToolCatalog(catalogCache, paseo, cwd);
         if (!clear && !clearAll && catalogCache) {
           current = (await handle.refresh())?.agent;
           if (!matchesCommander(current, agent) || current.cwd !== cwd) return { error: "当前团队指挥会话不可用。" };
@@ -1089,7 +1211,9 @@ export function createUpdateMemberModelTool(
             delete nextOverrides[roleId];
           } else {
             // An offline caller fallback is useful only when there is no catalog to validate against.
-            const resolved = resolveTeamMember(effective.preset.members[index], providers, providers.length === 0 ? current.provider : undefined);
+            const { providers, fresh } = catalog;
+            const resolved = resolveTeamMember(effective.preset.members[index], providers,
+              providers.length === 0 ? current.provider : undefined, undefined, { catalogFresh: fresh });
             const previous = Object.hasOwn(nextOverrides, roleId) ? nextOverrides[roleId] : undefined;
             const choice = resolveModelOverride(request.data, resolved.member, previous, providers);
             if (!choice.override) return { error: choice.error };
@@ -1103,19 +1227,21 @@ export function createUpdateMemberModelTool(
         const { preset, presetId, sessionMemberOverrides } = resolveEffectiveTeamConfig({
           ...context, metadata: { ...current.metadata, ...patch },
         });
-        return { error: null, current, preset, presetId, sessionMemberOverrides, providers, affectedRoles };
+        return { error: null, current, preset, presetId, sessionMemberOverrides, catalog, affectedRoles };
       }).catch((error: unknown) => ({ error: `无法更新会话成员模型。${error instanceof Error ? error.message : String(error)}` }));
       if (outcome.error !== null) return fail(outcome.error);
 
       const { current, preset, presetId, sessionMemberOverrides, affectedRoles } = outcome;
-      const providers = (clear || clearAll) && catalogCache
-        ? await catalogCache.ensureFresh(paseo, { cwd: current.cwd }).catch(() => [])
-        : outcome.providers;
-      const { resolved } = resolvePresetMembers(preset, providers, current.provider);
-      const listing = await listTeamAgents(paseo, current.id, resolved, presetId, {
-        enabled: true, affectedRoles, signal, catalogProviders: providers, panelWorkspaceId: current.workspaceId,
-      });
+      const catalog = clear || clearAll
+        ? await readToolCatalog(catalogCache, paseo, current.cwd).catch(() => emptyCatalog)
+        : outcome.catalog;
+      const children = await listCommanderActiveChildren(paseo, current.id, signal).catch(() => null);
       const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
+      const { providers, fresh } = catalog;
+      const { resolved } = resolvePresetMembers(preset, providers, current.provider, swarmMode, { catalogFresh: fresh });
+      const listing = planTeamAgents(paseo, current.id, children, resolved, presetId, {
+        enabled: true, affectedRoles, catalogProviders: providers, panelWorkspaceId: current.workspaceId,
+      });
       return {
         text: [
           clearAll ? "已清除当前指挥会话的全部成员模型覆盖。" : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : `已保存 \`${roleId}\` 的会话模型覆盖。`,
