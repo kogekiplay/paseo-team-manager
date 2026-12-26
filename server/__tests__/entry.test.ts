@@ -1,6 +1,7 @@
 import { commanderSnapshot, capabilities, createScope, notifications } from "./test-helpers.ts";
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { test } from "node:test";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
@@ -11,6 +12,7 @@ import {
   getSessionTeamStateRpc, setSessionTeamModeRpc, clearSessionOverridesRpc, getProviderCatalogRpc, getProviderControlsRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc, setSessionTitleManagementRpc,
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { createSettingsCache } from "../settings-cache.ts";
 import type { SessionTitleWriter } from "../session-title.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput, HostProviderSnapshotResult } from "../paseo-types.ts";
@@ -748,6 +750,205 @@ function setupSessionTitleEntry() {
   const state = async (fields: object = {}) => getWorkspaceTeamStateRpc.output.parse(
     await fixture.handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId, ...fields }, { paseo }));
   return { fixture, calls, handle, writer, paseo, current, agents, open, toggle, state, hook, dispose };
+}
+
+test("commander open recovers scoped Swarm after the title probe invalidates the drift catalog", async (t) => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    providers: ["codex"], concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
+  });
+  const values = parseTeamSettings({ autoArchiveStaleSubagents: false, allowCommanderSessionRename: true, swarmMode });
+  f.fixture.updateSettings({ status: "ready", revision: "2", values });
+  const child = {
+    ...f.current, id: "child", model: "old-model",
+    labels: { [PARENT_AGENT_ID_LABEL]: f.current.id, [LABEL_KEYS.role]: "backend" },
+  };
+  Object.assign(f.paseo.agents, {
+    list: async () => ({ entries: [{ agent: child }], pageInfo: { nextCursor: null } }),
+  });
+  let invalidate!: () => void;
+  let snapshots = 0;
+  Object.assign(f.paseo.providers, {
+    subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+    snapshot: async () => { snapshots++; return snapshot; },
+    listControls: async () => ({ controls }),
+  });
+  const baseline = await f.open();
+  assert.match(baseline?.appendSystemPrompt?.[0] ?? "", /### 待自动同步的已有子智能体/);
+  f.writer.probe = async () => {
+    invalidate();
+    return { available: true };
+  };
+  const opened = await f.open();
+  const prompt = opened?.appendSystemPrompt?.[0] ?? "";
+  assert.equal(snapshots, 2);
+  assert.match(prompt, /Swarm 已开启（总上限 128，/);
+  assert.match(prompt, /backend 并行 128/);
+  assert.doesNotMatch(prompt, /暂未生效|### 待自动同步的已有子智能体/);
+});
+
+test("workspace state rechecks the scoped catalog after the title capability probe invalidates it", async (t) => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    providers: ["codex"], concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
+  });
+  const values = parseTeamSettings({ autoArchiveStaleSubagents: false, allowCommanderSessionRename: true, swarmMode });
+  f.fixture.updateSettings({ status: "ready", revision: "2", values });
+  let invalidate!: () => void;
+  let snapshots = 0;
+  Object.assign(f.paseo.providers, {
+    subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+    snapshot: async () => { snapshots++; return snapshot; },
+    listControls: async () => ({ controls }),
+  });
+  f.writer.probe = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    invalidate();
+    return { available: true };
+  };
+  const state = await f.state({ agentId: f.current.id });
+  assert.equal(snapshots, 2);
+  assert.partialDeepStrictEqual(state, {
+    catalogFresh: true, catalogVersion: "1:2", swarmCapacity: { totalCap: 128 },
+    resolvedMembers: [{ roleId: "backend", maxConcurrency: 128 }],
+  });
+});
+
+for (const mode of ["off", "unscoped", "scoped"]) {
+  test(`commander open waits past 2000ms for a 2100ms provider snapshot only with scoped Swarm (${mode})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = setupSessionTitleEntry();
+    t.after(f.dispose);
+    const swarmMode = buildSwarmModeTogglePatch(undefined, mode !== "off", {
+      durationHours: null, providers: mode === "scoped" ? ["codex"] : [],
+      concurrencyMode: "target", targetConcurrency: 128,
+    });
+    const values = parseTeamSettings({ autoArchiveStaleSubagents: false, swarmMode });
+    f.fixture.updateSettings({ status: "ready", revision: "2", values });
+    let notify!: () => void;
+    Object.assign(f.paseo.providers, {
+      subscribe(callback: () => void) { notify = callback; return () => {}; },
+    });
+    const baseline = (await f.open())?.appendSystemPrompt?.[0];
+    assert.ok(baseline && !baseline.includes("codex/auto/gpt-6.2-sol"));
+    notify();
+    Object.assign(f.paseo.providers, {
+      snapshot: () => new Promise(resolve => setTimeout(() => resolve(snapshot), 2100)),
+      listControls: async () => ({ controls }),
+    });
+    const settled = t.mock.fn();
+    const pending = f.open().then(opened => { settled(); return opened?.appendSystemPrompt?.[0]; });
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(1999);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled.mock.callCount(), 0);
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled.mock.callCount(), mode === "scoped" ? 0 : 1);
+    t.mock.timers.tick(100);
+    const prompt = await pending;
+    if (mode === "scoped") {
+      assert.match(prompt ?? "", /Swarm 已开启（总上限 128，/);
+      assert.match(prompt ?? "", /codex\/auto\/gpt-6.2-sol/);
+    } else assert.equal(prompt, baseline);
+  });
+}
+
+test("Swarm off immediately uses the loading snapshot after warm invalidation and preserves the v0.16.0 prompt bytes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  let invalidate!: () => void;
+  let reads = 0;
+  const waitForReady = t.mock.fn(() => new Promise(resolve => setTimeout(() => resolve(snapshot), 2100)));
+  Object.assign(f.paseo.providers, {
+    subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+    snapshot: async () => ++reads === 1 ? snapshot : {
+      ...snapshot, entries: [{ provider: "codex", enabled: true, status: "loading" }],
+    },
+    waitForReady,
+    listControls: async () => ({ controls }),
+  });
+  const warm = (await f.open())?.appendSystemPrompt?.[0] ?? "";
+  assert.match(warm, /codex\/auto\/gpt-6.2-sol/);
+  assert.match(warm, /service_tier/);
+  invalidate();
+  const settled = t.mock.fn();
+  const pending = f.open().then(opened => { settled(); return opened?.appendSystemPrompt?.[0] ?? ""; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.equal(waitForReady.mock.callCount(), 0);
+  assert.equal(settled.mock.callCount(), 1);
+  const prompt = await pending;
+  assert.doesNotMatch(prompt, /codex\/auto\/gpt-6.2-sol|service_tier/);
+  // Captured from cc7ea0f with the same warm and loading snapshots.
+  assert.equal(createHash("sha256").update(prompt).digest("hex"), "2d0595da38545f6dd9df25e29f229454e9ccfb8c0b3d9f417bd1985587786cab");
+});
+
+test("disabling Swarm during a blocked catalog recheck restores the original commander prompt bytes", async t => {
+  const f = setupSessionTitleEntry();
+  t.after(f.dispose);
+  const values = parseTeamSettings({ autoArchiveStaleSubagents: false, allowCommanderSessionRename: true });
+  f.fixture.updateSettings({ status: "ready", revision: "2", values });
+  let notify!: () => void;
+  let reads = 0;
+  let resume!: () => void;
+  const blocked = new Promise<void>(resolve => { resume = resolve; });
+  Object.assign(f.paseo.providers, {
+    subscribe(callback: () => void) { notify = callback; return () => {}; },
+    snapshot: async () => {
+      if (++reads === 1) return snapshot;
+      await blocked;
+      return { ...snapshot, entries: [] };
+    },
+    listControls: async () => ({ controls }),
+  });
+  const baseline = (await f.open())?.appendSystemPrompt?.[0];
+  assert.ok(baseline?.includes("codex/auto/gpt-6.2-sol"));
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], durationHours: null });
+  f.fixture.updateSettings({ status: "ready", revision: "3", values: { ...values, swarmMode } });
+  f.writer.probe = async () => { notify(); return { available: true }; };
+  const pending = f.open();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  f.fixture.updateSettings({ status: "ready", revision: "4", values });
+  resume();
+  assert.equal((await pending)?.appendSystemPrompt?.[0], baseline);
+});
+
+for (const mode of ["off", "unscoped", "disabled during probe"]) {
+  test(`commander open preserves the original prompt bytes across a title-probe invalidation with Swarm ${mode}`, async (t) => {
+    const f = setupSessionTitleEntry();
+    t.after(f.dispose);
+    const values = parseTeamSettings({
+      autoArchiveStaleSubagents: false, allowCommanderSessionRename: true,
+      swarmMode: buildSwarmModeTogglePatch(undefined, mode === "unscoped", { durationHours: null }),
+    });
+    f.fixture.updateSettings({ status: "ready", revision: "2", values });
+    let invalidate!: () => void;
+    let reads = 0;
+    Object.assign(f.paseo.providers, {
+      subscribe(callback: () => void) { invalidate = callback; return () => {}; },
+      snapshot: async () => ++reads === 1 ? snapshot : { ...snapshot, entries: [] },
+      listControls: async () => ({ controls }),
+    });
+    const baseline = (await f.open())?.appendSystemPrompt?.[0];
+    assert.ok(baseline?.includes("codex/auto/gpt-6.2-sol"));
+    if (mode === "disabled during probe") {
+      const swarmMode = buildSwarmModeTogglePatch(undefined, true, { providers: ["codex"], durationHours: null });
+      f.fixture.updateSettings({ status: "ready", revision: "3", values: { ...values, swarmMode } });
+    }
+    f.writer.probe = async () => {
+      if (mode === "disabled during probe") f.fixture.updateSettings({ status: "ready", revision: "4", values });
+      invalidate();
+      return { available: true };
+    };
+    const prompt = (await f.open())?.appendSystemPrompt?.[0];
+    assert.equal(reads, 1);
+    assert.equal(prompt, baseline);
+  });
 }
 
 test("entry exposes renaming only to an authorized interactive commander without changing its prompt", async (t) => {

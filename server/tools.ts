@@ -41,12 +41,12 @@ export type CatalogCache = Pick<ProviderCatalogCache, "ensureFreshDetailed"> | P
 const emptyCatalog: ProviderCatalogReadResult = { providers: [], fresh: false, unchanged: true };
 
 export async function readToolCatalog(
-  cache: CatalogCache | undefined, paseo: PaseoApi, cwd: string,
+  cache: CatalogCache | undefined, paseo: PaseoApi, cwd: string, options: { timeoutMs?: number } = {},
 ): Promise<ProviderCatalogReadResult> {
   if (!cache) return emptyCatalog;
-  if ("ensureFreshDetailed" in cache) return cache.ensureFreshDetailed(paseo, { cwd });
+  if ("ensureFreshDetailed" in cache) return cache.ensureFreshDetailed(paseo, { cwd, ...options });
   // Older catalog sources have no way to confirm the snapshot's epoch.
-  return { providers: await cache.ensureFresh(paseo, { cwd }), fresh: false, unchanged: true };
+  return { providers: await cache.ensureFresh(paseo, { cwd, ...options }), fresh: false, unchanged: true };
 }
 
 const activeAgentStatuses: HostAgent["status"][] = ["initializing", "idle", "running", "error"];
@@ -730,6 +730,7 @@ async function buildRosterResult(
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
   queueSettings: QueueSettings = getSettings,
+  catalogCache?: CatalogCache,
 ) {
   const settings = getSettings();
   const { workspaceId = null, cwd, provider } = agent;
@@ -743,6 +744,10 @@ async function buildRosterResult(
   const queues = enabled && children?.length
     ? await readLiveAgentMessageQueues(paseo, children, agent, homeDir, queueSettings, signal)
     : undefined;
+  if (catalogCache && "ensureFreshDetailed" in catalogCache && !catalog.fresh && !signal?.aborted) {
+    const refreshed = await readToolCatalog(catalogCache, paseo, cwd, { timeoutMs: 2000 });
+    if (refreshed.fresh) catalog = refreshed;
+  }
   // Plan only after the final host read, so expiry or a provider change cannot leave stale sync actions.
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
   const { providers: catalogProviders, fresh } = catalog;
@@ -848,6 +853,7 @@ export async function resolveAgentLiveRosterSnapshot(
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
   queueSettings?: QueueSettings,
+  catalogCache?: CatalogCache,
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
@@ -855,7 +861,7 @@ export async function resolveAgentLiveRosterSnapshot(
   const read = asCatalogRead(typeof catalog === "function" ? await catalog(agent.cwd) : catalog);
   const getSettings = typeof settings === "function" ? settings : () => settings;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, agent, getSettings, homeDir, read, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
+    paseo, agent, getSettings, homeDir, read, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings, catalogCache,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
@@ -894,7 +900,7 @@ export function createRosterTool(
       const { text, structuredContent, snapshot } = await buildRosterResult(
         paseo, current, getSettings, homeDir, catalog, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
-        hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined,
+        hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined, catalogCache,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };

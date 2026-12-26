@@ -159,26 +159,38 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool);
     }
     if (!identity.isCommander || !resolveEffectiveTeamConfig({ ...request, settings, homeDir }).enabled) return;
-    const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.cwd });
+    const initialSwarm = resolveSwarmModeState(settings.swarmMode);
+    const scoped = initialSwarm.active && initialSwarm.providers.length > 0;
+    const driftCatalog = await catalogCache.ensureFreshDetailed(context.paseo, {
+      cwd: request.cwd, timeoutMs: scoped ? undefined : 2000, waitForReady: scoped,
+    });
     const revision = syncRevision;
     const openSettings = cache.getSettings();
     const { enabled, preset, presetId } = resolveEffectiveTeamConfig({ ...request, settings: openSettings, homeDir });
     if (!enabled) return;
     const openSwarm = resolveSwarmModeState(openSettings.swarmMode);
-    const { providers, fresh } = catalog;
+    const { providers, fresh } = driftCatalog;
     const { resolved } = resolvePresetMembers(preset, providers, request.provider, openSwarm, { catalogFresh: fresh });
     const driftedSubagents = await listCommanderDriftedSubagents(
       context.paseo, request.agentId, resolved, presetId, { catalogProviders: providers },
     );
     const canRename = titleSettingsStatus() === "ready" && canOfferSessionRename(request, cache.getSettings(), homeDir) &&
       (await probeSessionTitleCapability(sessionTitleWriter, () => context.paseo.agents.ref(request.agentId)?.address?.serverId, context.signal)).available;
+    let catalog = driftCatalog;
+    const latestSwarm = resolveSwarmModeState(cache.getSettings().swarmMode);
+    if (latestSwarm.active && latestSwarm.providers.length > 0 && !catalog.fresh && !disposed && !context.signal?.aborted) {
+      const refreshed = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.cwd, timeoutMs: 2000 });
+      const postSwarm = resolveSwarmModeState(cache.getSettings().swarmMode);
+      if (refreshed.fresh && postSwarm.active && postSwarm.providers.length > 0) catalog = refreshed;
+    }
     const currentSettings = effectiveSettings();
     const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
       ? [...commanderTools, renameTool] : commanderTools;
     if (runtime.configGeneration.get(request.agentId) !== config) return;
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
+    const driftCurrent = revision === syncRevision && catalog === driftCatalog && fresh === catalog.fresh;
     return applyAgentOpenBefore(request, currentSettings, tools, homeDir, catalog,
-      revision === syncRevision && fresh === catalog.fresh ? { driftedSubagents, swarmMode: openSwarm } : []);
+      driftCurrent ? { driftedSubagents, swarmMode: openSwarm } : []);
   });
   function onAgentEnded(agentId: string, archived = false) {
     runtime.opened.delete(agentId);

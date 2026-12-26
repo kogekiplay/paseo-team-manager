@@ -43,20 +43,79 @@ import type { HostAgent, HostPaseoApi, HostProviderControlsInput } from "./paseo
 type PaseoApi = HostPaseoApi;
 const providerDefaultValueSchema = FeatureValueSchema.nullable();
 
+function catalogAbortError() {
+  return Object.assign(new Error("Provider catalog read aborted."), { name: "AbortError" });
+}
+
+async function readCatalogHost<T>(
+  read: () => Promise<T>, signal?: AbortSignal, timeoutMs?: number,
+): Promise<T> {
+  if (signal?.aborted) throw catalogAbortError();
+  // A host call can synchronously dispose the cache and throw before a race is attached.
+  const pending = read();
+  if (!signal && timeoutMs === undefined) return pending;
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    stop = () => reject(signal?.aborted ? catalogAbortError() : new Error("Timed out reading the provider catalog."));
+  });
+  const timer = timeoutMs === undefined ? undefined : setTimeout(stop, timeoutMs);
+  try {
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+    return await Promise.race([stopped, pending]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+export function readCatalogWithinBudget<T>(
+  read: () => Promise<T>, timeoutMs: number, signal?: AbortSignal,
+): Promise<T | undefined> {
+  return readCatalogHost(read, signal, timeoutMs).catch(() => undefined);
+}
+
 export async function fetchProviderCatalogSnapshot(
   paseo: PaseoApi,
-  { cwd, refresh = false, homeDir = "/" }: { cwd?: string; refresh?: boolean; homeDir?: string } = {},
-): Promise<Pick<ProviderCatalogOutput, "fetchedAt" | "providers">> {
-  if (refresh) await paseo.providers.refresh({ cwd });
-  const snapshot = await paseo.providers.snapshot({ cwd });
+  { cwd, refresh = false, homeDir = "/", waitForReady = true, waitReadyTimeoutMs = 3500, controlTimeoutMs = 2500, signal }: {
+    cwd?: string;
+    refresh?: boolean;
+    homeDir?: string;
+    waitForReady?: boolean;
+    waitReadyTimeoutMs?: number;
+    controlTimeoutMs?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Pick<ProviderCatalogOutput, "fetchedAt" | "providers"> & { readonly incomplete?: true }> {
+  if (refresh) await readCatalogHost(() => paseo.providers.refresh({ cwd }), signal);
+  let snapshot = await readCatalogHost(() => paseo.providers.snapshot({ cwd }), signal);
+  const hasLoadingProvider = () => snapshot.entries.some(entry => entry.enabled !== false && entry.status === "loading");
+  if (waitForReady && waitReadyTimeoutMs > 0 && typeof paseo.providers.waitForReady === "function" && hasLoadingProvider()) {
+    const ready = await readCatalogWithinBudget(
+      () => paseo.providers.waitForReady({ cwd, timeoutMs: waitReadyTimeoutMs }), waitReadyTimeoutMs, signal,
+    );
+    // Recheck after a failed wait, preserving already-ready providers if the host still fails.
+    snapshot = ready ?? await readCatalogWithinBudget(
+      () => paseo.providers.snapshot({ cwd }), waitReadyTimeoutMs, signal,
+    ) ?? snapshot;
+  }
+  let incomplete = hasLoadingProvider();
   const providers = await Promise.all(snapshot.entries.map(async (entry) => {
     const { provider, status } = entry;
     const enabled = entry.enabled ?? true;
     const defaultModeId = entry.defaultModeId ?? null;
     const defaultModel = pickCatalogDefaultModel(entry);
-    const result = enabled && status === "ready" && defaultModel
-      ? await handleProviderControls({ provider, model: defaultModel.id, modeId: defaultModeId ?? undefined, cwd }, paseo, homeDir)
-      : undefined;
+    let result;
+    if (enabled && status === "ready" && defaultModel && !signal?.aborted) {
+      const input = { provider, model: defaultModel.id, modeId: defaultModeId ?? undefined, cwd };
+      result = await readCatalogWithinBudget(
+        () => handleProviderControls(input, paseo, homeDir), controlTimeoutMs, signal,
+      );
+      if (!result) {
+        incomplete = true;
+        result = { controls: [], error: "Timed out loading provider controls." };
+      }
+    }
     return ProviderCatalogEntrySchema.parse({
       provider, enabled, status, defaultModeId,
       label: entry.label ?? provider,
@@ -67,7 +126,12 @@ export async function fetchProviderCatalogSnapshot(
       controls: result?.controls ?? [],
     });
   }));
-  return { fetchedAt: snapshot.generatedAt, providers };
+  // A cancelled discovery or controls read must not be mistaken for a partial success.
+  if (signal?.aborted) throw catalogAbortError();
+  const catalog = { fetchedAt: snapshot.generatedAt, providers };
+  // Keep cache retry metadata out of RPC spreads and serialized snapshots.
+  if (incomplete) Object.defineProperty(catalog, "incomplete", { value: true });
+  return catalog;
 }
 
 export async function handleProviderControls(
@@ -129,7 +193,7 @@ export async function handleWorkspaceTeamState(
   paseo: PaseoApi,
   settingsSource: TeamSettingsValues | (() => TeamSettingsValues),
   homeDir: string,
-  catalog: CatalogSnapshotInput | ((cwd?: string) => Promise<CatalogSnapshotInput>) = [],
+  catalog: CatalogSnapshotInput | ((cwd?: string, options?: { timeoutMs?: number }) => Promise<CatalogSnapshotInput>) = [],
   sessionTitleWriter?: SessionTitleWriter,
   queueSettings?: QueueSettings,
 ): Promise<WorkspaceTeamStateOutput> {
@@ -180,8 +244,6 @@ export async function handleWorkspaceTeamState(
   const target = selected?.workspaceId === workspaceId ? selected : inferred;
   const active = target && isActiveCommander(target) ? target : undefined;
   const directory = target?.cwd || cwd || workspace?.workspaceDirectory || agents[0]?.cwd || null;
-  const getCatalog = async (directory: string | null) =>
-    asCatalogRead(typeof catalog === "function" ? await catalog(directory ?? undefined) : catalog);
   const scope = { settings, workspaceId, homeDir };
   const effective = resolveEffectiveTeamConfig({ ...target, ...scope, cwd: directory });
   const { preset, presetId, enabled } = effective;
@@ -199,21 +261,42 @@ export async function handleWorkspaceTeamState(
     effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
   }));
   const parentIds = new Set(views.map(({ view }) => view.parentAgentId));
-  const [targetCatalog, sessionTitleManagement, parentCatalogs] = await Promise.all([
-    getCatalog(directory),
+  const parents = contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id));
+  const directories = new Set([directory, ...parents.map(({ commander }) => commander.cwd)]);
+  const catalogs = new Map<string | null, ProviderCatalogReadResult>();
+  async function loadCatalog(dir: string | null, options?: { timeoutMs?: number }) {
+    const read = asCatalogRead(typeof catalog === "function" ? await catalog(dir ?? undefined, options) : catalog);
+    if (read.fresh || !catalogs.has(dir)) catalogs.set(dir, read);
+  }
+  const [sessionTitleManagement] = await Promise.all([
     getSessionTitleManagementSummary(active, paseo, settings, homeDir, sessionTitleWriter),
-    Promise.all(contexts.filter(({ commander, effective }) => effective.enabled && parentIds.has(commander.id))
-      .map(async ({ commander, effective }) => ({ commander, effective, read: await getCatalog(commander.cwd) }))),
+    ...Array.from(directories, dir => loadCatalog(dir)),
   ]);
   // A stale workspace-only row is never sufficient to authorize a queue read.
   const queues = enabled && active ? await readLiveAgentMessageQueues(
     paseo, views.filter(({ item, view }) => view.parentAgentId === active.id && refreshed.has(item.id)).map(({ item }) => item),
     active, homeDir, queueSettings ?? getSettings,
   ) : undefined;
+  if (typeof catalog === "function") {
+    const deadline = performance.now() + 2000;
+    for (let round = 0; round < 2; round++) {
+      const stale = [...directories].filter(dir => !catalogs.get(dir)!.fresh);
+      const timeoutMs = Math.ceil(deadline - performance.now());
+      if (!stale.length || timeoutMs <= 0) break;
+      const completed = await readCatalogWithinBudget(
+        () => Promise.all(stale.map(dir => loadCatalog(dir, { timeoutMs }))), timeoutMs,
+      );
+      if (!completed) break;
+    }
+  }
+  const targetCatalog = catalogs.get(directory)!;
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
   const compareSwarm = shouldOverrideMemberProviderForSwarm(swarmMode);
-  function resolvePlan(config: typeof effective, provider: string | null, { providers, fresh }: ProviderCatalogReadResult) {
-    const options = { catalogFresh: fresh };
+  // A later notification can revoke a different parent's catalog during recovery.
+  // Only authorize scoped Swarm when every directory used by this response is current.
+  const catalogFresh = [...catalogs.values()].every(read => read.fresh);
+  function resolvePlan(config: typeof effective, provider: string | null, { providers }: ProviderCatalogReadResult) {
+    const options = { catalogFresh };
     const { resolved } = resolvePresetMembers(config.preset, providers, provider, swarmMode, options);
     const baseResolved = compareSwarm
       ? resolvePresetMembers(config.preset, providers, provider, null, options).resolved
@@ -221,8 +304,8 @@ export async function handleWorkspaceTeamState(
     return { resolved, baseResolved, presetId: config.presetId, providers };
   }
   const targetPlan = resolvePlan(effective, target?.provider ?? null, targetCatalog);
-  const plansByCommander = new Map(parentCatalogs.map(({ commander, effective, read }) =>
-    [commander.id, resolvePlan(effective, commander.provider, read)] as const));
+  const plansByCommander = new Map(parents.map(({ commander, effective }) =>
+    [commander.id, resolvePlan(effective, commander.provider, catalogs.get(commander.cwd)!)] as const));
   if (enabled && active) plansByCommander.set(active.id, targetPlan);
   const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, targetPlan.resolved);
   const capacityKnown = Boolean(active && childLists.some(({ id, children }) => id === active.id && children !== null));
@@ -234,8 +317,8 @@ export async function handleWorkspaceTeamState(
     workspaceId,
     cwd: directory,
     homeDir,
-    catalogFresh: targetCatalog.fresh,
-    catalogVersion: targetCatalog.version,
+    catalogFresh,
+    catalogVersion: catalogFresh ? targetCatalog.version : null,
     effectiveEnabled: enabled,
     decisionSource: effective.source,
     excludedByDirectory: effective.excludedByDirectory,
@@ -532,7 +615,7 @@ export async function handleRosterCallDetail(
       paseo, agentId, settings.getSettings, homeDir, catalogCache ? (cwd) => {
         catalogCache.bind(paseo);
         return readToolCatalog(catalogCache, paseo, cwd);
-      } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings),
+      } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings), catalogCache,
     );
     if (!snapshot) return { ...missing, error: `Agent ${agentId} was not found.` };
     return { found: true, source: "live-fallback", recordedAt: new Date().toISOString(), snapshot, error: null };
@@ -595,24 +678,27 @@ export function registerTeamRpcs(
     return handleSetSessionTeamMode(input, paseo, cache.getSettings, homeDir, runtime,
       () => cache.getStatus ? cache.getStatus() === "ready" : cache.isReady());
   });
-  async function readCatalog(paseo: PaseoApi, cwd?: string): Promise<ProviderCatalogReadResult> {
-    if (catalogCache) return catalogCache.ensureFreshDetailed(paseo, { cwd });
-    try {
-      const { providers } = await fetchProviderCatalogSnapshot(paseo, { cwd, homeDir });
-      return { providers, fresh: true };
-    } catch {
-      return { providers: [], fresh: false };
-    }
+  async function readCatalog(paseo: PaseoApi, cwd?: string, options?: { timeoutMs?: number }): Promise<ProviderCatalogReadResult> {
+    if (catalogCache) return catalogCache.ensureFreshDetailed(paseo, { cwd, ...options });
+    const read = () => fetchProviderCatalogSnapshot(paseo, { cwd, homeDir });
+    const snapshot = options?.timeoutMs === undefined
+      ? await read().catch(() => undefined)
+      : await readCatalogWithinBudget(read, options.timeoutMs);
+    return { providers: snapshot?.providers ?? [], fresh: !!snapshot };
   }
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
-      (cwd) => readCatalog(paseo, cwd),
+      (cwd, options) => readCatalog(paseo, cwd, options),
       cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache));
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
     await cache.waitReady();
-    const catalog = await readCatalog(paseo, input.cwd);
+    let catalog = await readCatalog(paseo, input.cwd);
+    if (!catalog.fresh) {
+      const refreshed = await readCatalog(paseo, input.cwd, { timeoutMs: 2000 });
+      if (refreshed.fresh) catalog = refreshed;
+    }
     const fresh = catalog.fresh;
     const version = fresh ? catalog.version ?? null : null;
     return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, { providers: catalog.providers, fresh, version });

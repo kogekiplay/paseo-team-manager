@@ -1,17 +1,24 @@
-import type { ProviderCatalogEntry, ProviderCatalogOutput } from "../shared/contracts.ts";
+import type { ProviderCatalogEntry } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/settings.ts";
-import { fetchProviderCatalogSnapshot } from "./rpc.ts";
+import { fetchProviderCatalogSnapshot, readCatalogWithinBudget } from "./rpc.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
 
-type CatalogSnapshot = Pick<ProviderCatalogOutput, "fetchedAt" | "providers">;
+type CatalogSnapshot = Awaited<ReturnType<typeof fetchProviderCatalogSnapshot>>;
 type DetailedCatalogSnapshot = CatalogSnapshot & { readonly fresh: boolean; readonly version: string | null };
 type RefreshOptions = { cwd?: string; forceRefresh?: boolean };
-type CatalogRequest = { epoch: number; forceRefresh: boolean; promise: Promise<CatalogSnapshot> };
+type ReadOptions = { cwd?: string; timeoutMs?: number; waitForReady?: boolean };
+type CatalogRequest = {
+  epoch: number;
+  forceRefresh: boolean;
+  controller: AbortController;
+  promise: Promise<CatalogSnapshot>;
+};
 type CatalogEntry = {
   snapshot?: CatalogSnapshot;
   snapshotEpoch?: number;
   snapshotVersion?: string;
   pending?: CatalogRequest;
+  immediate?: CatalogRequest;
 };
 
 export interface ProviderCatalogReadResult {
@@ -33,14 +40,16 @@ export interface ProviderCatalogCache {
   getCachedProviders(cwd?: string): readonly ProviderCatalogEntry[];
   refresh(paseo: HostPaseoApi, options?: RefreshOptions): Promise<CatalogSnapshot>;
   refreshDetailed(paseo: HostPaseoApi, options?: RefreshOptions): Promise<DetailedCatalogSnapshot>;
-  ensureFresh(paseo: HostPaseoApi, options?: { cwd?: string; timeoutMs?: number }): Promise<readonly ProviderCatalogEntry[]>;
-  ensureFreshDetailed(paseo: HostPaseoApi, options?: { cwd?: string; timeoutMs?: number }): Promise<ProviderCatalogReadResult>;
+  ensureFresh(paseo: HostPaseoApi, options?: ReadOptions): Promise<readonly ProviderCatalogEntry[]>;
+  ensureFreshDetailed(paseo: HostPaseoApi, options?: ReadOptions): Promise<ProviderCatalogReadResult>;
   bind(paseo: HostPaseoApi): void;
   dispose(): void;
 }
 
 export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache {
   const entries = new Map<string, CatalogEntry>();
+  const activeRequests = new Set<AbortController>();
+  let disposed = false;
   let epoch = 0;
   let snapshotSeq = 0;
   let unsubscribe: (() => void) | null = null;
@@ -49,7 +58,7 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
   const getCachedProviders = (cwd?: string) => entries.get(normalizeCwd(cwd) ?? "*")?.snapshot?.providers ?? [];
 
   function bind(paseo: HostPaseoApi): void {
-    if (unsubscribe || typeof paseo.providers?.subscribe !== "function") return;
+    if (disposed || unsubscribe || typeof paseo.providers?.subscribe !== "function") return;
     unsubscribe = paseo.providers.subscribe(() => { epoch++; });
   }
 
@@ -58,79 +67,116 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
     return startEpoch === epoch && current?.snapshot === snapshot && current.snapshotEpoch === startEpoch;
   }
 
-  async function refresh(paseo: HostPaseoApi, { cwd, forceRefresh = false }: RefreshOptions = {}) {
+  async function refresh(
+    paseo: HostPaseoApi, { cwd, forceRefresh = false, waitForReady = true }: RefreshOptions & { waitForReady?: boolean } = {},
+  ) {
     bind(paseo);
+    if (disposed) throw new Error("Provider catalog cache is disposed.");
     const directory = normalizeCwd(cwd);
     const key = directory ?? "*";
-    const entry = entries.get(key) ?? {};
+    const entry: CatalogEntry = entries.get(key) ?? {};
     entries.delete(key);
     entries.set(key, entry);
     if (entries.size > 32) {
-      const oldest = entries.keys().next().value;
-      if (oldest !== undefined) entries.delete(oldest);
+      const oldest = entries.entries().next().value;
+      if (oldest) {
+        const [oldestKey, oldestEntry] = oldest;
+        entries.delete(oldestKey);
+        oldestEntry.pending?.controller.abort();
+        oldestEntry.immediate?.controller.abort();
+      }
     }
 
-    if (entry.pending?.epoch === epoch && (!forceRefresh || entry.pending.forceRefresh)) return entry.pending.promise;
-    if (!forceRefresh && entry.snapshot && entry.snapshotEpoch === epoch) return entry.snapshot;
+    // A Commander opening without scoped Swarm can use loading entries immediately.
+    // Concurrent scoped readers still need their own discovery request.
+    const slot = waitForReady ? "pending" : "immediate";
+    const pending = entry[slot];
+    if (pending?.epoch === epoch && !pending.controller.signal.aborted && (!forceRefresh || pending.forceRefresh)) {
+      return pending.promise;
+    }
+    // An incomplete snapshot can serve this read, but the next reader should try again.
+    if (!forceRefresh && entry.snapshot && !entry.snapshot.incomplete && entry.snapshotEpoch === epoch) return entry.snapshot;
 
     const startEpoch = epoch;
-    const promise = fetchProviderCatalogSnapshot(paseo, { cwd: directory, refresh: forceRefresh, homeDir })
+    for (const request of [entry.pending, entry.immediate]) {
+      if (request && (request.epoch !== startEpoch || forceRefresh)) request.controller.abort();
+    }
+    const controller = new AbortController();
+    activeRequests.add(controller);
+    const promise = fetchProviderCatalogSnapshot(paseo, {
+      cwd: directory, refresh: forceRefresh, homeDir, waitForReady, signal: controller.signal,
+    })
       .then((snapshot) => {
-        if (epoch === startEpoch && entries.get(key) === entry && entry.pending?.promise === promise) {
-          entry.snapshot = snapshot;
-          entry.snapshotEpoch = startEpoch;
-          entry.snapshotVersion = `${startEpoch}:${++snapshotSeq}`;
-        }
+        if (controller.signal.aborted || epoch !== startEpoch || entries.get(key) !== entry ||
+            entry[slot]?.controller !== controller) return snapshot;
+        // Neither read mode may downgrade a complete snapshot. Prefer discovery over a late immediate read.
+        if (!forceRefresh && (snapshot.incomplete || !waitForReady) &&
+            entry.snapshotEpoch === epoch && entry.snapshot && !entry.snapshot.incomplete) return entry.snapshot;
+        entry.snapshot = snapshot;
+        entry.snapshotEpoch = startEpoch;
+        entry.snapshotVersion = `${startEpoch}:${++snapshotSeq}`;
         return snapshot;
       })
       .finally(() => {
-        if (entry.pending?.promise === promise) entry.pending = undefined;
+        activeRequests.delete(controller);
+        if (entry[slot]?.controller === controller) entry[slot] = undefined;
+      })
+      .catch(error => {
+        if (disposed || !controller.signal.aborted) throw error;
+        // A same-epoch force refresh takes over ordinary reads. Invalidated callers
+        // can finish independently, without committing a snapshot for the new epoch.
+        if (entry.pending?.epoch === startEpoch) return entry.pending.promise;
+        return entry.snapshot ?? { fetchedAt: "", providers: [] };
       });
-    entry.pending = { epoch: startEpoch, forceRefresh, promise };
+    entry[slot] = { epoch: startEpoch, forceRefresh, controller, promise };
     return promise;
   }
 
   async function ensureFreshDetailed(
-    paseo: HostPaseoApi, { cwd, timeoutMs = 2000 }: { cwd?: string; timeoutMs?: number } = {},
+    paseo: HostPaseoApi, { cwd, timeoutMs = 6000, waitForReady = true }: ReadOptions = {},
   ): Promise<Required<ProviderCatalogReadResult>> {
+    const deadline = performance.now() + timeoutMs;
     const key = normalizeCwd(cwd) ?? "*";
-    const pending = refresh(paseo, { cwd }).catch(() => undefined);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<undefined>((resolve) => {
-      timer = setTimeout(() => resolve(undefined), timeoutMs);
-    });
-    try {
-      await Promise.race([pending, timeout]);
-      // A newer request may have committed while this read was blocked, even across epochs.
-      const current = entries.get(key);
-      if (current?.snapshot && current.snapshotEpoch === epoch) {
-        const committed = current.snapshot;
-        const committedEpoch = epoch;
-        const committedVersion = current.snapshotVersion ?? null;
-        return trackedRead({
-          providers: committed.providers,
-          get fresh() { return isCurrentSnapshot(key, committed, committedEpoch); },
-          get version() { return this.fresh ? committedVersion : null; },
-          get unchanged() { return this.fresh; },
-        });
-      }
-
-      const baselineEpoch = epoch;
-      const baselineSnapshot = current?.snapshot;
-      const baselineSnapshotEpoch = current?.snapshotEpoch;
-      return trackedRead({
-        providers: baselineSnapshot?.providers ?? [],
-        fresh: false,
-        version: null,
-        get unchanged() {
-          const latest = entries.get(key);
-          return epoch === baselineEpoch && latest?.snapshot === baselineSnapshot &&
-            latest?.snapshotEpoch === baselineSnapshotEpoch;
-        },
-      });
-    } finally {
-      clearTimeout(timer);
+    const slot = waitForReady ? "pending" : "immediate";
+    for (let attempt = 0; attempt < 3 && !disposed; attempt++) {
+      const startEpoch = epoch;
+      // A superseded request follows its same-epoch successor. Bound only this reader.
+      const pending = refresh(paseo, { cwd, waitForReady }).catch(() => null);
+      const entry = entries.get(key);
+      if (!entry?.[slot]) break;
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) break;
+      const result = await readCatalogWithinBudget(() => pending, remaining);
+      // A new epoch may only have an immediate loading snapshot. Let refresh check completeness.
+      if (result === undefined || epoch === startEpoch || entries.get(key) !== entry || performance.now() >= deadline) break;
     }
+    // A newer request may have committed while this read was blocked, even across epochs.
+    const current = entries.get(key);
+    if (current?.snapshot && current.snapshotEpoch === epoch) {
+      const committed = current.snapshot;
+      const committedEpoch = epoch;
+      const committedVersion = current.snapshotVersion ?? null;
+      return trackedRead({
+        providers: committed.providers,
+        get fresh() { return isCurrentSnapshot(key, committed, committedEpoch); },
+        get version() { return this.fresh ? committedVersion : null; },
+        get unchanged() { return this.fresh; },
+      });
+    }
+
+    const baselineEpoch = epoch;
+    const baselineSnapshot = current?.snapshot;
+    const baselineSnapshotEpoch = current?.snapshotEpoch;
+    return trackedRead({
+      providers: baselineSnapshot?.providers ?? [],
+      fresh: false,
+      version: null,
+      get unchanged() {
+        const latest = entries.get(key);
+        return epoch === baselineEpoch && latest?.snapshot === baselineSnapshot &&
+          latest?.snapshotEpoch === baselineSnapshotEpoch;
+      },
+    });
   }
 
   return {
@@ -138,8 +184,19 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
     refresh,
     async refreshDetailed(paseo, options) {
       const key = normalizeCwd(options?.cwd) ?? "*";
-      const startEpoch = epoch;
-      const snapshot = await refresh(paseo, options);
+      let startEpoch = epoch;
+      const pending = refresh(paseo, options);
+      const entry = entries.get(key);
+      let snapshot = await pending;
+      // The initial settings read can race discovery. A forced RPC describes its own refresh.
+      if (!disposed && !options?.forceRefresh && startEpoch !== epoch && entries.get(key) === entry) {
+        startEpoch = epoch;
+        // Keep the first response as stale data if the host goes offline during recovery.
+        snapshot = await refresh(paseo, options).catch(error => {
+          if (disposed) throw error;
+          return snapshot;
+        });
+      }
       const isCurrent = () => isCurrentSnapshot(key, snapshot, startEpoch);
       const version = entries.get(key)?.snapshotVersion ?? null;
       return {
@@ -154,6 +211,10 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
     },
     bind,
     dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const controller of activeRequests) controller.abort();
+      activeRequests.clear();
       epoch++;
       entries.clear();
       const remove = unsubscribe;

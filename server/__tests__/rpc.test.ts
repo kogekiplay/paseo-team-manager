@@ -16,7 +16,7 @@ import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { createRosterHistory } from "../roster-history.ts";
-import { handlePreviewCommanderPrompt, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
+import { fetchProviderCatalogSnapshot, handlePreviewCommanderPrompt, handleProviderControls, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
 import { createRosterTool } from "../tools.ts";
 import { commanderSnapshot, notifications } from "./test-helpers.ts";
 
@@ -502,6 +502,177 @@ function swarmCatalogHost() {
   return host;
 }
 
+test("discovery failures fall back to a second snapshot or the initial ready providers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const host = swarmCatalogHost();
+  const loading = { ...swarmCatalog[1], status: "loading" as const };
+  let reads = 0;
+  host.read = async () => {
+    reads++;
+    if (reads === 2) return [swarmCatalog[0]];
+    if (reads === 4) throw new Error("snapshot unavailable");
+    return [swarmCatalog[0], loading];
+  };
+  let waits = 0;
+  host.paseo.providers.waitForReady = async () => {
+    if (++waits === 1) throw new Error("discovery failed");
+    return new Promise<never>(() => {});
+  };
+  const read = () => fetchProviderCatalogSnapshot(host.paseo, { cwd, waitReadyTimeoutMs: 5 });
+  const recovered = await read();
+  assert.deepEqual(recovered.providers.map(item => item.provider), ["codex"]);
+  const pending = read();
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(5);
+  const fallback = await pending;
+  assert.equal(reads, 4);
+  assert.equal(waits, 2);
+  assert.partialDeepStrictEqual(fallback.providers[0], { provider: "codex", status: "ready", models: swarmCatalog[0].models });
+  assert.equal(fallback.providers[1].status, "loading");
+});
+
+test("catalog skips discovery for legacy hosts, disabled providers and zero wait budgets", async () => {
+  const host = swarmCatalogHost();
+  const loading = { ...swarmCatalog[0], status: "loading" as const };
+  host.read = async () => [loading];
+  assert.equal((await fetchProviderCatalogSnapshot(host.paseo)).providers[0].status, "loading");
+  let waits = 0;
+  host.paseo.providers.waitForReady = async () => { waits++; throw new Error("unexpected wait"); };
+  await fetchProviderCatalogSnapshot(host.paseo, { waitReadyTimeoutMs: 0 });
+  host.read = async () => [{ ...loading, enabled: false }];
+  await fetchProviderCatalogSnapshot(host.paseo);
+  assert.equal(waits, 0);
+});
+
+test("an already aborted catalog read never calls the provider host", async (t) => {
+  const { paseo } = swarmCatalogHost();
+  const refresh = t.mock.method(paseo.providers, "refresh");
+  const snapshot = t.mock.method(paseo.providers, "snapshot");
+  const controller = new AbortController();
+  controller.abort();
+  for (const force of [true, false]) {
+    await assert.rejects(fetchProviderCatalogSnapshot(paseo, { refresh: force, signal: controller.signal }), { name: "AbortError" });
+  }
+  assert.equal(refresh.mock.callCount(), 0);
+  assert.equal(snapshot.mock.callCount(), 0);
+});
+
+test("hung controls only time out in the catalog and preserve other providers and the independent controls RPC", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const { paseo } = swarmCatalogHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const slow = pauseHostRead();
+  const controls = [{ type: "toggle", key: "plan", label: "Plan", defaultValue: true }];
+  Object.assign(paseo.providers, {
+    listControls: async ({ provider }: { provider: string }) => {
+      if (provider.startsWith("antigravity/")) await slow.wait();
+      return { controls };
+    },
+  });
+  const pending = cache.ensureFreshDetailed(paseo, { cwd });
+  const raw = cache.refresh(paseo, { cwd });
+  await slow.started;
+  const direct = handleProviderControls({ provider: "antigravity", model: "gemini-4-neon", cwd }, paseo, homeDir);
+  t.mock.timers.tick(2500);
+  const read = await pending;
+  assert.equal((await raw).incomplete, true);
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(await raw)), "incomplete"), false);
+  assert.equal(read.fresh, true);
+  assert.deepEqual(read.providers[0].controls, controls);
+  assert.partialDeepStrictEqual(read.providers[1], {
+    provider: "antigravity", models: swarmCatalog[1].models, controls: [], error: "Timed out loading provider controls.",
+  });
+  slow.resume();
+  assert.deepEqual((await direct).controls, controls);
+  assert.deepEqual(cache.getCachedProviders(cwd)[1].controls, []);
+  const recovered = await cache.refreshDetailed(paseo, { cwd });
+  assert.equal(recovered.version, "0:2");
+  assert.equal(read.fresh, false);
+  assert.deepEqual(recovered.providers[1].controls, controls);
+  assert.equal((await cache.refresh(paseo, { cwd })).providers, recovered.providers);
+});
+
+function queueInvalidationHost() {
+  const { paseo, root, invalidate } = swarmCatalogHost();
+  const child = {
+    ...root, id: "child", model: "gpt-6.3-astra",
+    labels: { [PARENT_AGENT_ID_LABEL]: root.id, [LABEL_KEYS.role]: "backend" },
+  };
+  Object.assign(paseo.agents, {
+    list: async () => ({ entries: [{ agent: root }, { agent: child }], pageInfo: { nextCursor: null } }),
+    ref: (id: string) => ({
+      refresh: async () => ({ agent: id === root.id ? root : child }),
+      queue: { list: async () => { invalidate(); return { held: false, items: [] }; } },
+    }),
+  });
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    providers: ["codex"], concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
+  });
+  return { paseo, root, getSettings: () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }) };
+}
+
+test("live roster rechecks scoped Swarm after provider invalidation during the child queue scan", async (t) => {
+  const { paseo, root, getSettings } = queueInvalidationHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const reads = t.mock.method(cache, "ensureFreshDetailed");
+  const tool = createRosterTool(getSettings, homeDir, cache);
+  const result = await tool.execute({}, { notifications, agent: root, paseo, signal: new AbortController().signal });
+  assert.deepEqual(reads.mock.calls.map(call => call.arguments[1]), [{ cwd }, { cwd, timeoutMs: 2000 }]);
+  assert.partialDeepStrictEqual(result.structuredContent, {
+    swarmCapacity: { totalCap: 128, totalRunning: 1, totalAvailableSlots: 127, capacityKnown: true },
+    members: [{ roleId: "backend", maxConcurrency: 128, runningCount: 1, availableSlots: 127 }],
+  });
+  assert.match(result.text ?? "", /Swarm 总并发：运行中 1\/128/);
+  assert.doesNotMatch(result.text ?? "", /暂未生效/);
+});
+
+for (const rpc of [getWorkspaceTeamStateRpc, getRosterCallDetailRpc]) {
+  test(`${rpc.name} recovers scoped capacity after a provider update during queue inspection`, async (t) => {
+    const { paseo, root, getSettings } = queueInvalidationHost();
+    const cache = createProviderCatalogCache(homeDir);
+    t.after(() => cache.dispose());
+    const reads = t.mock.method(cache, "ensureFreshDetailed");
+    const handlers = registeredHandlers(undefined, undefined, getSettings, cache);
+    const result = await handlers.get(rpc.name)!(rpc.input.parse({ agentId, workspaceId: root.workspaceId }), { paseo });
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[1]), [{ cwd }, { cwd, timeoutMs: 2000 }]);
+    const swarmCapacity = { totalCap: 128, totalRunning: 1, totalAvailableSlots: 127, capacityKnown: true };
+    const backend = { roleId: "backend", maxConcurrency: 128, runningCount: 1, availableSlots: 127 };
+    if (rpc === getWorkspaceTeamStateRpc) {
+      assert.partialDeepStrictEqual(getWorkspaceTeamStateRpc.output.parse(result), {
+        catalogFresh: true, catalogVersion: "1:2", swarmCapacity, resolvedMembers: [backend],
+      });
+    } else {
+      assert.partialDeepStrictEqual(getRosterCallDetailRpc.output.parse(result), {
+        source: "live-fallback", snapshot: { swarmCapacity, members: [backend] },
+      });
+    }
+  });
+}
+
+test("the preview rechecks a catalog invalidated between the cache read and prompt rendering", async (t) => {
+  const { paseo, invalidate } = swarmCatalogHost();
+  const cache = createProviderCatalogCache(homeDir);
+  t.after(() => cache.dispose());
+  const original = cache.ensureFreshDetailed;
+  const reads = t.mock.method(cache, "ensureFreshDetailed", async (...[api, options]: Parameters<typeof original>) => {
+    const catalog = await original(api, options);
+    if (!options?.timeoutMs) invalidate();
+    return catalog;
+  });
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    providers: ["codex"], concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
+  });
+  const handlers = registeredHandlers(undefined, undefined, () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }), cache);
+  const result = previewCommanderPromptRpc.output.parse(await handlers.get(previewCommanderPromptRpc.name)!({ cwd }, { paseo }));
+  assert.deepEqual(reads.mock.calls.map(call => call.arguments[1]), [{ cwd }, { cwd, timeoutMs: 2000 }]);
+  assert.partialDeepStrictEqual(result, {
+    catalogFresh: true, catalogVersion: "1:2", resolvedMembers: [{ roleId: "backend", maxConcurrency: 128 }],
+  });
+  assert.match(result.commanderPrompt, /Swarm 已开启（总上限 128，/);
+});
+
 test("catalog and preview RPCs share committed versions across consecutive refreshes in the same millisecond", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse(recordedAt) });
   const { paseo } = swarmCatalogHost();
@@ -520,7 +691,7 @@ test("catalog and preview RPCs share committed versions across consecutive refre
   }
 });
 
-test("catalog and preview RPCs return null versions when their reads are invalidated in flight", async (t) => {
+test("an invalidated forced catalog and a repeatedly invalidated preview return null versions", async (t) => {
   const host = swarmCatalogHost();
   const cache = createProviderCatalogCache(homeDir);
   t.after(() => cache.dispose());
@@ -547,8 +718,12 @@ test("catalog and preview RPCs return null versions when their reads are invalid
   const pendingPreview = handlers.get(previewCommanderPromptRpc.name)!({ cwd }, { paseo: host.paseo });
   await previewScan.started;
   host.invalidate();
+  let retries = 0;
+  host.read = async () => { retries++; host.invalidate(); return swarmCatalog; };
   previewScan.resume();
   const preview = previewCommanderPromptRpc.output.parse(await pendingPreview);
+  // The first read and the single bounded recheck each allow at most three attempts.
+  assert.equal(retries, 5);
   assert.partialDeepStrictEqual(preview, { catalogFresh: false, catalogVersion: null });
 });
 
@@ -608,10 +783,10 @@ test("catalog reads distinguish a cached fallback from the current epoch across 
   assert.deepEqual(await read(1), fallback);
   assert.deepEqual(await cache.ensureFresh(host.paseo, { cwd, timeoutMs: 1 }), initial.providers);
   host.invalidate();
+  host.read = async () => { throw new Error("catalog unavailable"); };
   scan.resume();
   assert.deepEqual(await pending, fallback);
   assert.equal(cache.getCachedProviders(cwd), initial.providers);
-  host.read = async () => { throw new Error("catalog unavailable"); };
   assert.deepEqual(await read(), fallback);
   host.read = async () => [swarmCatalog[1]];
   const recovered = await read();
@@ -809,7 +984,7 @@ test("workspace sync flags compare each child's actual and base plans under its 
   assert.ok(filtered.agents.every(item => !Object.hasOwn(item, "swarmSyncAffected")));
 });
 
-test("workspace plans for every Commander use the final Swarm selection even when catalogs resolve at different times", async () => {
+function workspaceWithTwoParents() {
   const entries = ["first", "second"].flatMap(id => {
     const root = { ...commanderSnapshot(id, `${cwd}/${id}`), model: null, currentModeId: null, updatedAt: recordedAt };
     const child = {
@@ -818,23 +993,95 @@ test("workspace plans for every Commander use the final Swarm selection even whe
     };
     return [{ agent: root }, { agent: child }];
   });
-  const paseo = { agents: { list: async () => ({ entries, pageInfo: { nextCursor: null } }) } } as unknown as HostPaseoApi;
+  const { paseo, invalidate: notify } = swarmCatalogHost();
+  Object.assign(paseo, { agents: { list: async () => ({ entries, pageInfo: { nextCursor: null } }) } });
+  return { paseo, notify };
+}
+
+test("workspace rechecks only stale target and parent directories before planning with the latest Swarm selection", async () => {
+  const { paseo } = workspaceWithTwoParents();
   const scan = pauseHostRead();
+  const reads: [string | undefined, number | undefined][] = [];
+  let epoch = 0;
   let swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: null, providers: ["codex"] });
-  const pending = handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }),
-    homeDir, async (directory) => {
+  const pending = handleWorkspaceTeamState({ workspaceId: "workspace", cwd }, paseo, () => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }),
+    homeDir, async (directory, options) => {
+      reads.push([directory, options?.timeoutMs]);
       if (directory === `${cwd}/second`) await scan.wait();
-      return swarmCatalog;
+      const start = epoch;
+      return { providers: swarmCatalog, get fresh() { return start === epoch; } };
     });
   await scan.started;
+  epoch++;
   swarmMode = { ...swarmMode, providerPolicy: "override" };
   scan.resume();
   const result = getWorkspaceTeamStateRpc.output.parse(await pending);
+  assert.deepEqual(reads, [
+    [cwd, undefined], [`${cwd}/first`, undefined], [`${cwd}/second`, undefined],
+    [cwd, 2000], [`${cwd}/first`, 2000],
+  ]);
+  assert.equal(result.catalogFresh, true);
   assert.equal(result.activeCommanderId, null);
   assert.equal(result.resolvedMembers[1].swarmProviderOverridden, true);
   assert.deepEqual(result.agents.filter(agent => agent.parentAgentId).map(agent => agent.targetProviderModel),
     ["codex/gpt-6.3-astra", "codex/gpt-6.3-astra"]);
 });
+
+for (const outcome of ["recovered", "budget spent", "still stale", "blocked parent"]) {
+  test(`workspace rechecks every parent after a second notification during recovery: ${outcome}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { paseo, notify } = workspaceWithTwoParents();
+    const cache = createProviderCatalogCache(homeDir);
+    t.after(() => cache.dispose());
+    let elapsed = 0;
+    t.mock.method(performance, "now", () => elapsed);
+    t.mock.method(Date, "now", () => Date.parse(recordedAt) - elapsed);
+    const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+      providers: ["codex"], providerPolicy: "override", durationHours: null,
+    });
+    const second = `${cwd}/second`;
+    const scan = pauseHostRead();
+    const recovery = pauseHostRead();
+    const reads: [string | undefined, number][] = [];
+    const pending = handleWorkspaceTeamState({ workspaceId: "workspace", cwd }, paseo,
+      { ...DEFAULT_TEAM_SETTINGS, swarmMode }, homeDir, async (dir, options) => {
+        if (!options?.timeoutMs) {
+          if (dir === second) await scan.wait();
+        } else {
+          reads.push([dir, options.timeoutMs]);
+          if (dir !== second) await recovery.wait();
+          else if (outcome === "still stale") return { providers: swarmCatalog, fresh: false };
+          else if (outcome === "blocked parent") return new Promise<never>(() => {});
+        }
+        return cache.ensureFreshDetailed(paseo, { cwd: dir, ...options });
+      });
+    await scan.started;
+    await new Promise(resolve => setImmediate(resolve));
+    notify();
+    scan.resume();
+    await recovery.started;
+    assert.deepEqual(reads, [[cwd, 2000], [`${cwd}/first`, 2000]]);
+    elapsed = outcome === "budget spent" ? 2000 : 750;
+    notify();
+    recovery.resume();
+    if (outcome === "blocked parent") {
+      await new Promise(resolve => setImmediate(resolve));
+      elapsed = 2000;
+      t.mock.timers.tick(1250);
+    }
+    const result = getWorkspaceTeamStateRpc.output.parse(await pending);
+    assert.deepEqual(reads.slice(2), outcome === "budget spent" ? [] : [[second, 1250]]);
+    const recovered = outcome === "recovered";
+    assert.equal(result.catalogFresh, recovered);
+    if (recovered) assert.match(result.catalogVersion ?? "", /^2:/);
+    else assert.equal(result.catalogVersion, null);
+    assert.equal(result.resolvedMembers[1].swarmProviderOverridden, recovered ? true : undefined);
+    const children = result.agents.filter(agent => agent.parentAgentId);
+    assert.equal(children.length, 2);
+    assert.deepEqual(children.map(child => child.syncStatus), recovered
+      ? ["replace-provider", "replace-provider"] : ["in-sync", "in-sync"]);
+  });
+}
 
 for (const rpc of [getRosterCallDetailRpc, getWorkspaceTeamStateRpc]) {
   test(`${rpc.name} restores base slots when Swarm is disabled during the last queue read`, async () => {
