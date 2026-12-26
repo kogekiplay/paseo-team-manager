@@ -28,6 +28,7 @@ import {
   areSwarmProviderListsEqual,
   buildCatalogPreviewContextKey,
   buildPanelCatalogScopeKey,
+  buildSwarmHierarchyTree,
   buildSwarmPreviewStateKey,
   buildSwarmProviderOptions,
   commitIndependentSwarmUpdate,
@@ -37,13 +38,17 @@ import {
   deriveLiveSwarmCapacityView,
   derivePanelMemberConcurrencyView,
   deriveRosterTimelineCapacityView,
+  deriveSwarmAuthoritativeCapacityView,
   deriveSwarmBannerView,
   deriveSwarmOverrideResolutionStatus,
+  deriveSwarmRosterProgressPill,
+  deriveSwarmWatchdogBanner,
   evaluatePanelCatalogWorkspaceSync,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   hasStaleSwarmOverrideModels,
   isCatalogVerifiedForSwarm,
+  isConfirmedTeamModeDisabledForScope,
   isLiveFallbackSwarmExpired,
   isPreviewRpcResultFresh,
   isSwarmSnapshotStaleAfterExpiry,
@@ -53,7 +58,10 @@ import {
   planSwarmCountdownSchedule,
   planSwarmExpiryRefreshRetry,
   resolveDisplayedPreviewText,
+  resolveEarliestSwarmExpiryMs,
   resolveEffectivePanelCatalogFresh,
+  resolveEffectivePanelSwarmSource,
+  resolveLiveFallbackSwarmExpiresAtMs,
   resolvePreviewTextForCopy,
   resolveScopedCatalogCwd,
   resolveSwarmTimerTickNowMs,
@@ -63,12 +71,20 @@ import {
   shouldInvalidateClientCatalogFromPreview,
   shouldResetMemberEditorDraft,
   shouldRunSwarmCountdownTimer,
+  shouldSubscribeSwarmUpdates,
   subscribeSwarmVisibilityRefresh,
   SWARM_COUNTDOWN_TICK_MS,
   SWARM_EXPIRY_RETRY_DELAYS_MS,
+  SWARM_PANEL_SUBTABS,
   toggleSwarmProviderSelection,
 } from "../settings-layout-model.ts";
-import type { ProviderCatalogEntry } from "../../shared/contracts.ts";
+import type {
+  ProviderCatalogEntry,
+  RosterSwarmProgress,
+  WorkspaceSwarmBoardSummary,
+  WorkspaceTeamAgent,
+} from "../../shared/contracts.ts";
+import type { SwarmWatchdogSummary } from "../../shared/swarm-watchdog.ts";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
@@ -318,7 +334,7 @@ describe("v0.15.0 Swarm mode view-models, countdown formatting, timer gating, an
     );
     assert.match(
       teamPanelSrc,
-      /shouldRunSwarmCountdownTimer\(\s*swarmBanner,\s*panelVisible,?\s*\)/,
+      /shouldRunSwarmCountdownTimer\(\s*\{\s*active:\s*swarmBanner\.active\s*\|\|\s*confirmedSwarmBannerActive,\s*expiresAt:\s*swarmExpiresAtMs,?\s*\},\s*panelVisible,?\s*\)/,
     );
     assert.match(teamPanelSrc, /planSwarmCountdownSchedule/);
     assert.match(teamPanelSrc, /resolveSwarmTimerTickNowMs/);
@@ -4566,5 +4582,2070 @@ describe("v0.16.0 Swarm provider scope, filter/override view-models, and preview
       rosterSrc,
       /!capacityView\.isCapacityUnknown &&\s*capacityView\.effectiveSwarmCapacity\.capacityKnown/,
     );
+  });
+});
+
+describe("v0.17.0 True Swarm view-models, maxDepth, hierarchy tree, subscription gate, watchdog, capacity, and preview state key", () => {
+  function makeAgent(
+    overrides: Partial<WorkspaceTeamAgent> & { agentId: string },
+  ): WorkspaceTeamAgent {
+    return {
+      title: overrides.agentId,
+      roleId: null,
+      presetId: "default-fullstack",
+      parentAgentId: null,
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      modeId: null,
+      thinkingOptionId: null,
+      status: "running",
+      isCommander: false,
+      background: false,
+      updatedAt: "2026-12-27T00:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function makeBoard(
+    overrides: Partial<WorkspaceSwarmBoardSummary> = {},
+  ): WorkspaceSwarmBoardSummary {
+    return {
+      runId: "run-1",
+      generation: 1,
+      status: "active",
+      revision: 4,
+      maxDepth: 2,
+      authoritativeCapacity: {
+        totalCap: 16,
+        totalRunning: 5,
+        totalStandby: 2,
+        totalReserved: 3,
+        totalPendingWakeup: 1,
+        totalAvailableSlots: 7,
+        capacityKnown: true,
+        overSubscribedBy: 0,
+        byRole: {
+          backend: {
+            roleId: "backend",
+            effectiveCap: 8,
+            running: 3,
+            reserved: 2,
+            available: 3,
+          },
+        },
+      },
+      counts: {
+        total: 6,
+        pending: 1,
+        claimed: 1,
+        inProgress: 2,
+        blocked: 1,
+        done: 1,
+        failed: 0,
+        cancelled: 0,
+      },
+      tasks: [],
+      recentMessages: [],
+      watchdog: {
+        evaluatedAtMs: 1_700_000_100_000,
+        warnings: [],
+        warningCount: 0,
+        errorCount: 0,
+        nextDeadlineMs: null,
+        bottleneckReason: "none",
+        recommendedAction: "none",
+      },
+      ...overrides,
+    };
+  }
+
+  it("propagates maxDepth through deriveSwarmBannerView with safe default fallback and preserves active/expired windows on patch", () => {
+    const now = 1_700_000_000_000;
+    assert.equal(deriveSwarmBannerView(undefined, now).maxDepth, 2);
+
+    const activeDepth2 = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      maxDepth: 2,
+      nowMs: now,
+    });
+    assert.equal(deriveSwarmBannerView(activeDepth2, now + 60_000).maxDepth, 2);
+
+    // Patching maxDepth while active keeps original expiresAt intact
+    const switchedToDepth1 = applySwarmModePatch(
+      activeDepth2,
+      { maxDepth: 1 },
+      now + 60_000,
+    );
+    const viewDepth1 = deriveSwarmBannerView(switchedToDepth1, now + 60_000);
+    assert.equal(viewDepth1.maxDepth, 1);
+    assert.equal(viewDepth1.expiresAt, activeDepth2.expiresAt);
+    assert.equal(viewDepth1.active, true);
+
+    // Patching maxDepth while expired does not revive the window
+    const expiredPatched = applySwarmModePatch(
+      activeDepth2,
+      { maxDepth: 1 },
+      now + 6 * 3_600_000 + 1_000,
+    );
+    const expiredView = deriveSwarmBannerView(
+      expiredPatched,
+      now + 6 * 3_600_000 + 1_000,
+    );
+    assert.equal(expiredView.active, false);
+    assert.equal(expiredView.expired, true);
+    assert.equal(expiredView.maxDepth, 1);
+
+    // Legacy server summary missing maxDepth safely falls back to 2
+    const legacyManualSummary = {
+      ...toSwarmModeSummary(resolveSwarmModeState(undefined, now)),
+      enabled: true,
+      active: true,
+      expired: false,
+      durationHours: null,
+      expiresAt: null,
+      remainingMs: null,
+    } as Record<string, unknown>;
+    delete legacyManualSummary.maxDepth;
+    assert.equal(
+      deriveSwarmBannerView(
+        legacyManualSummary as unknown as Parameters<typeof deriveSwarmBannerView>[0],
+        now,
+      ).maxDepth,
+      2,
+    );
+  });
+
+  it("builds deterministic 0/1/2-level Swarm hierarchy trees with task links, orphans, cycles, and depth overflow", () => {
+    assert.deepEqual([...SWARM_PANEL_SUBTABS], ["tree", "tasks", "feed"]);
+
+    const board = makeBoard({
+      tasks: [
+        {
+          taskId: "t-lead",
+          parentTaskId: null,
+          roleId: "backend",
+          title: "Backend API",
+          status: "in_progress",
+          ownerAgentId: "lead-1",
+          ownerRoleId: "backend",
+          dependsOn: [],
+          isolation: "worktree",
+          workspaceId: "ws-wt-1",
+          branchName: "swarm/backend-api",
+          allowLeadSpawn: true,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_010_000,
+          version: 2,
+        },
+        {
+          taskId: "t-helper",
+          parentTaskId: "t-lead",
+          roleId: "backend",
+          title: "Schema tests",
+          status: "in_progress",
+          ownerAgentId: "helper-1",
+          ownerRoleId: "backend",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: "ws-wt-1",
+          branchName: null,
+          allowLeadSpawn: false,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_020_000,
+          version: 2,
+        },
+      ],
+    });
+
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "cmd-root",
+        isCommander: true,
+        sessionKind: "root-commander",
+        swarmDepth: 0,
+        swarmRoleKind: "commander",
+      }),
+      makeAgent({
+        agentId: "worker-1",
+        roleId: "frontend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "worker",
+        swarmPendingWakeup: true,
+        swarmWorktreeBranch: "swarm/ui",
+      }),
+      makeAgent({
+        agentId: "lead-1",
+        roleId: "backend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "lead",
+        swarmTaskId: "t-lead",
+      }),
+      makeAgent({
+        agentId: "helper-1",
+        roleId: "backend",
+        parentAgentId: "lead-1",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+        swarmTaskId: "t-helper",
+      }),
+      // Depth-3 overflow node (child of depth-2 helper)
+      makeAgent({
+        agentId: "overflow-1",
+        roleId: "qa",
+        parentAgentId: "helper-1",
+        swarmRootCommanderId: "cmd-root",
+      }),
+      // Orphan node whose parent does not exist in snapshot
+      makeAgent({
+        agentId: "orphan-1",
+        roleId: "reviewer",
+        parentAgentId: "missing-parent",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+      }),
+      // Cyclic pair still belonging to root via swarmRootCommanderId -> safely classified as orphans
+      makeAgent({
+        agentId: "cycle-a",
+        roleId: "explorer",
+        parentAgentId: "cycle-b",
+        swarmRootCommanderId: "cmd-root",
+      }),
+      makeAgent({
+        agentId: "cycle-b",
+        roleId: "explorer",
+        parentAgentId: "cycle-a",
+        swarmRootCommanderId: "cmd-root",
+      }),
+      // Unrelated commander & child must be excluded
+      makeAgent({
+        agentId: "other-cmd",
+        isCommander: true,
+        sessionKind: "root-commander",
+      }),
+      makeAgent({
+        agentId: "other-worker",
+        roleId: "backend",
+        parentAgentId: "other-cmd",
+        swarmRootCommanderId: "other-cmd",
+      }),
+    ];
+
+    const tree = buildSwarmHierarchyTree(agents, "cmd-root", board);
+    assert.equal(tree.rootCommanderId, "cmd-root");
+    assert.equal(tree.root?.agentId, "cmd-root");
+    assert.equal(tree.root?.roleKind, "commander");
+    assert.equal(tree.root?.depth, 0);
+
+    // Leads sort before Workers deterministically
+    assert.deepEqual(
+      tree.directNodes.map((n) => [n.agentId, n.roleKind, n.depth]),
+      [
+        ["lead-1", "lead", 1],
+        ["worker-1", "worker", 1],
+      ],
+    );
+    const leadNode = tree.directNodes[0]!;
+    assert.equal(leadNode.swarmTaskId, "t-lead");
+    assert.equal(leadNode.task?.title, "Backend API");
+    assert.equal(leadNode.swarmWorktreeBranch, "swarm/backend-api");
+    assert.equal(leadNode.children.length, 1);
+    assert.equal(leadNode.children[0]?.agentId, "helper-1");
+    assert.equal(leadNode.children[0]?.roleKind, "helper");
+    assert.equal(leadNode.children[0]?.depth, 2);
+    assert.equal(leadNode.children[0]?.task?.taskId, "t-helper");
+
+    const workerNode = tree.directNodes[1]!;
+    assert.equal(workerNode.swarmPendingWakeup, true);
+    assert.equal(workerNode.swarmWorktreeBranch, "swarm/ui");
+
+    assert.deepEqual(
+      tree.overflowNodes.map((n) => [n.agentId, n.isDepthOverflow, n.depth]),
+      [["overflow-1", true, 2]],
+    );
+    assert.deepEqual(
+      tree.orphanNodes.map((n) => n.agentId).sort(),
+      ["cycle-a", "cycle-b", "orphan-1"],
+    );
+    assert.equal(
+      tree.orphanNodes.every((n) => n.isOrphan),
+      true,
+    );
+    assert.equal(tree.leadCount, 1);
+    assert.equal(tree.helperCount, 2);
+    assert.equal(tree.totalAgents, 8);
+
+    // Empty root returns empty tree safely
+    const emptyTree = buildSwarmHierarchyTree(agents, null, board);
+    assert.equal(emptyTree.root, null);
+    assert.equal(emptyTree.totalAgents, 0);
+  });
+
+  it("strictly gates Swarm real-time updates subscription on enabled, active, visibility, and workspaceId (zero subscriptions when inactive/expired)", () => {
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+      }),
+      true,
+    );
+    // Fix #3 (#3 P1-4): when Swarm is off/expired, NEVER sustain subscription even if board is active/draining
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        swarmBoardStatus: "active",
+        hasActiveSwarmBoard: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        swarmBoardStatus: "draining",
+        hasActiveSwarmBoard: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        swarmBoardStatus: "completed",
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+      }),
+      false,
+    );
+    // Off, hidden, or empty workspace MUST return false (zero subscriptions)
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: false,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: false,
+        workspaceId: "ws-1",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "   ",
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+      }),
+      false,
+    );
+  });
+
+  it("derives compact Watchdog banner with severity, bottleneck, and top 3 prioritized warnings", () => {
+    const emptyBanner = deriveSwarmWatchdogBanner(null);
+    assert.equal(emptyBanner.visible, false);
+    assert.equal(emptyBanner.severity, "none");
+    assert.equal(emptyBanner.topWarnings.length, 0);
+
+    const watchdog: SwarmWatchdogSummary = {
+      evaluatedAtMs: 1_700_001_500_000,
+      warnings: [
+        {
+          id: "awaiting_dependency:t-1",
+          kind: "awaiting_dependency",
+          severity: "info",
+          taskId: "t-1",
+          sinceMs: 1_700_000_000_000,
+          elapsedMs: 1_500_000,
+          detailCode: "awaiting_dependency",
+        },
+        {
+          id: "progress_stale:t-2",
+          kind: "progress_stale",
+          severity: "warn",
+          taskId: "t-2",
+          sinceMs: 1_700_000_900_000,
+          elapsedMs: 600_000,
+          detailCode: "progress_stale",
+        },
+        {
+          id: "reservation_timeout:d-1",
+          kind: "reservation_timeout",
+          severity: "warn",
+          dispatchId: "d-1",
+          sinceMs: 1_700_001_300_000,
+          elapsedMs: 200_000,
+          detailCode: "reservation_timeout",
+        },
+        {
+          id: "suspected_stall:t-3",
+          kind: "suspected_stall",
+          severity: "error",
+          taskId: "t-3",
+          sinceMs: 1_700_000_100_000,
+          elapsedMs: 1_400_000,
+          detailCode: "suspected_stall",
+        },
+      ],
+      warningCount: 2,
+      errorCount: 1,
+      nextDeadlineMs: null,
+      bottleneckReason: "dependency_wait",
+      recommendedAction: "inspect_stall",
+    };
+
+    const banner = deriveSwarmWatchdogBanner(watchdog);
+    assert.equal(banner.visible, true);
+    assert.equal(banner.severity, "error");
+    assert.equal(banner.warningCount, 2);
+    assert.equal(banner.errorCount, 1);
+    assert.equal(banner.bottleneck, "dependency_wait");
+    assert.equal(banner.topWarnings.length, 3);
+    assert.deepEqual(
+      banner.topWarnings.map((w) => w.id),
+      [
+        "suspected_stall:t-3",
+        "progress_stale:t-2",
+        "reservation_timeout:d-1",
+      ],
+    );
+
+    const warnOnly = deriveSwarmWatchdogBanner({
+      ...watchdog,
+      warnings: watchdog.warnings.filter((w) => w.severity === "warn"),
+      warningCount: 2,
+      errorCount: 0,
+      bottleneckReason: "capacity_limit",
+    });
+    assert.equal(warnOnly.severity, "warn");
+    assert.equal(warnOnly.hasSnapshotCorrupt, false);
+  });
+
+  it("prefers authoritative board capacity and falls back cleanly when board is absent", () => {
+    const board = makeBoard({
+      authoritativeCapacity: {
+        totalCap: 16,
+        totalRunning: 18,
+        totalStandby: 1,
+        totalReserved: 2,
+        totalPendingWakeup: 1,
+        totalAvailableSlots: 0,
+        capacityKnown: true,
+        overSubscribedBy: 2,
+        byRole: {},
+      },
+    });
+    const fallback = {
+      totalCap: 16,
+      totalRunning: 4,
+      totalIdle: 2,
+      totalAvailableSlots: 12,
+      capacityKnown: true,
+    };
+
+    const authoritativeView = deriveSwarmAuthoritativeCapacityView(
+      board,
+      fallback,
+    );
+    assert.notEqual(authoritativeView, null);
+    assert.equal(authoritativeView!.source, "authoritative");
+    assert.equal(authoritativeView!.isEstimated, false);
+    assert.equal(authoritativeView!.totalRunning, 18);
+    assert.equal(authoritativeView!.totalReserved, 2);
+    assert.equal(authoritativeView!.totalPendingWakeup, 1);
+    assert.equal(authoritativeView!.totalAvailableSlots, 0);
+    assert.equal(authoritativeView!.overSubscribed, true);
+    assert.equal(authoritativeView!.overSubscribedBy, 2);
+
+    // Fix #2 (#3 P1-3): non-authoritative fallback MUST mark isEstimated: true and NEVER fake unknown reserved as 0
+    const fallbackView = deriveSwarmAuthoritativeCapacityView(null, fallback);
+    assert.notEqual(fallbackView, null);
+    assert.equal(fallbackView!.source, "fallback");
+    assert.equal(fallbackView!.isEstimated, true);
+    assert.equal(fallbackView!.totalRunning, 4);
+    assert.equal(fallbackView!.totalReserved, null);
+    assert.equal(fallbackView!.totalPendingWakeup, null);
+    assert.equal(fallbackView!.totalAvailableSlots, 12);
+    assert.equal(fallbackView!.overSubscribed, false);
+
+    // Authoritative SwarmCapacitySummary (authoritative: true) is treated as authoritative without board
+    const authoritativeSummaryView = deriveSwarmAuthoritativeCapacityView(null, {
+      totalCap: 8,
+      totalRunning: 7,
+      totalIdle: 0,
+      totalAvailableSlots: 0,
+      capacityKnown: true,
+      reservedCount: 1,
+      pendingWakeupCount: 0,
+      authoritative: true,
+    });
+    assert.notEqual(authoritativeSummaryView, null);
+    assert.equal(authoritativeSummaryView!.source, "authoritative");
+    assert.equal(authoritativeSummaryView!.isEstimated, false);
+    assert.equal(authoritativeSummaryView!.totalReserved, 1);
+    assert.equal(authoritativeSummaryView!.totalPendingWakeup, 0);
+    assert.equal(authoritativeSummaryView!.totalAvailableSlots, 0);
+
+    assert.equal(deriveSwarmAuthoritativeCapacityView(null, null), null);
+  });
+
+  it("Fix Wave 5C: unifies authoritative capacity across top bar, role cards, and Swarm section (#3 P1-3)", () => {
+    const t0 = 1_700_000_000_000;
+    const liveSwarm = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        concurrencyMode: "target",
+        targetConcurrency: 8,
+        durationHours: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+    const board = makeBoard({
+      authoritativeCapacity: {
+        totalCap: 8,
+        totalRunning: 7,
+        totalStandby: 1,
+        totalReserved: 1,
+        totalPendingWakeup: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: true,
+        overSubscribedBy: 0,
+        byRole: {
+          backend: {
+            roleId: "backend",
+            effectiveCap: 8,
+            running: 3,
+            reserved: 1,
+            available: 0,
+          },
+        },
+      },
+    });
+    const serverSwarmCapacity = {
+      totalCap: 8,
+      totalRunning: 7,
+      totalIdle: 1,
+      totalAvailableSlots: 0,
+      capacityKnown: true,
+      reservedCount: 1,
+      pendingWakeupCount: 0,
+      authoritative: true,
+    };
+
+    const topBarFromBoard = deriveLiveSwarmCapacityView({
+      liveSwarm,
+      resolvedMembers: [{ provider: "claude", swarmProviderVerified: true }],
+      authoritativeCapacity: board.authoritativeCapacity,
+      serverSwarmCapacity,
+      serverMembersHaveCapacity: true,
+      commanderTeamChildren: [],
+    });
+    const swarmSectionView = deriveSwarmAuthoritativeCapacityView(
+      board,
+      topBarFromBoard,
+    );
+    assert.equal(topBarFromBoard?.totalRunning, 7);
+    assert.equal(topBarFromBoard?.reservedCount, 1);
+    assert.equal(topBarFromBoard?.totalAvailableSlots, 0);
+    assert.equal(topBarFromBoard?.authoritative, true);
+    assert.equal(
+      topBarFromBoard?.totalAvailableSlots,
+      swarmSectionView?.totalAvailableSlots,
+    );
+
+    // Even without board, authoritative serverSwarmCapacity keeps availableSlots=0 (does not recompute 8-7=1)
+    const topBarFromSummary = deriveLiveSwarmCapacityView({
+      liveSwarm,
+      resolvedMembers: [{ provider: "claude", swarmProviderVerified: true }],
+      serverSwarmCapacity,
+      serverMembersHaveCapacity: true,
+      commanderTeamChildren: [],
+    });
+    assert.equal(topBarFromSummary?.totalAvailableSlots, 0);
+    assert.equal(topBarFromSummary?.reservedCount, 1);
+    assert.equal(topBarFromSummary?.authoritative, true);
+
+    // Role card reflects authoritative byRole reserved & availableSlots=0
+    const roleCardView = derivePanelMemberConcurrencyView({
+      member: { maxConcurrency: 2, roleId: "backend" },
+      roleId: "backend",
+      resolved: { provider: "claude", swarmProviderVerified: true, maxConcurrency: 8 },
+      swarm: liveSwarm,
+      liveSwarmCapacity: topBarFromBoard,
+      authoritativeCapacity: board.authoritativeCapacity,
+      serverSwarm: toSwarmModeSummary(liveSwarm),
+      serverSwarmCapacity,
+    });
+    assert.equal(roleCardView.runningCount, 3);
+    assert.equal(roleCardView.reservedCount, 1);
+    assert.equal(roleCardView.availableSlots, 0);
+    assert.equal(roleCardView.isAtCapacity, true);
+  });
+
+  it("Fix Wave 5C: enforces strict server-bound hierarchy roles, nested-commander boundaries, and maxDepth=1 retention (#3 P2-2)", () => {
+    const board = makeBoard({
+      runId: "run-strict",
+      maxDepth: 1, // lowered after helper was already spawned
+      tasks: [
+        {
+          taskId: "t-lead",
+          parentTaskId: null,
+          roleId: "backend",
+          title: "Lead task",
+          status: "in_progress",
+          ownerAgentId: "lead-by-task",
+          ownerRoleId: "backend",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: true,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_010_000,
+          version: 1,
+        },
+        {
+          taskId: "t-helper",
+          parentTaskId: "t-lead",
+          roleId: "backend",
+          title: "Bound helper task",
+          status: "in_progress",
+          ownerAgentId: "helper-by-task",
+          ownerRoleId: "backend",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: false,
+          waitingOn: "awaiting_contract",
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_020_000,
+          version: 1,
+        },
+      ],
+    });
+
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "cmd-root",
+        isCommander: true,
+        sessionKind: "root-commander",
+        swarmDepth: 0,
+        swarmRoleKind: "commander",
+      }),
+      // Independent nested commander carrying conflicting swarmRootCommanderId -> MUST be excluded!
+      makeAgent({
+        agentId: "nested-cmd",
+        isCommander: true,
+        sessionKind: "nested-commander",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+      }),
+      makeAgent({
+        agentId: "nested-cmd-child",
+        roleId: "qa",
+        parentAgentId: "nested-cmd",
+        swarmRootCommanderId: "cmd-root",
+      }),
+      // Explicit worker with an unbound ordinary child session -> MUST stay "worker", child MUST NOT be "helper"
+      makeAgent({
+        agentId: "worker-explicit",
+        roleId: "frontend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "worker",
+        swarmWaitingOn: "contract_ready",
+      }),
+      makeAgent({
+        agentId: "unbound-child",
+        roleId: "frontend",
+        parentAgentId: "worker-explicit",
+      }),
+      // Direct node promoted to lead via allowLeadSpawn board task, with a validly bound helper retained even at maxDepth=1
+      makeAgent({
+        agentId: "lead-by-task",
+        roleId: "backend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmTaskId: "t-lead",
+      }),
+      makeAgent({
+        agentId: "helper-by-task",
+        roleId: "backend",
+        parentAgentId: "lead-by-task",
+        swarmRootCommanderId: "cmd-root",
+        swarmRunId: "run-strict",
+        swarmTaskId: "t-helper",
+      }),
+    ];
+
+    const tree = buildSwarmHierarchyTree(agents, "cmd-root", board);
+    // Nested commander and its child are completely excluded
+    const allIds = [
+      tree.root?.agentId,
+      ...tree.directNodes.map((n) => n.agentId),
+      ...tree.directNodes.flatMap((n) => n.children.map((c) => c.agentId)),
+      ...tree.orphanNodes.map((n) => n.agentId),
+      ...tree.overflowNodes.map((n) => n.agentId),
+    ].filter(Boolean);
+    assert.equal(allIds.includes("nested-cmd"), false);
+    assert.equal(allIds.includes("nested-cmd-child"), false);
+    assert.equal(allIds.includes("unbound-child"), false);
+    // Wave 7C (P2-2): nested-cmd-child MUST be strictly excluded even with conflicting swarmRootCommanderId
+    assert.equal(
+      tree.orphanNodes.some((n) => n.agentId === "nested-cmd-child"),
+      false,
+    );
+
+    const workerNode = tree.directNodes.find(
+      (n) => n.agentId === "worker-explicit",
+    );
+    assert.ok(workerNode);
+    assert.equal(workerNode.roleKind, "worker");
+    assert.equal(workerNode.children.length, 0);
+    assert.equal(workerNode.swarmWaitingOn, "contract_ready");
+
+    const leadNode = tree.directNodes.find(
+      (n) => n.agentId === "lead-by-task",
+    );
+    assert.ok(leadNode);
+    assert.equal(leadNode.roleKind, "lead");
+    // Validly bound helper remains visible even though board.maxDepth was lowered to 1
+    assert.deepEqual(
+      leadNode.children.map((c) => [c.agentId, c.roleKind, c.swarmWaitingOn]),
+      [["helper-by-task", "helper", "awaiting_contract"]],
+    );
+  });
+
+  it("Fix Wave 5C: resolves live-fallback expiry timer for multiplier mode swarmProgress without swarmCapacity (#3 P2-4)", () => {
+    const expiresAt = "2026-12-27T04:00:00.000Z";
+    const expectedMs = Date.parse(expiresAt);
+    assert.equal(
+      resolveLiveFallbackSwarmExpiresAtMs({
+        source: "live-fallback",
+        snapshot: {
+          swarmExpiresAt: expiresAt,
+          swarmProgress: {
+            runId: "run-mult",
+            revision: 3,
+            status: "active",
+            leadCount: 1,
+            helperCount: 2,
+            totalTasks: 5,
+            pendingTasks: 1,
+            activeTasks: 2,
+            blockedTasks: 0,
+            doneTasks: 2,
+            failedTasks: 0,
+            reservedCount: 1,
+            warningCount: 0,
+            errorCount: 0,
+            bottleneckReason: "none",
+          },
+        },
+      }),
+      expectedMs,
+    );
+    // Embedded snapshot or snapshot with neither swarmCapacity nor swarmProgress returns null
+    assert.equal(
+      resolveLiveFallbackSwarmExpiresAtMs({
+        source: "embedded",
+        snapshot: { swarmExpiresAt: expiresAt, swarmProgress: null },
+      }),
+      null,
+    );
+    assert.equal(
+      resolveLiveFallbackSwarmExpiresAtMs({
+        source: "live-fallback",
+        snapshot: { swarmExpiresAt: expiresAt },
+      }),
+      null,
+    );
+  });
+
+  it("derives compact roster progress pill view from RosterSwarmProgress", () => {
+    assert.equal(deriveSwarmRosterProgressPill(null), null);
+    assert.equal(deriveSwarmRosterProgressPill(undefined), null);
+
+    const progress: RosterSwarmProgress = {
+      runId: "run-9",
+      revision: 12,
+      status: "active",
+      leadCount: 2,
+      helperCount: 3,
+      totalTasks: 10,
+      pendingTasks: 2,
+      activeTasks: 4,
+      blockedTasks: 1,
+      doneTasks: 3,
+      failedTasks: 0,
+      reservedCount: 2,
+      warningCount: 1,
+      errorCount: 0,
+      bottleneckReason: "capacity_limit",
+    };
+    const pill = deriveSwarmRosterProgressPill(progress);
+    assert.notEqual(pill, null);
+    assert.equal(pill!.total, 10);
+    assert.equal(pill!.done, 3);
+    assert.equal(pill!.inProgress, 4);
+    assert.equal(pill!.blocked, 1);
+    assert.equal(pill!.reserved, 2);
+    assert.equal(pill!.alertCount, 1);
+    assert.equal(pill!.severity, "warn");
+    assert.equal(pill!.bottleneck, "capacity_limit");
+  });
+
+  it("incorporates maxDepth, roleId, and swarmRoleKind into buildSwarmPreviewStateKey and acceptPreviewRpcResult", () => {
+    const t0 = 1_700_000_000_000;
+    const depth2State = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        durationHours: 2,
+        maxDepth: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+    const depth1State = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        durationHours: 2,
+        maxDepth: 1,
+        nowMs: t0,
+      }),
+      t0,
+    );
+
+    const keyDepth2 = buildSwarmPreviewStateKey(depth2State);
+    const keyDepth1 = buildSwarmPreviewStateKey(depth1State);
+    assert.notEqual(keyDepth2, keyDepth1);
+    assert.equal(JSON.parse(keyDepth2).at(-1), "120");
+    assert.equal(JSON.parse(keyDepth1).at(-1), "120");
+
+    // Distinct keys for roleId & swarmRoleKind (worker vs lead vs helper at depth 2)
+    const workerKey = buildSwarmPreviewStateKey(depth2State, {
+      roleId: "backend",
+      swarmRoleKind: "worker",
+    });
+    const leadKey = buildSwarmPreviewStateKey(depth2State, {
+      roleId: "backend",
+      swarmRoleKind: "lead",
+    });
+    const helperKey = buildSwarmPreviewStateKey(depth2State, {
+      roleId: "backend",
+      swarmRoleKind: "helper",
+    });
+    assert.notEqual(workerKey, leadKey);
+    assert.notEqual(leadKey, helperKey);
+    assert.notEqual(workerKey, keyDepth2);
+
+    // At depth 1, lead/helper clamp to worker so cache key stays aligned
+    const depth1LeadKey = buildSwarmPreviewStateKey(depth1State, {
+      roleId: "backend",
+      swarmRoleKind: "lead",
+    });
+    const depth1WorkerKey = buildSwarmPreviewStateKey(depth1State, {
+      roleId: "backend",
+      swarmRoleKind: "worker",
+    });
+    assert.equal(depth1LeadKey, depth1WorkerKey);
+
+    // acceptPreviewRpcResult returns rolePrompt for role previews and rejects maxDepth mismatch
+    const acceptedLead = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: "cmd prompt",
+        rolePrompt: "lead role prompt",
+        swarmMode: toSwarmModeSummary(depth2State),
+      },
+      expectedStateKey: leadKey,
+      roleId: "backend",
+      swarmRoleKind: "lead",
+    });
+    assert.equal(acceptedLead?.text, "lead role prompt");
+
+    const rejectedWrongDepth = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: "cmd prompt",
+        rolePrompt: "depth1 prompt",
+        swarmMode: toSwarmModeSummary(depth1State),
+      },
+      expectedStateKey: leadKey,
+      roleId: "backend",
+      swarmRoleKind: "lead",
+    });
+    assert.equal(rejectedWrongDepth, null);
+  });
+
+  it("verifies v0.17.0 SwarmModeCard maxDepth UI, settings-screen role preview wiring, and OVERVIEW compliance", () => {
+    const swarmCardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-mode-card.tsx"),
+      "utf8",
+    );
+    assert.match(swarmCardSrc, /SWARM_MAX_DEPTH_VALUES/);
+    assert.match(swarmCardSrc, /settings\.swarm\.maxDepthLabel/);
+    assert.match(swarmCardSrc, /onPatch\(\{\s*maxDepth:\s*option\.id\s*\}\)/);
+    assert.equal(swarmCardSrc.includes("setInterval"), false);
+
+    const settingsScreenSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "settings-screen.tsx"),
+      "utf8",
+    );
+    assert.match(settingsScreenSrc, /buildSubagentRolePrompt/);
+    assert.match(settingsScreenSrc, /swarmRoleKind/);
+    assert.match(settingsScreenSrc, /settings\.swarm\.previewRoleKindLabel/);
+
+    const enOverview = fs.readFileSync(
+      path.join(REPO_ROOT, "OVERVIEW.md"),
+      "utf8",
+    );
+    const zhOverview = fs.readFileSync(
+      path.join(REPO_ROOT, "OVERVIEW.zh-CN.md"),
+      "utf8",
+    );
+    assert.equal(enOverview.includes("—"), false, "OVERVIEW.md must have zero em-dashes");
+    assert.match(enOverview, /v0\.17\.0/);
+    assert.match(enOverview, /True Swarm/);
+    assert.match(enOverview, /maxDepth/);
+    assert.match(enOverview, /Depth 1 previews Worker/);
+    assert.match(enOverview, /Depth 2 additionally supports previewing Lead/);
+    assert.match(zhOverview, /v0\.17\.0/);
+    assert.match(zhOverview, /True Swarm/);
+    assert.match(zhOverview, /maxDepth/);
+    assert.match(zhOverview, /Depth 1.*Worker/);
+    assert.match(zhOverview, /Depth 2.*Lead.*Helper/);
+    for (const doc of [enOverview, zhOverview]) {
+      assert.equal(/paseo plugin install|npm install/i.test(doc), false);
+    }
+  });
+
+  it("Wave 7C (P1-2): supports multiplier-mode authoritative totalCap while preserving null unknown reserved on non-authoritative fallback", () => {
+    const t0 = 1_700_000_000_000;
+    const activeMultiplier = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        concurrencyMode: "multiplier",
+        multiplier: 3,
+        durationHours: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+    const board = makeBoard({
+      authoritativeCapacity: {
+        totalCap: 12,
+        totalRunning: 5,
+        totalStandby: 1,
+        totalReserved: 2,
+        totalPendingWakeup: 1,
+        totalAvailableSlots: 4,
+        capacityKnown: true,
+        overSubscribedBy: 0,
+        byRole: {},
+      },
+    });
+
+    // Multiplier mode with authoritativeCapacity uses authoritative totalCap instead of returning null
+    const fromBoard = deriveLiveSwarmCapacityView({
+      liveSwarm: activeMultiplier,
+      resolvedMembers: [{ provider: "claude", swarmProviderVerified: true }],
+      authoritativeCapacity: board.authoritativeCapacity,
+      serverMembersHaveCapacity: true,
+      commanderTeamChildren: [],
+    });
+    assert.deepEqual(fromBoard, {
+      totalCap: 12,
+      totalRunning: 5,
+      totalIdle: 1,
+      totalAvailableSlots: 4,
+      capacityKnown: true,
+      reservedCount: 2,
+      pendingWakeupCount: 1,
+      authoritative: true,
+    });
+
+    // Multiplier mode with authoritative serverSwarmCapacity also succeeds
+    const fromAuthSummary = deriveLiveSwarmCapacityView({
+      liveSwarm: activeMultiplier,
+      resolvedMembers: [{ provider: "claude", swarmProviderVerified: true }],
+      serverSwarmCapacity: {
+        totalCap: 12,
+        totalRunning: 5,
+        totalIdle: 1,
+        totalAvailableSlots: 4,
+        capacityKnown: true,
+        reservedCount: 2,
+        pendingWakeupCount: 1,
+        authoritative: true,
+      },
+      serverMembersHaveCapacity: true,
+      commanderTeamChildren: [],
+    });
+    assert.equal(fromAuthSummary?.totalCap, 12);
+    assert.equal(fromAuthSummary?.totalRunning, 5);
+    assert.equal(fromAuthSummary?.authoritative, true);
+
+    // Non-authoritative fallback keeps unknown reserved/pendingWakeup strictly null (never faked as 0)
+    const nonAuthView = deriveSwarmAuthoritativeCapacityView(null, {
+      totalCap: 12,
+      totalRunning: 5,
+      totalIdle: 1,
+      totalAvailableSlots: 7,
+      capacityKnown: true,
+    });
+    assert.equal(nonAuthView?.isEstimated, true);
+    assert.equal(nonAuthView?.totalReserved, null);
+    assert.equal(nonAuthView?.totalPendingWakeup, null);
+  });
+
+  it("Wave 7C (P1-3): confirmed disabled/expired settings immediately veto stale scopedState.swarmMode and subscription", () => {
+    const t0 = 1_700_000_000_000;
+    const staleActiveServerSwarm = toSwarmModeSummary(
+      resolveSwarmModeState(
+        buildSwarmModeTogglePatch(undefined, true, {
+          durationHours: 2,
+          nowMs: t0,
+        }),
+        t0,
+      ),
+    );
+    const confirmedDisabled = buildSwarmModeTogglePatch(undefined, false, {
+      nowMs: t0 + 1000,
+    });
+    const confirmedExpired = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 2,
+      nowMs: t0,
+    });
+
+    // 1. Confirmed disabled settings veto stale active scopedState.swarmMode
+    const effectiveDisabled = resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: staleActiveServerSwarm,
+      confirmedSwarmMode: confirmedDisabled,
+      nowMs: t0 + 1000,
+    });
+    assert.equal(deriveSwarmBannerView(effectiveDisabled, t0 + 1000).active, false);
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedSwarmMode: confirmedDisabled,
+        nowMs: t0 + 1000,
+      }),
+      false,
+    );
+
+    // 2. Locally expired confirmed settings veto stale active scopedState.swarmMode
+    const afterExpiry = t0 + 2 * 3_600_000 + 1;
+    const effectiveExpired = resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: staleActiveServerSwarm,
+      confirmedSwarmMode: confirmedExpired,
+      nowMs: afterExpiry,
+    });
+    assert.equal(deriveSwarmBannerView(effectiveExpired, afterExpiry).active, false);
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedSwarmMode: confirmedExpired,
+        nowMs: afterExpiry,
+      }),
+      false,
+    );
+
+    // 3. Confirmed global enabled === false immediately vetoes subscription
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: false,
+      }),
+      false,
+    );
+  });
+
+  it("Wave 7C (P2-2): explicit server roleKind wins over allowLeadSpawn, nested-commander descendants excluded, historical done task ignored for unbound helpers", () => {
+    const board = makeBoard({
+      runId: "run-p22",
+      tasks: [
+        {
+          taskId: "t-allow-lead",
+          parentTaskId: null,
+          roleId: "frontend",
+          title: "Explicit worker task with allowLeadSpawn",
+          status: "in_progress",
+          ownerAgentId: "worker-explicit-role",
+          ownerRoleId: "frontend",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: true,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_010_000,
+          version: 1,
+        },
+        {
+          taskId: "t-historical-done",
+          parentTaskId: "t-allow-lead",
+          roleId: "qa",
+          title: "Completed historical task",
+          status: "done",
+          ownerAgentId: "unbound-historical-depth3",
+          ownerRoleId: "qa",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: false,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_005_000,
+          version: 1,
+        },
+        {
+          taskId: "t-historical-done-d2",
+          parentTaskId: "t-allow-lead",
+          roleId: "qa",
+          title: "Completed historical depth2 task",
+          status: "done",
+          ownerAgentId: "unbound-historical-depth2",
+          ownerRoleId: "qa",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: false,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_005_000,
+          version: 1,
+        },
+      ],
+    });
+
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "cmd-root",
+        isCommander: true,
+        sessionKind: "root-commander",
+        swarmDepth: 0,
+        swarmRoleKind: "commander",
+      }),
+      // Explicit server "worker" must NEVER be relabeled "lead" despite task.allowLeadSpawn === true
+      makeAgent({
+        agentId: "worker-explicit-role",
+        roleId: "frontend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "worker",
+        swarmTaskId: "t-allow-lead",
+      }),
+      // Depth-2 bound helper under worker-explicit-role
+      makeAgent({
+        agentId: "bound-helper-d2",
+        roleId: "backend",
+        parentAgentId: "worker-explicit-role",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+      }),
+      // Unbound depth-2 descendant carrying ONLY historical completed task ownership -> MUST NOT be counted as helper
+      makeAgent({
+        agentId: "unbound-historical-depth2",
+        roleId: "qa",
+        parentAgentId: "worker-explicit-role",
+      }),
+      // Unbound depth-3 descendant carrying ONLY historical completed task ownership -> MUST NOT be counted in overflowNodes
+      makeAgent({
+        agentId: "unbound-historical-depth3",
+        roleId: "qa",
+        parentAgentId: "bound-helper-d2",
+      }),
+      // Independent nested commander + deep descendants carrying conflicting swarmRootCommanderId -> ALL strictly excluded (never orphans or overflow)
+      makeAgent({
+        agentId: "nested-cmd",
+        isCommander: true,
+        sessionKind: "nested-commander",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+      }),
+      makeAgent({
+        agentId: "nested-child",
+        roleId: "backend",
+        parentAgentId: "nested-cmd",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+      }),
+      makeAgent({
+        agentId: "nested-grandchild-overflow",
+        roleId: "qa",
+        parentAgentId: "nested-child",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 3,
+      }),
+    ];
+
+    const tree = buildSwarmHierarchyTree(agents, "cmd-root", board);
+    const workerNode = tree.directNodes.find(
+      (n) => n.agentId === "worker-explicit-role",
+    );
+    assert.ok(workerNode);
+    assert.equal(workerNode.roleKind, "worker");
+    assert.deepEqual(
+      workerNode.children.map((c) => c.agentId),
+      ["bound-helper-d2"],
+    );
+
+    const allIds = [
+      tree.root?.agentId,
+      ...tree.directNodes.map((n) => n.agentId),
+      ...tree.directNodes.flatMap((n) => n.children.map((c) => c.agentId)),
+      ...tree.orphanNodes.map((n) => n.agentId),
+      ...tree.overflowNodes.map((n) => n.agentId),
+    ].filter(Boolean);
+    assert.equal(allIds.includes("nested-cmd"), false);
+    assert.equal(allIds.includes("nested-child"), false);
+    assert.equal(allIds.includes("nested-grandchild-overflow"), false);
+    assert.equal(allIds.includes("unbound-historical-depth2"), false);
+    assert.equal(allIds.includes("unbound-historical-depth3"), false);
+    assert.equal(tree.orphanNodes.length, 0);
+    assert.equal(tree.overflowNodes.length, 0);
+  });
+
+  it("Wave 7C (P2-3): Watchdog banner stays visible for EVERY non-none bottleneck even with zero warnings", () => {
+    const nonNoneBottlenecks = [
+      "insufficient_tasks",
+      "dependency_wait",
+      "capacity_limit",
+      "provider_scope",
+      "permission_wait",
+      "desktop_lock",
+      "snapshot_corrupt",
+      "draining",
+    ] as const;
+
+    for (const bottleneckReason of nonNoneBottlenecks) {
+      const banner = deriveSwarmWatchdogBanner({
+        evaluatedAtMs: 1_700_000_000_000,
+        warnings: [],
+        warningCount: 0,
+        errorCount: 0,
+        nextDeadlineMs: null,
+        bottleneckReason,
+        recommendedAction: "none",
+      });
+      assert.equal(
+        banner.visible,
+        true,
+        `Expected visible banner for zero-warning bottleneck ${bottleneckReason}`,
+      );
+      assert.equal(banner.bottleneck, bottleneckReason);
+    }
+
+    const cleanNone = deriveSwarmWatchdogBanner({
+      evaluatedAtMs: 1_700_000_000_000,
+      warnings: [],
+      warningCount: 0,
+      errorCount: 0,
+      nextDeadlineMs: null,
+      bottleneckReason: "none",
+      recommendedAction: "none",
+    });
+    assert.equal(cleanNone.visible, false);
+  });
+
+  it("Wave 9C (P1-2): unifies top badge, role card, and SwarmPanelSection capacity when authoritative board cap (8) differs from stale workspace target (16)", () => {
+    const t0 = 1_700_000_000_000;
+    const staleTarget16 = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        concurrencyMode: "target",
+        targetConcurrency: 16,
+        durationHours: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+    const authoritativeBoardCap8 = makeBoard({
+      runId: "run-cap-8",
+      generation: 1,
+      revision: 4,
+      authoritativeCapacity: {
+        totalCap: 8,
+        totalRunning: 6,
+        totalStandby: 0,
+        totalReserved: 2,
+        totalPendingWakeup: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: true,
+        overSubscribedBy: 0,
+        byRole: {
+          frontend: {
+            roleId: "frontend",
+            effectiveCap: 8,
+            running: 6,
+            reserved: 2,
+            available: 0,
+          },
+        },
+      },
+    });
+
+    // 1. Top total concurrency badge reads authoritative cap 8 / running 6 / reserved 2 / available 0
+    const topCapacity = deriveLiveSwarmCapacityView({
+      liveSwarm: staleTarget16,
+      resolvedMembers: [{ provider: "claude", swarmProviderVerified: true }],
+      authoritativeCapacity: authoritativeBoardCap8.authoritativeCapacity,
+      serverSwarmCapacity: {
+        totalCap: 16,
+        totalRunning: 6,
+        totalIdle: 0,
+        totalAvailableSlots: 10,
+        capacityKnown: true,
+      },
+      serverMembersHaveCapacity: true,
+      commanderTeamChildren: [],
+    });
+    assert.deepEqual(topCapacity, {
+      totalCap: 8,
+      totalRunning: 6,
+      totalIdle: 0,
+      totalAvailableSlots: 0,
+      capacityKnown: true,
+      reservedCount: 2,
+      pendingWakeupCount: 0,
+      authoritative: true,
+    });
+
+    // 2. Role card reads authoritative effectiveCap 8 (NEVER cap 16 while marked full!)
+    const roleCard = derivePanelMemberConcurrencyView({
+      member: { maxConcurrency: 2, provider: "claude", roleId: "frontend" },
+      roleId: "frontend",
+      resolved: {
+        provider: "claude",
+        swarmProviderVerified: true,
+        baseMaxConcurrency: 2,
+        maxConcurrency: 16,
+        runningCount: 6,
+        idleCount: 0,
+        availableSlots: 10,
+      },
+      swarm: staleTarget16,
+      liveSwarmCapacity: topCapacity,
+      authoritativeCapacity: authoritativeBoardCap8.authoritativeCapacity,
+      serverSwarm: toSwarmModeSummary(staleTarget16),
+      serverSwarmCapacity: {
+        totalCap: 16,
+        totalRunning: 6,
+        totalIdle: 0,
+        totalAvailableSlots: 10,
+        capacityKnown: true,
+      },
+    });
+    assert.equal(roleCard.effectiveMaxConcurrency, 8);
+    assert.equal(roleCard.runningCount, 6);
+    assert.equal(roleCard.reservedCount, 2);
+    assert.equal(roleCard.availableSlots, 0);
+    assert.equal(roleCard.isAtCapacity, true);
+
+    // 3. SwarmPanelSection capacity bar matches top badge and role card 100%
+    const panelBar = deriveSwarmAuthoritativeCapacityView(
+      authoritativeBoardCap8,
+      topCapacity,
+    );
+    assert.equal(panelBar?.totalCap, 8);
+    assert.equal(panelBar?.totalRunning, 6);
+    assert.equal(panelBar?.totalReserved, 2);
+    assert.equal(panelBar?.totalAvailableSlots, 0);
+    assert.equal(panelBar?.isEstimated, false);
+  });
+
+  it("Wave 9C (P1-3): independently schedules confirmedSwarmMode.expiresAt and immediately vetoes subscription on confirmed workspace/session Team Off", () => {
+    const t0 = 1_700_000_000_000;
+    const manualServerSwarm = toSwarmModeSummary(
+      resolveSwarmModeState(
+        buildSwarmModeTogglePatch(undefined, true, {
+          durationHours: null,
+          nowMs: t0,
+        }),
+        t0,
+      ),
+    );
+    const confirmed2hSwarm = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 2,
+      nowMs: t0,
+    });
+    const expected2hExpiry = t0 + 2 * 3_600_000;
+
+    // Even when scoped server state is manual (expiresAt: null), confirmed 2h expiry schedules independently!
+    assert.equal(manualServerSwarm.expiresAt, null);
+    assert.equal(
+      resolveEarliestSwarmExpiryMs(
+        [manualServerSwarm, confirmed2hSwarm],
+        t0 + 1000,
+      ),
+      expected2hExpiry,
+    );
+
+    // When both have finite expiries, earliest wins
+    const confirmed6hSwarm = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      nowMs: t0,
+    });
+    assert.equal(
+      resolveEarliestSwarmExpiryMs(
+        [confirmed6hSwarm, confirmed2hSwarm],
+        t0 + 1000,
+      ),
+      expected2hExpiry,
+    );
+
+    // Scope-level Team Off precedence (session > workspace > global)
+    assert.equal(
+      isConfirmedTeamModeDisabledForScope({
+        confirmedGlobalEnabled: true,
+        confirmedWorkspaceEnabled: false,
+        confirmedSessionEnabled: null,
+      }),
+      true,
+    );
+    assert.equal(
+      isConfirmedTeamModeDisabledForScope({
+        confirmedGlobalEnabled: true,
+        confirmedWorkspaceEnabled: true,
+        confirmedSessionEnabled: false,
+      }),
+      true,
+    );
+    // Global Team Off ALWAYS takes precedence over workspace On and session On (shared/policy.ts:174)
+    assert.equal(
+      isConfirmedTeamModeDisabledForScope({
+        confirmedGlobalEnabled: false,
+        confirmedWorkspaceEnabled: false,
+        confirmedSessionEnabled: true,
+      }),
+      true,
+    );
+    assert.equal(
+      isConfirmedTeamModeDisabledForScope({
+        confirmedGlobalEnabled: false,
+        confirmedWorkspaceEnabled: true,
+        confirmedSessionEnabled: true,
+      }),
+      true,
+    );
+    // When global is On, session On overrides workspace Off (shared/policy.ts:176-177)
+    assert.equal(
+      isConfirmedTeamModeDisabledForScope({
+        confirmedGlobalEnabled: true,
+        confirmedWorkspaceEnabled: false,
+        confirmedSessionEnabled: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: false,
+        confirmedWorkspaceEnabled: true,
+        confirmedSessionEnabled: true,
+      }),
+      false,
+    );
+
+    // Workspace-level confirmed Team Off immediately vetoes subscription
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedWorkspaceEnabled: false,
+        confirmedSessionEnabled: null,
+      }),
+      false,
+    );
+    // Session-level confirmed Team Off immediately vetoes subscription
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedWorkspaceEnabled: true,
+        confirmedSessionEnabled: false,
+      }),
+      false,
+    );
+    // Explicit confirmedScopedTeamDisabled flag immediately vetoes subscription
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedScopedTeamDisabled: true,
+      }),
+      false,
+    );
+
+    // Verify client/team-panel.tsx wires resolveEarliestSwarmExpiryMs & confirmedScopedTeamDisabled
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+    assert.match(teamPanelSrc, /resolveEarliestSwarmExpiryMs/);
+    assert.match(teamPanelSrc, /isConfirmedTeamModeDisabledForScope/);
+    assert.match(teamPanelSrc, /confirmedScopedTeamDisabled/);
+    assert.match(teamPanelSrc, /confirmedSessionOverrideByAgent/);
+  });
+
+  it("Wave 9C (P2-2): verifies current run membership before applying explicit helper roleKind or swarmPendingWakeup", () => {
+    const currentBoard = makeBoard({
+      runId: "run-2",
+      generation: 2,
+      tasks: [
+        {
+          taskId: "t-lead-run2",
+          parentTaskId: null,
+          roleId: "frontend",
+          title: "Run 2 lead task",
+          status: "in_progress",
+          ownerAgentId: "lead-1",
+          ownerRoleId: "frontend",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: true,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_020_000,
+          version: 1,
+        },
+      ],
+    });
+
+    const staleGenHelper = {
+      ...makeAgent({
+        agentId: "helper-stale-gen",
+        roleId: "qa",
+        parentAgentId: "lead-1",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+        swarmRunId: "run-2",
+        swarmPendingWakeup: true,
+      }),
+      swarmGeneration: 1,
+    } as WorkspaceTeamAgent;
+
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "cmd-root",
+        isCommander: true,
+        sessionKind: "root-commander",
+        swarmDepth: 0,
+        swarmRoleKind: "commander",
+      }),
+      makeAgent({
+        agentId: "lead-1",
+        roleId: "frontend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "lead",
+        swarmRunId: "run-2",
+        swarmTaskId: "t-lead-run2",
+      }),
+      // Reused direct worker still carrying stale run-1 swarmPendingWakeup -> wakeup MUST be cleared in run-2
+      makeAgent({
+        agentId: "worker-reused",
+        roleId: "backend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "worker",
+        swarmRunId: "run-1",
+        swarmPendingWakeup: true,
+      }),
+      // Current run-2 helper -> MUST be included
+      makeAgent({
+        agentId: "helper-run2-active",
+        roleId: "qa",
+        parentAgentId: "lead-1",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+        swarmRunId: "run-2",
+        swarmPendingWakeup: true,
+      }),
+      // Stale run-1 helper with explicit swarmRoleKind="helper" and swarmPendingWakeup=true -> MUST be excluded!
+      makeAgent({
+        agentId: "helper-run1-stale",
+        roleId: "qa",
+        parentAgentId: "lead-1",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+        swarmRunId: "run-1",
+        swarmPendingWakeup: true,
+      }),
+      // Stale generation helper -> MUST be excluded!
+      staleGenHelper,
+      // Stale orphan helper from run-1 -> MUST NOT enter orphanNodes!
+      makeAgent({
+        agentId: "helper-run1-orphan",
+        roleId: "qa",
+        parentAgentId: "missing-lead",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+        swarmRunId: "run-1",
+      }),
+    ];
+
+    const tree = buildSwarmHierarchyTree(agents, "cmd-root", currentBoard);
+    const leadNode = tree.directNodes.find((n) => n.agentId === "lead-1");
+    assert.ok(leadNode);
+    assert.deepEqual(
+      leadNode.children.map((c) => c.agentId),
+      ["helper-run2-active"],
+    );
+    assert.equal(leadNode.children[0]?.swarmPendingWakeup, true);
+
+    const reusedWorker = tree.directNodes.find(
+      (n) => n.agentId === "worker-reused",
+    );
+    assert.ok(reusedWorker);
+    assert.equal(reusedWorker.swarmPendingWakeup, false);
+
+    const allIds = [
+      tree.root?.agentId,
+      ...tree.directNodes.map((n) => n.agentId),
+      ...tree.directNodes.flatMap((n) => n.children.map((c) => c.agentId)),
+      ...tree.orphanNodes.map((n) => n.agentId),
+      ...tree.overflowNodes.map((n) => n.agentId),
+    ].filter(Boolean);
+    assert.equal(allIds.includes("helper-run1-stale"), false);
+    assert.equal(allIds.includes("helper-stale-gen"), false);
+    assert.equal(allIds.includes("helper-run1-orphan"), false);
+    assert.equal(tree.helperCount, 1);
+  });
+
+  it("Wave 10C (P1-2): confirmed extension (2h -> 6h) keeps subscription active past stale 2h snapshot and schedules 6h deadline", () => {
+    const t0 = 1_700_000_000_000;
+    const stale2hServer = toSwarmModeSummary(
+      resolveSwarmModeState(
+        buildSwarmModeTogglePatch(undefined, true, {
+          durationHours: 2,
+          nowMs: t0,
+        }),
+        t0,
+      ),
+    );
+    const confirmed6h = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      nowMs: t0,
+    });
+    const afterOld2h = t0 + 2 * 3_600_000 + 5_000;
+    const expected6hExpiry = t0 + 6 * 3_600_000;
+
+    // 1. Confirmed 6h settings override expired 2h server snapshot
+    const effectiveSource = resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: stale2hServer,
+      confirmedSwarmMode: confirmed6h,
+      nowMs: afterOld2h,
+    });
+    const banner = deriveSwarmBannerView(effectiveSource, afterOld2h);
+    assert.equal(banner.active, true);
+    assert.equal(banner.expiresAt, expected6hExpiry);
+
+    // 2. Subscription stays enabled even if caller passes stale swarmActive: false from expired 2h snapshot
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: confirmed6h,
+        nowMs: afterOld2h,
+      }),
+      true,
+    );
+
+    // 3. Countdown scheduler skips elapsed 2h timestamp and schedules the future 6h deadline (NOT stuck on refresh_now)
+    const nextExpiry = resolveEarliestSwarmExpiryMs(
+      [stale2hServer, confirmed6h],
+      afterOld2h,
+    );
+    assert.equal(nextExpiry, expected6hExpiry);
+    const plan = planSwarmCountdownSchedule({
+      active: true,
+      expiresAt: nextExpiry,
+      isVisible: true,
+      nowMs: afterOld2h,
+    });
+    assert.equal(plan.action, "schedule");
+    assert.ok(plan.delayMs !== null && plan.delayMs > 0);
+  });
+
+  it("Wave 10C (P2-2): role card is NOT falsely marked at capacity when authoritative capacityKnown === false (available=0 fail-closed)", () => {
+    const t0 = 1_700_000_000_000;
+    const member = {
+      id: "m-be",
+      roleId: "backend",
+      name: "Backend",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      maxConcurrency: 2,
+      responsibilities: "Backend work",
+    };
+    const activeSwarm = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        concurrencyMode: "target",
+        targetConcurrency: 8,
+        durationHours: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+
+    const view = derivePanelMemberConcurrencyView({
+      member,
+      roleId: "backend",
+      swarm: activeSwarm,
+      authoritativeCapacity: {
+        totalCap: 8,
+        totalRunning: 1,
+        totalStandby: 0,
+        totalReserved: 0,
+        totalPendingWakeup: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+        overSubscribedBy: 0,
+        byRole: {
+          backend: {
+            roleId: "backend",
+            running: 1,
+            reserved: 0,
+            available: 0,
+            effectiveCap: 8,
+          },
+        },
+      },
+      panelCatalogFresh: true,
+    });
+    assert.equal(view.runningCount, 1);
+    assert.equal(view.effectiveMaxConcurrency, 8);
+    assert.equal(view.reservedCount, 0);
+    assert.equal(view.availableSlots, undefined);
+    assert.equal(view.isAtCapacity, false);
+  });
+
+  it("Wave 10C (P2-3): recovers current-run task from board.tasks without leaking stale run-1 swarmTaskId or swarmPendingWakeup", () => {
+    const boardRun2 = makeBoard({
+      runId: "run-2",
+      generation: 2,
+      tasks: [
+        {
+          taskId: "t-run2-active",
+          parentTaskId: null,
+          roleId: "frontend",
+          title: "Run 2 active work",
+          status: "in_progress",
+          ownerAgentId: "reused-direct",
+          ownerRoleId: "frontend",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: "feat/run2",
+          allowLeadSpawn: false,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_020_000,
+          version: 1,
+        },
+        {
+          taskId: "t-run2-helper",
+          parentTaskId: "t-run2-active",
+          roleId: "qa",
+          title: "Run 2 helper task",
+          status: "in_progress",
+          ownerAgentId: "reused-helper-with-run2-task",
+          ownerRoleId: "qa",
+          dependsOn: [],
+          isolation: "inherit",
+          workspaceId: null,
+          branchName: null,
+          allowLeadSpawn: false,
+          waitingOn: null,
+          integrationStatus: "none",
+          updatedAtMs: 1_700_000_020_000,
+          version: 1,
+        },
+      ],
+    });
+
+    const agents: WorkspaceTeamAgent[] = [
+      makeAgent({
+        agentId: "cmd-root",
+        isCommander: true,
+        sessionKind: "root-commander",
+        swarmDepth: 0,
+        swarmRoleKind: "commander",
+      }),
+      // Stale agent row from run-1 that NOW owns t-run2-active in boardRun2
+      makeAgent({
+        agentId: "reused-direct",
+        roleId: "frontend",
+        parentAgentId: "cmd-root",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 1,
+        swarmRoleKind: "lead",
+        swarmRunId: "run-1",
+        swarmTaskId: "t-run1-stale",
+        swarmPendingWakeup: true,
+        swarmWaitingOn: "stale-blocker",
+      }),
+      // Depth-2 helper with stale run-1 metadata that owns active task t-run2-helper in boardRun2
+      makeAgent({
+        agentId: "reused-helper-with-run2-task",
+        roleId: "qa",
+        parentAgentId: "reused-direct",
+        swarmRootCommanderId: "cmd-root",
+        swarmDepth: 2,
+        swarmRoleKind: "helper",
+        swarmRunId: "run-1",
+        swarmTaskId: "t-run1-old-helper",
+        swarmPendingWakeup: true,
+      }),
+    ];
+
+    const tree = buildSwarmHierarchyTree(agents, "cmd-root", boardRun2);
+    const direct = tree.directNodes.find((n) => n.agentId === "reused-direct");
+    assert.ok(direct);
+    // Task recovered from boardRun2, while stale run-1 metadata is NEVER leaked
+    assert.equal(direct.task?.taskId, "t-run2-active");
+    assert.equal(direct.swarmTaskId, "t-run2-active");
+    assert.equal(direct.swarmPendingWakeup, false);
+    assert.equal(direct.swarmWaitingOn, null);
+    assert.equal(direct.roleKind, "worker");
+
+    assert.equal(direct.children.length, 1);
+    const helper = direct.children[0]!;
+    assert.equal(helper.agentId, "reused-helper-with-run2-task");
+    assert.equal(helper.task?.taskId, "t-run2-helper");
+    assert.equal(helper.swarmTaskId, "t-run2-helper");
+    assert.equal(helper.swarmPendingWakeup, false);
+  });
+
+  it("Wave 10C (P2-4): bilingual Overview documents accurately report 8 watchdog bottleneck causes with zero em-dashes in OVERVIEW.md", () => {
+    const enOverview = fs.readFileSync(
+      path.join(REPO_ROOT, "OVERVIEW.md"),
+      "utf8",
+    );
+    const zhOverview = fs.readFileSync(
+      path.join(REPO_ROOT, "OVERVIEW.zh-CN.md"),
+      "utf8",
+    );
+    assert.equal(enOverview.includes("—"), false);
+    assert.match(enOverview, /8 bottleneck causes/);
+    assert.equal(enOverview.includes("9 bottleneck causes"), false);
+    assert.match(zhOverview, /8 类瓶颈原因/);
+    assert.equal(zhOverview.includes("9 类瓶颈原因"), false);
+  });
+
+  it("Wave 11C (P2-1): unifies top bar and capacity bar to unknown cap (null) when newer authoritative board has totalCap === null despite stale workspace cap 8", () => {
+    const t0 = 1_700_000_000_000;
+    const activeTarget8 = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        concurrencyMode: "target",
+        targetConcurrency: 8,
+        durationHours: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+    const boardWithNullCap = makeBoard({
+      authoritativeCapacity: {
+        totalCap: null,
+        totalRunning: 2,
+        totalStandby: 1,
+        totalReserved: 1,
+        totalPendingWakeup: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+        overSubscribedBy: 0,
+        byRole: {},
+      },
+    });
+    const staleServerCap8 = {
+      totalCap: 8,
+      totalRunning: 2,
+      totalIdle: 1,
+      totalAvailableSlots: 6,
+      capacityKnown: true,
+      authoritative: true,
+    };
+
+    const topProjection = deriveLiveSwarmCapacityView({
+      liveSwarm: activeTarget8,
+      resolvedMembers: [{ provider: "claude", swarmProviderVerified: true }],
+      authoritativeCapacity: boardWithNullCap.authoritativeCapacity,
+      serverSwarmCapacity: staleServerCap8,
+      serverMembersHaveCapacity: true,
+      commanderTeamChildren: [],
+    });
+    const barProjection = deriveSwarmAuthoritativeCapacityView(
+      boardWithNullCap,
+      topProjection,
+    );
+
+    // Top projection MUST NOT fabricate totalCap: 8 from stale liveSwarm / serverSwarmCapacity
+    assert.equal(topProjection, null);
+    // Capacity bar projection agrees: totalCap is strictly null (unknown)
+    assert.notEqual(barProjection, null);
+    assert.equal(barProjection!.totalCap, null);
+    assert.equal(barProjection!.capacityKnown, false);
+  });
+
+  it("Wave 11C (P2-2): capacityKnown === false suppresses 0-free and false full state even when role is missing from byRole or only total summary exists", () => {
+    const t0 = 1_700_000_000_000;
+    const member = {
+      id: "m-fe",
+      roleId: "frontend",
+      name: "Frontend",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      maxConcurrency: 2,
+      responsibilities: "Frontend work",
+    };
+    const activeTarget8 = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        concurrencyMode: "target",
+        targetConcurrency: 8,
+        durationHours: 2,
+        nowMs: t0,
+      }),
+      t0,
+    );
+    const resolvedWithZeroFailClosed = {
+      roleId: "frontend",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      status: "configured" as const,
+      configuredProvider: "antigravity",
+      configuredModel: "gemini-4-neon",
+      poolModels: [],
+      maxConcurrency: 8,
+      runningCount: 1,
+      idleCount: 0,
+      availableSlots: 0,
+    };
+
+    // Case A: authoritativeCapacity.capacityKnown === false and role NOT in byRole
+    const missingFromByRole = derivePanelMemberConcurrencyView({
+      member,
+      roleId: "frontend",
+      resolved: resolvedWithZeroFailClosed,
+      swarm: activeTarget8,
+      authoritativeCapacity: {
+        totalCap: 8,
+        totalRunning: 1,
+        totalStandby: 0,
+        totalReserved: 0,
+        totalPendingWakeup: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+        overSubscribedBy: 0,
+        byRole: {},
+      },
+      panelCatalogFresh: true,
+    });
+    assert.equal(missingFromByRole.runningCount, 1);
+    assert.equal(missingFromByRole.effectiveMaxConcurrency, 8);
+    assert.equal(missingFromByRole.availableSlots, undefined);
+    assert.equal(missingFromByRole.isAtCapacity, false);
+
+    // Case B: No authoritativeCapacity, only liveSwarmCapacity summary with capacityKnown === false
+    const totalOnlyUnknown = derivePanelMemberConcurrencyView({
+      member,
+      roleId: "frontend",
+      resolved: resolvedWithZeroFailClosed,
+      swarm: activeTarget8,
+      liveSwarmCapacity: {
+        totalCap: 8,
+        totalRunning: 1,
+        totalIdle: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+        authoritative: true,
+      },
+      panelCatalogFresh: true,
+    });
+    assert.equal(totalOnlyUnknown.runningCount, 1);
+    assert.equal(totalOnlyUnknown.effectiveMaxConcurrency, 8);
+    assert.equal(totalOnlyUnknown.availableSlots, undefined);
+    assert.equal(totalOnlyUnknown.isAtCapacity, false);
+
+    // Case C: Still marks full when visible running + reserved genuinely reaches effectiveMaxConcurrency
+    const genuinelyFull = derivePanelMemberConcurrencyView({
+      member,
+      roleId: "frontend",
+      resolved: { ...resolvedWithZeroFailClosed, runningCount: 8 },
+      swarm: activeTarget8,
+      liveSwarmCapacity: {
+        totalCap: 8,
+        totalRunning: 8,
+        totalIdle: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+        authoritative: true,
+      },
+      panelCatalogFresh: true,
+    });
+    assert.equal(genuinelyFull.availableSlots, undefined);
+    assert.equal(genuinelyFull.isAtCapacity, true);
   });
 });

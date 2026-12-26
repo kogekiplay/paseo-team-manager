@@ -48,7 +48,11 @@ import {
 } from "./roster-timeline-model.ts";
 import {
   deriveRosterTimelineCapacityView,
+  deriveSwarmRosterProgressPill,
+  isLiveFallbackSwarmExpired,
   planSwarmCountdownSchedule,
+  planSwarmExpiryRefreshRetry,
+  resolveLiveFallbackSwarmExpiresAtMs,
   resolveSwarmTimerTickNowMs,
   subscribeSwarmVisibilityRefresh,
 } from "./settings-layout-model.ts";
@@ -95,6 +99,11 @@ export function TeamRosterTimelineCard({
   const [fetched, setFetched] = useState<CachedRosterFetch | null>(null);
   const [rpcError, setRpcError] = useState<NullableError>(null);
   const [clockNowMs, setClockNowMs] = useState(() => Date.now());
+  const [expiryRetryState, setExpiryRetryState] = useState<{
+    readonly key: string;
+    readonly attempt: number;
+    readonly exhausted: boolean;
+  }>({ key: "", attempt: 0, exhausted: false });
 
   const mountedRef = useRef(true);
   const reqIdRef = useRef(0);
@@ -121,6 +130,7 @@ export function TeamRosterTimelineCard({
     setLoading(false);
     setFetched(null);
     setRpcError(null);
+    setExpiryRetryState({ key: "", attempt: 0, exhausted: false });
   }, [identityKey]);
 
   const timestampIso = useMemo(
@@ -130,7 +140,9 @@ export function TeamRosterTimelineCard({
   const isCallFailed = data.status === "failed";
   const hasFallbackEmbeddedText = !isCallFailed && data.embeddedText !== null;
 
-  const loadDetail = useCallback(async () => {
+  const loadDetail = useCallback(async (): Promise<
+    "fresh" | "stale" | "failed" | "aborted"
+  > => {
     const reqId = reqIdRef.current + 1;
     reqIdRef.current = reqId;
     setLoading(true);
@@ -141,22 +153,37 @@ export function TeamRosterTimelineCard({
         callId: data.callId || undefined,
         timestamp: timestampIso,
       });
-      if (!mountedRef.current || reqIdRef.current !== reqId) return;
+      if (!mountedRef.current || reqIdRef.current !== reqId) return "aborted";
       if (result.snapshot) {
+        const commitNowMs = Date.now();
+        // Advance render clock in the exact same state update batch as snapshot publication
+        // so responses arriving past swarmExpiresAt hide stale capacity & swarmProgress on frame 0.
+        setClockNowMs((prev) => Math.max(prev, commitNowMs));
         setFetched({
           source: result.source,
           recordedAt: result.recordedAt,
           snapshot: result.snapshot,
         });
         setRpcError(hasFallbackEmbeddedText ? null : (result.error ?? null));
-      } else if (!hasFallbackEmbeddedText) {
+        const stillExpired =
+          result.source === "live-fallback" &&
+          isLiveFallbackSwarmExpired(
+            result.source,
+            result.snapshot.swarmExpiresAt,
+            commitNowMs,
+          );
+        return stillExpired ? "stale" : "fresh";
+      }
+      if (!hasFallbackEmbeddedText) {
         setRpcError(result.error ?? t("rosterTimeline.emptyDetail"));
       }
+      return "failed";
     } catch (err) {
-      if (!mountedRef.current || reqIdRef.current !== reqId) return;
+      if (!mountedRef.current || reqIdRef.current !== reqId) return "aborted";
       if (!hasFallbackEmbeddedText) {
         setRpcError(err instanceof Error ? err.message : String(err));
       }
+      return "failed";
     } finally {
       if (mountedRef.current && reqIdRef.current === reqId) {
         setLoading(false);
@@ -203,21 +230,29 @@ export function TeamRosterTimelineCard({
     [activeSource, activeSnapshot, clockNowMs],
   );
 
-  const liveFallbackExpiresAtMs = useMemo(() => {
-    if (
-      activeSource !== "live-fallback" ||
-      !activeSnapshot?.swarmCapacity ||
-      typeof activeSnapshot.swarmExpiresAt !== "string"
-    ) {
-      return null;
-    }
-    const parsed = Date.parse(activeSnapshot.swarmExpiresAt.trim());
-    return Number.isFinite(parsed) ? parsed : null;
-  }, [
-    activeSource,
-    activeSnapshot?.swarmCapacity,
-    activeSnapshot?.swarmExpiresAt,
-  ]);
+  const swarmProgressPill = useMemo(
+    () =>
+      deriveSwarmRosterProgressPill(
+        capacityView.isLiveSwarmExpired
+          ? null
+          : capacityView.effectiveSwarmProgress,
+      ),
+    [capacityView.isLiveSwarmExpired, capacityView.effectiveSwarmProgress],
+  );
+
+  const liveFallbackExpiresAtMs = useMemo(
+    () =>
+      resolveLiveFallbackSwarmExpiresAtMs({
+        source: activeSource,
+        snapshot: activeSnapshot,
+      }),
+    [
+      activeSource,
+      activeSnapshot?.swarmCapacity,
+      activeSnapshot?.swarmProgress,
+      activeSnapshot?.swarmExpiresAt,
+    ],
+  );
 
   useEffect(() => {
     if (
@@ -234,25 +269,24 @@ export function TeamRosterTimelineCard({
       nowMs: Date.now(),
     });
     if (plan.action === "refresh_now") {
-      setClockNowMs(Date.now());
+      setClockNowMs((prev) => Math.max(prev, Date.now()));
       return;
     }
     let timer: ReturnType<typeof setTimeout> | null = null;
     if (plan.action === "schedule" && plan.delayMs !== null) {
       timer = setTimeout(() => {
         if (!mountedRef.current) return;
-        setClockNowMs(
-          resolveSwarmTimerTickNowMs({
-            actualNowMs: Date.now(),
-            expiresAt: liveFallbackExpiresAtMs,
-            isFinalDeadlineTick: plan.isFinalDeadlineTick,
-          }),
-        );
+        const tickedNowMs = resolveSwarmTimerTickNowMs({
+          actualNowMs: Date.now(),
+          expiresAt: liveFallbackExpiresAtMs,
+          isFinalDeadlineTick: plan.isFinalDeadlineTick,
+        });
+        setClockNowMs((prev) => Math.max(prev, tickedNowMs));
       }, plan.delayMs);
     }
     const unsubscribeVisibility = subscribeSwarmVisibilityRefresh(() => {
       if (!mountedRef.current) return;
-      setClockNowMs(Date.now());
+      setClockNowMs((prev) => Math.max(prev, Date.now()));
     });
     return () => {
       if (timer !== null) {
@@ -267,28 +301,128 @@ export function TeamRosterTimelineCard({
     clockNowMs,
   ]);
 
+  const isStaleLiveSwarmAfterExpiry =
+    expanded &&
+    capacityView.isLiveSwarmExpired &&
+    activeSource === "live-fallback" &&
+    Boolean(activeSnapshot?.swarmExpiresAt);
+
   useEffect(() => {
+    if (!isStaleLiveSwarmAfterExpiry || !activeSnapshot?.swarmExpiresAt) {
+      expiryRefreshKeyRef.current = null;
+      if (
+        expiryRetryState.key !== "" ||
+        expiryRetryState.attempt > 0 ||
+        expiryRetryState.exhausted
+      ) {
+        setExpiryRetryState({ key: "", attempt: 0, exhausted: false });
+      }
+      return;
+    }
+
+    const refreshKey = `${agentId}:${data.callId}:${activeSnapshot.swarmExpiresAt}`;
+    let cancelled = false;
+
+    if (expiryRefreshKeyRef.current !== refreshKey) {
+      expiryRefreshKeyRef.current = refreshKey;
+      let initialSettled = false;
+      void loadDetail().then((outcome) => {
+        initialSettled = true;
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          identityKeyRef.current !== identityKey
+        ) {
+          return;
+        }
+        if (outcome === "fresh") {
+          return;
+        }
+        setExpiryRetryState({
+          key: refreshKey,
+          attempt: 1,
+          exhausted: false,
+        });
+      });
+      return () => {
+        cancelled = true;
+        if (!initialSettled && expiryRefreshKeyRef.current === refreshKey) {
+          expiryRefreshKeyRef.current = null;
+        }
+      };
+    }
+
     if (
-      !expanded ||
-      !capacityView.isLiveSwarmExpired ||
-      activeSource !== "live-fallback" ||
-      !activeSnapshot?.swarmExpiresAt
+      expiryRetryState.key !== refreshKey ||
+      expiryRetryState.attempt <= 0 ||
+      expiryRetryState.exhausted
     ) {
       return;
     }
-    const refreshKey = `${agentId}:${data.callId}:${activeSnapshot.swarmExpiresAt}`;
-    if (expiryRefreshKeyRef.current === refreshKey) {
+
+    const plan = planSwarmExpiryRefreshRetry({
+      isStaleAfterExpiry: true,
+      isVisible: expanded,
+      attemptCount: expiryRetryState.attempt - 1,
+    });
+    if (plan.action === "exhausted") {
+      setExpiryRetryState({
+        key: refreshKey,
+        attempt: expiryRetryState.attempt,
+        exhausted: true,
+      });
       return;
     }
-    expiryRefreshKeyRef.current = refreshKey;
-    void loadDetail();
+    if (plan.action !== "schedule" || plan.delayMs === null) {
+      return;
+    }
+
+    const scheduledAttempt = expiryRetryState.attempt;
+    const timer = setTimeout(() => {
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        identityKeyRef.current !== identityKey
+      ) {
+        return;
+      }
+      void loadDetail().then((outcome) => {
+        if (
+          cancelled ||
+          !mountedRef.current ||
+          identityKeyRef.current !== identityKey
+        ) {
+          return;
+        }
+        if (outcome === "fresh") {
+          return;
+        }
+        setExpiryRetryState((prev) =>
+          prev.key === refreshKey && prev.attempt === scheduledAttempt
+            ? {
+                key: refreshKey,
+                attempt: scheduledAttempt + 1,
+                exhausted: false,
+              }
+            : prev,
+        );
+      });
+    }, plan.delayMs);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [
     agentId,
     data.callId,
+    identityKey,
     expanded,
-    capacityView.isLiveSwarmExpired,
-    activeSource,
+    isStaleLiveSwarmAfterExpiry,
     activeSnapshot?.swarmExpiresAt,
+    expiryRetryState.key,
+    expiryRetryState.attempt,
+    expiryRetryState.exhausted,
     loadDetail,
   ]);
 
@@ -537,6 +671,9 @@ export function TeamRosterTimelineCard({
           paddingHorizontal: 7,
           paddingVertical: 1.5,
           backgroundColor: theme.colors.surface1,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
         },
         pillText: {
           fontSize: 11,
@@ -934,39 +1071,125 @@ export function TeamRosterTimelineCard({
                     </Text>
                   ) : null}
 
-                  {capacityView.effectiveSwarmCapacity ? (
+                  {capacityView.effectiveSwarmCapacity || swarmProgressPill ? (
                     <View style={styles.itemRow}>
-                      {!capacityView.isCapacityUnknown &&
-                      capacityView.effectiveSwarmCapacity.capacityKnown
-                        ? renderPill(
-                            t("rosterTimeline.swarmTotalCapacityBadge", {
-                              running:
-                                capacityView.effectiveSwarmCapacity
-                                  .totalRunning,
-                              cap: capacityView.effectiveSwarmCapacity.totalCap,
-                              available:
-                                capacityView.effectiveSwarmCapacity
-                                  .totalAvailableSlots,
-                            }),
-                            capacityView.effectiveSwarmCapacity
-                              .totalAvailableSlots === 0
-                              ? theme.colors.statusWarning
-                              : swarmBadgePalette.text,
-                            capacityView.effectiveSwarmCapacity
-                              .totalAvailableSlots === 0
-                              ? undefined
-                              : swarmBadgePalette.bg,
-                            capacityView.effectiveSwarmCapacity
-                              .totalAvailableSlots === 0
-                              ? theme.colors.statusWarning
-                              : swarmBadgePalette.border,
-                          )
-                        : renderPill(
-                            t("rosterTimeline.swarmTotalCapacityUnknownBadge", {
-                              cap: capacityView.effectiveSwarmCapacity.totalCap,
-                            }),
-                            theme.colors.statusWarning,
-                          )}
+                      {capacityView.effectiveSwarmCapacity
+                        ? !capacityView.isCapacityUnknown &&
+                          capacityView.effectiveSwarmCapacity.capacityKnown
+                          ? renderPill(
+                              t("rosterTimeline.swarmTotalCapacityBadge", {
+                                running:
+                                  capacityView.effectiveSwarmCapacity
+                                    .totalRunning,
+                                cap: capacityView.effectiveSwarmCapacity
+                                  .totalCap,
+                                available:
+                                  capacityView.effectiveSwarmCapacity
+                                    .totalAvailableSlots,
+                              }),
+                              capacityView.effectiveSwarmCapacity
+                                .totalAvailableSlots === 0
+                                ? theme.colors.statusWarning
+                                : swarmBadgePalette.text,
+                              capacityView.effectiveSwarmCapacity
+                                .totalAvailableSlots === 0
+                                ? undefined
+                                : swarmBadgePalette.bg,
+                              capacityView.effectiveSwarmCapacity
+                                .totalAvailableSlots === 0
+                                ? theme.colors.statusWarning
+                                : swarmBadgePalette.border,
+                            )
+                          : renderPill(
+                              t(
+                                "rosterTimeline.swarmTotalCapacityUnknownBadge",
+                                {
+                                  cap: capacityView.effectiveSwarmCapacity
+                                    .totalCap,
+                                },
+                              ),
+                              theme.colors.statusWarning,
+                            )
+                        : null}
+
+                      {swarmProgressPill ? (
+                        <View
+                          style={[
+                            styles.pill,
+                            {
+                              borderColor:
+                                swarmProgressPill.severity === "error"
+                                  ? theme.colors.statusDanger
+                                  : swarmProgressPill.severity === "warn" ||
+                                      swarmProgressPill.blocked > 0 ||
+                                      swarmProgressPill.isDraining
+                                    ? theme.colors.statusWarning
+                                    : swarmBadgePalette.border,
+                              backgroundColor:
+                                swarmProgressPill.severity === "none" &&
+                                swarmProgressPill.blocked === 0 &&
+                                !swarmProgressPill.isDraining
+                                  ? swarmBadgePalette.bg
+                                  : theme.colors.surface1,
+                            },
+                          ]}
+                        >
+                          {swarmProgressPill.severity !== "none" ||
+                          swarmProgressPill.blocked > 0 ||
+                          swarmProgressPill.isDraining ? (
+                            <View
+                              style={[
+                                styles.statusDot,
+                                {
+                                  backgroundColor:
+                                    swarmProgressPill.severity === "error"
+                                      ? theme.colors.statusDanger
+                                      : theme.colors.statusWarning,
+                                },
+                              ]}
+                            />
+                          ) : null}
+                          <Text
+                            style={[
+                              styles.pillText,
+                              {
+                                color:
+                                  swarmProgressPill.severity === "error"
+                                    ? theme.colors.statusDanger
+                                    : swarmProgressPill.severity === "warn" ||
+                                        swarmProgressPill.blocked > 0 ||
+                                        swarmProgressPill.isDraining
+                                      ? theme.colors.statusWarning
+                                      : swarmBadgePalette.text,
+                              },
+                            ]}
+                          >
+                            {(swarmProgressPill.alertCount > 0
+                              ? t(
+                                  "rosterTimeline.swarmProgressWithAlertsBadge",
+                                  {
+                                    done: swarmProgressPill.done,
+                                    total: swarmProgressPill.total,
+                                    inProgress: swarmProgressPill.inProgress,
+                                    reserved: swarmProgressPill.reserved,
+                                    alerts: swarmProgressPill.alertCount,
+                                  },
+                                )
+                              : t("rosterTimeline.swarmProgressBadge", {
+                                  done: swarmProgressPill.done,
+                                  total: swarmProgressPill.total,
+                                  inProgress: swarmProgressPill.inProgress,
+                                  reserved: swarmProgressPill.reserved,
+                                })) +
+                              (swarmProgressPill.isDraining
+                                ? ` · ${t("rosterTimeline.swarmProgressDrainingSuffix")}`
+                                : "") +
+                              (swarmProgressPill.blocked > 0
+                                ? ` · ${t("rosterTimeline.swarmProgressBlockedSuffix", { blocked: swarmProgressPill.blocked })}`
+                                : "")}
+                          </Text>
+                        </View>
+                      ) : null}
                     </View>
                   ) : null}
                 </View>

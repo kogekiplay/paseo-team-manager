@@ -14,11 +14,13 @@ import { MAX_MEMBER_CONCURRENCY } from "../shared/settings.ts";
 import {
   MAX_SWARM_MULTIPLIER,
   SWARM_DURATION_PRESETS_HOURS,
+  SWARM_MAX_DEPTH_VALUES,
   SWARM_MULTIPLIER_PRESETS,
   SWARM_PROVIDER_POLICIES,
   SWARM_TARGET_PRESETS,
   type SwarmConcurrencyMode,
   type SwarmDurationHours,
+  type SwarmMaxDepth,
   type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
 import { messages } from "./messages.ts";
@@ -539,6 +541,17 @@ export function SwarmModeCard({
         : t("settings.swarm.providerPolicyFilter"),
   }));
 
+  const depthOptions: readonly {
+    readonly id: SwarmMaxDepth;
+    readonly label: Str;
+  }[] = SWARM_MAX_DEPTH_VALUES.map((depth) => ({
+    id: depth,
+    label:
+      depth === 1
+        ? t("settings.swarm.maxDepth1")
+        : t("settings.swarm.maxDepth2"),
+  }));
+
   return (
     <View style={styles.cardWrapper}>
       <SettingsCard>
@@ -992,6 +1005,52 @@ export function SwarmModeCard({
                   </View>
                 </>
               )}
+            </View>
+
+            {/* Swarm hierarchy depth (maxDepth) segmented switcher */}
+            <View style={styles.fieldBlock}>
+              <Text style={styles.fieldLabel}>
+                {t("settings.swarm.maxDepthLabel")}
+              </Text>
+              <View
+                accessibilityRole="tablist"
+                style={[styles.segmentBar, styles.segmentBarWrap]}
+              >
+                {depthOptions.map((option) => {
+                  const selected = banner.maxDepth === option.id;
+                  return (
+                    <Pressable
+                      key={`depth-${option.id}`}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected }}
+                      disabled={disabled}
+                      onPress={() => {
+                        if (banner.maxDepth !== option.id) {
+                          void onPatch({ maxDepth: option.id });
+                        }
+                      }}
+                      style={[
+                        styles.segmentBtn,
+                        selected ? styles.segmentBtnSwarmActive : null,
+                        disabled ? styles.chipBtnDisabled : null,
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.segmentText,
+                          selected ? styles.segmentTextSwarmActive : null,
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={styles.mutedText}>
+                {t("settings.swarm.maxDepthHint")}
+              </Text>
             </View>
 
             {/* Auto-expiry duration segmented switcher */}

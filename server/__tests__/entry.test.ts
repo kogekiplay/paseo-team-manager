@@ -2,7 +2,9 @@ import { commanderSnapshot, capabilities, createScope, notifications } from "./t
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
@@ -13,6 +15,9 @@ import {
 } from "../../shared/contracts.ts";
 import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, teamSettings } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
+import { SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
+import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
 import { createSettingsCache } from "../settings-cache.ts";
 import type { SessionTitleWriter } from "../session-title.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput, HostProviderSnapshotResult } from "../paseo-types.ts";
@@ -81,7 +86,7 @@ const controls = [
 ];
 
 const hookNames = [
-  "agent.create.before", "agent.open.before", "agent.turn.before", "agent.turn.after", "agent.close.after", "agent.archive.after",
+  "agent.create.before", "agent.open.before", "agent.create.after", "agent.turn.before", "agent.turn.after", "agent.close.after", "agent.archive.after",
 ];
 
 test("entry registers all hooks and all RPCs, uses a racing settings update and cleans up", async (t) => {
@@ -94,7 +99,8 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   });
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
-    "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
+    "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state",
+    "team.swarm_board_detail", "team.swarm_updates", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
     "team.set_session_title_management", "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
@@ -610,6 +616,7 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
         return { entries: [{ agent: child(parent) }], pageInfo: { nextCursor: null } };
       },
       ref: (id: string) => ({
+        address: { serverId: "local" },
         refresh: async () => ({ agent: id.startsWith("child-") ? { id, labels: { [PARENT_AGENT_ID_LABEL]: id.slice(6) } }
           : id.endsWith("-old") ? child(id.slice(0, -4)) : {
           id, status: id === "commander" && !archived.includes("commander-old") ? "closed" : "running",
@@ -624,6 +631,10 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
     agent: { id: "child-" + parentAgentId, parentAgentId, background }, turnId: "turn",
   }, { paseo });
   const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const waitArchived = async (count: number) => {
+    for (let i = 0; i < 1000 && archived.length < count; i++) await flush();
+    await flush();
+  };
   await open({ ...interactiveOpen, purpose: "history" });
   await open({ ...interactiveOpen, background: true });
   await open({ ...interactiveOpen, metadata: { [METADATA_KEYS.teamEnabled]: false } });
@@ -639,11 +650,11 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
   await turn("another");
   await turn("failed");
   await turn("disabled");
-  await flush();
+  await waitArchived(1);
   assert.deepEqual(scans, ["commander", "another", "failed", "disabled"]);
   assert.deepEqual(archived, ["another-old"]);
   unblock();
-  await flush();
+  await waitArchived(2);
   assert.deepEqual(archived, ["another-old", "commander-old"]);
   t.mock.timers.tick(29_999);
   await turn("commander");
@@ -651,7 +662,7 @@ test("automatic cleanup is nonblocking, per commander, deduplicated during work 
   assert.equal(scans.length, 4);
   t.mock.timers.tick(1);
   await turn("commander");
-  await flush();
+  await waitArchived(3);
   assert.equal(scans.length, 5);
   assert.equal(archived.length, 3);
   for (const patch of [{ autoArchiveStaleSubagents: false }, { enabled: false }]) {
@@ -676,6 +687,7 @@ test("disabling automatic cleanup or unloading while refresh is pending prevents
     const paseo = { agents: {
       list: async () => ({ entries: [{ agent }], pageInfo: { nextCursor: null } }),
       ref: (id: string) => ({
+        address: { serverId: "local" },
         refresh: async () => {
           if (id === "child") return { agent: { id, labels: { [PARENT_AGENT_ID_LABEL]: "parent" } } };
           if (id === "parent") return { agent: { id, status: "idle", cwd, labels: {} } };
@@ -687,7 +699,7 @@ test("disabling automatic cleanup or unloading while refresh is pending prevents
       }),
     } } as unknown as PaseoApi;
     await fixture.hooks.get("agent.turn.after")!({ agent: { id: "child", parentAgentId: "parent" } }, { paseo });
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 1000 && !refreshing; i++) await new Promise<void>(resolve => setImmediate(resolve));
     assert.ok(refreshing);
     if (unload) await dispose();
     else fixture.updateSettings({ status: "ready", revision: "2", values: { ...values, autoArchiveStaleSubagents: false } });
@@ -1289,6 +1301,7 @@ test("switching a commander off cancels a child archive waiting for its final re
   const paseo = { agents: {
     list: async () => ({ entries: [{ agent: child }], pageInfo: { nextCursor: null } }),
     ref: (id: string) => ({
+      address: { serverId: "local" },
       refresh: async () => {
         if (id === "A") return { agent };
         if (id === "trigger") return { agent: { ...child, id } };
@@ -1529,4 +1542,246 @@ test("live queues require a ready cache and stop on invalidation, disable or dis
   onList = undefined;
   await verifyUnqueried(panel);
   await verifyUnqueried(history);
+});
+
+test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resume draining on disk", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "team-entry-"));
+  const [preset] = parseTeamSettings({}).presets;
+  const configured = parseTeamSettings({
+    autoApplyToNewTopLevelAgents: false, autoArchiveStaleSubagents: false,
+    presets: [preset, { ...preset, id: "inherited", members: preset.members.map(member => ({
+      ...member, provider: "codex", model: "other", rolePrompt: "Inherited from Root",
+    })) }],
+  });
+  const active = { ...configured, swarmMode: buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, concurrencyMode: "target", targetConcurrency: 8,
+  }) };
+  const created = t.mock.method(SwarmRuntimeService.prototype, "onAgentCreated");
+  const opened = t.mock.method(SwarmRuntimeService.prototype, "onAgentOpened");
+  const turns = t.mock.method(SwarmRuntimeService.prototype, "onAgentTurn");
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  const changed = t.mock.method(SwarmRuntimeService.prototype, "onSettingsChanged");
+  const disposed = t.mock.method(SwarmRuntimeService.prototype, "dispose");
+  const summaries = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSummary");
+  const watchdog = t.mock.method(SwarmWatchdogScheduler.prototype, "notifyRootActivity");
+  const cleared = t.mock.method(SwarmWatchdogScheduler.prototype, "clearAll");
+  const boot = () => {
+    const previous = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = directory;
+    try {
+      const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values: configured }));
+      return { ...fixture, dispose: contribute(fixture.context) };
+    } finally {
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+    }
+  };
+  let fixture = boot();
+  t.after(async () => {
+    if (fixture.hooks.size) await fixture.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const make = (id: string, parentAgentId: string | null, labels: Record<string, string> = {}) => ({
+    ...commanderSnapshot(id, cwd), parentAgentId, model: "other", currentModeId: null, updatedAt: snapshotDate,
+    labels: parentAgentId ? { ...labels, [PARENT_AGENT_ID_LABEL]: parentAgentId } : labels,
+    metadata: parentAgentId ? {} as Record<string, string> : { [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: "inherited" },
+  });
+  const root = make("commander", null);
+  const ordinary = make("ordinary", root.id, { [LABEL_KEYS.role]: "backend" });
+  const rows = [root, ordinary];
+  const closed = new Set<string>();
+  const scans: string[] = [];
+  const paseo = {
+    workspaces: { ref: (id: string) => ({ refresh: async () => ({
+      id, workspaceKind: "worktree", branch: "swarm/" + id,
+      parentWorkspaceId: id === "helper-tree" ? "lead-tree" : root.workspaceId,
+    }) }) },
+    agents: {
+      ref: (id: string) => ({
+        address: { serverId: "entry-host" }, refresh: async () => {
+          const agent = rows.find(row => row.id === id);
+          return { agent: closed.has(id) ? { ...agent, status: "closed" } : agent };
+        },
+      }),
+      list: async ({ filter }: { filter?: { labels?: Record<string, string>; statuses?: string[] } }) => {
+        const parent = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+        if (parent && filter?.statuses?.includes("closed")) scans.push(parent);
+        return { entries: rows.map(agent => ({ agent })), pageInfo: { nextCursor: null } };
+      },
+    },
+    providers: { snapshot: async () => snapshot, listControls: async () => ({ controls }) },
+  } as unknown as HostPaseoApi;
+  const hook = (name: string, payload: object) => fixture.hooks.get(name)!(payload, { paseo });
+  const open = async (agent: typeof root, reason: typeof interactiveOpen.reason = "resume") => {
+    const { id, labels, metadata, workspaceId, provider, title } = agent;
+    const request = { ...interactiveOpen, agentId: id, labels, metadata, workspaceId, provider, title, reason };
+    const target = structuredClone({ labels: request.labels, metadata: request.metadata });
+    const result = await hook("agent.open.before", { request }) as typeof interactiveOpen | undefined;
+    assert.deepEqual({ labels: request.labels, metadata: request.metadata }, target);
+    if (result) {
+      assert.deepEqual({ labels: result.labels, metadata: result.metadata }, target);
+      assert.equal(Object.hasOwn(result, "parentAgentId"), false);
+    }
+    return result;
+  };
+  const names = (request?: typeof interactiveOpen) => request?.tools.map(tool => tool.name).filter(name => name.startsWith("team_swarm"));
+  const board = "team_swarm_board";
+  const plan = "team_swarm_plan";
+  const call = async (request: typeof interactiveOpen | undefined, agent: typeof root, name: string, input: object) => {
+    const tool = request?.tools.find(tool => tool.name === name);
+    assert.ok(tool);
+    return tool.execute(input, { agent, paseo, notifications, signal: new AbortController().signal });
+  };
+  const disabled = await open(root);
+  const original = await open(ordinary);
+  assert.deepEqual(names(disabled), []);
+  assert.deepEqual(names(original), []);
+  await hook("agent.create.after", { agent: ordinary });
+  await hook("agent.turn.before", { agent: ordinary, turnId: "off" });
+  await hook("agent.turn.after", { agent: ordinary, turnId: "off" });
+  const panel = () => fixture.handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId }, { paseo });
+  assert.equal(getWorkspaceTeamStateRpc.output.parse(await panel()).swarmBoard, undefined);
+  assert.equal(summaries.mock.callCount(), 0);
+  assert.equal(watchdog.mock.callCount(), 0);
+  assert.equal(opened.mock.callCount() + turns.mock.callCount() + created.mock.callCount(), 0);
+  assert.deepEqual(await readdir(directory), []);
+
+  fixture.updateSettings({ status: "ready", revision: "2", values: active });
+  const commander = await open(root);
+  assert.deepEqual(names(commander), [board, plan]);
+  assert.deepEqual(await open(ordinary), original);
+  const task = { title: "Implement", goal: "test", roleId: "backend" };
+  const planned = await call(commander, root, plan, { operationId: "batch", tasks: [
+    { ...task, taskId: "lead", allowLeadSpawn: true, isolation: "worktree", branchName: "swarm/lead-tree" },
+    { ...task, taskId: "worker" },
+  ] });
+  assert.equal(planned.isError, undefined, planned.text ?? "");
+  const native = async (result: typeof planned, id: string, parentAgentId: string, index = 0) => {
+    const spec = (result.structuredContent as { dispatches: SwarmDispatch[] }).dispatches[index];
+    const workspaceId = spec.kind === "worktree" ? id + "-tree" : root.workspaceId;
+    assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
+    const request = { config: { provider: "codex", cwd }, env: {}, workspaceId, metadata: {} };
+    assert.equal(await hook("agent.create.before", { request }), undefined);
+    assert.deepEqual(request.metadata, {});
+    assert.doesNotMatch(JSON.stringify(result), /swarm-create-nonce/);
+    return { ...make(id, parentAgentId, spec.createAgentParams.labels), workspaceId };
+  };
+  const lead = await native(planned, "lead", root.id);
+  const worker = await native(planned, "worker-1", root.id, 1);
+  // Only the planner's labels reach this open. Parentage must come from
+  // the host row, and a missing row cannot turn the worker into a Commander.
+  delete worker.labels[PARENT_AGENT_ID_LABEL];
+  assert.equal(await open(worker, "create"), undefined);
+  rows.push(lead, worker);
+  await hook("agent.create.after", { agent: lead });
+  assert.equal(created.mock.callCount(), 1);
+  await created.mock.calls[0].result;
+  const leadOpen = await open(lead, "create");
+  assert.deepEqual(names(leadOpen), [board, plan]);
+  assert.match(leadOpen!.appendSystemPrompt![0], /team_swarm_plan/);
+  const workerOpen = await open(worker, "create");
+  assert.deepEqual(names(workerOpen), [board]);
+  assert.match(workerOpen!.appendSystemPrompt![0], /team_swarm_board/);
+  assert.doesNotMatch(workerOpen!.appendSystemPrompt![0], /team_swarm_plan/);
+  assert.deepEqual(names(await open(worker, "refresh")), [board]);
+  for (const [action, expectedVersion, status] of [
+    ["claim", 1, undefined], ["update", 2, "in_progress"], ["update", 3, "done"],
+  ] as const) {
+    const result = await call(workerOpen, worker, board, {
+      action, taskId: "worker", operationId: "worker-" + expectedVersion, expectedVersion,
+      ...(status && { status }), ...(status === "done" && { evidence: "verified" }),
+    });
+    assert.equal(result.isError, undefined, result.text ?? "");
+  }
+  const spoof = make("spoof", root.id, { ...lead.labels, [SWARM_LABEL_KEYS.dispatchId]: "wrong" });
+  assert.deepEqual(names(await open(spoof)), []);
+  const claimed = await call(leadOpen, lead, board, { action: "claim", operationId: "claim", expectedVersion: 1, taskId: "lead" });
+  assert.equal(claimed.isError, undefined, claimed.text ?? "");
+  const childPlan = await call(leadOpen, lead, plan, { operationId: "delegate", tasks: [
+    { ...task, taskId: "helper", isolation: "worktree", branchName: "swarm/helper-tree" },
+  ] });
+  assert.equal(childPlan.isError, undefined, childPlan.text ?? "");
+  const helper = await native(childPlan, "helper", lead.id);
+  delete helper.labels[LABEL_KEYS.preset];
+  rows.push(helper);
+  const helperOpen = await open(helper, "create");
+  assert.deepEqual(names(helperOpen), [board]);
+  assert.match(helperOpen!.appendSystemPrompt![0], /Inherited from Root[\s\S]*向父 Lead 汇报/);
+  scans.length = 0;
+  assert.equal(await open({ ...helper, workspaceId: "other" }), undefined);
+  assert.equal(await open({ ...helper, labels: { ...helper.labels, "paseo.parent-server-id": "remote" } }), undefined);
+  await open(helper);
+  const duplicatePlan = await call(commander, root, plan, {
+    operationId: "duplicates", tasks: [{ ...task, taskId: "duplicate" }, { ...task, taskId: "sdk" }],
+  });
+  assert.equal(duplicatePlan.isError, undefined, duplicatePlan.text ?? "");
+  const copies = await Promise.all(Array.from({ length: 20 }, (_, i) => native(duplicatePlan, "worker-dup-" + (i + 1), root.id)));
+  rows.push(...copies);
+  const opens = await Promise.all(copies.map(agent => open(agent, "create")));
+  const winners = opens.filter(result => names(result)?.includes(board));
+  assert.equal(winners.length, 1);
+  assert.match(winners[0]!.appendSystemPrompt![0], /team_swarm_board/);
+  const winner = copies[opens.indexOf(winners[0])];
+  for (const [i, agent] of copies.entries()) {
+    if (agent === winner) continue;
+    assert.deepEqual(names(opens[i]) ?? [], []);
+    assert.doesNotMatch(opens[i]?.appendSystemPrompt?.join("") ?? "", /team_swarm_|True Swarm/);
+    assert.partialDeepStrictEqual(await call(commander, agent, board, { action: "read" }), {
+      isError: true, structuredContent: { code: "FORBIDDEN_ROLE" },
+    });
+  }
+  assert.deepEqual(names(await open(winner)), [board]);
+  rows.splice(rows.indexOf(copies[0]), copies.length, winner);
+  const sdk = (duplicatePlan.structuredContent as { dispatches: SwarmDispatch[] }).dispatches[1];
+  const sdkRequest = { config: { provider: "codex", cwd }, workspaceId: root.workspaceId, metadata: { ...sdk.createAgentParams.labels } };
+  const createSdk = async () => await hook("agent.create.before", { request: sdkRequest }) as typeof sdkRequest;
+  const accepted = await createSdk();
+  assert.ok(accepted.metadata[SWARM_METADATA_KEYS.createNonce]);
+  const replay = await createSdk();
+  assert.doesNotMatch(JSON.stringify(replay), /paseo-team-manager\.swarm-/);
+  assert.equal(replay.metadata[METADATA_KEYS.roleId], "backend");
+  assert.deepEqual(names(await open(make("copy", root.id, sdk.createAgentParams.labels), "create")), []);
+  const sdkMember = { ...make("sdk", root.id), metadata: accepted.metadata };
+  rows.push(sdkMember);
+  assert.deepEqual(names(await open(sdkMember, "create")), [board]);
+  fixture.updateSettings({ status: "ready", revision: "3", values: { ...active, autoArchiveStaleSubagents: true } });
+  await hook("agent.turn.before", { agent: helper, turnId: "helper" });
+  await hook("agent.turn.after", { agent: helper, turnId: "helper" });
+  await Promise.all(turns.mock.calls.map(call => call.result));
+  assert.equal(turns.mock.callCount(), 2);
+  assert.deepEqual(scans, [root.id]);
+  fixture.updateSettings({ status: "ready", revision: "4", values: configured });
+  await changed.mock.calls.at(-1)!.result;
+  assert.ok(cleared.mock.callCount() > 0);
+  for (const agent of [root, lead, worker, helper]) assert.deepEqual(names(await open(agent)), [board]);
+  assert.deepEqual(await open(ordinary), original);
+  assert.equal((await call(commander, root, plan, { operationId: "late", tasks: [task] })).isError, true);
+  await hook("agent.close.after", { agent: { ...worker, openSeq: -1 } });
+  await hook("agent.archive.after", { agent: helper });
+  assert.equal(ended.mock.callCount(), 0, "delayed events must respect the current open and live host row");
+  closed.add(worker.id);
+  closed.add(helper.id);
+  await hook("agent.close.after", { agent: worker });
+  await hook("agent.archive.after", { agent: helper });
+  await Promise.all(ended.mock.calls.map(call => call.result));
+  assert.deepEqual(ended.mock.calls.map(call => [call.arguments[1].id, call.arguments[2]]), [[worker.id, false], ["helper", true]]);
+  await fixture.dispose();
+  assert.equal(disposed.mock.callCount(), 1);
+  assert.equal((await call(commander, root, board, { action: "read" })).isError, true);
+  fixture = boot();
+  const draining = await open(root);
+  assert.deepEqual(names(draining), [board]);
+  const read = await call(draining, root, board, { action: "read" });
+  assert.partialDeepStrictEqual(read.structuredContent, { ok: true, status: "draining" });
+  const finished = await call(await open(lead), lead, board, {
+    action: "update", operationId: "finish-lead", taskId: "lead", status: "done", expectedVersion: 2, evidence: "verified",
+  });
+  assert.equal(finished.isError, undefined, finished.text ?? "");
+  const complete = await call(draining, root, board, {
+    action: "complete_run", operationId: "finish", expectedVersion: (finished.structuredContent as { revision: number }).revision,
+  });
+  assert.partialDeepStrictEqual(complete.structuredContent, { ok: true, status: "completed" });
+  assert.deepEqual(names(await open(root)), []);
+  assert.equal(await open(helper), undefined);
+  assert.equal(getWorkspaceTeamStateRpc.output.parse(await panel()).swarmBoard, undefined);
 });

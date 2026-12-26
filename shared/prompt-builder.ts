@@ -6,7 +6,8 @@ import type { ResolvedModelSpec } from "./roster-timeline.ts";
 import type { SubagentSyncPlan } from "./team-sync.ts";
 import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberModelSpecs, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
 import {
-  isProviderIncludedInSwarm, resolveEffectiveMemberConcurrency, resolveSwarmTotalConcurrencyCap, type ResolvedSwarmModeState,
+  isProviderIncludedInSwarm, resolveEffectiveMemberConcurrency, resolveSwarmTotalConcurrencyCap,
+  type ResolvedSwarmModeState, type SwarmMaxDepth,
 } from "./swarm-mode.ts";
 
 function buildModelParams(spec: ResolvedModelSpec, status?: ResolvedTeamMember["status"]) {
@@ -114,6 +115,7 @@ const worktreeIsolation = '先用`create_workspace(isolation:"worktree")`隔离�
 export function formatSwarmModeInstructions(
   swarm: ResolvedSwarmModeState,
   resolvedMembers: readonly Pick<ResolvedTeamMember, "catalogVerifiedProvider" | "swarmProviderOverridden">[] = [],
+  audience: "roster" | "commander" = "roster",
 ): string {
   const totalCap = resolveSwarmTotalConcurrencyCap(swarm, resolvedMembers);
   const strategy = swarm.concurrencyMode === "multiplier"
@@ -123,24 +125,39 @@ export function formatSwarmModeInstructions(
   const start = `Swarm 已开启（${strategy}，${duration}`;
   const lift = "临时解除fable、6.0–6.2或未知版astra≤1限制";
   const locks = "单机锁Freefall=1，同设备锁严格串行。";
+  const pool = totalCap === null ? "按角色生效上限调度。" : `本指挥下所有运行中子智能体合计≤${totalCap}，范围内角色共享总池。`;
   const dispatch = (totalCap === null
     ? "按独立模块/文件/测试/多角度审查并行扇出。文件/构建/测试/git冲突"
-    : `本指挥下所有运行中子智能体合计≤${totalCap}，范围内角色共享总池。模块/文件/测试/审查并行。冲突`) +
+    : pool + "模块/文件/测试/审查并行。冲突") +
     worktreeIsolation + "。统一审diff合入。" + locks;
   const restore = "到期/关闭恢复常规上限，不中断任务。";
   if (!swarm.providers.length) {
     const schedule = totalCap === null ? "，按角色生效上限调度" : "";
     return `${start}）。${lift}${schedule}。${dispatch}${restore}`;
   }
-  const providerList = swarm.providers.join("、");
+  // Reserve at most 54 UTF-16 units for three names, separators and the total count.
+  const names = swarm.providers.slice(0, 3).map(provider => {
+    const name = provider.replace(/\s+/g, " ");
+    return name.length <= 16 ? name : name.slice(0, 15).replace(/[\ud800-\udbff]$/, "") + "…";
+  });
+  const hasMore = swarm.providers.length > names.length;
+  const providerList = names.join("、") + (hasMore ? `等${swarm.providers.length}个` : "");
   const override = swarm.providerPolicy === "override";
   const scope = `${start}，${override ? "临时改用" : "仅限"}提供商：${providerList}`;
   const verified = resolvedMembers.filter(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm));
   if (!verified.length && (override || swarm.concurrencyMode === "target")) {
     return `${scope}；当前目录未确认可用 ${providerList} 模型，暂保持原模型与常规上限）。${locks}`;
   }
+  const applied = override && (verified.length === resolvedMembers.length || verified.some(item => item.swarmProviderOverridden));
+  // The Commander already spells out worktree isolation in its dispatch rules.
+  if (audience === "commander" || hasMore || names.some((name, i) => name !== swarm.providers[i])) {
+    const selection = applied && names.length === 1
+      ? `已将非 ${providerList} 角色临时切至 ${providerList}，`
+      : "仅范围内角色";
+    return `${scope}）。${selection}${lift}。${pool}` +
+      "冲突用worktree，统一审diff。Freefall=1，同设备串行。到期/关闭恢复原模型与上限，不中断任务。";
+  }
   if (override) {
-    const applied = verified.length === resolvedMembers.length || verified.some(item => item.swarmProviderOverridden);
     const selection = applied
       ? `已将非 ${providerList} 角色临时切至 ${providerList} 并按生效上限调度`
       : `仅已确认使用 ${providerList} 模型的角色按生效上限调度`;
@@ -151,6 +168,15 @@ export function formatSwarmModeInstructions(
     ? `仅对 ${providerList} 角色放大并发并${lift}，其余提供商保持原模型与常规上限。`
     : `${providerList} 角色可用至总上限并${lift}，其余角色保留常规上限，也占用总池。`;
   return `${scope}）。${selection}${dispatch}${restore}`;
+}
+
+export function formatSwarmCollabGuidance(swarm: ResolvedSwarmModeState): string {
+  if (!swarm.active) return "";
+  const dispatch = swarm.maxDepth === 2
+    ? "需再拆分可开allowLeadSpawn，Lead直派≤3个Helper，两级共享Root总池。"
+    : "仅指挥直属派发，禁Lead再派发。";
+  return "多片/多角度并行优先用team_swarm_plan申请原子预留、冲突隔离及无null的原生create_agent参数。" +
+    "team_swarm_board增量同步任务/契约/定向消息。" + dispatch;
 }
 
 export function buildCommanderPrompt({
@@ -273,7 +299,12 @@ export function buildCommanderPrompt({
     "7. 按用户要求team_update_member_model更新/重置覆盖并同步（忙则完成后），重开有效。",
   );
 
-  if (swarmMode?.active) lines.push("### Swarm 并行模式", formatSwarmModeInstructions(swarmMode, resolvedMembers));
+  if (swarmMode?.active) {
+    lines.push(
+      "### Swarm 并行模式", formatSwarmModeInstructions(swarmMode, resolvedMembers, "commander"),
+      formatSwarmCollabGuidance(swarmMode),
+    );
+  }
 
   if (desktopQA?.enabled ?? enableFreefallMcp) {
     const { commanderLine, platformLabel, scoringChannels } = describeHostQaLanes(hostPlatform);
@@ -296,17 +327,27 @@ export function buildCommanderPrompt({
   return lines.join("\n");
 }
 
-export function buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp = false, hostPlatform = detectHostPlatform() }: {
+export function buildSubagentRolePrompt({
+  preset, member, cwd, desktopQA, enableFreefallMcp = false, hostPlatform = detectHostPlatform(), swarmContext,
+}: {
   preset: TeamPreset;
   member: TeamMember;
   cwd?: string | null;
   hostPlatform?: HostPlatform;
   enableFreefallMcp?: boolean;
   desktopQA?: DesktopQaSettings;
+  swarmContext?: {
+    active: boolean;
+    roleKind: "lead" | "worker" | "helper";
+    maxDepth: SwarmMaxDepth;
+    allowLeadSpawn?: boolean;
+  };
 }): string {
   const responsibilities = member.responsibilities.trim();
   const instructions = member.rolePrompt.trim();
-  return [
+  const canSpawnHelpers = swarmContext?.active && swarmContext.roleKind === "lead" &&
+    swarmContext.maxDepth === 2 && swarmContext.allowLeadSpawn === true;
+  const lines = [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
     `${preset.name}（\`${preset.id}\`）成员，听从父会话（指挥）调度。`,
     ...(cwd ? [`工作目录 \`${cwd}\``] : []),
@@ -317,7 +358,19 @@ export function buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enable
     "### 执行与回报",
     "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
     "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
-    "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
+    canSpawnHelpers
+      ? "- 直派≤3个Helper并订阅后，先结束本轮等回调，收齐后再汇总并提交父任务，免回执。"
+      : "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
     "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。",
-  ].join("\n");
+  ];
+  if (swarmContext?.active) {
+    if (canSpawnHelpers) {
+      lines.push("- team_swarm_board同步任务/契约。拆分用team_swarm_plan+原生create_agent。");
+    } else if (swarmContext.roleKind === "helper") {
+      lines.push("- team_swarm_board 更新所领任务，向父 Lead 汇报，严禁再派发子智能体。");
+    } else {
+      lines.push("- 用 team_swarm_board 同步进度、契约和阻塞，不自行派发子智能体。");
+    }
+  }
+  return lines.join("\n");
 }

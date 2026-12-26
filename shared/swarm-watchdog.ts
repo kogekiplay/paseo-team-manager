@@ -1,0 +1,310 @@
+import { z } from "zod";
+import {
+  indexSwarmBindingEvidence, resolveSwarmReservationDeadline, type SwarmLiveAgent, type SwarmReservation,
+} from "./swarm-capacity.ts";
+
+export const SWARM_WATCHDOG_THRESHOLDS_MS = {
+  unboundReservationMs: 90_000,
+  claimedNoStartMs: 180_000,
+  staleProgressWarnMs: 480_000,
+  stalledErrorMs: 1_200_000,
+} as const;
+
+export const SwarmWarningKindSchema = z.enum([
+  "reservation_timeout", "claimed_not_started", "progress_stale", "suspected_stall",
+  "agent_exited_unsubmitted", "awaiting_permission", "awaiting_desktop_lock", "awaiting_dependency",
+  "capacity_oversubscribed", "depth_overflow", "snapshot_corrupt",
+]);
+export type SwarmWarningKind = z.infer<typeof SwarmWarningKindSchema>;
+export const SwarmWarningSeveritySchema = z.enum(["info", "warn", "error"]);
+export type SwarmWarningSeverity = z.infer<typeof SwarmWarningSeveritySchema>;
+export const SwarmBottleneckReasonSchema = z.enum([
+  "none", "insufficient_tasks", "dependency_wait", "capacity_limit", "provider_scope",
+  "permission_wait", "desktop_lock", "snapshot_corrupt", "draining",
+]);
+export type SwarmBottleneckReason = z.infer<typeof SwarmBottleneckReasonSchema>;
+
+const severityByKind: Record<SwarmWarningKind, SwarmWarningSeverity> = {
+  reservation_timeout: "warn",
+  claimed_not_started: "warn",
+  progress_stale: "warn",
+  suspected_stall: "error",
+  agent_exited_unsubmitted: "error",
+  awaiting_permission: "info",
+  awaiting_desktop_lock: "info",
+  awaiting_dependency: "info",
+  capacity_oversubscribed: "warn",
+  depth_overflow: "error",
+  snapshot_corrupt: "error",
+};
+const nonnegativeInt = z.int().nonnegative();
+const identifier = z.string().regex(/^[\p{L}\p{N}_.:@/-]+$/u)
+  .refine(value => !/\b(?:sk-|AIza|gh[pousr]_|xoxb-|AKIA)[\w-]+|(?:authorization|api[_-]?key|password|secret|token):/i.test(value));
+const referenceId = identifier.max(256);
+export const SwarmWatchdogWarningSchema = z.strictObject({
+  id: identifier.max(320),
+  kind: SwarmWarningKindSchema,
+  severity: SwarmWarningSeveritySchema,
+  taskId: referenceId.optional(),
+  agentId: referenceId.optional(),
+  dispatchId: referenceId.optional(),
+  sinceMs: nonnegativeInt,
+  elapsedMs: nonnegativeInt,
+  detailCode: z.enum([...SwarmWarningKindSchema.options, "waiting_on_agent", "task_blocked"]),
+}).refine(item => item.severity === severityByKind[item.kind]);
+export type SwarmWatchdogWarning = z.infer<typeof SwarmWatchdogWarningSchema>;
+
+function warningCounts(warnings: readonly SwarmWatchdogWarning[]) {
+  let warningCount = 0;
+  let errorCount = 0;
+  for (const { severity } of warnings) {
+    if (severity === "warn") warningCount++;
+    if (severity === "error") errorCount++;
+  }
+  return { warningCount, errorCount };
+}
+
+export const SwarmWatchdogSummarySchema = z.strictObject({
+  evaluatedAtMs: nonnegativeInt,
+  warnings: z.array(SwarmWatchdogWarningSchema),
+  warningCount: nonnegativeInt,
+  errorCount: nonnegativeInt,
+  nextDeadlineMs: nonnegativeInt.nullable(),
+  bottleneckReason: SwarmBottleneckReasonSchema,
+  recommendedAction: z.enum([
+    "none", "dispatch_ready", "resolve_permission", "inspect_stall", "reconcile_reservations", "recover_snapshot",
+  ]),
+}).refine(summary => {
+  const counts = warningCounts(summary.warnings);
+  return summary.warningCount === counts.warningCount && summary.errorCount === counts.errorCount
+    && (summary.nextDeadlineMs === null || summary.nextDeadlineMs > summary.evaluatedAtMs)
+    && summary.warnings.every(item => item.elapsedMs === summary.evaluatedAtMs - item.sinceMs);
+});
+export type SwarmWatchdogSummary = z.infer<typeof SwarmWatchdogSummarySchema>;
+
+export interface SwarmWatchdogTask {
+  readonly taskId: string;
+  readonly attempt?: number;
+  readonly status: "pending" | "claimed" | "in_progress" | "blocked" | "done" | "failed";
+  readonly ownerAgentId?: string | null;
+  readonly updatedAtMs: number;
+  readonly claimedAtMs?: number | null;
+  readonly lastProgressAtMs?: number | null;
+  readonly dependsOn?: readonly string[];
+  readonly waitingOn?: readonly string[];
+  readonly needsContractReview?: boolean;
+  readonly blocker?: string | null;
+}
+
+export interface SwarmWatchdogReservation extends Readonly<Partial<Omit<SwarmReservation, "boundAgentId">>> {
+  readonly dispatchId: string;
+  readonly taskId: string;
+  readonly createdAtMs: number;
+  readonly boundAgentId?: string | null;
+}
+
+export interface SwarmWatchdogAgent extends SwarmLiveAgent {
+  readonly agentId: string;
+  readonly status: string;
+  readonly updatedAtMs: number;
+  readonly waitingOn?: boolean;
+  readonly pendingWakeup?: boolean;
+  readonly pendingPermissionsCount?: number;
+}
+
+const exitedStatuses = new Set(["closed", "archived", "error", "errored", "missing"]);
+
+const thresholdSchema = z.strictObject({
+  unboundReservationMs: nonnegativeInt.default(SWARM_WATCHDOG_THRESHOLDS_MS.unboundReservationMs),
+  claimedNoStartMs: nonnegativeInt.default(SWARM_WATCHDOG_THRESHOLDS_MS.claimedNoStartMs),
+  staleProgressWarnMs: nonnegativeInt.default(SWARM_WATCHDOG_THRESHOLDS_MS.staleProgressWarnMs),
+  stalledErrorMs: nonnegativeInt.default(SWARM_WATCHDOG_THRESHOLDS_MS.stalledErrorMs),
+});
+
+export interface SwarmWatchdogInput {
+  readonly nowMs: number;
+  readonly tasks: readonly SwarmWatchdogTask[];
+  readonly reservations: readonly SwarmWatchdogReservation[];
+  readonly agents: readonly SwarmWatchdogAgent[];
+  readonly liveAgentsById?: ReadonlyMap<string, SwarmLiveAgent>;
+  readonly capacity: {
+    readonly totalCap?: number | null;
+    readonly totalAvailableSlots: number;
+    readonly overSubscribedBy: number;
+    readonly capacityKnown?: boolean;
+    readonly byRole?: Readonly<Record<string, { readonly available: number }>>;
+  };
+  readonly desktopLockAgentIds?: ReadonlySet<string> | readonly string[];
+  readonly depthOverflowAgentIds?: ReadonlySet<string> | readonly string[];
+  readonly snapshotCorrupt?: boolean;
+  readonly draining?: boolean;
+  readonly providerScopeLimited?: boolean;
+  readonly thresholds?: Readonly<z.input<typeof thresholdSchema>>;
+}
+
+function availableSlots(capacity: SwarmWatchdogInput["capacity"]): number {
+  if (capacity.capacityKnown === false || capacity.overSubscribedBy > 0) return 0;
+  // Without a shared cap the capacity ledger reports zero global slots and per-role availability.
+  if (capacity.totalCap === null && capacity.byRole) {
+    return Object.values(capacity.byRole).reduce((total, role) => total + role.available, 0);
+  }
+  return capacity.totalAvailableSlots;
+}
+
+function bottleneck(
+  input: SwarmWatchdogInput, kinds: ReadonlySet<SwarmWarningKind>, readyCount: number, slots: number,
+): SwarmBottleneckReason {
+  if (input.snapshotCorrupt) return "snapshot_corrupt";
+  if (input.draining) return "draining";
+  if (kinds.has("awaiting_permission")) return "permission_wait";
+  if (kinds.has("awaiting_desktop_lock")) return "desktop_lock";
+  if (input.providerScopeLimited) return "provider_scope";
+  if (slots <= 0) return "capacity_limit";
+  if (kinds.has("awaiting_dependency")) return "dependency_wait";
+  return readyCount < slots ? "insufficient_tasks" : "none";
+}
+
+function recommend(
+  input: SwarmWatchdogInput, kinds: ReadonlySet<SwarmWarningKind>, canDispatch: boolean,
+): SwarmWatchdogSummary["recommendedAction"] {
+  if (input.snapshotCorrupt) return "recover_snapshot";
+  if (kinds.has("awaiting_permission")) return "resolve_permission";
+  if (kinds.has("agent_exited_unsubmitted") || kinds.has("suspected_stall") || kinds.has("depth_overflow")) {
+    return "inspect_stall";
+  }
+  if (kinds.has("reservation_timeout") || kinds.has("capacity_oversubscribed")) return "reconcile_reservations";
+  if (kinds.has("claimed_not_started") || kinds.has("progress_stale")) return "inspect_stall";
+  return canDispatch && !input.draining && !input.providerScopeLimited ? "dispatch_ready" : "none";
+}
+
+// Keep identifiers and closed codes only. Blocker text and host diagnostics never cross this boundary.
+function safeId(value?: string | null): string | undefined {
+  return value && referenceId.safeParse(value).success ? value : undefined;
+}
+
+export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogSummary {
+  const { nowMs, tasks, reservations, agents, capacity } = input;
+  nonnegativeInt.parse(nowMs);
+  const thresholds = input.thresholds ? thresholdSchema.parse(input.thresholds) : SWARM_WATCHDOG_THRESHOLDS_MS;
+  const warnings: SwarmWatchdogWarning[] = [];
+  const kinds = new Set<SwarmWarningKind>();
+  let nextDeadlineMs: number | null = null;
+  let readyCount = 0;
+
+  function due(sinceMs: number, delayMs: number): boolean {
+    const deadline = nonnegativeInt.parse(sinceMs + delayMs);
+    if (deadline <= nowMs) return true;
+    if (nextDeadlineMs === null || deadline < nextDeadlineMs) nextDeadlineMs = deadline;
+    return false;
+  }
+
+  function add(
+    kind: SwarmWarningKind, sinceMs: number,
+    refs: { taskId?: string; agentId?: string | null; dispatchId?: string } = {},
+    detailCode: SwarmWatchdogWarning["detailCode"] = kind,
+  ) {
+    const taskId = safeId(refs.taskId);
+    const agentId = safeId(refs.agentId);
+    const dispatchId = safeId(refs.dispatchId);
+    const subject = dispatchId ?? taskId ?? agentId;
+    const since = Math.min(nowMs, nonnegativeInt.parse(sinceMs));
+    kinds.add(kind);
+    warnings.push({
+      id: subject ? `${kind}:${subject}` : kind,
+      kind, severity: severityByKind[kind], detailCode,
+      ...(taskId && { taskId }), ...(agentId && { agentId }), ...(dispatchId && { dispatchId }),
+      sinceMs: since, elapsedMs: nowMs - since,
+    });
+  }
+
+  const pending = new Map(tasks.filter(task => task.status === "pending" && !task.ownerAgentId)
+    .map(task => [task.taskId, task]));
+  const evidence = indexSwarmBindingEvidence(input.liveAgentsById);
+  const dispatched = new Map<string, number>();
+  const timeouts = new Map<string, SwarmWatchdogReservation>();
+  for (const reservation of reservations) {
+    const { taskId, createdAtMs, expiresAtMs, boundAgentId, status, taskAttempt } = reservation;
+    const task = pending.get(taskId);
+    if (!task || status === "released" || (task.attempt != null && task.attempt !== (taskAttempt ?? 1))) continue;
+    if (status === "expired") {
+      if (reservation.releaseReason !== "timeout") continue;
+    } else {
+      const ticket = {
+        ...reservation, status: status ?? "reserved", boundAgentId: boundAgentId ?? undefined,
+        expiresAtMs: expiresAtMs ?? createdAtMs + thresholds.unboundReservationMs,
+      };
+      const { expiry, observedAgentId, expired } = resolveSwarmReservationDeadline(ticket, nowMs, evidence);
+      if (status === "bound" || boundAgentId || !expired) {
+        if (!boundAgentId && status !== "bound" && !observedAgentId) due(createdAtMs, expiry - createdAtMs);
+        dispatched.set(taskId, Math.max(dispatched.get(taskId) ?? 0, createdAtMs));
+        continue;
+      }
+    }
+    const previous = timeouts.get(taskId);
+    if (!previous || previous.createdAtMs < createdAtMs) timeouts.set(taskId, reservation);
+  }
+  // Reconciliation can run before or after this evaluation. A live retry supersedes the old timeout.
+  for (const { taskId, dispatchId, createdAtMs } of timeouts.values()) {
+    const latestDispatch = dispatched.get(taskId);
+    if (latestDispatch == null || latestDispatch < createdAtMs) add("reservation_timeout", createdAtMs, { taskId, dispatchId });
+  }
+
+  const agentsById = new Map(agents.map(agent => [agent.agentId, agent]));
+  const desktopLocks = new Set(input.desktopLockAgentIds);
+  const completed = new Set(tasks.filter(task => task.status === "done").map(task => task.taskId));
+  for (const task of tasks) {
+    const { taskId, ownerAgentId: agentId, status, updatedAtMs } = task;
+    if (status === "done" || status === "failed") continue;
+    const agent = agentId ? agentsById.get(agentId) : undefined;
+    const refs = { taskId, agentId };
+
+    const permission = (agent?.pendingPermissionsCount ?? 0) > 0;
+    const locked = !!agentId && desktopLocks.has(agentId);
+    const blocked = status === "blocked" || !!task.blocker || task.needsContractReview;
+    const dependency = !!task.waitingOn?.length || task.dependsOn?.some(id => !completed.has(id));
+
+    // Idle owners, including queued wakeups, remain live and keep their task progress clock.
+    if (agentId && (status === "claimed" || status === "in_progress") && (!agent || exitedStatuses.has(agent.status))) {
+      add("agent_exited_unsubmitted", agent?.updatedAtMs ?? updatedAtMs, refs);
+      continue;
+    }
+
+    // The first-start deadline is independent of progress checks on work already in flight.
+    if (status === "claimed" && task.lastProgressAtMs == null) {
+      const since = task.claimedAtMs ?? updatedAtMs;
+      if (due(since, thresholds.claimedNoStartMs)) add("claimed_not_started", since, refs);
+    }
+
+    if (agent && permission) {
+      add("awaiting_permission", agent.updatedAtMs, refs);
+    } else if (locked) {
+      add("awaiting_desktop_lock", agent?.updatedAtMs ?? updatedAtMs, refs);
+    } else if (agent?.waitingOn) {
+      add("awaiting_dependency", agent.updatedAtMs, refs, "waiting_on_agent");
+    } else if (blocked) {
+      add("awaiting_dependency", updatedAtMs, refs, "task_blocked");
+    } else if (dependency) {
+      add("awaiting_dependency", updatedAtMs, refs);
+    } else if (status === "pending") {
+      if (!dispatched.has(taskId) && !agentId) readyCount++;
+    } else if (status === "in_progress") {
+      // Agent activity alone is not task progress. Escalation replaces the stale warning.
+      const since = task.lastProgressAtMs ?? updatedAtMs;
+      if (due(since, thresholds.stalledErrorMs)) add("suspected_stall", since, refs);
+      else if (due(since, thresholds.staleProgressWarnMs)) add("progress_stale", since, refs);
+    }
+  }
+
+  if (capacity.overSubscribedBy > 0) add("capacity_oversubscribed", nowMs);
+  for (const agentId of new Set(input.depthOverflowAgentIds)) {
+    add("depth_overflow", nowMs, { agentId });
+  }
+  if (input.snapshotCorrupt) add("snapshot_corrupt", nowMs);
+
+  const slots = availableSlots(capacity);
+  return {
+    evaluatedAtMs: nowMs, warnings, ...warningCounts(warnings),
+    nextDeadlineMs, bottleneckReason: bottleneck(input, kinds, readyCount, slots),
+    recommendedAction: recommend(input, kinds, readyCount > 0 && slots > 0),
+  };
+}

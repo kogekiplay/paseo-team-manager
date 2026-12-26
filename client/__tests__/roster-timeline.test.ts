@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import type { ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
 import {
   ROSTER_TIMELINE_KIND,
@@ -7,7 +10,14 @@ import {
   RosterTimelineItemDataSchema,
   type RosterSnapshot,
   type RosterSnapshotMember,
+  type RosterSwarmProgress,
 } from "../../shared/roster-timeline.ts";
+import {
+  deriveRosterTimelineCapacityView,
+  deriveSwarmRosterProgressPill,
+  planSwarmExpiryRefreshRetry,
+  resolveLiveFallbackSwarmExpiresAtMs,
+} from "../settings-layout-model.ts";
 import {
   deriveAgentQueueBadge,
   describeAgentQueueBadge,
@@ -1194,5 +1204,228 @@ describe("status tones, config formatting, timestamps, and auto-fetch guard", ()
     assert.equal(agents[2].messageQueue, undefined);
     assert.equal(deriveAgentQueueBadge(agents[2].messageQueue), null);
     assert.equal(getAgentQueueBadgeTone("neutral"), "foreground");
+  });
+
+  it("handles v0.17.0 swarmProgress with/without alerts and preserves compatibility with legacy snapshots", () => {
+    const cleanProgress: RosterSwarmProgress = {
+      runId: "run-17",
+      revision: 8,
+      status: "active",
+      leadCount: 2,
+      helperCount: 3,
+      totalTasks: 8,
+      pendingTasks: 1,
+      activeTasks: 3,
+      blockedTasks: 0,
+      doneTasks: 4,
+      failedTasks: 0,
+      reservedCount: 2,
+      warningCount: 0,
+      errorCount: 0,
+      bottleneckReason: "none",
+    };
+
+    const cleanItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-v017-swarm-clean",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          structuredContent: makeSnapshot({ swarmProgress: cleanProgress }),
+        },
+      },
+    };
+    const transformedClean = transformRosterToolCall({
+      item: cleanItem,
+      phase: "complete",
+    });
+    assert.ok(transformedClean);
+    const parsedClean = RosterTimelineItemDataSchema.parse(
+      transformedClean.items[0].data,
+    );
+    const cleanPill = deriveSwarmRosterProgressPill(
+      parsedClean.embeddedSnapshot?.swarmProgress,
+    );
+    assert.notEqual(cleanPill, null);
+    assert.equal(cleanPill!.done, 4);
+    assert.equal(cleanPill!.total, 8);
+    assert.equal(cleanPill!.inProgress, 3);
+    assert.equal(cleanPill!.reserved, 2);
+    assert.equal(cleanPill!.blocked, 0);
+    assert.equal(cleanPill!.alertCount, 0);
+    assert.equal(cleanPill!.severity, "none");
+
+    // Progress with watchdog warnings/errors and blocked tasks highlights severity
+    const alertProgress: RosterSwarmProgress = {
+      ...cleanProgress,
+      blockedTasks: 2,
+      warningCount: 1,
+      errorCount: 1,
+      bottleneckReason: "dependency_wait",
+    };
+    const alertItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-v017-swarm-alert",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          structuredContent: makeSnapshot({ swarmProgress: alertProgress }),
+        },
+      },
+    };
+    const transformedAlert = transformRosterToolCall({
+      item: alertItem,
+      phase: "complete",
+    });
+    assert.ok(transformedAlert);
+    const parsedAlert = RosterTimelineItemDataSchema.parse(
+      transformedAlert.items[0].data,
+    );
+    const alertPill = deriveSwarmRosterProgressPill(
+      parsedAlert.embeddedSnapshot?.swarmProgress,
+    );
+    assert.notEqual(alertPill, null);
+    assert.equal(alertPill!.blocked, 2);
+    assert.equal(alertPill!.alertCount, 2);
+    assert.equal(alertPill!.severity, "error");
+    assert.equal(alertPill!.bottleneck, "dependency_wait");
+
+    // Legacy snapshot omitting swarmProgress or carrying null yields null pill (zero visual impact)
+    const legacyItem: ToolCallTimelineItem = {
+      type: "tool_call",
+      callId: "call-v017-legacy-no-swarm",
+      name: "team_get_roster",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: { structuredContent: makeSnapshot() },
+      },
+    };
+    const transformedLegacy = transformRosterToolCall({
+      item: legacyItem,
+      phase: "complete",
+    });
+    assert.ok(transformedLegacy);
+    const parsedLegacy = RosterTimelineItemDataSchema.parse(
+      transformedLegacy.items[0].data,
+    );
+    assert.equal(parsedLegacy.embeddedSnapshot?.swarmProgress, undefined);
+    assert.equal(
+      deriveSwarmRosterProgressPill(parsedLegacy.embeddedSnapshot?.swarmProgress),
+      null,
+    );
+    assert.equal(deriveSwarmRosterProgressPill(null), null);
+
+    // Draining status exposes isDraining: true even with zero alerts (Fix #6 / #3 P2-3)
+    const drainingPill = deriveSwarmRosterProgressPill({
+      ...cleanProgress,
+      status: "draining",
+      bottleneckReason: "draining",
+    });
+    assert.notEqual(drainingPill, null);
+    assert.equal(drainingPill!.status, "draining");
+    assert.equal(drainingPill!.isDraining, true);
+    assert.equal(drainingPill!.severity, "none");
+
+    // Live-fallback multiplier mode snapshot with swarmProgress (no swarmCapacity) triggers expiry timer (Fix #7 / #3 P2-4)
+    const multiplierExpiresAt = "2026-12-27T05:30:00.000Z";
+    assert.equal(
+      resolveLiveFallbackSwarmExpiresAtMs({
+        source: "live-fallback",
+        snapshot: makeSnapshot({
+          swarmExpiresAt: multiplierExpiresAt,
+          swarmProgress: cleanProgress,
+        }),
+      }),
+      Date.parse(multiplierExpiresAt),
+    );
+
+    // Wave 7C (P2-4): live-fallback local expiry hides BOTH expired swarmCapacity AND expired swarmProgress
+    const expiresAtMs = Date.parse(multiplierExpiresAt);
+    const beforeExpiry = deriveRosterTimelineCapacityView({
+      source: "live-fallback",
+      snapshot: makeSnapshot({
+        swarmExpiresAt: multiplierExpiresAt,
+        swarmProgress: cleanProgress,
+      }),
+      nowMs: expiresAtMs - 10_000,
+    });
+    assert.equal(beforeExpiry.isLiveSwarmExpired, false);
+    assert.equal(beforeExpiry.effectiveSwarmProgress?.runId, "run-17");
+
+    const afterExpiry = deriveRosterTimelineCapacityView({
+      source: "live-fallback",
+      snapshot: makeSnapshot({
+        swarmExpiresAt: multiplierExpiresAt,
+        swarmCapacity: {
+          totalCap: 8,
+          totalRunning: 2,
+          totalIdle: 1,
+          totalAvailableSlots: 6,
+          capacityKnown: true,
+        },
+        swarmProgress: cleanProgress,
+      }),
+      nowMs: expiresAtMs + 1,
+    });
+    assert.equal(afterExpiry.isLiveSwarmExpired, true);
+    assert.equal(afterExpiry.effectiveSwarmCapacity, null);
+    assert.equal(afterExpiry.effectiveSwarmProgress, null);
+
+    // Embedded historical snapshot preserves swarmProgress even after swarmExpiresAt
+    const embeddedAfterExpiry = deriveRosterTimelineCapacityView({
+      source: "embedded",
+      snapshot: makeSnapshot({
+        swarmExpiresAt: multiplierExpiresAt,
+        swarmProgress: cleanProgress,
+      }),
+      nowMs: expiresAtMs + 60_000,
+    });
+    assert.equal(embeddedAfterExpiry.isLiveSwarmExpired, false);
+    assert.equal(embeddedAfterExpiry.effectiveSwarmProgress?.runId, "run-17");
+
+    // Bounded expiry retry schedule allows finite retries then exhausts cleanly
+    const retry0 = planSwarmExpiryRefreshRetry({
+      isStaleAfterExpiry: true,
+      isVisible: true,
+      attemptCount: 0,
+    });
+    const retryExhausted = planSwarmExpiryRefreshRetry({
+      isStaleAfterExpiry: true,
+      isVisible: true,
+      attemptCount: 3,
+    });
+    assert.equal(retry0.action, "schedule");
+    assert.equal(retryExhausted.action, "exhausted");
+
+    // Verify roster-timeline.tsx wires deriveSwarmRosterProgressPill, expiry hiding, bounded retry, and zero setInterval
+    const currentDir = path.dirname(fileURLToPath(import.meta.url));
+    const rosterTimelineSrc = fs.readFileSync(
+      path.resolve(currentDir, "..", "roster-timeline.tsx"),
+      "utf8",
+    );
+    assert.match(rosterTimelineSrc, /deriveSwarmRosterProgressPill/);
+    assert.match(rosterTimelineSrc, /resolveLiveFallbackSwarmExpiresAtMs/);
+    assert.match(rosterTimelineSrc, /effectiveSwarmProgress/);
+    assert.match(rosterTimelineSrc, /planSwarmExpiryRefreshRetry/);
+    assert.match(rosterTimelineSrc, /rosterTimeline\.swarmProgressBadge/);
+    assert.match(rosterTimelineSrc, /rosterTimeline\.swarmProgressWithAlertsBadge/);
+    assert.match(rosterTimelineSrc, /rosterTimeline\.swarmProgressDrainingSuffix/);
+    // Wave 9C (P2-4): live-fallback snapshot publication advances render clock in the exact same state update batch
+    assert.match(
+      rosterTimelineSrc,
+      /const commitNowMs = Date\.now\(\);[\s\S]*?setClockNowMs\(\(prev\) => Math\.max\(prev, commitNowMs\)\);[\s\S]*?setFetched\(/,
+    );
+    assert.equal(rosterTimelineSrc.includes("setInterval"), false);
   });
 });

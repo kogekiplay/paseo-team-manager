@@ -1,12 +1,15 @@
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc, getProviderCatalogRpc,
-  type ProviderCatalogEntry, type RosterCallDetailInput,
+  getSwarmBoardDetailRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent, type ProviderCatalogEntry, type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import {
@@ -16,6 +19,7 @@ import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { createRosterHistory } from "../roster-history.ts";
+import { SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
 import { fetchProviderCatalogSnapshot, handlePreviewCommanderPrompt, handleProviderControls, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
 import { createRosterTool } from "../tools.ts";
 import { commanderSnapshot, notifications } from "./test-helpers.ts";
@@ -247,12 +251,21 @@ test("agent panel prefers the session directory even with an explicit workspace 
 
 function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
     desktop?: Parameters<typeof registerTeamRpcs>[6], getSettings = settings.getSettings,
-    catalogCache?: Parameters<typeof registerTeamRpcs>[3]) {
-  const handlers = new Map<string, (input: unknown, context: { paseo: HostPaseoApi }) => unknown>();
+    catalogCache?: Parameters<typeof registerTeamRpcs>[3], swarmRuntime?: SwarmRuntimeService) {
+  const handlers = new Map<string, (input: unknown, context: {
+    paseo: HostPaseoApi; signal?: AbortSignal; push?: (event: SwarmUpdatesEvent) => Promise<void>;
+  }) => unknown>();
+  type Contract = { name: string; input: { parse(value: unknown): unknown }; output?: { parse(value: unknown): unknown } };
   const server = {
-    handle: (rpc: { name: string }, handler: NonNullable<ReturnType<typeof handlers.get>>) => handlers.set(rpc.name, handler),
+    handle(rpc: Contract, handler: NonNullable<ReturnType<typeof handlers.get>>) {
+      if (swarmRuntime && rpc.output) {
+        const output = rpc.output;
+        handlers.set(rpc.name, async (input, context) => output.parse(await handler(rpc.input.parse(input), context)));
+      } else handlers.set(rpc.name, handler);
+    },
   } as unknown as Pick<PluginServerContext, "handle">;
-  registerTeamRpcs(server, { ...settings, getSettings }, homeDir, catalogCache, undefined, getProtectedAgentIds, desktop);
+  registerTeamRpcs(server, { ...settings, getSettings }, homeDir, catalogCache, undefined, getProtectedAgentIds,
+    desktop, undefined, undefined, swarmRuntime);
   return handlers;
 }
 
@@ -290,7 +303,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: 2, multiplier: 4 });
   values = { ...values, swarmMode };
   const state = await workspace();
-  assert.deepEqual(state.swarmMode, { ...swarmMode, active: true, expired: false, remainingMs: 7_200_000 });
+  assert.deepEqual(state.swarmMode, { ...swarmMode, maxDepth: 2, active: true, expired: false, remainingMs: 7_200_000 });
   assert.equal(state.activePreset.members[0].maxConcurrency, 2);
   assert.equal(Object.hasOwn(state, "swarmCapacity"), false);
   assert.partialDeepStrictEqual(state.resolvedMembers[0], {
@@ -303,7 +316,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   assert.deepEqual(await preview({ swarmMode: { enabled: false } }), baseline);
   const draft = await preview({ swarmMode: { enabled: true, concurrencyMode: "target", targetConcurrency: 128, durationHours: null } });
   assert.deepEqual(draft.swarmMode, {
-    enabled: true, active: true, expired: false, concurrencyMode: "target", multiplier: 4, targetConcurrency: 128,
+    enabled: true, active: true, expired: false, concurrencyMode: "target", multiplier: 4, targetConcurrency: 128, maxDepth: 2,
     providers: [], providerPolicy: "filter", durationHours: null, activatedAt: null, expiresAt: null, remainingMs: null,
   });
   assert.match(draft.commanderPrompt, /backend 并行 128[\s\S]*总上限 128，手动关闭/);
@@ -311,7 +324,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   assert.equal(previewCommanderPromptRpc.input.safeParse({ swarmMode: { targetConcurrency: 129 } }).success, false);
   t.mock.timers.tick(7_200_000);
   const expired = await workspace();
-  assert.deepEqual(expired.swarmMode, { ...swarmMode, active: false, expired: true, remainingMs: null });
+  assert.deepEqual(expired.swarmMode, { ...swarmMode, maxDepth: 2, active: false, expired: true, remainingMs: null });
   assert.partialDeepStrictEqual(expired.resolvedMembers[0], {
     baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 3, availableSlots: 0,
   });
@@ -1109,7 +1122,7 @@ for (const rpc of [getRosterCallDetailRpc, getWorkspaceTeamStateRpc]) {
     const capacity = { baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 1, availableSlots: 1 };
     if (rpc === getWorkspaceTeamStateRpc) {
       const state = getWorkspaceTeamStateRpc.output.parse(result);
-      assert.deepEqual(state.swarmMode, { ...values.swarmMode, active: false, expired: false, remainingMs: null });
+      assert.deepEqual(state.swarmMode, { ...values.swarmMode, maxDepth: 2, active: false, expired: false, remainingMs: null });
       assert.partialDeepStrictEqual(state.resolvedMembers.find(member => member.roleId === "backend"), capacity);
     } else {
       const detail = getRosterCallDetailRpc.output.parse(result);
@@ -1139,11 +1152,11 @@ test("preview reads current Swarm settings after provider discovery and honors a
   values = { ...values, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
   scan.resume();
   const current = previewCommanderPromptRpc.output.parse(await pending);
-  assert.deepEqual(current.swarmMode, { ...values.swarmMode, active: false, expired: false, remainingMs: null });
+  assert.deepEqual(current.swarmMode, { ...values.swarmMode, maxDepth: 2, active: false, expired: false, remainingMs: null });
   assert.doesNotMatch(current.commanderPrompt, /Swarm/);
   assert.partialDeepStrictEqual(current.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 2 });
   const explicit = previewCommanderPromptRpc.output.parse(await draft);
-  assert.deepEqual(explicit.swarmMode, { ...swarmMode, active: true, expired: false, remainingMs: null });
+  assert.deepEqual(explicit.swarmMode, { ...swarmMode, maxDepth: 2, active: true, expired: false, remainingMs: null });
   assert.match(explicit.commanderPrompt, /backend 并行 8[\s\S]*### Swarm 并行模式/);
   assert.partialDeepStrictEqual(explicit.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 8 });
 });
@@ -1242,7 +1255,7 @@ test("archive RPC scopes by parent, deduplicates pages and keeps one matching id
     [{ [PARENT_AGENT_ID_LABEL]: "one" }, { [PARENT_AGENT_ID_LABEL]: "one" }, undefined, undefined]);
   const parentsChecked = () => calls.filter(({ filter }) => filter?.labels && filter.labels[PARENT_AGENT_ID_LABEL] !== "one")
     .map(({ filter }) => filter?.labels?.[PARENT_AGENT_ID_LABEL]).sort();
-  assert.deepEqual(parentsChecked(), archived.flatMap(id => [id, id]));
+  assert.deepEqual(parentsChecked(), archived.flatMap(id => [id, id, id, id]));
   for (const input of [{}, { includeAllCommanders: true }]) {
     archived.length = calls.length = 0;
     assert.deepEqual(await call(input), {
@@ -1250,7 +1263,7 @@ test("archive RPC scopes by parent, deduplicates pages and keeps one matching id
     });
     assert.deepEqual(archived.sort(), ["one-stale", "panel", "process", "review", "two-stale"]);
     assert.deepEqual(calls.filter(({ filter }) => !filter?.labels).map(({ page }) => page?.cursor), [undefined, "more"]);
-    assert.deepEqual(parentsChecked(), archived.flatMap(id => [id, id]));
+    assert.deepEqual(parentsChecked(), archived.flatMap(id => [id, id, id, id]));
     for (const { filter, includeBackground } of calls) {
       assert.equal(includeBackground, true);
       assert.ok(filter?.statuses?.includes("closed"));
@@ -1719,4 +1732,203 @@ test("live roster fallback and panel recheck settings after provider discovery",
     listModels, undefined, cache.getSettings);
   assert.ok(state.agents.every(agent => !Object.hasOwn(agent, "messageQueue")));
   assert.deepEqual(reads, []);
+});
+
+test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the local Root", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "team-rpc-"));
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const values = {
+    ...DEFAULT_TEAM_SETTINGS,
+    presets: [{ ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "main" })) }],
+    swarmMode: buildSwarmModeTogglePatch(undefined, true, { durationHours: null, concurrencyMode: "target", targetConcurrency: 8 }),
+  };
+  const runtime = new SwarmRuntimeService({
+    homeDir, directory, getSettings: () => values, isReady: () => true,
+    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
+  });
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const root = { ...commanderSnapshot(agentId, cwd), model: "main", currentModeId: null, updatedAt: recordedAt };
+  const rows: Partial<HostAgent>[] = [root];
+  const paseo = {
+    agents: {
+      list: async ({ filter }: HostAgentListOptions = {}) => {
+        const parent = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+        const workspaceId = (filter as { workspaceId?: string })?.workspaceId;
+        const filtered = rows.filter(agent => (!workspaceId || agent.workspaceId === workspaceId) &&
+          (!parent || agent.parentAgentId === parent));
+        return { entries: filtered.map(agent => ({ agent })), pageInfo: { nextCursor: null } };
+      },
+      ref: (id: string) => ({
+        address: { serverId: "local" }, refresh: async () => ({ agent: rows.find(row => row.id === id) }),
+      }),
+    },
+    workspaces: { ref: (id: string) => ({ refresh: async () => ({
+      id, workspaceDirectory: cwd, workspaceKind: "worktree", branch: "swarm/" + id,
+      parentWorkspaceId: id === "helper" ? "lead" : root.workspaceId,
+    }) }) },
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    providers: { snapshot: async () => ({ generatedAt: recordedAt, entries: [] }) },
+  } as unknown as HostPaseoApi;
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const detail = (input: object) => handlers.get(getSwarmBoardDetailRpc.name)!(input, { paseo });
+  const workspaceResponse = () => handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId }, { paseo });
+  const workspace = async () => getWorkspaceTeamStateRpc.output.parse(await workspaceResponse());
+  const controller = new AbortController();
+  const subscribe = async (input: object, events: SwarmUpdatesEvent[], host = paseo) => {
+    const cleanup = await handlers.get(swarmUpdatesSubscription.name)!(input, {
+      paseo: host, signal: controller.signal,
+      push: async event => { events.push(swarmUpdatesSubscription.event.parse(event)); },
+    });
+    assert.equal(typeof cleanup, "function");
+    return cleanup as () => void;
+  };
+  assert.deepEqual(await detail(scope), { found: false, ok: false, board: null, error: "swarm-board-unavailable" });
+  assert.equal(Object.hasOwn(await workspace(), "swarmBoard"), false);
+  const events: SwarmUpdatesEvent[] = [], workspaceEvents: SwarmUpdatesEvent[] = [], foreign: SwarmUpdatesEvent[] = [];
+  const unsubscribe = await subscribe(scope, events);
+  const closeWorkspace = await subscribe({ workspaceId: root.workspaceId }, workspaceEvents);
+  await subscribe({ ...scope, workspaceId: "elsewhere" }, foreign);
+  await subscribe({ ...scope, rootCommanderId: "sibling" }, foreign);
+  await subscribe(scope, foreign, { agents: { ref: () => ({ address: { serverId: "foreign" } }) } } as unknown as HostPaseoApi);
+  const task = { roleId: "backend", title: "Implement", goal: "private goal", isolation: "worktree" };
+  const result = await runtime.planDispatch(paseo, root, {
+    operationId: "batch", tasks: [
+      { ...task, taskId: "lead", allowLeadSpawn: true, branchName: "swarm/lead" },
+      { ...task, taskId: "worker", branchName: "swarm/worker" },
+    ],
+  });
+  if (!result.ok) assert.fail(result.code);
+  async function attach(spec: SwarmDispatch, parent: Partial<HostAgent> & Pick<HostAgent, "id" | "status">) {
+    const { labels } = spec.createAgentParams;
+    assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
+    const id = spec.taskId;
+    const row = { ...root, id, workspaceId: id, labels, parentAgentId: parent.id, metadata: {},
+      status: id === "worker" ? "idle" as const : "running" as const, nextTurnPending: id === "worker" };
+    rows.push(row);
+    if (id === "lead") {
+      const before = await workspace();
+      assert.equal(before.agents.find(agent => agent.agentId === id)?.swarmRunId, undefined);
+      assert.equal(before.swarmCapacity?.reservedCount, 2);
+    }
+    const opened = await runtime.authorizeOpenBefore(paseo, {
+      ...row, agentId: id, purpose: "interactive", reason: "create",
+    }, { root, parent, maxDepth: 2 });
+    assert.ok(opened.authorized);
+    return row;
+  }
+  const lead = await attach(result.dispatches[0], root);
+  await attach(result.dispatches[1], root);
+  rows.push({ ...root, id: "plain", parentAgentId: root.id, labels: { [LABEL_KEYS.role]: "backend" } });
+  const claim = await runtime.executeBoardAction(paseo, lead, {
+    action: "claim", operationId: "claim", taskId: "lead", expectedVersion: 1,
+  });
+  if (!claim.ok) assert.fail(claim.code);
+  const child = await runtime.planDispatch(paseo, lead, {
+    operationId: "children", tasks: [{ ...task, taskId: "helper", branchName: "swarm/helper" }],
+  });
+  if (!child.ok) assert.fail(child.code);
+  await attach(child.dispatches[0], lead);
+  const response = await workspaceResponse();
+  assert.doesNotMatch(JSON.stringify(response), /swarmHasPendingWakeup/);
+  const panel = getWorkspaceTeamStateRpc.output.parse(response);
+  assert.ok(panel.swarmBoard?.snapshotUpdatedAtMs);
+  assert.partialDeepStrictEqual(panel.swarmCapacity, { authoritative: true, totalRunning: 3,
+    reservedCount: 0, pendingWakeupCount: 1, totalAvailableSlots: 4 });
+  assert.partialDeepStrictEqual(panel.swarmBoard, {
+    runId: result.runId, counts: { total: 3 }, authoritativeCapacity: { totalPendingWakeup: 1 },
+  });
+  for (const [id, depth] of [["lead", 1], ["worker", 1], ["helper", 2]] as const) {
+    assert.partialDeepStrictEqual(panel.agents.find(item => item.agentId === id), {
+      swarmRootCommanderId: root.id, swarmDepth: depth, swarmRoleKind: id, swarmTaskId: id, swarmRunId: result.runId,
+      swarmPendingWakeup: id === "worker",
+    });
+  }
+  assert.equal(Object.hasOwn(panel.agents.find(item => item.agentId === "plain")!, "swarmRoleKind"), false);
+  const live = await detail(scope);
+  assert.partialDeepStrictEqual(live, { ok: true, board: { runId: result.runId } });
+  assert.equal(getSwarmBoardDetailRpc.output.parse(live).board?.counts.total, 3);
+  assert.doesNotMatch(JSON.stringify(live), /private goal/);
+  assert.partialDeepStrictEqual(await detail({ workspaceId: root.workspaceId }), { ok: true });
+  assert.partialDeepStrictEqual(await detail({ ...scope, workspaceId: "other" }), { ok: false, board: null });
+  rows.push({ ...root, id: "another" });
+  assert.partialDeepStrictEqual(await detail({ workspaceId: root.workspaceId }), { ok: false, board: null });
+  assert.equal((await workspace()).swarmBoard, undefined);
+  rows.pop();
+  assert.ok(events.some(event => event.runId === result.runId && event.revision >= 2));
+  assert.deepEqual(events, workspaceEvents);
+  assert.deepEqual(foreign, []);
+  const count = events.length;
+  unsubscribe();
+  values.swarmMode.enabled = false;
+  await runtime.onSettingsChanged(DEFAULT_TEAM_SETTINGS, values);
+  assert.equal(events.length, count);
+  assert.equal(workspaceEvents.at(-1)?.reason, "reset");
+  controller.abort();
+  closeWorkspace();
+  t.mock.method(runtime, "getWorkspaceBoardSummary", async () => { throw new Error("private failure"); });
+  const failed = await detail(scope);
+  assert.deepEqual(failed, { found: false, ok: false, board: null, error: "swarm-board-unavailable" });
+  assert.doesNotMatch(JSON.stringify(failed), /private/);
+  assert.equal((await workspace()).activeCommanderId, root.id);
+  await runtime.dispose();
+  await assert.rejects(subscribe(scope, events));
+  assert.deepEqual(await detail(scope), { found: false, ok: false, board: null, error: "swarm-board-unavailable" });
+});
+
+test("registered prompt previews distinguish Lead, Worker, Helper and ordinary roles", async () => {
+  const handlers = registeredHandlers();
+  const role = async (swarmRoleKind?: string, maxDepth = 2, enabled = true) => {
+    const input = previewCommanderPromptRpc.input.parse({
+      roleId: "backend", swarmRoleKind, swarmMode: { enabled, maxDepth, durationHours: null },
+    });
+    const output = await handlers.get(previewCommanderPromptRpc.name)!(input, { paseo: unusedPaseo });
+    return previewCommanderPromptRpc.output.parse(output).rolePrompt!;
+  };
+  assert.doesNotMatch(await role(), /team_swarm_/);
+  assert.doesNotMatch(await role("lead", 2, false), /team_swarm_/);
+  assert.match(await role("lead"), /team_swarm_plan/);
+  assert.doesNotMatch(await role("lead", 1), /team_swarm_plan/);
+  assert.match(await role("worker"), /team_swarm_board.*不自行派发/);
+  assert.match(await role("helper"), /team_swarm_board.*父 Lead/);
+});
+
+test("Swarm subscription waits for ready, aborts promptly, and rejects failed initialization", async t => {
+  let ready = false;
+  let resume!: () => void;
+  const wait = t.mock.method(settings, "waitReady", () => new Promise<void>(resolve => { resume = resolve; }));
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => ready });
+  t.after(() => runtime.dispose());
+  const listener = t.mock.method(runtime, "subscribeUpdates");
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  const paseo = { agents: { ref: () => ({ address: { serverId: "local" } }) } } as unknown as HostPaseoApi;
+  const subscribe = async (signal: AbortSignal) => handlers.get(swarmUpdatesSubscription.name)!({
+    workspaceId: "workspace", rootCommanderId: "commander",
+  }, { paseo, push: async () => {}, signal });
+  const aborted = new AbortController();
+  const cancelled = subscribe(aborted.signal);
+  aborted.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  resume();
+  const controller = new AbortController();
+  const failed = subscribe(controller.signal);
+  resume();
+  await assert.rejects(failed, /未就绪/);
+  const opening = subscribe(controller.signal);
+  assert.equal(listener.mock.callCount(), 0);
+  ready = true;
+  resume();
+  const cleanup = await opening;
+  assert.equal(typeof cleanup, "function");
+  assert.equal(wait.mock.callCount(), 3);
+  assert.equal(listener.mock.callCount(), 1);
+  controller.abort();
+  ready = false;
+  const interrupted = assert.rejects(subscribe(new AbortController().signal), { name: "AbortError" });
+  await runtime.dispose();
+  await interrupted;
+  assert.equal(listener.mock.callCount(), 1);
 });

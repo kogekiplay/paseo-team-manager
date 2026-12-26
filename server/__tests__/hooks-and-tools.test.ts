@@ -4,6 +4,9 @@ import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import { describeHostQaLanes, requiredFreefallTools } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { z } from "zod";
 import type { PluginHookRequests } from "@getpaseo/plugin/server";
@@ -16,6 +19,8 @@ import {
 } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
+import { SwarmRuntimeService } from "../swarm-runtime.ts";
+import { createSwarmBoardTool } from "../swarm-tools.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { clearCommanderSessionOverrides, createRenameSessionTool, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
 import { handleSetSessionTitleManagement } from "../rpc.ts";
@@ -1574,4 +1579,85 @@ test("Antigravity [qa] #3 with three Commander prompts and human input stays pro
   assert.match((await call()).text!, /\n可归档 1 个（archive_agent）：stale\(closed\)$/);
   assert.deepEqual(reads, [qa.id, qa.id]);
   assert.deepEqual(writes, []);
+});
+
+test("member open combines desktop and board tools and respects host tool exclusions", t => {
+  const values = applyDesktopQaPatch(settings, { enabled: true });
+  const lock = new DesktopQaCoordinator();
+  const runtime = new SwarmRuntimeService({ homeDir, isReady: () => true, getSettings: () => values });
+  t.after(async () => { lock.dispose(); await runtime.dispose(); });
+  const desktop = createDesktopQaLockTool(() => values, homeDir, lock);
+  const board = createSwarmBoardTool(runtime);
+  const request = { ...openRequest, agentId: "operator", labels: { ...parentLabel, [LABEL_KEYS.role]: "qa" } };
+  const ordinary = applyAgentOpenBefore(request, values, tool, homeDir, [], [], null, desktop, "darwin");
+  assert.deepEqual(ordinary?.tools, [desktop]);
+  assert.doesNotMatch(ordinary!.appendSystemPrompt![0], /team_swarm_/);
+  const open = (disabledTools: string[]) => applyAgentOpenBefore({
+    ...request, capabilities: { ...capabilities, disabledTools },
+  }, values, tool, homeDir, [], [], null, desktop, "darwin", [board], {
+    active: true, roleKind: "worker", maxDepth: 2, taskId: "verify",
+  });
+  assert.deepEqual(open([])?.tools, [desktop, board]);
+  assert.deepEqual(open([desktop.name])?.tools, [board]);
+  assert.deepEqual(open([board.name])?.tools, [desktop]);
+  assert.equal(open([desktop.name, board.name])?.tools, request.tools);
+});
+
+test("team_get_roster records compact board progress and authoritative slots and preserves the disabled response", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "team-roster-"));
+  const [preset] = settings.presets;
+  const configured = { ...settings, presets: [{
+    ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "auto/gpt-6.2-sol" })),
+  }] };
+  let values: typeof settings = configured;
+  const agent = commanderSnapshot("commander", cwd, workspaceId);
+  const paseo = { agents: {
+    list: async () => ({ entries: [{ agent }], pageInfo: { nextCursor: null } }),
+    ref: () => ({ address: { serverId: "host" }, refresh: async () => ({ agent }) }),
+  } } as unknown as PaseoApi;
+  const catalog = { ensureFreshDetailed: async () => ({ providers: codexCatalog, fresh: true, unchanged: true }) };
+  const runtime = new SwarmRuntimeService({ directory, homeDir, getSettings: () => values, isReady: () => true, catalogCache: catalog });
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const snapshots: RosterSnapshot[] = [];
+  const history = { record: (_id: string, { snapshot }: { snapshot: RosterSnapshot }) => { snapshots.push(snapshot); } };
+  const roster = createRosterTool(() => values, homeDir, catalog, history, undefined, undefined, undefined, runtime);
+  const context = { agent, paseo, notifications, signal: new AbortController().signal };
+  const baseline = await createRosterTool(() => values, homeDir, catalog).execute({}, context);
+  assert.deepEqual(await roster.execute({}, context), baseline);
+  assert.equal(Object.hasOwn(snapshots[0], "swarmProgress"), false);
+  values = { ...configured, swarmMode: buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, concurrencyMode: "target", targetConcurrency: 4,
+  }) };
+  const plan = await runtime.planDispatch(paseo, agent, {
+    operationId: "reserve", tasks: [{ taskId: "first", title: "Implement", roleId: "backend", goal: "private work" }],
+  });
+  if (!plan.ok) assert.fail(plan.code);
+  const reads = t.mock.method(runtime, "getWorkspaceBoardSnapshot");
+  const result = await roster.execute({}, context);
+  assert.equal(reads.mock.callCount(), 1);
+  assert.partialDeepStrictEqual(snapshots[1].swarmCapacity, {
+    totalCap: 4, totalAvailableSlots: 3, reservedCount: 1, pendingWakeupCount: 0, authoritative: true,
+  });
+  assert.partialDeepStrictEqual(snapshots[1].swarmProgress, {
+    runId: plan.runId, status: "active", totalTasks: 1, reservedCount: 1, doneTasks: 0,
+  });
+  assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot?.swarmProgress, snapshots[1].swarmProgress);
+  assert.match(result.text!, /黑板.*完成 0\/1.*预留 1.*权威可用槽位 3/);
+  assert.doesNotMatch(result.text!, /private work/);
+  const timed = buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: 24, concurrencyMode: "multiplier", multiplier: 2,
+  });
+  values = { ...configured, swarmMode: timed };
+  await roster.execute({}, context);
+  assert.equal(reads.mock.callCount(), 2);
+  assert.equal(snapshots[2].swarmProgress?.runId, plan.runId);
+  assert.equal(snapshots[2].swarmExpiresAt, new Date(timed.expiresAt!).toISOString());
+  const previous = values;
+  values = configured;
+  await runtime.onSettingsChanged(values, previous);
+  assert.match((await roster.execute({}, context)).text!, /黑板（排空中）.*权威可用槽位 0/);
+  assert.equal(snapshots[3].swarmProgress?.status, "draining");
 });

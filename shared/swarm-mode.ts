@@ -7,6 +7,10 @@ export type SwarmDurationHours = (typeof SWARM_DURATION_PRESETS_HOURS)[number] |
 export const SWARM_MULTIPLIER_PRESETS = [2, 3, 4, 8] as const;
 export const SWARM_TARGET_PRESETS = [8, 16, 32, 64, 128] as const;
 export const MAX_SWARM_MULTIPLIER = 16;
+export const SWARM_MAX_DEPTH_VALUES = [1, 2] as const;
+export type SwarmMaxDepth = (typeof SWARM_MAX_DEPTH_VALUES)[number];
+export const DEFAULT_SWARM_MAX_DEPTH: SwarmMaxDepth = 2;
+export const SwarmMaxDepthSchema = z.union([z.literal(1), z.literal(2)]);
 export const SWARM_PROVIDER_POLICIES = ["filter", "override"] as const;
 export const SwarmProviderPolicySchema = z.enum(SWARM_PROVIDER_POLICIES);
 export type SwarmProviderPolicy = z.infer<typeof SwarmProviderPolicySchema>;
@@ -40,6 +44,7 @@ export const SwarmModeSettingsSchema = z.object({
   enabled: z.boolean().default(false),
   providers: swarmProvidersWireSchema,
   providerPolicy: SwarmProviderPolicySchema.default("filter"),
+  maxDepth: SwarmMaxDepthSchema.optional(),
   concurrencyMode: SwarmConcurrencyModeSchema.default("multiplier"),
   multiplier: multiplierSchema.default(4),
   targetConcurrency: targetSchema.default(16),
@@ -58,6 +63,7 @@ export const SwarmModeSummarySchema = z.object({
   expired: z.boolean(),
   providers: swarmProvidersWireSchema,
   providerPolicy: SwarmProviderPolicySchema.default("filter"),
+  maxDepth: SwarmMaxDepthSchema.default(DEFAULT_SWARM_MAX_DEPTH),
   concurrencyMode: SwarmConcurrencyModeSchema,
   multiplier: multiplierSchema,
   targetConcurrency: targetSchema,
@@ -77,6 +83,9 @@ export const SwarmCapacitySummarySchema = z.object({
   totalIdle: z.number().int().min(0),
   totalAvailableSlots: z.number().int().min(0),
   capacityKnown: z.boolean().default(true),
+  reservedCount: z.number().int().nonnegative().optional(),
+  pendingWakeupCount: z.number().int().nonnegative().optional(),
+  authoritative: z.boolean().optional(),
 });
 export type SwarmCapacitySummary = z.infer<typeof SwarmCapacitySummarySchema>;
 
@@ -86,6 +95,7 @@ const tolerantSettings = z.object({
   enabled: z.boolean().catch(defaults.enabled),
   providers: z.preprocess(normalizeSwarmProviders, z.array(z.string())),
   providerPolicy: SwarmProviderPolicySchema.catch(defaults.providerPolicy),
+  maxDepth: SwarmMaxDepthSchema.catch(DEFAULT_SWARM_MAX_DEPTH).optional(),
   concurrencyMode: SwarmConcurrencyModeSchema.catch(defaults.concurrencyMode),
   multiplier: multiplierSchema.catch(defaults.multiplier),
   targetConcurrency: targetSchema.catch(defaults.targetConcurrency),
@@ -114,6 +124,7 @@ export function resolveSwarmModeState(raw?: SwarmModeSettings | null, nowMs = Da
   const active = enabled && (expiresAt === null ? durationHours === null : nowMs < expiresAt);
   return {
     ...configured, configured, expiresAt, active,
+    maxDepth: configured.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH,
     expired: enabled && expiresAt !== null && nowMs >= expiresAt,
     remainingMs: active && expiresAt !== null ? Math.max(0, expiresAt - nowMs) : null,
   };
@@ -140,6 +151,7 @@ export function buildSwarmModeTogglePatch(
     concurrencyMode?: SwarmConcurrencyMode;
     providers?: readonly string[];
     providerPolicy?: SwarmProviderPolicy;
+    maxDepth?: SwarmMaxDepth;
     multiplier?: number;
     targetConcurrency?: number;
     nowMs?: number;
@@ -166,6 +178,32 @@ export function applySwarmModePatch(
     return { ...next, activatedAt: previous.activatedAt, expiresAt: previous.expiresAt };
   }
   return next;
+}
+
+export type SwarmGenerationInput = Pick<SwarmModeSummary, "active" | "multiplier" | "targetConcurrency" | "providerPolicy"> & {
+  readonly providers: readonly string[];
+  readonly maxDepth?: SwarmMaxDepth;
+  readonly activatedAt?: number | null;
+  readonly presetId: string;
+  readonly teamSyncFingerprint: string;
+  readonly catalogVersion: string | null;
+} & ({ readonly strategy: SwarmConcurrencyMode } | { readonly concurrencyMode: SwarmConcurrencyMode });
+
+export function computeSwarmGeneration(input: SwarmGenerationInput): string {
+  // The activation timestamp distinguishes successive windows with identical settings.
+  const canonical = JSON.stringify([
+    input.active, input.activatedAt ?? null, "strategy" in input ? input.strategy : input.concurrencyMode,
+    input.multiplier, input.targetConcurrency, normalizeSwarmProviders(input.providers), input.providerPolicy,
+    input.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH, input.presetId, input.teamSyncFingerprint, input.catalogVersion,
+  ]);
+  // Use the same portable two-direction hash as long member fingerprints.
+  let forward = 0x811c9dc5;
+  let reverse = 0x811c9dc5;
+  for (let index = 0; index < canonical.length; index++) {
+    forward = Math.imul(forward ^ canonical.charCodeAt(index), 0x01000193);
+    reverse = Math.imul(reverse ^ canonical.charCodeAt(canonical.length - index - 1), 0x01000193);
+  }
+  return (forward >>> 0).toString(16).padStart(8, "0") + (reverse >>> 0).toString(16).padStart(8, "0");
 }
 
 export function isProviderIncludedInSwarm(
@@ -199,23 +237,42 @@ export function resolveEffectiveMemberConcurrency(
   return Math.max(base, Math.min(MAX_MEMBER_CONCURRENCY, base * swarm.multiplier));
 }
 
+type SwarmCapState = Pick<ResolvedSwarmModeState, "active" | "concurrencyMode" | "targetConcurrency" | "providers">;
+interface SwarmCapMember {
+  readonly catalogVerifiedProvider?: string | null;
+  readonly provider?: string | null;
+  readonly swarmProviderVerified?: boolean;
+}
+
+function hasVerifiedSwarmScope(swarm: SwarmCapState, resolvedMembers: readonly SwarmCapMember[] = []): boolean {
+  if (swarm.providers.length === 0) return true;
+  // An explicit null from the resolver takes precedence over summary fields.
+  return resolvedMembers.some(member => member.catalogVerifiedProvider !== undefined
+    ? isProviderIncludedInSwarm(member.catalogVerifiedProvider, swarm)
+    : member.swarmProviderVerified === true && isProviderIncludedInSwarm(member.provider, swarm));
+}
+
 export function resolveSwarmTotalConcurrencyCap(
-  swarm?: Pick<ResolvedSwarmModeState, "active" | "concurrencyMode" | "targetConcurrency" | "providers"> | null,
-  resolvedMembers: readonly {
-    readonly catalogVerifiedProvider?: string | null;
-    readonly provider?: string | null;
-    readonly swarmProviderVerified?: boolean;
-  }[] = [],
+  swarm?: SwarmCapState | null, resolvedMembers: readonly SwarmCapMember[] = [],
 ): number | null {
-  if (!swarm?.active || swarm.concurrencyMode !== "target") return null;
-  if (swarm.providers.length > 0) {
-    // An explicit null from the resolver takes precedence over summary fields.
-    const verified = resolvedMembers.some(member => member.catalogVerifiedProvider !== undefined
-      ? isProviderIncludedInSwarm(member.catalogVerifiedProvider, swarm)
-      : member.swarmProviderVerified === true && isProviderIncludedInSwarm(member.provider, swarm));
-    if (!verified) return null;
-  }
+  if (!swarm?.active || swarm.concurrencyMode !== "target" || !hasVerifiedSwarmScope(swarm, resolvedMembers)) return null;
   return getMemberMaxConcurrency({ maxConcurrency: swarm.targetConcurrency });
+}
+
+export function resolveSwarmManagedTotalCap(
+  swarm: SwarmCapState | null | undefined,
+  effectiveRoleCaps: readonly number[],
+  opts: { scopeVerified?: boolean; resolvedMembers?: readonly SwarmCapMember[] } = {},
+): number | null {
+  if (!swarm?.active) return null;
+  if (swarm.concurrencyMode === "target") return resolveSwarmTotalConcurrencyCap(swarm, opts.resolvedMembers);
+  const scopeVerified = opts.scopeVerified ?? hasVerifiedSwarmScope(swarm, opts.resolvedMembers);
+  if (!scopeVerified) return null;
+  let total = 0;
+  for (const cap of effectiveRoleCaps) {
+    if (Number.isInteger(cap) && cap > 0) total += cap;
+  }
+  return total > 0 ? Math.min(MAX_MEMBER_CONCURRENCY, total) : null;
 }
 
 // Callers select this Commander's direct children before applying the pool rules.
@@ -251,6 +308,16 @@ export function toSwarmModeSummary({ configured, ...summary }: ResolvedSwarmMode
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function downgradeTeamSettingsV017ToV016(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  if (raw.version === 9 && isRecord(raw.values)) {
+    return { ...raw, values: downgradeTeamSettingsV017ToV016(raw.values) };
+  }
+  if (!isRecord(raw.swarmMode) || !Object.hasOwn(raw.swarmMode, "maxDepth")) return raw;
+  const { maxDepth, ...swarmMode } = raw.swarmMode;
+  return { ...raw, swarmMode };
 }
 
 export function downgradeTeamSettingsV016ToV015(raw: unknown): unknown {

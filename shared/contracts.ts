@@ -1,6 +1,6 @@
 import { DesktopQaStatusOutputSchema } from "./freefall-contracts.ts";
 import { DesktopQaDeciderProviderSchema, DesktopQaSettingsPatchSchema } from "./desktop-qa-settings.ts";
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { AgentMessageQueueSummarySchema } from "./message-queue.ts";
 import {
@@ -9,10 +9,17 @@ import {
 } from "./roster-timeline.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 import { SessionTitleManagementStatusSchema } from "./session-title.ts";
-import { SwarmCapacitySummarySchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
+import {
+  detectSensitiveSwarmSecret, SwarmBoardSnapshotSchema, SwarmIntegrationStatusSchema, SwarmMessageKindSchema,
+  SwarmRunStatusSchema, SwarmTaskStatusSchema,
+} from "./swarm-board.ts";
+import { SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
+import { SwarmCapacitySummarySchema, SwarmMaxDepthSchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
+import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 
 export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema, ResolvedModelSpecSchema };
-export type { ResolvedModelSpec } from "./roster-timeline.ts";
+export { RosterSwarmProgressSchema, type ResolvedModelSpec, type RosterSwarmProgress } from "./roster-timeline.ts";
+export type { SwarmRoleKind } from "./swarm-scope.ts";
 
 const providerControlFields = {
   key: z.string(),
@@ -142,6 +149,8 @@ export const setSessionTeamModeOutputSchema = z.object({
   reloadRequired: z.boolean(),
 });
 
+const swarmSummaryText = z.string().refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
+export const SwarmRoleKindSchema = z.enum(["commander", "lead", "worker", "helper"]);
 export const WorkspaceTeamAgentSchema = z.object({
   agentId: z.string(),
   title: z.string().nullable(),
@@ -168,7 +177,73 @@ export const WorkspaceTeamAgentSchema = z.object({
   syncReason: z.string().nullable().optional(),
   targetProviderModel: z.string().nullable().optional(),
   swarmSyncAffected: z.boolean().optional(),
+  swarmRootCommanderId: z.string().nullable().optional(),
+  swarmDepth: z.number().int().min(0).max(2).nullable().optional(),
+  swarmRoleKind: SwarmRoleKindSchema.optional(),
+  swarmTaskId: z.string().nullable().optional(),
+  swarmRunId: z.string().nullable().optional(),
+  swarmPendingWakeup: z.boolean().optional(),
+  swarmWaitingOn: swarmSummaryText.nullable().optional(),
+  swarmWorktreeBranch: z.string().nullable().optional(),
 });
+
+// Keep the board's identifier checks, but allow only the fields intended for the panel.
+const swarmId = SwarmBoardSnapshotSchema.shape.runId;
+const swarmCount = z.number().int().nonnegative();
+export const WorkspaceSwarmTaskSummarySchema = z.strictObject({
+  taskId: swarmId,
+  parentTaskId: swarmId.nullable(),
+  roleId: swarmId,
+  title: swarmSummaryText.max(160),
+  status: SwarmTaskStatusSchema,
+  ownerAgentId: swarmId.nullable(),
+  ownerRoleId: swarmId.nullable(),
+  dependsOn: z.array(swarmId),
+  isolation: z.enum(["inherit", "worktree"]),
+  workspaceId: swarmId.nullable(),
+  branchName: swarmId.nullable(),
+  allowLeadSpawn: z.boolean(),
+  waitingOn: swarmSummaryText.nullable(),
+  integrationStatus: SwarmIntegrationStatusSchema,
+  updatedAtMs: swarmCount,
+  version: swarmCount,
+});
+export const WorkspaceSwarmMessageSummarySchema = z.strictObject({
+  messageId: swarmId,
+  kind: SwarmMessageKindSchema,
+  fromAgentId: swarmId,
+  fromRoleId: swarmId,
+  toAgentId: swarmId.nullable(),
+  toRoleId: swarmId.nullable(),
+  taskId: swarmId.nullable(),
+  body: swarmSummaryText.max(300),
+  createdAtMs: swarmCount,
+});
+export const WorkspaceSwarmBoardCountsSchema = z.strictObject({
+  total: swarmCount,
+  pending: swarmCount,
+  claimed: swarmCount,
+  inProgress: swarmCount,
+  blocked: swarmCount,
+  done: swarmCount,
+  failed: swarmCount,
+  cancelled: swarmCount,
+});
+export const WorkspaceSwarmBoardSummarySchema = z.strictObject({
+  runId: swarmId,
+  generation: swarmCount,
+  status: SwarmRunStatusSchema,
+  revision: swarmCount,
+  snapshotUpdatedAtMs: swarmCount.optional(),
+  maxDepth: SwarmMaxDepthSchema,
+  authoritativeCapacity: SwarmAuthoritativeCapacitySchema,
+  counts: WorkspaceSwarmBoardCountsSchema,
+  tasks: z.array(WorkspaceSwarmTaskSummarySchema),
+  recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(50),
+  watchdog: SwarmWatchdogSummarySchema,
+}).refine(({ authoritativeCapacity }) => Object.entries(authoritativeCapacity.byRole).every(
+  ([key, role]) => !detectSensitiveSwarmSecret(key) && !detectSensitiveSwarmSecret(role.roleId),
+), "SENSITIVE_CONTENT_REJECTED");
 
 export const providerCatalogInputSchema = z.object({ cwd: z.string().optional(), refresh: z.boolean().optional() });
 export const providerCatalogOutputSchema = z.object({
@@ -215,6 +290,7 @@ export const workspaceTeamStateOutputSchema = z.object({
   activePreset: TeamPresetSchema,
   swarmMode: SwarmModeSummarySchema.optional(),
   swarmCapacity: SwarmCapacitySummarySchema.optional(),
+  swarmBoard: WorkspaceSwarmBoardSummarySchema.optional(),
   activeCommanderId: z.string().nullable().optional(),
   sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
@@ -225,6 +301,33 @@ export const workspaceTeamStateOutputSchema = z.object({
   })),
   agents: z.array(WorkspaceTeamAgentSchema),
 });
+export const swarmUpdatesInputSchema = z.strictObject({
+  workspaceId: z.string().trim().min(1),
+  rootCommanderId: z.string().trim().min(1).optional(),
+});
+export const swarmUpdatesEventSchema = z.strictObject({
+  rootCommanderId: z.string().min(1),
+  runId: z.string().nullable(),
+  generation: swarmCount,
+  revision: swarmCount,
+  status: SwarmRunStatusSchema.nullable(),
+  reason: z.enum(["board", "capacity", "watchdog", "lifecycle", "reset"]),
+  warningCount: swarmCount,
+  errorCount: swarmCount,
+  totalAvailableSlots: swarmCount,
+  totalReserved: swarmCount,
+  updatedAtMs: swarmCount,
+});
+export const swarmBoardDetailInputSchema = z.strictObject({
+  workspaceId: z.string().trim().min(1),
+  rootCommanderId: z.string().trim().min(1).optional(),
+});
+export const swarmBoardDetailOutputSchema = z.object({
+  found: z.boolean(),
+  board: WorkspaceSwarmBoardSummarySchema.nullable(),
+  ok: z.boolean().optional(),
+  error: z.string().nullable().optional(),
+});
 export const previewCommanderPromptInputSchema = z.object({
   preset: TeamPresetSchema.optional(),
   presetId: z.string().optional(),
@@ -234,6 +337,7 @@ export const previewCommanderPromptInputSchema = z.object({
   enableFreefallMcp: z.boolean().optional(),
   desktopQA: DesktopQaSettingsPatchSchema.optional(),
   swarmMode: SwarmModeSettingsSchema.optional(),
+  swarmRoleKind: SwarmRoleKindSchema.optional(),
 });
 export {
   workspaceTeamStateOutputSchema as WorkspaceTeamStateOutputSchema,
@@ -322,6 +426,12 @@ export const setSessionTeamModeRpc = defineRpc({
 export const getWorkspaceTeamStateRpc = defineRpc({
   name: "team.workspace_state", input: workspaceTeamStateInputSchema, output: workspaceTeamStateOutputSchema,
 });
+export const swarmUpdatesSubscription = defineSubscription({
+  name: "team.swarm_updates", input: swarmUpdatesInputSchema, event: swarmUpdatesEventSchema,
+});
+export const getSwarmBoardDetailRpc = defineRpc({
+  name: "team.swarm_board_detail", input: swarmBoardDetailInputSchema, output: swarmBoardDetailOutputSchema,
+});
 export const previewCommanderPromptRpc = defineRpc({
   name: "team.preview_prompt", input: previewCommanderPromptInputSchema, output: previewCommanderPromptOutputSchema,
 });
@@ -364,6 +474,14 @@ export type SetSessionTeamModeInput = z.infer<typeof setSessionTeamModeInputSche
 export type SetSessionTeamModeOutput = z.infer<typeof setSessionTeamModeOutputSchema>;
 export type WorkspaceTeamStateInput = z.infer<typeof workspaceTeamStateInputSchema>;
 export type WorkspaceTeamStateOutput = z.infer<typeof workspaceTeamStateOutputSchema>;
+export type WorkspaceSwarmTaskSummary = z.infer<typeof WorkspaceSwarmTaskSummarySchema>;
+export type WorkspaceSwarmMessageSummary = z.infer<typeof WorkspaceSwarmMessageSummarySchema>;
+export type WorkspaceSwarmBoardCounts = z.infer<typeof WorkspaceSwarmBoardCountsSchema>;
+export type WorkspaceSwarmBoardSummary = z.infer<typeof WorkspaceSwarmBoardSummarySchema>;
+export type SwarmUpdatesInput = z.infer<typeof swarmUpdatesInputSchema>;
+export type SwarmUpdatesEvent = z.infer<typeof swarmUpdatesEventSchema>;
+export type SwarmBoardDetailInput = z.infer<typeof swarmBoardDetailInputSchema>;
+export type SwarmBoardDetailOutput = z.infer<typeof swarmBoardDetailOutputSchema>;
 export type SessionTitleManagementSummary = z.infer<typeof SessionTitleManagementSummarySchema>;
 export type SetSessionTitleManagementInput = z.infer<typeof setSessionTitleManagementInputSchema>;
 export type SetSessionTitleManagementOutput = z.infer<typeof setSessionTitleManagementOutputSchema>;

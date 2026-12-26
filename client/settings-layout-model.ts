@@ -5,10 +5,14 @@ import type {
   ProviderCatalogEntry,
   ProviderCatalogOutput,
   ResolvedMemberSummary,
+  RosterSwarmProgress,
   SessionKind,
   SessionTeamStateOutput,
   SessionTitleManagementSummary,
   SetSessionTitleManagementOutput,
+  SwarmRoleKind,
+  WorkspaceSwarmBoardSummary,
+  WorkspaceSwarmTaskSummary,
   WorkspaceTeamAgent,
   WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
@@ -34,8 +38,10 @@ import {
   type TeamMember,
   type TeamSettingsValues,
 } from "../shared/settings.ts";
+import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
 import {
   computeSwarmCapacitySummary,
+  DEFAULT_SWARM_MAX_DEPTH,
   isCommanderSwarmPoolChild,
   isProviderIncludedInSwarm,
   MAX_SWARM_PROVIDERS,
@@ -48,11 +54,17 @@ import {
   type SwarmCapacitySummary,
   type SwarmConcurrencyMode,
   type SwarmDurationHours,
+  type SwarmMaxDepth,
   type SwarmModeSettings,
   type SwarmModeSettingsPatch,
   type SwarmModeSummary,
   type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
+import type {
+  SwarmBottleneckReason,
+  SwarmWatchdogSummary,
+  SwarmWatchdogWarning,
+} from "../shared/swarm-watchdog.ts";
 
 export type ResponsiveWidthTier = "wide" | "medium" | "narrow";
 export type SettingsTabId = "orchestration" | "desktop-qa" | "general";
@@ -1461,6 +1473,7 @@ export interface SwarmBannerView {
   readonly expiresAt: number | null;
   readonly providers: readonly string[];
   readonly providerPolicy: SwarmProviderPolicy;
+  readonly maxDepth: SwarmMaxDepth;
   readonly concurrencyMode: SwarmConcurrencyMode;
   readonly multiplier: number;
   readonly targetConcurrency: number;
@@ -1678,6 +1691,7 @@ export function deriveSwarmBannerView(
       expiresAt: resolved.expiresAt,
       providers: [...resolved.providers],
       providerPolicy: resolved.providerPolicy,
+      maxDepth: resolved.maxDepth,
       concurrencyMode: resolved.concurrencyMode,
       multiplier: resolved.multiplier,
       targetConcurrency: resolved.targetConcurrency,
@@ -1702,6 +1716,7 @@ export function deriveSwarmBannerView(
       providers: normalizeSwarmProviders(swarm.providers),
       providerPolicy:
         swarm.providerPolicy === "override" ? "override" : "filter",
+      maxDepth: swarm.maxDepth === 1 ? 1 : DEFAULT_SWARM_MAX_DEPTH,
       concurrencyMode: swarm.concurrencyMode,
       multiplier: swarm.multiplier,
       targetConcurrency: swarm.targetConcurrency,
@@ -1721,6 +1736,7 @@ export function deriveSwarmBannerView(
     expiresAt: resolved.expiresAt,
     providers: [...resolved.providers],
     providerPolicy: resolved.providerPolicy,
+    maxDepth: resolved.maxDepth,
     concurrencyMode: resolved.concurrencyMode,
     multiplier: resolved.multiplier,
     targetConcurrency: resolved.targetConcurrency,
@@ -1913,6 +1929,9 @@ export interface PanelMemberConcurrencyView {
   readonly isSwarmBoosted: boolean;
   readonly runningCount: number;
   readonly idleCount: number;
+  readonly reservedCount?: number;
+  readonly pendingWakeupCount?: number;
+  readonly availableSlots?: number;
   readonly showSlotSummary: boolean;
   readonly isAtCapacity: boolean;
 }
@@ -1927,6 +1946,7 @@ export function deriveLiveSwarmCapacityView(params: {
     readonly provider?: string | null;
     readonly swarmProviderVerified?: boolean;
   }[];
+  readonly authoritativeCapacity?: SwarmAuthoritativeCapacity | null;
   readonly serverSwarmCapacity?: SwarmCapacitySummary | null;
   readonly serverMembersHaveCapacity: boolean;
   readonly commanderTeamChildren: readonly {
@@ -1938,8 +1958,56 @@ export function deriveLiveSwarmCapacityView(params: {
   }[];
   readonly panelCatalogFresh?: boolean | null;
 }): SwarmCapacitySummary | null {
+  if (!params.liveSwarm?.active) {
+    return null;
+  }
+  const auth = params.authoritativeCapacity;
+  if (auth != null) {
+    const authTotalCap =
+      typeof auth.totalCap === "number" &&
+      Number.isFinite(auth.totalCap) &&
+      auth.totalCap > 0
+        ? Math.trunc(auth.totalCap)
+        : null;
+    // When the authoritative board explicitly reports unknown totalCap (null, e.g. unverified
+    // provider), NEVER fall back to stale liveTotalCap or stale serverSwarmCapacity — top bar
+    // and capacity bar must agree that totalCap is unknown (null).
+    if (authTotalCap === null) {
+      return null;
+    }
+    const reservedCount = Math.max(0, Math.trunc(auth.totalReserved));
+    const pendingWakeupCount = Math.max(0, Math.trunc(auth.totalPendingWakeup));
+    if (!auth.capacityKnown) {
+      return {
+        totalCap: authTotalCap,
+        totalRunning: 0,
+        totalIdle: 0,
+        totalAvailableSlots: 0,
+        capacityKnown: false,
+        reservedCount,
+        pendingWakeupCount,
+        authoritative: true,
+      };
+    }
+    const totalRunning = Math.max(0, Math.trunc(auth.totalRunning));
+    const totalIdle = Math.max(0, Math.trunc(auth.totalStandby));
+    const totalAvailableSlots = Math.max(
+      0,
+      Math.trunc(auth.totalAvailableSlots),
+    );
+    return {
+      totalCap: authTotalCap,
+      totalRunning,
+      totalIdle,
+      totalAvailableSlots,
+      capacityKnown: true,
+      reservedCount,
+      pendingWakeupCount,
+      authoritative: true,
+    };
+  }
   if (
-    (params.liveSwarm?.providers.length ?? 0) > 0 &&
+    (params.liveSwarm.providers.length ?? 0) > 0 &&
     params.panelCatalogFresh === false
   ) {
     return null;
@@ -1949,9 +2017,60 @@ export function deriveLiveSwarmCapacityView(params: {
     params.resolvedMembers,
   );
   if (liveTotalCap === null) {
+    if (params.liveSwarm.concurrencyMode === "multiplier") {
+      const srv = params.serverSwarmCapacity;
+      if (
+        srv != null &&
+        srv.authoritative === true &&
+        typeof srv.totalCap === "number" &&
+        Number.isFinite(srv.totalCap) &&
+        srv.totalCap > 0
+      ) {
+        const cap = Math.trunc(srv.totalCap);
+        const reservedCount =
+          srv.reservedCount !== undefined
+            ? Math.max(0, Math.trunc(srv.reservedCount))
+            : undefined;
+        const pendingWakeupCount =
+          srv.pendingWakeupCount !== undefined
+            ? Math.max(0, Math.trunc(srv.pendingWakeupCount))
+            : undefined;
+        if (!srv.capacityKnown) {
+          return {
+            totalCap: cap,
+            totalRunning: 0,
+            totalIdle: 0,
+            totalAvailableSlots: 0,
+            capacityKnown: false,
+            ...(reservedCount !== undefined ? { reservedCount } : {}),
+            ...(pendingWakeupCount !== undefined ? { pendingWakeupCount } : {}),
+            authoritative: true,
+          };
+        }
+        return {
+          totalCap: cap,
+          totalRunning: Math.max(0, Math.trunc(srv.totalRunning)),
+          totalIdle: Math.max(0, Math.trunc(srv.totalIdle)),
+          totalAvailableSlots: Math.max(0, Math.trunc(srv.totalAvailableSlots)),
+          capacityKnown: true,
+          ...(reservedCount !== undefined ? { reservedCount } : {}),
+          ...(pendingWakeupCount !== undefined ? { pendingWakeupCount } : {}),
+          authoritative: true,
+        };
+      }
+    }
     return null;
   }
   if (params.serverSwarmCapacity != null) {
+    const isServerAuthoritative = params.serverSwarmCapacity.authoritative === true;
+    const reservedCount =
+      params.serverSwarmCapacity.reservedCount !== undefined
+        ? Math.max(0, Math.trunc(params.serverSwarmCapacity.reservedCount))
+        : undefined;
+    const pendingWakeupCount =
+      params.serverSwarmCapacity.pendingWakeupCount !== undefined
+        ? Math.max(0, Math.trunc(params.serverSwarmCapacity.pendingWakeupCount))
+        : undefined;
     if (!params.serverSwarmCapacity.capacityKnown) {
       return {
         totalCap: liveTotalCap,
@@ -1959,6 +2078,9 @@ export function deriveLiveSwarmCapacityView(params: {
         totalIdle: 0,
         totalAvailableSlots: 0,
         capacityKnown: false,
+        ...(reservedCount !== undefined ? { reservedCount } : {}),
+        ...(pendingWakeupCount !== undefined ? { pendingWakeupCount } : {}),
+        ...(isServerAuthoritative ? { authoritative: true } : {}),
       };
     }
     const totalRunning = Math.max(
@@ -1969,12 +2091,36 @@ export function deriveLiveSwarmCapacityView(params: {
       0,
       Math.trunc(params.serverSwarmCapacity.totalIdle),
     );
+    if (isServerAuthoritative) {
+      const capMatches = params.serverSwarmCapacity.totalCap === liveTotalCap;
+      const totalAvailableSlots = capMatches
+        ? Math.max(0, Math.trunc(params.serverSwarmCapacity.totalAvailableSlots))
+        : Math.max(
+            0,
+            liveTotalCap -
+              totalRunning -
+              (reservedCount ?? 0) -
+              (pendingWakeupCount ?? 0),
+          );
+      return {
+        totalCap: liveTotalCap,
+        totalRunning,
+        totalIdle,
+        totalAvailableSlots,
+        capacityKnown: true,
+        ...(reservedCount !== undefined ? { reservedCount } : {}),
+        ...(pendingWakeupCount !== undefined ? { pendingWakeupCount } : {}),
+        authoritative: capMatches,
+      };
+    }
     return {
       totalCap: liveTotalCap,
       totalRunning,
       totalIdle,
       totalAvailableSlots: Math.max(0, liveTotalCap - totalRunning),
       capacityKnown: true,
+      ...(reservedCount !== undefined ? { reservedCount } : {}),
+      ...(pendingWakeupCount !== undefined ? { pendingWakeupCount } : {}),
     };
   }
   if (params.serverMembersHaveCapacity) {
@@ -1996,6 +2142,26 @@ export function deriveLiveSwarmCapacityView(params: {
     totalAvailableSlots: 0,
     capacityKnown: false,
   };
+}
+
+export function resolveLiveFallbackSwarmExpiresAtMs(params: {
+  readonly source: RosterCallSource | string | null | undefined;
+  readonly snapshot:
+    | Pick<RosterSnapshot, "swarmCapacity" | "swarmProgress" | "swarmExpiresAt">
+    | null
+    | undefined;
+}): number | null {
+  if (params.source !== "live-fallback" || !params.snapshot) {
+    return null;
+  }
+  const hasSwarmPayload =
+    params.snapshot.swarmCapacity != null ||
+    params.snapshot.swarmProgress != null;
+  if (!hasSwarmPayload || typeof params.snapshot.swarmExpiresAt !== "string") {
+    return null;
+  }
+  const parsed = Date.parse(params.snapshot.swarmExpiresAt.trim());
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 export function isLiveFallbackSwarmExpired(
@@ -2023,6 +2189,7 @@ export function isLiveFallbackSwarmExpired(
 export interface RosterTimelineCapacityView {
   readonly isLiveSwarmExpired: boolean;
   readonly effectiveSwarmCapacity: SwarmCapacitySummary | null;
+  readonly effectiveSwarmProgress: RosterSwarmProgress | null;
   readonly isCapacityUnknown: boolean;
   readonly isTotalPoolFull: boolean;
 }
@@ -2030,7 +2197,9 @@ export interface RosterTimelineCapacityView {
 export function deriveRosterTimelineCapacityView(params: {
   readonly source: RosterCallSource | string | null | undefined;
   readonly snapshot:
-    | Pick<RosterSnapshot, "swarmCapacity" | "swarmExpiresAt" | "agentListError">
+    | (Pick<RosterSnapshot, "swarmCapacity" | "swarmExpiresAt" | "agentListError"> & {
+        readonly swarmProgress?: RosterSnapshot["swarmProgress"];
+      })
     | null
     | undefined;
   readonly nowMs?: number;
@@ -2039,6 +2208,7 @@ export function deriveRosterTimelineCapacityView(params: {
     return {
       isLiveSwarmExpired: false,
       effectiveSwarmCapacity: null,
+      effectiveSwarmProgress: null,
       isCapacityUnknown: false,
       isTotalPoolFull: false,
     };
@@ -2051,6 +2221,9 @@ export function deriveRosterTimelineCapacityView(params: {
   const effectiveSwarmCapacity = isLiveSwarmExpired
     ? null
     : (params.snapshot.swarmCapacity ?? null);
+  const effectiveSwarmProgress = isLiveSwarmExpired
+    ? null
+    : (params.snapshot.swarmProgress ?? null);
   const isCapacityUnknown =
     params.snapshot.agentListError !== null ||
     params.snapshot.swarmCapacity?.capacityKnown === false;
@@ -2063,6 +2236,7 @@ export function deriveRosterTimelineCapacityView(params: {
   return {
     isLiveSwarmExpired,
     effectiveSwarmCapacity,
+    effectiveSwarmProgress,
     isCapacityUnknown,
     isTotalPoolFull,
   };
@@ -2275,7 +2449,9 @@ export function evaluatePanelCatalogWorkspaceSync(params: {
 export function derivePanelMemberConcurrencyView(params: {
   readonly member: Pick<TeamMember, "maxConcurrency"> & {
     readonly provider?: string | null;
+    readonly roleId?: string;
   };
+  readonly roleId?: string;
   readonly resolved?: {
     readonly provider?: string | null;
     readonly swarmProviderVerified?: boolean;
@@ -2287,6 +2463,7 @@ export function derivePanelMemberConcurrencyView(params: {
   };
   readonly swarm: ResolvedSwarmModeState;
   readonly liveSwarmCapacity?: SwarmCapacitySummary | null;
+  readonly authoritativeCapacity?: SwarmAuthoritativeCapacity | null;
   readonly serverSwarm?: Pick<
     SwarmModeSummary,
     "active" | "concurrencyMode" | "multiplier" | "targetConcurrency"
@@ -2314,19 +2491,64 @@ export function derivePanelMemberConcurrencyView(params: {
           ? params.resolved.provider
           : null
       : (params.resolved?.provider ?? params.member.provider);
-  const effectiveMaxConcurrency = resolveEffectiveMemberConcurrency(
+  const normalizedRoleId = (params.roleId ?? params.member.roleId)?.trim() || null;
+  let authoritativeRole:
+    | SwarmAuthoritativeCapacity["byRole"][string]
+    | undefined;
+  const hasAuthoritativeBoardCapacity = params.authoritativeCapacity != null;
+  if (hasAuthoritativeBoardCapacity && normalizedRoleId) {
+    authoritativeRole =
+      params.authoritativeCapacity!.byRole[normalizedRoleId] ??
+      params.authoritativeCapacity!.byRole[normalizedRoleId.toLowerCase()];
+    if (!authoritativeRole) {
+      const lower = normalizedRoleId.toLowerCase();
+      for (const [key, entry] of Object.entries(
+        params.authoritativeCapacity!.byRole,
+      )) {
+        if (
+          key.toLowerCase() === lower ||
+          entry.roleId.toLowerCase() === lower
+        ) {
+          authoritativeRole = entry;
+          break;
+        }
+      }
+    }
+  }
+
+  const authoritativeTotalCap =
+    params.authoritativeCapacity != null &&
+    typeof params.authoritativeCapacity.totalCap === "number" &&
+    Number.isFinite(params.authoritativeCapacity.totalCap) &&
+    params.authoritativeCapacity.totalCap > 0
+      ? Math.trunc(params.authoritativeCapacity.totalCap)
+      : params.liveSwarmCapacity?.authoritative === true &&
+          params.liveSwarmCapacity.totalCap > 0
+        ? Math.trunc(params.liveSwarmCapacity.totalCap)
+        : null;
+
+  const computedEffectiveMaxConcurrency = resolveEffectiveMemberConcurrency(
     { maxConcurrency: baseMaxConcurrency },
     params.swarm,
     resolvedProvider,
   );
+  const authoritativeRoleCap =
+    authoritativeRole &&
+    typeof authoritativeRole.effectiveCap === "number" &&
+    Number.isFinite(authoritativeRole.effectiveCap) &&
+    authoritativeRole.effectiveCap > 0
+      ? Math.trunc(authoritativeRole.effectiveCap)
+      : null;
+  const effectiveMaxConcurrency =
+    authoritativeRoleCap !== null
+      ? authoritativeTotalCap !== null
+        ? Math.min(authoritativeRoleCap, authoritativeTotalCap)
+        : authoritativeRoleCap
+      : authoritativeTotalCap !== null
+        ? Math.min(computedEffectiveMaxConcurrency, authoritativeTotalCap)
+        : computedEffectiveMaxConcurrency;
   const isSwarmBoosted =
     params.swarm.active && effectiveMaxConcurrency > baseMaxConcurrency;
-  const runningCount =
-    params.slotCounts?.runningCount ?? params.resolved?.runningCount ?? 0;
-  const idleCount =
-    params.slotCounts?.idleCount ?? params.resolved?.idleCount ?? 0;
-  const showSlotSummary =
-    effectiveMaxConcurrency >= 2 || runningCount > 0 || idleCount > 0;
   const isTotalPoolFull = Boolean(
     params.liveSwarmCapacity?.capacityKnown &&
       params.liveSwarmCapacity.totalAvailableSlots === 0,
@@ -2355,12 +2577,53 @@ export function derivePanelMemberConcurrencyView(params: {
     !serverTotalCapChanged &&
     (params.resolved?.maxConcurrency === undefined ||
       params.resolved.maxConcurrency === effectiveMaxConcurrency);
+
+  const runningCount = authoritativeRole
+    ? Math.max(0, Math.trunc(authoritativeRole.running))
+    : (params.slotCounts?.runningCount ?? params.resolved?.runningCount ?? 0);
+  const idleCount =
+    params.slotCounts?.idleCount ?? params.resolved?.idleCount ?? 0;
+  const reservedCount = authoritativeRole
+    ? Math.max(0, Math.trunc(authoritativeRole.reserved))
+    : undefined;
+  const effectiveCapacityKnown =
+    params.authoritativeCapacity?.capacityKnown !== false &&
+    params.liveSwarmCapacity?.capacityKnown !== false;
+  const authoritativeAvailableSlots = !effectiveCapacityKnown
+    ? undefined
+    : authoritativeRole
+      ? Math.max(0, Math.trunc(authoritativeRole.available))
+      : serverCapMatches && params.resolved?.availableSlots !== undefined
+        ? Math.max(0, Math.trunc(params.resolved.availableSlots))
+        : undefined;
+  const authoritativeTotalFull = Boolean(
+    effectiveCapacityKnown &&
+      params.authoritativeCapacity?.capacityKnown &&
+      params.authoritativeCapacity.totalCap !== null &&
+      params.authoritativeCapacity.totalAvailableSlots === 0,
+  );
+  const showSlotSummary =
+    effectiveMaxConcurrency >= 2 ||
+    runningCount > 0 ||
+    idleCount > 0 ||
+    (reservedCount ?? 0) > 0;
   const serverReportsNoSlots =
-    serverCapMatches && params.resolved?.availableSlots === 0;
+    effectiveCapacityKnown &&
+    !hasAuthoritativeBoardCapacity &&
+    serverCapMatches &&
+    params.resolved?.availableSlots === 0;
+  // When effective capacity is unknown (capacityKnown === false on authoritativeCapacity
+  // OR liveSwarmCapacity), NEVER trust fail-closed available === 0 (whether in byRole or
+  // resolved.availableSlots) — never show "0 free" or falsely mark a role card full unless
+  // visible running + reserved usage actually reaches effectiveMaxConcurrency.
   const isAtCapacity =
     isTotalPoolFull ||
-    runningCount >= effectiveMaxConcurrency ||
-    serverReportsNoSlots;
+    authoritativeTotalFull ||
+    (effectiveCapacityKnown
+      ? authoritativeRole
+        ? authoritativeRole.available === 0
+        : runningCount >= effectiveMaxConcurrency || serverReportsNoSlots
+      : runningCount + (reservedCount ?? 0) >= effectiveMaxConcurrency);
 
   return {
     baseMaxConcurrency,
@@ -2368,6 +2631,10 @@ export function derivePanelMemberConcurrencyView(params: {
     isSwarmBoosted,
     runningCount,
     idleCount,
+    ...(reservedCount !== undefined ? { reservedCount } : {}),
+    ...(authoritativeAvailableSlots !== undefined
+      ? { availableSlots: authoritativeAvailableSlots }
+      : {}),
     showSlotSummary,
     isAtCapacity,
   };
@@ -2679,6 +2946,11 @@ export function shouldHideStaleSwarmAgentSyncAdvice(params: {
   return true;
 }
 
+export interface SwarmPreviewTargetOptions {
+  readonly roleId?: string | null;
+  readonly swarmRoleKind?: SwarmRoleKind | null;
+}
+
 export function buildSwarmPreviewStateKey(
   state: Pick<
     ResolvedSwarmModeState,
@@ -2691,7 +2963,8 @@ export function buildSwarmPreviewStateKey(
     | "targetConcurrency"
     | "durationHours"
     | "remainingMs"
-  >,
+  > & { readonly maxDepth?: SwarmMaxDepth | null },
+  options?: SwarmPreviewTargetOptions,
 ): string {
   const remainingToken = !state.active
     ? "inactive"
@@ -2701,17 +2974,39 @@ export function buildSwarmPreviewStateKey(
   const normalizedProviders = normalizeSwarmProviders(state.providers);
   const policyToken =
     state.providerPolicy === "override" ? "override" : "filter";
-  return JSON.stringify([
+  const maxDepthToken: SwarmMaxDepth =
+    state.maxDepth === 1 ? 1 : DEFAULT_SWARM_MAX_DEPTH;
+  const normalizedRoleId = options?.roleId?.trim().toLowerCase() || null;
+  const normalizedRoleKind: SwarmRoleKind | null =
+    options?.swarmRoleKind && state.active
+      ? options.swarmRoleKind === "lead" && maxDepthToken === 2
+        ? "lead"
+        : options.swarmRoleKind === "helper" && maxDepthToken === 2
+          ? "helper"
+          : options.swarmRoleKind === "commander"
+            ? "commander"
+            : "worker"
+      : null;
+  const baseFields = [
     state.active,
     state.expired,
     normalizedProviders,
     policyToken,
+    maxDepthToken,
     state.concurrencyMode,
     state.multiplier,
     state.targetConcurrency,
     state.durationHours,
-    remainingToken,
-  ]);
+  ];
+  if (normalizedRoleId !== null || normalizedRoleKind !== null) {
+    return JSON.stringify([
+      ...baseFields,
+      normalizedRoleId,
+      normalizedRoleKind,
+      remainingToken,
+    ]);
+  }
+  return JSON.stringify([...baseFields, remainingToken]);
 }
 
 export function isCatalogVerifiedForSwarm(params: {
@@ -2877,6 +3172,7 @@ export function isPreviewRpcResultFresh(params: {
 export function acceptPreviewRpcResult(params: {
   readonly result: {
     readonly commanderPrompt: string;
+    readonly rolePrompt?: string | null;
     readonly swarmMode?: SwarmModeSummary | null;
     readonly catalogFresh?: boolean;
     readonly catalogVersion?: string | null;
@@ -2885,6 +3181,8 @@ export function acceptPreviewRpcResult(params: {
   readonly expectedCatalogContextKey?: string;
   readonly currentCatalogFresh?: boolean;
   readonly expectedCatalogVersion?: string | null;
+  readonly roleId?: string | null;
+  readonly swarmRoleKind?: SwarmRoleKind | null;
 }): TaggedPreviewResult | null {
   if (params.result.swarmMode == null) {
     return null;
@@ -2910,8 +3208,19 @@ export function acceptPreviewRpcResult(params: {
       return null;
     }
   }
-  const actualStateKey = buildSwarmPreviewStateKey(params.result.swarmMode);
+  const normalizedRoleId = params.roleId?.trim() || null;
+  const actualStateKey = buildSwarmPreviewStateKey(params.result.swarmMode, {
+    roleId: normalizedRoleId,
+    swarmRoleKind: params.swarmRoleKind,
+  });
   if (actualStateKey !== params.expectedStateKey) {
+    return null;
+  }
+  const text =
+    normalizedRoleId !== null
+      ? params.result.rolePrompt
+      : params.result.commanderPrompt;
+  if (typeof text !== "string") {
     return null;
   }
   return {
@@ -2920,7 +3229,7 @@ export function acceptPreviewRpcResult(params: {
       ? { catalogContextKey: params.expectedCatalogContextKey }
       : {}),
     catalogVersion: params.result.catalogVersion ?? null,
-    text: params.result.commanderPrompt,
+    text,
   };
 }
 
@@ -2951,11 +3260,16 @@ export function resolvePreviewTextForCopy(params: {
   readonly buildLiveFallbackPreview: (
     liveSwarmState: ResolvedSwarmModeState,
   ) => string;
+  readonly roleId?: string | null;
+  readonly swarmRoleKind?: SwarmRoleKind | null;
   readonly nowMs?: number;
 }): CopyPreviewResolution {
   const copyNowMs = params.nowMs ?? Date.now();
   const liveSwarmState = resolveSwarmModeState(params.swarmMode, copyNowMs);
-  const liveKey = buildSwarmPreviewStateKey(liveSwarmState);
+  const liveKey = buildSwarmPreviewStateKey(liveSwarmState, {
+    roleId: params.roleId,
+    swarmRoleKind: params.swarmRoleKind,
+  });
   if (liveKey !== params.renderedSwarmStateKey) {
     return {
       text: params.buildLiveFallbackPreview(liveSwarmState),
@@ -3238,4 +3552,942 @@ export async function commitIndependentSwarmUpdate(params: {
   params.onRollback?.();
   params.onError?.();
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// v0.17.0 True Swarm view-models for Team Panel & Roster Timeline (Wave 3)
+// ---------------------------------------------------------------------------
+
+export const SWARM_PANEL_SUBTABS = ["tree", "tasks", "feed"] as const;
+export type SwarmPanelSubtab = (typeof SWARM_PANEL_SUBTABS)[number];
+
+export interface SwarmHierarchyNode {
+  readonly agent: WorkspaceTeamAgent;
+  readonly agentId: string;
+  readonly roleId: string | null;
+  readonly roleKind: SwarmRoleKind;
+  readonly depth: 0 | 1 | 2;
+  readonly task: WorkspaceSwarmTaskSummary | null;
+  readonly swarmTaskId: string | null;
+  readonly swarmPendingWakeup: boolean;
+  readonly swarmWaitingOn: string | null;
+  readonly swarmWorktreeBranch: string | null;
+  readonly isOrphan: boolean;
+  readonly isDepthOverflow: boolean;
+  readonly children: readonly SwarmHierarchyNode[];
+}
+
+export interface SwarmHierarchyTree {
+  readonly rootCommanderId: string | null;
+  readonly root: SwarmHierarchyNode | null;
+  readonly directNodes: readonly SwarmHierarchyNode[];
+  readonly orphanNodes: readonly SwarmHierarchyNode[];
+  readonly overflowNodes: readonly SwarmHierarchyNode[];
+  readonly totalAgents: number;
+  readonly leadCount: number;
+  readonly workerCount: number;
+  readonly helperCount: number;
+}
+
+const SWARM_TASK_PRIORITY: Readonly<Record<WorkspaceSwarmTaskSummary["status"], number>> = {
+  in_progress: 0,
+  claimed: 1,
+  blocked: 2,
+  pending: 3,
+  done: 4,
+  failed: 5,
+};
+
+const SWARM_AGENT_STATUS_PRIORITY: Readonly<Record<string, number>> = {
+  running: 0,
+  initializing: 1,
+  idle: 2,
+  error: 3,
+  closed: 4,
+};
+
+const SWARM_ROLE_KIND_PRIORITY: Readonly<Record<SwarmRoleKind, number>> = {
+  commander: 0,
+  lead: 1,
+  worker: 2,
+  helper: 3,
+};
+
+function compareSwarmHierarchyNodes(
+  a: SwarmHierarchyNode,
+  b: SwarmHierarchyNode,
+): number {
+  const roleKindDiff =
+    SWARM_ROLE_KIND_PRIORITY[a.roleKind] - SWARM_ROLE_KIND_PRIORITY[b.roleKind];
+  if (roleKindDiff !== 0) return roleKindDiff;
+  const statusDiff =
+    (SWARM_AGENT_STATUS_PRIORITY[a.agent.status] ?? 9) -
+    (SWARM_AGENT_STATUS_PRIORITY[b.agent.status] ?? 9);
+  if (statusDiff !== 0) return statusDiff;
+  const roleDiff = (a.roleId ?? "").localeCompare(b.roleId ?? "");
+  if (roleDiff !== 0) return roleDiff;
+  return a.agentId.localeCompare(b.agentId);
+}
+
+function indexSwarmTasks(board?: WorkspaceSwarmBoardSummary | null): {
+  readonly byTaskId: ReadonlyMap<string, WorkspaceSwarmTaskSummary>;
+  readonly byOwnerAgentId: ReadonlyMap<string, WorkspaceSwarmTaskSummary>;
+} {
+  const byTaskId = new Map<string, WorkspaceSwarmTaskSummary>();
+  const byOwnerAgentId = new Map<string, WorkspaceSwarmTaskSummary>();
+  for (const task of board?.tasks ?? []) {
+    byTaskId.set(task.taskId, task);
+    if (!task.ownerAgentId) continue;
+    const prev = byOwnerAgentId.get(task.ownerAgentId);
+    if (!prev) {
+      byOwnerAgentId.set(task.ownerAgentId, task);
+      continue;
+    }
+    const prevRank = SWARM_TASK_PRIORITY[prev.status] ?? 9;
+    const nextRank = SWARM_TASK_PRIORITY[task.status] ?? 9;
+    if (
+      nextRank < prevRank ||
+      (nextRank === prevRank &&
+        (task.updatedAtMs > prev.updatedAtMs ||
+          (task.updatedAtMs === prev.updatedAtMs &&
+            task.taskId.localeCompare(prev.taskId) < 0)))
+    ) {
+      byOwnerAgentId.set(task.ownerAgentId, task);
+    }
+  }
+  return { byTaskId, byOwnerAgentId };
+}
+
+function normalizeSwarmRoleKindValue(value: unknown): SwarmRoleKind | null {
+  if (
+    value === "commander" ||
+    value === "lead" ||
+    value === "worker" ||
+    value === "helper"
+  ) {
+    return value;
+  }
+  return null;
+}
+
+export function buildSwarmHierarchyTree(
+  agents: readonly WorkspaceTeamAgent[],
+  rootCommanderId: string | null | undefined,
+  board?: WorkspaceSwarmBoardSummary | null,
+): SwarmHierarchyTree {
+  const normalizedRootId = rootCommanderId?.trim() || null;
+  if (!normalizedRootId) {
+    return {
+      rootCommanderId: null,
+      root: null,
+      directNodes: [],
+      orphanNodes: [],
+      overflowNodes: [],
+      totalAgents: 0,
+      leadCount: 0,
+      workerCount: 0,
+      helperCount: 0,
+    };
+  }
+
+  const byId = new Map<string, WorkspaceTeamAgent>();
+  for (const agent of agents) {
+    if (!agent?.agentId) continue;
+    byId.set(agent.agentId, agent);
+  }
+
+  const { byTaskId, byOwnerAgentId } = indexSwarmTasks(board);
+
+  const isIndependentCommanderBoundary = (
+    agent: WorkspaceTeamAgent,
+  ): boolean =>
+    agent.agentId !== normalizedRootId &&
+    (agent.isCommander === true ||
+      agent.sessionKind === "nested-commander" ||
+      agent.sessionKind === "root-commander");
+
+  const isActiveSwarmTaskStatus = (
+    status: WorkspaceSwarmTaskSummary["status"],
+  ): boolean =>
+    status === "claimed" || status === "in_progress" || status === "blocked";
+
+  // Strictly checks whether the agent row's OWN metadata belongs to the current board run.
+  // Decoupled from board.tasks owner lookup so stale run-1 fields (swarmTaskId, swarmPendingWakeup,
+  // swarmRoleKind, swarmWaitingOn) never leak when the same agent is reused in run-2.
+  const agentRowMatchesCurrentBoardRun = (agent: WorkspaceTeamAgent): boolean => {
+    if (!board) return true;
+    const rawGeneration = (
+      agent as WorkspaceTeamAgent & { readonly swarmGeneration?: number | null }
+    ).swarmGeneration;
+    if (
+      typeof rawGeneration === "number" &&
+      Number.isFinite(rawGeneration) &&
+      Math.trunc(rawGeneration) !== board.generation
+    ) {
+      return false;
+    }
+    const agentRunId = agent.swarmRunId?.trim() || null;
+    if (agentRunId !== null && agentRunId !== board.runId) {
+      return false;
+    }
+    const agentTaskId = agent.swarmTaskId?.trim() || null;
+    if (agentTaskId !== null && !byTaskId.has(agentTaskId)) {
+      return false;
+    }
+    return true;
+  };
+
+  // Recover current-run task association directly from board.tasks; only consult
+  // agent.swarmTaskId when the agent row itself matches the current run.
+  const resolveLinkedTask = (
+    agent: WorkspaceTeamAgent,
+  ): WorkspaceSwarmTaskSummary | null => {
+    if (!board) return null;
+    if (agentRowMatchesCurrentBoardRun(agent)) {
+      const explicitTaskId = agent.swarmTaskId?.trim() || null;
+      if (explicitTaskId) {
+        return byTaskId.get(explicitTaskId) ?? byOwnerAgentId.get(agent.agentId) ?? null;
+      }
+    }
+    return byOwnerAgentId.get(agent.agentId) ?? null;
+  };
+
+  const hasActiveBoardOwnedTask = (agent: WorkspaceTeamAgent): boolean => {
+    if (!board) return false;
+    const owned = byOwnerAgentId.get(agent.agentId);
+    if (owned && isActiveSwarmTaskStatus(owned.status)) {
+      return true;
+    }
+    if (agentRowMatchesCurrentBoardRun(agent)) {
+      const explicitTaskId = agent.swarmTaskId?.trim() || null;
+      if (explicitTaskId) {
+        const linked = byTaskId.get(explicitTaskId);
+        if (linked && isActiveSwarmTaskStatus(linked.status)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const hasActiveHelperBinding = (agent: WorkspaceTeamAgent): boolean => {
+    const rowMatchesRun = agentRowMatchesCurrentBoardRun(agent);
+    if (!rowMatchesRun) {
+      // Never trust stale swarmRoleKind / swarmPendingWakeup / swarmTaskId from a previous run;
+      // only recognize an active helper binding if the current board directly assigns an active task.
+      return hasActiveBoardOwnedTask(agent);
+    }
+    const declaredKind = normalizeSwarmRoleKindValue(agent.swarmRoleKind);
+    if (declaredKind === "helper") return true;
+    if (declaredKind !== null) return false;
+    if (agent.swarmPendingWakeup === true) return true;
+    const agentRunId = agent.swarmRunId?.trim() || null;
+    const agentTaskId = agent.swarmTaskId?.trim() || null;
+    if (board) {
+      if (agentTaskId !== null) {
+        const linked = byTaskId.get(agentTaskId);
+        return Boolean(linked && isActiveSwarmTaskStatus(linked.status));
+      }
+      if (agentRunId !== null && agentRunId === board.runId) {
+        const ownedTask = byOwnerAgentId.get(agent.agentId);
+        if (ownedTask) {
+          return isActiveSwarmTaskStatus(ownedTask.status);
+        }
+        return board.status !== "completed";
+      }
+      const ownedTask = byOwnerAgentId.get(agent.agentId);
+      return Boolean(ownedTask && isActiveSwarmTaskStatus(ownedTask.status));
+    }
+    return agentRunId !== null || agentTaskId !== null;
+  };
+
+  const makeNode = (params: {
+    readonly agent: WorkspaceTeamAgent;
+    readonly roleKind: SwarmRoleKind;
+    readonly depth: 0 | 1 | 2;
+    readonly isOrphan: boolean;
+    readonly isDepthOverflow: boolean;
+    readonly children: readonly SwarmHierarchyNode[];
+  }): SwarmHierarchyNode => {
+    const rowMatchesRun = agentRowMatchesCurrentBoardRun(params.agent);
+    const task = resolveLinkedTask(params.agent);
+    const swarmTaskId = rowMatchesRun
+      ? params.agent.swarmTaskId?.trim() || task?.taskId || null
+      : task?.taskId ?? null;
+    const swarmWaitingOn = rowMatchesRun
+      ? params.agent.swarmWaitingOn?.trim() || task?.waitingOn?.trim() || null
+      : task?.waitingOn?.trim() || null;
+    const swarmWorktreeBranch = rowMatchesRun
+      ? params.agent.swarmWorktreeBranch?.trim() || task?.branchName?.trim() || null
+      : task?.branchName?.trim() || null;
+    return {
+      agent: params.agent,
+      agentId: params.agent.agentId,
+      roleId: params.agent.roleId ?? null,
+      roleKind: params.roleKind,
+      depth: params.depth,
+      task,
+      swarmTaskId,
+      swarmPendingWakeup: rowMatchesRun && params.agent.swarmPendingWakeup === true,
+      swarmWaitingOn,
+      swarmWorktreeBranch,
+      isOrphan: params.isOrphan,
+      isDepthOverflow: params.isDepthOverflow,
+      children: params.children,
+    };
+  };
+
+  type AncestorResolution =
+    | { readonly kind: "rooted"; readonly depth: number; readonly directParentId: string }
+    | { readonly kind: "excluded_boundary" }
+    | { readonly kind: "unrooted" };
+
+  const resolveAncestry = (agent: WorkspaceTeamAgent): AncestorResolution => {
+    const visited = new Set<string>([agent.agentId]);
+    let currentParentId = agent.parentAgentId?.trim() || null;
+    let hops = 0;
+    let directParentId = agent.agentId;
+
+    while (currentParentId) {
+      hops += 1;
+      if (currentParentId === normalizedRootId) {
+        return { kind: "rooted", depth: hops, directParentId };
+      }
+      if (visited.has(currentParentId)) {
+        return { kind: "unrooted" };
+      }
+      visited.add(currentParentId);
+      const parentAgent = byId.get(currentParentId);
+      if (!parentAgent) {
+        return { kind: "unrooted" };
+      }
+      if (isIndependentCommanderBoundary(parentAgent)) {
+        return { kind: "excluded_boundary" };
+      }
+      const parentRoot = parentAgent.swarmRootCommanderId?.trim() || null;
+      if (parentRoot !== null && parentRoot !== normalizedRootId) {
+        return { kind: "excluded_boundary" };
+      }
+      directParentId = parentAgent.agentId;
+      currentParentId = parentAgent.parentAgentId?.trim() || null;
+    }
+    return { kind: "unrooted" };
+  };
+
+  const directAgents: WorkspaceTeamAgent[] = [];
+  const helpersByParentId = new Map<string, WorkspaceTeamAgent[]>();
+  const orphanAgents: WorkspaceTeamAgent[] = [];
+  const overflowAgents: WorkspaceTeamAgent[] = [];
+
+  for (const agent of byId.values()) {
+    if (agent.agentId === normalizedRootId) continue;
+    // Any other commander / nested commander is strictly an independent boundary,
+    // even if it carries a conflicting swarmRootCommanderId.
+    if (isIndependentCommanderBoundary(agent)) {
+      continue;
+    }
+    const explicitRoot = agent.swarmRootCommanderId?.trim() || null;
+    if (explicitRoot !== null && explicitRoot !== normalizedRootId) {
+      continue;
+    }
+    if (agent.background === true && explicitRoot !== normalizedRootId) {
+      continue;
+    }
+
+    // Resolve ancestry BEFORE depth/orphan classification so any descendant
+    // under an independent nested commander boundary is strictly excluded even
+    // when it carries a conflicting swarmRootCommanderId.
+    const ancestry = resolveAncestry(agent);
+    if (ancestry.kind === "excluded_boundary") {
+      continue;
+    }
+
+    const declaredDepth =
+      typeof agent.swarmDepth === "number" && Number.isFinite(agent.swarmDepth)
+        ? Math.trunc(agent.swarmDepth)
+        : null;
+    const declaredKind = normalizeSwarmRoleKindValue(agent.swarmRoleKind);
+    const rowMatchesRun = agentRowMatchesCurrentBoardRun(agent);
+    const hasBoardTask = hasActiveBoardOwnedTask(agent);
+
+    if (declaredDepth !== null && declaredDepth > 2) {
+      if (
+        (rowMatchesRun &&
+          (explicitRoot === normalizedRootId ||
+            (ancestry.kind === "rooted" && hasActiveHelperBinding(agent)))) ||
+        (ancestry.kind === "rooted" && hasBoardTask)
+      ) {
+        overflowAgents.push(agent);
+      }
+      continue;
+    }
+
+    if (ancestry.kind === "rooted") {
+      if (ancestry.depth === 1) {
+        directAgents.push(agent);
+      } else if (ancestry.depth === 2) {
+        // Depth-2 descendants are only included as Helpers when actively bound
+        // to the CURRENT board run (stale helpers from previous runs are excluded).
+        if (hasActiveHelperBinding(agent)) {
+          const parentId = agent.parentAgentId?.trim() || ancestry.directParentId;
+          const bucket = helpersByParentId.get(parentId) ?? [];
+          bucket.push(agent);
+          helpersByParentId.set(parentId, bucket);
+        }
+      } else {
+        if (
+          (rowMatchesRun &&
+            (explicitRoot === normalizedRootId ||
+              hasActiveHelperBinding(agent))) ||
+          hasBoardTask
+        ) {
+          overflowAgents.push(agent);
+        }
+      }
+      continue;
+    }
+
+    if (explicitRoot === normalizedRootId) {
+      const isStaleRunHelper =
+        !rowMatchesRun &&
+        !hasBoardTask &&
+        (declaredKind === "helper" || declaredDepth === 2);
+      if (!isStaleRunHelper) {
+        orphanAgents.push(agent);
+      }
+    }
+  }
+
+  const directIdSet = new Set(directAgents.map((agent) => agent.agentId));
+  // Any depth-2 helper whose parent was not placed in directAgents (e.g., filtered) becomes an orphan safely.
+  for (const [parentId, helpers] of helpersByParentId) {
+    if (!directIdSet.has(parentId)) {
+      for (const helper of helpers) {
+        orphanAgents.push(helper);
+      }
+      helpersByParentId.delete(parentId);
+    }
+  }
+
+  const directNodes: SwarmHierarchyNode[] = directAgents
+    .map((agent) => {
+      const helperNodes: SwarmHierarchyNode[] = (
+        helpersByParentId.get(agent.agentId) ?? []
+      )
+        .map((helper) => {
+          const helperRowMatches = agentRowMatchesCurrentBoardRun(helper);
+          const helperDeclaredKind = helperRowMatches
+            ? normalizeSwarmRoleKindValue(helper.swarmRoleKind)
+            : null;
+          return makeNode({
+            agent: helper,
+            roleKind: helperDeclaredKind ?? "helper",
+            depth: 2,
+            isOrphan: false,
+            isDepthOverflow: false,
+            children: [],
+          });
+        })
+        .sort(compareSwarmHierarchyNodes);
+
+      const linkedTask = resolveLinkedTask(agent);
+      const declaredKind = agentRowMatchesCurrentBoardRun(agent)
+        ? normalizeSwarmRoleKindValue(agent.swarmRoleKind)
+        : null;
+      // Explicit server swarmRoleKind (when matching current run) always takes precedence
+      // over task flags (never relabel an explicit "worker" as "lead" due to allowLeadSpawn).
+      const roleKind: SwarmRoleKind =
+        declaredKind !== null
+          ? declaredKind
+          : linkedTask?.allowLeadSpawn === true
+            ? "lead"
+            : "worker";
+
+      return makeNode({
+        agent,
+        roleKind,
+        depth: 1,
+        isOrphan: false,
+        isDepthOverflow: false,
+        children: helperNodes,
+      });
+    })
+    .sort(compareSwarmHierarchyNodes);
+
+  const orphanNodes: SwarmHierarchyNode[] = orphanAgents
+    .map((agent) => {
+      const linkedTask = resolveLinkedTask(agent);
+      const rowMatchesRun = agentRowMatchesCurrentBoardRun(agent);
+      const declaredKind = rowMatchesRun
+        ? normalizeSwarmRoleKindValue(agent.swarmRoleKind)
+        : null;
+      const safeDepth: 0 | 1 | 2 =
+        agent.swarmDepth === 0
+          ? 0
+          : agent.swarmDepth === 2
+            ? 2
+            : 1;
+      const roleKind: SwarmRoleKind =
+        declaredKind !== null
+          ? declaredKind
+          : linkedTask?.allowLeadSpawn === true
+            ? "lead"
+            : safeDepth === 2 && hasActiveHelperBinding(agent)
+              ? "helper"
+              : "worker";
+      return makeNode({
+        agent,
+        roleKind,
+        depth: safeDepth,
+        isOrphan: true,
+        isDepthOverflow: false,
+        children: [],
+      });
+    })
+    .sort(compareSwarmHierarchyNodes);
+
+  const overflowNodes: SwarmHierarchyNode[] = overflowAgents
+    .map((agent) => {
+      const rowMatchesRun = agentRowMatchesCurrentBoardRun(agent);
+      const declaredKind = rowMatchesRun
+        ? normalizeSwarmRoleKindValue(agent.swarmRoleKind)
+        : null;
+      return makeNode({
+        agent,
+        roleKind: declaredKind ?? "helper",
+        depth: 2,
+        isOrphan: false,
+        isDepthOverflow: true,
+        children: [],
+      });
+    })
+    .sort(compareSwarmHierarchyNodes);
+
+  const rootAgent = byId.get(normalizedRootId) ?? null;
+  const root: SwarmHierarchyNode | null = rootAgent
+    ? makeNode({
+        agent: rootAgent,
+        roleKind: "commander",
+        depth: 0,
+        isOrphan: false,
+        isDepthOverflow: false,
+        children: directNodes,
+      })
+    : null;
+
+  let leadCount = 0;
+  let workerCount = 0;
+  let helperCount = 0;
+
+  const countNode = (node: SwarmHierarchyNode) => {
+    if (node.roleKind === "lead") leadCount += 1;
+    else if (node.roleKind === "worker") workerCount += 1;
+    else if (node.roleKind === "helper") helperCount += 1;
+    for (const child of node.children) {
+      countNode(child);
+    }
+  };
+
+  for (const node of directNodes) countNode(node);
+  for (const node of orphanNodes) countNode(node);
+  for (const node of overflowNodes) countNode(node);
+
+  const totalDirectAndHelpers = directNodes.reduce(
+    (sum, node) => sum + 1 + node.children.length,
+    0,
+  );
+  const totalAgents =
+    (root ? 1 : 0) +
+    totalDirectAndHelpers +
+    orphanNodes.length +
+    overflowNodes.length;
+
+  return {
+    rootCommanderId: normalizedRootId,
+    root,
+    directNodes,
+    orphanNodes,
+    overflowNodes,
+    totalAgents,
+    leadCount,
+    workerCount,
+    helperCount,
+  };
+}
+
+export function resolveEffectivePanelSwarmSource(params: {
+  readonly scopedSwarmMode: SwarmModeSummary | null | undefined;
+  readonly confirmedSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
+  readonly fallbackSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
+  readonly nowMs?: number;
+}): SwarmModeSettings | SwarmModeSummary | null | undefined {
+  // Always prefer confirmed settings state over a potentially stale workspace snapshot:
+  // - confirmed disabled / expired / shortened immediately vetoes stale active snapshot;
+  // - confirmed active / extended (e.g. 2h -> 6h when silent RPC fails) keeps Swarm & subscription active.
+  if (params.confirmedSwarmMode != null) {
+    return params.confirmedSwarmMode;
+  }
+  return params.scopedSwarmMode ?? params.fallbackSwarmMode;
+}
+
+/**
+ * Computes the next finite Swarm expiry timestamp across active sources, preferring
+ * strictly future deadlines (`> nowMs`) so an already-elapsed stale snapshot (e.g. old 2h)
+ * never blocks scheduling a confirmed extended deadline (e.g. new 6h).
+ */
+export function resolveEarliestSwarmExpiryMs(
+  sources: readonly (SwarmModeSettings | SwarmModeSummary | null | undefined)[],
+  nowMs = Date.now(),
+): number | null {
+  let earliestFuture: number | null = null;
+  let earliestExpired: number | null = null;
+  for (const source of sources) {
+    if (!source || source.enabled === false) continue;
+    const view = deriveSwarmBannerView(source, nowMs);
+    if (view.expiresAt !== null && Number.isFinite(view.expiresAt)) {
+      if (view.expiresAt > nowMs) {
+        if (earliestFuture === null || view.expiresAt < earliestFuture) {
+          earliestFuture = view.expiresAt;
+        }
+      } else {
+        if (earliestExpired === null || view.expiresAt < earliestExpired) {
+          earliestExpired = view.expiresAt;
+        }
+      }
+    }
+  }
+  return earliestFuture ?? earliestExpired;
+}
+
+export function isConfirmedTeamModeDisabledForScope(params: {
+  readonly confirmedGlobalEnabled?: boolean | null;
+  readonly confirmedWorkspaceEnabled?: boolean | null;
+  readonly confirmedSessionEnabled?: boolean | null;
+}): boolean {
+  // Strictly aligns with shared/policy.ts:174: global Team Off ALWAYS takes precedence
+  // and cannot be overridden by workspace On or session On.
+  if (params.confirmedGlobalEnabled === false) {
+    return true;
+  }
+  if (params.confirmedSessionEnabled === false) {
+    return true;
+  }
+  if (params.confirmedSessionEnabled === true) {
+    return false;
+  }
+  if (params.confirmedWorkspaceEnabled === false) {
+    return true;
+  }
+  if (params.confirmedWorkspaceEnabled === true) {
+    return false;
+  }
+  return false;
+}
+
+export interface SwarmUpdatesSubscriptionGateInput {
+  readonly enabled: boolean;
+  readonly swarmActive: boolean;
+  readonly isPanelVisible: boolean;
+  readonly workspaceId: string | null | undefined;
+  readonly confirmedGlobalEnabled?: boolean | null;
+  readonly confirmedWorkspaceEnabled?: boolean | null;
+  readonly confirmedSessionEnabled?: boolean | null;
+  readonly confirmedScopedTeamDisabled?: boolean | null;
+  readonly confirmedSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
+  readonly nowMs?: number;
+  readonly swarmBoardStatus?: WorkspaceSwarmBoardSummary["status"] | null;
+  readonly hasActiveSwarmBoard?: boolean;
+}
+
+export function shouldSubscribeSwarmUpdates(
+  input: SwarmUpdatesSubscriptionGateInput,
+): boolean {
+  if (input.enabled !== true || input.isPanelVisible !== true) {
+    return false;
+  }
+  if (
+    input.confirmedScopedTeamDisabled === true ||
+    isConfirmedTeamModeDisabledForScope({
+      confirmedGlobalEnabled: input.confirmedGlobalEnabled,
+      confirmedWorkspaceEnabled: input.confirmedWorkspaceEnabled,
+      confirmedSessionEnabled: input.confirmedSessionEnabled,
+    })
+  ) {
+    return false;
+  }
+  const effectiveSwarmActive =
+    input.confirmedSwarmMode != null
+      ? input.confirmedSwarmMode.enabled !== false &&
+        deriveSwarmBannerView(
+          input.confirmedSwarmMode,
+          input.nowMs ?? Date.now(),
+        ).active
+      : input.swarmActive === true;
+  if (!effectiveSwarmActive) {
+    return false;
+  }
+  if (
+    typeof input.workspaceId !== "string" ||
+    input.workspaceId.trim().length === 0
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export type SwarmWatchdogBannerSeverity = "none" | "warn" | "error";
+
+export interface SwarmWatchdogBannerView {
+  readonly visible: boolean;
+  readonly severity: SwarmWatchdogBannerSeverity;
+  readonly warningCount: number;
+  readonly errorCount: number;
+  readonly bottleneck: SwarmBottleneckReason;
+  readonly recommendedAction: SwarmWatchdogSummary["recommendedAction"];
+  readonly topWarnings: readonly SwarmWatchdogWarning[];
+  readonly hasSnapshotCorrupt: boolean;
+}
+
+const WATCHDOG_SEVERITY_PRIORITY: Readonly<
+  Record<SwarmWatchdogWarning["severity"], number>
+> = {
+  error: 0,
+  warn: 1,
+  info: 2,
+};
+
+export function deriveSwarmWatchdogBanner(
+  watchdog: SwarmWatchdogSummary | null | undefined,
+): SwarmWatchdogBannerView {
+  if (!watchdog) {
+    return {
+      visible: false,
+      severity: "none",
+      warningCount: 0,
+      errorCount: 0,
+      bottleneck: "none",
+      recommendedAction: "none",
+      topWarnings: [],
+      hasSnapshotCorrupt: false,
+    };
+  }
+  const warningCount = Math.max(0, Math.trunc(watchdog.warningCount));
+  const errorCount = Math.max(0, Math.trunc(watchdog.errorCount));
+  const bottleneck = watchdog.bottleneckReason;
+  const hasSnapshotCorrupt =
+    bottleneck === "snapshot_corrupt" ||
+    watchdog.warnings.some((item) => item.kind === "snapshot_corrupt");
+  const severity: SwarmWatchdogBannerSeverity =
+    errorCount > 0 || hasSnapshotCorrupt
+      ? "error"
+      : warningCount > 0
+        ? "warn"
+        : "none";
+  const topWarnings = [...watchdog.warnings]
+    .sort((a, b) => {
+      const sevDiff =
+        (WATCHDOG_SEVERITY_PRIORITY[a.severity] ?? 9) -
+        (WATCHDOG_SEVERITY_PRIORITY[b.severity] ?? 9);
+      if (sevDiff !== 0) return sevDiff;
+      const elapsedDiff = b.elapsedMs - a.elapsedMs;
+      if (elapsedDiff !== 0) return elapsedDiff;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, 3);
+  const visible =
+    severity !== "none" ||
+    bottleneck !== "none" ||
+    topWarnings.length > 0;
+  return {
+    visible,
+    severity,
+    warningCount,
+    errorCount,
+    bottleneck,
+    recommendedAction: watchdog.recommendedAction,
+    topWarnings,
+    hasSnapshotCorrupt,
+  };
+}
+
+export interface SwarmAuthoritativeCapacityView {
+  readonly source: "authoritative" | "fallback";
+  readonly isEstimated: boolean;
+  readonly capacityKnown: boolean;
+  readonly totalCap: number | null;
+  readonly totalRunning: number;
+  readonly totalStandby: number;
+  readonly totalReserved: number | null;
+  readonly totalPendingWakeup: number | null;
+  readonly totalAvailableSlots: number;
+  readonly overSubscribed: boolean;
+  readonly overSubscribedBy: number;
+  readonly byRole: Readonly<
+    Record<string, SwarmAuthoritativeCapacity["byRole"][string]>
+  >;
+}
+
+export function deriveSwarmAuthoritativeCapacityView(
+  board: Pick<WorkspaceSwarmBoardSummary, "authoritativeCapacity"> | null | undefined,
+  fallbackCapacity?: SwarmCapacitySummary | null,
+): SwarmAuthoritativeCapacityView | null {
+  const authoritative = board?.authoritativeCapacity;
+  if (authoritative) {
+    const overSubscribedBy = Math.max(
+      0,
+      Math.trunc(authoritative.overSubscribedBy),
+    );
+    const totalCap =
+      typeof authoritative.totalCap === "number" &&
+      Number.isFinite(authoritative.totalCap) &&
+      authoritative.totalCap > 0
+        ? Math.trunc(authoritative.totalCap)
+        : null;
+    return {
+      source: "authoritative",
+      isEstimated: false,
+      capacityKnown: authoritative.capacityKnown,
+      totalCap,
+      totalRunning: Math.max(0, Math.trunc(authoritative.totalRunning)),
+      totalStandby: Math.max(0, Math.trunc(authoritative.totalStandby)),
+      totalReserved: Math.max(0, Math.trunc(authoritative.totalReserved)),
+      totalPendingWakeup: Math.max(
+        0,
+        Math.trunc(authoritative.totalPendingWakeup),
+      ),
+      totalAvailableSlots: Math.max(
+        0,
+        Math.trunc(authoritative.totalAvailableSlots),
+      ),
+      overSubscribed: overSubscribedBy > 0,
+      overSubscribedBy,
+      byRole: authoritative.byRole,
+    };
+  }
+  if (!fallbackCapacity) {
+    return null;
+  }
+  const totalRunning = Math.max(0, Math.trunc(fallbackCapacity.totalRunning));
+  const totalStandby = Math.max(0, Math.trunc(fallbackCapacity.totalIdle));
+  const totalCap = fallbackCapacity.totalCap;
+  const isAuthoritativeSummary = fallbackCapacity.authoritative === true;
+  if (isAuthoritativeSummary) {
+    const totalReserved =
+      fallbackCapacity.reservedCount !== undefined
+        ? Math.max(0, Math.trunc(fallbackCapacity.reservedCount))
+        : null;
+    const totalPendingWakeup =
+      fallbackCapacity.pendingWakeupCount !== undefined
+        ? Math.max(0, Math.trunc(fallbackCapacity.pendingWakeupCount))
+        : null;
+    const overSubscribedBy = fallbackCapacity.capacityKnown
+      ? Math.max(
+          0,
+          totalRunning +
+            (totalReserved ?? 0) +
+            (totalPendingWakeup ?? 0) -
+            totalCap,
+        )
+      : 0;
+    return {
+      source: "authoritative",
+      isEstimated: false,
+      capacityKnown: fallbackCapacity.capacityKnown,
+      totalCap,
+      totalRunning,
+      totalStandby,
+      totalReserved,
+      totalPendingWakeup,
+      totalAvailableSlots: Math.max(
+        0,
+        Math.trunc(fallbackCapacity.totalAvailableSlots),
+      ),
+      overSubscribed: overSubscribedBy > 0,
+      overSubscribedBy,
+      byRole: {},
+    };
+  }
+  const totalReserved =
+    fallbackCapacity.reservedCount !== undefined
+      ? Math.max(0, Math.trunc(fallbackCapacity.reservedCount))
+      : null;
+  const totalPendingWakeup =
+    fallbackCapacity.pendingWakeupCount !== undefined
+      ? Math.max(0, Math.trunc(fallbackCapacity.pendingWakeupCount))
+      : null;
+  const overSubscribedBy = fallbackCapacity.capacityKnown
+    ? Math.max(0, totalRunning - totalCap)
+    : 0;
+  return {
+    source: "fallback",
+    isEstimated: true,
+    capacityKnown: fallbackCapacity.capacityKnown,
+    totalCap,
+    totalRunning,
+    totalStandby,
+    totalReserved,
+    totalPendingWakeup,
+    totalAvailableSlots: Math.max(
+      0,
+      Math.trunc(fallbackCapacity.totalAvailableSlots),
+    ),
+    overSubscribed: overSubscribedBy > 0,
+    overSubscribedBy,
+    byRole: {},
+  };
+}
+
+export interface SwarmRosterProgressPillView {
+  readonly runId: string;
+  readonly status: RosterSwarmProgress["status"];
+  readonly isDraining: boolean;
+  readonly total: number;
+  readonly done: number;
+  readonly inProgress: number;
+  readonly pending: number;
+  readonly blocked: number;
+  readonly failed: number;
+  readonly reserved: number;
+  readonly leadCount: number;
+  readonly helperCount: number;
+  readonly warningCount: number;
+  readonly errorCount: number;
+  readonly alertCount: number;
+  readonly severity: SwarmWatchdogBannerSeverity;
+  readonly bottleneck: SwarmBottleneckReason | null;
+}
+
+export function deriveSwarmRosterProgressPill(
+  progress: RosterSwarmProgress | null | undefined,
+): SwarmRosterProgressPillView | null {
+  if (!progress) {
+    return null;
+  }
+  const warningCount = Math.max(0, Math.trunc(progress.warningCount));
+  const errorCount = Math.max(0, Math.trunc(progress.errorCount));
+  const severity: SwarmWatchdogBannerSeverity =
+    errorCount > 0 || progress.bottleneckReason === "snapshot_corrupt"
+      ? "error"
+      : warningCount > 0
+        ? "warn"
+        : "none";
+  return {
+    runId: progress.runId,
+    status: progress.status,
+    isDraining: progress.status === "draining",
+    total: Math.max(0, Math.trunc(progress.totalTasks)),
+    done: Math.max(0, Math.trunc(progress.doneTasks)),
+    inProgress: Math.max(0, Math.trunc(progress.activeTasks)),
+    pending: Math.max(0, Math.trunc(progress.pendingTasks)),
+    blocked: Math.max(0, Math.trunc(progress.blockedTasks)),
+    failed: Math.max(0, Math.trunc(progress.failedTasks)),
+    reserved: Math.max(0, Math.trunc(progress.reservedCount)),
+    leadCount: Math.max(0, Math.trunc(progress.leadCount)),
+    helperCount: Math.max(0, Math.trunc(progress.helperCount)),
+    warningCount,
+    errorCount,
+    alertCount: warningCount + errorCount,
+    severity,
+    bottleneck: progress.bottleneckReason ?? null,
+  };
 }

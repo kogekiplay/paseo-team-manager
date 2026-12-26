@@ -9,13 +9,25 @@ import { detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "
 import { findMemberByRole, resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig, type SessionIdentity } from "../shared/policy.ts";
 import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { LABEL_KEYS, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
+import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
 import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
+import {
+  parseSwarmAgentMarkers, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord,
+} from "../shared/swarm-scope.ts";
+import type { SwarmRootRuntimeState } from "./swarm-store.ts";
 
 type OpenRequest = PluginHookRequests["agent.open.before"];
 
 export interface SessionRuntime {
-  opened: Map<string, { identity: SessionIdentity; capabilities: SessionCapabilitiesSummary }>;
+  opened: Map<string, {
+    identity: SessionIdentity;
+    capabilities: SessionCapabilitiesSummary;
+    openSeq?: number;
+    swarmNonce?: string | null;
+    swarmRootCommanderId?: string;
+    swarmMarked?: boolean;
+    swarmLabels?: OpenRequest["labels"];
+  }>;
   configGeneration: Map<string, {
     generation: number;
     openedGeneration: number;
@@ -23,6 +35,7 @@ export interface SessionRuntime {
     reloading: boolean;
   }>;
   cancelAutoArchive?: (agentId: string) => void;
+  loadSwarmRun?: (paseo: HostPaseoApi, rootCommanderId: string) => Promise<SwarmRootRuntimeState | null>;
 }
 
 // Compare only the metadata written by set_session_mode. A delayed open may
@@ -54,9 +67,15 @@ export function summarizeCapabilities({ tools, appendSystemPrompt, disabledTools
   return { tools, appendSystemPrompt, disabledTools: [...disabledTools], limited: reasons.length > 0, reasons };
 }
 
-export async function readAgentBounded(paseo: HostPaseoApi, id: string) {
+export async function readAgentBounded(paseo: HostPaseoApi, id: string, signal?: AbortSignal) {
+  if (signal?.aborted) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 500); });
+  let stop!: () => void;
+  const timeout = new Promise<null>(resolve => {
+    stop = () => resolve(null);
+    timer = setTimeout(stop, 500);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
   try {
     const result = await Promise.race([paseo.agents.ref(id).refresh(), timeout]);
     return result?.agent?.id === id ? result.agent : null;
@@ -64,7 +83,43 @@ export async function readAgentBounded(paseo: HostPaseoApi, id: string) {
     return null;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
   }
+}
+
+// Some host adapters expose native labels here. The SDK always exposes metadata.
+export type SwarmCreateRequest = PluginHookRequests["agent.create.before"] & {
+  labels?: Readonly<Record<string, string>>;
+  parentAgentId?: string | null;
+};
+
+export const SWARM_ROOT_LABEL = PLUGIN_ID + ".swarm-root-commander-id";
+export const SWARM_GENERATION_LABEL = PLUGIN_ID + ".swarm-generation";
+
+const swarmIdentityKeys = [...Object.values(SWARM_LABEL_KEYS), SWARM_ROOT_LABEL, SWARM_GENERATION_LABEL];
+
+export function consistentSwarmMarkers({ labels, metadata }: Pick<SwarmScopeAgentRecord, "labels" | "metadata">) {
+  if (readLabelValue(labels, SWARM_METADATA_KEYS.createNonce)) return false;
+  return swarmIdentityKeys.every(key => {
+    const label = readLabelValue(labels, key);
+    return label == null || metadata?.[key] == null || label === metadata[key];
+  });
+}
+
+function swarmKey(key: string) {
+  return key.replace(/^[\s'"]+/, "").startsWith(PLUGIN_ID + ".swarm-");
+}
+
+export function hasSwarmMarkers({ labels, metadata }: SwarmCreateRequest) {
+  return Object.keys(labels ?? {}).some(swarmKey) || Object.keys(metadata ?? {}).some(swarmKey);
+}
+
+export function stripSwarmMarkers(request: SwarmCreateRequest): SwarmCreateRequest {
+  return {
+    ...request,
+    ...(request.labels && { labels: Object.fromEntries(Object.entries(request.labels).filter(([key]) => !swarmKey(key))) }),
+    metadata: Object.fromEntries(Object.entries(request.metadata ?? {}).filter(([key]) => !swarmKey(key))),
+  };
 }
 
 export function resolveAgentCreateMember(
@@ -151,6 +206,68 @@ export function sameSwarmSnapshot(initial: ResolvedSwarmModeState, current: Reso
   return initial.active === current.active && isDeepStrictEqual(initial.configured, current.configured);
 }
 
+export function swarmServerId(paseo: HostPaseoApi, agentId: string) {
+  try {
+    return paseo.agents.ref(agentId)?.address?.serverId?.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export type SwarmPromptContext = NonNullable<Parameters<typeof buildSubagentRolePrompt>[0]["swarmContext"]> & {
+  taskId: string;
+};
+
+// Native labels alone cannot authorize a scan. Only an SDK creation carrying
+// the server-issued nonce can be recovered before the first successful open.
+export function resolveSwarmBinding(
+  state: SwarmRootRuntimeState, agentId: string, agentsById: ReadonlyMap<string, SwarmScopeAgentRecord>,
+  maxDepth: ResolvedSwarmModeState["maxDepth"],
+): { roleKind: "helper" | "worker" | "lead"; depth: 1 | 2; task: SwarmRootRuntimeState["board"]["tasks"][number] } | undefined {
+  const { board, serverId, rootCommanderId } = state;
+  if (state.corrupted || board.status === "completed") return;
+  const member = resolveSwarmMemberRoot({
+    agentId, agentsById, localServerId: serverId, maxDepth, knownRunId: board.runId,
+  });
+  if (!member.ok || member.rootCommanderId !== rootCommanderId || member.depth === 0) return;
+  const { taskId, dispatchId, declaredDepth, leadFlag } = member.markers;
+  if (!taskId || !dispatchId || declaredDepth !== member.depth) return;
+  const task = board.tasks.find(item => item.taskId === taskId);
+  if (!task || task.roleId !== member.roleId || task.allowLeadSpawn !== leadFlag ||
+      (task.ownerAgentId && task.ownerAgentId !== agentId)) return;
+  const ticket = state.reservations.find(item => item.dispatchId === dispatchId);
+  if (!ticket || ticket.taskId !== taskId || ticket.runId !== board.runId || (ticket.taskAttempt ?? 1) !== task.attempt ||
+      ticket.parentAgentId !== member.parentAgentId || ticket.generation !== state.runGeneration ||
+      ticket.depth !== member.depth || ticket.roleId !== member.roleId) return;
+  const agent = agentsById.get(agentId)!;
+  const field = (key: string) => readLabelValue(agent.labels, key) ?? agent.metadata?.[key];
+  const target = ticket.consumedWorkspaceId ?? ticket.targetWorkspaceId ?? ticket.workspaceId;
+  if (!consistentSwarmMarkers(agent) || field(SWARM_ROOT_LABEL) !== rootCommanderId ||
+      field(SWARM_GENERATION_LABEL) !== String(ticket.generation) ||
+      (agent.metadata?.[METADATA_KEYS.roleId] && agent.metadata[METADATA_KEYS.roleId] !== ticket.roleId) ||
+      agent.provider?.trim().toLowerCase() !== ticket.targetProvider.toLowerCase() || target !== member.workspaceId ||
+      (ticket.createNonce != null && ticket.createNonce !== member.markers.createNonce)) return;
+  if (ticket.status === "reserved") {
+    if (board.status !== "active" || task.status !== "pending" || task.ownerAgentId || !ticket.createNonce ||
+        ticket.consumedAtMs == null || ticket.consumedAtMs < ticket.createdAtMs ||
+        ticket.consumedAtMs > ticket.expiresAtMs || (ticket.reuseAgentId && ticket.reuseAgentId !== agentId)) return;
+  } else if (ticket.status !== "bound" || ticket.boundAgentId !== agentId) return;
+  if (member.depth === 2) {
+    const parent = member.parentAgentId && agentsById.get(member.parentAgentId);
+    if (!parent) return;
+    const lead = parseSwarmAgentMarkers(parent.labels, parent.metadata);
+    const parentTask = board.tasks.find(item => item.taskId === task.parentTaskId);
+    if (!parentTask?.allowLeadSpawn || parentTask.ownerAgentId !== parent.id || !lead.leadFlag ||
+        lead.taskId !== parentTask.taskId || resolveSessionIdentity(parent).roleId !== parentTask.roleId) return;
+    const parentBinding = resolveSwarmBinding(state, parent.id, agentsById, maxDepth);
+    if (parentBinding?.roleKind !== "lead") return;
+    return { roleKind: "helper" as const, depth: member.depth, task };
+  }
+  if (task.parentTaskId) return;
+  const roleKind = leadFlag && task.allowLeadSpawn ? "lead" as const : "worker" as const;
+  return { roleKind, depth: member.depth, task };
+}
+
 export function applyAgentOpenBefore(
   request: PluginHookRequests["agent.open.before"],
   settings: TeamSettingsValues,
@@ -164,10 +281,12 @@ export function applyAgentOpenBefore(
   parentEffective?: EffectiveTeamConfig | null,
   desktopQaTool?: AgentToolDefinition | (() => AgentToolDefinition | undefined),
   hostPlatform: HostPlatform = detectHostPlatform(),
+  swarmTools: readonly AgentToolDefinition[] = [],
+  swarmContext?: SwarmPromptContext,
+  identity = resolveSessionIdentity(request),
 ): PluginHookRequests["agent.open.before"] | undefined {
   if (request.purpose === "history" || request.background) return;
   const { labels, metadata, cwd, workspaceId, capabilities } = request;
-  const identity = resolveSessionIdentity(request);
   const attach = (tools: readonly AgentToolDefinition[], prompt: () => string) => {
     const allowed = capabilities.tools ? tools.filter((tool) => !capabilities.disabledTools.includes(tool.name)) : [];
     if (!allowed.length && !capabilities.appendSystemPrompt) return;
@@ -193,8 +312,9 @@ export function applyAgentOpenBefore(
       resolveFreefallRoleTier(resolveSubagentRoleId({ labels, metadata }) ?? "") === "operator";
     const operatorTool = attachDesktop && capabilities.tools && !capabilities.disabledTools.includes("team_desktop_qa_lock")
       ? typeof desktopQaTool === "function" ? desktopQaTool() : desktopQaTool : undefined;
-    return attach(operatorTool ? [operatorTool] : [], () =>
-      buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform }));
+    const tools = operatorTool ? [operatorTool, ...swarmTools] : swarmTools;
+    return attach(tools, () =>
+      buildSubagentRolePrompt({ ...match, cwd, desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform, swarmContext }));
   }
 
   const effective = resolveEffectiveTeamConfig({ ...request, settings, homeDir });

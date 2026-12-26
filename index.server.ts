@@ -7,12 +7,16 @@ import { MacAccessibilityReader } from "./server/macos-ax-reader.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings, resolveDesktopQaDeciderPolicy } from "./shared/desktop-qa-settings.ts";
 import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
-import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, LABEL_KEYS } from "./shared/settings.ts";
 import { resolveSwarmModeState } from "./shared/swarm-mode.ts";
-import { applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded, sessionModeKey, summarizeCapabilities, type SessionRuntime } from "./server/hooks.ts";
+import { parseSwarmAgentMarkers } from "./shared/swarm-scope.ts";
+import {
+  applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded,
+  hasSwarmMarkers, resolveSwarmBinding, sessionModeKey, stripSwarmMarkers, summarizeCapabilities, swarmServerId, type SessionRuntime, type SwarmPromptContext,
+} from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
 import { hasLocalParent } from "./server/agent-message-queue.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
@@ -23,16 +27,20 @@ import { createPaseoCliSessionTitleWriter, probeSessionTitleCapability, type Ses
 import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
+import { SwarmRuntimeService } from "./server/swarm-runtime.ts";
+import { SwarmStore } from "./server/swarm-store.ts";
+import { createSwarmBoardTool, createSwarmPlanTool } from "./server/swarm-tools.ts";
 
 export default function contribute(server: PluginServerContext, sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter()) {
   const homeDir = homedir();
   let desktopQaCoordinator: DesktopQaCoordinator | undefined;
   const earlyTurns = new Map<string, string | null>();
-  const getProtectedAgentIds = () => desktopQaCoordinator?.getProtectedAgentIds() ?? new Set<string>();
+  const getDesktopProtectedAgentIds = () => desktopQaCoordinator?.getProtectedAgentIds() ?? new Set<string>();
   const archiveJobs = new Map<string, AbortController>();
   const archiveCooldowns = new Map<string, ReturnType<typeof setTimeout>>();
   const runtime: SessionRuntime = {
     opened: new Map(), configGeneration: new Map(),
+    loadSwarmRun: loadRun,
     cancelAutoArchive(id) {
       archiveJobs.get(id)?.abort();
       archiveJobs.delete(id);
@@ -41,6 +49,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     },
   };
   let disposed = false;
+  let openSeq = 0;
   function cancelAutoArchive() {
     for (const job of archiveJobs.values()) job.abort();
     archiveJobs.clear();
@@ -54,6 +63,37 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const desktopEnabled = () => !disposed && cache.getStatus() === "ready" && cache.getSettings().enabled && cache.getSettings().desktopQA.enabled;
   const effectiveSettings = () => cache.getStatus() === "ready" ? cache.getSettings()
     : applyDesktopQaPatch(cache.getSettings(), { enabled: false });
+  const isReady = () => !disposed && cache.isReady() && cache.getStatus() === "ready";
+  const catalogCache = createProviderCatalogCache(homeDir);
+  const swarmStore = new SwarmStore();
+  const emptyRoots = new Map<string, string>();
+  const pendingWakeups = new Map<string, { serverId: string; rootCommanderId: string; confirmed: boolean }>();
+  const swarmRuntime = new SwarmRuntimeService({
+    homeDir, getSettings: effectiveSettings, isReady, catalogCache, store: swarmStore,
+    getOpenSeq: id => runtime.opened.get(id)?.openSeq,
+    getDesktopProtectedAgentIds, getAgentCapabilities: id => runtime.opened.get(id)?.capabilities,
+    getPendingWakeupAgentIds: (serverId, rootCommanderId) => new Set(
+      [...pendingWakeups].filter(([, scope]) => scope.confirmed && scope.serverId === serverId && scope.rootCommanderId === rootCommanderId)
+        .map(([id]) => id),
+    ),
+  });
+  const getProtectedAgentIds = () => new Set([...getDesktopProtectedAgentIds(), ...swarmRuntime.getAllProtectedAgentIds()]);
+  const boardTool = createSwarmBoardTool(swarmRuntime);
+  const planTool = createSwarmPlanTool(swarmRuntime);
+  const swarmTools = [boardTool, planTool];
+  const trackingSwarm = () => isReady() && cache.getSettings().enabled && (
+    resolveSwarmModeState(cache.getSettings().swarmMode).active ||
+    swarmStore.listLoadedRoots().some(state => state.board.status !== "completed")
+  );
+  async function loadRun(paseo: HostPaseoApi, id: string) {
+    const serverId = swarmServerId(paseo, id);
+    if (!serverId || !isReady()) return null;
+    // While Swarm stays off only a cold open needs to check for a persisted run.
+    if (emptyRoots.get(id) === serverId && !swarmStore.getState(serverId, id)) return null;
+    const state = await swarmRuntime.loadRun(serverId, id);
+    if (!state && isReady() && !resolveSwarmModeState(cache.getSettings().swarmMode).active) emptyRoots.set(id, serverId);
+    return state;
+  }
   let workflowStore: WorkflowStore | undefined;
   let desktopQaTool: ReturnType<typeof createDesktopQaLockTool> | undefined;
   const coordinator = () => {
@@ -88,6 +128,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     return JSON.stringify([planner, decider, fallbackEnabled, fallbackProviders, [...authorizedProviders].sort()]);
   }
   const unsubscribeSettings = cache.subscribe((next, prev) => {
+    emptyRoots.clear();
+    void swarmRuntime.onSettingsChanged(next, prev).catch(() => {});
     const modelChanged = modelAuthorization(next) !== modelAuthorization(prev);
     if (!desktopEnabled() || modelChanged || JSON.stringify(resolveDesktopQaSettings(next)) !== JSON.stringify(resolveDesktopQaSettings(prev)))
       desktopQaCoordinator?.reset(modelChanged);
@@ -96,10 +138,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       cancelAutoArchive();
     } else if (!next.autoArchiveStaleSubagents) cancelAutoArchive();
   });
-  const catalogCache = createProviderCatalogCache(homeDir);
   const rosterHistory = createRosterHistory();
-  const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator, undefined,
-    () => !disposed && cache.isReady() && cache.getStatus() === "ready");
+  const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator, undefined, isReady, swarmRuntime);
   const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
   const commanderTools = [rosterTool, updateMemberModelTool];
   const titleTurns = new SessionTitleTurns();
@@ -116,7 +156,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       archiveJobs.set(commanderId, job);
       try {
         await autoArchiveCommanderSubagents(paseo, commanderId, cache.getSettings, homeDir, {
-          catalogCache, getProtectedAgentIds, signal: job.signal, openingCommander,
+          catalogCache, getProtectedAgentIds, signal: job.signal, openingCommander, swarmRuntime,
         });
       } finally {
         if (!job.signal.aborted) {
@@ -129,34 +169,97 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     }).catch(() => {}); // Cleanup must never delay or fail a lifecycle hook.
   }
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
-    await cache.waitReady();
-    if (!cache.isReady() || !resolveAgentCreateMember(request, cache.getSettings(), homeDir)) return;
-    const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.config.cwd });
-    return applyAgentCreateBefore(request, cache.getSettings(), homeDir, catalog);
+    const marked = hasSwarmMarkers(request);
+    try {
+      await cache.waitReady();
+      if (!cache.isReady()) return marked ? stripSwarmMarkers(request) : undefined;
+      let defaults;
+      if (resolveAgentCreateMember(request, cache.getSettings(), homeDir)) {
+        const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.config.cwd });
+        defaults = applyAgentCreateBefore(request, cache.getSettings(), homeDir, catalog);
+      }
+      if (!marked) return defaults;
+      if (context.signal?.aborted) return stripSwarmMarkers(request);
+      return await swarmRuntime.authorizeCreateBefore(context.paseo, defaults ?? request, context.signal);
+    } catch (error) {
+      if (marked) return stripSwarmMarkers(request);
+      throw error;
+    }
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (request.purpose === "history" || disposed) return;
     const config = runtime.configGeneration.get(request.agentId);
     if (config && config.openedGeneration < config.generation && config.mode !== sessionModeKey(request.metadata)) return;
     if (config && !config.reloading) config.openedGeneration = config.generation;
-    const identity = resolveSessionIdentity(request);
-    runtime.opened.set(request.agentId, { identity, capabilities: summarizeCapabilities(request.capabilities) });
+    let identity = resolveSessionIdentity(request);
+    const markers = parseSwarmAgentMarkers(request.labels, request.metadata);
+    const opened = {
+      identity, capabilities: summarizeCapabilities(request.capabilities), swarmMarked: !!markers.runId,
+      openSeq: ++openSeq, swarmNonce: markers.createNonce,
+    };
+    runtime.opened.set(request.agentId, opened);
     if (request.background) return;
     await cache.waitReady();
-    if (!cache.isReady()) return;
+    if (!cache.isReady() || runtime.opened.get(request.agentId) !== opened) return;
     const settings = cache.getSettings();
     if (!settings.enabled) return;
+    // The open request has no parentAgentId. If the host also omitted its
+    // parent label, a dispatch must not inherit top-level Commander rights.
+    if (identity.isCommander && (markers.runId || markers.dispatchId)) {
+      const host = await readAgentBounded(context.paseo, request.agentId, swarmRuntime.signal);
+      if (!host || host.archivedAt || host.background || host.workspaceId !== request.workspaceId ||
+          context.signal?.aborted || disposed || runtime.opened.get(request.agentId) !== opened) return;
+      const source = resolveSessionIdentity(host);
+      if (!source.parentAgentId || !hasLocalParent(context.paseo, source, source.parentAgentId) ||
+          source.kind === "conflict") return;
+      identity = resolveSessionIdentity({ ...request, parentAgentId: source.parentAgentId });
+      if (identity.kind !== "team-member") return;
+      opened.identity = identity;
+    }
     if (identity.kind === "team-member") {
       if (request.metadata?.[METADATA_KEYS.teamEnabled] === false) return;
       const presetLabel = readLabelValue(request.labels, LABEL_KEYS.preset);
       const local = resolveEffectiveTeamConfig({ settings, workspaceId: request.workspaceId, cwd: request.cwd, metadata: request.metadata, homeDir });
-      const needParent = !local.enabled || !settings.presets.some(({ id }) => id === presetLabel);
-      const parent = needParent && identity.parentAgentId && hasLocalParent(context.paseo, identity, identity.parentAgentId)
-        ? await readAgentBounded(context.paseo, identity.parentAgentId) : null;
+      const needParent = markers.runId || !local.enabled || !settings.presets.some(({ id }) => id === presetLabel);
+      const { paseo } = context;
+      const parent = needParent && identity.parentAgentId && hasLocalParent(paseo, identity, identity.parentAgentId)
+        ? await readAgentBounded(paseo, identity.parentAgentId, swarmRuntime.signal) : null;
+      const parentIdentity = parent && !parent.archivedAt ? resolveSessionIdentity(parent) : null;
+      let root = parentIdentity?.isCommander ? parent : null;
+      const serverId = markers.runId && swarmServerId(paseo, request.agentId);
+      if (serverId && request.workspaceId && parent && parentIdentity?.kind === "team-member" && parentIdentity.parentAgentId &&
+          swarmServerId(paseo, parent.id) === serverId &&
+          hasLocalParent(paseo, parentIdentity, parentIdentity.parentAgentId)) {
+        const grandparent = await readAgentBounded(paseo, parentIdentity.parentAgentId, swarmRuntime.signal);
+        if (grandparent && !grandparent.archivedAt &&
+            swarmServerId(paseo, grandparent.id) === serverId && resolveSessionIdentity(grandparent).isCommander) {
+          root = grandparent;
+        }
+      }
+      const authorization = root && parent && markers.runId && markers.dispatchId && request.purpose === "interactive"
+        ? await swarmRuntime.authorizeOpenBefore(paseo, request, {
+          root, parent, maxDepth: resolveSwarmModeState(effectiveSettings().swarmMode).maxDepth,
+          signal: context.signal, openSeq: opened.openSeq,
+        }) : null;
+      if (disposed || context.signal?.aborted || runtime.opened.get(request.agentId) !== opened) return;
       const currentSettings = effectiveSettings();
-      const parentEffective = parent && !parent.archivedAt && resolveSessionIdentity(parent).isCommander
-        ? resolveEffectiveTeamConfig({ ...parent, settings: currentSettings, homeDir }) : null;
-      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective, desktopTool);
+      let parentEffective = root && resolveEffectiveTeamConfig({ ...root, settings: currentSettings, homeDir });
+      const swarm = resolveSwarmModeState(currentSettings.swarmMode);
+      let swarmContext: SwarmPromptContext | undefined;
+      if (isReady() && root && parent && parentEffective?.enabled && authorization?.authorized &&
+          (swarm.active || authorization.status === "draining")) {
+        const { roleKind, task } = authorization.binding;
+        const allowLeadSpawn = swarm.active && authorization.status === "active" && roleKind === "lead" &&
+          swarm.maxDepth === 2 && request.capabilities.tools && !request.capabilities.disabledTools.includes("create_agent");
+        swarmContext = { active: true, roleKind, maxDepth: swarm.maxDepth, taskId: task.taskId, allowLeadSpawn };
+        runtime.opened.set(request.agentId, { ...opened, swarmRootCommanderId: root.id, swarmLabels: request.labels });
+        void trackWakeup(paseo, request.agentId).catch(() => {});
+        void swarmRuntime.onAgentOpened(paseo, { id: request.agentId, parentAgentId: parent.id }).catch(() => {});
+      }
+      if (!swarmContext && !parentIdentity?.isCommander) parentEffective = null;
+      const memberTools = swarmContext?.allowLeadSpawn ? swarmTools : swarmContext ? [boardTool] : [];
+      return applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective,
+        desktopTool, undefined, memberTools, swarmContext, identity);
     }
     if (!identity.isCommander || !resolveEffectiveTeamConfig({ ...request, settings, homeDir }).enabled) return;
     const initialSwarm = resolveSwarmModeState(settings.swarmMode);
@@ -183,16 +286,44 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const postSwarm = resolveSwarmModeState(cache.getSettings().swarmMode);
       if (refreshed.fresh && postSwarm.active && postSwarm.providers.length > 0) catalog = refreshed;
     }
+    const run = !resolveSwarmModeState(cache.getSettings().swarmMode).active
+      ? await loadRun(context.paseo, request.agentId).catch(() => null) : null;
     const currentSettings = effectiveSettings();
     const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
       ? [...commanderTools, renameTool] : commanderTools;
-    if (runtime.configGeneration.get(request.agentId) !== config) return;
+    if (disposed || runtime.configGeneration.get(request.agentId) !== config || runtime.opened.get(request.agentId) !== opened) return;
+    const active = resolveSwarmModeState(currentSettings.swarmMode).active;
+    const attachSwarm = isReady() && !context.signal?.aborted && (active || run?.board.status === "draining") &&
+      resolveEffectiveTeamConfig({ ...request, settings: currentSettings, homeDir }).enabled;
+    if (attachSwarm) {
+      void swarmRuntime.onAgentOpened(context.paseo, { id: request.agentId }).catch(() => {});
+    }
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
     const driftCurrent = revision === syncRevision && catalog === driftCatalog && fresh === catalog.fresh;
-    return applyAgentOpenBefore(request, currentSettings, tools, homeDir, catalog,
+    const allTools = attachSwarm ? [...tools, ...(active ? swarmTools : [boardTool])] : tools;
+    return applyAgentOpenBefore(request, currentSettings, allTools, homeDir, catalog,
       driftCurrent ? { driftedSubagents, swarmMode: openSwarm } : []);
   });
-  function onAgentEnded(agentId: string, archived = false) {
+  async function onAgentEnded(paseo: HostPaseoApi, agent: PluginHookAgent & { openSeq?: number }, archived = false) {
+    const agentId = agent.id;
+    const opened = runtime.opened.get(agentId);
+    const nonce = parseSwarmAgentMarkers(null, agent.metadata).createNonce;
+    if (opened && agent.openSeq != null && agent.openSeq !== opened.openSeq) return;
+    if (nonce && opened && opened.swarmNonce !== nonce) return;
+    // Native close/archive events have no open sequence. A live host row after
+    // delivery can belong to a newer open, even with the same creation nonce.
+    if (agent.openSeq == null && opened && (opened.swarmMarked || (opened.identity.isCommander && trackingSwarm()))) {
+      const current = await readAgentBounded(paseo, agentId, swarmRuntime.signal);
+      if (disposed || runtime.opened.get(agentId)?.openSeq !== opened.openSeq) return;
+      if (current && !current.archivedAt && current.status !== "closed" && current.status !== "error") return;
+    }
+    if (!disposed) {
+      void swarmRuntime.onAgentEnded(paseo, {
+        labels: opened?.swarmLabels, ...agent, openSeq: agent.openSeq ?? opened?.openSeq, parentServerId: opened?.identity.parentServerId,
+      }, archived).catch(() => {});
+    }
+    pendingWakeups.delete(agentId);
+    emptyRoots.delete(agentId);
     runtime.opened.delete(agentId);
     if (archived) {
       runtime.configGeneration.delete(agentId);
@@ -202,17 +333,62 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     titleTurns.end(agentId);
     desktopQaCoordinator?.onAgentEnded(agentId);
   }
-  async function turnIdentity(paseo: HostPaseoApi, agent: { id: string; parentAgentId: string | null }) {
-    const cached = runtime.opened.get(agent.id)?.identity;
-    if (cached) return cached.parentAgentId === agent.parentAgentId ? cached : null;
-    const current = await readAgentBounded(paseo, agent.id);
-    if (!current || current.archivedAt) return null;
-    const identity = resolveSessionIdentity(current);
-    return identity.parentAgentId === agent.parentAgentId ? identity : null;
+  async function turnCommander(paseo: HostPaseoApi, agent: PluginHookAgent) {
+    const parentId = agent.parentAgentId;
+    if (!parentId) return;
+    const cached = runtime.opened.get(agent.id);
+    const current = cached ? null : await readAgentBounded(paseo, agent.id, swarmRuntime.signal);
+    if (!cached && (!current || current.archivedAt)) return;
+    const identity = cached?.identity ?? resolveSessionIdentity(current!);
+    if ((identity.kind !== "team-member" && identity.kind !== "unmanaged-child") ||
+        !hasLocalParent(paseo, identity, parentId)) return;
+    const markers = parseSwarmAgentMarkers(current?.labels, current?.metadata ?? agent.metadata);
+    const knownParent = runtime.opened.get(parentId)?.identity;
+    if (!cached?.swarmMarked && !markers.runId && knownParent?.kind !== "team-member") return parentId;
+    const serverId = swarmServerId(paseo, agent.id);
+    if (!serverId || swarmServerId(paseo, parentId) !== serverId) return;
+    if (cached?.swarmRootCommanderId) {
+      if (swarmServerId(paseo, cached.swarmRootCommanderId) === serverId) return cached.swarmRootCommanderId;
+      return;
+    }
+    const parent = await readAgentBounded(paseo, parentId, swarmRuntime.signal);
+    if (!parent || parent.archivedAt) return;
+    const parentIdentity = resolveSessionIdentity(parent);
+    if (parentIdentity.isCommander) return parentId;
+    const rootId = parentIdentity.parentAgentId;
+    if (parentIdentity.kind !== "team-member" || !rootId || !hasLocalParent(paseo, parentIdentity, rootId) ||
+        swarmServerId(paseo, rootId) !== serverId) return;
+    const root = await readAgentBounded(paseo, rootId, swarmRuntime.signal);
+    if (!root || root.archivedAt || !resolveSessionIdentity(root).isCommander) return;
+    const child = current ?? await readAgentBounded(paseo, agent.id, swarmRuntime.signal);
+    if (!child) return;
+    const state = await loadRun(paseo, rootId);
+    const chain = new Map([[rootId, root], [parentId, parent], [agent.id, child]]);
+    if (state && resolveSwarmBinding(state, agent.id, chain, 2)?.roleKind === "helper") return rootId;
+  }
+  async function trackWakeup(paseo: HostPaseoApi, id: string) {
+    const opened = runtime.opened.get(id);
+    const rootCommanderId = opened?.swarmRootCommanderId;
+    if (!rootCommanderId) return;
+    const serverId = swarmServerId(paseo, id);
+    if (!serverId) return;
+    // A newer turn or a close invalidates an in-flight host read.
+    const check = { serverId, rootCommanderId, confirmed: false };
+    pendingWakeups.set(id, check);
+    const current = await readAgentBounded(paseo, id, swarmRuntime.signal);
+    if (pendingWakeups.get(id) !== check) return;
+    if (opened === runtime.opened.get(id) && current?.nextTurnPending && !current.archivedAt && current.status !== "closed") {
+      check.confirmed = true;
+    } else pendingWakeups.delete(id);
   }
   const lifecycleHooks = [
-    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+    server.addHook("agent.create.after", async ({ agent }, context) => {
+      if (trackingSwarm() && !agent.background) void swarmRuntime.onAgentCreated(context.paseo, agent).catch(() => {});
+    }),
+    server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
       if (agent.background || disposed) return;
+      pendingWakeups.delete(agent.id);
+      if (trackingSwarm()) void swarmRuntime.onAgentTurn(context.paseo, agent).catch(() => {});
       titleTurns.begin(agent.id, turnId);
       if (!agent.parentAgentId) return;
       // Record the host turn synchronously, even before settings or labels
@@ -226,29 +402,35 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       titleTurns.end(agent.id, turnId);
       if (earlyTurns.get(agent.id) === turnId) earlyTurns.delete(agent.id);
       desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
-      if (!agent.parentAgentId || agent.background) return;
-      const identity = await turnIdentity(context.paseo, agent);
-      if (identity && (identity.kind === "team-member" || identity.kind === "unmanaged-child") &&
-          hasLocalParent(context.paseo, identity, agent.parentAgentId)) {
-        scheduleAutoArchive(context.paseo, agent.parentAgentId);
+      if (disposed || agent.background) return;
+      if (trackingSwarm()) {
+        void trackWakeup(context.paseo, agent.id).catch(() => {});
+        void swarmRuntime.onAgentTurn(context.paseo, agent).catch(() => {});
       }
+      void turnCommander(context.paseo, agent).then(rootId => {
+        if (rootId && !disposed) scheduleAutoArchive(context.paseo, rootId);
+      }).catch(() => {});
     }),
-    server.addHook("agent.close.after", async ({ agent }) => onAgentEnded(agent.id)),
-    server.addHook("agent.archive.after", async ({ agent }) => onAgentEnded(agent.id, true)),
+    server.addHook("agent.close.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent)),
+    server.addHook("agent.archive.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent, true)),
   ];
-  registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, coordinator, sessionTitleWriter, runtime);
+  registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory,
+    getProtectedAgentIds, coordinator, sessionTitleWriter, runtime, swarmRuntime);
 
   return async () => {
     disposed = true;
     runtime.opened.clear();
     runtime.configGeneration.clear();
+    pendingWakeups.clear();
+    emptyRoots.clear();
     earlyTurns.clear();
     titleTurns.clear();
     sessionTitleWriter.clearCache();
     cancelAutoArchive();
+    const swarmCleanup = swarmRuntime.dispose();
     desktopQaCoordinator?.dispose();
-    await workflowStore?.flush();
     const results = await Promise.allSettled([
+      swarmCleanup, workflowStore?.flush(),
       Promise.resolve().then(removeCreateHook),
       Promise.resolve().then(removeOpenHook),
       ...lifecycleHooks.map((remove) => Promise.resolve().then(remove)),

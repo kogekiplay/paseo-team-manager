@@ -25,12 +25,18 @@ import {
 } from "../shared/swarm-mode.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
-import { CLOSED_ARCHIVE_GRACE_MS, selectSubagentsToArchive, type SubagentHygieneCandidate } from "../shared/subagent-hygiene.ts";
+import {
+  CLOSED_ARCHIVE_GRACE_MS, selectSubagentsToArchive, selectSwarmManagedArchivePlan, type SubagentHygieneCandidate,
+} from "../shared/subagent-hygiene.ts";
+import { parseSwarmAgentMarkers } from "../shared/swarm-scope.ts";
+import { getSwarmReservationEffectiveExpiryMs, type SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
+import type { SwarmRuntimeService } from "./swarm-runtime.ts";
+import type { SwarmRootRuntimeState } from "./swarm-store.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
   parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
 } from "../shared/settings.ts";
-import { asCatalogRead, sameSwarmSnapshot, sessionModeKey, type CatalogSnapshotInput, type SessionRuntime } from "./hooks.ts";
+import { asCatalogRead, sameSwarmSnapshot, sessionModeKey, swarmServerId, type CatalogSnapshotInput, type SessionRuntime } from "./hooks.ts";
 import type { ProviderCatalogCache, ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "./paseo-types.ts";
 import type { RosterHistory } from "./roster-history.ts";
@@ -87,7 +93,9 @@ async function listAgents(
       if (matches(agent) && (includeArchived || !agent.archivedAt) && (options.includeBackground || !agent.background)) agents.set(agent.id, agent);
     }
     cursor = pageInfo.nextCursor ?? undefined;
+    if (pageInfo.hasMore && !cursor?.trim()) throw new Error("会话列表分页不完整，已暂停归档。");
     if (!cursor) break;
+    if (seenCursors.size >= 99) throw new Error("会话列表分页超限，已暂停归档。");
     if (seenCursors.has(cursor)) throw new Error("会话列表分页重复，无法确认列表完整。");
     seenCursors.add(cursor);
   } while (cursor);
@@ -240,8 +248,18 @@ export function listCommanderPanelSnapshots(
 }
 
 // Panel scans can return tombstones. Count only after the caller merges and scopes the rows.
+export function projectSwarmCapacity(capacity: SwarmAuthoritativeCapacity): SwarmCapacitySummary | undefined {
+  if (!capacity.totalCap) return;
+  return {
+    totalCap: capacity.totalCap, totalRunning: capacity.totalRunning, totalIdle: capacity.totalStandby,
+    totalAvailableSlots: capacity.totalAvailableSlots, capacityKnown: capacity.capacityKnown,
+    reservedCount: capacity.totalReserved, pendingWakeupCount: capacity.totalPendingWakeup, authoritative: true,
+  };
+}
+
 export function createRoleCapacityLookup(
   agents: readonly Pick<WorkspaceTeamAgent, "roleId" | "status" | "sessionKind">[], totalCap?: number | null,
+  authoritative?: SwarmAuthoritativeCapacity,
 ) {
   const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
   let totalRunning = 0;
@@ -258,6 +276,8 @@ export function createRoleCapacityLookup(
   const totalAvailableSlots = totalCap == null ? Infinity : Math.max(0, totalCap - totalRunning);
   return ({ roleId, maxConcurrency }: { roleId: string; maxConcurrency: number }) => {
     const { runningCount, idleCount } = countsByRole.get(roleId.toLowerCase()) ?? { runningCount: 0, idleCount: 0 };
+    const role = authoritative?.byRole[roleId.toLowerCase()];
+    if (role) return { runningCount: role.running, idleCount, availableSlots: role.available };
     const effectiveCap = Math.min(maxConcurrency, totalCap ?? Infinity);
     const availableSlots = Math.min(Math.max(0, effectiveCap - runningCount), totalAvailableSlots);
     return { runningCount, idleCount, availableSlots };
@@ -320,8 +340,43 @@ function hygieneCandidate(agent: PaseoAgent, syncStatus?: string | null): Subage
   return {
     agentId: id, roleId: resolveSubagentRoleId({ labels, metadata }),
     status, archivedAt, background, workspaceId, updatedAt, syncStatus,
-    protectedFromParentArchive: resolveSessionIdentity(agent).protectedFromParentArchive,
+    protectedFromParentArchive: agent.nextTurnPending || resolveSessionIdentity(agent).protectedFromParentArchive,
   };
+}
+
+function swarmArchiveFlags(agent: PaseoAgent, state?: SwarmRootRuntimeState | null) {
+  const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
+  if (!state || state.corrupted) return { hasActiveSwarmTask: !!markers.runId };
+  const tasks = state.board.tasks.filter(task => task.ownerAgentId === agent.id ||
+    (markers.runId === state.board.runId && markers.taskId === task.taskId));
+  return {
+    hasUnmergedWorktree: tasks.some(task => task.isolation === "worktree" && task.integrationStatus !== "merged"),
+    hasActiveSwarmTask: state.board.status !== "completed" &&
+      tasks.some(task => task.status !== "done" && task.status !== "failed"),
+    hasPendingSwarmReservation: state.reservations.some(ticket => ticket.status === "reserved" &&
+      getSwarmReservationEffectiveExpiryMs(ticket) > Date.now() &&
+      ticket.runId === markers.runId && ticket.dispatchId === markers.dispatchId),
+  };
+}
+
+// Closed Helpers have already left the live tree. Verify both parent edges
+// and their original run before selecting them from the cleanup directory.
+function isManagedHelper(paseo: PaseoApi, child: PaseoAgent, lead: PaseoAgent, state: SwarmRootRuntimeState) {
+  const identity = resolveSessionIdentity(child);
+  const parent = resolveSessionIdentity(lead);
+  const helper = parseSwarmAgentMarkers(child.labels, child.metadata);
+  const markers = parseSwarmAgentMarkers(lead.labels, lead.metadata);
+  const { serverId, board } = state;
+  if (state.corrupted || helper.runId !== board.runId || markers.runId !== board.runId) return false;
+  const task = board.tasks.find(item => item.taskId === helper.taskId);
+  const parentTask = board.tasks.find(item => item.taskId === markers.taskId);
+  return identity.kind === "team-member" && identity.roleSource !== "title" &&
+    parent.kind === "team-member" && parent.roleSource !== "title" && markers.leadFlag &&
+    parentTask?.allowLeadSpawn && parentTask.ownerAgentId === lead.id && parentTask.roleId === parent.roleId &&
+    helper.declaredDepth === 2 && task?.parentTaskId === parentTask.taskId && task.roleId === identity.roleId &&
+    (!task.ownerAgentId || task.ownerAgentId === child.id) &&
+    hasLocalParent(paseo, identity, lead.id) &&
+    swarmServerId(paseo, lead.id) === serverId && swarmServerId(paseo, child.id) === serverId;
 }
 
 function listCleanupDirectory(paseo: PaseoApi, signal?: AbortSignal) {
@@ -374,6 +429,8 @@ type ArchiveSettings = TeamSettingsValues | (() => TeamSettingsValues);
 interface PendingArchive {
   agent: PaseoAgent;
   parentId: string;
+  lead?: PaseoAgent;
+  serverId?: string | null;
   commanderWorkspaceId?: string | null;
   plannedSwarm?: ResolvedSwarmModeState;
   overrideCatalog?: ProviderCatalogReadResult;
@@ -383,6 +440,7 @@ interface ArchiveOptions extends BatchOptions {
   catalogCache?: CatalogCache;
   protectedAgentIds?: ReadonlySet<string>;
   getProtectedAgentIds?: () => ReadonlySet<string>;
+  swarmRuntime?: SwarmRuntimeService;
   signal?: AbortSignal;
   openingCommander?: PluginHookRequests["agent.open.before"];
 }
@@ -416,21 +474,28 @@ async function archiveSubagents(
     const initial = readSettings();
     if (!commanderId || !initial.enabled || !initial.autoArchiveStaleSubagents) return result;
   }
-  const { signal, catalogCache } = options;
+  const { signal, catalogCache, swarmRuntime } = options;
   const cancelled = (error: unknown) => signal?.aborted || error instanceof AgentListAbortedError;
-  const protectedIds = () => options.getProtectedAgentIds?.() ?? options.protectedAgentIds;
+  const protectedIds = (rootId: string, serverId: string | null | undefined) => {
+    const rootIds = serverId && swarmRuntime ? swarmRuntime.getProtectedAgentIdsForRoot(serverId, rootId) : [];
+    return new Set([
+      ...(options.protectedAgentIds ?? []), ...(options.getProtectedAgentIds?.() ?? []), ...rootIds,
+    ]);
+  };
   const closedGraceMs = mode === "auto" ? CLOSED_ARCHIVE_GRACE_MS : 0;
   const pending: PendingArchive[] = [];
   const warmByParent = new Map<string, number>();
   const replanParents = new Set<string>();
   const attempted = new Set<string>();
+  const leadsWithHelpers = new Set<string>();
 
   async function planArchive(targetId: string | undefined, idleOnly = false) {
     // Read every page before modifying the directory. Host scans also supply the parent snapshots.
     const agents = targetId
       ? await listCommanderChildren(paseo, targetId, idleOnly ? ["idle"] : cleanupStatuses, signal)
       : await listCleanupDirectory(paseo, signal);
-    const indexed = targetId ? undefined : liveParents(agents);
+    let directory = targetId ? undefined : agents;
+    let indexed = directory && liveParents(directory);
     const byId = new Map(agents.map((agent) => [agent.id, agent]));
     const groups = new Map<string, PaseoAgent[]>();
     if (targetId) groups.set(targetId, []);
@@ -464,7 +529,39 @@ async function archiveSubagents(
       const effective = parent && active ? resolveEffectiveTeamConfig({ ...parent, settings: readSettings(), homeDir }) : undefined;
       if (mode === "auto" && !effective?.enabled) continue;
       const commanderWorkspaceId = parent?.workspaceId;
+      const serverId = swarmRuntime && swarmServerId(paseo, parentId);
+      const marked = group.filter(child => parseSwarmAgentMarkers(child.labels, child.metadata).runId);
+      if (swarmRuntime && group.length) {
+        const protection = serverId && await swarmRuntime.ensureRootProtectionLoaded(serverId, parentId);
+        if (!protection || !protection.ok) {
+          result.ok = false;
+          result.failedCount++;
+          result.error ??= "无法核验指挥的蜂群保护记录，已暂停该指挥的归档。";
+          continue;
+        }
+      }
+      const leads = new Map(marked.filter(child => parseSwarmAgentMarkers(child.labels, child.metadata).leadFlag)
+        .map(child => [child.id, child]));
+      const helpers: PaseoAgent[] = [];
+      const run = serverId && swarmRuntime ? swarmRuntime.getRootRunSnapshot(serverId, parentId) : null;
+      if (run && leads.size) {
+        directory ??= await listCleanupDirectory(paseo, signal);
+        indexed ??= liveParents(directory);
+        for (const child of directory) {
+          const lead = leads.get(resolveSessionIdentity(child).parentAgentId ?? "");
+          if (!lead || attempted.has(child.id) || !isManagedHelper(paseo, child, lead, run)) continue;
+          helpers.push(child);
+          leadsWithHelpers.add(lead.id);
+          byId.set(child.id, child);
+        }
+      }
       const candidates = await cleanupCandidates(paseo, group, signal, indexed);
+      const helperCandidates = await cleanupCandidates(paseo, helpers, signal, indexed);
+      for (const [index, candidate] of helperCandidates.entries()) {
+        candidate.parentAgentId = resolveSessionIdentity(helpers[index]).parentAgentId;
+        candidate.swarmDepth = 2;
+        candidate.swarmRoleKind = "helper";
+      }
       if (signal?.aborted) return;
       let plannedSwarm: ResolvedSwarmModeState | undefined;
       let overrideCatalog: ProviderCatalogReadResult | undefined;
@@ -485,24 +582,35 @@ async function archiveSubagents(
       } else {
         for (const candidate of candidates) candidate.roleId = null;
       }
-      const plan = selectSubagentsToArchive({
-        agents: candidates, mode, commanderWorkspaceId, protectedAgentIds: protectedIds(), nowMs: Date.now(), closedGraceMs,
-      });
+      const state = serverId && swarmRuntime ? swarmRuntime.getRootRunSnapshot(serverId, parentId) : null;
+      for (const candidate of [...candidates, ...helperCandidates]) {
+        if (leadsWithHelpers.has(candidate.agentId)) candidate.hasLiveChildren = true;
+        Object.assign(candidate, swarmArchiveFlags(byId.get(candidate.agentId)!, state));
+      }
+      const policy = { mode, commanderWorkspaceId, protectedAgentIds: protectedIds(parentId, serverId), nowMs: Date.now(), closedGraceMs };
+      const plan = helperCandidates.length
+        ? selectSwarmManagedArchivePlan({ ...policy, helpers: helperCandidates, directChildren: candidates })
+        : selectSubagentsToArchive({ ...policy, agents: candidates });
       warmByParent.set(parentId, plan.keptWarmIds.length);
       if (!idleOnly) {
         result.skippedBusyCount += plan.skippedBusyIds.length;
         result.skippedWorktreeCount += plan.skippedWorktreeIds.length;
       }
-      for (const { agentId, reason } of plan.archiveCandidates) {
+      const selected = "archiveCandidates" in plan ? plan.archiveCandidates : [...plan.helperLeafCandidates, ...plan.directChildCandidates];
+      for (const { agentId, reason } of selected) {
+        const agent = byId.get(agentId)!;
+        const lead = leads.get(resolveSessionIdentity(agent).parentAgentId ?? "");
         pending.push({
-          agent: structuredClone(byId.get(agentId)!), parentId, commanderWorkspaceId,
+          agent: structuredClone(agent), parentId, lead, serverId, commanderWorkspaceId,
           ...(reason === "closed" ? {} : { plannedSwarm, overrideCatalog }),
         });
       }
     }
   }
 
-  const archiveOne = ({ agent, parentId, commanderWorkspaceId, plannedSwarm, overrideCatalog }: PendingArchive) => queueCommanderWrite(agent.id, async hold => {
+  const archiveOne = ({
+    agent, parentId, lead, serverId, commanderWorkspaceId, plannedSwarm, overrideCatalog,
+  }: PendingArchive) => queueCommanderWrite(agent.id, async hold => {
     if (signal?.aborted) return;
     try {
       const ref = paseo.agents.ref(agent.id);
@@ -516,9 +624,12 @@ async function archiveSubagents(
           result.skippedBusyCount++;
           return false;
         }
-        if (current.status !== agent.status || protectedIds()?.has(agent.id)) return false;
+        if (swarmRuntime && (!serverId || swarmServerId(paseo, parentId) !== serverId)) return false;
+        if (current.status !== agent.status || current.nextTurnPending || protectedIds(parentId, serverId).has(agent.id)) return false;
+        const state = serverId && swarmRuntime ? swarmRuntime.getRootRunSnapshot(serverId, parentId) : null;
+        if (Object.values(swarmArchiveFlags(current, state)).some(Boolean)) return false;
         const identity = resolveSessionIdentity(current);
-        if (identity.protectedFromParentArchive || !hasLocalParent(paseo, identity, parentId)) return false;
+        if (identity.protectedFromParentArchive || !hasLocalParent(paseo, identity, lead?.id ?? parentId)) return false;
         if (current.status === "idle") {
           if (overrideCatalog?.unchanged === false ||
               (plannedSwarm && !sameSwarmSnapshot(plannedSwarm, resolveSwarmModeState(readSettings().swarmMode)))) {
@@ -535,10 +646,21 @@ async function archiveSubagents(
         return isDeepStrictEqual(current, agent);
       };
       if (!eligible(await refresh())) return;
-      // The child lookup may span several pages. A turn can start during that
-      // read, so validate the target again with no further awaits before archive.
+      // The child lookup may span several pages. Recheck the target for turns
+      // that started during that read, then check the leaf one last time.
       if (await sessionCall("refresh", () => hasLiveChildren(paseo, agent.id, signal), options)) return;
-      if (signal?.aborted || !eligible(await refresh())) return;
+      if (lead) {
+        const current = (await sessionCall("refresh", () => paseo.agents.ref(lead.id).refresh(), options))?.agent;
+        const run = serverId && swarmRuntime?.getRootRunSnapshot(serverId, parentId);
+        if (!current || current.id !== lead.id || current.archivedAt || !run ||
+            !hasLocalParent(paseo, resolveSessionIdentity(current), parentId) || !isManagedHelper(paseo, agent, current, run)) return;
+      }
+      const final = await refresh();
+      if (!eligible(final)) return;
+      // A descendant can appear while the final target refresh is in flight.
+      if (await sessionCall("refresh", () => hasLiveChildren(paseo, agent.id, signal), options)) return;
+      const postLeaf = await refresh();
+      if (!eligible(postLeaf)) return;
       attempted.add(agent.id);
       const archive = ref.archive();
       hold(archive);
@@ -552,9 +674,13 @@ async function archiveSubagents(
     }
   });
 
+  async function archivePlanned() {
+    await processBatch(pending.filter(item => item.lead), options, archiveOne);
+    await processBatch(pending.filter(item => !item.lead), options, archiveOne);
+  }
   try {
     await planArchive(commanderId);
-    await processBatch(pending, options, archiveOne);
+    await archivePlanned();
     if (replanParents.size && !signal?.aborted) {
       // Re-rank only affected idle groups once. A second change simply vetoes the write.
       pending.length = 0;
@@ -562,7 +688,7 @@ async function archiveSubagents(
         warmByParent.delete(parentId);
         await planArchive(parentId, true);
       }
-      await processBatch(pending, options, archiveOne);
+      await archivePlanned();
     }
   } catch (error) {
     if (!cancelled(error)) {
@@ -731,6 +857,7 @@ async function buildRosterResult(
   getProtectedAgentIds?: () => ReadonlySet<string>,
   queueSettings: QueueSettings = getSettings,
   catalogCache?: CatalogCache,
+  swarmRuntime?: SwarmRuntimeService,
 ) {
   const settings = getSettings();
   const { workspaceId = null, cwd, provider } = agent;
@@ -748,6 +875,17 @@ async function buildRosterResult(
     const refreshed = await readToolCatalog(catalogCache, paseo, cwd, { timeoutMs: 2000 });
     if (refreshed.fresh) catalog = refreshed;
   }
+  const serverId = enabled && swarmRuntime?.isReady() && swarmServerId(paseo, agent.id);
+  const status = serverId && swarmRuntime?.getRootRunSnapshot(serverId, agent.id)?.board.status;
+  const snapshotRead = serverId && swarmRuntime && children && !signal?.aborted &&
+    (resolveSwarmModeState(getSettings().swarmMode).active || status === "active" || status === "draining")
+    ? await swarmRuntime.getWorkspaceBoardSnapshot(paseo, agent.id, {
+      signal, workspaceId: agent.workspaceId ?? undefined,
+    }).catch(() => null) : null;
+  const board = swarmRuntime?.isReady() && !signal?.aborted && snapshotRead?.summary.status !== "completed"
+    ? snapshotRead?.summary : undefined;
+  const swarmProgress = board && swarmRuntime?.rosterProgress(board);
+  const authoritative = board?.authoritativeCapacity;
   // Plan only after the final host read, so expiry or a provider change cannot leave stale sync actions.
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
   const { providers: catalogProviders, fresh } = catalog;
@@ -761,15 +899,23 @@ async function buildRosterResult(
   }
   const capacityKnown = listing.agentListError === null;
   const syncById = new Map(listing.agents.map((item) => [item.agentId, item.syncStatus]));
-  for (const item of candidates) item.syncStatus = syncById.get(item.agentId);
+  const state = snapshotRead?.state ?? (serverId && swarmRuntime ? swarmRuntime.getRootRunSnapshot(serverId, agent.id) : null);
+  for (const [index, item] of candidates.entries()) {
+    item.syncStatus = syncById.get(item.agentId);
+    if (children) Object.assign(item, swarmArchiveFlags(children[index], state));
+  }
   const { archiveCandidates } = selectSubagentsToArchive({
     agents: capacityKnown ? candidates.filter(child => enabled || child.status === "closed") : [],
     commanderWorkspaceId: workspaceId, mode: "manual", nowMs: Date.now(), closedGraceMs: 0,
-    protectedAgentIds: desktopQaCoordinator?.getProtectedAgentIds() ?? getProtectedAgentIds?.(),
+    protectedAgentIds: new Set([
+      ...(desktopQaCoordinator?.getProtectedAgentIds() ?? []), ...(getProtectedAgentIds?.() ?? []),
+      ...(serverId && swarmRuntime ? swarmRuntime.getProtectedAgentIdsForRoot(serverId, agent.id) : []),
+    ]),
   });
   const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, resolved);
-  const swarmCapacity = computeSwarmCapacitySummary(listing.poolAgents, totalCap, capacityKnown);
-  const capacity = createRoleCapacityLookup(listing.poolAgents, capacityKnown ? totalCap : null);
+  const swarmCapacity = authoritative ? projectSwarmCapacity(authoritative)
+    : computeSwarmCapacitySummary(listing.poolAgents, totalCap, capacityKnown);
+  const capacity = createRoleCapacityLookup(listing.poolAgents, capacityKnown ? totalCap : null, authoritative);
   const members = resolved.map((item) => {
     const roleId = item.member.roleId.toLowerCase();
     const summary = summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, roleId), swarmMode);
@@ -794,10 +940,15 @@ async function buildRosterResult(
     capacityKnown: enabled && capacityKnown && !signal?.aborted,
   });
   const text = [
-    ...(swarmMode.active ? [
+    ...(swarmMode.active || swarmProgress ? [
       "## Swarm 并行模式",
-      formatSwarmModeInstructions(swarmMode, resolved),
+      ...(swarmMode.active ? [formatSwarmModeInstructions(swarmMode, resolved)] : []),
       ...(swarmCapacity ? [formatSwarmCapacity(swarmCapacity)] : []),
+      ...(swarmProgress ? [
+        `黑板${swarmProgress.status === "draining" ? "（排空中）" : ""}：完成 ${swarmProgress.doneTasks}/${swarmProgress.totalTasks}` +
+        `，进行中 ${swarmProgress.activeTasks}，阻塞 ${swarmProgress.blockedTasks}，预留 ${swarmProgress.reservedCount}` +
+        `，告警 ${swarmProgress.warningCount + swarmProgress.errorCount}，权威可用槽位 ${authoritative?.totalAvailableSlots ?? "未知"}。`,
+      ] : []),
       "",
     ] : []),
     `## ${preset.name}（\`${presetId}\`）`,
@@ -833,8 +984,9 @@ async function buildRosterResult(
   const structuredContent = {
     workspaceId, cwd, enabled, source, excludedByDirectory, presetId, presetName: preset.name, members, sessionMemberOverrides,
     agents: listing.agents, agentListError: listing.agentListError,
-    ...(swarmCapacity ? {
-      swarmCapacity,
+    ...(swarmProgress ? { swarmProgress } : {}),
+    ...(swarmCapacity ? { swarmCapacity } : {}),
+    ...(swarmCapacity || (swarmMode.active && swarmMode.expiresAt != null) ? {
       swarmExpiresAt: swarmMode.expiresAt === null ? null : new Date(swarmMode.expiresAt).toJSON(),
     } : {}),
     ...(desktopQa ? { desktopQa } : {}),
@@ -854,6 +1006,7 @@ export async function resolveAgentLiveRosterSnapshot(
   getProtectedAgentIds?: () => ReadonlySet<string>,
   queueSettings?: QueueSettings,
   catalogCache?: CatalogCache,
+  swarmRuntime?: SwarmRuntimeService,
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
@@ -861,7 +1014,8 @@ export async function resolveAgentLiveRosterSnapshot(
   const read = asCatalogRead(typeof catalog === "function" ? await catalog(agent.cwd) : catalog);
   const getSettings = typeof settings === "function" ? settings : () => settings;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, agent, getSettings, homeDir, read, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings, catalogCache,
+    paseo, agent, getSettings, homeDir, read, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
+    catalogCache, swarmRuntime,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
@@ -875,6 +1029,7 @@ export function createRosterTool(
   desktopQaCoordinator?: DesktopQaCoordinator | (() => DesktopQaCoordinator | undefined),
   hostPlatform: HostPlatform = detectHostPlatform(),
   isQueueReady: () => boolean = () => true,
+  swarmRuntime?: SwarmRuntimeService,
 ) {
   return defineAgentTool({
     name: "team_get_roster",
@@ -900,7 +1055,7 @@ export function createRosterTool(
       const { text, structuredContent, snapshot } = await buildRosterResult(
         paseo, current, getSettings, homeDir, catalog, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
-        hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined, catalogCache,
+        hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined, catalogCache, swarmRuntime,
       );
       if (!signal?.aborted) rosterHistory?.record(agent.id, { startedAtMs, completedAtMs: Date.now(), snapshot });
       return { text, structuredContent };

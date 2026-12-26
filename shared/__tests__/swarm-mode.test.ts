@@ -9,11 +9,13 @@ import {
   MAX_MEMBER_CONCURRENCY, parseTeamSettings, SETTINGS_VERSION, teamSettingsSchema,
 } from "../settings.ts";
 import {
-  applySwarmModePatch, buildSwarmModeTogglePatch, computeSwarmCapacitySummary, DEFAULT_SWARM_MODE_SETTINGS, downgradeTeamSettingsV016ToV015,
+  applySwarmModePatch, buildSwarmModeTogglePatch, computeSwarmCapacitySummary, computeSwarmGeneration,
+  DEFAULT_SWARM_MAX_DEPTH, DEFAULT_SWARM_MODE_SETTINGS, downgradeTeamSettingsV016ToV015,
   isCommanderSwarmPoolChild, isProviderIncludedInSwarm, MAX_SWARM_MULTIPLIER, MAX_SWARM_PROVIDERS, normalizeSwarmModeSettings, normalizeSwarmProviders,
-  resolveEffectiveMemberConcurrency, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap, shouldOverrideMemberProviderForSwarm, SWARM_PROVIDER_POLICIES,
-  SWARM_DURATION_PRESETS_HOURS, SWARM_MULTIPLIER_PRESETS, SWARM_TARGET_PRESETS,
-  SwarmCapacitySummarySchema, SwarmModeSettingsSchema, SwarmModeSummarySchema, toSwarmModeSummary,
+  resolveEffectiveMemberConcurrency, resolveSwarmManagedTotalCap, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
+  shouldOverrideMemberProviderForSwarm, SWARM_PROVIDER_POLICIES, SWARM_DURATION_PRESETS_HOURS, SWARM_MAX_DEPTH_VALUES,
+  SWARM_MULTIPLIER_PRESETS, SWARM_TARGET_PRESETS, SwarmCapacitySummarySchema, SwarmMaxDepthSchema,
+  SwarmModeSettingsSchema, SwarmModeSummarySchema, toSwarmModeSummary, type SwarmGenerationInput,
 } from "../swarm-mode.ts";
 
 const nowMs = 1_800_000_000_000;
@@ -55,6 +57,93 @@ const scopedSettings = buildSwarmModeTogglePatch(undefined, true, {
   nowMs, durationHours: 2, providers: [" CodeX ", "codex"] as const,
 });
 const overrideSettings = applySwarmModePatch(scopedSettings, { providerPolicy: "override" }, nowMs);
+
+test("maxDepth stays optional in v9 settings and defaults to 2 in resolved states and legacy summaries", () => {
+  assert.deepEqual(SWARM_MAX_DEPTH_VALUES, [1, 2]);
+  assert.equal(DEFAULT_SWARM_MAX_DEPTH, 2);
+  for (const settings of [undefined, scopedSettings]) {
+    const state = resolveSwarmModeState(settings, nowMs);
+    assert.equal(Object.hasOwn(state.configured, "maxDepth"), false);
+    assert.equal(state.maxDepth, 2);
+    const { maxDepth, ...legacy } = toSwarmModeSummary(state);
+    assert.equal(maxDepth, 2);
+    assert.deepEqual(SwarmModeSummarySchema.parse(legacy), { ...legacy, maxDepth: 2 });
+  }
+  for (const maxDepth of SWARM_MAX_DEPTH_VALUES) {
+    const raw = { ...overrideSettings, maxDepth };
+    assert.deepEqual(SwarmModeSettingsSchema.parse(raw), raw);
+    assert.deepEqual(normalizeSwarmModeSettings(raw), raw);
+    const summary = toSwarmModeSummary(resolveSwarmModeState(raw, nowMs));
+    assert.equal(summary.maxDepth, maxDepth);
+    assert.deepEqual(SwarmModeSummarySchema.parse(summary), summary);
+  }
+});
+
+test("invalid depths fail wire validation and recover without losing valid Swarm preferences", () => {
+  const summary = toSwarmModeSummary(resolveSwarmModeState(overrideSettings, nowMs));
+  for (const maxDepth of [null, false, 0, -1, 3, 1.5, "1", "2", {}, [], NaN, Infinity]) {
+    const raw = { ...overrideSettings, maxDepth };
+    assert.equal(SwarmMaxDepthSchema.safeParse(maxDepth).success, false);
+    assert.equal(SwarmModeSettingsSchema.safeParse(raw).success, false);
+    assert.equal(teamSettingsSchema.safeParse({ swarmMode: raw }).success, false);
+    assert.equal(SwarmModeSummarySchema.safeParse({ ...summary, maxDepth }).success, false);
+    assert.deepEqual(normalizeSwarmModeSettings(raw), { ...overrideSettings, maxDepth: 2 });
+  }
+});
+
+test("depth preferences survive toggles and edits preserve active and expired deadlines", () => {
+  const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, durationHours: 2, maxDepth: 1 });
+  assert.equal(opened.maxDepth, 1);
+  const edited = applySwarmModePatch(opened, { maxDepth: 2 }, nowMs + hour);
+  assert.deepEqual(edited, { ...opened, maxDepth: 2 });
+  assert.deepEqual(applySwarmModePatch(opened, { maxDepth: undefined }, nowMs + hour), opened);
+  const deadline = nowMs + 2 * hour;
+  for (const current of [opened, { ...opened, expiresAt: null }]) {
+    const expired = applySwarmModePatch(current, { maxDepth: 2 }, deadline);
+    assert.deepEqual(expired, edited);
+    assert.equal(resolveSwarmModeState(expired, deadline).expired, true);
+    assert.equal(resolveSwarmModeState(expired, deadline).active, false);
+  }
+  const closed = buildSwarmModeTogglePatch(opened, false);
+  assert.equal(closed.maxDepth, 1);
+  assert.equal(buildSwarmModeTogglePatch(closed, true, { nowMs: deadline }).maxDepth, 1);
+});
+
+test("Swarm generations follow activation windows, not the countdown or object key order", () => {
+  const context = {
+    presetId: "default-fullstack", teamSyncFingerprint: computeTeamSyncFingerprint(parseTeamSettings({})), catalogVersion: "1:2",
+  };
+  const opened = resolveSwarmModeState(scopedSettings, nowMs);
+  const first = computeSwarmGeneration({ ...opened, ...context });
+  assert.match(first, /^[a-f0-9]{16}$/);
+  const later = { ...context, ...resolveSwarmModeState(scopedSettings, nowMs + hour), nowMs: nowMs + hour };
+  assert.notEqual(later.remainingMs, opened.remainingMs);
+  assert.equal(computeSwarmGeneration(later), first);
+  const expired = resolveSwarmModeState(scopedSettings, nowMs + 2 * hour);
+  assert.notEqual(computeSwarmGeneration({ ...expired, ...context }), first);
+  const closed = buildSwarmModeTogglePatch(scopedSettings, false);
+  const off = computeSwarmGeneration({ ...resolveSwarmModeState(closed, nowMs), ...context });
+  const reopened = buildSwarmModeTogglePatch(closed, true, { nowMs: nowMs + 1 });
+  const next = computeSwarmGeneration({ ...resolveSwarmModeState(reopened, nowMs + 1), ...context });
+  assert.equal(new Set([first, off, next]).size, 3);
+});
+
+test("Swarm generations reflect each dispatch input and normalize equivalent provider and depth settings", () => {
+  const input = {
+    active: true, strategy: "multiplier", multiplier: 4, targetConcurrency: 16, providers: ["codex"],
+    providerPolicy: "filter", maxDepth: 2, presetId: "preset", teamSyncFingerprint: "team", catalogVersion: "0:1",
+  } as const;
+  const generation = computeSwarmGeneration(input);
+  assert.equal(computeSwarmGeneration({ ...input, providers: [" CodeX ", "codex"], maxDepth: undefined }), generation);
+  const changes: Partial<SwarmGenerationInput>[] = [
+    { active: false }, { strategy: "target" }, { multiplier: 8 }, { targetConcurrency: 128 },
+    { providers: ["codex", "antigravity"] }, { providerPolicy: "override" }, { maxDepth: 1 },
+    { presetId: "another" }, { teamSyncFingerprint: "updated" }, { catalogVersion: "1:2" }, { catalogVersion: null },
+  ];
+  for (const change of changes) {
+    assert.notEqual(computeSwarmGeneration({ ...input, ...change }), generation, JSON.stringify(change));
+  }
+});
 
 test("Swarm provider scope validates wire values and normalizes individual hand-edited entries", () => {
   assert.deepEqual(SWARM_PROVIDER_POLICIES, ["filter", "override"]);
@@ -274,6 +363,8 @@ test("v9 omits unused Swarm settings and preserves both v0.14.0 fingerprints and
     [2, 2, 2, 1, 2, 3, 3], [2, 2, 2, 1, 1, 2, 3],
   ]);
   for (const settings of [initial, parseTeamSettings({ swarmMode: {} }),
+    parseTeamSettings({ swarmMode: { maxDepth: 1 } }),
+    parseTeamSettings({ swarmMode: buildSwarmModeTogglePatch(undefined, true, { nowMs, maxDepth: 2 }) }),
     parseTeamSettings({ swarmMode: buildSwarmModeTogglePatch(undefined, true, { nowMs }) })]) {
     const swarm = resolveSwarmModeState(settings.swarmMode, nowMs);
     assert.equal(resolveEffectiveMemberConcurrency(settings.presets[0].members[0], swarm), swarm.active ? 8 : 2);
@@ -367,7 +458,7 @@ test("expiration is inclusive, infers missing end times and never writes compute
   const end = nowMs + 24 * hour;
   const before = resolveSwarmModeState(configured, end - 1);
   const summary = toSwarmModeSummary(before);
-  assert.deepEqual(summary, { ...configured, expiresAt: end, active: true, expired: false, remainingMs: 1 });
+  assert.deepEqual(summary, { ...configured, maxDepth: 2, expiresAt: end, active: true, expired: false, remainingMs: 1 });
   assert.deepEqual(SwarmModeSummarySchema.parse(summary), summary);
   assert.deepEqual(before.configured, configured);
   assert.equal(configured.expiresAt, null);
@@ -383,12 +474,44 @@ test("Swarm without either timestamp requires explicit manual duration to grant 
   for (const raw of [{ enabled: true }, { enabled: true, durationHours: 2, activatedAt: null, expiresAt: null }]) {
     const configured = SwarmModeSettingsSchema.parse(raw);
     const state = resolveSwarmModeState(configured, nowMs);
-    assert.deepEqual(toSwarmModeSummary(state), { ...configured, active: false, expired: false, remainingMs: null });
+    assert.deepEqual(toSwarmModeSummary(state), { ...configured, maxDepth: 2, active: false, expired: false, remainingMs: null });
     assert.equal(resolveEffectiveMemberConcurrency({ maxConcurrency: 2 }, state), 2);
   }
   const manual = SwarmModeSettingsSchema.parse({ enabled: true, durationHours: null });
   assert.deepEqual(toSwarmModeSummary(resolveSwarmModeState(manual, nowMs)),
-    { ...manual, active: true, expired: false, remainingMs: null });
+    { ...manual, maxDepth: 2, active: true, expired: false, remainingMs: null });
+});
+
+test("managed multiplier caps sum valid role limits with verified scope and leave the legacy pool disabled", () => {
+  const scoped = resolveSwarmModeState(scopedSettings, nowMs);
+  const global = { ...scoped, providers: [] };
+  const verified = { scopeVerified: true };
+  assert.equal(resolveSwarmManagedTotalCap(global, [4, 8, 1]), 13);
+  assert.equal(resolveSwarmManagedTotalCap(global, [1]), 1);
+  assert.equal(resolveSwarmManagedTotalCap(global, [75, 60]), 128);
+  assert.equal(resolveSwarmManagedTotalCap(global, [0, -1, NaN, Infinity, 2.5, 4]), 4);
+  assert.equal(resolveSwarmManagedTotalCap(global, [0, -1, NaN, Infinity, 2.5]), null);
+  assert.equal(resolveSwarmManagedTotalCap(global, []), null);
+  assert.equal(resolveSwarmManagedTotalCap(undefined, [4], verified), null);
+  assert.equal(resolveSwarmManagedTotalCap({ ...scoped, active: false }, [4], verified), null);
+  assert.equal(resolveSwarmManagedTotalCap(scoped, [4]), null);
+  assert.equal(resolveSwarmManagedTotalCap(scoped, [4], verified), 4);
+  const resolvedMembers = [{ catalogVerifiedProvider: "codex" }];
+  assert.equal(resolveSwarmManagedTotalCap(scoped, [4], { resolvedMembers }), 4);
+  assert.equal(resolveSwarmManagedTotalCap(scoped, [4], { resolvedMembers, scopeVerified: false }), null);
+  assert.equal(resolveSwarmTotalConcurrencyCap(scoped, resolvedMembers), null);
+  assert.equal(resolveSwarmTotalConcurrencyCap(global), null);
+});
+
+test("managed targets use legacy target and catalog verification independently of the role cap sum", () => {
+  const target = resolveSwarmModeState({ ...scopedSettings, concurrencyMode: "target" }, nowMs);
+  assert.equal(resolveSwarmManagedTotalCap({ ...target, providers: [] }, []), 16);
+  assert.equal(resolveSwarmManagedTotalCap(target, [128]), null);
+  for (const resolvedMembers of [[], [{ catalogVerifiedProvider: "codex" }],
+    [{ provider: "codex", swarmProviderVerified: true, catalogVerifiedProvider: null }]]) {
+    assert.equal(resolveSwarmManagedTotalCap(target, [1], { resolvedMembers }),
+      resolveSwarmTotalConcurrencyCap(target, resolvedMembers));
+  }
 });
 
 test("only active targets with global or verified provider scope enable the Commander pool", () => {
@@ -468,6 +591,17 @@ test("Swarm capacity counts busy and standby instances separately and never repo
   }
 });
 
+test("capacity projections preserve authoritative ticket and pending wakeup counts when provided", () => {
+  const summary = {
+    totalCap: 8, totalRunning: 2, totalIdle: 1, totalAvailableSlots: 3, capacityKnown: true,
+    reservedCount: 2, pendingWakeupCount: 1, authoritative: true,
+  };
+  assert.deepEqual(SwarmCapacitySummarySchema.parse(summary), summary);
+  for (const invalid of [{ reservedCount: -1 }, { pendingWakeupCount: 0.5 }, { authoritative: "yes" }]) {
+    assert.equal(SwarmCapacitySummarySchema.safeParse({ ...summary, ...invalid }).success, false);
+  }
+});
+
 test("multipliers saturate at 128, targets match the shared cap, and inactive roles revert to base", () => {
   const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, durationHours: 2, multiplier: 3 });
   const multiplied = resolveSwarmModeState(opened, nowMs);
@@ -506,6 +640,7 @@ test("inactive Commander prompts share v0.16.0 bytes and active prompts describe
   const [preset] = parseTeamSettings({}).presets;
   const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, concurrencyMode: "target", targetConcurrency: 128 });
   for (const swarmMode of [undefined, resolveSwarmModeState(), resolveSwarmModeState(opened, nowMs + 24 * hour),
+    resolveSwarmModeState({ ...DEFAULT_SWARM_MODE_SETTINGS, maxDepth: 1 }),
     resolveSwarmModeState(overrideSettings, nowMs + 2 * hour), resolveSwarmModeState(buildSwarmModeTogglePatch(overrideSettings, false))]) {
     const prompt = buildCommanderPrompt({ preset, hostPlatform: "darwin", swarmMode });
     assert.equal(prompt.length, 1800);
@@ -519,7 +654,16 @@ test("inactive Commander prompts share v0.16.0 bytes and active prompts describe
   assert.match(prompt, /explorer 并行 128/);
   assert.match(prompt, /### 调度与协作[\s\S]*### Swarm 并行模式[\s\S]*### 桌面操作[\s\S]*### 补充指令/);
   const section = prompt.slice(prompt.indexOf("### Swarm"), prompt.indexOf("### 桌面操作")).trim();
-  assert.ok(section.length <= 240);
+  const lines = section.split("\n");
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0], "### Swarm 并行模式");
+  assert.ok(lines.slice(0, 2).join("\n").length <= 240);
+  const guidance = lines[2];
+  assert.ok(guidance.length <= 140);
+  assert.match(guidance, /team_swarm_plan/);
+  assert.match(guidance, /team_swarm_board/);
+  assert.match(guidance, /create_agent/);
+  assert.ok(section.length <= 382);
   assert.match(section, /总上限 128.*剩余.*1440.*临时解除.*fable.*6\.0–6\.2或未知版astra.*≤1/);
   assert.match(section, /本指挥下所有运行中子智能体合计≤128，范围内角色共享总池/);
   assert.match(section, /模块\/文件\/测试\/审查并行.*create_workspace\(isolation:"worktree"\).*新分支传branchName勿传branch.*统一审diff合入/);

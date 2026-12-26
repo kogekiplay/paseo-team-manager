@@ -1,0 +1,362 @@
+import { readLabelValue, resolveEffectiveTeamConfig, resolveSessionIdentity, type EffectiveTeamConfig } from "../shared/policy.ts";
+import { PARENT_AGENT_ID_LABEL, type TeamSettingsValues } from "../shared/settings.ts";
+import type { SwarmActor } from "../shared/swarm-board.ts";
+import type { SwarmCapacityAgent, SwarmLiveAgent } from "../shared/swarm-capacity.ts";
+import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
+import {
+  buildSwarmRootTree, parseSwarmAgentMarkers, resolveSwarmCapabilities, resolveSwarmMemberRoot,
+  type SwarmHierarchyNode, type SwarmRootTree, type SwarmScopeAgentRecord, type SwarmScopeFailure,
+} from "../shared/swarm-scope.ts";
+import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
+
+const SCAN_TIMEOUT_MS = 6_000;
+let scanSequence = 0;
+
+export function nextSwarmScanSeq() {
+  return ++scanSequence;
+}
+
+const REFRESH_TIMEOUT_MS = 500;
+const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
+
+export interface SwarmHostAgentRecord extends SwarmScopeAgentRecord {
+  readonly cwd: string | null;
+  readonly updatedAt: string | null;
+  readonly nextTurnPending: boolean;
+  readonly snapshot: HostAgent;
+  readonly pendingPermission: boolean;
+  readonly pendingPermissionsCount: number;
+  readonly waitingOn: boolean;
+  readonly dispatchId: string | null;
+  readonly roleId: string | null;
+}
+
+export interface SwarmHostScanOptions {
+  localServerId?: string | null;
+  signal?: AbortSignal;
+  maxPages?: number;
+  pageLimit?: number;
+}
+
+type ScanErrorCode = "aborted" | "agent-list-unavailable" | "scan-truncated" | "invalid-scan-options";
+export type SwarmHostScanResult = {
+  readonly agentsById: ReadonlyMap<string, SwarmHostAgentRecord>;
+  // Host-wide observations. Reservation reconciliation uses the Root-scoped map on LiveSwarmContext.
+  readonly liveAgentsById: ReadonlyMap<string, SwarmLiveAgent>;
+} & (
+  | { ok: true; truncated: false; scanSeq: number }
+  | { ok: false; errorCode: ScanErrorCode; truncated: boolean }
+);
+
+// A reusable directory belongs to the host that produced it, even if two hosts share agent IDs.
+const scanHosts = new WeakMap<SwarmHostScanResult, { paseo: HostPaseoApi; serverId: string | null }>();
+
+function text(value: unknown): string | null {
+  return typeof value === "string" ? value.trim() || null : null;
+}
+
+function normalizeAgent(agent: HostAgent & {
+  parentServerId?: string | null; archived?: boolean; pendingPermission?: boolean; pendingPermissionsCount?: number;
+}): SwarmHostAgentRecord {
+  const { id, status } = agent;
+  if (!text(id) || !text(status)) throw new Error("Invalid host snapshot");
+  const labels = { ...agent.labels };
+  const metadata = { ...agent.metadata };
+  const parentAgentId = text(agent.parentAgentId) ?? text(metadata?.[PARENT_AGENT_ID_LABEL])
+    ?? text(metadata?.parentAgentId) ?? readLabelValue(labels, PARENT_AGENT_ID_LABEL);
+  const parentServerId = text(agent.parentServerId) ?? text(metadata?.[PARENT_SERVER_ID_LABEL])
+    ?? text(metadata?.parentServerId) ?? readLabelValue(labels, PARENT_SERVER_ID_LABEL);
+  const identity = resolveSessionIdentity({ parentAgentId, labels, metadata, title: agent.title, background: agent.background });
+  const pending = agent.pendingPermission === true || agent.attentionReason === "permission";
+  const pendingPermissionsCount = Math.max(
+    agent.pendingPermissions?.length ?? 0, pending ? 1 : 0,
+    Number.isSafeInteger(agent.pendingPermissionsCount) ? agent.pendingPermissionsCount! : 0,
+  );
+  return {
+    id, status, labels, metadata, parentAgentId, parentServerId,
+    nextTurnPending: Boolean(agent.nextTurnPending), snapshot: { ...agent, labels, metadata, parentAgentId },
+    workspaceId: text(agent.workspaceId) ?? text(metadata?.workspaceId)
+      ?? text(metadata?.["paseo.workspace-id"]) ?? readLabelValue(labels, "paseo.workspace-id"),
+    cwd: text(agent.cwd) ?? text(metadata?.cwd) ?? readLabelValue(labels, "paseo.cwd"),
+    archived: agent.archived === true, archivedAt: agent.archivedAt ?? null, background: agent.background === true,
+    provider: agent.provider ?? null, model: agent.model ?? null, title: agent.title ?? null, updatedAt: agent.updatedAt ?? null,
+    pendingPermission: pendingPermissionsCount > 0, pendingPermissionsCount, waitingOn: (agent.waitingOn ?? 0) > 0,
+    roleId: identity.roleSource === "title" ? null : identity.roleId,
+    dispatchId: parseSwarmAgentMarkers(labels, metadata).dispatchId,
+  };
+}
+
+function liveAgent(record: SwarmHostAgentRecord): SwarmLiveAgent {
+  const { dispatchId, labels, parentAgentId, roleId, workspaceId, status } = record;
+  return {
+    dispatchId, labels, parentAgentId, roleId, workspaceId, status, provider: record.provider,
+    createNonce: parseSwarmAgentMarkers(labels, record.metadata).createNonce,
+  };
+}
+
+function hasForeignParent(record: SwarmHostAgentRecord, localServerId: string): boolean {
+  const label = readLabelValue(record.labels, PARENT_SERVER_ID_LABEL);
+  return (record.parentServerId != null && record.parentServerId !== localServerId) || (label !== null && label !== localServerId);
+}
+
+// Some host versions ignore cancellation. Race the read itself and detach listeners on every exit.
+export async function boundedRead<T>(read: () => Promise<T>, signal: AbortSignal | undefined, timeoutMs: number): Promise<T> {
+  if (signal?.aborted || timeoutMs <= 0) throw new Error("Host read stopped");
+  const request = read();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => {
+    stop = () => reject(new Error("Host read stopped"));
+    timer = setTimeout(stop, timeoutMs);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    const result = await Promise.race([request, stopped]);
+    if (signal?.aborted) throw new Error("Host read stopped");
+    return result;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+export async function scanSwarmHostAgents(
+  paseo: HostPaseoApi, { localServerId, signal, maxPages = 20, pageLimit = 100 }: SwarmHostScanOptions = {},
+): Promise<SwarmHostScanResult> {
+  function fail(errorCode: ScanErrorCode): SwarmHostScanResult {
+    return { ok: false, errorCode, agentsById: new Map(), liveAgentsById: new Map(), truncated: errorCode === "scan-truncated" };
+  }
+  if (signal?.aborted) return fail("aborted");
+  if (!Number.isSafeInteger(maxPages) || maxPages < 1 || !Number.isSafeInteger(pageLimit) || pageLimit < 1) {
+    return fail("invalid-scan-options");
+  }
+  const agentsById = new Map<string, SwarmHostAgentRecord>();
+  const liveAgentsById = new Map<string, SwarmLiveAgent>();
+  const seen = new Set<string>();
+  const local = text(localServerId);
+  const scanSeq = nextSwarmScanSeq();
+  const deadline = Date.now() + SCAN_TIMEOUT_MS;
+  let cursor: string | undefined;
+  let serverId: string | null = null;
+  let includeArchived = true;
+  try {
+    for (let index = 0; index < maxPages; index++) {
+      const page = cursor ? { limit: pageLimit, cursor } : { limit: pageLimit };
+      // The SDK nests these options. Lightweight host adapters also accept flat pagination.
+      const options = { page, ...page, includeBackground: true, signal };
+      const readPage = () => {
+        const query = includeArchived ? { ...options, includeArchived, filter: { includeArchived } } : options;
+        return boundedRead(() => paseo.agents.list(query), signal, deadline - Date.now());
+      };
+      let result;
+      try {
+        result = await readPage();
+      } catch (error) {
+        // Downgrade only an explicit unsupported-option rejection on the initial page.
+        if (cursor || signal?.aborted || !(error instanceof Error) || !/includeArchived/i.test(error.message) ||
+            !/unknown|unsupported|not supported|unrecognized|unexpected/i.test(error.message)) throw error;
+        includeArchived = false;
+        result = await readPage();
+      }
+      if (signal?.aborted) return fail("aborted");
+      for (const { agent } of result.entries) {
+        const record = normalizeAgent(agent);
+        if (!agentsById.size) serverId = serverIdFor(paseo, record.id);
+        agentsById.set(record.id, record);
+        // A later page can supersede a previously live snapshot.
+        liveAgentsById.delete(record.id);
+        if (record.archived || record.archivedAt || record.background || record.status === "closed") continue;
+        if (local && hasForeignParent(record, local)) continue;
+        liveAgentsById.set(record.id, liveAgent(record));
+      }
+      const next = result.pageInfo?.nextCursor ?? ("nextCursor" in result ? result.nextCursor : null);
+      if (next == null || next === "") {
+        if (result.pageInfo?.hasMore) return fail("scan-truncated");
+        const scan: SwarmHostScanResult = { ok: true, agentsById, liveAgentsById, truncated: false, scanSeq };
+        scanHosts.set(scan, { paseo, serverId });
+        return scan;
+      }
+      if (typeof next !== "string" || !next.trim() || seen.has(next)) return fail("scan-truncated");
+      seen.add(next);
+      cursor = next;
+    }
+    return fail("scan-truncated");
+  } catch {
+    return fail(signal?.aborted ? "aborted" : "agent-list-unavailable");
+  }
+}
+
+export interface ResolveLiveSwarmContextInput {
+  actorAgentId: string;
+  settings: TeamSettingsValues;
+  homeDir?: string;
+  signal?: AbortSignal;
+  scanResult?: SwarmHostScanResult;
+  nowMs?: number;
+  knownRunId?: string | null;
+  authorizedLeadAgentIds?: ReadonlySet<string>;
+  allowLeadSpawn?: boolean;
+  hasNativeCreate?: boolean;
+  isReadOnlyRole?: boolean;
+}
+
+export interface LiveSwarmContext {
+  readonly ok: true;
+  readonly scanSeq: number;
+  readonly directory: ReadonlyMap<string, SwarmHostAgentRecord>;
+  readonly localServerId: string;
+  readonly rootCommanderId: string;
+  readonly root: SwarmHostAgentRecord;
+  readonly member: SwarmHierarchyNode;
+  readonly team: EffectiveTeamConfig;
+  readonly swarm: ResolvedSwarmModeState;
+  readonly tree: SwarmRootTree;
+  readonly capabilities: ReturnType<typeof resolveSwarmCapabilities>;
+  readonly agentsById: ReadonlyMap<string, SwarmHostAgentRecord>;
+  readonly liveAgentsById: ReadonlyMap<string, SwarmLiveAgent>;
+}
+
+type ContextFailure = ScanErrorCode | SwarmScopeFailure | "server-id-unavailable";
+export type LiveSwarmContextResult = LiveSwarmContext | { ok: false; code: ContextFailure; reason: string };
+
+function serverIdFor(paseo: HostPaseoApi, agentId: string) {
+  try {
+    return text(paseo.agents.ref(agentId)?.address?.serverId);
+  } catch {
+    return null;
+  }
+}
+
+// Nested Commanders form independent pools, but their local upstream edges
+// must also be acyclic before a create or open hook can grant membership.
+export async function verifySwarmRootAncestors(
+  paseo: HostPaseoApi, root: SwarmScopeAgentRecord, chain: Map<string, SwarmScopeAgentRecord>,
+  localServerId: string, signal: AbortSignal, memberIds: readonly string[],
+): Promise<boolean> {
+  const visited = new Set([root.id, ...memberIds]);
+  let current = root;
+  for (let hops = 0; ; hops++) {
+    if (signal.aborted) return false;
+    const identity = resolveSessionIdentity(current);
+    const parentId = identity.parentAgentId;
+    if (identity.kind === "conflict") return false;
+    if (!parentId || (current.parentServerId && current.parentServerId !== localServerId) ||
+        (identity.parentServerId && identity.parentServerId !== localServerId)) return true;
+    if (hops >= 16 || visited.has(parentId)) return false;
+    visited.add(parentId);
+    let parent = chain.get(parentId);
+    if (!parent) {
+      const ref = paseo.agents.ref(parentId);
+      if (ref.address.serverId !== localServerId) return false;
+      const snapshot = await boundedRead(() => ref.refresh(), signal, REFRESH_TIMEOUT_MS);
+      if (snapshot?.agent === null) return true;
+      if (snapshot?.agent?.id !== parentId) return false;
+      parent = normalizeAgent(snapshot.agent);
+      chain.set(parentId, parent);
+    }
+    current = parent;
+  }
+}
+
+async function completeChain(
+  paseo: HostPaseoApi, agents: Map<string, SwarmHostAgentRecord>, actorAgentId: string,
+  localServerId: string, signal?: AbortSignal,
+) {
+  let id = actorAgentId;
+  // Read at most Helper -> Lead -> Commander, stopping at independent nested Commanders.
+  for (let depth = 0; depth <= 2; depth++) {
+    let record = agents.get(id);
+    if (!record) {
+      const ref = paseo.agents.ref(id);
+      const serverId = text(ref?.address?.serverId);
+      if (serverId && serverId !== localServerId) return "cross-host";
+      const snapshot = await boundedRead(() => ref.refresh(), signal, REFRESH_TIMEOUT_MS);
+      if (snapshot?.agent?.id !== id) return;
+      record = normalizeAgent(snapshot.agent);
+      agents.set(id, record);
+    }
+    const identity = resolveSessionIdentity(record);
+    if (record.archived || record.archivedAt || record.background || record.status === "closed" ||
+        identity.isCommander || !identity.parentAgentId || identity.kind === "conflict" ||
+        hasForeignParent(record, localServerId)) return;
+    id = identity.parentAgentId;
+  }
+}
+
+export async function resolveLiveSwarmContext(
+  paseo: HostPaseoApi, input: ResolveLiveSwarmContextInput,
+): Promise<LiveSwarmContextResult> {
+  const { actorAgentId, settings, homeDir, signal, knownRunId, authorizedLeadAgentIds } = input;
+  function fail(code: ContextFailure, reason: string = code): LiveSwarmContextResult {
+    return { ok: false, code, reason };
+  }
+  if (signal?.aborted) return fail("aborted");
+  if (!text(actorAgentId)) return fail("orphan-parent");
+  const localServerId = serverIdFor(paseo, actorAgentId);
+  if (!localServerId) return fail("server-id-unavailable");
+  const scan = input.scanResult ?? await scanSwarmHostAgents(paseo, { localServerId, signal });
+  if (!scan.ok) return fail(scan.errorCode);
+  const source = scanHosts.get(scan);
+  if (source?.paseo !== paseo || (source.serverId && source.serverId !== localServerId)) return fail("cross-host");
+  const directory = new Map(scan.agentsById);
+  try {
+    const failure = await completeChain(paseo, directory, actorAgentId, localServerId, signal);
+    if (failure) return fail(failure);
+  } catch {
+    return fail(signal?.aborted ? "aborted" : "orphan-parent");
+  }
+  if (signal?.aborted) return fail("aborted");
+  if (serverIdFor(paseo, actorAgentId) !== localServerId) return fail("cross-host");
+
+  const swarm = resolveSwarmModeState(settings.swarmMode, input.nowMs);
+  const scope = { localServerId, maxDepth: swarm.maxDepth, authorizedLeadAgentIds };
+  const resolution = resolveSwarmMemberRoot({ ...scope, agentId: actorAgentId, agentsById: directory, knownRunId });
+  if (!resolution.ok) return fail(resolution.reason);
+  const { rootCommanderId } = resolution;
+  const root = directory.get(rootCommanderId)!;
+  const team = resolveEffectiveTeamConfig({ ...root, settings, homeDir });
+  if (!team.enabled) return fail("team-disabled", team.source);
+  const tree = buildSwarmRootTree({ ...scope, rootCommanderId, agents: [...directory.values()] });
+  const member = tree.nodesById.get(actorAgentId);
+  if (!member) return fail("orphan-parent");
+  const capabilities = resolveSwarmCapabilities({
+    roleKind: member.roleKind, maxDepth: swarm.maxDepth, swarmActive: swarm.active,
+    allowLeadSpawn: input.allowLeadSpawn === true && !tree.frozenBranchAgentIds.has(actorAgentId),
+    hasNativeCreate: input.hasNativeCreate === true, isReadOnlyRole: input.isReadOnlyRole === true,
+  });
+
+  // Capacity includes overflow and unmanaged rows. Only verified members can satisfy a reservation.
+  const agentsById = new Map([[rootCommanderId, root]]);
+  const liveAgentsById = new Map<string, SwarmLiveAgent>();
+  for (const { agentId } of tree.poolAgents) {
+    const agent = directory.get(agentId)!;
+    agentsById.set(agentId, agent);
+    if (tree.nodesById.has(agentId)) liveAgentsById.set(agentId, { ...liveAgent(agent), rootCommanderId });
+  }
+  return {
+    ok: true, scanSeq: scan.scanSeq, directory, localServerId, rootCommanderId, root, member, team, swarm, tree,
+    capabilities, agentsById, liveAgentsById,
+  };
+}
+
+export function buildSwarmActorFromContext(
+  context: LiveSwarmContext, { runId, generation, leadTaskId }: Pick<SwarmActor, "runId" | "generation" | "leadTaskId">,
+): SwarmActor {
+  const { localServerId, rootCommanderId, member, agentsById, swarm } = context;
+  // Resolution for discovery may have preceded selection of the board. Check the whole chain against its run.
+  const proof = resolveSwarmMemberRoot({
+    agentId: member.agentId, agentsById, localServerId, maxDepth: swarm.maxDepth, knownRunId: runId,
+  });
+  const bound = proof.ok && proof.rootCommanderId === rootCommanderId && proof.roleId === member.roleId &&
+    member.serverId === localServerId && !!text(runId) && Number.isSafeInteger(generation) && generation >= 0;
+  return {
+    serverId: localServerId, rootCommanderId, runId, generation, agentId: member.agentId,
+    roleId: member.roleId ?? "commander", bound,
+    ...(bound && context.capabilities.canSpawnHelpers && leadTaskId ? { leadTaskId } : {}),
+  };
+}
+
+export function toSwarmCapacityAgents(tree: SwarmRootTree): SwarmCapacityAgent[] {
+  return [...tree.poolAgents];
+}

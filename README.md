@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.16.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.3`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.17.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -9,9 +9,9 @@ Paseo Team Manager v0.16.0 gives top-level and nested Commanders independent tea
 - **Automatic Commander instructions** — Enabled top-level and nested Commanders receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
-- **Temporary Swarm mode** — Give each Commander a shared pool of up to 128 slots or multiply individual role limits. Select eligible providers and optionally switch roles to their models. Running Commanders see the change on their next roster call.
+- **[True Swarm](#true-swarm-in-v0170)** — Plan parallel work on a shared task board, let Leads delegate to Helpers and track progress in the team panel. Each Commander manages a pool of up to 128 slots across worktrees.
 - **Native Paseo collaboration** — The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with persistent subscriptions for completion reports and the native Subagents track.
-- **Role isolation and configuration fallback** — Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Team members receive only their role instructions.
+- **Role isolation and configuration fallback** — Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Team members receive role instructions and, during a Swarm run, guidance for their assigned tasks.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
 - **Workspace policy**: Global settings, workspace or directory overrides, per-session metadata, and excluded directories determine whether team coordination applies.
 - **Optional session renaming** — [Let a Commander update its own title](#commander-session-titles) when you switch tasks. A manual rename pauses automatic changes.
@@ -218,33 +218,45 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.
 
 ## Settings migration
 
-v0.16.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. A v0.15.0 Swarm configuration defaults to `providers: []` and `providerPolicy: "filter"`. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
+v0.17.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
+
+With Swarm off and no run draining, opening a session adds zero Swarm tools, timers or prompt text. The Commander and backend prompt fixtures retain their v0.16.1 golden SHA-256 hashes. Turning Swarm off during a run puts the board into `draining`. Owners can still read the board and submit final updates with evidence, then the Root can close the run.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
 v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only.
 
-### Offline rollback from v0.16 to v0.15, v0.14, v0.13, v0.9 or settings v8
+### Offline rollback from v0.17 to v0.16.x or earlier
 
-1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
-2. Export the team settings to `team-v9.json` as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.16.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. The default writes `team-v015.json`. For an older release set `target` to `"v014"`, `"v013"`, `"v090"` or `"v8"` for v0.14.0, v0.13.0, v0.9.0 or v0.7.0 respectively.
+1. Finish any active Swarm run with `complete_run`, finish or safely cancel any QA task, confirm that Freefall is idle, stop the host and back up its team settings.
+2. Export the settings to `team-v9.json` as a JSON values object or a `{ version: 9, values }` envelope. Run the command below in the **v0.17.0** checkout with a Node runtime supporting TypeScript stripping. The default writes `team-v016.json` for **v0.16.x**. For earlier releases set `target` to `"v015"`, `"v014"`, `"v013"`, `"v090"` or `"v8"`.
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
 import { readFile, writeFile } from "node:fs/promises"
 import { downgradeTeamSettingsV014ToV013, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8 } from "./shared/desktop-qa-settings.ts"
-import { downgradeTeamSettingsV016ToV015, downgradeTeamSettingsV015ToV014 } from "./shared/swarm-mode.ts"
-const target = "v015"
-const v015 = downgradeTeamSettingsV016ToV015(JSON.parse(await readFile("team-v9.json", "utf8")))
-const input = target === "v015" ? v015 : downgradeTeamSettingsV015ToV014(v015)
-const output = target === "v015" || target === "v014" ? input
-  : target === "v013" ? downgradeTeamSettingsV014ToV013(input)
-  : target === "v090" ? downgradeTeamSettingsV010ToV090(input) : downgradeTeamSettingsV9ToV8(input)
+import { downgradeTeamSettingsV017ToV016, downgradeTeamSettingsV016ToV015, downgradeTeamSettingsV015ToV014 } from "./shared/swarm-mode.ts"
+const target = "v016"
+function project(settings) {
+  const v016 = downgradeTeamSettingsV017ToV016(settings)
+  if (target === "v016") return v016
+  const v015 = downgradeTeamSettingsV016ToV015(v016)
+  if (target === "v015") return v015
+  const v014 = downgradeTeamSettingsV015ToV014(v015)
+  if (target === "v014") return v014
+  if (target === "v013") return downgradeTeamSettingsV014ToV013(v014)
+  if (target === "v090") return downgradeTeamSettingsV010ToV090(v014)
+  if (target === "v8") return downgradeTeamSettingsV9ToV8(v014)
+  throw new Error("Unknown rollback target")
+}
+const output = project(JSON.parse(await readFile("team-v9.json", "utf8")))
 await writeFile(`team-${target}.json`, JSON.stringify(output, null, 2), { mode: 0o600, flag: "wx" })
 JS
 ```
 
-3. For v0.15.0, `downgradeTeamSettingsV016ToV015` removes only `swarmMode.providers` and `swarmMode.providerPolicy`. An active window then applies to all providers. The v0.14.0 projection removes `swarmMode`, caps every saved `presets[].members[].maxConcurrency` above 6 at 6 and keeps version 9. For v0.13.0 verify that `desktopQADeciderPolicy` is also removed. Leave v3 workflows separate from the previous cache. For v0.9.0 check that the envelope stays at version 9, `desktopQAOptions` is absent and both model placeholders are `inherit`. For v0.7.0 check version 8 and the absence of both desktop objects. In each case `enableFreefallMcp` must match the original enable switch. Restore the projection offline, reinstall the target release and restart. Keep the original backup to recover higher role limits and Swarm preferences later.
+3. For v0.16.x, verify that `downgradeTeamSettingsV017ToV016` removed only `swarmMode.maxDepth`. The projection preserves version 9, the activation window, provider scope and policy. Restore the projected settings offline, install the target release and restart the host. Keep the original backup to recover higher role limits and Swarm preferences later.
+
+For v0.15.0, `downgradeTeamSettingsV016ToV015` also removes `swarmMode.providers` and `swarmMode.providerPolicy`. An active window then applies to all providers. The v0.14.0 projection removes `swarmMode`, caps every saved `presets[].members[].maxConcurrency` above 6 at 6 and keeps version 9. For v0.13.0 verify that `desktopQADeciderPolicy` is also removed. Leave v3 workflows separate from the previous cache. For v0.9.0 check that the envelope stays at version 9, `desktopQAOptions` is absent and both model placeholders are `inherit`. For v0.7.0 check version 8 and the absence of both desktop objects. In each case `enableFreefallMcp` must match the original enable switch.
 
 Run `npm run typecheck`, `npm test` and `git diff --check`. The 16 cases in `server/__tests__/freefall-v030-acceptance.test.ts` replay contract fixtures through the real tool and coordinator with a synthetic host timeline, temporary storage and injected adapters. Live acceptance needs an isolated target.
 
@@ -270,7 +282,7 @@ The host provider catalog caches up to 32 directory scopes and invalidates them 
 
 The Commander prompt and `team_get_roster` show the effective parallel limit for every Core and On-demand role, including roles limited to one instance. Before dispatching, the Commander checks the live roster for remaining slots and sync plans. `running` and `initializing` instances of the same role count toward its limit across models and worktrees. Reused and newly created instances together must fit within the role's remaining slots. When a role is at capacity, the Commander must wait for a completion callback before assigning more work.
 
-The roster's **待命** count (`idleCount`) shows idle instances available for potential reuse. They occupy no parallel slots. **剩余槽位** (`availableSlots`) tells you how many tasks the role can take in this batch. The Commander prefers an idle instance whose provider, model and workspace match the task, assigns one task per instance in each batch, and names parallel copies like `[backend] #2 API tests`. It keeps the latest healthy idle context per role and calls `archive_agent` for excess copies and closed helpers. After reviewing and merging a worktree, the Commander explicitly archives its idle session.
+The roster's **待命** count (`idleCount`) shows idle instances available for potential reuse. **剩余槽位** (`availableSlots`) estimates the role's remaining direct slots. Swarm plans also account for reservations, Helpers and pending wakeups. The Commander prefers an idle instance whose provider, model and workspace match the task, assigns one task per instance in each batch, and names parallel copies like `[backend] #2 API tests`. It keeps the latest healthy idle context per role and calls `archive_agent` for eligible excess copies and closed helpers. After reviewing and merging a worktree, the Commander explicitly archives its eligible idle session.
 
 Read-only roles can share the current workspace. Roles that write files can share it if their writable paths are strictly disjoint and builds, dependencies, and commits do not conflict. Subagents must avoid concurrent commits or dependency installation. For overlapping files, build or test locks, or competing implementations, the Commander creates a separate worktree and reviews the changes before merging.
 
@@ -278,18 +290,34 @@ When `create_workspace` uses `isolation: "worktree"`, the default `mode: "branch
 
 Outside Swarm mode, Commander instructions apply a soft limit of one concurrent high-cost instance across roles. Fable and Astra versions older than 6.3 or unknown count toward this limit. Astra 6.3 and later may run in parallel up to each role's configured limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
 
-### Temporary Swarm mode
+### True Swarm in v0.17.0
 
-Swarm settings apply across the host. The roster reports the saved role limit in `baseMaxConcurrency` and the effective role limit in `maxConcurrency`.
+Open `/team settings` and select **Orchestration → Swarm Parallel Mode** to set the capacity, provider scope, duration and delegation depth for the host. Each Commander is the Root of an independent run. The Root and its Leads use one task board and one pool across worktrees. A nested Commander starts a separate pool.
 
-- **Shared target** (`target`) gives each Commander a separate pool of 1–128 slots (default 16). Each eligible role can use the entire pool, even if its saved limit is higher or lower. Other roles keep their regular limits and draw from the same pool. Every direct foreground child in `running` or `initializing` uses a slot, including children without a role, roles from a previous preset and instances in other worktrees. A nested Commander and its descendants have their own pool.
-- **Multiplier** (`multiplier`) scales each eligible role independently by 2–16 (default 4), up to 128 per role. A two-slot backend role gets eight slots at ×4.
+Set `swarmMode.maxDepth` to `1` for direct dispatch by the Root alone or `2` (default) for **Lead → Helper** delegation. The Root can set `allowLeadSpawn: true` on a depth-1 task. Its owner stays a `team-member` and can plan up to three concurrent depth-2 Helpers once it claims the task and the host confirms native `create_agent` access. Without that capability, ask the parent to dispatch. Helpers report to their Lead. Dispatch at depth 3 or deeper is forbidden.
 
-With a target of 128 and one QA running, the team has 127 slots left. If QA is outside the selected providers and has a regular limit of three, QA can take two more tasks. Reuse and creation across all roles together must fit within the 127 remaining slots. At 127 running backend instances and one running QA, every role has zero slots. Wait for a completion callback and read the roster again.
+Changing depth preserves the activation window but changes the configuration fingerprint used by `computeSwarmGeneration`. When the Root starts the next run, unbound tickets from the previous run expire. Already bound sessions still count toward capacity.
 
-For an active pool, `team_get_roster` and the active Commander's `team.workspace_state` return `swarmCapacity` with `totalCap`, `totalRunning`, `totalIdle`, `totalAvailableSlots` and `capacityKnown`. Use the shared remainder for each batch. Adding role remainders would count the same slots multiple times. The roster and its snapshots also include `swarmExpiresAt` with the ISO 8601 deadline for a timed pool or `null` for manual shutdown. They omit both fields when there is no active pool.
+#### Capacity and provider scope
 
-If a child scan fails or is canceled, the roster reports `agentListError: "agent-list-unavailable"`, marks occupancy as unknown and sets every role’s `availableSlots` to zero in all modes. An active pool retains its cap with `capacityKnown` set to `false` and zero placeholders for the counts. Query again before dispatching.
+The roster reports the saved role limit in `baseMaxConcurrency` and the effective role limit in `maxConcurrency`.
+
+- **Shared target** (`target`) sets a pool of 1–128 slots (default 16). Each eligible role can use the entire pool. Other roles keep their regular limits and draw from the same pool.
+- **Multiplier** (`multiplier`) scales each eligible role by 2–16 (default 4), up to 128 per role. A two-slot backend role gets eight slots at ×4. The Root pool sums the effective limits of enabled roles up to 128 slots.
+
+Use `authoritativeCapacity` from `team_swarm_plan` or the panel's `swarmBoard` for dispatch. The Root computes `available = max(0, totalCap - R - P - W)`. It counts each agent once, in order of precedence.
+
+| Count | What occupies a slot |
+| --- | --- |
+| R · `totalRunning` | Foreground descendants in `running` or `initializing`, including Helpers, unlabelled children and roles from previous presets |
+| P · `totalReserved` | Active reservations awaiting a host session, including bindings pending host visibility |
+| W · `totalPendingWakeup` | Confirmed pending wakeups, such as queued work for an idle member |
+
+With 16 slots, nine running members, two outstanding reservations and one pending wakeup, four slots remain across the team. Each role is also subject to its own remaining limit. If capacity is unknown or exhausted, wait for a callback and refresh before planning another batch.
+
+When an authoritative Swarm snapshot is available, `team_get_roster` and the active Commander's `team.workspace_state` report `swarmCapacity` for the entire Root pool, including second-level Helpers. Both target and multiplier modes can produce this projection. It includes `totalCap`, `totalRunning`, `totalIdle`, `totalAvailableSlots`, `capacityKnown`, `reservedCount`, `pendingWakeupCount` and `authoritative: true`. Without an authoritative snapshot, an active target pool falls back to a direct-child summary. The roster and its snapshots include `swarmExpiresAt` with the ISO 8601 deadline for a timed pool or `null` for manual shutdown.
+
+If a child scan fails or is canceled, the roster reports `agentListError: "agent-list-unavailable"`, marks occupancy as unknown and sets every role’s `availableSlots` to zero in all modes. Only an active `target` pool eligible for the direct-child fallback retains its cap with `capacityKnown` set to `false` and zero placeholders for the counts. In `multiplier` mode, a failed scan sets every role’s `availableSlots` to zero and the response omits `swarmCapacity`. Query again before dispatching.
 
 Select up to 32 provider IDs in `swarmMode.providers`, for example `["codex"]`. The empty list covers all providers and uses the regular model pools. A scoped pool requires at least one role whose primary provider the current catalog confirms as eligible. If verification fails, the roster omits `swarmCapacity` and uses regular limits. With a selection, `swarmMode.providerPolicy` controls how roles qualify.
 
@@ -299,6 +327,47 @@ Select up to 32 provider IDs in `swarmMode.providers`, for example `["codex"]`. 
 Set a duration of 2, 6, 12 or 24 hours (default 24) or choose manual shutoff (`durationHours: null`). Changing the duration during an active window restarts the clock. Changing provider scope or policy preserves the deadline, including after expiry. The next `team_get_roster` call reflects activation, expiry or manual shutoff even in a running Commander session. Expiry and manual shutoff restore each role's usual models and limits. Existing tasks finish normally. A role with three busy instances and a base limit of two has zero slots until only one remains busy.
 
 The Swarm banner lifts the usual one-instance high-cost limit for eligible providers during the active window. Commanders can distribute independent modules, files, tests and reviews in parallel, isolate conflicting writes in worktrees and review diffs before merging. Freefall still allows one desktop operator per host, and operations on the same mobile device run serially.
+
+#### Plan and dispatch a batch
+
+Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for **1–12 tasks per call**. Each explicit task needs `roleId`, `title` and `goal`. Give tasks a `taskId` to reference them in `dependsOn`. For repeated work, set `fanout.count` to the number of distinct `targets` and use `{scope}` or `{index}` in the template.
+
+```json
+{
+  "operationId": "review-api-and-store",
+  "fanout": {
+    "roleId": "backend",
+    "count": 2,
+    "targets": ["api", "store"],
+    "titlePrefix": "Review",
+    "goalTemplate": "Review {scope} and report missing tests"
+  }
+}
+```
+
+The planner checks the dependency graph (DAG) for missing links and cycles, then checks `writePaths` and exclusive `resources` against the batch and active work. For overlapping paths, serialize the tasks or use `isolation: "worktree"`. You can specify `branchName` and `baseBranch` or let the planner generate a branch name. Shared desktop locks still apply across worktrees. The Root registers tasks and reserves the entire batch atomically. Each ticket has a **90-second lease**.
+
+The caller executes the returned `dispatches` in order through native Paseo MCP. This preserves Paseo 0.22.4's persistent parent wakeups and permission inheritance.
+
+1. For `kind: "worktree"`, call `create_workspace` with `createWorkspaceParams`. Copy its actual `workspaceId` into `createAgentParams`.
+2. Call `create_agent` with the generated `createAgentParams`. Keep its dispatch labels and omit unused fields. The generated parameters contain zero `null` values.
+3. Replace `$createdAgentId` in `subscribeAgentParams` with the returned agent ID, then call `subscribe_agent`. End the turn after the batch so Paseo can deliver completion reports to each direct parent.
+
+A plan issues executable parameters at most once. Replaying the same `operationId` and payload returns `replayed: true`, `dispatches: []` and read-only `existingReservations`. If the first response was lost or creation failed, use `reassign_task` on the unclaimed task to retire the ticket, or wait for it to expire. Plan the same `taskId` with a new `operationId` to get fresh executable parameters.
+
+#### Coordinate through the shared board
+
+Use `team_swarm_board` with `action: "read"` to see visible tasks, contracts and messages. Pass `nextRevision` back as `sinceRevision` for incremental reads. If `needsResync` is true, refresh the view. Each write takes an `operationId` for retries and an `expectedVersion` for compare-and-swap (CAS). On `VERSION_CONFLICT`, read the current state before issuing a new operation.
+
+- Members `claim` their ready task using `taskId` and its version, then `update` it to `in_progress`. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`. Each successful transition returns the next `taskVersion`.
+- Use `post` for findings, mentions, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Task-scoped writes use the task version.
+- Only the Root can `complete_run` with the current board revision after owners finish, or `reset_corrupted` with `expectedVersion: 0` to start fresh after a corrupt snapshot.
+
+#### Follow a run
+
+Open `/team` and expand **Tree / Tasks / Feed** (成员树 / 任务 / 动态) to inspect the hierarchy, task status and recent messages. The event-driven Watchdog shares one timer for the next deadline across all Roots, with zero continuous polling. It recognizes `waitingOn`, pending approvals and desktop locks so a Lead waiting on a Helper avoids a false stall warning.
+
+The visible panel subscribes to `team.swarm_updates` when team mode is enabled, a workspace is selected and Swarm is active or the board is active or draining. Events carry revision and count updates. Expanding a missing board or refreshing it fetches `team.swarm_board_detail` on demand with `workspaceId` and `rootCommanderId`. Hiding the panel releases the subscription.
 
 ## Changing models in an existing Commander session
 
@@ -320,13 +389,15 @@ Starting in v0.9.0, `autoArchiveStaleSubagents` defaults to `true` for new and e
 
 - **Closed sessions** become eligible five minutes after their last update, including helpers without a role. A missing or invalid timestamp counts as old. The next scan handles them. Archiving a conversation leaves Git worktree files intact.
 - **Idle sessions** with a role label or role metadata compete within their Commander's workspace. Each role keeps one session, preferring an in-sync instance, then one that can update in place, then an unresolved or old-provider instance. Within each group the newest wins. A lone old-provider instance stays available for handoff.
-- **Protected sessions** include nested Commanders, conflicting identities, unconfirmed historical teams and the intermediate sessions above them. The plugin also skips running, initializing, errored and background agents, desktop lock holders and waiters, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
+- **Four layers of archive protection** cover nested Commanders, conflicting identities, unconfirmed historical teams and ancestors of protected descendants. The plugin also skips running, initializing, errored and background agents, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
+
+Swarm cleanup runs in two stages. First it selects eligible Helper leaves. A fresh host scan must confirm their removal before the Lead can qualify. Cleanup combines desktop lock holders and waiters with Swarm protection for active task owners, reservations, pending wakeups, Watchdog references and their ancestors. Unmerged worktrees also block cleanup.
 
 For immediate cleanup without the five-minute grace period, use General & maintenance for the whole host or the team panel for one Commander. Both call `team.archive_stale_subagents`.
 
 | Input | Scope |
 | --- | --- |
-| `{ commanderId: "…" }` | Direct children of one Commander |
+| `{ commanderId: "…" }` | One Commander's direct children and eligible Swarm Helpers |
 | `{}` or `{ includeAllCommanders: true }` | All workspaces on the host, grouped by parent. The empty object is retained for compatibility. |
 
 Unknown keys, `includeAllCommanders: false` without an ID, and an ID combined with `includeAllCommanders: true` are rejected before scanning.
@@ -344,6 +415,8 @@ The server skips archived, background, closed and errored sessions. It counts ru
 The response gives `reloadedCount`, `skippedRunningCount` and `failedCount`. Individual failures leave the remaining sessions eligible and return `ok: false` with the first message in `error`. A listing failure returns `ok: false` and zero counts before any reload. A successful scan with no idle sessions returns `ok: true` and `reloadedCount: 0`.
 
 ## Roster timeline details
+
+The `roster-timeline` v1 snapshot can include `swarmProgress` with the run ID and revision, Lead and Helper counts, task totals by status, reservations, warnings, errors and the current bottleneck. Older cards render without this optional summary.
 
 In v0.5.3, the shared roster card parser recognizes Lazy MCP `call_mcp_tool` wrappers used by hosts such as Antigravity CLI. It handles both shell entries (`MCP Tool team_get_roster`) and structured tool input, as well as direct names such as Oh My Pi's `paseo / team_get_roster`. JSON-encoded output uses the same snapshot and text extraction as object output. Plain text is preserved.
 

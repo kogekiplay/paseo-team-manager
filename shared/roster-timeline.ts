@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { AgentMessageQueueSummarySchema } from "./message-queue.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY } from "./settings.ts";
+import { SwarmBoardSnapshotSchema, SwarmRunStatusSchema } from "./swarm-board.ts";
 import { SwarmCapacitySummarySchema } from "./swarm-mode.ts";
+import { SwarmBottleneckReasonSchema } from "./swarm-watchdog.ts";
 
 export const ROSTER_TIMELINE_KIND = "team-roster-call";
 export const ROSTER_TIMELINE_VERSION = 1;
@@ -57,6 +59,24 @@ export const RosterSnapshotAgentSchema = z.object({
   syncReason: z.string().nullable().default(null),
   targetProviderModel: z.string().nullable().default(null),
 });
+const progressCount = z.number().int().nonnegative();
+export const RosterSwarmProgressSchema = z.strictObject({
+  runId: SwarmBoardSnapshotSchema.shape.runId,
+  revision: progressCount,
+  status: SwarmRunStatusSchema,
+  leadCount: progressCount,
+  helperCount: progressCount,
+  totalTasks: progressCount,
+  pendingTasks: progressCount,
+  activeTasks: progressCount,
+  blockedTasks: progressCount,
+  doneTasks: progressCount,
+  failedTasks: progressCount,
+  reservedCount: progressCount,
+  warningCount: progressCount,
+  errorCount: progressCount,
+  bottleneckReason: SwarmBottleneckReasonSchema.nullable(),
+});
 export const RosterSnapshotSchema = z.object({
   enabled: z.boolean(),
   presetId: z.string(),
@@ -68,6 +88,7 @@ export const RosterSnapshotSchema = z.object({
   agentListError: z.string().nullable().default(null),
   swarmCapacity: SwarmCapacitySummarySchema.optional(),
   swarmExpiresAt: z.string().nullable().optional(),
+  swarmProgress: RosterSwarmProgressSchema.nullable().optional(),
   markdownText: z.string().nullable().default(null),
 });
 export const RosterTimelineItemDataSchema = z.object({
@@ -82,6 +103,7 @@ export const RosterTimelineItemDataSchema = z.object({
 
 export type RosterCallSource = z.infer<typeof RosterCallSourceSchema>;
 export type ResolvedModelSpec = z.infer<typeof ResolvedModelSpecSchema>;
+export type RosterSwarmProgress = z.infer<typeof RosterSwarmProgressSchema>;
 type ParsedRosterSnapshotMember = z.infer<typeof RosterSnapshotMemberSchema>;
 type ParsedRosterSnapshotAgent = z.infer<typeof RosterSnapshotAgentSchema>;
 type ParsedRosterSnapshot = z.infer<typeof RosterSnapshotSchema>;

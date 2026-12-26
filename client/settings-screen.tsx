@@ -53,7 +53,10 @@ import {
   resolveDesktopQaSettings,
 } from "../shared/desktop-qa-settings.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
-import { buildCommanderPrompt } from "../shared/prompt-builder.ts";
+import {
+  buildCommanderPrompt,
+  buildSubagentRolePrompt,
+} from "../shared/prompt-builder.ts";
 import {
   AUTO_PROVIDER,
   formatProviderModel,
@@ -70,6 +73,7 @@ import {
   normalizeSwarmModeSettings,
   resolveEffectiveMemberConcurrency,
   resolveSwarmModeState,
+  type ResolvedSwarmModeState,
 } from "../shared/swarm-mode.ts";
 import {
   classifyDesktopQaRefreshFeedback,
@@ -208,6 +212,9 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
       ? {
           swarmMode: {
             ...swarmMode,
+            ...(swarmMode.maxDepth !== undefined
+              ? { maxDepth: swarmMode.maxDepth }
+              : {}),
             providers: [...swarmMode.providers],
           },
         }
@@ -324,6 +331,10 @@ function ReadyTeamSettingsContent({
   const [previewResult, setPreviewResult] =
     useState<TaggedPreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState<Bool>(false);
+  const [previewRoleId, setPreviewRoleId] = useState<NullableStr>(null);
+  const [previewSwarmRoleKind, setPreviewSwarmRoleKind] = useState<
+    "worker" | "lead" | "helper"
+  >("worker");
   const previewReqRef = useRef(0);
 
   const [desktopQaStatus, setDesktopQaStatus] =
@@ -1340,9 +1351,41 @@ function ReadyTeamSettingsContent({
     [getLatestConfirmedBaseline, handlePatchSwarmMode, toast, t],
   );
 
+  const effectivePreviewMember = useMemo(() => {
+    if (!previewRoleId || !activePreset) return null;
+    return (
+      effectiveResolvedPresetResult?.resolved.find(
+        (item) => item.member.roleId === previewRoleId,
+      )?.member ??
+      activePreset.members.find((item) => item.roleId === previewRoleId) ??
+      null
+    );
+  }, [previewRoleId, activePreset, effectiveResolvedPresetResult]);
+
+  const effectivePreviewRoleId = effectivePreviewMember?.roleId ?? null;
+  const effectivePreviewSwarmRoleKind: "worker" | "lead" | "helper" =
+    resolvedSwarmState.maxDepth === 2 ? previewSwarmRoleKind : "worker";
+
+  useEffect(() => {
+    if (previewRoleId !== null && effectivePreviewRoleId === null) {
+      setPreviewRoleId(null);
+    }
+  }, [previewRoleId, effectivePreviewRoleId]);
+
   const swarmPreviewStateKey = useMemo(
-    () => buildSwarmPreviewStateKey(resolvedSwarmState),
-    [resolvedSwarmState],
+    () =>
+      buildSwarmPreviewStateKey(resolvedSwarmState, {
+        roleId: effectivePreviewRoleId,
+        swarmRoleKind:
+          effectivePreviewRoleId && resolvedSwarmState.active
+            ? effectivePreviewSwarmRoleKind
+            : null,
+      }),
+    [
+      resolvedSwarmState,
+      effectivePreviewRoleId,
+      effectivePreviewSwarmRoleKind,
+    ],
   );
 
   const catalogPreviewContextKey = useMemo(
@@ -1354,23 +1397,59 @@ function ReadyTeamSettingsContent({
     setPreviewResult(null);
   }, [catalogPreviewContextKey]);
 
-  const localFallbackPreview = useMemo(
-    () =>
-      previewModalOpen && activePreset
-        ? buildCommanderPrompt({
-            preset: activePreset,
-            resolvedMembers: effectiveResolvedPresetResult?.resolved,
-            desktopQA: resolvedDesktopQa,
-            swarmMode: resolvedSwarmState,
-          })
-        : "",
+  const buildLocalPreview = useCallback(
+    (
+      liveSwarmState: ResolvedSwarmModeState,
+      resolvedMembersOverride?: readonly ResolvedTeamMember[],
+    ): Str => {
+      if (!activePreset) return "";
+      const members =
+        resolvedMembersOverride ?? effectiveResolvedPresetResult?.resolved;
+      if (effectivePreviewRoleId) {
+        const member =
+          members?.find(
+            (item) => item.member.roleId === effectivePreviewRoleId,
+          )?.member ??
+          activePreset.members.find(
+            (item) => item.roleId === effectivePreviewRoleId,
+          );
+        if (!member) return "";
+        const liveRoleKind: "worker" | "lead" | "helper" =
+          liveSwarmState.maxDepth === 2 ? previewSwarmRoleKind : "worker";
+        return buildSubagentRolePrompt({
+          preset: activePreset,
+          member,
+          desktopQA: resolvedDesktopQa,
+          swarmContext: liveSwarmState.active
+            ? {
+                active: true,
+                roleKind: liveRoleKind,
+                maxDepth: liveSwarmState.maxDepth,
+                allowLeadSpawn:
+                  liveRoleKind === "lead" && liveSwarmState.maxDepth === 2,
+              }
+            : undefined,
+        });
+      }
+      return buildCommanderPrompt({
+        preset: activePreset,
+        resolvedMembers: members,
+        desktopQA: resolvedDesktopQa,
+        swarmMode: liveSwarmState,
+      });
+    },
     [
-      previewModalOpen,
       activePreset,
       effectiveResolvedPresetResult,
+      effectivePreviewRoleId,
+      previewSwarmRoleKind,
       resolvedDesktopQa,
-      resolvedSwarmState,
     ],
+  );
+
+  const localFallbackPreview = useMemo(
+    () => (previewModalOpen ? buildLocalPreview(resolvedSwarmState) : ""),
+    [previewModalOpen, buildLocalPreview, resolvedSwarmState],
   );
 
   useEffect(() => {
@@ -1383,6 +1462,11 @@ function ReadyTeamSettingsContent({
     const expectedStateKey = swarmPreviewStateKey;
     const expectedCatalogContextKey = catalogPreviewContextKey;
     const expectedCatalogVersion = catalogVersion;
+    const requestedRoleId = effectivePreviewRoleId;
+    const requestedSwarmRoleKind =
+      requestedRoleId && resolvedSwarmState.active
+        ? effectivePreviewSwarmRoleKind
+        : undefined;
     const reqId = previewReqRef.current + 1;
     previewReqRef.current = reqId;
     setPreviewResult((current) =>
@@ -1403,6 +1487,10 @@ function ReadyTeamSettingsContent({
         preset: activePreset,
         desktopQA: resolvedDesktopQa,
         swarmMode: normalizeSwarmModeSettings(localValues.swarmMode),
+        ...(requestedRoleId ? { roleId: requestedRoleId } : {}),
+        ...(requestedSwarmRoleKind
+          ? { swarmRoleKind: requestedSwarmRoleKind }
+          : {}),
       })
         .then((result) => {
           if (previewReqRef.current !== reqId) return;
@@ -1435,6 +1523,8 @@ function ReadyTeamSettingsContent({
               expectedCatalogContextKey,
               currentCatalogFresh: liveCatalogFresh,
               expectedCatalogVersion: liveCatalogVersion,
+              roleId: requestedRoleId,
+              swarmRoleKind: requestedSwarmRoleKind ?? null,
             }),
           );
         })
@@ -1457,6 +1547,9 @@ function ReadyTeamSettingsContent({
     activePreset,
     resolvedDesktopQa,
     localValues.swarmMode,
+    resolvedSwarmState.active,
+    effectivePreviewRoleId,
+    effectivePreviewSwarmRoleKind,
     swarmPreviewStateKey,
     catalogPreviewContextKey,
     catalogFresh,
@@ -1933,20 +2026,23 @@ function ReadyTeamSettingsContent({
       swarmMode: localValues.swarmMode,
       renderedSwarmStateKey: swarmPreviewStateKey,
       displayedPreview,
+      roleId: effectivePreviewRoleId,
+      swarmRoleKind:
+        effectivePreviewRoleId && resolvedSwarmState.active
+          ? effectivePreviewSwarmRoleKind
+          : null,
       buildLiveFallbackPreview: (liveSwarmState) =>
         activePreset
-          ? buildCommanderPrompt({
-              preset: activePreset,
-              resolvedMembers: resolvePresetMembers(
+          ? buildLocalPreview(
+              liveSwarmState,
+              resolvePresetMembers(
                 activePreset,
                 catalog?.providers ?? EMPTY_PROVIDERS,
                 undefined,
                 liveSwarmState,
                 { catalogFresh },
               ).resolved,
-              desktopQA: resolvedDesktopQa,
-              swarmMode: liveSwarmState,
-            })
+            )
           : "",
     });
     if (resolved.staleSwarmState) {
@@ -1964,10 +2060,13 @@ function ReadyTeamSettingsContent({
     localValues.swarmMode,
     swarmPreviewStateKey,
     displayedPreview,
+    effectivePreviewRoleId,
+    resolvedSwarmState.active,
+    effectivePreviewSwarmRoleKind,
     activePreset,
+    buildLocalPreview,
     catalog?.providers,
     catalogFresh,
-    resolvedDesktopQa,
     toast,
     t,
   ]);
@@ -2565,6 +2664,15 @@ function ReadyTeamSettingsContent({
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
+        },
+        previewSelectorBlock: {
+          gap: 6,
+        },
+        previewSelectorRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
         },
         previewMarkdownBox: {
           backgroundColor: theme.colors.surface0,
@@ -4033,6 +4141,108 @@ function ReadyTeamSettingsContent({
       >
         <Modal.Content>
           <View style={styles.modalBody}>
+            <View style={styles.previewSelectorBlock}>
+              <Text style={styles.mutedText}>
+                {t("settings.preview.targetLabel")}
+              </Text>
+              <View style={styles.previewSelectorRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: effectivePreviewRoleId === null }}
+                  onPress={() => setPreviewRoleId(null)}
+                  style={[
+                    styles.chipBtn,
+                    styles.chipBtnCompact,
+                    effectivePreviewRoleId === null
+                      ? styles.chipBtnPrimary
+                      : null,
+                  ]}
+                >
+                  <Text
+                    style={
+                      effectivePreviewRoleId === null
+                        ? styles.chipBtnTextPrimary
+                        : styles.chipBtnText
+                    }
+                  >
+                    {t("settings.preview.targetCommander")}
+                  </Text>
+                </Pressable>
+                {(activePreset?.members ?? EMPTY_MEMBERS).map((member) => {
+                  const selected = effectivePreviewRoleId === member.roleId;
+                  return (
+                    <Pressable
+                      key={`preview-role-${member.id}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      onPress={() => setPreviewRoleId(member.roleId)}
+                      style={[
+                        styles.chipBtn,
+                        styles.chipBtnCompact,
+                        selected ? styles.chipBtnPrimary : null,
+                      ]}
+                    >
+                      <Text
+                        style={
+                          selected
+                            ? styles.chipBtnTextPrimary
+                            : styles.chipBtnText
+                        }
+                      >
+                        {member.roleId}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {effectivePreviewRoleId !== null && resolvedSwarmState.active ? (
+                <View style={styles.previewSelectorBlock}>
+                  <Text style={styles.mutedText}>
+                    {t("settings.swarm.previewRoleKindLabel")}
+                  </Text>
+                  <View style={styles.previewSelectorRow}>
+                    {(
+                      resolvedSwarmState.maxDepth === 2
+                        ? (["worker", "lead", "helper"] as const)
+                        : (["worker"] as const)
+                    ).map((kind) => {
+                      const selected = effectivePreviewSwarmRoleKind === kind;
+                      const label =
+                        kind === "lead"
+                          ? t("settings.swarm.previewRoleKindLead")
+                          : kind === "helper"
+                            ? t("settings.swarm.previewRoleKindHelper")
+                            : t("settings.swarm.previewRoleKindWorker");
+                      return (
+                        <Pressable
+                          key={`preview-swarm-kind-${kind}`}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected }}
+                          onPress={() => setPreviewSwarmRoleKind(kind)}
+                          style={[
+                            styles.chipBtn,
+                            styles.chipBtnCompact,
+                            selected ? styles.chipBtnSwarm : null,
+                          ]}
+                        >
+                          <Text
+                            style={
+                              selected
+                                ? styles.chipBtnTextSwarm
+                                : styles.chipBtnText
+                            }
+                          >
+                            {label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+              ) : null}
+            </View>
+
             <View style={styles.previewToolbar}>
               <Text style={styles.mutedText}>
                 {previewLoading

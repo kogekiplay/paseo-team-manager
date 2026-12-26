@@ -1,5 +1,9 @@
 import { hasLocalParent, readLiveAgentMessageQueues, type QueueSettings } from "./agent-message-queue.ts";
-import { asCatalogRead, readAgentBounded, resolveMemberTemplate, sessionModeKey, type CatalogSnapshotInput, type SessionRuntime } from "./hooks.ts";
+import {
+  asCatalogRead, readAgentBounded, resolveMemberTemplate, resolveSwarmBinding, sessionModeKey, swarmServerId,
+  type CatalogSnapshotInput, type SessionRuntime, type SwarmPromptContext,
+} from "./hooks.ts";
+import type { SwarmRuntimeService } from "./swarm-runtime.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import { detectHostPlatform, type HostPlatform } from "../shared/freefall-qa.ts";
@@ -15,6 +19,7 @@ import {
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
   type RosterCallDetailInput, type RosterCallDetailOutput,
+  getSwarmBoardDetailRpc, swarmUpdatesSubscription,
 } from "../shared/contracts.ts";
 import { pickCatalogDefaultModel, resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
 import { resolveEffectiveTeamConfig, resolveSessionIdentity } from "../shared/policy.ts";
@@ -33,7 +38,7 @@ import type { ProviderCatalogCache, ProviderCatalogReadResult } from "./provider
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
-  clearCommanderSessionOverrides, createRoleCapacityLookup, handleReloadIdleSessions, isActiveCommander,
+  clearCommanderSessionOverrides, createRoleCapacityLookup, handleReloadIdleSessions, isActiveCommander, projectSwarmCapacity,
   listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
   handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, readToolCatalog, reloadGeneration, resolveAgentLiveRosterSnapshot,
   toWorkspaceTeamAgent, type CatalogCache,
@@ -48,24 +53,28 @@ function catalogAbortError() {
 }
 
 async function readCatalogHost<T>(
-  read: () => Promise<T>, signal?: AbortSignal, timeoutMs?: number,
+  read: () => Promise<T>, signal?: AbortSignal, timeoutMs?: number, disposed?: AbortSignal,
 ): Promise<T> {
-  if (signal?.aborted) throw catalogAbortError();
+  if (signal?.aborted || disposed?.aborted) throw catalogAbortError();
   // A host call can synchronously dispose the cache and throw before a race is attached.
   const pending = read();
-  if (!signal && timeoutMs === undefined) return pending;
+  if (!signal && !disposed && timeoutMs === undefined) return pending;
   let stop!: () => void;
   const stopped = new Promise<never>((_, reject) => {
-    stop = () => reject(signal?.aborted ? catalogAbortError() : new Error("Timed out reading the provider catalog."));
+    stop = () => reject(signal?.aborted || disposed?.aborted ? catalogAbortError() : new Error("Timed out reading the provider catalog."));
   });
   const timer = timeoutMs === undefined ? undefined : setTimeout(stop, timeoutMs);
   try {
-    if (signal?.aborted) stop();
-    else signal?.addEventListener("abort", stop, { once: true });
+    if (signal?.aborted || disposed?.aborted) stop();
+    else {
+      signal?.addEventListener("abort", stop, { once: true });
+      disposed?.addEventListener("abort", stop, { once: true });
+    }
     return await Promise.race([stopped, pending]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", stop);
+    disposed?.removeEventListener("abort", stop);
   }
 }
 
@@ -188,21 +197,10 @@ async function getSessionTitleManagementSummary(
   return { ...state, capabilityAvailable: capability.available, capabilityReason: capability.available ? null : capability.reason };
 }
 
-export async function handleWorkspaceTeamState(
-  { workspaceId, agentId, cwd }: WorkspaceTeamStateInput,
-  paseo: PaseoApi,
-  settingsSource: TeamSettingsValues | (() => TeamSettingsValues),
-  homeDir: string,
-  catalog: CatalogSnapshotInput | ((cwd?: string, options?: { timeoutMs?: number }) => Promise<CatalogSnapshotInput>) = [],
-  sessionTitleWriter?: SessionTitleWriter,
-  queueSettings?: QueueSettings,
-): Promise<WorkspaceTeamStateOutput> {
-  const getSettings = typeof settingsSource === "function" ? settingsSource : () => settingsSource;
-  const settings = getSettings();
-  const [workspace, agents] = await Promise.all([
-    Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).refresh()).catch(() => null),
-    listWorkspaceAgents(paseo, { workspaceId, homeDir, includeBackground: true }).catch(() => []),
-  ]);
+async function scanWorkspaceCommanders(
+  paseo: PaseoApi, workspaceId: string, homeDir: string, agentId?: string | null,
+) {
+  const agents = await listWorkspaceAgents(paseo, { workspaceId, homeDir, includeBackground: true }).catch(() => []);
   let agent = agents.find((item) => item.id === agentId);
   if (!agent && agentId) {
     const result = await Promise.resolve().then(() => paseo.agents.ref(agentId).refresh()).catch(() => null);
@@ -243,11 +241,32 @@ export async function handleWorkspaceTeamState(
   const selected = agentId && refreshed.has(agentId) ? visibleAgents.get(agentId) : agent;
   const target = selected?.workspaceId === workspaceId ? selected : inferred;
   const active = target && isActiveCommander(target) ? target : undefined;
+  return { agents, visibleAgents, merged, commanders, childLists, refreshed, inferred, target, active };
+}
+
+export async function handleWorkspaceTeamState(
+  { workspaceId, agentId, cwd }: WorkspaceTeamStateInput,
+  paseo: PaseoApi,
+  settingsSource: TeamSettingsValues | (() => TeamSettingsValues),
+  homeDir: string,
+  catalog: CatalogSnapshotInput | ((cwd?: string, options?: { timeoutMs?: number }) => Promise<CatalogSnapshotInput>) = [],
+  sessionTitleWriter?: SessionTitleWriter,
+  queueSettings?: QueueSettings,
+  swarmRuntime?: SwarmRuntimeService,
+  loadSwarmRun?: SessionRuntime["loadSwarmRun"],
+): Promise<WorkspaceTeamStateOutput> {
+  const getSettings = typeof settingsSource === "function" ? settingsSource : () => settingsSource;
+  const settings = getSettings();
+  const [workspace, directoryScan] = await Promise.all([
+    Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).refresh()).catch(() => null),
+    scanWorkspaceCommanders(paseo, workspaceId, homeDir, agentId),
+  ]);
+  const { agents, merged, commanders, childLists, refreshed, inferred, target, active } = directoryScan;
   const directory = target?.cwd || cwd || workspace?.workspaceDirectory || agents[0]?.cwd || null;
   const scope = { settings, workspaceId, homeDir };
   const effective = resolveEffectiveTeamConfig({ ...target, ...scope, cwd: directory });
   const { preset, presetId, enabled } = effective;
-  const views = merged.map(item => {
+  function panelRow(item: HostAgent) {
     const view = toWorkspaceTeamAgent(item, workspaceId);
     if (view.parentAgentId && !hasLocalParent(paseo, resolveSessionIdentity(item), view.parentAgentId)) {
       // A local workspace row may belong to a remote Commander with the same ID.
@@ -255,7 +274,8 @@ export async function handleWorkspaceTeamState(
       view.protectedFromParentArchive = true;
     }
     return { item, view };
-  });
+  }
+  const views = merged.map(panelRow);
   const contexts = (active ? [] : commanders).map((commander) => ({
     commander,
     effective: resolveEffectiveTeamConfig({ ...commander, ...scope }),
@@ -277,6 +297,10 @@ export async function handleWorkspaceTeamState(
     paseo, views.filter(({ item, view }) => view.parentAgentId === active.id && refreshed.has(item.id)).map(({ item }) => item),
     active, homeDir, queueSettings ?? getSettings,
   ) : undefined;
+  const serverId = active && swarmRuntime?.isReady() && enabled ? swarmServerId(paseo, active.id) : null;
+  // A cold disabled panel can discover a draining run without starting a host-wide Swarm scan.
+  const readBoard = active && serverId && (resolveSwarmModeState(getSettings().swarmMode).active ||
+    !loadSwarmRun || (await loadSwarmRun(paseo, active.id).catch(() => null))?.board.status === "draining");
   if (typeof catalog === "function") {
     const deadline = performance.now() + 2000;
     for (let round = 0; round < 2; round++) {
@@ -290,7 +314,33 @@ export async function handleWorkspaceTeamState(
     }
   }
   const targetCatalog = catalogs.get(directory)!;
+  // The snapshot owns its ledger, directory and pending set through rendering.
+  const snapshot = readBoard && swarmRuntime
+    ? await swarmRuntime.getWorkspaceBoardSnapshot(paseo, active.id, { workspaceId }).catch(() => null) : null;
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
+  const swarmBoard = snapshot && swarmRuntime?.isReady() && (swarmMode.active || snapshot.summary.status === "draining")
+    ? snapshot.summary : null;
+  const authoritative = swarmBoard?.authoritativeCapacity;
+  if (swarmBoard && snapshot && active && serverId) {
+    const rows = new Map(views.map((row, index) => [row.item.id, index]));
+    for (const [id, record] of snapshot.agentsById) {
+      if (id === active.id || !record.parentAgentId || swarmServerId(paseo, record.parentAgentId) !== serverId ||
+          swarmServerId(paseo, id) !== serverId) continue;
+      const member = resolveSwarmBinding(snapshot.state, id, snapshot.agentsById, swarmBoard.maxDepth);
+      if (!member) continue;
+      const task = swarmBoard.tasks.find(row => row.taskId === member.task.taskId);
+      if (!task) continue;
+      const row = panelRow(record.snapshot);
+      Object.assign(row.view, {
+        swarmRootCommanderId: active.id, swarmDepth: member.depth, swarmRoleKind: member.roleKind,
+        swarmRunId: swarmBoard.runId, swarmTaskId: task.taskId, swarmWorktreeBranch: task.branchName,
+        swarmPendingWakeup: snapshot.pendingWakeupAgentIds.has(id), swarmWaitingOn: task.waitingOn,
+      });
+      const index = rows.get(id);
+      if (index === undefined) views.push(row);
+      else views[index] = row;
+    }
+  }
   const compareSwarm = shouldOverrideMemberProviderForSwarm(swarmMode);
   // A later notification can revoke a different parent's catalog during recovery.
   // Only authorize scoped Swarm when every directory used by this response is current.
@@ -311,8 +361,9 @@ export async function handleWorkspaceTeamState(
   const capacityKnown = Boolean(active && childLists.some(({ id, children }) => id === active.id && children !== null));
   const activePoolChildren = capacityKnown && active ? views.flatMap(({ view }) =>
     view.parentAgentId === active.id && isCommanderSwarmPoolChild(view) ? [view] : []) : [];
-  const capacity = capacityKnown ? createRoleCapacityLookup(activePoolChildren, totalCap) : undefined;
-  const swarmCapacity = active ? computeSwarmCapacitySummary(activePoolChildren, totalCap, capacityKnown) : undefined;
+  const capacity = capacityKnown || authoritative ? createRoleCapacityLookup(activePoolChildren, totalCap, authoritative) : undefined;
+  const swarmCapacity = authoritative ? projectSwarmCapacity(authoritative)
+    : active ? computeSwarmCapacitySummary(activePoolChildren, totalCap, capacityKnown) : undefined;
   return {
     workspaceId,
     cwd: directory,
@@ -328,6 +379,7 @@ export async function handleWorkspaceTeamState(
     ...(sessionTitleManagement ? { sessionTitleManagement } : {}),
     sessionMemberOverrides: effective.sessionMemberOverrides,
     swarmMode: toSwarmModeSummary(swarmMode),
+    ...(swarmBoard ? { swarmBoard } : {}),
     ...(swarmCapacity ? { swarmCapacity } : {}),
     resolvedMembers: targetPlan.resolved.map((item) => {
       const overridden = Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase());
@@ -555,7 +607,7 @@ export async function handleSetSessionTitleManagement(
 }
 
 export function handlePreviewCommanderPrompt(
-  { preset: draft, presetId, cwd, workspaceId, roleId, desktopQA: preview,
+  { preset: draft, presetId, cwd, workspaceId, roleId, swarmRoleKind, desktopQA: preview,
     enableFreefallMcp: previewFreefall, swarmMode: previewSwarm }: PreviewCommanderPromptInput,
   settings: TeamSettingsValues,
   homeDir: string,
@@ -578,13 +630,17 @@ export function handlePreviewCommanderPrompt(
     resolved.find((item) => item.member.roleId.toLowerCase() === role)?.member
     ?? preset.members.find((item) => item.roleId.toLowerCase() === role)
   );
+  const swarmContext: SwarmPromptContext | undefined = swarmRoleKind && swarmRoleKind !== "commander" ? {
+    active: swarmMode.active, roleKind: swarmRoleKind, maxDepth: swarmMode.maxDepth, taskId: "preview-task",
+    allowLeadSpawn: swarmMode.active && swarmRoleKind === "lead" && swarmMode.maxDepth === 2,
+  } : undefined;
   return {
     presetId: preset.id,
     catalogFresh: fresh,
     catalogVersion: version,
     swarmMode: toSwarmModeSummary(swarmMode),
     commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform, swarmMode }),
-    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp, hostPlatform }) : null,
+    rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp, hostPlatform, swarmContext }) : null,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, false, swarmMode)),
   };
 }
@@ -604,6 +660,7 @@ export async function handleRosterCallDetail(
   catalogCache?: Pick<ProviderCatalogCache, "bind"> & CatalogCache,
   rosterHistory?: Pick<RosterHistory, "findMatch">,
   getProtectedAgentIds?: () => ReadonlySet<string>,
+  swarmRuntime?: SwarmRuntimeService,
 ): Promise<RosterCallDetailOutput> {
   const missing = { found: false, source: null, recordedAt: null, snapshot: null } as const;
   try {
@@ -615,7 +672,7 @@ export async function handleRosterCallDetail(
       paseo, agentId, settings.getSettings, homeDir, catalogCache ? (cwd) => {
         catalogCache.bind(paseo);
         return readToolCatalog(catalogCache, paseo, cwd);
-      } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings), catalogCache,
+      } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings), catalogCache, swarmRuntime,
     );
     if (!snapshot) return { ...missing, error: `Agent ${agentId} was not found.` };
     return { found: true, source: "live-fallback", recordedAt: new Date().toISOString(), snapshot, error: null };
@@ -635,6 +692,7 @@ export function registerTeamRpcs(
   getDesktopCoordinator?: () => Pick<DesktopQaCoordinator, "getManagementStatus" | "refreshDiagnostics" | "recheckModelHealth"> | undefined,
   sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter({ homeDir }),
   runtime: SessionRuntime = { opened: new Map(), configGeneration: new Map() },
+  swarmRuntime?: SwarmRuntimeService,
 ): void {
   const desktop = () => {
     const settings = cache.getSettings();
@@ -690,7 +748,46 @@ export function registerTeamRpcs(
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
       (cwd, options) => readCatalog(paseo, cwd, options),
-      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache));
+      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache), swarmRuntime, runtime.loadSwarmRun);
+  });
+  server.handle(getSwarmBoardDetailRpc, async ({ workspaceId, rootCommanderId }, { paseo }) => {
+    const missing = { found: false, ok: false, board: null, error: "swarm-board-unavailable" } as const;
+    try {
+      await cache.waitReady();
+      if (!swarmRuntime?.isReady()) return missing;
+      const active = resolveSwarmModeState(cache.getSettings().swarmMode).active;
+      if (!rootCommanderId || !active) {
+        const scan = await scanWorkspaceCommanders(paseo, workspaceId, homeDir, rootCommanderId);
+        if (!scan.active) return missing;
+        rootCommanderId = scan.active.id;
+      }
+      const serverId = swarmServerId(paseo, rootCommanderId);
+      if (!serverId) return missing;
+      if (!active && runtime.loadSwarmRun && (await runtime.loadSwarmRun(paseo, rootCommanderId))?.board.status !== "draining") {
+        return missing;
+      }
+      const board = await swarmRuntime.getWorkspaceBoardSummary(paseo, rootCommanderId, { workspaceId });
+      if (!board || !swarmRuntime.isReady() || serverId !== swarmServerId(paseo, rootCommanderId)) return missing;
+      return { found: true, ok: true, board };
+    } catch {
+      return missing;
+    }
+  });
+  server.handle(swarmUpdatesSubscription, async ({ workspaceId, rootCommanderId }, { paseo, push, signal }) => {
+    if (!swarmRuntime || swarmRuntime.signal.aborted) throw new Error("蜂群订阅尚未就绪或已关闭。");
+    if (!swarmRuntime.isReady()) await readCatalogHost(() => cache.waitReady(), signal, undefined, swarmRuntime.signal);
+    if (!swarmRuntime.isReady() || signal.aborted) throw new Error("蜂群订阅尚未就绪或已关闭。");
+    const serverId = rootCommanderId ? swarmServerId(paseo, rootCommanderId)
+      : (await readCatalogHost(() => paseo.hosts.list(), signal, undefined, swarmRuntime.signal)).self.serverId;
+    if (!serverId || !swarmRuntime.isReady() || signal.aborted) throw new Error("无法确认蜂群订阅范围。");
+    const cleanup = swarmRuntime.subscribeUpdates({ serverId, workspaceId, rootCommanderId }, event => {
+      if (swarmRuntime.isReady() && !signal.aborted) return push(event);
+    });
+    signal.addEventListener("abort", cleanup, { once: true });
+    return () => {
+      signal.removeEventListener("abort", cleanup);
+      cleanup();
+    };
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
     await cache.waitReady();
@@ -704,7 +801,7 @@ export function registerTeamRpcs(
     return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, { providers: catalog.providers, fresh, version });
   });
   server.handle(getRosterCallDetailRpc, (input, { paseo }) =>
-    handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds));
+    handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, swarmRuntime));
   server.handle(clearSessionOverridesRpc, async (input, { paseo }) => {
     await cache.waitReady();
     if (!cache.isReady()) return { ok: false, sessionMemberOverrides: {}, error: "团队设置尚未就绪。" };
@@ -725,6 +822,6 @@ export function registerTeamRpcs(
         error: "团队设置尚未就绪。",
       };
     }
-    return handleArchiveStaleSubagents(paseo, input, cache.getSettings, homeDir, { catalogCache, getProtectedAgentIds });
+    return handleArchiveStaleSubagents(paseo, input, cache.getSettings, homeDir, { catalogCache, getProtectedAgentIds, swarmRuntime });
   });
 }

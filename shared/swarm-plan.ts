@@ -1,0 +1,491 @@
+import type { ResolvedTeamMember } from "./catalog-defaults.ts";
+import { buildMemberCreateAgentParams, resolveFreefallRoleTier } from "./prompt-builder.ts";
+import { AUTO_PROVIDER, LABEL_KEYS, TeamMemberSchema } from "./settings.ts";
+import { SWARM_LABEL_KEYS } from "./swarm-scope.ts";
+
+export const MAX_SWARM_PLAN_BATCH = 12;
+export const DEFAULT_LEAD_MAX_HELPERS = 3;
+export const SWARM_HANDOFF_MAX_CHARS = 1500;
+export const MAX_AGENT_TITLE_CHARS = 60;
+
+// The caller has already parsed and trimmed the request. Keep all submitted
+// fields, including run controls, and preserve task and fanout target order.
+export function serializeSwarmPlanRequest(request: Readonly<Record<string, unknown>>): string {
+  return JSON.stringify(request, (_key, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
+export interface SwarmPlanTaskSpec {
+  taskId?: string;
+  roleId: string;
+  title: string;
+  goal: string;
+  dependsOn?: readonly string[];
+  writePaths?: readonly string[];
+  resources?: readonly string[];
+  isolation?: "inherit" | "worktree";
+  baseRef?: string;
+  branchName?: string;
+  allowLeadSpawn?: boolean;
+  contractRefs?: readonly string[];
+  blueprintRefs?: readonly string[];
+  decisions?: readonly string[];
+  acceptance?: readonly string[];
+  forbidden?: readonly string[];
+}
+
+export interface SwarmPlanSlice extends Pick<SwarmPlanTaskSpec, "writePaths" | "resources" | "acceptance"> {
+  id?: string;
+  label: string;
+  scope: string;
+}
+
+export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "title" | "goal"> {
+  count: number;
+  titlePrefix: string;
+  goalTemplate: string;
+  slices: readonly SwarmPlanSlice[];
+}
+
+export type SwarmPlanInput =
+  | { tasks: readonly SwarmPlanTaskSpec[]; fanout?: never }
+  | { fanout: SwarmPlanFanout; tasks?: never };
+
+export type ExpandedSwarmTask = Required<Omit<SwarmPlanTaskSpec, "baseRef" | "branchName">>
+  & Pick<SwarmPlanTaskSpec, "baseRef" | "branchName">;
+
+function requiredText(value: string, field: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new TypeError(`${field} must be a non-empty string`);
+  return value.trim();
+}
+
+function markerId(value: string, field: string): string {
+  const id = requiredText(value, field);
+  if (/[\s\p{Cc}]/u.test(id)) throw new TypeError(`Invalid ${field}: ${id}`);
+  return id;
+}
+
+function list(values: readonly string[] | undefined, field: string): string[] {
+  if (values === undefined) return [];
+  if (!Array.isArray(values)) throw new TypeError(`${field} must be an array`);
+  return [...new Set(Array.from(values, value => requiredText(value, field)))];
+}
+
+function checkBatchSize(count: number) {
+  if (!Number.isInteger(count) || count < 1 || count > MAX_SWARM_PLAN_BATCH) {
+    throw new RangeError(`Swarm batch size must be 1..${MAX_SWARM_PLAN_BATCH}`);
+  }
+}
+
+function expandFanout(fanout: SwarmPlanFanout): SwarmPlanTaskSpec[] {
+  const { count, slices, titlePrefix, goalTemplate, ...common } = fanout;
+  checkBatchSize(count);
+  if (!Array.isArray(slices) || slices.length !== count) throw new RangeError("slices.length must equal count");
+  const prefix = requiredText(titlePrefix, "titlePrefix");
+  const template = requiredText(goalTemplate, "goalTemplate");
+  const branch = common.branchName === undefined ? undefined : requiredText(common.branchName, "branchName");
+  const seen = { label: new Set<string>(), scope: new Set<string>() };
+  return Array.from(slices, (slice: SwarmPlanSlice, index) => {
+    const label = requiredText(slice.label, "label");
+    const scope = requiredText(slice.scope, "scope");
+    for (const field of ["label", "scope"] as const) {
+      const key = slice[field].trim().replace(/\s+/g, " ").toLowerCase();
+      if (seen[field].has(key)) throw new TypeError(`Duplicate slice ${field}: ${key}`);
+      seen[field].add(key);
+    }
+    const number = String(index + 1);
+    const taskId = slice.id === undefined ? undefined : markerId(slice.id, "slice.id");
+    const fields = { label, scope, index: number, id: taskId ?? number };
+    const render = (text: string) => text.replace(/\{\{?(label|scope|index|id)\}\}?/g,
+      (_, field: keyof typeof fields) => fields[field]);
+    const goal = render(template);
+    const merge = (field: "writePaths" | "resources" | "acceptance") =>
+      [...list(common[field], field), ...list(slice[field], field)];
+    const branchName = branch && render(branch);
+    return {
+      ...common,
+      taskId,
+      title: `${prefix} · ${label}`,
+      goal: template.includes("{scope}") ? goal : `${goal}\n范围：${scope}`,
+      writePaths: merge("writePaths"),
+      resources: merge("resources"),
+      acceptance: merge("acceptance"),
+      ...(branch && { branchName: count > 1 && branch === branchName ? `${branch}-${number}` : branchName }),
+    };
+  });
+}
+
+// Stable across retries and batch reordering. Collisions are rejected like explicit duplicate IDs.
+function defaultTaskId(roleId: string, title: string, goal: string, paths: string[], resources: string[]) {
+  const content = JSON.stringify([roleId, title, goal, paths, resources]);
+  let hash = 2166136261;
+  for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
+  return `${roleId}-${(hash >>> 0).toString(36)}`;
+}
+
+export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[] {
+  if ((input.tasks === undefined) === (input.fanout === undefined)) {
+    throw new TypeError("Provide exactly one of tasks or fanout");
+  }
+  const tasks = input.tasks === undefined ? expandFanout(input.fanout) : input.tasks;
+  if (!Array.isArray(tasks)) throw new TypeError("tasks must be an array");
+  checkBatchSize(tasks.length);
+  const ids = new Set<string>();
+  return Array.from(tasks, (spec: SwarmPlanTaskSpec) => {
+    const roleId = TeamMemberSchema.shape.roleId.parse(spec.roleId);
+    const title = requiredText(spec.title, "title");
+    const goal = requiredText(spec.goal, "goal");
+    const writePaths = [...new Set(list(spec.writePaths, "writePaths").map(path => normalizeSwarmWritePath(path, false)))];
+    const resources = list(spec.resources, "resources");
+    const taskId = spec.taskId === undefined
+      ? defaultTaskId(roleId, title, goal, writePaths, resources)
+      : markerId(spec.taskId, "taskId");
+    if (ids.has(taskId)) throw new TypeError(`Duplicate taskId: ${taskId}`);
+    ids.add(taskId);
+    const { isolation = "inherit", allowLeadSpawn = false } = spec;
+    if (isolation !== "inherit" && isolation !== "worktree") throw new TypeError("Invalid isolation");
+    if (typeof allowLeadSpawn !== "boolean") throw new TypeError("allowLeadSpawn must be boolean");
+    return {
+      taskId, roleId, title, goal, writePaths, resources, isolation, allowLeadSpawn,
+      ...(spec.baseRef !== undefined && { baseRef: requiredText(spec.baseRef, "baseRef") }),
+      ...(spec.branchName !== undefined && { branchName: requiredText(spec.branchName, "branchName") }),
+      dependsOn: list(spec.dependsOn, "dependsOn").map(id => markerId(id, "dependsOn")),
+      contractRefs: list(spec.contractRefs, "contractRefs"),
+      blueprintRefs: list(spec.blueprintRefs, "blueprintRefs"),
+      decisions: list(spec.decisions, "decisions"),
+      acceptance: list(spec.acceptance, "acceptance"),
+      forbidden: list(spec.forbidden, "forbidden"),
+    };
+  });
+}
+
+export type SwarmDagResult =
+  | { ok: true }
+  | { ok: false; reason: "duplicate-task-id"; taskId: string }
+  | { ok: false; reason: "missing-dependency"; taskId: string; dependencyId: string }
+  | { ok: false; reason: "self-dependency" | "cycle"; taskId: string; cyclePath: string[] };
+
+// Edges point from a task to its prerequisites. Validate the whole snapshot before admission.
+export function validateSwarmTaskDag(
+  existingTaskIds: ReadonlySet<string>,
+  existingEdges: ReadonlyMap<string, readonly string[]>,
+  incomingTasks: readonly Pick<ExpandedSwarmTask, "taskId" | "dependsOn">[],
+  reassignableTaskIds?: ReadonlySet<string>,
+): SwarmDagResult {
+  const edges = new Map<string, readonly string[]>();
+  for (const id of existingTaskIds) edges.set(id, existingEdges.get(id) ?? []);
+  const incomingIds = new Set<string>();
+  for (const { taskId, dependsOn } of incomingTasks) {
+    if (incomingIds.has(taskId) || (existingTaskIds.has(taskId) && !reassignableTaskIds?.has(taskId))) {
+      return { ok: false, reason: "duplicate-task-id", taskId };
+    }
+    incomingIds.add(taskId);
+    edges.set(taskId, dependsOn);
+  }
+  for (const [taskId, dependencies] of edges) {
+    for (const dependencyId of dependencies) {
+      if (dependencyId === taskId) return { ok: false, reason: "self-dependency", taskId, cyclePath: [taskId, taskId] };
+      if (!edges.has(dependencyId)) return { ok: false, reason: "missing-dependency", taskId, dependencyId };
+    }
+  }
+
+  const done = new Set<string>();
+  const visiting = new Map<string, number>();
+  for (const start of edges.keys()) {
+    if (done.has(start)) continue;
+    const stack = [{ id: start, next: 0 }];
+    visiting.set(start, 0);
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const dependency = edges.get(frame.id)![frame.next++];
+      if (dependency === undefined) {
+        stack.pop();
+        visiting.delete(frame.id);
+        done.add(frame.id);
+        continue;
+      }
+      if (done.has(dependency)) continue;
+      const index = visiting.get(dependency);
+      if (index !== undefined) {
+        const cyclePath = [...stack.slice(index).map(item => item.id), dependency];
+        return { ok: false, reason: "cycle", taskId: frame.id, cyclePath };
+      }
+      visiting.set(dependency, stack.length);
+      stack.push({ id: dependency, next: 0 });
+    }
+  }
+  return { ok: true };
+}
+
+const caseInsensitivePaths = globalThis.process?.platform === "darwin" || globalThis.process?.platform === "win32";
+
+export function normalizeSwarmWritePath(rawPath: string, caseInsensitive = caseInsensitivePaths): string {
+  const path = requiredText(rawPath, "writePath").replace(/\\/g, "/");
+  const parts = path.split("/").filter(part => part !== "" && part !== ".");
+  if (!parts.length || path.startsWith("/") || /^[a-z]:/i.test(parts[0]) ||
+      parts.includes("..") || /[\u0000-\u001f]/.test(path)) {
+    throw new TypeError(`Expected a workspace-relative writePath without traversal: ${rawPath}`);
+  }
+  const normalized = parts.join("/");
+  return caseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+// Intersect two glob patterns, once over path components (**), then over characters (*, ?).
+// A star can advance past itself or consume the other side's next token and stay in place.
+function globsOverlap(left: string[], right: string[], star: "*" | "**"): boolean {
+  const paths = star === "**";
+  const pending = [[0, 0]];
+  const visited = new Set<number>();
+  while (pending.length) {
+    const [i, j] = pending.pop()!;
+    const key = i * (right.length + 1) + j;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    const a = left[i];
+    const b = right[j];
+    if (a === undefined || b === undefined) {
+      if (a === b || paths) return true; // A matched directory also covers all descendants.
+      if (a === star) pending.push([i + 1, j]);
+      if (b === star) pending.push([i, j + 1]);
+    } else if (a === star || b === star) {
+      // Without filesystem access, reserve final names with an extension for matching
+      // against the suffix after **. Extensionless paths can also denote directories.
+      const leftFile = paths && i + 1 === left.length && a.slice(1).includes(".");
+      const rightFile = paths && j + 1 === right.length && b.slice(1).includes(".");
+      if (!leftFile || j + 1 === right.length) pending.push([i + 1, j]);
+      if (!rightFile || i + 1 === left.length) pending.push([i, j + 1]);
+    } else if (a === b || (paths ? componentsOverlap(a, b) : a === "?" || b === "?")) {
+      pending.push([i + 1, j + 1]);
+    }
+  }
+  return false;
+}
+
+function componentsOverlap(a: string, b: string) {
+  return (/[?*]/.test(a) || /[?*]/.test(b)) && globsOverlap([...a], [...b], "*");
+}
+
+export function swarmWritePathsConflict(a: string, b: string, caseInsensitive = caseInsensitivePaths): boolean {
+  const left = normalizeSwarmWritePath(a, caseInsensitive);
+  const right = normalizeSwarmWritePath(b, caseInsensitive);
+  return globsOverlap(left.split("/"), right.split("/"), "**");
+}
+
+export interface SwarmConflictTask extends Pick<SwarmPlanTaskSpec, "writePaths" | "resources" | "isolation" | "branchName"> {
+  taskId: string;
+  workspaceId?: string | null;
+}
+
+export type SwarmBatchConflict = { taskId: string; otherTaskId: string } & (
+  | { kind: "write-path"; path: string; otherPath: string; resolution: "worktree" | "serialize" }
+  | { kind: "resource"; resource: string; resolution: "worktree" | "serialize" | "root-qa-lock" }
+);
+
+const desktopResource = "desktop-gui";
+const workspaceResources = new Set(["build", "deps", "test", "git-commit"]);
+
+function resourceKey(value: string): string {
+  const key = value.trim().toLowerCase();
+  return /^(?:desktop(?:[-_ /]?(?:gui|qa))?|gui|freefall)(?:$|[-_ ./+:])/.test(key) ? desktopResource : key;
+}
+
+function sameWorkspace(a: SwarmConflictTask, b: SwarmConflictTask): boolean {
+  if (a.workspaceId && b.workspaceId) return a.workspaceId === b.workspaceId;
+  if (a.isolation === "worktree" || b.isolation === "worktree") {
+    return !!a.branchName && a.branchName === b.branchName;
+  }
+  return true;
+}
+
+export function analyzeSwarmBatchConflicts(
+  activeTasks: readonly SwarmConflictTask[], incomingTasks: readonly SwarmConflictTask[],
+  caseInsensitive = caseInsensitivePaths,
+) {
+  const conflicts: SwarmBatchConflict[] = [];
+  const rootQaTaskIds: string[] = [];
+  const prepare = (task: SwarmConflictTask) => ({
+    ...task,
+    paths: (task.writePaths ?? []).map(raw => {
+      const display = normalizeSwarmWritePath(raw, false);
+      return { display, parts: (caseInsensitive ? display.toLowerCase() : display).split("/") };
+    }),
+    locks: new Set(task.resources?.map(resourceKey)),
+  });
+  const prior = activeTasks.map(prepare);
+  for (const item of incomingTasks) {
+    const task = prepare(item);
+    if (task.locks.has(desktopResource)) rootQaTaskIds.push(task.taskId);
+    for (const other of prior) {
+      const pair = { taskId: task.taskId, otherTaskId: other.taskId };
+      const shared = sameWorkspace(task, other);
+      const resolution = task.isolation === "worktree" ? "serialize" : "worktree";
+      if (shared) {
+        for (const path of task.paths) {
+          for (const otherPath of other.paths) {
+            if (globsOverlap(path.parts, otherPath.parts, "**")) {
+              conflicts.push({ ...pair, kind: "write-path", path: path.display, otherPath: otherPath.display, resolution });
+            }
+          }
+        }
+      }
+      for (const resource of task.locks) {
+        if (!other.locks.has(resource)) continue;
+        const local = workspaceResources.has(resource);
+        if (local && !shared) continue;
+        conflicts.push({
+          ...pair, kind: "resource", resource,
+          resolution: resource === desktopResource ? "root-qa-lock" : local ? resolution : "serialize",
+        });
+      }
+    }
+    prior.push(task);
+  }
+  return { conflicts, rootQaTaskIds };
+}
+
+function truncate(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const head = text.slice(0, limit - 1).replace(/[\ud800-\udbff]$/, "");
+  return head.trimEnd() + "…";
+}
+
+export function formatSwarmAgentTitle(prefix: string, title: string, copyIndex?: number): string {
+  const role = TeamMemberSchema.shape.roleId.parse(prefix.trim().replace(/^\[(.+)\]$/, "$1"));
+  const copy = copyIndex !== undefined && copyIndex > 1 ? ` #${copyIndex}` : "";
+  const summary = requiredText(title, "title").replace(/\s+/g, " ");
+  return truncate(`[${role}]${copy} ${summary}`, MAX_AGENT_TITLE_CHARS);
+}
+
+export type SwarmContextHandoffSpec = SwarmPlanTaskSpec & { taskId: string; parentTaskId?: string };
+
+export function buildSwarmContextHandoff(spec: SwarmContextHandoffSpec): string {
+  const desktop = spec.resources?.some(value => resourceKey(value) === desktopResource);
+  const lines = [
+    `任务：${spec.taskId} · ${spec.title}`,
+    spec.parentTaskId && `父任务：${spec.parentTaskId}`,
+    spec.dependsOn?.length && `依赖：${spec.dependsOn.join("、")}`,
+    desktop && "桌面操作仅限 Root 直属 QA，先取得 team_desktop_qa_lock 单槽锁，禁止转派 Helper。",
+    `写入边界：${spec.writePaths?.length ? spec.writePaths.join("、") : "只读"}`,
+    spec.resources?.length && `独占资源：${spec.resources.join("、")}`,
+    spec.forbidden?.length && `禁止：${spec.forbidden.join("、")}`,
+    spec.contractRefs?.length && `契约：${spec.contractRefs.join("、")}`,
+    spec.blueprintRefs?.length && `蓝图：${spec.blueprintRefs.join("、")}`,
+    `目标：${spec.goal}`,
+    spec.acceptance?.length && `验收：${spec.acceptance.join("、")}`,
+    spec.decisions?.length && `已定决策：${spec.decisions.join("、")}`,
+  ].filter((line): line is string => !!line);
+  const full = lines.join("\n");
+  if (full.length <= SWARM_HANDOFF_MAX_CHARS) return full;
+  // Preserve every section, then spend spare space in priority order on the boundaries and refs.
+  const notice = "交接已截断，执行前请按任务 ID 和引用读取完整内容。";
+  const lengths = lines.map(line => Math.min(line.length, 80));
+  let spare = SWARM_HANDOFF_MAX_CHARS - notice.length - lines.length - lengths.reduce((sum, n) => sum + n, 0);
+  const brief = lines.map((line, index) => {
+    const extra = Math.min(spare, line.length - lengths[index]);
+    spare -= extra;
+    return truncate(line, lengths[index] + extra);
+  });
+  return [...brief, notice].join("\n");
+}
+
+export interface SwarmNativeDispatchInput {
+  task: ExpandedSwarmTask;
+  resolvedMember: Pick<ResolvedTeamMember, "member" | "status"> | null | undefined;
+  presetId: string;
+  runId: string;
+  dispatchId: string;
+  depth: 1 | 2;
+  parentTaskId?: string;
+  copyIndex?: number;
+  /** Authority checked by the caller, separately from the task's request. */
+  leadAuthorized?: boolean;
+  /** For worktrees, supply only the actual destination returned by create_workspace. */
+  workspaceId?: string;
+  reuseAgentId?: string;
+}
+
+function baseBranch(ref: string): string {
+  // Bare branch names are local. Preserve explicit refs, remote refs, HEAD and commit IDs.
+  return /^(?:refs\/|origin\/|upstream\/|HEAD(?:$|[~^])|[a-f0-9]{7,40}$|[a-f0-9]{64}$)/i.test(ref)
+    ? ref : `refs/heads/${ref}`;
+}
+
+function workspaceParams(task: ExpandedSwarmTask, dispatchId: string) {
+  const suffix = `${task.taskId}-${dispatchId}`.replace(/[^a-z0-9_-]+/gi, "-");
+  return {
+    isolation: "worktree" as const,
+    branchName: task.branchName || `swarm/${suffix}`,
+    ...(task.baseRef && { baseBranch: baseBranch(task.baseRef) }),
+  };
+}
+
+export type SwarmDispatchRejection =
+  | "unresolved-model" | "fallback-caller" | "role-mismatch" | "invalid-depth"
+  | "root-qa-required" | "worktree-required" | "invalid-settings";
+
+export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
+  const { task, resolvedMember, depth } = input;
+  const identity = {
+    taskId: markerId(task.taskId, "taskId"),
+    dispatchId: markerId(input.dispatchId, "dispatchId"),
+  };
+  const reject = (reason: SwarmDispatchRejection) => ({ ...identity, ok: false as const, reason });
+  if (!resolvedMember || resolvedMember.status === "unresolved") return reject("unresolved-model");
+  const { member, status } = resolvedMember;
+  if (status === "fallback-caller") return reject("fallback-caller");
+  if (!member.provider?.trim() || member.provider.trim().toLowerCase() === AUTO_PROVIDER ||
+      !member.model?.trim() || [member.provider, member.model].some(part => /^(?:<|fallback-caller$)/i.test(part.trim()))) {
+    return reject("unresolved-model");
+  }
+  if (member.roleId !== task.roleId) return reject("role-mismatch");
+  if (depth !== 1 && depth !== 2) return reject("invalid-depth");
+  const desktop = task.resources.some(value => resourceKey(value) === desktopResource);
+  if (desktop && (depth !== 1 || resolveFreefallRoleTier(task.roleId) !== "operator")) return reject("root-qa-required");
+
+  const prompt = buildSwarmContextHandoff({ ...task, parentTaskId: input.parentTaskId });
+  const workspaceId = input.workspaceId?.trim();
+  const target = { ...identity, ok: true as const };
+  if (input.reuseAgentId !== undefined) {
+    if (task.isolation === "worktree" && !workspaceId) return reject("worktree-required");
+    const agentId = requiredText(input.reuseAgentId, "reuseAgentId");
+    return {
+      ...target, kind: "reuse" as const,
+      subscribeAgentParams: { agentId },
+      sendAgentPromptParams: { agentId, prompt, activeTurnBehavior: "queue" as const },
+    };
+  }
+
+  const features = TeamMemberSchema.shape.features.safeParse(member.features);
+  if (!features.success) return reject("invalid-settings");
+  const base = buildMemberCreateAgentParams({ ...member, features: features.data }, requiredText(input.presetId, "presetId"), status);
+  const lead = depth === 1 && task.allowLeadSpawn === true && input.leadAuthorized === true && !desktop;
+  const labels: Record<string, string> = {
+    [LABEL_KEYS.role]: base.labels[LABEL_KEYS.role],
+    [LABEL_KEYS.preset]: base.labels[LABEL_KEYS.preset],
+    [SWARM_LABEL_KEYS.runId]: markerId(input.runId, "runId"),
+    [SWARM_LABEL_KEYS.taskId]: identity.taskId,
+    [SWARM_LABEL_KEYS.dispatchId]: identity.dispatchId,
+    [SWARM_LABEL_KEYS.depth]: String(depth),
+    ...(lead && { [SWARM_LABEL_KEYS.lead]: "true" }),
+  };
+  const createAgentParams = {
+    provider: base.provider,
+    ...(Object.keys(base.settings).length && { settings: base.settings }),
+    labels,
+    title: formatSwarmAgentTitle(base.recommendedTitlePrefix, task.title, input.copyIndex),
+    initialPrompt: prompt,
+    ...(workspaceId && { workspaceId }),
+  };
+  // Bind the returned workspaceId and rebuild before issuing create_agent.
+  if (task.isolation === "worktree" && !workspaceId) {
+    return {
+      ...target, kind: "worktree" as const, createWorkspaceParams: workspaceParams(task, identity.dispatchId),
+      createAgentParams,
+    };
+  }
+  return { ...target, kind: "create" as const, createAgentParams };
+}
+
+export type SwarmNativeDispatchSpec = ReturnType<typeof buildSwarmNativeDispatchSpec>;

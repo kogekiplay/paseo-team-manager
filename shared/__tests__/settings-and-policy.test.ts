@@ -6,12 +6,57 @@ import {
 } from "../policy.ts";
 import {
   applySessionMemberOverridesToPreset, computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefault3dModelingPreset, createDefaultPresets,
+  downgradeTeamSettingsV017ToV016, downgradeTeamSettingsV016ToV015, downgradeTeamSettingsV015ToV014,
   DEFAULT_TEAM_SETTINGS, filterActiveSessionMemberOverrides, formatProviderModel, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, migrateTeamSettings, migrateToV8,
   PARENT_AGENT_ID_LABEL, parseSessionMemberOverrides, parseTeamSettings, teamSettings, TeamMemberSchema, TeamPresetSchema,
+  type TeamSettingsValues,
 } from "../settings.ts";
 
 const homeDir = "/Users/tester";
 const modelingPreset = createDefault3dModelingPreset();
+
+test("v9 saves an explicit Swarm depth and keeps legacy settings free of an implicit depth", () => {
+  assert.equal(Object.hasOwn(DEFAULT_TEAM_SETTINGS, "swarmMode"), false);
+  const legacy = parseTeamSettings({ swarmMode: { enabled: true, durationHours: null } });
+  assert.ok(legacy.swarmMode);
+  assert.equal(Object.hasOwn(legacy.swarmMode, "maxDepth"), false);
+  for (const maxDepth of [1, 2] as const) {
+    const raw: TeamSettingsValues = { ...legacy, swarmMode: { ...legacy.swarmMode, maxDepth } };
+    const saved = parseTeamSettings(migrateTeamSettings(raw, 9));
+    assert.deepEqual(saved, raw);
+    assert.deepEqual(downgradeTeamSettingsV017ToV016(saved), legacy);
+  }
+});
+
+test("v0.17 rollback strips only swarmMode.maxDepth and composes through v0.14 for raw and wrapped settings", () => {
+  const swarm = {
+    enabled: true, concurrencyMode: "target", targetConcurrency: 128, multiplier: 8, durationHours: 2,
+    activatedAt: 1_800_000_000_000, expiresAt: 1_800_007_200_000, custom: { maxDepth: 7 },
+  };
+  const scoped = { ...swarm, providers: ["codex"], providerPolicy: "override" };
+  const common = {
+    maxDepth: "custom", workspaceOverrides: { "/project": { enabled: true } },
+    presets: [{ id: "a", members: [{ maxConcurrency: 128, maxDepth: 4 }] }, { id: "b", members: [{ maxConcurrency: 2 }] }],
+  };
+  const values = { ...common, swarmMode: { ...scoped, maxDepth: 1 } };
+  const v014 = {
+    ...common, presets: [{ id: "a", members: [{ maxConcurrency: 6, maxDepth: 4 }] }, common.presets[1]],
+  };
+  for (const wrap of [(values: unknown) => values, (values: unknown) => ({ version: 9, values, extra: "preserve" })]) {
+    const raw = wrap(values);
+    const saved = structuredClone(raw);
+    const v016 = downgradeTeamSettingsV017ToV016(raw);
+    assert.deepEqual(v016, wrap({ ...common, swarmMode: scoped }));
+    assert.deepEqual(downgradeTeamSettingsV017ToV016(v016), v016);
+    const v015 = downgradeTeamSettingsV016ToV015(v016);
+    assert.deepEqual(v015, wrap({ ...common, swarmMode: swarm }));
+    assert.deepEqual(downgradeTeamSettingsV015ToV014(v015), wrap(v014));
+    assert.deepEqual(raw, saved);
+  }
+  for (const raw of [null, undefined, 1, "x", [], {}, { swarmMode: null }, { swarmMode: [] }, { version: 9, values: null }]) {
+    assert.deepEqual(downgradeTeamSettingsV017ToV016(raw), raw);
+  }
+});
 
 test("single-model fingerprints match the v3 canonical bytes and long-value hash", () => {
   const primary = { provider: " CODEX ", model: " gpt-5.4 ", thinkingOptionId: " high ", modeId: " plan ", features: { z: false, a: "ok" } };

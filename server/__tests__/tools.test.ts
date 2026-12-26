@@ -1,5 +1,8 @@
 import { notifications } from "./test-helpers.ts";
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import type { ProviderCatalogEntry, WorkspaceTeamAgent } from "../../shared/contracts.ts";
@@ -8,6 +11,7 @@ import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
@@ -214,8 +218,9 @@ test("an existing roster tool and live fallback follow Swarm activation and expi
     const snapshot = extractEmbeddedRosterOutput(result).snapshot;
     assert.ok(snapshot);
     assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, settings, homeDir, []), snapshot);
-    assert.ok(result.structuredContent && !Object.hasOwn(result.structuredContent, "swarmExpiresAt"));
-    assert.equal(Object.hasOwn(snapshot, "swarmExpiresAt"), false);
+    const expiresAt = 1_800_000_000_000 + 2 * 3_600_000;
+    const active = settings.swarmMode?.enabled && Date.now() < expiresAt;
+    assert.equal(snapshot.swarmExpiresAt, active ? new Date(expiresAt).toISOString() : undefined);
     const backend = snapshot.members.find(({ roleId }) => roleId === "backend");
     assert.ok(backend);
     assert.equal(backend.baseMaxConcurrency, 2);
@@ -915,7 +920,7 @@ for (const mode of ["auto", "manual"]) {
 
     assert.partialDeepStrictEqual(await pending, { ok: true, archivedCount: 1, keptWarmCount: 1, failedCount: 0 });
     assert.deepEqual(archived, ["regular"]);
-    assert.deepEqual(refreshed, ["regular", "regular"]);
+    assert.deepEqual(refreshed, ["regular", "regular", "regular"]);
   });
 
   for (const invalidateAgain of [false, true]) {
@@ -946,7 +951,9 @@ for (const mode of ["auto", "manual"]) {
         ? await autoArchiveCommanderSubagents(paseo, commander.id, settings, homeDir, options)
         : await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, settings, homeDir, options);
       assert.deepEqual(planFreshness, [false, true]);
-      assert.deepEqual(refreshed, ["temporary", "temporary", "regular", "regular"]);
+      assert.deepEqual(refreshed, invalidateAgain
+        ? ["temporary", "temporary", "regular", "regular"]
+        : ["temporary", "temporary", "regular", "regular", "regular"]);
       assert.deepEqual(archived, invalidateAgain ? [] : ["regular"]);
       assert.partialDeepStrictEqual(result, { ok: true, archivedCount: archived.length, keptWarmCount: 1, failedCount: 0 });
     });
@@ -960,7 +967,7 @@ for (const mode of ["auto", "manual"]) {
       ? await autoArchiveCommanderSubagents(paseo, commander.id, settings, homeDir, options)
       : await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, settings, homeDir, options);
     assert.partialDeepStrictEqual(result, { ok: true, archivedCount: 1, keptWarmCount: 1, failedCount: 0 });
-    assert.deepEqual(refreshed, ["regular", "regular", "temporary", "temporary"]);
+    assert.deepEqual(refreshed, ["regular", "regular", "temporary", "temporary", "temporary"]);
     assert.deepEqual(archived, ["temporary"]);
   });
 
@@ -1014,7 +1021,7 @@ for (const mode of ["auto", "manual"]) {
         : await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, getSettings, homeDir, options);
       assert.equal(plans, 2);
       assert.deepEqual(refreshed, change === "second change"
-        ? ["regular", "temporary", "temporary"] : ["regular", "regular", "temporary", "temporary"]);
+        ? ["regular", "temporary", "temporary"] : ["regular", "regular", "temporary", "temporary", "temporary"]);
       assert.deepEqual(archived, change === "second change" ? [] : ["temporary"]);
       assert.deepEqual(result, {
         ok: true, archivedCount: archived.length, keptWarmCount: 1, skippedBusyCount: 0, skippedWorktreeCount: 0,
@@ -1162,3 +1169,181 @@ test("queue text distinguishes a pause, a short wait, dispatching only and missi
   ]);
   assert.equal(result.text!.match(/忙时合并指令/g)?.length, 1);
 });
+
+test("Root cleanup archives Helper leaves first and rechecks desktop, task, pending and worktree protection", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "team-archive-"));
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const values = {
+    ...DEFAULT_TEAM_SETTINGS,
+    presets: [{ ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "main" })) }],
+    swarmMode: buildSwarmModeTogglePatch(undefined, true, { durationHours: null, concurrencyMode: "target", targetConcurrency: 8 }),
+  };
+  const runtime = new SwarmRuntimeService({
+    directory, homeDir, catalogCache, isReady: () => true, getSettings: () => values,
+    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
+  });
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const rows: Partial<HostAgent>[] = [
+    { ...currentCommander, status: "idle" }, closedHelper("desktop"), closedHelper("retained"),
+    { ...closedHelper("queued"), nextTurnPending: true }, closedHelper("old"),
+  ];
+  const archived: string[] = [];
+  const paseo = { workspaces: { ref: (id: string) => ({ refresh: async () => ({
+    id, workspaceKind: "worktree", parentWorkspaceId: commander.workspaceId, branch: "swarm/branch",
+  }) }) }, agents: {
+    list: async () => ({ entries: rows.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+    ref: (id: string) => ({
+      address: { serverId: "local" }, refresh: async () => ({ agent: rows.find(row => row.id === id) }),
+      archive: async () => { archived.push(id); rows.splice(rows.findIndex(row => row.id === id), 1); },
+    }),
+  } } as unknown as HostPaseoApi;
+  const task = { roleId: "backend", title: "Implement", goal: "test" };
+  const plan = await runtime.planDispatch(paseo, currentCommander, { operationId: "batch", tasks: [
+    { ...task, taskId: "lead", allowLeadSpawn: true },
+    { ...task, taskId: "active" }, { ...task, taskId: "branch", isolation: "worktree", branchName: "swarm/branch" },
+  ] });
+  if (!plan.ok) assert.fail(plan.code);
+  const attach = async (spec: SwarmDispatch, parent: Partial<HostAgent> & Pick<HostAgent, "id" | "status">) => {
+    const workspaceId = spec.kind === "worktree" ? "worktree" : commander.workspaceId;
+    const { labels } = spec.createAgentParams;
+    assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
+    const agent = {
+      ...closedHelper(spec.taskId), workspaceId, parentAgentId: parent.id, status: "idle" as HostAgent["status"], metadata: {},
+      labels: { ...labels, [PARENT_AGENT_ID_LABEL]: parent.id },
+    };
+    const opened = await runtime.authorizeOpenBefore(paseo, {
+      ...agent, agentId: agent.id, purpose: "interactive", reason: "create",
+    }, { root: currentCommander, parent, maxDepth: 2 });
+    assert.ok(opened.authorized);
+    rows.push(agent);
+    return agent;
+  };
+  const lead = await attach(plan.dispatches[0], { ...currentCommander, status: "idle" });
+  const active = await attach(plan.dispatches[1], { ...currentCommander, status: "idle" });
+  const branch = await attach(plan.dispatches[2], { ...currentCommander, status: "idle" });
+  const claim = async (agent: typeof lead) => {
+    const result = await runtime.executeBoardAction(paseo, agent, {
+      action: "claim", taskId: agent.id, expectedVersion: 1, operationId: "claim-" + agent.id,
+    });
+    if (!result.ok) assert.fail(result.code);
+  };
+  await claim(lead);
+  await claim(active);
+  await claim(branch);
+  const delegated = await runtime.planDispatch(paseo, lead, { operationId: "delegate", tasks: [{ ...task, taskId: "helper" }] });
+  if (!delegated.ok) assert.fail(delegated.code);
+  const helper = await attach(delegated.dispatches[0], lead);
+  await claim(helper);
+  for (const agent of [helper, lead, branch]) {
+    for (const [status, expectedVersion] of [["in_progress", 2], ["done", 3]] as const) {
+      const result = await runtime.executeBoardAction(paseo, agent, {
+        action: "update", status, taskId: agent.id, operationId: status + agent.id, expectedVersion, evidence: "verified",
+      });
+      if (!result.ok) assert.fail(result.code);
+    }
+  }
+  for (const agent of [helper, lead, active, branch]) {
+    agent.status = "closed";
+    await runtime.onAgentEnded(paseo, agent);
+  }
+  const options = {
+    swarmRuntime: runtime, protectedAgentIds: new Set(["retained"]), getProtectedAgentIds: () => new Set(["desktop"]),
+  };
+  const first = await autoArchiveCommanderSubagents(paseo, commander.id, values, homeDir, options);
+  assert.partialDeepStrictEqual(first, { ok: true, archivedCount: 2, skippedWorktreeCount: 1 });
+  assert.deepEqual(archived, ["helper", "old"]);
+  const second = await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, values, homeDir, options);
+  assert.partialDeepStrictEqual(second, { ok: true, archivedCount: 1, skippedWorktreeCount: 1 });
+  assert.deepEqual(archived, ["helper", "old", "lead"]);
+
+  // A cold restart must protect the owner even with all plugin markers lost.
+  await runtime.dispose();
+  rows.splice(0, rows.length, { ...currentCommander, status: "idle" }, closedHelper(active.id));
+  const cold = () => new SwarmRuntimeService({ homeDir, directory, isReady: () => true, getSettings: () => values });
+  const restored = cold();
+  const protectedOwner = await autoArchiveCommanderSubagents(paseo, commander.id, values, homeDir, { swarmRuntime: restored });
+  assert.partialDeepStrictEqual(protectedOwner, { ok: true, archivedCount: 0 });
+  assert.ok(restored.getAllProtectedAgentIds().has(active.id));
+  await restored.dispose();
+  const [name] = await readdir(directory);
+  await writeFile(join(directory, name), "{bad");
+  const corrupted = cold();
+  t.after(() => corrupted.dispose());
+  const halted = await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, values, homeDir, { swarmRuntime: corrupted });
+  assert.partialDeepStrictEqual(halted, { ok: false, archivedCount: 0, failedCount: 1 });
+  assert.deepEqual(await readdir(directory), [name]);
+  assert.deepEqual(archived, ["helper", "old", "lead"]);
+});
+
+test("archive aborts on incomplete pages and rechecks children born during the last refresh", async () => {
+  for (const mode of ["no-cursor", "stuck", "max-pages", "new-child"]) {
+    const target = closedHelper("candidate");
+    let refreshes = 0, pages = 0, archived = 0;
+    const paseo = { agents: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (id === target.id) refreshes++;
+          return { agent: id === target.id ? target : currentCommander };
+        },
+        archive: async () => { archived++; },
+      }),
+      list: async ({ filter }: HostAgentListOptions) => {
+        if (mode !== "new-child") {
+          pages++;
+          const nextCursor = mode === "max-pages" ? String(pages) : mode === "stuck" ? "same" : null;
+          return { entries: [{ agent: target }], pageInfo: { hasMore: true, nextCursor } };
+        }
+        const parentId = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+        const descendant = { ...child, id: "new", parentAgentId: target.id, labels: { [PARENT_AGENT_ID_LABEL]: target.id } };
+        const rows = refreshes >= 2 ? [target, descendant] : [target];
+        return { entries: rows.filter(row => !parentId || row.labels[PARENT_AGENT_ID_LABEL] === parentId)
+          .map(agent => ({ agent })), pageInfo: { nextCursor: null } };
+      },
+    } } as unknown as HostPaseoApi;
+    const result = await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, DEFAULT_TEAM_SETTINGS, homeDir);
+    assert.equal(archived, 0, mode);
+    if (mode === "new-child") {
+      assert.equal(refreshes, 2);
+      assert.equal(result.ok, true);
+    } else {
+      assert.equal(result.ok, false);
+      assert.ok(pages <= 100);
+    }
+  }
+});
+
+for (const change of ["running", "pending wakeup"] as const) {
+  test("archive vetoes a target becoming " + change + " on page two of the final leaf check", async () => {
+    const target = closedHelper("candidate");
+    const changed = change === "running" ? { ...target, status: "running" } : { ...target, nextTurnPending: true };
+    let refreshes = 0;
+    let advanced = false;
+    let archived = false;
+    const paseo = { agents: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (id !== target.id) return { agent: currentCommander };
+          refreshes++;
+          return { agent: advanced ? changed : target };
+        },
+        archive: async () => { archived = true; },
+      }),
+      list: async ({ filter, page }: HostAgentListOptions) => {
+        if (filter?.labels?.[PARENT_AGENT_ID_LABEL] !== target.id) {
+          return { entries: [{ agent: target }], pageInfo: { nextCursor: null } };
+        }
+        if (refreshes === 2 && !page?.cursor) return { entries: [], pageInfo: { nextCursor: "second" } };
+        if (page?.cursor === "second") advanced = true;
+        return { entries: [], pageInfo: { nextCursor: null } };
+      },
+    } } as unknown as HostPaseoApi;
+    const result = await handleArchiveStaleSubagents(paseo, { commanderId: commander.id }, DEFAULT_TEAM_SETTINGS, homeDir);
+    assert.equal(advanced, true);
+    assert.equal(refreshes, 3);
+    assert.equal(archived, false);
+    assert.partialDeepStrictEqual(result, { ok: true, archivedCount: 0, failedCount: 0 });
+  });
+}

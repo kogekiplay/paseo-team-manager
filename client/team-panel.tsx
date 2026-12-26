@@ -37,6 +37,8 @@ import {
   type ResolvedMemberSummary,
   type ResolvedModelSpec,
   type SessionKind,
+  type SwarmUpdatesEvent,
+  type WorkspaceSwarmBoardSummary,
   type WorkspaceTeamAgent,
   type WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
@@ -59,7 +61,9 @@ import {
   buildSwarmModeTogglePatch,
   isCommanderSwarmPoolChild,
   resolveSwarmModeState,
+  SWARM_MAX_DEPTH_VALUES,
   SWARM_PROVIDER_POLICIES,
+  type SwarmMaxDepth,
   type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
 import { messages } from "./messages.ts";
@@ -95,6 +99,7 @@ import {
   derivePanelMemberConcurrencyView,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
+  deriveSwarmAuthoritativeCapacityView,
   deriveSwarmBannerView,
   deriveSwarmOverrideResolutionStatus,
   describeAgentQueueBadge,
@@ -102,11 +107,14 @@ import {
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   hasStaleSwarmOverrideModels,
+  isConfirmedTeamModeDisabledForScope,
   isPanelTabVisible,
   isSwarmSnapshotStaleAfterExpiry,
   planSwarmCountdownSchedule,
   planSwarmExpiryRefreshRetry,
+  resolveEarliestSwarmExpiryMs,
   resolveEffectivePanelCatalogFresh,
+  resolveEffectivePanelSwarmSource,
   resolveEffectiveParentAgentId,
   resolveScopedCatalogCwd,
   resolveSwarmTimerTickNowMs,
@@ -115,6 +123,7 @@ import {
   shouldHideStaleSwarmMemberOverride,
   shouldPollWorkspaceMessageQueues,
   shouldRunSwarmCountdownTimer,
+  shouldSubscribeSwarmUpdates,
   subscribeSwarmVisibilityRefresh,
   type AgentQueueBadge,
   type PanelActionScopeGuard,
@@ -135,6 +144,17 @@ import {
   readFreshTeamSettings,
   useTeamSettingsStore,
 } from "./settings-store.ts";
+import {
+  createSwarmUpdateCoalescerLifecycle,
+  resolveScopedEffectiveSwarmBoard,
+  shouldAcceptSwarmDetailBoardUpdate,
+  shouldClearSwarmDetailCache,
+  SWARM_UPDATE_DEBOUNCE_MS,
+  SwarmLiveUpdatesBridge,
+  SwarmPanelSection,
+  type ClearedSwarmRunMarker,
+  type SwarmUpdateCoalescerLifecycle,
+} from "./swarm-panel-section.tsx";
 import {
   classifyArchiveStaleOutcome,
   collectLocalCommanderIds,
@@ -303,8 +323,13 @@ function TeamPanelView({
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
   const setSessionTitleManagement = useRpc(setSessionTitleManagementRpc);
-  const { values: storeSettingsValues, revision: settingsRevision } =
-    useTeamSettingsStore();
+  const {
+    values: storeSettingsValues,
+    revision: settingsRevision,
+    status: settingsStatus,
+    loaded: settingsLoaded,
+  } = useTeamSettingsStore();
+  const settingsConfirmed = settingsLoaded && settingsStatus === "ready";
 
   const workspaceName = useWorkspace(
     workspaceId,
@@ -336,6 +361,15 @@ function TeamPanelView({
   const swarmTogglingRef = useRef<Bool>(false);
   const [swarmNowMs, setSwarmNowMs] = useState<number>(() => Date.now());
   const [swarmScopeExpanded, setSwarmScopeExpanded] = useState<Bool>(false);
+  const [swarmBoardVersionToken, setSwarmBoardVersionToken] =
+    useState<number>(0);
+  const [acceptedSwarmDetail, setAcceptedSwarmDetail] = useState<{
+    readonly scopeKey: Str;
+    readonly board: WorkspaceSwarmBoardSummary | null;
+  }>({
+    scopeKey: "",
+    board: null,
+  });
   const [panelCatalogState, setPanelCatalogState] = useState<
     ScopedCatalogState<ProviderCatalogOutput>
   >(() => ({
@@ -411,6 +445,17 @@ function TeamPanelView({
     retryAttempt: 0,
     exhausted: false,
   });
+  const [confirmedSessionOverrideByAgent, setConfirmedSessionOverrideByAgent] =
+    useState<Record<Str, Bool | null>>({});
+  useEffect(() => {
+    if (!agentId) return;
+    setConfirmedSessionOverrideByAgent((prev) => {
+      if (!(agentId in prev)) return prev;
+      const next = { ...prev };
+      delete next[agentId];
+      return next;
+    });
+  }, [agentId, sessionTeamOverride]);
   const expiryInitialSyncScopeRef = useRef<NullableStr>(null);
   const [rosterOpen, setRosterOpen] = useState<Bool>(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState<Bool>(false);
@@ -445,6 +490,7 @@ function TeamPanelView({
               scopeKey: resolvedScope,
               seq: nextSeq,
             });
+            setSwarmBoardVersionToken((v) => v + 1);
           } else {
             setWorkspaceUpdated({
               scopeKey: currentScopeKeyRef.current,
@@ -818,7 +864,14 @@ function TeamPanelView({
     pollerRef.current?.setActive(shouldPollQueues);
   }, [shouldPollQueues, currentScopeKey]);
 
-  const rawSwarmSource = state?.swarmMode ?? storeSettingsValues.swarmMode;
+  const rawSwarmSource = resolveEffectivePanelSwarmSource({
+    scopedSwarmMode: scopedState?.swarmMode,
+    confirmedSwarmMode: settingsConfirmed
+      ? storeSettingsValues.swarmMode
+      : undefined,
+    fallbackSwarmMode: storeSettingsValues.swarmMode,
+    nowMs: swarmNowMs,
+  });
   useEffect(() => {
     if (panelVisible) {
       setSwarmNowMs(Date.now());
@@ -840,11 +893,253 @@ function TeamPanelView({
     () => resolveSwarmModeState(rawSwarmSource, swarmNowMs),
     [rawSwarmSource, swarmNowMs],
   );
+  // Independently schedule the earliest finite expiry across scoped server state AND
+  // confirmed settings so switching from manual to timed expiry always fires on time
+  // even when silent workspace re-reads fail.
+  const confirmedSwarmForExpiry =
+    settingsConfirmed &&
+    storeSettingsValues.swarmMode != null &&
+    storeSettingsValues.swarmMode.enabled !== false
+      ? storeSettingsValues.swarmMode
+      : null;
+  const swarmExpiresAtMs = useMemo(
+    () =>
+      resolveEarliestSwarmExpiryMs(
+        [rawSwarmSource, confirmedSwarmForExpiry],
+        swarmNowMs,
+      ),
+    [rawSwarmSource, confirmedSwarmForExpiry, swarmNowMs],
+  );
+  const confirmedSwarmBannerActive = confirmedSwarmForExpiry
+    ? deriveSwarmBannerView(confirmedSwarmForExpiry, swarmNowMs).active
+    : false;
   const shouldRunSwarmTimer = shouldRunSwarmCountdownTimer(
-    swarmBanner,
+    {
+      active: swarmBanner.active || confirmedSwarmBannerActive,
+      expiresAt: swarmExpiresAtMs,
+    },
     panelVisible,
   );
-  const swarmExpiresAtMs = swarmBanner.expiresAt;
+  // Strictly derive subscription workspaceId & rootCommanderId from scope-gated scopedState.
+  const scopedSwarmWorkspaceId = scopedState?.workspaceId ?? "";
+  const swarmRootCommanderId = scopedState
+    ? agentId && currentAgentRecord?.isCommander === true
+      ? agentId
+      : (currentAgentRecord?.swarmRootCommanderId?.trim() ||
+        scopedState.activeCommanderId?.trim() ||
+        null)
+    : null;
+  const confirmedWorkspaceEnabledForScope =
+    settingsConfirmed && scopedSwarmWorkspaceId
+      ? (storeSettingsValues.workspaceOverrides[scopedSwarmWorkspaceId]
+          ?.enabled ?? null)
+      : null;
+  const confirmedSessionEnabledForScope = agentId
+    ? confirmedSessionOverrideByAgent[agentId] !== undefined
+      ? confirmedSessionOverrideByAgent[agentId]
+      : (sessionTeamOverride ?? null)
+    : null;
+  const confirmedScopedTeamDisabled = isConfirmedTeamModeDisabledForScope({
+    confirmedGlobalEnabled: settingsConfirmed
+      ? storeSettingsValues.enabled
+      : undefined,
+    confirmedWorkspaceEnabled: confirmedWorkspaceEnabledForScope,
+    confirmedSessionEnabled: confirmedSessionEnabledForScope,
+  });
+  const shouldSubscribeSwarm = shouldSubscribeSwarmUpdates({
+    enabled: Boolean(scopedState?.effectiveEnabled),
+    swarmActive: swarmBanner.active,
+    isPanelVisible: panelVisible,
+    workspaceId: scopedSwarmWorkspaceId,
+    confirmedGlobalEnabled: settingsConfirmed
+      ? storeSettingsValues.enabled
+      : undefined,
+    confirmedWorkspaceEnabled: confirmedWorkspaceEnabledForScope,
+    confirmedSessionEnabled: confirmedSessionEnabledForScope,
+    confirmedScopedTeamDisabled,
+    confirmedSwarmMode: settingsConfirmed
+      ? storeSettingsValues.swarmMode
+      : undefined,
+    nowMs: swarmNowMs,
+  });
+  const shouldSubscribeSwarmRef = useRef<Bool>(shouldSubscribeSwarm);
+  shouldSubscribeSwarmRef.current = shouldSubscribeSwarm;
+
+  const swarmSubscriptionScopeKey =
+    shouldSubscribeSwarm && scopedSwarmWorkspaceId
+      ? `${currentScopeKey}:${scopedSwarmWorkspaceId}:${swarmRootCommanderId ?? ""}`
+      : "";
+  const swarmCoalescerLifecycleRef =
+    useRef<SwarmUpdateCoalescerLifecycle | null>(null);
+  if (!swarmCoalescerLifecycleRef.current) {
+    swarmCoalescerLifecycleRef.current = createSwarmUpdateCoalescerLifecycle({
+      debounceMs: SWARM_UPDATE_DEBOUNCE_MS,
+      onTrigger: () => {
+        if (
+          panelMountedRef.current &&
+          shouldSubscribeSwarmRef.current &&
+          isCurrentScope(currentScopeKeyRef.current)
+        ) {
+          void loadStateRef.current({ silent: true, source: "auto" });
+        }
+      },
+    });
+  }
+
+  // Symmetric setup/cleanup ensures React Strict Mode (setup -> cleanup -> setup)
+  // disposes old timers cleanly and activates a fresh coalescer instance.
+  useEffect(() => {
+    const lifecycle = swarmCoalescerLifecycleRef.current;
+    if (!lifecycle) return;
+    if (!panelVisible || !shouldSubscribeSwarm || !swarmSubscriptionScopeKey) {
+      lifecycle.cleanup();
+      return;
+    }
+    lifecycle.setup();
+    return () => {
+      lifecycle.cleanup();
+    };
+  }, [panelVisible, shouldSubscribeSwarm, swarmSubscriptionScopeKey]);
+
+  const handleSwarmUpdateEvent = useCallback(
+    (event: SwarmUpdatesEvent) => {
+      const lifecycle = swarmCoalescerLifecycleRef.current;
+      if (
+        !panelMountedRef.current ||
+        !shouldSubscribeSwarmRef.current ||
+        !lifecycle ||
+        !lifecycle.isActive()
+      ) {
+        return;
+      }
+      const accepted = lifecycle.push(event, swarmRootCommanderId);
+      if (accepted) {
+        setSwarmBoardVersionToken((v) => v + 1);
+      }
+    },
+    [swarmRootCommanderId],
+  );
+
+  // Unified parent-owned effectiveSwarmBoard & authoritative capacity for top bar, role cards, and SwarmPanelSection.
+  const swarmDetailScopeKey = `${scopedSwarmWorkspaceId}:${swarmRootCommanderId ?? ""}`;
+  const currentSwarmDetailScopeKeyRef = useRef<Str>(swarmDetailScopeKey);
+  currentSwarmDetailScopeKeyRef.current = swarmDetailScopeKey;
+  const latestParentSwarmBoardRef = useRef<WorkspaceSwarmBoardSummary | null>(
+    scopedState?.swarmBoard ?? null,
+  );
+  latestParentSwarmBoardRef.current = scopedState?.swarmBoard ?? null;
+  const clearedSwarmRunMarkerRef = useRef<ClearedSwarmRunMarker | null>(null);
+  const prevParentSwarmBoardRef = useRef<{
+    scopeKey: Str;
+    board: WorkspaceSwarmBoardSummary | null;
+  }>({
+    scopeKey: swarmDetailScopeKey,
+    board: scopedState?.swarmBoard ?? null,
+  });
+  const prevParentSwarmBoardForSameScope =
+    prevParentSwarmBoardRef.current.scopeKey === swarmDetailScopeKey
+      ? prevParentSwarmBoardRef.current.board
+      : undefined;
+  const parentSwarmBoardCleared =
+    prevParentSwarmBoardForSameScope != null &&
+    (scopedState?.swarmBoard ?? null) == null;
+  const activeClearedSwarmRunMarker =
+    clearedSwarmRunMarkerRef.current &&
+    clearedSwarmRunMarkerRef.current.scopeKey === swarmDetailScopeKey
+      ? clearedSwarmRunMarkerRef.current
+      : null;
+
+  const effectiveSwarmBoard = useMemo(
+    () =>
+      resolveScopedEffectiveSwarmBoard({
+        expectedScopeKey: swarmDetailScopeKey,
+        detailScopeKey: acceptedSwarmDetail.scopeKey,
+        parentBoard: scopedState?.swarmBoard ?? null,
+        detailBoard: acceptedSwarmDetail.board,
+        parentCleared: parentSwarmBoardCleared,
+        clearedRunMarker: activeClearedSwarmRunMarker,
+      }),
+    [
+      swarmDetailScopeKey,
+      acceptedSwarmDetail.scopeKey,
+      acceptedSwarmDetail.board,
+      scopedState?.swarmBoard,
+      parentSwarmBoardCleared,
+      activeClearedSwarmRunMarker,
+    ],
+  );
+
+  useEffect(() => {
+    const prevBoard =
+      prevParentSwarmBoardRef.current.scopeKey === swarmDetailScopeKey
+        ? prevParentSwarmBoardRef.current.board
+        : undefined;
+    const nextParentBoard = scopedState?.swarmBoard ?? null;
+    prevParentSwarmBoardRef.current = {
+      scopeKey: swarmDetailScopeKey,
+      board: nextParentBoard,
+    };
+    if (prevBoard != null && nextParentBoard == null) {
+      clearedSwarmRunMarkerRef.current = {
+        scopeKey: swarmDetailScopeKey,
+        runId: prevBoard.runId,
+        generation: prevBoard.generation,
+      };
+    } else if (
+      nextParentBoard != null ||
+      clearedSwarmRunMarkerRef.current?.scopeKey !== swarmDetailScopeKey
+    ) {
+      clearedSwarmRunMarkerRef.current = null;
+    }
+    if (
+      acceptedSwarmDetail.scopeKey !== swarmDetailScopeKey ||
+      shouldClearSwarmDetailCache({
+        prevParentBoard: prevBoard,
+        nextParentBoard,
+        detailBoard: acceptedSwarmDetail.board,
+        prevScopeKey: acceptedSwarmDetail.scopeKey,
+        nextScopeKey: swarmDetailScopeKey,
+      })
+    ) {
+      if (
+        acceptedSwarmDetail.scopeKey !== swarmDetailScopeKey ||
+        acceptedSwarmDetail.board !== null
+      ) {
+        setAcceptedSwarmDetail({
+          scopeKey: swarmDetailScopeKey,
+          board: null,
+        });
+      }
+    }
+  }, [
+    swarmDetailScopeKey,
+    scopedState?.swarmBoard,
+    acceptedSwarmDetail.scopeKey,
+    acceptedSwarmDetail.board,
+  ]);
+
+  const handleSwarmDetailBoardChange = useCallback(
+    (scopeKey: Str, nextBoard: WorkspaceSwarmBoardSummary | null) => {
+      const expectedScope = currentSwarmDetailScopeKeyRef.current;
+      if (
+        !shouldAcceptSwarmDetailBoardUpdate({
+          expectedScopeKey: expectedScope,
+          incomingScopeKey: scopeKey,
+          incomingBoard: nextBoard,
+          currentParentBoard: latestParentSwarmBoardRef.current,
+          clearedRunMarker: clearedSwarmRunMarkerRef.current,
+        })
+      ) {
+        return;
+      }
+      setAcceptedSwarmDetail((prev) =>
+        prev.scopeKey === scopeKey && prev.board === nextBoard
+          ? prev
+          : { scopeKey, board: nextBoard },
+      );
+    },
+    [],
+  );
   useEffect(() => {
     const plan = planSwarmCountdownSchedule({
       active: shouldRunSwarmTimer,
@@ -1392,6 +1687,12 @@ function TeamPanelView({
               }
               return;
             }
+            // Record confirmed session-level override immediately so turning Team Mode OFF
+            // unmounts SwarmLiveUpdatesBridge synchronously even if silent loadState fails.
+            setConfirmedSessionOverrideByAgent((prev) => ({
+              ...prev,
+              [agentId]: enabled,
+            }));
             toast.show(
               result.reloaded
                 ? t("composer.modeSavedReloadedToast")
@@ -2301,11 +2602,17 @@ function TeamPanelView({
     [scopedState?.resolvedMembers],
   );
 
-  const liveSwarmCapacity = useMemo(
+  const effectiveAuthoritativeCapacity =
+    effectiveSwarmBoard?.authoritativeCapacity ?? null;
+
+  // Single unified capacity source shared by (1) top total concurrency badge,
+  // (2) role cards (effectiveMaxConcurrency / available / full), and (3) SwarmPanelSection bar.
+  const unifiedSwarmCapacity = useMemo(
     () =>
       deriveLiveSwarmCapacityView({
         liveSwarm: resolvedSwarmState,
         resolvedMembers: scopedState?.resolvedMembers ?? [],
+        authoritativeCapacity: effectiveAuthoritativeCapacity,
         serverSwarmCapacity: scopedState?.swarmCapacity,
         serverMembersHaveCapacity,
         commanderTeamChildren,
@@ -2314,11 +2621,22 @@ function TeamPanelView({
     [
       resolvedSwarmState,
       scopedState?.resolvedMembers,
+      effectiveAuthoritativeCapacity,
       scopedState?.swarmCapacity,
       serverMembersHaveCapacity,
       commanderTeamChildren,
       effectivePanelCatalogFresh,
     ],
+  );
+  const liveSwarmCapacity = unifiedSwarmCapacity;
+
+  const unifiedSwarmCapacityView = useMemo(
+    () =>
+      deriveSwarmAuthoritativeCapacityView(
+        effectiveSwarmBoard,
+        unifiedSwarmCapacity,
+      ),
+    [effectiveSwarmBoard, unifiedSwarmCapacity],
   );
 
   const swarmScopeLabel = useMemo(
@@ -2348,6 +2666,17 @@ function TeamPanelView({
       policy === "override"
         ? t("panel.swarm.providerPolicyOverride")
         : t("panel.swarm.providerPolicyFilter"),
+  }));
+
+  const swarmDepthOptions: readonly {
+    readonly id: SwarmMaxDepth;
+    readonly label: Str;
+  }[] = SWARM_MAX_DEPTH_VALUES.map((depth) => ({
+    id: depth,
+    label:
+      depth === 1
+        ? t("settings.swarm.maxDepth1")
+        : t("settings.swarm.maxDepth2"),
   }));
 
   const swarmStrategyLabel =
@@ -2924,13 +3253,17 @@ function TeamPanelView({
       isSwarmBoosted,
       runningCount,
       idleCount,
+      reservedCount,
+      availableSlots,
       showSlotSummary,
       isAtCapacity,
     } = derivePanelMemberConcurrencyView({
       member,
+      roleId: member.roleId,
       resolved,
       swarm: resolvedSwarmState,
       liveSwarmCapacity,
+      authoritativeCapacity: effectiveAuthoritativeCapacity,
       serverSwarm: scopedState?.swarmMode,
       serverSwarmCapacity: scopedState?.swarmCapacity,
       slotCounts,
@@ -3019,11 +3352,33 @@ function TeamPanelView({
           {showSlotSummary ? (
             <View style={[styles.pillBadge, slotPillStyle]}>
               <Text style={slotTextStyle}>
-                {t("panel.slotSummaryBadge", {
-                  running: runningCount,
-                  max: effectiveMaxConcurrency,
-                  idle: idleCount,
-                })}
+                {availableSlots !== undefined
+                  ? (reservedCount ?? 0) > 0
+                    ? t("panel.slotSummaryWithReservedAndAvailableBadge", {
+                        running: runningCount,
+                        max: effectiveMaxConcurrency,
+                        reserved: reservedCount ?? 0,
+                        available: availableSlots,
+                        idle: idleCount,
+                      })
+                    : t("panel.slotSummaryWithAvailableBadge", {
+                        running: runningCount,
+                        max: effectiveMaxConcurrency,
+                        available: availableSlots,
+                        idle: idleCount,
+                      })
+                  : (reservedCount ?? 0) > 0
+                    ? t("panel.slotSummaryWithReservedBadge", {
+                        running: runningCount,
+                        max: effectiveMaxConcurrency,
+                        reserved: reservedCount ?? 0,
+                        idle: idleCount,
+                      })
+                    : t("panel.slotSummaryBadge", {
+                        running: runningCount,
+                        max: effectiveMaxConcurrency,
+                        idle: idleCount,
+                      })}
               </Text>
             </View>
           ) : null}
@@ -3386,6 +3741,15 @@ function TeamPanelView({
       style={styles.screen}
       contentContainerStyle={styles.content}
     >
+      {shouldSubscribeSwarm && scopedSwarmWorkspaceId ? (
+        <SwarmLiveUpdatesBridge
+          key={swarmSubscriptionScopeKey}
+          workspaceId={scopedSwarmWorkspaceId}
+          rootCommanderId={swarmRootCommanderId}
+          onEvent={handleSwarmUpdateEvent}
+        />
+      ) : null}
+
       {/* 1. Merged Status & Quick Controls Card */}
       <View style={styles.card}>
         <View style={styles.headerRow}>
@@ -3585,11 +3949,20 @@ function TeamPanelView({
                     }
                   >
                     {liveSwarmCapacity.capacityKnown
-                      ? t("panel.swarm.totalCapacityBadge", {
-                          running: liveSwarmCapacity.totalRunning,
-                          cap: liveSwarmCapacity.totalCap,
-                          available: liveSwarmCapacity.totalAvailableSlots,
-                        })
+                      ? liveSwarmCapacity.authoritative === true &&
+                        ((liveSwarmCapacity.reservedCount ?? 0) > 0 ||
+                          (liveSwarmCapacity.pendingWakeupCount ?? 0) > 0)
+                        ? t("panel.swarm.totalCapacityAuthoritativeBadge", {
+                            running: liveSwarmCapacity.totalRunning,
+                            cap: liveSwarmCapacity.totalCap,
+                            reserved: liveSwarmCapacity.reservedCount ?? 0,
+                            available: liveSwarmCapacity.totalAvailableSlots,
+                          })
+                        : t("panel.swarm.totalCapacityBadge", {
+                            running: liveSwarmCapacity.totalRunning,
+                            cap: liveSwarmCapacity.totalCap,
+                            available: liveSwarmCapacity.totalAvailableSlots,
+                          })
                       : t("panel.swarm.totalCapacityUnknownBadge", {
                           cap: liveSwarmCapacity.totalCap,
                         })}
@@ -3830,6 +4203,42 @@ function TeamPanelView({
                   </Text>
                 </>
               ) : null}
+
+              <View accessibilityRole="tablist" style={styles.segmentBar}>
+                {swarmDepthOptions.map((option) => {
+                  const selected = swarmBanner.maxDepth === option.id;
+                  return (
+                    <Pressable
+                      key={`panel-swarm-depth-${option.id}`}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected }}
+                      disabled={swarmToggling}
+                      onPress={() => {
+                        if (swarmBanner.maxDepth !== option.id) {
+                          void handlePatchSwarmMode({
+                            maxDepth: option.id,
+                          });
+                        }
+                      }}
+                      style={[
+                        styles.segmentBtn,
+                        selected ? styles.segmentBtnSwarmActive : null,
+                        swarmToggling ? styles.btnDisabled : null,
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.segmentText,
+                          selected ? styles.segmentTextSwarmActive : null,
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
           ) : null}
         </View>
@@ -4270,6 +4679,28 @@ function TeamPanelView({
         </View>
       ) : null}
 
+      {/* 2.5 True Swarm Hierarchy Tree, Tasks & Activity Feed */}
+      {scopedState && (swarmBanner.active || effectiveSwarmBoard) ? (
+        <SwarmPanelSection
+          workspaceId={scopedState.workspaceId}
+          rootCommanderId={swarmRootCommanderId}
+          maxDepth={swarmBanner.maxDepth}
+          agents={scopedState.agents}
+          board={scopedState.swarmBoard ?? null}
+          boardVersionToken={swarmBoardVersionToken}
+          authoritativeCapacityView={unifiedSwarmCapacityView}
+          theme={theme}
+          isNarrow={isNarrow}
+          onOpenAgent={
+            navigation?.openAgent
+              ? (targetId) => navigation.openAgent({ agentId: targetId })
+              : undefined
+          }
+          onRefreshBoard={() => loadState({ silent: true, source: "manual" })}
+          onDetailBoardChange={handleSwarmDetailBoardChange}
+        />
+      ) : null}
+
       {/* 3. Workspace Sessions & Subagents Card (Promoted above Team Roster) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>
@@ -4397,11 +4828,20 @@ function TeamPanelView({
                     }
                   >
                     {liveSwarmCapacity.capacityKnown
-                      ? t("panel.swarm.totalCapacityBadge", {
-                          running: liveSwarmCapacity.totalRunning,
-                          cap: liveSwarmCapacity.totalCap,
-                          available: liveSwarmCapacity.totalAvailableSlots,
-                        })
+                      ? liveSwarmCapacity.authoritative === true &&
+                        ((liveSwarmCapacity.reservedCount ?? 0) > 0 ||
+                          (liveSwarmCapacity.pendingWakeupCount ?? 0) > 0)
+                        ? t("panel.swarm.totalCapacityAuthoritativeBadge", {
+                            running: liveSwarmCapacity.totalRunning,
+                            cap: liveSwarmCapacity.totalCap,
+                            reserved: liveSwarmCapacity.reservedCount ?? 0,
+                            available: liveSwarmCapacity.totalAvailableSlots,
+                          })
+                        : t("panel.swarm.totalCapacityBadge", {
+                            running: liveSwarmCapacity.totalRunning,
+                            cap: liveSwarmCapacity.totalCap,
+                            available: liveSwarmCapacity.totalAvailableSlots,
+                          })
                       : t("panel.swarm.totalCapacityUnknownBadge", {
                           cap: liveSwarmCapacity.totalCap,
                         })}
