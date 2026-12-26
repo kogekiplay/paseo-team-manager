@@ -7,6 +7,7 @@ import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import type { RosterHistory } from "../roster-history.ts";
@@ -196,6 +197,112 @@ test("the roster tool and live fallback expose host lanes only when enabled, wit
   }
 });
 
+test("an existing roster tool and live fallback follow Swarm activation and expiry across worktrees", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const children = [
+    { ...child, id: "local", status: "running" as const },
+    { ...child, id: "remote", ...external, status: "running" as const },
+    { ...child, id: "starting", ...external, status: "initializing" as const },
+    child,
+  ];
+  const paseo = createHost({ children });
+  let settings = DEFAULT_TEAM_SETTINGS;
+  const tool = createRosterTool(() => settings, homeDir);
+  const read = async () => {
+    const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
+    const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+    assert.ok(snapshot);
+    assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, settings, homeDir, []), snapshot);
+    const backend = snapshot.members.find(({ roleId }) => roleId === "backend");
+    assert.ok(backend);
+    assert.equal(backend.baseMaxConcurrency, 2);
+    assert.equal(backend.idleCount, 1);
+    return { text: result.text ?? "", running: backend.runningCount, limit: backend.maxConcurrency, slots: backend.availableSlots };
+  };
+  const baseline = await read();
+  assert.doesNotMatch(baseline.text, /Swarm/);
+  assert.partialDeepStrictEqual(baseline, { running: 3, limit: 2, slots: 0 });
+  settings = { ...settings, swarmMode: buildSwarmModeTogglePatch(undefined, true, { multiplier: 8, durationHours: 2 }) };
+  const active = await read();
+  assert.partialDeepStrictEqual(active, { running: 3, limit: 16, slots: 13 });
+  assert.match(active.text, /^## Swarm 并行模式\n.*倍率 ×8.*剩余约120分钟.*解除.*≤1.*扇出.*worktree.*Freefall=1/);
+  assert.match(active.text, /并行上限 16（常规 2，Swarm 生效） · 运行中 3\/16 · 空闲 1 · 剩余槽位 13/);
+  t.mock.timers.tick(2 * 3_600_000);
+  assert.deepEqual(await read(), baseline);
+  assert.equal(settings.swarmMode?.enabled, true);
+  children.splice(1, 2);
+  assert.partialDeepStrictEqual(await read(), { running: 1, limit: 2, slots: 1 });
+});
+
+test("team_get_roster drops Swarm slots and the banner when disabled during the child scan", async (t) => {
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: null });
+  let settings = { ...DEFAULT_TEAM_SETTINGS, swarmMode };
+  const paseo = createHost({ children: [{ ...child, status: "running" }] });
+  const list = paseo.agents.list;
+  let started!: () => void, resume!: () => void;
+  const scanning = new Promise<void>(resolve => { started = resolve; });
+  const paused = new Promise<void>(resolve => { resume = resolve; });
+  t.mock.method(paseo.agents, "list", async (options: Parameters<typeof list>[0]) => {
+    started();
+    await paused;
+    return list(options);
+  });
+  const tool = createRosterTool(() => settings, homeDir);
+  const pending = tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
+  await scanning;
+  settings = { ...settings, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
+  resume();
+  const result = await pending;
+  const snapshot = extractEmbeddedRosterOutput(result).snapshot;
+  assert.ok(snapshot);
+  assert.doesNotMatch(result.text ?? "", /Swarm/);
+  assert.match(result.text ?? "", /并行上限 2 · 运行中 1\/2 · 空闲 0 · 剩余槽位 1/);
+  assert.partialDeepStrictEqual(snapshot.members.find(({ roleId }) => roleId === "backend"),
+    { baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 1, availableSlots: 1 });
+});
+
+test("a roster read crossing the Swarm deadline reports only the restored slots", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: 2 });
+  t.mock.timers.tick(2 * 3_600_000 - 1);
+  const paseo = createHost({ children: [child, { ...child, id: "second-idle" }] });
+  const list = paseo.agents.list;
+  // Two idle children trigger a second directory read for cleanup eligibility.
+  t.mock.method(paseo.agents, "list", async (options: Parameters<typeof list>[0]) => {
+    if (options?.includeBackground) t.mock.timers.tick(1);
+    return list(options);
+  });
+  const tool = createRosterTool(() => ({ ...DEFAULT_TEAM_SETTINGS, swarmMode }), homeDir);
+  const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
+  assert.equal(Date.now(), swarmMode.expiresAt);
+  assert.doesNotMatch(result.text ?? "", /Swarm/);
+  assert.partialDeepStrictEqual(extractEmbeddedRosterOutput(result).snapshot?.members[0],
+    { maxConcurrency: 2, availableSlots: 2, idleCount: 2 });
+});
+
+test("Swarm target 128 preserves the single desktop dispatch and can be manually disabled", async (t) => {
+  const lock = new DesktopQaCoordinator();
+  t.after(() => lock.dispose());
+  const context = { notifications, agent: commander, paseo: createHost({ children: [] }), signal: new AbortController().signal };
+  let settings = applyDesktopQaPatch(DEFAULT_TEAM_SETTINGS, { enabled: true });
+  const roster = createRosterTool(() => settings, homeDir, catalogCache, undefined, lock, "darwin");
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, {
+    concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
+  });
+  settings = { ...settings, swarmMode };
+  const result = await roster.execute({}, context);
+  assert.match(result.text ?? "", /^## Swarm 并行模式\n.*目标 128，手动关闭/);
+  const qa = extractEmbeddedRosterOutput(result).snapshot?.members.find(({ roleId }) => roleId === "qa");
+  assert.partialDeepStrictEqual(qa, { baseMaxConcurrency: 3, maxConcurrency: 128, availableSlots: 128 });
+  assert.equal(settings.desktopQA.maxDesktopConcurrency, 1);
+  assert.partialDeepStrictEqual(result.structuredContent, { desktopQaDispatch: { count: 1 } });
+  settings = { ...settings, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
+  const off = await roster.execute({}, context);
+  assert.doesNotMatch(off.text ?? "", /Swarm/);
+  assert.partialDeepStrictEqual(extractEmbeddedRosterOutput(off).snapshot?.members.find(({ roleId }) => roleId === "qa"),
+    { baseMaxConcurrency: 3, maxConcurrency: 3, availableSlots: 3 });
+});
+
 test("the default empty-catalog roster stays below 5,900 structured characters without live children", async () => {
   const agent = {
     ...commander, cwd: "/tmp/dev/projects/paseo-team-manager", workspaceId: "ws-local", provider: "antigravity", metadata: {},
@@ -209,11 +316,11 @@ test("the default empty-catalog roster stays below 5,900 structured characters w
   assert.equal(snapshot?.members.length, 7);
   assert.ok(snapshot.members.every(({ status }) => status === "fallback-caller"));
   const size = JSON.stringify(result.structuredContent).length;
-  assert.equal(size, 5455);
+  assert.equal(size, 5616);
   assert.ok(size < 5900, `Structured roster grew to ${size} characters`);
 });
 
-test("the refreshed Antigravity commander keeps the empty roster at 5,595 characters", async () => {
+test("the refreshed Antigravity commander keeps the empty roster at 5,756 characters", async () => {
   const agent = {
     ...currentCommander, cwd: "/tmp/dev/projects/paseo-team-manager", workspaceId: "ws-local", provider: "antigravity", metadata: {},
   };
@@ -227,7 +334,7 @@ test("the refreshed Antigravity commander keeps the empty roster at 5,595 charac
   assert.deepEqual(snapshot.agents, []);
   assert.doesNotMatch(JSON.stringify(result), /messageQueue|忙时合并指令/);
   const size = JSON.stringify(result.structuredContent).length;
-  assert.equal(size, 5595);
+  assert.equal(size, 5756);
   assert.ok(size < 5900);
 });
 

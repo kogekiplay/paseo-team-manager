@@ -7,12 +7,30 @@ import {
   type TeamSettingsValues,
 } from "../../shared/settings.ts";
 import {
+  reconcileLocalSettingsAfterQueueSettle,
+} from "../settings-layout-model.ts";
+import {
   bindSettingsStore,
+  createSettingsSaveQueueDriver,
+  drainSerializedSettingsSaveQueue,
+  enqueueTeamSettingsWrite,
+  getSettingsStoreReadyVersion,
+  getSettingsStoreRpcReadSeq,
   getSettingsStoreSnapshot,
+  MAX_SETTINGS_WRITE_CONFLICT_RETRIES,
   patchTeamSettings,
+  readFreshTeamSettings,
   refreshTeamSettings,
+  runWithSettingsWriteConflictRetry,
+  syncSettingsSnapshot,
+  type SerializedSaveBatch,
+  type SettingsSaveQueueRevisionGuard,
 } from "../settings-store.ts";
-import { updateWorkspaceOverride } from "../team-state.ts";
+import {
+  applyPresetTextFieldPatches,
+  updateWorkspaceOverride,
+  type PresetTextFieldPatch,
+} from "../team-state.ts";
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -438,5 +456,3381 @@ describe("client settings-store hardening", () => {
       getSettingsStoreSnapshot().values.desktopQADeciderPolicy,
       saved.desktopQADeciderPolicy,
     );
+  });
+
+  it("normalizes swarmMode on explicit patch, preserves it across unrelated patches, and never injects it on legacy settings", async () => {
+    let serverRevision = "rev-v15-1";
+    let serverValues: TeamSettingsValues = { ...DEFAULT_TEAM_SETTINGS };
+    const writePayloads: TeamSettingsValues[] = [];
+
+    const client = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "ready",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        const req = input as { revision: string; values: TeamSettingsValues };
+        writePayloads.push(req.values);
+        if (req.revision !== serverRevision) {
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+        serverRevision = `rev-v15-saved-${writePayloads.length}`;
+        serverValues = req.values;
+        return {
+          status: "saved",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    await refreshTeamSettings();
+
+    // 1. Unrelated patch must NOT inject swarmMode
+    const unrelatedOk = await patchTeamSettings({
+      autoApplyToNewTopLevelAgents: false,
+    });
+    assert.equal(unrelatedOk, true);
+    assert.equal("swarmMode" in writePayloads[writePayloads.length - 1]!, false);
+    assert.equal(getSettingsStoreSnapshot().values.swarmMode, undefined);
+
+    // 2. Explicit swarmMode patch normalizes invalid/out-of-range fields safely
+    const swarmOk = await patchTeamSettings({
+      swarmMode: {
+        enabled: true,
+        concurrencyMode: "multiplier",
+        multiplier: 999 as number,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: 1_700_000_000_000,
+        expiresAt: 1_700_021_600_000,
+      },
+    });
+    assert.equal(swarmOk, true);
+    const savedSwarm = getSettingsStoreSnapshot().values.swarmMode;
+    assert.ok(savedSwarm);
+    assert.equal(savedSwarm.enabled, true);
+    assert.equal(savedSwarm.multiplier, 4); // tolerant fallback for out-of-range wire value
+    assert.equal(savedSwarm.durationHours, 6);
+
+    // 3. Subsequent unrelated patch keeps existing swarmMode intact
+    const keepSwarmOk = await patchTeamSettings({
+      showComposerControl: false,
+    });
+    assert.equal(keepSwarmOk, true);
+    assert.deepEqual(getSettingsStoreSnapshot().values.swarmMode, savedSwarm);
+  });
+
+  it("serializes patchTeamSettings and enqueueTeamSettingsWrite FIFO on the shared queue and retries up to 2 conflicts", async () => {
+    assert.equal(MAX_SETTINGS_WRITE_CONFLICT_RETRIES, 2);
+
+    let serverRevision = "rev-q-1";
+    let serverValues: TeamSettingsValues = { ...DEFAULT_TEAM_SETTINGS };
+    const events: string[] = [];
+    const firstWriteGate = createDeferred<void>();
+
+    const client = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "ready",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        const req = input as { revision: string; values: TeamSettingsValues };
+        events.push(`write-start:${req.revision}`);
+        if (events.length === 1) {
+          await firstWriteGate.promise;
+        }
+        if (req.revision !== serverRevision) {
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+        serverRevision = `rev-q-${events.length + 1}`;
+        serverValues = req.values;
+        events.push(`write-end:${serverRevision}`);
+        return {
+          status: "saved",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind = bindSettingsStore(client);
+    await refreshTeamSettings();
+
+    // Queue a panel Swarm patch followed immediately by a settings-screen write task
+    const panelPromise = patchTeamSettings({
+      swarmMode: {
+        enabled: true,
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: 1_700_000_000_000,
+        expiresAt: 1_700_021_600_000,
+      },
+    });
+    const screenTaskPromise = enqueueTeamSettingsWrite(async () => {
+      events.push(`screen-start:${getSettingsStoreSnapshot().revision}`);
+      assert.equal(getSettingsStoreSnapshot().values.swarmMode?.enabled, true);
+      return "screen-ok";
+    });
+
+    // Release first write and verify strict FIFO ordering
+    firstWriteGate.resolve();
+    const [panelOk, screenResult] = await Promise.all([
+      panelPromise,
+      screenTaskPromise,
+    ]);
+    assert.equal(panelOk, true);
+    assert.equal(screenResult, "screen-ok");
+    assert.deepEqual(events, [
+      "write-start:rev-q-1",
+      "write-end:rev-q-2",
+      "screen-start:rev-q-2",
+    ]);
+
+    // Verify patchTeamSettings retries up to 2 conflicts (3 attempts total) and succeeds on attempt 3
+    let remainingConflicts = 2;
+    let writeAttempts = 0;
+    const retryClient = makeMockClient(async (contract, input) => {
+      if (contract.name === "settings.team.read") {
+        return {
+          status: "ready",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      if (contract.name === "settings.team.write") {
+        writeAttempts += 1;
+        const req = input as { revision: string; values: TeamSettingsValues };
+        if (remainingConflicts > 0) {
+          remainingConflicts -= 1;
+          serverRevision = `rev-conflict-${writeAttempts}`;
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+        if (req.revision !== serverRevision) {
+          return { status: "conflict", error: "Revision mismatch" };
+        }
+        serverRevision = `rev-saved-${writeAttempts}`;
+        serverValues = req.values;
+        return {
+          status: "saved",
+          revision: serverRevision,
+          values: serverValues,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${contract.name}`);
+    });
+
+    activeUnbind();
+    activeUnbind = bindSettingsStore(retryClient);
+    await refreshTeamSettings();
+
+    const retryOk = await patchTeamSettings({ showComposerControl: false });
+    assert.equal(retryOk, true);
+    assert.equal(writeAttempts, 3);
+    assert.equal(getSettingsStoreSnapshot().values.showComposerControl, false);
+
+    // Verify 3 consecutive conflicts exhaust the 2-retry limit (3 attempts total, returns false)
+    remainingConflicts = 5;
+    writeAttempts = 0;
+    const exhaustedOk = await patchTeamSettings({ showComposerControl: true });
+    assert.equal(exhaustedOk, false);
+    assert.equal(writeAttempts, 3);
+  });
+
+  it("runWithSettingsWriteConflictRetry re-merges pending edits onto refreshed baseline without dropping queued saves", async () => {
+    let hostRevision = "rev-1";
+    let hostValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      autoApplyToNewTopLevelAgents: true,
+      showComposerControl: true,
+    };
+
+    const resolvedFlags: boolean[] = [];
+    let pendingBatch: {
+      readonly updaters: readonly ((c: TeamSettingsValues) => TeamSettingsValues)[];
+      readonly resolvers: readonly ((ok: boolean) => void)[];
+    } | null = null;
+    let saveCalls = 0;
+
+    const outcome = await runWithSettingsWriteConflictRetry({
+      initialBatch: {
+        updaters: [
+          (cur) => ({ ...cur, autoApplyToNewTopLevelAgents: false }),
+        ],
+        resolvers: [(ok) => resolvedFlags.push(ok)],
+      },
+      getLatestBaseline: () => ({
+        values: hostValues,
+        revision: hostRevision,
+      }),
+      takePendingBatch: () => {
+        const next = pendingBatch;
+        pendingBatch = null;
+        return next;
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          // Simulate concurrent panel Swarm write advancing hostRevision while another edit queues up
+          hostRevision = "rev-2";
+          hostValues = {
+            ...hostValues,
+            swarmMode: {
+              enabled: true,
+              concurrencyMode: "target",
+              multiplier: 4,
+              targetConcurrency: 32,
+              durationHours: 2,
+              activatedAt: 1_700_000_000_000,
+              expiresAt: 1_700_007_200_000,
+            },
+          };
+          pendingBatch = {
+            updaters: [(cur) => ({ ...cur, showComposerControl: false })],
+            resolvers: [(ok) => resolvedFlags.push(ok)],
+          };
+          return false;
+        }
+        assert.equal(revision, "rev-2");
+        hostRevision = "rev-3";
+        hostValues = values;
+        return true;
+      },
+      reload: async () => {
+        // Baseline already updated to rev-2
+      },
+    });
+
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.attempts, 2);
+    assert.equal(outcome.resolvers.length, 2);
+    for (const resolve of outcome.resolvers) resolve(true);
+    assert.deepEqual(resolvedFlags, [true, true]);
+
+    // Both settings-screen edits AND the concurrent remote Swarm change survived!
+    assert.equal(hostValues.autoApplyToNewTopLevelAgents, false);
+    assert.equal(hostValues.showComposerControl, false);
+    assert.equal(hostValues.swarmMode?.enabled, true);
+    assert.equal(hostValues.swarmMode?.targetConcurrency, 32);
+  });
+
+  it("drainSerializedSettingsSaveQueue drains edit B queued during final conflict retry with an independent retry quota (P1-2)", async () => {
+    let hostRevision = "rev-1";
+    let hostValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      autoApplyToNewTopLevelAgents: true,
+      showComposerControl: true,
+    };
+
+    const batchAResult = createDeferred<boolean>();
+    const batchBResult = createDeferred<boolean>();
+    const thirdSaveStarted = createDeferred<void>();
+    const releaseThirdSave = createDeferred<void>();
+
+    let pendingBatch: SerializedSaveBatch | null = {
+      updaters: [(cur) => ({ ...cur, autoApplyToNewTopLevelAgents: false })],
+      resolvers: [(ok) => batchAResult.resolve(ok)],
+    };
+
+    let saveCalls = 0;
+    let reloadCalls = 0;
+    const settledLog: Array<{ ok: boolean; attempts: number }> = [];
+
+    const drainPromise = drainSerializedSettingsSaveQueue({
+      takePendingBatch: () => {
+        const next = pendingBatch;
+        pendingBatch = null;
+        return next;
+      },
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getLatestBaseline: () => ({
+        values: hostValues,
+        revision: hostRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        // Batch A exhausts all 3 attempts (1 initial + 2 retries) with conflicts
+        if (saveCalls <= 2) {
+          hostRevision = `rev-conflict-${saveCalls}`;
+          return false;
+        }
+        if (saveCalls === 3) {
+          thirdSaveStarted.resolve();
+          await releaseThirdSave.promise;
+          hostRevision = "rev-conflict-3";
+          return false;
+        }
+        // Batch B gets its own independent retry quota: fails attempt 1, succeeds attempt 2!
+        if (saveCalls === 4) {
+          assert.equal(revision, "rev-reloaded-after-A");
+          hostRevision = "rev-b-conflict-1";
+          return false;
+        }
+        assert.equal(revision, "rev-b-reloaded-1");
+        hostRevision = "rev-b-saved";
+        hostValues = values;
+        return true;
+      },
+      reload: async () => {
+        reloadCalls += 1;
+        if (saveCalls === 3) {
+          hostRevision = "rev-reloaded-after-A";
+        } else if (saveCalls === 4) {
+          hostRevision = "rev-b-reloaded-1";
+        }
+      },
+      onBatchSettled: (outcome) => {
+        settledLog.push({ ok: outcome.ok, attempts: outcome.attempts });
+        return true;
+      },
+    });
+
+    // Wait until Batch A's 3rd (final) CAS save is in flight, then enqueue Edit B
+    await thirdSaveStarted.promise;
+    pendingBatch = {
+      updaters: [(cur) => ({ ...cur, showComposerControl: false })],
+      resolvers: [(ok) => batchBResult.resolve(ok)],
+    };
+    releaseThirdSave.resolve();
+
+    const outcomes = await drainPromise;
+    assert.equal(await batchAResult.promise, false);
+    assert.equal(await batchBResult.promise, true);
+    assert.equal(outcomes.length, 2);
+    assert.deepEqual(settledLog, [
+      { ok: false, attempts: 3 },
+      { ok: true, attempts: 2 },
+    ]);
+    assert.equal(saveCalls, 5);
+    assert.ok(reloadCalls >= 3);
+    assert.equal(pendingBatch, null);
+    // Batch A failed so autoApplyToNewTopLevelAgents stayed true; Batch B succeeded!
+    assert.equal(hostValues.autoApplyToNewTopLevelAgents, true);
+    assert.equal(hostValues.showComposerControl, false);
+  });
+
+  it("createSettingsSaveQueueDriver resumes pending edit B when host revision arrives before inFlight exits (P1-1)", async () => {
+    let hostRevision = "rev-1";
+    let hostValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      autoApplyToNewTopLevelAgents: true,
+      showComposerControl: true,
+    };
+
+    const saveAStarted = createDeferred<void>();
+    const releaseSaveA = createDeferred<void>();
+    let saveCalls = 0;
+    let sawRevisionDuringInFlight = false;
+    let sawPendingClearedOnlyAfterB = false;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hostRevision,
+      // Long fallback timer proves B settles immediately via the post-inFlight wakeup, not the timer.
+      revisionWaitFallbackMs: 60_000,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hostValues, revision: hostRevision }),
+      getStoreState: () => ({ ready: false, values: null, revision: null }),
+      getLatestBaseline: () => ({ values: hostValues, revision: hostRevision }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          assert.equal(revision, "rev-1");
+          saveAStarted.resolve();
+          await releaseSaveA.promise;
+          hostValues = values;
+          return true;
+        }
+        assert.equal(revision, "rev-2");
+        hostRevision = "rev-3";
+        hostValues = values;
+        return true;
+      },
+      reload: async () => {},
+      onBatchSucceeded: () => {
+        if (saveCalls === 1) {
+          // Fires right after onBatchSettled enters awaitingRevisionFrom="rev-1",
+          // while flush() is STILL inFlight (before finally releases inFlight = false).
+          queueMicrotask(() => {
+            assert.equal(driver.isInFlight(), true);
+            assert.equal(driver.isAwaitingRevision(), true);
+            assert.equal(driver.hasPending(), true);
+            sawRevisionDuringInFlight = true;
+            hostRevision = "rev-2";
+            driver.onHostRevision("rev-2", hostValues);
+            // Fallback timer and awaitingRevisionFrom are cleared, while B is still pending inside inFlight.
+            assert.equal(driver.isInFlight(), true);
+            assert.equal(driver.isAwaitingRevision(), false);
+            assert.equal(driver.hasPending(), true);
+          });
+        }
+      },
+      onReconcileConfirmed: () => {
+        if (saveCalls === 2) {
+          sawPendingClearedOnlyAfterB = !driver.hasPending();
+        }
+      },
+    });
+
+    try {
+      const pA = driver.enqueue((cur) => ({
+        ...cur,
+        autoApplyToNewTopLevelAgents: false,
+      }));
+      await saveAStarted.promise;
+
+      const pB = driver.enqueue((cur) => ({
+        ...cur,
+        showComposerControl: false,
+      }));
+      releaseSaveA.resolve();
+
+      const [okA, okB] = await Promise.all([pA, pB]);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(okA, true);
+      assert.equal(okB, true);
+      assert.equal(sawRevisionDuringInFlight, true);
+      assert.equal(sawPendingClearedOnlyAfterB, true);
+      assert.equal(saveCalls, 2);
+      assert.equal(driver.hasPending(), false);
+      assert.equal(driver.isInFlight(), false);
+      assert.equal(driver.isAwaitingRevision(), false);
+      assert.equal(hostValues.autoApplyToNewTopLevelAgents, false);
+      assert.equal(hostValues.showComposerControl, false);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("reconciles localValues to host confirmed enabled=true when A fails and B succeeds with revision arriving during drain (P1-2)", async () => {
+    let hostRevision = "rev-1";
+    let hostValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      excludedDirectories: [],
+    };
+    let localValues: TeamSettingsValues = structuredClone(hostValues);
+    const dirtyPatches: PresetTextFieldPatch[] = [];
+    let autoSaving = false;
+    let localSaveError: string | null = null;
+
+    const thirdSaveAStarted = createDeferred<void>();
+    const releaseThirdSaveA = createDeferred<void>();
+    let saveCalls = 0;
+    let revisionArrivedWhileInFlight = false;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hostRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hostValues, revision: hostRevision }),
+      getStoreState: () => ({ ready: false, values: null, revision: null }),
+      getLatestBaseline: () => ({ values: hostValues, revision: hostRevision }),
+      prepare: (candidate) => candidate,
+      save: async (values) => {
+        saveCalls += 1;
+        // Batch A (enabled=false) exhausts all 3 attempts with conflicts
+        if (saveCalls <= 2) {
+          hostRevision = `rev-a-conflict-${saveCalls}`;
+          return false;
+        }
+        if (saveCalls === 3) {
+          thirdSaveAStarted.resolve();
+          await releaseThirdSaveA.promise;
+          hostRevision = "rev-a-conflict-3";
+          return false;
+        }
+        // Batch B (excludedDirectories=["~/Downloads"]) succeeds on top of confirmed enabled=true
+        hostRevision = "rev-b-saved";
+        hostValues = values;
+        // Host delivers the new revision while flush() is still inFlight!
+        revisionArrivedWhileInFlight = driver.isInFlight();
+        driver.onHostRevision(hostRevision, hostValues);
+        return true;
+      },
+      reload: async () => {
+        if (saveCalls === 3) {
+          hostRevision = "rev-reloaded-after-a";
+        }
+      },
+      onFlushStart: () => {
+        localSaveError = null;
+      },
+      onAutoSavingChange: (saving) => {
+        autoSaving = saving;
+      },
+      onBatchSucceeded: () => {
+        localSaveError = null;
+      },
+      onBatchFailed: () => {
+        localSaveError = "conflict";
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: dirtyPatches,
+          cloneValues: (v) => structuredClone(v),
+          applyTextPatches: applyPresetTextFieldPatches,
+        });
+      },
+    });
+
+    try {
+      // User clicks A: disable enabled (optimistic localValues.enabled = false)
+      const updaterA = (cur: TeamSettingsValues): TeamSettingsValues => ({
+        ...cur,
+        enabled: false,
+      });
+      localValues = updaterA(localValues);
+      const pA = driver.enqueue(updaterA);
+
+      await thirdSaveAStarted.promise;
+
+      // User clicks B while A's final retry is in flight: add ~/Downloads
+      const updaterB = (cur: TeamSettingsValues): TeamSettingsValues => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      });
+      localValues = updaterB(localValues);
+      assert.equal(localValues.enabled, false);
+      const pB = driver.enqueue(updaterB);
+
+      releaseThirdSaveA.resolve();
+
+      const [okA, okB] = await Promise.all([pA, pB]);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(okA, false);
+      assert.equal(okB, true);
+      assert.equal(revisionArrivedWhileInFlight, true);
+
+      // Flush settled cleanly: status is Saved (no error, not saving) AND
+      // localValues.enabled is reconciled back to confirmed host value `true`!
+      assert.equal(autoSaving, false);
+      assert.equal(localSaveError, null);
+      assert.equal(hostValues.enabled, true);
+      assert.equal(localValues.enabled, true);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+      assert.equal(driver.getLastSyncedRevision(), "rev-b-saved");
+
+      // Also verify reconcileLocalSettingsAfterQueueSettle preserves uncommitted text drafts
+      const presetId = hostValues.presets[0]!.id;
+      const withDraft = reconcileLocalSettingsAfterQueueSettle({
+        confirmedValues: hostValues,
+        pendingUpdaters: [],
+        dirtyTextPatches: [{ presetId, field: "name", value: "" }],
+        cloneValues: (v) => structuredClone(v),
+        applyTextPatches: applyPresetTextFieldPatches,
+      });
+      assert.equal(withDraft.enabled, true);
+      assert.equal(withDraft.presets[0]!.name, "");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("dispose() immediately flushes pending edit B waiting on revision fallback timer when A wrote unchanged revision (round-4 P1-1)", async () => {
+    let hostRevision = "rev-same";
+    let hostValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      autoApplyToNewTopLevelAgents: true,
+      showComposerControl: true,
+    };
+
+    const saveAStarted = createDeferred<void>();
+    const releaseSaveA = createDeferred<void>();
+    let saveCalls = 0;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hostRevision,
+      // 60s timer proves B completes via dispose() immediate drain, never waiting on timer
+      revisionWaitFallbackMs: 60_000,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hostValues, revision: hostRevision }),
+      getStoreState: () => ({ ready: false, values: null, revision: null }),
+      getLatestBaseline: () => ({ values: hostValues, revision: hostRevision }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          assert.equal(revision, "rev-same");
+          saveAStarted.resolve();
+          await releaseSaveA.promise;
+          // Same-content write: host keeps revision unchanged ("rev-same")
+          hostValues = values;
+          return true;
+        }
+        assert.equal(saveCalls, 2);
+        hostRevision = "rev-after-b";
+        hostValues = values;
+        return true;
+      },
+      reload: async () => {},
+      onReconcileConfirmed: () => {},
+    });
+
+    // A writes unchanged content; while A is in flight, B is enqueued
+    const pA = driver.enqueue((cur) => ({ ...cur }));
+    await saveAStarted.promise;
+    const pB = driver.enqueue((cur) => ({
+      ...cur,
+      showComposerControl: false,
+    }));
+    releaseSaveA.resolve();
+
+    assert.equal(await pA, true);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // A finished with unchanged revision -> driver is now waiting on fallback timer for B
+    assert.equal(driver.isInFlight(), false);
+    assert.equal(driver.isAwaitingRevision(), true);
+    assert.equal(driver.hasPending(), true);
+
+    // User leaves settings screen -> dispose() clears timer and immediately flushes B!
+    driver.dispose();
+    assert.equal(driver.isAwaitingRevision(), false);
+
+    assert.equal(await pB, true);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.equal(saveCalls, 2);
+    assert.equal(driver.hasPending(), false);
+    assert.equal(driver.isInFlight(), false);
+    assert.equal(driver.isAwaitingRevision(), false);
+    assert.equal(hostValues.showComposerControl, false);
+  });
+
+  it("prefers confirmed post-write store revision r2 over lagging hook r0 and ignores delayed intermediate r1 until r2 arrives (round-4 P1-2)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      enabled: true,
+      excludedDirectories: [],
+    };
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let storeRevision = "r0";
+    let storeValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r0Values);
+    let autoSaving = false;
+    let localSaveError: string | null = null;
+    let reconcileCalls = 0;
+
+    const thirdSaveAStarted = createDeferred<void>();
+    const releaseThirdSaveA = createDeferred<void>();
+    let saveCalls = 0;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => ({
+        ready: true,
+        values: storeValues,
+        revision: storeRevision,
+      }),
+      getLatestBaseline: (lastSynced) => {
+        if (storeRevision !== lastSynced && hookRevision === lastSynced) {
+          return { values: structuredClone(storeValues), revision: storeRevision };
+        }
+        return { values: structuredClone(hookValues), revision: hookRevision };
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        // Batch A (enabled=false) exhausts all 3 attempts with conflicts
+        if (saveCalls <= 2) {
+          return false;
+        }
+        if (saveCalls === 3) {
+          thirdSaveAStarted.resolve();
+          await releaseThirdSaveA.promise;
+          return false;
+        }
+        // Batch B saves on top of reloaded store revision r1!
+        assert.equal(revision, "r1");
+        storeValues = structuredClone(values);
+        return true;
+      },
+      reload: async () => {
+        if (saveCalls === 3) {
+          // A's post-failure reload advances store to r1 while React hook still lags at r0!
+          storeRevision = "r1";
+          storeValues = structuredClone(r1Values);
+        }
+      },
+      afterSuccess: async () => {
+        // B's afterSuccess refreshes store to r2 while React hook STILL lags at r0!
+        storeRevision = "r2";
+      },
+      onFlushStart: () => {
+        localSaveError = null;
+      },
+      onAutoSavingChange: (saving) => {
+        autoSaving = saving;
+      },
+      onBatchSucceeded: () => {
+        localSaveError = null;
+      },
+      onBatchFailed: () => {
+        localSaveError = "conflict";
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        reconcileCalls += 1;
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // User clicks A (enabled=false)
+      const updaterA = (cur: TeamSettingsValues): TeamSettingsValues => ({
+        ...cur,
+        enabled: false,
+      });
+      localValues = updaterA(localValues);
+      const pA = driver.enqueue(updaterA);
+
+      await thirdSaveAStarted.promise;
+
+      // User clicks B (add ~/Downloads) during A's final retry
+      const updaterB = (cur: TeamSettingsValues): TeamSettingsValues => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      });
+      localValues = updaterB(localValues);
+      const pB = driver.enqueue(updaterB);
+
+      releaseThirdSaveA.resolve();
+
+      const [okA, okB] = await Promise.all([pA, pB]);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(okA, false);
+      assert.equal(okB, true);
+      assert.equal(autoSaving, false);
+      assert.equal(localSaveError, null);
+      // Hook still lags at r0, but localValues MUST reflect confirmed store r2 (enabled=true + ~/Downloads), NEVER regress to r0!
+      assert.equal(hookRevision, "r0");
+      assert.equal(storeRevision, "r2");
+      assert.equal(localValues.enabled, true);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Delayed intermediate hook revision r1 arrives -> MUST NOT regress localValues back to r1!
+      const callsBeforeR1 = reconcileCalls;
+      hookRevision = "r1";
+      hookValues = structuredClone(r1Values);
+      driver.onHostRevision("r1", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Hook catches up to r2 -> clears stale guard and aligns cleanly on r2!
+      const r2Values: TeamSettingsValues = structuredClone(storeValues);
+      hookRevision = "r2";
+      hookValues = r2Values;
+      driver.onHostRevision("r2", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1 + 1);
+      assert.equal(driver.getLastSyncedRevision(), "r2");
+      assert.equal(localValues.enabled, true);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Subsequent third-party r3 update syncs normally
+      const r3Values: TeamSettingsValues = {
+        ...r2Values,
+        excludedDirectories: ["~/Downloads", "~/Temp"],
+      };
+      hookRevision = "r3";
+      hookValues = r3Values;
+      storeRevision = "r3";
+      storeValues = structuredClone(r3Values);
+      driver.onHostRevision("r3", hookValues);
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Downloads",
+        "~/Temp",
+      ]);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("gates real shared settings-store sync behind queueDriver stale revision guard across delayed r1 and multi-step r1/r2 (round-5 P1-2)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      enabled: true,
+      excludedDirectories: [],
+    };
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r0Values);
+    let reconcileCalls = 0;
+
+    // Seed real shared settings-store with initial r0 via the exact settings-screen wiring
+    syncSettingsSnapshot(r0Values, "r0");
+    assert.equal(getSettingsStoreSnapshot().revision, "r0");
+
+    const thirdSaveAStarted = createDeferred<void>();
+    const releaseThirdSaveA = createDeferred<void>();
+    let saveCalls = 0;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      getLatestBaseline: (lastSynced) => {
+        const snap = getSettingsStoreSnapshot();
+        if (
+          snap.status === "ready" &&
+          snap.revision !== null &&
+          snap.revision !== lastSynced &&
+          hookRevision === lastSynced
+        ) {
+          return { values: structuredClone(snap.values), revision: snap.revision };
+        }
+        return { values: structuredClone(hookValues), revision: hookRevision };
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        if (saveCalls <= 2) return false;
+        if (saveCalls === 3) {
+          thirdSaveAStarted.resolve();
+          await releaseThirdSaveA.promise;
+          return false;
+        }
+        if (saveCalls === 4) {
+          assert.equal(revision, "r1");
+          // Simulate afterSuccess refreshing real shared settings-store to r2
+          syncSettingsSnapshot(values, "r2");
+          return true;
+        }
+        assert.equal(revision, "r2");
+        syncSettingsSnapshot(values, "r3");
+        return true;
+      },
+      reload: async () => {
+        if (saveCalls === 3) {
+          // A's failure reload refreshes real shared settings-store to r1 while hook stays at r0
+          syncSettingsSnapshot(r1Values, "r1");
+        }
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        reconcileCalls += 1;
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // Initial mount sync (same revision r0) calls onSyncHostSnapshot once safely
+      driver.onHostRevision("r0", hookValues);
+      assert.equal(getSettingsStoreSnapshot().revision, "r0");
+
+      // A (enabled=false) fails all 3 attempts; B (add ~/Downloads) succeeds -> store becomes r2
+      const pA = driver.enqueue((cur) => ({ ...cur, enabled: false }));
+      await thirdSaveAStarted.promise;
+      const pB = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      }));
+      releaseThirdSaveA.resolve();
+
+      assert.deepEqual(await Promise.all([pA, pB]), [false, true]);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/Downloads",
+      ]);
+      assert.equal(localValues.enabled, true);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Delayed intermediate r1 arrives -> MUST NOT overwrite real shared settings-store OR localValues!
+      const callsBeforeR1 = reconcileCalls;
+      hookRevision = "r1";
+      hookValues = structuredClone(r1Values);
+      driver.onHostRevision("r1", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/Downloads",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Second write C while hook STILL lags at r1 -> uses store(r2), advances store to r3!
+      const r2Values = structuredClone(getSettingsStoreSnapshot().values);
+      const pC = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Desktop"],
+      }));
+      assert.equal(await pC, true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Downloads",
+        "~/Desktop",
+      ]);
+
+      // Delayed intermediate r2 arrives -> ALSO blocked from regressing real store(r3) or localValues!
+      const callsBeforeR2 = reconcileCalls;
+      hookRevision = "r2";
+      hookValues = r2Values;
+      driver.onHostRevision("r2", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR2);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Downloads",
+        "~/Desktop",
+      ]);
+
+      // Hook catches up to r3 -> clears stale set and syncs both shared store and local UI!
+      const r3Values = structuredClone(getSettingsStoreSnapshot().values);
+      hookRevision = "r3";
+      hookValues = r3Values;
+      driver.onHostRevision("r3", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR2 + 1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+
+      // Subsequent external r4 syncs both real shared store and local UI cleanly
+      const r4Values: TeamSettingsValues = {
+        ...r3Values,
+        excludedDirectories: ["~/Downloads", "~/Desktop", "~/Docs"],
+      };
+      hookRevision = "r4";
+      hookValues = r4Values;
+      driver.onHostRevision("r4", hookValues);
+      assert.equal(getSettingsStoreSnapshot().revision, "r4");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/Downloads",
+        "~/Desktop",
+        "~/Docs",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Downloads",
+        "~/Desktop",
+        "~/Docs",
+      ]);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("blocks BOTH delayed r1 and r2 after same-pass B (r1->r2) + C (r2->r3) while hook lags at r0 (round-6 P1-1a)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      excludedDirectories: ["~/Base"],
+    };
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+    let reconcileCalls = 0;
+
+    // Shared store is already at r1 while hook lags at r0
+    syncSettingsSnapshot(r1Values, "r1");
+
+    const saveBStarted = createDeferred<void>();
+    const releaseSaveB = createDeferred<void>();
+    let saveCalls = 0;
+    let r2ValuesSnapshot: TeamSettingsValues | null = null;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      getLatestBaseline: (lastSynced) => {
+        const snap = getSettingsStoreSnapshot();
+        if (
+          snap.status === "ready" &&
+          snap.revision !== null &&
+          snap.revision !== lastSynced &&
+          hookRevision === lastSynced
+        ) {
+          return { values: structuredClone(snap.values), revision: snap.revision };
+        }
+        return { values: structuredClone(hookValues), revision: hookRevision };
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          assert.equal(revision, "r1");
+          saveBStarted.resolve();
+          await releaseSaveB.promise;
+          r2ValuesSnapshot = structuredClone(values);
+          syncSettingsSnapshot(values, "r2");
+          return true;
+        }
+        assert.equal(saveCalls, 2);
+        assert.equal(revision, "r2");
+        syncSettingsSnapshot(values, "r3");
+        return true;
+      },
+      reload: async () => {},
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        reconcileCalls += 1;
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // Enqueue B (r1->r2), then enqueue C (r2->r3) BEFORE B finishes so both run in the SAME drain pass!
+      const pB = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      }));
+      await saveBStarted.promise;
+      const pC = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Desktop"],
+      }));
+      releaseSaveB.resolve();
+
+      assert.deepEqual(await Promise.all([pB, pC]), [true, true]);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(saveCalls, 2);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Base",
+        "~/Downloads",
+        "~/Desktop",
+      ]);
+
+      // Delayed r1 MUST be blocked
+      const callsAfterDrain = reconcileCalls;
+      hookRevision = "r1";
+      hookValues = structuredClone(r1Values);
+      driver.onHostRevision("r1", hookValues);
+      assert.equal(reconcileCalls, callsAfterDrain);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Base",
+        "~/Downloads",
+        "~/Desktop",
+      ]);
+
+      // Delayed r2 MUST ALSO be blocked
+      assert.notEqual(r2ValuesSnapshot, null);
+      hookRevision = "r2";
+      hookValues = structuredClone(r2ValuesSnapshot!);
+      driver.onHostRevision("r2", hookValues);
+      assert.equal(reconcileCalls, callsAfterDrain);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Base",
+        "~/Downloads",
+        "~/Desktop",
+      ]);
+
+      // r3 catches up -> guard clears and syncs cleanly
+      const r3Values = structuredClone(getSettingsStoreSnapshot().values);
+      hookRevision = "r3";
+      hookValues = r3Values;
+      driver.onHostRevision("r3", hookValues);
+      assert.equal(reconcileCalls, callsAfterDrain + 1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("preserves stale guard when follow-up C writes identical content (r2->r2) while hook stays at r0 (round-6 P1-1b)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      excludedDirectories: [],
+    };
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r0Values);
+    let reconcileCalls = 0;
+
+    syncSettingsSnapshot(r1Values, "r1");
+    let saveCalls = 0;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      getLatestBaseline: (lastSynced) => {
+        const snap = getSettingsStoreSnapshot();
+        if (
+          snap.status === "ready" &&
+          snap.revision !== null &&
+          snap.revision !== lastSynced &&
+          hookRevision === lastSynced
+        ) {
+          return { values: structuredClone(snap.values), revision: snap.revision };
+        }
+        return { values: structuredClone(hookValues), revision: hookRevision };
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          assert.equal(revision, "r1");
+          syncSettingsSnapshot(values, "r2");
+          return true;
+        }
+        // Same-content write C: revision remains "r2"
+        assert.equal(revision, "r2");
+        syncSettingsSnapshot(values, "r2");
+        return true;
+      },
+      reload: async () => {},
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        reconcileCalls += 1;
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // Pass 1: B advances r1 -> r2
+      const pB = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: ["~/Downloads"],
+      }));
+      assert.equal(await pB, true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      // Pass 2: C writes identical content (revision stays r2, hook still r0)
+      const pC = driver.enqueue((cur) => ({ ...cur }));
+      assert.equal(await pC, true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Delayed r1 MUST STILL be blocked (same-content C did NOT clear guard!)
+      const callsBeforeR1 = reconcileCalls;
+      hookRevision = "r1";
+      hookValues = structuredClone(r1Values);
+      driver.onHostRevision("r1", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // r2 arrives -> clears guard and syncs cleanly
+      const r2Values = structuredClone(getSettingsStoreSnapshot().values);
+      hookRevision = "r2";
+      hookValues = r2Values;
+      driver.onHostRevision("r2", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1 + 1);
+      assert.equal(driver.getLastSyncedRevision(), "r2");
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("keeps blocking delayed r1 after an independent external RPC advances shared store from r2 to r3 (round-6 P1-2)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      excludedDirectories: [],
+    };
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r0Values);
+    let reconcileCalls = 0;
+
+    syncSettingsSnapshot(r1Values, "r1");
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      getLatestBaseline: (lastSynced) => {
+        const snap = getSettingsStoreSnapshot();
+        if (
+          snap.status === "ready" &&
+          snap.revision !== null &&
+          snap.revision !== lastSynced &&
+          hookRevision === lastSynced
+        ) {
+          return { values: structuredClone(snap.values), revision: snap.revision };
+        }
+        return { values: structuredClone(hookValues), revision: hookRevision };
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        assert.equal(revision, "r1");
+        syncSettingsSnapshot(values, "r2");
+        return true;
+      },
+      reload: async () => {},
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        reconcileCalls += 1;
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // B confirms r2 while hook stays at r0
+      const pB = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: ["~/Downloads"],
+      }));
+      assert.equal(await pB, true);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      // Independent RPC (e.g., team panel Swarm toggle) advances real shared store to external r3!
+      const r3Values: TeamSettingsValues = {
+        ...getSettingsStoreSnapshot().values,
+        excludedDirectories: ["~/Downloads", "~/External"],
+      };
+      syncSettingsSnapshot(r3Values, "r3");
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+
+      // Delayed r1 arrives from hook -> MUST STILL be blocked even though store is now r3 (!== r2)!
+      const callsBeforeR1 = reconcileCalls;
+      hookRevision = "r1";
+      hookValues = structuredClone(r1Values);
+      driver.onHostRevision("r1", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/Downloads",
+        "~/External",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+
+      // Hook catches up to r3 -> clears guard and aligns both shared store and local UI to r3!
+      hookRevision = "r3";
+      hookValues = structuredClone(r3Values);
+      driver.onHostRevision("r3", hookValues);
+      assert.equal(reconcileCalls, callsBeforeR1 + 1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/Downloads",
+        "~/External",
+      ]);
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("backfills shared settings-store to r1 when hook receives r1 during write but afterSuccess RPC read fails (round-6 P2)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r0Values);
+
+    syncSettingsSnapshot(r0Values, "r0");
+    assert.equal(getSettingsStoreSnapshot().revision, "r0");
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        assert.equal(revision, "r0");
+        // Host delivers r1 to React hook while write is still inFlight
+        hookRevision = "r1";
+        hookValues = structuredClone(values);
+        driver.onHostRevision("r1", hookValues);
+        return true;
+      },
+      reload: async () => {},
+      afterSuccess: async () => {
+        // Simulate transient RPC refresh failure: shared settings-store stays stuck at r0!
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      const ok = await driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: ["~/Downloads"],
+      }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      // Settlement adopted hook(r1) and backfilled shared settings-store from r0 -> r1!
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/Downloads",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, ["~/Downloads"]);
+      assert.equal(driver.getLastSyncedRevision(), "r1");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("never uses blocked stale hook r1 as CAS baseline when C waits in write queue and screen unmounts (round-7 P1-1)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      excludedDirectories: ["~/Base"],
+    };
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    syncSettingsSnapshot(r1Values, "r1");
+
+    const saveRevisions: (string | null)[] = [];
+    let cAttempts = 0;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      // Mirrors settings-screen.tsx resolveConfirmedBaseline with guard
+      getLatestBaseline: (
+        lastSynced: string | null,
+        guard?: SettingsSaveQueueRevisionGuard,
+      ) => {
+        const snap = getSettingsStoreSnapshot();
+        const storeReadyAndFresh =
+          snap.status === "ready" &&
+          snap.revision !== null &&
+          !guard?.stalePreWriteRevisions.has(snap.revision);
+        if (storeReadyAndFresh) {
+          const hookIsKnownStale =
+            hookRevision !== null &&
+            Boolean(guard?.stalePreWriteRevisions.has(hookRevision));
+          const storeIsConfirmedAhead =
+            guard?.confirmedStoreRevision != null &&
+            snap.revision === guard.confirmedStoreRevision &&
+            hookRevision !== guard.confirmedStoreRevision;
+          const storeAdvancedWhileHookUnchanged =
+            snap.revision !== lastSynced && hookRevision === lastSynced;
+          if (
+            hookIsKnownStale ||
+            storeIsConfirmedAhead ||
+            storeAdvancedWhileHookUnchanged
+          ) {
+            return {
+              values: structuredClone(snap.values),
+              revision: snap.revision,
+            };
+          }
+        }
+        return { values: structuredClone(hookValues), revision: hookRevision };
+      },
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        saveRevisions.push(revision);
+        if (saveRevisions.length === 1) {
+          // Batch B: r1 -> r2
+          assert.equal(revision, "r1");
+          syncSettingsSnapshot(values, "r2");
+          return true;
+        }
+        cAttempts += 1;
+        if (cAttempts === 1) {
+          // C attempt 1 MUST use r2 (NEVER stale hook r1); simulate CAS conflict against external r3
+          assert.equal(revision, "r2");
+          return false;
+        }
+        // C retry MUST use r3 (NEVER stale hook r1) and succeed -> r4
+        assert.equal(revision, "r3");
+        syncSettingsSnapshot(values, "r4");
+        return true;
+      },
+      reload: async () => {
+        // External write moved server to r3 while hook remains stuck at stale r1
+        const r3Values: TeamSettingsValues = {
+          ...getSettingsStoreSnapshot().values,
+          excludedDirectories: [
+            ...getSettingsStoreSnapshot().values.excludedDirectories,
+            "~/External",
+          ],
+        };
+        syncSettingsSnapshot(r3Values, "r3");
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: () => {},
+    });
+
+    try {
+      // Step 1: B confirms r2 while hook lags at r0 -> guard holds stale={"r1"}, confirmed="r2"
+      const okB = await driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      }));
+      assert.equal(okB, true);
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      // Step 2: Occupy shared write queue (e.g., concurrent panel write)
+      const releaseExternalQueue = createDeferred<void>();
+      const externalQueueEntered = createDeferred<void>();
+      const externalQueuePromise = enqueueTeamSettingsWrite(async () => {
+        externalQueueEntered.resolve();
+        await releaseExternalQueue.promise;
+      });
+      await externalQueueEntered.promise;
+
+      // Step 3: Enqueue C (waits in shared write queue with inFlight = true)
+      const pC = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Desktop"],
+      }));
+      assert.equal(driver.isInFlight(), true);
+
+      // Step 4: Delayed stale r1 arrives while inFlight === true (lastSynced stays "r0", hook becomes "r1")
+      hookRevision = "r1";
+      hookValues = structuredClone(r1Values);
+      driver.onHostRevision("r1", hookValues);
+      assert.equal(driver.getLastSyncedRevision(), "r0");
+
+      // Step 5: User leaves settings screen (dispose) while C is still queued
+      driver.dispose();
+
+      // Step 6: Release shared write queue -> C must use r2, conflict-retry on r3, and succeed!
+      releaseExternalQueue.resolve();
+      await externalQueuePromise;
+      const okC = await pC;
+
+      assert.equal(okC, true);
+      assert.deepEqual(saveRevisions, ["r1", "r2", "r3"]);
+      assert.equal(getSettingsStoreSnapshot().revision, "r4");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/Base",
+        "~/Downloads",
+        "~/External",
+        "~/Desktop",
+      ]);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("does not overwrite hook(r2) with stale store(r0) when post-write refreshTeamSettings RPC fails (round-7 P1-2)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/OldR0"],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/CurrentR1"],
+    };
+
+    // Bind real settings store with a client whose settings read RPC fails
+    const mockClient = {
+      rpc: async () => {
+        throw new Error("transient RPC read failure");
+      },
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+
+    // Real shared store is stuck behind at r0 while hook is at r1
+    syncSettingsSnapshot(r0Values, "r0");
+    assert.equal(getSettingsStoreSnapshot().revision, "r0");
+
+    let hookRevision = "r1";
+    let hookValues: TeamSettingsValues = structuredClone(r1Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        assert.equal(revision, "r1");
+        // Host confirms r2 to React hook
+        hookRevision = "r2";
+        hookValues = structuredClone(values);
+        driver.onHostRevision("r2", hookValues);
+        return true;
+      },
+      reload: async () => {},
+      // Exact settings-screen.tsx afterSuccess contract using real refreshTeamSettings()
+      afterSuccess: async () => {
+        const beforeVersion = getSettingsStoreReadyVersion();
+        const snap = await refreshTeamSettings();
+        return (
+          snap.status === "ready" &&
+          getSettingsStoreReadyVersion() !== beforeVersion
+        );
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      const ok = await driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/NewR2"],
+      }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      // Must adopt hook(r2) and backfill real shared store from r0 -> r2 (NEVER regress to r0!)
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/CurrentR1",
+        "~/NewR2",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/CurrentR1",
+        "~/NewR2",
+      ]);
+      assert.equal(driver.getLastSyncedRevision(), "r2");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("allows RPC-confirmed content-hash reuse of r1 both directly and after conflict reload when another client reverts content (round-8 P1-1)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...r0Values,
+      excludedDirectories: ["~/Base"],
+    };
+
+    // Host server state (content-hash revision model: reverting content reuses "r1")
+    let hostServerValues: TeamSettingsValues = structuredClone(r1Values);
+    let hostServerRevision = "r1";
+
+    const mockClient = {
+      rpc: async () => ({
+        status: "ready",
+        revision: hostServerRevision,
+        values: structuredClone(hostServerValues),
+      }),
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+
+    // Seed store via live RPC read at r1
+    const initialRead = await readFreshTeamSettings();
+    assert.equal(initialRead.ok, true);
+    assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    const saveRevisions: (string | null)[] = [];
+
+    const createDriver = () =>
+      createSettingsSaveQueueDriver({
+        initialRevision: hookRevision,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookValues, revision: hookRevision }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+          };
+        },
+        getLatestBaseline: (
+          lastSynced: string | null,
+          guard?: SettingsSaveQueueRevisionGuard,
+        ) => {
+          const snap = getSettingsStoreSnapshot();
+          const storeReadyAndFresh =
+            snap.status === "ready" &&
+            snap.revision !== null &&
+            (snap.source === "rpc" ||
+              !guard?.stalePreWriteRevisions.has(snap.revision));
+          if (storeReadyAndFresh) {
+            const hookIsKnownStale =
+              hookRevision !== null &&
+              Boolean(guard?.stalePreWriteRevisions.has(hookRevision));
+            const storeIsConfirmedAhead =
+              guard?.confirmedStoreRevision != null &&
+              snap.revision === guard.confirmedStoreRevision &&
+              hookRevision !== guard.confirmedStoreRevision;
+            const storeAdvancedWhileHookUnchanged =
+              snap.revision !== lastSynced && hookRevision === lastSynced;
+            if (
+              hookIsKnownStale ||
+              storeIsConfirmedAhead ||
+              storeAdvancedWhileHookUnchanged
+            ) {
+              return {
+                values: structuredClone(snap.values),
+                revision: snap.revision,
+              };
+            }
+          }
+          return {
+            values: structuredClone(hookValues),
+            revision: hookRevision,
+          };
+        },
+        prepare: (candidate) => candidate,
+        save: async (values, revision) => {
+          saveRevisions.push(revision);
+          if (revision !== hostServerRevision) {
+            return false;
+          }
+          hostServerValues = structuredClone(values);
+          hostServerRevision =
+            values.excludedDirectories.length === 1 &&
+            values.excludedDirectories[0] === "~/Base"
+              ? "r1"
+              : `r${saveRevisions.length + 1}`;
+          return true;
+        },
+        reload: async () => readFreshTeamSettings(),
+        afterSuccess: async () => readFreshTeamSettings(),
+        onSyncHostSnapshot: (values, revision) => {
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: () => {},
+      });
+
+    // Sub-case A: B moves r1 -> r2, external client reverts host back to r1 and
+    // shared store reads r1 via live RPC (source="rpc"), then screen unmounts and C writes.
+    const driverA = createDriver();
+    try {
+      const okB = await driverA.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      }));
+      assert.equal(okB, true);
+      assert.equal(hostServerRevision, "r2");
+      assert.equal(driverA.getRevisionGuard().stalePreWriteRevisions.has("r1"), true);
+
+      // Another client reverts host back to r1 content, and RPC read refreshes shared store
+      hostServerValues = structuredClone(r1Values);
+      hostServerRevision = "r1";
+      const revertedRead = await readFreshTeamSettings();
+      assert.equal(revertedRead.ok, true);
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+      // Unmount settings screen and enqueue C: must directly CAS against RPC-confirmed r1!
+      driverA.dispose();
+      const okC = await driverA.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Desktop"],
+      }));
+      assert.equal(okC, true);
+      assert.equal(saveRevisions.at(-1), "r1");
+      assert.deepEqual(hostServerValues.excludedDirectories, [
+        "~/Base",
+        "~/Desktop",
+      ]);
+    } finally {
+      driverA.dispose();
+    }
+
+    // Sub-case B: B writes r1 -> r2 (store stays at r2), external client reverts host to r1
+    // WITHOUT pre-updating store -> C hits CAS conflict on r2 -> reload() reads r1 via RPC
+    // -> retry directly uses r1 and succeeds!
+    hostServerValues = structuredClone(r1Values);
+    hostServerRevision = "r1";
+    await readFreshTeamSettings();
+    saveRevisions.length = 0;
+
+    const driverB = createDriver();
+    try {
+      const okB = await driverB.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/Downloads"],
+      }));
+      assert.equal(okB, true);
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      // External client reverts host to r1 silently (shared store still has r2)
+      hostServerValues = structuredClone(r1Values);
+      hostServerRevision = "r1";
+
+      driverB.dispose();
+      const okC = await driverB.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/AfterConflict"],
+      }));
+      assert.equal(okC, true);
+      assert.deepEqual(saveRevisions, ["r1", "r2", "r1"]);
+      assert.deepEqual(hostServerValues.excludedDirectories, [
+        "~/Base",
+        "~/AfterConflict",
+      ]);
+    } finally {
+      driverB.dispose();
+    }
+  });
+
+  it("ignores concurrent syncSettingsSnapshot(r0) while in-flight readFreshTeamSettings fails and adopts hook(r2) (round-8 P1-2)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/StaleR0"],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/CurrentR1"],
+    };
+
+    const readStarted = createDeferred<void>();
+    const failRead = createDeferred<never>();
+    // Ignore initial bindSettingsStore fire-and-forget read, gate the post-write read
+    let rpcCallCount = 0;
+    const mockClient = {
+      rpc: async () => {
+        rpcCallCount += 1;
+        if (rpcCallCount === 1) {
+          return {
+            status: "ready",
+            revision: "r0",
+            values: structuredClone(r0Values),
+          };
+        }
+        readStarted.resolve();
+        return failRead.promise;
+      },
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.equal(getSettingsStoreSnapshot().revision, "r0");
+    const initialRpcSeq = getSettingsStoreSnapshot().rpcConfirmedSeq;
+
+    let hookRevision = "r1";
+    let hookValues: TeamSettingsValues = structuredClone(r1Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+    let afterSuccessOutcome: { readonly ok: boolean } | null = null;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          rpcIssuedSeq: getSettingsStoreRpcReadSeq(),
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        assert.equal(revision, "r1");
+        hookRevision = "r2";
+        hookValues = structuredClone(values);
+        driver.onHostRevision("r2", hookValues);
+        return true;
+      },
+      reload: async () => readFreshTeamSettings(),
+      afterSuccess: async () => {
+        const res = await readFreshTeamSettings();
+        afterSuccessOutcome = res;
+        return res;
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      const savePromise = driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/SavedR2"],
+      }));
+
+      // Wait until post-write readFreshTeamSettings() RPC is in flight
+      await readStarted.promise;
+
+      // Another entry concurrently pushes stale r0 via syncSettingsSnapshot!
+      // Same-revision sync preserves prior RPC evidence without bumping rpcConfirmedSeq,
+      // and must NOT fool afterSuccess or the post-write watermark.
+      syncSettingsSnapshot(r0Values, "r0");
+      assert.equal(getSettingsStoreSnapshot().revision, "r0");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+      assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, initialRpcSeq);
+
+      // Now the in-flight RPC read fails
+      failRead.reject(new Error("RPC timeout after concurrent sync"));
+
+      const ok = await savePromise;
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      assert.deepEqual(afterSuccessOutcome, { ok: false });
+      // Must NOT trust stale r0; must adopt hook(r2) and backfill real shared store to r2!
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/CurrentR1",
+        "~/SavedR2",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/CurrentR1",
+        "~/SavedR2",
+      ]);
+      assert.equal(driver.getLastSyncedRevision(), "r2");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("keeps RPC-confirmed same-revision r1 snapshot as authoritative and never regresses to delayed hook(r2) (round-9 P1-1)", async () => {
+    const r0Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: [],
+    };
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/RevertedR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/DelayedHookR2"],
+    };
+
+    const mockClient = {
+      rpc: async () => ({
+        status: "ready",
+        revision: "r1",
+        values: structuredClone(r1Values),
+      }),
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+
+    // Host has reverted to r1; live RPC read confirms r1
+    const preRead = await readFreshTeamSettings();
+    assert.equal(preRead.ok, true);
+    assert.equal(getSettingsStoreSnapshot().revision, "r1");
+
+    let hookRevision = "r0";
+    let hookValues: TeamSettingsValues = structuredClone(r0Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+    const syncedSnapshots: Array<{ revision: string | null; dirs: string[] }> = [];
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(getSettingsStoreSnapshot().values),
+        revision: getSettingsStoreSnapshot().revision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (_values, revision) => {
+        assert.equal(revision, "r1");
+        // Delayed hook notification for stale r2 arrives while C's same-content
+        // write against r1 is in flight!
+        hookRevision = "r2";
+        hookValues = structuredClone(r2Values);
+        driver.onHostRevision("r2", hookValues);
+        return true;
+      },
+      reload: async () => readFreshTeamSettings(),
+      afterSuccess: async () => readFreshTeamSettings(),
+      onSyncHostSnapshot: (values, revision) => {
+        syncedSnapshots.push({
+          revision,
+          dirs: [...values.excludedDirectories],
+        });
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // C writes back the exact same r1 content -> post-write RPC confirms r1
+      const ok = await driver.enqueue(() => structuredClone(r1Values));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      // Shared store and local UI must both stay at authoritative RPC r1
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+      assert.deepEqual(getSettingsStoreSnapshot().values.excludedDirectories, [
+        "~/RevertedR1",
+      ]);
+      assert.deepEqual(localValues.excludedDirectories, ["~/RevertedR1"]);
+      // Delayed hook(r2) must NEVER have been written back to shared store
+      assert.equal(
+        syncedSnapshots.some((s) => s.revision === "r2"),
+        false,
+      );
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, "r1");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("preserves newer RPC-confirmed external r3 when an earlier post-write RPC is superseded and never overwrites store with older hook(r2) (round-9 P1-2)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/SavedR2"],
+    };
+    const r3Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/ExternalR3"],
+    };
+
+    // --- Sub-case A: seq=1 hangs, seq=2 resolves r3 first, then seq=1 resolves r2 ---
+    {
+      const seq1Gate = createDeferred<{
+        status: "ready";
+        revision: string;
+        values: TeamSettingsValues;
+      }>();
+      const seq2Gate = createDeferred<{
+        status: "ready";
+        revision: string;
+        values: TeamSettingsValues;
+      }>();
+      let rpcCall = 0;
+
+      const mockClient = {
+        rpc: async () => {
+          rpcCall += 1;
+          if (rpcCall === 1) {
+            return {
+              status: "ready",
+              revision: "r1",
+              values: structuredClone(r1Values),
+            };
+          }
+          if (rpcCall === 2) {
+            return seq1Gate.promise;
+          }
+          return seq2Gate.promise;
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      let hookRevision = "r1";
+      let hookValues: TeamSettingsValues = structuredClone(r1Values);
+      let localValues: TeamSettingsValues = structuredClone(r1Values);
+      let seq1Result: Awaited<ReturnType<typeof readFreshTeamSettings>> | null =
+        null;
+      const syncedRevisions: Array<string | null> = [];
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRevision,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookValues, revision: hookRevision }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+            rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookValues),
+          revision: hookRevision,
+        }),
+        prepare: (candidate) => candidate,
+        save: async (values, revision) => {
+          assert.equal(revision, "r1");
+          hookRevision = "r2";
+          hookValues = structuredClone(values);
+          driver.onHostRevision("r2", hookValues);
+          return true;
+        },
+        reload: async () => readFreshTeamSettings(),
+        afterSuccess: async () => {
+          const res = await readFreshTeamSettings();
+          seq1Result = res;
+          return res;
+        },
+        onSyncHostSnapshot: (values, revision) => {
+          syncedRevisions.push(revision);
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localValues = reconcileLocalSettingsAfterQueueSettle({
+            confirmedValues,
+            pendingUpdaters: driver.getPendingUpdaters(),
+            dirtyTextPatches: [],
+            cloneValues: (v) => structuredClone(v),
+          });
+        },
+      });
+
+      try {
+        const savePromise = driver.enqueue(() => structuredClone(r2Values));
+        // Wait until seq=1 RPC read has been dispatched
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        assert.equal(rpcCall, 2);
+
+        // Another RPC read (seq=2) starts and returns external r3 BEFORE seq=1 finishes
+        const seq2Promise = readFreshTeamSettings();
+        seq2Gate.resolve({
+          status: "ready",
+          revision: "r3",
+          values: structuredClone(r3Values),
+        });
+        const seq2Res = await seq2Promise;
+        assert.equal(seq2Res.ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+
+        // Now seq=1 returns stale r2 -> must return r3, NOT { ok: false }!
+        seq1Gate.resolve({
+          status: "ready",
+          revision: "r2",
+          values: structuredClone(r2Values),
+        });
+        const ok = await savePromise;
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        assert.equal(ok, true);
+        const resolvedSeq1 = seq1Result as Awaited<
+          ReturnType<typeof readFreshTeamSettings>
+        > | null;
+        assert.equal(resolvedSeq1?.ok, true);
+        if (resolvedSeq1?.ok) {
+          assert.equal(resolvedSeq1.revision, "r3");
+          assert.deepEqual(resolvedSeq1.values, r3Values);
+          assert.equal(
+            resolvedSeq1.rpcConfirmedSeq,
+            getSettingsStoreSnapshot().rpcConfirmedSeq,
+          );
+        }
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+        assert.deepEqual(
+          getSettingsStoreSnapshot().values.excludedDirectories,
+          ["~/ExternalR3"],
+        );
+        assert.deepEqual(localValues.excludedDirectories, ["~/ExternalR3"]);
+        assert.equal(syncedRevisions.includes("r2"), false);
+      } finally {
+        driver.dispose();
+      }
+    }
+
+    // --- Sub-case B & C: seq=1 throws after seq=2 already resolved r3, AND seq=1 finishes while seq=2 is still in flight ---
+    {
+      const callGates = [
+        createDeferred<{
+          status: "ready";
+          revision: string;
+          values: TeamSettingsValues;
+        }>(),
+        createDeferred<{
+          status: "ready";
+          revision: string;
+          values: TeamSettingsValues;
+        }>(),
+        createDeferred<{
+          status: "ready";
+          revision: string;
+          values: TeamSettingsValues;
+        }>(),
+        createDeferred<{
+          status: "ready";
+          revision: string;
+          values: TeamSettingsValues;
+        }>(),
+      ];
+      let callIdx = 0;
+
+      const mockClient = {
+        rpc: async () => {
+          const idx = callIdx;
+          callIdx += 1;
+          if (idx === 0) {
+            return {
+              status: "ready",
+              revision: "r1",
+              values: structuredClone(r1Values),
+            };
+          }
+          return callGates[idx - 1]!.promise;
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      // Sub-case B: seq=1 rejects after seq=2 already resolved r3
+      const p1 = readFreshTeamSettings();
+      const p2 = readFreshTeamSettings();
+      callGates[1]!.resolve({
+        status: "ready",
+        revision: "r3",
+        values: structuredClone(r3Values),
+      });
+      await p2;
+      callGates[0]!.reject(new Error("late seq=1 network error"));
+      const res1 = await p1;
+      assert.equal(res1.ok, true);
+      if (res1.ok) {
+        assert.equal(res1.revision, "r3");
+        assert.deepEqual(res1.values, r3Values);
+        assert.equal(
+          res1.rpcConfirmedSeq,
+          getSettingsStoreSnapshot().rpcConfirmedSeq,
+        );
+      }
+
+      // Sub-case C: seq=3 finishes/throws while seq=4 is STILL in flight, then seq=4 resolves r3
+      const p3 = readFreshTeamSettings();
+      const p4 = readFreshTeamSettings();
+      callGates[2]!.reject(new Error("seq=3 failed while seq=4 in flight"));
+      // p3 should wait for in-flight p4 rather than immediately failing
+      callGates[3]!.resolve({
+        status: "ready",
+        revision: "r3",
+        values: structuredClone(r3Values),
+      });
+      const [res3, res4] = await Promise.all([p3, p4]);
+      assert.equal(res4.ok, true);
+      assert.equal(res3.ok, true);
+      if (res4.ok && res3.ok) {
+        assert.equal(res4.revision, "r3");
+        assert.deepEqual(res4.values, r3Values);
+        assert.equal(res3.revision, "r3");
+        assert.deepEqual(res3.values, r3Values);
+        assert.equal(res3.rpcConfirmedSeq, res4.rpcConfirmedSeq);
+      }
+    }
+
+    // --- Sub-case D: Driver finally depth-of-defense against newer RPC in store ---
+    {
+      let hostRev = "r1";
+      let hostVals = structuredClone(r1Values);
+      let localVals = structuredClone(r1Values);
+      const syncedRevs: Array<string | null> = [];
+      let rpcCall = 0;
+
+      const mockClient = {
+        rpc: async () => {
+          rpcCall += 1;
+          if (rpcCall === 1) {
+            return {
+              status: "ready",
+              revision: "r1",
+              values: structuredClone(r1Values),
+            };
+          }
+          return {
+            status: "ready",
+            revision: "r3",
+            values: structuredClone(r3Values),
+          };
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hostRev,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hostVals, revision: hostRev }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+            rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hostVals),
+          revision: hostRev,
+        }),
+        prepare: (candidate) => candidate,
+        save: async (values) => {
+          hostRev = "r2";
+          hostVals = structuredClone(values);
+          driver.onHostRevision("r2", hostVals);
+          return true;
+        },
+        reload: async () => {},
+        // Simulate a concurrent live RPC moving store to r3 while afterSuccess itself returns { ok: false }
+        afterSuccess: async () => {
+          await readFreshTeamSettings();
+          return { ok: false } as const;
+        },
+        onSyncHostSnapshot: (values, revision) => {
+          syncedRevs.push(revision);
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localVals = structuredClone(confirmedValues);
+        },
+      });
+
+      try {
+        const ok = await driver.enqueue(() => structuredClone(r2Values));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        assert.equal(ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+        assert.deepEqual(localVals.excludedDirectories, ["~/ExternalR3"]);
+        assert.equal(syncedRevs.includes("r2"), false);
+      } finally {
+        driver.dispose();
+      }
+    }
+  });
+
+  it("does not mistake pre-retry reload(r2) or mid-write baseline pre-read for a newer post-write RPC snapshot when post-write RPC fails (round-10 P1-1)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/ConflictR2"],
+    };
+
+    // --- Sub-case A: CAS conflict on r1 -> reload() reads r2 -> retry based on r2 writes r3 (hook=r3) -> post-write RPC fails ---
+    {
+      let rpcCall = 0;
+      const mockClient = {
+        rpc: async () => {
+          rpcCall += 1;
+          if (rpcCall === 1) {
+            return {
+              status: "ready",
+              revision: "r1",
+              values: structuredClone(r1Values),
+            };
+          }
+          if (rpcCall === 2) {
+            // reload() before retry 2 reads r2 and increments rpcConfirmedSeq
+            return {
+              status: "ready",
+              revision: "r2",
+              values: structuredClone(r2Values),
+            };
+          }
+          // post-write readFreshTeamSettings() fails
+          throw new Error("post-write RPC failed after retry success");
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+
+      let hookRevision = "r1";
+      let hookValues: TeamSettingsValues = structuredClone(r1Values);
+      let localValues: TeamSettingsValues = structuredClone(r1Values);
+      let saveAttempt = 0;
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRevision,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookValues, revision: hookRevision }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+            rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookValues),
+          revision: hookRevision,
+        }),
+        prepare: (candidate) => candidate,
+        save: async (values, revision) => {
+          saveAttempt += 1;
+          if (saveAttempt === 1) {
+            assert.equal(revision, "r1");
+            return false; // CAS conflict
+          }
+          assert.equal(revision, "r2");
+          hookRevision = "r3";
+          hookValues = structuredClone(values);
+          driver.onHostRevision("r3", hookValues);
+          return true;
+        },
+        reload: async () => readFreshTeamSettings(),
+        afterSuccess: async () => readFreshTeamSettings(),
+        onSyncHostSnapshot: (values, revision) => {
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localValues = reconcileLocalSettingsAfterQueueSettle({
+            confirmedValues,
+            pendingUpdaters: driver.getPendingUpdaters(),
+            dirtyTextPatches: [],
+            cloneValues: (v) => structuredClone(v),
+          });
+        },
+      });
+
+      try {
+        const ok = await driver.enqueue((cur) => ({
+          ...cur,
+          excludedDirectories: [...cur.excludedDirectories, "~/AddedOnR3"],
+        }));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        assert.equal(ok, true);
+        assert.equal(saveAttempt, 2);
+        // Must adopt hook(r3) and update shared store + local UI to r3, NOT regress to reload(r2)
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+        assert.deepEqual(
+          getSettingsStoreSnapshot().values.excludedDirectories,
+          ["~/ConflictR2", "~/AddedOnR3"],
+        );
+        assert.deepEqual(localValues.excludedDirectories, [
+          "~/ConflictR2",
+          "~/AddedOnR3",
+        ]);
+        assert.equal(driver.getLastSyncedRevision(), "r3");
+      } finally {
+        driver.dispose();
+      }
+    }
+
+    // --- Sub-case B: mid-write concurrent RPC pre-reads stale baseline r2 during save -> save writes r3 (hook=r3) -> post-write RPC fails ---
+    {
+      let rpcCall = 0;
+      const mockClient = {
+        rpc: async () => {
+          rpcCall += 1;
+          if (rpcCall === 1 || rpcCall === 2) {
+            // Initial read + mid-write concurrent pre-read of baseline r2
+            return {
+              status: "ready",
+              revision: "r2",
+              values: structuredClone(r2Values),
+            };
+          }
+          throw new Error("post-write RPC failed after mid-write baseline read");
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      let hookRevision = "r2";
+      let hookValues: TeamSettingsValues = structuredClone(r2Values);
+      let localValues: TeamSettingsValues = structuredClone(r2Values);
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRevision,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookValues, revision: hookRevision }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+            rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookValues),
+          revision: hookRevision,
+        }),
+        prepare: (candidate) => candidate,
+        save: async (values, revision) => {
+          assert.equal(revision, "r2");
+          // Mid-write concurrent RPC pre-reads stale baseline r2 (bumping rpcConfirmedSeq)
+          await readFreshTeamSettings();
+          hookRevision = "r3";
+          hookValues = structuredClone(values);
+          driver.onHostRevision("r3", hookValues);
+          return true;
+        },
+        reload: async () => readFreshTeamSettings(),
+        afterSuccess: async () => readFreshTeamSettings(),
+        onSyncHostSnapshot: (values, revision) => {
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localValues = reconcileLocalSettingsAfterQueueSettle({
+            confirmedValues,
+            pendingUpdaters: driver.getPendingUpdaters(),
+            dirtyTextPatches: [],
+            cloneValues: (v) => structuredClone(v),
+          });
+        },
+      });
+
+      try {
+        const ok = await driver.enqueue((cur) => ({
+          ...cur,
+          excludedDirectories: [...cur.excludedDirectories, "~/MidWriteR3"],
+        }));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        assert.equal(ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+        assert.deepEqual(
+          getSettingsStoreSnapshot().values.excludedDirectories,
+          ["~/ConflictR2", "~/MidWriteR3"],
+        );
+        assert.deepEqual(localValues.excludedDirectories, [
+          "~/ConflictR2",
+          "~/MidWriteR3",
+        ]);
+      } finally {
+        driver.dispose();
+      }
+    }
+  });
+
+  it("checks newer RPC snapshot watermark before post-queue reconciliation so external r3 never regresses to post-write r2 (round-10 P1-2)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/SavedR2"],
+    };
+    const r3Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/ExternalR3"],
+    };
+
+    // --- Sub-case A: post-write RPC confirms r2 (seq=N), then before finally settles both independent RPC (seq=N+1) and hook converge to r3 ---
+    {
+      let rpcCall = 0;
+      const mockClient = {
+        rpc: async () => {
+          rpcCall += 1;
+          if (rpcCall === 1) {
+            return {
+              status: "ready",
+              revision: "r1",
+              values: structuredClone(r1Values),
+            };
+          }
+          if (rpcCall === 2) {
+            return {
+              status: "ready",
+              revision: "r2",
+              values: structuredClone(r2Values),
+            };
+          }
+          return {
+            status: "ready",
+            revision: "r3",
+            values: structuredClone(r3Values),
+          };
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      let hookRevision = "r1";
+      let hookValues: TeamSettingsValues = structuredClone(r1Values);
+      let localValues: TeamSettingsValues = structuredClone(r1Values);
+      const syncedRevs: Array<string | null> = [];
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRevision,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookValues, revision: hookRevision }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+            rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookValues),
+          revision: hookRevision,
+        }),
+        prepare: (candidate) => candidate,
+        save: async (_values, revision) => {
+          assert.equal(revision, "r1");
+          return true;
+        },
+        reload: async () => readFreshTeamSettings(),
+        afterSuccess: async () => {
+          // Post-write RPC confirms r2 (seq=N)
+          const postWriteRes = await readFreshTeamSettings();
+          assert.equal(postWriteRes.ok, true);
+          if (postWriteRes.ok) {
+            assert.equal(postWriteRes.revision, "r2");
+          }
+          // Before finally settles, an independent RPC confirms external r3 (seq=N+1)
+          // AND host hook also updates to r3!
+          const extRes = await readFreshTeamSettings();
+          assert.equal(extRes.ok, true);
+          hookRevision = "r3";
+          hookValues = structuredClone(r3Values);
+          driver.onHostRevision("r3", hookValues);
+          // Return the earlier post-write snapshot r2
+          return postWriteRes;
+        },
+        onSyncHostSnapshot: (values, revision) => {
+          syncedRevs.push(revision);
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localValues = reconcileLocalSettingsAfterQueueSettle({
+            confirmedValues,
+            pendingUpdaters: driver.getPendingUpdaters(),
+            dirtyTextPatches: [],
+            cloneValues: (v) => structuredClone(v),
+          });
+        },
+      });
+
+      try {
+        const ok = await driver.enqueue(() => structuredClone(r2Values));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        assert.equal(ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+        assert.deepEqual(localValues.excludedDirectories, ["~/ExternalR3"]);
+        assert.equal(driver.getLastSyncedRevision(), "r3");
+        assert.equal(driver.getRevisionGuard().confirmedStoreRevision, null);
+        assert.equal(syncedRevs.includes("r2"), false);
+      } finally {
+        driver.dispose();
+      }
+    }
+
+    // --- Sub-case B: independent RPC confirms external r3 (seq=N+1), while hook still lags at r2 ---
+    {
+      let rpcCall = 0;
+      const mockClient = {
+        rpc: async () => {
+          rpcCall += 1;
+          if (rpcCall === 1) {
+            return {
+              status: "ready",
+              revision: "r1",
+              values: structuredClone(r1Values),
+            };
+          }
+          if (rpcCall === 2) {
+            return {
+              status: "ready",
+              revision: "r2",
+              values: structuredClone(r2Values),
+            };
+          }
+          return {
+            status: "ready",
+            revision: "r3",
+            values: structuredClone(r3Values),
+          };
+        },
+      } as unknown as PluginClientContext;
+      bindSettingsStore(mockClient);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      let hookRevision = "r1";
+      let hookValues: TeamSettingsValues = structuredClone(r1Values);
+      let localValues: TeamSettingsValues = structuredClone(r1Values);
+      const syncedRevs: Array<string | null> = [];
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRevision,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookValues, revision: hookRevision }),
+        getStoreState: () => {
+          const snap = getSettingsStoreSnapshot();
+          return {
+            ready: snap.status === "ready",
+            values: snap.status === "ready" ? snap.values : null,
+            revision: snap.status === "ready" ? snap.revision : null,
+            source: snap.source,
+            rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookValues),
+          revision: hookRevision,
+        }),
+        prepare: (candidate) => candidate,
+        save: async (values, revision) => {
+          assert.equal(revision, "r1");
+          hookRevision = "r2";
+          hookValues = structuredClone(values);
+          driver.onHostRevision("r2", hookValues);
+          return true;
+        },
+        reload: async () => readFreshTeamSettings(),
+        afterSuccess: async () => {
+          const postWriteRes = await readFreshTeamSettings();
+          // Independent RPC reads external r3 while hook stays at r2
+          await readFreshTeamSettings();
+          return postWriteRes;
+        },
+        onSyncHostSnapshot: (values, revision) => {
+          syncedRevs.push(revision);
+          if (revision !== null) {
+            syncSettingsSnapshot(values, revision);
+          }
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localValues = reconcileLocalSettingsAfterQueueSettle({
+            confirmedValues,
+            pendingUpdaters: driver.getPendingUpdaters(),
+            dirtyTextPatches: [],
+            cloneValues: (v) => structuredClone(v),
+          });
+        },
+      });
+
+      try {
+        const ok = await driver.enqueue(() => structuredClone(r2Values));
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+        assert.equal(ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r3");
+        assert.deepEqual(localValues.excludedDirectories, ["~/ExternalR3"]);
+        // Must mark only lagging hook "r2", never unarrived "r3", and keep confirmedStoreRevision = "r3"
+        assert.equal(driver.getLastSyncedRevision(), "r2");
+        assert.equal(driver.getRevisionGuard().confirmedStoreRevision, "r3");
+        assert.equal(syncedRevs.includes("r2"), false);
+      } finally {
+        driver.dispose();
+      }
+    }
+  });
+
+  it("linearizes post-write watermark by rpcIssuedSeq so a pre-write RPC resolving after CAS write is never mistaken for post-write confirmation (round-11 P1-1)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/PreWriteStaleR2"],
+    };
+
+    const preWriteReadGate = createDeferred<{
+      status: "ready";
+      revision: string;
+      values: TeamSettingsValues;
+    }>();
+
+    let rpcCall = 0;
+    const mockClient = {
+      rpc: async () => {
+        rpcCall += 1;
+        if (rpcCall === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (rpcCall === 2) {
+          // Independent RPC issued BEFORE save(), suspended until after save() returns
+          return preWriteReadGate.promise;
+        }
+        // Post-write readFreshTeamSettings() fails
+        throw new Error("post-write RPC failed");
+      },
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    assert.equal(getSettingsStoreSnapshot().revision, "r1");
+
+    // Issue independent RPC BEFORE CAS write (increments rpcReadSeq to 2 while rpcConfirmedSeq is still 1)
+    const preWriteRpcPromise = readFreshTeamSettings();
+    const issuedBeforeSave = getSettingsStoreRpcReadSeq();
+    assert.equal(
+      issuedBeforeSave > (getSettingsStoreSnapshot().rpcConfirmedSeq ?? 0),
+      true,
+    );
+
+    let hookRevision = "r1";
+    let hookValues: TeamSettingsValues = structuredClone(r1Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          rpcIssuedSeq: getSettingsStoreRpcReadSeq(),
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (values, revision) => {
+        assert.equal(revision, "r1");
+        hookRevision = "r3";
+        hookValues = structuredClone(values);
+        driver.onHostRevision("r3", hookValues);
+        return true;
+      },
+      reload: async () => readFreshTeamSettings(),
+      afterSuccess: async () => {
+        // Now the pre-write RPC (seq=2) resolves AFTER save() returned, writing stale r2 into store
+        preWriteReadGate.resolve({
+          status: "ready",
+          revision: "r2",
+          values: structuredClone(r2Values),
+        });
+        await preWriteRpcPromise;
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(
+          getSettingsStoreSnapshot().rpcConfirmedSeq,
+          issuedBeforeSave,
+        );
+        // Post-write RPC (seq=3) fails
+        return readFreshTeamSettings();
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      const ok = await driver.enqueue((cur) => ({
+        ...cur,
+        excludedDirectories: [...cur.excludedDirectories, "~/WrittenR3"],
+      }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      // Pre-write RPC (r2, seq=2 <= rpcIssuedSeqAfterWrite=2) MUST NOT win over hook(r3)
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.deepEqual(
+        getSettingsStoreSnapshot().values.excludedDirectories,
+        ["~/BaseR1", "~/WrittenR3"],
+      );
+      assert.deepEqual(localValues.excludedDirectories, [
+        "~/BaseR1",
+        "~/WrittenR3",
+      ]);
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("does not mark an unadopted newer hook revision (r3) as lastSyncedRevision during settlement so later RPC+hook convergence is not skipped (round-11 P1-2)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/SavedR2"],
+    };
+    const r3Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/ExternalR3"],
+    };
+
+    let rpcCall = 0;
+    const mockClient = {
+      rpc: async () => {
+        rpcCall += 1;
+        if (rpcCall === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (rpcCall === 2) {
+          return {
+            status: "ready",
+            revision: "r2",
+            values: structuredClone(r2Values),
+          };
+        }
+        return {
+          status: "ready",
+          revision: "r3",
+          values: structuredClone(r3Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    let hookRevision = "r1";
+    let hookValues: TeamSettingsValues = structuredClone(r1Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          rpcIssuedSeq: getSettingsStoreRpcReadSeq(),
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (_values, revision) => {
+        assert.equal(revision, "r1");
+        return true;
+      },
+      reload: async () => readFreshTeamSettings(),
+      afterSuccess: async () => {
+        // Post-write RPC confirms r2
+        const postWriteRes = await readFreshTeamSettings();
+        assert.equal(postWriteRes.ok, true);
+        // Before finally settles, external r3 arrives ONLY at hook (store is still r2)
+        hookRevision = "r3";
+        hookValues = structuredClone(r3Values);
+        driver.onHostRevision("r3", hookValues);
+        return postWriteRes;
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      const ok = await driver.enqueue(() => structuredClone(r2Values));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      // Settlement adopted post-write r2, NOT unadopted hook(r3)
+      assert.deepEqual(localValues.excludedDirectories, ["~/SavedR2"]);
+      // CRITICAL: lastSyncedRevision MUST NOT be marked as "r3"!
+      assert.equal(driver.getLastSyncedRevision(), "r1");
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, "r2");
+
+      // Now shared store reads external r3 via RPC, and duplicate hook(r3) / convergence effect triggers onHostRevision
+      const extRes = await readFreshTeamSettings();
+      assert.equal(extRes.ok, true);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+
+      driver.onHostRevision("r3", hookValues);
+
+      // Must NOT be skipped; local UI and revision guard must converge to r3!
+      assert.deepEqual(localValues.excludedDirectories, ["~/ExternalR3"]);
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, null);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("reconciles onHostRevision when revision matches lastSyncedRevision but host RPC reverted to that content-hash revision while locked on confirmedStoreRevision (round-12 P1-1)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/SavedR2"],
+    };
+
+    let rpcCall = 0;
+    const mockClient = {
+      rpc: async () => {
+        rpcCall += 1;
+        if (rpcCall === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (rpcCall === 2) {
+          return {
+            status: "ready",
+            revision: "r2",
+            values: structuredClone(r2Values),
+          };
+        }
+        // Host reverted to original content, reusing content-hash revision r1
+        return {
+          status: "ready",
+          revision: "r1",
+          values: structuredClone(r1Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    let hookRevision = "r1";
+    let hookValues: TeamSettingsValues = structuredClone(r1Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          rpcIssuedSeq: getSettingsStoreRpcReadSeq(),
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (_values, revision) => {
+        assert.equal(revision, "r1");
+        return true;
+      },
+      reload: async () => readFreshTeamSettings(),
+      afterSuccess: async () => readFreshTeamSettings(),
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      // Save writes r2; post-write RPC confirms r2 while hook stays lagging on r1
+      const ok = await driver.enqueue(() => structuredClone(r2Values));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      assert.deepEqual(localValues.excludedDirectories, ["~/SavedR2"]);
+      assert.equal(driver.getLastSyncedRevision(), "r1");
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, "r2");
+      assert.equal(driver.getRevisionGuard().stalePreWriteRevisions.has("r1"), true);
+
+      // Negative check: while store is still at r2, stale hook r1 must remain blocked
+      driver.onHostRevision("r1", r1Values);
+      assert.deepEqual(localValues.excludedDirectories, ["~/SavedR2"]);
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, "r2");
+      assert.equal(driver.getRevisionGuard().stalePreWriteRevisions.has("r1"), true);
+
+      // Positive check: host reverts content reusing r1 and store confirms r1 via RPC
+      const revertRead = await readFreshTeamSettings();
+      assert.equal(revertRead.ok, true);
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+      // Subscriber notifies onHostRevision("r1", r1Values) -> must converge instead of returning early
+      driver.onHostRevision("r1", r1Values);
+      assert.deepEqual(localValues.excludedDirectories, ["~/BaseR1"]);
+      assert.equal(driver.getLastSyncedRevision(), "r1");
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, null);
+      assert.equal(driver.getRevisionGuard().stalePreWriteRevisions.size, 0);
+    } finally {
+      driver.dispose();
+    }
+  });
+
+  it("preserves source='rpc' and rpcConfirmedSeq when syncSettingsSnapshot syncs the same revision as the current RPC snapshot (round-12 P1-2)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/BaseR1"],
+    };
+    const r2Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/SavedR2"],
+    };
+    const r3Values: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      excludedDirectories: ["~/ExternalR3"],
+    };
+
+    let rpcCall = 0;
+    const mockClient = {
+      rpc: async () => {
+        rpcCall += 1;
+        if (rpcCall === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (rpcCall === 2) {
+          return {
+            status: "ready",
+            revision: "r2",
+            values: structuredClone(r2Values),
+          };
+        }
+        return {
+          status: "ready",
+          revision: "r3",
+          values: structuredClone(r3Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+    bindSettingsStore(mockClient);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    let hookRevision = "r1";
+    let hookValues: TeamSettingsValues = structuredClone(r1Values);
+    let localValues: TeamSettingsValues = structuredClone(r1Values);
+    let r3RpcSeq = -1;
+
+    const driver = createSettingsSaveQueueDriver({
+      initialRevision: hookRevision,
+      runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+      getHostState: () => ({ values: hookValues, revision: hookRevision }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          rpcIssuedSeq: getSettingsStoreRpcReadSeq(),
+        };
+      },
+      getLatestBaseline: () => ({
+        values: structuredClone(hookValues),
+        revision: hookRevision,
+      }),
+      prepare: (candidate) => candidate,
+      save: async (_values, revision) => {
+        assert.equal(revision, "r1");
+        return true;
+      },
+      reload: async () => readFreshTeamSettings(),
+      afterSuccess: async () => {
+        // Post-write RPC confirms r2
+        const postWriteRes = await readFreshTeamSettings();
+        assert.equal(postWriteRes.ok, true);
+        // Before finally settles, independent RPC confirms external r3
+        const extRes = await readFreshTeamSettings();
+        assert.equal(extRes.ok, true);
+        const snapBeforeHookSync = getSettingsStoreSnapshot();
+        assert.equal(snapBeforeHookSync.revision, "r3");
+        assert.equal(snapBeforeHookSync.source, "rpc");
+        r3RpcSeq = snapBeforeHookSync.rpcConfirmedSeq ?? -1;
+        assert.ok(r3RpcSeq > 0);
+        // A second settings entry immediately calls syncSettingsSnapshot with the same r3
+        syncSettingsSnapshot(r3Values, "r3");
+        // Must NOT downgrade source to "hook" or alter rpcConfirmedSeq
+        assert.equal(getSettingsStoreSnapshot().source, "rpc");
+        assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, r3RpcSeq);
+        return postWriteRes;
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        localValues = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: driver.getPendingUpdaters(),
+          dirtyTextPatches: [],
+          cloneValues: (v) => structuredClone(v),
+        });
+      },
+    });
+
+    try {
+      const ok = await driver.enqueue(() => structuredClone(r2Values));
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      assert.equal(ok, true);
+      // First entry's finally still sees source='rpc' with newer rpcConfirmedSeq and adopts r3!
+      assert.deepEqual(localValues.excludedDirectories, ["~/ExternalR3"]);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+      assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, r3RpcSeq);
+
+      // Once hook converges to r3, driver clears confirmedStoreRevision cleanly
+      hookRevision = "r3";
+      hookValues = structuredClone(r3Values);
+      driver.onHostRevision("r3", hookValues);
+      assert.equal(driver.getLastSyncedRevision(), "r3");
+      assert.equal(driver.getRevisionGuard().confirmedStoreRevision, null);
+
+      // Syncing a DIFFERENT revision still marks source="hook" without bumping rpcConfirmedSeq
+      syncSettingsSnapshot(r2Values, "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+      assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, r3RpcSeq);
+
+      // Syncing r3 again from a "hook" snapshot does NOT fabricate source="rpc"
+      syncSettingsSnapshot(r3Values, "r3");
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+      assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, r3RpcSeq);
+    } finally {
+      driver.dispose();
+    }
   });
 });

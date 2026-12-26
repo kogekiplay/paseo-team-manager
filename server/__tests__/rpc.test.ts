@@ -12,7 +12,9 @@ import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/
 import {
   DEFAULT_TEAM_SETTINGS, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, TeamPresetSchema,
 } from "../../shared/settings.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
+import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { createRosterHistory } from "../roster-history.ts";
 import { handlePreviewCommanderPrompt, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
 import { createRosterTool } from "../tools.ts";
@@ -244,14 +246,150 @@ test("agent panel prefers the session directory even with an explicit workspace 
 });
 
 function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
-    desktop?: Parameters<typeof registerTeamRpcs>[6], getSettings = settings.getSettings) {
+    desktop?: Parameters<typeof registerTeamRpcs>[6], getSettings = settings.getSettings,
+    catalogCache?: Parameters<typeof registerTeamRpcs>[3]) {
   const handlers = new Map<string, (input: unknown, context: { paseo: HostPaseoApi }) => unknown>();
   const server = {
     handle: (rpc: { name: string }, handler: NonNullable<ReturnType<typeof handlers.get>>) => handlers.set(rpc.name, handler),
   } as unknown as Pick<PluginServerContext, "handle">;
-  registerTeamRpcs(server, { ...settings, getSettings }, homeDir, undefined, undefined, getProtectedAgentIds, desktop);
+  registerTeamRpcs(server, { ...settings, getSettings }, homeDir, catalogCache, undefined, getProtectedAgentIds, desktop);
   return handlers;
 }
+
+test("registered workspace and preview RPCs resolve live Swarm settings, draft precedence and expiry", async (t) => {
+  const now = Date.parse(recordedAt);
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+  const child = { ...root, labels: { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "Backend" } };
+  const entries = [
+    root, { ...child, id: "local" }, { ...child, id: "worktree", workspaceId: "other" },
+    { ...child, id: "starting", status: "initializing" }, { ...child, id: "idle", status: "idle" },
+    { ...child, id: "background", background: true }, { ...child, id: "archived", archivedAt: recordedAt },
+  ].map(agent => ({ agent }));
+  let scanFailed = false;
+  const paseo = {
+    workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }) }) },
+    agents: { list: async (options: HostAgentListOptions) => {
+      if (options.filter?.labels && scanFailed) throw new Error("child listing unavailable");
+      return { entries, pageInfo: { nextCursor: null } };
+    } },
+  } as unknown as HostPaseoApi;
+  let values = DEFAULT_TEAM_SETTINGS;
+  const handlers = registeredHandlers(undefined, undefined, () => values);
+  const workspace = async () => getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!(
+    { workspaceId: root.workspaceId, agentId }, { paseo },
+  ));
+  const preview = async (draft: unknown = {}) => previewCommanderPromptRpc.output.parse(
+    await handlers.get(previewCommanderPromptRpc.name)!(previewCommanderPromptRpc.input.parse(draft), { paseo }),
+  );
+  const baseline = await preview();
+  assert.partialDeepStrictEqual(baseline.swarmMode, { enabled: false, active: false, expired: false });
+  const { swarmMode: _swarmMode, ...legacy } = baseline;
+  assert.deepEqual(previewCommanderPromptRpc.output.parse(legacy), legacy);
+  assert.partialDeepStrictEqual((await workspace()).swarmMode, { enabled: false, active: false, expired: false });
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: 2, multiplier: 4 });
+  values = { ...values, swarmMode };
+  const state = await workspace();
+  assert.deepEqual(state.swarmMode, { ...swarmMode, active: true, expired: false, remainingMs: 7_200_000 });
+  assert.equal(state.activePreset.members[0].maxConcurrency, 2);
+  assert.partialDeepStrictEqual(state.resolvedMembers[0], {
+    baseMaxConcurrency: 2, maxConcurrency: 8, runningCount: 3, idleCount: 1, availableSlots: 5,
+  });
+  const active = await preview();
+  assert.deepEqual(active.swarmMode, state.swarmMode);
+  assert.match(active.commanderPrompt, /backend 并行 8[\s\S]*### Swarm 并行模式/);
+  assert.partialDeepStrictEqual(active.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 8 });
+  assert.deepEqual(await preview({ swarmMode: { enabled: false } }), baseline);
+  const draft = await preview({ swarmMode: { enabled: true, concurrencyMode: "target", targetConcurrency: 128, durationHours: null } });
+  assert.deepEqual(draft.swarmMode, {
+    enabled: true, active: true, expired: false, concurrencyMode: "target", multiplier: 4, targetConcurrency: 128,
+    durationHours: null, activatedAt: null, expiresAt: null, remainingMs: null,
+  });
+  assert.match(draft.commanderPrompt, /backend 并行 128[\s\S]*目标 128，手动关闭/);
+  assert.partialDeepStrictEqual(draft.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 128 });
+  assert.equal(previewCommanderPromptRpc.input.safeParse({ swarmMode: { targetConcurrency: 129 } }).success, false);
+  t.mock.timers.tick(7_200_000);
+  const expired = await workspace();
+  assert.deepEqual(expired.swarmMode, { ...swarmMode, active: false, expired: true, remainingMs: null });
+  assert.partialDeepStrictEqual(expired.resolvedMembers[0], {
+    baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 3, availableSlots: 0,
+  });
+  assert.deepEqual(await preview(), { ...baseline, swarmMode: expired.swarmMode });
+  scanFailed = true;
+  assert.equal((await workspace()).resolvedMembers[0].availableSlots, undefined);
+});
+
+function pauseHostRead() {
+  let start!: () => void, resume!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const pending = new Promise<void>(resolve => { resume = resolve; });
+  return { started, resume, wait() { start(); return pending; } };
+}
+
+for (const rpc of [getRosterCallDetailRpc, getWorkspaceTeamStateRpc]) {
+  test(`${rpc.name} restores base slots when Swarm is disabled during the last queue read`, async () => {
+    const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
+    const child = { ...root, id: "busy", labels: { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "backend" } };
+    const scan = pauseHostRead();
+    const paseo = { agents: {
+      list: async () => ({ entries: [{ agent: root }, { agent: child }], pageInfo: { nextCursor: null } }),
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: id === agentId ? root : child }),
+        queue: { list: async () => {
+          await scan.wait();
+          return { held: false, items: [] };
+        } },
+      }),
+    } } as unknown as HostPaseoApi;
+    const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: null });
+    let values = { ...DEFAULT_TEAM_SETTINGS, swarmMode };
+    const handlers = registeredHandlers(undefined, undefined, () => values);
+    const pending = handlers.get(rpc.name)!(rpc.input.parse({ workspaceId: root.workspaceId, agentId }), { paseo });
+    await scan.started;
+    values = { ...values, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
+    scan.resume();
+    const result = await pending;
+    const capacity = { baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 1, availableSlots: 1 };
+    if (rpc === getWorkspaceTeamStateRpc) {
+      const state = getWorkspaceTeamStateRpc.output.parse(result);
+      assert.deepEqual(state.swarmMode, { ...values.swarmMode, active: false, expired: false, remainingMs: null });
+      assert.partialDeepStrictEqual(state.resolvedMembers.find(member => member.roleId === "backend"), capacity);
+    } else {
+      const detail = getRosterCallDetailRpc.output.parse(result);
+      assert.equal(detail.source, "live-fallback");
+      assert.ok(detail.snapshot?.markdownText);
+      assert.doesNotMatch(detail.snapshot.markdownText, /Swarm/);
+      assert.partialDeepStrictEqual(detail.snapshot.members.find(member => member.roleId === "backend"), capacity);
+    }
+  });
+}
+
+test("preview reads current Swarm settings after provider discovery and honors an explicit draft", async (t) => {
+  const catalog = createProviderCatalogCache(homeDir);
+  t.after(() => catalog.dispose());
+  const scan = pauseHostRead();
+  const paseo = { providers: { snapshot: async () => {
+    await scan.wait();
+    return { entries: [], generatedAt: recordedAt };
+  } } } as unknown as HostPaseoApi;
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: null });
+  let values = { ...DEFAULT_TEAM_SETTINGS, swarmMode };
+  const handlers = registeredHandlers(undefined, undefined, () => values, catalog);
+  const preview = handlers.get(previewCommanderPromptRpc.name)!;
+  const pending = preview({ cwd }, { paseo });
+  const draft = preview({ cwd, swarmMode }, { paseo });
+  await scan.started;
+  values = { ...values, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
+  scan.resume();
+  const current = previewCommanderPromptRpc.output.parse(await pending);
+  assert.deepEqual(current.swarmMode, { ...values.swarmMode, active: false, expired: false, remainingMs: null });
+  assert.doesNotMatch(current.commanderPrompt, /Swarm/);
+  assert.partialDeepStrictEqual(current.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 2 });
+  const explicit = previewCommanderPromptRpc.output.parse(await draft);
+  assert.deepEqual(explicit.swarmMode, { ...swarmMode, active: true, expired: false, remainingMs: null });
+  assert.match(explicit.commanderPrompt, /backend 并行 8[\s\S]*### Swarm 并行模式/);
+  assert.partialDeepStrictEqual(explicit.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 8 });
+});
 
 test("desktop RPCs short-circuit when disabled, route v2 and separate refresh from authorized rechecks", async () => {
   const calls: unknown[] = [];
@@ -314,7 +452,7 @@ test("archive RPC scopes by parent, deduplicates pages and keeps one matching id
     labels: { [PARENT_AGENT_ID_LABEL]: parentId, [LABEL_KEYS.role]: "backend" }, ...fields,
   });
   const closed = (id: string, parentId: string) => child(id, parentId, {
-    status: "closed", updatedAt: new Date().toISOString(), labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+    status: "closed", labels: { [PARENT_AGENT_ID_LABEL]: parentId },
   });
   const pages = [
     [parent("one", "codex"), child("one-match", "one"), child("one-stale", "one", { provider: "claude", updatedAt: "2027-01-01" }),
@@ -453,7 +591,7 @@ test("registered clear RPC validates inputs, clears one or all and returns struc
   assert.deepEqual(metadata, { retained: true, [METADATA_KEYS.memberOverrides]: null });
 });
 
-test("a cache miss waits for settings, refreshes the session once, and uses its directory for the catalog", async () => {
+test("a cache miss waits for settings, uses the refreshed session directory, and rereads settings after listing", async () => {
   const calls: string[] = [];
   const history = createRosterHistory();
   history.record(agentId, { startedAtMs: Date.parse(recordedAt), completedAtMs: Date.parse(recordedAt), snapshot: savedSnapshot });
@@ -469,7 +607,10 @@ test("a cache miss waits for settings, refreshes the session once, and uses its 
           } };
         } };
       },
-      list: async () => ({ entries: [], pageInfo: { nextCursor: null } }),
+      list: async () => {
+        calls.push("list");
+        return { entries: [], pageInfo: { nextCursor: null } };
+      },
     },
   } as unknown as HostPaseoApi;
   const result = await handleRosterCallDetail(
@@ -486,7 +627,7 @@ test("a cache miss waits for settings, refreshes the session once, and uses its 
       },
     }, history,
   );
-  assert.deepEqual(calls, ["ready", "read", "refresh", "bind", "catalog"]);
+  assert.deepEqual(calls, ["ready", "refresh", "bind", "catalog", "read", "list", "read"]);
   assert.equal(result.found, true);
   assert.equal(result.source, "live-fallback");
   assert.equal(result.error, null);

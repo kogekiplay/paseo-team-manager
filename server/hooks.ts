@@ -8,6 +8,7 @@ import { findMemberByRole, resolveSessionIdentity, readLabelValue, resolveEffect
 import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
+import { resolveSwarmModeState } from "../shared/swarm-mode.ts";
 
 type OpenRequest = PluginHookRequests["agent.open.before"];
 
@@ -183,6 +184,6 @@ export function applyAgentOpenBefore(
   const { resolved } = resolvePresetMembers(effective.preset, catalogProviders, request.provider);
   return attach("execute" in commanderTools ? [commanderTools] : commanderTools, () => buildCommanderPrompt({
     preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
-    desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform,
+    desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform, swarmMode: resolveSwarmModeState(settings.swarmMode),
   }));
 }

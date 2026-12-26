@@ -52,6 +52,10 @@ import {
   PARENT_AGENT_ID_LABEL,
   type TeamMember,
 } from "../shared/settings.ts";
+import {
+  buildSwarmModeTogglePatch,
+  resolveSwarmModeState,
+} from "../shared/swarm-mode.ts";
 import { messages } from "./messages.ts";
 import {
   notifySessionStateRefresh,
@@ -62,6 +66,7 @@ import {
 import {
   getParallelBadgePalette,
   getPoolBadgePalette,
+  getSwarmBadgePalette,
   getWorktreeBadgePalette,
   ModelPoolPillsList,
 } from "./model-spec-pills.tsx";
@@ -75,12 +80,19 @@ import {
   createScopedPanelLoader,
   createWorkspaceQueuePoller,
   deriveAgentQueueBadge,
+  derivePanelMemberConcurrencyView,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
+  deriveSwarmBannerView,
   describeAgentQueueBadge,
+  formatSwarmRemainingTime,
   isPanelTabVisible,
+  planSwarmCountdownSchedule,
   resolveEffectiveParentAgentId,
+  resolveSwarmTimerTickNowMs,
   shouldPollWorkspaceMessageQueues,
+  shouldRunSwarmCountdownTimer,
+  subscribeSwarmVisibilityRefresh,
   type AgentQueueBadge,
   type PanelActionScopeGuard,
   type ScopedPanelLoader,
@@ -282,6 +294,9 @@ function TeamPanelView({
   const archivingStaleRef = useRef<Bool>(false);
   const [titleAuthBusy, setTitleAuthBusy] = useState<Bool>(false);
   const titleAuthBusyRef = useRef<Bool>(false);
+  const [swarmToggling, setSwarmToggling] = useState<Bool>(false);
+  const swarmTogglingRef = useRef<Bool>(false);
+  const [swarmNowMs, setSwarmNowMs] = useState<number>(() => Date.now());
   const [rosterOpen, setRosterOpen] = useState<Bool>(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState<Bool>(false);
   const panelVisible = usePanelTabVisible(workspaceId, tabId);
@@ -430,9 +445,11 @@ function TeamPanelView({
     prevActionScopeGenerationRef.current = currentActionScopeGeneration;
     archivingStaleRef.current = false;
     titleAuthBusyRef.current = false;
+    swarmTogglingRef.current = false;
     setBusyAction(false);
     setArchivingStale(false);
     setTitleAuthBusy(false);
+    setSwarmToggling(false);
   }, [currentActionScopeGeneration]);
 
   const workspaceCommanderQuery = useMemo(
@@ -549,9 +566,11 @@ function TeamPanelView({
       pollerRef.current?.resetScope();
       archivingStaleRef.current = false;
       titleAuthBusyRef.current = false;
+      swarmTogglingRef.current = false;
       setBusyAction(false);
       setArchivingStale(false);
       setTitleAuthBusy(false);
+      setSwarmToggling(false);
       loaderRef.current?.switchScope(scopeKey);
       void loadState({ silent: false, source: "auto" });
       return;
@@ -586,6 +605,119 @@ function TeamPanelView({
   useEffect(() => {
     pollerRef.current?.setActive(shouldPollQueues);
   }, [shouldPollQueues, currentScopeKey]);
+
+  const rawSwarmSource = state?.swarmMode ?? storeSettingsValues.swarmMode;
+  useEffect(() => {
+    if (panelVisible) {
+      setSwarmNowMs(Date.now());
+    }
+  }, [rawSwarmSource, panelVisible]);
+
+  useEffect(() => {
+    if (!panelVisible) return;
+    return subscribeSwarmVisibilityRefresh(() => {
+      setSwarmNowMs(Date.now());
+    });
+  }, [panelVisible]);
+
+  const swarmBanner = useMemo(
+    () => deriveSwarmBannerView(rawSwarmSource, swarmNowMs),
+    [rawSwarmSource, swarmNowMs],
+  );
+  const resolvedSwarmState = useMemo(
+    () => resolveSwarmModeState(rawSwarmSource, swarmNowMs),
+    [rawSwarmSource, swarmNowMs],
+  );
+  const shouldRunSwarmTimer = shouldRunSwarmCountdownTimer(
+    swarmBanner,
+    panelVisible,
+  );
+  const swarmExpiresAtMs = swarmBanner.expiresAt;
+  useEffect(() => {
+    const plan = planSwarmCountdownSchedule({
+      active: shouldRunSwarmTimer,
+      expiresAt: swarmExpiresAtMs,
+      isVisible: panelVisible,
+    });
+    if (plan.action === "refresh_now") {
+      setSwarmNowMs(plan.nowMs);
+      return;
+    }
+    if (plan.action !== "schedule" || plan.delayMs === null) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSwarmNowMs(
+        resolveSwarmTimerTickNowMs({
+          actualNowMs: Date.now(),
+          expiresAt: swarmExpiresAtMs,
+          isFinalDeadlineTick: plan.isFinalDeadlineTick,
+        }),
+      );
+    }, plan.delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [shouldRunSwarmTimer, swarmExpiresAtMs, panelVisible, swarmNowMs]);
+
+  const handleToggleSwarmMode = useCallback(
+    async (nextEnabled: Bool) => {
+      if (swarmTogglingRef.current) return;
+      const guard = actionScopeGuardRef.current;
+      if (!guard) return;
+      const actionToken = guard.captureToken(currentActionScopeKey);
+      const loaderScopeKey = currentScopeKey;
+      await guard.runScopedAction(actionToken, {
+        onStart: () => {
+          swarmTogglingRef.current = true;
+          setSwarmToggling(true);
+        },
+        execute: () =>
+          patchTeamSettings((current) => ({
+            swarmMode: buildSwarmModeTogglePatch(
+              current.swarmMode,
+              nextEnabled,
+              { nowMs: Date.now() },
+            ),
+          })),
+        onScopedSuccess: async (ok) => {
+          if (ok) {
+            setSwarmNowMs(Date.now());
+            toast.show(
+              nextEnabled
+                ? t("panel.swarm.enabledToast")
+                : t("panel.swarm.disabledToast"),
+              { variant: "success" },
+            );
+            if (
+              guard.isTokenActive(actionToken) &&
+              isCurrentScope(loaderScopeKey)
+            ) {
+              await loadState({ silent: true });
+            }
+          } else {
+            toast.error(
+              t("panel.swarm.failedToast", {
+                error: t("settings.general.reloadIdleSessionsFallbackError"),
+              }),
+            );
+          }
+        },
+        onScopedError: (err) => {
+          toast.error(
+            t("panel.swarm.failedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        },
+        onScopedFinally: () => {
+          swarmTogglingRef.current = false;
+          setSwarmToggling(false);
+        },
+      });
+    },
+    [currentActionScopeKey, currentScopeKey, isCurrentScope, loadState, toast, t],
+  );
 
   const lockTargetAgentId = agentId ?? targetCommanderId;
   const sessionActionLocked = useIsSessionActionLocked(lockTargetAgentId);
@@ -1354,7 +1486,7 @@ function TeamPanelView({
   );
 
   const resolvedByMemberId = useMemo(() => {
-    const map = new Map<Str, ResolvedMemberSummary>();
+    const map = new Map<Str, WorkspaceTeamStateOutput["resolvedMembers"][number]>();
     if (state?.resolvedMembers) {
       for (const item of state.resolvedMembers) {
         map.set(item.memberId, item);
@@ -1452,6 +1584,36 @@ function TeamPanelView({
       getWorktreeBadgePalette(theme.colors.surface0, theme.colors.foreground),
     [theme.colors.surface0, theme.colors.foreground],
   );
+
+  const swarmBadgePalette = useMemo(
+    () => getSwarmBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
+  const swarmStrategyLabel =
+    swarmBanner.concurrencyMode === "multiplier"
+      ? t("panel.swarm.strategyMultiplierShort", {
+          multiplier: swarmBanner.multiplier,
+        })
+      : t("panel.swarm.strategyTargetShort", {
+          target: swarmBanner.targetConcurrency,
+        });
+
+  const swarmRemainingLabel = formatSwarmRemainingTime(
+    swarmBanner.remainingMs,
+    locale,
+  );
+
+  const panelSwarmStatusText = swarmBanner.active
+    ? swarmBanner.manual || swarmRemainingLabel === null
+      ? t("panel.swarm.statusActiveManual", { strategy: swarmStrategyLabel })
+      : t("panel.swarm.statusActiveTimed", {
+          strategy: swarmStrategyLabel,
+          remaining: swarmRemainingLabel,
+        })
+    : swarmBanner.expired
+      ? t("panel.swarm.statusExpired")
+      : t("panel.swarm.statusOff");
 
   const formatCapabilityReason = useCallback(
     (reason: NullableStr): Str => {
@@ -1670,6 +1832,51 @@ function TeamPanelView({
           backgroundColor: worktreeBadgePalette.bg,
           borderColor: worktreeBadgePalette.border,
         },
+        pillSwarm: {
+          backgroundColor: swarmBadgePalette.bg,
+          borderColor: swarmBadgePalette.border,
+        },
+        swarmBarBox: {
+          backgroundColor: swarmBanner.active
+            ? swarmBadgePalette.bg
+            : theme.colors.surface2,
+          borderColor: swarmBanner.active
+            ? swarmBadgePalette.border
+            : swarmBanner.expired
+              ? theme.colors.statusWarning
+              : theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 9,
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          flexDirection: isNarrow ? "column" : "row",
+          alignItems: isNarrow ? "flex-start" : "center",
+          justifyContent: "space-between",
+          gap: 8,
+        },
+        swarmBarLeft: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+          flex: 1,
+        },
+        swarmBarLabel: {
+          color: swarmBanner.active
+            ? swarmBadgePalette.text
+            : theme.colors.foreground,
+          fontSize: 12.5,
+          fontWeight: "600",
+        },
+        btnSwarm: {
+          backgroundColor: swarmBadgePalette.bg,
+          borderColor: swarmBadgePalette.border,
+        },
+        btnTextSwarm: {
+          color: swarmBadgePalette.text,
+          fontSize: 12,
+          fontWeight: "700",
+        },
         pillTextSuccess: {
           color: theme.colors.statusSuccess,
           fontSize: 11.5,
@@ -1704,6 +1911,11 @@ function TeamPanelView({
           color: worktreeBadgePalette.text,
           fontSize: 11.5,
           fontWeight: "600",
+        },
+        pillTextSwarm: {
+          color: swarmBadgePalette.text,
+          fontSize: 11.5,
+          fontWeight: "700",
         },
         pillTextWarning: {
           color: theme.colors.statusWarning,
@@ -1862,6 +2074,9 @@ function TeamPanelView({
       poolBadgePalette,
       parallelBadgePalette,
       worktreeBadgePalette,
+      swarmBadgePalette,
+      swarmBanner.active,
+      swarmBanner.expired,
     ],
   );
 
@@ -1871,14 +2086,21 @@ function TeamPanelView({
       resolved?.status === "fallback-host" ||
       resolved?.status === "fallback-caller";
     const poolSpecs = getPanelMemberPoolSpecs(member, resolved);
-    const maxConcurrency =
-      resolved?.maxConcurrency ?? getMemberMaxConcurrency(member);
     const slotCounts = roleSlotCounts[member.roleId.toLowerCase()];
-    const runningCount = slotCounts?.runningCount ?? 0;
-    const idleCount = slotCounts?.idleCount ?? 0;
-    const showSlotSummary =
-      maxConcurrency >= 2 || runningCount > 0 || idleCount > 0;
-    const isAtCapacity = runningCount >= maxConcurrency;
+    const {
+      baseMaxConcurrency,
+      effectiveMaxConcurrency,
+      isSwarmBoosted,
+      runningCount,
+      idleCount,
+      showSlotSummary,
+      isAtCapacity,
+    } = derivePanelMemberConcurrencyView({
+      member,
+      resolved,
+      swarm: resolvedSwarmState,
+      slotCounts,
+    });
     const slotPillStyle = isAtCapacity
       ? styles.pillWarning
       : runningCount > 0
@@ -1922,11 +2144,21 @@ function TeamPanelView({
               </Text>
             </View>
           ) : null}
-          {maxConcurrency >= 2 ? (
+          {isSwarmBoosted ? (
+            <View style={[styles.pillBadge, styles.pillSwarm]}>
+              <Icon name="Zap" size={11} color={swarmBadgePalette.text} />
+              <Text style={styles.pillTextSwarm}>
+                {t("panel.swarm.effectiveConcurrencyBadge", {
+                  effective: effectiveMaxConcurrency,
+                  base: baseMaxConcurrency,
+                })}
+              </Text>
+            </View>
+          ) : effectiveMaxConcurrency >= 2 ? (
             <View style={[styles.pillBadge, styles.pillParallel]}>
               <Text style={styles.pillTextParallel}>
                 {t("panel.parallelBadge", {
-                  count: maxConcurrency,
+                  count: effectiveMaxConcurrency,
                 })}
               </Text>
             </View>
@@ -1936,7 +2168,7 @@ function TeamPanelView({
               <Text style={slotTextStyle}>
                 {t("panel.slotSummaryBadge", {
                   running: runningCount,
-                  max: maxConcurrency,
+                  max: effectiveMaxConcurrency,
                   idle: idleCount,
                 })}
               </Text>
@@ -2396,6 +2628,71 @@ function TeamPanelView({
             </View>
           </View>
         ) : null}
+
+        {/* Swarm Mode One-Click Quick Bar */}
+        <View style={styles.swarmBarBox}>
+          <View style={styles.swarmBarLeft}>
+            <Icon
+              name="Zap"
+              size={13}
+              color={
+                swarmBanner.active
+                  ? swarmBadgePalette.text
+                  : swarmBanner.expired
+                    ? theme.colors.statusWarning
+                    : theme.colors.foregroundMuted
+              }
+            />
+            <Text style={styles.swarmBarLabel}>{t("panel.swarm.label")}</Text>
+            <View
+              style={[
+                styles.pillBadge,
+                swarmBanner.active
+                  ? styles.pillSwarm
+                  : swarmBanner.expired
+                    ? styles.pillWarning
+                    : styles.pillDisabled,
+              ]}
+            >
+              <Text
+                style={
+                  swarmBanner.active
+                    ? styles.pillTextSwarm
+                    : swarmBanner.expired
+                      ? styles.pillTextWarning
+                      : styles.pillTextMuted
+                }
+              >
+                {panelSwarmStatusText}
+              </Text>
+            </View>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            disabled={swarmToggling}
+            onPress={() => void handleToggleSwarmMode(!swarmBanner.active)}
+            style={[
+              styles.btn,
+              styles.btnCompact,
+              swarmBanner.active ? null : styles.btnSwarm,
+              swarmToggling ? styles.btnDisabled : null,
+            ]}
+          >
+            <Text
+              style={
+                swarmBanner.active ? styles.btnText : styles.btnTextSwarm
+              }
+            >
+              {swarmToggling
+                ? t("panel.swarm.updatingAction")
+                : swarmBanner.active
+                  ? t("panel.swarm.disableAction")
+                  : swarmBanner.expired
+                    ? t("panel.swarm.reenableAction")
+                    : t("panel.swarm.enableAction")}
+            </Text>
+          </Pressable>
+        </View>
 
         {state?.excludedByDirectory && !state.effectiveEnabled ? (
           <Text style={styles.warningText}>

@@ -39,6 +39,11 @@ import {
 import { messages } from "./messages.ts";
 import { ModelPoolPillsList } from "./model-spec-pills.tsx";
 import {
+  MEMBER_CONCURRENCY_PRESETS,
+  parseMemberConcurrencyInput,
+  shouldResetMemberEditorDraft,
+} from "./settings-layout-model.ts";
+import {
   applyModelSelectionToSlot,
   buildModelPickerItems,
   filterModelPickerItems,
@@ -243,6 +248,9 @@ export function MemberEditorModal({
   const [draft, setDraft] = useState<MemberDraft>(() =>
     buildInitialDraft(initialMember),
   );
+  const [maxConcurrencyInput, setMaxConcurrencyInput] = useState<Str>(() =>
+    String(buildInitialDraft(initialMember).maxConcurrency),
+  );
   const [activeSlotIndex, setActiveSlotIndex] = useState(0);
   const [roleIdTouched, setRoleIdTouched] = useState<Bool>(Boolean(initialMember));
   const [nameError, setNameError] = useState<NullableStr>(null);
@@ -261,7 +269,10 @@ export function MemberEditorModal({
   const [modelSearchQuery, setModelSearchQuery] = useState<Str>("");
   const controlsRequestRef = useRef(0);
   const lastControlsScopeRef = useRef("");
-  const wasOpenRef = useRef(false);
+  const lastEditorStateRef = useRef<{
+    readonly open: Bool;
+    readonly memberId: NullableStr;
+  }>({ open: false, memberId: null });
 
   const closeModelPicker = useCallback(() => {
     setModelPickerTarget(null);
@@ -277,10 +288,19 @@ export function MemberEditorModal({
   }, []);
 
   useEffect(() => {
-    const justOpened = open && !wasOpenRef.current;
-    wasOpenRef.current = open;
-    if (!justOpened) return;
-    setDraft(buildInitialDraft(initialMember));
+    const nextEditorState = {
+      open,
+      memberId: initialMember?.id ?? null,
+    };
+    const shouldReset = shouldResetMemberEditorDraft(
+      lastEditorStateRef.current,
+      nextEditorState,
+    );
+    lastEditorStateRef.current = nextEditorState;
+    if (!shouldReset) return;
+    const nextDraft = buildInitialDraft(initialMember);
+    setDraft(nextDraft);
+    setMaxConcurrencyInput(String(nextDraft.maxConcurrency));
     setActiveSlotIndex(0);
     setRoleIdTouched(Boolean(initialMember));
     setNameError(null);
@@ -578,20 +598,34 @@ export function MemberEditorModal({
     return list;
   }, [selectedProviderEntry, activeSlot.modeId, locale, t]);
 
-  const maxConcurrencyOptions = useMemo(
-    () =>
-      Array.from({ length: MAX_MEMBER_CONCURRENCY }, (_, index) => {
-        const count = index + 1;
-        return {
-          value: String(count),
-          label:
-            count === 1
-              ? t("memberModal.maxConcurrencySingleOption")
-              : t("memberModal.maxConcurrencyParallelOption", { count }),
-        };
-      }),
-    [t],
-  );
+  const handleSelectConcurrencyPreset = useCallback((count: number) => {
+    const normalized = getMemberMaxConcurrency({ maxConcurrency: count });
+    setMaxConcurrencyInput(String(normalized));
+    setDraft((current) => ({ ...current, maxConcurrency: normalized }));
+  }, []);
+
+  const handleChangeConcurrencyInput = useCallback((raw: Str) => {
+    setMaxConcurrencyInput(raw);
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return;
+    const parsed = Number.parseInt(trimmed, 10);
+    if (
+      Number.isFinite(parsed) &&
+      parsed >= 1 &&
+      parsed <= MAX_MEMBER_CONCURRENCY
+    ) {
+      setDraft((current) => ({ ...current, maxConcurrency: parsed }));
+    }
+  }, []);
+
+  const handleBlurConcurrencyInput = useCallback(() => {
+    const normalized = parseMemberConcurrencyInput(
+      maxConcurrencyInput,
+      draft.maxConcurrency,
+    );
+    setMaxConcurrencyInput(String(normalized));
+    setDraft((current) => ({ ...current, maxConcurrency: normalized }));
+  }, [maxConcurrencyInput, draft.maxConcurrency]);
 
   const handleProviderChange = useCallback(
     (nextProvider: Str) => {
@@ -887,12 +921,18 @@ export function MemberEditorModal({
         existingMembers.map((item) => item.id),
       );
 
+    const normalizedMaxConcurrency = parseMemberConcurrencyInput(
+      maxConcurrencyInput,
+      draft.maxConcurrency,
+    );
+    setMaxConcurrencyInput(String(normalizedMaxConcurrency));
+
     const parsed = TeamMemberSchema.safeParse({
       id: finalId,
       roleId: trimmedRoleId,
       name: trimmedName,
       enabled: draft.enabled,
-      maxConcurrency: draft.maxConcurrency,
+      maxConcurrency: normalizedMaxConcurrency,
       provider: trimmedProvider,
       model: isAuto ? "" : trimmedModel,
       thinkingOptionId: draft.thinkingOptionId.trim(),
@@ -921,7 +961,7 @@ export function MemberEditorModal({
     } finally {
       setSubmitting(false);
     }
-  }, [submitting, draft, existingMembers, initialMember, onSave, t]);
+  }, [submitting, draft, maxConcurrencyInput, existingMembers, initialMember, onSave, t]);
 
   const styles = useMemo(
     () =>
@@ -956,6 +996,53 @@ export function MemberEditorModal({
         },
         rowTextInput: {
           minWidth: layout.compact ? undefined : 220,
+        },
+        concurrencyHeaderRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          flexWrap: "wrap",
+        },
+        concurrencyInputGroup: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+        },
+        concurrencyInput: {
+          width: 78,
+          textAlign: "center",
+          fontWeight: "600",
+        },
+        concurrencyPresetsRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 6,
+        },
+        concurrencyPill: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 999,
+          paddingHorizontal: 10,
+          paddingVertical: 5,
+          minWidth: 36,
+          alignItems: "center",
+          justifyContent: "center",
+        },
+        concurrencyPillActive: {
+          backgroundColor: theme.colors.accent,
+          borderColor: theme.colors.accent,
+        },
+        concurrencyPillText: {
+          color: theme.colors.foreground,
+          fontSize: 12,
+          fontWeight: "500",
+        },
+        concurrencyPillTextActive: {
+          color: theme.colors.accentForeground,
+          fontSize: 12,
+          fontWeight: "700",
         },
         selectField: {
           flexDirection: "row",
@@ -1438,21 +1525,68 @@ export function MemberEditorModal({
               }
             />
 
-            <SettingsSelect<Str>
-              label={t("memberModal.maxConcurrencyLabel")}
-              hint={t("memberModal.maxConcurrencyHint")}
-              value={String(draft.maxConcurrency)}
-              options={maxConcurrencyOptions}
-              onValueChange={(value) => {
-                const parsed = Number.parseInt(value, 10);
-                setDraft((current) => ({
-                  ...current,
-                  maxConcurrency: getMemberMaxConcurrency({
-                    maxConcurrency: parsed,
-                  }),
-                }));
-              }}
-            />
+            <View style={styles.fieldBlock}>
+              <View style={styles.concurrencyHeaderRow}>
+                <Text style={styles.fieldLabel}>
+                  {t("memberModal.maxConcurrencyLabel")}
+                </Text>
+                <View style={styles.concurrencyInputGroup}>
+                  <TextInput
+                    value={maxConcurrencyInput}
+                    keyboardType="number-pad"
+                    accessibilityLabel={t("memberModal.maxConcurrencyInputA11y", {
+                      max: MAX_MEMBER_CONCURRENCY,
+                    })}
+                    placeholder="1"
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={[styles.textInput, styles.concurrencyInput]}
+                    onChangeText={handleChangeConcurrencyInput}
+                    onBlur={handleBlurConcurrencyInput}
+                    onSubmitEditing={handleBlurConcurrencyInput}
+                  />
+                  <Text style={styles.mutedText}>
+                    1–{MAX_MEMBER_CONCURRENCY}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.concurrencyPresetsRow}>
+                {MEMBER_CONCURRENCY_PRESETS.map((presetCount) => {
+                  const selected = draft.maxConcurrency === presetCount;
+                  return (
+                    <Pressable
+                      key={`concurrency-${presetCount}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      onPress={() => handleSelectConcurrencyPreset(presetCount)}
+                      style={[
+                        styles.concurrencyPill,
+                        selected ? styles.concurrencyPillActive : null,
+                      ]}
+                    >
+                      <Text
+                        style={
+                          selected
+                            ? styles.concurrencyPillTextActive
+                            : styles.concurrencyPillText
+                        }
+                      >
+                        {presetCount}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={styles.mutedText}>
+                {t("memberModal.maxConcurrencyRangeHint", {
+                  max: MAX_MEMBER_CONCURRENCY,
+                })}
+              </Text>
+              <Text style={styles.mutedText}>
+                {t("memberModal.maxConcurrencyHint")}
+              </Text>
+            </View>
           </SettingsCard>
 
           <SettingsCard>

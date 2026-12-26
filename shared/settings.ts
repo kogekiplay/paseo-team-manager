@@ -2,17 +2,20 @@ import {
   DEFAULT_DESKTOP_QA_SETTINGS, DesktopQaDeciderPolicySchema, DesktopQaSettingsSchema,
   DesktopQaOptionsSchema, promoteDesktopQaOptions, type DesktopQaSettings,
 } from "./desktop-qa-settings.ts";
+import { getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY } from "./member-concurrency.ts";
+import { SwarmModeSettingsSchema } from "./swarm-mode.ts";
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const PLUGIN_ID = "paseo-team-manager";
+export { getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY };
+export { downgradeTeamSettingsV015ToV014 } from "./swarm-mode.ts";
 export {
   downgradeTeamSettingsV014ToV013, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8,
 } from "./desktop-qa-settings.ts";
 export const SETTINGS_VERSION = 9;
 export const SETTINGS_ID = "team";
 export const AUTO_PROVIDER = "auto";
-export const MAX_MEMBER_CONCURRENCY = 6;
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 export const SESSION_KIND_COMMANDER = "commander";
 export const METADATA_KEYS = {
@@ -126,6 +129,7 @@ export const teamSettingsSchema = z.preprocess((raw) => {
   autoApplyToNewTopLevelAgents: z.boolean().default(true),
   autoArchiveStaleSubagents: z.boolean().default(true),
   allowCommanderSessionRename: z.boolean().default(false),
+  swarmMode: SwarmModeSettingsSchema.optional(),
   showComposerControl: z.boolean().default(true),
   enforceMemberDefaultsOnCreate: z.boolean().default(true),
   enableFreefallMcp: z.boolean().default(false),
@@ -164,10 +168,6 @@ export function getMemberModelSpecs(member: TeamMember): MemberModelSpec[] {
   const { provider, model, thinkingOptionId, modeId, features } = member;
   if (provider.trim().toLowerCase() === AUTO_PROVIDER) return [];
   return [{ provider, model, thinkingOptionId, modeId, features }, ...(member.additionalModels ?? [])];
-}
-
-export function getMemberMaxConcurrency({ maxConcurrency = 1 }: Pick<TeamMember, "maxConcurrency">): number {
-  return Number.isFinite(maxConcurrency) ? Math.max(1, Math.min(MAX_MEMBER_CONCURRENCY, Math.trunc(maxConcurrency))) : 1;
 }
 
 export function hasAutoModelOverride(member: TeamMember): boolean {

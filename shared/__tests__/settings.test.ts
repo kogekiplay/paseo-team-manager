@@ -27,19 +27,19 @@ test("existing v9 settings gain automatic archiving without invalidating either 
   assert.equal(teamSettingsSchema.safeParse({ autoArchiveStaleSubagents: "false" }).success, false);
 });
 
-test("member concurrency defaults to one and the schema accepts only integers from one to six", () => {
-  assert.equal(MAX_MEMBER_CONCURRENCY, 6);
+test("member concurrency defaults to one and accepts integers through 128", () => {
+  assert.equal(MAX_MEMBER_CONCURRENCY, 128);
   assert.equal(TeamMemberSchema.parse({ ...backend, maxConcurrency: undefined }).maxConcurrency, 1);
-  for (const maxConcurrency of [1, 2, 3, 4, 5, 6]) {
+  for (const maxConcurrency of [1, 2, 3, 4, 5, 6, 7, 64, 128]) {
     assert.equal(TeamMemberSchema.parse({ ...backend, maxConcurrency }).maxConcurrency, maxConcurrency);
   }
-  for (const maxConcurrency of [0, 7, 1.5]) {
+  for (const maxConcurrency of [0, 129, 1.5]) {
     assert.equal(TeamMemberSchema.safeParse({ ...backend, maxConcurrency }).success, false);
   }
   assert.equal(getMemberMaxConcurrency({}), 1);
   assert.equal(getMemberMaxConcurrency({ maxConcurrency: 0 }), 1);
   assert.equal(getMemberMaxConcurrency({ maxConcurrency: 2.9 }), 2);
-  assert.equal(getMemberMaxConcurrency({ maxConcurrency: 12 }), MAX_MEMBER_CONCURRENCY);
+  assert.equal(getMemberMaxConcurrency({ maxConcurrency: 129 }), MAX_MEMBER_CONCURRENCY);
   assert.equal(getMemberMaxConcurrency({ maxConcurrency: Number.NaN }), 1);
 });
 

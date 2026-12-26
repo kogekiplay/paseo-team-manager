@@ -131,6 +131,11 @@ const WORKTREE_BADGE_PALETTE: DualPalette<PillPalette> = {
   dark: { bg: "#192930", border: "#3B6474", text: "#96C7D8" },
 };
 
+const SWARM_BADGE_PALETTE: DualPalette<PillPalette> = {
+  light: { bg: "#FEF3C7", border: "#F59E0B", text: "#B45309" },
+  dark: { bg: "#3B270B", border: "#D97706", text: "#FCD34D" },
+};
+
 const UNAVAILABLE_BADGE_PALETTE: DualPalette<PillPalette> = {
   light: { bg: "#FEF3E6", border: "#F3B77A", text: "#B45309" },
   dark: { bg: "#382210", border: "#9A5218", text: "#FDBA74" },
@@ -181,6 +186,14 @@ export function getWorktreeBadgePalette(
 ): PillPalette {
   const isDark = isDarkSurfaceColor(surfaceColor, foregroundColor);
   return isDark ? WORKTREE_BADGE_PALETTE.dark : WORKTREE_BADGE_PALETTE.light;
+}
+
+export function getSwarmBadgePalette(
+  surfaceColor: string,
+  foregroundColor?: string | null,
+): PillPalette {
+  const isDark = isDarkSurfaceColor(surfaceColor, foregroundColor);
+  return isDark ? SWARM_BADGE_PALETTE.dark : SWARM_BADGE_PALETTE.light;
 }
 
 export interface ModelSpecPillsRowProps {

@@ -18,7 +18,8 @@ import {
   resolveSessionTitleManagementState, sanitizeCommanderSessionTitle,
 } from "../shared/session-title.ts";
 import { managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter } from "./session-title.ts";
-import { buildMemberCreateAgentParams, formatModelPoolCandidates, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
+import { buildMemberCreateAgentParams, formatModelPoolCandidates, formatSwarmModeInstructions, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
+import { resolveSwarmModeState } from "../shared/swarm-mode.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
 import { CLOSED_ARCHIVE_GRACE_MS, selectSubagentsToArchive, type SubagentHygieneCandidate } from "../shared/subagent-hygiene.ts";
@@ -217,6 +218,22 @@ export function listCommanderPanelSnapshots(
     !agent.archivedAt && !agent.background && activeAgentStatuses.includes(agent.status) &&
     hasLocalParent(paseo, resolveSessionIdentity(agent), commanderId)
   ), undefined, true);
+}
+
+// Panel scans can return tombstones. Count only after the caller merges and scopes the rows.
+export function createRoleCapacityLookup(agents: readonly Pick<WorkspaceTeamAgent, "roleId" | "status">[]) {
+  const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
+  for (const { roleId, status } of agents) {
+    if (!roleId) continue;
+    const counts = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
+    if (isBusyAgentStatus(status)) counts.runningCount++;
+    if (status === "idle") counts.idleCount++;
+    countsByRole.set(roleId, counts);
+  }
+  return ({ roleId, maxConcurrency }: { roleId: string; maxConcurrency: number }) => {
+    const { runningCount, idleCount } = countsByRole.get(roleId.toLowerCase()) ?? { runningCount: 0, idleCount: 0 };
+    return { runningCount, idleCount, availableSlots: Math.max(0, maxConcurrency - runningCount) };
+  };
 }
 
 export function toWorkspaceTeamAgent(agent: PaseoAgent, panelWorkspaceId?: string | null): z.output<typeof WorkspaceTeamAgentSchema> {
@@ -597,15 +614,16 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
 async function buildRosterResult(
   paseo: PaseoApi,
   agent: PaseoAgent,
-  settings: TeamSettingsValues,
+  getSettings: () => TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[],
   signal?: AbortSignal,
   desktopQaCoordinator?: DesktopQaCoordinator,
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
-  queueSettings: QueueSettings = () => settings,
+  queueSettings: QueueSettings = getSettings,
 ) {
+  const settings = getSettings();
   const { workspaceId = null, cwd, provider } = agent;
   const { preset, presetId, enabled, source, excludedByDirectory, sessionMemberOverrides } = resolveEffectiveTeamConfig({
     ...agent, settings, homeDir,
@@ -615,36 +633,6 @@ async function buildRosterResult(
   const desktopOperators = desktopEnabled && desktopQaCoordinator ? new Set<string>() : undefined;
   const { children, ...listing } = await listTeamAgents(paseo, agent.id, resolved, presetId, {
     enabled, catalogProviders, panelWorkspaceId: workspaceId, signal, desktopOperators, includeClosed: true,
-  });
-  const countsByRole = new Map<string, { runningCount: number; idleCount: number }>();
-  for (const { roleId, status } of listing.agents) {
-    const counts = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
-    if (isBusyAgentStatus(status)) counts.runningCount++;
-    if (status === "idle") counts.idleCount++;
-    countsByRole.set(roleId, counts);
-  }
-  const members = resolved.map((item) => {
-    const roleId = item.member.roleId.toLowerCase();
-    const summary = summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, roleId));
-    const { runningCount, idleCount } = countsByRole.get(roleId) ?? { runningCount: 0, idleCount: 0 };
-    return {
-      ...summary,
-      runningCount, idleCount, availableSlots: Math.max(0, summary.maxConcurrency - runningCount),
-      name: item.member.name,
-      enabled: item.member.enabled,
-      responsibilities: item.member.responsibilities,
-      createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
-    };
-  });
-  // Live history fallbacks know the platform and policy, but have no lock coordinator.
-  const occupancy = desktopOperators && desktopQaCoordinator && {
-    ...desktopQaCoordinator.getRosterSummary(agent.id, workspaceId),
-    ...desktopQaCoordinator.rosterDiagnostics(),
-  };
-  const desktopQa = desktopEnabled ? { hostPlatform, strategy, settleMs, reuseWorkflows, ...occupancy } : undefined;
-  const desktopQaDispatch = occupancy && desktopOperators && planDesktopQaDispatch({
-    members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa: occupancy,
-    capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
   });
   const syncById = new Map(listing.agents.map((item) => [item.agentId, item.syncStatus]));
   const candidates = await cleanupCandidates(paseo, children, signal).catch(() => []);
@@ -661,16 +649,44 @@ async function buildRosterResult(
       if (summary !== undefined) view.messageQueue = summary;
     }
   }
+  // A host read can span both a manual toggle and the deadline. Resolve once for all output.
+  const capacity = createRoleCapacityLookup(listing.agents);
+  const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
+  const members = resolved.map((item) => {
+    const roleId = item.member.roleId.toLowerCase();
+    const summary = summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, roleId), swarmMode);
+    return {
+      ...summary,
+      ...capacity(summary),
+      name: item.member.name,
+      enabled: item.member.enabled,
+      responsibilities: item.member.responsibilities,
+      createAgentParams: buildMemberCreateAgentParams(item.member, presetId, item.status),
+    };
+  });
+  // Live history fallbacks know the platform and policy, but have no lock coordinator.
+  const occupancy = desktopOperators && desktopQaCoordinator && {
+    ...desktopQaCoordinator.getRosterSummary(agent.id, workspaceId),
+    ...desktopQaCoordinator.rosterDiagnostics(),
+  };
+  const desktopQa = desktopEnabled ? { hostPlatform, strategy, settleMs, reuseWorkflows, ...occupancy } : undefined;
+  const desktopQaDispatch = occupancy && desktopOperators && planDesktopQaDispatch({
+    members, agents: listing.agents.filter((item) => desktopOperators.has(item.agentId)), desktopQa: occupancy,
+    capacityKnown: enabled && listing.agentListError === null && !signal?.aborted,
+  });
   const text = [
+    ...(swarmMode.active ? ["## Swarm 并行模式", formatSwarmModeInstructions(swarmMode), ""] : []),
     `## ${preset.name}（\`${presetId}\`）`,
     "",
     `团队模式 ${enabled ? "已开启" : "已关闭"}。`,
     "",
     "### 团队成员",
     ...members.flatMap(({ name, roleId, enabled: memberEnabled, responsibilities, createAgentParams, status, fallbackReason,
-      overriddenInSession, poolModels, maxConcurrency, runningCount, idleCount, availableSlots }) => [
+      overriddenInSession, poolModels, maxConcurrency, baseMaxConcurrency, runningCount, idleCount, availableSlots }) => [
       `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}${responsibilities ? ` · ${responsibilities}` : ""}`,
-      `  并行上限 ${maxConcurrency} · 运行中 ${runningCount}/${maxConcurrency} · 空闲 ${idleCount} · 剩余槽位 ${availableSlots}` +
+      `  并行上限 ${maxConcurrency}` +
+        (baseMaxConcurrency !== undefined && maxConcurrency > baseMaxConcurrency ? `（常规 ${baseMaxConcurrency}，Swarm 生效）` : "") +
+        ` · 运行中 ${runningCount}/${maxConcurrency} · 空闲 ${idleCount} · 剩余槽位 ${availableSlots}` +
         (availableSlots === 0
           ? "（已达并行上限，严禁再派发，请等完成回调）"
           : `（本轮复用+新建合计不超过 ${availableSlots}）`),
@@ -704,19 +720,20 @@ async function buildRosterResult(
 export async function resolveAgentLiveRosterSnapshot(
   paseo: PaseoApi,
   agentId: string,
-  settings: TeamSettingsValues,
+  settings: TeamSettingsValues | (() => TeamSettingsValues),
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] | ((cwd: string) => Promise<readonly ProviderCatalogEntry[]>),
   hostPlatform: HostPlatform = detectHostPlatform(),
   getProtectedAgentIds?: () => ReadonlySet<string>,
-  queueSettings: QueueSettings = () => settings,
+  queueSettings?: QueueSettings,
 ) {
   const result = await paseo.agents.ref(agentId).refresh();
   const agent = result?.agent;
   if (!agent || agent.id !== agentId || !isActiveCommander(agent)) return null;
   const providers = typeof catalogProviders === "function" ? await catalogProviders(agent.cwd) : catalogProviders;
+  const getSettings = typeof settings === "function" ? settings : () => settings;
   const { snapshot, structuredContent } = await buildRosterResult(
-    paseo, agent, settings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
+    paseo, agent, getSettings, homeDir, providers, undefined, undefined, hostPlatform, getProtectedAgentIds, queueSettings,
   );
   // The compact timeline schema only preserves the markdown representation of desktop QA.
   return { ...snapshot, ...(structuredContent.desktopQa ? { desktopQa: structuredContent.desktopQa } : {}) };
@@ -753,7 +770,7 @@ export function createRosterTool(
       const after = resolveSessionIdentity(current);
       if (before.parentAgentId !== after.parentAgentId || before.parentServerId !== after.parentServerId) return unavailable;
       const { text, structuredContent, snapshot } = await buildRosterResult(
-        paseo, current, getSettings(), homeDir, catalogProviders, signal,
+        paseo, current, getSettings, homeDir, catalogProviders, signal,
         typeof desktopQaCoordinator === "function" ? desktopQaCoordinator() : desktopQaCoordinator,
         hostPlatform, undefined, () => isQueueReady() ? getSettings() : undefined,
       );
@@ -1098,6 +1115,7 @@ export function createUpdateMemberModelTool(
       const listing = await listTeamAgents(paseo, current.id, resolved, presetId, {
         enabled: true, affectedRoles, signal, catalogProviders: providers, panelWorkspaceId: current.workspaceId,
       });
+      const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
       return {
         text: [
           clearAll ? "已清除当前指挥会话的全部成员模型覆盖。" : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : `已保存 \`${roleId}\` 的会话模型覆盖。`,
@@ -1105,7 +1123,9 @@ export function createUpdateMemberModelTool(
         ].join("\n"),
         structuredContent: {
           presetId, sessionMemberOverrides, affectedAgents: listing.agents, agentListError: listing.agentListError,
-          resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase()))),
+          resolvedMembers: resolved.map((item) => summarizeResolvedMember(
+            item, Object.hasOwn(sessionMemberOverrides, item.member.roleId.toLowerCase()), swarmMode,
+          )),
         },
       };
     },

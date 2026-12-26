@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.14.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.3`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.15.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The development SDK is pinned to `0.22.3`. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -9,6 +9,7 @@ Paseo Team Manager v0.14.0 gives top-level and nested Commanders independent tea
 - **Automatic Commander instructions** — Enabled top-level and nested Commanders receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
+- **Temporary Swarm mode** — Raise each role's parallel limit up to 128 for a timed session or until you switch it off. Running Commanders see the change on their next roster call.
 - **Native Paseo collaboration** — The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with persistent subscriptions for completion reports and the native Subagents track.
 - **Role isolation and configuration fallback** — Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Team members receive only their role instructions.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
@@ -215,30 +216,32 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.
 
 ## Settings migration
 
-v0.14.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings need no migration. The global rename preference leaves team and member sync fingerprints unchanged.
+v0.15.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
 v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only.
 
-### Offline rollback from v0.14 to v0.13, v0.9 or settings v8
+### Offline rollback from v0.15 to v0.14, v0.13, v0.9 or settings v8
 
 1. Finish or safely cancel the current QA task, confirm that Freefall is idle, stop the host and back up its team settings. Keep the v9 backup for advanced strategy settings that v8 cannot represent.
-2. Export the team settings as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.14.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. The default writes the v0.13.0 projection. Set `target` to `"v090"` for v0.9.0 or `"v8"` for v0.7.0. Existing files are never overwritten.
+2. Export the team settings to `team-v9.json` as a JSON values object or a `{ version: 9, values }` envelope. In the **v0.15.0** checkout, run the following command with a Node runtime supporting TypeScript stripping. The default writes `team-v014.json`. For an older release set `target` to `"v013"`, `"v090"` or `"v8"` for v0.13.0, v0.9.0 or v0.7.0 respectively.
 
 ```sh
 node --experimental-strip-types --input-type=module <<'JS'
 import { readFile, writeFile } from "node:fs/promises"
 import { downgradeTeamSettingsV014ToV013, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV9ToV8 } from "./shared/desktop-qa-settings.ts"
-const input = JSON.parse(await readFile("team-v9.json", "utf8"))
-const target = "v013"
-const output = target === "v013" ? downgradeTeamSettingsV014ToV013(input)
+import { downgradeTeamSettingsV015ToV014 } from "./shared/swarm-mode.ts"
+const input = downgradeTeamSettingsV015ToV014(JSON.parse(await readFile("team-v9.json", "utf8")))
+const target = "v014"
+const output = target === "v014" ? input
+  : target === "v013" ? downgradeTeamSettingsV014ToV013(input)
   : target === "v090" ? downgradeTeamSettingsV010ToV090(input) : downgradeTeamSettingsV9ToV8(input)
 await writeFile(`team-${target}.json`, JSON.stringify(output, null, 2), { mode: 0o600, flag: "wx" })
 JS
 ```
 
-3. For v0.13.0 verify that only `desktopQADeciderPolicy` was removed and the envelope stays at version 9. Leave v3 workflows separate from the previous cache. For v0.9.0 check that the envelope stays at version 9, `desktopQAOptions` is absent and both model placeholders are `inherit`. For v0.7.0 check version 8 and the absence of both desktop objects. In either case `enableFreefallMcp` must match the original enable switch. Restore the projection offline, reinstall the target release and restart. Retain the original backup to restore extended settings later.
+3. The v0.14.0 projection removes `swarmMode`, caps every saved `presets[].members[].maxConcurrency` above 6 at 6 and keeps version 9. For v0.13.0 verify that `desktopQADeciderPolicy` is also removed. Leave v3 workflows separate from the previous cache. For v0.9.0 check that the envelope stays at version 9, `desktopQAOptions` is absent and both model placeholders are `inherit`. For v0.7.0 check version 8 and the absence of both desktop objects. In each case `enableFreefallMcp` must match the original enable switch. Restore the projection offline, reinstall the target release and restart. Keep the original backup to recover higher role limits and Swarm preferences later.
 
 Run `npm run typecheck`, `npm test` and `git diff --check`. The 16 cases in `server/__tests__/freefall-v030-acceptance.test.ts` replay contract fixtures through the real tool and coordinator with a synthetic host timeline, temporary storage and injected adapters. Live acceptance needs an isolated target.
 
@@ -252,7 +255,7 @@ An unavailable versioned manual slot can use the highest selectable model in the
 
 In the role editor, large host catalogs open in a dedicated model picker modal backed by a scrollable `FlatList` with live search by display name or full model ID. Multi-model pool slots already using a same-provider model are marked as occupied to prevent duplicate entries, re-selecting the current model keeps existing thinking and feature settings intact, and offline or empty catalogs fall back cleanly to manual text input.
 
-Each role supports a `maxConcurrency` limit from 1 to 6. The new QA default of `3` keeps settings at v9 and preserves saved QA limits. The earlier v5 → v6 migration fills missing limits with `1` and preserves explicit values. Role IDs must be unique within a preset, ignoring case. For legacy duplicates, migration keeps the first occurrence and gives the others stable, unused suffixes. Changing capacity updates the team sync fingerprint and preserves session model overrides.
+Each role supports an integer `maxConcurrency` of 1–128. In preset order, the default limits are `2/2/2/1/2/3/3` for full-stack and `2/2/2/1/1/2/3` for Blender. The earlier v5 → v6 migration fills missing limits with `1` and preserves explicit values. Role IDs must be unique within a preset, ignoring case. For legacy duplicates, migration keeps the first occurrence and gives the others stable, unused suffixes. Editing a saved role limit updates the team sync fingerprint and preserves session model overrides.
 
 Auto-match and fallback inherit Paseo's session permission defaults. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it.
 
@@ -262,13 +265,21 @@ The host provider catalog caches up to 32 directory scopes and invalidates them 
 
 ## Parallel dispatch and worktrees
 
-The Commander prompt and `team_get_roster` show the configured parallel limit for every Core and On-demand role, including roles limited to one instance. Before dispatching, the Commander checks the live roster for remaining slots and sync plans. `running` and `initializing` instances of the same role count toward its limit across models and worktrees. Reused and newly created instances together must fit within the role's remaining slots. When a role is at capacity, the Commander must wait for a completion callback before assigning more work.
+The Commander prompt and `team_get_roster` show the effective parallel limit for every Core and On-demand role, including roles limited to one instance. Before dispatching, the Commander checks the live roster for remaining slots and sync plans. `running` and `initializing` instances of the same role count toward its limit across models and worktrees. Reused and newly created instances together must fit within the role's remaining slots. When a role is at capacity, the Commander must wait for a completion callback before assigning more work.
 
 Idle subagents occupy no parallel slots. The Commander prefers an idle instance whose provider, model and workspace match the task, assigns one task per instance in each batch, and names parallel copies like `[backend] #2 API tests`. It keeps the latest healthy idle context per role and calls `archive_agent` for excess copies and closed helpers. After reviewing and merging a worktree, the Commander explicitly archives its idle session.
 
 Read-only roles can share the current workspace. Roles that write files can share it if their writable paths are strictly disjoint and builds, dependencies, and commits do not conflict. Subagents must avoid concurrent commits or dependency installation. For overlapping files, build or test locks, or competing implementations, the Commander creates a separate worktree and reviews the changes before merging.
 
-Commander instructions apply a soft limit of one concurrent high-cost instance across roles. Fable and Astra versions older than 6.3 or unknown count toward this limit. Astra 6.3 and later may run in parallel up to each role's configured limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
+Outside Swarm mode, Commander instructions apply a soft limit of one concurrent high-cost instance across roles. Fable and Astra versions older than 6.3 or unknown count toward this limit. Astra 6.3 and later may run in parallel up to each role's configured limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
+
+### Temporary Swarm mode
+
+Swarm applies across the host's teams. Choose a multiplier of 2–16 (default 4) or a per-role target of 1–128 (default 16). Both modes cap each role at 128 and preserve higher saved limits. For example, a multiplier of 4 gives a two-slot backend role eight slots. A target of 16 gives it 16 slots and keeps a 32-slot role at 32. The roster reports the saved value in `baseMaxConcurrency` and the live limit in `maxConcurrency`.
+
+Set a duration of 2, 6, 12 or 24 hours (default 24) or choose manual shutoff (`durationHours: null`). Changing the duration starts a new window. The next `team_get_roster` call reflects activation, expiry or manual shutoff even in a running Commander session. At expiry the role returns to its saved limit. Existing tasks finish normally. A role with three busy instances and a base limit of two has zero slots until only one remains busy.
+
+The Swarm banner lifts the usual one-instance high-cost limit for the active window. Commanders can distribute independent modules, files, tests and reviews in parallel, isolate conflicting writes in worktrees and review diffs before merging. Freefall still allows one desktop operator per host, and operations on the same mobile device run serially.
 
 ## Changing models in an existing Commander session
 

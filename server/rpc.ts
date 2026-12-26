@@ -25,11 +25,13 @@ import {
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../shared/prompt-builder.ts";
 import { RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { FeatureValueSchema, formatProviderModel, METADATA_KEYS, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
+import { resolveSwarmModeState, toSwarmModeSummary } from "../shared/swarm-mode.ts";
 import type { ProviderCatalogCache } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
-  clearCommanderSessionOverrides, handleReloadIdleSessions, isActiveCommander, listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
+  clearCommanderSessionOverrides, createRoleCapacityLookup, handleReloadIdleSessions, isActiveCommander,
+  listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
   handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, reloadGeneration, resolveAgentLiveRosterSnapshot, toWorkspaceTeamAgent,
 } from "./tools.ts";
 import type { HostAgent, HostPaseoApi, HostProviderControlsInput } from "./paseo-types.ts";
@@ -121,12 +123,14 @@ async function getSessionTitleManagementSummary(
 export async function handleWorkspaceTeamState(
   { workspaceId, agentId, cwd }: WorkspaceTeamStateInput,
   paseo: PaseoApi,
-  settings: TeamSettingsValues,
+  settingsSource: TeamSettingsValues | (() => TeamSettingsValues),
   homeDir: string,
   catalog: readonly ProviderCatalogEntry[] | ((cwd?: string) => Promise<readonly ProviderCatalogEntry[]>) = [],
   sessionTitleWriter?: SessionTitleWriter,
-  queueSettings: QueueSettings = () => settings,
+  queueSettings?: QueueSettings,
 ): Promise<WorkspaceTeamStateOutput> {
+  const getSettings = typeof settingsSource === "function" ? settingsSource : () => settingsSource;
+  const settings = getSettings();
   const [workspace, agents] = await Promise.all([
     Promise.resolve().then(() => paseo.workspaces.ref(workspaceId).refresh()).catch(() => null),
     listWorkspaceAgents(paseo, { workspaceId, homeDir, includeBackground: true }).catch(() => []),
@@ -139,10 +143,12 @@ export async function handleWorkspaceTeamState(
   const visibleAgents = new Map(agents.map((item) => [item.id, item]));
   const scanTargets = agent && isActiveCommander(agent) ? [agent] : agents.filter(isActiveCommander);
   const scannedIds = new Set(scanTargets.map(({ id }) => id));
-  const childLists = await Promise.all([...scannedIds].map(id =>
-    listCommanderPanelSnapshots(paseo, id, visibleAgents).catch(() => [])));
+  const childLists = await Promise.all([...scannedIds].map(async id => ({
+    id, children: await listCommanderPanelSnapshots(paseo, id, visibleAgents).catch(() => null),
+  })));
   const refreshed = new Set<string>();
-  for (const children of childLists) {
+  for (const { children } of childLists) {
+    if (!children) continue;
     for (const child of children) {
       refreshed.add(child.id);
       if (child.archivedAt) {
@@ -201,13 +207,18 @@ export async function handleWorkspaceTeamState(
   // A stale workspace-only row is never sufficient to authorize a queue read.
   const queues = enabled && active ? await readLiveAgentMessageQueues(
     paseo, views.filter(({ item, view }) => view.parentAgentId === active.id && refreshed.has(item.id)).map(({ item }) => item),
-    active, homeDir, queueSettings,
+    active, homeDir, queueSettings ?? getSettings,
   ) : undefined;
   const { resolved } = resolvePresetMembers(preset, catalogProviders, target?.provider ?? null);
   const plansByCommander = new Map(parentPlans);
   if (enabled && active) {
     plansByCommander.set(active.id, { resolved, presetId, providers: catalogProviders });
   }
+  const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
+  const capacity = active && childLists.some(({ id, children }) => id === active.id && children !== null)
+    ? createRoleCapacityLookup(views.flatMap(({ view }) =>
+        view.parentAgentId === active.id && view.sessionKind === "team-member" && !view.background ? [view] : []))
+    : undefined;
   return {
     workspaceId,
     cwd: directory,
@@ -220,7 +231,12 @@ export async function handleWorkspaceTeamState(
     ...(!agentId ? { activeCommanderId: inferred?.id ?? null } : {}),
     ...(sessionTitleManagement ? { sessionTitleManagement } : {}),
     sessionMemberOverrides: effective.sessionMemberOverrides,
-    resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase()))),
+    swarmMode: toSwarmModeSummary(swarmMode),
+    resolvedMembers: resolved.map((item) => {
+      const overridden = Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase());
+      const summary = summarizeResolvedMember(item, overridden, swarmMode);
+      return { ...summary, ...capacity?.(summary) };
+    }),
     agents: views.map(({ item, view }) => {
       const parentId = view.parentAgentId;
       const parentPlan = parentId ? plansByCommander.get(parentId) : undefined;
@@ -435,7 +451,8 @@ export async function handleSetSessionTitleManagement(
 }
 
 export function handlePreviewCommanderPrompt(
-  { preset: draft, presetId, cwd, workspaceId, roleId, desktopQA: preview, enableFreefallMcp: previewFreefall }: PreviewCommanderPromptInput,
+  { preset: draft, presetId, cwd, workspaceId, roleId, desktopQA: preview,
+    enableFreefallMcp: previewFreefall, swarmMode: previewSwarm }: PreviewCommanderPromptInput,
   settings: TeamSettingsValues,
   homeDir: string,
   catalogProviders: readonly ProviderCatalogEntry[] = [],
@@ -448,6 +465,7 @@ export function handlePreviewCommanderPrompt(
     ...preview, enabled: preview?.enabled ?? previewFreefall,
   });
   const desktopQA = resolveDesktopQaSettings(patched);
+  const swarmMode = resolveSwarmModeState(previewSwarm ?? settings.swarmMode);
   const enableFreefallMcp = desktopQA.enabled;
   const { resolved } = resolvePresetMembers(preset, catalogProviders);
   const role = roleId?.trim().toLowerCase();
@@ -457,9 +475,10 @@ export function handlePreviewCommanderPrompt(
   );
   return {
     presetId: preset.id,
-    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform }),
+    swarmMode: toSwarmModeSummary(swarmMode),
+    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform, swarmMode }),
     rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp, hostPlatform }) : null,
-    resolvedMembers: resolved.map((item) => summarizeResolvedMember(item)),
+    resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, false, swarmMode)),
   };
 }
 
@@ -486,7 +505,7 @@ export async function handleRosterCallDetail(
 
     await settings.waitReady();
     const snapshot = await resolveAgentLiveRosterSnapshot(
-      paseo, agentId, settings.getSettings(), homeDir, catalogCache ? (cwd) => {
+      paseo, agentId, settings.getSettings, homeDir, catalogCache ? (cwd) => {
         catalogCache.bind(paseo);
         return catalogCache.ensureFresh(paseo, { cwd });
       } : [], undefined, getProtectedAgentIds, liveQueueSettings(settings),
@@ -551,7 +570,7 @@ export function registerTeamRpcs(
   });
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
     await cache.waitReady();
-    return handleWorkspaceTeamState(input, paseo, cache.getSettings(), homeDir,
+    return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
       catalogCache && ((cwd) => catalogCache.ensureFresh(paseo, { cwd })),
       cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache));
   });

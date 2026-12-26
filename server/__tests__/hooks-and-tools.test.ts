@@ -14,6 +14,7 @@ import { extractEmbeddedRosterOutput, type RosterSnapshot } from "../../shared/r
 import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
 } from "../../shared/settings.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
 import { clearCommanderSessionOverrides, createRenameSessionTool, createRosterTool, createUpdateMemberModelTool, listCommanderDriftedSubagents } from "../tools.ts";
 import { handleSetSessionTitleManagement } from "../rpc.ts";
@@ -187,6 +188,16 @@ test("open skips history and background and adds the commander prompt and roster
   assert.match(prompt.split("### 按需角色")[0], /### 常驻团队成员[\s\S]*- 运维与部署 devops 并行 1 /);
   assert.doesNotMatch(prompt, /"modeId"/);
   assert.equal(openRequest.tools.length, 0);
+});
+
+test("open injects the current Swarm capacity until the exact deadline", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const swarmMode = buildSwarmModeTogglePatch(undefined, true, { multiplier: 3, durationHours: 2 });
+  const open = () => applyAgentOpenBefore(openRequest, { ...settings, swarmMode }, tool, homeDir, codexCatalog);
+  assert.match(open()?.appendSystemPrompt?.[0] ?? "", /backend 并行 6[\s\S]*### Swarm 并行模式[\s\S]*倍率 ×3/);
+  t.mock.timers.tick(2 * 3_600_000);
+  const baseline = applyAgentOpenBefore(openRequest, settings, tool, homeDir, codexCatalog);
+  assert.deepEqual(open()?.appendSystemPrompt, baseline?.appendSystemPrompt);
 });
 
 test("open applies the host Freefall setting to the Commander and only the designated children", () => {

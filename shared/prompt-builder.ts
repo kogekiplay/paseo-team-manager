@@ -4,7 +4,8 @@ export { resolveFreefallRoleTier, type FreefallRoleTier } from "./freefall-qa.ts
 import type { ResolvedTeamMember } from "./catalog-defaults.ts";
 import type { ResolvedModelSpec } from "./roster-timeline.ts";
 import type { SubagentSyncPlan } from "./team-sync.ts";
-import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberMaxConcurrency, getMemberModelSpecs, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
+import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberModelSpecs, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
+import { resolveEffectiveMemberConcurrency, type ResolvedSwarmModeState } from "./swarm-mode.ts";
 
 function buildModelParams(spec: ResolvedModelSpec, status?: ResolvedTeamMember["status"]) {
   const { modeId, thinkingOptionId, features } = spec;
@@ -106,9 +107,18 @@ function desktopRoleInstructions(roleId: string, hostPlatform: HostPlatform, set
   ];
 }
 
+export function formatSwarmModeInstructions(swarm: ResolvedSwarmModeState): string {
+  const strategy = swarm.concurrencyMode === "multiplier" ? `倍率 ×${swarm.multiplier}` : `目标 ${swarm.targetConcurrency}`;
+  const duration = swarm.remainingMs === null ? "手动关闭" : `剩余约${Math.ceil(swarm.remainingMs / 60_000)}分钟`;
+  return `Swarm 已开启（${strategy}，${duration}）。` +
+    "临时解除高成本模型（fable、6.0–6.2或版本不明的astra）≤1限制，按角色生效上限调度。" +
+    '按独立模块、文件、测试、多角度审查拆片并行扇出。并行写有文件/构建/测试/git冲突先用`create_workspace(isolation: "worktree")`隔离，统一审diff合入。' +
+    "单机桌面锁Freefall=1，同设备锁严格串行。到期或关闭恢复常规上限，不中断运行中子智能体。";
+}
+
 export function buildCommanderPrompt({
   preset, cwd, workspaceId, resolvedMembers, sessionMemberOverrides = {}, driftedSubagents = [], desktopQA, enableFreefallMcp = false,
-  hostPlatform = detectHostPlatform(),
+  hostPlatform = detectHostPlatform(), swarmMode,
 }: {
   preset: TeamPreset;
   cwd?: string | null;
@@ -119,6 +129,7 @@ export function buildCommanderPrompt({
   hostPlatform?: HostPlatform;
   enableFreefallMcp?: boolean;
   desktopQA?: DesktopQaSettings;
+  swarmMode?: ResolvedSwarmModeState;
 }): string {
   const labels = { [LABEL_KEYS.role]: "<roleId>", [LABEL_KEYS.preset]: "<presetId>" };
   const lines = [
@@ -133,7 +144,7 @@ export function buildCommanderPrompt({
 
   function memberLine(member: TeamMember) {
     return [
-      `- ${member.name} ${member.roleId} 并行 ${getMemberMaxConcurrency(member)}`,
+      `- ${member.name} ${member.roleId} 并行 ${resolveEffectiveMemberConcurrency(member, swarmMode)}`,
       member.responsibilities.trim(),
       Object.hasOwn(sessionMemberOverrides, member.roleId.toLowerCase()) && "当前会话模型覆盖已生效，优先于预设",
     ].filter(Boolean).join(" ");
@@ -212,9 +223,13 @@ export function buildCommanderPrompt({
     "3. 优先复用同提供方/模型/工作区idle，每实例每批≤1项。in-sync优先，update-in-place空闲先update_agent，replace-provider按需新建交接摘要，接管后归档旧会话，勿1:1克隆。用户选权限模式。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle。多余、已合入worktree、closed用archive_agent归档。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree。",
     '4. 只读可共享并行。写仅限文件白名单互斥且构建/依赖/提交无冲突时共享，禁子并发git commit或装依赖。冲突（含测试锁、方案竞争）先用`create_workspace(isolation: "worktree")`隔离，指挥审查合入。',
     "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。忙时勿连发steer，目标作废或止损用interrupt。",
-    "6. 按名册首选/备选，禁擅用池外高成本模型。单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限。",
+    "6. 按名册首选/备选，禁擅用池外高成本模型。" +
+      (swarmMode?.active ? "以最新 team_get_roster 为准。无 Swarm 横幅时，" : "") +
+      "单指挥高成本（fable、6.0–6.2或版本不明的astra）默认并行≤1，除非用户本轮明确点名，仍受角色上限。gpt-6.3-astra起按角色上限。",
     "7. 按用户要求用team_update_member_model更新/重置覆盖并同步，忙则完成后同步，重开有效。",
   );
+
+  if (swarmMode?.active) lines.push("### Swarm 并行模式", formatSwarmModeInstructions(swarmMode));
 
   if (desktopQA?.enabled ?? enableFreefallMcp) {
     const { commanderLine, platformLabel, scoringChannels } = describeHostQaLanes(hostPlatform);

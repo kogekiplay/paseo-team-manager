@@ -7,6 +7,7 @@ import {
   type TeamMember,
   type TeamPreset,
 } from "./settings.ts";
+import { resolveEffectiveMemberConcurrency, type ResolvedSwarmModeState } from "./swarm-mode.ts";
 import type {
   ProviderCatalogControl,
   ProviderCatalogEntry,
@@ -510,7 +511,9 @@ export function resolvePresetMembers(
   return { preset, resolved: preset.members.map((member) => resolveTeamMember(member, providers, fallbackProvider)) };
 }
 
-export function summarizeResolvedMember(resolved: ResolvedTeamMember, overriddenInSession = false): ResolvedMemberSummary {
+export function summarizeResolvedMember(
+  resolved: ResolvedTeamMember, overriddenInSession = false, swarmMode?: ResolvedSwarmModeState,
+): ResolvedMemberSummary {
   return {
     memberId: resolved.configured.id,
     roleId: resolved.configured.roleId,
@@ -523,7 +526,8 @@ export function summarizeResolvedMember(resolved: ResolvedTeamMember, overridden
     modeId: resolved.member.modeId,
     features: resolved.member.features,
     poolModels: resolved.resolvedPool,
-    maxConcurrency: getMemberMaxConcurrency(resolved.configured),
+    baseMaxConcurrency: getMemberMaxConcurrency(resolved.configured),
+    maxConcurrency: resolveEffectiveMemberConcurrency(resolved.configured, swarmMode),
     fallbackReason: resolved.fallbackReason,
     overriddenInSession,
   };

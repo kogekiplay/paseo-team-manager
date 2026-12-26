@@ -695,4 +695,75 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.match(en.get("settings.desktopQA.deciderPolicy.scopeNotice") ?? "", /freefall_run_task/);
     assert.match(zhCN.get("settings.desktopQA.deciderPolicy.scopeNotice") ?? "", /freefall_run_task/);
   });
+
+  it("includes all v0.15.0 Swarm mode and 1-128 concurrency keys in both locales", () => {
+    const v015Keys = [
+      "settings.overview.swarmModeLabel",
+      "settings.overview.swarmStatusOff",
+      "settings.overview.swarmStatusExpired",
+      "settings.overview.swarmStatusManual",
+      "settings.overview.swarmStatusActiveTimed",
+      "settings.overview.swarmStatusActiveManual",
+      "settings.overview.swarmEnableAction",
+      "settings.overview.swarmDisableAction",
+      "settings.overview.swarmReenableAction",
+      "settings.orchestration.swarmConcurrencyBadge",
+      "settings.swarm.title",
+      "settings.swarm.subtitleOff",
+      "settings.swarm.subtitleActiveTimed",
+      "settings.swarm.subtitleActiveManual",
+      "settings.swarm.subtitleExpired",
+      "settings.swarm.badgeActive",
+      "settings.swarm.badgeExpired",
+      "settings.swarm.badgeOff",
+      "settings.swarm.strategyMultiplierShort",
+      "settings.swarm.strategyTargetShort",
+      "settings.swarm.switchLabel",
+      "settings.swarm.switchHint",
+      "settings.swarm.expiredNotice",
+      "settings.swarm.reenableAction",
+      "settings.swarm.configureAction",
+      "settings.swarm.collapseAction",
+      "settings.swarm.modeLabel",
+      "settings.swarm.modeMultiplier",
+      "settings.swarm.modeTarget",
+      "settings.swarm.multiplierLabel",
+      "settings.swarm.multiplierHint",
+      "settings.swarm.multiplierCustomLabel",
+      "settings.swarm.targetLabel",
+      "settings.swarm.targetHint",
+      "settings.swarm.targetCustomLabel",
+      "settings.swarm.durationLabel",
+      "settings.swarm.durationHint",
+      "settings.swarm.durationHoursOption",
+      "settings.swarm.durationManualOption",
+      "settings.swarm.safetyNoticeTitle",
+      "settings.swarm.safetyNoticeBody",
+      "memberModal.maxConcurrencyRangeHint",
+      "memberModal.maxConcurrencyInputA11y",
+      "panel.swarm.label",
+      "panel.swarm.statusOff",
+      "panel.swarm.statusExpired",
+      "panel.swarm.statusActiveTimed",
+      "panel.swarm.statusActiveManual",
+      "panel.swarm.strategyMultiplierShort",
+      "panel.swarm.strategyTargetShort",
+      "panel.swarm.enableAction",
+      "panel.swarm.disableAction",
+      "panel.swarm.reenableAction",
+      "panel.swarm.updatingAction",
+      "panel.swarm.enabledToast",
+      "panel.swarm.disabledToast",
+      "panel.swarm.failedToast",
+      "panel.swarm.effectiveConcurrencyBadge",
+    ];
+    for (const key of v015Keys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    assert.ok((en.get("memberModal.maxConcurrencyHint") ?? "").includes("1–128"));
+    assert.ok((zhCN.get("memberModal.maxConcurrencyHint") ?? "").includes("1–128"));
+  });
 });

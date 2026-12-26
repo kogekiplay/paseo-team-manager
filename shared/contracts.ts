@@ -9,6 +9,7 @@ import {
 } from "./roster-timeline.ts";
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 import { SessionTitleManagementStatusSchema } from "./session-title.ts";
+import { SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
 
 export { AgentSyncStatusSchema, EffectiveDecisionSourceSchema, MemberResolutionStatusSchema, ResolvedModelSpecSchema };
 export type { ResolvedModelSpec } from "./roster-timeline.ts";
@@ -57,6 +58,7 @@ export const ResolvedMemberSummarySchema = z.object({
   features: z.record(z.string(), FeatureValueSchema),
   poolModels: z.array(ResolvedModelSpecSchema).default([]),
   maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
+  baseMaxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).optional(),
   fallbackReason: z.string().nullable(),
   overriddenInSession: z.boolean().default(false),
 });
@@ -203,10 +205,15 @@ export const workspaceTeamStateOutputSchema = z.object({
   excludedByDirectory: z.string().nullable(),
   activePresetId: z.string(),
   activePreset: TeamPresetSchema,
+  swarmMode: SwarmModeSummarySchema.optional(),
   activeCommanderId: z.string().nullable().optional(),
   sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
-  resolvedMembers: z.array(ResolvedMemberSummarySchema),
+  resolvedMembers: z.array(ResolvedMemberSummarySchema.extend({
+    runningCount: z.number().int().nonnegative().optional(),
+    idleCount: z.number().int().nonnegative().optional(),
+    availableSlots: z.number().int().nonnegative().optional(),
+  })),
   agents: z.array(WorkspaceTeamAgentSchema),
 });
 export const previewCommanderPromptInputSchema = z.object({
@@ -217,9 +224,15 @@ export const previewCommanderPromptInputSchema = z.object({
   roleId: z.string().optional(),
   enableFreefallMcp: z.boolean().optional(),
   desktopQA: DesktopQaSettingsPatchSchema.optional(),
+  swarmMode: SwarmModeSettingsSchema.optional(),
 });
+export {
+  workspaceTeamStateOutputSchema as WorkspaceTeamStateOutputSchema,
+  previewCommanderPromptInputSchema as PreviewCommanderPromptInputSchema,
+};
 export const previewCommanderPromptOutputSchema = z.object({
   presetId: z.string(),
+  swarmMode: SwarmModeSummarySchema.optional(),
   commanderPrompt: z.string(),
   rolePrompt: z.string().nullable(),
   resolvedMembers: z.array(ResolvedMemberSummarySchema),

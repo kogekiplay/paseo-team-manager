@@ -17,11 +17,24 @@ import {
 import { readLabelValue, resolveSessionIdentity } from "../shared/policy.ts";
 import type { SessionTitleManagementStatus } from "../shared/session-title.ts";
 import {
+  getMemberMaxConcurrency,
   LABEL_KEYS,
+  MAX_MEMBER_CONCURRENCY,
   METADATA_KEYS,
   type MemberModelSpec,
   type TeamMember,
+  type TeamSettingsValues,
 } from "../shared/settings.ts";
+import {
+  normalizeSwarmModeSettings,
+  resolveEffectiveMemberConcurrency,
+  resolveSwarmModeState,
+  type ResolvedSwarmModeState,
+  type SwarmConcurrencyMode,
+  type SwarmDurationHours,
+  type SwarmModeSettings,
+  type SwarmModeSummary,
+} from "../shared/swarm-mode.ts";
 
 export type ResponsiveWidthTier = "wide" | "medium" | "narrow";
 export type SettingsTabId = "orchestration" | "desktop-qa" | "general";
@@ -1413,4 +1426,703 @@ export function createScopedPanelLoader<TState>(
       };
     },
   };
+}
+
+export const MEMBER_CONCURRENCY_PRESETS = [
+  1, 2, 4, 6, 8, 16, 32, 64, 128,
+] as const;
+
+export const SWARM_COUNTDOWN_TICK_MS = 30_000;
+
+export interface SwarmBannerView {
+  readonly active: boolean;
+  readonly expired: boolean;
+  readonly enabled: boolean;
+  readonly manual: boolean;
+  readonly remainingMs: number | null;
+  readonly expiresAt: number | null;
+  readonly concurrencyMode: SwarmConcurrencyMode;
+  readonly multiplier: number;
+  readonly targetConcurrency: number;
+  readonly durationHours: SwarmDurationHours;
+}
+
+export function formatSwarmRemainingTime(
+  remainingMs: number | null,
+  locale: string,
+): string | null {
+  if (remainingMs === null || !Number.isFinite(remainingMs)) {
+    return null;
+  }
+  const clampedMs = Math.max(0, remainingMs);
+  const isZh = locale.trim().toLowerCase().startsWith("zh");
+  if (clampedMs < 60_000) {
+    return isZh ? "<1分钟" : "<1m";
+  }
+  const totalMinutes = Math.floor(clampedMs / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours > 0 && minutes > 0) {
+    return isZh ? `${hours}小时 ${minutes}分` : `${hours}h ${minutes}m`;
+  }
+  if (hours > 0) {
+    return isZh ? `${hours}小时` : `${hours}h`;
+  }
+  return isZh ? `${minutes}分钟` : `${minutes}m`;
+}
+
+function isSwarmModeSummary(
+  swarm: SwarmModeSettings | SwarmModeSummary,
+): swarm is SwarmModeSummary {
+  return "active" in swarm && "expired" in swarm && "remainingMs" in swarm;
+}
+
+export function deriveSwarmBannerView(
+  swarm: SwarmModeSettings | SwarmModeSummary | null | undefined,
+  nowMs = Date.now(),
+): SwarmBannerView {
+  if (!swarm) {
+    const resolved = resolveSwarmModeState(undefined, nowMs);
+    return {
+      active: resolved.active,
+      expired: resolved.expired,
+      enabled: resolved.enabled,
+      manual: resolved.durationHours === null,
+      remainingMs: resolved.remainingMs,
+      expiresAt: resolved.expiresAt,
+      concurrencyMode: resolved.concurrencyMode,
+      multiplier: resolved.multiplier,
+      targetConcurrency: resolved.targetConcurrency,
+      durationHours: resolved.durationHours,
+    };
+  }
+
+  if (
+    isSwarmModeSummary(swarm) &&
+    swarm.expiresAt === null &&
+    !(swarm.enabled && swarm.activatedAt !== null && swarm.durationHours !== null)
+  ) {
+    return {
+      active: swarm.active,
+      expired: swarm.expired,
+      enabled: swarm.enabled,
+      manual:
+        swarm.durationHours === null ||
+        (swarm.active && swarm.expiresAt === null),
+      remainingMs: swarm.active ? swarm.remainingMs : null,
+      expiresAt: null,
+      concurrencyMode: swarm.concurrencyMode,
+      multiplier: swarm.multiplier,
+      targetConcurrency: swarm.targetConcurrency,
+      durationHours: swarm.durationHours,
+    };
+  }
+
+  const resolved = resolveSwarmModeState(swarm, nowMs);
+  return {
+    active: resolved.active,
+    expired: resolved.expired,
+    enabled: resolved.enabled,
+    manual:
+      resolved.durationHours === null ||
+      (resolved.active && resolved.expiresAt === null),
+    remainingMs: resolved.remainingMs,
+    expiresAt: resolved.expiresAt,
+    concurrencyMode: resolved.concurrencyMode,
+    multiplier: resolved.multiplier,
+    targetConcurrency: resolved.targetConcurrency,
+    durationHours: resolved.durationHours,
+  };
+}
+
+export function shouldRunSwarmCountdownTimer(
+  state: { readonly active: boolean; readonly expiresAt: number | null },
+  isVisible: boolean,
+): boolean {
+  return (
+    isVisible === true && state.active === true && state.expiresAt !== null
+  );
+}
+
+export function computeSwarmCountdownDelayMs(
+  remainingMs: number | null,
+  maxIntervalMs = SWARM_COUNTDOWN_TICK_MS,
+): number | null {
+  if (
+    remainingMs === null ||
+    !Number.isFinite(remainingMs) ||
+    remainingMs <= 0
+  ) {
+    return null;
+  }
+  const safeMax =
+    Number.isFinite(maxIntervalMs) && maxIntervalMs > 0
+      ? maxIntervalMs
+      : SWARM_COUNTDOWN_TICK_MS;
+  return Math.max(1, Math.min(safeMax, Math.ceil(remainingMs)));
+}
+
+export function resolveSwarmTimerTickNowMs(params: {
+  readonly actualNowMs: number;
+  readonly expiresAt: number | null;
+  readonly isFinalDeadlineTick: boolean;
+}): number {
+  if (
+    params.isFinalDeadlineTick &&
+    params.expiresAt !== null &&
+    Number.isFinite(params.expiresAt) &&
+    params.actualNowMs >= params.expiresAt - 10
+  ) {
+    return Math.max(params.actualNowMs, params.expiresAt);
+  }
+  return params.actualNowMs;
+}
+
+export interface SwarmCountdownSchedulePlan {
+  readonly action: "none" | "refresh_now" | "schedule";
+  readonly delayMs: number | null;
+  readonly isFinalDeadlineTick: boolean;
+  readonly nowMs: number;
+}
+
+export function planSwarmCountdownSchedule(params: {
+  readonly active: boolean;
+  readonly expiresAt: number | null;
+  readonly isVisible: boolean;
+  readonly nowMs?: number;
+  readonly maxIntervalMs?: number;
+}): SwarmCountdownSchedulePlan {
+  const nowMs = params.nowMs ?? Date.now();
+  if (
+    !shouldRunSwarmCountdownTimer(
+      { active: params.active, expiresAt: params.expiresAt },
+      params.isVisible,
+    ) ||
+    params.expiresAt === null ||
+    !Number.isFinite(params.expiresAt)
+  ) {
+    return {
+      action: "none",
+      delayMs: null,
+      isFinalDeadlineTick: false,
+      nowMs,
+    };
+  }
+
+  const liveRemainingMs = params.expiresAt - nowMs;
+  if (liveRemainingMs <= 0) {
+    return {
+      action: "refresh_now",
+      delayMs: null,
+      isFinalDeadlineTick: true,
+      nowMs,
+    };
+  }
+
+  const maxIntervalMs =
+    params.maxIntervalMs !== undefined &&
+    Number.isFinite(params.maxIntervalMs) &&
+    params.maxIntervalMs > 0
+      ? params.maxIntervalMs
+      : SWARM_COUNTDOWN_TICK_MS;
+  const delayMs = computeSwarmCountdownDelayMs(liveRemainingMs, maxIntervalMs);
+  if (delayMs === null) {
+    return {
+      action: "refresh_now",
+      delayMs: null,
+      isFinalDeadlineTick: true,
+      nowMs,
+    };
+  }
+
+  return {
+    action: "schedule",
+    delayMs,
+    isFinalDeadlineTick: liveRemainingMs <= maxIntervalMs,
+    nowMs,
+  };
+}
+
+export interface VisibilityRefreshTarget {
+  readonly document?: {
+    readonly visibilityState?: string;
+    readonly addEventListener?: (type: string, listener: () => void) => void;
+    readonly removeEventListener?: (
+      type: string,
+      listener: () => void,
+    ) => void;
+  };
+  readonly window?: {
+    readonly addEventListener?: (type: string, listener: () => void) => void;
+    readonly removeEventListener?: (
+      type: string,
+      listener: () => void,
+    ) => void;
+  };
+}
+
+export function subscribeSwarmVisibilityRefresh(
+  onRefresh: () => void,
+  env: VisibilityRefreshTarget = globalThis as unknown as VisibilityRefreshTarget,
+): () => void {
+  const doc = env.document;
+  const win = env.window;
+  const handleVisibilityChange = () => {
+    if (
+      !doc ||
+      doc.visibilityState === undefined ||
+      doc.visibilityState === "visible"
+    ) {
+      onRefresh();
+    }
+  };
+  const handleFocus = () => {
+    onRefresh();
+  };
+
+  doc?.addEventListener?.("visibilitychange", handleVisibilityChange);
+  win?.addEventListener?.("focus", handleFocus);
+
+  return () => {
+    doc?.removeEventListener?.("visibilitychange", handleVisibilityChange);
+    win?.removeEventListener?.("focus", handleFocus);
+  };
+}
+
+export function parseMemberConcurrencyInput(
+  raw: string,
+  fallback: number,
+): number {
+  const safeFallback = getMemberMaxConcurrency({ maxConcurrency: fallback });
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return safeFallback;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return safeFallback;
+  }
+  return Math.min(MAX_MEMBER_CONCURRENCY, parsed);
+}
+
+export function shouldResetMemberEditorDraft(
+  prev: { readonly open: boolean; readonly memberId: string | null },
+  next: { readonly open: boolean; readonly memberId: string | null },
+): boolean {
+  if (!next.open) return false;
+  if (!prev.open) return true;
+  return prev.memberId !== next.memberId;
+}
+
+export interface PanelMemberConcurrencyView {
+  readonly baseMaxConcurrency: number;
+  readonly effectiveMaxConcurrency: number;
+  readonly isSwarmBoosted: boolean;
+  readonly runningCount: number;
+  readonly idleCount: number;
+  readonly showSlotSummary: boolean;
+  readonly isAtCapacity: boolean;
+}
+
+export function derivePanelMemberConcurrencyView(params: {
+  readonly member: Pick<TeamMember, "maxConcurrency">;
+  readonly resolved?: {
+    readonly baseMaxConcurrency?: number;
+    readonly runningCount?: number;
+    readonly idleCount?: number;
+  };
+  readonly swarm: ResolvedSwarmModeState;
+  readonly slotCounts?: {
+    readonly runningCount: number;
+    readonly idleCount: number;
+  };
+}): PanelMemberConcurrencyView {
+  const baseMaxConcurrency =
+    params.resolved?.baseMaxConcurrency !== undefined
+      ? getMemberMaxConcurrency({
+          maxConcurrency: params.resolved.baseMaxConcurrency,
+        })
+      : getMemberMaxConcurrency(params.member);
+  const effectiveMaxConcurrency = resolveEffectiveMemberConcurrency(
+    { maxConcurrency: baseMaxConcurrency },
+    params.swarm,
+  );
+  const isSwarmBoosted =
+    params.swarm.active && effectiveMaxConcurrency > baseMaxConcurrency;
+  const runningCount =
+    params.slotCounts?.runningCount ?? params.resolved?.runningCount ?? 0;
+  const idleCount =
+    params.slotCounts?.idleCount ?? params.resolved?.idleCount ?? 0;
+  const showSlotSummary =
+    effectiveMaxConcurrency >= 2 || runningCount > 0 || idleCount > 0;
+  const isAtCapacity = runningCount >= effectiveMaxConcurrency;
+
+  return {
+    baseMaxConcurrency,
+    effectiveMaxConcurrency,
+    isSwarmBoosted,
+    runningCount,
+    idleCount,
+    showSlotSummary,
+    isAtCapacity,
+  };
+}
+
+export function buildSwarmPreviewStateKey(
+  state: Pick<
+    ResolvedSwarmModeState,
+    | "active"
+    | "expired"
+    | "concurrencyMode"
+    | "multiplier"
+    | "targetConcurrency"
+    | "durationHours"
+    | "remainingMs"
+  >,
+): string {
+  const remainingToken = !state.active
+    ? "inactive"
+    : state.remainingMs === null
+      ? "manual"
+      : String(Math.max(1, Math.ceil(state.remainingMs / 60_000)));
+  return [
+    state.active ? "1" : "0",
+    state.expired ? "1" : "0",
+    state.concurrencyMode,
+    String(state.multiplier),
+    String(state.targetConcurrency),
+    state.durationHours === null ? "manual" : String(state.durationHours),
+    remainingToken,
+  ].join(":");
+}
+
+export interface TaggedPreviewResult {
+  readonly stateKey: string;
+  readonly text: string;
+}
+
+export function acceptPreviewRpcResult(params: {
+  readonly result: {
+    readonly commanderPrompt: string;
+    readonly swarmMode?: SwarmModeSummary | null;
+  };
+  readonly expectedStateKey: string;
+}): TaggedPreviewResult | null {
+  if (params.result.swarmMode == null) {
+    return null;
+  }
+  const actualStateKey = buildSwarmPreviewStateKey(params.result.swarmMode);
+  if (actualStateKey !== params.expectedStateKey) {
+    return null;
+  }
+  return {
+    stateKey: actualStateKey,
+    text: params.result.commanderPrompt,
+  };
+}
+
+export function resolveDisplayedPreviewText(params: {
+  readonly rpcPreview: TaggedPreviewResult | null;
+  readonly currentStateKey: string;
+  readonly localFallbackPreview: string;
+}): string {
+  if (
+    params.rpcPreview !== null &&
+    params.rpcPreview.stateKey === params.currentStateKey
+  ) {
+    return params.rpcPreview.text;
+  }
+  return params.localFallbackPreview;
+}
+
+export interface CopyPreviewResolution {
+  readonly text: string;
+  readonly staleSwarmState: boolean;
+  readonly copyNowMs: number;
+}
+
+export function resolvePreviewTextForCopy(params: {
+  readonly swarmMode: SwarmModeSettings | undefined;
+  readonly renderedSwarmStateKey: string;
+  readonly displayedPreview: string;
+  readonly buildLiveFallbackPreview: (
+    liveSwarmState: ResolvedSwarmModeState,
+  ) => string;
+  readonly nowMs?: number;
+}): CopyPreviewResolution {
+  const copyNowMs = params.nowMs ?? Date.now();
+  const liveSwarmState = resolveSwarmModeState(params.swarmMode, copyNowMs);
+  const liveKey = buildSwarmPreviewStateKey(liveSwarmState);
+  if (liveKey !== params.renderedSwarmStateKey) {
+    return {
+      text: params.buildLiveFallbackPreview(liveSwarmState),
+      staleSwarmState: true,
+      copyNowMs,
+    };
+  }
+  return {
+    text: params.displayedPreview,
+    staleSwarmState: false,
+    copyNowMs,
+  };
+}
+
+export function reconcileLocalSettingsAfterQueueSettle<TTextPatch>(params: {
+  readonly confirmedValues: TeamSettingsValues;
+  readonly pendingUpdaters?: readonly ((
+    current: TeamSettingsValues,
+  ) => TeamSettingsValues)[];
+  readonly dirtyTextPatches?: readonly TTextPatch[];
+  readonly cloneValues: (values: TeamSettingsValues) => TeamSettingsValues;
+  readonly applyTextPatches?: (
+    values: TeamSettingsValues,
+    patches: readonly TTextPatch[],
+  ) => TeamSettingsValues;
+}): TeamSettingsValues {
+  let next = params.cloneValues(params.confirmedValues);
+  if (params.pendingUpdaters) {
+    for (const updater of params.pendingUpdaters) {
+      next = updater(next);
+    }
+  }
+  if (
+    params.applyTextPatches &&
+    params.dirtyTextPatches &&
+    params.dirtyTextPatches.length > 0
+  ) {
+    next = params.applyTextPatches(next, params.dirtyTextPatches);
+  }
+  return next;
+}
+
+export interface PostQueueConfirmedValuesInput {
+  readonly hookValues: TeamSettingsValues;
+  readonly hookRevision: string | null;
+  readonly lastSyncedRevision: string | null;
+  readonly storeReady: boolean;
+  readonly storeValues: TeamSettingsValues | null;
+  readonly storeRevision: string | null;
+  readonly lastOutcome: {
+    readonly ok: boolean;
+    readonly preparedInvalid: boolean;
+    readonly savedValues: TeamSettingsValues | null;
+    readonly revisionBefore: string | null;
+    readonly postWriteStoreConfirmed: boolean;
+    readonly postWriteConfirmedSnapshot?: {
+      readonly values: TeamSettingsValues;
+      readonly revision: string;
+      readonly rpcConfirmedSeq?: number;
+    } | null;
+  } | null;
+  readonly hadFailure: boolean;
+  readonly stalePreWriteRevisions?: ReadonlySet<string>;
+}
+
+export interface PostQueueReconcileDecision {
+  readonly shouldReconcile: boolean;
+  readonly confirmedValues: TeamSettingsValues | null;
+  readonly adoptedHostValues: boolean;
+  readonly nextSyncedRevision: string | null;
+  readonly stalePreWriteRevision: string | null;
+  readonly confirmedStoreRevision: string | null;
+}
+
+export function resolvePostQueueConfirmedValues(
+  input: PostQueueConfirmedValuesInput,
+): PostQueueReconcileDecision {
+  const hookHasNewRevision = input.hookRevision !== input.lastSyncedRevision;
+  const hookRevisionIsStale =
+    input.hookRevision !== null &&
+    Boolean(input.stalePreWriteRevisions?.has(input.hookRevision));
+  const nextSyncedRevisionWhenNotAdoptingHook =
+    input.hookRevision === input.lastSyncedRevision ||
+    input.hookRevision === input.lastOutcome?.revisionBefore ||
+    hookRevisionIsStale
+      ? input.hookRevision
+      : input.lastSyncedRevision;
+  const lastSucceeded =
+    input.lastOutcome !== null &&
+    input.lastOutcome.ok &&
+    !input.lastOutcome.preparedInvalid;
+
+  if (lastSucceeded && input.lastOutcome !== null) {
+    const rpcSnapshot = input.lastOutcome.postWriteConfirmedSnapshot ?? null;
+    const confirmedPostWriteValues =
+      rpcSnapshot !== null
+        ? rpcSnapshot.values
+        : input.storeReady
+          ? input.storeValues
+          : null;
+    const confirmedPostWriteRevision =
+      rpcSnapshot !== null
+        ? rpcSnapshot.revision
+        : input.storeReady
+          ? input.storeRevision
+          : null;
+
+    const hasAuthoritativePostWriteSnapshot =
+      rpcSnapshot !== null ||
+      (input.lastOutcome.postWriteStoreConfirmed &&
+        confirmedPostWriteValues !== null &&
+        confirmedPostWriteRevision !== null &&
+        confirmedPostWriteRevision !== input.lastOutcome.revisionBefore);
+
+    if (
+      hasAuthoritativePostWriteSnapshot &&
+      confirmedPostWriteValues !== null &&
+      confirmedPostWriteRevision !== null
+    ) {
+      if (input.hookRevision === confirmedPostWriteRevision) {
+        return {
+          shouldReconcile: true,
+          confirmedValues: input.hookValues,
+          adoptedHostValues: true,
+          nextSyncedRevision: input.hookRevision,
+          stalePreWriteRevision: null,
+          confirmedStoreRevision: null,
+        };
+      }
+
+      return {
+        shouldReconcile: true,
+        confirmedValues: confirmedPostWriteValues,
+        adoptedHostValues: false,
+        nextSyncedRevision: nextSyncedRevisionWhenNotAdoptingHook,
+        stalePreWriteRevision:
+          input.lastOutcome.revisionBefore !== confirmedPostWriteRevision
+            ? input.lastOutcome.revisionBefore
+            : null,
+        confirmedStoreRevision: confirmedPostWriteRevision,
+      };
+    }
+
+    if (
+      hookHasNewRevision &&
+      !hookRevisionIsStale &&
+      input.hookRevision !== input.lastOutcome.revisionBefore
+    ) {
+      return {
+        shouldReconcile: true,
+        confirmedValues: input.hookValues,
+        adoptedHostValues: true,
+        nextSyncedRevision: input.hookRevision,
+        stalePreWriteRevision: null,
+        confirmedStoreRevision: null,
+      };
+    }
+
+    if (input.lastOutcome.savedValues !== null) {
+      return {
+        shouldReconcile: true,
+        confirmedValues: input.lastOutcome.savedValues,
+        adoptedHostValues: false,
+        nextSyncedRevision: nextSyncedRevisionWhenNotAdoptingHook,
+        stalePreWriteRevision: null,
+        confirmedStoreRevision: null,
+      };
+    }
+
+    return {
+      shouldReconcile: true,
+      confirmedValues: input.hookValues,
+      adoptedHostValues: !hookRevisionIsStale,
+      nextSyncedRevision: !hookRevisionIsStale
+        ? input.hookRevision
+        : nextSyncedRevisionWhenNotAdoptingHook,
+      stalePreWriteRevision: null,
+      confirmedStoreRevision: null,
+    };
+  }
+
+  if (input.hadFailure || hookHasNewRevision) {
+    const useStoreValues =
+      input.storeReady &&
+      input.storeValues !== null &&
+      input.storeRevision !== null &&
+      input.storeRevision !== input.hookRevision &&
+      (input.hookRevision === input.lastSyncedRevision || hookRevisionIsStale);
+
+    return {
+      shouldReconcile: true,
+      confirmedValues: useStoreValues ? input.storeValues : input.hookValues,
+      adoptedHostValues: !useStoreValues,
+      nextSyncedRevision: useStoreValues
+        ? nextSyncedRevisionWhenNotAdoptingHook
+        : input.hookRevision,
+      stalePreWriteRevision: null,
+      confirmedStoreRevision: null,
+    };
+  }
+
+  return {
+    shouldReconcile: false,
+    confirmedValues: null,
+    adoptedHostValues: false,
+    nextSyncedRevision: input.lastSyncedRevision,
+    stalePreWriteRevision: null,
+    confirmedStoreRevision: null,
+  };
+}
+
+export async function commitIndependentSwarmUpdate(params: {
+  readonly computeNextSwarm: (
+    confirmedSwarm: SwarmModeSettings | undefined,
+    nowMs: number,
+  ) => SwarmModeSettings;
+  readonly now?: () => number;
+  readonly getConfirmedSwarm: () => SwarmModeSettings | undefined;
+  readonly getLocalValues: () => TeamSettingsValues;
+  readonly setLocalValues: (next: TeamSettingsValues) => void;
+  readonly persistSwarm: (
+    computeNext: (
+      confirmedSwarm: SwarmModeSettings | undefined,
+    ) => SwarmModeSettings,
+  ) => Promise<{
+    readonly ok: boolean;
+    readonly savedSwarm?: SwarmModeSettings;
+  }>;
+  readonly onRollback?: () => void;
+  readonly onError?: () => void;
+}): Promise<boolean> {
+  const readNow = params.now ?? Date.now;
+  let savedSwarm: SwarmModeSettings | undefined;
+  let ok = false;
+  try {
+    const result = await params.persistSwarm((confirmedSwarm) => {
+      const next = normalizeSwarmModeSettings(
+        params.computeNextSwarm(confirmedSwarm, readNow()),
+      );
+      savedSwarm = next;
+      return next;
+    });
+    ok = result.ok;
+    if (result.savedSwarm !== undefined) {
+      savedSwarm = result.savedSwarm;
+    }
+  } catch {
+    ok = false;
+  }
+
+  const currentLocal = params.getLocalValues();
+  if (ok) {
+    const confirmedNext =
+      savedSwarm ?? params.getConfirmedSwarm();
+    params.setLocalValues({
+      ...currentLocal,
+      ...(confirmedNext !== undefined ? { swarmMode: confirmedNext } : {}),
+    });
+    return true;
+  }
+
+  const confirmedHostSwarm = params.getConfirmedSwarm();
+  const rolledBack: TeamSettingsValues = { ...currentLocal };
+  if (confirmedHostSwarm !== undefined) {
+    rolledBack.swarmMode = { ...confirmedHostSwarm };
+  } else {
+    delete rolledBack.swarmMode;
+  }
+  params.setLocalValues(rolledBack);
+  params.onRollback?.();
+  params.onError?.();
+  return false;
 }

@@ -65,6 +65,14 @@ import {
   type TeamSettingsValues,
 } from "../shared/settings.ts";
 import {
+  applySwarmModePatch,
+  buildSwarmModeTogglePatch,
+  normalizeSwarmModeSettings,
+  resolveEffectiveMemberConcurrency,
+  resolveSwarmModeState,
+  type SwarmModeSettingsPatch,
+} from "../shared/swarm-mode.ts";
+import {
   classifyDesktopQaRefreshFeedback,
   DesktopQaSettingsSection,
   type RefreshDesktopQaError,
@@ -74,18 +82,47 @@ import { messages } from "./messages.ts";
 import {
   getParallelBadgePalette,
   getPoolBadgePalette,
+  getSwarmBadgePalette,
   ModelSpecPillsRow,
 } from "./model-spec-pills.tsx";
 import {
+  acceptPreviewRpcResult,
+  buildSwarmPreviewStateKey,
   classifyDesktopQaTabIndicator,
   classifyResponsiveWidth,
+  commitIndependentSwarmUpdate,
   DEFAULT_SETTINGS_TAB,
+  deriveSwarmBannerView,
+  formatSwarmRemainingTime,
   getCompactMemberPoolSummary,
+  planSwarmCountdownSchedule,
+  reconcileLocalSettingsAfterQueueSettle,
+  resolveDisplayedPreviewText,
+  resolvePreviewTextForCopy,
+  resolveSwarmTimerTickNowMs,
   shouldFetchDesktopQaStatus,
+  shouldRunSwarmCountdownTimer,
   splitPresetMembers,
+  subscribeSwarmVisibilityRefresh,
   type SettingsTabId,
+  type TaggedPreviewResult,
 } from "./settings-layout-model.ts";
-import { syncSettingsSnapshot } from "./settings-store.ts";
+import {
+  createSettingsSaveQueueDriver,
+  enqueueTeamSettingsWrite,
+  getBoundClient,
+  getSettingsStoreRpcReadSeq,
+  getSettingsStoreSnapshot,
+  patchTeamSettings,
+  readFreshTeamSettings,
+  refreshTeamSettings,
+  runWithSettingsWriteConflictRetry,
+  syncSettingsSnapshot,
+  useTeamSettingsStore,
+  type SettingsSaveQueueDriver,
+  type SettingsSaveQueueRevisionGuard,
+} from "./settings-store.ts";
+import { SwarmModeCard } from "./swarm-mode-card.tsx";
 import {
   addExcludedDirectory,
   applyPresetTextFieldPatches,
@@ -119,7 +156,6 @@ type NullableMember = TeamMember | null;
 type SetTimeoutFn = typeof setTimeout;
 type TimerHandle = ReturnType<SetTimeoutFn> | null;
 type VoidResult = void;
-type SaveResolver = (ok: Bool) => VoidResult;
 type AsyncBool = Promise<Bool>;
 type AsyncVoid = Promise<VoidResult>;
 type ConfirmActionKind =
@@ -128,11 +164,6 @@ type ConfirmActionKind =
   | "set-all-auto"
   | `delete-member:${Str}`;
 type SettingsUpdater = (latest: TeamSettingsValues) => TeamSettingsValues;
-
-interface QueuedSave {
-  readonly updaters: SettingsUpdater[];
-  readonly resolvers: SaveResolver[];
-}
 
 const EMPTY_PROVIDERS: readonly ProviderCatalogEntry[] = [];
 const EMPTY_MEMBERS: readonly TeamMember[] = [];
@@ -143,7 +174,7 @@ const REVISION_WAIT_FALLBACK_MS = 250;
 
 function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
   const resolved = resolveDesktopQaSettings(values);
-  const { desktopQAOptions, desktopQADeciderPolicy, ...rest } = values;
+  const { desktopQAOptions, desktopQADeciderPolicy, swarmMode, ...rest } = values;
   return {
     ...rest,
     autoArchiveStaleSubagents: values.autoArchiveStaleSubagents,
@@ -163,6 +194,7 @@ function cloneSettingsValues(values: TeamSettingsValues): TeamSettingsValues {
           },
         }
       : {}),
+    ...(swarmMode !== undefined ? { swarmMode: { ...swarmMode } } : {}),
     enableFreefallMcp: resolved.enabled,
     excludedDirectories: [...values.excludedDirectories],
     presets: values.presets.map((preset) => ({
@@ -219,6 +251,7 @@ function ReadyTeamSettingsContent({
 }) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
+  const sharedStoreSnapshot = useTeamSettingsStore();
 
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const fetchDesktopQaStatus = useRpc(getDesktopQaStatusRpc);
@@ -226,10 +259,6 @@ function ReadyTeamSettingsContent({
   const fetchPromptPreview = useRpc(previewCommanderPromptRpc);
   const reloadIdleSessions = useRpc(reloadIdleSessionsRpc);
   const archiveStaleSubagents = useRpc(archiveStaleSubagentsRpc);
-
-  useEffect(() => {
-    syncSettingsSnapshot(settings.values, settings.revision);
-  }, [settings.values, settings.revision]);
 
   const [localValues, setLocalValues] = useState<TeamSettingsValues>(() =>
     cloneSettingsValues(settings.values),
@@ -240,6 +269,7 @@ function ReadyTeamSettingsContent({
 
   const [activeTab, setActiveTab] = useState<SettingsTabId>(DEFAULT_SETTINGS_TAB);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
+  const [swarmNowMs, setSwarmNowMs] = useState<number>(() => Date.now());
 
   const [selectedPresetId, setSelectedPresetId] = useState<Str>(
     () => settings.values.defaultPresetId || settings.values.presets[0]?.id || "",
@@ -262,7 +292,8 @@ function ReadyTeamSettingsContent({
   const [catalogSyncOpen, setCatalogSyncOpen] = useState<Bool>(false);
   const [excludedDirsOpen, setExcludedDirsOpen] = useState<Bool>(false);
 
-  const [previewText, setPreviewText] = useState<NullableStr>(null);
+  const [previewResult, setPreviewResult] =
+    useState<TaggedPreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState<Bool>(false);
   const previewReqRef = useRef(0);
 
@@ -285,6 +316,9 @@ function ReadyTeamSettingsContent({
   const desktopQaRefreshGenRef = useRef(0);
 
   const [autoSaving, setAutoSaving] = useState<Bool>(false);
+  const [swarmSaving, setSwarmSaving] = useState<Bool>(false);
+  const [swarmResetRevision, setSwarmResetRevision] = useState(0);
+  const swarmSavingCountRef = useRef(0);
   const [localSaveError, setLocalSaveError] = useState<NullableStr>(null);
   const [reloadingIdleSessions, setReloadingIdleSessions] = useState<Bool>(false);
   const reloadingIdleSessionsRef = useRef<Bool>(false);
@@ -295,14 +329,9 @@ function ReadyTeamSettingsContent({
     null,
   );
 
-  const inFlightRef = useRef<Bool>(false);
-  const awaitingRevisionFromRef = useRef<NullableStr>(null);
-  const pendingSaveRef = useRef<QueuedSave | null>(null);
   const dirtyTextEditsRef = useRef<Map<Str, PresetTextFieldPatch>>(new Map());
   const debounceTimerRef = useRef<TimerHandle>(null);
   const confirmTimerRef = useRef<TimerHandle>(null);
-  const revisionFallbackTimerRef = useRef<TimerHandle>(null);
-  const lastSyncedRevisionRef = useRef<Str>(settings.revision);
   const mountedRef = useRef<Bool>(true);
 
   const handleContainerLayout = useCallback((event: LayoutChangeEvent) => {
@@ -357,122 +386,164 @@ function ReadyTeamSettingsContent({
     [armedConfirm, clearConfirmTimer, clearArmedConfirm],
   );
 
-  const clearRevisionFallbackTimer = useCallback(() => {
-    if (revisionFallbackTimerRef.current !== null) {
-      clearTimeout(revisionFallbackTimerRef.current);
-      revisionFallbackTimerRef.current = null;
-    }
-  }, []);
+  const queueCallbacksRef = useRef({
+    t,
+    toast,
+  });
+  queueCallbacksRef.current = { t, toast };
 
-  const peekPendingSave = useCallback(
-    (): QueuedSave | null => pendingSaveRef.current,
-    [],
-  );
+  const resolveConfirmedBaseline = useCallback(
+    (
+      lastSyncedRevision: NullableStr,
+      guard?: SettingsSaveQueueRevisionGuard,
+    ) => {
+      const storeSnap = getSettingsStoreSnapshot();
+      const hookSettings = settingsRef.current;
+      // Live host RPC reads (`source === "rpc"`) are authoritative even when
+      // content-hash revision reuse brings back a prior revision (e.g. r1).
+      const storeReadyAndFresh =
+        storeSnap.status === "ready" &&
+        storeSnap.revision !== null &&
+        (storeSnap.source === "rpc" ||
+          !guard?.stalePreWriteRevisions.has(storeSnap.revision));
 
-  const buildOverlayValues = useCallback(
-    (serverValues: TeamSettingsValues): TeamSettingsValues => {
-      let merged = cloneSettingsValues(serverValues);
-      const queued = pendingSaveRef.current;
-      if (queued) {
-        for (const updater of queued.updaters) {
-          merged = updater(merged);
+      if (storeReadyAndFresh) {
+        const hookIsKnownStale =
+          hookSettings.revision !== null &&
+          Boolean(guard?.stalePreWriteRevisions.has(hookSettings.revision));
+        const storeIsConfirmedAhead =
+          guard?.confirmedStoreRevision != null &&
+          storeSnap.revision === guard.confirmedStoreRevision &&
+          hookSettings.revision !== guard.confirmedStoreRevision;
+        const storeAdvancedWhileHookUnchanged =
+          storeSnap.revision !== lastSyncedRevision &&
+          hookSettings.revision === lastSyncedRevision;
+
+        if (
+          hookIsKnownStale ||
+          storeIsConfirmedAhead ||
+          storeAdvancedWhileHookUnchanged
+        ) {
+          return {
+            values: cloneSettingsValues(storeSnap.values),
+            revision: storeSnap.revision,
+          };
         }
       }
-      if (dirtyTextEditsRef.current.size > 0) {
-        merged = applyPresetTextFieldPatches(merged, [
-          ...dirtyTextEditsRef.current.values(),
-        ]);
-      }
-      return merged;
+      return {
+        values: cloneSettingsValues(hookSettings.values),
+        revision: hookSettings.revision,
+      };
     },
     [],
   );
 
-  const flushQueue = useCallback(async () => {
-    if (inFlightRef.current || awaitingRevisionFromRef.current !== null) {
-      return;
-    }
-    const nextQueued = pendingSaveRef.current;
-    if (!nextQueued) {
-      if (mountedRef.current) setAutoSaving(false);
-      return;
-    }
-    pendingSaveRef.current = null;
-
-    let candidate = cloneSettingsValues(settingsRef.current.values);
-    for (const updater of nextQueued.updaters) {
-      candidate = updater(candidate);
-    }
-
-    const prepared = prepareSettingsForSave(
-      candidate,
-      catalogHomeDirRef.current,
-    );
-    if (!prepared) {
-      for (const resolve of nextQueued.resolvers) resolve(false);
-      if (mountedRef.current) setAutoSaving(false);
-      return;
-    }
-
-    inFlightRef.current = true;
-    if (mountedRef.current) {
-      setAutoSaving(true);
-      setLocalSaveError(null);
-    }
-
-    const revBefore = settingsRef.current.revision;
-    const ok = await settingsRef.current.save(prepared, revBefore);
-    inFlightRef.current = false;
-
-    if (ok) {
-      for (const resolve of nextQueued.resolvers) resolve(true);
-      if (peekPendingSave() !== null) {
-        if (settingsRef.current.revision !== revBefore) {
-          void flushQueue();
-        } else {
-          awaitingRevisionFromRef.current = revBefore;
-          clearRevisionFallbackTimer();
-          revisionFallbackTimerRef.current = setTimeout(() => {
-            revisionFallbackTimerRef.current = null;
-            if (awaitingRevisionFromRef.current === revBefore) {
-              awaitingRevisionFromRef.current = null;
-              void flushQueue();
-            }
-          }, REVISION_WAIT_FALLBACK_MS);
+  const queueDriverRef = useRef<SettingsSaveQueueDriver | null>(null);
+  if (queueDriverRef.current === null) {
+    queueDriverRef.current = createSettingsSaveQueueDriver({
+      initialRevision: settings.revision,
+      revisionWaitFallbackMs: REVISION_WAIT_FALLBACK_MS,
+      runInWriteQueue: enqueueTeamSettingsWrite,
+      getHostState: () => ({
+        values: settingsRef.current.values,
+        revision: settingsRef.current.revision,
+      }),
+      getStoreState: () => {
+        const snap = getSettingsStoreSnapshot();
+        return {
+          ready: snap.status === "ready",
+          values: snap.status === "ready" ? snap.values : null,
+          revision: snap.status === "ready" ? snap.revision : null,
+          source: snap.source,
+          rpcConfirmedSeq: snap.rpcConfirmedSeq,
+          rpcIssuedSeq: getSettingsStoreRpcReadSeq(),
+        };
+      },
+      getLatestBaseline: resolveConfirmedBaseline,
+      prepare: (candidate) =>
+        prepareSettingsForSave(candidate, catalogHomeDirRef.current),
+      save: (prepared, revision) =>
+        settingsRef.current.save(
+          prepared,
+          revision ?? settingsRef.current.revision,
+        ),
+      reload: async () => {
+        const fresh =
+          getBoundClient() !== null
+            ? await readFreshTeamSettings()
+            : ({ ok: false } as const);
+        await settingsRef.current.reload();
+        return fresh;
+      },
+      afterSuccess: async () =>
+        getBoundClient() === null
+          ? ({ ok: false } as const)
+          : readFreshTeamSettings(),
+      onFlushStart: () => {
+        if (mountedRef.current) {
+          setLocalSaveError(null);
         }
-      } else if (mountedRef.current) {
-        setAutoSaving(false);
-      }
-      return;
-    }
+      },
+      onAutoSavingChange: (saving) => {
+        if (mountedRef.current) {
+          setAutoSaving(saving);
+        }
+      },
+      onBatchSucceeded: () => {
+        if (mountedRef.current) {
+          setLocalSaveError(null);
+        }
+      },
+      onBatchFailed: () => {
+        const { t: translate, toast: activeToast } = queueCallbacksRef.current;
+        const errMsg =
+          settingsRef.current.saveError ?? translate("settings.loadError");
+        if (mountedRef.current) {
+          setLocalSaveError(errMsg);
+          activeToast.error(
+            translate("settings.saveFailedToast", { error: errMsg }),
+          );
+        }
+      },
+      onSyncHostSnapshot: (values, revision) => {
+        if (revision !== null) {
+          syncSettingsSnapshot(values, revision);
+        }
+      },
+      onReconcileConfirmed: (confirmedValues) => {
+        const synced = reconcileLocalSettingsAfterQueueSettle({
+          confirmedValues,
+          pendingUpdaters: queueDriverRef.current?.getPendingUpdaters() ?? [],
+          dirtyTextPatches: [...dirtyTextEditsRef.current.values()],
+          cloneValues: cloneSettingsValues,
+          applyTextPatches: applyPresetTextFieldPatches,
+        });
+        localValuesRef.current = synced;
+        if (mountedRef.current) {
+          setLocalValues(synced);
+          setSelectedPresetId((current) =>
+            synced.presets.some((item) => item.id === current)
+              ? current
+              : synced.defaultPresetId || synced.presets[0]?.id || "",
+          );
+        }
+      },
+    });
+  }
+  const queueDriver = queueDriverRef.current;
 
-    const errMsg = settingsRef.current.saveError ?? t("settings.loadError");
-    if (mountedRef.current) {
-      setLocalSaveError(errMsg);
-      toast.error(t("settings.saveFailedToast", { error: errMsg }));
-      setAutoSaving(false);
-    }
-    for (const resolve of nextQueued.resolvers) resolve(false);
-    const dropped = peekPendingSave();
-    if (dropped !== null) {
-      pendingSaveRef.current = null;
-      for (const resolve of dropped.resolvers) resolve(false);
-    }
-    void settingsRef.current.reload();
-  }, [clearRevisionFallbackTimer, peekPendingSave, toast, t]);
+  const getLatestConfirmedBaseline = useCallback(
+    () =>
+      resolveConfirmedBaseline(
+        queueDriver.getLastSyncedRevision(),
+        queueDriver.getRevisionGuard(),
+      ),
+    [queueDriver, resolveConfirmedBaseline],
+  );
 
   const enqueueSave = useCallback(
-    (updater: SettingsUpdater): AsyncBool =>
-      new Promise<Bool>((resolve) => {
-        const existing = pendingSaveRef.current;
-        pendingSaveRef.current = {
-          updaters: existing ? [...existing.updaters, updater] : [updater],
-          resolvers: existing ? [...existing.resolvers, resolve] : [resolve],
-        };
-        if (mountedRef.current) setAutoSaving(true);
-        void flushQueue();
-      }),
-    [flushQueue],
+    (updater: SettingsUpdater): AsyncBool => queueDriver.enqueue(updater),
+    [queueDriver],
   );
 
   const flushDirtyTextEdits = useCallback(() => {
@@ -508,53 +579,46 @@ function ReadyTeamSettingsContent({
 
   useEffect(() => {
     mountedRef.current = true;
+    queueDriver.activate();
     return () => {
       mountedRef.current = false;
       desktopQaStatusReqRef.current += 1;
       desktopQaRefreshGenRef.current += 1;
       desktopQaRefreshInFlightRef.current = false;
       clearConfirmTimer();
-      clearRevisionFallbackTimer();
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
         flushDirtyTextEdits();
       }
+      queueDriver.dispose();
     };
-  }, [clearConfirmTimer, clearRevisionFallbackTimer, flushDirtyTextEdits]);
+  }, [clearConfirmTimer, queueDriver, flushDirtyTextEdits]);
 
   useEffect(() => {
     clearArmedConfirm();
   }, [selectedPresetId, clearArmedConfirm]);
 
   useEffect(() => {
-    if (settings.revision === lastSyncedRevisionRef.current) return;
-    lastSyncedRevisionRef.current = settings.revision;
+    queueDriver.onHostRevision(settings.revision, settings.values);
+  }, [settings.revision, settings.values, queueDriver]);
 
-    if (awaitingRevisionFromRef.current !== null) {
-      awaitingRevisionFromRef.current = null;
-      clearRevisionFallbackTimer();
-      if (pendingSaveRef.current !== null) {
-        void flushQueue();
-      }
-    }
-
-    if (!inFlightRef.current) {
-      const synced = buildOverlayValues(settings.values);
-      localValuesRef.current = synced;
-      setLocalValues(synced);
-      setSelectedPresetId((current) =>
-        synced.presets.some((item) => item.id === current)
-          ? current
-          : synced.defaultPresetId || synced.presets[0]?.id || "",
-      );
+  useEffect(() => {
+    if (
+      sharedStoreSnapshot.status === "ready" &&
+      sharedStoreSnapshot.source === "rpc" &&
+      sharedStoreSnapshot.revision !== null &&
+      sharedStoreSnapshot.revision === settings.revision
+    ) {
+      queueDriver.onHostRevision(settings.revision, settings.values);
     }
   }, [
+    sharedStoreSnapshot.status,
+    sharedStoreSnapshot.source,
+    sharedStoreSnapshot.revision,
     settings.revision,
     settings.values,
-    buildOverlayValues,
-    clearRevisionFallbackTimer,
-    flushQueue,
+    queueDriver,
   ]);
 
   const activePreset = useMemo(
@@ -894,6 +958,190 @@ function ReadyTeamSettingsContent({
     ],
   );
 
+  const resolvedSwarmState = useMemo(
+    () => resolveSwarmModeState(localValues.swarmMode, swarmNowMs),
+    [localValues.swarmMode, swarmNowMs],
+  );
+
+  const swarmBanner = useMemo(
+    () => deriveSwarmBannerView(localValues.swarmMode, swarmNowMs),
+    [localValues.swarmMode, swarmNowMs],
+  );
+
+  useEffect(() => {
+    setSwarmNowMs(Date.now());
+  }, [localValues.swarmMode, activeTab]);
+
+  useEffect(
+    () =>
+      subscribeSwarmVisibilityRefresh(() => {
+        if (mountedRef.current) {
+          setSwarmNowMs(Date.now());
+        }
+      }),
+    [],
+  );
+
+  const runSwarmCountdown = shouldRunSwarmCountdownTimer(swarmBanner, true);
+  const swarmExpiresAtMs = swarmBanner.expiresAt;
+  useEffect(() => {
+    const plan = planSwarmCountdownSchedule({
+      active: runSwarmCountdown,
+      expiresAt: swarmExpiresAtMs,
+      isVisible: true,
+    });
+    if (plan.action === "refresh_now") {
+      setSwarmNowMs(plan.nowMs);
+      return;
+    }
+    if (plan.action !== "schedule" || plan.delayMs === null) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      setSwarmNowMs(
+        resolveSwarmTimerTickNowMs({
+          actualNowMs: Date.now(),
+          expiresAt: swarmExpiresAtMs,
+          isFinalDeadlineTick: plan.isFinalDeadlineTick,
+        }),
+      );
+    }, plan.delayMs);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [runSwarmCountdown, swarmExpiresAtMs, swarmNowMs]);
+
+  const commitSwarmModeUpdate = useCallback(
+    async (
+      computeNextSwarm: (
+        confirmedSwarm: TeamSettingsValues["swarmMode"],
+        nowMs: number,
+      ) => NonNullable<TeamSettingsValues["swarmMode"]>,
+    ): AsyncBool => {
+      setSwarmNowMs(Date.now());
+      swarmSavingCountRef.current += 1;
+      if (mountedRef.current) {
+        setSwarmSaving(true);
+        setLocalSaveError(null);
+      }
+      try {
+        const ok = await commitIndependentSwarmUpdate({
+          computeNextSwarm,
+          getConfirmedSwarm: () => getLatestConfirmedBaseline().values.swarmMode,
+          getLocalValues: () => localValuesRef.current,
+          setLocalValues: (next) => {
+            localValuesRef.current = next;
+            if (mountedRef.current) {
+              setLocalValues(next);
+            }
+          },
+          persistSwarm: async (computeNext) => {
+            if (getBoundClient() !== null) {
+              let computed: NonNullable<TeamSettingsValues["swarmMode"]> | undefined;
+              const saved = await patchTeamSettings((current) => {
+                computed = computeNext(current.swarmMode);
+                return { swarmMode: computed };
+              });
+              if (saved) {
+                void settingsRef.current.reload();
+                return {
+                  ok: true,
+                  savedSwarm:
+                    getSettingsStoreSnapshot().values.swarmMode ?? computed,
+                };
+              }
+              await refreshTeamSettings();
+              return { ok: false };
+            }
+
+            let computed: NonNullable<TeamSettingsValues["swarmMode"]> | undefined;
+            const outcome = await enqueueTeamSettingsWrite(() =>
+              runWithSettingsWriteConflictRetry({
+                initialBatch: {
+                  updaters: [
+                    (confirmedBase) => {
+                      computed = computeNext(confirmedBase.swarmMode);
+                      return {
+                        ...confirmedBase,
+                        swarmMode: computed,
+                      };
+                    },
+                  ],
+                  resolvers: [],
+                },
+                getLatestBaseline: getLatestConfirmedBaseline,
+                takePendingBatch: () => null,
+                prepare: (candidate) =>
+                  prepareSettingsForSave(candidate, catalogHomeDirRef.current),
+                save: (prepared, revision) =>
+                  settingsRef.current.save(
+                    prepared,
+                    revision ?? settingsRef.current.revision,
+                  ),
+                reload: async () => {
+                  await settingsRef.current.reload();
+                },
+              }),
+            );
+            return {
+              ok: outcome.ok,
+              savedSwarm: outcome.savedValues?.swarmMode ?? computed,
+            };
+          },
+          onRollback: () => {
+            if (mountedRef.current) {
+              setSwarmResetRevision((prev) => prev + 1);
+            }
+          },
+          onError: () => {
+            const errMsg =
+              settingsRef.current.saveError ?? t("settings.loadError");
+            if (mountedRef.current) {
+              setLocalSaveError(errMsg);
+              toast.error(t("settings.saveFailedToast", { error: errMsg }));
+            }
+          },
+        });
+        if (mountedRef.current) {
+          setSwarmNowMs(Date.now());
+        }
+        return ok;
+      } finally {
+        swarmSavingCountRef.current = Math.max(
+          0,
+          swarmSavingCountRef.current - 1,
+        );
+        if (mountedRef.current && swarmSavingCountRef.current === 0) {
+          setSwarmSaving(false);
+        }
+      }
+    },
+    [getLatestConfirmedBaseline, toast, t],
+  );
+
+  const handleToggleSwarmMode = useCallback(
+    (enabled: Bool) =>
+      commitSwarmModeUpdate((confirmedSwarm, now) =>
+        buildSwarmModeTogglePatch(confirmedSwarm, enabled, {
+          nowMs: now,
+        }),
+      ),
+    [commitSwarmModeUpdate],
+  );
+
+  const handlePatchSwarmMode = useCallback(
+    (patch: SwarmModeSettingsPatch) =>
+      commitSwarmModeUpdate((confirmedSwarm, now) =>
+        applySwarmModePatch(confirmedSwarm, patch, now),
+      ),
+    [commitSwarmModeUpdate],
+  );
+
+  const swarmPreviewStateKey = useMemo(
+    () => buildSwarmPreviewStateKey(resolvedSwarmState),
+    [resolvedSwarmState],
+  );
+
   const localFallbackPreview = useMemo(
     () =>
       previewModalOpen && activePreset
@@ -901,9 +1149,16 @@ function ReadyTeamSettingsContent({
             preset: activePreset,
             resolvedMembers: resolvedPresetResult?.resolved,
             desktopQA: resolvedDesktopQa,
+            swarmMode: resolvedSwarmState,
           })
         : "",
-    [previewModalOpen, activePreset, resolvedPresetResult, resolvedDesktopQa],
+    [
+      previewModalOpen,
+      activePreset,
+      resolvedPresetResult,
+      resolvedDesktopQa,
+      resolvedSwarmState,
+    ],
   );
 
   useEffect(() => {
@@ -912,22 +1167,32 @@ function ReadyTeamSettingsContent({
       setPreviewLoading(false);
       return;
     }
+    const expectedStateKey = swarmPreviewStateKey;
     const reqId = previewReqRef.current + 1;
     previewReqRef.current = reqId;
+    setPreviewResult((current) =>
+      current && current.stateKey === expectedStateKey ? current : null,
+    );
     setPreviewLoading(true);
 
     const timer = setTimeout(() => {
       void fetchPromptPreview({
         preset: activePreset,
         desktopQA: resolvedDesktopQa,
+        swarmMode: normalizeSwarmModeSettings(localValues.swarmMode),
       })
         .then((result) => {
           if (previewReqRef.current !== reqId) return;
-          setPreviewText(result.commanderPrompt);
+          setPreviewResult(
+            acceptPreviewRpcResult({
+              result,
+              expectedStateKey,
+            }),
+          );
         })
         .catch(() => {
           if (previewReqRef.current !== reqId) return;
-          setPreviewText(null);
+          setPreviewResult(null);
         })
         .finally(() => {
           if (previewReqRef.current === reqId) {
@@ -939,7 +1204,14 @@ function ReadyTeamSettingsContent({
     return () => {
       clearTimeout(timer);
     };
-  }, [previewModalOpen, activePreset, resolvedDesktopQa, fetchPromptPreview]);
+  }, [
+    previewModalOpen,
+    activePreset,
+    resolvedDesktopQa,
+    localValues.swarmMode,
+    swarmPreviewStateKey,
+    fetchPromptPreview,
+  ]);
 
   const handleReloadIdleSessions = useCallback(async () => {
     if (reloadingIdleSessionsRef.current) return;
@@ -1130,15 +1402,9 @@ function ReadyTeamSettingsContent({
 
   const handleResetDefaults = useCallback(async () => {
     clearDebounceTimer();
-    clearRevisionFallbackTimer();
     clearArmedConfirm();
     dirtyTextEditsRef.current.clear();
-    awaitingRevisionFromRef.current = null;
-    if (pendingSaveRef.current) {
-      const dropped = pendingSaveRef.current;
-      pendingSaveRef.current = null;
-      for (const resolve of dropped.resolvers) resolve(false);
-    }
+    queueDriver.resetPending();
     setLocalSaveError(null);
     const ok = await settings.reset();
     if (ok) {
@@ -1146,14 +1412,7 @@ function ReadyTeamSettingsContent({
     } else if (settings.saveError) {
       toast.error(t("settings.saveFailedToast", { error: settings.saveError }));
     }
-  }, [
-    clearDebounceTimer,
-    clearRevisionFallbackTimer,
-    clearArmedConfirm,
-    settings,
-    toast,
-    t,
-  ]);
+  }, [clearDebounceTimer, clearArmedConfirm, queueDriver, settings, toast, t]);
 
   const handleAddExcludedDir = useCallback(
     async (rawPath: Str) => {
@@ -1408,8 +1667,31 @@ function ReadyTeamSettingsContent({
     }
   }, [activePreset, commitImmediate, toast, t]);
 
+  const displayedPreview = resolveDisplayedPreviewText({
+    rpcPreview: previewResult,
+    currentStateKey: swarmPreviewStateKey,
+    localFallbackPreview,
+  });
+
   const handleCopyPreview = useCallback(async () => {
-    const content = previewText ?? localFallbackPreview;
+    const resolved = resolvePreviewTextForCopy({
+      swarmMode: localValues.swarmMode,
+      renderedSwarmStateKey: swarmPreviewStateKey,
+      displayedPreview,
+      buildLiveFallbackPreview: (liveSwarmState) =>
+        activePreset
+          ? buildCommanderPrompt({
+              preset: activePreset,
+              resolvedMembers: resolvedPresetResult?.resolved,
+              desktopQA: resolvedDesktopQa,
+              swarmMode: liveSwarmState,
+            })
+          : "",
+    });
+    if (resolved.staleSwarmState) {
+      setSwarmNowMs(resolved.copyNowMs);
+    }
+    const content = resolved.text;
     if (!content) return;
     try {
       await copyText(content);
@@ -1417,7 +1699,16 @@ function ReadyTeamSettingsContent({
     } catch {
       toast.error(t("settings.preview.copyFailedToast"));
     }
-  }, [previewText, localFallbackPreview, toast, t]);
+  }, [
+    localValues.swarmMode,
+    swarmPreviewStateKey,
+    displayedPreview,
+    activePreset,
+    resolvedPresetResult,
+    resolvedDesktopQa,
+    toast,
+    t,
+  ]);
 
   const presetOptions = useMemo(
     () =>
@@ -1452,20 +1743,52 @@ function ReadyTeamSettingsContent({
     [theme.colors.surface0, theme.colors.foreground],
   );
 
+  const swarmBadgePalette = useMemo(
+    () => getSwarmBadgePalette(theme.colors.surface0, theme.colors.foreground),
+    [theme.colors.surface0, theme.colors.foreground],
+  );
+
+  const swarmStrategyLabel =
+    swarmBanner.concurrencyMode === "multiplier"
+      ? t("settings.swarm.strategyMultiplierShort", {
+          multiplier: swarmBanner.multiplier,
+        })
+      : t("settings.swarm.strategyTargetShort", {
+          target: swarmBanner.targetConcurrency,
+        });
+
+  const swarmRemainingLabel = formatSwarmRemainingTime(
+    swarmBanner.remainingMs,
+    locale,
+  );
+
+  const overviewSwarmBadgeText = swarmBanner.active
+    ? swarmBanner.manual || swarmRemainingLabel === null
+      ? t("settings.overview.swarmStatusActiveManual", {
+          strategy: swarmStrategyLabel,
+        })
+      : t("settings.overview.swarmStatusActiveTimed", {
+          strategy: swarmStrategyLabel,
+          remaining: swarmRemainingLabel,
+        })
+    : swarmBanner.expired
+      ? t("settings.overview.swarmStatusExpired")
+      : t("settings.overview.swarmStatusOff");
+
   const effectiveSaveError = localSaveError ?? settings.saveError ?? null;
   const saveStatusTone: "danger" | "warning" | "muted" | "success" =
     effectiveSaveError
       ? "danger"
       : hasEmptyPresetName
         ? "warning"
-        : autoSaving || settings.saving
+        : autoSaving || swarmSaving || settings.saving
           ? "muted"
           : "success";
   const saveStatusLabel = effectiveSaveError
     ? t("settings.overview.statusError")
     : hasEmptyPresetName
       ? t("settings.overview.statusPaused")
-      : autoSaving || settings.saving
+      : autoSaving || swarmSaving || settings.saving
         ? t("settings.overview.statusSaving")
         : t("settings.overview.statusSaved");
 
@@ -1523,6 +1846,39 @@ function ReadyTeamSettingsContent({
           borderTopWidth: isCompactLayout ? StyleSheet.hairlineWidth : 0,
           borderLeftColor: theme.colors.border,
           borderLeftWidth: isCompactLayout ? 0 : StyleSheet.hairlineWidth,
+        },
+        overviewSwarmCell: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: isNarrow ? 12 : 14,
+          paddingVertical: 10,
+          gap: 8,
+        },
+        overviewSwarmLeft: {
+          flex: 1,
+          minWidth: 0,
+          gap: 4,
+        },
+        overviewSwarmTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          flexWrap: "wrap",
+        },
+        overviewSwarmLabel: {
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          fontWeight: "500",
+        },
+        chipBtnSwarm: {
+          backgroundColor: swarmBadgePalette.bg,
+          borderColor: swarmBadgePalette.border,
+        },
+        chipBtnTextSwarm: {
+          color: swarmBadgePalette.text,
+          fontSize: 12,
+          fontWeight: "700",
         },
         bannerBox: {
           flexDirection: "row",
@@ -1815,6 +2171,15 @@ function ReadyTeamSettingsContent({
           fontSize: 11,
           fontWeight: "600",
         },
+        swarmBadge: {
+          backgroundColor: swarmBadgePalette.bg,
+          borderColor: swarmBadgePalette.border,
+        },
+        swarmBadgeText: {
+          color: swarmBadgePalette.text,
+          fontSize: 11,
+          fontWeight: "700",
+        },
         mutedBadge: {
           borderColor: theme.colors.border,
         },
@@ -1942,16 +2307,27 @@ function ReadyTeamSettingsContent({
           padding: isNarrow ? 10 : 12,
         },
       }),
-    [theme, isNarrow, isCompactLayout, poolBadgePalette, parallelBadgePalette],
+    [
+      theme,
+      isNarrow,
+      isCompactLayout,
+      poolBadgePalette,
+      parallelBadgePalette,
+      swarmBadgePalette,
+    ],
   );
-
-  const displayedPreview = previewText ?? localFallbackPreview;
 
   const renderCompactMemberRow = (member: TeamMember, isOptional: Bool) => {
     const resolved = resolvedByMemberId.get(member.id);
     const isAuto = member.provider === AUTO_PROVIDER;
     const configuredSpecs = isAuto ? [] : getMemberModelSpecs(member);
     const maxConcurrency = getMemberMaxConcurrency(member);
+    const effectiveMaxConcurrency = resolveEffectiveMemberConcurrency(
+      member,
+      resolvedSwarmState,
+    );
+    const isSwarmBoosted =
+      resolvedSwarmState.active && effectiveMaxConcurrency > maxConcurrency;
     const poolAvailability = isAuto
       ? null
       : inspectManualPoolAvailability(
@@ -1997,7 +2373,17 @@ function ReadyTeamSettingsContent({
           >
             <Text style={styles.memberName}>{member.name}</Text>
             <Text style={styles.memberRoleTag}>{member.roleId}</Text>
-            {maxConcurrency >= 2 ? (
+            {isSwarmBoosted ? (
+              <View style={[styles.badgeBase, styles.swarmBadge]}>
+                <Icon name="Zap" size={10} color={swarmBadgePalette.text} />
+                <Text style={styles.swarmBadgeText}>
+                  {t("settings.orchestration.swarmConcurrencyBadge", {
+                    effective: effectiveMaxConcurrency,
+                    base: maxConcurrency,
+                  })}
+                </Text>
+              </View>
+            ) : maxConcurrency >= 2 ? (
               <View style={[styles.badgeBase, styles.parallelBadge]}>
                 <Text style={styles.parallelBadgeText}>×{maxConcurrency}</Text>
               </View>
@@ -2292,6 +2678,81 @@ function ReadyTeamSettingsContent({
               }
             />
           </View>
+          <View
+            style={[
+              styles.overviewSwitchCell,
+              styles.overviewSwitchCellBorder,
+              styles.overviewSwarmCell,
+            ]}
+          >
+            <View style={styles.overviewSwarmLeft}>
+              <View style={styles.overviewSwarmTitleRow}>
+                <Icon
+                  name="Zap"
+                  size={14}
+                  color={
+                    swarmBanner.active
+                      ? swarmBadgePalette.text
+                      : swarmBanner.expired
+                        ? theme.colors.statusWarning
+                        : theme.colors.foregroundMuted
+                  }
+                />
+                <Text numberOfLines={1} style={styles.overviewSwarmLabel}>
+                  {t("settings.overview.swarmModeLabel")}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.badgeBase,
+                  swarmBanner.active
+                    ? styles.swarmBadge
+                    : swarmBanner.expired
+                      ? styles.warningBadge
+                      : styles.mutedBadge,
+                  { alignSelf: "flex-start" },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={
+                    swarmBanner.active
+                      ? styles.swarmBadgeText
+                      : swarmBanner.expired
+                        ? styles.warningBadgeText
+                        : styles.mutedBadgeText
+                  }
+                >
+                  {overviewSwarmBadgeText}
+                </Text>
+              </View>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              disabled={swarmSaving}
+              onPress={() => void handleToggleSwarmMode(!swarmBanner.active)}
+              style={[
+                styles.chipBtn,
+                styles.chipBtnCompact,
+                swarmBanner.active ? null : styles.chipBtnSwarm,
+                swarmSaving ? { opacity: 0.6 } : null,
+              ]}
+            >
+              <Text
+                style={
+                  swarmBanner.active
+                    ? styles.chipBtnText
+                    : styles.chipBtnTextSwarm
+                }
+              >
+                {swarmBanner.active
+                  ? t("settings.overview.swarmDisableAction")
+                  : swarmBanner.expired
+                    ? t("settings.overview.swarmReenableAction")
+                    : t("settings.overview.swarmEnableAction")}
+              </Text>
+            </Pressable>
+          </View>
         </View>
       </View>
 
@@ -2492,6 +2953,18 @@ function ReadyTeamSettingsContent({
               </View>
             </View>
           </SettingsCard>
+
+          {/* Swarm High-Concurrency Mode Card */}
+          <SwarmModeCard
+            banner={swarmBanner}
+            theme={theme}
+            isNarrow={isNarrow}
+            isCompactLayout={isCompactLayout}
+            disabled={swarmSaving}
+            resetRevision={swarmResetRevision}
+            onToggle={handleToggleSwarmMode}
+            onPatch={handlePatchSwarmMode}
+          />
 
           {/* Core Members Compact List */}
           <SettingsCard>
@@ -3243,7 +3716,8 @@ function ReadyTeamSettingsContent({
               <Text style={styles.mutedText}>
                 {previewLoading
                   ? t("settings.preview.loadingHint")
-                  : previewText === null
+                  : previewResult === null ||
+                      previewResult.stateKey !== swarmPreviewStateKey
                     ? t("settings.preview.fallbackHint")
                     : activePreset?.name ?? ""}
               </Text>

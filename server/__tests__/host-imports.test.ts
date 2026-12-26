@@ -104,13 +104,14 @@ test("all plugin source imports resolve through the Paseo host boundary", () => 
   assert.deepEqual(boundaryProblems, [], boundaryProblems.join("\n"));
 });
 
-test("v0.14.0 pins the development SDK and requires compatible app and daemon without runtime packages", () => {
+test("v0.15.0 pins the development SDK and requires compatible app and daemon without runtime packages", () => {
   const read = (path: string) => JSON.parse(readFileSync(join(root, path), "utf8"));
   const pkg = read("package.json");
   const lockfile = read("package-lock.json");
   const lock = lockfile.packages;
   assert.equal(lockfile.version, pkg.version);
-  assert.equal(pkg.version, "0.14.0");
+  assert.equal(pkg.version, "0.15.0");
+  assert.equal(read("paseo-plugin.json").version, pkg.version);
   assert.equal(lock[""].version, pkg.version);
   assert.equal(pkg.devDependencies["@getpaseo/plugin"], "0.22.3");
   assert.equal(lock[""].devDependencies["@getpaseo/plugin"], "0.22.3");

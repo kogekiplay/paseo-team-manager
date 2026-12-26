@@ -33,6 +33,7 @@ export const RosterSnapshotMemberSchema = z.object({
   modeId: z.string().default(""),
   poolModels: z.array(ResolvedModelSpecSchema).default([]),
   maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
+  baseMaxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).optional(),
   runningCount: z.number().int().min(0).default(0),
   idleCount: z.number().int().min(0).default(0),
   availableSlots: z.number().int().min(0).default(0),
