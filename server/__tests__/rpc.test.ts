@@ -281,6 +281,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   ].map(agent => ({ agent }));
   let scanFailed = false;
   const paseo = {
+    providers: swarmCatalogHost().paseo.providers,
     workspaces: { ref: () => ({ refresh: async () => ({ workspaceDirectory: cwd }) }) },
     agents: { list: async (options: HostAgentListOptions) => {
       if (options.filter?.labels && scanFailed) throw new Error("child listing unavailable");
@@ -352,7 +353,7 @@ test("workspace Swarm target counts direct foreground children across presets an
     durationHours: null, concurrencyMode: "target", targetConcurrency: 128,
   });
   const read = async (id = agentId) => getWorkspaceTeamStateRpc.output.parse(await handleWorkspaceTeamState(
-    { agentId: id, workspaceId: root.workspaceId }, paseo, { ...DEFAULT_TEAM_SETTINGS, swarmMode }, homeDir,
+    { agentId: id, workspaceId: root.workspaceId }, paseo, { ...DEFAULT_TEAM_SETTINGS, swarmMode }, homeDir, swarmCatalog,
   ));
   const state = await read();
   assert.deepEqual(state.swarmCapacity, {
@@ -415,7 +416,8 @@ test("workspace and roster keep role conflicts out of backend counts while shari
   const root = { ...commanderSnapshot(agentId, cwd), model: null, currentModeId: null, updatedAt: recordedAt };
   const labels = { [PARENT_AGENT_ID_LABEL]: agentId, [LABEL_KEYS.role]: "backend", [LABEL_KEYS.kind]: "commander" };
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
-  const members = preset.members.map(member => member.roleId === "backend" ? { ...member, maxConcurrency: 1 } : member);
+  const members = preset.members.map(member => member.roleId === "backend"
+    ? { ...member, provider: "codex", model: "gpt-6.3-astra", maxConcurrency: 1 } : member);
   for (const enabled of [false, true]) {
     const swarmMode = buildSwarmModeTogglePatch(undefined, enabled, {
       concurrencyMode: "target", targetConcurrency: 2, durationHours: null,

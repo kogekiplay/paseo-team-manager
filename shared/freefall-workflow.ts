@@ -4,10 +4,22 @@ import { DesktopQaSettingsSchema } from "./desktop-qa-settings.ts";
 // Store short semantic keys and UI labels only. Commands, coordinates, task prose, captures and
 // parameter values have no representation here. Scope keys are derived by the server.
 const forbidden = /#\s*\d|@|(?:\d[ ().+-]*){8}|(?:\d+\s*[,x×]\s*\d+)|(?:^|\s)\d+(?:\.\d+)?\s+\d+(?:\.\d+)?(?:\s|$)|secure(?:text|field)|sensitive|passcode|password|token|secret|bearer|api[ _-]?key|access[ _-]?key|sk-|AIza[\w-]{20,}|gh[pousr]_|eyJ|screenshot|base64|data:image|密码|令牌|密钥|截图|[A-Za-z0-9]{32,}/i;
-const key = z.string().min(1).max(96).regex(/^[\p{L}\p{N}_.-]+$/u).refine((s) => !forbidden.test(s));
-export const WorkflowValueRefSchema = key.regex(/^[\p{L}_][\p{L}\p{N}_-]*(?:\.[\p{L}_][\p{L}\p{N}_-]*)*$/u)
+
+// Let Zod localize regex issues without publishing a pattern that would lose its Unicode flag.
+function unicodePattern(schema: z.ZodString, pattern: RegExp) {
+  return schema.superRefine((value, ctx) => {
+    if (!pattern.test(value)) {
+      ctx.addIssue({ origin: "string", code: "invalid_format", format: "regex", pattern: pattern.toString(), input: value });
+    }
+  });
+}
+
+const key = unicodePattern(z.string().min(1).max(96), /^[\p{L}\p{N}_.-]+$/u)
+  .refine((s) => !forbidden.test(s));
+export const WorkflowValueRefSchema = unicodePattern(key, /^[\p{L}_][\p{L}\p{N}_-]*(?:\.[\p{L}_][\p{L}\p{N}_-]*)*$/u)
   .refine((ref) => !/(?:^|\.)(?:__proto__|constructor|prototype|env|process|sh|bash|zsh|exec|eval|sudo|curl|wget|cmd|powershell)(?:\.|$)/i.test(ref));
-const label = z.string().trim().min(1).max(72).regex(/^[\p{L}\p{N} _.…-]+$/u).refine((s) => !forbidden.test(s));
+const label = unicodePattern(z.string().trim().min(1).max(72), /^[\p{L}\p{N} _.…-]+$/u)
+  .refine((s) => !forbidden.test(s));
 const ratio = z.number().min(0).max(1);
 const normalizedBounds = z.strictObject({
   x: ratio, y: ratio, width: ratio.positive(), height: ratio.positive(),

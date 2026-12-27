@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveTeamMember } from "../catalog-defaults.ts";
 import { TeamMemberSchema } from "../settings.ts";
+import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../swarm-mode.ts";
 import {
   analyzeSwarmBatchConflicts, buildSwarmContextHandoff, buildSwarmNativeDispatchSpec, DEFAULT_LEAD_MAX_HELPERS,
-  expandSwarmPlanInput, formatSwarmAgentTitle, MAX_AGENT_TITLE_CHARS, MAX_SWARM_PLAN_BATCH, normalizeSwarmWritePath,
+  expandSwarmPlanInput, formatSwarmAgentTitle, isSwarmMemberDispatchable, MAX_AGENT_TITLE_CHARS, MAX_SWARM_PLAN_BATCH, normalizeSwarmWritePath,
   serializeSwarmPlanRequest, SWARM_HANDOFF_MAX_CHARS, swarmWritePathsConflict, validateSwarmTaskDag,
   type ExpandedSwarmTask, type SwarmNativeDispatchInput, type SwarmPlanInput, type SwarmPlanTaskSpec,
 } from "../swarm-plan.ts";
@@ -350,6 +351,132 @@ test("worktree creation uses branchName and local refs, then binds the destinati
   assert.ok(!Object.hasOwn(pending.createWorkspaceParams, "baseBranch"));
 });
 
+test("a selectable claude/auto is a concrete model for creation, reuse and Swarm provider overrides", () => {
+  const item = task();
+  const configured = member(item.roleId).configured;
+  const claude = {
+    provider: "claude", label: "Claude", enabled: true, status: "ready" as const, defaultModeId: null, modes: [], controls: [],
+    models: [{ id: "auto", label: "Auto", isSelectable: true, thinkingOptions: [] }],
+  };
+  const catalog = [{ ...claude, provider: "codex", models: [] }, claude];
+  const scoped = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, {
+    providers: ["claude"], providerPolicy: "override", durationHours: null,
+  }));
+  const explicit = resolveTeamMember({ ...configured, provider: "Claude", model: "auto" }, catalog);
+  const switched = resolveTeamMember(configured, catalog, null, scoped);
+  assert.equal(switched.swarmProviderOverridden, true);
+  for (const resolvedMember of [explicit, switched]) {
+    assert.equal(resolvedMember.catalogVerifiedModel, true);
+    assert.equal(resolvedMember.catalogVerifiedProvider, "claude");
+    assert.equal(isSwarmMemberDispatchable(resolvedMember), true);
+    assert.partialDeepStrictEqual(dispatch(item, { resolvedMember }), {
+      ok: true, kind: "create", createAgentParams: { provider: "claude/auto" },
+    });
+    assert.partialDeepStrictEqual(dispatch(item, { resolvedMember, reuseAgentId: "idle" }), { ok: true, kind: "reuse" });
+  }
+});
+
+test("auto requires a selectable model on the primary provider, while named models tolerate empty model lists", () => {
+  const item = task();
+  const active = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, { durationHours: null }));
+  const configured = { ...member(item.roleId).configured, provider: "claude", model: "auto" };
+  const claude = {
+    provider: "claude", label: "Claude", enabled: true, status: "ready" as const,
+    defaultModeId: null, modes: [], controls: [], models: [],
+  };
+  const auto = { id: "auto", label: "Auto", thinkingOptions: [] };
+  for (const catalog of [
+    [], [claude], [{ ...claude, models: [{ ...auto, isSelectable: false }] }],
+    [claude, { ...claude, provider: "codex", models: [auto] }],
+    [claude, { ...claude, enabled: false, models: [auto] }],
+    [claude, { ...claude, status: "loading" as const, models: [auto] }],
+  ]) {
+    const resolvedMember = resolveTeamMember(configured, catalog, null, active);
+    assert.equal(resolvedMember.catalogVerifiedModel, false);
+    assert.equal(resolvedMember.catalogVerifiedProvider, null);
+    assert.equal(isSwarmMemberDispatchable(resolvedMember), false);
+    for (const reuseAgentId of [undefined, "idle"]) {
+      assert.partialDeepStrictEqual(dispatch(item, { resolvedMember, reuseAgentId }), { ok: false, reason: "unresolved-model" });
+    }
+  }
+  const named = resolveTeamMember({ ...configured, provider: "codex", model: "gpt-6.3-astra" },
+    [{ ...claude, provider: "codex" }], null, active);
+  assert.equal(named.catalogVerifiedModel, false);
+  assert.equal(named.catalogVerifiedProvider, "codex");
+  assert.equal(isSwarmMemberDispatchable(named), true);
+});
+
+test("active Swarm promotes the first concrete candidate in order and only marks actual overrides", () => {
+  const item = task();
+  const codex = {
+    provider: "codex", label: "Codex", enabled: true, status: "ready" as const,
+    defaultModeId: null, modes: [], controls: [], models: [],
+  };
+  const catalog = [codex, {
+    ...codex, provider: "claude", label: "Claude",
+    models: ["<pick>", "auto", "other"].map(id => ({ id, label: id, isSelectable: true, thinkingOptions: [] })),
+  }];
+  const configured = TeamMemberSchema.parse({
+    ...member(item.roleId).configured, model: "auto",
+    additionalModels: [{ provider: "claude", model: "auto" }, { provider: "claude", model: "other" }],
+  });
+  const sameProvider = { ...configured, provider: "claude", model: "<pick>" };
+  const invalidFeatures = { ...configured, model: "named", features: { invalid: NaN } };
+  for (const [primary, providers, providerPolicy, catalogFresh, overridden] of [
+    [configured, [], "filter", true, false],
+    [configured, ["claude"], "filter", true, false],
+    [configured, ["codex", "claude"], "override", true, true],
+    [configured, ["claude"], "override", true, true],
+    [configured, ["codex"], "override", true, false],
+    [configured, ["claude"], "override", false, false],
+    [sameProvider, [], "filter", true, false],
+    [sameProvider, ["claude"], "override", true, true],
+    [invalidFeatures, [], "filter", true, false],
+  ] as const) {
+    const mode = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: null, providers, providerPolicy,
+    }));
+    const resolvedMember = resolveTeamMember(primary, catalog, null, mode, { catalogFresh });
+    assert.equal(resolvedMember.catalogVerifiedProvider, catalogFresh ? "claude" : null);
+    assert.equal(resolvedMember.catalogVerifiedModel, true);
+    assert.equal(resolvedMember.swarmProviderOverridden, overridden || undefined);
+    assert.equal(resolvedMember.swarmPoolTrimmed, undefined);
+    assert.deepEqual(resolvedMember.resolvedPool, configured.additionalModels);
+    assert.deepEqual(resolvedMember.member.additionalModels, configured.additionalModels.slice(1));
+    assert.partialDeepStrictEqual(dispatch(item, { resolvedMember }), {
+      ok: true, kind: "create", createAgentParams: { provider: "claude/auto" },
+    });
+  }
+  const disabled = resolveTeamMember(configured, catalog);
+  assert.equal(disabled.member.provider, "codex");
+  assert.equal(disabled.catalogVerifiedProvider, "codex");
+  assert.equal(disabled.catalogVerifiedModel, false);
+  assert.deepEqual(disabled.member.additionalModels, configured.additionalModels);
+});
+
+test("override catalog fallback skips selectable placeholders and cannot verify a placeholder-only pool", () => {
+  const item = task();
+  const configured = { ...member(item.roleId).configured, provider: "claude", model: "<pick>" };
+  const mode = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, providers: ["claude"], providerPolicy: "override",
+  }));
+  const claude = {
+    provider: "claude", label: "Claude", enabled: true, status: "ready" as const,
+    defaultModeId: null, modes: [], controls: [],
+    models: ["<pick>", "auto"].map(id => ({ id, label: id, isSelectable: true, thinkingOptions: [] })),
+  };
+  const placeholder = resolveTeamMember(configured, [{ ...claude, models: claude.models.slice(0, 1) }], null, mode);
+  assert.equal(placeholder.catalogVerifiedProvider, null);
+  assert.equal(placeholder.swarmProviderOverridden, undefined);
+  assert.equal(isSwarmMemberDispatchable(placeholder), false);
+  const resolvedMember = resolveTeamMember(configured, [claude], null, mode);
+  assert.equal(resolvedMember.catalogVerifiedProvider, "claude");
+  assert.equal(resolvedMember.swarmProviderOverridden, true);
+  assert.partialDeepStrictEqual(dispatch(item, { resolvedMember }), {
+    ok: true, kind: "create", createAgentParams: { provider: "claude/auto" },
+  });
+});
+
 test("unresolved, fallback-caller, auto and placeholder models are rejected before creation and reuse", () => {
   const item = task();
   const resolved = member(item.roleId);
@@ -360,6 +487,8 @@ test("unresolved, fallback-caller, auto and placeholder models are rejected befo
     dispatch(item, { resolvedMember: resolveTeamMember(auto, [], "codex") }),
     dispatch(item, { resolvedMember: { ...resolved, status: "fallback-caller" }, reuseAgentId: "idle" }),
     dispatch(item, { resolvedMember: { ...resolved, member: { ...resolved.member, provider: "auto" } } }),
+    dispatch(item, { resolvedMember: { ...resolved, catalogVerifiedModel: true, member: { ...resolved.member, provider: "AUTO" } } }),
+    dispatch(item, { resolvedMember: { ...resolved, member: { ...resolved.member, model: "Auto" } } }),
     dispatch(item, { resolvedMember: { ...resolved, member: { ...resolved.member, model: "<choose>" } } }),
     dispatch(item, { resolvedMember: { ...resolved, member: { ...resolved.member, model: "" } } }),
   ];

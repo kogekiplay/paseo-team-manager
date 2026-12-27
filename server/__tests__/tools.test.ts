@@ -212,12 +212,12 @@ test("an existing roster tool and live fallback follow Swarm activation and expi
   ];
   const paseo = createHost({ children });
   let settings = DEFAULT_TEAM_SETTINGS;
-  const tool = createRosterTool(() => settings, homeDir);
+  const tool = createRosterTool(() => settings, homeDir, catalogCache);
   const read = async () => {
     const result = await tool.execute({}, { notifications, agent: commander, paseo, signal: new AbortController().signal });
     const snapshot = extractEmbeddedRosterOutput(result).snapshot;
     assert.ok(snapshot);
-    assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, settings, homeDir, []), snapshot);
+    assert.deepEqual(await resolveAgentLiveRosterSnapshot(paseo, commander.id, settings, homeDir, catalog), snapshot);
     const expiresAt = 1_800_000_000_000 + 2 * 3_600_000;
     const active = settings.swarmMode?.enabled && Date.now() < expiresAt;
     assert.equal(snapshot.swarmExpiresAt, active ? new Date(expiresAt).toISOString() : undefined);

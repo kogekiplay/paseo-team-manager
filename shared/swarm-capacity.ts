@@ -15,9 +15,17 @@ export function getSwarmReservationEffectiveExpiryMs(
     ? Math.max(expiresAtMs, consumedAtMs + graceMs) : expiresAtMs;
 }
 
+// Keep the Unicode flag at runtime and preserve Zod's native regex issue order in error.message.
+const swarmIdPattern = /^[^\s\p{Cc}]+$/u;
+export function refineSwarmId(value: string, ctx: z.RefinementCtx<string>) {
+  if (!swarmIdPattern.test(value)) {
+    ctx.addIssue({ origin: "string", code: "invalid_format", format: "regex", pattern: swarmIdPattern.toString(), input: value });
+  }
+}
+
 const id = z.string().trim().min(1);
 const count = z.number().int().nonnegative();
-const nonce = z.string().min(1).max(256).regex(/^[^\s\p{Cc}]+$/u);
+const nonce = z.string().min(1).max(256).superRefine(refineSwarmId);
 const releaseReason = z.enum(["timeout", "ended", "reassigned", "completed", "cancelled", "manual"]);
 export type SwarmReservationReleaseReason = z.infer<typeof releaseReason>;
 export const SwarmReservationStatusSchema = z.enum(["reserved", "bound", "released", "expired"]);

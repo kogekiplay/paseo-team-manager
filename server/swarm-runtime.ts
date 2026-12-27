@@ -25,8 +25,8 @@ import {
   resolveSwarmManagedTotalCap, resolveSwarmModeState, type SwarmMaxDepth,
 } from "../shared/swarm-mode.ts";
 import {
-  analyzeSwarmBatchConflicts, buildSwarmNativeDispatchSpec, expandSwarmPlanInput, serializeSwarmPlanRequest, validateSwarmTaskDag,
-  type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
+  analyzeSwarmBatchConflicts, buildSwarmNativeDispatchSpec, expandSwarmPlanInput, isSwarmMemberDispatchable,
+  serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
 import {
   parseSwarmAgentMarkers, resolveSwarmCapabilities, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord,
@@ -982,17 +982,20 @@ export class SwarmRuntimeService {
     const cached = previous && previous.root.cwd === root.cwd ? previous.catalog : undefined;
     const catalog = read ?? cached ?? { providers: [], fresh: false };
     const { resolved } = resolvePresetMembers(team.preset, catalog.providers, root.provider, swarm, { catalogFresh: catalog.fresh });
-    const enabled = resolved.filter(item => item.member.enabled);
-    const members = new Map(enabled.map(item => {
+    // Keep every preset role, including on-demand members and roles that lost their model.
+    const members = new Map(resolved.map(item => {
       const roleId = item.member.roleId.toLowerCase();
       return [roleId, { ...item, member: { ...item.member, roleId } }];
     }));
-    const roleCaps = Object.fromEntries(enabled.map(item => [
-      item.member.roleId.toLowerCase(), resolveEffectiveMemberConcurrency(item.configured, swarm, item.catalogVerifiedProvider),
-    ]));
-    const totalCap = resolveSwarmManagedTotalCap(swarm, Object.values(roleCaps), { resolvedMembers: enabled });
+    // A zero cap retains running and reserved occupancy without granting new slots.
+    const dispatchable = resolved.filter(isSwarmMemberDispatchable);
+    const roleCaps = Object.fromEntries(Array.from(members.keys(), roleId => [roleId, 0]));
+    for (const item of dispatchable) {
+      roleCaps[item.member.roleId.toLowerCase()] = resolveEffectiveMemberConcurrency(item.configured, swarm, item.catalogVerifiedProvider);
+    }
+    const totalCap = resolveSwarmManagedTotalCap(swarm, Object.values(roleCaps), { resolvedMembers: dispatchable });
     const providerScopeLimited = swarm.providers.length > 0 &&
-      (!catalog.fresh || !enabled.some(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm)));
+      (!catalog.fresh || !dispatchable.some(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm)));
     const pendingWakeupAgentIds = new Set([
       ...pendingWakeups ?? [],
       ...this.options.getPendingWakeupAgentIds?.(localServerId, rootCommanderId) ?? [],

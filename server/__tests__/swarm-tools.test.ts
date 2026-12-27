@@ -4,12 +4,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { z } from "zod";
+import * as contracts from "../../shared/contracts.ts";
+import { BusinessProgressRecordSchema } from "../../shared/freefall-progress.ts";
+import { WindowFeaturesSchema, WorkflowTargetSchema, WorkflowValueRefSchema } from "../../shared/freefall-workflow.ts";
 import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
+import { SwarmReservationTicketSchema } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { SWARM_LABEL_KEYS } from "../../shared/swarm-scope.ts";
+import { SwarmWatchdogWarningSchema } from "../../shared/swarm-watchdog.ts";
+import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
+import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import { createPaseoCliSessionTitleWriter } from "../session-title.ts";
 import { SwarmRuntimeService, type SwarmBoardActionResult, type SwarmDispatch, type SwarmPlanResult } from "../swarm-runtime.ts";
-import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
+import { createSwarmBoardTool, createSwarmPlanTool, swarmPlanInputSchema } from "../swarm-tools.ts";
+import { createRenameSessionTool, createRosterTool, createUpdateMemberModelTool } from "../tools.ts";
 import { notifications } from "./test-helpers.ts";
 
 type Tool = ReturnType<typeof createSwarmBoardTool> | ReturnType<typeof createSwarmPlanTool>;
@@ -121,6 +130,178 @@ test("the plan tool returns only ticket status when retrying an executed operati
     ok: true, replayed: true, dispatches: [], existingReservations: [{ status: "bound", boundAgentId: "member" }],
   });
   assert.doesNotMatch(JSON.stringify(result), /create_agent|createAgentParams|sendAgentPromptParams|swarm-create-nonce|createNonce/);
+});
+
+function* schemaPatterns(node: unknown, path: string): Generator<[string, string]> {
+  if (!node || typeof node !== "object") return;
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "pattern" && typeof value === "string") yield [path, value];
+    else yield* schemaPatterns(value, path + "." + key);
+  }
+}
+
+const getSettings = () => DEFAULT_TEAM_SETTINGS;
+const homeDir = "/home/test";
+function desktopTool() {
+  return createDesktopQaLockTool(getSettings, homeDir, new DesktopQaCoordinator());
+}
+
+test("MCP inputs and shared contracts keep Unicode and control checks out of JSON Schema patterns", async t => {
+  const { boardTool, planTool } = await setup(t);
+  const tools = [
+    createRosterTool(getSettings, homeDir), createUpdateMemberModelTool(getSettings, homeDir),
+    createRenameSessionTool(getSettings, homeDir, createPaseoCliSessionTitleWriter(), () => "ready"),
+    desktopTool(), boardTool, planTool,
+  ];
+  assert.deepEqual(tools.map(tool => tool.name), [
+    "team_get_roster", "team_update_member_model", "team_rename_session", "team_desktop_qa_lock",
+    "team_swarm_board", "team_swarm_plan",
+  ]);
+  function check(name: string, schema: z.ZodType) {
+    for (const io of ["input", "output"] as const) {
+      const json = z.toJSONSchema(schema, { io });
+      for (const [path, pattern] of schemaPatterns(json, name + "." + io)) {
+        assert.doesNotMatch(pattern, /\\[pP]\{|\\x00-\\x1f/, path + " " + pattern);
+      }
+    }
+  }
+  for (const tool of tools) check(tool.name, tool.input);
+  for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {
+    if (schema instanceof z.ZodType) check(name, schema);
+  }
+});
+
+test("Swarm IDs pass published schemas while runtime checks reject every whitespace and control character", async t => {
+  const { boardTool, planTool } = await setup(t);
+  const valid = [
+    "diag-agv-tasks-coverage", "diag-dual-missing-plan", "live-qa-diag-20261227a",
+    "1337bc4b-e13b-4362-92ee-12fa4aec5be0", "Cp-c-任务",
+  ];
+  const invalid = [
+    ...Array.from({ length: 32 }, (_, i) => String.fromCharCode(i)),
+    ...Array.from({ length: 33 }, (_, i) => String.fromCharCode(0x7f + i)),
+    ...Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x2000 + i)),
+    ..." \u00a0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff",
+  ];
+  const board = z.fromJSONSchema(z.toJSONSchema(boardTool.input, { io: "input" }));
+  const planner = z.fromJSONSchema(z.toJSONSchema(planTool.input, { io: "input" }));
+  const ticket = {
+    dispatchId: "d", runId: "run", taskId: "t", rootCommanderId: "root", parentAgentId: "root",
+    roleId: "backend", targetProvider: "codex", workspaceId: "ws", isReuse: false, depth: 1, generation: 1,
+    status: "reserved", createdAtMs: 1, updatedAtMs: 1, expiresAtMs: 2,
+  };
+  for (const id of [...valid, ...invalid.map(char => "a" + char + "b")]) {
+    const fields = { parentTaskId: id, branchName: id, baseBranch: id, dependsOn: [id], contractRefs: [id] };
+    const read = { action: "read", operationId: id, taskId: id, waitingOn: [id], toAgentId: id, contractKey: id };
+    const batch = { operationId: id, tasks: [{ ...task, ...fields, taskId: id }] };
+    const fanout = { operationId: id, fanout: {
+      ...fields, roleId: task.roleId, count: 1, titlePrefix: task.title, goalTemplate: task.goal, targets: ["api"],
+    } };
+    const reservation = { ...ticket, createNonce: id };
+    if (valid.includes(id)) {
+      assert.deepEqual(board.parse(read), read);
+      assert.deepEqual(planner.parse(batch), batch);
+      assert.deepEqual(planner.parse(fanout), fanout);
+      assert.deepEqual(boardTool.input.parse(read), read);
+      assert.deepEqual(planTool.input.parse(batch), batch);
+      assert.deepEqual(planTool.input.parse(fanout), fanout);
+      assert.deepEqual(SwarmReservationTicketSchema.parse(reservation), reservation);
+    } else {
+      assert.equal(boardTool.input.safeParse(read).error?.issues.length, 5, JSON.stringify(id));
+      assert.equal(planTool.input.safeParse(batch).error?.issues.length, 7, JSON.stringify(id));
+      assert.equal(planTool.input.safeParse(fanout).error?.issues.length, 6, JSON.stringify(id));
+      assert.equal(SwarmReservationTicketSchema.safeParse(reservation).success, false, JSON.stringify(id));
+    }
+  }
+});
+
+const workflowTarget = {
+  workflowId: "wf-search-01", workflowVersion: 1, channel: "native-freefall",
+  bundleId: "ai.freefall.fixture", appVersion: "0.3.1", pageSignature: "Fixture.search",
+};
+
+test("desktop QA workflow targets pass the published schema and retain Unicode and secret checks at runtime", () => {
+  const { input } = desktopTool();
+  const published = z.fromJSONSchema(z.toJSONSchema(input, { io: "input" }));
+  const request = { action: "prepare_plan", workflowTarget };
+  assert.deepEqual(published.parse(request), request);
+  assert.deepEqual(input.parse(request), request);
+  assert.ok(input.safeParse({ ...request, workflowTarget: { ...workflowTarget, workflowId: "搜索-步骤２" } }).success);
+  for (const workflowId of ["wf-\x00id", "wf-\u0085id", "wf-!invalid", "sk-private", "api_key", "密钥"]) {
+    assert.equal(input.safeParse({ ...request, workflowTarget: { ...workflowTarget, workflowId } }).success, false);
+  }
+});
+
+async function checkRegexDiagnostics() {
+  const key = z.string().min(1).max(96).regex(/^[\p{L}\p{N}_.-]+$/u);
+  const native = z.object({
+    workflowId: key,
+    ref: key.regex(/^[\p{L}_][\p{L}\p{N}_-]*(?:\.[\p{L}_][\p{L}\p{N}_-]*)*$/u),
+    title: z.string().trim().min(1).max(72).regex(/^[\p{L}\p{N} _.…-]+$/u),
+    stepId: key,
+    warningId: z.string().regex(/^[\p{L}\p{N}_.:@/-]+$/u).max(320),
+    operationId: z.string().trim().min(1).max(256).regex(/^[^\s\p{Cc}]+$/u),
+    createNonce: z.string().min(1).max(256).regex(/^[^\s\p{Cc}]+$/u).nullish(),
+  });
+  const actual = z.object({
+    workflowId: WorkflowTargetSchema.shape.workflowId, ref: WorkflowValueRefSchema,
+    title: WindowFeaturesSchema.shape.title, stepId: BusinessProgressRecordSchema.shape.stepId,
+    warningId: SwarmWatchdogWarningSchema.shape.id,
+    operationId: swarmPlanInputSchema.shape.operationId,
+    createNonce: SwarmReservationTicketSchema.shape.createNonce,
+  });
+  const invalid = {
+    workflowId: "wf!", ref: "foo!", title: " Test! ", stepId: "action!", warningId: "warning!",
+    operationId: " invalid op ", createNonce: "bad\u0085nonce",
+  };
+  const expected = native.safeParse(invalid).error!;
+  const error = actual.safeParse(invalid).error!;
+  assert.equal(expected.issues.length, 8);
+  assert.equal(error.message, expected.message);
+  assert.deepEqual(error.issues, expected.issues);
+  assert.deepEqual([...schemaPatterns(z.toJSONSchema(actual), "shared")], []);
+  const tool = desktopTool();
+  const context = { agent: commander, paseo: {} as HostPaseoApi, notifications, signal: new AbortController().signal };
+  const preflight = {
+    activeTaskIds: [], unknownPendingCommands: false, mode: "background", appName: "Fixture",
+    privateModeBound: true, frameSeq: 1, blankFrame: false, errorLabel: false,
+    missingPermissions: false, fullScreenPrivacy: false,
+  };
+  const publicIssues = (field: string, path: string) => expected.issues.filter(issue => issue.path[0] === field)
+    .map(issue => ({ path, message: issue.message.slice(0, 120) }));
+  const batch = await tool.execute({
+    action: "prepare_batch", leaseToken: "lease", preflight, parameters: [{ ref: "foo!", value: "sample" }],
+  }, context);
+  assert.deepEqual(batch.structuredContent, {
+    status: "blocked", reason: "invalid-input",
+    issues: publicIssues("ref", "parameters[0].ref"),
+  });
+  const plan = await tool.execute({
+    action: "prepare_plan", leaseToken: "lease", preflight, discovery: { routes: [] },
+    workflowTarget: { ...workflowTarget, workflowId: "wf!" },
+    scenario: {
+      scenarioId: "fixture", authorizationScope: "test window", preconditions: ["Empty"], syntheticData: ["sample"],
+      target: { channel: "native-freefall", appName: "Fixture", syntheticMarker: "sample", privateModeBound: true },
+      steps: [{ id: "read", description: "Read result", hasSideEffect: false }],
+      checkpoints: [{ id: "result", description: "Visible", requiredEvidence: ["status"] }],
+      forbiddenActions: ["Send"], stopConditions: ["Wrong app"], cleanupSteps: [],
+    },
+  }, context);
+  assert.deepEqual(plan.structuredContent, {
+    status: "blocked", reason: "invalid-input", issues: publicIssues("workflowId", "workflowTarget.workflowId"),
+  });
+}
+
+test("desktop QA and Swarm preserve native Zod regex messages and issues in English", checkRegexDiagnostics);
+
+test("desktop QA and Swarm preserve native Zod regex messages and issues in zhCN", async () => {
+  const previous = { ...z.config() };
+  try {
+    z.config(z.locales.zhCN());
+    await checkRegexDiagnostics();
+  } finally {
+    z.config(previous);
+  }
 });
 
 test("flat strict JSON schemas expose all fields directly without references or unbounded task batches", async t => {

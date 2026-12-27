@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import {
   RosterSwarmProgressSchema, swarmUpdatesEventSchema, WorkspaceSwarmBoardSummarySchema, type SwarmUpdatesEvent,
 } from "../../shared/contracts.ts";
+import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS } from "../../shared/settings.ts";
 import {
   MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_PLAN_OPERATION_DIGESTS, postSwarmMessage,
@@ -15,12 +16,17 @@ import { getSwarmReservationEffectiveExpiryMs } from "../../shared/swarm-capacit
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
-import { SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
+import { handleWorkspaceTeamState } from "../rpc.ts";
+import {
+  SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmPlanResult, type SwarmRuntimeServiceOptions,
+} from "../swarm-runtime.ts";
 import { scanSwarmHostAgents } from "../swarm-scope.ts";
+import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
 import { SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL } from "../hooks.ts";
 import { SwarmStore } from "../swarm-store.ts";
-import { resolveAgentLiveRosterSnapshot } from "../tools.ts";
+import { createRosterTool, resolveAgentLiveRosterSnapshot } from "../tools.ts";
 import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
+import { commanderSnapshot, notifications } from "./test-helpers.ts";
 
 const root = { id: "root", status: "idle", cwd: "/home/test/project", workspaceId: "ws", provider: "codex" } as const;
 const start = 1_800_000_000_000;
@@ -28,6 +34,12 @@ const task = { roleId: "backend", title: "Implement", goal: "Private instruction
 const plan = (id: string) => ({ operationId: "plan-" + id, tasks: [{ ...task, taskId: id }] });
 const claim = (taskId: string) => ({ action: "claim", taskId, operationId: "claim-" + taskId, expectedVersion: 1 });
 const openContext = { root, parent: root, maxDepth: 2 } as const;
+function commanderContext(paseo: HostPaseoApi) {
+  return {
+    agent: commanderSnapshot(root.id, root.cwd, root.workspaceId), paseo, notifications, signal: new AbortController().signal,
+  };
+}
+
 function nativeOpen(spec: SwarmDispatch, agentId: string) {
   return {
     agentId, provider: "codex", workspaceId: root.workspaceId, labels: spec.createAgentParams.labels, metadata: {},
@@ -50,6 +62,10 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const env = {
     now: start, ready: true, native: true, fresh: true, version: "catalog:1", wakeups: new Set<string>(),
+    providers: [{
+      provider: "codex", label: "Codex", enabled: true, status: "ready" as const, defaultModeId: null, modes: [],
+      models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }], controls: [],
+    }],
     settings: {
       ...DEFAULT_TEAM_SETTINGS,
       presets: [{ ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "main" })) }],
@@ -63,7 +79,7 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
   const paseo = { workspaces: { ref: (id: string) => ({
     refresh: async () => ({ id, branch: branches.get(id), workspaceKind: "worktree", parentWorkspaceId: root.workspaceId }),
   }) }, agents: {
-    list: async () => ({ entries: rows.map(agent => ({ agent })) }),
+    list: async () => ({ entries: rows.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
     ref: (id: string) => ({ address: { serverId: "local" }, refresh: async () => ({ agent: rows.find(row => row.id === id) }) }),
   } } as unknown as HostPaseoApi;
   const options: SwarmRuntimeServiceOptions = {
@@ -72,10 +88,7 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
       tools: true, disabledTools: env.native ? [] : ["create_agent"], limited: false, reasons: [], appendSystemPrompt: true,
     }),
     catalogCache: { ensureFreshDetailed: async () => ({
-      fresh: env.fresh, version: env.version, providers: [{
-        provider: "codex", label: "Codex", enabled: true, status: "ready", defaultModeId: null, modes: [],
-        models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }], controls: [],
-      }],
+      fresh: env.fresh, version: env.version, providers: env.providers,
     }) },
     getPendingWakeupAgentIds: () => env.wakeups,
     ...overrides,
@@ -108,6 +121,341 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
     board: (raw: unknown, caller: SwarmCaller = root) => runtime.executeBoardAction(paseo, caller, raw),
   };
 }
+
+test("team_swarm_plan reserves both on-demand explorers in one run and binds their native opens before board reads", async t => {
+  const { env, runtime, paseo, rows, state } = await fixture(t, 2);
+  const context = commanderContext(paseo);
+  const roleId = "explorer";
+  assert.equal(env.settings.presets[0].members.find(member => member.roleId === roleId)?.enabled, false);
+  const taskIds = ["diag-agv-tasks-coverage", "diag-dual-missing-plan"];
+  const response = await createSwarmPlanTool(runtime).execute({
+    operationId: "live-qa-diag-20261227a", newRun: true,
+    tasks: taskIds.map(taskId => ({ taskId, roleId, isolation: "inherit", title: taskId, goal: "Diagnose coverage" })),
+  }, context);
+  assert.ok(response.text);
+  assert.ok(!response.isError, response.text);
+  const result = success(response.structuredContent as SwarmPlanResult);
+  assert.partialDeepStrictEqual(result, {
+    generation: 1, revision: 1, status: "active", replayed: false,
+    authoritativeCapacity: { totalReserved: 2, totalAvailableSlots: 0 },
+  });
+  assert.equal(state().board.runId, result.runId);
+  assert.deepEqual(result.dispatches.map(spec => spec.taskId), taskIds);
+  assert.equal(new Set(result.dispatches.map(spec => spec.reservationId)).size, 2);
+  assert.equal(state().reservations.length, 2);
+  assert.partialDeepStrictEqual(state().reservations, result.dispatches.map(spec => ({
+    dispatchId: spec.reservationId, runId: result.runId, taskId: spec.taskId, roleId, status: "reserved",
+  })));
+
+  const board = createSwarmBoardTool(runtime);
+  for (const spec of result.dispatches) {
+    assert.equal(spec.kind, "create");
+    assert.doesNotMatch(JSON.stringify(spec.createAgentParams), /:null\b/);
+    assert.equal(spec.createAgentParams.labels[LABEL_KEYS.role], roleId);
+    const open = nativeOpen(spec, "worker-" + spec.taskId);
+    const agent = { ...context.agent, id: open.agentId, parentAgentId: root.id, labels: open.labels };
+    rows.push(agent);
+    const opened = await runtime.authorizeOpenBefore(paseo, open, openContext);
+    assert.partialDeepStrictEqual(opened, { authorized: true, binding: { task: { taskId: spec.taskId, roleId } } });
+    const ticket = state().reservations.find(item => item.dispatchId === spec.reservationId);
+    assert.partialDeepStrictEqual(ticket, { status: "bound", boundAgentId: agent.id });
+    const read = await board.execute({ action: "read" }, { ...context, agent });
+    assert.partialDeepStrictEqual(read.structuredContent, { ok: true, runId: result.runId, tasks: [{ taskId: spec.taskId, roleId }] });
+  }
+  const read = await board.execute({ action: "read" }, context);
+  assert.partialDeepStrictEqual(read.structuredContent, {
+    ok: true, runId: result.runId, tasks: taskIds.map(taskId => ({ taskId, roleId, isolation: "inherit" })),
+  });
+});
+
+for (const concurrencyMode of ["target", "multiplier"] as const) {
+  test(concurrencyMode + " capacity matches team_get_roster when only an on-demand role matches the provider scope", async t => {
+    const { env, runtime, paseo, options, dispatch } = await fixture(t, 5);
+    env.providers.push({ ...env.providers[0], provider: "claude", label: "Claude" });
+    for (const member of env.settings.presets[0].members) {
+      if (member.roleId !== "explorer") member.provider = "claude";
+    }
+    const { swarmMode } = env.settings;
+    swarmMode.concurrencyMode = concurrencyMode;
+    swarmMode.multiplier = 2;
+    swarmMode.providers = ["codex"];
+    const result = success(await dispatch({ operationId: "scoped", tasks: [{ ...task, roleId: "explorer" }] }));
+    const capacity = result.authoritativeCapacity;
+    const tool = createRosterTool(options.getSettings, options.homeDir, options.catalogCache,
+      undefined, undefined, undefined, undefined, runtime);
+    const response = await tool.execute({}, commanderContext(paseo));
+    const roster = RosterSnapshotSchema.parse(response.structuredContent);
+    assert.equal(roster.agentListError, null);
+    const cap = concurrencyMode === "target" ? 5 : 6;
+    const totalCap = concurrencyMode === "target" ? 5 : roster.members.reduce((sum, member) => sum + member.maxConcurrency, 0);
+    assert.partialDeepStrictEqual(capacity, {
+      capacityKnown: true, totalCap, totalAvailableSlots: totalCap - 1,
+      byRole: { explorer: { effectiveCap: cap, reserved: 1, available: cap - 1 }, backend: { effectiveCap: 2 } },
+    });
+    assert.partialDeepStrictEqual(roster.swarmCapacity, { totalCap, totalAvailableSlots: totalCap - 1, authoritative: true });
+    for (const member of roster.members) {
+      assert.equal(capacity.byRole[member.roleId].effectiveCap, member.maxConcurrency);
+      assert.equal(capacity.byRole[member.roleId].available, member.availableSlots);
+    }
+  });
+
+  test(concurrencyMode + " counts running fallback-caller explorers without granting them capacity", async t => {
+    const { env, rows, dispatch, paseo, options, directory } = await fixture(t, 4);
+    const { presets: [preset], swarmMode } = env.settings;
+    preset.members = preset.members.filter(member => ["backend", "explorer"].includes(member.roleId));
+    const explorer = preset.members.find(member => member.roleId === "explorer")!;
+    explorer.provider = "auto";
+    explorer.model = "";
+    // This catalog verifies the explicit backend model but supplies no automatic match.
+    env.providers[0].models = [];
+    swarmMode.providers = ["codex"];
+    swarmMode.concurrencyMode = concurrencyMode;
+    swarmMode.multiplier = 2;
+    const roster = await resolveAgentLiveRosterSnapshot(paseo, root.id, env.settings, options.homeDir, env.providers);
+    assert.partialDeepStrictEqual(roster?.members, [
+      { roleId: "backend", status: "explicit", maxConcurrency: 4 },
+      { roleId: "explorer", enabled: false, status: "fallback-caller", baseMaxConcurrency: 3 },
+    ]);
+    for (const id of ["first", "second"]) {
+      rows.push({ id, parentAgentId: root.id, status: "running", labels: { [LABEL_KEYS.role]: "explorer" } });
+    }
+    denied(await dispatch({ operationId: "no-model", tasks: [{ ...task, roleId: "explorer" }] }), "UNRESOLVED_MODEL");
+    const tasks = ["a", "b", "c", "d"].map(taskId => ({ ...task, taskId }));
+    const batch = await dispatch({ operationId: "over-cap", tasks });
+    denied(batch, "CAPACITY_EXCEEDED");
+    assert.partialDeepStrictEqual(batch, {
+      authoritativeCapacity: {
+        totalCap: 4, totalRunning: 2, totalAvailableSlots: 2,
+        byRole: {
+          backend: { effectiveCap: 4, available: 2 },
+          explorer: { effectiveCap: 0, available: 0, running: 2 },
+        },
+      },
+    });
+    assert.deepEqual(await readdir(directory), []);
+  });
+}
+
+test("losing a model closes new slots but keeps existing reservations in the authoritative ledger", async t => {
+  const { env, dispatch, runtime, paseo } = await fixture(t, 4);
+  const explorer = env.settings.presets[0].members.find(member => member.roleId === "explorer")!;
+  explorer.provider = "auto";
+  explorer.model = "";
+  success(await dispatch({ operationId: "reserve", tasks: [{ ...task, roleId: "explorer" }] }));
+  env.providers[0].models = [];
+  env.version = "catalog:2";
+  const summary = await runtime.getWorkspaceBoardSummary(paseo, root.id);
+  assert.partialDeepStrictEqual(summary?.authoritativeCapacity, {
+    totalReserved: 1, totalAvailableSlots: 3,
+    byRole: { explorer: { effectiveCap: 0, available: 0, reserved: 1 } },
+  });
+});
+
+test("a selectable claude/auto dispatches with and without a provider scope", async t => {
+  const { env, dispatch } = await fixture(t);
+  const { presets: [preset], swarmMode } = env.settings;
+  preset.members = preset.members.filter(member => member.roleId === "backend");
+  preset.members[0].provider = "claude";
+  preset.members[0].model = "auto";
+  const claude = {
+    ...env.providers[0], provider: "claude", label: "Claude",
+    models: [{ ...env.providers[0].models[0], id: "auto", isSelectable: true }],
+  };
+  env.providers.push(claude);
+  for (const id of ["unscoped", "scoped"]) {
+    swarmMode.providers = id === "scoped" ? ["claude"] : [];
+    const result = success(await dispatch(plan(id)));
+    assert.equal(result.dispatches[0].createAgentParams.provider, "claude/auto");
+    assert.equal(result.authoritativeCapacity.byRole.backend.effectiveCap, 5);
+  }
+});
+
+test("Swarm dispatch skips placeholder primaries for unscoped, filtered and overridden pools", async t => {
+  for (const [provider, model, providers, providerPolicy] of [
+    ["codex", "auto", [], "filter"],
+    ["codex", "auto", ["claude"], "filter"],
+    ["codex", "auto", ["codex", "claude"], "override"],
+    ["codex", "auto", ["claude"], "override"],
+    ["claude", "<pick>", ["claude"], "override"],
+  ] as const) {
+    const { env, dispatch } = await fixture(t);
+    const { presets: [preset], swarmMode } = env.settings;
+    const [codex] = env.providers;
+    const claude = {
+      ...codex, provider: "claude", label: "Claude",
+      models: ["<pick>", "auto"].map(id => ({ ...codex.models[0], id, isSelectable: true })),
+    };
+    codex.models = [];
+    env.providers.push(claude);
+    preset.members = preset.members.filter(member => member.roleId === "backend");
+    preset.members[0] = {
+      ...preset.members[0], provider, model,
+      additionalModels: [{ provider: "claude", model: "auto", thinkingOptionId: "", modeId: "", features: {} }],
+    };
+    swarmMode.providers = [...providers];
+    swarmMode.providerPolicy = providerPolicy;
+    const result = success(await dispatch(plan("promote")));
+    assert.equal(result.dispatches[0].createAgentParams.provider, "claude/auto");
+    assert.partialDeepStrictEqual(result.authoritativeCapacity, {
+      totalCap: 5, byRole: { backend: { effectiveCap: 5, reserved: 1, available: 4 } },
+    });
+  }
+});
+
+test("disabled Swarm keeps ready provider verification on both roster and workspace placeholder models", async t => {
+  const { env, options, paseo } = await fixture(t);
+  const { presets: [preset], swarmMode } = env.settings;
+  env.settings.swarmMode = buildSwarmModeTogglePatch(swarmMode, false);
+  env.providers[0].models = [];
+  preset.members = preset.members.slice(0, 2);
+  preset.members[0].model = "auto";
+  preset.members[1].model = "<pick>";
+  const tool = createRosterTool(options.getSettings, options.homeDir, options.catalogCache);
+  const roster = await tool.execute({}, commanderContext(paseo));
+  const panel = await handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId: root.id },
+    paseo, env.settings, options.homeDir, env.providers);
+  const expected = preset.members.map(({ provider, model, maxConcurrency }) => ({
+    provider, model, maxConcurrency, availableSlots: maxConcurrency, swarmProviderVerified: true,
+  }));
+  assert.partialDeepStrictEqual(roster.structuredContent, { members: expected });
+  assert.partialDeepStrictEqual(panel.resolvedMembers, expected);
+});
+
+test("an unreadable child scan leaves only dispatchable workspace slots unknown before the first snapshot", async t => {
+  const { env, paseo, options, runtime } = await fixture(t);
+  const explorer = env.settings.presets[0].members.find(member => member.roleId === "explorer")!;
+  explorer.provider = "auto";
+  explorer.model = "";
+  env.providers[0].models = [];
+  const list = paseo.agents.list;
+  t.mock.method(paseo.agents, "list", async (input: Parameters<typeof list>[0]) => {
+    if (input?.filter?.labels) throw new Error("child listing unavailable");
+    return list(input);
+  });
+  const panel = await handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId: root.id },
+    paseo, env.settings, options.homeDir, env.providers, undefined, undefined, runtime);
+  assert.equal(panel.swarmBoard, undefined);
+  assert.equal(panel.swarmCapacity?.capacityKnown, false);
+  assert.partialDeepStrictEqual(panel.resolvedMembers.find(member => member.roleId === "explorer"), {
+    status: "fallback-caller", availableSlots: 0,
+  });
+  const backend = panel.resolvedMembers.find(member => member.roleId === "backend");
+  assert.equal(backend?.status, "explicit");
+  assert.equal(backend.availableSlots, undefined);
+});
+
+async function readCapacityViews({ env, paseo, options, runtime }: Awaited<ReturnType<typeof fixture>>) {
+  const tool = createRosterTool(options.getSettings, options.homeDir, options.catalogCache,
+    undefined, undefined, undefined, undefined, runtime);
+  const response = await tool.execute({}, commanderContext(paseo));
+  const roster = RosterSnapshotSchema.parse(response.structuredContent);
+  const live = await resolveAgentLiveRosterSnapshot(paseo, root.id, env.settings, options.homeDir, env.providers,
+    undefined, undefined, undefined, options.catalogCache, runtime);
+  assert.ok(live);
+  const panel = await handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId: root.id },
+    paseo, env.settings, options.homeDir, env.providers, undefined, undefined, runtime);
+  assert.equal(roster.agentListError, null);
+  assert.equal(live.agentListError, null);
+  return { roster, live, panel, text: response.text ?? "" };
+}
+
+test("roster, live history and workspace retain fallback-caller counts and zero slots across the first snapshot", async t => {
+  const setup = await fixture(t);
+  const { env, rows, dispatch } = setup;
+  const explorer = env.settings.presets[0].members.find(member => member.roleId === "explorer")!;
+  explorer.provider = "auto";
+  explorer.model = "";
+  env.providers[0].models = [];
+  env.settings.swarmMode.providers = ["codex"];
+  for (const status of ["running", "idle"] as const) {
+    rows.push({
+      ...commanderSnapshot(status, root.cwd, root.workspaceId), status, parentAgentId: root.id, model: "main",
+      labels: { [LABEL_KEYS.role]: "explorer" },
+    });
+  }
+  for (const phase of ["before", "after"]) {
+    if (phase === "after") success(await dispatch(plan("first")));
+    const { roster, live, panel } = await readCapacityViews(setup);
+    assert.equal(Boolean(panel.swarmBoard), phase === "after");
+    for (const view of [roster, live, panel]) {
+      assert.equal(view.swarmCapacity?.totalCap, 5);
+      assert.equal(Boolean(view.swarmCapacity?.authoritative), phase === "after");
+      const members = "members" in view ? view.members : view.resolvedMembers;
+      assert.partialDeepStrictEqual(members.find(member => member.roleId === "explorer"), {
+        status: "fallback-caller", maxConcurrency: 3, runningCount: 1, idleCount: 1, availableSlots: 0,
+      });
+    }
+  }
+});
+
+test("roster explains an undispatchable explorer with all five target slots free before and after the first snapshot", async t => {
+  const { env, dispatch, options, paseo, runtime } = await fixture(t, 5);
+  const [preset] = env.settings.presets;
+  preset.members = preset.members.filter(member => member.roleId === "backend" || member.roleId === "explorer");
+  const explorer = preset.members.find(member => member.roleId === "explorer")!;
+  explorer.provider = "auto";
+  explorer.model = "";
+  env.providers[0].models = [];
+  const tool = createRosterTool(options.getSettings, options.homeDir, options.catalogCache,
+    undefined, undefined, undefined, undefined, runtime);
+  const read = () => tool.execute({}, commanderContext(paseo));
+  for (const phase of ["before", "after"]) {
+    if (phase === "after") {
+      const [reservation] = success(await dispatch(plan("first"))).dispatches;
+      env.now = reservation.expiresAtMs;
+    }
+    const result = await read();
+    const roster = RosterSnapshotSchema.parse(result.structuredContent);
+    assert.equal(Boolean(roster.swarmCapacity?.authoritative), phase === "after");
+    assert.partialDeepStrictEqual(roster.swarmCapacity, {
+      capacityKnown: true, totalCap: 5, totalRunning: 0, totalAvailableSlots: 5,
+    });
+    assert.equal(roster.members.find(member => member.roleId === "backend")?.availableSlots, 5);
+    assert.partialDeepStrictEqual(roster.members.find(member => member.roleId === "explorer"), {
+      status: "fallback-caller", availableSlots: 0,
+    });
+    assert.match(result.text ?? "", /剩余总槽位 5/);
+    assert.match(result.text ?? "", /`explorer`.*\n.*剩余槽位 0（当前模型不可派发，请先在设置或会话中配置可用模型）/);
+    assert.doesNotMatch(result.text ?? "", /已达 Swarm 总并发上限|已达并行上限/);
+  }
+  t.mock.method(paseo.agents, "list", async () => { throw new Error("child listing unavailable"); });
+  const unknown = (await read()).text ?? "";
+  assert.match(unknown, /`explorer`.*\n.*当前占用未知.*可派槽位 0.*当前模型不可派发/);
+  assert.match(unknown, /`backend`.*\n.*当前占用未知，请重新查询后再派发（可派槽位 0）$/m);
+});
+
+test("a placeholder model cannot authorize scoped dispatch or advertise a target cap before the first snapshot", async t => {
+  const setup = await fixture(t);
+  const { env, dispatch } = setup;
+  const { presets: [preset], swarmMode } = env.settings;
+  preset.members = preset.members.filter(member => member.roleId === "backend");
+  preset.members[0].model = "auto";
+  env.providers[0].models = [];
+  for (const catalog of [env.providers, []]) {
+    env.providers = catalog;
+    swarmMode.providers = [];
+    denied(await dispatch(plan("unresolved")), "UNRESOLVED_MODEL");
+    swarmMode.providers = ["codex"];
+    const { roster, live, panel, text } = await readCapacityViews(setup);
+    assert.equal(panel.swarmBoard, undefined);
+    for (const view of [roster, live, panel]) {
+      assert.equal(view.swarmCapacity, undefined);
+      const [backend] = "members" in view ? view.members : view.resolvedMembers;
+      assert.partialDeepStrictEqual(backend, { maxConcurrency: 2, availableSlots: 0 });
+    }
+    assert.match(text, /总上限 5 暂未生效/);
+    assert.match(live.markdownText ?? "", /总上限 5 暂未生效/);
+    denied(await dispatch(plan("scoped")), "PROVIDER_SCOPE");
+  }
+});
+
+test("a role outside the preset rejects the entire batch including valid on-demand tasks", async t => {
+  const { dispatch, directory } = await fixture(t);
+  denied(await dispatch({ operationId: "unknown-role", tasks: [
+    { ...task, taskId: "valid", roleId: "explorer" }, { ...task, taskId: "unknown", roleId: "missing-role" },
+  ] }), "ROLE_MISMATCH");
+  assert.deepEqual(await readdir(directory), []);
+});
 
 test("20 simultaneous plans saturate exactly the authoritative cap, including running and pending wakeups", async t => {
   const { rows, dispatch, state, env } = await fixture(t, 6);

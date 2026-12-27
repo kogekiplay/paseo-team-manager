@@ -23,6 +23,7 @@ import {
   computeSwarmCapacitySummary, isCommanderSwarmPoolChild, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
   shouldOverrideMemberProviderForSwarm, type ResolvedSwarmModeState, type SwarmCapacitySummary,
 } from "../shared/swarm-mode.ts";
+import { isSwarmMemberDispatchable } from "../shared/swarm-plan.ts";
 import { formatToolCallErrorText, RosterSnapshotSchema } from "../shared/roster-timeline.ts";
 import { evaluateSubagentSync, selectSubagentTargetSpec } from "../shared/team-sync.ts";
 import {
@@ -830,11 +831,16 @@ function formatRoleCapacity(
   },
   swarmCapacity: SwarmCapacitySummary | undefined,
   capacityKnown: boolean,
+  undispatchable: boolean,
 ) {
   const limit = `  并行上限 ${maxConcurrency}` +
     (baseMaxConcurrency !== undefined && maxConcurrency !== baseMaxConcurrency ? `（常规 ${baseMaxConcurrency}，Swarm 生效）` : "");
-  if (!capacityKnown) return limit + " · 当前占用未知，请重新查询后再派发（可派槽位 0）";
+  const modelNotice = "当前模型不可派发，请先在设置或会话中配置可用模型";
+  if (!capacityKnown) {
+    return limit + " · 当前占用未知，请重新查询后再派发（可派槽位 0）" + (undispatchable ? " · " + modelNotice : "");
+  }
   const counts = `${limit} · 运行中 ${runningCount}/${maxConcurrency} · 待命 ${idleCount} · 剩余槽位 ${availableSlots}`;
+  if (undispatchable) return counts + `（${modelNotice}）`;
   if (swarmCapacity && availableSlots < maxConcurrency - runningCount) {
     return counts + (availableSlots === 0
       ? `（已达 Swarm 总并发上限 ${swarmCapacity.totalCap}，严禁再派发，请等完成回调）`
@@ -912,7 +918,11 @@ async function buildRosterResult(
       ...(serverId && swarmRuntime ? swarmRuntime.getProtectedAgentIdsForRoot(serverId, agent.id) : []),
     ]),
   });
-  const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, resolved);
+  const undispatchableRoles = new Set(swarmMode.active
+    ? resolved.filter(item => !isSwarmMemberDispatchable(item)).map(item => item.member.roleId)
+    : []);
+  const dispatchable = resolved.filter(item => !undispatchableRoles.has(item.member.roleId));
+  const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, dispatchable);
   const swarmCapacity = authoritative ? projectSwarmCapacity(authoritative)
     : computeSwarmCapacitySummary(listing.poolAgents, totalCap, capacityKnown);
   const capacity = createRoleCapacityLookup(listing.poolAgents, capacityKnown ? totalCap : null, authoritative);
@@ -921,7 +931,7 @@ async function buildRosterResult(
     const summary = summarizeResolvedMember(item, Object.hasOwn(sessionMemberOverrides, roleId), swarmMode);
     return {
       ...summary,
-      ...capacity(summary),
+      ...capacity(undispatchableRoles.has(summary.roleId) ? { ...summary, maxConcurrency: 0 } : summary),
       ...(!capacityKnown ? { availableSlots: 0 } : {}),
       name: item.member.name,
       enabled: item.member.enabled,
@@ -942,7 +952,7 @@ async function buildRosterResult(
   const text = [
     ...(swarmMode.active || swarmProgress ? [
       "## Swarm 并行模式",
-      ...(swarmMode.active ? [formatSwarmModeInstructions(swarmMode, resolved)] : []),
+      ...(swarmMode.active ? [formatSwarmModeInstructions(swarmMode, dispatchable)] : []),
       ...(swarmCapacity ? [formatSwarmCapacity(swarmCapacity)] : []),
       ...(swarmProgress ? [
         `黑板${swarmProgress.status === "draining" ? "（排空中）" : ""}：完成 ${swarmProgress.doneTasks}/${swarmProgress.totalTasks}` +
@@ -962,7 +972,7 @@ async function buildRosterResult(
       overriddenInSession, swarmProviderOverridden, provider, poolModels, ...limits }) => [
       `- ${name}（\`${roleId}\`，${memberEnabled ? "常驻" : "按需"}，${status}）${overriddenInSession ? " · 当前会话覆盖" : ""}` +
         (swarmProviderOverridden ? ` · Swarm 临时切至 ${provider}` : "") + (responsibilities ? ` · ${responsibilities}` : ""),
-      formatRoleCapacity(limits, swarmCapacity, capacityKnown),
+      formatRoleCapacity(limits, swarmCapacity, capacityKnown, undispatchableRoles.has(roleId)),
       `  \`${JSON.stringify(createAgentParams)}\``,
       ...formatModelPoolCandidates(poolModels).map((line) => `  ${line}`),
       ...(fallbackReason ? [`  提示：${fallbackReason}`] : []),

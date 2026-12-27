@@ -5,12 +5,13 @@ import {
   detectSensitiveSwarmSecret, MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_MESSAGES,
   SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmTaskStatusSchema,
 } from "../shared/swarm-board.ts";
+import { refineSwarmId } from "../shared/swarm-capacity.ts";
 import { MAX_SWARM_PLAN_BATCH } from "../shared/swarm-plan.ts";
 import type { SwarmRuntimeService } from "./swarm-runtime.ts";
 
 const safe = (max: number) => z.string().trim().min(1).max(max)
   .refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
-const id = safe(256).regex(/^[^\s\p{Cc}]+$/u);
+const id = safe(256).superRefine(refineSwarmId);
 const role = TeamMemberSchema.shape.roleId.refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
 const note = safe(MAX_SWARM_MESSAGE_CHARS);
 const detail = safe(MAX_SWARM_CONTRACT_CHARS);

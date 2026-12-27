@@ -3,6 +3,7 @@ import {
   getMemberMaxConcurrency,
   getMemberModelSpecs,
   hasAutoModelOverride,
+  TeamMemberSchema,
   type FeatureValue,
   type TeamMember,
   type TeamPreset,
@@ -27,6 +28,7 @@ export interface ResolvedTeamMember<Configured extends TeamMember = TeamMember> 
   configured: Configured;
   resolvedPool: ResolvedModelSpec[];
   catalogVerifiedProvider: string | null;
+  catalogVerifiedModel?: boolean;
   status: MemberResolutionStatus;
   fallbackReason: string | null;
   swarmProviderOverridden?: boolean;
@@ -439,6 +441,28 @@ function modelSpecKey(spec: ResolvedModelSpec): string {
   return JSON.stringify([canonicalProvider(spec.provider), spec.model]);
 }
 
+export function hasConcreteProviderModel(spec: Pick<ResolvedModelSpec, "provider" | "model">, modelVerified?: boolean): boolean {
+  const provider = spec.provider?.trim();
+  const model = spec.model?.trim();
+  const placeholder = /^(?:<|fallback-caller$)/i;
+  if (!provider || provider.toLowerCase() === AUTO_PROVIDER || placeholder.test(provider)) return false;
+  if (!model || placeholder.test(model)) return false;
+  // Some hosts expose a selectable model literally named "auto".
+  return model.toLowerCase() !== AUTO_PROVIDER || modelVerified === true;
+}
+
+function isCatalogModelVerified(spec: ResolvedModelSpec | undefined, providers: readonly ProviderCatalogEntry[]): boolean {
+  if (!spec) return false;
+  const provider = canonicalProvider(spec.provider);
+  return providers.some(entry => isReady(entry) && canonicalProvider(entry.provider) === provider &&
+    entry.models.some(model => model.isSelectable !== false && model.id === spec.model));
+}
+
+function isSwarmConcreteSpec(spec: ResolvedModelSpec, providers: readonly ProviderCatalogEntry[]): boolean {
+  return hasConcreteProviderModel(spec, isCatalogModelVerified(spec, providers)) &&
+    TeamMemberSchema.shape.features.safeParse(spec.features).success;
+}
+
 function verifiedPoolProvider(pool: readonly ResolvedModelSpec[], providers: readonly ProviderCatalogEntry[]): string | null {
   const primary = pool[0];
   if (!primary) return null;
@@ -465,6 +489,7 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
       configured: member,
       resolvedPool,
       catalogVerifiedProvider: verifiedPoolProvider(resolvedPool, providers),
+      catalogVerifiedModel: isCatalogModelVerified(resolvedPool[0], providers),
       status,
       fallbackReason,
     };
@@ -517,7 +542,13 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
   return withPool([], "unresolved", `Configured provider ${member.provider} and model ${member.model} are unavailable.`, { modeId: "" });
 }
 
-function resolveSwarmCatalogPool(member: TeamMember, providers: readonly ProviderCatalogEntry[]): ResolvedModelSpec[] {
+function resolveSwarmCatalogPool(member: TeamMember, catalog: readonly ProviderCatalogEntry[]): ResolvedModelSpec[] {
+  // A catalog may itself list a placeholder as the default ahead of a selectable model.
+  const providers = catalog.filter(isReady).map(entry => ({
+    ...entry,
+    models: entry.models.filter(model => model.isSelectable !== false &&
+      hasConcreteProviderModel({ provider: entry.provider, model: model.id }, true)),
+  }));
   const preferred = resolvePreferredPool(member, providers);
   if (preferred.length) return preferred;
   const preferredThinking = member.thinkingOptionId || undefined;
@@ -525,7 +556,6 @@ function resolveSwarmCatalogPool(member: TeamMember, providers: readonly Provide
   if (roleModel) return [roleModel];
   // An explicit Swarm override may opt into a catalog with only high-cost models.
   for (const entry of providers) {
-    if (!isReady(entry)) continue;
     const model = pickCatalogDefaultModel(entry, { excludeHighCost: false });
     if (model) return [resolveCatalogModel(entry, model, preferredThinking ? [preferredThinking] : [])];
   }
@@ -541,26 +571,40 @@ export function resolveTeamMember<Configured extends TeamMember>(
 ): ResolvedTeamMember<Configured> {
   const base = resolveBaseTeamMember(member, providers, fallbackProvider);
   // An earlier catalog can resolve the normal model, but cannot authorize scoped Swarm.
-  if (!catalogFresh) return { ...base, catalogVerifiedProvider: null };
-  // An explicit pool from an empty catalog is usable as a fallback, but cannot authorize a switch.
-  if (!providers.length || !shouldOverrideMemberProviderForSwarm(swarmMode)) return base;
+  const original = catalogFresh ? base : { ...base, catalogVerifiedProvider: null };
+  if (!swarmMode?.active) return original;
 
-  const matchingPool = base.resolvedPool.filter((spec) => isProviderIncludedInSwarm(spec.provider, swarmMode));
-  const resolvedPool = matchingPool.length ? matchingPool : resolveSwarmCatalogPool(
-    member, providers.filter((entry) => isProviderIncludedInSwarm(entry.provider, swarmMode)),
-  );
-  if (!resolvedPool.length) return base;
-  const switchedPrimary = resolvedPool[0] !== base.resolvedPool[0];
-  if (!switchedPrimary && resolvedPool.length === base.resolvedPool.length) return base;
-  return {
-    ...base,
-    member: { ...base.member, ...resolvedPool[0], additionalModels: resolvedPool.slice(1) },
-    resolvedPool,
-    catalogVerifiedProvider: verifiedPoolProvider(resolvedPool, providers),
-    status: matchingPool.length ? base.status : "auto-matched",
-    fallbackReason: matchingPool.length ? base.fallbackReason : null,
-    ...(switchedPrimary ? { swarmProviderOverridden: true } : { swarmPoolTrimmed: true }),
-  };
+  function withPool(resolvedPool: ResolvedModelSpec[]): ResolvedTeamMember<Configured> {
+    return {
+      ...base,
+      member: { ...base.member, ...resolvedPool[0], additionalModels: resolvedPool.slice(1) },
+      resolvedPool,
+      catalogVerifiedProvider: catalogFresh ? verifiedPoolProvider(resolvedPool, providers) : null,
+      catalogVerifiedModel: isCatalogModelVerified(resolvedPool[0], providers),
+    };
+  }
+
+  const concretePool = base.resolvedPool.filter(spec => isSwarmConcreteSpec(spec, providers));
+  if (catalogFresh && providers.length && shouldOverrideMemberProviderForSwarm(swarmMode)) {
+    const matchingPool = concretePool.filter(spec => isProviderIncludedInSwarm(spec.provider, swarmMode));
+    const resolvedPool = matchingPool.length ? matchingPool : resolveSwarmCatalogPool(
+      member, providers.filter(entry => isProviderIncludedInSwarm(entry.provider, swarmMode)),
+    );
+    if (resolvedPool.length) {
+      const switchedPrimary = resolvedPool[0] !== base.resolvedPool[0];
+      if (!switchedPrimary && resolvedPool.length === base.resolvedPool.length) return base;
+      return {
+        ...withPool(resolvedPool),
+        status: matchingPool.length ? base.status : "auto-matched",
+        fallbackReason: matchingPool.length ? base.fallbackReason : null,
+        ...(switchedPrimary ? { swarmProviderOverridden: true } : { swarmPoolTrimmed: true }),
+      };
+    }
+  }
+
+  // Ordinary candidate promotion is not a provider override.
+  if (!concretePool.length) return { ...base, catalogVerifiedProvider: null };
+  return concretePool[0] === base.resolvedPool[0] ? original : withPool(concretePool);
 }
 
 export function resolvePresetMembers(

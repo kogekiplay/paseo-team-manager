@@ -38,7 +38,13 @@ const severityByKind: Record<SwarmWarningKind, SwarmWarningSeverity> = {
   snapshot_corrupt: "error",
 };
 const nonnegativeInt = z.int().nonnegative();
-const identifier = z.string().regex(/^[\p{L}\p{N}_.:@/-]+$/u)
+const identifierPattern = /^[\p{L}\p{N}_.:@/-]+$/u;
+const identifier = z.string()
+  .superRefine((value, ctx) => {
+    if (!identifierPattern.test(value)) {
+      ctx.addIssue({ origin: "string", code: "invalid_format", format: "regex", pattern: identifierPattern.toString(), input: value });
+    }
+  })
   .refine(value => !/\b(?:sk-|AIza|gh[pousr]_|xoxb-|AKIA)[\w-]+|(?:authorization|api[_-]?key|password|secret|token):/i.test(value));
 const referenceId = identifier.max(256);
 export const SwarmWatchdogWarningSchema = z.strictObject({

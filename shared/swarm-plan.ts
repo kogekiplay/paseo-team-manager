@@ -1,6 +1,6 @@
-import type { ResolvedTeamMember } from "./catalog-defaults.ts";
+import { hasConcreteProviderModel, type ResolvedTeamMember } from "./catalog-defaults.ts";
 import { buildMemberCreateAgentParams, resolveFreefallRoleTier } from "./prompt-builder.ts";
-import { AUTO_PROVIDER, LABEL_KEYS, TeamMemberSchema } from "./settings.ts";
+import { LABEL_KEYS, TeamMemberSchema } from "./settings.ts";
 import { SWARM_LABEL_KEYS } from "./swarm-scope.ts";
 
 export const MAX_SWARM_PLAN_BATCH = 12;
@@ -392,7 +392,7 @@ export function buildSwarmContextHandoff(spec: SwarmContextHandoffSpec): string 
 
 export interface SwarmNativeDispatchInput {
   task: ExpandedSwarmTask;
-  resolvedMember: Pick<ResolvedTeamMember, "member" | "status"> | null | undefined;
+  resolvedMember: Pick<ResolvedTeamMember, "member" | "status" | "catalogVerifiedModel"> | null | undefined;
   presetId: string;
   runId: string;
   dispatchId: string;
@@ -425,6 +425,22 @@ export type SwarmDispatchRejection =
   | "unresolved-model" | "fallback-caller" | "role-mismatch" | "invalid-depth"
   | "root-qa-required" | "worktree-required" | "invalid-settings";
 
+function checkSwarmDispatchMember(resolvedMember: SwarmNativeDispatchInput["resolvedMember"]) {
+  if (!resolvedMember || resolvedMember.status === "unresolved") return { ok: false, reason: "unresolved-model" } as const;
+  const { member, status } = resolvedMember;
+  if (status === "fallback-caller") return { ok: false, reason: "fallback-caller" } as const;
+  if (!hasConcreteProviderModel(member, resolvedMember.catalogVerifiedModel)) {
+    return { ok: false, reason: "unresolved-model" } as const;
+  }
+  const features = TeamMemberSchema.shape.features.safeParse(member.features);
+  if (!features.success) return { ok: false, reason: "invalid-settings" } as const;
+  return { ok: true as const, member: { ...member, features: features.data }, status };
+}
+
+export function isSwarmMemberDispatchable(resolvedMember: ResolvedTeamMember | null | undefined): boolean {
+  return checkSwarmDispatchMember(resolvedMember).ok;
+}
+
 export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
   const { task, resolvedMember, depth } = input;
   const identity = {
@@ -432,13 +448,9 @@ export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
     dispatchId: markerId(input.dispatchId, "dispatchId"),
   };
   const reject = (reason: SwarmDispatchRejection) => ({ ...identity, ok: false as const, reason });
-  if (!resolvedMember || resolvedMember.status === "unresolved") return reject("unresolved-model");
-  const { member, status } = resolvedMember;
-  if (status === "fallback-caller") return reject("fallback-caller");
-  if (!member.provider?.trim() || member.provider.trim().toLowerCase() === AUTO_PROVIDER ||
-      !member.model?.trim() || [member.provider, member.model].some(part => /^(?:<|fallback-caller$)/i.test(part.trim()))) {
-    return reject("unresolved-model");
-  }
+  const checked = checkSwarmDispatchMember(resolvedMember);
+  if (!checked.ok) return reject(checked.reason);
+  const { member, status } = checked;
   if (member.roleId !== task.roleId) return reject("role-mismatch");
   if (depth !== 1 && depth !== 2) return reject("invalid-depth");
   const desktop = task.resources.some(value => resourceKey(value) === desktopResource);
@@ -457,9 +469,7 @@ export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
     };
   }
 
-  const features = TeamMemberSchema.shape.features.safeParse(member.features);
-  if (!features.success) return reject("invalid-settings");
-  const base = buildMemberCreateAgentParams({ ...member, features: features.data }, requiredText(input.presetId, "presetId"), status);
+  const base = buildMemberCreateAgentParams(member, requiredText(input.presetId, "presetId"), status);
   const lead = depth === 1 && task.allowLeadSpawn === true && input.leadAuthorized === true && !desktop;
   const labels: Record<string, string> = {
     [LABEL_KEYS.role]: base.labels[LABEL_KEYS.role],

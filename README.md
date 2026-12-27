@@ -303,7 +303,7 @@ Changing depth preserves the activation window but changes the configuration fin
 The roster reports the saved role limit in `baseMaxConcurrency` and the effective role limit in `maxConcurrency`.
 
 - **Shared target** (`target`) sets a pool of 1–128 slots (default 16). Each eligible role can use the entire pool. Other roles keep their regular limits and draw from the same pool.
-- **Multiplier** (`multiplier`) scales each eligible role by 2–16 (default 4), up to 128 per role. A two-slot backend role gets eight slots at ×4. The Root pool sums the effective limits of enabled roles up to 128 slots.
+- **Multiplier** (`multiplier`) scales each eligible role by 2–16 (default 4), up to 128 per role. A two-slot backend role gets eight slots at ×4. The Root pool sums the effective limits of dispatchable roles (including on-demand roles with concrete models) up to 128 slots.
 
 Use `authoritativeCapacity` from `team_swarm_plan` or the panel's `swarmBoard` for dispatch. The Root computes `available = max(0, totalCap - R - P - W)`. It counts each agent once, in order of precedence.
 

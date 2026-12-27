@@ -34,6 +34,7 @@ import {
   computeSwarmCapacitySummary, isCommanderSwarmPoolChild, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
   shouldOverrideMemberProviderForSwarm, toSwarmModeSummary,
 } from "../shared/swarm-mode.ts";
+import { isSwarmMemberDispatchable } from "../shared/swarm-plan.ts";
 import type { ProviderCatalogCache, ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
@@ -357,7 +358,8 @@ export async function handleWorkspaceTeamState(
   const plansByCommander = new Map(parents.map(({ commander, effective }) =>
     [commander.id, resolvePlan(effective, commander.provider, catalogs.get(commander.cwd)!)] as const));
   if (enabled && active) plansByCommander.set(active.id, targetPlan);
-  const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, targetPlan.resolved);
+  const dispatchable = swarmMode.active ? targetPlan.resolved.filter(isSwarmMemberDispatchable) : targetPlan.resolved;
+  const totalCap = resolveSwarmTotalConcurrencyCap(swarmMode, dispatchable);
   const capacityKnown = Boolean(active && childLists.some(({ id, children }) => id === active.id && children !== null));
   const activePoolChildren = capacityKnown && active ? views.flatMap(({ view }) =>
     view.parentAgentId === active.id && isCommanderSwarmPoolChild(view) ? [view] : []) : [];
@@ -384,7 +386,9 @@ export async function handleWorkspaceTeamState(
     resolvedMembers: targetPlan.resolved.map((item) => {
       const overridden = Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase());
       const summary = summarizeResolvedMember(item, overridden, swarmMode);
-      return { ...summary, ...capacity?.(summary) };
+      const undispatchable = swarmMode.active && !isSwarmMemberDispatchable(item);
+      const limits = undispatchable ? { ...summary, maxConcurrency: 0 } : summary;
+      return { ...summary, ...capacity?.(limits), ...(undispatchable ? { availableSlots: 0 } : {}) };
     }),
     agents: views.map(({ item, view }) => {
       const summary = queues?.get(item.id);

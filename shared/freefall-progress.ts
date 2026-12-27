@@ -33,7 +33,13 @@ export function parseFreefallStopReason(notes: string | readonly string[]): Desk
   return stopPatterns.find(([, pattern]) => lines.some((line) => pattern.test(line)))?.[0] ?? null;
 }
 
-const key = z.string().min(1).max(96).regex(/^[\p{L}\p{N}_.-]+$/u)
+const keyPattern = /^[\p{L}\p{N}_.-]+$/u;
+const key = z.string().min(1).max(96)
+  .superRefine((value, ctx) => {
+    if (!keyPattern.test(value)) {
+      ctx.addIssue({ origin: "string", code: "invalid_format", format: "regex", pattern: keyPattern.toString(), input: value });
+    }
+  })
   .refine((s) => !/(?:sk-|AIza[\w-]{20,}|gh[pousr]_|bearer|api[_-]?key|password|secret|token|\d{8})/i.test(s));
 const count = z.int().nonnegative();
 // Order and whitelist business facts. A changing sequence, video, clock or image hash is never an effect.

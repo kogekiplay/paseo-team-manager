@@ -77,7 +77,7 @@ v0.17.0（True Swarm）使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 a
 
 宿主设置的可选字段 `swarmMode` 作用于所有团队，省略时按关闭处理。全栈与 Blender 预设的基础并行上限依次为 `2/2/2/1/2/3/3`、`2/2/2/1/1/2/3`。角色保存的 `maxConcurrency` 作为基础值，倍率模式（`multiplier`）按角色乘以 2–16（默认 4），每个角色最多 128 个并发实例。团队同步指纹只计入角色基础值，成员模型指纹只取模型配置。
 
-`resolveSwarmManagedTotalCap` 在倍率模式下汇总启用角色的生效上限，总池最多 128。目标模式（`target`）按指挥设置 1–128 的共享总上限（默认 16）。范围内角色的 `maxConcurrency` 与总上限对齐，范围外角色保留常规并发，同样占用总池。
+`resolveSwarmManagedTotalCap` 在倍率模式下汇总所有模型可派发角色（含常驻与按需角色）的生效上限，总池最多 128。目标模式（`target`）按指挥设置 1–128 的共享总上限（默认 16）。范围内角色的 `maxConcurrency` 与总上限对齐，范围外角色保留常规并发，同样占用总池。
 
 `shared/swarm-capacity.ts` 的 `computeSwarmAuthoritativeCapacity` 计算 Root 级权威容量 `authoritativeCapacity`。总池余量 `available = max(0, totalCap - R - P - W)`，按 R、P、W 顺序对同一会话去重。
 
