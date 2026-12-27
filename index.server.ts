@@ -309,7 +309,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       if (swarmContext && root && parent) {
         runtime.opened.set(request.agentId, { ...opened, swarmRootCommanderId: root.id, swarmLabels: request.labels });
         void trackWakeup(paseo, request.agentId).catch(() => {});
-        void swarmRuntime.onAgentOpened(paseo, { id: request.agentId, parentAgentId: parent.id }).catch(() => {});
+        void swarmRuntime.onAgentOpened(paseo, { id: request.agentId, parentAgentId: parent.id, title: request.title }).catch(() => {});
       }
       return result;
     }
@@ -349,7 +349,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const attachSwarm = isReady() && !context.signal?.aborted && (active || run?.board.status === "draining") &&
       resolveEffectiveTeamConfig({ ...request, settings: currentSettings, homeDir }).enabled;
     if (attachSwarm) {
-      void swarmRuntime.onAgentOpened(context.paseo, { id: request.agentId }).catch(() => {});
+      void swarmRuntime.onAgentOpened(context.paseo, { id: request.agentId, title: request.title }).catch(() => {});
     }
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
     const driftCurrent = revision === syncRevision && catalog === driftCatalog && fresh === catalog.fresh;

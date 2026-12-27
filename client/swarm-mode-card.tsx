@@ -8,10 +8,11 @@ import {
   SettingsSwitch,
   TextInput,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { MAX_MEMBER_CONCURRENCY } from "../shared/settings.ts";
 import {
+  isSwarmFixedExpiryInPast,
   MAX_SWARM_MULTIPLIER,
   SWARM_DURATION_PRESETS_HOURS,
   SWARM_MAX_DEPTH_VALUES,
@@ -27,13 +28,25 @@ import { messages } from "./messages.ts";
 import { getSwarmBadgePalette } from "./model-spec-pills.tsx";
 import {
   applySwarmProviderMutation,
+  buildSwarmFixedExpiryPatch,
+  computeSwarmFixedExpiryPresets,
+  createInitialSwarmFixedExpiryDraft,
   deriveSwarmAutoDispatchNotice,
+  formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   parseMemberConcurrencyInput,
   partitionSwarmProviderOptions,
+  planSwarmFixedExpiryPresetsRefreshDelayMs,
+  refreshSwarmFixedExpiryDraftOnBoundary,
+  resolveSwarmAutoDispatchReasonKey,
+  resolveSwarmFixedExpiryApply,
+  subscribeSwarmVisibilityRefresh,
   type SwarmAutoDispatchRuntimeStatus,
   type SwarmBannerView,
+  type SwarmFixedExpiryDraftState,
+  type SwarmFixedExpiryPresetOption,
+  type SwarmFixedExpiryValidationError,
   type SwarmModePatchInput,
   type SwarmOverrideResolutionStatus,
   type SwarmProviderMutation,
@@ -57,14 +70,26 @@ export interface SwarmModeCardProps {
   readonly resetRevision?: number;
   readonly onToggle: (enabled: Bool) => Promise<Bool> | void;
   readonly onPatch: (patch: SwarmModePatchInput) => Promise<Bool> | void;
+  readonly onExpiredFixedToggleBlocked?: () => void;
   readonly onMutateProviders?: (
     mutation: SwarmProviderMutation,
   ) => Promise<Bool> | void;
 }
 
-const DURATION_OPTIONS: readonly SwarmDurationHours[] = [
-  ...SWARM_DURATION_PRESETS_HOURS,
-  null,
+type ExpirySegmentOption =
+  | {
+      readonly kind: "duration";
+      readonly hours: Exclude<SwarmDurationHours, null>;
+    }
+  | { readonly kind: "until" }
+  | { readonly kind: "manual" };
+
+const EXPIRY_SEGMENT_OPTIONS: readonly ExpirySegmentOption[] = [
+  ...SWARM_DURATION_PRESETS_HOURS.map(
+    (hours): ExpirySegmentOption => ({ kind: "duration", hours }),
+  ),
+  { kind: "until" },
+  { kind: "manual" },
 ];
 
 export function clampSwarmMultiplierInput(
@@ -104,6 +129,7 @@ export function SwarmModeCard({
   resetRevision = 0,
   onToggle,
   onPatch,
+  onExpiredFixedToggleBlocked,
   onMutateProviders,
 }: SwarmModeCardProps) {
   const { t, locale: translationLocale } = useTranslation(messages);
@@ -120,6 +146,18 @@ export function SwarmModeCard({
   const [targetInput, setTargetInput] = useState<Str>(() =>
     String(banner.targetConcurrency),
   );
+  const [untilEditorOpen, setUntilEditorOpen] = useState<Bool>(
+    () => banner.expiryMode === "until",
+  );
+  const [presetClockNowMs, setPresetClockNowMs] = useState<number>(() =>
+    Date.now(),
+  );
+  const [fixedExpiryDraft, setFixedExpiryDraft] =
+    useState<SwarmFixedExpiryDraftState>(() =>
+      createInitialSwarmFixedExpiryDraft(banner.fixedExpiresAt, Date.now()),
+    );
+  const [fixedExpiryError, setFixedExpiryError] =
+    useState<SwarmFixedExpiryValidationError | null>(null);
 
   useEffect(() => {
     setMultiplierInput(String(banner.multiplier));
@@ -130,10 +168,79 @@ export function SwarmModeCard({
   }, [banner.targetConcurrency, resetRevision]);
 
   useEffect(() => {
+    const now = Date.now();
+    setUntilEditorOpen(banner.expiryMode === "until");
+    setPresetClockNowMs(now);
+    setFixedExpiryDraft(
+      createInitialSwarmFixedExpiryDraft(banner.fixedExpiresAt, now),
+    );
+    setFixedExpiryError(null);
+  }, [banner.expiryMode, banner.fixedExpiresAt, resetRevision]);
+
+  useEffect(() => {
     if (!embedded || banner.active) {
       setExpanded(true);
     }
   }, [embedded, banner.active]);
+
+  const isUntilEditorVisible =
+    untilEditorOpen || banner.expiryMode === "until";
+  const fixedExpiryBoundaryMs =
+    fixedExpiryDraft.source === "auto"
+      ? fixedExpiryDraft.autoDraftTimestampMs
+      : fixedExpiryDraft.source === "saved"
+        ? fixedExpiryDraft.preservedSavedTimestampMs
+        : null;
+
+  useEffect(() => {
+    if (!isUntilEditorVisible) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const scheduleBoundary = (nowMs: number) => {
+      clearTimer();
+      const delayMs = planSwarmFixedExpiryPresetsRefreshDelayMs(
+        nowMs,
+        undefined,
+        fixedExpiryBoundaryMs,
+      );
+      if (delayMs === null) return;
+      timer = setTimeout(() => {
+        timer = null;
+        refreshClock();
+      }, delayMs);
+    };
+    const refreshClock = () => {
+      const now = Date.now();
+      setPresetClockNowMs(now);
+      setFixedExpiryDraft((prev) =>
+        refreshSwarmFixedExpiryDraftOnBoundary(prev, banner.fixedExpiresAt, now),
+      );
+      scheduleBoundary(now);
+    };
+    const unsubscribeVisibility = subscribeSwarmVisibilityRefresh(
+      refreshClock,
+      undefined,
+      {
+        onHide: clearTimer,
+      },
+    );
+    scheduleBoundary(Date.now());
+    return () => {
+      clearTimer();
+      unsubscribeVisibility();
+    };
+  }, [
+    isUntilEditorVisible,
+    banner.fixedExpiresAt,
+    fixedExpiryBoundaryMs,
+  ]);
 
   const partitionedProviders = useMemo(
     () => partitionSwarmProviderOptions(availableProviders, banner.providers),
@@ -194,13 +301,47 @@ export function SwarmModeCard({
     effectiveLocale,
   );
 
+  const effectiveNowMs = useMemo(
+    () => Math.max(Date.now(), presetClockNowMs),
+    [
+      presetClockNowMs,
+      banner.active,
+      banner.remainingMs,
+      banner.expiresAt,
+      banner.fixedExpiresAt,
+      untilEditorOpen,
+    ],
+  );
+
+  const fixedExpiryPresets = useMemo(
+    () => computeSwarmFixedExpiryPresets(presetClockNowMs),
+    [presetClockNowMs],
+  );
+
+  const untilDeadlineLabel = useMemo(
+    () =>
+      formatSwarmLocalDeadlineShort(
+        banner.fixedExpiresAt ?? banner.expiresAt,
+        effectiveNowMs,
+      ),
+    [banner.fixedExpiresAt, banner.expiresAt, effectiveNowMs],
+  );
+
   const baseSummarySubtitle = banner.active
-    ? banner.manual || remainingLabel === null
-      ? t("settings.swarm.subtitleActiveManual", { strategy: strategyLabel })
-      : t("settings.swarm.subtitleActiveTimed", {
+    ? banner.expiryMode === "until" &&
+      untilDeadlineLabel !== null &&
+      remainingLabel !== null
+      ? t("settings.swarm.subtitleActiveUntil", {
           strategy: strategyLabel,
+          until: untilDeadlineLabel,
           remaining: remainingLabel,
         })
+      : banner.manual || remainingLabel === null
+        ? t("settings.swarm.subtitleActiveManual", { strategy: strategyLabel })
+        : t("settings.swarm.subtitleActiveTimed", {
+            strategy: strategyLabel,
+            remaining: remainingLabel,
+          })
     : banner.expired
       ? t("settings.swarm.subtitleExpired")
       : t("settings.swarm.subtitleOff");
@@ -214,10 +355,28 @@ export function SwarmModeCard({
     (nextEnabled: Bool) => {
       if (nextEnabled) {
         setExpanded(true);
+        const now = Date.now();
+        if (
+          banner.expiryMode === "until" &&
+          (banner.fixedExpiresAt === null ||
+            isSwarmFixedExpiryInPast(banner.fixedExpiresAt, now))
+        ) {
+          setUntilEditorOpen(true);
+          setPresetClockNowMs(now);
+          setFixedExpiryDraft(createInitialSwarmFixedExpiryDraft(null, now));
+          setFixedExpiryError("in_past");
+          onExpiredFixedToggleBlocked?.();
+          return;
+        }
       }
       void onToggle(nextEnabled);
     },
-    [onToggle],
+    [
+      banner.expiryMode,
+      banner.fixedExpiresAt,
+      onExpiredFixedToggleBlocked,
+      onToggle,
+    ],
   );
 
   const dispatchProviderMutation = useCallback(
@@ -251,6 +410,59 @@ export function SwarmModeCard({
       void onPatch({ targetConcurrency: next });
     }
   }, [targetInput, banner.targetConcurrency, onPatch]);
+
+  const handleApplyFixedExpiry = useCallback(() => {
+    const now = Date.now();
+    setPresetClockNowMs(now);
+    const parsed = resolveSwarmFixedExpiryApply({
+      draft: fixedExpiryDraft,
+      nowMs: now,
+    });
+    if (!parsed.ok) {
+      setFixedExpiryError(parsed.error);
+      return;
+    }
+    setFixedExpiryDraft({
+      input: parsed.normalizedInput,
+      source: "saved",
+      preservedSavedTimestampMs: parsed.timestampMs,
+      autoDraftTimestampMs: null,
+    });
+    setFixedExpiryError(null);
+    setUntilEditorOpen(true);
+    if (
+      banner.expiryMode !== "until" ||
+      banner.fixedExpiresAt !== parsed.timestampMs
+    ) {
+      void onPatch(buildSwarmFixedExpiryPatch(parsed.timestampMs));
+    }
+  }, [fixedExpiryDraft, banner.expiryMode, banner.fixedExpiresAt, onPatch]);
+
+  const handleSelectFixedExpiryPreset = useCallback(
+    (preset: SwarmFixedExpiryPresetOption) => {
+      const now = Date.now();
+      if (preset.disabled || isSwarmFixedExpiryInPast(preset.timestampMs, now)) {
+        setPresetClockNowMs(now);
+        setFixedExpiryError("in_past");
+        return;
+      }
+      setFixedExpiryDraft({
+        input: preset.formattedInput,
+        source: "saved",
+        preservedSavedTimestampMs: preset.timestampMs,
+        autoDraftTimestampMs: null,
+      });
+      setFixedExpiryError(null);
+      setUntilEditorOpen(true);
+      if (
+        banner.expiryMode !== "until" ||
+        banner.fixedExpiresAt !== preset.timestampMs
+      ) {
+        void onPatch(buildSwarmFixedExpiryPatch(preset.timestampMs));
+      }
+    },
+    [banner.expiryMode, banner.fixedExpiresAt, onPatch],
+  );
 
   const styles = useMemo(
     () =>
@@ -416,6 +628,7 @@ export function SwarmModeCard({
         },
         accordionBody: {
           paddingHorizontal: isNarrow ? 12 : 16,
+          paddingTop: 2,
           paddingBottom: 12,
           gap: 8,
         },
@@ -540,6 +753,42 @@ export function SwarmModeCard({
           width: 68,
           textAlign: "center",
         },
+        fixedExpiryPanel: {
+          backgroundColor: theme.colors.surface0,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 9,
+          gap: 8,
+        },
+        fixedExpiryInputRow: {
+          flexDirection: isNarrow ? "column" : "row",
+          alignItems: isNarrow ? "stretch" : "center",
+          gap: 8,
+        },
+        fixedExpiryInput: {
+          flex: isNarrow ? undefined : 1,
+          minWidth: 0,
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          color: theme.colors.foreground,
+          fontSize: 13,
+          fontWeight: "500",
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+        },
+        fixedExpiryInputError: {
+          borderColor: theme.colors.statusDanger,
+        },
+        fixedExpiryErrorText: {
+          color: theme.colors.statusDanger,
+          fontSize: 11.5,
+          lineHeight: 16,
+          fontWeight: "500",
+        },
         chipBtn: {
           backgroundColor: theme.colors.surface2,
           borderColor: theme.colors.border,
@@ -589,20 +838,20 @@ export function SwarmModeCard({
         },
         safetyBox: {
           backgroundColor: theme.colors.surface2,
-          borderColor: banner.active ? swarmPalette.border : theme.colors.border,
+          borderColor: theme.colors.border,
           borderWidth: 1,
           borderRadius: 8,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
+          paddingHorizontal: 11,
+          paddingVertical: 9,
           gap: 4,
         },
         safetyHeader: {
           flexDirection: "row",
           alignItems: "center",
-          gap: 5,
+          gap: 6,
         },
         safetyTitle: {
-          color: banner.active ? swarmPalette.text : theme.colors.foreground,
+          color: theme.colors.foreground,
           fontSize: 12,
           fontWeight: "600",
         },
@@ -610,6 +859,36 @@ export function SwarmModeCard({
           color: theme.colors.foregroundMuted,
           fontSize: 11.5,
           lineHeight: 17,
+        },
+        autoDispatchNoticeBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.statusWarning,
+          borderWidth: 1,
+          borderRadius: 8,
+          paddingHorizontal: 11,
+          paddingVertical: 9,
+          gap: 4,
+        },
+        autoDispatchNoticeTitle: {
+          flex: 1,
+          color: theme.colors.statusWarning,
+          fontSize: 12,
+          fontWeight: "600",
+        },
+        advancedSwitchesBox: {
+          backgroundColor: theme.colors.surface2,
+          borderColor: theme.colors.border,
+          borderWidth: 1,
+          borderRadius: 8,
+          overflow: "hidden",
+        },
+        advancedSwitchItem: {
+          paddingHorizontal: 11,
+          paddingVertical: 9,
+        },
+        advancedSwitchDivider: {
+          borderTopWidth: 1,
+          borderTopColor: theme.colors.border,
         },
       }),
     [theme, isNarrow, isCompactLayout, banner.active, swarmPalette],
@@ -1253,7 +1532,7 @@ export function SwarmModeCard({
               </View>
             </View>
 
-            {/* Row 4: Auto-expiry duration segmented switcher */}
+            {/* Row 4: Auto-expiry duration / fixed-time / manual segmented switcher */}
             <View style={styles.fieldBlock}>
               <Text style={styles.fieldLabel}>
                 {t("settings.swarm.durationLabel")}
@@ -1262,23 +1541,76 @@ export function SwarmModeCard({
                 accessibilityRole="tablist"
                 style={[styles.segmentBar, styles.segmentBarWrap]}
               >
-                {DURATION_OPTIONS.map((duration) => {
-                  const selected = banner.durationHours === duration;
+                {EXPIRY_SEGMENT_OPTIONS.map((option) => {
+                  const isUntilVisible =
+                    untilEditorOpen || banner.expiryMode === "until";
+                  const selected =
+                    option.kind === "until"
+                      ? isUntilVisible
+                      : option.kind === "manual"
+                        ? !untilEditorOpen && banner.expiryMode === "manual"
+                        : !untilEditorOpen &&
+                          banner.expiryMode === "duration" &&
+                          banner.durationHours === option.hours;
+                  const key =
+                    option.kind === "duration"
+                      ? `dur-${option.hours}`
+                      : option.kind;
                   const label =
-                    duration === null
-                      ? t("settings.swarm.durationManualOption")
-                      : t("settings.swarm.durationHoursOption", {
-                          hours: duration,
-                        });
+                    option.kind === "until"
+                      ? t("settings.swarm.durationUntilOption")
+                      : option.kind === "manual"
+                        ? t("settings.swarm.durationManualOption")
+                        : t("settings.swarm.durationHoursOption", {
+                            hours: option.hours,
+                          });
                   return (
                     <Pressable
-                      key={duration === null ? "manual" : `dur-${duration}`}
+                      key={key}
                       accessibilityRole="tab"
                       accessibilityState={{ selected }}
                       disabled={disabled}
                       onPress={() => {
-                        if (banner.durationHours !== duration) {
-                          void onPatch({ durationHours: duration });
+                        if (option.kind === "until") {
+                          const now = Date.now();
+                          setUntilEditorOpen(true);
+                          setPresetClockNowMs(now);
+                          setFixedExpiryError(null);
+                          if (
+                            fixedExpiryDraft.source !== "user" ||
+                            !fixedExpiryDraft.input.trim()
+                          ) {
+                            setFixedExpiryDraft(
+                              createInitialSwarmFixedExpiryDraft(
+                                banner.fixedExpiresAt,
+                                now,
+                              ),
+                            );
+                          }
+                          return;
+                        }
+                        setUntilEditorOpen(false);
+                        setFixedExpiryError(null);
+                        setFixedExpiryDraft(
+                          createInitialSwarmFixedExpiryDraft(
+                            banner.fixedExpiresAt,
+                            Date.now(),
+                          ),
+                        );
+                        if (option.kind === "manual") {
+                          if (
+                            banner.expiryMode !== "manual" ||
+                            banner.durationHours !== null
+                          ) {
+                            void onPatch({ durationHours: null });
+                          }
+                          return;
+                        }
+                        if (
+                          banner.expiryMode !== "duration" ||
+                          banner.durationHours !== option.hours
+                        ) {
+                          void onPatch({ durationHours: option.hours });
                         }
                       }}
                       style={[
@@ -1300,103 +1632,143 @@ export function SwarmModeCard({
                   );
                 })}
               </View>
+
+              {untilEditorOpen || banner.expiryMode === "until" ? (
+                <View style={styles.fixedExpiryPanel}>
+                  <View style={styles.fixedExpiryInputRow}>
+                    <TextInput
+                      value={fixedExpiryDraft.input}
+                      placeholder={t("settings.swarm.fixedExpiryPlaceholder")}
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      editable={!disabled}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      accessibilityLabel={t("settings.swarm.fixedExpiryInputA11y")}
+                      style={[
+                        styles.fixedExpiryInput,
+                        fixedExpiryError ? styles.fixedExpiryInputError : null,
+                      ]}
+                      onChangeText={(text) => {
+                        setFixedExpiryDraft({
+                          input: text,
+                          source: "user",
+                          preservedSavedTimestampMs: null,
+                          autoDraftTimestampMs: null,
+                        });
+                        if (fixedExpiryError !== null) {
+                          setFixedExpiryError(null);
+                        }
+                      }}
+                      onSubmitEditing={handleApplyFixedExpiry}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={handleApplyFixedExpiry}
+                      style={[
+                        styles.chipBtn,
+                        styles.chipBtnSwarm,
+                        disabled ? styles.chipBtnDisabled : null,
+                      ]}
+                    >
+                      <Text style={styles.chipBtnTextSwarm}>
+                        {t("settings.swarm.fixedExpiryApplyAction")}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <View style={styles.presetsRow}>
+                    {fixedExpiryPresets.map((preset) => {
+                      const presetSelected =
+                        banner.expiryMode === "until" &&
+                        banner.fixedExpiresAt === preset.timestampMs;
+                      const presetDisabled = disabled || preset.disabled;
+                      const presetLabel =
+                        preset.id === "tonight_2359"
+                          ? t("settings.swarm.fixedExpiryPresetTonight")
+                          : preset.id === "tomorrow_0900"
+                            ? t("settings.swarm.fixedExpiryPresetTomorrowMorning")
+                            : t("settings.swarm.fixedExpiryPresetTomorrowNight");
+                      return (
+                        <Pressable
+                          key={`fixed-preset-${preset.id}`}
+                          accessibilityRole="button"
+                          accessibilityState={{
+                            selected: presetSelected,
+                            disabled: presetDisabled,
+                          }}
+                          disabled={presetDisabled}
+                          onPress={() =>
+                            handleSelectFixedExpiryPreset(preset)
+                          }
+                          style={[
+                            styles.presetPill,
+                            presetSelected ? styles.presetPillActive : null,
+                            presetDisabled ? styles.chipBtnDisabled : null,
+                          ]}
+                        >
+                          <Text
+                            style={
+                              presetSelected
+                                ? styles.presetPillTextActive
+                                : styles.presetPillText
+                            }
+                          >
+                            {presetLabel}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+
+                  {fixedExpiryError ? (
+                    <Text style={styles.fixedExpiryErrorText}>
+                      {fixedExpiryError === "in_past"
+                        ? t("settings.swarm.fixedExpiryErrorPast")
+                        : fixedExpiryError === "invalid_date"
+                          ? t("settings.swarm.fixedExpiryErrorInvalidDate")
+                          : t("settings.swarm.fixedExpiryErrorFormat")}
+                    </Text>
+                  ) : (
+                    <Text style={styles.mutedText}>
+                      {t("settings.swarm.fixedExpiryFormatHint")}
+                    </Text>
+                  )}
+                </View>
+              ) : null}
             </View>
 
-            {/* Row 5: Direct auto-dispatch + P2P peer wake switches (2-col on wide, 1-col on compact) */}
-            <View style={styles.twoColRow}>
-              <View style={styles.policySwitchCell}>
-                <SettingsSwitch
-                  label={t("settings.swarm.autoDispatchLabel")}
-                  hint={t("settings.swarm.autoDispatchShortHint")}
-                  value={banner.autoDispatch}
-                  disabled={disabled}
-                  onValueChange={(nextValue) => {
-                    if (banner.autoDispatch !== nextValue) {
-                      void onPatch({ autoDispatch: nextValue });
-                    }
-                  }}
-                />
-              </View>
-              <View
-                style={[styles.policySwitchCell, styles.twoColCellDivider]}
-              >
-                <SettingsSwitch
-                  label={t("settings.swarm.peerWakeLabel")}
-                  hint={t("settings.swarm.peerWakeShortHint")}
-                  value={banner.peerWake}
-                  disabled={disabled}
-                  onValueChange={(nextValue) => {
-                    if (banner.peerWake !== nextValue) {
-                      void onPatch({ peerWake: nextValue });
-                    }
-                  }}
-                />
-              </View>
-            </View>
-
-            {/* Truthful auto-dispatch policy precondition & runtime verification/fallback status */}
-            {autoDispatchNotice.state !== "disabled" ? (
-              <View style={styles.safetyBox}>
-                <View style={styles.safetyHeader}>
-                  <Icon
-                    name={
-                      autoDispatchNotice.tone === "warning"
-                        ? "AlertTriangle"
-                        : "Info"
-                    }
-                    size={13}
-                    color={
-                      autoDispatchNotice.tone === "warning"
-                        ? theme.colors.statusWarning
-                        : autoDispatchNotice.tone === "success"
-                          ? theme.colors.statusSuccess
-                          : theme.colors.accent
-                    }
-                  />
-                  <Text style={styles.safetyTitle}>
-                    {autoDispatchNotice.state === "policy_evaluated_per_dispatch"
-                      ? t("settings.swarm.autoDispatchPolicyTitle")
-                      : autoDispatchNotice.state === "policy_rejected"
+            {/* Runtime fallback / rejection warning (only shown when a real runtime downgrade/rejection occurs) */}
+            {autoDispatchNotice.visible &&
+            (autoDispatchNotice.state === "policy_rejected" ||
+              autoDispatchNotice.state === "fallback_manual") ? (
+              <View style={styles.fieldBlock}>
+                <View style={styles.autoDispatchNoticeBox}>
+                  <View style={styles.safetyHeader}>
+                    <Icon
+                      name="AlertTriangle"
+                      size={13}
+                      color={theme.colors.statusWarning}
+                    />
+                    <Text style={styles.autoDispatchNoticeTitle}>
+                      {autoDispatchNotice.state === "policy_rejected"
                         ? t("settings.swarm.autoDispatchStatusRejectedTitle")
-                        : autoDispatchNotice.state === "fallback_manual"
-                          ? t("settings.swarm.autoDispatchStatusFallbackTitle")
-                          : autoDispatchNotice.state === "worktree_verified"
-                            ? t("settings.swarm.autoDispatchStatusVerifiedTitle")
-                            : t("settings.swarm.autoDispatchStatusUnverifiedTitle")}
+                        : t("settings.swarm.autoDispatchStatusFallbackTitle")}
+                    </Text>
+                  </View>
+                  <Text style={styles.safetyBody}>
+                    {t(
+                      resolveSwarmAutoDispatchReasonKey(
+                        autoDispatchNotice.reasonCode,
+                        autoDispatchNotice.state,
+                      ),
+                    )}
                   </Text>
                 </View>
-                <Text style={styles.safetyBody}>
-                  {autoDispatchNotice.state === "policy_evaluated_per_dispatch"
-                    ? t("settings.swarm.autoDispatchPolicyBody")
-                    : autoDispatchNotice.state === "policy_rejected"
-                      ? t("settings.swarm.autoDispatchRejectedReasonBody", {
-                          reason:
-                            autoDispatchNotice.detail ??
-                            autoDispatchNotice.reasonCode ??
-                            "",
-                        })
-                      : autoDispatchNotice.state === "fallback_manual"
-                        ? autoDispatchNotice.reasonCode ===
-                          "WORKSPACE_CREATE_UNAUTHORIZED"
-                          ? t(
-                              "settings.swarm.autoDispatchFallbackUnauthorizedBody",
-                            )
-                          : t("settings.swarm.autoDispatchFallbackReasonBody", {
-                              reason:
-                                autoDispatchNotice.detail ??
-                                autoDispatchNotice.reasonCode ??
-                                "",
-                            })
-                        : autoDispatchNotice.state === "worktree_verified"
-                          ? t("settings.swarm.autoDispatchStatusVerifiedBody")
-                          : t(
-                              "settings.swarm.autoDispatchStatusUnverifiedBody",
-                            )}
-                </Text>
               </View>
             ) : null}
 
-            {/* Secondary default-collapsed accordion: Advanced notes & safety policy */}
+            {/* Secondary default-collapsed accordion: Advanced options & notes */}
             <View style={styles.body}>
               <Pressable
                 accessibilityRole="button"
@@ -1432,6 +1804,40 @@ export function SwarmModeCard({
 
               {safetyExpanded ? (
                 <View style={styles.accordionBody}>
+                  <View style={styles.advancedSwitchesBox}>
+                    <View style={styles.advancedSwitchItem}>
+                      <SettingsSwitch
+                        label={t("settings.swarm.autoDispatchLabel")}
+                        hint={t("settings.swarm.autoDispatchShortHint")}
+                        value={banner.autoDispatch}
+                        disabled={disabled}
+                        onValueChange={(nextValue) => {
+                          if (banner.autoDispatch !== nextValue) {
+                            void onPatch({ autoDispatch: nextValue });
+                          }
+                        }}
+                      />
+                    </View>
+                    <View
+                      style={[
+                        styles.advancedSwitchItem,
+                        styles.advancedSwitchDivider,
+                      ]}
+                    >
+                      <SettingsSwitch
+                        label={t("settings.swarm.peerWakeLabel")}
+                        hint={t("settings.swarm.peerWakeShortHint")}
+                        value={banner.peerWake}
+                        disabled={disabled}
+                        onValueChange={(nextValue) => {
+                          if (banner.peerWake !== nextValue) {
+                            void onPatch({ peerWake: nextValue });
+                          }
+                        }}
+                      />
+                    </View>
+                  </View>
+
                   <View style={styles.safetyBox}>
                     <View style={styles.safetyHeader}>
                       <Icon

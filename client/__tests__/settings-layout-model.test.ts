@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { settingsRpc } from "@getpaseo/plugin";
+import { SWARM_AUTO_DISPATCH_REASON_CODES } from "../../shared/contracts.ts";
 import { buildCommanderPrompt } from "../../shared/prompt-builder.ts";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import {
@@ -20,9 +22,12 @@ import {
 import {
   applySwarmModePatch,
   buildSwarmModeTogglePatch,
+  computeSwarmGeneration,
+  DEFAULT_SWARM_MODE_SETTINGS,
   isCommanderSwarmPoolChild,
   MAX_SWARM_PROVIDERS,
   resolveEffectiveMemberConcurrency,
+  resolveSwarmExpiryMode,
   resolveSwarmModeState,
   toSwarmModeSummary,
   type SwarmModeSettings,
@@ -31,8 +36,10 @@ import {
   acceptPreviewRpcResult,
   applySwarmProviderMutation,
   areSwarmProviderListsEqual,
+  assertSwarmFixedExpiryValidAtCommit,
   buildCatalogPreviewContextKey,
   buildPanelCatalogScopeKey,
+  buildSwarmFixedExpiryPatch,
   buildSwarmHierarchyTree,
   buildSwarmPreviewStateKey,
   buildSwarmProviderOptions,
@@ -40,7 +47,10 @@ import {
   commitIndependentSwarmUpdate,
   compareCatalogVersions,
   computeSwarmCountdownDelayMs,
+  computeSwarmFixedExpiryPresets,
+  createInitialSwarmFixedExpiryDraft,
   createScopedCatalogLoader,
+  createSwarmExpiryWakeupController,
   DEFAULT_SETTINGS_TAB,
   deriveLiveSwarmCapacityView,
   derivePanelMemberConcurrencyView,
@@ -53,6 +63,8 @@ import {
   deriveSwarmSettingsLayout,
   deriveSwarmWatchdogBanner,
   evaluatePanelCatalogWorkspaceSync,
+  formatSwarmLocalDateTimeInput,
+  formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   hasStaleSwarmOverrideModels,
@@ -61,14 +73,21 @@ import {
   isLiveFallbackSwarmExpired,
   isPreviewRpcResultFresh,
   isSwarmSnapshotStaleAfterExpiry,
+  MAX_SAFE_TIMEOUT_MS,
   MEMBER_CONCURRENCY_PRESETS,
+  openSwarmDashboardForRootTarget,
   parseCatalogVersion,
+  parseFixedExpiryInput,
   parseMemberConcurrencyInput,
+  parseSwarmLocalDateTimeInput,
   partitionSwarmProviderOptions,
   planSettingsImmediateCommit,
   planSwarmCountdownSchedule,
   planSwarmExpiryRefreshRetry,
+  planSwarmExpiryWakeup,
+  planSwarmFixedExpiryPresetsRefreshDelayMs,
   reconcileLocalSettingsAfterQueueSettle,
+  refreshSwarmFixedExpiryDraftOnBoundary,
   resolveDisplayedPreviewText,
   resolveEarliestSwarmExpiryMs,
   resolveEffectivePanelCatalogFresh,
@@ -76,9 +95,14 @@ import {
   resolveLiveFallbackSwarmExpiresAtMs,
   resolvePreviewTextForCopy,
   resolveScopedCatalogCwd,
+  resolveSwarmAutoDispatchEnabled,
+  resolveSwarmAutoDispatchReasonKey,
+  resolveSwarmFixedExpiryApply,
+  resolveSwarmRuntimeStatusSubscriptionActive,
   resolveSwarmTimerTickNowMs,
   SETTINGS_TAB_ORDER,
   shouldFetchDesktopQaStatus,
+  shouldFetchSwarmRuntimeStatus,
   shouldForceReloadPanelCatalogOnOpen,
   shouldHideStaleSwarmAgentSyncAdvice,
   shouldHideStaleSwarmMemberOverride,
@@ -86,6 +110,7 @@ import {
   shouldResetMemberEditorDraft,
   shouldRunSwarmCountdownTimer,
   shouldSubscribeSwarmUpdates,
+  SwarmFixedExpiryPastError,
   subscribeSwarmVisibilityRefresh,
   SWARM_COUNTDOWN_TICK_MS,
   SWARM_EXPIRY_RETRY_DELAYS_MS,
@@ -6857,6 +6882,9 @@ describe("v0.17.0 True Swarm view-models, maxDepth, hierarchy tree, subscription
       if (specifier === "./client/workspace-team-badge.tsx") {
         return { createWorkspaceTeamBadgeItem: () => () => null };
       }
+      if (specifier === "./client/composer-swarm-pill.tsx") {
+        return { createComposerSwarmPill: () => () => null };
+      }
       if (
         specifier === "./client/composer-control.tsx" ||
         specifier === "./client/composer-team-pill.tsx" ||
@@ -7466,9 +7494,9 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     assert.equal(defaultBanner.autoDispatchActive, false);
     assert.equal(defaultBanner.peerWakeActive, false);
 
-    // Pre-upgrade active v0.18 window (enabled & active, but autoDispatch/peerWake omitted):
-    // MUST display false rather than pretending direct dispatch / peer wake are active!
-    const preUpgradeActive = deriveSwarmBannerView(
+    // Active window with autoDispatch/peerWake omitted (v0.19.1 Wave 2B):
+    // both default to enabled (true) unless explicitly set to false.
+    const defaultActive = deriveSwarmBannerView(
       {
         enabled: true,
         providers: [],
@@ -7482,11 +7510,11 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       },
       nowMs,
     );
-    assert.equal(preUpgradeActive.active, true);
-    assert.equal(preUpgradeActive.autoDispatch, false);
-    assert.equal(preUpgradeActive.peerWake, false);
-    assert.equal(preUpgradeActive.autoDispatchActive, false);
-    assert.equal(preUpgradeActive.peerWakeActive, false);
+    assert.equal(defaultActive.active, true);
+    assert.equal(defaultActive.autoDispatch, true);
+    assert.equal(defaultActive.peerWake, true);
+    assert.equal(defaultActive.autoDispatchActive, true);
+    assert.equal(defaultActive.peerWakeActive, true);
 
     // Active v0.19 window with explicit autoDispatch=true, peerWake=false
     const v019Active = deriveSwarmBannerView(
@@ -7550,10 +7578,12 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     assert.notEqual(baseKey, noAutoDispatchKey);
   });
 
-  it("R1-3-P1-2: deriveSwarmAutoDispatchNotice truthfully surfaces unverified workspace.manage, verified status, and manual fallback reason", () => {
+  it("v0.19.1 Wave 2B: deriveSwarmAutoDispatchNotice hides normal/static states and only surfaces real runtime fallback or rejection warnings", () => {
+    // Disabled -> hidden
     assert.deepEqual(
       deriveSwarmAutoDispatchNotice({ autoDispatch: false }),
       {
+        visible: false,
         tone: "info",
         state: "disabled",
         reasonCode: null,
@@ -7561,75 +7591,47 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       },
     );
 
-    // R2-3-P1-2: Global settings screen (runtimeStatus == null or empty) MUST NOT
-    // fall into a misleading "workspace.manage unverified" runtime warning; it shows
-    // an informational per-dispatch launch policy precondition notice.
-    assert.deepEqual(
-      deriveSwarmAutoDispatchNotice({ autoDispatch: true }),
+    // Normal / idle / unverified / verified static states -> hidden from main card
+    // P1-1: orphan reasonCode/fallbackReasonCode/fallbackDetail WITHOUT explicit outcome MUST NOT trigger a warning!
+    for (const runtimeStatus of [
+      undefined,
+      null,
+      {},
+      { workspaceManageVerified: false },
+      { workspaceManageVerified: true },
+      { outcome: null },
       {
-        tone: "info",
-        state: "policy_evaluated_per_dispatch",
-        reasonCode: null,
-        detail: null,
+        workspaceManageVerified: false,
+        fallbackReasonCode: "WORKSPACE_CREATE_UNAUTHORIZED",
       },
-    );
-    assert.deepEqual(
-      deriveSwarmAutoDispatchNotice({ autoDispatch: true, runtimeStatus: null }),
       {
-        tone: "info",
-        state: "policy_evaluated_per_dispatch",
-        reasonCode: null,
-        detail: null,
+        reasonCode: "MODE_CEILING_EXCEEDED",
+        fallbackDetail: "orphan detail without outcome",
       },
-    );
-    assert.deepEqual(
-      deriveSwarmAutoDispatchNotice({ autoDispatch: true, runtimeStatus: {} }),
-      {
-        tone: "info",
-        state: "policy_evaluated_per_dispatch",
-        reasonCode: null,
-        detail: null,
-      },
-    );
+    ]) {
+      assert.deepEqual(
+        deriveSwarmAutoDispatchNotice({ autoDispatch: true, runtimeStatus }),
+        {
+          visible: false,
+          tone: "info",
+          state: "none",
+          reasonCode: null,
+          detail: null,
+        },
+      );
+    }
 
-    // Explicit unverified workspace.manage runtime status surfaces warning
-    assert.deepEqual(
-      deriveSwarmAutoDispatchNotice({
-        autoDispatch: true,
-        runtimeStatus: { workspaceManageVerified: false },
-      }),
-      {
-        tone: "warning",
-        state: "worktree_unverified",
-        reasonCode: null,
-        detail: null,
-      },
-    );
-
-    // Verified workspace.manage proof
-    assert.deepEqual(
-      deriveSwarmAutoDispatchNotice({
-        autoDispatch: true,
-        runtimeStatus: { workspaceManageVerified: true },
-      }),
-      {
-        tone: "success",
-        state: "worktree_verified",
-        reasonCode: null,
-        detail: null,
-      },
-    );
-
-    // Runtime fallback reason takes precedence and surfaces exact downgrade code
+    // Explicit manual_fallback outcome with reasonCode -> visible warning
     assert.deepEqual(
       deriveSwarmAutoDispatchNotice({
         autoDispatch: true,
         runtimeStatus: {
-          workspaceManageVerified: false,
-          fallbackReasonCode: "WORKSPACE_CREATE_UNAUTHORIZED",
+          outcome: "manual_fallback",
+          reasonCode: "WORKSPACE_CREATE_UNAUTHORIZED",
         },
       }),
       {
+        visible: true,
         tone: "warning",
         state: "fallback_manual",
         reasonCode: "WORKSPACE_CREATE_UNAUTHORIZED",
@@ -7637,21 +7639,92 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       },
     );
 
-    // Policy rejection outcome surfaces distinct policy_rejected state
+    // Runtime fallback triggered by explicit manual_fallback outcome without reason code
     assert.deepEqual(
       deriveSwarmAutoDispatchNotice({
         autoDispatch: true,
         runtimeStatus: {
-          fallbackReasonCode: "MODE_CEILING_EXCEEDED",
+          outcome: "manual_fallback",
+          fallbackDetail: "Permission restricted on host",
+        },
+      }),
+      {
+        visible: true,
+        tone: "warning",
+        state: "fallback_manual",
+        reasonCode: null,
+        detail: "Permission restricted on host",
+      },
+    );
+
+    // Policy rejection outcome -> visible warning with policy_rejected state
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({
+        autoDispatch: true,
+        runtimeStatus: {
+          reasonCode: "MODE_CEILING_EXCEEDED",
           outcome: "policy_rejected",
         },
       }),
       {
+        visible: true,
         tone: "warning",
         state: "policy_rejected",
         reasonCode: "MODE_CEILING_EXCEEDED",
         detail: null,
       },
+    );
+
+    // P1-1: Reason code localization key mapping (known codes + unknown fallbacks, never raw codes)
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("WORKSPACE_CREATE_UNAUTHORIZED", "fallback_manual"),
+      "settings.swarm.autoDispatchReasons.workspaceCreateUnauthorized",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("MODE_CEILING_EXCEEDED", "policy_rejected"),
+      "settings.swarm.autoDispatchReasons.modeCeilingExceeded",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("MODE_REAPPROVAL_REQUIRED", "policy_rejected"),
+      "settings.swarm.autoDispatchReasons.modeReapprovalRequired",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("LAUNCH_POLICY_DRIFT", "fallback_manual"),
+      "settings.swarm.autoDispatchReasons.launchPolicyDrift",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("CAPABILITY_UNAVAILABLE", "fallback_manual"),
+      "settings.swarm.autoDispatchReasons.capabilityUnavailable",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("HOST_UNAVAILABLE", "fallback_manual"),
+      "settings.swarm.autoDispatchReasons.hostUnavailable",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("FUTURE_NEW_CODE", "fallback_manual"),
+      "settings.swarm.autoDispatchReasons.unknownFallback",
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchReasonKey("FUTURE_NEW_CODE", "policy_rejected"),
+      "settings.swarm.autoDispatchReasons.unknownRejected",
+    );
+
+    // P1-1: Lazy runtime status RPC gating
+    assert.equal(
+      shouldFetchSwarmRuntimeStatus({ activeTab: "swarm", swarmActive: true, autoDispatch: true }),
+      true,
+    );
+    assert.equal(
+      shouldFetchSwarmRuntimeStatus({ activeTab: "general", swarmActive: true, autoDispatch: true }),
+      false,
+    );
+    assert.equal(
+      shouldFetchSwarmRuntimeStatus({ activeTab: "swarm", swarmActive: false, autoDispatch: true }),
+      false,
+    );
+    assert.equal(
+      shouldFetchSwarmRuntimeStatus({ activeTab: "swarm", swarmActive: true, autoDispatch: false }),
+      false,
     );
   });
 
@@ -7750,5 +7823,1371 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     });
     assert.equal(localValues.autoApplyToNewTopLevelAgents, false);
     assert.equal(localValues.presets[0]!.name, "Renamed Team");
+  });
+
+  it("v0.19.1 Wave 1C: parses, formats, validates fixed local Swarm expiry times and computes quick presets", () => {
+    const nowLocal = new Date(2026, 11, 27, 21, 30, 0, 0).getTime(); // 2026-12-27 21:30 local
+    const targetMorning = new Date(2026, 11, 28, 8, 5, 0, 0).getTime();
+
+    assert.equal(
+      formatSwarmLocalDateTimeInput(targetMorning),
+      "2026-12-28 08:05",
+    );
+    assert.equal(
+      formatSwarmLocalDeadlineShort(targetMorning, nowLocal),
+      "12-28 08:05",
+    );
+    const nextYearTarget = new Date(2027, 0, 1, 9, 0, 0, 0).getTime();
+    assert.equal(
+      formatSwarmLocalDeadlineShort(nextYearTarget, nowLocal),
+      "2027-01-01 09:00",
+    );
+    assert.equal(formatSwarmLocalDeadlineShort(null, nowLocal), null);
+
+    // Valid inputs: standard, slash separator, ISO T separator, single-digit month/day/hour/min
+    const parsedStd = parseSwarmLocalDateTimeInput("2026-12-28 08:05", nowLocal);
+    assert.deepEqual(parsedStd, {
+      ok: true,
+      timestampMs: targetMorning,
+      normalizedInput: "2026-12-28 08:05",
+    });
+
+    const parsedSlash = parseSwarmLocalDateTimeInput("2026/12/28 8:5", nowLocal);
+    assert.deepEqual(parsedSlash, {
+      ok: true,
+      timestampMs: targetMorning,
+      normalizedInput: "2026-12-28 08:05",
+    });
+
+    const parsedIsoT = parseSwarmLocalDateTimeInput("2026-12-28T08:05", nowLocal);
+    assert.deepEqual(parsedIsoT, {
+      ok: true,
+      timestampMs: targetMorning,
+      normalizedInput: "2026-12-28 08:05",
+    });
+
+    // Rejects empty, malformed, impossible calendar dates, and past/present times
+    assert.deepEqual(parseSwarmLocalDateTimeInput("   ", nowLocal), {
+      ok: false,
+      error: "empty",
+    });
+    assert.deepEqual(parseSwarmLocalDateTimeInput("tomorrow morning", nowLocal), {
+      ok: false,
+      error: "invalid_format",
+    });
+    assert.deepEqual(parseSwarmLocalDateTimeInput("2026-02-30 10:00", nowLocal), {
+      ok: false,
+      error: "invalid_date",
+    });
+    assert.deepEqual(parseSwarmLocalDateTimeInput("2026-12-28 25:00", nowLocal), {
+      ok: false,
+      error: "invalid_date",
+    });
+    assert.deepEqual(parseSwarmLocalDateTimeInput("2026-12-27 21:30", nowLocal), {
+      ok: false,
+      error: "in_past",
+    });
+    assert.deepEqual(parseSwarmLocalDateTimeInput("2026-12-27 20:00", nowLocal), {
+      ok: false,
+      error: "in_past",
+    });
+
+    // Quick presets before 23:59 -> all 3 enabled
+    const presetsBeforeCutoff = computeSwarmFixedExpiryPresets(nowLocal);
+    assert.equal(presetsBeforeCutoff.length, 3);
+    assert.equal(presetsBeforeCutoff[0]!.id, "tonight_2359");
+    assert.equal(presetsBeforeCutoff[0]!.disabled, false);
+    assert.equal(presetsBeforeCutoff[0]!.formattedInput, "2026-12-27 23:59");
+    assert.equal(presetsBeforeCutoff[1]!.id, "tomorrow_0900");
+    assert.equal(presetsBeforeCutoff[1]!.disabled, false);
+    assert.equal(presetsBeforeCutoff[1]!.formattedInput, "2026-12-28 09:00");
+    assert.equal(presetsBeforeCutoff[2]!.id, "tomorrow_2359");
+    assert.equal(presetsBeforeCutoff[2]!.disabled, false);
+    assert.equal(presetsBeforeCutoff[2]!.formattedInput, "2026-12-28 23:59");
+
+    // Quick presets at 23:59 -> tonight_2359 auto-disabled, tomorrow presets remain enabled
+    const atCutoff = new Date(2026, 11, 27, 23, 59, 0, 0).getTime();
+    const presetsAtCutoff = computeSwarmFixedExpiryPresets(atCutoff);
+    assert.equal(presetsAtCutoff[0]!.disabled, true);
+    assert.equal(presetsAtCutoff[1]!.disabled, false);
+    assert.equal(presetsAtCutoff[2]!.disabled, false);
+  });
+
+  it("v0.19.1 Wave 1C: fixed expiry patch omits enabled, preserves active generation, updates preview key, and never revives expired windows", () => {
+    const t0 = new Date(2026, 11, 27, 21, 0, 0, 0).getTime();
+    const deadline1 = new Date(2026, 11, 28, 8, 0, 0, 0).getTime();
+    const deadline2 = new Date(2026, 11, 28, 12, 0, 0, 0).getTime();
+
+    const activeInitial = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      nowMs: t0,
+    });
+    const genBefore = computeSwarmGeneration({
+      ...resolveSwarmModeState(activeInitial, t0 + 1_000),
+      presetId: "default-fullstack",
+      teamSyncFingerprint: "fp-1",
+      catalogVersion: "cat-1",
+    });
+
+    // Adjusting to a fixed deadline while active omits `enabled` and preserves activatedAt + generation
+    const patch1 = buildSwarmFixedExpiryPatch(deadline1);
+    assert.equal(Object.hasOwn(patch1, "enabled"), false);
+    assert.equal(patch1.fixedExpiresAt, deadline1);
+
+    const updated1 = applySwarmModePatch(activeInitial, patch1, t0 + 60_000);
+    assert.equal(updated1.enabled, true);
+    assert.equal(updated1.activatedAt, t0);
+    assert.equal(updated1.fixedExpiresAt, deadline1);
+    assert.equal(updated1.expiresAt, deadline1);
+    assert.equal(resolveSwarmExpiryMode(updated1), "until");
+
+    const genAfter = computeSwarmGeneration({
+      ...resolveSwarmModeState(updated1, t0 + 60_000),
+      presetId: "default-fullstack",
+      teamSyncFingerprint: "fp-1",
+      catalogVersion: "cat-1",
+    });
+    assert.equal(genAfter, genBefore);
+
+    // Banner view & preview state key reflect fixedExpiresAt and expiryMode
+    const banner1 = deriveSwarmBannerView(updated1, t0 + 60_000);
+    assert.equal(banner1.active, true);
+    assert.equal(banner1.expiryMode, "until");
+    assert.equal(banner1.fixedExpiresAt, deadline1);
+    assert.equal(banner1.manual, false);
+
+    const updated2 = applySwarmModePatch(
+      updated1,
+      buildSwarmFixedExpiryPatch(deadline2),
+      t0 + 60_000,
+    );
+    const key1 = buildSwarmPreviewStateKey(
+      resolveSwarmModeState(updated1, t0 + 60_000),
+    );
+    const key2 = buildSwarmPreviewStateKey(
+      resolveSwarmModeState(updated2, t0 + 60_000),
+    );
+    assert.notEqual(key1, key2);
+    assert.equal(JSON.parse(key1).includes("until"), true);
+    assert.equal(JSON.parse(key1).includes(deadline1), true);
+
+    // Switching back to duration or manual clears fixedExpiresAt
+    const backToDuration = applySwarmModePatch(
+      updated1,
+      { durationHours: 24 },
+      t0 + 120_000,
+    );
+    assert.equal(backToDuration.fixedExpiresAt, null);
+    assert.equal(resolveSwarmExpiryMode(backToDuration), "duration");
+
+    const backToManual = applySwarmModePatch(
+      updated1,
+      { durationHours: null },
+      t0 + 120_000,
+    );
+    assert.equal(backToManual.fixedExpiresAt, null);
+    assert.equal(resolveSwarmExpiryMode(backToManual), "manual");
+
+    // Editing fixedExpiresAt while expired MUST NOT revive the expired window
+    const expiredNow = deadline1 + 60_000;
+    const editedWhileExpired = applySwarmModePatch(
+      updated1,
+      buildSwarmFixedExpiryPatch(deadline2),
+      expiredNow,
+    );
+    const resolvedAfterEdit = resolveSwarmModeState(editedWhileExpired, expiredNow);
+    assert.equal(resolvedAfterEdit.active, false);
+    assert.equal(resolvedAfterEdit.expired, true);
+    assert.equal(editedWhileExpired.fixedExpiresAt, deadline2);
+
+    // Explicit re-enable revives with the saved fixedExpiresAt
+    const reenabled = buildSwarmModeTogglePatch(editedWhileExpired, true, {
+      nowMs: expiredNow,
+    });
+    const resolvedReenabled = resolveSwarmModeState(reenabled, expiredNow + 1_000);
+    assert.equal(resolvedReenabled.active, true);
+    assert.equal(resolvedReenabled.expiresAt, deadline2);
+  });
+
+  it("v0.19.1 Wave 1C & 2B: SwarmModeCard houses autoDispatch/peerWake in collapsed Advanced options and only shows runtime warning notice wrapped in fieldBlock", () => {
+    const cardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-mode-card.tsx"),
+      "utf8",
+    );
+    assert.equal(cardSrc.includes("setInterval"), false);
+    assert.match(cardSrc, /EXPIRY_SEGMENT_OPTIONS/);
+    assert.match(cardSrc, /durationUntilOption/);
+    assert.match(cardSrc, /fixedExpiryApplyAction/);
+    assert.match(cardSrc, /fixedExpiryPresetTonight/);
+    assert.match(cardSrc, /fixedExpiryPresetTomorrowMorning/);
+    assert.match(cardSrc, /fixedExpiryPresetTomorrowNight/);
+    assert.match(cardSrc, /buildSwarmFixedExpiryPatch/);
+    // autoDispatchNotice is only rendered when visible (runtime warning), wrapped inside styles.fieldBlock
+    assert.match(
+      cardSrc,
+      /autoDispatchNotice\.visible &&[\s\S]{0,250}<View style=\{styles\.fieldBlock\}>\s*<View style=\{styles\.autoDispatchNoticeBox\}>/,
+    );
+    assert.doesNotMatch(
+      cardSrc,
+      /autoDispatchNotice\.tone === "success"\s*\?\s*theme\.colors\.statusSuccess\s*:\s*theme\.colors\.accent/,
+    );
+    assert.match(cardSrc, /resolveSwarmAutoDispatchReasonKey/);
+    assert.match(cardSrc, /planSwarmFixedExpiryPresetsRefreshDelayMs/);
+    assert.match(cardSrc, /onExpiredFixedToggleBlocked/);
+    // autoDispatch & peerWake switches are tucked inside the collapsed safetyExpanded accordion above safetyBox
+    const accordionIdx = cardSrc.indexOf("{safetyExpanded ? (");
+    const autoDispatchSwitchIdx = cardSrc.indexOf("onPatch({ autoDispatch: nextValue })");
+    const peerWakeSwitchIdx = cardSrc.indexOf("onPatch({ peerWake: nextValue })");
+    const safetyBoxIdx = cardSrc.indexOf("style={styles.safetyBox}");
+    assert.ok(accordionIdx > 0, "collapsed Advanced options accordion must exist");
+    assert.ok(
+      autoDispatchSwitchIdx > accordionIdx && autoDispatchSwitchIdx < safetyBoxIdx,
+      "autoDispatch switch must be inside the collapsed Advanced options accordion above safetyBox",
+    );
+    assert.ok(
+      peerWakeSwitchIdx > accordionIdx && peerWakeSwitchIdx < safetyBoxIdx,
+      "peerWake switch must be inside the collapsed Advanced options accordion above safetyBox",
+    );
+    // Zero HTML tags in client/swarm-mode-card.tsx
+    assert.equal(/<(div|span|button|input|svg)\b/i.test(cardSrc), false);
+  });
+
+  it("v0.19.1 Wave 3B [P1-2, P1-3, P2-1, P2-2, P2-3]: HH:mm shorthand, strict minute precision, commit-time past expiry rejection, preset refresh delay, and single-shot expiry wakeup", async () => {
+    // P1-3: HH:mm 24h local shorthand resolves to next upcoming occurrence
+    const lateNight = new Date(2026, 11, 27, 23, 58, 0, 0).getTime();
+    assert.deepEqual(parseFixedExpiryInput("00:15", lateNight), {
+      ok: true,
+      timestampMs: new Date(2026, 11, 28, 0, 15, 0, 0).getTime(),
+      normalizedInput: "2026-12-28 00:15",
+    });
+
+    const afternoon = new Date(2026, 11, 27, 14, 0, 0, 0).getTime();
+    assert.deepEqual(parseFixedExpiryInput("18:30", afternoon), {
+      ok: true,
+      timestampMs: new Date(2026, 11, 27, 18, 30, 0, 0).getTime(),
+      normalizedInput: "2026-12-27 18:30",
+    });
+    // Exact current HH:mm wraps to tomorrow (next strictly upcoming occurrence)
+    assert.deepEqual(parseFixedExpiryInput("14:00", afternoon), {
+      ok: true,
+      timestampMs: new Date(2026, 11, 28, 14, 0, 0, 0).getTime(),
+      normalizedInput: "2026-12-28 14:00",
+    });
+    // Invalid HH:mm values rejected
+    assert.deepEqual(parseFixedExpiryInput("24:00", afternoon), {
+      ok: false,
+      error: "invalid_date",
+    });
+    assert.deepEqual(parseFixedExpiryInput("23:60", afternoon), {
+      ok: false,
+      error: "invalid_date",
+    });
+
+    // P2-2: Strict minute precision (rejects seconds in both full datetime and HH:mm)
+    assert.deepEqual(parseFixedExpiryInput("2026-12-28 08:05:30", afternoon), {
+      ok: false,
+      error: "invalid_format",
+    });
+    assert.deepEqual(parseFixedExpiryInput("18:30:45", afternoon), {
+      ok: false,
+      error: "invalid_format",
+    });
+    // Out-of-range far future year exceeding MAX_SWARM_DATE_MS rejected
+    assert.deepEqual(parseFixedExpiryInput("999999-12-31 23:59", afternoon), {
+      ok: false,
+      error: "invalid_format",
+    });
+
+    // P1-2: Commit-time validation rejects expired fixedExpiresAt even if queued/retried after deadline passes
+    const expiredDeadline = afternoon - 1_000;
+    assert.throws(
+      () =>
+        assertSwarmFixedExpiryValidAtCommit({
+          fixedExpiresAt: expiredDeadline,
+          nowMs: afternoon,
+        }),
+      SwarmFixedExpiryPastError,
+    );
+    assert.doesNotThrow(() =>
+      assertSwarmFixedExpiryValidAtCommit({
+        fixedExpiresAt: afternoon + 60_000,
+        nowMs: afternoon,
+      }),
+    );
+
+    let fixedExpiryPastCalls = 0;
+    let rollbackCalls = 0;
+    let localValues = structuredClone(DEFAULT_TEAM_SETTINGS);
+    const confirmedSwarm = localValues.swarmMode;
+    const rejected = await commitIndependentSwarmUpdate({
+      computeNextSwarm: () => {
+        throw new SwarmFixedExpiryPastError();
+      },
+      now: () => afternoon,
+      getConfirmedSwarm: () => confirmedSwarm,
+      getLocalValues: () => localValues,
+      setLocalValues: (next) => {
+        localValues = next;
+      },
+      persistSwarm: async (computeNext) => {
+        const savedSwarm = computeNext(confirmedSwarm);
+        return { ok: true, savedSwarm };
+      },
+      onFixedExpiryPast: () => {
+        fixedExpiryPastCalls += 1;
+      },
+      onRollback: () => {
+        rollbackCalls += 1;
+      },
+    });
+    assert.equal(rejected, false);
+    assert.equal(fixedExpiryPastCalls, 1);
+    assert.equal(rollbackCalls, 1);
+    assert.deepEqual(
+      localValues.swarmMode,
+      confirmedSwarm,
+      "original settings must remain unchanged on past expiry",
+    );
+
+    // P2-1: Preset refresh delay hits 23:59 cutoff (+50ms cushion) before 23:59, and midnight (+50ms cushion) after 23:59
+    const beforeCutoff = new Date(2026, 11, 27, 23, 50, 0, 0).getTime();
+    assert.equal(
+      planSwarmFixedExpiryPresetsRefreshDelayMs(beforeCutoff),
+      9 * 60_000 + 50,
+    );
+    const afterCutoff = new Date(2026, 11, 27, 23, 59, 10, 0).getTime();
+    assert.equal(
+      planSwarmFixedExpiryPresetsRefreshDelayMs(afterCutoff),
+      50_000 + 50,
+    );
+
+    // P2-3: Single-shot expiry wakeup (never 30s polling; chunks delays > MAX_SAFE_TIMEOUT_MS)
+    assert.equal(
+      planSwarmExpiryWakeup({ active: false, expiresAt: afternoon + 5_000, nowMs: afternoon }).action,
+      "none",
+    );
+    assert.equal(
+      planSwarmExpiryWakeup({ active: true, expiresAt: null, nowMs: afternoon }).action,
+      "none",
+    );
+    assert.equal(
+      planSwarmExpiryWakeup({ active: true, expiresAt: afternoon - 1, nowMs: afternoon }).action,
+      "refresh_now",
+    );
+    const singleShot = planSwarmExpiryWakeup({
+      active: true,
+      expiresAt: afternoon + 3_600_000,
+      nowMs: afternoon,
+    });
+    assert.equal(singleShot.action, "schedule");
+    assert.equal(singleShot.delayMs, 3_600_000);
+    assert.equal(singleShot.isFinalDeadlineTick, true);
+
+    const chunked = planSwarmExpiryWakeup({
+      active: true,
+      expiresAt: afternoon + MAX_SAFE_TIMEOUT_MS + 500_000,
+      nowMs: afternoon,
+    });
+    assert.equal(chunked.action, "schedule");
+    assert.equal(chunked.delayMs, MAX_SAFE_TIMEOUT_MS);
+    assert.equal(chunked.isFinalDeadlineTick, false);
+
+    // P1-1 & P1-2 wiring in settings-screen.tsx & team-panel.tsx
+    const settingsSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "settings-screen.tsx"),
+      "utf8",
+    );
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+    assert.match(settingsSrc, /getSwarmRuntimeStatusRpc/);
+    assert.match(settingsSrc, /resolveSwarmRuntimeStatusSubscriptionActive/);
+    assert.match(settingsSrc, /assertSwarmFixedExpiryValidAtCommit/);
+    assert.match(settingsSrc, /fixedExpiryExpiredReenableToast/);
+    assert.match(teamPanelSrc, /assertSwarmFixedExpiryValidAtCommit/);
+    assert.match(teamPanelSrc, /fixedExpiryExpiredReenableToast/);
+  });
+
+  it("v0.19.1 Wave 3B [P1-5]: openSwarmDashboardForRootTarget moves Explorer tabs to main pane, opens new tabs in main pane, and preserves resolved rootCommanderId in fallback", () => {
+    // 1. Existing dashboard tab in Explorer pane -> moved to main pane & focused
+    const moveCalls: Array<{ tabId: string; placement: unknown }> = [];
+    const focusCalls: Array<string> = [];
+    const openCalls: Array<{ target: unknown; options: unknown }> = [];
+    const layoutWithExplorerTab = {
+      get: () => ({
+        focusedPaneId: "pane-explorer",
+        focusedTabId: "tab-dash",
+        explorer: { visible: true, width: 320, paneId: "pane-explorer" },
+        panes: [
+          {
+            id: "pane-explorer",
+            kind: "explorer" as const,
+            tabIds: ["tab-dash"],
+            activeTabId: "tab-dash",
+          },
+          {
+            id: "pane-main",
+            kind: "main" as const,
+            tabIds: ["tab-chat"],
+            activeTabId: "tab-chat",
+          },
+        ],
+        tabs: [
+          {
+            id: "tab-dash",
+            paneId: "pane-explorer",
+            panelId: "paseo-team-manager/swarm-dashboard",
+            locations: ["workspace", "explorer"] as const,
+            title: "Swarm Dashboard",
+            modified: false,
+            params: { agentId: "cmd-root-1" },
+          },
+        ],
+      }),
+      move: (tabId: string, placement: unknown) => {
+        moveCalls.push({ tabId, placement });
+      },
+      focus: (tabId: string) => {
+        focusCalls.push(tabId);
+      },
+      open: (target: unknown, options?: unknown) => {
+        openCalls.push({ target, options });
+      },
+    };
+
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-1", workspaceId: "ws-1" },
+      currentWorkspaceId: "ws-1",
+      currentWorkspaceLayout: layoutWithExplorerTab,
+      getWorkspaceLayout: () => layoutWithExplorerTab,
+      openPanelOnClient: () => {
+        throw new Error("openPanelOnClient should not be called");
+      },
+      openPanelFallback: () => {
+        throw new Error("fallback should not be called");
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(moveCalls, [
+      { tabId: "tab-dash", placement: { type: "pane", paneId: "pane-main" } },
+    ]);
+    assert.deepEqual(focusCalls, ["tab-dash"]);
+    assert.equal(openCalls.length, 0);
+
+    // 2. No existing tab -> opens explicitly in main pane placement
+    const openCalls2: Array<{ target: unknown; options?: { placement?: unknown } }> = [];
+    const layoutWithoutTab = {
+      get: () => ({
+        focusedPaneId: "pane-explorer",
+        focusedTabId: null,
+        explorer: { visible: true, width: 320, paneId: "pane-explorer" },
+        panes: [
+          { id: "pane-explorer", kind: "explorer" as const, tabIds: [], activeTabId: null },
+          { id: "pane-main-2", kind: "main" as const, tabIds: ["tab-a"], activeTabId: "tab-a" },
+        ],
+        tabs: [],
+      }),
+      open: (target: unknown, options?: { placement?: unknown }) => {
+        openCalls2.push({ target, options });
+      },
+    };
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-2", workspaceId: "ws-2" },
+      currentWorkspaceId: "ws-2",
+      currentWorkspaceLayout: layoutWithoutTab,
+      getWorkspaceLayout: () => layoutWithoutTab,
+      openPanelOnClient: () => {
+        throw new Error("openPanelOnClient should not be called");
+      },
+      openPanelFallback: () => {
+        throw new Error("fallback should not be called");
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.equal(openCalls2.length, 1);
+    assert.deepEqual(openCalls2[0]!.options?.placement, { type: "pane", paneId: "pane-main-2" });
+    assert.deepEqual(openCalls2[0]!.target, {
+      panelId: "swarm-dashboard",
+      params: { agentId: "cmd-root-2" },
+    });
+
+    // 3. Layout throws -> fallback ALWAYS receives resolved rootCommanderId (never child agentId)
+    const fallbackTargets: Array<{
+      panelId: string;
+      target?: { rootCommanderId: string; workspaceId: string | null };
+    }> = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-resolved-root", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-root",
+      currentWorkspaceLayout: {
+        open: () => {
+          throw new Error("layout unavailable");
+        },
+      },
+      getWorkspaceLayout: () => undefined,
+      openPanelOnClient: () => {
+        throw new Error("openPanelOnClient should not be called for same workspace fallback");
+      },
+      openPanelFallback: (panelId, resolvedTarget) => {
+        fallbackTargets.push({ panelId, target: resolvedTarget });
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(fallbackTargets, [
+      {
+        panelId: "swarm-dashboard",
+        target: { rootCommanderId: "cmd-resolved-root", workspaceId: "ws-root" },
+      },
+    ]);
+  });
+
+  it("v0.19.1 Wave 4B [P2-1]: maps all 12 SWARM_AUTO_DISPATCH_REASON_CODES to localized keys and wires live runtime status subscription with fallback", () => {
+    const enJson = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "client/locales/en.json"), "utf8"),
+    ) as {
+      settings: { swarm: { autoDispatchReasons: Record<string, string> } };
+    };
+    const zhJson = JSON.parse(
+      fs.readFileSync(path.join(REPO_ROOT, "client/locales/zh-CN.json"), "utf8"),
+    ) as {
+      settings: { swarm: { autoDispatchReasons: Record<string, string> } };
+    };
+
+    assert.equal(SWARM_AUTO_DISPATCH_REASON_CODES.length, 12);
+    const seenKeys = new Set<string>();
+    for (const code of SWARM_AUTO_DISPATCH_REASON_CODES) {
+      const key = resolveSwarmAutoDispatchReasonKey(code, "policy_rejected");
+      assert.notEqual(
+        key,
+        "settings.swarm.autoDispatchReasons.unknownRejected",
+        `Reason code ${code} must have a dedicated localized key`,
+      );
+      assert.notEqual(
+        key,
+        "settings.swarm.autoDispatchReasons.unknownFallback",
+        `Reason code ${code} must have a dedicated localized key`,
+      );
+      seenKeys.add(key);
+      const leaf = key.replace("settings.swarm.autoDispatchReasons.", "");
+      assert.ok(
+        (enJson.settings.swarm.autoDispatchReasons[leaf] ?? "").trim().length > 0,
+        `Missing en.json reason copy for ${code} (${leaf})`,
+      );
+      assert.ok(
+        (zhJson.settings.swarm.autoDispatchReasons[leaf] ?? "").trim().length > 0,
+        `Missing zh-CN.json reason copy for ${code} (${leaf})`,
+      );
+    }
+    assert.equal(seenKeys.size, 12);
+
+    const settingsScreenSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client/settings-screen.tsx"),
+      "utf8",
+    );
+    assert.match(settingsScreenSrc, /swarmRuntimeStatusSubscription/);
+    assert.match(settingsScreenSrc, /SwarmRuntimeStatusSubscriptionBridge/);
+    assert.match(settingsScreenSrc, /useSubscription\(\s*swarmRuntimeStatusSubscription/);
+    assert.match(
+      settingsScreenSrc,
+      /shouldLoadSwarmRuntimeStatus\s*&&[\s\S]*?<SwarmRuntimeStatusSubscriptionBridge/,
+    );
+  });
+
+  it("v0.19.1 Wave 4B [P2-2]: resolves HH:mm shorthand accurately across DST fall-back and spring-forward transitions", () => {
+    const script = `
+      import assert from "node:assert/strict";
+      import {
+        parseSwarmLocalDateTimeInput,
+        formatSwarmLocalDateTimeInput,
+      } from "./client/settings-layout-model.ts";
+
+      // 1. Autumn fall-back (America/New_York 2026-11-01):
+      // At first 01:45 EDT (05:45Z), "01:30" MUST hit the SECOND 01:30 EST (06:30Z), NOT jump to Nov 2!
+      const fallFirst0145 = Date.parse("2026-11-01T05:45:00.000Z");
+      const fallSecond0130 = Date.parse("2026-11-01T06:30:00.000Z");
+      const fallParsed = parseSwarmLocalDateTimeInput("01:30", fallFirst0145);
+      assert.equal(fallParsed.ok, true);
+      if (fallParsed.ok) {
+        assert.equal(fallParsed.timestampMs, fallSecond0130);
+        // Round-trip formatted "YYYY-MM-DD HH:mm" at the same clock MUST resolve to the same instant!
+        const formatted = formatSwarmLocalDateTimeInput(fallParsed.timestampMs);
+        assert.equal(formatted, "2026-11-01 01:30");
+        const roundTrip = parseSwarmLocalDateTimeInput(formatted, fallFirst0145);
+        assert.equal(roundTrip.ok, true);
+        if (roundTrip.ok) {
+          assert.equal(roundTrip.timestampMs, fallSecond0130);
+        }
+      }
+
+      // At first 01:15 EDT (05:15Z), "01:30" hits the FIRST 01:30 EDT (05:30Z).
+      const fallFirst0115 = Date.parse("2026-11-01T05:15:00.000Z");
+      const fallFirst0130 = Date.parse("2026-11-01T05:30:00.000Z");
+      const fallEarly = parseSwarmLocalDateTimeInput("01:30", fallFirst0115);
+      assert.equal(fallEarly.ok, true);
+      if (fallEarly.ok) {
+        assert.equal(fallEarly.timestampMs, fallFirst0130);
+      }
+
+      // 2. Spring-forward gap (America/New_York 2026-03-08): 02:30 does not exist on Mar 8!
+      // Typing "02:30" at 01:30 EST (06:30Z) MUST advance to 2026-03-09 02:30 EDT (06:30Z) cleanly.
+      const spring0130 = Date.parse("2026-03-08T06:30:00.000Z");
+      const nextDay0230 = Date.parse("2026-03-09T06:30:00.000Z");
+      const springShort = parseSwarmLocalDateTimeInput("02:30", spring0130);
+      assert.equal(springShort.ok, true);
+      if (springShort.ok) {
+        assert.equal(springShort.timestampMs, nextDay0230);
+      }
+      // Explicit non-existent wall-clock date/time "2026-03-08 02:30" is rejected.
+      const springExplicit = parseSwarmLocalDateTimeInput("2026-03-08 02:30", spring0130);
+      assert.equal(springExplicit.ok, false);
+      if (!springExplicit.ok) {
+        assert.equal(springExplicit.error, "invalid_date");
+      }
+    `;
+    execFileSync(
+      process.execPath,
+      ["--input-type=module", "-e", script],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, TZ: "America/New_York" },
+        stdio: "pipe",
+      },
+    );
+  });
+
+  it("v0.19.1 Wave 4B [P2-4 & P2-5]: auto-refreshes unedited drafts across midnight/boundary and preserves persisted non-zero seconds losslessly", () => {
+    // P2-4: Auto draft refreshes on midnight/boundary crossing, while user-edited draft stays untouched
+    const beforeMidnight = new Date(2026, 11, 27, 23, 30, 0, 0).getTime();
+    const autoDraft = createInitialSwarmFixedExpiryDraft(null, beforeMidnight);
+    assert.equal(autoDraft.source, "auto");
+    assert.equal(autoDraft.preservedSavedTimestampMs, null);
+    assert.ok(
+      autoDraft.autoDraftTimestampMs !== null &&
+        autoDraft.autoDraftTimestampMs > beforeMidnight,
+    );
+
+    // Boundary wakeup planner includes extraBoundaryMs (active draft deadline)
+    const boundaryDelay = planSwarmFixedExpiryPresetsRefreshDelayMs(
+      beforeMidnight,
+      MAX_SAFE_TIMEOUT_MS,
+      beforeMidnight + 10 * 60_000,
+    );
+    assert.equal(boundaryDelay, 10 * 60_000 + 50);
+
+    // Crossing midnight refreshes auto draft to a fresh future timestamp
+    const afterMidnight = new Date(2026, 11, 28, 0, 5, 0, 0).getTime();
+    const refreshedAuto = refreshSwarmFixedExpiryDraftOnBoundary(
+      autoDraft,
+      null,
+      afterMidnight,
+    );
+    assert.equal(refreshedAuto.source, "auto");
+    assert.notEqual(refreshedAuto.input, autoDraft.input);
+    assert.ok(
+      refreshedAuto.autoDraftTimestampMs !== null &&
+        refreshedAuto.autoDraftTimestampMs > afterMidnight,
+    );
+
+    // User-edited draft MUST NOT be clobbered on boundary refresh
+    const userDraft = {
+      input: "2026-12-28 08:30",
+      source: "user" as const,
+      preservedSavedTimestampMs: null,
+      autoDraftTimestampMs: null,
+    };
+    assert.equal(
+      refreshSwarmFixedExpiryDraftOnBoundary(userDraft, null, afterMidnight),
+      userDraft,
+    );
+
+    // P2-5: Persisted fixedExpiresAt with non-zero seconds (23:59:45) is preserved losslessly when applied unedited
+    const savedWith45s = new Date(2026, 11, 28, 23, 59, 45, 0).getTime();
+    const nowBefore = new Date(2026, 11, 28, 20, 0, 0, 0).getTime();
+    const savedDraft = createInitialSwarmFixedExpiryDraft(savedWith45s, nowBefore);
+    assert.equal(savedDraft.source, "saved");
+    assert.equal(savedDraft.input, "2026-12-28 23:59");
+    assert.equal(savedDraft.preservedSavedTimestampMs, savedWith45s);
+
+    const appliedUnedited = resolveSwarmFixedExpiryApply({
+      draft: savedDraft,
+      nowMs: nowBefore,
+    });
+    assert.equal(appliedUnedited.ok, true);
+    if (appliedUnedited.ok) {
+      assert.equal(
+        appliedUnedited.timestampMs,
+        savedWith45s,
+        "unedited saved fixedExpiresAt must preserve original non-zero seconds",
+      );
+    }
+
+    // If that saved timestamp has expired by Apply time, it is still rejected with in_past
+    const afterSaved = new Date(2026, 11, 29, 0, 0, 1, 0).getTime();
+    const appliedPast = resolveSwarmFixedExpiryApply({
+      draft: savedDraft,
+      nowMs: afterSaved,
+    });
+    assert.equal(appliedPast.ok, false);
+    if (!appliedPast.ok) {
+      assert.equal(appliedPast.error, "in_past");
+    }
+
+    // Once user edits input manually, seconds are still rejected strictly
+    const manualSeconds = resolveSwarmFixedExpiryApply({
+      draft: {
+        input: "2026-12-28 23:59:45",
+        source: "user",
+        preservedSavedTimestampMs: savedWith45s,
+        autoDraftTimestampMs: null,
+      },
+      nowMs: nowBefore,
+    });
+    assert.equal(manualSeconds.ok, false);
+    if (!manualSeconds.ok) {
+      assert.equal(manualSeconds.error, "invalid_format");
+    }
+
+    const cardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client/swarm-mode-card.tsx"),
+      "utf8",
+    );
+    assert.match(cardSrc, /createInitialSwarmFixedExpiryDraft/);
+    assert.match(cardSrc, /refreshSwarmFixedExpiryDraftOnBoundary/);
+    assert.match(cardSrc, /resolveSwarmFixedExpiryApply/);
+  });
+
+  it("v0.19.1 Wave 4B [P2-6]: createSwarmExpiryWakeupController clears timeout immediately on hidden and reschedules with live clock on resume", () => {
+    let clockMs = 15_000; // simulates delayed effect start (clock already advanced)
+    const expiresAtMs = 70_000;
+    const scheduled: Array<{ id: number; delayMs: number; fn: () => void; cleared: boolean }> = [];
+    const tickCalls: number[] = [];
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    let visibilityState: "visible" | "hidden" = "visible";
+
+    const fakeEnv = {
+      document: {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener(event: string, listener: () => void) {
+          let set = docListeners.get(event);
+          if (!set) {
+            set = new Set();
+            docListeners.set(event, set);
+          }
+          set.add(listener);
+        },
+        removeEventListener(event: string, listener: () => void) {
+          docListeners.get(event)?.delete(listener);
+        },
+      },
+      window: {
+        addEventListener(event: string, listener: () => void) {
+          let set = winListeners.get(event);
+          if (!set) {
+            set = new Set();
+            winListeners.set(event, set);
+          }
+          set.add(listener);
+        },
+        removeEventListener(event: string, listener: () => void) {
+          winListeners.get(event)?.delete(listener);
+        },
+      },
+    };
+
+    const controller = createSwarmExpiryWakeupController({
+      active: true,
+      expiresAt: expiresAtMs,
+      onTick: (liveNow) => {
+        tickCalls.push(liveNow);
+      },
+      now: () => clockMs,
+      setTimeoutFn: (fn, delayMs) => {
+        const entry = { id: scheduled.length + 1, delayMs, fn, cleared: false };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: (handle) => {
+        const entry = handle as unknown as { cleared: boolean };
+        entry.cleared = true;
+      },
+      env: fakeEnv,
+    });
+
+    // Schedules immediately from live clock (70_000 - 15_000 = 55_000ms)
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]!.delayMs, 55_000, "must schedule using live clock, not stale render time");
+    assert.equal(scheduled[0]!.cleared, false);
+
+    // Tab becomes hidden -> timer is IMMEDIATELY cleared!
+    visibilityState = "hidden";
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+    assert.equal(scheduled[0]!.cleared, true, "hidden visibility must immediately cancel pending timer");
+
+    // Tab stays hidden for 30s, then returns visible at t=45_000 -> wakes up and reschedules for 25_000ms
+    clockMs = 45_000;
+    visibilityState = "visible";
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+    assert.deepEqual(tickCalls, [45_000]);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1]!.delayMs, 25_000);
+    assert.equal(scheduled[1]!.cleared, false);
+
+    // Window focus AFTER expiry at t=75_000 -> wakes up with live clock and schedules NO further timer
+    clockMs = 75_000;
+    for (const fn of winListeners.get("focus") ?? []) fn();
+    assert.deepEqual(tickCalls, [45_000, 75_000]);
+    assert.equal(scheduled[1]!.cleared, true);
+    assert.equal(scheduled.length, 2);
+
+    controller.dispose();
+    assert.equal(docListeners.get("visibilitychange")?.size ?? 0, 0);
+    assert.equal(winListeners.get("focus")?.size ?? 0, 0);
+  });
+
+  it("v0.19.1 Wave 5B [R3-2-P2-6]: createSwarmExpiryWakeupController handles 1-second system clock rollback by rescheduling single-shot timeout until true expiry", () => {
+    let clockMs = 15_000;
+    const expiresAtMs = 70_000;
+    const scheduled: Array<{ delayMs: number; fn: () => void; cleared: boolean }> = [];
+    const tickCalls: number[] = [];
+    let visibilityState: "visible" | "hidden" = "visible";
+
+    const fakeEnv = {
+      document: {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      window: {
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    };
+
+    const controller = createSwarmExpiryWakeupController({
+      active: true,
+      expiresAt: expiresAtMs,
+      onTick: (liveNow) => {
+        tickCalls.push(liveNow);
+      },
+      now: () => clockMs,
+      setTimeoutFn: (fn, delayMs) => {
+        const entry = { delayMs, fn, cleared: false };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: (handle) => {
+        (handle as unknown as { cleared: boolean }).cleared = true;
+      },
+      env: fakeEnv,
+    });
+
+    // 1. Initially schedules 55_000ms single-shot wakeup
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]!.delayMs, 55_000);
+
+    // 2. System clock rolls back 1 second right before callback triggers (clock = 69_000 < 70_000)
+    clockMs = 69_000;
+    scheduled[0]!.fn();
+    assert.deepEqual(tickCalls, [69_000]);
+    assert.equal(
+      scheduled.length,
+      2,
+      "Must automatically reschedule a single-shot timeout when live Date.now() < expiresAt due to clock rollback",
+    );
+    assert.equal(scheduled[1]!.delayMs, 1_000);
+
+    // 3. Clock truly crosses expiresAt (70_000) -> fires tick and converges with zero additional timers
+    clockMs = 70_000;
+    scheduled[1]!.fn();
+    assert.deepEqual(tickCalls, [69_000, 70_000]);
+    assert.equal(
+      scheduled.length,
+      2,
+      "Must stop scheduling once live clock reaches or passes expiresAt",
+    );
+
+    controller.dispose();
+
+    // 4. Clock rollback while tab is hidden MUST NOT reschedule until visible again
+    const hiddenScheduled: Array<{ delayMs: number; fn: () => void; cleared: boolean }> = [];
+    clockMs = 15_000;
+    visibilityState = "visible";
+    const hiddenController = createSwarmExpiryWakeupController({
+      active: true,
+      expiresAt: expiresAtMs,
+      onTick: () => {},
+      now: () => clockMs,
+      setTimeoutFn: (fn, delayMs) => {
+        const entry = { delayMs, fn, cleared: false };
+        hiddenScheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: (handle) => {
+        (handle as unknown as { cleared: boolean }).cleared = true;
+      },
+      env: fakeEnv,
+    });
+    assert.equal(hiddenScheduled.length, 1);
+    visibilityState = "hidden";
+    clockMs = 69_000;
+    hiddenScheduled[0]!.fn();
+    assert.equal(hiddenScheduled.length, 1, "Must not reschedule while hidden");
+    hiddenController.dispose();
+  });
+
+  it("v0.19.1 Wave 5B [R3-2-P2-1]: gates runtime status subscription on both Swarm active and autoDispatchEnabled, clearing stale warnings immediately on toggle-off", () => {
+    const nowMs = 1_700_000_000_000;
+    const futureMs = nowMs + 3_600_000;
+    const pastMs = nowMs - 1_000;
+
+    // 1. resolveSwarmAutoDispatchEnabled requires BOTH Swarm active AND autoDispatch !== false
+    assert.equal(
+      resolveSwarmAutoDispatchEnabled(
+        { ...DEFAULT_SWARM_MODE_SETTINGS, enabled: true, activatedAt: nowMs, expiresAt: futureMs, autoDispatch: true },
+        nowMs,
+      ),
+      true,
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchEnabled(
+        { ...DEFAULT_SWARM_MODE_SETTINGS, enabled: true, activatedAt: nowMs, expiresAt: futureMs, autoDispatch: false },
+        nowMs,
+      ),
+      false,
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchEnabled(
+        { ...DEFAULT_SWARM_MODE_SETTINGS, enabled: false, autoDispatch: true },
+        nowMs,
+      ),
+      false,
+    );
+    assert.equal(
+      resolveSwarmAutoDispatchEnabled(
+        { ...DEFAULT_SWARM_MODE_SETTINGS, enabled: true, activatedAt: nowMs - 7_200_000, expiresAt: pastMs, autoDispatch: true },
+        nowMs,
+      ),
+      false,
+    );
+
+    // 2. Simulate full subscription bridge lifecycle: subscribe -> receive warning -> disable autoDispatch -> unsubscribe & clear -> re-enable -> clean re-subscribe with no stale warning -> disable master switch -> unsubscribe & clear
+    let subscribed = false;
+    let subscribeCount = 0;
+    let unsubscribeCount = 0;
+    let currentStatus: { outcome: string; reasonCode: string } | null = null;
+    let gateOpen = false;
+
+    const reconcileSubscription = (
+      swarmMode: typeof DEFAULT_SWARM_MODE_SETTINGS,
+      clock: number,
+    ) => {
+      const autoDispatchEnabled = resolveSwarmAutoDispatchEnabled(swarmMode, clock);
+      const banner = deriveSwarmBannerView(swarmMode, clock);
+      const shouldSub = shouldFetchSwarmRuntimeStatus({
+        activeTab: "swarm",
+        swarmActive: banner.active,
+        autoDispatch: autoDispatchEnabled,
+      });
+      gateOpen = shouldSub;
+      if (shouldSub && !subscribed) {
+        subscribed = true;
+        subscribeCount += 1;
+      } else if (!shouldSub && subscribed) {
+        subscribed = false;
+        unsubscribeCount += 1;
+        currentStatus = null;
+      } else if (!shouldSub) {
+        currentStatus = null;
+      }
+    };
+
+    const deliverFrame = (status: { outcome: string; reasonCode: string } | null) => {
+      if (!gateOpen) return;
+      currentStatus = status;
+    };
+
+    const activeAutoOn = {
+      ...DEFAULT_SWARM_MODE_SETTINGS,
+      enabled: true,
+      activatedAt: nowMs,
+      expiresAt: futureMs,
+      autoDispatch: true,
+    };
+    reconcileSubscription(activeAutoOn, nowMs);
+    assert.equal(subscribed, true);
+    assert.equal(subscribeCount, 1);
+
+    deliverFrame({ outcome: "policy_rejected", reasonCode: "SWARM_PROVIDER_UNVERIFIED" });
+    assert.deepEqual(currentStatus, {
+      outcome: "policy_rejected",
+      reasonCode: "SWARM_PROVIDER_UNVERIFIED",
+    });
+
+    // Turn OFF autoDispatch -> immediately unsubscribes & clears local status to null
+    reconcileSubscription({ ...activeAutoOn, autoDispatch: false }, nowMs);
+    assert.equal(subscribed, false);
+    assert.equal(unsubscribeCount, 1);
+    assert.equal(currentStatus, null);
+
+    // Late frame arriving after disable is dropped
+    deliverFrame({ outcome: "policy_rejected", reasonCode: "STALE_FRAME" });
+    assert.equal(currentStatus, null);
+
+    // Re-enable autoDispatch -> re-subscribes cleanly with NO lingering old warning
+    reconcileSubscription(activeAutoOn, nowMs);
+    assert.equal(subscribed, true);
+    assert.equal(subscribeCount, 2);
+    assert.equal(currentStatus, null);
+
+    // Turn OFF Swarm master switch -> immediately unsubscribes & clears local status
+    deliverFrame({ outcome: "manual_fallback", reasonCode: "SWARM_DISPATCH_BUDGET_EXHAUSTED" });
+    reconcileSubscription({ ...activeAutoOn, enabled: false, activatedAt: null, expiresAt: null }, nowMs);
+    assert.equal(subscribed, false);
+    assert.equal(unsubscribeCount, 2);
+    assert.equal(currentStatus, null);
+
+    // 3. Source wiring verification in client/settings-screen.tsx
+    const settingsScreenSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client/settings-screen.tsx"),
+      "utf8",
+    );
+    assert.match(settingsScreenSrc, /resolveSwarmRuntimeStatusSubscriptionActive\(/);
+    assert.match(settingsScreenSrc, /resolveSwarmAutoDispatchEnabled\(optimisticDraft,\s*startNowMs\)/);
+    assert.match(settingsScreenSrc, /shouldLoadSwarmRuntimeStatusRef\.current\s*=\s*shouldLoadSwarmRuntimeStatus/);
+    assert.match(settingsScreenSrc, /onUnsubscribe=\{handleSwarmRuntimeStatusUnsubscribe\}/);
+    assert.match(
+      settingsScreenSrc,
+      /autoDispatchStatus=\{\s*shouldLoadSwarmRuntimeStatus\s*\?\s*swarmRuntimeStatus\s*:\s*null\s*\}/,
+    );
+  });
+
+  it("v0.19.1 Wave 6B [R4-2-P2 (2)]: pauses runtime status subscription and clears alert immediately while disable save is pending, recovering cleanly on rollback", async () => {
+    const nowMs = 1_700_000_000_000;
+    const futureMs = nowMs + 3_600_000;
+    const confirmedOn = {
+      ...DEFAULT_SWARM_MODE_SETTINGS,
+      enabled: true,
+      activatedAt: nowMs,
+      expiresAt: futureMs,
+      autoDispatch: true,
+    };
+    let localValues: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      swarmMode: confirmedOn,
+    };
+    let pendingDraft: SwarmModeSettings | undefined = undefined;
+    let currentAlert: { outcome: string; reasonCode: string } | null = {
+      outcome: "policy_rejected",
+      reasonCode: "SWARM_PROVIDER_UNVERIFIED",
+    };
+
+    const isGateOpen = () =>
+      resolveSwarmRuntimeStatusSubscriptionActive({
+        activeTab: "swarm",
+        confirmedSwarm: localValues.swarmMode,
+        pendingSwarmDraft: pendingDraft,
+        nowMs,
+      });
+
+    const deliverFrame = (frame: { outcome: string; reasonCode: string }) => {
+      if (!isGateOpen()) return;
+      currentAlert = frame;
+    };
+
+    assert.equal(isGateOpen(), true);
+
+    // Controlled delayed save that disables autoDispatch, then FAILS and rolls back
+    let finishSave!: (result: { ok: boolean; savedSwarm?: SwarmModeSettings }) => void;
+    const optimisticDisable = applySwarmModePatch(
+      confirmedOn,
+      { autoDispatch: false },
+      nowMs,
+    );
+    pendingDraft = optimisticDisable;
+    if (!resolveSwarmAutoDispatchEnabled(optimisticDisable, nowMs)) {
+      currentAlert = null;
+    }
+
+    // While save is STILL pending: gate is immediately false, alert cleared, late frame blocked
+    assert.equal(isGateOpen(), false, "Gate must flip false immediately while disable save is in flight");
+    assert.equal(currentAlert, null);
+    deliverFrame({ outcome: "policy_rejected", reasonCode: "LATE_IN_FLIGHT_FRAME" });
+    assert.equal(currentAlert, null, "Late frames arriving during pending disable save must be dropped");
+
+    const savePromise = commitIndependentSwarmUpdate({
+      computeNextSwarm: (confirmed, ts) =>
+        applySwarmModePatch(confirmed, { autoDispatch: false }, ts),
+      now: () => nowMs,
+      getConfirmedSwarm: () => confirmedOn,
+      getLocalValues: () => localValues,
+      setLocalValues: (next) => {
+        localValues = next;
+      },
+      persistSwarm: () =>
+        new Promise((resolve) => {
+          finishSave = resolve;
+        }),
+    });
+
+    // Save FAILS and rolls back -> pendingDraft cleared, gate automatically restores to true!
+    finishSave({ ok: false });
+    assert.equal(await savePromise, false);
+    pendingDraft = undefined;
+    assert.equal(
+      isGateOpen(),
+      true,
+      "Gate must automatically recover to true when disable save fails and rolls back to confirmed enabled state",
+    );
+
+    // Now test disabling Swarm master switch and save SUCCEEDS -> stays false after settlement
+    let finishDisableMaster!: (result: { ok: boolean; savedSwarm?: SwarmModeSettings }) => void;
+    const optimisticMasterOff = buildSwarmModeTogglePatch(confirmedOn, false, {
+      nowMs,
+    });
+    pendingDraft = optimisticMasterOff;
+    currentAlert = null;
+    assert.equal(isGateOpen(), false);
+
+    const masterOffPromise = commitIndependentSwarmUpdate({
+      computeNextSwarm: (confirmed, ts) =>
+        buildSwarmModeTogglePatch(confirmed, false, { nowMs: ts }),
+      now: () => nowMs,
+      getConfirmedSwarm: () => confirmedOn,
+      getLocalValues: () => localValues,
+      setLocalValues: (next) => {
+        localValues = next;
+      },
+      persistSwarm: () =>
+        new Promise((resolve) => {
+          finishDisableMaster = resolve;
+        }),
+    });
+    finishDisableMaster({ ok: true, savedSwarm: optimisticMasterOff });
+    assert.equal(await masterOffPromise, true);
+    pendingDraft = undefined;
+    assert.equal(
+      isGateOpen(),
+      false,
+      "Gate must remain false after disable save commits",
+    );
+  });
+
+  it("v0.19.1 Wave 6B [R4-2-P2 (4)]: createSwarmExpiryWakeupController integrates React Native AppState active -> background -> active lifecycle and cleans up on dispose", () => {
+    let clockMs = 15_000;
+    const expiresAtMs = 70_000;
+    const scheduled: Array<{ delayMs: number; fn: () => void; cleared: boolean }> = [];
+    const tickCalls: number[] = [];
+    let currentAppState = "active";
+    const appStateListeners = new Set<(nextState: string) => void>();
+    let removedCount = 0;
+
+    const fakeAppState = {
+      get currentState() {
+        return currentAppState;
+      },
+      addEventListener(_type: "change", listener: (nextState: string) => void) {
+        appStateListeners.add(listener);
+        return {
+          remove: () => {
+            if (appStateListeners.delete(listener)) {
+              removedCount += 1;
+            }
+          },
+        };
+      },
+    };
+
+    const emitAppState = (nextState: string) => {
+      currentAppState = nextState;
+      for (const listener of [...appStateListeners]) {
+        listener(nextState);
+      }
+    };
+
+    const controller = createSwarmExpiryWakeupController({
+      active: true,
+      expiresAt: expiresAtMs,
+      onTick: (liveNow) => {
+        tickCalls.push(liveNow);
+      },
+      now: () => clockMs,
+      setTimeoutFn: (fn, delayMs) => {
+        const entry = { delayMs, fn, cleared: false };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: (handle) => {
+        (handle as unknown as { cleared: boolean }).cleared = true;
+      },
+      env: {},
+      appState: fakeAppState,
+    });
+
+    // 1. Starts active -> schedules single-shot wakeup for 55_000ms
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]!.delayMs, 55_000);
+    assert.equal(scheduled[0]!.cleared, false);
+
+    // 2. App backgrounds -> immediately clears pending timeout
+    emitAppState("background");
+    assert.equal(scheduled[0]!.cleared, true, "AppState background must clear pending timeout");
+
+    // 3. App returns to foreground at t=45_000 -> wakes up with live clock and reschedules for 25_000ms
+    clockMs = 45_000;
+    emitAppState("active");
+    assert.deepEqual(tickCalls, [45_000]);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1]!.delayMs, 25_000);
+    assert.equal(scheduled[1]!.cleared, false);
+
+    // 4. App becomes inactive, clock passes expiresAt (75_000), app resumes active -> converges with zero further timers
+    emitAppState("inactive");
+    assert.equal(scheduled[1]!.cleared, true, "AppState inactive must clear pending timeout");
+    clockMs = 75_000;
+    emitAppState("active");
+    assert.deepEqual(tickCalls, [45_000, 75_000]);
+    assert.equal(scheduled.length, 2, "Must not schedule another timer once resumed past expiresAt");
+
+    // 5. Dispose removes AppState listener cleanly
+    controller.dispose();
+    assert.equal(removedCount, 1);
+    assert.equal(appStateListeners.size, 0);
+
+    // Source verification: ComposerSwarmPill passes React Native AppState
+    const pillSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client/composer-swarm-pill.tsx"),
+      "utf8",
+    );
+    assert.match(pillSrc, /import\s*\{[^}]*\bAppState\b[^}]*\}\s*from\s*"react-native"/);
+    assert.match(pillSrc, /appState:\s*AppState/);
+  });
+
+  it("v0.19.1 Wave 7B [R5-2-P2 (2)]: reads live appState.currentState dynamically when addEventListener is absent so background -> active + focus/visibilitychange resumes scheduling", () => {
+    let clockMs = 10_000;
+    const expiresAtMs = 70_000;
+    const scheduled: Array<{ delayMs: number; fn: () => void; cleared: boolean }> = [];
+    const tickCalls: number[] = [];
+    let currentAppState = "background";
+    let visibilityState = "visible";
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+
+    const env = {
+      document: {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener(type: string, fn: () => void) {
+          let set = docListeners.get(type);
+          if (!set) {
+            set = new Set();
+            docListeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(type: string, fn: () => void) {
+          docListeners.get(type)?.delete(fn);
+        },
+      },
+      window: {
+        addEventListener(type: string, fn: () => void) {
+          let set = winListeners.get(type);
+          if (!set) {
+            set = new Set();
+            winListeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(type: string, fn: () => void) {
+          winListeners.get(type)?.delete(fn);
+        },
+      },
+    };
+
+    // AppState provides ONLY currentState (no addEventListener)
+    const partialAppState = {
+      get currentState() {
+        return currentAppState;
+      },
+    };
+
+    const controller = createSwarmExpiryWakeupController({
+      active: true,
+      expiresAt: expiresAtMs,
+      onTick: (liveNow) => {
+        tickCalls.push(liveNow);
+      },
+      now: () => clockMs,
+      setTimeoutFn: (fn, delayMs) => {
+        const entry = { delayMs, fn, cleared: false };
+        scheduled.push(entry);
+        return entry as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: (handle) => {
+        (handle as unknown as { cleared: boolean }).cleared = true;
+      },
+      env,
+      appState: partialAppState,
+    });
+
+    // 1. Mounted while appState.currentState === "background" -> must NOT schedule timer
+    assert.equal(scheduled.length, 0);
+    assert.deepEqual(tickCalls, []);
+
+    // 2. While still background, focus/visibilitychange must stay suppressed
+    clockMs = 20_000;
+    for (const fn of winListeners.get("focus") ?? []) fn();
+    assert.equal(scheduled.length, 0);
+    assert.deepEqual(tickCalls, []);
+
+    // 3. appState.currentState changes to "active" + window focus fires -> reads live currentState, ticks, and schedules single-shot timeout
+    currentAppState = "active";
+    clockMs = 30_000;
+    for (const fn of winListeners.get("focus") ?? []) fn();
+    assert.deepEqual(tickCalls, [30_000]);
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0]!.delayMs, 40_000);
+    assert.equal(scheduled[0]!.cleared, false);
+
+    // 4. Goes back to background via visibilitychange -> hidden clears timer, then currentState="active" + visibilitychange="visible" resumes cleanly
+    visibilityState = "hidden";
+    currentAppState = "background";
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+    assert.equal(scheduled[0]!.cleared, true);
+
+    visibilityState = "visible";
+    currentAppState = "active";
+    clockMs = 50_000;
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+    assert.deepEqual(tickCalls, [30_000, 50_000]);
+    assert.equal(scheduled.length, 2);
+    assert.equal(scheduled[1]!.delayMs, 20_000);
+
+    controller.dispose();
+  });
+
+  it("v0.19.1 Wave 6B [R4-2-P2 (5)]: enforces zero em-dash (—) across all production frontend source files", () => {
+    const clientDir = path.join(REPO_ROOT, "client");
+    const prodFiles = [
+      path.join(REPO_ROOT, "index.client.tsx"),
+      ...fs
+        .readdirSync(clientDir)
+        .filter((name) => name.endsWith(".ts") || name.endsWith(".tsx"))
+        .map((name) => path.join(clientDir, name)),
+    ];
+    for (const filePath of prodFiles) {
+      const content = fs.readFileSync(filePath, "utf8");
+      assert.equal(
+        content.includes("\u2014"),
+        false,
+        `Production frontend file ${path.relative(REPO_ROOT, filePath)} must not contain em-dash (—)`,
+      );
+    }
   });
 });

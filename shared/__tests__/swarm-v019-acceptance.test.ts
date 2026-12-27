@@ -7,7 +7,7 @@ import {
 import { downgradeTeamSettingsV019ToV018, SETTINGS_VERSION } from "../settings.ts";
 import {
   claimSwarmTask, isSwarmTaskReady, postSwarmMessage, registerSwarmTasks, sendBackSwarmTask, updateSwarmTask,
-  type SwarmBoard,
+  SwarmTaskInputSchema, type SwarmBoard,
 } from "../swarm-board.ts";
 import { computeSwarmAuthoritativeCapacity, SwarmReservationSchema, type SwarmReservation } from "../swarm-capacity.ts";
 import { appendSwarmEvents, deriveSwarmEvents, readSwarmJournal, SwarmEventSchema, type SwarmEvent } from "../swarm-events.ts";
@@ -32,20 +32,24 @@ export function testV019Acceptance(kit: SwarmTestKit) {
 
   test("v0.19 policies preserve the old wire shape, effective window and immutable v9 rollback", () => {
     assert.equal(SETTINGS_VERSION, 9);
-    const legacy = SwarmModeSettingsSchema.parse({ enabled: true, activatedAt: 1, expiresAt: 100 });
+    const { autoDispatch, peerWake, ...legacy } = SwarmModeSettingsSchema.parse({ enabled: true, activatedAt: 1, expiresAt: 100 });
+    assert.deepEqual([autoDispatch, peerWake], [undefined, undefined]);
     const before = resolveSwarmModeState(legacy, 2);
     const summary = SwarmModeSummarySchema.parse(toSwarmModeSummary(before));
     for (const key of ["autoDispatch", "peerWake"] as const) {
       assert.equal(Object.hasOwn(legacy, key), false);
-      assert.equal(Object.hasOwn(summary, key), false);
+      assert.equal(summary[key], true);
       assert.equal(SwarmModeSettingsSchema.safeParse({ [key]: 1 }).success, false);
       assert.equal(SwarmModeSummarySchema.safeParse({ ...summary, [key]: "true" }).success, false);
     }
-    assert.partialDeepStrictEqual(before, { active: true, autoDispatchEnabled: false, peerWakeEnabled: false });
+    assert.partialDeepStrictEqual(before, { active: true, autoDispatchEnabled: true, peerWakeEnabled: true });
     const opened = buildSwarmModeTogglePatch(legacy, true, { nowMs: 3 });
     assert.partialDeepStrictEqual(resolveSwarmModeState(opened, 3), { autoDispatchEnabled: true, peerWakeEnabled: true });
     const changed = applySwarmModePatch(opened, { autoDispatch: false, peerWake: false }, 4);
     assert.deepEqual(changed, { ...opened, autoDispatch: false, peerWake: false });
+    assert.partialDeepStrictEqual(resolveSwarmModeState(changed, 4), {
+      active: true, autoDispatchEnabled: false, peerWakeEnabled: false,
+    });
     assert.partialDeepStrictEqual(resolveSwarmModeState(opened, opened.expiresAt!), {
       expired: true, autoDispatchEnabled: false, peerWakeEnabled: false,
     });
@@ -361,6 +365,56 @@ export function testV019Acceptance(kit: SwarmTestKit) {
     assert.equal(runtime.SwarmPendingNotificationSchema.safeParse({ ...intent, body: "raw" }).success, false);
     assert.equal(runtime.SwarmStallStateSchema.safeParse({ lastProgressAtMs: 1, lastProgressEventSeq: 1,
       reminderCount: 4, lastReminderAtMs: null, paused: false }).success, false);
+  });
+
+  test("private handoff lists have identical task, tool and snapshot bounds and reject credentials", () => {
+    const fields = ["blueprintRefs", "decisions", "acceptance", "forbidden"] as const;
+    const notes = ["/Users/local/contract.md", "C:\\work\\design.md", "file:///tmp/notes", "verify nonce rotation",
+      "Do NOT edit outside /Users/local/worktree", "x".repeat(1500)];
+    const limit = Array.from({ length: 64 }, (_, index) => notes[index] ?? "note " + index);
+    for (const field of fields) {
+      const input = { taskId: "one", roleId: "backend", title: "Title", goal: "Verify", [field]: ["  nonce ", " /tmp/reference ", " " + "x".repeat(1500)] };
+      const normalized = ["nonce", "/tmp/reference", "x".repeat(1500)];
+      assert.deepEqual(SwarmTaskInputSchema.parse(input)[field], normalized);
+      assert.deepEqual(swarmPlanInputSchema.parse({ operationId: "plan", tasks: [input] }).tasks![0][field], normalized);
+      assert.deepEqual(runtime.SwarmHandoffSchema.parse({ taskId: "one", attempt: 1, [field]: input[field] })[field], normalized);
+      for (const [value, valid] of [
+        [limit, true], [[...limit, "overflow"], false], [[" "], false], [["x".repeat(1501)], false],
+        [["apiKey=private"], false], [["sk-example"], false], [["Bearer example"], false],
+        [["-----BEGIN PRIVATE KEY-----"], false], [["bad\u0000input"], false], [["a\u061cb"], false],
+        [["path /tmp/notes\tverify nonce\r\n🚀"], true],
+        [["a\u001bb"], false], [["\u000btrim"], false], [["trim\u000c"], false], [["a\u007fb"], false],
+        [["a\u0085b"], false], [["a\u009fb"], false], [["a\ud800b"], false], [["a\udfffb"], false],
+        [["x\u200fy"], false], [["a\u202eb"], false], [["\u2066abc\u2069"], false],
+      ] as const) {
+        const task = { taskId: "check-nonce", roleId: "backend", title: "Check", goal: "Verify", [field]: value };
+        const handoff = { taskId: task.taskId, attempt: 1, [field]: value };
+        assert.equal(SwarmTaskInputSchema.safeParse(task).success, valid, field);
+        assert.equal(swarmPlanInputSchema.safeParse({ operationId: "plan", tasks: [task] }).success, valid, field);
+        assert.equal(runtime.SwarmHandoffSchema.safeParse(handoff).success, valid, field);
+      }
+    }
+  });
+
+  test("new task and plan identifiers meet the persisted dispatch constraints before registration", () => {
+    for (const field of ["taskId", "roleId", "branchName", "workspaceId", "existingWorkspaceId"]) {
+      for (const invalid of ["/Users/private", "file:///tmp/id", "nonce=unsafe", "bad\u202eid"]) {
+        assert.equal(SwarmTaskInputSchema.safeParse({ ...spec(), [field]: invalid }).success, false, field);
+      }
+    }
+    const result = registerSwarmTasks(kit.empty(), {
+      actor: commander, operationId: "/Users/private", nowMs: 2, tasks: [spec()],
+    });
+    assert.equal(result.ok, false);
+    assert.ok(SwarmTaskInputSchema.safeParse(spec("check-nonce", { branchName: "feature/nonce" })).success);
+  });
+
+  test("normalized write paths must round-trip through the board snapshot", () => {
+    for (const path of ["./ /a", "./   /", "./ . /a"]) {
+      assert.equal(SwarmTaskInputSchema.safeParse(spec("T1", { writePaths: [path] })).success, false, path);
+    }
+    const board = register([spec("T1", { writePaths: ["./src/a b.ts"] })]);
+    assert.deepEqual(restore(board).tasks[0].writePaths, ["src/a b.ts"]);
   });
 
   test("dispatch jobs and normalized manual bindings preserve only bounded recovery evidence", () => {

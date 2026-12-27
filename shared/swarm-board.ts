@@ -1,6 +1,6 @@
 import { z } from "zod";
 import {
-  analyzeSwarmBatchConflicts, detectSensitiveSwarmSecret, isSafeSwarmPublicText, MAX_SWARM_PLAN_BATCH,
+  analyzeSwarmBatchConflicts, detectSensitiveSwarmSecret, isSafeSwarmPublicId, isSafeSwarmPublicText, MAX_SWARM_PLAN_BATCH,
   normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmText, swarmWritePathsConflict,
   validateSwarmTaskDag, validSwarmWorkspaceTargets, type ExpandedSwarmTask,
 } from "./swarm-plan.ts";
@@ -18,6 +18,7 @@ export { detectSensitiveSwarmSecret, sanitizeSwarmText, sanitizeSwarmHint };
 
 export const SWARM_BOARD_VERSION = 1;
 export const MAX_SWARM_TASKS = 512;
+export const MAX_SWARM_HANDOFF_NOTES = 64;
 export const MAX_SWARM_MESSAGES = 256;
 export const MAX_SWARM_MESSAGE_CHARS = 1500;
 export const MAX_SWARM_CONTRACT_CHARS = 4096;
@@ -99,16 +100,31 @@ const taskFields = {
   isolation: z.enum(["inherit", "worktree"]), workspaceId: id.nullable(), baseRef: id.nullable(), branchName: id.optional(),
   allowLeadSpawn: z.boolean(), contractRefs: z.array(contractRef).max(MAX_SWARM_TASKS),
 };
-const handoffNotes = z.array(note).max(MAX_SWARM_TASKS).optional();
+// Handoff notes are private. Keep the input and persisted fields identical.
+const handoffNote = z.string()
+  .refine(value => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value))
+  .trim().min(1).max(MAX_SWARM_MESSAGE_CHARS)
+  .refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
+const handoffNotes = z.array(handoffNote).max(MAX_SWARM_HANDOFF_NOTES).optional();
+export const swarmHandoffFields = {
+  blueprintRefs: handoffNotes, decisions: handoffNotes, acceptance: handoffNotes, forbidden: handoffNotes,
+};
+// Only new registrations need dispatch-safe IDs. Legacy board records retain their original decoder.
+export const SwarmDispatchIdentifierSchema = id.refine(isSafeSwarmPublicId);
 export const SwarmTaskInputSchema = z.strictObject({
-  existingWorkspaceId: id.optional(),
-  ...taskFields, parentTaskId: taskFields.parentTaskId.default(null), dependsOn: ids.default([]),
+  existingWorkspaceId: SwarmDispatchIdentifierSchema.optional(),
+  ...taskFields, taskId: SwarmDispatchIdentifierSchema, roleId: SwarmDispatchIdentifierSchema,
+  branchName: SwarmDispatchIdentifierSchema.optional(),
+  parentTaskId: taskFields.parentTaskId.default(null), dependsOn: ids.default([]),
   claimScopes: SwarmClaimPathsInputSchema.optional(),
-  writePaths: taskFields.writePaths.default([]), resources: ids.default([]),
-  isolation: taskFields.isolation.default("inherit"), workspaceId: taskFields.workspaceId.default(null),
+  // Removing a leading "./" can expose whitespace that would change the path on reload.
+  writePaths: taskFields.writePaths.refine(paths => paths.every(path =>
+    path === path.trim() && !detectSensitiveSwarmSecret(path))).default([]),
+  resources: ids.default([]),
+  isolation: taskFields.isolation.default("inherit"), workspaceId: SwarmDispatchIdentifierSchema.nullable().default(null),
   baseRef: taskFields.baseRef.default(null), allowLeadSpawn: z.boolean().default(false),
   contractRefs: z.array(inputRef).max(MAX_SWARM_TASKS).default([]),
-  blueprintRefs: handoffNotes, decisions: handoffNotes, acceptance: handoffNotes, forbidden: handoffNotes,
+  ...swarmHandoffFields,
 });
 export type SwarmTaskInput = z.input<typeof SwarmTaskInputSchema>;
 const terminalStatus = z.enum(["done", "failed"]);
@@ -524,7 +540,8 @@ export function decideSwarmBrief(board: SwarmBoard, input: z.input<typeof briefD
 }
 
 const registerInput = z.strictObject({
-  ...writeFields, plan: planInput.optional(), tasks: z.array(SwarmTaskInputSchema).min(1), reassignTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(),
+  ...writeFields, operationId: SwarmDispatchIdentifierSchema, plan: planInput.optional(),
+  tasks: z.array(SwarmTaskInputSchema).min(1), reassignTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(),
   replanTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(), brief: SwarmBriefFieldsSchema.optional(),
 });
 export function registerSwarmTasks(

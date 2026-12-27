@@ -17,6 +17,8 @@ import {
   buildPeerWakeDisplayModel,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
   PEER_WAKE_REASON_LABEL_KEYS,
+  resolveSwarmEventActorDisplay,
+  type SwarmAgentDisplayParts,
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
@@ -96,6 +98,7 @@ export interface SwarmEventFeedProps {
   readonly hasMoreOlder: boolean;
   readonly loadingOlder: boolean;
   readonly agentLabelById?: ReadonlyMap<string, string>;
+  readonly agentDisplayPartsById?: ReadonlyMap<string, SwarmAgentDisplayParts>;
   readonly theme: PluginTheme;
   readonly embedded?: boolean;
   readonly onChangeFilter: (next: Partial<SwarmActivityFilter>) => void;
@@ -113,6 +116,7 @@ export function SwarmEventFeed({
   hasMoreOlder,
   loadingOlder,
   agentLabelById,
+  agentDisplayPartsById,
   theme,
   embedded = false,
   onChangeFilter,
@@ -269,6 +273,34 @@ export function SwarmEventFeed({
           fontSize: 12,
           fontWeight: "600",
           lineHeight: 17,
+          flexShrink: 1,
+          minWidth: 0,
+        },
+        wakeRouteRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
+        },
+        actorRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
+        },
+        truncatableText: {
+          flexShrink: 1,
+          minWidth: 0,
+        },
+        disambiguatorTag: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10,
+          fontWeight: "600",
+          flexShrink: 0,
         },
         metaText: {
           color: theme.colors.foregroundMuted,
@@ -328,13 +360,19 @@ export function SwarmEventFeed({
       : getEventKindTone(item.kind, theme.colors);
     const kindLabel = t(`events.kind.${item.kind}` as never);
     const tsLabel = formatEventTimestamp(item.atMs);
-    const actorLabel =
-      item.actorRoleId ??
-      (item.actorAgentId
-        ? (agentLabelById?.get(item.actorAgentId) ?? item.actorAgentId)
-        : null) ??
-      item.ownerAgentId ??
-      null;
+    const actorDisplay = resolveSwarmEventActorDisplay(
+      item,
+      agentDisplayPartsById,
+      agentLabelById,
+    );
+    const actorLabel = actorDisplay.label;
+    const actorDisambiguator = actorDisplay.disambiguator;
+    const wakeSourceParts = item.actorAgentId
+      ? agentDisplayPartsById?.get(item.actorAgentId)
+      : undefined;
+    const wakeTargetParts = item.targetAgentId
+      ? agentDisplayPartsById?.get(item.targetAgentId)
+      : undefined;
 
     const wakeReasonLabel = peerWake?.wakeReason
       ? t(PEER_WAKE_REASON_LABEL_KEYS[peerWake.wakeReason])
@@ -405,7 +443,50 @@ export function SwarmEventFeed({
         </View>
 
         {wakeRouteLine ? (
-          <Text style={styles.wakeRouteText}>{wakeRouteLine}</Text>
+          wakeSourceParts?.disambiguator || wakeTargetParts?.disambiguator ? (
+            <View style={styles.wakeRouteRow}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={styles.wakeRouteText}
+              >
+                {wakeSourceParts?.label ??
+                  peerWake?.sourceLabel ??
+                  t("events.peerWakeSystemActor")}
+              </Text>
+              {wakeSourceParts?.disambiguator ? (
+                <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                  {wakeSourceParts.disambiguator}
+                </Text>
+              ) : null}
+              <Text style={styles.wakeRouteText}>→</Text>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={styles.wakeRouteText}
+              >
+                {wakeTargetParts?.label ??
+                  peerWake?.targetLabel ??
+                  t("events.peerWakeSystemActor")}
+              </Text>
+              {wakeTargetParts?.disambiguator ? (
+                <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                  {wakeTargetParts.disambiguator}
+                </Text>
+              ) : null}
+              <Text numberOfLines={1} style={styles.metaText}>
+                · {wakeReasonLabel}
+              </Text>
+            </View>
+          ) : (
+            <Text
+              numberOfLines={2}
+              ellipsizeMode="tail"
+              style={styles.wakeRouteText}
+            >
+              {wakeRouteLine}
+            </Text>
+          )
         ) : null}
 
         {summaryText ? (
@@ -439,9 +520,20 @@ export function SwarmEventFeed({
             </Text>
           ) : null}
           {!peerWake && actorLabel ? (
-            <Text style={styles.metaText}>
-              {t("events.actorLabel", { actor: actorLabel })}
-            </Text>
+            <View style={styles.actorRow}>
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={[styles.metaText, styles.truncatableText]}
+              >
+                {t("events.actorLabel", { actor: actorLabel })}
+              </Text>
+              {actorDisambiguator ? (
+                <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                  {actorDisambiguator}
+                </Text>
+              ) : null}
+            </View>
           ) : null}
         </View>
       </View>

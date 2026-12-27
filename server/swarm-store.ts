@@ -235,6 +235,22 @@ export class SwarmStore {
     return [...this.roots.values()];
   }
 
+  // On a cold badge subscription, read only boards belonging to listed local Commanders.
+  async loadBadgeRoots(server: string, ids: readonly string[], signal: AbortSignal) {
+    const missing = ids.filter(id => rootCommanderId.safeParse(id).success && !this.getState(server, id));
+    if (!missing.length || signal.aborted) return;
+    const names = new Set(await readdir(this.directory).catch(error => {
+      if (isMissing(error)) return [];
+      throw error;
+    }));
+    for (const id of missing) {
+      if (signal.aborted || this.disposed) return;
+      const key = fileName(server, id);
+      if (!names.has(key)) continue;
+      await this.enqueue(key, () => this.load(key, server, id, { readOnly: true, unfinishedOnly: true }));
+    }
+  }
+
   isRootLockHeld() {
     return !!this.lock.getStore()?.active;
   }
@@ -381,14 +397,19 @@ export class SwarmStore {
 
   ensureLoaded(serverId: string, rootCommanderId: string, options: { readOnly?: boolean } = {}): Promise<SwarmRootRuntimeState | null> {
     const key = fileName(serverId, rootCommanderId);
-    return this.enqueue(key, () => this.load(key, serverId, rootCommanderId, options.readOnly));
+    return this.enqueue(key, () => this.load(key, serverId, rootCommanderId, options));
   }
 
-  private async load(key: string, serverId: string, rootCommanderId: string, readOnly = false): Promise<SwarmRootRuntimeState | null> {
+  private async load(
+    key: string, serverId: string, rootCommanderId: string,
+    { readOnly, unfinishedOnly }: { readOnly?: boolean; unfinishedOnly?: boolean } = {},
+  ): Promise<SwarmRootRuntimeState | null> {
     const cached = this.roots.get(key);
     if (cached) return cached;
     const path = join(this.directory, key);
     const snapshot = await readSnapshot(path);
+    if (unfinishedOnly && (!snapshot || snapshot === "corrupt" || snapshot.board.status === "completed" ||
+        snapshot.serverId !== serverId || snapshot.rootCommanderId !== rootCommanderId)) return null;
     const quarantine = path + ".corrupt";
     if (snapshot && snapshot !== "corrupt" && snapshot.serverId === serverId && snapshot.rootCommanderId === rootCommanderId) {
       // A read-only subscription may hydrate a valid replacement before the first Brief scan.

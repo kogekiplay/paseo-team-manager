@@ -6,6 +6,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ComposerTeamControl } from "./client/composer-control.tsx";
+import { createComposerSwarmPill } from "./client/composer-swarm-pill.tsx";
 import { ComposerTeamPill } from "./client/composer-team-pill.tsx";
 import { messages } from "./client/messages.ts";
 import { transformRosterToolCall } from "./client/roster-timeline-model.ts";
@@ -191,23 +192,45 @@ export default function contribute(client: PluginClientContext) {
     target: SwarmRootTarget,
     currentWorkspaceId: string,
     currentWorkspaceLayout: PluginWorkspaceLayout | undefined,
-    openPanelFallback: (id: string) => void,
-    navigation?: {
-      readonly openWorkspace?: (input: {
-        readonly workspaceId: string;
-        readonly focusHost?: boolean;
-      }) => void;
+    options?: {
+      readonly currentAgentId?: string;
+      readonly openCurrentSessionPanel?: (
+        panelId: string,
+        opts: { readonly location: "workspace" },
+      ) => void;
+      readonly openPanelFallback?: (
+        id: string,
+        resolvedTarget?: SwarmRootTarget,
+      ) => void;
+      readonly navigation?: {
+        readonly openWorkspace?: (input: {
+          readonly workspaceId: string;
+          readonly focusHost?: boolean;
+        }) => void;
+      };
     },
   ): void => {
     openSwarmDashboardForRootTarget({
       target,
       currentWorkspaceId,
+      currentAgentId: options?.currentAgentId,
       currentWorkspaceLayout,
-      getWorkspaceLayout: (wsId) => client.workspaceLayout(wsId),
-      openPanelOnClient: (panelId, options) => client.openPanel(panelId, options),
-      openPanelFallback,
-      navigation,
+      getWorkspaceLayout:
+        typeof client.workspaceLayout === "function"
+          ? (wsId) => client.workspaceLayout(wsId)
+          : undefined,
+      openPanelOnClient:
+        typeof client.openPanel === "function"
+          ? (panelId, panelOptions) => client.openPanel(panelId, panelOptions)
+          : undefined,
+      openCurrentSessionPanel: options?.openCurrentSessionPanel,
+      openPanelFallback: options?.openPanelFallback,
+      navigation: options?.navigation,
       panelId: SWARM_DASHBOARD_PANEL_ID,
+      openFailedMessage: client.i18n.t(
+        swarmMessages,
+        "panel.dashboardOpenFailed",
+      ),
     });
   };
 
@@ -243,8 +266,32 @@ export default function contribute(client: PluginClientContext) {
     }
   };
 
+  const BoundComposerSwarmPill = createComposerSwarmPill({
+    workspaceBadgeRegistry,
+    resolveDashboardRootTarget: (workspaceId, agentId, cwd) =>
+      resolveDashboardRootTarget(client.rpc, workspaceId, agentId, cwd),
+    openDashboardForRootTarget: (
+      target,
+      currentWorkspaceId,
+      currentWorkspaceLayout,
+      currentAgentId,
+    ) =>
+      openDashboardForRootTarget(
+        target,
+        currentWorkspaceId,
+        currentWorkspaceLayout,
+        { currentAgentId },
+      ),
+  });
+
   syncDynamicContributions();
   const unsubscribeStore = subscribeSettingsStore(syncDynamicContributions);
+
+  const removeComposerSwarmPillItem = client.addComposerPillItem({
+    id: "composer-swarm-dashboard-pill",
+    title: swarmMessages.message("composerPill.title"),
+    Component: BoundComposerSwarmPill,
+  });
 
   const removeScreen = client.addScreen({
     id: SETTINGS_ID,
@@ -347,13 +394,13 @@ export default function contribute(client: PluginClientContext) {
           client.i18n.t(swarmMessages, "panel.slashDashboardNoRootCommander"),
         );
       }
-      openDashboardForRootTarget(
-        target,
-        workspace.id,
-        workspaceLayout,
-        openPanel,
-        nav,
-      );
+      openDashboardForRootTarget(target, workspace.id, workspaceLayout, {
+        currentAgentId: agent.id,
+        openCurrentSessionPanel: (panelId, opts) => {
+          openPanel(panelId, opts);
+        },
+        navigation: nav,
+      });
     },
   });
 
@@ -481,13 +528,13 @@ export default function contribute(client: PluginClientContext) {
             client.i18n.t(swarmMessages, "panel.slashDashboardNoRootCommander"),
           );
         }
-        openDashboardForRootTarget(
-          target,
-          workspace.id,
-          workspaceLayout,
-          openPanel,
-          nav,
-        );
+        openDashboardForRootTarget(target, workspace.id, workspaceLayout, {
+          currentAgentId: agent.id,
+          openCurrentSessionPanel: (panelId, opts) => {
+            openPanel(panelId, opts);
+          },
+          navigation: nav,
+        });
         return;
       }
 
@@ -665,6 +712,7 @@ export default function contribute(client: PluginClientContext) {
       removeComposerPillItem = null;
       void remover();
     }
+    void removeComposerSwarmPillItem();
     void removeRosterTimelineRenderer();
     void removeRosterTimelineTransformer();
     void removeSlashCommand();

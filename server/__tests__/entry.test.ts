@@ -100,7 +100,8 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state",
-    "team.swarm_board_detail", "team.swarm_updates", "team.swarm_events", "team.swarm_changes", "team.swarm_brief_decide",
+    "team.swarm_board_detail", "team.swarm_updates", "team.swarm_events", "team.swarm_runtime_status",
+    "team.swarm_runtime_status_updates", "team.swarm_changes", "team.swarm_brief_decide",
     "team.workspace_badges", "team.workspace_badges_snapshot", "team.project_teams_list", "team.project_team_preview",
     "team.project_team_export", "team.planning_prepare", "team.planning_validate",
     "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
@@ -871,7 +872,7 @@ for (const mode of ["off", "unscoped", "scoped"]) {
   });
 }
 
-test("Swarm off immediately uses the loading snapshot after warm invalidation and preserves the v0.16.0 prompt bytes", async t => {
+test("Swarm off immediately uses the loading snapshot after warm invalidation and preserves the v0.19.1 commander prompt bytes", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const f = setupSessionTitleEntry();
   t.after(f.dispose);
@@ -898,8 +899,8 @@ test("Swarm off immediately uses the loading snapshot after warm invalidation an
   assert.equal(settled.mock.callCount(), 1);
   const prompt = await pending;
   assert.doesNotMatch(prompt, /codex\/auto\/gpt-6.2-sol|service_tier/);
-  // Captured from cc7ea0f with the same warm and loading snapshots.
-  assert.equal(createHash("sha256").update(prompt).digest("hex"), "2d0595da38545f6dd9df25e29f229454e9ccfb8c0b3d9f417bd1985587786cab");
+  // Captured with the v0.19.1 idle-agent rename rule and the warm-to-loading snapshots above.
+  assert.equal(createHash("sha256").update(prompt).digest("hex"), "97dc874956855953af853d02394c31e84c980391327bf1f9a69de3ec54ac3971");
 });
 
 test("disabling Swarm during a blocked catalog recheck restores the original commander prompt bytes", async t => {

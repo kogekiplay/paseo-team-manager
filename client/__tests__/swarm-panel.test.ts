@@ -16,11 +16,14 @@ import type {
 import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import {
   buildSwarmHierarchyTree,
+  createComposerSwarmPillPressHandler,
+  deriveComposerSwarmPillView,
   deriveSwarmAuthoritativeCapacityView,
   deriveSwarmWatchdogBanner,
   shouldSubscribeSwarmUpdates,
   SWARM_PANEL_SUBTABS,
 } from "../settings-layout-model.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import * as swarmDashboardModelModule from "../swarm-dashboard-model.ts";
 import * as swarmTaskModelModule from "../swarm-task-model.ts";
 import type * as SwarmPanelSectionModule from "../swarm-panel-section.tsx";
@@ -2866,5 +2869,1332 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       assert.match(panelSrc, /\}, \[wakeFeedActive, wakeFeedRunScopeKey\]\);/);
       assert.match(panelSrc, /invokeSwarmRpcWithSignal/);
     }
+  });
+
+  it("v0.19.1 Wave 1C: ComposerSwarmPill visibility, expiry hiding, active-run fallback, running count, and press controller", async () => {
+    const t0 = new Date(2026, 11, 27, 21, 0, 0, 0).getTime();
+    const activeSwarm = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 2,
+      nowMs: t0,
+    });
+    const offSwarm = buildSwarmModeTogglePatch(activeSwarm, false, {
+      nowMs: t0,
+    });
+
+    // 1. Global team mode off -> hidden even if Swarm active & runs exist
+    {
+      const view = deriveComposerSwarmPillView({
+        teamEnabled: false,
+        swarmMode: activeSwarm,
+        badge: {
+          workspaceId: "ws-1",
+          running: 3,
+          attention: 0,
+          activeRuns: 1,
+          drainingRuns: 0,
+          blockedTasks: 0,
+          warnings: 0,
+          errors: 0,
+        },
+        nowMs: t0 + 1_000,
+      });
+      assert.equal(view.visible, false);
+    }
+
+    // 2. Team enabled, Swarm off, no active/draining runs -> hidden
+    {
+      const view = deriveComposerSwarmPillView({
+        teamEnabled: true,
+        swarmMode: offSwarm,
+        badge: null,
+        nowMs: t0 + 1_000,
+      });
+      assert.equal(view.visible, false);
+    }
+
+    // 3. Team enabled, Swarm active, 0 running -> visible with "board" label
+    {
+      const view = deriveComposerSwarmPillView({
+        teamEnabled: true,
+        swarmMode: activeSwarm,
+        badge: null,
+        nowMs: t0 + 1_000,
+      });
+      assert.equal(view.visible, true);
+      assert.equal(view.swarmActive, true);
+      assert.equal(view.labelKind, "board");
+      assert.equal(view.runningCount, 0);
+      assert.equal(view.expiresAt, t0 + 2 * 3_600_000);
+    }
+
+    // 4. Swarm expired & no active/draining runs -> auto-hides
+    {
+      const view = deriveComposerSwarmPillView({
+        teamEnabled: true,
+        swarmMode: activeSwarm,
+        badge: {
+          workspaceId: "ws-1",
+          running: 0,
+          attention: 0,
+          activeRuns: 0,
+          drainingRuns: 0,
+          blockedTasks: 0,
+          warnings: 0,
+          errors: 0,
+        },
+        nowMs: t0 + 2 * 3_600_000,
+      });
+      assert.equal(view.visible, false);
+      assert.equal(view.swarmActive, false);
+    }
+
+    // 5. P1-4 & P2-4: Swarm off/expired BUT workspace has verified swarmRootCommanderIds -> stays visible;
+    // count uses badge.swarmRunning ONLY (never generic badge.running containing non-Swarm agents!)
+    {
+      const nonSwarmRunningOnly = deriveComposerSwarmPillView({
+        teamEnabled: true,
+        swarmMode: offSwarm,
+        badge: {
+          workspaceId: "ws-1",
+          running: 4, // regular team subagents, NOT swarm members
+          swarmRunning: 0,
+          swarmRootCommanderIds: ["cmd-a"],
+          attention: 0,
+          activeRuns: 1,
+          drainingRuns: 0,
+          blockedTasks: 0,
+          warnings: 0,
+          errors: 0,
+        },
+        nowMs: t0 + 1_000,
+      });
+      assert.equal(nonSwarmRunningOnly.visible, true);
+      assert.equal(nonSwarmRunningOnly.labelKind, "board");
+      assert.equal(nonSwarmRunningOnly.runningCount, 0);
+      assert.deepEqual(nonSwarmRunningOnly.verifiedRootCommanderIds, ["cmd-a"]);
+
+      const swarmRunningView = deriveComposerSwarmPillView({
+        teamEnabled: true,
+        swarmMode: offSwarm,
+        badge: {
+          workspaceId: "ws-1",
+          running: 5,
+          swarmRunning: 3,
+          swarmRootCommanderIds: ["cmd-a"],
+          attention: 0,
+          activeRuns: 1,
+          drainingRuns: 0,
+          blockedTasks: 0,
+          warnings: 0,
+          errors: 0,
+        },
+        nowMs: t0 + 1_000,
+      });
+      assert.equal(swarmRunningView.visible, true);
+      assert.equal(swarmRunningView.swarmActive, false);
+      assert.equal(swarmRunningView.hasActiveOrDrainingRun, true);
+      assert.equal(swarmRunningView.labelKind, "running");
+      assert.equal(swarmRunningView.runningCount, 3);
+
+      const drainingView = deriveComposerSwarmPillView({
+        teamEnabled: true,
+        swarmMode: offSwarm,
+        badge: {
+          workspaceId: "ws-1",
+          running: 0,
+          swarmRunning: 0,
+          swarmRootCommanderIds: ["cmd-draining"],
+          attention: 0,
+          activeRuns: 0,
+          drainingRuns: 1,
+          blockedTasks: 0,
+          warnings: 0,
+          errors: 0,
+        },
+        nowMs: t0 + 1_000,
+      });
+      assert.equal(drainingView.visible, true);
+      assert.equal(drainingView.labelKind, "board");
+    }
+
+    // 5b. P1-4: Click routing when Swarm expired uses server-verified swarmRootCommanderIds:
+    // - 1 verified run (cmd-a) when user is in cmd-b or unmanaged session -> directly opens cmd-a (never empty cmd-b!)
+    // - 2 verified runs (cmd-a, cmd-c) when user is in cmd-b -> opens explicit picker via onChooseTarget (never guesses!)
+    {
+      const openedTargets: Array<{ rootCommanderId: string; workspaceId: string | null }> = [];
+      let noRootCalls = 0;
+      const singleVerifiedController = createComposerSwarmPillPressHandler({
+        resolveRootTarget: async () => ({
+          rootCommanderId: "cmd-b",
+          workspaceId: "ws-1",
+        }),
+        getVerifiedRootCommanderIds: () => ["cmd-a"],
+        isSwarmActive: () => false,
+        currentWorkspaceId: "ws-1",
+        openDashboard: (target) => {
+          openedTargets.push(target);
+        },
+        onNoRootCommander: () => {
+          noRootCalls += 1;
+        },
+      });
+      assert.equal(await singleVerifiedController.press(), true);
+      assert.deepEqual(openedTargets, [
+        { rootCommanderId: "cmd-a", workspaceId: "ws-1" },
+      ]);
+      assert.equal(noRootCalls, 0);
+
+      let chosenCandidates: ReadonlyArray<{ rootCommanderId: string; workspaceId: string | null }> = [];
+      const multiVerifiedController = createComposerSwarmPillPressHandler({
+        resolveRootTarget: async () => ({
+          rootCommanderId: "cmd-b",
+          workspaceId: "ws-1",
+        }),
+        getVerifiedRootCommanderIds: () => ["cmd-a", "cmd-c"],
+        isSwarmActive: () => false,
+        currentWorkspaceId: "ws-1",
+        openDashboard: () => {
+          throw new Error("must not guess when multiple verified runs exist");
+        },
+        onChooseTarget: (candidates) => {
+          chosenCandidates = candidates;
+        },
+        onNoRootCommander: () => {
+          throw new Error("must not report missing commander when verified runs exist");
+        },
+      });
+      assert.equal(await multiVerifiedController.press(), true);
+      assert.deepEqual(chosenCandidates, [
+        { rootCommanderId: "cmd-a", workspaceId: "ws-1" },
+        { rootCommanderId: "cmd-c", workspaceId: "ws-1" },
+      ]);
+    }
+
+    // 6. Click handler: opens dashboard + in-flight double-click guard
+    {
+      let resolveCalls = 0;
+      let releaseResolve!: (value: { rootCommanderId: string; workspaceId: string | null } | null) => void;
+      const openedTargets: Array<{ rootCommanderId: string; workspaceId: string | null }> = [];
+      let noRootCalls = 0;
+
+      const controller = createComposerSwarmPillPressHandler({
+        resolveRootTarget: () => {
+          resolveCalls += 1;
+          return new Promise((resolve) => {
+            releaseResolve = resolve;
+          });
+        },
+        openDashboard: (target) => {
+          openedTargets.push(target);
+        },
+        onNoRootCommander: () => {
+          noRootCalls += 1;
+        },
+      });
+
+      const first = controller.press();
+      assert.equal(controller.isInFlight(), true);
+      const second = await controller.press();
+      assert.equal(second, false, "concurrent double-click must be ignored while in-flight");
+      assert.equal(resolveCalls, 1);
+
+      releaseResolve({ rootCommanderId: "cmd-root", workspaceId: "ws-root" });
+      assert.equal(await first, true);
+      assert.equal(controller.isInFlight(), false);
+      assert.deepEqual(openedTargets, [
+        { rootCommanderId: "cmd-root", workspaceId: "ws-root" },
+      ]);
+      assert.equal(noRootCalls, 0);
+    }
+
+    // 7. Click handler: missing root commander triggers friendly toast callback
+    {
+      let noRootCalls = 0;
+      let opened = 0;
+      const controller = createComposerSwarmPillPressHandler({
+        resolveRootTarget: async () => null,
+        openDashboard: () => {
+          opened += 1;
+        },
+        onNoRootCommander: () => {
+          noRootCalls += 1;
+        },
+      });
+      assert.equal(await controller.press(), false);
+      assert.equal(noRootCalls, 1);
+      assert.equal(opened, 0);
+    }
+
+    // 8. Click handler: unmounted guard suppresses callbacks after unmount
+    {
+      let mounted = true;
+      let opened = 0;
+      let noRootCalls = 0;
+      let release!: (value: { rootCommanderId: string; workspaceId: string | null } | null) => void;
+      const controller = createComposerSwarmPillPressHandler({
+        resolveRootTarget: () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        openDashboard: () => {
+          opened += 1;
+        },
+        onNoRootCommander: () => {
+          noRootCalls += 1;
+        },
+        isMounted: () => mounted,
+      });
+      const pending = controller.press();
+      mounted = false;
+      release({ rootCommanderId: "cmd-1", workspaceId: "ws-1" });
+      assert.equal(await pending, false);
+      assert.equal(opened, 0);
+      assert.equal(noRootCalls, 0);
+    }
+
+    // 9. Source compliance: composer-swarm-pill.tsx & index.client.tsx wiring, zero setInterval, zero HTML tags, single-shot expiry wakeup (P2-3)
+    {
+      const pillSrc = fs.readFileSync(
+        path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
+        "utf8",
+      );
+      const indexSrc = fs.readFileSync(
+        path.join(REPO_ROOT, "index.client.tsx"),
+        "utf8",
+      );
+      assert.equal(pillSrc.includes("setInterval"), false);
+      assert.equal(/<(div|span|button|input|svg)\b/i.test(pillSrc), false);
+      assert.match(pillSrc, /createSwarmExpiryWakeupController/);
+      assert.doesNotMatch(pillSrc, /planSwarmCountdownSchedule/);
+      assert.match(pillSrc, /SwarmTargetPickerPopover/);
+      assert.match(pillSrc, /SWARM_TARGET_PICKER_LIST_MAX_HEIGHT/);
+      assert.match(pillSrc, /ScrollView/);
+      assert.match(pillSrc, /ComposerPill/);
+      assert.match(pillSrc, /icon="Zap"/);
+      assert.match(pillSrc, /useToast/);
+      assert.match(pillSrc, /panel\.slashDashboardNoRootCommander/);
+      assert.match(indexSrc, /composer-swarm-dashboard-pill/);
+      assert.match(indexSrc, /createComposerSwarmPill/);
+      assert.match(indexSrc, /removeComposerSwarmPillItem/);
+    }
+  });
+
+  it("v0.19.1 Wave 2B: formats and resolves real session titles in Swarm Dashboard with prefix dedup, disambiguation, and fallback", async () => {
+    const {
+      formatSwarmAgentDisplayTitle,
+      buildSwarmDashboardAgentLabelMap,
+      applySwarmChangesToBoard,
+    } = await import("../swarm-dashboard-model.ts");
+
+    // 1. Prefix deduplication when title begins with [roleId] (case-insensitive)
+    assert.equal(
+      formatSwarmAgentDisplayTitle(
+        "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r2)",
+        "backend",
+      ),
+      "backend · #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r2)",
+    );
+    assert.equal(
+      formatSwarmAgentDisplayTitle(
+        "  [BACKEND]   #2 Swarm: API auth hardening  ",
+        "backend",
+      ),
+      "backend · #2 Swarm: API auth hardening",
+    );
+    // Prefix-only title stays intact without stripping into empty body
+    assert.equal(formatSwarmAgentDisplayTitle("[backend]", "backend"), "[backend]");
+    // Non-matching prefix or plain title stays intact
+    assert.equal(
+      formatSwarmAgentDisplayTitle("#2 Swarm: 修复 DT2W", "backend"),
+      "#2 Swarm: 修复 DT2W",
+    );
+    assert.equal(
+      formatSwarmAgentDisplayTitle("[frontend] UI Polish", "backend"),
+      "[frontend] UI Polish",
+    );
+
+    // 2. buildSwarmDashboardAgentLabelMap prefers real session titles, merges delta map, disambiguates duplicates, and falls back to short ID
+    const baseBoard = {
+      runId: "run-1",
+      rootCommanderId: "cmd-root-1",
+      workspaceId: "ws-1",
+      status: "active",
+      generation: 1,
+      revision: 4,
+      eventSeq: 4,
+      snapshotUpdatedAtMs: 10_000,
+      maxDepth: 2,
+      counts: {
+        pending: 0,
+        reserved: 0,
+        in_progress: 3,
+        blocked: 0,
+        completed: 1,
+        failed: 0,
+        cancelled: 0,
+        total: 4,
+      },
+      tasks: [
+        {
+          taskId: "t-1",
+          title: "Backend fix",
+          roleId: "backend",
+          status: "in_progress",
+          ownerAgentId: "c6ca42aa-1111-4444-8888-11111111c0dd",
+          depth: 1,
+          parentTaskId: null,
+          parentAgentId: "cmd-root-1",
+          dependsOnTaskIds: [],
+          worktreeMode: "worktree",
+          workspaceId: "ws-be-1",
+          updatedAtMs: 9_000,
+          createdAtMs: 8_000,
+          progressPct: 40,
+          blockedReason: null,
+          lastSummary: null,
+        },
+        {
+          taskId: "t-2",
+          title: "Duplicate title A",
+          roleId: "frontend",
+          status: "in_progress",
+          ownerAgentId: "fe111111-1111-4444-8888-11111111aaaa",
+          depth: 1,
+          parentTaskId: null,
+          parentAgentId: "cmd-root-1",
+          dependsOnTaskIds: [],
+          worktreeMode: "shared",
+          workspaceId: "ws-1",
+          updatedAtMs: 9_100,
+          createdAtMs: 8_100,
+          progressPct: 30,
+          blockedReason: null,
+          lastSummary: null,
+        },
+        {
+          taskId: "t-3",
+          title: "Duplicate title B",
+          roleId: "frontend",
+          status: "in_progress",
+          ownerAgentId: "fe222222-1111-4444-8888-11111111bbbb",
+          depth: 1,
+          parentTaskId: null,
+          parentAgentId: "cmd-root-1",
+          dependsOnTaskIds: [],
+          worktreeMode: "shared",
+          workspaceId: "ws-1",
+          updatedAtMs: 9_200,
+          createdAtMs: 8_200,
+          progressPct: 30,
+          blockedReason: null,
+          lastSummary: null,
+        },
+        {
+          taskId: "t-4",
+          title: "Deleted session fallback",
+          roleId: "qa",
+          status: "completed",
+          ownerAgentId: "dead9999-1111-4444-8888-11111111f00d",
+          depth: 1,
+          parentTaskId: null,
+          parentAgentId: "cmd-root-1",
+          dependsOnTaskIds: [],
+          worktreeMode: "shared",
+          workspaceId: "ws-1",
+          updatedAtMs: 9_300,
+          createdAtMs: 8_300,
+          progressPct: 100,
+          blockedReason: null,
+          lastSummary: null,
+        },
+      ],
+      contracts: [],
+      recentMessages: [],
+      anomalies: [],
+      agentTitles: [
+        {
+          agentId: "c6ca42aa-1111-4444-8888-11111111c0dd",
+          title: "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r2)",
+        },
+        {
+          agentId: "fe111111-1111-4444-8888-11111111aaaa",
+          title: "[frontend] 页面适配",
+        },
+        {
+          agentId: "fe222222-1111-4444-8888-11111111bbbb",
+          title: "[frontend] 页面适配",
+        },
+      ],
+    } as unknown as NonNullable<
+      Parameters<typeof buildSwarmDashboardAgentLabelMap>[0]
+    >;
+
+    const overrideMap = new Map<string, string>([
+      [
+        "c6ca42aa-1111-4444-8888-11111111c0dd",
+        "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r3)",
+      ],
+    ]);
+
+    const labels = buildSwarmDashboardAgentLabelMap(baseBoard, [], overrideMap);
+    // Uses delta override + deduplicates [backend] cleanly
+    assert.equal(
+      labels.get("c6ca42aa-1111-4444-8888-11111111c0dd"),
+      "backend · #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r3)",
+    );
+    // Duplicate real session titles stay distinguishable via short ID suffix
+    const feA = labels.get("fe111111-1111-4444-8888-11111111aaaa") ?? "";
+    const feB = labels.get("fe222222-1111-4444-8888-11111111bbbb") ?? "";
+    assert.ok(feA.startsWith("frontend · 页面适配 · "));
+    assert.ok(feB.startsWith("frontend · 页面适配 · "));
+    assert.notEqual(feA, feB);
+    // Missing title safely falls back to role + short ID
+    const qaFallback = labels.get("dead9999-1111-4444-8888-11111111f00d") ?? "";
+    assert.match(qaFallback, /^qa · dead99.*f00d$/);
+
+    // 3. applySwarmChangesToBoard merges incoming delta agentTitles into board.agentTitles
+    const mergedBoard = applySwarmChangesToBoard(baseBoard, {
+      ok: true,
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      eventSeq: 5,
+      evictedThroughSeq: 0,
+      events: [],
+      nextAfterSeq: 5,
+      hasMore: false,
+      needsResync: false,
+      tasks: [],
+      changedSections: ["events"],
+      agentTitles: [
+        {
+          agentId: "dead9999-1111-4444-8888-11111111f00d",
+          title: "[qa] 回归验证",
+        },
+      ],
+    } as Parameters<typeof applySwarmChangesToBoard>[1]);
+    const labelsAfterDelta = buildSwarmDashboardAgentLabelMap(mergedBoard ?? null, []);
+    assert.equal(
+      labelsAfterDelta.get("dead9999-1111-4444-8888-11111111f00d"),
+      "qa · 回归验证",
+    );
+
+    // 4. Source compliance: swarm-dashboard.tsx wires agentTitlesById and truncates owner pills cleanly
+    const dashboardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+    assert.match(dashboardSrc, /snapshot\.agentTitlesById/);
+    assert.match(dashboardSrc, /EMPTY_SWARM_AGENT_TITLES/);
+    assert.match(dashboardSrc, /styles\.taskOwnerWrap/);
+    assert.equal(dashboardSrc.includes("setInterval"), false);
+    assert.equal(/<(div|span|button|input|svg)\b/i.test(dashboardSrc), false);
+  });
+
+  it("v0.19.1 Wave 3B [P2-7]: separates independent non-shrinking disambiguator tags from truncatable session titles across dashboard, task links, collaboration, and event drawer", async () => {
+    const {
+      deduplicateSwarmAgentDisplayPartsMap,
+      buildSwarmDashboardAgentDisplayPartsMap,
+    } = await import("../swarm-dashboard-model.ts");
+
+    const parts = deduplicateSwarmAgentDisplayPartsMap(
+      new Map([
+        ["fe111111-1111-4444-8888-11111111aaaa", "frontend · 超长会话标题测试用于验证单行尾截断时不会裁掉消歧短标识"],
+        ["fe222222-1111-4444-8888-11111111bbbb", "frontend · 超长会话标题测试用于验证单行尾截断时不会裁掉消歧短标识"],
+        ["be999999-1111-4444-8888-11111111cccc", "backend · 唯一标题无需消歧"],
+      ]),
+    );
+    const feA = parts.get("fe111111-1111-4444-8888-11111111aaaa")!;
+    const feB = parts.get("fe222222-1111-4444-8888-11111111bbbb")!;
+    const be = parts.get("be999999-1111-4444-8888-11111111cccc")!;
+    assert.equal(feA.label, "frontend · 超长会话标题测试用于验证单行尾截断时不会裁掉消歧短标识");
+    assert.equal(feB.label, "frontend · 超长会话标题测试用于验证单行尾截断时不会裁掉消歧短标识");
+    assert.ok(feA.disambiguator && feB.disambiguator);
+    assert.notEqual(feA.disambiguator, feB.disambiguator);
+    assert.equal(be.disambiguator, null);
+
+    // buildSwarmDashboardAgentDisplayPartsMap populates parts cleanly from board + agentTitlesById
+    const board = {
+      runId: "run-1",
+      rootCommanderId: "cmd-1",
+      workspaceId: "ws-1",
+      generation: 1,
+      revision: 1,
+      eventSeq: 1,
+      status: "active",
+      tasks: [
+        {
+          taskId: "T-1",
+          title: "Task 1",
+          status: "in_progress",
+          ownerAgentId: "fe111111-1111-4444-8888-11111111aaaa",
+          ownerRoleId: "frontend",
+        },
+        {
+          taskId: "T-2",
+          title: "Task 2",
+          status: "in_progress",
+          ownerAgentId: "fe222222-1111-4444-8888-11111111bbbb",
+          ownerRoleId: "frontend",
+        },
+      ],
+      agreements: [],
+      fileClaims: [],
+      recentMessages: [],
+      agentTitles: [
+        { agentId: "fe111111-1111-4444-8888-11111111aaaa", title: "[frontend] 相同名字" },
+        { agentId: "fe222222-1111-4444-8888-11111111bbbb", title: "[frontend] 相同名字" },
+      ],
+    } as unknown as Parameters<typeof buildSwarmDashboardAgentDisplayPartsMap>[0];
+    const boardParts = buildSwarmDashboardAgentDisplayPartsMap(board, []);
+    assert.equal(boardParts.get("fe111111-1111-4444-8888-11111111aaaa")?.label, "frontend · 相同名字");
+    assert.ok(boardParts.get("fe111111-1111-4444-8888-11111111aaaa")?.disambiguator);
+    assert.notEqual(
+      boardParts.get("fe111111-1111-4444-8888-11111111aaaa")?.disambiguator,
+      boardParts.get("fe222222-1111-4444-8888-11111111bbbb")?.disambiguator,
+    );
+
+    // Source verification: all 3 leaf display components enforce shrink/minWidth/ellipsizeMode & flexShrink: 0 on disambiguator,
+    // and swarm-dashboard.tsx wires buildSwarmDashboardAgentDisplayPartsMap to them
+    for (const filename of [
+      "swarm-task-links.tsx",
+      "swarm-collaboration.tsx",
+      "swarm-event-drawer.tsx",
+    ]) {
+      const src = fs.readFileSync(path.join(REPO_ROOT, "client", filename), "utf8");
+      assert.equal(src.includes("setInterval"), false, `${filename} must not use setInterval`);
+      assert.equal(/<(div|span|button|input|svg)\b/i.test(src), false, `${filename} must not use HTML/SVG tags`);
+      assert.match(src, /ellipsizeMode="tail"/, `${filename} must ellipsize long titles`);
+      assert.match(src, /flexShrink:\s*0/, `${filename} must keep disambiguator non-shrinking`);
+    }
+    const dashSrc = fs.readFileSync(path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"), "utf8");
+    assert.match(dashSrc, /buildSwarmDashboardAgentDisplayPartsMap/);
+    assert.match(dashSrc, /agentDisplayPartsById/);
+    assert.match(dashSrc, /ownerDisambiguator/);
+  });
+
+  it("v0.19.1 Wave 4B [P1-1]: ComposerSwarmPill re-evaluates live expiry, badge roots, and context after RPC settles", async () => {
+    const { createComposerSwarmPillPressHandler } = await import(
+      "../settings-layout-model.ts"
+    );
+
+    // Scenario A: Clicked before expiry; while RPC is in flight, Swarm expires AND only root A is draining,
+    // while stale RPC resolves with root B. MUST NOT open wrong dashboard B; routes to live draining root A.
+    {
+      let liveView = {
+        visible: true,
+        swarmActive: true,
+        runningCount: 1,
+        hasActiveOrDrainingRuns: true,
+        verifiedRootCommanderIds: ["cmd-A", "cmd-B"] as readonly string[],
+      };
+      const opened: Array<{ rootCommanderId: string; workspaceId: string | null }> = [];
+      const pickerCalls: Array<
+        readonly { rootCommanderId: string; workspaceId: string | null }[]
+      > = [];
+      let noRootCalls = 0;
+      let releaseRpc!: (v: { rootCommanderId: string; workspaceId: string | null } | null) => void;
+
+      const controller = createComposerSwarmPillPressHandler({
+        resolveRootTarget: () =>
+          new Promise((resolve) => {
+            releaseRpc = resolve;
+          }),
+        openDashboard: (target) => {
+          opened.push(target);
+        },
+        onNoRootCommander: () => {
+          noRootCalls += 1;
+        },
+        onChooseTarget: (candidates) => {
+          pickerCalls.push(candidates);
+        },
+        getLivePillView: () => liveView,
+        currentWorkspaceId: "ws-1",
+      });
+
+      const pending = controller.press();
+      // Swarm expires mid-RPC; only cmd-A is still draining
+      liveView = {
+        visible: true,
+        swarmActive: false,
+        runningCount: 1,
+        hasActiveOrDrainingRuns: true,
+        verifiedRootCommanderIds: ["cmd-A"],
+      };
+      releaseRpc({ rootCommanderId: "cmd-B", workspaceId: "ws-1" });
+      assert.equal(await pending, true);
+      assert.deepEqual(opened, [{ rootCommanderId: "cmd-A", workspaceId: "ws-1" }]);
+      assert.equal(pickerCalls.length, 0);
+      assert.equal(noRootCalls, 0);
+    }
+
+    // Scenario B: Swarm expires AND draining runs drop to 0 while RPC is in flight -> pill now hidden -> cancel jump
+    {
+      let liveView = {
+        visible: true,
+        swarmActive: true,
+        runningCount: 0,
+        hasActiveOrDrainingRuns: false,
+        verifiedRootCommanderIds: [] as readonly string[],
+      };
+      let opened = 0;
+      let noRootCalls = 0;
+      let releaseRpc!: (v: { rootCommanderId: string; workspaceId: string | null } | null) => void;
+
+      const controller = createComposerSwarmPillPressHandler({
+        resolveRootTarget: () =>
+          new Promise((resolve) => {
+            releaseRpc = resolve;
+          }),
+        openDashboard: () => {
+          opened += 1;
+        },
+        onNoRootCommander: () => {
+          noRootCalls += 1;
+        },
+        getLivePillView: () => liveView,
+      });
+
+      const pending = controller.press();
+      liveView = {
+        visible: false,
+        swarmActive: false,
+        runningCount: 0,
+        hasActiveOrDrainingRuns: false,
+        verifiedRootCommanderIds: [],
+      };
+      releaseRpc({ rootCommanderId: "cmd-B", workspaceId: "ws-1" });
+      assert.equal(await pending, false);
+      assert.equal(opened, 0);
+      assert.equal(noRootCalls, 0);
+    }
+
+    // Scenario C: Active workspace/agent changes while RPC is in flight -> stale context cancels jump
+    {
+      let contextStale = false;
+      let opened = 0;
+      let releaseRpc!: (v: { rootCommanderId: string; workspaceId: string | null } | null) => void;
+
+      const controller = createComposerSwarmPillPressHandler({
+        resolveRootTarget: () =>
+          new Promise((resolve) => {
+            releaseRpc = resolve;
+          }),
+        openDashboard: () => {
+          opened += 1;
+        },
+        onNoRootCommander: () => {},
+        isContextStale: () => contextStale,
+      });
+
+      const pending = controller.press();
+      contextStale = true;
+      releaseRpc({ rootCommanderId: "cmd-A", workspaceId: "ws-1" });
+      assert.equal(await pending, false);
+      assert.equal(opened, 0);
+    }
+  });
+
+  it("v0.19.1 Wave 4B [P2-3]: SwarmTargetPickerPopover constrains 32-candidate list inside bounded RN ScrollView", async () => {
+    const pillSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
+      "utf8",
+    );
+    const maxHeightMatch = pillSrc.match(
+      /SWARM_TARGET_PICKER_LIST_MAX_HEIGHT\s*=\s*(\d+)/,
+    );
+    assert.ok(maxHeightMatch, "SWARM_TARGET_PICKER_LIST_MAX_HEIGHT must be defined");
+    const maxHeight = Number(maxHeightMatch[1]);
+    assert.ok(
+      maxHeight > 0 && maxHeight <= 340,
+      `Picker ScrollView maxHeight (${maxHeight}) must leave headroom inside host 440px popover`,
+    );
+    assert.match(pillSrc, /<ScrollView[\s\S]*style=\{styles\.listScroll\}[\s\S]*nestedScrollEnabled/);
+    assert.match(pillSrc, /maxHeight:\s*SWARM_TARGET_PICKER_LIST_MAX_HEIGHT/);
+  });
+
+  it("v0.19.1 Wave 4B [P2-8]: event drawer prioritizes actorAgentId real title and disambiguator over actorRoleId, and panel section seeds agentTitles", async () => {
+    const {
+      buildSwarmDashboardAgentDisplayPartsMap,
+      resolveSwarmEventActorDisplay,
+    } = await import("../swarm-dashboard-model.ts");
+
+    const board = {
+      runId: "run-1",
+      rootCommanderId: "cmd-1",
+      workspaceId: "ws-1",
+      generation: 1,
+      revision: 1,
+      eventSeq: 2,
+      status: "active",
+      tasks: [
+        {
+          taskId: "T-1",
+          title: "UI A",
+          status: "in_progress",
+          ownerAgentId: "fe111111-1111-4444-8888-11111111aaaa",
+          ownerRoleId: "frontend",
+        },
+        {
+          taskId: "T-2",
+          title: "UI B",
+          status: "in_progress",
+          ownerAgentId: "fe222222-1111-4444-8888-11111111bbbb",
+          ownerRoleId: "frontend",
+        },
+      ],
+      agreements: [],
+      fileClaims: [],
+      recentMessages: [],
+      agentTitles: [
+        { agentId: "fe111111-1111-4444-8888-11111111aaaa", title: "[frontend] 页面适配" },
+        { agentId: "fe222222-1111-4444-8888-11111111bbbb", title: "[frontend] 页面适配" },
+      ],
+    } as unknown as Parameters<typeof buildSwarmDashboardAgentDisplayPartsMap>[0];
+
+    const partsMap = buildSwarmDashboardAgentDisplayPartsMap(board, []);
+
+    // Event carrying BOTH actorAgentId and actorRoleId MUST resolve real title + disambiguator (NOT hide behind actorRoleId!)
+    const actorA = resolveSwarmEventActorDisplay(
+      {
+        actorAgentId: "fe111111-1111-4444-8888-11111111aaaa",
+        actorRoleId: "frontend",
+      },
+      partsMap,
+    );
+    const actorB = resolveSwarmEventActorDisplay(
+      {
+        actorAgentId: "fe222222-1111-4444-8888-11111111bbbb",
+        actorRoleId: "frontend",
+      },
+      partsMap,
+    );
+    assert.equal(actorA.label, "frontend · 页面适配");
+    assert.equal(actorB.label, "frontend · 页面适配");
+    assert.ok(actorA.disambiguator && actorB.disambiguator);
+    assert.notEqual(actorA.disambiguator, actorB.disambiguator);
+
+    // Event without actorAgentId falls back cleanly to actorRoleId
+    const roleOnly = resolveSwarmEventActorDisplay(
+      { actorRoleId: "reviewer" },
+      partsMap,
+    );
+    assert.equal(roleOnly.label, "reviewer");
+    assert.equal(roleOnly.disambiguator, null);
+
+    // Event without actorAgentId/actorRoleId falls back to ownerAgentId (with real title + disambiguator)
+    const ownerFallback = resolveSwarmEventActorDisplay(
+      {
+        ownerAgentId: "fe111111-1111-4444-8888-11111111aaaa",
+      },
+      partsMap,
+    );
+    assert.equal(ownerFallback.label, "frontend · 页面适配");
+    assert.equal(ownerFallback.disambiguator, actorA.disambiguator);
+
+    const drawerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-event-drawer.tsx"),
+      "utf8",
+    );
+    assert.match(drawerSrc, /resolveSwarmEventActorDisplay/);
+
+    const panelSectionSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
+      "utf8",
+    );
+    assert.match(panelSectionSrc, /board\?\.agentTitles/);
+  });
+
+  it("v0.19.1 Wave 5B [R3-2-P2-3]: multi-root Composer picker rechecks live state on select, refreshing remaining candidates or closing when all runs ended", async () => {
+    const {
+      deriveComposerSwarmPillView,
+      resolveComposerSwarmPickerSelection,
+    } = await import("../settings-layout-model.ts");
+
+    const nowMs = 1_700_000_000_000;
+    const inactiveSwarmMode = {
+      enabled: false,
+      providers: [] as string[],
+      providerPolicy: "filter" as const,
+      maxDepth: 2 as const,
+      concurrencyMode: "multiplier" as const,
+      multiplier: 4,
+      targetConcurrency: 16,
+      durationHours: 24 as const,
+      activatedAt: null,
+      expiresAt: null,
+    };
+
+    // Popover initially opened with [root-A, root-B].
+    // Scenario 1: root-A finishes while root-B is still draining -> clicking root-A MUST NOT navigate;
+    // returns "refresh" with only [root-B] so the picker updates in place.
+    const liveViewOnlyB = deriveComposerSwarmPillView({
+      teamEnabled: true,
+      swarmMode: inactiveSwarmMode,
+      badge: {
+        workspaceId: "ws-1",
+        activeRuns: 0,
+        drainingRuns: 1,
+        swarmRunning: 0,
+        swarmRootCommanderIds: ["root-B"],
+      } as unknown as Parameters<typeof deriveComposerSwarmPillView>[0]["badge"],
+      nowMs,
+    });
+    const clickEndedA = resolveComposerSwarmPickerSelection({
+      selected: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+      liveView: liveViewOnlyB,
+      currentWorkspaceId: "ws-1",
+    });
+    assert.deepEqual(clickEndedA, {
+      action: "refresh",
+      candidates: [{ rootCommanderId: "root-B", workspaceId: "ws-1" }],
+    });
+
+    // Clicking the still-draining root-B navigates cleanly
+    const clickDrainingB = resolveComposerSwarmPickerSelection({
+      selected: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+      liveView: liveViewOnlyB,
+      currentWorkspaceId: "ws-1",
+    });
+    assert.deepEqual(clickDrainingB, {
+      action: "open",
+      target: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+    });
+
+    // Scenario 2: BOTH root-A and root-B finish -> clicking root-A MUST NOT navigate and closes picker
+    const liveViewAllEnded = deriveComposerSwarmPillView({
+      teamEnabled: true,
+      swarmMode: inactiveSwarmMode,
+      badge: {
+        workspaceId: "ws-1",
+        activeRuns: 0,
+        drainingRuns: 0,
+        swarmRunning: 0,
+        swarmRootCommanderIds: [],
+      } as unknown as Parameters<typeof deriveComposerSwarmPillView>[0]["badge"],
+      nowMs,
+    });
+    const clickAfterAllEnded = resolveComposerSwarmPickerSelection({
+      selected: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+      liveView: liveViewAllEnded,
+      currentWorkspaceId: "ws-1",
+    });
+    assert.deepEqual(clickAfterAllEnded, { action: "close" });
+
+    // Scenario 3 (Wave 6B R4-2-P2 (3)): Even while Swarm is actively enabled, clicking a root
+    // that is NO LONGER in live verifiedRootCommanderIds MUST NOT bypass validation!
+    // 3a: root-A ended while root-B is still active/draining -> refreshes picker to only [root-B]
+    const liveViewActiveSwarmOnlyB = deriveComposerSwarmPillView({
+      teamEnabled: true,
+      swarmMode: {
+        ...inactiveSwarmMode,
+        enabled: true,
+        activatedAt: nowMs - 1_000,
+        expiresAt: nowMs + 60_000,
+      },
+      badge: {
+        workspaceId: "ws-1",
+        activeRuns: 0,
+        drainingRuns: 1,
+        swarmRunning: 0,
+        swarmRootCommanderIds: ["root-B"],
+      } as unknown as Parameters<typeof deriveComposerSwarmPillView>[0]["badge"],
+      nowMs,
+    });
+    const clickEndedAWhileSwarmActive = resolveComposerSwarmPickerSelection({
+      selected: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+      liveView: liveViewActiveSwarmOnlyB,
+      currentWorkspaceId: "ws-1",
+    });
+    assert.deepEqual(clickEndedAWhileSwarmActive, {
+      action: "refresh",
+      candidates: [{ rootCommanderId: "root-B", workspaceId: "ws-1" }],
+    });
+
+    // Clicking root-B (which IS in verifiedRootCommanderIds) opens cleanly
+    const clickValidBWhileSwarmActive = resolveComposerSwarmPickerSelection({
+      selected: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+      liveView: liveViewActiveSwarmOnlyB,
+      currentWorkspaceId: "ws-1",
+    });
+    assert.deepEqual(clickValidBWhileSwarmActive, {
+      action: "open",
+      target: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+    });
+
+    // 3b: Swarm is actively enabled, but ALL runs finished (verifiedRootCommanderIds empty) -> closes picker without navigating
+    const liveViewActiveSwarmNone = deriveComposerSwarmPillView({
+      teamEnabled: true,
+      swarmMode: {
+        ...inactiveSwarmMode,
+        enabled: true,
+        activatedAt: nowMs - 1_000,
+        expiresAt: nowMs + 60_000,
+      },
+      badge: {
+        workspaceId: "ws-1",
+        activeRuns: 0,
+        drainingRuns: 0,
+        swarmRunning: 0,
+        swarmRootCommanderIds: [],
+      } as unknown as Parameters<typeof deriveComposerSwarmPillView>[0]["badge"],
+      nowMs,
+    });
+    const clickEndedAWhenAllFinishedActiveSwarm = resolveComposerSwarmPickerSelection({
+      selected: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+      liveView: liveViewActiveSwarmNone,
+      currentWorkspaceId: "ws-1",
+    });
+    assert.deepEqual(clickEndedAWhenAllFinishedActiveSwarm, { action: "close" });
+
+    // Source verification: SwarmTargetPickerPopover re-reads live state and keeps bounded ScrollView
+    const pillSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
+      "utf8",
+    );
+    assert.match(pillSrc, /resolveComposerSwarmPickerSelection/);
+    assert.match(pillSrc, /readLivePillView/);
+    assert.match(pillSrc, /setActiveCandidates\(decision\.candidates\)/);
+    assert.match(pillSrc, /<ScrollView[\s\S]*style=\{styles\.listScroll\}[\s\S]*nestedScrollEnabled/);
+    assert.match(pillSrc, /SWARM_TARGET_PICKER_LIST_MAX_HEIGHT\s*=\s*320/);
+  });
+
+  it("v0.19.1 Wave 5B [R3-2-P2-7]: SwarmActivityController full reload catch-up applies agentTitles writes and removedAgentTitleIds deletions in page order across board and historical events", async () => {
+    const { SwarmActivityController } = await import("../swarm-activity-store.ts");
+    const {
+      buildSwarmDashboardAgentDisplayPartsMap,
+      resolveSwarmEventActorDisplay,
+    } = await import("../swarm-dashboard-model.ts");
+
+    const baseTask = {
+      taskId: "t-1",
+      parentTaskId: null,
+      roleId: "backend",
+      title: "Fix catch-up titles",
+      status: "in_progress" as const,
+      isolation: "inherit" as const,
+      ownerAgentId: "agent-keep-1111",
+      ownerRoleId: "backend",
+      workspaceId: "ws-1",
+      ownerWorkspaceId: "ws-1",
+      ownerNavigable: true,
+      attempt: 1,
+      dependsOn: [],
+      waitingOn: null,
+      waitingRefs: [],
+      blockerSummary: null,
+      needsContractReview: false,
+      claimCount: 0,
+      reviewSummary: null,
+      branchName: null,
+      allowLeadSpawn: false,
+      integrationStatus: "none" as const,
+      updatedAtMs: 1_700_000_000_000,
+      version: 1,
+    };
+
+    const makeBoard = (
+      revision: number,
+      eventSeq: number,
+      agentTitles: readonly { readonly agentId: string; readonly title: string }[],
+      agentTitlesAuthoritative = true,
+    ) =>
+      ({
+        runId: "run-catchup-1",
+        generation: 1,
+        status: "active" as const,
+        revision,
+        eventSeq,
+        evictedThroughSeq: 0,
+        maxDepth: 2,
+        snapshotUpdatedAtMs: 1_700_000_000_000 + revision * 1_000,
+        authoritativeCapacity: {
+          totalCap: 4,
+          totalRunning: 1,
+          totalStandby: 0,
+          totalReserved: 0,
+          totalPendingWakeup: 0,
+          totalAvailableSlots: 3,
+          capacityKnown: true,
+          overSubscribedBy: 0,
+          byRole: {},
+        },
+        watchdog: {
+          evaluatedAtMs: 1_700_000_000_000,
+          warnings: [],
+          warningCount: 0,
+          errorCount: 0,
+          nextDeadlineMs: null,
+          bottleneckReason: "none" as const,
+          recommendedAction: "none" as const,
+        },
+        counts: {
+          total: 1,
+          pending: 0,
+          claimed: 0,
+          inProgress: 1,
+          blocked: 0,
+          done: 0,
+          failed: 0,
+          cancelled: 0,
+        },
+        tasks: [baseTask],
+        contracts: [],
+        fileClaims: [],
+        recentMessages: [],
+        brief: null,
+        agentTitles,
+        agentTitlesAuthoritative,
+      }) as unknown as Awaited<
+        ReturnType<
+          ConstructorParameters<typeof SwarmActivityController>[0]["transport"]["getBoardDetail"]
+        >
+      >["board"];
+
+    let fullLoadCall = 0;
+    const changeCalls: number[] = [];
+
+    const controller = new SwarmActivityController({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-root-1",
+      transport: {
+        getBoardDetail: async () => {
+          fullLoadCall += 1;
+          if (fullLoadCall === 1) {
+            // Initial load at rev 1 with agent-old, agent-keep, and agent-history-only
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard(1, 2, [
+                { agentId: "agent-old-0000", title: "[backend] Stale Deleted Title" },
+                { agentId: "agent-keep-1111", title: "[backend] Keep Title" },
+                { agentId: "agent-hist-9999", title: "[qa] Retained Older Actor" },
+              ]),
+            };
+          }
+          // Second full load: getBoardDetail returns rev 1 baseline BEFORE catch-up to rev 3
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard(1, 2, [
+              { agentId: "agent-old-0000", title: "[backend] Stale Deleted Title" },
+              { agentId: "agent-keep-1111", title: "[backend] Keep Title" },
+            ]),
+          };
+        },
+        getEvents: async () => {
+          if (fullLoadCall === 1) {
+            return {
+              ok: true,
+              runId: "run-catchup-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 2,
+              evictedThroughSeq: 0,
+              events: [
+                {
+                  seq: 1,
+                  atMs: 1_700_000_000_100,
+                  kind: "task_created" as const,
+                  runId: "run-catchup-1",
+                  generation: 1,
+                  revision: 1,
+                  taskId: "t-1",
+                  actorAgentId: "agent-hist-9999",
+                  actorRoleId: "qa",
+                  summary: "Older page actor created task",
+                },
+                {
+                  seq: 2,
+                  atMs: 1_700_000_000_200,
+                  kind: "claimed" as const,
+                  runId: "run-catchup-1",
+                  generation: 1,
+                  revision: 1,
+                  taskId: "t-1",
+                  actorAgentId: "agent-old-0000",
+                  actorRoleId: "backend",
+                  summary: "Old agent claimed task",
+                },
+              ],
+              hasMore: false,
+              nextBeforeSeq: null,
+              nextAfterSeq: 2,
+              needsResync: false,
+            };
+          }
+          // Second full load: getEvents reports revision 3 / eventSeq 4 -> triggers catch-up loop!
+          return {
+            ok: true,
+            runId: "run-catchup-1",
+            generation: 1,
+            revision: 3,
+            eventSeq: 4,
+            evictedThroughSeq: 0,
+            events: [
+              {
+                seq: 2,
+                atMs: 1_700_000_000_200,
+                kind: "claimed" as const,
+                runId: "run-catchup-1",
+                generation: 1,
+                revision: 1,
+                taskId: "t-1",
+                actorAgentId: "agent-old-0000",
+                actorRoleId: "backend",
+                summary: "Old agent claimed task",
+              },
+            ],
+            hasMore: false,
+            nextBeforeSeq: null,
+            nextAfterSeq: 2,
+            needsResync: false,
+          };
+        },
+        getChanges: async (input) => {
+          changeCalls.push(input.afterSeq);
+          if (input.afterSeq === 2) {
+            // Catch-up page 1 (rev 1 -> rev 2): removes agent-old, writes agent-temp & agent-new
+            return {
+              ok: true,
+              runId: "run-catchup-1",
+              generation: 1,
+              revision: 2,
+              eventSeq: 4,
+              evictedThroughSeq: 0,
+              events: [
+                {
+                  seq: 3,
+                  atMs: 1_700_000_000_300,
+                  kind: "reassigned" as const,
+                  runId: "run-catchup-1",
+                  generation: 1,
+                  revision: 2,
+                  taskId: "t-1",
+                  actorAgentId: "agent-new-2222",
+                  actorRoleId: "backend",
+                  summary: "Reassigned during catch-up page 1",
+                },
+              ],
+              nextAfterSeq: 3,
+              hasMore: true,
+              needsResync: false,
+              tasks: [baseTask],
+              changedSections: ["tasks", "events"],
+              agentTitles: [
+                { agentId: "agent-temp-3333", title: "[backend] Temp V1" },
+                { agentId: "agent-new-2222", title: "[backend] Fresh Worker" },
+              ],
+              removedAgentTitleIds: ["agent-old-0000"],
+            } as unknown as Awaited<
+              ReturnType<
+                ConstructorParameters<typeof SwarmActivityController>[0]["transport"]["getChanges"]
+              >
+            >;
+          }
+          // Catch-up page 2 (rev 2 -> rev 3): deletes agent-temp written in page 1, updates agent-keep
+          return {
+            ok: true,
+            runId: "run-catchup-1",
+            generation: 1,
+            revision: 3,
+            eventSeq: 4,
+            evictedThroughSeq: 0,
+            events: [
+              {
+                seq: 4,
+                atMs: 1_700_000_000_400,
+                kind: "status_changed" as const,
+                runId: "run-catchup-1",
+                generation: 1,
+                revision: 3,
+                taskId: "t-1",
+                actorAgentId: "agent-keep-1111",
+                actorRoleId: "backend",
+                summary: "Completed catch-up page 2",
+              },
+            ],
+            nextAfterSeq: 4,
+            hasMore: false,
+            needsResync: false,
+            tasks: [baseTask],
+            changedSections: ["tasks", "events"],
+            agentTitles: [
+              { agentId: "agent-keep-1111", title: "[backend] Keep Updated" },
+            ],
+            removedAgentTitleIds: ["agent-temp-3333"],
+          } as unknown as Awaited<
+            ReturnType<
+              ConstructorParameters<typeof SwarmActivityController>[0]["transport"]["getChanges"]
+            >
+          >;
+        },
+        subscribeUpdates: () => () => {},
+      },
+    });
+
+    await controller.refreshFull();
+    assert.equal(
+      controller.getSnapshot().agentTitlesById.get("agent-old-0000"),
+      "[backend] Stale Deleted Title",
+    );
+
+    // Trigger same-run full reload with 2-page catch-up
+    await controller.refreshFull();
+    const snap = controller.getSnapshot();
+
+    assert.deepEqual(changeCalls, [2, 3]);
+    assert.equal(snap.board?.revision, 3);
+    assert.equal(
+      snap.agentTitlesById.has("agent-old-0000"),
+      false,
+      "agent-old deleted in catch-up page 1 MUST be purged from snapshot.agentTitlesById even when still referenced by retained historical events",
+    );
+    assert.equal(
+      snap.agentTitlesById.has("agent-temp-3333"),
+      false,
+      "agent-temp added in catch-up page 1 and deleted in page 2 MUST be absent after ordered reconciliation",
+    );
+    assert.equal(
+      snap.agentTitlesById.get("agent-new-2222"),
+      "[backend] Fresh Worker",
+    );
+    assert.equal(
+      snap.agentTitlesById.get("agent-keep-1111"),
+      "[backend] Keep Updated",
+    );
+    assert.equal(
+      snap.agentTitlesById.get("agent-hist-9999"),
+      "[qa] Retained Older Actor",
+      "Older history-page actor title NOT in removedAgentTitleIds MUST stay protected",
+    );
+
+    // Verify board.agentTitles also dropped agent-old and agent-temp
+    const boardTitleIds = new Set(
+      (
+        (snap.board as unknown as { agentTitles?: readonly { agentId: string }[] })
+          ?.agentTitles ?? []
+      ).map((e) => e.agentId),
+    );
+    assert.equal(boardTitleIds.has("agent-old-0000"), false);
+    assert.equal(boardTitleIds.has("agent-temp-3333"), false);
+    assert.equal(boardTitleIds.has("agent-new-2222"), true);
+
+    // Verify historical event actor display for agent-old NO LONGER renders the deleted stale title
+    const displayParts = buildSwarmDashboardAgentDisplayPartsMap(
+      snap.board,
+      snap.events,
+      snap.agentTitlesById,
+    );
+    const oldEvent = snap.events.find((ev) => ev.actorAgentId === "agent-old-0000");
+    assert.ok(oldEvent);
+    const oldActorDisplay = resolveSwarmEventActorDisplay(oldEvent, displayParts);
+    assert.ok(
+      !oldActorDisplay.label?.includes("Stale Deleted Title"),
+      `Historical event must not display deleted title, got: ${oldActorDisplay.label}`,
+    );
+
+    controller.dispose();
   });
 });

@@ -195,6 +195,7 @@ export function SwarmTaskDependencyBadges({
 export interface SwarmTaskOwnerLinkProps {
   readonly task: WorkspaceSwarmTaskSummary;
   readonly ownerLabel: string;
+  readonly ownerDisambiguator?: string | null;
   readonly currentWorkspaceId: string;
   readonly navigation: SwarmNavigationCapabilities;
   readonly theme: PluginTheme;
@@ -204,12 +205,16 @@ export interface SwarmTaskOwnerLinkProps {
 export function SwarmTaskOwnerLink({
   task,
   ownerLabel,
+  ownerDisambiguator,
   currentWorkspaceId,
   navigation,
   theme,
   onToast,
 }: SwarmTaskOwnerLinkProps) {
   const { t } = useTranslation(swarmMessages);
+  const fullOwnerLabel = ownerDisambiguator
+    ? `${ownerLabel} · ${ownerDisambiguator}`
+    : ownerLabel;
   const crossWorkspace = isCrossWorkspaceOwner({
     ownerWorkspaceId: task.ownerWorkspaceId,
     fallbackWorkspaceId: task.workspaceId,
@@ -233,17 +238,28 @@ export function SwarmTaskOwnerLink({
             ? `${theme.colors.accent}14`
             : theme.colors.surface0,
           opacity: navigable ? 1 : 0.72,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         },
         text: {
           color: navigable ? theme.colors.accent : theme.colors.foregroundMuted,
           fontSize: 11,
           fontWeight: "600",
           flexShrink: 1,
+          minWidth: 0,
+        },
+        disambiguatorTag: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10,
+          fontWeight: "600",
+          flexShrink: 0,
         },
         crossTag: {
           color: theme.colors.statusWarning,
           fontSize: 10,
           fontWeight: "600",
+          flexShrink: 0,
         },
       }),
     [theme, navigable],
@@ -269,7 +285,7 @@ export function SwarmTaskOwnerLink({
       if (result.degradedToWorkspace) {
         onToast?.(
           t("panel.ownerNavigationWorkspaceFallbackToast", {
-            owner: ownerLabel,
+            owner: fullOwnerLabel,
           }),
         );
       }
@@ -277,13 +293,13 @@ export function SwarmTaskOwnerLink({
     }
 
     if (result.reason === "not_navigable") {
-      onToast?.(t("panel.ownerNotNavigableToast", { owner: ownerLabel }));
+      onToast?.(t("panel.ownerNotNavigableToast", { owner: fullOwnerLabel }));
     } else if (result.reason === "navigation_unavailable") {
       onToast?.(t("panel.ownerNavigationUnavailableToast"));
     } else if (result.reason === "error") {
       onToast?.(
         t("panel.ownerNavigationFailedToast", {
-          owner: ownerLabel,
+          owner: fullOwnerLabel,
           error: result.detail ?? "unknown error",
         }),
       );
@@ -293,7 +309,7 @@ export function SwarmTaskOwnerLink({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={t("panel.jumpToOwnerHint", { owner: ownerLabel })}
+      accessibilityLabel={t("panel.jumpToOwnerHint", { owner: fullOwnerLabel })}
       onPress={handlePress}
       style={styles.btn}
     >
@@ -302,11 +318,16 @@ export function SwarmTaskOwnerLink({
         size={11}
         color={navigable ? theme.colors.accent : theme.colors.foregroundMuted}
       />
-      <Text numberOfLines={1} style={styles.text}>
+      <Text numberOfLines={1} ellipsizeMode="tail" style={styles.text}>
         {ownerLabel}
       </Text>
+      {ownerDisambiguator ? (
+        <Text numberOfLines={1} style={styles.disambiguatorTag}>
+          {ownerDisambiguator}
+        </Text>
+      ) : null}
       {crossWorkspace ? (
-        <Text style={styles.crossTag}>
+        <Text numberOfLines={1} style={styles.crossTag}>
           {t("panel.ownerExternalWorkspaceBadge")}
         </Text>
       ) : null}

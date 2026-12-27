@@ -2,11 +2,12 @@
   "panel": {
     "openDashboardAction": "打开仪表盘",
     "openDashboardFailed": "无法在当前工作区打开 Swarm 仪表盘。",
+    "dashboardOpenFailed": "无法从当前会话打开团队指挥的 Swarm 看板。",
     "dashboardTitle": "Swarm 仪表盘",
     "commandCenterOpenDashboard": "团队：打开 Swarm 仪表盘",
     "slashDashboardOpened": "已打开 Swarm 仪表盘。",
     "slashDashboardMissingAgent": "请先打开一个智能体会话，再启动 Swarm 仪表盘。",
-    "slashDashboardNoRootCommander": "无法为当前会话解析对应的 Swarm 根指挥。",
+    "slashDashboardNoRootCommander": "当前会话未关联到活跃的团队指挥，无法打开 Swarm 看板。",
     "waitingRefsLabel": "依赖项",
     "dependencyTaskPrefix": "任务",
     "dependencyContractPrefix": "契约",
@@ -48,8 +49,8 @@
     "retryAction": "重试",
     "emptyTitle": "暂无活跃 Swarm 运行",
     "emptyBody": "当该指挥启动 Swarm 运行后，任务看板、协作契约、文件认领与实时事件流将在此呈现。",
-    "unresolvedRootTitle": "无法解析 Swarm 根指挥",
-    "unresolvedRootBody": "当前会话未关联到可识别的 Swarm 根指挥。请从指挥会话或活跃 Swarm 成员会话打开仪表盘。",
+    "unresolvedRootTitle": "未关联到团队指挥",
+    "unresolvedRootBody": "当前会话未关联到可识别的团队指挥。请从指挥会话或活跃的 Swarm 成员会话打开看板。",
     "statusActive": "运行中",
     "statusDraining": "收尾中",
     "statusCompleted": "已完成",
@@ -109,8 +110,8 @@
     "allKindsFilter": "全部类型",
     "taskFilterBanner": "仅查看任务 {{taskId}}",
     "clearTaskFilterAction": "清除筛选",
-    "evictedNotice": "序号 #{{seq}} 及更早的历史事件已从日志缓冲中淘汰。",
-    "needsResyncNotice": "事件流落后于日志窗口，请执行全量同步以恢复一致状态。",
+    "evictedNotice": "序号 #{{seq}} 及更早的历史记录已自动清理。",
+    "needsResyncNotice": "活动流已落后，请点击全量同步以恢复最新状态。",
     "resyncNowAction": "立即同步",
     "loadOlderAction": "加载更早事件",
     "loadingOlderAction": "加载中...",
@@ -204,5 +205,14 @@
     "a11yActiveRuns": "团队 Swarm：{{activeRuns}} 个活跃运行，0 个运行中成员",
     "a11yAttention": "团队 Swarm：{{running}} 个运行中，{{attention}} 项需关注（{{errors}} 错误，{{warnings}} 警告，{{blocked}} 阻塞任务）",
     "a11yDraining": "团队 Swarm：{{drainingRuns}} 个收尾中运行"
+  },
+  "composerPill": {
+    "title": "Swarm 看板",
+    "boardLabel": "Swarm 看板",
+    "runningLabel": "Swarm · {{count}} 运行",
+    "a11yBoard": "打开 Swarm 看板",
+    "a11yRunning": "打开 Swarm 看板（{{count}} 个运行中成员）",
+    "chooseRunTitle": "选择要打开的 Swarm 看板",
+    "chooseRunSubtitle": "当前工作区存在多个活跃或收尾中的 Swarm 运行。"
   }
 }

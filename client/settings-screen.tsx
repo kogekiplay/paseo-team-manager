@@ -1,6 +1,7 @@
 import {
   useRpc,
   useSettings,
+  useSubscription,
   useTranslation,
   type PluginScreenProps,
   type PluginSurfaceProps,
@@ -37,15 +38,18 @@ import {
   archiveStaleSubagentsRpc,
   getDesktopQaStatusRpc,
   getProviderCatalogRpc,
+  getSwarmRuntimeStatusRpc,
   previewCommanderPromptRpc,
   refreshDesktopQaRpc,
   reloadIdleSessionsRpc,
+  swarmRuntimeStatusSubscription,
   type ArchiveStaleSubagentsOutput,
   type DesktopQaRecheckState,
   type DesktopQaStatusOutput,
   type ProviderCatalogEntry,
   type ProviderCatalogOutput,
   type ReloadIdleSessionsOutput,
+  type SwarmRuntimeStatusOutput,
 } from "../shared/contracts.ts";
 import {
   applyDesktopQaPatch,
@@ -70,8 +74,10 @@ import {
 import {
   applySwarmModePatch,
   buildSwarmModeTogglePatch,
+  DEFAULT_SWARM_MODE_SETTINGS,
   normalizeSwarmModeSettings,
   resolveEffectiveMemberConcurrency,
+  resolveSwarmExpiryMode,
   resolveSwarmModeState,
   type ResolvedSwarmModeState,
 } from "../shared/swarm-mode.ts";
@@ -92,6 +98,7 @@ import {
   acceptPreviewRpcResult,
   applySwarmProviderMutation,
   areSwarmProviderListsEqual,
+  assertSwarmFixedExpiryValidAtCommit,
   buildCatalogPreviewContextKey,
   buildSwarmPreviewStateKey,
   buildSwarmProviderOptions,
@@ -102,6 +109,7 @@ import {
   deriveSwarmBannerView,
   deriveSwarmOverrideResolutionStatus,
   deriveSwarmSettingsLayout,
+  formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   getCompactMemberPoolSummary,
@@ -112,13 +120,17 @@ import {
   reconcileLocalSettingsAfterQueueSettle,
   resolveDisplayedPreviewText,
   resolvePreviewTextForCopy,
+  resolveSwarmAutoDispatchEnabled,
+  resolveSwarmRuntimeStatusSubscriptionActive,
   resolveSwarmTimerTickNowMs,
   shouldFetchDesktopQaStatus,
   shouldInvalidateClientCatalogFromPreview,
   shouldRunSwarmCountdownTimer,
   splitPresetMembers,
   subscribeSwarmVisibilityRefresh,
+  SwarmFixedExpiryPastError,
   type SettingsTabId,
+  type SwarmAutoDispatchRuntimeStatus,
   type SwarmModePatchInput,
   type SwarmProviderMutation,
   type TaggedPreviewResult,
@@ -273,6 +285,61 @@ function prepareSettingsForSave(
   };
 }
 
+const EMPTY_RUNTIME_STATUS_SUBSCRIPTION_INPUT = {} as const;
+
+/**
+ * Mount ONLY when `shouldFetchSwarmRuntimeStatus(...) === true` (Swarm tab
+ * active + Swarm running + autoDispatch enabled) so off-tab or disabled states
+ * guarantee zero active host subscriptions and zero polling.
+ */
+export function SwarmRuntimeStatusSubscriptionBridge({
+  onStatus,
+  onFallbackToRpc,
+  onUnsubscribe,
+}: {
+  readonly onStatus: (status: SwarmAutoDispatchRuntimeStatus | null) => void;
+  readonly onFallbackToRpc: () => void;
+  readonly onUnsubscribe?: () => void;
+}) {
+  const receivedFrameRef = useRef(false);
+  const fallbackTriggeredRef = useRef(false);
+  const onUnsubscribeRef = useRef(onUnsubscribe);
+  onUnsubscribeRef.current = onUnsubscribe;
+
+  const handleEvent = useCallback(
+    (event: SwarmRuntimeStatusOutput) => {
+      receivedFrameRef.current = true;
+      onStatus(event.autoDispatchStatus ?? null);
+    },
+    [onStatus],
+  );
+
+  const subscriptionState = useSubscription(
+    swarmRuntimeStatusSubscription,
+    EMPTY_RUNTIME_STATUS_SUBSCRIPTION_INPUT,
+    handleEvent,
+  );
+
+  useEffect(() => {
+    if (
+      !fallbackTriggeredRef.current &&
+      (subscriptionState.status === "error" ||
+        (subscriptionState.status === "closed" && !receivedFrameRef.current))
+    ) {
+      fallbackTriggeredRef.current = true;
+      onFallbackToRpc();
+    }
+  }, [subscriptionState.status, onFallbackToRpc]);
+
+  useEffect(() => {
+    return () => {
+      onUnsubscribeRef.current?.();
+    };
+  }, []);
+
+  return null;
+}
+
 function ReadyTeamSettingsContent({
   settings,
   theme,
@@ -288,6 +355,7 @@ function ReadyTeamSettingsContent({
 
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const fetchDesktopQaStatus = useRpc(getDesktopQaStatusRpc);
+  const fetchSwarmRuntimeStatus = useRpc(getSwarmRuntimeStatusRpc);
   const refreshDesktopQa = useRpc(refreshDesktopQaRpc);
   const fetchPromptPreview = useRpc(previewCommanderPromptRpc);
   const reloadIdleSessions = useRpc(reloadIdleSessionsRpc);
@@ -303,6 +371,15 @@ function ReadyTeamSettingsContent({
   const [activeTab, setActiveTab] = useState<SettingsTabId>(DEFAULT_SETTINGS_TAB);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [swarmNowMs, setSwarmNowMs] = useState<number>(() => Date.now());
+  const [swarmRuntimeStatus, setSwarmRuntimeStatus] =
+    useState<SwarmAutoDispatchRuntimeStatus | null>(null);
+  const [swarmRuntimeStatusFallbackMode, setSwarmRuntimeStatusFallbackMode] =
+    useState<Bool>(false);
+  const [pendingSwarmModeDraft, setPendingSwarmModeDraft] = useState<
+    TeamSettingsValues["swarmMode"] | undefined
+  >(undefined);
+  const pendingSwarmDraftSeqRef = useRef(0);
+  const swarmRuntimeStatusReqRef = useRef(0);
 
   const [selectedPresetId, setSelectedPresetId] = useState<Str>(
     () => settings.values.defaultPresetId || settings.values.presets[0]?.id || "",
@@ -1083,6 +1160,87 @@ function ReadyTeamSettingsContent({
     [localValues.swarmMode, swarmNowMs],
   );
 
+  // Live subscription gating (R2 P2-1 / R3-2-P2-1 / R4-2-P2-2): subscribe to
+  // team.swarm_runtime_status_updates ONLY while on the Swarm tab with both
+  // Swarm active and autoDispatch enabled, AND no user-initiated disable save
+  // pending in flight. Turning off Swarm, expiring, or turning off autoDispatch
+  // immediately unmounts the subscription bridge and clears local status even
+  // while the save RPC is still pending; rolling back on save failure restores
+  // the subscription automatically.
+  const shouldLoadSwarmRuntimeStatus =
+    resolveSwarmRuntimeStatusSubscriptionActive({
+      activeTab,
+      confirmedSwarm: localValues.swarmMode,
+      pendingSwarmDraft: pendingSwarmModeDraft,
+      nowMs: swarmNowMs,
+    });
+  const shouldLoadSwarmRuntimeStatusRef = useRef(shouldLoadSwarmRuntimeStatus);
+  shouldLoadSwarmRuntimeStatusRef.current = shouldLoadSwarmRuntimeStatus;
+  const canUseRuntimeStatusSubscription = typeof useSubscription === "function";
+
+  const handleLiveSwarmRuntimeStatus = useCallback(
+    (status: SwarmAutoDispatchRuntimeStatus | null) => {
+      if (!mountedRef.current || !shouldLoadSwarmRuntimeStatusRef.current) {
+        return;
+      }
+      swarmRuntimeStatusReqRef.current += 1;
+      setSwarmRuntimeStatusFallbackMode(false);
+      setSwarmRuntimeStatus(status);
+    },
+    [],
+  );
+
+  const handleSwarmRuntimeStatusUnsubscribe = useCallback(() => {
+    if (!mountedRef.current) return;
+    swarmRuntimeStatusReqRef.current += 1;
+    setSwarmRuntimeStatus(null);
+  }, []);
+
+  const handleSwarmRuntimeStatusSubscriptionFallback = useCallback(() => {
+    if (!mountedRef.current || !shouldLoadSwarmRuntimeStatusRef.current) {
+      return;
+    }
+    setSwarmRuntimeStatusFallbackMode(true);
+  }, []);
+
+  useEffect(() => {
+    if (!shouldLoadSwarmRuntimeStatus) {
+      swarmRuntimeStatusReqRef.current += 1;
+      setSwarmRuntimeStatusFallbackMode(false);
+      setSwarmRuntimeStatus(null);
+      return;
+    }
+    if (canUseRuntimeStatusSubscription && !swarmRuntimeStatusFallbackMode) {
+      return;
+    }
+    const reqId = swarmRuntimeStatusReqRef.current + 1;
+    swarmRuntimeStatusReqRef.current = reqId;
+    void (async () => {
+      try {
+        const result = await fetchSwarmRuntimeStatus({});
+        if (!mountedRef.current || swarmRuntimeStatusReqRef.current !== reqId) {
+          return;
+        }
+        setSwarmRuntimeStatus(result.autoDispatchStatus ?? null);
+      } catch {
+        if (!mountedRef.current || swarmRuntimeStatusReqRef.current !== reqId) {
+          return;
+        }
+        setSwarmRuntimeStatus(null);
+      }
+    })();
+    return () => {
+      swarmRuntimeStatusReqRef.current += 1;
+    };
+  }, [
+    shouldLoadSwarmRuntimeStatus,
+    canUseRuntimeStatusSubscription,
+    swarmRuntimeStatusFallbackMode,
+    swarmBanner.expiresAt,
+    swarmBanner.fixedExpiresAt,
+    fetchSwarmRuntimeStatus,
+  ]);
+
   // Effective runtime resolution including live Swarm provider policy: used
   // ONLY for member card display and live prompt preview, never template saves.
   const effectiveResolvedPresetResult = useMemo(
@@ -1213,7 +1371,32 @@ function ReadyTeamSettingsContent({
         nowMs: number,
       ) => NonNullable<TeamSettingsValues["swarmMode"]>,
     ): AsyncBool => {
-      setSwarmNowMs(Date.now());
+      const startNowMs = Date.now();
+      setSwarmNowMs(startNowMs);
+      const draftSeq = pendingSwarmDraftSeqRef.current + 1;
+      pendingSwarmDraftSeqRef.current = draftSeq;
+      let optimisticDraft: TeamSettingsValues["swarmMode"] | undefined;
+      try {
+        optimisticDraft = computeNextSwarm(
+          getLatestConfirmedBaseline().values.swarmMode,
+          startNowMs,
+        );
+      } catch {
+        optimisticDraft = undefined;
+      }
+      if (optimisticDraft !== undefined) {
+        if (!resolveSwarmAutoDispatchEnabled(optimisticDraft, startNowMs)) {
+          shouldLoadSwarmRuntimeStatusRef.current = false;
+          swarmRuntimeStatusReqRef.current += 1;
+          if (mountedRef.current) {
+            setSwarmRuntimeStatus(null);
+            setSwarmRuntimeStatusFallbackMode(false);
+          }
+        }
+        if (mountedRef.current) {
+          setPendingSwarmModeDraft(optimisticDraft);
+        }
+      }
       swarmSavingCountRef.current += 1;
       if (mountedRef.current) {
         setSwarmSaving(true);
@@ -1233,10 +1416,19 @@ function ReadyTeamSettingsContent({
           persistSwarm: async (computeNext) => {
             if (getBoundClient() !== null) {
               let computed: NonNullable<TeamSettingsValues["swarmMode"]> | undefined;
+              let rejectedError: unknown = null;
               const saved = await patchTeamSettings((current) => {
-                computed = computeNext(current.swarmMode);
-                return { swarmMode: computed };
+                try {
+                  computed = computeNext(current.swarmMode);
+                  return { swarmMode: computed };
+                } catch (err) {
+                  rejectedError = err;
+                  throw err;
+                }
               });
+              if (rejectedError instanceof SwarmFixedExpiryPastError) {
+                throw rejectedError;
+              }
               if (saved) {
                 void settingsRef.current.reload();
                 return {
@@ -1250,16 +1442,22 @@ function ReadyTeamSettingsContent({
             }
 
             let computed: NonNullable<TeamSettingsValues["swarmMode"]> | undefined;
+            let rejectedError: unknown = null;
             const outcome = await enqueueTeamSettingsWrite(() =>
               runWithSettingsWriteConflictRetry({
                 initialBatch: {
                   updaters: [
                     (confirmedBase) => {
-                      computed = computeNext(confirmedBase.swarmMode);
-                      return {
-                        ...confirmedBase,
-                        swarmMode: computed,
-                      };
+                      try {
+                        computed = computeNext(confirmedBase.swarmMode);
+                        return {
+                          ...confirmedBase,
+                          swarmMode: computed,
+                        };
+                      } catch (err) {
+                        rejectedError = err;
+                        throw err;
+                      }
                     },
                   ],
                   resolvers: [],
@@ -1278,6 +1476,9 @@ function ReadyTeamSettingsContent({
                 },
               }),
             );
+            if (rejectedError instanceof SwarmFixedExpiryPastError) {
+              throw rejectedError;
+            }
             return {
               ok: outcome.ok,
               savedSwarm: outcome.savedValues?.swarmMode ?? computed,
@@ -1286,6 +1487,13 @@ function ReadyTeamSettingsContent({
           onRollback: () => {
             if (mountedRef.current) {
               setSwarmResetRevision((prev) => prev + 1);
+            }
+          },
+          onFixedExpiryPast: () => {
+            if (mountedRef.current) {
+              toast.show(t("settings.swarm.fixedExpiryExpiredReenableToast"), {
+                variant: "warning",
+              });
             }
           },
           onError: () => {
@@ -1302,6 +1510,12 @@ function ReadyTeamSettingsContent({
         }
         return ok;
       } finally {
+        if (
+          mountedRef.current &&
+          pendingSwarmDraftSeqRef.current === draftSeq
+        ) {
+          setPendingSwarmModeDraft(undefined);
+        }
         swarmSavingCountRef.current = Math.max(
           0,
           swarmSavingCountRef.current - 1,
@@ -1316,11 +1530,20 @@ function ReadyTeamSettingsContent({
 
   const handleToggleSwarmMode = useCallback(
     (enabled: Bool) =>
-      commitSwarmModeUpdate((confirmedSwarm, now) =>
-        buildSwarmModeTogglePatch(confirmedSwarm, enabled, {
+      commitSwarmModeUpdate((confirmedSwarm, now) => {
+        if (enabled) {
+          const normalized = confirmedSwarm ?? DEFAULT_SWARM_MODE_SETTINGS;
+          if (resolveSwarmExpiryMode(normalized) === "until") {
+            assertSwarmFixedExpiryValidAtCommit({
+              fixedExpiresAt: normalized.fixedExpiresAt,
+              nowMs: now,
+            });
+          }
+        }
+        return buildSwarmModeTogglePatch(confirmedSwarm, enabled, {
           nowMs: now,
-        }),
-      ),
+        });
+      }),
     [commitSwarmModeUpdate],
   );
 
@@ -1331,6 +1554,15 @@ function ReadyTeamSettingsContent({
           typeof patchOrFn === "function"
             ? patchOrFn(confirmedSwarm)
             : patchOrFn;
+        if (
+          resolvedPatch.fixedExpiresAt !== undefined &&
+          resolvedPatch.fixedExpiresAt !== null
+        ) {
+          assertSwarmFixedExpiryValidAtCommit({
+            fixedExpiresAt: resolvedPatch.fixedExpiresAt,
+            nowMs: now,
+          });
+        }
         return applySwarmModePatch(confirmedSwarm, resolvedPatch, now);
       }),
     [commitSwarmModeUpdate],
@@ -2277,15 +2509,28 @@ function ReadyTeamSettingsContent({
     locale,
   );
 
+  const swarmUntilLabel = formatSwarmLocalDeadlineShort(
+    swarmBanner.fixedExpiresAt ?? swarmBanner.expiresAt,
+    swarmNowMs,
+  );
+
   const baseOverviewSwarmBadgeText = swarmBanner.active
-    ? swarmBanner.manual || swarmRemainingLabel === null
-      ? t("settings.overview.swarmStatusActiveManual", {
+    ? swarmBanner.expiryMode === "until" &&
+      swarmUntilLabel !== null &&
+      swarmRemainingLabel !== null
+      ? t("settings.overview.swarmStatusActiveUntil", {
           strategy: swarmStrategyLabel,
-        })
-      : t("settings.overview.swarmStatusActiveTimed", {
-          strategy: swarmStrategyLabel,
+          until: swarmUntilLabel,
           remaining: swarmRemainingLabel,
         })
+      : swarmBanner.manual || swarmRemainingLabel === null
+        ? t("settings.overview.swarmStatusActiveManual", {
+            strategy: swarmStrategyLabel,
+          })
+        : t("settings.overview.swarmStatusActiveTimed", {
+            strategy: swarmStrategyLabel,
+            remaining: swarmRemainingLabel,
+          })
     : swarmBanner.expired
       ? t("settings.overview.swarmStatusExpired")
       : t("settings.overview.swarmStatusOff");
@@ -3889,10 +4134,22 @@ function ReadyTeamSettingsContent({
       {/* Tab 2: Swarm Concurrency */}
       {activeTab === "swarm" ? (
         <View style={styles.tabPanel}>
+          {shouldLoadSwarmRuntimeStatus &&
+          canUseRuntimeStatusSubscription &&
+          !swarmRuntimeStatusFallbackMode ? (
+            <SwarmRuntimeStatusSubscriptionBridge
+              onStatus={handleLiveSwarmRuntimeStatus}
+              onFallbackToRpc={handleSwarmRuntimeStatusSubscriptionFallback}
+              onUnsubscribe={handleSwarmRuntimeStatusUnsubscribe}
+            />
+          ) : null}
           <SwarmModeCard
             banner={swarmBanner}
             availableProviders={availableSwarmProviders}
             overrideResolution={swarmOverrideResolution}
+            autoDispatchStatus={
+              shouldLoadSwarmRuntimeStatus ? swarmRuntimeStatus : null
+            }
             locale={locale}
             theme={theme}
             isNarrow={isNarrow}
@@ -3901,6 +4158,11 @@ function ReadyTeamSettingsContent({
             resetRevision={swarmResetRevision}
             onToggle={handleToggleSwarmMode}
             onPatch={handlePatchSwarmMode}
+            onExpiredFixedToggleBlocked={() => {
+              toast.show(t("settings.swarm.fixedExpiryExpiredReenableToast"), {
+                variant: "warning",
+              });
+            }}
             onMutateProviders={handleMutateSwarmProviders}
           />
         </View>

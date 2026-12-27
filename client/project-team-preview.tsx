@@ -860,7 +860,7 @@ export function ProjectTeamPreview({
                       {t("settings.projectTeams.preview.modelHintFallbackText", {
                         hint: mapping.modelHint
                           ? `${mapping.modelHint.provider}/${mapping.modelHint.model}`
-                          : "—",
+                          : "-",
                       })}
                     </Text>
                   ) : (

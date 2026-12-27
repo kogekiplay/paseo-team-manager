@@ -540,6 +540,43 @@ export function applySwarmChangesToBoard(
     delta.evictedThroughSeq ?? 0,
   );
 
+  const currentTitles = (
+    currentBoard as WorkspaceSwarmBoardSummary & WithOptionalAgentTitles
+  ).agentTitles;
+  const deltaWithTitles = delta as SwarmChangesOutput &
+    WithOptionalAgentTitles & {
+      readonly removedAgentTitleIds?: readonly string[];
+    };
+  const deltaTitles = deltaWithTitles.agentTitles;
+  const deltaRemovedTitleIds = deltaWithTitles.removedAgentTitleIds;
+  let mergedAgentTitles: readonly SwarmAgentTitleEntry[] | undefined =
+    currentTitles;
+  if (
+    (deltaTitles && deltaTitles.length > 0) ||
+    (deltaRemovedTitleIds && deltaRemovedTitleIds.length > 0)
+  ) {
+    // Incremental swarm_changes deltas never replace the whole title map (which
+    // would wipe titles for previously loaded older history pages); they merge
+    // incoming titles and remove explicitly deleted IDs only.
+    const baseMap = mergeSwarmAgentTitles(
+      new Map<string, string>(),
+      currentTitles,
+    );
+    const reconciledMap = reconcileSwarmAgentTitles({
+      existing: baseMap,
+      incoming: deltaTitles,
+      removedIds: deltaRemovedTitleIds,
+      authoritative: false,
+      resetAll: false,
+    });
+    mergedAgentTitles = [...reconciledMap.entries()].map(
+      ([agentId, title]) => ({
+        agentId,
+        title,
+      }),
+    );
+  }
+
   return {
     ...currentBoard,
     status: nextStatus,
@@ -565,7 +602,10 @@ export function applySwarmChangesToBoard(
       delta.fileClaims !== undefined
         ? delta.fileClaims
         : currentBoard.fileClaims,
-  };
+    ...(mergedAgentTitles !== undefined
+      ? { agentTitles: mergedAgentTitles }
+      : {}),
+  } as WorkspaceSwarmBoardSummary;
 }
 
 function deriveRunStatusFromDelta(
@@ -644,7 +684,7 @@ export interface PeerWakeDisplayModel {
   readonly summary: string | null;
 }
 
-function formatShortAgentIdTag(agentId: string): string {
+export function formatShortAgentIdTag(agentId: string): string {
   return agentId.length <= 16
     ? agentId
     : `${agentId.slice(0, 6)}…${agentId.slice(-4)}`;
@@ -716,6 +756,86 @@ function buildDistinctIdFragments(
  * Ensures no two distinct agent IDs share the same display label in a lookup map
  * (e.g., when long agent IDs collide under the `prefix…suffix` short tag).
  */
+export interface SwarmAgentDisplayParts {
+  /** Base display title that may truncate cleanly with tail ellipsis. */
+  readonly label: string;
+  /** Independent non-truncating disambiguator shown when 2+ agents share `label`. */
+  readonly disambiguator: string | null;
+  /** Combined plain-text representation for accessibility labels and single-string views. */
+  readonly fullLabel: string;
+}
+
+export function deduplicateSwarmAgentDisplayPartsMap(
+  rawMap: ReadonlyMap<string, string>,
+): ReadonlyMap<string, SwarmAgentDisplayParts> {
+  const byLabel = new Map<string, string[]>();
+  for (const [agentId, label] of rawMap) {
+    const bucket = byLabel.get(label);
+    if (bucket) {
+      bucket.push(agentId);
+    } else {
+      byLabel.set(label, [agentId]);
+    }
+  }
+  const parts = new Map<string, SwarmAgentDisplayParts>();
+  for (const [agentId, label] of rawMap) {
+    parts.set(agentId, { label, disambiguator: null, fullLabel: label });
+  }
+
+  let hasCollision = false;
+  for (const ids of byLabel.values()) {
+    if (ids.length > 1) {
+      hasCollision = true;
+      break;
+    }
+  }
+  if (!hasCollision) {
+    return parts;
+  }
+
+  for (const [label, ids] of byLabel) {
+    if (ids.length <= 1) continue;
+    const distinctTags = buildDistinctIdFragments(ids);
+    for (const id of ids) {
+      const shortTag = formatShortAgentIdTag(id);
+      const suffix = ` · ${shortTag}`;
+      const base = label.endsWith(suffix)
+        ? label.slice(0, -suffix.length)
+        : label;
+      const tag = distinctTags.get(id) ?? id;
+      parts.set(id, {
+        label: base,
+        disambiguator: tag,
+        fullLabel: `${base} · ${tag}`,
+      });
+    }
+  }
+
+  // Final safety pass: if replacing a colliding label accidentally matched an
+  // existing unrelated entry, fall back to full agentId for any remaining pair.
+  const verifyByFullLabel = new Map<string, string[]>();
+  for (const [agentId, entry] of parts) {
+    const bucket = verifyByFullLabel.get(entry.fullLabel);
+    if (bucket) {
+      bucket.push(agentId);
+    } else {
+      verifyByFullLabel.set(entry.fullLabel, [agentId]);
+    }
+  }
+  for (const [fullLabel, ids] of verifyByFullLabel) {
+    if (ids.length <= 1) continue;
+    for (const id of ids) {
+      const existing = parts.get(id);
+      parts.set(id, {
+        label: existing?.label ?? fullLabel,
+        disambiguator: id,
+        fullLabel: `${fullLabel} (${id})`,
+      });
+    }
+  }
+  return parts;
+}
+
 export function deduplicateSwarmAgentLabelMap(
   rawMap: ReadonlyMap<string, string>,
 ): ReadonlyMap<string, string> {
@@ -738,56 +858,323 @@ export function deduplicateSwarmAgentLabelMap(
   if (!hasCollision) {
     return rawMap;
   }
-
-  const next = new Map<string, string>(rawMap);
-  for (const [label, ids] of byLabel) {
-    if (ids.length <= 1) continue;
-    const distinctTags = buildDistinctIdFragments(ids);
-    for (const id of ids) {
-      const shortTag = formatShortAgentIdTag(id);
-      const suffix = ` · ${shortTag}`;
-      const base = label.endsWith(suffix)
-        ? label.slice(0, -suffix.length)
-        : label;
-      const tag = distinctTags.get(id) ?? id;
-      next.set(id, `${base} · ${tag}`);
-    }
-  }
-
-  // Final safety pass: if replacing a colliding label accidentally matched an
-  // existing unrelated entry, fall back to full agentId for any remaining pair.
-  const verifyByLabel = new Map<string, string[]>();
-  for (const [agentId, label] of next) {
-    const bucket = verifyByLabel.get(label);
-    if (bucket) {
-      bucket.push(agentId);
-    } else {
-      verifyByLabel.set(label, [agentId]);
-    }
-  }
-  for (const [label, ids] of verifyByLabel) {
-    if (ids.length <= 1) continue;
-    for (const id of ids) {
-      next.set(id, `${label} (${id})`);
-    }
+  const parts = deduplicateSwarmAgentDisplayPartsMap(rawMap);
+  const next = new Map<string, string>();
+  for (const [agentId, entry] of parts) {
+    next.set(agentId, entry.fullLabel);
   }
   return next;
 }
 
+export interface SwarmAgentTitleEntry {
+  readonly agentId: string;
+  readonly title: string;
+}
+
+type WithOptionalAgentTitles = {
+  readonly agentTitles?: readonly SwarmAgentTitleEntry[];
+};
+
+const EMPTY_AGENT_TITLE_MAP: ReadonlyMap<string, string> = new Map();
+
 /**
- * Builds the deduplicated `agentId -> display label` map for the full-width
- * Swarm Dashboard from board participants and loaded journal events.
+ * Replaces the cached title lookup map atomically with an authoritative title
+ * list from the server (full board reload or authoritative delta). Stale
+ * entries absent from `incoming` are cleared; empty/omitted input clears all.
  */
-export function buildSwarmDashboardAgentLabelMap(
+export function replaceSwarmAgentTitles(
+  incoming: readonly SwarmAgentTitleEntry[] | null | undefined,
+): ReadonlyMap<string, string> {
+  if (!incoming || incoming.length === 0) {
+    return EMPTY_AGENT_TITLE_MAP;
+  }
+  const next = new Map<string, string>();
+  for (const entry of incoming) {
+    const id = entry.agentId?.trim();
+    const title = entry.title?.trim();
+    if (!id || !title) continue;
+    next.set(id, title);
+  }
+  return next.size > 0 ? next : EMPTY_AGENT_TITLE_MAP;
+}
+
+/**
+ * Collects every agent ID currently referenced by the committed board or
+ * retained event stream so authoritative full-reload pruning never drops titles
+ * still needed by loaded historical events.
+ */
+export function collectReferencedSwarmAgentIds(
   board: WorkspaceSwarmBoardSummary | null | undefined,
   events: readonly SwarmEvent[] = [],
+): ReadonlySet<string> {
+  const refs = new Set<string>();
+  const add = (id: string | null | undefined) => {
+    const trimmed = id?.trim();
+    if (trimmed) refs.add(trimmed);
+  };
+  if (board) {
+    for (const task of board.tasks) {
+      add(task.ownerAgentId);
+    }
+    for (const claim of board.fileClaims ?? []) {
+      add(claim.ownerAgentId);
+    }
+    for (const msg of board.recentMessages) {
+      add(msg.fromAgentId);
+      add(msg.toAgentId);
+    }
+  }
+  for (const ev of events) {
+    add(ev.actorAgentId);
+    add(ev.targetAgentId);
+    add(ev.ownerAgentId);
+  }
+  return refs;
+}
+
+/**
+ * Reconciles cached `agentTitlesById` against a full reload or incremental delta:
+ * - On Run change (`resetAll: true`), clears previous run titles and rebuilds
+ *   from `incoming` (excluding any explicitly removed IDs).
+ * - On same-Run incremental delta (`authoritative: false`), ONLY deletes
+ *   `removedIds` and merges `incoming`, preserving titles for retained older
+ *   history pages (and never clearing on server lookup timeouts).
+ * - On same-Run full reload with `authoritative: true`, deletes `removedIds`,
+ *   merges `incoming`, and prunes stale keys no longer present in `incoming`
+ *   AND no longer referenced by any retained board participant or event.
+ */
+export function reconcileSwarmAgentTitles(params: {
+  readonly existing: ReadonlyMap<string, string>;
+  readonly incoming?: readonly SwarmAgentTitleEntry[] | null;
+  readonly removedIds?: readonly string[] | null;
+  readonly authoritative?: boolean;
+  readonly resetAll?: boolean;
+  readonly referencedAgentIds?: ReadonlySet<string> | null;
+}): ReadonlyMap<string, string> {
+  const removedSet = new Set<string>();
+  if (params.removedIds) {
+    for (const rawId of params.removedIds) {
+      const trimmed = rawId?.trim();
+      if (trimmed) removedSet.add(trimmed);
+    }
+  }
+
+  if (params.resetAll) {
+    if (!params.incoming || params.incoming.length === 0) {
+      return EMPTY_AGENT_TITLE_MAP;
+    }
+    const rebuilt = new Map<string, string>();
+    for (const entry of params.incoming) {
+      const id = entry.agentId?.trim();
+      const title = entry.title?.trim();
+      if (!id || !title) continue;
+      rebuilt.set(id, title);
+    }
+    return rebuilt.size > 0 ? rebuilt : EMPTY_AGENT_TITLE_MAP;
+  }
+
+  let next: Map<string, string> | null = null;
+
+  for (const removedId of removedSet) {
+    if ((next ?? params.existing).has(removedId)) {
+      if (!next) {
+        next = new Map(params.existing);
+      }
+      next.delete(removedId);
+    }
+  }
+
+  const incomingIds = new Set<string>();
+  if (params.incoming) {
+    for (const entry of params.incoming) {
+      const id = entry.agentId?.trim();
+      const title = entry.title?.trim();
+      if (!id || !title) continue;
+      incomingIds.add(id);
+      if ((next ?? params.existing).get(id) !== title) {
+        if (!next) {
+          next = new Map(params.existing);
+        }
+        next.set(id, title);
+      }
+    }
+  }
+
+  if (params.authoritative === true) {
+    const currentView = next ?? params.existing;
+    for (const existingId of [...currentView.keys()]) {
+      if (incomingIds.has(existingId)) continue;
+      if (params.referencedAgentIds?.has(existingId)) continue;
+      if (!next) {
+        next = new Map(params.existing);
+      }
+      next.delete(existingId);
+    }
+  }
+
+  if (!next) {
+    return params.existing;
+  }
+  return next.size > 0 ? next : EMPTY_AGENT_TITLE_MAP;
+}
+
+export interface SwarmAgentTitleDeltaEntry {
+  readonly incoming?: readonly SwarmAgentTitleEntry[] | null;
+  readonly removedIds?: readonly string[] | null;
+}
+
+/**
+ * Reconciles `agentTitlesById` for a full board reload that may have executed
+ * one or more sequential catch-up `getChanges` pages after `getBoardDetail`:
+ * 1. Applies the full-load baseline (`baselineIncoming`, `baselineRemovedIds`,
+ *    `baselineAuthoritative`, `resetAll`, `referencedAgentIds`).
+ * 2. Applies each catch-up page's `incoming` writes and `removedIds` deletions
+ *    in exact page order (`authoritative: false`, preserving older history-page
+ *    actor titles while ensuring explicit deletions in catch-up pages are never
+ *    dropped on same-run reloads).
+ */
+export function reconcileSwarmFullLoadAgentTitles(params: {
+  readonly existing: ReadonlyMap<string, string>;
+  readonly baselineIncoming?: readonly SwarmAgentTitleEntry[] | null;
+  readonly baselineRemovedIds?: readonly string[] | null;
+  readonly baselineAuthoritative?: boolean;
+  readonly resetAll?: boolean;
+  readonly referencedAgentIds?: ReadonlySet<string> | null;
+  readonly catchupDeltas?: readonly SwarmAgentTitleDeltaEntry[] | null;
+}): ReadonlyMap<string, string> {
+  let current = reconcileSwarmAgentTitles({
+    existing: params.existing,
+    incoming: params.baselineIncoming,
+    removedIds: params.baselineRemovedIds,
+    authoritative: params.baselineAuthoritative,
+    resetAll: params.resetAll,
+    referencedAgentIds: params.referencedAgentIds,
+  });
+  if (params.catchupDeltas && params.catchupDeltas.length > 0) {
+    for (const delta of params.catchupDeltas) {
+      current = reconcileSwarmAgentTitles({
+        existing: current,
+        incoming: delta.incoming,
+        removedIds: delta.removedIds,
+        authoritative: false,
+        resetAll: false,
+      });
+    }
+  }
+  return current;
+}
+
+/**
+ * Incrementally merges incoming `(agentId, title)` entries into an existing
+ * immutable lookup map, returning the original reference when nothing changes.
+ */
+export function mergeSwarmAgentTitles(
+  existing: ReadonlyMap<string, string>,
+  incoming: readonly SwarmAgentTitleEntry[] | null | undefined,
 ): ReadonlyMap<string, string> {
+  if (!incoming || incoming.length === 0) {
+    return existing;
+  }
+  let next: Map<string, string> | null = null;
+  for (const entry of incoming) {
+    const id = entry.agentId?.trim();
+    const title = entry.title?.trim();
+    if (!id || !title) continue;
+    if ((next ?? existing).get(id) === title) continue;
+    if (!next) {
+      next = new Map(existing);
+    }
+    next.set(id, title);
+  }
+  return next ?? existing;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Formats a real session title for Swarm UI display.
+ *
+ * When the title starts with a redundant `[roleId]` prefix (case-insensitive,
+ * tolerant of surrounding spaces) and still has a non-empty body after stripping
+ * it, formats it cleanly as `${roleId} · ${body}` so the role is never shown
+ * twice. Titles without that matching prefix are preserved intact.
+ */
+export function formatSwarmAgentDisplayTitle(
+  title: string,
+  roleId?: string | null,
+): string {
+  const trimmedTitle = title.trim();
+  if (!trimmedTitle) {
+    return "";
+  }
+  const trimmedRole = roleId?.trim() || "";
+  if (!trimmedRole) {
+    return trimmedTitle;
+  }
+  const prefixRe = new RegExp(
+    `^\\[\\s*${escapeRegExp(trimmedRole)}\\s*\\]\\s*`,
+    "i",
+  );
+  if (!prefixRe.test(trimmedTitle)) {
+    return trimmedTitle;
+  }
+  const body = trimmedTitle.replace(prefixRe, "").trim();
+  if (!body) {
+    return trimmedTitle;
+  }
+  return `${trimmedRole} · ${body}`;
+}
+
+/**
+ * Builds the deduplicated `agentId -> display label` map for the full-width
+ * Swarm Dashboard from board participants, loaded journal events, and resolved
+ * real session titles (from `agentTitlesById` and `board.agentTitles`).
+ */
+function buildRawSwarmDashboardAgentLabelMap(
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+  events: readonly SwarmEvent[] = [],
+  agentTitlesById?: ReadonlyMap<string, string> | null,
+): Map<string, string> {
   const map = new Map<string, string>();
   if (!board) return map;
+
+  const resolvedTitles = new Map<string, string>();
+  const boardTitles = (
+    board as WorkspaceSwarmBoardSummary & WithOptionalAgentTitles
+  ).agentTitles;
+  if (boardTitles) {
+    for (const entry of boardTitles) {
+      const id = entry.agentId?.trim();
+      const title = entry.title?.trim();
+      if (id && title) {
+        resolvedTitles.set(id, title);
+      }
+    }
+  }
+  if (agentTitlesById) {
+    for (const [rawId, rawTitle] of agentTitlesById) {
+      const id = rawId.trim();
+      const title = rawTitle.trim();
+      if (id && title) {
+        resolvedTitles.set(id, title);
+      }
+    }
+  }
+
   const register = (id: string | null | undefined, role?: string | null) => {
     const trimmedId = id?.trim();
     if (!trimmedId || map.has(trimmedId)) return;
     const trimmedRole = role?.trim();
+    const realTitle = resolvedTitles.get(trimmedId);
+    if (realTitle) {
+      const formatted = formatSwarmAgentDisplayTitle(realTitle, trimmedRole);
+      if (formatted) {
+        map.set(trimmedId, formatted);
+        return;
+      }
+    }
     map.set(
       trimmedId,
       trimmedRole
@@ -809,7 +1196,46 @@ export function buildSwarmDashboardAgentLabelMap(
     register(ev.actorAgentId, ev.actorRoleId);
     register(ev.targetAgentId, ev.targetRoleId);
   }
-  return deduplicateSwarmAgentLabelMap(map);
+  for (const id of resolvedTitles.keys()) {
+    register(id, null);
+  }
+  return map;
+}
+
+/**
+ * Builds structured `{ label, disambiguator, fullLabel }` display entries so
+ * components can keep `disambiguator` outside the truncated `<Text>` node and
+ * never clip colliding same-title agent tags under narrow widths.
+ */
+export function buildSwarmDashboardAgentDisplayPartsMap(
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+  events: readonly SwarmEvent[] = [],
+  agentTitlesById?: ReadonlyMap<string, string> | null,
+): ReadonlyMap<string, SwarmAgentDisplayParts> {
+  const rawMap = buildRawSwarmDashboardAgentLabelMap(
+    board,
+    events,
+    agentTitlesById,
+  );
+  return deduplicateSwarmAgentDisplayPartsMap(rawMap);
+}
+
+/**
+ * Builds the deduplicated `agentId -> display label` map for the full-width
+ * Swarm Dashboard from board participants, loaded journal events, and resolved
+ * real session titles (from `agentTitlesById` and `board.agentTitles`).
+ */
+export function buildSwarmDashboardAgentLabelMap(
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+  events: readonly SwarmEvent[] = [],
+  agentTitlesById?: ReadonlyMap<string, string> | null,
+): ReadonlyMap<string, string> {
+  const rawMap = buildRawSwarmDashboardAgentLabelMap(
+    board,
+    events,
+    agentTitlesById,
+  );
+  return deduplicateSwarmAgentLabelMap(rawMap);
 }
 
 function disambiguateDistinctEndpointLabels(params: {
@@ -868,6 +1294,65 @@ function resolveDirectedParticipantLabel(params: {
     return agentId;
   }
   return roleId;
+}
+
+export interface SwarmEventActorDisplay {
+  readonly label: string | null;
+  readonly disambiguator: string | null;
+}
+
+/**
+ * Resolves the display label and non-shrinking short-ID disambiguator for a
+ * non-`peer_wake` activity event:
+ * 1. Prioritizes `actorAgentId` via `agentDisplayPartsById` / `agentLabelById`
+ *    so two same-role, same-title members always keep their real title and
+ *    distinct short-ID tag even when `actorRoleId` is present.
+ * 2. Falls back to `actorRoleId` only when `actorAgentId` is absent.
+ * 3. Finally falls back to `ownerAgentId` (also through display maps).
+ */
+export function resolveSwarmEventActorDisplay(
+  event: Pick<SwarmEvent, "actorAgentId" | "actorRoleId" | "ownerAgentId">,
+  agentDisplayPartsById?: ReadonlyMap<string, SwarmAgentDisplayParts>,
+  agentLabelById?: ReadonlyMap<string, string>,
+): SwarmEventActorDisplay {
+  const actorAgentId = event.actorAgentId?.trim() || null;
+  const actorRoleId = event.actorRoleId?.trim() || null;
+  if (actorAgentId) {
+    const parts = agentDisplayPartsById?.get(actorAgentId);
+    if (parts) {
+      return { label: parts.label, disambiguator: parts.disambiguator };
+    }
+    const mapped = agentLabelById?.get(actorAgentId)?.trim() || null;
+    if (mapped) {
+      return { label: mapped, disambiguator: null };
+    }
+    if (actorRoleId) {
+      return {
+        label: actorRoleId,
+        disambiguator: formatShortAgentIdTag(actorAgentId),
+      };
+    }
+    return { label: actorAgentId, disambiguator: null };
+  }
+  if (actorRoleId) {
+    return { label: actorRoleId, disambiguator: null };
+  }
+  const ownerAgentId = event.ownerAgentId?.trim() || null;
+  if (ownerAgentId) {
+    const ownerParts = agentDisplayPartsById?.get(ownerAgentId);
+    if (ownerParts) {
+      return {
+        label: ownerParts.label,
+        disambiguator: ownerParts.disambiguator,
+      };
+    }
+    const mappedOwner = agentLabelById?.get(ownerAgentId)?.trim() || null;
+    return {
+      label: mappedOwner ?? ownerAgentId,
+      disambiguator: null,
+    };
+  }
+  return { label: null, disambiguator: null };
 }
 
 export function buildPeerWakeDisplayModel(

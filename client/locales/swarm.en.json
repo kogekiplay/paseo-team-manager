@@ -2,11 +2,12 @@
   "panel": {
     "openDashboardAction": "Open Dashboard",
     "openDashboardFailed": "Unable to open the Swarm Dashboard in this workspace.",
+    "dashboardOpenFailed": "Unable to open the team commander's Swarm Dashboard from this session.",
     "dashboardTitle": "Swarm Dashboard",
     "commandCenterOpenDashboard": "Team: Open Swarm Dashboard",
     "slashDashboardOpened": "Opened the Swarm Dashboard.",
     "slashDashboardMissingAgent": "Open an agent conversation first to launch the Swarm Dashboard.",
-    "slashDashboardNoRootCommander": "Unable to resolve a Swarm root commander for this session.",
+    "slashDashboardNoRootCommander": "This session is not linked to a team commander, so the Swarm Dashboard cannot open.",
     "waitingRefsLabel": "Dependencies",
     "dependencyTaskPrefix": "Task",
     "dependencyContractPrefix": "Contract",
@@ -48,8 +49,8 @@
     "retryAction": "Retry",
     "emptyTitle": "No Active Swarm Run",
     "emptyBody": "When this commander starts a Swarm run, tasks, collaboration contracts, file claims, and real-time events will appear here.",
-    "unresolvedRootTitle": "Unable to Resolve Swarm Root Commander",
-    "unresolvedRootBody": "This session is not linked to an identifiable Swarm root commander. Open the dashboard from a commander or active Swarm member session.",
+    "unresolvedRootTitle": "No Team Commander Linked",
+    "unresolvedRootBody": "This session is not linked to an identifiable team commander. Open the dashboard from a commander or active Swarm member session.",
     "statusActive": "Active",
     "statusDraining": "Draining",
     "statusCompleted": "Completed",
@@ -109,8 +110,8 @@
     "allKindsFilter": "All events",
     "taskFilterBanner": "Filtered by task {{taskId}}",
     "clearTaskFilterAction": "Clear filter",
-    "evictedNotice": "Earlier events through #{{seq}} were evicted from the journal buffer.",
-    "needsResyncNotice": "Event stream fell behind the journal window. Perform a full resync to restore consistency.",
+    "evictedNotice": "Earlier activity through #{{seq}} is no longer retained.",
+    "needsResyncNotice": "The activity stream fell behind. Run a full resync to catch up.",
     "resyncNowAction": "Resync Now",
     "loadOlderAction": "Load Older Events",
     "loadingOlderAction": "Loading...",
@@ -204,5 +205,14 @@
     "a11yActiveRuns": "Team Swarm: {{activeRuns}} active runs, 0 running members",
     "a11yAttention": "Team Swarm: {{running}} running, {{attention}} attention items ({{errors}} errors, {{warnings}} warnings, {{blocked}} blocked tasks)",
     "a11yDraining": "Team Swarm: {{drainingRuns}} draining runs"
+  },
+  "composerPill": {
+    "title": "Swarm Board",
+    "boardLabel": "Swarm Board",
+    "runningLabel": "Swarm · {{count}} active",
+    "a11yBoard": "Open Swarm Dashboard",
+    "a11yRunning": "Open Swarm Dashboard ({{count}} active members)",
+    "chooseRunTitle": "Choose Swarm Dashboard",
+    "chooseRunSubtitle": "Multiple active or draining Swarm runs exist in this workspace."
   }
 }

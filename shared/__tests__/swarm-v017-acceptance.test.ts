@@ -126,8 +126,8 @@ test("v0.17 rollback removes only swarmMode.maxDepth and preserves v9 sync and d
       "4cd4b66b2a112c85b65c18c58a0f34680d79c391289c8d08904991ee39c92202");
     const swarmMode = resolveSwarmModeState(buildSwarmModeTogglePatch(settings.swarmMode, false), nowMs);
     const prompt = buildCommanderPrompt({ preset, hostPlatform: "darwin", swarmMode });
-    assert.equal(prompt.length, 1800);
-    assert.equal(sha256(prompt), "700a01078610ad5fc65a8246d4219aa06d6cfd1643d151c6a78d90a6668611dc");
+    assert.equal(prompt.length, 1839);
+    assert.equal(sha256(prompt), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
   }
 });
 

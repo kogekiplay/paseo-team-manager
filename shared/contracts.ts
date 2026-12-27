@@ -14,7 +14,7 @@ import {
   SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
 } from "./swarm-board.ts";
 import { refineSwarmId, SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
-import { SwarmCapacitySummarySchema, SwarmMaxDepthSchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
+import { MAX_SWARM_DATE_MS, SwarmCapacitySummarySchema, SwarmMaxDepthSchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
 import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmText } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
@@ -358,7 +358,18 @@ export const WorkspaceSwarmFileClaimSummarySchema = z.strictObject({
   workspaceId: collaborationId.nullable(),
   claimedAtMs: swarmCount,
 });
+export const WorkspaceSwarmAgentTitleSchema = z.strictObject({
+  agentId: swarmId,
+  title: swarmSummaryText
+    .refine(value => !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(value))
+    .trim().min(1).max(160),
+});
+export type WorkspaceSwarmAgentTitle = z.infer<typeof WorkspaceSwarmAgentTitleSchema>;
+
 const collaborationFields = {
+  removedAgentTitleIds: z.array(swarmId).max(256).optional(),
+  agentTitlesAuthoritative: z.boolean().optional(),
+  agentTitles: z.array(WorkspaceSwarmAgentTitleSchema).max(256).optional(),
   contracts: z.array(WorkspaceSwarmContractSummarySchema).max(64).optional(),
   fileClaims: z.array(WorkspaceSwarmFileClaimSummarySchema).max(128).optional(),
 };
@@ -519,7 +530,30 @@ export const swarmBriefDecisionOutputSchema = z.strictObject({
   ok: z.boolean(), revision: swarmCount, eventSeq: swarmCount, brief: SwarmBriefSummarySchema.nullable(), error: rpcError,
 });
 
+export const SWARM_AUTO_DISPATCH_REASON_CODES = [
+  "MODE_CEILING_EXCEEDED", "MODE_CEILING_UNVERIFIED", "MODE_REAPPROVAL_REQUIRED", "LEAD_CEILING_EXCEEDED",
+  "TOOL_DISABLED", "PROVIDER_UNAVAILABLE", "CALLER_UNVERIFIED", "WORKSPACE_CREATE_UNAUTHORIZED",
+  "LAUNCH_POLICY_DRIFT", "AGENT_IDENTITY_MISMATCH", "CHECKOUT_UNVERIFIED", "BINDING_REJECTED",
+] as const;
+export const SwarmAutoDispatchReasonCodeSchema = z.enum(SWARM_AUTO_DISPATCH_REASON_CODES);
+export type SwarmAutoDispatchReasonCode = z.infer<typeof SwarmAutoDispatchReasonCodeSchema>;
+export const SwarmAutoDispatchRuntimeStatusSchema = z.strictObject({
+  outcome: z.enum(["manual_fallback", "policy_rejected"]),
+  reasonCode: SwarmAutoDispatchReasonCodeSchema,
+  recordedAt: z.int().min(1).max(MAX_SWARM_DATE_MS),
+});
+export const SwarmAutoDispatchStatusSchema = SwarmAutoDispatchRuntimeStatusSchema;
+export const swarmRuntimeStatusInputSchema = z.strictObject({});
+export const swarmRuntimeStatusOutputSchema = z.strictObject({
+  autoDispatchStatus: SwarmAutoDispatchRuntimeStatusSchema.nullable(),
+});
+export type SwarmAutoDispatchRuntimeStatusOutput = z.infer<typeof SwarmAutoDispatchRuntimeStatusSchema>;
+export type SwarmRuntimeStatusOutput = z.infer<typeof swarmRuntimeStatusOutputSchema>;
+
 export const WorkspaceTeamBadgeSchema = z.strictObject({
+  swarmRunning: swarmCount.optional(),
+  swarmRootCommanderIds: z.array(swarmId).max(32)
+    .refine(ids => ids.every((id, index) => index === 0 || ids[index - 1] < id)).optional(),
   workspaceId: swarmId, running: swarmCount, attention: swarmCount, activeRuns: swarmCount,
   drainingRuns: swarmCount, blockedTasks: swarmCount, warnings: swarmCount, errors: swarmCount,
 });
@@ -647,6 +681,16 @@ export const swarmUpdatesSubscription = defineSubscription({
 });
 export const getSwarmEventsRpc = defineRpc({
   name: "team.swarm_events", input: swarmEventsInputSchema, output: swarmEventsOutputSchema,
+});
+export const getSwarmRuntimeStatusRpc = defineRpc({
+  name: "team.swarm_runtime_status",
+  input: swarmRuntimeStatusInputSchema,
+  output: swarmRuntimeStatusOutputSchema,
+});
+export const swarmRuntimeStatusSubscription = defineSubscription({
+  name: "team.swarm_runtime_status_updates",
+  input: swarmRuntimeStatusInputSchema,
+  event: swarmRuntimeStatusOutputSchema,
 });
 export const getSwarmChangesRpc = defineRpc({
   name: "team.swarm_changes", input: swarmChangesInputSchema, output: swarmChangesOutputSchema,

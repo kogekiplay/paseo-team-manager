@@ -2023,7 +2023,7 @@ export function ProjectTeamsSection({
               ) : overwriteDiffStatus === "unparsed" ? (
                 <Text style={styles.errorText}>
                   {t("settings.projectTeams.export.overwriteUnparsedBlockedHint", {
-                    digest: existingOverwriteFile.digest.slice(0, 12) || "—",
+                    digest: existingOverwriteFile.digest.slice(0, 12) || "-",
                   })}
                 </Text>
               ) : overwriteDiff ? (
@@ -2038,7 +2038,7 @@ export function ProjectTeamsSection({
                   {overwriteDiff.nameChanged ? (
                     <Text style={styles.diffLine}>
                       {t("settings.projectTeams.export.overwriteNameDiff", {
-                        before: overwriteDiff.beforeName ?? "—",
+                        before: overwriteDiff.beforeName ?? "-",
                         after: overwriteDiff.afterName,
                       })}
                     </Text>
@@ -2046,8 +2046,8 @@ export function ProjectTeamsSection({
                   {overwriteDiff.descriptionChanged ? (
                     <Text style={styles.diffLine}>
                       {t("settings.projectTeams.export.overwriteDescriptionDiff", {
-                        before: overwriteDiff.beforeDescription || "—",
-                        after: overwriteDiff.afterDescription || "—",
+                        before: overwriteDiff.beforeDescription || "-",
+                        after: overwriteDiff.afterDescription || "-",
                       })}
                     </Text>
                   ) : null}
@@ -2070,8 +2070,8 @@ export function ProjectTeamsSection({
                         {item.status === "changed" && item.nameChanged ? (
                           <Text style={styles.diffDetailLine}>
                             {t("settings.projectTeams.export.overwriteRoleNameDiff", {
-                              before: item.beforeName ?? "—",
-                              after: item.afterName ?? "—",
+                              before: item.beforeName ?? "-",
+                              after: item.afterName ?? "-",
                             })}
                           </Text>
                         ) : null}
@@ -2086,27 +2086,27 @@ export function ProjectTeamsSection({
                               before:
                                 item.beforeConcurrency !== null
                                   ? `×${item.beforeConcurrency}`
-                                  : "—",
+                                  : "-",
                               after:
                                 item.afterConcurrency !== null
                                   ? `×${item.afterConcurrency}`
-                                  : "—",
+                                  : "-",
                             })}
                           </Text>
                         ) : null}
                         {item.purposeChanged ? (
                           <Text style={styles.diffDetailLine}>
                             {t("settings.projectTeams.export.overwritePurposeDiff", {
-                              before: item.beforePurpose || "—",
-                              after: item.afterPurpose || "—",
+                              before: item.beforePurpose || "-",
+                              after: item.afterPurpose || "-",
                             })}
                           </Text>
                         ) : null}
                         {item.modelHintChanged ? (
                           <Text style={styles.diffDetailLine}>
                             {t("settings.projectTeams.export.overwriteModelHintDiff", {
-                              before: item.beforeModelHint ?? "—",
-                              after: item.afterModelHint ?? "—",
+                              before: item.beforeModelHint ?? "-",
+                              after: item.afterModelHint ?? "-",
                             })}
                           </Text>
                         ) : null}

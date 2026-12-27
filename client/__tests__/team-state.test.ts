@@ -54,6 +54,7 @@ import {
   deriveSessionTitlePanelView,
   getCompactMemberPoolSummary,
   openSwarmDashboardForRootTarget,
+  SwarmDashboardOpenError,
   shouldFetchDesktopQaStatus,
   slashArgsRequireHostPresets,
   splitPresetMembers,
@@ -4845,8 +4846,9 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     const fallbacks: string[] = [];
 
     // 1. Cross-workspace WITHOUT navigation.openWorkspace (standard PluginAgentCommandContext):
-    // MUST invoke client.openPanel with Root workspaceId, agentId, and location: "workspace"
-    // so Paseo both opens the panel AND switches foreground to Root's workspace!
+    // First opens/moves the dashboard into Root's main workspace pane via getWorkspaceLayout(ws-root),
+    // THEN invokes client.openPanel with Root workspaceId, agentId, and location: "workspace"
+    // so Paseo switches foreground to Root's workspace with the panel already in the main pane!
     openSwarmDashboardForRootTarget({
       target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
       currentWorkspaceId: "ws-worker-worktree",
@@ -4871,7 +4873,8 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
       panelId: "swarm-dashboard",
     });
 
-    assert.equal(layoutOpens.length, 0);
+    assert.equal(layoutOpens.length, 1);
+    assert.equal(layoutOpens[0]?.wsId, "ws-root");
     assert.deepEqual(clientOpenPanels, [
       {
         panelId: "swarm-dashboard",
@@ -4912,8 +4915,8 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
       panelId: "swarm-dashboard",
     });
 
-    assert.equal(layoutOpens.length, 1);
-    assert.equal(layoutOpens[0]?.wsId, "ws-root");
+    assert.equal(layoutOpens.length, 2);
+    assert.equal(layoutOpens[1]?.wsId, "ws-root");
     assert.deepEqual(navOpenWorkspaces, [{ workspaceId: "ws-root" }]);
     assert.equal(clientOpenPanels.length, 0);
 
@@ -4941,6 +4944,407 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
 
     assert.equal(layoutOpens.length, 1);
     assert.equal(clientOpenPanels.length, 0);
+  });
+
+  it("[v0.19.1 Wave 4B P1-2] cross-worktree dashboard open moves target Explorer tab to main pane before switching foreground and preserves rootCommanderId on last-resort fallback", () => {
+    const events: string[] = [];
+    const targetLayoutWithExplorerTab = {
+      get: () => ({
+        focusedPaneId: "pane-exp",
+        focusedTabId: "tab-dash-root",
+        explorer: { visible: true, width: 320, paneId: "pane-exp" },
+        panes: [
+          {
+            id: "pane-exp",
+            kind: "explorer" as const,
+            tabIds: ["tab-dash-root"],
+            activeTabId: "tab-dash-root",
+          },
+          {
+            id: "pane-main-root",
+            kind: "main" as const,
+            tabIds: ["tab-chat"],
+            activeTabId: "tab-chat",
+          },
+        ],
+        tabs: [
+          {
+            id: "tab-dash-root",
+            paneId: "pane-exp",
+            panelId: "paseo-team-manager/swarm-dashboard",
+            locations: ["workspace", "explorer"] as const,
+            title: "Swarm Dashboard",
+            modified: false,
+            params: { agentId: "root-cmd-1" },
+          },
+        ],
+      }),
+      move: (tabId: string, placement: unknown) => {
+        events.push(`move:${tabId}:${JSON.stringify(placement)}`);
+      },
+      focus: (tabId: string) => {
+        events.push(`focus:${tabId}`);
+      },
+      open: () => {
+        events.push("open:unexpected");
+      },
+    };
+
+    // 1. Cross-worktree WITH navigation: moves Explorer tab to main pane & focuses BEFORE navigation.openWorkspace
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker",
+      currentWorkspaceLayout: undefined,
+      getWorkspaceLayout: (wsId) =>
+        wsId === "ws-root" ? targetLayoutWithExplorerTab : undefined,
+      navigation: {
+        openWorkspace: ({ workspaceId }) => {
+          events.push(`nav:${workspaceId}`);
+        },
+      },
+      openPanelFallback: () => {
+        events.push("fallback:unexpected");
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.deepEqual(events, [
+      'move:tab-dash-root:{"type":"pane","paneId":"pane-main-root"}',
+      "focus:tab-dash-root",
+      "nav:ws-root",
+    ]);
+
+    // 2. Cross-worktree WITHOUT navigation or openPanelOnClient: moves Explorer tab to main pane THEN calls openPanelFallback with resolved target
+    events.length = 0;
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker",
+      currentWorkspaceLayout: undefined,
+      getWorkspaceLayout: (wsId) =>
+        wsId === "ws-root" ? targetLayoutWithExplorerTab : undefined,
+      openPanelFallback: (panelId, resolvedTarget) => {
+        events.push(
+          `fallback:${panelId}:${resolvedTarget?.workspaceId}:${resolvedTarget?.rootCommanderId}`,
+        );
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.deepEqual(events, [
+      'move:tab-dash-root:{"type":"pane","paneId":"pane-main-root"}',
+      "focus:tab-dash-root",
+      "fallback:swarm-dashboard:ws-root:root-cmd-1",
+    ]);
+
+    // 3. index.client.tsx wiring: Command Center and /team dashboard pass currentAgentId
+    // and command-level openCurrentSessionPanel without fake-casting openPanel to accept agentId/workspaceId
+    const entrySrc = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../index.client.tsx"),
+      "utf8",
+    );
+    assert.doesNotMatch(
+      entrySrc,
+      /openPanelFallback:\s*\([^)]*\)\s*=>\s*\{\s*void ctx\.openPanel\(panelId\)/,
+      "Last-resort openPanelFallback must never call bare ctx.openPanel(panelId) dropping rootCommanderId",
+    );
+    assert.doesNotMatch(
+      entrySrc,
+      /\(\s*openPanel\s+as\s*\(/,
+      "Command-level openPanel must never be type-cast to accept agentId/workspaceId",
+    );
+    assert.match(entrySrc, /currentAgentId:\s*agent\.id/);
+    assert.match(entrySrc, /openCurrentSessionPanel:\s*\(panelId,\s*opts\)\s*=>/);
+    assert.match(entrySrc, /panel\.dashboardOpenFailed/);
+  });
+
+  it("[v0.19.1 Wave 5B R3-2-P1] enforces explicit Root contract on fallback and handles cross-workspace foreground switch errors without opening wrong session", () => {
+    // 1. Member B -> Root A (same workspace): layout & client.openPanel unavailable -> MUST NOT call command-level openPanel, throws clear SwarmDashboardOpenError
+    const currentSessionCalls: Array<{ panelId: string; options: { location: "workspace" } }> = [];
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+          currentWorkspaceId: "ws-1",
+          currentAgentId: "member-B",
+          currentWorkspaceLayout: undefined,
+          getWorkspaceLayout: () => undefined,
+          openPanelOnClient: undefined,
+          openCurrentSessionPanel: (panelId, options) => {
+            currentSessionCalls.push({ panelId, options });
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "Unable to open the team commander's Swarm Dashboard from this session.",
+        });
+      },
+      (err: unknown) =>
+        err instanceof SwarmDashboardOpenError &&
+        err.code === "explicit_root_unavailable" &&
+        err.message.includes("Swarm Dashboard"),
+    );
+    assert.equal(
+      currentSessionCalls.length,
+      0,
+      "Command-level openPanel MUST NOT be called when target rootCommanderId !== currentAgentId",
+    );
+
+    // 2. Current session IS Root A in same workspace: layout & client.openPanel unavailable -> degrades cleanly to openCurrentSessionPanel(panelId, { location: "workspace" })
+    currentSessionCalls.length = 0;
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+      currentWorkspaceId: "ws-1",
+      currentAgentId: "root-A",
+      currentWorkspaceLayout: {
+        open: () => {
+          throw new Error("layout unavailable");
+        },
+      },
+      getWorkspaceLayout: () => undefined,
+      openPanelOnClient: undefined,
+      openCurrentSessionPanel: (panelId, options) => {
+        currentSessionCalls.push({ panelId, options });
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(currentSessionCalls, [
+      { panelId: "swarm-dashboard", options: { location: "workspace" } },
+    ]);
+
+    // 3a. Cross-workspace: targetLayout opens in main pane, navigation.openWorkspace throws "Plugin panel context is unavailable",
+    //     openPanelOnClient succeeds -> safely recovers foreground switch via explicit Root client.openPanel
+    const events: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-A", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker",
+      currentAgentId: "member-B",
+      currentWorkspaceLayout: undefined,
+      getWorkspaceLayout: (wsId) =>
+        wsId === "ws-root"
+          ? {
+              open: (target) => {
+                events.push(`targetLayout.open:${target.params?.agentId}`);
+              },
+            }
+          : undefined,
+      navigation: {
+        openWorkspace: () => {
+          events.push("nav.openWorkspace:throw");
+          throw new Error("Plugin panel context is unavailable");
+        },
+      },
+      openPanelOnClient: (panelId, options) => {
+        events.push(`client.openPanel:${panelId}:${options.workspaceId}:${options.agentId}:${options.location}`);
+      },
+      openCurrentSessionPanel: () => {
+        events.push("currentSessionPanel:unexpected");
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(events, [
+      "targetLayout.open:root-A",
+      "nav.openWorkspace:throw",
+      "client.openPanel:swarm-dashboard:ws-root:root-A:workspace",
+    ]);
+
+    // 3b. Cross-workspace: targetLayout opens in main pane, BOTH navigation.openWorkspace AND client.openPanel throw
+    //     "Plugin panel context is unavailable" -> NEVER calls openCurrentSessionPanel (never opens member B), throws foreground_switch_failed
+    const events3b: string[] = [];
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-root" },
+          currentWorkspaceId: "ws-worker",
+          currentAgentId: "member-B",
+          currentWorkspaceLayout: undefined,
+          getWorkspaceLayout: (wsId) =>
+            wsId === "ws-root"
+              ? {
+                  open: (target) => {
+                    events3b.push(`targetLayout.open:${target.params?.agentId}`);
+                  },
+                }
+              : undefined,
+          navigation: {
+            openWorkspace: () => {
+              events3b.push("nav.openWorkspace:throw");
+              throw new Error("Plugin panel context is unavailable");
+            },
+          },
+          openPanelOnClient: () => {
+            events3b.push("client.openPanel:throw");
+            throw new Error("Plugin panel context is unavailable");
+          },
+          openCurrentSessionPanel: () => {
+            events3b.push("currentSessionPanel:unexpected");
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "无法从当前会话打开团队指挥的 Swarm 看板。",
+        });
+      },
+      (err: unknown) =>
+        err instanceof SwarmDashboardOpenError &&
+        err.code === "foreground_switch_failed" &&
+        err.message === "无法从当前会话打开团队指挥的 Swarm 看板。",
+    );
+    assert.deepEqual(events3b, [
+      "targetLayout.open:root-A",
+      "nav.openWorkspace:throw",
+      "client.openPanel:throw",
+    ]);
+  });
+
+  it("[v0.19.1 Wave 6B R4-2-P2 (1)] catches errors thrown by getWorkspaceLayout(targetWorkspaceId) and falls back to explicit-Root client.openPanel or localized SwarmDashboardOpenError", () => {
+    // 1. getWorkspaceLayout throws raw Error -> safely caught and falls back to explicit-Root openPanelOnClient
+    const events: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-A", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker",
+      currentAgentId: "member-B",
+      currentWorkspaceLayout: undefined,
+      getWorkspaceLayout: () => {
+        events.push("getWorkspaceLayout:throw");
+        throw new Error("workspaceLayout registry unavailable");
+      },
+      openPanelOnClient: (panelId, options) => {
+        events.push(
+          `client.openPanel:${panelId}:${options.workspaceId}:${options.agentId}:${options.location}`,
+        );
+      },
+      openCurrentSessionPanel: () => {
+        events.push("currentSessionPanel:unexpected");
+      },
+      panelId: "swarm-dashboard",
+      openFailedMessage: "无法从当前会话打开团队指挥的 Swarm 看板。",
+    });
+    assert.deepEqual(events, [
+      "getWorkspaceLayout:throw",
+      "client.openPanel:swarm-dashboard:ws-root:root-A:workspace",
+    ]);
+
+    // 2. getWorkspaceLayout throws AND openPanelOnClient unavailable -> throws localized SwarmDashboardOpenError (never raw Error, never calls openCurrentSessionPanel)
+    const events2: string[] = [];
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-root" },
+          currentWorkspaceId: "ws-worker",
+          currentAgentId: "member-B",
+          currentWorkspaceLayout: undefined,
+          getWorkspaceLayout: () => {
+            events2.push("getWorkspaceLayout:throw");
+            throw new Error("raw workspaceLayout handle failure");
+          },
+          openPanelOnClient: undefined,
+          openCurrentSessionPanel: () => {
+            events2.push("currentSessionPanel:unexpected");
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "Unable to open the team commander's Swarm Dashboard from this session.",
+        });
+      },
+      (err: unknown) =>
+        err instanceof SwarmDashboardOpenError &&
+        err.code === "explicit_root_unavailable" &&
+        err.message ===
+          "Unable to open the team commander's Swarm Dashboard from this session.",
+    );
+    assert.deepEqual(events2, ["getWorkspaceLayout:throw"]);
+  });
+
+  it("[v0.19.1 Wave 7B R5-2-P2 (1)] wraps raw errors thrown by openPanelFallback (cross-workspace and same-workspace) into localized SwarmDashboardOpenError", () => {
+    const rawCrossErr = new Error("raw fallback failure (cross-workspace)");
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-root" },
+          currentWorkspaceId: "ws-worker",
+          currentAgentId: "member-B",
+          currentWorkspaceLayout: undefined,
+          getWorkspaceLayout: undefined,
+          openPanelOnClient: undefined,
+          openPanelFallback: () => {
+            throw rawCrossErr;
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "无法从当前会话打开团队指挥的 Swarm 看板。",
+        });
+      },
+      (err: unknown) =>
+        err instanceof SwarmDashboardOpenError &&
+        err.code === "explicit_root_unavailable" &&
+        err.message === "无法从当前会话打开团队指挥的 Swarm 看板。" &&
+        err.cause === rawCrossErr,
+    );
+
+    const rawSameErr = new Error("raw fallback failure (same-workspace)");
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+          currentWorkspaceId: "ws-1",
+          currentAgentId: "member-B",
+          currentWorkspaceLayout: undefined,
+          openPanelOnClient: undefined,
+          openPanelFallback: () => {
+            throw rawSameErr;
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "Unable to open the team commander's Swarm Dashboard from this session.",
+        });
+      },
+      (err: unknown) =>
+        err instanceof SwarmDashboardOpenError &&
+        err.code === "explicit_root_unavailable" &&
+        err.message ===
+          "Unable to open the team commander's Swarm Dashboard from this session." &&
+        err.cause === rawSameErr,
+    );
+
+    // Already a SwarmDashboardOpenError -> rethrown as-is without double wrapping
+    const existingErr = new SwarmDashboardOpenError(
+      "foreground_switch_failed",
+      "Custom localized switch error",
+    );
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-root" },
+          currentWorkspaceId: "ws-worker",
+          currentAgentId: "member-B",
+          currentWorkspaceLayout: undefined,
+          openPanelFallback: () => {
+            throw existingErr;
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "Fallback message should not override",
+        });
+      },
+      (err: unknown) => err === existingErr,
+    );
+  });
+
+  it("[v0.19.1 Wave 7B R5-2-P2 (1)] wraps raw errors thrown by same-session openCurrentSessionPanel fallback into localized SwarmDashboardOpenError", () => {
+    const rawSessionPanelErr = new Error("raw host openPanel IPC error");
+    assert.throws(
+      () => {
+        openSwarmDashboardForRootTarget({
+          target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+          currentWorkspaceId: "ws-1",
+          currentAgentId: "root-A",
+          currentWorkspaceLayout: undefined,
+          openPanelOnClient: undefined,
+          openCurrentSessionPanel: () => {
+            throw rawSessionPanelErr;
+          },
+          panelId: "swarm-dashboard",
+          openFailedMessage: "无法从当前会话打开团队指挥的 Swarm 看板。",
+        });
+      },
+      (err: unknown) =>
+        err instanceof SwarmDashboardOpenError &&
+        err.code === "explicit_root_unavailable" &&
+        err.message === "无法从当前会话打开团队指挥的 Swarm 看板。" &&
+        err.cause === rawSessionPanelErr,
+    );
   });
 
   it("[v0.18.0 Fix Wave 6B P2-3 (R2-P2-4)] distinguishes host settings read failure from missing colliding preset across cold/hot states and isolates hosts", async () => {

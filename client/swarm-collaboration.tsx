@@ -18,6 +18,7 @@ import {
   matchesFocusedContract,
   SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS,
   type FocusedContractTarget,
+  type SwarmAgentDisplayParts,
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import {
@@ -29,6 +30,7 @@ export interface SwarmCollaborationViewProps {
   readonly board: WorkspaceSwarmBoardSummary;
   readonly currentWorkspaceId: string;
   readonly agentLabelById: ReadonlyMap<string, string>;
+  readonly agentDisplayPartsById?: ReadonlyMap<string, SwarmAgentDisplayParts>;
   readonly focusedContract?: FocusedContractTarget | null;
   readonly navigation: SwarmNavigationCapabilities;
   readonly theme: PluginTheme;
@@ -68,6 +70,7 @@ export function SwarmCollaborationView({
   board,
   currentWorkspaceId,
   agentLabelById,
+  agentDisplayPartsById,
   focusedContract,
   navigation,
   theme,
@@ -132,12 +135,14 @@ export function SwarmCollaborationView({
           flexWrap: "wrap",
           gap: 5,
           flexShrink: 1,
+          minWidth: 0,
         },
         itemTitle: {
           color: theme.colors.foreground,
           fontSize: 12,
           fontWeight: "700",
           flexShrink: 1,
+          minWidth: 0,
         },
         bodyText: {
           color: theme.colors.foreground,
@@ -225,6 +230,27 @@ export function SwarmCollaborationView({
           borderWidth: 1,
           borderColor: `${theme.colors.accent}48`,
           backgroundColor: `${theme.colors.accent}14`,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
+        },
+        truncatableText: {
+          flexShrink: 1,
+          minWidth: 0,
+        },
+        disambiguatorTag: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10,
+          fontWeight: "600",
+          flexShrink: 0,
+        },
+        routeInlineRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          flexShrink: 1,
+          minWidth: 0,
+          maxWidth: "100%",
         },
       }),
     [theme],
@@ -504,23 +530,48 @@ export function SwarmCollaborationView({
                   </View>
 
                   <View style={styles.titleRow}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() => handleOpenClaimOwner(claim)}
-                      style={styles.linkPill}
-                    >
-                      <Icon
-                        name="ExternalLink"
-                        size={10}
-                        color={theme.colors.accent}
-                      />
-                      <Text style={styles.pillTextAccent}>
-                        {t("collaboration.claimOwnerLabel", {
-                          role: claim.ownerRoleId,
-                          agent: ownerName,
-                        })}
-                      </Text>
-                    </Pressable>
+                    {(() => {
+                      const ownerParts = agentDisplayPartsById?.get(
+                        claim.ownerAgentId,
+                      );
+                      const ownerDisplayName = ownerParts?.label ?? ownerName;
+                      const ownerDisambiguator =
+                        ownerParts?.disambiguator ?? null;
+                      return (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => handleOpenClaimOwner(claim)}
+                          style={styles.linkPill}
+                        >
+                          <Icon
+                            name="ExternalLink"
+                            size={10}
+                            color={theme.colors.accent}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                            style={[
+                              styles.pillTextAccent,
+                              styles.truncatableText,
+                            ]}
+                          >
+                            {t("collaboration.claimOwnerLabel", {
+                              role: claim.ownerRoleId,
+                              agent: ownerDisplayName,
+                            })}
+                          </Text>
+                          {ownerDisambiguator ? (
+                            <Text
+                              numberOfLines={1}
+                              style={styles.disambiguatorTag}
+                            >
+                              {ownerDisambiguator}
+                            </Text>
+                          ) : null}
+                        </Pressable>
+                      );
+                    })()}
 
                     {onJumpToTask ? (
                       <Pressable
@@ -614,7 +665,76 @@ export function SwarmCollaborationView({
                           {t(SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS[msg.kind])}
                         </Text>
                       </View>
-                      <Text style={styles.mutedText}>{routeText}</Text>
+                      {(() => {
+                        const fromParts = msg.fromAgentId
+                          ? agentDisplayPartsById?.get(msg.fromAgentId)
+                          : undefined;
+                        const toParts = msg.toAgentId
+                          ? agentDisplayPartsById?.get(msg.toAgentId)
+                          : undefined;
+                        if (
+                          fromParts?.disambiguator ||
+                          toParts?.disambiguator
+                        ) {
+                          const targetLabel = route.toDirectLabel
+                            ? (toParts?.label ?? route.toDirectLabel)
+                            : route.directedTaskId
+                              ? t("collaboration.messageToTaskTarget", {
+                                  taskId: route.directedTaskId,
+                                })
+                              : t("collaboration.messageBroadcast");
+                          return (
+                            <View style={styles.routeInlineRow}>
+                              <Text
+                                numberOfLines={1}
+                                ellipsizeMode="tail"
+                                style={[
+                                  styles.mutedText,
+                                  styles.truncatableText,
+                                ]}
+                              >
+                                {fromParts?.label ?? route.fromLabel}
+                              </Text>
+                              {fromParts?.disambiguator ? (
+                                <Text
+                                  numberOfLines={1}
+                                  style={styles.disambiguatorTag}
+                                >
+                                  {fromParts.disambiguator}
+                                </Text>
+                              ) : null}
+                              <Text style={styles.mutedText}>→</Text>
+                              <Text
+                                numberOfLines={1}
+                                ellipsizeMode="tail"
+                                style={[
+                                  styles.mutedText,
+                                  styles.truncatableText,
+                                ]}
+                              >
+                                {targetLabel}
+                              </Text>
+                              {toParts?.disambiguator ? (
+                                <Text
+                                  numberOfLines={1}
+                                  style={styles.disambiguatorTag}
+                                >
+                                  {toParts.disambiguator}
+                                </Text>
+                              ) : null}
+                            </View>
+                          );
+                        }
+                        return (
+                          <Text
+                            numberOfLines={2}
+                            ellipsizeMode="tail"
+                            style={[styles.mutedText, styles.truncatableText]}
+                          >
+                            {routeText}
+                          </Text>
+                        );
+                      })()}
                     </View>
                     {timeStr ? (
                       <Text style={styles.mutedText}>{timeStr}</Text>

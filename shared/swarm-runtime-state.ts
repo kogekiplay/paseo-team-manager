@@ -1,11 +1,11 @@
 import { z } from "zod";
+import { SwarmDispatchIdentifierSchema as id, swarmHandoffFields } from "./swarm-board.ts";
 import { SwarmDeliveryOwnerSchema } from "./swarm-capacity.ts";
 import { SwarmWakeReasonSchema } from "./swarm-events.ts";
-import { isSafeSwarmPublicId, isSafeSwarmPublicText, SWARM_DISPATCH_PHASES, swarmUtf8ByteLength } from "./swarm-plan.ts";
+import { isSafeSwarmPublicText, SWARM_DISPATCH_PHASES, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import type { SwarmManualBindingRecord } from "./swarm-scope.ts";
 
 export const MAX_SWARM_RUNTIME_PRIVATE_BYTES = 131_072;
-const id = z.string().min(1).max(256).refine(value => value.trim() === value && isSafeSwarmPublicId(value));
 const count = z.int().nonnegative();
 const positive = z.int().positive();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -136,10 +136,8 @@ export const SwarmStallStateSchema = z.strictObject({
 });
 export type SwarmStallState = z.infer<typeof SwarmStallStateSchema>;
 
-const notes = z.array(z.string().min(1).max(1500)
-  .refine(text => isSafeSwarmPublicText(text.replace(/[\r\n\t]/g, " ")))).max(64).optional();
 export const SwarmHandoffSchema = z.strictObject({
-  ...attemptFields, blueprintRefs: notes, decisions: notes, acceptance: notes, forbidden: notes,
+  ...attemptFields, ...swarmHandoffFields,
 });
 export type SwarmHandoff = z.infer<typeof SwarmHandoffSchema>;
 

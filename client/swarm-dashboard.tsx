@@ -37,6 +37,7 @@ import {
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
 import { isPanelTabVisible } from "./settings-layout-model.ts";
 import {
+  EMPTY_SWARM_AGENT_TITLES,
   SwarmActivityController,
   type SwarmActivitySnapshot,
   type SwarmActivityTransport,
@@ -45,6 +46,7 @@ import { SwarmCollaborationView } from "./swarm-collaboration.tsx";
 import {
   applyContractJumpToTabState,
   buildSwarmBriefDecisionInput,
+  buildSwarmDashboardAgentDisplayPartsMap,
   buildSwarmDashboardAgentLabelMap,
   classifySwarmDashboardLayout,
   computeDashboardTaskScrollY,
@@ -161,6 +163,7 @@ function getTaskStatusColor(
 
 const EMPTY_SNAPSHOT: SwarmActivitySnapshot = {
   board: null,
+  agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
   events: [],
   filteredEvents: [],
   loading: false,
@@ -371,10 +374,22 @@ export function SwarmDashboardPanel({
 
   const board = snapshot.board;
 
-  const agentLabelById = useMemo(
-    () => buildSwarmDashboardAgentLabelMap(board, snapshot.events),
-    [board, snapshot.events],
+  const agentDisplayPartsById = useMemo(
+    () =>
+      buildSwarmDashboardAgentDisplayPartsMap(
+        board,
+        snapshot.events,
+        snapshot.agentTitlesById,
+      ),
+    [board, snapshot.events, snapshot.agentTitlesById],
   );
+  const agentLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [id, parts] of agentDisplayPartsById) {
+      map.set(id, parts.fullLabel);
+    }
+    return map;
+  }, [agentDisplayPartsById]);
   const layoutMode = classifySwarmDashboardLayout(panelWidth, layout.compact);
 
   // Full-clear cached scroll offsets only when the layout tree structure itself changes.
@@ -1027,6 +1042,12 @@ export function SwarmDashboardPanel({
           justifyContent: "space-between",
           flexWrap: "wrap",
           gap: 6,
+          minWidth: 0,
+        },
+        taskOwnerWrap: {
+          flexShrink: 1,
+          maxWidth: "100%",
+          minWidth: 0,
         },
         emptyCard: {
           padding: 20,
@@ -1077,9 +1098,15 @@ export function SwarmDashboardPanel({
   ) => {
     const isHighlighted = highlightState.taskId === task.taskId;
     const statusColor = getTaskStatusColor(task.status, theme.colors);
+    const ownerParts = task.ownerAgentId
+      ? agentDisplayPartsById.get(task.ownerAgentId)
+      : undefined;
     const ownerLabel = task.ownerAgentId
-      ? (agentLabelById.get(task.ownerAgentId) ?? task.ownerAgentId)
+      ? (ownerParts?.label ??
+        agentLabelById.get(task.ownerAgentId) ??
+        task.ownerAgentId)
       : t("dashboard.taskUnassigned");
+    const ownerDisambiguator = ownerParts?.disambiguator ?? null;
 
     return (
       <View
@@ -1169,14 +1196,17 @@ export function SwarmDashboardPanel({
 
         <View style={styles.taskFooter}>
           {task.ownerAgentId ? (
-            <SwarmTaskOwnerLink
-              task={task}
-              ownerLabel={ownerLabel}
-              currentWorkspaceId={workspaceId}
-              navigation={navCapabilities}
-              theme={theme}
-              onToast={showInfoToast}
-            />
+            <View style={styles.taskOwnerWrap}>
+              <SwarmTaskOwnerLink
+                task={task}
+                ownerLabel={ownerLabel}
+                ownerDisambiguator={ownerDisambiguator}
+                currentWorkspaceId={workspaceId}
+                navigation={navCapabilities}
+                theme={theme}
+                onToast={showInfoToast}
+              />
+            </View>
           ) : (
             <Text style={styles.mutedText}>{t("dashboard.taskUnassigned")}</Text>
           )}
@@ -1895,6 +1925,7 @@ export function SwarmDashboardPanel({
                   board={board}
                   currentWorkspaceId={workspaceId}
                   agentLabelById={agentLabelById}
+                  agentDisplayPartsById={agentDisplayPartsById}
                   focusedContract={focusedContract}
                   navigation={navCapabilities}
                   theme={theme}
@@ -1912,6 +1943,7 @@ export function SwarmDashboardPanel({
                     hasMoreOlder={snapshot.hasMoreOlder}
                     loadingOlder={snapshot.loadingOlder}
                     agentLabelById={agentLabelById}
+                    agentDisplayPartsById={agentDisplayPartsById}
                     theme={theme}
                     embedded={true}
                     onChangeFilter={(next) => controller?.setFilter(next)}
@@ -1974,6 +2006,7 @@ export function SwarmDashboardPanel({
                 board={board}
                 currentWorkspaceId={workspaceId}
                 agentLabelById={agentLabelById}
+                agentDisplayPartsById={agentDisplayPartsById}
                 focusedContract={focusedContract}
                 navigation={navCapabilities}
                 theme={theme}
@@ -1991,6 +2024,7 @@ export function SwarmDashboardPanel({
                   hasMoreOlder={snapshot.hasMoreOlder}
                   loadingOlder={snapshot.loadingOlder}
                   agentLabelById={agentLabelById}
+                  agentDisplayPartsById={agentDisplayPartsById}
                   theme={theme}
                   embedded={true}
                   onChangeFilter={(next) => controller?.setFilter(next)}
@@ -2015,6 +2049,7 @@ export function SwarmDashboardPanel({
         hasMoreOlder={snapshot.hasMoreOlder}
         loadingOlder={snapshot.loadingOlder}
         agentLabelById={agentLabelById}
+        agentDisplayPartsById={agentDisplayPartsById}
         theme={theme}
         onChangeFilter={(next) => controller?.setFilter(next)}
         onLoadOlder={() => void controller?.loadOlder()}

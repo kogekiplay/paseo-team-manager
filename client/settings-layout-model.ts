@@ -14,6 +14,7 @@ import type {
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmTaskSummary,
   WorkspaceTeamAgent,
+  WorkspaceTeamBadge,
   WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
 import type { ModelHealth } from "../shared/freefall-model-health.ts";
@@ -46,16 +47,20 @@ import {
   DEFAULT_SWARM_MAX_DEPTH,
   isCommanderSwarmPoolChild,
   isProviderIncludedInSwarm,
+  isSwarmFixedExpiryInPast,
+  MAX_SWARM_DATE_MS,
   MAX_SWARM_PROVIDERS,
   normalizeSwarmModeSettings,
   normalizeSwarmProviders,
   resolveEffectiveMemberConcurrency,
+  resolveSwarmExpiryMode,
   resolveSwarmModeState,
   resolveSwarmTotalConcurrencyCap,
   type ResolvedSwarmModeState,
   type SwarmCapacitySummary,
   type SwarmConcurrencyMode,
   type SwarmDurationHours,
+  type SwarmExpiryMode,
   type SwarmMaxDepth,
   type SwarmModeSettings,
   type SwarmModeSettingsPatch,
@@ -1509,6 +1514,8 @@ export interface SwarmBannerView {
   readonly expired: boolean;
   readonly enabled: boolean;
   readonly manual: boolean;
+  readonly expiryMode: SwarmExpiryMode;
+  readonly fixedExpiresAt: number | null;
   readonly remainingMs: number | null;
   readonly expiresAt: number | null;
   readonly providers: readonly string[];
@@ -1750,6 +1757,463 @@ export function formatSwarmRemainingTime(
   return isZh ? `${minutes}分钟` : `${minutes}m`;
 }
 
+function padTwoDigits(value: number): string {
+  return String(Math.trunc(value)).padStart(2, "0");
+}
+
+export function formatSwarmLocalDateTimeInput(timestampMs: number): string {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) {
+    return "";
+  }
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) {
+    return "";
+  }
+  const yyyy = String(d.getFullYear()).padStart(4, "0");
+  const mm = padTwoDigits(d.getMonth() + 1);
+  const dd = padTwoDigits(d.getDate());
+  const hh = padTwoDigits(d.getHours());
+  const min = padTwoDigits(d.getMinutes());
+  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+}
+
+export function formatSwarmLocalDeadlineShort(
+  timestampMs: number | null | undefined,
+  nowMs = Date.now(),
+): string | null {
+  if (
+    timestampMs === null ||
+    timestampMs === undefined ||
+    typeof timestampMs !== "number" ||
+    !Number.isFinite(timestampMs)
+  ) {
+    return null;
+  }
+  const d = new Date(timestampMs);
+  if (Number.isNaN(d.getTime())) {
+    return null;
+  }
+  const mm = padTwoDigits(d.getMonth() + 1);
+  const dd = padTwoDigits(d.getDate());
+  const hh = padTwoDigits(d.getHours());
+  const min = padTwoDigits(d.getMinutes());
+  const nowDate = new Date(nowMs);
+  if (
+    !Number.isNaN(nowDate.getTime()) &&
+    d.getFullYear() !== nowDate.getFullYear()
+  ) {
+    const yyyy = String(d.getFullYear()).padStart(4, "0");
+    return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+  }
+  return `${mm}-${dd} ${hh}:${min}`;
+}
+
+export type SwarmFixedExpiryValidationError =
+  | "empty"
+  | "invalid_format"
+  | "invalid_date"
+  | "in_past";
+
+export type SwarmLocalDateTimeParseResult =
+  | {
+      readonly ok: true;
+      readonly timestampMs: number;
+      readonly normalizedInput: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error: SwarmFixedExpiryValidationError;
+    };
+
+const SWARM_LOCAL_DATETIME_RE =
+  /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+)(\d{1,2}):(\d{1,2})$/;
+const SWARM_LOCAL_TIME_ONLY_RE = /^(\d{1,2}):(\d{1,2})$/;
+
+const DST_OFFSET_PROBE_HOURS = [-6, -2, -1, 0, 1, 2, 6] as const;
+const MAX_SHORTHAND_DAY_SEARCH = 7;
+
+/**
+ * Returns every real Unix timestamp (sorted ascending) where the host local
+ * timezone wall-clock matches `(year, monthIndex, day, hour, minute, 0, 0)`.
+ *
+ * - Normal day: 1 instant.
+ * - Fall-back DST ambiguous hour (e.g. America/New_York 2026-11-01 01:30): 2 instants.
+ * - Spring-forward DST non-existent hour (e.g. America/New_York 2026-03-08 02:30)
+ *   or invalid calendar date (e.g. Feb 30): 0 instants.
+ */
+function findMatchingLocalWallClockInstants(
+  year: number,
+  monthIndex: number,
+  day: number,
+  hour: number,
+  minute: number,
+): number[] {
+  const approxUtcMs = Date.UTC(year, monthIndex, day, hour, minute, 0, 0);
+  if (!Number.isFinite(approxUtcMs)) {
+    return [];
+  }
+  const approxDate = new Date(approxUtcMs);
+  if (
+    approxDate.getUTCFullYear() !== year ||
+    approxDate.getUTCMonth() !== monthIndex ||
+    approxDate.getUTCDate() !== day ||
+    approxDate.getUTCHours() !== hour ||
+    approxDate.getUTCMinutes() !== minute
+  ) {
+    return [];
+  }
+
+  const baseLocalMs = new Date(year, monthIndex, day, hour, minute, 0, 0).getTime();
+  const anchorMs = Number.isFinite(baseLocalMs) ? baseLocalMs : approxUtcMs;
+  const observedOffsets = new Set<number>();
+  for (const deltaHours of DST_OFFSET_PROBE_HOURS) {
+    const probe = new Date(anchorMs + deltaHours * 3_600_000);
+    if (!Number.isNaN(probe.getTime())) {
+      observedOffsets.add(probe.getTimezoneOffset());
+    }
+  }
+
+  const matches: number[] = [];
+  for (const offsetMin of observedOffsets) {
+    const candidateMs = approxUtcMs + offsetMin * 60_000;
+    if (!Number.isFinite(candidateMs) || candidateMs <= 0) {
+      continue;
+    }
+    const localDate = new Date(candidateMs);
+    if (
+      localDate.getFullYear() === year &&
+      localDate.getMonth() === monthIndex &&
+      localDate.getDate() === day &&
+      localDate.getHours() === hour &&
+      localDate.getMinutes() === minute &&
+      localDate.getSeconds() === 0 &&
+      localDate.getMilliseconds() === 0
+    ) {
+      if (!matches.includes(candidateMs)) {
+        matches.push(candidateMs);
+      }
+    }
+  }
+  matches.sort((a, b) => a - b);
+  return matches;
+}
+
+export function parseSwarmLocalDateTimeInput(
+  raw: string,
+  nowMs = Date.now(),
+): SwarmLocalDateTimeParseResult {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "empty" };
+  }
+
+  const timeOnlyMatch = SWARM_LOCAL_TIME_ONLY_RE.exec(trimmed);
+  if (timeOnlyMatch) {
+    const hour = Number.parseInt(timeOnlyMatch[1]!, 10);
+    const minute = Number.parseInt(timeOnlyMatch[2]!, 10);
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+      return { ok: false, error: "invalid_date" };
+    }
+    const nowDate = new Date(nowMs);
+    if (Number.isNaN(nowDate.getTime())) {
+      return { ok: false, error: "invalid_date" };
+    }
+    const baseYear = nowDate.getFullYear();
+    const baseMonth = nowDate.getMonth();
+    const baseDay = nowDate.getDate();
+
+    let resolvedMs: number | null = null;
+    for (let dayOffset = 0; dayOffset <= MAX_SHORTHAND_DAY_SEARCH; dayOffset += 1) {
+      // Step via local noon so midnight DST shifts never skip or duplicate a day.
+      const dayProbe = new Date(baseYear, baseMonth, baseDay + dayOffset, 12, 0, 0, 0);
+      const instants = findMatchingLocalWallClockInstants(
+        dayProbe.getFullYear(),
+        dayProbe.getMonth(),
+        dayProbe.getDate(),
+        hour,
+        minute,
+      );
+      const firstFuture = instants.find((ms) => !isSwarmFixedExpiryInPast(ms, nowMs));
+      if (firstFuture !== undefined) {
+        resolvedMs = firstFuture;
+        break;
+      }
+    }
+
+    if (
+      resolvedMs === null ||
+      !Number.isFinite(resolvedMs) ||
+      resolvedMs <= 0 ||
+      resolvedMs > MAX_SWARM_DATE_MS
+    ) {
+      return { ok: false, error: "invalid_date" };
+    }
+    return {
+      ok: true,
+      timestampMs: resolvedMs,
+      normalizedInput: formatSwarmLocalDateTimeInput(resolvedMs),
+    };
+  }
+
+  const match = SWARM_LOCAL_DATETIME_RE.exec(trimmed);
+  if (!match) {
+    return { ok: false, error: "invalid_format" };
+  }
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const hour = Number.parseInt(match[4]!, 10);
+  const minute = Number.parseInt(match[5]!, 10);
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59
+  ) {
+    return { ok: false, error: "invalid_date" };
+  }
+
+  const matchingInstants = findMatchingLocalWallClockInstants(
+    year,
+    month - 1,
+    day,
+    hour,
+    minute,
+  );
+  if (matchingInstants.length === 0) {
+    return { ok: false, error: "invalid_date" };
+  }
+
+  // On ambiguous fall-back DST hours, choose the earliest real occurrence
+  // strictly after `nowMs` so re-applying a backfilled `YYYY-MM-DD HH:mm`
+  // round-trips to the exact same future instant.
+  const futureInstant = matchingInstants.find(
+    (ms) => !isSwarmFixedExpiryInPast(ms, nowMs),
+  );
+  if (futureInstant === undefined) {
+    return { ok: false, error: "in_past" };
+  }
+  if (!Number.isFinite(futureInstant) || futureInstant > MAX_SWARM_DATE_MS) {
+    return { ok: false, error: "invalid_date" };
+  }
+
+  return {
+    ok: true,
+    timestampMs: futureInstant,
+    normalizedInput: formatSwarmLocalDateTimeInput(futureInstant),
+  };
+}
+
+export const parseFixedExpiryInput = parseSwarmLocalDateTimeInput;
+
+/**
+ * Computes the single-shot delay until the next relative preset boundary
+ * (today 23:59:00 when still before it, otherwise local midnight 00:00:00,
+ * or an earlier active draft deadline when provided), so open fixed-expiry
+ * preset pills and auto-drafts refresh without periodic polling.
+ */
+export function planSwarmFixedExpiryPresetsRefreshDelayMs(
+  nowMs = Date.now(),
+  maxTimeoutMs = MAX_SAFE_TIMEOUT_MS,
+  extraBoundaryMs?: number | null,
+): number | null {
+  const now = new Date(nowMs);
+  if (Number.isNaN(now.getTime())) {
+    return null;
+  }
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const day = now.getDate();
+  const tonightMs = new Date(year, month, day, 23, 59, 0, 0).getTime();
+  const nextMidnightMs = new Date(year, month, day + 1, 0, 0, 0, 0).getTime();
+  let boundaryMs = nowMs < tonightMs ? tonightMs : nextMidnightMs;
+  if (
+    typeof extraBoundaryMs === "number" &&
+    Number.isFinite(extraBoundaryMs) &&
+    extraBoundaryMs > nowMs &&
+    extraBoundaryMs < boundaryMs
+  ) {
+    boundaryMs = extraBoundaryMs;
+  }
+  const remainingMs = boundaryMs - nowMs;
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) {
+    return 1_000;
+  }
+  const cap =
+    Number.isFinite(maxTimeoutMs) && maxTimeoutMs > 0
+      ? Math.trunc(maxTimeoutMs)
+      : MAX_SAFE_TIMEOUT_MS;
+  return Math.min(Math.max(1_000, remainingMs + 50), cap);
+}
+
+export type SwarmFixedExpiryDraftSource = "saved" | "auto" | "user";
+
+export interface SwarmFixedExpiryDraftState {
+  readonly input: string;
+  readonly source: SwarmFixedExpiryDraftSource;
+  /** Exact saved timestamp (including non-zero seconds) preserved while `source === "saved"`. */
+  readonly preservedSavedTimestampMs: number | null;
+  /** Target timestamp of an auto-generated default draft while `source === "auto"`. */
+  readonly autoDraftTimestampMs: number | null;
+}
+
+/**
+ * Builds the initial fixed-expiry editor draft, clearly separating a valid saved
+ * deadline (`source: "saved"`) from a generated future auto-draft (`source: "auto"`).
+ */
+export function createInitialSwarmFixedExpiryDraft(
+  fixedExpiresAt: number | null,
+  nowMs = Date.now(),
+): SwarmFixedExpiryDraftState {
+  if (
+    fixedExpiresAt !== null &&
+    Number.isFinite(fixedExpiresAt) &&
+    !isSwarmFixedExpiryInPast(fixedExpiresAt, nowMs)
+  ) {
+    const formatted = formatSwarmLocalDateTimeInput(fixedExpiresAt);
+    if (formatted) {
+      return {
+        input: formatted,
+        source: "saved",
+        preservedSavedTimestampMs: fixedExpiresAt,
+        autoDraftTimestampMs: null,
+      };
+    }
+  }
+  const presets = computeSwarmFixedExpiryPresets(nowMs);
+  const firstAvailable = presets.find((item) => !item.disabled) ?? presets[1];
+  return {
+    input: firstAvailable?.formattedInput ?? "",
+    source: "auto",
+    preservedSavedTimestampMs: null,
+    autoDraftTimestampMs: firstAvailable?.timestampMs ?? null,
+  };
+}
+
+/**
+ * Refreshes the fixed-expiry draft across preset/midnight/deadline boundaries:
+ * - Never overwrites a user-edited draft (`source === "user"`).
+ * - Preserves a still-future saved deadline (`source === "saved"`).
+ * - Replaces an expired saved deadline or an auto-draft (`source === "auto"`)
+ *   with the freshest future default preset.
+ */
+export function refreshSwarmFixedExpiryDraftOnBoundary(
+  current: SwarmFixedExpiryDraftState,
+  fixedExpiresAt: number | null,
+  nowMs = Date.now(),
+): SwarmFixedExpiryDraftState {
+  if (current.source === "user") {
+    return current;
+  }
+  if (
+    current.source === "saved" &&
+    fixedExpiresAt !== null &&
+    Number.isFinite(fixedExpiresAt) &&
+    !isSwarmFixedExpiryInPast(fixedExpiresAt, nowMs) &&
+    current.preservedSavedTimestampMs === fixedExpiresAt
+  ) {
+    return current;
+  }
+  return createInitialSwarmFixedExpiryDraft(fixedExpiresAt, nowMs);
+}
+
+/**
+ * Resolves the timestamp to commit when clicking Apply in the fixed-expiry editor:
+ * - When the user has NOT edited a persisted deadline (`source === "saved"`),
+ *   preserves the exact original timestamp (including legacy non-zero seconds)
+ *   as long as it is still in the future.
+ * - Otherwise parses and strictly validates the text input (rejecting seconds).
+ */
+export function resolveSwarmFixedExpiryApply(params: {
+  readonly draft: SwarmFixedExpiryDraftState;
+  readonly nowMs?: number;
+}): SwarmLocalDateTimeParseResult {
+  const nowMs = params.nowMs ?? Date.now();
+  const { draft } = params;
+  if (
+    draft.source === "saved" &&
+    draft.preservedSavedTimestampMs !== null &&
+    Number.isFinite(draft.preservedSavedTimestampMs)
+  ) {
+    const formattedSaved = formatSwarmLocalDateTimeInput(
+      draft.preservedSavedTimestampMs,
+    );
+    if (formattedSaved && formattedSaved === draft.input.trim()) {
+      if (isSwarmFixedExpiryInPast(draft.preservedSavedTimestampMs, nowMs)) {
+        return { ok: false, error: "in_past" };
+      }
+      if (draft.preservedSavedTimestampMs > MAX_SWARM_DATE_MS) {
+        return { ok: false, error: "invalid_date" };
+      }
+      return {
+        ok: true,
+        timestampMs: draft.preservedSavedTimestampMs,
+        normalizedInput: formattedSaved,
+      };
+    }
+  }
+  return parseSwarmLocalDateTimeInput(draft.input, nowMs);
+}
+
+export type SwarmFixedExpiryPresetId =
+  | "tonight_2359"
+  | "tomorrow_0900"
+  | "tomorrow_2359";
+
+export interface SwarmFixedExpiryPresetOption {
+  readonly id: SwarmFixedExpiryPresetId;
+  readonly timestampMs: number;
+  readonly formattedInput: string;
+  readonly disabled: boolean;
+}
+
+export function computeSwarmFixedExpiryPresets(
+  nowMs = Date.now(),
+): readonly SwarmFixedExpiryPresetOption[] {
+  const now = new Date(nowMs);
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const day = now.getDate();
+
+  const tonightMs = new Date(year, month, day, 23, 59, 0, 0).getTime();
+  const tomorrowMorningMs = new Date(year, month, day + 1, 9, 0, 0, 0).getTime();
+  const tomorrowNightMs = new Date(year, month, day + 1, 23, 59, 0, 0).getTime();
+
+  return [
+    {
+      id: "tonight_2359",
+      timestampMs: tonightMs,
+      formattedInput: formatSwarmLocalDateTimeInput(tonightMs),
+      disabled: !Number.isFinite(tonightMs) || tonightMs <= nowMs,
+    },
+    {
+      id: "tomorrow_0900",
+      timestampMs: tomorrowMorningMs,
+      formattedInput: formatSwarmLocalDateTimeInput(tomorrowMorningMs),
+      disabled: !Number.isFinite(tomorrowMorningMs) || tomorrowMorningMs <= nowMs,
+    },
+    {
+      id: "tomorrow_2359",
+      timestampMs: tomorrowNightMs,
+      formattedInput: formatSwarmLocalDateTimeInput(tomorrowNightMs),
+      disabled: !Number.isFinite(tomorrowNightMs) || tomorrowNightMs <= nowMs,
+    },
+  ];
+}
+
+export function buildSwarmFixedExpiryPatch(
+  timestampMs: number,
+): SwarmModeSettingsPatch {
+  // Intentionally omits `enabled` so adjusting the deadline while active preserves
+  // original `activatedAt` and `generation`, and editing while expired never revives it.
+  return { fixedExpiresAt: Math.trunc(timestampMs) };
+}
+
 function isSwarmModeSummary(
   swarm: SwarmModeSettings | SwarmModeSummary,
 ): swarm is SwarmModeSummary {
@@ -1762,11 +2226,14 @@ export function deriveSwarmBannerView(
 ): SwarmBannerView {
   if (!swarm) {
     const resolved = resolveSwarmModeState(undefined, nowMs);
+    const expiryMode = resolveSwarmExpiryMode(resolved);
     return {
       active: resolved.active,
       expired: resolved.expired,
       enabled: resolved.enabled,
-      manual: resolved.durationHours === null,
+      manual: expiryMode === "manual",
+      expiryMode,
+      fixedExpiresAt: resolved.fixedExpiresAt ?? null,
       remainingMs: resolved.remainingMs,
       expiresAt: resolved.expiresAt,
       providers: [...resolved.providers],
@@ -1776,27 +2243,38 @@ export function deriveSwarmBannerView(
       multiplier: resolved.multiplier,
       targetConcurrency: resolved.targetConcurrency,
       durationHours: resolved.durationHours,
-      autoDispatch: resolved.configured.autoDispatch ?? true,
-      peerWake: resolved.configured.peerWake ?? true,
-      autoDispatchActive: resolved.autoDispatchEnabled,
-      peerWakeActive: resolved.peerWakeEnabled,
+      autoDispatch: resolved.configured.autoDispatch !== false,
+      peerWake: resolved.configured.peerWake !== false,
+      autoDispatchActive:
+        resolved.active && resolved.configured.autoDispatch !== false,
+      peerWakeActive:
+        resolved.active && resolved.configured.peerWake !== false,
     };
   }
 
   if (
     isSwarmModeSummary(swarm) &&
     swarm.expiresAt === null &&
+    swarm.fixedExpiresAt == null &&
     !(swarm.enabled && swarm.activatedAt !== null && swarm.durationHours !== null)
   ) {
-    const autoDispatchActive = swarm.active && swarm.autoDispatch === true;
-    const peerWakeActive = swarm.active && swarm.peerWake === true;
+    const autoDispatch = swarm.autoDispatch !== false;
+    const peerWake = swarm.peerWake !== false;
+    const autoDispatchActive = swarm.active && autoDispatch;
+    const peerWakeActive = swarm.active && peerWake;
+    const expiryMode = resolveSwarmExpiryMode({
+      durationHours: swarm.durationHours,
+      fixedExpiresAt: swarm.fixedExpiresAt ?? null,
+    });
     return {
       active: swarm.active,
       expired: swarm.expired,
       enabled: swarm.enabled,
       manual:
-        swarm.durationHours === null ||
+        expiryMode === "manual" ||
         (swarm.active && swarm.expiresAt === null),
+      expiryMode,
+      fixedExpiresAt: null,
       remainingMs: swarm.active ? swarm.remainingMs : null,
       expiresAt: null,
       providers: normalizeSwarmProviders(swarm.providers),
@@ -1807,25 +2285,26 @@ export function deriveSwarmBannerView(
       multiplier: swarm.multiplier,
       targetConcurrency: swarm.targetConcurrency,
       durationHours: swarm.durationHours,
-      autoDispatch: swarm.active
-        ? swarm.autoDispatch === true
-        : (swarm.autoDispatch ?? true),
-      peerWake: swarm.active
-        ? swarm.peerWake === true
-        : (swarm.peerWake ?? true),
+      autoDispatch,
+      peerWake,
       autoDispatchActive,
       peerWakeActive,
     };
   }
 
   const resolved = resolveSwarmModeState(swarm, nowMs);
+  const expiryMode = resolveSwarmExpiryMode(resolved);
+  const autoDispatch = resolved.configured.autoDispatch !== false;
+  const peerWake = resolved.configured.peerWake !== false;
   return {
     active: resolved.active,
     expired: resolved.expired,
     enabled: resolved.enabled,
     manual:
-      resolved.durationHours === null ||
+      expiryMode === "manual" ||
       (resolved.active && resolved.expiresAt === null),
+    expiryMode,
+    fixedExpiresAt: resolved.fixedExpiresAt ?? null,
     remainingMs: resolved.remainingMs,
     expiresAt: resolved.expiresAt,
     providers: [...resolved.providers],
@@ -1835,14 +2314,10 @@ export function deriveSwarmBannerView(
     multiplier: resolved.multiplier,
     targetConcurrency: resolved.targetConcurrency,
     durationHours: resolved.durationHours,
-    autoDispatch: resolved.active
-      ? resolved.configured.autoDispatch === true
-      : (resolved.configured.autoDispatch ?? true),
-    peerWake: resolved.active
-      ? resolved.configured.peerWake === true
-      : (resolved.configured.peerWake ?? true),
-    autoDispatchActive: resolved.autoDispatchEnabled,
-    peerWakeActive: resolved.peerWakeEnabled,
+    autoDispatch,
+    peerWake,
+    autoDispatchActive: resolved.active && autoDispatch,
+    peerWakeActive: resolved.active && peerWake,
   };
 }
 
@@ -1954,6 +2429,69 @@ export function planSwarmCountdownSchedule(params: {
   };
 }
 
+export const MAX_SAFE_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Schedules a single-shot wakeup directly at `expiresAt` (chunked only when
+ * the remaining delay exceeds JavaScript's 32-bit signed `setTimeout` limit),
+ * eliminating periodic countdown wakeups for components that only need to
+ * react when a Swarm window actually expires (e.g. `ComposerSwarmPill`).
+ */
+export function planSwarmExpiryWakeup(params: {
+  readonly active: boolean;
+  readonly expiresAt: number | null;
+  readonly nowMs?: number;
+  readonly maxTimeoutMs?: number;
+}): SwarmCountdownSchedulePlan {
+  const nowMs = params.nowMs ?? Date.now();
+  if (
+    !params.active ||
+    params.expiresAt === null ||
+    !Number.isFinite(params.expiresAt)
+  ) {
+    return {
+      action: "none",
+      delayMs: null,
+      isFinalDeadlineTick: false,
+      nowMs,
+    };
+  }
+  const liveRemainingMs = params.expiresAt - nowMs;
+  if (liveRemainingMs <= 0) {
+    return {
+      action: "refresh_now",
+      delayMs: null,
+      isFinalDeadlineTick: true,
+      nowMs,
+    };
+  }
+  const cap =
+    params.maxTimeoutMs !== undefined &&
+    Number.isFinite(params.maxTimeoutMs) &&
+    params.maxTimeoutMs > 0
+      ? Math.trunc(params.maxTimeoutMs)
+      : MAX_SAFE_TIMEOUT_MS;
+  const delayMs = Math.max(1, Math.min(liveRemainingMs, cap));
+  return {
+    action: "schedule",
+    delayMs,
+    isFinalDeadlineTick: liveRemainingMs <= cap,
+    nowMs,
+  };
+}
+
+export interface AppStateSubscriptionLike {
+  readonly remove?: () => void;
+}
+
+export interface AppStateLike {
+  readonly currentState?: string;
+  readonly addEventListener?: (
+    type: "change",
+    listener: (nextAppState: string) => void,
+  ) => AppStateSubscriptionLike | void;
+}
+
 export interface VisibilityRefreshTarget {
   readonly document?: {
     readonly visibilityState?: string;
@@ -1970,33 +2508,227 @@ export interface VisibilityRefreshTarget {
       listener: () => void,
     ) => void;
   };
+  readonly appState?: AppStateLike;
+}
+
+function isAppStateBackgrounded(state: string | undefined): boolean {
+  return state === "background" || state === "inactive";
+}
+
+function createAppStateTracker(appState: AppStateLike | undefined): {
+  readonly hasListenerSupport: boolean;
+  readonly recordPush: (nextState: string) => void;
+  readonly isBackgrounded: () => boolean;
+} {
+  const hasListenerSupport = typeof appState?.addEventListener === "function";
+  let pushedState: string | undefined = undefined;
+  let currentStateAtLastPush: string | undefined = undefined;
+
+  return {
+    hasListenerSupport,
+    recordPush(nextState: string) {
+      pushedState = nextState;
+      currentStateAtLastPush = appState?.currentState;
+    },
+    isBackgrounded() {
+      const liveState = appState?.currentState;
+      if (!hasListenerSupport || pushedState === undefined) {
+        return isAppStateBackgrounded(liveState);
+      }
+      if (liveState !== undefined && liveState !== currentStateAtLastPush) {
+        return isAppStateBackgrounded(liveState);
+      }
+      return isAppStateBackgrounded(pushedState);
+    },
+  };
 }
 
 export function subscribeSwarmVisibilityRefresh(
   onRefresh: () => void,
   env: VisibilityRefreshTarget = globalThis as unknown as VisibilityRefreshTarget,
+  options?: {
+    readonly onHide?: () => void;
+    readonly appState?: AppStateLike;
+    readonly onAppStateChange?: (nextState: string) => void;
+  },
 ): () => void {
   const doc = env.document;
   const win = env.window;
+  const appState = options?.appState ?? env.appState;
+  const appStateTracker = createAppStateTracker(appState);
+
   const handleVisibilityChange = () => {
+    if (doc?.visibilityState === "hidden") {
+      options?.onHide?.();
+      return;
+    }
     if (
-      !doc ||
-      doc.visibilityState === undefined ||
-      doc.visibilityState === "visible"
+      !appStateTracker.isBackgrounded() &&
+      (!doc ||
+        doc.visibilityState === undefined ||
+        doc.visibilityState === "visible")
     ) {
       onRefresh();
     }
   };
   const handleFocus = () => {
+    if (doc?.visibilityState === "hidden" || appStateTracker.isBackgrounded()) {
+      return;
+    }
     onRefresh();
+  };
+  const handleAppStateChange = (nextState: string) => {
+    appStateTracker.recordPush(nextState);
+    options?.onAppStateChange?.(nextState);
+    if (isAppStateBackgrounded(nextState)) {
+      options?.onHide?.();
+      return;
+    }
+    if (nextState === "active") {
+      if (doc?.visibilityState === "hidden") {
+        return;
+      }
+      onRefresh();
+    }
   };
 
   doc?.addEventListener?.("visibilitychange", handleVisibilityChange);
   win?.addEventListener?.("focus", handleFocus);
+  const appStateSubscription = appStateTracker.hasListenerSupport
+    ? appState?.addEventListener?.("change", handleAppStateChange)
+    : undefined;
 
   return () => {
     doc?.removeEventListener?.("visibilitychange", handleVisibilityChange);
     win?.removeEventListener?.("focus", handleFocus);
+    appStateSubscription?.remove?.();
+  };
+}
+
+export interface SwarmExpiryWakeupControllerOptions {
+  readonly active: boolean;
+  readonly expiresAt: number | null;
+  readonly onTick: (nowMs: number) => void;
+  readonly maxTimeoutMs?: number;
+  readonly now?: () => number;
+  readonly setTimeoutFn?: (
+    fn: () => void,
+    delayMs: number,
+  ) => ReturnType<typeof setTimeout>;
+  readonly clearTimeoutFn?: (timer: ReturnType<typeof setTimeout>) => void;
+  readonly env?: VisibilityRefreshTarget;
+  readonly appState?: AppStateLike;
+}
+
+/**
+ * Single-shot expiry wakeup controller for UI surfaces (such as ComposerSwarmPill)
+ * that only need to refresh when the Swarm deadline arrives:
+ * - Single-shot timer only (never uses periodic interval polling).
+ * - Immediately cancels any pending `setTimeout` when `document.visibilityState`
+ *   transitions to `"hidden"` or React Native `AppState` transitions to
+ *   `"background"` / `"inactive"`.
+ * - Reads live `now()` at scheduling time and upon visibility/focus/AppState
+ *   resume (never relying on a stale render-time clock snapshot).
+ */
+export function createSwarmExpiryWakeupController(
+  options: SwarmExpiryWakeupControllerOptions,
+): { readonly dispose: () => void } {
+  const now = options.now ?? (() => Date.now());
+  const setTimeoutFn =
+    options.setTimeoutFn ??
+    ((fn: () => void, delayMs: number) => setTimeout(fn, delayMs));
+  const clearTimeoutFn =
+    options.clearTimeoutFn ??
+    ((timer: ReturnType<typeof setTimeout>) => clearTimeout(timer));
+  const env =
+    options.env ?? (globalThis as unknown as VisibilityRefreshTarget);
+  const appState = options.appState ?? env.appState;
+  const appStateTracker = createAppStateTracker(appState);
+
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPendingTimer = () => {
+    if (timer !== null) {
+      clearTimeoutFn(timer);
+      timer = null;
+    }
+  };
+
+  const isHidden = () =>
+    env.document?.visibilityState === "hidden" ||
+    appStateTracker.isBackgrounded();
+
+  const scheduleFromLiveClock = (notifyCurrentClock: boolean) => {
+    if (disposed) return;
+    clearPendingTimer();
+    const liveNowMs = now();
+    if (notifyCurrentClock) {
+      options.onTick(liveNowMs);
+    }
+    if (disposed || isHidden()) {
+      return;
+    }
+    const plan = planSwarmExpiryWakeup({
+      active: options.active,
+      expiresAt: options.expiresAt,
+      nowMs: liveNowMs,
+      maxTimeoutMs: options.maxTimeoutMs,
+    });
+    if (plan.action === "refresh_now") {
+      if (!notifyCurrentClock) {
+        options.onTick(plan.nowMs);
+      }
+      return;
+    }
+    if (plan.action !== "schedule" || plan.delayMs === null) {
+      return;
+    }
+    timer = setTimeoutFn(() => {
+      timer = null;
+      if (disposed || isHidden()) {
+        return;
+      }
+      const liveNowMs = now();
+      options.onTick(liveNowMs);
+      if (
+        !disposed &&
+        options.active &&
+        options.expiresAt !== null &&
+        liveNowMs < options.expiresAt
+      ) {
+        scheduleFromLiveClock(false);
+      }
+    }, plan.delayMs);
+  };
+
+  const unsubscribeVisibility = subscribeSwarmVisibilityRefresh(
+    () => {
+      scheduleFromLiveClock(true);
+    },
+    env,
+    {
+      appState,
+      onAppStateChange: (nextState) => {
+        appStateTracker.recordPush(nextState);
+      },
+      onHide: () => {
+        clearPendingTimer();
+      },
+    },
+  );
+
+  if (!isHidden()) {
+    scheduleFromLiveClock(false);
+  }
+
+  return {
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      clearPendingTimer();
+      unsubscribeVisibility();
+    },
   };
 }
 
@@ -2072,7 +2804,7 @@ export function deriveLiveSwarmCapacityView(params: {
         ? Math.trunc(auth.totalCap)
         : null;
     // When the authoritative board explicitly reports unknown totalCap (null, e.g. unverified
-    // provider), NEVER fall back to stale liveTotalCap or stale serverSwarmCapacity — top bar
+    // provider), NEVER fall back to stale liveTotalCap or stale serverSwarmCapacity - top bar
     // and capacity bar must agree that totalCap is unknown (null).
     if (authTotalCap === null) {
       return null;
@@ -2716,7 +3448,7 @@ export function derivePanelMemberConcurrencyView(params: {
     params.resolved?.availableSlots === 0;
   // When effective capacity is unknown (capacityKnown === false on authoritativeCapacity
   // OR liveSwarmCapacity), NEVER trust fail-closed available === 0 (whether in byRole or
-  // resolved.availableSlots) — never show "0 free" or falsely mark a role card full unless
+  // resolved.availableSlots) - never show "0 free" or falsely mark a role card full unless
   // visible running + reserved usage actually reaches effectiveMaxConcurrency.
   const isAtCapacity =
     isTotalPoolFull ||
@@ -3066,6 +3798,7 @@ export function buildSwarmPreviewStateKey(
     | "remainingMs"
   > & {
     readonly providers: readonly string[];
+    readonly fixedExpiresAt?: number | null;
     readonly maxDepth?: SwarmMaxDepth | null;
     readonly autoDispatch?: boolean;
     readonly peerWake?: boolean;
@@ -3082,6 +3815,15 @@ export function buildSwarmPreviewStateKey(
     state.providerPolicy === "override" ? "override" : "filter";
   const maxDepthToken: SwarmMaxDepth =
     state.maxDepth === 1 ? 1 : DEFAULT_SWARM_MAX_DEPTH;
+  const fixedExpiresAtToken =
+    typeof state.fixedExpiresAt === "number" &&
+    Number.isFinite(state.fixedExpiresAt)
+      ? Math.trunc(state.fixedExpiresAt)
+      : null;
+  const expiryMode = resolveSwarmExpiryMode({
+    durationHours: state.durationHours,
+    fixedExpiresAt: fixedExpiresAtToken,
+  });
   const normalizedRoleId = options?.roleId?.trim().toLowerCase() || null;
   const normalizedRoleKind: SwarmRoleKind | null =
     options?.swarmRoleKind && state.active
@@ -3107,6 +3849,8 @@ export function buildSwarmPreviewStateKey(
     state.multiplier,
     state.targetConcurrency,
     state.durationHours,
+    expiryMode,
+    fixedExpiresAtToken,
     ...dispatchPolicyTokens,
   ];
   if (normalizedRoleId !== null || normalizedRoleKind !== null) {
@@ -3592,6 +4336,31 @@ export function resolvePostQueueConfirmedValues(
   };
 }
 
+export class SwarmFixedExpiryPastError extends Error {
+  readonly code = "SWARM_FIXED_EXPIRY_IN_PAST";
+  constructor(message = "Fixed expiry timestamp is in the past") {
+    super(message);
+    this.name = "SwarmFixedExpiryPastError";
+  }
+}
+
+export function assertSwarmFixedExpiryValidAtCommit(params: {
+  readonly fixedExpiresAt: number | null | undefined;
+  readonly nowMs: number;
+}): void {
+  const ts = params.fixedExpiresAt;
+  if (
+    ts == null ||
+    typeof ts !== "number" ||
+    !Number.isFinite(ts) ||
+    ts <= 0 ||
+    ts > MAX_SWARM_DATE_MS ||
+    isSwarmFixedExpiryInPast(ts, params.nowMs)
+  ) {
+    throw new SwarmFixedExpiryPastError();
+  }
+}
+
 export async function commitIndependentSwarmUpdate(params: {
   readonly computeNextSwarm: (
     confirmedSwarm: SwarmModeSettings | undefined,
@@ -3610,11 +4379,13 @@ export async function commitIndependentSwarmUpdate(params: {
     readonly savedSwarm?: SwarmModeSettings;
   }>;
   readonly onRollback?: () => void;
+  readonly onFixedExpiryPast?: () => void;
   readonly onError?: () => void;
 }): Promise<boolean> {
   const readNow = params.now ?? Date.now;
   let savedSwarm: SwarmModeSettings | undefined;
   let ok = false;
+  let rejectedPastFixedExpiry = false;
   try {
     const result = await params.persistSwarm((confirmedSwarm) => {
       const next = normalizeSwarmModeSettings(
@@ -3627,8 +4398,11 @@ export async function commitIndependentSwarmUpdate(params: {
     if (result.savedSwarm !== undefined) {
       savedSwarm = result.savedSwarm;
     }
-  } catch {
+  } catch (err) {
     ok = false;
+    if (err instanceof SwarmFixedExpiryPastError) {
+      rejectedPastFixedExpiry = true;
+    }
   }
 
   const currentLocal = params.getLocalValues();
@@ -3661,7 +4435,11 @@ export async function commitIndependentSwarmUpdate(params: {
   }
   params.setLocalValues(rolledBack);
   params.onRollback?.();
-  params.onError?.();
+  if (rejectedPastFixedExpiry && params.onFixedExpiryPast) {
+    params.onFixedExpiryPast();
+  } else {
+    params.onError?.();
+  }
   return false;
 }
 
@@ -4518,7 +5296,7 @@ const UNAMBIGUOUS_NON_PRESET_SINGLE_WORDS = new Set([
 /**
  * Returns true when `/team <args>` depends on the host's saved preset list to
  * disambiguate colliding bare aliases (`swarm-dashboard`, `dashboard`, `board`),
- * bare preset IDs, or `preset <id>` — and therefore MUST NOT fall back to
+ * bare preset IDs, or `preset <id>` - and therefore MUST NOT fall back to
  * `DEFAULT_TEAM_SETTINGS` or stale cached settings (`fromCache: true`) when the
  * live host settings RPC fails.
  */
@@ -4536,29 +5314,58 @@ export function slashArgsRequireHostPresets(rawArgs: string): boolean {
   return false;
 }
 
+export type WorkspaceLayoutMainPlacement =
+  | { readonly type: "focused" }
+  | { readonly type: "pane"; readonly paneId: string };
+
+export interface WorkspaceLayoutDashboardController {
+  open(
+    target: {
+      readonly panelId: string;
+      readonly params?: Readonly<Record<string, string | number | undefined>>;
+    },
+    options?: {
+      readonly placement?: WorkspaceLayoutMainPlacement;
+      readonly intent?: "reveal" | "background" | "new";
+    },
+  ): unknown;
+  get?: () => PluginWorkspaceLayoutState;
+  move?: (tabId: string, placement: WorkspaceLayoutMainPlacement) => unknown;
+  focus?: (tabId: string) => void;
+}
+
+export type SwarmDashboardOpenErrorCode =
+  | "explicit_root_unavailable"
+  | "foreground_switch_failed";
+
+export class SwarmDashboardOpenError extends Error {
+  readonly code: SwarmDashboardOpenErrorCode;
+
+  constructor(
+    code: SwarmDashboardOpenErrorCode,
+    message: string,
+    options?: { readonly cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "SwarmDashboardOpenError";
+    this.code = code;
+  }
+}
+
 export interface CrossWorkspaceDashboardOpenInput {
   readonly target: {
     readonly rootCommanderId: string;
     readonly workspaceId: string | null;
   };
   readonly currentWorkspaceId: string;
+  readonly currentAgentId?: string;
   readonly currentWorkspaceLayout:
-    | {
-        open(target: {
-          readonly panelId: string;
-          readonly params?: Readonly<Record<string, string | number | undefined>>;
-        }): unknown;
-      }
+    | WorkspaceLayoutDashboardController
     | undefined;
-  readonly getWorkspaceLayout: (workspaceId: string) =>
-    | {
-        open(target: {
-          readonly panelId: string;
-          readonly params?: Readonly<Record<string, string | number | undefined>>;
-        }): unknown;
-      }
-    | undefined;
-  readonly openPanelOnClient: (
+  readonly getWorkspaceLayout?: (
+    workspaceId: string,
+  ) => WorkspaceLayoutDashboardController | undefined;
+  readonly openPanelOnClient?: (
     panelId: string,
     options: {
       readonly workspaceId: string;
@@ -4566,7 +5373,27 @@ export interface CrossWorkspaceDashboardOpenInput {
       readonly location?: "workspace" | "explorer";
     },
   ) => void;
-  readonly openPanelFallback: (panelId: string) => void;
+  /**
+   * Command-level `openPanel(panelId, { location: "workspace" })` from Paseo's
+   * agent command context. Only reads `location` (always opens the current
+   * session in the current workspace), so it is ONLY invoked when
+   * `target.rootCommanderId === currentAgentId` and
+   * `targetWorkspaceId === currentWorkspaceId`.
+   */
+  readonly openCurrentSessionPanel?: (
+    panelId: string,
+    options: { readonly location: "workspace" },
+  ) => void;
+  /**
+   * Optional explicit-Root-capable fallback for custom/legacy callers.
+   */
+  readonly openPanelFallback?: (
+    panelId: string,
+    target?: {
+      readonly rootCommanderId: string;
+      readonly workspaceId: string | null;
+    },
+  ) => void;
   readonly navigation?: {
     readonly openWorkspace?: (input: {
       readonly workspaceId: string;
@@ -4574,17 +5401,106 @@ export interface CrossWorkspaceDashboardOpenInput {
     }) => void;
   };
   readonly panelId: string;
+  readonly openFailedMessage?: string;
+}
+
+function isMatchingDashboardTab(
+  tab: PluginWorkspaceLayoutState["tabs"][number],
+  panelId: string,
+  rootCommanderId: string,
+): boolean {
+  const matchesPanel =
+    tab.panelId === panelId || tab.panelId.endsWith(`/${panelId}`);
+  if (!matchesPanel) return false;
+  const tabAgentId =
+    typeof tab.params?.agentId === "string"
+      ? tab.params.agentId.trim()
+      : typeof tab.params?.rootCommanderId === "string"
+        ? tab.params.rootCommanderId.trim()
+        : "";
+  return tabAgentId === rootCommanderId;
+}
+
+function resolveMainPanePlacementFromState(
+  state: PluginWorkspaceLayoutState | null | undefined,
+): WorkspaceLayoutMainPlacement {
+  if (!state || !Array.isArray(state.panes) || state.panes.length === 0) {
+    return { type: "focused" };
+  }
+  const mainPanes = state.panes.filter((pane) => pane.kind === "main");
+  if (mainPanes.length === 0) {
+    return { type: "focused" };
+  }
+  if (state.focusedPaneId) {
+    const focusedMain = mainPanes.find(
+      (pane) => pane.id === state.focusedPaneId,
+    );
+    if (focusedMain) {
+      return { type: "pane", paneId: focusedMain.id };
+    }
+  }
+  return { type: "pane", paneId: mainPanes[0]!.id };
+}
+
+function openDashboardInMainWorkspacePane(
+  layout: WorkspaceLayoutDashboardController,
+  panelId: string,
+  rootCommanderId: string,
+): void {
+  const state =
+    typeof layout.get === "function" ? layout.get() : undefined;
+  const placement = resolveMainPanePlacementFromState(state);
+
+  if (state && Array.isArray(state.tabs)) {
+    const existingTab = state.tabs.find((tab) =>
+      isMatchingDashboardTab(tab, panelId, rootCommanderId),
+    );
+    if (existingTab) {
+      const paneById = new Map(state.panes.map((pane) => [pane.id, pane]));
+      const currentPane = existingTab.paneId
+        ? paneById.get(existingTab.paneId)
+        : undefined;
+      const inExplorerPane =
+        currentPane?.kind === "explorer" ||
+        (existingTab.paneId !== null &&
+          currentPane === undefined &&
+          placement.type === "pane");
+      if (inExplorerPane && typeof layout.move === "function") {
+        layout.move(existingTab.id, placement);
+        layout.focus?.(existingTab.id);
+        return;
+      }
+      if (
+        !inExplorerPane &&
+        currentPane?.kind === "main" &&
+        typeof layout.focus === "function"
+      ) {
+        layout.focus(existingTab.id);
+        return;
+      }
+    }
+  }
+
+  layout.open(
+    {
+      panelId,
+      params: { agentId: rootCommanderId },
+    },
+    { placement, intent: "reveal" },
+  );
 }
 
 /**
- * Opens the Swarm Dashboard for a resolved Root target (Wave 6B P2-2 / R2-P2-3).
+ * Opens the Swarm Dashboard for a resolved Root target in a main workspace pane
+ * (Wave 6B P2-2 / R2-P2-3 / v0.19.1 P1-5).
  *
- * - Cross-workspace (`targetWorkspaceId !== currentWorkspaceId`): explicitly
- *   switches foreground to Root's workspace — via `workspaceLayout(rootWs).open`
- *   + `navigation.openWorkspace` when `navigation.openWorkspace` is provided, or
- *   directly via `client.openPanel(panelId, { workspaceId, agentId, location: "workspace" })`
- *   when command context has no `navigation` handle.
- * - Same-workspace: opens via `currentWorkspaceLayout.open(...)` with fallback.
+ * - Inspects `workspaceLayout.get()` to target a `"main"` pane (never Explorer).
+ * - When a matching dashboard tab is already open in Explorer, moves it into
+ *   the target main pane via `workspaceLayout.move(...)` and focuses it.
+ * - Cross-workspace (`targetWorkspaceId !== currentWorkspaceId`): opens in
+ *   Root's workspace and switches foreground via `navigation.openWorkspace` or
+ *   `client.openPanel(..., { workspaceId, agentId: rootCommanderId, location: "workspace" })`.
+ * - Fallback paths always receive the resolved `target` (never the child's `agentId`).
  */
 export function openSwarmDashboardForRootTarget(
   input: CrossWorkspaceDashboardOpenInput,
@@ -4594,46 +5510,149 @@ export function openSwarmDashboardForRootTarget(
   const isCrossWorkspace =
     Boolean(targetWorkspaceId) &&
     targetWorkspaceId !== input.currentWorkspaceId;
+  const normalizedCurrentAgentId = input.currentAgentId?.trim() || "";
+  const isSameSession =
+    normalizedCurrentAgentId !== "" &&
+    input.target.rootCommanderId === normalizedCurrentAgentId;
+  const canUseCurrentSessionFallback = !isCrossWorkspace && isSameSession;
+  const failedMessage =
+    input.openFailedMessage?.trim() ||
+    "Unable to open the team commander's Swarm Dashboard from this session.";
+
+  const tryOpenOnClient = ():
+    | { readonly ok: true }
+    | { readonly ok: false; readonly error?: unknown } => {
+    if (typeof input.openPanelOnClient !== "function") {
+      return { ok: false };
+    }
+    try {
+      input.openPanelOnClient(input.panelId, {
+        workspaceId: targetWorkspaceId,
+        agentId: input.target.rootCommanderId,
+        location: "workspace",
+      });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error };
+    }
+  };
 
   if (isCrossWorkspace) {
-    if (input.navigation?.openWorkspace) {
-      const targetLayout = input.getWorkspaceLayout(targetWorkspaceId);
+    let openedInTargetLayout = false;
+    let layoutOrNavError: unknown = undefined;
+    try {
+      const targetLayout = input.getWorkspaceLayout?.(targetWorkspaceId);
       if (targetLayout && typeof targetLayout.open === "function") {
-        try {
-          targetLayout.open({
-            panelId: input.panelId,
-            params: { agentId: input.target.rootCommanderId },
-          });
+        openDashboardInMainWorkspacePane(
+          targetLayout,
+          input.panelId,
+          input.target.rootCommanderId,
+        );
+        openedInTargetLayout = true;
+        if (typeof input.navigation?.openWorkspace === "function") {
           input.navigation.openWorkspace({ workspaceId: targetWorkspaceId });
           return;
-        } catch {
-          // Fall through to client.openPanel below.
         }
       }
+    } catch (error) {
+      layoutOrNavError = error;
     }
-    input.openPanelOnClient(input.panelId, {
-      workspaceId: targetWorkspaceId,
-      agentId: input.target.rootCommanderId,
-      location: "workspace",
-    });
-    return;
+
+    const clientResult = tryOpenOnClient();
+    if (clientResult.ok) {
+      return;
+    }
+
+    let fallbackError: unknown = undefined;
+    if (typeof input.openPanelFallback === "function") {
+      try {
+        input.openPanelFallback(input.panelId, {
+          rootCommanderId: input.target.rootCommanderId,
+          workspaceId: targetWorkspaceId,
+        });
+        return;
+      } catch (error) {
+        if (error instanceof SwarmDashboardOpenError) {
+          throw error;
+        }
+        fallbackError = error;
+      }
+    }
+
+    throw new SwarmDashboardOpenError(
+      openedInTargetLayout
+        ? "foreground_switch_failed"
+        : "explicit_root_unavailable",
+      failedMessage,
+      { cause: fallbackError ?? clientResult.error ?? layoutOrNavError },
+    );
   }
 
+  let sameWorkspaceLayoutError: unknown = undefined;
   if (
     input.currentWorkspaceLayout &&
     typeof input.currentWorkspaceLayout.open === "function"
   ) {
     try {
-      input.currentWorkspaceLayout.open({
-        panelId: input.panelId,
-        params: { agentId: input.target.rootCommanderId },
-      });
+      openDashboardInMainWorkspacePane(
+        input.currentWorkspaceLayout,
+        input.panelId,
+        input.target.rootCommanderId,
+      );
       return;
-    } catch {
-      // Fall through to fallback.
+    } catch (error) {
+      sameWorkspaceLayoutError = error;
     }
   }
-  input.openPanelFallback(input.panelId);
+
+  const clientResult = tryOpenOnClient();
+  if (clientResult.ok) {
+    return;
+  }
+
+  let fallbackError: unknown = undefined;
+  if (typeof input.openPanelFallback === "function") {
+    try {
+      input.openPanelFallback(input.panelId, {
+        rootCommanderId: input.target.rootCommanderId,
+        workspaceId: targetWorkspaceId || null,
+      });
+      return;
+    } catch (error) {
+      if (error instanceof SwarmDashboardOpenError) {
+        throw error;
+      }
+      fallbackError = error;
+    }
+  }
+
+  let currentSessionError: unknown = undefined;
+  if (
+    canUseCurrentSessionFallback &&
+    typeof input.openCurrentSessionPanel === "function"
+  ) {
+    try {
+      input.openCurrentSessionPanel(input.panelId, { location: "workspace" });
+      return;
+    } catch (error) {
+      if (error instanceof SwarmDashboardOpenError) {
+        throw error;
+      }
+      currentSessionError = error;
+    }
+  }
+
+  throw new SwarmDashboardOpenError(
+    "explicit_root_unavailable",
+    failedMessage,
+    {
+      cause:
+        currentSessionError ??
+        fallbackError ??
+        clientResult.error ??
+        sameWorkspaceLayoutError,
+    },
+  );
 }
 
 export type SwarmWatchdogBannerSeverity = "none" | "warn" | "error";
@@ -4895,22 +5914,145 @@ export function deriveSwarmRosterProgressPill(
 
 export interface SwarmAutoDispatchRuntimeStatus {
   readonly workspaceManageVerified?: boolean;
+  readonly reasonCode?: string | null;
+  readonly recordedAt?: number | null;
   readonly fallbackReasonCode?: string | null;
   readonly fallbackDetail?: string | null;
   readonly outcome?: "manual_fallback" | "policy_rejected" | null;
 }
 
 export interface SwarmAutoDispatchNoticeView {
-  readonly tone: "info" | "warning" | "success";
-  readonly state:
-    | "disabled"
-    | "policy_evaluated_per_dispatch"
-    | "fallback_manual"
-    | "policy_rejected"
-    | "worktree_verified"
-    | "worktree_unverified";
+  readonly visible: boolean;
+  readonly tone: "info" | "warning";
+  readonly state: "none" | "disabled" | "fallback_manual" | "policy_rejected";
   readonly reasonCode: string | null;
   readonly detail: string | null;
+}
+
+export type SwarmAutoDispatchReasonMessageKey =
+  | "settings.swarm.autoDispatchReasons.modeCeilingExceeded"
+  | "settings.swarm.autoDispatchReasons.modeCeilingUnverified"
+  | "settings.swarm.autoDispatchReasons.modeReapprovalRequired"
+  | "settings.swarm.autoDispatchReasons.leadCeilingExceeded"
+  | "settings.swarm.autoDispatchReasons.toolDisabled"
+  | "settings.swarm.autoDispatchReasons.providerUnavailable"
+  | "settings.swarm.autoDispatchReasons.callerUnverified"
+  | "settings.swarm.autoDispatchReasons.workspaceCreateUnauthorized"
+  | "settings.swarm.autoDispatchReasons.launchPolicyDrift"
+  | "settings.swarm.autoDispatchReasons.agentIdentityMismatch"
+  | "settings.swarm.autoDispatchReasons.checkoutUnverified"
+  | "settings.swarm.autoDispatchReasons.bindingRejected"
+  | "settings.swarm.autoDispatchReasons.capabilityUnavailable"
+  | "settings.swarm.autoDispatchReasons.hostUnavailable"
+  | "settings.swarm.autoDispatchReasons.unknownRejected"
+  | "settings.swarm.autoDispatchReasons.unknownFallback";
+
+const SWARM_AUTO_DISPATCH_REASON_KEY_MAP: Readonly<
+  Record<string, SwarmAutoDispatchReasonMessageKey>
+> = {
+  MODE_CEILING_EXCEEDED:
+    "settings.swarm.autoDispatchReasons.modeCeilingExceeded",
+  MODE_CEILING_UNVERIFIED:
+    "settings.swarm.autoDispatchReasons.modeCeilingUnverified",
+  MODE_REAPPROVAL_REQUIRED:
+    "settings.swarm.autoDispatchReasons.modeReapprovalRequired",
+  LEAD_CEILING_EXCEEDED:
+    "settings.swarm.autoDispatchReasons.leadCeilingExceeded",
+  TOOL_DISABLED: "settings.swarm.autoDispatchReasons.toolDisabled",
+  PROVIDER_UNAVAILABLE:
+    "settings.swarm.autoDispatchReasons.providerUnavailable",
+  CALLER_UNVERIFIED: "settings.swarm.autoDispatchReasons.callerUnverified",
+  WORKSPACE_CREATE_UNAUTHORIZED:
+    "settings.swarm.autoDispatchReasons.workspaceCreateUnauthorized",
+  LAUNCH_POLICY_DRIFT:
+    "settings.swarm.autoDispatchReasons.launchPolicyDrift",
+  AGENT_IDENTITY_MISMATCH:
+    "settings.swarm.autoDispatchReasons.agentIdentityMismatch",
+  CHECKOUT_UNVERIFIED:
+    "settings.swarm.autoDispatchReasons.checkoutUnverified",
+  BINDING_REJECTED: "settings.swarm.autoDispatchReasons.bindingRejected",
+  CAPABILITY_UNAVAILABLE:
+    "settings.swarm.autoDispatchReasons.capabilityUnavailable",
+  HOST_UNAVAILABLE: "settings.swarm.autoDispatchReasons.hostUnavailable",
+};
+
+export function resolveSwarmAutoDispatchReasonKey(
+  reasonCode: string | null | undefined,
+  state: "fallback_manual" | "policy_rejected",
+): SwarmAutoDispatchReasonMessageKey {
+  const normalized = reasonCode?.trim().toUpperCase() ?? "";
+  const mapped = SWARM_AUTO_DISPATCH_REASON_KEY_MAP[normalized];
+  if (mapped) {
+    return mapped;
+  }
+  return state === "policy_rejected"
+    ? "settings.swarm.autoDispatchReasons.unknownRejected"
+    : "settings.swarm.autoDispatchReasons.unknownFallback";
+}
+
+export function resolveSwarmAutoDispatchEnabled(
+  swarm: SwarmModeSettings | SwarmModeSummary | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!swarm) {
+    return false;
+  }
+  const banner = deriveSwarmBannerView(swarm, nowMs);
+  return banner.active && banner.autoDispatch;
+}
+
+export function shouldFetchSwarmRuntimeStatus(params: {
+  readonly activeTab: SettingsTabId;
+  readonly swarmActive: boolean;
+  readonly autoDispatch: boolean;
+}): boolean {
+  return (
+    params.activeTab === "swarm" &&
+    params.swarmActive &&
+    params.autoDispatch
+  );
+}
+
+/**
+ * Computes whether the live Swarm runtime-status subscription should remain
+ * active, taking into account both the confirmed Swarm settings AND any
+ * in-flight local disable intent (`pendingSwarmDraft`):
+ * - Immediately returns `false` while a user-initiated disable of Swarm or
+ *   `autoDispatch` is still saving in flight, preventing late frames from
+ *   flashing into the UI.
+ * - Automatically returns `true` again if that pending save fails and rolls
+ *   back (`pendingSwarmDraft === undefined`) while confirmed settings remain
+ *   active.
+ */
+export function resolveSwarmRuntimeStatusSubscriptionActive(params: {
+  readonly activeTab: SettingsTabId;
+  readonly confirmedSwarm: SwarmModeSettings | SwarmModeSummary | null | undefined;
+  readonly pendingSwarmDraft?:
+    | SwarmModeSettings
+    | SwarmModeSummary
+    | null
+    | undefined;
+  readonly nowMs?: number;
+}): boolean {
+  const nowMs = params.nowMs ?? Date.now();
+  const confirmedBanner = deriveSwarmBannerView(params.confirmedSwarm, nowMs);
+  const confirmedAutoDispatch = resolveSwarmAutoDispatchEnabled(
+    params.confirmedSwarm,
+    nowMs,
+  );
+  if (
+    !shouldFetchSwarmRuntimeStatus({
+      activeTab: params.activeTab,
+      swarmActive: confirmedBanner.active,
+      autoDispatch: confirmedAutoDispatch,
+    })
+  ) {
+    return false;
+  }
+  if (params.pendingSwarmDraft !== undefined) {
+    return resolveSwarmAutoDispatchEnabled(params.pendingSwarmDraft, nowMs);
+  }
+  return true;
 }
 
 export function deriveSwarmAutoDispatchNotice(params: {
@@ -4919,6 +6061,7 @@ export function deriveSwarmAutoDispatchNotice(params: {
 }): SwarmAutoDispatchNoticeView {
   if (!params.autoDispatch) {
     return {
+      visible: false,
       tone: "info",
       state: "disabled",
       reasonCode: null,
@@ -4928,46 +6071,37 @@ export function deriveSwarmAutoDispatchNotice(params: {
   const status = params.runtimeStatus;
   if (!status) {
     return {
+      visible: false,
       tone: "info",
-      state: "policy_evaluated_per_dispatch",
+      state: "none",
       reasonCode: null,
       detail: null,
     };
   }
-  const code = status.fallbackReasonCode?.trim() || null;
+  if (
+    status.outcome !== "policy_rejected" &&
+    status.outcome !== "manual_fallback"
+  ) {
+    return {
+      visible: false,
+      tone: "info",
+      state: "none",
+      reasonCode: null,
+      detail: null,
+    };
+  }
+  const code =
+    status.reasonCode?.trim() || status.fallbackReasonCode?.trim() || null;
   const detail = status.fallbackDetail?.trim() || null;
-  if (code) {
-    return {
-      tone: "warning",
-      state:
-        status.outcome === "policy_rejected"
-          ? "policy_rejected"
-          : "fallback_manual",
-      reasonCode: code,
-      detail,
-    };
-  }
-  if (status.workspaceManageVerified === true) {
-    return {
-      tone: "success",
-      state: "worktree_verified",
-      reasonCode: null,
-      detail: null,
-    };
-  }
-  if (status.workspaceManageVerified === false) {
-    return {
-      tone: "warning",
-      state: "worktree_unverified",
-      reasonCode: null,
-      detail: null,
-    };
-  }
   return {
-    tone: "info",
-    state: "policy_evaluated_per_dispatch",
-    reasonCode: null,
-    detail: null,
+    visible: true,
+    tone: "warning",
+    state:
+      status.outcome === "policy_rejected"
+        ? "policy_rejected"
+        : "fallback_manual",
+    reasonCode: code,
+    detail,
   };
 }
 
@@ -5027,5 +6161,329 @@ export function planSettingsImmediateCommit<
               params.applyTextPatches(latestConfirmed, pendingPatches),
             )
         : params.updater,
+  };
+}
+
+export interface ComposerSwarmPillViewInput {
+  readonly teamEnabled: boolean;
+  readonly swarmMode: SwarmModeSettings | null | undefined;
+  readonly badge: WorkspaceTeamBadge | null | undefined;
+  readonly sessionHasActiveOrDrainingRun?: boolean;
+  readonly nowMs?: number;
+}
+
+export interface ComposerSwarmPillViewModel {
+  readonly visible: boolean;
+  readonly swarmActive: boolean;
+  readonly expiresAt: number | null;
+  readonly hasActiveOrDrainingRun: boolean;
+  readonly verifiedRootCommanderIds: readonly string[];
+  readonly runningCount: number;
+  readonly labelKind: "running" | "board";
+}
+
+function normalizeVerifiedSwarmRootIds(
+  ids: readonly string[] | null | undefined,
+): readonly string[] {
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of ids) {
+    const trimmed = typeof raw === "string" ? raw.trim() : "";
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+export function deriveComposerSwarmPillView(
+  input: ComposerSwarmPillViewInput,
+): ComposerSwarmPillViewModel {
+  const nowMs = input.nowMs ?? Date.now();
+  const swarmState = resolveSwarmModeState(input.swarmMode, nowMs);
+  const activeRuns = Math.max(0, Math.trunc(input.badge?.activeRuns ?? 0));
+  const drainingRuns = Math.max(0, Math.trunc(input.badge?.drainingRuns ?? 0));
+  const verifiedRootCommanderIds = normalizeVerifiedSwarmRootIds(
+    input.badge?.swarmRootCommanderIds,
+  );
+  const hasServerVerifiedRootList = Array.isArray(
+    input.badge?.swarmRootCommanderIds,
+  );
+  const hasActiveOrDrainingRun = hasServerVerifiedRootList
+    ? verifiedRootCommanderIds.length > 0 ||
+      input.sessionHasActiveOrDrainingRun === true
+    : activeRuns > 0 ||
+      drainingRuns > 0 ||
+      input.sessionHasActiveOrDrainingRun === true;
+  const swarmRunning =
+    typeof input.badge?.swarmRunning === "number" &&
+    Number.isFinite(input.badge.swarmRunning)
+      ? Math.max(0, Math.trunc(input.badge.swarmRunning))
+      : 0;
+  const visible =
+    input.teamEnabled === true &&
+    (swarmState.active || hasActiveOrDrainingRun);
+
+  return {
+    visible,
+    swarmActive: swarmState.active,
+    expiresAt: swarmState.expiresAt,
+    hasActiveOrDrainingRun,
+    verifiedRootCommanderIds,
+    runningCount: swarmRunning,
+    labelKind: swarmRunning > 0 ? "running" : "board",
+  };
+}
+
+export interface ComposerSwarmPillPressTarget {
+  readonly rootCommanderId: string;
+  readonly workspaceId: string | null;
+}
+
+export type ComposerSwarmPillClickOutcome =
+  | { readonly action: "open"; readonly target: ComposerSwarmPillPressTarget }
+  | {
+      readonly action: "pick";
+      readonly candidates: readonly ComposerSwarmPillPressTarget[];
+    }
+  | { readonly action: "none" };
+
+export function resolveComposerSwarmPillClickOutcome(params: {
+  readonly swarmActive: boolean;
+  readonly resolvedTarget: ComposerSwarmPillPressTarget | null;
+  readonly verifiedRootCommanderIds?: readonly string[] | null;
+  readonly currentWorkspaceId?: string | null;
+}): ComposerSwarmPillClickOutcome {
+  const verifiedIds = normalizeVerifiedSwarmRootIds(
+    params.verifiedRootCommanderIds,
+  );
+  const fallbackWorkspaceId = params.currentWorkspaceId?.trim() || null;
+  const toTarget = (id: string): ComposerSwarmPillPressTarget => ({
+    rootCommanderId: id,
+    workspaceId: fallbackWorkspaceId,
+  });
+
+  if (params.swarmActive) {
+    if (params.resolvedTarget) {
+      return { action: "open", target: params.resolvedTarget };
+    }
+    if (verifiedIds.length === 1) {
+      return { action: "open", target: toTarget(verifiedIds[0]!) };
+    }
+    if (verifiedIds.length > 1) {
+      return { action: "pick", candidates: verifiedIds.map(toTarget) };
+    }
+    return { action: "none" };
+  }
+
+  // Global Swarm is inactive/expired: prefer server-verified active/draining
+  // root commanders so clicking from an unrelated or unmanaged session never
+  // opens an empty dashboard or reports "no commander".
+  if (verifiedIds.length > 0) {
+    if (
+      params.resolvedTarget &&
+      verifiedIds.includes(params.resolvedTarget.rootCommanderId)
+    ) {
+      return { action: "open", target: params.resolvedTarget };
+    }
+    if (verifiedIds.length === 1) {
+      return { action: "open", target: toTarget(verifiedIds[0]!) };
+    }
+    return { action: "pick", candidates: verifiedIds.map(toTarget) };
+  }
+
+  if (params.resolvedTarget) {
+    return { action: "open", target: params.resolvedTarget };
+  }
+  return { action: "none" };
+}
+
+export type ComposerSwarmTargetPickResolution =
+  | {
+      readonly action: "open";
+      readonly target: ComposerSwarmPillPressTarget;
+    }
+  | {
+      readonly action: "refresh";
+      readonly candidates: readonly ComposerSwarmPillPressTarget[];
+    }
+  | {
+      readonly action: "close";
+    };
+
+/**
+ * Re-validates a user's selection inside the multi-root Swarm picker against
+ * the latest clock, settings, and workspace badge snapshot so clicking a run
+ * that already finished never navigates to an unavailable dashboard.
+ */
+export function resolveComposerSwarmPickerSelection(params: {
+  readonly selected: ComposerSwarmPillPressTarget;
+  readonly liveView: Pick<
+    ComposerSwarmPillViewModel,
+    "visible" | "swarmActive" | "verifiedRootCommanderIds"
+  >;
+  readonly currentWorkspaceId?: string | null;
+}): ComposerSwarmTargetPickResolution {
+  if (!params.liveView.visible) {
+    return { action: "close" };
+  }
+  const liveVerifiedIds = normalizeVerifiedSwarmRootIds(
+    params.liveView.verifiedRootCommanderIds,
+  );
+  const selectedWorkspaceId =
+    params.selected.workspaceId?.trim() ||
+    params.currentWorkspaceId?.trim() ||
+    null;
+
+  if (liveVerifiedIds.includes(params.selected.rootCommanderId)) {
+    return {
+      action: "open",
+      target: {
+        rootCommanderId: params.selected.rootCommanderId,
+        workspaceId: selectedWorkspaceId,
+      },
+    };
+  }
+
+  if (liveVerifiedIds.length > 0) {
+    const fallbackWorkspaceId = params.currentWorkspaceId?.trim() || null;
+    return {
+      action: "refresh",
+      candidates: liveVerifiedIds.map((rootCommanderId) => ({
+        rootCommanderId,
+        workspaceId: fallbackWorkspaceId,
+      })),
+    };
+  }
+
+  return { action: "close" };
+}
+
+export interface ComposerSwarmPillLiveViewSnapshot {
+  readonly visible: boolean;
+  readonly swarmActive: boolean;
+  readonly verifiedRootCommanderIds: readonly string[];
+}
+
+export interface ComposerSwarmPillPressDeps {
+  readonly resolveRootTarget: () => Promise<ComposerSwarmPillPressTarget | null>;
+  readonly openDashboard: (target: ComposerSwarmPillPressTarget) => void;
+  readonly onNoRootCommander: () => void;
+  readonly onChooseTarget?: (
+    candidates: readonly ComposerSwarmPillPressTarget[],
+  ) => void;
+  /**
+   * Re-evaluated AFTER `resolveRootTarget()` settles (using latest clock,
+   * badge snapshot, and swarm settings) to prevent expiry-boundary races.
+   */
+  readonly getLivePillView?: () => ComposerSwarmPillLiveViewSnapshot;
+  /**
+   * Returns true if workspaceId / agentId / clickSeq changed while the RPC was
+   * in flight, cancelling navigation silently.
+   */
+  readonly isContextStale?: () => boolean;
+  readonly getVerifiedRootCommanderIds?: () => readonly string[];
+  readonly isSwarmActive?: () => boolean;
+  readonly currentWorkspaceId?: string;
+  readonly onError?: (error: unknown) => void;
+  readonly isMounted?: () => boolean;
+}
+
+export interface ComposerSwarmPillPressController {
+  readonly press: () => Promise<boolean>;
+  readonly isInFlight: () => boolean;
+}
+
+export function createComposerSwarmPillPressHandler(
+  deps: ComposerSwarmPillPressDeps,
+): ComposerSwarmPillPressController {
+  let inFlight = false;
+  const readLiveState = (): ComposerSwarmPillLiveViewSnapshot => {
+    if (deps.getLivePillView) {
+      return deps.getLivePillView();
+    }
+    return {
+      visible: true,
+      swarmActive: deps.isSwarmActive ? deps.isSwarmActive() : true,
+      verifiedRootCommanderIds: deps.getVerifiedRootCommanderIds?.() ?? [],
+    };
+  };
+  const isAborted = (): boolean =>
+    Boolean(
+      (deps.isMounted && !deps.isMounted()) || deps.isContextStale?.(),
+    );
+
+  return {
+    isInFlight: () => inFlight,
+    async press(): Promise<boolean> {
+      if (inFlight) {
+        return false;
+      }
+      inFlight = true;
+      try {
+        let resolvedTarget: ComposerSwarmPillPressTarget | null = null;
+        let resolveError: unknown = null;
+        let hasResolveError = false;
+        try {
+          resolvedTarget = await deps.resolveRootTarget();
+        } catch (err) {
+          resolveError = err;
+          hasResolveError = true;
+          resolvedTarget = null;
+        }
+        if (isAborted()) {
+          return false;
+        }
+
+        // Re-evaluate live pill visibility, expiry state, and verified roots
+        // AFTER the async RPC returns so clicks crossing an expiry boundary
+        // never route to a stale/non-running commander or open when hidden.
+        const liveState = readLiveState();
+        if (!liveState.visible) {
+          return false;
+        }
+        const liveVerifiedIds = normalizeVerifiedSwarmRootIds(
+          liveState.verifiedRootCommanderIds,
+        );
+        if (hasResolveError && liveVerifiedIds.length === 0) {
+          throw resolveError;
+        }
+
+        const outcome = resolveComposerSwarmPillClickOutcome({
+          swarmActive: liveState.swarmActive,
+          resolvedTarget,
+          verifiedRootCommanderIds: liveVerifiedIds,
+          currentWorkspaceId: deps.currentWorkspaceId ?? null,
+        });
+        if (outcome.action === "open") {
+          deps.openDashboard(outcome.target);
+          return true;
+        }
+        if (outcome.action === "pick") {
+          if (deps.onChooseTarget) {
+            deps.onChooseTarget(outcome.candidates);
+            return true;
+          }
+          deps.onNoRootCommander();
+          return false;
+        }
+        deps.onNoRootCommander();
+        return false;
+      } catch (err) {
+        if (!isAborted()) {
+          if (deps.onError) {
+            deps.onError(err);
+          } else {
+            deps.onNoRootCommander();
+          }
+        }
+        return false;
+      } finally {
+        inFlight = false;
+      }
+    },
   };
 }

@@ -37,13 +37,24 @@ export const SwarmDurationHoursSchema = z.union([
 
 const multiplierSchema = z.number().int().min(2).max(MAX_SWARM_MULTIPLIER);
 const targetSchema = z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY);
-const timestampSchema = z.number().int().positive().nullable();
+export const MAX_SWARM_DATE_MS = 8_640_000_000_000_000;
+const timestampSchema = z.int().min(1).max(MAX_SWARM_DATE_MS).nullable();
+
+export function isSwarmFixedExpiryInPast(fixedExpiresAt: number | null | undefined, nowMs = Date.now()): boolean {
+  return fixedExpiresAt != null && fixedExpiresAt <= nowMs;
+}
+
 const swarmProvidersWireSchema = z.array(z.string().trim().min(1).max(64)
   .refine((v) => v.toLowerCase() !== "auto", "Invalid Swarm provider")).max(MAX_SWARM_PROVIDERS).default([]);
 const dispatchPreferences = {
   autoDispatch: z.boolean().optional(),
   peerWake: z.boolean().optional(),
 };
+function dispatchDefaults(settings: { autoDispatch?: boolean; peerWake?: boolean }) {
+  return { autoDispatch: settings.autoDispatch ?? true, peerWake: settings.peerWake ?? true };
+}
+
+// Keep absent policy fields distinguishable from explicit choices across a restart.
 export const SwarmModeSettingsSchema = z.object({
   ...dispatchPreferences,
   enabled: z.boolean().default(false),
@@ -54,6 +65,7 @@ export const SwarmModeSettingsSchema = z.object({
   multiplier: multiplierSchema.default(4),
   targetConcurrency: targetSchema.default(16),
   durationHours: SwarmDurationHoursSchema.default(24),
+  fixedExpiresAt: timestampSchema.optional(),
   activatedAt: timestampSchema.default(null),
   expiresAt: timestampSchema.default(null),
 });
@@ -74,6 +86,7 @@ export const SwarmModeSummarySchema = z.strictObject({
   multiplier: multiplierSchema,
   targetConcurrency: targetSchema,
   durationHours: SwarmDurationHoursSchema,
+  fixedExpiresAt: timestampSchema.optional(),
   activatedAt: timestampSchema,
   expiresAt: timestampSchema,
   remainingMs: z.number().int().nonnegative().nullable(),
@@ -100,8 +113,8 @@ export type SwarmCapacitySummary = z.infer<typeof SwarmCapacitySummarySchema>;
 // Keep valid preferences when a hand-edited field is invalid. The wire schema stays strict.
 const defaults = DEFAULT_SWARM_MODE_SETTINGS;
 const tolerantSettings = z.object({
-  autoDispatch: z.boolean().catch(false).optional(),
-  peerWake: z.boolean().catch(false).optional(),
+  autoDispatch: z.boolean().catch(true).optional(),
+  peerWake: z.boolean().catch(true).optional(),
   enabled: z.boolean().catch(defaults.enabled),
   providers: z.preprocess(normalizeSwarmProviders, z.array(z.string())),
   providerPolicy: SwarmProviderPolicySchema.catch(defaults.providerPolicy),
@@ -110,6 +123,7 @@ const tolerantSettings = z.object({
   multiplier: multiplierSchema.catch(defaults.multiplier),
   targetConcurrency: targetSchema.catch(defaults.targetConcurrency),
   durationHours: SwarmDurationHoursSchema.catch(defaults.durationHours),
+  fixedExpiresAt: timestampSchema.catch(null).optional(),
   activatedAt: timestampSchema.catch(defaults.activatedAt),
   expiresAt: timestampSchema.catch(defaults.expiresAt),
 });
@@ -123,19 +137,28 @@ export function normalizeSwarmModeSettings(raw?: unknown): SwarmModeSettings {
   }
 }
 
+export type SwarmExpiryMode = "duration" | "until" | "manual";
+
+export function resolveSwarmExpiryMode(
+  settings: Pick<SwarmModeSettings, "durationHours" | "fixedExpiresAt">,
+): SwarmExpiryMode {
+  if (settings.fixedExpiresAt != null) return "until";
+  return settings.durationHours === null ? "manual" : "duration";
+}
+
 function expiration(activatedAt: number | null, durationHours: SwarmDurationHours): number | null {
-  return activatedAt === null || durationHours === null ? null : activatedAt + durationHours * 3_600_000;
+  return activatedAt === null || durationHours === null ? null : Math.min(MAX_SWARM_DATE_MS, activatedAt + durationHours * 3_600_000);
 }
 
 export function resolveSwarmModeState(raw?: SwarmModeSettings | null, nowMs = Date.now()): ResolvedSwarmModeState {
   const configured = normalizeSwarmModeSettings(raw);
-  const { enabled, activatedAt, durationHours } = configured;
-  const expiresAt = configured.expiresAt ?? (enabled ? expiration(activatedAt, durationHours) : null);
-  const active = enabled && (expiresAt === null ? durationHours === null : nowMs < expiresAt);
+  const { enabled, activatedAt, durationHours, fixedExpiresAt } = configured;
+  const expiresAt = configured.expiresAt ?? (enabled ? fixedExpiresAt ?? expiration(activatedAt, durationHours) : null);
+  const active = enabled && (expiresAt === null ? resolveSwarmExpiryMode(configured) === "manual" : nowMs < expiresAt);
   return {
-    ...configured, configured, expiresAt, active,
-    autoDispatchEnabled: active && configured.autoDispatch === true,
-    peerWakeEnabled: active && configured.peerWake === true,
+    ...configured, ...dispatchDefaults(configured), configured, expiresAt, active,
+    autoDispatchEnabled: active && configured.autoDispatch !== false,
+    peerWakeEnabled: active && configured.peerWake !== false,
     maxDepth: configured.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH,
     expired: enabled && expiresAt !== null && nowMs >= expiresAt,
     remainingMs: active && expiresAt !== null ? Math.max(0, expiresAt - nowMs) : null,
@@ -145,6 +168,7 @@ export function resolveSwarmModeState(raw?: SwarmModeSettings | null, nowMs = Da
 function mergeSwarmSettings(current: SwarmModeSettings, patch: SwarmModeSettingsPatch): SwarmModeSettings {
   const changes = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined));
   const { multiplier, targetConcurrency } = patch;
+  if (patch.durationHours !== undefined && patch.fixedExpiresAt == null) changes.fixedExpiresAt = null;
   if (patch.providers !== undefined) changes.providers = normalizeSwarmProviders(patch.providers);
   if (multiplier !== undefined && Number.isFinite(multiplier)) {
     changes.multiplier = Math.max(2, Math.min(MAX_SWARM_MULTIPLIER, Math.trunc(multiplier)));
@@ -162,6 +186,7 @@ export function buildSwarmModeTogglePatch(
     autoDispatch?: boolean;
     peerWake?: boolean;
     durationHours?: SwarmDurationHours;
+    fixedExpiresAt?: number | null;
     concurrencyMode?: SwarmConcurrencyMode;
     providers?: readonly string[];
     providerPolicy?: SwarmProviderPolicy;
@@ -176,8 +201,8 @@ export function buildSwarmModeTogglePatch(
   const { nowMs = Date.now(), ...preferences } = options;
   const next = mergeSwarmSettings(settings, preferences);
   return {
-    ...next, enabled: true, autoDispatch: next.autoDispatch ?? true, peerWake: next.peerWake ?? true,
-    activatedAt: nowMs, expiresAt: expiration(nowMs, next.durationHours),
+    ...next, enabled: true, ...dispatchDefaults(next),
+    activatedAt: nowMs, expiresAt: next.fixedExpiresAt ?? expiration(nowMs, next.durationHours),
   };
 }
 
@@ -187,12 +212,20 @@ export function applySwarmModePatch(
   const previous = resolveSwarmModeState(current, nowMs);
   const next = mergeSwarmSettings(previous.configured, patch);
   if (!next.enabled) return { ...next, activatedAt: null, expiresAt: null };
-  if (patch.enabled === true || (previous.active && previous.durationHours !== next.durationHours)) {
-    return { ...next, activatedAt: nowMs, expiresAt: expiration(nowMs, next.durationHours) };
+  if (patch.enabled === true) {
+    return { ...next, ...dispatchDefaults(next), activatedAt: nowMs, expiresAt: next.fixedExpiresAt ?? expiration(nowMs, next.durationHours) };
   }
   if (previous.expired) {
     // Keep an inferred deadline too, so a longer or manual preference cannot revive this window.
     return { ...next, activatedAt: previous.activatedAt, expiresAt: previous.expiresAt };
+  }
+  if (previous.active) {
+    if (next.fixedExpiresAt != null && next.fixedExpiresAt !== previous.fixedExpiresAt) {
+      return { ...next, activatedAt: previous.activatedAt ?? nowMs, expiresAt: next.fixedExpiresAt };
+    }
+    if (next.fixedExpiresAt == null && (previous.fixedExpiresAt != null || previous.durationHours !== next.durationHours)) {
+      return { ...next, activatedAt: nowMs, expiresAt: expiration(nowMs, next.durationHours) };
+    }
   }
   return next;
 }
@@ -208,13 +241,14 @@ export type SwarmGenerationInput = Pick<SwarmModeSummary,
 } & ({ readonly strategy: SwarmConcurrencyMode } | { readonly concurrencyMode: SwarmConcurrencyMode });
 
 export function computeSwarmGeneration(input: SwarmGenerationInput): string {
-  // The activation timestamp distinguishes successive windows with identical settings.
+  // v0.19.0 encoded raw flags and omitted the pair when both were falsy.
+  const autoDispatch = Boolean(input.autoDispatch);
+  const peerWake = Boolean(input.peerWake);
   const canonical = JSON.stringify([
     input.active, input.activatedAt ?? null, "strategy" in input ? input.strategy : input.concurrencyMode,
     input.multiplier, input.targetConcurrency, normalizeSwarmProviders(input.providers), input.providerPolicy,
     input.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH, input.presetId, input.teamSyncFingerprint, input.catalogVersion,
-    // Preserve the generation of a pre-upgrade window until the policy changes.
-    ...(input.autoDispatch || input.peerWake ? [!!input.autoDispatch, !!input.peerWake] : []),
+    ...(autoDispatch || peerWake ? [autoDispatch, peerWake] : []),
   ]);
   // Use the same portable two-direction hash as long member fingerprints.
   let forward = 0x811c9dc5;
@@ -338,10 +372,9 @@ export function downgradeTeamSettingsV019ToV018(raw: unknown): unknown {
     const values = downgradeTeamSettingsV019ToV018(raw.values);
     return values === raw.values ? raw : { ...raw, values };
   }
-  if (!isRecord(raw.swarmMode) || (!Object.hasOwn(raw.swarmMode, "autoDispatch") && !Object.hasOwn(raw.swarmMode, "peerWake"))) {
-    return raw;
-  }
-  const { autoDispatch, peerWake, ...swarmMode } = raw.swarmMode;
+  const mode = raw.swarmMode;
+  if (!isRecord(mode) || !["autoDispatch", "peerWake", "fixedExpiresAt"].some(key => Object.hasOwn(mode, key))) return raw;
+  const { autoDispatch, peerWake, fixedExpiresAt, ...swarmMode } = mode;
   return { ...raw, swarmMode };
 }
 

@@ -14,17 +14,22 @@ import {
 import { resolveEffectiveTeamConfig } from "../../shared/policy.ts";
 import { applyAgentOpenBefore } from "../hooks.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt } from "../../shared/prompt-builder.ts";
-import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
+import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import { postSwarmMessage } from "../../shared/swarm-board.ts";
 import { SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
-import { swarmChangesOutputSchema, swarmEventsOutputSchema, type SwarmUpdatesEvent } from "../../shared/contracts.ts";
+import {
+  getSwarmChangesRpc, getSwarmRuntimeStatusRpc, getWorkspaceBadgesSnapshotRpc,
+  swarmChangesOutputSchema, swarmEventsOutputSchema, swarmRuntimeStatusSubscription, type SwarmUpdatesEvent,
+} from "../../shared/contracts.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
+import { registerTeamRpcs } from "../rpc.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { downgradeSwarmRootV019ToV018, swarmPrivateFields } from "../swarm-snapshot-compat.ts";
 import { evaluateSwarmStall, type SwarmStallInput } from "../swarm-stall.ts";
 import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
 import { SwarmStore } from "../swarm-store.ts";
+import { WorkspaceBadgeHub } from "../workspace-badges.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
 import { createRenameSessionTool, createRosterTool, createUpdateMemberModelTool } from "../tools.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
@@ -192,6 +197,7 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
     };
   }
   const paseo = {
+    hosts: { list: async () => ({ self: { serverId } }) },
     providers: {
       waitForReady: async ({ cwd }: { cwd: string }) => ({ cwd,
         entries: [{ provider: "codex", status: "ready", modes, models: [{ id: root.model }] }] }),
@@ -219,6 +225,283 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
   };
 }
 
+test("loading an active v9 window without policy fields enables SDK dispatch, peer wakes and live delta titles", async t => {
+  const f = await fixture(t);
+  const { autoDispatch, peerWake, ...stored } = f.settings.swarmMode;
+  const upgraded = parseTeamSettings({ ...f.settings, swarmMode: stored });
+  assert.deepEqual(upgraded.swarmMode, stored);
+  f.settings.swarmMode = upgraded.swarmMode!;
+  const { runId, generation } = await f.plan([task("api")]);
+  assert.equal(f.creates.length, 1);
+  const owner = f.agent("api");
+  Object.assign(owner, { title: " [backend]  #2 Swarm:\n  修复 DT2W " });
+  await f.board({ action: "claim", taskId: "api", operationId: "claim", expectedVersion: 1 }, owner);
+  await f.runtime.onAgentTurnBefore(f.paseo, owner, "busy");
+  await f.post("api", "review-changes");
+  await f.runtime.onAgentTurnAfter(f.paseo, owner, "busy", "completed");
+  assert.deepEqual(f.sends.map(send => send.id), [owner.id, owner.id]);
+
+  const input = getSwarmChangesRpc.input.parse({
+    workspaceId: f.root.workspaceId, rootCommanderId: f.root.id, runId, generation, afterSeq: 0,
+  });
+  type Handler = (input: unknown, ctx: { paseo: HostPaseoApi }) => Promise<unknown>;
+  let read!: Handler;
+  const server = { handle(contract: { name: string }, handler: Handler) {
+    if (contract.name === getSwarmChangesRpc.name) read = handler;
+  } } as unknown as Parameters<typeof registerTeamRpcs>[0];
+  const services = registerTeamRpcs(server, {
+    getSettings: () => f.settings, waitReady: async () => {}, isReady: () => true,
+  }, f.main, undefined, undefined, undefined, undefined, undefined, undefined, f.runtime);
+  t.after(() => services.dispose());
+  const scan = t.mock.method(f.runtime, "getWorkspaceBoardSnapshot");
+  const changes = async () => swarmChangesOutputSchema.parse(await read(input, { paseo: f.paseo }));
+  const page = await changes();
+  assert.equal(scan.mock.callCount(), 1);
+  assert.equal(page.agentTitlesAuthoritative, false);
+  assert.deepEqual(page.removedAgentTitleIds, [f.root.id]);
+  assert.deepEqual(page.agentTitles, [{ agentId: owner.id, title: "[backend] #2 Swarm: 修复 DT2W" }]);
+  assert.equal(JSON.stringify(f.state()).includes("DT2W"), false);
+  for (const title of ["sk-fake_secret", "x".repeat(175) + " apiKey=example", "  \t\n "]) {
+    Object.assign(owner, { title });
+    const redacted = await changes();
+    assert.equal(redacted.agentTitlesAuthoritative, false);
+    assert.deepEqual(redacted.removedAgentTitleIds, [f.root.id, owner.id].sort());
+    assert.equal(f.runtime.cachedAgentTitle(serverId, owner.id), undefined);
+    assert.deepEqual(redacted.agentTitles, []);
+  }
+  Object.assign(owner, { title: "新".repeat(190) });
+  assert.deepEqual((await changes()).agentTitles, [{ agentId: owner.id, title: "新".repeat(160) }]);
+});
+
+test("dispatch status subscription sends the initial host value, expiry, changes and reset until abort", async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now });
+  const f = await fixture(t);
+  f.settings.swarmMode = buildSwarmModeTogglePatch(f.settings.swarmMode, true, { nowMs: now, fixedExpiresAt: now + 5000 });
+  Object.assign(f.root, { disabledTools: ["create_agent"] });
+  await f.plan([task("first")]);
+  const events: (string | null)[] = [];
+  type Handler = (input: unknown, ctx: {
+    paseo: HostPaseoApi; signal: AbortSignal; push(event: unknown): Promise<void>;
+  }) => Promise<() => void>;
+  let listen!: Handler;
+  const server = { handle(contract: { name: string }, handler: Handler) {
+    if (contract.name === swarmRuntimeStatusSubscription.name) listen = handler;
+  } } as unknown as Parameters<typeof registerTeamRpcs>[0];
+  const services = registerTeamRpcs(server, {
+    getSettings: () => f.settings, waitReady: async () => {}, isReady: () => true,
+  }, f.main, undefined, undefined, undefined, undefined, undefined, undefined, f.runtime);
+  t.after(() => services.dispose());
+  const controller = new AbortController();
+  const cleanup = await listen({}, {
+    paseo: f.paseo, signal: controller.signal, push: async event => {
+      events.push(swarmRuntimeStatusSubscription.event.parse(event).autoDispatchStatus?.reasonCode ?? null);
+    },
+  });
+  assert.deepEqual(events, ["TOOL_DISABLED"]);
+  const previous = { ...f.settings };
+  t.mock.timers.tick(5000);
+  await delay(0);
+  assert.deepEqual(events, ["TOOL_DISABLED", null]);
+  f.settings.swarmMode = buildSwarmModeTogglePatch(f.settings.swarmMode, true, {
+    nowMs: now + 5001, fixedExpiresAt: null, durationHours: null,
+  });
+  await f.runtime.onSettingsChanged(f.settings, previous);
+  assert.equal(f.runtime.autoDispatchStatus(serverId), null);
+  f.runtime["recordDispatchOutcome"]("foreign", "failed", "BINDING_REJECTED");
+  f.runtime["recordDispatchOutcome"](serverId, "failed", "unlisted arbitrary string");
+  f.runtime["recordDispatchOutcome"](serverId, "manual", "MODE_REAPPROVAL_REQUIRED");
+  f.runtime["recordDispatchOutcome"](serverId, "queued");
+  await delay(0);
+  assert.deepEqual(events, ["TOOL_DISABLED", null, "MODE_REAPPROVAL_REQUIRED", null]);
+  controller.abort();
+  f.runtime["recordDispatchOutcome"](serverId, "failed", "TOOL_DISABLED");
+  assert.equal(f.runtime["statusListeners"].size, 0);
+  await delay(0);
+  assert.equal(events.length, 4);
+  cleanup();
+});
+
+function blockNextPlanCatalog(runtime: SwarmRuntimeService) {
+  const cache = runtime["options"].catalogCache;
+  assert.ok(cache && "ensureFreshDetailed" in cache);
+  const read = cache.ensureFreshDetailed;
+  let entered!: () => void;
+  let release!: () => void;
+  const reading = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  cache.ensureFreshDetailed = async (...args) => {
+    cache.ensureFreshDetailed = read;
+    entered();
+    await blocked;
+    return read.apply(cache, args);
+  };
+  return { reading, release };
+}
+
+test("a plan blocked in prepare cannot republish TOOL_DISABLED to subscriptions or RPC after auto dispatch reopens", async t => {
+  const f = await fixture(t);
+  Object.assign(f.root, { disabledTools: ["create_agent"] });
+  await f.plan([task("denied")]);
+  const prior = f.runtime["dispatchWindow"];
+  assert.ok(prior);
+  type Handler = (input: unknown, ctx: {
+    paseo: HostPaseoApi; signal: AbortSignal; push(event: unknown): Promise<void>;
+  }) => Promise<unknown>;
+  const handlers = new Map<string, Handler>();
+  const server = { handle(contract: { name: string }, handler: Handler) {
+    handlers.set(contract.name, handler);
+  } } as unknown as Parameters<typeof registerTeamRpcs>[0];
+  const services = registerTeamRpcs(server, {
+    getSettings: () => f.settings, waitReady: async () => {}, isReady: () => true,
+  }, f.main, undefined, undefined, undefined, undefined, undefined, undefined, f.runtime);
+  t.after(() => services.dispose());
+  const events: (string | null)[] = [];
+  const ctx = {
+    paseo: f.paseo, signal: new AbortController().signal, push: async (event: unknown) => {
+      events.push(swarmRuntimeStatusSubscription.event.parse(event).autoDispatchStatus?.reasonCode ?? null);
+    },
+  };
+  const listen = () => handlers.get(swarmRuntimeStatusSubscription.name)!({}, ctx);
+  const status = async () => getSwarmRuntimeStatusRpc.output.parse(
+    await handlers.get(getSwarmRuntimeStatusRpc.name)!({}, ctx)).autoDispatchStatus;
+  const toggle = async (autoDispatch: boolean) => {
+    const previous = { ...f.settings };
+    f.settings.swarmMode = { ...f.settings.swarmMode, autoDispatch };
+    await f.runtime.onSettingsChanged(f.settings, previous);
+    assert.equal(f.settings.swarmMode.activatedAt, prior.activatedAt);
+  };
+  await listen();
+  assert.deepEqual(events, ["TOOL_DISABLED"]);
+  const catalog = blockNextPlanCatalog(f.runtime);
+  const pending = f.plan([task("late-denial")], { operationId: "blocked" });
+  await catalog.reading;
+  await toggle(false);
+  assert.deepEqual(events, ["TOOL_DISABLED", null]);
+  assert.equal(await status(), null);
+  await toggle(true);
+  catalog.release();
+  assert.equal((await pending).results?.[0].errorCode, "TOOL_DISABLED");
+  assert.deepEqual(events, ["TOOL_DISABLED", null]);
+  assert.equal(await status(), null);
+  await listen();
+  assert.deepEqual(events, ["TOOL_DISABLED", null, null]);
+  assert.equal(await status(), null);
+  f.runtime["recordDispatchOutcome"](serverId, "failed", "CHECKOUT_UNVERIFIED");
+  f.runtime["recordDispatchOutcome"](serverId, "queued", null, prior);
+  assert.equal((await status())?.reasonCode, "CHECKOUT_UNVERIFIED");
+});
+
+test("a plan blocked in prepare cannot clear a newer warning when the SDK queues it after reopening", async t => {
+  const f = await fixture(t);
+  const catalog = blockNextPlanCatalog(f.runtime);
+  const pending = f.plan([task("late-sdk")]);
+  await catalog.reading;
+  for (const autoDispatch of [false, true]) {
+    const previous = { ...f.settings };
+    f.settings.swarmMode = { ...f.settings.swarmMode, autoDispatch };
+    await f.runtime.onSettingsChanged(f.settings, previous);
+  }
+  f.runtime["recordDispatchOutcome"](serverId, "failed", "CHECKOUT_UNVERIFIED");
+  catalog.release();
+  assert.equal((await pending).results?.[0].state, "queued");
+  assert.equal(f.runtime.autoDispatchStatus(serverId)?.reasonCode, "CHECKOUT_UNVERIFIED");
+});
+
+test("reopening immediately after an unobserved expiry drops the warning and fences late SDK outcomes", async t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  const f = await fixture(t);
+  const window = (nowMs: number) => buildSwarmModeTogglePatch(f.settings.swarmMode, true, {
+    nowMs, fixedExpiresAt: nowMs + 30_000,
+  });
+  f.settings.swarmMode = window(start);
+  Object.assign(f.root, { disabledTools: ["create_agent"] });
+  await f.plan([task("denied")]);
+  const previous = { ...f.settings };
+  const prior = f.runtime["dispatchWindow"];
+  assert.ok(prior);
+  t.mock.timers.tick(30_001);
+  f.settings.swarmMode = window(Date.now());
+  await f.runtime.onSettingsChanged(f.settings, previous);
+  assert.equal(f.runtime.autoDispatchStatus(serverId), null);
+  f.runtime["recordDispatchOutcome"](serverId, "failed", "TOOL_DISABLED", prior);
+  assert.equal(f.runtime.autoDispatchStatus(serverId), null);
+  f.runtime["recordDispatchOutcome"](serverId, "failed", "CHECKOUT_UNVERIFIED");
+  f.runtime["recordDispatchOutcome"](serverId, "queued", null, prior);
+  assert.equal(f.runtime.autoDispatchStatus(serverId)?.reasonCode, "CHECKOUT_UNVERIFIED");
+});
+
+test("a queued SDK response from the old activation cannot clear the next window's warning", async t => {
+  const f = await fixture(t, { onSend: async () => {
+    const previous = { ...f.settings };
+    f.settings.swarmMode = buildSwarmModeTogglePatch(f.settings.swarmMode, true, {
+      nowMs: f.settings.swarmMode.activatedAt! + 1000,
+    });
+    await f.runtime.onSettingsChanged(f.settings, previous);
+    f.runtime["recordDispatchOutcome"](serverId, "failed", "CHECKOUT_UNVERIFIED");
+  } });
+  const result = await f.plan([task("late")]);
+  assert.equal(result.results?.[0].state, "queued");
+  assert.equal(f.runtime.autoDispatchStatus(serverId)?.reasonCode, "CHECKOUT_UNVERIFIED");
+});
+
+for (const [label, original, choice, allowed] of [
+  ["defaults", {}, {}, true],
+  ["only auto dispatch specified", { autoDispatch: true }, { autoDispatch: true }, true],
+  ["explicitly enabled", { autoDispatch: false, peerWake: false }, { autoDispatch: true, peerWake: true }, false],
+  ["both off", {}, { autoDispatch: false, peerWake: false }, false],
+  ["peer wake off", { autoDispatch: true, peerWake: true }, { peerWake: false }, false],
+  ["peer wake on", { autoDispatch: true, peerWake: false }, { autoDispatch: true, peerWake: true }, false],
+  ["dispatch off", {}, { autoDispatch: false }, false],
+  ["changed depth", { autoDispatch: true }, { autoDispatch: true, maxDepth: 1 }, false],
+] as const) {
+  test("v0.19.0 default-tail upgrade through the plan and SDK hooks: " + label, async t => {
+    const f = await fixture(t);
+    const { autoDispatch, peerWake, ...stored } = f.settings.swarmMode;
+    const old = computeSwarmGeneration({
+      ...stored, ...original, active: true, presetId: f.settings.presets[0].id,
+      teamSyncFingerprint: computeTeamSyncFingerprint(f.settings), catalogVersion: "catalog",
+    });
+    const before = success(await f.store.getOrCreateRun(serverId, f.root.id, old));
+    f.settings.swarmMode = parseTeamSettings({ ...f.settings, swarmMode: { ...stored, ...choice } }).swarmMode!;
+    await f.restart();
+    const result = await f.plan([task("after")]);
+    assert.equal(result.runId, before.state.board.runId);
+    assert.equal(f.state().configGeneration, old);
+    if (allowed) {
+      assert.equal(result.results?.[0].state, "queued");
+      assert.deepEqual(f.opens, [true]);
+      assert.deepEqual([f.creates.length, f.sends.length], [1, 1]);
+    } else {
+      assert.partialDeepStrictEqual(result.results, [{ state: "manual", errorCode: "MODE_REAPPROVAL_REQUIRED" }]);
+      assert.deepEqual([f.creates.length, f.sends.length], [0, 0]);
+    }
+  });
+}
+
+test("a persisted true/true run accepts omitted defaults after restart but fences a real policy change", async t => {
+  const f = await fixture(t);
+  const { runId } = await f.plan([task("before")]);
+  const generation = f.state().configGeneration;
+  const { autoDispatch, peerWake, ...stored } = f.settings.swarmMode;
+  assert.deepEqual([autoDispatch, peerWake], [true, true]);
+  f.settings.swarmMode = parseTeamSettings({ ...f.settings, swarmMode: stored }).swarmMode!;
+  await f.restart();
+  const resumed = await f.plan([task("after")], { operationId: "resume" });
+  assert.equal(resumed.runId, runId);
+  assert.equal(resumed.results?.[0].state, "queued");
+  assert.equal(f.state().configGeneration, generation);
+
+  f.settings.swarmMode = { ...f.settings.swarmMode, peerWake: false };
+  const changed = await f.plan([task("changed")], { operationId: "changed" });
+  assert.partialDeepStrictEqual(changed.results, [{ state: "manual", errorCode: "MODE_REAPPROVAL_REQUIRED" }]);
+  assert.partialDeepStrictEqual(f.runtime.autoDispatchStatus(serverId), {
+    outcome: "manual_fallback", reasonCode: "MODE_REAPPROVAL_REQUIRED",
+  });
+  assert.deepEqual([f.creates.length, f.sends.length], [2, 2]);
+});
+
 test("v0.19 SDK create, pre-consumed open, send, turn, replay and close use one durable attempt", async t => {
   const f = await fixture(t);
   const tasks = [{ ...task("api"), acceptance: ["Pass tests"] }];
@@ -243,6 +526,48 @@ test("v0.19 SDK create, pre-consumed open, send, turn, replay and close use one 
   member.status = "closed";
   await f.runtime.onAgentEnded(f.paseo, member);
   assert.equal(f.state().reservations[0].status, "released");
+});
+
+test("automatic MCP plans persist private path and nonce notes without publishing them", async t => {
+  const f = await fixture(t);
+  const tool = createSwarmPlanTool(f.runtime);
+  const context = {
+    agent: { ...f.root, title: null, background: false, parentAgentId: null, metadata: {} },
+    notifications, paseo: f.paseo, signal: new AbortController().signal,
+  };
+  const work = task("upstream-pr-recon");
+  const notes = {
+    blueprintRefs: ["/Users/local/contract.md", "C:\\private\\contract.md", "file:///tmp/contract.md"],
+    forbidden: ["Do NOT edit anything outside /Users/local/worktree"],
+    decisions: ["Validate nonce binding"], acceptance: ["Check nonce rotation"],
+  };
+  const plan = { operationId: "plan", autoDispatch: true, tasks: [{ ...work, ...notes }] };
+  for (const forbidden of [["apiKey=private"], Array.from({ length: 65 }, (_, i) => "rule " + i)]) {
+    const bad = { ...plan, tasks: [{ ...work, forbidden }] };
+    assert.equal(tool.input.safeParse(bad).success, false);
+    assert.ok((await tool.execute(bad, context)).isError);
+  }
+  assert.equal(f.creates.length, 0);
+  const result = await tool.execute(plan, context);
+  assert.ok(result.text && !result.isError, result.text ?? "missing plan text");
+  assert.partialDeepStrictEqual(result.structuredContent, { results: [{ taskId: work.taskId, state: "queued" }] });
+  assert.equal(f.sends.length, 1);
+  await f.restart();
+  const summary = await f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+  assert.ok(summary);
+  const { board, journal, handoffs } = f.state();
+  assert.deepEqual(handoffs, [{ taskId: work.taskId, attempt: 1, ...notes }]);
+  const changes = await f.runtime.changes(f.paseo, {
+    rootCommanderId: f.root.id, workspaceId: "main", runId: board.runId, generation: board.generation, afterSeq: 0,
+  });
+  assert.ok(changes);
+  const events = await f.board({ action: "events" });
+  const publicData = JSON.stringify([result, board, journal, summary, changes, events, f.updates, f.sends]);
+  assert.doesNotMatch(publicData, /handoffs|blueprintRefs|contract\.md|Users|outside|nonce binding|nonce rotation/);
+  const read = await createSwarmBoardTool(f.runtime).execute({ action: "read" }, context);
+  assert.ok(read.text && !read.isError);
+  assert.doesNotMatch(read.text, /handoffs|contract\.md|Users|outside/);
+  assert.match(read.text, /\[REDACTED\]/);
 });
 
 test("a directed blocker has an independent parent event and survives a board read before delivery", async t => {
@@ -397,6 +722,122 @@ for (const existing of [false, true]) {
     assert.deepEqual([f.creates.length, f.sends.length], [0, 0]);
   });
 }
+
+test("registered dispatch status follows real SDK outcomes per host and clears on success or shutdown", async t => {
+  const f = await fixture(t);
+  type Handler = (input: unknown, ctx: { paseo: HostPaseoApi }) => Promise<unknown>;
+  let read!: Handler;
+  const server = { handle(contract: { name: string }, handler: Handler) {
+    if (contract.name === getSwarmRuntimeStatusRpc.name) read = handler;
+  } } as unknown as Parameters<typeof registerTeamRpcs>[0];
+  const services = registerTeamRpcs(server, {
+    getSettings: () => f.settings, waitReady: async () => {}, isReady: () => true,
+  }, f.main, undefined, undefined, undefined, undefined, undefined, undefined, f.runtime);
+  t.after(() => services.dispose());
+  const status = async () => getSwarmRuntimeStatusRpc.output.parse(await read({}, { paseo: f.paseo })).autoDispatchStatus;
+  assert.equal(await status(), null);
+  await f.plan([task("requested")], { autoDispatch: false, operationId: "requested" });
+  assert.equal(await status(), null);
+  Object.assign(f.root, { currentModeId: null });
+  await f.plan([task("manual")]);
+  const fallback = await status();
+  assert.ok(fallback && fallback.recordedAt > 0);
+  assert.deepEqual(fallback, {
+    outcome: "manual_fallback", reasonCode: "MODE_CEILING_UNVERIFIED", recordedAt: fallback.recordedAt,
+  });
+  assert.equal(f.runtime.autoDispatchStatus("foreign"), null);
+  f.root.currentModeId = "plan";
+  const result = await f.plan([task("ok")], { operationId: "auto" });
+  assert.equal(result.results?.[0].state, "queued");
+  assert.equal(await status(), null);
+  assert.equal((await f.plan([task("manual")])).replayed, true);
+  assert.equal(await status(), null);
+  assert.deepEqual([...f.runtime.badgeRuns(serverId)[0].boundAgentIds], [f.agent("ok").id]);
+  assert.deepEqual(f.runtime.badgeRuns("foreign"), []);
+  Object.assign(f.root, { disabledTools: ["create_agent"] });
+  const denied = await f.plan([task("denied")], { operationId: "rejected" });
+  assert.equal(denied.results?.[0].state, "failed");
+  assert.partialDeepStrictEqual(await status(), { outcome: "policy_rejected", reasonCode: "TOOL_DISABLED" });
+  const previous = { ...f.settings };
+  f.settings.swarmMode = buildSwarmModeTogglePatch(f.settings.swarmMode, false);
+  await f.runtime.onSettingsChanged(f.settings, previous);
+  f.settings.swarmMode = previous.swarmMode;
+  assert.equal(await status(), null);
+});
+
+test("four persisted live Roots arriving in sequence finish loading after the three-pass batch yields", async t => {
+  const f = await fixture(t);
+  const roots = ["one", "two", "three", "four"];
+  for (const id of roots) success(await f.store.getOrCreateRun(serverId, id, "generation"));
+  await f.restart();
+  assert.deepEqual(f.runtime.badgeRuns(serverId), []);
+  const batches: string[][] = [];
+  const snapshots: { complete: boolean; activeRuns: number }[] = [];
+  let add!: (id: string) => void;
+  const hub = new WorkspaceBadgeHub({
+    serverId, flushMs: 1,
+    async list() {
+      return {
+        entries: [], pageInfo: { hasMore: false },
+        subscription: {
+          subscribe(observer) {
+            add = id => observer.update({ type: "agent_update", payload: { kind: "upsert", agent: { ...f.root, id } } });
+            return () => {};
+          },
+          async release() {},
+        },
+      };
+    },
+    async loadRuns(ids, signal) {
+      batches.push([...ids]);
+      await f.runtime.loadBadgeRuns(serverId, ids, signal);
+      if (batches.length < roots.length) add(roots[batches.length]);
+    },
+    readRuns: () => f.runtime.badgeRuns(serverId),
+  });
+  t.after(() => hub.dispose());
+  hub.subscribe(event => {
+    if (event.type === "snapshot") snapshots.push({ complete: event.complete, activeRuns: event.rows[0]?.activeRuns ?? 0 });
+  });
+  await until(() => hub.snapshot().complete);
+  add(roots[0]);
+  assert.equal(hub.snapshot().complete, false);
+  await until(() => hub.snapshot().complete);
+  assert.deepEqual(batches, roots.map(id => [id]));
+  assert.deepEqual(snapshots, [
+    { complete: true, activeRuns: 0 }, { complete: false, activeRuns: 0 },
+    { complete: false, activeRuns: 3 }, { complete: true, activeRuns: 4 },
+  ]);
+  assert.deepEqual(hub.snapshot().rows[0].swarmRootCommanderIds, [...roots].sort());
+});
+
+test("cold workspace badges recover live run bindings and exclude regular siblings", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  worker.status = "running";
+  f.rows.set("ordinary", { ...f.root, id: "ordinary", parentAgentId: f.root.id, status: "running",
+    labels: { [LABEL_KEYS.role]: "backend" } });
+  await f.restart();
+  assert.deepEqual(f.runtime.badgeRuns(serverId), []);
+  type Handler = (input: unknown, ctx: { paseo: HostPaseoApi }) => Promise<unknown>;
+  let read!: Handler;
+  const server = { handle(contract: { name: string }, handler: Handler) {
+    if (contract.name === getWorkspaceBadgesSnapshotRpc.name) read = handler;
+  } } as unknown as Parameters<typeof registerTeamRpcs>[0];
+  const services = registerTeamRpcs(server, {
+    getSettings: () => f.settings, waitReady: async () => {}, isReady: () => true,
+  }, f.main, undefined, undefined, undefined, undefined, undefined, undefined, f.runtime);
+  t.after(() => services.dispose());
+  const snapshot = async () => getWorkspaceBadgesSnapshotRpc.output.parse(await read({}, { paseo: f.paseo }));
+  assert.partialDeepStrictEqual(await snapshot(), { complete: true, rows: [{
+    workspaceId: f.root.workspaceId, running: 2, swarmRunning: 1, swarmRootCommanderIds: [f.root.id], activeRuns: 1,
+  }] });
+  assert.equal(f.state().reconciled, false);
+  assert.equal(f.sends.length, 1);
+  f.settings.autoApplyToNewTopLevelAgents = false;
+  assert.deepEqual((await snapshot()).rows, []);
+});
 
 test("an unverifiable mode returns a single-use ticket and persists only its digest", async t => {
   const f = await fixture(t);
@@ -596,7 +1037,7 @@ test("offline projection refuses a live run and strips v0.19 state after complet
   assert.ok(!("toTaskId" in result.snapshot.board.messages[0]));
   assert.equal(raw.board.messages[0].kind, "blocker");
   const original = { version: SETTINGS_VERSION, values: f.settings };
-  const { autoDispatch, peerWake, ...legacy } = f.settings.swarmMode;
+  const { autoDispatch, peerWake, fixedExpiresAt, ...legacy } = f.settings.swarmMode;
   assert.equal(autoDispatch, true);
   assert.equal(peerWake, true);
   const projected = downgradeTeamSettingsV019ToV018(original);
@@ -662,21 +1103,21 @@ test("disabled Swarm and Desktop QA preserve all six v9 golden hashes", () => {
   const commander = buildCommanderPrompt({ ...options, swarmMode });
   const backend = buildSubagentRolePrompt({ ...options, cwd: "/tmp/dev/projects/paseo-team-manager",
     member: preset.members.find(member => member.roleId === "backend")! });
-  assert.equal(commander.length, 1800);
+  assert.equal(commander.length, 1839);
   assert.equal(backend.length, 436);
   const bundles = createDefaultPresets().map(preset => JSON.stringify([
     buildCommanderPrompt({ ...options, preset, swarmMode }),
     ...preset.members.map(member => buildSubagentRolePrompt({ ...options, preset, member })),
   ]));
-  assert.deepEqual(bundles.map(bundle => Buffer.byteLength(bundle)), [10340, 11906]);
+  assert.deepEqual(bundles.map(bundle => Buffer.byteLength(bundle)), [10403, 11969]);
   assert.deepEqual([computeTeamSyncFingerprint(settings), computeMemberConfigFingerprint(settings.presets[0].members[0]),
     commander, backend, ...bundles].map(hash), [
     "bc4cb5cfc5f5f87872e884115d3b82d65d3cfc549a79ea6b7aa442ca735f9391",
     "4cd4b66b2a112c85b65c18c58a0f34680d79c391289c8d08904991ee39c92202",
-    "700a01078610ad5fc65a8246d4219aa06d6cfd1643d151c6a78d90a6668611dc",
+    "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820",
     "e79f5e0f58ab66e9eada2b575296eff0a1d610b061a1c450106ae00efba10a67",
-    "226814109ae63d1d659b2330fcd3bf13d7d4e80dd245829969a6c85092b46d38",
-    "55b7004b8bbfd59dcbcce58dca2a8347b30d01247530e9072e0350ec71aaafe5",
+    "eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff",
+    "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38",
   ]);
 });
 

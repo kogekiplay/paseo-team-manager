@@ -23,8 +23,21 @@ import {
 import {
   applySwarmChangesToBoard,
   classifySwarmUpdateEvent,
+  collectReferencedSwarmAgentIds,
   isNewActiveRunAfterCompletedBoard,
+  reconcileSwarmAgentTitles,
+  reconcileSwarmFullLoadAgentTitles,
+  type SwarmAgentTitleDeltaEntry,
+  type SwarmAgentTitleEntry,
 } from "./swarm-dashboard-model.ts";
+
+export const EMPTY_SWARM_AGENT_TITLES: ReadonlyMap<string, string> = new Map();
+
+type WithOptionalAgentTitles = {
+  readonly agentTitles?: readonly SwarmAgentTitleEntry[];
+  readonly removedAgentTitleIds?: readonly string[];
+  readonly agentTitlesAuthoritative?: boolean;
+};
 
 export const SWARM_ACTIVITY_COALESCE_DELAY_MS = 350;
 
@@ -68,6 +81,7 @@ export type SwarmSubscriptionState =
 
 export interface SwarmActivitySnapshot {
   readonly board: WorkspaceSwarmBoardSummary | null;
+  readonly agentTitlesById: ReadonlyMap<string, string>;
   readonly events: readonly SwarmEvent[];
   readonly filteredEvents: readonly SwarmEvent[];
   readonly loading: boolean;
@@ -287,6 +301,7 @@ export class SwarmActivityController {
 
   private snapshot: SwarmActivitySnapshot = {
     board: null,
+    agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
     events: [],
     filteredEvents: [],
     loading: false,
@@ -589,6 +604,7 @@ export class SwarmActivityController {
         }
         this.emit({
           board: null,
+          agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
           events: [],
           loading: false,
           syncing: false,
@@ -666,6 +682,7 @@ export class SwarmActivityController {
         eventsResult.evictedThroughSeq,
       );
       const catchupEvents: SwarmEvent[] = [];
+      const catchupTitleDeltas: SwarmAgentTitleDeltaEntry[] = [];
 
       // If events moved ahead while board_detail and getEvents were in flight,
       // catch up board + events strictly from detailSeq until completely caught
@@ -719,9 +736,33 @@ export class SwarmActivityController {
             break;
           }
 
+          const prevWorkingRev = workingBoard.revision;
+          const prevWorkingSeq = workingBoard.eventSeq ?? 0;
+          const deltaPageMaxSeq = getLatestSeq(delta.events, 0);
+          const deltaIncomingMaxSeq = Math.max(delta.eventSeq, deltaPageMaxSeq);
+          const passesCatchupDeltaGuard =
+            delta.revision > prevWorkingRev ||
+            (delta.revision === prevWorkingRev &&
+              deltaIncomingMaxSeq >= prevWorkingSeq);
+
           const updatedBoard = applySwarmChangesToBoard(workingBoard, delta);
           if (updatedBoard) {
             workingBoard = updatedBoard;
+          }
+          if (passesCatchupDeltaGuard) {
+            const deltaWithTitles = delta as SwarmChangesOutput &
+              WithOptionalAgentTitles;
+            if (
+              (deltaWithTitles.agentTitles &&
+                deltaWithTitles.agentTitles.length > 0) ||
+              (deltaWithTitles.removedAgentTitleIds &&
+                deltaWithTitles.removedAgentTitleIds.length > 0)
+            ) {
+              catchupTitleDeltas.push({
+                incoming: deltaWithTitles.agentTitles,
+                removedIds: deltaWithTitles.removedAgentTitleIds,
+              });
+            }
           }
           if (delta.events.length > 0) {
             catchupEvents.push(...delta.events);
@@ -966,8 +1007,33 @@ export class SwarmActivityController {
         stateVersionAtStart,
       );
 
+      const detailBoardWithTitles = detailBoard as WorkspaceSwarmBoardSummary &
+        WithOptionalAgentTitles;
+      // Full reload title reconciliation (R2 P2-7 / R3-2-P2-7):
+      // 1. Reconcile the full-load baseline from `detailBoard` (clearing old run
+      //    titles on run change, or pruning stale unreferenced keys when
+      //    `agentTitlesAuthoritative === true` on same-run reload).
+      // 2. Sequentially apply every catch-up page's `agentTitles` writes and
+      //    `removedAgentTitleIds` deletions in exact page order so deletions
+      //    emitted during catch-up (e.g. rev 1 -> rev 2) are never lost from
+      //    `agentTitlesById` or lingering in historical events.
+      const nextAgentTitles = reconcileSwarmFullLoadAgentTitles({
+        existing: this.snapshot.agentTitlesById,
+        baselineIncoming: detailBoardWithTitles.agentTitles,
+        baselineRemovedIds: detailBoardWithTitles.removedAgentTitleIds,
+        baselineAuthoritative:
+          detailBoardWithTitles.agentTitlesAuthoritative === true,
+        resetAll: !isSameCommittedRun,
+        referencedAgentIds: collectReferencedSwarmAgentIds(
+          committedNextBoard,
+          mergedEvents,
+        ),
+        catchupDeltas: catchupTitleDeltas,
+      });
+
       this.emit({
         board: committedNextBoard,
+        agentTitlesById: nextAgentTitles,
         events: mergedEvents,
         loading: false,
         syncing: false,
@@ -1091,6 +1157,18 @@ export class SwarmActivityController {
       const skipBoardRegression =
         floorMatchesRun &&
         delta.revision < this.committedRunFloor!.minRevision;
+      const currentBoardSnapshot = this.snapshot.board;
+      const currentSeq = currentBoardSnapshot?.eventSeq ?? 0;
+      const pageMaxSeqForGuard = getLatestSeq(delta.events, afterSeq);
+      const incomingMaxSeqForGuard = Math.max(delta.eventSeq, pageMaxSeqForGuard);
+      const passesBoardRevisionGuard =
+        !skipBoardRegression &&
+        currentBoardSnapshot !== null &&
+        delta.runId === currentBoardSnapshot.runId &&
+        delta.generation === currentBoardSnapshot.generation &&
+        (delta.revision > currentBoardSnapshot.revision ||
+          (delta.revision === currentBoardSnapshot.revision &&
+            incomingMaxSeqForGuard >= currentSeq));
       const nextBoard = skipBoardRegression
         ? this.snapshot.board
         : applySwarmChangesToBoard(this.snapshot.board, delta);
@@ -1157,8 +1235,25 @@ export class SwarmActivityController {
         );
       }
 
+      const deltaWithTitles = delta as SwarmChangesOutput &
+        WithOptionalAgentTitles;
+      let nextAgentTitles = this.snapshot.agentTitlesById;
+      if (passesBoardRevisionGuard) {
+        // Incremental deltas NEVER replace the full title map (which would wipe
+        // titles for retained older history pages); merge incoming and delete
+        // explicitly removed IDs only.
+        nextAgentTitles = reconcileSwarmAgentTitles({
+          existing: this.snapshot.agentTitlesById,
+          incoming: deltaWithTitles.agentTitles,
+          removedIds: deltaWithTitles.removedAgentTitleIds,
+          authoritative: false,
+          resetAll: false,
+        });
+      }
+
       this.emit({
         board: nextBoard,
+        agentTitlesById: nextAgentTitles,
         events: nextEvents,
         syncing: false,
         consumedSeq: nextConsumedSeq,

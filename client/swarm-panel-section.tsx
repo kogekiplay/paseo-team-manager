@@ -1066,6 +1066,15 @@ export function buildSwarmPanelAgentLabelMap(
       map.set(agent.agentId, title);
     }
   }
+  const boardAgentTitles = board?.agentTitles;
+  if (boardAgentTitles) {
+    for (const entry of boardAgentTitles) {
+      const id = entry.agentId?.trim();
+      const title = entry.title?.trim();
+      if (!id || !title || map.has(id)) continue;
+      map.set(id, title);
+    }
+  }
   const registerFallback = (
     id: NullableStr | undefined,
     role?: NullableStr | undefined,
@@ -2843,7 +2852,7 @@ export function SwarmPanelSection({
                     running: authoritativeCapacity.totalRunning,
                     reserved:
                       authoritativeCapacity.totalReserved === null
-                        ? "—"
+                        ? "-"
                         : String(authoritativeCapacity.totalReserved),
                   })
                 : authoritativeCapacity.totalCap !== null
@@ -2851,7 +2860,7 @@ export function SwarmPanelSection({
                       running: authoritativeCapacity.totalRunning,
                       reserved:
                         authoritativeCapacity.totalReserved === null
-                          ? "—"
+                          ? "-"
                           : String(authoritativeCapacity.totalReserved),
                       available: authoritativeCapacity.totalAvailableSlots,
                       cap: authoritativeCapacity.totalCap,
@@ -2860,7 +2869,7 @@ export function SwarmPanelSection({
                       running: authoritativeCapacity.totalRunning,
                       reserved:
                         authoritativeCapacity.totalReserved === null
-                          ? "—"
+                          ? "-"
                           : String(authoritativeCapacity.totalReserved),
                       standby: authoritativeCapacity.totalStandby,
                     })}

@@ -5,14 +5,14 @@ import { resolvePresetMembers, resolveTeamMember, summarizeResolvedMember } from
 import { ResolvedMemberSummarySchema, type ProviderCatalogEntry } from "../contracts.ts";
 import { buildCommanderPrompt, formatSwarmModeInstructions } from "../prompt-builder.ts";
 import {
-  computeMemberConfigFingerprint, computeTeamSyncFingerprint, downgradeTeamSettingsV015ToV014,
+  computeMemberConfigFingerprint, computeTeamSyncFingerprint, downgradeTeamSettingsV015ToV014, downgradeTeamSettingsV019ToV018,
   MAX_MEMBER_CONCURRENCY, parseTeamSettings, SETTINGS_VERSION, teamSettingsSchema,
 } from "../settings.ts";
 import {
   applySwarmModePatch, buildSwarmModeTogglePatch, computeSwarmCapacitySummary, computeSwarmGeneration,
-  DEFAULT_SWARM_MAX_DEPTH, DEFAULT_SWARM_MODE_SETTINGS, downgradeTeamSettingsV016ToV015,
+  DEFAULT_SWARM_MAX_DEPTH, DEFAULT_SWARM_MODE_SETTINGS, downgradeTeamSettingsV016ToV015, isSwarmFixedExpiryInPast, MAX_SWARM_DATE_MS,
   isCommanderSwarmPoolChild, isProviderIncludedInSwarm, MAX_SWARM_MULTIPLIER, MAX_SWARM_PROVIDERS, normalizeSwarmModeSettings, normalizeSwarmProviders,
-  resolveEffectiveMemberConcurrency, resolveSwarmManagedTotalCap, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
+  resolveEffectiveMemberConcurrency, resolveSwarmExpiryMode, resolveSwarmManagedTotalCap, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
   shouldOverrideMemberProviderForSwarm, SWARM_PROVIDER_POLICIES, SWARM_DURATION_PRESETS_HOURS, SWARM_MAX_DEPTH_VALUES,
   SWARM_MULTIPLIER_PRESETS, SWARM_TARGET_PRESETS, SwarmCapacitySummarySchema, SwarmMaxDepthSchema,
   SwarmModeSettingsSchema, SwarmModeSummarySchema, toSwarmModeSummary, type SwarmGenerationInput,
@@ -79,6 +79,21 @@ test("maxDepth stays optional in v9 settings and defaults to 2 in resolved state
   }
 });
 
+test("an existing v0.19.0 manual-duration window retains all nine v0.19.0 raw policy encodings on upgrade", () => {
+  const window = buildSwarmModeTogglePatch(undefined, true, { nowMs: 123, durationHours: null });
+  const input = {
+    ...resolveSwarmModeState(window, 124), presetId: "default-fullstack", teamSyncFingerprint: "fixture", catalogVersion: null,
+  };
+  for (const [autoDispatch, peerWake, fingerprint] of [
+    [true, true, "ab42c6a49995717c"], [undefined, undefined, "a70231b0ca3debbc"],
+    [false, undefined, "a70231b0ca3debbc"], [undefined, false, "a70231b0ca3debbc"],
+    [true, undefined, "d3deaf2377a0cd33"], [undefined, true, "35d233b12cfc0d3d"],
+    [true, false, "d3deaf2377a0cd33"], [false, true, "35d233b12cfc0d3d"], [false, false, "a70231b0ca3debbc"],
+  ] as const) {
+    assert.equal(computeSwarmGeneration({ ...input, autoDispatch, peerWake }), fingerprint);
+  }
+});
+
 test("invalid depths fail wire validation and recover without losing valid Swarm preferences", () => {
   const summary = toSwarmModeSummary(resolveSwarmModeState(overrideSettings, nowMs));
   for (const maxDepth of [null, false, 0, -1, 3, 1.5, "1", "2", {}, [], NaN, Infinity]) {
@@ -128,6 +143,37 @@ test("Swarm generations follow activation windows, not the countdown or object k
   assert.equal(new Set([first, off, next]).size, 3);
 });
 
+test("old active windows default to dispatch and peer wake, preserving independent opt-outs across reactivation", () => {
+  const { autoDispatch, peerWake, ...legacy } = scopedSettings;
+  const state = (raw: typeof legacy & { autoDispatch?: boolean; peerWake?: boolean }, time = nowMs) => {
+    const resolved = resolveSwarmModeState(raw, time);
+    return [resolved.autoDispatchEnabled, resolved.peerWakeEnabled];
+  };
+  assert.deepEqual(state(legacy), [true, true]);
+  assert.deepEqual(parseTeamSettings({ swarmMode: legacy }).swarmMode, legacy);
+  const resolved = resolveSwarmModeState(legacy, nowMs);
+  assert.deepEqual(resolved.configured, legacy);
+  assert.partialDeepStrictEqual(toSwarmModeSummary(resolved), { autoDispatch: true, peerWake: true });
+  assert.deepEqual(normalizeSwarmModeSettings({ ...legacy, autoDispatch: "bad", peerWake: null }), scopedSettings);
+  assert.deepEqual(applySwarmModePatch(legacy, { enabled: true }, nowMs), scopedSettings);
+  for (const flags of [{ autoDispatch: false }, { peerWake: false }, { autoDispatch: false, peerWake: false }]) {
+    const edited = applySwarmModePatch(legacy, flags, nowMs + hour);
+    const expected = [flags.autoDispatch !== false, flags.peerWake !== false];
+    assert.deepEqual(state(edited, nowMs + hour), expected);
+    assert.equal(edited.activatedAt, legacy.activatedAt);
+    assert.equal(edited.expiresAt, legacy.expiresAt);
+    const closed = applySwarmModePatch(edited, { enabled: false }, nowMs + hour);
+    assert.deepEqual(state(closed), [false, false]);
+    const reopened = applySwarmModePatch(closed, { enabled: true }, nowMs + hour);
+    assert.deepEqual(reopened, buildSwarmModeTogglePatch(closed, true, { nowMs: nowMs + hour }));
+    assert.deepEqual(state(reopened, nowMs + hour), expected);
+  }
+  for (const settings of [legacy, scopedSettings]) {
+    assert.deepEqual(state(settings, legacy.expiresAt!), [false, false]);
+    assert.deepEqual(state({ ...settings, enabled: false }), [false, false]);
+  }
+});
+
 test("Swarm generations reflect each dispatch input and normalize equivalent provider and depth settings", () => {
   const input = {
     active: true, strategy: "multiplier", multiplier: 4, targetConcurrency: 16, providers: ["codex"],
@@ -135,9 +181,17 @@ test("Swarm generations reflect each dispatch input and normalize equivalent pro
   } as const;
   const generation = computeSwarmGeneration(input);
   assert.equal(computeSwarmGeneration({ ...input, providers: [" CodeX ", "codex"], maxDepth: undefined }), generation);
-  assert.equal(computeSwarmGeneration({ ...input, peerWake: false, autoDispatch: false }), generation);
+  const enabled = computeSwarmGeneration({ ...input, autoDispatch: true, peerWake: true });
+  const manual = computeSwarmGeneration({ ...input, peerWake: true });
+  const quiet = computeSwarmGeneration({ ...input, autoDispatch: true });
+  assert.equal(computeSwarmGeneration({ ...input, autoDispatch: false, peerWake: true }), manual);
+  assert.equal(computeSwarmGeneration({ ...input, autoDispatch: true, peerWake: false }), quiet);
+  const bothOff = computeSwarmGeneration({ ...input, autoDispatch: false, peerWake: false });
+  // v0.19.0 baseline for this catalog. A loaded run compares these bytes before every SDK launch.
+  assert.equal(generation, bothOff);
+  assert.deepEqual([enabled, quiet, manual, bothOff],
+    ["6b63ab7c47e5124a", "0df6a77b314fa86b", "b7b4e1495a77b309", "e8fd8088c0844a0a"]);
   const changes: Partial<SwarmGenerationInput>[] = [
-    { autoDispatch: true }, { peerWake: true }, { peerWake: true, autoDispatch: true },
     { active: false }, { strategy: "target" }, { multiplier: 8 }, { targetConcurrency: 128 },
     { providers: ["codex", "antigravity"] }, { providerPolicy: "override" }, { maxDepth: 1 },
     { presetId: "another" }, { teamSyncFingerprint: "updated" }, { catalogVersion: "1:2" }, { catalogVersion: null },
@@ -408,7 +462,7 @@ test("toggle clamps preferences, clears timestamps on disable and starts a fresh
   assert.deepEqual(opened, {
     autoDispatch: true, peerWake: true,
     enabled: true, providers: [], providerPolicy: "filter", concurrencyMode: "target", multiplier: 16, targetConcurrency: 128, durationHours: 6,
-    activatedAt: nowMs, expiresAt: nowMs + 6 * hour,
+    fixedExpiresAt: null, activatedAt: nowMs, expiresAt: nowMs + 6 * hour,
   });
   const closed = buildSwarmModeTogglePatch(opened, false);
   assert.deepEqual(closed, { ...opened, enabled: false, activatedAt: null, expiresAt: null });
@@ -419,6 +473,131 @@ test("toggle clamps preferences, clears timestamps on disable and starts a fresh
   const lower = buildSwarmModeTogglePatch(undefined, true, { nowMs, multiplier: 1, targetConcurrency: -9 });
   assert.equal(lower.multiplier, 2);
   assert.equal(lower.targetConcurrency, 1);
+});
+
+test("fixed deadlines are optional in legacy v9 settings and validated in settings and RPC summaries", () => {
+  const legacy = SwarmModeSettingsSchema.parse({ durationHours: 12 });
+  const summary = toSwarmModeSummary(resolveSwarmModeState(legacy, nowMs));
+  for (const value of [legacy, normalizeSwarmModeSettings(legacy), SwarmModeSummarySchema.parse(summary)]) {
+    assert.equal(Object.hasOwn(value, "fixedExpiresAt"), false);
+    assert.equal(resolveSwarmExpiryMode(value), "duration");
+  }
+  for (const fixedExpiresAt of [undefined, null, nowMs]) {
+    const mode = { ...legacy, fixedExpiresAt };
+    assert.equal(parseTeamSettings({ swarmMode: mode }).swarmMode?.fixedExpiresAt, fixedExpiresAt);
+    assert.equal(SwarmModeSummarySchema.parse({ ...summary, fixedExpiresAt }).fixedExpiresAt, fixedExpiresAt);
+  }
+  for (const fixedExpiresAt of [0, -1, 1.5, Infinity, NaN, "123", true, MAX_SWARM_DATE_MS + 1]) {
+    const mode = { ...legacy, fixedExpiresAt };
+    assert.equal(teamSettingsSchema.safeParse({ swarmMode: mode }).success, false);
+    assert.equal(SwarmModeSummarySchema.safeParse({ ...summary, fixedExpiresAt }).success, false);
+    assert.deepEqual(normalizeSwarmModeSettings(mode), { ...legacy, fixedExpiresAt: null });
+  }
+});
+
+test("fixed expiry takes priority over duration and falls back to the preference only without a saved deadline", () => {
+  const fixedExpiresAt = nowMs + hour + 1;
+  const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, durationHours: null, fixedExpiresAt });
+  assert.equal(resolveSwarmExpiryMode(opened), "until");
+  assert.deepEqual(applySwarmModePatch(opened, { enabled: true, fixedExpiresAt }, nowMs), opened);
+  assert.partialDeepStrictEqual(opened, { enabled: true, activatedAt: nowMs, expiresAt: fixedExpiresAt });
+  for (const current of [opened, { ...opened, activatedAt: null, expiresAt: null }]) {
+    const state = resolveSwarmModeState(current, nowMs);
+    assert.partialDeepStrictEqual(state, { active: true, expired: false, remainingMs: hour + 1, expiresAt: fixedExpiresAt });
+    assert.equal(SwarmModeSummarySchema.parse(toSwarmModeSummary(state)).fixedExpiresAt, fixedExpiresAt);
+    assert.match(formatSwarmModeInstructions(state), /剩余约61分钟/);
+    assert.equal(resolveSwarmModeState(current, fixedExpiresAt - 1).remainingMs, 1);
+    assert.partialDeepStrictEqual(resolveSwarmModeState(current, fixedExpiresAt), {
+      active: false, expired: true, remainingMs: null, autoDispatchEnabled: false, peerWakeEnabled: false,
+    });
+  }
+  assert.equal(resolveSwarmModeState({ ...opened, expiresAt: nowMs }, nowMs).expired, true);
+  const closed = buildSwarmModeTogglePatch(opened, false);
+  assert.deepEqual(closed, { ...opened, enabled: false, activatedAt: null, expiresAt: null });
+  assert.deepEqual(applySwarmModePatch(opened, { enabled: false }, nowMs), closed);
+  assert.equal(resolveSwarmModeState(closed, nowMs).expiresAt, null);
+  assert.deepEqual(buildSwarmModeTogglePatch(closed, true, { nowMs: nowMs + 1 }), { ...opened, activatedAt: nowMs + 1 });
+});
+
+test("Swarm deadlines fit Date, including a duration inferred at the limit, and expire exactly at the deadline", () => {
+  assert.equal(MAX_SWARM_DATE_MS, 8_640_000_000_000_000);
+  const mode = buildSwarmModeTogglePatch(undefined, true, { nowMs: MAX_SWARM_DATE_MS - 1 });
+  assert.equal(mode.expiresAt, MAX_SWARM_DATE_MS);
+  const summary = toSwarmModeSummary(resolveSwarmModeState(mode, MAX_SWARM_DATE_MS - 1));
+  for (const key of ["activatedAt", "expiresAt", "fixedExpiresAt"]) {
+    for (const [value, valid] of [[1, true], [MAX_SWARM_DATE_MS, true], [MAX_SWARM_DATE_MS + 1, false]] as const) {
+      assert.equal(SwarmModeSettingsSchema.safeParse({ ...mode, [key]: value }).success, valid);
+      assert.equal(SwarmModeSummarySchema.safeParse({ ...summary, [key]: value }).success, valid);
+      assert.equal(normalizeSwarmModeSettings({ ...mode, [key]: value })[key as keyof typeof mode], valid ? value : null);
+    }
+  }
+  for (const value of [null, undefined, nowMs + 1]) assert.equal(isSwarmFixedExpiryInPast(value, nowMs), false);
+  for (const value of [nowMs - 1, nowMs]) assert.equal(isSwarmFixedExpiryInPast(value, nowMs), true);
+});
+
+test("editing the live fixed deadline preserves activation and generation, switching back restarts the window", () => {
+  const context = { presetId: "fullstack", teamSyncFingerprint: "team", catalogVersion: "1" };
+  const generation = (settings: typeof scopedSettings) =>
+    computeSwarmGeneration({ ...resolveSwarmModeState(settings, nowMs + hour), ...context });
+  let current = scopedSettings;
+  for (const fixedExpiresAt of [nowMs + 3 * hour, nowMs + 2 * hour]) {
+    current = applySwarmModePatch(current, { fixedExpiresAt }, nowMs + hour);
+    assert.deepEqual(current, { ...scopedSettings, fixedExpiresAt, expiresAt: fixedExpiresAt });
+    assert.equal(generation(current), generation(scopedSettings));
+    assert.deepEqual(applySwarmModePatch(current, { fixedExpiresAt: undefined }, nowMs + hour), current);
+  }
+  for (const durationHours of [2, 6, null] as const) {
+    const next = applySwarmModePatch(current, { durationHours }, nowMs + hour);
+    assert.equal(next.fixedExpiresAt, null);
+    assert.equal(next.activatedAt, nowMs + hour);
+    assert.equal(next.expiresAt, durationHours === null ? null : nowMs + hour + durationHours * hour);
+    assert.equal(resolveSwarmExpiryMode(next), durationHours === null ? "manual" : "duration");
+    assert.notEqual(generation(next), generation(current));
+    assert.deepEqual(buildSwarmModeTogglePatch(current, true, { durationHours, nowMs: nowMs + hour }), next);
+  }
+  assert.deepEqual(applySwarmModePatch(current, { fixedExpiresAt: null }, nowMs + hour),
+    applySwarmModePatch(current, { durationHours: current.durationHours }, nowMs + hour));
+});
+
+test("past fixed deadlines expire immediately, and preference changes require explicit reactivation after expiry", () => {
+  const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, durationHours: null });
+  const at = nowMs + hour;
+  for (const fixedExpiresAt of [at - 1, at]) {
+    const activation = buildSwarmModeTogglePatch(opened, true, { fixedExpiresAt, nowMs: at });
+    assert.deepEqual(applySwarmModePatch(opened, { enabled: true, fixedExpiresAt }, at), activation);
+    const edited = applySwarmModePatch(opened, { fixedExpiresAt }, at);
+    assert.equal(edited.activatedAt, nowMs);
+    for (const current of [activation, edited, { ...edited, expiresAt: null }]) {
+      assert.partialDeepStrictEqual(resolveSwarmModeState(current, at), {
+        enabled: true, active: false, expired: true, expiresAt: fixedExpiresAt, remainingMs: null,
+      });
+      const next = applySwarmModePatch(current, {
+        durationHours: 6, fixedExpiresAt: at + hour, providers: ["codex"], multiplier: 8,
+      }, at);
+      assert.equal(next.fixedExpiresAt, at + hour);
+      assert.equal(next.activatedAt, current.activatedAt);
+      assert.equal(next.expiresAt, fixedExpiresAt);
+      assert.equal(resolveSwarmModeState(next, at).expired, true);
+      const renewed = applySwarmModePatch(next, { enabled: true }, at);
+      assert.equal(renewed.expiresAt, at + hour);
+      assert.equal(resolveSwarmModeState(renewed, at).active, true);
+    }
+  }
+});
+
+test("v0.18 rollback removes the fixed preference while preserving the window and the original envelope", () => {
+  const legacy = { durationHours: 2, activatedAt: nowMs, expiresAt: nowMs + hour };
+  for (const fixedExpiresAt of [null, nowMs + hour]) {
+    const swarmMode = { ...legacy, fixedExpiresAt };
+    const values = { swarmMode, fixedExpiresAt: "unrelated" };
+    const envelope = { version: 9, revision: "abc", values };
+    const expected = { ...values, swarmMode: legacy };
+    assert.deepEqual(downgradeTeamSettingsV019ToV018(values), expected);
+    const projected = downgradeTeamSettingsV019ToV018(envelope);
+    assert.deepEqual(projected, { ...envelope, values: expected });
+    assert.equal(downgradeTeamSettingsV019ToV018(projected), projected);
+    assert.deepEqual(envelope.values.swarmMode, { ...legacy, fixedExpiresAt });
+  }
 });
 
 test("partial edits preserve the current deadline unless duration changes, including manual mode", () => {
@@ -461,7 +640,7 @@ test("expiration is inclusive, infers missing end times and never writes compute
   const end = nowMs + 24 * hour;
   const before = resolveSwarmModeState(configured, end - 1);
   const summary = toSwarmModeSummary(before);
-  assert.deepEqual(summary, { ...configured, maxDepth: 2, expiresAt: end, active: true, expired: false, remainingMs: 1 });
+  assert.deepEqual(summary, { ...configured, autoDispatch: true, peerWake: true, maxDepth: 2, expiresAt: end, active: true, expired: false, remainingMs: 1 });
   assert.deepEqual(SwarmModeSummarySchema.parse(summary), summary);
   assert.deepEqual(before.configured, configured);
   assert.equal(configured.expiresAt, null);
@@ -477,12 +656,12 @@ test("Swarm without either timestamp requires explicit manual duration to grant 
   for (const raw of [{ enabled: true }, { enabled: true, durationHours: 2, activatedAt: null, expiresAt: null }]) {
     const configured = SwarmModeSettingsSchema.parse(raw);
     const state = resolveSwarmModeState(configured, nowMs);
-    assert.deepEqual(toSwarmModeSummary(state), { ...configured, maxDepth: 2, active: false, expired: false, remainingMs: null });
+    assert.deepEqual(toSwarmModeSummary(state), { ...configured, autoDispatch: true, peerWake: true, maxDepth: 2, active: false, expired: false, remainingMs: null });
     assert.equal(resolveEffectiveMemberConcurrency({ maxConcurrency: 2 }, state), 2);
   }
   const manual = SwarmModeSettingsSchema.parse({ enabled: true, durationHours: null });
   assert.deepEqual(toSwarmModeSummary(resolveSwarmModeState(manual, nowMs)),
-    { ...manual, maxDepth: 2, active: true, expired: false, remainingMs: null });
+    { ...manual, autoDispatch: true, peerWake: true, maxDepth: 2, active: true, expired: false, remainingMs: null });
 });
 
 test("managed multiplier caps sum valid role limits with verified scope and leave the legacy pool disabled", () => {
@@ -639,15 +818,15 @@ test("Swarm instructions preserve the global text and describe both scoped polic
     dispatch + "到期或关闭自动恢复原模型与常规上限，不中断运行中子智能体。");
 });
 
-test("inactive Commander prompts share v0.16.0 bytes and active prompts describe the total cap and lock rules", () => {
+test("inactive Commander prompts share v0.19.1 bytes and active prompts describe the total cap and lock rules", () => {
   const [preset] = parseTeamSettings({}).presets;
   const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, concurrencyMode: "target", targetConcurrency: 128 });
   for (const swarmMode of [undefined, resolveSwarmModeState(), resolveSwarmModeState(opened, nowMs + 24 * hour),
     resolveSwarmModeState({ ...DEFAULT_SWARM_MODE_SETTINGS, maxDepth: 1 }),
     resolveSwarmModeState(overrideSettings, nowMs + 2 * hour), resolveSwarmModeState(buildSwarmModeTogglePatch(overrideSettings, false))]) {
     const prompt = buildCommanderPrompt({ preset, hostPlatform: "darwin", swarmMode });
-    assert.equal(prompt.length, 1800);
-    assert.equal(sha256(prompt), "700a01078610ad5fc65a8246d4219aa06d6cfd1643d151c6a78d90a6668611dc");
+    assert.equal(prompt.length, 1839);
+    assert.equal(sha256(prompt), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
   }
   const prompt = buildCommanderPrompt({
     preset: { ...preset, commanderExtraInstructions: "extra" }, hostPlatform: "darwin",

@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.19.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.19.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
@@ -64,6 +64,7 @@ v0.19.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
 - **红线（可配置）**：**指挥默认不直接修改项目业务代码**（允许只读检查、查看 diff/日志、跑只读诊断或验收命令），所有代码编写与修改交由对应小弟完成。
 - **协作约定**：
   - 新建子智能体时用 `labels` 标明 `paseo-team-manager.role` 和 `paseo-team-manager.preset`。同角色并行实例用 `[<roleId>] #2 任务简述` 格式命名。
+  - 自 v0.19.1 起，指挥提示词「调度与协作」第 3 条要求 `update-in-place` 先同步设置。复用空闲子智能体换新任务时调用原生 `update_agent(agentId, name: "[<roleId>] 新任务简述")` 同步标题。同一任务的追问和返工保留原标题。指挥为自己的会话改名仍由 `team_rename_session` 和会话授权控制。
   - 调用 `create_agent` 或 `update_agent` 时直接省略未使用的可选字段（`settings`、`settings.features`、`settings.modeId`、`labels`），禁止传 `null`。宿主 MCP 在 `agent.create.before` 之前校验输入，`settings.features: null` 会被拒绝。指挥提示词与实时名册均提醒调用方。
   - 指挥提示词和 `team_get_roster` 均明示常驻与按需角色的并行上限，包括上限为 `1` 的角色。派发前查实时剩余槽位与同步计划。各角色跨模型、跨 worktree 汇总占用，本轮复用与新建合计严禁超过该角色的剩余槽位。满额后等完成回调再派下一批。
   - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。“待命”表示已有的 `idle` 实例数。普通待命实例不占槽位，Swarm 会为已确认的待唤醒实例留位。每角色仅保留最新的一个健康上下文。指挥调用 `archive_agent` 归档符合条件的多余副本、已交接的旧提供方会话和已关闭的子会话。外部 worktree 的空闲会话由指挥审查合入后显式归档。
@@ -96,9 +97,15 @@ v0.19.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
 
 临时切换只作用于本次解析。成员摘要和名册快照仅在主模型切换时增加 `swarmProviderOverridden: true`，会话覆盖仍由 `overriddenInSession` 表示。角色模板和会话保存值用于关闭或到期后的恢复。创建角色时按临时模型池补全思考档位、特性和团队元数据。
 
-`shared/swarm-mode.ts` 提供开关和局部更新函数。显式开启或在 `active: true` 时变更时长，以当前毫秒时间戳为 `activatedAt`，加 2、6、12 或 24 小时（默认 24）得到 `expiresAt`。只有显式设置 `durationHours: null` 且截止时间为 `null` 才会持续运行到手动关闭。关闭时清空两个时间戳并保留偏好。限时配置缺少截止时间时，按激活时间与时长推算。若两个时间戳都缺失，即使 `enabled: true` 也按未生效处理，返回 `active: false, expired: false, expiresAt: null, remainingMs: null`。
+`shared/swarm-mode.ts` 从 v0.19.1 起导出 `SwarmExpiryMode` 和 `resolveSwarmExpiryMode(settings)`，供设置界面与服务端共用。可选偏好 `fixedExpiresAt` 接受 `1..MAX_SWARM_DATE_MS` 的整数 Unix 毫秒时间戳或 `null`，旧设置缺省时沿用原模式。`MAX_SWARM_DATE_MS` 为 8,640,000,000,000,000。设置、摘要及派发状态均按此上限校验时间戳。`isSwarmFixedExpiryInPast` 在截止时刻及之后返回 `true`。
 
-每次打开指挥、预览提示词、查询实时名册或工作区时按当前时间计算 `active`，无需到期写回。到达截止时间即返回 `enabled: true, active: false, expired: true, remainingMs: null`。切换提供商范围、策略或层级沿用原窗口。到期后编辑偏好保留原激活时间和已过期的截止时间（含推算值）。调用 `buildSwarmModeTogglePatch(current, true)` 或显式传入 `applySwarmModePatch(current, { enabled: true })` 才会重新开启。
+- `until` 表示指定截止时间。`fixedExpiresAt` 有值时优先于 `durationHours`。运行中改为固定时间或调整截止时间时更新 `expiresAt`，沿用原 `activatedAt`，原值缺失时取当前时间。仅调整未来截止时间时 `computeSwarmGeneration` 保持稳定。
+- `duration` 从激活时刻起计 2、6、12 或 24 小时，默认 24 小时。运行中更改时长或从固定截止切回时长时重新计时。
+- `manual` 对应 `durationHours: null` 且无固定截止时间。切回手动时刷新激活时间并清空 `expiresAt`。补丁显式传入 `durationHours` 时会清除固定截止偏好，除非同时传入非空的 `fixedExpiresAt`。
+
+显式开启时按当前时间和所选偏好写入 `activatedAt` 与 `expiresAt`。关闭清空这两个窗口时间戳，保留偏好。每次打开指挥、预览、查询名册或工作区时优先读取已保存的 `expiresAt`。启用且缺失该值时先取固定时间，再按激活时间与时长推算。时长模式缺少两个窗口时间戳时返回 `active: false, expired: false`。
+
+到达或已超过截止时间时立即返回 `enabled: true, active: false, expired: true, remainingMs: null`，包括开启时选中已过去的截止时间。切换提供商范围、策略或层级沿用原窗口。到期后编辑偏好保留原激活时间和已过期的截止时间（含推算值）。重新开启需调用 `buildSwarmModeTogglePatch(current, true)` 或显式传入 `applySwarmModePatch(current, { enabled: true })`。横幅按 `remainingMs` 向上取整显示分钟数，含标题最多 240 字符，协作提示最多 140 字符。
 
 `computeSwarmGeneration` 将激活状态和时间、并行策略、倍率、目标值、规范化的提供商列表、提供商策略、补齐默认值的 `maxDepth`、预设 ID、团队同步指纹与目录版本合成配置指纹。仅改变深度也会改变配置指纹。Root 按新配置开启下一代运行时，旧代未绑定票据过期，已绑定实例继续占用容量。
 
@@ -183,7 +190,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.19.0 保持 `SETTINGS_VERSION = 9`。`swarmMode.autoDispatch`、`swarmMode.peerWake` 为可选布尔值，旧窗口缺省时按关闭解析，主动开启的新窗口默认启用两者。单独调整开关保留原激活时间和到期时间。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，两项设置都排除在成员配置和团队同步指纹之外。
+    - v0.19.1 保持 `SETTINGS_VERSION = 9`。可选的 `swarmMode.fixedExpiresAt` 在设置和摘要中使用同一时间戳约束。Swarm 生效期间，自动创建成员 `swarmMode.autoDispatch` 和成员间自动唤醒 `swarmMode.peerWake` 均默认开启。设置层保留两个字段的缺省态，运行时和摘要将缺省解析为 `true`，保留显式 `false`。单独调整开关保留原激活和到期时间。关闭或到期时两项均停用。`computeSwarmGeneration` 沿用 v0.19.0 的输入编码，两个原始值分别经 `Boolean` 转换，均为 `false` 时省略尾部，其余组合追加 `[autoDispatch, peerWake]`。续派先校验当前生效配置的指纹。仅在持久化的两个开关均缺省时，允许使用同一激活窗口、预设、并发、提供方、深度、同步指纹及目录版本重算的旧版空尾指纹。显式切换后若与原运行指纹不符，需重新批准派发。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，成员配置和团队同步指纹均排除这些偏好。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -224,7 +231,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `ResolvedMemberSummarySchema` 增加 `maxConcurrency`。`WorkspaceTeamAgentSchema` 与 `RosterSnapshotAgentSchema` 增加 `agentWorkspaceId`、`cwd` 和 `isExternalWorktree`。后者按子会话实际工作区 ID 与指挥所在工作区 ID 的差异标记。
 - `shared/prompt-builder.ts`（v0.10.0）
   - 3D 建模团队中，`lookdev` 与 `modeler` 的首选参数相同时，提示词用“主模型参数同modeler”引用首选，并单独列出 `lookdev` 的 Antigravity 候选。
-  - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
+  - 指挥提示词只声明一次 `create_agent` 的标签、标题和任务参数。每个角色保留职责与并行上限。常驻角色的主模型只展示 `provider` 和非空 `settings`。正常匹配的主模型参数完全相同时，后续角色引用首个角色的主模型参数。带候选的角色若仅思考档位有差异，提示词列出首选模型、参数来源及该角色独立的 `thinkingOptionId`。`fallback-host` 始终单独展示替换原因和完整模型参数。候选池和会话覆盖提示按角色展示。
   - 需要发现模型的常驻角色按解析状态（`fallback-caller` 或 `unresolved`）和占位指引分组。同组多个角色共用一条 `list_providers / list_models` 指引，按角色分别选型，非空设置仍随角色展示。单个角色保留状态、原因和占位参数。名册中的 `buildMemberCreateAgentParams` 仍为每个成员生成独立模板。
   - 七条调度规则覆盖宿主工具调用、实时容量、复用与同步、工作区隔离、单向回调、模型成本和覆盖更新。已有子智能体的同步计划保留完整操作参数。`team_get_roster` 继续通过 `buildMemberCreateAgentParams` 返回每个角色的 `provider`、`settings`、`labels` 和 `recommendedTitlePrefix`。
   - 子智能体保留工作目录、职责和角色指令，集中说明契约与文件边界、验证记录、汇报内容和单向回调。
@@ -232,7 +239,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - `operator` 包括 `qa`、`test`、`tester`、`e2e`、`verify`、`verification`、`gui`、`desktop`、`computer-use`、`automation`。操作共享桌面或用 Freefall 驱动 iOS 模拟器时申请同机桌面锁。macOS Freefall 预检后按策略走批次或一次自主提交，仅允许 `background`，禁止切换 `drive`、逐帧指挥或逐次点击。
     - `observer` 包括 `frontend`、`ui`、`web`、`client`、`mobile`、`ux`、`devops`、`ops`、`sre`、`deploy`、`release`、`infra`。仅用宿主已提供的只读工具观察隔离目标（macOS 用 `freefall_observe` 和 `freefall_decide`），遇活动任务避让，遇无关或隐私画面立即停止且不转发。交互流程交由指挥派发 QA。
     - 其余角色返回 `null`，包括后端、顾问、评审、侦察和所有内置 3D 建模角色，子智能体提示词零额外开销。
-  - v0.16.0 在 Swarm 关闭或到期时沿用原长度预算。开启 Freefall 后 macOS 指挥桌面段上限 1,050，规则 1 上限 190。QA 桌面段仍为八条，上限 3,150。单模型 Astra xhigh 实测 2,061 字符（上限 2,100），max 实测 2,160（上限 2,160）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,739 和 1,720（上限 1,900），后端子提示词为 436（上限 500）。名册每个成员增加 `baseMaxConcurrency`，空目录且无子会话时，刷新后调用方为 Codex 的结构化结果为 5,616 字符，Antigravity 为 5,756，均小于 5,900。
+  - v0.19.1 在 Swarm 关闭或到期时沿用原长度预算。开启 Freefall 后 macOS 指挥桌面段上限 1,050，规则 1 上限 190。QA 桌面段仍为八条，上限 3,150。单模型 Astra xhigh 实测 2,100 字符（上限 2,100），max 实测 2,159（上限 2,160）。运维双模型固定增加 117。空目录下 Antigravity 调用方与未指定调用方分别为 1,778 和 1,759（上限 1,900），后端子提示词为 436（上限 500）。名册每个成员增加 `baseMaxConcurrency`，空目录且无子会话时，刷新后调用方为 Codex 的结构化结果为 5,616 字符，Antigravity 为 5,756，均小于 5,900。
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
@@ -272,7 +279,9 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 
 **SDK 直派与权限天花板**
 
+- MCP 入参、共享任务和私有 `handoffs` 共用 `swarmHandoffFields`，`blueprintRefs`、`decisions`、`acceptance`、`forbidden` 各限 64 条，每条最多 1,500 个字符。逐条去除两端空白，允许绝对路径与普通 `nonce` 文本，拒绝空值、NUL、双向文本控制字符和敏感凭证。交接备注计入 128 KiB 私有状态预算，公开摘要和事件省略备注。MCP 读取时仍对路径脱敏。
 - `swarmMode.autoDispatch` 控制宿主授权，计划顶层 `autoDispatch: false` 可单批转为手动。锁外调用 `evaluateSwarmLaunchPolicy`，核验调用者与 Root 实时身份、工具开关、授权模式、模型和选项，并按目标目录读取提供商能力。Lead 同时受 Root 上限约束。跨提供商或模式要求两者各自具备经核实的无限制 unattended 模式，逐项比较沙盒、审批、计划模式及工具约束。两级主体的会话与宿主 `disabledTools` 均参与核验，Claude 的 `allowedTools`、`disallowedTools`、`sandbox` 和 `settings` 也纳入安全选项。无法证明目标遵守限制时交回原生流程。`auto_accept` 只描述审批选项。创建新工作树还需要独立的 `workspace.manage` 授权证据。权限不足时由宿主的原生流程接手，响应给出 `fallbackReason` 和 `hint`，手动参数仅使用提供商、标题、必要的工作区、短引导和标签。
+- `launchConfig.modeId` 已指定时，实开模式须精确匹配。省略时，`allowedDefaultModeIds` 默认只接纳目录的 `defaultModeId`。目录缺省模式为 `null` 时实开模式也须为 `null`。仅 Codex 的目录默认 `auto-review` 可单向兼容 `auto`，需在目录和实开会话可用列表中同时确认该模式、核验非无人值守标记，并通过 Root 和 Lead 双重权限上限及沙盒、审批选项检查。该集合仅用于核验，启动参数与摘要仍按原请求计算。首次交接前发现 `LAUNCH_POLICY_DRIFT` 时停止投递，释放预留并返回脱敏提示。
 - `inherit` 按 SDK 实际使用的 `workspaceDirectory` 锁定启动目录和配置摘要，校验调用者实际目录与工作区相同或位于其内。目录证据缺失时回退手动。每个显式任务可以通过 `isolation: "worktree"` 和 `existingWorkspaceId` 接管独立工作树。同批 ID 唯一。核验项目、父工作区、Git 分支、关联工作树、真实路径以及设备与 inode，支持空工作树。通过 `readClaimRoots` 和 `projectWorkspaceClaimRoot` 汇总票据、在途目标、任务和退回的工作树。即使写路径为空也保留独占目标。`swarm-v1.claims-v1/` 在数据目录外记录目录设备、inode 和已知 Root 文件名。清理超过 24 小时的快照前，按宿主与 Root 的文件名在该目录的身份子目录原子持久化代次下界。Plan、Brief 和存储层提交共用 `max(下界, 旧快照代次) + 1`。锁外重读完整快照集合，提交时比较声明投影的版本及本地目录物理身份。目录丢失、记录缺失或损坏时以 `CLAIM_INDEX_UNAVAILABLE` 拒绝授权。嵌套工作区按共同物理祖先折算路径，动态声明和 `settle_returned_worktree` 通过同一 `lease.commit` 发布。
 - 按物理工作区、Root 的顺序取锁。`stageSwarmDispatch` 将任务、预留、交接和派发阶段一次写入 v1 快照。锁外 `dispatchAll` 使用进程内共享并发池，每个 Root 3 个槽位、每宿主 8 个。超时或销毁后，仍在执行的宿主请求保留槽位至其 Promise 结算。工作树例外为收到同幂等键的 `completed` 终态事件并已按作业 CAS 持久化工作区 ID。每项持久化预分配 ID、工作区和会话幂等键以及首条消息 ID。
 - 新进程首次接单前扫描该宿主的全部持久化 Root，按会话幂等键为 `provisioning`、`creating`、`bound` 和 `outcome_unknown` 预占 3/8 并发池。只读结算使用独立的每宿主 4 路并发池，核实宿主结果并提交阶段变更后释放原写入配额。工作树优先核对已落盘的终态 ID，冷启动缺少 ID 时分页检查项目、父工作区、分支和创建请求幂等键摘要，旧目录仅接受唯一的精确分支匹配。刷新通过后保存实际 ID 并以 `WORKSPACE_RECOVERED` 结算中断的派发，接管目录仍需走显式复用核验。快照集合缺失或损坏时暂停接单。跨进程恢复依赖交接时已落盘的作业，两个进程若同时写入同一宿主，扫描之后的新请求仍有并发窗口。Paseo 当前未提供 daemon 级原子配额。业务容量另按预分配 ID 和派发 ID 对运行成员、在途作业、预留和待唤醒成员去重。票据到期后停止接受新的消费请求，未核实作业持续占用容量。
@@ -333,12 +342,19 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 
 宿主会话、黑板、容量和设置事件触发重算。`server/swarm-watchdog.ts` 跨 Root 只维护一个指向最近截止时间的定时器，无截止时间即释放，零常驻轮询。`shared/swarm-watchdog.ts` 按每张票据的 `expiresAtMs` 和已消费票据的恢复期限判断预留超时，缺失截止时间时回退到 90 秒。其余阈值为 180 秒已认领未启动、480 秒进度过期和 1,200 秒疑似停滞。`prepareWatchdogJournalCommit` 以 `journalOnly` 提交记录告警状态变化，同一告警持续期间只记录一次，消退后可再次触发。对执行中的任务，`waitingOn`、未完成依赖、阻塞、等待审批和桌面锁均按等待原因展示，避免误报停滞。
 
-关闭或到期时，已有运行进入 `draining`，保留黑板读取、附证据提交终态和 Root 收尾能力。关闭且无待收尾运行时，Swarm 增量为零工具、零定时器、零提示词。`shared/__tests__/prompt-builder-swarm.test.ts` 校验指挥和后端成员提示词与 v0.16.1 的黄金 SHA-256 一致。
+关闭或到期时，已有运行进入 `draining`，保留黑板读取、附证据提交终态和 Root 收尾能力。关闭且无待收尾运行时，Swarm 增量为零工具、零定时器、零提示词。`shared/__tests__/prompt-builder-swarm.test.ts` 校验 v0.19.1 默认指挥提示词（1,839 字符）和后端成员提示词（436 字符）的黄金 SHA-256。
 
-#### v0.19.0 客户端 RPC、订阅与信任边界
+#### v0.19.1 客户端 RPC、订阅与信任边界
+
+`team.workspace_state.swarmBoard`、`team.swarm_board_detail.board` 和 `team.swarm_changes` 提供可选的 `agentTitles`。每条包含 `agentId` 和 `title`。标题覆盖完整看板中的 Root、任务和文件负责人、消息收发人及本页事件发起人与目标。按会话 ID 排序去重，最多 256 条。全量查询仅在所有引用均解析完成时返回 `agentTitlesAuthoritative: true`，客户端通过版本校验后整体替换映射。增量只覆盖当前看板和本页事件，固定返回 `agentTitlesAuthoritative: false`。增量与部分全量结果按 ID 合并，`removedAgentTitleIds` 指定应清除的旧值。
+
+`SwarmRuntimeService` 以宿主与会话 ID 组合为键，保存最多 1,024 条已核验的非空标题，来源包括打开钩子、同主机扫描与目录查询。折叠空白前后均检测敏感内容，标题截为 160 个字符以内的单行。目录命中空白、敏感或非法标题时删除缓存并返回对应 ID。仅在目录缺行时读取缓存，未命中时查询 SDK 句柄，兼容宿主的 `getSnapshot()` 缺少快照时继续 `refresh()`。每次最多 8 路并发，共享 30 毫秒期限。超时、抛错或未查完的 ID 保留客户端原值。`team.swarm_changes` 在提交标题缓存和返回结果前复核取消信号、运行时状态、Root 所属宿主和工作区、指挥身份与团队启用状态。
+
+`WorkspaceBadgeHub` 首次获取完整目录时只读加载本宿主目录中指挥的未结运行，合并等待期间出现的指挥并补查，最多三轮。运行读取失败或达到补查上限后仍有遗漏时标记 `complete: false`，保留目录的运行和关注计数。每个工作区的 `swarmRootCommanderIds` 仅含启用团队模式且运行活跃或排空的指挥，去重后按字典序取前 32 个。`swarmRunning` 将其中当前运行和代次已绑定的 `running`、`initializing` 后代计入所属 Root 工作区，普通 `running` 仍按实例所在工作区统计。
 
 | 接口 | 作用域与校验 |
 | --- | --- |
+| `team.swarm_runtime_status`、`team.swarm_runtime_status_updates`（订阅） | 返回当前宿主及激活窗口最近一次实际自动派发的 `manual_fallback` 或 `policy_rejected`、白名单原因码与记录时间。订阅先发送当前值，再推送变更。自动投递成功、关闭、到期或更换窗口时清除，忽略旧窗口的迟到回执。显式手动和操作重放跳过记录。 |
 | `team.swarm_events` | 核验本机 `workspaceId`、`rootCommanderId`、`runId` 与 `generation`，按独立事件游标分页。 |
 | `team.swarm_changes` | 同一运行内按 `afterSeq` 返回事件、变更任务及容量、Watchdog、契约、文件认领和 Brief 摘要。 |
 | `team.swarm_brief_decide` | 接收用户的 `confirm` 或 `cancel`。同时校验运行归属、黑板 `expectedVersion` 与 `briefVersion`，通过 `operationId` 处理重试。成功与重放回执均含权威 `boardStatus`。 |
@@ -454,7 +470,7 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
 
-从 v0.19.0 离线回滚到 v0.18.x 前，先在新版中结清所有派发、待送通知、手动绑定、退回工作树和运行。停止宿主，成套备份设置、`swarm-v1/` 与同级完整性目录 `swarm-v1.claims-v1/`。使用新版 `downgradeTeamSettingsV019ToV018` 投影裸设置或 v9 envelope，移除两个新开关。按文件执行 `downgradeSwarmRootV019ToV018`，仅允许 `completed`，遇到 `draining`、活跃运行、结果未知或未结算记录时保留原始文件，按 `issues` 回新版处理。验证通过的投影保留 v1、原事件序号和已冻结接收者，移除私有扩展以及消息和事件中的 `toTaskId`，将 `blocker` 转为 `finding`，淘汰至最后一条 `peer_wake`。所有快照通过旧版严格 Schema 后离线整体替换并启动目标版本。需恢复时停机还原原版本和整套备份。
+从 v0.19.x 离线回滚到 v0.18.x 前，先在新版中结清所有派发、待送通知、手动绑定、退回工作树和运行。停止宿主，成套备份设置、`swarm-v1/` 与同级完整性目录 `swarm-v1.claims-v1/`。使用新版 `downgradeTeamSettingsV019ToV018` 投影裸设置或 v9 envelope，移除 `autoDispatch`、`peerWake`、`fixedExpiresAt` 并保留当前窗口的时间戳。按文件执行 `downgradeSwarmRootV019ToV018`，仅允许 `completed`，遇到 `draining`、活跃运行、结果未知或未结算记录时保留原始文件，按 `issues` 回新版处理。验证通过的投影保留 v1、原事件序号和已冻结接收者，移除私有扩展以及消息和事件中的 `toTaskId`，将 `blocker` 转为 `finding`，淘汰至最后一条 `peer_wake`。所有快照通过旧版严格 Schema 后离线整体替换并启动目标版本。需恢复时停机还原原版本和整套备份。
 
 从 v0.17.0 离线回滚到 v0.16.x 时，如有 Swarm 运行，先由 Root 用 `complete_run` 结束。停止宿主并备份后，按 README 在 v0.17.0 代码目录对设置值或 `{ version: 9, values }` 运行 `shared/swarm-mode.ts` 中的 `downgradeTeamSettingsV017ToV016`。核对结果只移除了 `swarmMode.maxDepth`，保留版本 9、激活窗口和提供商设置，再离线恢复投影并启动目标版本。
 

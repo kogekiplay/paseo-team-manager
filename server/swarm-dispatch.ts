@@ -4,9 +4,10 @@ import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, resolve } from "node:path";
 import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID } from "../shared/settings.ts";
 import { isSwarmTaskReady, type SwarmBoard, type SwarmTask } from "../shared/swarm-board.ts";
+import { computeSwarmGeneration, type SwarmGenerationInput, type SwarmModeSettings } from "../shared/swarm-mode.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { bindSwarmReservation, consumeSwarmReservation, holdsSwarmDispatchSlot, type SwarmReservation, type SwarmReservationRequest } from "../shared/swarm-capacity.ts";
-import { formatSwarmAgentTitle, type SwarmDispatchResultItem } from "../shared/swarm-plan.ts";
+import { formatSwarmAgentTitle, isSafeSwarmPublicId, sanitizeSwarmHint, type SwarmDispatchResultItem } from "../shared/swarm-plan.ts";
 import {
   initialSwarmDeliveryState, SwarmDispatchJobSchema, swarmDeliveryKey, type SwarmDispatchJob,
 } from "../shared/swarm-runtime-state.ts";
@@ -30,8 +31,33 @@ import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimL
 export const SWARM_LAUNCH_DIGEST_KEY = PLUGIN_ID + ".swarm-launch-config-digest";
 export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 3, perHost: 8 });
 
-export interface SwarmDispatchContext extends Pick<SwarmLaunchPolicyInput, "member" | "configured" | "getAgentCapabilities"> {
+export interface SwarmDispatchGenerations {
   configGeneration: string;
+  legacyDefaultGeneration?: string;
+}
+
+export function swarmDispatchGenerations(
+  input: SwarmGenerationInput, configured: Pick<SwarmModeSettings, "autoDispatch" | "peerWake">,
+): SwarmDispatchGenerations {
+  const configGeneration = computeSwarmGeneration(input);
+  if (configured.autoDispatch !== undefined && configured.peerWake !== undefined) return { configGeneration };
+  // v0.19.0 hashed each omitted switch as false. Keep every explicit choice and the rest of this scan pinned.
+  return {
+    configGeneration,
+    legacyDefaultGeneration: computeSwarmGeneration({
+      ...input,
+      autoDispatch: configured.autoDispatch ?? false,
+      peerWake: configured.peerWake ?? false,
+    }),
+  };
+}
+
+export function matchesSwarmDispatchGeneration(context: SwarmDispatchGenerations, stored: string) {
+  return context.configGeneration === stored || context.legacyDefaultGeneration === stored;
+}
+
+export interface SwarmDispatchContext extends SwarmDispatchGenerations,
+  Pick<SwarmLaunchPolicyInput, "member" | "configured" | "getAgentCapabilities"> {
   presetId: string;
   projectId: string;
   callerCwd: string;
@@ -48,6 +74,7 @@ export interface SwarmDispatchDependencies {
   resolveContext(job: SwarmDispatchJob, state: SwarmRootRuntimeState, signal: AbortSignal):
     Promise<SwarmDispatchContext | null>;
   isStopped?(agentId: string): boolean;
+  captureDispatchOutcome?(job: SwarmDispatchJob): ((outcome: SwarmDispatchJob) => void) | undefined;
   now?: () => number;
   leases?: Partial<SwarmDispatchLeases>;
 }
@@ -115,7 +142,8 @@ export function buildSwarmDispatchJob({ board, reservation, operationId, model, 
   }
   const { attempt } = task;
   const scope = [rootCommanderId, runId, generation, taskId, attempt].map(part => encodeURIComponent(part)).join(":");
-  const key = "ptm:swarm:v1:" + (scope.length > 230 ? digest(scope) : scope);
+  // A separator after a safe task name such as "check-nonce" can resemble a credential assignment.
+  const key = "ptm:swarm:v1:" + (scope.length > 230 || !isSafeSwarmPublicId(scope) ? digest(scope) : scope);
   const targetWorkspaceId = reservation.targetWorkspaceId ?? task.workspaceId ??
     (task.isolation === "inherit" ? reservation.workspaceId : null);
   const branchName = reservation.targetBranchName ?? task.branchName ?? null;
@@ -151,6 +179,9 @@ export function swarmDispatchResult(job: SwarmDispatchJob): SwarmDispatchResultI
     ...(job.branchName && { branchName: job.branchName }),
     ...(["bound", "queued", "started", "waiting_dependency"].includes(job.phase) && { agentId: job.preallocatedAgentId }),
     ...(job.errorCode && { errorCode: job.errorCode }),
+    ...(job.errorCode === "LAUNCH_POLICY_DRIFT" && {
+      hint: sanitizeSwarmHint("会话实态与授权配置不一致，派发已停止。请核对成员的提供商、模型、权限模式和工具限制后重新派发。"),
+    }),
   };
 }
 
@@ -329,6 +360,7 @@ export class SwarmDispatchCoordinator {
   private readonly leases: SwarmDispatchLeases;
   private readonly active = new Map<string, {
     controller: AbortController; promise: Promise<SwarmDispatchResultItem>; lastCommitted: SwarmDispatchJob;
+    report?: (outcome: SwarmDispatchJob) => void;
   }>();
   private disposed = false;
   private readonly receipts = new Set<Promise<void>>();
@@ -464,6 +496,7 @@ export class SwarmDispatchCoordinator {
     const running = this.active.get(key);
     if (running) return running.promise;
     if (this.disposed || signal?.aborted) return Promise.resolve(swarmDispatchResult(job));
+    const report = this.deps.captureDispatchOutcome?.(job);
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener("abort", abort, { once: true });
@@ -485,7 +518,7 @@ export class SwarmDispatchCoordinator {
         signal?.removeEventListener("abort", abort);
         this.active.delete(key);
       });
-    this.active.set(key, { controller, promise, lastCommitted: job });
+    this.active.set(key, { controller, promise, lastCommitted: job, report });
     return promise;
   }
 
@@ -643,6 +676,9 @@ export class SwarmDispatchCoordinator {
       const updated = state.dispatchJobs!.find(item => item.dispatchId === dispatchId)!;
       const active = this.active.get(this.key(job));
       if (active) active.lastCommitted = updated;
+      // Notify once, after the durable transition. A later claim only acknowledges an accepted send.
+      if (phase === "manual" || phase === "failed" || phase === "queued" ||
+          (phase === "started" && job.phase !== "queued")) active?.report?.(updated);
       if (!holdsSwarmDispatchSlot(updated)) {
         void this.scans.get(job.serverId)?.then(held => {
           held.delete(job.agentIdempotencyKey);
@@ -676,7 +712,7 @@ export class SwarmDispatchCoordinator {
   private async context(job: SwarmDispatchJob, signal: AbortSignal) {
     const { state } = this.live(job, signal);
     const context = await boundedRead(() => this.deps.resolveContext(job, state, signal), signal, this.leases.probe);
-    if (!context || context.configGeneration !== state.configGeneration ||
+    if (!context || !matchesSwarmDispatchGeneration(context, state.configGeneration) ||
         context.member.provider !== job.provider || context.member.model !== job.model) {
       throw new DispatchFailure("MODE_REAPPROVAL_REQUIRED");
     }

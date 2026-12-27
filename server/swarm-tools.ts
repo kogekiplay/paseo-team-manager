@@ -6,7 +6,7 @@ import { MAX_SWARM_EVENT_PAGE } from "../shared/swarm-events.ts";
 import { TeamMemberSchema } from "../shared/settings.ts";
 import {
   detectSensitiveSwarmSecret, MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_MESSAGES,
-  SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmTaskStatusSchema,
+  swarmHandoffFields, SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmTaskStatusSchema,
 } from "../shared/swarm-board.ts";
 import { refineSwarmId } from "../shared/swarm-capacity.ts";
 import { MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, validSwarmWorkspaceTargets } from "../shared/swarm-plan.ts";
@@ -101,7 +101,7 @@ const planFields = {
   claimScopes: SwarmClaimPathsInputSchema.optional(),
   resources: list(safe(256)),
   contractRefs: list(id),
-  acceptance: list(note),
+  acceptance: swarmHandoffFields.acceptance,
 };
 export const swarmPlanInputSchema = z.strictObject({
   ...swarmPlanExtensionFields,
@@ -111,7 +111,7 @@ export const swarmPlanInputSchema = z.strictObject({
   resetCorrupted: z.boolean().optional(),
   tasks: z.array(z.strictObject({
     ...planFields, ...swarmPlanTaskExtensionFields, taskId: id.optional(), title: note, goal: detail,
-    blueprintRefs: list(note), decisions: list(note), forbidden: list(note),
+    ...swarmHandoffFields,
   })).min(1).max(MAX_SWARM_PLAN_BATCH).optional(),
   fanout: z.strictObject({
     ...planFields, count: batchSize, titlePrefix: safe(160), goalTemplate: detail,

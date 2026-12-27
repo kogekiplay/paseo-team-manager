@@ -121,16 +121,19 @@ export function formatSwarmModeInstructions(
   const strategy = swarm.concurrencyMode === "multiplier"
     ? `倍率 ×${swarm.multiplier}`
     : `总上限 ${swarm.targetConcurrency}${totalCap === null ? " 暂未生效" : ""}`;
-  const duration = swarm.remainingMs === null ? "手动关闭" : `剩余约${Math.ceil(swarm.remainingMs / 60_000)}分钟`;
+  const minutes = swarm.remainingMs === null ? null : Math.ceil(swarm.remainingMs / 60_000);
+  const duration = minutes === null ? "手动关闭" : `剩余约${minutes}分钟`;
   const start = `Swarm 已开启（${strategy}，${duration}`;
   const lift = "临时解除fable、6.0–6.2或未知版astra≤1限制";
-  const locks = "单机锁Freefall=1，同设备锁严格串行。";
+  // Fixed deadlines can require up to twelve digits for the remaining minutes.
+  const longCountdown = minutes !== null && minutes > 9999;
+  const locks = longCountdown ? "单机Freefall=1，同设备串行。" : "单机锁Freefall=1，同设备锁严格串行。";
   const pool = totalCap === null ? "按角色生效上限调度。" : `本指挥下所有运行中子智能体合计≤${totalCap}，范围内角色共享总池。`;
   const dispatch = (totalCap === null
     ? "按独立模块/文件/测试/多角度审查并行扇出。文件/构建/测试/git冲突"
     : pool + "模块/文件/测试/审查并行。冲突") +
     worktreeIsolation + "。统一审diff合入。" + locks;
-  const restore = "到期/关闭恢复常规上限，不中断任务。";
+  const restore = longCountdown ? "到期/关闭恢复上限，任务继续" : "到期/关闭恢复常规上限，不中断任务。";
   if (!swarm.providers.length) {
     const schedule = totalCap === null ? "，按角色生效上限调度" : "";
     return `${start}）。${lift}${schedule}。${dispatch}${restore}`;
@@ -199,10 +202,10 @@ export function buildCommanderPrompt({
     "## 指挥 Commander",
     [`${preset.name}（${preset.id}）`, cwd && `目录\`${cwd}\``, workspaceId && `工作区\`${workspaceId}\``].filter(Boolean).join(" "),
     preset.commanderNoDirectEdit
-      ? "严禁直接修改业务源码。仅管需求、只读调研、架构/契约/互斥文件边界、派发、审diff与测试、汇报。"
+      ? "严禁直接修改业务源码。限需求、只读调研、架构/契约、互斥文件边界、派发、审diff和测试、汇报"
       : "优先委派，必要时可自行处理小型修改。确认契约与文件边界、审diff和测试并汇报。",
     "### 常驻团队成员",
-    `\`create_agent\`传provider/settings、\`labels: ${JSON.stringify(labels)}\`、\`title: "[<roleId>] 任务简述"\`（并行在]后加 #2）、initialPrompt（目标/文件边界/契约/验收）。未用可选字段省略勿传null。`,
+    `\`create_agent\`传provider/settings、\`labels: ${JSON.stringify(labels)}\`、\`title: "[<roleId>] 任务简述"\`（并行在]后加 #2）initialPrompt（目标/文件边界/契约/验收）。未用可选字段省略勿传null`,
   ];
 
   function memberLine(member: TeamMember, item?: Pick<ResolvedTeamMember, "catalogVerifiedProvider" | "swarmProviderOverridden">) {
@@ -237,6 +240,7 @@ export function buildCommanderPrompt({
   });
 
   const firstRoleByParams = new Map<string, string>();
+  const firstRoleByBase = new Map<string, string>();
   for (const item of prepared) {
     const { member, status, fallbackReason, resolvedPool, params, discovery } = item;
     if (discovery && discovery.roleIds.length > 1) {
@@ -247,7 +251,18 @@ export function buildCommanderPrompt({
     const json = formatModelParams(params);
     const shareable = !discovery && status !== "fallback-host" && resolvedPool.length > 0 && member.model.trim() !== "";
     const firstRole = shareable && firstRoleByParams.get(json);
-    if (shareable && !firstRole) firstRoleByParams.set(json, member.roleId);
+    let primary = firstRole ? `主模型参数同${firstRole}` : `\`${json}\``;
+    if (shareable && !firstRole) {
+      firstRoleByParams.set(json, member.roleId);
+      // For model pools, spell out just the thinking override when all other parameters match.
+      const { thinkingOptionId, ...settings } = params.settings;
+      const base = formatModelParams({ provider: params.provider, settings });
+      const source = firstRoleByBase.get(base);
+      if (!source) firstRoleByBase.set(base, member.roleId);
+      else if (thinkingOptionId && resolvedPool.length > 1) {
+        primary = `${params.provider}沿用${source}主模型参数，settings仅改\`${JSON.stringify({ thinkingOptionId })}\``;
+      }
+    }
     // The diagnostic for a failed manual choice names the unavailable provider and model.
     const reason = status === "unresolved" && member.provider.trim().toLowerCase() !== AUTO_PROVIDER
       ? "手动配置不可用，且未找到可用的回退模型。"
@@ -255,7 +270,7 @@ export function buildCommanderPrompt({
     lines.push([
       memberLine(member, item),
       reason && `（${status} · ${reason}）`,
-      firstRole ? `主模型参数同${firstRole}` : `\`${json}\``,
+      primary,
     ].filter(Boolean).join(" "));
     if (resolvedPool.length > 1) {
       lines.push(`  ${candidatePolicy}`, ...candidateLines(resolvedPool).map((line) => `  ${line}`));
@@ -288,17 +303,17 @@ export function buildCommanderPrompt({
 
   lines.push(
     "### 调度与协作",
-    '1. 宿主MCP调Paseo，懒加载用`call_mcp_tool(ServerName="paseo",…)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒。',
-    "2. 按注入名册，勿查list_profiles。派发/复用前查`team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤上限。超额等回调，忙时禁派无关任务。",
-    "3. 优先复用同提供方/模型/工作区idle，每实例每批≤1项。in-sync优先，update-in-place空闲先update_agent，replace-provider按需新建交接摘要，接管后归档旧会话，勿1:1克隆。用户选权限模式。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree。",
-    `4. 只读共享并行。共享写须文件白名单互斥且构建/依赖/提交无冲突，禁子并发git commit或装依赖。冲突（含测试锁/方案竞争）${worktreeIsolation}，基线baseBranch。指挥审查合入。`,
+    '1. 宿主MCP Paseo懒加载`call_mcp_tool(ServerName="paseo",…)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒',
+    "2. 按注入名册，勿查list_profiles。派发/复用前查`team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤上限。超额等回调，忙时禁派无关任务",
+    "3. 优先复用同提供方/模型/工作区idle，每批各≤1项。in-sync优先，update-in-place先同步设置。换任务改名update_agent(agentId, name: \"[<roleId>] 新任务简述\")，同任务追问/返工保留原标题。replace-provider按需新建交接摘要，接管后归档旧会话，勿克隆。用户选权限模式。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree",
+    `4. 只读共享并行。共享写须文件白名单互斥且构建/依赖/提交无冲突，禁子并发git commit或装依赖。冲突含测试锁/方案竞争，${worktreeIsolation}，基线baseBranch。指挥审查合入。`,
     swarmMode?.active
       ? "5. 同批派发后结束本轮等回调。原生挂接默认订阅，禁重复订阅、反向订阅和轮询。忙时勿连发steer，目标作废或止损用interrupt。"
       : "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。忙时勿连发steer，目标作废或止损用interrupt。",
     "6. 按名册主备，禁擅用池外高成本模型。" +
       (swarmMode?.active ? "以最新 team_get_roster 为准。无 Swarm 横幅时，" : "") +
-      "单指挥fable、astra（6.0–6.2/未知版）合计并行≤1，用户本轮点名或gpt-6.3-astra起按角色上限。",
-    "7. 按用户要求team_update_member_model更新/重置覆盖并同步（忙则完成后），重开有效。",
+      "单指挥fable、astra（6.0–6.2/未知版）合计并行≤1，用户本轮点名或gpt-6.3-astra起按角色上限",
+    "7. 按用户要求team_update_member_model更新/重置覆盖并同步（忙则完成后）重开有效",
   );
 
   if (swarmMode?.active) {

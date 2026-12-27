@@ -59,7 +59,9 @@ import {
 import {
   applySwarmModePatch,
   buildSwarmModeTogglePatch,
+  DEFAULT_SWARM_MODE_SETTINGS,
   isCommanderSwarmPoolChild,
+  resolveSwarmExpiryMode,
   resolveSwarmModeState,
   SWARM_MAX_DEPTH_VALUES,
   SWARM_PROVIDER_POLICIES,
@@ -83,6 +85,7 @@ import {
 import {
   applySwarmProviderMutation,
   areSwarmProviderListsEqual,
+  assertSwarmFixedExpiryValidAtCommit,
   buildAgentDisplaySignature,
   buildPanelActionScopeKey,
   buildPanelAgentGroupKey,
@@ -105,6 +108,7 @@ import {
   createSwarmScrollReconciler,
   describeAgentQueueBadge,
   evaluatePanelCatalogWorkspaceSync,
+  formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   hasStaleSwarmOverrideModels,
@@ -122,6 +126,7 @@ import {
   shouldForceReloadPanelCatalogOnOpen,
   shouldHideStaleSwarmAgentSyncAdvice,
   shouldHideStaleSwarmMemberOverride,
+  SwarmFixedExpiryPastError,
   shouldPollWorkspaceMessageQueues,
   shouldRunSwarmCountdownTimer,
   shouldSubscribeSwarmUpdates,
@@ -1225,16 +1230,49 @@ function TeamPanelView({
           swarmTogglingRef.current = true;
           setSwarmToggling(true);
         },
-        execute: () =>
-          patchTeamSettings((current) => ({
-            swarmMode: buildSwarmModeTogglePatch(
-              current.swarmMode,
-              nextEnabled,
-              { nowMs: Date.now() },
-            ),
-          })),
-        onScopedSuccess: async (ok) => {
-          if (ok) {
+        execute: async () => {
+          let rejectedPastFixedExpiry = false;
+          const ok = await patchTeamSettings((current) => {
+            const nowMs = Date.now();
+            if (nextEnabled) {
+              const normalized =
+                current.swarmMode ?? DEFAULT_SWARM_MODE_SETTINGS;
+              if (resolveSwarmExpiryMode(normalized) === "until") {
+                try {
+                  assertSwarmFixedExpiryValidAtCommit({
+                    fixedExpiresAt: normalized.fixedExpiresAt,
+                    nowMs,
+                  });
+                } catch (err) {
+                  if (err instanceof SwarmFixedExpiryPastError) {
+                    rejectedPastFixedExpiry = true;
+                  }
+                  throw err;
+                }
+              }
+            }
+            return {
+              swarmMode: buildSwarmModeTogglePatch(
+                current.swarmMode,
+                nextEnabled,
+                { nowMs },
+              ),
+            };
+          });
+          if (rejectedPastFixedExpiry) {
+            return "expired_fixed_deadline" as const;
+          }
+          return ok ? ("saved" as const) : ("failed" as const);
+        },
+        onScopedSuccess: async (outcome) => {
+          if (outcome === "expired_fixed_deadline") {
+            setSwarmNowMs(Date.now());
+            toast.show(t("panel.swarm.fixedExpiryExpiredReenableToast"), {
+              variant: "warning",
+            });
+            return;
+          }
+          if (outcome === "saved") {
             setSwarmNowMs(Date.now());
             toast.show(
               nextEnabled
@@ -1284,22 +1322,52 @@ function TeamPanelView({
           swarmTogglingRef.current = true;
           setSwarmToggling(true);
         },
-        execute: () =>
-          patchTeamSettings((current) => {
+        execute: async () => {
+          let rejectedPastFixedExpiry = false;
+          const ok = await patchTeamSettings((current) => {
+            const nowMs = Date.now();
             const resolvedPatch =
               typeof patchOrFn === "function"
                 ? patchOrFn(current.swarmMode)
                 : patchOrFn;
+            if (
+              resolvedPatch.fixedExpiresAt !== undefined &&
+              resolvedPatch.fixedExpiresAt !== null
+            ) {
+              try {
+                assertSwarmFixedExpiryValidAtCommit({
+                  fixedExpiresAt: resolvedPatch.fixedExpiresAt,
+                  nowMs,
+                });
+              } catch (err) {
+                if (err instanceof SwarmFixedExpiryPastError) {
+                  rejectedPastFixedExpiry = true;
+                }
+                throw err;
+              }
+            }
             return {
               swarmMode: applySwarmModePatch(
                 current.swarmMode,
                 resolvedPatch,
-                Date.now(),
+                nowMs,
               ),
             };
-          }),
-        onScopedSuccess: async (ok) => {
-          if (ok) {
+          });
+          if (rejectedPastFixedExpiry) {
+            return "expired_fixed_deadline" as const;
+          }
+          return ok ? ("saved" as const) : ("failed" as const);
+        },
+        onScopedSuccess: async (outcome) => {
+          if (outcome === "expired_fixed_deadline") {
+            setSwarmNowMs(Date.now());
+            toast.show(t("panel.swarm.fixedExpiryExpiredReenableToast"), {
+              variant: "warning",
+            });
+            return;
+          }
+          if (outcome === "saved") {
             setSwarmNowMs(Date.now());
             toast.show(t("panel.swarm.scopeUpdatedToast"), {
               variant: "success",
@@ -2739,13 +2807,26 @@ function TeamPanelView({
     locale,
   );
 
+  const swarmUntilLabel = formatSwarmLocalDeadlineShort(
+    swarmBanner.fixedExpiresAt ?? swarmBanner.expiresAt,
+    swarmNowMs,
+  );
+
   const panelSwarmStatusText = swarmBanner.active
-    ? swarmBanner.manual || swarmRemainingLabel === null
-      ? t("panel.swarm.statusActiveManual", { strategy: swarmStrategyLabel })
-      : t("panel.swarm.statusActiveTimed", {
+    ? swarmBanner.expiryMode === "until" &&
+      swarmUntilLabel !== null &&
+      swarmRemainingLabel !== null
+      ? t("panel.swarm.statusActiveUntil", {
           strategy: swarmStrategyLabel,
+          until: swarmUntilLabel,
           remaining: swarmRemainingLabel,
         })
+      : swarmBanner.manual || swarmRemainingLabel === null
+        ? t("panel.swarm.statusActiveManual", { strategy: swarmStrategyLabel })
+        : t("panel.swarm.statusActiveTimed", {
+            strategy: swarmStrategyLabel,
+            remaining: swarmRemainingLabel,
+          })
     : swarmBanner.expired
       ? t("panel.swarm.statusExpired")
       : t("panel.swarm.statusOff");

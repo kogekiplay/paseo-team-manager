@@ -18,10 +18,10 @@ const nowMs = 1_800_000_000_000;
 const opened = buildSwarmModeTogglePatch(undefined, true, { nowMs, concurrencyMode: "target", targetConcurrency: 128 });
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
-test("omitted, disabled and expired Swarm keep the v0.16.1 Commander and backend prompt bytes", () => {
+test("omitted, disabled and expired Swarm keep the v0.19.1 Commander and backend prompt bytes", () => {
   const base = buildCommanderPrompt(commander);
-  assert.equal(base.length, 1800);
-  assert.equal(sha256(base), "700a01078610ad5fc65a8246d4219aa06d6cfd1643d151c6a78d90a6668611dc");
+  assert.equal(base.length, 1839);
+  assert.equal(sha256(base), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
   for (const swarmMode of [
     resolveSwarmModeState({ ...opened, enabled: false, maxDepth: 1 }, nowMs),
     resolveSwarmModeState(opened, opened.expiresAt!),
@@ -41,8 +41,8 @@ test("omitted, disabled and expired Swarm keep the v0.16.1 Commander and backend
 
 test("explicitly disabled Swarm preserves the fullstack and modeling prompt bundles byte for byte", () => {
   const golden = [
-    { bytes: 10340, hash: "226814109ae63d1d659b2330fcd3bf13d7d4e80dd245829969a6c85092b46d38" },
-    { bytes: 11906, hash: "55b7004b8bbfd59dcbcce58dca2a8347b30d01247530e9072e0350ec71aaafe5" },
+    { bytes: 10403, hash: "eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff" },
+    { bytes: 11969, hash: "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38" },
   ];
   const swarmMode = resolveSwarmModeState({ ...opened, enabled: false, providers: ["codex"] }, nowMs);
   const swarmContext = { active: false, roleKind: "lead", maxDepth: 2, allowLeadSpawn: true } as const;

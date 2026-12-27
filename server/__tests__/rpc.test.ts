@@ -10,7 +10,8 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc, getProviderCatalogRpc,
-  getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent, type ProviderCatalogEntry, type RosterCallDetailInput,
+  getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent,
+  type WorkspaceSwarmFileClaimSummary, type ProviderCatalogEntry, type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import {
@@ -319,6 +320,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   assert.deepEqual(await preview({ swarmMode: { enabled: false } }), baseline);
   const draft = await preview({ swarmMode: { enabled: true, concurrencyMode: "target", targetConcurrency: 128, durationHours: null } });
   assert.deepEqual(draft.swarmMode, {
+    autoDispatch: true, peerWake: true,
     enabled: true, active: true, expired: false, concurrencyMode: "target", multiplier: 4, targetConcurrency: 128, maxDepth: 2,
     providers: [], providerPolicy: "filter", durationHours: null, activatedAt: null, expiresAt: null, remainingMs: null,
   });
@@ -1787,12 +1789,14 @@ async function swarmRpcFixture(t: TestContext) {
 test("a peer_wake advances subscribed eventSeq and both registered RPC pages at the same revision", async t => {
   const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
   values.swarmMode.peerWake = true;
+  Object.assign(root, { title: "  Release\n  Commander " });
   const plan = await runtime.planDispatch(paseo, root, {
     operationId: "plan", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
   });
   if (!plan.ok) assert.fail(plan.code);
   const { ptm_swarm } = plan.dispatches[0].createAgentParams.labels;
-  const worker = { ...root, id: "worker", status: "idle" as const, parentAgentId: root.id, labels: { ptm_swarm }, metadata: {} };
+  const worker = { ...root, id: "worker", title: "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r2)",
+    status: "idle" as const, parentAgentId: root.id, labels: { ptm_swarm }, metadata: {} };
   rows.push(worker);
   const opened = await runtime.authorizeOpenBefore(paseo, {
     ...worker, agentId: worker.id, purpose: "interactive", reason: "create",
@@ -1819,10 +1823,327 @@ test("a peer_wake advances subscribed eventSeq and both registered RPC pages at 
   assert.ok(wake, JSON.stringify(page));
   assert.ok(updates.some(update => update.eventSeq === wake.seq && update.revision === post.revision));
   const changes = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!(query, { paseo }));
+  assert.deepEqual(changes.agentTitles, [
+    { agentId: root.id, title: "Release Commander" }, { agentId: worker.id, title: worker.title },
+  ]);
+  assert.equal(Object.hasOwn(page, "agentTitles"), false);
   assert.ok(changes.events.some(event => event.seq === wake.seq));
   assert.ok(changes.recentMessages?.some(message => message.kind === "blocker" && message.toTaskId === "api"));
   assert.ok(!JSON.stringify([page, changes, updates]).includes(ptm_swarm));
+  Object.assign(root, { title: "Root apiKey=example" });
+  worker.title = "[backend] sk-example_key";
+  const panel = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: root.workspaceId, agentId: root.id,
+  }, { paseo }));
+  assert.deepEqual(panel.swarmBoard?.agentTitles, []);
+  assert.equal(panel.swarmBoard?.agentTitlesAuthoritative, true);
+  assert.deepEqual(panel.swarmBoard?.removedAgentTitleIds, [root.id, worker.id].sort());
+  assert.doesNotMatch(JSON.stringify(panel), /sk-example_key|apiKey=example/);
 });
+
+test("Swarm titles use only referenced agents and cached worktree snapshots, filtering before truncation", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  Object.assign(root, { title: "  Root  \n  session " });
+  const plan = await runtime.planDispatch(paseo, root, {
+    operationId: "start", tasks: [{ taskId: "work", roleId: "backend", title: "Work", goal: "Test" }],
+  });
+  if (!plan.ok) assert.fail(plan.code);
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, scope);
+  assert.ok(snapshot);
+  const message = {
+    messageId: "msg", fromAgentId: "sender", fromRoleId: "backend", toAgentId: "recipient", toRoleId: null,
+    taskId: "work", kind: "finding" as const, body: "Check", createdAtMs: 1,
+  };
+  const owners = ["tree", "blank", "sensitive", "late", "wrong", "foreign", "rejected", "hung", "edge"];
+  const summary = {
+    ...snapshot.summary,
+    tasks: owners.map(ownerAgentId => ({ ...snapshot.summary.tasks[0], taskId: ownerAgentId, ownerAgentId })),
+    fileClaims: [{ path: "src/file.ts", taskId: "work", ownerAgentId: "claim", ownerRoleId: "backend",
+      isolation: "inherit" as const, workspaceId: root.workspaceId, claimedAtMs: 1 }],
+    recentMessages: [message, { ...message, messageId: "again", toAgentId: "tree" }],
+  };
+  t.mock.method(runtime, "getWorkspaceBoardSnapshot", async () => ({ ...snapshot, summary }));
+  const titles = new Map([
+    ["tree", "  [backend]\t Fix\n   worktree  "], ["sender", "Worker"], ["recipient", "Reviewer"],
+    ["claim", "界".repeat(180)], ["edge", "a".repeat(159) + "🚀"], ["blank", "\n \t"],
+    ["sensitive", "test sk-example_key"], ["late", "b".repeat(170) + " apiKey=fake"],
+  ]);
+  const reads: string[] = [];
+  const list = t.mock.method(paseo.agents, "list");
+  t.mock.method(paseo.agents, "ref", (id: string) => ({
+    address: { serverId: id === "foreign" ? "other" : "local" },
+    current: () => null,
+    refresh: async () => ({ agent: id === root.id ? root : null }),
+    getSnapshot() {
+      reads.push(id);
+      if (id === "wrong") return { id: "someone-else", title: "Wrong ID" };
+      if (id === "rejected") throw new Error("unavailable");
+      if (id === "hung") return new Promise(() => {});
+      const agent = { id, title: titles.get(id), workspaceId: "other-tree" };
+      return id === "tree" ? Promise.resolve({ agent }) : agent;
+    },
+  }));
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const detail = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!(scope, { paseo }));
+  assert.equal(detail.board?.agentTitlesAuthoritative, false);
+  assert.deepEqual(detail.board?.removedAgentTitleIds, ["blank", "late", "sensitive"]);
+  assert.deepEqual(detail.board?.agentTitles, [
+    { agentId: "claim", title: "界".repeat(160) },
+    { agentId: root.id, title: "Root session" },
+    { agentId: "edge", title: "a".repeat(159) },
+    { agentId: "recipient", title: "Reviewer" },
+    { agentId: "sender", title: "Worker" },
+    { agentId: "tree", title: "[backend] Fix worktree" },
+  ]);
+  assert.deepEqual(reads.sort(), [...owners.filter(id => id !== "foreign"), "claim", "sender", "recipient"].sort());
+  assert.equal(list.mock.callCount(), 0);
+  assert.doesNotMatch(JSON.stringify(detail), /sk-example_key|apiKey=|Wrong ID/);
+});
+
+test("Swarm changes cap sorted titles at 256 and resolve only the actors and targets in the returned page", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: "run", generation: 1, afterSeq: 0 };
+  const event = {
+    seq: 2, kind: "peer_wake", atMs: 1, revision: 1, actorAgentId: "agent-003", actorRoleId: "backend",
+    targetAgentId: "agent-001", targetRoleId: "qa", wakeReason: "mention", deliveryStatus: "queued",
+    taskId: "task", attempt: 1, fromSeq: 1, throughSeq: 1, count: 1, summary: "queued",
+  };
+  const rows = Array.from({ length: 270 }, (_, i) => {
+    const id = "agent-" + String(i).padStart(3, "0");
+    return { id, title: "Title " + i };
+  });
+  const events = [event];
+  const fileClaims: WorkspaceSwarmFileClaimSummary[] = [];
+  t.mock.method(runtime, "changes", async (_host: unknown, _input: unknown, _signal: unknown,
+    onAgents: (directory: Map<string, { id: string; title: string }>, serverId: string, summary: object) => void) => {
+    onAgents(new Map(rows.map(row => [row.id, row])), "local", { tasks: [], fileClaims });
+    return { ok: true, runId: "run", generation: 1, revision: 1, eventSeq: events.length + 1, events, fileClaims, nextAfterSeq: events.length + 1,
+      tasks: [], changedSections: ["events"], hasMore: false, needsResync: false };
+  });
+  const changes = async () => getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!(query, { paseo }));
+  assert.deepEqual((await changes()).agentTitles, [
+    { agentId: "agent-001", title: "Title 1" }, { agentId: "agent-003", title: "Title 3" },
+  ]);
+  const pairs = rows.toReversed();
+  events.splice(0, 1, ...Array.from({ length: 100 }, (_, index) => ({
+    ...event, seq: index + 2, actorAgentId: pairs[index * 2].id, targetAgentId: pairs[index * 2 + 1].id,
+  })));
+  for (const { id } of pairs.slice(200)) fileClaims.push({
+    taskId: id, path: "src/" + id, ownerAgentId: id, ownerRoleId: "backend",
+    isolation: "inherit", workspaceId: root.workspaceId, claimedAtMs: 1,
+  });
+  assert.deepEqual((await changes()).agentTitles, rows.slice(0, 256).map(({ id, title }) => ({ agentId: id, title })));
+});
+
+test("partial changes merge unchanged owners, explicitly remove empty titles and refresh empty adapter snapshots", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: "run", generation: 1, afterSeq: 1 };
+  const owners = ["cached", "historical", "foreign", "sensitive", "cleared", "redacted", "invalid"];
+  const rows = new Map(["sensitive", "cleared", "redacted", "invalid"].map(id => [id, { id, title: "   " }]));
+  rows.set(root.id, { id: root.id, title: "Commander" });
+  t.mock.method(runtime, "changes", async (_host: unknown, _input: unknown, signal: AbortSignal,
+    onAgents: (directory: typeof rows, serverId: string, summary: object) => void) => {
+    assert.equal(signal, runtime.signal);
+    onAgents(rows, "local", { tasks: owners.map(ownerAgentId => ({ ownerAgentId })) });
+    return { ok: true, runId: "run", generation: 1, revision: 1, eventSeq: 1, events: [], nextAfterSeq: 1,
+      tasks: [], changedSections: [], hasMore: false, needsResync: false };
+  });
+  await runtime.onAgentOpened(paseo, { id: "cached", title: "  From\n open " });
+  for (const id of rows.keys()) runtime.rememberAgentTitle(paseo, "local", id, "Old title");
+  rows.get("sensitive")!.title = "apiKey=example";
+  rows.get("redacted")!.title = "[REDACTED]";
+  rows.get("invalid")!.title = "bad\u001btitle";
+  const reads: string[] = [];
+  t.mock.method(paseo.agents, "ref", (id: string) => ({
+    address: { serverId: id === "foreign" ? "other" : "local" }, current: () => null,
+    getSnapshot() { return null; },
+    async refresh() {
+      if (id === root.id) return { agent: root };
+      reads.push(id);
+      return { agent: { id, title: "  From  SDK  " } };
+    },
+  }));
+  assert.equal(runtime.cachedAgentTitle("local", "cached"), "From open");
+  runtime.rememberAgentTitle(paseo, "other", "foreign", "Other host");
+  const expected = [
+    { agentId: "cached", title: "From SDK" }, { agentId: root.id, title: "Commander" },
+    { agentId: "historical", title: "From SDK" },
+  ];
+  for (let i = 0; i < 2; i++) {
+    const response = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!(query, { paseo }));
+    assert.equal(response.agentTitlesAuthoritative, false);
+    assert.deepEqual(response.removedAgentTitleIds, ["cleared", "invalid", "redacted", "sensitive"]);
+    for (const id of response.removedAgentTitleIds!) assert.equal(runtime.cachedAgentTitle("local", id), undefined);
+    assert.deepEqual(response.agentTitles, expected);
+  }
+  assert.deepEqual(reads, ["cached", "historical", "cached", "historical"]);
+  assert.equal(runtime.cachedAgentTitle("local", "foreign"), undefined);
+  assert.equal(runtime.cachedAgentTitle("local", "sensitive"), undefined);
+  for (let i = 0; i < 1024; i++) runtime.rememberAgentTitle(paseo, "local", "row-" + i, String(i));
+  assert.equal(runtime.cachedAgentTitle("local", "cached"), undefined);
+  assert.equal(runtime.cachedAgentTitle("local", "row-0"), "0");
+});
+
+async function historicalBoard(t: TestContext, readTitle: () => Promise<string | null>) {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const result = await runtime.planDispatch(paseo, root, {
+    operationId: "start", tasks: [{ taskId: "task", roleId: "backend", title: "Title", goal: "Test" }],
+  });
+  assert.ok(result.ok);
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, scope);
+  assert.ok(snapshot);
+  const summary = { ...snapshot.summary, tasks: [{ ...snapshot.summary.tasks[0], ownerAgentId: "history" }] };
+  t.mock.method(runtime, "getWorkspaceBoardSnapshot", async () => ({ ...snapshot, summary }));
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  t.mock.method(paseo.agents, "ref", (id: string) => id !== "history" ? ref(id) : ({
+    address: { serverId: "local" }, getSnapshot: async () => null,
+    async refresh() {
+      return { agent: { id, title: await readTitle() } };
+    },
+  }));
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const detail = async () => getSwarmBoardDetailRpc.output.parse(
+    await handlers.get(getSwarmBoardDetailRpc.name)!(scope, { paseo })).board;
+  const panel = async () => getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: scope.workspaceId, agentId: root.id,
+  }, { paseo })).swarmBoard;
+  return { runtime, root, paseo, detail, panel };
+}
+
+for (const route of ["panel", "detail"] as const) {
+  test("Root migration during historical refresh discards board and staged titles: " + route, async t => {
+    const f = await historicalBoard(t, async () => {
+      f.root.workspaceId = "another";
+      return "Previous workspace";
+    });
+    const board = await f[route]();
+    assert.equal(f.root.workspaceId, "another");
+    assert.ok(!board);
+    assert.equal(f.runtime.cachedAgentTitle("local", "history"), undefined);
+  });
+}
+
+test("full boards revalidate cached historical titles and report host clears and redactions", async t => {
+  let title: string | null = "Archive";
+  const f = await historicalBoard(t, async () => title);
+  for (const cleared of [null, "apiKey=hidden"]) {
+    title = "Archive";
+    assert.ok((await f.detail())?.agentTitles?.some(row => row.title === title));
+    assert.equal(f.runtime.cachedAgentTitle("local", "history"), title);
+    title = cleared;
+    const board = await f.panel();
+    assert.equal(board?.agentTitlesAuthoritative, true);
+    assert.ok(board.removedAgentTitleIds?.includes("history"));
+    assert.ok(!board.agentTitles?.some(row => row.agentId === "history"));
+    assert.equal(f.runtime.cachedAgentTitle("local", "history"), undefined);
+  }
+});
+
+test("a slow full board cannot restore a historical title after a newer clear", async t => {
+  let title: string | null = "Old";
+  const f = await historicalBoard(t, async () => title);
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const verify = f.runtime.verifyWorkspaceCommander.bind(f.runtime);
+  let first = true;
+  t.mock.method(f.runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    if (first) {
+      first = false;
+      entered();
+      await blocked;
+    }
+    return verify(...args);
+  });
+  const slow = f.detail();
+  await waiting;
+  title = null;
+  const newer = await f.panel();
+  release();
+  for (const board of [newer, await slow]) {
+    assert.ok(board);
+    assert.ok(board.removedAgentTitleIds?.includes("history"));
+    assert.ok(!board.agentTitles?.some(row => row.title === "Old"));
+  }
+  assert.equal(f.runtime.cachedAgentTitle("local", "history"), undefined);
+});
+
+test("a timed-out history lookup still observes a newer title tombstone without claiming completeness", async t => {
+  const f = await historicalBoard(t, async () => {
+    f.runtime.rememberAgentTitle(f.paseo, "local", "history", null);
+    return new Promise(() => {});
+  });
+  f.runtime.rememberAgentTitle(f.paseo, "local", "history", "Old");
+  const board = await f.detail();
+  assert.equal(board?.agentTitlesAuthoritative, false);
+  assert.ok(board.removedAgentTitleIds?.includes("history"));
+  assert.ok(!board.agentTitles?.some(row => row.agentId === "history"));
+  assert.equal(f.runtime.cachedAgentTitle("local", "history"), undefined);
+});
+
+test("a stalled SDK refresh preserves old titles on both full boards until a complete lookup", async t => {
+  let hung = true;
+  const lookups: string[] = [];
+  const f = await historicalBoard(t, async () => {
+    lookups.push("history");
+    if (hung) return new Promise(() => {});
+    return "Archive";
+  });
+  f.runtime.rememberAgentTitle(f.paseo, "local", "history", "Old");
+  for (const board of [await f.panel(), await f.detail()]) {
+    assert.ok(board);
+    assert.equal(board.agentTitlesAuthoritative, false);
+    assert.ok(!board.agentTitles?.some(row => row.agentId === "history"));
+    assert.ok(!board.removedAgentTitleIds?.includes("history"));
+  }
+  hung = false;
+  const complete = await f.detail();
+  assert.ok(complete);
+  assert.equal(complete.agentTitlesAuthoritative, true);
+  assert.ok(complete.agentTitles?.some(row => row.title === "Archive"));
+  assert.deepEqual(lookups, ["history", "history", "history"]);
+});
+
+for (const change of ["migrate", "dispose", "workspace", "child", "disabled"]) {
+  test("swarm_changes discards late titles when the Root or runtime changes during refresh: " + change, async t => {
+    const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+    const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+    const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: "run", generation: 1, afterSeq: 0 };
+    t.mock.method(runtime, "changes", async (_host: unknown, _input: unknown, _signal: unknown,
+      onAgents: (directory: Map<string, never>, serverId: string, summary: object) => void) => {
+      onAgents(new Map<string, never>(), "local", { tasks: [] });
+      return { ok: true, runId: "run", generation: 1, revision: 1, eventSeq: 0, events: [], nextAfterSeq: 0,
+        tasks: [], changedSections: [], hasMore: false, needsResync: false };
+    });
+    let host = "local";
+    let reads = 0;
+    t.mock.method(paseo.agents, "ref", (id: string) => ({
+      address: { serverId: host }, current: () => null,
+      async refresh() {
+        reads++;
+        if (change === "migrate") host = "other";
+        if (change === "dispose") await runtime.dispose();
+        if (change === "disabled") values.enabled = false;
+        return { agent: { ...root, id, title: "Wrong host",
+          ...(change === "workspace" && { workspaceId: "another" }),
+          ...(change === "child" && { parentAgentId: "another" }),
+        } };
+      },
+    }));
+    const response = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!(query, { paseo }));
+    assert.equal(reads, change === "migrate" || change === "dispose" ? 1 : 2);
+    assert.equal(response.ok, false);
+    assert.equal(response.needsResync, true);
+    assert.equal(response.agentTitlesAuthoritative, undefined);
+    assert.equal(response.agentTitles, undefined);
+    assert.equal(runtime.cachedAgentTitle("local", root.id), undefined);
+  });
+}
 
 test("Swarm RPCs skip live and stored board reads on child scan cancellation but tolerate ordinary failures", async t => {
   const { values, runtime, root, paseo } = await swarmRpcFixture(t);
@@ -1831,7 +2152,6 @@ test("Swarm RPCs skip live and stored board reads on child scan cancellation but
   });
   if (!result.ok) assert.fail(result.code);
   const snapshot = t.mock.method(runtime, "getWorkspaceBoardSnapshot");
-  const summary = t.mock.method(runtime, "getWorkspaceBoardSummary");
   const loadSwarmRun = t.mock.fn(async () => null);
   const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, {
     opened: new Map(), configGeneration: new Map(), loadSwarmRun,
@@ -1852,7 +2172,6 @@ test("Swarm RPCs skip live and stored board reads on child scan cancellation but
     const panel = await workspace();
     const board = await detail();
     assert.equal(snapshot.mock.callCount(), 0);
-    assert.equal(summary.mock.callCount(), 0);
     assert.equal(loadSwarmRun.mock.callCount(), 0);
     assert.equal(panel.swarmBoard, undefined);
     assert.deepEqual(board, { found: false, ok: false, board: null, error: "swarm-board-unavailable" });
@@ -1909,7 +2228,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
     const { labels } = spec.createAgentParams;
     assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
     const id = spec.taskId;
-    const row = { ...root, id, workspaceId: id, cwd: join(directory, id), labels, parentAgentId: parent.id, metadata: {},
+    const row = { ...root, id, title: "  [backend]\n\t  " + id + "  ", workspaceId: id, cwd: join(directory, id), labels, parentAgentId: parent.id, metadata: {},
       status: id === "worker" ? "idle" as const : "running" as const, nextTurnPending: id === "worker" };
     rows.push(row);
     if (id === "lead") {
@@ -1925,7 +2244,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
   }
   const lead = await attach(result.dispatches[0], root);
   await attach(result.dispatches[1], root);
-  rows.push({ ...root, id: "plain", parentAgentId: root.id, labels: { [LABEL_KEYS.role]: "backend" } });
+  rows.push({ ...root, id: "plain", title: "Unrelated", parentAgentId: root.id, labels: { [LABEL_KEYS.role]: "backend" } });
   const claim = await runtime.executeBoardAction(paseo, lead, {
     action: "claim", operationId: "claim", taskId: "lead", expectedVersion: 1,
   });
@@ -1939,6 +2258,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
   assert.doesNotMatch(JSON.stringify(response), /swarmHasPendingWakeup/);
   const panel = getWorkspaceTeamStateRpc.output.parse(response);
   assert.ok(panel.swarmBoard?.snapshotUpdatedAtMs);
+  assert.deepEqual(panel.swarmBoard.agentTitles, [{ agentId: "lead", title: "[backend] lead" }]);
   assert.partialDeepStrictEqual(panel.swarmCapacity, { authoritative: true, totalRunning: 3,
     reservedCount: 0, pendingWakeupCount: 1, totalAvailableSlots: 4 });
   assert.partialDeepStrictEqual(panel.swarmBoard, {
@@ -1954,6 +2274,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
   const live = await detail(scope);
   assert.partialDeepStrictEqual(live, { ok: true, board: { runId: result.runId } });
   assert.equal(getSwarmBoardDetailRpc.output.parse(live).board?.counts.total, 3);
+  assert.deepEqual(getSwarmBoardDetailRpc.output.parse(live).board?.agentTitles, panel.swarmBoard.agentTitles);
   assert.doesNotMatch(JSON.stringify(live), /private goal/);
   assert.partialDeepStrictEqual(await detail({ workspaceId: root.workspaceId }), { ok: true });
   assert.partialDeepStrictEqual(await detail({ ...scope, workspaceId: "other" }), { ok: false, board: null });
@@ -1975,7 +2296,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
   assert.equal(workspaceEvents.at(-1)?.reason, "reset");
   controller.abort();
   closeWorkspace();
-  t.mock.method(runtime, "getWorkspaceBoardSummary", async () => { throw new Error("private failure"); });
+  t.mock.method(runtime, "getWorkspaceBoardSnapshot", async () => { throw new Error("private failure"); });
   const failed = await detail(scope);
   assert.deepEqual(failed, { found: false, ok: false, board: null, error: "swarm-board-unavailable" });
   assert.doesNotMatch(JSON.stringify(failed), /private/);

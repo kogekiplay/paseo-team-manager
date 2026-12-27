@@ -7,15 +7,16 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { claimSwarmTask, registerSwarmTasks, updateSwarmTask, type SwarmTaskInput } from "../../shared/swarm-board.ts";
 import { computeSwarmAuthoritativeCapacity, type SwarmReservation } from "../../shared/swarm-capacity.ts";
+import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState, SwarmModeSettingsSchema } from "../../shared/swarm-mode.ts";
 import type { SwarmDispatchJob } from "../../shared/swarm-runtime-state.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
-  consumeSwarmCreate, swarmOpenReceipt, stageSwarmDispatch, SwarmDispatchCoordinator, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchContext,
+  consumeSwarmCreate, swarmOpenReceipt, stageSwarmDispatch, swarmDispatchGenerations, SwarmDispatchCoordinator, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchContext,
 } from "../swarm-dispatch.ts";
 import { currentSwarmDispatch, probeSwarmDispatch, swarmDispatchDeadline, SWARM_RECEIPT_PROBES_PER_HOST,
   SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
-import { evaluateSwarmLaunchPolicy } from "../swarm-launch-policy.ts";
+import { computeSwarmLaunchConfigDigest, evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy } from "../swarm-launch-policy.ts";
 import { SwarmStore, type SwarmStoreResult } from "../swarm-store.ts";
 import { WorkspaceClaimCoordinator } from "../workspace-claim-coordinator.ts";
 
@@ -31,7 +32,19 @@ function success(result: SwarmStoreResult) {
   return result.state;
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, crossProvider = false) {
+  const codex = {
+    provider: "codex", status: "ready", models: [{ id: model }],
+    defaultModeId: crossProvider ? "auto-review" : undefined,
+    modes: crossProvider ? [
+      { id: "auto-review", label: "Auto-review" }, { id: "auto", label: "Default", isUnattended: false },
+      { id: "full-access", label: "Full Access", isUnattended: true },
+    ] : modes,
+  };
+  const caller = crossProvider ? {
+    provider: "antigravity", currentModeId: "full-access",
+    availableModes: [{ id: "full-access", label: "Full Access", isUnattended: true }],
+  } : { provider: "codex", currentModeId: "plan", availableModes: modes };
   const path = await mkdtemp(join(tmpdir(), "swarm-auto-"));
   t.after(() => rm(path, { force: true, recursive: true }));
   const directory = join(path, "state");
@@ -106,13 +119,14 @@ async function fixture(t: TestContext) {
         const job = state(String(input.parent)).dispatchJobs!.find(item => item.preallocatedAgentId === input.agentId)!;
         const nonce = String(input.metadata?.[SWARM_METADATA_KEYS.createNonce]);
         assert.ok(consumeSwarmCreate(nonce, job, { workspaceId: id, config: {
-          provider: "codex", model, modeId: "plan", cwd: workspaces.get(id)!.workspaceDirectory,
+          provider: codex.provider, model, modeId: input.config?.modeId, cwd: workspaces.get(id)!.workspaceDirectory,
         } }));
         if (!await swarmOpenReceipt(nonce, job)?.()) {
           throw Object.assign(new Error("open rejected"), { code: "AGENT_CREATE_REJECTED" });
         }
         const agent = {
-          id: input.agentId!, provider: "codex", model, currentModeId: "plan", availableModes: modes, options: {},
+          id: input.agentId!, provider: codex.provider, model, currentModeId: crossProvider ? "auto" : "plan",
+          availableModes: codex.modes, options: {},
           workspaceId: id, cwd: workspaces.get(id)?.workspaceDirectory, status: "idle", parentAgentId: input.parent,
           labels: input.labels, metadata: input.metadata,
         };
@@ -133,8 +147,8 @@ async function fixture(t: TestContext) {
   const paseo = {
     providers: {
       waitForReady: async ({ cwd }: { cwd: string }) => ({ cwd,
-        entries: [{ provider: "codex", status: "ready", modes, models: [{ id: model }] }] }),
-      listControls: async () => ({ provider: "codex", options: {}, controls: [] }),
+        entries: crossProvider ? [codex, { provider: caller.provider, status: "ready", modes: caller.availableModes }] : [codex] }),
+      listControls: async ({ provider }: { provider: string }) => ({ provider: provider.split("/")[0], options: {}, controls: [] }),
     },
     workspaces: {
       ref: workspace,
@@ -156,8 +170,8 @@ async function fixture(t: TestContext) {
     return store.getState(serverId, root)!;
   }
   async function stage(specs: Partial<SwarmTaskInput>[] = [{}], rootCommanderId = "root") {
-    agents.set(rootCommanderId, { id: rootCommanderId, provider: "codex", model, workspaceId: "main", cwd: main,
-      status: "idle", currentModeId: "plan", availableModes: modes, options: {} });
+    agents.set(rootCommanderId, { id: rootCommanderId, ...caller, model, workspaceId: "main", cwd: main,
+      status: "idle", options: {} });
     const base = success(await store.getOrCreateRun(serverId, rootCommanderId, "cfg"));
     const actor = { serverId, rootCommanderId, runId: base.board.runId, generation: base.runGeneration,
       agentId: rootCommanderId, roleId: "commander", bound: true };
@@ -174,7 +188,7 @@ async function fixture(t: TestContext) {
       });
       const reservation: SwarmReservation = {
         dispatchId: "dispatch-" + task.taskId, taskId: task.taskId, parentAgentId: rootCommanderId,
-        rootCommanderId, roleId: task.roleId, targetProvider: member.provider, runId: board.runId,
+        rootCommanderId, roleId: task.roleId, targetProvider: context.member.provider, runId: board.runId,
         generation: board.generation, taskAttempt: 1, isReuse: false, workspaceId: "main", depth: 1,
         status: "reserved", createdAtMs: now(), updatedAtMs: now(), expiresAtMs: now() + 90000,
       };
@@ -200,8 +214,40 @@ async function fixture(t: TestContext) {
     };
     return { service, load };
   }
-  return { path, main, state, store, directory, agents, faults, tree, context, stage, claims, coordinator, deps, restart, workspaces,
+  return { path, main, state, store, directory, agents, faults, tree, context, stage, claims, coordinator, deps, restart, workspaces, codex,
     sends, requests, queues, probes, worktreeRequests };
+}
+
+for (const [label, original, prior, flags, expected] of [
+  ["missing flags", {}, "a70231b0ca3debbc", {}, "queued"],
+  ["missing peer wake", { autoDispatch: true }, "d3deaf2377a0cd33", { autoDispatch: true }, "queued"],
+  ["missing dispatch", { peerWake: true }, "35d233b12cfc0d3d", { peerWake: true }, "queued"],
+  ["explicit off then on", { autoDispatch: false, peerWake: false }, "a70231b0ca3debbc",
+    { autoDispatch: true, peerWake: true }, "manual"],
+  ["peer wake opt-out", { autoDispatch: true, peerWake: true }, "ab42c6a49995717c", { peerWake: false }, "manual"],
+  ["peer wake opt-in", { autoDispatch: true, peerWake: false }, "d3deaf2377a0cd33",
+    { autoDispatch: true, peerWake: true }, "manual"],
+  ["depth drift", { autoDispatch: true }, "d3deaf2377a0cd33", { autoDispatch: true, maxDepth: 1 }, "manual"],
+] as const) {
+  test("cold v0.19.0 dispatch with " + prior + ": " + label, async t => {
+    const f = await fixture(t);
+    const { autoDispatch, peerWake, ...legacy } = buildSwarmModeTogglePatch(undefined, true, { nowMs: 123, durationHours: null });
+    const identity = { presetId: "default-fullstack", teamSyncFingerprint: "fixture", catalogVersion: null };
+    assert.equal(computeSwarmGeneration({ ...legacy, ...identity, ...original, active: true }), prior);
+    success(await f.store.getOrCreateRun(serverId, "root", prior));
+    await f.stage();
+    const cold = await f.restart();
+    const state = await cold.load("root");
+    assert.equal(state.configGeneration, prior);
+    const raw = SwarmModeSettingsSchema.parse({ ...legacy, ...flags });
+    const mode = resolveSwarmModeState(raw, now());
+    Object.assign(f.context, swarmDispatchGenerations({ ...mode, ...identity }, raw));
+    const [item] = await cold.service.recover(state);
+    assert.equal(item.state, expected);
+    if (expected === "manual") assert.equal(item.errorCode, "MODE_REAPPROVAL_REQUIRED");
+    assert.equal(f.requests.length, expected === "queued" ? 1 : 0);
+    assert.equal(f.sends.length, f.requests.length);
+  });
 }
 
 test("atomic launch freezes IDs, re-enters Root and workspace locks from create, then queues exactly once", async t => {
@@ -223,6 +269,7 @@ test("atomic launch freezes IDs, re-enters Root and workspace locks from create,
   assert.equal(result.state, "queued", JSON.stringify(result));
   assert.equal(requests.length, 1);
   assert.equal(requests[0].agentId, id);
+  assert.equal(requests[0].config?.modeId, "plan");
   assert.equal(requests[0].parent, "root");
   assert.equal(requests[0].idempotencyKey, job.agentIdempotencyKey);
   assert.ok(!Object.hasOwn(requests[0], "prompt"));
@@ -237,6 +284,18 @@ test("atomic launch freezes IDs, re-enters Root and workspace locks from create,
   assert.equal((await coordinator.dispatch(job)).errorCode, "VERSION_CONFLICT");
   assert.equal(sends.length, 1);
   assert.doesNotMatch(JSON.stringify(result), /configDigest|createNonce|idempotencyKey/);
+});
+
+test("task names ending in nonce use stable safe dispatch keys across a cold restart", async t => {
+  const f = await fixture(t);
+  const [job] = await f.stage([{ taskId: "check-nonce" }]);
+  assert.match(job.agentIdempotencyKey, /^ptm:swarm:v1:[a-f0-9]{64}$/);
+  assert.equal(job.workspaceIdempotencyKey, job.agentIdempotencyKey + ":workspace");
+  const { service, load } = await f.restart();
+  const state = await load("root");
+  assert.deepEqual(state.dispatchJobs, [job]);
+  assert.equal((await service.dispatch(job)).state, "queued");
+  assert.equal(f.requests[0].idempotencyKey, job.agentIdempotencyKey);
 });
 
 test("the initial open cannot publish a tool receipt for a substituted checkout", async t => {
@@ -282,6 +341,137 @@ test("effective permission ceiling, changed preflight and manual fallback preced
   assert.equal(state("another").reservations[0].autoDispatch, false);
   assert.equal(requests.length + sends.length, 0);
 });
+
+test("an omitted cross-provider mode admits the Codex auto default without pinning it or changing the digest", async t => {
+  const f = await fixture(t, true);
+  const [job] = await f.stage();
+  const approval = await evaluateSwarmLaunchPolicy(f.deps.paseo, {
+    ...f.context, serverId, callerAgentId: "root", rootCommanderId: "root", callerWorkspaceId: "main",
+    targetWorkspaceId: "main", targetCwd: f.main,
+  });
+  assert.ok(approval.allowed);
+  assert.equal(approval.effectiveModeId, "auto-review");
+  assert.equal(approval.effectiveModeUnattended, false);
+  assert.deepEqual(approval.launchConfig, { provider: "codex/" + model });
+  assert.equal(approval.configDigest, computeSwarmLaunchConfigDigest(
+    { provider: "codex/" + model }, "main", approval.policyVersion, f.main,
+  ));
+  assert.equal((await f.coordinator.dispatch(job)).state, "queued");
+  assert.deepEqual(f.requests[0].config, approval.launchConfig);
+  assert.equal(f.sends.length, 1);
+  assert.deepEqual(approval.allowedDefaultModeIds, ["auto-review", "auto"]);
+  assert.ok(Object.isFrozen(approval.allowedDefaultModeIds));
+  type Snapshot = NonNullable<Parameters<typeof verifySpawnedAgentAgainstPolicy>[0]>;
+  const actual = f.agents.get(job.preallocatedAgentId) as Snapshot;
+  assert.deepEqual(verifySpawnedAgentAgainstPolicy(actual, approval), { ok: true });
+  for (const patch of [{ currentModeId: null }, { options: { auto_accept: true } }, { availableModes: [] },
+    { options: { sandbox_mode: "danger-full-access" } }, { options: { approval_policy: "never" } },
+    { availableModes: [{ id: "auto", label: "Auto", isUnattended: true }] }]) {
+    assert.equal(verifySpawnedAgentAgainstPolicy({ ...actual, ...patch }, approval).ok, false);
+  }
+  f.codex.defaultModeId = undefined;
+  const noDefault = await evaluateSwarmLaunchPolicy(f.deps.paseo, {
+    ...f.context, serverId, callerAgentId: "root", rootCommanderId: "root", callerWorkspaceId: "main",
+    targetWorkspaceId: "main", targetCwd: f.main,
+  });
+  assert.ok(noDefault.allowed);
+  assert.equal(verifySpawnedAgentAgainstPolicy(actual, noDefault).ok, false);
+  assert.equal(verifySpawnedAgentAgainstPolicy({ ...actual, currentModeId: null }, noDefault).ok, true);
+});
+
+for (const [provider, catalog, actual] of [
+  ["claude", "default", "acceptEdits"], ["claude", "default", "auto"],
+  ["codex", "auto", "auto-review"], ["codex", "auto", "full-access"],
+]) {
+  test(provider + " refuses an omitted mode resolved from " + catalog + " to " + actual, async t => {
+    const f = await fixture(t, true);
+    f.context.member = { ...member, provider };
+    f.context.configured = f.context.member;
+    Object.assign(f.codex, { provider, defaultModeId: catalog,
+      modes: [catalog, actual].map(id => ({ id, label: id, isUnattended: id === "full-access" })) });
+    const [job] = await f.stage();
+    f.faults.afterCreate = async (_input, agent) => { agent.currentModeId = actual; };
+    const result = await f.coordinator.dispatch(job);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].config?.modeId, undefined);
+    assert.equal(result.errorCode, "LAUNCH_POLICY_DRIFT");
+    assert.equal(result.state, "failed");
+    assert.equal(f.sends.length, 0);
+    assert.equal(f.state().reservations[0].status, "released");
+  });
+}
+
+test("Codex auto must be listed and attended in both catalog and live session", async t => {
+  const f = await fixture(t, true);
+  await f.stage();
+  f.codex.modes[1].isUnattended = true;
+  for (const listed of [true, false]) {
+    if (!listed) f.codex.modes.splice(1, 1);
+    const approval = await evaluateSwarmLaunchPolicy(f.deps.paseo, {
+      ...f.context, serverId, callerAgentId: "root", rootCommanderId: "root", callerWorkspaceId: "main",
+      targetWorkspaceId: "main", targetCwd: f.main,
+    });
+    assert.ok(approval.allowed);
+    assert.deepEqual(approval.allowedDefaultModeIds, ["auto-review"]);
+  }
+});
+
+test("missing dynamic flags cannot admit built-in unattended alternatives", async t => {
+  const f = await fixture(t, true);
+  await f.stage();
+  for (const [provider, modeId] of [["claude", "bypassPermissions"], ["copilot", "allow-all"], ["omp", "full"]]) {
+    const target = { ...member, provider };
+    Object.assign(f.codex, {
+      provider, defaultModeId: "default", modes: [{ id: "default", label: "Default" }, { id: modeId, label: "Other" }],
+    });
+    const approval = await evaluateSwarmLaunchPolicy(f.deps.paseo, {
+      ...f.context, member: target, configured: target, serverId, callerAgentId: "root", rootCommanderId: "root",
+      callerWorkspaceId: "main", targetWorkspaceId: "main", targetCwd: f.main,
+    });
+    assert.ok(approval.allowed);
+    assert.deepEqual(approval.allowedDefaultModeIds, ["default"]);
+  }
+});
+
+test("the Root ceiling independently restricts a full-access Lead's default mode candidates", async t => {
+  const f = await fixture(t, true);
+  await f.stage();
+  const caller = f.agents.get("root")!;
+  f.agents.set("lead", { ...caller, id: "lead", parentAgentId: "root" });
+  f.agents.set("root", { ...caller, provider: "codex", currentModeId: "auto-review", availableModes: f.codex.modes });
+  const approval = await evaluateSwarmLaunchPolicy(f.deps.paseo, {
+    ...f.context, serverId, callerAgentId: "lead", rootCommanderId: "root", callerWorkspaceId: "main",
+    targetWorkspaceId: "main", targetCwd: f.main,
+  });
+  assert.ok(approval.allowed);
+  assert.deepEqual(approval.allowedDefaultModeIds, ["auto-review"]);
+});
+
+for (const scenario of ["full-access", "unmarked full-access", "unknown", "explicit auto-review", "live unattended"]) {
+  test("Codex mode drift isolates the created session before first send: " + scenario, async t => {
+    const f = await fixture(t, true);
+    if (scenario === "unmarked full-access") delete f.codex.modes[2].isUnattended;
+    if (scenario === "explicit auto-review") f.context.member.modeId = "auto-review";
+    const [job] = await f.stage();
+    f.faults.afterCreate = async (_input, agent) => {
+      if (scenario.endsWith("full-access")) agent.currentModeId = "full-access";
+      if (scenario === "unknown") agent.currentModeId = "unlisted";
+      if (scenario === "live unattended") agent.availableModes = [{ id: "auto", label: "Auto", isUnattended: true }];
+    };
+    const result = await f.coordinator.dispatch(job);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].config?.modeId, scenario === "explicit auto-review" ? "auto-review" : undefined);
+    assert.equal(result.errorCode, "LAUNCH_POLICY_DRIFT");
+    assert.equal(result.state, "failed");
+    assert.equal(result.agentId, undefined);
+    assert.match(result.hint ?? "", /权限模式/);
+    assert.doesNotMatch(result.hint!, /[\\/]|nonce|digest|Error:|unlisted/i);
+    assert.equal(f.state().reservations[0].status, "released");
+    assert.equal(f.state().reservations[0].boundAgentId, undefined);
+    assert.deepEqual(await f.coordinator.recover(f.state()), []);
+    assert.equal(f.sends.length, 0);
+  });
+}
 
 test("a drifted or forged Agent never receives a handoff and sibling reservations survive", async t => {
   const { stage, coordinator, faults, sends, state } = await fixture(t);

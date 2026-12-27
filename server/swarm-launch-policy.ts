@@ -52,6 +52,7 @@ export interface SwarmLaunchApproval {
   readonly policyVersion: number;
   readonly effectiveModeId: string | null;
   readonly effectiveModeUnattended: boolean;
+  readonly allowedDefaultModeIds: readonly string[];
   readonly effectiveOptions: Readonly<Options>;
   readonly targetWorkspaceId: string | null;
   readonly targetCwd: string;
@@ -333,9 +334,15 @@ export async function evaluateSwarmLaunchPolicy(
     const effectiveModeId = config.modeId ?? entry.defaultModeId ?? null;
     const mode = entry.modes?.find(item => item.id === effectiveModeId);
     if (config.modeId && !mode) return deny("MODE_REAPPROVAL_REQUIRED", "The selected mode is unavailable.");
-    if (effectiveModeId && !mode) return unverified("The provider default mode is unknown.");
+    if (effectiveModeId !== null && (!effectiveModeId.trim() || !mode)) return unverified("The provider default mode is unknown.");
     const security = securityOptions(raw.options, raw.controls);
     const target = { provider: member.provider, modeId: effectiveModeId, unattended: mode?.isUnattended === true, security };
+    // Paseo can resolve Codex auto-review to auto. No other mode names are interchangeable.
+    let defaults = config.modeId === undefined && mode ? [mode] : [];
+    if (defaults.length && member.provider === "codex" && effectiveModeId === "auto-review") {
+      const auto = entry.modes?.find(candidate => candidate.id === "auto" && candidate.isUnattended !== true);
+      if (auto) defaults.push(auto);
+    }
     let callerUnattended = true;
     for (const [index, ceiling] of ceilings.entries()) {
       if ("allowed" in ceiling) return ceiling;
@@ -347,6 +354,9 @@ export async function evaluateSwarmLaunchPolicy(
         }
         return denied;
       }
+      defaults = defaults.filter(candidate => candidate.id.trim().length > 0 && !checkCeiling(ceiling, {
+        ...target, modeId: candidate.id, unattended: candidate.isUnattended === true,
+      }));
     }
     if (raw.controlsStatus !== "ready" || !validOptions(security) ||
         Object.entries(config.options ?? {}).some(([key, value]) => !isDeepStrictEqual(raw.options[key], value))) {
@@ -357,6 +367,7 @@ export async function evaluateSwarmLaunchPolicy(
       allowed: true, launchConfig: config, policyVersion: SWARM_LAUNCH_POLICY_VERSION,
       configDigest: computeSwarmLaunchConfigDigest(config, targetWorkspaceId, SWARM_LAUNCH_POLICY_VERSION, targetCwd),
       effectiveModeId, effectiveModeUnattended: target.unattended, effectiveOptions: security,
+      allowedDefaultModeIds: defaults.map(candidate => candidate.id),
       targetWorkspaceId, targetCwd: resolve(targetCwd), parentAgentId: callerAgentId, serverId,
       callerUnattended, canCreateWorktree,
       warnings: canCreateWorktree ? [] : ["workspace.manage is unverified. Reuse a verified worktree or create one manually."],
@@ -389,9 +400,15 @@ export function verifySpawnedAgentAgainstPolicy(
   if (!actual.cwd || !isAbsolute(actual.cwd) || resolve(actual.cwd) !== decision.targetCwd) return drift("cwd");
   if (!targetWorkspaceId || actual.workspaceId !== targetWorkspaceId) return drift("workspaceId");
   if (!hasParent(actual, parentAgentId, decision.serverId)) return drift("parentAgentId");
-  if (actual.currentModeId !== effectiveModeId) return drift("currentModeId");
-  if (!decision.effectiveModeUnattended && actual.availableModes?.some(mode =>
-      mode.id === effectiveModeId && mode.isUnattended === true)) return drift("isUnattended");
+  if (config.modeId !== undefined || effectiveModeId === null) {
+    if (actual.currentModeId !== (config.modeId ?? null)) return drift("currentModeId");
+  } else if (actual.currentModeId == null || !decision.allowedDefaultModeIds.includes(actual.currentModeId)) {
+    return drift("currentModeId");
+  }
+  const alias = actual.currentModeId !== effectiveModeId;
+  if (alias && !actual.availableModes?.some(mode => mode.id === actual.currentModeId)) return drift("availableModes");
+  if ((alias || !decision.effectiveModeUnattended) && actual.availableModes?.some(mode =>
+      mode.id === actual.currentModeId && mode.isUnattended === true)) return drift("isUnattended");
   if (config.thinkingOptionId && actual.thinkingOptionId !== config.thinkingOptionId) return drift("thinkingOptionId");
   if (!isDeepStrictEqual(securityOptions(actual.options, actual.controls), effectiveOptions) ||
       Object.entries(config.options ?? {}).some(([key, value]) => !isDeepStrictEqual(actual.options?.[key], value))) {

@@ -40,7 +40,7 @@ function flattenResource(resource: UnknownVal, prefix = ""): LocaleMap {
 
 function extractPlaceholders(template: Str): Str[] {
   const matches = [...template.matchAll(/{{-?\s*([^},\s]+)(?:[^}]*)}}/g)];
-  return [...new Set(matches.map((match) => match[1]))].sort();
+  return matches.map((match) => match[1]).sort();
 }
 
 describe("client locale resources (en.json & zh-CN.json)", () => {
@@ -139,10 +139,12 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
     const enHint = en.get("settings.general.enableFreefallMcpHint") ?? "";
     const zhHint = zhCN.get("settings.general.enableFreefallMcpHint") ?? "";
-    assert.ok(enHint.includes("team_desktop_qa_lock"));
+    assert.equal(enHint.includes("team_desktop_qa_lock"), false);
+    assert.equal(zhHint.includes("team_desktop_qa_lock"), false);
     assert.ok(enHint.includes("background"));
-    assert.ok(zhHint.includes("team_desktop_qa_lock"));
+    assert.ok(enHint.toLowerCase().includes("single-task locking"));
     assert.ok(zhHint.includes("background"));
+    assert.ok(zhHint.includes("串行防冲突"));
   });
 
   it("includes all v0.8.0 desktopQA configuration, validation, and fallback notice keys in both locales", () => {
@@ -432,10 +434,10 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
     const enHint = en.get("settings.general.allowCommanderSessionRenameHint") ?? "";
     const zhHint = zhCN.get("settings.general.allowCommanderSessionRenameHint") ?? "";
-    assert.ok(enHint.includes("team_rename_session"));
-    assert.ok(enHint.includes("paseo"));
-    assert.ok(zhHint.includes("team_rename_session"));
-    assert.ok(zhHint.includes("paseo"));
+    assert.equal(enHint.includes("team_rename_session"), false);
+    assert.ok(enHint.includes("Paseo CLI"));
+    assert.equal(zhHint.includes("team_rename_session"), false);
+    assert.ok(zhHint.includes("Paseo CLI"));
   });
 
   it("includes all v0.12.0 ComposerTeamPill, nested commander panel, command center, and agent-scoped /team keys in both locales", () => {
@@ -1086,16 +1088,16 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "OVERVIEW.zh-CN.md must not contain install commands",
     );
 
-    // Core v0.19.0 feature coverage in English overview
-    assert.match(enOverview, /v0\.19\.0/);
+    // Core v0.19.1 feature coverage in English overview
+    assert.match(enOverview, /v0\.19\.1/);
     assert.match(enOverview, /@getpaseo\/plugin`\s+0\.22\.3/);
     assert.match(enOverview, /four focused tabs/i);
     assert.match(enOverview, /Swarm Concurrency/);
     assert.match(enOverview, /autoDispatch/);
-    assert.match(enOverview, /existingWorkspaceId/);
-    assert.match(enOverview, /workspace\.manage/);
-    assert.match(enOverview, /ptm_swarm/);
-    assert.match(enOverview, /Doorbell/);
+    assert.match(enOverview, /automatic worker creation/i);
+    assert.match(enOverview, /auto-wake teammates|automatic teammate wake/i);
+    assert.match(enOverview, /real session titles/i);
+    assert.match(enOverview, /Advanced options/i);
     assert.match(enOverview, /peerWake/);
     assert.match(enOverview, /Stall Detector/);
     assert.match(enOverview, /clickable task dependencies/i);
@@ -1106,18 +1108,22 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.match(enOverview, /zero polling/i);
     assert.match(enOverview, /\.agents\/teams\/\*\.team\.json/);
     assert.match(enOverview, /AI Team Planner/);
-    assert.match(enOverview, /zero extra API billing/i);
+    assert.match(enOverview, /no extra third-party API keys/i);
+    assert.doesNotMatch(enOverview, /zero extra API billing/i);
+    assert.match(enOverview, /main workspace area/i);
+    assert.doesNotMatch(enOverview, /MODE_CEILING_EXCEEDED/);
+    assert.doesNotMatch(enOverview, /team_desktop_qa_lock/);
 
-    // Core v0.19.0 feature coverage in Chinese overview
-    assert.match(zhOverview, /v0\.19\.0/);
+    // Core v0.19.1 feature coverage in Chinese overview
+    assert.match(zhOverview, /v0\.19\.1/);
     assert.match(zhOverview, /@getpaseo\/plugin`\s+0\.22\.3/);
     assert.match(zhOverview, /四个聚焦分页/);
     assert.match(zhOverview, /Swarm 并发/);
     assert.match(zhOverview, /autoDispatch/);
-    assert.match(zhOverview, /existingWorkspaceId/);
-    assert.match(zhOverview, /workspace\.manage/);
-    assert.match(zhOverview, /ptm_swarm/);
-    assert.match(zhOverview, /Doorbell/);
+    assert.match(zhOverview, /自动创建成员/);
+    assert.match(zhOverview, /成员间自动唤醒/);
+    assert.match(zhOverview, /真实会话名称/);
+    assert.match(zhOverview, /高级选项/);
     assert.match(zhOverview, /peerWake/);
     assert.match(zhOverview, /停滞检测器/);
     assert.match(zhOverview, /可点击任务依赖/);
@@ -1128,7 +1134,11 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.match(zhOverview, /零轮询/);
     assert.match(zhOverview, /\.agents\/teams\/\*\.team\.json/);
     assert.match(zhOverview, /AI 规划团队助手/);
-    assert.match(zhOverview, /零额外 API 计费/);
+    assert.match(zhOverview, /无需额外配置第三方 API 密钥/);
+    assert.doesNotMatch(zhOverview, /零额外 API 计费/);
+    assert.match(zhOverview, /工作区主区域/);
+    assert.doesNotMatch(zhOverview, /MODE_CEILING_EXCEEDED/);
+    assert.doesNotMatch(zhOverview, /team_desktop_qa_lock/);
   });
 
   it("enforces zero single-brace placeholders across all 4 locale files and full swarm locale parity", () => {
@@ -1207,7 +1217,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
   });
 
-  it("interpolates all 53 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+  it("interpolates all 55 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
     const swarmEnRaw = JSON.parse(
       fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
     ) as Record<string, unknown>;
@@ -1314,8 +1324,8 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
       assert.equal(
         interpolatedKeys.length,
-        53,
-        "Expected all 53 interpolated swarm locale keys to be covered",
+        55,
+        "Expected all 55 interpolated swarm locale keys to be covered",
       );
 
       for (const locale of ["en", "zh-CN"] as const) {
@@ -1676,14 +1686,15 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
         assert.ok(zhVal && zhVal.trim().length > 0, `Missing zh-CN.json key: ${key}`);
         assert.equal(enVal.includes("—"), false, `en.json key "${key}" must not contain em-dash`);
       }
-      // R1-3-P1-2 + R2-3-P1-2: autoDispatch hints truthfully document launch policy checks,
-      // workspace.manage proof, and ptm_swarm manual fallback / policy rejection
-      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /workspace\.manage/);
-      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /ptm_swarm/);
-      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /permission ceiling/i);
-      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /workspace\.manage/);
-      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /ptm_swarm/);
-      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /权限上限/);
+      // v0.19.1 Wave 2B: plain-language product copy (no raw internal implementation jargon)
+      assert.equal(zhCN.get("settings.swarm.autoDispatchLabel"), "自动创建成员");
+      assert.equal(en.get("settings.swarm.autoDispatchLabel"), "Auto-create workers");
+      assert.equal(zhCN.get("settings.swarm.peerWakeLabel"), "成员间自动唤醒");
+      assert.equal(en.get("settings.swarm.peerWakeLabel"), "Auto-wake teammates");
+      assert.equal(zhCN.get("settings.swarm.advancedNotesTitle"), "高级选项与说明");
+      assert.equal(en.get("settings.swarm.advancedNotesTitle"), "Advanced options & notes");
+      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /manual dispatch/i);
+      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /手动派发/);
       assert.equal(
         tMain("en", "settings.swarm.autoDispatchFallbackReasonBody", {
           reason: "PERMISSION_CEILING",
@@ -1709,9 +1720,8 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
         true,
       );
 
-      // R3-3-P1-2: OVERVIEW.md & OVERVIEW.zh-CN.md lead paragraph (line 1), Swarm section (line 37),
-      // and Capabilities summary (line 68) consistently distinguish direct rejection (MODE_CEILING_EXCEEDED)
-      // from fallback-eligible ptm_swarm manual dispatch, with zero em-dash and zero install commands.
+      // OVERVIEW.md & OVERVIEW.zh-CN.md keep consistent product descriptions on lead paragraph (line 1),
+      // Swarm section (line 37), and Capabilities summary (line 68), with zero em-dash and zero install commands.
       const repoRoot = path.resolve(LOCALES_DIR, "..", "..");
       const overviewEnLines = fs
         .readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8")
@@ -1722,13 +1732,15 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       for (const idx of [0, 36, 67]) {
         const enLine = overviewEnLines[idx] ?? "";
         const zhLine = overviewZhLines[idx] ?? "";
-        assert.match(enLine, /MODE_CEILING_EXCEEDED/);
-        assert.match(enLine, /workspace\.manage/);
-        assert.match(enLine, /ptm_swarm/);
+        assert.match(enLine, /automatic worker creation/i);
+        assert.match(enLine, /manual dispatch/i);
         assert.equal(enLine.includes("—"), false, `OVERVIEW.md line ${idx + 1} must not contain em-dash`);
-        assert.match(zhLine, /MODE_CEILING_EXCEEDED/);
-        assert.match(zhLine, /workspace\.manage/);
-        assert.match(zhLine, /ptm_swarm/);
+        assert.equal(enLine.includes("MODE_CEILING_EXCEEDED"), false);
+        assert.equal(enLine.includes("team_desktop_qa_lock"), false);
+        assert.match(zhLine, /自动创建成员/);
+        assert.match(zhLine, /手动派发/);
+        assert.equal(zhLine.includes("MODE_CEILING_EXCEEDED"), false);
+        assert.equal(zhLine.includes("team_desktop_qa_lock"), false);
       }
       assert.equal(
         tMain("zh-CN", "panel.swarm.toTaskBadge", { taskId: "task-9" }),
@@ -1737,6 +1749,273 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.equal(
         tMain("en", "panel.swarm.toTaskBadge", { taskId: "task-9" }),
         "To task task-9",
+      );
+
+      // P2-8: extractPlaceholders preserves duplicate placeholder counts (multi-set symmetry)
+      assert.deepEqual(
+        extractPlaceholders("{{a}} then {{b}} and {{a}} again"),
+        ["a", "a", "b"],
+      );
+
+      // v0.19.1 Wave 1C, 2B & 3B: all 4 locale bundles parity, zero single-brace vars, zero em-dash in English,
+      // zero internal implementation jargon, and real runtime rendering
+      const swarmEnRaw = JSON.parse(
+        fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
+      );
+      const swarmZhRaw = JSON.parse(
+        fs.readFileSync(path.join(LOCALES_DIR, "swarm.zh-CN.json"), "utf8"),
+      );
+      const swarmEn = flattenResource(swarmEnRaw);
+      const swarmZh = flattenResource(swarmZhRaw);
+
+      const forbiddenUiJargon = [
+        "ptm_swarm",
+        "existingWorkspaceId",
+        "WORKSPACE_CREATE_UNAUTHORIZED",
+        "MODE_CEILING_EXCEEDED",
+        "workspace.manage",
+        "create_workspace",
+        "create_agent",
+        "team_desktop_qa_lock",
+        "team_rename_session",
+        "paseo-team-manager.role",
+        "WRITE_UNSUPPORTED",
+        "CONTENT_CHANGED",
+        "requestId",
+        "parentAgentId",
+        "paseo.parent-agent-id",
+        "modelHint",
+        "needs_user_input",
+        "blocked_by_permission",
+        "blocked_by_quota",
+        "blocked_by_confirmation",
+        "execution_completed_unverified",
+        "stopped_no_progress",
+        "target_unavailable",
+      ];
+      for (const [bundleName, map] of [
+        ["en.json", en],
+        ["zh-CN.json", zhCN],
+        ["swarm.en.json", swarmEn],
+        ["swarm.zh-CN.json", swarmZh],
+      ] as const) {
+        for (const [key, value] of map.entries()) {
+          for (const token of forbiddenUiJargon) {
+            assert.equal(
+              value.includes(token),
+              false,
+              `${bundleName} key "${key}" must not expose internal jargon "${token}": ${value}`,
+            );
+          }
+        }
+      }
+
+      assert.deepEqual(
+        [...swarmZh.keys()].filter((key) => !swarmEn.has(key)),
+        [],
+        "swarm.zh-CN.json must have exact key parity with swarm.en.json",
+      );
+      assert.deepEqual(
+        [...swarmEn.keys()].filter((key) => !swarmZh.has(key)),
+        [],
+        "swarm.en.json must have exact key parity with swarm.zh-CN.json",
+      );
+
+      // Zero single-brace interpolation across all 4 locale files
+      const singleBraceRe = /(^|[^{])\{[A-Za-z_][A-Za-z0-9_]*\}([^}]|$)/;
+      for (const [bundleName, map] of [
+        ["en.json", en],
+        ["zh-CN.json", zhCN],
+        ["swarm.en.json", swarmEn],
+        ["swarm.zh-CN.json", swarmZh],
+      ] as const) {
+        for (const [key, value] of map) {
+          assert.equal(
+            singleBraceRe.test(value),
+            false,
+            `${bundleName} key "${key}" must not use single-brace interpolation: ${value}`,
+          );
+        }
+      }
+
+      // Zero em-dash in English locale bundles
+      for (const [bundleName, map] of [
+        ["en.json", en],
+        ["swarm.en.json", swarmEn],
+      ] as const) {
+        for (const [key, value] of map) {
+          assert.equal(
+            value.includes("—"),
+            false,
+            `${bundleName} key "${key}" must not contain em-dash`,
+          );
+        }
+      }
+
+      const v0191MainKeys = [
+        "settings.overview.swarmStatusActiveUntil",
+        "settings.swarm.subtitleActiveUntil",
+        "settings.swarm.durationUntilOption",
+        "settings.swarm.fixedExpiryPlaceholder",
+        "settings.swarm.fixedExpiryInputA11y",
+        "settings.swarm.fixedExpiryApplyAction",
+        "settings.swarm.fixedExpiryPresetTonight",
+        "settings.swarm.fixedExpiryPresetTomorrowMorning",
+        "settings.swarm.fixedExpiryPresetTomorrowNight",
+        "settings.swarm.fixedExpiryFormatHint",
+        "settings.swarm.fixedExpiryErrorFormat",
+        "settings.swarm.fixedExpiryErrorInvalidDate",
+        "settings.swarm.fixedExpiryErrorPast",
+        "settings.swarm.fixedExpiryExpiredReenableToast",
+        "settings.swarm.autoDispatchReasons.workspaceCreateUnauthorized",
+        "settings.swarm.autoDispatchReasons.modeCeilingExceeded",
+        "settings.swarm.autoDispatchReasons.modeReapprovalRequired",
+        "settings.swarm.autoDispatchReasons.launchPolicyDrift",
+        "settings.swarm.autoDispatchReasons.capabilityUnavailable",
+        "settings.swarm.autoDispatchReasons.hostUnavailable",
+        "settings.swarm.autoDispatchReasons.unknownFallback",
+        "settings.swarm.autoDispatchReasons.unknownRejected",
+        "panel.swarm.statusActiveUntil",
+        "panel.swarm.fixedExpiryExpiredReenableToast",
+      ];
+      for (const key of v0191MainKeys) {
+        assert.ok((en.get(key) ?? "").trim().length > 0, `Missing en.json key: ${key}`);
+        assert.ok((zhCN.get(key) ?? "").trim().length > 0, `Missing zh-CN.json key: ${key}`);
+      }
+
+      assert.equal(
+        tMain("zh-CN", "settings.overview.swarmStatusActiveUntil", {
+          strategy: "×4",
+          until: "12-28 08:00",
+          remaining: "10小时 22分",
+        }),
+        "×4 · 至 12-28 08:00 · 剩余 10小时 22分",
+      );
+      assert.equal(
+        tMain("en", "settings.overview.swarmStatusActiveUntil", {
+          strategy: "×4",
+          until: "12-28 08:00",
+          remaining: "10h 22m",
+        }),
+        "×4 · Until 12-28 08:00 · 10h 22m left",
+      );
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.subtitleActiveUntil", {
+          strategy: "×4",
+          until: "12-28 08:00",
+          remaining: "10小时 22分",
+        }),
+        "生效中 · ×4 · 至 12-28 08:00 · 剩余 10小时 22分",
+      );
+      assert.equal(
+        tMain("en", "settings.swarm.subtitleActiveUntil", {
+          strategy: "×4",
+          until: "12-28 08:00",
+          remaining: "10h 22m",
+        }),
+        "Active · ×4 · Until 12-28 08:00 · 10h 22m left",
+      );
+      assert.equal(
+        tMain("zh-CN", "panel.swarm.statusActiveUntil", {
+          strategy: "倍率 ×4",
+          until: "12-28 08:00",
+          remaining: "10小时 22分",
+        }),
+        "倍率 ×4 · 至 12-28 08:00 · 剩余 10小时 22分",
+      );
+      assert.equal(
+        tMain("en", "panel.swarm.statusActiveUntil", {
+          strategy: "×4",
+          until: "12-28 08:00",
+          remaining: "10h 22m",
+        }),
+        "×4 · Until 12-28 08:00 · 10h 22m left",
+      );
+
+      // Render new Swarm composerPill keys via PluginTranslationRuntime
+      const swarmBundle = defineTranslations({
+        resources: {
+          en: swarmEnRaw as Record<string, never>,
+          "zh-CN": swarmZhRaw as Record<string, never>,
+        },
+      });
+      const tSwarm = (
+        locale: "en" | "zh-CN",
+        key: string,
+        opts?: Record<string, string | number>,
+      ): string => {
+        activeLocale = locale;
+        for (const listener of listeners) listener();
+        return (
+          runtime.t as (
+            messages: typeof swarmBundle,
+            k: string,
+            o?: Record<string, string | number>,
+          ) => string
+        )(swarmBundle, key, opts);
+      };
+
+      assert.equal(tSwarm("zh-CN", "composerPill.title"), "Swarm 看板");
+      assert.equal(tSwarm("en", "composerPill.title"), "Swarm Board");
+      assert.equal(tSwarm("zh-CN", "composerPill.boardLabel"), "Swarm 看板");
+      assert.equal(tSwarm("en", "composerPill.boardLabel"), "Swarm Board");
+      assert.equal(
+        tSwarm("zh-CN", "composerPill.runningLabel", { count: 3 }),
+        "Swarm · 3 运行",
+      );
+      assert.equal(
+        tSwarm("en", "composerPill.runningLabel", { count: 3 }),
+        "Swarm · 3 active",
+      );
+      assert.equal(tSwarm("zh-CN", "composerPill.a11yBoard"), "打开 Swarm 看板");
+      assert.equal(tSwarm("en", "composerPill.a11yBoard"), "Open Swarm Dashboard");
+      assert.equal(
+        tSwarm("zh-CN", "composerPill.a11yRunning", { count: 3 }),
+        "打开 Swarm 看板（3 个运行中成员）",
+      );
+      assert.equal(
+        tSwarm("en", "composerPill.a11yRunning", { count: 3 }),
+        "Open Swarm Dashboard (3 active members)",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "panel.dashboardOpenFailed"),
+        "无法从当前会话打开团队指挥的 Swarm 看板。",
+      );
+      assert.equal(
+        tSwarm("en", "panel.dashboardOpenFailed"),
+        "Unable to open the team commander's Swarm Dashboard from this session.",
+      );
+
+      // v0.19.1 OVERVIEW highlights and SDK version check
+      const enOverviewText = overviewEnLines.join("\n");
+      const zhOverviewText = overviewZhLines.join("\n");
+      assert.match(enOverviewText, /v0\.19\.1/);
+      assert.match(enOverviewText, /fixedExpiresAt/);
+      assert.match(enOverviewText, /composer-bar Swarm quick-entry pill/i);
+      assert.match(enOverviewText, /reusing idle subagents/i);
+      assert.match(
+        overviewEnLines[36] ?? "",
+        /hidden when Swarm is off or expired with no active or draining runs/i,
+      );
+      assert.match(overviewEnLines[61] ?? "", /0\.22\.3/);
+      assert.match(zhOverviewText, /v0\.19\.1/);
+      assert.match(zhOverviewText, /fixedExpiresAt/);
+      assert.match(zhOverviewText, /Swarm 快捷胶囊/);
+      assert.match(zhOverviewText, /自动改名提示/);
+      assert.match(
+        overviewZhLines[36] ?? "",
+        /Swarm 关闭或到期且当前工作区无活跃或收尾中运行时自动隐藏/,
+      );
+      assert.match(overviewZhLines[61] ?? "", /0\.22\.3/);
+
+      // Wave 4B P2-9: autoDispatchShortHint reflects both fallback and blocked/rejected outcomes
+      assert.match(
+        en.get("settings.swarm.autoDispatchShortHint") ?? "",
+        /falls back to manual dispatch or blocks/i,
+      );
+      assert.match(
+        zhCN.get("settings.swarm.autoDispatchShortHint") ?? "",
+        /回退为手动派发或拒绝越权启动/,
       );
     } finally {
       runtime.dispose();

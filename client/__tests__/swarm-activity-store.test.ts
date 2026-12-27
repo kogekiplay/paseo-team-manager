@@ -2036,4 +2036,468 @@ describe("SwarmActivityController (v0.18.0 Fix Wave 5B regressions)", () => {
       ctrl.dispose();
     }
   });
+
+  it("v0.19.1 Wave 2B: seeds agentTitlesById from initial board, incrementally merges delta agentTitles, and clears on run switch", async () => {
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    let nextTimerId = 1;
+    let onEventCb: ((event: SwarmUpdatesEvent) => void) | null = null;
+    const emitEvent = (event: SwarmUpdatesEvent) => {
+      onEventCb?.(event);
+    };
+    let phase: "run1_initial" | "run1_delta" | "run2_fresh" = "run1_initial";
+
+    const ctrl = new SwarmActivityController({
+      rootCommanderId: "cmd-1",
+      workspaceId: "ws-1",
+      coalesceDelayMs: 100,
+      catchupRetryDelaysMs: [250],
+      timers: {
+        setTimeout: (fn, ms) => {
+          const id = nextTimerId++;
+          timers.set(id, { fn, ms });
+          return id as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: (handle) => {
+          timers.delete(handle as unknown as number);
+        },
+      },
+      transport: {
+        getBoardDetail: async () => ({
+          ok: true,
+          found: true,
+          board:
+            phase === "run2_fresh"
+              ? ({
+                  ...makeBoard({
+                    runId: "run-2",
+                    generation: 2,
+                    revision: 1,
+                    eventSeq: 1,
+                  }),
+                  agentTitles: [
+                    {
+                      agentId: "agent-new-1",
+                      title: "[frontend] #1 Swarm: 新运行前端卡片",
+                    },
+                  ],
+                } as WorkspaceSwarmBoardSummary)
+              : ({
+                  ...makeBoard({
+                    runId: "run-1",
+                    generation: 1,
+                    revision: 2,
+                    eventSeq: 2,
+                  }),
+                  agentTitles: [
+                    {
+                      agentId: "agent-be-1",
+                      title: "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r2)",
+                    },
+                  ],
+                } as WorkspaceSwarmBoardSummary),
+        }),
+        getEvents: async () => ({
+          ok: true,
+          runId: phase === "run2_fresh" ? "run-2" : "run-1",
+          generation: phase === "run2_fresh" ? 2 : 1,
+          revision: phase === "run2_fresh" ? 1 : 2,
+          eventSeq: phase === "run2_fresh" ? 1 : 2,
+          evictedThroughSeq: 0,
+          events: [makeEvent(phase === "run2_fresh" ? 1 : 2)],
+          hasMore: false,
+          nextBeforeSeq: null,
+          nextAfterSeq: phase === "run2_fresh" ? 1 : 2,
+          needsResync: false,
+        }),
+        getChanges: async () => ({
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [makeEvent(3)],
+          nextAfterSeq: 3,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: ["events"],
+          agentTitles: [
+            {
+              agentId: "agent-fe-1",
+              title: "[frontend] #3 Swarm: 优化看板真实名称",
+            },
+            {
+              agentId: "agent-be-1",
+              title: "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r3)",
+            },
+          ],
+        } as SwarmChangesOutput),
+        subscribeUpdates: (_input, onEvent) => {
+          onEventCb = onEvent;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+      },
+    });
+
+    const fireFirstTimer = (): void => {
+      const entry = timers.entries().next().value as
+        | [number, { fn: () => void; ms: number }]
+        | undefined;
+      if (!entry) return;
+      timers.delete(entry[0]);
+      entry[1].fn();
+    };
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-be-1"),
+      "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r2)",
+    );
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 1);
+
+    // Incremental delta merges new agent title and updates existing title
+    phase = "run1_delta";
+    emitEvent({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 3,
+      eventSeq: 3,
+      evictedThroughSeq: 0,
+      status: "active",
+      reason: "board",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 4,
+      totalReserved: 0,
+      updatedAtMs: 1_003,
+      requiresFullRefresh: false,
+    });
+    fireFirstTimer();
+    await flushMicrotasks();
+
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-be-1"),
+      "[backend] #2 Swarm: 修复 DT2W 7 项审查缺陷 (dt2w-r3)",
+    );
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-fe-1"),
+      "[frontend] #3 Swarm: 优化看板真实名称",
+    );
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 2);
+
+    // Switching to a new run clears stale run-1 titles and loads run-2 titles only
+    phase = "run2_fresh";
+    emitEvent({
+      rootCommanderId: "cmd-1",
+      runId: "run-2",
+      generation: 2,
+      revision: 1,
+      eventSeq: 1,
+      evictedThroughSeq: 0,
+      status: "active",
+      reason: "lifecycle",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 4,
+      totalReserved: 0,
+      updatedAtMs: 1_004,
+      requiresFullRefresh: false,
+    });
+    fireFirstTimer();
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().board?.runId, "run-2");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-be-1"), false);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-fe-1"), false);
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-new-1"),
+      "[frontend] #1 Swarm: 新运行前端卡片",
+    );
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 1);
+    ctrl.dispose();
+  });
+
+  it("v0.19.1 Wave 4B [P2-5 & P2-7]: guards agentTitlesById by revision, merges/deletes incrementally without wiping retained history, and handles authoritative vs non-authoritative full reloads & run switches", async () => {
+    const timers = new Map<number, { fn: () => void; ms: number }>();
+    let nextTimerId = 1;
+    let onEventCb: ((event: SwarmUpdatesEvent) => void) | null = null;
+    const emitEvent = (event: SwarmUpdatesEvent) => {
+      onEventCb?.(event);
+    };
+    const fireFirstTimer = () => {
+      const entry = timers.entries().next().value as
+        | [number, { fn: () => void; ms: number }]
+        | undefined;
+      assert.ok(entry, "expected a scheduled timer");
+      timers.delete(entry[0]);
+      entry[1].fn();
+    };
+    let phase:
+      | "initial"
+      | "stale_delta"
+      | "incremental_delta"
+      | "full_reload_timeout"
+      | "full_reload_authoritative"
+      | "full_reload_new_run" = "initial";
+
+    const historyEvent = makeEvent(1, {
+      kind: "message_posted",
+      actorAgentId: "agent-history",
+    });
+
+    const ctrl = new SwarmActivityController({
+      rootCommanderId: "cmd-1",
+      workspaceId: "ws-1",
+      coalesceDelayMs: 100,
+      catchupRetryDelaysMs: [250],
+      timers: {
+        setTimeout: (fn, ms) => {
+          const id = nextTimerId++;
+          timers.set(id, { fn, ms });
+          return id as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: (handle) => {
+          timers.delete(handle as unknown as number);
+        },
+      },
+      transport: {
+        subscribeUpdates: (_input, onEvent) => {
+          onEventCb = onEvent;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        getBoardDetail: async () => {
+          if (phase === "full_reload_timeout") {
+            return {
+              ok: true,
+              found: true,
+              board: {
+                ...makeBoard({
+                  runId: "run-1",
+                  generation: 1,
+                  revision: 9,
+                  eventSeq: 9,
+                }),
+                agentTitles: [],
+                agentTitlesAuthoritative: false,
+              } as WorkspaceSwarmBoardSummary,
+            };
+          }
+          if (phase === "full_reload_authoritative") {
+            return {
+              ok: true,
+              found: true,
+              board: {
+                ...makeBoard({
+                  runId: "run-1",
+                  generation: 1,
+                  revision: 10,
+                  eventSeq: 10,
+                }),
+                agentTitles: [
+                  { agentId: "agent-a", title: "[backend] Task A (v10)" },
+                ],
+                agentTitlesAuthoritative: true,
+              } as WorkspaceSwarmBoardSummary,
+            };
+          }
+          if (phase === "full_reload_new_run") {
+            return {
+              ok: true,
+              found: true,
+              board: {
+                ...makeBoard({
+                  runId: "run-2",
+                  generation: 2,
+                  revision: 1,
+                  eventSeq: 1,
+                }),
+                agentTitles: [
+                  { agentId: "agent-new", title: "[qa] Run 2 Agent" },
+                ],
+                agentTitlesAuthoritative: true,
+              } as WorkspaceSwarmBoardSummary,
+            };
+          }
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...makeBoard({
+                runId: "run-1",
+                generation: 1,
+                revision: 6,
+                eventSeq: 6,
+              }),
+              agentTitles: [
+                { agentId: "agent-a", title: "[backend] Task A (v6)" },
+                { agentId: "agent-b", title: "[frontend] Task B (v6)" },
+                { agentId: "agent-history", title: "[reviewer] Old Page Actor" },
+                { agentId: "agent-unused", title: "[qa] Stale Unreferenced" },
+              ],
+              agentTitlesAuthoritative: true,
+            } as WorkspaceSwarmBoardSummary,
+          };
+        },
+        getEvents: async () => ({
+          ok: true,
+          runId: phase === "full_reload_new_run" ? "run-2" : "run-1",
+          generation: phase === "full_reload_new_run" ? 2 : 1,
+          revision: phase === "full_reload_new_run" ? 1 : 6,
+          eventSeq: phase === "full_reload_new_run" ? 1 : 6,
+          evictedThroughSeq: 0,
+          events: phase === "full_reload_new_run" ? [] : [historyEvent],
+          hasMore: false,
+          nextBeforeSeq: null,
+          nextAfterSeq: phase === "full_reload_new_run" ? 1 : 6,
+          needsResync: false,
+        }),
+        getChanges: async () => {
+          if (phase === "stale_delta") {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 5, // older than current board revision 6!
+              eventSeq: 7,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 7,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["tasks"],
+              agentTitles: [
+                { agentId: "agent-a", title: "[backend] STALE v5 TITLE" },
+                { agentId: "agent-ghost", title: "Ghost v5" },
+              ],
+            } as SwarmChangesOutput;
+          }
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 7,
+            eventSeq: 8,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 8,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: ["tasks"],
+            agentTitlesAuthoritative: false,
+            agentTitles: [
+              { agentId: "agent-a", title: "[backend] Task A (v7)" },
+            ],
+            removedAgentTitleIds: ["agent-b"],
+          } as SwarmChangesOutput;
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-a"), "[backend] Task A (v6)");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-b"), "[frontend] Task B (v6)");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-history"), "[reviewer] Old Page Actor");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-unused"), "[qa] Stale Unreferenced");
+
+    // P2-5: Out-of-order stale revision 5 delta MUST NOT overwrite revision 6 titles
+    phase = "stale_delta";
+    emitEvent({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 6,
+      eventSeq: 7,
+      evictedThroughSeq: 0,
+      status: "active",
+      reason: "board",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 4,
+      totalReserved: 0,
+      updatedAtMs: 1_005,
+      requiresFullRefresh: false,
+    });
+    fireFirstTimer();
+    await flushMicrotasks();
+
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-a"),
+      "[backend] Task A (v6)",
+      "stale revision delta must not overwrite newer agentTitlesById",
+    );
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-ghost"), false);
+
+    // P2-7a: Incremental delta merges agent-a & deletes removedAgentTitleIds (agent-b),
+    // NEVER wiping retained older-page event actor title (agent-history)
+    phase = "incremental_delta";
+    emitEvent({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 7,
+      eventSeq: 8,
+      evictedThroughSeq: 0,
+      status: "active",
+      reason: "board",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 4,
+      totalReserved: 0,
+      updatedAtMs: 1_006,
+      requiresFullRefresh: false,
+    });
+    fireFirstTimer();
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-a"), "[backend] Task A (v7)");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-b"), false);
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-history"),
+      "[reviewer] Old Page Actor",
+      "incremental delta must not wipe titles of retained history events",
+    );
+
+    // P2-7b: Same-run full reload with agentTitlesAuthoritative: false (timeout) MUST NOT wipe cached titles
+    phase = "full_reload_timeout";
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().board?.revision, 9);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-a"), "[backend] Task A (v7)");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-history"), "[reviewer] Old Page Actor");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-unused"), "[qa] Stale Unreferenced");
+
+    // P2-7c: Same-run full reload with agentTitlesAuthoritative: true prunes unreferenced agent-unused
+    // while keeping agent-history (referenced by retained older events) and updating agent-a
+    phase = "full_reload_authoritative";
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().board?.revision, 10);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-a"), "[backend] Task A (v10)");
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("agent-history"),
+      "[reviewer] Old Page Actor",
+      "authoritative same-run reload must keep titles still referenced by retained events",
+    );
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.has("agent-unused"),
+      false,
+      "authoritative same-run reload must prune unreferenced stale titles",
+    );
+
+    // P2-7d: Switching to a different Run resets entire title map cleanly
+    phase = "full_reload_new_run";
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().board?.runId, "run-2");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 1);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-new"), "[qa] Run 2 Agent");
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-a"), false);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-history"), false);
+    ctrl.dispose();
+  });
 });

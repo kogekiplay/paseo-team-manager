@@ -8,7 +8,7 @@ import {
   buildCommanderPrompt, buildMemberCreateAgentParams, buildSubagentRolePrompt, resolveFreefallRoleTier, type DriftedSubagentPromptItem,
 } from "../prompt-builder.ts";
 import { applySessionMemberOverridesToPreset, createDefaultPresets } from "../settings.ts";
-import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../swarm-mode.ts";
+import { buildSwarmModeTogglePatch, MAX_SWARM_DATE_MS, resolveSwarmModeState } from "../swarm-mode.ts";
 
 const catalog = [
   { provider: "codex", label: "Codex", enabled: true, status: "ready" as const, defaultModeId: "full-access", modes: [{ id: "full-access", label: "Full Access" }], models: [{ id: "auto/gpt-6.2-sol", label: "Sol", isDefault: true, thinkingOptions: [{ id: "xhigh", label: "XHigh", isDefault: true }] }], controls: [{ type: "select" as const, key: "service_tier", label: "Speed", choices: [{ value: "default", label: "Default" }] }] },
@@ -42,6 +42,27 @@ test("the commander receives both kinds of ready sync plans without permission c
   assert.match(drift, /`create_agent` 参数 `{"provider":"codex\/auto\/gpt-6\.2-sol","settings":{}/);
   assert.doesNotMatch(drift, /"modeId"/);
   assert.doesNotMatch(buildCommanderPrompt({ preset }), /### 待自动同步的已有子智能体/);
+});
+
+test("fixed deadlines use the ordinary countdown and keep long countdowns inside the Swarm prompt budget", () => {
+  const [preset] = createDefaultPresets();
+  const nowMs = 1_800_000_000_000;
+  for (const concurrencyMode of ["multiplier", "target"] as const) {
+    const options = { nowMs, concurrencyMode, targetConcurrency: 128, multiplier: 16 };
+    const section = (fixedExpiresAt?: number) => {
+      const settings = buildSwarmModeTogglePatch(undefined, true, { ...options, fixedExpiresAt });
+      const prompt = buildCommanderPrompt({ preset, swarmMode: resolveSwarmModeState(settings, nowMs) });
+      return prompt.slice(prompt.indexOf("### Swarm"));
+    };
+    assert.equal(section(nowMs + 24 * 3_600_000), section());
+    for (const deadline of [nowMs + 10_000 * 60_000, MAX_SWARM_DATE_MS]) {
+      const [heading, banner, guidance] = section(deadline).split("\n");
+      assert.ok(banner.includes(`剩余约${Math.ceil((deadline - nowMs) / 60_000)}分钟`));
+      assert.ok((heading + "\n" + banner).length <= 240);
+      assert.equal(guidance, section().split("\n")[2]);
+      assert.ok(guidance.length <= 140);
+    }
+  }
 });
 
 test("commander marks active and on-demand session overrides without adding permission modes", () => {
@@ -84,7 +105,7 @@ test("the DevOps pool adds exactly 117 characters to the single-model Commander 
     const single = defaultCommander({ astraSupportsMax, withHelium: false }).prompt;
     const dual = defaultCommander({ astraSupportsMax }).prompt;
     assert.match(single, /未用可选字段省略勿传null/);
-    assert.equal(single.length, astraSupportsMax ? 2160 : 2061);
+    assert.equal(single.length, astraSupportsMax ? 2159 : 2100);
     assert.ok(single.length <= (astraSupportsMax ? 2160 : 2100), `Commander prompt grew to ${single.length} characters`);
     assert.match(single, /运维与部署.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"medium"/);
     assert.equal(dual.length - single.length, 117, `DevOps pool added ${dual.length - single.length} characters`);
@@ -143,6 +164,7 @@ test("a max-capable Astra gives the advisor independent settings and keeps its C
   assert.match(prompt, /后端开发.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"xhigh"/);
   assert.match(prompt, /架构顾问.*codex\/gpt-6\.3-astra.*"thinkingOptionId":"max".*\n  .*\n  - 候选 2：.*gemini-4-carbon.*"thinkingOptionId":"high"/);
   assert.doesNotMatch(prompt, /主模型参数同backend/);
+  assert.match(prompt, /架构顾问.*沿用backend主模型参数，settings仅改`\{"thinkingOptionId":"max"\}`/);
 });
 
 test("the Blender Commander separates core and on-demand roles, lookdev and art-director pools and scene write rules", () => {
@@ -232,9 +254,10 @@ test("seven dispatch rules preserve native tools, capacity, reuse, isolation, ca
   assert.match(capacity, /同角色跨模型\/worktree运行中（含initializing）\+本轮复用\+新建≤上限/);
   assert.match(capacity, /超额等回调.*忙时禁派无关任务/);
 
-  assert.match(reuse, /优先复用同提供方\/模型\/工作区idle.*每实例每批≤1项/);
-  assert.match(reuse, /in-sync优先.*update-in-place空闲先update_agent/);
-  assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿1:1克隆.*用户选权限模式/);
+  assert.match(reuse, /优先复用同提供方\/模型\/工作区idle.*每批各≤1项/);
+  assert.match(reuse, /in-sync优先.*update-in-place先同步设置。换任务改名/);
+  assert.match(reuse, /复用.*idle.*换任务改名.*update_agent\(agentId, name: "\[<roleId>\] 新任务简述"\).*同任务追问\/返工保留原标题/);
+  assert.match(reuse, /replace-provider按需新建.*交接摘要.*接管后归档旧会话.*勿克隆.*用户选权限模式/);
   assert.match(reuse, /同模型并行用主模型.*idle不占槽.*每角色仅留最新1个健康idle。/);
   assert.match(reuse, /多余\/已合入worktree\/closed用archive_agent。/);
   assert.match(reuse, /禁归档运行中.*下级指挥.*持桌面锁.*排队.*未合入worktree/);
@@ -418,7 +441,7 @@ test("the commander shares discovery guidance across core roles when the catalog
   for (const caller of ["antigravity", undefined]) {
     const { resolved } = resolvePresetMembers(preset, [], caller);
     const prompt = buildCommanderPrompt({ preset, resolvedMembers: resolved, cwd, workspaceId });
-    assert.equal(prompt.length, caller ? 1739 : 1720);
+    assert.equal(prompt.length, caller ? 1778 : 1759);
     assert.ok(prompt.length <= 1900, `Discovery prompt grew to ${prompt.length} characters`);
     const [core] = prompt.split("### 按需角色");
     assert.equal(core.match(/list_providers \/ list_models/g)?.length, 1);
@@ -531,16 +554,16 @@ test("the child reports completion through Paseo and never subscribes to the par
   assert.match(prompt, /不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。/);
 });
 
-test("disabled Swarm and Freefall produce consistent v0.16.0 prompt bytes across all host platforms", () => {
-  const hashes = ["226814109ae63d1d659b2330fcd3bf13d7d4e80dd245829969a6c85092b46d38",
-    "55b7004b8bbfd59dcbcce58dca2a8347b30d01247530e9072e0350ec71aaafe5"];
+test("disabled Swarm and Freefall produce consistent v0.19.1 prompt bytes across all host platforms", () => {
+  const hashes = ["eff69b50c0ce3e05962fc7788236c26d095957afff23ef4cfe3064c929b672ff",
+    "22e21f3fe14f12c56947d678a92578c480e51f962adf6211c1a2345a764ede38"];
   for (const [index, preset] of createDefaultPresets().entries()) {
     for (const hostPlatform of ["darwin", "win32", "linux", "other"] as const) {
       const args = { preset, hostPlatform, desktopQA: DEFAULT_DESKTOP_QA_SETTINGS, enableFreefallMcp: true };
       const commander = buildCommanderPrompt(args);
       const prompts = [commander, ...preset.members.map((member) => buildSubagentRolePrompt({ ...args, member }))];
       const serialized = JSON.stringify(prompts);
-      assert.equal(Buffer.byteLength(serialized), [10340, 11906][index]);
+      assert.equal(Buffer.byteLength(serialized), [10403, 11969][index]);
       assert.equal(createHash("sha256").update(serialized).digest("hex"), hashes[index], hostPlatform);
     }
   }

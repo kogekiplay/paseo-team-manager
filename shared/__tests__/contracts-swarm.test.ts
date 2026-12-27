@@ -3,7 +3,8 @@ import { test } from "node:test";
 import {
   ClaimFilesInputSchema, ClaimFilesOutputSchema, createSwarmWaitingRefResolver, decideSwarmBriefRpc,
   getSwarmChangesRpc, getSwarmEventsRpc, SendBackInputSchema, SetBriefInputSchema,
-  getWorkspaceBadgesSnapshotRpc, workspaceBadgesSubscription,
+  SWARM_AUTO_DISPATCH_REASON_CODES, swarmRuntimeStatusSubscription, WorkspaceTeamBadgeSchema,
+  getWorkspaceBadgesSnapshotRpc, workspaceBadgesSubscription, getSwarmRuntimeStatusRpc, WorkspaceSwarmAgentTitleSchema,
 } from "../contracts.ts";
 import {
   getRosterCallDetailRpc, getSwarmBoardDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
@@ -18,6 +19,46 @@ import {
   extractEmbeddedRosterOutput, ROSTER_TIMELINE_VERSION, RosterSnapshotSchema, RosterSwarmProgressSchema,
   RosterTimelineItemDataSchema, type RosterSwarmProgress,
 } from "../roster-timeline.ts";
+
+test("Swarm runtime status exposes only a bounded, timestamped fallback or rejection", () => {
+  const { name, input, output } = getSwarmRuntimeStatusRpc;
+  assert.equal(name, "team.swarm_runtime_status");
+  assert.equal(swarmRuntimeStatusSubscription.name, "team.swarm_runtime_status_updates");
+  assert.equal(swarmRuntimeStatusSubscription.input, input);
+  assert.equal(swarmRuntimeStatusSubscription.event, output);
+  assert.equal(new Set(SWARM_AUTO_DISPATCH_REASON_CODES).size, 12);
+  assert.deepEqual(input.parse({}), {});
+  assert.equal(input.safeParse({ serverId: "foreign" }).success, false);
+  assert.deepEqual(output.parse({ autoDispatchStatus: null }), { autoDispatchStatus: null });
+  const status = { outcome: "policy_rejected", reasonCode: "LAUNCH_POLICY_DRIFT", recordedAt: 8_640_000_000_000_000 };
+  assert.deepEqual(output.parse({ autoDispatchStatus: status }), { autoDispatchStatus: status });
+  for (const patch of [{ outcome: "manual" }, { detail: "private" }, { reasonCode: "unlisted arbitrary string" }, { reasonCode: "  " }, { reasonCode: "x".repeat(65) },
+    { recordedAt: 0 }, { recordedAt: 1.1 }, { recordedAt: status.recordedAt + 1 }]) {
+    assert.equal(output.safeParse({ autoDispatchStatus: { ...status, ...patch } }).success, false);
+  }
+});
+
+test("workspace badges permit legacy rows and require strictly ascending Root IDs", () => {
+  const badge = { workspaceId: "ws", running: 1, attention: 0, activeRuns: 1,
+    drainingRuns: 0, blockedTasks: 0, warnings: 0, errors: 0 };
+  assert.deepEqual(WorkspaceTeamBadgeSchema.parse(badge), badge);
+  for (const ids of [[], ["a", "z"], ["A", "a", "z"]]) {
+    assert.ok(WorkspaceTeamBadgeSchema.safeParse({ ...badge, swarmRootCommanderIds: ids }).success);
+  }
+  for (const ids of [["z", "a", "z"], ["a", "a"], ["z", "a"]]) {
+    assert.equal(WorkspaceTeamBadgeSchema.safeParse({ ...badge, swarmRootCommanderIds: ids }).success, false);
+  }
+});
+
+test("Swarm titles trim spaces but reject controls and line breaks even at the ends", () => {
+  const parse = (title: string) => WorkspaceSwarmAgentTitleSchema.safeParse({ agentId: "a", title });
+  assert.equal(parse("  Task  ").data?.title, "Task");
+  assert.equal(parse("x".repeat(160)).success, true);
+  for (const title of ["", "  ", "x".repeat(161), "x\n", "\rtext", "bad\u0000", "\ttext", "a\u001fb", "x\u007f",
+    "abc\u061c", "\u200eabc", "x\u2028y", "x\u2029y", "abc\u202e", "\u2068abc\u2069", "apiKey=private"]) {
+    assert.equal(parse(title).success, false, JSON.stringify(title));
+  }
+});
 
 const agent = {
   agentId: "child", title: null, roleId: "backend", presetId: "team", parentAgentId: "root",
@@ -218,6 +259,9 @@ test("full boards and incremental changes preserve optional collaboration summar
   assert.equal(getSwarmChangesRpc.output.parse({ ...changes, evictedThroughSeq: 1 }).evictedThroughSeq, 1);
   for (const [schema, legacy] of [[WorkspaceSwarmBoardSummarySchema, board], [getSwarmChangesRpc.output, changes]] as const) {
     assert.deepEqual(schema.parse(legacy), legacy);
+    const titles = { agentTitles: [], removedAgentTitleIds: ["child"], agentTitlesAuthoritative: false };
+    assert.deepEqual(schema.parse({ ...legacy, ...titles }), { ...legacy, ...titles });
+    assert.equal(schema.safeParse({ ...legacy, removedAgentTitleIds: Array(257).fill("id") }).success, false);
     for (const fields of [{ contracts, fileClaims }, { contracts: [], fileClaims: [] }, { contracts: [contract], fileClaims: [fileClaim] }]) {
       assert.deepEqual(schema.parse({ ...legacy, ...fields }), { ...legacy, ...fields });
     }
