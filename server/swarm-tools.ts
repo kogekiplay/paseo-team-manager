@@ -98,8 +98,20 @@ export const swarmPlanInputSchema = z.strictObject({
   .refine(({ fanout }) => !fanout || fanout.count === fanout.targets.length, "Target count mismatch");
 export type SwarmPlanToolInput = z.infer<typeof swarmPlanInputSchema>;
 
+// Some MCP hosts forward only text to the model, including on tool errors.
+function swarmResponse(summary: string, result: object) {
+  const singleLine = summary.replace(/[\r\n]+/g, " ").trim();
+  const json = JSON.stringify(result);
+  if (typeof json !== "string") throw new Error("Missing Swarm JSON payload");
+  const safePayload: unknown = JSON.parse(json);
+  if (!safePayload || typeof safePayload !== "object" || Array.isArray(safePayload) || !Object.keys(safePayload).length) {
+    throw new Error("Invalid Swarm JSON payload");
+  }
+  return { text: singleLine + "\n\n" + json, structuredContent: safePayload };
+}
+
 function failure(result: { ok: false; code: string }) {
-  return { isError: true, text: "蜂群操作失败 · " + result.code, structuredContent: result };
+  return { isError: true, ...swarmResponse("蜂群操作失败 · " + result.code, result) };
 }
 
 export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () => runtime.isReady()) {
@@ -115,7 +127,7 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
         if (!result.ok) return failure(result);
         const text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision +
           ("tasks" in result ? " · 可见任务 " + result.tasks.length + " · 消息 " + result.messages.length : "");
-        return { text, structuredContent: result };
+        return swarmResponse(text, result);
       } catch {
         return failure({ ok: false, code: "HOST_UNAVAILABLE" });
       }
@@ -136,13 +148,13 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
         const result = await runtime.planDispatch(paseo, agent, input, signal);
         if (!result.ok) return failure(result);
         if (result.replayed) {
-          return { text: "**蜂群计划** · 已处理该操作，返回现有预留状态。", structuredContent: result };
+          return swarmResponse("**蜂群计划** · 已处理该操作，返回现有预留状态。", result);
         }
         const text = "**蜂群计划** · 待派发 " + result.dispatches.length +
           " 项。按 dispatches 顺序执行。需要工作树时先调用 `create_workspace`，将返回的 workspaceId 填进 createAgentParams。" +
           "用 `create_agent` 创建，再把 $createdAgentId 替换为返回的 agentId 调用 `subscribe_agent`。" +
           "禁传 null。过期或已创建的任务跳过，勿重复预留。";
-        return { text, structuredContent: result };
+        return swarmResponse(text, result);
       } catch {
         return failure({ ok: false, code: "HOST_UNAVAILABLE" });
       }

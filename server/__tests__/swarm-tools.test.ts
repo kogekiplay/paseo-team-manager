@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -7,13 +7,14 @@ import { z } from "zod";
 import * as contracts from "../../shared/contracts.ts";
 import { BusinessProgressRecordSchema } from "../../shared/freefall-progress.ts";
 import { WindowFeaturesSchema, WorkflowTargetSchema, WorkflowValueRefSchema } from "../../shared/freefall-workflow.ts";
-import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
+import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS } from "../../shared/settings.ts";
 import { SwarmReservationTicketSchema } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
-import { SWARM_LABEL_KEYS } from "../../shared/swarm-scope.ts";
+import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import { SwarmWatchdogWarningSchema } from "../../shared/swarm-watchdog.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
+import { consistentSwarmMarkers, resolveSwarmBinding, SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL, type SwarmCreateRequest } from "../hooks.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import { createPaseoCliSessionTitleWriter } from "../session-title.ts";
 import { SwarmRuntimeService, type SwarmBoardActionResult, type SwarmDispatch, type SwarmPlanResult } from "../swarm-runtime.ts";
@@ -45,16 +46,32 @@ const nativeCreateParams = z.strictObject({
   }).optional(),
 });
 
-async function setup(t: TestContext) {
+// create_agent accepts provider/model. The SDK hooks receive just the provider.
+function hookProvider(spec: SwarmDispatch) {
+  return spec.createAgentParams.provider.split("/", 1)[0];
+}
+
+function textPayload(text: string | undefined): SwarmPlanResult | SwarmBoardActionResult {
+  assert.ok(text);
+  const [summary, json, ...extra] = text.split("\n\n");
+  assert.ok(summary && !/[\r\n]/.test(summary));
+  assert.ok(json, "missing JSON after the Swarm summary");
+  assert.deepEqual(extra, []);
+  return JSON.parse(json);
+}
+
+async function setup(t: TestContext, targetConcurrency?: number) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-tools-"));
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const settings = {
     ...DEFAULT_TEAM_SETTINGS,
     presets: [{ ...preset, members: preset.members.map(item => ({ ...item, provider: "codex", model: "main" })) }],
-    swarmMode: buildSwarmModeTogglePatch(undefined, true, { durationHours: null, maxDepth: 2 }),
+    swarmMode: buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: null, maxDepth: 2, ...(targetConcurrency && { concurrencyMode: "target", targetConcurrency }),
+    }),
   };
   const rows: Agent[] = [commander];
-  const host = { ready: true, error: false };
+  const host = { ready: true, error: false, now: Date.now() };
   const branches = new Map<string, string>();
   const paseo = { workspaces: { ref: (id: string) => ({ refresh: async () => ({
     id, workspaceKind: "worktree", branch: branches.get(id), parentWorkspaceId: commander.workspaceId,
@@ -67,10 +84,11 @@ async function setup(t: TestContext) {
       return { entries: rows.map(agent => ({ agent })) };
     },
   } } as unknown as HostPaseoApi;
-  const runtime = new SwarmRuntimeService({
-    directory, homeDir: "/home/test", isReady: () => host.ready, getSettings: () => settings,
+  const options = {
+    directory, homeDir: "/home/test", isReady: () => host.ready, getSettings: () => settings, now: () => host.now,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], appendSystemPrompt: true, limited: false, reasons: [] }),
-  });
+  };
+  const runtime = new SwarmRuntimeService(options);
   t.after(async () => {
     await runtime.dispose();
     await rm(directory, { recursive: true, force: true });
@@ -78,14 +96,29 @@ async function setup(t: TestContext) {
   const boardTool = createSwarmBoardTool(runtime);
   const planTool = createSwarmPlanTool(runtime);
   const context = (agent: Agent): Context => ({ agent, paseo, notifications, signal: new AbortController().signal });
-  const execute = (tool: Tool, input: unknown, caller: Agent = commander) => tool.execute(input, context(caller));
+  async function execute(tool: Tool, input: unknown, caller: Agent = commander) {
+    const result = await tool.execute(input, context(caller));
+    // The simulated host below only gets text. Check the structured object before any host conversion.
+    assert.ok(result.text);
+    assert.deepEqual(result.structuredContent, textPayload(result.text));
+    const [summary] = result.text.split("\n\n", 1);
+    assert.equal(result.text, summary + "\n\n" + JSON.stringify(result.structuredContent));
+    assert.doesNotMatch(result.text, /swarm-create-nonce|createNonce|private host stack|\/path\/to\/private/);
+    return result;
+  }
   async function perform(tool: Tool, input: unknown, caller: Agent) {
     const result = await execute(tool, input, caller);
     assert.ok(result.text);
     assert.ok(!result.isError, result.text);
     assert.ok(result.text.includes("**"));
-    if (tool === planTool) assert.match(result.text, /create_workspace.*create_agent.*subscribe_agent.*null/);
-    return result.structuredContent;
+    const payload = textPayload(result.text);
+    assert.ok(payload.ok);
+    if (tool === planTool) {
+      assert.ok("dispatches" in payload);
+      if (payload.replayed) assert.match(result.text, /^\*\*蜂群计划\*\* · 已处理该操作，返回现有预留状态。\n\n/);
+      else assert.match(result.text, /create_workspace.*create_agent.*subscribe_agent.*null/);
+    }
+    return payload;
   }
   async function dispatch(caller: Agent, input: unknown) {
     return await perform(planTool, input, caller) as Extract<SwarmPlanResult, { ok: true }>;
@@ -93,22 +126,31 @@ async function setup(t: TestContext) {
   async function board(caller: Agent, input: unknown) {
     return await perform(boardTool, input, caller) as Extract<SwarmBoardActionResult, { ok: true }>;
   }
+  async function failure(tool: Tool, input: unknown, caller: Agent = commander) {
+    const result = await execute(tool, input, caller);
+    assert.equal(result.isError, true);
+    const payload = textPayload(result.text);
+    assert.ok(!payload.ok);
+    assert.equal(result.text?.split("\n\n")[0], "蜂群操作失败 · " + payload.code);
+    return payload;
+  }
   async function createAgent(parent: Agent, spec: SwarmDispatch, id: string) {
     const { createAgentParams, taskId, reservationId, subscribeAgentParams, expiresAtMs } = spec;
     assert.doesNotMatch(JSON.stringify(spec), /:null\b/);
     assert.equal(Object.hasOwn(createAgentParams, "metadata"), false);
-    nativeCreateParams.parse(createAgentParams);
     assert.ok(createAgentParams.title.length <= 60);
     assert.ok(createAgentParams.initialPrompt.length <= 1500);
     assert.equal(createAgentParams.labels[SWARM_LABEL_KEYS.taskId], taskId);
     assert.equal(createAgentParams.labels[SWARM_LABEL_KEYS.dispatchId], reservationId);
-    assert.ok(expiresAtMs > Date.now());
+    assert.ok(expiresAtMs > host.now);
     assert.equal(subscribeAgentParams.agentId, "$createdAgentId");
-    const workspaceId = spec.kind === "worktree" ? "tree-" + id : parent.workspaceId!;
+    const params = nativeCreateParams.parse(spec.kind === "worktree"
+      ? { ...createAgentParams, workspaceId: "tree-" + id } : createAgentParams);
+    const workspaceId = params.workspaceId ?? parent.workspaceId!;
     if (spec.kind === "worktree") branches.set(workspaceId, spec.createWorkspaceParams.branchName);
     const row = {
-      id, parentAgentId: parent.id, status: "running" as const, labels: createAgentParams.labels, provider: "codex",
-      workspaceId, metadata: {}, title: createAgentParams.title, background: false, cwd: commander.cwd,
+      id, parentAgentId: parent.id, status: "running" as const, labels: params.labels, provider: hookProvider(spec),
+      workspaceId, metadata: {}, title: params.title, background: false, cwd: commander.cwd,
     };
     rows.push(row);
     await runtime.onAgentCreated(paseo, row);
@@ -118,8 +160,261 @@ async function setup(t: TestContext) {
     assert.ok(opened.authorized);
     return row;
   }
-  return { runtime, planTool, boardTool, board, dispatch, execute, createAgent, host };
+  return { runtime, options, planTool, boardTool, board, dispatch, execute, failure, createAgent, host, paseo, rows };
 }
+
+test("a text-only MCP host can dispatch, subscribe, retry and complete a worktree task using JSON receipts", async t => {
+  const { planTool, boardTool, dispatch, board, failure, createAgent, rows, host } = await setup(t, 1);
+  const input = { operationId: "start", tasks: [{
+    ...task, isolation: "worktree", branchName: "swarm/api", baseBranch: "main", taskId: "api",
+  }] };
+  const first = await dispatch(commander, input);
+  assert.equal(first.replayed, false);
+  assert.equal(first.authoritativeCapacity.totalReserved, 1);
+  const [spec] = first.dispatches;
+  assert.equal(spec.kind, "worktree");
+  assert.deepEqual(spec.createWorkspaceParams, { isolation: "worktree", branchName: "swarm/api", baseBranch: "refs/heads/main" });
+  assert.partialDeepStrictEqual(await failure(planTool, plan), {
+    code: "CAPACITY_EXCEEDED", authoritativeCapacity: first.authoritativeCapacity,
+  });
+
+  const created = await createAgent(commander, spec, "worker");
+  const subscribeAgent = ({ agentId }: SwarmDispatch["subscribeAgentParams"]) => rows.find(row => row.id === agentId);
+  const worker = subscribeAgent({ agentId: spec.subscribeAgentParams.agentId.replace("$createdAgentId", created.id) });
+  assert.ok(worker);
+  assert.equal(worker.id, created.id);
+  const replay = await dispatch(commander, input);
+  assert.partialDeepStrictEqual(replay, {
+    replayed: true, tasks: [{ taskId: spec.taskId }], authoritativeCapacity: { totalReserved: 0 },
+    existingReservations: [{ dispatchId: spec.dispatchId, status: "bound", boundAgentId: worker.id }],
+  });
+  assert.deepEqual(replay.dispatches, []);
+
+  const view = await board(worker, { action: "read" });
+  assert.ok("tasks" in view);
+  const [{ taskId, version }] = view.tasks;
+  assert.equal(taskId, first.tasks[0].taskId);
+  const claim = { action: "claim", operationId: "claim", taskId, expectedVersion: version };
+  const claimed = await board(worker, claim);
+  assert.ok("taskVersion" in claimed);
+  const stale = await failure(boardTool, { ...claim, operationId: "stale" }, worker);
+  assert.equal(stale.code, "VERSION_CONFLICT");
+  assert.ok("latestTask" in stale && stale.latestTask);
+  assert.equal(stale.latestTask.version, claimed.taskVersion);
+  assert.equal(stale.latestTask.ownerAgentId, worker.id);
+  const progress = await board(worker, {
+    action: "update", operationId: "start-work", taskId, expectedVersion: stale.latestTask.version, status: "in_progress",
+  });
+  assert.ok("taskVersion" in progress);
+  const contractValue = "GET /api\n\n```json\n{\"ok\":true}\n```";
+  const posted = await board(worker, {
+    action: "post", operationId: "publish", taskId, expectedVersion: progress.taskVersion,
+    messageKind: "contract", contractKey: "api-route", contractValue,
+  });
+  assert.ok("messageId" in posted);
+  const review = await board(commander, { action: "read" });
+  assert.ok("contracts" in review);
+  assert.equal(review.messages[0].messageId, posted.messageId);
+  assert.equal(review.contracts[0].body, contractValue);
+  await board(commander, {
+    action: "resolve", operationId: "accept", resolution: "accept_contract",
+    contractKey: review.contracts[0].contractKey, expectedVersion: review.contracts[0].version,
+  });
+  const done = await board(worker, {
+    action: "update", operationId: "finish", taskId, status: "done", expectedVersion: progress.taskVersion, evidence: "Tests pass",
+  });
+  const complete = await board(commander, { action: "complete_run", operationId: "end", expectedVersion: done.revision });
+  assert.equal(complete.status, "completed");
+  host.ready = false;
+  assert.deepEqual(await failure(planTool, plan), { ok: false, code: "SWARM_INACTIVE" });
+  assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "SWARM_INACTIVE" });
+});
+
+test("a text-only host receives the replacement run after reset_corrupted", async t => {
+  const { runtime, options, dispatch, execute } = await setup(t);
+  const original = await dispatch(commander, plan);
+  await runtime.dispose();
+  const [snapshot] = await readdir(options.directory);
+  await writeFile(join(options.directory, snapshot), "{broken");
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  const result = await execute(createSwarmBoardTool(cold), {
+    action: "reset_corrupted", operationId: "restore", expectedVersion: 0,
+  });
+  const restored = textPayload(result.text);
+  assert.ok(restored.ok);
+  assert.equal(restored.status, "active");
+  assert.notEqual(restored.runId, original.runId);
+});
+
+test("serialization errors return a safe text-only HOST_UNAVAILABLE response", async t => {
+  const { runtime, planTool, boardTool, failure } = await setup(t);
+  const toJSON = () => { throw new Error("private host stack /path/to/private/key"); };
+  t.mock.method(runtime, "planDispatch", async () => ({ ok: false, code: "VERSION_CONFLICT", toJSON }));
+  t.mock.method(runtime, "executeBoardAction", async () => ({ ok: true, revision: 1, status: "active", toJSON }));
+  assert.deepEqual(await failure(planTool, plan), { ok: false, code: "HOST_UNAVAILABLE" });
+  assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "HOST_UNAVAILABLE" });
+});
+
+test("Swarm receipts reject missing or non-object JSON payloads", async t => {
+  const { runtime, boardTool, failure } = await setup(t);
+  for (const value of [undefined, null, false, 1, "active", [], {}]) {
+    const stub = t.mock.method(runtime, "executeBoardAction", async () => ({
+      ok: true, revision: 1, status: "active", toJSON() { return value; },
+    }));
+    assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "HOST_UNAVAILABLE" });
+    stub.mock.restore();
+  }
+});
+
+test("Swarm receipts share normalized JSON values and keep multiline status out of the separator", async t => {
+  const { runtime, boardTool, execute } = await setup(t);
+  const status = "active\n\nwith\r\ndetails";
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, revision: 1, status, score: NaN, values: [undefined, 1], omitted: undefined,
+  }));
+  const result = await execute(boardTool, { action: "read" });
+  assert.match(result.text!, /^\*\*蜂群黑板\*\* · active with details · 修订 1\n\n/);
+  assert.deepEqual(result.structuredContent, { ok: true, revision: 1, status, score: null, values: [null, 1] });
+});
+
+test("Swarm aliases use the same label and Lead semantics as their readers", () => {
+  const { taskId, lead } = SWARM_LABEL_KEYS;
+  const { role, preset } = LABEL_KEYS;
+  assert.ok(consistentSwarmMarkers({ labels: { [role]: " BACKEND ", [JSON.stringify(role)]: "backend" } }));
+  // Only the runtime ticket checks the metadata role against the task.
+  assert.ok(consistentSwarmMarkers({ labels: { [role]: "backend" }, metadata: { [METADATA_KEYS.roleId]: "frontend" } }));
+  assert.ok(consistentSwarmMarkers({ labels: { [taskId]: "  ", [JSON.stringify(taskId)]: "t1" }, metadata: { [taskId]: "t1" } }));
+  assert.ok(consistentSwarmMarkers({ labels: { [preset]: "default-fullstack" }, metadata: { [preset]: "unrelated" } }));
+  for (const [label, alias, flag] of [["TRUE", "1", true], ["false", "0", false]] as const) {
+    const labels = { [lead]: label, [JSON.stringify(lead)]: alias };
+    assert.ok(consistentSwarmMarkers({ labels, metadata: { [lead]: flag } }));
+    assert.equal(consistentSwarmMarkers({ labels, metadata: { [lead]: !flag } }), false);
+  }
+});
+
+test("SDK creation accepts empty aliases and unrelated preset metadata, then opens with a case-only role change", async t => {
+  const { runtime, dispatch, paseo, rows } = await setup(t);
+  const { dispatches: [spec] } = await dispatch(commander, {
+    ...plan, tasks: [{ ...task, taskId: "t1", allowLeadSpawn: true }],
+  });
+  const { labels, title } = spec.createAgentParams;
+  const provider = hookProvider(spec);
+  const created = await runtime.authorizeCreateBefore(paseo, {
+    config: { provider, cwd: commander.cwd }, parentAgentId: commander.id, workspaceId: commander.workspaceId,
+    labels: {
+      ...labels, [JSON.stringify(LABEL_KEYS.role)]: "backend",
+      [SWARM_LABEL_KEYS.taskId]: "  ", [JSON.stringify(SWARM_LABEL_KEYS.taskId)]: spec.taskId,
+      [JSON.stringify(SWARM_LABEL_KEYS.lead)]: "TRUE",
+    },
+    metadata: { [METADATA_KEYS.roleId]: "backend", [LABEL_KEYS.preset]: "unrelated", [SWARM_LABEL_KEYS.lead]: true },
+  });
+  assert.ok(created.metadata?.[SWARM_METADATA_KEYS.createNonce]);
+  const agent: Agent = {
+    ...commander, id: "lead", parentAgentId: commander.id, status: "running", provider, title,
+    labels: { ...created.labels, [LABEL_KEYS.role]: "BACKEND" }, metadata: created.metadata,
+  };
+  rows.push(agent);
+  const open = (metadata: Agent["metadata"]) => runtime.authorizeOpenBefore(paseo, {
+    ...agent, metadata, agentId: agent.id, purpose: "interactive", reason: "create",
+  }, { root: commander, parent: commander, maxDepth: 2 });
+  assert.equal((await open({ ...created.metadata, [METADATA_KEYS.roleId]: "frontend" })).authorized, false);
+  assert.equal((await open({ ...created.metadata, [JSON.stringify(SWARM_METADATA_KEYS.createNonce)]: "fake" })).authorized, false);
+  assert.ok((await open(created.metadata)).authorized);
+});
+
+test("quoted dotted labels bind an SDK Lead through create, open and board access past the reservation deadline", async t => {
+  const { runtime, dispatch, board, rows, paseo, host } = await setup(t);
+  const input = { ...plan, tasks: [{ ...task, allowLeadSpawn: true }] };
+  const { dispatches: [spec] } = await dispatch(commander, input);
+  const { labels, title } = spec.createAgentParams;
+  const provider = hookProvider(spec);
+  const quoted = Object.fromEntries(Object.entries(labels).map(([key, value]) => [JSON.stringify(key), value]));
+  for (const key of [LABEL_KEYS.role, LABEL_KEYS.preset, ...Object.values(SWARM_LABEL_KEYS), SWARM_ROOT_LABEL, SWARM_GENERATION_LABEL]) {
+    assert.ok(quoted[JSON.stringify(key)], key);
+  }
+  const created = await runtime.authorizeCreateBefore(paseo, {
+    config: { provider, cwd: commander.cwd }, parentAgentId: commander.id, workspaceId: commander.workspaceId,
+    labels: quoted, metadata: {},
+  });
+  assert.ok(created.metadata);
+  const nonce = created.metadata[SWARM_METADATA_KEYS.createNonce];
+  assert.ok(typeof nonce === "string" && nonce);
+  assert.deepEqual(created.labels, quoted);
+  const agent: Agent = {
+    ...commander, id: "lead", parentAgentId: commander.id, status: "running", provider, title,
+    labels: created.labels, metadata: created.metadata,
+  };
+  rows.push(agent);
+  const opened = await runtime.authorizeOpenBefore(paseo, {
+    ...agent, agentId: agent.id, purpose: "interactive", reason: "create",
+  }, { root: commander, parent: commander, maxDepth: 2 });
+  assert.ok(opened.authorized);
+  const state = runtime.getRootRunSnapshot("local", commander.id);
+  assert.ok(state);
+  const directory = new Map(rows.map(row => [row.id, row]));
+  assert.partialDeepStrictEqual(resolveSwarmBinding(state, agent.id, directory, 2), {
+    roleKind: "lead", task: { taskId: spec.taskId },
+  });
+  const conflicting = {
+    ...agent,
+    labels: { ...quoted, [SWARM_LABEL_KEYS.taskId]: spec.taskId, [JSON.stringify(SWARM_LABEL_KEYS.taskId)]: "other" },
+  };
+  assert.equal(resolveSwarmBinding(state, agent.id, new Map(directory).set(agent.id, conflicting), 2), undefined);
+  const view = await board(agent, { action: "read" });
+  assert.ok("tasks" in view);
+  await board(agent, { action: "claim", operationId: "claim", taskId: spec.taskId, expectedVersion: view.tasks[0].version });
+  host.now = spec.expiresAtMs + 1;
+  const summary = await runtime.getWorkspaceBoardSummary(paseo, commander.id);
+  assert.ok(summary);
+  assert.equal(summary.watchdog.warnings.some(warning => warning.kind === "reservation_timeout"), false);
+  const replay = await dispatch(commander, input);
+  assert.partialDeepStrictEqual(replay.existingReservations, [{ status: "bound", boundAgentId: agent.id }]);
+  assert.ok(!JSON.stringify([view, replay]).includes(nonce));
+});
+
+test("conflicting quoted aliases and forged nonces are stripped before create and rejected at open", async t => {
+  const { runtime, dispatch, paseo } = await setup(t);
+  const { dispatches: [spec] } = await dispatch(commander, plan);
+  const { labels } = spec.createAgentParams;
+  const nonce = JSON.stringify(SWARM_METADATA_KEYS.createNonce);
+  const run = JSON.stringify(SWARM_LABEL_KEYS.runId);
+  const request = {
+    config: { provider: hookProvider(spec), cwd: commander.cwd }, parentAgentId: commander.id, workspaceId: commander.workspaceId,
+    labels: { ...labels, keep: "yes" }, metadata: { keep: "yes" },
+  };
+  const isolated = await runtime.authorizeCreateBefore(paseo, { ...request, labels: { [nonce]: "fake" } });
+  assert.deepEqual(isolated.labels, {});
+  const conflicts: Pick<SwarmCreateRequest, "labels" | "metadata">[] = [
+    { labels: { [nonce]: "fake" } }, { metadata: { [nonce]: "fake" } },
+    { labels: { [nonce]: "" } }, { labels: { [SWARM_METADATA_KEYS.createNonce]: " " } }, { metadata: { [nonce]: "" } },
+    { labels: { [run]: "wrong" } }, { metadata: { [run]: "wrong" } },
+    { labels: { [JSON.stringify(LABEL_KEYS.role)]: "frontend" } }, { metadata: { [METADATA_KEYS.roleId]: "frontend" } },
+    { labels: { [JSON.stringify(SWARM_LABEL_KEYS.taskId)]: "other" } },
+    { labels: { [SWARM_LABEL_KEYS.lead]: "false", [JSON.stringify(SWARM_LABEL_KEYS.lead)]: "true" } },
+    { labels: { [JSON.stringify(LABEL_KEYS.preset)]: "another-preset" } },
+    { labels: { [JSON.stringify(SWARM_LABEL_KEYS.dispatchId)]: "wrong" } },
+  ];
+  for (const patch of conflicts) {
+    const mixed = { labels: { ...request.labels, ...patch.labels }, metadata: { ...request.metadata, ...patch.metadata } };
+    const stripped = await runtime.authorizeCreateBefore(paseo, { ...request, ...mixed });
+    assert.equal(stripped.labels?.keep, "yes");
+    assert.equal(stripped.labels?.[LABEL_KEYS.role], task.roleId);
+    assert.equal(stripped.metadata?.keep, "yes");
+    assert.doesNotMatch(JSON.stringify(stripped), /paseo-team-manager\.swarm-/);
+    const opened = await runtime.authorizeOpenBefore(paseo, {
+      ...commander, ...mixed, agentId: "worker", parentAgentId: commander.id, purpose: "interactive", reason: "create",
+    }, { root: commander, parent: commander, maxDepth: 2 });
+    assert.equal(opened.authorized, false);
+  }
+  const state = runtime.getRootRunSnapshot("local", commander.id);
+  assert.ok(state);
+  assert.equal(state.reservations[0].consumedAtMs, undefined);
+  const valid = await runtime.authorizeCreateBefore(paseo, {
+    ...request, labels: { ...request.labels, [run]: labels[SWARM_LABEL_KEYS.runId] },
+  });
+  assert.ok(valid.metadata?.[SWARM_METADATA_KEYS.createNonce]);
+});
 
 test("the plan tool returns only ticket status when retrying an executed operation", async t => {
   const { planTool, execute, dispatch, createAgent } = await setup(t);

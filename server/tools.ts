@@ -35,7 +35,7 @@ import type { SwarmRuntimeService } from "./swarm-runtime.ts";
 import type { SwarmRootRuntimeState } from "./swarm-store.ts";
 import {
   AUTO_PROVIDER, computeMemberConfigFingerprint, FeatureValueSchema, formatProviderModel, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL,
-  parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamSettingsValues,
+  parseSessionMemberOverrides, SessionMemberOverrideSchema, type SessionMemberOverridesMap, type TeamMember, type TeamPreset, type TeamSettingsValues,
 } from "../shared/settings.ts";
 import { asCatalogRead, sameSwarmSnapshot, sessionModeKey, swarmServerId, type CatalogSnapshotInput, type SessionRuntime } from "./hooks.ts";
 import type { ProviderCatalogCache, ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
@@ -958,6 +958,7 @@ async function buildRosterResult(
         `黑板${swarmProgress.status === "draining" ? "（排空中）" : ""}：完成 ${swarmProgress.doneTasks}/${swarmProgress.totalTasks}` +
         `，进行中 ${swarmProgress.activeTasks}，阻塞 ${swarmProgress.blockedTasks}，预留 ${swarmProgress.reservedCount}` +
         `，告警 ${swarmProgress.warningCount + swarmProgress.errorCount}，权威可用槽位 ${authoritative?.totalAvailableSlots ?? "未知"}。`,
+        `swarmProgress ${JSON.stringify(swarmProgress)}`,
       ] : []),
       "",
     ] : []),
@@ -1338,6 +1339,14 @@ export async function clearCommanderSessionOverrides(
   }).catch((error: unknown) => fail(`无法清除会话成员模型覆盖。${error instanceof Error ? error.message : String(error)}`));
 }
 
+function formatSavedModelOverride(roleId: string, preset: TeamPreset) {
+  // The updated preset includes the matching slot's mode before any temporary Swarm provider override.
+  const member = preset.members.find(item => item.roleId.toLowerCase() === roleId)!;
+  const { settings } = buildMemberCreateAgentParams(member, preset.id);
+  const saved = { provider: formatProviderModel(member.provider, member.model), ...settings };
+  return `已保存 \`${roleId}\` 的会话模型覆盖 \`${JSON.stringify(saved)}\`。`;
+}
+
 export function createUpdateMemberModelTool(
   getSettings: () => TeamSettingsValues,
   homeDir: string,
@@ -1415,7 +1424,8 @@ export function createUpdateMemberModelTool(
       });
       return {
         text: [
-          clearAll ? "已清除当前指挥会话的全部成员模型覆盖。" : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : `已保存 \`${roleId}\` 的会话模型覆盖。`,
+          clearAll ? "已清除当前指挥会话的全部成员模型覆盖。"
+            : clear ? `已清除 \`${roleId}\` 的会话覆盖。` : formatSavedModelOverride(roleId, preset),
           "", "### 子智能体同步计划", "", ...formatTeamAgents(listing),
         ].join("\n"),
         structuredContent: {

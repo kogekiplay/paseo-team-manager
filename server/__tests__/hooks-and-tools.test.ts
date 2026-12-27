@@ -738,7 +738,9 @@ test("team_update_member_model saves the requested model while reporting the tem
     durationHours: null, providers: ["codex"], providerPolicy: "override",
   });
   const fixture = setupSyncTools({ ...settings, swarmMode });
-  const result = readSyncResult(await fixture.update({ roleId: "backend", provider: "claude/claude-sonnet" }));
+  const response = await fixture.update({ roleId: "backend", provider: "claude/claude-sonnet" });
+  const result = readSyncResult(response);
+  assert.match(response.text!.split("\n")[0], /claude\/claude-sonnet/);
   assert.equal(result.sessionMemberOverrides.backend.provider, "claude");
   assert.partialDeepStrictEqual(result.resolvedMembers[0], {
     overriddenInSession: true, configuredProvider: "claude", provider: "codex", model: "auto/gpt-6.2-sol",
@@ -841,8 +843,10 @@ test("only an exact preset slot contributes a mode and all sync plans leave perm
   const [preset] = createDefaultPresets();
   preset.members[0] = { ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access" };
   const fixture = setupSyncTools(parseTeamSettings({ presets: [preset] }));
-  const exact = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex", model: "auto/gpt-6.2-sol" }));
+  const response = await fixture.update({ roleId: "backend", provider: "codex", model: "auto/gpt-6.2-sol" });
+  const exact = readSyncResult(response);
   assert.equal(exact.resolvedMembers[0].modeId, "full-access");
+  assert.match(response.text!.split("\n")[0], /codex\/auto\/gpt-6\.2-sol.*modeId.*full-access/);
   const same = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex", model: "gpt-5.4" }));
   assert.equal(same.resolvedMembers[0].modeId, "");
   assert.deepEqual(same.affectedAgents[0].updateAgentParams, { agentId: "child", settings: { model: "gpt-5.4", thinkingOptionId: null } });
@@ -983,10 +987,17 @@ test("invalid selections, mode input, disabled scope and child callers cannot wr
 test("saved updates still succeed when the agent listing is unavailable", async () => {
   const fixture = setupSyncTools();
   fixture.failListing();
-  const result = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex/gpt-5.4" }));
+  const response = await fixture.update({
+    roleId: "backend", provider: "CODEX/gpt-5.4", thinkingOptionId: "high", features: { trace: false },
+  });
+  const result = readSyncResult(response);
   assert.equal(result.sessionMemberOverrides.backend.model, "gpt-5.4");
   assert.deepEqual(result.affectedAgents, []);
   assert.equal(result.agentListError, "agent-list-unavailable");
+  const confirmation = response.text!.split("\n")[0];
+  assert.match(confirmation, /已保存.*backend.*codex\/gpt-5\.4.*thinkingOptionId.*high.*features.*trace.*false/);
+  assert.doesNotMatch(confirmation, /baseFingerprint|updatedAt/);
+  assert.match(response.text!, /读取子智能体列表失败/);
 });
 
 test("a live roster does not reuse an outdated tool-context override after host metadata is cleared", async () => {
@@ -1627,6 +1638,7 @@ test("team_get_roster records compact board progress and authoritative slots and
   const context = { agent, paseo, notifications, signal: new AbortController().signal };
   const baseline = await createRosterTool(() => values, homeDir, catalog).execute({}, context);
   assert.deepEqual(await roster.execute({}, context), baseline);
+  assert.doesNotMatch(baseline.text!, /swarmProgress|runId|revision/);
   assert.equal(Object.hasOwn(snapshots[0], "swarmProgress"), false);
   values = { ...configured, swarmMode: buildSwarmModeTogglePatch(undefined, true, {
     durationHours: null, concurrencyMode: "target", targetConcurrency: 4,
@@ -1646,6 +1658,10 @@ test("team_get_roster records compact board progress and authoritative slots and
   });
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot?.swarmProgress, snapshots[1].swarmProgress);
   assert.match(result.text!, /黑板.*完成 0\/1.*预留 1.*权威可用槽位 3/);
+  const progress = snapshots[1].swarmProgress!;
+  for (const key of ["runId", "revision", "pendingTasks", "failedTasks", "leadCount", "helperCount", "bottleneckReason"] as const) {
+    assert.ok(result.text!.includes(JSON.stringify(key) + ":" + JSON.stringify(progress[key])), key);
+  }
   assert.doesNotMatch(result.text!, /private work/);
   const timed = buildSwarmModeTogglePatch(undefined, true, {
     durationHours: 24, concurrencyMode: "multiplier", multiplier: 2,

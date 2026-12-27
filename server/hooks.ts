@@ -96,14 +96,46 @@ export type SwarmCreateRequest = PluginHookRequests["agent.create.before"] & {
 export const SWARM_ROOT_LABEL = PLUGIN_ID + ".swarm-root-commander-id";
 export const SWARM_GENERATION_LABEL = PLUGIN_ID + ".swarm-generation";
 
-const swarmIdentityKeys = [...Object.values(SWARM_LABEL_KEYS), SWARM_ROOT_LABEL, SWARM_GENERATION_LABEL];
+const swarmIdentityKeys = new Set<string>([
+  ...Object.values(SWARM_LABEL_KEYS), SWARM_ROOT_LABEL, SWARM_GENERATION_LABEL,
+]);
+// Role and preset aliases must agree within labels. The ticket checks the metadata role separately.
+const swarmLabelKeys = new Set([...swarmIdentityKeys, LABEL_KEYS.role, LABEL_KEYS.preset]);
+
+// Match readLabelValue's quoted keys, but check every alias before trusting its preferred value.
+function swarmIdentityKey(raw: string) {
+  let key = raw.trim();
+  while (key.length >= 2 && (key[0] === '"' || key[0] === "'") && key.at(-1) === key[0]) {
+    key = key.slice(1, -1);
+  }
+  return key;
+}
 
 export function consistentSwarmMarkers({ labels, metadata }: Pick<SwarmScopeAgentRecord, "labels" | "metadata">) {
-  if (readLabelValue(labels, SWARM_METADATA_KEYS.createNonce)) return false;
-  return swarmIdentityKeys.every(key => {
-    const label = readLabelValue(labels, key);
-    return label == null || metadata?.[key] == null || label === metadata[key];
-  });
+  const seen = new Map<string, unknown>();
+  for (const source of [labels, metadata]) {
+    const isLabel = source === labels;
+    const keys = isLabel ? swarmLabelKeys : swarmIdentityKeys;
+    for (const [rawKey, rawValue] of Object.entries(source ?? {})) {
+      const key = swarmIdentityKey(rawKey);
+      if (key === SWARM_METADATA_KEYS.createNonce) {
+        // Only the SDK's exact metadata key can carry a server-issued nonce.
+        if (isLabel || rawKey !== key) return false;
+        continue;
+      }
+      if (!keys.has(key) || rawValue == null) continue;
+      let value = rawValue;
+      if (isLabel && typeof rawValue === "string") {
+        const trimmed = rawValue.trim();
+        if (!trimmed) continue;
+        value = key === LABEL_KEYS.role ? trimmed.toLowerCase() : trimmed;
+      }
+      if (key === SWARM_LABEL_KEYS.lead) value = parseSwarmAgentMarkers(undefined, { [key]: value }).leadFlag;
+      if (seen.has(key) && seen.get(key) !== value) return false;
+      seen.set(key, value);
+    }
+  }
+  return true;
 }
 
 function swarmKey(key: string) {
