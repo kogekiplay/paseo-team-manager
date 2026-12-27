@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.18.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.19.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -61,7 +61,7 @@ In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrap
 
 ## Settings and session panel
 
-Team Manager settings now have three tabs. **Team orchestration** groups presets and roles, **Desktop QA** holds automation settings, and **General & maintenance** groups host preferences and cleanup actions. Two-line role cards keep the roster compact. Expand details as needed.
+Team Manager settings have four tabs. **Orchestration** groups presets and roles. **Swarm** controls parallelism, automatic dispatch and peer notifications. **Desktop QA** holds automation settings. **General** groups host preferences and cleanup actions. Two-line role cards keep the roster compact. Expand details as needed.
 
 Open `/team` in a Commander session to see its status first. The panel combines the team summaries and refreshes the current title and manual rename protection together.
 
@@ -227,13 +227,35 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.
 
 ## Settings migration
 
-v0.18.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
+v0.19.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
 
-With Swarm off and no run draining, opening a session adds zero Swarm tools, timers or prompt text. The Commander and backend prompt fixtures retain their v0.16.1 golden SHA-256 hashes. Turning Swarm off during a run puts the board into `draining`. Owners can still read the board and submit final updates with evidence, then the Root can close the run.
+With Swarm off and no run draining, opening a session adds zero Swarm tools, timers or prompt text. The Commander and backend prompt fixtures retain their v0.16.1 golden SHA-256 hashes. Turning Swarm off during a run puts the board into `draining`. Owners can still read the board and submit final updates with evidence, then the Root can close the run. During draining the service records returning sends and checks existing message IDs against host queues on board reads and closure. It records unresolved deliveries as `DELIVERY_UNKNOWN` after a bounded check. All creation and retry paths require an active run.
 
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
 v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only.
+
+### Offline rollback from v0.19 to v0.18.x
+
+1. Keep v0.19 running while you resolve uncertain dispatches, settle returned worktrees, finish outstanding deliveries and close each run with `complete_run`. Stop the host and back up the complete settings envelope and `<paseoHome>/plugin-data/paseo-team-manager/swarm-v1/` together with the sibling `swarm-v1.claims-v1/` integrity markers. Keep the original directory identities for a v0.19 restore.
+2. In the v0.19 checkout, project copies of the settings and every Root JSON file. The following helper accepts parsed JSON values.
+
+```ts
+import { downgradeTeamSettingsV019ToV018 } from "./shared/settings.ts"
+import { downgradeSwarmRootV019ToV018 } from "./server/swarm-snapshot-compat.ts"
+
+function projectForV018(settings: unknown, roots: unknown[]) {
+  const snapshots = roots.map(raw => {
+    const result = downgradeSwarmRootV019ToV018(raw)
+    if (!result.ok) throw new Error(result.issues.join(", "))
+    return result.snapshot
+  })
+  return { settings: downgradeTeamSettingsV019ToV018(settings), snapshots }
+}
+```
+
+3. The projector requires `completed` for every run, including runs that entered `draining`. On any reported issue, use the original files with v0.19 to settle the run and repeat the projection. Verify that settings retain version 9 and the activation window, with `autoDispatch` and `peerWake` removed. The v1 snapshots lose private delivery and launch state. The projection removes `toTaskId` from both messages and journal events. Task-directed messages retain their frozen recipients, `blocker` becomes `finding`, and history through the last `peer_wake` is evicted. Older cursors require a fresh board.
+4. After all files pass, replace the settings and each snapshot offline, preserving filenames, ownership and permissions. Install v0.18.x and restart the host. To undo the rollback, stop the host and restore v0.19 with the matching settings and snapshot backup.
 
 ### Offline rollback from v0.17 to v0.16.x or earlier
 
@@ -301,7 +323,9 @@ Outside Swarm mode, Commander instructions apply a soft limit of one concurrent 
 
 ### True Swarm
 
-Open `/team settings` and select **Orchestration → Swarm Parallel Mode** to set the capacity, provider scope, duration and delegation depth for the host. Each Commander is the Root of an independent run. The Root and its Leads use one task board and one pool across worktrees. A nested Commander starts a separate pool.
+Open `/team settings` and select **Swarm** to set the capacity, provider scope, duration and delegation depth for the host. Each Commander is the Root of an independent run. The Root and its Leads use one task board and one pool across worktrees. A nested Commander starts a separate pool.
+
+New activations enable `swarmMode.autoDispatch` and `swarmMode.peerWake` by default. Earlier active windows with omitted flags keep manual dispatch and polling-free board access. You can change either switch without restarting the activation window.
 
 Set `swarmMode.maxDepth` to `1` for direct dispatch by the Root alone or `2` (default) for **Lead → Helper** delegation. The Root can set `allowLeadSpawn: true` on a depth-1 task. Its owner stays a `team-member` and can plan up to three concurrent depth-2 Helpers once it claims the task and the host confirms native `create_agent` access. Without that capability, ask the parent to dispatch. Helpers report to their Lead. Dispatch at depth 3 or deeper is forbidden.
 
@@ -314,7 +338,7 @@ The roster reports the saved role limit in `baseMaxConcurrency` and the effectiv
 - **Shared target** (`target`) sets a pool of 1–128 slots (default 16). Each eligible role can use the entire pool. Other roles keep their regular limits and draw from the same pool.
 - **Multiplier** (`multiplier`) scales each eligible role by 2–16 (default 4), up to 128 per role. A two-slot backend role gets eight slots at ×4. The Root pool sums the effective limits of dispatchable roles (including on-demand roles with concrete models) up to 128 slots.
 
-Use `authoritativeCapacity` from `team_swarm_plan` or the panel's `swarmBoard` for dispatch. The Root computes `available = max(0, totalCap - R - P - W)`. It counts each agent once, in order of precedence.
+Check the live roster or the panel’s `swarmBoard.authoritativeCapacity` for dispatch capacity. The Root computes `available = max(0, totalCap - R - P - W)`. It counts each agent once, in order of precedence.
 
 | Count | What occupies a slot |
 | --- | --- |
@@ -362,11 +386,19 @@ Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for 
 
 The planner checks the dependency graph (DAG) for missing links and cycles, then checks `writePaths` and exclusive `resources` against the batch and active work. For overlapping paths, serialize the tasks or use `isolation: "worktree"`. You can specify `branchName` and `baseBranch` or let the planner generate a branch name. Shared desktop locks still apply across worktrees. The Root and an eligible Lead can each register tasks and reserve the entire batch atomically. A Lead can dispatch Helpers only under its assigned task. Only the Root can start a new run.
 
-Each dispatch carries its own `expiresAtMs`. Tickets for `inherit` last **90 seconds**. Tickets for `worktree` last **5 minutes (300 seconds)**, including the time spent creating the workspace. The plugin waits up to 3 seconds for the host to return the worktree's branch and parent workspace for verification. At the deadline an unused ticket expires and Watchdog reports `reservation_timeout`.
+With automatic dispatch enabled, the service checks the caller’s live tool access, permission mode, provider, model and controls before creating each child. During creation it records that the opening session received the board tool and Swarm instructions. After registration it verifies the actual child. Just before sending the first task message it rechecks both the caller and the child, including the physical checkout. Paseo accepts an unconditional send, so permissions or placement can still change between the last check and host acceptance. A bound child waits for prerequisites and accepted contracts. Use `results` to track each attempt, including `waiting_dependency`, `queued`, `started`, `manual` and failures. Each server-created member has one parent delivery path. Leave creation and subscription to the service for these entries. The first message ID must have host acceptance or matching queue evidence before ordinary notifications start. A claim by the assigned member advances the accepted task to `started`. A failed item can be handled separately from successful siblings. Closing a parent leaves uncertain host operations in `outcome_unknown` with their targets reserved for reconciliation. Check the original operation and queue before redispatching. If a worktree finishes after the local deadline, the service records its ID and closes the interrupted assignment with `WORKSPACE_RECOVERED`. To reuse it, reassign the task and provide the recovered `existingWorkspaceId`.
 
-The caller executes the returned `dispatches` in order through native Paseo MCP. This preserves Paseo 0.22.4's persistent parent wakeups and permission inheritance.
+To use an existing checkout, set `isolation: "worktree"` and `existingWorkspaceId` on a single task in `tasks`. The checkout must be a verified linked worktree belonging to the same project and parent workspace. The service checks the branch and physical directory, including empty worktrees. Each workspace ID may appear only once per batch.
 
-1. For `kind: "worktree"`, call `create_workspace` with `createWorkspaceParams`. Copy its actual `workspaceId` into `createAgentParams`.
+Pass `autoDispatch: false` for manual creation in this batch. If SDK dispatch exceeds the caller’s permissions or the host cannot verify a capability, check `fallbackReason` and `hint`. A manual item uses the host’s own permission checks. Its compact `ptm_swarm` ticket is tied to the parent, role, workspace and attempt. The initial prompt directs the child to read the board for the full assignment.
+
+For `inherit`, the SDK starts the Worker at the verified workspace root even when the caller works in a subdirectory. Missing workspace evidence or a tool or sandbox restriction the SDK cannot enforce leads to manual dispatch. If permissions change during creation, the opening hook can reject the Worker before the provider starts.
+
+Each manual dispatch carries its own `expiresAtMs`. In mixed batches the service issues fresh tickets for the manual items when it prepares the response after automatic dispatch. Watchdog checks run asynchronously after issuance. Tickets for `inherit` last **90 seconds**. Tickets for `worktree` last **5 minutes (300 seconds)**, including the time spent creating the workspace. The plugin waits up to 3 seconds for the host to return the worktree's branch and parent workspace for verification. At the deadline an unused ticket expires and Watchdog reports `reservation_timeout`. An unresolved SDK operation continues to occupy capacity until host evidence settles it, including across a restart.
+
+Execute only the entries in a nonempty `dispatches` array through native Paseo MCP.
+
+1. Use an assigned `workspaceId` directly. For a new `kind: "worktree"` checkout, call `create_workspace` with `createWorkspaceParams`. Copy its actual `workspaceId` into `createAgentParams`.
 2. Call `create_agent` with the generated `createAgentParams`. Keep its dispatch labels and omit unused fields. The generated parameters contain zero `null` values.
 3. Replace `$createdAgentId` in `subscribeAgentParams` with the returned agent ID, then call `subscribe_agent`. End the turn after the batch so Paseo can deliver completion reports to each direct parent.
 
@@ -379,14 +411,24 @@ Both Swarm tools return the same public JSON in `structuredContent` and after th
 Use `team_swarm_board` with `action: "read"` to see visible tasks, contracts and messages. Pass `nextRevision` back as `sinceRevision` for incremental reads. If `needsResync` is true, refresh the view. Each write takes an `operationId` for retries and an `expectedVersion` for compare-and-swap (CAS). On `VERSION_CONFLICT`, read the current state before issuing a new operation.
 
 - Members `claim` their ready task using `taskId` and its version, then `update` it to `in_progress`. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`. Each successful transition returns the next `taskVersion`.
-- Use `post` for findings, mentions, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the task version for updates and the board revision to settle a returned worktree.
-- Only the Root can `complete_run` with the current board revision after owners finish, or `reset_corrupted` with `expectedVersion: 0` to start fresh after a corrupt snapshot.
+- Use `post` for findings, mentions, blockers, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the task version for updates and the board revision to settle a returned worktree.
+- Only the Root can `complete_run` with the current board revision after owners finish, or `reset_corrupted` with `expectedVersion: 0` to start fresh after a corrupt snapshot. When the service removes an eligible completed snapshot after 24 hours, it retains the last generation for that host and Root. The next run advances from that generation.
+
+#### Peer notifications and idle runs
+
+For a `mention`, choose exactly one of `toAgentId`, `toTaskId` or `toRoleId`. Role targeting expands to current members at write time, up to three recipients for a Worker or Lead and twelve for the Root. A directed `blocker` can identify the task that needs to act. The parent receives a separate redacted alert while the original text stays within its audience. Members see authorized messages and events for their current binding.
+
+Doorbell merges notifications for 500 ms. A completed turn or a Desktop QA release triggers another delivery check. The shared Watchdog rechecks persistent busy conditions every 8 seconds. After saving a message, Doorbell checks the live session, queue and Desktop QA lock again immediately before sending. A local deferral preserves the sender’s rate allowance. An attributable cancellation or failure pauses automatic messages for that binding, including during restart recovery. If Watchdog already retired an anonymous turn, an ambiguous late callback can clear busy status only after a fresh idle check. Delivery resumes for that binding after a new completed turn with matching user input in the host timeline. Failure alerts go to the parent once per attempt.
+
+Reading the board or an event page acknowledges only the consecutive visible events covered by the response from the previous read position. A skipped page or truncated result leaves gaps unread. When older events have expired, page forward from `afterSeq` equal to `evictedThroughSeq` to cover the retained history. For an uncertain send, the service checks the host queue first and reuses the same ID, redacted text and authorized source for a retry. Each item in a retry must still be authorized under the current peer wake setting. A queue-confirmed mention keeps its unread position even when peer wake is off. If the original payload or authorization is unavailable and the queue stays unreadable, Doorbell makes up to three further checks before recording `DELIVERY_UNKNOWN` and moving on. Members can act on useful information without sending acknowledgment messages. Watch `peer_wake` in the activity feed for delivery outcomes, even when the task revision stays the same.
+
+After 180 seconds without task progress, Stall checks the current run’s members and their live queues. It prioritizes the oldest unread directed request, then a bound Worker ready to claim, an idle Worker with unblocked work, a Lead ready to summarize completed Helpers, and finally the Root for approvals, failures, dispatch or integration. Active turns, pending permissions, background work, held queues, in-flight dispatches and Desktop QA owners or waiters suppress reminders. Temporary exclusions trigger another check after 30 seconds when a reminder is due. If nobody can act safely, the dashboard receives a redacted reminder. At most three reminders are issued per progress period. Review the dashboard when reminders pause. New business progress resets the count.
 
 #### Claim files and review work
 
 For files selected during implementation, declare a relative scope such as `"claimScopes": ["src/api"]` in the plan. The owner first claims the task, then calls `claim_files` with concrete `paths`, `taskId`, `attempt`, `expectedVersion` and `operationId` before editing. Use `release_files` with the latest task version when finished. Each request takes up to 16 paths. A scope defines where a member may claim files. Only a successful claim reserves them.
 
-Two Roots on the same host cannot claim overlapping paths in the same physical workspace. A conflict rejects the entire batch. For a claim held by another Root, the response identifies the holder only by `rootRef`, `taskId` and `roleId`. Independently verified worktrees can use the same relative path.
+Two Roots on the same host cannot claim overlapping paths in the same physical workspace or nested checkouts. Missing snapshots or a changed storage directory block new claims with `CLAIM_INDEX_UNAVAILABLE` until the index can be verified. A conflict rejects the entire batch. For a claim held by another Root, the response identifies the holder only by `rootRef`, `taskId` and `roleId`. Independently verified worktrees can use the same relative path.
 
 - **Return work for revision.** The Root or the direct Lead can `send_back` a `done` task with its current `attempt`, version and `feedback` before acceptance, merge or downstream execution. Replan the same `taskId` with a new operation and a new agent. The attempt advances once, the old ticket retires and the handoff includes feedback and the Brief. The new session’s working directory must resolve inside its assigned workspace and outside any protected worktree. After reviewing the old worktree, the Root uses `resolve` with `resolution: "settle_returned_worktree"`, the returned attempt and current board revision to release its protection.
 - **Drop an orphan.** The Root or direct Lead can use `resolve` with `resolution: "drop_task"` on a pending task or one whose owner has exited. A newly bound session has 30 seconds to register. A missing directory entry during startup cannot establish exit. After registration, a fresh scan or a host close or archive event can confirm exit. A successful drop records a redacted blocker, marks just that task `failed` and releases its claims and reservations.
@@ -399,7 +441,7 @@ The visible panel subscribes to `team.swarm_updates` when team mode is enabled, 
 
 The structured event journal uses its own sequence, independent of board revisions and chat messages. Call `team_swarm_board` with `action: "events"` to read visible events, optionally filtered by `taskId` or `kind`. Use `afterSeq` for updates or `beforeSeq` for older history. The journal retains up to 512 events within 192 KiB per Root. Refresh the board when `needsResync` is true.
 
-#### v0.18.0 client interfaces
+#### v0.19.0 client interfaces
 
 | Interface | Scope and validation |
 | --- | --- |

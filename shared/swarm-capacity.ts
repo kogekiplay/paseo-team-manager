@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { TeamMemberSchema } from "./settings.ts";
 import { isCommanderSwarmPoolChild, SwarmMaxDepthSchema } from "./swarm-mode.ts";
+import type { SwarmDispatchJob } from "./swarm-runtime-state.ts";
 import { parseSwarmAgentMarkers } from "./swarm-scope.ts";
 
 export const DEFAULT_SWARM_RESERVATION_TTL_MS = 90_000;
@@ -31,6 +32,8 @@ const releaseReason = z.enum(["timeout", "ended", "reassigned", "completed", "ca
 export type SwarmReservationReleaseReason = z.infer<typeof releaseReason>;
 export const SwarmReservationStatusSchema = z.enum(["reserved", "bound", "released", "expired"]);
 export type SwarmReservationStatus = z.infer<typeof SwarmReservationStatusSchema>;
+export const SwarmDeliveryOwnerSchema = z.enum(["doorbell", "native", "legacy_unknown"]);
+export type SwarmDeliveryOwner = z.infer<typeof SwarmDeliveryOwnerSchema>;
 
 const requestSchema = z.object({
   dispatchId: id,
@@ -42,6 +45,10 @@ const requestSchema = z.object({
   targetProvider: id,
   workspaceId: id,
   targetWorkspaceId: id.nullish(),
+  deliveryOwner: SwarmDeliveryOwnerSchema.optional(),
+  autoDispatch: z.boolean().optional(),
+  openedWithSwarmTools: z.boolean().optional(),
+  ticketDigest: z.string().regex(/^[a-f0-9]{64}$/).nullish(),
   targetBranchName: id.nullish(),
   taskAttempt: z.int().positive().optional(),
   returnedBy: id.max(256).superRefine(refineSwarmId).optional(),
@@ -128,7 +135,12 @@ export interface SwarmProtectionInput {
   pendingWakeupAgentIds?: ReadonlySet<string> | readonly string[];
 }
 
+export function holdsSwarmDispatchSlot(job: Pick<SwarmDispatchJob, "phase">) {
+  return ["provisioning", "creating", "bound", "outcome_unknown"].includes(job.phase);
+}
+
 export interface SwarmCapacityInput extends SwarmProtectionInput {
+  dispatchJobs?: readonly SwarmDispatchJob[];
   capacityKnown: boolean;
   totalCap: number | null;
   roleCaps: Readonly<Record<string, number>>;
@@ -208,7 +220,23 @@ function measureCapacity(input: SwarmCapacityInput) {
 
   // R takes precedence over P, then W. A binding bridges the gap until the host row appears.
   let totalReserved = 0;
+  // Authorization leases expire independently from unresolved host effects.
+  // Count each dispatch once, including when the host already shows an idle row.
+  const heldDispatches = new Set<string>();
+  for (const job of input.dispatchJobs ?? []) {
+    if (!holdsSwarmDispatchSlot(job) || job.rootCommanderId !== rootCommanderId ||
+        job.generation !== input.currentGeneration || job.serverId !== input.localServerId ||
+        job.preallocatedAgentId === rootCommanderId) continue;
+    heldDispatches.add(job.dispatchId);
+    if (occupied.has(job.preallocatedAgentId)) continue;
+    standby.delete(job.preallocatedAgentId);
+    occupied.add(job.preallocatedAgentId);
+    totalReserved++;
+    occupy(job.parentAgentId, job.roleId, "reserved");
+  }
   for (const ticket of active) {
+    if (heldDispatches.has(ticket.dispatchId)) continue;
+    if (ticket.boundAgentId === rootCommanderId || ticket.reuseAgentId === rootCommanderId) continue;
     if (ticket.boundAgentId && agents.has(ticket.boundAgentId)) {
       standby.delete(ticket.boundAgentId);
       continue;

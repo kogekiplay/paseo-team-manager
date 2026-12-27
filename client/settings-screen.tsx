@@ -96,16 +96,18 @@ import {
   buildSwarmPreviewStateKey,
   buildSwarmProviderOptions,
   classifyDesktopQaTabIndicator,
-  classifyResponsiveWidth,
+  classifySwarmTabIndicator,
   commitIndependentSwarmUpdate,
   DEFAULT_SETTINGS_TAB,
   deriveSwarmBannerView,
   deriveSwarmOverrideResolutionStatus,
+  deriveSwarmSettingsLayout,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
   getCompactMemberPoolSummary,
   isCatalogVerifiedForSwarm,
   isPreviewRpcResultFresh,
+  planSettingsImmediateCommit,
   planSwarmCountdownSchedule,
   reconcileLocalSettingsAfterQueueSettle,
   resolveDisplayedPreviewText,
@@ -418,10 +420,11 @@ function ReadyTeamSettingsContent({
     }
   }, []);
 
-  const widthTier = useMemo(
-    () => classifyResponsiveWidth(containerWidth, layout.compact),
+  const swarmSettingsLayout = useMemo(
+    () => deriveSwarmSettingsLayout(containerWidth, layout.compact),
     [containerWidth, layout.compact],
   );
+  const widthTier = swarmSettingsLayout.widthTier;
   const isNarrow = widthTier === "narrow";
   const isCompactLayout = widthTier !== "wide";
 
@@ -723,26 +726,43 @@ function ReadyTeamSettingsContent({
     activePreset && activePreset.name.trim() === "",
   );
 
-  const commitImmediate = useCallback(
-    async (updater: SettingsUpdater): AsyncBool => {
+  const commitScopedImmediate = useCallback(
+    async (
+      updater: SettingsUpdater,
+      scope: "preset" | "independent",
+    ): AsyncBool => {
       clearDebounceTimer();
-      const next = updater(localValuesRef.current);
-      localValuesRef.current = next;
-      setLocalValues(next);
-      if (next.presets.some((item) => item.name.trim() === "")) {
+      const plan = planSettingsImmediateCommit({
+        currentLocalValues: localValuesRef.current,
+        updater,
+        dirtyTextPatches: [...dirtyTextEditsRef.current.values()],
+        applyTextPatches: applyPresetTextFieldPatches,
+        scope,
+      });
+      if (!plan.accepted || !plan.queuedUpdater) {
         toast.error(t("settings.presets.nameEmptyError"));
         return false;
       }
-      const pendingPatches = [...dirtyTextEditsRef.current.values()];
-      dirtyTextEditsRef.current.clear();
-      const combinedUpdater: SettingsUpdater =
-        pendingPatches.length > 0
-          ? (latest) =>
-              updater(applyPresetTextFieldPatches(latest, pendingPatches))
-          : updater;
-      return enqueueSave(combinedUpdater);
+      localValuesRef.current = plan.nextLocalValues;
+      setLocalValues(plan.nextLocalValues);
+      if (!plan.preserveDirtyTextPatches) {
+        dirtyTextEditsRef.current.clear();
+      }
+      return enqueueSave(plan.queuedUpdater);
     },
     [clearDebounceTimer, enqueueSave, toast, t],
+  );
+
+  const commitImmediate = useCallback(
+    async (updater: SettingsUpdater): AsyncBool =>
+      commitScopedImmediate(updater, "preset"),
+    [commitScopedImmediate],
+  );
+
+  const commitIndependentImmediate = useCallback(
+    async (updater: SettingsUpdater): AsyncBool =>
+      commitScopedImmediate(updater, "independent"),
+    [commitScopedImmediate],
   );
 
   const updatePresetTextField = useCallback(
@@ -1813,7 +1833,7 @@ function ReadyTeamSettingsContent({
         });
         return;
       }
-      const ok = await commitImmediate((current) => ({
+      const ok = await commitIndependentImmediate((current) => ({
         ...current,
         excludedDirectories: addExcludedDirectory(
           current.excludedDirectories,
@@ -1830,12 +1850,12 @@ function ReadyTeamSettingsContent({
         });
       }
     },
-    [commitImmediate, newDirInput, toast, t],
+    [commitIndependentImmediate, newDirInput, toast, t],
   );
 
   const handleRemoveExcludedDir = useCallback(
     async (dir: Str) => {
-      await commitImmediate((current) => ({
+      await commitIndependentImmediate((current) => ({
         ...current,
         excludedDirectories: removeExcludedDirectory(
           current.excludedDirectories,
@@ -1844,7 +1864,7 @@ function ReadyTeamSettingsContent({
         ),
       }));
     },
-    [commitImmediate],
+    [commitIndependentImmediate],
   );
 
   const handleSaveImportedOrPlannedPreset = useCallback(
@@ -2410,6 +2430,7 @@ function ReadyTeamSettingsContent({
         },
         tabBar: {
           flexDirection: "row",
+          flexWrap: swarmSettingsLayout.tabBarWrap ? "wrap" : "nowrap",
           backgroundColor: theme.colors.surface1,
           borderColor: theme.colors.border,
           borderWidth: 1,
@@ -2418,7 +2439,10 @@ function ReadyTeamSettingsContent({
           gap: 4,
         },
         tabBtn: {
-          flex: 1,
+          flex: swarmSettingsLayout.tabBarWrap ? undefined : 1,
+          flexBasis: swarmSettingsLayout.tabBarWrap ? "47%" : undefined,
+          flexGrow: swarmSettingsLayout.tabBarWrap ? 1 : undefined,
+          minWidth: 0,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "center",
@@ -2446,6 +2470,17 @@ function ReadyTeamSettingsContent({
           height: 7,
           borderRadius: 999,
           flexShrink: 0,
+        },
+        tabBadge: {
+          borderRadius: 999,
+          borderWidth: 1,
+          paddingHorizontal: 5,
+          paddingVertical: 1,
+          flexShrink: 0,
+        },
+        tabBadgeText: {
+          fontSize: 10,
+          fontWeight: "600",
         },
         tabPanel: {
           gap: isNarrow ? 12 : 14,
@@ -2820,6 +2855,7 @@ function ReadyTeamSettingsContent({
       theme,
       isNarrow,
       isCompactLayout,
+      swarmSettingsLayout.tabBarWrap,
       poolBadgePalette,
       parallelBadgePalette,
       swarmBadgePalette,
@@ -3142,16 +3178,58 @@ function ReadyTeamSettingsContent({
     );
   };
 
+  const swarmTabIndicator = classifySwarmTabIndicator(swarmBanner);
+  const swarmTabStatusLabel =
+    swarmTabIndicator === "active"
+      ? t("settings.tabs.swarmBadgeActive")
+      : swarmTabIndicator === "expired"
+        ? t("settings.tabs.swarmBadgeExpired")
+        : t("settings.tabs.swarmBadgeOff");
+
   const tabItems: readonly {
     readonly id: SettingsTabId;
     readonly label: Str;
     readonly icon: Str;
     readonly dotColor?: Str;
+    readonly badgeLabel?: Str;
+    readonly badgeColor?: Str;
+    readonly badgeBorderColor?: Str;
+    readonly badgeBgColor?: Str;
+    readonly accessibilityLabel?: Str;
   }[] = [
     {
       id: "orchestration",
       label: t("settings.tabs.orchestration"),
       icon: "Users",
+    },
+    {
+      id: "swarm",
+      label: t("settings.tabs.swarm"),
+      icon: "Zap",
+      accessibilityLabel: `${t("settings.tabs.swarm")} · ${swarmTabStatusLabel}`,
+      dotColor:
+        swarmTabIndicator === "active"
+          ? swarmBadgePalette.text
+          : swarmTabIndicator === "expired"
+            ? theme.colors.statusWarning
+            : theme.colors.border,
+      badgeLabel: !isCompactLayout ? swarmTabStatusLabel : undefined,
+      badgeColor:
+        swarmTabIndicator === "active"
+          ? swarmBadgePalette.text
+          : swarmTabIndicator === "expired"
+            ? theme.colors.statusWarning
+            : theme.colors.foregroundMuted,
+      badgeBorderColor:
+        swarmTabIndicator === "active"
+          ? swarmBadgePalette.border
+          : swarmTabIndicator === "expired"
+            ? theme.colors.statusWarning
+            : theme.colors.border,
+      badgeBgColor:
+        swarmTabIndicator === "active"
+          ? swarmBadgePalette.bg
+          : theme.colors.surface2,
     },
     {
       id: "desktop-qa",
@@ -3220,7 +3298,10 @@ function ReadyTeamSettingsContent({
               label={t("settings.overview.teamModeLabel")}
               value={localValues.enabled}
               onValueChange={(enabled) =>
-                void commitImmediate((current) => ({ ...current, enabled }))
+                void commitIndependentImmediate((current) => ({
+                  ...current,
+                  enabled,
+                }))
               }
             />
           </View>
@@ -3231,7 +3312,7 @@ function ReadyTeamSettingsContent({
               label={t("settings.overview.desktopQaLabel")}
               value={resolvedDesktopQa.enabled}
               onValueChange={(enabled) =>
-                void commitImmediate((current) =>
+                void commitIndependentImmediate((current) =>
                   applyDesktopQaPatch(current, { enabled }),
                 )
               }
@@ -3244,7 +3325,12 @@ function ReadyTeamSettingsContent({
               styles.overviewSwarmCell,
             ]}
           >
-            <View style={styles.overviewSwarmLeft}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={t("settings.overview.openSwarmTabA11y")}
+              onPress={() => handleSelectTab("swarm")}
+              style={styles.overviewSwarmLeft}
+            >
               <View style={styles.overviewSwarmTitleRow}>
                 <Icon
                   name="Zap"
@@ -3260,6 +3346,11 @@ function ReadyTeamSettingsContent({
                 <Text numberOfLines={1} style={styles.overviewSwarmLabel}>
                   {t("settings.overview.swarmModeLabel")}
                 </Text>
+                <Icon
+                  name="ChevronRight"
+                  size={12}
+                  color={theme.colors.foregroundMuted}
+                />
               </View>
               <View
                 style={[
@@ -3285,7 +3376,7 @@ function ReadyTeamSettingsContent({
                   {overviewSwarmBadgeText}
                 </Text>
               </View>
-            </View>
+            </Pressable>
             <Pressable
               accessibilityRole="button"
               disabled={swarmSaving}
@@ -3343,7 +3434,7 @@ function ReadyTeamSettingsContent({
         </View>
       ) : null}
 
-      {/* 3-Segment Primary Tab Bar */}
+      {/* 4-Segment Primary Tab Bar */}
       <View accessibilityRole="tablist" style={styles.tabBar}>
         {tabItems.map((tab) => {
           const selected = activeTab === tab.id;
@@ -3351,6 +3442,7 @@ function ReadyTeamSettingsContent({
             <Pressable
               key={tab.id}
               accessibilityRole="tab"
+              accessibilityLabel={tab.accessibilityLabel ?? tab.label}
               accessibilityState={{ selected }}
               onPress={() => handleSelectTab(tab.id)}
               style={[styles.tabBtn, selected ? styles.tabBtnActive : null]}
@@ -3370,7 +3462,35 @@ function ReadyTeamSettingsContent({
               >
                 {tab.label}
               </Text>
-              {tab.dotColor ? (
+              {tab.badgeLabel ? (
+                <View
+                  style={[
+                    styles.tabBadge,
+                    {
+                      borderColor: selected
+                        ? theme.colors.accentForeground
+                        : (tab.badgeBorderColor ?? theme.colors.border),
+                      backgroundColor: selected
+                        ? "transparent"
+                        : (tab.badgeBgColor ?? theme.colors.surface2),
+                    },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.tabBadgeText,
+                      {
+                        color: selected
+                          ? theme.colors.accentForeground
+                          : (tab.badgeColor ?? theme.colors.foregroundMuted),
+                      },
+                    ]}
+                  >
+                    {tab.badgeLabel}
+                  </Text>
+                </View>
+              ) : tab.dotColor ? (
                 <View
                   style={[
                     styles.tabDot,
@@ -3542,22 +3662,6 @@ function ReadyTeamSettingsContent({
               </View>
             </View>
           </SettingsCard>
-
-          {/* Swarm High-Concurrency Mode Card */}
-          <SwarmModeCard
-            banner={swarmBanner}
-            availableProviders={availableSwarmProviders}
-            overrideResolution={swarmOverrideResolution}
-            locale={locale}
-            theme={theme}
-            isNarrow={isNarrow}
-            isCompactLayout={isCompactLayout}
-            disabled={swarmSaving}
-            resetRevision={swarmResetRevision}
-            onToggle={handleToggleSwarmMode}
-            onPatch={handlePatchSwarmMode}
-            onMutateProviders={handleMutateSwarmProviders}
-          />
 
           {/* Core Members Compact List */}
           <SettingsCard>
@@ -3782,7 +3886,27 @@ function ReadyTeamSettingsContent({
         </View>
       ) : null}
 
-      {/* Tab 2: Desktop QA */}
+      {/* Tab 2: Swarm Concurrency */}
+      {activeTab === "swarm" ? (
+        <View style={styles.tabPanel}>
+          <SwarmModeCard
+            banner={swarmBanner}
+            availableProviders={availableSwarmProviders}
+            overrideResolution={swarmOverrideResolution}
+            locale={locale}
+            theme={theme}
+            isNarrow={isNarrow}
+            isCompactLayout={isCompactLayout}
+            disabled={swarmSaving}
+            resetRevision={swarmResetRevision}
+            onToggle={handleToggleSwarmMode}
+            onPatch={handlePatchSwarmMode}
+            onMutateProviders={handleMutateSwarmProviders}
+          />
+        </View>
+      ) : null}
+
+      {/* Tab 3: Desktop QA */}
       {activeTab === "desktop-qa" ? (
         <View style={styles.tabPanel}>
           <DesktopQaSettingsSection
@@ -3800,7 +3924,9 @@ function ReadyTeamSettingsContent({
             onRefreshStatus={handleRefreshDesktopQaDiagnostics}
             onRecheckModels={handleRecheckDesktopQaModels}
             onPatch={(patch) =>
-              commitImmediate((current) => applyDesktopQaPatch(current, patch))
+              commitIndependentImmediate((current) =>
+                applyDesktopQaPatch(current, patch),
+              )
             }
           />
         </View>
@@ -3847,7 +3973,7 @@ function ReadyTeamSettingsContent({
                 hint={t("settings.general.autoApplyHint")}
                 value={localValues.autoApplyToNewTopLevelAgents}
                 onValueChange={(autoApplyToNewTopLevelAgents) =>
-                  void commitImmediate((current) => ({
+                  void commitIndependentImmediate((current) => ({
                     ...current,
                     autoApplyToNewTopLevelAgents,
                   }))
@@ -3858,7 +3984,7 @@ function ReadyTeamSettingsContent({
                 hint={t("settings.general.showComposerHint")}
                 value={localValues.showComposerControl}
                 onValueChange={(showComposerControl) =>
-                  void commitImmediate((current) => ({
+                  void commitIndependentImmediate((current) => ({
                     ...current,
                     showComposerControl,
                   }))
@@ -3869,7 +3995,7 @@ function ReadyTeamSettingsContent({
                 hint={t("settings.general.enforceDefaultsHint")}
                 value={localValues.enforceMemberDefaultsOnCreate}
                 onValueChange={(enforceMemberDefaultsOnCreate) =>
-                  void commitImmediate((current) => ({
+                  void commitIndependentImmediate((current) => ({
                     ...current,
                     enforceMemberDefaultsOnCreate,
                   }))
@@ -3880,7 +4006,7 @@ function ReadyTeamSettingsContent({
                 hint={t("settings.general.autoArchiveStaleHint")}
                 value={localValues.autoArchiveStaleSubagents}
                 onValueChange={(autoArchiveStaleSubagents) =>
-                  void commitImmediate((current) => ({
+                  void commitIndependentImmediate((current) => ({
                     ...current,
                     autoArchiveStaleSubagents,
                   }))
@@ -3891,7 +4017,7 @@ function ReadyTeamSettingsContent({
                 hint={t("settings.general.allowCommanderSessionRenameHint")}
                 value={localValues.allowCommanderSessionRename}
                 onValueChange={(allowCommanderSessionRename) =>
-                  void commitImmediate((current) => ({
+                  void commitIndependentImmediate((current) => ({
                     ...current,
                     allowCommanderSessionRename,
                   }))

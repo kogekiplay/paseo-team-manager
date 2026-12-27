@@ -135,7 +135,9 @@ test("Swarm generations reflect each dispatch input and normalize equivalent pro
   } as const;
   const generation = computeSwarmGeneration(input);
   assert.equal(computeSwarmGeneration({ ...input, providers: [" CodeX ", "codex"], maxDepth: undefined }), generation);
+  assert.equal(computeSwarmGeneration({ ...input, peerWake: false, autoDispatch: false }), generation);
   const changes: Partial<SwarmGenerationInput>[] = [
+    { autoDispatch: true }, { peerWake: true }, { peerWake: true, autoDispatch: true },
     { active: false }, { strategy: "target" }, { multiplier: 8 }, { targetConcurrency: 128 },
     { providers: ["codex", "antigravity"] }, { providerPolicy: "override" }, { maxDepth: 1 },
     { presetId: "another" }, { teamSyncFingerprint: "updated" }, { catalogVersion: "1:2" }, { catalogVersion: null },
@@ -404,6 +406,7 @@ test("toggle clamps preferences, clears timestamps on disable and starts a fresh
     nowMs, durationHours: 6, concurrencyMode: "target", multiplier: 33, targetConcurrency: 200,
   });
   assert.deepEqual(opened, {
+    autoDispatch: true, peerWake: true,
     enabled: true, providers: [], providerPolicy: "filter", concurrencyMode: "target", multiplier: 16, targetConcurrency: 128, durationHours: 6,
     activatedAt: nowMs, expiresAt: nowMs + 6 * hour,
   });
@@ -662,7 +665,7 @@ test("inactive Commander prompts share v0.16.0 bytes and active prompts describe
   assert.ok(guidance.length <= 140);
   assert.match(guidance, /team_swarm_plan/);
   assert.match(guidance, /team_swarm_board/);
-  assert.match(guidance, /create_agent/);
+  assert.match(guidance, /服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行/);
   assert.ok(section.length <= 382);
   assert.match(section, /总上限 128.*剩余.*1440.*临时解除.*fable.*6\.0–6\.2或未知版astra.*≤1/);
   assert.match(section, /本指挥下所有运行中子智能体合计≤128，范围内角色共享总池/);

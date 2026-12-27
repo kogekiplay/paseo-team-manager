@@ -1,6 +1,8 @@
 import { matchesParentAddress, readLabelValue, resolveSessionIdentity, type SessionIdentity } from "./policy.ts";
 import { METADATA_KEYS, PLUGIN_ID } from "./settings.ts";
 import { isCommanderSwarmPoolChild, type SwarmMaxDepth } from "./swarm-mode.ts";
+import type { SwarmBoard } from "./swarm-board.ts";
+import type { SwarmReservationLedger } from "./swarm-capacity.ts";
 
 export const SWARM_LABEL_KEYS = {
   runId: `${PLUGIN_ID}.swarm-run-id`,
@@ -16,6 +18,82 @@ export const SWARM_METADATA_KEYS = {
 
 export type SwarmRoleKind = "commander" | "lead" | "worker" | "helper";
 type SwarmDepth = 0 | 1 | 2;
+
+export type SwarmRunScope = Pick<SwarmBoard, "serverId" | "rootCommanderId" | "runId" | "generation">;
+
+export interface SwarmManualBindingRecord extends SwarmRunScope {
+  agentId: string;
+  parentAgentId: string;
+  roleId: string;
+  presetId: string;
+  taskId: string;
+  dispatchId: string;
+  attempt: number;
+  depth: 1 | 2;
+  leadFlag: boolean;
+  workspaceId: string;
+  provider: string;
+}
+
+// Input from the live host resolver, never from tool arguments or persisted labels alone.
+export interface SwarmRunMember extends SwarmRunScope {
+  agentId: string;
+  roleId: string;
+  roleKind: SwarmRoleKind;
+  parentAgentId: string | null;
+  parentServerId?: string | null;
+  bound: boolean;
+  status: string;
+  background?: boolean;
+  archived?: boolean;
+  archivedAt?: string | null;
+  taskId?: string;
+  attempt?: number;
+  dispatchId?: string;
+  workspaceId?: string | null;
+  provider?: string | null;
+  createNonce?: string | null;
+}
+
+export function matchesSwarmRunScope(board: SwarmRunScope, member: SwarmRunScope): boolean {
+  return member.serverId === board.serverId && member.rootCommanderId === board.rootCommanderId
+    && member.runId === board.runId && member.generation === board.generation;
+}
+
+export function isSwarmRunMember(
+  board: SwarmBoard, member: SwarmRunMember, reservations: SwarmReservationLedger,
+): boolean {
+  if (!member.bound || !matchesSwarmRunScope(board, member) || member.background || member.archived || member.archivedAt
+    || (member.parentServerId && member.parentServerId !== board.serverId)
+    || !activeStatuses.has(member.status)) return false;
+  if (member.agentId === board.rootCommanderId) {
+    return member.roleKind === "commander" && member.parentAgentId === null && !member.taskId && !member.dispatchId;
+  }
+  const task = board.tasks.find(task => task.taskId === member.taskId);
+  if (!task || task.attempt !== member.attempt || task.roleId !== member.roleId || task.dropped ||
+      task.awaitingRedispatch || task.returnedBy === member.agentId ||
+      (task.ownerAgentId && task.ownerAgentId !== member.agentId)) return false;
+  const ticket = reservations.find(item => item.dispatchId === member.dispatchId);
+  if (!ticket || ticket.status !== "bound" || ticket.boundAgentId !== member.agentId ||
+      ticket.rootCommanderId !== board.rootCommanderId || ticket.runId !== board.runId || ticket.generation !== board.generation ||
+      ticket.taskId !== task.taskId || (ticket.taskAttempt ?? 1) !== task.attempt || ticket.returnedBy === member.agentId ||
+      ticket.roleId !== task.roleId || ticket.parentAgentId !== member.parentAgentId ||
+      ticket.targetProvider.toLowerCase() !== member.provider?.trim().toLowerCase() ||
+      (ticket.autoDispatch && !ticket.createNonce) ||
+      (ticket.consumedAtMs != null && (ticket.consumedAtMs < ticket.createdAtMs || ticket.consumedAtMs > ticket.expiresAtMs)) ||
+      (ticket.createNonce ?? null) !== (member.createNonce ?? null)) return false;
+  const workspace = ticket.consumedWorkspaceId ?? ticket.targetWorkspaceId ?? ticket.workspaceId;
+  if (workspace !== member.workspaceId || (ticket.targetWorkspaceId && ticket.targetWorkspaceId !== workspace) ||
+      (task.workspaceId && task.workspaceId !== workspace) ||
+      board.returnedWorktrees?.some(tree => tree.workspaceId === workspace)) return false;
+  if (task.parentTaskId) {
+    const parent = board.tasks.find(item => item.taskId === task.parentTaskId);
+    return ticket.depth === 2 && member.roleKind === "helper" && !!parent?.allowLeadSpawn &&
+      !!parent.ownerAgentId && parent.ownerAgentId === member.parentAgentId && !parent.parentTaskId;
+  }
+  return ticket.depth === 1 && member.parentAgentId === board.rootCommanderId &&
+    member.roleKind === (task.allowLeadSpawn ? "lead" : "worker");
+}
 
 export interface SwarmScopeAgentRecord {
   readonly id: string;

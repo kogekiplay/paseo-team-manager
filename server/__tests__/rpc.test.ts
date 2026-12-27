@@ -2,7 +2,7 @@ import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,7 +10,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc, getProviderCatalogRpc,
-  getSwarmBoardDetailRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent, type ProviderCatalogEntry, type RosterCallDetailInput,
+  getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent, type ProviderCatalogEntry, type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import {
@@ -1740,12 +1740,15 @@ test("live roster fallback and panel recheck settings after provider discovery",
 
 async function swarmRpcFixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "team-rpc-"));
+  for (const id of ["worker", "helper", "lead"]) await mkdir(join(directory, id));
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const values = {
     ...DEFAULT_TEAM_SETTINGS,
     presets: [{ ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "main" })) }],
     swarmMode: buildSwarmModeTogglePatch(undefined, true, { durationHours: null, concurrencyMode: "target", targetConcurrency: 8 }),
   };
+  delete values.swarmMode.autoDispatch;
+  delete values.swarmMode.peerWake;
   const runtime = new SwarmRuntimeService({
     homeDir, directory, getSettings: () => values, isReady: () => true,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
@@ -1767,10 +1770,12 @@ async function swarmRpcFixture(t: TestContext) {
       },
       ref: (id: string) => ({
         address: { serverId: "local" }, refresh: async () => ({ agent: rows.find(row => row.id === id) }),
+        queue: { list: async () => ({ held: false, items: [] }) },
+        send: async () => {},
       }),
     },
     workspaces: { ref: (id: string) => ({ refresh: async () => ({
-      id, workspaceDirectory: directory, workspaceKind: "worktree", branch: "swarm/" + id,
+      id, workspaceDirectory: join(directory, id), workspaceKind: "worktree", branch: "swarm/" + id,
       parentWorkspaceId: id === "helper" ? "lead" : root.workspaceId,
     }) }) },
     hosts: { list: async () => ({ self: { serverId: "local" } }) },
@@ -1778,6 +1783,46 @@ async function swarmRpcFixture(t: TestContext) {
   } as unknown as HostPaseoApi;
   return { directory, values, runtime, root, rows, paseo };
 }
+
+test("a peer_wake advances subscribed eventSeq and both registered RPC pages at the same revision", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  values.swarmMode.peerWake = true;
+  const plan = await runtime.planDispatch(paseo, root, {
+    operationId: "plan", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
+  });
+  if (!plan.ok) assert.fail(plan.code);
+  const { ptm_swarm } = plan.dispatches[0].createAgentParams.labels;
+  const worker = { ...root, id: "worker", status: "idle" as const, parentAgentId: root.id, labels: { ptm_swarm }, metadata: {} };
+  rows.push(worker);
+  const opened = await runtime.authorizeOpenBefore(paseo, {
+    ...worker, agentId: worker.id, purpose: "interactive", reason: "create",
+  }, { root, parent: root, maxDepth: 2 });
+  assert.ok(opened.authorized);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const updates: SwarmUpdatesEvent[] = [];
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  await handlers.get(swarmUpdatesSubscription.name)!(scope, {
+    paseo, signal: controller.signal, push: async value => { updates.push(swarmUpdatesSubscription.event.parse(value)); },
+  });
+  await runtime.onAgentTurnBefore(paseo, worker, "busy");
+  const post = await runtime.executeBoardAction(paseo, root, {
+    action: "post", messageKind: "blocker", body: "Check the API", toTaskId: "api",
+    expectedVersion: plan.revision, operationId: "post",
+  });
+  if (!post.ok || !("eventSeq" in post)) assert.fail(JSON.stringify(post));
+  await runtime.onAgentTurnAfter(paseo, worker, "busy", "completed");
+  const query = { ...scope, runId: plan.runId, generation: plan.generation, afterSeq: post.eventSeq };
+  const page = getSwarmEventsRpc.output.parse(await handlers.get(getSwarmEventsRpc.name)!({ ...query, kind: "peer_wake" }, { paseo }));
+  const wake = page.events.find(event => event.deliveryStatus === "queued");
+  assert.ok(wake, JSON.stringify(page));
+  assert.ok(updates.some(update => update.eventSeq === wake.seq && update.revision === post.revision));
+  const changes = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!(query, { paseo }));
+  assert.ok(changes.events.some(event => event.seq === wake.seq));
+  assert.ok(changes.recentMessages?.some(message => message.kind === "blocker" && message.toTaskId === "api"));
+  assert.ok(!JSON.stringify([page, changes, updates]).includes(ptm_swarm));
+});
 
 test("Swarm RPCs skip live and stored board reads on child scan cancellation but tolerate ordinary failures", async t => {
   const { values, runtime, root, paseo } = await swarmRpcFixture(t);
@@ -1864,7 +1909,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
     const { labels } = spec.createAgentParams;
     assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
     const id = spec.taskId;
-    const row = { ...root, id, workspaceId: id, cwd: directory, labels, parentAgentId: parent.id, metadata: {},
+    const row = { ...root, id, workspaceId: id, cwd: join(directory, id), labels, parentAgentId: parent.id, metadata: {},
       status: id === "worker" ? "idle" as const : "running" as const, nextTurnPending: id === "worker" };
     rows.push(row);
     if (id === "lead") {

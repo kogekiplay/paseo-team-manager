@@ -70,6 +70,9 @@ async function setup(t: TestContext, targetConcurrency?: number) {
       durationHours: null, maxDepth: 2, ...(targetConcurrency && { concurrencyMode: "target", targetConcurrency }),
     }),
   };
+  // This fixture exercises the v0.18 six-label protocol on an existing active window.
+  delete settings.swarmMode.autoDispatch;
+  delete settings.swarmMode.peerWake;
   const rows: Agent[] = [commander];
   const host = { ready: true, error: false, now: Date.now() };
   const branches = new Map<string, string>();

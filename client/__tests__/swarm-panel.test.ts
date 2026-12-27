@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import * as contractsModule from "../../shared/contracts.ts";
 import type {
+  SwarmEvent,
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmMessageSummary,
@@ -49,6 +50,9 @@ type PureSwarmPanelHelpers = Pick<
   | "formatSwarmIntegrationDisplayStatus"
   | "orderSwarmFeedMessages"
   | "formatSwarmMessageTime"
+  | "mergeSwarmPanelFeedItems"
+  | "buildSwarmPanelAgentLabelMap"
+  | "createSwarmPanelWakeFeedLoader"
 >;
 
 function loadPureSwarmPanelHelpers(): PureSwarmPanelHelpers {
@@ -2215,5 +2219,652 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     assert.deepEqual(f2.absoluteScrolls, []);
     assert.deepEqual(f2.relativeScrolls, [478]);
     f2.unmount();
+  });
+
+  it("v0.19.0 Wave 2C: accepts same-revision peer_wake eventSeq advances and wires blocker + toTaskId cleanly in swarm-panel-section.tsx", () => {
+    // 1. shouldRefreshFromSwarmUpdateEvent accepts advancing eventSeq at same revision (peer_wake)
+    const rev5Seq5 = shouldRefreshFromSwarmUpdateEvent({
+      event: makeEvent({
+        revision: 5,
+        eventSeq: 5,
+        updatedAtMs: 2_000,
+        reason: "board",
+      }),
+      expectedRootCommanderId: "cmd-1",
+      lastCursor: null,
+    });
+    assert.equal(rev5Seq5.shouldRefresh, true);
+    assert.equal(rev5Seq5.nextCursor?.eventSeq, 5);
+
+    // Same revision, same updatedAtMs, strictly higher eventSeq (peer_wake) -> MUST refresh!
+    const peerWakeSeq6 = shouldRefreshFromSwarmUpdateEvent({
+      event: makeEvent({
+        revision: 5,
+        eventSeq: 6,
+        updatedAtMs: 2_000,
+        reason: "peer_wake",
+      }),
+      expectedRootCommanderId: "cmd-1",
+      lastCursor: rev5Seq5.nextCursor,
+    });
+    assert.equal(peerWakeSeq6.shouldRefresh, true);
+    assert.equal(peerWakeSeq6.nextCursor?.eventSeq, 6);
+
+    // Regressing eventSeq at same revision -> MUST reject!
+    const staleSeq5 = shouldRefreshFromSwarmUpdateEvent({
+      event: makeEvent({
+        revision: 5,
+        eventSeq: 5,
+        updatedAtMs: 3_000,
+        reason: "peer_wake",
+      }),
+      expectedRootCommanderId: "cmd-1",
+      lastCursor: peerWakeSeq6.nextCursor,
+    });
+    assert.equal(staleSeq5.shouldRefresh, false);
+    assert.equal(staleSeq5.nextCursor?.eventSeq, 6);
+
+    // 2. selectFresherSwarmBoard & shouldClearSwarmDetailCache compare eventSeq at equal revision
+    const boardRev5Seq5 = makeBoard({
+      revision: 5,
+      eventSeq: 5,
+      snapshotUpdatedAtMs: 2_000,
+    });
+    const boardRev5Seq6 = makeBoard({
+      revision: 5,
+      eventSeq: 6,
+      snapshotUpdatedAtMs: 2_000,
+    });
+    assert.equal(
+      selectFresherSwarmBoard(boardRev5Seq5, boardRev5Seq6),
+      boardRev5Seq6,
+    );
+    assert.equal(
+      selectFresherSwarmBoard(boardRev5Seq6, boardRev5Seq5),
+      boardRev5Seq6,
+    );
+    assert.equal(
+      shouldClearSwarmDetailCache({
+        prevParentBoard: boardRev5Seq5,
+        nextParentBoard: boardRev5Seq6,
+        detailBoard: boardRev5Seq5,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldClearSwarmDetailCache({
+        prevParentBoard: boardRev5Seq6,
+        nextParentBoard: boardRev5Seq5,
+        detailBoard: boardRev5Seq6,
+      }),
+      false,
+    );
+
+    // 3. Source verification: exhaustive blocker key, unified route formatter, toTaskId jump, RN compliance
+    const panelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
+      "utf8",
+    );
+    assert.match(panelSrc, /blocker:\s*"panel\.swarm\.messageKinds\.blocker"/);
+    assert.match(panelSrc, /formatSwarmCollaborationMessageRoute/);
+    assert.match(panelSrc, /formatSwarmMessageRouteText/);
+    assert.match(panelSrc, /route\.directedTaskId/);
+    assert.match(panelSrc, /panel\.swarm\.toTaskBadge/);
+    assert.equal(panelSrc.includes("setInterval"), false);
+    assert.equal(
+      /<(?:div|span|button|input|svg|path|section|header|footer|ul|li|p|h[1-6])\b/i.test(
+        panelSrc,
+      ),
+      false,
+    );
+  });
+
+  it("R1-3-P2-1 & R1-3-P2-2: incrementally loads, deduplicates, cancels, and merges peer_wake events in panel Feed with instance-distinct labels", async () => {
+    const {
+      mergeSwarmPanelFeedItems,
+      buildSwarmPanelAgentLabelMap,
+      createSwarmPanelWakeFeedLoader,
+    } = loadPureSwarmPanelHelpers();
+
+    const makeWake = (
+      seq: number,
+      deliveryStatus: "queued" | "deferred" | "failed" | "suppressed",
+      atMs: number,
+    ) => ({
+      seq,
+      revision: 5,
+      atMs,
+      kind: "peer_wake" as const,
+      actorAgentId: "agent-be-1",
+      actorRoleId: "backend",
+      targetAgentId: "agent-be-2",
+      targetRoleId: "backend",
+      wakeReason: "blocker" as const,
+      deliveryStatus,
+      summary: `Wake ${deliveryStatus}`,
+    });
+
+    // 1. Incremental loader seeds via getEvents, then pulls via getChanges, deduplicates by seq, and handles needsResync
+    const loader = createSwarmPanelWakeFeedLoader("ws-1:cmd-1:run-1:1");
+    let eventsCalls = 0;
+    let changesCalls = 0;
+    const changesAfterSeqs: number[] = [];
+
+    await loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+      getEvents: async () => {
+        eventsCalls += 1;
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 5,
+          eventSeq: 6,
+          evictedThroughSeq: 0,
+          events: [
+            { seq: 5, revision: 5, atMs: 1_000, kind: "status_changed", taskId: "t-1", toStatus: "in_progress" },
+            makeWake(6, "queued", 2_000),
+          ],
+          nextAfterSeq: 6,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      getChanges: async () => {
+        throw new Error("should seed via getEvents first");
+      },
+    });
+
+    assert.equal(eventsCalls, 1);
+    assert.equal(loader.getState().consumedSeq, 6);
+    assert.deepEqual(
+      loader.getState().events.map((e) => [e.seq, e.deliveryStatus]),
+      [[6, "queued"]],
+    );
+
+    // Incremental fetch pulls seq 6 (duplicate) + seq 7 (deferred) + seq 8 (failed) + seq 9 (suppressed)
+    await loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+      getEvents: async () => {
+        throw new Error("should use getChanges when seeded");
+      },
+      getChanges: async (afterSeq) => {
+        changesCalls += 1;
+        changesAfterSeqs.push(afterSeq);
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 5,
+          eventSeq: 9,
+          evictedThroughSeq: 0,
+          events: [
+            makeWake(6, "queued", 2_000),
+            makeWake(7, "deferred", 3_000),
+            makeWake(8, "failed", 4_000),
+            makeWake(9, "suppressed", 5_000),
+          ],
+          nextAfterSeq: 9,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: ["events"],
+        };
+      },
+    });
+
+    assert.equal(changesCalls, 1);
+    assert.deepEqual(changesAfterSeqs, [6]);
+    assert.equal(loader.getState().consumedSeq, 9);
+    assert.deepEqual(
+      loader.getState().events.map((e) => [e.seq, e.deliveryStatus]),
+      [
+        [6, "queued"],
+        [7, "deferred"],
+        [8, "failed"],
+        [9, "suppressed"],
+      ],
+    );
+
+    // Concurrency cancellation: hiding panel / leaving feed cancels in-flight response
+    let resolveLate!: (v: Awaited<ReturnType<Parameters<typeof loader.fetchIncremental>[3]["getChanges"]>>) => void;
+    const lateFetch = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+      getEvents: async () => {
+        throw new Error("not expected");
+      },
+      getChanges: () =>
+        new Promise((resolve) => {
+          resolveLate = resolve;
+        }),
+    });
+    loader.cancelPending();
+    resolveLate({
+      ok: true,
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      eventSeq: 10,
+      evictedThroughSeq: 0,
+      events: [makeWake(10, "queued", 6_000)],
+      nextAfterSeq: 10,
+      hasMore: false,
+      needsResync: false,
+      tasks: [],
+      changedSections: ["events"],
+    });
+    await lateFetch;
+    assert.equal(loader.getState().consumedSeq, 9, "cancelled fetch must not commit seq 10");
+
+    // 2. Merged feed interleaves recentMessages and deduplicated peer_wake events newest-first
+    const merged = mergeSwarmPanelFeedItems(
+      [
+        {
+          messageId: "m-1",
+          kind: "blocker",
+          fromAgentId: "agent-be-1",
+          fromRoleId: "backend",
+          toAgentId: "agent-be-2",
+          toRoleId: null,
+          toTaskId: "t-2",
+          taskId: "t-1",
+          body: "API schema mismatch",
+          createdAtMs: 3_500,
+        },
+      ],
+      [...loader.getState().events, makeWake(6, "queued", 2_000)],
+    );
+    assert.deepEqual(
+      merged.map((item) =>
+        item.kind === "peer_wake" ? `wake:${item.event.seq}` : `msg:${item.message.messageId}`,
+      ),
+      ["wake:9", "wake:8", "msg:m-1", "wake:7", "wake:6"],
+    );
+
+    // 3. Duplicate agent titles disambiguate cleanly so same-role instances never collapse
+    const agentMap = buildSwarmPanelAgentLabelMap(
+      [
+        {
+          agentId: "agent-be-1",
+          title: "[backend]",
+          status: "running",
+          roleId: "backend",
+        } as WorkspaceTeamAgent,
+        {
+          agentId: "agent-be-2",
+          title: "[backend]",
+          status: "idle",
+          roleId: "backend",
+        } as WorkspaceTeamAgent,
+      ],
+      null,
+      loader.getState().events,
+    );
+    assert.notEqual(agentMap.get("agent-be-1"), agentMap.get("agent-be-2"));
+    assert.match(agentMap.get("agent-be-1") ?? "", /agent-be/);
+    assert.match(agentMap.get("agent-be-2") ?? "", /agent-be/);
+
+    // 4. team-panel passes panelVisible into SwarmPanelSection
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+    assert.match(teamPanelSrc, /panelVisible=\{panelVisible\}/);
+  });
+
+  it("R2-3-P2-1, R2-3-P2-2 & R2-3-P2-3: panel Feed paginates hasMore without skipping #42, keeps single coalesced in-flight RPC with AbortSignal, and disambiguates colliding long agent IDs", async () => {
+    const {
+      buildSwarmPanelAgentLabelMap,
+      createSwarmPanelWakeFeedLoader,
+    } = loadPureSwarmPanelHelpers();
+
+    const makeWake = (seq: number): SwarmEvent => ({
+      seq,
+      revision: 10,
+      atMs: 1_700_000_000_000 + seq * 100,
+      kind: "peer_wake",
+      actorAgentId: "abcdef-first-long-1234",
+      actorRoleId: "backend",
+      targetAgentId: "abcdef-second-long-1234",
+      targetRoleId: "backend",
+      wakeReason: "mention",
+      deliveryStatus: "queued",
+      summary: `wake-${seq}`,
+    });
+
+    // 1. R2-3-P2-1: Seed at seq=1, then 41 new events (seq 2..42) with page size 40 ->
+    // page 1 returns 2..41 (nextAfterSeq=41, eventSeq=42, hasMore=true), page 2 returns [42].
+    // Loader MUST paginate via nextAfterSeq and NEVER skip event #42!
+    {
+      const loader = createSwarmPanelWakeFeedLoader("ws-1:cmd-1:run-1:1");
+      await loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+        getEvents: async () => ({
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 1,
+          eventSeq: 1,
+          evictedThroughSeq: 0,
+          events: [makeWake(1)],
+          hasMore: false,
+          nextBeforeSeq: null,
+          nextAfterSeq: 1,
+          needsResync: false,
+        }),
+        getChanges: async () => {
+          throw new Error("not expected during seed");
+        },
+      });
+      assert.equal(loader.getState().consumedSeq, 1);
+
+      const requestedAfterSeqs: number[] = [];
+      const page1Events = Array.from({ length: 40 }, (_, i) => makeWake(i + 2)); // 2..41
+      const page2Events = [makeWake(42)];
+      await loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+        getEvents: async () => {
+          throw new Error("not expected");
+        },
+        getChanges: async (afterSeq) => {
+          requestedAfterSeqs.push(afterSeq);
+          if (afterSeq === 1) {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 10,
+              eventSeq: 42,
+              evictedThroughSeq: 0,
+              events: page1Events,
+              nextAfterSeq: 41,
+              hasMore: true,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["events"],
+            };
+          }
+          if (afterSeq === 41) {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 10,
+              eventSeq: 42,
+              evictedThroughSeq: 0,
+              events: page2Events,
+              nextAfterSeq: 42,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["events"],
+            };
+          }
+          throw new Error(`Unexpected afterSeq=${afterSeq}`);
+        },
+      });
+
+      assert.deepEqual(requestedAfterSeqs, [1, 41]);
+      assert.equal(loader.getState().consumedSeq, 42);
+      assert.equal(loader.getState().events.length, 42);
+      assert.equal(loader.getState().events.at(-1)?.seq, 42);
+    }
+
+    // 2. R2-3-P2-2: Single in-flight per Run + coalesced follow-up + AbortSignal cancellation
+    {
+      const loader = createSwarmPanelWakeFeedLoader("ws-1:cmd-1:run-1:1");
+      await loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+        getEvents: async () => ({
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 1,
+          eventSeq: 1,
+          evictedThroughSeq: 0,
+          events: [makeWake(1)],
+          hasMore: false,
+          nextBeforeSeq: null,
+          nextAfterSeq: 1,
+          needsResync: false,
+        }),
+        getChanges: async () => {
+          throw new Error("seed only");
+        },
+      });
+
+      let activeRequests = 0;
+      let maxConcurrent = 0;
+      let totalCalls = 0;
+      const resolvers: Array<() => void> = [];
+
+      const transport: Parameters<typeof loader.fetchIncremental>[3] = {
+        getEvents: async () => {
+          throw new Error("not expected");
+        },
+        getChanges: (afterSeq, signal) => {
+          totalCalls += 1;
+          activeRequests += 1;
+          if (activeRequests > maxConcurrent) maxConcurrent = activeRequests;
+          const callIndex = totalCalls;
+          return new Promise((resolve, reject) => {
+            const onAbort = () => {
+              activeRequests -= 1;
+              reject(new Error("aborted"));
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+            resolvers.push(() => {
+              if (signal?.aborted) return;
+              signal?.removeEventListener("abort", onAbort);
+              activeRequests -= 1;
+              const nextSeq = afterSeq + 1;
+              resolve({
+                ok: true,
+                runId: "run-1",
+                generation: 1,
+                revision: 1 + callIndex,
+                eventSeq: nextSeq,
+                evictedThroughSeq: 0,
+                events: [makeWake(nextSeq)],
+                nextAfterSeq: nextSeq,
+                hasMore: false,
+                needsResync: false,
+                tasks: [],
+                changedSections: ["events"],
+              });
+            });
+          });
+        },
+      };
+
+      // Trigger 4 rapid version updates for the SAME Run while 1st request is in flight:
+      // MUST keep maxConcurrent === 1 and coalesce into 1 single follow-up pass (totalCalls === 2)
+      const p1 = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, transport);
+      const p2 = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, transport);
+      const p3 = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, transport);
+      const p4 = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, transport);
+      assert.equal(activeRequests, 1);
+      assert.equal(totalCalls, 1);
+
+      // Resolve pass 1 -> triggers exactly 1 coalesced follow-up pass
+      resolvers.shift()!();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(activeRequests, 1);
+      assert.equal(totalCalls, 2);
+
+      // Resolve pass 2 -> settles all coalesced callers
+      resolvers.shift()!();
+      await Promise.all([p1, p2, p3, p4]);
+      assert.equal(activeRequests, 0);
+      assert.equal(maxConcurrent, 1);
+      assert.equal(totalCalls, 2);
+      assert.equal(loader.getState().consumedSeq, 3);
+
+      // Now test AbortSignal cancellation on hide/tab-switch: cancels in-flight RPC immediately
+      // so restarting fetch NEVER overlaps 2 active requests!
+      let capturedSignal: AbortSignal | undefined;
+      const abortedFetch = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+        getEvents: async () => {
+          throw new Error("not expected");
+        },
+        getChanges: (afterSeq, signal) => {
+          capturedSignal = signal;
+          return transport.getChanges(afterSeq, signal);
+        },
+      });
+      assert.equal(activeRequests, 1);
+      assert.equal(capturedSignal?.aborted, false);
+
+      loader.cancelPending();
+      assert.equal(capturedSignal?.aborted, true, "cancelPending must abort transport signal");
+      assert.equal(activeRequests, 0, "aborted request must leave 0 in-flight requests");
+      await abortedFetch;
+
+      // Restarting fetch after cancel must have at most 1 in-flight (never 2)
+      const restarted = loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, transport);
+      assert.equal(activeRequests, 1);
+      assert.equal(maxConcurrent, 1);
+      resolvers.pop()!();
+      await restarted;
+      assert.equal(activeRequests, 0);
+      assert.equal(loader.getState().consumedSeq, 4);
+    }
+
+    // 2b. R3-3-P2-1: Un-abortable host transport (matching @getpaseo/plugin@0.22.3 1-arg `useRpc`
+    // that ignores AbortSignal): leave Feed (`cancelPending`) and immediately return to the SAME
+    // Run BEFORE the 1st host RPC settles -> physical host concurrency MUST stay <= 1, cancelled
+    // response MUST NOT commit, and once RPC #1 settles the coalesced follow-up runs automatically.
+    {
+      const loader = createSwarmPanelWakeFeedLoader("ws-1:cmd-1:run-1:1");
+      await loader.fetchIncremental("ws-1:cmd-1:run-1:1", "run-1", 1, {
+        getEvents: async () => ({
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 1,
+          eventSeq: 1,
+          evictedThroughSeq: 0,
+          events: [makeWake(1)],
+          hasMore: false,
+          nextBeforeSeq: null,
+          nextAfterSeq: 1,
+          needsResync: false,
+        }),
+        getChanges: async () => {
+          throw new Error("seed only");
+        },
+      });
+
+      let physicalInFlight = 0;
+      let maxPhysicalInFlight = 0;
+      let hostCalls = 0;
+      const pendingHostResolvers: Array<() => void> = [];
+
+      // Explicitly takes only 1 parameter (ignoring AbortSignal, exact Paseo 0.22.3 useRpc shape)
+      const unabortableTransport: Parameters<typeof loader.fetchIncremental>[3] = {
+        getEvents: async () => {
+          throw new Error("not expected");
+        },
+        getChanges: (afterSeq) => {
+          hostCalls += 1;
+          physicalInFlight += 1;
+          if (physicalInFlight > maxPhysicalInFlight) {
+            maxPhysicalInFlight = physicalInFlight;
+          }
+          const callNo = hostCalls;
+          return new Promise((resolve) => {
+            pendingHostResolvers.push(() => {
+              physicalInFlight -= 1;
+              const nextSeq = callNo === 1 ? afterSeq + 1 : afterSeq + 2;
+              resolve({
+                ok: true,
+                runId: "run-1",
+                generation: 1,
+                revision: 1 + callNo,
+                eventSeq: nextSeq,
+                evictedThroughSeq: 0,
+                events: [makeWake(nextSeq)],
+                nextAfterSeq: nextSeq,
+                hasMore: false,
+                needsResync: false,
+                tasks: [],
+                changedSections: ["events"],
+              });
+            });
+          });
+        },
+      };
+
+      // Step 1: Start RPC #1 on Feed
+      const firstCall = loader.fetchIncremental(
+        "ws-1:cmd-1:run-1:1",
+        "run-1",
+        1,
+        unabortableTransport,
+      );
+      assert.equal(physicalInFlight, 1);
+      assert.equal(hostCalls, 1);
+
+      // Step 2: Leave Feed -> cancelPending() invalidates logical result, but host RPC #1 is still in flight!
+      loader.cancelPending();
+      await firstCall;
+      assert.equal(physicalInFlight, 1, "un-abortable host RPC #1 is still physically in flight");
+      assert.equal(loader.getState().loading, false);
+
+      // Step 3: Return to the SAME Run's Feed before RPC #1 settles -> MUST NOT fire a 2nd concurrent host call!
+      const returnedCall = loader.fetchIncremental(
+        "ws-1:cmd-1:run-1:1",
+        "run-1",
+        1,
+        unabortableTransport,
+      );
+      assert.equal(physicalInFlight, 1, "returning to same Run must keep physical host concurrency <= 1");
+      assert.equal(maxPhysicalInFlight, 1);
+      assert.equal(hostCalls, 1, "second host RPC must wait until first physical RPC settles");
+
+      // Step 4: RPC #1 settles -> its cancelled seq=2 response MUST NOT commit, and RPC #2 launches automatically
+      pendingHostResolvers.shift()!();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(loader.getState().consumedSeq, 1, "cancelled RPC #1 must not commit seq=2");
+      assert.equal(hostCalls, 2, "coalesced follow-up RPC #2 starts after RPC #1 settles");
+      assert.equal(physicalInFlight, 1);
+      assert.equal(maxPhysicalInFlight, 1);
+
+      // Step 5: RPC #2 settles -> latest seq=3 commits cleanly
+      pendingHostResolvers.shift()!();
+      await returnedCall;
+      assert.equal(physicalInFlight, 0);
+      assert.equal(maxPhysicalInFlight, 1);
+      assert.equal(loader.getState().consumedSeq, 3);
+      assert.equal(loader.getState().events.at(-1)?.seq, 3);
+    }
+
+    // 3. R2-3-P2-3: buildSwarmPanelAgentLabelMap disambiguates colliding long IDs
+    // (`abcdef-first-long-1234` vs `abcdef-second-long-1234`)
+    {
+      const panelMap = buildSwarmPanelAgentLabelMap(
+        [],
+        null,
+        [makeWake(1)],
+      );
+      const first = panelMap.get("abcdef-first-long-1234");
+      const second = panelMap.get("abcdef-second-long-1234");
+      assert.ok(first && second);
+      assert.notEqual(
+        first,
+        second,
+        `Colliding long IDs must produce distinct panel labels (got "${first}" vs "${second}")`,
+      );
+    }
+
+    // 4. Verify SwarmPanelSection splits lifecycle abort cleanup from version-tick trigger
+    {
+      const panelSrc = fs.readFileSync(
+        path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
+        "utf8",
+      );
+      assert.match(panelSrc, /const wakeFeedActive =/);
+      assert.match(panelSrc, /\}, \[wakeFeedActive, wakeFeedRunScopeKey\]\);/);
+      assert.match(panelSrc, /invokeSwarmRpcWithSignal/);
+    }
   });
 });

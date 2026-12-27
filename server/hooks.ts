@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isValidSwarmTicket, SWARM_TICKET_LABEL_KEY } from "../shared/swarm-plan.ts";
 import { isDeepStrictEqual } from "node:util";
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
@@ -13,7 +15,7 @@ import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID, SESSION_KIND_COMMANDER, type Team
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
 import {
-  parseSwarmAgentMarkers, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord,
+  parseSwarmAgentMarkers, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord, type SwarmManualBindingRecord,
 } from "../shared/swarm-scope.ts";
 import type { SwarmRootRuntimeState } from "./swarm-store.ts";
 
@@ -137,6 +139,39 @@ export function consistentSwarmMarkers({ labels, metadata }: Pick<SwarmScopeAgen
     }
   }
   return true;
+}
+
+/** undefined = legacy path, null = malformed or ambiguous capability. */
+export function readSwarmTicket({ labels, metadata }: Pick<SwarmScopeAgentRecord, "labels" | "metadata">) {
+  const isTicket = (key: string) => [SWARM_TICKET_LABEL_KEY, PLUGIN_ID + "." + SWARM_TICKET_LABEL_KEY]
+    .includes(swarmIdentityKey(key));
+  const tickets = Object.entries(labels ?? {}).filter(([key]) => isTicket(key));
+  if (Object.keys(metadata ?? {}).some(isTicket)) return null;
+  if (!tickets.length) return undefined;
+  if (tickets.length !== 1 || !isValidSwarmTicket(tickets[0][1]) ||
+      [labels, metadata].some(source => Object.keys(source ?? {}).some(swarmKey)) ||
+      !consistentSwarmMarkers({ labels, metadata })) return null;
+  return createHash("sha256").update(tickets[0][1]).digest("hex");
+}
+
+/** Construct a private projection. The host's open labels are read-only. */
+export function canonicalSwarmLabels(binding: SwarmManualBindingRecord, agent: Pick<SwarmScopeAgentRecord, "labels" | "metadata">) {
+  const role = readLabelValue(agent.labels, LABEL_KEYS.role)?.toLowerCase();
+  const preset = readLabelValue(agent.labels, LABEL_KEYS.preset);
+  if ((role && role !== binding.roleId) || (preset && preset !== binding.presetId) ||
+      (agent.metadata?.[METADATA_KEYS.roleId] && agent.metadata[METADATA_KEYS.roleId] !== binding.roleId) ||
+      (agent.metadata?.[METADATA_KEYS.presetId] && agent.metadata[METADATA_KEYS.presetId] !== binding.presetId)) return;
+  const labels = Object.fromEntries(Object.entries(agent.labels ?? {}).filter(([raw]) => {
+    const key = swarmIdentityKey(raw);
+    return key !== SWARM_TICKET_LABEL_KEY && key !== PLUGIN_ID + "." + SWARM_TICKET_LABEL_KEY;
+  }));
+  return {
+    ...labels, [LABEL_KEYS.role]: binding.roleId, [LABEL_KEYS.preset]: binding.presetId,
+    [SWARM_ROOT_LABEL]: binding.rootCommanderId, [SWARM_GENERATION_LABEL]: String(binding.generation),
+    [SWARM_LABEL_KEYS.runId]: binding.runId, [SWARM_LABEL_KEYS.taskId]: binding.taskId,
+    [SWARM_LABEL_KEYS.dispatchId]: binding.dispatchId, [SWARM_LABEL_KEYS.depth]: String(binding.depth),
+    ...(binding.leadFlag && { [SWARM_LABEL_KEYS.lead]: "true" }),
+  };
 }
 
 function swarmKey(key: string) {
@@ -281,6 +316,14 @@ export function resolveSwarmBinding(
       (agent.metadata?.[METADATA_KEYS.roleId] && agent.metadata[METADATA_KEYS.roleId] !== ticket.roleId) ||
       agent.provider?.trim().toLowerCase() !== ticket.targetProvider.toLowerCase() || target !== member.workspaceId ||
       (ticket.createNonce != null && ticket.createNonce !== member.markers.createNonce)) return;
+  if (ticket.autoDispatch) {
+    const job = state.dispatchJobs?.find(job => job.dispatchId === ticket.dispatchId);
+    if (ticket.status !== "bound" || !job || job.preallocatedAgentId !== agentId || job.attempt !== task.attempt ||
+        agent.metadata?.[PLUGIN_ID + ".swarm-launch-config-digest"] !== job.configDigest ||
+        (agent.model && agent.model !== job.model)) return;
+  }
+  if (ticket.ticketDigest && !state.manualBindings?.some(record => record.agentId === agentId &&
+      record.dispatchId === ticket.dispatchId && record.attempt === task.attempt)) return;
   if (ticket.status === "reserved") {
     if (board.status !== "active" || task.status !== "pending" || task.ownerAgentId || !ticket.createNonce ||
         ticket.consumedAtMs == null || ticket.consumedAtMs < ticket.createdAtMs ||

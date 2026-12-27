@@ -32,6 +32,7 @@ import {
 
 export * from "./project-team.ts";
 export * from "./team-planning.ts";
+export { SwarmModeSummarySchema, type SwarmModeSummary } from "./swarm-mode.ts";
 export { SwarmEventSchema, SwarmEventKindSchema, type SwarmEvent, type SwarmEventKind } from "./swarm-events.ts";
 export { SwarmBriefSummarySchema, type SwarmBriefSummary } from "./swarm-brief.ts";
 export { SwarmFileClaimSchema, SwarmFileConflictSchema, type SwarmFileClaim, type SwarmFileConflict } from "./swarm-claims.ts";
@@ -214,9 +215,13 @@ const swarmCount = z.number().int().nonnegative();
 // Spread these shapes into the two flat MCP tool schemas before their action refinements.
 const mcpId = swarmId.superRefine(refineSwarmId);
 const runTarget = { runId: mcpId.optional(), generation: z.int().positive().optional() };
-export const swarmPlanExtensionFields = { ...runTarget, ...SwarmBriefFieldsSchema.partial().shape };
+const planAndBoardFields = { ...runTarget, ...SwarmBriefFieldsSchema.partial().shape };
+export const swarmPlanExtensionFields = { ...planAndBoardFields, autoDispatch: z.boolean().optional() };
+// Expand only into the tasks[] object. The fanout shape shares all other plan fields.
+export const swarmPlanTaskExtensionFields = { existingWorkspaceId: mcpId.optional() };
 export const swarmBoardExtensionFields = {
-  ...swarmPlanExtensionFields, paths: SwarmClaimPathsInputSchema.optional(), feedback: SwarmFeedbackSchema.optional(),
+  ...planAndBoardFields, paths: SwarmClaimPathsInputSchema.optional(), feedback: SwarmFeedbackSchema.optional(),
+  toTaskId: mcpId.optional(),
   kind: SwarmEventKindSchema.optional(), afterSeq: swarmCount.optional(), beforeSeq: z.int().positive().optional(),
 };
 export const SwarmBoardActionV018Schema = z.enum([
@@ -329,6 +334,7 @@ export const WorkspaceSwarmMessageSummarySchema = z.strictObject({
   fromRoleId: swarmId,
   toAgentId: swarmId.nullable(),
   toRoleId: swarmId.nullable(),
+  toTaskId: swarmId.refine(isSafeSwarmPublicId).nullish(),
   taskId: swarmId.nullable(),
   body: swarmSummaryText.max(300),
   createdAtMs: swarmCount,
@@ -457,7 +463,7 @@ export const swarmUpdatesEventSchema = z.strictObject({
   generation: swarmCount,
   revision: swarmCount,
   status: SwarmRunStatusSchema.nullable(),
-  reason: z.enum(["board", "capacity", "watchdog", "lifecycle", "reset", "sync"]),
+  reason: z.enum(["board", "capacity", "watchdog", "lifecycle", "reset", "sync", "peer_wake"]),
   warningCount: swarmCount,
   errorCount: swarmCount,
   totalAvailableSlots: swarmCount,

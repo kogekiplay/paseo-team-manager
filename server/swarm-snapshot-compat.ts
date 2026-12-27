@@ -1,7 +1,10 @@
 import { toUSVString } from "node:util";
 import { z } from "zod";
-import { MAX_SWARM_SNAPSHOT_BYTES, SwarmBoardSnapshotSchema } from "../shared/swarm-board.ts";
+import { MAX_SWARM_MESSAGES, MAX_SWARM_SNAPSHOT_BYTES, SwarmBoardSnapshotSchema } from "../shared/swarm-board.ts";
 import { SwarmReservationSchema } from "../shared/swarm-capacity.ts";
+import { SwarmJournalSchema } from "../shared/swarm-events.ts";
+import { swarmRuntimePrivateFields, SwarmRuntimePrivateStateSchema, type SwarmRuntimePrivateState } from "../shared/swarm-runtime-state.ts";
+import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 
 const boardExtensions = ["briefMode", "brief", "fileClaims", "returnedWorktrees"];
 const taskExtensions = [
@@ -15,12 +18,15 @@ function hasExtension(value: object, fields: string[]) {
   return fields.some(key => Object.hasOwn(value, key));
 }
 
-// Keep the v0.17 store invariants, including the previous generation ticket rules.
-// The shared board validator also understands newer optional fields after the upgrade.
-const legacySchema = z.strictObject({
+const reservationExtensions = ["targetWorkspaceId", "deliveryOwner", "autoDispatch", "ticketDigest", "openedWithSwarmTools"];
+const privateKeys = Object.keys(swarmRuntimePrivateFields);
+const validUnicode = (value: string) => toUSVString(value) === value;
+
+// Common envelope invariants, including the previous-generation ticket rules.
+const envelope = z.strictObject({
   version: z.literal(1),
-  serverId: SwarmBoardSnapshotSchema.shape.serverId,
-  rootCommanderId: SwarmBoardSnapshotSchema.shape.rootCommanderId,
+  serverId: SwarmBoardSnapshotSchema.shape.serverId.refine(validUnicode),
+  rootCommanderId: SwarmBoardSnapshotSchema.shape.rootCommanderId.refine(validUnicode),
   configGeneration: z.string().min(1),
   runGeneration: z.int().positive(),
   board: SwarmBoardSnapshotSchema,
@@ -28,18 +34,47 @@ const legacySchema = z.strictObject({
   updatedAtMs: z.int().nonnegative(),
 }).refine(root => {
   const { board, runGeneration, reservations } = root;
-  return toUSVString(root.serverId) === root.serverId && toUSVString(root.rootCommanderId) === root.rootCommanderId
-    && board.serverId === root.serverId && board.rootCommanderId === root.rootCommanderId
+  return board.serverId === root.serverId && board.rootCommanderId === root.rootCommanderId
     && board.generation === runGeneration && board.updatedAtMs <= root.updatedAtMs
-    && !hasExtension(board, boardExtensions)
-    && board.tasks.every(task => !hasExtension(task, taskExtensions)
-      && (task.ownerAgentId === null) === (task.status === "pending"))
-    && board.operationReceipts.every(receipt => !hasExtension(receipt, receiptExtensions))
     && new Set(reservations.map(ticket => ticket.dispatchId)).size === reservations.length
-    && reservations.every(ticket => !Object.hasOwn(ticket, "returnedBy") && ticket.rootCommanderId === root.rootCommanderId
+    && reservations.every(ticket => ticket.rootCommanderId === root.rootCommanderId
       && (ticket.generation === runGeneration ? ticket.runId === board.runId
         : ticket.generation < runGeneration && ticket.status !== "reserved" && ticket.runId !== board.runId));
 });
+
+export function swarmPrivateFields(root: object): SwarmRuntimePrivateState {
+  return Object.fromEntries(Object.entries(root).filter(([key]) => privateKeys.includes(key)));
+}
+
+export const SwarmRootSnapshotSchema = envelope.safeExtend({
+  journal: SwarmJournalSchema.optional(), ...swarmRuntimePrivateFields,
+}).refine(root => SwarmRuntimePrivateStateSchema.safeParse(swarmPrivateFields(root)).success
+  && root.dispatchJobs?.every(job => matchesSwarmRunScope(root.board, job)) !== false
+  && root.manualBindings?.every(binding => matchesSwarmRunScope(root.board, binding)) !== false);
+
+// Freeze the old wire shape separately from the new writer. In particular, the
+// old message decoder required toAgentIds even when the list was empty.
+function oldFields(root: z.infer<typeof envelope>) {
+  return root.reservations.every(ticket => !hasExtension(ticket, reservationExtensions))
+    && root.board.messages.every(message => !Object.hasOwn(message, "toTaskId")
+      && ["finding", "contract", "mention", "evidence"].includes(message.kind));
+}
+const legacySchema = envelope.refine(root => oldFields(root)
+  && !hasExtension(root.board, boardExtensions)
+  && root.board.tasks.every(task => !hasExtension(task, taskExtensions)
+    && (task.ownerAgentId === null) === (task.status === "pending"))
+  && root.board.operationReceipts.every(receipt => !hasExtension(receipt, receiptExtensions))
+  && root.reservations.every(ticket => !Object.hasOwn(ticket, "returnedBy")));
+
+export const SwarmRootV018Schema = envelope.safeExtend({
+  board: SwarmBoardSnapshotSchema.safeExtend({
+    messages: SwarmBoardSnapshotSchema.shape.messages.element.safeExtend({
+      toAgentIds: SwarmBoardSnapshotSchema.shape.messages.element.shape.toAgentIds.unwrap(),
+    }).array().max(MAX_SWARM_MESSAGES),
+  }),
+  journal: SwarmJournalSchema.optional(),
+}).refine(root => oldFields(root) && root.journal?.events.every(event => event.kind !== "peer_wake" &&
+  !Object.hasOwn(event, "toTaskId")) !== false);
 
 type RecordValue = Record<string, unknown>;
 export type SwarmSnapshotProjection =
@@ -110,4 +145,74 @@ export function downgradeSwarmRootV018ToV017(raw: unknown): SwarmSnapshotProject
     },
   };
   return validateSwarmRootV017(snapshot);
+}
+
+export type SwarmSnapshotProjectionV018 =
+  | { ok: true; snapshot: z.infer<typeof SwarmRootV018Schema>; issues: string[] }
+  | { ok: false; issues: string[] };
+
+export function validateSwarmRootV018(raw: unknown): SwarmSnapshotProjectionV018 {
+  try {
+    if (Buffer.byteLength(JSON.stringify(raw)) > MAX_SWARM_SNAPSHOT_BYTES) {
+      return { ok: false, issues: ["SNAPSHOT_TOO_LARGE"] };
+    }
+    const parsed = SwarmRootV018Schema.safeParse(raw);
+    if (parsed.success) return { ok: true, snapshot: parsed.data, issues: [] };
+  } catch {
+    // A malformed or non-serializable record cannot be projected.
+  }
+  return { ok: false, issues: ["INVALID_SNAPSHOT"] };
+}
+
+/** Offline only. Back up the original before persisting the validated projection. */
+export function downgradeSwarmRootV019ToV018(raw: unknown): SwarmSnapshotProjectionV018 {
+  try {
+    if (!record(raw)) return { ok: false, issues: ["INVALID_SNAPSHOT"] };
+    if (raw.unsettled || raw.outcome_unknown) return { ok: false, issues: ["UNSETTLED"] };
+    if (Buffer.byteLength(JSON.stringify(raw)) > MAX_SWARM_SNAPSHOT_BYTES) {
+      return { ok: false, issues: ["SNAPSHOT_TOO_LARGE"] };
+    }
+    const parsed = SwarmRootSnapshotSchema.safeParse(raw);
+    if (!parsed.success) return { ok: false, issues: ["INVALID_SNAPSHOT"] };
+    const root = parsed.data;
+    const { board, journal, reservations, dispatchJobs = [], manualBindings = [] } = root;
+    const settled = (item: { taskId: string; attempt: number }) => board.tasks.some(task =>
+      task.taskId === item.taskId && (task.attempt > item.attempt ||
+        (task.attempt === item.attempt && (task.status === "done" || task.status === "failed"))));
+    const issues: string[] = [];
+    if (board.status !== "completed") issues.push("ACTIVE_RUN");
+    if (dispatchJobs.some(job => job.phase === "outcome_unknown")) issues.push("OUTCOME_UNKNOWN");
+    if (dispatchJobs.some(job => !["failed", "cancelled", "outcome_unknown"].includes(job.phase)
+        && !(["started", "manual"].includes(job.phase) && settled(job)))) issues.push("UNSETTLED_DISPATCH");
+    if (reservations.some(ticket => ticket.status === "reserved" || (ticket.status === "bound" &&
+        !settled({ taskId: ticket.taskId, attempt: ticket.taskAttempt ?? 1 })))) issues.push("UNSETTLED_RESERVATION");
+    if (root.pendingNotifications?.length) issues.push("PENDING_NOTIFICATIONS");
+    if (Object.values(root.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null)) {
+      issues.push("UNSETTLED_DELIVERY");
+    }
+    if (board.returnedWorktrees?.length) issues.push("UNRESOLVED_WORKTREES");
+    if (manualBindings.some(binding => !settled(binding) || reservations.some(ticket =>
+      ticket.dispatchId === binding.dispatchId && ticket.status === "bound"))) issues.push("UNSETTLED_MANUAL_BINDINGS");
+    if (issues.length) return { ok: false, issues };
+
+    // Preserve the public head and all retained event IDs. Dropping through the
+    // last private wake forces older cursors to resync without reusing a seq.
+    const through = journal?.events.findLast(event => event.kind === "peer_wake")?.seq;
+    return validateSwarmRootV018({
+      ...without(root, privateKeys),
+      reservations: reservations.map(ticket => without(ticket, reservationExtensions)),
+      board: {
+        ...board,
+        messages: board.messages.map(({ toTaskId, ...message }) => ({
+          ...message, kind: message.kind === "blocker" ? "finding" : message.kind,
+        })),
+      },
+      ...(journal && { journal: {
+        ...journal, evictedThroughSeq: through ?? journal.evictedThroughSeq,
+        events: journal.events.filter(event => !through || event.seq > through).map(({ toTaskId, ...event }) => event),
+      } }),
+    });
+  } catch {
+    return { ok: false, issues: ["INVALID_SNAPSHOT"] };
+  }
 }

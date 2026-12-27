@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.18.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.19.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
@@ -69,7 +69,7 @@ v0.18.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
   - 优先复用目标提供方、模型和工作区均匹配的 `idle` 实例，同批每实例接一项任务。“待命”表示已有的 `idle` 实例数。普通待命实例不占槽位，Swarm 会为已确认的待唤醒实例留位。每角色仅保留最新的一个健康上下文。指挥调用 `archive_agent` 归档符合条件的多余副本、已交接的旧提供方会话和已关闭的子会话。外部 worktree 的空闲会话由指挥审查合入后显式归档。
   - 只读角色共享工作区。可写角色（`backend`、`frontend`、`qa`、`devops` 等）仅在可写文件白名单严格互斥且无构建、依赖、提交冲突时共享，子智能体禁止并发提交或安装依赖。文件重叠、构建测试锁冲突或多方案竞争时调用 `create_workspace(isolation: "worktree")`，完成后由指挥审查合入。默认 `mode: "branch-off"` 新建分支时用 `branchName` 指定新分支名，用 `baseBranch` 指定基线。仅在 `mode: "checkout-branch"` 检出已有分支时传 `branch`。
 
-#### True Swarm 的层级与共享容量（v0.18.0）
+#### True Swarm 的层级与共享容量（v0.19.0）
 
 每位顶层或显式下级指挥各自作为 Root（深度 0），按 `(serverId, rootCommanderId)` 隔离任务黑板、运行代次和预留账本。Root 与其 Lead 共享本机跨 worktree 的调度容量。独立下级指挥及其子树另计。
 
@@ -183,7 +183,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.18.0 保持 `SETTINGS_VERSION = 9`。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，两项设置都排除在成员配置和团队同步指纹之外。
+    - v0.19.0 保持 `SETTINGS_VERSION = 9`。`swarmMode.autoDispatch`、`swarmMode.peerWake` 为可选布尔值，旧窗口缺省时按关闭解析，主动开启的新窗口默认启用两者。单独调整开关保留原激活时间和到期时间。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，两项设置都排除在成员配置和团队同步指纹之外。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -255,7 +255,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
 
-#### v0.18.0 True Swarm 运行时
+#### v0.19.0 True Swarm 运行时
 
 `server/swarm-tools.ts` 定义两个严格输入契约。`server/swarm-runtime.ts` 按宿主会话重建本机父链，核对角色、任务、运行标记和票据绑定。活跃 Root 可用两个工具，已绑定成员可用黑板。Lead 发起计划时必须仍持有标记为可拆分的 `claimed` 或 `in_progress` 任务，分支未冻结，且宿主能力快照确认 `tools === true`、`disabledTools` 未禁用 `create_agent`。能力缺失时交由父级派发。
 
@@ -265,10 +265,33 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 
 1. Root 或有派发权限的一级 Lead 传 `operationId`，以及 `tasks` 或 `fanout` 二选一，每次 1–12 项。显式任务必填 `roleId`、`title`、`goal`，可指定 `taskId`、`dependsOn`、`contractRefs`、`acceptance` 等。`fanout` 要求 `roleId`、`titlePrefix`、`goalTemplate`、`count` 和字符串数组 `targets`，数量必须匹配，模板支持 `{scope}`、`{index}`。服务端按调用者推导 `parentTaskId`。
 2. 合并现有任务和本批任务，校验依赖图（DAG）。引用不存在的任务或出现环时返回 `UNMET_DEPENDENCY`。对照活动任务和批内其他任务检查相对路径 `writePaths`（含 glob）和互斥 `resources`。冲突返回 `BATCH_CONFLICT`。同一工作区内写路径、`build`、`test`、`deps`、`git-commit` 冲突可通过独立 worktree 隔离，跨工作区共享的资源需串行。桌面操作由 Root 直属 QA 操作员持锁执行。
-3. `server/swarm-store.ts` 在同一 Root 的写队列内提交黑板和预留账本，快照以临时文件原子替换，存放在 `<paseoHome>/plugin-data/paseo-team-manager/swarm-v1/`。整批任务和票据一起落盘，容量不足返回 `CAPACITY_EXCEEDED`。`reserveSwarmSlots` 按请求逐张设置 `expiresAtMs`。默认 `inherit` 租约为 90 秒，携带 `targetBranchName` 的 `worktree` 租约为 300 秒（5 分钟），从预留时起算，包含创建工作区的时间。显式 `ttlMs` 覆盖两类默认值，`worktreeTtlMs` 优先用于独立工作树。`readTargetWorkspace` 在 Root 锁外等待宿主最多 3 秒，核验工作区 ID、类型、父工作区和分支。SDK 在租期内消费后，恢复截止时间取原截止时间和消费后 15 秒两者中的较晚值。到达截止时刻，仅宿主目录中唯一匹配、通过身份与工作区来源校验的 live nonce 能证明已创建。首次打开、对账、容量和 Watchdog 共用这份证据。Watchdog 到期时重新读取宿主目录，在 Root 锁内核对最新状态并持久化绑定或 `expired`。若到期扫描或持久化失败，单定时器依次等待 2、5、15、30 秒，之后每 60 秒重试，成功对账即重置退避。来源异常的 worktree 只影响该票据的绑定。
+3. `server/swarm-store.ts` 在同一 Root 的写队列内提交黑板和预留账本，快照以临时文件原子替换，存放在 `<paseoHome>/plugin-data/paseo-team-manager/swarm-v1/`。整批任务和票据一起落盘，容量不足返回 `CAPACITY_EXCEEDED`。`reserveSwarmSlots` 按请求逐张设置 `expiresAtMs`。手动项默认 `inherit` 租约为 90 秒，`worktree` 租约为 300 秒，包含创建工作区的时间。混合批次先保留名额，自动项处理完毕后在交付事务中为未消费的手动项签发新券，以交付时间计算租约并原子替换旧摘要。`readTargetWorkspace` 在 Root 锁外等待宿主最多 3 秒，核验工作区 ID、类型、父工作区和分支。旧标签票据消费后的恢复截止时间取原截止时间和消费后 15 秒两者中的较晚值。SDK 直派按作业阶段核实，宿主目录扫描只能观察尚待验证的创建。若到期扫描或持久化失败，单定时器依次等待 2、5、15、30 秒，之后每 60 秒重试，成功对账即重置退避。来源异常的 worktree 只影响该票据的绑定。
 4. 可执行参数只签发一次（at-most-once）。同一调用者以原 `operationId` 和相同内容重放时只返回只读回执 `replayed: true`、`existingReservations` 和 `dispatches: []`，变更内容会触发 `OPERATION_ID_CONFLICT`。请求指纹覆盖规范化后的全部调用参数，包括 `newRun`、`resetCorrupted`、`goal`、`tasks` 或 `fanout` 及显式分支参数。自动生成的分支名写入任务和回执，指纹仅取自原始请求。每个 run 的 `planOperationDigests` 按调用者和 `operationId` 持久保存，普通回执环的 1,024 条记录轮转后仍能只读重放。计划摘要达到 1,024 条后，新计划返回 `PLAN_IDEMPOTENCY_LIMIT_REACHED`，已有摘要保留至本次运行结束。
 5. 首次响应丢失或派发失败时，可对无人认领的 `pending` 任务执行 `reassign_task`，原子退役旧票据并递增 `attempt`，也可等待票据过期。随后以新 `operationId` 对原 `taskId` 重新调用 `team_swarm_plan` 取得可执行参数。直接重派已过期或已释放票据的任务时，规划事务递增 `attempt`。
-6. 调用方按 `dispatches` 顺序执行原生 Paseo MCP。默认 `isolation: "inherit"`。使用 `"worktree"` 时可传 `branchName` 和 `baseBranch`，省略分支名则自动生成，裸基线名 `main` 展开为 `refs/heads/main`。先用 `createWorkspaceParams` 调用 `create_workspace`，将实际 `workspaceId` 填入 `createAgentParams`。用生成的零 `null` 参数调用 `create_agent`，保留任务和票据标签。将 `subscribeAgentParams` 中的 `$createdAgentId` 替换为返回的会话 ID，再调用 `subscribe_agent`。此路径保留 Paseo 0.22.4 的持久父唤醒订阅与权限继承。
+6. 仅对非空 `dispatches` 中的手动项依次执行原生 Paseo MCP。默认 `isolation: "inherit"`。使用 `"worktree"` 时可传 `branchName` 和 `baseBranch`，省略分支名则自动生成，裸基线名 `main` 展开为 `refs/heads/main`。先用 `createWorkspaceParams` 调用 `create_workspace`，将实际 `workspaceId` 填入 `createAgentParams`。用生成的零 `null` 参数调用 `create_agent`，保留任务和票据标签。将 `subscribeAgentParams` 中的 `$createdAgentId` 替换为返回的会话 ID，再调用 `subscribe_agent`。此路径保留 Paseo 0.22.4 的持久父唤醒订阅与权限继承。
+
+**SDK 直派与权限天花板**
+
+- `swarmMode.autoDispatch` 控制宿主授权，计划顶层 `autoDispatch: false` 可单批转为手动。锁外调用 `evaluateSwarmLaunchPolicy`，核验调用者与 Root 实时身份、工具开关、授权模式、模型和选项，并按目标目录读取提供商能力。Lead 同时受 Root 上限约束。跨提供商或模式要求两者各自具备经核实的无限制 unattended 模式，逐项比较沙盒、审批、计划模式及工具约束。两级主体的会话与宿主 `disabledTools` 均参与核验，Claude 的 `allowedTools`、`disallowedTools`、`sandbox` 和 `settings` 也纳入安全选项。无法证明目标遵守限制时交回原生流程。`auto_accept` 只描述审批选项。创建新工作树还需要独立的 `workspace.manage` 授权证据。权限不足时由宿主的原生流程接手，响应给出 `fallbackReason` 和 `hint`，手动参数仅使用提供商、标题、必要的工作区、短引导和标签。
+- `inherit` 按 SDK 实际使用的 `workspaceDirectory` 锁定启动目录和配置摘要，校验调用者实际目录与工作区相同或位于其内。目录证据缺失时回退手动。每个显式任务可以通过 `isolation: "worktree"` 和 `existingWorkspaceId` 接管独立工作树。同批 ID 唯一。核验项目、父工作区、Git 分支、关联工作树、真实路径以及设备与 inode，支持空工作树。通过 `readClaimRoots` 和 `projectWorkspaceClaimRoot` 汇总票据、在途目标、任务和退回的工作树。即使写路径为空也保留独占目标。`swarm-v1.claims-v1/` 在数据目录外记录目录设备、inode 和已知 Root 文件名。清理超过 24 小时的快照前，按宿主与 Root 的文件名在该目录的身份子目录原子持久化代次下界。Plan、Brief 和存储层提交共用 `max(下界, 旧快照代次) + 1`。锁外重读完整快照集合，提交时比较声明投影的版本及本地目录物理身份。目录丢失、记录缺失或损坏时以 `CLAIM_INDEX_UNAVAILABLE` 拒绝授权。嵌套工作区按共同物理祖先折算路径，动态声明和 `settle_returned_worktree` 通过同一 `lease.commit` 发布。
+- 按物理工作区、Root 的顺序取锁。`stageSwarmDispatch` 将任务、预留、交接和派发阶段一次写入 v1 快照。锁外 `dispatchAll` 使用进程内共享并发池，每个 Root 3 个槽位、每宿主 8 个。超时或销毁后，仍在执行的宿主请求保留槽位至其 Promise 结算。工作树例外为收到同幂等键的 `completed` 终态事件并已按作业 CAS 持久化工作区 ID。每项持久化预分配 ID、工作区和会话幂等键以及首条消息 ID。
+- 新进程首次接单前扫描该宿主的全部持久化 Root，按会话幂等键为 `provisioning`、`creating`、`bound` 和 `outcome_unknown` 预占 3/8 并发池。只读结算使用独立的每宿主 4 路并发池，核实宿主结果并提交阶段变更后释放原写入配额。工作树优先核对已落盘的终态 ID，冷启动缺少 ID 时分页检查项目、父工作区、分支和创建请求幂等键摘要，旧目录仅接受唯一的精确分支匹配。刷新通过后保存实际 ID 并以 `WORKSPACE_RECOVERED` 结算中断的派发，接管目录仍需走显式复用核验。快照集合缺失或损坏时暂停接单。跨进程恢复依赖交接时已落盘的作业，两个进程若同时写入同一宿主，扫描之后的新请求仍有并发窗口。Paseo 当前未提供 daemon 级原子配额。业务容量另按预分配 ID 和派发 ID 对运行成员、在途作业、预留和待唤醒成员去重。票据到期后停止接受新的消费请求，未核实作业持续占用容量。
+- 创建前持久化 nonce 并消费预留。仅本进程发起的 SDK 调用可登记一次性授权。`agent.create.before` 原子消费授权，核对工作区、规范化 cwd、提供商、模型、模式、思考选项、提供商参数、工具策略及空环境。兼容镜像 `featureValues` 必须与 `providerOptions` 深度等值。宿主在注册会话前调用 `agent.open.before`，插件以预分配身份、父链、nonce 和配置摘要授权，再比对物理 checkout，成功注入提示与黑板工具后写入 `openedWithSwarmTools`。携带创建 nonce 或直派摘要的首次打开在任一检查失败时抛出 `SWARM_LAUNCH_MISMATCH`，宿主在启动提供商前中止创建。注册完成后用 `handle.refresh()` 核实实态、权限和工具回执，全部通过才正式绑定。
+- 依赖未就绪时进入 `waiting_dependency`。就绪后先提交发送意图，锁外重验 Root 和 Lead 权限、Worker 实态和物理 checkout，检查停止屏障后调用 `handle.send()`。宿主仅支持无条件发送，末次核验至宿主受理之间仍可能发生权限或目录变化。首条消息的成功回执或匹配 `initialMessageId` 的队列记录推进到 `queued`，已绑定成员认领后推进到 `started`。普通回合开始仅登记忙碌状态。
+- `results` 只返回每项的阶段、身份、工作区和受控错误信息。自动项由 Doorbell 向父级汇报。手动项通过原生订阅汇报，`ptm_swarm` 为单次随机票据，磁盘仅保存摘要。自动兄弟执行结束后签发手动票据，响应立即返回，Watchdog 异步处理后续检查。首次打开时原子消费并写入 `manualBindings`，后续按规范化身份检查。保留 v0.18 老标签兼容路径。
+- 冷启动先做权威目录扫描，再按阶段、尝试和幂等标识核验工作区、成员和队列。父级关闭时只取消确认未发请求的阶段。对创建、投递中或结果未知的作业保留幂等键、目标占用和在途意图，标记 `outcome_unknown`，只按宿主证据与原作业 CAS 结算。单项失败按本项释放资源。私有扩展上限 128 KiB，优先裁掉已确认历史，超限时将待送通知折叠为 `needsResync`。写入临时文件并同步后原子替换。
+
+**Doorbell 与 Stall**
+
+黑板写入在同一 Root 事务内按 `computeSwarmWakeRoutes` 提交 `pendingNotifications`。定向 `mention` 在 `toAgentId`、`toTaskId`、`toRoleId` 中恰选一项，角色目标在提交时冻结，Worker 和 Lead 最多 3 个，Root 最多 12 个。契约触达消费者，任务完成按就绪边沿解锁下游。退回任务会取消旧尝试意图。
+
+读消息和事件分别走 `projectVisibleSwarmMessages`、`projectVisibleSwarmEvents`，仪表盘最近消息复用同一脱敏投影。读取从原 `lastReadSeq` 计算实际返回内容覆盖的连续可见前缀，跳页或截断留下的缺口保留未读通知。日志淘汰后从保留区首个可见事件连续读取即可跨过淘汰前缀。定向私密阻塞、任务更新为 `blocked` 或 `failed` 时另发脱敏父级告警，来源、收件人、任务、attempt、失败去重键和通知在同一 Root 事务提交。普通完成汇总只统计同父级当前有效绑定的子任务。压缩范围按日志中的定向消息与独立父级告警恢复，逐收件人核对已读、已投递和显式结算水位，所有存活收件人均已覆盖时移除该范围。
+
+锁外触发 Doorbell，同一收件人合并 500 ms，间隔至少 8 秒，每分钟每人最多 6 次、每个运行最多 32 次。每条合并至多 6 个事件，先脱敏，超过 1,200 字节改用摘要与黑板指针。回合以绑定代次、`openSeq` 和可核实的 `turnId` 关联，空 ID 重叠回合按绑定计数，末次回调再查宿主，存疑时安排 8 秒重检。Watchdog 通过空闲探查回收缺失结束回调的匿名回合后，同一会话中无法归属的空 ID 回调只可按空闲证据回收忙碌状态。冷启动尚未观察到回合开始时，空 ID 的失败或取消也立即停止发送。停止屏障和写入失败回补随代次取消。取消和失败同步设置停止屏障，完成身份核验后先落盘暂停，再处理恢复队列。仅当同一绑定的新回合完成且宿主时间线末回合包含匹配 `turnId` 的 `user_message` 时解除该暂停。已完成回合、桌面 QA 释放触发重检，后台工作或队列挂起等暂时忙碌态由统一 Watchdog 间隔 8 秒重检。
+
+发送前将冻结正文、来源、消息 ID 和批内逐项授权纳入 128 KiB 预算裁剪并持久化。释放 Root 锁后再次查询宿主空闲状态、队列及桌面 QA 保护，检查通过才调用 `send`。本地拦截时回滚预占速率额度并延后，实际失败和结果未知的发送仍按发送者、接收者和进展代次计入窗口。恢复时先查宿主队列，已受理项按冻结元数据恢复未读定向请求序号。重试前逐项核实发送者绑定、原因和 `peerWake` 权限，再按同一 ID 和载荷重试。原授权失效或载荷缺失且队列持续不可读时，最多重查三次后显式记录 `DELIVERY_UNKNOWN`，释放该项并保留其他收件人的进度。派发进入 `queued` 或 `started` 后才可接收自动通知。归档保护覆盖合并窗口和直派途中预分配的会话。`peer_wake` 只推进 `eventSeq`，同一修订号也经 `team.swarm_updates` 通知面板与仪表盘。
+
+`SwarmWatchdogScheduler` 在全部 Root 间复用一个最早截止定时器，整合预留、直派阶段租约、Watchdog 与 Stall。直派各阶段期限分别为预备 90 秒、创建工作区 300 秒、工作区就绪 30 秒、创建成员 90 秒、绑定后投递 30 秒，创建总计至多 480 秒。Stall 在业务进展静默 180 秒后实时复查当前 Root 的已验证成员及队列，优先采用宿主实态更新缓存中的 `running` 和 `nextTurnPending`。忙碌、权限等待、后台工作、挂起队列、在途创建或发送、桌面 QA 持锁或排队均阻止提醒。暂时豁免到期后每 30 秒重检，桌面 QA 释放时立即重算。每条已投递的定向请求分别记录序号，连续读到该序号后解除优先级。依次选择最早收到未读定向请求的成员、就绪且已绑定但未认领的 Worker、已认领或进行中且无阻塞的空闲 Worker、应汇总已完成 Helper 的 Lead、需要审批或处理失败、补派及集成的 Root。无安全人选或缺少合法消息来源时仅写入脱敏 UI 事件。每周期最多 3 次，有效业务进展重置计数。进入 `draining` 时同事务清理未发送的普通通知与退避，保留在途回执。已有发送可按原冻结 ID 提交成功或失败回执。读板和 `complete_run` 在锁外对首条消息及冻结 Doorbell 项做一次有界队列核对，匹配则确认，缺少证据则记录 `DELIVERY_UNKNOWN` 并结束重试。创建和重发均要求 `active`。进入 `draining`、完成、重置或销毁时立即清理相应代次的内存队列与定时器。
 
 **Brief 确认门禁**
 
@@ -286,11 +309,11 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 | `set_brief` | 仅 Root 可在首项任务登记前设置或修订未确认的 Brief。 |
 | `read` | 按权限返回任务、`readyTaskIds`、契约和消息。`includeCompleted` 控制是否展示终态任务。用 `nextRevision` 作为下次 `sinceRevision` 增量读取契约和消息，可设 `limit`。游标越界时按 `needsResync` 重建视图。 |
 | `claim` / `update` | 成员凭 `taskId` 认领已满足依赖、契约与资源条件的本职任务。正常路径为 `pending → claimed → in_progress → done / failed`。`blocked` 需提供 `blocker` 或 `waitingOn`，解除后恢复 `in_progress`。`done` 需交付 `evidence`。 |
-| `post` | `messageKind` 支持 `finding`、`mention`、`evidence` 和 `contract`。使用 `contractKey`、`contractValue` 提交版本化契约。拒绝敏感输入，环形缓冲区保留最近 256 条消息，输出摘要脱敏。每轮独立保存最多 4,096 条 `post` 幂等摘要，达到上限后新操作返回 `POST_DIGEST_LIMIT_EXCEEDED`。 |
+| `post` | `messageKind` 支持 `finding`、`mention`、`blocker`、`evidence` 和 `contract`。使用 `contractKey`、`contractValue` 提交版本化契约。拒绝敏感输入，环形缓冲区保留最近 256 条消息，输出摘要脱敏。每轮独立保存最多 4,096 条 `post` 幂等摘要，达到上限后新操作返回 `POST_DIGEST_LIMIT_EXCEEDED`。 |
 | `claim_files` / `release_files` | 活跃任务的当前负责人携带 `taskId`、`attempt`、任务版本和相对路径数组 `paths`，整批认领或释放。 |
 | `send_back` | Root 或直属 Lead 提交 `taskId`、当前 `attempt`、任务版本和 `feedback`，将符合条件的 `done` 任务退回 `pending`。 |
 | `resolve` | Root 或权限范围内的 Lead 通过 `resolution` 接受契约（`accept_contract`）、解阻（`unblock_task`）、对无人认领或原负责人已退出的任务重派（`reassign_task`）或登记合入（`set_integration_status`）。破坏性契约变更会标记旧版消费者 `needsContractReview`。worktree 任务完成后依次为 `pending_review → accepted → merged`。 |
-| `resolve(drop_task)` | MCP 传 `action: "resolve"`、`resolution: "drop_task"`。Root 或直属 Lead 可将无主 `pending` 任务或服务端确认负责人已退出的活跃任务结算为 `failed`，写入脱敏 `blocker` 并释放认领和票据。存在未结算 Helper 时拒绝。`agent.open.before` 先持久化 `bound`，宿主随后启动 provider 并登记会话。`agent.create.after` 或目录观察确认登记，只有登记之后开始的扫描才能凭缺席判定退出。登记前保留 30 秒启动宽限，`drop_task` 与同批票据到期对账共用该保护。关闭或归档事件可直接结算。 |
+| `resolve(drop_task)` | MCP 传 `action: "resolve"`、`resolution: "drop_task"`。Root 或直属 Lead 可将无主 `pending` 任务或服务端确认负责人已退出的活跃任务结算为 `failed`，写入脱敏 `blocker` 并释放认领和票据。存在未结算 Helper 时拒绝。手动创建时 `agent.open.before` 先持久化 `bound`，宿主随后启动 provider 并登记会话。SDK 直派在注册并核验实态后绑定。`agent.create.after` 或目录观察确认登记，只有登记之后开始的扫描才能凭缺席判定退出。登记前保留 30 秒启动宽限，`drop_task` 与同批票据到期对账共用该保护。关闭或归档事件可直接结算。 |
 | `complete_run` / `reset_corrupted` | 仅 Root 可调用。所有已认领任务都进入终态后，Root 可用当前修订号结束运行并释放未绑定预留。对损坏的快照，Root 可用 `expectedVersion: 0` 显式重置，开启新一代运行。 |
 
 **跨 Root 文件互斥与评审重派**
@@ -312,7 +335,7 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 
 关闭或到期时，已有运行进入 `draining`，保留黑板读取、附证据提交终态和 Root 收尾能力。关闭且无待收尾运行时，Swarm 增量为零工具、零定时器、零提示词。`shared/__tests__/prompt-builder-swarm.test.ts` 校验指挥和后端成员提示词与 v0.16.1 的黄金 SHA-256 一致。
 
-#### v0.18.0 客户端 RPC、订阅与信任边界
+#### v0.19.0 客户端 RPC、订阅与信任边界
 
 | 接口 | 作用域与校验 |
 | --- | --- |
@@ -431,6 +454,8 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
 
+从 v0.19.0 离线回滚到 v0.18.x 前，先在新版中结清所有派发、待送通知、手动绑定、退回工作树和运行。停止宿主，成套备份设置、`swarm-v1/` 与同级完整性目录 `swarm-v1.claims-v1/`。使用新版 `downgradeTeamSettingsV019ToV018` 投影裸设置或 v9 envelope，移除两个新开关。按文件执行 `downgradeSwarmRootV019ToV018`，仅允许 `completed`，遇到 `draining`、活跃运行、结果未知或未结算记录时保留原始文件，按 `issues` 回新版处理。验证通过的投影保留 v1、原事件序号和已冻结接收者，移除私有扩展以及消息和事件中的 `toTaskId`，将 `blocker` 转为 `finding`，淘汰至最后一条 `peer_wake`。所有快照通过旧版严格 Schema 后离线整体替换并启动目标版本。需恢复时停机还原原版本和整套备份。
+
 从 v0.17.0 离线回滚到 v0.16.x 时，如有 Swarm 运行，先由 Root 用 `complete_run` 结束。停止宿主并备份后，按 README 在 v0.17.0 代码目录对设置值或 `{ version: 9, values }` 运行 `shared/swarm-mode.ts` 中的 `downgradeTeamSettingsV017ToV016`。核对结果只移除了 `swarmMode.maxDepth`，保留版本 9、激活窗口和提供商设置，再离线恢复投影并启动目标版本。
 
 继续降级到 v0.15.0 时，对 v0.16.x 投影运行 `downgradeTeamSettingsV016ToV015`。函数移除 `swarmMode.providers` 和 `swarmMode.providerPolicy`，原有激活窗口在 v0.15.0 下覆盖全部提供商。
@@ -498,7 +523,7 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
    - 在 `new-workspace`、`draft` 和 `agent` 的输入框工具栏显示紧凑的 **团队模式选择/开关**（例如 `Select`：`关闭` / 各个团队模板，或一键 `Toggle`），直接读写 `composer.agent.metadata["paseo-team-manager.enabled"]` 与 `["paseo-team-manager.presetId"]`。
    - 新开对话时默认按设置自动生效，用户也可在发消息前一键切换模板或临时关闭（比如在 Downloads 随手聊个问题时顺手关掉）。
 2. **设置页面 (`client.addSettingsScreen`)**：
-   - v0.11.0 将设置分为「团队编排」「桌面 QA」「通用与维护」三页，分别集中模板与成员、桌面自动化、全局偏好与维护操作。角色列表使用紧凑两行卡片，详细配置按需展开。
+   - v0.19.0 将设置分为「团队编排」「Swarm 并发」「桌面 QA」「通用与维护」四页。Swarm 独立页集中展示激活窗口、容量、提供商范围、委派深度、自动直派和成员互唤。角色列表使用紧凑两行卡片，详细配置按需展开。
    - 全局总开关 & 新顶层会话默认启用开关。
    - 排除目录管理（例如一键添加 `~/Downloads` 排除，避免非项目目录触发指挥模式）。
    - 团队模板管理：切换默认模板、编辑「指挥不直接改代码」开关与自定义指挥补充指令。

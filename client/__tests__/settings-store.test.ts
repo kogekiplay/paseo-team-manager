@@ -5422,4 +5422,96 @@ describe("client settings-store hardening", () => {
       unbind5();
     }
   });
+
+  it("v0.19.0 Wave 2C: persists swarmMode autoDispatch & peerWake through serial patchTeamSettings without resetting active timer and stays v9 downgrade-compatible", async () => {
+    const {
+      applySwarmModePatch,
+      buildSwarmModeTogglePatch,
+      downgradeTeamSettingsV019ToV018,
+    } = await import("../../shared/swarm-mode.ts");
+
+    const nowMs = 1_770_000_000_000;
+    const readContract = settingsRpc(teamSettings.id).read;
+    const writeContract = settingsRpc(teamSettings.id).write;
+
+    let currentRev = "rev-v019-0";
+    let currentValues = structuredClone(DEFAULT_TEAM_SETTINGS);
+    let writeCount = 0;
+
+    const client = {
+      async rpc(contract: { name?: string }, input: unknown) {
+        if (contract?.name === readContract.name) {
+          return {
+            status: "ready",
+            revision: currentRev,
+            values: structuredClone(currentValues),
+          };
+        }
+        if (contract?.name === writeContract.name) {
+          const payload = input as { revision: string; values: TeamSettingsValues };
+          if (payload.revision !== currentRev) {
+            return { status: "conflict", revision: currentRev };
+          }
+          writeCount += 1;
+          currentRev = `rev-v019-${writeCount}`;
+          currentValues = structuredClone(payload.values);
+          return {
+            status: "saved",
+            revision: currentRev,
+            values: structuredClone(currentValues),
+          };
+        }
+        throw new Error("Unexpected RPC");
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind = bindSettingsStore(client);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      // 1. Enable Swarm -> autoDispatch=true & peerWake=true persisted with fresh timer
+      const enabledOk = await patchTeamSettings((cur) => ({
+        swarmMode: buildSwarmModeTogglePatch(cur.swarmMode, true, {
+          durationHours: 6,
+          nowMs,
+        }),
+      }));
+      assert.equal(enabledOk, true);
+      const afterEnable = getSettingsStoreSnapshot().values.swarmMode;
+      assert.ok(afterEnable);
+      assert.equal(afterEnable.enabled, true);
+      assert.equal(afterEnable.autoDispatch, true);
+      assert.equal(afterEnable.peerWake, true);
+      assert.equal(afterEnable.activatedAt, nowMs);
+      assert.equal(afterEnable.expiresAt, nowMs + 6 * 3_600_000);
+
+      // 2. Toggle autoDispatch=false & peerWake=false -> timer MUST NOT reset
+      const patchOk = await patchTeamSettings((cur) => ({
+        swarmMode: applySwarmModePatch(
+          cur.swarmMode,
+          { autoDispatch: false, peerWake: false },
+          nowMs + 120_000,
+        ),
+      }));
+      assert.equal(patchOk, true);
+      const afterPatch = getSettingsStoreSnapshot().values.swarmMode;
+      assert.ok(afterPatch);
+      assert.equal(afterPatch.autoDispatch, false);
+      assert.equal(afterPatch.peerWake, false);
+      assert.equal(afterPatch.activatedAt, nowMs);
+      assert.equal(afterPatch.expiresAt, nowMs + 6 * 3_600_000);
+
+      // 3. Offline downgrade strips autoDispatch & peerWake cleanly while preserving v9 envelope
+      const downgraded = downgradeTeamSettingsV019ToV018({
+        version: 9,
+        values: getSettingsStoreSnapshot().values,
+      }) as { version: number; values: { swarmMode: Record<string, unknown> } };
+      assert.equal(downgraded.version, 9);
+      assert.equal(Object.hasOwn(downgraded.values.swarmMode, "autoDispatch"), false);
+      assert.equal(Object.hasOwn(downgraded.values.swarmMode, "peerWake"), false);
+      assert.equal(downgraded.values.swarmMode.enabled, true);
+    } finally {
+      unbind();
+    }
+  });
 });

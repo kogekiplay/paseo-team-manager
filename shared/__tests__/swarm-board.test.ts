@@ -5,6 +5,7 @@ import { testSwarmClaims } from "./swarm-claims.test.ts";
 import { testSwarmReview } from "./swarm-review.test.ts";
 import { testSwarmBrief } from "./swarm-brief.test.ts";
 import { testV018Acceptance } from "./swarm-v018-acceptance.test.ts";
+import { testV019Acceptance } from "./swarm-v019-acceptance.test.ts";
 import { testProjectTeam } from "./project-team.test.ts";
 import { testTeamPlanning } from "./team-planning.test.ts";
 import { expandSwarmPlanInput } from "../swarm-plan.ts";
@@ -88,6 +89,7 @@ testSwarmClaims(kit);
 testSwarmReview(kit);
 testSwarmBrief(kit);
 testV018Acceptance(kit);
+testV019Acceptance(kit);
 testProjectTeam(kit);
 testTeamPlanning(kit);
 

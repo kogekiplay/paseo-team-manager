@@ -1,0 +1,391 @@
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import type { HostPaseoApi } from "./paseo-types.ts";
+import { boundedRead, scanSwarmHostAgents } from "./swarm-scope.ts";
+import type { WorkspaceClaimCoordinator, WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
+
+const READ_MS = 3000;
+type WorkspaceRef = ReturnType<HostPaseoApi["workspaces"]["ref"]>;
+type Workspace = NonNullable<Awaited<ReturnType<WorkspaceRef["refresh"]>>> & {
+  archivedAt?: string | null;
+  archived?: boolean;
+  archiving?: boolean;
+  available?: boolean;
+};
+
+interface PhysicalDirectory {
+  realpath: string;
+  deviceInode: string;
+}
+
+export interface VerifiedSwarmWorkspace extends PhysicalDirectory {
+  ok: true;
+  workspaceId: string;
+  directory: string;
+  branch: string;
+  projectId: string;
+  parentWorkspaceId: string;
+}
+
+interface WorkspaceFailure {
+  ok: false;
+  code: "SERVER_MISMATCH" | "WORKSPACE_UNAVAILABLE" | "NOT_WORKTREE" | "PROJECT_MISMATCH" |
+    "PARENT_MISMATCH" | "BRANCH_MISMATCH" | "CHECKOUT_UNVERIFIED" | "RETURNED_WORKTREE" |
+    "WORKSPACE_BUSY" | "SCAN_UNAVAILABLE" | "CLAIM_INDEX_UNAVAILABLE" | "WORKSPACE_CHANGED" |
+    "WORKSPACE_CREATE_UNAUTHORIZED" | "INVALID_WORKTREE_REQUEST" | "WORKSPACE_CREATE_UNKNOWN";
+  reason: string;
+  /** Retain the created ID for recovery if post-create verification fails. */
+  workspaceId?: string;
+}
+export type SwarmWorkspaceResult = VerifiedSwarmWorkspace | WorkspaceFailure;
+
+interface ReturnedWorktree {
+  workspaceId?: string;
+  directory?: string;
+  realpath?: string;
+  deviceInode?: string;
+}
+
+export interface SwarmWorkspaceReservation {
+  coordinator: Pick<WorkspaceClaimCoordinator, "withWorkspaceLocks">;
+  rootCommanderId: string;
+  /** Perform the Root CAS and publish through lease.commit while still under the workspace lock. */
+  commit(workspace: VerifiedSwarmWorkspace, lease: WorkspaceClaimLease): Promise<boolean>;
+}
+
+interface WorkspaceScope {
+  serverId: string;
+  rootServerId: string;
+  projectId: string;
+  parentWorkspaceId: string;
+  /** All Roots on this host. A missing index cannot establish safe reuse. */
+  returnedWorktrees: readonly ReturnedWorktree[] | (() => readonly ReturnedWorktree[]);
+  getDesktopProtectedAgentIds(): ReadonlySet<string>;
+  scanAgents?: typeof scanSwarmHostAgents;
+  signal?: AbortSignal;
+  /** Omit for read-only preflight and for subsequent open/send checks. */
+  reservation?: SwarmWorkspaceReservation;
+}
+
+export interface ExistingSwarmWorkspaceInput extends WorkspaceScope {
+  existingWorkspaceId: string;
+  expectedBranchName?: string;
+  baseBranch?: string;
+  agentCwd?: string;
+}
+
+export interface ProvisionSwarmWorktreeInput extends WorkspaceScope {
+  canCreateWorktree: boolean;
+  idempotencyKey: string;
+  callerAgentId: string;
+  cwd: string;
+  branchName: string;
+  baseBranch?: string;
+}
+
+function fail(code: WorkspaceFailure["code"], reason: string): WorkspaceFailure {
+  return { ok: false, code, reason };
+}
+
+function validId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id === id.trim();
+}
+
+function scopeFailure(input: WorkspaceScope) {
+  if (!validId(input.serverId) || input.serverId !== input.rootServerId) {
+    return fail("SERVER_MISMATCH", "The workspace is on a different server.");
+  }
+  if (!validId(input.projectId) || !validId(input.parentWorkspaceId) || input.signal?.aborted) {
+    return fail("WORKSPACE_UNAVAILABLE", "Missing active parent or project.");
+  }
+}
+
+function active(workspace: Workspace | null, id: string): workspace is Workspace {
+  return !!workspace && workspace.id === id && !workspace.background && !workspace.archivingAt &&
+    !workspace.archivedAt && !workspace.archived && !workspace.archiving && workspace.available !== false &&
+    !["archived", "archiving", "unavailable", "failed"].includes(workspace.status) &&
+    (!workspace.setupStatus || workspace.setupStatus === "completed");
+}
+
+function refresh(ref: WorkspaceRef, signal?: AbortSignal) {
+  return boundedRead(() => ref.refresh(), signal, READ_MS);
+}
+
+async function identity(path: string): Promise<PhysicalDirectory> {
+  if (!isAbsolute(path)) throw new Error("Relative workspace path");
+  const directory = await realpath(path);
+  const info = await lstat(directory, { bigint: true });
+  if (!info.isDirectory() || !info.ino) throw new Error("Invalid directory identity");
+  return { realpath: directory, deviceInode: String(info.dev) + ":" + String(info.ino) };
+}
+
+async function includesDirectory(child: PhysicalDirectory, parent: PhysicalDirectory, sameCheckout = false) {
+  let current = child;
+  while (true) {
+    if (current.deviceInode === parent.deviceInode || current.realpath === parent.realpath) return true;
+    // A cwd can be physically below the workspace but use a nested repository.
+    if (sameCheckout) {
+      const marker = await lstat(join(current.realpath, ".git")).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (marker) return false;
+    }
+    const next = dirname(current.realpath);
+    if (next === current.realpath) return false;
+    current = await identity(next);
+  }
+}
+
+async function gitText(path: string) {
+  const file = await lstat(path);
+  if (!file.isFile() || file.size > 16384) throw new Error("Invalid Git metadata");
+  return (await readFile(path, "utf8")).trimEnd();
+}
+
+// A linked worktree has a forward pointer and a backlink. Check both without
+// running Git or touching the index, even for a dirty or unborn checkout.
+async function checkout(directory: string) {
+  const marker = join(directory, ".git");
+  if ((await lstat(marker)).isDirectory()) return { common: await identity(marker), branch: null };
+  const link = await gitText(marker);
+  if (!link.startsWith("gitdir: ")) throw new Error("Missing Git worktree pointer");
+  const admin = await realpath(resolve(directory, link.slice(8)));
+  const backlink = await gitText(join(admin, "gitdir"));
+  const common = await identity(resolve(admin, await gitText(join(admin, "commondir"))));
+  if (await realpath(resolve(admin, backlink)) !== marker ||
+      dirname(admin) !== join(common.realpath, "worktrees")) throw new Error("Unverified worktree backlink");
+  const head = await gitText(join(admin, "HEAD"));
+  const prefix = "ref: refs/heads/";
+  return { common, branch: head.startsWith(prefix) ? head.slice(prefix.length) : null };
+}
+
+async function verifyCheckout(
+  paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, workspace: Workspace, branch: string,
+): Promise<PhysicalDirectory> {
+  const directory = workspace.workspaceDirectory;
+  if (!(await lstat(directory)).isDirectory()) throw new Error("Workspace directory is an alias");
+  const target = await identity(directory);
+  const parentId = input.parentWorkspaceId;
+  const parent = await refresh(paseo.workspaces.ref(parentId), input.signal);
+  if (!active(parent, parentId) || parent.projectId !== input.projectId) throw new Error("Invalid parent");
+  const source = await identity(parent.workspaceDirectory);
+  const [actual, origin] = await Promise.all([checkout(target.realpath), checkout(source.realpath)]);
+  if (target.deviceInode === source.deviceInode || actual.common.deviceInode !== origin.common.deviceInode ||
+      actual.branch !== branch) throw new Error("Foreign checkout or stale branch");
+  const descriptor = workspace.project?.checkout;
+  if (descriptor && (!descriptor.isGit || descriptor.currentBranch !== branch ||
+      (await identity(descriptor.worktreeRoot)).deviceInode !== target.deviceInode)) throw new Error("Invalid Git placement");
+  if (input.agentCwd != null && !await includesDirectory(await identity(input.agentCwd), target, true)) {
+    throw new Error("Agent outside target checkout");
+  }
+  return target;
+}
+
+async function checkReturned(paseo: HostPaseoApi | null, input: ExistingSwarmWorkspaceInput, target: PhysicalDirectory) {
+  const blocked = fail("RETURNED_WORKTREE", "A returned worktree overlaps this checkout.");
+  try {
+    const trees = typeof input.returnedWorktrees === "function" ? input.returnedWorktrees() : input.returnedWorktrees;
+    for (const tree of trees) {
+      if (tree.workspaceId === input.existingWorkspaceId || tree.deviceInode === target.deviceInode) return blocked;
+      const directories = new Set([tree.directory, tree.realpath].filter(validId));
+      if (tree.workspaceId && paseo) {
+        const workspace = await refresh(paseo.workspaces.ref(tree.workspaceId), input.signal);
+        if (workspace?.id !== tree.workspaceId) throw new Error("Unknown returned workspace");
+        directories.add(workspace.workspaceDirectory);
+      }
+      if (!directories.size) throw new Error("Missing returned checkout identity");
+      for (const path of directories) {
+        const other = await identity(path);
+        if (await includesDirectory(target, other) || await includesDirectory(other, target)) return blocked;
+        if (tree.deviceInode && tree.deviceInode !== other.deviceInode) throw new Error("Returned identity changed");
+      }
+    }
+  } catch {
+    return fail("CLAIM_INDEX_UNAVAILABLE", "Cannot establish the returned worktree isolation boundary.");
+  }
+}
+
+async function inspect(
+  paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, ref: WorkspaceRef,
+): Promise<SwarmWorkspaceResult> {
+  const { existingWorkspaceId: workspaceId, projectId, parentWorkspaceId, expectedBranchName, baseBranch } = input;
+  const workspace = await refresh(ref, input.signal).catch(() => null);
+  if (!active(workspace, workspaceId)) return fail("WORKSPACE_UNAVAILABLE", "Missing or inactive workspace.");
+  if (workspace.workspaceKind !== "worktree") return fail("NOT_WORKTREE", "A linked worktree is required.");
+  if (workspace.projectId !== projectId) return fail("PROJECT_MISMATCH", "Workspace project differs from the Root.");
+  if (workspace.parentWorkspaceId !== parentWorkspaceId || workspaceId === parentWorkspaceId) {
+    return fail("PARENT_MISMATCH", "Workspace parent differs from the dispatcher.");
+  }
+  const { branch, workspaceDirectory: directory } = workspace;
+  if (!validId(branch) || (expectedBranchName != null && branch !== expectedBranchName) ||
+      (workspace.gitRuntime?.currentBranch != null && workspace.gitRuntime.currentBranch !== branch) ||
+      (baseBranch && workspace.baseBranch && refName(baseBranch) !== refName(workspace.baseBranch))) {
+    return fail("BRANCH_MISMATCH", "The checked-out branch or known base differs from the request.");
+  }
+  try {
+    const location = await verifyCheckout(paseo, input, workspace, branch);
+    const blocked = await checkReturned(paseo, input, location);
+    return blocked ?? { ok: true, workspaceId, directory, ...location, branch, projectId, parentWorkspaceId };
+  } catch {
+    return fail("CHECKOUT_UNVERIFIED", "Could not verify the physical checkout and Git repository.");
+  }
+}
+
+async function scanWriters(paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, target: VerifiedSwarmWorkspace) {
+  const busy = fail("WORKSPACE_BUSY", "The checkout has active, pending, queued or Desktop QA work.");
+  const unavailable = fail("SCAN_UNAVAILABLE", "The full session, queue or Desktop QA scan could not be verified.");
+  try {
+    const scan = await (input.scanAgents ?? scanSwarmHostAgents)(paseo, {
+      localServerId: input.serverId, signal: input.signal,
+    });
+    if (!scan.ok || scan.truncated) return unavailable;
+    const protectedIds = input.getDesktopProtectedAgentIds();
+    for (const id of protectedIds) if (!scan.agentsById.has(id)) return unavailable;
+    for (const record of scan.agentsById.values()) {
+      const { snapshot, id, workspaceId, cwd, status } = record;
+      // An alias or subdirectory may be registered under another workspace ID.
+      if (workspaceId !== target.workspaceId) {
+        if (!cwd) return unavailable;
+        try {
+          if (!await includesDirectory(await identity(cwd), target)) continue;
+        } catch {
+          if ((record.archived || record.archivedAt || status === "closed") && !protectedIds.has(id)) continue;
+          return unavailable;
+        }
+      }
+      const work = snapshot.backgroundWork;
+      if (status === "running" || status === "initializing" || record.pendingPermission || record.nextTurnPending ||
+          record.waitingOn || snapshot.activeTurn || snapshot.pendingPermissions?.length || protectedIds.has(id) ||
+          work?.count || work?.runningCount || work?.heartbeatCount) return busy;
+      if (!cwd || !await includesDirectory(await identity(cwd), target, true)) return unavailable;
+      const queue = paseo.agents.ref(id).queue;
+      const state = await boundedRead(() => queue.list({ timeout: READ_MS }), input.signal, READ_MS);
+      if (!Array.isArray(state.items)) return unavailable;
+      if (state.items.length) return busy;
+    }
+  } catch {
+    return unavailable;
+  }
+}
+
+async function recheck(
+  paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, ref: WorkspaceRef, initial: VerifiedSwarmWorkspace,
+): Promise<SwarmWorkspaceResult> {
+  const current = await inspect(paseo, input, ref);
+  if (!current.ok) return current;
+  if (!isDeepStrictEqual(initial, current) || input.signal?.aborted) {
+    return fail("WORKSPACE_CHANGED", "The worktree changed during verification.");
+  }
+  return current;
+}
+
+/** Read-only when no reservation is requested. Scan before taking any workspace or Root lock. */
+export async function verifyExistingSwarmWorkspace(
+  paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput,
+): Promise<SwarmWorkspaceResult> {
+  return verifyWorkspace(paseo, input);
+}
+
+async function verifyWorkspace(
+  paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, creation?: { handle: WorkspaceRef; branchName: string },
+): Promise<SwarmWorkspaceResult> {
+  const invalid = scopeFailure(input);
+  if (invalid) return invalid;
+  const { existingWorkspaceId: workspaceId, serverId, reservation } = input;
+  if (!validId(workspaceId)) return fail("WORKSPACE_UNAVAILABLE", "A complete workspace ID is required.");
+  try {
+    const ref = paseo.workspaces.ref(workspaceId);
+    const initial = await inspect(paseo, input, creation?.handle ?? ref);
+    if (!initial.ok) return initial;
+    if (creation && initial.branch !== creation.branchName) {
+      const prefix = creation.branchName + "-";
+      if (!initial.branch.startsWith(prefix) || !/^\d+$/.test(initial.branch.slice(prefix.length))) {
+        return fail("BRANCH_MISMATCH", "Unexpected branch after worktree creation.");
+      }
+    }
+    const busy = await scanWriters(paseo, input, initial);
+    if (busy) return busy;
+    if (reservation && (await identity(initial.directory)).deviceInode !== initial.deviceInode) {
+      return fail("CLAIM_INDEX_UNAVAILABLE", "The verified physical identity changed during discovery.");
+    }
+    const current = await recheck(paseo, input, ref, initial);
+    if (!reservation || !current.ok) return current;
+    const unavailable = fail("CLAIM_INDEX_UNAVAILABLE", "The workspace claim could not be confirmed.");
+    const result = await reservation.coordinator.withWorkspaceLocks({
+      serverId, rootCommanderId: reservation.rootCommanderId, workspaceIds: [workspaceId],
+    }, async lease => {
+      if (typeof input.returnedWorktrees === "function") {
+        const quarantine = await checkReturned(null, input, initial);
+        if (quarantine) return quarantine;
+      }
+      const context = lease.claimContext(workspaceId);
+      const key = JSON.stringify([serverId, ...initial.deviceInode.split(":")]);
+      if (!context.indexAvailable || context.workspaceIdentity(workspaceId) !== key) return unavailable;
+      if (context.externalHolders.length) return fail("WORKSPACE_BUSY", "Another Root holds this checkout.");
+      if ((await identity(initial.directory)).deviceInode !== initial.deviceInode) {
+        return fail("WORKSPACE_CHANGED", "The worktree identity changed.");
+      }
+      if (!await reservation.commit(current, lease)) return fail("WORKSPACE_BUSY", "The reservation was declined.");
+      return current;
+    });
+    return "reason" in result || result.ok ? result : unavailable;
+  } catch {
+    return fail("CLAIM_INDEX_UNAVAILABLE", "The workspace or reservation could not be verified.");
+  }
+}
+
+// Same mapping as shared/swarm-plan.ts for bare local branches and explicit refs.
+function refName(base: string) {
+  return /^(?:refs\/|origin\/|upstream\/|HEAD(?:$|[~^])|[a-f0-9]{7,40}$|[a-f0-9]{64}$)/i.test(base)
+    ? base : "refs/heads/" + base;
+}
+
+export async function provisionSwarmWorktree(
+  paseo: HostPaseoApi, input: ProvisionSwarmWorktreeInput,
+): Promise<SwarmWorkspaceResult> {
+  const invalid = scopeFailure(input);
+  if (invalid) return invalid;
+  if (input.canCreateWorktree !== true) return fail("WORKSPACE_CREATE_UNAUTHORIZED", "Missing workspace.manage.");
+  const { callerAgentId, idempotencyKey, parentWorkspaceId, projectId, cwd, branchName, baseBranch, signal } = input;
+  if (!validId(callerAgentId) || !validId(idempotencyKey) || !validId(branchName) || !validId(cwd) || !isAbsolute(cwd) ||
+      (baseBranch != null && !validId(baseBranch))) return fail("INVALID_WORKTREE_REQUEST", "Invalid worktree source.");
+  try {
+    const caller = paseo.agents.ref(callerAgentId);
+    const [snapshot, parent] = await Promise.all([
+      boundedRead(() => caller.refresh(), signal, READ_MS), refresh(paseo.workspaces.ref(parentWorkspaceId), signal),
+    ]);
+    const agent = snapshot?.agent;
+    if (caller.address.serverId !== input.serverId || agent?.id !== callerAgentId || agent.workspaceId !== parentWorkspaceId ||
+        agent.archivedAt || agent.background || agent.status === "closed" || !active(parent, parentWorkspaceId) ||
+        parent.projectId !== projectId) return fail("PARENT_MISMATCH", "The source caller or project changed.");
+    const source = await identity(cwd);
+    const origin = await identity(parent.workspaceDirectory);
+    await checkout(origin.realpath);
+    if ((await identity(agent.cwd)).deviceInode !== source.deviceInode ||
+        !await includesDirectory(source, origin, true) || signal?.aborted) {
+      return fail("CHECKOUT_UNVERIFIED", "The caller directory differs from the worktree source.");
+    }
+  } catch {
+    return fail("CHECKOUT_UNVERIFIED", "The worktree source could not be verified.");
+  }
+
+  let workspaceId: string | undefined;
+  try {
+    const created = await paseo.workspaces.create({
+      idempotencyKey, callerAgentId,
+      source: { kind: "worktree", cwd, projectId, action: "branch-off", branchName,
+        ...(baseBranch && { refName: refName(baseBranch) }) },
+    });
+    workspaceId = created.id;
+    if (!validId(workspaceId)) throw new Error("Missing created workspace ID");
+    // The branch-off ref (e.g. HEAD or an object ID) is not the tracking
+    // branch the host may report after creation. Only reuse asserts a base.
+    const { baseBranch: _ref, ...scope } = input;
+    const result = await verifyWorkspace(paseo, { ...scope, existingWorkspaceId: workspaceId },
+      { handle: created, branchName });
+    return result.ok ? result : { ...result, workspaceId };
+  } catch {
+    return { ...fail("WORKSPACE_CREATE_UNKNOWN", "Reconcile this creation by idempotency key."), ...(workspaceId && { workspaceId }) };
+  }
+}

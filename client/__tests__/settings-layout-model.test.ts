@@ -36,17 +36,21 @@ import {
   buildSwarmHierarchyTree,
   buildSwarmPreviewStateKey,
   buildSwarmProviderOptions,
+  classifySwarmTabIndicator,
   commitIndependentSwarmUpdate,
   compareCatalogVersions,
   computeSwarmCountdownDelayMs,
   createScopedCatalogLoader,
+  DEFAULT_SETTINGS_TAB,
   deriveLiveSwarmCapacityView,
   derivePanelMemberConcurrencyView,
   deriveRosterTimelineCapacityView,
   deriveSwarmAuthoritativeCapacityView,
+  deriveSwarmAutoDispatchNotice,
   deriveSwarmBannerView,
   deriveSwarmOverrideResolutionStatus,
   deriveSwarmRosterProgressPill,
+  deriveSwarmSettingsLayout,
   deriveSwarmWatchdogBanner,
   evaluatePanelCatalogWorkspaceSync,
   formatSwarmProviderScope,
@@ -60,8 +64,11 @@ import {
   MEMBER_CONCURRENCY_PRESETS,
   parseCatalogVersion,
   parseMemberConcurrencyInput,
+  partitionSwarmProviderOptions,
+  planSettingsImmediateCommit,
   planSwarmCountdownSchedule,
   planSwarmExpiryRefreshRetry,
+  reconcileLocalSettingsAfterQueueSettle,
   resolveDisplayedPreviewText,
   resolveEarliestSwarmExpiryMs,
   resolveEffectivePanelCatalogFresh,
@@ -70,6 +77,8 @@ import {
   resolvePreviewTextForCopy,
   resolveScopedCatalogCwd,
   resolveSwarmTimerTickNowMs,
+  SETTINGS_TAB_ORDER,
+  shouldFetchDesktopQaStatus,
   shouldForceReloadPanelCatalogOnOpen,
   shouldHideStaleSwarmAgentSyncAdvice,
   shouldHideStaleSwarmMemberOverride,
@@ -7137,5 +7146,609 @@ describe("v0.17.0 True Swarm view-models, maxDepth, hierarchy tree, subscription
       hostA.cleanup();
       hostB.cleanup();
     }
+  });
+});
+
+describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline provider partitioning, and responsive breakpoints", () => {
+  it("defines 4-tab order with orchestration default, gates Desktop QA fetch on swarm tab, and classifies Swarm tab indicators", () => {
+    assert.deepEqual([...SETTINGS_TAB_ORDER], [
+      "orchestration",
+      "swarm",
+      "desktop-qa",
+      "general",
+    ]);
+    assert.equal(DEFAULT_SETTINGS_TAB, "orchestration");
+
+    // Desktop QA status RPC must remain gated off when on the Swarm tab
+    assert.equal(shouldFetchDesktopQaStatus(true, "swarm"), false);
+    assert.equal(shouldFetchDesktopQaStatus(false, "swarm"), false);
+    assert.equal(shouldFetchDesktopQaStatus(true, "desktop-qa"), true);
+
+    assert.equal(classifySwarmTabIndicator(null), "off");
+    assert.equal(classifySwarmTabIndicator(undefined), "off");
+    assert.equal(
+      classifySwarmTabIndicator({ active: false, expired: false }),
+      "off",
+    );
+    assert.equal(
+      classifySwarmTabIndicator({ active: true, expired: false }),
+      "active",
+    );
+    assert.equal(
+      classifySwarmTabIndicator({ active: false, expired: true }),
+      "expired",
+    );
+    assert.equal(
+      classifySwarmTabIndicator({ active: true, expired: true }),
+      "active",
+    );
+
+    const t0 = 1_700_000_000_000;
+    const activeTimed = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 2,
+      nowMs: t0,
+    });
+    assert.equal(
+      classifySwarmTabIndicator(deriveSwarmBannerView(undefined, t0)),
+      "off",
+    );
+    assert.equal(
+      classifySwarmTabIndicator(deriveSwarmBannerView(activeTimed, t0 + 1_000)),
+      "active",
+    );
+    assert.equal(
+      classifySwarmTabIndicator(
+        deriveSwarmBannerView(activeTimed, t0 + 2 * 3_600_000),
+      ),
+      "expired",
+    );
+  });
+
+  it("partitions Swarm provider options so online and selected-offline stay visible while unselected-offline collapse with exact count", () => {
+    const options = buildSwarmProviderOptions({
+      catalogProviders: [
+        {
+          provider: "codex",
+          label: "Codex",
+          enabled: true,
+          status: "ready",
+          models: [{ id: "gpt-5.4", label: "GPT-5.4", isSelectable: true }],
+        },
+        {
+          provider: "claude",
+          label: "Claude",
+          enabled: true,
+          status: "ready",
+          models: [{ id: "opus", label: "Opus", isSelectable: true }],
+        },
+        {
+          provider: "opencode",
+          label: "OpenCode",
+          enabled: false,
+          status: "unavailable",
+          models: [],
+        },
+        {
+          provider: "gemini",
+          label: "Gemini",
+          enabled: true,
+          status: "error",
+          models: [],
+        },
+      ] as ProviderCatalogEntry[],
+      configuredProviders: ["custom-offline"],
+      memberProviders: ["member-offline"],
+    });
+
+    // 1. Default (no selected providers): only online ready providers visible; all 4 offline providers collapsed
+    const defaultPart = partitionSwarmProviderOptions(options);
+    assert.deepEqual(
+      defaultPart.online.map((o) => o.id),
+      ["codex", "claude"],
+    );
+    assert.deepEqual(
+      defaultPart.selectedOffline.map((o) => o.id),
+      [],
+    );
+    assert.deepEqual(
+      defaultPart.visible.map((o) => o.id),
+      ["codex", "claude"],
+    );
+    assert.deepEqual(
+      defaultPart.collapsedOffline.map((o) => o.id),
+      ["opencode", "gemini", "member-offline", "custom-offline"],
+    );
+    assert.equal(defaultPart.hiddenOfflineCount, 4);
+
+    // 2. Selected offline providers (even with mixed case/whitespace) stay visible for easy deselection
+    const withSelectedOffline = partitionSwarmProviderOptions(options, [
+      "CODEX",
+      "  custom-offline ",
+      "Gemini",
+    ]);
+    assert.deepEqual(
+      withSelectedOffline.online.map((o) => o.id),
+      ["codex", "claude"],
+    );
+    assert.deepEqual(
+      withSelectedOffline.selectedOffline.map((o) => o.id),
+      ["gemini", "custom-offline"],
+    );
+    assert.deepEqual(
+      withSelectedOffline.visible.map((o) => o.id),
+      ["codex", "claude", "gemini", "custom-offline"],
+    );
+    assert.deepEqual(
+      withSelectedOffline.collapsedOffline.map((o) => o.id),
+      ["opencode", "member-offline"],
+    );
+    assert.equal(withSelectedOffline.hiddenOfflineCount, 2);
+
+    // 3. Deselecting one offline provider moves it back into collapsedOffline and increments count
+    const afterDeselect = partitionSwarmProviderOptions(options, [
+      "codex",
+      "custom-offline",
+    ]);
+    assert.deepEqual(
+      afterDeselect.visible.map((o) => o.id),
+      ["codex", "claude", "custom-offline"],
+    );
+    assert.deepEqual(
+      afterDeselect.collapsedOffline.map((o) => o.id),
+      ["opencode", "gemini", "member-offline"],
+    );
+    assert.equal(afterDeselect.hiddenOfflineCount, 3);
+
+    // 4. All-online catalog produces 0 hidden offline providers
+    const allOnline = partitionSwarmProviderOptions(
+      options.filter((o) => o.ready),
+      ["codex"],
+    );
+    assert.equal(allOnline.hiddenOfflineCount, 0);
+    assert.deepEqual(allOnline.collapsedOffline, []);
+    assert.deepEqual(
+      allOnline.visible.map((o) => o.id),
+      ["codex", "claude"],
+    );
+
+    // 5. All-offline catalog with none selected still reports accurate hidden count
+    const allOffline = partitionSwarmProviderOptions(
+      options.filter((o) => !o.ready),
+      [],
+    );
+    assert.deepEqual(allOffline.visible, []);
+    assert.equal(allOffline.hiddenOfflineCount, 4);
+  });
+
+  it("derives responsive settings layout cleanly across 320, 375, 480, 720, 768, 1024, and 1440 widths", () => {
+    assert.deepEqual(deriveSwarmSettingsLayout(320), {
+      widthTier: "narrow",
+      controlColumns: 1,
+      tabBarWrap: true,
+      tabBarCompact: true,
+      overviewColumns: 1,
+    });
+    assert.deepEqual(deriveSwarmSettingsLayout(375), {
+      widthTier: "narrow",
+      controlColumns: 1,
+      tabBarWrap: true,
+      tabBarCompact: true,
+      overviewColumns: 1,
+    });
+    assert.deepEqual(deriveSwarmSettingsLayout(480), {
+      widthTier: "medium",
+      controlColumns: 1,
+      tabBarWrap: true,
+      tabBarCompact: false,
+      overviewColumns: 1,
+    });
+    assert.deepEqual(deriveSwarmSettingsLayout(719), {
+      widthTier: "medium",
+      controlColumns: 1,
+      tabBarWrap: true,
+      tabBarCompact: false,
+      overviewColumns: 1,
+    });
+    for (const wideWidth of [720, 768, 1024, 1440]) {
+      assert.deepEqual(deriveSwarmSettingsLayout(wideWidth), {
+        widthTier: "wide",
+        controlColumns: 2,
+        tabBarWrap: false,
+        tabBarCompact: false,
+        overviewColumns: 3,
+      });
+    }
+    assert.deepEqual(deriveSwarmSettingsLayout(null, true), {
+      widthTier: "narrow",
+      controlColumns: 1,
+      tabBarWrap: true,
+      tabBarCompact: true,
+      overviewColumns: 1,
+    });
+    assert.deepEqual(deriveSwarmSettingsLayout(undefined, false), {
+      widthTier: "wide",
+      controlColumns: 2,
+      tabBarWrap: false,
+      tabBarCompact: false,
+      overviewColumns: 3,
+    });
+  });
+
+  it("verifies Wave 1C settings-screen 4-tab wiring, orchestration slimming, standalone SwarmModeCard, and React Native compliance", () => {
+    const settingsScreenSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "settings-screen.tsx"),
+      "utf8",
+    );
+    const swarmCardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-mode-card.tsx"),
+      "utf8",
+    );
+
+    // 1. 4-tab order in settings-screen.tsx: orchestration -> swarm (Zap) -> desktop-qa -> general
+    const tabItemsMatch = settingsScreenSrc.match(
+      /const tabItems:[\s\S]*?=\s*\[([\s\S]*?)\];/,
+    );
+    assert.ok(tabItemsMatch, "Expected tabItems array in settings-screen.tsx");
+    const tabIds = [...tabItemsMatch[1]!.matchAll(/id:\s*"([^"]+)"/g)].map(
+      (m) => m[1],
+    );
+    assert.deepEqual(tabIds, ["orchestration", "swarm", "desktop-qa", "general"]);
+    assert.match(
+      tabItemsMatch[1]!,
+      /id:\s*"swarm"[\s\S]*?icon:\s*"Zap"/,
+      "Swarm tab must use Zap icon",
+    );
+    assert.match(settingsScreenSrc, /classifySwarmTabIndicator/);
+    assert.match(settingsScreenSrc, /deriveSwarmSettingsLayout/);
+
+    // 2. Top overview bar has independent clickable Swarm summary navigating to "swarm" tab + separate quick toggle button
+    assert.match(
+      settingsScreenSrc,
+      /<Pressable[\s\S]*?accessibilityRole="button"[\s\S]*?onPress=\{\(\)\s*=>\s*handleSelectTab\("swarm"\)\}[\s\S]*?style=\{styles\.overviewSwarmLeft\}/,
+      "Overview Swarm summary left area must be a Pressable navigating to swarm tab",
+    );
+    assert.match(
+      settingsScreenSrc,
+      /<\/Pressable>\s*<Pressable[\s\S]*?onPress=\{\(\)\s*=>\s*void handleToggleSwarmMode\(!swarmBanner\.active\)\}/,
+      "Overview Swarm quick toggle must be an independent sibling Pressable",
+    );
+
+    // 3. Orchestration tab no longer embeds SwarmModeCard; standalone swarm tab renders SwarmModeCard
+    const orchestrationBlock = settingsScreenSrc.match(
+      /\{activeTab === "orchestration" \? \(([\s\S]*?)\n      \) : null\}/,
+    );
+    assert.ok(orchestrationBlock, "Expected orchestration tab panel");
+    assert.equal(
+      orchestrationBlock[1]!.includes("<SwarmModeCard"),
+      false,
+      "Orchestration tab must not embed SwarmModeCard",
+    );
+
+    const swarmBlock = settingsScreenSrc.match(
+      /\{activeTab === "swarm" \? \(([\s\S]*?)\n      \) : null\}/,
+    );
+    assert.ok(swarmBlock, "Expected dedicated swarm tab panel");
+    assert.match(swarmBlock[1]!, /<SwarmModeCard/);
+
+    // 4. SwarmModeCard standalone compact layout, offline provider partitioning, collapsed safety accordion
+    assert.match(swarmCardSrc, /partitionSwarmProviderOptions/);
+    assert.match(swarmCardSrc, /embedded\s*=\s*false/);
+    assert.match(swarmCardSrc, /offlineProvidersExpanded/);
+    assert.match(swarmCardSrc, /safetyExpanded/);
+    assert.match(swarmCardSrc, /twoColRow/);
+    assert.match(swarmCardSrc, /settings\.swarm\.showOfflineProvidersAction/);
+    assert.match(swarmCardSrc, /settings\.swarm\.hideOfflineProvidersAction/);
+    assert.match(swarmCardSrc, /settings\.swarm\.advancedNotesTitle/);
+
+    // 5. Wave 2C compliance: zero setInterval, zero HTML/SVG tags, and autoDispatch/peerWake switches wired in SwarmModeCard
+    const htmlSvgTagRe = /<(?:div|span|button|input|svg|path|section|header|footer|ul|li|p|h[1-6])\b/i;
+    for (const [name, src] of [
+      ["client/settings-screen.tsx", settingsScreenSrc],
+      ["client/swarm-mode-card.tsx", swarmCardSrc],
+    ] as const) {
+      assert.equal(src.includes("setInterval"), false, `${name} must not use setInterval`);
+      assert.equal(htmlSvgTagRe.test(src), false, `${name} must use React Native primitives only (zero HTML/SVG)`);
+    }
+    assert.match(swarmCardSrc, /banner\.autoDispatch/);
+    assert.match(swarmCardSrc, /banner\.peerWake/);
+    assert.match(swarmCardSrc, /onPatch\(\{\s*autoDispatch:/);
+    assert.match(swarmCardSrc, /onPatch\(\{\s*peerWake:/);
+  });
+
+  it("derives autoDispatch and peerWake flags cleanly in deriveSwarmBannerView and invalidates preview keys on toggle", () => {
+    const nowMs = 1_760_000_000_000;
+
+    // Fresh/default (off, undefined preferences): defaults to true so enabling Swarm activates both
+    const defaultBanner = deriveSwarmBannerView(undefined, nowMs);
+    assert.equal(defaultBanner.active, false);
+    assert.equal(defaultBanner.autoDispatch, true);
+    assert.equal(defaultBanner.peerWake, true);
+    assert.equal(defaultBanner.autoDispatchActive, false);
+    assert.equal(defaultBanner.peerWakeActive, false);
+
+    // Pre-upgrade active v0.18 window (enabled & active, but autoDispatch/peerWake omitted):
+    // MUST display false rather than pretending direct dispatch / peer wake are active!
+    const preUpgradeActive = deriveSwarmBannerView(
+      {
+        enabled: true,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: nowMs - 60_000,
+        expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+      },
+      nowMs,
+    );
+    assert.equal(preUpgradeActive.active, true);
+    assert.equal(preUpgradeActive.autoDispatch, false);
+    assert.equal(preUpgradeActive.peerWake, false);
+    assert.equal(preUpgradeActive.autoDispatchActive, false);
+    assert.equal(preUpgradeActive.peerWakeActive, false);
+
+    // Active v0.19 window with explicit autoDispatch=true, peerWake=false
+    const v019Active = deriveSwarmBannerView(
+      {
+        enabled: true,
+        autoDispatch: true,
+        peerWake: false,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: nowMs - 60_000,
+        expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+      },
+      nowMs,
+    );
+    assert.equal(v019Active.autoDispatch, true);
+    assert.equal(v019Active.peerWake, false);
+    assert.equal(v019Active.autoDispatchActive, true);
+    assert.equal(v019Active.peerWakeActive, false);
+
+    // Off with explicit false preserves user choice before re-enabling
+    const offExplicitFalse = deriveSwarmBannerView(
+      {
+        enabled: false,
+        autoDispatch: false,
+        peerWake: false,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: null,
+        expiresAt: null,
+      },
+      nowMs,
+    );
+    assert.equal(offExplicitFalse.autoDispatch, false);
+    assert.equal(offExplicitFalse.peerWake, false);
+
+    // Preview state key differentiates autoDispatch / peerWake changes
+    const baseKey = buildSwarmPreviewStateKey({
+      ...v019Active,
+      autoDispatch: true,
+      peerWake: true,
+    });
+    const noPeerWakeKey = buildSwarmPreviewStateKey({
+      ...v019Active,
+      autoDispatch: true,
+      peerWake: false,
+    });
+    const noAutoDispatchKey = buildSwarmPreviewStateKey({
+      ...v019Active,
+      autoDispatch: false,
+      peerWake: true,
+    });
+    assert.notEqual(baseKey, noPeerWakeKey);
+    assert.notEqual(baseKey, noAutoDispatchKey);
+  });
+
+  it("R1-3-P1-2: deriveSwarmAutoDispatchNotice truthfully surfaces unverified workspace.manage, verified status, and manual fallback reason", () => {
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({ autoDispatch: false }),
+      {
+        tone: "info",
+        state: "disabled",
+        reasonCode: null,
+        detail: null,
+      },
+    );
+
+    // R2-3-P1-2: Global settings screen (runtimeStatus == null or empty) MUST NOT
+    // fall into a misleading "workspace.manage unverified" runtime warning; it shows
+    // an informational per-dispatch launch policy precondition notice.
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({ autoDispatch: true }),
+      {
+        tone: "info",
+        state: "policy_evaluated_per_dispatch",
+        reasonCode: null,
+        detail: null,
+      },
+    );
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({ autoDispatch: true, runtimeStatus: null }),
+      {
+        tone: "info",
+        state: "policy_evaluated_per_dispatch",
+        reasonCode: null,
+        detail: null,
+      },
+    );
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({ autoDispatch: true, runtimeStatus: {} }),
+      {
+        tone: "info",
+        state: "policy_evaluated_per_dispatch",
+        reasonCode: null,
+        detail: null,
+      },
+    );
+
+    // Explicit unverified workspace.manage runtime status surfaces warning
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({
+        autoDispatch: true,
+        runtimeStatus: { workspaceManageVerified: false },
+      }),
+      {
+        tone: "warning",
+        state: "worktree_unverified",
+        reasonCode: null,
+        detail: null,
+      },
+    );
+
+    // Verified workspace.manage proof
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({
+        autoDispatch: true,
+        runtimeStatus: { workspaceManageVerified: true },
+      }),
+      {
+        tone: "success",
+        state: "worktree_verified",
+        reasonCode: null,
+        detail: null,
+      },
+    );
+
+    // Runtime fallback reason takes precedence and surfaces exact downgrade code
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({
+        autoDispatch: true,
+        runtimeStatus: {
+          workspaceManageVerified: false,
+          fallbackReasonCode: "WORKSPACE_CREATE_UNAUTHORIZED",
+        },
+      }),
+      {
+        tone: "warning",
+        state: "fallback_manual",
+        reasonCode: "WORKSPACE_CREATE_UNAUTHORIZED",
+        detail: null,
+      },
+    );
+
+    // Policy rejection outcome surfaces distinct policy_rejected state
+    assert.deepEqual(
+      deriveSwarmAutoDispatchNotice({
+        autoDispatch: true,
+        runtimeStatus: {
+          fallbackReasonCode: "MODE_CEILING_EXCEEDED",
+          outcome: "policy_rejected",
+        },
+      }),
+      {
+        tone: "warning",
+        state: "policy_rejected",
+        reasonCode: "MODE_CEILING_EXCEEDED",
+        detail: null,
+      },
+    );
+  });
+
+  it("R1-3-P2-4: clearing preset name -> switching tab to toggle independent switch -> restoring name preserves both switch and name without phantom values", () => {
+    type TextPatch = { readonly presetId: string; readonly name: string };
+    const clone = (v: TeamSettingsValues): TeamSettingsValues =>
+      structuredClone(v);
+    const applyTextPatches = (
+      values: TeamSettingsValues,
+      patches: readonly TextPatch[],
+    ): TeamSettingsValues => ({
+      ...values,
+      presets: values.presets.map((preset) => {
+        const hit = patches.find((p) => p.presetId === preset.id);
+        return hit ? { ...preset, name: hit.name } : preset;
+      }),
+    });
+
+    let confirmed: TeamSettingsValues = clone(DEFAULT_TEAM_SETTINGS);
+    const presetId = confirmed.presets[0]!.id;
+    assert.equal(confirmed.autoApplyToNewTopLevelAgents, true);
+
+    // Step 1: User clears preset name (dirty text draft)
+    let dirtyPatches: TextPatch[] = [{ presetId, name: "" }];
+    let localValues = applyTextPatches(confirmed, dirtyPatches);
+    assert.equal(localValues.presets[0]!.name, "");
+
+    // Step 2a: Preset-scoped commit MUST reject BEFORE mutating localValues (zero unsaved phantom state)
+    const presetPlan = planSettingsImmediateCommit({
+      currentLocalValues: localValues,
+      updater: (cur) => ({
+        ...cur,
+        presets: cur.presets.map((p) =>
+          p.id === presetId
+            ? { ...p, commanderNoDirectEdit: !p.commanderNoDirectEdit }
+            : p,
+        ),
+      }),
+      dirtyTextPatches: dirtyPatches,
+      applyTextPatches,
+      scope: "preset",
+    });
+    assert.equal(presetPlan.accepted, false);
+    assert.equal(presetPlan.reason, "empty_preset_name");
+    assert.equal(
+      presetPlan.nextLocalValues.presets[0]!.commanderNoDirectEdit,
+      localValues.presets[0]!.commanderNoDirectEdit,
+    );
+
+    // Step 2b: User switches to General & Maintenance tab and toggles independent switch
+    const independentPlan = planSettingsImmediateCommit({
+      currentLocalValues: localValues,
+      updater: (cur) => ({
+        ...cur,
+        autoApplyToNewTopLevelAgents: false,
+      }),
+      dirtyTextPatches: dirtyPatches,
+      applyTextPatches,
+      scope: "independent",
+    });
+    assert.equal(independentPlan.accepted, true);
+    assert.equal(independentPlan.preserveDirtyTextPatches, true);
+    assert.ok(independentPlan.queuedUpdater);
+
+    // Local UI reflects toggled switch immediately while keeping blank name draft
+    localValues = independentPlan.nextLocalValues;
+    assert.equal(localValues.autoApplyToNewTopLevelAgents, false);
+    assert.equal(localValues.presets[0]!.name, "");
+
+    // Server saves queuedUpdater against confirmed baseline (valid preset name!)
+    confirmed = independentPlan.queuedUpdater!(confirmed);
+    assert.equal(confirmed.autoApplyToNewTopLevelAgents, false);
+    assert.ok(confirmed.presets[0]!.name.trim().length > 0);
+
+    // Reconcile after save settles: switch stays false AND blank name draft is preserved
+    localValues = reconcileLocalSettingsAfterQueueSettle({
+      confirmedValues: confirmed,
+      pendingUpdaters: [],
+      dirtyTextPatches: dirtyPatches,
+      cloneValues: clone,
+      applyTextPatches,
+    });
+    assert.equal(localValues.autoApplyToNewTopLevelAgents, false);
+    assert.equal(localValues.presets[0]!.name, "");
+
+    // Step 3: User restores preset name -> flushes text patch -> reconcile keeps BOTH switch=false and new name!
+    dirtyPatches = [{ presetId, name: "Renamed Team" }];
+    confirmed = applyTextPatches(confirmed, dirtyPatches);
+    dirtyPatches = [];
+    localValues = reconcileLocalSettingsAfterQueueSettle({
+      confirmedValues: confirmed,
+      pendingUpdaters: [],
+      dirtyTextPatches: dirtyPatches,
+      cloneValues: clone,
+      applyTextPatches,
+    });
+    assert.equal(localValues.autoApplyToNewTopLevelAgents, false);
+    assert.equal(localValues.presets[0]!.name, "Renamed Team");
   });
 });

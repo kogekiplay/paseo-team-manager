@@ -45,6 +45,7 @@ import { SwarmCollaborationView } from "./swarm-collaboration.tsx";
 import {
   applyContractJumpToTabState,
   buildSwarmBriefDecisionInput,
+  buildSwarmDashboardAgentLabelMap,
   classifySwarmDashboardLayout,
   computeDashboardTaskScrollY,
   groupDashboardTasks,
@@ -370,25 +371,10 @@ export function SwarmDashboardPanel({
 
   const board = snapshot.board;
 
-  const agentLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    if (!board) return map;
-    const register = (id: string | null | undefined, role?: string | null) => {
-      if (!id || map.has(id)) return;
-      map.set(id, role ? `${role} · ${id.slice(0, 8)}` : id);
-    };
-    for (const task of board.tasks) {
-      register(task.ownerAgentId, task.ownerRoleId ?? task.roleId);
-    }
-    for (const claim of board.fileClaims ?? []) {
-      register(claim.ownerAgentId, claim.ownerRoleId);
-    }
-    for (const msg of board.recentMessages) {
-      register(msg.fromAgentId, msg.fromRoleId);
-      register(msg.toAgentId, msg.toRoleId);
-    }
-    return map;
-  }, [board]);
+  const agentLabelById = useMemo(
+    () => buildSwarmDashboardAgentLabelMap(board, snapshot.events),
+    [board, snapshot.events],
+  );
   const layoutMode = classifySwarmDashboardLayout(panelWidth, layout.compact);
 
   // Full-clear cached scroll offsets only when the layout tree structure itself changes.
@@ -1643,17 +1629,24 @@ export function SwarmDashboardPanel({
               textStyle: styles.pillTextWarning,
               label: t("dashboard.liveSyncing"),
             }
-          : snapshot.subscribed
+          : snapshot.latestEventSeq > snapshot.consumedSeq ||
+              snapshot.error !== null
             ? {
-                pillStyle: styles.pillSuccess,
-                textStyle: styles.pillTextSuccess,
-                label: t("dashboard.liveConnected"),
-              }
-            : {
                 pillStyle: styles.pillDanger,
                 textStyle: styles.pillTextDanger,
-                label: t("dashboard.liveDisconnected"),
-              };
+                label: t("dashboard.liveStale"),
+              }
+            : snapshot.subscribed
+              ? {
+                  pillStyle: styles.pillSuccess,
+                  textStyle: styles.pillTextSuccess,
+                  label: t("dashboard.liveConnected"),
+                }
+              : {
+                  pillStyle: styles.pillDanger,
+                  textStyle: styles.pillTextDanger,
+                  label: t("dashboard.liveDisconnected"),
+                };
 
   const capacity = board?.authoritativeCapacity;
   const watchdog = board?.watchdog;
@@ -1918,6 +1911,7 @@ export function SwarmDashboardPanel({
                     needsResync={snapshot.needsResync}
                     hasMoreOlder={snapshot.hasMoreOlder}
                     loadingOlder={snapshot.loadingOlder}
+                    agentLabelById={agentLabelById}
                     theme={theme}
                     embedded={true}
                     onChangeFilter={(next) => controller?.setFilter(next)}
@@ -1996,6 +1990,7 @@ export function SwarmDashboardPanel({
                   needsResync={snapshot.needsResync}
                   hasMoreOlder={snapshot.hasMoreOlder}
                   loadingOlder={snapshot.loadingOlder}
+                  agentLabelById={agentLabelById}
                   theme={theme}
                   embedded={true}
                   onChangeFilter={(next) => controller?.setFilter(next)}
@@ -2019,6 +2014,7 @@ export function SwarmDashboardPanel({
         needsResync={snapshot.needsResync}
         hasMoreOlder={snapshot.hasMoreOlder}
         loadingOlder={snapshot.loadingOlder}
+        agentLabelById={agentLabelById}
         theme={theme}
         onChangeFilter={(next) => controller?.setFilter(next)}
         onLoadOlder={() => void controller?.loadOlder()}

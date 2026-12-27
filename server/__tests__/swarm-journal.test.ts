@@ -117,3 +117,25 @@ test("event drafts reject malformed paths and unknown properties and redact sens
   assert.equal(unsafe.events[0].summary, "[REDACTED]");
   assert.throws(() => appendSwarmEvents(empty, 1, 1, [{ kind: "brief", actorAgentId: "/private" }]));
 });
+
+test("peer wake is journal-only, projects target IDs and redacts the complete text before UTF-8 eviction", () => {
+  const draft = {
+    kind: "peer_wake" as const, actorAgentId: "lead", targetAgentId: "/private/session", targetRoleId: "backend",
+    wakeReason: "blocker" as const, deliveryStatus: "deferred" as const, fromSeq: 1, throughSeq: 3,
+    summary: "界".repeat(300) + " providerOptions={test:true}",
+  };
+  const result = prepareSwarmJournalCommit(root, root, { atMs: 1, explicitEvents: [draft, draft] });
+  assert.ok(result.ok);
+  const { state } = result;
+  assert.equal(state.board.revision, root.board.revision);
+  assert.equal(state.journal.seq, 2);
+  assert.deepEqual(state.journal.events.map(event => event.summary), ["[REDACTED]", "[REDACTED]"]);
+  assert.match(state.journal.events[0].targetAgentId!, /^legacy-[0-9a-f]{64}$/);
+  assert.equal(readSwarmEvents(state, { kind: "peer_wake" }).events.length, 2);
+  assert.doesNotMatch(JSON.stringify(state), /private|providerOptions/);
+  const full = appendSwarmEvents(state.journal, root.board.revision, 2,
+    Array(600).fill({ ...draft, targetAgentId: "worker", summary: "界".repeat(300) }));
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) <= MAX_SWARM_EVENT_BYTES);
+  assert.equal(full.evictedThroughSeq + full.events.length, 602);
+  assert.throws(() => appendSwarmEvents(empty, 1, 1, [{ kind: "peer_wake", path: "src" }]), /INVALID_SWARM_EVENT/);
+});

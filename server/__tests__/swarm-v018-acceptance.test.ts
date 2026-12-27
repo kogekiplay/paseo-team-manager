@@ -58,6 +58,9 @@ async function setup(t: TestContext) {
       durationHours: null, maxDepth: 2, concurrencyMode: "target", targetConcurrency: 12,
     }),
   };
+  // This fixture exercises the v0.18 six-label protocol on an existing active window.
+  delete settings.swarmMode.autoDispatch;
+  delete settings.swarmMode.peerWake;
   const rows: Agent[] = [];
   function commander(id: string, workspaceId = "main") {
     const agent: Agent = {

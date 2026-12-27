@@ -13,7 +13,10 @@ import type {
   WorkspaceSwarmFileClaimSummary,
 } from "../shared/contracts.ts";
 import {
+  formatSwarmCollaborationMessageRoute,
+  formatSwarmMessageRouteText,
   matchesFocusedContract,
+  SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS,
   type FocusedContractTarget,
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
@@ -561,26 +564,57 @@ export function SwarmCollaborationView({
         ) : (
           <View style={styles.listGap}>
             {recentMessages.map((msg) => {
-              const fromLabel =
-                msg.fromRoleId ||
-                agentLabelById.get(msg.fromAgentId) ||
-                msg.fromAgentId;
-              const toLabel = msg.toRoleId
-                ? msg.toRoleId
-                : msg.toAgentId
-                  ? (agentLabelById.get(msg.toAgentId) ?? msg.toAgentId)
-                  : t("collaboration.messageBroadcast");
+              const route = formatSwarmCollaborationMessageRoute(
+                msg,
+                agentLabelById,
+              );
+              const routeText = formatSwarmMessageRouteText(route, {
+                toTaskTarget: (taskId) =>
+                  t("collaboration.messageToTaskTarget", { taskId }),
+                broadcast: t("collaboration.messageBroadcast"),
+              });
               const timeStr = formatShortTime(msg.createdAtMs);
+              const kindPillStyle = route.isBlocker
+                ? styles.pillDanger
+                : msg.kind === "evidence"
+                  ? styles.pillSuccess
+                  : msg.kind === "mention"
+                    ? styles.pillWarning
+                    : msg.kind === "finding"
+                      ? styles.pillMuted
+                      : styles.pillAccent;
+              const kindTextStyle = route.isBlocker
+                ? styles.pillTextDanger
+                : msg.kind === "evidence"
+                  ? styles.pillTextSuccess
+                  : msg.kind === "mention"
+                    ? styles.pillTextWarning
+                    : msg.kind === "finding"
+                      ? styles.pillTextMuted
+                      : styles.pillTextAccent;
+              const showDirectedTaskPill = Boolean(route.directedTaskId);
+              const showSourceTaskPill = Boolean(
+                route.sourceTaskId &&
+                  route.sourceTaskId !== route.directedTaskId,
+              );
+
               return (
                 <View key={msg.messageId} style={styles.itemCard}>
                   <View style={styles.itemHeader}>
                     <View style={styles.titleRow}>
-                      <View style={[styles.pill, styles.pillAccent]}>
-                        <Text style={styles.pillTextAccent}>{msg.kind}</Text>
+                      <View style={[styles.pill, kindPillStyle]}>
+                        {route.isBlocker ? (
+                          <Icon
+                            name="AlertTriangle"
+                            size={10}
+                            color={theme.colors.statusDanger}
+                          />
+                        ) : null}
+                        <Text style={kindTextStyle}>
+                          {t(SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS[msg.kind])}
+                        </Text>
                       </View>
-                      <Text style={styles.mutedText}>
-                        {fromLabel} → {toLabel}
-                      </Text>
+                      <Text style={styles.mutedText}>{routeText}</Text>
                     </View>
                     {timeStr ? (
                       <Text style={styles.mutedText}>{timeStr}</Text>
@@ -589,24 +623,56 @@ export function SwarmCollaborationView({
 
                   <Text style={styles.bodyText}>{msg.body}</Text>
 
-                  {msg.taskId && onJumpToTask ? (
+                  {showDirectedTaskPill || showSourceTaskPill ? (
                     <View style={styles.titleRow}>
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() => onJumpToTask(msg.taskId!)}
-                        style={styles.linkPill}
-                      >
-                        <Icon
-                          name="CornerDownRight"
-                          size={10}
-                          color={theme.colors.accent}
-                        />
-                        <Text style={styles.pillTextAccent}>
-                          {t("collaboration.contractTaskLink", {
-                            taskId: msg.taskId,
-                          })}
-                        </Text>
-                      </Pressable>
+                      {showDirectedTaskPill && route.directedTaskId ? (
+                        onJumpToTask ? (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => onJumpToTask(route.directedTaskId!)}
+                            style={styles.linkPill}
+                          >
+                            <Icon
+                              name="CornerDownRight"
+                              size={10}
+                              color={theme.colors.accent}
+                            />
+                            <Text style={styles.pillTextAccent}>
+                              {t("collaboration.messageToTaskBadge", {
+                                taskId: route.directedTaskId,
+                              })}
+                            </Text>
+                          </Pressable>
+                        ) : (
+                          <View style={[styles.pill, styles.pillAccent]}>
+                            <Text style={styles.pillTextAccent}>
+                              {t("collaboration.messageToTaskBadge", {
+                                taskId: route.directedTaskId,
+                              })}
+                            </Text>
+                          </View>
+                        )
+                      ) : null}
+                      {showSourceTaskPill &&
+                      route.sourceTaskId &&
+                      onJumpToTask ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => onJumpToTask(route.sourceTaskId!)}
+                          style={styles.linkPill}
+                        >
+                          <Icon
+                            name="CornerDownRight"
+                            size={10}
+                            color={theme.colors.accent}
+                          />
+                          <Text style={styles.pillTextAccent}>
+                            {t("collaboration.contractTaskLink", {
+                              taskId: route.sourceTaskId,
+                            })}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
                   ) : null}
                 </View>

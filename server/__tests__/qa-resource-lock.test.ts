@@ -130,3 +130,19 @@ test("old signals cannot cancel a new lease and idle tickets have bounded lifeti
   assert.deepEqual(lock.getProtectedAgentIds(), new Set(["same"]));
   lock.dispose();
 });
+
+test("release, cancellation and expiry signal unprotected agents after the resource transition", async () => {
+  let clock = 1;
+  const ids: string[] = [];
+  const lock = new QaResourceLock({ now: () => clock, ttlMs: 100, onResourceReleased: id => ids.push(id) });
+  const first = lease(lock.acquire(request("first", true)));
+  lock.acquire(request("waiting", true));
+  lock.cancel("waiting");
+  lock.release(first);
+  lease(lock.acquire(request("expired", true)));
+  clock += 110;
+  lock.getProtectedAgentIds();
+  await Promise.resolve();
+  assert.deepEqual(ids, ["waiting", "first", "expired"]);
+  lock.dispose();
+});

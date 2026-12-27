@@ -120,8 +120,27 @@
     "revLabel": "rev {{revision}}",
     "actorLabel": "Actor: {{actor}}",
     "taskRefLabel": "Task {{taskId}}",
+    "peerWakeRoute": "{{source}} → {{target}} · {{reason}}",
+    "peerWakeMergedCount": "{{count}} merged",
+    "peerWakeSeqRange": "#{{fromSeq}}–#{{throughSeq}}",
+    "peerWakeSystemActor": "Swarm",
+    "wakeReason": {
+      "mention": "Mention",
+      "contract": "Contract update",
+      "dependency": "Dependency ready",
+      "completion": "Subtask completed",
+      "blocker": "Blocker alert",
+      "stall": "Stall reminder"
+    },
+    "deliveryStatus": {
+      "queued": "Queued (pending wake)",
+      "deferred": "Deferred (busy)",
+      "failed": "Delivery failed",
+      "suppressed": "Suppressed"
+    },
     "kind": {
       "brief": "Brief",
+      "peer_wake": "Peer Wake",
       "task_created": "Task Created",
       "reserved": "Slot Reserved",
       "bound": "Bound",
@@ -162,7 +181,16 @@
     "claimOwnerLabel": "{{role}} ({{agent}})",
     "messagesTitle": "Recent Messages ({{count}})",
     "messagesEmpty": "No recent Swarm messages.",
-    "messageBroadcast": "All"
+    "messageBroadcast": "All",
+    "messageToTaskTarget": "Task {{taskId}}",
+    "messageToTaskBadge": "To task {{taskId}}",
+    "messageKind": {
+      "finding": "Finding",
+      "contract": "Contract",
+      "mention": "Mention",
+      "evidence": "Evidence",
+      "blocker": "Blocker"
+    }
   },
   "badge": {
     "title": "Team Swarm Status",

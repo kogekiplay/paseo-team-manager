@@ -101,6 +101,7 @@ function healthBlock(health?: FreefallHealthReport): DesktopQaHealthSnapshot["bl
 }
 
 interface CoordinatorOptions {
+  onResourceReleased?: (agentId: string) => void;
   resources?: QaResourceLock;
   metrics?: DesktopQaMetrics;
   health?: Pick<FreefallHealthService, "check" | "clearCache">;

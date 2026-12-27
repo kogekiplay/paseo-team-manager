@@ -1,6 +1,6 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { SwarmBoardActionV018Schema, swarmBoardExtensionFields, swarmPlanExtensionFields } from "../shared/contracts.ts";
+import { SwarmBoardActionV018Schema, swarmBoardExtensionFields, swarmPlanExtensionFields, swarmPlanTaskExtensionFields } from "../shared/contracts.ts";
 import { SwarmClaimPathsInputSchema } from "../shared/swarm-claims.ts";
 import { MAX_SWARM_EVENT_PAGE } from "../shared/swarm-events.ts";
 import { TeamMemberSchema } from "../shared/settings.ts";
@@ -9,7 +9,7 @@ import {
   SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmTaskStatusSchema,
 } from "../shared/swarm-board.ts";
 import { refineSwarmId } from "../shared/swarm-capacity.ts";
-import { MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint } from "../shared/swarm-plan.ts";
+import { MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, validSwarmWorkspaceTargets } from "../shared/swarm-plan.ts";
 import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
 import type { SwarmRuntimeService } from "./swarm-runtime.ts";
 
@@ -83,7 +83,8 @@ export const swarmBoardInputSchema = z.strictObject({
     if (messageKind === "contract" && !data.contractKey) requireField("contractKey");
     if (messageKind !== "contract" && (data.contractValue || data.breaking !== undefined)) requireField("contractValue");
     if (!data.body && !data.contractValue && !data.summary) requireField("body");
-    if (messageKind === "mention" && !data.toAgentId && !data.toRoleId) requireField("toAgentId");
+    const targets = [data.toAgentId, data.toRoleId, data.toTaskId].filter(Boolean).length;
+    if (targets > 1 || (messageKind === "mention" && !targets) || (messageKind === "contract" && targets)) requireField("toAgentId");
   }
 });
 export type SwarmBoardInput = z.infer<typeof swarmBoardInputSchema>;
@@ -109,7 +110,7 @@ export const swarmPlanInputSchema = z.strictObject({
   newRun: z.boolean().optional(),
   resetCorrupted: z.boolean().optional(),
   tasks: z.array(z.strictObject({
-    ...planFields, taskId: id.optional(), title: note, goal: detail,
+    ...planFields, ...swarmPlanTaskExtensionFields, taskId: id.optional(), title: note, goal: detail,
     blueprintRefs: list(note), decisions: list(note), forbidden: list(note),
   })).min(1).max(MAX_SWARM_PLAN_BATCH).optional(),
   fanout: z.strictObject({
@@ -117,6 +118,7 @@ export const swarmPlanInputSchema = z.strictObject({
     targets: z.array(safe(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
   }).optional(),
 }).refine(({ tasks, fanout }) => Boolean(tasks) !== Boolean(fanout), "Choose tasks or fanout")
+  .refine(({ tasks }) => !tasks || validSwarmWorkspaceTargets(tasks), "Invalid existing workspace")
   .refine(({ fanout }) => !fanout || fanout.count === fanout.targets.length, "Target count mismatch")
   .refine(data => !!data.brief || !(data.briefAcceptance || data.briefWritePaths || data.briefNonGoals), "Missing brief");
 export type SwarmPlanToolInput = z.infer<typeof swarmPlanInputSchema>;
@@ -125,6 +127,7 @@ export type SwarmPlanToolInput = z.infer<typeof swarmPlanInputSchema>;
 // storage fields even if a future projection accidentally passes them through.
 const privateFields = new Set([
   "stack", "nonce", "ticket", "ledger", "createNonce", SWARM_METADATA_KEYS.createNonce, "consumedWorkspaceId",
+  "dispatchJobs", "manualBindings", "pendingNotifications", "deliveryState", "ticketDigest", "configDigest",
   "reservations", "operationReceipts", "planOperationDigests", "postOperationDigests",
 ]);
 function publicWireValue(key: string, value: unknown) {
@@ -169,7 +172,7 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 查黑板，events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现或契约。claim_files、release_files 带 paths 与 attempt。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
+    description: "read 查黑板，events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现、blocker 或契约。mention 指定 toAgentId、toTaskId、toRoleId 之一。claim_files、release_files 带 paths 与 attempt。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
@@ -191,7 +194,7 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
   const tool = defineAgentTool({
     name: "team_swarm_plan",
     title: "蜂群批量派发计划",
-    description: "提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–12 项。按同一 operationId 重试。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。返回原子预留和原生派发参数，由调用者执行。",
+    description: "提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–12 项。按同一 operationId 重试。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。",
     input: swarmPlanInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
@@ -199,7 +202,23 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
         const result = await runtime.planDispatch(paseo, agent, input, signal);
         if (!result.ok) return failure(result);
         if (result.replayed) {
-          return swarmResponse("**蜂群计划** · 已处理该操作，返回现有预留状态。", result);
+          const { tasks, authoritativeCapacity, ...receipt } = result;
+          return swarmResponse("**蜂群计划** · 已处理该操作，返回现有预留状态。", result.results ? receipt : result);
+        }
+        if (result.results) {
+          const summary = result.dispatches.length
+            ? "仅执行 dispatches 手动项，按原生权限创建并订阅。已有 workspaceId 直接使用，需新工作树时先 create_workspace。"
+            : "已提交服务端派发。请查看 results，勿重复创建或订阅。";
+          return swarmResponse(summary, {
+            ok: true, runId: result.runId, generation: result.generation, revision: result.revision,
+            eventSeq: result.eventSeq, status: result.status, replayed: false, results: result.results,
+            dispatches: result.dispatches.map(spec => ({
+              taskId: spec.taskId, kind: spec.kind, expiresAtMs: spec.expiresAtMs,
+              ...(spec.kind === "worktree" && { createWorkspaceParams: spec.createWorkspaceParams }),
+              createAgentParams: spec.createAgentParams, subscribeAgentParams: spec.subscribeAgentParams,
+            })),
+            ...(result.fallbackReason && { fallbackReason: result.fallbackReason, hint: result.hint }),
+          });
         }
         const text = "**蜂群计划** · 待派发 " + result.dispatches.length +
           " 项。按 dispatches 顺序执行。需要工作树时先调用 `create_workspace`，将返回的 workspaceId 填进 createAgentParams。" +

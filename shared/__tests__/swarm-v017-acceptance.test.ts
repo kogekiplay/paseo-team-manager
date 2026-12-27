@@ -563,7 +563,7 @@ test("Commander and backend collaboration text fits the budgets and matches effe
     assert.ok((heading + "\n" + banner).length <= 240);
     assert.ok(guidance.length <= 140 && section.length <= 382);
     assert.match(banner, /合计≤7.*共享总池/);
-    assert.match(guidance, /team_swarm_plan.*原子预留.*冲突隔离.*无null.*create_agent.*team_swarm_board/);
+    assert.match(guidance, /team_swarm_plan.*原子预留.*直派后勿重复创建或订阅.*非空dispatches.*team_swarm_board/);
     if (maxDepth === 2) {
       assert.match(guidance, /allowLeadSpawn.*Lead直派≤3个Helper.*两级共享Root总池/);
     } else {
@@ -594,8 +594,8 @@ test("Commander and backend collaboration text fits the budgets and matches effe
     assert.ok(prompt.length <= 500 && guidance.length <= budget, JSON.stringify(context));
     assert.match(guidance, /team_swarm_board/);
     if (capabilities.canSpawnHelpers) {
-      assert.match(prompt, /直派≤3个Helper.*订阅.*先结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);
-      assert.match(guidance, /同步任务\/契约.*team_swarm_plan\+原生create_agent/);
+      assert.match(prompt, /直派≤3个Helper.*先结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);
+      assert.match(guidance, /同步任务\/契约.*team_swarm_plan.*直派勿重复创建或订阅/);
     } else {
       assert.doesNotMatch(prompt, /team_swarm_plan|create_agent|直派≤/);
       assert.match(guidance, roleKind === "helper" ? /更新所领任务.*向父 Lead 汇报.*严禁再派发/ : /同步进度、契约和阻塞.*不自行派发/);

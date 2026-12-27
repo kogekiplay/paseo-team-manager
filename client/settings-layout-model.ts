@@ -69,10 +69,17 @@ import type {
 } from "../shared/swarm-watchdog.ts";
 
 export type ResponsiveWidthTier = "wide" | "medium" | "narrow";
-export type SettingsTabId = "orchestration" | "desktop-qa" | "general";
+export type SettingsTabId = "orchestration" | "swarm" | "desktop-qa" | "general";
 export type DesktopQaTabIndicator = "off" | "ok" | "warning" | "error";
+export type SwarmTabIndicator = "off" | "active" | "expired";
 export type SessionModeSegment = "auto" | "on" | "off";
 
+export const SETTINGS_TAB_ORDER = [
+  "orchestration",
+  "swarm",
+  "desktop-qa",
+  "general",
+] as const satisfies readonly SettingsTabId[];
 export const DEFAULT_SETTINGS_TAB: SettingsTabId = "orchestration";
 export const RESPONSIVE_WIDE_MIN_WIDTH = 720;
 export const RESPONSIVE_MEDIUM_MIN_WIDTH = 480;
@@ -87,6 +94,37 @@ export function classifyResponsiveWidth(
   if (width >= RESPONSIVE_WIDE_MIN_WIDTH) return "wide";
   if (width >= RESPONSIVE_MEDIUM_MIN_WIDTH) return "medium";
   return "narrow";
+}
+
+export interface SwarmSettingsLayoutConfig {
+  readonly widthTier: ResponsiveWidthTier;
+  readonly controlColumns: 1 | 2;
+  readonly tabBarWrap: boolean;
+  readonly tabBarCompact: boolean;
+  readonly overviewColumns: 1 | 3;
+}
+
+export function deriveSwarmSettingsLayout(
+  width: number | null | undefined,
+  fallbackCompact = false,
+): SwarmSettingsLayoutConfig {
+  const widthTier = classifyResponsiveWidth(width, fallbackCompact);
+  return {
+    widthTier,
+    controlColumns: widthTier === "wide" ? 2 : 1,
+    tabBarWrap: widthTier !== "wide",
+    tabBarCompact: widthTier === "narrow",
+    overviewColumns: widthTier === "wide" ? 3 : 1,
+  };
+}
+
+export function classifySwarmTabIndicator(
+  banner: Pick<SwarmBannerView, "active" | "expired"> | null | undefined,
+): SwarmTabIndicator {
+  if (!banner) return "off";
+  if (banner.active) return "active";
+  if (banner.expired) return "expired";
+  return "off";
 }
 
 export function shouldFetchDesktopQaStatus(
@@ -1480,6 +1518,10 @@ export interface SwarmBannerView {
   readonly multiplier: number;
   readonly targetConcurrency: number;
   readonly durationHours: SwarmDurationHours;
+  readonly autoDispatch: boolean;
+  readonly peerWake: boolean;
+  readonly autoDispatchActive: boolean;
+  readonly peerWakeActive: boolean;
 }
 
 export interface SwarmProviderOption {
@@ -1539,6 +1581,42 @@ export function buildSwarmProviderOptions(params: {
   }
 
   return [...optionsById.values()];
+}
+
+export interface PartitionedSwarmProviderOptions {
+  readonly visible: readonly SwarmProviderOption[];
+  readonly online: readonly SwarmProviderOption[];
+  readonly selectedOffline: readonly SwarmProviderOption[];
+  readonly collapsedOffline: readonly SwarmProviderOption[];
+  readonly hiddenOfflineCount: number;
+}
+
+export function partitionSwarmProviderOptions(
+  options: readonly SwarmProviderOption[],
+  selectedProviders: readonly string[] = [],
+): PartitionedSwarmProviderOptions {
+  const selectedSet = new Set(normalizeSwarmProviders(selectedProviders));
+  const online: SwarmProviderOption[] = [];
+  const selectedOffline: SwarmProviderOption[] = [];
+  const collapsedOffline: SwarmProviderOption[] = [];
+
+  for (const option of options) {
+    if (option.ready) {
+      online.push(option);
+    } else if (selectedSet.has(option.id.trim().toLowerCase())) {
+      selectedOffline.push(option);
+    } else {
+      collapsedOffline.push(option);
+    }
+  }
+
+  return {
+    visible: [...online, ...selectedOffline],
+    online,
+    selectedOffline,
+    collapsedOffline,
+    hiddenOfflineCount: collapsedOffline.length,
+  };
 }
 
 export type SwarmOverrideResolutionStatus =
@@ -1698,6 +1776,10 @@ export function deriveSwarmBannerView(
       multiplier: resolved.multiplier,
       targetConcurrency: resolved.targetConcurrency,
       durationHours: resolved.durationHours,
+      autoDispatch: resolved.configured.autoDispatch ?? true,
+      peerWake: resolved.configured.peerWake ?? true,
+      autoDispatchActive: resolved.autoDispatchEnabled,
+      peerWakeActive: resolved.peerWakeEnabled,
     };
   }
 
@@ -1706,6 +1788,8 @@ export function deriveSwarmBannerView(
     swarm.expiresAt === null &&
     !(swarm.enabled && swarm.activatedAt !== null && swarm.durationHours !== null)
   ) {
+    const autoDispatchActive = swarm.active && swarm.autoDispatch === true;
+    const peerWakeActive = swarm.active && swarm.peerWake === true;
     return {
       active: swarm.active,
       expired: swarm.expired,
@@ -1723,6 +1807,14 @@ export function deriveSwarmBannerView(
       multiplier: swarm.multiplier,
       targetConcurrency: swarm.targetConcurrency,
       durationHours: swarm.durationHours,
+      autoDispatch: swarm.active
+        ? swarm.autoDispatch === true
+        : (swarm.autoDispatch ?? true),
+      peerWake: swarm.active
+        ? swarm.peerWake === true
+        : (swarm.peerWake ?? true),
+      autoDispatchActive,
+      peerWakeActive,
     };
   }
 
@@ -1743,6 +1835,14 @@ export function deriveSwarmBannerView(
     multiplier: resolved.multiplier,
     targetConcurrency: resolved.targetConcurrency,
     durationHours: resolved.durationHours,
+    autoDispatch: resolved.active
+      ? resolved.configured.autoDispatch === true
+      : (resolved.configured.autoDispatch ?? true),
+    peerWake: resolved.active
+      ? resolved.configured.peerWake === true
+      : (resolved.configured.peerWake ?? true),
+    autoDispatchActive: resolved.autoDispatchEnabled,
+    peerWakeActive: resolved.peerWakeEnabled,
   };
 }
 
@@ -2958,14 +3058,18 @@ export function buildSwarmPreviewStateKey(
     ResolvedSwarmModeState,
     | "active"
     | "expired"
-    | "providers"
     | "providerPolicy"
     | "concurrencyMode"
     | "multiplier"
     | "targetConcurrency"
     | "durationHours"
     | "remainingMs"
-  > & { readonly maxDepth?: SwarmMaxDepth | null },
+  > & {
+    readonly providers: readonly string[];
+    readonly maxDepth?: SwarmMaxDepth | null;
+    readonly autoDispatch?: boolean;
+    readonly peerWake?: boolean;
+  },
   options?: SwarmPreviewTargetOptions,
 ): string {
   const remainingToken = !state.active
@@ -2989,6 +3093,10 @@ export function buildSwarmPreviewStateKey(
             ? "commander"
             : "worker"
       : null;
+  const dispatchPolicyTokens =
+    state.autoDispatch !== undefined || state.peerWake !== undefined
+      ? [Boolean(state.autoDispatch), Boolean(state.peerWake)]
+      : [];
   const baseFields = [
     state.active,
     state.expired,
@@ -2999,6 +3107,7 @@ export function buildSwarmPreviewStateKey(
     state.multiplier,
     state.targetConcurrency,
     state.durationHours,
+    ...dispatchPolicyTokens,
   ];
   if (normalizedRoleId !== null || normalizedRoleKind !== null) {
     return JSON.stringify([
@@ -4781,5 +4890,142 @@ export function deriveSwarmRosterProgressPill(
     alertCount: warningCount + errorCount,
     severity,
     bottleneck: progress.bottleneckReason ?? null,
+  };
+}
+
+export interface SwarmAutoDispatchRuntimeStatus {
+  readonly workspaceManageVerified?: boolean;
+  readonly fallbackReasonCode?: string | null;
+  readonly fallbackDetail?: string | null;
+  readonly outcome?: "manual_fallback" | "policy_rejected" | null;
+}
+
+export interface SwarmAutoDispatchNoticeView {
+  readonly tone: "info" | "warning" | "success";
+  readonly state:
+    | "disabled"
+    | "policy_evaluated_per_dispatch"
+    | "fallback_manual"
+    | "policy_rejected"
+    | "worktree_verified"
+    | "worktree_unverified";
+  readonly reasonCode: string | null;
+  readonly detail: string | null;
+}
+
+export function deriveSwarmAutoDispatchNotice(params: {
+  readonly autoDispatch: boolean;
+  readonly runtimeStatus?: SwarmAutoDispatchRuntimeStatus | null;
+}): SwarmAutoDispatchNoticeView {
+  if (!params.autoDispatch) {
+    return {
+      tone: "info",
+      state: "disabled",
+      reasonCode: null,
+      detail: null,
+    };
+  }
+  const status = params.runtimeStatus;
+  if (!status) {
+    return {
+      tone: "info",
+      state: "policy_evaluated_per_dispatch",
+      reasonCode: null,
+      detail: null,
+    };
+  }
+  const code = status.fallbackReasonCode?.trim() || null;
+  const detail = status.fallbackDetail?.trim() || null;
+  if (code) {
+    return {
+      tone: "warning",
+      state:
+        status.outcome === "policy_rejected"
+          ? "policy_rejected"
+          : "fallback_manual",
+      reasonCode: code,
+      detail,
+    };
+  }
+  if (status.workspaceManageVerified === true) {
+    return {
+      tone: "success",
+      state: "worktree_verified",
+      reasonCode: null,
+      detail: null,
+    };
+  }
+  if (status.workspaceManageVerified === false) {
+    return {
+      tone: "warning",
+      state: "worktree_unverified",
+      reasonCode: null,
+      detail: null,
+    };
+  }
+  return {
+    tone: "info",
+    state: "policy_evaluated_per_dispatch",
+    reasonCode: null,
+    detail: null,
+  };
+}
+
+export interface SettingsImmediateCommitPlan<TValues, TPatch> {
+  readonly accepted: boolean;
+  readonly reason: "ok" | "empty_preset_name";
+  readonly nextLocalValues: TValues;
+  readonly preserveDirtyTextPatches: boolean;
+  readonly queuedUpdater: ((latestConfirmed: TValues) => TValues) | null;
+}
+
+export function planSettingsImmediateCommit<
+  TValues extends { readonly presets: readonly { readonly name: string }[] },
+  TPatch,
+>(params: {
+  readonly currentLocalValues: TValues;
+  readonly updater: (current: TValues) => TValues;
+  readonly dirtyTextPatches: readonly TPatch[];
+  readonly applyTextPatches: (
+    values: TValues,
+    patches: readonly TPatch[],
+  ) => TValues;
+  readonly scope: "preset" | "independent";
+}): SettingsImmediateCommitPlan<TValues, TPatch> {
+  const nextLocalValues = params.updater(params.currentLocalValues);
+  const hasEmptyPresetName = nextLocalValues.presets.some(
+    (item) => item.name.trim() === "",
+  );
+  if (hasEmptyPresetName) {
+    if (params.scope === "preset") {
+      return {
+        accepted: false,
+        reason: "empty_preset_name",
+        nextLocalValues: params.currentLocalValues,
+        preserveDirtyTextPatches: true,
+        queuedUpdater: null,
+      };
+    }
+    return {
+      accepted: true,
+      reason: "ok",
+      nextLocalValues,
+      preserveDirtyTextPatches: true,
+      queuedUpdater: params.updater,
+    };
+  }
+  const pendingPatches = [...params.dirtyTextPatches];
+  return {
+    accepted: true,
+    reason: "ok",
+    nextLocalValues,
+    preserveDirtyTextPatches: false,
+    queuedUpdater:
+      pendingPatches.length > 0
+        ? (latestConfirmed) =>
+            params.updater(
+              params.applyTextPatches(latestConfirmed, pendingPatches),
+            )
+        : params.updater,
   };
 }

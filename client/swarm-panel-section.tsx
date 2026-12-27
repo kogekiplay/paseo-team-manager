@@ -15,7 +15,12 @@ import {
 } from "react-native";
 import {
   getSwarmBoardDetailRpc,
+  getSwarmChangesRpc,
+  getSwarmEventsRpc,
   swarmUpdatesSubscription,
+  type SwarmChangesOutput,
+  type SwarmEvent,
+  type SwarmEventsOutput,
   type SwarmRoleKind,
   type SwarmUpdatesEvent,
   type WorkspaceSwarmBoardSummary,
@@ -56,7 +61,14 @@ import {
   type SwarmWorkspaceLayoutLike,
   type TaskHighlightState,
 } from "./swarm-task-model.ts";
-import { resolvePanelTaskScrollOffset } from "./swarm-dashboard-model.ts";
+import {
+  buildPeerWakeDisplayModel,
+  formatSwarmCollaborationMessageRoute,
+  formatSwarmMessageRouteText,
+  PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
+  PEER_WAKE_REASON_LABEL_KEYS,
+  resolvePanelTaskScrollOffset,
+} from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
 // --- Pure Swarm Panel Helpers (zero React/RN runtime dependencies) ---
@@ -73,6 +85,7 @@ export interface SwarmUpdateEventCursor {
   readonly runId: NullableStr;
   readonly generation: number;
   readonly revision: number;
+  readonly eventSeq?: number;
   readonly updatedAtMs: number;
   readonly reason: SwarmUpdatesEvent["reason"];
   readonly seenSignatures?: readonly Str[];
@@ -129,6 +142,9 @@ export function shouldRefreshFromSwarmUpdateEvent(params: {
     runId: params.event.runId,
     generation: params.event.generation,
     revision: params.event.revision,
+    ...(typeof params.event.eventSeq === "number"
+      ? { eventSeq: params.event.eventSeq }
+      : {}),
     updatedAtMs: params.event.updatedAtMs,
     reason: params.event.reason,
   };
@@ -154,7 +170,25 @@ export function shouldRefreshFromSwarmUpdateEvent(params: {
   if (candidateBase.revision > prev.revision) {
     return { shouldRefresh: true, nextCursor: freshCursor };
   }
-  // Same generation & same revision: reject older timestamps; reset seenSignatures when timestamp advances.
+  // Same generation & same revision: peer_wake advances eventSeq without bumping revision.
+  if (
+    typeof candidateBase.eventSeq === "number" &&
+    typeof prev.eventSeq === "number"
+  ) {
+    if (candidateBase.eventSeq < prev.eventSeq) {
+      return { shouldRefresh: false, nextCursor: prev };
+    }
+    if (candidateBase.eventSeq > prev.eventSeq) {
+      return { shouldRefresh: true, nextCursor: freshCursor };
+    }
+  } else if (
+    typeof candidateBase.eventSeq === "number" &&
+    prev.eventSeq === undefined &&
+    candidateBase.eventSeq > 0
+  ) {
+    return { shouldRefresh: true, nextCursor: freshCursor };
+  }
+  // Same generation, revision, and eventSeq: reject older timestamps; reset seenSignatures when timestamp advances.
   if (candidateBase.updatedAtMs < prev.updatedAtMs) {
     return { shouldRefresh: false, nextCursor: prev };
   }
@@ -549,6 +583,11 @@ export function selectFresherSwarmBoard(
       ? detailBoard
       : parentBoard;
   }
+  const parentSeq = parentBoard.eventSeq ?? 0;
+  const detailSeq = detailBoard.eventSeq ?? 0;
+  if (detailSeq !== parentSeq) {
+    return detailSeq > parentSeq ? detailBoard : parentBoard;
+  }
   const parentTs = parentBoard.snapshotUpdatedAtMs ?? 0;
   const detailTs = detailBoard.snapshotUpdatedAtMs ?? 0;
   return detailTs > parentTs ? detailBoard : parentBoard;
@@ -608,6 +647,14 @@ export function shouldClearSwarmDetailCache(params: {
     return true;
   }
   if (next.revision < detail.revision) {
+    return false;
+  }
+  const nextSeq = next.eventSeq ?? 0;
+  const detailSeq = detail.eventSeq ?? 0;
+  if (nextSeq > detailSeq) {
+    return true;
+  }
+  if (nextSeq < detailSeq) {
     return false;
   }
   return (next.snapshotUpdatedAtMs ?? 0) > (detail.snapshotUpdatedAtMs ?? 0);
@@ -854,6 +901,658 @@ export function formatSwarmMessageTime(createdAtMs: number): Str {
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+export type SwarmPanelFeedItem =
+  | {
+      readonly kind: "message";
+      readonly sortTimeMs: number;
+      readonly sortSeq: number;
+      readonly sortKey: Str;
+      readonly message: WorkspaceSwarmMessageSummary;
+    }
+  | {
+      readonly kind: "peer_wake";
+      readonly sortTimeMs: number;
+      readonly sortSeq: number;
+      readonly sortKey: Str;
+      readonly event: SwarmEvent;
+    };
+
+export function mergeSwarmPanelFeedItems(
+  messages: readonly WorkspaceSwarmMessageSummary[],
+  journalEvents: readonly SwarmEvent[],
+): readonly SwarmPanelFeedItem[] {
+  const items: SwarmPanelFeedItem[] = [];
+  const seenMessageIds = new Set<Str>();
+  for (const message of messages) {
+    if (seenMessageIds.has(message.messageId)) continue;
+    seenMessageIds.add(message.messageId);
+    items.push({
+      kind: "message",
+      sortTimeMs: message.createdAtMs,
+      sortSeq: 0,
+      sortKey: `msg:${message.messageId}`,
+      message,
+    });
+  }
+  const seenWakeSeqs = new Set<number>();
+  for (const event of journalEvents) {
+    if (event.kind !== "peer_wake") continue;
+    if (seenWakeSeqs.has(event.seq)) continue;
+    seenWakeSeqs.add(event.seq);
+    items.push({
+      kind: "peer_wake",
+      sortTimeMs: event.atMs,
+      sortSeq: event.seq,
+      sortKey: `wake:${event.seq}`,
+      event,
+    });
+  }
+  return items.sort((a, b) => {
+    if (b.sortTimeMs !== a.sortTimeMs) {
+      return b.sortTimeMs - a.sortTimeMs;
+    }
+    if (b.sortSeq !== a.sortSeq) {
+      return b.sortSeq - a.sortSeq;
+    }
+    return b.sortKey.localeCompare(a.sortKey);
+  });
+}
+
+function formatAgentIdTag(agentId: Str): Str {
+  return agentId.length <= 16
+    ? agentId
+    : `${agentId.slice(0, 6)}…${agentId.slice(-4)}`;
+}
+
+function deduplicatePanelAgentLabelMap(
+  rawMap: ReadonlyMap<Str, Str>,
+): ReadonlyMap<Str, Str> {
+  const byLabel = new Map<Str, Str[]>();
+  for (const [agentId, label] of rawMap) {
+    const bucket = byLabel.get(label);
+    if (bucket) {
+      bucket.push(agentId);
+    } else {
+      byLabel.set(label, [agentId]);
+    }
+  }
+  let hasCollision = false;
+  for (const ids of byLabel.values()) {
+    if (ids.length > 1) {
+      hasCollision = true;
+      break;
+    }
+  }
+  if (!hasCollision) {
+    return rawMap;
+  }
+
+  const next = new Map<Str, Str>(rawMap);
+  for (const [label, ids] of byLabel) {
+    if (ids.length <= 1) continue;
+    let prefixLen = ids[0]!.length;
+    for (let i = 1; i < ids.length; i += 1) {
+      const cand = ids[i]!;
+      let j = 0;
+      const limit = Math.min(prefixLen, cand.length);
+      while (j < limit && ids[0]![j] === cand[j]) {
+        j += 1;
+      }
+      prefixLen = j;
+    }
+    const fragCounts = new Map<Str, number>();
+    const frags = new Map<Str, Str>();
+    for (const id of ids) {
+      let frag: Str;
+      if (id.length <= 28) {
+        frag = id;
+      } else {
+        const start = Math.max(0, prefixLen - 2);
+        const end = Math.min(id.length, prefixLen + 10);
+        frag = `${start > 0 ? "…" : ""}${id.slice(start, end)}${end < id.length ? "…" : ""}`;
+      }
+      frags.set(id, frag);
+      fragCounts.set(frag, (fragCounts.get(frag) ?? 0) + 1);
+    }
+    for (const id of ids) {
+      const shortTag = formatAgentIdTag(id);
+      const suffix = ` · ${shortTag}`;
+      const base = label.endsWith(suffix)
+        ? label.slice(0, -suffix.length)
+        : label;
+      const frag = frags.get(id)!;
+      const uniqueTag = (fragCounts.get(frag) ?? 0) === 1 ? frag : id;
+      next.set(id, `${base} · ${uniqueTag}`);
+    }
+  }
+
+  const verify = new Map<Str, Str[]>();
+  for (const [agentId, label] of next) {
+    const bucket = verify.get(label);
+    if (bucket) {
+      bucket.push(agentId);
+    } else {
+      verify.set(label, [agentId]);
+    }
+  }
+  for (const [label, ids] of verify) {
+    if (ids.length <= 1) continue;
+    for (const id of ids) {
+      next.set(id, `${label} (${id})`);
+    }
+  }
+  return next;
+}
+
+export function buildSwarmPanelAgentLabelMap(
+  agents: readonly WorkspaceTeamAgent[],
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+  wakeEvents: readonly SwarmEvent[] = [],
+): ReadonlyMap<Str, Str> {
+  const titleCounts = new Map<Str, number>();
+  for (const agent of agents) {
+    const title = (agent.title ?? "").trim();
+    if (!title) continue;
+    titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+  }
+  const map = new Map<Str, Str>();
+  for (const agent of agents) {
+    const title = (agent.title ?? "").trim();
+    if (!title) {
+      map.set(agent.agentId, agent.agentId);
+    } else if ((titleCounts.get(title) ?? 0) > 1) {
+      map.set(agent.agentId, `${title} · ${formatAgentIdTag(agent.agentId)}`);
+    } else {
+      map.set(agent.agentId, title);
+    }
+  }
+  const registerFallback = (
+    id: NullableStr | undefined,
+    role?: NullableStr | undefined,
+  ) => {
+    const trimmedId = id?.trim();
+    if (!trimmedId || map.has(trimmedId)) return;
+    const trimmedRole = role?.trim();
+    map.set(
+      trimmedId,
+      trimmedRole
+        ? `${trimmedRole} · ${formatAgentIdTag(trimmedId)}`
+        : trimmedId,
+    );
+  };
+  if (board) {
+    for (const task of board.tasks) {
+      registerFallback(task.ownerAgentId, task.ownerRoleId ?? task.roleId);
+    }
+    for (const msg of board.recentMessages) {
+      registerFallback(msg.fromAgentId, msg.fromRoleId);
+      registerFallback(msg.toAgentId, msg.toRoleId);
+    }
+  }
+  for (const ev of wakeEvents) {
+    registerFallback(ev.actorAgentId, ev.actorRoleId);
+    registerFallback(ev.targetAgentId, ev.targetRoleId);
+  }
+  return deduplicatePanelAgentLabelMap(map);
+}
+
+export interface SwarmPanelWakeFeedState {
+  readonly runScopeKey: Str;
+  readonly events: readonly SwarmEvent[];
+  readonly consumedSeq: number;
+  readonly seeded: Bool;
+  readonly loading: Bool;
+}
+
+export interface SwarmPanelWakeFeedTransport {
+  readonly getEvents: (signal?: AbortSignal) => Promise<SwarmEventsOutput>;
+  readonly getChanges: (
+    afterSeq: number,
+    signal?: AbortSignal,
+  ) => Promise<SwarmChangesOutput>;
+}
+
+export interface SwarmPanelWakeFeedLoader {
+  getState(): SwarmPanelWakeFeedState;
+  getGeneration(): number;
+  setMounted(mounted: Bool): void;
+  syncRunScope(runScopeKey: Str): SwarmPanelWakeFeedState;
+  cancelPending(): SwarmPanelWakeFeedState;
+  fetchIncremental(
+    runScopeKey: Str,
+    expectedRunId: Str,
+    expectedGeneration: number,
+    transport: SwarmPanelWakeFeedTransport,
+  ): Promise<void>;
+}
+
+const MAX_WAKE_FEED_INCREMENTAL_PAGES = 16;
+
+function dedupeSortPeerWakeEvents(
+  existing: readonly SwarmEvent[],
+  incoming: readonly SwarmEvent[],
+  evictedThroughSeq: number,
+): readonly SwarmEvent[] {
+  const bySeq = new Map<number, SwarmEvent>();
+  for (const ev of existing) {
+    if (ev.kind === "peer_wake" && ev.seq > evictedThroughSeq) {
+      bySeq.set(ev.seq, ev);
+    }
+  }
+  for (const ev of incoming) {
+    if (ev.kind === "peer_wake" && ev.seq > evictedThroughSeq) {
+      bySeq.set(ev.seq, ev);
+    }
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function invokeSwarmRpcWithSignal<TInput, TOutput>(
+  rpc: (
+    input: TInput,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<TOutput>,
+  input: TInput,
+  signal?: AbortSignal,
+): Promise<TOutput> {
+  if (signal?.aborted) {
+    return Promise.reject(new Error("Aborted"));
+  }
+  // Return the raw underlying host RPC promise (do NOT mask it with an early-
+  // rejecting wrapper) so `createSwarmPanelWakeFeedLoader` can track physical
+  // host in-flight occupancy accurately even when Paseo 0.22.3 `useRpc` ignores
+  // `AbortSignal` and only accepts a single input argument.
+  return signal !== undefined && rpc.length >= 2
+    ? rpc(input, { signal })
+    : rpc(input);
+}
+
+export function createSwarmPanelWakeFeedLoader(
+  initialRunScopeKey: Str,
+  onChange?: (state: SwarmPanelWakeFeedState) => void,
+): SwarmPanelWakeFeedLoader {
+  type WakeFeedPass = {
+    readonly runScopeKey: Str;
+    readonly expectedRunId: Str;
+    readonly expectedGeneration: number;
+    readonly transport: SwarmPanelWakeFeedTransport;
+  };
+
+  let mounted = true;
+  let generation = 0;
+  let state: SwarmPanelWakeFeedState = {
+    runScopeKey: initialRunScopeKey,
+    events: [],
+    consumedSeq: 0,
+    seeded: false,
+    loading: false,
+  };
+  let inFlight: {
+    readonly runScopeKey: Str;
+    readonly reqGen: number;
+    readonly controller: AbortController;
+  } | null = null;
+  let pendingFollowup: WakeFeedPass | null = null;
+  let activeRunPromise: Promise<void> | null = null;
+  // R3-3-P2-1: Separate logical cancellation (`generation` + `controller.abort`)
+  // from physical host in-flight Promise occupancy per Run so leaving & returning
+  // to the same Run while an un-abortable `useRpc` call is still settling never
+  // launches a 2nd concurrent host RPC.
+  const hostInFlightByRun = new Map<Str, Promise<void>>();
+  const hostWaiterByRun = new Map<Str, Promise<void>>();
+
+  const commit = (next: SwarmPanelWakeFeedState) => {
+    state = next;
+    if (mounted) {
+      onChange?.(next);
+    }
+  };
+
+  const trackHostCall = <T,>(
+    runScopeKey: Str,
+    rawCall: Promise<T>,
+    signal: AbortSignal,
+  ): Promise<T> => {
+    let settled!: Promise<void>;
+    const releaseSlot = () => {
+      if (hostInFlightByRun.get(runScopeKey) === settled) {
+        hostInFlightByRun.delete(runScopeKey);
+      }
+    };
+    settled = rawCall.then(releaseSlot, releaseSlot);
+    hostInFlightByRun.set(runScopeKey, settled);
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(new Error("Aborted"));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      rawCall.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const abortLogicalInFlight = () => {
+    pendingFollowup = null;
+    if (inFlight) {
+      const active = inFlight;
+      inFlight = null;
+      activeRunPromise = null;
+      if (!active.controller.signal.aborted) {
+        active.controller.abort();
+      }
+    }
+  };
+
+  return {
+    getState: () => state,
+    getGeneration: () => generation,
+    setMounted(nextMounted) {
+      mounted = nextMounted;
+      if (!nextMounted) {
+        generation += 1;
+        abortLogicalInFlight();
+      }
+    },
+    syncRunScope(runScopeKey) {
+      if (state.runScopeKey === runScopeKey) {
+        return state;
+      }
+      generation += 1;
+      abortLogicalInFlight();
+      const reset: SwarmPanelWakeFeedState = {
+        runScopeKey,
+        events: [],
+        consumedSeq: 0,
+        seeded: false,
+        loading: false,
+      };
+      commit(reset);
+      return reset;
+    },
+    cancelPending() {
+      generation += 1;
+      abortLogicalInFlight();
+      if (!state.loading) {
+        return state;
+      }
+      const next: SwarmPanelWakeFeedState = {
+        ...state,
+        loading: false,
+      };
+      commit(next);
+      return next;
+    },
+    fetchIncremental(
+      runScopeKey,
+      expectedRunId,
+      expectedGeneration,
+      transport,
+    ) {
+      if (!mounted || !runScopeKey) return Promise.resolve();
+      if (state.runScopeKey !== runScopeKey) {
+        this.syncRunScope(runScopeKey);
+      }
+
+      // R2-3-P2-2: Keep at most 1 in-flight request per Run. Coalesce updates
+      // arriving during an active fetch into a single pending follow-up pass.
+      if (
+        inFlight !== null &&
+        inFlight.runScopeKey === runScopeKey &&
+        !inFlight.controller.signal.aborted
+      ) {
+        pendingFollowup = {
+          runScopeKey,
+          expectedRunId,
+          expectedGeneration,
+          transport,
+        };
+        return activeRunPromise ?? Promise.resolve();
+      }
+
+      // R3-3-P2-1: If a logically cancelled host RPC for this Run has not yet
+      // physically settled, queue a single coalesced follow-up instead of
+      // starting a second overlapping host call.
+      const physicalPending = hostInFlightByRun.get(runScopeKey);
+      if (physicalPending) {
+        pendingFollowup = {
+          runScopeKey,
+          expectedRunId,
+          expectedGeneration,
+          transport,
+        };
+        if (!state.loading) {
+          commit({ ...state, loading: true });
+        }
+        const existingWaiter = hostWaiterByRun.get(runScopeKey);
+        if (existingWaiter) {
+          return existingWaiter;
+        }
+        const waiter = physicalPending.then(() => {
+          if (hostWaiterByRun.get(runScopeKey) === waiter) {
+            hostWaiterByRun.delete(runScopeKey);
+          }
+          if (!mounted || state.runScopeKey !== runScopeKey) {
+            return;
+          }
+          if (
+            pendingFollowup !== null &&
+            pendingFollowup.runScopeKey === runScopeKey
+          ) {
+            const next = pendingFollowup;
+            pendingFollowup = null;
+            return this.fetchIncremental(
+              next.runScopeKey,
+              next.expectedRunId,
+              next.expectedGeneration,
+              next.transport,
+            );
+          }
+          if (state.loading) {
+            commit({ ...state, loading: false });
+          }
+        });
+        hostWaiterByRun.set(runScopeKey, waiter);
+        return waiter;
+      }
+
+      const controller = new AbortController();
+      const reqGen = ++generation;
+      inFlight = { runScopeKey, reqGen, controller };
+
+      const isCurrent = () =>
+        mounted &&
+        !controller.signal.aborted &&
+        reqGen === generation &&
+        state.runScopeKey === runScopeKey;
+
+      const applyEventsPage = (
+        page: SwarmEventsOutput,
+        targetRunId: Str,
+        targetGeneration: number,
+      ) => {
+        if (!isCurrent()) {
+          return;
+        }
+        if (
+          !page.ok ||
+          page.runId !== targetRunId ||
+          page.generation !== targetGeneration
+        ) {
+          commit({ ...state, loading: false });
+          return;
+        }
+        const evicted = page.evictedThroughSeq ?? 0;
+        const maxPageSeq = page.events.reduce(
+          (max, ev) => (ev.seq > max ? ev.seq : max),
+          page.eventSeq ?? 0,
+        );
+        const nextEvents = dedupeSortPeerWakeEvents([], page.events, evicted);
+        commit({
+          runScopeKey,
+          events: nextEvents,
+          consumedSeq: Math.max(page.eventSeq ?? 0, maxPageSeq),
+          seeded: true,
+          loading: false,
+        });
+      };
+
+      const runPass = async (pass: {
+        readonly expectedRunId: Str;
+        readonly expectedGeneration: number;
+        readonly transport: SwarmPanelWakeFeedTransport;
+      }) => {
+        if (!isCurrent()) return;
+        const shouldSeed = !state.seeded;
+        commit({ ...state, loading: true });
+
+        try {
+          if (shouldSeed) {
+            const page = await trackHostCall(
+              runScopeKey,
+              pass.transport.getEvents(controller.signal),
+              controller.signal,
+            );
+            applyEventsPage(
+              page,
+              pass.expectedRunId,
+              pass.expectedGeneration,
+            );
+            return;
+          }
+
+          // R2-3-P2-1: Follow `hasMore` & `nextAfterSeq` across pages instead
+          // of jumping consumedSeq straight to journal head `delta.eventSeq`.
+          let cursor = state.consumedSeq;
+          let accumulatedEvents = state.events;
+          for (
+            let pageIndex = 0;
+            pageIndex < MAX_WAKE_FEED_INCREMENTAL_PAGES;
+            pageIndex += 1
+          ) {
+            const delta = await trackHostCall(
+              runScopeKey,
+              pass.transport.getChanges(cursor, controller.signal),
+              controller.signal,
+            );
+            if (!isCurrent()) {
+              return;
+            }
+            const runMismatch =
+              delta.runId !== pass.expectedRunId ||
+              delta.generation !== pass.expectedGeneration;
+            if (delta.needsResync || (delta.ok && runMismatch)) {
+              const page = await trackHostCall(
+                runScopeKey,
+                pass.transport.getEvents(controller.signal),
+                controller.signal,
+              );
+              applyEventsPage(
+                page,
+                pass.expectedRunId,
+                pass.expectedGeneration,
+              );
+              return;
+            }
+            if (!delta.ok) {
+              commit({ ...state, loading: false });
+              return;
+            }
+            const evicted = delta.evictedThroughSeq ?? 0;
+            const pageMaxSeq = delta.events.reduce(
+              (max, ev) => (ev.seq > max ? ev.seq : max),
+              cursor,
+            );
+            const pageNextAfter =
+              typeof delta.nextAfterSeq === "number" ? delta.nextAfterSeq : 0;
+            const nextConsumed = delta.hasMore
+              ? Math.max(cursor, pageNextAfter, pageMaxSeq)
+              : Math.max(cursor, pageNextAfter, delta.eventSeq ?? 0, pageMaxSeq);
+            accumulatedEvents = dedupeSortPeerWakeEvents(
+              accumulatedEvents,
+              delta.events,
+              evicted,
+            );
+            const shouldContinue =
+              Boolean(delta.hasMore) &&
+              nextConsumed > cursor &&
+              pageIndex + 1 < MAX_WAKE_FEED_INCREMENTAL_PAGES;
+            cursor = nextConsumed;
+            commit({
+              runScopeKey,
+              events: accumulatedEvents,
+              consumedSeq: cursor,
+              seeded: true,
+              loading: shouldContinue,
+            });
+            if (!shouldContinue) {
+              return;
+            }
+          }
+        } catch {
+          if (!isCurrent()) {
+            return;
+          }
+          commit({ ...state, loading: false });
+        }
+      };
+
+      const runPromise = (async () => {
+        let currentPass: {
+          readonly expectedRunId: Str;
+          readonly expectedGeneration: number;
+          readonly transport: SwarmPanelWakeFeedTransport;
+        } | null = {
+          expectedRunId,
+          expectedGeneration,
+          transport,
+        };
+        try {
+          while (currentPass && isCurrent()) {
+            await runPass(currentPass);
+            if (!isCurrent()) {
+              break;
+            }
+            if (
+              pendingFollowup !== null &&
+              pendingFollowup.runScopeKey === runScopeKey
+            ) {
+              const next = pendingFollowup;
+              pendingFollowup = null;
+              currentPass = {
+                expectedRunId: next.expectedRunId,
+                expectedGeneration: next.expectedGeneration,
+                transport: next.transport,
+              };
+            } else {
+              currentPass = null;
+            }
+          }
+        } finally {
+          if (inFlight && inFlight.reqGen === reqGen) {
+            inFlight = null;
+            activeRunPromise = null;
+          }
+        }
+      })();
+
+      activeRunPromise = runPromise;
+      return runPromise;
+    },
+  };
+}
+
 // --- End Pure Swarm Panel Helpers ---
 
 export interface SwarmLiveUpdatesBridgeProps {
@@ -941,12 +1640,14 @@ const MESSAGE_KIND_LABEL_KEYS: Readonly<
     | "panel.swarm.messageKinds.contract"
     | "panel.swarm.messageKinds.mention"
     | "panel.swarm.messageKinds.evidence"
+    | "panel.swarm.messageKinds.blocker"
   >
 > = {
   finding: "panel.swarm.messageKinds.finding",
   contract: "panel.swarm.messageKinds.contract",
   mention: "panel.swarm.messageKinds.mention",
   evidence: "panel.swarm.messageKinds.evidence",
+  blocker: "panel.swarm.messageKinds.blocker",
 };
 
 const BOTTLENECK_LABEL_KEYS: Readonly<
@@ -1032,6 +1733,7 @@ export interface SwarmPanelSectionProps {
   readonly agents: readonly WorkspaceTeamAgent[];
   readonly board: WorkspaceSwarmBoardSummary | null | undefined;
   readonly boardVersionToken?: number;
+  readonly panelVisible?: Bool;
   readonly authoritativeCapacityView: SwarmAuthoritativeCapacityView | null;
   readonly theme: PluginSurfaceProps["theme"];
   readonly isNarrow: Bool;
@@ -1060,6 +1762,8 @@ export function SwarmPanelSection({
   maxDepth,
   agents,
   board,
+  boardVersionToken = 0,
+  panelVisible = true,
   authoritativeCapacityView,
   theme,
   isNarrow,
@@ -1078,6 +1782,8 @@ export function SwarmPanelSection({
   const { t: ts } = useTranslation(swarmMessages);
   const toast = useToast();
   const fetchSwarmBoardDetail = useRpc(getSwarmBoardDetailRpc);
+  const fetchSwarmEvents = useRpc(getSwarmEventsRpc);
+  const fetchSwarmChanges = useRpc(getSwarmChangesRpc);
 
   const detailScopeKey = `${workspaceId}:${rootCommanderId ?? ""}`;
   const currentDetailScopeKeyRef = useRef<Str>(detailScopeKey);
@@ -1136,12 +1842,31 @@ export function SwarmPanelSection({
       ? clearedRunMarkerRef.current
       : null;
 
+  const [wakeFeedState, setWakeFeedState] = useState<SwarmPanelWakeFeedState>(
+    () => ({
+      runScopeKey: "",
+      events: [],
+      consumedSeq: 0,
+      seeded: false,
+      loading: false,
+    }),
+  );
+
+  const wakeFeedLoaderRef = useRef<SwarmPanelWakeFeedLoader | null>(null);
+  if (!wakeFeedLoaderRef.current) {
+    wakeFeedLoaderRef.current = createSwarmPanelWakeFeedLoader("", (next) => {
+      setWakeFeedState(next);
+    });
+  }
+
   useEffect(() => {
     mountedRef.current = true;
     detailLoaderRef.current?.setMounted(true);
+    wakeFeedLoaderRef.current?.setMounted(true);
     return () => {
       mountedRef.current = false;
       detailLoaderRef.current?.setMounted(false);
+      wakeFeedLoaderRef.current?.setMounted(false);
     };
   }, []);
 
@@ -1592,18 +2317,120 @@ export function SwarmPanelSection({
     [flushPendingTaskScroll],
   );
 
-  const orderedFeed = useMemo(
-    () => orderSwarmFeedMessages(effectiveBoard?.recentMessages ?? []),
-    [effectiveBoard?.recentMessages],
+  const effectiveRunId = effectiveBoard?.runId ?? null;
+  const effectiveGeneration = effectiveBoard?.generation ?? null;
+  const effectiveRevision = effectiveBoard?.revision ?? 0;
+  const effectiveEventSeq = effectiveBoard?.eventSeq ?? 0;
+  const wakeFeedRunScopeKey =
+    effectiveRunId && effectiveGeneration !== null && rootCommanderId?.trim()
+      ? `${detailScopeKey}:${effectiveRunId}:${effectiveGeneration}`
+      : "";
+
+  const wakeFeedActive =
+    panelVisible &&
+    detailsExpanded &&
+    activeSubtab === "feed" &&
+    Boolean(wakeFeedRunScopeKey) &&
+    Boolean(effectiveRunId) &&
+    effectiveGeneration !== null &&
+    Boolean(rootCommanderId?.trim());
+
+  // Gate & lifecycle cleanup: abort in-flight wake-feed fetches ONLY on hide,
+  // collapse, subtab switch, Run switch, or unmount (never on same-Run version ticks).
+  useEffect(() => {
+    const loader = wakeFeedLoaderRef.current;
+    if (!loader) return;
+    loader.syncRunScope(wakeFeedRunScopeKey);
+    if (!wakeFeedActive) {
+      loader.cancelPending();
+      return;
+    }
+    return () => {
+      loader.cancelPending();
+    };
+  }, [wakeFeedActive, wakeFeedRunScopeKey]);
+
+  // Coalesced single-in-flight incremental fetch trigger for the active Feed Run.
+  useEffect(() => {
+    const loader = wakeFeedLoaderRef.current;
+    const trimmedRoot = rootCommanderId?.trim() ?? "";
+    if (
+      !loader ||
+      !wakeFeedActive ||
+      !wakeFeedRunScopeKey ||
+      !effectiveRunId ||
+      effectiveGeneration === null ||
+      !trimmedRoot
+    ) {
+      return;
+    }
+    void loader.fetchIncremental(
+      wakeFeedRunScopeKey,
+      effectiveRunId,
+      effectiveGeneration,
+      {
+        getEvents: (signal) =>
+          invokeSwarmRpcWithSignal(
+            fetchSwarmEvents,
+            {
+              workspaceId,
+              rootCommanderId: trimmedRoot,
+              runId: effectiveRunId,
+              generation: effectiveGeneration,
+              limit: 40,
+            },
+            signal,
+          ),
+        getChanges: (afterSeq, signal) =>
+          invokeSwarmRpcWithSignal(
+            fetchSwarmChanges,
+            {
+              workspaceId,
+              rootCommanderId: trimmedRoot,
+              runId: effectiveRunId,
+              generation: effectiveGeneration,
+              afterSeq,
+              limit: 40,
+            },
+            signal,
+          ),
+      },
+    );
+  }, [
+    wakeFeedActive,
+    wakeFeedRunScopeKey,
+    effectiveRunId,
+    effectiveGeneration,
+    effectiveRevision,
+    effectiveEventSeq,
+    boardVersionToken,
+    workspaceId,
+    rootCommanderId,
+    fetchSwarmEvents,
+    fetchSwarmChanges,
+  ]);
+
+  const scopedWakeEvents = useMemo(
+    () =>
+      wakeFeedRunScopeKey && wakeFeedState.runScopeKey === wakeFeedRunScopeKey
+        ? wakeFeedState.events
+        : [],
+    [wakeFeedRunScopeKey, wakeFeedState.runScopeKey, wakeFeedState.events],
   );
 
-  const agentTitleById = useMemo(() => {
-    const map = new Map<Str, Str>();
-    for (const agent of agents) {
-      map.set(agent.agentId, agent.title || agent.agentId);
-    }
-    return map;
-  }, [agents]);
+  const mergedFeedItems = useMemo(
+    () =>
+      mergeSwarmPanelFeedItems(
+        effectiveBoard?.recentMessages ?? [],
+        scopedWakeEvents,
+      ),
+    [effectiveBoard?.recentMessages, scopedWakeEvents],
+  );
+
+  const agentTitleById = useMemo(
+    () => buildSwarmPanelAgentLabelMap(agents, effectiveBoard, scopedWakeEvents),
+    [agents, effectiveBoard, scopedWakeEvents],
+  );
 
   const swarmPalette = useMemo(
     () => getSwarmBadgePalette(theme.colors.surface0, theme.colors.foreground),
@@ -1914,7 +2741,7 @@ export function SwarmPanelSection({
   const subtabCounts: Readonly<Record<SwarmPanelSubtab, number>> = {
     tree: flatTreeRows.length,
     tasks: orderedTasks.length,
-    feed: orderedFeed.length,
+    feed: mergedFeedItems.length,
   };
 
   return (
@@ -2049,6 +2876,11 @@ export function SwarmPanelSection({
           {authoritativeCapacity.totalPendingWakeup !== null &&
           authoritativeCapacity.totalPendingWakeup > 0 ? (
             <View style={[styles.pill, styles.pillWarning]}>
+              <Icon
+                name="Bell"
+                size={10}
+                color={theme.colors.statusWarning}
+              />
               <Text style={styles.pillTextWarning}>
                 {t("panel.swarm.pendingWakeupCountBadge", {
                   count: authoritativeCapacity.totalPendingWakeup,
@@ -2546,18 +3378,153 @@ export function SwarmPanelSection({
             )
           ) : null}
 
-          {/* Subtab 3: Activity Feed */}
+          {/* Subtab 3: Activity Feed (messages + incremental peer_wake events) */}
           {activeSubtab === "feed" ? (
-            orderedFeed.length === 0 ? (
+            mergedFeedItems.length === 0 ? (
               <Text style={styles.mutedText}>{t("panel.swarm.emptyFeed")}</Text>
             ) : (
               <View style={styles.listGap}>
-                {orderedFeed.map((msg) => {
+                {mergedFeedItems.map((item) => {
+                  if (item.kind === "peer_wake") {
+                    const wakeEvent = item.event;
+                    const wakeModel = buildPeerWakeDisplayModel(
+                      wakeEvent,
+                      agentTitleById,
+                    );
+                    if (!wakeModel) return null;
+                    const timeStr = formatSwarmMessageTime(wakeEvent.atMs);
+                    const deliveryStyle =
+                      wakeModel.deliveryStatus === "failed"
+                        ? styles.pillDanger
+                        : wakeModel.deliveryStatus === "deferred"
+                          ? styles.pillWarning
+                          : wakeModel.deliveryStatus === "queued"
+                            ? styles.pillAccent
+                            : styles.pill;
+                    const deliveryTextStyle =
+                      wakeModel.deliveryStatus === "failed"
+                        ? styles.pillTextDanger
+                        : wakeModel.deliveryStatus === "deferred"
+                          ? styles.pillTextWarning
+                          : wakeModel.deliveryStatus === "queued"
+                            ? styles.pillTextAccent
+                            : styles.pillTextMuted;
+                    return (
+                      <View
+                        key={`swarm-feed-wake-${wakeEvent.seq}`}
+                        style={styles.rowCard}
+                      >
+                        <View style={styles.rowHeader}>
+                          <View style={styles.rowLeft}>
+                            <View style={[styles.pill, styles.pillAccent]}>
+                              <Icon
+                                name="Bell"
+                                size={10}
+                                color={theme.colors.accent}
+                              />
+                              <Text style={styles.pillTextAccent}>
+                                {ts("events.kind.peer_wake")}
+                              </Text>
+                            </View>
+                            {wakeModel.deliveryStatus ? (
+                              <View style={[styles.pill, deliveryStyle]}>
+                                <Text style={deliveryTextStyle}>
+                                  {ts(
+                                    PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[
+                                      wakeModel.deliveryStatus
+                                    ],
+                                  )}
+                                </Text>
+                              </View>
+                            ) : null}
+                            {wakeModel.sourceLabel || wakeModel.targetLabel ? (
+                              <Text style={styles.itemTitle}>
+                                {wakeModel.sourceLabel && wakeModel.targetLabel
+                                  ? `${wakeModel.sourceLabel} → ${wakeModel.targetLabel}`
+                                  : (wakeModel.targetLabel ??
+                                    wakeModel.sourceLabel)}
+                              </Text>
+                            ) : null}
+                          </View>
+                          {timeStr ? (
+                            <Text style={styles.mutedText}>{timeStr}</Text>
+                          ) : null}
+                        </View>
+                        {wakeModel.summary ? (
+                          <Text style={styles.bodyText}>
+                            {wakeModel.summary}
+                          </Text>
+                        ) : null}
+                        <View style={styles.pillRow}>
+                          <View style={styles.pill}>
+                            <Text style={styles.pillTextMuted}>
+                              {ts("events.seqLabel", { seq: wakeEvent.seq })}
+                            </Text>
+                          </View>
+                          {wakeModel.wakeReason ? (
+                            <View style={[styles.pill, styles.pillSwarm]}>
+                              <Text style={styles.pillTextSwarm}>
+                                {ts(
+                                  PEER_WAKE_REASON_LABEL_KEYS[
+                                    wakeModel.wakeReason
+                                  ],
+                                )}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {wakeModel.count !== null ? (
+                            <View style={styles.pill}>
+                              <Text style={styles.pillTextMuted}>
+                                {ts("events.peerWakeMergedCount", {
+                                  count: wakeModel.count,
+                                })}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {wakeModel.hasSeqRange &&
+                          wakeModel.fromSeq !== null &&
+                          wakeModel.throughSeq !== null ? (
+                            <View style={styles.pill}>
+                              <Text style={styles.pillTextMuted}>
+                                {ts("events.peerWakeSeqRange", {
+                                  fromSeq: wakeModel.fromSeq,
+                                  throughSeq: wakeModel.throughSeq,
+                                })}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {wakeEvent.taskId ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() =>
+                                handleJumpToTask(wakeEvent.taskId!)
+                              }
+                              style={styles.pill}
+                            >
+                              <Text style={styles.pillTextMuted}>
+                                #{wakeEvent.taskId}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      </View>
+                    );
+                  }
+
+                  const msg = item.message;
                   const timeStr = formatSwarmMessageTime(msg.createdAtMs);
-                  const targetParts = [
-                    msg.toRoleId ? `@${msg.toRoleId}` : null,
-                    msg.taskId ? `#${msg.taskId}` : null,
-                  ].filter(Boolean);
+                  const route = formatSwarmCollaborationMessageRoute(
+                    msg,
+                    agentTitleById,
+                  );
+                  const routeText = formatSwarmMessageRouteText(route, {
+                    toTaskTarget: (taskId) =>
+                      ts("collaboration.messageToTaskTarget", { taskId }),
+                    broadcast: ts("collaboration.messageBroadcast"),
+                  });
+                  const directedTaskId = route.directedTaskId;
+                  const sourceTaskId = route.sourceTaskId;
+                  const isBlocker = route.isBlocker;
                   return (
                     <View
                       key={`swarm-feed-${msg.messageId}`}
@@ -2568,37 +3535,77 @@ export function SwarmPanelSection({
                           <View
                             style={[
                               styles.pill,
-                              msg.kind === "contract"
-                                ? styles.pillAccent
-                                : msg.kind === "evidence"
-                                  ? styles.pillSuccess
-                                  : styles.pillSwarm,
+                              isBlocker
+                                ? styles.pillDanger
+                                : msg.kind === "contract"
+                                  ? styles.pillAccent
+                                  : msg.kind === "evidence"
+                                    ? styles.pillSuccess
+                                    : styles.pillSwarm,
                             ]}
                           >
+                            {isBlocker ? (
+                              <Icon
+                                name="AlertTriangle"
+                                size={10}
+                                color={theme.colors.statusDanger}
+                              />
+                            ) : null}
                             <Text
                               style={
-                                msg.kind === "contract"
-                                  ? styles.pillTextAccent
-                                  : msg.kind === "evidence"
-                                    ? styles.pillTextSuccess
-                                    : styles.pillTextSwarm
+                                isBlocker
+                                  ? styles.pillTextDanger
+                                  : msg.kind === "contract"
+                                    ? styles.pillTextAccent
+                                    : msg.kind === "evidence"
+                                      ? styles.pillTextSuccess
+                                      : styles.pillTextSwarm
                               }
                             >
                               {t(MESSAGE_KIND_LABEL_KEYS[msg.kind])}
                             </Text>
                           </View>
-                          <Text style={styles.itemTitle}>
-                            {msg.fromRoleId}
-                            {targetParts.length > 0
-                              ? ` → ${targetParts.join(" ")}`
-                              : ""}
-                          </Text>
+                          <Text style={styles.itemTitle}>{routeText}</Text>
                         </View>
                         {timeStr ? (
                           <Text style={styles.mutedText}>{timeStr}</Text>
                         ) : null}
                       </View>
                       <Text style={styles.bodyText}>{msg.body}</Text>
+                      {directedTaskId ||
+                      (sourceTaskId && sourceTaskId !== directedTaskId) ? (
+                        <View style={styles.pillRow}>
+                          {directedTaskId ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => handleJumpToTask(directedTaskId)}
+                              style={[styles.pill, styles.pillAccent]}
+                            >
+                              <Icon
+                                name="CornerDownRight"
+                                size={10}
+                                color={theme.colors.accent}
+                              />
+                              <Text style={styles.pillTextAccent}>
+                                {t("panel.swarm.toTaskBadge", {
+                                  taskId: directedTaskId,
+                                })}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          {sourceTaskId && sourceTaskId !== directedTaskId ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => handleJumpToTask(sourceTaskId)}
+                              style={styles.pill}
+                            >
+                              <Text style={styles.pillTextMuted}>
+                                #{sourceTaskId}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      ) : null}
                     </View>
                   );
                 })}

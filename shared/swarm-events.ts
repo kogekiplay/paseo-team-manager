@@ -5,7 +5,7 @@ import {
 } from "./swarm-board.ts";
 import { SwarmReservationSchema, type SwarmReservationLedger } from "./swarm-capacity.ts";
 import { SwarmClaimPathSchema, type SwarmFileClaim } from "./swarm-claims.ts";
-import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmText } from "./swarm-plan.ts";
+import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmPublicSummary, sanitizeSwarmText } from "./swarm-plan.ts";
 import { SwarmWarningKindSchema, SwarmWarningSeveritySchema } from "./swarm-watchdog.ts";
 
 export const MAX_SWARM_EVENTS = 512;
@@ -18,6 +18,7 @@ export const SWARM_EVENT_KINDS = [
   "brief", "task_created", "reserved", "bound", "claimed", "status_changed", "blocked", "reassigned",
   "review_rejected", "verified", "merged", "file_claimed", "file_released", "file_conflict", "contract_updated",
   "message_posted", "watchdog_flagged", "binding_reverted", "run_status_changed", "task_updated", "reservation_released",
+  "peer_wake",
 ] as const;
 export const SwarmEventKindSchema = z.enum(SWARM_EVENT_KINDS);
 export type SwarmEventKind = z.infer<typeof SwarmEventKindSchema>;
@@ -28,17 +29,45 @@ const id = SwarmEventIdSchema;
 const encoder = new TextEncoder();
 const bytes = (value: unknown) => encoder.encode(JSON.stringify(value)).length;
 
+export const SwarmWakeReasonSchema = z.enum(["mention", "contract", "dependency", "completion", "blocker", "stall"]);
+export type SwarmWakeReason = z.infer<typeof SwarmWakeReasonSchema>;
+export const SwarmDeliveryStatusSchema = z.enum(["queued", "deferred", "failed", "suppressed"]);
+export type SwarmDeliveryStatus = z.infer<typeof SwarmDeliveryStatusSchema>;
+const wakeFields = {
+  targetAgentId: id.optional(), targetRoleId: id.optional(),
+  wakeReason: SwarmWakeReasonSchema.optional(), deliveryStatus: SwarmDeliveryStatusSchema.optional(),
+  fromSeq: count.optional(), throughSeq: count.optional(), count: count.optional(),
+};
+const wakeKeys = new Set([
+  "seq", "revision", "atMs", "kind", "actorAgentId", "actorRoleId", "taskId", "attempt", "summary", ...Object.keys(wakeFields),
+]);
+
 export const SwarmEventSchema = z.strictObject({
+  ...wakeFields,
   seq: positive, revision: count, atMs: count, kind: SwarmEventKindSchema,
   actorAgentId: id.optional(), actorRoleId: id.optional(), taskId: id.optional(), attempt: positive.optional(),
   taskVersion: positive.optional(), ownerAgentId: id.optional(), previousOwnerAgentId: id.optional(),
   fromStatus: SwarmTaskStatusSchema.optional(), toStatus: SwarmTaskStatusSchema.optional(),
   integrationStatus: SwarmIntegrationStatusSchema.optional(), runStatus: SwarmRunStatusSchema.optional(),
-  contractKey: id.optional(), contractVersion: positive.optional(), messageId: id.optional(),
+  contractKey: id.optional(), contractVersion: positive.optional(), messageId: id.optional(), toTaskId: id.optional(),
   path: SwarmClaimPathSchema.optional(), conflictTaskId: id.optional(), warningKind: SwarmWarningKindSchema.optional(),
   severity: SwarmWarningSeveritySchema.optional(),
   summary: z.string().min(1).max(MAX_SWARM_EVENT_SUMMARY_CHARS).refine(isSafeSwarmPublicText).optional(),
 }).superRefine((event, ctx) => {
+  if (event.kind === "peer_wake") {
+    if (Object.keys(event).some(key => !wakeKeys.has(key)) ||
+        (event.fromSeq !== undefined && event.throughSeq !== undefined && event.throughSeq < event.fromSeq) ||
+        (event.summary && sanitizeSwarmPublicSummary(event.summary) !== event.summary)) {
+      ctx.addIssue({ code: "custom", message: "Invalid peer wake context" });
+    }
+    return;
+  }
+  if (event.kind !== "message_posted" && Object.hasOwn(event, "toTaskId")) {
+    ctx.addIssue({ code: "custom", message: "Unexpected message target" });
+  }
+  if (Object.keys(wakeFields).some(key => Object.hasOwn(event, key))) {
+    ctx.addIssue({ code: "custom", message: "Unexpected delivery fields" });
+  }
   function valid() {
     switch (event.kind) {
       case "brief":
@@ -179,11 +208,17 @@ export function deriveSwarmEvents(
   }
   for (const message of board.messages) {
     if (message.revision > (before?.revision ?? 0)) drafts.push({
-      kind: "message_posted", messageId: message.messageId, ...(message.taskId && { taskId: message.taskId }),
+      kind: "message_posted", messageId: message.messageId, ...(message.toTaskId && { toTaskId: message.toTaskId }),
+      ...(message.taskId && { taskId: message.taskId }),
     });
   }
   if (before && before.status !== board.status) drafts.push({ kind: "run_status_changed", runStatus: board.status });
   for (const event of explicit) {
+    // Each delivery has an independent outcome, even at the same task revision.
+    if (event.kind === "peer_wake") {
+      drafts.push(event);
+      continue;
+    }
     const index = drafts.findIndex(draft => draft.kind === event.kind && draft.taskId === event.taskId
       && draft.path === event.path && draft.contractKey === event.contractKey && draft.contractVersion === event.contractVersion
       && draft.messageId === event.messageId && draft.warningKind === event.warningKind && draft.ownerAgentId === event.ownerAgentId);
@@ -203,8 +238,11 @@ export function appendSwarmEvents(
   const events = [...journal.events];
   for (const draft of drafts) {
     const event = { ...draft, seq: ++seq, revision, atMs };
-    if (event.summary) event.summary = isSafeSwarmPublicText(event.summary)
-      ? sanitizeSwarmText(event.summary, MAX_SWARM_EVENT_SUMMARY_CHARS) : "[REDACTED]";
+    if (event.summary) {
+      if (event.kind === "peer_wake") event.summary = sanitizeSwarmPublicSummary(event.summary, MAX_SWARM_EVENT_SUMMARY_CHARS);
+      else event.summary = isSafeSwarmPublicText(event.summary)
+        ? sanitizeSwarmText(event.summary, MAX_SWARM_EVENT_SUMMARY_CHARS) : "[REDACTED]";
+    }
     events.push(SwarmEventSchema.parse(event));
   }
   const signature = watchdogSignature === undefined ? journal.watchdogSignature : watchdogSignature;

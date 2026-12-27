@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { downgradeSwarmRootV018ToV017, validateSwarmRootV017 } from "../swarm-snapshot-compat.ts";
+import { initialSwarmDeliveryState } from "../../shared/swarm-runtime-state.ts";
+import {
+  downgradeSwarmRootV018ToV017, downgradeSwarmRootV019ToV018, validateSwarmRootV017, validateSwarmRootV018,
+} from "../swarm-snapshot-compat.ts";
 
 function legacy() {
   const identity = { serverId: "local", rootCommanderId: "root" };
@@ -90,4 +93,88 @@ test("strict old schema rejects unknown fields, mismatched generation and duplic
     assert.equal(downgradeSwarmRootV018ToV017({ ...old, ...patch }).ok, false);
   }
   assert.equal(downgradeSwarmRootV018ToV017(null).ok, false);
+});
+
+function modern() {
+  const old = legacy();
+  const assignment = {
+    serverId: "local", rootCommanderId: "root", runId: "run", generation: 1, taskId: "t", attempt: 1,
+    dispatchId: "dispatch", roleId: "backend", provider: "codex", parentAgentId: "root",
+  };
+  const dispatch = {
+    ...assignment, phase: "started", operationId: "op", model: "default", targetWorkspaceId: "work",
+    branchName: null, preallocatedAgentId: "worker", workspaceIdempotencyKey: "workspace",
+    agentIdempotencyKey: "agent", initialMessageId: "message", configDigest: "a".repeat(64),
+    policyVersion: 1, deliveryOwner: "doorbell", errorCode: null, phaseUpdatedAtMs: 3, recoveryCount: 0,
+  };
+  const binding = { ...assignment, agentId: "worker", presetId: "fullstack", workspaceId: "work", depth: 1, leadFlag: false };
+  const event = { revision: 3, atMs: 3 };
+  const message = { messageId: "message-3", authorAgentId: "worker", authorRoleId: "backend", createdAtMs: 3,
+    kind: "blocker", taskId: "t", toTaskId: "t", toAgentIds: ["root"], toTaskIds: [], toRoleIds: [],
+    revision: 3, summary: "blocked", body: "needs review" };
+  return {
+    ...old, board: { ...old.board, status: "completed", messages: [message] },
+    reservations: [{ ...old.reservations[0], status: "released", targetWorkspaceId: "work",
+      autoDispatch: false, deliveryOwner: "native", ticketDigest: "a".repeat(64) }],
+    dispatchJobs: [dispatch], manualBindings: [binding], deliveryState: {}, pendingNotifications: [],
+    stallState: { lastProgressAtMs: 3, lastProgressEventSeq: 3, reminderCount: 0, lastReminderAtMs: null, paused: false },
+    handoffs: [{ taskId: "t", attempt: 1, decisions: ["review"] }],
+    journal: { seq: 4, evictedThroughSeq: 1, events: [
+      { ...event, seq: 2, kind: "brief" },
+      { ...event, seq: 3, kind: "peer_wake", deliveryStatus: "queued", wakeReason: "blocker" },
+      { ...event, seq: 4, kind: "message_posted", messageId: "message-3", toTaskId: "t" },
+    ] },
+  };
+}
+
+test("v0.19 offline projection retains message visibility and cursor continuity under frozen v0.18.1 validation", () => {
+  const raw = modern();
+  const bytes = JSON.stringify(raw);
+  assert.equal(validateSwarmRootV018(raw).ok, false);
+  const result = downgradeSwarmRootV019ToV018(raw);
+  assert.ok(result.ok, JSON.stringify(result));
+  const { snapshot } = result;
+  assert.equal(snapshot.board.messages[0].kind, "finding");
+  assert.equal(snapshot.board.messages[0].body, "needs review");
+  assert.deepEqual(snapshot.board.messages[0].toAgentIds, ["root"]);
+  assert.deepEqual(snapshot.journal, { seq: 4, evictedThroughSeq: 3, events: [
+    { revision: 3, atMs: 3, seq: 4, kind: "message_posted", messageId: "message-3" },
+  ] });
+  assert.doesNotMatch(JSON.stringify(snapshot),
+    /dispatchJobs|deliveryState|manualBindings|pendingNotifications|stallState|handoffs|targetWorkspaceId|ticketDigest|autoDispatch|deliveryOwner|toTaskId"|peer_wake/);
+  assert.deepEqual(validateSwarmRootV018(snapshot), result);
+  assert.deepEqual(downgradeSwarmRootV019ToV018(snapshot), result);
+  assert.equal(JSON.stringify(raw), bytes);
+  for (const patch of [{ unexpected: true }, { journal: raw.journal }, { board: raw.board },
+    { reservations: raw.reservations }, { board: { ...snapshot.board, messages: [{ ...snapshot.board.messages[0], toAgentIds: undefined }] } }]) {
+    assert.equal(validateSwarmRootV018({ ...snapshot, ...patch }).ok, false);
+  }
+});
+
+test("offline downgrade fails closed on unfinished jobs, critical deliveries, active tickets and returned worktrees", () => {
+  const raw = modern();
+  const issues = (patch: object) => {
+    const result = downgradeSwarmRootV019ToV018({ ...raw, ...patch });
+    assert.equal(result.ok, false);
+    assert.ok(!("snapshot" in result));
+    return result.issues;
+  };
+  for (const phase of ["staged", "provisioning", "workspace_ready", "creating", "bound", "queued", "waiting_dependency"]) {
+    assert.deepEqual(issues({ dispatchJobs: [{ ...raw.dispatchJobs[0], phase }] }), ["UNSETTLED_DISPATCH"]);
+  }
+  assert.deepEqual(issues({ dispatchJobs: [{ ...raw.dispatchJobs[0], phase: "outcome_unknown" }] }), ["OUTCOME_UNKNOWN"]);
+  for (const status of ["active", "draining"]) {
+    assert.deepEqual(issues({ board: { ...raw.board, status } }), ["ACTIVE_RUN"]);
+  }
+  assert.deepEqual(issues({ unsettled: true }), ["UNSETTLED"]);
+  assert.deepEqual(issues({ pendingNotifications: [{ fromSeq: 1, throughSeq: 3, needsResync: true }] }), ["PENDING_NOTIFICATIONS"]);
+  assert.deepEqual(issues({ deliveryState: { '["root","run",1,"root"]': {
+    ...initialSwarmDeliveryState(1), inFlightMessageId: "id", inFlightThroughSeq: 2, inFlightPayloadHash: "b".repeat(64),
+  } } }), ["UNSETTLED_DELIVERY"]);
+  assert.deepEqual(issues({ reservations: [{ ...raw.reservations[0], status: "bound" }] }), ["UNSETTLED_MANUAL_BINDINGS"]);
+  const task = { ...raw.board.tasks[0], attempt: 2, previousOwnerAgentIds: ["prior"] };
+  assert.deepEqual(issues({ board: { ...raw.board, tasks: [task], returnedWorktrees: [
+    { taskId: "t", attempt: 1, ownerAgentId: "prior", workspaceId: "old" },
+  ] } }), ["UNRESOLVED_WORKTREES"]);
+  assert.deepEqual(issues({ unexpected: true }), ["INVALID_SNAPSHOT"]);
 });

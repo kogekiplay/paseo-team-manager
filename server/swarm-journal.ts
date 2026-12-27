@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { MAX_SWARM_SNAPSHOT_BYTES, sanitizeSwarmText } from "../shared/swarm-board.ts";
-import { isSafeSwarmPublicText } from "../shared/swarm-plan.ts";
+import { isSafeSwarmPublicText, sanitizeSwarmPublicSummary } from "../shared/swarm-plan.ts";
 import {
   MAX_SWARM_EVENTS, MAX_SWARM_EVENT_BYTES, MAX_SWARM_EVENT_SUMMARY_CHARS,
   SwarmEventIdSchema, SwarmEventQuerySchema, SwarmEventSchema,
@@ -60,8 +60,11 @@ export function appendSwarmEvents(
   const events = [...journal.events];
   for (const draft of drafts) {
     const event = { ...draft, seq: ++seq, revision, atMs };
-    if (event.summary) event.summary = isSafeSwarmPublicText(event.summary)
-      ? sanitizeSwarmText(event.summary, MAX_SWARM_EVENT_SUMMARY_CHARS).trim() : "[REDACTED]";
+    if (event.summary) {
+      if (event.kind === "peer_wake") event.summary = sanitizeSwarmPublicSummary(event.summary);
+      else event.summary = isSafeSwarmPublicText(event.summary)
+        ? sanitizeSwarmText(event.summary, MAX_SWARM_EVENT_SUMMARY_CHARS).trim() : "[REDACTED]";
+    }
     const parsed = SwarmEventSchema.safeParse(event);
     if (!parsed.success) throw new TypeError("INVALID_SWARM_EVENT");
     events.push(Object.freeze(parsed.data));
@@ -85,7 +88,7 @@ export function fitSwarmSnapshot<T extends JournalRoot>(root: T, journal: SwarmJ
 function projectEventIds(draft: SwarmEventDraft) {
   const projected = { ...draft };
   for (const field of ["actorAgentId", "actorRoleId", "taskId", "ownerAgentId", "previousOwnerAgentId",
-    "contractKey", "messageId", "conflictTaskId"] as const) {
+    "contractKey", "messageId", "conflictTaskId", "targetAgentId", "targetRoleId"] as const) {
     const value = draft[field];
     if (value !== undefined && !SwarmEventIdSchema.safeParse(value).success) {
       // Historical identifiers can contain private host paths. Keep a stable reference across events.

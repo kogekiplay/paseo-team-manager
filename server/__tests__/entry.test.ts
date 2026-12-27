@@ -1559,6 +1559,9 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const active = { ...configured, swarmMode: buildSwarmModeTogglePatch(undefined, true, {
     durationHours: null, concurrencyMode: "target", targetConcurrency: 8,
   }) };
+  // This fixture exercises the v0.18 six-label protocol on an existing active window.
+  delete active.swarmMode.autoDispatch;
+  delete active.swarmMode.peerWake;
   const created = t.mock.method(SwarmRuntimeService.prototype, "onAgentCreated");
   const opened = t.mock.method(SwarmRuntimeService.prototype, "onAgentOpened");
   const turns = t.mock.method(SwarmRuntimeService.prototype, "onAgentTurn");
@@ -1592,11 +1595,12 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const root = make("commander", null);
   const ordinary = make("ordinary", root.id, { [LABEL_KEYS.role]: "backend" });
   const rows = [root, ordinary];
+  const worktrees = new Map<string, string>();
   const closed = new Set<string>();
   const scans: string[] = [];
   const paseo = {
     workspaces: { ref: (id: string) => ({ refresh: async () => ({
-      id, workspaceDirectory: directory, workspaceKind: "worktree", branch: "swarm/" + id,
+      id, workspaceDirectory: worktrees.get(id) ?? directory, workspaceKind: "worktree", branch: "swarm/" + id,
       parentWorkspaceId: id === "helper-tree" ? "lead-tree" : root.workspaceId,
     }) }) },
     agents: {
@@ -1653,6 +1657,10 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const commander = await open(root);
   assert.deepEqual(names(commander), [board, plan]);
   assert.deepEqual(await open(ordinary), original);
+  const invalid = make("invalid-manual", root.id, { ptm_swarm: "Z".repeat(22) });
+  rows.push(invalid);
+  assert.equal(await open(invalid, "create"), undefined, "an unbound ticket cannot confer Commander tools");
+  rows.pop();
   const waiting = make("waiting", null);
   rows.push(waiting);
   const briefing = await call(await open(waiting), waiting, board, {
@@ -1690,7 +1698,8 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
     assert.equal(await hook("agent.create.before", { request }), undefined);
     assert.deepEqual(request.metadata, {});
     assert.doesNotMatch(JSON.stringify(result), /swarm-create-nonce/);
-    return { ...make(id, parentAgentId, spec.createAgentParams.labels), workspaceId, cwd: directory };
+    if (spec.kind === "worktree") worktrees.set(workspaceId, await mkdtemp(join(directory, "tree-")));
+    return { ...make(id, parentAgentId, spec.createAgentParams.labels), workspaceId, cwd: worktrees.get(workspaceId) ?? directory };
   };
   const lead = await native(planned, "lead", root.id);
   const worker = await native(planned, "worker-1", root.id, 1);
@@ -1768,6 +1777,12 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   assert.equal(replay.metadata[METADATA_KEYS.roleId], "backend");
   assert.deepEqual(names(await open(make("copy", root.id, sdk.createAgentParams.labels), "create")), []);
   const sdkMember = { ...make("sdk", root.id), metadata: accepted.metadata };
+  for (const metadata of [
+    { ...accepted.metadata, [SWARM_METADATA_KEYS.createNonce]: "bad" },
+    { ...accepted.metadata, "paseo-team-manager.swarm-launch-config-digest": "bad" },
+  ]) {
+    await assert.rejects(open({ ...sdkMember, metadata }, "create"), /SWARM_LAUNCH_MISMATCH/);
+  }
   rows.push(sdkMember);
   assert.deepEqual(names(await open(sdkMember, "create")), [board]);
   fixture.updateSettings({ status: "ready", revision: "3", values: { ...active, autoArchiveStaleSubagents: true } });

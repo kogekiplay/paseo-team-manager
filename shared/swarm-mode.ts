@@ -40,7 +40,12 @@ const targetSchema = z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY);
 const timestampSchema = z.number().int().positive().nullable();
 const swarmProvidersWireSchema = z.array(z.string().trim().min(1).max(64)
   .refine((v) => v.toLowerCase() !== "auto", "Invalid Swarm provider")).max(MAX_SWARM_PROVIDERS).default([]);
+const dispatchPreferences = {
+  autoDispatch: z.boolean().optional(),
+  peerWake: z.boolean().optional(),
+};
 export const SwarmModeSettingsSchema = z.object({
+  ...dispatchPreferences,
   enabled: z.boolean().default(false),
   providers: swarmProvidersWireSchema,
   providerPolicy: SwarmProviderPolicySchema.default("filter"),
@@ -57,7 +62,8 @@ export type SwarmModeSettingsPatch = Partial<Omit<SwarmModeSettings, "providers"
 export const DEFAULT_SWARM_MODE_SETTINGS: SwarmModeSettings = Object.freeze(SwarmModeSettingsSchema.parse({}));
 Object.freeze(DEFAULT_SWARM_MODE_SETTINGS.providers);
 
-export const SwarmModeSummarySchema = z.object({
+export const SwarmModeSummarySchema = z.strictObject({
+  ...dispatchPreferences,
   enabled: z.boolean(),
   active: z.boolean(),
   expired: z.boolean(),
@@ -75,6 +81,8 @@ export const SwarmModeSummarySchema = z.object({
 export type SwarmModeSummary = z.infer<typeof SwarmModeSummarySchema>;
 export interface ResolvedSwarmModeState extends SwarmModeSummary {
   readonly configured: SwarmModeSettings;
+  readonly autoDispatchEnabled: boolean;
+  readonly peerWakeEnabled: boolean;
 }
 
 export const SwarmCapacitySummarySchema = z.object({
@@ -92,6 +100,8 @@ export type SwarmCapacitySummary = z.infer<typeof SwarmCapacitySummarySchema>;
 // Keep valid preferences when a hand-edited field is invalid. The wire schema stays strict.
 const defaults = DEFAULT_SWARM_MODE_SETTINGS;
 const tolerantSettings = z.object({
+  autoDispatch: z.boolean().catch(false).optional(),
+  peerWake: z.boolean().catch(false).optional(),
   enabled: z.boolean().catch(defaults.enabled),
   providers: z.preprocess(normalizeSwarmProviders, z.array(z.string())),
   providerPolicy: SwarmProviderPolicySchema.catch(defaults.providerPolicy),
@@ -124,6 +134,8 @@ export function resolveSwarmModeState(raw?: SwarmModeSettings | null, nowMs = Da
   const active = enabled && (expiresAt === null ? durationHours === null : nowMs < expiresAt);
   return {
     ...configured, configured, expiresAt, active,
+    autoDispatchEnabled: active && configured.autoDispatch === true,
+    peerWakeEnabled: active && configured.peerWake === true,
     maxDepth: configured.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH,
     expired: enabled && expiresAt !== null && nowMs >= expiresAt,
     remainingMs: active && expiresAt !== null ? Math.max(0, expiresAt - nowMs) : null,
@@ -147,6 +159,8 @@ export function buildSwarmModeTogglePatch(
   current: SwarmModeSettings | undefined,
   enabled: boolean,
   options: {
+    autoDispatch?: boolean;
+    peerWake?: boolean;
     durationHours?: SwarmDurationHours;
     concurrencyMode?: SwarmConcurrencyMode;
     providers?: readonly string[];
@@ -161,7 +175,10 @@ export function buildSwarmModeTogglePatch(
   if (!enabled) return { ...settings, enabled: false, activatedAt: null, expiresAt: null };
   const { nowMs = Date.now(), ...preferences } = options;
   const next = mergeSwarmSettings(settings, preferences);
-  return { ...next, enabled: true, activatedAt: nowMs, expiresAt: expiration(nowMs, next.durationHours) };
+  return {
+    ...next, enabled: true, autoDispatch: next.autoDispatch ?? true, peerWake: next.peerWake ?? true,
+    activatedAt: nowMs, expiresAt: expiration(nowMs, next.durationHours),
+  };
 }
 
 export function applySwarmModePatch(
@@ -180,7 +197,8 @@ export function applySwarmModePatch(
   return next;
 }
 
-export type SwarmGenerationInput = Pick<SwarmModeSummary, "active" | "multiplier" | "targetConcurrency" | "providerPolicy"> & {
+export type SwarmGenerationInput = Pick<SwarmModeSummary,
+  "active" | "multiplier" | "targetConcurrency" | "providerPolicy" | "autoDispatch" | "peerWake"> & {
   readonly providers: readonly string[];
   readonly maxDepth?: SwarmMaxDepth;
   readonly activatedAt?: number | null;
@@ -195,6 +213,8 @@ export function computeSwarmGeneration(input: SwarmGenerationInput): string {
     input.active, input.activatedAt ?? null, "strategy" in input ? input.strategy : input.concurrencyMode,
     input.multiplier, input.targetConcurrency, normalizeSwarmProviders(input.providers), input.providerPolicy,
     input.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH, input.presetId, input.teamSyncFingerprint, input.catalogVersion,
+    // Preserve the generation of a pre-upgrade window until the policy changes.
+    ...(input.autoDispatch || input.peerWake ? [!!input.autoDispatch, !!input.peerWake] : []),
   ]);
   // Use the same portable two-direction hash as long member fingerprints.
   let forward = 0x811c9dc5;
@@ -302,12 +322,27 @@ export function computeSwarmCapacitySummary(
   return { totalCap, totalRunning, totalIdle, totalAvailableSlots: Math.max(0, totalCap - totalRunning), capacityKnown };
 }
 
-export function toSwarmModeSummary({ configured, ...summary }: ResolvedSwarmModeState): SwarmModeSummary {
+export function toSwarmModeSummary({
+  configured, autoDispatchEnabled, peerWakeEnabled, ...summary
+}: ResolvedSwarmModeState): SwarmModeSummary {
   return summary;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function downgradeTeamSettingsV019ToV018(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  if (raw.version === 9 && isRecord(raw.values)) {
+    const values = downgradeTeamSettingsV019ToV018(raw.values);
+    return values === raw.values ? raw : { ...raw, values };
+  }
+  if (!isRecord(raw.swarmMode) || (!Object.hasOwn(raw.swarmMode, "autoDispatch") && !Object.hasOwn(raw.swarmMode, "peerWake"))) {
+    return raw;
+  }
+  const { autoDispatch, peerWake, ...swarmMode } = raw.swarmMode;
+  return { ...raw, swarmMode };
 }
 
 export function downgradeTeamSettingsV017ToV016(raw: unknown): unknown {

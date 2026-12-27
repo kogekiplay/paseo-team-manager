@@ -356,7 +356,8 @@ export async function handleWorkspaceTeamState(
       if (!member) continue;
       const task = swarmBoard.tasks.find(row => row.taskId === member.task.taskId);
       if (!task) continue;
-      const row = panelRow(record.snapshot);
+      // Single-ticket children may lack a host role label. Use the verified binding for panel identity.
+      const row = panelRow({ ...record.snapshot, labels: record.labels ?? record.snapshot.labels });
       Object.assign(row.view, {
         swarmRootCommanderId: active.id, swarmDepth: member.depth, swarmRoleKind: member.roleKind,
         swarmRunId: swarmBoard.runId, swarmTaskId: task.taskId, swarmWorktreeBranch: task.branchName,
@@ -966,12 +967,12 @@ export function registerTeamRpcs(
   };
   server.handle(getSwarmEventsRpc, async (input, { paseo }): Promise<SwarmEventsOutput> => {
     await cache.waitReady();
-    const page = await swarmRuntime?.eventPage(paseo, input).catch(() => null);
+    const page = await swarmRuntime?.eventPage(paseo, input, swarmRuntime.signal).catch(() => null);
     return page ?? { ...missingPage, nextBeforeSeq: null };
   });
   server.handle(getSwarmChangesRpc, async (input, { paseo }): Promise<SwarmChangesOutput> => {
     await cache.waitReady();
-    const changes = await swarmRuntime?.changes(paseo, input).catch(() => null);
+    const changes = await swarmRuntime?.changes(paseo, input, swarmRuntime.signal).catch(() => null);
     return changes ?? { ...missingPage, tasks: [], changedSections: [] };
   });
   server.handle(decideSwarmBriefRpc, async (input, { paseo }): Promise<SwarmBriefDecisionOutput> => {

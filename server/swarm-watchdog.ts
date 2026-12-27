@@ -9,6 +9,7 @@ export interface SwarmWatchdogSchedulerOptions {
   evaluateRoot: (rootKey: string, nowMs: number) => Promise<SwarmWatchdogSummary | null>;
   isEnabled?: () => boolean;
   expiresAtMs?: (rootKey: string) => number | null;
+  runtimeDeadlineMs?: (rootKey: string) => number | null;
   cooldownMs?: number;
   now?: () => number;
   setTimeoutFn?: (callback: () => void, delayMs: number) => TimerHandle;
@@ -151,7 +152,8 @@ export class SwarmWatchdogScheduler {
       root.expiryRetries = 0;
       root.summary = summary;
       const expiry = summary && this.options.expiresAtMs?.(rootKey);
-      const deadlines = [summary?.nextDeadlineMs, expiry].filter((value): value is number =>
+      const runtime = summary && this.options.runtimeDeadlineMs?.(rootKey);
+      const deadlines = [summary?.nextDeadlineMs, expiry, runtime].filter((value): value is number =>
         value != null && Number.isFinite(value) && value > nowMs);
       root.deadlineMs = deadlines.length ? Math.min(...deadlines) : null;
       this.reschedule();

@@ -31,6 +31,7 @@ const generation = computeSwarmGeneration(config);
 async function temporaryDirectory(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-store-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
+  t.after(() => rm(directory + ".claims-v1", { recursive: true, force: true }));
   return directory;
 }
 
@@ -64,6 +65,23 @@ function post(board: SwarmBoardSnapshot, operationId: string) {
   assert.ok(result.ok);
   return result.board;
 }
+
+test("the claim sentinel distinguishes the first empty load from lost snapshots across process restarts", async t => {
+  for (const removeDirectory of [true, false]) {
+    const directory = join(await temporaryDirectory(t), "claims");
+    const original = new SwarmStore({ directory, now });
+    assert.ok((await original.readClaimRoots(server)).complete);
+    success(await original.getOrCreateRun(server, root, generation));
+    const before = await original.readClaimRoots(server);
+    assert.ok(before.complete && before.version);
+    await rm(removeDirectory ? directory : snapshotPath(directory), { recursive: true });
+    assert.equal((await original.readClaimRoots(server)).complete, false);
+    await original.dispose();
+    const restarted = new SwarmStore({ directory, now });
+    assert.equal((await restarted.readClaimRoots(server)).complete, false);
+    await restarted.dispose();
+  }
+});
 
 test("hashed paths isolate server/root pairs and atomic replacement keeps private directory and file modes", async t => {
   const paseoHome = await temporaryDirectory(t);
@@ -722,4 +740,159 @@ test("restoreState CAS restores a draining binding and the exact cold reconcilia
   const restored = store.getState(server, root);
   assert.deepEqual(JSON.parse(await readFile(snapshotPath(directory), "utf8")), { ...JSON.parse(disk), journal: restored?.journal });
   assert.deepEqual(await new SwarmStore({ directory, now }).ensureLoaded(server, root), restored);
+});
+
+test("private state, blocker, wake and journal survive one atomic save and cold reload without leaking to subscribers", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const events: SwarmStoreChangeEvent[] = [];
+  store.subscribe(event => events.push(event));
+  const message = postSwarmMessage(initial.board, {
+    actor: actor(initial.board), operationId: "blocker", nowMs, kind: "blocker", summary: "blocked", body: "please review",
+  });
+  assert.ok(message.ok);
+  const saved = success(await store.saveState(initial, {
+    board: message.board, dispatchJobs: [], manualBindings: [], handoffs: [], deliveryState: {},
+    pendingNotifications: [{ fromSeq: 1, throughSeq: 1, needsResync: true }],
+    stallState: { lastProgressAtMs: nowMs, lastProgressEventSeq: 1, reminderCount: 0, lastReminderAtMs: null, paused: false },
+    context: { explicitEvents: [{ kind: "peer_wake", wakeReason: "blocker", deliveryStatus: "queued" }] },
+  }));
+  assert.deepEqual(saved.journal?.events.map(item => item.kind), ["message_posted", "peer_wake"]);
+  const wake = success(await store.saveState(saved, {
+    context: { explicitEvents: [{ kind: "peer_wake", deliveryStatus: "deferred" }] },
+  }));
+  assert.equal(wake.journal?.seq, 3);
+  assert.equal(wake.board.revision, 1);
+  assert.equal(events.length, 2);
+  assert.doesNotMatch(JSON.stringify(events), /dispatchJobs|deliveryState|manualBindings|handoffs|pendingNotifications|stallState/);
+  const cold = new SwarmStore({ directory, now });
+  const restored = await cold.ensureLoaded(server, root);
+  assert.deepEqual(restored, { ...wake, reconciled: false });
+  assert.deepEqual(await cold.getOrCreateRun(server, root, generation, { newRun: true }), { ok: false, code: "INVALID_TRANSITION" });
+  const cleared = success(await store.saveState(wake, { pendingNotifications: [] }));
+  assert.deepEqual(cleared.pendingNotifications, []);
+  const reverted = success(await store.restoreState(cleared, wake));
+  assert.deepEqual(reverted.pendingNotifications, wake.pendingNotifications);
+  assert.equal(reverted.journal!.seq, 4);
+});
+
+test("oversized pending intent becomes one resync range and irreducible private data never reaches disk", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const pendingNotifications = Array.from({ length: 3500 }, (_, index) => ({
+    fromSeq: index + 1, throughSeq: index + 2, needsResync: true as const,
+  }));
+  const saved = success(await store.saveState(initial, { pendingNotifications }));
+  assert.deepEqual(saved.pendingNotifications, [{ fromSeq: 1, throughSeq: 3501, needsResync: true }]);
+  const before = await readFile(snapshotPath(directory));
+  const handoffs = [{ taskId: "task", attempt: 1, decisions: Array(64).fill("界".repeat(1000)) }];
+  assert.deepEqual(await store.saveState(saved, { handoffs }), { ok: false, code: "SNAPSHOT_TOO_LARGE" });
+  assert.deepEqual(await readFile(snapshotPath(directory)), before);
+  assert.equal(store.getState(server, root), saved);
+});
+
+test("file fsync precedes rename and directory fsync is best effort after publication", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const calls: string[] = [];
+  let failFile = true;
+  const originalOpen = fs.open;
+  const originalRename = fs.rename;
+  t.mock.method(fs, "open", async (...args: Parameters<typeof originalOpen>) => {
+    const handle = await originalOpen(...args);
+    const isTemp = String(args[0]).endsWith(".tmp");
+    handle.sync = async () => {
+      calls.push(isTemp ? "file" : "directory");
+      if (!isTemp || failFile) throw Object.assign(new Error("sync unavailable"), { code: "EINVAL" });
+    };
+    return handle;
+  });
+  t.mock.method(fs, "rename", async (...args: Parameters<typeof originalRename>) => {
+    calls.push("rename");
+    await originalRename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const patch = { board: post(initial.board, "sync") };
+    assert.deepEqual(await store.saveState(initial, patch), { ok: false, code: "WRITE_FAILED" });
+    assert.equal(store.getState(server, root), initial);
+    assert.deepEqual(calls, ["file"]);
+    failFile = false;
+    success(await store.saveState(initial, patch));
+    assert.deepEqual(calls, ["file", "file", "rename", "directory"]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+test("claim recovery projects empty-path pre-reservations and fences deleted holders", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const ticket = { ...reservation(initial, "target"), targetWorkspaceId: "tree", targetBranchName: "feature" };
+  const result = registerSwarmTasks(initial.board, {
+    actor: actor(initial.board), operationId: "plan", nowMs,
+    tasks: [{ taskId: ticket.taskId, roleId: ticket.roleId, title: "Work", goal: "Test", isolation: "worktree" }],
+  });
+  assert.ok(result.ok);
+  success(await store.saveState(initial, { board: result.board, reservations: [ticket] }));
+  const snapshot = await store.readClaimRoots(server);
+  assert.equal(snapshot.complete, true);
+  assert.equal(snapshot.claimRoots[0].board.tasks[0].workspaceId, "tree");
+  await rm(snapshotPath(directory));
+  assert.equal((await store.readClaimRoots(server)).complete, false);
+});
+
+test("draining retires queued ordinary work and backoff but preserves unresolved send evidence", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const key = JSON.stringify(["root", initial.board.runId, initial.runGeneration, root]);
+  const cursor = { lastReadSeq: 0, lastNudgedSeq: 0, lastWakeAtMs: null, inFlightMessageId: null,
+    inFlightThroughSeq: null, inFlightPayloadHash: null, pausedReason: null, lastOutcomeTurnId: null,
+    retryCount: 2, nextRetryAtMs: nowMs + 2000 };
+  const pendingNotifications = [
+    { fromSeq: 1, throughSeq: 1, needsResync: true as const },
+    { fromSeq: 2, throughSeq: 2, deliveryKey: key, wakeReason: "mention" as const },
+  ];
+  success(await store.saveState(initial, { deliveryState: { [key]: cursor }, pendingNotifications }));
+  const draining = success(await store.markDraining(server, root));
+  assert.deepEqual(draining.pendingNotifications, []);
+  assert.equal(draining.deliveryState![key].nextRetryAtMs, null);
+  assert.equal(success(await store.completeRun(server, root)).board.status, "completed");
+
+  const next = success(await store.getOrCreateRun(server, root, generation, { newRun: true }));
+  const flight = { ...cursor, inFlightMessageId: "unknown", inFlightThroughSeq: 1, inFlightPayloadHash: "a".repeat(64) };
+  const nextKey = JSON.stringify(["root", next.board.runId, next.runGeneration, root]);
+  success(await store.saveState(next, { deliveryState: { [nextKey]: flight } }));
+  assert.equal(success(await store.markDraining(server, root)).deliveryState![nextKey].inFlightMessageId, "unknown");
+  assert.deepEqual(await store.completeRun(server, root), { ok: false, code: "INVALID_TRANSITION" });
+});
+
+test("a cold run after the 24h sweep advances generation 2 to 3 for just that server and Root", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  for (const expected of [1, 2]) {
+    const run = success(await store.getOrCreateRun(server, root, generation));
+    assert.equal(run.runGeneration, expected);
+    success(await store.markDraining(server, root));
+    success(await store.completeRun(server, root));
+  }
+  await store.dispose();
+  const sweep = new SwarmStore({ directory, now });
+  assert.equal(await sweep.pruneExpiredSnapshots(nowMs + SWARM_SNAPSHOT_RETENTION_MS + 1), 1);
+  await sweep.dispose();
+  const cold = new SwarmStore({ directory, now });
+  assert.equal(await cold.ensureLoaded(server, root), null);
+  assert.ok((await cold.readClaimRoots(server)).complete);
+  const run = success(await cold.getOrCreateRun(server, root, generation));
+  assert.equal(run.runGeneration, 3);
+  assert.equal(run.board.generation, 3);
+  assert.equal(success(await cold.getOrCreateRun("remote", root, generation)).runGeneration, 1);
+  assert.equal(success(await cold.getOrCreateRun(server, "peer", generation)).runGeneration, 1);
+  await cold.dispose();
 });

@@ -4749,6 +4749,7 @@ function TeamPanelView({
             agents={scopedState.agents}
             board={scopedState.swarmBoard ?? null}
             boardVersionToken={swarmBoardVersionToken}
+            panelVisible={panelVisible}
             authoritativeCapacityView={unifiedSwarmCapacityView}
             theme={theme}
             isNarrow={isNarrow}

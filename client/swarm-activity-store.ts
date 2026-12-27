@@ -23,6 +23,7 @@ import {
 import {
   applySwarmChangesToBoard,
   classifySwarmUpdateEvent,
+  isNewActiveRunAfterCompletedBoard,
 } from "./swarm-dashboard-model.ts";
 
 export const SWARM_ACTIVITY_COALESCE_DELAY_MS = 350;
@@ -112,6 +113,10 @@ export function createClientSwarmActivityTransport(
   };
 }
 
+type SwarmEventWithOptionalTargetTask = SwarmEvent & {
+  readonly toTaskId?: string;
+};
+
 export function filterSwarmEvents(
   events: readonly SwarmEvent[],
   filter: SwarmActivityFilter,
@@ -122,7 +127,14 @@ export function filterSwarmEvents(
     return events;
   }
   return events.filter((event) => {
-    if (taskId && event.taskId !== taskId) return false;
+    if (taskId) {
+      const eventWithTarget: SwarmEventWithOptionalTargetTask = event;
+      const matchesSourceTask = event.taskId === taskId;
+      const matchesTargetTask =
+        typeof eventWithTarget.toTaskId === "string" &&
+        eventWithTarget.toTaskId === taskId;
+      if (!matchesSourceTask && !matchesTargetTask) return false;
+    }
     if (kind && event.kind !== kind) return false;
     return true;
   });
@@ -250,6 +262,16 @@ export class SwarmActivityController {
   private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingFullResync = false;
   private pendingIncremental = false;
+  private announcedStateVersion = 0;
+  private announcedHead: {
+    readonly runId: string;
+    readonly generation: number;
+    readonly eventSeq: number;
+    readonly revision: number;
+    readonly forceFull: boolean;
+    readonly stateDirtyVersion: number;
+    readonly allowGenerationReset: boolean;
+  } | null = null;
 
   private requestEpoch = 0;
   private historyEpoch = 0;
@@ -387,6 +409,7 @@ export class SwarmActivityController {
     this.historyEpoch += 1;
     this.syncInFlight = false;
     this.queuedSyncAfterFlight = "none";
+    this.announcedHead = null;
     this.teardownSubscriptionAndTimers();
     this.listeners.clear();
   }
@@ -527,6 +550,8 @@ export class SwarmActivityController {
 
     const epoch = ++this.requestEpoch;
     const startBriefMutationSeq = this.briefMutationSeq;
+    const startAnnouncedHead = this.announcedHead;
+    const stateVersionAtStart = this.announcedStateVersion;
     this.syncInFlight = true;
     this.queuedSyncAfterFlight = "none";
     let loadSucceeded = false;
@@ -559,6 +584,9 @@ export class SwarmActivityController {
       if (!detail.found || !detail.board) {
         this.historyEpoch += 1;
         this.committedRunFloor = null;
+        if (this.announcedHead === startAnnouncedHead) {
+          this.announcedHead = null;
+        }
         this.emit({
           board: null,
           events: [],
@@ -784,7 +812,13 @@ export class SwarmActivityController {
           workingBoard.revision < minAllowedRev ||
           (this.briefMutationSeq !== startBriefMutationSeq &&
             workingBoard.revision <= committedBoard.revision);
-        if (staleAgainstBrief) {
+        // Same-revision peer_wake events advance eventSeq without bumping
+        // board.revision. Never let an older in-flight full-load regress
+        // consumedSeq or drop newer peer_wake events.
+        const staleAgainstSeq =
+          workingBoard.revision === committedBoard.revision &&
+          workingConsumedSeq < this.snapshot.consumedSeq;
+        if (staleAgainstBrief || staleAgainstSeq) {
           this.emit({ loading: false, syncing: false });
           if (
             this.snapshot.latestEventSeq > this.snapshot.consumedSeq ||
@@ -925,6 +959,13 @@ export class SwarmActivityController {
         evictedThroughSeq: nextEvictedThrough,
       };
 
+      this.reconcileAnnouncedHeadAfterCommit(
+        committedNextBoard,
+        workingConsumedSeq,
+        true,
+        stateVersionAtStart,
+      );
+
       this.emit({
         board: committedNextBoard,
         events: mergedEvents,
@@ -935,7 +976,11 @@ export class SwarmActivityController {
         hasMoreOlder: nextHasMoreOlder,
         nextBeforeSeq,
         consumedSeq: workingConsumedSeq,
-        latestEventSeq: Math.max(workingLatestEventSeq, workingConsumedSeq),
+        latestEventSeq: Math.max(
+          workingLatestEventSeq,
+          workingConsumedSeq,
+          this.getAnnouncedSeqForBoard(committedNextBoard),
+        ),
         latestSeq: workingConsumedSeq,
         evictedThroughSeq: nextEvictedThrough,
         needsResync: false,
@@ -955,13 +1000,31 @@ export class SwarmActivityController {
         this.syncInFlight = false;
         if (this.queuedSyncAfterFlight !== "none") {
           this.drainQueuedSync();
-        } else if (loadSucceeded) {
-          this.awaitingSubscriptionCatchup = false;
-          this.catchupRetryAttempt = 0;
-          this.clearCatchupRetryTimer();
-          this.finalizeConnectedIfReady();
-        } else if (this.awaitingSubscriptionCatchup && this.unsubscribeUpdates) {
-          this.scheduleCatchupRetry("full");
+        } else {
+          const announcedPending = this.resolvePendingAnnouncedCatchupKind();
+          if (loadSucceeded && announcedPending === "none") {
+            this.awaitingSubscriptionCatchup = false;
+            this.catchupRetryAttempt = 0;
+            this.clearCatchupRetryTimer();
+            this.finalizeConnectedIfReady();
+          } else if (loadSucceeded && announcedPending !== "none") {
+            if (this.unsubscribeUpdates) {
+              this.scheduleCatchupRetry(announcedPending);
+            }
+          } else if (
+            this.unsubscribeUpdates &&
+            (this.awaitingSubscriptionCatchup || announcedPending !== "none")
+          ) {
+            const retryKind =
+              this.snapshot.needsResync ||
+              announcedPending === "full" ||
+              !this.snapshot.board
+                ? "full"
+                : announcedPending === "incremental"
+                  ? "incremental"
+                  : "full";
+            this.scheduleCatchupRetry(retryKind);
+          }
         }
       }
     }
@@ -983,6 +1046,7 @@ export class SwarmActivityController {
     const epoch = ++this.requestEpoch;
     this.syncInFlight = true;
     const afterSeq = this.snapshot.consumedSeq;
+    const stateVersionAtStart = this.announcedStateVersion;
     let syncSucceeded = false;
 
     this.emit({ syncing: true, error: null });
@@ -1073,6 +1137,7 @@ export class SwarmActivityController {
         this.snapshot.latestEventSeq,
         delta.eventSeq,
         nextConsumedSeq,
+        this.getAnnouncedSeqForBoard(nextBoard),
       );
 
       const oldestSeq = getOldestSeq(nextEvents);
@@ -1082,6 +1147,15 @@ export class SwarmActivityController {
       const nextBeforeSeq = nextHasMoreOlder
         ? (this.snapshot.nextBeforeSeq ?? oldestSeq)
         : null;
+
+      if (nextBoard) {
+        this.reconcileAnnouncedHeadAfterCommit(
+          nextBoard,
+          nextConsumedSeq,
+          false,
+          delta.hasMore ? 0 : stateVersionAtStart,
+        );
+      }
 
       this.emit({
         board: nextBoard,
@@ -1120,15 +1194,27 @@ export class SwarmActivityController {
         this.syncInFlight = false;
         if (this.queuedSyncAfterFlight !== "none") {
           this.drainQueuedSync();
-        } else if (syncSucceeded) {
-          this.awaitingSubscriptionCatchup = false;
-          this.catchupRetryAttempt = 0;
-          this.clearCatchupRetryTimer();
-          this.finalizeConnectedIfReady();
-        } else if (this.awaitingSubscriptionCatchup && this.unsubscribeUpdates) {
-          this.scheduleCatchupRetry(
-            this.snapshot.needsResync ? "full" : "incremental",
-          );
+        } else {
+          const announcedPending = this.resolvePendingAnnouncedCatchupKind();
+          if (syncSucceeded && announcedPending === "none") {
+            this.awaitingSubscriptionCatchup = false;
+            this.catchupRetryAttempt = 0;
+            this.clearCatchupRetryTimer();
+            this.finalizeConnectedIfReady();
+          } else if (syncSucceeded && announcedPending !== "none") {
+            if (this.unsubscribeUpdates) {
+              this.scheduleCatchupRetry(announcedPending);
+            }
+          } else if (
+            this.unsubscribeUpdates &&
+            (this.awaitingSubscriptionCatchup || announcedPending !== "none")
+          ) {
+            const retryKind =
+              this.snapshot.needsResync || announcedPending === "full"
+                ? "full"
+                : "incremental";
+            this.scheduleCatchupRetry(retryKind);
+          }
         }
       }
     }
@@ -1257,7 +1343,8 @@ export class SwarmActivityController {
           !this.syncInFlight &&
           this.queuedSyncAfterFlight === "none" &&
           !this.snapshot.needsResync &&
-          this.snapshot.error === null
+          this.snapshot.error === null &&
+          this.resolvePendingAnnouncedCatchupKind() === "none"
         ) {
           this.awaitingSubscriptionCatchup = false;
           this.catchupRetryAttempt = 0;
@@ -1283,29 +1370,54 @@ export class SwarmActivityController {
       evictedThroughSeq: this.snapshot.evictedThroughSeq,
     });
 
+    if (decision !== "ignore") {
+      this.recordAnnouncedEventHead(event, decision);
+    }
+
     // Wave 5A `reason: "sync"` fires on initial subscribe AND Paseo 0.22.4
     // transparent transport reconnect. Compare against local run/generation/
     // revision/consumedSeq/evictedThroughSeq/status and catch up immediately
     // before presenting `"connected"`.
     if (event.reason === "sync") {
-      this.clearCatchupRetryTimer();
-      this.catchupRetryAttempt = 0;
+      const announcedPending = this.resolvePendingAnnouncedCatchupKind();
       if (decision === "ignore") {
+        // R2-3-P1-1(a): An ignored `sync` (e.g. stale/equal cursor `seq=5` while
+        // `announcedHead` still tracks unsatisfied `seq=6` or pending state drift)
+        // MUST preserve `announcedHead` and any armed catch-up backoff timer.
+        if (announcedPending !== "none") {
+          if (
+            !this.syncInFlight &&
+            this.queuedSyncAfterFlight === "none" &&
+            this.catchupRetryTimer === null &&
+            !this.snapshot.needsResync
+          ) {
+            this.scheduleCatchupRetry(announcedPending);
+          }
+          return;
+        }
         if (
           !this.syncInFlight &&
           this.queuedSyncAfterFlight === "none" &&
           !this.snapshot.needsResync &&
           this.snapshot.error === null
         ) {
+          this.clearCatchupRetryTimer();
+          this.catchupRetryAttempt = 0;
           this.awaitingSubscriptionCatchup = false;
           this.finalizeConnectedIfReady();
         }
         return;
       }
 
+      this.clearCatchupRetryTimer();
+      this.catchupRetryAttempt = 0;
+      const effectiveSyncKind: "full" | "incremental" =
+        decision === "full_refresh" || announcedPending === "full"
+          ? "full"
+          : "incremental";
+
       this.awaitingSubscriptionCatchup = true;
-      this.pendingCatchupKind =
-        decision === "full_refresh" ? "full" : "incremental";
+      this.pendingCatchupKind = effectiveSyncKind;
       this.emit({
         subscribed: false,
         subscriptionState: "reconnecting",
@@ -1314,7 +1426,7 @@ export class SwarmActivityController {
       this.pendingFullResync = false;
       this.pendingIncremental = false;
 
-      if (decision === "full_refresh") {
+      if (effectiveSyncKind === "full") {
         if (this.syncInFlight) {
           this.queueSync("full");
         } else {
@@ -1355,6 +1467,176 @@ export class SwarmActivityController {
     this.scheduleCoalescedFlush();
   };
 
+  private recordAnnouncedEventHead(
+    event: SwarmUpdatesEvent,
+    decision: "incremental" | "full_refresh",
+  ): void {
+    if (!event.runId) {
+      return;
+    }
+    const board = this.snapshot.board;
+    const allowCompletedToNewActiveRun = isNewActiveRunAfterCompletedBoard(
+      board,
+      event,
+    );
+    // R2-3-P1-1(c) + R3-3-P1-1: Drop older generation pushes, except when a
+    // completed terminal board transitions to a different active/draining Run.
+    if (
+      board !== null &&
+      event.generation < board.generation &&
+      !allowCompletedToNewActiveRun
+    ) {
+      return;
+    }
+    const prev = this.announcedHead;
+    if (
+      prev !== null &&
+      event.generation < prev.generation &&
+      !allowCompletedToNewActiveRun
+    ) {
+      return;
+    }
+    const sameAsBoard =
+      board !== null &&
+      board.runId === event.runId &&
+      board.generation === event.generation;
+    const targetSeq =
+      typeof event.eventSeq === "number"
+        ? event.eventSeq
+        : event.reason === "peer_wake" && sameAsBoard
+          ? this.snapshot.consumedSeq + 1
+          : 0;
+    const forceFull = decision === "full_refresh";
+    // R2-3-P1-1(b): Track same-cursor (equal seq & revision) state/watchdog
+    // changes so backoff retries continue until a successful fetch covers them.
+    const isSameCursorStateDrift =
+      sameAsBoard &&
+      targetSeq <= this.snapshot.consumedSeq &&
+      event.revision <= board.revision;
+    const nextStateDirtyVersion = isSameCursorStateDrift
+      ? ++this.announcedStateVersion
+      : 0;
+    if (
+      prev &&
+      prev.runId === event.runId &&
+      prev.generation === event.generation
+    ) {
+      this.announcedHead = {
+        runId: event.runId,
+        generation: event.generation,
+        eventSeq: Math.max(prev.eventSeq, targetSeq),
+        revision: Math.max(prev.revision, event.revision),
+        forceFull: prev.forceFull || forceFull,
+        stateDirtyVersion: Math.max(
+          prev.stateDirtyVersion,
+          nextStateDirtyVersion,
+        ),
+        allowGenerationReset:
+          prev.allowGenerationReset || allowCompletedToNewActiveRun,
+      };
+    } else if (
+      !prev ||
+      allowCompletedToNewActiveRun ||
+      event.generation > prev.generation ||
+      (event.generation === prev.generation && prev.runId !== event.runId)
+    ) {
+      this.announcedHead = {
+        runId: event.runId,
+        generation: event.generation,
+        eventSeq: targetSeq,
+        revision: event.revision,
+        forceFull,
+        stateDirtyVersion: nextStateDirtyVersion,
+        allowGenerationReset: allowCompletedToNewActiveRun,
+      };
+    }
+    if (sameAsBoard && targetSeq > this.snapshot.latestEventSeq) {
+      this.emit({ latestEventSeq: targetSeq });
+    }
+  }
+
+  private getAnnouncedSeqForBoard(
+    board: WorkspaceSwarmBoardSummary | null,
+  ): number {
+    if (
+      !board ||
+      !this.announcedHead ||
+      this.announcedHead.runId !== board.runId ||
+      this.announcedHead.generation !== board.generation
+    ) {
+      return 0;
+    }
+    return this.announcedHead.eventSeq;
+  }
+
+  private reconcileAnnouncedHeadAfterCommit(
+    board: WorkspaceSwarmBoardSummary,
+    consumedSeq: number,
+    fullLoadCompleted: boolean,
+    syncedStateVersion: number,
+  ): void {
+    const head = this.announcedHead;
+    if (!head) return;
+    if (head.generation < board.generation && !head.allowGenerationReset) {
+      this.announcedHead = null;
+      return;
+    }
+    if (head.runId !== board.runId || head.generation !== board.generation) {
+      return;
+    }
+    const remainingForceFull = fullLoadCompleted ? false : head.forceFull;
+    const remainingStateDirtyVersion =
+      syncedStateVersion >= head.stateDirtyVersion ? 0 : head.stateDirtyVersion;
+    if (
+      !remainingForceFull &&
+      remainingStateDirtyVersion === 0 &&
+      consumedSeq >= head.eventSeq &&
+      board.revision >= head.revision
+    ) {
+      this.announcedHead = null;
+      return;
+    }
+    if (
+      remainingForceFull !== head.forceFull ||
+      remainingStateDirtyVersion !== head.stateDirtyVersion
+    ) {
+      this.announcedHead = {
+        ...head,
+        forceFull: remainingForceFull,
+        stateDirtyVersion: remainingStateDirtyVersion,
+      };
+    }
+  }
+
+  private resolvePendingAnnouncedCatchupKind(): "none" | "incremental" | "full" {
+    if (this.snapshot.needsResync) {
+      return "full";
+    }
+    const head = this.announcedHead;
+    if (!head) {
+      return "none";
+    }
+    const board = this.snapshot.board;
+    if (!board) {
+      return "full";
+    }
+    if (head.generation < board.generation && !head.allowGenerationReset) {
+      this.announcedHead = null;
+      return "none";
+    }
+    if (head.runId !== board.runId || head.generation !== board.generation) {
+      return "full";
+    }
+    const behindSeq = head.eventSeq > this.snapshot.consumedSeq;
+    const behindRev = head.revision > board.revision;
+    const behindState = head.stateDirtyVersion > 0;
+    if (!behindSeq && !behindRev && !head.forceFull && !behindState) {
+      this.announcedHead = null;
+      return "none";
+    }
+    return head.forceFull ? "full" : "incremental";
+  }
+
   private finalizeConnectedIfReady(): void {
     if (
       this.disposed ||
@@ -1365,7 +1647,8 @@ export class SwarmActivityController {
       this.syncInFlight ||
       this.queuedSyncAfterFlight !== "none" ||
       this.snapshot.needsResync ||
-      this.snapshot.error !== null
+      this.snapshot.error !== null ||
+      this.resolvePendingAnnouncedCatchupKind() !== "none"
     ) {
       return;
     }
@@ -1580,41 +1863,74 @@ export class SwarmActivityController {
   }
 
   private scheduleCatchupRetry(kind: "incremental" | "full"): void {
+    const announcedPending = this.resolvePendingAnnouncedCatchupKind();
+    const needsCatchup =
+      this.awaitingSubscriptionCatchup || announcedPending !== "none";
     if (
       this.disposed ||
       !this.visible ||
       !this.unsubscribeUpdates ||
-      !this.awaitingSubscriptionCatchup
+      !needsCatchup
     ) {
       return;
     }
-    if (kind === "full") {
-      this.pendingCatchupKind = "full";
+    const resolvedKind: "incremental" | "full" =
+      kind === "full" ||
+      this.snapshot.needsResync ||
+      announcedPending === "full" ||
+      !this.snapshot.board
+        ? "full"
+        : "incremental";
+    this.pendingCatchupKind = resolvedKind;
+    if (this.catchupRetryTimer !== null) {
+      return;
     }
     if (
-      this.catchupRetryTimer !== null ||
       this.catchupRetryDelaysMs.length === 0 ||
       this.catchupRetryAttempt >= this.catchupRetryDelaysMs.length
     ) {
+      // Bounded backoff budget exhausted while still behind announced head or
+      // requiring full resync: expose honest degraded resync state.
+      this.emit({
+        subscribed: false,
+        needsResync: true,
+      });
       return;
+    }
+    if (
+      this.snapshot.subscribed ||
+      this.snapshot.subscriptionState === "connected"
+    ) {
+      this.emit({
+        subscribed: false,
+        subscriptionState: "reconnecting",
+      });
     }
     const delayMs = this.catchupRetryDelaysMs[this.catchupRetryAttempt] ?? 2_000;
     this.catchupRetryAttempt += 1;
     this.catchupRetryTimer = this.timers.setTimeout(() => {
       this.catchupRetryTimer = null;
+      const stillPending = this.resolvePendingAnnouncedCatchupKind();
       if (
         this.disposed ||
         !this.visible ||
         !this.unsubscribeUpdates ||
-        !this.awaitingSubscriptionCatchup
+        (!this.awaitingSubscriptionCatchup && stillPending === "none")
       ) {
         return;
       }
+      const activeKind: "incremental" | "full" =
+        this.pendingCatchupKind === "full" ||
+        this.snapshot.needsResync ||
+        stillPending === "full" ||
+        !this.snapshot.board
+          ? "full"
+          : "incremental";
       if (this.syncInFlight) {
-        this.queueSync(this.pendingCatchupKind);
+        this.queueSync(activeKind);
         return;
       }
-      if (this.pendingCatchupKind === "full") {
+      if (activeKind === "full") {
         void this.loadFull({ showLoading: false });
       } else {
         void this.syncIncremental();

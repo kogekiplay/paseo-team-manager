@@ -120,8 +120,27 @@
     "revLabel": "版本 {{revision}}",
     "actorLabel": "执行者：{{actor}}",
     "taskRefLabel": "任务 {{taskId}}",
+    "peerWakeRoute": "{{source}} → {{target}} · {{reason}}",
+    "peerWakeMergedCount": "合并 {{count}} 条",
+    "peerWakeSeqRange": "#{{fromSeq}}–#{{throughSeq}}",
+    "peerWakeSystemActor": "蜂群协调",
+    "wakeReason": {
+      "mention": "定向提及",
+      "contract": "契约更新",
+      "dependency": "依赖就绪",
+      "completion": "子任务完成",
+      "blocker": "阻塞告警",
+      "stall": "停滞提醒"
+    },
+    "deliveryStatus": {
+      "queued": "已入队（待唤醒）",
+      "deferred": "已延后（忙碌中）",
+      "failed": "投递失败",
+      "suppressed": "已抑制"
+    },
     "kind": {
       "brief": "简报",
+      "peer_wake": "协作唤醒",
       "task_created": "创建任务",
       "reserved": "预留槽位",
       "bound": "绑定会话",
@@ -162,7 +181,16 @@
     "claimOwnerLabel": "{{role}}（{{agent}}）",
     "messagesTitle": "最近协作消息（{{count}}）",
     "messagesEmpty": "暂无最近协作消息。",
-    "messageBroadcast": "全体"
+    "messageBroadcast": "全体",
+    "messageToTaskTarget": "任务 {{taskId}}",
+    "messageToTaskBadge": "定向任务 {{taskId}}",
+    "messageKind": {
+      "finding": "发现",
+      "contract": "契约",
+      "mention": "定向提及",
+      "evidence": "验收证据",
+      "blocker": "阻塞告警"
+    }
   },
   "badge": {
     "title": "团队 Swarm 状态",

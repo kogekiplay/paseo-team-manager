@@ -350,7 +350,11 @@ function hygieneCandidate(agent: PaseoAgent, syncStatus?: string | null): Subage
 function swarmArchiveFlags(agent: PaseoAgent, state?: SwarmRootRuntimeState | null) {
   const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
   if (!state || state.corrupted) return { hasActiveSwarmTask: !!markers.runId };
+  // A native single-ticket member can be bound before it claims the task or has any run labels.
+  const bound = state.reservations.find(ticket => ticket.status === "bound" &&
+    ticket.boundAgentId === agent.id && ticket.runId === state.board.runId && ticket.generation === state.runGeneration);
   const tasks = state.board.tasks.filter(task => task.ownerAgentId === agent.id ||
+    (bound?.taskId === task.taskId && (bound.taskAttempt ?? 1) === task.attempt) ||
     (markers.runId === state.board.runId && markers.taskId === task.taskId));
   return {
     hasUnmergedWorktree: !!state.board.returnedWorktrees?.some(tree => tree.ownerAgentId === agent.id) ||

@@ -34,6 +34,7 @@ export interface QaResourceLockOptions {
   ticketTtlMs?: number;
   now?: () => number;
   leaseToken?: () => string;
+  onResourceReleased?: (agentId: string) => void;
 }
 
 export function normalizeQaDevice(device: QaDeviceResource): QaDeviceResource {
@@ -91,6 +92,7 @@ export class QaResourceLock {
   private ticketTtl: number;
   private now: () => number;
   private token: () => string;
+  private readonly onRelease?: (agentId: string) => void;
   private disposed = false;
 
   constructor(options: QaResourceLockOptions = {}) {
@@ -98,6 +100,7 @@ export class QaResourceLock {
     this.ticketTtl = duration(options.ticketTtlMs ?? 600_000);
     this.now = options.now ?? Date.now;
     this.token = options.leaseToken ?? randomUUID;
+    this.onRelease = options.onResourceReleased;
   }
 
   acquire(request: QaResourceRequest): QaLockStatus {
@@ -123,8 +126,17 @@ export class QaResourceLock {
 
   private drop(holder: Holder, uncertain: boolean) {
     this.holders.delete(holder.ticket.ownerAgentId);
+    this.notifyReleased(holder.ticket.ownerAgentId);
     holder.ticket.detach();
     if (uncertain) for (const key of holder.ticket.resources) this.unsafe.add(key);
+  }
+
+  private notifyReleased(id: string) {
+    if (this.onRelease) queueMicrotask(() => {
+      if (!this.disposed && !this.holders.has(id) && !this.queue.some(item => item.ownerAgentId === id)) {
+        this.onRelease?.(id);
+      }
+    });
   }
 
   private reconcile() {
@@ -144,7 +156,11 @@ export class QaResourceLock {
     }
     let desktopQueued = false;
     this.queue = this.queue.filter(ticket => {
-      if (ticket.expiresAt <= now) { ticket.detach(); return false; }
+      if (ticket.expiresAt <= now) {
+        ticket.detach();
+        this.notifyReleased(ticket.ownerAgentId);
+        return false;
+      }
       if ((ticket.desktopLock && desktopQueued) || ticket.resources.some(key => busy.has(key))) {
         if (ticket.desktopLock) desktopQueued = true;
         next = Math.min(next, ticket.expiresAt);
@@ -227,6 +243,7 @@ export class QaResourceLock {
     if (h) this.drop(h, true);
     this.queue = this.queue.filter(ticket => {
       if (ticket.ownerAgentId !== ownerAgentId) return true;
+      this.notifyReleased(ownerAgentId);
       ticket.detach();
       return false;
     });

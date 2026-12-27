@@ -2,45 +2,26 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { isDeepStrictEqual, toUSVString } from "node:util";
+import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   createSwarmBoard, MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_SNAPSHOT_BYTES, resolveSwarmItem, SWARM_SNAPSHOT_RETENTION_MS,
-  SwarmBoardSnapshotSchema, type SwarmBoardErrorCode, type SwarmBoardSnapshot,
+  type SwarmBoardErrorCode, type SwarmBoardSnapshot,
 } from "../shared/swarm-board.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
-import { SwarmReservationSchema, type SwarmReservationLedger } from "../shared/swarm-capacity.ts";
-
-import { deriveSwarmEvents, SwarmJournalSchema, type SwarmCommitContext } from "../shared/swarm-events.ts";
+import type { SwarmReservationLedger } from "../shared/swarm-capacity.ts";
+import { deriveSwarmEvents, type SwarmCommitContext } from "../shared/swarm-events.ts";
+import { pruneSwarmRuntimePrivateState, swarmRuntimePrivateFields, type SwarmRuntimePrivateState } from "../shared/swarm-runtime-state.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
-import { validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
+import { swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
+import { projectWorkspaceClaimRoot, type WorkspaceClaimRoot } from "./workspace-claim-coordinator.ts";
 
 // UTF-8 hashing replaces lone surrogates with U+FFFD. Reject ambiguous keys.
-const validUnicode = (id: string) => toUSVString(id) === id;
-const serverId = SwarmBoardSnapshotSchema.shape.serverId.refine(validUnicode);
-const rootCommanderId = SwarmBoardSnapshotSchema.shape.rootCommanderId.refine(validUnicode);
-export const SwarmPersistedRootStateSchema = z.strictObject({
-  version: z.literal(1),
-  serverId,
-  rootCommanderId,
-  configGeneration: z.string().min(1),
-  runGeneration: z.int().positive(),
-  board: SwarmBoardSnapshotSchema,
-  journal: SwarmJournalSchema.optional(),
-  reservations: z.array(SwarmReservationSchema.strict()),
-  updatedAtMs: z.int().nonnegative(),
-}).refine(state => {
-  const { board, runGeneration, reservations } = state;
-  return board.serverId === state.serverId && board.rootCommanderId === state.rootCommanderId
-    && board.generation === runGeneration && board.updatedAtMs <= state.updatedAtMs
-    && new Set(reservations.map(ticket => ticket.dispatchId)).size === reservations.length
-    && reservations.every(ticket => ticket.rootCommanderId === state.rootCommanderId
-      && (ticket.generation === runGeneration ? ticket.runId === board.runId
-        : ticket.generation < runGeneration && ticket.status !== "reserved" && ticket.runId !== board.runId));
-});
+export const SwarmPersistedRootStateSchema = SwarmRootSnapshotSchema;
+const { serverId, rootCommanderId } = SwarmPersistedRootStateSchema.shape;
 export type SwarmPersistedRootState = z.infer<typeof SwarmPersistedRootStateSchema>;
 export interface SwarmRootRuntimeState extends SwarmPersistedRootState {
   readonly reconciled: boolean;
@@ -48,16 +29,23 @@ export interface SwarmRootRuntimeState extends SwarmPersistedRootState {
 }
 export interface SwarmStoreChangeEvent extends Pick<SwarmBoardSnapshot,
   "serverId" | "rootCommanderId" | "runId" | "generation" | "revision" | "status" | "updatedAtMs"> {
-  reason: "board" | "capacity" | "lifecycle" | "reset" | "watchdog";
+  reason: "board" | "capacity" | "lifecycle" | "reset" | "watchdog" | "peer_wake";
   journalOnly?: true;
 }
-export interface SwarmRootPatch {
+export interface SwarmRootPatch extends SwarmRuntimePrivateState {
   board?: SwarmBoardSnapshot;
   reservations?: SwarmReservationLedger;
   shouldCommit?: () => boolean;
   beforePublish?: () => void;
   markReconciled?: boolean;
   context?: Omit<SwarmCommitContext, "atMs">;
+}
+export type SwarmInitialRoot = Pick<SwarmPersistedRootState, "board" | "reservations"> & SwarmRuntimePrivateState;
+
+export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): boolean {
+  return !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
+    Object.values(state.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null) ||
+    !!state.dispatchJobs?.some(job => !["started", "cancelled", "failed", "manual"].includes(job.phase));
 }
 export type SwarmStoreResult =
   | { ok: true; state: SwarmRootRuntimeState }
@@ -166,7 +154,9 @@ function withReceipt(board: SwarmBoardSnapshot, receipt?: LifecycleReceipt): Swa
   return { ...board, revision, operationReceipts: [...board.operationReceipts, entry].slice(-MAX_SWARM_OPERATION_RECEIPTS) };
 }
 
-function safeToPrune({ board, reservations }: SwarmPersistedRootState) {
+function safeToPrune(state: SwarmPersistedRootState) {
+  if (hasPendingSwarmRuntimeWork(state)) return false;
+  const { board, reservations } = state;
   if (board.fileClaims?.length || board.returnedWorktrees?.length || board.brief?.status === "pending" || board.briefMode === "required") return false;
   if (board.status === "completed") return true;
   if (board.status !== "draining" || reservations.some(item => item.status === "reserved" || item.status === "bound")) return false;
@@ -192,6 +182,35 @@ export class SwarmStore {
   private readonly listeners = new Set<Listener>();
   private disposed = false;
   private pruneCursor = 0;
+  private claimDirectorySeen = false;
+
+  // The sibling survives removal of swarm-v1 itself. Record each known Root before
+  // its first publication so a torn creation or a missing snapshot fails closed.
+  private async claimDirectory() {
+    const fence = this.directory + ".claims-v1";
+    const entries = await opendir(fence).catch(error => {
+      if (isMissing(error)) return null;
+      throw error;
+    });
+    const known: string[] = [];
+    if (entries) {
+      for await (const entry of entries) {
+        if (!entry.isDirectory()) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+        known.push(entry.name);
+      }
+    } else {
+      if (this.claimDirectorySeen) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      await mkdir(fence, { recursive: true, mode: 0o700 });
+    }
+    const handle = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    const info = await handle.stat({ bigint: true }).finally(() => handle.close());
+    const identity = "v1-" + info.dev + "-" + info.ino;
+    if (!info.isDirectory() || (known.length && !known.includes(identity))) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+    if (!known.length) await mkdir(join(fence, identity), { recursive: true, mode: 0o700 });
+    this.claimDirectorySeen = true;
+    return { fence, identity, known };
+  }
 
   constructor(options: SwarmStoreOptions = {}) {
     const home = options.paseoHome ?? process.env.PASEO_HOME ?? join(homedir(), ".paseo");
@@ -214,6 +233,10 @@ export class SwarmStore {
 
   listLoadedRoots() {
     return [...this.roots.values()];
+  }
+
+  isRootLockHeld() {
+    return !!this.lock.getStore()?.active;
   }
 
   private cacheRoot(key: string, state: SwarmRootRuntimeState) {
@@ -291,21 +314,36 @@ export class SwarmStore {
 
   /** Index recovery reads cold Roots too. A missing or quarantined holder must fence new claims. */
   async readClaimRoots(server: string) {
-    const names = await readdir(this.directory).catch(error => {
-      if (isMissing(error)) return [];
-      throw error;
-    });
     const roots: SwarmPersistedRootState[] = [];
-    for (const name of names) {
-      if (/^[a-f0-9]{32}\.json\.corrupt$/.test(name)) return { complete: false, roots };
-      if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
-      const state = await readSnapshot(join(this.directory, name));
-      if (!state || state === "corrupt" || fileName(state.serverId, state.rootCommanderId) !== name) {
-        return { complete: false, roots };
+    const claimRoots: WorkspaceClaimRoot[] = [];
+    const incomplete = { complete: false, roots, claimRoots, version: undefined };
+    try {
+      const { fence, known, identity } = await this.claimDirectory();
+      const names = new Set(await readdir(this.directory));
+      for (const entry of known) {
+        if (entry !== identity && (!/^[a-f0-9]{32}\.json$/.test(entry) || !names.has(entry))) return incomplete;
       }
-      if (state.serverId === server && state.board.status !== "completed") roots.push(state);
+      for (const [name, state] of this.roots) {
+        if (state.serverId === server && (!names.has(name) || state.corrupted)) return incomplete;
+      }
+      for (const name of names) {
+        if (/^[a-f0-9]{32}\.json\.corrupt$/.test(name)) return incomplete;
+        if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
+        const state = await readSnapshot(join(this.directory, name));
+        if (!state || state === "corrupt" || fileName(state.serverId, state.rootCommanderId) !== name) return incomplete;
+        if (!known.includes(name)) await mkdir(join(fence, name), { recursive: true, mode: 0o700 });
+        if (state.serverId === server && (state.board.status !== "completed" ||
+            state.board.returnedWorktrees?.length || hasPendingSwarmRuntimeWork(state))) {
+          roots.push(state);
+          claimRoots.push(projectWorkspaceClaimRoot(state));
+        }
+      }
+    } catch {
+      return incomplete;
     }
-    return { complete: true, roots };
+    const version = createHash("sha256").update(JSON.stringify(claimRoots.sort((a, b) =>
+      a.rootCommanderId.localeCompare(b.rootCommanderId)))).digest("hex");
+    return { complete: true, roots, claimRoots, version };
   }
 
   private enqueue<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
@@ -391,7 +429,7 @@ export class SwarmStore {
     this.cacheRoot(key, state);
     const { serverId, rootCommanderId, runId, generation, revision, status } = state.board;
     const event = Object.freeze({ serverId, rootCommanderId, runId, generation, revision, status,
-      reason, updatedAtMs: state.updatedAtMs, ...(reason === "watchdog" && { journalOnly: true as const }) });
+      reason, updatedAtMs: state.updatedAtMs, ...((reason === "watchdog" || reason === "peer_wake") && { journalOnly: true as const }) });
     this.lock.exit(() => {
       for (const listener of this.listeners) {
         void Promise.resolve().then(() => {
@@ -402,10 +440,63 @@ export class SwarmStore {
     return { ok: true, state };
   }
 
+  // The claim sentinel is separate from snapshot enumeration. Retain only a
+  // decimal high-water mark, keyed by the existing server/Root filename.
+  private async generationFloor(key: string) {
+    const { fence, identity } = await this.claimDirectory();
+    const directory = join(fence, identity);
+    const path = join(directory, key + ".generation");
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+      if (isMissing(error)) return null;
+      throw error;
+    });
+    if (!file) return { directory, path, floor: 0 };
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.size > 16) throw new InvalidSwarmSnapshotError("Invalid generation floor");
+      const raw = await file.readFile("utf8");
+      const floor = Number(raw);
+      if (!Number.isSafeInteger(floor) || floor < 1 || raw !== String(floor)) {
+        throw new InvalidSwarmSnapshotError("Invalid generation floor");
+      }
+      return { directory, path, floor };
+    } finally {
+      await file.close();
+    }
+  }
+
+  /** Called under the Root queue both for plan/brief drafts and their final CAS. */
+  async nextRunGeneration(server: string, root: string, previous: SwarmRootRuntimeState | null) {
+    const { floor } = await this.generationFloor(fileName(server, root));
+    return Math.max(floor, previous?.runGeneration ?? 0) + 1;
+  }
+
+  private async retainGeneration(key: string, generation: number) {
+    const { directory, path, floor } = await this.generationFloor(key);
+    if (floor >= generation) return;
+    const tmp = join(directory, "." + randomUUID() + ".tmp");
+    try {
+      const file = await open(tmp, "wx", 0o600);
+      try {
+        await file.writeFile(String(generation));
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(tmp, path);
+      if (process.platform !== "win32") {
+        const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        await parent.sync().finally(() => parent.close());
+      }
+    } finally {
+      await unlink(tmp).catch(() => {});
+    }
+  }
+
   private async writeSnapshot(path: string, json: string, shouldCommit?: () => boolean): Promise<boolean> {
     const tmp = join(this.directory, "." + randomUUID() + ".tmp");
     try {
-      await mkdir(this.directory, { recursive: true, mode: 0o700 });
+      const { fence } = await this.claimDirectory();
       if (process.platform !== "win32") {
         const directory = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
         try {
@@ -414,9 +505,30 @@ export class SwarmStore {
           await directory.close();
         }
       }
-      await writeFile(tmp, json, { mode: 0o600, flag: "wx" });
+      const file = await open(tmp, "wx", 0o600);
+      try {
+        await file.writeFile(json);
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       if (shouldCommit && !shouldCommit()) return false;
-      await rename(tmp, path);
+      const marker = join(fence, basename(path));
+      const added = await mkdir(marker, { recursive: true, mode: 0o700 });
+      try {
+        await rename(tmp, path);
+      } catch (error) {
+        if (added) await rmdir(marker).catch(() => {});
+        throw error;
+      }
+      // A directory sync can be unsupported (EPERM/EINVAL). The rename is
+      // already committed, so never report a pre-commit failure past this point.
+      const parent = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+        .catch(() => null);
+      if (parent) {
+        await parent.sync().catch(() => {});
+        await parent.close().catch(() => {});
+      }
       return true;
     } finally {
       await unlink(tmp).catch(() => {});
@@ -427,6 +539,17 @@ export class SwarmStore {
     key: string, candidate: SwarmPersistedRootState, reconciled: boolean, reason: Reason,
     shouldCommit?: () => boolean, beforePublish?: () => void, context?: SwarmRootPatch["context"],
   ): Promise<SwarmStoreResult> {
+    const privateState = swarmPrivateFields(candidate);
+    if (Object.keys(privateState).length) {
+      try {
+        const trimmed = pruneSwarmRuntimePrivateState(privateState);
+        candidate = { ...candidate };
+        for (const key of Object.keys(swarmRuntimePrivateFields) as (keyof SwarmRuntimePrivateState)[]) delete candidate[key];
+        Object.assign(candidate, trimmed);
+      } catch (error) {
+        return { ok: false, code: error instanceof RangeError ? "SNAPSHOT_TOO_LARGE" : "INVALID_SNAPSHOT" };
+      }
+    }
     if (reason !== "watchdog") {
       // Derive from the last publication, including for compensating restores.
       try {
@@ -496,7 +619,7 @@ export class SwarmStore {
 
   getOrCreateRun(
     serverId: string, rootCommanderId: string, configGeneration: string,
-    options: { newRun?: boolean; initial?: Pick<SwarmPersistedRootState, "board" | "reservations"> } = {},
+    options: { newRun?: boolean; initial?: SwarmInitialRoot } = {},
   ): Promise<SwarmStoreResult> {
     return this.startRun(serverId, rootCommanderId, configGeneration, options.newRun ? "new" : "ensure", undefined, options.initial);
   }
@@ -507,7 +630,7 @@ export class SwarmStore {
 
   private startRun(
     serverId: string, rootCommanderId: string, configGeneration: string, mode: "ensure" | "new" | "reset",
-    receipt?: LifecycleReceipt, initial?: Pick<SwarmPersistedRootState, "board" | "reservations">,
+    receipt?: LifecycleReceipt, initial?: SwarmInitialRoot,
   ): Promise<SwarmStoreResult> {
     const key = fileName(serverId, rootCommanderId);
     return this.enqueue<SwarmStoreResult>(key, async () => {
@@ -519,8 +642,10 @@ export class SwarmStore {
           return { ok: true, state: prev };
         }
       }
+      if (prev && hasPendingSwarmRuntimeWork(prev)) return { ok: false, code: "INVALID_TRANSITION" };
       const nowMs = Math.max(this.now(), prev?.updatedAtMs ?? 0);
-      const runGeneration = (prev?.runGeneration ?? 0) + 1;
+      const runGeneration = await this.nextRunGeneration(serverId, rootCommanderId, prev).catch(() => null);
+      if (!runGeneration) return { ok: false, code: "WRITE_FAILED" };
       if (initial) {
         if (initial.board.generation !== runGeneration || initial.board.status !== "active" ||
             initial.board.runId === prev?.board.runId) return { ok: false, code: "VERSION_CONFLICT" };
@@ -588,8 +713,9 @@ export class SwarmStore {
       const patch = mutate(state);
       const board = patch?.board ?? state.board;
       const reservations = patch?.reservations ?? state.reservations;
+      const extensions = swarmPrivateFields(patch ?? {});
       if (board === state.board && reservations === state.reservations && !patch?.markReconciled &&
-          !patch?.context?.explicitEvents?.length) return { ok: true, state };
+          !patch?.context?.explicitEvents?.length && !Object.keys(extensions).length) return { ok: true, state };
       if (board.runId !== state.board.runId || board.revision < state.board.revision
         || board.createdAtMs !== state.board.createdAtMs || board.updatedAtMs < state.board.updatedAtMs) {
         return { ok: false, code: "VERSION_CONFLICT" };
@@ -603,9 +729,10 @@ export class SwarmStore {
       }
       const { reconciled, corrupted, ...persisted } = state;
       return this.commit(key, {
-        ...persisted, board, reservations: [...reservations],
+        ...persisted, ...extensions, board, reservations: [...reservations],
         updatedAtMs: Math.max(state.updatedAtMs, board.updatedAtMs, this.now()),
-      }, reconciled || !!patch?.markReconciled, board === state.board ? "capacity" : "board",
+      }, reconciled || !!patch?.markReconciled, board !== state.board ? "board" :
+        patch?.context?.explicitEvents?.some(event => event.kind === "peer_wake") ? "peer_wake" : "capacity",
       patch?.shouldCommit, patch?.beforePublish, patch?.context);
     }, expected);
   }
@@ -630,7 +757,24 @@ export class SwarmStore {
   ): Promise<SwarmStoreResult> {
     return this.updateRoot(serverId, rootCommanderId, (key, state) => {
       if (state.board.status === status) return { ok: true, state };
-      if (status === "completed" && state.board.returnedWorktrees?.length) return { ok: false, code: "INVALID_TRANSITION" };
+      // Once draining starts no ordinary notification can be sent. Preserve
+      // all unresolved host receipts, including initial dispatch handoffs.
+      const retired = {
+        // An accepted first message has no unresolved host effect. Draining
+        // prevents any new claim. Retire the unclaimed assignment on close.
+        ...(status === "completed" && state.board.status === "draining" && state.dispatchJobs && {
+          dispatchJobs: state.dispatchJobs.map(job => job.phase === "queued"
+            ? { ...job, phase: "cancelled" as const, phaseUpdatedAtMs: Math.max(this.now(), job.phaseUpdatedAtMs) } : job),
+        }),
+        ...(state.pendingNotifications && { pendingNotifications: [] }),
+        ...(state.criticalAlerts && { criticalAlerts: [] }),
+        ...(state.deliveryState && { deliveryState: Object.fromEntries(Object.entries(state.deliveryState)
+          .map(([key, cursor]) => [key, cursor.inFlightMessageId ? cursor : { ...cursor, retryCount: 0, nextRetryAtMs: null }])) }),
+      };
+      if (status === "completed" && (state.board.returnedWorktrees?.length ||
+          hasPendingSwarmRuntimeWork({ ...state, ...retired }))) {
+        return { ok: false, code: "INVALID_TRANSITION" };
+      }
       const { runId, generation } = state.board;
       const nowMs = Math.max(this.now(), state.updatedAtMs);
       const actor = { serverId, rootCommanderId, runId, generation, agentId: rootCommanderId, roleId: "commander", bound: true };
@@ -647,7 +791,7 @@ export class SwarmStore {
       const { reconciled, corrupted, ...persisted } = state;
       const reservations = status === "completed" ? [] : state.reservations;
       return this.commit(key, {
-        ...persisted, board: withReceipt(board, receipt), reservations, updatedAtMs: nowMs,
+        ...persisted, ...retired, board: withReceipt(board, receipt), reservations, updatedAtMs: nowMs,
       }, reconciled, "lifecycle");
     });
   }
@@ -672,7 +816,9 @@ export class SwarmStore {
         // Take workspace gates before the Root queue and recheck the candidate under both locks.
         const remove = () => this.serialize(name, async () => {
           if (!isDeepStrictEqual(await readSnapshot(path), candidate)) return { ok: false };
+          await this.retainGeneration(name, candidate.runGeneration);
           await unlink(path);
+          await rmdir(join(this.directory + ".claims-v1", name)).catch(() => {});
           this.roots.delete(name);
           this.pendingBriefs.delete(name);
           removed++;

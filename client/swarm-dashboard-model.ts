@@ -4,9 +4,15 @@ import type {
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmContractSummary,
+  WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import type { SwarmBriefSummary } from "../shared/swarm-brief.ts";
+import type {
+  SwarmDeliveryStatus,
+  SwarmEvent,
+  SwarmWakeReason,
+} from "../shared/swarm-events.ts";
 import { classifySwarmTaskGroup, type SwarmTaskGroupKey } from "./swarm-task-model.ts";
 
 export const SWARM_DASHBOARD_TABS = [
@@ -358,6 +364,26 @@ function hasSameCursorBoardDrift(
 }
 
 /**
+ * Defense-in-depth for cross-generation transitions: when the locally held board
+ * is already in terminal `completed` state and an update announces a DIFFERENT
+ * `runId` that is actively running (`active` or `draining`), never discard it as
+ * an older generation even if a legacy server restarted generations at 1 after
+ * 24h snapshot cleanup.
+ */
+export function isNewActiveRunAfterCompletedBoard(
+  currentBoard: WorkspaceSwarmBoardSummary | null,
+  event: Pick<SwarmUpdatesEvent, "runId" | "status">,
+): boolean {
+  return (
+    currentBoard !== null &&
+    currentBoard.status === "completed" &&
+    event.runId !== null &&
+    event.runId !== currentBoard.runId &&
+    (event.status === "active" || event.status === "draining")
+  );
+}
+
+/**
  * Classifies an incoming `team.swarm_updates` event (including `reason: "sync"`
  * handshakes emitted on subscribe and Paseo 0.22.4 transparent reconnect) against
  * the currently held board and consumed cursor.
@@ -381,6 +407,13 @@ export function classifySwarmUpdateEvent(
       return "ignore";
     }
     return "full_refresh";
+  }
+  if (
+    event.runId !== null &&
+    event.generation < currentBoard.generation &&
+    !isNewActiveRunAfterCompletedBoard(currentBoard, event)
+  ) {
+    return "ignore";
   }
   if (event.requiresFullRefresh === true) {
     return "full_refresh";
@@ -422,6 +455,9 @@ export function classifySwarmUpdateEvent(
       )
         ? "incremental"
         : "ignore";
+    }
+    if (event.reason === "peer_wake") {
+      return "incremental";
     }
     return hasSameCursorBoardDrift(
       currentBoard,
@@ -467,10 +503,12 @@ export function applySwarmChangesToBoard(
   }
 
   const currentSeq = currentBoard.eventSeq ?? 0;
+  const pageMaxSeq = getMaxEventSeq(delta.events);
+  const incomingMaxSeq = Math.max(delta.eventSeq, pageMaxSeq);
   if (delta.revision < currentBoard.revision) {
     return currentBoard;
   }
-  if (delta.revision === currentBoard.revision && delta.eventSeq < currentSeq) {
+  if (delta.revision === currentBoard.revision && incomingMaxSeq < currentSeq) {
     return currentBoard;
   }
 
@@ -494,7 +532,6 @@ export function applySwarmChangesToBoard(
   }
 
   const nextStatus = deriveRunStatusFromDelta(currentBoard.status, delta);
-  const pageMaxSeq = getMaxEventSeq(delta.events);
   const appliedSeq = delta.hasMore
     ? Math.max(currentSeq, delta.nextAfterSeq, pageMaxSeq)
     : Math.max(currentSeq, delta.nextAfterSeq, delta.eventSeq, pageMaxSeq);
@@ -542,4 +579,425 @@ function deriveRunStatusFromDelta(
     }
   }
   return currentStatus;
+}
+
+export const PEER_WAKE_REASON_LABEL_KEYS: Readonly<
+  Record<
+    SwarmWakeReason,
+    | "events.wakeReason.mention"
+    | "events.wakeReason.contract"
+    | "events.wakeReason.dependency"
+    | "events.wakeReason.completion"
+    | "events.wakeReason.blocker"
+    | "events.wakeReason.stall"
+  >
+> = {
+  mention: "events.wakeReason.mention",
+  contract: "events.wakeReason.contract",
+  dependency: "events.wakeReason.dependency",
+  completion: "events.wakeReason.completion",
+  blocker: "events.wakeReason.blocker",
+  stall: "events.wakeReason.stall",
+};
+
+export const PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS: Readonly<
+  Record<
+    SwarmDeliveryStatus,
+    | "events.deliveryStatus.queued"
+    | "events.deliveryStatus.deferred"
+    | "events.deliveryStatus.failed"
+    | "events.deliveryStatus.suppressed"
+  >
+> = {
+  queued: "events.deliveryStatus.queued",
+  deferred: "events.deliveryStatus.deferred",
+  failed: "events.deliveryStatus.failed",
+  suppressed: "events.deliveryStatus.suppressed",
+};
+
+export const SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS: Readonly<
+  Record<
+    WorkspaceSwarmMessageSummary["kind"],
+    | "collaboration.messageKind.finding"
+    | "collaboration.messageKind.contract"
+    | "collaboration.messageKind.mention"
+    | "collaboration.messageKind.evidence"
+    | "collaboration.messageKind.blocker"
+  >
+> = {
+  finding: "collaboration.messageKind.finding",
+  contract: "collaboration.messageKind.contract",
+  mention: "collaboration.messageKind.mention",
+  evidence: "collaboration.messageKind.evidence",
+  blocker: "collaboration.messageKind.blocker",
+};
+
+export interface PeerWakeDisplayModel {
+  readonly sourceLabel: string | null;
+  readonly targetLabel: string | null;
+  readonly wakeReason: SwarmWakeReason | null;
+  readonly deliveryStatus: SwarmDeliveryStatus | null;
+  readonly count: number | null;
+  readonly fromSeq: number | null;
+  readonly throughSeq: number | null;
+  readonly hasSeqRange: boolean;
+  readonly summary: string | null;
+}
+
+function formatShortAgentIdTag(agentId: string): string {
+  return agentId.length <= 16
+    ? agentId
+    : `${agentId.slice(0, 6)}…${agentId.slice(-4)}`;
+}
+
+function buildDistinctIdFragments(
+  ids: readonly string[],
+): ReadonlyMap<string, string> {
+  const uniqueIds = [...new Set(ids)];
+  const result = new Map<string, string>();
+  if (uniqueIds.length <= 1) {
+    for (const id of uniqueIds) {
+      result.set(id, formatShortAgentIdTag(id));
+    }
+    return result;
+  }
+
+  // First try compact head…tail tags if all unique.
+  const shortTags = new Map<string, string>();
+  const shortCounts = new Map<string, number>();
+  for (const id of uniqueIds) {
+    const tag = formatShortAgentIdTag(id);
+    shortTags.set(id, tag);
+    shortCounts.set(tag, (shortCounts.get(tag) ?? 0) + 1);
+  }
+  if ([...shortCounts.values()].every((count) => count === 1)) {
+    return shortTags;
+  }
+
+  // Find longest common prefix across the colliding group to pick a compact
+  // distinguishing slice around the first differing character, falling back to
+  // full IDs whenever compact slices would still collide or IDs are already concise.
+  let prefixLen = uniqueIds[0]!.length;
+  for (let i = 1; i < uniqueIds.length; i += 1) {
+    const candidate = uniqueIds[i]!;
+    let j = 0;
+    const limit = Math.min(prefixLen, candidate.length);
+    while (j < limit && uniqueIds[0]![j] === candidate[j]) {
+      j += 1;
+    }
+    prefixLen = j;
+  }
+
+  const fragmentCounts = new Map<string, number>();
+  const fragments = new Map<string, string>();
+  for (const id of uniqueIds) {
+    let frag: string;
+    if (id.length <= 28) {
+      frag = id;
+    } else {
+      const start = Math.max(0, prefixLen - 2);
+      const end = Math.min(id.length, prefixLen + 10);
+      const lead = start > 0 ? "…" : "";
+      const tail = end < id.length ? "…" : "";
+      frag = `${lead}${id.slice(start, end)}${tail}`;
+    }
+    fragments.set(id, frag);
+    fragmentCounts.set(frag, (fragmentCounts.get(frag) ?? 0) + 1);
+  }
+
+  for (const id of uniqueIds) {
+    const frag = fragments.get(id)!;
+    result.set(id, (fragmentCounts.get(frag) ?? 0) === 1 ? frag : id);
+  }
+  return result;
+}
+
+/**
+ * Ensures no two distinct agent IDs share the same display label in a lookup map
+ * (e.g., when long agent IDs collide under the `prefix…suffix` short tag).
+ */
+export function deduplicateSwarmAgentLabelMap(
+  rawMap: ReadonlyMap<string, string>,
+): ReadonlyMap<string, string> {
+  const byLabel = new Map<string, string[]>();
+  for (const [agentId, label] of rawMap) {
+    const bucket = byLabel.get(label);
+    if (bucket) {
+      bucket.push(agentId);
+    } else {
+      byLabel.set(label, [agentId]);
+    }
+  }
+  let hasCollision = false;
+  for (const ids of byLabel.values()) {
+    if (ids.length > 1) {
+      hasCollision = true;
+      break;
+    }
+  }
+  if (!hasCollision) {
+    return rawMap;
+  }
+
+  const next = new Map<string, string>(rawMap);
+  for (const [label, ids] of byLabel) {
+    if (ids.length <= 1) continue;
+    const distinctTags = buildDistinctIdFragments(ids);
+    for (const id of ids) {
+      const shortTag = formatShortAgentIdTag(id);
+      const suffix = ` · ${shortTag}`;
+      const base = label.endsWith(suffix)
+        ? label.slice(0, -suffix.length)
+        : label;
+      const tag = distinctTags.get(id) ?? id;
+      next.set(id, `${base} · ${tag}`);
+    }
+  }
+
+  // Final safety pass: if replacing a colliding label accidentally matched an
+  // existing unrelated entry, fall back to full agentId for any remaining pair.
+  const verifyByLabel = new Map<string, string[]>();
+  for (const [agentId, label] of next) {
+    const bucket = verifyByLabel.get(label);
+    if (bucket) {
+      bucket.push(agentId);
+    } else {
+      verifyByLabel.set(label, [agentId]);
+    }
+  }
+  for (const [label, ids] of verifyByLabel) {
+    if (ids.length <= 1) continue;
+    for (const id of ids) {
+      next.set(id, `${label} (${id})`);
+    }
+  }
+  return next;
+}
+
+/**
+ * Builds the deduplicated `agentId -> display label` map for the full-width
+ * Swarm Dashboard from board participants and loaded journal events.
+ */
+export function buildSwarmDashboardAgentLabelMap(
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+  events: readonly SwarmEvent[] = [],
+): ReadonlyMap<string, string> {
+  const map = new Map<string, string>();
+  if (!board) return map;
+  const register = (id: string | null | undefined, role?: string | null) => {
+    const trimmedId = id?.trim();
+    if (!trimmedId || map.has(trimmedId)) return;
+    const trimmedRole = role?.trim();
+    map.set(
+      trimmedId,
+      trimmedRole
+        ? `${trimmedRole} · ${formatShortAgentIdTag(trimmedId)}`
+        : trimmedId,
+    );
+  };
+  for (const task of board.tasks) {
+    register(task.ownerAgentId, task.ownerRoleId ?? task.roleId);
+  }
+  for (const claim of board.fileClaims ?? []) {
+    register(claim.ownerAgentId, claim.ownerRoleId);
+  }
+  for (const msg of board.recentMessages) {
+    register(msg.fromAgentId, msg.fromRoleId);
+    register(msg.toAgentId, msg.toRoleId);
+  }
+  for (const ev of events) {
+    register(ev.actorAgentId, ev.actorRoleId);
+    register(ev.targetAgentId, ev.targetRoleId);
+  }
+  return deduplicateSwarmAgentLabelMap(map);
+}
+
+function disambiguateDistinctEndpointLabels(params: {
+  readonly firstId: string | null;
+  readonly secondId: string | null;
+  readonly firstLabel: string | null;
+  readonly secondLabel: string | null;
+}): readonly [string | null, string | null] {
+  const { firstId, secondId, firstLabel, secondLabel } = params;
+  if (
+    !firstId ||
+    !secondId ||
+    firstId === secondId ||
+    !firstLabel ||
+    !secondLabel ||
+    firstLabel !== secondLabel
+  ) {
+    return [firstLabel, secondLabel];
+  }
+  const distinctTags = buildDistinctIdFragments([firstId, secondId]);
+  const firstTag = distinctTags.get(firstId) ?? firstId;
+  const secondTag = distinctTags.get(secondId) ?? secondId;
+  const firstShortSuffix = ` · ${formatShortAgentIdTag(firstId)}`;
+  const secondShortSuffix = ` · ${formatShortAgentIdTag(secondId)}`;
+  if (
+    firstLabel.endsWith(firstShortSuffix) &&
+    secondLabel.endsWith(secondShortSuffix)
+  ) {
+    const firstBase = firstLabel.slice(0, -firstShortSuffix.length);
+    const secondBase = secondLabel.slice(0, -secondShortSuffix.length);
+    const candA = `${firstBase} · ${firstTag}`;
+    const candB = `${secondBase} · ${secondTag}`;
+    if (candA !== candB) {
+      return [candA, candB];
+    }
+  }
+  return [`${firstLabel} (${firstTag})`, `${secondLabel} (${secondTag})`];
+}
+
+function resolveDirectedParticipantLabel(params: {
+  readonly agentId?: string | null;
+  readonly roleId?: string | null;
+  readonly agentLabelById?: ReadonlyMap<string, string>;
+  readonly disambiguateWithAgentId?: boolean;
+}): string | null {
+  const agentId = params.agentId?.trim() || null;
+  const roleId = params.roleId?.trim() || null;
+  if (agentId) {
+    const mapped = params.agentLabelById?.get(agentId)?.trim() || null;
+    if (mapped) {
+      return mapped;
+    }
+    if (roleId) {
+      return params.disambiguateWithAgentId ? `${roleId} (${agentId})` : roleId;
+    }
+    return agentId;
+  }
+  return roleId;
+}
+
+export function buildPeerWakeDisplayModel(
+  event: SwarmEvent,
+  agentLabelById?: ReadonlyMap<string, string>,
+): PeerWakeDisplayModel | null {
+  if (event.kind !== "peer_wake") {
+    return null;
+  }
+  const actorAgentId = event.actorAgentId?.trim() || null;
+  const targetAgentId = event.targetAgentId?.trim() || null;
+  const actorRoleId = event.actorRoleId?.trim() || null;
+  const targetRoleId = event.targetRoleId?.trim() || null;
+  const sameRoleDistinctAgents = Boolean(
+    actorRoleId &&
+      targetRoleId &&
+      actorRoleId === targetRoleId &&
+      actorAgentId &&
+      targetAgentId &&
+      actorAgentId !== targetAgentId,
+  );
+  const rawSourceLabel = resolveDirectedParticipantLabel({
+    agentId: actorAgentId,
+    roleId: actorRoleId,
+    agentLabelById,
+    disambiguateWithAgentId: sameRoleDistinctAgents,
+  });
+  const rawTargetLabel = resolveDirectedParticipantLabel({
+    agentId: targetAgentId,
+    roleId: targetRoleId,
+    agentLabelById,
+    disambiguateWithAgentId: sameRoleDistinctAgents,
+  });
+  const [sourceLabel, targetLabel] = disambiguateDistinctEndpointLabels({
+    firstId: actorAgentId,
+    secondId: targetAgentId,
+    firstLabel: rawSourceLabel,
+    secondLabel: rawTargetLabel,
+  });
+  const fromSeq = typeof event.fromSeq === "number" ? event.fromSeq : null;
+  const throughSeq =
+    typeof event.throughSeq === "number" ? event.throughSeq : null;
+  const count =
+    typeof event.count === "number" && event.count > 0 ? event.count : null;
+  return {
+    sourceLabel,
+    targetLabel,
+    wakeReason: event.wakeReason ?? null,
+    deliveryStatus: event.deliveryStatus ?? null,
+    count,
+    fromSeq,
+    throughSeq,
+    hasSeqRange:
+      fromSeq !== null && throughSeq !== null && throughSeq >= fromSeq,
+    summary: event.summary ?? null,
+  };
+}
+
+export interface SwarmCollaborationMessageRoute {
+  readonly fromLabel: string;
+  readonly toDirectLabel: string | null;
+  readonly directedTaskId: string | null;
+  readonly sourceTaskId: string | null;
+  readonly isBroadcast: boolean;
+  readonly isBlocker: boolean;
+}
+
+export function formatSwarmCollaborationMessageRoute(
+  msg: WorkspaceSwarmMessageSummary,
+  agentLabelById?: ReadonlyMap<string, string>,
+): SwarmCollaborationMessageRoute {
+  const fromAgentId = msg.fromAgentId?.trim() || null;
+  const toAgentId = msg.toAgentId?.trim() || null;
+  const fromRoleId = msg.fromRoleId?.trim() || null;
+  const toRoleId = msg.toRoleId?.trim() || null;
+  const sameRoleDistinctAgents = Boolean(
+    fromRoleId &&
+      toRoleId &&
+      fromRoleId === toRoleId &&
+      fromAgentId &&
+      toAgentId &&
+      fromAgentId !== toAgentId,
+  );
+  const rawFromLabel =
+    resolveDirectedParticipantLabel({
+      agentId: fromAgentId,
+      roleId: fromRoleId,
+      agentLabelById,
+      disambiguateWithAgentId: sameRoleDistinctAgents,
+    }) ??
+    msg.fromRoleId ??
+    msg.fromAgentId;
+  const rawToDirectLabel = resolveDirectedParticipantLabel({
+    agentId: toAgentId,
+    roleId: toRoleId,
+    agentLabelById,
+    disambiguateWithAgentId: sameRoleDistinctAgents,
+  });
+  const [resolvedFromLabel, toDirectLabel] = disambiguateDistinctEndpointLabels(
+    {
+      firstId: fromAgentId,
+      secondId: toAgentId,
+      firstLabel: rawFromLabel,
+      secondLabel: rawToDirectLabel,
+    },
+  );
+  const fromLabel = resolvedFromLabel ?? rawFromLabel;
+  const directedTaskId = msg.toTaskId?.trim() || null;
+  const sourceTaskId = msg.taskId?.trim() || null;
+  return {
+    fromLabel,
+    toDirectLabel,
+    directedTaskId,
+    sourceTaskId,
+    isBroadcast: toDirectLabel === null && directedTaskId === null,
+    isBlocker: msg.kind === "blocker",
+  };
+}
+
+export function formatSwarmMessageRouteText(
+  route: SwarmCollaborationMessageRoute,
+  labels: {
+    readonly toTaskTarget: (taskId: string) => string;
+    readonly broadcast: string;
+  },
+): string {
+  const target = route.toDirectLabel
+    ? route.toDirectLabel
+    : route.directedTaskId
+      ? labels.toTaskTarget(route.directedTaskId)
+      : labels.broadcast;
+  return `${route.fromLabel} → ${target}`;
 }

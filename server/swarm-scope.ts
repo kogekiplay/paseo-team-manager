@@ -197,6 +197,7 @@ export interface ResolveLiveSwarmContextInput {
   scanResult?: SwarmHostScanResult;
   /** Runtime discovery distinguishes failed lookups from missing members. Standalone scope checks deny both as orphans. */
   reportRefreshFailures?: boolean;
+  normalizeBindings?: (serverId: string, rootCommanderId: string, directory: Map<string, SwarmHostAgentRecord>) => Promise<void>;
   nowMs?: number;
   knownRunId?: string | null;
   authorizedLeadAgentIds?: ReadonlySet<string>;
@@ -365,6 +366,17 @@ export async function resolveLiveSwarmContext(
 
   const swarm = resolveSwarmModeState(settings.swarmMode, input.nowMs);
   const scope = { localServerId, maxDepth: swarm.maxDepth, authorizedLeadAgentIds };
+  if (input.normalizeBindings) {
+    let ancestor = directory.get(actorAgentId);
+    for (let depth = 0; ancestor && depth <= 2; depth++) {
+      const identity = resolveSessionIdentity(ancestor);
+      if (identity.isCommander) {
+        await input.normalizeBindings(localServerId, ancestor.id, directory);
+        break;
+      }
+      ancestor = identity.parentAgentId ? directory.get(identity.parentAgentId) : undefined;
+    }
+  }
   const resolution = resolveSwarmMemberRoot({ ...scope, agentId: actorAgentId, agentsById: directory, knownRunId });
   if (!resolution.ok) return fail(resolution.reason);
   const { rootCommanderId } = resolution;

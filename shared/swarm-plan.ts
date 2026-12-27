@@ -7,9 +7,39 @@ export const MAX_SWARM_PLAN_BATCH = 12;
 export const DEFAULT_LEAD_MAX_HELPERS = 3;
 export const SWARM_HANDOFF_MAX_CHARS = 1500;
 export const MAX_AGENT_TITLE_CHARS = 60;
+export const SWARM_TICKET_LABEL_KEY = "ptm_swarm";
+export const SWARM_DISPATCH_PHASES = [
+  "staged", "provisioning", "workspace_ready", "creating", "bound", "queued", "started",
+  "waiting_dependency", "manual", "failed", "outcome_unknown", "cancelled",
+] as const;
+export type SwarmDispatchPhase = typeof SWARM_DISPATCH_PHASES[number];
+
+export interface SwarmDispatchResultItem {
+  taskId: string;
+  attempt: number;
+  state: SwarmDispatchPhase;
+  workspaceId?: string;
+  branchName?: string;
+  agentId?: string;
+  roleId: string;
+  mode: "auto" | "manual";
+  errorCode?: string;
+  hint?: string;
+}
+
+// Structural check only. The host issues the random value and stores only its digest.
+export function isValidSwarmTicket(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{22,256}$/.test(value);
+}
+
+const encoder = new TextEncoder();
+export function swarmUtf8ByteLength(text: string): number {
+  return encoder.encode(text).byteLength;
+}
 
 export function detectSensitiveSwarmSecret(text: string): boolean {
-  return /authorization["']?\s*[:=]|\bbearer\s+\S|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(text)
+  return /\bptm_swarm["']?\s*[:=]|\b(?:swarm[_-]?)?ticket(?:Digest)?["']?\s*[:=]\s*["']?[A-Za-z0-9_-]{22,}/i.test(text)
+    || /authorization["']?\s*[:=]|\bbearer\s+\S|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(text)
     || /\b(?:sk-|AIza|ghp_|gho_|xoxb-|AKIA)[\w-]+/.test(text)
     || /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@?#]*:[^\s/@?#]+@/i.test(text)
     || /(?:^|\s)["']?(?:--(?:proxy-)?user(?:=|["']?\s+)|-[uU](?:=|["']?\s+)?)(?:"[^"\r\n:]*:[^"\r\n]+"|'[^'\r\n:]*:[^'\r\n]+'|[^\s:'"]*:[^\s]+)/.test(text)
@@ -32,6 +62,16 @@ export function isSafeSwarmPublicId(text: string): boolean {
 
 export function isSafeSwarmPublicText(text: string): boolean {
   return !/nonce/i.test(text) && isSafeSwarmPublicId(text);
+}
+
+export function sanitizeSwarmPublicSummary(text: string, maxChars = 240): string {
+  const line = text.replace(/[\r\n\t]+/g, " ").trim();
+  if (detectSensitiveSwarmSecret(text) || !isSafeSwarmPublicText(line) ||
+      /\b(?:ptm_swarm|ticketDigest|providerOptions|sdkOptions|process\.env|stackTrace|diff --git)\b/i.test(line) ||
+      /\b\w*Error:|(?:^|\s)at \S+ \(.+:\d+:\d+\)|\b(?:stack|env|ticket|toolInput|rawInput|rawError)["']?\s*[:=]/i.test(line)) {
+    return "[REDACTED]";
+  }
+  return sanitizeSwarmText(line, maxChars);
 }
 
 export function sanitizeSwarmHint(text: string): string | undefined {
@@ -60,6 +100,7 @@ export interface SwarmPlanTaskSpec {
   claimScopes?: readonly string[];
   resources?: readonly string[];
   isolation?: "inherit" | "worktree";
+  existingWorkspaceId?: string;
   baseRef?: string;
   branchName?: string;
   allowLeadSpawn?: boolean;
@@ -76,7 +117,7 @@ export interface SwarmPlanSlice extends Pick<SwarmPlanTaskSpec, "writePaths" | "
   scope: string;
 }
 
-export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "title" | "goal"> {
+export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "title" | "goal" | "existingWorkspaceId"> {
   count: number;
   titlePrefix: string;
   goalTemplate: string;
@@ -84,6 +125,7 @@ export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "tit
 }
 
 export interface SwarmPlanExtensions {
+  autoDispatch?: boolean;
   runId?: string;
   generation?: number;
   brief?: string;
@@ -97,7 +139,7 @@ export type SwarmPlanInput = SwarmPlanExtensions & (
   | { fanout: SwarmPlanFanout; tasks?: never }
 );
 
-type OptionalTaskFields = "baseRef" | "branchName" | "claimScopes";
+type OptionalTaskFields = "baseRef" | "branchName" | "claimScopes" | "existingWorkspaceId";
 export type ExpandedSwarmTask = Required<Omit<SwarmPlanTaskSpec, OptionalTaskFields>>
   & Pick<SwarmPlanTaskSpec, OptionalTaskFields>;
 
@@ -125,6 +167,7 @@ function checkBatchSize(count: number) {
 }
 
 function expandFanout(fanout: SwarmPlanFanout): SwarmPlanTaskSpec[] {
+  if ("existingWorkspaceId" in fanout) throw new TypeError("existingWorkspaceId requires an explicit task");
   const { count, slices, titlePrefix, goalTemplate, ...common } = fanout;
   checkBatchSize(count);
   if (!Array.isArray(slices) || slices.length !== count) throw new RangeError("slices.length must equal count");
@@ -170,6 +213,18 @@ function defaultTaskId(roleId: string, title: string, goal: string, paths: strin
   return `${roleId}-${(hash >>> 0).toString(36)}`;
 }
 
+export function validSwarmWorkspaceTargets(tasks: readonly Pick<SwarmPlanTaskSpec, "existingWorkspaceId" | "isolation">[]): boolean {
+  const used = new Set<string>();
+  for (const { existingWorkspaceId, isolation } of tasks) {
+    if (existingWorkspaceId === undefined) continue;
+    if (isolation !== "worktree" || typeof existingWorkspaceId !== "string") return false;
+    const id = existingWorkspaceId.trim();
+    if (!id || id.length > 256 || /\s/.test(id) || !isSafeSwarmPublicId(id) || used.has(id)) return false;
+    used.add(id);
+  }
+  return true;
+}
+
 export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[] {
   if ((input.tasks === undefined) === (input.fanout === undefined)) {
     throw new TypeError("Provide exactly one of tasks or fanout");
@@ -177,6 +232,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
   const tasks = input.tasks === undefined ? expandFanout(input.fanout) : input.tasks;
   if (!Array.isArray(tasks)) throw new TypeError("tasks must be an array");
   checkBatchSize(tasks.length);
+  if (!validSwarmWorkspaceTargets(tasks)) throw new TypeError("Invalid or duplicate existingWorkspaceId");
   const ids = new Set<string>();
   return Array.from(tasks, (spec: SwarmPlanTaskSpec) => {
     const roleId = TeamMemberSchema.shape.roleId.parse(spec.roleId);
@@ -195,6 +251,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
     if (typeof allowLeadSpawn !== "boolean") throw new TypeError("allowLeadSpawn must be boolean");
     return {
       taskId, roleId, title, goal, writePaths, resources, isolation, allowLeadSpawn,
+      ...(spec.existingWorkspaceId && { existingWorkspaceId: spec.existingWorkspaceId.trim() }),
       ...(claimScopes && { claimScopes }),
       ...(spec.baseRef !== undefined && { baseRef: requiredText(spec.baseRef, "baseRef") }),
       ...(spec.branchName !== undefined && { branchName: requiredText(spec.branchName, "branchName") }),
@@ -351,7 +408,7 @@ export function swarmWritePathsConflict(
   return globsOverlap(left.split("/"), right.split("/"), "**", patterns || leftType === "file", patterns || rightType === "file");
 }
 
-export interface SwarmConflictTask extends Pick<SwarmPlanTaskSpec, "writePaths" | "resources" | "isolation" | "branchName"> {
+export interface SwarmConflictTask extends Pick<SwarmPlanTaskSpec, "writePaths" | "resources" | "isolation" | "branchName" | "existingWorkspaceId"> {
   taskId: string;
   workspaceId?: string | null;
 }
@@ -370,7 +427,9 @@ function resourceKey(value: string): string {
 }
 
 function sameWorkspace(a: SwarmConflictTask, b: SwarmConflictTask): boolean {
-  if (a.workspaceId && b.workspaceId) return a.workspaceId === b.workspaceId;
+  const left = a.existingWorkspaceId ?? a.workspaceId;
+  const right = b.existingWorkspaceId ?? b.workspaceId;
+  if (left && right) return left === right;
   if (a.isolation === "worktree" || b.isolation === "worktree") {
     return !!a.branchName && a.branchName === b.branchName;
   }
@@ -552,6 +611,8 @@ export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
     ...task, parentTaskId: input.parentTaskId, feedback: input.feedback, brief: input.brief,
   });
   const workspaceId = input.workspaceId?.trim();
+  if (task.existingWorkspaceId !== undefined && (task.isolation !== "worktree" ||
+      workspaceId !== task.existingWorkspaceId || input.reuseAgentId !== undefined)) return reject("worktree-required");
   const target = { ...identity, ok: true as const };
   if (input.reuseAgentId !== undefined) {
     if (task.isolation === "worktree" && !workspaceId) return reject("worktree-required");

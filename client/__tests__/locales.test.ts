@@ -1062,7 +1062,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.ok((zhCN.get("slash.invalidArgs") ?? "").includes("dashboard"));
   });
 
-  it("enforces v0.18.1 OVERVIEW.md and OVERVIEW.zh-CN.md coverage and marketplace compliance", () => {
+  it("enforces v0.19.0 OVERVIEW.md and OVERVIEW.zh-CN.md coverage and marketplace compliance", () => {
     const repoRoot = path.resolve(CURRENT_DIR, "..", "..");
     const enOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8");
     const zhOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.zh-CN.md"), "utf8");
@@ -1086,8 +1086,18 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "OVERVIEW.zh-CN.md must not contain install commands",
     );
 
-    // Core v0.18.1 feature coverage in English overview
-    assert.match(enOverview, /v0\.18\.1/);
+    // Core v0.19.0 feature coverage in English overview
+    assert.match(enOverview, /v0\.19\.0/);
+    assert.match(enOverview, /@getpaseo\/plugin`\s+0\.22\.3/);
+    assert.match(enOverview, /four focused tabs/i);
+    assert.match(enOverview, /Swarm Concurrency/);
+    assert.match(enOverview, /autoDispatch/);
+    assert.match(enOverview, /existingWorkspaceId/);
+    assert.match(enOverview, /workspace\.manage/);
+    assert.match(enOverview, /ptm_swarm/);
+    assert.match(enOverview, /Doorbell/);
+    assert.match(enOverview, /peerWake/);
+    assert.match(enOverview, /Stall Detector/);
     assert.match(enOverview, /clickable task dependencies/i);
     assert.match(enOverview, /one-click assignee/i);
     assert.match(enOverview, /Swarm Dashboard/);
@@ -1098,8 +1108,18 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.match(enOverview, /AI Team Planner/);
     assert.match(enOverview, /zero extra API billing/i);
 
-    // Core v0.18.1 feature coverage in Chinese overview
-    assert.match(zhOverview, /v0\.18\.1/);
+    // Core v0.19.0 feature coverage in Chinese overview
+    assert.match(zhOverview, /v0\.19\.0/);
+    assert.match(zhOverview, /@getpaseo\/plugin`\s+0\.22\.3/);
+    assert.match(zhOverview, /四个聚焦分页/);
+    assert.match(zhOverview, /Swarm 并发/);
+    assert.match(zhOverview, /autoDispatch/);
+    assert.match(zhOverview, /existingWorkspaceId/);
+    assert.match(zhOverview, /workspace\.manage/);
+    assert.match(zhOverview, /ptm_swarm/);
+    assert.match(zhOverview, /Doorbell/);
+    assert.match(zhOverview, /peerWake/);
+    assert.match(zhOverview, /停滞检测器/);
     assert.match(zhOverview, /可点击任务依赖/);
     assert.match(zhOverview, /负责人一键跳转/);
     assert.match(zhOverview, /Swarm 仪表盘/);
@@ -1187,7 +1207,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
   });
 
-  it("interpolates all 48 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+  it("interpolates all 53 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
     const swarmEnRaw = JSON.parse(
       fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
     ) as Record<string, unknown>;
@@ -1273,6 +1293,16 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
           return "frontend";
         case "agent":
           return "agent-9";
+        case "source":
+          return "backend";
+        case "target":
+          return "frontend";
+        case "reason":
+          return "Contract update";
+        case "fromSeq":
+          return 12;
+        case "throughSeq":
+          return 15;
         default:
           return `val_${name}`;
       }
@@ -1284,8 +1314,8 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
       assert.equal(
         interpolatedKeys.length,
-        48,
-        "Expected all 48 interpolated swarm locale keys to be covered",
+        53,
+        "Expected all 53 interpolated swarm locale keys to be covered",
       );
 
       for (const locale of ["en", "zh-CN"] as const) {
@@ -1493,6 +1523,220 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.equal(
         tSwarm("en", "badge.a11yDraining", { drainingRuns: 2 }),
         "Team Swarm: 2 draining runs",
+      );
+
+      // Wave 2C peer_wake & toTaskId spot-checks (distinguishing queued from read!)
+      assert.equal(
+        tSwarm("zh-CN", "events.deliveryStatus.queued"),
+        "已入队（待唤醒）",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "events.deliveryStatus.queued").includes("已读"),
+        false,
+      );
+      assert.equal(
+        tSwarm("en", "events.deliveryStatus.queued"),
+        "Queued (pending wake)",
+      );
+      assert.equal(
+        /\bread\b/i.test(tSwarm("en", "events.deliveryStatus.queued")),
+        false,
+      );
+      assert.equal(
+        tSwarm("zh-CN", "events.peerWakeRoute", {
+          source: "backend",
+          target: "frontend",
+          reason: "契约更新",
+        }),
+        "backend → frontend · 契约更新",
+      );
+      assert.equal(
+        tSwarm("en", "events.peerWakeRoute", {
+          source: "backend",
+          target: "frontend",
+          reason: "Contract update",
+        }),
+        "backend → frontend · Contract update",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "collaboration.messageToTaskBadge", { taskId: "T-7" }),
+        "定向任务 T-7",
+      );
+      assert.equal(
+        tSwarm("en", "collaboration.messageToTaskBadge", { taskId: "T-7" }),
+        "To task T-7",
+      );
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("includes all v0.19.0 Wave 1C 4-tab settings, offline provider toggle, and safety accordion keys with clean interpolation", () => {
+    const wave1cKeys = [
+      "settings.tabs.swarm",
+      "settings.tabs.swarmBadgeActive",
+      "settings.tabs.swarmBadgeExpired",
+      "settings.tabs.swarmBadgeOff",
+      "settings.overview.openSwarmTabA11y",
+      "settings.swarm.showOfflineProvidersAction",
+      "settings.swarm.hideOfflineProvidersAction",
+      "settings.swarm.advancedNotesTitle",
+      "settings.swarm.advancedNotesSummary",
+    ];
+    for (const key of wave1cKeys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+      assert.equal(
+        enVal.includes("—"),
+        false,
+        `en.json key "${key}" must not contain em-dash`,
+      );
+    }
+
+    const mainBundle = defineTranslations({
+      resources: {
+        en: enRaw as Record<string, never>,
+        "zh-CN": zhRaw as Record<string, never>,
+      },
+    });
+    let activeLocale = "en";
+    const listeners = new Set<() => void>();
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => activeLocale,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    });
+
+    const tMain = (
+      locale: "en" | "zh-CN",
+      key: string,
+      opts?: Record<string, string | number>,
+    ): string => {
+      activeLocale = locale;
+      for (const listener of listeners) listener();
+      return (
+        runtime.t as (
+          messages: typeof mainBundle,
+          k: string,
+          o?: Record<string, string | number>,
+        ) => string
+      )(mainBundle, key, opts);
+    };
+
+    try {
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.showOfflineProvidersAction", { count: 8 }),
+        "显示 8 个离线提供商",
+      );
+      assert.equal(
+        tMain("en", "settings.swarm.showOfflineProvidersAction", { count: 8 }),
+        "Show 8 offline provider(s)",
+      );
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.hideOfflineProvidersAction", { count: 8 }),
+        "收起 8 个离线提供商",
+      );
+      assert.equal(
+        tMain("en", "settings.swarm.hideOfflineProvidersAction", { count: 8 }),
+        "Hide 8 offline provider(s)",
+      );
+
+      // Wave 2C + Fix Wave 4B + Fix Wave 5B keys in main locale bundles (autoDispatch, launch policy, peerWake, blocker, toTaskBadge)
+      const wave2cMainKeys = [
+        "settings.swarm.autoDispatchLabel",
+        "settings.swarm.autoDispatchShortHint",
+        "settings.swarm.autoDispatchHint",
+        "settings.swarm.autoDispatchPolicyTitle",
+        "settings.swarm.autoDispatchPolicyBody",
+        "settings.swarm.autoDispatchStatusUnverifiedTitle",
+        "settings.swarm.autoDispatchStatusUnverifiedBody",
+        "settings.swarm.autoDispatchStatusVerifiedTitle",
+        "settings.swarm.autoDispatchStatusVerifiedBody",
+        "settings.swarm.autoDispatchStatusFallbackTitle",
+        "settings.swarm.autoDispatchFallbackUnauthorizedBody",
+        "settings.swarm.autoDispatchFallbackReasonBody",
+        "settings.swarm.autoDispatchStatusRejectedTitle",
+        "settings.swarm.autoDispatchRejectedReasonBody",
+        "settings.swarm.peerWakeLabel",
+        "settings.swarm.peerWakeShortHint",
+        "settings.swarm.peerWakeHint",
+        "panel.swarm.messageKinds.blocker",
+        "panel.swarm.toTaskBadge",
+      ];
+      for (const key of wave2cMainKeys) {
+        const enVal = en.get(key);
+        const zhVal = zhCN.get(key);
+        assert.ok(enVal && enVal.trim().length > 0, `Missing en.json key: ${key}`);
+        assert.ok(zhVal && zhVal.trim().length > 0, `Missing zh-CN.json key: ${key}`);
+        assert.equal(enVal.includes("—"), false, `en.json key "${key}" must not contain em-dash`);
+      }
+      // R1-3-P1-2 + R2-3-P1-2: autoDispatch hints truthfully document launch policy checks,
+      // workspace.manage proof, and ptm_swarm manual fallback / policy rejection
+      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /workspace\.manage/);
+      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /ptm_swarm/);
+      assert.match(en.get("settings.swarm.autoDispatchHint") ?? "", /permission ceiling/i);
+      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /workspace\.manage/);
+      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /ptm_swarm/);
+      assert.match(zhCN.get("settings.swarm.autoDispatchHint") ?? "", /权限上限/);
+      assert.equal(
+        tMain("en", "settings.swarm.autoDispatchFallbackReasonBody", {
+          reason: "PERMISSION_CEILING",
+        }).includes("PERMISSION_CEILING"),
+        true,
+      );
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.autoDispatchFallbackReasonBody", {
+          reason: "PERMISSION_CEILING",
+        }).includes("PERMISSION_CEILING"),
+        true,
+      );
+      assert.equal(
+        tMain("en", "settings.swarm.autoDispatchRejectedReasonBody", {
+          reason: "MODE_CEILING_EXCEEDED",
+        }).includes("MODE_CEILING_EXCEEDED"),
+        true,
+      );
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.autoDispatchRejectedReasonBody", {
+          reason: "MODE_CEILING_EXCEEDED",
+        }).includes("MODE_CEILING_EXCEEDED"),
+        true,
+      );
+
+      // R3-3-P1-2: OVERVIEW.md & OVERVIEW.zh-CN.md lead paragraph (line 1), Swarm section (line 37),
+      // and Capabilities summary (line 68) consistently distinguish direct rejection (MODE_CEILING_EXCEEDED)
+      // from fallback-eligible ptm_swarm manual dispatch, with zero em-dash and zero install commands.
+      const repoRoot = path.resolve(LOCALES_DIR, "..", "..");
+      const overviewEnLines = fs
+        .readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8")
+        .split("\n");
+      const overviewZhLines = fs
+        .readFileSync(path.join(repoRoot, "OVERVIEW.zh-CN.md"), "utf8")
+        .split("\n");
+      for (const idx of [0, 36, 67]) {
+        const enLine = overviewEnLines[idx] ?? "";
+        const zhLine = overviewZhLines[idx] ?? "";
+        assert.match(enLine, /MODE_CEILING_EXCEEDED/);
+        assert.match(enLine, /workspace\.manage/);
+        assert.match(enLine, /ptm_swarm/);
+        assert.equal(enLine.includes("—"), false, `OVERVIEW.md line ${idx + 1} must not contain em-dash`);
+        assert.match(zhLine, /MODE_CEILING_EXCEEDED/);
+        assert.match(zhLine, /workspace\.manage/);
+        assert.match(zhLine, /ptm_swarm/);
+      }
+      assert.equal(
+        tMain("zh-CN", "panel.swarm.toTaskBadge", { taskId: "task-9" }),
+        "定向任务 task-9",
+      );
+      assert.equal(
+        tMain("en", "panel.swarm.toTaskBadge", { taskId: "task-9" }),
+        "To task task-9",
       );
     } finally {
       runtime.dispose();

@@ -82,6 +82,9 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
       }),
     },
   };
+  // This fixture exercises the v0.18 six-label protocol on an existing active window.
+  delete env.settings.swarmMode.autoDispatch;
+  delete env.settings.swarmMode.peerWake;
   const rows: Row[] = [root];
   const branches = new Map<string, string>();
   const paseo = { workspaces: { ref: (id: string) => ({
@@ -112,7 +115,7 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
     const { labels } = dispatch.createAgentParams;
     assert.equal(Object.hasOwn(dispatch.createAgentParams, "metadata"), false);
     const authorized = await runtime.authorizeCreateBefore(paseo, {
-      config: { provider: "codex", cwd: directory }, metadata: { ...labels }, parentAgentId, workspaceId,
+      config: { provider: "codex", cwd: patch.cwd ?? directory }, metadata: { ...labels }, parentAgentId, workspaceId,
     });
     assert.ok(authorized.metadata?.[SWARM_METADATA_KEYS.createNonce], "create.before must consume a valid ticket");
     const agent: Row = {
@@ -2109,15 +2112,17 @@ for (const failure of ["foreign parent", "unavailable"]) {
     const [bad, good] = success(await dispatch({ operationId: "trees", tasks: [
       { ...task, taskId: "bad", isolation: "worktree" }, { ...task, taskId: "good", isolation: "worktree" },
     ] })).dispatches;
+    const separateTree = await mkdtemp(join(tmpdir(), "verified-tree-"));
+    t.after(() => rm(separateTree, { recursive: true, force: true }));
     const worker = await attach(bad, "untrusted", root.id, { workspaceId: "bad-tree" });
     t.mock.method(paseo.workspaces, "ref", (id: string) => ({
       refresh: async () => {
         if (id === "bad-tree" && failure === "unavailable") throw new Error("unavailable");
-        return { id, workspaceDirectory: directory, branch: branches.get(id), workspaceKind: "worktree",
+        return { id, workspaceDirectory: id === "good-tree" ? separateTree : directory, branch: branches.get(id), workspaceKind: "worktree",
           parentWorkspaceId: id === "bad-tree" ? "foreign" : root.workspaceId };
       },
     }));
-    await attach(good, "verified", root.id, { workspaceId: "good-tree" });
+    await attach(good, "verified", root.id, { workspaceId: "good-tree", cwd: separateTree });
     const open = { ...nativeOpen(bad, worker.id), metadata: worker.metadata, workspaceId: "bad-tree", cwd: directory };
     assert.deepEqual(await runtime.authorizeOpenBefore(paseo, open, openContext), { authorized: false });
     success(await board({ action: "read" }));

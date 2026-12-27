@@ -173,10 +173,10 @@ export function formatSwarmModeInstructions(
 export function formatSwarmCollabGuidance(swarm: ResolvedSwarmModeState): string {
   if (!swarm.active) return "";
   const dispatch = swarm.maxDepth === 2
-    ? "需再拆分可开allowLeadSpawn，Lead直派≤3个Helper，两级共享Root总池。"
+    ? "开启allowLeadSpawn后Lead直派≤3个Helper，两级共享Root总池。"
     : "仅指挥直属派发，禁Lead再派发。";
-  return "多片/多角度并行优先用team_swarm_plan申请原子预留、冲突隔离及无null的原生create_agent参数。" +
-    "team_swarm_board增量同步任务/契约/定向消息。" + dispatch;
+  return "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。" +
+    "team_swarm_board同步任务/契约/定向推送，免回执。" + dispatch;
 }
 
 export function buildCommanderPrompt({
@@ -292,7 +292,9 @@ export function buildCommanderPrompt({
     "2. 按注入名册，勿查list_profiles。派发/复用前查`team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤上限。超额等回调，忙时禁派无关任务。",
     "3. 优先复用同提供方/模型/工作区idle，每实例每批≤1项。in-sync优先，update-in-place空闲先update_agent，replace-provider按需新建交接摘要，接管后归档旧会话，勿1:1克隆。用户选权限模式。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree。",
     `4. 只读共享并行。共享写须文件白名单互斥且构建/依赖/提交无冲突，禁子并发git commit或装依赖。冲突（含测试锁/方案竞争）${worktreeIsolation}，基线baseBranch。指挥审查合入。`,
-    "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。忙时勿连发steer，目标作废或止损用interrupt。",
+    swarmMode?.active
+      ? "5. 同批派发后结束本轮等回调。原生挂接默认订阅，禁重复订阅、反向订阅和轮询。忙时勿连发steer，目标作废或止损用interrupt。"
+      : "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。忙时勿连发steer，目标作废或止损用interrupt。",
     "6. 按名册主备，禁擅用池外高成本模型。" +
       (swarmMode?.active ? "以最新 team_get_roster 为准。无 Swarm 横幅时，" : "") +
       "单指挥fable、astra（6.0–6.2/未知版）合计并行≤1，用户本轮点名或gpt-6.3-astra起按角色上限。",
@@ -359,13 +361,17 @@ export function buildSubagentRolePrompt({
     "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
     "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
     canSpawnHelpers
-      ? "- 直派≤3个Helper并订阅后，先结束本轮等回调，收齐后再汇总并提交父任务，免回执。"
-      : "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
-    "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。",
+      ? "- 直派≤3个Helper，仅按非空dispatches手动执行。先结束本轮等回调，收齐后再汇总并提交父任务，免回执。"
+      : swarmContext?.active
+        ? "- 完成后输出最终汇报并结束本轮，免回执。"
+        : "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
+    swarmContext?.active
+      ? "- 定向推送免回执，勿反向订阅。需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。"
+      : "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。",
   ];
   if (swarmContext?.active) {
     if (canSpawnHelpers) {
-      lines.push("- team_swarm_board同步任务/契约。拆分用team_swarm_plan+原生create_agent。");
+      lines.push("- team_swarm_board同步任务/契约。优先team_swarm_plan，直派勿重复创建或订阅。");
     } else if (swarmContext.roleKind === "helper") {
       lines.push("- team_swarm_board 更新所领任务，向父 Lead 汇报，严禁再派发子智能体。");
     } else {

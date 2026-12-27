@@ -68,10 +68,11 @@ test("Commander appends one bounded collaboration line after the original Swarm 
     assert.deepEqual(section.split("\n"), ["### Swarm 并行模式", banner, guidance]);
     assert.ok(("### Swarm 并行模式\n" + banner).length <= 240);
     assert.ok(guidance.length <= 140);
-    assert.match(guidance, /多片\/多角度并行优先用team_swarm_plan.*原子预留.*冲突隔离.*无null.*原生create_agent参数/);
-    assert.match(guidance, /team_swarm_board增量同步任务\/契约\/定向消息/);
+    assert.match(guidance, /优先用team_swarm_plan.*原子预留.*服务端直派后勿重复创建或订阅.*仅按非空dispatches手动执行/);
+    assert.match(guidance, /team_swarm_board同步任务\/契约\/定向推送，免回执/);
+    assert.doesNotMatch(prompt, /复用先subscribe_agent/);
     if (maxDepth === 2) {
-      assert.match(guidance, /需再拆分.*allowLeadSpawn.*Lead直派≤3个Helper.*两级共享Root总池/);
+      assert.match(guidance, /allowLeadSpawn.*Lead直派≤3个Helper.*两级共享Root总池/);
     } else {
       assert.match(guidance, /仅指挥直属派发.*禁Lead再派发/);
       assert.doesNotMatch(guidance, /allowLeadSpawn|Helper/);
@@ -127,9 +128,9 @@ function activeBackend(context: Omit<SwarmContext, "active">, lineBudget: number
 
 test("an authorized Lead ends its dispatch turn before waiting for all Helper callbacks and submitting the parent", () => {
   const lead = activeBackend({ roleKind: "lead", maxDepth: 2, allowLeadSpawn: true }, 62);
-  assert.match(lead, /直派≤3个Helper并订阅后.*先结束本轮等回调.*收齐后再汇总并提交父任务.*免回执/);
+  assert.match(lead, /直派≤3个Helper.*先结束本轮等回调.*收齐后再汇总并提交父任务.*免回执/);
   assert.doesNotMatch(lead, /等其收尾后汇报并结束本轮/);
-  assert.match(lead, /team_swarm_board同步任务\/契约.*拆分用team_swarm_plan\+原生create_agent。$/);
+  assert.match(lead, /team_swarm_board同步任务\/契约.*优先team_swarm_plan.*直派勿重复创建或订阅。$/);
 });
 
 test("workers and Leads without both depth and permission can only report progress, contracts and blockers", () => {

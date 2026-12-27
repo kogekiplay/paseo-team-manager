@@ -13,6 +13,7 @@ import type {
 } from "../../shared/contracts.ts";
 import {
   extractLatestContiguousEvents,
+  filterSwarmEvents,
   SwarmActivityController,
   type SwarmActivityTransport,
 } from "../swarm-activity-store.ts";
@@ -1037,5 +1038,1002 @@ describe("SwarmActivityController (v0.18.0 Fix Wave 5B regressions)", () => {
     assert.equal(ctrl.getSnapshot().nextBeforeSeq, 101);
 
     ctrl.dispose();
+  });
+
+  it("v0.19.0 Wave 2C: processes same-revision peer_wake eventSeq advances across live push, incremental sync, and full-load stale protection", async () => {
+    let pushHandler: ((event: SwarmUpdatesEvent) => void) | null = null;
+    let scheduledFlush: (() => void) | null = null;
+    let resolveStaleDetail: ((value: SwarmBoardDetailOutput) => void) | null =
+      null;
+    let hangNextDetail = false;
+    let peerWakeEmitted = false;
+
+    const initialBoard = makeBoard({ revision: 5, eventSeq: 5 });
+    const baseEvents: SwarmEvent[] = [
+      makeEvent(4, { revision: 4 }),
+      makeEvent(5, { revision: 5 }),
+    ];
+    const peerWakeSeq6: SwarmEvent = {
+      seq: 6,
+      revision: 5,
+      atMs: 1_700_000_006_000,
+      kind: "peer_wake",
+      actorAgentId: "agent-be-1",
+      actorRoleId: "backend",
+      targetAgentId: "agent-fe-1",
+      targetRoleId: "frontend",
+      taskId: "t-1",
+      wakeReason: "contract",
+      deliveryStatus: "queued",
+      fromSeq: 5,
+      throughSeq: 5,
+      count: 1,
+      summary: "Contract api-v2 updated",
+    };
+
+    const transport: SwarmActivityTransport = {
+      async getBoardDetail(): Promise<SwarmBoardDetailOutput> {
+        if (!hangNextDetail) {
+          return { ok: true, found: true, board: initialBoard };
+        }
+        // Stale full-load intentionally hangs and returns a stale rev=5, seq=5 snapshot
+        return new Promise<SwarmBoardDetailOutput>((resolve) => {
+          resolveStaleDetail = resolve;
+        });
+      },
+      async getEvents(): Promise<SwarmEventsOutput> {
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 5,
+          eventSeq: 5,
+          evictedThroughSeq: 0,
+          events: baseEvents,
+          nextAfterSeq: 5,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges(input: SwarmChangesInput): Promise<SwarmChangesOutput> {
+        if (peerWakeEmitted && input.afterSeq === 5) {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 6,
+            evictedThroughSeq: 0,
+            events: [peerWakeSeq6],
+            nextAfterSeq: 6,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: ["events"],
+          };
+        }
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 5,
+          eventSeq: peerWakeEmitted ? 6 : 5,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: peerWakeEmitted ? 6 : 5,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: [],
+        };
+      },
+      subscribeUpdates(_input, onEvent) {
+        pushHandler = onEvent;
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    };
+
+    const ctrl = new SwarmActivityController({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      transport,
+      timers: {
+        setTimeout: (fn) => {
+          scheduledFlush = fn;
+          return 1 as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: () => {
+          scheduledFlush = null;
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().board?.revision, 5);
+    assert.equal(ctrl.getSnapshot().consumedSeq, 5);
+    assert.equal(ctrl.getSnapshot().events.length, 2);
+
+    // 1. Live peer_wake push with SAME revision=5, NEW eventSeq=6
+    peerWakeEmitted = true;
+    assert.ok(pushHandler);
+    (pushHandler as (ev: SwarmUpdatesEvent) => void)({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      eventSeq: 6,
+      evictedThroughSeq: 0,
+      changedSections: ["events"],
+      status: "active",
+      reason: "peer_wake",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 5,
+      totalReserved: 0,
+      updatedAtMs: 1_700_000_006_000,
+    });
+    assert.ok(scheduledFlush, "peer_wake at same revision must schedule incremental flush");
+    (scheduledFlush as () => void)();
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().board?.revision, 5);
+    assert.equal(ctrl.getSnapshot().board?.eventSeq, 6);
+    assert.equal(ctrl.getSnapshot().consumedSeq, 6);
+    assert.equal(ctrl.getSnapshot().latestEventSeq, 6);
+    assert.equal(ctrl.getSnapshot().events.length, 3);
+    assert.equal(ctrl.getSnapshot().events.at(-1)?.kind, "peer_wake");
+
+    // 2. Filtering by kind: "peer_wake" isolates the event cleanly
+    ctrl.setFilter({ kind: "peer_wake" });
+    assert.equal(ctrl.getSnapshot().filteredEvents.length, 1);
+    assert.equal(ctrl.getSnapshot().filteredEvents[0]?.seq, 6);
+
+    // 3. Stale full-load returning rev=5, eventSeq=5 MUST NOT regress consumedSeq or drop peer_wake
+    hangNextDetail = true;
+    const staleRefreshPromise = ctrl.refreshFull();
+    await flushMicrotasks();
+    assert.ok(resolveStaleDetail);
+    (resolveStaleDetail as (v: SwarmBoardDetailOutput) => void)({
+      ok: true,
+      found: true,
+      board: makeBoard({ revision: 5, eventSeq: 5 }),
+    });
+    await staleRefreshPromise;
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().consumedSeq, 6);
+    assert.equal(ctrl.getSnapshot().board?.eventSeq, 6);
+    assert.equal(ctrl.getSnapshot().events.some((e) => e.seq === 6), true);
+    ctrl.dispose();
+  });
+
+  it("R1-3-P1-1: self-heals same-revision peer_wake across all 3 transient failure paths and exposes degraded state on backoff exhaustion", async () => {
+    const peerWakeSeq6: SwarmEvent = {
+      seq: 6,
+      revision: 5,
+      atMs: 1_700_000_006_000,
+      kind: "peer_wake",
+      actorAgentId: "agent-be-1",
+      actorRoleId: "backend",
+      targetAgentId: "agent-be-2",
+      targetRoleId: "backend",
+      wakeReason: "blocker",
+      deliveryStatus: "queued",
+      fromSeq: 5,
+      throughSeq: 5,
+      count: 1,
+      summary: "Wake peer on blocker",
+    };
+
+    const makePeerWakePush = (seq: number): SwarmUpdatesEvent => ({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      eventSeq: seq,
+      evictedThroughSeq: 0,
+      changedSections: ["events"],
+      status: "active",
+      reason: "peer_wake",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 5,
+      totalReserved: 0,
+      updatedAtMs: 1_700_000_006_000,
+    });
+
+    const createHarness = (catchupRetryDelaysMs = [250, 500]) => {
+      let pushHandler: ((ev: SwarmUpdatesEvent) => void) | null = null;
+      let nextTimerId = 1;
+      const timers = new Map<number, { fn: () => void; ms: number }>();
+      let detailBehavior: "seq5" | "seq6" | "fail" = "seq5";
+      let changesBehavior: "seq5" | "seq6" | "fail" | "needs_resync" = "seq5";
+
+      const transport: SwarmActivityTransport = {
+        async getBoardDetail(): Promise<SwarmBoardDetailOutput> {
+          if (detailBehavior === "fail") {
+            throw new Error("transient board detail failure");
+          }
+          const seq = detailBehavior === "seq6" ? 6 : 5;
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: 5, eventSeq: seq }),
+          };
+        },
+        async getEvents(): Promise<SwarmEventsOutput> {
+          if (detailBehavior === "fail") {
+            throw new Error("transient getEvents failure");
+          }
+          const has6 = detailBehavior === "seq6";
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: has6 ? 6 : 5,
+            evictedThroughSeq: 0,
+            events: has6
+              ? [makeEvent(5), peerWakeSeq6]
+              : [makeEvent(5)],
+            nextAfterSeq: has6 ? 6 : 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges(input: SwarmChangesInput): Promise<SwarmChangesOutput> {
+          if (changesBehavior === "fail") {
+            throw new Error("transient getChanges failure");
+          }
+          if (changesBehavior === "needs_resync") {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 5,
+              eventSeq: 6,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: input.afterSeq,
+              hasMore: false,
+              needsResync: true,
+              tasks: [],
+              changedSections: [],
+            };
+          }
+          const has6 = changesBehavior === "seq6" && input.afterSeq < 6;
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: has6 ? 6 : 5,
+            evictedThroughSeq: 0,
+            events: has6 ? [peerWakeSeq6] : [],
+            nextAfterSeq: has6 ? 6 : 5,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: has6 ? ["events"] : [],
+          };
+        },
+        subscribeUpdates(_input, onEvent) {
+          pushHandler = onEvent;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+      };
+
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        transport,
+        coalesceDelayMs: 100,
+        catchupRetryDelaysMs,
+        timers: {
+          setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          },
+          clearTimeout: (handle) => {
+            timers.delete(handle as unknown as number);
+          },
+        },
+      });
+
+      const fireNextTimer = () => {
+        const entry = timers.entries().next().value as
+          | [number, { fn: () => void; ms: number }]
+          | undefined;
+        assert.ok(entry, "Expected a scheduled timer");
+        timers.delete(entry[0]);
+        entry[1].fn();
+        return entry[1].ms;
+      };
+
+      return {
+        ctrl,
+        timers,
+        fireNextTimer,
+        push: (ev: SwarmUpdatesEvent) => pushHandler!(ev),
+        setDetailBehavior: (b: "seq5" | "seq6" | "fail") => {
+          detailBehavior = b;
+        },
+        setChangesBehavior: (b: "seq5" | "seq6" | "fail" | "needs_resync") => {
+          changesBehavior = b;
+        },
+      };
+    };
+
+    // Path (a): connected, eventSeq 5 -> 6 push, incremental getChanges fails, then self-heals on retry
+    {
+      const h = createHarness();
+      h.ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(h.ctrl.getSnapshot().subscriptionState, "connected");
+
+      h.setChangesBehavior("fail");
+      h.push(makePeerWakePush(6));
+      assert.equal(h.ctrl.getSnapshot().latestEventSeq, 6);
+      assert.equal(h.fireNextTimer(), 100); // coalesce flush triggers getChanges -> fails
+      await flushMicrotasks();
+
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(h.ctrl.getSnapshot().latestEventSeq, 6);
+      assert.notEqual(h.ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(h.timers.size, 1, "Path (a) must schedule bounded retry");
+
+      h.setChangesBehavior("seq6");
+      assert.equal(h.fireNextTimer(), 250);
+      await flushMicrotasks();
+
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 6);
+      assert.equal(h.ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(h.ctrl.getSnapshot().subscribed, true);
+      assert.equal(h.ctrl.getSnapshot().error, null);
+      assert.equal(h.ctrl.getSnapshot().events.at(-1)?.kind, "peer_wake");
+      h.ctrl.dispose();
+    }
+
+    // Path (b): connected, eventSeq 5 -> 6 push, manual refreshFull cancels pending incremental and fails, then self-heals
+    {
+      const h = createHarness();
+      h.ctrl.setVisible(true);
+      await flushMicrotasks();
+
+      h.push(makePeerWakePush(6));
+      assert.equal(h.timers.size, 1, "coalesce timer armed");
+
+      h.setDetailBehavior("fail");
+      h.setChangesBehavior("seq6");
+      await h.ctrl.refreshFull();
+      await flushMicrotasks();
+
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(h.ctrl.getSnapshot().latestEventSeq, 6);
+      assert.notEqual(h.ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(h.timers.size, 1, "Path (b) must retain announced seq=6 and schedule retry");
+
+      assert.equal(h.fireNextTimer(), 250);
+      await flushMicrotasks();
+
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 6);
+      assert.equal(h.ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(h.ctrl.getSnapshot().events.at(-1)?.kind, "peer_wake");
+      h.ctrl.dispose();
+    }
+
+    // Path (c): connected, eventSeq 5 -> 6 push, getChanges returns needsResync, full load fails, then self-heals on full retry
+    {
+      const h = createHarness();
+      h.ctrl.setVisible(true);
+      await flushMicrotasks();
+
+      h.setChangesBehavior("needs_resync");
+      h.setDetailBehavior("fail");
+      h.push(makePeerWakePush(6));
+      assert.equal(h.fireNextTimer(), 100);
+      await flushMicrotasks();
+
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(h.ctrl.getSnapshot().needsResync, true);
+      assert.notEqual(h.ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(h.timers.size, 1, "Path (c) must schedule bounded full retry");
+
+      h.setDetailBehavior("seq6");
+      assert.equal(h.fireNextTimer(), 250);
+      await flushMicrotasks();
+
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 6);
+      assert.equal(h.ctrl.getSnapshot().needsResync, false);
+      assert.equal(h.ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(h.ctrl.getSnapshot().events.at(-1)?.kind, "peer_wake");
+      h.ctrl.dispose();
+    }
+
+    // Backoff exhaustion: surfaces degraded needsResync + subscribed=false instead of reporting connected
+    {
+      const h = createHarness([250]);
+      h.ctrl.setVisible(true);
+      await flushMicrotasks();
+
+      h.setChangesBehavior("fail");
+      h.push(makePeerWakePush(6));
+      assert.equal(h.fireNextTimer(), 100);
+      await flushMicrotasks();
+      assert.equal(h.timers.size, 1);
+
+      // Exhaust single retry
+      assert.equal(h.fireNextTimer(), 250);
+      await flushMicrotasks();
+
+      assert.equal(h.timers.size, 0, "no further retries after backoff exhaustion");
+      assert.equal(h.ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(h.ctrl.getSnapshot().latestEventSeq, 6);
+      assert.equal(h.ctrl.getSnapshot().needsResync, true);
+      assert.equal(h.ctrl.getSnapshot().subscribed, false);
+      assert.ok(h.ctrl.getSnapshot().error);
+      h.ctrl.dispose();
+    }
+  });
+
+  it("R1-3-P2-3: filterSwarmEvents matches both source taskId and directed toTaskId while handling legacy events without toTaskId", () => {
+    const legacyEvent = makeEvent(1, {
+      kind: "message_posted",
+      taskId: "task-A",
+      messageId: "m-legacy",
+    });
+    const directedBlocker = {
+      ...makeEvent(2, {
+        kind: "message_posted",
+        taskId: "task-A",
+        messageId: "m-directed",
+      }),
+      toTaskId: "task-B",
+    } as SwarmEvent;
+    const unrelatedEvent = makeEvent(3, {
+      kind: "message_posted",
+      taskId: "task-C",
+      messageId: "m-other",
+    });
+    const taskBStatus = makeEvent(4, {
+      kind: "status_changed",
+      taskId: "task-B",
+    });
+
+    const events = [legacyEvent, directedBlocker, unrelatedEvent, taskBStatus];
+
+    // Filtering by target task B includes the blocker sent from task A to task B AND task B's own events
+    const forB = filterSwarmEvents(events, { taskId: "task-B", kind: null });
+    assert.deepEqual(
+      forB.map((e) => e.seq),
+      [2, 4],
+    );
+
+    // Filtering by source task A still matches both legacy and directed events
+    const forA = filterSwarmEvents(events, { taskId: "task-A", kind: null });
+    assert.deepEqual(
+      forA.map((e) => e.seq),
+      [1, 2],
+    );
+
+    // Combined taskId + kind filter
+    const forBMessages = filterSwarmEvents(events, {
+      taskId: "task-B",
+      kind: "message_posted",
+    });
+    assert.deepEqual(
+      forBMessages.map((e) => e.seq),
+      [2],
+    );
+  });
+
+  it("R2-3-P1-1: preserves unsatisfied announcedHead across ignored sync, retries same-cursor watchdog drift, and ignores older generation pushes", async () => {
+    const makePush = (overrides: Partial<SwarmUpdatesEvent>): SwarmUpdatesEvent => ({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 3,
+      eventSeq: 5,
+      evictedThroughSeq: 0,
+      status: "active",
+      reason: "sync",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 4,
+      totalReserved: 0,
+      updatedAtMs: 1_700_000_005_000,
+      ...overrides,
+    });
+
+    // (a) Consumed seq=5, push seq=6 fails & arms retry, then ignored sync(seq=5) arrives:
+    // MUST NOT clear announcedHead or cancel pending backoff timer; recovers to seq=6 when RPC recovers.
+    {
+      let nextTimerId = 1;
+      const timers = new Map<number, { fn: () => void; ms: number }>();
+      let onEventCb: ((e: SwarmUpdatesEvent) => void) | null = null;
+      const emitEvent = (e: SwarmUpdatesEvent) => {
+        onEventCb?.(e);
+      };
+      let changesMode: "fail" | "seq6" = "fail";
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        coalesceDelayMs: 100,
+        catchupRetryDelaysMs: [250, 500],
+        timers: {
+          setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          },
+          clearTimeout: (handle) => {
+            timers.delete(handle as unknown as number);
+          },
+        },
+        transport: {
+          getBoardDetail: async () => ({
+            ok: true,
+            found: true,
+            board: makeBoard({ runId: "run-1", generation: 1, revision: 3, eventSeq: 5 }),
+          }),
+          getEvents: async () => ({
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 3,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            hasMore: false,
+            nextBeforeSeq: null,
+            nextAfterSeq: 5,
+            needsResync: false,
+          }),
+          getChanges: async () => {
+            if (changesMode === "fail") {
+              throw new Error("transient changes failure");
+            }
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 3,
+              eventSeq: 6,
+              evictedThroughSeq: 0,
+              events: [makeEvent(6, { kind: "peer_wake" })],
+              nextAfterSeq: 6,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["events"],
+            };
+          },
+          subscribeUpdates: (_input, onEvent) => {
+            onEventCb = onEvent;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      const fireFirstTimer = (): number | null => {
+        const entry = timers.entries().next().value as
+          | [number, { fn: () => void; ms: number }]
+          | undefined;
+        if (!entry) return null;
+        timers.delete(entry[0]);
+        entry[1].fn();
+        return entry[1].ms;
+      };
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+
+      // Push seq=6 -> coalesce -> incremental fails -> retry timer armed
+      emitEvent(makePush({ reason: "peer_wake", eventSeq: 6 }));
+      assert.equal(fireFirstTimer(), 100);
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(ctrl.getSnapshot().latestEventSeq, 6);
+      assert.equal(timers.size, 1, "retry timer armed after seq=6 incremental failure");
+
+      // Inject sync(seq=5) classified as "ignore": MUST preserve retry timer & announcedHead(seq=6)
+      emitEvent(makePush({ reason: "sync", eventSeq: 5 }));
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().consumedSeq, 5);
+      assert.equal(ctrl.getSnapshot().latestEventSeq, 6);
+      assert.notEqual(ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(timers.size, 1, "ignored sync(seq=5) must NOT cancel armed catch-up retry timer");
+
+      // RPC recovers -> firing preserved retry timer advances to seq=6 and returns to connected
+      changesMode = "seq6";
+      assert.equal(fireFirstTimer(), 250);
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().consumedSeq, 6);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(ctrl.getSnapshot().subscribed, true);
+      ctrl.dispose();
+    }
+
+    // (b) Same-cursor (equal eventSeq & revision) watchdog push fails -> retries until recovered
+    {
+      let nextTimerId = 1;
+      const timers = new Map<number, { fn: () => void; ms: number }>();
+      let onEventCb: ((e: SwarmUpdatesEvent) => void) | null = null;
+      const emitEvent = (e: SwarmUpdatesEvent) => {
+        onEventCb?.(e);
+      };
+      let changesMode: "fail" | "watchdog_ok" = "fail";
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        coalesceDelayMs: 100,
+        catchupRetryDelaysMs: [250, 500],
+        timers: {
+          setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          },
+          clearTimeout: (handle) => {
+            timers.delete(handle as unknown as number);
+          },
+        },
+        transport: {
+          getBoardDetail: async () => ({
+            ok: true,
+            found: true,
+            board: makeBoard({ runId: "run-1", generation: 1, revision: 3, eventSeq: 5 }),
+          }),
+          getEvents: async () => ({
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 3,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            hasMore: false,
+            nextBeforeSeq: null,
+            nextAfterSeq: 5,
+            needsResync: false,
+          }),
+          getChanges: async () => {
+            if (changesMode === "fail") {
+              throw new Error("watchdog fetch failed");
+            }
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 3,
+              eventSeq: 5,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 5,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              watchdog: {
+                evaluatedAtMs: 1_700_000_010_000,
+                warnings: [
+                  {
+                    id: "warn-progress-stale-t-1",
+                    kind: "progress_stale",
+                    severity: "warn",
+                    taskId: "t-1",
+                    sinceMs: 1_700_000_000_000,
+                    elapsedMs: 500_000,
+                    detailCode: "progress_stale",
+                  },
+                ],
+                warningCount: 1,
+                errorCount: 0,
+                nextDeadlineMs: null,
+                bottleneckReason: "capacity_limit",
+                recommendedAction: "inspect_stall",
+              },
+              changedSections: ["watchdog"],
+            };
+          },
+          subscribeUpdates: (_input, onEvent) => {
+            onEventCb = onEvent;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      const fireFirstTimer = (): number | null => {
+        const entry = timers.entries().next().value as
+          | [number, { fn: () => void; ms: number }]
+          | undefined;
+        if (!entry) return null;
+        timers.delete(entry[0]);
+        entry[1].fn();
+        return entry[1].ms;
+      };
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().board?.watchdog.warningCount, 0);
+
+      // Same revision=3, same eventSeq=5, but warningCount drifted 0 -> 1
+      emitEvent(
+        makePush({
+          reason: "watchdog",
+          revision: 3,
+          eventSeq: 5,
+          warningCount: 1,
+          changedSections: ["watchdog"],
+        }),
+      );
+      assert.equal(fireFirstTimer(), 100);
+      await flushMicrotasks();
+
+      assert.notEqual(ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(
+        timers.size,
+        1,
+        "same-cursor watchdog drift failure MUST schedule catch-up retry",
+      );
+
+      changesMode = "watchdog_ok";
+      assert.equal(fireFirstTimer(), 250);
+      await flushMicrotasks();
+
+      assert.equal(ctrl.getSnapshot().board?.watchdog.warningCount, 1);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(ctrl.getSnapshot().subscribed, true);
+      assert.equal(timers.size, 0);
+      ctrl.dispose();
+    }
+
+    // (c) Older generation push (gen 1 when board is already on gen 2) is dropped strictly
+    // without triggering full_refresh, exhausting retry budget, or setting needsResync
+    {
+      let nextTimerId = 1;
+      const timers = new Map<number, { fn: () => void; ms: number }>();
+      let onEventCb: ((e: SwarmUpdatesEvent) => void) | null = null;
+      const emitEvent = (e: SwarmUpdatesEvent) => {
+        onEventCb?.(e);
+      };
+      let detailCalls = 0;
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        coalesceDelayMs: 100,
+        catchupRetryDelaysMs: [250],
+        timers: {
+          setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          },
+          clearTimeout: (handle) => {
+            timers.delete(handle as unknown as number);
+          },
+        },
+        transport: {
+          getBoardDetail: async () => {
+            detailCalls += 1;
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ runId: "run-2", generation: 2, revision: 1, eventSeq: 2 }),
+            };
+          },
+          getEvents: async () => ({
+            ok: true,
+            runId: "run-2",
+            generation: 2,
+            revision: 1,
+            eventSeq: 2,
+            evictedThroughSeq: 0,
+            events: [makeEvent(2)],
+            hasMore: false,
+            nextBeforeSeq: null,
+            nextAfterSeq: 2,
+            needsResync: false,
+          }),
+          getChanges: async () => ({
+            ok: true,
+            runId: "run-2",
+            generation: 2,
+            revision: 1,
+            eventSeq: 2,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 2,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+          }),
+          subscribeUpdates: (_input, onEvent) => {
+            onEventCb = onEvent;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().board?.runId, "run-2");
+      assert.equal(ctrl.getSnapshot().board?.generation, 2);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+      const baselineDetailCalls = detailCalls;
+
+      // Inject stale generation 1 push (both normal and requiresFullRefresh)
+      emitEvent(
+        makePush({
+          runId: "run-1",
+          generation: 1,
+          revision: 99,
+          eventSeq: 99,
+          reason: "board",
+        }),
+      );
+      emitEvent(
+        makePush({
+          runId: "run-1",
+          generation: 1,
+          revision: 100,
+          eventSeq: 100,
+          reason: "sync",
+          requiresFullRefresh: true,
+        }),
+      );
+      await flushMicrotasks();
+
+      assert.equal(detailCalls, baselineDetailCalls, "older generation push must NOT trigger loadFull");
+      assert.equal(timers.size, 0, "older generation push must NOT schedule timers");
+      assert.equal(ctrl.getSnapshot().needsResync, false);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(ctrl.getSnapshot().board?.runId, "run-2");
+      assert.equal(ctrl.getSnapshot().board?.generation, 2);
+      ctrl.dispose();
+    }
+
+    // (d) R3-3-P1-1: Defense-in-depth — when current board is terminal `completed` (gen 2),
+    // receiving a different runId with `status: "active"` (even at generation 1 after legacy
+    // 24h snapshot reset) MUST trigger full_refresh and switch cleanly to the new active Run.
+    {
+      let nextTimerId = 1;
+      const timers = new Map<number, { fn: () => void; ms: number }>();
+      let onEventCb: ((e: SwarmUpdatesEvent) => void) | null = null;
+      const emitEvent = (e: SwarmUpdatesEvent) => {
+        onEventCb?.(e);
+      };
+      let serverPhase: "completed_gen2" | "new_active_gen1" = "completed_gen2";
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        coalesceDelayMs: 100,
+        catchupRetryDelaysMs: [250],
+        timers: {
+          setTimeout: (fn, ms) => {
+            const id = nextTimerId++;
+            timers.set(id, { fn, ms });
+            return id as unknown as ReturnType<typeof setTimeout>;
+          },
+          clearTimeout: (handle) => {
+            timers.delete(handle as unknown as number);
+          },
+        },
+        transport: {
+          getBoardDetail: async () => ({
+            ok: true,
+            found: true,
+            board:
+              serverPhase === "completed_gen2"
+                ? makeBoard({
+                    runId: "run-2",
+                    generation: 2,
+                    status: "completed",
+                    revision: 5,
+                    eventSeq: 8,
+                  })
+                : makeBoard({
+                    runId: "run-3",
+                    generation: 1,
+                    status: "active",
+                    revision: 1,
+                    eventSeq: 1,
+                  }),
+          }),
+          getEvents: async () =>
+            serverPhase === "completed_gen2"
+              ? {
+                  ok: true,
+                  runId: "run-2",
+                  generation: 2,
+                  revision: 5,
+                  eventSeq: 8,
+                  evictedThroughSeq: 0,
+                  events: [makeEvent(8)],
+                  hasMore: false,
+                  nextBeforeSeq: null,
+                  nextAfterSeq: 8,
+                  needsResync: false,
+                }
+              : {
+                  ok: true,
+                  runId: "run-3",
+                  generation: 1,
+                  revision: 1,
+                  eventSeq: 1,
+                  evictedThroughSeq: 0,
+                  events: [makeEvent(1)],
+                  hasMore: false,
+                  nextBeforeSeq: null,
+                  nextAfterSeq: 1,
+                  needsResync: false,
+                },
+          getChanges: async () => ({
+            ok: true,
+            runId: serverPhase === "completed_gen2" ? "run-2" : "run-3",
+            generation: serverPhase === "completed_gen2" ? 2 : 1,
+            revision: serverPhase === "completed_gen2" ? 5 : 1,
+            eventSeq: serverPhase === "completed_gen2" ? 8 : 1,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: serverPhase === "completed_gen2" ? 8 : 1,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+          }),
+          subscribeUpdates: (_input, onEvent) => {
+            onEventCb = onEvent;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      const fireFirstTimer = (): number | null => {
+        const entry = timers.entries().next().value as
+          | [number, { fn: () => void; ms: number }]
+          | undefined;
+        if (!entry) return null;
+        timers.delete(entry[0]);
+        entry[1].fn();
+        return entry[1].ms;
+      };
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(ctrl.getSnapshot().board?.runId, "run-2");
+      assert.equal(ctrl.getSnapshot().board?.generation, 2);
+      assert.equal(ctrl.getSnapshot().board?.status, "completed");
+
+      // Server starts a brand-new active run (`run-3`, generation 1)
+      serverPhase = "new_active_gen1";
+      emitEvent(
+        makePush({
+          runId: "run-3",
+          generation: 1,
+          revision: 1,
+          eventSeq: 1,
+          status: "active",
+          reason: "lifecycle",
+        }),
+      );
+      assert.equal(fireFirstTimer(), 100);
+      await flushMicrotasks();
+
+      assert.equal(ctrl.getSnapshot().board?.runId, "run-3");
+      assert.equal(ctrl.getSnapshot().board?.generation, 1);
+      assert.equal(ctrl.getSnapshot().board?.status, "active");
+      assert.equal(ctrl.getSnapshot().consumedSeq, 1);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+      assert.equal(ctrl.getSnapshot().needsResync, false);
+      ctrl.dispose();
+    }
   });
 });

@@ -203,3 +203,95 @@ test("board context exposes alias-aware private checks and public conflicts reda
   });
   assert.equal(inspected, true);
 });
+
+test("empty writePaths still acquire exclusive worktrees before consume across aliases, descendants and ancestors", async t => {
+  const { directory, publish, ports } = await setup(t);
+  await mkdir(join(directory, "worktree", "nested"));
+  await symlink(join(directory, "worktree"), join(directory, "tree-alias"));
+  function exclusive(id: string, workspaceId: string) {
+    const candidate = root(id, [], workspaceId);
+    Object.assign(candidate.board.tasks[0], { isolation: "worktree", status: "pending", ownerAgentId: null });
+    return candidate;
+  }
+  const winners = await Promise.all(["worktree", "tree-alias", "worktree/nested"].map((workspaceId, index) =>
+    publish(exclusive("candidate" + index, workspaceId))));
+  assert.equal(winners.filter(item => item.ok).length, 1);
+  assert.ok(winners.filter(item => !item.ok).every(item => item.code === "FILE_CLAIM_CONFLICT"));
+  const cold = new WorkspaceClaimCoordinator(ports);
+  assert.partialDeepStrictEqual(await publish(exclusive("other", "main"), cold), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  assert.partialDeepStrictEqual(await publish(root("worker", ["worktree/nested/a"]), cold), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  assert.ok((await publish(root("worker", ["elsewhere/a"]), cold)).ok);
+  assert.partialDeepStrictEqual(await publish(exclusive("alias", "tree-alias"), cold), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+});
+
+test("cold returned worktrees block a fresh attempt, stale or absent physical evidence fails closed", async t => {
+  const { disk, publish, ports } = await setup(t);
+  const previous = root("one", [], "worktree");
+  previous.board.tasks[0].attempt = 2;
+  previous.board.returnedWorktrees = [{ taskId: "job", attempt: 1, ownerAgentId: "old", workspaceId: "worktree" }];
+  disk.set("serverone", previous);
+  const cold = new WorkspaceClaimCoordinator(ports);
+  assert.partialDeepStrictEqual(await publish(root("two", ["new"], "worktree"), cold), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  const next = root("one", [], "worktree");
+  Object.assign(next.board.tasks[0], { isolation: "worktree", attempt: 2 });
+  next.board.returnedWorktrees = previous.board.returnedWorktrees;
+  assert.partialDeepStrictEqual(await publish(next, cold), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  delete previous.board.returnedWorktrees[0].workspaceId;
+  assert.deepEqual(await publish(root("other"), new WorkspaceClaimCoordinator(ports)),
+    { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+});
+
+test("physical identity is rechecked with no SDK invocation under the workspace gate", async t => {
+  const { ports, directory } = await setup(t);
+  const calls: boolean[] = [];
+  const coordinator = new WorkspaceClaimCoordinator({
+    ...ports, async resolveWorkspace(server, id) {
+      calls.push(coordinator.isWorkspaceLockHeld());
+      return ports.resolveWorkspace(server, id);
+    },
+  });
+  const result = await coordinator.withWorkspaceLocks({ serverId: "server", rootCommanderId: "one", workspaceIds: ["alias"] },
+    async lease => {
+      await rm(join(directory, "alias"));
+      await symlink(join(directory, "worktree"), join(directory, "alias"));
+      return lease.commit(root("one", ["src"], "alias"), async () => assert.fail("unexpected persistence"));
+    });
+  assert.deepEqual(result, { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(calls, [false]);
+});
+
+test("a versioned hot index fences missing roots and a late change before publication", async t => {
+  const { ports, publish } = await setup(t);
+  let version = "v1";
+  let complete = true;
+  const service = new WorkspaceClaimCoordinator({
+    ...ports, async loadRoots() { return { roots: [], complete, version }; },
+  });
+  const scope = { serverId: "server", rootCommanderId: "test", workspaceIds: ["main"] };
+  await service.withWorkspaceLocks(scope, async () => true);
+  complete = false;
+  const unavailable = { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" };
+  assert.deepEqual(await publish(root("other"), service), unavailable);
+  complete = true;
+  const result = await service.withWorkspaceLocks(scope, async lease => {
+    version = "v2";
+    return lease.commit(root("test"), async () => assert.fail("changed snapshot was published"));
+  });
+  assert.deepEqual(result, unavailable);
+});
+
+test("nested nonexclusive files, directories and globs intersect relative to their physical ancestor", async t => {
+  for (const reverse of [false, true]) {
+    for (const path of ["worktree/src/a.ts", "worktree/src", "worktree/**/*.ts"]) {
+      const { directory, publish } = await setup(t);
+      await mkdir(join(directory, "worktree", "src"));
+      const parent = root("parent", []);
+      parent.board.tasks[0].writePaths = [path];
+      const child = root("child", ["src/a.ts"], "worktree");
+      assert.ok((await publish(reverse ? child : parent)).ok);
+      const result = await publish(reverse ? parent : child);
+      assert.ok(!result.ok && result.code === "FILE_CLAIM_CONFLICT");
+      assert.ok((await publish(root("independent", ["src/a.ts"]))).ok);
+    }
+  }
+});

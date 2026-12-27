@@ -7,12 +7,22 @@ type PluginTheme = PluginSurfaceProps["theme"];
 import { FlatList, Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { SwarmEvent, SwarmEventKind } from "../shared/swarm-events.ts";
+import type {
+  SwarmDeliveryStatus,
+  SwarmEvent,
+  SwarmEventKind,
+} from "../shared/swarm-events.ts";
 import type { SwarmActivityFilter } from "./swarm-activity-store.ts";
+import {
+  buildPeerWakeDisplayModel,
+  PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
+  PEER_WAKE_REASON_LABEL_KEYS,
+} from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
 const QUICK_EVENT_KIND_FILTERS: readonly SwarmEventKind[] = [
   "brief",
+  "peer_wake",
   "status_changed",
   "review_rejected",
   "blocked",
@@ -59,6 +69,24 @@ function getEventKindTone(
   }
 }
 
+function getPeerWakeDeliveryTone(
+  status: SwarmDeliveryStatus | null,
+  colors: PluginTheme["colors"],
+): string {
+  switch (status) {
+    case "queued":
+      return colors.accent;
+    case "deferred":
+      return colors.statusWarning;
+    case "failed":
+      return colors.statusDanger;
+    case "suppressed":
+      return colors.foregroundMuted;
+    default:
+      return colors.accent;
+  }
+}
+
 export interface SwarmEventFeedProps {
   readonly events: readonly SwarmEvent[];
   readonly totalEventCount: number;
@@ -67,6 +95,7 @@ export interface SwarmEventFeedProps {
   readonly needsResync: boolean;
   readonly hasMoreOlder: boolean;
   readonly loadingOlder: boolean;
+  readonly agentLabelById?: ReadonlyMap<string, string>;
   readonly theme: PluginTheme;
   readonly embedded?: boolean;
   readonly onChangeFilter: (next: Partial<SwarmActivityFilter>) => void;
@@ -83,6 +112,7 @@ export function SwarmEventFeed({
   needsResync,
   hasMoreOlder,
   loadingOlder,
+  agentLabelById,
   theme,
   embedded = false,
   onChangeFilter,
@@ -222,6 +252,9 @@ export function SwarmEventFeed({
           flexShrink: 1,
         },
         kindBadge: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
           paddingHorizontal: 7,
           paddingVertical: 2,
           borderRadius: 999,
@@ -230,6 +263,12 @@ export function SwarmEventFeed({
         kindBadgeText: {
           fontSize: 10.5,
           fontWeight: "700",
+        },
+        wakeRouteText: {
+          color: theme.colors.foreground,
+          fontSize: 12,
+          fontWeight: "600",
+          lineHeight: 17,
         },
         metaText: {
           color: theme.colors.foregroundMuted,
@@ -283,20 +322,44 @@ export function SwarmEventFeed({
   );
 
   const renderEventItem = (item: SwarmEvent) => {
-    const toneColor = getEventKindTone(item.kind, theme.colors);
+    const peerWake = buildPeerWakeDisplayModel(item, agentLabelById);
+    const toneColor = peerWake
+      ? getPeerWakeDeliveryTone(peerWake.deliveryStatus, theme.colors)
+      : getEventKindTone(item.kind, theme.colors);
     const kindLabel = t(`events.kind.${item.kind}` as never);
     const tsLabel = formatEventTimestamp(item.atMs);
     const actorLabel =
-      item.actorRoleId ?? item.actorAgentId ?? item.ownerAgentId ?? null;
-    const summaryText =
-      item.summary ??
-      (item.path
-        ? item.path
-        : item.contractKey
-          ? `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`
-          : item.toStatus
-            ? `${item.fromStatus ? `${item.fromStatus} → ` : ""}${item.toStatus}`
-            : kindLabel);
+      item.actorRoleId ??
+      (item.actorAgentId
+        ? (agentLabelById?.get(item.actorAgentId) ?? item.actorAgentId)
+        : null) ??
+      item.ownerAgentId ??
+      null;
+
+    const wakeReasonLabel = peerWake?.wakeReason
+      ? t(PEER_WAKE_REASON_LABEL_KEYS[peerWake.wakeReason])
+      : kindLabel;
+    const wakeDeliveryLabel = peerWake?.deliveryStatus
+      ? t(PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[peerWake.deliveryStatus])
+      : null;
+    const wakeRouteLine = peerWake
+      ? t("events.peerWakeRoute", {
+          source: peerWake.sourceLabel ?? t("events.peerWakeSystemActor"),
+          target: peerWake.targetLabel ?? t("events.peerWakeSystemActor"),
+          reason: wakeReasonLabel,
+        })
+      : null;
+
+    const summaryText = peerWake
+      ? peerWake.summary
+      : (item.summary ??
+        (item.path
+          ? item.path
+          : item.contractKey
+            ? `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`
+            : item.toStatus
+              ? `${item.fromStatus ? `${item.fromStatus} → ` : ""}${item.toStatus}`
+              : kindLabel));
 
     return (
       <View key={`ev-${item.seq}`} style={styles.itemCard}>
@@ -311,10 +374,28 @@ export function SwarmEventFeed({
                 },
               ]}
             >
+              {peerWake ? (
+                <Icon name="Bell" size={10} color={toneColor} />
+              ) : null}
               <Text style={[styles.kindBadgeText, { color: toneColor }]}>
                 {kindLabel}
               </Text>
             </View>
+            {wakeDeliveryLabel ? (
+              <View
+                style={[
+                  styles.kindBadge,
+                  {
+                    borderColor: `${toneColor}55`,
+                    backgroundColor: `${toneColor}12`,
+                  },
+                ]}
+              >
+                <Text style={[styles.kindBadgeText, { color: toneColor }]}>
+                  {wakeDeliveryLabel}
+                </Text>
+              </View>
+            ) : null}
             <Text style={styles.metaText}>
               {t("events.seqLabel", { seq: item.seq })} ·{" "}
               {t("events.revLabel", { revision: item.revision })}
@@ -323,7 +404,13 @@ export function SwarmEventFeed({
           {tsLabel ? <Text style={styles.metaText}>{tsLabel}</Text> : null}
         </View>
 
-        <Text style={styles.summaryText}>{summaryText}</Text>
+        {wakeRouteLine ? (
+          <Text style={styles.wakeRouteText}>{wakeRouteLine}</Text>
+        ) : null}
+
+        {summaryText ? (
+          <Text style={styles.summaryText}>{summaryText}</Text>
+        ) : null}
 
         <View style={styles.itemFooter}>
           {item.taskId ? (
@@ -338,7 +425,20 @@ export function SwarmEventFeed({
               </Text>
             </Pressable>
           ) : null}
-          {actorLabel ? (
+          {peerWake && peerWake.count !== null && peerWake.count > 1 ? (
+            <Text style={styles.metaText}>
+              {t("events.peerWakeMergedCount", { count: peerWake.count })}
+            </Text>
+          ) : null}
+          {peerWake && peerWake.hasSeqRange ? (
+            <Text style={styles.metaText}>
+              {t("events.peerWakeSeqRange", {
+                fromSeq: peerWake.fromSeq!,
+                throughSeq: peerWake.throughSeq!,
+              })}
+            </Text>
+          ) : null}
+          {!peerWake && actorLabel ? (
             <Text style={styles.metaText}>
               {t("events.actorLabel", { actor: actorLabel })}
             </Text>

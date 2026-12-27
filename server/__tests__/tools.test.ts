@@ -1178,6 +1178,8 @@ test("Root cleanup archives Helper leaves first and rechecks desktop, task, pend
     presets: [{ ...preset, members: preset.members.map(member => ({ ...member, provider: "codex", model: "main" })) }],
     swarmMode: buildSwarmModeTogglePatch(undefined, true, { durationHours: null, concurrencyMode: "target", targetConcurrency: 8 }),
   };
+  delete values.swarmMode.autoDispatch;
+  delete values.swarmMode.peerWake;
   const runtime = new SwarmRuntimeService({
     directory, homeDir, catalogCache, isReady: () => true, getSettings: () => values,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
