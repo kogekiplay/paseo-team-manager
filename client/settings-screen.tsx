@@ -122,21 +122,28 @@ import {
   type TaggedPreviewResult,
 } from "./settings-layout-model.ts";
 import {
+  appendNewTeamPresetIdempotently,
+  applySavedPresetScope,
   createSettingsSaveQueueDriver,
   enqueueTeamSettingsWrite,
   getBoundClient,
   getSettingsStoreRpcReadSeq,
   getSettingsStoreSnapshot,
+  isStaleConfirmedSettingsRevision,
   patchTeamSettings,
   readFreshTeamSettings,
   refreshTeamSettings,
   runWithSettingsWriteConflictRetry,
   syncSettingsSnapshot,
   useTeamSettingsStore,
+  type AppendTeamPresetResult,
   type SettingsSaveQueueDriver,
   type SettingsSaveQueueRevisionGuard,
 } from "./settings-store.ts";
+import type { ProjectAvailableModel } from "./project-team-model.ts";
+import { ProjectTeamsSection } from "./project-teams-section.tsx";
 import { SwarmModeCard } from "./swarm-mode-card.tsx";
+import { TeamPlanner } from "./team-planner.tsx";
 import {
   addExcludedDirectory,
   applyPresetTextFieldPatches,
@@ -324,6 +331,36 @@ function ReadyTeamSettingsContent({
   const [presetModalOpen, setPresetModalOpen] = useState<Bool>(false);
   const [rulesModalOpen, setRulesModalOpen] = useState<Bool>(false);
   const [previewModalOpen, setPreviewModalOpen] = useState<Bool>(false);
+  const [projectTeamsModalOpen, setProjectTeamsModalOpen] =
+    useState<Bool>(false);
+  const [
+    projectAvailableModelsByWorkspace,
+    setProjectAvailableModelsByWorkspace,
+  ] = useState<Record<string, readonly ProjectAvailableModel[] | undefined>>(
+    {},
+  );
+  const handleUpdateWorkspaceAvailableModels = useCallback(
+    (
+      workspaceId: string,
+      models: readonly ProjectAvailableModel[] | undefined,
+    ) => {
+      setProjectAvailableModelsByWorkspace((prev) => {
+        if (models === undefined) {
+          if (!(workspaceId in prev)) return prev;
+          const next = { ...prev };
+          delete next[workspaceId];
+          return next;
+        }
+        return {
+          ...prev,
+          [workspaceId]: models,
+        };
+      });
+    },
+    [],
+  );
+  const [teamPlannerModalOpen, setTeamPlannerModalOpen] =
+    useState<Bool>(false);
   const [onDemandOpen, setOnDemandOpen] = useState<Bool>(false);
   const [catalogSyncOpen, setCatalogSyncOpen] = useState<Bool>(false);
   const [excludedDirsOpen, setExcludedDirsOpen] = useState<Bool>(false);
@@ -450,7 +487,8 @@ function ReadyTeamSettingsContent({
       if (storeReadyAndFresh) {
         const hookIsKnownStale =
           hookSettings.revision !== null &&
-          Boolean(guard?.stalePreWriteRevisions.has(hookSettings.revision));
+          (Boolean(guard?.stalePreWriteRevisions.has(hookSettings.revision)) ||
+            isStaleConfirmedSettingsRevision(hookSettings.revision));
         const storeIsConfirmedAhead =
           guard?.confirmedStoreRevision != null &&
           storeSnap.revision === guard.confirmedStoreRevision &&
@@ -1807,6 +1845,102 @@ function ReadyTeamSettingsContent({
       }));
     },
     [commitImmediate],
+  );
+
+  const handleSaveImportedOrPlannedPreset = useCallback(
+    async (preset: TeamPreset): Promise<AppendTeamPresetResult> => {
+      flushTextOnBlur();
+      const prevStoreRevision = getSettingsStoreSnapshot().revision;
+      const result = await appendNewTeamPresetIdempotently(preset);
+      if (result.ok) {
+        const storeSnap = getSettingsStoreSnapshot();
+        const confirmedValues =
+          result.confirmedValues ??
+          (storeSnap.status === "ready" ? storeSnap.values : null);
+        const confirmedRevision =
+          result.confirmedRevision ??
+          (storeSnap.status === "ready" ? storeSnap.revision : null);
+        if (confirmedValues && confirmedRevision) {
+          queueDriver.adoptExternalConfirmedSnapshot(
+            confirmedValues,
+            confirmedRevision,
+            [prevStoreRevision, settingsRef.current.revision],
+          );
+        }
+        toast.show(
+          t("settings.presets.createdToast", { name: result.preset.name }),
+          { variant: "success" },
+        );
+      }
+      return result;
+    },
+    [flushTextOnBlur, queueDriver, t, toast],
+  );
+
+  const handleApplySavedPresetScope = useCallback(
+    async (options: {
+      presetId: string;
+      setAsDefault?: boolean;
+      workspaceId?: string;
+    }): Promise<boolean> => {
+      const prevStoreRevision = getSettingsStoreSnapshot().revision;
+      const ok = await applySavedPresetScope(options);
+      if (ok) {
+        const storeSnap = getSettingsStoreSnapshot();
+        if (storeSnap.status === "ready" && storeSnap.revision !== null) {
+          queueDriver.adoptExternalConfirmedSnapshot(
+            storeSnap.values,
+            storeSnap.revision,
+            [prevStoreRevision, settingsRef.current.revision],
+          );
+        }
+        const target = (
+          storeSnap.status === "ready"
+            ? storeSnap.values.presets
+            : localValuesRef.current.presets
+        ).find((item) => item.id === options.presetId);
+        if (options.setAsDefault) {
+          toast.show(
+            t("settings.presets.setDefaultToast", {
+              name: target?.name ?? options.presetId,
+            }),
+            { variant: "success" },
+          );
+        } else if (options.workspaceId) {
+          toast.show(
+            t("settings.projectTeams.preview.appliedWorkspaceToast", {
+              name: target?.name ?? options.presetId,
+            }),
+            { variant: "success" },
+          );
+        }
+      }
+      return ok;
+    },
+    [queueDriver, t, toast],
+  );
+
+  const handleEditSavedPreset = useCallback(
+    (presetId: string) => {
+      if (!localValuesRef.current.presets.some((item) => item.id === presetId)) {
+        const storeSnap = getSettingsStoreSnapshot();
+        if (
+          storeSnap.status === "ready" &&
+          storeSnap.revision !== null &&
+          storeSnap.values.presets.some((item) => item.id === presetId)
+        ) {
+          queueDriver.adoptExternalConfirmedSnapshot(
+            storeSnap.values,
+            storeSnap.revision,
+            [settingsRef.current.revision],
+          );
+        }
+      }
+      setSelectedPresetId(presetId);
+      setProjectTeamsModalOpen(false);
+      setTeamPlannerModalOpen(false);
+    },
+    [queueDriver],
   );
 
   const handleCreatePreset = useCallback(async () => {
@@ -3374,6 +3508,36 @@ function ReadyTeamSettingsContent({
                       {t("settings.orchestration.previewPromptAction")}
                     </Text>
                   </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setProjectTeamsModalOpen(true)}
+                    style={styles.chipBtn}
+                  >
+                    <Icon
+                      name="FolderGit2"
+                      size={12}
+                      color={theme.colors.foreground}
+                    />
+                    <Text style={styles.chipBtnText}>
+                      {t("settings.orchestration.projectTeamsAction")}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setTeamPlannerModalOpen(true)}
+                    style={styles.chipBtn}
+                  >
+                    <Icon
+                      name="Wand2"
+                      size={12}
+                      color={theme.colors.accent}
+                    />
+                    <Text style={styles.chipBtnText}>
+                      {t("settings.orchestration.aiPlannerAction")}
+                    </Text>
+                  </Pressable>
                 </View>
               </View>
             </View>
@@ -4271,6 +4435,59 @@ function ReadyTeamSettingsContent({
             <View style={styles.previewMarkdownBox}>
               <Markdown>{displayedPreview}</Markdown>
             </View>
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Modal: Project Shared Teams (.agents/teams) */}
+      <Modal
+        title={t("settings.projectTeams.modalTitle")}
+        icon={<Icon name="FolderGit2" size={18} color={theme.colors.accent} />}
+        open={projectTeamsModalOpen}
+        onOpenChange={setProjectTeamsModalOpen}
+      >
+        <Modal.Content>
+          <View style={styles.modalBody}>
+            <ProjectTeamsSection
+              settings={localValues}
+              activePreset={activePreset}
+              providers={catalog?.providers ?? EMPTY_PROVIDERS}
+              cachedAvailableModelsByWorkspace={
+                projectAvailableModelsByWorkspace
+              }
+              onUpdateWorkspaceAvailableModels={
+                handleUpdateWorkspaceAvailableModels
+              }
+              theme={theme}
+              onSavePreset={handleSaveImportedOrPlannedPreset}
+              onApplyScope={handleApplySavedPresetScope}
+              onEditSavedPreset={handleEditSavedPreset}
+            />
+          </View>
+        </Modal.Content>
+      </Modal>
+
+      {/* Modal: AI Team Planner */}
+      <Modal
+        title={t("settings.teamPlanner.modalTitle")}
+        icon={<Icon name="Wand2" size={18} color={theme.colors.accent} />}
+        open={teamPlannerModalOpen}
+        onOpenChange={setTeamPlannerModalOpen}
+      >
+        <Modal.Content>
+          <View style={styles.modalBody}>
+            <TeamPlanner
+              open={teamPlannerModalOpen}
+              settings={localValues}
+              catalog={catalog}
+              catalogLoading={catalogLoading}
+              theme={theme}
+              onRefreshCatalog={() => loadCatalog(true)}
+              onSavePreset={handleSaveImportedOrPlannedPreset}
+              onApplyScope={handleApplySavedPresetScope}
+              onEditSavedPreset={handleEditSavedPreset}
+              onClose={() => setTeamPlannerModalOpen(false)}
+            />
           </View>
         </Modal.Content>
       </Modal>

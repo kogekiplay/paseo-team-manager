@@ -23,7 +23,15 @@ import {
 import { scanSwarmHostAgents } from "../swarm-scope.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
 import { SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL } from "../hooks.ts";
-import { SwarmStore } from "../swarm-store.ts";
+import { SwarmStore, type SwarmRootRuntimeState } from "../swarm-store.ts";
+
+function assertCompensation(state: SwarmRootRuntimeState | null, previous: SwarmRootRuntimeState | null) {
+  assert.ok(state?.journal && previous);
+  assert.deepEqual(state, { ...previous, journal: state.journal });
+  assert.equal(state.journal.events.at(-1)?.kind, "binding_reverted");
+  assert.ok(state.journal.seq > (previous.journal?.seq ?? 0));
+  assert.deepEqual(state.journal.events.slice(0, previous.journal?.events.length ?? 0), previous.journal?.events ?? []);
+}
 import { createRosterTool, resolveAgentLiveRosterSnapshot } from "../tools.ts";
 import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
 import { commanderSnapshot, notifications } from "./test-helpers.ts";
@@ -77,7 +85,7 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
   const rows: Row[] = [root];
   const branches = new Map<string, string>();
   const paseo = { workspaces: { ref: (id: string) => ({
-    refresh: async () => ({ id, branch: branches.get(id), workspaceKind: "worktree", parentWorkspaceId: root.workspaceId }),
+    refresh: async () => ({ id, workspaceDirectory: directory, branch: branches.get(id), workspaceKind: "worktree", parentWorkspaceId: root.workspaceId }),
   }) }, agents: {
     list: async () => ({ entries: rows.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
     ref: (id: string) => ({ address: { serverId: "local" }, refresh: async () => ({ agent: rows.find(row => row.id === id) }) }),
@@ -104,11 +112,11 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
     const { labels } = dispatch.createAgentParams;
     assert.equal(Object.hasOwn(dispatch.createAgentParams, "metadata"), false);
     const authorized = await runtime.authorizeCreateBefore(paseo, {
-      config: { provider: "codex", cwd: root.cwd }, metadata: { ...labels }, parentAgentId, workspaceId,
+      config: { provider: "codex", cwd: directory }, metadata: { ...labels }, parentAgentId, workspaceId,
     });
     assert.ok(authorized.metadata?.[SWARM_METADATA_KEYS.createNonce], "create.before must consume a valid ticket");
     const agent: Row = {
-      id, parentAgentId, status: "running", labels, workspaceId, provider: "codex", ...patch,
+      id, parentAgentId, status: "running", labels, workspaceId, cwd: directory, provider: "codex", ...patch,
       metadata: { ...authorized.metadata, ...patch.metadata },
     };
     rows.push(agent);
@@ -940,6 +948,65 @@ test("reassignment retires the previous ticket and redispatches the same task ID
   assert.equal(state().board.tasks.length, 1);
 });
 
+test("the sole scheduler persists expiry and recovers a newly visible SDK owner without a foreground call", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, env, dispatch, state, options, attach, rows, board } = await fixture(t);
+  const { dispatches } = success(await dispatch({ operationId: "mixed", tasks: [
+    { ...task, taskId: "expired" }, { ...task, taskId: "recover" },
+  ] }));
+  await attach(dispatches[1], "appeared");
+  const delay = dispatches[0].expiresAtMs - env.now;
+  env.now += delay;
+  t.mock.timers.tick(delay);
+  await runtime.flush();
+  const disk = new SwarmStore(options);
+  const saved = await disk.ensureLoaded("local", root.id);
+  assert.deepEqual(saved?.reservations.map(ticket => ticket.status), ["expired", "bound"]);
+  assert.equal(saved?.reservations[1].boundAgentId, "appeared");
+  assert.deepEqual(saved?.reservations, state().reservations);
+  await disk.dispose();
+  // Recovery itself observed registration. The next scan can confirm exit immediately.
+  rows.pop();
+  success(await board({ action: "resolve", resolution: "drop_task", taskId: "recover", expectedVersion: 1, operationId: "exit" }));
+});
+
+test("an unavailable directory at expiry retries before retiring a reservation", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, env, dispatch, state, paseo } = await fixture(t);
+  const [spec] = success(await dispatch(plan("retry"))).dispatches;
+  t.mock.method(paseo.agents, "list", async () => { throw new Error("offline"); }, { times: 1 });
+  const delay = spec.expiresAtMs - env.now;
+  env.now += delay;
+  t.mock.timers.tick(delay);
+  await runtime.flush();
+  assert.equal(state().reservations[0].status, "reserved");
+  env.now += 2_000;
+  t.mock.timers.tick(2_000);
+  await runtime.flush();
+  assert.equal(state().reservations[0].status, "expired");
+});
+
+test("watchdog persists expiry after six consecutive host scan failures without foreground activity", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, env, dispatch, state, paseo, options } = await fixture(t);
+  const [spec] = success(await dispatch(plan("prolonged"))).dispatches;
+  t.mock.method(paseo.agents, "list", async () => { throw new Error("offline"); }, { times: 6 });
+  for (const delay of [spec.expiresAtMs - env.now, 2_000, 5_000, 15_000, 30_000, 60_000]) {
+    env.now += delay;
+    t.mock.timers.tick(delay);
+    await runtime.flush();
+    assert.equal(state().reservations[0].status, "reserved");
+  }
+  assert.equal(runtime["watchdog"].getNextDeadlineMs(), env.now + 60_000);
+  env.now += 60_000;
+  t.mock.timers.tick(60_000);
+  await runtime.flush();
+  assert.equal(state().reservations[0].status, "expired");
+  const disk = new SwarmStore(options);
+  assert.deepEqual((await disk.ensureLoaded("local", root.id))?.reservations, state().reservations);
+  await disk.dispose();
+});
+
 test("the sole scheduler drains an expired window and publishes the transition without a foreground call", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { runtime, env, dispatch, state, options } = await fixture(t);
@@ -1100,6 +1167,34 @@ test("the first action after a cold expiry completes atomically without a draini
   assert.partialDeepStrictEqual(await cold.executeBoardAction(paseo, root, complete), { ok: true, replayed: true });
 });
 
+test("required Brief blocks first opens and SDK directory recovery of previously issued tickets", async t => {
+  const { runtime, dispatch, attach, state, paseo, board } = await fixture(t);
+  const [spec] = success(await dispatch(plan("preexisting"))).dispatches;
+  const agent = await attach(spec, "worker");
+  const current = state();
+  success(await runtime["store"].saveState(current, { board: { ...current.board, briefMode: "required" } }));
+  const request = { ...nativeOpen(spec, agent.id), metadata: agent.metadata };
+  assert.deepEqual(await runtime.authorizeOpenBefore(paseo, request, openContext), { authorized: false });
+  success(await board({ action: "read" }));
+  assert.equal(state().reservations[0].status, "reserved");
+  denied(await board(claim("preexisting"), agent), "FORBIDDEN_ROLE");
+});
+
+test("publishing a first binding does not invalidate concurrent SDK opens of different tickets", async t => {
+  const { dispatch, runtime, paseo, state, attach, rows } = await fixture(t);
+  const { dispatches } = success(await dispatch({
+    operationId: "parallel", tasks: ["one", "two"].map(taskId => ({ ...task, taskId })),
+  }));
+  const first = await attach(dispatches[0], "first");
+  rows.pop(); // The host may publish the two directory rows together.
+  const second = await attach(dispatches[1], "second");
+  rows.push(first);
+  const opens = await Promise.all([first, second].map((agent, index) => runtime.authorizeOpenBefore(paseo,
+    { ...nativeOpen(dispatches[index], agent.id), metadata: agent.metadata }, openContext)));
+  assert.deepEqual(opens.map(result => result.authorized), [true, true]);
+  assert.deepEqual(state().reservations.map(ticket => ticket.boundAgentId), ["first", "second"]);
+});
+
 test("labels cannot bind via a scan, and twenty competing first opens persist just one authorized ID", async t => {
   const { dispatch, runtime, paseo, rows, state, env, board, options } = await fixture(t, 1);
   const [spec] = success(await dispatch(plan("native"))).dispatches;
@@ -1153,7 +1248,7 @@ test("native first open rejects wrong scope, branch, marker, expiry and released
   const [tree, expiring] = success(await dispatch({ operationId: "trees", tasks: [
     { ...task, taskId: "work", isolation: "worktree", branchName: "swarm/tree" }, { ...task, taskId: "other" },
   ] })).dispatches;
-  const request = { ...nativeOpen(tree, "worker"), workspaceId: "actual-tree" };
+  const request = { ...nativeOpen(tree, "worker"), cwd: options.directory, workspaceId: "actual-tree" };
   const rejected = async (patch = {}) => {
     assert.deepEqual(await runtime.authorizeOpenBefore(paseo, { ...request, ...patch }, openContext), { authorized: false });
     assert.equal(state().reservations[0].status, "reserved");
@@ -1215,9 +1310,90 @@ test("SDK nonce is required on first open and resume, including recovery after a
   assert.equal(state().board.status, "draining");
 });
 
-function sdkCreate(spec: SwarmDispatch, workspaceId: string = root.workspaceId) {
-  return { config: { provider: "codex", cwd: root.cwd }, workspaceId, metadata: { ...spec.createAgentParams.labels } };
+function sdkCreate(spec: SwarmDispatch, workspaceId: string = root.workspaceId, cwd: string = root.cwd) {
+  return { config: { provider: "codex", cwd }, workspaceId, metadata: { ...spec.createAgentParams.labels } };
 }
+
+for (const elapsed of [92_700, 299_900]) {
+  test("worktree dispatch still binds and exposes team_swarm_board after " + elapsed + " ms", async t => {
+    const { runtime, env, state, paseo, branches, rows, directory } = await fixture(t, 1);
+    const context = commanderContext(paseo);
+    const planned = await createSwarmPlanTool(runtime).execute({
+      operationId: "slow-worktree", tasks: [{ ...task, taskId: "tree", isolation: "worktree" }],
+    }, context);
+    const result = success(planned.structuredContent as SwarmPlanResult);
+    const [spec] = result.dispatches;
+    assert.equal(spec.kind, "worktree");
+    const workspaceId = "slow-tree";
+    branches.set(workspaceId, spec.createWorkspaceParams.branchName);
+    env.now = start + elapsed;
+    const summary = await runtime.getWorkspaceBoardSummary(paseo, root.id);
+    assert.equal(summary?.authoritativeCapacity.totalReserved, 1);
+    assert.equal(summary?.watchdog.nextDeadlineMs, start + 300_000);
+    assert.deepEqual(summary?.watchdog.warnings, []);
+    assert.equal(spec.expiresAtMs, start + 300_000);
+    assert.equal(state().reservations[0].expiresAtMs, spec.expiresAtMs);
+
+    const open = { ...nativeOpen(spec, "worker"), workspaceId, cwd: directory };
+    if (elapsed === 92_700) {
+      const created = await runtime.authorizeCreateBefore(paseo, sdkCreate(spec, workspaceId, directory));
+      assert.ok(created.metadata?.[SWARM_METADATA_KEYS.createNonce]);
+      open.metadata = created.metadata;
+    }
+    const agent = {
+      ...context.agent, id: open.agentId, parentAgentId: root.id, workspaceId, cwd: directory, labels: open.labels, metadata: open.metadata,
+    };
+    rows.push(agent);
+    assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+    assert.partialDeepStrictEqual(state().reservations[0], { status: "bound", boundAgentId: agent.id });
+    const read = await createSwarmBoardTool(runtime).execute({ action: "read" }, { ...context, agent });
+    assert.partialDeepStrictEqual(read.structuredContent, { ok: true, runId: result.runId, tasks: [{ taskId: "tree" }] });
+  });
+}
+
+test("Watchdog expires untouched inherit and worktree tickets independently in the same batch", async t => {
+  const { runtime, env, dispatch, state, paseo, branches } = await fixture(t, 2);
+  const [local, tree] = success(await dispatch({ operationId: "mixed", tasks: [
+    { ...task, taskId: "local", isolation: "inherit" }, { ...task, taskId: "tree", isolation: "worktree" },
+  ] })).dispatches;
+  assert.equal(local.expiresAtMs, start + 90_000);
+  assert.equal(tree.kind, "worktree");
+  branches.set("tree", tree.createWorkspaceParams.branchName);
+  env.now = start + 90_000;
+  const first = await runtime.getWorkspaceBoardSummary(paseo, root.id);
+  assert.equal(first?.authoritativeCapacity.totalReserved, 1);
+  assert.equal(first?.watchdog.nextDeadlineMs, start + 300_000);
+  assert.deepEqual(first?.watchdog.warnings.map(w => w.taskId), ["local"]);
+  env.now = start + 300_000;
+  const create = await runtime.authorizeCreateBefore(paseo, sdkCreate(tree, "tree"));
+  assert.equal(create.metadata?.[SWARM_METADATA_KEYS.createNonce], undefined);
+  const open = { ...nativeOpen(tree, "late"), workspaceId: "tree" };
+  assert.equal((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized, false);
+  const last = await runtime.getWorkspaceBoardSummary(paseo, root.id);
+  assert.equal(last?.authoritativeCapacity.totalReserved, 0);
+  assert.ok(last?.watchdog.warnings.some(w => w.kind === "reservation_timeout" && w.dispatchId === tree.dispatchId));
+  assert.partialDeepStrictEqual(state().reservations[1], { status: "expired", releaseReason: "timeout" });
+});
+
+test("worktree branch verification accepts a slow host lookup but stops at three seconds", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, dispatch, paseo, directory } = await fixture(t, 1);
+  const [tree] = success(await dispatch({
+    operationId: "branch", tasks: [{ ...task, taskId: "tree", isolation: "worktree", branchName: "swarm/tree" }],
+  })).dispatches;
+  let delay = 3_000;
+  t.mock.method(paseo.workspaces, "ref", (id: string) => ({
+    refresh: async () => {
+      await Promise.resolve();
+      t.mock.timers.tick(delay);
+      return { id, workspaceDirectory: directory, branch: "swarm/tree", workspaceKind: "worktree", parentWorkspaceId: root.workspaceId };
+    },
+  }));
+  const open = { ...nativeOpen(tree, "worker"), workspaceId: "tree", cwd: directory };
+  assert.equal((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized, false);
+  delay = 2_999;
+  assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+});
 
 test("SDK recovery holds the last slot until the exclusive deadline and refuses a late open", async t => {
   const { dispatch, env, runtime, paseo, state } = await fixture(t, 1);
@@ -1246,17 +1422,17 @@ test("SDK recovery holds the last slot until the exclusive deadline and refuses 
 });
 
 test("a matching worktree branch without the exact parent workspace cannot consume or bind", async t => {
-  const { dispatch, runtime, paseo, state } = await fixture(t);
+  const { dispatch, runtime, paseo, state, directory } = await fixture(t);
   const [spec] = success(await dispatch({ operationId: "tree", tasks: [
     { ...task, taskId: "tree", isolation: "worktree", branchName: "same-name" },
   ] })).dispatches;
-  const request = { ...nativeOpen(spec, "worker"), workspaceId: "destination" };
+  const request = { ...nativeOpen(spec, "worker"), workspaceId: "destination", cwd: directory };
   let parentWorkspaceId: string | null | undefined;
   t.mock.method(paseo.workspaces, "ref", (id: string) => ({
-    refresh: async () => ({ id, branch: "same-name", workspaceKind: "worktree", parentWorkspaceId }),
+    refresh: async () => ({ id, workspaceDirectory: directory, branch: "same-name", workspaceKind: "worktree", parentWorkspaceId }),
   }));
   for (parentWorkspaceId of [undefined, null, "", "foreign"]) {
-    const create = await runtime.authorizeCreateBefore(paseo, sdkCreate(spec, request.workspaceId));
+    const create = await runtime.authorizeCreateBefore(paseo, sdkCreate(spec, request.workspaceId, directory));
     assert.doesNotMatch(JSON.stringify(create), /paseo-team-manager\.swarm-/);
     assert.deepEqual(await runtime.authorizeOpenBefore(paseo, request, openContext), { authorized: false });
     assert.equal(state().reservations[0].consumedAtMs, undefined);
@@ -1585,7 +1761,8 @@ for (const failure of ["write failure", "cancellation after publication"]) {
     env.now = getSwarmReservationEffectiveExpiryMs(previous.reservations[0]);
     const opened = await runtime.authorizeOpenBefore(paseo, request, { ...openContext, signal: controller.signal });
     assert.deepEqual(opened, { authorized: false });
-    assert.deepEqual(state(), previous);
+    if (failure === "write failure") assert.deepEqual(state(), previous);
+    else assertCompensation(state(), previous);
     assert.equal(runtime["views"].get(key), oldView);
     assert.equal(runtime["pendingOpenViews"].size, 0);
     assert.equal(runtime["lastCommittedScanSeq"].get(key), watermark);
@@ -1864,9 +2041,12 @@ for (const failRename of [false, true]) {
       assert.deepEqual({ ...JSON.parse(boundDisk.toString()), reconciled: true, corrupted: false }, bound.snapshot);
       assert.match(String(warn.mock.calls.at(-1)?.arguments), /WRITE_FAILED/);
     } else {
-      assert.deepEqual(restored, { snapshot: previous, view: undefined, watermark: undefined, protected: new Set() });
+      assertCompensation(restored.snapshot, previous);
+      assert.deepEqual(restored, { snapshot: restored.snapshot, view: undefined, watermark: undefined, protected: new Set() });
       assert.deepEqual(visible(), restored);
-      assert.deepEqual(await readFile(path), previousDisk);
+      assert.deepEqual(JSON.parse((await readFile(path)).toString()), {
+        ...JSON.parse(previousDisk.toString()), journal: restored.snapshot.journal,
+      });
       assert.equal(warn.mock.callCount(), 0);
     }
   });
@@ -1917,7 +2097,7 @@ test("a first SDK open and its live nonce evidence share one worktree lookup at 
   const worker = await attach(spec, "worker", root.id, { workspaceId });
   env.now = getSwarmReservationEffectiveExpiryMs(state().reservations[0]);
   const lookup = t.mock.method(paseo.workspaces, "ref");
-  const request = { ...nativeOpen(spec, worker.id), metadata: worker.metadata, workspaceId };
+  const request = { ...nativeOpen(spec, worker.id), metadata: worker.metadata, workspaceId, cwd: worker.cwd };
   assert.ok((await runtime.authorizeOpenBefore(paseo, request, openContext)).authorized);
   assert.equal(lookup.mock.callCount(), 1);
   assert.equal(state().reservations[0].boundAgentId, worker.id);
@@ -1925,7 +2105,7 @@ test("a first SDK open and its live nonce evidence share one worktree lookup at 
 
 for (const failure of ["foreign parent", "unavailable"]) {
   test("a consumed SDK worktree with " + failure + " is isolated from Root reads, dispatch and recovery", async t => {
-    const { dispatch, runtime, state, attach, branches, env, paseo, board } = await fixture(t, 6);
+    const { dispatch, runtime, state, attach, branches, env, paseo, board, directory } = await fixture(t, 6);
     const [bad, good] = success(await dispatch({ operationId: "trees", tasks: [
       { ...task, taskId: "bad", isolation: "worktree" }, { ...task, taskId: "good", isolation: "worktree" },
     ] })).dispatches;
@@ -1933,12 +2113,12 @@ for (const failure of ["foreign parent", "unavailable"]) {
     t.mock.method(paseo.workspaces, "ref", (id: string) => ({
       refresh: async () => {
         if (id === "bad-tree" && failure === "unavailable") throw new Error("unavailable");
-        return { id, branch: branches.get(id), workspaceKind: "worktree",
+        return { id, workspaceDirectory: directory, branch: branches.get(id), workspaceKind: "worktree",
           parentWorkspaceId: id === "bad-tree" ? "foreign" : root.workspaceId };
       },
     }));
     await attach(good, "verified", root.id, { workspaceId: "good-tree" });
-    const open = { ...nativeOpen(bad, worker.id), metadata: worker.metadata, workspaceId: "bad-tree" };
+    const open = { ...nativeOpen(bad, worker.id), metadata: worker.metadata, workspaceId: "bad-tree", cwd: directory };
     assert.deepEqual(await runtime.authorizeOpenBefore(paseo, open, openContext), { authorized: false });
     success(await board({ action: "read" }));
     assert.equal(state().reservations[0].status, "reserved");
@@ -2172,7 +2352,7 @@ test("draining close rolls back a release when a newer open arrives in the publi
   env.now += 10;
   await runtime.onAgentEnded(paseo, { id: request.agentId, openSeq });
   assert.deepEqual(observed, ["released", "bound"]);
-  assert.deepEqual(state(), before);
+  assertCompensation(state(), before);
   const disk = await new SwarmStore(options).ensureLoaded("local", root.id);
   assert.deepEqual(disk?.reservations, before?.reservations);
   assert.equal(disk?.updatedAtMs, before?.updatedAtMs);
@@ -2209,8 +2389,9 @@ test("cancelling SDK create in the cold publication microtask restores the previ
   assert.equal(cold["lastCommittedScanSeq"].has(key), false);
   assert.equal(cold["pendingOpenViews"].size, 0);
   assert.doesNotMatch(JSON.stringify(canceled), /paseo-team-manager\.swarm-/);
-  assert.deepEqual(store.getState("local", root.id), before);
-  assert.deepEqual(await new SwarmStore(options).ensureLoaded("local", root.id), before);
+  const restored = store.getState("local", root.id);
+  assertCompensation(restored, before);
+  assert.deepEqual(await new SwarmStore(options).ensureLoaded("local", root.id), restored);
   const retry = await cold.authorizeCreateBefore(paseo, sdkCreate(spec));
   assert.ok(retry.metadata?.[SWARM_METADATA_KEYS.createNonce]);
   assert.equal(store.getState("local", root.id)?.reconciled, true);

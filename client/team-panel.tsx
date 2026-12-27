@@ -102,6 +102,7 @@ import {
   deriveSwarmAuthoritativeCapacityView,
   deriveSwarmBannerView,
   deriveSwarmOverrideResolutionStatus,
+  createSwarmScrollReconciler,
   describeAgentQueueBadge,
   evaluatePanelCatalogWorkspaceSync,
   formatSwarmProviderScope,
@@ -134,6 +135,7 @@ import {
   type SessionModeSegment,
   type SwarmModePatchInput,
   type SwarmProviderMutation,
+  type SwarmScrollReconciler,
   type WorkspaceQueuePoller,
   type WorkspaceQueuePollOutcome,
 } from "./settings-layout-model.ts";
@@ -156,6 +158,11 @@ import {
   type SwarmUpdateCoalescerLifecycle,
 } from "./swarm-panel-section.tsx";
 import {
+  openSwarmDashboardPanel,
+  type SwarmWorkspaceLayoutLike,
+} from "./swarm-task-model.ts";
+import { swarmMessages } from "./swarm-translations.ts";
+import {
   classifyArchiveStaleOutcome,
   collectLocalCommanderIds,
   computeRoleSlotCounts,
@@ -165,6 +172,7 @@ import {
   hasEligibleBusyQueueMembers,
   localizeModeLabel,
   localizeThinkingLabel,
+  resolveSwarmRootCommanderId,
   updateWorkspaceOverride,
 } from "./team-state.ts";
 
@@ -197,6 +205,7 @@ interface TeamPanelViewProps {
   readonly isCommanderSession?: Bool | null;
   readonly sessionTeamOverride?: Bool | null;
   readonly revision: number;
+  readonly hostId?: Str;
   readonly theme: PluginSurfaceProps["theme"];
   readonly layout: PluginSurfaceProps["layout"];
   readonly navigation: PluginSurfaceProps["navigation"];
@@ -215,6 +224,21 @@ function usePanelTabVisible(workspaceId: Str, tabId?: Str): Bool {
     return useWorkspaceLayout(workspaceId, selectVisible);
   } catch {
     return false;
+  }
+}
+
+function useSafeWorkspaceLayout(
+  workspaceId: Str,
+): SwarmWorkspaceLayoutLike | null {
+  if (typeof useWorkspaceLayout !== "function") {
+    return null;
+  }
+  try {
+    return useWorkspaceLayout(
+      workspaceId,
+    ) as unknown as SwarmWorkspaceLayoutLike;
+  } catch {
+    return null;
   }
 }
 
@@ -311,12 +335,28 @@ function TeamPanelView({
   isCommanderSession,
   sessionTeamOverride,
   revision,
+  hostId,
   theme,
   layout,
   navigation,
 }: TeamPanelViewProps) {
   const { t, locale } = useTranslation(messages);
+  const { t: ts } = useTranslation(swarmMessages);
   const toast = useToast();
+  const workspaceLayout = useSafeWorkspaceLayout(workspaceId);
+  const mainScrollRef = useRef<{
+    scrollTo?: (options: { y?: number; animated?: boolean }) => void;
+  } | null>(null);
+  const scrollContentContainerRef = useRef<unknown>(null);
+  const swarmScrollReconcilerRef = useRef<SwarmScrollReconciler | null>(null);
+  if (!swarmScrollReconcilerRef.current) {
+    swarmScrollReconcilerRef.current = createSwarmScrollReconciler();
+  }
+  useEffect(() => {
+    return () => {
+      swarmScrollReconcilerRef.current?.cancel();
+    };
+  }, []);
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const setSessionTeamMode = useRpc(setSessionTeamModeRpc);
@@ -920,15 +960,64 @@ function TeamPanelView({
     },
     panelVisible,
   );
-  // Strictly derive subscription workspaceId & rootCommanderId from scope-gated scopedState.
+  // Strictly derive subscription workspaceId & authoritative rootCommanderId from scope-gated scopedState.
   const scopedSwarmWorkspaceId = scopedState?.workspaceId ?? "";
   const swarmRootCommanderId = scopedState
-    ? agentId && currentAgentRecord?.isCommander === true
-      ? agentId
-      : (currentAgentRecord?.swarmRootCommanderId?.trim() ||
-        scopedState.activeCommanderId?.trim() ||
-        null)
+    ? resolveSwarmRootCommanderId({
+        agentId,
+        workspaceState: scopedState,
+      })
     : null;
+
+  // Unified parent-owned effectiveSwarmBoard & authoritative capacity for top bar, role cards, and SwarmPanelSection.
+  const swarmDetailScopeKey = `${scopedSwarmWorkspaceId}:${swarmRootCommanderId ?? ""}`;
+  const currentSwarmDetailScopeKeyRef = useRef<Str>(swarmDetailScopeKey);
+  currentSwarmDetailScopeKeyRef.current = swarmDetailScopeKey;
+  const latestParentSwarmBoardRef = useRef<WorkspaceSwarmBoardSummary | null>(
+    scopedState?.swarmBoard ?? null,
+  );
+  latestParentSwarmBoardRef.current = scopedState?.swarmBoard ?? null;
+  const clearedSwarmRunMarkerRef = useRef<ClearedSwarmRunMarker | null>(null);
+  const prevParentSwarmBoardRef = useRef<{
+    scopeKey: Str;
+    board: WorkspaceSwarmBoardSummary | null;
+  }>({
+    scopeKey: swarmDetailScopeKey,
+    board: scopedState?.swarmBoard ?? null,
+  });
+  const prevParentSwarmBoardForSameScope =
+    prevParentSwarmBoardRef.current.scopeKey === swarmDetailScopeKey
+      ? prevParentSwarmBoardRef.current.board
+      : undefined;
+  const parentSwarmBoardCleared =
+    prevParentSwarmBoardForSameScope != null &&
+    (scopedState?.swarmBoard ?? null) == null;
+  const activeClearedSwarmRunMarker =
+    clearedSwarmRunMarkerRef.current &&
+    clearedSwarmRunMarkerRef.current.scopeKey === swarmDetailScopeKey
+      ? clearedSwarmRunMarkerRef.current
+      : null;
+
+  const effectiveSwarmBoard = useMemo(
+    () =>
+      resolveScopedEffectiveSwarmBoard({
+        expectedScopeKey: swarmDetailScopeKey,
+        detailScopeKey: acceptedSwarmDetail.scopeKey,
+        parentBoard: scopedState?.swarmBoard ?? null,
+        detailBoard: acceptedSwarmDetail.board,
+        parentCleared: parentSwarmBoardCleared,
+        clearedRunMarker: activeClearedSwarmRunMarker,
+      }),
+    [
+      swarmDetailScopeKey,
+      acceptedSwarmDetail.scopeKey,
+      acceptedSwarmDetail.board,
+      scopedState?.swarmBoard,
+      parentSwarmBoardCleared,
+      activeClearedSwarmRunMarker,
+    ],
+  );
+
   const confirmedWorkspaceEnabledForScope =
     settingsConfirmed && scopedSwarmWorkspaceId
       ? (storeSettingsValues.workspaceOverrides[scopedSwarmWorkspaceId]
@@ -949,6 +1038,7 @@ function TeamPanelView({
   const shouldSubscribeSwarm = shouldSubscribeSwarmUpdates({
     enabled: Boolean(scopedState?.effectiveEnabled),
     swarmActive: swarmBanner.active,
+    boardStatus: effectiveSwarmBoard?.status ?? null,
     isPanelVisible: panelVisible,
     workspaceId: scopedSwarmWorkspaceId,
     confirmedGlobalEnabled: settingsConfirmed
@@ -1003,6 +1093,11 @@ function TeamPanelView({
 
   const handleSwarmUpdateEvent = useCallback(
     (event: SwarmUpdatesEvent) => {
+      // Wave 6A: ignore empty-root `sync` handshakes (`rootCommanderId: null`)
+      // before touching coalescer cursors or bumping the board version token.
+      if (event.rootCommanderId === null) {
+        return;
+      }
       const lifecycle = swarmCoalescerLifecycleRef.current;
       if (
         !panelMountedRef.current ||
@@ -1018,55 +1113,6 @@ function TeamPanelView({
       }
     },
     [swarmRootCommanderId],
-  );
-
-  // Unified parent-owned effectiveSwarmBoard & authoritative capacity for top bar, role cards, and SwarmPanelSection.
-  const swarmDetailScopeKey = `${scopedSwarmWorkspaceId}:${swarmRootCommanderId ?? ""}`;
-  const currentSwarmDetailScopeKeyRef = useRef<Str>(swarmDetailScopeKey);
-  currentSwarmDetailScopeKeyRef.current = swarmDetailScopeKey;
-  const latestParentSwarmBoardRef = useRef<WorkspaceSwarmBoardSummary | null>(
-    scopedState?.swarmBoard ?? null,
-  );
-  latestParentSwarmBoardRef.current = scopedState?.swarmBoard ?? null;
-  const clearedSwarmRunMarkerRef = useRef<ClearedSwarmRunMarker | null>(null);
-  const prevParentSwarmBoardRef = useRef<{
-    scopeKey: Str;
-    board: WorkspaceSwarmBoardSummary | null;
-  }>({
-    scopeKey: swarmDetailScopeKey,
-    board: scopedState?.swarmBoard ?? null,
-  });
-  const prevParentSwarmBoardForSameScope =
-    prevParentSwarmBoardRef.current.scopeKey === swarmDetailScopeKey
-      ? prevParentSwarmBoardRef.current.board
-      : undefined;
-  const parentSwarmBoardCleared =
-    prevParentSwarmBoardForSameScope != null &&
-    (scopedState?.swarmBoard ?? null) == null;
-  const activeClearedSwarmRunMarker =
-    clearedSwarmRunMarkerRef.current &&
-    clearedSwarmRunMarkerRef.current.scopeKey === swarmDetailScopeKey
-      ? clearedSwarmRunMarkerRef.current
-      : null;
-
-  const effectiveSwarmBoard = useMemo(
-    () =>
-      resolveScopedEffectiveSwarmBoard({
-        expectedScopeKey: swarmDetailScopeKey,
-        detailScopeKey: acceptedSwarmDetail.scopeKey,
-        parentBoard: scopedState?.swarmBoard ?? null,
-        detailBoard: acceptedSwarmDetail.board,
-        parentCleared: parentSwarmBoardCleared,
-        clearedRunMarker: activeClearedSwarmRunMarker,
-      }),
-    [
-      swarmDetailScopeKey,
-      acceptedSwarmDetail.scopeKey,
-      acceptedSwarmDetail.board,
-      scopedState?.swarmBoard,
-      parentSwarmBoardCleared,
-      activeClearedSwarmRunMarker,
-    ],
   );
 
   useEffect(() => {
@@ -3737,10 +3783,12 @@ function TeamPanelView({
 
   return (
     <ScrollView
+      ref={mainScrollRef as never}
       onLayout={handlePanelLayout}
+      onScrollBeginDrag={() => swarmScrollReconcilerRef.current?.cancel()}
       style={styles.screen}
-      contentContainerStyle={styles.content}
     >
+      <View ref={scrollContentContainerRef as never} style={styles.content}>
       {shouldSubscribeSwarm && scopedSwarmWorkspaceId ? (
         <SwarmLiveUpdatesBridge
           key={swarmSubscriptionScopeKey}
@@ -4681,24 +4729,84 @@ function TeamPanelView({
 
       {/* 2.5 True Swarm Hierarchy Tree, Tasks & Activity Feed */}
       {scopedState && (swarmBanner.active || effectiveSwarmBoard) ? (
-        <SwarmPanelSection
-          workspaceId={scopedState.workspaceId}
-          rootCommanderId={swarmRootCommanderId}
-          maxDepth={swarmBanner.maxDepth}
-          agents={scopedState.agents}
-          board={scopedState.swarmBoard ?? null}
-          boardVersionToken={swarmBoardVersionToken}
-          authoritativeCapacityView={unifiedSwarmCapacityView}
-          theme={theme}
-          isNarrow={isNarrow}
-          onOpenAgent={
-            navigation?.openAgent
-              ? (targetId) => navigation.openAgent({ agentId: targetId })
-              : undefined
-          }
-          onRefreshBoard={() => loadState({ silent: true, source: "manual" })}
-          onDetailBoardChange={handleSwarmDetailBoardChange}
-        />
+        <View
+          onLayout={(event) => {
+            const correctedY = swarmScrollReconcilerRef.current?.onOuterLayout(
+              event.nativeEvent.layout.y,
+            );
+            if (correctedY !== null && correctedY !== undefined) {
+              mainScrollRef.current?.scrollTo?.({
+                y: correctedY,
+                animated: true,
+              });
+            }
+          }}
+        >
+          <SwarmPanelSection
+            workspaceId={scopedState.workspaceId}
+            rootCommanderId={swarmRootCommanderId}
+            maxDepth={swarmBanner.maxDepth}
+            agents={scopedState.agents}
+            board={scopedState.swarmBoard ?? null}
+            boardVersionToken={swarmBoardVersionToken}
+            authoritativeCapacityView={unifiedSwarmCapacityView}
+            theme={theme}
+            isNarrow={isNarrow}
+            hostId={hostId}
+            navigation={navigation}
+            workspaceLayout={workspaceLayout}
+            scrollContentContainerRef={scrollContentContainerRef}
+            onOpenAgent={
+              navigation?.openAgent
+                ? (targetId) =>
+                    navigation.openAgent({
+                      agentId: targetId,
+                      ...(hostId ? { serverId: hostId } : {}),
+                    })
+                : undefined
+            }
+            onOpenDashboard={(focus) => {
+              const targetAgentId = swarmRootCommanderId;
+              if (!targetAgentId) {
+                toast.show(ts("panel.slashDashboardNoRootCommander"), {
+                  variant: "warning",
+                });
+                return;
+              }
+              const opened = openSwarmDashboardPanel(workspaceLayout, {
+                agentId: targetAgentId,
+                taskId: focus?.focusTaskId,
+                tab: focus?.focusContractKey ? "collaboration" : undefined,
+                contractKey: focus?.focusContractKey,
+                contractVersion: focus?.focusContractVersion ?? undefined,
+              });
+              if (!opened.ok) {
+                toast.show(ts("panel.openDashboardFailed"), {
+                  variant: "warning",
+                });
+              }
+            }}
+            onScrollToAbsoluteOffset={(absoluteY) => {
+              swarmScrollReconcilerRef.current?.cancel();
+              mainScrollRef.current?.scrollTo?.({
+                y: Math.max(0, absoluteY - 12),
+                animated: true,
+              });
+            }}
+            onScrollToOffset={(relativeY) => {
+              const targetY =
+                swarmScrollReconcilerRef.current?.jumpToRelativeOffset(
+                  relativeY,
+                ) ?? Math.max(0, relativeY - 12);
+              mainScrollRef.current?.scrollTo?.({
+                y: targetY,
+                animated: true,
+              });
+            }}
+            onRefreshBoard={() => loadState({ silent: true, source: "manual" })}
+            onDetailBoardChange={handleSwarmDetailBoardChange}
+          />
+        </View>
       ) : null}
 
       {/* 3. Workspace Sessions & Subagents Card (Promoted above Team Roster) */}
@@ -4922,6 +5030,7 @@ function TeamPanelView({
           ) : null}
         </View>
       ) : null}
+      </View>
     </ScrollView>
   );
 }
@@ -4932,6 +5041,7 @@ export function TeamAgentPanel({
   revision,
   tab,
   theme,
+  host,
   layout,
   navigation,
 }: PluginAgentPanelProps) {
@@ -4960,6 +5070,7 @@ export function TeamAgentPanel({
       isCommanderSession={sessionIdentity?.isCommander ?? null}
       sessionTeamOverride={sessionTeamOverride}
       revision={revision}
+      hostId={host.id}
       theme={theme}
       layout={layout}
       navigation={navigation}
@@ -4972,6 +5083,7 @@ export function TeamWorkspacePanel({
   revision,
   tab,
   theme,
+  host,
   layout,
   navigation,
 }: PluginWorkspacePanelProps) {
@@ -4980,6 +5092,7 @@ export function TeamWorkspacePanel({
       workspaceId={workspaceId}
       tabId={tab?.id}
       revision={revision}
+      hostId={host.id}
       theme={theme}
       layout={layout}
       navigation={navigation}

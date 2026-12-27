@@ -10,8 +10,10 @@ import {
 import {
   DEFAULT_TEAM_SETTINGS,
   SETTINGS_ID,
+  TeamPresetSchema,
   teamSettings,
   teamSettingsSchema,
+  type TeamPreset,
   type TeamSettingsValues,
 } from "../shared/settings.ts";
 import { resolvePostQueueConfirmedValues } from "./settings-layout-model.ts";
@@ -75,15 +77,18 @@ export type TeamSettingsPatch =
 
 const rpcContracts = settingsRpc(teamSettings.id);
 export const MAX_SETTINGS_WRITE_CONFLICT_RETRIES = 2;
+const MAX_FRESH_READ_HOST_RACE_RETRIES = 3;
 
 let boundClient: PluginClientContext | null = null;
 let bindGeneration = 0;
 let rpcReadSeq = 0;
+let hostHookDeliverySeq = 0;
 let lastRpcConfirmedSeq = 0;
 let lastRpcConfirmedSnapshot: {
   readonly values: TeamSettingsValues;
   readonly revision: string;
 } | null = null;
+const staleConfirmedRevisions = new Set<string>();
 let latestInFlightRpcRead: {
   readonly seq: number;
   readonly promise: Promise<FreshTeamSettingsReadResult>;
@@ -155,14 +160,62 @@ export function openPluginSettings(screenId = SETTINGS_ID): VoidResult {
   boundClient?.openSettings(screenId);
 }
 
+const MAX_TRACKED_STALE_REVISIONS = 128;
+
+function addBoundedStaleRevision(target: Set<string>, revision: string): VoidResult {
+  if (target.has(revision)) return;
+  if (target.size >= MAX_TRACKED_STALE_REVISIONS) {
+    const oldest = target.values().next().value;
+    if (typeof oldest === "string") {
+      target.delete(oldest);
+    }
+  }
+  target.add(revision);
+}
+
+function recordRpcConfirmedWriteRevision(
+  previousRevisions: readonly (string | null | undefined)[],
+  nextRevision: string,
+): VoidResult {
+  for (const rev of previousRevisions) {
+    if (rev && rev !== nextRevision) {
+      addBoundedStaleRevision(staleConfirmedRevisions, rev);
+    }
+  }
+  staleConfirmedRevisions.delete(nextRevision);
+}
+
+export function isStaleConfirmedSettingsRevision(
+  revision: string | null,
+): BoolResult {
+  if (revision === null) return false;
+  return (
+    snapshot.status === "ready" &&
+    snapshot.source === "rpc" &&
+    snapshot.revision !== null &&
+    snapshot.revision !== revision &&
+    staleConfirmedRevisions.has(revision)
+  );
+}
+
 export function syncSettingsSnapshot(
   values: TeamSettingsValues,
   revision: string,
 ): VoidResult {
+  if (isStaleConfirmedSettingsRevision(revision)) {
+    return;
+  }
   const preserveRpcSource =
     snapshot.status === "ready" &&
     snapshot.source === "rpc" &&
     snapshot.revision === revision;
+  if (!preserveRpcSource && snapshot.revision !== revision) {
+    hostHookDeliverySeq += 1;
+  }
+  // R3-P2-2: Keep superseded revisions in staleConfirmedRevisions even after the host
+  // catches up to the latest RPC revision (r2), so an out-of-order delayed r1 cannot
+  // regress the shared store. Only an authoritative RPC read/write clears a specific revision.
+  staleConfirmedRevisions.delete(revision);
   setSnapshot({
     values: safeParseTeamSettings(values),
     revision,
@@ -226,79 +279,116 @@ export function readFreshTeamSettings(): Promise<FreshTeamSettingsReadResult> {
 
   const promise = (async (): Promise<FreshTeamSettingsReadResult> => {
     try {
-      const result = await client.rpc(rpcContracts.read, {});
-      if (generation !== bindGeneration) {
-        return { ok: false };
-      }
-      if (seq !== rpcReadSeq) {
-        return resolveSupersededRpcRead(generation, seq);
-      }
+      let attempt = 0;
+      while (true) {
+        const observedHostDeliverySeq = hostHookDeliverySeq;
+        try {
+          const result = await client.rpc(rpcContracts.read, {});
+          if (generation !== bindGeneration) {
+            return { ok: false };
+          }
+          if (seq !== rpcReadSeq) {
+            return resolveSupersededRpcRead(generation, seq);
+          }
 
-      if (result.status === "ready") {
-        const parsed = teamSettingsSchema.safeParse(result.values ?? {});
-        if (parsed.success) {
-          lastRpcConfirmedSeq = seq;
-          lastRpcConfirmedSnapshot = {
-            values: parsed.data,
-            revision: result.revision,
-          };
+          const parsed =
+            result.status === "ready"
+              ? teamSettingsSchema.safeParse(result.values ?? {})
+              : null;
+          const hostAdvancedDuringRead =
+            hostHookDeliverySeq !== observedHostDeliverySeq &&
+            snapshot.status === "ready" &&
+            snapshot.source === "hook" &&
+            snapshot.revision !== null &&
+            (result.status !== "ready" ||
+              !parsed?.success ||
+              snapshot.revision !== result.revision);
+
+          if (hostAdvancedDuringRead) {
+            // R4-3-P2-3 + R5-3-P2: A newer host hook revision arrived while this RPC read was
+            // in flight. Never publish a potentially stale ready/invalid/parse-failed RPC result
+            // or mark the live host revision stale; re-read up to a bounded retry limit instead.
+            if (attempt < MAX_FRESH_READ_HOST_RACE_RETRIES) {
+              attempt += 1;
+              continue;
+            }
+            return { ok: false };
+          }
+
+          if (result.status === "ready" && parsed?.success) {
+            // Record superseded revision (e.g., r2 -> r1 revert) so delayed host deliveries
+            // of the previous revision cannot roll the shared store or save queue back.
+            recordRpcConfirmedWriteRevision(
+              [snapshot.revision, lastRpcConfirmedSnapshot?.revision],
+              result.revision,
+            );
+            lastRpcConfirmedSeq = seq;
+            lastRpcConfirmedSnapshot = {
+              values: parsed.data,
+              revision: result.revision,
+            };
+            setSnapshot({
+              values: parsed.data,
+              revision: result.revision,
+              status: "ready",
+              loaded: true,
+              saving: snapshot.saving,
+              source: "rpc",
+              rpcConfirmedSeq: lastRpcConfirmedSeq,
+            });
+            return {
+              ok: true,
+              values: parsed.data,
+              revision: result.revision,
+              rpcConfirmedSeq: lastRpcConfirmedSeq,
+            };
+          }
+
+          lastRpcConfirmedSnapshot = null;
           setSnapshot({
-            values: parsed.data,
-            revision: result.revision,
-            status: "ready",
+            values: DEFAULT_TEAM_SETTINGS,
+            revision: null,
+            status: "invalid",
             loaded: true,
             saving: snapshot.saving,
             source: "rpc",
             rpcConfirmedSeq: lastRpcConfirmedSeq,
           });
-          return {
-            ok: true,
-            values: parsed.data,
-            revision: result.revision,
-            rpcConfirmedSeq: lastRpcConfirmedSeq,
-          };
+          return { ok: false };
+        } catch (error) {
+          if (generation !== bindGeneration) {
+            return { ok: false };
+          }
+          if (seq !== rpcReadSeq) {
+            return resolveSupersededRpcRead(generation, seq);
+          }
+          const hostAdvancedDuringRead =
+            hostHookDeliverySeq !== observedHostDeliverySeq &&
+            snapshot.status === "ready" &&
+            snapshot.source === "hook" &&
+            snapshot.revision !== null;
+          if (hostAdvancedDuringRead) {
+            // R6-3-P2-1: SDK contract validators reject late `loading` responses (or transient
+            // errors) by throwing. Re-read under the same bounded host-race guard instead of
+            // skipping retries immediately.
+            if (attempt < MAX_FRESH_READ_HOST_RACE_RETRIES) {
+              attempt += 1;
+              continue;
+            }
+            return { ok: false };
+          }
+          console.warn("[paseo-team-manager] Failed to read settings", error);
+          if (snapshot.status !== "ready") {
+            setSnapshot({
+              ...snapshot,
+              revision: null,
+              status: "error",
+              loaded: true,
+            });
+          }
+          return { ok: false };
         }
-        lastRpcConfirmedSnapshot = null;
-        setSnapshot({
-          values: DEFAULT_TEAM_SETTINGS,
-          revision: null,
-          status: "invalid",
-          loaded: true,
-          saving: snapshot.saving,
-          source: "rpc",
-          rpcConfirmedSeq: lastRpcConfirmedSeq,
-        });
-        return { ok: false };
       }
-
-      lastRpcConfirmedSnapshot = null;
-      setSnapshot({
-        values: DEFAULT_TEAM_SETTINGS,
-        revision: null,
-        status: "invalid",
-        loaded: true,
-        saving: snapshot.saving,
-        source: "rpc",
-        rpcConfirmedSeq: lastRpcConfirmedSeq,
-      });
-      return { ok: false };
-    } catch (error) {
-      if (generation !== bindGeneration) {
-        return { ok: false };
-      }
-      if (seq !== rpcReadSeq) {
-        return resolveSupersededRpcRead(generation, seq);
-      }
-      console.warn("[paseo-team-manager] Failed to read settings", error);
-      if (snapshot.status !== "ready") {
-        setSnapshot({
-          ...snapshot,
-          revision: null,
-          status: "error",
-          loaded: true,
-        });
-      }
-      return { ok: false };
     } finally {
       if (latestInFlightRpcRead?.seq === seq) {
         latestInFlightRpcRead = null;
@@ -615,6 +705,11 @@ export interface SettingsSaveQueueDriver {
     revision: string | null,
     values: TeamSettingsValues,
   ) => void;
+  readonly adoptExternalConfirmedSnapshot: (
+    values: TeamSettingsValues,
+    revision: string,
+    supersededRevisions?: readonly (string | null | undefined)[],
+  ) => void;
   readonly getPendingUpdaters: () => readonly ((
     latest: TeamSettingsValues,
   ) => TeamSettingsValues)[];
@@ -686,7 +781,16 @@ export function createSettingsSaveQueueDriver(params: {
     readonly revision: string;
   }) => {
     // A live host RPC read supersedes any historical stale marker for this
-    // content-hash revision (e.g., another client reverted content back to r1).
+    // content-hash revision (e.g., another client reverted content back to r1),
+    // and marks any previous confirmed revision as superseded against late echoes.
+    for (const prevRev of [
+      confirmedStoreRevision,
+      latestRpcReloadBaseline?.revision,
+    ]) {
+      if (prevRev && prevRev !== fresh.revision) {
+        addBoundedStaleRevision(stalePreWriteRevisions, prevRev);
+      }
+    }
     stalePreWriteRevisions.delete(fresh.revision);
     const hostState = params.getHostState();
     confirmedStoreRevision =
@@ -710,7 +814,8 @@ export function createSettingsSaveQueueDriver(params: {
     );
     if (
       candidate.revision !== null &&
-      stalePreWriteRevisions.has(candidate.revision)
+      (stalePreWriteRevisions.has(candidate.revision) ||
+        isStaleConfirmedSettingsRevision(candidate.revision))
     ) {
       const storeState = params.getStoreState();
       if (
@@ -718,7 +823,8 @@ export function createSettingsSaveQueueDriver(params: {
         storeState.values !== null &&
         storeState.revision !== null &&
         (storeState.source === "rpc" ||
-          !stalePreWriteRevisions.has(storeState.revision))
+          (!stalePreWriteRevisions.has(storeState.revision) &&
+            !isStaleConfirmedSettingsRevision(storeState.revision)))
       ) {
         return {
           values: storeState.values,
@@ -849,10 +955,13 @@ export function createSettingsSaveQueueDriver(params: {
                 confirmedStoreRevision !== null &&
                 confirmedStoreRevision !== postRev
               ) {
-                stalePreWriteRevisions.add(confirmedStoreRevision);
+                addBoundedStaleRevision(
+                  stalePreWriteRevisions,
+                  confirmedStoreRevision,
+                );
               }
               if (revisionBefore !== null && revisionBefore !== postRev) {
-                stalePreWriteRevisions.add(revisionBefore);
+                addBoundedStaleRevision(stalePreWriteRevisions, revisionBefore);
               }
               stalePreWriteRevisions.delete(postRev);
               if (
@@ -952,7 +1061,7 @@ export function createSettingsSaveQueueDriver(params: {
           const rpcRev = storeState.revision!;
           const rpcVals = storeState.values!;
           if (hostState.revision === rpcRev) {
-            stalePreWriteRevisions.clear();
+            stalePreWriteRevisions.delete(rpcRev);
             confirmedStoreRevision = null;
             latestRpcReloadBaseline = null;
             lastSyncedRevision = hostState.revision;
@@ -961,13 +1070,16 @@ export function createSettingsSaveQueueDriver(params: {
             const postSnapRev =
               settledOutcome?.postWriteConfirmedSnapshot?.revision ?? null;
             if (postSnapRev !== null && postSnapRev !== rpcRev) {
-              stalePreWriteRevisions.add(postSnapRev);
+              addBoundedStaleRevision(stalePreWriteRevisions, postSnapRev);
             }
             if (
               confirmedStoreRevision !== null &&
               confirmedStoreRevision !== rpcRev
             ) {
-              stalePreWriteRevisions.add(confirmedStoreRevision);
+              addBoundedStaleRevision(
+                stalePreWriteRevisions,
+                confirmedStoreRevision,
+              );
             }
             stalePreWriteRevisions.delete(rpcRev);
             confirmedStoreRevision = rpcRev;
@@ -1004,7 +1116,9 @@ export function createSettingsSaveQueueDriver(params: {
               (hostState.revision === null ||
                 !stalePreWriteRevisions.has(hostState.revision))
             ) {
-              stalePreWriteRevisions.clear();
+              if (hostState.revision !== null) {
+                stalePreWriteRevisions.delete(hostState.revision);
+              }
               confirmedStoreRevision = null;
               latestRpcReloadBaseline = null;
               if (
@@ -1027,10 +1141,16 @@ export function createSettingsSaveQueueDriver(params: {
                 confirmedStoreRevision !== null &&
                 confirmedStoreRevision !== settledConfirmedRev
               ) {
-                stalePreWriteRevisions.add(confirmedStoreRevision);
+                addBoundedStaleRevision(
+                  stalePreWriteRevisions,
+                  confirmedStoreRevision,
+                );
               }
               if (decision.stalePreWriteRevision !== null) {
-                stalePreWriteRevisions.add(decision.stalePreWriteRevision);
+                addBoundedStaleRevision(
+                  stalePreWriteRevisions,
+                  decision.stalePreWriteRevision,
+                );
               }
               stalePreWriteRevisions.delete(settledConfirmedRev);
               confirmedStoreRevision = settledConfirmedRev;
@@ -1080,7 +1200,11 @@ export function createSettingsSaveQueueDriver(params: {
           storeState.source === "rpc" &&
           storeState.revision === revision
         ) {
-          stalePreWriteRevisions.clear();
+          addBoundedStaleRevision(
+            stalePreWriteRevisions,
+            confirmedStoreRevision,
+          );
+          stalePreWriteRevisions.delete(revision);
           confirmedStoreRevision = null;
           latestRpcReloadBaseline = null;
           params.onReconcileConfirmed(values);
@@ -1092,7 +1216,11 @@ export function createSettingsSaveQueueDriver(params: {
 
     // Gate BOTH shared store snapshot sync and local UI reconciliation behind
     // the stale intermediate revision guard before any side effects run.
-    if (revision !== null && stalePreWriteRevisions.has(revision)) {
+    if (
+      revision !== null &&
+      (stalePreWriteRevisions.has(revision) ||
+        isStaleConfirmedSettingsRevision(revision))
+    ) {
       const storeState = params.getStoreState();
       const storeHasDifferentRevision =
         storeState.ready &&
@@ -1102,8 +1230,22 @@ export function createSettingsSaveQueueDriver(params: {
         !storeState.ready &&
         confirmedStoreRevision !== null &&
         confirmedStoreRevision !== revision;
-      if (storeHasDifferentRevision || confirmedDiffersWithoutStore) {
-        if (!inFlight) {
+      const syncedDiffersWithoutStore =
+        !storeState.ready &&
+        lastSyncedRevision !== null &&
+        lastSyncedRevision !== revision &&
+        !stalePreWriteRevisions.has(lastSyncedRevision);
+      if (
+        storeHasDifferentRevision ||
+        confirmedDiffersWithoutStore ||
+        syncedDiffersWithoutStore
+      ) {
+        if (
+          !inFlight &&
+          (lastSyncedRevision === null ||
+            stalePreWriteRevisions.has(lastSyncedRevision) ||
+            isStaleConfirmedSettingsRevision(lastSyncedRevision))
+        ) {
           lastSyncedRevision = revision;
         }
         return;
@@ -1120,8 +1262,24 @@ export function createSettingsSaveQueueDriver(params: {
 
     // Never mark a host revision consumed while a queue pass is still inFlight;
     // the queue's finally reconciliation will align local state once settled.
+    // R3-P2-2: Retain superseded revisions in stalePreWriteRevisions even after
+    // host catches up to r2, so out-of-order delayed r1 cannot regress local UI.
     if (!inFlight) {
-      stalePreWriteRevisions.clear();
+      if (revision !== null) {
+        const storeState = params.getStoreState();
+        if (
+          storeState.ready &&
+          storeState.source === "rpc" &&
+          storeState.revision === revision
+        ) {
+          for (const prevRev of [confirmedStoreRevision, lastSyncedRevision]) {
+            if (prevRev && prevRev !== revision) {
+              addBoundedStaleRevision(stalePreWriteRevisions, prevRev);
+            }
+          }
+        }
+        stalePreWriteRevisions.delete(revision);
+      }
       confirmedStoreRevision = null;
       lastSyncedRevision = revision;
       params.onSyncHostSnapshot?.(values, revision);
@@ -1158,10 +1316,36 @@ export function createSettingsSaveQueueDriver(params: {
     }
   };
 
+  const adoptExternalConfirmedSnapshot = (
+    values: TeamSettingsValues,
+    revision: string,
+    supersededRevisions: readonly (string | null | undefined)[] = [],
+  ) => {
+    const hostState = params.getHostState();
+    for (const rev of [
+      ...supersededRevisions,
+      confirmedStoreRevision,
+      lastSyncedRevision,
+      hostState.revision,
+    ]) {
+      if (rev && rev !== revision) {
+        addBoundedStaleRevision(stalePreWriteRevisions, rev);
+      }
+    }
+    stalePreWriteRevisions.delete(revision);
+    confirmedStoreRevision =
+      revision !== hostState.revision ? revision : null;
+    latestRpcReloadBaseline = { values, revision };
+    if (!inFlight) {
+      params.onReconcileConfirmed(values);
+    }
+  };
+
   return {
     enqueue,
     flush,
     onHostRevision,
+    adoptExternalConfirmedSnapshot,
     getPendingUpdaters: () => (pendingSave ? [...pendingSave.updaters] : []),
     getLastSyncedRevision: () => lastSyncedRevision,
     getRevisionGuard,
@@ -1295,6 +1479,10 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
           rpcReadSeq += 1;
           const savedParsed = teamSettingsSchema.safeParse(result.values ?? {});
           if (savedParsed.success) {
+            recordRpcConfirmedWriteRevision(
+              [revision, lastRpcConfirmedSnapshot?.revision, snapshot.revision],
+              result.revision,
+            );
             lastRpcConfirmedSeq = rpcReadSeq;
             lastRpcConfirmedSnapshot = {
               values: savedParsed.data,
@@ -1359,11 +1547,324 @@ export function patchTeamSettings(patchOrUpdater: TeamSettingsPatch): AsyncBool 
   });
 }
 
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
+  }
+  if (value && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = canonicalizeValue((value as Record<string, unknown>)[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function areTeamPresetsEquivalent(
+  left: TeamPreset,
+  right: TeamPreset,
+): boolean {
+  const parsedLeft = TeamPresetSchema.safeParse(left);
+  const parsedRight = TeamPresetSchema.safeParse(right);
+  if (!parsedLeft.success || !parsedRight.success) {
+    return false;
+  }
+  return (
+    JSON.stringify(canonicalizeValue(parsedLeft.data)) ===
+    JSON.stringify(canonicalizeValue(parsedRight.data))
+  );
+}
+
+export type AppendTeamPresetErrorCode =
+  | "INVALID_PRESET"
+  | "PRESET_ID_CONFLICT"
+  | "STORE_UNAVAILABLE"
+  | "SAVE_FAILED";
+
+export type AppendTeamPresetResult =
+  | {
+      readonly ok: true;
+      readonly preset: TeamPreset;
+      readonly deduplicated: boolean;
+      readonly confirmedValues?: TeamSettingsValues;
+      readonly confirmedRevision?: string | null;
+    }
+  | {
+      readonly ok: false;
+      readonly code: AppendTeamPresetErrorCode;
+      readonly error: string;
+    };
+
+/**
+ * Appends a newly imported or AI-planned preset using the serialized settings write queue.
+ * - Fixes preset.id before entering the queue so conflict retries never create duplicate presets.
+ * - On conflict retry, if the same ID with equivalent content already exists, treats it as saved (idempotent).
+ * - If the same ID exists with different content, fails explicitly with PRESET_ID_CONFLICT without overwriting.
+ * - Never modifies defaultPresetId, workspaceOverrides, enabled, or other unrelated settings.
+ */
+export function appendNewTeamPresetIdempotently(
+  presetInput: TeamPreset,
+): Promise<AppendTeamPresetResult> {
+  const parsedPreset = TeamPresetSchema.safeParse(presetInput);
+  if (!parsedPreset.success) {
+    return Promise.resolve({
+      ok: false,
+      code: "INVALID_PRESET",
+      error: "INVALID_PRESET",
+    });
+  }
+  const fixedPreset = parsedPreset.data;
+  const generation = bindGeneration;
+  const client = boundClient;
+  if (!client) {
+    return Promise.resolve({
+      ok: false,
+      code: "STORE_UNAVAILABLE",
+      error: "STORE_UNAVAILABLE",
+    });
+  }
+
+  return enqueueTeamSettingsWrite(async (): Promise<AppendTeamPresetResult> => {
+    try {
+      if (generation !== bindGeneration || boundClient !== client) {
+        return {
+          ok: false,
+          code: "STORE_UNAVAILABLE",
+          error: "STORE_UNAVAILABLE",
+        };
+      }
+
+      const tryAppend = async (): Promise<
+        | {
+            status: "saved";
+            preset: TeamPreset;
+            deduplicated: boolean;
+            confirmedValues: TeamSettingsValues;
+            confirmedRevision: string | null;
+          }
+        | { status: "conflict" }
+        | { status: "id_conflict" }
+        | { status: "failed"; error: string }
+      > => {
+        if (snapshot.status === "invalid") {
+          return { status: "failed", error: "SETTINGS_INVALID" };
+        }
+        if (snapshot.status !== "ready" || snapshot.revision === null) {
+          await refreshTeamSettings();
+        }
+        if (
+          generation !== bindGeneration ||
+          snapshot.status !== "ready" ||
+          snapshot.revision === null
+        ) {
+          return { status: "failed", error: "STORE_NOT_READY" };
+        }
+
+        const existing = snapshot.values.presets.find(
+          (item) => item.id === fixedPreset.id,
+        );
+        if (existing) {
+          if (areTeamPresetsEquivalent(existing, fixedPreset)) {
+            return {
+              status: "saved",
+              preset: existing,
+              deduplicated: true,
+              confirmedValues: snapshot.values,
+              confirmedRevision: snapshot.revision,
+            };
+          }
+          return { status: "id_conflict" };
+        }
+
+        // R3-P2-2: Re-check dangling defaultPresetId and workspaceOverrides references on EVERY CAS attempt
+        // so appending a preset never silently activates a stale/dangling scope override.
+        const reservedByDanglingDefault =
+          snapshot.values.defaultPresetId.trim() === fixedPreset.id;
+        const reservedByDanglingWorkspace = Object.values(
+          snapshot.values.workspaceOverrides ?? {},
+        ).some((override) => override?.presetId?.trim() === fixedPreset.id);
+        if (reservedByDanglingDefault || reservedByDanglingWorkspace) {
+          return { status: "id_conflict" };
+        }
+
+        const revision = snapshot.revision;
+        const nextValues = {
+          ...snapshot.values,
+          presets: [...snapshot.values.presets, fixedPreset],
+        };
+        const parsedValues = teamSettingsSchema.safeParse(nextValues);
+        if (!parsedValues.success) {
+          return { status: "failed", error: "INVALID_SETTINGS_SNAPSHOT" };
+        }
+
+        const result = await client.rpc(rpcContracts.write, {
+          revision,
+          values: parsedValues.data,
+        });
+        if (generation !== bindGeneration) {
+          return { status: "failed", error: "STORE_REBOUND" };
+        }
+
+        if (result.status === "saved") {
+          rpcReadSeq += 1;
+          const savedParsed = teamSettingsSchema.safeParse(result.values ?? {});
+          if (savedParsed.success) {
+            recordRpcConfirmedWriteRevision(
+              [revision, lastRpcConfirmedSnapshot?.revision, snapshot.revision],
+              result.revision,
+            );
+            lastRpcConfirmedSeq = rpcReadSeq;
+            lastRpcConfirmedSnapshot = {
+              values: savedParsed.data,
+              revision: result.revision,
+            };
+            setSnapshot({
+              values: savedParsed.data,
+              revision: result.revision,
+              status: "ready",
+              loaded: true,
+              saving: pendingWriteCount > 1,
+              source: "rpc",
+              rpcConfirmedSeq: lastRpcConfirmedSeq,
+            });
+            const savedPreset =
+              savedParsed.data.presets.find(
+                (item) => item.id === fixedPreset.id,
+              ) ?? fixedPreset;
+            return {
+              status: "saved",
+              preset: savedPreset,
+              deduplicated: false,
+              confirmedValues: savedParsed.data,
+              confirmedRevision: result.revision,
+            };
+          }
+          lastRpcConfirmedSnapshot = null;
+          setSnapshot({
+            values: DEFAULT_TEAM_SETTINGS,
+            revision: null,
+            status: "invalid",
+            loaded: true,
+            saving: pendingWriteCount > 1,
+            source: "rpc",
+            rpcConfirmedSeq: lastRpcConfirmedSeq,
+          });
+          return { status: "failed", error: "INVALID_SAVED_SETTINGS" };
+        }
+        if (result.status === "conflict") {
+          return { status: "conflict" };
+        }
+        return { status: "failed", error: result.status };
+      };
+
+      for (
+        let retry = 0;
+        retry <= MAX_SETTINGS_WRITE_CONFLICT_RETRIES;
+        retry += 1
+      ) {
+        const outcome = await tryAppend();
+        if (outcome.status === "saved") {
+          return {
+            ok: true,
+            preset: outcome.preset,
+            deduplicated: outcome.deduplicated,
+            confirmedValues: outcome.confirmedValues,
+            confirmedRevision: outcome.confirmedRevision,
+          };
+        }
+        if (outcome.status === "id_conflict") {
+          return {
+            ok: false,
+            code: "PRESET_ID_CONFLICT",
+            error: "PRESET_ID_CONFLICT",
+          };
+        }
+        if (outcome.status !== "conflict") {
+          return {
+            ok: false,
+            code: "SAVE_FAILED",
+            error: outcome.error,
+          };
+        }
+        if (retry >= MAX_SETTINGS_WRITE_CONFLICT_RETRIES) {
+          return {
+            ok: false,
+            code: "SAVE_FAILED",
+            error: "WRITE_CONFLICT_EXHAUSTED",
+          };
+        }
+        await refreshTeamSettings();
+        if (
+          generation !== bindGeneration ||
+          snapshot.status !== "ready" ||
+          snapshot.revision === null
+        ) {
+          return {
+            ok: false,
+            code: "SAVE_FAILED",
+            error: "REFRESH_AFTER_CONFLICT_FAILED",
+          };
+        }
+      }
+
+      return {
+        ok: false,
+        code: "SAVE_FAILED",
+        error: "SAVE_FAILED",
+      };
+    } catch (error) {
+      if (generation === bindGeneration) {
+        console.warn("[paseo-team-manager] Failed to append team preset", error);
+      }
+      return {
+        ok: false,
+        code: "SAVE_FAILED",
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+}
+
+export function applySavedPresetScope(options: {
+  presetId: string;
+  setAsDefault?: boolean;
+  workspaceId?: string;
+}): AsyncBool {
+  const targetPresetId = options.presetId.trim();
+  const targetWorkspaceId = options.workspaceId?.trim() || "";
+  if (!targetPresetId || (!options.setAsDefault && !targetWorkspaceId)) {
+    return Promise.resolve(false);
+  }
+  return patchTeamSettings((current) => {
+    if (!current.presets.some((item) => item.id === targetPresetId)) {
+      throw new Error("PRESET_NOT_FOUND");
+    }
+    const patch: TeamSettingsPatchInput = {};
+    if (options.setAsDefault) {
+      patch.defaultPresetId = targetPresetId;
+    }
+    if (targetWorkspaceId) {
+      const existingOverride = current.workspaceOverrides[targetWorkspaceId] ?? {};
+      patch.workspaceOverrides = {
+        ...current.workspaceOverrides,
+        [targetWorkspaceId]: {
+          ...existingOverride,
+          presetId: targetPresetId,
+        },
+      };
+    }
+    return patch;
+  });
+}
+
 export function bindSettingsStore(client: PluginClientContext): () => VoidResult {
   bindGeneration += 1;
   rpcReadSeq += 1;
+  hostHookDeliverySeq = 0;
   lastRpcConfirmedSeq = 0;
   lastRpcConfirmedSnapshot = null;
+  staleConfirmedRevisions.clear();
   latestInFlightRpcRead = null;
   pendingWriteCount = 0;
   writeQueue = Promise.resolve();
@@ -1426,8 +1927,10 @@ export function bindSettingsStore(client: PluginClientContext): () => VoidResult
       boundClient = null;
       bindGeneration += 1;
       rpcReadSeq += 1;
+      hostHookDeliverySeq = 0;
       lastRpcConfirmedSeq = 0;
       lastRpcConfirmedSnapshot = null;
+      staleConfirmedRevisions.clear();
       latestInFlightRpcRead = null;
       pendingWriteCount = 0;
       writeQueue = Promise.resolve();

@@ -74,7 +74,7 @@ async function setup(t: TestContext, targetConcurrency?: number) {
   const host = { ready: true, error: false, now: Date.now() };
   const branches = new Map<string, string>();
   const paseo = { workspaces: { ref: (id: string) => ({ refresh: async () => ({
-    id, workspaceKind: "worktree", branch: branches.get(id), parentWorkspaceId: commander.workspaceId,
+    id, workspaceDirectory: directory, workspaceKind: "worktree", branch: branches.get(id), parentWorkspaceId: commander.workspaceId,
   }) }) }, agents: {
     ref: (id: string) => ({
       address: { serverId: "local" }, refresh: async () => ({ agent: rows.find(row => row.id === id) }),
@@ -150,7 +150,7 @@ async function setup(t: TestContext, targetConcurrency?: number) {
     if (spec.kind === "worktree") branches.set(workspaceId, spec.createWorkspaceParams.branchName);
     const row = {
       id, parentAgentId: parent.id, status: "running" as const, labels: params.labels, provider: hookProvider(spec),
-      workspaceId, metadata: {}, title: params.title, background: false, cwd: commander.cwd,
+      workspaceId, metadata: {}, title: params.title, background: false, cwd: directory,
     };
     rows.push(row);
     await runtime.onAgentCreated(paseo, row);
@@ -276,6 +276,21 @@ test("Swarm receipts share normalized JSON values and keep multiline status out 
   const result = await execute(boardTool, { action: "read" });
   assert.match(result.text!, /^\*\*蜂群黑板\*\* · active with details · 修订 1\n\n/);
   assert.deepEqual(result.structuredContent, { ok: true, revision: 1, status, score: null, values: [null, 1] });
+});
+
+test("the Swarm wire boundary excludes private fields and redacts absolute paths from legacy text", async t => {
+  const { runtime, boardTool, execute } = await setup(t);
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, revision: 1, status: "active", operationReceipts: [{ operationId: "private" }],
+    reservations: [{ createNonce: "private" }], stack: "private host stack", nonce: "private", ticket: "private",
+    messages: [{ body: "See /path/to/private" }, { body: "Review src/nonce.ts" }],
+    metadata: { [SWARM_METADATA_KEYS.createNonce]: "private" },
+  }));
+  const result = await execute(boardTool, { action: "read" });
+  assert.deepEqual(result.structuredContent, {
+    ok: true, revision: 1, status: "active", metadata: {},
+    messages: [{ body: "[REDACTED]" }, { body: "Review src/nonce.ts" }],
+  });
 });
 
 test("Swarm aliases use the same label and Lead semantics as their readers", () => {
@@ -455,6 +470,12 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
   function check(name: string, schema: z.ZodType) {
     for (const io of ["input", "output"] as const) {
       const json = z.toJSONSchema(schema, { io });
+      if (name.startsWith("team_")) {
+        const wire = JSON.stringify(json);
+        assert.doesNotMatch(wire, /\$ref|\$defs|\\[pP]\{/);
+        if (name.startsWith("team_swarm_")) assert.ok(Buffer.byteLength(wire) < 4096);
+        t.diagnostic(name + " " + io + " " + Buffer.byteLength(wire) + " bytes");
+      }
       for (const [path, pattern] of schemaPatterns(json, name + "." + io)) {
         assert.doesNotMatch(pattern, /\\[pP]\{|\\x00-\\x1f/, path + " " + pattern);
       }

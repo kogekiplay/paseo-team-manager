@@ -48,11 +48,14 @@ import {
   classifyDesktopQaTabIndicator,
   classifyResponsiveWidth,
   classifySessionTitleMutationFeedback,
+  createHostTeamSettingsReader,
   DEFAULT_SETTINGS_TAB,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
   getCompactMemberPoolSummary,
+  openSwarmDashboardForRootTarget,
   shouldFetchDesktopQaStatus,
+  slashArgsRequireHostPresets,
   splitPresetMembers,
 } from "../settings-layout-model.ts";
 import {
@@ -103,6 +106,9 @@ import {
   removePoolSlot,
   removeSessionMemberOverride,
   resolveProviderBrandKey,
+  resolveSwarmRootCommanderId,
+  resolveSwarmRootTarget,
+  resolveTeamSlashCommand,
   setAllPresetMembersAuto,
   shouldApplyModelPickerSelection,
   shouldUseModelPicker,
@@ -4485,6 +4491,531 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     assert.match(
       rosterSrc,
       /const refreshKey = `\$\{agentId\}:\$\{data\.callId\}:\$\{activeSnapshot\.swarmExpiresAt\}`;/,
+    );
+  });
+
+  it("[v0.18.0 Wave 2B] parses /team dashboard and /team board slash commands cleanly", () => {
+    assert.deepEqual(parseTeamSlashArgs("dashboard"), { kind: "dashboard" });
+    assert.deepEqual(parseTeamSlashArgs("  DASHBOARD  "), { kind: "dashboard" });
+    assert.deepEqual(parseTeamSlashArgs("board"), { kind: "dashboard" });
+    assert.deepEqual(parseTeamSlashArgs("swarm-dashboard"), {
+      kind: "dashboard",
+    });
+  });
+
+  it("[v0.18.0 Fix Wave 4B P2-8] preserves colliding preset IDs 'board'/'dashboard' on bare /team <id> while keeping /team swarm-dashboard unambiguous", () => {
+    const basePresets = DEFAULT_TEAM_SETTINGS.presets;
+
+    // 1. Without colliding presets, /team dashboard and /team board open dashboard
+    assert.deepEqual(resolveTeamSlashCommand("dashboard", basePresets), {
+      kind: "dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("board", basePresets), {
+      kind: "dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("swarm-dashboard", basePresets), {
+      kind: "dashboard",
+    });
+
+    // 2. With user presets literally named "board" and "dashboard", bare /team <id> selects the preset!
+    const boardPreset = TeamPresetSchema.parse({
+      ...basePresets[0],
+      id: "board",
+      name: "Board Preset",
+    });
+    const dashboardPreset = TeamPresetSchema.parse({
+      ...basePresets[0],
+      id: "dashboard",
+      name: "Dashboard Preset",
+    });
+    const collidingPresets = [...basePresets, boardPreset, dashboardPreset];
+
+    assert.deepEqual(resolveTeamSlashCommand("board", collidingPresets), {
+      kind: "preset",
+      presetId: "board",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("dashboard", collidingPresets), {
+      kind: "preset",
+      presetId: "dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("BOARD", collidingPresets), {
+      kind: "preset",
+      presetId: "board",
+    });
+
+    // 3. Explicit /team swarm-dashboard ALWAYS opens dashboard even with collisions!
+    assert.deepEqual(
+      resolveTeamSlashCommand("swarm-dashboard", collidingPresets),
+      { kind: "dashboard" },
+    );
+  });
+
+  it("[v0.18.0 Fix Wave 4B P2-6] resolves authoritative rootCommanderId for Commander, Lead, Worker, and returns null when unresolved", () => {
+    const makeWsAgent = (
+      overrides: Partial<WorkspaceTeamAgent> & { agentId: string },
+    ): WorkspaceTeamAgent & {
+      readonly agentWorkspaceId: string | null;
+      readonly cwd: string | null;
+      readonly isExternalWorktree: boolean;
+    } => ({
+      title: overrides.agentId,
+      roleId: null,
+      presetId: "default-fullstack",
+      parentAgentId: null,
+      agentWorkspaceId: null,
+      cwd: null,
+      isExternalWorktree: false,
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      modeId: null,
+      thinkingOptionId: null,
+      status: "running",
+      isCommander: false,
+      background: false,
+      updatedAt: "2026-12-27T00:00:00.000Z",
+      ...overrides,
+    });
+
+    const workspaceState = {
+      activeCommanderId: "cmd-root",
+      agents: [
+        makeWsAgent({
+          agentId: "cmd-root",
+          isCommander: true,
+          sessionKind: "root-commander",
+        }),
+        makeWsAgent({
+          agentId: "lead-fe",
+          roleId: "frontend",
+          parentAgentId: "cmd-root",
+          swarmRootCommanderId: "cmd-root",
+          sessionKind: "team-member",
+        }),
+        makeWsAgent({
+          agentId: "worker-ui",
+          roleId: "frontend",
+          parentAgentId: "lead-fe",
+          // No explicit swarmRootCommanderId -> must walk parentAgentId chain!
+          sessionKind: "team-member",
+        }),
+      ],
+    };
+
+    // Commander resolves to itself
+    assert.equal(
+      resolveSwarmRootCommanderId({ agentId: "cmd-root", workspaceState }),
+      "cmd-root",
+    );
+    // Lead resolves to root commander (NOT lead-fe!)
+    assert.equal(
+      resolveSwarmRootCommanderId({ agentId: "lead-fe", workspaceState }),
+      "cmd-root",
+    );
+    // Worker walks parent chain lead-fe -> cmd-root (NOT worker-ui!)
+    assert.equal(
+      resolveSwarmRootCommanderId({ agentId: "worker-ui", workspaceState }),
+      "cmd-root",
+    );
+
+    // Unresolved workspace with ONLY a regular non-commander agent returns null (NEVER returns worker's own agentId!)
+    assert.equal(
+      resolveSwarmRootCommanderId({
+        agentId: "solo-worker",
+        workspaceState: {
+          activeCommanderId: null,
+          agents: [
+            makeWsAgent({
+              agentId: "solo-worker",
+              roleId: "backend",
+              isCommander: false,
+            }),
+          ],
+        },
+      }),
+      null,
+    );
+  });
+
+  it("[v0.18.0 Fix Wave 5B R2-P2-3] stops at nested-commander boundary without piercing to outer commander and returns Root Commander's workspaceId for cross-worktree workers", () => {
+    const makeWsAgent = (
+      overrides: Partial<WorkspaceTeamAgent> & { agentId: string },
+    ): WorkspaceTeamAgent & {
+      readonly agentWorkspaceId: string | null;
+      readonly cwd: string | null;
+      readonly isExternalWorktree: boolean;
+    } => ({
+      title: overrides.agentId,
+      roleId: null,
+      presetId: "default-fullstack",
+      parentAgentId: null,
+      agentWorkspaceId: "ws-main",
+      cwd: null,
+      isExternalWorktree: false,
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      modeId: null,
+      thinkingOptionId: null,
+      status: "running",
+      isCommander: false,
+      background: false,
+      updatedAt: "2026-12-27T00:00:00.000Z",
+      ...overrides,
+    });
+
+    // 1. worker -> nested-commander -> outer-commander MUST stop at nested-commander!
+    const nestedWorkspaceState = {
+      workspaceId: "ws-nested",
+      activeCommanderId: "outer-cmd",
+      agents: [
+        makeWsAgent({
+          agentId: "outer-cmd",
+          isCommander: true,
+          sessionKind: "root-commander",
+          agentWorkspaceId: "ws-outer",
+        }),
+        makeWsAgent({
+          agentId: "nested-cmd",
+          parentAgentId: "outer-cmd",
+          isCommander: true,
+          sessionKind: "nested-commander",
+          agentWorkspaceId: "ws-nested",
+        }),
+        makeWsAgent({
+          agentId: "worker-under-nested",
+          roleId: "frontend",
+          parentAgentId: "nested-cmd",
+          isCommander: false,
+          sessionKind: "team-member",
+          agentWorkspaceId: "ws-worker-wt",
+          isExternalWorktree: true,
+        }),
+      ],
+    };
+
+    const workerTarget = resolveSwarmRootTarget({
+      agentId: "worker-under-nested",
+      workspaceState: nestedWorkspaceState,
+    });
+    assert.deepEqual(workerTarget, {
+      rootCommanderId: "nested-cmd",
+      workspaceId: "ws-nested",
+    });
+
+    const nestedSelfTarget = resolveSwarmRootTarget({
+      agentId: "nested-cmd",
+      workspaceState: nestedWorkspaceState,
+    });
+    assert.deepEqual(nestedSelfTarget, {
+      rootCommanderId: "nested-cmd",
+      workspaceId: "ws-nested",
+    });
+
+    // 2. Cross-worktree worker resolved via ancestorSessions MUST carry Root Commander's workspaceId (not worktree workspaceId)!
+    const crossWorktreeTarget = resolveSwarmRootTarget({
+      agentId: "worker-wt",
+      sessionState: {
+        agentId: "worker-wt",
+        sessionKind: "team-member",
+        isCommander: false,
+        isNestedCommander: false,
+        parentAgentId: "lead-wt",
+        workspaceId: "ws-worktree-2",
+        roleSource: "metadata",
+      },
+      ancestorSessions: [
+        {
+          agentId: "lead-wt",
+          sessionKind: "team-member",
+          isCommander: false,
+          isNestedCommander: false,
+          parentAgentId: "root-cmd-main",
+          workspaceId: "ws-worktree-1",
+          roleSource: "metadata",
+        },
+        {
+          agentId: "root-cmd-main",
+          sessionKind: "root-commander",
+          isCommander: true,
+          isNestedCommander: false,
+          parentAgentId: null,
+          workspaceId: "ws-main",
+        },
+      ],
+      workspaceState: null,
+    });
+    assert.deepEqual(crossWorktreeTarget, {
+      rootCommanderId: "root-cmd-main",
+      workspaceId: "ws-main",
+    });
+
+    // 3. unmanaged-child / conflict MUST return null instead of falling back to activeCommanderId.
+    assert.equal(
+      resolveSwarmRootTarget({
+        agentId: "rogue-child",
+        sessionState: {
+          agentId: "rogue-child",
+          sessionKind: "unmanaged-child",
+          isCommander: false,
+          isNestedCommander: false,
+          parentAgentId: "outer-cmd",
+          workspaceId: "ws-outer",
+        },
+        workspaceState: nestedWorkspaceState,
+      }),
+      null,
+    );
+  });
+
+  it("[v0.18.0 Fix Wave 5B R2-P2-4] gives colliding preset 'swarm-dashboard' precedence, offers collision-free multi-word dashboard commands, and reads host-scoped settings in index.client.tsx", () => {
+    const basePresets = DEFAULT_TEAM_SETTINGS.presets;
+    const swarmDashPreset = TeamPresetSchema.parse({
+      ...basePresets[0],
+      id: "swarm-dashboard",
+      name: "Swarm Dashboard Preset",
+    });
+    const boardPreset = TeamPresetSchema.parse({
+      ...basePresets[0],
+      id: "board",
+      name: "Board Preset",
+    });
+    const dashboardPreset = TeamPresetSchema.parse({
+      ...basePresets[0],
+      id: "dashboard",
+      name: "Dashboard Preset",
+    });
+    const allColliding = [
+      ...basePresets,
+      swarmDashPreset,
+      boardPreset,
+      dashboardPreset,
+    ];
+
+    // ALL bare aliases prefer existing presets with the same ID!
+    assert.deepEqual(resolveTeamSlashCommand("swarm-dashboard", allColliding), {
+      kind: "preset",
+      presetId: "swarm-dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("SWARM-DASHBOARD", allColliding), {
+      kind: "preset",
+      presetId: "swarm-dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("board", allColliding), {
+      kind: "preset",
+      presetId: "board",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("dashboard", allColliding), {
+      kind: "preset",
+      presetId: "dashboard",
+    });
+
+    // Multi-word commands are guaranteed collision-free (preset IDs cannot contain spaces).
+    assert.deepEqual(resolveTeamSlashCommand("swarm dashboard", allColliding), {
+      kind: "dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("open dashboard", allColliding), {
+      kind: "dashboard",
+    });
+    assert.deepEqual(resolveTeamSlashCommand("open board", allColliding), {
+      kind: "dashboard",
+    });
+
+    // Verify index.client.tsx reads host-scoped settings via settingsRpc(teamSettings.id)
+    // and routes cross-workspace dashboards via openSwarmDashboardForRootTarget.
+    const entrySrc = fs.readFileSync(
+      path.join(process.cwd(), "index.client.tsx"),
+      "utf8",
+    );
+    assert.match(entrySrc, /const teamSettingsRpc = settingsRpc\(teamSettings\.id\)/);
+    assert.match(entrySrc, /const settingsResult = await readHostTeamSettings\(rpc\)/);
+    assert.match(entrySrc, /client\.workspaceLayout\(wsId\)/);
+    assert.match(entrySrc, /slash\.settingsReadFailed/);
+  });
+
+  it("[v0.18.0 Fix Wave 6B P2-2 (R2-P2-3)] cross-workspace dashboard open explicitly switches foreground to Root workspace even when workspaceLayout.open succeeds", () => {
+    const layoutOpens: Array<{ wsId: string; target: unknown }> = [];
+    const clientOpenPanels: Array<{
+      readonly panelId: string;
+      readonly options: {
+        readonly workspaceId: string;
+        readonly agentId?: string;
+        readonly location?: "workspace" | "explorer";
+      };
+    }> = [];
+    const navOpenWorkspaces: Array<{ workspaceId: string }> = [];
+    const fallbacks: string[] = [];
+
+    // 1. Cross-workspace WITHOUT navigation.openWorkspace (standard PluginAgentCommandContext):
+    // MUST invoke client.openPanel with Root workspaceId, agentId, and location: "workspace"
+    // so Paseo both opens the panel AND switches foreground to Root's workspace!
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker-worktree",
+      currentWorkspaceLayout: {
+        open(target) {
+          layoutOpens.push({ wsId: "ws-worker-worktree", target });
+        },
+      },
+      getWorkspaceLayout(wsId) {
+        return {
+          open(target) {
+            layoutOpens.push({ wsId, target });
+          },
+        };
+      },
+      openPanelOnClient(panelId, options) {
+        clientOpenPanels.push({ panelId, options });
+      },
+      openPanelFallback(panelId) {
+        fallbacks.push(panelId);
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.equal(layoutOpens.length, 0);
+    assert.deepEqual(clientOpenPanels, [
+      {
+        panelId: "swarm-dashboard",
+        options: {
+          workspaceId: "ws-root",
+          agentId: "root-cmd-1",
+          location: "workspace",
+        },
+      },
+    ]);
+    assert.equal(fallbacks.length, 0);
+
+    // 2. Cross-workspace WITH navigation.openWorkspace:
+    // Opens panel in Root's workspaceLayout AND explicitly navigates foreground to Root's workspace!
+    clientOpenPanels.length = 0;
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-worker-worktree",
+      currentWorkspaceLayout: undefined,
+      getWorkspaceLayout(wsId) {
+        return {
+          open(target) {
+            layoutOpens.push({ wsId, target });
+          },
+        };
+      },
+      openPanelOnClient(panelId, options) {
+        clientOpenPanels.push({ panelId, options });
+      },
+      openPanelFallback(panelId) {
+        fallbacks.push(panelId);
+      },
+      navigation: {
+        openWorkspace(input) {
+          navOpenWorkspaces.push({ workspaceId: input.workspaceId });
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.equal(layoutOpens.length, 1);
+    assert.equal(layoutOpens[0]?.wsId, "ws-root");
+    assert.deepEqual(navOpenWorkspaces, [{ workspaceId: "ws-root" }]);
+    assert.equal(clientOpenPanels.length, 0);
+
+    // 3. Same-workspace keeps currentWorkspaceLayout.open(...) without calling client.openPanel
+    layoutOpens.length = 0;
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
+      currentWorkspaceId: "ws-root",
+      currentWorkspaceLayout: {
+        open(target) {
+          layoutOpens.push({ wsId: "ws-root", target });
+        },
+      },
+      getWorkspaceLayout() {
+        throw new Error("should not be called for same workspace");
+      },
+      openPanelOnClient(panelId, options) {
+        clientOpenPanels.push({ panelId, options });
+      },
+      openPanelFallback(panelId) {
+        fallbacks.push(panelId);
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.equal(layoutOpens.length, 1);
+    assert.equal(clientOpenPanels.length, 0);
+  });
+
+  it("[v0.18.0 Fix Wave 6B P2-3 (R2-P2-4)] distinguishes host settings read failure from missing colliding preset across cold/hot states and isolates hosts", async () => {
+    const basePresets = DEFAULT_TEAM_SETTINGS.presets;
+    const hostASettings = {
+      ...DEFAULT_TEAM_SETTINGS,
+      presets: [
+        ...basePresets,
+        TeamPresetSchema.parse({
+          ...basePresets[0],
+          id: "swarm-dashboard",
+          name: "Host A Custom Swarm Dashboard Preset",
+        }),
+      ],
+    };
+
+    const readerHostA = createHostTeamSettingsReader();
+    const readerHostB = createHostTeamSettingsReader();
+
+    // 1. Cold-state RPC failure on Host A -> ok: false (NEVER silently treated as no colliding preset!)
+    const coldFailA = await readerHostA.read(async () => {
+      throw new Error("temporary RPC timeout");
+    });
+    assert.equal(coldFailA.ok, false);
+    assert.equal(slashArgsRequireHostPresets("swarm-dashboard"), true);
+    assert.equal(slashArgsRequireHostPresets("dashboard"), true);
+    assert.equal(slashArgsRequireHostPresets("board"), true);
+    assert.equal(slashArgsRequireHostPresets("custom-preset"), true);
+    assert.equal(slashArgsRequireHostPresets("preset my-team"), true);
+    // Explicit non-preset commands still allowed during cold settings failure
+    assert.equal(slashArgsRequireHostPresets(""), false);
+    assert.equal(slashArgsRequireHostPresets("panel"), false);
+    assert.equal(slashArgsRequireHostPresets("settings"), false);
+    assert.equal(slashArgsRequireHostPresets("swarm dashboard"), false);
+    assert.equal(slashArgsRequireHostPresets("open dashboard"), false);
+
+    // 2. Host A succeeds once -> caches Host A's confirmed presets
+    const hotOkA = await readerHostA.read(async () => ({
+      status: "ready",
+      values: hostASettings,
+    }));
+    assert.equal(hotOkA.ok, true);
+    if (hotOkA.ok) {
+      assert.equal(hotOkA.fromCache, false);
+    }
+
+    // 3. Subsequent transient RPC failure on Host A uses Host A's own cache -> preset wins, NOT dashboard!
+    const hotFallbackA = await readerHostA.read(async () => {
+      throw new Error("transient host A read error");
+    });
+    assert.equal(hotFallbackA.ok, true);
+    if (hotFallbackA.ok) {
+      assert.equal(hotFallbackA.fromCache, true);
+      assert.deepEqual(
+        resolveTeamSlashCommand("swarm-dashboard", hotFallbackA.values.presets),
+        { kind: "preset", presetId: "swarm-dashboard" },
+      );
+    }
+
+    // 4. Multi-host isolation: Host B has NEVER confirmed settings -> Host A's cache MUST NOT leak to Host B!
+    assert.equal(readerHostB.getLastConfirmed(), null);
+    const coldFailB = await readerHostB.read(async () => {
+      throw new Error("transient host B read error");
+    });
+    assert.equal(coldFailB.ok, false);
+
+    // When Host B succeeds without a colliding preset, /team swarm-dashboard opens dashboard on Host B.
+    const okB = await readerHostB.read(async () => ({
+      status: "ready",
+      values: DEFAULT_TEAM_SETTINGS,
+    }));
+    assert.equal(okB.ok, true);
+    assert.deepEqual(
+      resolveTeamSlashCommand("swarm-dashboard", okB.values.presets),
+      { kind: "dashboard" },
     );
   });
 });

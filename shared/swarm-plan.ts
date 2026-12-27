@@ -8,6 +8,39 @@ export const DEFAULT_LEAD_MAX_HELPERS = 3;
 export const SWARM_HANDOFF_MAX_CHARS = 1500;
 export const MAX_AGENT_TITLE_CHARS = 60;
 
+export function detectSensitiveSwarmSecret(text: string): boolean {
+  return /authorization["']?\s*[:=]|\bbearer\s+\S|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(text)
+    || /\b(?:sk-|AIza|ghp_|gho_|xoxb-|AKIA)[\w-]+/.test(text)
+    || /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@?#]*:[^\s/@?#]+@/i.test(text)
+    || /(?:^|\s)["']?(?:--(?:proxy-)?user(?:=|["']?\s+)|-[uU](?:=|["']?\s+)?)(?:"[^"\r\n:]*:[^"\r\n]+"|'[^'\r\n:]*:[^'\r\n]+'|[^\s:'"]*:[^\s]+)/.test(text)
+    || /(?:^|[^\w-])--(?:api[_-]?key|(?:(?:auth|access|refresh|api)[_-]?)?token|(?:client[_-]?)?secret|password)\s+(?!--)\S/i.test(text)
+    || /(?:api[_-]?key|secret|password|\bpwd)["']?\s*[:=]/i.test(text)
+    || /(?<!\b(?:design|color|style|theme|spacing|font|layout|css|ui|motion)[_-])token["']?\s*[:=]/i.test(text);
+}
+
+export function sanitizeSwarmText(text: string, maxChars: number): string {
+  // Redact the entire field before truncation, including multiline or incomplete PEM blocks.
+  const safe = detectSensitiveSwarmSecret(text) ? "[REDACTED]" : text;
+  return safe.slice(0, Math.max(0, maxChars)).replace(/[\ud800-\udbff]$/, "");
+}
+
+// Public diagnostics and projection fields must not contain host locations or private binding data.
+export function isSafeSwarmPublicId(text: string): boolean {
+  return !detectSensitiveSwarmSecret(text)
+    && !/(?:nonce["']?\s*[:=]|file:\/\/|(?:^|[\s("'=[\x60:：])(?:\/|\\|[a-z]:[\\/])|[\p{Cc}\p{Cs}\p{Bidi_Control}])/iu.test(text);
+}
+
+export function isSafeSwarmPublicText(text: string): boolean {
+  return !/nonce/i.test(text) && isSafeSwarmPublicId(text);
+}
+
+export function sanitizeSwarmHint(text: string): string | undefined {
+  const hint = text.trim();
+  const actions = hint.replace(/\b(?:resolve|send_back|complete_run)(?:\/(?:resolve|send_back|complete_run))+\b/g, "");
+  if (!hint || !isSafeSwarmPublicText(hint) || /[\\/]/.test(actions)) return;
+  return sanitizeSwarmText(hint, 240).trimEnd();
+}
+
 // The caller has already parsed and trimmed the request. Keep all submitted
 // fields, including run controls, and preserve task and fanout target order.
 export function serializeSwarmPlanRequest(request: Readonly<Record<string, unknown>>): string {
@@ -24,6 +57,7 @@ export interface SwarmPlanTaskSpec {
   goal: string;
   dependsOn?: readonly string[];
   writePaths?: readonly string[];
+  claimScopes?: readonly string[];
   resources?: readonly string[];
   isolation?: "inherit" | "worktree";
   baseRef?: string;
@@ -49,12 +83,23 @@ export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "tit
   slices: readonly SwarmPlanSlice[];
 }
 
-export type SwarmPlanInput =
+export interface SwarmPlanExtensions {
+  runId?: string;
+  generation?: number;
+  brief?: string;
+  briefAcceptance?: readonly string[];
+  briefNonGoals?: readonly string[];
+  briefWritePaths?: readonly string[];
+  briefApproval?: "auto" | "required";
+}
+export type SwarmPlanInput = SwarmPlanExtensions & (
   | { tasks: readonly SwarmPlanTaskSpec[]; fanout?: never }
-  | { fanout: SwarmPlanFanout; tasks?: never };
+  | { fanout: SwarmPlanFanout; tasks?: never }
+);
 
-export type ExpandedSwarmTask = Required<Omit<SwarmPlanTaskSpec, "baseRef" | "branchName">>
-  & Pick<SwarmPlanTaskSpec, "baseRef" | "branchName">;
+type OptionalTaskFields = "baseRef" | "branchName" | "claimScopes";
+export type ExpandedSwarmTask = Required<Omit<SwarmPlanTaskSpec, OptionalTaskFields>>
+  & Pick<SwarmPlanTaskSpec, OptionalTaskFields>;
 
 function requiredText(value: string, field: string): string {
   if (typeof value !== "string" || !value.trim()) throw new TypeError(`${field} must be a non-empty string`);
@@ -118,8 +163,8 @@ function expandFanout(fanout: SwarmPlanFanout): SwarmPlanTaskSpec[] {
 }
 
 // Stable across retries and batch reordering. Collisions are rejected like explicit duplicate IDs.
-function defaultTaskId(roleId: string, title: string, goal: string, paths: string[], resources: string[]) {
-  const content = JSON.stringify([roleId, title, goal, paths, resources]);
+function defaultTaskId(roleId: string, title: string, goal: string, paths: string[], resources: string[], scopes?: string[]) {
+  const content = JSON.stringify([roleId, title, goal, paths, resources, ...(scopes ? [scopes] : [])]);
   let hash = 2166136261;
   for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
   return `${roleId}-${(hash >>> 0).toString(36)}`;
@@ -138,9 +183,10 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
     const title = requiredText(spec.title, "title");
     const goal = requiredText(spec.goal, "goal");
     const writePaths = [...new Set(list(spec.writePaths, "writePaths").map(path => normalizeSwarmWritePath(path, false)))];
+    const claimScopes = spec.claimScopes === undefined ? undefined : normalizeSwarmClaimScopes(spec.claimScopes);
     const resources = list(spec.resources, "resources");
     const taskId = spec.taskId === undefined
-      ? defaultTaskId(roleId, title, goal, writePaths, resources)
+      ? defaultTaskId(roleId, title, goal, writePaths, resources, claimScopes)
       : markerId(spec.taskId, "taskId");
     if (ids.has(taskId)) throw new TypeError(`Duplicate taskId: ${taskId}`);
     ids.add(taskId);
@@ -149,6 +195,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
     if (typeof allowLeadSpawn !== "boolean") throw new TypeError("allowLeadSpawn must be boolean");
     return {
       taskId, roleId, title, goal, writePaths, resources, isolation, allowLeadSpawn,
+      ...(claimScopes && { claimScopes }),
       ...(spec.baseRef !== undefined && { baseRef: requiredText(spec.baseRef, "baseRef") }),
       ...(spec.branchName !== undefined && { branchName: requiredText(spec.branchName, "branchName") }),
       dependsOn: list(spec.dependsOn, "dependsOn").map(id => markerId(id, "dependsOn")),
@@ -221,6 +268,31 @@ export function validateSwarmTaskDag(
 
 const caseInsensitivePaths = globalThis.process?.platform === "darwin" || globalThis.process?.platform === "win32";
 
+// Keep an NFC display spelling on the board. Only comparison keys fold case.
+export function normalizeSwarmClaimPath(raw: string, caseInsensitive = caseInsensitivePaths): string {
+  if (typeof raw !== "string" || raw.length > 1024 || !raw.trim() || raw.trim() !== raw
+    || /[\p{Cc}\p{Cs}\p{Bidi_Control}*?[\]{}:<>|"]/u.test(raw) || detectSensitiveSwarmSecret(raw)) {
+    throw new TypeError("Invalid literal claim path");
+  }
+  const path = raw.normalize("NFC").replace(/\\/g, "/");
+  const parts = path.split("/").filter(part => part !== "" && part !== ".");
+  if (path.startsWith("/") || !parts.length || parts.some(part => /[. ]$/.test(part)
+    || /^(?:\.git|paseo-team-manager\.data)$/i.test(part)
+    || /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[. ]|$)/i.test(part))) {
+    throw new TypeError("Expected a safe workspace-relative path");
+  }
+  const normalized = parts.join("/");
+  if (normalized.length > 1024 || /(?:^|\/)plugin-data\/paseo-team-manager(?:\/|$)/i.test(normalized)) {
+    throw new TypeError("Invalid claim boundary");
+  }
+  return caseInsensitive ? normalized.toLowerCase().normalize("NFC") : normalized;
+}
+
+export function normalizeSwarmClaimScopes(paths: readonly string[]): string[] {
+  if (!Array.isArray(paths) || paths.length < 1 || paths.length > 16) throw new RangeError("Expected 1..16 claim scopes");
+  return [...new Set(Array.from(paths, path => normalizeSwarmClaimPath(path, false)))];
+}
+
 export function normalizeSwarmWritePath(rawPath: string, caseInsensitive = caseInsensitivePaths): string {
   const path = requiredText(rawPath, "writePath").replace(/\\/g, "/");
   const parts = path.split("/").filter(part => part !== "" && part !== ".");
@@ -234,7 +306,11 @@ export function normalizeSwarmWritePath(rawPath: string, caseInsensitive = caseI
 
 // Intersect two glob patterns, once over path components (**), then over characters (*, ?).
 // A star can advance past itself or consume the other side's next token and stay in place.
-function globsOverlap(left: string[], right: string[], star: "*" | "**"): boolean {
+export type SwarmPathType = "file" | "directory" | "unknown";
+
+function globsOverlap(
+  left: string[], right: string[], star: "*" | "**", leftFile = false, rightFile = false,
+): boolean {
   const paths = star === "**";
   const pending = [[0, 0]];
   const visited = new Set<number>();
@@ -250,12 +326,10 @@ function globsOverlap(left: string[], right: string[], star: "*" | "**"): boolea
       if (a === star) pending.push([i + 1, j]);
       if (b === star) pending.push([i, j + 1]);
     } else if (a === star || b === star) {
-      // Without filesystem access, reserve final names with an extension for matching
-      // against the suffix after **. Extensionless paths can also denote directories.
-      const leftFile = paths && i + 1 === left.length && a.slice(1).includes(".");
-      const rightFile = paths && j + 1 === right.length && b.slice(1).includes(".");
-      if (!leftFile || j + 1 === right.length) pending.push([i + 1, j]);
-      if (!rightFile || i + 1 === left.length) pending.push([i, j + 1]);
+      // A recursive wildcard may consume an entire directory and still match descendants.
+      // A verified file or the end of another glob must intersect the remaining suffix.
+      if (!paths || !leftFile || i + 1 < left.length || j + 1 === right.length) pending.push([i + 1, j]);
+      if (!paths || !rightFile || j + 1 < right.length || i + 1 === left.length) pending.push([i, j + 1]);
     } else if (a === b || (paths ? componentsOverlap(a, b) : a === "?" || b === "?")) {
       pending.push([i + 1, j + 1]);
     }
@@ -267,10 +341,14 @@ function componentsOverlap(a: string, b: string) {
   return (/[?*]/.test(a) || /[?*]/.test(b)) && globsOverlap([...a], [...b], "*");
 }
 
-export function swarmWritePathsConflict(a: string, b: string, caseInsensitive = caseInsensitivePaths): boolean {
+export function swarmWritePathsConflict(
+  a: string, b: string, caseInsensitive = caseInsensitivePaths,
+  leftType: SwarmPathType = "unknown", rightType: SwarmPathType = "unknown",
+): boolean {
   const left = normalizeSwarmWritePath(a, caseInsensitive);
   const right = normalizeSwarmWritePath(b, caseInsensitive);
-  return globsOverlap(left.split("/"), right.split("/"), "**");
+  const patterns = /[*?]/.test(left) && /[*?]/.test(right);
+  return globsOverlap(left.split("/"), right.split("/"), "**", patterns || leftType === "file", patterns || rightType === "file");
 }
 
 export interface SwarmConflictTask extends Pick<SwarmPlanTaskSpec, "writePaths" | "resources" | "isolation" | "branchName"> {
@@ -358,29 +436,40 @@ export function formatSwarmAgentTitle(prefix: string, title: string, copyIndex?:
   return truncate(`[${role}]${copy} ${summary}`, MAX_AGENT_TITLE_CHARS);
 }
 
-export type SwarmContextHandoffSpec = SwarmPlanTaskSpec & { taskId: string; parentTaskId?: string };
+export type SwarmContextHandoffSpec = SwarmPlanTaskSpec & {
+  taskId: string;
+  parentTaskId?: string;
+  feedback?: string | null;
+  brief?: string;
+};
 
 export function buildSwarmContextHandoff(spec: SwarmContextHandoffSpec): string {
   const desktop = spec.resources?.some(value => resourceKey(value) === desktopResource);
+  const dynamic = !!spec.claimScopes?.length;
   const lines = [
-    `任务：${spec.taskId} · ${spec.title}`,
-    spec.parentTaskId && `父任务：${spec.parentTaskId}`,
-    spec.dependsOn?.length && `依赖：${spec.dependsOn.join("、")}`,
+    "任务：" + spec.taskId,
+    dynamic && "动态写入前须用 team_swarm_board claim_files 逐文件认领，成功后才可写，结束用 release_files 释放。",
     desktop && "桌面操作仅限 Root 直属 QA，先取得 team_desktop_qa_lock 单槽锁，禁止转派 Helper。",
-    `写入边界：${spec.writePaths?.length ? spec.writePaths.join("、") : "只读"}`,
-    spec.resources?.length && `独占资源：${spec.resources.join("、")}`,
-    spec.forbidden?.length && `禁止：${spec.forbidden.join("、")}`,
-    spec.contractRefs?.length && `契约：${spec.contractRefs.join("、")}`,
-    spec.blueprintRefs?.length && `蓝图：${spec.blueprintRefs.join("、")}`,
-    `目标：${spec.goal}`,
-    spec.acceptance?.length && `验收：${spec.acceptance.join("、")}`,
-    spec.decisions?.length && `已定决策：${spec.decisions.join("、")}`,
+    spec.feedback && "评审反馈（修正后重新验证）：" + truncate(spec.feedback, 180),
+    "写入边界：" + (spec.writePaths?.length ? spec.writePaths.join("、") : dynamic ? "仅限动态认领" : "只读"),
+    dynamic && "认领范围：" + spec.claimScopes!.join("、"),
+    spec.contractRefs?.length && "契约：" + spec.contractRefs.join("、"),
+    spec.forbidden?.length && "禁止：" + spec.forbidden.join("、"),
+    spec.parentTaskId && "父任务：" + spec.parentTaskId,
+    spec.dependsOn?.length && "依赖：" + spec.dependsOn.join("、"),
+    spec.resources?.length && "独占资源：" + spec.resources.join("、"),
+    spec.blueprintRefs?.length && "蓝图：" + spec.blueprintRefs.join("、"),
+    spec.brief && "运行目标：" + truncate(spec.brief, 160),
+    "标题：" + spec.title,
+    "目标：" + spec.goal,
+    spec.acceptance?.length && "验收：" + spec.acceptance.join("、"),
+    spec.decisions?.length && "已定决策：" + spec.decisions.join("、"),
   ].filter((line): line is string => !!line);
   const full = lines.join("\n");
   if (full.length <= SWARM_HANDOFF_MAX_CHARS) return full;
-  // Preserve every section, then spend spare space in priority order on the boundaries and refs.
-  const notice = "交接已截断，执行前请按任务 ID 和引用读取完整内容。";
-  const lengths = lines.map(line => Math.min(line.length, 80));
+  const notice = "交接已截断，执行前请按任务 ID 和引用读取完整内容，边界不明时禁止写入。";
+  // Reserve the ID and a minimum for every section before expanding by priority.
+  const lengths = lines.map((line, index) => Math.min(line.length, index === 0 ? 260 : 54));
   let spare = SWARM_HANDOFF_MAX_CHARS - notice.length - lines.length - lengths.reduce((sum, n) => sum + n, 0);
   const brief = lines.map((line, index) => {
     const extra = Math.min(spare, line.length - lengths[index]);
@@ -404,6 +493,9 @@ export interface SwarmNativeDispatchInput {
   /** For worktrees, supply only the actual destination returned by create_workspace. */
   workspaceId?: string;
   reuseAgentId?: string;
+  returnedBy?: string | null;
+  feedback?: string | null;
+  brief?: string;
 }
 
 function baseBranch(ref: string): string {
@@ -423,7 +515,7 @@ function workspaceParams(task: ExpandedSwarmTask, dispatchId: string) {
 
 export type SwarmDispatchRejection =
   | "unresolved-model" | "fallback-caller" | "role-mismatch" | "invalid-depth"
-  | "root-qa-required" | "worktree-required" | "invalid-settings";
+  | "root-qa-required" | "worktree-required" | "invalid-settings" | "returned-owner-excluded";
 
 function checkSwarmDispatchMember(resolvedMember: SwarmNativeDispatchInput["resolvedMember"]) {
   if (!resolvedMember || resolvedMember.status === "unresolved") return { ok: false, reason: "unresolved-model" } as const;
@@ -456,12 +548,15 @@ export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
   const desktop = task.resources.some(value => resourceKey(value) === desktopResource);
   if (desktop && (depth !== 1 || resolveFreefallRoleTier(task.roleId) !== "operator")) return reject("root-qa-required");
 
-  const prompt = buildSwarmContextHandoff({ ...task, parentTaskId: input.parentTaskId });
+  const prompt = buildSwarmContextHandoff({
+    ...task, parentTaskId: input.parentTaskId, feedback: input.feedback, brief: input.brief,
+  });
   const workspaceId = input.workspaceId?.trim();
   const target = { ...identity, ok: true as const };
   if (input.reuseAgentId !== undefined) {
     if (task.isolation === "worktree" && !workspaceId) return reject("worktree-required");
     const agentId = requiredText(input.reuseAgentId, "reuseAgentId");
+    if (agentId === input.returnedBy) return reject("returned-owner-excluded");
     return {
       ...target, kind: "reuse" as const,
       subscribeAgentParams: { agentId },

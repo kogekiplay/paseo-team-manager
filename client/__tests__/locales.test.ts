@@ -957,4 +957,155 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "Swarm 任务 {{done}}/{{total}} · 进行 {{inProgress}} · 预留 {{reserved}}",
     );
   });
+
+  it("includes all v0.18.0 Wave 2C project teams, AI planner, and dashboard slash keys in both locales", () => {
+    const v018Wave2cKeys = [
+      "settings.orchestration.projectTeamsAction",
+      "settings.orchestration.aiPlannerAction",
+      "settings.presets.setDefaultToast",
+      "settings.projectTeams.modalTitle",
+      "settings.projectTeams.subtitle",
+      "settings.projectTeams.tabs.discoverImport",
+      "settings.projectTeams.tabs.exportPreset",
+      "settings.projectTeams.discoverFilesAction",
+      "settings.projectTeams.preview.untrustedStrippedNotice",
+      "settings.projectTeams.preview.savedLocalMemberNameHint",
+      "settings.projectTeams.preview.desktopQaWarning",
+      "settings.projectTeams.preview.modelUnavailableWarning",
+      "settings.projectTeams.preview.importAsNewPresetAction",
+      "settings.projectTeams.export.copyJsonAction",
+      "settings.projectTeams.export.exportFileAction",
+      "settings.projectTeams.export.emptyPresetError",
+      "settings.projectTeams.export.tooManyMembersError",
+      "settings.projectTeams.export.exceedsMaxBytesError",
+      "settings.projectTeams.export.serializeFailedError",
+      "settings.projectTeams.export.overwriteTitle",
+      "settings.projectTeams.export.overwriteDescriptionDiff",
+      "settings.projectTeams.export.overwritePurposeChangedTag",
+      "settings.projectTeams.export.overwriteDiffFailedError",
+      "settings.projectTeams.export.overwriteUnparsedBlockedHint",
+      "settings.projectTeams.export.confirmOverwriteLabel",
+      "settings.projectTeams.export.writeUnsupportedError",
+      "settings.projectTeams.export.contentChangedError",
+      "settings.teamPlanner.modalTitle",
+      "settings.teamPlanner.subtitle",
+      "settings.teamPlanner.safetyNotice",
+      "settings.teamPlanner.scopedCatalogLoadingStatus",
+      "settings.teamPlanner.scopedCatalogErrorStatus",
+      "settings.teamPlanner.composerTargetUnavailableHint",
+      "settings.teamPlanner.preparePromptAction",
+      "settings.teamPlanner.insertComposerAction",
+      "settings.teamPlanner.copyPromptAction",
+      "settings.teamPlanner.readTimelineAction",
+      "settings.teamPlanner.validateProposalAction",
+      "settings.teamPlanner.preview.savePresetAction",
+    ];
+    for (const key of v018Wave2cKeys) {
+      const enVal = en.get(key);
+      const zhVal = zhCN.get(key);
+      assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
+      assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
+    }
+    // R3-P2-5 / R3-P2-6: slug hints must match ProjectTeamSlugSchema (no underscores, reserved & sensitive patterns anywhere)
+    assert.match(en.get("settings.projectTeams.export.invalidSlugHint") ?? "", /no underscores/i);
+    assert.match(en.get("settings.projectTeams.export.invalidSlugHint") ?? "", /nonce/i);
+    assert.match(en.get("settings.projectTeams.export.invalidSlugHint") ?? "", /anywhere/i);
+    assert.match(zhCN.get("settings.projectTeams.export.invalidSlugHint") ?? "", /不允许下划线/);
+    assert.match(zhCN.get("settings.projectTeams.export.invalidSlugHint") ?? "", /nonce/i);
+    assert.match(zhCN.get("settings.projectTeams.export.invalidSlugHint") ?? "", /任意位置/);
+    assert.equal((zhCN.get("settings.projectTeams.export.invalidSlugHint") ?? "").includes("前缀"), false);
+
+    // Wave 6B / 6C contract: symmetric slash.settingsReadFailed key
+    assert.equal(
+      en.get("slash.settingsReadFailed"),
+      "Could not read team settings for this host. Please try again.",
+    );
+    assert.equal(
+      zhCN.get("slash.settingsReadFailed"),
+      "无法读取当前宿主机团队配置，请稍后重试。",
+    );
+
+    // P2-4: entire client/locales/en.json must contain zero em-dash (—) characters
+    const enEmDashKeys = Array.from(en.entries())
+      .filter(([, value]) => value.includes("—"))
+      .map(([key]) => key);
+    assert.deepEqual(
+      enEmDashKeys,
+      [],
+      `client/locales/en.json must not contain any em-dash (—); found in: ${enEmDashKeys.join(", ")}`,
+    );
+
+    // R3-P1-3: overwrite diff detail keys exist in both locales
+    for (const key of [
+      "settings.projectTeams.export.overwriteRoleNameDiff",
+      "settings.projectTeams.export.overwritePurposeDiff",
+      "settings.projectTeams.export.overwriteModelHintDiff",
+      "settings.projectTeams.export.overwriteConcurrencyDiff",
+      "settings.projectTeams.export.overwriteNoChanges",
+    ]) {
+      assert.ok(en.has(key), `Missing en.json key: ${key}`);
+      assert.ok(zhCN.has(key), `Missing zh-CN.json key: ${key}`);
+    }
+
+    // R3-P2-8: no-workspace / no-active-session copy guides user to open a workspace/session first
+    assert.match(en.get("settings.teamPlanner.noWorkspacesHint") ?? "", /active session/i);
+    assert.match(zhCN.get("settings.teamPlanner.noWorkspacesHint") ?? "", /活跃会话/);
+    assert.match(en.get("settings.teamPlanner.noAgentsHint") ?? "", /start an active session/i);
+    assert.match(zhCN.get("settings.teamPlanner.noAgentsHint") ?? "", /启动一个活跃会话/);
+    assert.equal((en.get("settings.teamPlanner.noAgentsHint") ?? "").includes("use Copy Prompt"), false);
+    assert.equal((zhCN.get("settings.teamPlanner.noAgentsHint") ?? "").includes("请复制提示词"), false);
+    assert.ok((en.get("slash.argumentHint") ?? "").includes("dashboard"));
+    assert.ok((zhCN.get("slash.argumentHint") ?? "").includes("dashboard"));
+    assert.ok((en.get("slash.invalidArgs") ?? "").includes("dashboard"));
+    assert.ok((zhCN.get("slash.invalidArgs") ?? "").includes("dashboard"));
+  });
+
+  it("enforces v0.18.0 OVERVIEW.md and OVERVIEW.zh-CN.md coverage and marketplace compliance", () => {
+    const repoRoot = path.resolve(CURRENT_DIR, "..", "..");
+    const enOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8");
+    const zhOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.zh-CN.md"), "utf8");
+
+    assert.equal(
+      enOverview.includes("—"),
+      false,
+      "OVERVIEW.md must not contain any em-dash (—)",
+    );
+
+    const installCommandRe =
+      /\b(npm\s+install|npm\s+i\b|pnpm\s+add|yarn\s+add|paseo\s+plugin\s+install|npx\s|git\s+clone)\b/i;
+    assert.equal(
+      installCommandRe.test(enOverview),
+      false,
+      "OVERVIEW.md must not contain install commands",
+    );
+    assert.equal(
+      installCommandRe.test(zhOverview),
+      false,
+      "OVERVIEW.zh-CN.md must not contain install commands",
+    );
+
+    // Core v0.18.0 feature coverage in English overview
+    assert.match(enOverview, /v0\.18\.0/);
+    assert.match(enOverview, /clickable task dependencies/i);
+    assert.match(enOverview, /one-click assignee/i);
+    assert.match(enOverview, /Swarm Dashboard/);
+    assert.match(enOverview, /\/team dashboard/);
+    assert.match(enOverview, /Workspace status badges/);
+    assert.match(enOverview, /zero polling/i);
+    assert.match(enOverview, /\.agents\/teams\/\*\.team\.json/);
+    assert.match(enOverview, /AI Team Planner/);
+    assert.match(enOverview, /zero extra API billing/i);
+
+    // Core v0.18.0 feature coverage in Chinese overview
+    assert.match(zhOverview, /v0\.18\.0/);
+    assert.match(zhOverview, /可点击任务依赖/);
+    assert.match(zhOverview, /负责人一键跳转/);
+    assert.match(zhOverview, /Swarm 仪表盘/);
+    assert.match(zhOverview, /\/team dashboard/);
+    assert.match(zhOverview, /Workspace 实时状态徽标/);
+    assert.match(zhOverview, /零轮询/);
+    assert.match(zhOverview, /\.agents\/teams\/\*\.team\.json/);
+    assert.match(zhOverview, /AI 规划团队助手/);
+    assert.match(zhOverview, /零额外 API 计费/);
+  });
 });

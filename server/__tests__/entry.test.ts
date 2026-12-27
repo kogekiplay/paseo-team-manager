@@ -100,7 +100,10 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state",
-    "team.swarm_board_detail", "team.swarm_updates", "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
+    "team.swarm_board_detail", "team.swarm_updates", "team.swarm_events", "team.swarm_changes", "team.swarm_brief_decide",
+    "team.workspace_badges", "team.workspace_badges_snapshot", "team.project_teams_list", "team.project_team_preview",
+    "team.project_team_export", "team.planning_prepare", "team.planning_validate",
+    "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,
     "team.set_session_title_management", "team.reload_idle_sessions", "team.archive_stale_subagents",
   ]);
 
@@ -1593,7 +1596,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const scans: string[] = [];
   const paseo = {
     workspaces: { ref: (id: string) => ({ refresh: async () => ({
-      id, workspaceKind: "worktree", branch: "swarm/" + id,
+      id, workspaceDirectory: directory, workspaceKind: "worktree", branch: "swarm/" + id,
       parentWorkspaceId: id === "helper-tree" ? "lead-tree" : root.workspaceId,
     }) }) },
     agents: {
@@ -1614,7 +1617,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const hook = (name: string, payload: object) => fixture.hooks.get(name)!(payload, { paseo });
   const open = async (agent: typeof root, reason: typeof interactiveOpen.reason = "resume") => {
     const { id, labels, metadata, workspaceId, provider, title } = agent;
-    const request = { ...interactiveOpen, agentId: id, labels, metadata, workspaceId, provider, title, reason };
+    const request = { ...interactiveOpen, agentId: id, labels, metadata, workspaceId, provider, title, reason, cwd: agent.cwd };
     const target = structuredClone({ labels: request.labels, metadata: request.metadata });
     const result = await hook("agent.open.before", { request }) as typeof interactiveOpen | undefined;
     assert.deepEqual({ labels: request.labels, metadata: request.metadata }, target);
@@ -1650,6 +1653,29 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const commander = await open(root);
   assert.deepEqual(names(commander), [board, plan]);
   assert.deepEqual(await open(ordinary), original);
+  const waiting = make("waiting", null);
+  rows.push(waiting);
+  const briefing = await call(await open(waiting), waiting, board, {
+    action: "set_brief", brief: "Await review", briefApproval: "required", operationId: "brief", expectedVersion: 0,
+  });
+  assert.equal(briefing.isError, undefined, briefing.text ?? "");
+  const before = { config: { provider: "codex", cwd }, env: {}, workspaceId: waiting.workspaceId, metadata: {} };
+  assert.equal(await hook("agent.create.before", { request: before }), undefined);
+  const pendingChild = make("pending-child", waiting.id);
+  await assert.rejects(open(pendingChild, "create"), { message: "BRIEF_CONFIRMATION_REQUIRED" });
+  await assert.rejects(open(make("marked", waiting.id, { [SWARM_LABEL_KEYS.runId]: "untrusted" }), "create"),
+    { message: "BRIEF_CONFIRMATION_REQUIRED" });
+  const waitingLead = make("waiting-lead", waiting.id, { [LABEL_KEYS.role]: "backend" });
+  rows.push(waitingLead);
+  await assert.rejects(open(make("grandchild", waitingLead.id), "create"), { message: "BRIEF_CONFIRMATION_REQUIRED" });
+  rows.pop();
+  await open(make("separate", root.id), "create");
+  await open(make("nested", waiting.id, { [LABEL_KEYS.kind]: "commander" }), "create");
+  await open(make("foreign", waiting.id, { "paseo.parent-server-id": "remote" }), "create");
+  await hook("agent.open.before", { request: { ...interactiveOpen, agentId: "background", reason: "create",
+    labels: pendingChild.labels, background: true } });
+  for (const reason of ["resume", "refresh", "import"] as const) await open(pendingChild, reason);
+  rows.pop();
   const task = { title: "Implement", goal: "test", roleId: "backend" };
   const planned = await call(commander, root, plan, { operationId: "batch", tasks: [
     { ...task, taskId: "lead", allowLeadSpawn: true, isolation: "worktree", branchName: "swarm/lead-tree" },
@@ -1664,7 +1690,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
     assert.equal(await hook("agent.create.before", { request }), undefined);
     assert.deepEqual(request.metadata, {});
     assert.doesNotMatch(JSON.stringify(result), /swarm-create-nonce/);
-    return { ...make(id, parentAgentId, spec.createAgentParams.labels), workspaceId };
+    return { ...make(id, parentAgentId, spec.createAgentParams.labels), workspaceId, cwd: directory };
   };
   const lead = await native(planned, "lead", root.id);
   const worker = await native(planned, "worker-1", root.id, 1);

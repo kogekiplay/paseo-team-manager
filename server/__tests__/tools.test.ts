@@ -1192,7 +1192,7 @@ test("Root cleanup archives Helper leaves first and rechecks desktop, task, pend
   ];
   const archived: string[] = [];
   const paseo = { workspaces: { ref: (id: string) => ({ refresh: async () => ({
-    id, workspaceKind: "worktree", parentWorkspaceId: commander.workspaceId, branch: "swarm/branch",
+    id, workspaceDirectory: directory, workspaceKind: "worktree", parentWorkspaceId: commander.workspaceId, branch: "swarm/branch",
   }) }) }, agents: {
     list: async () => ({ entries: rows.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
     ref: (id: string) => ({
@@ -1211,7 +1211,7 @@ test("Root cleanup archives Helper leaves first and rechecks desktop, task, pend
     const { labels } = spec.createAgentParams;
     assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
     const agent = {
-      ...closedHelper(spec.taskId), workspaceId, parentAgentId: parent.id, status: "idle" as HostAgent["status"], metadata: {},
+      ...closedHelper(spec.taskId), cwd: directory, workspaceId, parentAgentId: parent.id, status: "idle" as HostAgent["status"], metadata: {},
       labels: { ...labels, [PARENT_AGENT_ID_LABEL]: parent.id },
     };
     const opened = await runtime.authorizeOpenBefore(paseo, {

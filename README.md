@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.17.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.18.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -9,7 +9,8 @@ Paseo Team Manager v0.17.0 gives top-level and nested Commanders independent tea
 - **Automatic Commander instructions** — Enabled top-level and nested Commanders receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
-- **[True Swarm](#true-swarm-in-v0170)** — Plan parallel work on a shared task board, let Leads delegate to Helpers and track progress in the team panel. Each Commander manages a pool of up to 128 slots across worktrees.
+- **[True Swarm](#true-swarm)** — Plan batches across worktrees, claim files, review completed work and delegate from Leads to Helpers. Follow tasks and events in the full-width `/team dashboard`. Each Root manages up to 128 slots.
+- **[Project teams and AI Planner](#project-teams-and-ai-planner)** — Review a shared team file or draft a team with an existing Paseo session, then save the roles you choose as a preset.
 - **Native Paseo collaboration** — The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with persistent subscriptions for completion reports and the native Subagents track.
 - **Role isolation and configuration fallback** — Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Team members receive role instructions and, during a Swarm run, guidance for their assigned tasks.
 - **Cross-platform controls**: A sidebar entry, settings screen, live host provider and model catalog, searchable scrollable model picker modal, Composer team selector, `/team` shortcuts, and a `⌘K` Command Center entry provide configuration and status access.
@@ -63,6 +64,14 @@ In v0.5.4, subagent prompts and the live roster recognize dotted label keys wrap
 Team Manager settings now have three tabs. **Team orchestration** groups presets and roles, **Desktop QA** holds automation settings, and **General & maintenance** groups host preferences and cleanup actions. Two-line role cards keep the roster compact. Expand details as needed.
 
 Open `/team` in a Commander session to see its status first. The panel combines the team summaries and refreshes the current title and manual rename protection together.
+
+### Project teams and AI Planner
+
+Open `/team settings` and select **Team orchestration**.
+
+- **Project Teams** looks in `.agents/teams/*.team.json` under the selected project's root. Discover files, preview the roles and model availability, then confirm the import to create a new preset. The importer treats files as untrusted data. Each role starts with local automatic model selection and one slot. You can opt into a model hint that the host catalog verifies. Descriptions and purposes stay in the preview. Role instructions come from local templates.
+- To share a preset, copy the JSON or explicitly export a new file. Use `expectedContentDigest` to bind the export to the exact JSON you reviewed. A mismatch returns `CONTENT_CHANGED`. Export checks model hints against the full project catalog and omits them when the catalog is unavailable. A failed write can leave a partial file. Overwriting requires confirmation, a matching file digest and a host that supports atomic conditional replacement. On `WRITE_UNSUPPORTED`, copy the safe JSON or choose a new filename. The portable format excludes Commander rules, system prompts, permissions and private model pools.
+- **AI Planner** uses your goal, team size and the host's available models. High-cost choices are opt-in. Select a workspace and session, generate the prompt, then copy it or insert it into the composer. You decide when to send it. The planner adds **zero extra API billing**. The turn uses your existing session's normal quota. Read the matching assistant reply from the timeline or paste its JSON. Review the validated roles, models and concurrency before saving a new preset.
 
 ### Commander session titles
 
@@ -218,7 +227,7 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.
 
 ## Settings migration
 
-v0.17.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
+v0.18.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
 
 With Swarm off and no run draining, opening a session adds zero Swarm tools, timers or prompt text. The Commander and backend prompt fixtures retain their v0.16.1 golden SHA-256 hashes. Turning Swarm off during a run puts the board into `draining`. Owners can still read the board and submit final updates with evidence, then the Root can close the run.
 
@@ -290,7 +299,7 @@ When `create_workspace` uses `isolation: "worktree"`, the default `mode: "branch
 
 Outside Swarm mode, Commander instructions apply a soft limit of one concurrent high-cost instance across roles. Fable and Astra versions older than 6.3 or unknown count toward this limit. Astra 6.3 and later may run in parallel up to each role's configured limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
 
-### True Swarm in v0.17.0
+### True Swarm
 
 Open `/team settings` and select **Orchestration → Swarm Parallel Mode** to set the capacity, provider scope, duration and delegation depth for the host. Each Commander is the Root of an independent run. The Root and its Leads use one task board and one pool across worktrees. A nested Commander starts a separate pool.
 
@@ -328,6 +337,12 @@ Set a duration of 2, 6, 12 or 24 hours (default 24) or choose manual shutoff (`d
 
 The Swarm banner lifts the usual one-instance high-cost limit for eligible providers during the active window. Commanders can distribute independent modules, files, tests and reviews in parallel, isolate conflicting writes in worktrees and review diffs before merging. Freefall still allows one desktop operator per host, and operations on the same mobile device run serially.
 
+#### Optional Brief approval
+
+The Root can include a `brief` with the first plan. To require explicit approval, first call `team_swarm_board` with `action: "set_brief"`, an `operationId`, the current board revision as `expectedVersion` (`0` for a fresh board), `brief` and `briefApproval: "required"`. Add `briefAcceptance`, `briefNonGoals` and `briefWritePaths` as needed. A write boundary applies to both static paths and dynamic claim scopes.
+
+Review the Brief in `/team dashboard` and confirm or cancel it. The Root remembers required approval across restarts and runs. Until the user confirms, `team_swarm_plan` returns `BRIEF_CONFIRMATION_REQUIRED` before reserving slots. For a new interactive child, `agent.open.before` (`reason: "create"`) follows the host’s trusted `paseo.parent-agent-id` to the local Root. The same approval check runs before the provider starts, even when intermediate sessions have no role labels. If a Brief awaits approval and the host cannot verify ancestry, retry after `BRIEF_VERIFICATION_UNAVAILABLE`. Background sessions, independent nested Commanders and resumed sessions are exempt. After confirmation, plan in the same run with a fresh `operationId`. Cancellation closes the empty run. Approval applies only to that run.
+
 #### Plan and dispatch a batch
 
 Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for **1–12 tasks per call**. Each explicit task needs `roleId`, `title` and `goal`. Give tasks a `taskId` to reference them in `dependsOn`. For repeated work, set `fanout.count` to the number of distinct `targets` and use `{scope}` or `{index}` in the template.
@@ -345,7 +360,9 @@ Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for 
 }
 ```
 
-The planner checks the dependency graph (DAG) for missing links and cycles, then checks `writePaths` and exclusive `resources` against the batch and active work. For overlapping paths, serialize the tasks or use `isolation: "worktree"`. You can specify `branchName` and `baseBranch` or let the planner generate a branch name. Shared desktop locks still apply across worktrees. The Root registers tasks and reserves the entire batch atomically. Each ticket has a **90-second lease**.
+The planner checks the dependency graph (DAG) for missing links and cycles, then checks `writePaths` and exclusive `resources` against the batch and active work. For overlapping paths, serialize the tasks or use `isolation: "worktree"`. You can specify `branchName` and `baseBranch` or let the planner generate a branch name. Shared desktop locks still apply across worktrees. The Root and an eligible Lead can each register tasks and reserve the entire batch atomically. A Lead can dispatch Helpers only under its assigned task. Only the Root can start a new run.
+
+Each dispatch carries its own `expiresAtMs`. Tickets for `inherit` last **90 seconds**. Tickets for `worktree` last **5 minutes (300 seconds)**, including the time spent creating the workspace. The plugin waits up to 3 seconds for the host to return the worktree's branch and parent workspace for verification. At the deadline an unused ticket expires and Watchdog reports `reservation_timeout`.
 
 The caller executes the returned `dispatches` in order through native Paseo MCP. This preserves Paseo 0.22.4's persistent parent wakeups and permission inheritance.
 
@@ -355,19 +372,42 @@ The caller executes the returned `dispatches` in order through native Paseo MCP.
 
 A plan issues executable parameters at most once. Replaying the same `operationId` and payload returns `replayed: true`, `dispatches: []` and read-only `existingReservations`. If the first response was lost or creation failed, use `reassign_task` on the unclaimed task to retire the ticket, or wait for it to expire. Plan the same `taskId` with a new `operationId` to get fresh executable parameters.
 
+Both Swarm tools return the same public JSON in `structuredContent` and after the blank line in `text`. A text-only host can parse the JSON to obtain dispatch parameters, board data or an error's redacted `hint`.
+
 #### Coordinate through the shared board
 
 Use `team_swarm_board` with `action: "read"` to see visible tasks, contracts and messages. Pass `nextRevision` back as `sinceRevision` for incremental reads. If `needsResync` is true, refresh the view. Each write takes an `operationId` for retries and an `expectedVersion` for compare-and-swap (CAS). On `VERSION_CONFLICT`, read the current state before issuing a new operation.
 
 - Members `claim` their ready task using `taskId` and its version, then `update` it to `in_progress`. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`. Each successful transition returns the next `taskVersion`.
-- Use `post` for findings, mentions, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Task-scoped writes use the task version.
+- Use `post` for findings, mentions, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the task version for updates and the board revision to settle a returned worktree.
 - Only the Root can `complete_run` with the current board revision after owners finish, or `reset_corrupted` with `expectedVersion: 0` to start fresh after a corrupt snapshot.
+
+#### Claim files and review work
+
+For files selected during implementation, declare a relative scope such as `"claimScopes": ["src/api"]` in the plan. The owner first claims the task, then calls `claim_files` with concrete `paths`, `taskId`, `attempt`, `expectedVersion` and `operationId` before editing. Use `release_files` with the latest task version when finished. Each request takes up to 16 paths. A scope defines where a member may claim files. Only a successful claim reserves them.
+
+Two Roots on the same host cannot claim overlapping paths in the same physical workspace. A conflict rejects the entire batch. For a claim held by another Root, the response identifies the holder only by `rootRef`, `taskId` and `roleId`. Independently verified worktrees can use the same relative path.
+
+- **Return work for revision.** The Root or the direct Lead can `send_back` a `done` task with its current `attempt`, version and `feedback` before acceptance, merge or downstream execution. Replan the same `taskId` with a new operation and a new agent. The attempt advances once, the old ticket retires and the handoff includes feedback and the Brief. The new session’s working directory must resolve inside its assigned workspace and outside any protected worktree. After reviewing the old worktree, the Root uses `resolve` with `resolution: "settle_returned_worktree"`, the returned attempt and current board revision to release its protection.
+- **Drop an orphan.** The Root or direct Lead can use `resolve` with `resolution: "drop_task"` on a pending task or one whose owner has exited. A newly bound session has 30 seconds to register. A missing directory entry during startup cannot establish exit. After registration, a fresh scan or a host close or archive event can confirm exit. A successful drop records a redacted blocker, marks just that task `failed` and releases its claims and reservations.
 
 #### Follow a run
 
-Open `/team` and expand **Tree / Tasks / Feed** (成员树 / 任务 / 动态) to inspect the hierarchy, task status and recent messages. The event-driven Watchdog shares one timer for the next deadline across all Roots, with zero continuous polling. It recognizes `waitingOn`, pending approvals and desktop locks so a Lead waiting on a Helper avoids a false stall warning.
+Open `/team` and expand **Tree / Tasks / Feed** (成员树 / 任务 / 动态) to inspect the hierarchy, task status and recent messages. Select a dependency to locate its task or an available owner to open the session, including in another worktree. Use `/team dashboard` for a full-width board, a collaboration view of contracts and file claims, and an activity feed. The left sidebar shows live workspace badges for running members, attention items and draining runs. The event-driven Watchdog shares one timer for the next deadline across all Roots, with zero continuous polling. It recognizes `waitingOn`, pending approvals and desktop locks so a Lead waiting on a Helper avoids a false stall warning.
 
-The visible panel subscribes to `team.swarm_updates` when team mode is enabled, a workspace is selected and Swarm is active or the board is active or draining. Events carry revision and count updates. Expanding a missing board or refreshing it fetches `team.swarm_board_detail` on demand with `workspaceId` and `rootCommanderId`. Hiding the panel releases the subscription.
+The visible panel subscribes to `team.swarm_updates` when team mode is enabled, a workspace is selected and Swarm is active or the board is active or draining. Each subscription and reconnect starts with a `sync` event carrying the board revision, journal cursor and current counts. A workspace subscription with no active Root receives `rootCommanderId: null` and zero counts. Expanding a missing board or refreshing it fetches `team.swarm_board_detail` on demand with `workspaceId` and `rootCommanderId`. Hiding the panel releases the subscription.
+
+The structured event journal uses its own sequence, independent of board revisions and chat messages. Call `team_swarm_board` with `action: "events"` to read visible events, optionally filtered by `taskId` or `kind`. Use `afterSeq` for updates or `beforeSeq` for older history. The journal retains up to 512 events within 192 KiB per Root. Refresh the board when `needsResync` is true.
+
+#### v0.18.0 client interfaces
+
+| Interface | Scope and validation |
+| --- | --- |
+| `team.swarm_events`, `team.swarm_changes` | Read event pages and board changes for a verified workspace, Root, run and generation. |
+| `team.swarm_brief_decide` | Confirm or cancel a pending Brief from the user interface. The server checks the board revision and Brief version. |
+| `team.workspace_badges` (subscription), `team.workspace_badges_snapshot` | Share host-level counts by workspace. A snapshot restores the cursor after a gap. |
+| `team.project_teams_list`, `team.project_team_preview`, `team.project_team_export` | Discover project files, verify the selected file and digest, or export a saved preset under the project root. |
+| `team.planning_prepare`, `team.planning_validate` | Bind model keys to a session and request, then check the proposal against those keys and the live catalog. |
 
 ## Changing models in an existing Commander session
 
@@ -391,7 +431,7 @@ Starting in v0.9.0, `autoArchiveStaleSubagents` defaults to `true` for new and e
 - **Idle sessions** with a role label or role metadata compete within their Commander's workspace. Each role keeps one session, preferring an in-sync instance, then one that can update in place, then an unresolved or old-provider instance. Within each group the newest wins. A lone old-provider instance stays available for handoff.
 - **Four layers of archive protection** cover nested Commanders, conflicting identities, unconfirmed historical teams and ancestors of protected descendants. The plugin also skips running, initializing, errored and background agents, idle agents in other worktrees, and idle agents identified only by title. The roster lists up to eight eligible IDs with reasons and the total when manual cleanup has candidates.
 
-Swarm cleanup runs in two stages. First it selects eligible Helper leaves. A fresh host scan must confirm their removal before the Lead can qualify. Cleanup combines desktop lock holders and waiters with Swarm protection for active task owners, reservations, pending wakeups, Watchdog references and their ancestors. Unmerged worktrees also block cleanup.
+Swarm cleanup runs in two stages. First it selects eligible Helper leaves. A fresh host scan must confirm their removal before the Lead can qualify. Cleanup combines desktop lock holders and waiters with Swarm protection for active task owners, reservations, pending wakeups, Watchdog references and their ancestors. Active file claims, unmerged worktrees and returned worktrees awaiting settlement also block cleanup.
 
 For immediate cleanup without the five-minute grace period, use General & maintenance for the whole host or the team panel for one Commander. Both call `team.archive_stale_subagents`.
 

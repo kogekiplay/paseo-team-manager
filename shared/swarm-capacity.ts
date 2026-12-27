@@ -4,6 +4,7 @@ import { isCommanderSwarmPoolChild, SwarmMaxDepthSchema } from "./swarm-mode.ts"
 import { parseSwarmAgentMarkers } from "./swarm-scope.ts";
 
 export const DEFAULT_SWARM_RESERVATION_TTL_MS = 90_000;
+export const DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS = 300_000;
 export const DEFAULT_SWARM_CONSUMED_RECOVERY_GRACE_MS = 15_000;
 
 export function getSwarmReservationEffectiveExpiryMs(
@@ -43,6 +44,7 @@ const requestSchema = z.object({
   targetWorkspaceId: id.nullish(),
   targetBranchName: id.nullish(),
   taskAttempt: z.int().positive().optional(),
+  returnedBy: id.max(256).superRefine(refineSwarmId).optional(),
   isReuse: z.boolean(),
   reuseAgentId: id.optional(),
   depth: SwarmMaxDepthSchema,
@@ -61,6 +63,8 @@ export const SwarmReservationTicketSchema = requestSchema.extend({
   expiresAtMs: count,
   updatedAtMs: count,
 }).refine(ticket => ticket.isReuse === (ticket.reuseAgentId !== undefined), "Invalid reuse target")
+  .refine(ticket => !ticket.returnedBy || (ticket.returnedBy !== ticket.boundAgentId
+    && ticket.returnedBy !== ticket.reuseAgentId), "Returned owner excluded")
   .refine(ticket => ticket.status !== "bound" || !!ticket.boundAgentId, "Missing bound agent")
   .refine(ticket => ticket.status !== "reserved" || !ticket.boundAgentId, "Reservation already bound")
   .refine(ticket => !ticket.isReuse || !ticket.boundAgentId || ticket.boundAgentId === ticket.reuseAgentId,
@@ -268,11 +272,14 @@ export function reserveSwarmSlots(
   requests: readonly SwarmReservationRequest[],
   capacityInput: Omit<SwarmCapacityInput, "reservations" | "nowMs">,
   nowMs: number,
-  { ttlMs = DEFAULT_SWARM_RESERVATION_TTL_MS, maxHelpersPerLead = 3 }: {
+  { ttlMs, worktreeTtlMs, maxHelpersPerLead = 3 }: {
     ttlMs?: number;
+    worktreeTtlMs?: number;
     maxHelpersPerLead?: number;
   } = {},
 ): SwarmReservationBatch {
+  const baseTtlMs = ttlMs ?? DEFAULT_SWARM_RESERVATION_TTL_MS;
+  const effectiveWorktreeTtlMs = worktreeTtlMs ?? ttlMs ?? DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS;
   const { capacity, agents, active, standby, helpersByLead, roles } = measureCapacity({
     ...capacityInput, reservations: ledger, nowMs,
   });
@@ -297,8 +304,9 @@ export function reserveSwarmSlots(
       reject("depth-exceeded");
       continue;
     }
+    const ticketTtlMs = request.targetBranchName ? effectiveWorktreeTtlMs : baseTtlMs;
     const parsed = SwarmReservationSchema.safeParse({
-      ...request, status: "reserved", createdAtMs: nowMs, updatedAtMs: nowMs, expiresAtMs: nowMs + ttlMs,
+      ...request, status: "reserved", createdAtMs: nowMs, updatedAtMs: nowMs, expiresAtMs: nowMs + ticketTtlMs,
     });
     if (!parsed.success || parsed.data.rootCommanderId !== rootCommanderId || parsed.data.consumedAtMs != null ||
         parsed.data.createNonce != null || parsed.data.consumedWorkspaceId != null || parsed.data.releaseReason != null) {
@@ -468,7 +476,8 @@ export function bindSwarmReservation(ledger: SwarmReservationLedger, input: Swar
   if (ticket.generation !== input.generation) return fail("generation-mismatch");
   const mismatch = bindingMismatch(ticket, input);
   if (mismatch) return fail(mismatch);
-  if (!input.agentId.trim() || (ticket.isReuse && ticket.reuseAgentId !== input.agentId)) return fail("agent-mismatch");
+  if (!input.agentId.trim() || ticket.returnedBy === input.agentId
+    || (ticket.isReuse && ticket.reuseAgentId !== input.agentId)) return fail("agent-mismatch");
   if (ticket.status === "bound") {
     if (ticket.boundAgentId !== input.agentId) return fail("already-bound");
     return { ok: true, ledger, reservation: ticket };
@@ -485,11 +494,17 @@ function retire(ticket: SwarmReservation, reason: SwarmReservationReleaseReason,
 export function retireSwarmReservationsForTask(ledger: SwarmReservationLedger, input: {
   taskId: string;
   taskAttempt?: number;
+  runId?: string;
+  rootCommanderId?: string;
+  generation?: number;
   nowMs: number;
   reason: SwarmReservationReleaseReason;
 }): SwarmReservationLedger {
   return ledger.map(ticket => {
     if (ticket.taskId !== input.taskId || (ticket.status !== "reserved" && ticket.status !== "bound")) return ticket;
+    if ((input.runId !== undefined && ticket.runId !== input.runId)
+      || (input.rootCommanderId !== undefined && ticket.rootCommanderId !== input.rootCommanderId)
+      || (input.generation !== undefined && ticket.generation !== input.generation)) return ticket;
     if (input.taskAttempt != null && (ticket.taskAttempt ?? 1) !== input.taskAttempt) return ticket;
     return retire(ticket, input.reason, input.nowMs);
   });
@@ -519,7 +534,7 @@ export function indexSwarmBindingEvidence(liveAgentsById: ReadonlyMap<string, Sw
   return (ticket: BindingTicket, nowMs: number) => {
     const agentId = byDispatch.get(ticket.dispatchId);
     const agent = agentId && liveAgentsById.get(agentId);
-    if (!agent || !agentId || (ticket.isReuse && ticket.reuseAgentId !== agentId)) return;
+    if (!agent || !agentId || ticket.returnedBy === agentId || (ticket.isReuse && ticket.reuseAgentId !== agentId)) return;
     // A live session attests to an already completed creation. A fresh open
     // without that observation must still meet the effective deadline.
     const consumed = ticket.consumedAtMs;

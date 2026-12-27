@@ -11,6 +11,7 @@ import type {
   SessionTeamStateOutput,
   SetSessionTeamModeInput,
   WorkspaceTeamAgent,
+  WorkspaceTeamStateOutput,
 } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/policy.ts";
 import {
@@ -48,6 +49,7 @@ export type ComposerTeamValue =
 
 export type ParsedTeamSlashCommand =
   | { readonly kind: "panel" }
+  | { readonly kind: "dashboard" }
   | { readonly kind: "settings" }
   | { readonly kind: "on" }
   | { readonly kind: "off" }
@@ -143,6 +145,9 @@ export function parseTeamSlashArgs(rawArgs: Str): ParsedTeamSlashCommand {
 
   if (tokens.length === 1) {
     if (head === "status" || head === "panel") return { kind: "panel" };
+    if (head === "swarm-dashboard" || head === "dashboard" || head === "board") {
+      return { kind: "dashboard" };
+    }
     if (head === "settings" || head === "config") return { kind: "settings" };
     if (head === "on") return { kind: "on" };
     if (head === "off") return { kind: "off" };
@@ -154,9 +159,19 @@ export function parseTeamSlashArgs(rawArgs: Str): ParsedTeamSlashCommand {
     return { kind: "invalid", raw: trimmed };
   }
 
-  if (head === "preset" && tokens.length === 2) {
-    const presetId = tokens[1].trim();
-    if (presetId) return { kind: "preset", presetId };
+  if (tokens.length === 2) {
+    const second = tokens[1].toLowerCase();
+    // Multi-word collision-free dashboard entry points (preset IDs cannot contain spaces).
+    if (
+      (head === "swarm" || head === "open") &&
+      (second === "dashboard" || second === "board")
+    ) {
+      return { kind: "dashboard" };
+    }
+    if (head === "preset") {
+      const presetId = tokens[1].trim();
+      if (presetId) return { kind: "preset", presetId };
+    }
   }
 
   return { kind: "invalid", raw: trimmed };
@@ -1749,9 +1764,30 @@ export function resolveTeamSlashCommand(
   rawArgs: Str,
   presets: readonly Pick<TeamPreset, "id">[],
 ): ParsedTeamSlashCommand {
+  const trimmed = rawArgs.trim();
+  if (trimmed && !/\s/.test(trimmed)) {
+    const lower = trimmed.toLowerCase();
+    // Preserve backward compatibility for ALL bare dashboard aliases
+    // (`dashboard`, `board`, `swarm-dashboard`): if a user preset has the same
+    // ID, the preset ALWAYS wins. Multi-word commands (`/team swarm dashboard`,
+    // `/team open dashboard`) provide a collision-free dashboard entry point.
+    if (
+      lower === "dashboard" ||
+      lower === "board" ||
+      lower === "swarm-dashboard"
+    ) {
+      const collidingPreset = presets.find(
+        (item) => item.id.toLowerCase() === lower,
+      );
+      if (collidingPreset) {
+        return { kind: "preset", presetId: collidingPreset.id };
+      }
+      return { kind: "dashboard" };
+    }
+  }
+
   const parsed = parseTeamSlashArgs(rawArgs);
   if (parsed.kind !== "invalid") return parsed;
-  const trimmed = rawArgs.trim();
   if (!trimmed || /\s/.test(trimmed)) return parsed;
   const matched = presets.find(
     (item) => item.id.toLowerCase() === trimmed.toLowerCase(),
@@ -1760,6 +1796,258 @@ export function resolveTeamSlashCommand(
     return { kind: "preset", presetId: matched.id };
   }
   return parsed;
+}
+
+export interface SwarmRootTarget {
+  readonly rootCommanderId: Str;
+  readonly workspaceId: Str | null;
+}
+
+export type SwarmRootSessionSnapshot = Pick<
+  SessionTeamStateOutput,
+  | "agentId"
+  | "sessionKind"
+  | "isCommander"
+  | "isNestedCommander"
+  | "parentAgentId"
+> &
+  Partial<
+    Pick<
+      SessionTeamStateOutput,
+      "workspaceId" | "roleSource" | "explicitTeamEnabled"
+    >
+  >;
+
+function isInvalidSwarmScopeKind(
+  kind: SessionTeamStateOutput["sessionKind"] | undefined,
+): boolean {
+  return (
+    kind === "conflict" || kind === "background" || kind === "unmanaged-child"
+  );
+}
+
+function isQualifiedSwarmCommanderRecord(record: WorkspaceTeamAgent): boolean {
+  if (isInvalidSwarmScopeKind(record.sessionKind)) return false;
+  if (record.sessionKind === "team-member") return false;
+  if (
+    record.sessionKind === "root-commander" ||
+    record.sessionKind === "nested-commander"
+  ) {
+    return true;
+  }
+  return record.isCommander === true;
+}
+
+function isQualifiedSwarmCommanderSession(
+  session: SwarmRootSessionSnapshot,
+): boolean {
+  if (isInvalidSwarmScopeKind(session.sessionKind)) return false;
+  if (session.sessionKind === "team-member") return false;
+  if (session.explicitTeamEnabled === false) return false;
+  if (
+    session.sessionKind === "root-commander" ||
+    session.sessionKind === "nested-commander"
+  ) {
+    return true;
+  }
+  return session.isCommander === true;
+}
+
+/**
+ * Resolves the authoritative Swarm root commander ID and its owning `workspaceId`
+ * matching `shared/swarm-scope.ts` semantics:
+ * - Stops at the first qualified commander boundary (`root-commander` OR
+ *   `nested-commander`); NEVER pierces through a `nested-commander` to an outer
+ *   commander.
+ * - Rejects `conflict`, `background`, `unmanaged-child`, title-only roles,
+ *   cycles, and depth overflow (> 2 hops).
+ * - Returns the resolved Root Commander's own `workspaceId` (not a cross-worktree
+ *   Worker's workspaceId) when known.
+ */
+export function resolveSwarmRootTarget(input: {
+  readonly agentId?: Str | null;
+  readonly sessionState?: SwarmRootSessionSnapshot | null;
+  readonly ancestorSessions?: readonly SwarmRootSessionSnapshot[];
+  readonly workspaceState?: Pick<
+    WorkspaceTeamStateOutput,
+    "activeCommanderId" | "agents"
+  > &
+    Partial<Pick<WorkspaceTeamStateOutput, "workspaceId">> | null;
+}): SwarmRootTarget | null {
+  const agents = input.workspaceState?.agents ?? [];
+  const byId = new Map<Str, WorkspaceTeamAgent>();
+  for (const agent of agents) {
+    byId.set(agent.agentId, agent);
+  }
+
+  const sessionById = new Map<Str, SwarmRootSessionSnapshot>();
+  if (input.sessionState?.agentId?.trim()) {
+    sessionById.set(input.sessionState.agentId.trim(), input.sessionState);
+  }
+  for (const extra of input.ancestorSessions ?? []) {
+    if (extra.agentId?.trim()) {
+      sessionById.set(extra.agentId.trim(), extra);
+    }
+  }
+
+  const resolveWorkspaceForRoot = (rootId: Str): Str | null => {
+    const sess = sessionById.get(rootId);
+    const sessWs = sess?.workspaceId?.trim();
+    if (sessWs) return sessWs;
+
+    const rec = byId.get(rootId);
+    const recWs = rec?.agentWorkspaceId?.trim();
+    if (recWs) return recWs;
+
+    if (rec && !rec.isExternalWorktree) {
+      const wsId = input.workspaceState?.workspaceId?.trim();
+      if (wsId) return wsId;
+    }
+    return null;
+  };
+
+  const resolveFromChain = (
+    startId: Str,
+  ): { readonly status: "resolved"; readonly target: SwarmRootTarget } | { readonly status: "rejected" } | { readonly status: "unknown" } => {
+    const visited = new Set<Str>();
+    let cursor: Str | null = startId.trim() || null;
+    for (let depth = 0; depth <= 2 && cursor; depth += 1) {
+      if (visited.has(cursor)) {
+        return { status: "rejected" };
+      }
+      visited.add(cursor);
+
+      const sess = sessionById.get(cursor);
+      const rec = byId.get(cursor);
+      if (!sess && !rec) {
+        return { status: "unknown" };
+      }
+
+      // Match server `shared/swarm-scope.ts` membership checks.
+      if (
+        (sess &&
+          (isInvalidSwarmScopeKind(sess.sessionKind) ||
+            sess.roleSource === "title" ||
+            sess.explicitTeamEnabled === false)) ||
+        (rec && (isInvalidSwarmScopeKind(rec.sessionKind) || rec.background))
+      ) {
+        return { status: "rejected" };
+      }
+
+      // Stop immediately at ANY qualified commander boundary, including
+      // independent `nested-commander` roots (never pierce through to outer).
+      if (
+        (sess && isQualifiedSwarmCommanderSession(sess)) ||
+        (rec && isQualifiedSwarmCommanderRecord(rec))
+      ) {
+        return {
+          status: "resolved",
+          target: {
+            rootCommanderId: cursor,
+            workspaceId: resolveWorkspaceForRoot(cursor),
+          },
+        };
+      }
+
+      // Bound Swarm member with server-supplied authoritative root.
+      const explicitRoot = rec?.swarmRootCommanderId?.trim();
+      if (explicitRoot) {
+        return {
+          status: "resolved",
+          target: {
+            rootCommanderId: explicitRoot,
+            workspaceId: resolveWorkspaceForRoot(explicitRoot),
+          },
+        };
+      }
+
+      const parentId =
+        sess?.parentAgentId?.trim() || rec?.parentAgentId?.trim() || null;
+      if (!parentId) {
+        return { status: "rejected" };
+      }
+      cursor = parentId;
+    }
+
+    // Exceeded max Swarm depth (0..2) without reaching a commander.
+    return { status: "rejected" };
+  };
+
+  const targetAgentId =
+    input.agentId?.trim() || input.sessionState?.agentId?.trim() || "";
+
+  if (targetAgentId) {
+    const outcome = resolveFromChain(targetAgentId);
+    if (outcome.status === "resolved") {
+      return outcome.target;
+    }
+    if (outcome.status === "rejected") {
+      return null;
+    }
+  }
+
+  const activeCommanderId = input.workspaceState?.activeCommanderId?.trim();
+  if (activeCommanderId) {
+    const activeOutcome = resolveFromChain(activeCommanderId);
+    if (activeOutcome.status === "resolved") {
+      return activeOutcome.target;
+    }
+    if (activeOutcome.status === "unknown" && !byId.has(activeCommanderId)) {
+      return {
+        rootCommanderId: activeCommanderId,
+        workspaceId: input.workspaceState?.workspaceId?.trim() || null,
+      };
+    }
+  }
+
+  if (agents.length > 0) {
+    const distinctRoots = new Set<Str>();
+    for (const agent of agents) {
+      const root = agent.swarmRootCommanderId?.trim();
+      if (root) {
+        distinctRoots.add(root);
+      }
+    }
+    if (distinctRoots.size === 1) {
+      const onlyRoot = [...distinctRoots][0]!;
+      return {
+        rootCommanderId: onlyRoot,
+        workspaceId: resolveWorkspaceForRoot(onlyRoot),
+      };
+    }
+
+    const commanders = agents.filter((agent) =>
+      isQualifiedSwarmCommanderRecord(agent),
+    );
+    if (commanders.length === 1 && commanders[0]) {
+      const onlyCommander = commanders[0].agentId;
+      return {
+        rootCommanderId: onlyCommander,
+        workspaceId: resolveWorkspaceForRoot(onlyCommander),
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolves the authoritative Swarm root commander ID for a given agent session
+ * or workspace team state. Never returns a Lead/Worker's own `agentId` as the
+ * root commander when it belongs to a parent/root commander or cannot be
+ * verified as a root, and never pierces past a `nested-commander` boundary.
+ */
+export function resolveSwarmRootCommanderId(input: {
+  readonly agentId?: Str | null;
+  readonly sessionState?: SwarmRootSessionSnapshot | null;
+  readonly ancestorSessions?: readonly SwarmRootSessionSnapshot[];
+  readonly workspaceState?: Pick<
+    WorkspaceTeamStateOutput,
+    "activeCommanderId" | "agents"
+  > &
+    Partial<Pick<WorkspaceTeamStateOutput, "workspaceId">> | null;
+}): Str | null {
+  return resolveSwarmRootTarget(input)?.rootCommanderId ?? null;
 }
 
 export type TeamCommandErrorCode =
@@ -1775,6 +2063,7 @@ export type TeamCommandErrorCode =
 
 export type TeamSlashExecutionPlan =
   | { readonly kind: "open-panel" }
+  | { readonly kind: "open-dashboard" }
   | { readonly kind: "open-settings" }
   | { readonly kind: "prune"; readonly commanderId: Str }
   | { readonly kind: "reset-overrides"; readonly agentId: Str }
@@ -1801,6 +2090,7 @@ export function planTeamSlashExecution(
   presets: readonly Pick<TeamPreset, "id">[],
 ): TeamSlashExecutionPlan {
   if (parsed.kind === "panel") return { kind: "open-panel" };
+  if (parsed.kind === "dashboard") return { kind: "open-dashboard" };
   if (parsed.kind === "settings") return { kind: "open-settings" };
   if (parsed.kind === "invalid") {
     return { kind: "error", code: "invalid-args", raw: parsed.raw };

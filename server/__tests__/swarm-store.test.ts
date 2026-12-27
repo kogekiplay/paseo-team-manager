@@ -138,6 +138,145 @@ test("cold roots stay frozen through reconciliation writes until the current sna
   assert.deepEqual(again, { ...next, reconciled: false });
 });
 
+test("Brief gate tracks mismatched file keys, hot quarantines and clean resets", async t => {
+  const directory = await temporaryDirectory(t);
+  const path = snapshotPath(directory);
+  const key = basename(path);
+  const writer = new SwarmStore({ directory, now });
+  success(await writer.getOrCreateRun(server, "other", generation));
+  await rename(snapshotPath(directory, server, "other"), path);
+  const cold = new SwarmStore({ directory, now });
+  const gate = () => cold.readPendingBriefGateState();
+  assert.deepEqual(await gate(), { roots: [], corruptKeys: new Set([key]) });
+  assert.deepEqual(cold.listLoadedRoots(), []);
+  assert.equal((await cold.ensureLoaded(server, root))?.corrupted, true);
+  assert.deepEqual((await gate()).corruptKeys, new Set([key]));
+  success(await cold.resetCorruptedRoot(server, root, generation));
+  assert.deepEqual(await gate(), { roots: [], corruptKeys: new Set() });
+
+  const hot = new SwarmStore({ directory, now });
+  assert.deepEqual((await hot.readPendingBriefGateState()).corruptKeys, new Set());
+  await writeFile(path, "{");
+  assert.equal((await hot.ensureLoaded(server, root))?.corrupted, true);
+  assert.deepEqual((await hot.readPendingBriefGateState()).corruptKeys, new Set([key]));
+  success(await hot.getOrCreateRun(server, root, generation, { newRun: true }));
+  assert.deepEqual((await hot.readPendingBriefGateState()).corruptKeys, new Set());
+});
+
+test("Brief recovery clears a repaired snapshot key only after its quarantine is gone", async t => {
+  const directory = await temporaryDirectory(t);
+  const path = snapshotPath(directory);
+  const key = basename(path);
+  const writer = new SwarmStore({ directory, now });
+  success(await writer.getOrCreateRun(server, root, generation));
+  const valid = await readFile(path);
+  await writeFile(path, "{");
+  const repaired = new SwarmStore({ directory, now });
+  assert.deepEqual((await repaired.readPendingBriefGateState()).corruptKeys, new Set([key]));
+  await writeFile(path, valid);
+  assert.equal((await repaired.ensureLoaded(server, root))?.corrupted, false);
+  assert.deepEqual((await repaired.readPendingBriefGateState()).corruptKeys, new Set());
+
+  await rm(path);
+  // A directory at the quarantine path prevents unlink even with elevated permissions.
+  await mkdir(path + ".corrupt");
+  const blocked = new SwarmStore({ directory, now });
+  success(await blocked.resetCorruptedRoot(server, root, generation));
+  assert.deepEqual((await blocked.readPendingBriefGateState()).corruptKeys, new Set([key]));
+  const cold = new SwarmStore({ directory, now });
+  assert.deepEqual((await cold.readPendingBriefGateState()).corruptKeys, new Set([key]));
+  assert.equal((await cold.ensureLoaded(server, root))?.corrupted, false);
+  assert.deepEqual((await cold.readPendingBriefGateState()).corruptKeys, new Set([key]));
+});
+
+test("Brief scan releases clear epochs before healthy cold loads and pruning", async t => {
+  const directory = await temporaryDirectory(t);
+  const writer = new SwarmStore({ directory, now });
+  const ids = ["first", "second", "third"];
+  for (const id of ids) {
+    success(await writer.getOrCreateRun(server, id, generation));
+    success(await writer.markDraining(server, id));
+    success(await writer.completeRun(server, id));
+  }
+  const cold = new SwarmStore({ directory, now });
+  await cold.readPendingBriefGateState();
+  assert.equal(cold["activeBriefScanClearEpochs"], null);
+  for (const id of ids) {
+    assert.equal((await cold.ensureLoaded(server, id, { readOnly: true }))?.board.status, "completed");
+    assert.equal(cold["activeBriefScanClearEpochs"], null);
+  }
+  assert.equal(await cold.pruneExpiredSnapshots(nowMs + SWARM_SNAPSHOT_RETENTION_MS + 1), ids.length);
+  assert.deepEqual(cold.listLoadedRoots(), []);
+  assert.equal(cold["activeBriefScanClearEpochs"], null);
+});
+
+test("Brief scan releases clear epochs even when directory enumeration fails", async t => {
+  const directory = join(await temporaryDirectory(t), "snapshots");
+  await writeFile(directory, "unreadable as a directory");
+  const store = new SwarmStore({ directory, now });
+  await assert.rejects(store.readPendingBriefGateState(), { code: "ENOTDIR" });
+  assert.equal(store["activeBriefScanClearEpochs"], null);
+  await rm(directory);
+  assert.deepEqual(await store.readPendingBriefGateState(), { roots: [], corruptKeys: new Set() });
+  assert.equal(store["activeBriefScanClearEpochs"], null);
+});
+
+test("Brief scan preserves a quarantine even for an already loaded healthy Root", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  success(await store.getOrCreateRun(server, root, generation));
+  const path = snapshotPath(directory);
+  await writeFile(path + ".corrupt", "{");
+  assert.deepEqual(await store.readPendingBriefGateState(), { roots: [], corruptKeys: new Set([basename(path)]) });
+});
+
+test("Brief scan rechecks stale quarantine entries and fences inaccessible ones under the Root lock", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const stale = snapshotPath(directory);
+  const denied = snapshotPath(directory, server, "denied");
+  await writeFile(stale + ".corrupt", "{");
+  await writeFile(denied + ".corrupt", "{");
+  const probe = t.mock.method(fs, "lstat", async (path: string) => {
+    if (path === stale + ".corrupt") throw Object.assign(new Error("gone"), { code: "ENOENT" });
+    throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+  });
+  syncBuiltinESMExports();
+  try {
+    const gate = await store.readPendingBriefGateState();
+    assert.deepEqual(gate.corruptKeys, new Set([basename(denied)]));
+    assert.equal(probe.mock.callCount(), 2);
+    await store.readPendingBriefGateState();
+    assert.equal(probe.mock.callCount(), 2);
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("Brief preload fences an unreadable quarantine even after an empty index scan", async t => {
+  const directory = await temporaryDirectory(t);
+  const writer = new SwarmStore({ directory, now });
+  success(await writer.getOrCreateRun(server, root, generation));
+  const cold = new SwarmStore({ directory, now });
+  assert.deepEqual((await cold.readPendingBriefGateState()).corruptKeys, new Set());
+  const path = snapshotPath(directory);
+  const probe = t.mock.method(fs, "lstat", async () => {
+    throw Object.assign(new Error("quarantine unavailable"), { code: "EACCES" });
+  });
+  syncBuiltinESMExports();
+  try {
+    const loaded = await cold.ensureLoaded(server, root, { readOnly: true });
+    assert.ok(loaded && !loaded.corrupted);
+    assert.equal(probe.mock.calls[0]?.arguments[0], path + ".corrupt");
+    success(await cold.saveState(loaded, { markReconciled: true }));
+    assert.deepEqual((await cold.readPendingBriefGateState()).corruptKeys, new Set([basename(path)]));
+  } finally {
+    probe.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("malformed, oversized, polluted and misidentified snapshots stay quarantined across restarts", async t => {
   const directory = await temporaryDirectory(t);
   const path = snapshotPath(directory);
@@ -529,7 +668,8 @@ test("a failed compensating rename publishes the binding already on disk and rep
   }
   assert.equal(attempts, 2);
   const current = store.getState(server, root);
-  assert.deepEqual(current, { ...before, reservations: [bound] });
+  assert.equal(current?.journal?.events.at(-1)?.kind, "bound");
+  assert.deepEqual(current, { ...before, reservations: [bound], journal: current?.journal });
   assert.ok(Object.isFrozen(current?.reservations[0]));
   const disk = await readFile(path, "utf8");
   assert.deepEqual({ ...JSON.parse(disk), reconciled: true, corrupted: false }, current);
@@ -569,12 +709,17 @@ test("restoreState CAS restores a draining binding and the exact cold reconcilia
     };
     assert.deepEqual(await store.restoreState(current, first, { beforePublish }), { ok: false, code: "VERSION_CONFLICT" });
     const restored = success(await store.restoreState(current, before, { beforePublish }));
-    assert.deepEqual(restored, before);
+    assert.equal(restored.journal?.events.at(-1)?.kind, "binding_reverted");
+    assert.equal(restored.journal?.seq, current.journal!.seq + 1);
+    assert.deepEqual(restored, { ...before, journal: restored.journal });
     assert.deepEqual(await store.restoreState(current, before, { beforePublish }), { ok: false, code: "VERSION_CONFLICT" });
-    assert.deepEqual(publications, [{ disk, state: current }]);
+    assert.deepEqual(publications.map(item => ({ ...item, disk: JSON.parse(item.disk) })), [
+      { disk: { ...JSON.parse(disk), journal: restored.journal }, state: current },
+    ]);
     assert.equal(store.getState(server, root), restored);
   });
   assert.deepEqual(events.map(item => item.reason), ["capacity", "capacity"]);
-  assert.equal(await readFile(snapshotPath(directory), "utf8"), disk);
-  assert.deepEqual(await new SwarmStore({ directory, now }).ensureLoaded(server, root), before);
+  const restored = store.getState(server, root);
+  assert.deepEqual(JSON.parse(await readFile(snapshotPath(directory), "utf8")), { ...JSON.parse(disk), journal: restored?.journal });
+  assert.deepEqual(await new SwarmStore({ directory, now }).ensureLoaded(server, root), restored);
 });

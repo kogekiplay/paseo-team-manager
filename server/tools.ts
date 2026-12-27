@@ -99,6 +99,8 @@ async function listAgents(
     if (seenCursors.size >= 99) throw new Error("会话列表分页超限，已暂停归档。");
     if (seenCursors.has(cursor)) throw new Error("会话列表分页重复，无法确认列表完整。");
     seenCursors.add(cursor);
+    // Let concurrent panel reads propagate cancellation before requesting another page.
+    if (signal && includeArchived) await new Promise<void>(resolve => setImmediate(resolve));
   } while (cursor);
   return [...agents.values()];
 }
@@ -237,7 +239,7 @@ export function listCommanderActiveChildren(paseo: PaseoApi, commanderId: string
 // A second scan can invalidate an earlier workspace row. Keep tombstones and
 // changed identities for existing IDs, only appending verified active children.
 export function listCommanderPanelSnapshots(
-  paseo: PaseoApi, commanderId: string, workspaceAgents: ReadonlyMap<string, PaseoAgent>,
+  paseo: PaseoApi, commanderId: string, workspaceAgents: ReadonlyMap<string, PaseoAgent>, signal?: AbortSignal,
 ): Promise<PaseoAgent[]> {
   return listAgents(paseo, {
     includeBackground: true,
@@ -245,7 +247,7 @@ export function listCommanderPanelSnapshots(
   }, agent => workspaceAgents.has(agent.id) || (
     !agent.archivedAt && !agent.background && activeAgentStatuses.includes(agent.status) &&
     hasLocalParent(paseo, resolveSessionIdentity(agent), commanderId)
-  ), undefined, true);
+  ), signal, true);
 }
 
 // Panel scans can return tombstones. Count only after the caller merges and scopes the rows.
@@ -351,9 +353,10 @@ function swarmArchiveFlags(agent: PaseoAgent, state?: SwarmRootRuntimeState | nu
   const tasks = state.board.tasks.filter(task => task.ownerAgentId === agent.id ||
     (markers.runId === state.board.runId && markers.taskId === task.taskId));
   return {
-    hasUnmergedWorktree: tasks.some(task => task.isolation === "worktree" && task.integrationStatus !== "merged"),
-    hasActiveSwarmTask: state.board.status !== "completed" &&
-      tasks.some(task => task.status !== "done" && task.status !== "failed"),
+    hasUnmergedWorktree: !!state.board.returnedWorktrees?.some(tree => tree.ownerAgentId === agent.id) ||
+      tasks.some(task => task.isolation === "worktree" && task.integrationStatus !== "merged" && !task.dropped),
+    hasActiveSwarmTask: !!state.board.fileClaims?.some(claim => claim.ownerAgentId === agent.id) ||
+      (state.board.status !== "completed" && tasks.some(task => task.status !== "done" && task.status !== "failed")),
     hasPendingSwarmReservation: state.reservations.some(ticket => ticket.status === "reserved" &&
       getSwarmReservationEffectiveExpiryMs(ticket) > Date.now() &&
       ticket.runId === markers.runId && ticket.dispatchId === markers.dispatchId),

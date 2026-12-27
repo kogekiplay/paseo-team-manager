@@ -22,6 +22,37 @@ function task(overrides: Partial<SwarmPlanTaskSpec> = {}): ExpandedSwarmTask {
   return expandSwarmPlanInput({ tasks: [{ ...work, taskId: "T1", ...overrides }] })[0];
 }
 
+test("v0.17 expanded plan bytes and generated task IDs are stable when claim scopes are absent", () => {
+  const old = { roleId: "backend", title: "Test", goal: "Check" };
+  const tasks = expandSwarmPlanInput({ tasks: [old] });
+  assert.equal("claimScopes" in tasks[0], false);
+  assert.equal(serializeSwarmPlanRequest({ tasks }),
+    '{"tasks":[{"acceptance":[],"allowLeadSpawn":false,"blueprintRefs":[],"contractRefs":[],"decisions":[],"dependsOn":[],' +
+    '"forbidden":[],"goal":"Check","isolation":"inherit","resources":[],"roleId":"backend","taskId":"backend-zpsqcl","title":"Test","writePaths":[]}]}');
+  const expanded = expandSwarmPlanInput({ fanout: { ...fanout, claimScopes: ["./tools//lib", "tools/lib"] } });
+  for (const item of expanded) assert.deepEqual(item.claimScopes, ["tools/lib"]);
+  for (const claimScopes of [[], Array(17).fill("a"), ["src/**"], ["../path"]]) {
+    assert.throws(() => task({ claimScopes }));
+  }
+});
+
+test("dynamic handoffs retain safety instructions, review feedback, required contracts and UTF-16 boundaries", () => {
+  const long = "测🧪".repeat(1000);
+  const spec = task({
+    taskId: "t".repeat(256), claimScopes: ["src/library"], title: long, goal: long,
+    contractRefs: ["api@2", long], acceptance: [long], decisions: [long], forbidden: [long], blueprintRefs: [long],
+  });
+  const handoff = buildSwarmContextHandoff({ ...spec, feedback: "fix tests " + long, brief: long });
+  assert.ok(handoff.length <= 1500);
+  assert.doesNotMatch(handoff, /只读|[\ud800-\udfff]/u);
+  for (const text of [spec.taskId, "src/library", "fix tests", "api@2", "claim_files", "release_files", "禁止写入"]) {
+    assert.ok(handoff.includes(text), text);
+  }
+  const returned = dispatch(spec, { returnedBy: "old", reuseAgentId: "old", feedback: "review" });
+  assert.equal(returned.ok, false);
+  assert.equal(dispatch(spec, { returnedBy: "old", feedback: "review" }).ok, true);
+});
+
 function member(roleId: string) {
   return resolveTeamMember(TeamMemberSchema.parse({
     id: "member", roleId, name: roleId, enabled: true, provider: "codex", model: "model",
@@ -204,12 +235,24 @@ test("write conflicts are symmetric and component-aware, including intersecting 
   }
   for (const [a, b] of [
     ["src/lib", "src/library"], ["src/**", "server/a"], ["src/*.ts", "src/*.js"],
-    ["src/**/*.ts", "src/a/b.js"], ["src/**/*.ts", "src/**/*.css"],
+    ["src/**/*.ts", "src/**/*.css"],
     ["src/*/a", "src/foo/bar/a"], ["src/p*.ts", "src/q*.ts"],
   ]) {
     assert.equal(swarmWritePathsConflict(a, b), false, a + " vs " + b);
     assert.equal(swarmWritePathsConflict(b, a), false, b + " vs " + a);
   }
+});
+
+test("recursive glob prefixes treat dotted directories and unverified literal paths conservatively", () => {
+  for (const literal of ["src/feature.v2", "src/a/b.js", "src/no-extension"]) {
+    const glob = "src/**/index.ts";
+    assert.equal(swarmWritePathsConflict(glob, literal), true);
+    for (const type of ["directory", "unknown", "file"] as const) {
+      assert.equal(swarmWritePathsConflict(glob, literal, false, "unknown", type), type !== "file");
+      assert.equal(swarmWritePathsConflict(literal, glob, false, type), type !== "file");
+    }
+  }
+  assert.equal(swarmWritePathsConflict("src/**/*.ts", "src/a/b.js", false, "unknown", "file"), false);
 });
 
 test("batch analysis covers both active and earlier incoming tasks, worktree separation and shared locks", () => {

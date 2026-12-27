@@ -1,7 +1,8 @@
-import type { PluginCleanup } from "@getpaseo/plugin";
+import { settingsRpc, type PluginCleanup } from "@getpaseo/plugin";
 import type {
   PluginClientContext,
   PluginSidebarItemProps,
+  PluginWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { ComposerTeamControl } from "./client/composer-control.tsx";
@@ -13,22 +14,43 @@ import {
   notifySessionStateRefresh,
   runWithSessionActionLock,
 } from "./client/session-action-lock.ts";
+import {
+  createHostTeamSettingsReader,
+  openSwarmDashboardForRootTarget,
+  slashArgsRequireHostPresets,
+} from "./client/settings-layout-model.ts";
 import { TeamMainScreen, TeamSettingsScreen } from "./client/settings-screen.tsx";
 import {
   bindSettingsStore,
   getSettingsStoreSnapshot,
   subscribeSettingsStore,
 } from "./client/settings-store.ts";
+import {
+  createClientSwarmActivityTransport,
+} from "./client/swarm-activity-store.ts";
+import {
+  createSwarmDashboardPanel,
+  SwarmDashboardParamsSchema,
+} from "./client/swarm-dashboard.tsx";
+import {
+  SWARM_DASHBOARD_PANEL_ID,
+} from "./client/swarm-task-model.ts";
+import { swarmMessages } from "./client/swarm-translations.ts";
 import { TeamAgentPanel, TeamWorkspacePanel } from "./client/team-panel.tsx";
+import { createWorkspaceBadgeRegistry } from "./client/workspace-badge-store.ts";
+import { createWorkspaceTeamBadgeItem } from "./client/workspace-team-badge.tsx";
 import {
   planTeamSlashExecution,
   planToggleSessionTeamMode,
+  resolveSwarmRootTarget,
   resolveTeamSlashCommand,
+  type SwarmRootTarget,
 } from "./client/team-state.ts";
 import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
   getSessionTeamStateRpc,
+  getWorkspaceTeamStateRpc,
   setSessionTeamModeRpc,
   type SessionTeamStateOutput,
 } from "./shared/contracts.ts";
@@ -38,7 +60,10 @@ import {
   ROSTER_TIMELINE_VERSION,
   RosterTimelineItemDataSchema,
 } from "./shared/roster-timeline.ts";
-import { SETTINGS_ID } from "./shared/settings.ts";
+import {
+  SETTINGS_ID,
+  teamSettings,
+} from "./shared/settings.ts";
 
 function formatConflictReasonForClient(
   client: PluginClientContext,
@@ -75,6 +100,116 @@ export default function contribute(client: PluginClientContext) {
   let removeComposerPillItem: PluginCleanup | null = null;
 
   const unbindStore = bindSettingsStore(client);
+  const teamSettingsRpc = settingsRpc(teamSettings.id);
+  const swarmActivityTransport = createClientSwarmActivityTransport(client);
+  const BoundSwarmDashboardPanel = createSwarmDashboardPanel(
+    swarmActivityTransport,
+  );
+  const workspaceBadgeRegistry = createWorkspaceBadgeRegistry(client);
+  const BoundWorkspaceTeamBadgeItem = createWorkspaceTeamBadgeItem(
+    workspaceBadgeRegistry,
+  );
+
+  /**
+   * Per-host settings reader with isolated per-host confirmed cache so multi-host
+   * command invocations never leak presets across hosts AND transient read failures
+   * never silently erase colliding custom presets (Wave 6B P2-3 / R2-P2-4).
+   */
+  const hostSettingsReader = createHostTeamSettingsReader();
+  const readHostTeamSettings = (rpc: PluginClientContext["rpc"]) =>
+    hostSettingsReader.read(() => rpc(teamSettingsRpc.read, {}));
+
+  /**
+   * Resolves the authoritative Swarm Root Commander AND its owning `workspaceId`
+   * using server-verified session identity (respecting `nested-commander`
+   * boundaries and cross-worktree parent chains).
+   */
+  const resolveDashboardRootTarget = async (
+    rpc: PluginClientContext["rpc"],
+    workspaceId: string,
+    agentId: string,
+    cwd?: string,
+  ): Promise<SwarmRootTarget | null> => {
+    const [workspaceState, sessionState] = await Promise.all([
+      rpc(getWorkspaceTeamStateRpc, { workspaceId, agentId }).catch(() => null),
+      rpc(getSessionTeamStateRpc, { agentId, workspaceId, cwd }).catch(
+        () => null,
+      ),
+    ]);
+
+    const ancestorSessions: SessionTeamStateOutput[] = [];
+    const seen = new Set<string>([agentId]);
+    let parentCursor = sessionState?.parentAgentId?.trim() || null;
+
+    // Follow server-verified parent sessions across worktrees (max 2 hops,
+    // stopping at the first commander/nested-commander boundary).
+    if (sessionState && !sessionState.isCommander && parentCursor) {
+      for (let hop = 0; hop < 2 && parentCursor; hop += 1) {
+        if (seen.has(parentCursor)) break;
+        seen.add(parentCursor);
+        const parentSession: SessionTeamStateOutput | null = await rpc(
+          getSessionTeamStateRpc,
+          {
+            agentId: parentCursor,
+          },
+        ).catch(() => null);
+        if (!parentSession) break;
+        ancestorSessions.push(parentSession);
+        if (parentSession.isCommander) {
+          break;
+        }
+        parentCursor = parentSession.parentAgentId?.trim() || null;
+      }
+    }
+
+    const resolved = resolveSwarmRootTarget({
+      agentId,
+      sessionState,
+      ancestorSessions,
+      workspaceState,
+    });
+    if (!resolved) {
+      return null;
+    }
+
+    if (!resolved.workspaceId) {
+      const rootSession = await rpc(getSessionTeamStateRpc, {
+        agentId: resolved.rootCommanderId,
+      }).catch(() => null);
+      if (rootSession?.workspaceId?.trim()) {
+        return {
+          rootCommanderId: resolved.rootCommanderId,
+          workspaceId: rootSession.workspaceId.trim(),
+        };
+      }
+    }
+
+    return resolved;
+  };
+
+  const openDashboardForRootTarget = (
+    target: SwarmRootTarget,
+    currentWorkspaceId: string,
+    currentWorkspaceLayout: PluginWorkspaceLayout | undefined,
+    openPanelFallback: (id: string) => void,
+    navigation?: {
+      readonly openWorkspace?: (input: {
+        readonly workspaceId: string;
+        readonly focusHost?: boolean;
+      }) => void;
+    },
+  ): void => {
+    openSwarmDashboardForRootTarget({
+      target,
+      currentWorkspaceId,
+      currentWorkspaceLayout,
+      getWorkspaceLayout: (wsId) => client.workspaceLayout(wsId),
+      openPanelOnClient: (panelId, options) => client.openPanel(panelId, options),
+      openPanelFallback,
+      navigation,
+      panelId: SWARM_DASHBOARD_PANEL_ID,
+    });
+  };
 
   const syncDynamicContributions = () => {
     if (disposed) return;
@@ -137,11 +272,28 @@ export default function contribute(client: PluginClientContext) {
     Component: TeamAgentPanel,
   });
 
+  const removeSwarmDashboardPanel = client.addAgentPanel({
+    id: SWARM_DASHBOARD_PANEL_ID,
+    title: swarmMessages.message("dashboard.panelTitle"),
+    icon: TEAM_MANAGER_ICON,
+    locations: ["explorer", "workspace"],
+    minWidth: 360,
+    params: SwarmDashboardParamsSchema,
+    Component: BoundSwarmDashboardPanel,
+  });
+
   const removeWorkspacePanel = client.addWorkspacePanel({
     id: "team-workspace",
     title: messages.message("panel.workspaceTitle"),
     icon: TEAM_MANAGER_ICON,
     Component: TeamWorkspacePanel,
+  });
+
+  const removeWorkspaceTeamBadge = client.addWorkspaceRowBadgeItem({
+    id: "workspace-team-badge",
+    title: swarmMessages.message("badge.title"),
+    icon: TEAM_MANAGER_ICON,
+    Component: BoundWorkspaceTeamBadgeItem,
   });
 
   const removeOpenSettingsCommand = client.addCommandCenterItem({
@@ -163,6 +315,45 @@ export default function contribute(client: PluginClientContext) {
     context: "workspace",
     onSelect({ openPanel }) {
       openPanel("team-workspace");
+    },
+  });
+
+  const removeOpenSwarmDashboardCommand = client.addCommandCenterItem({
+    id: "open-swarm-dashboard",
+    title: swarmMessages.message("commands.openSwarmDashboardTitle"),
+    icon: TEAM_MANAGER_ICON,
+    keywords: ["swarm", "dashboard", "board", "tasks", "团队", "仪表盘", "任务板"],
+    context: "agent",
+    async onSelect(context) {
+      const { agent, workspace, rpc, workspaceLayout, openPanel } = context;
+      const nav = (
+        context as {
+          readonly navigation?: {
+            readonly openWorkspace?: (input: {
+              readonly workspaceId: string;
+              readonly focusHost?: boolean;
+            }) => void;
+          };
+        }
+      ).navigation;
+      const target = await resolveDashboardRootTarget(
+        rpc,
+        workspace.id,
+        agent.id,
+        agent.cwd,
+      );
+      if (!target) {
+        throw new Error(
+          client.i18n.t(swarmMessages, "panel.slashDashboardNoRootCommander"),
+        );
+      }
+      openDashboardForRootTarget(
+        target,
+        workspace.id,
+        workspaceLayout,
+        openPanel,
+        nav,
+      );
     },
   });
 
@@ -236,16 +427,34 @@ export default function contribute(client: PluginClientContext) {
     description: messages.message("slash.description"),
     argumentHint: messages.message("slash.argumentHint"),
     context: "agent",
-    async onSubmit({
-      args,
-      workspace,
-      agent,
-      rpc,
-      workspaceLayout,
-      openPanel,
-      openSettings,
-    }) {
-      const { values: settings } = getSettingsStoreSnapshot();
+    async onSubmit(context) {
+      const {
+        args,
+        workspace,
+        agent,
+        rpc,
+        workspaceLayout,
+        openPanel,
+        openSettings,
+      } = context;
+      const nav = (
+        context as {
+          readonly navigation?: {
+            readonly openWorkspace?: (input: {
+              readonly workspaceId: string;
+              readonly focusHost?: boolean;
+            }) => void;
+          };
+        }
+      ).navigation;
+      const settingsResult = await readHostTeamSettings(rpc);
+      if (
+        (!settingsResult.ok || settingsResult.fromCache === true) &&
+        slashArgsRequireHostPresets(args)
+      ) {
+        throw new Error(client.i18n.t(messages, "slash.settingsReadFailed"));
+      }
+      const settings = settingsResult.values;
       const parsed = resolveTeamSlashCommand(args, settings.presets);
 
       if (parsed.kind === "panel") {
@@ -257,6 +466,28 @@ export default function contribute(client: PluginClientContext) {
         } else {
           openPanel("team-status");
         }
+        return;
+      }
+
+      if (parsed.kind === "dashboard") {
+        const target = await resolveDashboardRootTarget(
+          rpc,
+          workspace.id,
+          agent.id,
+          agent.cwd,
+        );
+        if (!target) {
+          throw new Error(
+            client.i18n.t(swarmMessages, "panel.slashDashboardNoRootCommander"),
+          );
+        }
+        openDashboardForRootTarget(
+          target,
+          workspace.id,
+          workspaceLayout,
+          openPanel,
+          nav,
+        );
         return;
       }
 
@@ -438,13 +669,17 @@ export default function contribute(client: PluginClientContext) {
     void removeRosterTimelineTransformer();
     void removeSlashCommand();
     void removeToggleSessionCommand();
+    void removeOpenSwarmDashboardCommand();
     void removeOpenPanelCommand();
     void removeOpenSettingsCommand();
+    void removeWorkspaceTeamBadge();
     void removeWorkspacePanel();
+    void removeSwarmDashboardPanel();
     void removeAgentPanel();
     void removeSettingsScreen();
     void removeSidebarItem();
     void removeScreen();
+    workspaceBadgeRegistry.dispose();
     unbindStore();
   };
 }

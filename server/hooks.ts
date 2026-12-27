@@ -10,6 +10,7 @@ import { findMemberByRole, resolveSessionIdentity, readLabelValue, resolveEffect
 import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
+import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
 import {
   parseSwarmAgentMarkers, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord,
@@ -257,7 +258,7 @@ export function resolveSwarmBinding(
   maxDepth: ResolvedSwarmModeState["maxDepth"],
 ): { roleKind: "helper" | "worker" | "lead"; depth: 1 | 2; task: SwarmRootRuntimeState["board"]["tasks"][number] } | undefined {
   const { board, serverId, rootCommanderId } = state;
-  if (state.corrupted || board.status === "completed") return;
+  if (state.corrupted || board.status === "completed" || !checkSwarmBriefPlan(board.brief, board).ok) return;
   const member = resolveSwarmMemberRoot({
     agentId, agentsById, localServerId: serverId, maxDepth, knownRunId: board.runId,
   });
@@ -265,15 +266,16 @@ export function resolveSwarmBinding(
   const { taskId, dispatchId, declaredDepth, leadFlag } = member.markers;
   if (!taskId || !dispatchId || declaredDepth !== member.depth) return;
   const task = board.tasks.find(item => item.taskId === taskId);
-  if (!task || task.roleId !== member.roleId || task.allowLeadSpawn !== leadFlag ||
+  if (!task || task.returnedBy === agentId || task.roleId !== member.roleId || task.allowLeadSpawn !== leadFlag ||
       (task.ownerAgentId && task.ownerAgentId !== agentId)) return;
   const ticket = state.reservations.find(item => item.dispatchId === dispatchId);
-  if (!ticket || ticket.taskId !== taskId || ticket.runId !== board.runId || (ticket.taskAttempt ?? 1) !== task.attempt ||
+  if (!ticket || ticket.returnedBy === agentId || ticket.taskId !== taskId || ticket.runId !== board.runId || (ticket.taskAttempt ?? 1) !== task.attempt ||
       ticket.parentAgentId !== member.parentAgentId || ticket.generation !== state.runGeneration ||
       ticket.depth !== member.depth || ticket.roleId !== member.roleId) return;
   const agent = agentsById.get(agentId)!;
   const field = (key: string) => readLabelValue(agent.labels, key) ?? agent.metadata?.[key];
   const target = ticket.consumedWorkspaceId ?? ticket.targetWorkspaceId ?? ticket.workspaceId;
+  if (board.returnedWorktrees?.some(tree => tree.workspaceId === target)) return;
   if (!consistentSwarmMarkers(agent) || field(SWARM_ROOT_LABEL) !== rootCommanderId ||
       field(SWARM_GENERATION_LABEL) !== String(ticket.generation) ||
       (agent.metadata?.[METADATA_KEYS.roleId] && agent.metadata[METADATA_KEYS.roleId] !== ticket.roleId) ||

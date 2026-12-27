@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import * as contractsModule from "../../shared/contracts.ts";
 import type {
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
@@ -11,6 +12,7 @@ import type {
   WorkspaceSwarmTaskSummary,
   WorkspaceTeamAgent,
 } from "../../shared/contracts.ts";
+import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import {
   buildSwarmHierarchyTree,
   deriveSwarmAuthoritativeCapacityView,
@@ -18,6 +20,8 @@ import {
   shouldSubscribeSwarmUpdates,
   SWARM_PANEL_SUBTABS,
 } from "../settings-layout-model.ts";
+import * as swarmDashboardModelModule from "../swarm-dashboard-model.ts";
+import * as swarmTaskModelModule from "../swarm-task-model.ts";
 import type * as SwarmPanelSectionModule from "../swarm-panel-section.tsx";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1594,5 +1598,602 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       }),
       true,
     );
+  });
+
+  it("[v0.18.0 Wave 2B] wires clickable dependencies, owner links, task highlight, and Open Dashboard entry in SwarmPanelSection", () => {
+    const panelSectionSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
+      "utf8",
+    );
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+
+    assert.match(panelSectionSrc, /SwarmTaskDependencyBadges/);
+    assert.match(panelSectionSrc, /SwarmTaskOwnerLink/);
+    assert.match(panelSectionSrc, /SwarmTaskMetaBadges/);
+    assert.match(panelSectionSrc, /openDashboardAction/);
+    assert.match(panelSectionSrc, /resolveTaskJumpTarget/);
+    assert.match(panelSectionSrc, /triggerTaskHighlight/);
+    assert.match(teamPanelSrc, /openSwarmDashboardPanel/);
+  });
+
+  it("[v0.18.0 Fix Wave 4B] enforces 100% bilingual key & placeholder symmetry in swarm.en.json and swarm.zh-CN.json plus UI regression wiring", () => {
+    const enRaw = JSON.parse(
+      fs.readFileSync(
+        path.join(REPO_ROOT, "client", "locales", "swarm.en.json"),
+        "utf8",
+      ),
+    ) as Record<string, unknown>;
+    const zhRaw = JSON.parse(
+      fs.readFileSync(
+        path.join(REPO_ROOT, "client", "locales", "swarm.zh-CN.json"),
+        "utf8",
+      ),
+    ) as Record<string, unknown>;
+
+    const flatten = (
+      obj: Record<string, unknown>,
+      prefix = "",
+    ): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        const key = prefix ? `${prefix}.${k}` : k;
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          Object.assign(out, flatten(v as Record<string, unknown>, key));
+        } else {
+          out[key] = String(v);
+        }
+      }
+      return out;
+    };
+
+    const enFlat = flatten(enRaw);
+    const zhFlat = flatten(zhRaw);
+    assert.deepEqual(
+      Object.keys(enFlat).sort(),
+      Object.keys(zhFlat).sort(),
+      "swarm.en.json and swarm.zh-CN.json must have 100% matching keys",
+    );
+
+    const extractPlaceholders = (text: string): string[] =>
+      Array.from(text.matchAll(/\{([a-zA-Z0-9_]+)\}/g))
+        .map((m) => m[1]!)
+        .sort();
+
+    for (const key of Object.keys(enFlat)) {
+      assert.deepEqual(
+        extractPlaceholders(enFlat[key]!),
+        extractPlaceholders(zhFlat[key]!),
+        `Placeholder mismatch for swarm locale key "${key}"`,
+      );
+    }
+
+    // Verify P2-2 embedded zero-match keeps footer, P1-2 Strict Mode no dispose() on cleanup,
+    // and P2-6 root resolution wired in dashboard & entry.
+    const drawerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-event-drawer.tsx"),
+      "utf8",
+    );
+    const dashboardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+    const badgeCompSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "workspace-team-badge.tsx"),
+      "utf8",
+    );
+
+    assert.match(drawerSrc, /\{footer\}/);
+    assert.doesNotMatch(dashboardSrc, /controller\.dispose\(\)/);
+    assert.match(dashboardSrc, /resolveSwarmRootCommanderId/);
+    assert.match(dashboardSrc, /contractVersion/);
+    assert.doesNotMatch(badgeCompSrc, /onPress=/);
+  });
+
+  it("Wave 7C (R4-2-P2-2): gates measureLayout dependency jump callbacks by latest request sequence so late success/failure callbacks never overwrite a newer jump", () => {
+    interface MockVNode {
+      readonly type: unknown;
+      readonly key: unknown;
+      readonly props: Record<string, unknown>;
+      readonly children: unknown[];
+    }
+
+    function createHookHarness() {
+      const states: unknown[] = [];
+      const refs: Array<{ current: unknown }> = [];
+      const memos: Array<{ deps?: readonly unknown[]; value: unknown }> = [];
+      const effects: Array<{
+        deps?: readonly unknown[];
+        effect: () => void | (() => void);
+        cleanup?: () => void;
+      }> = [];
+      let stateCursor = 0;
+      let refCursor = 0;
+      let memoCursor = 0;
+      let effectCursor = 0;
+      let scheduledRender: (() => void) | null = null;
+      let pendingEffects: Array<{ index: number; effect: () => void | (() => void) }> = [];
+
+      const depsChanged = (
+        prev: readonly unknown[] | undefined,
+        next: readonly unknown[] | undefined,
+      ): boolean => {
+        if (!prev || !next || prev.length !== next.length) return true;
+        for (let i = 0; i < prev.length; i += 1) {
+          if (!Object.is(prev[i], next[i])) return true;
+        }
+        return false;
+      };
+
+      const reactStub = {
+        Fragment: Symbol.for("react.fragment"),
+        createElement(
+          type: unknown,
+          rawProps: Record<string, unknown> | null,
+          ...children: unknown[]
+        ): MockVNode {
+          const props = rawProps ? { ...rawProps } : {};
+          const key = props.key ?? null;
+          return { type, key, props, children };
+        },
+        useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+          const idx = stateCursor++;
+          if (!(idx in states)) {
+            states[idx] =
+              typeof initial === "function" ? (initial as () => T)() : initial;
+          }
+          const setState = (next: T | ((prev: T) => T)) => {
+            const prev = states[idx] as T;
+            const resolved =
+              typeof next === "function"
+                ? (next as (p: T) => T)(prev)
+                : next;
+            if (!Object.is(prev, resolved)) {
+              states[idx] = resolved;
+              scheduledRender?.();
+            }
+          };
+          return [states[idx] as T, setState];
+        },
+        useRef<T>(initial: T): { current: T } {
+          const idx = refCursor++;
+          if (!(idx in refs)) {
+            refs[idx] = { current: initial };
+          }
+          return refs[idx] as { current: T };
+        },
+        useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
+          const idx = memoCursor++;
+          const prev = memos[idx];
+          if (!prev || depsChanged(prev.deps, deps)) {
+            const value = factory();
+            memos[idx] = { deps, value };
+            return value;
+          }
+          return prev.value as T;
+        },
+        useCallback<T extends (...args: never[]) => unknown>(
+          fn: T,
+          deps?: readonly unknown[],
+        ): T {
+          return reactStub.useMemo(() => fn, deps);
+        },
+        useEffect(
+          effect: () => void | (() => void),
+          deps?: readonly unknown[],
+        ) {
+          const idx = effectCursor++;
+          const prev = effects[idx];
+          if (!prev || depsChanged(prev.deps, deps)) {
+            effects[idx] = {
+              deps,
+              effect,
+              cleanup: prev?.cleanup,
+            };
+            pendingEffects.push({ index: idx, effect });
+          }
+        },
+      };
+
+      const render = (component: () => MockVNode): MockVNode => {
+        stateCursor = 0;
+        refCursor = 0;
+        memoCursor = 0;
+        effectCursor = 0;
+        pendingEffects = [];
+        const tree = component();
+        const toRun = pendingEffects.slice();
+        pendingEffects = [];
+        for (const item of toRun) {
+          const slot = effects[item.index]!;
+          if (typeof slot.cleanup === "function") {
+            slot.cleanup();
+            slot.cleanup = undefined;
+          }
+          const nextCleanup = item.effect();
+          if (typeof nextCleanup === "function") {
+            slot.cleanup = nextCleanup;
+          }
+        }
+        return tree;
+      };
+
+      const unmount = () => {
+        for (const slot of effects) {
+          if (slot && typeof slot.cleanup === "function") {
+            slot.cleanup();
+            slot.cleanup = undefined;
+          }
+        }
+      };
+
+      return {
+        reactStub,
+        render,
+        unmount,
+        setScheduledRender(fn: () => void) {
+          scheduledRender = fn;
+        },
+      };
+    }
+
+    function loadRealSwarmPanelSection(reactStub: unknown) {
+      const sectionPath = path.join(REPO_ROOT, "client", "swarm-panel-section.tsx");
+      const sectionSrc = fs.readFileSync(sectionPath, "utf8");
+      const transpiled = ts.transpileModule(sectionSrc, {
+        fileName: sectionPath,
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.React,
+          esModuleInterop: true,
+        },
+      });
+
+      const SwarmTaskDependencyBadges = Symbol.for("SwarmTaskDependencyBadges");
+      const SwarmTaskMetaBadges = Symbol.for("SwarmTaskMetaBadges");
+      const SwarmTaskOwnerLink = Symbol.for("SwarmTaskOwnerLink");
+
+      const stubRequire = (specifier: string): unknown => {
+        if (specifier === "react") {
+          return { default: reactStub, ...(reactStub as Record<string, unknown>) };
+        }
+        if (specifier === "react-native") {
+          return {
+            Pressable: "Pressable",
+            Text: "Text",
+            View: "View",
+            StyleSheet: { create: <T,>(styles: T) => styles, hairlineWidth: 1 },
+          };
+        }
+        if (specifier === "@getpaseo/plugin/client") {
+          return {
+            useRpc: () => async () => ({ found: false, board: null }),
+            useSubscription: () => {},
+            useTranslation: () => ({ t: (key: string) => key }),
+          };
+        }
+        if (specifier === "@getpaseo/plugin/client/ui") {
+          return {
+            Icon: "Icon",
+            useToast: () => ({ show: () => {} }),
+          };
+        }
+        if (specifier === "../shared/contracts.ts") {
+          return contractsModule;
+        }
+        if (specifier === "./messages.ts") {
+          return { messages: { message: (key: string) => key } };
+        }
+        if (specifier === "./swarm-translations.ts") {
+          return { swarmMessages: { message: (key: string) => key } };
+        }
+        if (specifier === "./settings-layout-model.ts") {
+          return settingsLayoutModelModule;
+        }
+        if (specifier === "./swarm-task-model.ts") {
+          return swarmTaskModelModule;
+        }
+        if (specifier === "./swarm-dashboard-model.ts") {
+          return swarmDashboardModelModule;
+        }
+        if (specifier === "./model-spec-pills.tsx") {
+          return {
+            getSwarmBadgePalette: () => ({
+              bg: "#111",
+              border: "#222",
+              fg: "#eee",
+            }),
+            getWorktreeBadgePalette: () => ({
+              bg: "#111",
+              border: "#222",
+              fg: "#eee",
+            }),
+          };
+        }
+        if (specifier === "./swarm-task-links.tsx") {
+          return {
+            SwarmTaskDependencyBadges,
+            SwarmTaskMetaBadges,
+            SwarmTaskOwnerLink,
+          };
+        }
+        throw new Error(`Unexpected require in SwarmPanelSection test: ${specifier}`);
+      };
+
+      const mod: {
+        exports: {
+          SwarmPanelSection?: (props: Record<string, unknown>) => MockVNode;
+        };
+      } = { exports: {} };
+      const runner = new Function(
+        "exports",
+        "require",
+        "module",
+        "React",
+        transpiled.outputText,
+      );
+      runner(mod.exports, stubRequire, mod, reactStub);
+      assert.equal(typeof mod.exports.SwarmPanelSection, "function");
+      return {
+        SwarmPanelSection: mod.exports.SwarmPanelSection!,
+        SwarmTaskDependencyBadges,
+      };
+    }
+
+    function collectNodes(
+      node: unknown,
+      predicate: (vnode: MockVNode) => boolean,
+      out: MockVNode[] = [],
+    ): MockVNode[] {
+      if (Array.isArray(node)) {
+        for (const item of node) collectNodes(item, predicate, out);
+        return out;
+      }
+      if (!node || typeof node !== "object") return out;
+      const vnode = node as MockVNode;
+      if ("type" in vnode && "props" in vnode) {
+        if (predicate(vnode)) out.push(vnode);
+        collectNodes(vnode.children, predicate, out);
+      }
+      return out;
+    }
+
+    interface PendingMeasureCall {
+      readonly onSuccess: (x: number, y: number, w: number, h: number) => void;
+      readonly onFail?: () => void;
+    }
+
+    function mountSwarmPanelFixture() {
+      const harness = createHookHarness();
+      const { SwarmPanelSection, SwarmTaskDependencyBadges } =
+        loadRealSwarmPanelSection(harness.reactStub);
+
+      const absoluteScrolls: number[] = [];
+      const relativeScrolls: number[] = [];
+      const measureQueues = new Map<string, PendingMeasureCall[]>();
+      const containerNode = { tag: "scroll-content-container" };
+
+      const board = makeBoard({
+        tasks: [
+          {
+            taskId: "task-a",
+            parentTaskId: null,
+            roleId: "backend",
+            title: "Task A",
+            status: "in_progress",
+            ownerAgentId: "agent-a",
+            ownerRoleId: "backend",
+            dependsOn: [],
+            isolation: "inherit",
+            workspaceId: null,
+            branchName: null,
+            allowLeadSpawn: false,
+            waitingOn: null,
+            integrationStatus: "none",
+            updatedAtMs: 1_700_000_001_000,
+            version: 1,
+          },
+          {
+            taskId: "task-b",
+            parentTaskId: null,
+            roleId: "frontend",
+            title: "Task B",
+            status: "in_progress",
+            ownerAgentId: "agent-b",
+            ownerRoleId: "frontend",
+            dependsOn: [],
+            isolation: "inherit",
+            workspaceId: null,
+            branchName: null,
+            allowLeadSpawn: false,
+            waitingOn: null,
+            integrationStatus: "none",
+            updatedAtMs: 1_700_000_002_000,
+            version: 1,
+          },
+          {
+            taskId: "task-c",
+            parentTaskId: null,
+            roleId: "qa",
+            title: "Task C",
+            status: "blocked",
+            ownerAgentId: "agent-c",
+            ownerRoleId: "qa",
+            dependsOn: ["task-a", "task-b"],
+            isolation: "inherit",
+            workspaceId: null,
+            branchName: null,
+            allowLeadSpawn: false,
+            waitingOn: "task-a, task-b",
+            integrationStatus: "none",
+            updatedAtMs: 1_700_000_003_000,
+            version: 1,
+          },
+        ],
+      });
+
+      const theme = {
+        colors: {
+          surface0: "#111111",
+          surface1: "#1a1a1a",
+          surface2: "#222222",
+          border: "#333333",
+          foreground: "#ffffff",
+          foregroundMuted: "#aaaaaa",
+          primary: "#3b82f6",
+          success: "#22c55e",
+          warning: "#eab308",
+          danger: "#ef4444",
+        },
+      };
+
+      const props: Record<string, unknown> = {
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        agents: [],
+        board,
+        authoritativeCapacityView: null,
+        maxDepth: 2,
+        theme,
+        isNarrow: false,
+        scrollContentContainerRef: { current: containerNode },
+        onScrollToAbsoluteOffset(y: number) {
+          absoluteScrolls.push(y);
+        },
+        onScrollToOffset(y: number) {
+          relativeScrolls.push(y);
+        },
+      };
+
+      let latestTree!: MockVNode;
+      const rerender = () => {
+        latestTree = harness.render(() => SwarmPanelSection(props));
+      };
+      harness.setScheduledRender(rerender);
+      rerender();
+
+      // Switch to Tasks subtab via real tab button onPress
+      const tasksTab = collectNodes(
+        latestTree,
+        (n) => n.key === "swarm-subtab-tasks",
+      )[0];
+      assert.ok(tasksTab, "Expected Tasks subtab Pressable");
+      (tasksTab.props.onPress as () => void)();
+
+      // Fire real tasks list container onLayout + task row refs & onLayouts
+      const tasksListContainer = collectNodes(
+        latestTree,
+        (n) => n.type === "View" && typeof n.props.onLayout === "function" && n.key == null,
+      )[0];
+      assert.ok(tasksListContainer, "Expected tasks list container View with onLayout");
+      (tasksListContainer.props.onLayout as (e: unknown) => void)({
+        nativeEvent: { layout: { y: 120 } },
+      });
+
+      const rowOffsets: Record<string, number> = {
+        "task-a": 358,
+        "task-b": 598,
+        "task-c": 810,
+      };
+      for (const taskId of ["task-a", "task-b", "task-c"]) {
+        const rowView = collectNodes(
+          latestTree,
+          (n) => n.key === `swarm-task-${taskId}`,
+        )[0];
+        assert.ok(rowView, `Expected rendered task row View for ${taskId}`);
+        measureQueues.set(taskId, []);
+        const mockRowNode = {
+          measureLayout(
+            relativeTo: unknown,
+            onSuccess: (x: number, y: number, w: number, h: number) => void,
+            onFail?: () => void,
+          ) {
+            assert.equal(relativeTo, containerNode);
+            measureQueues.get(taskId)!.push({ onSuccess, onFail });
+          },
+        };
+        (rowView.props.ref as (node: unknown) => void)(mockRowNode);
+        (rowView.props.onLayout as (e: unknown) => void)({
+          nativeEvent: { layout: { y: rowOffsets[taskId]! } },
+        });
+      }
+
+      const clickDependency = (targetTaskId: string) => {
+        const depBadges = collectNodes(
+          latestTree,
+          (n) =>
+            n.type === SwarmTaskDependencyBadges &&
+            (n.props.task as { taskId?: string } | undefined)?.taskId === "task-c",
+        )[0];
+        assert.ok(depBadges, "Expected rendered SwarmTaskDependencyBadges for task-c");
+        (depBadges.props.onJumpToTask as (id: string) => void)(targetTaskId);
+      };
+
+      return {
+        clickDependency,
+        measureQueues,
+        absoluteScrolls,
+        relativeScrolls,
+        unmount: harness.unmount,
+      };
+    }
+
+    // 1. Out-of-order measureLayout success: click A then click B -> B resolves (718), late A resolves (478) -> stays at 718!
+    const f1 = mountSwarmPanelFixture();
+    f1.clickDependency("task-a");
+    f1.clickDependency("task-b");
+    assert.equal(f1.measureQueues.get("task-a")!.length, 1);
+    assert.equal(f1.measureQueues.get("task-b")!.length, 1);
+
+    const callA1 = f1.measureQueues.get("task-a")![0]!;
+    const callB1 = f1.measureQueues.get("task-b")![0]!;
+
+    callB1.onSuccess(0, 718, 320, 90);
+    assert.deepEqual(f1.absoluteScrolls, [718]);
+
+    // Late A success callback MUST be ignored and NEVER drag scroll back to 478
+    callA1.onSuccess(0, 478, 320, 90);
+    assert.deepEqual(f1.absoluteScrolls, [718]);
+    assert.deepEqual(f1.relativeScrolls, []);
+
+    // 2. Late A failure callback MUST be ignored and MUST NOT trigger relative fallback or clear B's pending jump
+    f1.clickDependency("task-a");
+    f1.clickDependency("task-b");
+    const callA2 = f1.measureQueues.get("task-a")![1]!;
+    const callB2 = f1.measureQueues.get("task-b")![1]!;
+
+    callA2.onFail?.();
+    assert.deepEqual(f1.relativeScrolls, []);
+    assert.deepEqual(f1.absoluteScrolls, [718]);
+
+    // B still completes cleanly afterward
+    callB2.onSuccess(0, 718, 320, 90);
+    assert.deepEqual(f1.absoluteScrolls, [718, 718]);
+    assert.deepEqual(f1.relativeScrolls, []);
+
+    // Even a late failure after B already settled stays a no-op
+    callA1.onFail?.();
+    assert.deepEqual(f1.relativeScrolls, []);
+
+    // 3. Unmount invalidates any still-pending measureLayout callbacks
+    f1.clickDependency("task-a");
+    const callA3 = f1.measureQueues.get("task-a")![2]!;
+    f1.unmount();
+    callA3.onSuccess(0, 478, 320, 90);
+    callA3.onFail?.();
+    assert.deepEqual(f1.absoluteScrolls, [718, 718]);
+    assert.deepEqual(f1.relativeScrolls, []);
+
+    // 4. Current (latest) measureLayout failure STILL falls back to relative offset
+    const f2 = mountSwarmPanelFixture();
+    f2.clickDependency("task-a");
+    const currentCallA = f2.measureQueues.get("task-a")![0]!;
+    currentCallA.onFail?.();
+    assert.deepEqual(f2.absoluteScrolls, []);
+    assert.deepEqual(f2.relativeScrolls, [478]);
+    f2.unmount();
   });
 });

@@ -3,12 +3,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { settingsRpc } from "@getpaseo/plugin";
 import { buildCommanderPrompt } from "../../shared/prompt-builder.ts";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import {
   DEFAULT_TEAM_SETTINGS,
   getMemberMaxConcurrency,
   MAX_MEMBER_CONCURRENCY,
+  SETTINGS_ID,
+  TeamPresetSchema,
+  teamSettings,
   type TeamPreset,
   type TeamSettingsValues,
 } from "../../shared/settings.ts";
@@ -78,6 +83,14 @@ import {
   SWARM_PANEL_SUBTABS,
   toggleSwarmProviderSelection,
 } from "../settings-layout-model.ts";
+import * as contractsModule from "../../shared/contracts.ts";
+import * as iconModule from "../../shared/icon.ts";
+import * as rosterTimelineModule from "../../shared/roster-timeline.ts";
+import * as settingsModule from "../../shared/settings.ts";
+import * as sessionActionLockModule from "../session-action-lock.ts";
+import * as settingsLayoutModelModule from "../settings-layout-model.ts";
+import * as swarmTaskModelModule from "../swarm-task-model.ts";
+import * as teamStateModule from "../team-state.ts";
 import type {
   ProviderCatalogEntry,
   RosterSwarmProgress,
@@ -6647,5 +6660,482 @@ describe("v0.17.0 True Swarm view-models, maxDepth, hierarchy tree, subscription
     });
     assert.equal(genuinelyFull.availableSlots, undefined);
     assert.equal(genuinelyFull.isAtCapacity, true);
+  });
+
+  it("Wave 6B (README.md:398): shouldSubscribeSwarmUpdates keeps subscribing for draining/active boards when Swarm toggle is off, and stops when completed or team mode disabled", () => {
+    const disabledSwarmMode = {
+      enabled: false,
+      concurrencyMode: "target" as const,
+      multiplier: 2,
+      targetConcurrency: 6,
+      durationHours: 2 as const,
+      activatedAt: null,
+      expiresAt: null,
+      maxDepth: 2 as const,
+      providerPolicy: "filter" as const,
+      providers: [],
+    };
+
+    // Swarm toggle off + boardStatus="draining" -> MUST keep subscribing!
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        boardStatus: "draining",
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      true,
+    );
+
+    // Swarm toggle off + boardStatus="active" -> MUST keep subscribing!
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        boardStatus: "active",
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      true,
+    );
+
+    // Swarm toggle off + boardStatus="completed" -> MUST stop subscribing!
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        boardStatus: "completed",
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      false,
+    );
+
+    // Swarm toggle off + boardStatus=null -> MUST stop subscribing!
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        boardStatus: null,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      false,
+    );
+
+    // Still gated off when panel is hidden, workspaceId is empty, or team mode is disabled
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        boardStatus: "draining",
+        isPanelVisible: false,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: false,
+        swarmActive: false,
+        boardStatus: "draining",
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: false,
+        boardStatus: "draining",
+        isPanelVisible: true,
+        workspaceId: "",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: disabledSwarmMode,
+      }),
+      false,
+    );
+  });
+
+  it("Wave 7C (R4-2-P2-1): rejects stale cached settings on live read failure for ambiguous single-word dashboard aliases while isolating hosts", async () => {
+    const entryPath = path.join(REPO_ROOT, "index.client.tsx");
+    const entrySrc = fs.readFileSync(entryPath, "utf8");
+    const transpiled = ts.transpileModule(entrySrc, {
+      fileName: entryPath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+      },
+    });
+
+    const stubRequire = (specifier: string): unknown => {
+      if (specifier === "@getpaseo/plugin") {
+        return { settingsRpc };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return { SidebarRow: () => null };
+      }
+      if (specifier === "react") {
+        return { createElement: () => null };
+      }
+      if (specifier === "./client/settings-layout-model.ts") {
+        return settingsLayoutModelModule;
+      }
+      if (specifier === "./client/team-state.ts") {
+        return teamStateModule;
+      }
+      if (specifier === "./client/session-action-lock.ts") {
+        return sessionActionLockModule;
+      }
+      if (specifier === "./client/messages.ts") {
+        return { messages: { message: (key: string) => key } };
+      }
+      if (specifier === "./client/swarm-translations.ts") {
+        return { swarmMessages: { message: (key: string) => key } };
+      }
+      if (specifier === "./client/swarm-task-model.ts") {
+        return swarmTaskModelModule;
+      }
+      if (specifier === "./shared/contracts.ts") {
+        return contractsModule;
+      }
+      if (specifier === "./shared/icon.ts") {
+        return iconModule;
+      }
+      if (specifier === "./shared/roster-timeline.ts") {
+        return rosterTimelineModule;
+      }
+      if (specifier === "./shared/settings.ts") {
+        return settingsModule;
+      }
+      if (specifier === "./client/settings-store.ts") {
+        return {
+          bindSettingsStore: () => () => {},
+          getSettingsStoreSnapshot: () => ({ values: DEFAULT_TEAM_SETTINGS }),
+          subscribeSettingsStore: () => () => {},
+        };
+      }
+      if (specifier === "./client/swarm-activity-store.ts") {
+        return { createClientSwarmActivityTransport: () => ({}) };
+      }
+      if (specifier === "./client/swarm-dashboard.tsx") {
+        return {
+          createSwarmDashboardPanel: () => () => null,
+          SwarmDashboardParamsSchema: {},
+        };
+      }
+      if (specifier === "./client/workspace-badge-store.ts") {
+        return {
+          createWorkspaceBadgeRegistry: () => ({ dispose: () => {} }),
+        };
+      }
+      if (specifier === "./client/workspace-team-badge.tsx") {
+        return { createWorkspaceTeamBadgeItem: () => () => null };
+      }
+      if (
+        specifier === "./client/composer-control.tsx" ||
+        specifier === "./client/composer-team-pill.tsx" ||
+        specifier === "./client/roster-timeline-model.ts" ||
+        specifier === "./client/roster-timeline.tsx" ||
+        specifier === "./client/settings-screen.tsx" ||
+        specifier === "./client/team-panel.tsx"
+      ) {
+        return {
+          ComposerTeamControl: () => null,
+          ComposerTeamPill: () => null,
+          transformRosterToolCall: () => null,
+          TeamRosterTimelineCard: () => null,
+          TeamMainScreen: () => null,
+          TeamSettingsScreen: () => null,
+          TeamAgentPanel: () => null,
+          TeamWorkspacePanel: () => null,
+        };
+      }
+      throw new Error(`Unexpected require in index.client.tsx test: ${specifier}`);
+    };
+
+    const mod: { exports: { default?: (client: unknown) => () => void } } = {
+      exports: {},
+    };
+    const runner = new Function("exports", "require", "module", transpiled.outputText);
+    runner(mod.exports, stubRequire, mod);
+    const contribute = mod.exports.default;
+    assert.equal(typeof contribute, "function");
+
+    const teamSettingsRpcDef = settingsRpc(teamSettings.id);
+    const rev1WithoutCollidingPreset: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      presets: DEFAULT_TEAM_SETTINGS.presets.filter(
+        (preset) => preset.id !== "swarm-dashboard",
+      ),
+    };
+    const rev2WithCollidingPreset: TeamSettingsValues = {
+      ...rev1WithoutCollidingPreset,
+      presets: [
+        ...rev1WithoutCollidingPreset.presets,
+        TeamPresetSchema.parse({
+          ...DEFAULT_TEAM_SETTINGS.presets[0],
+          id: "swarm-dashboard",
+          name: "Host A Custom Swarm Dashboard Preset",
+        }),
+      ],
+    };
+
+    interface SlashSubmitContext {
+      readonly args: string;
+      readonly workspace: { readonly id: string };
+      readonly agent: { readonly id: string; readonly cwd: string };
+      readonly rpc: (def: unknown, input: unknown) => Promise<unknown>;
+      readonly workspaceLayout: { readonly open: (target: unknown) => void };
+      readonly openPanel: (panelId: string) => void;
+      readonly openSettings: (settingsId: string) => void;
+    }
+
+    function createHostFixture(hostLabel: string) {
+      let slashOnSubmit: ((ctx: SlashSubmitContext) => Promise<void>) | null =
+        null;
+      const clientOpenPanels: Array<{ panelId: string; options: unknown }> = [];
+      const workspaceLayoutOpens: unknown[] = [];
+      const fallbackOpenPanels: string[] = [];
+      const openedSettings: string[] = [];
+      const setModeCalls: unknown[] = [];
+
+      const noopCleanup = () => {};
+      const mockClient = {
+        i18n: {
+          t(_catalog: unknown, key: string) {
+            return `${hostLabel}:${key}`;
+          },
+        },
+        openPanel(panelId: string, options: unknown) {
+          clientOpenPanels.push({ panelId, options });
+        },
+        workspaceLayout(_wsId: string) {
+          return {
+            open(target: unknown) {
+              workspaceLayoutOpens.push(target);
+            },
+          };
+        },
+        addComposerItem: () => noopCleanup,
+        addComposerPillItem: () => noopCleanup,
+        addScreen: () => noopCleanup,
+        addSidebarHeaderItem: () => noopCleanup,
+        addSettingsScreen: () => noopCleanup,
+        addAgentPanel: () => noopCleanup,
+        addWorkspacePanel: () => noopCleanup,
+        addWorkspaceRowBadgeItem: () => noopCleanup,
+        addCommandCenterItem: () => noopCleanup,
+        addTimelineTransformer: () => noopCleanup,
+        addTimelineRenderer: () => noopCleanup,
+        addSlashCommand(def: {
+          readonly name: string;
+          readonly onSubmit: (ctx: SlashSubmitContext) => Promise<void>;
+        }) {
+          if (def.name === "team") {
+            slashOnSubmit = def.onSubmit;
+          }
+          return noopCleanup;
+        },
+      };
+
+      const cleanup = contribute!(mockClient);
+      assert.ok(slashOnSubmit, "Expected /team slash command registration");
+
+      let settingsReaderMode:
+        | { kind: "ready"; values: TeamSettingsValues }
+        | { kind: "reject"; error: Error } = {
+        kind: "ready",
+        values: rev1WithoutCollidingPreset,
+      };
+
+      const rpc = async (def: unknown, input: unknown): Promise<unknown> => {
+        const defName =
+          def && typeof def === "object" && "name" in def
+            ? (def as { readonly name?: unknown }).name
+            : undefined;
+        if (def === teamSettingsRpcDef.read || defName === teamSettingsRpcDef.read.name) {
+          if (settingsReaderMode.kind === "reject") {
+            throw settingsReaderMode.error;
+          }
+          return { status: "ready", values: settingsReaderMode.values };
+        }
+        if (def === contractsModule.getWorkspaceTeamStateRpc) {
+          return {
+            workspaceId: `${hostLabel}-ws`,
+            enabled: true,
+            agents: [],
+          };
+        }
+        if (def === contractsModule.getSessionTeamStateRpc) {
+          return {
+            agentId: `${hostLabel}-cmd`,
+            workspaceId: `${hostLabel}-ws`,
+            globalEnabled: true,
+            effectiveEnabled: true,
+            sessionKind: "root-commander",
+            isCommander: true,
+            isNestedCommander: false,
+            isTeamMember: false,
+            parentAgentId: null,
+            activePresetId: DEFAULT_TEAM_SETTINGS.defaultPresetId,
+            override: null,
+          };
+        }
+        if (def === contractsModule.setSessionTeamModeRpc) {
+          setModeCalls.push(input);
+          return { ok: true };
+        }
+        throw new Error(`Unexpected RPC call in ${hostLabel}`);
+      };
+
+      const submit = (args: string) =>
+        slashOnSubmit!({
+          args,
+          workspace: { id: `${hostLabel}-ws` },
+          agent: { id: `${hostLabel}-cmd`, cwd: "/tmp/repo" },
+          rpc,
+          workspaceLayout: {
+            open(target: unknown) {
+              workspaceLayoutOpens.push(target);
+            },
+          },
+          openPanel(panelId: string) {
+            fallbackOpenPanels.push(panelId);
+          },
+          openSettings(settingsId: string) {
+            openedSettings.push(settingsId);
+          },
+        });
+
+      const resetSpies = () => {
+        clientOpenPanels.length = 0;
+        workspaceLayoutOpens.length = 0;
+        fallbackOpenPanels.length = 0;
+        openedSettings.length = 0;
+        setModeCalls.length = 0;
+      };
+
+      return {
+        setSettingsMode(
+          next:
+            | { kind: "ready"; values: TeamSettingsValues }
+            | { kind: "reject"; error: Error },
+        ) {
+          settingsReaderMode = next;
+        },
+        submit,
+        resetSpies,
+        cleanup,
+        clientOpenPanels,
+        workspaceLayoutOpens,
+        fallbackOpenPanels,
+        openedSettings,
+        setModeCalls,
+      };
+    }
+
+    const hostA = createHostFixture("hostA");
+    const hostB = createHostFixture("hostB");
+    try {
+      // 1. Host A caches rev 1 (NO colliding `swarm-dashboard` preset) via a live read
+      hostA.setSettingsMode({
+        kind: "ready",
+        values: rev1WithoutCollidingPreset,
+      });
+      await hostA.submit("swarm-dashboard");
+      assert.equal(hostA.workspaceLayoutOpens.length, 1);
+      assert.equal(
+        (hostA.workspaceLayoutOpens[0] as { panelId?: string }).panelId,
+        swarmTaskModelModule.SWARM_DASHBOARD_PANEL_ID,
+      );
+
+      // 2. Host A persists rev 2 (adds `swarm-dashboard` preset), then live read RPC rejects.
+      //    Cached rev 1 MUST NOT mask the new preset or misroute `/team swarm-dashboard` to the dashboard!
+      hostA.resetSpies();
+      hostA.setSettingsMode({
+        kind: "reject",
+        error: new Error("host A settings RPC rejected"),
+      });
+
+      for (const ambiguousAlias of ["swarm-dashboard", "dashboard", "board"]) {
+        await assert.rejects(
+          () => hostA.submit(ambiguousAlias),
+          (err: unknown) =>
+            err instanceof Error &&
+            err.message === "hostA:slash.settingsReadFailed",
+        );
+      }
+      assert.equal(hostA.clientOpenPanels.length, 0);
+      assert.equal(hostA.workspaceLayoutOpens.length, 0);
+      assert.equal(hostA.fallbackOpenPanels.length, 0);
+      assert.equal(hostA.setModeCalls.length, 0);
+
+      // 3. Non-preset commands STILL keep fallback tolerance while Host A read RPC fails
+      await hostA.submit("");
+      assert.equal(hostA.workspaceLayoutOpens.length, 1);
+      assert.equal(
+        (hostA.workspaceLayoutOpens[0] as { panelId?: string }).panelId,
+        "team-status",
+      );
+
+      await hostA.submit("settings");
+      assert.deepEqual(hostA.openedSettings, [SETTINGS_ID]);
+
+      hostA.resetSpies();
+      await hostA.submit("swarm dashboard");
+      assert.equal(hostA.workspaceLayoutOpens.length, 1);
+      assert.equal(
+        (hostA.workspaceLayoutOpens[0] as { panelId?: string }).panelId,
+        swarmTaskModelModule.SWARM_DASHBOARD_PANEL_ID,
+      );
+
+      // 4. When Host A live read succeeds with rev 2, `/team swarm-dashboard` selects the colliding preset
+      hostA.resetSpies();
+      hostA.setSettingsMode({
+        kind: "ready",
+        values: rev2WithCollidingPreset,
+      });
+      await hostA.submit("swarm-dashboard");
+      assert.equal(hostA.clientOpenPanels.length, 0);
+      assert.equal(hostA.workspaceLayoutOpens.length, 0);
+      assert.equal(hostA.setModeCalls.length, 1);
+      assert.equal(
+        (hostA.setModeCalls[0] as { presetId?: string }).presetId,
+        "swarm-dashboard",
+      );
+
+      // 5. Independent Host B reads its own settings (rev 1, no colliding preset) cleanly with zero leakage from Host A
+      hostB.setSettingsMode({
+        kind: "ready",
+        values: rev1WithoutCollidingPreset,
+      });
+      await hostB.submit("swarm-dashboard");
+      assert.equal(hostB.workspaceLayoutOpens.length, 1);
+      assert.equal(
+        (hostB.workspaceLayoutOpens[0] as { panelId?: string }).panelId,
+        swarmTaskModelModule.SWARM_DASHBOARD_PANEL_ID,
+      );
+      assert.equal(hostB.setModeCalls.length, 0);
+    } finally {
+      hostA.cleanup();
+      hostB.cleanup();
+    }
   });
 });

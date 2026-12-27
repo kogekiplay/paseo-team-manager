@@ -4,11 +4,14 @@ import { resolvePresetMembers, type ResolvedTeamMember } from "../shared/catalog
 import {
   RosterSwarmProgressSchema, swarmUpdatesEventSchema, WorkspaceSwarmBoardSummarySchema,
   type SessionCapabilitiesSummary, type SwarmUpdatesEvent, type WorkspaceSwarmBoardCounts,
-  type WorkspaceSwarmTaskSummary,
+  type WorkspaceSwarmTaskSummary, createSwarmWaitingRefResolver, type SwarmBriefDecisionInput,
+  type SwarmChangedSection, type SwarmEventsInput, type SwarmChangesInput,
 } from "../shared/contracts.ts";
 import { readLabelValue, resolveEffectiveTeamConfig, resolveSessionIdentity } from "../shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, PARENT_AGENT_ID_LABEL, type TeamSettingsValues } from "../shared/settings.ts";
 import {
+  claimSwarmFilesWithReplay, releaseSwarmFiles, type SwarmClaimReplayCache, sendBackSwarmTask, settleSwarmItem,
+  settleSwarmReturnedWorktree, setSwarmBrief, decideSwarmBrief,
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, findSwarmOperation, MAX_SWARM_PLAN_OPERATION_DIGESTS,
   postSwarmMessage, readSwarmBoardView, registerSwarmTasks, resolveSwarmItem, sanitizeSwarmText, updateSwarmTask,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmBoardWriteResult, type SwarmOperationReceipt, type SwarmTask,
@@ -16,7 +19,7 @@ import {
 import {
   bindSwarmReservation, consumeSwarmReservation, computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds,
   indexSwarmBindingEvidence, reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
-  resolveSwarmReservationDeadline, retireSwarmReservationsForTask,
+  resolveSwarmReservationDeadline,
   type SwarmAuthoritativeCapacity, type SwarmCapacityInput, type SwarmLiveAgent,
   type SwarmReservation, type SwarmReservationLedger, type SwarmReservationRequest,
 } from "../shared/swarm-capacity.ts";
@@ -26,7 +29,7 @@ import {
 } from "../shared/swarm-mode.ts";
 import {
   analyzeSwarmBatchConflicts, buildSwarmNativeDispatchSpec, expandSwarmPlanInput, isSwarmMemberDispatchable,
-  serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
+  isSafeSwarmPublicText, serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
 import {
   parseSwarmAgentMarkers, resolveSwarmCapabilities, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord,
@@ -40,15 +43,48 @@ import type { HostPaseoApi } from "./paseo-types.ts";
 import type { ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import {
   boundedRead, buildSwarmActorFromContext, nextSwarmScanSeq, resolveLiveSwarmContext, toSwarmCapacityAgents,
-  verifySwarmRootAncestors, type LiveSwarmContext,
+  resolveCreationParentRoot, verifySwarmRootAncestors, type LiveSwarmContext,
   type SwarmHostScanResult,
 } from "./swarm-scope.ts";
-import { SwarmStore, type SwarmRootRuntimeState, type SwarmStoreOptions, type SwarmStoreResult } from "./swarm-store.ts";
+import { findSwarmFileConflicts } from "../shared/swarm-claims.ts";
+import { checkSwarmBriefPlan, summarizeSwarmBrief, type SwarmBriefFields } from "../shared/swarm-brief.ts";
+import { readSwarmEvents, readSwarmJournal, type SwarmEvent, type JournalWarning } from "./swarm-journal.ts";
+import { WorkspaceClaimCoordinator, type WorkspaceClaimLease, type WorkspaceClaimRoot } from "./workspace-claim-coordinator.ts";
+import {
+  fileName as swarmSnapshotFileName, InvalidSwarmSnapshotError, SwarmStore, type SwarmPersistedRootState,
+  type SwarmRootRuntimeState, type SwarmRootPatch, type SwarmStoreOptions, type SwarmStoreResult,
+} from "./swarm-store.ts";
 import {
   swarmBoardInputSchema, swarmPlanInputSchema, type SwarmBoardInput, type SwarmPlanToolInput,
 } from "./swarm-tools.ts";
 import { SwarmWatchdogScheduler } from "./swarm-watchdog.ts";
 import { readToolCatalog, type CatalogCache } from "./tools.ts";
+
+export class BriefConfirmationRequired extends Error {
+  constructor(code: "BRIEF_CONFIRMATION_REQUIRED" | "BRIEF_VERIFICATION_UNAVAILABLE" = "BRIEF_CONFIRMATION_REQUIRED") {
+    super(code);
+  }
+}
+
+// The ancestry resolver looks up each trusted ancestor before refreshing it. A damaged
+// snapshot can only be identified by hashing that ancestor, never by its payload.
+class BriefParentIndex extends Map<string, string> {
+  private readonly serverId: string;
+  private readonly corruptKeys: ReadonlySet<string>;
+
+  constructor(serverId: string, corruptKeys: ReadonlySet<string>) {
+    super();
+    this.serverId = serverId;
+    this.corruptKeys = corruptKeys;
+  }
+
+  override get(agentId: string) {
+    if (this.corruptKeys.size && this.corruptKeys.has(swarmSnapshotFileName(this.serverId, agentId))) {
+      throw new BriefConfirmationRequired("BRIEF_VERIFICATION_UNAVAILABLE");
+    }
+    return super.get(agentId);
+  }
+}
 
 export interface SwarmRuntimeServiceOptions extends SwarmStoreOptions {
   store?: SwarmStore;
@@ -83,6 +119,7 @@ export interface SwarmCaller {
 
 export interface SwarmOpenRequest extends Omit<SwarmScopeAgentRecord, "id" | "status"> {
   agentId: string;
+  cwd?: string | null;
   purpose: "interactive" | "history";
   reason: "create" | "resume" | "refresh" | "import";
   provider: string;
@@ -104,7 +141,7 @@ type SwarmOpenAuthorization =
 type RuntimeCode = Extract<SwarmStoreResult, { ok: false }>["code"]
   | "SWARM_INACTIVE" | "TEAM_DISABLED" | "FORBIDDEN_ROLE" | "DEPTH_EXCEEDED" | "CAPACITY_EXCEEDED"
   | "CATALOG_STALE" | "PROVIDER_SCOPE" | "UNRESOLVED_MODEL" | "BATCH_CONFLICT"
-  | "INVALID_INPUT" | "HOST_UNAVAILABLE" | "ABORTED";
+  | "INVALID_CLAIM_PATH" | "INVALID_INPUT" | "HOST_UNAVAILABLE" | "ABORTED";
 export interface SwarmRuntimeFailure {
   ok: false;
   code: RuntimeCode;
@@ -123,6 +160,9 @@ function inputFailure(issues: readonly { code: string; message: string }[]) {
 
 type CapacityScope = Omit<SwarmCapacityInput, "reservations" | "currentGeneration" | "nowMs">;
 interface RootView extends CapacityScope {
+  scanSeq: number;
+  registeredAt: ReadonlyMap<string, number>;
+  paseo: HostPaseoApi;
   localServerId: string;
   workspaceId: string | null;
   root: LiveSwarmContext["root"];
@@ -133,14 +173,20 @@ interface RootView extends CapacityScope {
   providerScopeLimited: boolean;
   pendingWakeupAgentIds: ReadonlySet<string>;
 }
-type DiscoveredRoot = LiveSwarmContext & { teamSyncFingerprint?: string };
+type DiscoveredRoot = LiveSwarmContext & {
+  teamSyncFingerprint?: string;
+  checkedWorktrees?: ReadonlyMap<string, {
+    checked: ReadonlySet<string>;
+    workspace: Awaited<ReturnType<typeof readTargetWorkspace>>;
+  }>;
+};
 type PreparedRoot = {
-  context: LiveSwarmContext;
+  context: DiscoveredRoot;
   catalog: ProviderCatalogReadResult;
   members: Map<string, ResolvedTeamMember>;
   view: RootView;
   configGeneration: string;
-  current: boolean;
+  current: boolean | null; // null when the host could not refresh the commander.
   workspaceId?: string;
 };
 type PlanTask = ExpandedSwarmTask & { parentTaskId: string | null; workspaceId: string | null };
@@ -155,8 +201,63 @@ function rootKey(serverId: string, rootCommanderId: string) {
   return JSON.stringify([serverId, rootCommanderId]);
 }
 
+function briefFields(input: SwarmBoardInput | SwarmPlanToolInput): SwarmBriefFields | undefined {
+  const { brief, briefAcceptance, briefWritePaths, briefNonGoals, briefApproval } = input;
+  return brief ? { brief, briefAcceptance, briefWritePaths, briefNonGoals, briefApproval } : undefined;
+}
+
+function matchesRun(state: SwarmRootRuntimeState | null, target: { runId?: string; generation?: number }) {
+  return (!target.runId || target.runId === state?.board.runId) &&
+    (target.generation === undefined || target.generation === state?.runGeneration);
+}
+
+function journalPosition(state: SwarmRootRuntimeState) {
+  const { seq, evictedThroughSeq } = readSwarmJournal(state);
+  return { eventSeq: seq, evictedThroughSeq };
+}
+
+function publicSummary(text: string) {
+  const line = text.replace(/[\r\n\t]+/g, " ").trim();
+  return line && isSafeSwarmPublicText(line) ? sanitizeSwarmText(line, 300) : "[REDACTED]";
+}
+
+function changedFields(events: readonly SwarmEvent[]) {
+  const sections = new Set<SwarmChangedSection>();
+  const ids = new Set<string>();
+  if (events.length) sections.add("events");
+  for (const event of events) {
+    if (event.taskId) {
+      ids.add(event.taskId);
+      sections.add("tasks");
+    }
+    switch (event.kind) {
+      case "file_claimed": case "file_released": sections.add("claims"); break;
+      case "contract_updated": sections.add("contracts"); break;
+      case "message_posted": sections.add("messages"); break;
+      case "brief": sections.add("brief"); break;
+      case "watchdog_flagged": sections.add("watchdog"); break;
+      case "reserved": case "bound": case "reservation_released": case "binding_reverted": sections.add("capacity"); break;
+    }
+  }
+  return { sections, ids };
+}
+
 function activeTask(task: SwarmTask) {
   return task.status !== "done" && task.status !== "failed";
+}
+
+// An isolated task has no filesystem footprint until the host verifies its worktree.
+function claimRoot({ serverId, rootCommanderId, board, reservations }: Pick<SwarmPersistedRootState,
+  "serverId" | "rootCommanderId" | "board" | "reservations">): WorkspaceClaimRoot {
+  const current = new Map(reservations.filter(ticket => ticket.runId === board.runId && ticket.consumedWorkspaceId)
+    .map(ticket => [ticket.taskId, ticket]));
+  const tasks = board.tasks.filter(activeTask).map(task => {
+    if (task.isolation !== "worktree") return task;
+    const ticket = current.get(task.taskId);
+    const workspaceId = (ticket?.taskAttempt ?? 1) === task.attempt ? ticket?.consumedWorkspaceId : null;
+    return workspaceId ? { ...task, workspaceId } : { ...task, writePaths: [] };
+  });
+  return { serverId, rootCommanderId, board: { status: board.status, tasks, fileClaims: board.fileClaims } };
 }
 
 function taskSummary(task: SwarmTask, workspaceId = task.workspaceId): WorkspaceSwarmTaskSummary {
@@ -178,10 +279,24 @@ function generation(
   });
 }
 
+const REGISTRATION_GRACE_MS = 30_000;
+
+// Native open commits before the host starts the provider and publishes its session.
+// After a restart a bound ticket with no registration evidence keeps the same startup deadline.
+function registrationPending(view: RootView, ticket: SwarmReservation, nowMs: number) {
+  if (ticket.status !== "bound") return false;
+  const registeredAt = view.registeredAt.get(ticket.dispatchId);
+  return registeredAt == null ? nowMs < ticket.updatedAtMs + REGISTRATION_GRACE_MS : view.scanSeq <= registeredAt;
+}
+
 function capacityInput(view: RootView, state: SwarmRootRuntimeState, nowMs: number): SwarmCapacityInput {
+  // Project only the occupied slot. The original dispatch deadline stays in the persisted ledger.
+  const reservations = state.reservations.map(ticket =>
+    ticket.expiresAtMs <= nowMs && registrationPending(view, ticket, nowMs)
+      ? { ...ticket, expiresAtMs: nowMs + 1 } : ticket);
   return {
     rootCommanderId: state.rootCommanderId, localServerId: state.serverId, currentGeneration: state.runGeneration,
-    agents: view.agents, roleCaps: view.roleCaps, totalCap: view.totalCap, reservations: state.reservations, nowMs,
+    agents: view.agents, roleCaps: view.roleCaps, totalCap: view.totalCap, reservations, nowMs,
     capacityKnown: view.capacityKnown && state.reconciled && state.board.status === "active",
     pendingWakeupAgentIds: view.pendingWakeupAgentIds, liveAgentsById: view.liveAgentsById,
   };
@@ -197,12 +312,18 @@ function taskWorkspaces(context: LiveSwarmContext, state: SwarmRootRuntimeState)
   return workspaces;
 }
 
+function worktreesStillClear(board: SwarmBoard, checked?: ReadonlySet<string>) {
+  return !board.returnedWorktrees?.some(tree => !tree.workspaceId || !checked?.has(tree.workspaceId));
+}
+
 // An unused ticket is never proof of creation, even if the labels were copied verbatim.
-function verifiedLiveAgents(state: SwarmRootRuntimeState, context: LiveSwarmContext) {
+function verifiedLiveAgents(state: SwarmRootRuntimeState, context: DiscoveredRoot) {
   const liveAgentsById = new Map<string, SwarmLiveAgent>();
   for (const [agentId, live] of context.liveAgentsById) {
     const binding = resolveSwarmBinding(state, agentId, context.agentsById, context.swarm.maxDepth);
     if (!binding) continue;
+    if (live.workspaceProvenanceVerified === false ||
+        !worktreesStillClear(state.board, context.checkedWorktrees?.get(agentId)?.checked)) continue;
     if (binding.task.isolation === "worktree" && binding.task.status === "pending") {
       const ticket = state.reservations.find(item => item.dispatchId === live.dispatchId);
       if (ticket?.status === "reserved" &&
@@ -213,13 +334,35 @@ function verifiedLiveAgents(state: SwarmRootRuntimeState, context: LiveSwarmCont
   return liveAgentsById;
 }
 
-function reconcileLedger(
-  state: SwarmRootRuntimeState, liveAgentsById: ReadonlyMap<string, SwarmLiveAgent>, nowMs: number,
-) {
-  return reconcileSwarmReservations(state.reservations, {
-    liveAgentsById, currentGeneration: state.runGeneration, nowMs,
+function reconcileLedger(state: SwarmRootRuntimeState, view: RootView, nowMs: number) {
+  const ledger = reconcileSwarmReservations(state.reservations, {
+    liveAgentsById: view.liveAgentsById, currentGeneration: state.runGeneration, nowMs,
+  });
+  // A live member can lose its checkout or role verification. That revokes its
+  // authority, but only an absence from the host pool can retire a bound ticket.
+  const present = new Set(view.agents.map(agent => agent.agentId));
+  return ledger.map((next, index) => {
+    const ticket = state.reservations[index];
+    if (next.status !== "expired" || ticket.status !== "bound") return next;
+    if (ticket.boundAgentId && present.has(ticket.boundAgentId)) return ticket;
+    return registrationPending(view, ticket, nowMs) ? ticket : next;
   });
 }
+
+// Receipt reads and subscription handshakes need current occupancy without publishing a
+// ledger or opening the cold-start fence for the next writer.
+function projectReconciledState(state: SwarmRootRuntimeState, view: RootView, nowMs: number) {
+  return { ...state, reservations: [...reconcileLedger(state, view, nowMs)], reconciled: true };
+}
+
+// A registration may arrive while a conditional snapshot write is in flight.
+function exitsStillValid(
+  state: SwarmRootRuntimeState, view: RootView, ledger: SwarmReservationLedger, nowMs: number,
+) {
+  return !state.reservations.some((ticket, index) =>
+    ledger[index].status !== "bound" && registrationPending(view, ticket, nowMs));
+}
+
 
 function hookSignal(lifetime: AbortSignal, request?: AbortSignal) {
   const controller = new AbortController();
@@ -240,16 +383,16 @@ function hookSignal(lifetime: AbortSignal, request?: AbortSignal) {
 
 // The workspace lookup is a host call. Finish it before taking the Root lock,
 // then check the result against the current ticket when binding or consuming.
-async function readTargetBranch(
+async function readTargetWorkspace(
   paseo: HostPaseoApi, workspaceId: string, ticket: SwarmReservation, signal: AbortSignal,
 ) {
   if (workspaceId === ticket.workspaceId && !ticket.targetBranchName) return null;
   if (!ticket.targetBranchName || workspaceId === ticket.workspaceId) throw new Error("Invalid Swarm workspace");
-  const workspace = await boundedRead(() => paseo.workspaces.ref(workspaceId).refresh(), signal, 1000);
+  const workspace = await boundedRead(() => paseo.workspaces.ref(workspaceId).refresh(), signal, 3000);
   if (!workspace || workspace.id !== workspaceId || workspace.workspaceKind !== "worktree" ||
       workspace.parentWorkspaceId !== ticket.workspaceId ||
       workspace.branch !== ticket.targetBranchName) throw new Error("Invalid Swarm worktree");
-  return workspace.branch;
+  return workspace;
 }
 
 function stageOpenBinding(
@@ -279,7 +422,7 @@ function stageOpenBinding(
   };
 }
 
-function resolveActor(context: LiveSwarmContext, state: SwarmRootRuntimeState, capabilities?: SessionCapabilitiesSummary) {
+function resolveActor(context: DiscoveredRoot, state: SwarmRootRuntimeState, capabilities?: SessionCapabilitiesSummary) {
   const { member, swarm, tree } = context;
   const { board } = state;
   const { taskId, dispatchId } = member.markers;
@@ -300,7 +443,9 @@ function resolveActor(context: LiveSwarmContext, state: SwarmRootRuntimeState, c
   if (member.depth === 0) return actor;
   const ticket = state.reservations.find(item => item.dispatchId === dispatchId && item.runId === board.runId);
   const binding = resolveSwarmBinding(state, actor.agentId, context.agentsById, swarm.maxDepth);
-  if (!binding || (ticket && (ticket.boundAgentId !== actor.agentId || ticket.status !== "bound"))) actor.bound = false;
+  if (!binding || ticket?.boundAgentId !== actor.agentId || ticket.status !== "bound" ||
+      context.liveAgentsById.get(actor.agentId)?.workspaceProvenanceVerified === false ||
+      !worktreesStillClear(board, context.checkedWorktrees?.get(actor.agentId)?.checked)) actor.bound = false;
   return actor;
 }
 
@@ -335,11 +480,8 @@ function replayPlan(
   view: RootView, state: SwarmRootRuntimeState, prior: SwarmOperationReceipt, input: SwarmPlanToolInput, nowMs: number,
 ) {
   if (!prior.plan || prior.fingerprint !== planFingerprint(input)) return fail("OPERATION_ID_CONFLICT");
-  const { board } = state;
-  // Show the current scan's bindings and timeouts without publishing a ledger
-  // or opening the cold-start fence for the next writer.
-  const reservations = reconcileLedger(state, view.liveAgentsById, nowMs);
-  const projected = { ...state, reservations: [...reservations], reconciled: true };
+  const projected = projectReconciledState(state, view, nowMs);
+  const { board, reservations } = projected;
   const { taskIds, ticketIds, branchNames } = prior.plan;
   const tickets = new Set(ticketIds);
   const existingReservations = reservations.filter(item =>
@@ -352,7 +494,7 @@ function replayPlan(
   }));
   return {
     ok: true as const, runId: board.runId, generation: board.generation, revision: prior.revision,
-    status: board.status, replayed: true, dispatches: [] as SwarmDispatch[], existingReservations, tasks,
+    ...journalPosition(state), status: board.status, replayed: true, dispatches: [] as SwarmDispatch[], existingReservations, tasks,
     authoritativeCapacity: computeSwarmAuthoritativeCapacity(capacityInput(view, projected, nowMs)),
   };
 }
@@ -384,7 +526,9 @@ function stagePlan(
     const tickets = state.reservations.filter(ticket => ticket.runId === board.runId && ticket.taskId === task.taskId);
     if (tickets.some(ticket => ticket.status === "reserved" || ticket.status === "bound")) continue;
     replacements.add(task.taskId);
-    if (task.attempt === 1 || tickets.some(ticket => (ticket.taskAttempt ?? 1) === task.attempt)) replans.add(task.taskId);
+    if (!task.awaitingRedispatch && (task.attempt === 1 || tickets.some(ticket => (ticket.taskAttempt ?? 1) === task.attempt))) {
+      replans.add(task.taskId);
+    }
   }
   if (!validateSwarmTaskDag(new Set(graph.keys()), graph, tasks, replacements).ok) return fail("UNMET_DEPENDENCY");
   // A Helper inheriting its Lead's worktree writes into the same directory.
@@ -407,6 +551,7 @@ function stagePlan(
     copies.set(task.roleId, copyIndex);
     const spec = buildSwarmNativeDispatchSpec({
       task, resolvedMember: member, presetId: context.team.presetId, runId: board.runId, dispatchId, depth,
+      returnedBy: previous?.returnedBy, feedback: previous?.feedback, brief: input.brief ?? board.brief?.goal,
       parentTaskId: actor.leadTaskId, leadAuthorized: depth === 1 && context.swarm.maxDepth === 2, copyIndex,
     });
     if (!spec.ok) return fail(spec.reason === "root-qa-required" ? "FORBIDDEN_ROLE" : "UNRESOLVED_MODEL");
@@ -422,6 +567,7 @@ function stagePlan(
       parentAgentId: actor.agentId, roleId: task.roleId, targetProvider: member.member.provider,
       workspaceId: context.member.workspaceId ?? context.root.workspaceId ?? context.rootCommanderId,
       isReuse: false, depth, generation: board.generation, taskAttempt: previous ? previous.attempt + Number(replans.has(task.taskId)) : 1,
+      ...(previous?.returnedBy && { returnedBy: previous.returnedBy }),
       ...(spec.kind === "worktree" ? { targetBranchName: spec.createWorkspaceParams.branchName } :
         { targetWorkspaceId: task.workspaceId }),
     });
@@ -429,14 +575,15 @@ function stagePlan(
 
   const registered = registerSwarmTasks(board, {
     actor, operationId: input.operationId, tasks, nowMs, reassignTaskIds: replacements, replanTaskIds: replans,
+    brief: briefFields(input),
     plan: { fingerprint: planFingerprint(input), ticketIds: requests.map(request => request.dispatchId) },
   });
   if (!registered.ok) return registered;
-  const batch = reserveSwarmSlots(state.reservations, requests, capacity, nowMs);
+  const batch = reserveSwarmSlots(capacity.reservations!, requests, capacity, nowMs);
   if (batch.granted.length !== tasks.length) {
     return { ...fail("CAPACITY_EXCEEDED"), authoritativeCapacity: computeSwarmAuthoritativeCapacity(capacity) };
   }
-  const reservations = batch.ledger;
+  const reservations = [...state.reservations, ...batch.granted];
   const dispatches: SwarmDispatch[] = [];
   for (const spec of native) {
     const ticket = reservations.find(item => item.dispatchId === spec.dispatchId);
@@ -453,7 +600,7 @@ function stagePlan(
       ok: true as const, runId: board.runId, generation: board.generation, revision: registered.board.revision,
       status: board.status, replayed: false, dispatches, existingReservations: [],
       tasks: registered.board.tasks.filter(task => selected.has(task.taskId)).map(task => taskSummary(task)),
-      authoritativeCapacity: computeSwarmAuthoritativeCapacity({ ...capacity, reservations }),
+      authoritativeCapacity: computeSwarmAuthoritativeCapacity({ ...capacity, reservations: batch.ledger }),
     },
   };
 }
@@ -463,7 +610,33 @@ function visibleTask(actor: SwarmActor, taskId: string | null, task: SwarmTask) 
     (!!actor.leadTaskId && task.parentTaskId === actor.leadTaskId);
 }
 
-function readBoard(context: LiveSwarmContext, board: SwarmBoard, actor: SwarmActor, input: SwarmBoardInput) {
+function readEvents(context: LiveSwarmContext, state: SwarmRootRuntimeState, actor: SwarmActor, input: SwarmBoardInput) {
+  const { board } = state;
+  const { afterSeq, beforeSeq, kind, taskId, limit } = input;
+  const own = context.member.markers.taskId;
+  const visible = board.tasks.filter(task => visibleTask(actor, own, task));
+  const ids = new Set(visible.map(task => task.taskId));
+  const keys = new Set(visible.flatMap(task => task.contractRefs.map(ref => ref.contractKey)));
+  const messages = new Map(board.messages.map(message => [message.messageId, message]));
+  const page = readSwarmEvents(state, { afterSeq, beforeSeq, kind, taskId, limit }, event => {
+    if (actor.agentId === actor.rootCommanderId) return true;
+    if (event.messageId) {
+      const message = messages.get(event.messageId);
+      if (!message) return false;
+      if (message.toAgentIds.length || message.toRoleIds.length || message.toTaskIds.length) {
+        return message.toAgentIds.includes(actor.agentId) ||
+          (!!own && message.toTaskIds.includes(own)) ||
+          (message.toRoleIds.includes(actor.roleId) &&
+            (message.authorAgentId === actor.rootCommanderId || message.authorAgentId === context.member.parentAgentId));
+      }
+    }
+    return !!(event.taskId && ids.has(event.taskId)) || !!(event.contractKey && keys.has(event.contractKey));
+  });
+  return { ...page, ok: true as const, status: board.status };
+}
+
+function readBoard(context: LiveSwarmContext, state: SwarmRootRuntimeState, actor: SwarmActor, input: SwarmBoardInput) {
+  const { board } = state;
   const { sinceRevision, limit, includeCompleted } = input;
   const view = readSwarmBoardView(board, { actor, sinceRevision, limit, includeCompleted });
   if (!view.ok) return view;
@@ -472,8 +645,12 @@ function readBoard(context: LiveSwarmContext, board: SwarmBoard, actor: SwarmAct
   const keys = new Set(visible.flatMap(task => task.contractRefs.map(ref => ref.contractKey)));
   const commander = actor.agentId === actor.rootCommanderId;
   return {
-    ...view, runId: board.runId, generation: board.generation,
+    ...view, runId: board.runId, generation: board.generation, ...journalPosition(state),
+    brief: board.brief ? summarizeSwarmBrief(board.brief) : null,
+    fileClaims: (board.fileClaims ?? []).filter(claim => taskIds.has(claim.taskId)),
+    ...(commander && { returnedWorktrees: board.returnedWorktrees ?? [] }),
     tasks: view.tasks.filter(task => taskIds.has(task.taskId)).map(task => ({
+      claimScopes: task.claimScopes, feedback: task.feedback, returnedBy: task.returnedBy, reviewedBy: task.reviewedBy,
       ...taskSummary(task), goal: task.goal, writePaths: task.writePaths, resources: task.resources,
       attempt: task.attempt, progressNote: task.progressNote, evidence: task.evidence, blocker: task.blocker,
       contractRefs: task.contractRefs, needsContractReview: task.needsContractReview,
@@ -487,14 +664,32 @@ function readBoard(context: LiveSwarmContext, board: SwarmBoard, actor: SwarmAct
 }
 
 function ownerExited(context: LiveSwarmContext, task?: SwarmTask) {
-  if (!task?.ownerAgentId) return false;
-  const owner = context.directory.get(task.ownerAgentId);
+  return !!task?.ownerAgentId && agentExited(context, task.ownerAgentId);
+}
+
+function agentExited(context: LiveSwarmContext, id: string) {
+  const owner = context.directory.get(id);
   return !owner || !!owner.archived || !!owner.archivedAt || ["closed", "archived", "error", "errored"].includes(owner.status);
 }
 
+function ticketExited(context: LiveSwarmContext, ticket: SwarmReservation, nowMs: number) {
+  if (ticket.status === "bound") return !!ticket.boundAgentId && agentExited(context, ticket.boundAgentId);
+  // SDK creation can precede directory publication. An empty scan during recovery proves nothing.
+  let observed = false;
+  for (const agent of context.directory.values()) {
+    const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
+    if (markers.dispatchId !== ticket.dispatchId || !ticket.createNonce || markers.createNonce !== ticket.createNonce) continue;
+    if (!agentExited(context, agent.id)) return false;
+    observed = true;
+  }
+  return observed || resolveSwarmReservationDeadline(ticket, nowMs).expired;
+}
+
 function boardWrite(
-  context: LiveSwarmContext, board: SwarmBoard, actor: SwarmActor, input: SwarmBoardInput, nowMs: number,
-): SwarmBoardWriteResult | SwarmRuntimeFailure {
+  root: PreparedRoot, state: SwarmRootRuntimeState, actor: SwarmActor, input: SwarmBoardInput, nowMs: number,
+): (SwarmBoardWriteResult & { reservations?: SwarmReservationLedger }) | SwarmRuntimeFailure {
+  const { context, view } = root;
+  const { board, reservations } = state;
   const { action, summary, contractKey, integrationStatus } = input;
   const commander = actor.agentId === actor.rootCommanderId;
   const ownTask = context.member.markers.taskId;
@@ -505,6 +700,12 @@ function boardWrite(
   if (!commander && taskId && (!task || !visibleTask(actor, ownTask, task))) return fail("FORBIDDEN_ROLE");
   if (taskId && !task) return fail("TASK_NOT_FOUND");
   switch (action) {
+    case "set_brief":
+      if (!commander) return fail("FORBIDDEN_ROLE");
+      return setSwarmBrief(board, { ...write, ...briefFields(input)!, expectedVersion: input.expectedVersion! });
+    case "send_back":
+      if (!commander && (!actor.leadTaskId || task?.parentTaskId !== actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
+      return sendBackSwarmTask(board, { ...write, ...target, attempt: input.attempt!, feedback: input.feedback! }, reservations);
     case "claim":
       if (commander || taskId !== ownTask) return fail("FORBIDDEN_ROLE");
       return claimSwarmTask(board, { ...write, ...target });
@@ -544,8 +745,18 @@ function boardWrite(
         return resolveSwarmItem(board, { ...write, resolution: { kind, contractKey: contractKey!, version: input.expectedVersion! } });
       }
       if (!commander && task?.parentTaskId !== actor.leadTaskId) return fail("FORBIDDEN_ROLE");
-      if (kind === "reassign_task") {
-        return resolveSwarmItem(board, { ...write, resolution: { kind, ...target, ownerExited: ownerExited(context, task) } });
+      if (kind === "settle_returned_worktree") {
+        if (!commander) return fail("FORBIDDEN_ROLE");
+        return settleSwarmReturnedWorktree(board, { ...write, ...target, attempt: input.attempt! });
+      }
+      if (kind === "reassign_task" || kind === "drop_task") {
+        const pendingOwner = reservations.some(ticket => ticket.boundAgentId === task?.ownerAgentId &&
+          ticket.taskId === taskId && registrationPending(view, ticket, nowMs));
+        const common = { ...target, ownerExited: !pendingOwner && ownerExited(context, task) };
+        const resolution = kind === "drop_task"
+          ? { kind, ...common, attempt: input.attempt, blocker: input.blocker } : { kind, ...common };
+        return settleSwarmItem(board, { ...write, resolution }, reservations, ticket =>
+          !registrationPending(view, ticket, nowMs) && ticketExited(context, ticket, nowMs));
       }
       if (kind === "set_integration_status") {
         return resolveSwarmItem(board, { ...write, resolution: { kind, ...target, integrationStatus: integrationStatus! } });
@@ -562,6 +773,10 @@ function boardResult(board: SwarmBoard, replayed: boolean) {
   return { ok: true as const, runId, generation, revision, status, replayed };
 }
 
+type SubscriptionSyncResult =
+  | { kind: "event"; event: SwarmUpdatesEvent }
+  | { kind: "retryable" }
+  | { kind: "none" };
 type UpdateListener = (event: SwarmUpdatesEvent) => void;
 type UpdateFilter = { serverId?: string; workspaceId?: string; rootCommanderId?: string };
 
@@ -570,6 +785,12 @@ export class SwarmRuntimeService {
   private readonly store: SwarmStore;
   private readonly watchdog: SwarmWatchdogScheduler;
   private readonly now: () => number;
+  private readonly coordinators = new Map<string, WorkspaceClaimCoordinator>();
+  private readonly conflictCache = new Map<string, SwarmClaimReplayCache>();
+  // The bounded replay cache retains the original conflicts array for each operation.
+  private readonly conflictAudits = new WeakMap<SwarmClaimReplayCache[number]["conflicts"], { eventSeq?: number; hint?: string }>();
+  private readonly warningEdges = new Map<string, readonly JournalWarning[]>();
+  private readonly publishedSeq = new Map<string, number>();
   private readonly views = new Map<string, RootView>();
   private readonly pendingOpenViews = new Map<string,
     { view: RootView; scanSeq: number } | { rollbackWorkspaceId: string | null }>();
@@ -579,9 +800,13 @@ export class SwarmRuntimeService {
   private disposed = false;
   private readonly disposeController = new AbortController();
   private readonly lastCommittedScanSeq = new Map<string, number>();
+  // A drop relies on absence. An independent SDK open can still use its own positive evidence.
+  private readonly lastBindingSeq = new Map<string, number>();
+  private readonly registrations = new Map<string, Map<string, number>>();
   private readonly inFlightScansByRoot = new Map<string, number>();
   private settingsSeq = 0;
   private pruning?: Promise<number>;
+  private readonly coldPrunes = new Map<string, Promise<{ ok: boolean }>>();
 
   constructor(options: SwarmRuntimeServiceOptions) {
     this.options = options;
@@ -594,21 +819,43 @@ export class SwarmRuntimeService {
       now: this.now,
       // At the instant of expiry the timer must still be allowed to run its drain callback.
       isEnabled: () => this.isReady(),
-      expiresAtMs: () => {
+      expiresAtMs: key => {
         const settings = this.options.getSettings();
         const swarm = resolveSwarmModeState(settings.swarmMode, this.now());
-        return settings.enabled && swarm.enabled ? swarm.expiresAt : null;
+        if (!settings.enabled || !swarm.enabled) return null;
+        const view = this.views.get(key);
+        const state = view && this.store.getState(view.localServerId, view.rootCommanderId);
+        let deadline = swarm.expiresAt;
+        for (const ticket of state?.reservations ?? []) {
+          if (ticket.status !== "reserved") continue;
+          const { expiry } = resolveSwarmReservationDeadline(ticket, this.now());
+          deadline = Math.min(deadline ?? expiry, expiry);
+        }
+        return deadline;
       },
       evaluateRoot: async (key, nowMs) => {
-        const view = this.views.get(key);
+        let view = this.views.get(key);
         if (!view) return null;
-        const state = this.store.getState(view.localServerId, view.rootCommanderId);
+        let state = this.store.getState(view.localServerId, view.rootCommanderId);
         if (!state || state.corrupted || state.board.status !== "active") return null;
         if (!this.enabled()) {
           await this.loadRun(state.serverId, state.rootCommanderId);
           return null;
         }
-        return this.evaluate(state, view, nowMs);
+        if (state.reservations.some(ticket =>
+          ticket.status === "reserved" && resolveSwarmReservationDeadline(ticket, nowMs).expired)) {
+          await this.reconcileDeadline(key, view, state);
+          view = this.views.get(key);
+          if (!view) return null;
+          state = this.store.getState(view.localServerId, view.rootCommanderId);
+          if (!state || state.corrupted || state.board.status !== "active") return null;
+        }
+        const summary = this.evaluate(state, view, nowMs);
+        if (summary.warnings.length || state.journal?.watchdogSignature) {
+          const saved = await this.store.saveWatchdogEdges(state, summary.warnings, this.warningEdges.get(key) ?? [], nowMs);
+          if (saved.ok) this.warningEdges.set(key, summary.warnings);
+        }
+        return summary;
       },
     });
     this.unsubscribeStore = this.store.subscribe(event => {
@@ -627,7 +874,25 @@ export class SwarmRuntimeService {
           rollbackWorkspaceId = pending.rollbackWorkspaceId;
         }
       }
+      if (event.reason === "reset" || (event.reason === "lifecycle" && event.status === "active")) {
+        const key = rootKey(event.serverId, event.rootCommanderId);
+        this.conflictCache.delete(key);
+        this.warningEdges.delete(key);
+        this.publishedSeq.delete(key);
+      }
+      const key = rootKey(state.serverId, state.rootCommanderId);
+      const observed = this.views.get(key)?.liveAgentsById;
+      const registered = this.registrations.get(key);
+      if (registered) {
+        for (const ticket of state.reservations) {
+          if (ticket.status !== "bound") registered.delete(ticket.dispatchId);
+          else if (ticket.boundAgentId && observed?.has(ticket.boundAgentId) && !registered.has(ticket.dispatchId)) {
+            registered.set(ticket.dispatchId, nextSwarmScanSeq());
+          }
+        }
+      }
       this.emit(state, event.reason, rollbackWorkspaceId);
+      if (event.journalOnly) return;
       if ((event.reason === "lifecycle" || event.reason === "reset") && event.status !== "draining" &&
           this.enabled() && !this.pruning) {
         this.pruning = this.pruneExpired(this.now(), 32).catch(() => 0).finally(() => { this.pruning = undefined; });
@@ -654,6 +919,43 @@ export class SwarmRuntimeService {
     return this.disposeController.signal;
   }
 
+  private coordinator(paseo: HostPaseoApi, serverId: string) {
+    let coordinator = this.coordinators.get(serverId);
+    if (!coordinator) {
+      coordinator = new WorkspaceClaimCoordinator({
+        loadRoots: async server => {
+          await this.coldPrunes.get(server);
+          const { complete, roots } = await this.store.readClaimRoots(server);
+          return { complete, roots: roots.map(claimRoot) };
+        },
+        resolveWorkspace: async (server, id) => {
+          if (server !== serverId || !this.isReady()) return null;
+          return boundedRead(() => paseo.workspaces.ref(id).refresh(), this.signal, 2000);
+        },
+      });
+      this.coordinators.set(serverId, coordinator);
+    }
+    return coordinator;
+  }
+
+  // Include all current holders because lease.commit replaces the entire Root's index.
+  private async withClaimLocks<T>(
+    paseo: HostPaseoApi, serverId: string, rootCommanderId: string, extra: readonly string[],
+    run: (lease?: WorkspaceClaimLease) => Promise<T>,
+  ) {
+    const state = await this.store.ensureLoaded(serverId, rootCommanderId, { readOnly: !this.enabled() });
+    const ids = new Set(extra);
+    if (state && state.board.status !== "completed") {
+      const { board } = claimRoot(state);
+      for (const task of board.tasks) if (task.writePaths.length && task.workspaceId) ids.add(task.workspaceId);
+      for (const claim of board.fileClaims ?? []) ids.add(claim.workspaceId);
+    }
+    if (!ids.size) return run();
+    return this.coordinator(paseo, serverId).withWorkspaceLocks({
+      serverId, rootCommanderId, workspaceIds: [...ids],
+    }, run);
+  }
+
   async ensureRootProtectionLoaded(serverId: string, rootCommanderId: string) {
     try {
       const state = await this.store.ensureLoaded(serverId, rootCommanderId, { readOnly: true });
@@ -668,6 +970,8 @@ export class SwarmRuntimeService {
     return this.store.withRootLock(serverId, rootCommanderId, async () => {
       const state = await this.store.ensureLoaded(serverId, rootCommanderId, { readOnly: !this.enabled() });
       if (!state || state.corrupted || state.board.status !== "active" || !this.isReady() || this.enabled()) return state;
+      // Pending briefs have no work to drain. Only a user decision can settle them.
+      if (!checkSwarmBriefPlan(state.board.brief, state.board).ok) return state;
       const drained = await this.store.markDraining(serverId, rootCommanderId);
       if (!drained.ok) throw new Error(drained.code);
       return drained.state;
@@ -677,20 +981,142 @@ export class SwarmRuntimeService {
   private captureScanRollback(key: string, rollbackWorkspaceId: string | null) {
     const previousView = this.views.get(key);
     const previousScanSeq = this.lastCommittedScanSeq.get(key);
+    const previousBindingSeq = this.lastBindingSeq.get(key);
     return () => {
       if (previousView) this.views.set(key, previousView);
       else this.views.delete(key);
       if (previousScanSeq != null) this.lastCommittedScanSeq.set(key, previousScanSeq);
       else this.lastCommittedScanSeq.delete(key);
+      if (previousBindingSeq != null) this.lastBindingSeq.set(key, previousBindingSeq);
+      else this.lastBindingSeq.delete(key);
       // A cold rollback has no previous view or persisted Root workspace.
       // Keep the verified scope until subscribers receive this event.
       this.pendingOpenViews.set(key, { rollbackWorkspaceId });
     };
   }
 
+  // Host workspace IDs may alias a single checkout. Resolve directories outside the Root
+  // queue, then require every still-protected ID to have been checked when the lock is taken.
+  private async checkReturnedWorktrees(
+    paseo: HostPaseoApi, state: SwarmRootRuntimeState, target: string, cwd: string | null | undefined,
+    workspace: Awaited<ReturnType<typeof readTargetWorkspace>>,
+  ) {
+    const checked = new Set<string>();
+    for (const { workspaceId } of state.board.returnedWorktrees ?? []) {
+      if (!workspaceId || workspaceId === target) throw new Error("Protected Swarm worktree");
+      checked.add(workspaceId);
+    }
+    if (workspace || checked.size) {
+      await this.coordinator(paseo, state.serverId).verifyCheckout(
+        state.serverId, target, cwd, checked, workspace?.workspaceDirectory,
+      );
+    }
+    return checked;
+  }
+
+  // Only the first verified association gives a worktree's static writes a physical location.
+  private async withBindingLocks<T>(
+    paseo: HostPaseoApi, state: SwarmRootRuntimeState, ticket: SwarmReservation, workspaceId: string,
+    cwd: string | null | undefined, workspace: Awaited<ReturnType<typeof readTargetWorkspace>>, denied: T,
+    authorize: (lease?: WorkspaceClaimLease) => Promise<T>,
+  ): Promise<T> {
+    const { serverId, rootCommanderId } = state;
+    const checked = await this.checkReturnedWorktrees(paseo, state, workspaceId, cwd, workspace);
+    const run = (lease?: WorkspaceClaimLease) => this.store.withRootLock(serverId, rootCommanderId, async () => {
+      const current = this.store.getState(serverId, rootCommanderId);
+      if (!current || !worktreesStillClear(current.board, checked)) return denied;
+      return authorize(lease);
+    });
+    if (!ticket.targetBranchName || ticket.consumedWorkspaceId ||
+        !state.board.tasks.some(task => task.taskId === ticket.taskId && task.writePaths.length)) return run();
+    const result = await this.withClaimLocks(paseo, serverId, rootCommanderId, [workspaceId],
+      async lease => ({ value: await run(lease) }));
+    return "value" in result ? result.value : denied;
+  }
+
+  private async saveBinding(
+    state: SwarmRootRuntimeState, patch: SwarmRootPatch & { reservations: SwarmReservationLedger },
+    lease: WorkspaceClaimLease | undefined, current: () => boolean, rollbackScan: () => void,
+  ) {
+    const persist = async (): Promise<SwarmStoreResult> => {
+      const saved = await this.store.saveState(state, patch);
+      if (!saved.ok || current()) return saved;
+      // Keep compensation inside both locks, so the index never advertises a reverted binding.
+      const restored = await this.store.restoreState(saved.state, state, { beforePublish: rollbackScan }).catch(() => null);
+      return restored?.ok ? { ok: false, code: "VERSION_CONFLICT" }
+        : { ok: false, code: "WRITE_FAILED", committedOnDisk: true };
+    };
+    return lease ? lease.commit(claimRoot({ ...state, reservations: [...patch.reservations] }), persist) : persist();
+  }
+
+  async checkOpenBrief(paseo: HostPaseoApi, request: SwarmOpenRequest, signal?: AbortSignal) {
+    if (request.reason !== "create" || request.purpose !== "interactive" || request.background || !this.enabled()) return;
+    // The native create hook has no parent. Only the host's exact open labels establish this relationship.
+    const parent = request.labels?.[PARENT_AGENT_ID_LABEL]?.trim();
+    if (!parent) return;
+    if (resolveSessionIdentity({ labels: request.labels, metadata: request.metadata }).isNestedCommander) return;
+    const parentServerId = request.labels?.["paseo.parent-server-id"]?.trim();
+    await this.checkParentBrief(paseo, parent, request.agentId, parentServerId, signal);
+  }
+
+  private async checkParentBrief(
+    paseo: HostPaseoApi, parent: string, agentId: string, parentServerId?: string | null, signal?: AbortSignal,
+  ) {
+    const { roots: pending, corruptKeys } = await this.store.readPendingBriefGateState().catch(() => {
+      throw new BriefConfirmationRequired("BRIEF_VERIFICATION_UNAVAILABLE");
+    });
+    if (!pending.length && !corruptKeys.size) return;
+    const serverId = swarmServerId(paseo, agentId);
+    if (!serverId) throw new BriefConfirmationRequired("BRIEF_VERIFICATION_UNAVAILABLE");
+    if (parentServerId && parentServerId !== serverId) return;
+    const parentHost = swarmServerId(paseo, parent);
+    if (parentHost && parentHost !== serverId) return;
+
+    const pendingByAgent = new BriefParentIndex(serverId, corruptKeys);
+    for (const root of pending) {
+      if (root.serverId !== serverId) continue;
+      const id = root.rootCommanderId;
+      pendingByAgent.set(id, id);
+      for (const memberId of root.memberIds) pendingByAgent.set(memberId, id);
+      const view = this.views.get(rootKey(serverId, id));
+      for (const agent of view?.agents ?? []) {
+        if (agent.sessionKind === "team-member") pendingByAgent.set(agent.agentId, id);
+      }
+    }
+    if (!pendingByAgent.size && !corruptKeys.size) return;
+    const result = await resolveCreationParentRoot(paseo, parent, serverId, pendingByAgent, signal ?? this.signal)
+      .catch(() => { throw new BriefConfirmationRequired("BRIEF_VERIFICATION_UNAVAILABLE"); });
+    if (result.kind === "verified_unrelated" || !this.enabled()) return;
+    if (result.kind === "lookup_failed") {
+      const current = await this.store.readPendingBriefGateState();
+      if (current.corruptKeys.size || current.roots.some(root => root.serverId === serverId)) {
+        throw new BriefConfirmationRequired("BRIEF_VERIFICATION_UNAVAILABLE");
+      }
+      return;
+    }
+    const rootId = result.rootCommanderId;
+    await this.store.withRootLock(serverId, rootId, async () => {
+      const state = await this.store.ensureLoaded(serverId, rootId, { readOnly: true }).catch(() => null);
+      if (!this.enabled()) return;
+      if (!state || state.corrupted || this.store.hasCorruptBriefKey(serverId, rootId)) {
+        throw new BriefConfirmationRequired("BRIEF_VERIFICATION_UNAVAILABLE");
+      }
+      const { brief, briefMode, status } = state.board;
+      if (!checkSwarmBriefPlan(brief, { briefMode, newRun: status === "completed" }).ok) {
+        throw new BriefConfirmationRequired();
+      }
+    });
+  }
+
   async authorizeCreateBefore(
     paseo: HostPaseoApi, request: SwarmCreateRequest, requestSignal?: AbortSignal,
   ): Promise<SwarmCreateRequest> {
+    const identity = resolveSessionIdentity(request);
+    const parent = identity.parentAgentId ?? request.metadata?.[PARENT_AGENT_ID_LABEL];
+    if (typeof parent === "string" && parent.trim() && this.enabled() && !identity.isNestedCommander &&
+        identity.kind !== "background") {
+      await this.checkParentBrief(paseo, parent.trim(), parent.trim(), identity.parentServerId, requestSignal);
+    }
     if (!hasSwarmMarkers(request)) return request;
     const stripped = stripSwarmMarkers(request);
     const { signal, release } = hookSignal(this.signal, requestSignal);
@@ -715,12 +1141,15 @@ export class SwarmRuntimeService {
       if (!context.ok || context.localServerId !== serverId || context.rootCommanderId !== rootId) return stripped;
       const chain = new Map<string, SwarmScopeAgentRecord>(context.directory);
       if (!await verifySwarmRootAncestors(paseo, context.root, chain, serverId, signal, [prior.parentAgentId])) return stripped;
-      const branchName = await readTargetBranch(paseo, request.workspaceId, prior, signal);
+      const workspace = await readTargetWorkspace(paseo, request.workspaceId, prior, signal);
+      const branchName = workspace?.branch ?? null;
       const key = rootKey(serverId, rootId);
-      const { view: verifiedView } = this.prepareView(context);
+      const { view: verifiedView } = this.prepareView(paseo, context);
       verifiedView.liveAgentsById = verifiedLiveAgents(loaded, context);
-      return await this.store.withRootLock(serverId, rootId, async () => {
+      return await this.withBindingLocks<SwarmCreateRequest>(
+        paseo, loaded, prior, request.workspaceId, request.config.cwd, workspace, stripped, async lease => {
         const state = this.store.getState(serverId, rootId);
+        if (state && !checkSwarmBriefPlan(state.board.brief, state.board).ok) throw new BriefConfirmationRequired();
         if (!current() || !state || state.corrupted || state.board.status !== "active" || state.board.runId !== runId ||
             (this.lastCommittedScanSeq.get(key) ?? 0) > context.scanSeq ||
             !resolveEffectiveTeamConfig({ ...context.root, settings: this.options.getSettings(), homeDir: this.options.homeDir }).enabled) {
@@ -744,7 +1173,7 @@ export class SwarmRuntimeService {
         }
         const nowMs = Math.max(this.now(), state.updatedAtMs);
         if (state !== loaded) verifiedView.liveAgentsById = verifiedLiveAgents(state, context);
-        const ledger = reconcileLedger(state, verifiedView.liveAgentsById, nowMs);
+        const ledger = reconcileLedger(state, verifiedView, nowMs);
         const createNonce = randomUUID();
         const consumed = consumeSwarmReservation(ledger, {
           dispatchId, nowMs, createNonce, provider: request.config.provider,
@@ -752,34 +1181,28 @@ export class SwarmRuntimeService {
         });
         if (!current() || (!consumed.ok && ledger.every((item, i) => item === state.reservations[i]))) return stripped;
         const rollbackScan = this.captureScanRollback(key, verifiedView.workspaceId);
-        const saved = await this.store.saveState(state, {
-          reservations: consumed.ledger, markReconciled: true,
-          shouldCommit: () => current() && (!consumed.ok || this.now() < ticket.expiresAtMs),
-          beforePublish: () => {
-            this.views.set(key, verifiedView);
-            this.lastCommittedScanSeq.set(key, context.scanSeq);
-          },
-        });
-        if (!saved.ok) {
-          if (saved.committedOnDisk) {
+        try {
+          const saved = await this.saveBinding(state, {
+            reservations: consumed.ledger, markReconciled: true,
+            shouldCommit: () => current() && (!consumed.ok || this.now() < ticket.expiresAtMs) &&
+              exitsStillValid(state, verifiedView, consumed.ledger, nowMs),
+            beforePublish: () => {
+              this.views.set(key, verifiedView);
+              this.lastCommittedScanSeq.set(key, context.scanSeq);
+              if (consumed.ok) this.lastBindingSeq.set(key, nextSwarmScanSeq());
+            },
+          }, lease, current, rollbackScan);
+          if (!saved.ok && "committedOnDisk" in saved && saved.committedOnDisk) {
             console.warn("Swarm create rollback failed. Retained committed reservations.", saved.code);
           }
-          return stripped;
+          if (!saved.ok || !consumed.ok || !current()) return stripped;
+        } finally {
+          this.pendingOpenViews.delete(key);
         }
-        if (!current()) {
-          try {
-            const restored = await this.store.restoreState(saved.state, state, { beforePublish: rollbackScan })
-              .catch(() => fail("WRITE_FAILED"));
-            if (!restored.ok) console.warn("Swarm create rollback failed. Retained committed reservations.", restored.code);
-          } finally {
-            this.pendingOpenViews.delete(key);
-          }
-          return stripped;
-        }
-        if (!consumed.ok) return stripped;
         return { ...request, metadata: { ...metadata, [SWARM_METADATA_KEYS.createNonce]: createNonce } };
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof BriefConfirmationRequired) throw error;
       return stripped;
     } finally {
       release();
@@ -809,19 +1232,12 @@ export class SwarmRuntimeService {
       const scan = prior.status === "reserved" && (!loaded.reconciled || prior.consumedAtMs != null) && this.enabled()
         ? await this.discover(paseo, root, { signal, workspaceId: root.workspaceId ?? undefined }) : null;
       if (scan && !scan.ok) return denied;
-      let branchName: string | null = null;
-      if (prior.status === "reserved" && this.enabled()) {
-        // Reuse the same workspace observation as reconciliation. Native opens
-        // can precede the directory row, so they still need a direct lookup.
-        const observed = scan?.liveAgentsById.get(agentId);
-        if (observed?.workspaceProvenanceVerified != null && observed.dispatchId === dispatchId &&
-            observed.workspaceId === workspaceId) {
-          if (!observed.workspaceProvenanceVerified) return denied;
-          branchName = observed.branchName ?? null;
-        } else {
-          branchName = await readTargetBranch(paseo, workspaceId, prior, signal);
-        }
-      }
+      const observed = scan?.liveAgentsById.get(agentId);
+      const matches = observed?.dispatchId === dispatchId && observed.workspaceId === workspaceId;
+      if (matches && observed.workspaceProvenanceVerified === false) return denied;
+      const workspace = (matches && scan?.checkedWorktrees?.get(agentId)?.workspace) ||
+        await readTargetWorkspace(paseo, workspaceId, prior, signal);
+      const branchName = workspace?.branch ?? null;
       const member = {
         ...request, id: agentId, status: "initializing", parentAgentId: request.parentAgentId ?? parent.id,
       };
@@ -831,9 +1247,11 @@ export class SwarmRuntimeService {
       chain.set(agentId, member);
       if (!await verifySwarmRootAncestors(paseo, root, chain, serverId, signal, [parent.id, agentId])) return denied;
       const prepared = scan ? await this.prepare(paseo, scan, { signal, workspaceId: root.workspaceId ?? undefined }) : null;
-      return await this.store.withRootLock<SwarmOpenAuthorization>(serverId, root.id, async () => {
+      return await this.withBindingLocks<SwarmOpenAuthorization>(
+        paseo, loaded, prior, workspaceId, request.cwd, workspace, denied, async lease => {
         const state = await this.loadRun(serverId, root.id);
-        if (!current() || !state || state.corrupted || state.board.runId !== runId || state.board.status === "completed" ||
+        if (!current() || !state || state.corrupted || !checkSwarmBriefPlan(state.board.brief, state.board).ok ||
+            state.board.runId !== runId || state.board.status === "completed" ||
             !resolveEffectiveTeamConfig({ ...root, settings: this.options.getSettings(), homeDir: this.options.homeDir }).enabled) {
           return denied;
         }
@@ -856,32 +1274,30 @@ export class SwarmRuntimeService {
 
         // On restart, reconcile the rest of the directory in the same commit.
         // The opening agent may not appear in agents.list until the hook returns.
-        const ledger = state.reconciled ? state.reservations : reconcileLedger(state, liveAgentsById, nowMs);
+        if (prepared) prepared.view.liveAgentsById = liveAgentsById;
+        const ledger = !state.reconciled && prepared ? reconcileLedger(state, prepared.view, nowMs) : state.reservations;
         const reservations = ledger.map(item => item.dispatchId === dispatchId ? bound : item);
         const binding = resolveSwarmBinding({ ...state, reservations }, agentId, chain, maxDepth);
         if (!binding) return denied;
         const evidence = indexSwarmBindingEvidence(liveAgentsById);
         const shouldCommit = () => current() && this.enabled() &&
-          !resolveSwarmReservationDeadline(ticket, this.now(), evidence).expired;
+          !resolveSwarmReservationDeadline(ticket, this.now(), evidence).expired &&
+          (!prepared || exitsStillValid(state, prepared.view, reservations, nowMs));
         if (!shouldCommit()) return denied;
         const rollbackScan = this.captureScanRollback(key, prepared?.view.workspaceId ?? root.workspaceId ?? null);
         if (prepared) this.pendingOpenViews.set(key, {
-          view: { ...prepared.view, liveAgentsById }, scanSeq: prepared.context.scanSeq,
+          view: prepared.view, scanSeq: prepared.context.scanSeq,
         });
         try {
-          const saved = await this.store.saveState(state, { reservations, markReconciled: true, shouldCommit });
-          if (!saved.ok) {
-            if (saved.committedOnDisk) console.warn("Swarm open rollback failed. Retained committed binding.", saved.code);
-            return denied;
+          const active = () => current() && this.enabled();
+          const saved = await this.saveBinding(state, {
+            reservations, markReconciled: true, shouldCommit,
+            beforePublish: () => this.lastBindingSeq.set(key, nextSwarmScanSeq()),
+          }, lease, active, rollbackScan);
+          if (!saved.ok && "committedOnDisk" in saved && saved.committedOnDisk) {
+            console.warn("Swarm open rollback failed. Retained committed binding.", saved.code);
           }
-          if (current() && this.enabled()) return { authorized: true, binding, status: "active" };
-
-          // Until the compensating rename succeeds the bound worker must remain
-          // protected and its scan must still fence out older directory reads.
-          const restored = await this.store.restoreState(saved.state, state, { beforePublish: rollbackScan })
-            .catch(() => fail("WRITE_FAILED"));
-          if (!restored.ok) console.warn("Swarm open rollback failed. Retained committed binding.", restored.code);
-          return denied;
+          return saved.ok && active() ? { authorized: true, binding, status: "active" } : denied;
         } finally {
           this.pendingOpenViews.delete(key);
         }
@@ -893,30 +1309,55 @@ export class SwarmRuntimeService {
     }
   }
 
-  // SDK creations can be recovered by a directory scan without an open
-  // callback. Verify cross-workspace origin before the scan enters the lock.
-  private async verifyRecoveryWorktrees(paseo: HostPaseoApi, context: LiveSwarmContext, signal: AbortSignal) {
+  private registrationsFor(key: string) {
+    let registered = this.registrations.get(key);
+    if (!registered) {
+      registered = new Map();
+      this.registrations.set(key, registered);
+    }
+    return registered;
+  }
+
+  private observeRegistrations(state: SwarmRootRuntimeState, observed: { has(id: string): boolean }) {
+    const registered = this.registrationsFor(rootKey(state.serverId, state.rootCommanderId));
+    for (const ticket of state.reservations) {
+      if (ticket.status === "bound" && ticket.boundAgentId && observed.has(ticket.boundAgentId) &&
+          !registered.has(ticket.dispatchId)) registered.set(ticket.dispatchId, nextSwarmScanSeq());
+    }
+  }
+
+  // A directory scan can recover a consumed SDK ticket without an open callback.
+  // Recheck existing bindings too, as host workspace aliases can move across restarts.
+  private async verifyRecoveryWorktrees(paseo: HostPaseoApi, context: LiveSwarmContext, signal: AbortSignal): Promise<DiscoveredRoot> {
     const { liveAgentsById, localServerId, rootCommanderId } = context;
-    if (![...liveAgentsById.values()].some(agent => agent.createNonce)) return context;
+    if (!liveAgentsById.size) return context;
     const state = await this.store.ensureLoaded(localServerId, rootCommanderId, { readOnly: !this.enabled() });
     if (!state || state.corrupted) return context;
+    this.observeRegistrations(state, liveAgentsById);
+    const protectedTrees = !!state.board.returnedWorktrees?.length;
     const live = new Map(liveAgentsById);
-    for (const ticket of state.reservations) {
-      if (ticket.status !== "reserved" || !ticket.targetBranchName || !ticket.createNonce) continue;
-      for (const [id, agent] of live) {
-        if (agent.dispatchId !== ticket.dispatchId || agent.createNonce !== ticket.createNonce ||
-            !agent.workspaceId || agent.workspaceId !== ticket.consumedWorkspaceId) continue;
-        try {
-          const branchName = await readTargetBranch(paseo, agent.workspaceId, ticket, signal);
-          live.set(id, { ...agent, branchName, workspaceProvenanceVerified: true });
-        } catch (error) {
-          if (signal.aborted) throw error;
-          // A missing or foreign worktree invalidates this candidate only.
-          live.set(id, { ...agent, branchName: null, workspaceProvenanceVerified: false });
-        }
+    const checkedWorktrees = new Map<string, { checked: Set<string>; workspace: Awaited<ReturnType<typeof readTargetWorkspace>> }>();
+    const tickets = new Map(state.reservations.map(ticket => [ticket.dispatchId, ticket]));
+    for (const [id, agent] of live) {
+      const ticket = agent.dispatchId && tickets.get(agent.dispatchId);
+      if (!ticket || !agent.workspaceId) continue;
+      const recovering = ticket.status === "reserved" && ticket.createNonce && agent.createNonce === ticket.createNonce &&
+        agent.workspaceId === ticket.consumedWorkspaceId;
+      if (!recovering && !(ticket.status === "bound" && ticket.boundAgentId === id)) continue;
+      try {
+        if (!protectedTrees && !ticket.targetBranchName) continue;
+        const workspace = await readTargetWorkspace(paseo, agent.workspaceId, ticket, signal);
+        const cwd = context.agentsById.get(id)?.snapshot.cwd;
+        const checked = await this.checkReturnedWorktrees(paseo, state, agent.workspaceId, cwd, workspace);
+        checkedWorktrees.set(id, { checked, workspace });
+        live.set(id, { ...agent, branchName: workspace?.branch ?? null, workspaceProvenanceVerified: true });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // A missing or foreign worktree invalidates this candidate only.
+        live.set(id, { ...agent, branchName: null, workspaceProvenanceVerified: false });
       }
     }
-    return { ...context, liveAgentsById: live };
+    return { ...context, liveAgentsById: live, checkedWorktrees };
   }
 
   private async discover(paseo: HostPaseoApi, caller: SwarmCaller, options: SwarmRootReadOptions) {
@@ -928,7 +1369,7 @@ export class SwarmRuntimeService {
     const context = await resolveLiveSwarmContext(paseo, {
       actorAgentId: caller.id, settings, homeDir: this.options.homeDir, nowMs: this.now(),
       signal: options.signal ?? this.signal,
-      scanResult: options.scanResult,
+      scanResult: options.scanResult, reportRefreshFailures: true,
     });
     if (!context.ok) {
       switch (context.code) {
@@ -952,28 +1393,39 @@ export class SwarmRuntimeService {
     }
   }
 
-  private async prepare(paseo: HostPaseoApi, context: DiscoveredRoot, options: SwarmRootReadOptions): Promise<PreparedRoot> {
+  private async isCurrentCommander(paseo: HostPaseoApi, context: DiscoveredRoot, options: SwarmRootReadOptions) {
     const { root, localServerId, rootCommanderId } = context;
+    // Listing and catalog reads can overlap a Root migration, archive or policy change.
+    let refreshed;
+    try {
+      refreshed = await boundedRead(() => paseo.agents.ref(rootCommanderId).refresh(), options.signal ?? this.signal, 1000);
+    } catch (error) {
+      return error instanceof Error && error.name === "AbortError" ? false : null;
+    }
+    const agent = refreshed?.agent;
+    if (!agent || agent.id !== rootCommanderId || agent.archivedAt || agent.status === "closed" ||
+        (agent.workspaceId ?? null) !== (options.workspaceId ?? root.workspaceId ?? null)) return false;
+    const currentServerId = swarmServerId(paseo, agent.id);
+    if (!currentServerId) return null;
+    return currentServerId === localServerId && resolveSessionIdentity(agent).isCommander &&
+      resolveEffectiveTeamConfig({ ...agent, settings: this.options.getSettings(), homeDir: this.options.homeDir }).enabled;
+  }
+
+  private async prepare(paseo: HostPaseoApi, context: DiscoveredRoot, options: SwarmRootReadOptions): Promise<PreparedRoot> {
+    const { root } = context;
     const fingerprint = context.teamSyncFingerprint ?? computeTeamSyncFingerprint(this.options.getSettings());
     const catalog: ProviderCatalogReadResult = await readToolCatalog(
       this.options.catalogCache, paseo, root.cwd ?? this.options.homeDir, { timeoutMs: 2000 },
     ).catch(() => ({ providers: [], fresh: false }));
-    // Listing and catalog reads can overlap a Root migration, archive or policy change.
-    const refreshed = await boundedRead(() => paseo.agents.ref(rootCommanderId).refresh(),
-      options.signal ?? this.signal, 1000).catch(() => null);
-    const agent = refreshed?.agent;
-    const current = !!agent && agent.id === rootCommanderId && !agent.archivedAt && agent.status !== "closed" &&
-      (agent.workspaceId ?? null) === (options.workspaceId ?? root.workspaceId ?? null) &&
-      swarmServerId(paseo, agent.id) === localServerId && resolveSessionIdentity(agent).isCommander &&
-      resolveEffectiveTeamConfig({ ...agent, settings: this.options.getSettings(), homeDir: this.options.homeDir }).enabled;
+    const current = await this.isCurrentCommander(paseo, context, options);
     return {
       context, catalog, current, workspaceId: options.workspaceId, configGeneration: generation(context, catalog, fingerprint),
-      ...this.prepareView(context, catalog, options.pendingWakeupAgentIds),
+      ...this.prepareView(paseo, context, catalog, options.pendingWakeupAgentIds),
     };
   }
 
   private prepareView(
-    context: LiveSwarmContext, read?: ProviderCatalogReadResult, pendingWakeups?: ReadonlySet<string>,
+    paseo: HostPaseoApi, context: LiveSwarmContext, read?: ProviderCatalogReadResult, pendingWakeups?: ReadonlySet<string>,
   ): Pick<PreparedRoot, "members" | "view"> {
     const { root, team, swarm, tree, localServerId, rootCommanderId } = context;
     const previous = this.views.get(rootKey(localServerId, rootCommanderId));
@@ -1013,7 +1465,8 @@ export class SwarmRuntimeService {
     return {
       members,
       view: {
-        localServerId, rootCommanderId, root, catalog, workspaceId: root.workspaceId ?? null,
+        paseo, localServerId, rootCommanderId, root, catalog, workspaceId: root.workspaceId ?? null,
+        scanSeq: context.scanSeq, registeredAt: this.registrationsFor(rootKey(localServerId, rootCommanderId)),
         roleCaps, totalCap, capacityKnown: swarm.active && !providerScopeLimited && totalCap !== null,
         agents: toSwarmCapacityAgents(tree), pendingWakeupAgentIds, watchdogAgents, liveAgentsById: new Map(),
         depthOverflowAgentIds: tree.depthOverflowAgentIds, providerScopeLimited,
@@ -1031,12 +1484,33 @@ export class SwarmRuntimeService {
     });
   }
 
+  private async reconcileDeadline(key: string, previous: RootView, expected: SwarmRootRuntimeState) {
+    const { paseo, localServerId, rootCommanderId, workspaceId } = previous;
+    const options = { workspaceId: workspaceId ?? undefined, signal: this.signal };
+    const context = await this.discover(paseo, { id: rootCommanderId }, options);
+    if (!context.ok || context.localServerId !== localServerId || context.rootCommanderId !== rootCommanderId ||
+        !await this.isCurrentCommander(paseo, context, options)) throw new Error("HOST_UNAVAILABLE");
+    await this.store.withRootLock(localServerId, rootCommanderId, async () => {
+      if (!this.enabled() || this.store.getState(localServerId, rootCommanderId) !== expected ||
+          context.scanSeq < (this.lastCommittedScanSeq.get(key) ?? 0)) throw new Error("VERSION_CONFLICT");
+      const { view } = this.prepareView(paseo, context);
+      view.liveAgentsById = verifiedLiveAgents(expected, context);
+      const saved = await this.reconcileLocked(expected, view);
+      if (!saved.ok) throw new Error(saved.code);
+      this.views.set(key, view);
+      this.lastCommittedScanSeq.set(key, context.scanSeq);
+    });
+  }
+
   private async reconcileLocked(state: SwarmRootRuntimeState, view: RootView): Promise<SwarmStoreResult> {
     if (state.corrupted) return { ok: true, state };
-    const ledger = reconcileLedger(state, view.liveAgentsById, Math.max(this.now(), state.updatedAtMs));
+    const nowMs = Math.max(this.now(), state.updatedAtMs);
+    const ledger = reconcileLedger(state, view, nowMs);
     const previous = state.reservations;
     if (ledger.some((ticket, index) => ticket !== previous[index])) {
-      return this.store.saveState(state, { reservations: ledger, markReconciled: true });
+      return this.store.saveState(state, {
+        reservations: ledger, markReconciled: true, shouldCommit: () => exitsStillValid(state, view, ledger, nowMs),
+      });
     }
     return this.store.markReconciled(state.serverId, state.rootCommanderId, state);
   }
@@ -1070,6 +1544,8 @@ export class SwarmRuntimeService {
     const validate = () => this.validateRoot(root, signal, operation === "plan");
     const result = await this.store.withRootLock(localServerId, rootCommanderId, async () => {
       if (root.context.scanSeq < (this.lastCommittedScanSeq.get(key) ?? 0)) return fail("VERSION_CONFLICT");
+      if (operation !== "plan" && operation?.resolution === "drop_task" &&
+          root.context.scanSeq < (this.lastBindingSeq.get(key) ?? 0)) return fail("VERSION_CONFLICT");
       const denied = validate();
       if (denied && denied.code !== "FORBIDDEN_ROLE") return denied;
       this.lastCommittedScanSeq.set(key, root.context.scanSeq);
@@ -1081,6 +1557,10 @@ export class SwarmRuntimeService {
       // Even a cold, expired active run can complete in one write.
       const command = operation === "plan" ? undefined : operation;
       const lifecycle = command?.action === "complete_run" || command?.action === "reset_corrupted";
+      if (command?.action === "events") {
+        const state = await this.store.ensureLoaded(localServerId, rootCommanderId, { readOnly: true });
+        return validate() ?? fn(state);
+      }
       const state = lifecycle || operation === "plan"
         ? await this.store.ensureLoaded(localServerId, rootCommanderId, { readOnly: !this.enabled() })
         : await this.loadRun(localServerId, rootCommanderId);
@@ -1092,7 +1572,8 @@ export class SwarmRuntimeService {
         return result;
       }
       // A plan must check the caller's receipt before any durable reconciliation.
-      if (operation === "plan" || !state || (command?.action === "resolve" && command.resolution === "reassign_task")) {
+      if (operation === "plan" || !state || command?.action === "send_back" ||
+          command?.resolution === "reassign_task" || command?.resolution === "drop_task") {
         return validate() ?? fn(state);
       }
       const loaded = await this.reconcileLocked(state, root.view);
@@ -1107,7 +1588,7 @@ export class SwarmRuntimeService {
       this.views.delete(key);
       // A member scan can discover a different Root than the initial caller.
       if (!this.inFlightScansByRoot.has(key)) this.lastCommittedScanSeq.delete(key);
-    } else if (this.enabled() && !readOnlyPlan) await this.watchdog.notifyRootActivity(key);
+    } else if (this.enabled() && !readOnlyPlan && (operation === "plan" || operation?.action !== "events")) await this.watchdog.notifyRootActivity(key);
     if (root.context.scanSeq < (this.lastCommittedScanSeq.get(key) ?? 0) && root.workspaceId) return fail("VERSION_CONFLICT");
     return result;
   }
@@ -1170,19 +1651,38 @@ export class SwarmRuntimeService {
     if (!context.swarm.active) return fail("SWARM_INACTIVE");
     const { localServerId, rootCommanderId, member } = context;
     const commander = member.depth === 0;
-    if (!commander && (input.newRun || input.resetCorrupted)) return fail("FORBIDDEN_ROLE");
+    if (!commander && (input.newRun || input.resetCorrupted || input.brief || input.briefApproval)) return fail("FORBIDDEN_ROLE");
     if (!commander && (member.depth > 1 || context.swarm.maxDepth === 1)) return fail("DEPTH_EXCEEDED");
     const root = await this.prepare(paseo, context, { signal });
-    return this.transact(root, signal, async current => {
+    const run = (lease?: WorkspaceClaimLease) => this.transact(root, signal, async current => {
+      if (!matchesRun(current, input)) return fail("VERSION_CONFLICT");
       if (current?.corrupted && !input.newRun && !input.resetCorrupted) return fail("SNAPSHOT_CORRUPTED");
       if (replayRunId && current?.board.runId !== replayRunId) return fail("VERSION_CONFLICT");
       const capabilities = this.options.getAgentCapabilities?.(member.agentId);
+      const start = !current || !!input.newRun || current.corrupted || current.board.status === "completed";
       if (current && !current.corrupted) {
         const actor = resolveActor(context, current, capabilities);
         if (!actor.bound || (!commander && !actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
         const prior = findSwarmOperation(current.board, actor.agentId, input.operationId);
         if (prior) return replayPlan(root.view, current, prior, input, Math.max(this.now(), current.updatedAtMs));
         if (replayRunId) return fail("VERSION_CONFLICT");
+      }
+      if (!commander && start) return fail("FORBIDDEN_ROLE");
+      // A completed run can implicitly start another, but its approval belongs to that run only.
+      const gate = checkSwarmBriefPlan(current?.board.brief, {
+        newRun: start, briefMode: current?.board.briefMode, briefApproval: input.briefApproval,
+      });
+      if (!gate.ok) {
+        // Persist an empty policy-bearing board before rejecting the first required request.
+        // Its revision stays zero for the subsequent set_brief. Never replace an active batch.
+        if (commander && input.briefApproval === "required" && current?.board.briefMode !== "required" && !current?.corrupted) {
+          const saved = await this.requireBrief(root, current);
+          if (!saved.ok) return saved;
+        }
+        return gate;
+      }
+      if (start && current?.board.returnedWorktrees?.length) return fail("INVALID_TRANSITION");
+      if (current && !current.corrupted) {
         const loaded = await this.reconcileLocked(current, root.view);
         if (!loaded.ok) return loaded;
         const denied = this.validateRoot(root, signal, true);
@@ -1192,8 +1692,6 @@ export class SwarmRuntimeService {
       if (context.swarm.providers.length && !root.catalog.fresh) return fail("CATALOG_STALE");
       if (root.view.providerScopeLimited) return fail("PROVIDER_SCOPE");
       if (input.resetCorrupted && !current?.corrupted) return fail("INVALID_TRANSITION");
-      const start = !current || input.newRun || current.corrupted || current.board.status === "completed";
-      if (!commander && start) return fail("FORBIDDEN_ROLE");
       const nowMs = Math.max(this.now(), current?.updatedAtMs ?? 0);
       if (start) {
         // Stage the first dispatch and the lifecycle change as one durable snapshot.
@@ -1209,11 +1707,14 @@ export class SwarmRuntimeService {
         if (!checked.ok) return checked;
         if (current && !current.corrupted && current.board.status !== "completed" &&
             current.board.tasks.some(activeTask)) return fail("INVALID_TRANSITION");
-        const created = await this.store.getOrCreateRun(localServerId, rootCommanderId, root.configGeneration, {
+        const create = () => this.store.getOrCreateRun(localServerId, rootCommanderId, root.configGeneration, {
           newRun: input.newRun || input.resetCorrupted,
           initial: { board: checked.board, reservations: [...checked.reservations] },
         });
-        return created.ok ? checked.result : created;
+        const created = lease ? await lease.commit(claimRoot({
+          serverId: localServerId, rootCommanderId, board: checked.board, reservations: [...checked.reservations],
+        }), create) : await create();
+        return created.ok ? { ...checked.result, ...journalPosition(created.state) } : created;
       }
       if (!current) return fail("ROOT_NOT_FOUND");
       // A Lead's native tool capabilities may have changed during reconciliation.
@@ -1221,15 +1722,26 @@ export class SwarmRuntimeService {
       if (!actor.bound || (!commander && !actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
       const staged = stagePlan(root, current, actor, input, nowMs);
       if (!staged.ok) return staged;
-      const saved = await this.store.saveState(current, { board: staged.board, reservations: staged.reservations });
-      return saved.ok ? staged.result : saved;
+      const base = current;
+      const save = () => this.store.saveState(base, {
+        board: staged.board, reservations: staged.reservations, context: { actorAgentId: actor.agentId, actorRoleId: actor.roleId },
+      });
+      const saved = lease ? await lease.commit(claimRoot({
+        ...base, board: staged.board, reservations: [...staged.reservations],
+      }), save) : await save();
+      return saved.ok ? { ...staged.result, ...journalPosition(saved.state) } : saved;
     }, "plan");
+    const writes = input.tasks?.some(task => task.writePaths?.length && task.isolation !== "worktree") ||
+      (input.fanout?.writePaths?.length && input.fanout.isolation !== "worktree");
+    const workspaceId = member.workspaceId ?? context.root.workspaceId;
+    if (writes && !workspaceId) return fail("CLAIM_INDEX_UNAVAILABLE");
+    return this.withClaimLocks(paseo, localServerId, rootCommanderId, writes ? [workspaceId!] : [], run);
   }
 
   // Store lifecycle transitions use internal operation IDs. Reserve the zero
   // length fingerprint namespace (ordinary board commands always have JSON)
   // for caller retries of these two commands across a process restart.
-  private async lifecycle(root: PreparedRoot, state: SwarmRootRuntimeState, input: SwarmBoardInput) {
+  private async lifecycle(root: PreparedRoot, state: SwarmRootRuntimeState, input: SwarmBoardInput, lease?: WorkspaceClaimLease) {
     const { serverId, rootCommanderId } = state;
     if (root.context.member.depth !== 0) return fail("FORBIDDEN_ROLE");
     const reset = input.action === "reset_corrupted";
@@ -1241,9 +1753,12 @@ export class SwarmRuntimeService {
     if (!prior && input.expectedVersion !== state.board.revision) return fail("VERSION_CONFLICT");
     const receipt = { operationId, fingerprint };
     if (!reset && !prior && state.board.status === "completed") return fail("RUN_DRAINING");
-    const committed = reset
-      ? await this.store.resetCorruptedRoot(serverId, rootCommanderId, root.configGeneration, receipt)
-      : await this.store.completeRun(serverId, rootCommanderId, prior ? undefined : receipt);
+    const save = () => reset
+      ? this.store.resetCorruptedRoot(serverId, rootCommanderId, root.configGeneration, receipt)
+      : this.store.completeRun(serverId, rootCommanderId, prior ? undefined : receipt);
+    const committed = lease ? await lease.commit({
+      serverId, rootCommanderId, board: { status: "completed", tasks: [] },
+    }, save) : await save();
     return committed.ok ? boardResult(committed.state.board, !!prior) : committed;
   }
 
@@ -1253,41 +1768,172 @@ export class SwarmRuntimeService {
     return this.trackScan(swarmServerId(paseo, caller.id), caller.id, () => this.boardAction(paseo, caller, parsed.data, signal));
   }
 
+  private async requireBrief(root: PreparedRoot, state: SwarmRootRuntimeState | null) {
+    if (state && state.board.status !== "completed") {
+      if (state.board.status !== "active" || state.board.tasks.length) return fail("BRIEF_FROZEN");
+      return this.store.saveState(state, { board: { ...state.board, briefMode: "required" } });
+    }
+    const { localServerId: serverId, rootCommanderId } = root.context;
+    const draft = createSwarmBoard({
+      serverId, rootCommanderId, runId: randomUUID(), generation: (state?.runGeneration ?? 0) + 1,
+      nowMs: Math.max(this.now(), state?.updatedAtMs ?? 0), briefMode: "required",
+    });
+    if (!draft.ok) return draft;
+    return this.store.getOrCreateRun(serverId, rootCommanderId, root.configGeneration, {
+      initial: { board: draft.board, reservations: state?.reservations.filter(ticket => ticket.status === "bound") ?? [] },
+    });
+  }
+
+  private async createBrief(root: PreparedRoot, input: SwarmBoardInput, previous: SwarmRootRuntimeState | null) {
+    const { context, configGeneration } = root;
+    if (context.member.depth !== 0) return fail("FORBIDDEN_ROLE");
+    const { localServerId: serverId, rootCommanderId } = context;
+    const nowMs = Math.max(this.now(), previous?.updatedAtMs ?? 0);
+    const generation = (previous?.runGeneration ?? 0) + 1;
+    const draft = createSwarmBoard({
+      serverId, rootCommanderId, runId: randomUUID(), generation, nowMs, briefMode: previous?.board.briefMode ?? "auto",
+    });
+    if (!draft.ok) return draft;
+    const actor = buildSwarmActorFromContext(context, draft.board);
+    const result = setSwarmBrief(draft.board, {
+      actor, operationId: input.operationId!, expectedVersion: input.expectedVersion!, nowMs, ...briefFields(input)!,
+    });
+    if (!result.ok) return result;
+    const created = await this.store.getOrCreateRun(serverId, rootCommanderId, configGeneration, {
+      initial: { board: result.board, reservations: [] },
+    });
+    return created.ok ? {
+      ...boardResult(result.board, false), ...journalPosition(created.state), brief: summarizeSwarmBrief(result.board.brief!),
+    } : created;
+  }
+
+  private async changeFiles(
+    state: SwarmRootRuntimeState, context: LiveSwarmContext, actor: SwarmActor, input: SwarmBoardInput,
+    lease: WorkspaceClaimLease, nowMs: number,
+  ) {
+    const { serverId, rootCommanderId, board } = state;
+    const { workspaceId, markers } = context.member;
+    if (!workspaceId || markers.taskId !== input.taskId || actor.agentId === rootCommanderId) return fail("FORBIDDEN_ROLE");
+    const target = {
+      actor, operationId: input.operationId!, nowMs, taskId: input.taskId!,
+      paths: input.paths!, attempt: input.attempt!, expectedVersion: input.expectedVersion!,
+    };
+    const scope = { ...lease.claimContext(workspaceId), taskWorkspaces: taskWorkspaces(context, state) };
+    if (input.action === "release_files") return releaseSwarmFiles(board, target, scope);
+    try {
+      scope.pathTypes = await lease.pathTypes(workspaceId, target.paths);
+    } catch {
+      return fail("INVALID_CLAIM_PATH");
+    }
+    const key = rootKey(serverId, rootCommanderId);
+    const { result, cache, replayed } = claimSwarmFilesWithReplay(board, target, scope, this.conflictCache.get(key));
+    if (result.ok || !result.conflicts) return result;
+    if (replayed) return { ...result, ...this.conflictAudits.get(result.conflicts) };
+    // An external holder deliberately omits the path. Record only our own matching request.
+    const conflict = result.conflicts[0];
+    const path = "requestedPath" in conflict ? conflict.requestedPath
+      : target.paths.find(path => findSwarmFileConflicts(board, target.taskId, [path], scope).length);
+    const saved = await this.store.saveState(state, {
+      context: {
+        actorAgentId: actor.agentId, actorRoleId: actor.roleId,
+        explicitEvents: [{
+          kind: "file_conflict", taskId: target.taskId, attempt: target.attempt,
+          path,
+          summary: "文件已被认领",
+        }],
+      },
+    }).catch(() => null);
+    const audit = saved?.ok ? { eventSeq: saved.state.journal?.seq ?? 0 }
+      : { hint: "文件认领冲突，日志写入失败。请重新读取黑板后使用新的 operationId 重试。" };
+    this.conflictCache.set(key, cache);
+    this.conflictAudits.set(result.conflicts, audit);
+    return { ...result, ...audit };
+  }
+
   private async boardAction(paseo: HostPaseoApi, caller: SwarmCaller, input: SwarmBoardInput, signal?: AbortSignal) {
     const context = await this.discover(paseo, caller, { signal });
     if (!context.ok) return context;
     const root = await this.prepare(paseo, context, { signal });
-    return this.transact(root, signal, async state => {
-      const integration = input.action === "resolve" && (input.resolution === "set_integration_status" ||
-        (!input.resolution && !input.contractKey && !!input.integrationStatus));
-      if (state && (input.action === "complete_run" || (input.action === "reset_corrupted" && this.enabled()))) {
-        return this.lifecycle(root, state, input);
+    const { action, resolution } = input;
+    const files = action === "claim_files" || action === "release_files";
+    const run = (lease?: WorkspaceClaimLease) => this.transact(root, signal, async state => {
+      if (!matchesRun(state, input)) return fail("VERSION_CONFLICT");
+      const integration = action === "resolve" && (resolution === "set_integration_status" ||
+        resolution === "drop_task" || resolution === "settle_returned_worktree" ||
+        (!resolution && !input.contractKey && !!input.integrationStatus));
+      if (state && (action === "complete_run" || (action === "reset_corrupted" && this.enabled()))) {
+        return this.lifecycle(root, state, input, lease);
       }
       if (state?.board.status === "draining") {
-        if (!integration && input.action !== "read" && input.action !== "update") {
+        if (!integration && action !== "read" && action !== "events" && action !== "update" && action !== "release_files") {
           return fail(this.enabled() ? "RUN_DRAINING" : "SWARM_INACTIVE");
         }
       } else if (!this.enabled()) return fail("SWARM_INACTIVE");
+      if (action === "set_brief" && (!state || state.board.status === "completed")) return this.createBrief(root, input, state);
       if (!state) return fail("ROOT_NOT_FOUND");
       if (state.corrupted) return fail("SNAPSHOT_CORRUPTED");
       const actor = resolveActor(context, state, this.options.getAgentCapabilities?.(caller.id));
       if (!actor.bound) return fail("FORBIDDEN_ROLE");
-      if (input.action === "read") return readBoard(context, state.board, actor, input);
-      const result = boardWrite(context, state.board, actor, input, Math.max(this.now(), state.updatedAtMs));
+      if (action === "read") return readBoard(context, state, actor, input);
+      if (action === "events") return readEvents(context, state, actor, input);
+      const nowMs = Math.max(this.now(), state.updatedAtMs);
+      const result = files && lease ? await this.changeFiles(state, context, actor, input, lease, nowMs)
+        : boardWrite(root, state, actor, input, nowMs);
       if (!result.ok) return result;
+      let committed = state;
       if (!result.replayed) {
-        const reservations = input.action === "resolve" && input.resolution === "reassign_task"
-          ? retireSwarmReservationsForTask(state.reservations, {
-            taskId: input.taskId!, nowMs: result.board.updatedAtMs, reason: "reassigned",
-          }) : state.reservations;
-        const saved = await this.store.saveState(state, { board: result.board, reservations });
+        const reservations = "reservations" in result && Array.isArray(result.reservations) ? result.reservations : state.reservations;
+        const save = () => this.store.saveState(state, {
+          board: result.board, reservations,
+          shouldCommit: resolution === "drop_task" ? () => exitsStillValid(state, root.view, reservations, nowMs) : undefined,
+          context: { action, actorAgentId: actor.agentId, actorRoleId: actor.roleId },
+        });
+        const saved = lease ? await lease.commit(claimRoot({
+          ...state, board: result.board, reservations: [...reservations],
+        }), save) : await save();
         if (!saved.ok) return saved;
+        committed = saved.state;
       }
-      const { taskId, taskVersion, messageId, contractKey, contractVersion, attempt, deduplicated } = result.receipt;
+      const { taskId, taskVersion, messageId, contractKey, contractVersion, attempt, deduplicated, dropped,
+        claimedPaths, alreadyHeldPaths, releasedPaths, returnedBy, reviewedBy, feedback } = result.receipt;
       return {
-        ...boardResult(result.board, result.replayed), taskId, taskVersion, messageId, contractKey, contractVersion, attempt, deduplicated,
+        ...boardResult(result.board, result.replayed), eventSeq: committed.journal?.seq ?? 0, taskId, taskVersion, attempt,
+        ...(action === "send_back" && { taskStatus: "pending" as const, returnedBy, reviewedBy, feedback }),
+        ...(action === "set_brief" && { brief: summarizeSwarmBrief(result.board.brief!) }),
+        ...(files ? { claimedPaths, alreadyHeldPaths, releasedPaths } : { messageId, contractKey, contractVersion, deduplicated, dropped }),
       };
     }, input);
+    if (files && (!context.member.workspaceId || context.member.markers.taskId !== input.taskId)) return fail("FORBIDDEN_ROLE");
+    const terminal = action === "update" && (input.status === "done" || input.status === "failed");
+    const settle = action === "send_back" || action === "complete_run" || resolution === "drop_task" || resolution === "reassign_task";
+    if (!files && !terminal && !settle) return run();
+    return this.withClaimLocks(paseo, context.localServerId, context.rootCommanderId,
+      files ? [context.member.workspaceId!] : [], run);
+  }
+
+  async decideBrief(paseo: HostPaseoApi, input: SwarmBriefDecisionInput, signal?: AbortSignal) {
+    const { rootCommanderId, workspaceId, operationId, expectedVersion, briefVersion, decision } = input;
+    const context = await this.discover(paseo, { id: rootCommanderId }, { workspaceId, signal });
+    if (!context.ok || context.rootCommanderId !== rootCommanderId || context.member.depth !== 0) return fail("FORBIDDEN_ROLE");
+    const root = await this.prepare(paseo, context, { workspaceId, signal });
+    return this.transact(root, signal, async state => {
+      if (!state || !matchesRun(state, input)) return fail("VERSION_CONFLICT");
+      if (!this.enabled()) return fail("SWARM_INACTIVE");
+      const actor = resolveActor(context, state);
+      const result = decideSwarmBrief(state.board, {
+        actor, operationId, expectedVersion, briefVersion, decision, nowMs: Math.max(state.updatedAtMs, this.now()),
+      });
+      if (!result.ok) return result;
+      const saved = result.replayed ? { ok: true as const, state } : await this.store.saveState(state, {
+        board: result.board, context: { action: "decide_brief", actorAgentId: rootCommanderId, actorRoleId: actor.roleId },
+        shouldCommit: () => !signal?.aborted && this.enabled(),
+      });
+      if (!saved.ok) return saved;
+      return {
+        ok: true as const, boardStatus: result.board.status, revision: result.board.revision, eventSeq: saved.state.journal?.seq ?? 0,
+        brief: result.board.brief ? summarizeSwarmBrief(result.board.brief) : null,
+      };
+    });
   }
 
   async getWorkspaceBoardSnapshot(paseo: HostPaseoApi, rootCommanderId: string, options: SwarmRootReadOptions = {}) {
@@ -1304,25 +1950,53 @@ export class SwarmRuntimeService {
     const root = await this.prepare(paseo, context, options);
     const result = await this.transact(root, options.signal, state => state ? { ok: true as const, state } : null);
     if (!result?.ok) return null;
-    const { state } = result;
+    // A watchdog edge can commit immediately after the business snapshot.
+    const latest = this.store.getState(localServerId, rootCommanderId);
+    const state = latest?.board.runId === result.state.board.runId && latest.board.revision === result.state.board.revision
+      ? latest : result.state;
     const { board } = state;
     const nowMs = this.now();
     const counts: WorkspaceSwarmBoardCounts = {
       total: board.tasks.length, pending: 0, claimed: 0, inProgress: 0, blocked: 0, done: 0, failed: 0, cancelled: 0,
     };
     const workspaces = taskWorkspaces(context, state);
+    const waitingRefs = createSwarmWaitingRefResolver(board.tasks, board.contracts);
+    const claimCounts = new Map<string, number>();
+    const isolation = new Map(board.tasks.map(task => [task.taskId, task.isolation]));
+    for (const claim of board.fileClaims ?? []) claimCounts.set(claim.taskId, (claimCounts.get(claim.taskId) ?? 0) + 1);
     const tasks = board.tasks.map(task => {
       counts[task.status === "in_progress" ? "inProgress" : task.status]++;
-      const owner = task.ownerAgentId && context.agentsById.get(task.ownerAgentId);
-      return taskSummary(task, (owner && owner.workspaceId) || workspaces.get(task.taskId) || task.workspaceId);
+      const owner = task.ownerAgentId && root.view.liveAgentsById.get(task.ownerAgentId);
+      const ownerWorkspaceId = (owner && owner.workspaceId) || null;
+      const review = task.reviewHistory?.at(-1);
+      return {
+        ...taskSummary(task, ownerWorkspaceId ?? workspaces.get(task.taskId) ?? task.workspaceId),
+        waitingRefs: waitingRefs(task.waitingOn, task.taskId), attempt: task.attempt,
+        blockerSummary: task.blocker ? publicSummary(task.blocker) : null,
+        needsContractReview: task.needsContractReview, ownerWorkspaceId, ownerNavigable: !!ownerWorkspaceId && !ownerExited(context, task),
+        claimCount: claimCounts.get(task.taskId) ?? 0,
+        reviewSummary: review ? {
+          returnedBy: review.returnedBy, reviewedBy: review.reviewedBy, feedback: publicSummary(review.feedback),
+          attempt: review.attempt, returnedAtMs: review.returnedAtMs,
+        } : null,
+      };
     });
+    const contracts = board.contracts.slice(-64).map(contract => ({
+      contractKey: contract.contractKey, version: contract.version, status: contract.status, summary: publicSummary(contract.title),
+      taskId: contract.taskId ?? null, breaking: contract.breaking, updatedAtMs: contract.updatedAtMs,
+    }));
+    const fileClaims = (board.fileClaims ?? []).slice(-128).map(claim => ({
+      path: claim.path, taskId: claim.taskId, ownerAgentId: claim.ownerAgentId, ownerRoleId: claim.roleId,
+      isolation: isolation.get(claim.taskId), workspaceId: claim.workspaceId, claimedAtMs: claim.claimedAtMs,
+    }));
     const recentMessages = board.messages.slice(-50).map(message => ({
       messageId: message.messageId, kind: message.kind, fromAgentId: message.authorAgentId,
       fromRoleId: message.authorRoleId, toAgentId: message.toAgentIds[0] ?? null, toRoleId: message.toRoleIds[0] ?? null,
       taskId: message.taskId ?? null, body: sanitizeSwarmText(message.body, 300), createdAtMs: message.createdAtMs,
     }));
     const summary = WorkspaceSwarmBoardSummarySchema.parse({
-      snapshotUpdatedAtMs: nowMs,
+      snapshotUpdatedAtMs: nowMs, contracts, fileClaims, ...journalPosition(state),
+      brief: board.brief ? summarizeSwarmBrief(board.brief) : null,
       runId: board.runId, generation: board.generation, status: board.status, revision: board.revision,
       maxDepth: swarm.maxDepth, authoritativeCapacity: computeSwarmAuthoritativeCapacity(capacityInput(root.view, state, nowMs)),
       counts, tasks, recentMessages, watchdog: this.evaluate(state, root.view, nowMs),
@@ -1341,6 +2015,40 @@ export class SwarmRuntimeService {
 
   async getWorkspaceBoardSummary(paseo: HostPaseoApi, rootCommanderId: string, options: SwarmRootReadOptions = {}) {
     return (await this.getWorkspaceBoardSnapshot(paseo, rootCommanderId, options))?.summary ?? null;
+  }
+
+  async eventPage(paseo: HostPaseoApi, input: SwarmEventsInput, signal?: AbortSignal) {
+    const { rootCommanderId, workspaceId, runId, generation, ...query } = input;
+    const context = await this.discover(paseo, { id: rootCommanderId }, { signal, workspaceId });
+    if (!context.ok || context.rootCommanderId !== rootCommanderId || context.member.depth !== 0) return null;
+    const state = await this.store.ensureLoaded(context.localServerId, rootCommanderId, { readOnly: true });
+    if (!state || state.corrupted || !matchesRun(state, input)) return null;
+    if (!await this.isCurrentCommander(paseo, context, { workspaceId, signal }) || !this.isReady() || signal?.aborted) return null;
+    return readSwarmEvents(state, query);
+  }
+
+  async changes(paseo: HostPaseoApi, input: SwarmChangesInput, signal?: AbortSignal) {
+    const { rootCommanderId, workspaceId, afterSeq, limit } = input;
+    const snapshot = await this.getWorkspaceBoardSnapshot(paseo, rootCommanderId, { workspaceId, signal });
+    if (!snapshot || snapshot.state.corrupted || !matchesRun(snapshot.state, input)) return null;
+    const { nextBeforeSeq, ...page } = readSwarmEvents(snapshot.state, { afterSeq, limit });
+    const { sections, ids } = changedFields(page.events);
+    const { tasks, counts, contracts, fileClaims, recentMessages, authoritativeCapacity, watchdog, brief } = snapshot.summary;
+    return {
+      ...page, changedSections: [...sections], tasks: tasks.filter(task => ids.has(task.taskId)),
+      counts, contracts, fileClaims, recentMessages, authoritativeCapacity, watchdog, brief,
+    };
+  }
+
+  badgeRuns(serverId: string) {
+    return this.store.listLoadedRoots().filter(state => state.serverId === serverId && !state.corrupted).map(state => {
+      const watchdog = this.watchdog.getSummary(rootKey(serverId, state.rootCommanderId));
+      return {
+        rootCommanderId: state.rootCommanderId, status: state.board.status,
+        blockedTasks: state.board.tasks.filter(task => task.status === "blocked").length,
+        warnings: watchdog?.warningCount ?? 0, errors: (watchdog?.errorCount ?? 0) + Number(state.board.brief?.status === "pending"),
+      };
+    });
   }
 
   async getRosterSwarmProgress(paseo: HostPaseoApi, rootCommanderId: string, options: SwarmRootReadOptions = {}) {
@@ -1375,15 +2083,16 @@ export class SwarmRuntimeService {
         ...view?.pendingWakeupAgentIds ?? [], ...this.options.getPendingWakeupAgentIds?.(serverId, rootCommanderId) ?? [],
       ]),
     });
+    for (const claim of state.board.fileClaims ?? []) protectedIds.add(claim.ownerAgentId);
+    for (const tree of state.board.returnedWorktrees ?? []) protectedIds.add(tree.ownerAgentId);
     for (const task of state.board.tasks) {
-      if (task.ownerAgentId && (activeTask(task) || (task.isolation === "worktree" && task.integrationStatus !== "merged"))) {
+      if (task.ownerAgentId && (activeTask(task) || (task.isolation === "worktree" && task.integrationStatus !== "merged" && !task.dropped))) {
         protectedIds.add(task.ownerAgentId);
       }
     }
-    if (!state.reconciled) {
-      for (const ticket of state.reservations) {
-        if (ticket.status === "bound" && ticket.boundAgentId) protectedIds.add(ticket.boundAgentId);
-      }
+    for (const ticket of state.reservations) {
+      if (ticket.status === "bound" && ticket.boundAgentId &&
+          (!state.reconciled || !view || registrationPending(view, ticket, this.now()))) protectedIds.add(ticket.boundAgentId);
     }
     for (const warning of this.watchdog.getSummary(key)?.warnings ?? []) {
       if (warning.agentId) protectedIds.add(warning.agentId);
@@ -1416,6 +2125,14 @@ export class SwarmRuntimeService {
   }
 
   onAgentCreated(paseo: HostPaseoApi, agent: SwarmCaller) {
+    // Record create.after synchronously so a scan already awaiting the host cannot prove exit.
+    const serverId = swarmServerId(paseo, agent.id);
+    if (serverId && !this.disposed && !agent.background) {
+      const observed = new Set([agent.id]);
+      for (const state of this.store.listLoadedRoots()) {
+        if (state.serverId === serverId) this.observeRegistrations(state, observed);
+      }
+    }
     return this.refreshAgent(paseo, agent, false);
   }
 
@@ -1515,6 +2232,7 @@ export class SwarmRuntimeService {
           if (settings.enabled && resolveSwarmModeState(settings.swarmMode, this.now()).active &&
               (!view || resolveEffectiveTeamConfig({ ...view.root, settings, homeDir: this.options.homeDir }).enabled)) return;
           this.watchdog.removeRoot(key);
+          if (!checkSwarmBriefPlan(state.board.brief, state.board).ok) return;
           const result = await this.store.markDraining(serverId, rootCommanderId);
           if (!result.ok) throw new Error(result.code);
           this.emit(result.state, "reset");
@@ -1524,6 +2242,54 @@ export class SwarmRuntimeService {
         if (!this.disposed) console.warn("Swarm settings reconciliation failed for one Root.");
       }
     }));
+  }
+
+  // A handshake is private to its subscriber. It must not advance the shared publication cursor.
+  async subscriptionSync(
+    paseo: HostPaseoApi, serverId: string, workspaceId: string, rootCommanderId: string, signal: AbortSignal,
+  ): Promise<SubscriptionSyncResult> {
+    const stopped = () => signal.aborted || !this.isReady();
+    const readFailure = (error: unknown): SubscriptionSyncResult => {
+      if (stopped() || error instanceof InvalidSwarmSnapshotError ||
+          (error instanceof Error && error.name === "AbortError")) return { kind: "none" };
+      return { kind: "retryable" };
+    };
+    try {
+      const context = await this.discover(paseo, { id: rootCommanderId }, { workspaceId, signal });
+      if (stopped()) return { kind: "none" };
+      if (!context.ok) return context.code === "HOST_UNAVAILABLE" ? { kind: "retryable" } : { kind: "none" };
+      if (context.localServerId !== serverId || context.rootCommanderId !== rootCommanderId) return { kind: "none" };
+      const root = await this.prepare(paseo, context, { workspaceId, signal });
+      if (stopped() || root.current === false) return { kind: "none" };
+      if (root.current === null) return { kind: "retryable" };
+      return await this.store.withRootLock<SubscriptionSyncResult>(serverId, rootCommanderId, async () => {
+        const state = await this.store.ensureLoaded(serverId, rootCommanderId, { readOnly: true });
+        if (this.validateRoot(root, signal)) return { kind: "none" };
+        const currentServerId = swarmServerId(paseo, rootCommanderId);
+        if (!currentServerId) return { kind: "retryable" };
+        if (currentServerId !== serverId) return { kind: "none" };
+        const nowMs = this.now();
+        const key = rootKey(serverId, rootCommanderId);
+        const latest = this.views.get(key);
+        if (latest && latest.workspaceId !== workspaceId) return { kind: "none" };
+        const view = latest && context.scanSeq < (this.lastCommittedScanSeq.get(key) ?? 0) ? latest : root.view;
+        if (state && view === root.view) view.liveAgentsById = verifiedLiveAgents(state, context);
+        const projected = state && !state.corrupted ? projectReconciledState(state, view, nowMs) : state;
+        const capacity = projected && computeSwarmAuthoritativeCapacity(capacityInput(view, projected, nowMs));
+        const watchdog = projected && this.evaluate(projected, view, nowMs);
+        const event = swarmUpdatesEventSchema.parse({
+          reason: "sync", rootCommanderId, runId: state?.board.runId ?? null, generation: state?.board.generation ?? 0,
+          revision: state?.board.revision ?? 0, status: state?.board.status ?? null,
+          ...(state ? journalPosition(state) : { eventSeq: 0, evictedThroughSeq: 0 }),
+          warningCount: watchdog?.warningCount ?? 0, errorCount: watchdog?.errorCount ?? 0,
+          totalAvailableSlots: capacity?.totalAvailableSlots ?? 0, totalReserved: capacity?.totalReserved ?? 0,
+          updatedAtMs: Math.max(nowMs, state?.updatedAtMs ?? 0),
+        });
+        return { kind: "event", event };
+      });
+    } catch (error) {
+      return readFailure(error);
+    }
   }
 
   subscribeUpdates(filter: UpdateFilter, listener: UpdateListener): () => void {
@@ -1541,7 +2307,15 @@ export class SwarmRuntimeService {
     const watchdog = this.watchdog.getSummary(key);
     const nowMs = this.now();
     const capacity = view && computeSwarmAuthoritativeCapacity(capacityInput(view, state, nowMs));
+    const { eventSeq, evictedThroughSeq } = journalPosition(state);
+    const since = this.publishedSeq.get(key) ?? 0;
+    const { sections, ids } = changedFields((state.journal?.events ?? []).filter(event => event.seq > since));
+    if (reason === "watchdog") sections.add("watchdog");
+    if (reason === "capacity") sections.add("capacity");
+    this.publishedSeq.set(key, eventSeq);
     const event = swarmUpdatesEventSchema.parse({
+      eventSeq, evictedThroughSeq, changedTaskIds: [...ids].slice(0, 32), changedSections: [...sections],
+      requiresFullRefresh: since < evictedThroughSeq || ids.size > 32 || reason === "lifecycle" || reason === "reset",
       rootCommanderId, runId: board.runId, generation: board.generation, revision: board.revision, status: board.status,
       reason, warningCount: watchdog?.warningCount ?? 0, errorCount: watchdog?.errorCount ?? 0,
       totalAvailableSlots: capacity?.totalAvailableSlots ?? 0, totalReserved: capacity?.totalReserved ?? 0,
@@ -1565,14 +2339,38 @@ export class SwarmRuntimeService {
   }
 
   async pruneExpired(nowMs = this.now(), limit?: number) {
-    const removed = await this.store.pruneExpiredSnapshots(nowMs, limit);
+    const removed = await this.store.pruneExpiredSnapshots(nowMs, limit, async ({ serverId, rootCommanderId }, remove) => {
+      const coordinator = this.coordinators.get(serverId);
+      if (coordinator) {
+        // The coordinator includes every current key held by this Root, even if its workspace was removed.
+        return coordinator.withWorkspaceLocks({ serverId, rootCommanderId, workspaceIds: [] }, lease =>
+          lease.commit({ serverId, rootCommanderId, board: { status: "completed", tasks: [] } }, remove));
+      }
+      // A first index build racing a cold sweep must observe the post-unlink snapshot.
+      const pending = remove();
+      this.coldPrunes.set(serverId, pending);
+      try {
+        await pending;
+      } finally {
+        this.coldPrunes.delete(serverId);
+      }
+    });
     for (const [key, view] of this.views) {
       if (!this.store.getState(view.localServerId, view.rootCommanderId)) {
         this.watchdog.removeRoot(key);
+        this.conflictCache.delete(key);
+        this.publishedSeq.delete(key);
+        this.warningEdges.delete(key);
         this.views.delete(key);
       }
     }
     const loadedKeys = new Set(this.store.listLoadedRoots().map(state => rootKey(state.serverId, state.rootCommanderId)));
+    for (const key of this.registrations.keys()) {
+      if (!loadedKeys.has(key)) this.registrations.delete(key);
+    }
+    for (const key of this.lastBindingSeq.keys()) {
+      if (!loadedKeys.has(key)) this.lastBindingSeq.delete(key);
+    }
     for (const key of this.lastCommittedScanSeq.keys()) {
       if (!loadedKeys.has(key) && !this.views.has(key) && !this.inFlightScansByRoot.has(key)) {
         this.lastCommittedScanSeq.delete(key);
@@ -1581,8 +2379,9 @@ export class SwarmRuntimeService {
     return removed;
   }
 
-  flush() {
-    return this.store.flush();
+  async flush() {
+    await this.watchdog.flush();
+    await this.store.flush();
   }
 
   async dispose() {
@@ -1595,7 +2394,13 @@ export class SwarmRuntimeService {
     await this.store.dispose();
     this.views.clear();
     this.lastCommittedScanSeq.clear();
+    this.lastBindingSeq.clear();
+    this.registrations.clear();
     this.inFlightScansByRoot.clear();
+    this.warningEdges.clear();
+    this.publishedSeq.clear();
+    this.conflictCache.clear();
+    this.coordinators.clear();
   }
 }
 

@@ -30,10 +30,12 @@ import type {
 } from "../shared/roster-timeline.ts";
 import type { SessionTitleManagementStatus } from "../shared/session-title.ts";
 import {
+  DEFAULT_TEAM_SETTINGS,
   getMemberMaxConcurrency,
   LABEL_KEYS,
   MAX_MEMBER_CONCURRENCY,
   METADATA_KEYS,
+  teamSettingsSchema,
   type MemberModelSpec,
   type TeamMember,
   type TeamSettingsValues,
@@ -4195,6 +4197,7 @@ export interface SwarmUpdatesSubscriptionGateInput {
   readonly confirmedScopedTeamDisabled?: boolean | null;
   readonly confirmedSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
   readonly nowMs?: number;
+  readonly boardStatus?: WorkspaceSwarmBoardSummary["status"] | null;
   readonly swarmBoardStatus?: WorkspaceSwarmBoardSummary["status"] | null;
   readonly hasActiveSwarmBoard?: boolean;
 }
@@ -4223,7 +4226,9 @@ export function shouldSubscribeSwarmUpdates(
           input.nowMs ?? Date.now(),
         ).active
       : input.swarmActive === true;
-  if (!effectiveSwarmActive) {
+  const boardNeedsLiveUpdates =
+    input.boardStatus === "active" || input.boardStatus === "draining";
+  if (!effectiveSwarmActive && !boardNeedsLiveUpdates) {
     return false;
   }
   if (
@@ -4233,6 +4238,293 @@ export function shouldSubscribeSwarmUpdates(
     return false;
   }
   return true;
+}
+
+export const SWARM_SCROLL_RECONCILE_WINDOW_MS = 600;
+export const SWARM_SCROLL_TOP_PADDING_PX = 12;
+
+export interface SwarmScrollReconciler {
+  onOuterLayout(nextOuterY: number): number | null;
+  jumpToRelativeOffset(relativeY: number): number;
+  cancel(): void;
+  getOuterY(): number;
+  hasPending(): boolean;
+}
+
+/**
+ * Reconciles out-of-order `onLayout` updates between an inner Swarm task list
+ * and its outer section container inside `TeamPanel`'s `ScrollView`.
+ *
+ * When a task jump is consumed using a stale outer Y (e.g. `300`) and the outer
+ * `<View onLayout>` arrives immediately afterwards with the updated Y (`550`),
+ * `onOuterLayout` returns the corrected target scroll offset (`Math.max(0, nextOuterY + relativeY - 12)`).
+ * Bounded by a single-shot `setTimeout` window and cancelled on manual scroll,
+ * subsequent jump, or unmount (no periodic polling timers).
+ */
+export function createSwarmScrollReconciler(options?: {
+  readonly windowMs?: number;
+  readonly topPaddingPx?: number;
+  readonly setTimer?: (
+    fn: () => void,
+    ms: number,
+  ) => ReturnType<typeof setTimeout>;
+  readonly clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+}): SwarmScrollReconciler {
+  const windowMs = Math.max(
+    0,
+    Math.trunc(options?.windowMs ?? SWARM_SCROLL_RECONCILE_WINDOW_MS),
+  );
+  const topPaddingPx = options?.topPaddingPx ?? SWARM_SCROLL_TOP_PADDING_PX;
+  const scheduleTimer =
+    options?.setTimer ?? ((fn, ms) => globalThis.setTimeout(fn, ms));
+  const cancelTimer =
+    options?.clearTimer ?? ((handle) => globalThis.clearTimeout(handle));
+
+  let outerY = 0;
+  let pending: { readonly relativeY: number; appliedOuterY: number } | null =
+    null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearPendingTimer = () => {
+    if (timer !== null) {
+      cancelTimer(timer);
+      timer = null;
+    }
+  };
+
+  const cancel = () => {
+    clearPendingTimer();
+    pending = null;
+  };
+
+  return {
+    onOuterLayout(nextOuterY: number): number | null {
+      outerY = nextOuterY;
+      if (!pending || nextOuterY === pending.appliedOuterY) {
+        return null;
+      }
+      pending.appliedOuterY = nextOuterY;
+      return Math.max(0, nextOuterY + pending.relativeY - topPaddingPx);
+    },
+    jumpToRelativeOffset(relativeY: number): number {
+      clearPendingTimer();
+      const appliedOuterY = outerY;
+      pending = { relativeY, appliedOuterY };
+      timer = scheduleTimer(() => {
+        timer = null;
+        pending = null;
+      }, windowMs);
+      return Math.max(0, appliedOuterY + relativeY - topPaddingPx);
+    },
+    cancel,
+    getOuterY() {
+      return outerY;
+    },
+    hasPending() {
+      return pending !== null;
+    },
+  };
+}
+
+export type HostTeamSettingsReadResult =
+  | {
+      readonly ok: true;
+      readonly values: TeamSettingsValues;
+      readonly fromCache: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly values: TeamSettingsValues;
+    };
+
+export interface HostTeamSettingsReader {
+  read(
+    readSettings: () => Promise<{ readonly status?: string; readonly values?: unknown }>,
+  ): Promise<HostTeamSettingsReadResult>;
+  getLastConfirmed(): TeamSettingsValues | null;
+}
+
+/**
+ * Per-host Team settings reader (Wave 6B P2-3 / R2-P2-4).
+ *
+ * Each `contribute(client)` closure owns its own instance so Host A's confirmed
+ * presets never leak into Host B. On a transient RPC failure:
+ * - If this host previously succeeded, returns `{ ok: true, values: cached, fromCache: true }`.
+ * - If this host has never confirmed settings, returns `{ ok: false, values: DEFAULT_TEAM_SETTINGS }`
+ *   so callers can distinguish read failure from "no colliding preset".
+ */
+export function createHostTeamSettingsReader(): HostTeamSettingsReader {
+  let lastConfirmed: TeamSettingsValues | null = null;
+  return {
+    async read(readSettings): Promise<HostTeamSettingsReadResult> {
+      try {
+        const result = await readSettings();
+        if (result.status === "ready") {
+          const parsed = teamSettingsSchema.safeParse(result.values ?? {});
+          if (parsed.success) {
+            lastConfirmed = parsed.data;
+            return {
+              ok: true,
+              values: parsed.data,
+              fromCache: false,
+            };
+          }
+        }
+      } catch {
+        // Fall through to per-host cache or explicit failure result.
+      }
+      if (lastConfirmed !== null) {
+        return {
+          ok: true,
+          values: lastConfirmed,
+          fromCache: true,
+        };
+      }
+      return {
+        ok: false,
+        values: DEFAULT_TEAM_SETTINGS,
+      };
+    },
+    getLastConfirmed() {
+      return lastConfirmed;
+    },
+  };
+}
+
+const UNAMBIGUOUS_NON_PRESET_SINGLE_WORDS = new Set([
+  "status",
+  "panel",
+  "settings",
+  "config",
+  "on",
+  "off",
+  "auto",
+  "default",
+  "reset-overrides",
+  "reset",
+  "prune",
+  "clean",
+]);
+
+/**
+ * Returns true when `/team <args>` depends on the host's saved preset list to
+ * disambiguate colliding bare aliases (`swarm-dashboard`, `dashboard`, `board`),
+ * bare preset IDs, or `preset <id>` — and therefore MUST NOT fall back to
+ * `DEFAULT_TEAM_SETTINGS` or stale cached settings (`fromCache: true`) when the
+ * live host settings RPC fails.
+ */
+export function slashArgsRequireHostPresets(rawArgs: string): boolean {
+  const trimmed = rawArgs.trim();
+  if (!trimmed) return false;
+  const tokens = trimmed.split(/\s+/);
+  const head = tokens[0]!.toLowerCase();
+  if (tokens.length === 1) {
+    return !UNAMBIGUOUS_NON_PRESET_SINGLE_WORDS.has(head);
+  }
+  if (tokens.length === 2 && head === "preset") {
+    return true;
+  }
+  return false;
+}
+
+export interface CrossWorkspaceDashboardOpenInput {
+  readonly target: {
+    readonly rootCommanderId: string;
+    readonly workspaceId: string | null;
+  };
+  readonly currentWorkspaceId: string;
+  readonly currentWorkspaceLayout:
+    | {
+        open(target: {
+          readonly panelId: string;
+          readonly params?: Readonly<Record<string, string | number | undefined>>;
+        }): unknown;
+      }
+    | undefined;
+  readonly getWorkspaceLayout: (workspaceId: string) =>
+    | {
+        open(target: {
+          readonly panelId: string;
+          readonly params?: Readonly<Record<string, string | number | undefined>>;
+        }): unknown;
+      }
+    | undefined;
+  readonly openPanelOnClient: (
+    panelId: string,
+    options: {
+      readonly workspaceId: string;
+      readonly agentId?: string;
+      readonly location?: "workspace" | "explorer";
+    },
+  ) => void;
+  readonly openPanelFallback: (panelId: string) => void;
+  readonly navigation?: {
+    readonly openWorkspace?: (input: {
+      readonly workspaceId: string;
+      readonly focusHost?: boolean;
+    }) => void;
+  };
+  readonly panelId: string;
+}
+
+/**
+ * Opens the Swarm Dashboard for a resolved Root target (Wave 6B P2-2 / R2-P2-3).
+ *
+ * - Cross-workspace (`targetWorkspaceId !== currentWorkspaceId`): explicitly
+ *   switches foreground to Root's workspace — via `workspaceLayout(rootWs).open`
+ *   + `navigation.openWorkspace` when `navigation.openWorkspace` is provided, or
+ *   directly via `client.openPanel(panelId, { workspaceId, agentId, location: "workspace" })`
+ *   when command context has no `navigation` handle.
+ * - Same-workspace: opens via `currentWorkspaceLayout.open(...)` with fallback.
+ */
+export function openSwarmDashboardForRootTarget(
+  input: CrossWorkspaceDashboardOpenInput,
+): void {
+  const targetWorkspaceId =
+    input.target.workspaceId?.trim() || input.currentWorkspaceId;
+  const isCrossWorkspace =
+    Boolean(targetWorkspaceId) &&
+    targetWorkspaceId !== input.currentWorkspaceId;
+
+  if (isCrossWorkspace) {
+    if (input.navigation?.openWorkspace) {
+      const targetLayout = input.getWorkspaceLayout(targetWorkspaceId);
+      if (targetLayout && typeof targetLayout.open === "function") {
+        try {
+          targetLayout.open({
+            panelId: input.panelId,
+            params: { agentId: input.target.rootCommanderId },
+          });
+          input.navigation.openWorkspace({ workspaceId: targetWorkspaceId });
+          return;
+        } catch {
+          // Fall through to client.openPanel below.
+        }
+      }
+    }
+    input.openPanelOnClient(input.panelId, {
+      workspaceId: targetWorkspaceId,
+      agentId: input.target.rootCommanderId,
+      location: "workspace",
+    });
+    return;
+  }
+
+  if (
+    input.currentWorkspaceLayout &&
+    typeof input.currentWorkspaceLayout.open === "function"
+  ) {
+    try {
+      input.currentWorkspaceLayout.open({
+        panelId: input.panelId,
+        params: { agentId: input.target.rootCommanderId },
+      });
+      return;
+    } catch {
+      // Fall through to fallback.
+    }
+  }
+  input.openPanelFallback(input.panelId);
 }
 
 export type SwarmWatchdogBannerSeverity = "none" | "warn" | "error";

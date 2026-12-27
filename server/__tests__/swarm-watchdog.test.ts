@@ -440,7 +440,7 @@ test("subscriber failures and mutations are isolated, unsubscribe and dispose st
   assert.equal(clock.dueMs, null);
 });
 
-test("expiry retries use the four bounded delays and stop after exhaustion, clearing or disposal", async () => {
+test("expiry retries continue at the sixty-second cap until clearing or disposal", async () => {
   for (const stop of ["exhaust", "clear", "dispose"]) {
     const clock = new FakeClock();
     let evaluations = 0;
@@ -458,14 +458,16 @@ test("expiry retries use the four bounded delays and stop after exhaustion, clea
     if (stop === "clear") scheduler.clearAll();
     if (stop === "dispose") scheduler.dispose();
     if (stop === "exhaust") {
-      for (const deadline of [2_010, 7_010, 22_010, 52_010]) {
+      for (const deadline of [2_010, 7_010, 22_010, 52_010, 112_010, 172_010]) {
         assert.equal(clock.dueMs, deadline);
         await clock.advanceTo(deadline);
       }
+      assert.equal(clock.dueMs, 232_010);
+      scheduler.clearAll();
     }
     assert.equal(clock.dueMs, null);
-    await clock.advanceTo(120_000);
-    assert.equal(evaluations, stop === "exhaust" ? 6 : 2);
+    await clock.advanceTo(300_000);
+    assert.equal(evaluations, stop === "exhaust" ? 8 : 2);
     scheduler.dispose();
   }
 });

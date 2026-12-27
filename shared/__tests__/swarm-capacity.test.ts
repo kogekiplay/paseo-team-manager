@@ -5,7 +5,8 @@ import { SWARM_METADATA_KEYS } from "../swarm-scope.ts";
 import {
   bindSwarmReservation, computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds, consumeSwarmReservation,
   DEFAULT_SWARM_CONSUMED_RECOVERY_GRACE_MS, getSwarmReservationEffectiveExpiryMs,
-  DEFAULT_SWARM_RESERVATION_TTL_MS, reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
+  DEFAULT_SWARM_RESERVATION_TTL_MS, DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS,
+  reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
   retireSwarmReservationsForTask, SwarmAuthoritativeCapacitySchema, SwarmReservationSchema,
   SwarmReservationStatusSchema, SwarmReservationTicketSchema, SwarmRoleCapacitySnapshotSchema,
   type SwarmCapacityAgent, type SwarmCapacityInput, type SwarmReservation, type SwarmReservationLedger,
@@ -47,6 +48,7 @@ function input(patch: Partial<SwarmCapacityInput> = {}): SwarmCapacityInput {
 
 test("reservation and capacity wire schemas validate identities, lifetimes and nonnegative integer counts", () => {
   assert.equal(DEFAULT_SWARM_RESERVATION_TTL_MS, 90_000);
+  assert.equal(DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS, 300_000);
   assert.deepEqual(SwarmReservationStatusSchema.options, ["reserved", "bound", "released", "expired"]);
   for (const patch of [
     { depth: 3 }, { status: "active" }, { generation: -1 }, { roleId: " " }, { dispatchId: "" },
@@ -383,6 +385,37 @@ test("a server-issued nonce consumes a reservation only once and keeps its slot 
   }
   const forged = { ...request("task"), consumedAtMs: nowMs, createNonce: "forged" };
   assert.equal(reserveSwarmSlots([], [forged], input(), nowMs).rejected[0].reason, "invalid-request");
+});
+
+test("mixed batches give worktrees five minutes and inherited workspaces 90 seconds, with independent overrides", () => {
+  const requests = [request("local"), request("tree", { targetBranchName: "work/tree" })];
+  for (const [options, localMs, treeMs] of [
+    [{}, 90_000, 300_000],
+    [{ ttlMs: 50 }, 50, 50],
+    [{ worktreeTtlMs: 80 }, 90_000, 80],
+    [{ ttlMs: 50, worktreeTtlMs: 80 }, 50, 80],
+  ] as const) {
+    const batch = reserveSwarmSlots([], requests, input(), nowMs, options);
+    assert.deepEqual(batch.granted.map(ticket => ticket.expiresAtMs), [nowMs + localMs, nowMs + treeMs]);
+  }
+});
+
+test("an unconsumed worktree ticket can bind until the exclusive five-minute deadline", () => {
+  const tree = request("tree", { targetBranchName: "work/tree" });
+  const { ledger } = reserveSwarmSlots([], [tree], input(), nowMs);
+  for (const elapsed of [92_700, 299_900, 299_999, 300_000, 300_001]) {
+    const target = {
+      dispatchId: tree.dispatchId, nowMs: nowMs + elapsed, workspaceId: "tree",
+      workspaceProvenanceVerified: true, branchName: tree.targetBranchName, provider: "codex",
+    };
+    const active = elapsed < 300_000;
+    assert.equal(consumeSwarmReservation(ledger, { ...target, createNonce: "issued" }).ok, active);
+    assert.equal(bindSwarmReservation(ledger, {
+      ...target, agentId: "worker", parentAgentId: rootCommanderId, roleId: tree.roleId, generation: currentGeneration,
+    }).ok, active);
+    const [ticket] = reconcileSwarmReservations(ledger, { nowMs: target.nowMs, currentGeneration, liveAgentsById: new Map() });
+    assert.equal(ticket.status, active ? "reserved" : "expired");
+  }
 });
 
 test("worktree consumption and binding require verified parent provenance and branch even on a pinned workspace", () => {

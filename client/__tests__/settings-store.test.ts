@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
+import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import {
   DEFAULT_TEAM_SETTINGS,
+  teamSettings,
+  type TeamPreset,
   type TeamSettingsValues,
 } from "../../shared/settings.ts";
 import {
@@ -15,6 +18,9 @@ import {
   reconcileLocalSettingsAfterQueueSettle,
 } from "../settings-layout-model.ts";
 import {
+  appendNewTeamPresetIdempotently,
+  applySavedPresetScope,
+  areTeamPresetsEquivalent,
   bindSettingsStore,
   createSettingsSaveQueueDriver,
   drainSerializedSettingsSaveQueue,
@@ -22,6 +28,7 @@ import {
   getSettingsStoreReadyVersion,
   getSettingsStoreRpcReadSeq,
   getSettingsStoreSnapshot,
+  isStaleConfirmedSettingsRevision,
   MAX_SETTINGS_WRITE_CONFLICT_RETRIES,
   patchTeamSettings,
   readFreshTeamSettings,
@@ -3699,7 +3706,9 @@ describe("client settings-store hardening", () => {
       assert.deepEqual(localValues.excludedDirectories, ["~/BaseR1"]);
       assert.equal(driver.getLastSyncedRevision(), "r1");
       assert.equal(driver.getRevisionGuard().confirmedStoreRevision, null);
-      assert.equal(driver.getRevisionGuard().stalePreWriteRevisions.size, 0);
+      assert.equal(driver.getRevisionGuard().stalePreWriteRevisions.has("r1"), false);
+      // P2-3: superseded r2 is retained in stalePreWriteRevisions so late r2 cannot roll back
+      assert.equal(driver.getRevisionGuard().stalePreWriteRevisions.has("r2"), true);
     } finally {
       driver.dispose();
     }
@@ -3829,9 +3838,18 @@ describe("client settings-store hardening", () => {
       assert.equal(driver.getLastSyncedRevision(), "r3");
       assert.equal(driver.getRevisionGuard().confirmedStoreRevision, null);
 
-      // Syncing a DIFFERENT revision still marks source="hook" without bumping rpcConfirmedSeq
+      // P2-3: Delayed sync of superseded r2 is rejected by staleConfirmedRevisions
       syncSettingsSnapshot(r2Values, "r2");
-      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+      // Syncing a DIFFERENT unseen revision still marks source="hook" without bumping rpcConfirmedSeq
+      const r4Values: TeamSettingsValues = {
+        ...DEFAULT_TEAM_SETTINGS,
+        excludedDirectories: ["~/ExternalR4"],
+      };
+      syncSettingsSnapshot(r4Values, "r4");
+      assert.equal(getSettingsStoreSnapshot().revision, "r4");
       assert.equal(getSettingsStoreSnapshot().source, "hook");
       assert.equal(getSettingsStoreSnapshot().rpcConfirmedSeq, r3RpcSeq);
 
@@ -4022,6 +4040,1386 @@ describe("client settings-store hardening", () => {
       );
     } finally {
       unbind2();
+    }
+  });
+
+  it("appendNewTeamPresetIdempotently saves without mutating default/workspace overrides and deduplicates retries", async () => {
+    const initialPreset = DEFAULT_TEAM_SETTINGS.presets[0]!;
+    const newPreset = {
+      ...initialPreset,
+      id: "imported-team-fixed-id",
+      name: "Imported Team",
+      description: "",
+    };
+    assert.equal(areTeamPresetsEquivalent(newPreset, { ...newPreset }), true);
+    assert.equal(
+      areTeamPresetsEquivalent(newPreset, { ...newPreset, name: "Other" }),
+      false,
+    );
+
+    // Scenario A: Conflict on first attempt, fresh server already contains the exact same preset -> idempotent deduplicated=true!
+    let serverRevA = "r2";
+    let serverValuesA: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      defaultPresetId: initialPreset.id,
+      workspaceOverrides: { "ws-existing": { enabled: true, presetId: initialPreset.id } },
+      presets: [...DEFAULT_TEAM_SETTINGS.presets, structuredClone(newPreset)],
+    };
+    let readCallsA = 0;
+    let writeCallsA = 0;
+
+    const clientA = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          writeCallsA += 1;
+          if (input.revision !== serverRevA) {
+            return { status: "conflict" };
+          }
+          serverRevA = "r3";
+          serverValuesA = structuredClone(input.values);
+          return {
+            status: "saved",
+            revision: serverRevA,
+            values: structuredClone(serverValuesA),
+          };
+        }
+        readCallsA += 1;
+        if (readCallsA === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: {
+              ...DEFAULT_TEAM_SETTINGS,
+              defaultPresetId: initialPreset.id,
+              workspaceOverrides: {
+                "ws-existing": { enabled: true, presetId: initialPreset.id },
+              },
+            },
+          };
+        }
+        return {
+          status: "ready",
+          revision: serverRevA,
+          values: structuredClone(serverValuesA),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbindA = bindSettingsStore(clientA);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const resA = await appendNewTeamPresetIdempotently(newPreset);
+      assert.equal(resA.ok, true);
+      if (resA.ok) {
+        assert.equal(resA.deduplicated, true);
+        assert.equal(resA.preset.id, newPreset.id);
+      }
+      // Must NOT duplicate the preset on retry!
+      const matchingCount = getSettingsStoreSnapshot().values.presets.filter(
+        (p) => p.id === newPreset.id,
+      ).length;
+      assert.equal(matchingCount, 1);
+      // Must NEVER mutate defaultPresetId or workspaceOverrides!
+      assert.equal(
+        getSettingsStoreSnapshot().values.defaultPresetId,
+        initialPreset.id,
+      );
+      assert.equal(
+        getSettingsStoreSnapshot().values.workspaceOverrides["ws-existing"]?.presetId,
+        initialPreset.id,
+      );
+      assert.equal(writeCallsA, 1);
+    } finally {
+      unbindA();
+    }
+
+    // Scenario B: Same preset ID exists with DIFFERENT content -> explicit PRESET_ID_CONFLICT error!
+    let serverRevB = "rb-1";
+    const serverValuesB: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      presets: [
+        ...DEFAULT_TEAM_SETTINGS.presets,
+        { ...newPreset, name: "Different Concurrent Preset" },
+      ],
+    };
+    const clientB = {
+      rpc: async () => ({
+        status: "ready",
+        revision: serverRevB,
+        values: structuredClone(serverValuesB),
+      }),
+    } as unknown as PluginClientContext;
+
+    const unbindB = bindSettingsStore(clientB);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const resB = await appendNewTeamPresetIdempotently(newPreset);
+      assert.equal(resB.ok, false);
+      if (!resB.ok) {
+        assert.equal(resB.error, "PRESET_ID_CONFLICT");
+      }
+    } finally {
+      unbindB();
+    }
+
+    // Scenario C: Normal save + explicit applySavedPresetScope (default + workspace override)
+    let serverRevC = "rc-1";
+    let serverValuesC: TeamSettingsValues = structuredClone(DEFAULT_TEAM_SETTINGS);
+    const clientC = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          if (input.revision !== serverRevC) {
+            return { status: "conflict" };
+          }
+          serverRevC = `${serverRevC}-next`;
+          serverValuesC = structuredClone(input.values);
+          return {
+            status: "saved",
+            revision: serverRevC,
+            values: structuredClone(serverValuesC),
+          };
+        }
+        return {
+          status: "ready",
+          revision: serverRevC,
+          values: structuredClone(serverValuesC),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbindC = bindSettingsStore(clientC);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const saved = await appendNewTeamPresetIdempotently(newPreset);
+      assert.equal(saved.ok, true);
+      if (saved.ok) {
+        assert.equal(saved.deduplicated, false);
+      }
+      // Still not default before explicit user action!
+      assert.equal(
+        getSettingsStoreSnapshot().values.defaultPresetId,
+        DEFAULT_TEAM_SETTINGS.defaultPresetId,
+      );
+
+      // Explicit applySavedPresetScope updates defaultPresetId and workspaceOverrides
+      const appliedDefault = await applySavedPresetScope({
+        presetId: newPreset.id,
+        setAsDefault: true,
+      });
+      assert.equal(appliedDefault, true);
+      assert.equal(
+        getSettingsStoreSnapshot().values.defaultPresetId,
+        newPreset.id,
+      );
+
+      const appliedWs = await applySavedPresetScope({
+        presetId: newPreset.id,
+        workspaceId: "ws-project-42",
+      });
+      assert.equal(appliedWs, true);
+      assert.equal(
+        getSettingsStoreSnapshot().values.workspaceOverrides["ws-project-42"]?.presetId,
+        newPreset.id,
+      );
+    } finally {
+      unbindC();
+    }
+  });
+
+  it("blocks delayed intermediate host snapshot r1 after append (r1) + applySavedPresetScope (r2) (R3-P2-1)", async () => {
+    const importedPreset: TeamPreset = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS.presets[0]!),
+      id: "imported-rev-guard-team",
+      name: "Imported Rev Guard Team",
+    };
+
+    let serverRev = "r0";
+    let serverValues: TeamSettingsValues = structuredClone(DEFAULT_TEAM_SETTINGS);
+    let r1SnapshotValues: TeamSettingsValues | null = null;
+    let writeCount = 0;
+
+    const client = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          if (input.revision !== serverRev) return { status: "conflict" };
+          writeCount += 1;
+          serverRev = `r${writeCount}`;
+          serverValues = structuredClone(input.values);
+          if (serverRev === "r1") {
+            r1SnapshotValues = structuredClone(serverValues);
+          }
+          return {
+            status: "saved",
+            revision: serverRev,
+            values: structuredClone(serverValues),
+          };
+        }
+        return {
+          status: "ready",
+          revision: serverRev,
+          values: structuredClone(serverValues),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind = bindSettingsStore(client);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      let hookRev = "r0";
+      let hookVals = structuredClone(DEFAULT_TEAM_SETTINGS);
+      let localVals = structuredClone(DEFAULT_TEAM_SETTINGS);
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRev,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookVals, revision: hookRev }),
+        getStoreState: () => {
+          const s = getSettingsStoreSnapshot();
+          return {
+            ready: s.status === "ready",
+            values: s.status === "ready" ? s.values : null,
+            revision: s.status === "ready" ? s.revision : null,
+            source: s.source,
+            rpcConfirmedSeq: s.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookVals),
+          revision: hookRev,
+        }),
+        prepare: (candidate) => candidate,
+        save: async () => true,
+        reload: async () => {},
+        onSyncHostSnapshot: (values, revision) => {
+          if (revision !== null) syncSettingsSnapshot(values, revision);
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localVals = structuredClone(confirmedValues);
+        },
+      });
+
+      try {
+        // Step 1: Append -> r1
+        const appended = await appendNewTeamPresetIdempotently(importedPreset);
+        assert.equal(appended.ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r1");
+        driver.adoptExternalConfirmedSnapshot(
+          getSettingsStoreSnapshot().values,
+          "r1",
+          ["r0"],
+        );
+        assert.ok(
+          localVals.presets.some((p) => p.id === importedPreset.id),
+          "Settings screen immediately adopts new preset before editing",
+        );
+
+        // Step 2: Set as default -> r2
+        const applied = await applySavedPresetScope({
+          presetId: importedPreset.id,
+          setAsDefault: true,
+        });
+        assert.equal(applied, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(
+          getSettingsStoreSnapshot().values.defaultPresetId,
+          importedPreset.id,
+        );
+        driver.adoptExternalConfirmedSnapshot(
+          getSettingsStoreSnapshot().values,
+          "r2",
+          ["r1", "r0"],
+        );
+        assert.equal(localVals.defaultPresetId, importedPreset.id);
+
+        // Step 3: Delayed host snapshot r1 arrives -> MUST be ignored by BOTH store and driver!
+        assert.ok(r1SnapshotValues);
+        hookRev = "r1";
+        hookVals = structuredClone(r1SnapshotValues!);
+        driver.onHostRevision("r1", hookVals);
+        syncSettingsSnapshot(hookVals, "r1");
+
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(
+          getSettingsStoreSnapshot().values.defaultPresetId,
+          importedPreset.id,
+        );
+        assert.equal(localVals.defaultPresetId, importedPreset.id);
+      } finally {
+        driver.dispose();
+      }
+    } finally {
+      unbind();
+    }
+  });
+
+  it("rejects append with PRESET_ID_CONFLICT when CAS retry discovers a dangling workspaceOverride or defaultPresetId reference (R3-P2-2)", async () => {
+    const candidatePreset: TeamPreset = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS.presets[0]!),
+      id: "dangling-ref-preset",
+      name: "Dangling Ref Preset",
+    };
+
+    // Scenario 1: Concurrent write during CAS conflict adds a dangling workspaceOverride pointing to candidatePreset.id
+    let readCount = 0;
+    let writeCount = 0;
+    const clientWsDangling = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          writeCount += 1;
+          return { status: "conflict" };
+        }
+        readCount += 1;
+        if (readCount === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(DEFAULT_TEAM_SETTINGS),
+          };
+        }
+        // Concurrent update introduced dangling workspace override referencing candidatePreset.id
+        return {
+          status: "ready",
+          revision: "r2",
+          values: {
+            ...structuredClone(DEFAULT_TEAM_SETTINGS),
+            workspaceOverrides: {
+              "ws-target": { enabled: true, presetId: candidatePreset.id },
+            },
+          },
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbindWs = bindSettingsStore(clientWsDangling);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const res = await appendNewTeamPresetIdempotently(candidatePreset);
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.code, "PRESET_ID_CONFLICT");
+      }
+      // Must NOT issue a second write after discovering the dangling workspace reference!
+      assert.equal(writeCount, 1);
+    } finally {
+      unbindWs();
+    }
+
+    // Scenario 2: Dangling defaultPresetId reference also returns PRESET_ID_CONFLICT
+    const clientDefaultDangling = {
+      rpc: async () => ({
+        status: "ready",
+        revision: "rd-1",
+        values: {
+          ...structuredClone(DEFAULT_TEAM_SETTINGS),
+          defaultPresetId: candidatePreset.id,
+        },
+      }),
+    } as unknown as PluginClientContext;
+
+    const unbindDefault = bindSettingsStore(clientDefaultDangling);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const res = await appendNewTeamPresetIdempotently(candidatePreset);
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.code, "PRESET_ID_CONFLICT");
+      }
+    } finally {
+      unbindDefault();
+    }
+  });
+
+  it("blocks out-of-order r2 -> r1 host delivery without regressing store or queue, and adopts r1 only after authoritative RPC revert (R3-P2-2)", async () => {
+    const importedPreset: TeamPreset = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS.presets[0]!),
+      id: "r3-p2-2-out-of-order-team",
+      name: "Out Of Order Team",
+    };
+
+    let serverRev = "r0";
+    let serverValues: TeamSettingsValues = structuredClone(DEFAULT_TEAM_SETTINGS);
+    let r1Values: TeamSettingsValues | null = null;
+    let r2Values: TeamSettingsValues | null = null;
+    let writeCount = 0;
+
+    const client = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          if (input.revision !== serverRev) return { status: "conflict" };
+          writeCount += 1;
+          serverRev = `r${writeCount}`;
+          serverValues = structuredClone(input.values);
+          if (serverRev === "r1") r1Values = structuredClone(serverValues);
+          if (serverRev === "r2") r2Values = structuredClone(serverValues);
+          return {
+            status: "saved",
+            revision: serverRev,
+            values: structuredClone(serverValues),
+          };
+        }
+        return {
+          status: "ready",
+          revision: serverRev,
+          values: structuredClone(serverValues),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind = bindSettingsStore(client);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      let hookRev = "r0";
+      let hookVals = structuredClone(DEFAULT_TEAM_SETTINGS);
+      let localVals = structuredClone(DEFAULT_TEAM_SETTINGS);
+
+      const driver = createSettingsSaveQueueDriver({
+        initialRevision: hookRev,
+        runInWriteQueue: (task) => enqueueTeamSettingsWrite(task),
+        getHostState: () => ({ values: hookVals, revision: hookRev }),
+        getStoreState: () => {
+          const s = getSettingsStoreSnapshot();
+          return {
+            ready: s.status === "ready",
+            values: s.status === "ready" ? s.values : null,
+            revision: s.status === "ready" ? s.revision : null,
+            source: s.source,
+            rpcConfirmedSeq: s.rpcConfirmedSeq,
+          };
+        },
+        getLatestBaseline: () => ({
+          values: structuredClone(hookVals),
+          revision: hookRev,
+        }),
+        prepare: (candidate) => candidate,
+        save: async () => true,
+        reload: async () => readFreshTeamSettings(),
+        onSyncHostSnapshot: (values, revision) => {
+          if (revision !== null) syncSettingsSnapshot(values, revision);
+        },
+        onReconcileConfirmed: (confirmedValues) => {
+          localVals = structuredClone(confirmedValues);
+        },
+      });
+
+      try {
+        // Append -> r1, then set default -> r2
+        const appended = await appendNewTeamPresetIdempotently(importedPreset);
+        assert.equal(appended.ok, true);
+        driver.adoptExternalConfirmedSnapshot(
+          getSettingsStoreSnapshot().values,
+          "r1",
+          ["r0"],
+        );
+
+        const applied = await applySavedPresetScope({
+          presetId: importedPreset.id,
+          setAsDefault: true,
+        });
+        assert.equal(applied, true);
+        driver.adoptExternalConfirmedSnapshot(
+          getSettingsStoreSnapshot().values,
+          "r2",
+          ["r1", "r0"],
+        );
+        assert.ok(r1Values && r2Values);
+
+        // Host catches up to r2 FIRST
+        hookRev = "r2";
+        hookVals = structuredClone(r2Values!);
+        driver.onHostRevision("r2", hookVals);
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(localVals.defaultPresetId, importedPreset.id);
+
+        // Then delayed stale r1 arrives OUT OF ORDER -> MUST NOT regress store or local UI!
+        hookRev = "r1";
+        hookVals = structuredClone(r1Values!);
+        driver.onHostRevision("r1", hookVals);
+        syncSettingsSnapshot(hookVals, "r1");
+
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(
+          getSettingsStoreSnapshot().values.defaultPresetId,
+          importedPreset.id,
+        );
+        assert.equal(localVals.defaultPresetId, importedPreset.id);
+        assert.equal(driver.getLastSyncedRevision(), "r2");
+
+        // Now simulate a legitimate external revert back to r1 confirmed by authoritative RPC read
+        serverRev = "r1";
+        serverValues = structuredClone(r1Values!);
+        const fresh = await readFreshTeamSettings();
+        assert.equal(fresh.ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r1");
+        driver.onHostRevision("r1", structuredClone(r1Values!));
+        assert.equal(
+          localVals.defaultPresetId,
+          DEFAULT_TEAM_SETTINGS.defaultPresetId,
+        );
+
+        // P2-3: Delayed host delivery of superseded r2 after RPC revert to r1 MUST NOT roll back store or queue!
+        hookRev = "r2";
+        hookVals = structuredClone(r2Values!);
+        driver.onHostRevision("r2", hookVals);
+        syncSettingsSnapshot(hookVals, "r2");
+
+        assert.equal(getSettingsStoreSnapshot().revision, "r1");
+        assert.equal(
+          getSettingsStoreSnapshot().values.defaultPresetId,
+          DEFAULT_TEAM_SETTINGS.defaultPresetId,
+        );
+        assert.equal(
+          localVals.defaultPresetId,
+          DEFAULT_TEAM_SETTINGS.defaultPresetId,
+        );
+        assert.equal(driver.getLastSyncedRevision(), "r1");
+
+        // Reversibility: if a subsequent authoritative RPC read confirms r2 again, both store and queue adopt r2 cleanly!
+        serverRev = "r2";
+        serverValues = structuredClone(r2Values!);
+        const reconfirmedR2 = await readFreshTeamSettings();
+        assert.equal(reconfirmedR2.ok, true);
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(
+          getSettingsStoreSnapshot().values.defaultPresetId,
+          importedPreset.id,
+        );
+        driver.onHostRevision("r2", structuredClone(r2Values!));
+        syncSettingsSnapshot(structuredClone(r2Values!), "r2");
+        assert.equal(getSettingsStoreSnapshot().revision, "r2");
+        assert.equal(localVals.defaultPresetId, importedPreset.id);
+        assert.equal(driver.getLastSyncedRevision(), "r2");
+      } finally {
+        driver.dispose();
+      }
+    } finally {
+      unbind();
+    }
+  });
+
+  it("never marks live host r2 stale when an in-flight stale RPC read returns r1; re-reads to confirm r2 or real revert r1 without polluting store on failure (R4-3-P2-3)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS),
+      enabled: true,
+    };
+    const r2Values: TeamSettingsValues = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS),
+      enabled: false,
+    };
+
+    // Case 1: Suspended RPC #1 returns r1 after host delivers real r2 -> auto re-read RPC #2 returns r2 -> r2 stays live & not stale
+    let readCall = 0;
+    const rpc1Started = createDeferred<void>();
+    const releaseRpc1 = createDeferred<void>();
+    const clientConfirmR2 = {
+      rpc: async () => {
+        readCall += 1;
+        if (readCall === 1) {
+          // Initial bindSettingsStore refresh settles at r1
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (readCall === 2) {
+          rpc1Started.resolve();
+          await releaseRpc1.promise;
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        // Automatic re-read returns the real current server state r2
+        return {
+          status: "ready",
+          revision: "r2",
+          values: structuredClone(r2Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind1 = bindSettingsStore(clientConfirmR2);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+
+      const freshPromise = readFreshTeamSettings();
+      await rpc1Started.promise;
+
+      // Host delivers real r2 while RPC read for r1 is still in flight
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+
+      // Release stale r1 RPC read -> must trigger re-read instead of regressing to r1 or marking r2 stale
+      releaseRpc1.resolve();
+      const freshResult = await freshPromise;
+
+      assert.equal(freshResult.ok, true);
+      if (freshResult.ok) {
+        assert.equal(freshResult.revision, "r2");
+        assert.equal(freshResult.values.enabled, false);
+      }
+      assert.equal(readCall, 3);
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+      assert.equal(isStaleConfirmedSettingsRevision("r2"), false);
+
+      // Subsequent host delivery of r2 continues to be accepted cleanly
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+    } finally {
+      unbind1();
+    }
+
+    // Case 2: Suspended RPC returns r1 after host delivers r2, and re-read STILL returns r1 (genuine revert) -> confirms r1 and rejects delayed r2
+    let revertReadCall = 0;
+    const revertRpc1Started = createDeferred<void>();
+    const releaseRevertRpc1 = createDeferred<void>();
+    const clientConfirmRevert = {
+      rpc: async () => {
+        revertReadCall += 1;
+        if (revertReadCall === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (revertReadCall === 2) {
+          revertRpc1Started.resolve();
+          await releaseRevertRpc1.promise;
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        // Authoritative re-read confirms genuine revert to r1
+        return {
+          status: "ready",
+          revision: "r1",
+          values: structuredClone(r1Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind2 = bindSettingsStore(clientConfirmRevert);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const freshRevertPromise = readFreshTeamSettings();
+      await revertRpc1Started.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      releaseRevertRpc1.resolve();
+      const revertResult = await freshRevertPromise;
+
+      assert.equal(revertResult.ok, true);
+      if (revertResult.ok) {
+        assert.equal(revertResult.revision, "r1");
+      }
+      assert.equal(revertReadCall, 3);
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+      assert.equal(isStaleConfirmedSettingsRevision("r2"), true);
+
+      // Delayed host delivery of reverted r2 is now rejected
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r1");
+      assert.equal(getSettingsStoreSnapshot().values.enabled, true);
+    } finally {
+      unbind2();
+    }
+
+    // Case 3: Re-read fails (throws) -> returns { ok: false }, keeps live r2 in store, does NOT mark r2 stale
+    let failReadCall = 0;
+    const failRpc1Started = createDeferred<void>();
+    const releaseFailRpc1 = createDeferred<void>();
+    const clientFailReread = {
+      rpc: async () => {
+        failReadCall += 1;
+        if (failReadCall === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (failReadCall === 2) {
+          failRpc1Started.resolve();
+          await releaseFailRpc1.promise;
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        throw new Error("TEMPORARY_RPC_FAILURE");
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind3 = bindSettingsStore(clientFailReread);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const freshFailPromise = readFreshTeamSettings();
+      await failRpc1Started.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      releaseFailRpc1.resolve();
+      const failResult = await freshFailPromise;
+
+      assert.equal(failResult.ok, false);
+      assert.equal(failReadCall, 3);
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+      assert.equal(isStaleConfirmedSettingsRevision("r2"), false);
+
+      // Subsequent host r2 delivery is still accepted
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+    } finally {
+      unbind3();
+    }
+  });
+
+  it("guards delayed invalid or schema-invalid RPC responses behind host-race re-read without wiping live r2 (R5-3-P2)", async () => {
+    const r1Values: TeamSettingsValues = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS),
+      enabled: true,
+    };
+    const r2Values: TeamSettingsValues = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS),
+      enabled: false,
+    };
+    const newPreset: TeamPreset = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS.presets[0]!),
+      id: "r5-3-p2-saved-preset",
+      name: "Saved After Reread",
+    };
+
+    // Case 1: Delayed `invalid` response after host delivers valid r2 -> auto re-read returns ready/r2 -> store stays ready/r2 and subsequent save succeeds
+    let readCalls1 = 0;
+    let writeCalls1 = 0;
+    let currentServerRev1 = "r2";
+    let currentServerValues1: TeamSettingsValues = structuredClone(r2Values);
+    const rpc1Started = createDeferred<void>();
+    const releaseRpc1 = createDeferred<void>();
+    const client1 = {
+      rpc: async (
+        _contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          writeCalls1 += 1;
+          if (input.revision !== currentServerRev1) {
+            return { status: "conflict" };
+          }
+          currentServerRev1 = "r3";
+          currentServerValues1 = structuredClone(input.values);
+          return {
+            status: "saved",
+            revision: currentServerRev1,
+            values: structuredClone(currentServerValues1),
+          };
+        }
+        readCalls1 += 1;
+        if (readCalls1 === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (readCalls1 === 2) {
+          rpc1Started.resolve();
+          await releaseRpc1.promise;
+          return { status: "invalid" };
+        }
+        return {
+          status: "ready",
+          revision: currentServerRev1,
+          values: structuredClone(currentServerValues1),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind1 = bindSettingsStore(client1);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const readPromise = readFreshTeamSettings();
+      await rpc1Started.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      releaseRpc1.resolve();
+      const freshResult = await readPromise;
+      assert.equal(freshResult.ok, true);
+      if (freshResult.ok) {
+        assert.equal(freshResult.revision, "r2");
+      }
+      assert.equal(readCalls1, 3);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      const saved = await appendNewTeamPresetIdempotently(newPreset);
+      assert.equal(saved.ok, true);
+      assert.equal(writeCalls1, 1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+      assert.equal(
+        getSettingsStoreSnapshot().values.presets.some(
+          (item) => item.id === newPreset.id,
+        ),
+        true,
+      );
+    } finally {
+      unbind1();
+    }
+
+    // Case 2: Delayed `invalid` after host delivers r2 -> auto re-read STILL returns `invalid` (no newer hook) -> confirms invalid
+    let readCalls2 = 0;
+    const rpc2Started = createDeferred<void>();
+    const releaseRpc2 = createDeferred<void>();
+    const client2 = {
+      rpc: async () => {
+        readCalls2 += 1;
+        if (readCalls2 === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (readCalls2 === 2) {
+          rpc2Started.resolve();
+          await releaseRpc2.promise;
+          return { status: "invalid" };
+        }
+        return { status: "invalid" };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind2 = bindSettingsStore(client2);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const readPromise = readFreshTeamSettings();
+      await rpc2Started.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      releaseRpc2.resolve();
+      const freshResult = await readPromise;
+      assert.equal(freshResult.ok, false);
+      assert.equal(readCalls2, 3);
+      assert.equal(getSettingsStoreSnapshot().status, "invalid");
+      assert.equal(getSettingsStoreSnapshot().revision, null);
+    } finally {
+      unbind2();
+    }
+
+    // Case 3: Delayed `ready(r1)` with schema-invalid payload after host delivers r2 -> auto re-read returns ready/r2 -> preserves r2
+    let readCalls3 = 0;
+    const rpc3Started = createDeferred<void>();
+    const releaseRpc3 = createDeferred<void>();
+    const client3 = {
+      rpc: async () => {
+        readCalls3 += 1;
+        if (readCalls3 === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        if (readCalls3 === 2) {
+          rpc3Started.resolve();
+          await releaseRpc3.promise;
+          return {
+            status: "ready",
+            revision: "r1",
+            values: { enabled: "not-a-boolean", presets: "broken" },
+          };
+        }
+        return {
+          status: "ready",
+          revision: "r2",
+          values: structuredClone(r2Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind3 = bindSettingsStore(client3);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const readPromise = readFreshTeamSettings();
+      await rpc3Started.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+
+      releaseRpc3.resolve();
+      const freshResult = await readPromise;
+      assert.equal(freshResult.ok, true);
+      if (freshResult.ok) {
+        assert.equal(freshResult.revision, "r2");
+      }
+      assert.equal(readCalls3, 3);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().values.enabled, false);
+      assert.equal(isStaleConfirmedSettingsRevision("r2"), false);
+    } finally {
+      unbind3();
+    }
+
+    // Case 4: Exhausting MAX_FRESH_READ_HOST_RACE_RETRIES (3 retries) with continuous host deliveries returns { ok: false } without wiping live snapshot
+    let readCalls4 = 0;
+    const client4 = {
+      rpc: async () => {
+        readCalls4 += 1;
+        if (readCalls4 === 1) {
+          return {
+            status: "ready",
+            revision: "r1",
+            values: structuredClone(r1Values),
+          };
+        }
+        // Deliver a fresh host revision during every single read attempt (attempts 0..3 -> 4 RPC reads)
+        syncSettingsSnapshot(
+          structuredClone(r2Values),
+          `r-live-${readCalls4}`,
+        );
+        return { status: "invalid" };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind4 = bindSettingsStore(client4);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const freshResult = await readFreshTeamSettings();
+      assert.equal(freshResult.ok, false);
+      // 1 initial bind read + 1 first read + 3 retries = 5 total RPC reads
+      assert.equal(readCalls4, 5);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r-live-5");
+      assert.equal(isStaleConfirmedSettingsRevision("r-live-5"), false);
+    } finally {
+      unbind4();
+    }
+  });
+
+  it("retries thrown SDK contract errors on late loading, confirms same-revision ready/parse-fail paths, and proves zero state pollution on retry exhaustion (R6-3-P2-1, R6-3-P2-2)", async () => {
+    const readContract = settingsRpc(teamSettings.id).read;
+    const r0Values: TeamSettingsValues = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS),
+      enabled: true,
+    };
+    const r2Values: TeamSettingsValues = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS),
+      enabled: false,
+    };
+    const savedPresetCandidate: TeamPreset = {
+      ...structuredClone(DEFAULT_TEAM_SETTINGS.presets[0]!),
+      id: "r6-3-p2-loading-saved-preset",
+      name: "Saved After Loading Retry",
+    };
+
+    // Path 1 (R6-3-P2-1): Real SDK settingsRpc.read output validator rejects late `{ status: "loading" }`
+    // by throwing while host delivers valid r2 -> bounded re-read runs (2 RPC reads total) and confirms r2 -> save succeeds
+    let path1Reads = 0;
+    let path1Writes = 0;
+    let path1ServerRev = "r2";
+    let path1ServerValues: TeamSettingsValues = structuredClone(r2Values);
+    const path1RpcStarted = createDeferred<void>();
+    const releasePath1Rpc = createDeferred<void>();
+    const client1 = {
+      rpc: async (
+        contract: unknown,
+        input?: { readonly revision?: string; readonly values?: TeamSettingsValues },
+      ) => {
+        if (input && "values" in input && input.values) {
+          path1Writes += 1;
+          if (input.revision !== path1ServerRev) return { status: "conflict" };
+          path1ServerRev = "r3";
+          path1ServerValues = structuredClone(input.values);
+          return {
+            status: "saved",
+            revision: path1ServerRev,
+            values: structuredClone(path1ServerValues),
+          };
+        }
+        path1Reads += 1;
+        let rawResponse: unknown;
+        if (path1Reads === 1) {
+          rawResponse = {
+            status: "ready",
+            revision: "r0",
+            values: structuredClone(r0Values),
+          };
+        } else if (path1Reads === 2) {
+          path1RpcStarted.resolve();
+          await releasePath1Rpc.promise;
+          // Real Paseo SDK contract only allows "ready" | "invalid"; "loading" throws ZodError!
+          rawResponse = { status: "loading" };
+        } else {
+          rawResponse = {
+            status: "ready",
+            revision: path1ServerRev,
+            values: structuredClone(path1ServerValues),
+          };
+        }
+        const typedContract = contract as typeof readContract;
+        assert.equal(typedContract.name, readContract.name);
+        return typedContract.output.parse(rawResponse);
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind1 = bindSettingsStore(client1);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(path1Reads, 1);
+
+      const readPromise = readFreshTeamSettings();
+      await path1RpcStarted.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+
+      releasePath1Rpc.resolve();
+      const readResult = await readPromise;
+      assert.equal(readResult.ok, true);
+      if (readResult.ok) {
+        assert.equal(readResult.revision, "r2");
+        assert.equal(readResult.values.enabled, false);
+      }
+      // 1 initial bind read + 2 calls during readFreshTeamSettings (1 thrown loading + 1 re-read)
+      assert.equal(path1Reads, 3);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+      const appendRes = await appendNewTeamPresetIdempotently(savedPresetCandidate);
+      assert.equal(appendRes.ok, true);
+      assert.equal(path1Writes, 1);
+      assert.equal(getSettingsStoreSnapshot().revision, "r3");
+    } finally {
+      unbind1();
+    }
+
+    // Path 2: Same-revision valid response (`ready(r2)`) confirms directly with 0 retries (1 RPC read)
+    let path2Reads = 0;
+    const path2RpcStarted = createDeferred<void>();
+    const releasePath2Rpc = createDeferred<void>();
+    const client2 = {
+      rpc: async () => {
+        path2Reads += 1;
+        if (path2Reads === 1) {
+          return {
+            status: "ready",
+            revision: "r0",
+            values: structuredClone(r0Values),
+          };
+        }
+        path2RpcStarted.resolve();
+        await releasePath2Rpc.promise;
+        return {
+          status: "ready",
+          revision: "r2",
+          values: structuredClone(r2Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind2 = bindSettingsStore(client2);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(path2Reads, 1);
+
+      const readPromise = readFreshTeamSettings();
+      await path2RpcStarted.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      releasePath2Rpc.resolve();
+      const readResult = await readPromise;
+
+      assert.equal(readResult.ok, true);
+      if (readResult.ok) {
+        assert.equal(readResult.revision, "r2");
+      }
+      // 1 initial bind read + 1 read for readFreshTeamSettings (0 retries!)
+      assert.equal(path2Reads, 2);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+    } finally {
+      unbind2();
+    }
+
+    // Path 3: Same-revision (`r2`) schema-parse failure triggers re-read and recovers when re-read returns valid `ready(r2)`
+    let path3Reads = 0;
+    const path3RpcStarted = createDeferred<void>();
+    const releasePath3Rpc = createDeferred<void>();
+    const client3 = {
+      rpc: async () => {
+        path3Reads += 1;
+        if (path3Reads === 1) {
+          return {
+            status: "ready",
+            revision: "r0",
+            values: structuredClone(r0Values),
+          };
+        }
+        if (path3Reads === 2) {
+          path3RpcStarted.resolve();
+          await releasePath3Rpc.promise;
+          return {
+            status: "ready",
+            revision: "r2",
+            values: { enabled: "invalid-type", presets: 42 },
+          };
+        }
+        return {
+          status: "ready",
+          revision: "r2",
+          values: structuredClone(r2Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind3 = bindSettingsStore(client3);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const readPromise = readFreshTeamSettings();
+      await path3RpcStarted.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      releasePath3Rpc.resolve();
+      const readResult = await readPromise;
+
+      assert.equal(readResult.ok, true);
+      if (readResult.ok) {
+        assert.equal(readResult.revision, "r2");
+        assert.equal(readResult.values.enabled, false);
+      }
+      assert.equal(path3Reads, 3);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "r2");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+    } finally {
+      unbind3();
+    }
+
+    // Path 4: Re-read still fails schema parse (no newer host delivery during retry) -> transitions store to `invalid`
+    let path4Reads = 0;
+    const path4RpcStarted = createDeferred<void>();
+    const releasePath4Rpc = createDeferred<void>();
+    const client4 = {
+      rpc: async () => {
+        path4Reads += 1;
+        if (path4Reads === 1) {
+          return {
+            status: "ready",
+            revision: "r0",
+            values: structuredClone(r0Values),
+          };
+        }
+        if (path4Reads === 2) {
+          path4RpcStarted.resolve();
+          await releasePath4Rpc.promise;
+          return {
+            status: "ready",
+            revision: "r1",
+            values: { enabled: "broken", presets: null },
+          };
+        }
+        return {
+          status: "ready",
+          revision: "r2",
+          values: { enabled: "still-broken", presets: "not-an-array" },
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind4 = bindSettingsStore(client4);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      const readPromise = readFreshTeamSettings();
+      await path4RpcStarted.promise;
+
+      syncSettingsSnapshot(structuredClone(r2Values), "r2");
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+
+      releasePath4Rpc.resolve();
+      const readResult = await readPromise;
+
+      assert.equal(readResult.ok, false);
+      assert.equal(path4Reads, 3);
+      assert.equal(getSettingsStoreSnapshot().status, "invalid");
+      assert.equal(getSettingsStoreSnapshot().revision, null);
+    } finally {
+      unbind4();
+    }
+
+    // Path 5 (R6-3-P2-2 + R7-3-P2): Exhausting 1+3 retries proves real zero pollution of:
+    // (a) `lastRpcConfirmedSnapshot` (verified BEFORE any subsequent RPC via superseded read canary -> still `rev-r0`),
+    // (b) pre-existing `staleConfirmedRevisions` entry (`rev-old` still retained), and
+    // (c) `staleConfirmedRevisions` non-pollution for ALL of `rev-r2..rev-r5` (verified against `rev-probe`
+    //     so `rev-r5` itself is neither deleted by confirming `rev-r5` nor masked by `snapshot.revision === rev`).
+    let path5Reads = 0;
+    const raceRevisions = ["rev-r2", "rev-r3", "rev-r4", "rev-r5"];
+    const supersededStarted = createDeferred<void>();
+    const releaseSuperseded = createDeferred<void>();
+    const client5 = {
+      rpc: async () => {
+        path5Reads += 1;
+        if (path5Reads === 1) {
+          // Establish earlier authoritative RPC baseline `rev-old`
+          return {
+            status: "ready",
+            revision: "rev-old",
+            values: structuredClone(r0Values),
+          };
+        }
+        if (path5Reads === 2) {
+          // Suspended canary read (seq=2) that will be superseded by seq=3 (`rev-r0`)
+          supersededStarted.resolve();
+          await releaseSuperseded.promise;
+          return {
+            status: "ready",
+            revision: "rev-ancient",
+            values: structuredClone(r0Values),
+          };
+        }
+        if (path5Reads === 3) {
+          // Authoritative RPC baseline `rev-r0` -> staleConfirmedRevisions = {"rev-old"}, lastRpcConfirmedSnapshot = "rev-r0"
+          return {
+            status: "ready",
+            revision: "rev-r0",
+            values: structuredClone(r0Values),
+          };
+        }
+        if (path5Reads >= 4 && path5Reads <= 7) {
+          // Attempts 0..3: host advances rev-r2 -> rev-r3 -> rev-r4 -> rev-r5 while RPC fails SDK validation on late `loading`
+          const nextHookRev = raceRevisions[path5Reads - 4]!;
+          syncSettingsSnapshot(structuredClone(r2Values), nextHookRev);
+          return readContract.output.parse({ status: "loading" });
+        }
+        // Clean authoritative read confirming a neutral probe revision `rev-probe` (distinct from rev-r2..rev-r5)
+        return {
+          status: "ready",
+          revision: "rev-probe",
+          values: structuredClone(r2Values),
+        };
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind5 = bindSettingsStore(client5);
+    try {
+      // Wait for initial bind read (seq=1 -> rev-old)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-old");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+      // Launch suspended canary read (seq=2) before confirming rev-r0 (seq=3)
+      const supersededReadPromise = readFreshTeamSettings();
+      await supersededStarted.promise;
+
+      const confirmedR0 = await readFreshTeamSettings();
+      assert.equal(confirmedR0.ok, true);
+      let confirmedR0Seq: number | undefined;
+      if (confirmedR0.ok) {
+        assert.equal(confirmedR0.revision, "rev-r0");
+        confirmedR0Seq = confirmedR0.rpcConfirmedSeq;
+      }
+      assert.equal(typeof confirmedR0Seq, "number");
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-r0");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+      assert.equal(isStaleConfirmedSettingsRevision("rev-old"), true);
+      assert.equal(isStaleConfirmedSettingsRevision("rev-r0"), false);
+
+      // Trigger exhausted race (1 initial + 3 retries = 4 reads, total 7 reads)
+      const exhausted = await readFreshTeamSettings();
+      assert.equal(exhausted.ok, false);
+      assert.equal(path5Reads, 7);
+      assert.equal(getSettingsStoreSnapshot().status, "ready");
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-r5");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+
+      // BEFORE any subsequent RPC read: release canary to directly prove
+      // `lastRpcConfirmedSnapshot` is STILL intact as `rev-r0` (neither nulled nor overwritten)
+      // and `lastRpcConfirmedSeq` stayed at `confirmedR0Seq`.
+      releaseSuperseded.resolve();
+      const supersededResult = await supersededReadPromise;
+      assert.equal(supersededResult.ok, true);
+      if (supersededResult.ok) {
+        assert.equal(supersededResult.revision, "rev-r0");
+        assert.equal(supersededResult.values.enabled, true);
+        assert.equal(supersededResult.rpcConfirmedSeq, confirmedR0Seq);
+      }
+
+      // Move hook snapshot off `rev-r5` to neutral `rev-probe` (does not delete rev-old or rev-r2..rev-r5)
+      // and confirm `rev-probe` via RPC so `isStaleConfirmedSettingsRevision` queries the real Set
+      // while `snapshot.revision === "rev-probe"` (distinct from rev-old, rev-r0, and rev-r2..rev-r5).
+      syncSettingsSnapshot(structuredClone(r2Values), "rev-probe");
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-probe");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+
+      const confirmedProbe = await readFreshTeamSettings();
+      assert.equal(confirmedProbe.ok, true);
+      if (confirmedProbe.ok) {
+        assert.equal(confirmedProbe.revision, "rev-probe");
+      }
+      assert.equal(path5Reads, 8);
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-probe");
+      assert.equal(getSettingsStoreSnapshot().source, "rpc");
+
+      // Proof #1: Pre-existing stale `rev-old` was NOT cleared during exhaustion
+      assert.equal(isStaleConfirmedSettingsRevision("rev-old"), true);
+      syncSettingsSnapshot(structuredClone(r0Values), "rev-old");
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-probe");
+
+      // Proof #2: `rev-r0` became stale upon confirming `rev-probe` (consistent with lastRpcConfirmedSnapshot === rev-r0)
+      assert.equal(isStaleConfirmedSettingsRevision("rev-r0"), true);
+      syncSettingsSnapshot(structuredClone(r0Values), "rev-r0");
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-probe");
+
+      // Proof #3: NONE of `rev-r2..rev-r5` (including `rev-r5` itself!) were polluted into `staleConfirmedRevisions`
+      for (const rev of raceRevisions) {
+        assert.equal(isStaleConfirmedSettingsRevision(rev), false);
+      }
+      // Delivering `rev-r5` via host hook is accepted rather than falsely rejected as stale
+      syncSettingsSnapshot(structuredClone(r2Values), "rev-r5");
+      assert.equal(getSettingsStoreSnapshot().revision, "rev-r5");
+      assert.equal(getSettingsStoreSnapshot().source, "hook");
+    } finally {
+      unbind5();
     }
   });
 });

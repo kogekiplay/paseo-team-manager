@@ -27,7 +27,7 @@ import { createPaseoCliSessionTitleWriter, probeSessionTitleCapability, type Ses
 import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
-import { SwarmRuntimeService } from "./server/swarm-runtime.ts";
+import { BriefConfirmationRequired, SwarmRuntimeService } from "./server/swarm-runtime.ts";
 import { SwarmStore } from "./server/swarm-store.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "./server/swarm-tools.ts";
 
@@ -56,7 +56,10 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     for (const timer of archiveCooldowns.values()) clearTimeout(timer);
     archiveCooldowns.clear();
   }
+  let rpcServices: ReturnType<typeof registerTeamRpcs>;
   const cache = createSettingsCache(server, () => {
+    // Registration can synchronously report an invalid initial settings state.
+    rpcServices?.invalidate("settings");
     desktopQaCoordinator?.reset();
     cancelAutoArchive();
   });
@@ -129,6 +132,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   }
   const unsubscribeSettings = cache.subscribe((next, prev) => {
     emptyRoots.clear();
+    rpcServices.invalidate("settings");
     void swarmRuntime.onSettingsChanged(next, prev).catch(() => {});
     const modelChanged = modelAuthorization(next) !== modelAuthorization(prev);
     if (!desktopEnabled() || modelChanged || JSON.stringify(resolveDesktopQaSettings(next)) !== JSON.stringify(resolveDesktopQaSettings(prev)))
@@ -178,16 +182,20 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.config.cwd });
         defaults = applyAgentCreateBefore(request, cache.getSettings(), homeDir, catalog);
       }
-      if (!marked) return defaults;
-      if (context.signal?.aborted) return stripSwarmMarkers(request);
-      return await swarmRuntime.authorizeCreateBefore(context.paseo, defaults ?? request, context.signal);
+      const authorized = await swarmRuntime.authorizeCreateBefore(context.paseo, defaults ?? request, context.signal);
+      return marked ? authorized : defaults;
     } catch (error) {
+      if (error instanceof BriefConfirmationRequired) throw error;
       if (marked) return stripSwarmMarkers(request);
       throw error;
     }
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
     if (request.purpose === "history" || disposed) return;
+    if (request.reason === "create" && !request.background) {
+      await cache.waitReady();
+      await swarmRuntime.checkOpenBrief(context.paseo, request, context.signal);
+    }
     const config = runtime.configGeneration.get(request.agentId);
     if (config && config.openedGeneration < config.generation && config.mode !== sessionModeKey(request.metadata)) return;
     if (config && !config.reloading) config.openedGeneration = config.generation;
@@ -322,6 +330,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         labels: opened?.swarmLabels, ...agent, openSeq: agent.openSeq ?? opened?.openSeq, parentServerId: opened?.identity.parentServerId,
       }, archived).catch(() => {});
     }
+    rpcServices.invalidate("directory");
     pendingWakeups.delete(agentId);
     emptyRoots.delete(agentId);
     runtime.opened.delete(agentId);
@@ -383,11 +392,13 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   }
   const lifecycleHooks = [
     server.addHook("agent.create.after", async ({ agent }, context) => {
+      rpcServices.invalidate("directory");
       if (trackingSwarm() && !agent.background) void swarmRuntime.onAgentCreated(context.paseo, agent).catch(() => {});
     }),
     server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
       if (agent.background || disposed) return;
       pendingWakeups.delete(agent.id);
+      rpcServices.invalidate("directory");
       if (trackingSwarm()) void swarmRuntime.onAgentTurn(context.paseo, agent).catch(() => {});
       titleTurns.begin(agent.id, turnId);
       if (!agent.parentAgentId) return;
@@ -403,6 +414,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       if (earlyTurns.get(agent.id) === turnId) earlyTurns.delete(agent.id);
       desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
       if (disposed || agent.background) return;
+      rpcServices.invalidate("directory");
       if (trackingSwarm()) {
         void trackWakeup(context.paseo, agent.id).catch(() => {});
         void swarmRuntime.onAgentTurn(context.paseo, agent).catch(() => {});
@@ -414,7 +426,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     server.addHook("agent.close.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent)),
     server.addHook("agent.archive.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent, true)),
   ];
-  registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory,
+  rpcServices = registerTeamRpcs(server, { ...cache, getStatus: titleSettingsStatus }, homeDir, catalogCache, rosterHistory,
     getProtectedAgentIds, coordinator, sessionTitleWriter, runtime, swarmRuntime);
 
   return async () => {
@@ -430,7 +442,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const swarmCleanup = swarmRuntime.dispose();
     desktopQaCoordinator?.dispose();
     const results = await Promise.allSettled([
-      swarmCleanup, workflowStore?.flush(),
+      rpcServices.dispose(), swarmCleanup, workflowStore?.flush(),
       Promise.resolve().then(removeCreateHook),
       Promise.resolve().then(removeOpenHook),
       ...lifecycleHooks.map((remove) => Promise.resolve().then(remove)),

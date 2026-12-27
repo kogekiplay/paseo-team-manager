@@ -1,10 +1,11 @@
 import { applyDesktopQaPatch } from "../../shared/desktop-qa-settings.ts";
 import { describeHostQaLanes } from "../../shared/freefall-qa.ts";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
@@ -251,7 +252,8 @@ test("agent panel prefers the session directory even with an explicit workspace 
 
 function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
     desktop?: Parameters<typeof registerTeamRpcs>[6], getSettings = settings.getSettings,
-    catalogCache?: Parameters<typeof registerTeamRpcs>[3], swarmRuntime?: SwarmRuntimeService) {
+    catalogCache?: Parameters<typeof registerTeamRpcs>[3], swarmRuntime?: SwarmRuntimeService,
+    runtime?: Parameters<typeof registerTeamRpcs>[8]) {
   const handlers = new Map<string, (input: unknown, context: {
     paseo: HostPaseoApi; signal?: AbortSignal; push?: (event: SwarmUpdatesEvent) => Promise<void>;
   }) => unknown>();
@@ -265,7 +267,7 @@ function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
     },
   } as unknown as Pick<PluginServerContext, "handle">;
   registerTeamRpcs(server, { ...settings, getSettings }, homeDir, catalogCache, undefined, getProtectedAgentIds,
-    desktop, undefined, undefined, swarmRuntime);
+    desktop, undefined, runtime, swarmRuntime);
   return handlers;
 }
 
@@ -1736,7 +1738,7 @@ test("live roster fallback and panel recheck settings after provider discovery",
   assert.deepEqual(reads, []);
 });
 
-test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the local Root", async t => {
+async function swarmRpcFixture(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), "team-rpc-"));
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const values = {
@@ -1768,12 +1770,66 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
       }),
     },
     workspaces: { ref: (id: string) => ({ refresh: async () => ({
-      id, workspaceDirectory: cwd, workspaceKind: "worktree", branch: "swarm/" + id,
+      id, workspaceDirectory: directory, workspaceKind: "worktree", branch: "swarm/" + id,
       parentWorkspaceId: id === "helper" ? "lead" : root.workspaceId,
     }) }) },
     hosts: { list: async () => ({ self: { serverId: "local" } }) },
     providers: { snapshot: async () => ({ generatedAt: recordedAt, entries: [] }) },
   } as unknown as HostPaseoApi;
+  return { directory, values, runtime, root, rows, paseo };
+}
+
+test("Swarm RPCs skip live and stored board reads on child scan cancellation but tolerate ordinary failures", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const result = await runtime.planDispatch(paseo, root, {
+    operationId: "start", tasks: [{ taskId: "work", roleId: "backend", title: "Work", goal: "Test", isolation: "inherit" }],
+  });
+  if (!result.ok) assert.fail(result.code);
+  const snapshot = t.mock.method(runtime, "getWorkspaceBoardSnapshot");
+  const summary = t.mock.method(runtime, "getWorkspaceBoardSummary");
+  const loadSwarmRun = t.mock.fn(async () => null);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, {
+    opened: new Map(), configGeneration: new Map(), loadSwarmRun,
+  });
+  const list = paseo.agents.list.bind(paseo.agents);
+  let failure: Error = new DOMException("child list cancelled", "AbortError");
+  t.mock.method(paseo.agents, "list", async (options?: HostAgentListOptions) => {
+    if (options?.filter?.labels) throw failure;
+    return list(options);
+  });
+  const input = { workspaceId: root.workspaceId };
+  const workspace = async () => getWorkspaceTeamStateRpc.output.parse(
+    await handlers.get(getWorkspaceTeamStateRpc.name)!(input, { paseo }),
+  );
+  const detail = () => handlers.get(getSwarmBoardDetailRpc.name)!(input, { paseo });
+  for (const enabled of [true, false]) {
+    values.swarmMode.enabled = enabled;
+    const panel = await workspace();
+    const board = await detail();
+    assert.equal(snapshot.mock.callCount(), 0);
+    assert.equal(summary.mock.callCount(), 0);
+    assert.equal(loadSwarmRun.mock.callCount(), 0);
+    assert.equal(panel.swarmBoard, undefined);
+    assert.deepEqual(board, { found: false, ok: false, board: null, error: "swarm-board-unavailable" });
+  }
+  values.swarmMode.enabled = true;
+  const queueSettings = t.mock.fn(() => values);
+  const readQueues = () => handleWorkspaceTeamState(input, paseo, values, homeDir, [], undefined, queueSettings);
+  await readQueues();
+  assert.equal(queueSettings.mock.callCount(), 0);
+  failure = new Error("ordinary child list failure");
+  await readQueues();
+  assert.ok(queueSettings.mock.callCount() > 0);
+  assert.equal((await workspace()).swarmBoard?.runId, result.runId);
+  assert.partialDeepStrictEqual(await detail(), { ok: true, board: { runId: result.runId } });
+  values.swarmMode.enabled = false;
+  await workspace();
+  await detail();
+  assert.equal(loadSwarmRun.mock.callCount(), 2);
+});
+
+test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the local Root", async t => {
+  const { directory, values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
   const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
   const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
   const detail = (input: object) => handlers.get(getSwarmBoardDetailRpc.name)!(input, { paseo });
@@ -1808,7 +1864,7 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
     const { labels } = spec.createAgentParams;
     assert.equal(Object.hasOwn(spec.createAgentParams, "metadata"), false);
     const id = spec.taskId;
-    const row = { ...root, id, workspaceId: id, labels, parentAgentId: parent.id, metadata: {},
+    const row = { ...root, id, workspaceId: id, cwd: directory, labels, parentAgentId: parent.id, metadata: {},
       status: id === "worker" ? "idle" as const : "running" as const, nextTurnPending: id === "worker" };
     rows.push(row);
     if (id === "lead") {
@@ -1861,7 +1917,10 @@ test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the 
   assert.equal((await workspace()).swarmBoard, undefined);
   rows.pop();
   assert.ok(events.some(event => event.runId === result.runId && event.revision >= 2));
-  assert.deepEqual(events, workspaceEvents);
+  for (const stream of [events, workspaceEvents]) {
+    assert.equal(stream.filter(event => event.reason === "sync").length, 1);
+  }
+  assert.deepEqual(events.filter(event => event.reason !== "sync"), workspaceEvents.filter(event => event.reason !== "sync"));
   assert.deepEqual(foreign, []);
   const count = events.length;
   unsubscribe();
@@ -1896,6 +1955,302 @@ test("registered prompt previews distinguish Lead, Worker, Helper and ordinary r
   assert.doesNotMatch(await role("lead", 1), /team_swarm_plan/);
   assert.match(await role("worker"), /team_swarm_board.*不自行派发/);
   assert.match(await role("helper"), /team_swarm_board.*父 Lead/);
+});
+
+test("workspace Commander scans stop sibling pagination only on AbortError", async () => {
+  const roots = [commanderSnapshot("A", cwd), commanderSnapshot("B", cwd)];
+  for (const error of [new Error("unavailable"), new DOMException("cancelled", "AbortError")]) {
+    const pages: string[] = [];
+    const paseo = { agents: { list: async ({ filter, page }: HostAgentListOptions) => {
+      const parent = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+      if (!parent) return { entries: roots.map(agent => ({ agent })), pageInfo: { nextCursor: null } };
+      pages.push(parent + ":" + (page?.cursor ?? "first"));
+      if (parent === "A") throw error;
+      return { entries: [], pageInfo: { nextCursor: page?.cursor ? null : "second" } };
+    } } } as unknown as HostPaseoApi;
+    await handleWorkspaceTeamState({ workspaceId: "workspace" }, paseo, DEFAULT_TEAM_SETTINGS, homeDir);
+    assert.deepEqual(pages, error.name === "AbortError" ? ["A:first", "B:first"] : ["A:first", "B:first", "B:second"]);
+  }
+});
+
+test("subscription abort stops workspace and Commander pagination in flight", async t => {
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => true });
+  t.after(() => runtime.dispose());
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  for (const phase of ["workspace", "children"]) {
+    const controller = new AbortController();
+    const pages: string[] = [];
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "local" } }) },
+      agents: { list: async ({ filter, page }: HostAgentListOptions) => {
+        const scope = filter?.labels ? "children" : "workspace";
+        pages.push(scope);
+        if (scope === phase) controller.abort();
+        return {
+          entries: [{ agent: commanderSnapshot(agentId, cwd) }],
+          pageInfo: { nextCursor: scope === phase && !page?.cursor ? "more" : null },
+        };
+      } },
+    } as unknown as HostPaseoApi;
+    const push = t.mock.fn(async () => {});
+    await handlers.get(swarmUpdatesSubscription.name)!({ workspaceId: "workspace" }, { paseo, signal: controller.signal, push });
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(pages, phase === "workspace" ? ["workspace"] : ["workspace", "children"]);
+    assert.equal(push.mock.callCount(), 0);
+  }
+});
+
+test("Swarm subscription stops before authoritative sync when a Commander child list aborts", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => true });
+  t.after(() => runtime.dispose());
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  const sync = t.mock.method(runtime, "subscriptionSync", async () => ({
+    kind: "event" as const, event: {
+      rootCommanderId: agentId, runId: "run", generation: 1, revision: 1, status: "active" as const, reason: "sync" as const,
+      warningCount: 0, errorCount: 0, totalAvailableSlots: 1, totalReserved: 0, updatedAtMs: 10,
+    },
+  }));
+  const root = commanderSnapshot(agentId, cwd);
+  const scans: (string | undefined)[] = [];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    agents: { list: async ({ filter }: HostAgentListOptions) => {
+      const parent = filter?.labels?.[PARENT_AGENT_ID_LABEL];
+      scans.push(parent);
+      if (parent === root.id) throw new DOMException("child list cancelled", "AbortError");
+      return { entries: [{ agent: root }], pageInfo: { nextCursor: null } };
+    } },
+  } as unknown as HostPaseoApi;
+  const { signal } = new AbortController();
+  const push = t.mock.fn(async () => {});
+  const retry = t.mock.method(globalThis, "setTimeout");
+  const cleanup = await handlers.get(swarmUpdatesSubscription.name)!({ workspaceId: root.workspaceId }, { paseo, signal, push });
+  assert.ok(typeof cleanup === "function");
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(10_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(scans, [undefined, root.id]);
+  assert.equal(retry.mock.callCount(), 0);
+  assert.equal(sync.mock.callCount(), 0);
+  assert.equal(push.mock.callCount(), 0);
+  cleanup();
+  assert.deepEqual(getEventListeners(signal, "abort"), []);
+});
+
+test("workspace scan stops follow-up reads after the main list or missing-agent refresh aborts", async t => {
+  const root = commanderSnapshot(agentId, cwd);
+  for (const phase of ["main", "refresh"]) {
+    const refresh = t.mock.fn(async () => { throw new DOMException("refresh cancelled", "AbortError"); });
+    const list = t.mock.fn(async () => {
+      if (phase === "main") throw new DOMException("list cancelled", "AbortError");
+      return { entries: [{ agent: root }], pageInfo: { nextCursor: null } };
+    });
+    const paseo = { agents: { list, ref: () => ({ refresh }) } } as unknown as HostPaseoApi;
+    await handleWorkspaceTeamState({ workspaceId: root.workspaceId, agentId: "missing" }, paseo, DEFAULT_TEAM_SETTINGS, homeDir);
+    assert.equal(refresh.mock.callCount(), phase === "main" ? 0 : 1, phase);
+    assert.equal(list.mock.callCount(), 1, phase);
+  }
+});
+
+test("Swarm subscription shares one backoff budget across address and list failures", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => true });
+  t.after(() => runtime.dispose());
+  const subscribe = t.mock.method(runtime, "subscribeUpdates");
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  const hosts = t.mock.fn(async () => ({ self: { serverId: "local" } }));
+  hosts.mock.mockImplementationOnce(async () => ({ self: { serverId: "" } }));
+  const list = t.mock.fn(async () => { throw new Error("offline"); });
+  const paseo = { hosts: { list: hosts }, agents: { list } } as unknown as HostPaseoApi;
+  const push = t.mock.fn(async () => {});
+  const cleanup = await handlers.get(swarmUpdatesSubscription.name)!({ workspaceId: "workspace" }, {
+    paseo, signal: new AbortController().signal, push,
+  });
+  assert.ok(typeof cleanup === "function");
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  assert.equal(subscribe.mock.callCount(), 0);
+  let attempts = 0;
+  for (const delay of [250, 500, 1000, 2000, 4000]) {
+    t.mock.timers.tick(delay - 1);
+    await flush();
+    assert.equal(list.mock.callCount(), attempts);
+    t.mock.timers.tick(1);
+    await flush();
+    assert.equal(list.mock.callCount(), ++attempts);
+  }
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(hosts.mock.callCount(), 2);
+  assert.equal(subscribe.mock.callCount(), 1);
+  assert.equal(list.mock.callCount(), 5);
+  assert.equal(push.mock.callCount(), 0);
+  cleanup();
+});
+
+test("Swarm subscription cancels address retries and ignores late host resolution", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => true });
+  t.after(() => runtime.dispose());
+  const subscribe = t.mock.method(runtime, "subscribeUpdates");
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  const push = t.mock.fn(async () => {});
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const stop of ["AbortError", "cleanup", "abort", "late"]) {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const list = t.mock.fn(async () => {
+      if (stop === "AbortError") throw new DOMException("cancelled", "AbortError");
+      if (stop !== "late") throw new Error("offline");
+      await pending;
+      return { self: { serverId: "local" } };
+    });
+    const controller = new AbortController();
+    const paseo = { hosts: { list } } as unknown as HostPaseoApi;
+    const cleanup = await handlers.get(swarmUpdatesSubscription.name)!({ workspaceId: "workspace" }, {
+      paseo, signal: controller.signal, push,
+    });
+    assert.ok(typeof cleanup === "function");
+    await flush();
+    if (stop === "abort") controller.abort();
+    if (stop === "cleanup" || stop === "late") cleanup();
+    release();
+    await flush();
+    t.mock.timers.tick(10_000);
+    await flush();
+    assert.equal(list.mock.callCount(), 1, stop);
+    assert.equal(subscribe.mock.callCount(), 0, stop);
+    assert.equal(push.mock.callCount(), 0, stop);
+    cleanup();
+  }
+});
+
+test("Swarm subscription bounds list and Root discovery retries and cancels on cleanup, abort or live updates", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => true });
+  t.after(() => runtime.dispose());
+  const subscribe = t.mock.method(runtime, "subscribeUpdates");
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  let offline = true;
+  const list = t.mock.fn(async () => {
+    if (offline) throw new Error("list offline");
+    return { entries: [], pageInfo: { nextCursor: null } };
+  });
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    agents: { list, ref: () => ({ address: { serverId: "local" } }) },
+  } as unknown as HostPaseoApi;
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  async function connect(rootCommanderId?: string) {
+    const events: SwarmUpdatesEvent[] = [];
+    const controller = new AbortController();
+    const cleanup = await handlers.get(swarmUpdatesSubscription.name)!({ workspaceId: "workspace", rootCommanderId }, {
+      paseo, signal: controller.signal, push: async event => { events.push(swarmUpdatesSubscription.event.parse(event)); },
+    });
+    assert.ok(typeof cleanup === "function");
+    await flush();
+    assert.equal(events.length, 0);
+    return { events, cleanup, controller };
+  }
+  const clear = t.mock.method(globalThis, "clearTimeout");
+  async function checkCancellation(stop: "cleanup" | "abort" | "live" | "dispose", rootCommanderId?: string) {
+    offline = true;
+    const { events, cleanup, controller } = await connect(rootCommanderId);
+    const calls = list.mock.callCount();
+    const cleared = clear.mock.callCount();
+    if (stop === "cleanup") cleanup();
+    if (stop === "abort") controller.abort();
+    if (stop === "dispose") await runtime.dispose();
+    if (stop === "live") {
+      const listener = subscribe.mock.calls.at(-1)!.arguments[1];
+      await listener({
+        rootCommanderId: agentId, runId: "run", generation: 1, revision: 1, status: "active", reason: "board",
+        warningCount: 0, errorCount: 0, totalAvailableSlots: 1, totalReserved: 0, updatedAtMs: 10,
+      });
+    }
+    assert.equal(clear.mock.callCount(), cleared + 1);
+    assert.ok(clear.mock.calls.at(-1)!.arguments[0] != null);
+    offline = false;
+    t.mock.timers.tick(10_000);
+    await flush();
+    assert.equal(list.mock.callCount(), calls);
+    assert.deepEqual(events.map(event => event.reason), stop === "live" ? ["board"] : []);
+    cleanup();
+  }
+
+  for (const stop of ["cleanup", "abort", "live"] as const) {
+    await checkCancellation(stop);
+    await checkCancellation(stop, agentId);
+  }
+
+  offline = true;
+  const exhausted = await connect();
+  const initialCalls = list.mock.callCount();
+  for (const delay of [250, 500, 1000, 2000, 4000]) {
+    t.mock.timers.tick(delay);
+    await flush();
+  }
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(list.mock.callCount(), initialCalls + 5);
+  assert.deepEqual(exhausted.events, []);
+  exhausted.cleanup();
+
+  const recovered = await connect();
+  offline = false;
+  t.mock.timers.tick(250);
+  await flush();
+  assert.equal(recovered.events.length, 1);
+  assert.partialDeepStrictEqual(recovered.events[0], { reason: "sync", rootCommanderId: null });
+  recovered.cleanup();
+  await checkCancellation("dispose", agentId);
+});
+
+test("Swarm subscription retries rejected handshakes but stops on AbortError or a rejected push", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runtime = new SwarmRuntimeService({ homeDir, getSettings: settings.getSettings, isReady: () => true });
+  t.after(() => runtime.dispose());
+  const handlers = registeredHandlers(undefined, undefined, settings.getSettings, undefined, runtime);
+  const paseo = { agents: { ref: () => ({ address: { serverId: "local" } }) } } as unknown as HostPaseoApi;
+  const sync = t.mock.method(runtime, "subscriptionSync", async () => ({
+    kind: "event" as const, event: {
+      rootCommanderId: agentId, runId: "run", generation: 1, revision: 1, status: "active" as const, reason: "sync" as const,
+      warningCount: 0, errorCount: 0, totalAvailableSlots: 1, totalReserved: 0, updatedAtMs: 10,
+    },
+  }));
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const push = t.mock.fn(async () => { throw new Error("stream closed"); });
+  const connect = async () => {
+    const cleanup = await handlers.get(swarmUpdatesSubscription.name)!({ workspaceId: "workspace", rootCommanderId: agentId }, {
+      paseo, signal: new AbortController().signal, push,
+    });
+    assert.ok(typeof cleanup === "function");
+    await flush();
+    return cleanup;
+  };
+  sync.mock.mockImplementationOnce(async () => { throw new Error("discovery offline"); });
+  const cleanup = await connect();
+  t.mock.timers.tick(249);
+  await flush();
+  assert.equal(sync.mock.callCount(), 1);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(push.mock.callCount(), 1);
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(sync.mock.callCount(), 2);
+  cleanup();
+
+  sync.mock.mockImplementationOnce(async () => { throw new DOMException("cancelled", "AbortError"); });
+  const cancelled = await connect();
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.equal(sync.mock.callCount(), 3);
+  assert.equal(push.mock.callCount(), 1);
+  cancelled();
 });
 
 test("Swarm subscription waits for ready, aborts promptly, and rejects failed initialization", async t => {

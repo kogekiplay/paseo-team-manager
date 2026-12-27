@@ -1,12 +1,16 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { SwarmBoardActionV018Schema, swarmBoardExtensionFields, swarmPlanExtensionFields } from "../shared/contracts.ts";
+import { SwarmClaimPathsInputSchema } from "../shared/swarm-claims.ts";
+import { MAX_SWARM_EVENT_PAGE } from "../shared/swarm-events.ts";
 import { TeamMemberSchema } from "../shared/settings.ts";
 import {
   detectSensitiveSwarmSecret, MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_MESSAGES,
   SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmTaskStatusSchema,
 } from "../shared/swarm-board.ts";
 import { refineSwarmId } from "../shared/swarm-capacity.ts";
-import { MAX_SWARM_PLAN_BATCH } from "../shared/swarm-plan.ts";
+import { MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint } from "../shared/swarm-plan.ts";
+import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
 import type { SwarmRuntimeService } from "./swarm-runtime.ts";
 
 const safe = (max: number) => z.string().trim().min(1).max(max)
@@ -19,7 +23,8 @@ const list = (item: z.ZodString) => z.array(item).max(64).optional();
 const batchSize = z.int().min(1).max(MAX_SWARM_PLAN_BATCH);
 
 export const swarmBoardInputSchema = z.strictObject({
-  action: z.enum(["read", "claim", "update", "post", "resolve", "complete_run", "reset_corrupted"]),
+  action: SwarmBoardActionV018Schema,
+  ...swarmBoardExtensionFields,
   operationId: id.optional(),
   taskId: id.optional(),
   expectedVersion: z.int().nonnegative().optional(),
@@ -37,7 +42,7 @@ export const swarmBoardInputSchema = z.strictObject({
   contractKey: id.optional(),
   contractValue: detail.optional(),
   breaking: z.boolean().optional(),
-  resolution: z.enum(["accept_contract", "unblock_task", "reassign_task", "set_integration_status"]).optional(),
+  resolution: z.enum(["accept_contract", "unblock_task", "reassign_task", "drop_task", "set_integration_status", "settle_returned_worktree"]).optional(),
   sinceRevision: z.int().nonnegative().optional(),
   includeCompleted: z.boolean().optional(),
   limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
@@ -46,7 +51,7 @@ export const swarmBoardInputSchema = z.strictObject({
   function requireField(field: string) {
     ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible action field" });
   }
-  if (action !== "read") {
+  if (action !== "read" && action !== "events") {
     if (!operationId) requireField("operationId");
     if (expectedVersion === undefined) requireField("expectedVersion");
   }
@@ -57,6 +62,21 @@ export const swarmBoardInputSchema = z.strictObject({
     if (accept && !data.contractKey) requireField("contractKey");
     if (resolution === "set_integration_status" && !data.integrationStatus) requireField("integrationStatus");
   }
+  if (action === "events") {
+    if (data.beforeSeq !== undefined && data.afterSeq !== undefined) requireField("afterSeq");
+    if (data.limit && data.limit > MAX_SWARM_EVENT_PAGE) requireField("limit");
+  } else if (data.kind || data.beforeSeq !== undefined || data.afterSeq !== undefined) requireField("kind");
+  const files = action === "claim_files" || action === "release_files";
+  if (files || action === "send_back") {
+    if (!taskId) requireField("taskId");
+    if (!expectedVersion) requireField("expectedVersion");
+    if (!data.attempt) requireField("attempt");
+  }
+  if (files !== !!data.paths) requireField("paths");
+  if ((action === "send_back") !== !!data.feedback) requireField("feedback");
+  if (action === "set_brief" ? !data.brief : Object.keys(data).some(key => key.startsWith("brief"))) requireField("brief");
+  if (resolution === "settle_returned_worktree" && !data.attempt) requireField("attempt");
+  if (resolution && action !== "resolve") requireField("resolution");
   if (action === "update" && !data.status) requireField("status");
   if (action === "post") {
     if (!messageKind) requireField("messageKind");
@@ -77,11 +97,13 @@ const planFields = {
   allowLeadSpawn: z.boolean().optional(),
   dependsOn: list(id),
   writePaths: list(safe(1024)),
+  claimScopes: SwarmClaimPathsInputSchema.optional(),
   resources: list(safe(256)),
   contractRefs: list(id),
   acceptance: list(note),
 };
 export const swarmPlanInputSchema = z.strictObject({
+  ...swarmPlanExtensionFields,
   operationId: id,
   goal: detail.optional(),
   newRun: z.boolean().optional(),
@@ -95,13 +117,32 @@ export const swarmPlanInputSchema = z.strictObject({
     targets: z.array(safe(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
   }).optional(),
 }).refine(({ tasks, fanout }) => Boolean(tasks) !== Boolean(fanout), "Choose tasks or fanout")
-  .refine(({ fanout }) => !fanout || fanout.count === fanout.targets.length, "Target count mismatch");
+  .refine(({ fanout }) => !fanout || fanout.count === fanout.targets.length, "Target count mismatch")
+  .refine(data => !!data.brief || !(data.briefAcceptance || data.briefWritePaths || data.briefNonGoals), "Missing brief");
 export type SwarmPlanToolInput = z.infer<typeof swarmPlanInputSchema>;
+
+// Older boards can contain host paths in evidence or messages. Strip private
+// storage fields even if a future projection accidentally passes them through.
+const privateFields = new Set([
+  "stack", "nonce", "ticket", "ledger", "createNonce", SWARM_METADATA_KEYS.createNonce, "consumedWorkspaceId",
+  "reservations", "operationReceipts", "planOperationDigests", "postOperationDigests",
+]);
+function publicWireValue(key: string, value: unknown) {
+  if (privateFields.has(key)) return undefined;
+  if (typeof value !== "string") return value;
+  // HTTP routes in contract bodies such as GET /api are public API notation.
+  const text = value.replace(/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \//g, "");
+  if (detectSensitiveSwarmSecret(value) ||
+      /(?:file:\/\/|(?:^|[\s("'=[\x60:：])(?:\/\S|\\|[a-z]:[\\/])|(?:createNonce|swarm-create-nonce|nonce)\s*[:=])/iu.test(text)) {
+    return "[REDACTED]";
+  }
+  return value;
+}
 
 // Some MCP hosts forward only text to the model, including on tool errors.
 function swarmResponse(summary: string, result: object) {
   const singleLine = summary.replace(/[\r\n]+/g, " ").trim();
-  const json = JSON.stringify(result);
+  const json = JSON.stringify(result, publicWireValue);
   if (typeof json !== "string") throw new Error("Missing Swarm JSON payload");
   const safePayload: unknown = JSON.parse(json);
   if (!safePayload || typeof safePayload !== "object" || Array.isArray(safePayload) || !Object.keys(safePayload).length) {
@@ -110,15 +151,25 @@ function swarmResponse(summary: string, result: object) {
   return { text: singleLine + "\n\n" + json, structuredContent: safePayload };
 }
 
-function failure(result: { ok: false; code: string }) {
-  return { isError: true, ...swarmResponse("蜂群操作失败 · " + result.code, result) };
+const hints: Record<string, string> = {
+  FORBIDDEN_ROLE: "成员只能更新自己的任务。指挥请用 resolve（unblock_task、reassign_task、drop_task、set_integration_status）、send_back 或 complete_run。",
+  VERSION_CONFLICT: "请 read 最新任务与运行版本，更新 expectedVersion 后用新 operationId 重试。",
+  BRIEF_CONFIRMATION_REQUIRED: "请先使用 set_brief 并等待用户确认，再用新的 operationId 派发。",
+  CLAIM_SCOPE_VIOLATION: "请先 read 核对任务的 claimScopes，再认领范围内的文件。",
+  CLAIM_INDEX_UNAVAILABLE: "请核实工作区与运行快照，恢复认领索引后再试。",
+};
+
+function failure(result: { ok: false; code: string; hint?: string }) {
+  const { hint, ...fields } = result;
+  const safeHint = sanitizeSwarmHint(hint ?? hints[result.code] ?? "");
+  return { isError: true, ...swarmResponse("蜂群操作失败 · " + result.code, safeHint ? { ...fields, hint: safeHint } : fields) };
 }
 
 export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () => runtime.isReady()) {
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 增量读取。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现或契约。仅指挥可结束或重置损坏的运行（版本 0）。",
+    description: "read 查黑板，events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现或契约。claim_files、release_files 带 paths 与 attempt。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
@@ -140,7 +191,7 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
   const tool = defineAgentTool({
     name: "team_swarm_plan",
     title: "蜂群批量派发计划",
-    description: "提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–12 项。按同一 operationId 重试。返回原子预留和原生派发参数，由调用者执行。",
+    description: "提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–12 项。按同一 operationId 重试。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。返回原子预留和原生派发参数，由调用者执行。",
     input: swarmPlanInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {

@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { testSwarmEvents } from "./swarm-events.test.ts";
+import { testSwarmClaims } from "./swarm-claims.test.ts";
+import { testSwarmReview } from "./swarm-review.test.ts";
+import { testSwarmBrief } from "./swarm-brief.test.ts";
+import { testV018Acceptance } from "./swarm-v018-acceptance.test.ts";
+import { testProjectTeam } from "./project-team.test.ts";
+import { testTeamPlanning } from "./team-planning.test.ts";
 import { expandSwarmPlanInput } from "../swarm-plan.ts";
 import {
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, parseSwarmBoardSnapshot, postSwarmMessage,
@@ -69,6 +76,49 @@ function restore(board: SwarmBoard) {
 function publicMessage({ operationId, fingerprint, ...message }: SwarmMessage) {
   return message;
 }
+
+// Register the portable suites with this existing test runner and its live CAS fixtures.
+const kit = {
+  test, assert, empty, register, running, success, expectCode, spec, restore, resolve, commander, worker, other,
+  claim, start, done, proposal, scope,
+};
+export type SwarmTestKit = typeof kit;
+testSwarmEvents(kit);
+testSwarmClaims(kit);
+testSwarmReview(kit);
+testSwarmBrief(kit);
+testV018Acceptance(kit);
+testProjectTeam(kit);
+testTeamPlanning(kit);
+
+test("drop_task settles one unclaimed task and redacts secrets without closing the run", () => {
+  const before = register([spec(), spec("still-ready")]);
+  const drop = { kind: "drop_task" as const, ...target, attempt: 1, blocker: "password=private" };
+  expectCode(resolve(before, drop, worker), "UNAUTHORIZED");
+  expectCode(resolve(before, { ...drop, expectedVersion: 2 }), "VERSION_CONFLICT");
+  const result = success(resolve(before, drop));
+  const board = restore(result.board);
+  assert.equal(result.receipt.dropped, true);
+  assert.equal(board.status, "active");
+  assert.partialDeepStrictEqual(board.tasks[0], { status: "failed", ownerAgentId: null, blocker: "[REDACTED]", version: 2 });
+  assert.equal(board.tasks[1].status, "pending");
+  assert.ok(!JSON.stringify(board).includes("private"));
+  expectCode(resolve(board, { ...drop, expectedVersion: 2 }), "INVALID_TRANSITION");
+  expectCode(resolve(board, { taskId: "T1", expectedVersion: 2, kind: "reassign_task", ownerExited: true }), "INVALID_TRANSITION");
+});
+
+test("drop_task requires verified exit for owned tasks and confines delegated Lead authority to direct children", () => {
+  const before = running(register([spec("T1", { allowLeadSpawn: true }), spec("child", { parentTaskId: "T1" }), spec("other")]));
+  const lead = { ...worker, leadTaskId: "T1" };
+  const drop = { kind: "drop_task" as const, taskId: "child", expectedVersion: 1 };
+  expectCode(resolve(before, { ...drop, taskId: "other" }, lead), "UNAUTHORIZED");
+  const settled = success(resolve(before, drop, lead)).board;
+  const owned = { ...drop, taskId: "T1", expectedVersion: 3 };
+  expectCode(resolve(settled, owned), "INVALID_TRANSITION");
+  const board = restore(success(resolve(settled, { ...owned, ownerExited: true })).board);
+  assert.equal(board.tasks[0].status, "failed");
+  assert.equal(board.tasks[1].status, "failed");
+});
 
 test("B01 one of 100 simultaneous claims wins when the root queue applies each CAS to the current board", async () => {
   const initial = register();

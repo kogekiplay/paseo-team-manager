@@ -113,6 +113,16 @@ test("scan accepts flat pagination and single-page hosts, keeping inactive recor
   assert.deepEqual([...scan.liveAgentsById.keys()], ["busy"]);
 });
 
+test("a host AbortError takes precedence over the includeArchived fallback with a live signal", async () => {
+  const { paseo, pages } = host([], { list: () => {
+    throw new DOMException("unsupported includeArchived", "AbortError");
+  } });
+  const { signal } = new AbortController();
+  scanFailed(await scanSwarmHostAgents(paseo, { signal }), "aborted");
+  assert.equal(signal.aborted, false);
+  assert.equal(pages.length, 1);
+});
+
 test("a host that explicitly rejects archive filtering and lacks cursors can still return a complete page", async () => {
   const { paseo, pages } = host([], { list: options => {
     if ("includeArchived" in options || options.filter?.includeArchived) throw new TypeError("unsupported includeArchived");

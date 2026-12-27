@@ -1,7 +1,7 @@
 import type { SwarmWatchdogSummary } from "../shared/swarm-watchdog.ts";
 
 const MAX_DELAY_MS = 2_147_483_647;
-const EXPIRY_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
+const EXPIRY_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 
 type TimerHandle = number | { unref?(): void };
 
@@ -100,6 +100,10 @@ export class SwarmWatchdogScheduler {
     return root.pending;
   }
 
+  async flush(): Promise<void> {
+    await Promise.all([...this.roots.values()].map(root => root.pending));
+  }
+
   removeRoot(rootKey: string): void {
     this.roots.delete(rootKey);
     if (this.enabled()) this.reschedule();
@@ -135,8 +139,9 @@ export class SwarmWatchdogScheduler {
         if (this.roots.get(rootKey) !== root || !this.enabled()) return;
         // Only a failed expiry transition can rearm a consumed deadline.
         const expiry = this.options.expiresAtMs?.(rootKey);
-        if (expiry != null && expiry <= nowMs && root.expiryRetries < EXPIRY_RETRY_DELAYS_MS.length) {
-          root.deadlineMs = this.now() + EXPIRY_RETRY_DELAYS_MS[root.expiryRetries++];
+        if (expiry != null && expiry <= this.now()) {
+          root.deadlineMs = this.now() + EXPIRY_RETRY_DELAYS_MS[root.expiryRetries];
+          root.expiryRetries = Math.min(root.expiryRetries + 1, EXPIRY_RETRY_DELAYS_MS.length - 1);
           this.reschedule();
         }
         continue;

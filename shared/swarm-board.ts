@@ -1,7 +1,19 @@
 import { z } from "zod";
 import {
-  analyzeSwarmBatchConflicts, MAX_SWARM_PLAN_BATCH, normalizeSwarmWritePath, validateSwarmTaskDag, type ExpandedSwarmTask,
+  analyzeSwarmBatchConflicts, detectSensitiveSwarmSecret, isSafeSwarmPublicText, MAX_SWARM_PLAN_BATCH,
+  normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmText, swarmWritePathsConflict,
+  validateSwarmTaskDag, type ExpandedSwarmTask,
 } from "./swarm-plan.ts";
+import {
+  findSwarmFileConflicts, MAX_SWARM_FILE_CLAIMS, MAX_SWARM_TASK_CLAIMS, SwarmClaimPathsInputSchema, SwarmClaimPathsSchema,
+  SwarmFileClaimSchema, validSwarmFileClaims, withinSwarmClaimScope, type SwarmClaimContext, type SwarmFileConflict,
+} from "./swarm-claims.ts";
+import {
+  buildSwarmBrief, checkSwarmBriefPlan, SwarmBriefModeSchema, SwarmBriefFieldsSchema, SwarmBriefSchema, withinSwarmBriefScope, type SwarmBriefFields,
+} from "./swarm-brief.ts";
+import { retireSwarmReservationsForTask, type SwarmReservation, type SwarmReservationLedger } from "./swarm-capacity.ts";
+
+export { detectSensitiveSwarmSecret, sanitizeSwarmText, sanitizeSwarmHint };
 
 export const SWARM_BOARD_VERSION = 1;
 export const MAX_SWARM_TASKS = 512;
@@ -24,6 +36,9 @@ export const SwarmBoardErrorCodeSchema = z.enum([
   "VERSION_CONFLICT", "OPERATION_ID_CONFLICT", "RUN_DRAINING", "TASK_NOT_FOUND", "TASK_LIMIT_EXCEEDED",
   "UNAUTHORIZED", "INVALID_TRANSITION", "UNMET_DEPENDENCY", "ROLE_MISMATCH", "SENSITIVE_CONTENT_REJECTED",
   "PLAN_IDEMPOTENCY_LIMIT_REACHED", "PAYLOAD_TOO_LARGE", "POST_DIGEST_LIMIT_EXCEEDED", "CONTRACT_NOT_FOUND", "SNAPSHOT_TOO_LARGE", "INVALID_SNAPSHOT",
+  "FILE_CLAIM_CONFLICT", "CLAIM_SCOPE_VIOLATION", "CLAIM_LIMIT_EXCEEDED", "CLAIM_INDEX_UNAVAILABLE",
+  "REVIEW_NOT_ALLOWED", "REVIEW_ALREADY_INTEGRATED", "DEPENDENT_ALREADY_STARTED", "ACTIVE_HELPERS", "RETURNED_OWNER_EXCLUDED",
+  "BRIEF_CONFIRMATION_REQUIRED", "BRIEF_SCOPE_VIOLATION", "BRIEF_FROZEN",
 ]);
 export type SwarmRunStatus = z.infer<typeof SwarmRunStatusSchema>;
 export type SwarmTaskStatus = z.infer<typeof SwarmTaskStatusSchema>;
@@ -32,21 +47,11 @@ export type SwarmMessageKind = z.infer<typeof SwarmMessageKindSchema>;
 export type SwarmContractStatus = z.infer<typeof SwarmContractStatusSchema>;
 export type SwarmBoardErrorCode = z.infer<typeof SwarmBoardErrorCodeSchema>;
 
-export function detectSensitiveSwarmSecret(text: string): boolean {
-  return /authorization["']?\s*[:=]|\bbearer\s+\S|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(text)
-    || /\b(?:sk-|AIza|ghp_|gho_|xoxb-|AKIA)[\w-]+/.test(text)
-    || /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@?#]*:[^\s/@?#]+@/i.test(text)
-    || /(?:^|\s)["']?(?:--(?:proxy-)?user(?:=|["']?\s+)|-[uU](?:=|["']?\s+)?)(?:"[^"\r\n:]*:[^"\r\n]+"|'[^'\r\n:]*:[^'\r\n]+'|[^\s:'"]*:[^\s]+)/.test(text)
-    || /(?:^|[^\w-])--(?:api[_-]?key|(?:(?:auth|access|refresh|api)[_-]?)?token|(?:client[_-]?)?secret|password)\s+(?!--)\S/i.test(text)
-    || /(?:api[_-]?key|secret|password|\bpwd)["']?\s*[:=]/i.test(text)
-    || /(?<!\b(?:design|color|style|theme|spacing|font|layout|css|ui|motion)[_-])token["']?\s*[:=]/i.test(text);
-}
-
-export function sanitizeSwarmText(text: string, maxChars: number): string {
-  // Redact the entire field before truncation, including multiline or incomplete PEM blocks.
-  const safe = detectSensitiveSwarmSecret(text) ? "[REDACTED]" : text;
-  return safe.slice(0, Math.max(0, maxChars)).replace(/[\ud800-\udbff]$/, "");
-}
+export const SwarmHintSchema = z.string().min(1).max(240).refine(value => sanitizeSwarmHint(value) === value);
+export const SwarmFailureSchema = z.strictObject({
+  ok: z.literal(false), code: z.string().min(1).max(80).regex(/^[A-Z][A-Z_0-9]*$/), hint: SwarmHintSchema.optional(),
+});
+export type SwarmFailure = z.infer<typeof SwarmFailureSchema>;
 
 const positive = z.int().positive();
 const nonnegative = z.int().nonnegative();
@@ -57,13 +62,16 @@ const id = safeText(256).refine(value => value.trim() === value && !/[\u0000-\u0
 const note = safeText(MAX_SWARM_MESSAGE_CHARS);
 const contractBody = safeText(MAX_SWARM_CONTRACT_CHARS);
 const ids = z.array(id).max(MAX_SWARM_TASKS);
-const writePath = safeText(1024).transform((path, ctx) => {
-  try {
-    return normalizeSwarmWritePath(path, false);
-  } catch {
-    ctx.addIssue({ code: "custom", message: "Invalid write path" });
-    return z.NEVER;
-  }
+const writePath = z.codec(safeText(1024), z.string().min(1).max(1024), {
+  decode(path, ctx) {
+    try {
+      return normalizeSwarmWritePath(path, false);
+    } catch {
+      ctx.issues.push({ code: "custom", input: path, message: "Invalid write path" });
+      return z.NEVER;
+    }
+  },
+  encode: path => path,
 });
 const scope = { serverId: id, rootCommanderId: id, runId: id, generation: nonnegative };
 
@@ -75,11 +83,15 @@ export const SwarmActorSchema = z.strictObject({
 export type SwarmActor = z.infer<typeof SwarmActorSchema>;
 
 const contractRef = z.strictObject({ contractKey: id, version: positive.nullable() });
-const inputRef = z.union([contractRef, id.transform(value => {
-  const suffix = /@([0-9]+)$/.exec(value);
-  return suffix ? { contractKey: value.slice(0, suffix.index), version: Number(suffix[1]) }
-    : { contractKey: value, version: null };
-}).pipe(contractRef)]);
+const inputRef = z.codec(z.union([contractRef, id]), contractRef, {
+  decode(value) {
+    if (typeof value !== "string") return value;
+    const suffix = /@([0-9]+)$/.exec(value);
+    return suffix ? { contractKey: value.slice(0, suffix.index), version: Number(suffix[1]) }
+      : { contractKey: value, version: null };
+  },
+  encode: value => value,
+});
 const taskFields = {
   taskId: id, parentTaskId: id.nullable(), roleId: id, title: note, goal: contractBody,
   dependsOn: ids, writePaths: z.array(writePath).max(MAX_SWARM_TASKS), resources: ids,
@@ -89,6 +101,7 @@ const taskFields = {
 const handoffNotes = z.array(note).max(MAX_SWARM_TASKS).optional();
 export const SwarmTaskInputSchema = z.strictObject({
   ...taskFields, parentTaskId: taskFields.parentTaskId.default(null), dependsOn: ids.default([]),
+  claimScopes: SwarmClaimPathsInputSchema.optional(),
   writePaths: taskFields.writePaths.default([]), resources: ids.default([]),
   isolation: taskFields.isolation.default("inherit"), workspaceId: taskFields.workspaceId.default(null),
   baseRef: taskFields.baseRef.default(null), allowLeadSpawn: z.boolean().default(false),
@@ -101,14 +114,36 @@ const lateProposal = z.strictObject({
   authorAgentId: id, attempt: positive, status: terminalStatus, evidence: note.nullable(),
   blocker: note.nullable(), createdAtMs: nonnegative, revision: positive,
 });
+export const SwarmFeedbackSchema = note.refine(text => isSafeSwarmPublicText(text.replace(/[\n\r\t]/g, " ")));
+export const SwarmReviewReturnSchema = z.strictObject({
+  attempt: positive, returnedBy: id, reviewedBy: id, feedback: SwarmFeedbackSchema, returnedAtMs: nonnegative,
+  previousEvidence: safeText(300).optional(), previousWorkspaceId: id.optional(), previousBranchName: id.optional(),
+});
+export type SwarmReviewReturn = z.infer<typeof SwarmReviewReturnSchema>;
+const returnedWorktree = z.strictObject({
+  taskId: id, attempt: positive, ownerAgentId: id, workspaceId: id.optional(), branchName: id.optional(),
+});
 export const SwarmTaskSchema = z.strictObject({
+  claimScopes: SwarmClaimPathsSchema.optional(), claimedAtMs: nonnegative.nullish(),
+  returnedBy: id.nullish(), reviewedBy: id.nullish(), feedback: SwarmFeedbackSchema.nullish(),
+  reviewHistory: z.array(SwarmReviewReturnSchema).max(8).optional(), dropped: z.literal(true).optional(),
+  awaitingRedispatch: z.literal(true).optional(),
   ...taskFields, ownerAgentId: id.nullable(), attempt: positive, status: SwarmTaskStatusSchema,
   integrationStatus: SwarmIntegrationStatusSchema, version: positive, needsContractReview: z.boolean(),
   waitingOn: ids, progressNote: note.nullable(), createdAtMs: nonnegative, updatedAtMs: nonnegative,
   lastProgressAtMs: nonnegative.nullable(), evidence: note.nullable(), blocker: note.nullable(),
   previousOwnerAgentIds: z.array(id.nullable()), lateProposals: z.array(lateProposal),
 }).refine(task =>
-  (task.ownerAgentId === null) === (task.status === "pending")
+  (task.dropped ? task.status === "failed" && !!task.blocker : (task.ownerAgentId === null) === (task.status === "pending"))
+  && (!task.awaitingRedispatch || (task.status === "pending" && task.returnedBy && task.previousOwnerAgentIds.at(-1) === task.returnedBy))
+  && (task.claimedAtMs == null || (task.ownerAgentId !== null && task.claimedAtMs >= task.createdAtMs && task.claimedAtMs <= task.updatedAtMs))
+  && (!task.reviewHistory || task.reviewHistory.every((review, index, history) =>
+    review.attempt > (history[index - 1]?.attempt ?? 0) && review.attempt < task.attempt
+    && review.returnedBy !== review.reviewedBy && task.previousOwnerAgentIds[review.attempt - 1] === review.returnedBy
+    && review.returnedAtMs >= task.createdAtMs && review.returnedAtMs <= task.updatedAtMs))
+  && (task.returnedBy ? task.returnedBy !== task.ownerAgentId && task.reviewHistory?.at(-1)?.returnedBy === task.returnedBy
+    && task.reviewedBy === task.reviewHistory.at(-1)?.reviewedBy && task.feedback === task.reviewHistory.at(-1)?.feedback
+    : !task.reviewedBy && !task.feedback && !task.reviewHistory?.length)
   && (task.integrationStatus === "none" || task.status === "done")
   && (task.status !== "done" || !!task.evidence)
   && (task.status !== "blocked" || !!task.blocker || task.waitingOn.length > 0 || task.needsContractReview)
@@ -157,8 +192,12 @@ const planDigestSchema = planDetails.safeExtend({
 });
 export type SwarmPlanOperationDigest = z.infer<typeof planDigestSchema>;
 
+const receiptPaths = z.array(SwarmClaimPathsSchema.element).max(16).optional();
 const receiptSchema = z.strictObject({
   plan: planDetails.optional(),
+  claimedPaths: receiptPaths, alreadyHeldPaths: receiptPaths, releasedPaths: receiptPaths,
+  returnedBy: id.optional(), reviewedBy: id.optional(), feedback: SwarmFeedbackSchema.optional(),
+  briefVersion: positive.optional(), dropped: z.literal(true).optional(),
   agentId: id, operationId: id, fingerprint: operationFingerprint, revision: positive,
   taskId: id.optional(), taskVersion: positive.optional(), attempt: positive.optional(), lateProposal: z.boolean().optional(),
   messageId: id.optional(), deduplicated: z.boolean().optional(), contractKey: id.optional(), contractVersion: positive.optional(),
@@ -179,6 +218,9 @@ export const SwarmBoardSnapshotSchema = z.strictObject({
   version: z.literal(SWARM_BOARD_VERSION), ...scope, status: SwarmRunStatusSchema,
   revision: nonnegative, oldestAvailableRevision: nonnegative, createdAtMs: nonnegative, updatedAtMs: nonnegative,
   tasks: z.array(SwarmTaskSchema).max(MAX_SWARM_TASKS), contracts: z.array(SwarmContractSchema),
+  briefMode: SwarmBriefModeSchema.optional(),
+  brief: SwarmBriefSchema.optional(), fileClaims: z.array(SwarmFileClaimSchema).max(MAX_SWARM_FILE_CLAIMS).optional(),
+  returnedWorktrees: z.array(returnedWorktree).optional(),
   messages: z.array(SwarmMessageSchema).max(MAX_SWARM_MESSAGES),
   operationReceipts: z.array(receiptSchema).max(MAX_SWARM_OPERATION_RECEIPTS),
   postOperationDigests: z.array(postDigestSchema).max(MAX_SWARM_POST_DIGESTS).optional(),
@@ -189,6 +231,14 @@ export const SwarmBoardSnapshotSchema = z.strictObject({
     || !validTaskGraph(board.tasks)) return false;
   const taskIds = new Set(board.tasks.map(task => task.taskId));
   if (board.status === "completed" && board.tasks.some(live)) return false;
+  if (board.brief && (board.brief.createdByAgentId !== board.rootCommanderId
+    || board.brief.createdAtMs < board.createdAtMs || board.brief.updatedAtMs > board.updatedAtMs
+    || (board.brief.status === "pending" && (board.tasks.length || board.status !== "active"))
+    || board.tasks.some(task => !withinSwarmBriefScope(board.brief, task)))) return false;
+  if (!validSwarmFileClaims(board) || board.fileClaims?.some(item =>
+    item.claimedAtMs < board.createdAtMs || item.claimedAtMs > board.updatedAtMs)) return false;
+  if (board.returnedWorktrees?.some(tree => board.tasks.find(task => task.taskId === tree.taskId)
+    ?.previousOwnerAgentIds[tree.attempt - 1] !== tree.ownerAgentId)) return false;
   const versions = new Map<string, number>();
   const accepted = new Set<string>();
   for (const contract of board.contracts) {
@@ -245,6 +295,9 @@ export interface SwarmBoardError {
   ok: false;
   code: SwarmBoardErrorCode;
   latestTask?: ReturnType<typeof taskSummary>;
+  hint?: string;
+  conflicts?: SwarmFileConflict[];
+  dependentTaskIds?: string[];
 }
 export type SwarmBoardResult = { ok: true; board: SwarmBoard } | SwarmBoardError;
 export type SwarmBoardWriteResult =
@@ -274,13 +327,13 @@ function immutable<T>(value: T): T {
   return value;
 }
 
-const createInput = z.strictObject({ ...scope, nowMs: nonnegative });
+const createInput = z.strictObject({ ...scope, nowMs: nonnegative, briefMode: SwarmBriefModeSchema.optional() });
 export function createSwarmBoard(input: z.input<typeof createInput>): SwarmBoardResult {
   const parsed = createInput.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
   const { nowMs, ...identity } = parsed.data;
   return { ok: true, board: immutable({
-    ...identity, version: SWARM_BOARD_VERSION, status: "active", revision: 0, oldestAvailableRevision: 0,
+    briefMode: "auto", ...identity, version: SWARM_BOARD_VERSION, status: "active", revision: 0, oldestAvailableRevision: 0,
     createdAtMs: nowMs, updatedAtMs: nowMs, tasks: [], contracts: [], messages: [], operationReceipts: [],
   }) };
 }
@@ -369,7 +422,8 @@ type WriteContext = {
 };
 type Change = {
   ok: true;
-  patch: Partial<Pick<SwarmBoard, "status" | "tasks" | "messages" | "contracts" | "oldestAvailableRevision">>;
+  patch: Partial<Pick<SwarmBoard, "status" | "tasks" | "messages" | "contracts" | "oldestAvailableRevision"
+    | "fileClaims" | "brief" | "briefMode" | "returnedWorktrees">>;
   result?: Omit<SwarmOperationReceipt, "agentId" | "operationId" | "fingerprint" | "revision">;
 };
 
@@ -413,6 +467,7 @@ function write<T extends WriteInput & WriteContext>(
     ...board, ...change.patch, revision, updatedAtMs: change.result?.deduplicated ? board.updatedAtMs : updatedAtMs,
     operationReceipts: [...board.operationReceipts, receipt].slice(-MAX_SWARM_OPERATION_RECEIPTS),
   };
+  if (next.brief === undefined) delete next.brief;
   if (receipt.plan) {
     next.planOperationDigests = {
       ...board.planOperationDigests,
@@ -430,9 +485,44 @@ function acceptedContract(board: SwarmBoard, key: string) {
   return board.contracts.find(contract => contract.contractKey === key && contract.status === "accepted");
 }
 
+const setBriefInput = SwarmBriefFieldsSchema.extend({ ...writeFields, expectedVersion: nonnegative });
+export function setSwarmBrief(board: SwarmBoard, input: z.input<typeof setBriefInput>): SwarmBoardWriteResult {
+  return write(board, "set_brief", setBriefInput, input, data => {
+    if (data.actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
+    if (board.status !== "active") return failure("RUN_DRAINING");
+    if (board.revision !== data.expectedVersion) return failure("VERSION_CONFLICT");
+    if (board.tasks.length || board.brief?.status === "confirmed") return failure("BRIEF_FROZEN");
+    const required = board.briefMode === "required" || board.brief?.status === "pending";
+    if (required && data.briefApproval === "auto") return failure("BRIEF_CONFIRMATION_REQUIRED");
+    const { actor, expectedVersion, operationId, nowMs, ...fields } = data;
+    const briefMode = required ? "required" : fields.briefApproval ?? "auto";
+    const brief = buildSwarmBrief({ ...fields, briefApproval: briefMode }, actor.agentId, nowMs, board.brief);
+    return { ok: true, patch: { brief, briefMode }, result: { briefVersion: brief.version } };
+  });
+}
+
+// Trusted user RPC only. MCP tools have no equivalent confirmation parameter.
+const briefDecision = z.strictObject({
+  ...writeFields, expectedVersion: nonnegative, briefVersion: positive, decision: z.enum(["confirm", "cancel"]),
+});
+export function decideSwarmBrief(board: SwarmBoard, input: z.input<typeof briefDecision>): SwarmBoardWriteResult {
+  return write(board, "decide_brief", briefDecision, input, data => {
+    if (data.actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
+    const { brief } = board;
+    if (data.expectedVersion !== board.revision || data.briefVersion !== brief?.version) return failure("VERSION_CONFLICT");
+    if (board.status !== "active" || brief.status !== "pending" || board.tasks.length) return failure("INVALID_TRANSITION");
+    if (data.decision === "cancel") return { ok: true, patch: { status: "completed", brief: undefined } };
+    const version = brief.version + 1;
+    return {
+      ok: true, result: { briefVersion: version },
+      patch: { brief: { ...brief, version, status: "confirmed", confirmedAtMs: data.nowMs, updatedAtMs: data.nowMs } },
+    };
+  });
+}
+
 const registerInput = z.strictObject({
   ...writeFields, plan: planInput.optional(), tasks: z.array(SwarmTaskInputSchema).min(1), reassignTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(),
-  replanTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(),
+  replanTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(), brief: SwarmBriefFieldsSchema.optional(),
 });
 export function registerSwarmTasks(
   board: SwarmBoard, input: WriteInput & {
@@ -440,9 +530,16 @@ export function registerSwarmTasks(
     plan?: z.infer<typeof planInput>;
     reassignTaskIds?: ReadonlySet<string>;
     replanTaskIds?: ReadonlySet<string>;
+    brief?: SwarmBriefFields;
   },
 ): SwarmBoardWriteResult {
-  return write(board, "register", registerInput, input, ({ actor, tasks, plan, nowMs, reassignTaskIds, replanTaskIds }) => {
+  return write(board, "register", registerInput, input, ({ actor, tasks, plan, nowMs, reassignTaskIds, replanTaskIds, brief }) => {
+    const gate = checkSwarmBriefPlan(board.brief, { briefMode: board.briefMode, briefApproval: brief?.briefApproval });
+    if (!gate.ok) return gate;
+    if (brief && actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
+    if (brief && (board.tasks.length || board.brief)) return failure("BRIEF_FROZEN");
+    const runBrief = brief ? buildSwarmBrief(brief, actor.agentId, nowMs) : board.brief;
+    if (tasks.some(task => !withinSwarmBriefScope(runBrief, task))) return failure("BRIEF_SCOPE_VIOLATION");
     if (plan && plan.ticketIds.length !== tasks.length) return failure("INVALID_TRANSITION");
     if (board.status !== "active") return failure("RUN_DRAINING");
     if (tasks.length > MAX_SWARM_TASKS) return failure("TASK_LIMIT_EXCEEDED");
@@ -453,9 +550,15 @@ export function registerSwarmTasks(
       const previous = byId.get(spec.taskId);
       if (incoming.has(spec.taskId)) return failure("UNMET_DEPENDENCY");
       incoming.add(spec.taskId);
-      const replan = replanTaskIds?.has(spec.taskId) ?? false;
+      const replan = !previous?.awaitingRedispatch && replanTaskIds?.has(spec.taskId) === true;
       if (previous && (previous.status !== "pending" || previous.ownerAgentId !== null ||
-          (!replan && (!reassignTaskIds?.has(spec.taskId) || previous.attempt <= 1)))) return failure("UNMET_DEPENDENCY");
+          (!replan && !previous.awaitingRedispatch && (!reassignTaskIds?.has(spec.taskId) || previous.attempt <= 1)))) return failure("UNMET_DEPENDENCY");
+      if (previous?.returnedBy && previous.roleId !== spec.roleId) return failure("ROLE_MISMATCH");
+      if (spec.writePaths.length && board.fileClaims?.length) {
+        const conflicts = board.fileClaims.some(claim => (!spec.workspaceId || claim.workspaceId === spec.workspaceId)
+          && spec.writePaths.some(path => swarmWritePathsConflict(path.normalize("NFC"), claim.path)));
+        if (conflicts) return failure("FILE_CLAIM_CONFLICT");
+      }
       // Explicit reassign already advanced the attempt. An expired unused dispatch advances here.
       const attempt = previous ? previous.attempt + Number(replan) : 1;
       const task: SwarmTask = {
@@ -463,6 +566,10 @@ export function registerSwarmTasks(
         version: (previous?.version ?? 0) + 1, createdAtMs: previous?.createdAtMs ?? nowMs,
         previousOwnerAgentIds: previous && replan ? [...previous.previousOwnerAgentIds, null] : previous?.previousOwnerAgentIds ?? [],
         lateProposals: previous?.lateProposals ?? [],
+        ...(previous?.returnedBy && {
+          returnedBy: previous.returnedBy, reviewedBy: previous.reviewedBy,
+          feedback: previous.feedback, reviewHistory: previous.reviewHistory,
+        }),
         contractRefs: spec.contractRefs.map(({ contractKey, version }) => ({
           contractKey, version: version ?? acceptedContract(board, contractKey)?.version ?? null,
         })),
@@ -484,7 +591,7 @@ export function registerSwarmTasks(
       }
     }
     return {
-      ok: true, patch: { tasks: all },
+      ok: true, patch: { tasks: all, ...(brief && { brief: runBrief }) },
       result: plan && { plan: {
         taskIds: tasks.map(task => task.taskId), ticketIds: plan.ticketIds,
         branchNames: tasks.map(task => task.branchName ?? null), recordedAtMs: nowMs,
@@ -502,7 +609,11 @@ function ready(board: SwarmBoard, task: SwarmTask) {
 
 function replaceTask(board: SwarmBoard, task: SwarmTask, proposal = false): Change {
   return {
-    ok: true, patch: { tasks: board.tasks.map(current => current.taskId === task.taskId ? task : current) },
+    ok: true, patch: {
+      tasks: board.tasks.map(current => current.taskId === task.taskId ? task : current),
+      ...(!live(task) && board.fileClaims?.length
+        ? { fileClaims: board.fileClaims.filter(claim => claim.taskId !== task.taskId) } : {}),
+    },
     result: { taskId: task.taskId, taskVersion: task.version, attempt: task.attempt, ...(proposal && { lateProposal: true }) },
   };
 }
@@ -518,11 +629,104 @@ export function claimSwarmTask(board: SwarmBoard, input: z.input<typeof claimInp
     if (task.version !== expectedVersion) return failure("VERSION_CONFLICT", task);
     if (task.status !== "pending") return failure("INVALID_TRANSITION");
     if (task.roleId !== actor.roleId) return failure("ROLE_MISMATCH");
+    if (task.returnedBy === actor.agentId) return failure("RETURNED_OWNER_EXCLUDED");
     if (!ready(board, task)) return failure("UNMET_DEPENDENCY");
+    const { awaitingRedispatch, ...current } = task;
     return replaceTask(board, {
-      ...task, ownerAgentId: actor.agentId, status: "claimed", version: task.version + 1, updatedAtMs: nowMs,
+      ...current, ownerAgentId: actor.agentId, status: "claimed", version: task.version + 1, updatedAtMs: nowMs, claimedAtMs: nowMs,
     });
   });
+}
+
+const fileInput = z.strictObject({
+  ...writeFields, ...taskTarget, attempt: positive, paths: SwarmClaimPathsInputSchema,
+});
+export type SwarmFileOperation = z.input<typeof fileInput>;
+
+function changeFiles(
+  board: SwarmBoard, action: "claim_files" | "release_files", input: SwarmFileOperation, context: SwarmClaimContext,
+): SwarmBoardWriteResult {
+  return write(board, action, fileInput, input, ({ taskId, actor, paths, expectedVersion, attempt, nowMs }, revision) => {
+    const task = board.tasks.find(item => item.taskId === taskId);
+    if (!task) return failure("TASK_NOT_FOUND");
+    const { workspaceId, caseInsensitive } = context;
+    if (!live(task) || actor.agentId !== task.ownerAgentId || actor.roleId !== task.roleId
+      || !id.safeParse(workspaceId).success || !isSafeSwarmPublicText(workspaceId)
+      || (task.workspaceId && task.workspaceId !== workspaceId)
+      || (context.taskWorkspaces?.has(taskId) && context.taskWorkspaces.get(taskId) !== workspaceId)) return failure("UNAUTHORIZED");
+    if (attempt !== task.attempt || task.version !== expectedVersion) return failure("VERSION_CONFLICT", task);
+    const claims = board.fileClaims ?? [];
+    const owned = claims.filter(item => item.taskId === taskId);
+    if (owned.some(item => item.workspaceId !== workspaceId)) return failure("UNAUTHORIZED");
+    const key = (path: string) => normalizeSwarmClaimPath(path, caseInsensitive);
+    const requested = new Map(paths.map(path => [key(path), path]));
+    const held = new Map(owned.map(claim => [key(claim.path), claim.path]));
+    const alreadyHeldPaths = owned.filter(item => requested.has(key(item.path))).map(item => item.path);
+    const added = [...requested.values()].filter(path => !held.has(key(path)));
+    const releasing = action === "release_files";
+    if (!releasing) {
+      if (board.status !== "active") return failure("RUN_DRAINING");
+      if (context.indexAvailable === false) return failure("CLAIM_INDEX_UNAVAILABLE");
+      if (added.some(path => !withinSwarmClaimScope(path, task.claimScopes ?? [], caseInsensitive))) {
+        return failure("CLAIM_SCOPE_VIOLATION");
+      }
+      if (owned.length + added.length > MAX_SWARM_TASK_CLAIMS || claims.length + added.length > MAX_SWARM_FILE_CLAIMS) {
+        return failure("CLAIM_LIMIT_EXCEEDED");
+      }
+      const conflicts = findSwarmFileConflicts(board, taskId, added, context);
+      if (conflicts.length) return { ...failure("FILE_CLAIM_CONFLICT"), conflicts };
+    }
+    const result = releasing ? { releasedPaths: alreadyHeldPaths } : { claimedPaths: added, alreadyHeldPaths };
+    if (!(releasing ? alreadyHeldPaths : added).length) {
+      return { ok: true, patch: {}, result: { ...result, taskId, attempt, taskVersion: task.version, deduplicated: true } };
+    }
+    const change = replaceTask(board, {
+      ...task, version: task.version + 1, updatedAtMs: nowMs,
+      ...(task.status === "claimed" && task.claimedAtMs == null && { claimedAtMs: task.updatedAtMs }),
+    });
+    change.patch.fileClaims = releasing
+      ? claims.filter(item => item.taskId !== taskId || !requested.has(key(item.path)))
+      : [...claims, ...added.map(path => ({
+        workspaceId, path, taskId, attempt, ownerAgentId: actor.agentId, roleId: task.roleId, claimedAtMs: nowMs, revision,
+      }))];
+    return { ...change, result: { ...change.result, ...result } };
+  });
+}
+
+export function claimSwarmFiles(board: SwarmBoard, input: SwarmFileOperation, context: SwarmClaimContext) {
+  return changeFiles(board, "claim_files", input, context);
+}
+
+export type SwarmClaimReplayCache = readonly {
+  key: string;
+  digest: string;
+  conflicts: SwarmFileConflict[];
+}[];
+
+// Private, bounded Root state. A rejected batch changes neither the board nor its
+// revision. Publish the returned cache under the same lock as the conflict journal.
+export function claimSwarmFilesWithReplay(
+  board: SwarmBoard, input: SwarmFileOperation, context: SwarmClaimContext, cache: SwarmClaimReplayCache = [],
+): { result: SwarmBoardWriteResult; cache: SwarmClaimReplayCache; replayed: boolean } {
+  const parsed = fileInput.safeParse(input);
+  if (!parsed.success) return { result: invalid(parsed.error), cache, replayed: false };
+  const { actor, operationId, nowMs, ...payload } = parsed.data;
+  if (!authorized(board, actor)) return { result: failure("UNAUTHORIZED"), cache, replayed: false };
+  const key = JSON.stringify([board.serverId, board.rootCommanderId, board.runId, board.generation, actor.agentId, operationId]);
+  const digest = fingerprint("claim_files", { ...payload, workspaceId: context.workspaceId, roleId: actor.roleId });
+  const prior = cache.find(item => item.key === key);
+  if (prior) {
+    if (prior.digest !== digest) return { result: failure("OPERATION_ID_CONFLICT"), cache, replayed: false };
+    return { result: { ...failure("FILE_CLAIM_CONFLICT"), conflicts: prior.conflicts }, cache, replayed: true };
+  }
+  const result = claimSwarmFiles(board, parsed.data, context);
+  if (result.ok || !result.conflicts) return { result, cache, replayed: result.ok && result.replayed };
+  const entry = immutable({ key, digest, conflicts: result.conflicts });
+  return { result, cache: [...cache, entry].slice(-64), replayed: false };
+}
+
+export function releaseSwarmFiles(board: SwarmBoard, input: SwarmFileOperation, context: SwarmClaimContext) {
+  return changeFiles(board, "release_files", input, context);
 }
 
 const updateInput = z.strictObject({
@@ -657,10 +861,108 @@ export function postSwarmMessage(board: SwarmBoard, input: z.input<typeof postIn
   });
 }
 
+function hasUnsettledHelpers(board: SwarmBoard, task: SwarmTask) {
+  const parents = new Map(board.tasks.map(item => [item.taskId, item.parentTaskId]));
+  return board.tasks.some(item => {
+    if (item.status === "done" || item.status === "failed") return false;
+    for (let id = item.parentTaskId; id; id = parents.get(id) ?? null) {
+      if (id === task.taskId) return true;
+    }
+    return false;
+  });
+}
+
+const sendBackInput = z.strictObject({ ...writeFields, ...taskTarget, attempt: positive, feedback: SwarmFeedbackSchema });
+export type SwarmSendBackInput = z.input<typeof sendBackInput>;
+export type SwarmSettlementResult = SwarmBoardError | (Extract<SwarmBoardWriteResult, { ok: true }> & {
+  reservations: SwarmReservationLedger;
+});
+
+function settleAttempt(
+  result: SwarmBoardWriteResult, reservations: SwarmReservationLedger, reason: "reassigned" | "completed",
+): SwarmSettlementResult {
+  if (!result.ok) return result;
+  const { board, receipt } = result;
+  if (result.replayed || !receipt.taskId || !receipt.attempt) return { ...result, reservations };
+  const ledger = retireSwarmReservationsForTask(reservations, {
+    taskId: receipt.taskId, taskAttempt: receipt.attempt - Number(reason === "reassigned"),
+    rootCommanderId: board.rootCommanderId, generation: board.generation, runId: board.runId,
+    nowMs: board.updatedAtMs, reason,
+  });
+  return { ...result, reservations: ledger };
+}
+
+export function sendBackSwarmTask(
+  board: SwarmBoard, input: SwarmSendBackInput, reservations: SwarmReservationLedger = [],
+): SwarmSettlementResult {
+  const result = write(board, "send_back", sendBackInput, input, data => {
+    if (board.status !== "active") return failure("RUN_DRAINING");
+    const { actor, taskId, nowMs, feedback } = data;
+    const task = board.tasks.find(item => item.taskId === taskId);
+    if (!task) return failure("TASK_NOT_FOUND");
+    if (!mayManage(board, actor, task) || (actor.agentId !== board.rootCommanderId && task.parentTaskId !== actor.leadTaskId)) {
+      return failure("UNAUTHORIZED");
+    }
+    if (task.version !== data.expectedVersion || task.attempt !== data.attempt) return failure("VERSION_CONFLICT", task);
+    const returnedBy = task.ownerAgentId;
+    const reviewedBy = actor.agentId;
+    if (task.status !== "done" || !returnedBy || returnedBy === reviewedBy) return failure("REVIEW_NOT_ALLOWED");
+    if (task.integrationStatus === "accepted" || task.integrationStatus === "merged") return failure("REVIEW_ALREADY_INTEGRATED");
+    if (hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
+    const dependentTaskIds = board.tasks.filter(item => item.dependsOn.includes(taskId)
+      && (live(item) || item.status === "done" || (item.status === "failed" && !!item.ownerAgentId)
+        || item.previousOwnerAgentIds.some(Boolean))).map(item => item.taskId);
+    if (dependentTaskIds.length) return { ...failure("DEPENDENT_ALREADY_STARTED"), dependentTaskIds };
+    const ticket = reservations.find(item => item.taskId === taskId && item.runId === board.runId
+      && item.generation === board.generation && item.rootCommanderId === board.rootCommanderId
+      && (item.taskAttempt ?? 1) === task.attempt && item.boundAgentId === returnedBy);
+    const workspaceId = ticket?.consumedWorkspaceId ?? ticket?.targetWorkspaceId ?? task.workspaceId;
+    const entry: SwarmReviewReturn = {
+      attempt: task.attempt, returnedBy, reviewedBy, feedback, returnedAtMs: nowMs,
+      ...(task.evidence && { previousEvidence: isSafeSwarmPublicText(task.evidence)
+        ? sanitizeSwarmText(task.evidence, 300) : "[REDACTED]" }),
+      ...(workspaceId && { previousWorkspaceId: workspaceId }),
+      ...(task.branchName && { previousBranchName: task.branchName }),
+    };
+    const { claimedAtMs, ...previous } = task;
+    const change = replaceTask(board, {
+      ...previous, returnedBy, reviewedBy, feedback, awaitingRedispatch: true,
+      status: "pending", integrationStatus: "none", ownerAgentId: null, attempt: task.attempt + 1,
+      version: task.version + 1, updatedAtMs: nowMs, previousOwnerAgentIds: [...task.previousOwnerAgentIds, returnedBy],
+      reviewHistory: [...task.reviewHistory ?? [], entry].slice(-8),
+      lastProgressAtMs: null, waitingOn: [], evidence: null, progressNote: null, blocker: null,
+    });
+    if (task.isolation === "worktree") {
+      change.patch.returnedWorktrees = [...board.returnedWorktrees ?? [], {
+        taskId, attempt: task.attempt, ownerAgentId: returnedBy, ...(workspaceId && { workspaceId }),
+        ...(task.branchName && { branchName: task.branchName }),
+      }];
+    }
+    return { ...change, result: { ...change.result, returnedBy, reviewedBy, feedback } };
+  });
+  return settleAttempt(result, reservations, "reassigned");
+}
+
+const worktreeDecision = z.strictObject({ ...writeFields, taskId: id, attempt: positive, expectedVersion: nonnegative });
+export function settleSwarmReturnedWorktree(
+  board: SwarmBoard, input: z.input<typeof worktreeDecision>,
+): SwarmBoardWriteResult {
+  return write(board, "settle_returned_worktree", worktreeDecision, input, data => {
+    if (data.actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
+    if (data.expectedVersion !== board.revision) return failure("VERSION_CONFLICT");
+    const current = board.returnedWorktrees ?? [];
+    const remaining = current.filter(tree => tree.taskId !== data.taskId || tree.attempt !== data.attempt);
+    if (remaining.length === current.length) return failure("INVALID_TRANSITION");
+    return { ok: true, patch: { returnedWorktrees: remaining }, result: { taskId: data.taskId, attempt: data.attempt } };
+  });
+}
+
 export const SwarmResolutionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("accept_contract"), contractKey: id, version: positive }),
   z.strictObject({ kind: z.literal("unblock_task"), ...taskTarget }),
   z.strictObject({ kind: z.literal("reassign_task"), ...taskTarget, ownerExited: z.boolean() }),
+  z.strictObject({ kind: z.literal("drop_task"), ...taskTarget, ownerExited: z.boolean().optional(),
+    attempt: positive.optional(), blocker: z.string().min(1).max(MAX_SWARM_MESSAGE_CHARS).optional() }),
   z.strictObject({
     kind: z.literal("set_integration_status"), ...taskTarget,
     integrationStatus: SwarmIntegrationStatusSchema.exclude(["none"]),
@@ -724,11 +1026,14 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
   return write(board, "resolve", resolveInput, input, ({ actor, resolution, nowMs }, revision) => {
     if (resolution.kind === "transition_run") {
       if (actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
+      if (!checkSwarmBriefPlan(board.brief, board).ok) return failure("BRIEF_CONFIRMATION_REQUIRED");
       const allowed = board.status === "active" ? resolution.status === "draining"
         : resolution.status === "completed" && !board.tasks.some(live);
       return allowed ? { ok: true, patch: { status: resolution.status } } : failure("INVALID_TRANSITION");
     }
-    if (board.status === "draining" && resolution.kind !== "set_integration_status") return failure("RUN_DRAINING");
+    if (board.status === "draining" && resolution.kind !== "set_integration_status" && resolution.kind !== "drop_task") {
+      return failure("RUN_DRAINING");
+    }
     if (resolution.kind === "accept_contract") {
       return acceptContract(board, actor, resolution.contractKey, resolution.version, revision, nowMs);
     }
@@ -737,12 +1042,25 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
     if (!mayManage(board, actor, task)) return failure("UNAUTHORIZED");
     if (resolution.expectedVersion !== task.version) return failure("VERSION_CONFLICT", task);
     const next = { ...task, version: task.version + 1, updatedAtMs: nowMs };
+    if (resolution.kind === "drop_task") {
+      if (actor.agentId !== board.rootCommanderId && task.parentTaskId !== actor.leadTaskId) return failure("UNAUTHORIZED");
+      if (resolution.attempt !== undefined && resolution.attempt !== task.attempt) return failure("VERSION_CONFLICT", task);
+      if (task.status !== "pending" && (!live(task) || !resolution.ownerExited)) return failure("INVALID_TRANSITION");
+      if (hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
+      const { awaitingRedispatch, ...current } = next;
+      const change = replaceTask(board, {
+        ...current, status: "failed", dropped: true, waitingOn: [], needsContractReview: false,
+        blocker: sanitizeSwarmHint(resolution.blocker ?? "任务已由指挥结算。") ?? "[REDACTED]",
+      });
+      return { ...change, result: { ...change.result, dropped: true } };
+    }
     if (resolution.kind === "reassign_task") {
-      if (task.status === "done" || (task.ownerAgentId !== null && !resolution.ownerExited)) {
+      if (task.status === "done" || task.dropped || task.awaitingRedispatch || (task.ownerAgentId !== null && !resolution.ownerExited)) {
         return failure("INVALID_TRANSITION");
       }
+      const { claimedAtMs, awaitingRedispatch, dropped, ...current } = next;
       return replaceTask(board, {
-        ...next, status: "pending", ownerAgentId: null, attempt: task.attempt + 1,
+        ...current, status: "pending", ownerAgentId: null, attempt: task.attempt + 1,
         previousOwnerAgentIds: [...task.previousOwnerAgentIds, task.ownerAgentId], progressNote: null,
         lastProgressAtMs: null, waitingOn: [], blocker: null, evidence: null,
       });
@@ -767,6 +1085,26 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
   });
 }
 
+export function settleSwarmItem(
+  board: SwarmBoard, input: z.input<typeof resolveInput>, reservations: SwarmReservationLedger,
+  confirmedExit?: (ticket: SwarmReservation) => boolean,
+): SwarmSettlementResult {
+  const result = resolveSwarmItem(board, input);
+  if (!result.ok) return result;
+  if (input.resolution.kind === "drop_task") {
+    // A member can already be running before claim assigns task.ownerAgentId.
+    const { taskId, attempt } = result.receipt;
+    if (!result.replayed && reservations.some(ticket =>
+      ticket.rootCommanderId === board.rootCommanderId && ticket.runId === board.runId &&
+      ticket.generation === board.generation && ticket.taskId === taskId && (ticket.taskAttempt ?? 1) === attempt &&
+      (ticket.status === "bound" || (ticket.status === "reserved" && ticket.consumedAtMs != null)) &&
+      !confirmedExit?.(ticket))) return failure("INVALID_TRANSITION");
+    return settleAttempt(result, reservations, "completed");
+  }
+  if (input.resolution.kind === "reassign_task") return settleAttempt(result, reservations, "reassigned");
+  return { ...result, reservations };
+}
+
 const readInput = z.strictObject({
   actor: SwarmActorSchema, sinceRevision: nonnegative.optional(),
   limit: positive.max(MAX_SWARM_MESSAGES).default(DEFAULT_SWARM_INCREMENTAL_LIMIT),
@@ -786,7 +1124,7 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
     counts[task.status]++;
     if (task.ownerAgentId === actor.agentId) owned.add(task.taskId);
     const managed = mayManage(board, actor, task);
-    const candidate = (managed || task.roleId === actor.roleId) && ready(board, task);
+    const candidate = actor.agentId !== task.returnedBy && (managed || task.roleId === actor.roleId) && ready(board, task);
     if (candidate) readyTaskIds.push(task.taskId);
     if ((managed || owned.has(task.taskId) || candidate)
       && (includeCompleted || (task.status !== "done" && task.status !== "failed"))) tasks.push(task);
@@ -809,6 +1147,8 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
   return {
     ok: true as const, status: board.status, revision: board.revision, oldestAvailableRevision: board.oldestAvailableRevision,
     needsResync, nextRevision, counts, tasks, readyTaskIds, contracts: contracts.filter(inPage),
+    ...(board.brief && { brief: board.brief }),
+    ...(board.fileClaims && { fileClaims: board.fileClaims.filter(claim => tasks.some(task => task.taskId === claim.taskId)) }),
     messages: messages.filter(inPage).map(({ operationId, fingerprint, ...message }) => message),
   };
 }

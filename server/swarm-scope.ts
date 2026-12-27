@@ -154,7 +154,8 @@ export async function scanSwarmHostAgents(
         result = await readPage();
       } catch (error) {
         // Downgrade only an explicit unsupported-option rejection on the initial page.
-        if (cursor || signal?.aborted || !(error instanceof Error) || !/includeArchived/i.test(error.message) ||
+        if (cursor || signal?.aborted || !(error instanceof Error) || error.name === "AbortError" ||
+            !/includeArchived/i.test(error.message) ||
             !/unknown|unsupported|not supported|unrecognized|unexpected/i.test(error.message)) throw error;
         includeArchived = false;
         result = await readPage();
@@ -182,8 +183,9 @@ export async function scanSwarmHostAgents(
       cursor = next;
     }
     return fail("scan-truncated");
-  } catch {
-    return fail(signal?.aborted ? "aborted" : "agent-list-unavailable");
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return fail("aborted");
+    return fail("agent-list-unavailable");
   }
 }
 
@@ -193,6 +195,8 @@ export interface ResolveLiveSwarmContextInput {
   homeDir?: string;
   signal?: AbortSignal;
   scanResult?: SwarmHostScanResult;
+  /** Runtime discovery distinguishes failed lookups from missing members. Standalone scope checks deny both as orphans. */
+  reportRefreshFailures?: boolean;
   nowMs?: number;
   knownRunId?: string | null;
   authorizedLeadAgentIds?: ReadonlySet<string>;
@@ -270,9 +274,13 @@ async function completeChain(
     if (!record) {
       const ref = paseo.agents.ref(id);
       const serverId = text(ref?.address?.serverId);
-      if (serverId && serverId !== localServerId) return "cross-host";
+      if (!serverId) return "server-id-unavailable";
+      if (serverId !== localServerId) return "cross-host";
       const snapshot = await boundedRead(() => ref.refresh(), signal, REFRESH_TIMEOUT_MS);
-      if (snapshot?.agent?.id !== id) return;
+      if (snapshot === null) return;
+      if (!snapshot || !("agent" in snapshot) || ("error" in snapshot && snapshot.error) ||
+          ("ok" in snapshot && snapshot.ok === false)) return "agent-list-unavailable";
+      if (snapshot.agent?.id !== id) return;
       record = normalizeAgent(snapshot.agent);
       agents.set(id, record);
     }
@@ -282,6 +290,49 @@ async function completeChain(
         hasForeignParent(record, localServerId)) return;
     id = identity.parentAgentId;
   }
+}
+
+// Brief approval follows ancestry, not the role and depth rules for granting Swarm membership.
+export async function resolveCreationParentRoot(
+  paseo: HostPaseoApi, parentId: string, localServerId: string,
+  pendingByAgent: ReadonlyMap<string, string>, signal?: AbortSignal,
+): Promise<{ kind: "pending"; rootCommanderId: string } | { kind: "verified_unrelated" } | { kind: "lookup_failed" }> {
+  const visited = new Set<string>();
+  let directory: ReadonlyMap<string, SwarmHostAgentRecord> | undefined;
+  let id = parentId;
+  while (!visited.has(id) && visited.size < 16) {
+    visited.add(id);
+    const rootCommanderId = pendingByAgent.get(id);
+    if (rootCommanderId) return { kind: "pending", rootCommanderId };
+    let record = directory?.get(id);
+    if (!record) {
+      try {
+        const ref = paseo.agents.ref(id);
+        const serverId = text(ref.address?.serverId);
+        if (serverId && serverId !== localServerId) return { kind: "verified_unrelated" };
+        if (serverId) {
+          const snapshot = await boundedRead(() => ref.refresh(), signal, REFRESH_TIMEOUT_MS);
+          if (snapshot?.agent?.id === id) record = normalizeAgent(snapshot.agent);
+        }
+      } catch {
+        // A complete local directory can still verify an ancestor when refresh is unavailable.
+      }
+      if (!record && !directory) {
+        const scan = await scanSwarmHostAgents(paseo, { localServerId, signal });
+        if (!scan.ok || scanHosts.get(scan)?.serverId !== localServerId) return { kind: "lookup_failed" };
+        directory = scan.agentsById;
+        record = directory.get(id);
+      }
+    }
+    if (!record) return { kind: "lookup_failed" };
+    const identity = resolveSessionIdentity(record);
+    if (identity.kind === "conflict") return { kind: "lookup_failed" };
+    if (identity.isNestedCommander || !identity.parentAgentId || hasForeignParent(record, localServerId)) {
+      return { kind: "verified_unrelated" };
+    }
+    id = identity.parentAgentId;
+  }
+  return { kind: "lookup_failed" };
 }
 
 export async function resolveLiveSwarmContext(
@@ -303,11 +354,14 @@ export async function resolveLiveSwarmContext(
   try {
     const failure = await completeChain(paseo, directory, actorAgentId, localServerId, signal);
     if (failure) return fail(failure);
-  } catch {
-    return fail(signal?.aborted ? "aborted" : "orphan-parent");
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return fail("aborted");
+    return fail(input.reportRefreshFailures ? "agent-list-unavailable" : "orphan-parent");
   }
   if (signal?.aborted) return fail("aborted");
-  if (serverIdFor(paseo, actorAgentId) !== localServerId) return fail("cross-host");
+  const currentServerId = serverIdFor(paseo, actorAgentId);
+  if (!currentServerId) return fail("server-id-unavailable");
+  if (currentServerId !== localServerId) return fail("cross-host");
 
   const swarm = resolveSwarmModeState(settings.swarmMode, input.nowMs);
   const scope = { localServerId, maxDepth: swarm.maxDepth, authorizedLeadAgentIds };

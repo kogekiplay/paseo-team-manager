@@ -4,9 +4,15 @@ import {
   useTranslation,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type LayoutChangeEvent,
+} from "react-native";
 import {
   getSwarmBoardDetailRpc,
   swarmUpdatesSubscription,
@@ -36,6 +42,22 @@ import {
   type SwarmHierarchyTree,
   type SwarmPanelSubtab,
 } from "./settings-layout-model.ts";
+import {
+  SwarmTaskDependencyBadges,
+  SwarmTaskMetaBadges,
+  SwarmTaskOwnerLink,
+} from "./swarm-task-links.tsx";
+import {
+  clearTaskHighlightIfMatching,
+  INITIAL_TASK_HIGHLIGHT_STATE,
+  resolveTaskJumpTarget,
+  SWARM_TASK_HIGHLIGHT_DURATION_MS,
+  triggerTaskHighlight,
+  type SwarmWorkspaceLayoutLike,
+  type TaskHighlightState,
+} from "./swarm-task-model.ts";
+import { resolvePanelTaskScrollOffset } from "./swarm-dashboard-model.ts";
+import { swarmMessages } from "./swarm-translations.ts";
 
 // --- Pure Swarm Panel Helpers (zero React/RN runtime dependencies) ---
 
@@ -47,7 +69,7 @@ export const SWARM_UPDATE_DEBOUNCE_MS = 350;
 export const MAX_SWARM_FEED_DISPLAY = 50;
 
 export interface SwarmUpdateEventCursor {
-  readonly rootCommanderId: Str;
+  readonly rootCommanderId: NullableStr;
   readonly runId: NullableStr;
   readonly generation: number;
   readonly revision: number;
@@ -88,13 +110,22 @@ export function shouldRefreshFromSwarmUpdateEvent(params: {
   readonly shouldRefresh: Bool;
   readonly nextCursor: SwarmUpdateEventCursor | null;
 } {
+  // Wave 6A: initial `sync` handshake with `rootCommanderId: null` (when no
+  // active Root exists in the workspace) must never crash or pollute state.
+  if (params.event.rootCommanderId === null) {
+    return { shouldRefresh: false, nextCursor: params.lastCursor };
+  }
+  const incomingRoot = params.event.rootCommanderId.trim() || null;
+  if (incomingRoot === null) {
+    return { shouldRefresh: false, nextCursor: params.lastCursor };
+  }
   const expectedRoot = params.expectedRootCommanderId?.trim() || null;
-  if (expectedRoot !== null && params.event.rootCommanderId !== expectedRoot) {
+  if (expectedRoot !== null && incomingRoot !== expectedRoot) {
     return { shouldRefresh: false, nextCursor: params.lastCursor };
   }
   const signature = buildSwarmUpdateEventSignature(params.event);
   const candidateBase = {
-    rootCommanderId: params.event.rootCommanderId,
+    rootCommanderId: incomingRoot,
     runId: params.event.runId,
     generation: params.event.generation,
     revision: params.event.revision,
@@ -212,7 +243,14 @@ export function createSwarmUpdateCoalescer(options: {
       ) {
         return false;
       }
-      const prevCursor = cursorsByRoot.get(event.rootCommanderId) ?? null;
+      if (event.rootCommanderId === null) {
+        return false;
+      }
+      const incomingRoot = event.rootCommanderId.trim() || null;
+      if (incomingRoot === null) {
+        return false;
+      }
+      const prevCursor = cursorsByRoot.get(incomingRoot) ?? null;
       const decision = shouldRefreshFromSwarmUpdateEvent({
         event,
         expectedRootCommanderId,
@@ -222,7 +260,7 @@ export function createSwarmUpdateCoalescer(options: {
         return false;
       }
       if (decision.nextCursor) {
-        cursorsByRoot.set(event.rootCommanderId, decision.nextCursor);
+        cursorsByRoot.set(incomingRoot, decision.nextCursor);
       }
       if (timer === null) {
         const scheduledGeneration = scopeGeneration;
@@ -997,7 +1035,18 @@ export interface SwarmPanelSectionProps {
   readonly authoritativeCapacityView: SwarmAuthoritativeCapacityView | null;
   readonly theme: PluginSurfaceProps["theme"];
   readonly isNarrow: Bool;
+  readonly hostId?: Str;
+  readonly navigation?: PluginSurfaceProps["navigation"];
+  readonly workspaceLayout?: SwarmWorkspaceLayoutLike | null;
   readonly onOpenAgent?: (agentId: Str) => void;
+  readonly onOpenDashboard?: (focus?: {
+    readonly focusTaskId?: Str;
+    readonly focusContractKey?: Str;
+    readonly focusContractVersion?: number | null;
+  }) => void;
+  readonly onScrollToOffset?: (relativeY: number) => void;
+  readonly scrollContentContainerRef?: { readonly current: unknown };
+  readonly onScrollToAbsoluteOffset?: (absoluteY: number) => void;
   readonly onRefreshBoard?: () => Promise<unknown> | void;
   readonly onDetailBoardChange?: (
     scopeKey: Str,
@@ -1014,11 +1063,20 @@ export function SwarmPanelSection({
   authoritativeCapacityView,
   theme,
   isNarrow,
+  hostId,
+  navigation,
+  workspaceLayout,
   onOpenAgent,
+  onOpenDashboard,
+  onScrollToOffset,
+  scrollContentContainerRef,
+  onScrollToAbsoluteOffset,
   onRefreshBoard,
   onDetailBoardChange,
 }: SwarmPanelSectionProps) {
   const { t } = useTranslation(messages);
+  const { t: ts } = useTranslation(swarmMessages);
+  const toast = useToast();
   const fetchSwarmBoardDetail = useRpc(getSwarmBoardDetailRpc);
 
   const detailScopeKey = `${workspaceId}:${rootCommanderId ?? ""}`;
@@ -1030,6 +1088,15 @@ export function SwarmPanelSection({
 
   const [activeSubtab, setActiveSubtab] = useState<SwarmPanelSubtab>("tree");
   const [detailsExpanded, setDetailsExpanded] = useState<Bool>(true);
+  const [showFinishedTasks, setShowFinishedTasks] = useState<Bool>(false);
+  const [taskHighlight, setTaskHighlight] = useState<TaskHighlightState>(
+    INITIAL_TASK_HIGHLIGHT_STATE,
+  );
+  const tasksListOffsetYRef = useRef<number | null>(null);
+  const taskRowOffsetYRef = useRef<Map<Str, number>>(new Map());
+  const taskRowNodeRef = useRef<Map<Str, unknown>>(new Map());
+  const pendingScrollTaskIdRef = useRef<NullableStr>(null);
+  const scrollMeasureRequestSeqRef = useRef<number>(0);
   const [detailState, setDetailState] = useState<SwarmBoardDetailState>(() => ({
     scopeKey: detailScopeKey,
     loading: false,
@@ -1078,8 +1145,25 @@ export function SwarmPanelSection({
     };
   }, []);
 
+  // Auto-clear task highlight outside React state updaters; cleans up on unmount or re-trigger.
+  useEffect(() => {
+    if (!taskHighlight.taskId || taskHighlight.nonce === 0) return;
+    const targetNonce = taskHighlight.nonce;
+    const timer = setTimeout(() => {
+      if (!mountedRef.current) return;
+      setTaskHighlight((current) =>
+        clearTaskHighlightIfMatching(current, targetNonce),
+      );
+    }, SWARM_TASK_HIGHLIGHT_DURATION_MS);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [taskHighlight.taskId, taskHighlight.nonce]);
+
   useEffect(() => {
     clearedRunMarkerRef.current = null;
+    pendingScrollTaskIdRef.current = null;
+    scrollMeasureRequestSeqRef.current += 1;
     detailLoaderRef.current?.syncScope(detailScopeKey);
   }, [detailScopeKey]);
 
@@ -1225,6 +1309,289 @@ export function SwarmPanelSection({
     [effectiveBoard?.tasks],
   );
 
+  const boardTaskIds = useMemo(
+    () => new Set(orderedTasks.map(({ task }) => task.taskId)),
+    [orderedTasks],
+  );
+
+  const activeOrderedTasks = useMemo(
+    () =>
+      orderedTasks.filter(
+        ({ task }) => task.status !== "done" && task.status !== "failed",
+      ),
+    [orderedTasks],
+  );
+
+  const finishedOrderedTasks = useMemo(
+    () =>
+      orderedTasks.filter(
+        ({ task }) => task.status === "done" || task.status === "failed",
+      ),
+    [orderedTasks],
+  );
+
+  // Invalidate cached task coordinates when the task list collapses or switches subtab
+  // so re-expanding waits for BOTH container and target row `onLayout` coordinates
+  // instead of scrolling prematurely with a stale 0 container offset.
+  useEffect(() => {
+    if (!detailsExpanded || activeSubtab !== "tasks") {
+      tasksListOffsetYRef.current = null;
+      taskRowOffsetYRef.current.clear();
+      scrollMeasureRequestSeqRef.current += 1;
+    }
+  }, [detailsExpanded, activeSubtab]);
+
+  useEffect(() => {
+    return () => {
+      pendingScrollTaskIdRef.current = null;
+      scrollMeasureRequestSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!showFinishedTasks && activeOrderedTasks.length > 0) {
+      for (const { task } of finishedOrderedTasks) {
+        taskRowOffsetYRef.current.delete(task.taskId);
+      }
+    }
+  }, [showFinishedTasks, activeOrderedTasks.length, finishedOrderedTasks]);
+
+  const scrollToTaskCardWithRelativeOffset = useCallback(
+    (taskId: Str): Bool => {
+      const targetOffset = resolvePanelTaskScrollOffset(
+        tasksListOffsetYRef.current,
+        taskRowOffsetYRef.current.get(taskId),
+      );
+      if (targetOffset === null) return false;
+      onScrollToOffset?.(targetOffset);
+      return true;
+    },
+    [onScrollToOffset],
+  );
+
+  /**
+   * Attempts to scroll to `taskId`:
+   * 1. Prefer direct `measureLayout` against the shared `ScrollView` content
+   *    container ref so out-of-order outer `<View onLayout>` events can never
+   *    supply a stale outer Y; only consume `pendingScrollTaskIdRef` once
+   *    measurement succeeds.
+   * 2. Fall back to `onLayout` relative offset (`onScrollToOffset`), which the
+   *    parent `TeamPanel` reconciles if the outer section Y settles later.
+   */
+  const attemptScrollToTaskCard = useCallback(
+    (taskId: Str, options?: { readonly requireLayoutReady?: Bool }): Bool => {
+      const layoutReady =
+        resolvePanelTaskScrollOffset(
+          tasksListOffsetYRef.current,
+          taskRowOffsetYRef.current.get(taskId),
+        ) !== null;
+      if (options?.requireLayoutReady && !layoutReady) {
+        return false;
+      }
+
+      const rowNode = taskRowNodeRef.current.get(taskId) as
+        | {
+            measureLayout?: (
+              relativeToNativeNode: unknown,
+              onSuccess: (
+                x: number,
+                y: number,
+                width: number,
+                height: number,
+              ) => void,
+              onFail?: () => void,
+            ) => void;
+          }
+        | undefined;
+      const containerNode = scrollContentContainerRef?.current;
+
+      if (
+        rowNode &&
+        typeof rowNode.measureLayout === "function" &&
+        containerNode != null &&
+        onScrollToAbsoluteOffset
+      ) {
+        const requestSeq = ++scrollMeasureRequestSeqRef.current;
+        let settled = false;
+        try {
+          rowNode.measureLayout(
+            containerNode,
+            (_x, y) => {
+              settled = true;
+              if (
+                !mountedRef.current ||
+                scrollMeasureRequestSeqRef.current !== requestSeq
+              ) {
+                return;
+              }
+              if (pendingScrollTaskIdRef.current === taskId) {
+                pendingScrollTaskIdRef.current = null;
+              }
+              onScrollToAbsoluteOffset(y);
+            },
+            () => {
+              settled = true;
+              if (
+                !mountedRef.current ||
+                scrollMeasureRequestSeqRef.current !== requestSeq
+              ) {
+                return;
+              }
+              if (
+                pendingScrollTaskIdRef.current === taskId &&
+                scrollToTaskCardWithRelativeOffset(taskId)
+              ) {
+                pendingScrollTaskIdRef.current = null;
+              }
+            },
+          );
+          // Pending target is consumed inside `onSuccess` (or fallback `onFail`),
+          // never prematurely before measurement completes.
+          return settled;
+        } catch {
+          // Fall through to relative `onLayout` path if native measureLayout throws.
+        }
+      }
+
+      scrollMeasureRequestSeqRef.current += 1;
+      if (scrollToTaskCardWithRelativeOffset(taskId)) {
+        if (pendingScrollTaskIdRef.current === taskId) {
+          pendingScrollTaskIdRef.current = null;
+        }
+        return true;
+      }
+      return false;
+    },
+    [
+      onScrollToAbsoluteOffset,
+      scrollContentContainerRef,
+      scrollToTaskCardWithRelativeOffset,
+    ],
+  );
+
+  const flushPendingTaskScroll = useCallback(() => {
+    const pendingId = pendingScrollTaskIdRef.current;
+    if (!pendingId) return;
+    attemptScrollToTaskCard(pendingId, { requireLayoutReady: true });
+  }, [attemptScrollToTaskCard]);
+
+  const handleJumpToTask = useCallback(
+    (targetTaskId: Str) => {
+      const resolution = resolveTaskJumpTarget(
+        effectiveBoard?.tasks ?? [],
+        targetTaskId,
+      );
+      if (!resolution.found) {
+        toast.show(
+          ts("panel.dependencyTargetMissing", { taskId: targetTaskId }),
+          { variant: "warning" },
+        );
+        return;
+      }
+      const needsExpandDetails = !detailsExpanded;
+      const needsSwitchSubtab =
+        resolution.shouldSwitchToTasksView && activeSubtab !== "tasks";
+      const needsExpandFinished =
+        resolution.shouldExpandFinished &&
+        !showFinishedTasks &&
+        activeOrderedTasks.length > 0;
+      const requiresRelayout =
+        needsExpandDetails || needsSwitchSubtab || needsExpandFinished;
+
+      if (needsExpandDetails) {
+        setDetailsExpanded(true);
+      }
+      if (needsSwitchSubtab) {
+        setActiveSubtab("tasks");
+      }
+      if (needsExpandFinished) {
+        setShowFinishedTasks(true);
+      }
+      setTaskHighlight((prev) => triggerTaskHighlight(prev, resolution.taskId));
+      scrollMeasureRequestSeqRef.current += 1;
+      pendingScrollTaskIdRef.current = resolution.taskId;
+      if (requiresRelayout) {
+        // Clear stale container/row coordinates immediately so child `onLayout`
+        // cannot consume the pending jump before the tasks container offset lands.
+        if (needsExpandDetails || needsSwitchSubtab) {
+          tasksListOffsetYRef.current = null;
+        }
+        taskRowOffsetYRef.current.delete(resolution.taskId);
+      } else {
+        attemptScrollToTaskCard(resolution.taskId);
+      }
+    },
+    [
+      activeOrderedTasks.length,
+      activeSubtab,
+      attemptScrollToTaskCard,
+      detailsExpanded,
+      effectiveBoard?.tasks,
+      showFinishedTasks,
+      toast,
+      ts,
+    ],
+  );
+
+  const handleJumpToContract = useCallback(
+    (contractKey: Str, version: number | null) => {
+      if (onOpenDashboard) {
+        onOpenDashboard({
+          focusContractKey: contractKey,
+          focusContractVersion: version,
+        });
+        return;
+      }
+      toast.show(
+        ts("panel.dependencyContractHint", {
+          contract: version !== null ? `${contractKey}@v${version}` : contractKey,
+        }),
+        { variant: "info" },
+      );
+    },
+    [onOpenDashboard, toast, ts],
+  );
+
+  const ownerNavigationCapabilities = useMemo(
+    () => ({
+      openAgent:
+        navigation?.openAgent ??
+        (onOpenAgent
+          ? ({ agentId: targetAgentId }: { readonly agentId: string }) =>
+              onOpenAgent(targetAgentId)
+          : undefined),
+      openWorkspace: navigation?.openWorkspace,
+      workspaceLayout: workspaceLayout ?? undefined,
+      serverId: hostId,
+    }),
+    [hostId, navigation, onOpenAgent, workspaceLayout],
+  );
+
+  const handleLinkToast = useCallback(
+    (message: string) => {
+      toast.show(message, { variant: "warning" });
+    },
+    [toast],
+  );
+
+  const handleTasksListLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      tasksListOffsetYRef.current = event.nativeEvent.layout.y;
+      flushPendingTaskScroll();
+    },
+    [flushPendingTaskScroll],
+  );
+
+  const handleTaskCardLayout = useCallback(
+    (taskId: Str, event: LayoutChangeEvent) => {
+      taskRowOffsetYRef.current.set(taskId, event.nativeEvent.layout.y);
+      if (pendingScrollTaskIdRef.current === taskId) {
+        flushPendingTaskScroll();
+      }
+    },
+    [flushPendingTaskScroll],
+  );
+
   const orderedFeed = useMemo(
     () => orderSwarmFeedMessages(effectiveBoard?.recentMessages ?? []),
     [effectiveBoard?.recentMessages],
@@ -1283,6 +1650,37 @@ export function SwarmPanelSection({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 6,
+        },
+        rowCardHighlighted: {
+          borderColor: theme.colors.accent,
+          backgroundColor: `${theme.colors.accent}18`,
+        },
+        finishedToggleBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 10,
+          paddingVertical: 6,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+        },
+        btnDashboard: {
+          backgroundColor: `${theme.colors.accent}18`,
+          borderColor: `${theme.colors.accent}55`,
+          borderWidth: 1,
+          borderRadius: 7,
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+        },
+        btnDashboardText: {
+          color: theme.colors.accent,
+          fontSize: 11.5,
+          fontWeight: "600",
         },
         btn: {
           backgroundColor: theme.colors.surface2,
@@ -1533,6 +1931,22 @@ export function SwarmPanelSection({
           </View>
         </View>
         <View style={styles.headerActions}>
+          {onOpenDashboard ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onOpenDashboard()}
+              style={styles.btnDashboard}
+            >
+              <Icon
+                name="LayoutDashboard"
+                size={11}
+                color={theme.colors.accent}
+              />
+              <Text style={styles.btnDashboardText}>
+                {ts("panel.openDashboardAction")}
+              </Text>
+            </Pressable>
+          ) : null}
           {rootCommanderId ? (
             <Pressable
               accessibilityRole="button"
@@ -1930,7 +2344,7 @@ export function SwarmPanelSection({
                 {t("panel.swarm.emptyTasks")}
               </Text>
             ) : (
-              <View style={styles.listGap}>
+              <View style={styles.listGap} onLayout={handleTasksListLayout}>
                 <View style={styles.pillRow}>
                   <View style={[styles.pill, styles.pillSuccess]}>
                     <Text style={styles.pillTextSuccess}>
@@ -1972,7 +2386,12 @@ export function SwarmPanelSection({
                   ) : null}
                 </View>
 
-                {orderedTasks.map(({ task, indentLevel }) => {
+                {[
+                  ...activeOrderedTasks,
+                  ...(showFinishedTasks || activeOrderedTasks.length === 0
+                    ? finishedOrderedTasks
+                    : []),
+                ].map(({ task, indentLevel }) => {
                   const statusColor = getTaskStatusColor(
                     task.status,
                     theme.colors,
@@ -1986,14 +2405,26 @@ export function SwarmPanelSection({
                     ? (agentTitleById.get(task.ownerAgentId) ??
                       task.ownerAgentId)
                     : null;
+                  const isHighlighted = taskHighlight.taskId === task.taskId;
                   return (
                     <View
                       key={`swarm-task-${task.taskId}`}
+                      ref={(node: unknown) => {
+                        if (node) {
+                          taskRowNodeRef.current.set(task.taskId, node);
+                        } else {
+                          taskRowNodeRef.current.delete(task.taskId);
+                        }
+                      }}
+                      onLayout={(event) =>
+                        handleTaskCardLayout(task.taskId, event)
+                      }
                       style={[
                         styles.rowCard,
                         indentLevel > 0
                           ? { marginLeft: isNarrow ? 10 : 14 }
                           : null,
+                        isHighlighted ? styles.rowCardHighlighted : null,
                       ]}
                     >
                       <View style={styles.rowHeader}>
@@ -2020,16 +2451,14 @@ export function SwarmPanelSection({
 
                       <View style={styles.pillRow}>
                         {ownerLabel ? (
-                          <Text numberOfLines={1} style={styles.mutedText}>
-                            {ownerLabel}
-                          </Text>
-                        ) : null}
-                        {task.dependsOn.length > 0 ? (
-                          <Text style={styles.mutedText}>
-                            {t("panel.swarm.taskDeps", {
-                              count: task.dependsOn.length,
-                            })}
-                          </Text>
+                          <SwarmTaskOwnerLink
+                            task={task}
+                            ownerLabel={ownerLabel}
+                            currentWorkspaceId={workspaceId}
+                            navigation={ownerNavigationCapabilities}
+                            theme={theme}
+                            onToast={handleLinkToast}
+                          />
                         ) : null}
                         {task.branchName ? (
                           <View style={[styles.pill, styles.pillWorktree]}>
@@ -2065,14 +2494,54 @@ export function SwarmPanelSection({
                           </View>
                         ) : null}
                       </View>
-                      {task.waitingOn ? (
-                        <Text numberOfLines={2} style={styles.warningText}>
-                          {task.waitingOn}
+
+                      {task.dependsOn.length > 0 &&
+                      !(task.waitingRefs && task.waitingRefs.length > 0) ? (
+                        <Text numberOfLines={1} style={styles.mutedText}>
+                          {t("panel.swarm.taskDeps", {
+                            deps: task.dependsOn.join(", "),
+                          })}
                         </Text>
                       ) : null}
+
+                      <SwarmTaskDependencyBadges
+                        task={task}
+                        boardTaskIds={boardTaskIds}
+                        theme={theme}
+                        onJumpToTask={handleJumpToTask}
+                        onJumpToContract={handleJumpToContract}
+                        onToast={handleLinkToast}
+                      />
+
+                      <SwarmTaskMetaBadges task={task} theme={theme} />
                     </View>
                   );
                 })}
+
+                {activeOrderedTasks.length > 0 &&
+                finishedOrderedTasks.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ expanded: showFinishedTasks }}
+                    onPress={() => setShowFinishedTasks((prev) => !prev)}
+                    style={styles.finishedToggleBtn}
+                  >
+                    <Text style={styles.btnText}>
+                      {showFinishedTasks
+                        ? ts("panel.hideFinishedTasksAction", {
+                            count: finishedOrderedTasks.length,
+                          })
+                        : ts("panel.showFinishedTasksAction", {
+                            count: finishedOrderedTasks.length,
+                          })}
+                    </Text>
+                    <Icon
+                      name={showFinishedTasks ? "ChevronUp" : "ChevronDown"}
+                      size={12}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                ) : null}
               </View>
             )
           ) : null}
