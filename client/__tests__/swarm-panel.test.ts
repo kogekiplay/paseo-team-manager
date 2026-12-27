@@ -1658,14 +1658,34 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     );
 
     const extractPlaceholders = (text: string): string[] =>
-      Array.from(text.matchAll(/\{([a-zA-Z0-9_]+)\}/g))
-        .map((m) => m[1]!)
-        .sort();
+      [...new Set(
+        Array.from(text.matchAll(/\{\{-?\s*([^},\s]+)(?:[^}]*)\}\}/g)).map(
+          (m) => m[1]!,
+        ),
+      )].sort();
+    const singleBraceRe = /(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})/g;
 
     for (const key of Object.keys(enFlat)) {
+      const enVal = enFlat[key]!;
+      const zhVal = zhFlat[key]!;
       assert.deepEqual(
-        extractPlaceholders(enFlat[key]!),
-        extractPlaceholders(zhFlat[key]!),
+        [...enVal.matchAll(singleBraceRe)].map((m) => m[0]),
+        [],
+        `swarm.en.json key "${key}" must not use single-brace placeholders: ${enVal}`,
+      );
+      assert.deepEqual(
+        [...zhVal.matchAll(singleBraceRe)].map((m) => m[0]),
+        [],
+        `swarm.zh-CN.json key "${key}" must not use single-brace placeholders: ${zhVal}`,
+      );
+      assert.equal(
+        enVal.includes("—"),
+        false,
+        `swarm.en.json key "${key}" must not contain em-dash (—): ${enVal}`,
+      );
+      assert.deepEqual(
+        extractPlaceholders(enVal),
+        extractPlaceholders(zhVal),
         `Placeholder mismatch for swarm locale key "${key}"`,
       );
     }

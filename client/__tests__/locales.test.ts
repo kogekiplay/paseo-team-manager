@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { defineTranslations } from "@getpaseo/plugin/client";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOCALES_DIR = path.resolve(CURRENT_DIR, "..", "locales");
@@ -1060,7 +1062,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.ok((zhCN.get("slash.invalidArgs") ?? "").includes("dashboard"));
   });
 
-  it("enforces v0.18.0 OVERVIEW.md and OVERVIEW.zh-CN.md coverage and marketplace compliance", () => {
+  it("enforces v0.18.1 OVERVIEW.md and OVERVIEW.zh-CN.md coverage and marketplace compliance", () => {
     const repoRoot = path.resolve(CURRENT_DIR, "..", "..");
     const enOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8");
     const zhOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.zh-CN.md"), "utf8");
@@ -1084,8 +1086,8 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "OVERVIEW.zh-CN.md must not contain install commands",
     );
 
-    // Core v0.18.0 feature coverage in English overview
-    assert.match(enOverview, /v0\.18\.0/);
+    // Core v0.18.1 feature coverage in English overview
+    assert.match(enOverview, /v0\.18\.1/);
     assert.match(enOverview, /clickable task dependencies/i);
     assert.match(enOverview, /one-click assignee/i);
     assert.match(enOverview, /Swarm Dashboard/);
@@ -1096,8 +1098,8 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.match(enOverview, /AI Team Planner/);
     assert.match(enOverview, /zero extra API billing/i);
 
-    // Core v0.18.0 feature coverage in Chinese overview
-    assert.match(zhOverview, /v0\.18\.0/);
+    // Core v0.18.1 feature coverage in Chinese overview
+    assert.match(zhOverview, /v0\.18\.1/);
     assert.match(zhOverview, /可点击任务依赖/);
     assert.match(zhOverview, /负责人一键跳转/);
     assert.match(zhOverview, /Swarm 仪表盘/);
@@ -1107,5 +1109,393 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     assert.match(zhOverview, /\.agents\/teams\/\*\.team\.json/);
     assert.match(zhOverview, /AI 规划团队助手/);
     assert.match(zhOverview, /零额外 API 计费/);
+  });
+
+  it("enforces zero single-brace placeholders across all 4 locale files and full swarm locale parity", () => {
+    const swarmEnRaw = JSON.parse(
+      fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
+    );
+    const swarmZhRaw = JSON.parse(
+      fs.readFileSync(path.join(LOCALES_DIR, "swarm.zh-CN.json"), "utf8"),
+    );
+    const swarmEn = flattenResource(swarmEnRaw);
+    const swarmZh = flattenResource(swarmZhRaw);
+
+    assert.ok(swarmEn.size > 0, "swarm.en.json must not be empty");
+    for (const [key, value] of swarmEn) {
+      assert.ok(
+        value.trim().length > 0,
+        `Empty swarm.en.json translation for key: ${key}`,
+      );
+      assert.equal(
+        value.includes("—"),
+        false,
+        `swarm.en.json key "${key}" must not contain em-dash (—)`,
+      );
+    }
+    for (const [key, value] of swarmZh) {
+      assert.ok(
+        value.trim().length > 0,
+        `Empty swarm.zh-CN.json translation for key: ${key}`,
+      );
+    }
+
+    const unknownInSwarmZh = [...swarmZh.keys()].filter((k) => !swarmEn.has(k));
+    const missingInSwarmZh = [...swarmEn.keys()].filter((k) => !swarmZh.has(k));
+    assert.deepEqual(
+      unknownInSwarmZh,
+      [],
+      `Unknown keys in swarm.zh-CN.json: ${unknownInSwarmZh.join(", ")}`,
+    );
+    assert.deepEqual(
+      missingInSwarmZh,
+      [],
+      `Missing keys in swarm.zh-CN.json: ${missingInSwarmZh.join(", ")}`,
+    );
+
+    for (const [key, enVal] of swarmEn) {
+      const zhVal = swarmZh.get(key);
+      assert.ok(zhVal !== undefined, `Missing swarm.zh-CN.json key: ${key}`);
+      assert.deepEqual(
+        extractPlaceholders(zhVal),
+        extractPlaceholders(enVal),
+        `Swarm placeholder mismatch for "${key}"`,
+      );
+    }
+
+    // Zero single-brace {identifier} remnants across all 4 locale files
+    const singleBraceRe = /(?<!\{)\{[a-zA-Z0-9_]+\}(?!\})/g;
+    const allBundles: ReadonlyArray<readonly [string, LocaleMap]> = [
+      ["en.json", en],
+      ["zh-CN.json", zhCN],
+      ["swarm.en.json", swarmEn],
+      ["swarm.zh-CN.json", swarmZh],
+    ];
+    for (const [fileName, bundle] of allBundles) {
+      const offenders: string[] = [];
+      for (const [key, value] of bundle) {
+        const hits = [...value.matchAll(singleBraceRe)].map((m) => m[0]);
+        if (hits.length > 0) {
+          offenders.push(`${key}: ${hits.join(", ")}`);
+        }
+      }
+      assert.deepEqual(
+        offenders,
+        [],
+        `${fileName} contains single-brace placeholders that i18next will not interpolate: ${offenders.join("; ")}`,
+      );
+    }
+  });
+
+  it("interpolates all 48 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+    const swarmEnRaw = JSON.parse(
+      fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const swarmZhRaw = JSON.parse(
+      fs.readFileSync(path.join(LOCALES_DIR, "swarm.zh-CN.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const swarmEn = flattenResource(swarmEnRaw);
+
+    const swarmBundle = defineTranslations({
+      resources: {
+        en: swarmEnRaw as Record<string, never>,
+        "zh-CN": swarmZhRaw as Record<string, never>,
+      },
+    });
+
+    let activeLocale = "en";
+    const listeners = new Set<() => void>();
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => activeLocale,
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    });
+
+    const sampleValueFor = (name: string): string | number => {
+      switch (name) {
+        case "count":
+          return 7;
+        case "running":
+          return 3;
+        case "cap":
+          return 8;
+        case "reserved":
+          return 2;
+        case "available":
+          return 3;
+        case "errors":
+          return 1;
+        case "warnings":
+          return 2;
+        case "attention":
+          return 4;
+        case "blocked":
+          return 1;
+        case "activeRuns":
+          return 2;
+        case "drainingRuns":
+          return 1;
+        case "attempt":
+          return 2;
+        case "revision":
+          return 14;
+        case "eventSeq":
+          return 42;
+        case "seq":
+          return 19;
+        case "version":
+          return 3;
+        case "runId":
+          return "run_abc123";
+        case "taskId":
+          return "T-12";
+        case "contract":
+          return "api-v2";
+        case "label":
+          return "waiting-ci";
+        case "owner":
+          return "backend-1";
+        case "error":
+          return "timeout";
+        case "reviewer":
+          return "reviewer-1";
+        case "feedback":
+          return "add tests";
+        case "summary":
+          return "db locked";
+        case "actor":
+          return "commander";
+        case "role":
+          return "frontend";
+        case "agent":
+          return "agent-9";
+        default:
+          return `val_${name}`;
+      }
+    };
+
+    try {
+      const interpolatedKeys = [...swarmEn.entries()].filter(
+        ([, template]) => extractPlaceholders(template).length > 0,
+      );
+      assert.equal(
+        interpolatedKeys.length,
+        48,
+        "Expected all 48 interpolated swarm locale keys to be covered",
+      );
+
+      for (const locale of ["en", "zh-CN"] as const) {
+        activeLocale = locale;
+        for (const listener of listeners) listener();
+
+        for (const [key, template] of interpolatedKeys) {
+          const vars = extractPlaceholders(template);
+          const params: Record<string, string | number> = {};
+          for (const varName of vars) {
+            params[varName] = sampleValueFor(varName);
+          }
+          const rendered = (
+            runtime.t as (
+              messages: typeof swarmBundle,
+              k: string,
+              opts?: Record<string, string | number>,
+            ) => string
+          )(swarmBundle, key, params);
+
+          assert.equal(
+            rendered.includes("{") || rendered.includes("}"),
+            false,
+            `Uninterpolated brace in [${locale}] "${key}": ${rendered}`,
+          );
+          for (const varName of vars) {
+            const expected = String(params[varName]);
+            assert.ok(
+              rendered.includes(expected),
+              `Rendered [${locale}] "${key}" missing value "${expected}" for "${varName}": ${rendered}`,
+            );
+          }
+        }
+      }
+
+      // Explicit spot-checks for UI surfaces observed in screenshots (Dashboard + Workspace badges)
+      const tSwarm = (
+        locale: "en" | "zh-CN",
+        key: string,
+        opts?: Record<string, string | number>,
+      ): string => {
+        activeLocale = locale;
+        for (const listener of listeners) listener();
+        return (
+          runtime.t as (
+            messages: typeof swarmBundle,
+            k: string,
+            o?: Record<string, string | number>,
+          ) => string
+        )(swarmBundle, key, opts);
+      };
+
+      // Dashboard header, toolbar, filters, capacity, watchdog
+      assert.equal(
+        tSwarm("zh-CN", "dashboard.subtitle", {
+          runId: "run-9",
+          revision: 5,
+          eventSeq: 12,
+        }),
+        "运行 run-9 · 版本 5 · 序号 12",
+      );
+      assert.equal(
+        tSwarm("en", "dashboard.subtitle", {
+          runId: "run-9",
+          revision: 5,
+          eventSeq: 12,
+        }),
+        "Run run-9 · rev 5 · seq 12",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "dashboard.openEventsAction", { count: 18 }),
+        "活动流（18）",
+      );
+      assert.equal(
+        tSwarm("en", "dashboard.openEventsAction", { count: 18 }),
+        "Activity (18)",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "dashboard.capacitySummary", {
+          running: 3,
+          cap: 8,
+          reserved: 1,
+          available: 4,
+        }),
+        "运行 3/8 · 预留 1 · 可用 4",
+      );
+      assert.equal(
+        tSwarm("en", "dashboard.capacitySummary", {
+          running: 3,
+          cap: 8,
+          reserved: 1,
+          available: 4,
+        }),
+        "Running 3/8 · Reserved 1 · Available 4",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "dashboard.watchdogSummary", {
+          errors: 2,
+          warnings: 5,
+        }),
+        "2 错误 · 5 警告",
+      );
+      assert.equal(
+        tSwarm("en", "dashboard.watchdogSummary", {
+          errors: 2,
+          warnings: 5,
+        }),
+        "2 errors · 5 warnings",
+      );
+
+      for (const [key, zhPrefix, enPrefix] of [
+        ["dashboard.filterAll", "全部", "All"],
+        ["dashboard.filterActive", "进行中", "Active"],
+        ["dashboard.filterPending", "待执行", "Pending"],
+        ["dashboard.filterBlocked", "已阻塞", "Blocked"],
+        ["dashboard.filterDone", "已结束", "Finished"],
+      ] as const) {
+        assert.equal(tSwarm("zh-CN", key, { count: 4 }), `${zhPrefix}（4）`);
+        assert.equal(tSwarm("en", key, { count: 4 }), `${enPrefix} (4)`);
+      }
+
+      // Sidebar Workspace status badges (all badge.* keys)
+      assert.equal(tSwarm("zh-CN", "badge.runningShort", { count: 2 }), "2 运行中");
+      assert.equal(tSwarm("en", "badge.runningShort", { count: 2 }), "2 running");
+      assert.equal(
+        tSwarm("zh-CN", "badge.activeRunsShort", { count: 1 }),
+        "1 活跃运行",
+      );
+      assert.equal(
+        tSwarm("en", "badge.activeRunsShort", { count: 1 }),
+        "1 active",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "badge.attentionShort", { count: 3 }),
+        "3 告警",
+      );
+      assert.equal(
+        tSwarm("en", "badge.attentionShort", { count: 3 }),
+        "3 alert",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "badge.runningAndAttentionShort", {
+          running: 2,
+          attention: 1,
+        }),
+        "2 · !1",
+      );
+      assert.equal(
+        tSwarm("en", "badge.runningAndAttentionShort", {
+          running: 2,
+          attention: 1,
+        }),
+        "2 · !1",
+      );
+      assert.equal(tSwarm("zh-CN", "badge.drainingShort"), "收尾中");
+      assert.equal(tSwarm("en", "badge.drainingShort"), "draining");
+      assert.equal(
+        tSwarm("zh-CN", "badge.a11yRunning", { running: 2, activeRuns: 1 }),
+        "团队 Swarm：2 个运行中成员，共 1 个活跃运行",
+      );
+      assert.equal(
+        tSwarm("en", "badge.a11yRunning", { running: 2, activeRuns: 1 }),
+        "Team Swarm: 2 running members across 1 active runs",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "badge.a11yRunningMembersOnly", { running: 2 }),
+        "团队 Swarm：2 个运行中成员",
+      );
+      assert.equal(
+        tSwarm("en", "badge.a11yRunningMembersOnly", { running: 2 }),
+        "Team Swarm: 2 running members",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "badge.a11yActiveRuns", { activeRuns: 1 }),
+        "团队 Swarm：1 个活跃运行，0 个运行中成员",
+      );
+      assert.equal(
+        tSwarm("en", "badge.a11yActiveRuns", { activeRuns: 1 }),
+        "Team Swarm: 1 active runs, 0 running members",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "badge.a11yAttention", {
+          running: 2,
+          attention: 4,
+          errors: 1,
+          warnings: 2,
+          blocked: 1,
+        }),
+        "团队 Swarm：2 个运行中，4 项需关注（1 错误，2 警告，1 阻塞任务）",
+      );
+      assert.equal(
+        tSwarm("en", "badge.a11yAttention", {
+          running: 2,
+          attention: 4,
+          errors: 1,
+          warnings: 2,
+          blocked: 1,
+        }),
+        "Team Swarm: 2 running, 4 attention items (1 errors, 2 warnings, 1 blocked tasks)",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "badge.a11yDraining", { drainingRuns: 2 }),
+        "团队 Swarm：2 个收尾中运行",
+      );
+      assert.equal(
+        tSwarm("en", "badge.a11yDraining", { drainingRuns: 2 }),
+        "Team Swarm: 2 draining runs",
+      );
+    } finally {
+      runtime.dispose();
+    }
   });
 });

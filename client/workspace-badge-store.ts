@@ -38,25 +38,68 @@ export interface WorkspaceBadgeHostStoreSnapshot {
 
 export type WorkspaceBadgeTone = "muted" | "success" | "warning" | "danger" | "info";
 
-export interface WorkspaceRowBadgePresentation {
+export type WorkspaceRowBadgeLabelSpec =
+  | {
+      readonly labelKey: "badge.runningAndAttentionShort";
+      readonly labelParams: {
+        readonly running: number;
+        readonly attention: number;
+      };
+    }
+  | {
+      readonly labelKey: "badge.attentionShort";
+      readonly labelParams: { readonly count: number };
+    }
+  | {
+      readonly labelKey: "badge.runningShort";
+      readonly labelParams: { readonly count: number };
+    }
+  | {
+      readonly labelKey: "badge.activeRunsShort";
+      readonly labelParams: { readonly count: number };
+    }
+  | {
+      readonly labelKey: "badge.drainingShort";
+      readonly labelParams: Readonly<Record<string, never>>;
+    };
+
+export type WorkspaceRowBadgeA11ySpec =
+  | {
+      readonly a11yKey: "badge.a11yAttention";
+      readonly a11yParams: {
+        readonly running: number;
+        readonly attention: number;
+        readonly errors: number;
+        readonly warnings: number;
+        readonly blocked: number;
+      };
+    }
+  | {
+      readonly a11yKey: "badge.a11yRunning";
+      readonly a11yParams: {
+        readonly running: number;
+        readonly activeRuns: number;
+      };
+    }
+  | {
+      readonly a11yKey: "badge.a11yRunningMembersOnly";
+      readonly a11yParams: { readonly running: number };
+    }
+  | {
+      readonly a11yKey: "badge.a11yActiveRuns";
+      readonly a11yParams: { readonly activeRuns: number };
+    }
+  | {
+      readonly a11yKey: "badge.a11yDraining";
+      readonly a11yParams: { readonly drainingRuns: number };
+    };
+
+export type WorkspaceRowBadgePresentation = {
   readonly visible: boolean;
   readonly tone: WorkspaceBadgeTone;
   readonly icon: "AlertTriangle" | "Zap" | "Clock";
-  readonly labelKey:
-    | "badge.runningAndAttentionShort"
-    | "badge.attentionShort"
-    | "badge.runningShort"
-    | "badge.activeRunsShort"
-    | "badge.drainingShort";
-  readonly labelParams: Readonly<Record<string, number>>;
-  readonly a11yKey:
-    | "badge.a11yAttention"
-    | "badge.a11yRunning"
-    | "badge.a11yRunningMembersOnly"
-    | "badge.a11yActiveRuns"
-    | "badge.a11yDraining";
-  readonly a11yParams: Readonly<Record<string, number>>;
-}
+} & WorkspaceRowBadgeLabelSpec &
+  WorkspaceRowBadgeA11ySpec;
 
 export function deriveWorkspaceRowBadgePresentation(
   badge: WorkspaceTeamBadge | null | undefined,
@@ -91,16 +134,21 @@ export function deriveWorkspaceRowBadgePresentation(
           : "muted";
 
   if (effectiveAttention > 0) {
+    const labelSpec: WorkspaceRowBadgeLabelSpec =
+      running > 0
+        ? {
+            labelKey: "badge.runningAndAttentionShort",
+            labelParams: { running, attention: effectiveAttention },
+          }
+        : {
+            labelKey: "badge.attentionShort",
+            labelParams: { count: effectiveAttention },
+          };
     return {
       visible: true,
       tone,
       icon: "AlertTriangle",
-      labelKey:
-        running > 0 ? "badge.runningAndAttentionShort" : "badge.attentionShort",
-      labelParams:
-        running > 0
-          ? { running, attention: effectiveAttention }
-          : { count: effectiveAttention },
+      ...labelSpec,
       a11yKey: "badge.a11yAttention",
       a11yParams: {
         running,
@@ -113,16 +161,23 @@ export function deriveWorkspaceRowBadgePresentation(
   }
 
   if (running > 0) {
+    const a11ySpec: WorkspaceRowBadgeA11ySpec =
+      activeRuns > 0
+        ? {
+            a11yKey: "badge.a11yRunning",
+            a11yParams: { running, activeRuns },
+          }
+        : {
+            a11yKey: "badge.a11yRunningMembersOnly",
+            a11yParams: { running },
+          };
     return {
       visible: true,
       tone,
       icon: "Zap",
       labelKey: "badge.runningShort",
       labelParams: { count: running },
-      a11yKey:
-        activeRuns > 0 ? "badge.a11yRunning" : "badge.a11yRunningMembersOnly",
-      a11yParams:
-        activeRuns > 0 ? { running, activeRuns } : { running },
+      ...a11ySpec,
     };
   }
 
@@ -143,7 +198,7 @@ export function deriveWorkspaceRowBadgePresentation(
     tone: "muted",
     icon: "Clock",
     labelKey: "badge.drainingShort",
-    labelParams: { count: drainingRuns },
+    labelParams: {},
     a11yKey: "badge.a11yDraining",
     a11yParams: { drainingRuns },
   };

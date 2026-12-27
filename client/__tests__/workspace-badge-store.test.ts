@@ -484,7 +484,9 @@ describe("WorkspaceBadgeHostStore & Registry (v0.18.0 Wave 2B + Fix Wave 4B)", (
     );
     assert.equal(draining?.tone, "muted");
     assert.equal(draining?.labelKey, "badge.drainingShort");
-    assert.deepEqual(draining?.labelParams, { count: 1 });
+    assert.deepEqual(draining?.labelParams, {});
+    assert.equal(draining?.a11yKey, "badge.a11yDraining");
+    assert.deepEqual(draining?.a11yParams, { drainingRuns: 1 });
   });
 
   it("handles subscription failure gracefully without crashing and allows retry", () => {

@@ -11,7 +11,48 @@ import {
   deriveWorkspaceRowBadgePresentation,
   type WorkspaceBadgeHostStore,
   type WorkspaceBadgeRegistry,
+  type WorkspaceRowBadgePresentation,
 } from "./workspace-badge-store.ts";
+
+type SwarmTranslator = ReturnType<
+  typeof useTranslation<(typeof swarmMessages)["resources"]["en"]>
+>["t"];
+
+function formatWorkspaceBadgeLabel(
+  t: SwarmTranslator,
+  presentation: WorkspaceRowBadgePresentation,
+): string {
+  switch (presentation.labelKey) {
+    case "badge.runningAndAttentionShort":
+      return t("badge.runningAndAttentionShort", presentation.labelParams);
+    case "badge.attentionShort":
+      return t("badge.attentionShort", presentation.labelParams);
+    case "badge.runningShort":
+      return t("badge.runningShort", presentation.labelParams);
+    case "badge.activeRunsShort":
+      return t("badge.activeRunsShort", presentation.labelParams);
+    case "badge.drainingShort":
+      return t("badge.drainingShort");
+  }
+}
+
+function formatWorkspaceBadgeA11y(
+  t: SwarmTranslator,
+  presentation: WorkspaceRowBadgePresentation,
+): string {
+  switch (presentation.a11yKey) {
+    case "badge.a11yAttention":
+      return t("badge.a11yAttention", presentation.a11yParams);
+    case "badge.a11yRunning":
+      return t("badge.a11yRunning", presentation.a11yParams);
+    case "badge.a11yRunningMembersOnly":
+      return t("badge.a11yRunningMembersOnly", presentation.a11yParams);
+    case "badge.a11yActiveRuns":
+      return t("badge.a11yActiveRuns", presentation.a11yParams);
+    case "badge.a11yDraining":
+      return t("badge.a11yDraining", presentation.a11yParams);
+  }
+}
 
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_BADGE = (): WorkspaceTeamBadge | null => null;
@@ -53,9 +94,9 @@ export function WorkspaceTeamBadgeItem({
   return (
     <WorkspaceRowBadge
       icon={presentation.icon}
-      label={t(presentation.labelKey, presentation.labelParams)}
+      label={formatWorkspaceBadgeLabel(t, presentation)}
       tone={presentation.tone}
-      accessibilityLabel={t(presentation.a11yKey, presentation.a11yParams)}
+      accessibilityLabel={formatWorkspaceBadgeA11y(t, presentation)}
     />
   );
 }
