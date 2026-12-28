@@ -10,13 +10,13 @@ import {
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 import { SessionTitleManagementStatusSchema } from "./session-title.ts";
 import {
-  detectSensitiveSwarmSecret, SwarmBoardSnapshotSchema, SwarmContractStatusSchema, SwarmIntegrationStatusSchema, SwarmMessageKindSchema,
-  SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
+  detectSensitiveSwarmSecret, MAX_SWARM_MESSAGES, SwarmBoardSnapshotSchema, SwarmContractStatusSchema,
+  SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
 } from "./swarm-board.ts";
 import { refineSwarmId, SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
 import { MAX_SWARM_DATE_MS, SwarmCapacitySummarySchema, SwarmMaxDepthSchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
 import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
-import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmText } from "./swarm-plan.ts";
+import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmText, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
 import { MAX_SWARM_CLAIM_PATHS, SwarmClaimPathSchema, SwarmClaimPathsInputSchema, SwarmFileConflictSchema } from "./swarm-claims.ts";
 import {
@@ -373,6 +373,116 @@ const collaborationFields = {
   contracts: z.array(WorkspaceSwarmContractSummarySchema).max(64).optional(),
   fileClaims: z.array(WorkspaceSwarmFileClaimSummarySchema).max(128).optional(),
 };
+
+export const SWARM_DASHBOARD_PROJECTION_VERSION = 1;
+export const SwarmDashboardProjectionVersionSchema = z.literal(SWARM_DASHBOARD_PROJECTION_VERSION);
+export const MAX_SWARM_DASHBOARD_PROJECTION_BYTES = 256 * 1024;
+export const MAX_SWARM_DASHBOARD_MEMBERS = 1 + MAX_MEMBER_CONCURRENCY;
+export const MAX_SWARM_DASHBOARD_OTHER_AGENTS = 96;
+export const MAX_SWARM_DASHBOARD_MESSAGE_ROUTES = 50;
+export const MAX_SWARM_DASHBOARD_RECIPIENTS = 12;
+export const MAX_SWARM_DASHBOARD_GRAPH_EDGES = 512;
+export const MAX_SWARM_DASHBOARD_RETAINED_MESSAGES = MAX_SWARM_MESSAGES;
+
+const dashboardAgentFields = {
+  agentId: collaborationId,
+  roleId: collaborationId.nullable(),
+  pendingWakeup: z.boolean(),
+  agentWorkspaceId: collaborationId.nullable(),
+  navigable: z.boolean(),
+};
+function validDashboardNavigation(agent: { navigable: boolean; agentWorkspaceId: string | null }) {
+  return !agent.navigable || agent.agentWorkspaceId !== null;
+}
+export const SwarmDashboardMemberSchema = z.strictObject({
+  ...dashboardAgentFields,
+  roleKind: SwarmRoleKindSchema,
+  parentAgentId: collaborationId.nullable(),
+  taskId: collaborationId.nullable(),
+  status: z.enum(["initializing", "running", "idle", "error"]),
+}).refine(validDashboardNavigation);
+
+// Display and navigation only. Directory presence grants no Swarm membership or dispatch rights.
+export const SwarmDashboardOtherAgentSchema = z.strictObject({
+  ...dashboardAgentFields,
+  status: SwarmDashboardMemberSchema.shape.status.exclude(["error"]),
+}).refine(validDashboardNavigation);
+
+// Join with recentMessages by messageId. The route never carries a second copy of message text.
+export const SwarmDashboardMessageRouteSchema = z.strictObject({
+  messageId: collaborationId,
+  revision: z.int().positive(),
+  toAgentIds: z.array(collaborationId).max(MAX_SWARM_DASHBOARD_RECIPIENTS)
+    .refine(ids => new Set(ids).size === ids.length),
+  audience: z.enum(["direct", "role", "task", "announcement", "scoped", "unknown"]),
+  recipientCount: swarmCount,
+  recipientsTruncated: z.boolean(),
+  contractKey: collaborationId.optional(),
+  contractVersion: z.int().positive().optional(),
+}).refine(route => route.recipientsTruncated
+  ? route.recipientCount > route.toAgentIds.length
+  : route.recipientCount === route.toAgentIds.length)
+  .refine(route => route.contractVersion === undefined || route.contractKey !== undefined)
+  .refine(route => route.audience !== "announcement" || (route.recipientCount === 0 && route.contractKey === undefined));
+
+export const SwarmDashboardGraphEdgeSchema = z.strictObject({
+  fromAgentId: collaborationId,
+  toAgentId: collaborationId,
+  count: z.int().min(1).max(MAX_SWARM_DASHBOARD_RETAINED_MESSAGES),
+  lastRevision: z.int().positive(),
+}).refine(edge => edge.fromAgentId !== edge.toAgentId);
+const retainedMessageCount = swarmCount.max(MAX_SWARM_DASHBOARD_RETAINED_MESSAGES);
+export const SwarmDashboardGraphSchema = z.strictObject({
+  edges: z.array(SwarmDashboardGraphEdgeSchema).max(MAX_SWARM_DASHBOARD_GRAPH_EDGES),
+  rootAnnouncementCount: retainedMessageCount,
+  retainedMessageCount,
+  evictedThroughRevision: swarmCount,
+  edgesTruncated: z.boolean(),
+}).refine(graph => {
+  const directedMessages = graph.retainedMessageCount - graph.rootAnnouncementCount;
+  const pairs = new Set(graph.edges.map(edge => JSON.stringify([edge.fromAgentId, edge.toAgentId])));
+  return directedMessages >= 0 && pairs.size === graph.edges.length &&
+    graph.edges.every(edge => edge.count <= directedMessages && edge.lastRevision > graph.evictedThroughRevision);
+});
+
+export const SwarmDashboardProjectionV1Schema = z.strictObject({
+  version: SwarmDashboardProjectionVersionSchema,
+  rootCommanderId: collaborationId,
+  runId: collaborationId.nullable(),
+  generation: swarmCount,
+  revision: swarmCount,
+  members: z.array(SwarmDashboardMemberSchema).max(MAX_SWARM_DASHBOARD_MEMBERS),
+  otherAgents: z.array(SwarmDashboardOtherAgentSchema).max(MAX_SWARM_DASHBOARD_OTHER_AGENTS),
+  messageRoutes: z.array(SwarmDashboardMessageRouteSchema).max(MAX_SWARM_DASHBOARD_MESSAGE_ROUTES),
+  graph: SwarmDashboardGraphSchema,
+  membersTotal: swarmCount,
+  otherAgentsTotal: swarmCount,
+  otherAgentsActiveCount: swarmCount.optional(),
+  truncated: z.boolean(),
+  directoryComplete: z.boolean(),
+}).refine(({ members, otherAgents, rootCommanderId, membersTotal, otherAgentsTotal, otherAgentsActiveCount, truncated }) => {
+  const ids = new Set([...members, ...otherAgents].map(agent => agent.agentId));
+  return ids.size === members.length + otherAgents.length && otherAgents.every(agent => agent.agentId !== rootCommanderId)
+    && membersTotal >= members.length && otherAgentsTotal >= otherAgents.length
+    && (otherAgentsActiveCount === undefined || otherAgentsActiveCount <= otherAgentsTotal)
+    && (truncated || (membersTotal === members.length && otherAgentsTotal === otherAgents.length));
+}).refine(({ graph, messageRoutes, revision, runId }) =>
+  (runId !== null || graph.retainedMessageCount === 0) &&
+  graph.evictedThroughRevision <= revision && graph.edges.every(edge => edge.lastRevision <= revision) &&
+  messageRoutes.length <= graph.retainedMessageCount &&
+  new Set(messageRoutes.map(route => route.messageId)).size === messageRoutes.length &&
+  messageRoutes.every(route => route.revision > graph.evictedThroughRevision && route.revision <= revision))
+  .refine(projection => swarmUtf8ByteLength(JSON.stringify(projection)) <= MAX_SWARM_DASHBOARD_PROJECTION_BYTES,
+    "Dashboard projection exceeds the UTF-8 byte limit");
+
+export type SwarmDashboardProjectionVersion = z.infer<typeof SwarmDashboardProjectionVersionSchema>;
+export type SwarmDashboardMember = z.infer<typeof SwarmDashboardMemberSchema>;
+export type SwarmDashboardOtherAgent = z.infer<typeof SwarmDashboardOtherAgentSchema>;
+export type SwarmDashboardMessageRoute = z.infer<typeof SwarmDashboardMessageRouteSchema>;
+export type SwarmDashboardGraphEdge = z.infer<typeof SwarmDashboardGraphEdgeSchema>;
+export type SwarmDashboardGraph = z.infer<typeof SwarmDashboardGraphSchema>;
+export type SwarmDashboardProjectionV1 = z.infer<typeof SwarmDashboardProjectionV1Schema>;
+
 export const WorkspaceSwarmBoardCountsSchema = z.strictObject({
   total: swarmCount,
   pending: swarmCount,
@@ -395,7 +505,7 @@ export const WorkspaceSwarmBoardSummarySchema = z.strictObject({
   authoritativeCapacity: SwarmAuthoritativeCapacitySchema,
   counts: WorkspaceSwarmBoardCountsSchema,
   tasks: z.array(WorkspaceSwarmTaskSummarySchema),
-  recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(50),
+  recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(MAX_SWARM_DASHBOARD_MESSAGE_ROUTES),
   watchdog: SwarmWatchdogSummarySchema,
 }).refine(({ authoritativeCapacity }) => Object.entries(authoritativeCapacity.byRole).every(
   ([key, role]) => !detectSensitiveSwarmSecret(key) && !detectSensitiveSwarmSecret(role.roleId),
@@ -445,8 +555,10 @@ export const workspaceTeamStateOutputSchema = z.object({
   activePresetId: z.string(),
   activePreset: TeamPresetSchema,
   swarmMode: SwarmModeSummarySchema.optional(),
+  swarmEnforceDispatch: z.boolean().optional(),
   swarmCapacity: SwarmCapacitySummarySchema.optional(),
   swarmBoard: WorkspaceSwarmBoardSummarySchema.optional(),
+  dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
   activeCommanderId: z.string().nullable().optional(),
   sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
@@ -460,6 +572,16 @@ export const workspaceTeamStateOutputSchema = z.object({
 export const swarmUpdatesInputSchema = z.strictObject({
   workspaceId: z.string().trim().min(1),
   rootCommanderId: z.string().trim().min(1).optional(),
+});
+export const swarmDirectoryUpdatesInputSchema = z.strictObject({
+  workspaceId: collaborationId,
+  rootCommanderId: collaborationId,
+});
+export const swarmDirectoryUpdatesEventSchema = z.strictObject({
+  ...swarmDirectoryUpdatesInputSchema.shape,
+  revision: swarmCount,
+  changedAt: swarmCount.max(MAX_SWARM_DATE_MS),
+  reason: z.enum(["sync", "dirty", "revoked"]),
 });
 export const SwarmChangedSectionSchema = z.enum([
   "tasks", "brief", "claims", "contracts", "messages", "events", "capacity", "watchdog",
@@ -491,15 +613,31 @@ export const swarmUpdatesEventSchema = z.strictObject({
   }
 });
 export const swarmBoardDetailInputSchema = z.strictObject({
-  workspaceId: z.string().trim().min(1),
-  rootCommanderId: z.string().trim().min(1).optional(),
+  ...swarmUpdatesInputSchema.shape,
+  dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
 });
+function matchesDashboardSnapshot(
+  dashboard: SwarmDashboardProjectionV1,
+  snapshot: { runId: string | null; generation: number; revision: number } | null,
+) {
+  if (!snapshot) return dashboard.runId === null;
+  return dashboard.runId === snapshot.runId && dashboard.generation === snapshot.generation &&
+    dashboard.revision === snapshot.revision;
+}
 export const swarmBoardDetailOutputSchema = z.object({
   found: z.boolean(),
   board: WorkspaceSwarmBoardSummarySchema.nullable(),
+  dashboard: SwarmDashboardProjectionV1Schema.nullish(),
+  // A verified Root can have a directory and capacity before its first run.
+  agentTitles: collaborationFields.agentTitles.unwrap().refine(titles =>
+    titles.every(({ agentId, title }) => isSafeSwarmPublicId(agentId) && isSafeSwarmPublicText(title))).optional(),
+  removedAgentTitleIds: collaborationFields.removedAgentTitleIds.unwrap().refine(ids => ids.every(isSafeSwarmPublicId)).optional(),
+  agentTitlesAuthoritative: collaborationFields.agentTitlesAuthoritative,
+  authoritativeCapacity: SwarmAuthoritativeCapacitySchema.refine(capacity =>
+    Object.entries(capacity.byRole).every(([key, role]) => isSafeSwarmPublicId(key) && isSafeSwarmPublicId(role.roleId))).optional(),
   ok: z.boolean().optional(),
   error: z.string().nullable().optional(),
-});
+}).refine(({ dashboard, board }) => !dashboard || matchesDashboardSnapshot(dashboard, board));
 const runScope = { workspaceId: swarmId, rootCommanderId: swarmId, runId: swarmId, generation: z.int().positive() };
 const rpcError = publicSummary.optional();
 const pageFields = {
@@ -513,14 +651,16 @@ export const swarmEventsOutputSchema = z.strictObject({
 });
 export const swarmChangesInputSchema = z.strictObject({
   ...runScope, afterSeq: swarmCount, limit: z.int().min(1).max(MAX_SWARM_EVENT_PAGE).default(DEFAULT_SWARM_EVENT_PAGE),
+  dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
 });
 export const swarmChangesOutputSchema = z.strictObject({
   ...collaborationFields,
+  dashboard: SwarmDashboardProjectionV1Schema.nullish(),
   ...pageFields, evictedThroughSeq: swarmCount.optional(), tasks: z.array(WorkspaceSwarmTaskSummarySchema).max(512), counts: WorkspaceSwarmBoardCountsSchema.optional(),
   authoritativeCapacity: SwarmAuthoritativeCapacitySchema.optional(), watchdog: SwarmWatchdogSummarySchema.optional(),
-  recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(50).optional(), brief: SwarmBriefSummarySchema.nullish(),
+  recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(MAX_SWARM_DASHBOARD_MESSAGE_ROUTES).optional(), brief: SwarmBriefSummarySchema.nullish(),
   changedSections: sections,
-});
+}).refine(page => !page.dashboard || matchesDashboardSnapshot(page.dashboard, page));
 export const swarmBriefDecisionInputSchema = z.strictObject({
   ...runScope, expectedVersion: swarmCount, briefVersion: z.int().positive(),
   operationId: swarmId, decision: z.enum(["confirm", "cancel"]),
@@ -598,6 +738,7 @@ export const previewCommanderPromptOutputSchema = z.object({
   catalogFresh: z.boolean().optional(),
   catalogVersion: z.string().nullable().optional(),
   swarmMode: SwarmModeSummarySchema.optional(),
+  swarmEnforceDispatch: z.boolean().optional(),
   commanderPrompt: z.string(),
   rolePrompt: z.string().nullable(),
   resolvedMembers: z.array(ResolvedMemberSummarySchema),
@@ -678,6 +819,9 @@ export const getWorkspaceTeamStateRpc = defineRpc({
 });
 export const swarmUpdatesSubscription = defineSubscription({
   name: "team.swarm_updates", input: swarmUpdatesInputSchema, event: swarmUpdatesEventSchema,
+});
+export const swarmDirectoryUpdatesSubscription = defineSubscription({
+  name: "team.swarm_directory_updates", input: swarmDirectoryUpdatesInputSchema, event: swarmDirectoryUpdatesEventSchema,
 });
 export const getSwarmEventsRpc = defineRpc({
   name: "team.swarm_events", input: swarmEventsInputSchema, output: swarmEventsOutputSchema,
@@ -772,6 +916,8 @@ export type WorkspaceSwarmBoardCounts = z.infer<typeof WorkspaceSwarmBoardCounts
 export type WorkspaceSwarmBoardSummary = z.infer<typeof WorkspaceSwarmBoardSummarySchema>;
 export type SwarmUpdatesInput = z.infer<typeof swarmUpdatesInputSchema>;
 export type SwarmUpdatesEvent = z.infer<typeof swarmUpdatesEventSchema>;
+export type SwarmDirectoryUpdatesInput = z.infer<typeof swarmDirectoryUpdatesInputSchema>;
+export type SwarmDirectoryUpdatesEvent = z.infer<typeof swarmDirectoryUpdatesEventSchema>;
 export type SwarmBoardDetailInput = z.infer<typeof swarmBoardDetailInputSchema>;
 export type SwarmBoardDetailOutput = z.infer<typeof swarmBoardDetailOutputSchema>;
 export type SessionTitleManagementSummary = z.infer<typeof SessionTitleManagementSummarySchema>;

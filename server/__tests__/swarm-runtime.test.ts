@@ -5,20 +5,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  RosterSwarmProgressSchema, swarmUpdatesEventSchema, WorkspaceSwarmBoardSummarySchema, type SwarmUpdatesEvent,
+  RosterSwarmProgressSchema, swarmBoardDetailOutputSchema, swarmChangesOutputSchema, swarmUpdatesEventSchema,
+  WorkspaceSwarmBoardSummarySchema, type SwarmUpdatesEvent,
 } from "../../shared/contracts.ts";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
-import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS } from "../../shared/settings.ts";
+import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import {
   MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_PLAN_OPERATION_DIGESTS, postSwarmMessage,
 } from "../../shared/swarm-board.ts";
 import { getSwarmReservationEffectiveExpiryMs } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { SWARM_TICKET_LABEL_KEY } from "../../shared/swarm-plan.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
+import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { handleWorkspaceTeamState } from "../rpc.ts";
+import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
 import {
-  SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmPlanResult, type SwarmRuntimeServiceOptions,
+  SwarmPlanRequiredError, SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmOpenRequest,
+  type SwarmPlanResult, type SwarmRuntimeServiceOptions,
 } from "../swarm-runtime.ts";
 import { scanSwarmHostAgents } from "../swarm-scope.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
@@ -624,6 +629,7 @@ test("quarantine blocks planning and forbids member reset until explicit Command
   store.subscribe(event => commits.push(event.reason));
   denied(await cold.planDispatch(paseo, root, plan("b")), "SNAPSHOT_CORRUPTED");
   assert.deepEqual(await readdir(directory), [name + ".corrupt"]);
+  assert.equal(await cold.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 }), null);
   assert.ok((await cold.getWorkspaceBoardSummary(paseo, root.id))?.watchdog.warnings.some(w => w.kind === "snapshot_corrupt"));
   const reset = { operationId: "restore", action: "reset_corrupted", expectedVersion: 0 };
   denied(await cold.executeBoardAction(paseo, member, reset), "FORBIDDEN_ROLE");
@@ -722,6 +728,35 @@ test("disabled, unready, inactive and stale scoped catalogs fail closed without 
   success(await dispatch(plan("a")));
 });
 
+test("scoped planning rejects a same-epoch provider downgrade during the final Commander check", async t => {
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const { env, runtime, paseo, dispatch, directory } = await fixture(t, 5, { catalogCache: cache });
+  env.settings.swarmMode.providers = ["codex"];
+  let degraded = false;
+  Object.assign(paseo, { providers: {
+    snapshot: async () => ({ generatedAt: "now", entries: [
+      { ...env.providers[0], ...(degraded && { status: "error", error: "offline" }) },
+      { provider: "second", status: "loading" },
+    ] }),
+    listControls: async () => ({ controls: [] }),
+  } });
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  const check = t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    const previous = await cache.ensureFreshDetailed(paseo, { cwd: root.cwd });
+    assert.equal(previous.version, "0:1");
+    degraded = true;
+    const updated = await cache.ensureFreshDetailed(paseo, { cwd: root.cwd });
+    assert.equal(updated.version, "0:2");
+    assert.equal(updated.providers[0].status, "error");
+    assert.equal(previous.unchanged, false);
+    return verify(...args);
+  });
+  denied(await dispatch(plan("degraded")), "CATALOG_STALE");
+  assert.equal(check.mock.callCount(), 1);
+  assert.deepEqual(await readdir(directory), []);
+});
+
 test("summary, roster progress and filtered invalidations are strict, bounded and sanitized", async t => {
   const { runtime, dispatch, board, paseo, state } = await fixture(t);
   const events: SwarmUpdatesEvent[] = [];
@@ -752,6 +787,333 @@ test("summary, roster progress and filtered invalidations are strict, bounded an
   success(await dispatch(plan("b")));
   assert.equal(events.length, count);
 });
+
+test("legacy snapshots and changes redact historical plural targets before dropping recipient fields", async t => {
+  const { runtime, dispatch, state, env, paseo } = await fixture(t);
+  success(await dispatch(plan("task-1")));
+  let board = state().board;
+  const { serverId, rootCommanderId, runId, generation } = board;
+  const actor = { agentId: root.id, serverId, rootCommanderId, runId, generation, bound: true, roleId: "commander" };
+  for (const [index, targets] of [{ toTaskIds: ["task-1"] }, { toRoleIds: ["backend"] }].entries()) {
+    board = success(postSwarmMessage(board, {
+      actor, operationId: "historical-" + index, nowMs: env.now, kind: "finding", summary: "Note",
+      body: "Historical private message", ...targets,
+    })).board;
+  }
+  success(await runtime["store"].saveState(state(), { board }));
+  assert.partialDeepStrictEqual(state().board.messages[0], { toTaskIds: ["task-1"], toAgentIds: [] });
+  const summary = await runtime.getWorkspaceBoardSummary(paseo, root.id);
+  assert.ok(summary);
+  assert.deepEqual(summary.recentMessages.map(message => message.body), ["[REDACTED]", "[REDACTED]"]);
+  assert.equal(Object.hasOwn(summary.recentMessages[0], "toTaskIds"), false);
+  const page = await runtime.changes(paseo, {
+    workspaceId: root.workspaceId, rootCommanderId, runId, generation, afterSeq: summary.eventSeq!,
+  });
+  assert.deepEqual(page?.recentMessages, summary.recentMessages);
+});
+
+test("dashboard absence is authoritative only after an active Root and its workspace are revalidated", async t => {
+  const { env, runtime, paseo, rows } = await fixture(t);
+  const options = { workspaceId: root.workspaceId, dashboardVersion: 1 } as const;
+  const read = () => runtime.getWorkspaceBoardSnapshot(paseo, root.id, options);
+  rows.push(
+    { ...root, id: "busy", parentAgentId: root.id, status: "running", workspaceId: "tree" },
+    { id: "waiting", parentAgentId: root.id, status: "idle", labels: { "paseo.workspace-id": "unverified" } },
+    { ...root, id: "independent", parentAgentId: root.id, labels: { [LABEL_KEYS.kind]: "commander" } },
+  );
+  env.wakeups.add("waiting");
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { workspaceId: "ws" }), null);
+  const snapshot = await read();
+  assert.ok(snapshot && snapshot.state === null);
+  assert.equal(snapshot.serverId, "local");
+  assert.equal(snapshot.summary, null);
+  assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+  assert.partialDeepStrictEqual(snapshot.dashboard, {
+    runId: null, revision: 0, generation: 0, membersTotal: 1, otherAgentsTotal: 2,
+    otherAgents: [
+      { agentId: "busy", agentWorkspaceId: "tree", navigable: true },
+      { agentId: "waiting", pendingWakeup: true, agentWorkspaceId: null, navigable: false },
+    ],
+  });
+  assert.partialDeepStrictEqual(snapshot.authoritativeCapacity, { totalRunning: 1, totalAvailableSlots: 3 });
+  swarmBoardDetailOutputSchema.parse({
+    ok: true, found: false, board: null, dashboard: snapshot.dashboard, authoritativeCapacity: snapshot.authoritativeCapacity,
+  });
+  assert.equal(await runtime.changes(paseo, {
+    ...options, rootCommanderId: root.id, runId: "missing", generation: 1, afterSeq: 0,
+  }), null);
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { ...options, workspaceId: "other" }), null);
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, "busy", { ...options, workspaceId: "tree" }), null);
+  env.settings.swarmMode.enabled = false;
+  assert.equal(await read(), null);
+  env.settings.swarmMode.enabled = true;
+  const scanned = await scanSwarmHostAgents(paseo, { localServerId: "local" });
+  rows[0] = { ...root, archivedAt: new Date(start).toISOString() };
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { ...options, scanResult: scanned }), null);
+  rows[0] = root;
+  t.mock.method(paseo.agents, "list", async () => { throw new Error("host offline"); });
+  assert.equal(await read(), null);
+});
+
+test("detail and changes opt into the same verified membership and public messages at a single revision", async t => {
+  const { runtime, paseo, dispatch, attach, board, state, rows } = await fixture(t);
+  const batch = success(await dispatch(plan("a")));
+  const agent = await attach(batch.dispatches[0], "worker");
+  rows.push({ ...root, id: "forged", parentAgentId: root.id, labels: agent.labels });
+  for (const [i, post] of [
+    { body: "Hidden body" }, { body: "Hidden details", summary: "Published" },
+    { body: "Hidden note", summary: "Hidden direct summary", toAgentId: agent.id },
+    { contractKey: "api", contractValue: "Hidden contract value", messageKind: "contract" },
+  ].entries()) {
+    success(await board({ action: "post", operationId: "post-" + i, expectedVersion: state().board.revision,
+      messageKind: "finding", ...post }));
+  }
+  const options = { workspaceId: root.workspaceId, dashboardVersion: 1 } as const;
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, options);
+  assert.ok(snapshot?.state);
+  const { dashboard, summary } = snapshot;
+  assert.equal(dashboard.revision, summary.revision);
+  assert.deepEqual(dashboard.members.map(member => member.agentId), [root.id, agent.id]);
+  assert.equal(dashboard.otherAgentsTotal, 0);
+  assert.equal(summary.tasks[0].status, "pending");
+  assert.deepEqual(summary.recentMessages.map(message => message.body), [
+    "[REDACTED]", "Published", "[REDACTED]", "[REDACTED]",
+  ]);
+  assert.deepEqual(dashboard.messageRoutes.map(route => route.messageId), summary.recentMessages.map(item => item.messageId));
+  assert.equal(dashboard.graph.rootAnnouncementCount, 2);
+  assert.deepEqual(dashboard.graph.edges, [
+    { fromAgentId: root.id, toAgentId: agent.id, count: 1, lastRevision: dashboard.messageRoutes[2].revision },
+  ]);
+  const detail = swarmBoardDetailOutputSchema.parse({ ok: true, found: true, board: summary, dashboard });
+  assert.doesNotMatch(JSON.stringify(detail), /Hidden|Private instructions/);
+  const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: batch.runId,
+    generation: batch.generation, afterSeq: summary.eventSeq! };
+  const legacy = await runtime.getWorkspaceBoardSnapshot(paseo, root.id);
+  const previous = await runtime.changes(paseo, query);
+  assert.ok(legacy && previous);
+  assert.equal(Object.hasOwn(legacy, "dashboard"), false);
+  assert.equal(Object.hasOwn(previous, "dashboard"), false);
+  assert.deepEqual(legacy.summary.recentMessages.map(message => message.body), [
+    "Hidden body", "Hidden details", "[REDACTED]", "[REDACTED]",
+  ]);
+  assert.equal(legacy.summary.contracts?.[0].summary, "[REDACTED]");
+  assert.doesNotMatch(JSON.stringify([legacy.summary, previous]), /Hidden contract value|Hidden note/);
+  assert.deepEqual(previous.recentMessages, legacy.summary.recentMessages);
+  rows.push({ ...root, id: "newcomer", parentAgentId: root.id });
+  const page = swarmChangesOutputSchema.parse(await runtime.changes(paseo, { ...query, dashboardVersion: 1 }));
+  assert.deepEqual(page.events, []);
+  assert.equal(page.revision, summary.revision);
+  assert.deepEqual(page.recentMessages, summary.recentMessages);
+  assert.deepEqual(page.dashboard?.graph, dashboard.graph);
+  assert.deepEqual(page.dashboard?.members, dashboard.members);
+  assert.deepEqual(page.dashboard?.otherAgents.map(agent => agent.agentId), ["newcomer"]);
+  assert.doesNotMatch(JSON.stringify(page), /Hidden|Private instructions/);
+  assert.equal(await runtime.changes(paseo, { ...query, generation: query.generation + 1, dashboardVersion: 1 }), null);
+});
+
+function childOpen(parentAgentId: string = root.id, labels: Record<string, string> = {}): SwarmOpenRequest {
+  return {
+    agentId: "child", purpose: "interactive", reason: "create", provider: "codex", workspaceId: root.workspaceId,
+    labels: { [PARENT_AGENT_ID_LABEL]: parentAgentId, ...labels },
+  };
+}
+
+test("dashboard changes refresh archived task owners with a stationary task cursor", async t => {
+  const { runtime, paseo, dispatch, board, attach, rows } = await fixture(t);
+  const planResult = success(await dispatch(plan("owned")));
+  const worker = await attach(planResult.dispatches[0], "worker");
+  success(await board(claim("owned"), worker));
+  const options = { workspaceId: root.workspaceId, dashboardVersion: 1 } as const;
+  const before = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, options);
+  assert.equal(before?.summary?.tasks[0].ownerNavigable, true);
+  rows[1] = { ...worker, archivedAt: new Date(start).toISOString() };
+  const after = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, options);
+  assert.ok(after?.summary);
+  const query = { workspaceId: root.workspaceId, rootCommanderId: root.id, runId: planResult.runId,
+    generation: planResult.generation, afterSeq: after.summary.eventSeq! };
+  assert.deepEqual((await runtime.changes(paseo, query))?.tasks, []);
+  const page = await runtime.changes(paseo, { ...query, dashboardVersion: 1 });
+  assert.deepEqual(page?.events, []);
+  assert.partialDeepStrictEqual(page?.tasks, [{ taskId: "owned", ownerAgentId: worker.id, ownerNavigable: false }]);
+});
+
+function planRequired(error: unknown) {
+  assert.ok(error instanceof SwarmPlanRequiredError);
+  assert.equal(error.code, "SWARM_PLAN_REQUIRED");
+  assert.match(error.message, /SWARM_PLAN_REQUIRED.*create_agent.*team_swarm_plan.*dispatches/);
+  return true;
+}
+
+test("dispatch gate blocks unplanned bare and role-labelled children of local and nested Commanders", async t => {
+  const { runtime, paseo, rows } = await fixture(t);
+  rows.push({ ...root, id: "nested", parentAgentId: root.id, labels: { [LABEL_KEYS.kind]: "commander" } });
+  const unplanned: Record<string, string>[] = [
+    {}, { [LABEL_KEYS.role]: "backend", [LABEL_KEYS.preset]: "preset" },
+    { [LABEL_KEYS.kind]: "commander", [LABEL_KEYS.role]: "backend" },
+    { [SWARM_LABEL_KEYS.dispatchId]: "incomplete" }, { [SWARM_TICKET_LABEL_KEY]: "malformed" },
+  ];
+  for (const parent of [root.id, "nested"]) {
+    for (const labels of unplanned) {
+      await assert.rejects(runtime.checkOpenDispatchGate(paseo, childOpen(parent, labels)), planRequired);
+    }
+  }
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, {
+    ...childOpen(), labels: {}, parentAgentId: root.id, metadata: { [METADATA_KEYS.teamEnabled]: false },
+  }), planRequired);
+});
+
+test("dispatch gate allows top-level, independent Commander, reconnect, background and disabled scopes", async t => {
+  const { runtime, paseo, env, rows } = await fixture(t);
+  const request = childOpen();
+  const allow = async (patch: Partial<SwarmOpenRequest> = {}) => {
+    assert.equal(await runtime.checkOpenDispatchGate(paseo, { ...request, ...patch }, { signal: runtime.signal }), "allow");
+  };
+  await allow({ labels: {} });
+  await allow(childOpen(root.id, { [LABEL_KEYS.kind]: "commander" }));
+  await allow({ background: true });
+  await allow({ purpose: "history" });
+  for (const reason of ["resume", "refresh", "import"] as const) await allow({ reason });
+  await allow(childOpen(root.id, { "paseo.parent-server-id": "remote" }));
+  await allow({ parentServerId: "remote" });
+  const automatic = { ...request, metadata: { [SWARM_LAUNCH_DIGEST_KEY]: "handled-by-auto-authorization" } };
+  await allow(automatic);
+  assert.equal((await runtime.authorizeOpenBefore(paseo, automatic, openContext)).authorized, false);
+  env.settings.enabled = false;
+  await allow();
+  env.settings.enabled = true;
+  env.settings.swarmMode.enabled = false;
+  await allow();
+  env.settings.swarmMode.enabled = true;
+  env.settings.swarmMode.enforceSwarmDispatch = false;
+  await allow();
+  env.settings.swarmMode.enforceSwarmDispatch = true;
+  env.settings.excludedDirectories = ["/home/test"];
+  await allow();
+  env.settings.excludedDirectories = [];
+  env.settings.workspaceOverrides = { ws: { enabled: false } };
+  await allow();
+  env.settings.workspaceOverrides = {};
+  for (const patch of [
+    { metadata: { [METADATA_KEYS.teamEnabled]: false } }, { status: "closed" as const }, { background: true },
+    { archivedAt: new Date(start).toISOString() }, { parentAgentId: "another", labels: { [LABEL_KEYS.role]: "backend" } },
+  ]) {
+    rows[0] = { ...root, ...patch };
+    await allow();
+  }
+  rows[0] = root;
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, request), planRequired);
+});
+
+test("dispatch gate requires authorization for detached team labels and metadata only in enabled scopes", async t => {
+  const { runtime, paseo, env } = await fixture(t);
+  const detached = { ...childOpen(), labels: {}, cwd: root.cwd };
+  const check = (patch: Partial<SwarmOpenRequest>) => runtime.checkOpenDispatchGate(paseo, { ...detached, ...patch });
+  const markerSets: Record<string, string>[] = [
+    { [LABEL_KEYS.role]: "backend" }, { [LABEL_KEYS.preset]: "default" },
+    { [METADATA_KEYS.presetId]: "default" }, { "'paseo-team-manager.presetId'": "default" },
+    { '"paseo-team-manager.preset"': "default" }, { "'paseo-team-manager.role'": "backend" },
+    { [SWARM_LABEL_KEYS.dispatchId]: "unknown" }, { '"paseo-team-manager.swarm-extra"': "x" },
+    { [SWARM_TICKET_LABEL_KEY]: "x" },
+  ];
+  for (const markers of markerSets) {
+    assert.equal(await check({ labels: markers }), "require-authorization");
+    assert.equal(await check({ metadata: markers }), "require-authorization");
+  }
+  const labels = { [LABEL_KEYS.role]: "backend" };
+  assert.equal(await check({ labels, metadata: { [METADATA_KEYS.teamEnabled]: false } }), "require-authorization");
+  assert.equal(await check({ labels: { [LABEL_KEYS.kind]: "commander" } }), "allow");
+  assert.equal(await check({ metadata: { [METADATA_KEYS.kind]: "commander", [METADATA_KEYS.presetId]: "default" } }), "allow");
+  const explicit = { '"paseo-team-manager.kind"': " Commander " };
+  assert.equal(await check({ metadata: explicit }), "allow");
+  assert.equal(await check({ metadata: explicit, title: "[backend] task" }), "require-authorization");
+  assert.equal(await check({ metadata: { ...explicit, "'paseo-team-manager.swarmUnverified'": true } }), "require-authorization");
+  assert.equal(await check({ metadata: { ...explicit, '"paseo-team-manager.role"': "qa" } }), "require-authorization");
+  assert.equal(await check({}), "allow");
+  env.settings.workspaceOverrides = { ws: { enabled: false } };
+  assert.equal(await check({ labels }), "allow");
+  assert.equal(await check({ metadata: {
+    '"paseo-team-manager.enabled"': true, "'paseo-team-manager.presetId'": "default-fullstack",
+  } }), "require-authorization");
+  env.settings.workspaceOverrides = {};
+  env.settings.excludedDirectories = [root.cwd];
+  assert.equal(await check({ labels }), "allow");
+});
+
+test("dispatch gate only exempts absent parents after a complete local lookup and fails closed on outages", async t => {
+  const { runtime, paseo } = await fixture(t);
+  const request = childOpen();
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  const failure = t.mock.method(paseo.agents, "ref", (id: string) => id === root.id
+    ? { address: { serverId: "local" }, refresh: async () => { throw new Error("offline"); } } : ref(id));
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, request), planRequired);
+  assert.equal(await runtime.checkOpenDispatchGate(paseo, childOpen("missing")), "allow");
+  const list = t.mock.method(paseo.agents, "list", async () => { throw new Error("offline"); });
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, request), /SWARM_DISPATCH_VERIFICATION_UNAVAILABLE.*重试/);
+  list.mock.restore();
+  t.mock.method(paseo.agents, "list", async () => ({ entries: [], pageInfo: { hasMore: true } }));
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, request), /SWARM_DISPATCH_VERIFICATION_UNAVAILABLE/);
+  failure.mock.restore();
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, request), planRequired);
+});
+
+test("a Commander refresh exceeding 500ms cannot bypass enforcement", async t => {
+  const { runtime, paseo } = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  t.mock.method(paseo.agents, "ref", (id: string) => id === root.id
+    ? { address: { serverId: "local" }, refresh: () => new Promise<never>(() => {}) } : ref(id));
+  const list = t.mock.method(paseo.agents, "list");
+  const gated = assert.rejects(runtime.checkOpenDispatchGate(paseo, childOpen()), planRequired);
+  t.mock.timers.tick(501);
+  await gated;
+  assert.equal(list.mock.callCount(), 1);
+});
+
+for (const compact of [false, true]) {
+  test("dispatch gate requires strict authorization for valid, forged and expired " + (compact ? "manual tickets" : "legacy labels"), async t => {
+    const { runtime, paseo, env, dispatch, rows } = await fixture(t);
+    env.settings.swarmMode.maxDepth = 2;
+    const batch = success(await dispatch({
+      operationId: "gate", ...(compact && { autoDispatch: false }),
+      tasks: [{ ...task, taskId: "lead", allowLeadSpawn: true }, { ...task, taskId: "expiring" }],
+    }));
+    const requests = batch.dispatches.map(spec => ({
+      ...nativeOpen(spec, spec.taskId), labels: { ...spec.createAgentParams.labels, [PARENT_AGENT_ID_LABEL]: root.id },
+    }));
+    const [valid, expiring] = requests;
+    assert.equal(Object.hasOwn(valid.labels, SWARM_TICKET_LABEL_KEY), compact);
+    const forged = { ...valid, labels: { ...valid.labels,
+      [compact ? SWARM_TICKET_LABEL_KEY : SWARM_LABEL_KEYS.dispatchId]: "unknown-ticket-that-is-long-enough",
+    } };
+    for (const request of [valid, forged, expiring]) {
+      assert.equal(await runtime.checkOpenDispatchGate(paseo, request), "require-authorization");
+    }
+    assert.equal((await runtime.authorizeOpenBefore(paseo, forged, openContext)).authorized, false);
+    const result = await runtime.authorizeOpenBefore(paseo, valid, openContext);
+    assert.ok(result.authorized);
+    assert.equal(result.recordTools, undefined);
+    rows.push({ ...root, id: valid.agentId, labels: valid.labels, parentAgentId: root.id });
+    await assert.rejects(runtime.checkOpenDispatchGate(paseo, childOpen(valid.agentId)), planRequired);
+    if (compact) {
+      const ticket = batch.dispatches[0].createAgentParams.labels[SWARM_TICKET_LABEL_KEY];
+      rows[1] = { ...rows[1], labels: { [SWARM_TICKET_LABEL_KEY]: ticket } };
+      await assert.rejects(runtime.checkOpenDispatchGate(paseo, childOpen(valid.agentId)), planRequired);
+      const load = t.mock.method(SwarmStore.prototype, "ensureLoaded", async () => { throw new Error("unreadable"); });
+      await assert.rejects(runtime.checkOpenDispatchGate(paseo, childOpen(valid.agentId)),
+        /SWARM_DISPATCH_VERIFICATION_UNAVAILABLE.*重试/);
+      load.mock.mockImplementation(async () => null);
+      await assert.rejects(runtime.checkOpenDispatchGate(paseo, childOpen(valid.agentId)),
+        /SWARM_DISPATCH_VERIFICATION_UNAVAILABLE/);
+      load.mock.restore();
+    }
+    rows[0] = { ...root, metadata: { [METADATA_KEYS.teamEnabled]: false } };
+    assert.equal(await runtime.checkOpenDispatchGate(paseo, childOpen(valid.agentId)), "allow");
+    rows[0] = root;
+    env.now = batch.dispatches[1].expiresAtMs + 1;
+    assert.equal(await runtime.checkOpenDispatchGate(paseo, expiring), "require-authorization");
+    assert.equal((await runtime.authorizeOpenBefore(paseo, expiring, openContext)).authorized, false);
+  });
+}
 
 test("archive protection covers active owners, reservations, pending wakeups and watchdog references", async t => {
   const { runtime, env, attach, dispatch, board, paseo, rows, state } = await fixture(t);

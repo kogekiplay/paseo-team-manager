@@ -235,7 +235,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
   assert.deepEqual([...fixture.hooks.keys()], hookNames);
   assert.deepEqual([...fixture.handlers.keys()], [
     "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state",
-    "team.swarm_board_detail", "team.swarm_updates", "team.swarm_events", "team.swarm_runtime_status",
+    "team.swarm_board_detail", "team.swarm_updates", "team.swarm_directory_updates", "team.swarm_events", "team.swarm_runtime_status",
     "team.swarm_runtime_status_updates", "team.swarm_changes", "team.swarm_brief_decide",
     "team.workspace_badges", "team.workspace_badges_snapshot", "team.project_teams_list", "team.project_team_preview",
     "team.project_team_export", "team.planning_prepare", "team.planning_validate",
@@ -1857,6 +1857,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
     durationHours: null, concurrencyMode: "target", targetConcurrency: 8,
   }) };
   // This fixture exercises the v0.18 six-label protocol on an existing active window.
+  active.swarmMode.enforceSwarmDispatch = false;
   delete active.swarmMode.autoDispatch;
   delete active.swarmMode.peerWake;
   const created = t.mock.method(SwarmRuntimeService.prototype, "onAgentCreated");

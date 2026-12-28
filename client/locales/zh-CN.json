@@ -178,12 +178,14 @@
       "peerWakeLabel": "成员间自动唤醒",
       "peerWakeShortHint": "成员发消息、更新约定或前置任务完成时，自动唤醒空闲成员继续推进，不会打断正在进行的任务。",
       "peerWakeHint": "成员发消息、更新共享约定、报告阻塞或前置依赖完成时，系统会将最新进展合并投递给空闲成员并自动唤醒继续推进，绝不打断正在运行的任务。",
+      "enforceSwarmDispatchLabel": "强制仅走 Swarm 派发",
+      "enforceSwarmDispatchHint": "默认开启。Swarm 生效时，新建子智能体一律经由 Swarm 统一规划与派发，服务端自动拦截绕过 Swarm 的直接创建请求；顶层人类会话、下级指挥与后台任务不受影响。",
       "previewRoleKindLabel": "Swarm 角色身份",
       "previewRoleKindWorker": "Worker（独立执行）",
       "previewRoleKindLead": "Lead（可裂变）",
       "previewRoleKindHelper": "Helper（协助执行）",
       "advancedNotesTitle": "高级选项与说明",
-      "advancedNotesSummary": "自动创建、自动唤醒开关与安全边界说明",
+      "advancedNotesSummary": "自动创建、成员唤醒、强制仅走 Swarm 派发与安全边界说明",
       "safetyNoticeTitle": "安全与调度说明",
       "safetyNoticeBody": "· 绝不覆盖成员基础并发配置；关闭或到期后平滑降速，不中断运行中子智能体。\n· 「全团队总上限」模式下，同指挥下所有运行中子智能体共享同一总并发池；临时解除高成本模型（fable、6.0–6.2 / 未标版本 astra）单并发 ≤1 限制。\n· 并行写存在文件/构建/测试冲突时优先使用 worktree 隔离；Freefall 单机桌面锁恒为 1。"
     },
@@ -245,7 +247,7 @@
         "explore": "自主探索（explore）"
       },
       "strategyHints": {
-        "hybrid": "已知页面优先批量 AX，陌生页面或无可靠 AX 控件表时自动降级为 explore（freefall_run_task）。",
+        "hybrid": "已知页面优先批量 AX，陌生页面或无可靠 AX 控件表时自动降级为 explore（后台自主探索任务）。",
         "fast": "优先复用已验证流程并批量提交同界面 AX 操作；当宿主 Freefall MCP 未暴露同会话 AX 表时自动降级为 explore。",
         "explore": "直接通过单次 background 探索任务执行完整场景，适合首次验证或动态视觉页面。"
       },
@@ -293,7 +295,7 @@
       "batchActionsLabel": "批量提交同界面操作",
       "batchActionsHint": "将同一界面的连续安全操作合并提交，减少往返轮次。",
       "batchVerificationLabel": "Luna 一次批量断言核验",
-      "batchVerificationHint": "任务结束后取新帧并通过单次 freefall_decide 批量核验所有断言。",
+      "batchVerificationHint": "任务结束后取新帧并通过单次批量决策核验所有断言。",
       "validationInteger": "请输入有效整数。",
       "validationRange": "请输入 {{min}} 到 {{max}} 之间的整数。",
       "validationTimeoutExceedsSettle": "帧超时必须大于稳定等待（当前 {{settleMs}} ms）。",
@@ -344,7 +346,7 @@
         "reportActualBackendLabel": "如实回报实际决策后端",
         "reportActualBackendHint": "安全底线策略（服务端强制启用）：在诊断与结果中真实记录实际生效的决策后端，不将本地回退伪装为远程决策。",
         "enforcedBaselineBadge": "安全底线 · 始终启用",
-        "scopeNotice": "注意：备用决策覆盖仅对 freefall_run_task 生效；官方 freefall_decide 不提供单次 decider 覆盖参数。"
+        "scopeNotice": "注意：备用决策覆盖仅对自主探索任务生效；独立批量视觉核验沿用 Freefall 当前决策模型配置，不支持单次覆盖。"
       },
       "refresh": {
         "recheckState": {

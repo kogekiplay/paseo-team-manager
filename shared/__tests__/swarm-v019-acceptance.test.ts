@@ -4,7 +4,7 @@ import {
   swarmChangesOutputSchema, swarmPlanTaskExtensionFields, swarmUpdatesEventSchema, SwarmModeSummarySchema,
   WorkspaceSwarmBoardSummarySchema, WorkspaceSwarmMessageSummarySchema,
 } from "../contracts.ts";
-import { downgradeTeamSettingsV019ToV018, SETTINGS_VERSION } from "../settings.ts";
+import { downgradeTeamSettingsV019ToV018, downgradeTeamSettingsV020ToV019, SETTINGS_VERSION } from "../settings.ts";
 import {
   claimSwarmTask, isSwarmTaskReady, postSwarmMessage, registerSwarmTasks, sendBackSwarmTask, updateSwarmTask,
   SwarmTaskInputSchema, type SwarmBoard,
@@ -30,36 +30,52 @@ export function testV019Acceptance(kit: SwarmTestKit) {
   const { test, register, spec, running, success, scope, commander, worker, done, resolve, restore } = kit;
   const assert: SwarmTestKit["assert"] = kit.assert;
 
-  test("v0.19 policies preserve the old wire shape, effective window and immutable v9 rollback", () => {
+  test("v0.19 and v0.20 dispatch policies preserve the old wire shape, effective window and immutable v9 rollback", () => {
     assert.equal(SETTINGS_VERSION, 9);
-    const { autoDispatch, peerWake, ...legacy } = SwarmModeSettingsSchema.parse({ enabled: true, activatedAt: 1, expiresAt: 100 });
-    assert.deepEqual([autoDispatch, peerWake], [undefined, undefined]);
+    const legacy = SwarmModeSettingsSchema.parse({ enabled: true, activatedAt: 1, expiresAt: 100 });
     const before = resolveSwarmModeState(legacy, 2);
     const summary = SwarmModeSummarySchema.parse(toSwarmModeSummary(before));
-    for (const key of ["autoDispatch", "peerWake"] as const) {
+    for (const key of ["autoDispatch", "peerWake", "enforceSwarmDispatch"] as const) {
       assert.equal(Object.hasOwn(legacy, key), false);
-      assert.equal(summary[key], true);
+      if (key === "enforceSwarmDispatch") assert.equal(Object.hasOwn(summary, key), false);
+      else assert.equal(summary[key], true);
       assert.equal(SwarmModeSettingsSchema.safeParse({ [key]: 1 }).success, false);
       assert.equal(SwarmModeSummarySchema.safeParse({ ...summary, [key]: "true" }).success, false);
     }
-    assert.partialDeepStrictEqual(before, { active: true, autoDispatchEnabled: true, peerWakeEnabled: true });
+    assert.partialDeepStrictEqual(before, {
+      active: true, autoDispatchEnabled: true, peerWakeEnabled: true, enforceSwarmDispatchEnabled: true,
+    });
+    assert.equal(Object.hasOwn(summary, "enforceSwarmDispatchEnabled"), false);
     const opened = buildSwarmModeTogglePatch(legacy, true, { nowMs: 3 });
-    assert.partialDeepStrictEqual(resolveSwarmModeState(opened, 3), { autoDispatchEnabled: true, peerWakeEnabled: true });
+    assert.partialDeepStrictEqual(resolveSwarmModeState(opened, 3), {
+      autoDispatchEnabled: true, peerWakeEnabled: true, enforceSwarmDispatchEnabled: true,
+    });
     const changed = applySwarmModePatch(opened, { autoDispatch: false, peerWake: false }, 4);
     assert.deepEqual(changed, { ...opened, autoDispatch: false, peerWake: false });
     assert.partialDeepStrictEqual(resolveSwarmModeState(changed, 4), {
-      active: true, autoDispatchEnabled: false, peerWakeEnabled: false,
+      active: true, autoDispatchEnabled: false, peerWakeEnabled: false, enforceSwarmDispatchEnabled: true,
     });
     assert.partialDeepStrictEqual(resolveSwarmModeState(opened, opened.expiresAt!), {
-      expired: true, autoDispatchEnabled: false, peerWakeEnabled: false,
+      expired: true, autoDispatchEnabled: false, peerWakeEnabled: false, enforceSwarmDispatchEnabled: false,
     });
+    const optedOut = buildSwarmModeTogglePatch(legacy, true, { nowMs: 3, enforceSwarmDispatch: false });
+    assert.deepEqual(optedOut, { ...opened, enforceSwarmDispatch: false });
+    const resolved = resolveSwarmModeState(optedOut, 4);
+    assert.equal(resolved.enforceSwarmDispatchEnabled, false);
+    assert.equal(resolved.enforceSwarmDispatch, false);
+    assert.equal(Object.hasOwn(SwarmModeSummarySchema.parse(toSwarmModeSummary(resolved)), "enforceSwarmDispatch"), false);
+    assert.equal(SwarmModeSummarySchema.safeParse({ ...summary, enforceSwarmDispatch: true }).success, false);
     const values = { swarmMode: { ...legacy, extra: 1 }, desktopQA: { enabled: false }, peerWake: 3 };
-    const raw = { ...values, swarmMode: { ...values.swarmMode, autoDispatch: true, peerWake: false } };
+    const raw = { ...values, swarmMode: {
+      ...values.swarmMode, autoDispatch: true, peerWake: false, fixedExpiresAt: 100, enforceSwarmDispatch: false,
+    } };
     const envelope = { version: 9, revision: 7, values: raw, custom: { peerWake: true } };
     const original = structuredClone(envelope);
     const projected = downgradeTeamSettingsV019ToV018(envelope);
     assert.deepEqual(projected, { ...envelope, values });
+    assert.deepEqual(downgradeTeamSettingsV019ToV018(downgradeTeamSettingsV020ToV019(envelope)), projected);
     assert.deepEqual(downgradeTeamSettingsV019ToV018(raw), values);
+    assert.deepEqual(downgradeTeamSettingsV019ToV018({ swarmMode: { enforceSwarmDispatch: true } }), { swarmMode: {} });
     assert.equal(downgradeTeamSettingsV019ToV018(projected), projected);
     assert.deepEqual(envelope, original);
     for (const value of [null, "v9", [], {}, values]) assert.equal(downgradeTeamSettingsV019ToV018(value), value);

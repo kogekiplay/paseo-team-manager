@@ -4365,4 +4365,56 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     );
     presenceRegistry.clear();
   });
+
+  it("v0.20.0 Wave 3B: keeps right-split dashboard placement, ComposerSwarmPill contract, and sidebar overview/focusTab links intact", () => {
+    const entrySrc = fs.readFileSync(
+      path.join(REPO_ROOT, "index.client.tsx"),
+      "utf8",
+    );
+    const panelSectionSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-panel-section.tsx"),
+      "utf8",
+    );
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+
+    const layoutModelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "settings-layout-model.ts"),
+      "utf8",
+    );
+
+    assert.match(entrySrc, /SwarmDashboardParamsSchema/);
+    assert.match(entrySrc, /openSwarmDashboardForRootTarget/);
+    assert.match(entrySrc, /ComposerSwarmPill/);
+    assert.match(
+      layoutModelSrc,
+      /const besidePlacement:\s*WorkspaceLayoutMainPlacement\s*=\s*\{\s*type:\s*"beside"\s*\}/,
+    );
+    assert.match(panelSectionSrc, /focusTab\?:\s*SwarmDashboardTab/);
+    assert.match(
+      teamPanelSrc,
+      /focus\?\.focusTab \?\?[\s\S]*focus\?\.focusContractKey \? "overview" : undefined/,
+    );
+  });
+
+  it("v0.20.0 Wave 5B P1-7: wires enforceSwarmDispatch switch in team-panel.tsx with Wave 5A top-level wire pass-through", () => {
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+
+    assert.match(
+      teamPanelSrc,
+      /deriveSwarmBannerView\(rawSwarmSource,\s*swarmNowMs,\s*\{\s*enforceSwarmDispatch:\s*scopedState\?\.swarmEnforceDispatch,\s*\}\)/,
+    );
+    assert.match(teamPanelSrc, /settings\.swarm\.enforceSwarmDispatchLabel/);
+    assert.match(teamPanelSrc, /settings\.swarm\.enforceSwarmDispatchHint/);
+    assert.match(teamPanelSrc, /value=\{swarmBanner\.enforceSwarmDispatch\}/);
+    assert.match(
+      teamPanelSrc,
+      /handlePatchSwarmMode\(\{\s*enforceSwarmDispatch:\s*nextValue,?\s*\}\)/,
+    );
+  });
 });

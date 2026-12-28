@@ -68,6 +68,7 @@ import {
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
   PEER_WAKE_REASON_LABEL_KEYS,
   resolvePanelTaskScrollOffset,
+  type SwarmDashboardTab,
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
@@ -1754,6 +1755,7 @@ export interface SwarmPanelSectionProps {
     readonly focusTaskId?: Str;
     readonly focusContractKey?: Str;
     readonly focusContractVersion?: number | null;
+    readonly focusTab?: SwarmDashboardTab;
   }) => void;
   readonly onScrollToOffset?: (relativeY: number) => void;
   readonly scrollContentContainerRef?: { readonly current: unknown };

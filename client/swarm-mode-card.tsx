@@ -1836,6 +1836,24 @@ export function SwarmModeCard({
                         }}
                       />
                     </View>
+                    <View
+                      style={[
+                        styles.advancedSwitchItem,
+                        styles.advancedSwitchDivider,
+                      ]}
+                    >
+                      <SettingsSwitch
+                        label={t("settings.swarm.enforceSwarmDispatchLabel")}
+                        hint={t("settings.swarm.enforceSwarmDispatchHint")}
+                        value={banner.enforceSwarmDispatch}
+                        disabled={disabled}
+                        onValueChange={(nextValue) => {
+                          if (banner.enforceSwarmDispatch !== nextValue) {
+                            void onPatch({ enforceSwarmDispatch: nextValue });
+                          }
+                        }}
+                      />
+                    </View>
                   </View>
 
                   <View style={styles.safetyBox}>

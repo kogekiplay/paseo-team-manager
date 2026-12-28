@@ -50,13 +50,18 @@ const dispatchPreferences = {
   autoDispatch: z.boolean().optional(),
   peerWake: z.boolean().optional(),
 };
-function dispatchDefaults(settings: { autoDispatch?: boolean; peerWake?: boolean }) {
-  return { autoDispatch: settings.autoDispatch ?? true, peerWake: settings.peerWake ?? true };
+function dispatchDefaults(settings: SwarmModeSettings) {
+  return {
+    autoDispatch: settings.autoDispatch ?? true,
+    peerWake: settings.peerWake ?? true,
+    enforceSwarmDispatch: settings.enforceSwarmDispatch ?? true,
+  };
 }
 
 // Keep absent policy fields distinguishable from explicit choices across a restart.
 export const SwarmModeSettingsSchema = z.object({
   ...dispatchPreferences,
+  enforceSwarmDispatch: z.boolean().optional(),
   enabled: z.boolean().default(false),
   providers: swarmProvidersWireSchema,
   providerPolicy: SwarmProviderPolicySchema.default("filter"),
@@ -94,8 +99,10 @@ export const SwarmModeSummarySchema = z.strictObject({
 export type SwarmModeSummary = z.infer<typeof SwarmModeSummarySchema>;
 export interface ResolvedSwarmModeState extends SwarmModeSummary {
   readonly configured: SwarmModeSettings;
+  readonly enforceSwarmDispatch: boolean;
   readonly autoDispatchEnabled: boolean;
   readonly peerWakeEnabled: boolean;
+  readonly enforceSwarmDispatchEnabled: boolean;
 }
 
 export const SwarmCapacitySummarySchema = z.object({
@@ -115,6 +122,7 @@ const defaults = DEFAULT_SWARM_MODE_SETTINGS;
 const tolerantSettings = z.object({
   autoDispatch: z.boolean().catch(true).optional(),
   peerWake: z.boolean().catch(true).optional(),
+  enforceSwarmDispatch: z.boolean().catch(true).optional(),
   enabled: z.boolean().catch(defaults.enabled),
   providers: z.preprocess(normalizeSwarmProviders, z.array(z.string())),
   providerPolicy: SwarmProviderPolicySchema.catch(defaults.providerPolicy),
@@ -159,6 +167,7 @@ export function resolveSwarmModeState(raw?: SwarmModeSettings | null, nowMs = Da
     ...configured, ...dispatchDefaults(configured), configured, expiresAt, active,
     autoDispatchEnabled: active && configured.autoDispatch !== false,
     peerWakeEnabled: active && configured.peerWake !== false,
+    enforceSwarmDispatchEnabled: active && configured.enforceSwarmDispatch !== false,
     maxDepth: configured.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH,
     expired: enabled && expiresAt !== null && nowMs >= expiresAt,
     remainingMs: active && expiresAt !== null ? Math.max(0, expiresAt - nowMs) : null,
@@ -185,6 +194,7 @@ export function buildSwarmModeTogglePatch(
   options: {
     autoDispatch?: boolean;
     peerWake?: boolean;
+    enforceSwarmDispatch?: boolean;
     durationHours?: SwarmDurationHours;
     fixedExpiresAt?: number | null;
     concurrencyMode?: SwarmConcurrencyMode;
@@ -357,7 +367,7 @@ export function computeSwarmCapacitySummary(
 }
 
 export function toSwarmModeSummary({
-  configured, autoDispatchEnabled, peerWakeEnabled, ...summary
+  configured, autoDispatchEnabled, peerWakeEnabled, enforceSwarmDispatch, enforceSwarmDispatchEnabled, ...summary
 }: ResolvedSwarmModeState): SwarmModeSummary {
   return summary;
 }
@@ -366,16 +376,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function downgradeTeamSettingsV019ToV018(raw: unknown): unknown {
+function omitSwarmModeFields(raw: unknown, keys: readonly (keyof SwarmModeSettings)[]): unknown {
   if (!isRecord(raw)) return raw;
   if (raw.version === 9 && isRecord(raw.values)) {
-    const values = downgradeTeamSettingsV019ToV018(raw.values);
+    const values = omitSwarmModeFields(raw.values, keys);
     return values === raw.values ? raw : { ...raw, values };
   }
   const mode = raw.swarmMode;
-  if (!isRecord(mode) || !["autoDispatch", "peerWake", "fixedExpiresAt"].some(key => Object.hasOwn(mode, key))) return raw;
-  const { autoDispatch, peerWake, fixedExpiresAt, ...swarmMode } = mode;
+  if (!isRecord(mode) || !keys.some(key => Object.hasOwn(mode, key))) return raw;
+  const swarmMode = { ...mode };
+  for (const key of keys) delete swarmMode[key];
   return { ...raw, swarmMode };
+}
+
+export function downgradeTeamSettingsV020ToV019(raw: unknown): unknown {
+  return omitSwarmModeFields(raw, ["enforceSwarmDispatch"]);
+}
+
+export function downgradeTeamSettingsV019ToV018(raw: unknown): unknown {
+  return omitSwarmModeFields(raw, ["autoDispatch", "peerWake", "fixedExpiresAt", "enforceSwarmDispatch"]);
 }
 
 export function downgradeTeamSettingsV017ToV016(raw: unknown): unknown {

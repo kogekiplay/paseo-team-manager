@@ -5,9 +5,11 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   swarmBriefDecisionInputSchema,
+  type SwarmDashboardProjectionV1,
   type WorkspaceSwarmBoardSummary,
 } from "../../shared/contracts.ts";
 import {
+  createSwarmDashboardPresenceRegistry,
   createSwarmScrollReconciler,
   SWARM_SCROLL_RECONCILE_WINDOW_MS,
 } from "../settings-layout-model.ts";
@@ -16,19 +18,37 @@ import {
   applySwarmChangesToBoard,
   buildPeerWakeDisplayModel,
   buildSwarmBriefDecisionInput,
+  buildSwarmContractOffsetKey,
+  buildSwarmDashboardAgentDisplayPartsMap,
   buildSwarmDashboardAgentLabelMap,
+  buildSwarmTaskMessageLinkMap,
+  canConsumeSwarmDashboardRetarget,
   classifySwarmUpdateEvent,
+  computeDashboardContractScrollY,
   computeDashboardTaskScrollY,
   createSwarmBriefOperationId,
+  createSwarmDashboardPresenceTracker,
+  createSwarmDashboardScopeGuard,
   deduplicateSwarmAgentLabelMap,
+  DEFAULT_SWARM_DASHBOARD_TAB_STATE,
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
+  isSwarmTaskOwnerInteractive,
+  normalizeSwarmDashboardTabState,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
   PEER_WAKE_REASON_LABEL_KEYS,
   pruneDashboardScrollOffsetsForFilter,
   resolvePanelTaskScrollOffset,
+  resolveSwarmAgentNavigation,
+  resolveSwarmDashboardDegradationNotices,
+  resolveSwarmDashboardLiveBadge,
+  resolveSwarmDashboardRenderBranch,
+  resolveSwarmDashboardRetarget,
+  resolveSwarmFileClaimOwnerNavigation,
   SWARM_BRIEF_OPERATION_ID_LENGTH,
   SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS,
+  SWARM_DASHBOARD_STATE_VERSION,
+  SWARM_DASHBOARD_TABS,
 } from "../swarm-dashboard-model.ts";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -178,7 +198,7 @@ describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regre
     assert.equal(resolvePanelTaskScrollOffset(140, 84), 224);
   });
 
-  it("R2-P2-2: applyContractJumpToTabState switches BOTH activeTab and sideRailTab to collaboration unconditionally for narrow (<960) desktop widths", () => {
+  it("R2-P2-2: applyContractJumpToTabState switches activeTab to overview and sideRailTab to collaboration unconditionally for narrow (<960) desktop widths", () => {
     const initial = {
       activeTab: "board" as const,
       sideRailTab: "activity" as const,
@@ -187,19 +207,25 @@ describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regre
     };
 
     const next = applyContractJumpToTabState(initial);
-    assert.equal(next.activeTab, "collaboration");
+    assert.equal(next.activeTab, "overview");
     assert.equal(next.sideRailTab, "collaboration");
     assert.equal(next.taskFilter, "all");
 
-    // Verify swarm-dashboard.tsx wires applyContractJumpToTabState for both click and param retargeting.
+    // Verify swarm-dashboard.tsx wires applyContractJumpToTabState in handleJumpToContract
+    // and routes param retargeting through handleJumpToContract so both paths share tab switch + pending scroll.
     const dashboardSrc = fs.readFileSync(
       path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
       "utf8",
     );
-    const matches = dashboardSrc.match(/applyContractJumpToTabState\(/g) ?? [];
-    assert.ok(
-      matches.length >= 2,
-      "swarm-dashboard.tsx must use applyContractJumpToTabState in both handleJumpToContract and retarget effect",
+    assert.match(
+      dashboardSrc,
+      /const handleJumpToContract = useCallback\([\s\S]*?applyContractJumpToTabState\(/,
+      "handleJumpToContract must use applyContractJumpToTabState",
+    );
+    assert.match(
+      dashboardSrc,
+      /if \(resolved\.focusContract\)\s*\{\s*handleJumpToContract\(/,
+      "retarget effect must delegate focusContract to handleJumpToContract",
     );
   });
 
@@ -920,5 +946,1109 @@ describe("swarm-dashboard-model & layout jump helpers (v0.18.0 Fix Wave 5B regre
     const [leftSide, rightSide] = routeText.split(" → ");
     assert.ok(leftSide && rightSide);
     assert.notEqual(leftSide, rightSide);
+  });
+});
+
+describe("v0.20.0 Wave 3B: four-tab dashboard model, legacy migration, and retarget precedence", () => {
+  it("defines the 4 canonical tabs (overview/board/members/graph) and defaults to overview", () => {
+    assert.deepEqual(SWARM_DASHBOARD_TABS, [
+      "overview",
+      "board",
+      "members",
+      "graph",
+    ]);
+    assert.equal(DEFAULT_SWARM_DASHBOARD_TAB_STATE.version, SWARM_DASHBOARD_STATE_VERSION);
+    assert.equal(DEFAULT_SWARM_DASHBOARD_TAB_STATE.activeTab, "overview");
+    assert.equal(DEFAULT_SWARM_DASHBOARD_TAB_STATE.sideRailTab, "collaboration");
+    assert.equal(DEFAULT_SWARM_DASHBOARD_TAB_STATE.taskFilter, "all");
+    assert.equal(DEFAULT_SWARM_DASHBOARD_TAB_STATE.doneExpanded, false);
+  });
+
+  it("migrates legacy v1 persisted tab states (board/collaboration/activity) while preserving taskFilter and doneExpanded", () => {
+    const fromLegacyBoard = normalizeSwarmDashboardTabState({
+      activeTab: "board",
+      taskFilter: "blocked",
+      sideRailTab: "collaboration",
+      doneExpanded: true,
+    });
+    assert.deepEqual(fromLegacyBoard, {
+      version: 2,
+      activeTab: "overview",
+      sideRailTab: "collaboration",
+      taskFilter: "blocked",
+      doneExpanded: true,
+    });
+
+    const fromLegacyCollab = normalizeSwarmDashboardTabState({
+      activeTab: "collaboration",
+      taskFilter: "active",
+      sideRailTab: "activity",
+      doneExpanded: true,
+    });
+    assert.deepEqual(fromLegacyCollab, {
+      version: 2,
+      activeTab: "board",
+      sideRailTab: "activity",
+      taskFilter: "active",
+      doneExpanded: true,
+    });
+
+    const fromLegacyActivity = normalizeSwarmDashboardTabState({
+      activeTab: "activity",
+      taskFilter: "pending",
+      sideRailTab: "collaboration",
+      doneExpanded: false,
+    });
+    assert.deepEqual(fromLegacyActivity, {
+      version: 2,
+      activeTab: "overview",
+      sideRailTab: "activity",
+      taskFilter: "pending",
+      doneExpanded: false,
+    });
+
+    // V2 state keeps activeTab="board" intact instead of downgrading to "overview".
+    const fromV2Board = normalizeSwarmDashboardTabState({
+      version: 2,
+      activeTab: "board",
+      sideRailTab: "collaboration",
+      taskFilter: "done",
+      doneExpanded: true,
+    });
+    assert.deepEqual(fromV2Board, {
+      version: 2,
+      activeTab: "board",
+      sideRailTab: "collaboration",
+      taskFilter: "done",
+      doneExpanded: true,
+    });
+
+    // Corrupted payloads fall back safely.
+    assert.deepEqual(
+      normalizeSwarmDashboardTabState({ activeTab: "unknown", taskFilter: "bad" }),
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+    );
+  });
+
+  it("enforces deterministic retarget precedence (taskId > contractKey > messageId > tab > memberId) and legacy tab params", () => {
+    const base = DEFAULT_SWARM_DASHBOARD_TAB_STATE;
+
+    // 1. taskId beats contractKey/messageId/tab
+    const byTask = resolveSwarmDashboardRetarget(base, {
+      taskId: "t-1",
+      contractKey: "api-v1",
+      messageId: "m-1",
+      tab: "graph",
+      memberId: "agent-a",
+    });
+    assert.equal(byTask.hasAction, true);
+    assert.equal(byTask.jumpTaskId, "t-1");
+    assert.equal(byTask.nextTabState.activeTab, "overview");
+    assert.equal(byTask.focusMemberId, "agent-a");
+
+    // 2. contractKey beats messageId/tab and sets overview + collaboration rail
+    const byContract = resolveSwarmDashboardRetarget(base, {
+      contractKey: "schema-v2",
+      contractVersion: 3,
+      messageId: "m-2",
+      tab: "members",
+    });
+    assert.equal(byContract.hasAction, true);
+    assert.deepEqual(byContract.focusContract, {
+      contractKey: "schema-v2",
+      version: 3,
+    });
+    assert.equal(byContract.nextTabState.activeTab, "overview");
+    assert.equal(byContract.nextTabState.sideRailTab, "collaboration");
+
+    // 3. messageId opens Board tab
+    const byMessage = resolveSwarmDashboardRetarget(base, {
+      messageId: "msg-99",
+    });
+    assert.equal(byMessage.hasAction, true);
+    assert.equal(byMessage.nextTabState.activeTab, "board");
+    assert.equal(byMessage.jumpMessageId, "msg-99");
+
+    // 4. Legacy tab params map cleanly without crashing
+    const byLegacyCollab = resolveSwarmDashboardRetarget(base, {
+      tab: "collaboration",
+    });
+    assert.equal(byLegacyCollab.nextTabState.activeTab, "board");
+
+    const byLegacyActivity = resolveSwarmDashboardRetarget(base, {
+      tab: "activity",
+    });
+    assert.equal(byLegacyActivity.nextTabState.activeTab, "overview");
+    assert.equal(byLegacyActivity.nextTabState.sideRailTab, "activity");
+    assert.equal(byLegacyActivity.shouldOpenActivityFeed, true);
+
+    const byLegacyV1Board = resolveSwarmDashboardRetarget(base, {
+      tab: "board",
+      viewVersion: 1,
+    });
+    assert.equal(byLegacyV1Board.nextTabState.activeTab, "overview");
+
+    // V2 tab="board" opens Board directly
+    const byV2Board = resolveSwarmDashboardRetarget(base, { tab: "board" });
+    assert.equal(byV2Board.nextTabState.activeTab, "board");
+
+    // 5. memberId without explicit tab opens Members tab; with graph focuses Graph
+    const byMember = resolveSwarmDashboardRetarget(base, { memberId: "agent-b" });
+    assert.equal(byMember.nextTabState.activeTab, "members");
+    assert.equal(byMember.focusMemberId, "agent-b");
+
+    const byGraphMember = resolveSwarmDashboardRetarget(base, {
+      tab: "graph",
+      memberId: "agent-b",
+    });
+    assert.equal(byGraphMember.nextTabState.activeTab, "graph");
+    assert.equal(byGraphMember.focusMemberId, "agent-b");
+  });
+
+  it("merges dashboard members and otherAgents titles into agentDisplayParts even on authoritative empty runs (board === null)", () => {
+    const dashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-root",
+      runId: null,
+      generation: 0,
+      revision: 0,
+      directoryComplete: true,
+      truncated: false,
+      membersTotal: 0,
+      otherAgentsTotal: 1,
+      members: [],
+      otherAgents: [
+        {
+          agentId: "sub-offboard-0001",
+          roleId: "researcher",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    };
+
+    const partsWithTitle = buildSwarmDashboardAgentDisplayPartsMap(
+      null,
+      [],
+      new Map([["sub-offboard-0001", "Deep Researcher"]]),
+      dashboard,
+    );
+    assert.equal(partsWithTitle.get("sub-offboard-0001")?.label, "Deep Researcher");
+
+    const partsFallbackRole = buildSwarmDashboardAgentDisplayPartsMap(
+      null,
+      [],
+      new Map(),
+      dashboard,
+    );
+    assert.ok(
+      partsFallbackRole.get("sub-offboard-0001")?.label.includes("researcher"),
+    );
+  });
+
+  it("Wave 5B P1-4: resolveSwarmAgentNavigation enforces authoritative directory presence and fails closed on archived/unknown agents", () => {
+    const completeDashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-root",
+      runId: "run-1",
+      generation: 1,
+      revision: 4,
+      directoryComplete: true,
+      truncated: false,
+      membersTotal: 1,
+      otherAgentsTotal: 1,
+      members: [
+        {
+          agentId: "member-live",
+          roleId: "frontend",
+          roleKind: "worker",
+          parentAgentId: "cmd-root",
+          taskId: null,
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-live",
+          navigable: true,
+        },
+      ],
+      otherAgents: [
+        {
+          agentId: "other-non-nav",
+          roleId: "researcher",
+          status: "idle",
+          pendingWakeup: false,
+          agentWorkspaceId: null,
+          navigable: false,
+        },
+      ],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    };
+
+    // 1. Live member in authoritative directory -> navigable with live workspaceId
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "member-live",
+        directoryRevoked: false,
+        dashboard: completeDashboard,
+        fallbackOwnerNavigable: false,
+        fallbackWorkspaceId: "ws-stale",
+      }),
+      { navigable: true, workspaceId: "ws-live" },
+    );
+
+    // 2. Archived/closed member absent from complete authoritative directory -> MUST fail closed even if stale task metadata says true!
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "member-archived",
+        directoryRevoked: false,
+        dashboard: completeDashboard,
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: "ws-live",
+      }),
+      { navigable: false, workspaceId: null },
+    );
+
+    // 3. Explicit non-navigable entry in directory -> false
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "other-non-nav",
+        directoryRevoked: false,
+        dashboard: completeDashboard,
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: "ws-live",
+      }),
+      { navigable: false, workspaceId: null },
+    );
+
+    // 4. Revoked directory -> always false even for live member
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "member-live",
+        directoryRevoked: true,
+        dashboard: completeDashboard,
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: "ws-live",
+      }),
+      { navigable: false, workspaceId: null },
+    );
+
+    // 5. Legacy/truncated directory -> requires explicit ownerNavigable === true && non-null workspaceId (unknown IDs fail closed)
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "legacy-member",
+        directoryRevoked: false,
+        dashboard: null,
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: "ws-1",
+      }),
+      { navigable: true, workspaceId: "ws-1" },
+    );
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "unknown-member",
+        directoryRevoked: false,
+        dashboard: null,
+        fallbackOwnerNavigable: null,
+        fallbackWorkspaceId: "ws-1",
+      }),
+      { navigable: false, workspaceId: null },
+    );
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "no-workspace-member",
+        directoryRevoked: false,
+        dashboard: { ...completeDashboard, directoryComplete: false },
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: null,
+      }),
+      { navigable: false, workspaceId: null },
+    );
+  });
+
+  it("Wave 5B P1-5 / Wave 6B R2-3-P2-2: buildSwarmTaskMessageLinkMap indexes latest public jumpable task messages and skips private/directed/redacted messages", () => {
+    const links = buildSwarmTaskMessageLinkMap(
+      [
+        {
+          messageId: "m-1",
+          kind: "evidence",
+          fromAgentId: "a-1",
+          fromRoleId: "backend",
+          toAgentId: null,
+          toRoleId: null,
+          taskId: "task-1",
+          toTaskId: null,
+          body: "older public evidence",
+          createdAtMs: 1_000,
+        },
+        {
+          messageId: "m-2",
+          kind: "blocker",
+          fromAgentId: "a-1",
+          fromRoleId: "backend",
+          toAgentId: null,
+          toRoleId: null,
+          taskId: "task-1",
+          toTaskId: null,
+          body: "newer public blocker",
+          createdAtMs: 2_000,
+        },
+        {
+          messageId: "m-3-private",
+          kind: "blocker",
+          fromAgentId: "a-1",
+          fromRoleId: "backend",
+          toAgentId: "a-2",
+          toRoleId: "frontend",
+          taskId: "task-1",
+          toTaskId: "task-2",
+          body: "newest direct private message",
+          createdAtMs: 3_500,
+        },
+        {
+          messageId: "m-4-contract",
+          kind: "contract",
+          fromAgentId: "a-1",
+          fromRoleId: "backend",
+          toAgentId: null,
+          toRoleId: null,
+          taskId: "task-1",
+          toTaskId: null,
+          body: "contract body",
+          createdAtMs: 4_000,
+        },
+        {
+          messageId: "m-5-redacted",
+          kind: "finding",
+          fromAgentId: "a-1",
+          fromRoleId: "backend",
+          toAgentId: null,
+          toRoleId: null,
+          taskId: "task-1",
+          toTaskId: null,
+          body: "[PRIVATE_MESSAGE]",
+          createdAtMs: 4_500,
+        },
+        {
+          messageId: "m-6-private-only",
+          kind: "blocker",
+          fromAgentId: "a-1",
+          fromRoleId: "backend",
+          toAgentId: "a-2",
+          toRoleId: null,
+          taskId: "task-private-only",
+          toTaskId: null,
+          body: "private only",
+          createdAtMs: 5_000,
+        },
+      ],
+      [
+        {
+          messageId: "m-1",
+          revision: 1,
+          audience: "scoped",
+          toAgentIds: [],
+          recipientCount: 0,
+          recipientsTruncated: false,
+        },
+        {
+          messageId: "m-2",
+          revision: 2,
+          audience: "scoped",
+          toAgentIds: [],
+          recipientCount: 0,
+          recipientsTruncated: false,
+        },
+        {
+          messageId: "m-3-private",
+          revision: 3,
+          audience: "direct",
+          toAgentIds: ["a-2"],
+          recipientCount: 1,
+          recipientsTruncated: false,
+        },
+      ],
+    );
+
+    assert.deepEqual(links.get("task-1"), {
+      count: 2,
+      latestMessageId: "m-2",
+    });
+    assert.equal(links.get("task-2"), undefined);
+    assert.equal(links.get("task-private-only"), undefined);
+    assert.equal(links.get("task-missing"), undefined);
+  });
+
+  it("Wave 5B P1-6: canConsumeSwarmDashboardRetarget defers deep-link consumption until root resolution and initial scope settle", () => {
+    const memberRetarget = resolveSwarmDashboardRetarget(
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+      { memberId: "agent-fe-1" },
+    );
+    const taskRetarget = resolveSwarmDashboardRetarget(
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+      { taskId: "task-1" },
+    );
+    const messageRetarget = resolveSwarmDashboardRetarget(
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+      { messageId: "msg-1" },
+    );
+
+    // While root is still resolving -> MUST NOT consume deep link yet
+    assert.equal(
+      canConsumeSwarmDashboardRetarget({
+        resolved: memberRetarget,
+        rootStatus: "loading",
+        hasController: false,
+        snapshotLoading: true,
+        hasBoard: false,
+        emptyRun: false,
+        directoryRevoked: false,
+        scopeKey: null,
+      }),
+      false,
+    );
+
+    // Even after root resolves, while initial snapshot is still loading (before scopeKey settles) -> defer
+    assert.equal(
+      canConsumeSwarmDashboardRetarget({
+        resolved: messageRetarget,
+        rootStatus: "resolved",
+        hasController: true,
+        snapshotLoading: true,
+        hasBoard: false,
+        emptyRun: false,
+        directoryRevoked: false,
+        scopeKey: null,
+      }),
+      false,
+    );
+
+    // Authoritative empty run settled -> memberId deep link CAN be consumed, taskId still waits for board
+    assert.equal(
+      canConsumeSwarmDashboardRetarget({
+        resolved: memberRetarget,
+        rootStatus: "resolved",
+        hasController: true,
+        snapshotLoading: false,
+        hasBoard: false,
+        emptyRun: true,
+        directoryRevoked: false,
+        scopeKey: '["h","ws","cmd",null,0]',
+      }),
+      true,
+    );
+    assert.equal(
+      canConsumeSwarmDashboardRetarget({
+        resolved: taskRetarget,
+        rootStatus: "resolved",
+        hasController: true,
+        snapshotLoading: false,
+        hasBoard: false,
+        emptyRun: true,
+        directoryRevoked: false,
+        scopeKey: '["h","ws","cmd",null,0]',
+      }),
+      false,
+    );
+
+    // Board loaded -> taskId & messageId deep links CAN be consumed
+    assert.equal(
+      canConsumeSwarmDashboardRetarget({
+        resolved: taskRetarget,
+        rootStatus: "resolved",
+        hasController: true,
+        snapshotLoading: false,
+        hasBoard: true,
+        emptyRun: false,
+        directoryRevoked: false,
+        scopeKey: '["h","ws","cmd","run-1",1]',
+      }),
+      true,
+    );
+  });
+
+  it("Wave 6B R2-2-P1-4: v1 dashboard missing IDs fail closed even when truncated=true, and isSwarmTaskOwnerInteractive gates Pressable rendering", () => {
+    const truncatedDashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-root",
+      runId: "run-1",
+      generation: 1,
+      revision: 7,
+      directoryComplete: true,
+      truncated: true,
+      membersTotal: 1,
+      otherAgentsTotal: 0,
+      members: [
+        {
+          agentId: "member-live",
+          roleId: "backend",
+          roleKind: "worker",
+          parentAgentId: null,
+          taskId: "task-1",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-live",
+          navigable: true,
+        },
+      ],
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: true,
+      },
+    };
+
+    // Removed owner absent from v1 dashboard MUST fail closed even when dashboard.truncated === true
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "removed-owner",
+        directoryRevoked: false,
+        dashboard: truncatedDashboard,
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: "ws-live",
+      }),
+      { navigable: false, workspaceId: null },
+    );
+    // Also fail closed when directoryComplete === false on v1 dashboard
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "removed-owner",
+        directoryRevoked: false,
+        dashboard: { ...truncatedDashboard, directoryComplete: false },
+        fallbackOwnerNavigable: true,
+        fallbackWorkspaceId: "ws-live",
+      }),
+      { navigable: false, workspaceId: null },
+    );
+    // Present member still navigable
+    assert.deepEqual(
+      resolveSwarmAgentNavigation({
+        agentId: "member-live",
+        directoryRevoked: false,
+        dashboard: truncatedDashboard,
+        fallbackOwnerNavigable: false,
+        fallbackWorkspaceId: null,
+      }),
+      { navigable: true, workspaceId: "ws-live" },
+    );
+
+    // Non-navigable owner or missing navigation callbacks -> static tag (NOT interactive)
+    assert.equal(
+      isSwarmTaskOwnerInteractive({
+        ownerAgentId: "removed-owner",
+        ownerNavigable: false,
+        crossWorkspace: false,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmTaskOwnerInteractive({
+        ownerAgentId: "member-live",
+        ownerNavigable: true,
+        crossWorkspace: false,
+        hasOpenAgent: false,
+        hasOpenWorkspace: false,
+        hasWorkspaceLayoutOpen: false,
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmTaskOwnerInteractive({
+        ownerAgentId: "member-live",
+        ownerNavigable: true,
+        crossWorkspace: false,
+        hasOpenAgent: true,
+        hasOpenWorkspace: false,
+        hasWorkspaceLayoutOpen: false,
+      }),
+      true,
+    );
+  });
+
+  it("Wave 6B R2-2-P1-6: never consumes memberId, messageId, or focusContractKey deep links while directoryRevoked === true", () => {
+    const memberRetarget = resolveSwarmDashboardRetarget(
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+      { memberId: "agent-fe-1" },
+    );
+    const messageRetarget = resolveSwarmDashboardRetarget(
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+      { messageId: "msg-42" },
+    );
+    const contractRetarget = resolveSwarmDashboardRetarget(
+      DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+      { contractKey: "api-v2", contractVersion: 3 },
+    );
+
+    for (const resolved of [memberRetarget, messageRetarget, contractRetarget]) {
+      assert.equal(
+        canConsumeSwarmDashboardRetarget({
+          resolved,
+          rootStatus: "resolved",
+          hasController: true,
+          snapshotLoading: false,
+          hasBoard: false,
+          emptyRun: false,
+          directoryRevoked: true,
+          scopeKey: '["h","ws","cmd",null,0]',
+        }),
+        false,
+        "deep link must stay pending while directoryRevoked === true",
+      );
+      // Once permission recovers and board settles, the same revision consumes cleanly
+      assert.equal(
+        canConsumeSwarmDashboardRetarget({
+          resolved,
+          rootStatus: "resolved",
+          hasController: true,
+          snapshotLoading: false,
+          hasBoard: true,
+          emptyRun: false,
+          directoryRevoked: false,
+          scopeKey: '["h","ws","cmd","run-1",1]',
+        }),
+        true,
+      );
+    }
+  });
+
+  it("Wave 6B R2-2-P2-1 & P2-3: resolves revoked priority, liveBadge directory reconnecting state, and degradation notices accurately", () => {
+    // Revoked takes precedence over loading and error branches
+    assert.equal(
+      resolveSwarmDashboardRenderBranch({
+        directoryRevoked: true,
+        loading: true,
+        hasError: true,
+        hasBoard: false,
+        emptyRun: false,
+      }),
+      "shell",
+    );
+    assert.equal(
+      resolveSwarmDashboardRenderBranch({
+        directoryRevoked: false,
+        loading: false,
+        hasError: true,
+        hasBoard: false,
+        emptyRun: false,
+      }),
+      "error",
+    );
+
+    // Revoked badge uses dedicated dashboard.revokedBadge
+    assert.deepEqual(
+      resolveSwarmDashboardLiveBadge({
+        directoryRevoked: true,
+        needsResync: false,
+        subscriptionState: "connected",
+        syncing: false,
+        latestEventSeq: 1,
+        consumedSeq: 1,
+        error: null,
+        subscribed: true,
+        isLegacyServer: false,
+        directorySubscriptionSupported: true,
+        directorySubscriptionDegraded: false,
+        directorySubscriptionState: "disconnected",
+      }),
+      { tone: "danger", labelKey: "dashboard.revokedBadge" },
+    );
+
+    // Run live + directory subscription disconnected/reconnecting -> directoryReconnectingBadge (NOT liveConnected!)
+    assert.deepEqual(
+      resolveSwarmDashboardLiveBadge({
+        directoryRevoked: false,
+        needsResync: false,
+        subscriptionState: "connected",
+        syncing: false,
+        latestEventSeq: 2,
+        consumedSeq: 2,
+        error: null,
+        subscribed: true,
+        isLegacyServer: false,
+        directorySubscriptionSupported: true,
+        directorySubscriptionDegraded: false,
+        directorySubscriptionState: "reconnecting",
+      }),
+      { tone: "warning", labelKey: "dashboard.directoryReconnectingBadge" },
+    );
+
+    // Run live + directory subscription connected -> liveConnected
+    assert.deepEqual(
+      resolveSwarmDashboardLiveBadge({
+        directoryRevoked: false,
+        needsResync: false,
+        subscriptionState: "connected",
+        syncing: false,
+        latestEventSeq: 2,
+        consumedSeq: 2,
+        error: null,
+        subscribed: true,
+        isLegacyServer: false,
+        directorySubscriptionSupported: true,
+        directorySubscriptionDegraded: false,
+        directorySubscriptionState: "connected",
+      }),
+      { tone: "success", labelKey: "dashboard.liveConnected" },
+    );
+
+    // Projection degradation & directory subscription degradation both surface notices on v1 servers
+    assert.deepEqual(
+      resolveSwarmDashboardDegradationNotices({
+        directoryRevoked: false,
+        isLegacyServer: false,
+        projectionDegraded: true,
+        directorySubscriptionDegraded: true,
+        hasDashboard: false,
+        directoryComplete: true,
+        truncated: false,
+      }),
+      {
+        showProjectionDegradedNotice: true,
+        showDirectorySubscriptionDegradedNotice: true,
+        showDirectoryIncompleteNotice: false,
+        showProjectionTruncatedNotice: false,
+      },
+    );
+  });
+
+  it("Wave 6B R2-2-P2-4: replays synchronous render-before-effect scope switch and blocks stale Brief receipts and task scroll timers", () => {
+    const controllerA = { id: "ctrl-A" };
+    const controllerB = { id: "ctrl-B" };
+    const guard = createSwarmDashboardScopeGuard<{ readonly id: string }>();
+
+    // Render A
+    assert.equal(guard.syncRender('["h","ws","cmd","run-A",1]', controllerA), false);
+    const briefCaptureA = guard.capture();
+    const scrollTimerCaptureA = guard.capture();
+    assert.equal(guard.isCurrent(briefCaptureA), true);
+
+    // Synchronously render B BEFORE any passive useEffect runs
+    const changed = guard.syncRender('["h","ws","cmd","run-B",2]', controllerB);
+    assert.equal(changed, true);
+
+    // Stale Brief receipt from A and pending scroll retry timer from A arrive in this window -> BOTH rejected
+    assert.equal(guard.isCurrent(briefCaptureA), false);
+    assert.equal(guard.isCurrent(scrollTimerCaptureA), false);
+
+    // New capture on B is valid
+    const captureB = guard.capture();
+    assert.equal(guard.isCurrent(captureB), true);
+
+    // Unmount invalidates B too
+    guard.invalidate();
+    assert.equal(guard.isCurrent(captureB), false);
+  });
+
+  it("Wave 6B R2-2-P2-5: clears cached presence rect immediately on scope switch and never registers A's rect under B", () => {
+    const registry = createSwarmDashboardPresenceRegistry();
+    const tracker = createSwarmDashboardPresenceTracker();
+    const instanceId = "swarm-dashboard-inst-1";
+
+    // Measure A -> x=600 registered under ws-A / cmd-A
+    tracker.syncScope({
+      scopeKey: "h:ws-A:tab-1:cmd-A:scope-A",
+      registry,
+      instanceId,
+    });
+    const measureA = tracker.beginMeasure({
+      workspaceId: "ws-A",
+      tabId: "tab-1",
+      rootCommanderId: "cmd-A",
+      registry,
+      instanceId,
+    });
+    assert.equal(measureA.commit({ x: 600, y: 40, width: 480, height: 700 }), true);
+    assert.equal(registry.getWorkspaceEntries("ws-A")[0]?.rect?.x, 600);
+
+    // Start another async measure on A that will resolve late
+    const lateMeasureA = tracker.beginMeasure({
+      workspaceId: "ws-A",
+      tabId: "tab-1",
+      rootCommanderId: "cmd-A",
+      registry,
+      instanceId,
+    });
+
+    // Switch to B before B measures -> cached rect cleared & old entry removed immediately
+    assert.equal(
+      tracker.syncScope({
+        scopeKey: "h:ws-B:tab-1:cmd-B:scope-B",
+        registry,
+        instanceId,
+      }),
+      true,
+    );
+    assert.equal(tracker.getLastMeasuredRect(), null);
+    assert.equal(registry.getWorkspaceEntries("ws-A").length, 0);
+    assert.equal(registry.getWorkspaceEntries("ws-B").length, 0);
+
+    // Late A callback arrives after switch -> strictly ignored!
+    assert.equal(
+      lateMeasureA.commit({ x: 600, y: 40, width: 480, height: 700 }),
+      false,
+    );
+    assert.equal(registry.getWorkspaceEntries("ws-B").length, 0);
+
+    // Fresh measurement on B arrives -> now published under B with x=120
+    const measureB = tracker.beginMeasure({
+      workspaceId: "ws-B",
+      tabId: "tab-1",
+      rootCommanderId: "cmd-B",
+      registry,
+      instanceId,
+    });
+    assert.equal(measureB.commit({ x: 120, y: 40, width: 480, height: 700 }), true);
+    assert.equal(registry.getWorkspaceEntries("ws-B")[0]?.rect?.x, 120);
+
+    tracker.dispose(registry, instanceId);
+    assert.equal(registry.getWorkspaceEntries("ws-B").length, 0);
+  });
+
+  it("Wave 7B R3-2-P1-2: resolveSwarmFileClaimOwnerNavigation enforces v1 directory fail-closed semantics and uses resolved directory workspaceId", () => {
+    const dashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-root",
+      runId: "run-1",
+      generation: 1,
+      revision: 9,
+      directoryComplete: true,
+      truncated: true,
+      membersTotal: 1,
+      otherAgentsTotal: 0,
+      members: [
+        {
+          agentId: "agent-live",
+          roleId: "frontend",
+          roleKind: "worker",
+          parentAgentId: "cmd-root",
+          taskId: "task-2",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-live",
+          navigable: true,
+        },
+      ],
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    };
+
+    // Owner absent from v1 directory MUST fail closed even with claimWorkspaceId + truncated=true
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-removed",
+        claimWorkspaceId: "ws-1",
+        currentWorkspaceId: "ws-1",
+        directoryRevoked: false,
+        dashboard,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: false, workspaceId: null, crossWorkspace: false },
+    );
+
+    // Owner present in v1 directory resolves to directory workspaceId (ws-live), not stale claimWorkspaceId
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-live",
+        claimWorkspaceId: "ws-stale",
+        currentWorkspaceId: "ws-1",
+        directoryRevoked: false,
+        dashboard,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: true, workspaceId: "ws-live", crossWorkspace: true },
+    );
+
+    // Revoked directory MUST fail closed even for present member
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-live",
+        claimWorkspaceId: "ws-live",
+        currentWorkspaceId: "ws-live",
+        directoryRevoked: true,
+        dashboard,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: false, workspaceId: null, crossWorkspace: false },
+    );
+
+    // Present member without any navigation capability -> non-interactive
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-live",
+        claimWorkspaceId: "ws-live",
+        currentWorkspaceId: "ws-live",
+        directoryRevoked: false,
+        dashboard,
+        hasOpenAgent: false,
+        hasOpenWorkspace: false,
+        hasWorkspaceLayoutOpen: false,
+      }),
+      { navigable: false, workspaceId: null, crossWorkspace: false },
+    );
+  });
+
+  it("Wave 7B R3-2-P2-2: computeDashboardContractScrollY sums narrow Overview + side panels + collaboration + card Y offsets and waits until all are finite", () => {
+    const contracts = [
+      {
+        contractKey: "auth-api",
+        version: 1,
+        status: "accepted" as const,
+        breaking: false,
+        summary: "Auth v1",
+        taskId: "task-1",
+        updatedAtMs: 1_000,
+      },
+      {
+        contractKey: "payments-api",
+        version: 2,
+        status: "proposed" as const,
+        breaking: true,
+        summary: "Payments v2",
+        taskId: "task-2",
+        updatedAtMs: 2_000,
+      },
+    ];
+    const cardOffsets = new Map<string, number>([
+      [buildSwarmContractOffsetKey("payments-api", 2), 254],
+    ]);
+
+    // Missing narrowOverviewOffsetY -> returns null (stays pending)
+    assert.equal(
+      computeDashboardContractScrollY({
+        target: { contractKey: "payments-api", version: 2 },
+        contracts,
+        narrowOverviewOffsetY: null,
+        sideSectionOffsetY: 540,
+        collaborationOffsetY: 44,
+        cardOffsetsInCollaboration: cardOffsets,
+      }),
+      null,
+    );
+
+    // All offsets finite -> returns exact summed offset minus 16px top padding
+    assert.equal(
+      computeDashboardContractScrollY({
+        target: { contractKey: "payments-api", version: 2 },
+        contracts,
+        narrowOverviewOffsetY: 120,
+        sideSectionOffsetY: 540,
+        collaborationOffsetY: 44,
+        cardOffsetsInCollaboration: cardOffsets,
+      }),
+      120 + 540 + 44 + 254 - 16,
+    );
+
+    // Wildcard version (null) matches by contractKey
+    assert.equal(
+      computeDashboardContractScrollY({
+        target: { contractKey: "payments-api", version: null },
+        contracts,
+        narrowOverviewOffsetY: 100,
+        sideSectionOffsetY: 400,
+        collaborationOffsetY: 40,
+        cardOffsetsInCollaboration: cardOffsets,
+      }),
+      100 + 400 + 40 + 254 - 16,
+    );
+  });
+
+  it("Wave 8B R4-2-P1-2: resolveSwarmFileClaimOwnerNavigation fails closed on v1 server when dashboard is null, and only falls back on legacy servers", () => {
+    // Default (isLegacyServer omitted -> false) with dashboard: null MUST fail closed
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-1",
+        claimWorkspaceId: "ws-claim",
+        currentWorkspaceId: "ws-claim",
+        directoryRevoked: false,
+        dashboard: null,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: false, workspaceId: null, crossWorkspace: false },
+    );
+
+    // Explicit v1 server (isLegacyServer: false) with dashboard: null MUST fail closed
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-1",
+        claimWorkspaceId: "ws-claim",
+        currentWorkspaceId: "ws-claim",
+        directoryRevoked: false,
+        dashboard: null,
+        isLegacyServer: false,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: false, workspaceId: null, crossWorkspace: false },
+    );
+
+    // Legacy server (isLegacyServer: true) with dashboard: null retains fallback to claimWorkspaceId
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-1",
+        claimWorkspaceId: "ws-claim",
+        currentWorkspaceId: "ws-claim",
+        directoryRevoked: false,
+        dashboard: null,
+        isLegacyServer: true,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: true, workspaceId: "ws-claim", crossWorkspace: false },
+    );
+
+    // Even legacy server fails closed if directoryRevoked is true
+    assert.deepEqual(
+      resolveSwarmFileClaimOwnerNavigation({
+        ownerAgentId: "agent-1",
+        claimWorkspaceId: "ws-claim",
+        currentWorkspaceId: "ws-claim",
+        directoryRevoked: true,
+        dashboard: null,
+        isLegacyServer: true,
+        hasOpenAgent: true,
+        hasOpenWorkspace: true,
+        hasWorkspaceLayoutOpen: true,
+      }),
+      { navigable: false, workspaceId: null, crossWorkspace: false },
+    );
   });
 });

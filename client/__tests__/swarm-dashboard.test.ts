@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import module from "node:module";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
 import {
   swarmBriefDecisionInputSchema,
   type SwarmBoardDetailOutput,
   type SwarmChangesInput,
   type SwarmChangesOutput,
+  type SwarmDashboardProjectionV1,
   type SwarmEventsInput,
   type SwarmEventsOutput,
   type SwarmUpdatesEvent,
@@ -15,6 +18,7 @@ import {
   type WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
 import type { SwarmEvent } from "../../shared/swarm-events.ts";
+import { createSwarmDashboardPresenceRegistry } from "../settings-layout-model.ts";
 import {
   filterSwarmEvents,
   SwarmActivityController,
@@ -1157,5 +1161,2095 @@ describe("SwarmActivityController (v0.18.0 Wave 2B + Fix Wave 4B)", () => {
     assert.match(entrySrc, /createWorkspaceBadgeRegistry/);
     assert.match(entrySrc, /createSwarmDashboardPanel/);
     assert.match(entrySrc, /createWorkspaceTeamBadgeItem/);
+  });
+
+  it("v0.20.0 Wave 3B: wires four-tab shell, v1 capability negotiation, empty-run/revoked guards, cross-tab linkages, and strict UI hygiene", () => {
+    const dashboardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+    const dashboardModelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard-model.ts"),
+      "utf8",
+    );
+
+    // 1. Four-tab params & legacy Zod union schema compatibility
+    assert.match(dashboardSrc, /SWARM_DASHBOARD_ACCEPTED_PARAM_TABS/);
+    assert.match(dashboardSrc, /DashboardTabStateLegacyV1Schema/);
+    assert.match(dashboardSrc, /normalizeSwarmDashboardTabState/);
+    assert.match(dashboardSrc, /resolveSwarmDashboardRetarget/);
+
+    // 2. Capability negotiation (dashboardVersion === 1 ? 1 : null) & host isolation
+    assert.match(
+      dashboardSrc,
+      /workspaceState\.dashboardVersion === 1 \? 1 : null/,
+    );
+    assert.match(dashboardSrc, /hostId:\s*host\.id/);
+    assert.match(dashboardSrc, /dashboardVersion:\s*effectiveDashboardVersion/);
+    assert.match(dashboardSrc, /isLegacyServer = effectiveDashboardVersion !== 1/);
+
+    // 3. Authoritative empty run & directoryRevoked & scopeKey reset
+    assert.match(dashboardSrc, /resolveSwarmDashboardRenderBranch\(/);
+    assert.match(dashboardSrc, /if \(renderBranch === "loading"\)/);
+    assert.match(dashboardSrc, /if \(renderBranch === "error"\)/);
+    assert.match(dashboardSrc, /snapshot\.directoryRevoked/);
+    assert.match(dashboardSrc, /snapshot\.scopeKey/);
+    assert.match(dashboardSrc, /setBoardFilter\(DEFAULT_BOARD_MESSAGE_FILTER\)/);
+
+    // 4. Strict official vs otherAgents metrics isolation + 4-tab view mounting
+    assert.match(dashboardSrc, /buildOfficialMembersModel/);
+    assert.match(dashboardSrc, /buildOtherAgentsModel/);
+    assert.match(dashboardSrc, /buildSwarmHeaderMetricsSummary/);
+    assert.match(dashboardSrc, /<SwarmOtherAgentsSummaryCard/);
+    assert.match(dashboardSrc, /<SwarmMessageBoard/);
+    assert.match(dashboardSrc, /<SwarmMembersView/);
+    assert.match(dashboardSrc, /<SwarmGraph/);
+
+    // 5. Cross-tab linkages
+    assert.match(dashboardSrc, /handleFilterBoardByMember/);
+    assert.match(dashboardSrc, /handleFilterBoardAnnouncements/);
+    assert.match(dashboardSrc, /handleFocusMemberInGraph/);
+    assert.match(dashboardSrc, /handleJumpToActivityEvent/);
+    assert.match(dashboardSrc, /handleOpenMembersTab/);
+    assert.match(dashboardSrc, /controller\?\.setFocusedMemberId/);
+
+    // 6. Strict hygiene: zero setInterval, zero HTML/SVG tags, zero em-dash, zero controller.dispose
+    for (const [name, src] of [
+      ["swarm-dashboard.tsx", dashboardSrc],
+      ["swarm-dashboard-model.ts", dashboardModelSrc],
+    ] as const) {
+      assert.doesNotMatch(
+        src,
+        /\bsetInterval\s*\(/,
+        `${name} must never use setInterval`,
+      );
+      assert.doesNotMatch(
+        src,
+        /<(?:div|span|button|input|svg|path|circle|rect|table|tr|td|ul|li|h[1-6]|p|a)\b/i,
+        `${name} must use RN primitives only (zero HTML/SVG)`,
+      );
+      assert.ok(
+        !src.includes("\u2014"),
+        `${name} must contain zero em-dash characters`,
+      );
+    }
+    assert.doesNotMatch(dashboardSrc, /controller\.dispose\(\)/);
+  });
+
+  it("v0.20.0 Wave 5B: enforces P1-4/P1-5/P1-6 and P2-2/P2-3/P2-4/P2-5 invariants in swarm-dashboard.tsx", () => {
+    const dashboardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+
+    // P1-4: unified live-directory navigation guard for task owners, board participants, and open-agent handler
+    assert.match(dashboardSrc, /resolveSwarmAgentNavigation\(/);
+    assert.match(dashboardSrc, /canNavigateAgent=\{canNavigateAgent\}/);
+    assert.match(dashboardSrc, /task=\{resolvedOwnerTask\}/);
+
+    // P1-5: Overview task card -> Board task messages jump + external scroll contract
+    assert.match(dashboardSrc, /overview\.viewTaskMessages/);
+    assert.match(dashboardSrc, /handleViewTaskMessages/);
+    assert.match(dashboardSrc, /boardContainerYRef/);
+    assert.match(
+      dashboardSrc,
+      /onRequestExternalScroll=\{handleRequestBoardExternalScroll\}/,
+    );
+
+    // P1-6: deep-link consumption gated on root resolution + settled scope
+    assert.match(dashboardSrc, /canConsumeSwarmDashboardRetarget\(/);
+
+    // P2-2: Graph -> Members cross-tab jump & external member card scroll contract
+    assert.match(
+      dashboardSrc,
+      /onViewMemberInMembers=\{handleViewMemberInMembers\}/,
+    );
+    assert.match(dashboardSrc, /membersContainerYRef/);
+    assert.match(
+      dashboardSrc,
+      /scrollTargetMemberId=\{membersScrollRequest\?\.memberId \?\? null\}/,
+    );
+    assert.match(
+      dashboardSrc,
+      /scrollRequestSeq=\{membersScrollRequest\?\.seq \?\? 0\}/,
+    );
+    assert.match(
+      dashboardSrc,
+      /onScrollMemberHandled=\{handleMembersScrollHandled\}/,
+    );
+    assert.match(
+      dashboardSrc,
+      /onRequestExternalScroll=\{handleRequestMembersExternalScroll\}/,
+    );
+
+    // P2-3: unified 4-tab directoryRevoked banner & liveBadge precedence
+    assert.match(dashboardSrc, /testID="swarm-dashboard-revoked-banner"/);
+    assert.match(dashboardSrc, /resolveSwarmDashboardLiveBadge\(/);
+
+    // P2-4: monotonic scope token + synchronous render-phase authoritative refs
+    assert.match(dashboardSrc, /scopeTokenRef/);
+    assert.match(dashboardSrc, /activeBriefTokenRef/);
+    assert.match(dashboardSrc, /authoritativeScopeKeyRef/);
+    assert.match(dashboardSrc, /activeControllerRef/);
+    assert.match(dashboardSrc, /opToken === scopeTokenRef\.current/);
+    assert.match(dashboardSrc, /jumpScopeToken === scopeTokenRef\.current/);
+
+    // P2-5: Strict-Mode safe instance ID via useId() + measureSeqRef/presenceScopeKeyRef guard
+    assert.doesNotMatch(dashboardSrc, /nextSwarmDashboardInstanceSeq/);
+    assert.match(dashboardSrc, /useId\(\)/);
+    assert.match(dashboardSrc, /measureSeqRef/);
+    assert.match(dashboardSrc, /presenceScopeKeyRef/);
+  });
+
+  it("v0.20.0 Wave 6B: verifies Round 2 #2/#3 UI contracts in swarm-dashboard.tsx and swarm-task-links.tsx", () => {
+    const dashboardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+    const taskLinksSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-task-links.tsx"),
+      "utf8",
+    );
+
+    // R2-2-P1-4: non-navigable task owner renders static View/Text (not Pressable)
+    assert.match(taskLinksSrc, /isSwarmTaskOwnerInteractive\(/);
+    assert.match(taskLinksSrc, /if \(!navigable\)/);
+    assert.match(taskLinksSrc, /swarm-task-owner-static-/);
+
+    // R2-2-P1-5 & P2-2: Board & Members externalScrollLayoutVersion + ref reset + top tab Members scroll
+    assert.match(dashboardSrc, /boardExternalLayoutVersion/);
+    assert.match(
+      dashboardSrc,
+      /externalScrollLayoutVersion=\{boardExternalLayoutVersion\}/,
+    );
+    assert.match(dashboardSrc, /membersExternalLayoutVersion/);
+    assert.match(
+      dashboardSrc,
+      /externalScrollLayoutVersion=\{membersExternalLayoutVersion\}/,
+    );
+    assert.match(dashboardSrc, /handleSelectTab\(item\.id\)/);
+    assert.match(dashboardSrc, /if \(nextTab === "members"\)/);
+    assert.match(dashboardSrc, /boardContainerYRef\.current = null/);
+    assert.match(dashboardSrc, /membersContainerYRef\.current = null/);
+
+    // R2-2-P2-1 & P2-3: dedicated revoked/degraded/reconnecting keys & no unresolvedRootTitle reuse
+    assert.match(dashboardSrc, /dashboard\.revokedTitle/);
+    assert.match(dashboardSrc, /dashboard\.revokedBody/);
+    assert.match(dashboardSrc, /dashboard\.directoryDegradedNotice/);
+    assert.match(dashboardSrc, /resolveSwarmDashboardDegradationNotices\(/);
+    assert.doesNotMatch(
+      dashboardSrc,
+      /swarm-dashboard-revoked-banner[\s\S]{0,400}dashboard\.unresolvedRootTitle/,
+    );
+
+    // R2-2-P2-5: never republishes cached rect from previous scope
+    assert.match(dashboardSrc, /lastMeasuredRectRef\.current = null/);
+    assert.doesNotMatch(
+      dashboardSrc,
+      /publishPresence\(latestPresenceRectRef\.current\)/,
+    );
+
+    // R2-3-P2-2: Overview task message links pass messageRoutes to skip private messages
+    assert.match(
+      dashboardSrc,
+      /buildSwarmTaskMessageLinkMap\(\s*board\?\.recentMessages,\s*effectiveDashboard\?\.messageRoutes \?\? null/,
+    );
+
+    // Compliance: zero `as any`, zero `setInterval`, zero HTML/SVG tags
+    for (const [name, src] of [
+      ["swarm-dashboard.tsx", dashboardSrc],
+      ["swarm-task-links.tsx", taskLinksSrc],
+    ] as const) {
+      assert.doesNotMatch(src, /\bas\s+any\b/, `${name} must have zero 'as any'`);
+      assert.doesNotMatch(src, /\bsetInterval\s*\(/, `${name} must have zero setInterval`);
+      assert.doesNotMatch(
+        src,
+        /<(?:div|span|button|input|svg|path|circle|rect|table|tr|td|ul|li|h[1-6]|p|a)\b/i,
+        `${name} must use RN primitives only`,
+      );
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.20.0 Fix Wave 7B: Real-component React + RN virtual-tree regression tests
+// Covers R3-2-P1-2 (SwarmCollaborationView file claims), R3-2-P2-1
+// (SwarmDashboardPanel commit-phase useLayoutEffect presence cleanup before
+// passive effects), and R3-2-P2-2 (narrow Overview contract deep-link & Board
+// jump pending scroll on layout ready).
+// ---------------------------------------------------------------------------
+
+interface DashVNode {
+  readonly type: string | ((props: Record<string, unknown>) => unknown);
+  readonly props: Record<string, unknown>;
+  readonly children: readonly DashVChild[];
+}
+
+type DashVChild = DashVNode | string | number | boolean | null | undefined;
+
+interface ComponentInstanceState {
+  hookIndex: number;
+  hooks: unknown[];
+  pendingLayoutEffects: Array<{
+    index: number;
+    deps: readonly unknown[] | undefined;
+    create: () => void | (() => void);
+  }>;
+  pendingPassiveEffects: Array<{
+    index: number;
+    deps: readonly unknown[] | undefined;
+    create: () => void | (() => void);
+  }>;
+  layoutCleanups: Map<number, (() => void) | undefined>;
+  layoutDeps: Map<number, readonly unknown[] | undefined>;
+  passiveCleanups: Map<number, (() => void) | undefined>;
+  passiveDeps: Map<number, readonly unknown[] | undefined>;
+}
+
+interface DashHarnessState {
+  instances: Map<string, ComponentInstanceState>;
+  activeInstance: ComponentInstanceState | null;
+  mountedKeysInRender: Set<string>;
+  unmountedKeys: Set<string>;
+  idSeq: number;
+  windowDimensions: { width: number; height: number };
+  rpcHandler: (rpcDef: unknown, input: unknown) => Promise<unknown>;
+  tabStateStore: Map<string, unknown>;
+  onUpdate: (() => void) | null;
+}
+
+function createDashHarnessState(): DashHarnessState {
+  return {
+    instances: new Map(),
+    activeInstance: null,
+    mountedKeysInRender: new Set(),
+    unmountedKeys: new Set(),
+    idSeq: 0,
+    windowDimensions: { width: 1200, height: 800 },
+    rpcHandler: async () => ({}),
+    tabStateStore: new Map(),
+    onUpdate: null,
+  };
+}
+
+const dashHarness = createDashHarnessState();
+
+function dashDepsChanged(
+  prev: readonly unknown[] | undefined,
+  next: readonly unknown[] | undefined,
+): boolean {
+  if (!prev || !next) return true;
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return true;
+  }
+  return false;
+}
+
+function normalizeDashChildren(raw: unknown): DashVChild[] {
+  if (raw === undefined || raw === null || typeof raw === "boolean") return [];
+  if (Array.isArray(raw)) {
+    const out: DashVChild[] = [];
+    for (const item of raw) {
+      out.push(...normalizeDashChildren(item));
+    }
+    return out;
+  }
+  return [raw as DashVChild];
+}
+
+function createDashVNode(
+  type: DashVNode["type"],
+  props: Record<string, unknown> | null,
+  ...extraChildren: unknown[]
+): DashVNode {
+  const safeProps = props ? { ...props } : {};
+  const children =
+    extraChildren.length > 0
+      ? normalizeDashChildren(extraChildren)
+      : normalizeDashChildren(safeProps.children);
+  return { type, props: safeProps, children };
+}
+
+function getActiveInst(): ComponentInstanceState {
+  const inst = dashHarness.activeInstance;
+  if (!inst) {
+    throw new Error("React hook called outside component render");
+  }
+  return inst;
+}
+
+const DASH_REACT_SHIMS = {
+  useState<T>(
+    initial: T | (() => T),
+  ): [T, (next: T | ((prev: T) => T)) => void] {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    if (!(idx in inst.hooks)) {
+      inst.hooks[idx] =
+        typeof initial === "function" ? (initial as () => T)() : initial;
+    }
+    const setState = (next: T | ((prev: T) => T)) => {
+      const prev = inst.hooks[idx] as T;
+      const value =
+        typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+      if (!Object.is(prev, value)) {
+        inst.hooks[idx] = value;
+        dashHarness.onUpdate?.();
+      }
+    };
+    return [inst.hooks[idx] as T, setState];
+  },
+  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    const existing = inst.hooks[idx] as
+      | { value: T; deps: readonly unknown[] | undefined }
+      | undefined;
+    if (!existing || dashDepsChanged(existing.deps, deps)) {
+      const value = factory();
+      inst.hooks[idx] = { value, deps };
+      return value;
+    }
+    return existing.value;
+  },
+  useCallback<T extends (...args: never[]) => unknown>(
+    fn: T,
+    deps?: readonly unknown[],
+  ): T {
+    return DASH_REACT_SHIMS.useMemo(() => fn, deps);
+  },
+  useRef<T>(initial: T): { current: T } {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    if (!(idx in inst.hooks)) {
+      inst.hooks[idx] = { current: initial };
+    }
+    return inst.hooks[idx] as { current: T };
+  },
+  useId(): string {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    if (!(idx in inst.hooks)) {
+      dashHarness.idSeq += 1;
+      inst.hooks[idx] = `:r${dashHarness.idSeq}:`;
+    }
+    return inst.hooks[idx] as string;
+  },
+  useEffect(
+    create: () => void | (() => void),
+    deps?: readonly unknown[],
+  ): void {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    inst.pendingPassiveEffects.push({ index: idx, deps, create });
+  },
+  useLayoutEffect(
+    create: () => void | (() => void),
+    deps?: readonly unknown[],
+  ): void {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    inst.pendingLayoutEffects.push({ index: idx, deps, create });
+  },
+  useSyncExternalStore<T>(
+    subscribe: (onStoreChange: () => void) => () => void,
+    getSnapshot: () => T,
+  ): T {
+    const inst = getActiveInst();
+    const idx = inst.hookIndex++;
+    const snap = getSnapshot();
+    const rec = inst.hooks[idx] as
+      | { subscribe: typeof subscribe; unsub?: () => void }
+      | undefined;
+    if (!rec || rec.subscribe !== subscribe) {
+      rec?.unsub?.();
+      const unsub = subscribe(() => {
+        dashHarness.onUpdate?.();
+      });
+      inst.hooks[idx] = { subscribe, unsub };
+    }
+    return snap;
+  },
+};
+
+function installDashTestHooks(): void {
+  const bag = globalThis as Record<string, unknown>;
+  bag.__SWARM_DASH_TEST_REACT__ = {
+    ...DASH_REACT_SHIMS,
+    Fragment: "Fragment",
+    createElement: createDashVNode,
+  };
+  bag.__SWARM_DASH_TEST_HARNESS__ = dashHarness;
+
+  const prefix = "swarm-dash-test-stub:";
+  module.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        specifier === "react" ||
+        specifier === "react/jsx-runtime" ||
+        specifier === "react-native" ||
+        specifier === "@getpaseo/plugin/client" ||
+        specifier === "@getpaseo/plugin/client/ui"
+      ) {
+        return { url: `${prefix}${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === `${prefix}react`) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            const R = globalThis.__SWARM_DASH_TEST_REACT__;
+            export const useState = (...a) => R.useState(...a);
+            export const useMemo = (...a) => R.useMemo(...a);
+            export const useCallback = (...a) => R.useCallback(...a);
+            export const useRef = (...a) => R.useRef(...a);
+            export const useId = (...a) => R.useId(...a);
+            export const useEffect = (...a) => R.useEffect(...a);
+            export const useLayoutEffect = (...a) => R.useLayoutEffect(...a);
+            export const useSyncExternalStore = (...a) => R.useSyncExternalStore(...a);
+            export const Fragment = R.Fragment;
+            export const createElement = (...a) => R.createElement(...a);
+            export default R;
+          `,
+        };
+      }
+      if (url === `${prefix}react/jsx-runtime`) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            const R = globalThis.__SWARM_DASH_TEST_REACT__;
+            export const Fragment = R.Fragment;
+            export function jsx(type, props, key) { return R.createElement(type, key !== undefined ? { ...props, key } : props); }
+            export function jsxs(type, props, key) { return R.createElement(type, key !== undefined ? { ...props, key } : props); }
+          `,
+        };
+      }
+      if (url === `${prefix}react-native`) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            export const View = "View";
+            export const Text = "Text";
+            export const Pressable = "Pressable";
+            export const StyleSheet = { create: (s) => s };
+            export function useWindowDimensions() {
+              return globalThis.__SWARM_DASH_TEST_HARNESS__.windowDimensions;
+            }
+          `,
+        };
+      }
+      if (url === `${prefix}@getpaseo/plugin/client`) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            const R = globalThis.__SWARM_DASH_TEST_REACT__;
+            export function defineTranslations(x) { return x; }
+            export function useTranslation() {
+              return { locale: "en", t: (key, params) => params ? key + ":" + JSON.stringify(params) : key };
+            }
+            export function useRpc(rpcDef) {
+              return R.useCallback((input) => globalThis.__SWARM_DASH_TEST_HARNESS__.rpcHandler(rpcDef, input), [rpcDef]);
+            }
+            export function useWorkspaceLayout(_workspaceId, selector) {
+              const state = {
+                panes: [
+                  {
+                    tabs: [
+                      { id: "tab-1", active: true },
+                      { id: "tab-narrow", active: true },
+                    ],
+                    activeTabId: "tab-1",
+                  },
+                ],
+              };
+              if (typeof selector === "function") return selector(state);
+              return { open: () => {} };
+            }
+            export function useTabState(tab, _schema, initial) {
+              const key = (tab && tab.id) || "default-tab";
+              const store = globalThis.__SWARM_DASH_TEST_HARNESS__.tabStateStore;
+              const [val, setVal] = R.useState(() => store.has(key) ? store.get(key) : initial);
+              const update = R.useCallback((next) => {
+                store.set(key, next);
+                setVal(next);
+              }, [key]);
+              return [val, update];
+            }
+          `,
+        };
+      }
+      if (url === `${prefix}@getpaseo/plugin/client/ui`) {
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: `
+            export const Icon = "Icon";
+            export const Loading = "Loading";
+            export const ScrollView = "ScrollView";
+            export const TextInput = "TextInput";
+            export const Modal = "Modal";
+            export const FlatList = "FlatList";
+            export function useToast() {
+              return { show: () => {}, info: () => {}, error: () => {}, success: () => {} };
+            }
+          `,
+        };
+      }
+      if (url.endsWith(".json")) {
+        const filePath = fileURLToPath(url);
+        return {
+          format: "json",
+          shortCircuit: true,
+          source: fs.readFileSync(filePath, "utf8"),
+        };
+      }
+      if (url.endsWith(".tsx")) {
+        const filePath = fileURLToPath(url);
+        const rawSource = fs.readFileSync(filePath, "utf8");
+        const transpiled = ts.transpileModule(rawSource, {
+          fileName: filePath,
+          compilerOptions: {
+            target: ts.ScriptTarget.ES2022,
+            module: ts.ModuleKind.ESNext,
+            jsx: ts.JsxEmit.ReactJSX,
+          },
+        });
+        return {
+          format: "module",
+          shortCircuit: true,
+          source: transpiled.outputText,
+        };
+      }
+      return nextLoad(url, context);
+    },
+  });
+}
+
+installDashTestHooks();
+
+const collaborationModule = (await import(
+  pathToFileURL(path.join(REPO_ROOT, "client", "swarm-collaboration.tsx")).href
+)) as {
+  SwarmCollaborationView: (props: Record<string, unknown>) => DashVNode;
+};
+
+const dashboardModule = (await import(
+  pathToFileURL(path.join(REPO_ROOT, "client", "swarm-dashboard.tsx")).href
+)) as {
+  SwarmDashboardPanel: (props: Record<string, unknown>) => DashVNode;
+};
+
+function createTestTheme(): Record<string, unknown> {
+  return {
+    colors: {
+      background: "#111",
+      surface0: "#161616",
+      surface1: "#1c1c1c",
+      surface2: "#222",
+      border: "#333",
+      foreground: "#eee",
+      foregroundMuted: "#999",
+      accent: "#3b82f6",
+      accentForeground: "#fff",
+      statusSuccess: "#22c55e",
+      statusWarning: "#f59e0b",
+      statusDanger: "#ef4444",
+    },
+  };
+}
+
+function expandDashTree(
+  node: DashVChild,
+  pathKey: string,
+  refBindings: {
+    readonly onScrollViewRef?: (refObj: { current: unknown }) => void;
+    readonly onRootViewRef?: (refObj: { current: unknown }) => void;
+  },
+): DashVChild {
+  if (!node || typeof node !== "object") return node;
+  if (typeof node.type === "function") {
+    const fnName = node.type.name || "Anon";
+    const keyProp = node.props.key !== undefined ? String(node.props.key) : "";
+    const instanceKey = `${pathKey}/${fnName}${keyProp ? `:${keyProp}` : ""}`;
+    let inst = dashHarness.instances.get(instanceKey);
+    if (!inst) {
+      inst = {
+        hookIndex: 0,
+        hooks: [],
+        pendingLayoutEffects: [],
+        pendingPassiveEffects: [],
+        layoutCleanups: new Map(),
+        layoutDeps: new Map(),
+        passiveCleanups: new Map(),
+        passiveDeps: new Map(),
+      };
+      dashHarness.instances.set(instanceKey, inst);
+    }
+    dashHarness.mountedKeysInRender.add(instanceKey);
+    const prevActive = dashHarness.activeInstance;
+    dashHarness.activeInstance = inst;
+    inst.hookIndex = 0;
+    inst.pendingLayoutEffects = [];
+    inst.pendingPassiveEffects = [];
+    let rendered: unknown;
+    try {
+      rendered = node.type(node.props);
+    } finally {
+      dashHarness.activeInstance = prevActive;
+    }
+    return expandDashTree(rendered as DashVChild, instanceKey, refBindings);
+  }
+
+  // Attach host refs for ScrollView and root View
+  const rawRef = node.props.ref as { current: unknown } | undefined;
+  if (rawRef && typeof rawRef === "object") {
+    if (node.type === "ScrollView") {
+      refBindings.onScrollViewRef?.(rawRef);
+    } else if (node.type === "View" && node.props.collapsable === false) {
+      refBindings.onRootViewRef?.(rawRef);
+    }
+  }
+
+  const hostKeyProp =
+    node.props.key !== undefined ? `:k=${String(node.props.key)}` : "";
+  const hostPathKey = `${pathKey}${hostKeyProp}`;
+  const expandedChildren = node.children.map((child, idx) =>
+    expandDashTree(child, `${hostPathKey}.${idx}`, refBindings),
+  );
+  return {
+    type: node.type,
+    props: node.props,
+    children: expandedChildren,
+  };
+}
+
+function flushDashLayoutEffects(): void {
+  // Run layout cleanups for unmounted instances first
+  for (const key of dashHarness.unmountedKeys) {
+    const inst = dashHarness.instances.get(key);
+    if (!inst) continue;
+    for (const cleanup of inst.layoutCleanups.values()) {
+      cleanup?.();
+    }
+    inst.layoutCleanups.clear();
+  }
+  // Then run changed layout effects on mounted instances
+  for (const inst of dashHarness.instances.values()) {
+    const pending = inst.pendingLayoutEffects.splice(0);
+    for (const eff of pending) {
+      const prevDeps = inst.layoutDeps.get(eff.index);
+      if (
+        !inst.layoutDeps.has(eff.index) ||
+        dashDepsChanged(prevDeps, eff.deps)
+      ) {
+        inst.layoutCleanups.get(eff.index)?.();
+        inst.layoutDeps.set(eff.index, eff.deps);
+        const cleanup = eff.create();
+        inst.layoutCleanups.set(
+          eff.index,
+          typeof cleanup === "function" ? cleanup : undefined,
+        );
+      }
+    }
+  }
+}
+
+function flushDashPassiveEffects(): void {
+  for (const key of dashHarness.unmountedKeys) {
+    const inst = dashHarness.instances.get(key);
+    if (!inst) continue;
+    for (const cleanup of inst.passiveCleanups.values()) {
+      cleanup?.();
+    }
+    inst.passiveCleanups.clear();
+    dashHarness.instances.delete(key);
+  }
+  dashHarness.unmountedKeys.clear();
+  for (const inst of dashHarness.instances.values()) {
+    const pending = inst.pendingPassiveEffects.splice(0);
+    for (const eff of pending) {
+      const prevDeps = inst.passiveDeps.get(eff.index);
+      if (
+        !inst.passiveDeps.has(eff.index) ||
+        dashDepsChanged(prevDeps, eff.deps)
+      ) {
+        inst.passiveCleanups.get(eff.index)?.();
+        inst.passiveDeps.set(eff.index, eff.deps);
+        const cleanup = eff.create();
+        inst.passiveCleanups.set(
+          eff.index,
+          typeof cleanup === "function" ? cleanup : undefined,
+        );
+      }
+    }
+  }
+}
+
+function findNodeByTestId(node: DashVChild, testID: string): DashVNode | null {
+  if (!node || typeof node !== "object") return null;
+  if (node.props.testID === testID) return node;
+  for (const child of node.children) {
+    const found = findNodeByTestId(child, testID);
+    if (found) return found;
+  }
+  return null;
+}
+
+function collectNodesByPredicate(
+  node: DashVChild,
+  pred: (n: DashVNode) => boolean,
+  out: DashVNode[] = [],
+): DashVNode[] {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  for (const child of node.children) {
+    collectNodesByPredicate(child, pred, out);
+  }
+  return out;
+}
+
+async function flushDashMicrotasks(turns = 10): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
+  it("R3-2-P1-2: SwarmCollaborationView renders static non-interactive label for file claim owner absent from v1 directory with 0 openAgent calls, and uses resolved v1 workspaceId for present navigable owner", () => {
+    dashHarness.instances.clear();
+    dashHarness.unmountedKeys.clear();
+    dashHarness.onUpdate = null;
+
+    const openAgentCalls: Array<{ agentId: string }> = [];
+    const openWorkspaceCalls: Array<{ workspaceId: string }> = [];
+    const dashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-root",
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      directoryComplete: true,
+      truncated: true,
+      membersTotal: 1,
+      otherAgentsTotal: 0,
+      members: [
+        {
+          agentId: "agent-live",
+          roleId: "frontend",
+          roleKind: "worker",
+          parentAgentId: "cmd-root",
+          taskId: "task-2",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-live-dir",
+          navigable: true,
+        },
+      ],
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    };
+
+    const board = makeBoard({
+      runId: "run-1",
+      generation: 1,
+      status: "active",
+      revision: 5,
+      tasks: [
+        makeTask({ taskId: "task-1", ownerAgentId: "agent-removed" }),
+        makeTask({ taskId: "task-2", ownerAgentId: "agent-live" }),
+      ],
+      fileClaims: [
+        {
+          path: "src/removed.ts",
+          ownerAgentId: "agent-removed",
+          ownerRoleId: "backend",
+          taskId: "task-1",
+          workspaceId: "ws-1",
+          isolation: "inherit",
+          claimedAtMs: 1_000,
+        },
+        {
+          path: "src/live.ts",
+          ownerAgentId: "agent-live",
+          ownerRoleId: "frontend",
+          taskId: "task-2",
+          workspaceId: "ws-stale-claim",
+          isolation: "worktree",
+          claimedAtMs: 1_000,
+        },
+      ],
+      contracts: [],
+      recentMessages: [],
+      brief: null,
+    });
+
+    dashHarness.mountedKeysInRender = new Set();
+    const tree = expandDashTree(
+      createDashVNode(collaborationModule.SwarmCollaborationView, {
+        board,
+        currentWorkspaceId: "ws-1",
+        agentLabelById: new Map([
+          ["agent-removed", "Removed Backend"],
+          ["agent-live", "Live Frontend"],
+        ]),
+        dashboard,
+        directoryRevoked: false,
+        navigation: {
+          openAgent: (opts: { agentId: string }) => {
+            openAgentCalls.push(opts);
+          },
+          openWorkspace: (opts: { workspaceId: string }) => {
+            openWorkspaceCalls.push(opts);
+          },
+        },
+        theme: createTestTheme(),
+      }),
+      "collab-root",
+      {},
+    );
+
+    // 1. Removed owner MUST render as static View (NOT Pressable, NO accessibilityRole="button")
+    const staticOwnerNode = findNodeByTestId(
+      tree,
+      "swarm-claim-owner-static-task-1-src/removed.ts",
+    );
+    assert.ok(
+      staticOwnerNode,
+      "missing v1 directory claim owner must render static non-interactive badge",
+    );
+    assert.equal(staticOwnerNode.type, "View");
+    assert.notEqual(staticOwnerNode.props.accessibilityRole, "button");
+    assert.equal(
+      findNodeByTestId(tree, "swarm-claim-owner-link-task-1-src/removed.ts"),
+      null,
+    );
+    const pressablesForRemoved = collectNodesByPredicate(
+      staticOwnerNode,
+      (n) => n.type === "Pressable",
+    );
+    assert.equal(pressablesForRemoved.length, 0);
+    assert.equal(openAgentCalls.length, 0);
+
+    // 2. Live navigable owner renders Pressable and invokes openAgent({ agentId: "agent-live" })
+    const liveOwnerNode = findNodeByTestId(
+      tree,
+      "swarm-claim-owner-link-task-2-src/live.ts",
+    );
+    assert.ok(liveOwnerNode, "live v1 directory claim owner should render Pressable");
+    assert.equal(liveOwnerNode.type, "Pressable");
+    assert.equal(liveOwnerNode.props.accessibilityRole, "button");
+    (liveOwnerNode.props.onPress as () => void)();
+    assert.deepEqual(openAgentCalls, [{ agentId: "agent-live" }]);
+
+    // 3. Cross-workspace openWorkspace fallback uses v1 directory workspaceId ("ws-live-dir"), NOT stale claim.workspaceId ("ws-stale-claim")
+    dashHarness.instances.clear();
+    dashHarness.mountedKeysInRender = new Set();
+    const fallbackTree = expandDashTree(
+      createDashVNode(collaborationModule.SwarmCollaborationView, {
+        board,
+        currentWorkspaceId: "ws-1",
+        agentLabelById: new Map([
+          ["agent-removed", "Removed Backend"],
+          ["agent-live", "Live Frontend"],
+        ]),
+        dashboard,
+        directoryRevoked: false,
+        navigation: {
+          openWorkspace: (opts: { workspaceId: string }) => {
+            openWorkspaceCalls.push(opts);
+          },
+        },
+        theme: createTestTheme(),
+      }),
+      "collab-fallback-root",
+      {},
+    );
+    const fallbackLiveNode = findNodeByTestId(
+      fallbackTree,
+      "swarm-claim-owner-link-task-2-src/live.ts",
+    );
+    assert.ok(fallbackLiveNode);
+    (fallbackLiveNode.props.onPress as () => void)();
+    assert.deepEqual(openWorkspaceCalls, [{ workspaceId: "ws-live-dir" }]);
+  });
+
+  it("R3-2-P2-1: SwarmDashboardPanel synchronously unregisters scope A from shared presence registry during commit-phase useLayoutEffect BEFORE passive useEffect runs on scope switch and unmount", async () => {
+    dashHarness.instances.clear();
+    dashHarness.unmountedKeys.clear();
+    dashHarness.tabStateStore.clear();
+    dashHarness.windowDimensions = { width: 1200, height: 800 };
+
+    const presenceRegistry = createSwarmDashboardPresenceRegistry();
+    const pendingMeasurements: Array<
+      (x: number, y: number, w: number, h: number) => void
+    > = [];
+    let measureMode: "immediate" | "pending" = "immediate";
+
+    const rootViewMock = {
+      measureInWindow(
+        cb: (x: number, y: number, w: number, h: number) => void,
+      ) {
+        if (measureMode === "immediate") {
+          cb(600, 40, 520, 760);
+        } else {
+          pendingMeasurements.push(cb);
+        }
+      },
+    };
+
+    const transport: SwarmActivityTransport = {
+      async getBoardDetail() {
+        return { ok: true, found: false, board: null, dashboard: null };
+      },
+      async getEvents() {
+        return {
+          ok: true,
+          runId: "r",
+          generation: 1,
+          revision: 0,
+          eventSeq: 0,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 0,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges() {
+        return {
+          ok: true,
+          runId: "r",
+          generation: 1,
+          revision: 0,
+          eventSeq: 0,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 0,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: [],
+        };
+      },
+      subscribeUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    };
+
+    dashHarness.rpcHandler = async (_def, input) => {
+      const ws = (input as { workspaceId?: string })?.workspaceId;
+      const cmdId = ws === "ws-A" ? "cmd-A" : "cmd-B";
+      return {
+        workspaceId: ws ?? "ws-A",
+        activeCommanderId: cmdId,
+        dashboardVersion: 1,
+        agents: [
+          {
+            agentId: cmdId,
+            role: "commander",
+            swarmRootCommanderId: cmdId,
+          },
+        ],
+      };
+    };
+
+    let currentProps: Record<string, unknown> = {
+      workspaceId: "ws-A",
+      params: { agentId: "cmd-A", rootCommanderId: "cmd-A" },
+      revision: 0,
+      tab: { id: "tab-1" },
+      theme: createTestTheme(),
+      host: { id: "host-1" },
+      layout: { compact: false },
+      navigation: {},
+      transport,
+      presenceRegistry,
+    };
+
+    const renderPanel = (props: Record<string, unknown>) => {
+      const prevMounted = new Set(dashHarness.instances.keys());
+      dashHarness.mountedKeysInRender = new Set();
+      const tree = expandDashTree(
+        createDashVNode(dashboardModule.SwarmDashboardPanel, props),
+        "dash-root",
+        {
+          onRootViewRef: (refObj) => {
+            refObj.current = rootViewMock;
+          },
+        },
+      );
+      for (const key of prevMounted) {
+        if (!dashHarness.mountedKeysInRender.has(key)) {
+          dashHarness.unmountedKeys.add(key);
+        }
+      }
+      return tree;
+    };
+
+    // 1. Mount scope A -> commit layout effects + passive effects -> A registered at x=600
+    renderPanel(currentProps);
+    flushDashLayoutEffects();
+    flushDashPassiveEffects();
+    await flushDashMicrotasks();
+    assert.equal(presenceRegistry.getWorkspaceEntries("ws-A").length, 1);
+    assert.equal(presenceRegistry.getWorkspaceEntries("ws-A")[0]?.rect?.x, 600);
+    assert.equal(
+      presenceRegistry.getWorkspaceEntries("ws-A")[0]?.rootCommanderId,
+      "cmd-A",
+    );
+
+    // 2. Switch to scope B (with B's measureInWindow pending, NOT completed yet).
+    //    Flush ONLY commit-phase useLayoutEffect — do NOT flush passive useEffect!
+    measureMode = "pending";
+    currentProps = {
+      ...currentProps,
+      workspaceId: "ws-B",
+      params: { agentId: "cmd-B", rootCommanderId: "cmd-B" },
+    };
+    renderPanel(currentProps);
+    flushDashLayoutEffects();
+
+    // CRITICAL ASSERTION (R3-2-P2-1): BEFORE passive useEffect runs, scope A's
+    // stale entry MUST already be unregistered and NOT visible under A or B!
+    assert.equal(
+      presenceRegistry.getWorkspaceEntries("ws-A").length,
+      0,
+      "scope A presence entry must be synchronously unregistered during commit useLayoutEffect before passive effects run",
+    );
+    assert.equal(
+      presenceRegistry.getWorkspaceEntries("ws-B").length,
+      0,
+      "scope B must not inherit scope A's cached rect before B finishes measuring",
+    );
+
+    // Now flush passive effects and complete B's measurement -> B registers at x=120
+    flushDashPassiveEffects();
+    await flushDashMicrotasks();
+    assert.ok(pendingMeasurements.length >= 1);
+    pendingMeasurements[pendingMeasurements.length - 1]!(120, 40, 520, 760);
+    assert.equal(presenceRegistry.getWorkspaceEntries("ws-B").length, 1);
+    assert.equal(presenceRegistry.getWorkspaceEntries("ws-B")[0]?.rect?.x, 120);
+
+    // 3. Unmount: flush ONLY commit-phase layout cleanups -> B unregistered BEFORE passive effects!
+    for (const key of dashHarness.instances.keys()) {
+      dashHarness.unmountedKeys.add(key);
+    }
+    flushDashLayoutEffects();
+    assert.equal(
+      presenceRegistry.getWorkspaceEntries("ws-B").length,
+      0,
+      "unmount must synchronously unregister presence entry in commit-phase useLayoutEffect before passive effects",
+    );
+    flushDashPassiveEffects();
+  });
+
+  it("R3-2-P2-2: narrow Overview contract deep-link scrolls outer ScrollView to exact summed Y offset once collaboration and contract card layouts report", async () => {
+    dashHarness.instances.clear();
+    dashHarness.unmountedKeys.clear();
+    dashHarness.tabStateStore.clear();
+    dashHarness.windowDimensions = { width: 420, height: 780 };
+
+    const scrollCalls: Array<{ y: number; animated?: boolean }> = [];
+    const scrollViewMock = {
+      scrollTo(opts: { y: number; animated?: boolean }) {
+        scrollCalls.push(opts);
+      },
+    };
+
+    const board = makeBoard({
+      runId: "run-narrow",
+      generation: 1,
+      status: "active",
+      revision: 3,
+      eventSeq: 3,
+      tasks: [
+        makeTask({ taskId: "task-1", title: "Task 1", status: "in_progress" }),
+        makeTask({ taskId: "task-2", title: "Task 2", status: "in_progress" }),
+        makeTask({ taskId: "task-3", title: "Task 3", status: "pending" }),
+      ],
+      contracts: [
+        {
+          contractKey: "auth-api",
+          version: 1,
+          status: "accepted",
+          breaking: false,
+          summary: "Auth v1",
+          taskId: "task-1",
+          updatedAtMs: 1_000,
+        },
+        {
+          contractKey: "payments-api",
+          version: 2,
+          status: "proposed",
+          breaking: true,
+          summary: "Payments v2",
+          taskId: "task-2",
+          updatedAtMs: 2_000,
+        },
+      ],
+      fileClaims: [],
+      recentMessages: [],
+      brief: null,
+    });
+
+    const dashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-narrow",
+      runId: "run-narrow",
+      generation: 1,
+      revision: 3,
+      directoryComplete: true,
+      truncated: false,
+      membersTotal: 1,
+      otherAgentsTotal: 0,
+      members: [
+        {
+          agentId: "cmd-narrow",
+          roleId: "commander",
+          roleKind: "commander",
+          parentAgentId: null,
+          taskId: null,
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-narrow",
+          navigable: true,
+        },
+      ],
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    };
+
+    const transport: SwarmActivityTransport = {
+      async getBoardDetail() {
+        return { ok: true, found: true, board, dashboard };
+      },
+      async getEvents() {
+        return {
+          ok: true,
+          runId: "run-narrow",
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 3,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges() {
+        return {
+          ok: true,
+          runId: "run-narrow",
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 3,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: [],
+        };
+      },
+      subscribeUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+      subscribeDirectoryUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    };
+
+    dashHarness.rpcHandler = async () => ({
+      workspaceId: "ws-narrow",
+      activeCommanderId: "cmd-narrow",
+      dashboardVersion: 1,
+      agents: [
+        {
+          agentId: "cmd-narrow",
+          role: "commander",
+          swarmRootCommanderId: "cmd-narrow",
+        },
+      ],
+    });
+
+    // Start on the Board tab, then arrive via contract deep-link to Overview -> Collaboration
+    dashHarness.tabStateStore.set("tab-1", {
+      version: 2,
+      activeTab: "board",
+      sideRailTab: "activity",
+      taskFilter: "all",
+      doneExpanded: false,
+    });
+
+    const props: Record<string, unknown> = {
+      workspaceId: "ws-narrow",
+      params: {
+        agentId: "cmd-narrow",
+        rootCommanderId: "cmd-narrow",
+        contractKey: "payments-api",
+        contractVersion: 2,
+      },
+      revision: 1,
+      tab: { id: "tab-1" },
+      theme: createTestTheme(),
+      host: { id: "host-1" },
+      layout: { compact: true },
+      navigation: {},
+      transport,
+    };
+
+    let latestTree: DashVChild = null;
+    const renderAndFlush = async () => {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const prevMounted = new Set(dashHarness.instances.keys());
+        dashHarness.mountedKeysInRender = new Set();
+        latestTree = expandDashTree(
+          createDashVNode(dashboardModule.SwarmDashboardPanel, props),
+          "dash-narrow-root",
+          {
+            onScrollViewRef: (refObj) => {
+              refObj.current = scrollViewMock;
+            },
+          },
+        );
+        for (const key of prevMounted) {
+          if (!dashHarness.mountedKeysInRender.has(key)) {
+            dashHarness.unmountedKeys.add(key);
+          }
+        }
+        flushDashLayoutEffects();
+        flushDashPassiveEffects();
+        await flushDashMicrotasks();
+      }
+    };
+
+    await renderAndFlush();
+
+    // Verify retarget switched to Overview + Collaboration and mounted the target contract card
+    const narrowContainer = findNodeByTestId(
+      latestTree,
+      "swarm-overview-narrow-container",
+    );
+    const sidePanels = findNodeByTestId(
+      latestTree,
+      "swarm-overview-side-panels",
+    );
+    const collabWrap = findNodeByTestId(
+      latestTree,
+      "swarm-overview-collaboration-wrap",
+    );
+    const contractsSection = findNodeByTestId(
+      latestTree,
+      "swarm-collaboration-contracts-section",
+    );
+    const contractsList = findNodeByTestId(
+      latestTree,
+      "swarm-collaboration-contracts-list",
+    );
+    const targetCard = findNodeByTestId(
+      latestTree,
+      "swarm-contract-card-payments-api-v2",
+    );
+
+    assert.ok(narrowContainer, "narrow Overview container must be mounted");
+    assert.ok(sidePanels, "Overview side panels must be mounted");
+    assert.ok(collabWrap, "Collaboration wrapper must be mounted");
+    assert.ok(contractsSection, "Contracts section must be mounted");
+    assert.ok(contractsList, "Contracts list must be mounted");
+    assert.ok(targetCard, "Target contract card payments-api v2 must be mounted");
+    assert.equal(
+      scrollCalls.length,
+      0,
+      "scroll must wait until all required layout offsets are reported",
+    );
+
+    // Fire layouts out of order (child card BEFORE parent containers!) to verify order-independence
+    (targetCard.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 96 } },
+    });
+    (contractsList.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 28 } },
+    });
+    (contractsSection.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 130 } },
+    });
+    (collabWrap.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 44 } },
+    });
+    (sidePanels.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 540 } },
+    });
+    assert.equal(
+      scrollCalls.length,
+      0,
+      "still waiting for narrow Overview container offset",
+    );
+
+    // Final container reports layout -> outer ScrollView scrolls to exact summed Y offset!
+    (narrowContainer.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 120 } },
+    });
+
+    const expectedY = 120 + 540 + 44 + 130 + 28 + 96 - 16;
+    assert.deepEqual(scrollCalls, [{ y: expectedY, animated: true }]);
+
+    // Subsequent layout jitter after consumption does NOT scroll again
+    (narrowContainer.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 124 } },
+    });
+    assert.equal(scrollCalls.length, 1);
+
+    // Clean unmount
+    for (const key of dashHarness.instances.keys()) {
+      dashHarness.unmountedKeys.add(key);
+    }
+    flushDashLayoutEffects();
+    flushDashPassiveEffects();
+  });
+});
+
+describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
+  it("R4-2-P1-2: SwarmCollaborationView fails closed (static label, 0 openAgent) on v1 server when dashboard is null, and keeps legacy fallback when isLegacyServer=true", () => {
+    dashHarness.instances.clear();
+    dashHarness.unmountedKeys.clear();
+    dashHarness.onUpdate = null;
+
+    const board = makeBoard({
+      runId: "run-null-dash",
+      generation: 1,
+      status: "active",
+      revision: 3,
+      tasks: [makeTask({ taskId: "task-1", ownerAgentId: "agent-claimant" })],
+      fileClaims: [
+        {
+          path: "src/api.ts",
+          ownerAgentId: "agent-claimant",
+          ownerRoleId: "backend",
+          taskId: "task-1",
+          workspaceId: "ws-1",
+          isolation: "inherit",
+          claimedAtMs: 1_000,
+        },
+      ],
+      contracts: [],
+      recentMessages: [],
+      brief: null,
+    });
+
+    // 1. v1 server (isLegacyServer: false) with dashboard: null -> static label, 0 openAgent
+    const v1OpenCalls: Array<{ agentId: string }> = [];
+    const v1Tree = expandDashTree(
+      createDashVNode(collaborationModule.SwarmCollaborationView, {
+        board,
+        currentWorkspaceId: "ws-1",
+        agentLabelById: new Map([["agent-claimant", "Backend Agent"]]),
+        agentDisplayPartsById: new Map(),
+        dashboard: null,
+        directoryRevoked: false,
+        isLegacyServer: false,
+        navigation: {
+          openAgent: (arg: { agentId: string }) => v1OpenCalls.push(arg),
+          openWorkspace: () => {},
+        },
+        theme: createTestTheme(),
+      }),
+      "collab-r4-v1",
+      {},
+    );
+
+    const v1StaticNode = findNodeByTestId(
+      v1Tree,
+      "swarm-claim-owner-static-task-1-src/api.ts",
+    );
+    const v1LinkNode = findNodeByTestId(
+      v1Tree,
+      "swarm-claim-owner-link-task-1-src/api.ts",
+    );
+    assert.ok(
+      v1StaticNode,
+      "v1 server with dashboard=null must render claim owner as static View",
+    );
+    assert.equal(v1StaticNode.type, "View");
+    assert.equal(
+      v1LinkNode,
+      null,
+      "v1 server with dashboard=null must NOT render clickable Pressable link",
+    );
+    assert.equal(v1OpenCalls.length, 0);
+
+    // 2. Legacy server (isLegacyServer: true) with dashboard: null -> clickable link works
+    const legacyOpenCalls: Array<{ agentId: string }> = [];
+    const legacyTree = expandDashTree(
+      createDashVNode(collaborationModule.SwarmCollaborationView, {
+        board,
+        currentWorkspaceId: "ws-1",
+        agentLabelById: new Map([["agent-claimant", "Backend Agent"]]),
+        agentDisplayPartsById: new Map(),
+        dashboard: null,
+        directoryRevoked: false,
+        isLegacyServer: true,
+        navigation: {
+          openAgent: (arg: { agentId: string }) => legacyOpenCalls.push(arg),
+          openWorkspace: () => {},
+        },
+        theme: createTestTheme(),
+      }),
+      "collab-r4-legacy",
+      {},
+    );
+
+    const legacyLinkNode = findNodeByTestId(
+      legacyTree,
+      "swarm-claim-owner-link-task-1-src/api.ts",
+    );
+    assert.ok(
+      legacyLinkNode,
+      "legacy server with dashboard=null must keep clickable claim owner link",
+    );
+    assert.equal(legacyLinkNode.type, "Pressable");
+    (legacyLinkNode.props.onPress as () => void)();
+    assert.deepEqual(legacyOpenCalls, [{ agentId: "agent-claimant" }]);
+  });
+
+  it("R4-2-P2-1: leaving Overview or Collaboration cancels pending contract scroll (0 scrollTo on return), while fresh Board -> Contract jump still scrolls accurately to Y=942", async () => {
+    dashHarness.instances.clear();
+    dashHarness.unmountedKeys.clear();
+    dashHarness.tabStateStore.clear();
+    dashHarness.onUpdate = null;
+    dashHarness.windowDimensions = { width: 640, height: 900 };
+
+    const scrollCalls: Array<{ y: number; animated?: boolean }> = [];
+    const scrollViewMock = {
+      scrollTo(opts: { y: number; animated?: boolean }) {
+        scrollCalls.push(opts);
+      },
+    };
+
+    const board = makeBoard({
+      runId: "run-p2-1",
+      generation: 1,
+      status: "active",
+      revision: 3,
+      tasks: [makeTask({ taskId: "task-1", ownerAgentId: "cmd-p2-1" })],
+      fileClaims: [],
+      contracts: [
+        {
+          contractKey: "payments-api",
+          version: 2,
+          status: "proposed",
+          breaking: true,
+          summary: "Payments v2",
+          taskId: "task-1",
+          updatedAtMs: 2_000,
+        },
+      ],
+      recentMessages: [],
+      brief: null,
+    });
+
+    const dashboard: SwarmDashboardProjectionV1 = {
+      version: 1,
+      rootCommanderId: "cmd-p2-1",
+      runId: "run-p2-1",
+      generation: 1,
+      revision: 3,
+      directoryComplete: true,
+      truncated: false,
+      membersTotal: 1,
+      otherAgentsTotal: 0,
+      members: [
+        {
+          agentId: "cmd-p2-1",
+          roleId: "commander",
+          roleKind: "commander",
+          parentAgentId: null,
+          taskId: null,
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-p2-1",
+          navigable: true,
+        },
+      ],
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    };
+
+    const transport: SwarmActivityTransport = {
+      async getBoardDetail() {
+        return { ok: true, found: true, board, dashboard };
+      },
+      async getEvents() {
+        return {
+          ok: true,
+          runId: "run-p2-1",
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 3,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges() {
+        return {
+          ok: true,
+          runId: "run-p2-1",
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 3,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: [],
+        };
+      },
+      subscribeUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+      subscribeDirectoryUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    };
+
+    dashHarness.rpcHandler = async () => ({
+      workspaceId: "ws-p2-1",
+      activeCommanderId: "cmd-p2-1",
+      dashboardVersion: 1,
+      agents: [
+        {
+          agentId: "cmd-p2-1",
+          role: "commander",
+          swarmRootCommanderId: "cmd-p2-1",
+        },
+      ],
+    });
+
+    dashHarness.tabStateStore.set("tab-1", {
+      version: 2,
+      activeTab: "overview",
+      sideRailTab: "collaboration",
+      taskFilter: "all",
+      doneExpanded: false,
+    });
+
+    const props: Record<string, unknown> = {
+      workspaceId: "ws-p2-1",
+      params: {
+        agentId: "cmd-p2-1",
+        rootCommanderId: "cmd-p2-1",
+        contractKey: "payments-api",
+        contractVersion: 2,
+      },
+      revision: 1,
+      tab: { id: "tab-1" },
+      theme: createTestTheme(),
+      host: { id: "host-1" },
+      layout: { compact: true },
+      navigation: {},
+      transport,
+    };
+
+    let latestTree: DashVChild = null;
+    const renderAndFlush = async () => {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const prevMounted = new Set(dashHarness.instances.keys());
+        dashHarness.mountedKeysInRender = new Set();
+        latestTree = expandDashTree(
+          createDashVNode(dashboardModule.SwarmDashboardPanel, props),
+          "dash-p2-1-root",
+          {
+            onScrollViewRef: (refObj) => {
+              refObj.current = scrollViewMock;
+            },
+          },
+        );
+        for (const key of prevMounted) {
+          if (!dashHarness.mountedKeysInRender.has(key)) {
+            dashHarness.unmountedKeys.add(key);
+          }
+        }
+        flushDashLayoutEffects();
+        flushDashPassiveEffects();
+        await flushDashMicrotasks();
+      }
+    };
+
+    const fireAllContractLayouts = (tree: DashVChild) => {
+      const narrow = findNodeByTestId(tree, "swarm-overview-narrow-container");
+      const side = findNodeByTestId(tree, "swarm-overview-side-panels");
+      const collab = findNodeByTestId(tree, "swarm-overview-collaboration-wrap");
+      const section = findNodeByTestId(
+        tree,
+        "swarm-collaboration-contracts-section",
+      );
+      const list = findNodeByTestId(tree, "swarm-collaboration-contracts-list");
+      const card = findNodeByTestId(tree, "swarm-contract-card-payments-api-v2");
+      assert.ok(narrow && side && collab && section && list && card);
+      (card.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+        nativeEvent: { layout: { y: 96 } },
+      });
+      (list.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+        nativeEvent: { layout: { y: 28 } },
+      });
+      (section.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+        nativeEvent: { layout: { y: 130 } },
+      });
+      (collab.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+        nativeEvent: { layout: { y: 44 } },
+      });
+      (side.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+        nativeEvent: { layout: { y: 540 } },
+      });
+      (narrow.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+        nativeEvent: { layout: { y: 120 } },
+      });
+    };
+
+    const findTabPressableByKey = (
+      node: DashVChild,
+      targetKey: string,
+    ): DashVNode | null => {
+      if (!node || typeof node !== "object") return null;
+      if (node.type === "Pressable" && node.props.key === targetKey) {
+        return node;
+      }
+      for (const child of node.children) {
+        const hit = findTabPressableByKey(child, targetKey);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const findTabPressableContainingText = (
+      node: DashVChild,
+      needle: string,
+    ): DashVNode | null => {
+      const collectText = (n: DashVChild): string => {
+        if (typeof n === "string" || typeof n === "number") return String(n);
+        if (!n || typeof n !== "object") return "";
+        return n.children.map(collectText).join("");
+      };
+      if (!node || typeof node !== "object") return null;
+      if (
+        node.type === "Pressable" &&
+        node.props.accessibilityRole === "tab" &&
+        collectText(node).includes(needle)
+      ) {
+        return node;
+      }
+      for (const child of node.children) {
+        const hit = findTabPressableContainingText(child, needle);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    // 1. Deep-link arms pending contract scroll; BEFORE layouts arrive, user clicks Graph tab
+    await renderAndFlush();
+    assert.equal(scrollCalls.length, 0);
+
+    const graphTabBtn = findTabPressableByKey(latestTree, "tab-graph");
+    assert.ok(graphTabBtn, "Graph tab button must be rendered");
+    (graphTabBtn.props.onPress as () => void)();
+    await renderAndFlush();
+
+    // User clicks back to Overview and all layouts arrive -> pending scroll was cancelled -> 0 scrollTo!
+    const overviewTabBtn = findTabPressableByKey(latestTree, "tab-overview");
+    assert.ok(overviewTabBtn, "Overview tab button must be rendered");
+    (overviewTabBtn.props.onPress as () => void)();
+    await renderAndFlush();
+    fireAllContractLayouts(latestTree);
+    assert.equal(
+      scrollCalls.length,
+      0,
+      "switching away to Graph before measurement must cancel pending contract scroll",
+    );
+
+    // 2. Also verify switching away from collaboration sub-tab to Activity BEFORE measurement cancels pending scroll
+    // Reset Overview layout measurements by toggling via Graph -> Overview (simulating fresh unmeasured mount)
+    (findTabPressableByKey(latestTree, "tab-graph")!.props.onPress as () => void)();
+    await renderAndFlush();
+    (findTabPressableByKey(latestTree, "tab-overview")!.props.onPress as () => void)();
+    await renderAndFlush();
+
+    props.revision = 2;
+    await renderAndFlush();
+    assert.equal(scrollCalls.length, 0, "must wait for layouts before scrolling");
+    const activityTabBtn = findTabPressableContainingText(
+      latestTree,
+      "dashboard.tabActivity",
+    );
+    assert.ok(activityTabBtn, "Activity segment tab button must be rendered");
+    (activityTabBtn.props.onPress as () => void)();
+    await renderAndFlush();
+
+    const collabTabBtn = findTabPressableContainingText(
+      latestTree,
+      "dashboard.tabCollaboration",
+    );
+    assert.ok(collabTabBtn, "Collaboration segment tab button must be rendered");
+    (collabTabBtn.props.onPress as () => void)();
+    await renderAndFlush();
+    fireAllContractLayouts(latestTree);
+    assert.equal(
+      scrollCalls.length,
+      0,
+      "switching sideRailTab away from collaboration before measurement must cancel pending contract scroll",
+    );
+
+    // 3. Jumping into Overview + Collaboration from Board still executes scrollTo({ y: 942 })
+    const boardTabBtn = findTabPressableByKey(latestTree, "tab-board");
+    assert.ok(boardTabBtn, "Board tab button must be rendered");
+    (boardTabBtn.props.onPress as () => void)();
+    await renderAndFlush();
+
+    props.revision = 3;
+    await renderAndFlush();
+    fireAllContractLayouts(latestTree);
+    assert.deepEqual(scrollCalls, [{ y: 942, animated: true }]);
+
+    for (const key of dashHarness.instances.keys()) {
+      dashHarness.unmountedKeys.add(key);
+    }
+    flushDashLayoutEffects();
+    flushDashPassiveEffects();
+  });
+
+  it("R4-2-P2-2: switching Run A -> Run B with identical dimensions remounts scope-keyed Overview measurement subtree, discards stale Run A onLayout, and accurately scrolls Run B contract deep-link", async () => {
+    dashHarness.instances.clear();
+    dashHarness.unmountedKeys.clear();
+    dashHarness.tabStateStore.clear();
+    dashHarness.onUpdate = null;
+    dashHarness.windowDimensions = { width: 640, height: 900 };
+
+    const scrollCalls: Array<{ y: number; animated?: boolean }> = [];
+    const scrollViewMock = {
+      scrollTo(opts: { y: number; animated?: boolean }) {
+        scrollCalls.push(opts);
+      },
+    };
+
+    const makeRunFixture = (
+      runId: string,
+      wsId: string,
+      cmdId: string,
+      contractKey: string,
+      contractVersion: number,
+    ) => {
+      const board = makeBoard({
+        runId,
+        generation: 1,
+        status: "active",
+        revision: 3,
+        tasks: [makeTask({ taskId: `${runId}-t1`, ownerAgentId: cmdId })],
+        fileClaims: [],
+        contracts: [
+          {
+            contractKey,
+            version: contractVersion,
+            status: "proposed",
+            breaking: false,
+            summary: `${contractKey} v${contractVersion}`,
+            taskId: `${runId}-t1`,
+            updatedAtMs: 2_000,
+          },
+        ],
+        recentMessages: [],
+        brief: null,
+      });
+      const dashboard: SwarmDashboardProjectionV1 = {
+        version: 1,
+        rootCommanderId: cmdId,
+        runId,
+        generation: 1,
+        revision: 3,
+        directoryComplete: true,
+        truncated: false,
+        membersTotal: 1,
+        otherAgentsTotal: 0,
+        members: [
+          {
+            agentId: cmdId,
+            roleId: "commander",
+            roleKind: "commander",
+            parentAgentId: null,
+            taskId: null,
+            status: "running",
+            pendingWakeup: false,
+            agentWorkspaceId: wsId,
+            navigable: true,
+          },
+        ],
+        otherAgents: [],
+        messageRoutes: [],
+        graph: {
+          edges: [],
+          rootAnnouncementCount: 0,
+          retainedMessageCount: 0,
+          evictedThroughRevision: 0,
+          edgesTruncated: false,
+        },
+      };
+      return { board, dashboard };
+    };
+
+    const runA = makeRunFixture("run-a", "ws-a", "cmd-a", "payments-api", 2);
+    const runB = makeRunFixture("run-b", "ws-b", "cmd-b", "billing-api", 1);
+
+    const transport: SwarmActivityTransport = {
+      async getBoardDetail(input) {
+        const chosen = input.workspaceId === "ws-b" ? runB : runA;
+        return {
+          ok: true,
+          found: true,
+          board: chosen.board,
+          dashboard: chosen.dashboard,
+        };
+      },
+      async getEvents(input) {
+        const runId = input.workspaceId === "ws-b" ? "run-b" : "run-a";
+        return {
+          ok: true,
+          runId,
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 3,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges(input) {
+        const runId = input.workspaceId === "ws-b" ? "run-b" : "run-a";
+        return {
+          ok: true,
+          runId,
+          generation: 1,
+          revision: 3,
+          eventSeq: 3,
+          evictedThroughSeq: 0,
+          events: [],
+          nextAfterSeq: 3,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: [],
+        };
+      },
+      subscribeUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+      subscribeDirectoryUpdates() {
+        return Object.assign(() => {}, { ready: Promise.resolve() });
+      },
+    };
+
+    dashHarness.rpcHandler = async (_def, input) => {
+      const wsId = (input as { workspaceId?: string } | undefined)?.workspaceId ?? "ws-a";
+      const cmdId = wsId === "ws-b" ? "cmd-b" : "cmd-a";
+      return {
+        workspaceId: wsId,
+        activeCommanderId: cmdId,
+        dashboardVersion: 1,
+        agents: [
+          {
+            agentId: cmdId,
+            role: "commander",
+            swarmRootCommanderId: cmdId,
+          },
+        ],
+      };
+    };
+
+    dashHarness.tabStateStore.set("tab-1", {
+      version: 2,
+      activeTab: "overview",
+      sideRailTab: "collaboration",
+      taskFilter: "all",
+      doneExpanded: false,
+    });
+
+    const props: Record<string, unknown> = {
+      workspaceId: "ws-a",
+      params: {
+        agentId: "cmd-a",
+        rootCommanderId: "cmd-a",
+        contractKey: "payments-api",
+        contractVersion: 2,
+      },
+      revision: 1,
+      tab: { id: "tab-1" },
+      theme: createTestTheme(),
+      host: { id: "host-1" },
+      layout: { compact: true },
+      navigation: {},
+      transport,
+    };
+
+    let latestTree: DashVChild = null;
+    const renderAndFlush = async () => {
+      for (let pass = 0; pass < 4; pass += 1) {
+        const prevMounted = new Set(dashHarness.instances.keys());
+        dashHarness.mountedKeysInRender = new Set();
+        latestTree = expandDashTree(
+          createDashVNode(dashboardModule.SwarmDashboardPanel, props),
+          "dash-p2-2-root",
+          {
+            onScrollViewRef: (refObj) => {
+              refObj.current = scrollViewMock;
+            },
+          },
+        );
+        for (const key of prevMounted) {
+          if (!dashHarness.mountedKeysInRender.has(key)) {
+            dashHarness.unmountedKeys.add(key);
+          }
+        }
+        flushDashLayoutEffects();
+        flushDashPassiveEffects();
+        await flushDashMicrotasks();
+      }
+    };
+
+    // 1. Run A deep-link scrolls accurately
+    await renderAndFlush();
+    const narrowA = findNodeByTestId(latestTree, "swarm-overview-narrow-container");
+    const sideA = findNodeByTestId(latestTree, "swarm-overview-side-panels");
+    const collabA = findNodeByTestId(latestTree, "swarm-overview-collaboration-wrap");
+    const sectionA = findNodeByTestId(latestTree, "swarm-collaboration-contracts-section");
+    const listA = findNodeByTestId(latestTree, "swarm-collaboration-contracts-list");
+    const cardA = findNodeByTestId(latestTree, "swarm-contract-card-payments-api-v2");
+    assert.ok(narrowA && sideA && collabA && sectionA && listA && cardA);
+    const keyNarrowA = narrowA.props.key;
+    const keySideA = sideA.props.key;
+    const keyCollabA = collabA.props.key;
+
+    (cardA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 96 } },
+    });
+    (listA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 28 } },
+    });
+    (sectionA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 130 } },
+    });
+    (collabA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 44 } },
+    });
+    (sideA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 540 } },
+    });
+    (narrowA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 120 } },
+    });
+    assert.deepEqual(scrollCalls, [{ y: 942, animated: true }]);
+
+    // 2. Switch to Run B (identical dimensions!) with second contract deep-link
+    props.workspaceId = "ws-b";
+    props.params = {
+      agentId: "cmd-b",
+      rootCommanderId: "cmd-b",
+      contractKey: "billing-api",
+      contractVersion: 1,
+    };
+    props.revision = 2;
+    await renderAndFlush();
+
+    const narrowB = findNodeByTestId(latestTree, "swarm-overview-narrow-container");
+    const sideB = findNodeByTestId(latestTree, "swarm-overview-side-panels");
+    const collabB = findNodeByTestId(latestTree, "swarm-overview-collaboration-wrap");
+    const sectionB = findNodeByTestId(latestTree, "swarm-collaboration-contracts-section");
+    const listB = findNodeByTestId(latestTree, "swarm-collaboration-contracts-list");
+    const cardB = findNodeByTestId(latestTree, "swarm-contract-card-billing-api-v1");
+    assert.ok(narrowB && sideB && collabB && sectionB && listB && cardB);
+
+    // Keys MUST change with scopeKey so RN mounts fresh nodes and re-dispatches onLayout even with identical dimensions
+    assert.notEqual(narrowB.props.key, keyNarrowA);
+    assert.notEqual(sideB.props.key, keySideA);
+    assert.notEqual(collabB.props.key, keyCollabA);
+
+    // Late stale onLayout from Run A's unmounting nodes MUST be discarded
+    (narrowA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 9999 } },
+    });
+    (sideA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 9999 } },
+    });
+    (collabA.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 9999 } },
+    });
+    assert.equal(scrollCalls.length, 1, "stale Run A layouts must not trigger scroll");
+
+    // Fresh Run B nodes fire identical-dimension layouts -> Run B deep-link scrolls accurately!
+    (cardB.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 96 } },
+    });
+    (listB.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 28 } },
+    });
+    (sectionB.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 130 } },
+    });
+    (collabB.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 44 } },
+    });
+    (sideB.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 540 } },
+    });
+    (narrowB.props.onLayout as (e: { nativeEvent: { layout: { y: number } } }) => void)({
+      nativeEvent: { layout: { y: 120 } },
+    });
+
+    assert.deepEqual(scrollCalls, [
+      { y: 942, animated: true },
+      { y: 942, animated: true },
+    ]);
+
+    for (const key of dashHarness.instances.keys()) {
+      dashHarness.unmountedKeys.add(key);
+    }
+    flushDashLayoutEffects();
+    flushDashPassiveEffects();
   });
 });

@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.19.2 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.20.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -9,7 +9,8 @@ Paseo Team Manager v0.19.2 gives top-level and nested Commanders independent tea
 - **Automatic Commander instructions** — Enabled top-level and nested Commanders receive the workspace context, role limits, model parameters and shared `create_agent` instructions.
 - **Direct-edit boundary**: The default Commander policy forbids direct changes to project business source files. The Commander researches, plans, delegates, reviews diffs, validates tests, and reports results.
 - **Live roster and sync plans**: `team_get_roster` shows each role's model pool, dispatch capacity, and drift for the Commander's live children, including those in other worktrees.
-- **[True Swarm](#true-swarm)** — Plan batches across worktrees, claim files, review completed work and delegate from Leads to Helpers. Follow tasks and events in the full-width `/team dashboard`. Each Root manages up to 128 slots.
+- **[True Swarm](#true-swarm)** — Plan batches across worktrees, claim files, review completed work and delegate from Leads to Helpers. Each Root manages up to 128 slots. While Swarm is active, new members go through `team_swarm_plan` by default.
+- **[Swarm dashboard](#follow-a-run)** — Open `/team dashboard` to follow tasks, search messages, see which other sessions share the pool and trace communication between members.
 - **[Project teams and AI Planner](#project-teams-and-ai-planner)** — Review a shared team file or draft a team with an existing Paseo session, then save the roles you choose as a preset.
 - **Native Paseo collaboration** — The Commander uses Paseo's native `create_agent` and `send_agent_prompt` tools, with persistent subscriptions for completion reports and the native Subagents track.
 - **Role isolation and configuration fallback** — Role labels and metadata receive member-specific defaults for model, mode, thinking level, and provider options. Team members receive role instructions and, during a Swarm run, guidance for their assigned tasks.
@@ -53,7 +54,7 @@ For a single session, `team.session_state` refreshes the target and may read its
 
 Only a parent subscribes to its direct children. Attaching a child defaults to `subscribe=true`. Before reusing a child, call `subscribe_agent`. Sending a message leaves subscriptions unchanged. Dispatch a batch, end the turn and wait for Paseo to deliver final reports. Children may use `send_agent_prompt` for progress, blockers or questions. Avoid polling, reverse subscriptions and acknowledgement messages.
 
-Use the injected roster and `team_get_roster` for dispatch. Skip `list_profiles`. Build the title with `recommendedTitlePrefix` and pass only the supported creation fields to `create_agent`. The full roster template contains extra fields.
+Use the injected roster and `team_get_roster` for dispatch. Skip `list_profiles`. With Swarm active, [plan the batch](#plan-and-dispatch-a-batch) and use the returned creation parameters for any manual items. For regular dispatch outside Swarm, build the title with `recommendedTitlePrefix` and pass only the supported creation fields to `create_agent`. The full roster template contains extra fields.
 
 When calling `create_agent` or `update_agent`, omit unused optional fields such as `settings`, `settings.features`, `settings.modeId` and `labels`. Never send `null` for these fields. Paseo validates the call before the plugin's creation hook runs, so `"features": null` fails before the plugin can supply defaults.
 
@@ -227,7 +228,7 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.
 
 ## Settings migration
 
-v0.19.2 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly, including those without `swarmMode.fixedExpiresAt`. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
+v0.20.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly, including those without `swarmMode.fixedExpiresAt` or `swarmMode.enforceSwarmDispatch`. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Swarm-only dispatch defaults to on during an active window. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
 
 With Swarm off, opening a session adds zero Swarm tools or prompt text. A completed run can still have interrupted permission withdrawals (`retract` or `unacked`). Once settings are ready, the first available host context starts bounded background cleanup of those records. Plugin disposal stops the cleanup immediately. With cleanup complete and no run draining, Swarm has zero timers.
 
@@ -236,6 +237,18 @@ The v0.19.1 Commander prompt includes the idle subagent naming rule across all m
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
 v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only.
+
+### Offline rollback from v0.20 to v0.19.x
+
+Stop the host and back up the settings and Swarm data together. In the v0.20 checkout, run the helper on a copy of the parsed settings, either the values alone or the full `{ version: 9, values }` envelope.
+
+```ts
+import { downgradeTeamSettingsV020ToV019 } from "./shared/settings.ts"
+
+const settingsForV019 = downgradeTeamSettingsV020ToV019(settings)
+```
+
+Verify that only `swarmMode.enforceSwarmDispatch` was removed. The activation window, `autoDispatch`, `peerWake` and `fixedExpiresAt` carry over. Save the projected settings offline and start v0.19.x with the existing v1 run snapshots. The dashboard projection is read-only and built on demand. To restore v0.20, stop the host and restore the matching backup.
 
 ### Offline rollback from v0.19 to v0.18.x
 
@@ -307,7 +320,7 @@ Each role supports an integer `maxConcurrency` of 1–128. In preset order, the 
 
 Roster auto-match and fallback leave the permission mode unset. When the catalog is available, the plugin applies an explicit preset mode only if the selected model's provider supports it. Swarm checks whether a cross-provider launch can inherit unattended access when it dispatches the task.
 
-The create and open hooks wait for a valid settings snapshot and retain the last valid one through transient settings errors. The global team switch gates all injection. The create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. Unless a member explicitly opts out, it can inherit enablement from its direct Commander. Both the member prompt and session state choose the first valid preset from the member’s label, saved metadata, direct Commander (up to 500 ms even across workspaces), workspace and default. Desktop QA requires a host-confirmed turn, trusted role label or metadata and a live, enabled direct Commander. The tool checks the operator’s live assignment before and after reading the parent. Revoking permission still allows lease release.
+The create and open hooks wait for the initial settings read. The cache retains the last valid snapshot through transient errors for existing sessions and ordinary role prompts. The global team switch gates all injection. The create hook scopes policy by workspace ID so workspaces sharing a directory can have independent overrides. Creation defaults require explicit role metadata and an enabled scope. A supplied model must match a slot to receive its defaults. Unless a member explicitly opts out, it can inherit enablement from its direct Commander. Both the member prompt and session state choose the first valid preset from the member’s label, saved metadata, direct Commander (up to 500 ms even across workspaces), workspace and default. Desktop QA requires a host-confirmed turn, trusted role label or metadata and a live, enabled direct Commander. The tool checks the operator’s live assignment before and after reading the parent. Revoking permission still allows lease release.
 
 The host provider catalog caches up to 32 directory scopes and invalidates them when providers change. Automatic selection excludes `gemini-3.8-flash` and all Gemini Hydrogen versions, including `gemini-hydrogen` and `gemini-4-hydrogen`. Antigravity also excludes foreign models from automatic selection. An explicit pin remains valid while the host still offers that model. When a role has no resolved model, the Commander receives instructions to discover one through `list_providers` and `list_models`.
 
@@ -329,9 +342,21 @@ Outside Swarm mode, Commander instructions apply a soft limit of one concurrent 
 
 Open `/team settings` and select **Swarm** to set the capacity, provider scope, expiry and delegation depth for the host. Each Commander is the Root of an independent run. The Root and its Leads use one task board and one pool across worktrees. A nested Commander starts a separate pool.
 
-While Swarm is active, automatic member creation (`swarmMode.autoDispatch`) and peer wake-ups (`swarmMode.peerWake`) default to on, including for windows opened before the upgrade. You can turn either option off in the advanced settings. Each choice persists across activations. Changing a switch keeps the current expiry time. Both features stop when Swarm expires or you turn it off.
+**Enforce Swarm-only dispatch** (`swarmMode.enforceSwarmDispatch`) defaults to on while Swarm is active, including windows opened before the upgrade. The server's `agent.open.before` hook blocks direct `create_agent` calls from a team-enabled Commander or Lead with `SWARM_PLAN_REQUIRED`, even if the child has role or preset labels. Call `team_swarm_plan` first. The server creates automatic items. For manual items, use only the returned nonempty `dispatches` and keep each ticket intact. The server rejects forged, expired or replayed tickets.
 
-An existing v0.19.0 run can resume automatic dispatch with both settings omitted if the activation window, team configuration, capacity, provider selection, delegation depth and catalog version still match. Explicit changes to the dispatch policy can require renewed approval (`MODE_REAPPROVAL_REQUIRED`).
+You can still open a top-level human session, create an [explicit nested Commander](#nested-commanders-and-subscriptions), run background tasks or reuse an existing child with `send_agent_prompt`. A nested Commander applies the policy to its own team. To allow direct creation, turn off **Enforce Swarm-only dispatch** under the advanced Swarm options in Settings or the team panel.
+
+If a local parent lookup times out, the server checks the host directory. If it still cannot verify the parent or a Lead's ticket binding, it stops the launch with `SWARM_DISPATCH_VERIFICATION_UNAVAILABLE`. Retry after the host or run storage recovers.
+
+Paseo 0.22.x removes `paseo.parent-agent-id` for legacy `relationship: { kind: "detached" }` creation. A parentless request with a team role, preset or Swarm marker still needs authorization when enforcement applies to the workspace, directory or session. This includes a session that explicitly enables team mode and supplies `paseo-team-manager.presetId` in a disabled workspace. An explicit Commander may select a preset. A conflicting role, an unverified dispatch marker or a record of stripped dispatch fields overrides that exemption.
+
+The server checks quoted keys in both labels and metadata. For a new foreground session it injects Swarm tools and instructions only from a verified settings snapshot. If settings recover or change during the open hook, the server rechecks dispatch authorization before injection.
+
+A detached request with neither a parent ID nor team markers looks identical to a human top-level session in `agent.open.before`. Distinguishing those requests requires a trusted `callerAgentId` or `source` from the host.
+
+Automatic member creation (`swarmMode.autoDispatch`) and peer wake-ups (`swarmMode.peerWake`) also default to on. Turning off automatic creation selects manual tickets for planned tasks. Each switch persists across activations and keeps the current expiry time. All three features stop when Swarm expires or you turn it off.
+
+An existing v0.19.0 run can resume automatic dispatch with `autoDispatch` and `peerWake` omitted if the activation window, team configuration, capacity, provider selection, delegation depth and catalog version still match. Explicit changes to those two settings can require renewed approval (`MODE_REAPPROVAL_REQUIRED`).
 
 Set `swarmMode.maxDepth` to `1` for direct dispatch by the Root alone or `2` (default) for **Lead → Helper** delegation. The Root can set `allowLeadSpawn: true` on a depth-1 task. Its owner stays a `team-member` and can plan up to three concurrent depth-2 Helpers once it claims the task and the host confirms native `create_agent` access. Without that capability, ask the parent to dispatch. Helpers report to their Lead. Dispatch at depth 3 or deeper is forbidden.
 
@@ -463,13 +488,36 @@ Two Roots on the same host cannot claim overlapping paths in the same physical w
 
 #### Follow a run
 
-Open `/team` and expand **Tree / Tasks / Feed** (成员树 / 任务 / 动态) to inspect the hierarchy, task status and recent messages. Select a dependency to locate its task or an available owner to open the session, including in another worktree. Use `/team dashboard` for a full-width board, a collaboration view of contracts and file claims, and an activity feed. The left sidebar shows live workspace badges for running members, attention items and draining runs. The event-driven Watchdog shares one timer for the next deadline across all Roots, with zero continuous polling. It recognizes `waitingOn`, pending approvals and desktop locks so a Lead waiting on a Helper avoids a false stall warning.
+Open `/team dashboard` for the full-width, Antigravity-style Swarm dashboard introduced in v0.20.0. Its four tabs share the same live view of the selected Root.
+
+| Tab | What you can do |
+| --- | --- |
+| **Overview** | Review progress, dependencies and blockers, confirm or cancel a pending Brief, inspect contracts and file claims, and follow the activity feed. |
+| **Board** | Read up to 50 recent message cards with sender and recipients. Expand `+N` for more recipients. Search literal text or filter by kind, audience or participant. Follow a `#N` reference to a message, open its task and return to related messages. Private bodies stay hidden. |
+| **Members** | Find the Root, Leads, Workers and Helpers, including members awaiting their first claim. Check other active subagents in a separate list and open a verified session across worktrees. |
+| **Graph** | Trace the hierarchy and directed message counts in a pure React Native view. Opposite directions use separate lanes. Single-line labels and collision checks keep counts legible. Four size tiers allow 36, 60, 72 or 96 visible edges. Focus a member to inspect its connections or filter the Board. |
+
+Other active subagents (`otherAgents`) share the Root's [capacity pool](#capacity-and-provider-scope) and contribute to occupancy when running, initializing or awaiting wake-up. Only tasks on the board contribute to progress. Even before the first run, a verified Root with Swarm active can see these sessions and the authoritative pool totals update live.
+
+For a compact view, open `/team` and expand **Tree / Tasks / Feed** (成员树 / 任务 / 动态). Select a dependency to locate its task or an available owner to open the session. The left sidebar shows live workspace badges for running members, attention items and draining runs. The event-driven Watchdog shares one timer for the next deadline across all Roots, with zero continuous polling. It recognizes `waitingOn`, pending approvals and desktop locks so a Lead waiting on a Helper avoids a false stall warning.
 
 The visible panel subscribes to `team.swarm_updates` when team mode is enabled, a workspace is selected and Swarm is active or the board is active or draining. Each subscription and reconnect starts with a `sync` event carrying the board revision, journal cursor and current counts. A workspace subscription with no active Root receives `rootCommanderId: null` and zero counts. Expanding a missing board or refreshing it fetches `team.swarm_board_detail` on demand with `workspaceId` and `rootCommanderId`. Hiding the panel releases the subscription.
 
 The structured event journal uses its own sequence, independent of board revisions and chat messages. Call `team_swarm_board` with `action: "events"` to read visible events, optionally filtered by `taskId` or `kind`. Use `afterSeq` for updates or `beforeSeq` for older history. The journal retains up to 512 events within 192 KiB per Root. Refresh the board when `needsResync` is true.
 
-The board in `team.workspace_state` and `team.swarm_board_detail`, and updates from `team.swarm_changes`, include `agentTitles` for the sessions they reference. Each entry pairs an `agentId` with a single-line session title of up to 160 characters. The server checks the current directory, the verified host’s title cache and then the SDK within a shared 30 ms lookup budget. After checking the revision, replace the title map only for a complete board with `agentTitlesAuthoritative: true`. For a partial board or any incremental update, merge the returned titles and clear the IDs in `removedAgentTitleIds`. These IDs represent confirmed empty, invalid or sensitive titles. Keep the previous title when a lookup times out or fails.
+#### Dashboard protocol in v0.20.0
+
+When `team.workspace_state` advertises `dashboardVersion: 1`, the dashboard requests that version on `team.swarm_board_detail` and `team.swarm_changes`. It also subscribes to `team.swarm_directory_updates` for the workspace and Root. The subscription shares the workspace badge directory stream, so renames and membership changes refresh the view without continuous polling. Older servers receive the original board requests and use `team.swarm_updates` alone.
+
+The v0.20.0 server supports v0.19.1 and v0.19.2 clients. Both `team.workspace_state` and `team.preview_prompt` keep the strict `swarmMode` format and return the configured dispatch preference in the optional top-level `swarmEnforceDispatch` field. When clients omit `dashboardVersion`, `team.swarm_board_detail` and `team.swarm_changes` keep the legacy responses for active runs, missing runs and runs draining after expiry. The v0.19.0 decoder predates `swarmMode.fixedExpiresAt` and the board fields `agentTitles`, `removedAgentTitleIds` and `agentTitlesAuthoritative` introduced in v0.19.1. It rejects responses containing those fields.
+
+The workspace summary, V1 detail and V1 changes all redact directed messages, contracts and messages without a separate public summary.
+
+The optional `dashboard.otherAgentsActiveCount` counts each verified off-board session once if its status is `running` or `initializing`, or if `pendingWakeup: true`. The server counts these sessions before applying display limits. The graph includes only edges between displayed members. Message routes retain historical recipients.
+
+V1 detail returns `ok: true`, `found: false`, `board: null` and `dashboard.runId: null` for a verified empty run, with `authoritativeCapacity` and titles at the top level. A failed lookup returns `ok: false`. For a live run, join `dashboard.messageRoutes` to `recentMessages` by `messageId`. Graph counts cover up to 256 retained messages, so they can include messages outside the Board's 50-card window.
+
+V1 detail and change responses carry `agentTitles` at the top level. The workspace summary and legacy detail carry them inside the board. Each entry pairs an `agentId` with a single-line session title of up to 160 characters. The server checks the current directory, the verified host’s title cache and then the SDK within a shared 30 ms lookup budget. After checking the revision, replace the title map only for a complete board with `agentTitlesAuthoritative: true`. For a partial board or any incremental update, merge the returned titles and clear the IDs in `removedAgentTitleIds`. These IDs represent confirmed empty, invalid or sensitive titles. Keep the previous title when a lookup times out or fails.
 
 #### v0.19.1 client interfaces
 

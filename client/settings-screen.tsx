@@ -1670,6 +1670,7 @@ function ReadyTeamSettingsContent({
           effectivePreviewRoleId && resolvedSwarmState.active
             ? effectivePreviewSwarmRoleKind
             : null,
+        enforceSwarmDispatch: resolvedSwarmState.enforceSwarmDispatch,
       }),
     [
       resolvedSwarmState,
@@ -1750,6 +1751,8 @@ function ReadyTeamSettingsContent({
       return;
     }
     const expectedStateKey = swarmPreviewStateKey;
+    const expectedEnforceSwarmDispatch =
+      resolvedSwarmState.enforceSwarmDispatch;
     const expectedCatalogContextKey = catalogPreviewContextKey;
     const expectedCatalogVersion = catalogVersion;
     const requestedRoleId = effectivePreviewRoleId;
@@ -1810,6 +1813,7 @@ function ReadyTeamSettingsContent({
             acceptPreviewRpcResult({
               result,
               expectedStateKey,
+              expectedEnforceSwarmDispatch,
               expectedCatalogContextKey,
               currentCatalogFresh: liveCatalogFresh,
               expectedCatalogVersion: liveCatalogVersion,

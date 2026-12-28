@@ -1222,6 +1222,7 @@ export function createRenameSessionTool(
   sessionTitleWriter: SessionTitleWriter,
   getStatus: () => "loading" | "ready" | "invalid",
   turns = new SessionTitleTurns(),
+  onRenamed?: (paseo: HostPaseoApi, agentId: string, title: string, previousTitle: string | null) => void,
 ) {
   return defineAgentTool({
     name: "team_rename_session",
@@ -1300,6 +1301,8 @@ export function createRenameSessionTool(
         if (!matchesCommander(after, agent) || normalizeStoredSessionTitle(after.title) !== title) {
           return fail("write-unconfirmed", "无法确认新标题，未更新管理基准。");
         }
+        turn.renamed = true;
+        onRenamed?.(paseo, agent.id, title, titleBeforeProbe);
         try {
           const existing = parseManagedSessionTitle(latest.metadata, agent.id);
           const patch = managedSessionTitlePatch(agent.id, title, {
@@ -1310,7 +1313,6 @@ export function createRenameSessionTool(
         } catch {
           return fail("metadata-update-failed", "标题已更改，但无法更新管理基准。");
         }
-        turn.renamed = true;
         return success(true);
       }).catch(() => fail("session-unavailable", "无法核实当前指挥会话或完成改名。"));
     },

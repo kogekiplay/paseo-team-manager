@@ -218,6 +218,145 @@ test("an incomplete loading response serves ready providers and the next same-ep
   assert.equal(waits, 1);
 });
 
+test("an equivalent incomplete retry finishing after the reader's deadline preserves the tracked snapshot", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { paseo, notify } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const cwd = "/repo";
+  let reads = 0;
+  Object.assign(paseo.providers, {
+    snapshot: async () => {
+      const attempt = ++reads;
+      if (attempt === 2) await new Promise(resolve => setTimeout(resolve, 100));
+      return { generatedAt: `snapshot-${attempt}`, entries: [
+        { provider: "codex", status: "ready" },
+        { provider: "other", status: attempt < 3 ? "loading" : "ready" },
+      ] };
+    },
+  });
+  const initial = await cache.refresh(paseo, { cwd });
+  assert.equal(initial.incomplete, true);
+  const short = cache.ensureFreshDetailed(paseo, { cwd, timeoutMs: 50 });
+  t.mock.timers.tick(50);
+  const read = await short;
+  assert.equal(read.providers, initial.providers);
+  assert.equal(read.version, "0:1");
+
+  const retry = cache.refresh(paseo, { cwd });
+  t.mock.timers.tick(50);
+  const committed = await retry;
+  assert.equal(reads, 2);
+  assert.equal(read.fresh, true);
+  assert.equal(read.unchanged, true);
+  assert.equal(read.version, "0:1");
+  assert.equal(committed, initial);
+
+  const recovered = await cache.ensureFreshDetailed(paseo, { cwd });
+  assert.equal((await cache.refresh(paseo, { cwd })).incomplete, undefined);
+  assert.equal(recovered.providers[1].status, "ready");
+  assert.equal(recovered.version, "0:2");
+  assert.equal(read.unchanged, false);
+  notify();
+  assert.equal(recovered.fresh, false);
+  assert.equal(recovered.unchanged, false);
+  assert.equal(recovered.version, null);
+});
+
+test("repeated control timeouts keep the version until controls recover even if another provider is loading", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { paseo } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const controls = [{ type: "toggle", key: "plan", label: "Plan", defaultValue: true }];
+  let blocked = true;
+  Object.assign(paseo.providers, {
+    snapshot: async () => ({ generatedAt: "now", entries: [
+      { provider: "codex", status: "ready", models: [{ id: "main", label: "Main" }] },
+      { provider: "other", status: "loading" },
+    ] }),
+    listControls: async () => blocked ? new Promise<never>(() => {}) : { controls },
+  });
+  const first = cache.ensureFreshDetailed(paseo);
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(2500);
+  const partial = await first;
+  assert.equal(partial.providers[0].error, "Timed out loading provider controls.");
+  const short = cache.ensureFreshDetailed(paseo, { timeoutMs: 2000 });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(2000);
+  const read = await short;
+  const retry = cache.refreshDetailed(paseo);
+  t.mock.timers.tick(500);
+  assert.equal((await retry).version, "0:1");
+  assert.equal(read.providers, partial.providers);
+  assert.equal(read.fresh, true);
+  assert.equal(read.unchanged, true);
+
+  blocked = false;
+  const recovered = await cache.refreshDetailed(paseo);
+  assert.equal(recovered.version, "0:2");
+  assert.deepEqual(recovered.providers[0].controls, controls);
+  assert.equal(recovered.providers[1].status, "loading");
+  assert.equal(read.fresh, false);
+  assert.equal(read.unchanged, false);
+});
+
+test("partial catalogs advance on provider progress, model changes, force refresh and invalidation", async t => {
+  const { paseo, notify } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const provider = { provider: "codex", status: "loading", models: [{ id: "a", label: "A" }] };
+  const entries = [provider, { provider: "other", status: "loading" }];
+  Object.assign(paseo.providers, {
+    snapshot: async () => ({ generatedAt: "now", entries }),
+    listControls: async () => ({ controls: [] }),
+  });
+  const first = await cache.ensureFreshDetailed(paseo);
+  entries.reverse();
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:1");
+  provider.status = "ready";
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:2");
+  assert.equal(first.unchanged, false);
+  provider.models = [{ id: "b", label: "B" }];
+  const changed = await cache.refreshDetailed(paseo);
+  assert.equal(changed.version, "0:3");
+  assert.equal(changed.providers[1].models[0].id, "b");
+  assert.equal((await cache.refreshDetailed(paseo, { forceRefresh: true })).version, "0:4");
+  notify();
+  assert.equal((await cache.refreshDetailed(paseo)).version, "1:5");
+});
+
+test("a loading sibling cannot hide provider degradation, errors or same-length capability changes", async t => {
+  const { paseo } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const first = { provider: "codex", status: "ready", models: [{ id: "main", label: "Main" }], error: "" };
+  const control = { type: "toggle", key: "plan", label: "Plan", defaultValue: true };
+  Object.assign(paseo.providers, {
+    snapshot: async () => ({ generatedAt: "now", entries: [first, { provider: "other", status: "loading" }] }),
+    listControls: async () => ({ controls: [control] }),
+  });
+  const original = await cache.ensureFreshDetailed(paseo);
+  assert.equal(original.version, "0:1");
+  first.status = "error";
+  first.error = "offline";
+  const failed = await cache.refreshDetailed(paseo);
+  assert.equal(failed.version, "0:2");
+  assert.equal(original.unchanged, false);
+  assert.partialDeepStrictEqual(failed.providers, [{ status: "error", error: "offline" }, { status: "loading" }]);
+  first.error = "unavailable";
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:3");
+  first.status = "ready";
+  first.error = "";
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:4");
+  control.defaultValue = false;
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:5");
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:5");
+  first.status = "loading";
+  assert.equal((await cache.refreshDetailed(paseo)).version, "0:6");
+});
+
 test("disposal stops discovery without starting a fallback read or controls", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { paseo } = paseoFixture();

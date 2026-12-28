@@ -49,26 +49,34 @@ export function findMatchingExcludedDirectory(
   }) ?? null;
 }
 
-export function readLabelValue(labels: AgentContext["labels"], key: string): string | null {
-  if (!labels) return null;
-  const exact = labels[key];
-  const exactValue = typeof exact === "string" ? exact.trim() : "";
-  if (exactValue) return exactValue;
+// Some lazy MCP hosts persist the quoting around dotted keys in either map.
+export function normalizeLabelKey(raw: string): string {
+  let key = raw.trim();
+  while (key.length >= 2 && (key[0] === '"' || key[0] === "'") && key.at(-1) === key[0]) {
+    key = key.slice(1, -1);
+  }
+  return key;
+}
 
-  // Some lazy MCP hosts persist the quoting around dotted label keys.
-  for (const [label, value] of Object.entries(labels)) {
-    if (typeof value !== "string") continue;
-    let normalized = label.trim();
-    while (normalized.length >= 2) {
-      const quote = normalized[0];
-      if ((quote !== '"' && quote !== "'") || normalized[normalized.length - 1] !== quote) break;
-      normalized = normalized.slice(1, -1);
-    }
-    if (normalized !== key) continue;
-    const trimmedValue = value.trim();
-    if (trimmedValue) return trimmedValue;
+function readMetadataValue<T>(
+  source: AgentContext["metadata"], key: string, accepts: (value: unknown) => value is T,
+): T | null {
+  if (!source) return null;
+  const exact = source[key];
+  if (accepts(exact)) return exact;
+  for (const [raw, value] of Object.entries(source)) {
+    if (normalizeLabelKey(raw) === key && accepts(value)) return value;
   }
   return null;
+}
+
+export function readLabelValue(labels: AgentContext["metadata"], key: string): string | null {
+  const value = readMetadataValue(labels, key, (item): item is string => typeof item === "string" && !!item.trim());
+  return value?.trim() ?? null;
+}
+
+export function readTeamEnabled(metadata: AgentContext["metadata"]) {
+  return readMetadataValue(metadata, METADATA_KEYS.teamEnabled, value => typeof value === "boolean");
 }
 
 export function isSubagentLabels(labels: AgentContext["labels"]): boolean {
@@ -99,7 +107,7 @@ function normalizedString(value: unknown) {
 function roleSignal({ labels, metadata, title }: AgentContext): Pick<SessionIdentity, "roleId" | "roleSource"> {
   const label = normalizedString(readLabelValue(labels, LABEL_KEYS.role));
   if (label) return { roleId: label, roleSource: "label" };
-  const role = normalizedString(metadata?.[METADATA_KEYS.roleId]);
+  const role = normalizedString(readLabelValue(metadata, METADATA_KEYS.roleId));
   if (role) return { roleId: role, roleSource: "metadata" };
   const roleId = extractRoleIdFromTitle(title);
   return { roleId, roleSource: roleId ? "title" : null };
@@ -107,6 +115,12 @@ function roleSignal({ labels, metadata, title }: AgentContext): Pick<SessionIden
 
 export function resolveSubagentRoleId(context: AgentContext): string | null {
   return roleSignal(context).roleId;
+}
+
+export function explicitCommanderSource({ labels, metadata }: AgentContext) {
+  if (normalizedString(readLabelValue(labels, LABEL_KEYS.kind)) === SESSION_KIND_COMMANDER) return "label";
+  if (normalizedString(readLabelValue(metadata, METADATA_KEYS.kind)) === SESSION_KIND_COMMANDER) return "metadata";
+  return null;
 }
 
 export function resolveSessionIdentity(context: AgentContext): SessionIdentity {
@@ -125,8 +139,7 @@ export function resolveSessionIdentity(context: AgentContext): SessionIdentity {
   }
   if (!parentAgentId) return { ...base, kind: "root-commander", isCommander: true, commanderSource: "top-level" };
   const role = roleSignal(context);
-  const commanderSource = normalizedString(readLabelValue(labels, LABEL_KEYS.kind)) === SESSION_KIND_COMMANDER ? "label"
-    : normalizedString(metadata?.[METADATA_KEYS.kind]) === SESSION_KIND_COMMANDER ? "metadata" : null;
+  const commanderSource = explicitCommanderSource(context);
   if (commanderSource && role.roleId) {
     return { ...base, ...role, commanderSource, kind: "conflict", conflictReason: "role-and-commander-conflict" };
   }
@@ -134,7 +147,7 @@ export function resolveSessionIdentity(context: AgentContext): SessionIdentity {
     return { ...base, commanderSource, kind: "nested-commander", isCommander: true, isNestedCommander: true };
   }
   if (role.roleId) return { ...base, ...role, kind: "team-member", protectedFromParentArchive: false };
-  const historical = metadata?.[METADATA_KEYS.teamEnabled] === true && !!normalizedString(metadata[METADATA_KEYS.presetId]);
+  const historical = readTeamEnabled(metadata) === true && !!readLabelValue(metadata, METADATA_KEYS.presetId);
   return { ...base, kind: "unmanaged-child", protectedFromParentArchive: historical };
 }
 
@@ -163,7 +176,8 @@ export function resolveEffectiveTeamConfig(context: WorkspaceContext & AgentCont
   const identity = resolveSessionIdentity(context);
   const override = resolveWorkspaceOverride(settings, { workspaceId, cwd, homeDir });
   const excludedByDirectory = findMatchingExcludedDirectory(cwd, settings.excludedDirectories, homeDir);
-  const presetIds = [metadata?.[METADATA_KEYS.presetId], readLabelValue(labels, LABEL_KEYS.preset), override?.presetId, settings.defaultPresetId];
+  const presetIds = [readLabelValue(metadata, METADATA_KEYS.presetId), readLabelValue(labels, LABEL_KEYS.preset),
+    override?.presetId, settings.defaultPresetId];
   const basePreset = presetIds
     .map((id) => typeof id === "string" ? settings.presets.find((item) => item.id === id.trim()) : undefined)
     .find((item) => item !== undefined) ?? settings.presets[0];
@@ -173,7 +187,7 @@ export function resolveEffectiveTeamConfig(context: WorkspaceContext & AgentCont
 
   if (!settings.enabled || !identity.isCommander) return { ...selection, enabled: false, source: "global-default" };
 
-  const metadataEnabled = metadata?.[METADATA_KEYS.teamEnabled];
+  const metadataEnabled = readTeamEnabled(metadata);
   if (typeof metadataEnabled === "boolean") return { ...selection, enabled: metadataEnabled, source: "agent-metadata" };
   if (typeof override?.enabled === "boolean") return { ...selection, enabled: override.enabled, source: "workspace-override" };
   if (excludedByDirectory !== null) return { ...selection, enabled: false, source: "excluded-directory" };

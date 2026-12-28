@@ -9,13 +9,14 @@ import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
 import type { AgentToolDefinition, PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
-import { resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
-import { computeTeamSyncFingerprint, METADATA_KEYS, LABEL_KEYS } from "./shared/settings.ts";
+import { resolveSessionIdentity, readLabelValue, readTeamEnabled, resolveEffectiveTeamConfig } from "./shared/policy.ts";
+import { computeTeamSyncFingerprint, LABEL_KEYS } from "./shared/settings.ts";
 import { resolveSwarmModeState } from "./shared/swarm-mode.ts";
 import { parseSwarmAgentMarkers, SWARM_METADATA_KEYS } from "./shared/swarm-scope.ts";
 import {
   applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded,
-  hasSwarmMarkers, readSwarmTicket, resolveSwarmBinding, sessionModeKey, stripSwarmMarkers, summarizeCapabilities, swarmServerId, type SessionRuntime, type SwarmPromptContext,
+  hasSwarmMarkers, readSwarmTicket, resolveSwarmBinding, sessionModeKey, stripSwarmMarkers,
+  summarizeCapabilities, swarmServerId, type SessionRuntime, type SwarmPromptContext,
 } from "./server/hooks.ts";
 import type { HostPaseoApi } from "./server/paseo-types.ts";
 import { hasLocalParent } from "./server/agent-message-queue.ts";
@@ -28,9 +29,13 @@ import { createProviderCatalogCache } from "./server/provider-catalog-cache.ts";
 import { DesktopQaCoordinator } from "./server/desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "./server/swarm-dispatch.ts";
-import { BriefConfirmationRequired, SwarmLaunchRejected, SwarmRuntimeService } from "./server/swarm-runtime.ts";
+import {
+  BriefConfirmationRequired, SwarmDispatchVerificationError, SwarmLaunchRejected, SwarmPlanRequiredError, SwarmRuntimeService,
+} from "./server/swarm-runtime.ts";
 import { SwarmStore } from "./server/swarm-store.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "./server/swarm-tools.ts";
+
+const MAX_OPEN_DISPATCH_CHECKS = 3;
 
 export default function contribute(server: PluginServerContext, sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter()) {
   const homeDir = homedir();
@@ -159,7 +164,12 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const commanderTools = [rosterTool, updateMemberModelTool];
   const titleTurns = new SessionTitleTurns();
   const titleSettingsStatus = () => disposed ? "invalid" : cache.getStatus();
-  const renameTool = observeTool(createRenameSessionTool(cache.getSettings, homeDir, sessionTitleWriter, titleSettingsStatus, titleTurns));
+  const renameTool = observeTool(createRenameSessionTool(cache.getSettings, homeDir, sessionTitleWriter, titleSettingsStatus,
+    titleTurns, (paseo, agentId, title, previousTitle) => {
+      const serverId = swarmServerId(paseo, agentId);
+      if (serverId) swarmRuntime.rememberAgentTitle(paseo, serverId, agentId, title, previousTitle);
+      rpcServices.invalidate("directory", { id: agentId }, paseo);
+    }));
   function scheduleAutoArchive(paseo: HostPaseoApi, commanderId: string, openingCommander?: PluginHookRequests["agent.open.before"]) {
     const generation = runtime.configGeneration.get(commanderId);
     void cache.waitReady().then(async () => {
@@ -198,12 +208,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         const catalog = await catalogCache.ensureFreshDetailed(context.paseo, { cwd: request.config.cwd });
         defaults = applyAgentCreateBefore(request, cache.getSettings(), homeDir, catalog);
       }
-      const authorized = await swarmRuntime.authorizeCreateBefore(context.paseo, defaults ?? request, context.signal);
-      return marked ? authorized : defaults;
+      const result = await swarmRuntime.authorizeCreateBefore(context.paseo, defaults ?? request, context.signal);
+      return marked ? result : defaults;
     } catch (error) {
-      if (error instanceof BriefConfirmationRequired || error instanceof SwarmLaunchRejected) throw error;
-      if (marked) return stripSwarmMarkers(request);
-      throw error;
+      if (!marked || error instanceof BriefConfirmationRequired || error instanceof SwarmLaunchRejected) throw error;
+      return stripSwarmMarkers(request);
     }
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
@@ -211,43 +220,101 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       swarmRuntime.onAgentLifecycleOpened(context.paseo, request.agentId, request.labels, request.metadata);
     }
     observePaseo(context.paseo);
-    const guarded = request.reason === "create" && (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined ||
+    const needsReceipt = request.reason === "create" && (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined ||
       request.metadata?.[SWARM_METADATA_KEYS.createNonce] !== undefined);
-    const previous = runtime.opened.get(request.agentId);
+    let guarded = needsReceipt;
+    let detachedMember = false;
+    let previous: ReturnType<typeof runtime.opened.get>;
     let provisionalSeq: number | undefined;
-    const skip = () => {
-      if (!guarded) return undefined;
+    const rollbackOpen = () => {
       // A rejected first open never receives a close hook. Roll back only
       // this registration, preserving any newer open that raced the check.
       if (provisionalSeq !== undefined && runtime.opened.get(request.agentId)?.openSeq === provisionalSeq) {
         if (previous) runtime.opened.set(request.agentId, previous);
         else runtime.opened.delete(request.agentId);
       }
+    };
+    const skip = () => {
+      if (!guarded) return undefined;
+      rollbackOpen();
+      if (detachedMember) throw new SwarmPlanRequiredError();
       throw new SwarmLaunchRejected();
     };
     if (request.purpose === "history" || disposed) return skip();
-    if (request.reason === "create" && !request.background) {
+    const markers = parseSwarmAgentMarkers(request.labels, request.metadata);
+    const ticket = readSwarmTicket(request);
+    // The gate checks swarmUnverified. Only a ticket or binding fields can
+    // proceed to authorization after a detached create lost its parent label.
+    const marked = ticket !== undefined || !!markers.runId || !!markers.dispatchId;
+    let identity = resolveSessionIdentity(request);
+    const checkCreate = request.reason === "create" && !request.background;
+    // The cache replaces the settings object on each ready update. Include
+    // readiness because recovery may publish the very same settings again.
+    const dispatchSettings = () => isReady() ? cache.getSettings() : null;
+    let checkedSettings: ReturnType<typeof dispatchSettings> | undefined;
+    let dispatchChecks = 0;
+    const needsCheck = () => checkCreate && checkedSettings !== dispatchSettings();
+    const injectionSettings = () => {
+      if (checkedSettings) return checkedSettings;
+      // Existing opens and ordinary role prompts can use the last valid settings
+      // with desktop QA disabled. A create needs a live check for active Swarm.
+      const fallback = effectiveSettings();
+      if (checkCreate && resolveSwarmModeState(fallback.swarmMode).active) return;
+      return fallback;
+    };
+    const checkDispatch = async () => {
+      if (++dispatchChecks > MAX_OPEN_DISPATCH_CHECKS) {
+        rollbackOpen();
+        throw new SwarmDispatchVerificationError("派发设置连续变更，暂时无法确认当前策略");
+      }
+      // Only publish a decision for the snapshot that produced it. Leaving
+      // checkedSettings unset forces the caller to retry either stale outcome.
+      checkedSettings = undefined;
+      const snapshot = dispatchSettings();
+      let gate: Awaited<ReturnType<typeof swarmRuntime.checkOpenDispatchGate>>;
+      try {
+        gate = await swarmRuntime.checkOpenDispatchGate(context.paseo, request, { signal: context.signal });
+      } catch (error) {
+        if (snapshot !== dispatchSettings() && !disposed && !context.signal?.aborted &&
+            (error instanceof SwarmPlanRequiredError || error instanceof SwarmDispatchVerificationError)) return;
+        rollbackOpen();
+        throw error;
+      }
+      if (snapshot !== dispatchSettings()) return;
+      checkedSettings = snapshot;
+      guarded ||= gate === "require-authorization";
+      detachedMember = gate === "require-authorization" && !identity.parentAgentId;
+      if (detachedMember && !marked) return skip();
+      // A ticket can arrive before the host supplies its parent label. An
+      // unresolved parent must never turn that create into an unbound session.
+      if (marked && request.purpose === "interactive" && checkedSettings?.enabled &&
+          resolveSwarmModeState(checkedSettings.swarmMode).enforceSwarmDispatchEnabled) guarded = true;
+    };
+    if (checkCreate) {
       await cache.waitReady();
       await swarmRuntime.checkOpenBrief(context.paseo, request, context.signal);
+      while (needsCheck()) await checkDispatch();
     }
     const config = runtime.configGeneration.get(request.agentId);
     if (config && config.openedGeneration < config.generation && config.mode !== sessionModeKey(request.metadata)) return skip();
     if (config && !config.reloading) config.openedGeneration = config.generation;
-    let identity = resolveSessionIdentity(request);
-    const markers = parseSwarmAgentMarkers(request.labels, request.metadata);
-    const ticket = readSwarmTicket(request);
-    const marked = ticket !== undefined || !!markers.runId || !!markers.dispatchId;
+    const notifyOpen = () => rpcServices.invalidate("directory",
+      { id: request.agentId, parentAgentId: identity.parentAgentId }, context.paseo);
+    if (!guarded) notifyOpen();
     const opened = {
       identity, capabilities: summarizeCapabilities(request.capabilities), swarmMarked: marked,
       openSeq: ++openSeq, swarmNonce: markers.createNonce,
     };
+    previous = runtime.opened.get(request.agentId);
+    if (guarded && previous?.swarmMarked) return skip();
     provisionalSeq = opened.openSeq;
     runtime.opened.set(request.agentId, opened);
     if (request.background) return skip();
     await cache.waitReady();
+    while (needsCheck()) await checkDispatch();
     if (!cache.isReady() || runtime.opened.get(request.agentId) !== opened) return skip();
-    const settings = cache.getSettings();
-    if (!settings.enabled) return skip();
+    const settings = injectionSettings();
+    if (!settings?.enabled) return skip();
     // The open request has no parentAgentId. If the host also omitted its
     // parent label, a dispatch must not inherit top-level Commander rights.
     if (ticket === null) return skip();
@@ -263,7 +330,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       opened.identity = identity;
     }
     if (identity.kind === "team-member" || (ticket && identity.kind === "unmanaged-child")) {
-      if (request.metadata?.[METADATA_KEYS.teamEnabled] === false) return skip();
+      if (readTeamEnabled(request.metadata) === false) return skip();
       const presetLabel = readLabelValue(request.labels, LABEL_KEYS.preset);
       const local = resolveEffectiveTeamConfig({ settings, workspaceId: request.workspaceId, cwd: request.cwd, metadata: request.metadata, homeDir });
       const needParent = marked || !local.enabled || !settings.presets.some(({ id }) => id === presetLabel);
@@ -273,7 +340,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const parentIdentity = parent && !parent.archivedAt ? resolveSessionIdentity(parent) : null;
       let root = parentIdentity?.isCommander ? parent : null;
       const serverId = marked && swarmServerId(paseo, request.agentId);
-      if (serverId && request.workspaceId && parent && parentIdentity?.kind === "team-member" && parentIdentity.parentAgentId &&
+      if (serverId && request.workspaceId && parent && parentIdentity?.parentAgentId &&
+          (parentIdentity.kind === "team-member" || (parentIdentity.kind === "unmanaged-child" && readSwarmTicket(parent))) &&
           swarmServerId(paseo, parent.id) === serverId &&
           hasLocalParent(paseo, parentIdentity, parentIdentity.parentAgentId)) {
         const grandparent = await readAgentBounded(paseo, parentIdentity.parentAgentId, swarmRuntime.signal);
@@ -282,17 +350,28 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
           root = grandparent;
         }
       }
+      if (guarded && ticket && root && serverId) {
+        // authorizeOpenBefore also supports resuming an existing binding.
+        // A fresh create must not reuse that path, even after a daemon restart.
+        const state = await swarmStore.ensureLoaded(serverId, root.id, { readOnly: true }).catch(() => null);
+        if (!state || state.reservations.some(item => item.ticketDigest === ticket && item.status === "bound")) return skip();
+      }
       const authorization = root && parent && marked && request.purpose === "interactive"
         ? await swarmRuntime.authorizeOpenBefore(paseo, request, {
           root, parent, maxDepth: resolveSwarmModeState(effectiveSettings().swarmMode).maxDepth,
           signal: context.signal, openSeq: opened.openSeq,
+        }).catch(error => {
+          if (!guarded) throw error;
+          return null;
         }) : null;
+      while (needsCheck()) await checkDispatch();
       if (disposed || context.signal?.aborted || runtime.opened.get(request.agentId) !== opened) return skip();
-      if (guarded && (!authorization?.authorized || !authorization.recordTools ||
+      if (guarded && (!authorization?.authorized || (needsReceipt && !authorization.recordTools) ||
           (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined && request.capabilities.disabledTools.length))) {
         return skip();
       }
-      const currentSettings = effectiveSettings();
+      const currentSettings = injectionSettings();
+      if (!currentSettings?.enabled) return skip();
       let parentEffective = root && resolveEffectiveTeamConfig({ ...root, settings: currentSettings, homeDir });
       const swarm = resolveSwarmModeState(currentSettings.swarmMode);
       let swarmContext: SwarmPromptContext | undefined;
@@ -309,7 +388,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         swarmContext = { active: true, roleKind, maxDepth: swarm.maxDepth, taskId: task.taskId, allowLeadSpawn };
       }
       // A ticket-only child has no independent role or Commander authority.
-      if (identity.kind !== "team-member") return skip();
+      if (identity.kind !== "team-member" || (guarded && !swarmContext)) return skip();
       if (!swarmContext && !parentIdentity?.isCommander) parentEffective = null;
       const memberTools = swarmContext?.allowLeadSpawn ? swarmTools : swarmContext ? [boardTool] : [];
       const result = applyAgentOpenBefore(request, currentSettings, commanderTools, homeDir, [], [], parentEffective,
@@ -325,6 +404,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         void trackWakeup(paseo, request.agentId).catch(() => {});
         void swarmRuntime.onAgentOpened(paseo, { id: request.agentId, parentAgentId: parent.id, title: request.title }).catch(() => {});
       }
+      if (guarded) notifyOpen();
       return result;
     }
     if (!identity.isCommander || !resolveEffectiveTeamConfig({ ...request, settings, homeDir }).enabled) return skip();
@@ -355,7 +435,10 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     }
     const run = !resolveSwarmModeState(cache.getSettings().swarmMode).active
       ? await loadRun(context.paseo, request.agentId).catch(() => null) : null;
-    const currentSettings = effectiveSettings();
+    while (needsCheck()) await checkDispatch();
+    if (guarded) return skip();
+    const currentSettings = injectionSettings();
+    if (!currentSettings?.enabled) return skip();
     const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
       ? [...commanderTools, renameTool] : commanderTools;
     if (disposed || runtime.configGeneration.get(request.agentId) !== config || runtime.opened.get(request.agentId) !== opened) return;
@@ -390,7 +473,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         labels: opened?.swarmLabels, ...agent, openSeq: agent.openSeq ?? opened?.openSeq, parentServerId: opened?.identity.parentServerId,
       }, archived).catch(() => {});
     }
-    rpcServices.invalidate("directory");
+    rpcServices.invalidate("directory", agent, paseo);
     pendingWakeups.delete(agentId);
     emptyRoots.delete(agentId);
     runtime.opened.delete(agentId);
@@ -453,14 +536,14 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   const lifecycleHooks = [
     server.addHook("agent.create.after", async ({ agent }, context) => {
       observePaseo(context.paseo);
-      rpcServices.invalidate("directory");
+      rpcServices.invalidate("directory", agent, context.paseo);
       if (trackingSwarm() && !agent.background) void swarmRuntime.onAgentCreated(context.paseo, agent).catch(() => {});
     }),
     server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
       observePaseo(context.paseo);
       if (agent.background || disposed) return;
       pendingWakeups.delete(agent.id);
-      rpcServices.invalidate("directory");
+      rpcServices.invalidate("directory", agent, context.paseo);
       if (trackingSwarm()) {
         const openSeq = runtime.opened.get(agent.id)?.openSeq;
         void swarmRuntime.onAgentTurnBefore(context.paseo, { ...agent, openSeq }, turnId).catch(() => {});
@@ -487,7 +570,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       }
       desktopQaCoordinator?.onAgentTurnAfter(agent.id, turnId);
       if (disposed || agent.background) return;
-      rpcServices.invalidate("directory");
+      rpcServices.invalidate("directory", agent, context.paseo);
       void turnCommander(context.paseo, agent).then(rootId => {
         if (rootId && !disposed) scheduleAutoArchive(context.paseo, rootId);
       }).catch(() => {});
@@ -496,13 +579,13 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       observePaseo(context.paseo);
       if (agent.background || disposed || !isReady() || !cache.getSettings().enabled) return;
       void swarmRuntime.onAgentPermissionRequested(context.paseo, agent, request).catch(() => {});
-      rpcServices.invalidate("directory");
+      rpcServices.invalidate("directory", agent, context.paseo);
     }),
     server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, context) => {
       observePaseo(context.paseo);
       if (agent.background || disposed) return;
       void swarmRuntime.onAgentPermissionResolved(context.paseo, agent, requestId, resolution).catch(() => {});
-      rpcServices.invalidate("directory");
+      rpcServices.invalidate("directory", agent, context.paseo);
     }),
     server.addHook("agent.close.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent)),
     server.addHook("agent.archive.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent, true)),

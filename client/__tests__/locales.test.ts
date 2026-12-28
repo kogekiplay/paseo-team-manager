@@ -696,8 +696,14 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.ok(enVal && enVal.trim().length > 0, `Missing or empty en.json key: ${key}`);
       assert.ok(zhVal && zhVal.trim().length > 0, `Missing or empty zh-CN.json key: ${key}`);
     }
-    assert.match(en.get("settings.desktopQA.deciderPolicy.scopeNotice") ?? "", /freefall_run_task/);
-    assert.match(zhCN.get("settings.desktopQA.deciderPolicy.scopeNotice") ?? "", /freefall_run_task/);
+    const enScopeNotice = en.get("settings.desktopQA.deciderPolicy.scopeNotice") ?? "";
+    const zhScopeNotice = zhCN.get("settings.desktopQA.deciderPolicy.scopeNotice") ?? "";
+    assert.match(enScopeNotice, /autonomous explore tasks/i);
+    assert.match(enScopeNotice, /standalone batch verification/i);
+    assert.doesNotMatch(enScopeNotice, /freefall_run_task|freefall_decide/i);
+    assert.match(zhScopeNotice, /自主探索任务/);
+    assert.match(zhScopeNotice, /独立批量视觉核验/);
+    assert.doesNotMatch(zhScopeNotice, /freefall_run_task|freefall_decide/i);
   });
 
   it("includes all v0.15.0 Swarm mode and 1-128 concurrency keys in both locales", () => {
@@ -1217,7 +1223,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
   });
 
-  it("interpolates all 55 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+  it("interpolates all 93 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
     const swarmEnRaw = JSON.parse(
       fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
     ) as Record<string, unknown>;
@@ -1245,77 +1251,112 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       },
     });
 
-    const sampleValueFor = (name: string): string | number => {
-      switch (name) {
-        case "count":
-          return 7;
-        case "running":
-          return 3;
-        case "cap":
-          return 8;
-        case "reserved":
-          return 2;
-        case "available":
-          return 3;
-        case "errors":
-          return 1;
-        case "warnings":
-          return 2;
-        case "attention":
-          return 4;
-        case "blocked":
-          return 1;
-        case "activeRuns":
-          return 2;
-        case "drainingRuns":
-          return 1;
-        case "attempt":
-          return 2;
-        case "revision":
-          return 14;
-        case "eventSeq":
-          return 42;
-        case "seq":
-          return 19;
-        case "version":
-          return 3;
-        case "runId":
-          return "run_abc123";
-        case "taskId":
-          return "T-12";
-        case "contract":
-          return "api-v2";
-        case "label":
-          return "waiting-ci";
-        case "owner":
-          return "backend-1";
-        case "error":
-          return "timeout";
-        case "reviewer":
-          return "reviewer-1";
-        case "feedback":
-          return "add tests";
-        case "summary":
-          return "db locked";
-        case "actor":
-          return "commander";
-        case "role":
-          return "frontend";
-        case "agent":
-          return "agent-9";
-        case "source":
-          return "backend";
-        case "target":
-          return "frontend";
-        case "reason":
-          return "Contract update";
-        case "fromSeq":
-          return 12;
-        case "throughSeq":
-          return 15;
-        default:
-          return `val_${name}`;
-      }
+    const explicitParamsByKey: Readonly<
+      Record<string, Readonly<Record<string, string | number>>>
+    > = {
+      "panel.dependencyTargetMissing": { taskId: "T-12" },
+      "panel.dependencyContractHint": { contract: "api-v2" },
+      "panel.dependencyExternalHint": { label: "waiting-ci" },
+      "panel.jumpToTaskHint": { taskId: "T-12" },
+      "panel.jumpToOwnerHint": { owner: "backend-1" },
+      "panel.ownerNotNavigableToast": { owner: "backend-1" },
+      "panel.ownerNavigationWorkspaceFallbackToast": { owner: "backend-1" },
+      "panel.ownerNavigationFailedToast": { owner: "backend-1", error: "timeout" },
+      "panel.reviewReturnedBadge": { attempt: 2 },
+      "panel.reviewReturnedBy": { reviewer: "reviewer-1", feedback: "add tests" },
+      "panel.fileClaimsCountBadge": { count: 4 },
+      "panel.blockerSummaryPrefix": { summary: "db locked" },
+      "panel.showFinishedTasksAction": { count: 5 },
+      "panel.hideFinishedTasksAction": { count: 5 },
+      "dashboard.subtitle": { runId: "run_abc123", revision: 14, eventSeq: 42 },
+      "dashboard.openEventsAction": { count: 18 },
+      "dashboard.tabBoardWithCount": { count: 12 },
+      "dashboard.tabMembersWithCount": { count: 6 },
+      "dashboard.emptyRunWithOtherAgentsHint": { count: 2 },
+      "dashboard.overviewMetricsMembers": { count: 6 },
+      "dashboard.overviewMetricsOtherAgents": { count: 2 },
+      "dashboard.overviewMetricsProgress": { done: 5, total: 9 },
+      "dashboard.filterAll": { count: 9 },
+      "dashboard.filterActive": { count: 3 },
+      "dashboard.filterPending": { count: 2 },
+      "dashboard.filterBlocked": { count: 1 },
+      "dashboard.filterDone": { count: 3 },
+      "dashboard.taskAttemptBadge": { attempt: 2 },
+      "dashboard.capacitySummary": { running: 3, cap: 8, reserved: 2, available: 3 },
+      "dashboard.capacityUnknown": { running: 3, available: 5 },
+      "dashboard.watchdogSummary": { errors: 1, warnings: 2 },
+      "dashboard.brief.versionBadge": { version: 3 },
+      "dashboard.brief.actionFailed": { error: "timeout" },
+      "events.taskFilterBanner": { taskId: "T-12" },
+      "events.evictedNotice": { seq: 19 },
+      "events.seqLabel": { seq: 19 },
+      "events.revLabel": { revision: 14 },
+      "events.actorLabel": { actor: "commander" },
+      "events.taskRefLabel": { taskId: "T-12" },
+      "events.peerWakeRoute": {
+        source: "backend",
+        target: "frontend",
+        reason: "Contract update",
+      },
+      "events.peerWakeMergedCount": { count: 3 },
+      "events.peerWakeSeqRange": { fromSeq: 12, throughSeq: 15 },
+      "collaboration.contractsTitle": { count: 3 },
+      "collaboration.contractVersionBadge": { version: 2 },
+      "collaboration.contractTaskLink": { taskId: "T-12" },
+      "collaboration.fileClaimsTitle": { count: 4 },
+      "collaboration.claimOwnerLabel": { role: "frontend", agent: "agent-9" },
+      "collaboration.messagesTitle": { count: 7 },
+      "collaboration.messageToTaskTarget": { taskId: "T-12" },
+      "collaboration.messageToTaskBadge": { taskId: "T-12" },
+      "badge.runningShort": { count: 3 },
+      "badge.activeRunsShort": { count: 2 },
+      "badge.attentionShort": { count: 4 },
+      "badge.runningAndAttentionShort": { running: 3, attention: 2 },
+      "badge.a11yRunning": { running: 3, activeRuns: 2 },
+      "badge.a11yRunningMembersOnly": { running: 3 },
+      "badge.a11yActiveRuns": { activeRuns: 2 },
+      "badge.a11yAttention": {
+        running: 3,
+        attention: 4,
+        errors: 1,
+        warnings: 2,
+        blocked: 1,
+      },
+      "badge.a11yDraining": { drainingRuns: 1 },
+      "composerPill.runningLabel": { count: 3 },
+      "composerPill.a11yRunning": { count: 3 },
+      "board.searchTruncatedHint": { max: 128 },
+      "board.filterActiveCount": { count: 3 },
+      "board.filterFocusMemberBanner": { member: "backend-1" },
+      "board.messageNumber": { revision: 14 },
+      "board.recipientsOverflowBadge": { count: 3 },
+      "board.recipientsExpandAction": { count: 6 },
+      "board.recipientsTruncatedNote": { count: 2 },
+      "board.roleTargetLabel": { role: "frontend" },
+      "board.sourceTaskBadge": { taskId: "T-12" },
+      "board.targetTaskBadge": { taskId: "T-18" },
+      "board.contractBadge": { contractKey: "api-schema", version: 2 },
+      "board.contractKeyOnlyBadge": { contractKey: "api-schema" },
+      "board.jumpClearedFiltersBanner": { revision: 14 },
+      "board.outOfWindowNotice": { revision: 4 },
+      "board.outOfWindowOpenActivityAction": { seq: 19 },
+      "board.jumpToMessageHint": { revision: 14 },
+      "board.resultCountSummary": { shown: 12, total: 24 },
+      "board.emptyRunWithOtherAgents": { count: 2 },
+      "members.officialSectionTitle": { count: 6 },
+      "members.taskBadge": { taskId: "T-12" },
+      "members.interactionsSummary": { incoming: 6, outgoing: 9 },
+      "members.crossWorkspaceOpenHint": { workspaceId: "ws-frontend-wt" },
+      "members.otherAgentsTitle": { count: 2 },
+      "members.otherAgentsViewAllAction": { count: 5 },
+      "members.otherAgentsTruncatedNote": { shown: 5, total: 8 },
+      "graph.windowScopeLabel": { count: 48 },
+      "graph.announcementPill": { count: 3 },
+      "graph.focusSummary": { member: "backend-1", upstream: 2, downstream: 4 },
+      "graph.edgesBudgetCollapsedNotice": { count: 7 },
+      "graph.badgeOverflowSummary": { count: 14 },
+      "graph.detailIncomingLabel": { count: 6 },
+      "graph.detailOutgoingLabel": { count: 9 },
     };
 
     try {
@@ -1324,8 +1365,13 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
       assert.equal(
         interpolatedKeys.length,
-        55,
-        "Expected all 55 interpolated swarm locale keys to be covered",
+        93,
+        "Expected all 93 interpolated swarm locale keys to be covered",
+      );
+      assert.deepEqual(
+        Object.keys(explicitParamsByKey).sort(),
+        interpolatedKeys.map(([key]) => key).sort(),
+        "Explicit swarm interpolation test table must match all 93 interpolated keys exactly",
       );
 
       for (const locale of ["en", "zh-CN"] as const) {
@@ -1334,22 +1380,29 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
 
         for (const [key, template] of interpolatedKeys) {
           const vars = extractPlaceholders(template);
-          const params: Record<string, string | number> = {};
-          for (const varName of vars) {
-            params[varName] = sampleValueFor(varName);
-          }
+          const params = explicitParamsByKey[key];
+          assert.ok(params, `Missing explicit test params for "${key}"`);
+          assert.deepEqual(
+            Object.keys(params).sort(),
+            [...new Set(vars)].sort(),
+            `Explicit param keys mismatch for "${key}"`,
+          );
+
           const rendered = (
             runtime.t as (
               messages: typeof swarmBundle,
               k: string,
               opts?: Record<string, string | number>,
             ) => string
-          )(swarmBundle, key, params);
+          )(swarmBundle, key, { ...params });
 
           assert.equal(
-            rendered.includes("{") || rendered.includes("}"),
+            rendered.includes("{{") ||
+              rendered.includes("}}") ||
+              rendered.includes("{") ||
+              rendered.includes("}"),
             false,
-            `Uninterpolated brace in [${locale}] "${key}": ${rendered}`,
+            `Uninterpolated or stray brace in [${locale}] "${key}": ${rendered}`,
           );
           for (const varName of vars) {
             const expected = String(params[varName]);
@@ -1358,6 +1411,27 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
               `Rendered [${locale}] "${key}" missing value "${expected}" for "${varName}": ${rendered}`,
             );
           }
+
+          // Missing-parameter detection: omitting a required variable must throw cleanly
+          const omittedVar = vars[0];
+          const incompleteParams: Record<string, string | number> = {};
+          for (const [paramKey, paramValue] of Object.entries(params)) {
+            if (paramKey !== omittedVar) {
+              incompleteParams[paramKey] = paramValue;
+            }
+          }
+          assert.throws(
+            () =>
+              (
+                runtime.t as (
+                  messages: typeof swarmBundle,
+                  k: string,
+                  opts?: Record<string, string | number>,
+                ) => string
+              )(swarmBundle, key, incompleteParams),
+            new RegExp(`Missing translation value:\\s*${omittedVar}\\b`),
+            `Expected missing param "${omittedVar}" to be detected for [${locale}] "${key}"`,
+          );
         }
       }
 
@@ -1575,6 +1649,48 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.equal(
         tSwarm("en", "collaboration.messageToTaskBadge", { taskId: "T-7" }),
         "To task T-7",
+      );
+
+      // v0.20.0 4-tab Dashboard (Overview / Board / Members / Graph) spot-checks
+      assert.equal(
+        tSwarm("en", "dashboard.overviewMetricsProgress", { done: 5, total: 9 }),
+        "5/9 done",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "dashboard.overviewMetricsProgress", { done: 5, total: 9 }),
+        "已完成 5/9",
+      );
+      assert.equal(
+        tSwarm("en", "board.contractBadge", { contractKey: "api-schema", version: 2 }),
+        "api-schema v2",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "board.contractBadge", { contractKey: "api-schema", version: 2 }),
+        "api-schema v2",
+      );
+      assert.equal(
+        tSwarm("en", "members.interactionsSummary", { incoming: 6, outgoing: 9 }),
+        "6 in · 9 out",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "members.interactionsSummary", { incoming: 6, outgoing: 9 }),
+        "收 6 · 发 9",
+      );
+      assert.equal(
+        tSwarm("en", "graph.focusSummary", {
+          member: "backend-1",
+          upstream: 2,
+          downstream: 4,
+        }),
+        "Focused: backend-1 (2 upstream · 4 downstream)",
+      );
+      assert.equal(
+        tSwarm("zh-CN", "graph.focusSummary", {
+          member: "backend-1",
+          upstream: 2,
+          downstream: 4,
+        }),
+        "已聚焦：backend-1（上游 2 · 下游 4）",
       );
     } finally {
       runtime.dispose();
@@ -2017,8 +2133,279 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
         zhCN.get("settings.swarm.autoDispatchShortHint") ?? "",
         /回退为手动派发或拒绝越权启动/,
       );
+
+      // v0.20.0 Wave 2A: enforceSwarmDispatch label & hint parity, zero single-brace vars, zero em-dash in English
+      const enforceKeys = [
+        "settings.swarm.enforceSwarmDispatchLabel",
+        "settings.swarm.enforceSwarmDispatchHint",
+      ];
+      for (const key of enforceKeys) {
+        const enVal = en.get(key);
+        const zhVal = zhCN.get(key);
+        assert.ok(enVal && enVal.trim().length > 0, `Missing en.json key: ${key}`);
+        assert.ok(zhVal && zhVal.trim().length > 0, `Missing zh-CN.json key: ${key}`);
+        assert.equal(enVal.includes("—"), false, `en.json key "${key}" must not contain em-dash`);
+        assert.equal(singleBraceRe.test(enVal), false, `en.json key "${key}" must not use single-brace interpolation`);
+        assert.equal(singleBraceRe.test(zhVal), false, `zh-CN.json key "${key}" must not use single-brace interpolation`);
+      }
+      assert.equal(zhCN.get("settings.swarm.enforceSwarmDispatchLabel"), "强制仅走 Swarm 派发");
+      assert.equal(en.get("settings.swarm.enforceSwarmDispatchLabel"), "Enforce Swarm-only dispatch");
     } finally {
       runtime.dispose();
+    }
+  });
+
+  it("enforces v0.20.0 OVERVIEW.md and OVERVIEW.zh-CN.md coverage and marketplace compliance", () => {
+    const repoRoot = path.resolve(LOCALES_DIR, "..", "..");
+    const enOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8");
+    const zhOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.zh-CN.md"), "utf8");
+
+    // Version and 4-tab Antigravity Swarm Dashboard coverage in both locales
+    assert.match(enOverview, /v0\.20\.0/);
+    assert.match(zhOverview, /v0\.20\.0/);
+    for (const tabName of ["Overview", "Board", "Members", "Graph"] as const) {
+      assert.ok(
+        enOverview.includes(tabName),
+        `OVERVIEW.md must mention v0.20.0 dashboard tab "${tabName}"`,
+      );
+      assert.ok(
+        zhOverview.includes(tabName),
+        `OVERVIEW.zh-CN.md must mention v0.20.0 dashboard tab "${tabName}"`,
+      );
+    }
+
+    // Off-board active subagents & Enforce Swarm-only dispatch coverage
+    assert.match(enOverview, /off-board active subagents/i);
+    assert.match(zhOverview, /非看板活跃子智能体/);
+    assert.match(enOverview, /enforceSwarmDispatch/);
+    assert.match(enOverview, /Enforce Swarm-only dispatch|Swarm-only dispatch enforcement/i);
+    assert.match(zhOverview, /enforceSwarmDispatch/);
+    assert.match(zhOverview, /强制仅走 Swarm 派发/);
+
+    // Marketplace compliance: zero em-dash in English, zero install commands, zero internal tool jargon
+    assert.equal(
+      enOverview.includes("—"),
+      false,
+      "OVERVIEW.md must not contain em-dash (—)",
+    );
+
+    const installCommandPatterns = [
+      /\bnpm\s+(?:install|i)\b/i,
+      /\bpnpm\s+(?:install|add)\b/i,
+      /\byarn\s+add\b/i,
+      /\bbun\s+(?:install|add)\b/i,
+      /\bbrew\s+install\b/i,
+      /\bpaseo\s+plugin\s+install\b/i,
+    ];
+    for (const pattern of installCommandPatterns) {
+      assert.doesNotMatch(
+        enOverview,
+        pattern,
+        `OVERVIEW.md must not contain install commands (${pattern})`,
+      );
+      assert.doesNotMatch(
+        zhOverview,
+        pattern,
+        `OVERVIEW.zh-CN.md must not contain install commands (${pattern})`,
+      );
+    }
+
+    const forbiddenInternalToolNames = [
+      "freefall_decide",
+      "freefall_run_task",
+      "freefall_act",
+      "freefall_observe",
+      "freefall_tasks",
+      "freefall_task_status",
+      "freefall_point",
+      "freefall_stop",
+      "freefall_set_mode",
+      "call_mcp_tool",
+      "create_agent",
+      "create_workspace",
+      "list_pending_permissions",
+      "update_agent",
+      "subscribe_agent",
+      "send_agent_prompt",
+      "archive_agent",
+      "get_agent_status",
+      "get_agent_activity",
+    ];
+    const forbiddenOverviewJargon = [
+      "team_swarm_board",
+      "team_swarm_plan",
+      "team_get_roster",
+      "team_rename_session",
+      "team_update_member_model",
+      "team_desktop_qa_lock",
+      "MODE_CEILING_EXCEEDED",
+      "WORKSPACE_CREATE_UNAUTHORIZED",
+      "ptm_swarm",
+      ...forbiddenInternalToolNames,
+    ];
+    const forbiddenInternalToolPatterns = [
+      /\bfreefall_[a-z0-9_]+\b/i,
+      /\bteam_[a-z0-9_]+\b/i,
+    ];
+    const assertNoForbiddenInternalTools = (
+      sourceLabel: string,
+      text: string,
+      tokens: readonly string[],
+    ) => {
+      for (const token of tokens) {
+        assert.equal(
+          text.includes(token),
+          false,
+          `${sourceLabel} must not expose internal tool jargon "${token}"`,
+        );
+      }
+      for (const pattern of forbiddenInternalToolPatterns) {
+        assert.doesNotMatch(
+          text,
+          pattern,
+          `${sourceLabel} must not expose internal tool identifiers (${pattern})`,
+        );
+      }
+    };
+
+    assertNoForbiddenInternalTools("OVERVIEW.md", enOverview, forbiddenOverviewJargon);
+    assertNoForbiddenInternalTools(
+      "OVERVIEW.zh-CN.md",
+      zhOverview,
+      forbiddenOverviewJargon,
+    );
+
+    // R4-3-P2-1 & R5-3-P2: Enforce zero internal tool names across ALL 4 locale files
+    const mainEn = flattenResource(
+      JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "en.json"), "utf8")),
+    );
+    const mainZh = flattenResource(
+      JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "zh-CN.json"), "utf8")),
+    );
+    const swarmEn = flattenResource(
+      JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8")),
+    );
+    const swarmZh = flattenResource(
+      JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "swarm.zh-CN.json"), "utf8")),
+    );
+    const allLocaleBundles = [
+      ["en.json", mainEn],
+      ["zh-CN.json", mainZh],
+      ["swarm.en.json", swarmEn],
+      ["swarm.zh-CN.json", swarmZh],
+    ] as const;
+    for (const [bundleName, bundleMap] of allLocaleBundles) {
+      for (const [key, value] of bundleMap.entries()) {
+        assertNoForbiddenInternalTools(
+          `${bundleName} key "${key}"`,
+          value,
+          forbiddenInternalToolNames,
+        );
+      }
+    }
+
+    // R5-3-P2 gate self-check: injecting any newly added internal tool name into an
+    // in-memory copy of ANY of the 6 guarded files MUST fail the shared gate.
+    const newlyGuardedToolNames = [
+      "update_agent",
+      "subscribe_agent",
+      "send_agent_prompt",
+      "archive_agent",
+      "get_agent_status",
+      "get_agent_activity",
+    ];
+    for (const toolName of newlyGuardedToolNames) {
+      assert.throws(() =>
+        assertNoForbiddenInternalTools(
+          "OVERVIEW.md",
+          `${enOverview}\nInjected ${toolName}`,
+          forbiddenOverviewJargon,
+        ),
+      );
+      assert.throws(() =>
+        assertNoForbiddenInternalTools(
+          "OVERVIEW.zh-CN.md",
+          `${zhOverview}\nInjected ${toolName}`,
+          forbiddenOverviewJargon,
+        ),
+      );
+      for (const [bundleName, bundleMap] of allLocaleBundles) {
+        const firstEntry = bundleMap.entries().next().value as
+          | [string, string]
+          | undefined;
+        assert.ok(firstEntry, `${bundleName} must not be empty`);
+        assert.throws(() =>
+          assertNoForbiddenInternalTools(
+            `${bundleName} key "${firstEntry[0]}"`,
+            `${firstEntry[1]} (${toolName})`,
+            forbiddenInternalToolNames,
+          ),
+        );
+      }
+    }
+    assert.equal(swarmEn.get("overview.viewTaskMessages"), "Task messages");
+    assert.equal(swarmZh.get("overview.viewTaskMessages"), "查看任务消息");
+    assert.equal(swarmEn.get("graph.viewInMembers"), "View in Members");
+    assert.equal(swarmZh.get("graph.viewInMembers"), "在成员页查看");
+    assert.equal(swarmEn.get("board.emptyRunTitle"), "No active Swarm run");
+    assert.equal(swarmZh.get("board.emptyRunTitle"), "暂无活跃协同运行");
+    assert.ok(swarmEn.get("board.emptyRunWithOtherAgents")?.includes("{{count}}"));
+    assert.ok(swarmZh.get("board.emptyRunWithOtherAgents")?.includes("{{count}}"));
+    assert.ok((swarmEn.get("board.emptyRunNoOtherAgents") ?? "").length > 0);
+    assert.ok((swarmZh.get("board.emptyRunNoOtherAgents") ?? "").length > 0);
+    // P2-5: mixed-status overview empty-run hint must not claim all off-board sessions "are running"
+    assert.equal(
+      swarmEn.get("dashboard.emptyRunWithOtherAgentsHint")?.includes("are running"),
+      false,
+      'dashboard.emptyRunWithOtherAgentsHint must not claim mixed-status off-board sessions "are running"',
+    );
+    // P2-1: capacity footnote explicitly covers running and initializing sessions
+    assert.match(
+      swarmEn.get("members.otherAgentsDescription") ?? "",
+      /initializing/i,
+    );
+    assert.match(
+      swarmZh.get("members.otherAgentsDescription") ?? "",
+      /初始化中/,
+    );
+
+    // Wave 6B/6C frozen dashboard revoked & directory sync locale keys
+    const wave6DashboardKeys: ReadonlyArray<readonly [string, string, string]> = [
+      ["dashboard.revokedBadge", "Revoked", "授权已撤销"],
+      [
+        "dashboard.revokedTitle",
+        "Swarm directory access revoked or window ended",
+        "Swarm 目录授权已撤销或窗口已结束",
+      ],
+      [
+        "dashboard.revokedBody",
+        "Live directory access for this dashboard is no longer active. Refresh to re-verify access, or start a new Swarm window.",
+        "当前看板的实时目录授权已失效。可点击刷新重新核验权限，或重新开启 Swarm 窗口。",
+      ],
+      [
+        "dashboard.directoryReconnectingBadge",
+        "Directory reconnecting",
+        "目录重连中",
+      ],
+      [
+        "dashboard.directoryDegradedNotice",
+        "Live directory updates are unavailable on this host; the dashboard has fallen back to on-demand refresh.",
+        "实时目录订阅当前不可用，看板已降级为手动/按需刷新。",
+      ],
+    ];
+    const singleBraceRe = /(?<!\{)\{[A-Za-z0-9_.-]+\}(?!\})/;
+    for (const [key, expectedEn, expectedZh] of wave6DashboardKeys) {
+      const enVal = swarmEn.get(key);
+      const zhVal = swarmZh.get(key);
+      assert.equal(enVal, expectedEn, `swarm.en.json mismatch for ${key}`);
+      assert.equal(zhVal, expectedZh, `swarm.zh-CN.json mismatch for ${key}`);
+      assert.equal(
+        enVal?.includes("—"),
+        false,
+        `swarm.en.json key "${key}" must not contain em-dash`,
+      );
+      assert.equal(singleBraceRe.test(enVal ?? ""), false);
+      assert.equal(singleBraceRe.test(zhVal ?? ""), false);
     }
   });
 });

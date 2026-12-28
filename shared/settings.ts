@@ -10,6 +10,7 @@ import { z } from "zod";
 export const PLUGIN_ID = "paseo-team-manager";
 export { getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY };
 export {
+  downgradeTeamSettingsV020ToV019,
   downgradeTeamSettingsV019ToV018,
   downgradeTeamSettingsV017ToV016, downgradeTeamSettingsV016ToV015, downgradeTeamSettingsV015ToV014,
 } from "./swarm-mode.ts";

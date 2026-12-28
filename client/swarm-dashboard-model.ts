@@ -1,6 +1,8 @@
 import type {
   SwarmBriefDecisionInput,
   SwarmChangesOutput,
+  SwarmDashboardMessageRoute,
+  SwarmDashboardProjectionV1,
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmContractSummary,
@@ -13,14 +15,55 @@ import type {
   SwarmEvent,
   SwarmWakeReason,
 } from "../shared/swarm-events.ts";
+import type {
+  SwarmDashboardPresenceRegistry,
+  SwarmDashboardWindowRect,
+} from "./settings-layout-model.ts";
+import {
+  isSwarmBoardDefensivePrivateMessage,
+  isSwarmBoardPrivatePlaceholder,
+  type BoardMessageAudience,
+} from "./swarm-board-model.ts";
 import { classifySwarmTaskGroup, type SwarmTaskGroupKey } from "./swarm-task-model.ts";
 
 export const SWARM_DASHBOARD_TABS = [
+  "overview",
   "board",
+  "members",
+  "graph",
+] as const;
+export type SwarmDashboardTab = (typeof SWARM_DASHBOARD_TABS)[number];
+
+export const SWARM_DASHBOARD_LEGACY_TABS = [
   "collaboration",
   "activity",
 ] as const;
-export type SwarmDashboardTab = (typeof SWARM_DASHBOARD_TABS)[number];
+export type SwarmDashboardLegacyTab =
+  (typeof SWARM_DASHBOARD_LEGACY_TABS)[number];
+
+export const SWARM_DASHBOARD_ACCEPTED_PARAM_TABS = [
+  "overview",
+  "board",
+  "members",
+  "graph",
+  "collaboration",
+  "activity",
+] as const;
+export type SwarmDashboardParamTab =
+  (typeof SWARM_DASHBOARD_ACCEPTED_PARAM_TABS)[number];
+
+export const SWARM_DASHBOARD_BOARD_SECTIONS = [
+  "messages",
+  "contracts",
+  "claims",
+  "activity",
+] as const;
+export type SwarmDashboardBoardSection =
+  (typeof SWARM_DASHBOARD_BOARD_SECTIONS)[number];
+
+export type SwarmDashboardSideRailTab = "collaboration" | "activity";
+
+export const SWARM_DASHBOARD_STATE_VERSION = 2 as const;
 
 export type SwarmDashboardLayoutMode = "wide" | "medium" | "narrow";
 
@@ -30,6 +73,950 @@ export type SwarmDashboardTaskFilter =
   | "pending"
   | "blocked"
   | "done";
+
+export type SwarmDashboardPersistedTabState = {
+  readonly version: typeof SWARM_DASHBOARD_STATE_VERSION;
+  readonly activeTab: SwarmDashboardTab;
+  readonly sideRailTab: SwarmDashboardSideRailTab;
+  readonly taskFilter: SwarmDashboardTaskFilter;
+  readonly doneExpanded: boolean;
+};
+
+export const DEFAULT_SWARM_DASHBOARD_TAB_STATE: SwarmDashboardPersistedTabState =
+  {
+    version: SWARM_DASHBOARD_STATE_VERSION,
+    activeTab: "overview",
+    sideRailTab: "collaboration",
+    taskFilter: "all",
+    doneExpanded: false,
+  };
+
+const VALID_TASK_FILTERS: ReadonlySet<string> = new Set<SwarmDashboardTaskFilter>([
+  "all",
+  "active",
+  "pending",
+  "blocked",
+  "done",
+]);
+
+const VALID_V2_TABS: ReadonlySet<string> = new Set<SwarmDashboardTab>(
+  SWARM_DASHBOARD_TABS,
+);
+
+/**
+ * Normalizes persisted v1 (pre-v0.20.0) or v2 dashboard tab state without
+ * dropping `taskFilter` / `doneExpanded`. Resolves the v1 vs v2 `"board"`
+ * naming collision via `version === 2`:
+ * - v1 `activeTab: "board"` -> `"overview"`
+ * - v1 `activeTab: "collaboration"` -> `"board"`
+ * - v1 `activeTab: "activity"` -> `"overview"` + `sideRailTab: "activity"`
+ */
+export function normalizeSwarmDashboardTabState(
+  raw: unknown,
+): SwarmDashboardPersistedTabState {
+  if (!raw || typeof raw !== "object") {
+    return DEFAULT_SWARM_DASHBOARD_TAB_STATE;
+  }
+  const obj = raw as Record<string, unknown>;
+  const version = obj.version;
+  const rawTab = typeof obj.activeTab === "string" ? obj.activeTab : null;
+  const rawSideRail =
+    obj.sideRailTab === "activity" || obj.sideRailTab === "collaboration"
+      ? obj.sideRailTab
+      : "collaboration";
+  const taskFilter: SwarmDashboardTaskFilter =
+    typeof obj.taskFilter === "string" && VALID_TASK_FILTERS.has(obj.taskFilter)
+      ? (obj.taskFilter as SwarmDashboardTaskFilter)
+      : "all";
+  const doneExpanded =
+    typeof obj.doneExpanded === "boolean" ? obj.doneExpanded : false;
+
+  let activeTab: SwarmDashboardTab = "overview";
+  let sideRailTab: SwarmDashboardSideRailTab = rawSideRail;
+
+  if (version === SWARM_DASHBOARD_STATE_VERSION) {
+    if (rawTab && VALID_V2_TABS.has(rawTab)) {
+      activeTab = rawTab as SwarmDashboardTab;
+    } else if (rawTab === "collaboration") {
+      activeTab = "board";
+    } else if (rawTab === "activity") {
+      activeTab = "overview";
+      sideRailTab = "activity";
+    }
+  } else {
+    if (rawTab === "board") {
+      activeTab = "overview";
+    } else if (rawTab === "collaboration") {
+      activeTab = "board";
+    } else if (rawTab === "activity") {
+      activeTab = "overview";
+      sideRailTab = "activity";
+    } else if (rawTab && VALID_V2_TABS.has(rawTab)) {
+      activeTab = rawTab as SwarmDashboardTab;
+    }
+  }
+
+  return {
+    version: SWARM_DASHBOARD_STATE_VERSION,
+    activeTab,
+    sideRailTab,
+    taskFilter,
+    doneExpanded,
+  };
+}
+
+export interface SwarmDashboardRetargetParams {
+  readonly taskId?: string;
+  readonly tab?: SwarmDashboardParamTab;
+  readonly viewVersion?: number;
+  readonly section?: SwarmDashboardBoardSection;
+  readonly messageId?: string;
+  readonly memberId?: string;
+  readonly contractKey?: string;
+  readonly contractVersion?: number;
+}
+
+export interface SwarmDashboardRetargetResolution {
+  readonly nextTabState: SwarmDashboardPersistedTabState;
+  readonly focusContract: FocusedContractTarget | null;
+  readonly jumpTaskId: string | null;
+  readonly jumpMessageId: string | null;
+  readonly focusMemberId: string | null;
+  readonly shouldOpenActivityFeed: boolean;
+  readonly hasAction: boolean;
+}
+
+/**
+ * Resolves incoming deep-link / retarget params into a single atomic tab state
+ * update and optional jump/focus actions, preserving full backwards compatibility
+ * with legacy `tab: "collaboration"` and `tab: "activity"` callers.
+ */
+export function resolveSwarmDashboardRetarget(
+  currentState: SwarmDashboardPersistedTabState,
+  params: SwarmDashboardRetargetParams,
+): SwarmDashboardRetargetResolution {
+  const incomingTaskId = params.taskId?.trim() || null;
+  const incomingContractKey = params.contractKey?.trim() || null;
+  const incomingContractVersion =
+    typeof params.contractVersion === "number" &&
+    Number.isFinite(params.contractVersion)
+      ? Math.trunc(params.contractVersion)
+      : null;
+  const incomingMessageId = params.messageId?.trim() || null;
+  const incomingMemberId = params.memberId?.trim() || null;
+  const incomingTab = params.tab;
+  const incomingSection = params.section;
+
+  // Task jump takes precedence when taskId is supplied (Blueprint §3.2).
+  if (incomingTaskId) {
+    return {
+      nextTabState: {
+        ...currentState,
+        activeTab: "overview",
+      },
+      focusContract: null,
+      jumpTaskId: incomingTaskId,
+      jumpMessageId: null,
+      focusMemberId: incomingMemberId,
+      shouldOpenActivityFeed: false,
+      hasAction: true,
+    };
+  }
+
+  // Contract jump focuses Overview's agreements/contracts section unconditionally.
+  if (incomingContractKey) {
+    return {
+      nextTabState: applyContractJumpToTabState(currentState),
+      focusContract: {
+        contractKey: incomingContractKey,
+        version: incomingContractVersion,
+      },
+      jumpTaskId: null,
+      jumpMessageId: null,
+      focusMemberId: null,
+      shouldOpenActivityFeed: false,
+      hasAction: true,
+    };
+  }
+
+  // Message jump activates Board and triggers a message jump request.
+  if (incomingMessageId) {
+    return {
+      nextTabState: {
+        ...currentState,
+        activeTab: "board",
+      },
+      focusContract: null,
+      jumpTaskId: null,
+      jumpMessageId: incomingMessageId,
+      focusMemberId: incomingMemberId,
+      shouldOpenActivityFeed: false,
+      hasAction: true,
+    };
+  }
+
+  // Explicit tab retarget (supports v2 four-tab names + legacy collaboration/activity).
+  if (incomingTab) {
+    let nextActiveTab: SwarmDashboardTab = currentState.activeTab;
+    let nextSideRailTab: SwarmDashboardSideRailTab = currentState.sideRailTab;
+    let shouldOpenActivityFeed = false;
+
+    if (incomingTab === "collaboration") {
+      if (incomingSection === "contracts" || incomingSection === "claims") {
+        nextActiveTab = "overview";
+        nextSideRailTab = "collaboration";
+      } else if (incomingSection === "activity") {
+        nextActiveTab = "overview";
+        nextSideRailTab = "activity";
+        shouldOpenActivityFeed = true;
+      } else {
+        nextActiveTab = "board";
+      }
+    } else if (incomingTab === "activity") {
+      nextActiveTab = "overview";
+      nextSideRailTab = "activity";
+      shouldOpenActivityFeed = true;
+    } else if (incomingTab === "board") {
+      nextActiveTab = params.viewVersion === 1 ? "overview" : "board";
+    } else {
+      nextActiveTab = incomingTab;
+    }
+
+    return {
+      nextTabState: {
+        ...currentState,
+        activeTab: nextActiveTab,
+        sideRailTab: nextSideRailTab,
+      },
+      focusContract: null,
+      jumpTaskId: null,
+      jumpMessageId: null,
+      focusMemberId: incomingMemberId,
+      shouldOpenActivityFeed,
+      hasAction: true,
+    };
+  }
+
+  // Member deep-link without explicit tab routes to Members.
+  if (incomingMemberId) {
+    return {
+      nextTabState: {
+        ...currentState,
+        activeTab: "members",
+      },
+      focusContract: null,
+      jumpTaskId: null,
+      jumpMessageId: null,
+      focusMemberId: incomingMemberId,
+      shouldOpenActivityFeed: false,
+      hasAction: true,
+    };
+  }
+
+  return {
+    nextTabState: currentState,
+    focusContract: null,
+    jumpTaskId: null,
+    jumpMessageId: null,
+    focusMemberId: null,
+    shouldOpenActivityFeed: false,
+    hasAction: false,
+  };
+}
+
+export interface SwarmDashboardRetargetReadinessInput {
+  readonly resolved: SwarmDashboardRetargetResolution;
+  readonly rootStatus: "loading" | "resolved" | "unresolved" | "error";
+  readonly hasController: boolean;
+  readonly snapshotLoading: boolean;
+  readonly hasBoard: boolean;
+  readonly emptyRun: boolean;
+  readonly directoryRevoked: boolean;
+  readonly scopeKey: string | null;
+}
+
+/**
+ * Determines whether an incoming deep-link / retarget revision can be safely
+ * applied and marked consumed without being dropped by pending root resolution
+ * or an impending initial `scopeKey` transition (Wave 5B P1-6).
+ */
+export function canConsumeSwarmDashboardRetarget(
+  input: SwarmDashboardRetargetReadinessInput,
+): boolean {
+  if (!input.resolved.hasAction) {
+    return true;
+  }
+  if (input.rootStatus === "loading") {
+    return false;
+  }
+  if (input.rootStatus !== "resolved") {
+    return (
+      !input.resolved.jumpTaskId &&
+      !input.resolved.jumpMessageId &&
+      !input.resolved.focusContract &&
+      !input.resolved.focusMemberId
+    );
+  }
+  if (!input.hasController || !input.scopeKey) {
+    return false;
+  }
+  if (input.snapshotLoading) {
+    return false;
+  }
+  if (input.directoryRevoked) {
+    return false;
+  }
+  if (input.resolved.jumpTaskId && !input.hasBoard) {
+    return false;
+  }
+  const scopeSettled = input.hasBoard || input.emptyRun;
+  if (!scopeSettled) {
+    return false;
+  }
+  return true;
+}
+
+export interface SwarmAgentNavigationResolution {
+  readonly navigable: boolean;
+  readonly workspaceId: string | null;
+}
+
+export interface ResolveSwarmAgentNavigationInput {
+  readonly agentId: string | null | undefined;
+  readonly directoryRevoked?: boolean;
+  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly fallbackOwnerNavigable?: boolean | null;
+  readonly fallbackWorkspaceId?: string | null;
+}
+
+/**
+ * Unified authoritative navigation eligibility resolver (Wave 5B P1-4 / Wave 6B R2-2-P1-4):
+ * - Strictly denies navigation when `directoryRevoked` is true or `agentId` is blank.
+ * - Whenever a v1 `dashboard` projection is present (regardless of whether
+ *   `dashboard.truncated` is true for edges/messages), live membership in
+ *   `dashboard.members` or `dashboard.otherAgents` is strictly authoritative:
+ *   any ID absent from the v1 directory fails closed (`navigable: false`) and
+ *   NEVER falls back to stale task `ownerNavigable` metadata.
+ * - Only when no v1 `dashboard` projection exists (legacy server or degraded
+ *   projection) does it check explicit `fallbackOwnerNavigable === true` AND a
+ *   non-null `fallbackWorkspaceId`.
+ */
+export function resolveSwarmAgentNavigation(
+  input: ResolveSwarmAgentNavigationInput,
+): SwarmAgentNavigationResolution {
+  const trimmedId = input.agentId?.trim() || null;
+  if (!trimmedId || input.directoryRevoked) {
+    return { navigable: false, workspaceId: null };
+  }
+
+  const dashboard = input.dashboard ?? null;
+  if (dashboard) {
+    for (const member of dashboard.members) {
+      if (member.agentId === trimmedId) {
+        const wsId = member.agentWorkspaceId?.trim() || null;
+        return {
+          navigable: member.navigable === true && wsId !== null,
+          workspaceId: wsId,
+        };
+      }
+    }
+    for (const other of dashboard.otherAgents) {
+      if (other.agentId === trimmedId) {
+        const wsId = other.agentWorkspaceId?.trim() || null;
+        return {
+          navigable: other.navigable === true && wsId !== null,
+          workspaceId: wsId,
+        };
+      }
+    }
+    return { navigable: false, workspaceId: null };
+  }
+
+  const fallbackWs = input.fallbackWorkspaceId?.trim() || null;
+  if (input.fallbackOwnerNavigable === true && fallbackWs !== null) {
+    return { navigable: true, workspaceId: fallbackWs };
+  }
+  return { navigable: false, workspaceId: null };
+}
+
+export function isSwarmTaskOwnerInteractive(params: {
+  readonly ownerAgentId: string | null | undefined;
+  readonly ownerNavigable?: boolean;
+  readonly crossWorkspace: boolean;
+  readonly hasOpenAgent: boolean;
+  readonly hasOpenWorkspace: boolean;
+  readonly hasWorkspaceLayoutOpen: boolean;
+}): boolean {
+  const trimmedId = params.ownerAgentId?.trim() || null;
+  if (!trimmedId || params.ownerNavigable === false) {
+    return false;
+  }
+  if (params.crossWorkspace) {
+    return params.hasOpenAgent || params.hasOpenWorkspace;
+  }
+  return params.hasOpenAgent || params.hasWorkspaceLayoutOpen;
+}
+
+export interface SwarmFileClaimOwnerNavigation {
+  readonly navigable: boolean;
+  readonly workspaceId: string | null;
+  readonly crossWorkspace: boolean;
+}
+
+/**
+ * Unified v1-directory-checked navigation resolver for Overview collaboration
+ * file claim owners (R3-2-P1-2 / R4-2-P1-2). Reuses
+ * `resolveSwarmAgentNavigation` and `isSwarmTaskOwnerInteractive` so claim
+ * owners absent from v1 `dashboard`, on a v1 server with `dashboard: null`
+ * (projection missing/degraded), or lacking navigation capabilities render as
+ * static labels and never invoke `openAgent`. Only legacy servers
+ * (`isLegacyServer: true` with `dashboard == null`) fall back to
+ * `claimWorkspaceId`.
+ */
+export function resolveSwarmFileClaimOwnerNavigation(params: {
+  readonly ownerAgentId: string | null | undefined;
+  readonly claimWorkspaceId: string | null | undefined;
+  readonly currentWorkspaceId: string;
+  readonly directoryRevoked?: boolean;
+  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly isLegacyServer?: boolean;
+  readonly hasOpenAgent: boolean;
+  readonly hasOpenWorkspace: boolean;
+  readonly hasWorkspaceLayoutOpen: boolean;
+}): SwarmFileClaimOwnerNavigation {
+  const isLegacyServer = params.isLegacyServer === true;
+  if (params.directoryRevoked) {
+    return {
+      navigable: false,
+      workspaceId: null,
+      crossWorkspace: false,
+    };
+  }
+  if (!params.dashboard && !isLegacyServer) {
+    return {
+      navigable: false,
+      workspaceId: null,
+      crossWorkspace: false,
+    };
+  }
+  const resolved = resolveSwarmAgentNavigation({
+    agentId: params.ownerAgentId,
+    directoryRevoked: params.directoryRevoked,
+    dashboard: params.dashboard,
+    fallbackOwnerNavigable: !params.dashboard && isLegacyServer ? true : null,
+    fallbackWorkspaceId:
+      !params.dashboard && isLegacyServer
+        ? (params.claimWorkspaceId ?? null)
+        : null,
+  });
+  const targetWorkspaceId = resolved.workspaceId;
+  const crossWorkspace = Boolean(
+    targetWorkspaceId &&
+      params.currentWorkspaceId &&
+      targetWorkspaceId !== params.currentWorkspaceId,
+  );
+  const interactive =
+    resolved.navigable &&
+    isSwarmTaskOwnerInteractive({
+      ownerAgentId: params.ownerAgentId,
+      ownerNavigable: resolved.navigable,
+      crossWorkspace,
+      hasOpenAgent: params.hasOpenAgent,
+      hasOpenWorkspace: params.hasOpenWorkspace,
+      hasWorkspaceLayoutOpen: params.hasWorkspaceLayoutOpen,
+    });
+  return {
+    navigable: interactive,
+    workspaceId: interactive ? targetWorkspaceId : null,
+    crossWorkspace,
+  };
+}
+
+export interface PendingContractScrollRequest {
+  readonly contractKey: string;
+  readonly version: number | null;
+  readonly seq: number;
+  readonly scopeKey: string | null;
+  readonly scopeToken: number;
+}
+
+export function buildSwarmContractOffsetKey(
+  contractKey: string,
+  version: number,
+): string {
+  return `${contractKey.trim()}\0${version}`;
+}
+
+/**
+ * Computes the outer ScrollView Y offset for a focused contract card in narrow
+ * Overview layout by summing the narrow Overview container, side panels
+ * container, collaboration view wrapper, and contract card Y offset inside
+ * `SwarmCollaborationView` (R3-2-P2-2). Returns `null` until all required
+ * layout offsets are reported and finite.
+ */
+export function computeDashboardContractScrollY(params: {
+  readonly target: FocusedContractTarget;
+  readonly contracts: readonly WorkspaceSwarmContractSummary[];
+  readonly narrowOverviewOffsetY: number | null;
+  readonly sideSectionOffsetY: number | null;
+  readonly collaborationOffsetY: number | null;
+  readonly cardOffsetsInCollaboration: ReadonlyMap<string, number>;
+  readonly topPadding?: number;
+}): number | null {
+  const {
+    target,
+    contracts,
+    narrowOverviewOffsetY,
+    sideSectionOffsetY,
+    collaborationOffsetY,
+    cardOffsetsInCollaboration,
+    topPadding = 16,
+  } = params;
+  if (
+    narrowOverviewOffsetY === null ||
+    sideSectionOffsetY === null ||
+    collaborationOffsetY === null ||
+    !Number.isFinite(narrowOverviewOffsetY) ||
+    !Number.isFinite(sideSectionOffsetY) ||
+    !Number.isFinite(collaborationOffsetY)
+  ) {
+    return null;
+  }
+  const matched = contracts.find((contract) =>
+    matchesFocusedContract(contract, target),
+  );
+  if (!matched) {
+    return null;
+  }
+  const cardOffsetY = cardOffsetsInCollaboration.get(
+    buildSwarmContractOffsetKey(matched.contractKey, matched.version),
+  );
+  if (cardOffsetY === undefined || !Number.isFinite(cardOffsetY)) {
+    return null;
+  }
+  return Math.max(
+    0,
+    narrowOverviewOffsetY +
+      sideSectionOffsetY +
+      collaborationOffsetY +
+      cardOffsetY -
+      topPadding,
+  );
+}
+
+export interface SwarmTaskMessageLinkInfo {
+  readonly count: number;
+  readonly latestMessageId: string;
+}
+
+function inferTaskMessageLegacyAudience(
+  msg: WorkspaceSwarmMessageSummary,
+): BoardMessageAudience {
+  if (msg.toAgentId?.trim()) return "direct";
+  if (msg.toRoleId?.trim()) return "role";
+  if (msg.toTaskId?.trim()) return "task";
+  if (msg.taskId?.trim()) return "scoped";
+  return "unknown";
+}
+
+/**
+ * Indexes recent public, jumpable board messages by associated task ID
+ * (`msg.taskId` and `msg.toTaskId`) so Overview task cards link straight to
+ * Board filtered by that task and jump ONLY to the latest public message,
+ * skipping private/directed/redacted messages (Wave 5B P1-5 / Wave 6B R2-3-P2-2).
+ */
+export function buildSwarmTaskMessageLinkMap(
+  messages: readonly WorkspaceSwarmMessageSummary[] | null | undefined,
+  messageRoutes?: readonly SwarmDashboardMessageRoute[] | null,
+): ReadonlyMap<string, SwarmTaskMessageLinkInfo> {
+  const map = new Map<
+    string,
+    { count: number; latestMessageId: string; latestCreatedAt: number }
+  >();
+  if (!messages || messages.length === 0) {
+    return new Map();
+  }
+  const routesById = new Map<string, SwarmDashboardMessageRoute>();
+  if (Array.isArray(messageRoutes)) {
+    for (const route of messageRoutes) {
+      const id = route.messageId?.trim();
+      if (id && !routesById.has(id)) {
+        routesById.set(id, route);
+      }
+    }
+  }
+  const record = (
+    taskId: string | null | undefined,
+    msg: WorkspaceSwarmMessageSummary,
+  ) => {
+    const trimmedTaskId = taskId?.trim();
+    const trimmedMsgId = msg.messageId?.trim();
+    if (!trimmedTaskId || !trimmedMsgId) return;
+    const prev = map.get(trimmedTaskId);
+    if (!prev) {
+      map.set(trimmedTaskId, {
+        count: 1,
+        latestMessageId: trimmedMsgId,
+        latestCreatedAt: msg.createdAtMs,
+      });
+      return;
+    }
+    prev.count += 1;
+    if (msg.createdAtMs >= prev.latestCreatedAt) {
+      prev.latestCreatedAt = msg.createdAtMs;
+      prev.latestMessageId = trimmedMsgId;
+    }
+  };
+  for (const msg of messages) {
+    const trimmedMsgId = msg.messageId?.trim();
+    if (!trimmedMsgId) continue;
+    const route = routesById.get(trimmedMsgId) ?? null;
+    const audience: BoardMessageAudience = route
+      ? route.audience
+      : inferTaskMessageLegacyAudience(msg);
+    const isPrivate =
+      isSwarmBoardPrivatePlaceholder(msg.body) ||
+      isSwarmBoardDefensivePrivateMessage(msg, route, audience);
+    if (isPrivate) {
+      continue;
+    }
+    const sourceTaskId = msg.taskId?.trim() || null;
+    const targetTaskId = msg.toTaskId?.trim() || null;
+    if (sourceTaskId) {
+      record(sourceTaskId, msg);
+    }
+    if (targetTaskId && targetTaskId !== sourceTaskId) {
+      record(targetTaskId, msg);
+    }
+  }
+  const result = new Map<string, SwarmTaskMessageLinkInfo>();
+  for (const [taskId, info] of map.entries()) {
+    result.set(taskId, {
+      count: info.count,
+      latestMessageId: info.latestMessageId,
+    });
+  }
+  return result;
+}
+
+export type SwarmDashboardLiveBadgeTone = "danger" | "warning" | "success";
+
+export type SwarmDashboardLiveBadgeLabelKey =
+  | "dashboard.revokedBadge"
+  | "dashboard.liveStale"
+  | "dashboard.liveDisconnected"
+  | "dashboard.liveReconnecting"
+  | "dashboard.liveSyncing"
+  | "dashboard.directoryReconnectingBadge"
+  | "dashboard.liveConnected";
+
+export interface SwarmDashboardLiveBadgeState {
+  readonly tone: SwarmDashboardLiveBadgeTone;
+  readonly labelKey: SwarmDashboardLiveBadgeLabelKey;
+}
+
+export type SwarmDashboardSubscriptionStatus =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "reconnecting";
+
+/**
+ * Resolves the authoritative header live-connection badge across run updates,
+ * directory subscription status, and revocation state (R2-2-P2-1 / R2-2-P2-3).
+ */
+export function resolveSwarmDashboardLiveBadge(input: {
+  readonly directoryRevoked: boolean;
+  readonly needsResync: boolean;
+  readonly subscriptionState: SwarmDashboardSubscriptionStatus;
+  readonly syncing: boolean;
+  readonly latestEventSeq: number;
+  readonly consumedSeq: number;
+  readonly error: string | null;
+  readonly subscribed: boolean;
+  readonly isLegacyServer: boolean;
+  readonly directorySubscriptionSupported?: boolean;
+  readonly directorySubscriptionDegraded?: boolean;
+  readonly directorySubscriptionState?: SwarmDashboardSubscriptionStatus;
+}): SwarmDashboardLiveBadgeState {
+  if (input.directoryRevoked) {
+    return { tone: "danger", labelKey: "dashboard.revokedBadge" };
+  }
+  if (input.needsResync) {
+    return { tone: "danger", labelKey: "dashboard.liveStale" };
+  }
+  if (input.subscriptionState === "disconnected") {
+    return { tone: "danger", labelKey: "dashboard.liveDisconnected" };
+  }
+  if (
+    input.subscriptionState === "reconnecting" ||
+    input.subscriptionState === "connecting"
+  ) {
+    return { tone: "warning", labelKey: "dashboard.liveReconnecting" };
+  }
+  if (input.syncing) {
+    return { tone: "warning", labelKey: "dashboard.liveSyncing" };
+  }
+  if (input.latestEventSeq > input.consumedSeq || input.error !== null) {
+    return { tone: "danger", labelKey: "dashboard.liveStale" };
+  }
+  if (input.subscribed) {
+    const directorySubActiveRequired =
+      !input.isLegacyServer &&
+      input.directorySubscriptionSupported !== false &&
+      input.directorySubscriptionDegraded !== true &&
+      input.directorySubscriptionState !== undefined;
+    if (
+      directorySubActiveRequired &&
+      input.directorySubscriptionState !== "connected"
+    ) {
+      return {
+        tone: "warning",
+        labelKey: "dashboard.directoryReconnectingBadge",
+      };
+    }
+    return { tone: "success", labelKey: "dashboard.liveConnected" };
+  }
+  return { tone: "danger", labelKey: "dashboard.liveDisconnected" };
+}
+
+export type SwarmDashboardRenderBranch = "loading" | "error" | "shell";
+
+/**
+ * Determines the top-level render branch after Root resolution succeeds.
+ * `directoryRevoked` strictly takes precedence over loading/error early returns
+ * so the 4-tab shell and revoked banner stay visible even when clicking Refresh
+ * returns `ok: false` (R2-2-P2-3).
+ */
+export function resolveSwarmDashboardRenderBranch(input: {
+  readonly directoryRevoked: boolean;
+  readonly loading: boolean;
+  readonly hasError: boolean;
+  readonly hasBoard: boolean;
+  readonly emptyRun: boolean;
+}): SwarmDashboardRenderBranch {
+  if (input.directoryRevoked) {
+    return "shell";
+  }
+  if (input.loading && !input.hasBoard && !input.emptyRun) {
+    return "loading";
+  }
+  if (input.hasError && !input.hasBoard && !input.emptyRun) {
+    return "error";
+  }
+  return "shell";
+}
+
+export interface SwarmDashboardDegradationNotices {
+  readonly showProjectionDegradedNotice: boolean;
+  readonly showDirectorySubscriptionDegradedNotice: boolean;
+  readonly showDirectoryIncompleteNotice: boolean;
+  readonly showProjectionTruncatedNotice: boolean;
+}
+
+/**
+ * Determines which degradation/compatibility banners to render in the dashboard
+ * shell across legacy servers, projection degradation, and directory
+ * subscription degradation (R2-2-P2-1).
+ */
+export function resolveSwarmDashboardDegradationNotices(input: {
+  readonly directoryRevoked: boolean;
+  readonly isLegacyServer: boolean;
+  readonly projectionDegraded: boolean;
+  readonly directorySubscriptionDegraded: boolean;
+  readonly hasDashboard: boolean;
+  readonly directoryComplete: boolean;
+  readonly truncated: boolean;
+}): SwarmDashboardDegradationNotices {
+  if (input.directoryRevoked) {
+    return {
+      showProjectionDegradedNotice: false,
+      showDirectorySubscriptionDegradedNotice: false,
+      showDirectoryIncompleteNotice: false,
+      showProjectionTruncatedNotice: false,
+    };
+  }
+  const projectionLimited = input.isLegacyServer || input.projectionDegraded;
+  return {
+    showProjectionDegradedNotice: projectionLimited,
+    showDirectorySubscriptionDegradedNotice:
+      !input.isLegacyServer && input.directorySubscriptionDegraded,
+    showDirectoryIncompleteNotice:
+      !projectionLimited && input.hasDashboard && !input.directoryComplete,
+    showProjectionTruncatedNotice:
+      !projectionLimited && input.hasDashboard && input.truncated,
+  };
+}
+
+export interface SwarmScopeCapture<TController> {
+  readonly controller: TController | null;
+  readonly scopeKey: string | null;
+  readonly token: number;
+}
+
+export interface SwarmDashboardScopeGuard<TController> {
+  syncRender(scopeKey: string | null, controller: TController | null): boolean;
+  capture(): SwarmScopeCapture<TController>;
+  isCurrent(captured: SwarmScopeCapture<TController>): boolean;
+  invalidate(): void;
+  getToken(): number;
+  getAuthoritativeScopeKey(): string | null;
+  getActiveController(): TController | null;
+}
+
+/**
+ * Synchronous render-phase scope & controller guard for async Brief receipts
+ * and task scroll retry timers, eliminating the race window before React's
+ * passive `useEffect` runs (R2-2-P2-4).
+ */
+export function createSwarmDashboardScopeGuard<
+  TController,
+>(): SwarmDashboardScopeGuard<TController> {
+  let authoritativeScopeKey: string | null = null;
+  let activeController: TController | null = null;
+  let token = 0;
+
+  return {
+    syncRender(scopeKey, controller) {
+      const changed =
+        (authoritativeScopeKey !== null && scopeKey !== authoritativeScopeKey) ||
+        (activeController !== null && controller !== activeController);
+      authoritativeScopeKey = scopeKey;
+      activeController = controller;
+      if (changed) {
+        token += 1;
+      }
+      return changed;
+    },
+    capture() {
+      return {
+        controller: activeController,
+        scopeKey: authoritativeScopeKey,
+        token,
+      };
+    },
+    isCurrent(captured) {
+      return (
+        captured.controller === activeController &&
+        captured.scopeKey === authoritativeScopeKey &&
+        captured.token === token
+      );
+    },
+    invalidate() {
+      token += 1;
+    },
+    getToken() {
+      return token;
+    },
+    getAuthoritativeScopeKey() {
+      return authoritativeScopeKey;
+    },
+    getActiveController() {
+      return activeController;
+    },
+  };
+}
+
+export interface SwarmDashboardPresenceTracker {
+  /**
+   * Synchronously tracks scope transitions. When `scopeKey` changes, clears
+   * the cached measured rect, advances measurement generation, and unregisters
+   * the old rect from `registry` so scope A's rect is NEVER registered under B
+   * before B completes a fresh `measureInWindow` (R2-2-P2-5).
+   */
+  syncScope(params: {
+    readonly scopeKey: string;
+    readonly registry?: SwarmDashboardPresenceRegistry | null;
+    readonly instanceId: string;
+  }): boolean;
+  /** Starts a new measurement generation and returns a scoped commit function. */
+  beginMeasure(params: {
+    readonly workspaceId: string;
+    readonly tabId: string | null;
+    readonly rootCommanderId: string;
+    readonly registry?: SwarmDashboardPresenceRegistry | null;
+    readonly instanceId: string;
+  }): {
+    readonly seq: number;
+    readonly scopeKey: string;
+    readonly commit: (rect: SwarmDashboardWindowRect | null) => boolean;
+  };
+  getLastMeasuredRect(): SwarmDashboardWindowRect | null;
+  getMeasureSeq(): number;
+  getScopeKey(): string | null;
+  dispose(
+    registry?: SwarmDashboardPresenceRegistry | null,
+    instanceId?: string,
+  ): void;
+}
+
+export function createSwarmDashboardPresenceTracker(): SwarmDashboardPresenceTracker {
+  let currentScopeKey: string | null = null;
+  let lastMeasuredRect: SwarmDashboardWindowRect | null = null;
+  let measureSeq = 0;
+  let disposed = false;
+
+  return {
+    syncScope({ scopeKey, registry, instanceId }) {
+      const changed = currentScopeKey !== null && currentScopeKey !== scopeKey;
+      currentScopeKey = scopeKey;
+      if (changed) {
+        lastMeasuredRect = null;
+        measureSeq += 1;
+        if (instanceId) {
+          registry?.remove(instanceId);
+        }
+      }
+      return changed;
+    },
+    beginMeasure({ workspaceId, tabId, rootCommanderId, registry, instanceId }) {
+      measureSeq += 1;
+      const capturedSeq = measureSeq;
+      const capturedScopeKey = currentScopeKey ?? "";
+      return {
+        seq: capturedSeq,
+        scopeKey: capturedScopeKey,
+        commit(rect) {
+          if (
+            disposed ||
+            capturedSeq !== measureSeq ||
+            capturedScopeKey !== currentScopeKey
+          ) {
+            return false;
+          }
+          lastMeasuredRect = rect;
+          if (!registry || !rootCommanderId.trim() || !instanceId) {
+            return true;
+          }
+          registry.upsert(instanceId, {
+            workspaceId,
+            tabId,
+            rootCommanderId,
+            rect,
+          });
+          return true;
+        },
+      };
+    },
+    getLastMeasuredRect() {
+      return lastMeasuredRect;
+    },
+    getMeasureSeq() {
+      return measureSeq;
+    },
+    getScopeKey() {
+      return currentScopeKey;
+    },
+    dispose(registry, instanceId) {
+      disposed = true;
+      measureSeq += 1;
+      lastMeasuredRect = null;
+      if (instanceId) {
+        registry?.remove(instanceId);
+      }
+    },
+  };
+}
 
 export const SWARM_DASHBOARD_WIDE_MIN_WIDTH = 960;
 export const SWARM_DASHBOARD_MEDIUM_MIN_WIDTH = 560;
@@ -238,18 +1225,19 @@ export function resolvePanelTaskScrollOffset(
 
 /**
  * Applies a contract jump to dashboard tab state unconditionally across both
- * `activeTab` and `sideRailTab` so responsive measurement changes (`>=960` to `<960`)
- * never strand the highlighted contract on an inactive tab.
+ * `activeTab` (`"overview"`) and `sideRailTab` (`"collaboration"`) so responsive
+ * measurement changes (`>=960` to `<960`) never strand the highlighted contract
+ * on an inactive tab.
  */
 export function applyContractJumpToTabState<
   T extends {
     readonly activeTab: SwarmDashboardTab;
-    readonly sideRailTab: "collaboration" | "activity";
+    readonly sideRailTab: SwarmDashboardSideRailTab;
   },
 >(state: T): T {
   return {
     ...state,
-    activeTab: "collaboration",
+    activeTab: "overview",
     sideRailTab: "collaboration",
   };
 }
@@ -1136,20 +2124,25 @@ function buildRawSwarmDashboardAgentLabelMap(
   board: WorkspaceSwarmBoardSummary | null | undefined,
   events: readonly SwarmEvent[] = [],
   agentTitlesById?: ReadonlyMap<string, string> | null,
+  dashboard?: SwarmDashboardProjectionV1 | null,
 ): Map<string, string> {
   const map = new Map<string, string>();
-  if (!board) return map;
+  if (!board && !dashboard && (!agentTitlesById || agentTitlesById.size === 0)) {
+    return map;
+  }
 
   const resolvedTitles = new Map<string, string>();
-  const boardTitles = (
-    board as WorkspaceSwarmBoardSummary & WithOptionalAgentTitles
-  ).agentTitles;
-  if (boardTitles) {
-    for (const entry of boardTitles) {
-      const id = entry.agentId?.trim();
-      const title = entry.title?.trim();
-      if (id && title) {
-        resolvedTitles.set(id, title);
+  if (board) {
+    const boardTitles = (
+      board as WorkspaceSwarmBoardSummary & WithOptionalAgentTitles
+    ).agentTitles;
+    if (boardTitles) {
+      for (const entry of boardTitles) {
+        const id = entry.agentId?.trim();
+        const title = entry.title?.trim();
+        if (id && title) {
+          resolvedTitles.set(id, title);
+        }
       }
     }
   }
@@ -1182,15 +2175,26 @@ function buildRawSwarmDashboardAgentLabelMap(
         : trimmedId,
     );
   };
-  for (const task of board.tasks) {
-    register(task.ownerAgentId, task.ownerRoleId ?? task.roleId);
+  if (board) {
+    for (const task of board.tasks) {
+      register(task.ownerAgentId, task.ownerRoleId ?? task.roleId);
+    }
+    for (const claim of board.fileClaims ?? []) {
+      register(claim.ownerAgentId, claim.ownerRoleId);
+    }
+    for (const msg of board.recentMessages) {
+      register(msg.fromAgentId, msg.fromRoleId);
+      register(msg.toAgentId, msg.toRoleId);
+    }
   }
-  for (const claim of board.fileClaims ?? []) {
-    register(claim.ownerAgentId, claim.ownerRoleId);
-  }
-  for (const msg of board.recentMessages) {
-    register(msg.fromAgentId, msg.fromRoleId);
-    register(msg.toAgentId, msg.toRoleId);
+  if (dashboard) {
+    for (const member of dashboard.members) {
+      register(member.agentId, member.roleId);
+    }
+    for (const other of dashboard.otherAgents) {
+      register(other.agentId, other.roleId);
+    }
+    register(dashboard.rootCommanderId, null);
   }
   for (const ev of events) {
     register(ev.actorAgentId, ev.actorRoleId);
@@ -1211,29 +2215,33 @@ export function buildSwarmDashboardAgentDisplayPartsMap(
   board: WorkspaceSwarmBoardSummary | null | undefined,
   events: readonly SwarmEvent[] = [],
   agentTitlesById?: ReadonlyMap<string, string> | null,
+  dashboard?: SwarmDashboardProjectionV1 | null,
 ): ReadonlyMap<string, SwarmAgentDisplayParts> {
   const rawMap = buildRawSwarmDashboardAgentLabelMap(
     board,
     events,
     agentTitlesById,
+    dashboard,
   );
   return deduplicateSwarmAgentDisplayPartsMap(rawMap);
 }
 
 /**
  * Builds the deduplicated `agentId -> display label` map for the full-width
- * Swarm Dashboard from board participants, loaded journal events, and resolved
- * real session titles (from `agentTitlesById` and `board.agentTitles`).
+ * Swarm Dashboard from board participants, loaded journal events, dashboard
+ * directory members/otherAgents, and resolved real session titles.
  */
 export function buildSwarmDashboardAgentLabelMap(
   board: WorkspaceSwarmBoardSummary | null | undefined,
   events: readonly SwarmEvent[] = [],
   agentTitlesById?: ReadonlyMap<string, string> | null,
+  dashboard?: SwarmDashboardProjectionV1 | null,
 ): ReadonlyMap<string, string> {
   const rawMap = buildRawSwarmDashboardAgentLabelMap(
     board,
     events,
     agentTitlesById,
+    dashboard,
   );
   return deduplicateSwarmAgentLabelMap(rawMap);
 }

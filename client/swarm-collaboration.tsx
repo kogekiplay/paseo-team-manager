@@ -5,9 +5,10 @@ import {
 
 type PluginTheme = PluginSurfaceProps["theme"];
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type {
+  SwarmDashboardProjectionV1,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmContractSummary,
   WorkspaceSwarmFileClaimSummary,
@@ -16,9 +17,11 @@ import {
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
   matchesFocusedContract,
+  resolveSwarmFileClaimOwnerNavigation,
   SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS,
   type FocusedContractTarget,
   type SwarmAgentDisplayParts,
+  type SwarmFileClaimOwnerNavigation,
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import {
@@ -31,10 +34,18 @@ export interface SwarmCollaborationViewProps {
   readonly currentWorkspaceId: string;
   readonly agentLabelById: ReadonlyMap<string, string>;
   readonly agentDisplayPartsById?: ReadonlyMap<string, SwarmAgentDisplayParts>;
+  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly directoryRevoked?: boolean;
+  readonly isLegacyServer?: boolean;
   readonly focusedContract?: FocusedContractTarget | null;
   readonly navigation: SwarmNavigationCapabilities;
   readonly theme: PluginTheme;
   readonly onJumpToTask?: (taskId: string) => void;
+  readonly onContractCardLayout?: (
+    contractKey: string,
+    version: number,
+    offsetYInCollaboration: number,
+  ) => void;
   readonly onToast?: (message: string) => void;
 }
 
@@ -71,10 +82,14 @@ export function SwarmCollaborationView({
   currentWorkspaceId,
   agentLabelById,
   agentDisplayPartsById,
+  dashboard = null,
+  directoryRevoked = false,
+  isLegacyServer = false,
   focusedContract,
   navigation,
   theme,
   onJumpToTask,
+  onContractCardLayout,
   onToast,
 }: SwarmCollaborationViewProps) {
   const { t } = useTranslation(swarmMessages);
@@ -82,6 +97,43 @@ export function SwarmCollaborationView({
   const fileClaims = board.fileClaims ?? [];
   const recentMessages = board.recentMessages ?? [];
   const brief = board.brief ?? null;
+
+  const contractsSectionOffsetYRef = useRef<number | null>(null);
+  const contractsListOffsetYRef = useRef<number | null>(null);
+  const contractCardYByKeyRef = useRef<
+    Map<
+      string,
+      {
+        readonly contractKey: string;
+        readonly version: number;
+        readonly y: number;
+      }
+    >
+  >(new Map());
+
+  const reportContractCardLayout = useCallback(
+    (contractKey: string, version: number, cardY: number) => {
+      const sectionY = contractsSectionOffsetYRef.current;
+      const listY = contractsListOffsetYRef.current;
+      if (
+        sectionY === null ||
+        listY === null ||
+        !Number.isFinite(sectionY) ||
+        !Number.isFinite(listY) ||
+        !Number.isFinite(cardY)
+      ) {
+        return;
+      }
+      onContractCardLayout?.(contractKey, version, sectionY + listY + cardY);
+    },
+    [onContractCardLayout],
+  );
+
+  const flushContractCardLayouts = useCallback(() => {
+    for (const entry of contractCardYByKeyRef.current.values()) {
+      reportContractCardLayout(entry.contractKey, entry.version, entry.y);
+    }
+  }, [reportContractCardLayout]);
 
   const styles = useMemo(
     () =>
@@ -256,12 +308,18 @@ export function SwarmCollaborationView({
     [theme],
   );
 
-  const handleOpenClaimOwner = (claim: WorkspaceSwarmFileClaimSummary) => {
+  const handleOpenClaimOwner = (
+    claim: WorkspaceSwarmFileClaimSummary,
+    claimNav: SwarmFileClaimOwnerNavigation,
+  ) => {
+    if (!claimNav.navigable || !claimNav.workspaceId) {
+      return;
+    }
     const label = agentLabelById.get(claim.ownerAgentId) ?? claim.ownerAgentId;
     const res = navigateToSwarmAgent(
       {
         agentId: claim.ownerAgentId,
-        ownerWorkspaceId: claim.workspaceId,
+        ownerWorkspaceId: claimNav.workspaceId,
         currentWorkspaceId,
       },
       navigation,
@@ -375,7 +433,14 @@ export function SwarmCollaborationView({
       </View>
 
       {/* 2. Contracts */}
-      <View style={styles.sectionCard}>
+      <View
+        style={styles.sectionCard}
+        testID="swarm-collaboration-contracts-section"
+        onLayout={(event) => {
+          contractsSectionOffsetYRef.current = event.nativeEvent.layout.y;
+          flushContractCardLayouts();
+        }}
+      >
         <View style={styles.sectionHeader}>
           <Icon name="FileText" size={14} color={theme.colors.accent} />
           <Text style={styles.sectionTitle}>
@@ -388,7 +453,14 @@ export function SwarmCollaborationView({
             {t("collaboration.contractsEmpty")}
           </Text>
         ) : (
-          <View style={styles.listGap}>
+          <View
+            style={styles.listGap}
+            testID="swarm-collaboration-contracts-list"
+            onLayout={(event) => {
+              contractsListOffsetYRef.current = event.nativeEvent.layout.y;
+              flushContractCardLayouts();
+            }}
+          >
             {contracts.map((contract) => {
               const isFocused = matchesFocusedContract(
                 contract,
@@ -410,6 +482,23 @@ export function SwarmCollaborationView({
               return (
                 <View
                   key={`contract-${contract.contractKey}-${contract.version}`}
+                  testID={`swarm-contract-card-${contract.contractKey}-v${contract.version}`}
+                  onLayout={(event) => {
+                    const cardY = event.nativeEvent.layout.y;
+                    contractCardYByKeyRef.current.set(
+                      `${contract.contractKey}\0${contract.version}`,
+                      {
+                        contractKey: contract.contractKey,
+                        version: contract.version,
+                        y: cardY,
+                      },
+                    );
+                    reportContractCardLayout(
+                      contract.contractKey,
+                      contract.version,
+                      cardY,
+                    );
+                  }}
                   style={[
                     styles.itemCard,
                     isFocused ? styles.itemCardFocused : null,
@@ -537,14 +626,72 @@ export function SwarmCollaborationView({
                       const ownerDisplayName = ownerParts?.label ?? ownerName;
                       const ownerDisambiguator =
                         ownerParts?.disambiguator ?? null;
+                      const claimNav = resolveSwarmFileClaimOwnerNavigation({
+                        ownerAgentId: claim.ownerAgentId,
+                        claimWorkspaceId: claim.workspaceId,
+                        currentWorkspaceId,
+                        directoryRevoked,
+                        dashboard,
+                        isLegacyServer,
+                        hasOpenAgent: typeof navigation.openAgent === "function",
+                        hasOpenWorkspace:
+                          typeof navigation.openWorkspace === "function",
+                        hasWorkspaceLayoutOpen:
+                          typeof navigation.workspaceLayout?.open ===
+                          "function",
+                      });
+                      const ownerBadgeLabel = t(
+                        "collaboration.claimOwnerLabel",
+                        {
+                          role: claim.ownerRoleId,
+                          agent: ownerDisplayName,
+                        },
+                      );
+                      if (!claimNav.navigable) {
+                        return (
+                          <View
+                            style={[styles.pill, styles.pillMuted]}
+                            testID={`swarm-claim-owner-static-${claim.taskId}-${claim.path}`}
+                          >
+                            <Icon
+                              name={claimNav.crossWorkspace ? "GitBranch" : "User"}
+                              size={10}
+                              color={theme.colors.foregroundMuted}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              ellipsizeMode="tail"
+                              style={[
+                                styles.pillTextMuted,
+                                styles.truncatableText,
+                              ]}
+                            >
+                              {ownerBadgeLabel}
+                            </Text>
+                            {ownerDisambiguator ? (
+                              <Text
+                                numberOfLines={1}
+                                style={styles.disambiguatorTag}
+                              >
+                                {ownerDisambiguator}
+                              </Text>
+                            ) : null}
+                          </View>
+                        );
+                      }
                       return (
                         <Pressable
                           accessibilityRole="button"
-                          onPress={() => handleOpenClaimOwner(claim)}
+                          onPress={() => handleOpenClaimOwner(claim, claimNav)}
                           style={styles.linkPill}
+                          testID={`swarm-claim-owner-link-${claim.taskId}-${claim.path}`}
                         >
                           <Icon
-                            name="ExternalLink"
+                            name={
+                              claimNav.crossWorkspace
+                                ? "GitBranch"
+                                : "ExternalLink"
+                            }
                             size={10}
                             color={theme.colors.accent}
                           />
@@ -556,10 +703,7 @@ export function SwarmCollaborationView({
                               styles.truncatableText,
                             ]}
                           >
-                            {t("collaboration.claimOwnerLabel", {
-                              role: claim.ownerRoleId,
-                              agent: ownerDisplayName,
-                            })}
+                            {ownerBadgeLabel}
                           </Text>
                           {ownerDisambiguator ? (
                             <Text

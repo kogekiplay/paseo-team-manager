@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ProviderCatalogEntry } from "../shared/contracts.ts";
 import { normalizeDirectoryPath } from "../shared/settings.ts";
 import { fetchProviderCatalogSnapshot, readCatalogWithinBudget } from "./rpc.ts";
@@ -34,6 +35,22 @@ export interface ProviderCatalogReadResult {
 function trackedRead(read: Required<ProviderCatalogReadResult>) {
   // Keep the live check local to the read instead of copying it into serialized snapshots.
   return Object.defineProperty(read, "unchanged", { enumerable: false });
+}
+
+function shouldReplaceSnapshot(current: CatalogSnapshot, next: CatalogSnapshot, waitForReady: boolean): boolean {
+  // Neither read mode may downgrade a complete snapshot. Prefer discovery over a late immediate read.
+  if (!current.incomplete) return waitForReady && !next.incomplete;
+  if (!next.incomplete || current.providers.length !== next.providers.length) return true;
+
+  // Ignore generation time and provider order only. Each parsed row includes
+  // availability, errors, models, modes and the complete control definitions.
+  const byProvider = new Map(current.providers.map(entry => [entry.provider, entry]));
+  if (byProvider.size !== current.providers.length) return true;
+  return next.providers.some(entry => {
+    const previous = byProvider.get(entry.provider);
+    byProvider.delete(entry.provider);
+    return !isDeepStrictEqual(previous, entry);
+  });
 }
 
 export interface ProviderCatalogCache {
@@ -109,9 +126,8 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
       .then((snapshot) => {
         if (controller.signal.aborted || epoch !== startEpoch || entries.get(key) !== entry ||
             entry[slot]?.controller !== controller) return snapshot;
-        // Neither read mode may downgrade a complete snapshot. Prefer discovery over a late immediate read.
-        if (!forceRefresh && (snapshot.incomplete || !waitForReady) &&
-            entry.snapshotEpoch === epoch && entry.snapshot && !entry.snapshot.incomplete) return entry.snapshot;
+        if (!forceRefresh && entry.snapshotEpoch === epoch && entry.snapshot &&
+            !shouldReplaceSnapshot(entry.snapshot, snapshot, waitForReady)) return entry.snapshot;
         entry.snapshot = snapshot;
         entry.snapshotEpoch = startEpoch;
         entry.snapshotVersion = `${startEpoch}:${++snapshotSeq}`;

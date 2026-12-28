@@ -178,12 +178,14 @@
       "peerWakeLabel": "Auto-wake teammates",
       "peerWakeShortHint": "Automatically wakes idle teammates when messages, shared agreements, or upstream dependencies are ready, without interrupting active work.",
       "peerWakeHint": "When teammates send directed messages, update shared agreements, report blockers, or finish upstream dependencies, queued updates automatically wake idle members to continue without interrupting active turns.",
+      "enforceSwarmDispatchLabel": "Enforce Swarm-only dispatch",
+      "enforceSwarmDispatchHint": "Enabled by default. While Swarm is active, new subagents must go through Swarm planning and dispatch, and the server automatically blocks direct subagent creation outside Swarm. Top-level human sessions, nested commanders, and background tasks are not affected.",
       "previewRoleKindLabel": "Swarm role kind",
       "previewRoleKindWorker": "Worker",
       "previewRoleKindLead": "Lead (can spawn)",
       "previewRoleKindHelper": "Helper",
       "advancedNotesTitle": "Advanced options & notes",
-      "advancedNotesSummary": "Auto-create, auto-wake toggles, and safety boundaries",
+      "advancedNotesSummary": "Auto-create, auto-wake, Swarm-only dispatch toggles, and safety boundaries",
       "safetyNoticeTitle": "Safety & scheduling notes",
       "safetyNoticeBody": "· Never overwrites each role's base concurrency; expiry ramps down smoothly without interrupting running subagents.\n· In Total team cap mode, all running subagents under one commander share one total concurrency pool; temporarily lifts the ≤1 high-cost model cap (fable, legacy 6.0–6.2 or unversioned astra).\n· Prefer worktree isolation when parallel writes may conflict; the host desktop Freefall lock always stays 1."
     },
@@ -245,7 +247,7 @@
         "explore": "Autonomous Explore (explore)"
       },
       "strategyHints": {
-        "hybrid": "Uses batch AX on known screens when available and automatically falls back to explore (freefall_run_task) on unfamiliar screens or without a trusted AX tree.",
+        "hybrid": "Uses batch AX on known screens when available and automatically falls back to explore (background task) on unfamiliar screens or without a trusted AX tree.",
         "fast": "Prioritizes verified workflow reuse and batched same-screen AX actions; automatically falls back to explore when the host Freefall MCP does not expose same-session AX controls.",
         "explore": "Runs the full scenario directly as a single background exploration task, suited for first-time flows or dynamic visual UIs."
       },
@@ -293,7 +295,7 @@
       "batchActionsLabel": "Batch same-screen actions",
       "batchActionsHint": "Submits consecutive safe actions on the same screen in a single batch to cut round-trips.",
       "batchVerificationLabel": "Single-call Luna batch verification",
-      "batchVerificationHint": "Captures a fresh post-run frame and checks all assertions in one freefall_decide call.",
+      "batchVerificationHint": "Captures a fresh post-run frame and checks all assertions in one batch decision call.",
       "validationInteger": "Enter a valid whole number.",
       "validationRange": "Enter a whole number between {{min}} and {{max}}.",
       "validationTimeoutExceedsSettle": "Frame timeout must exceed settle wait (currently {{settleMs}} ms).",
@@ -344,7 +346,7 @@
         "reportActualBackendLabel": "Report actual decision backend",
         "reportActualBackendHint": "Enforced server security baseline: records the real backend that executed each decision instead of masking local fallback as remote.",
         "enforcedBaselineBadge": "Security baseline · Always on",
-        "scopeNotice": "Note: fallback decider overrides apply only to freefall_run_task; official freefall_decide has no per-call decider override parameter."
+        "scopeNotice": "Note: fallback decider overrides apply only to autonomous explore tasks; standalone batch verification inherits Freefall's configured decider and does not support per-call overrides."
       },
       "refresh": {
         "recheckState": {

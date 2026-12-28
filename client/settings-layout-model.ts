@@ -1530,8 +1530,10 @@ export interface SwarmBannerView {
   readonly durationHours: SwarmDurationHours;
   readonly autoDispatch: boolean;
   readonly peerWake: boolean;
+  readonly enforceSwarmDispatch: boolean;
   readonly autoDispatchActive: boolean;
   readonly peerWakeActive: boolean;
+  readonly enforceSwarmDispatchActive: boolean;
 }
 
 export interface SwarmProviderOption {
@@ -2223,13 +2225,22 @@ function isSwarmModeSummary(
   return "active" in swarm && "expired" in swarm && "remainingMs" in swarm;
 }
 
+export interface DeriveSwarmBannerViewOptions {
+  readonly enforceSwarmDispatch?: boolean;
+}
+
 export function deriveSwarmBannerView(
   swarm: SwarmModeSettings | SwarmModeSummary | null | undefined,
   nowMs = Date.now(),
+  options?: DeriveSwarmBannerViewOptions,
 ): SwarmBannerView {
   if (!swarm) {
     const resolved = resolveSwarmModeState(undefined, nowMs);
     const expiryMode = resolveSwarmExpiryMode(resolved);
+    const enforceSwarmDispatch =
+      options?.enforceSwarmDispatch !== undefined
+        ? options.enforceSwarmDispatch
+        : resolved.configured.enforceSwarmDispatch !== false;
     return {
       active: resolved.active,
       expired: resolved.expired,
@@ -2248,23 +2259,29 @@ export function deriveSwarmBannerView(
       durationHours: resolved.durationHours,
       autoDispatch: resolved.configured.autoDispatch !== false,
       peerWake: resolved.configured.peerWake !== false,
+      enforceSwarmDispatch,
       autoDispatchActive:
         resolved.active && resolved.configured.autoDispatch !== false,
       peerWakeActive:
         resolved.active && resolved.configured.peerWake !== false,
+      enforceSwarmDispatchActive: resolved.active && enforceSwarmDispatch,
     };
   }
 
+  const fromSummary = isSwarmModeSummary(swarm);
+
   if (
-    isSwarmModeSummary(swarm) &&
+    fromSummary &&
     swarm.expiresAt === null &&
     swarm.fixedExpiresAt == null &&
     !(swarm.enabled && swarm.activatedAt !== null && swarm.durationHours !== null)
   ) {
     const autoDispatch = swarm.autoDispatch !== false;
     const peerWake = swarm.peerWake !== false;
+    const enforceSwarmDispatch = options?.enforceSwarmDispatch ?? true;
     const autoDispatchActive = swarm.active && autoDispatch;
     const peerWakeActive = swarm.active && peerWake;
+    const enforceSwarmDispatchActive = swarm.active && enforceSwarmDispatch;
     const expiryMode = resolveSwarmExpiryMode({
       durationHours: swarm.durationHours,
       fixedExpiresAt: swarm.fixedExpiresAt ?? null,
@@ -2290,8 +2307,10 @@ export function deriveSwarmBannerView(
       durationHours: swarm.durationHours,
       autoDispatch,
       peerWake,
+      enforceSwarmDispatch,
       autoDispatchActive,
       peerWakeActive,
+      enforceSwarmDispatchActive,
     };
   }
 
@@ -2299,6 +2318,9 @@ export function deriveSwarmBannerView(
   const expiryMode = resolveSwarmExpiryMode(resolved);
   const autoDispatch = resolved.configured.autoDispatch !== false;
   const peerWake = resolved.configured.peerWake !== false;
+  const enforceSwarmDispatch = fromSummary
+    ? (options?.enforceSwarmDispatch ?? true)
+    : resolved.configured.enforceSwarmDispatch !== false;
   return {
     active: resolved.active,
     expired: resolved.expired,
@@ -2319,8 +2341,10 @@ export function deriveSwarmBannerView(
     durationHours: resolved.durationHours,
     autoDispatch,
     peerWake,
+    enforceSwarmDispatch,
     autoDispatchActive: resolved.active && autoDispatch,
     peerWakeActive: resolved.active && peerWake,
+    enforceSwarmDispatchActive: resolved.active && enforceSwarmDispatch,
   };
 }
 
@@ -3557,10 +3581,10 @@ export type SwarmProviderMutation =
     };
 
 export type SwarmModePatchInput =
-  | SwarmModeSettingsPatch
+  | (SwarmModeSettingsPatch & { readonly enforceSwarmDispatch?: boolean })
   | ((
       confirmedSwarm: SwarmModeSettings | undefined,
-    ) => SwarmModeSettingsPatch);
+    ) => SwarmModeSettingsPatch & { readonly enforceSwarmDispatch?: boolean });
 
 export function areSwarmProviderListsEqual(
   left: readonly string[] | undefined,
@@ -3857,6 +3881,7 @@ export function shouldHideStaleSwarmAgentSyncAdvice(params: {
 export interface SwarmPreviewTargetOptions {
   readonly roleId?: string | null;
   readonly swarmRoleKind?: SwarmRoleKind | null;
+  readonly enforceSwarmDispatch?: boolean;
 }
 
 export function buildSwarmPreviewStateKey(
@@ -3876,6 +3901,7 @@ export function buildSwarmPreviewStateKey(
     readonly maxDepth?: SwarmMaxDepth | null;
     readonly autoDispatch?: boolean;
     readonly peerWake?: boolean;
+    readonly enforceSwarmDispatch?: boolean;
   },
   options?: SwarmPreviewTargetOptions,
 ): string {
@@ -3909,9 +3935,19 @@ export function buildSwarmPreviewStateKey(
             ? "commander"
             : "worker"
       : null;
+  const effectiveEnforceSwarmDispatch =
+    options?.enforceSwarmDispatch !== undefined
+      ? options.enforceSwarmDispatch
+      : state.enforceSwarmDispatch;
   const dispatchPolicyTokens =
-    state.autoDispatch !== undefined || state.peerWake !== undefined
-      ? [Boolean(state.autoDispatch), Boolean(state.peerWake)]
+    state.autoDispatch !== undefined ||
+    state.peerWake !== undefined ||
+    effectiveEnforceSwarmDispatch !== undefined
+      ? [
+          Boolean(state.autoDispatch),
+          Boolean(state.peerWake),
+          effectiveEnforceSwarmDispatch ?? true,
+        ]
       : [];
   const baseFields = [
     state.active,
@@ -4103,10 +4139,12 @@ export function acceptPreviewRpcResult(params: {
     readonly commanderPrompt: string;
     readonly rolePrompt?: string | null;
     readonly swarmMode?: SwarmModeSummary | null;
+    readonly swarmEnforceDispatch?: boolean;
     readonly catalogFresh?: boolean;
     readonly catalogVersion?: string | null;
   };
   readonly expectedStateKey: string;
+  readonly expectedEnforceSwarmDispatch?: boolean;
   readonly expectedCatalogContextKey?: string;
   readonly currentCatalogFresh?: boolean;
   readonly expectedCatalogVersion?: string | null;
@@ -4137,10 +4175,26 @@ export function acceptPreviewRpcResult(params: {
       return null;
     }
   }
+  const hasDispatchPolicyFields =
+    params.result.swarmMode.autoDispatch !== undefined ||
+    params.result.swarmMode.peerWake !== undefined ||
+    params.result.swarmEnforceDispatch !== undefined ||
+    params.expectedEnforceSwarmDispatch !== undefined;
+  const resolvedResultEnforceSwarmDispatch =
+    params.result.swarmEnforceDispatch ?? true;
+  if (
+    params.expectedEnforceSwarmDispatch !== undefined &&
+    resolvedResultEnforceSwarmDispatch !== params.expectedEnforceSwarmDispatch
+  ) {
+    return null;
+  }
   const normalizedRoleId = params.roleId?.trim() || null;
   const actualStateKey = buildSwarmPreviewStateKey(params.result.swarmMode, {
     roleId: normalizedRoleId,
     swarmRoleKind: params.swarmRoleKind,
+    ...(hasDispatchPolicyFields
+      ? { enforceSwarmDispatch: resolvedResultEnforceSwarmDispatch }
+      : {}),
   });
   if (actualStateKey !== params.expectedStateKey) {
     return null;

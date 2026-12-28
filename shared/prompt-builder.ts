@@ -175,11 +175,13 @@ export function formatSwarmModeInstructions(
 
 export function formatSwarmCollabGuidance(swarm: ResolvedSwarmModeState): string {
   if (!swarm.active) return "";
-  const dispatch = swarm.maxDepth === 2
+  const dispatch = swarm.enforceSwarmDispatchEnabled
+    ? "新建一律用team_swarm_plan原子预留(禁直接create_agent)，直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board协同。"
+    : "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board同步任务/契约/定向推送，免回执。";
+  const depth = swarm.maxDepth === 2
     ? "开启allowLeadSpawn后Lead直派≤3个Helper，两级共享Root总池。"
     : "仅指挥直属派发，禁Lead再派发。";
-  return "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。" +
-    "team_swarm_board同步任务/契约/定向推送，免回执。" + dispatch;
+  return dispatch + depth;
 }
 
 export function buildCommanderPrompt({

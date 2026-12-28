@@ -7,7 +7,7 @@ import { test } from "node:test";
 import {
   computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefaultPresets, filterActiveSessionMemberOverrides,
   getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY, migrateTeamSettings, migrateToV8, parseTeamSettings, TeamMemberSchema, TeamPresetSchema,
-  teamSettings, teamSettingsSchema, SETTINGS_VERSION, downgradeTeamSettingsV010ToV090,
+  teamSettings, teamSettingsSchema, SETTINGS_VERSION, downgradeTeamSettingsV010ToV090, downgradeTeamSettingsV020ToV019,
   type SessionMemberOverridesMap,
 } from "../settings.ts";
 
@@ -24,6 +24,33 @@ test("v9 Swarm settings accept v0.15 data and exclude provider preferences from 
   assert.deepEqual(scoped.presets, legacy.presets);
   assert.equal(teamSettingsSchema.safeParse({ swarmMode: { providers: ["codex", " AUTO "] } }).success, false);
   assert.equal(teamSettingsSchema.safeParse({ swarmMode: { providerPolicy: "unknown" } }).success, false);
+});
+
+test("v9 stores explicit dispatch enforcement and v0.19 rollback strips only that Swarm field", () => {
+  assert.equal(SETTINGS_VERSION, 9);
+  const swarmMode = { enabled: true, autoDispatch: false, peerWake: true, fixedExpiresAt: 100 };
+  const legacy = parseTeamSettings({ swarmMode });
+  assert.equal(Object.hasOwn(legacy.swarmMode!, "enforceSwarmDispatch"), false);
+  assert.equal(teamSettingsSchema.safeParse({ swarmMode: { enforceSwarmDispatch: "false" } }).success, false);
+  const previous = { swarmMode: { ...swarmMode, extra: 1 }, enforceSwarmDispatch: "unrelated" };
+  for (const enforceSwarmDispatch of [true, false]) {
+    const settings = parseTeamSettings({ swarmMode: { ...swarmMode, enforceSwarmDispatch } });
+    assert.deepEqual(settings.swarmMode, { ...legacy.swarmMode, enforceSwarmDispatch });
+    assert.equal(computeTeamSyncFingerprint(settings), computeTeamSyncFingerprint(legacy));
+    const values = { ...previous, swarmMode: { ...previous.swarmMode, enforceSwarmDispatch } };
+    const envelope = { version: 9, revision: 7, values };
+    const original = structuredClone(envelope);
+    const raw = downgradeTeamSettingsV020ToV019(values);
+    const projected = downgradeTeamSettingsV020ToV019(envelope);
+    assert.deepEqual(raw, previous);
+    assert.deepEqual(projected, { ...envelope, values: previous });
+    assert.equal(downgradeTeamSettingsV020ToV019(raw), raw);
+    assert.equal(downgradeTeamSettingsV020ToV019(projected), projected);
+    assert.deepEqual(envelope, original);
+  }
+  for (const raw of [null, [], {}, { swarmMode: null }, previous, { version: 9, values: previous }]) {
+    assert.equal(downgradeTeamSettingsV020ToV019(raw), raw);
+  }
 });
 
 test("existing v9 settings gain automatic archiving without invalidating either sync fingerprint", () => {

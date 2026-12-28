@@ -15,7 +15,7 @@ import {
   resolveEffectiveMemberConcurrency, resolveSwarmExpiryMode, resolveSwarmManagedTotalCap, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
   shouldOverrideMemberProviderForSwarm, SWARM_PROVIDER_POLICIES, SWARM_DURATION_PRESETS_HOURS, SWARM_MAX_DEPTH_VALUES,
   SWARM_MULTIPLIER_PRESETS, SWARM_TARGET_PRESETS, SwarmCapacitySummarySchema, SwarmMaxDepthSchema,
-  SwarmModeSettingsSchema, SwarmModeSummarySchema, toSwarmModeSummary, type SwarmGenerationInput,
+  SwarmModeSettingsSchema, SwarmModeSummarySchema, toSwarmModeSummary, type SwarmGenerationInput, type SwarmModeSettings,
 } from "../swarm-mode.ts";
 
 const nowMs = 1_800_000_000_000;
@@ -79,18 +79,24 @@ test("maxDepth stays optional in v9 settings and defaults to 2 in resolved state
   }
 });
 
-test("an existing v0.19.0 manual-duration window retains all nine v0.19.0 raw policy encodings on upgrade", () => {
-  const window = buildSwarmModeTogglePatch(undefined, true, { nowMs: 123, durationHours: null });
-  const input = {
-    ...resolveSwarmModeState(window, 124), presetId: "default-fullstack", teamSyncFingerprint: "fixture", catalogVersion: null,
-  };
+test("toggling dispatch enforcement preserves all nine v0.19.0 generation encodings in a live window", () => {
+  const legacy = SwarmModeSettingsSchema.parse({ enabled: true, activatedAt: 123, durationHours: null });
+  const optional = applySwarmModePatch(legacy, { enforceSwarmDispatch: false }, 124);
+  const enforced = applySwarmModePatch(optional, { enforceSwarmDispatch: true }, 125);
+  assert.deepEqual(optional, { ...legacy, enforceSwarmDispatch: false });
+  assert.deepEqual(enforced, { ...legacy, enforceSwarmDispatch: true });
+  const states = [legacy, optional, enforced].map(settings => resolveSwarmModeState(settings, 126));
+  assert.deepEqual(states.map(state => state.enforceSwarmDispatchEnabled), [true, false, true]);
+  const context = { presetId: "default-fullstack", teamSyncFingerprint: "fixture", catalogVersion: null };
   for (const [autoDispatch, peerWake, fingerprint] of [
     [true, true, "ab42c6a49995717c"], [undefined, undefined, "a70231b0ca3debbc"],
     [false, undefined, "a70231b0ca3debbc"], [undefined, false, "a70231b0ca3debbc"],
     [true, undefined, "d3deaf2377a0cd33"], [undefined, true, "35d233b12cfc0d3d"],
     [true, false, "d3deaf2377a0cd33"], [false, true, "35d233b12cfc0d3d"], [false, false, "a70231b0ca3debbc"],
   ] as const) {
-    assert.equal(computeSwarmGeneration({ ...input, autoDispatch, peerWake }), fingerprint);
+    for (const state of states) {
+      assert.equal(computeSwarmGeneration({ ...state, ...context, autoDispatch, peerWake }), fingerprint);
+    }
   }
 });
 
@@ -143,34 +149,41 @@ test("Swarm generations follow activation windows, not the countdown or object k
   assert.equal(new Set([first, off, next]).size, 3);
 });
 
-test("old active windows default to dispatch and peer wake, preserving independent opt-outs across reactivation", () => {
-  const { autoDispatch, peerWake, ...legacy } = scopedSettings;
-  const state = (raw: typeof legacy & { autoDispatch?: boolean; peerWake?: boolean }, time = nowMs) => {
+test("old active windows default all dispatch policies on and preserve independent opt-outs across reactivation", () => {
+  const { autoDispatch, peerWake, enforceSwarmDispatch, ...legacy } = scopedSettings;
+  const state = (raw: SwarmModeSettings, time = nowMs) => {
     const resolved = resolveSwarmModeState(raw, time);
-    return [resolved.autoDispatchEnabled, resolved.peerWakeEnabled];
+    return [resolved.autoDispatchEnabled, resolved.peerWakeEnabled, resolved.enforceSwarmDispatchEnabled];
   };
-  assert.deepEqual(state(legacy), [true, true]);
+  assert.deepEqual(state(legacy), [true, true, true]);
   assert.deepEqual(parseTeamSettings({ swarmMode: legacy }).swarmMode, legacy);
   const resolved = resolveSwarmModeState(legacy, nowMs);
   assert.deepEqual(resolved.configured, legacy);
   assert.partialDeepStrictEqual(toSwarmModeSummary(resolved), { autoDispatch: true, peerWake: true });
-  assert.deepEqual(normalizeSwarmModeSettings({ ...legacy, autoDispatch: "bad", peerWake: null }), scopedSettings);
+  assert.equal(resolved.enforceSwarmDispatch, true);
+  assert.equal(Object.hasOwn(toSwarmModeSummary(resolved), "enforceSwarmDispatch"), false);
+  assert.deepEqual(normalizeSwarmModeSettings({
+    ...legacy, autoDispatch: "bad", peerWake: null, enforceSwarmDispatch: "false",
+  }), scopedSettings);
   assert.deepEqual(applySwarmModePatch(legacy, { enabled: true }, nowMs), scopedSettings);
-  for (const flags of [{ autoDispatch: false }, { peerWake: false }, { autoDispatch: false, peerWake: false }]) {
+  for (const flags of [
+    { autoDispatch: false }, { peerWake: false }, { enforceSwarmDispatch: false },
+    { autoDispatch: false, peerWake: false }, { autoDispatch: false, peerWake: false, enforceSwarmDispatch: false },
+  ]) {
     const edited = applySwarmModePatch(legacy, flags, nowMs + hour);
-    const expected = [flags.autoDispatch !== false, flags.peerWake !== false];
+    const expected = [flags.autoDispatch !== false, flags.peerWake !== false, flags.enforceSwarmDispatch !== false];
     assert.deepEqual(state(edited, nowMs + hour), expected);
     assert.equal(edited.activatedAt, legacy.activatedAt);
     assert.equal(edited.expiresAt, legacy.expiresAt);
     const closed = applySwarmModePatch(edited, { enabled: false }, nowMs + hour);
-    assert.deepEqual(state(closed), [false, false]);
+    assert.deepEqual(state(closed), [false, false, false]);
     const reopened = applySwarmModePatch(closed, { enabled: true }, nowMs + hour);
     assert.deepEqual(reopened, buildSwarmModeTogglePatch(closed, true, { nowMs: nowMs + hour }));
     assert.deepEqual(state(reopened, nowMs + hour), expected);
   }
   for (const settings of [legacy, scopedSettings]) {
-    assert.deepEqual(state(settings, legacy.expiresAt!), [false, false]);
-    assert.deepEqual(state({ ...settings, enabled: false }), [false, false]);
+    assert.deepEqual(state(settings, legacy.expiresAt!), [false, false, false]);
+    assert.deepEqual(state({ ...settings, enabled: false }), [false, false, false]);
   }
 });
 
@@ -420,6 +433,7 @@ test("v9 omits unused Swarm settings and preserves both v0.14.0 fingerprints and
   ]);
   for (const settings of [initial, parseTeamSettings({ swarmMode: {} }),
     parseTeamSettings({ swarmMode: { maxDepth: 1 } }),
+    parseTeamSettings({ swarmMode: buildSwarmModeTogglePatch(undefined, true, { nowMs, enforceSwarmDispatch: false }) }),
     parseTeamSettings({ swarmMode: buildSwarmModeTogglePatch(undefined, true, { nowMs, maxDepth: 2 }) }),
     parseTeamSettings({ swarmMode: buildSwarmModeTogglePatch(undefined, true, { nowMs }) })]) {
     const swarm = resolveSwarmModeState(settings.swarmMode, nowMs);
@@ -460,7 +474,7 @@ test("toggle clamps preferences, clears timestamps on disable and starts a fresh
     nowMs, durationHours: 6, concurrencyMode: "target", multiplier: 33, targetConcurrency: 200,
   });
   assert.deepEqual(opened, {
-    autoDispatch: true, peerWake: true,
+    autoDispatch: true, peerWake: true, enforceSwarmDispatch: true,
     enabled: true, providers: [], providerPolicy: "filter", concurrencyMode: "target", multiplier: 16, targetConcurrency: 128, durationHours: 6,
     fixedExpiresAt: null, activatedAt: nowMs, expiresAt: nowMs + 6 * hour,
   });
@@ -508,7 +522,7 @@ test("fixed expiry takes priority over duration and falls back to the preference
     assert.match(formatSwarmModeInstructions(state), /剩余约61分钟/);
     assert.equal(resolveSwarmModeState(current, fixedExpiresAt - 1).remainingMs, 1);
     assert.partialDeepStrictEqual(resolveSwarmModeState(current, fixedExpiresAt), {
-      active: false, expired: true, remainingMs: null, autoDispatchEnabled: false, peerWakeEnabled: false,
+      active: false, expired: true, remainingMs: null, autoDispatchEnabled: false, peerWakeEnabled: false, enforceSwarmDispatchEnabled: false,
     });
   }
   assert.equal(resolveSwarmModeState({ ...opened, expiresAt: nowMs }, nowMs).expired, true);
@@ -640,7 +654,10 @@ test("expiration is inclusive, infers missing end times and never writes compute
   const end = nowMs + 24 * hour;
   const before = resolveSwarmModeState(configured, end - 1);
   const summary = toSwarmModeSummary(before);
-  assert.deepEqual(summary, { ...configured, autoDispatch: true, peerWake: true, maxDepth: 2, expiresAt: end, active: true, expired: false, remainingMs: 1 });
+  assert.deepEqual(summary, {
+    ...configured, autoDispatch: true, peerWake: true,
+    maxDepth: 2, expiresAt: end, active: true, expired: false, remainingMs: 1,
+  });
   assert.deepEqual(SwarmModeSummarySchema.parse(summary), summary);
   assert.deepEqual(before.configured, configured);
   assert.equal(configured.expiresAt, null);
@@ -656,12 +673,17 @@ test("Swarm without either timestamp requires explicit manual duration to grant 
   for (const raw of [{ enabled: true }, { enabled: true, durationHours: 2, activatedAt: null, expiresAt: null }]) {
     const configured = SwarmModeSettingsSchema.parse(raw);
     const state = resolveSwarmModeState(configured, nowMs);
-    assert.deepEqual(toSwarmModeSummary(state), { ...configured, autoDispatch: true, peerWake: true, maxDepth: 2, active: false, expired: false, remainingMs: null });
+    assert.deepEqual(toSwarmModeSummary(state), {
+      ...configured, autoDispatch: true, peerWake: true,
+      maxDepth: 2, active: false, expired: false, remainingMs: null,
+    });
     assert.equal(resolveEffectiveMemberConcurrency({ maxConcurrency: 2 }, state), 2);
   }
   const manual = SwarmModeSettingsSchema.parse({ enabled: true, durationHours: null });
-  assert.deepEqual(toSwarmModeSummary(resolveSwarmModeState(manual, nowMs)),
-    { ...manual, autoDispatch: true, peerWake: true, maxDepth: 2, active: true, expired: false, remainingMs: null });
+  assert.deepEqual(toSwarmModeSummary(resolveSwarmModeState(manual, nowMs)), {
+    ...manual, autoDispatch: true, peerWake: true,
+    maxDepth: 2, active: true, expired: false, remainingMs: null,
+  });
 });
 
 test("managed multiplier caps sum valid role limits with verified scope and leave the legacy pool disabled", () => {
@@ -844,7 +866,7 @@ test("inactive Commander prompts share v0.19.1 bytes and active prompts describe
   assert.ok(guidance.length <= 140);
   assert.match(guidance, /team_swarm_plan/);
   assert.match(guidance, /team_swarm_board/);
-  assert.match(guidance, /服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行/);
+  assert.match(guidance, /新建一律用team_swarm_plan原子预留.*禁直接create_agent.*直派后勿重复创建或订阅，仅按非空dispatches手动执行/);
   assert.ok(section.length <= 382);
   assert.match(section, /总上限 128.*剩余.*1440.*临时解除.*fable.*6\.0–6\.2或未知版astra.*≤1/);
   assert.match(section, /本指挥下所有运行中子智能体合计≤128，范围内角色共享总池/);

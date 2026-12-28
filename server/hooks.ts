@@ -8,16 +8,20 @@ import type { HostPaseoApi } from "./paseo-types.ts";
 import type { ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { ProviderCatalogEntry, SessionCapabilitiesSummary } from "../shared/contracts.ts";
 import { detectHostPlatform, resolveFreefallRoleTier, type HostPlatform } from "../shared/freefall-qa.ts";
-import { findMemberByRole, resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, type EffectiveTeamConfig, type SessionIdentity } from "../shared/policy.ts";
+import {
+  explicitCommanderSource, findMemberByRole, normalizeLabelKey, readLabelValue, readTeamEnabled, resolveEffectiveTeamConfig,
+  resolveSessionIdentity, resolveSubagentRoleId, type EffectiveTeamConfig, type SessionIdentity,
+} from "../shared/policy.ts";
 import { isSessionTitleTeamEnabled, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import { buildCommanderPrompt, buildSubagentRolePrompt, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
-import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID, SESSION_KIND_COMMANDER, type TeamSettingsValues } from "../shared/settings.ts";
+import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID, type TeamSettingsValues } from "../shared/settings.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
 import {
   parseSwarmAgentMarkers, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord, type SwarmManualBindingRecord,
 } from "../shared/swarm-scope.ts";
 import type { SwarmRootRuntimeState } from "./swarm-store.ts";
+import { boundedRead } from "./swarm-scope.ts";
 
 type OpenRequest = PluginHookRequests["agent.open.before"];
 
@@ -44,8 +48,30 @@ export interface SessionRuntime {
 // Compare only the metadata written by set_session_mode. A delayed open may
 // carry a snapshot from before the last write. Missing and cleared keys agree.
 export function sessionModeKey(metadata?: Readonly<Record<string, unknown>> | null) {
-  return JSON.stringify([METADATA_KEYS.kind, METADATA_KEYS.teamEnabled, METADATA_KEYS.presetId]
-    .map(key => metadata?.[key] ?? null));
+  return JSON.stringify([
+    readLabelValue(metadata, METADATA_KEYS.kind), readTeamEnabled(metadata), readLabelValue(metadata, METADATA_KEYS.presetId),
+  ]);
+}
+
+const presetKeys = new Set<string>([LABEL_KEYS.preset, METADATA_KEYS.presetId]);
+const unverifiedDispatchKey = PLUGIN_ID + ".swarmUnverified";
+
+function memberTemplateMarkers(request: Pick<SwarmScopeAgentRecord, "labels" | "metadata" | "title">) {
+  const { labels, metadata } = request;
+  // Keep canonical label and metadata precedence ahead of host aliases.
+  const presetIds = [
+    readLabelValue(labels, LABEL_KEYS.preset), readLabelValue(metadata, METADATA_KEYS.presetId),
+    readLabelValue(labels, METADATA_KEYS.presetId), readLabelValue(metadata, LABEL_KEYS.preset),
+  ];
+  // An independent Commander may choose a preset, but cannot also claim a
+  // member role or override evidence that a dispatch needs verification.
+  const commander = explicitCommanderSource(request);
+  const conflict = !!commander && !!resolveSubagentRoleId(request);
+  const marked = conflict || [labels, metadata].some(source => Object.keys(source ?? {}).some(raw => {
+    const key = normalizeLabelKey(raw);
+    return key === unverifiedDispatchKey || swarmKey(key) || key === LABEL_KEYS.role || (!commander && presetKeys.has(key));
+  }));
+  return { marked, presetIds };
 }
 
 export function resolveMemberTemplate(
@@ -55,8 +81,8 @@ export function resolveMemberTemplate(
     cwd?: string | null;
   }, homeDir: string, parent?: EffectiveTeamConfig | null,
 ) {
-  const { labels, metadata, workspaceId, cwd } = scope;
-  const ids = [readLabelValue(labels, LABEL_KEYS.preset), metadata?.[METADATA_KEYS.presetId], parent?.presetId];
+  const { workspaceId, cwd } = scope;
+  const ids = [...memberTemplateMarkers(scope).presetIds, parent?.presetId];
   const preferred = ids.map(id => typeof id === "string" ? settings.presets.find(p => p.id === id.trim()) : undefined)
     .find(preset => preset !== undefined) ?? resolveEffectiveTeamConfig({ settings, workspaceId, cwd, homeDir }).basePreset;
   return findMemberByRole(settings, roleId, preferred);
@@ -71,22 +97,12 @@ export function summarizeCapabilities({ tools, appendSystemPrompt, disabledTools
 }
 
 export async function readAgentBounded(paseo: HostPaseoApi, id: string, signal?: AbortSignal) {
-  if (signal?.aborted) return null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stop!: () => void;
-  const timeout = new Promise<null>(resolve => {
-    stop = () => resolve(null);
-    timer = setTimeout(stop, 500);
-    signal?.addEventListener("abort", stop, { once: true });
-  });
   try {
-    const result = await Promise.race([paseo.agents.ref(id).refresh(), timeout]);
+    const result = await boundedRead(() => paseo.agents.ref(id).refresh(), signal, 500);
     return result?.agent?.id === id ? result.agent : null;
   } catch {
+    // A null result is inconclusive. Authorization needs independent evidence.
     return null;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", stop);
   }
 }
 
@@ -105,22 +121,13 @@ const swarmIdentityKeys = new Set<string>([
 // Role and preset aliases must agree within labels. The ticket checks the metadata role separately.
 const swarmLabelKeys = new Set([...swarmIdentityKeys, LABEL_KEYS.role, LABEL_KEYS.preset]);
 
-// Match readLabelValue's quoted keys, but check every alias before trusting its preferred value.
-function swarmIdentityKey(raw: string) {
-  let key = raw.trim();
-  while (key.length >= 2 && (key[0] === '"' || key[0] === "'") && key.at(-1) === key[0]) {
-    key = key.slice(1, -1);
-  }
-  return key;
-}
-
 export function consistentSwarmMarkers({ labels, metadata }: Pick<SwarmScopeAgentRecord, "labels" | "metadata">) {
   const seen = new Map<string, unknown>();
   for (const source of [labels, metadata]) {
     const isLabel = source === labels;
     const keys = isLabel ? swarmLabelKeys : swarmIdentityKeys;
     for (const [rawKey, rawValue] of Object.entries(source ?? {})) {
-      const key = swarmIdentityKey(rawKey);
+      const key = normalizeLabelKey(rawKey);
       if (key === SWARM_METADATA_KEYS.createNonce) {
         // Only the SDK's exact metadata key can carry a server-issued nonce.
         if (isLabel || rawKey !== key) return false;
@@ -144,7 +151,7 @@ export function consistentSwarmMarkers({ labels, metadata }: Pick<SwarmScopeAgen
 /** undefined = legacy path, null = malformed or ambiguous capability. */
 export function readSwarmTicket({ labels, metadata }: Pick<SwarmScopeAgentRecord, "labels" | "metadata">) {
   const isTicket = (key: string) => [SWARM_TICKET_LABEL_KEY, PLUGIN_ID + "." + SWARM_TICKET_LABEL_KEY]
-    .includes(swarmIdentityKey(key));
+    .includes(normalizeLabelKey(key));
   const tickets = Object.entries(labels ?? {}).filter(([key]) => isTicket(key));
   if (Object.keys(metadata ?? {}).some(isTicket)) return null;
   if (!tickets.length) return undefined;
@@ -162,7 +169,7 @@ export function canonicalSwarmLabels(binding: SwarmManualBindingRecord, agent: P
       (agent.metadata?.[METADATA_KEYS.roleId] && agent.metadata[METADATA_KEYS.roleId] !== binding.roleId) ||
       (agent.metadata?.[METADATA_KEYS.presetId] && agent.metadata[METADATA_KEYS.presetId] !== binding.presetId)) return;
   const labels = Object.fromEntries(Object.entries(agent.labels ?? {}).filter(([raw]) => {
-    const key = swarmIdentityKey(raw);
+    const key = normalizeLabelKey(raw);
     return key !== SWARM_TICKET_LABEL_KEY && key !== PLUGIN_ID + "." + SWARM_TICKET_LABEL_KEY;
   }));
   return {
@@ -182,11 +189,20 @@ export function hasSwarmMarkers({ labels, metadata }: SwarmCreateRequest) {
   return Object.keys(labels ?? {}).some(swarmKey) || Object.keys(metadata ?? {}).some(swarmKey);
 }
 
+export function hasDetachedMemberMarkers(request: Pick<SwarmScopeAgentRecord, "labels" | "metadata" | "title">) {
+  return memberTemplateMarkers(request).marked || readSwarmTicket(request) !== undefined;
+}
+
 export function stripSwarmMarkers(request: SwarmCreateRequest): SwarmCreateRequest {
+  // The open hook decides policy with live settings. Preserve only the fact
+  // that dispatch fields were removed, outside the credential namespace.
   return {
     ...request,
     ...(request.labels && { labels: Object.fromEntries(Object.entries(request.labels).filter(([key]) => !swarmKey(key))) }),
-    metadata: Object.fromEntries(Object.entries(request.metadata ?? {}).filter(([key]) => !swarmKey(key))),
+    metadata: {
+      ...Object.fromEntries(Object.entries(request.metadata ?? {}).filter(([key]) => !swarmKey(key))),
+      [unverifiedDispatchKey]: true,
+    },
   };
 }
 
@@ -197,12 +213,8 @@ export function resolveAgentCreateMember(
 ) {
   if (!settings.enabled || !settings.enforceMemberDefaultsOnCreate) return;
   const { config, metadata } = request;
-  const metadataRole = metadata?.[METADATA_KEYS.roleId];
-  if (typeof metadataRole !== "string" || !metadataRole.trim()) return;
-  const roleId = metadataRole.trim().toLowerCase();
-  const kind = metadata?.[METADATA_KEYS.kind];
-  if ((typeof kind === "string" && kind.trim().toLowerCase() === SESSION_KIND_COMMANDER) ||
-      resolveSessionIdentity(request).kind === "conflict") return;
+  const roleId = readLabelValue(metadata, METADATA_KEYS.roleId)?.toLowerCase();
+  if (!roleId || explicitCommanderSource(request) || resolveSessionIdentity(request).kind === "conflict") return;
   const { workspaceId } = request;
   const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd: config.cwd, metadata, homeDir });
   if (!effective.enabled) return;
@@ -378,7 +390,7 @@ export function applyAgentOpenBefore(
   if (identity.kind === "team-member") {
     // A member may recover its own prompt under the local policy, but never commander tools.
     const effective = resolveEffectiveTeamConfig({ settings, workspaceId, cwd, metadata, homeDir });
-    if (!settings.enabled || metadata?.[METADATA_KEYS.teamEnabled] === false) return;
+    if (!settings.enabled || readTeamEnabled(metadata) === false) return;
     if (!effective.enabled && !parentEffective?.enabled) return;
     const { roleId } = identity;
     if (!roleId) return;

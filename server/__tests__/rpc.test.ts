@@ -6,11 +6,13 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { z } from "zod";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc, getProviderCatalogRpc,
   getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent,
+  swarmDirectoryUpdatesSubscription, type SwarmDirectoryUpdatesEvent, workspaceBadgesSubscription,
   type WorkspaceSwarmFileClaimSummary, type ProviderCatalogEntry, type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
 import { extractEmbeddedRosterOutput, RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
@@ -18,10 +20,14 @@ import {
   DEFAULT_TEAM_SETTINGS, getMemberModelSpecs, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, TeamPresetSchema,
 } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import {
+  detectSensitiveSwarmSecret, isSafeSwarmPublicId, isSafeSwarmPublicText, normalizeSwarmClaimPath, sanitizeSwarmPublicSummary,
+} from "../../shared/swarm-plan.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { createRosterHistory } from "../roster-history.ts";
 import { SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
+import { SwarmStore } from "../swarm-store.ts";
 import { fetchProviderCatalogSnapshot, handlePreviewCommanderPrompt, handleProviderControls, handleRosterCallDetail, handleWorkspaceTeamState, registerTeamRpcs } from "../rpc.ts";
 import { createRosterTool } from "../tools.ts";
 import { commanderSnapshot, notifications } from "./test-helpers.ts";
@@ -267,9 +273,9 @@ function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
       } else handlers.set(rpc.name, handler);
     },
   } as unknown as Pick<PluginServerContext, "handle">;
-  registerTeamRpcs(server, { ...settings, getSettings }, homeDir, catalogCache, undefined, getProtectedAgentIds,
+  const services = registerTeamRpcs(server, { ...settings, getSettings }, homeDir, catalogCache, undefined, getProtectedAgentIds,
     desktop, undefined, runtime, swarmRuntime);
-  return handlers;
+  return Object.assign(handlers, { services });
 }
 
 test("registered workspace and preview RPCs resolve live Swarm settings, draft precedence and expiry", async (t) => {
@@ -293,21 +299,37 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   } as unknown as HostPaseoApi;
   let values = DEFAULT_TEAM_SETTINGS;
   const handlers = registeredHandlers(undefined, undefined, () => values);
-  const workspace = async () => getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!(
-    { workspaceId: root.workspaceId, agentId }, { paseo },
-  ));
-  const preview = async (draft: unknown = {}) => previewCommanderPromptRpc.output.parse(
-    await handlers.get(previewCommanderPromptRpc.name)!(previewCommanderPromptRpc.input.parse(draft), { paseo }),
-  );
+  const { v019Mode, v019State, v019Preview } = frozenRpcDecodersV0191AndV0192();
+  const workspace = async () => {
+    const raw = await handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId, agentId }, { paseo });
+    const { swarmEnforceDispatch, dashboardVersion, ...legacy } = getWorkspaceTeamStateRpc.output.parse(raw);
+    assert.deepEqual(v019State.parse(JSON.parse(JSON.stringify(raw))), JSON.parse(JSON.stringify(legacy)));
+    return { ...legacy, swarmEnforceDispatch, dashboardVersion };
+  };
+  const preview = async (draft: unknown = {}) => {
+    const raw = await handlers.get(previewCommanderPromptRpc.name)!(previewCommanderPromptRpc.input.parse(draft), { paseo });
+    const { swarmEnforceDispatch, ...legacy } = previewCommanderPromptRpc.output.parse(raw);
+    assert.deepEqual(v019Preview.parse(JSON.parse(JSON.stringify(raw))), JSON.parse(JSON.stringify(legacy)));
+    return { ...legacy, swarmEnforceDispatch };
+  };
   const baseline = await preview();
+  assert.equal(baseline.swarmEnforceDispatch, true);
+  assert.equal((await workspace()).swarmEnforceDispatch, true);
+  assert.equal(v019Mode.safeParse({ ...baseline.swarmMode, enforceSwarmDispatch: true }).success, false);
   assert.partialDeepStrictEqual(baseline.swarmMode, { enabled: false, active: false, expired: false });
   const { swarmMode: _swarmMode, catalogFresh: _fresh, catalogVersion: _version, ...legacy } = baseline;
   assert.deepEqual(previewCommanderPromptRpc.output.parse(legacy), legacy);
   assert.partialDeepStrictEqual((await workspace()).swarmMode, { enabled: false, active: false, expired: false });
   const swarmMode = buildSwarmModeTogglePatch(undefined, true, { durationHours: 2, multiplier: 4 });
+  values = { ...values, swarmMode: { ...swarmMode, enforceSwarmDispatch: false } };
+  assert.equal((await workspace()).swarmEnforceDispatch, false);
+  assert.equal((await preview()).swarmEnforceDispatch, false);
   values = { ...values, swarmMode };
   const state = await workspace();
-  assert.deepEqual(state.swarmMode, { ...swarmMode, maxDepth: 2, active: true, expired: false, remainingMs: 7_200_000 });
+  assert.equal(state.dashboardVersion, 1);
+  const { enforceSwarmDispatch, ...legacyMode } = swarmMode;
+  assert.equal(state.swarmEnforceDispatch, enforceSwarmDispatch);
+  assert.deepEqual(state.swarmMode, { ...legacyMode, maxDepth: 2, active: true, expired: false, remainingMs: 7_200_000 });
   assert.equal(state.activePreset.members[0].maxConcurrency, 2);
   assert.equal(Object.hasOwn(state, "swarmCapacity"), false);
   assert.partialDeepStrictEqual(state.resolvedMembers[0], {
@@ -329,7 +351,7 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   assert.equal(previewCommanderPromptRpc.input.safeParse({ swarmMode: { targetConcurrency: 129 } }).success, false);
   t.mock.timers.tick(7_200_000);
   const expired = await workspace();
-  assert.deepEqual(expired.swarmMode, { ...swarmMode, maxDepth: 2, active: false, expired: true, remainingMs: null });
+  assert.deepEqual(expired.swarmMode, { ...legacyMode, maxDepth: 2, active: false, expired: true, remainingMs: null });
   assert.partialDeepStrictEqual(expired.resolvedMembers[0], {
     baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 3, availableSlots: 0,
   });
@@ -1128,7 +1150,9 @@ for (const rpc of [getRosterCallDetailRpc, getWorkspaceTeamStateRpc]) {
     const capacity = { baseMaxConcurrency: 2, maxConcurrency: 2, runningCount: 1, availableSlots: 1 };
     if (rpc === getWorkspaceTeamStateRpc) {
       const state = getWorkspaceTeamStateRpc.output.parse(result);
-      assert.deepEqual(state.swarmMode, { ...values.swarmMode, maxDepth: 2, active: false, expired: false, remainingMs: null });
+      const { enforceSwarmDispatch, ...mode } = values.swarmMode;
+      assert.equal(state.swarmEnforceDispatch, enforceSwarmDispatch);
+      assert.deepEqual(state.swarmMode, { ...mode, maxDepth: 2, active: false, expired: false, remainingMs: null });
       assert.partialDeepStrictEqual(state.resolvedMembers.find(member => member.roleId === "backend"), capacity);
     } else {
       const detail = getRosterCallDetailRpc.output.parse(result);
@@ -1158,11 +1182,15 @@ test("preview reads current Swarm settings after provider discovery and honors a
   values = { ...values, swarmMode: buildSwarmModeTogglePatch(swarmMode, false) };
   scan.resume();
   const current = previewCommanderPromptRpc.output.parse(await pending);
-  assert.deepEqual(current.swarmMode, { ...values.swarmMode, maxDepth: 2, active: false, expired: false, remainingMs: null });
+  const { enforceSwarmDispatch, ...disabled } = values.swarmMode;
+  assert.equal(current.swarmEnforceDispatch, enforceSwarmDispatch);
+  assert.deepEqual(current.swarmMode, { ...disabled, maxDepth: 2, active: false, expired: false, remainingMs: null });
   assert.doesNotMatch(current.commanderPrompt, /Swarm/);
   assert.partialDeepStrictEqual(current.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 2 });
   const explicit = previewCommanderPromptRpc.output.parse(await draft);
-  assert.deepEqual(explicit.swarmMode, { ...swarmMode, maxDepth: 2, active: true, expired: false, remainingMs: null });
+  const { enforceSwarmDispatch: draftGuard, ...active } = swarmMode;
+  assert.equal(explicit.swarmEnforceDispatch, draftGuard);
+  assert.deepEqual(explicit.swarmMode, { ...active, maxDepth: 2, active: true, expired: false, remainingMs: null });
   assert.match(explicit.commanderPrompt, /backend 并行 8[\s\S]*### Swarm 并行模式/);
   assert.partialDeepStrictEqual(explicit.resolvedMembers[0], { baseMaxConcurrency: 2, maxConcurrency: 8 });
 });
@@ -1751,8 +1779,9 @@ async function swarmRpcFixture(t: TestContext) {
   };
   delete values.swarmMode.autoDispatch;
   delete values.swarmMode.peerWake;
+  const store = new SwarmStore({ directory });
   const runtime = new SwarmRuntimeService({
-    homeDir, directory, getSettings: () => values, isReady: () => true,
+    homeDir, store, getSettings: () => values, isReady: () => true,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
   });
   t.after(async () => {
@@ -1783,8 +1812,591 @@ async function swarmRpcFixture(t: TestContext) {
     hosts: { list: async () => ({ self: { serverId: "local" } }) },
     providers: { snapshot: async () => ({ generatedAt: recordedAt, entries: [] }) },
   } as unknown as HostPaseoApi;
-  return { directory, values, runtime, root, rows, paseo };
+  return { directory, values, runtime, store, root, rows, paseo };
 }
+
+for (const window of ["duration", "fixed", "manual"]) {
+  test("v0.19.2 decodes registered workspace and preview JSON with a live board and Swarm off, " + window, async t => {
+    const now = Date.parse(recordedAt);
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+    const { v019State, v019Preview } = frozenRpcDecodersV0191AndV0192();
+    Object.assign(root, { title: "Team lead" });
+    const fixedExpiresAt = window === "fixed" ? now + 90_000 : null;
+    const durationHours = window === "manual" ? null : 2;
+    values.swarmMode = buildSwarmModeTogglePatch(values.swarmMode, true, { durationHours, fixedExpiresAt, autoDispatch: false });
+    const plan = await runtime.planDispatch(paseo, root, {
+      operationId: "start", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
+    });
+    if (!plan.ok) assert.fail(plan.code);
+    const post = await runtime.executeBoardAction(paseo, root, {
+      action: "post", messageKind: "finding", expectedVersion: plan.revision, operationId: "post",
+      body: "Private note", summary: "Ready",
+    });
+    if (!post.ok) assert.fail(post.code);
+    const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+    t.after(() => handlers.services.dispose());
+    for (const enabled of [true, false]) {
+      if (!enabled) values.swarmMode = buildSwarmModeTogglePatch(values.swarmMode, false);
+      const state = v019State.parse(JSON.parse(JSON.stringify(
+        await handlers.get("team.workspace_state")!({ workspaceId: root.workspaceId, agentId: root.id }, { paseo }),
+      )));
+      const preview = v019Preview.parse(JSON.parse(JSON.stringify(
+        await handlers.get("team.preview_prompt")!({ cwd }, { paseo }),
+      )));
+      assert.partialDeepStrictEqual(state.swarmMode, { enabled, active: enabled, durationHours, fixedExpiresAt });
+      assert.deepEqual(preview.swarmMode, state.swarmMode);
+      if (!enabled) continue;
+      assert.equal(state.swarmBoard?.runId, plan.runId);
+      assert.equal(state.swarmBoard.tasks[0].taskId, "api");
+      assert.equal(state.swarmBoard.recentMessages[0].body, "Ready");
+      assert.equal(state.swarmBoard.agentTitlesAuthoritative, true);
+      assert.deepEqual(state.swarmBoard.agentTitles, [{ agentId: root.id, title: "Team lead" }]);
+      assert.deepEqual(state.swarmBoard.removedAgentTitleIds, []);
+      assert.equal(v019State.safeParse({ ...state, swarmBoard: { ...state.swarmBoard, dashboardVersion: 1 } }).success, false);
+    }
+  });
+}
+
+for (const stage of ["empty", "active", "draining"]) {
+  test("v0.19.1 and v0.19.2 decode registered board detail and changes without dashboardVersion, " + stage, async t => {
+    const now = Date.parse(recordedAt);
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+    const { v019Detail, v019Changes } = frozenRpcDecodersV0191AndV0192();
+    const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, {
+      opened: new Map(), configGeneration: new Map(),
+      loadSwarmRun: (host, id) => runtime.loadRun(host.agents.ref(id).address.serverId, id),
+    });
+    t.after(() => handlers.services.dispose());
+    const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+    Object.assign(root, { title: "Legacy Commander" });
+    values.swarmMode = buildSwarmModeTogglePatch(values.swarmMode, true, { fixedExpiresAt: now + 5_000, autoDispatch: false });
+    // An old client's cursor can outlive the run. The input still requires a positive generation.
+    let cursor = { runId: "previous-run", generation: 1, afterSeq: 0 };
+    if (stage !== "empty") {
+      const plan = await runtime.planDispatch(paseo, root, {
+        operationId: "plan", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
+      });
+      if (!plan.ok) assert.fail(plan.code);
+      const post = await runtime.executeBoardAction(paseo, root, {
+        action: "post", messageKind: "finding", expectedVersion: plan.revision, operationId: "post",
+        body: "Public update", summary: "Ready",
+      });
+      if (!post.ok) assert.fail(post.code);
+      cursor = { ...cursor, runId: plan.runId, generation: plan.generation };
+      if (stage === "draining") t.mock.timers.tick(5_001);
+    }
+    const detailJson = JSON.parse(JSON.stringify(await handlers.get("team.swarm_board_detail")!(scope, { paseo })));
+    const changesJson = JSON.parse(JSON.stringify(await handlers.get("team.swarm_changes")!({ ...scope, ...cursor }, { paseo })));
+    // The old detail envelope stripped unknown keys. Enforce its exact key set on the wire too.
+    const detail = v019Detail.strict().parse(detailJson);
+    const changes = v019Changes.parse(changesJson);
+    assert.deepEqual(v019Detail.parse(detailJson), detailJson);
+    assert.deepEqual(changes, changesJson);
+    assert.equal(v019Detail.strict().safeParse({ ...detailJson, dashboard: null }).success, false);
+    assert.equal(v019Changes.safeParse({ ...changesJson, dashboard: null }).success, false);
+    if (stage === "empty") {
+      assert.deepEqual(detail, { ok: false, found: false, board: null, error: "swarm-board-unavailable" });
+      assert.partialDeepStrictEqual(changes, {
+        ok: false, runId: null, generation: 0, needsResync: true, error: "swarm-board-unavailable", tasks: [], events: [],
+      });
+      return;
+    }
+    assert.equal(detail.ok, true);
+    assert.equal(detail.found, true);
+    assert.equal(detail.board?.status, stage);
+    assert.equal(detail.board.runId, cursor.runId);
+    assert.deepEqual(detail.board.agentTitles, [{ agentId: root.id, title: "Legacy Commander" }]);
+    assert.equal(changes.ok, true);
+    assert.equal(changes.runId, cursor.runId);
+    assert.equal(changes.generation, cursor.generation);
+    assert.equal(changes.tasks[0].taskId, "api");
+    assert.ok(changes.events.some(event => event.kind === "message_posted"));
+    assert.equal(changes.recentMessages?.[0].body, "Public update");
+    assert.deepEqual(changes.agentTitles, detail.board.agentTitles);
+    assert.equal(v019Detail.safeParse({ ...detail, board: { ...detail.board, dashboard: null } }).success, false);
+    assert.equal(v019Changes.safeParse({ ...changes, events: [{ ...changes.events[0], extra: true }] }).success, false);
+  });
+}
+
+test("v1 detail distinguishes an empty run, scopes titles to the Root and refreshes them at a fixed cursor", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const detail = async (input: object) => getSwarmBoardDetailRpc.output.parse(
+    await handlers.get(getSwarmBoardDetailRpc.name)!({ ...scope, ...input }, { paseo }));
+  Object.assign(root, { title: "Commander" });
+  const outside = { ...root, id: "outside", title: "Other activity", parentAgentId: root.id, labels: {} };
+  rows.push(outside, { ...outside, id: "unrelated", parentAgentId: "foreign", title: "Hidden" });
+  assert.equal((await detail({})).ok, false);
+  const empty = await detail({ dashboardVersion: 1 });
+  assert.partialDeepStrictEqual(empty, {
+    found: false, ok: true, board: null, dashboard: { runId: null, revision: 0, generation: 0 },
+    agentTitles: [{ agentId: root.id, title: "Commander" }, { agentId: outside.id, title: outside.title }],
+    agentTitlesAuthoritative: true,
+  });
+  assert.ok(empty.authoritativeCapacity);
+  assert.deepEqual(empty.dashboard?.otherAgents.map(agent => agent.agentId), [outside.id]);
+  assert.doesNotMatch(JSON.stringify(empty), /Hidden|unrelated/);
+  const plan = await runtime.planDispatch(paseo, root, {
+    operationId: "plan", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
+  });
+  if (!plan.ok) assert.fail(plan.code);
+  const legacy = await detail({});
+  assert.deepEqual(Object.keys(legacy).sort(), ["board", "found", "ok"]);
+  assert.deepEqual(legacy.board?.agentTitles, [{ agentId: root.id, title: "Commander" }]);
+  const live = await detail({ dashboardVersion: 1 });
+  assert.equal(live.found, true);
+  assert.equal(live.dashboard?.runId, plan.runId);
+  assert.equal(live.dashboard?.revision, live.board?.revision);
+  assert.deepEqual(live.agentTitles, empty.agentTitles);
+  assert.deepEqual(live.authoritativeCapacity, live.board?.authoritativeCapacity);
+  const query = { ...scope, runId: plan.runId, generation: plan.generation, afterSeq: live.board!.eventSeq };
+  const changes = async (input: object) => getSwarmChangesRpc.output.parse(
+    await handlers.get(getSwarmChangesRpc.name)!({ ...query, ...input }, { paseo }));
+  assert.equal(Object.hasOwn(await changes({}), "dashboard"), false);
+  for (const title of ["New title", "", "/Users/private/path"]) {
+    outside.title = title;
+    const page = await changes({ dashboardVersion: 1 });
+    assert.equal(page.ok, true);
+    assert.deepEqual(page.events, []);
+    assert.deepEqual(page.dashboard, live.dashboard);
+    assert.deepEqual(page.authoritativeCapacity, live.authoritativeCapacity);
+    assert.equal(page.agentTitlesAuthoritative, false);
+    assert.deepEqual(page.removedAgentTitleIds, title === "New title" ? [] : [outside.id]);
+    assert.equal(page.agentTitles?.find(row => row.agentId === outside.id)?.title, title === "New title" ? title : undefined);
+  }
+  Object.assign(root, { workspaceId: "moved" });
+  for (const failed of [await detail({ dashboardVersion: 1 }), await changes({ dashboardVersion: 1 })]) {
+    assert.equal(failed.ok, false);
+    assert.equal(failed.dashboard, undefined);
+    assert.equal(failed.agentTitles, undefined);
+  }
+});
+
+test("confirmed title survives stale directory reads until echoed, superseded or expired", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(recordedAt) });
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const title = async () => getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!({
+    workspaceId: root.workspaceId, rootCommanderId: root.id, dashboardVersion: 1,
+  }, { paseo })).agentTitles?.[0]?.title;
+  const rename = () => runtime.rememberAgentTitle(paseo, "local", root.id, "Confirmed", "Old");
+  Object.assign(root, { title: "Old" });
+  assert.equal(await title(), "Old");
+  rename();
+  assert.equal(await title(), "Confirmed");
+  runtime.rememberAgentTitle(paseo, "local", root.id, "Old");
+  assert.equal(runtime.cachedAgentTitle("local", root.id), "Confirmed");
+  Object.assign(root, { title: "Confirmed" });
+  assert.equal(await title(), "Confirmed");
+  Object.assign(root, { title: "Old" });
+  assert.equal(await title(), "Old");
+  rename();
+  Object.assign(root, { title: "New edit" });
+  assert.equal(await title(), "New edit");
+  Object.assign(root, { title: "Old" });
+  rename();
+  t.mock.timers.tick(30_001);
+  assert.equal(await title(), "Old");
+});
+
+test("consecutive confirmed renames protect against each lagging directory title until the final echo", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const read = async (title: string) => {
+    Object.assign(root, { title });
+    const result = await handlers.get(getSwarmBoardDetailRpc.name)!({
+      workspaceId: root.workspaceId, rootCommanderId: root.id, dashboardVersion: 1,
+    }, { paseo });
+    return getSwarmBoardDetailRpc.output.parse(result).agentTitles?.[0]?.title;
+  };
+  assert.equal(await read("A"), "A");
+  runtime.rememberAgentTitle(paseo, "local", root.id, "B", "A");
+  runtime.rememberAgentTitle(paseo, "local", root.id, "C", "B");
+  for (const title of ["A", "B", "A", "C"]) assert.equal(await read(title), "C");
+  assert.equal(await read("A"), "A");
+  for (let i = 1; i <= 18; i++) runtime.rememberAgentTitle(paseo, "local", root.id, String(i), String(i - 1));
+  assert.equal(await read("2"), "18");
+  assert.equal(await read("1"), "1");
+});
+
+test("directory updates share the badge feed, merge unmanaged renames/removals and revoke on a Root move", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const child = { ...root, id: "unmanaged", parentAgentId: root.id, title: "First" };
+  rows.push(child);
+  let subscribed = 0;
+  let detached = 0;
+  let released = 0;
+  let send!: (message: unknown) => void;
+  const list = paseo.agents.list;
+  t.mock.method(paseo.agents, "list", async (input: HostAgentListOptions) => ({
+    ...await list(input),
+    ...(input.subscribe && { subscriptionId: "live", subscription: {
+      subscribe(observer: { update(message: unknown): void }) {
+        subscribed++;
+        send = observer.update;
+        return () => { detached++; };
+      },
+      release: async () => { released++; },
+    } }),
+  }));
+  const events: SwarmDirectoryUpdatesEvent[] = [];
+  const controller = new AbortController();
+  const listen = async (input: object, signal = controller.signal) =>
+    await handlers.get(swarmDirectoryUpdatesSubscription.name)!(input, { paseo, signal,
+      push: async event => { events.push(swarmDirectoryUpdatesSubscription.event.parse(event)); },
+    }) as () => void;
+  await assert.rejects(listen({ ...scope, workspaceId: "other" }));
+  assert.equal(subscribed, 0);
+  const badge = new AbortController();
+  await handlers.get(workspaceBadgesSubscription.name)!({}, { paseo, signal: badge.signal, push: async () => {} });
+  await listen(scope);
+  const release = await listen(scope, new AbortController().signal);
+  assert.equal(subscribed, 1);
+  assert.deepEqual(events.map(row => row.reason), ["sync", "sync"]);
+  release();
+  badge.abort();
+  assert.equal(detached, 0);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const update = (payload: object) => send({ type: "agent_update", payload: { subscriptionId: "live", ...payload } });
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  update({ subscriptionId: "other", kind: "upsert", agent: child });
+  update({ kind: "upsert", agent: { ...child, id: "unrelated", parentAgentId: "other" } });
+  await tick(350);
+  assert.equal(events.length, 2);
+  for (let seq = 1; seq <= 20; seq++) update({ seq, kind: "upsert", agent: { ...child, title: "Rename " + seq } });
+  await tick(349);
+  assert.equal(events.length, 2);
+  await tick(1);
+  update({ seq: 18, kind: "upsert", agent: { ...child, title: "Stale" } });
+  update({ kind: "upsert", agent: { ...child, id: "remote-child", parentServerId: "other" } });
+  await tick(350);
+  assert.equal(events.length, 3);
+  assert.equal(runtime.cachedAgentTitle("local", child.id), "Rename 20");
+  update({ seq: 21, kind: "remove", agentId: child.id });
+  await tick(350);
+  assert.deepEqual(events.map(row => row.reason), ["sync", "sync", "dirty", "dirty"]);
+  Object.assign(root, { workspaceId: "new" });
+  update({ seq: 22, kind: "upsert", agent: root });
+  await tick(0);
+  assert.equal(events.at(-1)?.reason, "revoked");
+  assert.deepEqual(events.map(row => row.revision), [0, 0, 1, 2, 3]);
+  assert.equal(detached, 1);
+  assert.equal(released, 1);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  send({ type: "agent_update", payload: { kind: "upsert", agent: child } });
+  await tick(800);
+  assert.equal(events.length, 5);
+  assert.doesNotMatch(JSON.stringify(events), /Rename|unmanaged|new/);
+});
+
+async function liveDirectory(t: TestContext, durationMs?: number) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(recordedAt) });
+  const f = await swarmRpcFixture(t);
+  const { values, runtime, root, paseo } = f;
+  if (durationMs) values.swarmMode = buildSwarmModeTogglePatch(values.swarmMode, true, {
+    nowMs: Date.now(), fixedExpiresAt: Date.now() + durationMs,
+  });
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const list = paseo.agents.list;
+  const release = t.mock.fn(async () => {});
+  const detach = t.mock.fn(() => {});
+  let send!: (message: unknown) => void;
+  t.mock.method(paseo.agents, "list", async (input: HostAgentListOptions) => ({
+    ...await list(input),
+    ...(input.subscribe && { subscriptionId: "live", subscription: {
+      subscribe(observer: { update(message: unknown): void }) { send = observer.update; return detach; }, release,
+    } }),
+  }));
+  const events: string[] = [];
+  const controller = new AbortController();
+  const tick = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const start = async () => {
+    await handlers.get(swarmDirectoryUpdatesSubscription.name)!({ workspaceId: root.workspaceId, rootCommanderId: root.id }, {
+      paseo, signal: controller.signal, push: async event => {
+        events.push(swarmDirectoryUpdatesSubscription.event.parse(event).reason);
+      },
+    });
+    await tick(0);
+    assert.deepEqual(events, ["sync"]);
+  };
+  const change = () => send({ type: "agent_update", payload: { subscriptionId: "live", kind: "upsert",
+    agent: { ...root, id: "child", parentAgentId: root.id } } });
+  return { ...f, tick, events, start, change, release, detach, controller, handlers };
+}
+
+test("a merged directory change survives host lookup errors and an independent AbortError without another update", async t => {
+  const { start, change, tick, events, paseo, root, controller, release } = await liveDirectory(t);
+  await start();
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  const failures = [new Error("offline"), new DOMException("host interrupted", "AbortError")];
+  const refresh = t.mock.fn(async () => {
+    const error = failures.shift();
+    if (error) throw error;
+    return { agent: root };
+  });
+  t.mock.method(paseo.agents, "ref", (id: string) => id === root.id ? { ...ref(id), refresh } : ref(id));
+  change();
+  await tick(350);
+  assert.equal(refresh.mock.callCount(), 1);
+  await tick(249);
+  assert.equal(refresh.mock.callCount(), 1);
+  await tick(1);
+  assert.equal(refresh.mock.callCount(), 2);
+  await tick(499);
+  assert.deepEqual(events, ["sync"]);
+  await tick(1);
+  assert.deepEqual(events, ["sync", "dirty"]);
+  await tick(5000);
+  assert.equal(refresh.mock.callCount(), 3);
+  controller.abort();
+  assert.equal(release.mock.callCount(), 1);
+});
+
+test("a directory dirty survives six consecutive host failures and is delivered without a second invalidation", async t => {
+  const { start, change, paseo, root, tick, controller, events, release } = await liveDirectory(t);
+  await start();
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  let offline = true;
+  const refresh = t.mock.fn(async () => {
+    if (offline) throw new Error("offline");
+    return { agent: root };
+  });
+  t.mock.method(paseo.agents, "ref", (id: string) => id === root.id ? { ...ref(id), refresh } : ref(id));
+  change();
+  for (const time of [350, 250, 500, 1000, 2000, 4000]) await tick(time);
+  assert.equal(refresh.mock.callCount(), 6);
+  offline = false;
+  await tick(3999);
+  assert.deepEqual(events, ["sync"]);
+  await tick(1);
+  assert.deepEqual(events, ["sync", "dirty"]);
+  await tick(40_000);
+  assert.equal(refresh.mock.callCount(), 7);
+  controller.abort();
+  assert.equal(release.mock.callCount(), 1);
+});
+
+test("unsubscribe cancels steady directory retries and the window expiry", async t => {
+  const { start, change, runtime, tick, controller, events, release } = await liveDirectory(t, 30_000);
+  await start();
+  const verify = t.mock.method(runtime, "verifyWorkspaceCommander", async () => null);
+  change();
+  for (const [index, time] of [350, 250, 500, 1000, 2000, 4000].entries()) {
+    await tick(time);
+    assert.equal(verify.mock.callCount(), index + 1);
+  }
+  await tick(3999);
+  assert.equal(verify.mock.callCount(), 6);
+  await tick(1);
+  assert.equal(verify.mock.callCount(), 7);
+  controller.abort();
+  await tick(40_000);
+  assert.equal(verify.mock.callCount(), 7);
+  assert.equal(release.mock.callCount(), 1);
+  assert.deepEqual(events, ["sync"]);
+});
+
+test("expiry during the initial Commander refresh closes the handshake before attaching an upstream", async t => {
+  const { start, runtime, events, release, detach, controller, tick } = await liveDirectory(t, 5000);
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    const permitted = await verify(...args);
+    await tick(5000);
+    return permitted;
+  });
+  await assert.rejects(start, /无法确认蜂群目录访问范围/);
+  assert.deepEqual(events, []);
+  assert.equal(release.mock.callCount(), 0);
+  assert.equal(detach.mock.callCount(), 0);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+});
+
+test("expiry fails closed and releases the directory feed after the sixth inconclusive run read", async t => {
+  const { start, runtime, tick, events, release, detach, controller, change } = await liveDirectory(t, 5000);
+  const initial = getEventListeners(runtime.signal, "abort").length;
+  await start();
+  const load = t.mock.method(runtime, "loadRun", async () => { throw new Error("storage offline"); });
+  const scheduled = t.mock.method(globalThis, "setTimeout");
+  const cleared = t.mock.method(globalThis, "clearTimeout");
+  await tick(4999);
+  assert.equal(load.mock.callCount(), 0);
+  for (const [index, time] of [1, 250, 500, 1000, 2000, 4000].entries()) {
+    assert.deepEqual(events, ["sync"]);
+    scheduled.mock.resetCalls();
+    cleared.mock.resetCalls();
+    await tick(time);
+    assert.equal(load.mock.callCount(), index + 1);
+  }
+  assert.deepEqual(events, ["sync", "revoked"]);
+  assert.equal(detach.mock.callCount(), 1);
+  assert.equal(release.mock.callCount(), 1);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  assert.equal(getEventListeners(runtime.signal, "abort").length, initial);
+  for (const { result } of scheduled.mock.calls) {
+    assert.ok(cleared.mock.calls.some(call => call.arguments[0] === result), "final check released its timeout");
+  }
+  const calls = scheduled.mock.callCount();
+  change();
+  await tick(60_000);
+  assert.equal(scheduled.mock.callCount(), calls);
+  assert.equal(load.mock.callCount(), 6);
+  assert.deepEqual(events, ["sync", "revoked"]);
+});
+
+test("expiry starts a new verification budget when a pending dirty is already on steady retries", async t => {
+  const { start, store, root, paseo, change, tick, events, release, detach, controller } = await liveDirectory(t, 9000);
+  assert.ok((await store.getOrCreateRun("local", root.id, "generation")).ok);
+  assert.ok((await store.markDraining("local", root.id)).ok);
+  await start();
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  const refresh = t.mock.fn(async () => { throw new DOMException("offline", "AbortError"); });
+  t.mock.method(paseo.agents, "ref", (id: string) => id === root.id ? { ...ref(id), refresh } : ref(id));
+  change();
+  for (const time of [350, 250, 500, 1000, 2000, 4000]) await tick(time);
+  assert.equal(refresh.mock.callCount(), 6);
+  for (const time of [900, 250, 500, 1000, 2000, 4000]) {
+    assert.deepEqual(events, ["sync"]);
+    await tick(time);
+  }
+  assert.equal(refresh.mock.callCount(), 12);
+  assert.deepEqual(events, ["sync", "revoked"]);
+  assert.equal(detach.mock.callCount(), 1);
+  assert.equal(release.mock.callCount(), 1);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  await tick(60_000);
+  assert.equal(refresh.mock.callCount(), 12);
+});
+
+test("completion within an active window retains the directory for other sessions and the next run", async t => {
+  const { start, store, root, change, tick, events, release, controller } = await liveDirectory(t);
+  assert.ok((await store.getOrCreateRun("local", root.id, "generation")).ok);
+  await start();
+  assert.ok((await store.markDraining("local", root.id)).ok);
+  assert.ok((await store.completeRun("local", root.id)).ok);
+  await tick(0);
+  change();
+  await tick(350);
+  assert.deepEqual(events, ["sync", "dirty"]);
+  assert.equal(release.mock.callCount(), 0);
+  controller.abort();
+  assert.equal(release.mock.callCount(), 1);
+});
+
+for (const draining of [false, true]) {
+  test("finite directory window revokes and releases the last upstream " +
+      (draining ? "when the draining run completes" : "at expiry without an active run"), async t => {
+    const { start, events, tick, release, detach, controller, store, root } = await liveDirectory(t, 5000);
+    if (draining) {
+      assert.ok((await store.getOrCreateRun("local", root.id, "generation")).ok);
+      assert.ok((await store.markDraining("local", root.id)).ok);
+    }
+    await start();
+    await tick(4999);
+    assert.deepEqual(events, ["sync"]);
+    await tick(1);
+    if (draining) {
+      assert.deepEqual(events, ["sync"]);
+      assert.equal(release.mock.callCount(), 0);
+      assert.ok((await store.completeRun("local", root.id)).ok);
+    }
+    for (let i = 0; events.length === 1 && i < 25; i++) await tick(0);
+    assert.deepEqual(events, ["sync", "revoked"]);
+    assert.equal(detach.mock.callCount(), 1);
+    assert.equal(release.mock.callCount(), 1);
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  });
+}
+
+test("lifecycle invalidation keeps identical workspace and Root IDs on different hosts independent", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const remote = {
+    ...paseo,
+    agents: { ...paseo.agents, ref: (id: string) => ({ ...paseo.agents.ref(id), address: { serverId: "remote" } }) },
+    hosts: { list: async () => ({ self: { serverId: "remote" } }) },
+  } as unknown as HostPaseoApi;
+  const events: string[] = [];
+  for (const host of [paseo, remote]) {
+    await handlers.get(swarmDirectoryUpdatesSubscription.name)!(scope, {
+      paseo: host, signal: new AbortController().signal,
+      push: async event => {
+        const { reason } = swarmDirectoryUpdatesSubscription.event.parse(event);
+        events.push(host.agents.ref(root.id).address.serverId + "-" + reason);
+      },
+    });
+  }
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  handlers.services.invalidate("directory", { id: "child", parentAgentId: root.id }, remote);
+  t.mock.timers.tick(350);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events, ["local-sync", "remote-sync", "remote-dirty"]);
+});
+
+test("abort and disposal cancel a pending directory handshake before any subscription opens", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const lookup = t.mock.method(paseo.hosts, "list", () => new Promise<never>(() => {}));
+  const list = t.mock.method(paseo.agents, "list");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const action of ["abort", "dispose"]) {
+    const controller = new AbortController();
+    const opening = handlers.get(swarmDirectoryUpdatesSubscription.name)!(scope, {
+      paseo, signal: controller.signal, push: async () => assert.fail("unexpected directory event"),
+    }) as Promise<unknown>;
+    const rejected = assert.rejects(opening, /无法确认蜂群目录访问范围/);
+    await new Promise(resolve => setImmediate(resolve));
+    if (action === "abort") controller.abort();
+    else await handlers.services.dispose();
+    await rejected;
+  }
+  assert.equal(lookup.mock.callCount(), 2);
+  assert.equal(list.mock.callCount(), 0);
+});
+
+test("directory updates abort, revoke on settings loss and dispose without late deliveries", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  const { services } = handlers;
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const events: string[] = [];
+  for (const action of ["unsubscribe", "abort", "disable", "dispose"]) {
+    const controller = new AbortController();
+    const release = await handlers.get(swarmDirectoryUpdatesSubscription.name)!(scope, {
+      paseo, signal: controller.signal, push: async event => {
+        events.push(swarmDirectoryUpdatesSubscription.event.parse(event).reason);
+      },
+    }) as () => void;
+    services.invalidate("directory", { id: "child", parentAgentId: root.id });
+    if (action === "unsubscribe") release();
+    if (action === "abort") controller.abort();
+    if (action === "disable") {
+      values.enabled = false;
+      services.invalidate("settings");
+      await new Promise(resolve => setImmediate(resolve));
+      values.enabled = true;
+    }
+    if (action === "dispose") await services.dispose();
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+  }
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.deepEqual(events, ["sync", "sync", "sync", "revoked", "sync"]);
+});
 
 test("a peer_wake advances subscribed eventSeq and both registered RPC pages at the same revision", async t => {
   const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
@@ -2655,3 +3267,597 @@ test("Swarm subscription waits for ready, aborts promptly, and rejects failed in
   await interrupted;
   assert.equal(listener.mock.callCount(), 1);
 });
+
+// v0.19.1 and v0.19.2 have byte-identical shared/contracts.ts (6ad03c5c),
+// shared/swarm-mode.ts and shared/swarm-events.ts. Freeze their schemas
+// independently of the current RPC declarations. Only text predicates are shared.
+function frozenRpcDecodersV0191AndV0192() {
+  // shared/settings.ts, shared/member-concurrency.ts and shared/roster-timeline.ts
+  const AUTO_PROVIDER = "auto";
+  const MAX_MEMBER_CONCURRENCY = 128;
+  const FeatureValueSchema = z.union([z.string(), z.boolean(), z.number()]);
+  const SessionMemberOverrideSchema = z.object({
+    provider: z.string().trim().min(1).max(64),
+    model: z.string().trim().max(128).default(""),
+    thinkingOptionId: z.string().trim().max(64).optional(),
+    features: z.record(z.string(), FeatureValueSchema).optional(),
+    updatedAt: z.string().trim().max(64).optional(),
+    baseFingerprint: z.string().trim().max(512).optional(),
+  }).refine((override) => override.provider === AUTO_PROVIDER || override.model.length > 0, {
+    message: "Model is required when provider is not auto",
+    path: ["model"],
+  });
+  const maxRoleIdLength = 48;
+  const roleIdSchema = z.string().trim().min(1).max(maxRoleIdLength).regex(/^[a-z0-9][a-z0-9_-]*$/i);
+  const SessionMemberOverridesMapSchema = z.record(roleIdSchema, SessionMemberOverrideSchema);
+
+  const MemberModelSpecSchema = z.object({
+    provider: z.string().trim().min(1).max(64).refine(
+      (value) => value.toLowerCase() !== AUTO_PROVIDER,
+      { message: "Candidate model provider cannot be auto." },
+    ),
+    model: z.string().trim().min(1).max(128),
+    thinkingOptionId: z.string().trim().max(64).default(""),
+    modeId: z.string().trim().max(64).default(""),
+    features: z.record(z.string(), FeatureValueSchema).default({}),
+  });
+
+  const TeamMemberSchema = z.object({
+    id: z.string().trim().min(1).max(64),
+    roleId: roleIdSchema,
+    name: z.string().trim().min(1).max(80),
+    enabled: z.boolean().default(true),
+    provider: z.string().trim().min(1).max(64),
+    model: z.string().trim().max(128).default(""),
+    thinkingOptionId: z.string().trim().max(64).default(""),
+    modeId: z.string().trim().max(64).default(""),
+    features: z.record(z.string(), FeatureValueSchema).default({}),
+    additionalModels: z.array(MemberModelSpecSchema).max(5).default([]),
+    maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
+    responsibilities: z.string().max(1000).default(""),
+    rolePrompt: z.string().max(4000).default(""),
+  }).refine((member) => member.provider.toLowerCase() === AUTO_PROVIDER || member.model.length > 0, {
+    message: "Model is required when provider is not auto",
+    path: ["model"],
+  }).superRefine((member, ctx) => {
+    if (member.provider.toLowerCase() === AUTO_PROVIDER && member.additionalModels.length > 0) {
+      ctx.addIssue({ code: "custom", message: "Auto members cannot specify candidate models.", path: ["additionalModels"] });
+    }
+    const seen = new Set([`${member.provider.toLowerCase()}/${member.model}`]);
+    for (const [index, { provider, model }] of member.additionalModels.entries()) {
+      const key = `${provider.toLowerCase()}/${model}`;
+      if (seen.has(key)) {
+        ctx.addIssue({ code: "custom", message: "Duplicate provider and model in model pool.", path: ["additionalModels", index] });
+      }
+      seen.add(key);
+    }
+  });
+  const TeamPresetSchema = z.object({
+    id: z.string().trim().min(1).max(64),
+    name: z.string().trim().min(1).max(80),
+    description: z.string().max(400).default(""),
+    commanderNoDirectEdit: z.boolean().default(true),
+    commanderExtraInstructions: z.string().max(4000).default(""),
+    members: z.array(TeamMemberSchema).default([]),
+  }).superRefine(({ members }, ctx) => {
+    const ids = new Set<string>();
+    const roles = new Set<string>();
+    for (const [index, { id, roleId }] of members.entries()) {
+      if (ids.has(id)) ctx.addIssue({ code: "custom", message: "Duplicate team member ID.", path: ["members", index, "id"] });
+      ids.add(id);
+      const role = roleId.toLowerCase();
+      if (roles.has(role)) ctx.addIssue({ code: "custom", message: "Duplicate team member roleId.", path: ["members", index, "roleId"] });
+      roles.add(role);
+    }
+  });
+  const MemberResolutionStatusSchema = z.enum(["explicit", "auto-matched", "fallback-host", "fallback-caller", "unresolved"]);
+  const AgentSyncStatusSchema = z.enum(["in-sync", "update-in-place", "replace-provider", "unresolved"]);
+  const EffectiveDecisionSourceSchema = z.enum([
+    "agent-metadata", "workspace-override", "excluded-directory", "global-default",
+  ]);
+  const ResolvedModelSpecSchema = z.object({
+    provider: z.string(),
+    model: z.string(),
+    thinkingOptionId: z.string().default(""),
+    modeId: z.string().default(""),
+    features: z.record(z.string(), FeatureValueSchema).default({}),
+  });
+  const count = z.number().int().nonnegative();
+  const AgentMessageQueueSummarySchema = z.object({
+    queuedCount: count,
+    commanderQueuedCount: count,
+    humanQueuedCount: count,
+    dispatchingCount: count,
+    held: z.boolean(),
+    oldestWaitMs: z.number().nonnegative().nullable(),
+  });
+  const SessionTitleManagementStatusSchema = z.enum(["disabled", "active", "paused_external"]);
+
+  // shared/swarm-mode.ts
+  const MAX_SWARM_MULTIPLIER = 16;
+  const SWARM_MAX_DEPTH_VALUES = [1, 2] as const;
+  type SwarmMaxDepth = (typeof SWARM_MAX_DEPTH_VALUES)[number];
+  const DEFAULT_SWARM_MAX_DEPTH: SwarmMaxDepth = 2;
+  const SwarmMaxDepthSchema = z.union([z.literal(1), z.literal(2)]);
+  const SWARM_PROVIDER_POLICIES = ["filter", "override"] as const;
+  const SwarmProviderPolicySchema = z.enum(SWARM_PROVIDER_POLICIES);
+  const MAX_SWARM_PROVIDERS = 32;
+  const SwarmConcurrencyModeSchema = z.enum(["multiplier", "target"]);
+  const SwarmDurationHoursSchema = z.union([
+    z.literal(2), z.literal(6), z.literal(12), z.literal(24), z.null(),
+  ]);
+
+  const multiplierSchema = z.number().int().min(2).max(MAX_SWARM_MULTIPLIER);
+  const targetSchema = z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY);
+  const MAX_SWARM_DATE_MS = 8_640_000_000_000_000;
+  const timestampSchema = z.int().min(1).max(MAX_SWARM_DATE_MS).nullable();
+  const swarmProvidersWireSchema = z.array(z.string().trim().min(1).max(64)
+    .refine((v) => v.toLowerCase() !== "auto", "Invalid Swarm provider")).max(MAX_SWARM_PROVIDERS).default([]);
+  const dispatchPreferences = {
+    autoDispatch: z.boolean().optional(),
+    peerWake: z.boolean().optional(),
+  };
+  const SwarmModeSummarySchema = z.strictObject({
+    ...dispatchPreferences,
+    enabled: z.boolean(),
+    active: z.boolean(),
+    expired: z.boolean(),
+    providers: swarmProvidersWireSchema,
+    providerPolicy: SwarmProviderPolicySchema.default("filter"),
+    maxDepth: SwarmMaxDepthSchema.default(DEFAULT_SWARM_MAX_DEPTH),
+    concurrencyMode: SwarmConcurrencyModeSchema,
+    multiplier: multiplierSchema,
+    targetConcurrency: targetSchema,
+    durationHours: SwarmDurationHoursSchema,
+    fixedExpiresAt: timestampSchema.optional(),
+    activatedAt: timestampSchema,
+    expiresAt: timestampSchema,
+    remainingMs: z.number().int().nonnegative().nullable(),
+  });
+  const SwarmCapacitySummarySchema = z.object({
+    totalCap: targetSchema,
+    totalRunning: z.number().int().min(0),
+    totalIdle: z.number().int().min(0),
+    totalAvailableSlots: z.number().int().min(0),
+    capacityKnown: z.boolean().default(true),
+    reservedCount: z.number().int().nonnegative().optional(),
+    pendingWakeupCount: z.number().int().nonnegative().optional(),
+    authoritative: z.boolean().optional(),
+  });
+
+  // shared/swarm-board.ts, shared/swarm-capacity.ts, shared/swarm-claims.ts and shared/swarm-brief.ts
+  const SwarmRunStatusSchema = z.enum(["active", "draining", "completed"]);
+  const SwarmTaskStatusSchema = z.enum(["pending", "claimed", "in_progress", "blocked", "done", "failed"]);
+  const SwarmIntegrationStatusSchema = z.enum(["none", "pending_review", "accepted", "merged"]);
+  const SwarmMessageKindSchema = z.enum(["finding", "contract", "mention", "evidence", "blocker"]);
+  const SwarmContractStatusSchema = z.enum(["proposed", "accepted", "superseded"]);
+  const safeText = (max: number) => z.string().min(1).max(max)
+    .refine(value => value.trim().length > 0)
+    .refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
+  const id = safeText(256).refine(value => value.trim() === value && !/[\u0000-\u001f]/.test(value));
+  const SwarmRoleCapacitySnapshotSchema = z.object({
+    roleId: TeamMemberSchema.shape.roleId,
+    effectiveCap: count,
+    running: count,
+    reserved: count,
+    available: count,
+  });
+  const SwarmAuthoritativeCapacitySchema = z.object({
+    totalCap: count.nullable(),
+    totalRunning: count,
+    totalStandby: count,
+    totalReserved: count,
+    totalPendingWakeup: count,
+    totalAvailableSlots: count,
+    capacityKnown: z.boolean(),
+    overSubscribedBy: count,
+    byRole: z.record(z.string(), SwarmRoleCapacitySnapshotSchema),
+  });
+  const MAX_SWARM_CLAIM_PATHS = 16;
+  const SwarmClaimPathSchema = z.string().min(1).max(1024).refine(value => {
+    try {
+      return normalizeSwarmClaimPath(value, false) === value;
+    } catch {
+      return false;
+    }
+  });
+  const SwarmClaimPathsSchema = z.array(SwarmClaimPathSchema).min(1).max(MAX_SWARM_CLAIM_PATHS);
+  const safe = (max: number) => z.string().min(1).max(max).refine(text => !!text.trim())
+    .refine(text => !detectSensitiveSwarmSecret(text), "SENSITIVE_CONTENT_REJECTED");
+  const items = z.array(safe(300)).max(8);
+  const time = z.int().nonnegative();
+  const SwarmBriefStatusSchema = z.enum(["auto", "pending", "confirmed"]);
+  const SwarmBriefSummarySchema = z.strictObject({
+    version: z.int().positive(), goal: safe(1000), acceptance: items,
+    writePaths: z.array(SwarmClaimPathsSchema.element).max(16), nonGoals: items,
+    status: SwarmBriefStatusSchema, updatedAtMs: time,
+  });
+
+  // shared/swarm-watchdog.ts
+  const SwarmWarningKindSchema = z.enum([
+    "reservation_timeout", "claimed_not_started", "progress_stale", "suspected_stall",
+    "agent_exited_unsubmitted", "awaiting_permission", "awaiting_desktop_lock", "awaiting_dependency",
+    "capacity_oversubscribed", "depth_overflow", "snapshot_corrupt",
+  ]);
+  type SwarmWarningKind = z.infer<typeof SwarmWarningKindSchema>;
+  const SwarmWarningSeveritySchema = z.enum(["info", "warn", "error"]);
+  type SwarmWarningSeverity = z.infer<typeof SwarmWarningSeveritySchema>;
+  const SwarmBottleneckReasonSchema = z.enum([
+    "none", "insufficient_tasks", "dependency_wait", "capacity_limit", "provider_scope",
+    "permission_wait", "desktop_lock", "snapshot_corrupt", "draining",
+  ]);
+  const severityByKind: Record<SwarmWarningKind, SwarmWarningSeverity> = {
+    reservation_timeout: "warn",
+    claimed_not_started: "warn",
+    progress_stale: "warn",
+    suspected_stall: "error",
+    agent_exited_unsubmitted: "error",
+    awaiting_permission: "info",
+    awaiting_desktop_lock: "info",
+    awaiting_dependency: "info",
+    capacity_oversubscribed: "warn",
+    depth_overflow: "error",
+    snapshot_corrupt: "error",
+  };
+  const nonnegativeInt = z.int().nonnegative();
+  const identifierPattern = /^[\p{L}\p{N}_.:@/-]+$/u;
+  const identifier = z.string()
+    .superRefine((value, ctx) => {
+      if (!identifierPattern.test(value)) {
+        ctx.addIssue({ origin: "string", code: "invalid_format", format: "regex", pattern: identifierPattern.toString(), input: value });
+      }
+    })
+    .refine(value => !/\b(?:sk-|AIza|gh[pousr]_|xoxb-|AKIA)[\w-]+|(?:authorization|api[_-]?key|password|secret|token):/i.test(value));
+  const referenceId = identifier.max(256);
+  const SwarmWatchdogWarningSchema = z.strictObject({
+    id: identifier.max(320),
+    kind: SwarmWarningKindSchema,
+    severity: SwarmWarningSeveritySchema,
+    taskId: referenceId.optional(),
+    agentId: referenceId.optional(),
+    dispatchId: referenceId.optional(),
+    sinceMs: nonnegativeInt,
+    elapsedMs: nonnegativeInt,
+    detailCode: z.enum([...SwarmWarningKindSchema.options, "waiting_on_agent", "task_blocked"]),
+  }).refine(item => item.severity === severityByKind[item.kind]);
+  type SwarmWatchdogWarning = z.infer<typeof SwarmWatchdogWarningSchema>;
+
+  function warningCounts(warnings: readonly SwarmWatchdogWarning[]) {
+    let warningCount = 0;
+    let errorCount = 0;
+    for (const { severity } of warnings) {
+      if (severity === "warn") warningCount++;
+      if (severity === "error") errorCount++;
+    }
+    return { warningCount, errorCount };
+  }
+
+  const SwarmWatchdogSummarySchema = z.strictObject({
+    evaluatedAtMs: nonnegativeInt,
+    warnings: z.array(SwarmWatchdogWarningSchema),
+    warningCount: nonnegativeInt,
+    errorCount: nonnegativeInt,
+    nextDeadlineMs: nonnegativeInt.nullable(),
+    bottleneckReason: SwarmBottleneckReasonSchema,
+    recommendedAction: z.enum([
+      "none", "dispatch_ready", "resolve_permission", "inspect_stall", "reconcile_reservations", "recover_snapshot",
+    ]),
+  }).refine(summary => {
+    const counts = warningCounts(summary.warnings);
+    return summary.warningCount === counts.warningCount && summary.errorCount === counts.errorCount
+      && (summary.nextDeadlineMs === null || summary.nextDeadlineMs > summary.evaluatedAtMs)
+      && summary.warnings.every(item => item.elapsedMs === summary.evaluatedAtMs - item.sinceMs);
+  });
+
+  // shared/contracts.ts
+  const ResolvedMemberSummarySchema = z.object({
+    memberId: z.string(),
+    roleId: z.string(),
+    status: MemberResolutionStatusSchema,
+    configuredProvider: z.string(),
+    configuredModel: z.string(),
+    provider: z.string(),
+    model: z.string(),
+    thinkingOptionId: z.string(),
+    modeId: z.string(),
+    features: z.record(z.string(), FeatureValueSchema),
+    poolModels: z.array(ResolvedModelSpecSchema).default([]),
+    maxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).default(1),
+    baseMaxConcurrency: z.number().int().min(1).max(MAX_MEMBER_CONCURRENCY).optional(),
+    fallbackReason: z.string().nullable(),
+    overriddenInSession: z.boolean().default(false),
+    swarmProviderVerified: z.boolean().optional(),
+    swarmProviderOverridden: z.boolean().optional(),
+    swarmPoolTrimmed: z.boolean().optional(),
+  });
+  const SessionKindSchema = z.enum([
+    "root-commander", "nested-commander", "team-member", "unmanaged-child", "conflict", "background",
+  ]);
+  const commanderSource = z.enum(["top-level", "label", "metadata"]).nullable();
+  const conflictReason = z.enum(["parent-mismatch", "role-and-commander-conflict"]).nullable();
+  const swarmSummaryText = z.string().refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
+  const SwarmRoleKindSchema = z.enum(["commander", "lead", "worker", "helper"]);
+  const WorkspaceTeamAgentSchema = z.object({
+    agentId: z.string(),
+    title: z.string().nullable(),
+    roleId: z.string().nullable(),
+    presetId: z.string().nullable(),
+    parentAgentId: z.string().nullable(),
+    provider: z.string(),
+    model: z.string().nullable(),
+    modeId: z.string().nullable(),
+    thinkingOptionId: z.string().nullable(),
+    status: z.string(),
+    messageQueue: AgentMessageQueueSummarySchema.nullable().optional(),
+    agentWorkspaceId: z.string().nullable().default(null),
+    cwd: z.string().nullable().default(null),
+    isExternalWorktree: z.boolean().default(false),
+    isCommander: z.boolean(),
+    sessionKind: SessionKindSchema.optional(),
+    commanderSource: commanderSource.optional(),
+    conflictReason: conflictReason.optional(),
+    protectedFromParentArchive: z.boolean().optional(),
+    background: z.boolean(),
+    updatedAt: z.string(),
+    syncStatus: AgentSyncStatusSchema.nullable().optional(),
+    syncReason: z.string().nullable().optional(),
+    targetProviderModel: z.string().nullable().optional(),
+    swarmSyncAffected: z.boolean().optional(),
+    swarmRootCommanderId: z.string().nullable().optional(),
+    swarmDepth: z.number().int().min(0).max(2).nullable().optional(),
+    swarmRoleKind: SwarmRoleKindSchema.optional(),
+    swarmTaskId: z.string().nullable().optional(),
+    swarmRunId: z.string().nullable().optional(),
+    swarmPendingWakeup: z.boolean().optional(),
+    swarmWaitingOn: swarmSummaryText.nullable().optional(),
+    swarmWorktreeBranch: z.string().nullable().optional(),
+  });
+  const swarmId = id;
+  const swarmCount = z.number().int().nonnegative();
+  const publicSummary = swarmSummaryText.min(1).max(300).refine(isSafeSwarmPublicText);
+  const SwarmWaitingRefSchema = z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("task"), taskId: swarmId }),
+    z.strictObject({ kind: z.literal("contract"), contractKey: swarmId, version: z.int().positive().nullable() }),
+    z.strictObject({ kind: z.literal("external"), label: publicSummary }),
+  ]);
+  const SwarmReviewSummarySchema = z.strictObject({
+    returnedBy: swarmId, reviewedBy: swarmId, feedback: publicSummary,
+    attempt: z.int().positive(), returnedAtMs: swarmCount,
+  });
+  const WorkspaceSwarmTaskSummarySchema = z.strictObject({
+    attempt: z.int().positive().optional(), waitingRefs: z.array(SwarmWaitingRefSchema).max(512).optional(),
+    blockerSummary: publicSummary.nullish(), needsContractReview: z.boolean().optional(),
+    ownerWorkspaceId: swarmId.nullish(), ownerNavigable: z.boolean().optional(),
+    claimCount: swarmCount.max(64).optional(), reviewSummary: SwarmReviewSummarySchema.nullish(),
+    taskId: swarmId,
+    parentTaskId: swarmId.nullable(),
+    roleId: swarmId,
+    title: swarmSummaryText.max(160),
+    status: SwarmTaskStatusSchema,
+    ownerAgentId: swarmId.nullable(),
+    ownerRoleId: swarmId.nullable(),
+    dependsOn: z.array(swarmId),
+    isolation: z.enum(["inherit", "worktree"]),
+    workspaceId: swarmId.nullable(),
+    branchName: swarmId.nullable(),
+    allowLeadSpawn: z.boolean(),
+    waitingOn: swarmSummaryText.nullable(),
+    integrationStatus: SwarmIntegrationStatusSchema,
+    updatedAtMs: swarmCount,
+    version: swarmCount,
+  });
+  const WorkspaceSwarmMessageSummarySchema = z.strictObject({
+    messageId: swarmId,
+    kind: SwarmMessageKindSchema,
+    fromAgentId: swarmId,
+    fromRoleId: swarmId,
+    toAgentId: swarmId.nullable(),
+    toRoleId: swarmId.nullable(),
+    toTaskId: swarmId.refine(isSafeSwarmPublicId).nullish(),
+    taskId: swarmId.nullable(),
+    body: swarmSummaryText.max(300),
+    createdAtMs: swarmCount,
+  });
+  const collaborationId = swarmId.refine(isSafeSwarmPublicId);
+  const WorkspaceSwarmContractSummarySchema = z.strictObject({
+    contractKey: collaborationId,
+    version: z.int().positive(),
+    status: SwarmContractStatusSchema,
+    summary: swarmSummaryText.max(300).refine(isSafeSwarmPublicText),
+    taskId: collaborationId.nullable(),
+    breaking: z.boolean(),
+    updatedAtMs: swarmCount,
+  });
+  const WorkspaceSwarmFileClaimSummarySchema = z.strictObject({
+    path: SwarmClaimPathSchema.refine(isSafeSwarmPublicText),
+    taskId: collaborationId,
+    ownerAgentId: collaborationId,
+    ownerRoleId: collaborationId,
+    isolation: z.enum(["inherit", "worktree"]),
+    workspaceId: collaborationId.nullable(),
+    claimedAtMs: swarmCount,
+  });
+  const WorkspaceSwarmAgentTitleSchema = z.strictObject({
+    agentId: swarmId,
+    title: swarmSummaryText
+      .refine(value => !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(value))
+      .trim().min(1).max(160),
+  });
+  const collaborationFields = {
+    removedAgentTitleIds: z.array(swarmId).max(256).optional(),
+    agentTitlesAuthoritative: z.boolean().optional(),
+    agentTitles: z.array(WorkspaceSwarmAgentTitleSchema).max(256).optional(),
+    contracts: z.array(WorkspaceSwarmContractSummarySchema).max(64).optional(),
+    fileClaims: z.array(WorkspaceSwarmFileClaimSummarySchema).max(128).optional(),
+  };
+  const WorkspaceSwarmBoardCountsSchema = z.strictObject({
+    total: swarmCount,
+    pending: swarmCount,
+    claimed: swarmCount,
+    inProgress: swarmCount,
+    blocked: swarmCount,
+    done: swarmCount,
+    failed: swarmCount,
+    cancelled: swarmCount,
+  });
+  const WorkspaceSwarmBoardSummarySchema = z.strictObject({
+    ...collaborationFields,
+    runId: swarmId,
+    generation: swarmCount,
+    status: SwarmRunStatusSchema,
+    revision: swarmCount,
+    snapshotUpdatedAtMs: swarmCount.optional(),
+    brief: SwarmBriefSummarySchema.nullish(), eventSeq: swarmCount.optional(), evictedThroughSeq: swarmCount.optional(),
+    maxDepth: SwarmMaxDepthSchema,
+    authoritativeCapacity: SwarmAuthoritativeCapacitySchema,
+    counts: WorkspaceSwarmBoardCountsSchema,
+    tasks: z.array(WorkspaceSwarmTaskSummarySchema),
+    recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(50),
+    watchdog: SwarmWatchdogSummarySchema,
+  }).refine(({ authoritativeCapacity }) => Object.entries(authoritativeCapacity.byRole).every(
+    ([key, role]) => !detectSensitiveSwarmSecret(key) && !detectSensitiveSwarmSecret(role.roleId),
+  ), "SENSITIVE_CONTENT_REJECTED");
+  const SessionTitleManagementSummarySchema = z.object({
+    capabilityAvailable: z.boolean(),
+    capabilityReason: z.string().nullable(),
+    status: SessionTitleManagementStatusSchema,
+    managedTitle: z.string().nullable(),
+    currentTitle: z.string().nullable(),
+  });
+  const workspaceTeamStateOutputSchema = z.object({
+    workspaceId: z.string(),
+    cwd: z.string().nullable(),
+    homeDir: z.string(),
+    catalogFresh: z.boolean().optional(),
+    catalogVersion: z.string().nullable().optional(),
+    effectiveEnabled: z.boolean(),
+    decisionSource: EffectiveDecisionSourceSchema,
+    excludedByDirectory: z.string().nullable(),
+    activePresetId: z.string(),
+    activePreset: TeamPresetSchema,
+    swarmMode: SwarmModeSummarySchema.optional(),
+    swarmCapacity: SwarmCapacitySummarySchema.optional(),
+    swarmBoard: WorkspaceSwarmBoardSummarySchema.optional(),
+    activeCommanderId: z.string().nullable().optional(),
+    sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
+    sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
+    resolvedMembers: z.array(ResolvedMemberSummarySchema.extend({
+      runningCount: z.number().int().nonnegative().optional(),
+      idleCount: z.number().int().nonnegative().optional(),
+      availableSlots: z.number().int().nonnegative().optional(),
+    })),
+    agents: z.array(WorkspaceTeamAgentSchema),
+  });
+  const previewCommanderPromptOutputSchema = z.object({
+    presetId: z.string(),
+    catalogFresh: z.boolean().optional(),
+    catalogVersion: z.string().nullable().optional(),
+    swarmMode: SwarmModeSummarySchema.optional(),
+    commanderPrompt: z.string(),
+    rolePrompt: z.string().nullable(),
+    resolvedMembers: z.array(ResolvedMemberSummarySchema),
+  });
+
+  // shared/swarm-events.ts. collaborationId is the safe run ID used by the event schema.
+  const MAX_SWARM_EVENT_SUMMARY_CHARS = 240;
+  const MAX_SWARM_EVENT_PAGE = 100;
+
+  const SWARM_EVENT_KINDS = [
+    "brief", "task_created", "reserved", "bound", "claimed", "status_changed", "blocked", "reassigned",
+    "review_rejected", "verified", "merged", "file_claimed", "file_released", "file_conflict", "contract_updated",
+    "message_posted", "watchdog_flagged", "binding_reverted", "run_status_changed", "task_updated", "reservation_released",
+    "peer_wake",
+  ] as const;
+  const SwarmEventKindSchema = z.enum(SWARM_EVENT_KINDS);
+  const positive = z.int().positive();
+  const eventCount = z.int().nonnegative();
+  const SwarmWakeReasonSchema = z.enum(["mention", "contract", "dependency", "completion", "blocker", "stall"]);
+  const SwarmDeliveryStatusSchema = z.enum(["queued", "deferred", "failed", "suppressed"]);
+  const wakeFields = {
+    targetAgentId: collaborationId.optional(), targetRoleId: collaborationId.optional(),
+    wakeReason: SwarmWakeReasonSchema.optional(), deliveryStatus: SwarmDeliveryStatusSchema.optional(),
+    fromSeq: eventCount.optional(), throughSeq: eventCount.optional(), count: eventCount.optional(),
+  };
+  const wakeKeys = new Set([
+    "seq", "revision", "atMs", "kind", "actorAgentId", "actorRoleId", "taskId", "attempt", "summary", ...Object.keys(wakeFields),
+  ]);
+
+  const SwarmEventSchema = z.strictObject({
+    ...wakeFields,
+    seq: positive, revision: eventCount, atMs: eventCount, kind: SwarmEventKindSchema,
+    actorAgentId: collaborationId.optional(), actorRoleId: collaborationId.optional(), taskId: collaborationId.optional(), attempt: positive.optional(),
+    taskVersion: positive.optional(), ownerAgentId: collaborationId.optional(), previousOwnerAgentId: collaborationId.optional(),
+    fromStatus: SwarmTaskStatusSchema.optional(), toStatus: SwarmTaskStatusSchema.optional(),
+    integrationStatus: SwarmIntegrationStatusSchema.optional(), runStatus: SwarmRunStatusSchema.optional(),
+    contractKey: collaborationId.optional(), contractVersion: positive.optional(), messageId: collaborationId.optional(), toTaskId: collaborationId.optional(),
+    path: SwarmClaimPathSchema.optional(), conflictTaskId: collaborationId.optional(), warningKind: SwarmWarningKindSchema.optional(),
+    severity: SwarmWarningSeveritySchema.optional(),
+    summary: z.string().min(1).max(MAX_SWARM_EVENT_SUMMARY_CHARS).refine(isSafeSwarmPublicText).optional(),
+  }).superRefine((event, ctx) => {
+    if (event.kind === "peer_wake") {
+      if (Object.keys(event).some(key => !wakeKeys.has(key)) ||
+          (event.fromSeq !== undefined && event.throughSeq !== undefined && event.throughSeq < event.fromSeq) ||
+          (event.summary && sanitizeSwarmPublicSummary(event.summary) !== event.summary)) {
+        ctx.addIssue({ code: "custom", message: "Invalid peer wake context" });
+      }
+      return;
+    }
+    if (event.kind !== "message_posted" && Object.hasOwn(event, "toTaskId")) {
+      ctx.addIssue({ code: "custom", message: "Unexpected message target" });
+    }
+    if (Object.keys(wakeFields).some(key => Object.hasOwn(event, key))) {
+      ctx.addIssue({ code: "custom", message: "Unexpected delivery fields" });
+    }
+    function valid() {
+      switch (event.kind) {
+        case "brief":
+        case "binding_reverted": return true;
+        case "run_status_changed": return event.runStatus;
+        case "claimed": return event.taskId && event.attempt && event.ownerAgentId;
+        case "bound": return event.taskId && event.ownerAgentId;
+        case "status_changed": return event.taskId && event.toStatus;
+        case "blocked": return event.taskId && event.toStatus === "blocked";
+        case "review_rejected": return event.taskId && event.attempt && event.previousOwnerAgentId;
+        case "verified": return event.taskId && event.integrationStatus === "accepted";
+        case "merged": return event.taskId && event.integrationStatus === "merged";
+        case "file_claimed":
+        case "file_released": return event.taskId && event.path;
+        case "file_conflict": return event.path && (event.summary || event.conflictTaskId);
+        case "watchdog_flagged": return event.warningKind && event.severity;
+        case "contract_updated": return event.contractKey && event.contractVersion;
+        case "message_posted": return event.messageId;
+        default: return event.taskId;
+      }
+    }
+    if (!valid()) ctx.addIssue({ code: "custom", message: "Missing event context" });
+  });
+
+  // shared/contracts.ts
+  const SwarmChangedSectionSchema = z.enum([
+    "tasks", "brief", "claims", "contracts", "messages", "events", "capacity", "watchdog",
+  ]);
+  const sections = z.array(SwarmChangedSectionSchema).max(SwarmChangedSectionSchema.options.length);
+  const swarmBoardDetailOutputSchema = z.object({
+    found: z.boolean(),
+    board: WorkspaceSwarmBoardSummarySchema.nullable(),
+    ok: z.boolean().optional(),
+    error: z.string().nullable().optional(),
+  });
+  const rpcError = publicSummary.optional();
+  const pageFields = {
+    ok: z.boolean(), runId: swarmId.nullable(), generation: swarmCount, revision: swarmCount,
+    eventSeq: swarmCount, events: z.array(SwarmEventSchema).max(MAX_SWARM_EVENT_PAGE),
+    nextAfterSeq: swarmCount, hasMore: z.boolean(), needsResync: z.boolean(), error: rpcError,
+  };
+  const swarmChangesOutputSchema = z.strictObject({
+    ...collaborationFields,
+    ...pageFields, evictedThroughSeq: swarmCount.optional(), tasks: z.array(WorkspaceSwarmTaskSummarySchema).max(512), counts: WorkspaceSwarmBoardCountsSchema.optional(),
+    authoritativeCapacity: SwarmAuthoritativeCapacitySchema.optional(), watchdog: SwarmWatchdogSummarySchema.optional(),
+    recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(50).optional(), brief: SwarmBriefSummarySchema.nullish(),
+    changedSections: sections,
+  });
+  return {
+    v019Mode: SwarmModeSummarySchema, v019State: workspaceTeamStateOutputSchema, v019Preview: previewCommanderPromptOutputSchema,
+    v019Detail: swarmBoardDetailOutputSchema, v019Changes: swarmChangesOutputSchema,
+  };
+}

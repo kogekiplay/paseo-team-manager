@@ -14,6 +14,8 @@ import type { ComponentType } from "react";
 import {
   useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -32,6 +34,8 @@ import { z } from "zod";
 import {
   decideSwarmBriefRpc,
   getWorkspaceTeamStateRpc,
+  type SwarmDashboardProjectionVersion,
+  type SwarmRoleKind,
   type WorkspaceSwarmBoardSummary,
   type WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
@@ -42,28 +46,63 @@ import {
   type SwarmDashboardWindowRect,
 } from "./settings-layout-model.ts";
 import {
+  EMPTY_SWARM_ACTIVITY_SNAPSHOT,
   EMPTY_SWARM_AGENT_TITLES,
   SwarmActivityController,
   type SwarmActivitySnapshot,
   type SwarmActivityTransport,
 } from "./swarm-activity-store.ts";
+import {
+  DEFAULT_BOARD_MESSAGE_FILTER,
+  type BoardMessageFilter,
+  type BoardOutOfWindowActivityClue,
+} from "./swarm-board-model.ts";
 import { SwarmCollaborationView } from "./swarm-collaboration.tsx";
 import {
   applyContractJumpToTabState,
   buildSwarmBriefDecisionInput,
+  buildSwarmContractOffsetKey,
   buildSwarmDashboardAgentDisplayPartsMap,
-  buildSwarmDashboardAgentLabelMap,
+  buildSwarmTaskMessageLinkMap,
+  canConsumeSwarmDashboardRetarget,
   classifySwarmDashboardLayout,
+  computeDashboardContractScrollY,
   computeDashboardTaskScrollY,
+  DEFAULT_SWARM_DASHBOARD_TAB_STATE,
   groupDashboardTasks,
   isSwarmBriefPendingConfirmation,
+  normalizeSwarmDashboardTabState,
   pruneDashboardScrollOffsetsForFilter,
+  resolveSwarmAgentNavigation,
+  resolveSwarmDashboardDegradationNotices,
+  resolveSwarmDashboardLiveBadge,
+  resolveSwarmDashboardRenderBranch,
+  resolveSwarmDashboardRetarget,
+  SWARM_DASHBOARD_ACCEPTED_PARAM_TABS,
+  SWARM_DASHBOARD_BOARD_SECTIONS,
+  SWARM_DASHBOARD_STATE_VERSION,
   SWARM_DASHBOARD_TABS,
   type FocusedContractTarget,
+  type PendingContractScrollRequest,
+  type SwarmDashboardPersistedTabState,
   type SwarmDashboardTab,
   type SwarmDashboardTaskFilter,
 } from "./swarm-dashboard-model.ts";
 import { SwarmEventDrawer, SwarmEventFeed } from "./swarm-event-drawer.tsx";
+import { SwarmGraph } from "./swarm-graph.tsx";
+import {
+  buildOfficialMembersModel,
+  buildOtherAgentsModel,
+  buildSwarmHeaderMetricsSummary,
+} from "./swarm-members-model.ts";
+import {
+  SwarmMembersView,
+  SwarmOtherAgentsSummaryCard,
+} from "./swarm-members.tsx";
+import {
+  SwarmMessageBoard,
+  type SwarmMessageBoardJumpRequest,
+} from "./swarm-message-board.tsx";
 import {
   SwarmTaskDependencyBadges,
   SwarmTaskMetaBadges,
@@ -72,6 +111,7 @@ import {
 import {
   clearTaskHighlightIfMatching,
   INITIAL_TASK_HIGHLIGHT_STATE,
+  navigateToSwarmAgent,
   resolveTaskJumpTarget,
   SWARM_TASK_HIGHLIGHT_DURATION_MS,
   triggerTaskHighlight,
@@ -84,28 +124,40 @@ import { resolveSwarmRootCommanderId } from "./team-state.ts";
 
 export const SwarmDashboardParamsSchema = z.object({
   taskId: z.string().optional(),
-  tab: z.enum(SWARM_DASHBOARD_TABS).optional(),
+  tab: z.enum(SWARM_DASHBOARD_ACCEPTED_PARAM_TABS).optional(),
+  viewVersion: z.number().int().positive().optional(),
+  section: z.enum(SWARM_DASHBOARD_BOARD_SECTIONS).optional(),
+  messageId: z.string().optional(),
+  memberId: z.string().optional(),
   contractKey: z.string().optional(),
   contractVersion: z.number().int().positive().optional(),
 });
 
 export type SwarmDashboardParams = z.infer<typeof SwarmDashboardParamsSchema>;
 
-const DashboardTabStateSchema = z.object({
+const DashboardTabStateV2Schema = z.object({
+  version: z.literal(SWARM_DASHBOARD_STATE_VERSION),
   activeTab: z.enum(SWARM_DASHBOARD_TABS),
-  taskFilter: z.enum(["all", "active", "pending", "blocked", "done"]),
   sideRailTab: z.enum(["collaboration", "activity"]),
+  taskFilter: z.enum(["all", "active", "pending", "blocked", "done"]),
   doneExpanded: z.boolean(),
 });
 
-type DashboardTabState = z.infer<typeof DashboardTabStateSchema>;
+const DashboardTabStateLegacyV1Schema = z.object({
+  activeTab: z.enum(["board", "collaboration", "activity"]),
+  taskFilter: z.enum(["all", "active", "pending", "blocked", "done"]),
+  sideRailTab: z.enum(["collaboration", "activity"]).optional(),
+  doneExpanded: z.boolean().optional(),
+});
 
-const DEFAULT_DASHBOARD_TAB_STATE: DashboardTabState = {
-  activeTab: "board",
-  taskFilter: "all",
-  sideRailTab: "collaboration",
-  doneExpanded: false,
-};
+export const DashboardTabStateSchema = z
+  .union([DashboardTabStateV2Schema, DashboardTabStateLegacyV1Schema])
+  .transform((raw) => normalizeSwarmDashboardTabState(raw));
+
+type DashboardTabState = SwarmDashboardPersistedTabState;
+
+const DEFAULT_DASHBOARD_TAB_STATE: DashboardTabState =
+  DEFAULT_SWARM_DASHBOARD_TAB_STATE;
 
 function getRunStatusLabelKey(
   status: WorkspaceSwarmBoardSummary["status"],
@@ -167,28 +219,11 @@ function getTaskStatusColor(
 }
 
 const EMPTY_SNAPSHOT: SwarmActivitySnapshot = {
-  board: null,
+  ...EMPTY_SWARM_ACTIVITY_SNAPSHOT,
   agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
-  events: [],
-  filteredEvents: [],
-  loading: false,
-  syncing: false,
-  loadingOlder: false,
-  error: null,
-  hasMoreOlder: false,
-  nextBeforeSeq: null,
-  consumedSeq: 0,
-  latestEventSeq: 0,
-  latestSeq: 0,
-  evictedThroughSeq: 0,
-  needsResync: false,
-  subscribed: false,
-  subscriptionState: "disconnected",
-  filter: { taskId: null, kind: null },
 };
 
 const NOOP_SUBSCRIBE = () => () => {};
-let nextSwarmDashboardInstanceSeq = 0;
 
 export interface SwarmDashboardPanelProps
   extends PluginAgentPanelProps<SwarmDashboardParams> {
@@ -231,8 +266,22 @@ export function SwarmDashboardPanel({
     layout.compact ? 420 : 1024,
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false);
   const [focusedContract, setFocusedContract] =
     useState<FocusedContractTarget | null>(null);
+  const [boardFilter, setBoardFilter] = useState<BoardMessageFilter>(
+    DEFAULT_BOARD_MESSAGE_FILTER,
+  );
+  const [boardJumpRequest, setBoardJumpRequest] =
+    useState<SwarmMessageBoardJumpRequest | null>(null);
+  const [membersScrollRequest, setMembersScrollRequest] = useState<{
+    readonly memberId: string;
+    readonly seq: number;
+  } | null>(null);
+  const [boardExternalLayoutVersion, setBoardExternalLayoutVersion] =
+    useState(0);
+  const [membersExternalLayoutVersion, setMembersExternalLayoutVersion] =
+    useState(0);
   const [highlightState, setHighlightState] = useState<TaskHighlightState>(
     INITIAL_TASK_HIGHLIGHT_STATE,
   );
@@ -244,15 +293,17 @@ export function SwarmDashboardPanel({
     readonly scopeKey: string;
     readonly status: "loading" | "resolved" | "unresolved" | "error";
     readonly rootCommanderId: string | null;
+    readonly dashboardVersion: SwarmDashboardProjectionVersion | null;
     readonly error: string | null;
   }>({
     scopeKey: "",
     status: "loading",
     rootCommanderId: null,
+    dashboardVersion: null,
     error: null,
   });
 
-  const resolutionScopeKey = `${workspaceId}:${params.agentId}`;
+  const resolutionScopeKey = `${host.id}:${workspaceId}:${params.agentId}`;
 
   useEffect(() => {
     let cancelled = false;
@@ -260,6 +311,7 @@ export function SwarmDashboardPanel({
       scopeKey: resolutionScopeKey,
       status: "loading",
       rootCommanderId: null,
+      dashboardVersion: null,
       error: null,
     });
 
@@ -273,10 +325,13 @@ export function SwarmDashboardPanel({
           agentId: params.agentId,
           workspaceState,
         });
+        const negotiatedDashboardVersion: SwarmDashboardProjectionVersion | null =
+          workspaceState.dashboardVersion === 1 ? 1 : null;
         setRootResolution({
           scopeKey: resolutionScopeKey,
           status: resolved ? "resolved" : "unresolved",
           rootCommanderId: resolved,
+          dashboardVersion: negotiatedDashboardVersion,
           error: null,
         });
       })
@@ -286,6 +341,7 @@ export function SwarmDashboardPanel({
           scopeKey: resolutionScopeKey,
           status: "error",
           rootCommanderId: null,
+          dashboardVersion: null,
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -308,114 +364,54 @@ export function SwarmDashboardPanel({
           scopeKey: resolutionScopeKey,
           status: "loading" as const,
           rootCommanderId: null,
+          dashboardVersion: null as SwarmDashboardProjectionVersion | null,
           error: null,
         };
   const effectiveRootCommanderId = activeRootResolution.rootCommanderId;
+  const effectiveDashboardVersion = activeRootResolution.dashboardVersion;
+  const isLegacyServer = effectiveDashboardVersion !== 1;
   const presenceRootCommanderId =
     effectiveRootCommanderId?.trim() || params.agentId.trim();
-  const instanceIdRef = useRef<string | null>(null);
-  if (instanceIdRef.current === null) {
-    nextSwarmDashboardInstanceSeq += 1;
-    instanceIdRef.current = `swarm-dashboard-${nextSwarmDashboardInstanceSeq}`;
-  }
+  const reactInstanceId = useId();
+  const instanceIdRef = useRef<string>(`swarm-dashboard-${reactInstanceId}`);
   const mountedRef = useRef(true);
   const rootViewRef = useRef<View | null>(null);
-  const latestPresenceRectRef = useRef<SwarmDashboardWindowRect | null>(null);
-
-  const publishPresence = useCallback(
-    (rect: SwarmDashboardWindowRect | null) => {
-      latestPresenceRectRef.current = rect;
-      if (!presenceRegistry || !presenceRootCommanderId || !instanceIdRef.current) {
-        return;
-      }
-      presenceRegistry.upsert(instanceIdRef.current, {
-        workspaceId,
-        tabId: tab?.id ?? null,
-        rootCommanderId: presenceRootCommanderId,
-        rect,
-      });
-    },
-    [presenceRegistry, presenceRootCommanderId, tab?.id, workspaceId],
-  );
-
-  const measureRootWindowRect = useCallback(() => {
-    if (!presenceRegistry) {
-      return;
-    }
-    const node = rootViewRef.current as
-      | (View & {
-          measureInWindow?: (
-            cb: (x: number, y: number, width: number, height: number) => void,
-          ) => void;
-        })
-      | null;
-    if (!node || typeof node.measureInWindow !== "function") {
-      publishPresence(null);
-      return;
-    }
-    try {
-      node.measureInWindow((x, y, width, height) => {
-        if (!mountedRef.current) {
-          return;
-        }
-        const nextRect: SwarmDashboardWindowRect | null =
-          Number.isFinite(x) &&
-          Number.isFinite(y) &&
-          Number.isFinite(width) &&
-          Number.isFinite(height) &&
-          width > 0 &&
-          height > 0
-            ? { x, y, width, height }
-            : null;
-        publishPresence(nextRect);
-      });
-    } catch {
-      publishPresence(null);
-    }
-  }, [presenceRegistry, publishPresence]);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    const instanceId = instanceIdRef.current;
-    return () => {
-      mountedRef.current = false;
-      if (instanceId) {
-        presenceRegistry?.remove(instanceId);
-      }
-    };
-  }, [presenceRegistry]);
-
-  useEffect(() => {
-    if (!presenceRegistry) {
-      return;
-    }
-    const instanceId = instanceIdRef.current;
-    if (!presenceRootCommanderId) {
-      if (instanceId) {
-        presenceRegistry.remove(instanceId);
-      }
-      return;
-    }
-    publishPresence(latestPresenceRectRef.current);
-    measureRootWindowRect();
-  }, [
-    isTabVisible,
-    measureRootWindowRect,
-    presenceRegistry,
-    presenceRootCommanderId,
-    publishPresence,
-    tab?.id,
-    windowHeight,
-    windowWidth,
-    workspaceId,
-  ]);
+  const lastMeasuredRectRef = useRef<SwarmDashboardWindowRect | null>(null);
+  const measureSeqRef = useRef(0);
+  const presenceScopeKeyRef = useRef<string | null>(null);
+  const committedPresenceScopeKeyRef = useRef<string | null>(null);
 
   const briefBusyRef = useRef(false);
+  const scopeTokenRef = useRef(0);
+  const activeBriefTokenRef = useRef<number | null>(null);
+  const authoritativeScopeKeyRef = useRef<string | null>(null);
+  const activeControllerRef = useRef<SwarmActivityController | null>(null);
+  const lastCommittedControllerRef = useRef<SwarmActivityController | null>(
+    null,
+  );
   const scrollViewRef = useRef<NativeScrollView | null>(null);
+  const boardContainerYRef = useRef<number | null>(null);
+  const membersContainerYRef = useRef<number | null>(null);
+  const membersScrollSeqRef = useRef(0);
   const wideSplitOffsetYRef = useRef<number>(0);
   const wideMainOffsetYRef = useRef<number>(0);
   const taskBoardOffsetYRef = useRef<number>(0);
   const columnsGridOffsetYRef = useRef<number>(0);
+  const narrowOverviewContainerOffsetYRef = useRef<number | null>(null);
+  const overviewSideSectionOffsetYRef = useRef<number | null>(null);
+  const collaborationViewOffsetYRef = useRef<number | null>(null);
+  const contractCardOffsetsRef = useRef<Map<string, number>>(new Map());
+  const pendingContractScrollRef = useRef<PendingContractScrollRequest | null>(
+    null,
+  );
+  const contractScrollSeqRef = useRef<number>(0);
+  const lastRenderedTabLocationRef = useRef<{
+    readonly activeTab: SwarmDashboardTab;
+    readonly sideRailTab: "collaboration" | "activity";
+  }>({
+    activeTab: tabState.activeTab,
+    sideRailTab: tabState.sideRailTab,
+  });
   const columnOffsetYRef = useRef<Map<SwarmTaskGroupKey, number>>(new Map());
   const columnTaskListOffsetYRef = useRef<Map<SwarmTaskGroupKey, number>>(
     new Map(),
@@ -428,16 +424,26 @@ export function SwarmDashboardPanel({
     null,
   );
   const handledRevisionRef = useRef<number>(-1);
+  const boardJumpNonceRef = useRef<number>(0);
+  const lastScopeKeyRef = useRef<string | null>(null);
 
-  // Create controller per (workspaceId, effectiveRootCommanderId, transport)
+  // Create controller per (host.id, workspaceId, effectiveRootCommanderId, effectiveDashboardVersion, transport)
   const controller = useMemo(() => {
     if (!transport || !effectiveRootCommanderId) return null;
     return new SwarmActivityController({
       workspaceId,
       rootCommanderId: effectiveRootCommanderId,
+      hostId: host.id,
+      dashboardVersion: effectiveDashboardVersion,
       transport,
     });
-  }, [workspaceId, effectiveRootCommanderId, transport]);
+  }, [
+    workspaceId,
+    effectiveRootCommanderId,
+    host.id,
+    effectiveDashboardVersion,
+    transport,
+  ]);
 
   // Symmetric setup/cleanup: React Strict Mode cleanup calls restartable
   // `setVisible(false)` rather than permanently disposing the memoized controller.
@@ -463,14 +469,18 @@ export function SwarmDashboardPanel({
     };
   }, [highlightState.taskId, highlightState.nonce]);
 
-  // Clean up any pending scroll retry timer on unmount.
+  // Clean up any pending scroll retry timer and invalidate in-flight scope ops on unmount.
   useEffect(() => {
     return () => {
+      scopeTokenRef.current += 1;
+      activeBriefTokenRef.current = null;
+      briefBusyRef.current = false;
       if (scrollRetryTimerRef.current !== null) {
         clearTimeout(scrollRetryTimerRef.current);
         scrollRetryTimerRef.current = null;
       }
       pendingScrollTaskIdRef.current = null;
+      pendingContractScrollRef.current = null;
     };
   }, []);
 
@@ -479,7 +489,267 @@ export function SwarmDashboardPanel({
     controller ? controller.getSnapshot : () => EMPTY_SNAPSHOT,
   );
 
+  // Synchronously update authoritative scope/controller refs during render so
+  // in-flight Brief receipts or scroll retry timers firing before passive
+  // `useEffect` immediately observe scope invalidation (R2-2-P2-4).
+  const currentScopeKey = snapshot.scopeKey ?? null;
+  const scopeOrControllerChangedInRender =
+    (authoritativeScopeKeyRef.current !== null &&
+      currentScopeKey !== authoritativeScopeKeyRef.current) ||
+    (activeControllerRef.current !== null &&
+      controller !== activeControllerRef.current);
+  authoritativeScopeKeyRef.current = currentScopeKey;
+  activeControllerRef.current = controller;
+  if (scopeOrControllerChangedInRender) {
+    scopeTokenRef.current += 1;
+    activeBriefTokenRef.current = null;
+    briefBusyRef.current = false;
+    boardContainerYRef.current = null;
+    membersContainerYRef.current = null;
+    narrowOverviewContainerOffsetYRef.current = null;
+    overviewSideSectionOffsetYRef.current = null;
+    collaborationViewOffsetYRef.current = null;
+    contractCardOffsetsRef.current.clear();
+    pendingContractScrollRef.current = null;
+    if (scrollRetryTimerRef.current !== null) {
+      clearTimeout(scrollRetryTimerRef.current);
+      scrollRetryTimerRef.current = null;
+    }
+    pendingScrollTaskIdRef.current = null;
+  }
+  if (snapshot.directoryRevoked) {
+    pendingContractScrollRef.current = null;
+    narrowOverviewContainerOffsetYRef.current = null;
+    overviewSideSectionOffsetYRef.current = null;
+    collaborationViewOffsetYRef.current = null;
+    contractCardOffsetsRef.current.clear();
+  }
+  const wasInOverviewCollab =
+    lastRenderedTabLocationRef.current.activeTab === "overview" &&
+    lastRenderedTabLocationRef.current.sideRailTab === "collaboration";
+  const isInOverviewCollab =
+    tabState.activeTab === "overview" &&
+    tabState.sideRailTab === "collaboration";
+  lastRenderedTabLocationRef.current = {
+    activeTab: tabState.activeTab,
+    sideRailTab: tabState.sideRailTab,
+  };
+  if (wasInOverviewCollab && !isInOverviewCollab) {
+    pendingContractScrollRef.current = null;
+  }
+  if (tabState.activeTab !== "board") {
+    boardContainerYRef.current = null;
+  }
+  if (tabState.activeTab !== "members") {
+    membersContainerYRef.current = null;
+  }
+  if (tabState.activeTab !== "overview") {
+    narrowOverviewContainerOffsetYRef.current = null;
+    overviewSideSectionOffsetYRef.current = null;
+    collaborationViewOffsetYRef.current = null;
+    contractCardOffsetsRef.current.clear();
+  } else if (tabState.sideRailTab !== "collaboration") {
+    collaborationViewOffsetYRef.current = null;
+    contractCardOffsetsRef.current.clear();
+  }
+
+  // Synchronously clear cached presence rect and advance measure generation on
+  // any workspace/commander/scopeKey transition so scope A's rect is NEVER
+  // registered under scope B before B completes a fresh measurement (R2-2-P2-5).
+  const presenceScopeKey = `${host.id}:${workspaceId}:${tab?.id ?? ""}:${presenceRootCommanderId}:${currentScopeKey ?? ""}`;
+  if (
+    presenceScopeKeyRef.current !== null &&
+    presenceScopeKeyRef.current !== presenceScopeKey
+  ) {
+    measureSeqRef.current += 1;
+    lastMeasuredRectRef.current = null;
+  }
+  presenceScopeKeyRef.current = presenceScopeKey;
+
+  const publishPresence = useCallback(
+    (rect: SwarmDashboardWindowRect | null) => {
+      lastMeasuredRectRef.current = rect;
+      if (
+        !presenceRegistry ||
+        !presenceRootCommanderId ||
+        !instanceIdRef.current
+      ) {
+        return;
+      }
+      presenceRegistry.upsert(instanceIdRef.current, {
+        workspaceId,
+        tabId: tab?.id ?? null,
+        rootCommanderId: presenceRootCommanderId,
+        rect,
+      });
+    },
+    [presenceRegistry, presenceRootCommanderId, tab?.id, workspaceId],
+  );
+
+  const measureRootWindowRect = useCallback(() => {
+    if (!presenceRegistry) {
+      return;
+    }
+    const seq = ++measureSeqRef.current;
+    const capturedInstanceId = instanceIdRef.current;
+    const capturedScopeKey = presenceScopeKeyRef.current;
+    const node = rootViewRef.current as
+      | (View & {
+          measureInWindow?: (
+            cb: (x: number, y: number, width: number, height: number) => void,
+          ) => void;
+        })
+      | null;
+    if (!node || typeof node.measureInWindow !== "function") {
+      publishPresence(null);
+      return;
+    }
+    try {
+      node.measureInWindow((x, y, width, height) => {
+        if (
+          !mountedRef.current ||
+          seq !== measureSeqRef.current ||
+          capturedInstanceId !== instanceIdRef.current ||
+          capturedScopeKey !== presenceScopeKeyRef.current
+        ) {
+          return;
+        }
+        const nextRect: SwarmDashboardWindowRect | null =
+          Number.isFinite(x) &&
+          Number.isFinite(y) &&
+          Number.isFinite(width) &&
+          Number.isFinite(height) &&
+          width > 0 &&
+          height > 0
+            ? { x, y, width, height }
+            : null;
+        publishPresence(nextRect);
+      });
+    } catch {
+      if (
+        mountedRef.current &&
+        seq === measureSeqRef.current &&
+        capturedInstanceId === instanceIdRef.current &&
+        capturedScopeKey === presenceScopeKeyRef.current
+      ) {
+        publishPresence(null);
+      }
+    }
+  }, [presenceRegistry, publishPresence]);
+
+  // Commit-phase (`useLayoutEffect`) mount/unmount lifecycle so unmounting or
+  // changing presence registry synchronously unregisters the old rect before
+  // paint and before any passive effect runs (R3-2-P2-1).
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    const instanceId = instanceIdRef.current;
+    return () => {
+      mountedRef.current = false;
+      measureSeqRef.current += 1;
+      lastMeasuredRectRef.current = null;
+      if (instanceId) {
+        presenceRegistry?.remove(instanceId);
+      }
+    };
+  }, [presenceRegistry]);
+
+  // Commit-phase (`useLayoutEffect`) scope presence registration: switching
+  // scope synchronously unregisters the previous scope's entry during commit
+  // cleanup (and setup) before passive effects or paint can observe a stale
+  // rect from the old scope (R3-2-P2-1).
+  useLayoutEffect(() => {
+    const prevCommittedScope = committedPresenceScopeKeyRef.current;
+    const scopeChanged =
+      prevCommittedScope !== null && prevCommittedScope !== presenceScopeKey;
+    committedPresenceScopeKeyRef.current = presenceScopeKey;
+    presenceScopeKeyRef.current = presenceScopeKey;
+    measureSeqRef.current += 1;
+    const capturedScopeKey = presenceScopeKey;
+    const instanceId = instanceIdRef.current;
+    if (!presenceRegistry) {
+      return;
+    }
+    if (scopeChanged || !presenceRootCommanderId) {
+      lastMeasuredRectRef.current = null;
+      if (instanceId) {
+        presenceRegistry.remove(instanceId);
+      }
+    }
+    if (!presenceRootCommanderId) {
+      return;
+    }
+    measureRootWindowRect();
+    return () => {
+      if (
+        !mountedRef.current ||
+        presenceScopeKeyRef.current !== capturedScopeKey
+      ) {
+        measureSeqRef.current += 1;
+        lastMeasuredRectRef.current = null;
+        if (instanceId) {
+          presenceRegistry.remove(instanceId);
+        }
+      }
+    };
+  }, [
+    isTabVisible,
+    measureRootWindowRect,
+    presenceRegistry,
+    presenceRootCommanderId,
+    presenceScopeKey,
+    tab?.id,
+    windowHeight,
+    windowWidth,
+    workspaceId,
+  ]);
+
+  // Reset transient cross-tab UI state, in-flight Brief state, and pending
+  // scroll timers whenever the authoritative scope or controller switches.
+  useEffect(() => {
+    const nextScopeKey = snapshot.scopeKey ?? null;
+    const scopeChanged =
+      lastScopeKeyRef.current !== null &&
+      nextScopeKey !== null &&
+      lastScopeKeyRef.current !== nextScopeKey;
+    const controllerChanged =
+      lastCommittedControllerRef.current !== null &&
+      controller !== lastCommittedControllerRef.current;
+    if (scopeChanged || controllerChanged) {
+      activeBriefTokenRef.current = null;
+      briefBusyRef.current = false;
+      setBriefBusyAction(null);
+      boardContainerYRef.current = null;
+      membersContainerYRef.current = null;
+      narrowOverviewContainerOffsetYRef.current = null;
+      overviewSideSectionOffsetYRef.current = null;
+      collaborationViewOffsetYRef.current = null;
+      contractCardOffsetsRef.current.clear();
+      pendingContractScrollRef.current = null;
+      if (scrollRetryTimerRef.current !== null) {
+        clearTimeout(scrollRetryTimerRef.current);
+        scrollRetryTimerRef.current = null;
+      }
+      pendingScrollTaskIdRef.current = null;
+      setBoardFilter(DEFAULT_BOARD_MESSAGE_FILTER);
+      setBoardJumpRequest(null);
+      setMembersScrollRequest(null);
+      setFocusedContract(null);
+      setHighlightState(INITIAL_TASK_HIGHLIGHT_STATE);
+      setDrawerOpen(false);
+      setDiagnosticsExpanded(false);
+    }
+    if (nextScopeKey !== null) {
+      lastScopeKeyRef.current = nextScopeKey;
+    }
+    lastCommittedControllerRef.current = controller;
+  }, [controller, snapshot.scopeKey]);
+
   const board = snapshot.board;
+  const directoryRevoked = Boolean(snapshot.directoryRevoked);
+  const emptyRun = Boolean(snapshot.emptyRun);
+  const effectiveDashboard = directoryRevoked ? null : (snapshot.dashboard ?? null);
+  const effectiveCapacity =
+    snapshot.authoritativeCapacity ?? board?.authoritativeCapacity ?? null;
 
   const agentDisplayPartsById = useMemo(
     () =>
@@ -487,8 +757,9 @@ export function SwarmDashboardPanel({
         board,
         snapshot.events,
         snapshot.agentTitlesById,
+        effectiveDashboard,
       ),
-    [board, snapshot.events, snapshot.agentTitlesById],
+    [board, snapshot.events, snapshot.agentTitlesById, effectiveDashboard],
   );
   const agentLabelById = useMemo(() => {
     const map = new Map<string, string>();
@@ -497,7 +768,150 @@ export function SwarmDashboardPanel({
     }
     return map;
   }, [agentDisplayPartsById]);
+
+  const officialMembers = useMemo(
+    () =>
+      buildOfficialMembersModel({
+        members: effectiveDashboard?.members ?? [],
+        rootCommanderId: effectiveRootCommanderId,
+        membersTotal: effectiveDashboard?.membersTotal,
+        truncated: effectiveDashboard?.truncated,
+        tasks: board?.tasks ?? [],
+        graph: effectiveDashboard?.graph ?? null,
+        recentMessages: board?.recentMessages ?? [],
+        currentWorkspaceId: workspaceId,
+        agentDisplayMap: agentDisplayPartsById,
+      }),
+    [
+      board,
+      effectiveDashboard,
+      effectiveRootCommanderId,
+      workspaceId,
+      agentDisplayPartsById,
+    ],
+  );
+
+  const officialMemberIds = useMemo(
+    () => new Set<string>(officialMembers.byAgentId.keys()),
+    [officialMembers],
+  );
+
+  const otherAgents = useMemo(
+    () =>
+      buildOtherAgentsModel({
+        otherAgents: effectiveDashboard?.otherAgents ?? [],
+        otherAgentsTotal: effectiveDashboard?.otherAgentsTotal,
+        truncated: effectiveDashboard?.truncated,
+        rootCommanderId: effectiveRootCommanderId,
+        officialMemberIds,
+        currentWorkspaceId: workspaceId,
+        agentDisplayMap: agentDisplayPartsById,
+      }),
+    [
+      effectiveDashboard,
+      effectiveRootCommanderId,
+      officialMemberIds,
+      workspaceId,
+      agentDisplayPartsById,
+    ],
+  );
+
+  const headerMetrics = useMemo(
+    () =>
+      buildSwarmHeaderMetricsSummary({
+        board,
+        dashboard: effectiveDashboard,
+        authoritativeCapacity: effectiveCapacity,
+      }),
+    [board, effectiveDashboard, effectiveCapacity],
+  );
+
+  const roleKindByAgentId = useMemo(() => {
+    const map = new Map<string, SwarmRoleKind>();
+    for (const [id, item] of officialMembers.byAgentId) {
+      map.set(id, item.roleKind);
+    }
+    return map;
+  }, [officialMembers]);
+
+  const taskOwnerFallbackByAgentId = useMemo(() => {
+    const map = new Map<
+      string,
+      { readonly ownerNavigable: boolean; readonly ownerWorkspaceId: string | null }
+    >();
+    if (directoryRevoked) {
+      return map;
+    }
+    for (const task of board?.tasks ?? []) {
+      const ownerId = task.ownerAgentId?.trim();
+      if (!ownerId) continue;
+      const existing = map.get(ownerId);
+      const taskWs = task.ownerWorkspaceId?.trim() || null;
+      const taskNav = task.ownerNavigable === true && taskWs !== null;
+      if (!existing) {
+        map.set(ownerId, {
+          ownerNavigable: taskNav,
+          ownerWorkspaceId: taskWs,
+        });
+      } else if (task.ownerNavigable === false) {
+        map.set(ownerId, {
+          ownerNavigable: false,
+          ownerWorkspaceId: existing.ownerWorkspaceId ?? taskWs,
+        });
+      } else if (!existing.ownerNavigable && taskNav) {
+        map.set(ownerId, {
+          ownerNavigable: true,
+          ownerWorkspaceId: taskWs,
+        });
+      }
+    }
+    return map;
+  }, [board?.tasks, directoryRevoked]);
+
+  const navigableByAgentId = useMemo(() => {
+    const map = new Map<string, boolean>();
+    if (directoryRevoked) {
+      return map;
+    }
+    for (const [id, item] of officialMembers.byAgentId) {
+      map.set(id, item.navigable && item.agentWorkspaceId !== null);
+    }
+    for (const item of otherAgents.items) {
+      if (!map.has(item.agentId)) {
+        map.set(item.agentId, item.navigable && item.agentWorkspaceId !== null);
+      }
+    }
+    return map;
+  }, [directoryRevoked, officialMembers, otherAgents]);
+
+  const canNavigateAgent = useCallback(
+    (agentId: string): boolean => {
+      const trimmedId = agentId.trim();
+      if (!trimmedId) return false;
+      const fallback = taskOwnerFallbackByAgentId.get(trimmedId);
+      return resolveSwarmAgentNavigation({
+        agentId: trimmedId,
+        directoryRevoked,
+        dashboard: effectiveDashboard,
+        fallbackOwnerNavigable: fallback?.ownerNavigable ?? null,
+        fallbackWorkspaceId: fallback?.ownerWorkspaceId ?? null,
+      }).navigable;
+    },
+    [directoryRevoked, effectiveDashboard, taskOwnerFallbackByAgentId],
+  );
+
+  const taskMessageLinkMap = useMemo(
+    () =>
+      buildSwarmTaskMessageLinkMap(
+        board?.recentMessages,
+        effectiveDashboard?.messageRoutes ?? null,
+      ),
+    [board?.recentMessages, effectiveDashboard?.messageRoutes],
+  );
+
   const layoutMode = classifySwarmDashboardLayout(panelWidth, layout.compact);
+  const messageBoardLayoutMode: "compact" | "medium" | "wide" =
+    layoutMode === "narrow" ? "compact" : layoutMode;
 
   // Full-clear cached scroll offsets only when the layout tree structure itself changes.
   useEffect(() => {
@@ -521,12 +935,18 @@ export function SwarmDashboardPanel({
   }, [tabState.taskFilter, tabState.doneExpanded]);
 
   useEffect(() => {
-    if (layoutMode !== "wide" && tabState.activeTab !== "board") {
+    if (tabState.activeTab !== "overview") {
       columnOffsetYRef.current.clear();
       columnTaskListOffsetYRef.current.clear();
       taskOffsetsRef.current.clear();
     }
-  }, [layoutMode, tabState.activeTab]);
+    if (tabState.activeTab !== "board") {
+      boardContainerYRef.current = null;
+    }
+    if (tabState.activeTab !== "members") {
+      membersContainerYRef.current = null;
+    }
+  }, [tabState.activeTab]);
 
   const groupedTasks = useMemo(
     () => groupDashboardTasks(board?.tasks ?? []),
@@ -556,6 +976,72 @@ export function SwarmDashboardPanel({
       toast.show(message, { variant: "info" });
     },
     [toast],
+  );
+
+  const handleOpenAgentById = useCallback(
+    (agentId: string, targetWorkspaceId?: string | null) => {
+      const trimmedId = agentId.trim();
+      if (!trimmedId || directoryRevoked) {
+        return;
+      }
+      const label = agentLabelById.get(trimmedId) ?? trimmedId;
+      const fallback = taskOwnerFallbackByAgentId.get(trimmedId);
+      const navResolution = resolveSwarmAgentNavigation({
+        agentId: trimmedId,
+        directoryRevoked,
+        dashboard: effectiveDashboard,
+        fallbackOwnerNavigable: fallback?.ownerNavigable ?? null,
+        fallbackWorkspaceId:
+          targetWorkspaceId ?? fallback?.ownerWorkspaceId ?? null,
+      });
+      if (!navResolution.navigable) {
+        toast.show(t("panel.ownerNotNavigableToast", { owner: label }), {
+          variant: "warning",
+        });
+        return;
+      }
+      const result = navigateToSwarmAgent(
+        {
+          agentId: trimmedId,
+          ownerWorkspaceId: navResolution.workspaceId,
+          ownerNavigable: true,
+          currentWorkspaceId: workspaceId,
+        },
+        navCapabilities,
+      );
+      if (result.ok) {
+        if (result.degradedToWorkspace) {
+          toast.show(
+            t("panel.ownerNavigationWorkspaceFallbackToast", { owner: label }),
+            { variant: "info" },
+          );
+        }
+        return;
+      }
+      if (result.reason === "navigation_unavailable") {
+        toast.show(t("panel.ownerNavigationUnavailableToast"), {
+          variant: "warning",
+        });
+      } else if (result.reason === "error") {
+        toast.show(
+          t("panel.ownerNavigationFailedToast", {
+            owner: label,
+            error: result.detail ?? "unknown error",
+          }),
+          { variant: "error" },
+        );
+      }
+    },
+    [
+      agentLabelById,
+      directoryRevoked,
+      effectiveDashboard,
+      navCapabilities,
+      t,
+      taskOwnerFallbackByAgentId,
+      toast,
+      workspaceId,
+    ],
   );
 
   const clearScrollRetryTimer = useCallback(() => {
@@ -613,8 +1099,7 @@ export function SwarmDashboardPanel({
       setFocusedContract(null);
       clearScrollRetryTimer();
 
-      const needsTabSwitch =
-        layoutMode !== "wide" && tabState.activeTab !== "board";
+      const needsTabSwitch = tabState.activeTab !== "overview";
       const needsFilterReset =
         tabState.taskFilter !== "all" &&
         resolution.targetGroup !== null &&
@@ -629,7 +1114,7 @@ export function SwarmDashboardPanel({
       if (requiresRelayout) {
         setTabState({
           ...tabState,
-          activeTab: "board",
+          activeTab: "overview",
           taskFilter: needsFilterReset ? "all" : tabState.taskFilter,
           doneExpanded: needsExpandDone ? true : tabState.doneExpanded,
         });
@@ -637,12 +1122,23 @@ export function SwarmDashboardPanel({
 
       setHighlightState((prev) => triggerTaskHighlight(prev, resolution.taskId));
       pendingScrollTaskIdRef.current = resolution.taskId;
+      const capturedController = controller;
+      const capturedScopeKey = authoritativeScopeKeyRef.current;
+      const jumpScopeToken = scopeTokenRef.current;
+      const isJumpScopeCurrent = (): boolean =>
+        mountedRef.current &&
+        capturedController === activeControllerRef.current &&
+        capturedScopeKey === authoritativeScopeKeyRef.current &&
+        jumpScopeToken === scopeTokenRef.current;
 
       if (requiresRelayout) {
         taskOffsetsRef.current.delete(resolution.taskId);
         // Fallback retry in case layout events already fired before state flushed.
         scrollRetryTimerRef.current = setTimeout(() => {
           scrollRetryTimerRef.current = null;
+          if (!isJumpScopeCurrent()) {
+            return;
+          }
           flushPendingTaskScroll();
         }, 90);
       } else if (attemptScrollToTask(resolution.taskId)) {
@@ -650,6 +1146,9 @@ export function SwarmDashboardPanel({
       } else {
         scrollRetryTimerRef.current = setTimeout(() => {
           scrollRetryTimerRef.current = null;
+          if (!isJumpScopeCurrent()) {
+            return;
+          }
           flushPendingTaskScroll();
         }, 90);
       }
@@ -658,8 +1157,8 @@ export function SwarmDashboardPanel({
       attemptScrollToTask,
       board?.tasks,
       clearScrollRetryTimer,
+      controller,
       flushPendingTaskScroll,
-      layoutMode,
       setTabState,
       t,
       tabState,
@@ -667,12 +1166,275 @@ export function SwarmDashboardPanel({
     ],
   );
 
+  const flushPendingContractScroll = useCallback((): boolean => {
+    const pending = pendingContractScrollRef.current;
+    if (!pending) {
+      return false;
+    }
+    if (
+      directoryRevoked ||
+      pending.scopeKey !== authoritativeScopeKeyRef.current ||
+      pending.scopeToken !== scopeTokenRef.current
+    ) {
+      pendingContractScrollRef.current = null;
+      return false;
+    }
+    if (
+      layoutMode === "wide" ||
+      tabState.activeTab !== "overview" ||
+      tabState.sideRailTab !== "collaboration"
+    ) {
+      return false;
+    }
+    const targetY = computeDashboardContractScrollY({
+      target: {
+        contractKey: pending.contractKey,
+        version: pending.version,
+      },
+      contracts: board?.contracts ?? [],
+      narrowOverviewOffsetY: narrowOverviewContainerOffsetYRef.current,
+      sideSectionOffsetY: overviewSideSectionOffsetYRef.current,
+      collaborationOffsetY: collaborationViewOffsetYRef.current,
+      cardOffsetsInCollaboration: contractCardOffsetsRef.current,
+    });
+    if (targetY === null || !scrollViewRef.current) {
+      return false;
+    }
+    pendingContractScrollRef.current = null;
+    scrollViewRef.current.scrollTo({
+      y: targetY,
+      animated: true,
+    });
+    return true;
+  }, [
+    board?.contracts,
+    directoryRevoked,
+    layoutMode,
+    tabState.activeTab,
+    tabState.sideRailTab,
+  ]);
+
+  useEffect(() => {
+    if (
+      !directoryRevoked &&
+      layoutMode !== "wide" &&
+      tabState.activeTab === "overview" &&
+      tabState.sideRailTab === "collaboration" &&
+      pendingContractScrollRef.current !== null
+    ) {
+      flushPendingContractScroll();
+    }
+  }, [
+    directoryRevoked,
+    flushPendingContractScroll,
+    focusedContract,
+    layoutMode,
+    tabState.activeTab,
+    tabState.sideRailTab,
+  ]);
+
   const handleJumpToContract = useCallback(
     (contractKey: string, version: number | null = null) => {
+      if (directoryRevoked) {
+        return;
+      }
       setFocusedContract({ contractKey, version });
       setTabState(applyContractJumpToTabState(tabState));
+      if (layoutMode !== "wide") {
+        contractScrollSeqRef.current += 1;
+        pendingContractScrollRef.current = {
+          contractKey,
+          version,
+          seq: contractScrollSeqRef.current,
+          scopeKey: authoritativeScopeKeyRef.current,
+          scopeToken: scopeTokenRef.current,
+        };
+        flushPendingContractScroll();
+      } else {
+        pendingContractScrollRef.current = null;
+      }
     },
-    [setTabState, tabState],
+    [
+      directoryRevoked,
+      flushPendingContractScroll,
+      layoutMode,
+      setTabState,
+      tabState,
+    ],
+  );
+
+  const handleJumpToActivityEvent = useCallback(
+    (clue?: BoardOutOfWindowActivityClue | null) => {
+      pendingContractScrollRef.current = null;
+      setTabState({
+        ...tabState,
+        activeTab: "overview",
+        sideRailTab: "activity",
+      });
+      if (clue?.taskId) {
+        controller?.setFilter({ taskId: clue.taskId, kind: null });
+      }
+      setDrawerOpen(true);
+    },
+    [controller, setTabState, tabState],
+  );
+
+  const handleFilterBoardByMember = useCallback(
+    (agentId: string) => {
+      const trimmed = agentId.trim();
+      if (!trimmed) return;
+      pendingContractScrollRef.current = null;
+      controller?.setFocusedMemberId(trimmed);
+      setBoardFilter(DEFAULT_BOARD_MESSAGE_FILTER);
+      setTabState({
+        ...tabState,
+        activeTab: "board",
+      });
+    },
+    [controller, setTabState, tabState],
+  );
+
+  const handleFilterBoardAnnouncements = useCallback(() => {
+    pendingContractScrollRef.current = null;
+    controller?.setFocusedMemberId(null);
+    setBoardFilter({
+      ...DEFAULT_BOARD_MESSAGE_FILTER,
+      scope: "announcement",
+    });
+    setTabState({
+      ...tabState,
+      activeTab: "board",
+    });
+  }, [controller, setTabState, tabState]);
+
+  const handleFocusMemberInGraph = useCallback(
+    (agentId: string) => {
+      const trimmed = agentId.trim();
+      if (!trimmed) return;
+      pendingContractScrollRef.current = null;
+      controller?.setFocusedMemberId(trimmed);
+      setTabState({
+        ...tabState,
+        activeTab: "graph",
+      });
+    },
+    [controller, setTabState, tabState],
+  );
+
+  const handleSelectTab = useCallback(
+    (nextTab: SwarmDashboardTab) => {
+      if (nextTab !== "overview") {
+        pendingContractScrollRef.current = null;
+      }
+      if (nextTab === "members") {
+        const focusedId = snapshot.focusedMemberId?.trim() || null;
+        if (focusedId) {
+          membersScrollSeqRef.current += 1;
+          setMembersScrollRequest({
+            memberId: focusedId,
+            seq: membersScrollSeqRef.current,
+          });
+        }
+      }
+      setTabState({
+        ...tabState,
+        activeTab: nextTab,
+      });
+    },
+    [setTabState, snapshot.focusedMemberId, tabState],
+  );
+
+  const handleOpenMembersTab = useCallback(() => {
+    handleSelectTab("members");
+  }, [handleSelectTab]);
+
+  const handleViewMemberInMembers = useCallback(
+    (agentId: string) => {
+      const trimmed = agentId.trim();
+      if (!trimmed) return;
+      pendingContractScrollRef.current = null;
+      controller?.setFocusedMemberId(trimmed);
+      membersScrollSeqRef.current += 1;
+      setMembersScrollRequest({
+        memberId: trimmed,
+        seq: membersScrollSeqRef.current,
+      });
+      setTabState({
+        ...tabState,
+        activeTab: "members",
+      });
+    },
+    [controller, setTabState, tabState],
+  );
+
+  const handleMembersScrollHandled = useCallback((seq: number) => {
+    setMembersScrollRequest((prev) => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  const handleRequestBoardExternalScroll = useCallback(
+    (offsetYInBoard: number): boolean => {
+      if (
+        !scrollViewRef.current ||
+        boardContainerYRef.current === null ||
+        !Number.isFinite(boardContainerYRef.current) ||
+        !Number.isFinite(offsetYInBoard)
+      ) {
+        return false;
+      }
+      scrollViewRef.current.scrollTo({
+        y: Math.max(0, boardContainerYRef.current + offsetYInBoard - 12),
+        animated: true,
+      });
+      return true;
+    },
+    [],
+  );
+
+  const handleRequestMembersExternalScroll = useCallback(
+    (offsetYInMembers: number): boolean => {
+      if (
+        !scrollViewRef.current ||
+        membersContainerYRef.current === null ||
+        !Number.isFinite(membersContainerYRef.current) ||
+        !Number.isFinite(offsetYInMembers)
+      ) {
+        return false;
+      }
+      scrollViewRef.current.scrollTo({
+        y: Math.max(0, membersContainerYRef.current + offsetYInMembers - 12),
+        animated: true,
+      });
+      return true;
+    },
+    [],
+  );
+
+  const handleViewTaskMessages = useCallback(
+    (taskId: string) => {
+      const trimmed = taskId.trim();
+      if (!trimmed || directoryRevoked) return;
+      controller?.setFocusedMemberId(null);
+      setBoardFilter({
+        ...DEFAULT_BOARD_MESSAGE_FILTER,
+        taskId: trimmed,
+      });
+      const linkInfo = taskMessageLinkMap.get(trimmed);
+      if (linkInfo?.latestMessageId) {
+        boardJumpNonceRef.current += 1;
+        setBoardJumpRequest({
+          kind: "messageId",
+          messageId: linkInfo.latestMessageId,
+          nonce: boardJumpNonceRef.current,
+        });
+      } else {
+        setBoardJumpRequest(null);
+      }
+      setTabState({
+        ...tabState,
+        activeTab: "board",
+      });
+    },
+    [controller, directoryRevoked, setTabState, tabState, taskMessageLinkMap],
   );
 
   const handleOpenTaskEvents = useCallback(
@@ -683,64 +1445,103 @@ export function SwarmDashboardPanel({
     [controller],
   );
 
-  // React to incoming retarget params (`params.taskId`, `params.tab`,
-  // `params.contractKey`, `params.contractVersion`) when `revision` bumps.
+  // React to incoming retarget params (`taskId`, `tab`, `viewVersion`, `section`,
+  // `messageId`, `memberId`, `contractKey`, `contractVersion`) when `revision` bumps.
+  // Keep deep links pending until root resolution and the controller's initial
+  // scope have stabilized so scopeKey resets cannot wipe the target (Wave 5B P1-6).
   useEffect(() => {
     if (handledRevisionRef.current === revision) return;
 
-    const incomingContractKey = params.contractKey?.trim() || null;
-    const incomingContractVersion =
-      typeof params.contractVersion === "number" &&
-      Number.isFinite(params.contractVersion)
-        ? Math.trunc(params.contractVersion)
-        : null;
+    const resolved = resolveSwarmDashboardRetarget(tabState, params);
 
-    if (incomingContractKey) {
-      setFocusedContract({
-        contractKey: incomingContractKey,
-        version: incomingContractVersion,
-      });
-      // Unconditionally update BOTH `activeTab` and `sideRailTab` so narrow
-      // desktop widths (<960) measured after the first frame never stay stuck on
-      // the tasks tab.
-      setTabState(applyContractJumpToTabState(tabState));
-      if (!params.taskId) {
-        handledRevisionRef.current = revision;
-        return;
+    const readyToConsume = canConsumeSwarmDashboardRetarget({
+      resolved,
+      rootStatus: activeRootResolution.status,
+      hasController: controller !== null,
+      snapshotLoading: snapshot.loading,
+      hasBoard: board !== null,
+      emptyRun,
+      directoryRevoked,
+      scopeKey: snapshot.scopeKey ?? null,
+    });
+    if (!readyToConsume) {
+      return;
+    }
+
+    handledRevisionRef.current = revision;
+
+    if (!resolved.hasAction) {
+      return;
+    }
+
+    if (resolved.jumpTaskId) {
+      if (resolved.focusMemberId) {
+        controller?.setFocusedMemberId(resolved.focusMemberId);
       }
-    } else if (params.tab) {
-      const nextSideRailTab =
-        params.tab === "collaboration" || params.tab === "activity"
-          ? params.tab
-          : tabState.sideRailTab;
-      if (
-        params.tab !== tabState.activeTab ||
-        nextSideRailTab !== tabState.sideRailTab
-      ) {
-        setTabState({
-          ...tabState,
-          activeTab: params.tab,
-          sideRailTab: nextSideRailTab,
+      handleJumpToTask(resolved.jumpTaskId);
+      return;
+    }
+
+    if (resolved.focusContract) {
+      handleJumpToContract(
+        resolved.focusContract.contractKey,
+        resolved.focusContract.version,
+      );
+      return;
+    }
+
+    if (
+      resolved.nextTabState.activeTab !== tabState.activeTab ||
+      resolved.nextTabState.sideRailTab !== tabState.sideRailTab
+    ) {
+      setTabState(resolved.nextTabState);
+    }
+
+    if (resolved.focusMemberId) {
+      controller?.setFocusedMemberId(resolved.focusMemberId);
+      if (resolved.nextTabState.activeTab === "members") {
+        membersScrollSeqRef.current += 1;
+        setMembersScrollRequest({
+          memberId: resolved.focusMemberId,
+          seq: membersScrollSeqRef.current,
         });
       }
     }
 
-    if (params.taskId && board) {
-      handledRevisionRef.current = revision;
-      handleJumpToTask(params.taskId);
-    } else if (!params.taskId) {
-      handledRevisionRef.current = revision;
+    if (resolved.jumpMessageId) {
+      boardJumpNonceRef.current += 1;
+      setBoardJumpRequest({
+        kind: "messageId",
+        messageId: resolved.jumpMessageId,
+        nonce: boardJumpNonceRef.current,
+      });
+    }
+
+    if (resolved.shouldOpenActivityFeed) {
+      if (
+        layoutMode !== "wide" &&
+        overviewSideSectionOffsetYRef.current !== null
+      ) {
+        scrollViewRef.current?.scrollTo({
+          y: Math.max(0, overviewSideSectionOffsetYRef.current - 16),
+          animated: true,
+        });
+      }
     }
   }, [
+    activeRootResolution.status,
     board,
+    controller,
+    directoryRevoked,
+    emptyRun,
+    handleJumpToContract,
     handleJumpToTask,
     layoutMode,
-    params.contractKey,
-    params.contractVersion,
-    params.tab,
-    params.taskId,
+    params,
     revision,
     setTabState,
+    snapshot.loading,
+    snapshot.scopeKey,
     tabState,
   ]);
 
@@ -766,12 +1567,25 @@ export function SwarmDashboardPanel({
         return;
       }
 
+      const opToken = scopeTokenRef.current;
+      const opController = controller;
+      const opScopeKey = authoritativeScopeKeyRef.current;
+      const isOpScopeCurrent = (): boolean =>
+        mountedRef.current &&
+        opController !== null &&
+        opController === activeControllerRef.current &&
+        opScopeKey === authoritativeScopeKeyRef.current &&
+        opToken === scopeTokenRef.current;
+      activeBriefTokenRef.current = opToken;
       briefBusyRef.current = true;
       setBriefBusyAction(decision);
       try {
         const result = await decideBriefRpc(input);
+        if (!isOpScopeCurrent()) {
+          return;
+        }
         if (result.ok) {
-          controller?.applyExternalBoardPatch({
+          opController?.applyExternalBoardPatch({
             runId: input.runId,
             generation: input.generation,
             revision: result.revision,
@@ -788,7 +1602,7 @@ export function SwarmDashboardPanel({
           // Sync incrementally from the pre-decision consumed cursor for BOTH
           // confirm and cancel so `brief` and `run_status_changed` events arrive
           // and empty-run cancellations immediately transition board status.
-          void controller?.syncIncremental();
+          void opController?.syncIncremental();
         } else {
           const errText = result.error ?? "unknown error";
           const isConflict = /version|conflict|stale|mismatch/i.test(errText);
@@ -798,15 +1612,21 @@ export function SwarmDashboardPanel({
               : t("dashboard.brief.actionFailed", { error: errText }),
             { variant: isConflict ? "warning" : "error" },
           );
-          void controller?.refreshFull();
+          void opController?.refreshFull();
         }
       } catch (err) {
+        if (!isOpScopeCurrent()) {
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(t("dashboard.brief.actionFailed", { error: msg }));
-        void controller?.refreshFull();
+        void opController?.refreshFull();
       } finally {
-        briefBusyRef.current = false;
-        setBriefBusyAction(null);
+        if (isOpScopeCurrent() && activeBriefTokenRef.current === opToken) {
+          activeBriefTokenRef.current = null;
+          briefBusyRef.current = false;
+          setBriefBusyAction(null);
+        }
       }
     },
     [
@@ -1017,6 +1837,96 @@ export function SwarmDashboardPanel({
           fontSize: 11.5,
           fontWeight: "600",
         },
+        underlineTabBar: {
+          flexDirection: "row",
+          alignItems: "center",
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          gap: layoutMode === "narrow" ? 4 : 8,
+        },
+        underlineTabBtn: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          paddingVertical: 8,
+          paddingHorizontal: layoutMode === "narrow" ? 8 : 12,
+          borderBottomWidth: 2,
+          borderBottomColor: "transparent",
+          flexShrink: 1,
+        },
+        underlineTabBtnActive: {
+          borderBottomColor: theme.colors.accent,
+        },
+        underlineTabText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: layoutMode === "narrow" ? 12 : 12.5,
+          fontWeight: "600",
+        },
+        underlineTabTextActive: {
+          color: theme.colors.accent,
+          fontWeight: "700",
+        },
+        noticeBanner: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        },
+        noticeBannerText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+          lineHeight: 16,
+          flex: 1,
+        },
+        revokedBanner: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 10,
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: `${theme.colors.statusDanger}66`,
+          backgroundColor: `${theme.colors.statusDanger}14`,
+        },
+        revokedBannerCopy: {
+          flexDirection: "row",
+          alignItems: "flex-start",
+          gap: 8,
+          flex: 1,
+          minWidth: 200,
+        },
+        revokedBannerTextWrap: {
+          flex: 1,
+          gap: 2,
+        },
+        revokedBannerTitle: {
+          color: theme.colors.statusDanger,
+          fontSize: 12.5,
+          fontWeight: "700",
+        },
+        revokedBannerBody: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+          lineHeight: 16,
+        },
+        taskActionsRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          flexWrap: "wrap",
+          gap: 6,
+        },
+        diagnosticsText: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 11,
+        },
         segmentBar: {
           flexDirection: "row",
           alignItems: "center",
@@ -1218,6 +2128,22 @@ export function SwarmDashboardPanel({
         task.ownerAgentId)
       : t("dashboard.taskUnassigned");
     const ownerDisambiguator = ownerParts?.disambiguator ?? null;
+    const ownerNavResolution = task.ownerAgentId
+      ? resolveSwarmAgentNavigation({
+          agentId: task.ownerAgentId,
+          directoryRevoked,
+          dashboard: effectiveDashboard,
+          fallbackOwnerNavigable: task.ownerNavigable,
+          fallbackWorkspaceId: task.ownerWorkspaceId,
+        })
+      : { navigable: false, workspaceId: null };
+    const resolvedOwnerTask: WorkspaceSwarmTaskSummary = task.ownerAgentId
+      ? {
+          ...task,
+          ownerNavigable: ownerNavResolution.navigable,
+          ownerWorkspaceId: ownerNavResolution.workspaceId,
+        }
+      : task;
 
     return (
       <View
@@ -1278,16 +2204,39 @@ export function SwarmDashboardPanel({
             ) : null}
           </View>
 
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => handleOpenTaskEvents(task.taskId)}
-            style={styles.btn}
-          >
-            <Icon name="Activity" size={11} color={theme.colors.foregroundMuted} />
-            <Text style={styles.btnText}>
-              {t("dashboard.taskFilterEventsAction")}
-            </Text>
-          </Pressable>
+          <View style={styles.taskActionsRow}>
+            {!directoryRevoked ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => handleViewTaskMessages(task.taskId)}
+                style={styles.btn}
+              >
+                <Icon
+                  name="MessageSquare"
+                  size={11}
+                  color={theme.colors.foregroundMuted}
+                />
+                <Text style={styles.btnText}>
+                  {t("overview.viewTaskMessages")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => handleOpenTaskEvents(task.taskId)}
+              style={styles.btn}
+            >
+              <Icon
+                name="Activity"
+                size={11}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text style={styles.btnText}>
+                {t("dashboard.taskFilterEventsAction")}
+              </Text>
+            </Pressable>
+          </View>
         </View>
 
         <Text style={styles.taskTitle}>{task.title}</Text>
@@ -1309,7 +2258,7 @@ export function SwarmDashboardPanel({
           {task.ownerAgentId ? (
             <View style={styles.taskOwnerWrap}>
               <SwarmTaskOwnerLink
-                task={task}
+                task={resolvedOwnerTask}
                 ownerLabel={ownerLabel}
                 ownerDisambiguator={ownerDisambiguator}
                 currentWorkspaceId={workspaceId}
@@ -1703,7 +2652,15 @@ export function SwarmDashboardPanel({
     );
   }
 
-  if (snapshot.loading && !board) {
+  const renderBranch = resolveSwarmDashboardRenderBranch({
+    directoryRevoked,
+    loading: snapshot.loading,
+    hasError: Boolean(snapshot.error),
+    hasBoard: board !== null,
+    emptyRun,
+  });
+
+  if (renderBranch === "loading") {
     return (
       <View
         ref={rootViewRef}
@@ -1716,7 +2673,7 @@ export function SwarmDashboardPanel({
     );
   }
 
-  if (snapshot.error && !board) {
+  if (renderBranch === "error") {
     return (
       <View
         ref={rootViewRef}
@@ -1768,52 +2725,322 @@ export function SwarmDashboardPanel({
           ? styles.pillTextWarning
           : styles.pillTextMuted;
 
-  const liveBadge = snapshot.needsResync
-    ? {
-        pillStyle: styles.pillDanger,
-        textStyle: styles.pillTextDanger,
-        label: t("dashboard.liveStale"),
-      }
-    : snapshot.subscriptionState === "disconnected"
-      ? {
-          pillStyle: styles.pillDanger,
-          textStyle: styles.pillTextDanger,
-          label: t("dashboard.liveDisconnected"),
-        }
-      : snapshot.subscriptionState === "reconnecting" ||
-          snapshot.subscriptionState === "connecting"
-        ? {
-            pillStyle: styles.pillWarning,
-            textStyle: styles.pillTextWarning,
-            label: t("dashboard.liveReconnecting"),
-          }
-        : snapshot.syncing
-          ? {
-              pillStyle: styles.pillWarning,
-              textStyle: styles.pillTextWarning,
-              label: t("dashboard.liveSyncing"),
-            }
-          : snapshot.latestEventSeq > snapshot.consumedSeq ||
-              snapshot.error !== null
-            ? {
-                pillStyle: styles.pillDanger,
-                textStyle: styles.pillTextDanger,
-                label: t("dashboard.liveStale"),
-              }
-            : snapshot.subscribed
-              ? {
-                  pillStyle: styles.pillSuccess,
-                  textStyle: styles.pillTextSuccess,
-                  label: t("dashboard.liveConnected"),
-                }
-              : {
-                  pillStyle: styles.pillDanger,
-                  textStyle: styles.pillTextDanger,
-                  label: t("dashboard.liveDisconnected"),
-                };
+  const liveBadgeState = resolveSwarmDashboardLiveBadge({
+    directoryRevoked,
+    needsResync: snapshot.needsResync,
+    subscriptionState: snapshot.subscriptionState,
+    syncing: snapshot.syncing,
+    latestEventSeq: snapshot.latestEventSeq,
+    consumedSeq: snapshot.consumedSeq,
+    error: snapshot.error,
+    subscribed: snapshot.subscribed,
+    isLegacyServer,
+    directorySubscriptionSupported: snapshot.directorySubscriptionSupported,
+    directorySubscriptionDegraded: snapshot.directorySubscriptionDegraded,
+    directorySubscriptionState: snapshot.directorySubscriptionState,
+  });
+  const liveBadge = {
+    pillStyle:
+      liveBadgeState.tone === "success"
+        ? styles.pillSuccess
+        : liveBadgeState.tone === "warning"
+          ? styles.pillWarning
+          : styles.pillDanger,
+    textStyle:
+      liveBadgeState.tone === "success"
+        ? styles.pillTextSuccess
+        : liveBadgeState.tone === "warning"
+          ? styles.pillTextWarning
+          : styles.pillTextDanger,
+    label: t(liveBadgeState.labelKey),
+  };
 
-  const capacity = board?.authoritativeCapacity;
+  const degradationNotices = resolveSwarmDashboardDegradationNotices({
+    directoryRevoked,
+    isLegacyServer,
+    projectionDegraded: Boolean(snapshot.projectionDegraded),
+    directorySubscriptionDegraded: Boolean(
+      snapshot.directorySubscriptionDegraded,
+    ),
+    hasDashboard: effectiveDashboard !== null,
+    directoryComplete: effectiveDashboard?.directoryComplete ?? true,
+    truncated: Boolean(effectiveDashboard?.truncated),
+  });
+
+  const capacity = effectiveCapacity;
   const watchdog = board?.watchdog;
+
+  const tabItems: readonly {
+    readonly id: SwarmDashboardTab;
+    readonly label: string;
+  }[] = [
+    {
+      id: "overview",
+      label: t("dashboard.tabOverview"),
+    },
+    {
+      id: "board",
+      label:
+        headerMetrics.visibleMessageCount > 0
+          ? t("dashboard.tabBoardWithCount", {
+              count: headerMetrics.visibleMessageCount,
+            })
+          : t("dashboard.tabMessagesBoard"),
+    },
+    {
+      id: "members",
+      label:
+        headerMetrics.officialMemberCount > 0
+          ? t("dashboard.tabMembersWithCount", {
+              count: headerMetrics.officialMemberCount,
+            })
+          : t("dashboard.tabMembers"),
+    },
+    {
+      id: "graph",
+      label: t("dashboard.tabGraph"),
+    },
+  ];
+
+  const overviewLayoutScopeKey = currentScopeKey ?? "no-scope";
+
+  const renderOverviewSidePanels = (activeBoard: WorkspaceSwarmBoardSummary) => {
+    const callbackScopeKey = currentScopeKey;
+    return (
+      <View
+        key={`overview-side-${overviewLayoutScopeKey}`}
+        style={styles.taskList}
+        testID="swarm-overview-side-panels"
+        onLayout={(event) => {
+          if (callbackScopeKey !== authoritativeScopeKeyRef.current) return;
+          overviewSideSectionOffsetYRef.current = event.nativeEvent.layout.y;
+          flushPendingContractScroll();
+        }}
+      >
+        <View accessibilityRole="tablist" style={styles.segmentBar}>
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{
+              selected: tabState.sideRailTab === "collaboration",
+            }}
+            onPress={() =>
+              setTabState({ ...tabState, sideRailTab: "collaboration" })
+            }
+            style={[
+              styles.segmentBtn,
+              tabState.sideRailTab === "collaboration"
+                ? styles.segmentBtnActive
+                : null,
+            ]}
+          >
+            <Text
+              style={[
+                styles.segmentText,
+                tabState.sideRailTab === "collaboration"
+                  ? styles.segmentTextActive
+                  : null,
+              ]}
+            >
+              {t("dashboard.tabCollaboration")}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="tab"
+            accessibilityState={{
+              selected: tabState.sideRailTab === "activity",
+            }}
+            onPress={() => {
+              pendingContractScrollRef.current = null;
+              setTabState({ ...tabState, sideRailTab: "activity" });
+            }}
+            style={[
+              styles.segmentBtn,
+              tabState.sideRailTab === "activity"
+                ? styles.segmentBtnActive
+                : null,
+            ]}
+          >
+            <Text
+              style={[
+                styles.segmentText,
+                tabState.sideRailTab === "activity"
+                  ? styles.segmentTextActive
+                  : null,
+              ]}
+            >
+              {t("dashboard.tabActivity")} ({snapshot.events.length})
+            </Text>
+          </Pressable>
+        </View>
+
+        {tabState.sideRailTab === "collaboration" ? (
+          <View
+            key={`overview-collab-${overviewLayoutScopeKey}`}
+            testID="swarm-overview-collaboration-wrap"
+            onLayout={(event) => {
+              if (callbackScopeKey !== authoritativeScopeKeyRef.current) return;
+              collaborationViewOffsetYRef.current = event.nativeEvent.layout.y;
+              flushPendingContractScroll();
+            }}
+          >
+            <SwarmCollaborationView
+              key={`swarm-collab-${overviewLayoutScopeKey}`}
+              board={activeBoard}
+              currentWorkspaceId={workspaceId}
+              agentLabelById={agentLabelById}
+              agentDisplayPartsById={agentDisplayPartsById}
+              dashboard={effectiveDashboard}
+              directoryRevoked={directoryRevoked}
+              isLegacyServer={isLegacyServer}
+              focusedContract={focusedContract}
+              navigation={navCapabilities}
+              theme={theme}
+              onJumpToTask={handleJumpToTask}
+              onContractCardLayout={(contractKey, version, offsetY) => {
+                if (callbackScopeKey !== authoritativeScopeKeyRef.current) {
+                  return;
+                }
+                contractCardOffsetsRef.current.set(
+                  buildSwarmContractOffsetKey(contractKey, version),
+                  offsetY,
+                );
+                flushPendingContractScroll();
+              }}
+              onToast={showInfoToast}
+            />
+          </View>
+        ) : (
+          <View style={styles.railCard}>
+            <SwarmEventFeed
+              events={snapshot.filteredEvents}
+              totalEventCount={snapshot.events.length}
+              filter={snapshot.filter}
+              evictedThroughSeq={snapshot.evictedThroughSeq}
+              needsResync={snapshot.needsResync}
+              hasMoreOlder={snapshot.hasMoreOlder}
+              loadingOlder={snapshot.loadingOlder}
+              agentLabelById={agentLabelById}
+              agentDisplayPartsById={agentDisplayPartsById}
+              theme={theme}
+              embedded={true}
+              onChangeFilter={(next) => controller?.setFilter(next)}
+              onLoadOlder={() => void controller?.loadOlder()}
+              onResync={() => void controller?.refreshFull()}
+              onJumpToTask={handleJumpToTask}
+            />
+          </View>
+        )}
+      </View>
+    );
+  };
+
+  const renderOtherAgentsSummaryCard = () => (
+    <SwarmOtherAgentsSummaryCard
+      dashboard={effectiveDashboard}
+      rootCommanderId={effectiveRootCommanderId}
+      officialMemberIds={officialMemberIds}
+      currentWorkspaceId={workspaceId}
+      agentDisplayPartsById={agentDisplayPartsById}
+      agentLabelById={agentLabelById}
+      layoutMode={layoutMode}
+      directoryRevoked={directoryRevoked}
+      isLegacyServer={isLegacyServer}
+      theme={theme}
+      onOpenAgent={(agentId, targetWorkspaceId) =>
+        handleOpenAgentById(agentId, targetWorkspaceId)
+      }
+      onOpenMembersTab={handleOpenMembersTab}
+    />
+  );
+
+  const renderOverviewTab = () => {
+    if (!board) {
+      if (directoryRevoked) {
+        return null;
+      }
+
+      if (emptyRun) {
+        return (
+          <View style={styles.taskList}>
+            <View style={styles.emptyCard}>
+              <Icon
+                name="Zap"
+                size={22}
+                color={theme.colors.foregroundMuted}
+              />
+              <Text style={styles.emptyTitle}>
+                {t("dashboard.emptyRunTitle")}
+              </Text>
+              <Text style={styles.emptyBody}>
+                {t("dashboard.emptyRunBody")}
+              </Text>
+              {headerMetrics.otherAgentCount > 0 ? (
+                <Text style={styles.mutedText}>
+                  {t("dashboard.emptyRunWithOtherAgentsHint", {
+                    count: headerMetrics.otherAgentCount,
+                  })}
+                </Text>
+              ) : null}
+            </View>
+            {renderOtherAgentsSummaryCard()}
+          </View>
+        );
+      }
+
+      return (
+        <View style={styles.emptyCard}>
+          <Icon name="Zap" size={22} color={theme.colors.foregroundMuted} />
+          <Text style={styles.emptyTitle}>{t("dashboard.emptyTitle")}</Text>
+          <Text style={styles.emptyBody}>{t("dashboard.emptyBody")}</Text>
+        </View>
+      );
+    }
+
+    if (layoutMode === "wide") {
+      return (
+        <View
+          style={styles.wideSplit}
+          onLayout={(event) => {
+            wideSplitOffsetYRef.current = event.nativeEvent.layout.y;
+            flushPendingTaskScroll();
+          }}
+        >
+          <View
+            style={styles.wideMain}
+            onLayout={(event) => {
+              wideMainOffsetYRef.current = event.nativeEvent.layout.y;
+              flushPendingTaskScroll();
+            }}
+          >
+            {renderTaskBoard(board)}
+          </View>
+          <View style={styles.wideRail}>
+            {renderOtherAgentsSummaryCard()}
+            {renderOverviewSidePanels(board)}
+          </View>
+        </View>
+      );
+    }
+
+    const callbackScopeKey = currentScopeKey;
+    return (
+      <View
+        key={`overview-narrow-${overviewLayoutScopeKey}`}
+        style={styles.taskList}
+        testID="swarm-overview-narrow-container"
+        onLayout={(event) => {
+          if (callbackScopeKey !== authoritativeScopeKeyRef.current) return;
+          narrowOverviewContainerOffsetYRef.current =
+            event.nativeEvent.layout.y;
+          flushPendingContractScroll();
+        }}
+      >
+        {renderOtherAgentsSummaryCard()}
+        {renderTaskBoard(board)}
+        {renderOverviewSidePanels(board)}
+      </View>
+    );
+  };
 
   return (
     <View
@@ -1840,11 +3067,7 @@ export function SwarmDashboardPanel({
                 <Text style={styles.titleText}>{t("dashboard.title")}</Text>
                 <Text style={styles.subtitleText}>
                   {board
-                    ? t("dashboard.subtitle", {
-                        runId: board.runId,
-                        revision: board.revision,
-                        eventSeq: snapshot.consumedSeq,
-                      })
+                    ? t(getRunStatusLabelKey(board.status))
                     : t("dashboard.subtitleNoRun")}
                 </Text>
               </View>
@@ -1866,6 +3089,20 @@ export function SwarmDashboardPanel({
                     {t("dashboard.openEventsAction", {
                       count: snapshot.events.length,
                     })}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {board ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setDiagnosticsExpanded((prev) => !prev)}
+                  style={styles.btn}
+                >
+                  <Text style={styles.btnText}>
+                    {diagnosticsExpanded
+                      ? t("dashboard.diagnosticsToggleHide")
+                      : t("dashboard.diagnosticsToggleShow")}
                   </Text>
                 </Pressable>
               ) : null}
@@ -1908,272 +3145,359 @@ export function SwarmDashboardPanel({
             </View>
           </View>
 
-          {board ? (
-            <View style={styles.metaRow}>
+          {board && diagnosticsExpanded ? (
+            <Text style={styles.diagnosticsText}>
+              {t("dashboard.subtitle", {
+                runId: board.runId,
+                revision: board.revision,
+                eventSeq: snapshot.consumedSeq,
+              })}
+            </Text>
+          ) : null}
+
+          <View style={styles.metaRow}>
+            {board ? (
               <View style={[styles.pill, runStatusBadgeStyle]}>
                 <Text style={runStatusTextStyle}>
                   {t(getRunStatusLabelKey(board.status))}
                 </Text>
               </View>
+            ) : null}
 
-              <View style={[styles.pill, liveBadge.pillStyle]}>
-                <Text style={liveBadge.textStyle}>{liveBadge.label}</Text>
+            <View style={[styles.pill, liveBadge.pillStyle]}>
+              <Text style={liveBadge.textStyle}>{liveBadge.label}</Text>
+            </View>
+
+            {board && headerMetrics.tasks.total > 0 ? (
+              <View style={[styles.pill, styles.pillMuted]}>
+                <Text style={styles.pillTextMuted}>
+                  {t("dashboard.overviewMetricsProgress", {
+                    done: headerMetrics.tasks.done,
+                    total: headerMetrics.tasks.total,
+                  })}
+                </Text>
               </View>
+            ) : null}
 
-              {capacity ? (
-                <View style={[styles.pill, styles.pillMuted]}>
-                  <Text style={styles.pillTextMuted}>
-                    {capacity.capacityKnown && capacity.totalCap !== null
-                      ? t("dashboard.capacitySummary", {
-                          running: capacity.totalRunning,
-                          cap: capacity.totalCap,
-                          reserved: capacity.totalReserved,
-                          available: capacity.totalAvailableSlots,
-                        })
-                      : t("dashboard.capacityUnknown", {
-                          running: capacity.totalRunning,
-                          available: capacity.totalAvailableSlots,
-                        })}
-                  </Text>
-                </View>
-              ) : null}
+            {!directoryRevoked && (board || headerMetrics.officialMemberCount > 0) ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleOpenMembersTab}
+                style={[styles.pill, styles.pillMuted]}
+              >
+                <Text style={styles.pillTextMuted}>
+                  {t("dashboard.overviewMetricsMembers", {
+                    count: headerMetrics.officialMemberCount,
+                  })}
+                </Text>
+              </Pressable>
+            ) : null}
 
-              {watchdog &&
-              (watchdog.errorCount > 0 || watchdog.warningCount > 0) ? (
-                <View
-                  style={[
-                    styles.pill,
+            {!directoryRevoked && headerMetrics.otherAgentCount > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleOpenMembersTab}
+                style={[styles.pill, styles.pillAccent]}
+              >
+                <Text style={styles.pillTextAccent}>
+                  {t("dashboard.overviewMetricsOtherAgents", {
+                    count: headerMetrics.otherAgentCount,
+                  })}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {capacity ? (
+              <View style={[styles.pill, styles.pillMuted]}>
+                <Text style={styles.pillTextMuted}>
+                  {capacity.capacityKnown && capacity.totalCap !== null
+                    ? t("dashboard.capacitySummary", {
+                        running: capacity.totalRunning,
+                        cap: capacity.totalCap,
+                        reserved: capacity.totalReserved,
+                        available: capacity.totalAvailableSlots,
+                      })
+                    : t("dashboard.capacityUnknown", {
+                        running: capacity.totalRunning,
+                        available: capacity.totalAvailableSlots,
+                      })}
+                </Text>
+              </View>
+            ) : null}
+
+            {watchdog &&
+            (watchdog.errorCount > 0 || watchdog.warningCount > 0) ? (
+              <View
+                style={[
+                  styles.pill,
+                  watchdog.errorCount > 0
+                    ? styles.pillDanger
+                    : styles.pillWarning,
+                ]}
+              >
+                <Icon
+                  name="AlertTriangle"
+                  size={11}
+                  color={
                     watchdog.errorCount > 0
-                      ? styles.pillDanger
-                      : styles.pillWarning,
+                      ? theme.colors.statusDanger
+                      : theme.colors.statusWarning
+                  }
+                />
+                <Text
+                  style={
+                    watchdog.errorCount > 0
+                      ? styles.pillTextDanger
+                      : styles.pillTextWarning
+                  }
+                >
+                  {t("dashboard.watchdogSummary", {
+                    errors: watchdog.errorCount,
+                    warnings: watchdog.warningCount,
+                  })}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+
+          {/* Four-Tab Underline Navigation */}
+          <View accessibilityRole="tablist" style={styles.underlineTabBar}>
+            {tabItems.map((item) => {
+              const selected = tabState.activeTab === item.id;
+              return (
+                <Pressable
+                  key={`tab-${item.id}`}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected }}
+                  onPress={() => handleSelectTab(item.id)}
+                  style={[
+                    styles.underlineTabBtn,
+                    selected ? styles.underlineTabBtnActive : null,
                   ]}
                 >
-                  <Icon
-                    name="AlertTriangle"
-                    size={11}
-                    color={
-                      watchdog.errorCount > 0
-                        ? theme.colors.statusDanger
-                        : theme.colors.statusWarning
-                    }
-                  />
                   <Text
-                    style={
-                      watchdog.errorCount > 0
-                        ? styles.pillTextDanger
-                        : styles.pillTextWarning
-                    }
+                    numberOfLines={1}
+                    style={[
+                      styles.underlineTabText,
+                      selected ? styles.underlineTabTextActive : null,
+                    ]}
                   >
-                    {t("dashboard.watchdogSummary", {
-                      errors: watchdog.errorCount,
-                      warnings: watchdog.warningCount,
-                    })}
+                    {item.label}
                   </Text>
-                </View>
-              ) : null}
-            </View>
-          ) : null}
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
 
-        {/* Body */}
-        {!board ? (
-          <View style={styles.emptyCard}>
+        {directoryRevoked ? (
+          <View
+            style={styles.revokedBanner}
+            testID="swarm-dashboard-revoked-banner"
+          >
+            <View style={styles.revokedBannerCopy}>
+              <Icon
+                name="ShieldAlert"
+                size={16}
+                color={theme.colors.statusDanger}
+              />
+              <View style={styles.revokedBannerTextWrap}>
+                <Text style={styles.revokedBannerTitle}>
+                  {t("dashboard.revokedTitle")}
+                </Text>
+                <Text style={styles.revokedBannerBody}>
+                  {t("dashboard.revokedBody")}
+                </Text>
+                {snapshot.error ? (
+                  <Text style={styles.errorText}>{snapshot.error}</Text>
+                ) : null}
+              </View>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              disabled={snapshot.syncing}
+              onPress={() => void controller?.refreshFull()}
+              style={[
+                styles.btn,
+                snapshot.syncing ? styles.btnDisabled : null,
+              ]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={12}
+                color={theme.colors.foreground}
+              />
+              <Text style={styles.btnText}>{t("dashboard.refreshAction")}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
+        {degradationNotices.showProjectionDegradedNotice ? (
+          <View
+            style={styles.noticeBanner}
+            testID="swarm-dashboard-projection-degraded-notice"
+          >
             <Icon
-              name="Zap"
-              size={22}
+              name="Info"
+              size={13}
               color={theme.colors.foregroundMuted}
             />
-            <Text style={styles.emptyTitle}>{t("dashboard.emptyTitle")}</Text>
-            <Text style={styles.emptyBody}>{t("dashboard.emptyBody")}</Text>
+            <Text style={styles.noticeBannerText}>
+              {t("dashboard.legacyServerLimitedNotice")}
+            </Text>
           </View>
-        ) : layoutMode === "wide" ? (
+        ) : null}
+
+        {degradationNotices.showDirectorySubscriptionDegradedNotice ? (
           <View
-            style={styles.wideSplit}
+            style={styles.noticeBanner}
+            testID="swarm-dashboard-directory-degraded-notice"
+          >
+            <Icon
+              name="Info"
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={styles.noticeBannerText}>
+              {t("dashboard.directoryDegradedNotice")}
+            </Text>
+          </View>
+        ) : null}
+
+        {degradationNotices.showDirectoryIncompleteNotice ? (
+          <View style={styles.noticeBanner}>
+            <Icon
+              name="Info"
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={styles.noticeBannerText}>
+              {t("dashboard.directoryIncompleteNotice")}
+            </Text>
+          </View>
+        ) : null}
+
+        {degradationNotices.showProjectionTruncatedNotice ? (
+          <View style={styles.noticeBanner}>
+            <Icon
+              name="Info"
+              size={13}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={styles.noticeBannerText}>
+              {t("dashboard.projectionTruncatedNotice")}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Active Tab Body */}
+        {tabState.activeTab === "overview" ? (
+          renderOverviewTab()
+        ) : tabState.activeTab === "board" ? (
+          <View
+            key={`board-wrap-${snapshot.scopeKey ?? "none"}`}
             onLayout={(event) => {
-              wideSplitOffsetYRef.current = event.nativeEvent.layout.y;
-              flushPendingTaskScroll();
+              const nextY = event.nativeEvent.layout.y;
+              if (boardContainerYRef.current !== nextY) {
+                boardContainerYRef.current = nextY;
+                setBoardExternalLayoutVersion((prev) => prev + 1);
+              }
             }}
           >
-            <View
-              style={styles.wideMain}
-              onLayout={(event) => {
-                wideMainOffsetYRef.current = event.nativeEvent.layout.y;
-                flushPendingTaskScroll();
-              }}
-            >
-              {renderTaskBoard(board)}
-            </View>
-            <View style={styles.wideRail}>
-              <View accessibilityRole="tablist" style={styles.segmentBar}>
-                <Pressable
-                  accessibilityRole="tab"
-                  accessibilityState={{
-                    selected: tabState.sideRailTab === "collaboration",
-                  }}
-                  onPress={() =>
-                    setTabState({ ...tabState, sideRailTab: "collaboration" })
-                  }
-                  style={[
-                    styles.segmentBtn,
-                    tabState.sideRailTab === "collaboration"
-                      ? styles.segmentBtnActive
-                      : null,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.segmentText,
-                      tabState.sideRailTab === "collaboration"
-                        ? styles.segmentTextActive
-                        : null,
-                    ]}
-                  >
-                    {t("dashboard.tabCollaboration")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="tab"
-                  accessibilityState={{
-                    selected: tabState.sideRailTab === "activity",
-                  }}
-                  onPress={() =>
-                    setTabState({ ...tabState, sideRailTab: "activity" })
-                  }
-                  style={[
-                    styles.segmentBtn,
-                    tabState.sideRailTab === "activity"
-                      ? styles.segmentBtnActive
-                      : null,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.segmentText,
-                      tabState.sideRailTab === "activity"
-                        ? styles.segmentTextActive
-                        : null,
-                    ]}
-                  >
-                    {t("dashboard.tabActivity")} ({snapshot.events.length})
-                  </Text>
-                </Pressable>
-              </View>
-
-              {tabState.sideRailTab === "collaboration" ? (
-                <SwarmCollaborationView
-                  board={board}
-                  currentWorkspaceId={workspaceId}
-                  agentLabelById={agentLabelById}
-                  agentDisplayPartsById={agentDisplayPartsById}
-                  focusedContract={focusedContract}
-                  navigation={navCapabilities}
-                  theme={theme}
-                  onJumpToTask={handleJumpToTask}
-                  onToast={showInfoToast}
-                />
-              ) : (
-                <View style={styles.railCard}>
-                  <SwarmEventFeed
-                    events={snapshot.filteredEvents}
-                    totalEventCount={snapshot.events.length}
-                    filter={snapshot.filter}
-                    evictedThroughSeq={snapshot.evictedThroughSeq}
-                    needsResync={snapshot.needsResync}
-                    hasMoreOlder={snapshot.hasMoreOlder}
-                    loadingOlder={snapshot.loadingOlder}
-                    agentLabelById={agentLabelById}
-                    agentDisplayPartsById={agentDisplayPartsById}
-                    theme={theme}
-                    embedded={true}
-                    onChangeFilter={(next) => controller?.setFilter(next)}
-                    onLoadOlder={() => void controller?.loadOlder()}
-                    onResync={() => void controller?.refreshFull()}
-                    onJumpToTask={handleJumpToTask}
-                  />
-                </View>
-              )}
-            </View>
+            <SwarmMessageBoard
+              messages={board?.recentMessages ?? []}
+              messageRoutes={effectiveDashboard?.messageRoutes ?? null}
+              tasks={board?.tasks ?? []}
+              events={snapshot.events}
+              agentDisplayMap={agentDisplayPartsById}
+              roleKindByAgentId={roleKindByAgentId}
+              navigableByAgentId={navigableByAgentId}
+              canNavigateAgent={canNavigateAgent}
+              filter={boardFilter}
+              onFilterChange={setBoardFilter}
+              focusMemberId={snapshot.focusedMemberId ?? null}
+              onClearFocusMember={() => controller?.setFocusedMemberId(null)}
+              jumpRequest={boardJumpRequest}
+              isLegacyServer={isLegacyServer}
+              emptyRun={emptyRun}
+              otherAgentsCount={headerMetrics.otherAgentCount}
+              directoryRevoked={directoryRevoked}
+              hasMoreOlder={snapshot.hasMoreOlder}
+              scopeKey={snapshot.scopeKey ?? null}
+              layoutMode={messageBoardLayoutMode}
+              scrollable={false}
+              externalScrollLayoutVersion={boardExternalLayoutVersion}
+              onRequestExternalScroll={handleRequestBoardExternalScroll}
+              onJumpToTask={handleJumpToTask}
+              onJumpToContract={(contractKey, contractVersion) =>
+                handleJumpToContract(contractKey, contractVersion ?? null)
+              }
+              onOpenAgent={(agentId) => handleOpenAgentById(agentId)}
+              onJumpToActivityEvent={handleJumpToActivityEvent}
+              onToast={showInfoToast}
+              theme={theme}
+            />
           </View>
-        ) : (
-          <>
-            <View accessibilityRole="tablist" style={styles.segmentBar}>
-              {(
-                [
-                  { id: "board" as SwarmDashboardTab, label: t("dashboard.tabBoard") },
-                  {
-                    id: "collaboration" as SwarmDashboardTab,
-                    label: t("dashboard.tabCollaboration"),
-                  },
-                  {
-                    id: "activity" as SwarmDashboardTab,
-                    label: `${t("dashboard.tabActivity")} (${snapshot.events.length})`,
-                  },
-                ] as const
-              ).map((item) => {
-                const selected = tabState.activeTab === item.id;
-                return (
-                  <Pressable
-                    key={`tab-${item.id}`}
-                    accessibilityRole="tab"
-                    accessibilityState={{ selected }}
-                    onPress={() =>
-                      setTabState({ ...tabState, activeTab: item.id })
-                    }
-                    style={[
-                      styles.segmentBtn,
-                      selected ? styles.segmentBtnActive : null,
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.segmentText,
-                        selected ? styles.segmentTextActive : null,
-                      ]}
-                    >
-                      {item.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-
-            {tabState.activeTab === "board" ? (
-              renderTaskBoard(board)
-            ) : tabState.activeTab === "collaboration" ? (
-              <SwarmCollaborationView
-                board={board}
-                currentWorkspaceId={workspaceId}
-                agentLabelById={agentLabelById}
-                agentDisplayPartsById={agentDisplayPartsById}
-                focusedContract={focusedContract}
-                navigation={navCapabilities}
-                theme={theme}
-                onJumpToTask={handleJumpToTask}
-                onToast={showInfoToast}
-              />
-            ) : (
-              <View style={styles.railCard}>
-                <SwarmEventFeed
-                  events={snapshot.filteredEvents}
-                  totalEventCount={snapshot.events.length}
-                  filter={snapshot.filter}
-                  evictedThroughSeq={snapshot.evictedThroughSeq}
-                  needsResync={snapshot.needsResync}
-                  hasMoreOlder={snapshot.hasMoreOlder}
-                  loadingOlder={snapshot.loadingOlder}
-                  agentLabelById={agentLabelById}
-                  agentDisplayPartsById={agentDisplayPartsById}
-                  theme={theme}
-                  embedded={true}
-                  onChangeFilter={(next) => controller?.setFilter(next)}
-                  onLoadOlder={() => void controller?.loadOlder()}
-                  onResync={() => void controller?.refreshFull()}
-                  onJumpToTask={handleJumpToTask}
-                />
-              </View>
-            )}
-          </>
+        ) : tabState.activeTab === "members" ? (
+          <View
+            key={`members-wrap-${snapshot.scopeKey ?? "none"}`}
+            onLayout={(event) => {
+              const nextY = event.nativeEvent.layout.y;
+              if (membersContainerYRef.current !== nextY) {
+                membersContainerYRef.current = nextY;
+                setMembersExternalLayoutVersion((prev) => prev + 1);
+              }
+            }}
+          >
+            <SwarmMembersView
+              board={board}
+              dashboard={effectiveDashboard}
+              rootCommanderId={effectiveRootCommanderId}
+              currentWorkspaceId={workspaceId}
+              agentDisplayPartsById={agentDisplayPartsById}
+              agentLabelById={agentLabelById}
+              focusedMemberId={snapshot.focusedMemberId ?? null}
+              scrollTargetMemberId={membersScrollRequest?.memberId ?? null}
+              scrollRequestSeq={membersScrollRequest?.seq ?? 0}
+              externalScrollLayoutVersion={membersExternalLayoutVersion}
+              onScrollMemberHandled={handleMembersScrollHandled}
+              onRequestExternalScroll={handleRequestMembersExternalScroll}
+              layoutMode={layoutMode}
+              directoryRevoked={directoryRevoked}
+              isLegacyServer={isLegacyServer}
+              theme={theme}
+              onOpenAgent={(agentId, targetWorkspaceId) =>
+                handleOpenAgentById(agentId, targetWorkspaceId)
+              }
+              onJumpToTask={handleJumpToTask}
+              onFilterBoardByMember={handleFilterBoardByMember}
+              onFocusMemberInGraph={handleFocusMemberInGraph}
+            />
+          </View>
+        ) : directoryRevoked ? null : (
+          <SwarmGraph
+            dashboard={effectiveDashboard}
+            board={board}
+            recentMessages={board?.recentMessages ?? []}
+            tasks={board?.tasks ?? []}
+            agentDisplayMap={agentDisplayPartsById}
+            currentWorkspaceId={workspaceId}
+            rootCommanderId={effectiveRootCommanderId}
+            theme={theme}
+            isLegacyServer={isLegacyServer}
+            focusedAgentId={snapshot.focusedMemberId ?? null}
+            onFocusAgentChange={(agentId) =>
+              controller?.setFocusedMemberId(agentId)
+            }
+            onOpenAgent={(member) =>
+              handleOpenAgentById(member.agentId, member.agentWorkspaceId)
+            }
+            onFilterBoardByMember={handleFilterBoardByMember}
+            onFilterBoardAnnouncements={handleFilterBoardAnnouncements}
+            onViewMemberInMembers={handleViewMemberInMembers}
+            onJumpToTask={handleJumpToTask}
+            onToast={showInfoToast}
+          />
         )}
       </ScrollView>
 

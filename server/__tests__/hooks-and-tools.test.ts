@@ -18,7 +18,7 @@ import {
   computeMemberConfigFingerprint, createDefaultPresets, DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings,
 } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
-import { applyAgentCreateBefore, applyAgentOpenBefore } from "../hooks.ts";
+import { applyAgentCreateBefore, applyAgentOpenBefore, resolveMemberTemplate } from "../hooks.ts";
 import { SwarmRuntimeService } from "../swarm-runtime.ts";
 import { createSwarmBoardTool } from "../swarm-tools.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
@@ -121,6 +121,18 @@ test("create applies a replacement advisor slot's settings without copying its o
     assert.deepEqual(result?.config, {
       provider: "codex", cwd, model, thinkingOptionId: "xhigh", providerOptions: { service_tier: "default" },
     });
+  }
+});
+
+test("member template reads canonical and quoted preset aliases from both host maps", () => {
+  const [preset] = createDefaultPresets();
+  const alternate = { ...preset, id: "alternate" };
+  const configured = parseTeamSettings({ presets: [preset, alternate] });
+  for (const key of [LABEL_KEYS.preset, METADATA_KEYS.presetId, '"paseo-team-manager.presetId"', "'paseo-team-manager.preset'"]) {
+    const markers = { [key]: alternate.id };
+    for (const scope of [{ labels: markers }, { labels: {}, metadata: markers }]) {
+      assert.equal(resolveMemberTemplate(configured, "backend", scope, homeDir)?.preset.id, alternate.id);
+    }
   }
 });
 
@@ -1280,12 +1292,14 @@ function setupRenameTool() {
   };
   const status = { value: "ready" as "loading" | "ready" | "invalid", settings };
   const getStatus = () => status.value;
-  const renameTool = createRenameSessionTool(() => status.settings, homeDir, writer, getStatus);
+  const renamed: { agentId: string; title: string }[] = [];
+  const renameTool = createRenameSessionTool(() => status.settings, homeDir, writer, getStatus, undefined,
+    (_paseo, agentId, title) => renamed.push({ agentId, title }));
   const controller = new AbortController();
   const context = { notifications, agent: { ...current }, paseo, signal: controller.signal };
   const execute = (title = "新任务") => renameTool.execute({ title }, context);
   const toggle = (enabled: boolean) => handleSetSessionTitleManagement({ agentId: id, enabled }, paseo, getStatus, writer);
-  return { current, context, workspace, controller, handle, writer, calls, patches, status, renameTool, execute, toggle };
+  return { current, context, workspace, controller, handle, writer, calls, patches, status, renameTool, execute, toggle, renamed };
 }
 
 function expectRenameFailure(result: ToolResult, reason: string) {
@@ -1317,7 +1331,7 @@ test("team_rename_session exports a flat, strict title-only schema and validates
 });
 
 test("a confirmed rename patches only the managed baseline, same titles are idempotent before and after a write", async () => {
-  const { execute, context, current, calls, patches } = setupRenameTool();
+  const { execute, context, current, calls, patches, renamed } = setupRenameTool();
   current.title = " 原名 ";
   assert.deepEqual((await execute("原名")).structuredContent, { ok: true, changed: false, title: "原名" });
   assert.equal(calls.length, 0);
@@ -1332,6 +1346,7 @@ test("a confirmed rename patches only the managed baseline, same titles are idem
   assert.deepEqual(patch[METADATA_KEYS.managedTitle], { version: 1, agentId: current.id, managedTitle: title, updatedAt, origin: "session" });
   assert.deepEqual((await execute(title)).structuredContent, { ok: true, changed: false, title });
   expectRenameFailure(await execute(), "turn-limit-reached");
+  assert.deepEqual(renamed, [{ agentId: current.id, title }]);
   assert.equal(calls.length, 1);
   assert.equal(patches.length, 1);
 });
@@ -1413,9 +1428,14 @@ test("failed CLI writes, unconfirmed readback and metadata failures do not advan
   };
   expectRenameFailure(await f.execute(), "write-unconfirmed");
   assert.equal(f.patches.length, 0);
+  assert.deepEqual(f.renamed, []);
   const g = setupRenameTool();
-  g.handle.setMetadata = async () => { throw new Error("private"); };
+  g.handle.setMetadata = async () => {
+    assert.deepEqual(g.renamed, [{ agentId: g.current.id, title: "新任务" }]);
+    throw new Error("private");
+  };
   expectRenameFailure(await g.execute(), "metadata-update-failed");
+  assert.deepEqual(g.renamed, [{ agentId: g.current.id, title: "新任务" }]);
   expectRenameFailure(await g.execute("另一个任务"), "protected-external-title");
   assert.equal(g.calls.length, 1);
 });

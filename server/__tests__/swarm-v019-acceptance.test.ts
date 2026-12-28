@@ -1863,9 +1863,10 @@ test("offline projection refuses a live run and strips v0.19 state after complet
   assert.ok(!("toTaskId" in result.snapshot.board.messages[0]));
   assert.equal(raw.board.messages[0].kind, "blocker");
   const original = { version: SETTINGS_VERSION, values: f.settings };
-  const { autoDispatch, peerWake, fixedExpiresAt, ...legacy } = f.settings.swarmMode;
+  const { autoDispatch, peerWake, fixedExpiresAt, enforceSwarmDispatch, ...legacy } = f.settings.swarmMode;
   assert.equal(autoDispatch, true);
   assert.equal(peerWake, true);
+  assert.equal(enforceSwarmDispatch, true);
   const projected = downgradeTeamSettingsV019ToV018(original);
   assert.deepEqual(projected, { version: 9, values: { ...f.settings, swarmMode: legacy } });
   assert.deepEqual(downgradeTeamSettingsV019ToV018(projected), projected);

@@ -9,6 +9,7 @@ import { useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { WorkspaceSwarmTaskSummary } from "../shared/contracts.ts";
 import { swarmMessages } from "./swarm-translations.ts";
+import { isSwarmTaskOwnerInteractive } from "./swarm-dashboard-model.ts";
 import {
   isCrossWorkspaceOwner,
   navigateToSwarmAgent,
@@ -220,7 +221,14 @@ export function SwarmTaskOwnerLink({
     fallbackWorkspaceId: task.workspaceId,
     currentWorkspaceId,
   });
-  const navigable = Boolean(task.ownerAgentId) && task.ownerNavigable !== false;
+  const navigable = isSwarmTaskOwnerInteractive({
+    ownerAgentId: task.ownerAgentId,
+    ownerNavigable: task.ownerNavigable,
+    crossWorkspace,
+    hasOpenAgent: typeof navigation.openAgent === "function",
+    hasOpenWorkspace: typeof navigation.openWorkspace === "function",
+    hasWorkspaceLayoutOpen: typeof navigation.workspaceLayout?.open === "function",
+  });
 
   const styles = useMemo(
     () =>
@@ -306,6 +314,34 @@ export function SwarmTaskOwnerLink({
     }
   };
 
+  if (!navigable) {
+    return (
+      <View
+        style={styles.btn}
+        testID={`swarm-task-owner-static-${task.taskId}`}
+      >
+        <Icon
+          name={crossWorkspace ? "GitBranch" : "User"}
+          size={11}
+          color={theme.colors.foregroundMuted}
+        />
+        <Text numberOfLines={1} ellipsizeMode="tail" style={styles.text}>
+          {ownerLabel}
+        </Text>
+        {ownerDisambiguator ? (
+          <Text numberOfLines={1} style={styles.disambiguatorTag}>
+            {ownerDisambiguator}
+          </Text>
+        ) : null}
+        {crossWorkspace ? (
+          <Text numberOfLines={1} style={styles.crossTag}>
+            {t("panel.ownerExternalWorkspaceBadge")}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
   return (
     <Pressable
       accessibilityRole="button"
@@ -316,7 +352,7 @@ export function SwarmTaskOwnerLink({
       <Icon
         name={crossWorkspace ? "GitBranch" : "ExternalLink"}
         size={11}
-        color={navigable ? theme.colors.accent : theme.colors.foregroundMuted}
+        color={theme.colors.accent}
       />
       <Text numberOfLines={1} ellipsizeMode="tail" style={styles.text}>
         {ownerLabel}

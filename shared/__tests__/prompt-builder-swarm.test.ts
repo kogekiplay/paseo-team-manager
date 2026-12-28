@@ -24,7 +24,9 @@ test("omitted, disabled and expired Swarm keep the v0.19.1 Commander and backend
   assert.equal(sha256(base), "0b9fd6354278a11ae0f5bc33b29d76ec9e26ab40bfb91adcba719357714f9820");
   for (const swarmMode of [
     resolveSwarmModeState({ ...opened, enabled: false, maxDepth: 1 }, nowMs),
+    resolveSwarmModeState({ ...opened, enabled: false, enforceSwarmDispatch: false }, nowMs),
     resolveSwarmModeState(opened, opened.expiresAt!),
+    resolveSwarmModeState({ ...opened, enforceSwarmDispatch: false }, opened.expiresAt!),
   ]) {
     assert.equal(formatSwarmCollabGuidance(swarmMode), "");
     assert.equal(buildCommanderPrompt({ ...commander, swarmMode }), base);
@@ -58,24 +60,25 @@ test("explicitly disabled Swarm preserves the fullstack and modeling prompt bund
   }
 });
 
-test("Commander appends one bounded collaboration line after the original Swarm banner at either depth", () => {
-  for (const maxDepth of [1, 2] as const) {
-    const swarmMode = resolveSwarmModeState({ ...opened, maxDepth }, nowMs);
-    const banner = formatSwarmModeInstructions(swarmMode);
-    const guidance = formatSwarmCollabGuidance(swarmMode);
-    const prompt = buildCommanderPrompt({ ...commander, swarmMode, enableFreefallMcp: true });
-    const section = prompt.slice(prompt.indexOf("### Swarm"), prompt.indexOf("### 桌面操作")).trimEnd();
-    assert.deepEqual(section.split("\n"), ["### Swarm 并行模式", banner, guidance]);
-    assert.ok(("### Swarm 并行模式\n" + banner).length <= 240);
-    assert.ok(guidance.length <= 140);
-    assert.match(guidance, /优先用team_swarm_plan.*原子预留.*服务端直派后勿重复创建或订阅.*仅按非空dispatches手动执行/);
-    assert.match(guidance, /team_swarm_board同步任务\/契约\/定向推送，免回执/);
-    assert.doesNotMatch(prompt, /复用先subscribe_agent/);
-    if (maxDepth === 2) {
-      assert.match(guidance, /allowLeadSpawn.*Lead直派≤3个Helper.*两级共享Root总池/);
-    } else {
-      assert.match(guidance, /仅指挥直属派发.*禁Lead再派发/);
-      assert.doesNotMatch(guidance, /allowLeadSpawn|Helper/);
+test("Commander appends one bounded collaboration line for each dispatch policy and depth", () => {
+  for (const [enforceSwarmDispatch, prefix] of [
+    [true, "新建一律用team_swarm_plan原子预留(禁直接create_agent)，直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board协同。"],
+    [false, "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board同步任务/契约/定向推送，免回执。"],
+  ] as const) {
+    for (const [maxDepth, suffix] of [
+      [1, "仅指挥直属派发，禁Lead再派发。"],
+      [2, "开启allowLeadSpawn后Lead直派≤3个Helper，两级共享Root总池。"],
+    ] as const) {
+      const swarmMode = resolveSwarmModeState({ ...opened, maxDepth, enforceSwarmDispatch }, nowMs);
+      const banner = formatSwarmModeInstructions(swarmMode);
+      const guidance = formatSwarmCollabGuidance(swarmMode);
+      const prompt = buildCommanderPrompt({ ...commander, swarmMode, enableFreefallMcp: true });
+      const section = prompt.slice(prompt.indexOf("### Swarm"), prompt.indexOf("### 桌面操作")).trimEnd();
+      assert.deepEqual(section.split("\n"), ["### Swarm 并行模式", banner, guidance]);
+      assert.ok(("### Swarm 并行模式\n" + banner).length <= 240);
+      assert.equal(guidance, prefix + suffix);
+      assert.ok(guidance.length <= 140, "collaboration line grew to " + guidance.length);
+      assert.doesNotMatch(prompt, /复用先subscribe_agent/);
     }
   }
 });

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   extractRoleIdFromTitle, findMatchingExcludedDirectory, findMemberByRole, isSubagentLabels,
-  normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId, resolveWorkspaceOverride,
+  normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSessionIdentity, resolveSubagentRoleId, resolveWorkspaceOverride,
 } from "../policy.ts";
 import {
   applySessionMemberOverridesToPreset, computeMemberConfigFingerprint, computeTeamSyncFingerprint, createDefault3dModelingPreset, createDefaultPresets,
@@ -664,6 +664,29 @@ test("readLabelValue does not match asymmetric quotes or alter internal key char
   const key = LABEL_KEYS.role;
   assert.equal(readLabelValue({ [`"${key}'`]: "advisor", [`"${key}`]: "advisor", [`${key}'`]: "advisor" }, key), null);
   assert.equal(readLabelValue({ [key.replace(".", ".'")]: "advisor" }, key), null);
+});
+
+test("quoted session metadata uses the same identity and policy precedence as canonical keys", () => {
+  const metadata = {
+    "'paseo-team-manager.kind'": " Commander ", '"paseo-team-manager.enabled"': true,
+    "'paseo-team-manager.presetId'": modelingPreset.id,
+  };
+  const child = { parentAgentId: "root", metadata };
+  assert.partialDeepStrictEqual(resolveSessionIdentity(child), { kind: "nested-commander", commanderSource: "metadata" });
+  assert.partialDeepStrictEqual(resolveSessionIdentity({ ...child, metadata: {
+    ...metadata, [METADATA_KEYS.roleId]: " ", '"paseo-team-manager.role"': " Backend ",
+  } }), {
+    kind: "conflict", conflictReason: "role-and-commander-conflict", roleId: "backend", roleSource: "metadata",
+    isCommander: false,
+  });
+  const settings = parseTeamSettings({ workspaceOverrides: { off: { enabled: false } } });
+  const scope = { ...child, settings, workspaceId: "off" };
+  assert.partialDeepStrictEqual(resolveEffectiveTeamConfig(scope), {
+    enabled: true, source: "agent-metadata", presetId: modelingPreset.id,
+  });
+  assert.equal(resolveEffectiveTeamConfig({
+    ...scope, metadata: { ...metadata, [METADATA_KEYS.teamEnabled]: false },
+  }).enabled, false);
 });
 
 test("only parent labels identify children and role resolution prefers explicit values", () => {

@@ -1,0 +1,1239 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import ts from "typescript";
+import { defineTranslations } from "@getpaseo/plugin/client";
+import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
+import type {
+  SwarmDashboardGraphEdge,
+  SwarmDashboardMember,
+  SwarmDashboardProjectionV1,
+  WorkspaceSwarmBoardSummary,
+  WorkspaceSwarmMessageSummary,
+  WorkspaceSwarmTaskSummary,
+} from "../../shared/contracts.ts";
+import * as swarmBoardModel from "../swarm-board-model.ts";
+import { buildSwarmDashboardAgentDisplayPartsMap } from "../swarm-dashboard-model.ts";
+import * as swarmGraphModel from "../swarm-graph-model.ts";
+import * as swarmMembersModel from "../swarm-members-model.ts";
+import type * as SwarmGraphModule from "../swarm-graph.tsx";
+
+const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
+const EM_DASH = "\u2014";
+
+interface RenderedNode {
+  readonly type: string;
+  readonly props: Record<string, unknown>;
+  readonly children: readonly RenderedChild[];
+}
+
+type RenderedChild = RenderedNode | string | number | boolean | null | undefined;
+
+interface MockHookHarness {
+  render<P>(component: (props: P) => unknown, props: P): RenderedNode;
+  setLocale(nextLocale: string): void;
+  reset(): void;
+}
+
+function createGraphTestEnvironment() {
+  let activeLocale = "en";
+  const enRaw = JSON.parse(
+    fs.readFileSync(
+      path.join(REPO_ROOT, "client", "locales", "swarm.en.json"),
+      "utf8",
+    ),
+  ) as Record<string, never>;
+  const zhRaw = JSON.parse(
+    fs.readFileSync(
+      path.join(REPO_ROOT, "client", "locales", "swarm.zh-CN.json"),
+      "utf8",
+    ),
+  ) as Record<string, never>;
+  const swarmMessages = defineTranslations({
+    resources: {
+      en: enRaw,
+      "zh-CN": zhRaw,
+    },
+  });
+  const listeners = new Set<() => void>();
+  const runtime = new PluginTranslationRuntime({
+    getLocale: () => activeLocale,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  });
+
+  const states: unknown[] = [];
+  const memos: Array<{ deps: readonly unknown[]; value: unknown }> = [];
+  const refs: Array<{ current: unknown }> = [];
+  let stateCursor = 0;
+  let memoCursor = 0;
+  let refCursor = 0;
+
+  function depsEqual(
+    prev: readonly unknown[] | undefined,
+    next: readonly unknown[],
+  ): boolean {
+    if (!prev || prev.length !== next.length) return false;
+    for (let i = 0; i < next.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return false;
+    }
+    return true;
+  }
+
+  function normalizeChildren(input: unknown): RenderedChild[] {
+    if (input === null || input === undefined || typeof input === "boolean") {
+      return [];
+    }
+    if (Array.isArray(input)) {
+      const out: RenderedChild[] = [];
+      for (const item of input) {
+        out.push(...normalizeChildren(item));
+      }
+      return out;
+    }
+    return [input as RenderedChild];
+  }
+
+  function createElementNode(
+    type: unknown,
+    props: Record<string, unknown> | null,
+  ): RenderedChild {
+    const safeProps = props ?? {};
+    if (type === FragmentSymbol) {
+      return {
+        type: "Fragment",
+        props: {},
+        children: normalizeChildren(safeProps.children),
+      };
+    }
+    if (typeof type === "function") {
+      return (type as (p: Record<string, unknown>) => RenderedChild)(safeProps);
+    }
+    const { children, ...restProps } = safeProps;
+    return {
+      type: String(type),
+      props: restProps,
+      children: normalizeChildren(children),
+    };
+  }
+
+  const FragmentSymbol = Symbol("Fragment");
+
+  const mockReact = {
+    Fragment: FragmentSymbol,
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const idx = stateCursor++;
+      if (!(idx in states)) {
+        states[idx] =
+          typeof initial === "function" ? (initial as () => T)() : initial;
+      }
+      const setState = (next: T | ((prev: T) => T)) => {
+        const prev = states[idx] as T;
+        states[idx] =
+          typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+      };
+      return [states[idx] as T, setState];
+    },
+    useMemo<T>(factory: () => T, deps: readonly unknown[]): T {
+      const idx = memoCursor++;
+      const prev = memos[idx];
+      if (prev && depsEqual(prev.deps, deps)) {
+        return prev.value as T;
+      }
+      const value = factory();
+      memos[idx] = { deps, value };
+      return value;
+    },
+    useCallback<T extends (...args: never[]) => unknown>(
+      fn: T,
+      deps: readonly unknown[],
+    ): T {
+      return mockReact.useMemo(() => fn, deps);
+    },
+    useRef<T>(initial: T): { current: T } {
+      const idx = refCursor++;
+      if (!refs[idx]) {
+        refs[idx] = { current: initial };
+      }
+      return refs[idx] as { current: T };
+    },
+  };
+
+  const mockJsxRuntime = {
+    Fragment: FragmentSymbol,
+    jsx: createElementNode,
+    jsxs: createElementNode,
+  };
+
+  const mockReactNative = {
+    View: "View",
+    Text: "Text",
+    Pressable: "Pressable",
+    StyleSheet: {
+      create<T extends Record<string, unknown>>(styles: T): T {
+        return styles;
+      },
+    },
+  };
+
+  const mockPaseoClient = {
+    useTranslation(messages: typeof swarmMessages) {
+      return {
+        locale: activeLocale,
+        t: (key: string, ...args: unknown[]) =>
+          runtime.resolve(
+            (
+              messages.message as (
+                k: string,
+                ...a: unknown[]
+              ) => ReturnType<typeof messages.message>
+            )(key, ...args),
+            activeLocale,
+          ),
+      };
+    },
+  };
+
+  const mockPaseoUi = {
+    Icon: "Icon",
+    ScrollView: "ScrollView",
+  };
+
+  const src = fs.readFileSync(
+    path.join(REPO_ROOT, "client", "swarm-graph.tsx"),
+    "utf8",
+  );
+  const transpiled = ts.transpileModule(src, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  });
+
+  const nodeRequire = createRequire(import.meta.url);
+  const customRequire = (specifier: string): unknown => {
+    switch (specifier) {
+      case "react":
+        return mockReact;
+      case "react/jsx-runtime":
+        return mockJsxRuntime;
+      case "react-native":
+        return mockReactNative;
+      case "@getpaseo/plugin/client":
+        return mockPaseoClient;
+      case "@getpaseo/plugin/client/ui":
+        return mockPaseoUi;
+      case "./swarm-board-model.ts":
+        return swarmBoardModel;
+      case "./swarm-graph-model.ts":
+        return swarmGraphModel;
+      case "./swarm-members-model.ts":
+        return swarmMembersModel;
+      case "./swarm-translations.ts":
+        return { swarmMessages };
+      default:
+        return nodeRequire(specifier);
+    }
+  };
+
+  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
+  const runner = new Function("require", "module", "exports", transpiled.outputText);
+  runner(customRequire, moduleObj, moduleObj.exports);
+
+  const harness: MockHookHarness = {
+    render(component, props) {
+      stateCursor = 0;
+      memoCursor = 0;
+      refCursor = 0;
+      const rendered = component(props);
+      assert.ok(
+        rendered && typeof rendered === "object",
+        "Expected rendered root node",
+      );
+      return rendered as RenderedNode;
+    },
+    setLocale(nextLocale) {
+      activeLocale = nextLocale;
+    },
+    reset() {
+      states.length = 0;
+      memos.length = 0;
+      refs.length = 0;
+      stateCursor = 0;
+      memoCursor = 0;
+      refCursor = 0;
+    },
+  };
+
+  return {
+    mod: moduleObj.exports as unknown as typeof SwarmGraphModule,
+    harness,
+  };
+}
+
+function isRenderedNode(value: RenderedChild): value is RenderedNode {
+  return typeof value === "object" && value !== null && "type" in value;
+}
+
+function findAll(
+  root: RenderedNode,
+  predicate: (node: RenderedNode) => boolean,
+): RenderedNode[] {
+  const result: RenderedNode[] = [];
+  const visit = (node: RenderedNode) => {
+    if (predicate(node)) {
+      result.push(node);
+    }
+    for (const child of node.children) {
+      if (isRenderedNode(child)) {
+        visit(child);
+      }
+    }
+  };
+  visit(root);
+  return result;
+}
+
+function findByTestId(root: RenderedNode, testId: string): RenderedNode | null {
+  return (
+    findAll(root, (node) => node.props.testID === testId)[0] ?? null
+  );
+}
+
+function collectText(node: RenderedChild): string {
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+  if (!isRenderedNode(node)) return "";
+  return node.children.map((child) => collectText(child)).join(" ");
+}
+
+function flattenStyle(style: unknown): Record<string, unknown> {
+  if (!style) return {};
+  if (Array.isArray(style)) {
+    return Object.assign({}, ...style.map((item) => flattenStyle(item)));
+  }
+  if (typeof style === "object") {
+    return style as Record<string, unknown>;
+  }
+  return {};
+}
+
+const TEST_THEME = {
+  colors: {
+    surface0: "#0b0f14",
+    surface1: "#141a22",
+    surface2: "#1d2530",
+    border: "#2a3442",
+    foreground: "#eef2f6",
+    foregroundMuted: "#95a3b3",
+    accent: "#4da3ff",
+    accentForeground: "#ffffff",
+    statusSuccess: "#34d399",
+    statusWarning: "#fbbf24",
+    statusDanger: "#f87171",
+  },
+} as const;
+
+function makeMember(
+  overrides: Partial<SwarmDashboardMember> & { agentId: string },
+): SwarmDashboardMember {
+  return {
+    roleId: "backend",
+    roleKind: "worker",
+    parentAgentId: "cmd-1",
+    taskId: null,
+    status: "running",
+    pendingWakeup: false,
+    agentWorkspaceId: "ws-main",
+    navigable: true,
+    ...overrides,
+  };
+}
+
+function makeTask(
+  overrides: Partial<WorkspaceSwarmTaskSummary> & { taskId: string },
+): WorkspaceSwarmTaskSummary {
+  return {
+    parentTaskId: null,
+    roleId: "backend",
+    title: overrides.taskId,
+    status: "in_progress",
+    ownerAgentId: null,
+    ownerRoleId: null,
+    dependsOn: [],
+    isolation: "inherit",
+    workspaceId: null,
+    branchName: null,
+    allowLeadSpawn: false,
+    waitingOn: null,
+    integrationStatus: "none",
+    updatedAtMs: 1_700_000_000_000,
+    version: 1,
+    ...overrides,
+  };
+}
+
+function makeBoard(
+  tasks: readonly WorkspaceSwarmTaskSummary[] = [],
+  recentMessages: readonly WorkspaceSwarmMessageSummary[] = [],
+): WorkspaceSwarmBoardSummary {
+  return {
+    runId: "run-1",
+    generation: 1,
+    status: "active",
+    revision: 25,
+    eventSeq: 25,
+    maxDepth: 2,
+    authoritativeCapacity: {
+      totalCap: 8,
+      totalRunning: 2,
+      totalStandby: 1,
+      totalReserved: 0,
+      totalPendingWakeup: 0,
+      totalAvailableSlots: 5,
+      capacityKnown: true,
+      overSubscribedBy: 0,
+      byRole: {},
+    },
+    counts: {
+      total: tasks.length,
+      pending: 0,
+      claimed: 0,
+      inProgress: tasks.length,
+      blocked: 0,
+      done: 0,
+      failed: 0,
+      cancelled: 0,
+    },
+    tasks: [...tasks],
+    recentMessages: [...recentMessages],
+    watchdog: {
+      evaluatedAtMs: 1_700_000_000_000,
+      warnings: [],
+      warningCount: 0,
+      errorCount: 0,
+      nextDeadlineMs: null,
+      bottleneckReason: "none",
+      recommendedAction: "none",
+    },
+  };
+}
+
+function makeProjection(
+  overrides: Partial<SwarmDashboardProjectionV1> = {},
+): SwarmDashboardProjectionV1 {
+  const members: SwarmDashboardMember[] = overrides.members
+    ? [...overrides.members]
+    : [
+        makeMember({
+          agentId: "cmd-1",
+          roleId: null,
+          roleKind: "commander",
+          parentAgentId: null,
+          taskId: null,
+          status: "running",
+        }),
+        makeMember({
+          agentId: "lead-1",
+          roleId: "backend",
+          roleKind: "lead",
+          parentAgentId: "cmd-1",
+          taskId: "t-api",
+          status: "running",
+        }),
+        makeMember({
+          agentId: "helper-1",
+          roleId: "qa",
+          roleKind: "helper",
+          parentAgentId: "lead-1",
+          taskId: "t-qa",
+          status: "idle",
+          agentWorkspaceId: "ws-other",
+          navigable: true,
+        }),
+        makeMember({
+          agentId: "worker-1",
+          roleId: "frontend",
+          roleKind: "worker",
+          parentAgentId: "cmd-1",
+          taskId: "t-ui",
+          status: "running",
+          navigable: false,
+        }),
+      ];
+
+  const defaultEdges: SwarmDashboardGraphEdge[] = [
+    { fromAgentId: "cmd-1", toAgentId: "lead-1", count: 5, lastRevision: 20 },
+    { fromAgentId: "lead-1", toAgentId: "helper-1", count: 3, lastRevision: 22 },
+    { fromAgentId: "helper-1", toAgentId: "lead-1", count: 1, lastRevision: 23 },
+    { fromAgentId: "lead-1", toAgentId: "worker-1", count: 4, lastRevision: 25 },
+    { fromAgentId: "cmd-1", toAgentId: "worker-1", count: 1, lastRevision: 18 },
+  ];
+
+  return {
+    version: 1,
+    rootCommanderId: "cmd-1",
+    runId: "run-1",
+    generation: 1,
+    revision: 25,
+    members,
+    otherAgents: [],
+    messageRoutes: [],
+    graph: {
+      edges: defaultEdges,
+      rootAnnouncementCount: 4,
+      retainedMessageCount: 25,
+      evictedThroughRevision: 0,
+      edgesTruncated: false,
+    },
+    membersTotal: members.length,
+    otherAgentsTotal: 0,
+    truncated: false,
+    directoryComplete: true,
+    ...overrides,
+  };
+}
+
+describe("SwarmGraph UI component & pure view-model (v0.20.0 Wave 3A)", () => {
+  it("renders empty state cleanly for an empty run without crashing", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const emptyProjection = makeProjection({
+      runId: null,
+      members: [],
+      membersTotal: 0,
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: emptyProjection,
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+    });
+
+    const emptyCard = findByTestId(tree, "swarm-graph-empty");
+    assert.ok(emptyCard, "Empty run should render swarm-graph-empty");
+    assert.match(collectText(emptyCard), /No graph relationships yet/);
+    assert.equal(findByTestId(tree, "swarm-graph-canvas"), null);
+  });
+
+  it("renders inline empty-edges prompt when members exist but no directed edges exist yet", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const projection = makeProjection({
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: projection,
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+    });
+
+    assert.ok(findByTestId(tree, "swarm-graph-empty-edges"));
+    assert.ok(findByTestId(tree, "swarm-graph-canvas"));
+    assert.ok(findByTestId(tree, "swarm-graph-node-cmd-1"));
+  });
+
+  it("enforces RN layer ordering, pointerEvents='none' overlays, nestedScrollEnabled, and removeClippedSubviews=false", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const projection = makeProjection();
+    const displayMap = buildSwarmDashboardAgentDisplayPartsMap(
+      makeBoard(),
+      [],
+      new Map([
+        ["cmd-1", "Commander"],
+        ["lead-1", "Backend"],
+        ["helper-1", "Backend"],
+        ["worker-1", "Frontend"],
+      ]),
+    );
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: projection,
+      agentDisplayMap: displayMap,
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+    });
+
+    const vScroll = findByTestId(tree, "swarm-graph-vertical-scroll");
+    const hScroll = findByTestId(tree, "swarm-graph-horizontal-scroll");
+    const canvas = findByTestId(tree, "swarm-graph-canvas");
+    assert.ok(vScroll && hScroll && canvas);
+
+    assert.equal(vScroll.props.nestedScrollEnabled, true);
+    assert.equal(vScroll.props.removeClippedSubviews, false);
+    assert.equal(hScroll.props.horizontal, true);
+    assert.equal(hScroll.props.nestedScrollEnabled, true);
+    assert.equal(hScroll.props.removeClippedSubviews, false);
+    assert.equal(canvas.props.removeClippedSubviews, false);
+
+    const canvasStyle = flattenStyle(canvas.props.style);
+    assert.equal(typeof canvasStyle.width, "number");
+    assert.equal(typeof canvasStyle.height, "number");
+    assert.ok((canvasStyle.width as number) > 0);
+    assert.ok((canvasStyle.height as number) > 0);
+
+    const layerIds = canvas.children
+      .filter(isRenderedNode)
+      .map((child) => child.props.testID);
+    assert.deepEqual(layerIds, [
+      "swarm-graph-lines-layer",
+      "swarm-graph-arrows-layer",
+      "swarm-graph-badges-layer",
+      "swarm-graph-nodes-layer",
+    ]);
+
+    const linesLayer = findByTestId(tree, "swarm-graph-lines-layer")!;
+    const arrowsLayer = findByTestId(tree, "swarm-graph-arrows-layer")!;
+    const badgesLayer = findByTestId(tree, "swarm-graph-badges-layer")!;
+    assert.equal(linesLayer.props.pointerEvents, "none");
+    assert.equal(arrowsLayer.props.pointerEvents, "none");
+    assert.equal(badgesLayer.props.pointerEvents, "none");
+
+    // Verify disambiguated labels + accessibilityLabel on colliding names ("Backend")
+    const leadNode = findByTestId(tree, "swarm-graph-node-lead-1")!;
+    const helperNode = findByTestId(tree, "swarm-graph-node-helper-1")!;
+    const leadDisambiguator = displayMap.get("lead-1")?.disambiguator;
+    const helperDisambiguator = displayMap.get("helper-1")?.disambiguator;
+    assert.ok(leadDisambiguator, "Colliding lead name should have disambiguator");
+    assert.ok(helperDisambiguator, "Colliding helper name should have disambiguator");
+    assert.notEqual(leadDisambiguator, helperDisambiguator);
+    assert.match(collectText(leadNode), /Backend/);
+    assert.ok(collectText(leadNode).includes(leadDisambiguator));
+    assert.ok(collectText(helperNode).includes(helperDisambiguator));
+    assert.equal(typeof leadNode.props.accessibilityLabel, "string");
+    assert.match(String(leadNode.props.accessibilityLabel), /Backend/);
+  });
+
+  it("toggles node focus/unfocus, updates transitive mode, and keeps node coordinates strictly stable on focus, rename, and status change", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const tasks = [
+      makeTask({ taskId: "t-api", ownerAgentId: "lead-1" }),
+      makeTask({ taskId: "t-qa", ownerAgentId: "helper-1" }),
+      makeTask({ taskId: "t-ui", ownerAgentId: "worker-1" }),
+    ];
+    const baseProjection = makeProjection();
+    const displayMapA = buildSwarmDashboardAgentDisplayPartsMap(
+      makeBoard(tasks),
+      [],
+      new Map([
+        ["cmd-1", "Alpha Commander"],
+        ["lead-1", "API Lead"],
+        ["helper-1", "QA Helper"],
+        ["worker-1", "UI Worker"],
+      ]),
+    );
+
+    const focusChanges: Array<string | null> = [];
+    const baseProps = {
+      dashboard: baseProjection,
+      tasks,
+      agentDisplayMap: displayMapA,
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+      onFocusAgentChange: (id: string | null) => focusChanges.push(id),
+    };
+
+    const getCoords = (tree: RenderedNode) => {
+      const map: Record<string, { left: unknown; top: unknown; width: unknown; height: unknown }> = {};
+      for (const id of ["cmd-1", "lead-1", "helper-1", "worker-1"]) {
+        const node = findByTestId(tree, `swarm-graph-node-${id}`)!;
+        const st = flattenStyle(node.props.style);
+        map[id] = { left: st.left, top: st.top, width: st.width, height: st.height };
+      }
+      return map;
+    };
+
+    const tree1 = harness.render(mod.SwarmGraph, baseProps);
+    const coordsInitial = getCoords(tree1);
+    assert.equal(findByTestId(tree1, "swarm-graph-detail"), null);
+
+    // Click lead-1 to focus
+    const leadPressable = findByTestId(tree1, "swarm-graph-node-lead-1")!;
+    (leadPressable.props.onPress as () => void)();
+
+    const treeFocused = harness.render(mod.SwarmGraph, baseProps);
+    assert.deepEqual(focusChanges, ["lead-1"]);
+    assert.ok(findByTestId(treeFocused, "swarm-graph-detail"));
+    assert.ok(findByTestId(treeFocused, "swarm-graph-focus-banner"));
+    assert.deepEqual(
+      getCoords(treeFocused),
+      coordsInitial,
+      "Focusing a node must never shift coordinates",
+    );
+
+    // Switch to transitive mode
+    const transitiveBtn = findByTestId(
+      treeFocused,
+      "swarm-graph-focus-mode-transitive",
+    )!;
+    (transitiveBtn.props.onPress as () => void)();
+    const treeTransitive = harness.render(mod.SwarmGraph, baseProps);
+    assert.deepEqual(
+      getCoords(treeTransitive),
+      coordsInitial,
+      "Switching focus mode must never shift coordinates",
+    );
+
+    // Rename members + mutate runtime status -> coordinates stay identical
+    const displayMapRenamed = buildSwarmDashboardAgentDisplayPartsMap(
+      makeBoard(tasks),
+      [],
+      new Map([
+        ["cmd-1", "Renamed Root Commander Super Long Title"],
+        ["lead-1", "Renamed API Lead"],
+        ["helper-1", "Renamed QA Helper"],
+        ["worker-1", "Renamed UI Worker"],
+      ]),
+    );
+    const statusUpdatedProjection = makeProjection({
+      members: baseProjection.members.map((m) =>
+        m.agentId === "helper-1"
+          ? { ...m, status: "running" as const, pendingWakeup: true }
+          : m.agentId === "lead-1"
+            ? { ...m, status: "error" as const }
+            : m,
+      ),
+    });
+
+    const treeRenamed = harness.render(mod.SwarmGraph, {
+      ...baseProps,
+      dashboard: statusUpdatedProjection,
+      agentDisplayMap: displayMapRenamed,
+    });
+    assert.deepEqual(
+      getCoords(treeRenamed),
+      coordsInitial,
+      "Renaming titles or updating runtime statuses must never shift coordinates",
+    );
+    assert.match(
+      collectText(findByTestId(treeRenamed, "swarm-graph-node-lead-1")!),
+      /Renamed API Lead/,
+    );
+
+    // Tap lead-1 again to unfocus
+    (findByTestId(treeRenamed, "swarm-graph-node-lead-1")!.props.onPress as () => void)();
+    const treeUnfocused = harness.render(mod.SwarmGraph, {
+      ...baseProps,
+      dashboard: statusUpdatedProjection,
+      agentDisplayMap: displayMapRenamed,
+    });
+    assert.deepEqual(focusChanges, ["lead-1", null]);
+    assert.equal(findByTestId(treeUnfocused, "swarm-graph-detail"), null);
+  });
+
+  it("switches relation filters (all / high_frequency / direct) and active-only filter", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const projection = makeProjection();
+    const props = {
+      dashboard: projection,
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+    };
+
+    // All: 5 edges
+    const treeAll = harness.render(mod.SwarmGraph, props);
+    const linesAll = findAll(
+      findByTestId(treeAll, "swarm-graph-lines-layer")!,
+      (n) => typeof n.props.testID === "string" && n.props.testID.startsWith("swarm-graph-line-"),
+    );
+    assert.equal(linesAll.length, 5);
+
+    // High frequency (>=2): cmd-1->lead-1 (5), lead-1->helper-1 (3), lead-1->worker-1 (4) = 3 edges
+    (findByTestId(treeAll, "swarm-graph-filter-relation-high-frequency")!.props.onPress as () => void)();
+    const treeHigh = harness.render(mod.SwarmGraph, props);
+    const linesHigh = findAll(
+      findByTestId(treeHigh, "swarm-graph-lines-layer")!,
+      (n) => typeof n.props.testID === "string" && n.props.testID.startsWith("swarm-graph-line-"),
+    );
+    assert.equal(linesHigh.length, 3);
+
+    // Direct links only: drops cross-branch lead-1->worker-1, keeps 4 direct parent/root links
+    (findByTestId(treeHigh, "swarm-graph-filter-relation-direct")!.props.onPress as () => void)();
+    const treeDirect = harness.render(mod.SwarmGraph, props);
+    const directLineIds = findAll(
+      findByTestId(treeDirect, "swarm-graph-lines-layer")!,
+      (n) => typeof n.props.testID === "string" && n.props.testID.startsWith("swarm-graph-line-"),
+    ).map((n) => n.props.testID);
+    assert.equal(directLineIds.includes("swarm-graph-line-lead-1->worker-1"), false);
+    assert.equal(directLineIds.length, 4);
+
+    // Active only hides idle helper-1
+    (findByTestId(treeDirect, "swarm-graph-filter-active-only")!.props.onPress as () => void)();
+    const treeActive = harness.render(mod.SwarmGraph, props);
+    assert.equal(findByTestId(treeActive, "swarm-graph-node-helper-1"), null);
+    assert.ok(findByTestId(treeActive, "swarm-graph-node-lead-1"));
+  });
+
+  it("displays budget-collapsed edges notice and server truncation notice on dense graphs", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    // 10 nodes -> density tier 1-10 has maxVisibleEdges = 36. Create 45 directed edges -> 9 collapsed!
+    const members: SwarmDashboardMember[] = [
+      makeMember({
+        agentId: "cmd-1",
+        roleId: null,
+        roleKind: "commander",
+        parentAgentId: null,
+      }),
+    ];
+    for (let i = 1; i <= 9; i += 1) {
+      members.push(
+        makeMember({
+          agentId: `w-${i}`,
+          roleId: "backend",
+          roleKind: "worker",
+          parentAgentId: "cmd-1",
+        }),
+      );
+    }
+
+    const edges: SwarmDashboardGraphEdge[] = [];
+    for (let i = 0; i < members.length; i += 1) {
+      for (let j = i + 1; j < members.length; j += 1) {
+        edges.push({
+          fromAgentId: members[i]!.agentId,
+          toAgentId: members[j]!.agentId,
+          count: (i + j) % 5 + 1,
+          lastRevision: i * 10 + j,
+        });
+      }
+    }
+    assert.equal(edges.length, 45);
+
+    const denseProjection = makeProjection({
+      members,
+      membersTotal: members.length,
+      graph: {
+        edges,
+        rootAnnouncementCount: 2,
+        retainedMessageCount: 256,
+        evictedThroughRevision: 40,
+        edgesTruncated: true,
+      },
+    });
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: denseProjection,
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+    });
+
+    const budgetNotice = findByTestId(tree, "swarm-graph-budget-collapsed-notice");
+    assert.ok(budgetNotice, "Dense graph must show collapsed edge budget notice");
+    assert.match(collectText(budgetNotice), /9 additional edges collapsed/);
+
+    const truncatedNotice = findByTestId(
+      tree,
+      "swarm-graph-server-truncated-notice",
+    );
+    assert.ok(truncatedNotice, "Server edge limit notice must render");
+
+    const renderedLines = findAll(
+      findByTestId(tree, "swarm-graph-lines-layer")!,
+      (n) => typeof n.props.testID === "string" && n.props.testID.startsWith("swarm-graph-line-"),
+    );
+    assert.equal(renderedLines.length, 36);
+  });
+
+  it("renders @all commander announcement pill, toggles explanation card, and fires Board announcement filter callback", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    let announcementFilterClicked = 0;
+    const props = {
+      dashboard: makeProjection(),
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+      onFilterBoardAnnouncements: () => {
+        announcementFilterClicked += 1;
+      },
+    };
+
+    const tree1 = harness.render(mod.SwarmGraph, props);
+    const pill = findByTestId(tree1, "swarm-graph-announcement-pill");
+    assert.ok(pill);
+    assert.match(collectText(pill), /@all 4/);
+    assert.equal(findByTestId(tree1, "swarm-graph-announcement-explain"), null);
+
+    // Click pill to open explanation card
+    (pill.props.onPress as () => void)();
+    const tree2 = harness.render(mod.SwarmGraph, props);
+    const explain = findByTestId(tree2, "swarm-graph-announcement-explain");
+    assert.ok(explain);
+    assert.match(collectText(explain), /Commander Global Announcements/);
+
+    const filterAction = findByTestId(
+      tree2,
+      "swarm-graph-announcement-filter-action",
+    );
+    assert.ok(filterAction);
+    (filterAction.props.onPress as () => void)();
+    assert.equal(announcementFilterClicked, 1);
+  });
+
+  it("degrades cleanly on legacy servers using recentMessages and shows legacy notice", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const recentMessages: WorkspaceSwarmMessageSummary[] = [
+      {
+        messageId: "message-10",
+        kind: "finding",
+        fromAgentId: "cmd-1",
+        fromRoleId: "commander",
+        toAgentId: null,
+        toRoleId: null,
+        toTaskId: null,
+        taskId: null,
+        body: "Global kickoff",
+        createdAtMs: 1_700_000_001_000,
+      },
+      {
+        messageId: "message-11",
+        kind: "mention",
+        fromAgentId: "cmd-1",
+        fromRoleId: "commander",
+        toAgentId: "worker-legacy",
+        toRoleId: "frontend",
+        toTaskId: "t-1",
+        taskId: null,
+        body: "Build graph",
+        createdAtMs: 1_700_000_002_000,
+      },
+      {
+        messageId: "message-12",
+        kind: "evidence",
+        fromAgentId: "worker-legacy",
+        fromRoleId: "frontend",
+        toAgentId: "cmd-1",
+        toRoleId: null,
+        toTaskId: null,
+        taskId: "t-1",
+        body: "Done",
+        createdAtMs: 1_700_000_003_000,
+      },
+    ];
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: null,
+      recentMessages,
+      rootCommanderId: "cmd-1",
+      currentWorkspaceId: "ws-main",
+      isLegacyServer: true,
+      theme: TEST_THEME,
+    });
+
+    const legacyNotice = findByTestId(tree, "swarm-graph-legacy-degraded-notice");
+    assert.ok(legacyNotice, "Legacy server must display degraded scope notice");
+    assert.match(collectText(legacyNotice), /recent 50 messages/);
+
+    const announcementPill = findByTestId(tree, "swarm-graph-announcement-pill");
+    assert.ok(announcementPill);
+    assert.match(collectText(announcementPill), /@all 1/);
+
+    // Verify bidirectional legacy edges rendered
+    assert.ok(findByTestId(tree, "swarm-graph-line-cmd-1->worker-legacy"));
+    assert.ok(findByTestId(tree, "swarm-graph-line-worker-legacy->cmd-1"));
+  });
+
+  it("gates Open Session strictly on navigable=true and wires View Messages & Locate Task callbacks", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const openedAgents: string[] = [];
+    const filteredMembers: string[] = [];
+    const jumpedTasks: string[] = [];
+    const toasts: string[] = [];
+
+    const props = {
+      dashboard: makeProjection(),
+      tasks: [
+        makeTask({ taskId: "t-ui", ownerAgentId: "worker-1" }),
+        makeTask({ taskId: "t-qa", ownerAgentId: "helper-1" }),
+      ],
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+      onOpenAgent: (member: swarmMembersModel.SwarmMemberItem) =>
+        openedAgents.push(member.agentId),
+      onFilterBoardByMember: (agentId: string) => filteredMembers.push(agentId),
+      onJumpToTask: (taskId: string) => jumpedTasks.push(taskId),
+      onToast: (msg: string) => toasts.push(msg),
+    };
+
+    // 1. Focus worker-1 (navigable: false, taskId: "t-ui")
+    const tree1 = harness.render(mod.SwarmGraph, props);
+    (findByTestId(tree1, "swarm-graph-node-worker-1")!.props.onPress as () => void)();
+    const treeWorker = harness.render(mod.SwarmGraph, props);
+
+    const openDisabledBtn = findByTestId(
+      treeWorker,
+      "swarm-graph-detail-open-session",
+    )!;
+    assert.equal(openDisabledBtn.props.disabled, true);
+    assert.deepEqual(openDisabledBtn.props.accessibilityState, {
+      disabled: true,
+    });
+    assert.ok(
+      findByTestId(treeWorker, "swarm-graph-detail-not-navigable-hint"),
+    );
+
+    // Even forced invocation of onPress must NOT fire onOpenAgent when navigable is false
+    (openDisabledBtn.props.onPress as () => void)();
+    assert.deepEqual(openedAgents, []);
+    assert.equal(toasts.length, 1);
+
+    // View Messages & Locate Task still work
+    (findByTestId(treeWorker, "swarm-graph-detail-view-messages")!.props.onPress as () => void)();
+    (findByTestId(treeWorker, "swarm-graph-detail-locate-task")!.props.onPress as () => void)();
+    assert.deepEqual(filteredMembers, ["worker-1"]);
+    assert.deepEqual(jumpedTasks, ["t-ui"]);
+
+    // 2. Focus helper-1 (navigable: true, cross-workspace ws-other, taskId: "t-qa")
+    (findByTestId(treeWorker, "swarm-graph-node-helper-1")!.props.onPress as () => void)();
+    const treeHelper = harness.render(mod.SwarmGraph, props);
+
+    const openEnabledBtn = findByTestId(
+      treeHelper,
+      "swarm-graph-detail-open-session",
+    )!;
+    assert.equal(openEnabledBtn.props.disabled, false);
+    const crossWsHint = findByTestId(
+      treeHelper,
+      "swarm-graph-detail-cross-workspace-hint",
+    );
+    assert.ok(crossWsHint);
+    assert.match(collectText(crossWsHint), /ws-other/);
+
+    (openEnabledBtn.props.onPress as () => void)();
+    assert.deepEqual(openedAgents, ["helper-1"]);
+
+    // 3. Focus cmd-1 (no bound task -> Locate Task button omitted)
+    (findByTestId(treeHelper, "swarm-graph-node-cmd-1")!.props.onPress as () => void)();
+    const treeCmd = harness.render(mod.SwarmGraph, props);
+    assert.equal(findByTestId(treeCmd, "swarm-graph-detail-locate-task"), null);
+    // Without onViewMemberInMembers prop, View in Members button is omitted
+    assert.equal(findByTestId(treeCmd, "swarm-graph-detail-view-in-members"), null);
+  });
+
+  it("Wave 5B: renders View in Members button in focused detail card when onViewMemberInMembers is provided", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const viewedMembers: string[] = [];
+
+    const props = {
+      dashboard: makeProjection(),
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+      focusedAgentId: "worker-1",
+      onViewMemberInMembers: (agentId: string) => viewedMembers.push(agentId),
+    };
+
+    const treeEn = harness.render(mod.SwarmGraph, props);
+    const btnEn = findByTestId(treeEn, "swarm-graph-detail-view-in-members");
+    assert.ok(btnEn, "Expected View in Members button when focused + callback provided");
+    assert.equal(collectText(btnEn).trim(), "View in Members");
+    (btnEn.props.onPress as () => void)();
+    assert.deepEqual(viewedMembers, ["worker-1"]);
+
+    harness.setLocale("zh-CN");
+    const treeZh = harness.render(mod.SwarmGraph, { ...props, locale: "zh-CN" });
+    const btnZh = findByTestId(treeZh, "swarm-graph-detail-view-in-members");
+    assert.ok(btnZh);
+    assert.equal(collectText(btnZh).trim(), "在成员页查看");
+  });
+
+  it("R3-3-P2-1: matches Board announcement filter on legacy servers using shared isLegacySwarmAnnouncementMessage", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const recentMessages: WorkspaceSwarmMessageSummary[] = [
+      {
+        messageId: "message-10",
+        kind: "finding",
+        fromAgentId: "cmd-1",
+        fromRoleId: "commander",
+        toAgentId: null,
+        toRoleId: null,
+        toTaskId: null,
+        taskId: null,
+        body: "Global kickoff",
+        createdAtMs: 1_700_000_001_000,
+      },
+      {
+        messageId: "message-11",
+        kind: "contract",
+        fromAgentId: "cmd-1",
+        fromRoleId: "commander",
+        toAgentId: null,
+        toRoleId: null,
+        toTaskId: null,
+        taskId: null,
+        body: "Contract should not be counted as announcement",
+        createdAtMs: 1_700_000_002_000,
+      },
+      {
+        messageId: "message-12",
+        kind: "finding",
+        fromAgentId: "cmd-1",
+        fromRoleId: "commander",
+        toAgentId: null,
+        toRoleId: null,
+        toTaskId: null,
+        taskId: "t-1",
+        body: "Task-scoped commander message",
+        createdAtMs: 1_700_000_003_000,
+      },
+    ];
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: null,
+      recentMessages,
+      rootCommanderId: "cmd-1",
+      currentWorkspaceId: "ws-main",
+      isLegacyServer: true,
+      theme: TEST_THEME,
+    });
+
+    const announcementPill = findByTestId(tree, "swarm-graph-announcement-pill");
+    assert.ok(announcementPill);
+    assert.match(collectText(announcementPill), /@all 1/);
+
+    const boardIndex = swarmBoardModel.buildBoardMessageIndex(
+      recentMessages,
+      null,
+      [],
+      null,
+      "cmd-1",
+    );
+    const filteredAnnouncements = swarmBoardModel.filterBoardMessages(
+      boardIndex,
+      { scope: "announcement" },
+    );
+    assert.equal(filteredAnnouncements.matchedCount, 1);
+    assert.equal(filteredAnnouncements.items[0]?.messageId, "message-10");
+  });
+
+  it("R3-3-P2-2: hides View in Members on legacy servers (dashboard == null) while still showing task owner nodes, and shows it when v1 dashboard contains the member", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const legacyTasks = [
+      makeTask({
+        taskId: "t-legacy",
+        ownerAgentId: "worker-legacy",
+        ownerRoleId: "frontend",
+      }),
+    ];
+    const legacyBoard = makeBoard(legacyTasks, []);
+
+    const legacyTree = harness.render(mod.SwarmGraph, {
+      dashboard: null,
+      board: legacyBoard,
+      tasks: legacyTasks,
+      rootCommanderId: "cmd-1",
+      currentWorkspaceId: "ws-main",
+      isLegacyServer: true,
+      focusedAgentId: "worker-legacy",
+      onViewMemberInMembers: () => {},
+      theme: TEST_THEME,
+    });
+
+    // Legacy Graph still renders the task owner node and its detail card
+    assert.ok(findByTestId(legacyTree, "swarm-graph-node-worker-legacy"));
+    assert.ok(findByTestId(legacyTree, "swarm-graph-detail"));
+    // Members renders no rows when dashboard == null, so View in Members MUST be omitted
+    assert.equal(
+      findByTestId(legacyTree, "swarm-graph-detail-view-in-members"),
+      null,
+    );
+    assert.equal(
+      mod.canLocateGraphMemberInMembers(null, "worker-legacy"),
+      false,
+    );
+
+    // With v1 dashboard containing the node, View in Members renders normally
+    const projection = makeProjection();
+    assert.equal(
+      mod.canLocateGraphMemberInMembers(projection, "worker-1"),
+      true,
+    );
+    assert.equal(
+      mod.canLocateGraphMemberInMembers(projection, "non-existent-agent"),
+      false,
+    );
+    harness.reset();
+    const v1Tree = harness.render(mod.SwarmGraph, {
+      dashboard: projection,
+      currentWorkspaceId: "ws-main",
+      focusedAgentId: "worker-1",
+      onViewMemberInMembers: () => {},
+      theme: TEST_THEME,
+    });
+    assert.ok(findByTestId(v1Tree, "swarm-graph-detail-view-in-members"));
+  });
+
+  it("renders zh-CN localized strings cleanly without em-dashes", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    harness.setLocale("zh-CN");
+
+    const tree = harness.render(mod.SwarmGraph, {
+      dashboard: makeProjection(),
+      currentWorkspaceId: "ws-main",
+      theme: TEST_THEME,
+      locale: "zh-CN",
+    });
+
+    const toolbarText = collectText(findByTestId(tree, "swarm-graph-toolbar")!);
+    assert.match(toolbarText, /基于最近 25 条消息统计/);
+    assert.match(toolbarText, /仅看活跃/);
+    assert.match(toolbarText, /仅高频/);
+    assert.match(toolbarText, /仅直连/);
+  });
+
+  it("enforces static compliance: zero HTML/SVG/CSS, zero setInterval, and zero em-dash across graph files", () => {
+    const filesToCheck = [
+      path.join(REPO_ROOT, "client", "swarm-graph.tsx"),
+      path.join(REPO_ROOT, "client", "swarm-graph-model.ts"),
+      path.join(REPO_ROOT, "client", "__tests__", "swarm-graph.test.ts"),
+    ];
+
+    for (const filePath of filesToCheck) {
+      const content = fs.readFileSync(filePath, "utf8");
+      assert.equal(
+        content.includes(EM_DASH),
+        false,
+        `${path.relative(REPO_ROOT, filePath)} must not contain any em-dash`,
+      );
+    }
+
+    const graphTsx = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-graph.tsx"),
+      "utf8",
+    );
+    const forbiddenPatterns: ReadonlyArray<{ label: string; regex: RegExp }> = [
+      { label: "HTML/SVG tags", regex: /<(div|span|svg|path|line|circle|rect|canvas|button|section|header|footer|ul|li|p)\b/i },
+      { label: "className prop", regex: /\bclassName\s*=/ },
+      { label: "DOM globals", regex: /\b(document|window)\./ },
+      { label: "setInterval", regex: /\bsetInterval\s*\(/ },
+      { label: "CSS import", regex: /from\s+["'][^"']+\.css["']/ },
+    ];
+    for (const { label, regex } of forbiddenPatterns) {
+      assert.equal(
+        regex.test(graphTsx),
+        false,
+        `client/swarm-graph.tsx must not use ${label}`,
+      );
+    }
+  });
+});

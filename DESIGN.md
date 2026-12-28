@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.19.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.20.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
@@ -190,7 +190,10 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
     - v6 → v7 仅在已保存的 `default-fullstack` 缺少 `devops` 和 `ops`（忽略大小写）时补齐 `devops`。优先插在 `advisor` 后，其次在 `frontend` 后，均缺失时追加，并分配未占用的稳定 ID。保留既有成员的配置、并发值、模型池及会话模型覆盖指纹。未保存预设的 v6 设置沿用新的默认预设及其并行度。
     - v7 → v8 在已保存的预设数组末尾追加缺失的 `default-3d-modeling`。按 ID 忽略大小写判重，保留同 ID 的自定义模板。保持 `defaultPresetId`、原预设顺序、成员配置、并发上限、模型池与会话覆盖指纹，保留用户在 v7 删除 `devops` 的选择。
     - v8 → v9 仅迁移桌面设置。`migrateToV8` 只处理低于 v8 的输入，随后 `migrateV8ToV9` 为缺少 `desktopQA` 的设置补齐默认值并继承旧开关。不重建已删除的模板或角色，不改变自定义模型、权限、并发、工作区覆盖和排除目录。v9 及以上继续兼容内联的桌面扩展选项。
-    - v0.19.2 保持 `SETTINGS_VERSION = 9`。可选的 `swarmMode.fixedExpiresAt` 在设置和摘要中使用同一时间戳约束。Swarm 生效期间，自动创建成员 `swarmMode.autoDispatch` 和成员间自动唤醒 `swarmMode.peerWake` 均默认开启。设置层保留两个字段的缺省态，运行时和摘要将缺省解析为 `true`，保留显式 `false`。单独调整开关保留原激活和到期时间。关闭或到期时两项均停用。`computeSwarmGeneration` 沿用 v0.19.0 的输入编码，两个原始值分别经 `Boolean` 转换，均为 `false` 时省略尾部，其余组合追加 `[autoDispatch, peerWake]`。续派先校验当前生效配置的指纹。仅在持久化的两个开关均缺省时，允许使用同一激活窗口、预设、并发、提供方、深度、同步指纹及目录版本重算的旧版空尾指纹。显式切换后若与原运行指纹不符，需重新批准派发。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。已有 v9 配置无需迁移，成员配置和团队同步指纹均排除这些偏好。
+    - v0.20.0 保持 `SETTINGS_VERSION = 9`，已有 v9 配置可直接读取。全局设置 `allowCommanderSessionRename` 默认 `false`，`swarmMode` 默认省略。可选的 `swarmMode.fixedExpiresAt` 在设置和摘要中使用同一时间戳约束。Swarm 生效期间，自动创建成员 `autoDispatch`、成员间自动唤醒 `peerWake` 和强制仅走 Swarm 派发 `enforceSwarmDispatch` 均默认开启。设置层保留字段的缺省态，运行时将缺省解析为 `true`，保留显式 `false`。单独调整开关保留原激活和到期时间。关闭或到期时三项均停用。
+    - v0.20.0 服务端的 `team.workspace_state` 和 `team.preview_prompt` 响应兼容 v0.19.1、v0.19.2 客户端。两者沿用这两个版本的严格嵌套 `SwarmModeSummarySchema`，通过可选顶层布尔字段 `swarmEnforceDispatch` 返回配置偏好，取值为 `configured.enforceSwarmDispatch !== false`。这两个版本的客户端在顶层解析时忽略新增字段。v0.19.0 的严格解码器缺少 v0.19.1 新增的 `swarmMode.fixedExpiresAt` 以及 `swarmBoard` 下的 `agentTitles`、`removedAgentTitleIds`、`agentTitlesAuthoritative`，遇到这些字段会拒绝响应。
+    - v0.19.1、v0.19.2 客户端省略 `dashboardVersion` 时，`team.swarm_board_detail` 和 `team.swarm_changes` 在运行中、无运行、到期后 `draining` 三种场景均沿用旧版响应。详情把标题放在严格的 `board` 内，增量把标题放在严格的响应顶层。无运行时两者均返回 `ok: false` 和 `swarm-board-unavailable`，详情的 `board` 为 `null`，增量的 `needsResync` 为 `true`。
+    - 成员配置和团队同步指纹均排除这些偏好。`computeSwarmGeneration` 沿用 v0.19.0 的输入编码，仅对 `autoDispatch`、`peerWake` 两个原始开关值分别做 `Boolean` 转换，均为 `false` 时省略尾部，其余组合追加 `[autoDispatch, peerWake]`。续派先校验当前生效配置的指纹。仅在持久化的这两个开关均缺省时，允许使用同一激活窗口、预设、并发、提供方、深度、同步指纹及目录版本重算的旧版空尾指纹。显式切换后若与原运行指纹不符，需重新批准派发。`enforceSwarmDispatch` 在会话打开时独立判断，切换它可沿用当前代次。
     - 更早版本先执行对应的历史迁移。未保存 `presets` 时，v6 和 v7 直接使用 schema 的两套默认值。v6 以前仅将隐式全栈团队的成员并发设为 `1`，新建的 3D 建模团队保留自身并行上限。
     - `enabled`: 全局是否启用团队指挥模式（默认 `true`）
     - `autoApplyToNewTopLevelAgents`: 是否对新开的顶层会话自动注入（默认 `true`）
@@ -243,8 +246,12 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
 
 ### 5.2 服务端（`index.server.ts` + `server/`）
 
+v0.20.0 注册 **28 个 RPC/订阅**（24 个请求和 4 个订阅）、**9 个 Hook**。按会话权限挂载的 **6 个 MCP 工具**为 `team_get_roster`、`team_update_member_model`、`team_rename_session`、`team_desktop_qa_lock`、`team_swarm_plan` 和 `team_swarm_board`。工具输入契约在 JSON Schema draft-7 与 draft-2020-12 的 input、output 两个方向均要求零 `$ref`、`$defs` 和 Unicode 属性正则 `\p{…}`、`\P{…}`。复杂约束由运行时校验。
+
 - `server.registerSettings(teamSettings)` 订阅设置并保留最后有效快照。创建和打开钩子在尚无有效设置时暂停注入。
 - `server/provider-catalog-cache.ts` 按规范化 `cwd` 缓存目录和抓取时间，最多 32 个作用域。钩子最多等 2 秒，随后取当前目录的缓存。提供方通知和清理递增缓存代数，在途旧请求不能写回快照。目录 RPC 复用缓存和强制刷新路径。
+  - v0.20.0 的 `SwarmRuntimeService.prepare()` 为目录读取预留 4,500 ms，单次 `controls.list` 的 `controlTimeoutMs` 为 2,500 ms。一次读取可使用 `incomplete` 快照，下次读取仍会尝试补全。
+  - 同一 `cwd`、同一 `epoch` 的普通重试通过 `shouldReplaceSnapshot` 按提供商 ID 逐项比较状态、错误、模型、模式与控件等完整字段。仅抓取时间或提供商排列顺序变化时，等价的不完整快照复用原对象及 `snapshotVersion`。任何一项降级或能力变化都会推进版本，使依赖旧目录的限定范围计划返回 `CATALOG_STALE`。迟到的不完整结果无法覆盖已完成的并发读取。显式强刷与跨代失效仍走更新路径。
 - `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。`resolveRoleFromCatalog` 先按模型池顺序查找可用目标，再调用 `chooseEntry` 选择常规默认模型。单模型解析始终排除 Fable、低于 6.3 或版本不明的 Astra。旧版 Astra 例外仅适用于顾问角色的自动池。
 - 自动匹配在直连和 `auto/` 路由中按数字版本择新，同版本优先精确 ID。Helium 先匹配 `gemini-helium`，再按 `gemini-4-helium` 匹配版本化家族。`explorer`、`scene-scout`、`exporter` 在 Antigravity 上均优先匹配 Helium，其次 `gemini-4-argon`。`pickCatalogDefaultModel` 与 `isAntigravityNativeModel` 均排除 `gemini-3.8-flash` 和所有 Gemini Hydrogen 版本（包括 `gemini-4-hydrogen`、`gemini-hydrogen`）。目录仍提供的显式固定模型继续生效。
 - 显式模型在同一就绪提供方缺失或不可选时，按家族匹配可用版本。自定义路由优先本前缀，其次尝试直连和 `auto/`。替换槽位清空 `modeId`，仅保留新模型支持的思考等级。目录控件只校验实际采集的默认模型，其他模型保留显式特性。重复目标优先保留精确槽位，多个替换目标相同时保留第一个。有效池包含替换时返回 `fallback-host`，通过 `fallbackReason` 说明原模型与替换模型。仅丢弃不可用槽位且仍有精确匹配时返回 `explicit`。
@@ -261,6 +268,25 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
         - `team_get_roster` 返回生效预设、成员创建参数、会话覆盖标记与当前指挥的存活子智能体，同样覆盖派往其他工作区或 worktree 的子智能体。容量按 canonical `roleId` 汇总，`runningCount` 包含 `running` 和 `initializing`，“待命”计数 `idleCount` 仅包含 `idle`。常规与倍率模式按 `availableSlots = Math.max(0, maxConcurrency - runningCount)` 计算剩余槽位，目标模式同时受共享总池余量约束。文本在满槽时要求等待回调，有余量时标明复用与新建的合计额度，发现 `idle` 子智能体时提醒每个角色仅保留最新的一个健康实例。
         - `team_update_member_model` 根据用户要求更新一个角色，或清除一个或全部角色的会话覆盖。覆盖保存到当前指挥的 metadata，重开会话后继续生效。全局预设和其他会话保留各自设置。
 - 面板清除 RPC 与 `team_update_member_model` 共用按指挥 ID 串行的元数据写入队列。每次写入读取最新元数据，工具在写入前检查取消状态。
+
+#### v0.20.0 强制仅走 Swarm 派发
+
+`agent.open.before` 在 Brief 检查后、登记打开状态前调用 `SwarmRuntimeService.checkOpenDispatchGate`。仅处理交互式前台新建。全局团队模式、指挥作用域的有效团队配置和 `enforceSwarmDispatchEnabled` 必须同时生效。服务端按本机父链核验顶层或独立下级指挥，`maxDepth === 2` 时沿 Lead 标记或已绑定的手动票据追溯 Root。本机父级读取失败或超过 500 ms 时补查完整宿主目录。已核实父级缺失、关闭、归档或团队禁用时放行。目录无法完整核验或紧凑票据的绑定快照无法确认时，抛出可重试的 `SWARM_DISPATCH_VERIFICATION_UNAVAILABLE`。
+
+Paseo 0.22.x 兼容参数 `relationship: { kind: "detached" }` 会剥离 `paseo.parent-agent-id`。服务端统一去除标签和元数据键名的成对外层引号，检查 `paseo-team-manager.role`、`preset`、`presetId`、`swarm-*` 及手动票据。无父级且携带成员标记时，门控与工具注入使用相同的会话元数据、工作区和目录计算有效配置。会话显式启用团队模式会将强制策略扩展到已禁用的工作区。带成员标记的请求也不能靠自行关闭会话团队模式绕过工作区已有的强制策略。
+
+每次 `agent.create.before` 清除无效派发字段时都写入布尔元数据 `paseo-team-manager.swarmUnverified: true`，包括设置尚未就绪或无效的情况。显式独立指挥可以选择模板。角色冲突、未验证的 Swarm 标记和清理记录均阻止指挥豁免。`agent.open.before` 在异步读取后核对设置就绪状态和快照。设置恢复或更新时，服务端在注入工具和提示词前重跑派发门控。强制策略下无票据的成员创建返回 `SWARM_PLAN_REQUIRED`，失败时仅回滚本次临时登记。
+
+完全缺少父级与团队标记的遗留 detached 创建，在 `agent.open.before` 中与人工顶层新建无法区分。Paseo 0.22.x 的两个创建钩子均缺少不可伪造的 `callerAgentId` 或 `source`，待宿主提供后可进一步收紧。
+
+| 创建或打开路径 | 服务端处理 |
+| --- | --- |
+| 顶层人工会话、显式且无身份冲突的独立下级指挥、后台任务、历史、恢复和已有会话复用 | 通过派发门控。独立下级指挥后续创建普通成员时按自身作用域检查。 |
+| 指挥或 Lead 直接 `create_agent`，仅有角色、模板标签或完全无标签 | 抛出 `SwarmPlanRequiredError`（`SWARM_PLAN_REQUIRED`），提示调用 `team_swarm_plan`。用户可在设置页或团队面板的 Swarm 高级选项关闭强制派发。 |
+| `autoDispatch` 服务端直派 | 启动摘要由 `authorizeOpenBefore` 核验。还需 `recordTools` 回执确认黑板工具和任务指令已注入。 |
+| 非空 `dispatches` 中的手动项 | `ptm_swarm` 票据或旧版运行与派发标记进入 `require-authorization` 路径。校验父链、工作区、角色、运行代次、任务尝试和租约后绑定。手动项无需 SDK 直派回执。关闭自动派发时仍执行票据校验。 |
+
+有父级的派发请求携带伪造、过期、已消费重放的票据或授权中途失败时，以 `SwarmLaunchRejected` 拒绝打开。若已登记临时状态，失败时只撤销本次 `openSeq` 的登记，保留并发打开的新状态。
 
 #### v0.19.0 True Swarm 运行时
 
@@ -351,9 +377,35 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 
 关闭或到期时，已有运行进入 `draining`，保留黑板读取、附证据提交终态和 Root 收尾能力。已完成运行若仍有中断的权限撤回记录（`retract` 或 `unacked`），设置就绪且首次获得宿主上下文后会调度有界后台清理，插件销毁时立即停止。清理完成且无待收尾运行时，关闭态 Swarm 增量为零工具、零定时器、零提示词。`shared/__tests__/prompt-builder-swarm.test.ts` 校验 v0.19.1 默认指挥提示词（1,839 字符）和后端成员提示词（436 字符）的黄金 SHA-256。
 
-#### v0.19.1 客户端 RPC、订阅与信任边界
+#### v0.20.0 看板只读投影与目录失效
 
-`team.workspace_state.swarmBoard`、`team.swarm_board_detail.board` 和 `team.swarm_changes` 提供可选的 `agentTitles`。每条包含 `agentId` 和 `title`。标题覆盖完整看板中的 Root、任务和文件负责人、消息收发人及本页事件发起人与目标。按会话 ID 排序去重，最多 256 条。全量查询仅在所有引用均解析完成时返回 `agentTitlesAuthoritative: true`，客户端通过版本校验后整体替换映射。增量只覆盖当前看板和本页事件，固定返回 `agentTitlesAuthoritative: false`。增量与部分全量结果按 ID 合并，`removedAgentTitleIds` 指定应清除的旧值。
+`team.workspace_state` 声明 `dashboardVersion: 1` 后，客户端才在 `team.swarm_board_detail` 和 `team.swarm_changes` 中请求该版本并订阅目录变化。旧服务端沿用原输入和黑板订阅。V1 由 `server/swarm-dashboard.ts` 的 `buildSwarmDashboardProjection` 基于同次 Root 扫描、绑定和可见消息创建，只读 DTO `SwarmDashboardProjectionV1` 随响应返回，运行快照仍为 v1。客户端按 Root、`runId`、`generation` 和 `revision` 核对投影与黑板。
+
+| 数据 | 来源、边界与排序 |
+| --- | --- |
+| `members` | Root 加当前运行、代次和任务尝试均匹配的有效 `bound` 成员，含已绑定但尚未认领者。先建立完整集合，再按 Root、直属成员、Helper 的顺序保留最多 129 人。每个展示的子节点均有对应父节点。 |
+| `otherAgents` | 从同宿主容量池扣除完整成员集合，再按真实 `agentId` 去重。仅保留可信父链的前台存活子会话，排除独立指挥及其子树、绑定中和归属冲突的会话。按运行中、初始化中、待唤醒、空闲排序，同组按 ID 升序，最多 96 人。只展示身份、角色、状态和导航信息。跳转须有宿主核验的工作区。板外会话按 R/P/W 计入总池，任务进度只取黑板任务。 |
+| `messageRoutes` | 最近最多 50 条，按 `messageId` 关联 `recentMessages`。路由带修订号、受众、收件人总数、最多 12 个去重收件人 ID（含历史成员）、截断标记和可选契约键及版本。工作区初始摘要、V1 详情与增量对定向内容、契约正文及缺少独立公开摘要的消息返回 `[REDACTED]`，其余摘要经脱敏后最多 300 字符。 |
+| `graph` | 一次遍历 `projectVisibleSwarmMessages` 中 Root 可见的最近 256 条保留消息，按消息 ID 去重。发件人和冻结收件人均在展示成员内时，每个不同且非自身的收件人累计一条有向关系，反向单计。仅 Root 发出、所有定向字段为空且无任务或契约限定的公告计入 `rootAnnouncementCount`。边按次数、最近修订号降序，再按起终点 ID 升序，最多 512 条。 |
+
+`membersTotal`、`otherAgentsTotal` 记录裁剪前数量。可选 `otherAgentsActiveCount` 在裁剪前统计状态为 `running`、`initializing` 或带 `pendingWakeup: true` 的已验证板外会话，每个会话最多计一次，上限为 `otherAgentsTotal`。`directoryComplete` 表明目录读取完整性。`MAX_SWARM_DASHBOARD_PROJECTION_BYTES` 将投影 JSON 的 UTF-8 大小限制为 **256 KiB（262,144 字节）**。超限依次删除排名靠后的边、最旧路由及其关联摘要、低优先级板外会话、最深层叶子成员，保留 Root，置 `truncated: true`。图边裁剪同时置 `edgesTruncated: true`。最终由 `SwarmDashboardProjectionV1Schema` 严格校验。标题和容量复用响应顶层的 `agentTitles` 与 `authoritativeCapacity`。
+
+未协商 V1 时，服务端在收件人字段压缩为单数前检查消息类型、受众、契约和全部定向字段。即使历史记录只含 `toTaskIds` 或 `toRoleIds`，定向消息和契约的 `body` 也统一返回 `[REDACTED]`。普通广播沿用 300 字符上限。
+
+Swarm 生效且已核验 Root 尚无运行时，详情返回 `ok: true, found: false, board: null`，投影为 `runId: null, generation: 0, revision: 0`，包含 Root 和可信板外会话，路由和图边为空。读取失败或无权访问返回 `ok: false`。增量查询仍需有效运行和代次。
+
+`team.swarm_directory_updates` 按 `(serverId, workspaceId, rootCommanderId)` 共享失效通知。服务端复用 `WorkspaceBadgeHub` 的宿主目录订阅，在徽标计数过滤前处理原始更新，覆盖同计数改名、创建、关闭和归档。事件只含工作区、Root、目录修订号、`changedAt` 和 `reason`。订阅或重连发送 `sync`，普通变更在 350 ms 内合并为一次 `dirty`。
+
+- Swarm 窗口有效且 Root 仍有权限时，运行进入 `completed` 后目录订阅继续存活，支持查看 `otherAgents` 和下一轮运行。窗口关闭或到期时，服务端重新核验同一 Root 的运行。只有已证实仍处于 `active` 或 `draining` 的运行可以续订。确认运行已完成、缺失或作用域失权时立即发送 `revoked`。
+- 临时读取失败或宿主独立触发 `AbortError` 时，依次等待 250、500、1,000、2,000、4,000 ms 快速重试。窗口内仍有待发 `dirty` 时，五次重试耗尽后每 4 秒继续复核，宿主恢复即送达。窗口关闭或到期后独立计算五次重试，仍无法证实访问权限时立即发送 `revoked`。撤销或最后一个消费者退订、取消时清除合并、重试、到期计时器及取消监听，释放该作用域和最后一个消费者持有的上游订阅。
+
+目录修订号独立于黑板修订号与日志 `eventSeq`。客户端丢弃旧的 `dirty`，在游标未推进时也能重新读取目录和标题。V1 增量同时下发已有负责人且 `ownerNavigable: false` 的任务，及时撤销归档负责人的跳转入口。收到 `revoked` 后立即清除投影、黑板、标题、容量、事件及导航状态，并使在途响应失效。
+
+`team_rename_session` 写入并回读确认后立即更新标题缓存并触发目录失效，随后写入管理基准。即使基准保存失败，已确认的新标题仍会送达。每次确认改名后，缓存保护最新标题 30 秒，并保留最多 16 个被替换的旧值。连续改名 A → B → C 后，目录返回 A 或 B 时继续展示 C。读到 C、集合外的新编辑或保护期届满时解除保护。
+
+#### 客户端 RPC、订阅与信任边界（v0.19.1 起）
+
+`team.workspace_state.swarmBoard`、旧版 `team.swarm_board_detail.board` 及 V1 详情与增量响应顶层提供可选的 `agentTitles`。每条包含 `agentId` 和 `title`。V1 的 `collectSwarmDashboardAgentIds` 优先覆盖 Root、正式成员、板外会话，再合并父节点、路由、图边和黑板引用。旧版按会话 ID 排序。标题覆盖任务和文件负责人、消息收发人及本页事件发起人与目标，去重后最多 256 条。全量查询仅在所有引用均解析完成时返回 `agentTitlesAuthoritative: true`，客户端通过版本校验后整体替换映射。增量固定返回 `agentTitlesAuthoritative: false`。增量与部分全量结果按 ID 合并，`removedAgentTitleIds` 指定应清除的旧值。
 
 `SwarmRuntimeService` 以宿主与会话 ID 组合为键，保存最多 1,024 条已核验的非空标题，来源包括打开钩子、同主机扫描与目录查询。折叠空白前后均检测敏感内容，标题截为 160 个字符以内的单行。目录命中空白、敏感或非法标题时删除缓存并返回对应 ID。仅在目录缺行时读取缓存，未命中时查询 SDK 句柄，兼容宿主的 `getSnapshot()` 缺少快照时继续 `refresh()`。每次最多 8 路并发，共享 30 毫秒期限。超时、抛错或未查完的 ID 保留客户端原值。`team.swarm_changes` 在提交标题缓存和返回结果前复核取消信号、运行时状态、Root 所属宿主和工作区、指挥身份与团队启用状态。
 
@@ -477,6 +529,8 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
 
+从 v0.20.0 离线回滚到 v0.19.x 时，停止宿主并成套备份设置与 Swarm 数据。在 v0.20.0 中对裸设置或 `{ version: 9, values }` 副本调用 `shared/settings.ts` 导出的 `downgradeTeamSettingsV020ToV019`。函数幂等地移除 `swarmMode.enforceSwarmDispatch`，保留版本 9、激活窗口、`autoDispatch`、`peerWake` 与 `fixedExpiresAt`。校验后离线替换设置，沿用已有 v1 运行快照启动目标版本。恢复时还原原版本和配套备份。
+
 从 v0.19.x 离线回滚到 v0.18.x 前，先在新版中结清所有派发、待送通知、手动绑定、退回工作树和运行。停止宿主，成套备份设置、`swarm-v1/` 与同级完整性目录 `swarm-v1.claims-v1/`。使用新版 `downgradeTeamSettingsV019ToV018` 投影裸设置或 v9 envelope，移除 `autoDispatch`、`peerWake`、`fixedExpiresAt` 并保留当前窗口的时间戳。按文件执行 `downgradeSwarmRootV019ToV018`，仅允许 `completed`，遇到 `draining`、活跃运行、结果未知或未结算记录时保留原始文件，按 `issues` 回新版处理。验证通过的投影保留 v1、原事件序号和已冻结接收者，移除私有扩展以及消息和事件中的 `toTaskId`，将 `blocker` 转为 `finding`，淘汰至最后一条 `peer_wake`。所有快照通过旧版严格 Schema 后离线整体替换并启动目标版本。需恢复时停机还原原版本和整套备份。
 
 从 v0.17.0 离线回滚到 v0.16.x 时，如有 Swarm 运行，先由 Root 用 `complete_run` 结束。停止宿主并备份后，按 README 在 v0.17.0 代码目录对设置值或 `{ version: 9, values }` 运行 `shared/swarm-mode.ts` 中的 `downgradeTeamSettingsV017ToV016`。核对结果只移除了 `swarmMode.maxDepth`，保留版本 9、激活窗口和提供商设置，再离线恢复投影并启动目标版本。
@@ -556,7 +610,7 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
    - v0.18.0 的「成员树 / 任务 / 动态」分别展示 Root → Lead → Helper 关系、任务与合入状态、近期脱敏通信。面板读取 `team.workspace_state` 的可选 `swarmBoard` 汇总容量与 Watchdog 状态。
    - 团队启用、面板可见且已选择工作区时，若 Swarm 生效或黑板处于 `active` / `draining`，订阅 `team.swarm_updates`。输入为 `{ workspaceId, rootCommanderId? }`，事件携带运行标识、代次、修订号、变更原因、状态、告警和容量计数。门控条件失效时解除订阅。
    - 展开时缺少详情或手动刷新时，按需调用 `team.swarm_board_detail({ workspaceId, rootCommanderId })`。响应为 `{ found, board }`，`board` 可为 `null`，有值时含任务摘要、权威容量、Watchdog 及最近至多 50 条消息，每条摘要最多 300 字符。面板优先使用 `waitingRefs` 显示可点击依赖，兼容 `dependsOn` 和旧版 `waitingOn`。负责人跳转参考 `ownerNavigable` 和 `ownerWorkspaceId`，支持跨工作树打开会话。
-   - 全宽 Swarm 仪表盘整合任务板、协作视图及事件流，展示尝试次数、阻塞原因、评审摘要、契约版本和文件认领。待确认 Brief 在仪表盘提供确认与取消操作。
+   - v0.20.0 全宽 Swarm 仪表盘由一个 `SwarmActivityController` 统一同步四个页签。总览整合任务板、协作视图及事件流，展示尝试次数、阻塞原因、评审摘要、契约版本和文件认领。待确认 Brief 在总览提供确认与取消操作。
    - 左侧 Workspace 行通过 `addWorkspaceRowBadgeItem` 显示实时运行数、待关注项或排空状态。同宿主的行共享计数订阅。
    - v0.11.0 合并团队摘要，优先展示会话状态。指挥会话的授权开关调用 `team.set_session_title_management`，面板根据同一份 `sessionTitleManagement` 摘要同步刷新当前标题与手动改名保护状态。
    - 在当前会话显示团队成员名册、已派发子智能体的实时状态、一键跳转到对应子智能体或打开团队设置。
@@ -564,6 +618,17 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 4. **快捷入口**：
    - Slash 命令 `/team`（支持 `/team` 打开面板、`/team dashboard` 打开全宽仪表盘、`/team on`、`/team off`、`/team settings`）。
    - Command Center (`⌘K`) 入口：打开团队管理设置、切换当前会话团队模式、打开团队面板。
+
+#### v0.20.0 四页签与纯 React Native 拓扑图
+
+`Overview`（总览）、`Board`（消息板）、`Members`（成员）和 `Graph`（关系图）共用当前作用域的投影与标题。旧版任务板入口映射到总览。消息卡片显示发件人和多收件人，用 `+N` 展开更多对象。搜索按字面量匹配，结合消息类型、受众与成员筛选，跳过私密占位符。`#N` 取路由修订号，旧消息仅从精确匹配的 `message-N` 提取正整数。消息与任务可双向定位，成员可聚焦到图中并查看相关消息。成员页独立列出板外会话。
+
+`client/swarm-graph-model.ts` 负责纯函数布局与几何计算，`client/swarm-graph.tsx` 用 React Native 的 `View`、`Text` 和双轴滚动容器绘制。
+
+1. **坐标稳定性**。固定布局参数后，坐标只依赖层级、身份和视口宽度。Root 顶部居中，一级成员按结构键稳定排序，二级 Helper 按父级分组换行。视口决定 2–6 列，环、孤儿、缺失父级和越界节点放在底部独立行。改名、状态变化、计数更新、输入乱序和切换焦点均保持节点坐标。节点标题单行截断，重名后缀独立展示，完整名称保留在无障碍标签中。
+2. **裁线与双车道**。对向边按端点 ID 字典序确定统一法向量，分别平移 ±5 像素，再与起终点矩形求交。箭头尖端距目标边界 4 像素，两翼各长 7 像素、与反向主线夹角 28°。自环、零长度或裁剪后空间不足的线段按退化边处理。
+3. **中心旋转**。主线与两翼共用 `computeCenterRotatedSegment`。给定中点 M、长度 L、线宽 T，未旋转的矩形取 `left = M.x - L / 2`、`top = M.y - T / 2`、`width = L`、`height = T`，绕中心旋转 `atan2(dy, dx) × 180 / π` 度。
+4. **防重叠与绘制预算**。优先选焦点关联边、各节点最强交互边、Root 与 Lead 之间的边，再按频次和新近程度选取。穿过中间节点的边在同档降权。对向边的次数徽标优先取各自线段的 42% 和 58% 位置，检测节点与已放置徽标的碰撞。无可用位置或超过预算时可在详情查看。节点数 1–10、11–30、31–64、65–129 四档对应可见边上限 36、60、72、96，徽标上限 24、32、24、24。
 
 ---
 

@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { z } from "zod";
 import {
   ClaimFilesInputSchema, ClaimFilesOutputSchema, createSwarmWaitingRefResolver, decideSwarmBriefRpc,
   getSwarmChangesRpc, getSwarmEventsRpc, SendBackInputSchema, SetBriefInputSchema,
   SWARM_AUTO_DISPATCH_REASON_CODES, swarmRuntimeStatusSubscription, WorkspaceTeamBadgeSchema,
   getWorkspaceBadgesSnapshotRpc, workspaceBadgesSubscription, getSwarmRuntimeStatusRpc, WorkspaceSwarmAgentTitleSchema,
-} from "../contracts.ts";
-import {
+  MAX_SWARM_DASHBOARD_GRAPH_EDGES, MAX_SWARM_DASHBOARD_MEMBERS, MAX_SWARM_DASHBOARD_MESSAGE_ROUTES,
+  MAX_SWARM_DASHBOARD_OTHER_AGENTS, MAX_SWARM_DASHBOARD_PROJECTION_BYTES, MAX_SWARM_DASHBOARD_RECIPIENTS,
+  MAX_SWARM_DASHBOARD_RETAINED_MESSAGES, SWARM_DASHBOARD_PROJECTION_VERSION,
+  SwarmDashboardGraphEdgeSchema, SwarmDashboardGraphSchema, SwarmDashboardMemberSchema,
+  SwarmDashboardMessageRouteSchema, SwarmDashboardOtherAgentSchema, SwarmDashboardProjectionV1Schema,
+  SwarmDashboardProjectionVersionSchema, swarmDirectoryUpdatesEventSchema, swarmDirectoryUpdatesInputSchema,
+  swarmDirectoryUpdatesSubscription, type SwarmDashboardGraph, type SwarmDashboardGraphEdge,
+  type SwarmDashboardMember, type SwarmDashboardMessageRoute, type SwarmDashboardOtherAgent,
+  type SwarmDashboardProjectionV1, type SwarmDirectoryUpdatesEvent, type SwarmDirectoryUpdatesInput,
   getRosterCallDetailRpc, getSwarmBoardDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   swarmUpdatesSubscription, WorkspaceSwarmBoardCountsSchema, WorkspaceSwarmBoardSummarySchema,
   WorkspaceSwarmContractSummarySchema, WorkspaceSwarmFileClaimSummarySchema,
@@ -19,6 +27,7 @@ import {
   extractEmbeddedRosterOutput, ROSTER_TIMELINE_VERSION, RosterSnapshotSchema, RosterSwarmProgressSchema,
   RosterTimelineItemDataSchema, type RosterSwarmProgress,
 } from "../roster-timeline.ts";
+import { swarmUtf8ByteLength } from "../swarm-plan.ts";
 
 test("Swarm runtime status exposes only a bounded, timestamped fallback or rejection", () => {
   const { name, input, output } = getSwarmRuntimeStatusRpc;
@@ -405,5 +414,268 @@ test("updates carry only invalidation metadata and support resets without an act
     { revision: -1 }, { totalAvailableSlots: 0.5 }, { updatedAtMs: -1 },
   ]) {
     assert.equal(schema.safeParse({ ...event, ...extra }).success, false);
+  }
+});
+
+const rootMember: SwarmDashboardMember = {
+  agentId: "root", roleId: null, roleKind: "commander", parentAgentId: null, taskId: null,
+  status: "running", pendingWakeup: false, agentWorkspaceId: "ws", navigable: true,
+};
+const otherAgent: SwarmDashboardOtherAgent = {
+  agentId: "other", roleId: "backend", status: "idle", pendingWakeup: true,
+  agentWorkspaceId: null, navigable: false,
+};
+const route: SwarmDashboardMessageRoute = {
+  messageId: message.messageId, revision: 2, toAgentIds: ["root"], audience: "direct",
+  recipientCount: 1, recipientsTruncated: false,
+};
+const edge: SwarmDashboardGraphEdge = { fromAgentId: "child", toAgentId: "root", count: 1, lastRevision: 2 };
+const graph: SwarmDashboardGraph = {
+  edges: [edge], rootAnnouncementCount: 0, retainedMessageCount: 1, evictedThroughRevision: 0, edgesTruncated: false,
+};
+const dashboard: SwarmDashboardProjectionV1 = {
+  version: 1, rootCommanderId: "root", runId: board.runId, generation: board.generation, revision: board.revision,
+  members: [rootMember], otherAgents: [otherAgent], messageRoutes: [route], graph,
+  membersTotal: 1, otherAgentsTotal: 1, truncated: false, directoryComplete: true,
+};
+
+function rejectPatches(schema: z.ZodType, base: object, patches: object[]) {
+  for (const patch of patches) {
+    assert.equal(schema.safeParse({ ...base, ...patch }).success, false, JSON.stringify(patch).slice(0, 160));
+  }
+}
+
+test("dashboard v1 exposes bounded member identities and keeps other agents strictly display-only", () => {
+  assert.equal(SwarmDashboardProjectionV1Schema.parse(dashboard).otherAgentsActiveCount, undefined);
+  const counts = { ...dashboard, otherAgentsActiveCount: 100, otherAgentsTotal: 100, truncated: true };
+  assert.deepEqual(SwarmDashboardProjectionV1Schema.parse(counts), counts);
+  rejectPatches(SwarmDashboardProjectionV1Schema, counts, [-1, 0.5, 101, "2"].map(otherAgentsActiveCount => ({ otherAgentsActiveCount })));
+  for (const roleKind of ["commander", "lead", "worker", "helper"]) {
+    const member = { ...rootMember, roleKind, agentId: "child", parentAgentId: "root", taskId: "task", status: "error" };
+    assert.deepEqual(SwarmDashboardMemberSchema.parse(member), member);
+  }
+  for (const status of ["initializing", "running", "idle"]) {
+    const candidate = { ...otherAgent, status, roleId: null, agentWorkspaceId: "tree", navigable: true };
+    assert.deepEqual(SwarmDashboardOtherAgentSchema.parse(candidate), candidate);
+  }
+  for (const [schema, row] of [[SwarmDashboardMemberSchema, rootMember], [SwarmDashboardOtherAgentSchema, otherAgent]] as const) {
+    assert.deepEqual(schema.parse(row), row);
+    rejectPatches(schema, row, [
+      { agentId: "" }, { agentId: "a".repeat(257) }, { agentId: "a\u202eb" }, { roleId: "token=private" },
+      { status: "archived" }, { pendingWakeup: 1 }, { agentWorkspaceId: "/Users/private" },
+      { navigable: true, agentWorkspaceId: null }, { title: "private" }, { cwd: "private" }, { serverId: "remote" },
+    ]);
+  }
+  rejectPatches(SwarmDashboardMemberSchema, rootMember, [
+    { roleKind: "other" }, { parentAgentId: "sk-example" }, { taskId: "file:///private" },
+  ]);
+  rejectPatches(SwarmDashboardOtherAgentSchema, otherAgent, [
+    { status: "error" }, { roleKind: "lead" }, { taskId: null }, { parentAgentId: "root" }, { runId: "run" },
+    { dispatchId: "dispatch" }, { attempt: 1 }, { canDispatch: true }, { permissions: [] }, { ticket: "private" },
+  ]);
+});
+
+test("dashboard routes preserve the frozen recipient set and bounded contract references without message text", () => {
+  assert.equal(MAX_SWARM_DASHBOARD_RECIPIENTS, 12);
+  const toAgentIds = Array.from({ length: 12 }, (_, i) => "agent-" + i);
+  const group = { ...route, toAgentIds, recipientCount: 12, audience: "role", contractKey: "api", contractVersion: 2 };
+  for (const value of [
+    route, group, { ...group, recipientCount: 13, recipientsTruncated: true },
+    { ...route, audience: "task" }, { ...route, audience: "scoped", contractKey: "api" },
+    { ...route, audience: "unknown", toAgentIds: [], recipientCount: 0 },
+    { ...route, audience: "announcement", toAgentIds: [], recipientCount: 0 },
+  ]) assert.deepEqual(SwarmDashboardMessageRouteSchema.parse(value), value);
+  rejectPatches(SwarmDashboardMessageRouteSchema, route, [
+    { messageId: "nonce=hidden" }, { revision: 0 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
+    { toAgentIds: ["C:\\private"] }, { toAgentIds: ["a", "a"], recipientCount: 2 },
+    { toAgentIds: [...toAgentIds, "extra"], recipientCount: 13 }, { recipientCount: 0 }, { recipientCount: 2 },
+    { recipientsTruncated: true }, { audience: "all" }, { audience: "announcement" },
+    { contractKey: "/host/key" }, { contractVersion: 1 }, { contractKey: "api", contractVersion: 0 },
+    { prompt: "raw" }, { summary: "derived from body" }, { body: "private" }, { contractValue: "private" },
+    { fromAgentId: "child" }, { taskId: "task" }, { createdAtMs: 10 }, { sdkOptions: {} },
+  ]);
+});
+
+test("dashboard graph bounds the retained window and keeps opposite directions distinct", () => {
+  assert.equal(MAX_SWARM_DASHBOARD_GRAPH_EDGES, 512);
+  assert.equal(MAX_SWARM_DASHBOARD_RETAINED_MESSAGES, 256);
+  const reverse = { ...edge, fromAgentId: "root", toAgentId: "child", lastRevision: 3 };
+  const edges = Array.from({ length: 512 }, (_, i) => ({ ...edge, toAgentId: "recipient-" + i }));
+  for (const value of [
+    graph, { ...graph, retainedMessageCount: 2, edges: [edge, reverse] },
+    { ...graph, edges, edgesTruncated: true },
+    { ...graph, retainedMessageCount: 256, edges: [{ ...edge, count: 256, lastRevision: 256 }] },
+    { ...graph, retainedMessageCount: 256, edges: [], rootAnnouncementCount: 256 },
+  ]) assert.deepEqual(SwarmDashboardGraphSchema.parse(value), value);
+  rejectPatches(SwarmDashboardGraphEdgeSchema, edge, [
+    { fromAgentId: "sk-example" }, { toAgentId: "/home/data" }, { toAgentId: "child" },
+    { count: 0 }, { count: 257 }, { count: 1.5 }, { lastRevision: 0 }, { body: "private" },
+  ]);
+  rejectPatches(SwarmDashboardGraphSchema, graph, [
+    { edges: [...edges, edge] }, { edges: [edge, edge] }, { edges: [{ ...edge, count: 2 }] },
+    { retainedMessageCount: 257 }, { rootAnnouncementCount: 257 }, { rootAnnouncementCount: 1 },
+    { evictedThroughRevision: -1 }, { evictedThroughRevision: 2 }, { edgesTruncated: 1 }, { nodes: [] },
+  ]);
+});
+
+test("dashboard v1 separates member sets, validates totals and bounds all three lists", () => {
+  assert.equal(SWARM_DASHBOARD_PROJECTION_VERSION, 1);
+  assert.equal(SwarmDashboardProjectionVersionSchema.parse(1), 1);
+  assert.equal(MAX_SWARM_DASHBOARD_MEMBERS, 129);
+  assert.equal(MAX_SWARM_DASHBOARD_OTHER_AGENTS, 96);
+  assert.equal(MAX_SWARM_DASHBOARD_MESSAGE_ROUTES, 50);
+  const members = [rootMember, ...Array.from({ length: 128 }, (_, i) => ({
+    ...rootMember, agentId: "worker-" + i, roleKind: "worker", parentAgentId: "root", taskId: "task-" + i,
+  }))];
+  const otherAgents = Array.from({ length: 96 }, (_, i) => ({ ...otherAgent, agentId: "other-" + i }));
+  const messageRoutes = Array.from({ length: 50 }, (_, i) => ({ ...route, messageId: "message-" + (i + 1), revision: i + 1 }));
+  const full = {
+    ...dashboard, members, otherAgents, messageRoutes, membersTotal: 129, otherAgentsTotal: 96,
+    revision: 51, graph: { ...graph, retainedMessageCount: 51 },
+  };
+  const schema = SwarmDashboardProjectionV1Schema;
+  assert.deepEqual(schema.parse(full), full);
+  const clipped = { ...full, truncated: true, membersTotal: 130, otherAgentsTotal: 100, directoryComplete: false };
+  assert.deepEqual(schema.parse(clipped), clipped);
+  rejectPatches(schema, clipped, [
+    { members: [...members, { ...rootMember, agentId: "overflow" }] },
+    { otherAgents: [...otherAgents, otherAgent] },
+    { messageRoutes: [...messageRoutes, { ...route, revision: 51 }] },
+  ]);
+  rejectPatches(schema, dashboard, [
+    { version: 2 }, { rootCommanderId: "/Users/private" }, { runId: "password=private" }, { generation: -1 },
+    { revision: Number.MAX_SAFE_INTEGER + 1 }, { membersTotal: 0 }, { otherAgentsTotal: -1 }, { otherAgentsTotal: 2 },
+    { members: [rootMember, rootMember], membersTotal: 2 }, { otherAgents: [otherAgent, otherAgent], otherAgentsTotal: 2 },
+    { members: [{ ...rootMember, agentId: "other" }] }, { members: [], membersTotal: 0, otherAgents: [{ ...otherAgent, agentId: "root" }] },
+    { messageRoutes: [route, route], graph: { ...graph, retainedMessageCount: 2 } },
+    { messageRoutes: [{ ...route, revision: 3 }] }, { graph: { ...graph, edges: [{ ...edge, lastRevision: 3 }] } },
+    { directoryComplete: 1 }, { truncated: null }, { messages: [] }, { agentTitles: [] },
+    { authoritativeCapacity: board.authoritativeCapacity }, { hostId: "remote" }, { prompt: "private" },
+  ]);
+});
+
+test("dashboard byte limit accepts exactly 256 KiB of UTF-8 and rejects one more byte", () => {
+  assert.equal(MAX_SWARM_DASHBOARD_PROJECTION_BYTES, 256 * 1024);
+  const edges = Array.from({ length: 512 }, (_, i) => ({ ...edge, toAgentId: "recipient-" + i }));
+  const payload = { ...dashboard, graph: { ...graph, edges } };
+  let remaining = MAX_SWARM_DASHBOARD_PROJECTION_BYTES - swarmUtf8ByteLength(JSON.stringify(payload));
+  for (const row of edges) {
+    const padding = Math.min(remaining, 720);
+    row.fromAgentId += "文".repeat(Math.floor(padding / 3)) + "a".repeat(padding % 3);
+    remaining -= padding;
+  }
+  assert.equal(swarmUtf8ByteLength(JSON.stringify(payload)), 256 * 1024);
+  assert.deepEqual(SwarmDashboardProjectionV1Schema.parse(payload), payload);
+  edges[0].toAgentId += "x";
+  assert.ok(SwarmDashboardGraphSchema.safeParse(payload.graph).success);
+  assert.equal(swarmUtf8ByteLength(JSON.stringify(payload)), 256 * 1024 + 1);
+  assert.equal(SwarmDashboardProjectionV1Schema.safeParse(payload).success, false);
+});
+
+test("workspace advertises v1 and detail and changes negotiate it without changing legacy packets", () => {
+  const scope = { workspaceId: "ws", rootCommanderId: "root" };
+  const changeScope = { ...scope, runId: "run", generation: 1, afterSeq: 0, limit: 40 };
+  const detail = { found: true, board };
+  const changes = {
+    ok: true, runId: "run", generation: 1, revision: 2, eventSeq: 3, events: [], nextAfterSeq: 3,
+    hasMore: false, needsResync: false, tasks: [], changedSections: [],
+  };
+  const state = getWorkspaceTeamStateRpc.output;
+  assert.equal(Object.hasOwn(state.parse(workspace), "dashboardVersion"), false);
+  assert.equal(state.parse({ ...workspace, dashboardVersion: 1 }).dashboardVersion, 1);
+  assert.equal(swarmUpdatesSubscription.input.safeParse({ ...scope, dashboardVersion: 1 }).success, false);
+  for (const [schema, legacy] of [[getSwarmBoardDetailRpc.input, scope], [getSwarmChangesRpc.input, changeScope]] as const) {
+    assert.deepEqual(schema.parse(legacy), legacy);
+    assert.deepEqual(schema.parse({ ...legacy, dashboardVersion: 1 }), { ...legacy, dashboardVersion: 1 });
+    for (const dashboardVersion of [null, 0, 2, "1", true]) {
+      assert.equal(SwarmDashboardProjectionVersionSchema.safeParse(dashboardVersion).success, false);
+      assert.equal(state.safeParse({ ...workspace, dashboardVersion }).success, false);
+      assert.equal(schema.safeParse({ ...legacy, dashboardVersion }).success, false);
+    }
+  }
+  for (const [schema, legacy, projection] of [
+    [getSwarmBoardDetailRpc.output, detail, dashboard],
+    [getSwarmChangesRpc.output, changes, { ...dashboard, generation: 1 }],
+  ] as const) {
+    assert.deepEqual(schema.parse(legacy), legacy);
+    for (const value of [null, projection]) {
+      const payload = { ...legacy, dashboard: value };
+      assert.deepEqual(schema.parse(payload), payload);
+    }
+    for (const patch of [{ runId: "different" }, { generation: 5 }, { revision: 3 }, { version: 2 }, { prompt: "raw" }]) {
+      assert.equal(schema.safeParse({ ...legacy, dashboard: { ...projection, ...patch } }).success, false);
+    }
+  }
+});
+
+test("verified empty runs can carry a directory, title tombstones and capacity on the detail envelope", () => {
+  const empty = {
+    ok: true, found: false, board: null,
+    dashboard: {
+      ...dashboard, runId: null, revision: 0, messageRoutes: [],
+      graph: { ...graph, edges: [], retainedMessageCount: 0 },
+    },
+    agentTitles: [{ agentId: "other", title: "Worker" }], removedAgentTitleIds: ["former"],
+    agentTitlesAuthoritative: false, authoritativeCapacity: board.authoritativeCapacity,
+  };
+  const schema = getSwarmBoardDetailRpc.output;
+  assert.deepEqual(schema.parse(empty), empty);
+  const role = board.authoritativeCapacity.byRole.backend;
+  rejectPatches(schema, empty, [
+    { dashboard }, { board }, { dashboard: { ...dashboard, runId: null } },
+    { agentTitles: Array(257).fill(empty.agentTitles[0]) }, { removedAgentTitleIds: Array(257).fill("id") },
+    { agentTitles: [{ agentId: "other", title: "token=private" }] },
+    { agentTitles: [{ agentId: "other", title: "Read /Users/private/file" }] },
+    { agentTitles: [{ agentId: "/home/private", title: "Worker" }] }, { removedAgentTitleIds: ["file:///private"] },
+    { authoritativeCapacity: { ...board.authoritativeCapacity, totalRunning: -1 } },
+    { authoritativeCapacity: { ...board.authoritativeCapacity, byRole: { "token=private": role } } },
+    { authoritativeCapacity: { ...board.authoritativeCapacity, byRole: { backend: { ...role, roleId: "sk-example" } } } },
+  ]);
+});
+
+test("directory invalidations contain only scoped revision, timestamp and reason", () => {
+  const { input, event, name } = swarmDirectoryUpdatesSubscription;
+  assert.equal(name, "team.swarm_directory_updates");
+  assert.equal(input, swarmDirectoryUpdatesInputSchema);
+  assert.equal(event, swarmDirectoryUpdatesEventSchema);
+  const scope: SwarmDirectoryUpdatesInput = { workspaceId: "ws", rootCommanderId: "root" };
+  const signal: SwarmDirectoryUpdatesEvent = { ...scope, revision: 0, changedAt: 0, reason: "sync" };
+  assert.deepEqual(input.parse(scope), scope);
+  for (const reason of ["sync", "dirty", "revoked"]) {
+    const value = { ...signal, reason, revision: Number.MAX_SAFE_INTEGER, changedAt: 8_640_000_000_000_000 };
+    assert.deepEqual(event.parse(value), value);
+  }
+  assert.deepEqual(event.parse(signal), signal);
+  for (const [schema, base] of [[input, scope], [event, signal]] as const) {
+    rejectPatches(schema, base, [
+      { workspaceId: undefined }, { rootCommanderId: undefined }, { workspaceId: " " }, { rootCommanderId: null },
+      { workspaceId: "/home/private" }, { rootCommanderId: "token=private" }, { workspaceId: "ws\n" },
+      { hostId: "other" }, { serverId: "other" }, { agentId: "child" }, { runId: "run" },
+      { title: "raw title" }, { agentTitles: [] }, { body: "raw body" }, { prompt: "private" }, { agents: [] },
+    ]);
+  }
+  assert.equal(input.safeParse(signal).success, false);
+  rejectPatches(event, signal, [
+    { revision: -1 }, { revision: 0.5 }, { revision: Number.MAX_SAFE_INTEGER + 1 },
+    { changedAt: -1 }, { changedAt: 8_640_000_000_000_001 }, { changedAt: undefined },
+    { reason: "renamed" }, { reason: "private title" }, { reason: undefined },
+  ]);
+});
+
+test("dashboard wire schemas project inline in both JSON Schema directions and drafts", () => {
+  const schemas = {
+    SwarmDashboardProjectionVersionSchema, SwarmDashboardMemberSchema, SwarmDashboardOtherAgentSchema,
+    SwarmDashboardMessageRouteSchema, SwarmDashboardGraphEdgeSchema, SwarmDashboardGraphSchema,
+    SwarmDashboardProjectionV1Schema, swarmDirectoryUpdatesInputSchema, swarmDirectoryUpdatesEventSchema,
+    workspace: getWorkspaceTeamStateRpc.output, detailInput: getSwarmBoardDetailRpc.input,
+    detailOutput: getSwarmBoardDetailRpc.output, changesInput: getSwarmChangesRpc.input, changesOutput: getSwarmChangesRpc.output,
+  };
+  for (const [name, schema] of Object.entries(schemas)) {
+    for (const io of ["input", "output"] as const) {
+      for (const target of ["draft-7", "draft-2020-12"] as const) {
+        const json = JSON.stringify(z.toJSONSchema(schema, { io, target }));
+        assert.doesNotMatch(json, /\$ref|\$defs|\\[pP]\{/, [name, io, target].join(" "));
+      }
+    }
   }
 });

@@ -7593,6 +7593,333 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     assert.notEqual(baseKey, noAutoDispatchKey);
   });
 
+  it("v0.20.0 Wave 2A: derives enforceSwarmDispatch flags, invalidates preview keys/RPC cache, and wires SwarmModeCard switch", () => {
+    const nowMs = 1_760_000_000_000;
+
+    // 1. Fresh/default (off, undefined preferences): enforceSwarmDispatch defaults to true, active flag is false
+    const defaultBanner = deriveSwarmBannerView(undefined, nowMs);
+    assert.equal(defaultBanner.active, false);
+    assert.equal(defaultBanner.enforceSwarmDispatch, true);
+    assert.equal(defaultBanner.enforceSwarmDispatchActive, false);
+
+    // 2. Active window with enforceSwarmDispatch omitted -> defaults to true & active
+    const activeDefaultBanner = deriveSwarmBannerView(
+      {
+        enabled: true,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: nowMs - 60_000,
+        expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+      },
+      nowMs,
+    );
+    assert.equal(activeDefaultBanner.active, true);
+    assert.equal(activeDefaultBanner.enforceSwarmDispatch, true);
+    assert.equal(activeDefaultBanner.enforceSwarmDispatchActive, true);
+
+    // 3. Active window with explicit enforceSwarmDispatch=false -> inactive enforcement
+    const activeDisabledEnforceBanner = deriveSwarmBannerView(
+      {
+        enabled: true,
+        enforceSwarmDispatch: false,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: nowMs - 60_000,
+        expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+      },
+      nowMs,
+    );
+    assert.equal(activeDisabledEnforceBanner.active, true);
+    assert.equal(activeDisabledEnforceBanner.enforceSwarmDispatch, false);
+    assert.equal(activeDisabledEnforceBanner.enforceSwarmDispatchActive, false);
+
+    // 4. Off or expired windows keep enforceSwarmDispatchActive === false regardless of preference
+    const offExplicitFalse = deriveSwarmBannerView(
+      {
+        enabled: false,
+        enforceSwarmDispatch: false,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: null,
+        expiresAt: null,
+      },
+      nowMs,
+    );
+    assert.equal(offExplicitFalse.enforceSwarmDispatch, false);
+    assert.equal(offExplicitFalse.enforceSwarmDispatchActive, false);
+
+    const expiredDefaultBanner = deriveSwarmBannerView(
+      {
+        enabled: true,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 2,
+        activatedAt: nowMs - 3 * 3_600_000,
+        expiresAt: nowMs - 3_600_000,
+      },
+      nowMs,
+    );
+    assert.equal(expiredDefaultBanner.expired, true);
+    assert.equal(expiredDefaultBanner.enforceSwarmDispatch, true);
+    assert.equal(expiredDefaultBanner.enforceSwarmDispatchActive, false);
+
+    // 5. Summary fast-path (manual active summary with expiresAt === null)
+    const manualSummaryDefault = deriveSwarmBannerView(
+      {
+        enabled: true,
+        active: true,
+        expired: false,
+        providers: [],
+        providerPolicy: "filter",
+        maxDepth: 2,
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: null,
+        activatedAt: nowMs - 10_000,
+        expiresAt: null,
+        remainingMs: null,
+      },
+      nowMs,
+    );
+    assert.equal(manualSummaryDefault.enforceSwarmDispatch, true);
+    assert.equal(manualSummaryDefault.enforceSwarmDispatchActive, true);
+
+    const manualSummaryFalse = deriveSwarmBannerView(
+      {
+        enabled: true,
+        active: true,
+        expired: false,
+        providers: [],
+        providerPolicy: "filter",
+        maxDepth: 2,
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: null,
+        activatedAt: nowMs - 10_000,
+        expiresAt: null,
+        remainingMs: null,
+      },
+      nowMs,
+      { enforceSwarmDispatch: false },
+    );
+    assert.equal(manualSummaryFalse.enforceSwarmDispatch, false);
+    assert.equal(manualSummaryFalse.enforceSwarmDispatchActive, false);
+
+    // Timed SwarmModeSummary also respects top-level options.enforceSwarmDispatch (Wave 5A wire format)
+    const timedSummaryFalse = deriveSwarmBannerView(
+      {
+        enabled: true,
+        active: true,
+        expired: false,
+        providers: [],
+        providerPolicy: "filter",
+        maxDepth: 2,
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: nowMs - 60_000,
+        expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+        remainingMs: 6 * 3_600_000 - 60_000,
+      },
+      nowMs,
+      { enforceSwarmDispatch: false },
+    );
+    assert.equal(timedSummaryFalse.enforceSwarmDispatch, false);
+    assert.equal(timedSummaryFalse.enforceSwarmDispatchActive, false);
+
+    // SwarmModeSettings source always prefers its own enforceSwarmDispatch over summary options
+    const settingsWinsOverOptions = deriveSwarmBannerView(
+      {
+        enabled: true,
+        enforceSwarmDispatch: false,
+        providers: [],
+        providerPolicy: "filter",
+        concurrencyMode: "multiplier",
+        multiplier: 4,
+        targetConcurrency: 16,
+        durationHours: 6,
+        activatedAt: nowMs - 60_000,
+        expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+      },
+      nowMs,
+      { enforceSwarmDispatch: true },
+    );
+    assert.equal(settingsWinsOverOptions.enforceSwarmDispatch, false);
+    assert.equal(settingsWinsOverOptions.enforceSwarmDispatchActive, false);
+
+    // 6. Preview state key & acceptPreviewRpcResult invalidate immediately when enforceSwarmDispatch toggles
+    const enforceOnState = resolveSwarmModeState(
+      buildSwarmModeTogglePatch(undefined, true, {
+        durationHours: 2,
+        enforceSwarmDispatch: true,
+        nowMs,
+      }),
+      nowMs,
+    );
+    const enforceOffState = resolveSwarmModeState(
+      applySwarmModePatch(
+        enforceOnState.configured,
+        { enforceSwarmDispatch: false },
+        nowMs,
+      ),
+      nowMs,
+    );
+
+    const enforceOnKey = buildSwarmPreviewStateKey(enforceOnState);
+    const enforceOffKey = buildSwarmPreviewStateKey(enforceOffState);
+    const summaryDefaultEnforceKey = buildSwarmPreviewStateKey(
+      toSwarmModeSummary(enforceOnState),
+    );
+    const summaryFalseEnforceKey = buildSwarmPreviewStateKey(
+      toSwarmModeSummary(enforceOnState),
+      { enforceSwarmDispatch: false },
+    );
+    assert.notEqual(enforceOnKey, enforceOffKey);
+    assert.equal(summaryDefaultEnforceKey, enforceOnKey);
+    assert.equal(summaryFalseEnforceKey, enforceOffKey);
+
+    const preset = DEFAULT_TEAM_SETTINGS.presets[0]!;
+    const enforceOnPrompt = buildCommanderPrompt({
+      preset,
+      swarmMode: enforceOnState,
+    });
+    const enforceOffPrompt = buildCommanderPrompt({
+      preset,
+      swarmMode: enforceOffState,
+    });
+    assert.match(enforceOnPrompt, /禁直接create_agent/);
+    assert.doesNotMatch(enforceOffPrompt, /禁直接create_agent/);
+
+    // Stale enforce=true RPC result is rejected when UI expects enforce=false
+    assert.equal(
+      acceptPreviewRpcResult({
+        result: {
+          commanderPrompt: enforceOnPrompt,
+          swarmMode: toSwarmModeSummary(enforceOnState),
+          swarmEnforceDispatch: true,
+        },
+        expectedStateKey: enforceOffKey,
+        expectedEnforceSwarmDispatch: false,
+      }),
+      null,
+    );
+
+    // Legacy v0.19 RPC result omitting swarmEnforceDispatch defaults to true:
+    // accepted when UI expects enforce=true, rejected when UI expects enforce=false.
+    const legacyOmittedSummary = toSwarmModeSummary(enforceOnState);
+    assert.equal(
+      acceptPreviewRpcResult({
+        result: {
+          commanderPrompt: enforceOffPrompt,
+          swarmMode: legacyOmittedSummary,
+        },
+        expectedStateKey: enforceOffKey,
+        expectedEnforceSwarmDispatch: false,
+      }),
+      null,
+    );
+    const acceptedLegacyDefault = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: `${enforceOnPrompt}\n<!-- legacy-default-true -->`,
+        swarmMode: legacyOmittedSummary,
+      },
+      expectedStateKey: enforceOnKey,
+      expectedEnforceSwarmDispatch: true,
+    });
+    assert.ok(acceptedLegacyDefault !== null);
+
+    // Explicit swarmEnforceDispatch=false matches enforceOffKey and rejects enforceOnKey
+    assert.equal(
+      acceptPreviewRpcResult({
+        result: {
+          commanderPrompt: enforceOffPrompt,
+          swarmMode: toSwarmModeSummary(enforceOffState),
+          swarmEnforceDispatch: false,
+        },
+        expectedStateKey: enforceOnKey,
+        expectedEnforceSwarmDispatch: true,
+      }),
+      null,
+    );
+    const acceptedEnforceOff = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: `${enforceOffPrompt}\n<!-- rpc-enforce-off -->`,
+        swarmMode: toSwarmModeSummary(enforceOffState),
+        swarmEnforceDispatch: false,
+      },
+      expectedStateKey: enforceOffKey,
+      expectedEnforceSwarmDispatch: false,
+    });
+    assert.ok(acceptedEnforceOff !== null);
+
+    // Matching RPC result is accepted and immediately invalidated by resolveDisplayedPreviewText upon toggle
+    const acceptedEnforceOn = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: `${enforceOnPrompt}\n<!-- rpc-enforce-on -->`,
+        swarmMode: toSwarmModeSummary(enforceOnState),
+        swarmEnforceDispatch: true,
+      },
+      expectedStateKey: enforceOnKey,
+      expectedEnforceSwarmDispatch: true,
+    });
+    assert.ok(acceptedEnforceOn !== null);
+    assert.equal(
+      resolveDisplayedPreviewText({
+        rpcPreview: acceptedEnforceOn,
+        currentStateKey: enforceOnKey,
+        localFallbackPreview: enforceOnPrompt,
+      }),
+      acceptedEnforceOn.text,
+    );
+    assert.equal(
+      resolveDisplayedPreviewText({
+        rpcPreview: acceptedEnforceOn,
+        currentStateKey: enforceOffKey,
+        localFallbackPreview: enforceOffPrompt,
+      }),
+      enforceOffPrompt,
+    );
+
+    // 7. SwarmModeCard wires enforceSwarmDispatch switch inside collapsed Advanced options accordion above safetyBox
+    const cardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-mode-card.tsx"),
+      "utf8",
+    );
+    assert.equal(cardSrc.includes("setInterval"), false);
+    assert.equal(/<(div|span|button|input|svg)\b/i.test(cardSrc), false);
+    assert.match(cardSrc, /settings\.swarm\.enforceSwarmDispatchLabel/);
+    assert.match(cardSrc, /settings\.swarm\.enforceSwarmDispatchHint/);
+    assert.match(cardSrc, /banner\.enforceSwarmDispatch/);
+    assert.match(cardSrc, /onPatch\(\{\s*enforceSwarmDispatch:\s*nextValue\s*\}\)/);
+    const accordionIdx = cardSrc.indexOf("{safetyExpanded ? (");
+    const enforceSwitchIdx = cardSrc.indexOf(
+      "onPatch({ enforceSwarmDispatch: nextValue })",
+    );
+    const safetyBoxIdx = cardSrc.indexOf("style={styles.safetyBox}");
+    assert.ok(
+      enforceSwitchIdx > accordionIdx && enforceSwitchIdx < safetyBoxIdx,
+      "enforceSwarmDispatch switch must be inside the collapsed Advanced options accordion above safetyBox",
+    );
+  });
+
   it("v0.19.1 Wave 2B: deriveSwarmAutoDispatchNotice hides normal/static states and only surfaces real runtime fallback or rejection warnings", () => {
     // Disabled -> hidden
     assert.deepEqual(

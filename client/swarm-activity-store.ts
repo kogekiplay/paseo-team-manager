@@ -3,17 +3,24 @@ import {
   getSwarmBoardDetailRpc,
   getSwarmChangesRpc,
   getSwarmEventsRpc,
+  SWARM_DASHBOARD_PROJECTION_VERSION,
+  swarmDirectoryUpdatesSubscription,
   swarmUpdatesSubscription,
   type SwarmBoardDetailInput,
   type SwarmBoardDetailOutput,
   type SwarmChangesInput,
   type SwarmChangesOutput,
+  type SwarmDashboardProjectionV1,
+  type SwarmDashboardProjectionVersion,
+  type SwarmDirectoryUpdatesEvent,
+  type SwarmDirectoryUpdatesInput,
   type SwarmEventsInput,
   type SwarmEventsOutput,
   type SwarmUpdatesEvent,
   type SwarmUpdatesInput,
   type WorkspaceSwarmBoardSummary,
 } from "../shared/contracts.ts";
+import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
 import {
   DEFAULT_SWARM_EVENT_PAGE,
   mergeSwarmEvents,
@@ -33,11 +40,201 @@ import {
 
 export const EMPTY_SWARM_AGENT_TITLES: ReadonlyMap<string, string> = new Map();
 
+export interface SwarmActivityScopeIdentity {
+  readonly hostId: string | null;
+  readonly workspaceId: string;
+  readonly rootCommanderId: string;
+  readonly runId: string | null;
+  readonly generation: number;
+}
+
+/**
+ * Builds an unambiguous structured scope key from the 5-tuple
+ * `[hostId, workspaceId, rootCommanderId, runId, generation]`.
+ */
+export function buildSwarmActivityScopeKey(
+  scope: SwarmActivityScopeIdentity,
+): string {
+  return JSON.stringify([
+    scope.hostId?.trim() || null,
+    scope.workspaceId.trim(),
+    scope.rootCommanderId.trim(),
+    scope.runId?.trim() || null,
+    scope.generation,
+  ]);
+}
+
 type WithOptionalAgentTitles = {
   readonly agentTitles?: readonly SwarmAgentTitleEntry[];
   readonly removedAgentTitleIds?: readonly string[];
   readonly agentTitlesAuthoritative?: boolean;
 };
+
+function normalizeTitleIdSet(
+  ids: readonly string[] | null | undefined,
+): Set<string> {
+  const set = new Set<string>();
+  if (!ids) return set;
+  for (const rawId of ids) {
+    const trimmed = rawId?.trim();
+    if (trimmed) set.add(trimmed);
+  }
+  return set;
+}
+
+function filterTitlesExcludingRemoved(
+  incoming: readonly SwarmAgentTitleEntry[] | null | undefined,
+  removedIds: ReadonlySet<string>,
+): readonly SwarmAgentTitleEntry[] | undefined {
+  if (!incoming || incoming.length === 0) return incoming ?? undefined;
+  if (removedIds.size === 0) return incoming;
+  return incoming.filter((entry) => {
+    const id = entry.agentId?.trim();
+    return Boolean(id) && !removedIds.has(id!);
+  });
+}
+
+function mergeBaselineTitleEntries(
+  boardTitles: readonly SwarmAgentTitleEntry[] | null | undefined,
+  topLevelTitles: readonly SwarmAgentTitleEntry[] | null | undefined,
+  removedIds: ReadonlySet<string>,
+): readonly SwarmAgentTitleEntry[] | undefined {
+  if (
+    (!boardTitles || boardTitles.length === 0) &&
+    (!topLevelTitles || topLevelTitles.length === 0)
+  ) {
+    return undefined;
+  }
+  const byId = new Map<string, string>();
+  for (const entry of boardTitles ?? []) {
+    const id = entry.agentId?.trim();
+    const title = entry.title?.trim();
+    if (id && title && !removedIds.has(id)) {
+      byId.set(id, title);
+    }
+  }
+  for (const entry of topLevelTitles ?? []) {
+    const id = entry.agentId?.trim();
+    const title = entry.title?.trim();
+    if (id && title && !removedIds.has(id)) {
+      byId.set(id, title);
+    }
+  }
+  return [...byId.entries()].map(([agentId, title]) => ({ agentId, title }));
+}
+
+function collectReferencedSwarmAgentIdsWithDashboard(
+  board: WorkspaceSwarmBoardSummary | null | undefined,
+  events: readonly SwarmEvent[],
+  dashboard: SwarmDashboardProjectionV1 | null | undefined,
+): ReadonlySet<string> {
+  const base = collectReferencedSwarmAgentIds(board, events);
+  if (!dashboard) {
+    return base;
+  }
+  const refs = new Set<string>(base);
+  const add = (id: string | null | undefined) => {
+    const trimmed = id?.trim();
+    if (trimmed) refs.add(trimmed);
+  };
+  add(dashboard.rootCommanderId);
+  for (const member of dashboard.members) {
+    add(member.agentId);
+    add(member.parentAgentId);
+  }
+  for (const other of dashboard.otherAgents) {
+    add(other.agentId);
+  }
+  for (const route of dashboard.messageRoutes) {
+    for (const toId of route.toAgentIds) {
+      add(toId);
+    }
+  }
+  for (const edge of dashboard.graph.edges) {
+    add(edge.fromAgentId);
+    add(edge.toAgentId);
+  }
+  return refs;
+}
+
+/**
+ * Ensures `board.agentTitles` never retains a stale or tombstoned title that
+ * could resurrect a cleared entry when downstream UI helpers inspect both
+ * `board.agentTitles` and `agentTitlesById`.
+ */
+function sanitizeBoardAgentTitles(
+  board: WorkspaceSwarmBoardSummary,
+  reconciledTitles: ReadonlyMap<string, string>,
+  tombstonedIds?: ReadonlySet<string>,
+): WorkspaceSwarmBoardSummary {
+  const existingBoardTitles = (
+    board as WorkspaceSwarmBoardSummary & WithOptionalAgentTitles
+  ).agentTitles;
+  if (!existingBoardTitles || existingBoardTitles.length === 0) {
+    return board;
+  }
+  let changed = false;
+  const cleaned: SwarmAgentTitleEntry[] = [];
+  for (const entry of existingBoardTitles) {
+    const id = entry.agentId?.trim();
+    if (!id) {
+      changed = true;
+      continue;
+    }
+    const latestTitle = reconciledTitles.get(id);
+    if (
+      latestTitle === undefined ||
+      (tombstonedIds?.has(id) && !reconciledTitles.has(id))
+    ) {
+      changed = true;
+      continue;
+    }
+    if (latestTitle !== entry.title) {
+      cleaned.push({ agentId: id, title: latestTitle });
+      changed = true;
+    } else {
+      cleaned.push(entry);
+    }
+  }
+  if (!changed) {
+    return board;
+  }
+  return {
+    ...board,
+    agentTitles: cleaned,
+  } as WorkspaceSwarmBoardSummary;
+}
+
+export function isUnsupportedDirectorySubscriptionError(
+  err: unknown,
+): boolean {
+  if (!err) return false;
+  if (typeof err === "string") {
+    return /unknown subscription|unsupported subscription|method not found|not implemented|no such subscription|subscription.*not found|not supported|does not support/i.test(
+      err,
+    );
+  }
+  if (typeof err === "object") {
+    const record = err as { readonly code?: unknown; readonly message?: unknown };
+    if (
+      typeof record.code === "string" &&
+      /^(METHOD_NOT_FOUND|UNKNOWN_SUBSCRIPTION|UNSUPPORTED|NOT_IMPLEMENTED|ERR_UNSUPPORTED|SUBSCRIPTION_NOT_FOUND)$/i.test(
+        record.code.trim(),
+      )
+    ) {
+      return true;
+    }
+    if (
+      typeof record.message === "string" &&
+      /unknown subscription|unsupported subscription|method not found|not implemented|no such subscription|subscription.*not found|not supported|does not support/i.test(
+        record.message,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export const SWARM_ACTIVITY_COALESCE_DELAY_MS = 350;
 
@@ -52,6 +249,10 @@ export type SwarmUpdatesSubscriptionHandle = (() => void) & {
   readonly ready?: Promise<void>;
 };
 
+export type SwarmDirectoryUpdatesSubscriptionHandle = (() => void) & {
+  readonly ready?: Promise<void>;
+};
+
 export interface SwarmActivityTransport {
   getBoardDetail(input: SwarmBoardDetailInput): Promise<SwarmBoardDetailOutput>;
   getChanges(input: SwarmChangesInput): Promise<SwarmChangesOutput>;
@@ -61,6 +262,11 @@ export interface SwarmActivityTransport {
     onEvent: (event: SwarmUpdatesEvent) => void,
     options?: { onClosed?: (closed: { error?: Error }) => void },
   ): SwarmUpdatesSubscriptionHandle;
+  subscribeDirectoryUpdates?: (
+    input: SwarmDirectoryUpdatesInput,
+    onEvent: (event: SwarmDirectoryUpdatesEvent) => void,
+    options?: { onClosed?: (closed: { error?: Error }) => void },
+  ) => SwarmDirectoryUpdatesSubscriptionHandle;
 }
 
 export interface SwarmActivityTimerApi {
@@ -101,7 +307,67 @@ export interface SwarmActivitySnapshot {
   readonly subscribed: boolean;
   readonly subscriptionState: SwarmSubscriptionState;
   readonly filter: SwarmActivityFilter;
+  /** Negotiated dashboard projection version (`1` when enabled, `null` for legacy servers). */
+  readonly dashboardVersion?: SwarmDashboardProjectionVersion | null;
+  /** Authoritative v1 dashboard projection (members, otherAgents, messageRoutes, graph). */
+  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  /** Authoritative capacity snapshot (available for both active runs and verified empty runs). */
+  readonly authoritativeCapacity?: SwarmAuthoritativeCapacity | null;
+  /** True when the server authoritatively verified no active run exists (distinct from read errors/offline/revoked). */
+  readonly emptyRun?: boolean;
+  /** True when directory scope was revoked (`reason: "revoked"`) and sensitive state was cleared. */
+  readonly directoryRevoked?: boolean;
+  /** True when server advertised v1 but returned board detail without `dashboard` projection. */
+  readonly projectionDegraded?: boolean;
+  /** True when server explicitly rejected `team.swarm_directory_updates` as unsupported. */
+  readonly directorySubscriptionDegraded?: boolean;
+  /** True when v1 directory invalidation subscription is supported on this controller. */
+  readonly directorySubscriptionSupported?: boolean;
+  /** Connection state of the v1 directory invalidation subscription. */
+  readonly directorySubscriptionState?: SwarmSubscriptionState;
+  /** Structured JSON tuple key `[hostId, workspaceId, rootCommanderId, runId, generation]`. */
+  readonly scopeKey?: string;
+  /** Currently focused member ID within the active scope; reset automatically on scope switch or revoke. */
+  readonly focusedMemberId?: string | null;
 }
+
+export const EMPTY_SWARM_ACTIVITY_SNAPSHOT: SwarmActivitySnapshot = {
+  board: null,
+  agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
+  events: [],
+  filteredEvents: [],
+  loading: false,
+  syncing: false,
+  loadingOlder: false,
+  error: null,
+  hasMoreOlder: false,
+  nextBeforeSeq: null,
+  consumedSeq: 0,
+  latestEventSeq: 0,
+  latestSeq: 0,
+  evictedThroughSeq: 0,
+  needsResync: false,
+  subscribed: false,
+  subscriptionState: "disconnected",
+  filter: { taskId: null, kind: null },
+  dashboardVersion: null,
+  dashboard: null,
+  authoritativeCapacity: null,
+  emptyRun: false,
+  directoryRevoked: false,
+  projectionDegraded: false,
+  directorySubscriptionDegraded: false,
+  directorySubscriptionSupported: false,
+  directorySubscriptionState: "disconnected",
+  scopeKey: buildSwarmActivityScopeKey({
+    hostId: null,
+    workspaceId: "",
+    rootCommanderId: "",
+    runId: null,
+    generation: 0,
+  }),
+  focusedMemberId: null,
+};
 
 export function createClientSwarmActivityTransport(
   client: Pick<PluginClientContext, "rpc" | "subscribe">,
@@ -113,6 +379,20 @@ export function createClientSwarmActivityTransport(
     subscribeUpdates: (input, onEvent, options) => {
       const handle = client.subscribe(
         swarmUpdatesSubscription,
+        input,
+        onEvent,
+        options,
+      );
+      return Object.assign(
+        () => {
+          handle();
+        },
+        { ready: handle.ready },
+      );
+    },
+    subscribeDirectoryUpdates: (input, onEvent, options) => {
+      const handle = client.subscribe(
+        swarmDirectoryUpdatesSubscription,
         input,
         onEvent,
         options,
@@ -216,9 +496,16 @@ export function extractLatestContiguousEvents(
 }
 
 export interface SwarmActivityControllerOptions {
+  readonly hostId?: string | null;
   readonly workspaceId: string;
   readonly rootCommanderId: string;
   readonly transport: SwarmActivityTransport;
+  /**
+   * Negotiated from `team.workspace_state.dashboardVersion`.
+   * Only when explicitly set to `1` does the controller send `dashboardVersion: 1`
+   * on board/changes RPCs and subscribe to `team.swarm_directory_updates`.
+   */
+  readonly dashboardVersion?: SwarmDashboardProjectionVersion | null;
   readonly coalesceDelayMs?: number;
   readonly pageSize?: number;
   readonly reconnectDelaysMs?: readonly number[];
@@ -233,8 +520,12 @@ export interface SwarmActivityControllerOptions {
  * - Never calls full `team.workspace_state`; uses `getSwarmBoardDetailRpc` for
  *   initial load / resync and `getSwarmChangesRpc` / `getSwarmEventsRpc` for
  *   incremental sync and pagination.
+ * - Negotiates v1 dashboard projection & `team.swarm_directory_updates` only
+ *   when `dashboardVersion === 1` is explicitly supplied; legacy servers receive
+ *   no new RPC inputs or directory subscription.
  * - Retains a 350ms coalescer (single-shot `setTimeout` only, zero periodic
- *   polling timers) over `team.swarm_updates` bursts.
+ *   polling timers) shared across `team.swarm_updates` and directory `dirty`
+ *   invalidation bursts.
  * - Separates `consumedSeq` from server head `latestEventSeq` so multi-page
  *   incremental sync strictly advances page-by-page via `nextAfterSeq` without
  *   skipping intermediate pages or downgrading a queued full refresh.
@@ -249,10 +540,26 @@ export interface SwarmActivityControllerOptions {
  * - Restartable across `setVisible(false)` / `setVisible(true)` for React
  *   Strict Mode double-mount/unmount cycles.
  */
+function swallowReadyRejection(
+  handle: { readonly ready?: Promise<void> } | null | undefined,
+): void {
+  if (!handle?.ready) {
+    return;
+  }
+  if (typeof handle.ready.catch === "function") {
+    handle.ready.catch(() => {});
+  } else if (typeof handle.ready.then === "function") {
+    handle.ready.then(undefined, () => {});
+  }
+}
+
 export class SwarmActivityController {
+  private readonly hostId: string | null;
   private readonly workspaceId: string;
   private readonly rootCommanderId: string;
   private readonly transport: SwarmActivityTransport;
+  private readonly dashboardVersion: SwarmDashboardProjectionVersion | null;
+  private readonly dashboardV1Enabled: boolean;
   private readonly coalesceDelayMs: number;
   private readonly pageSize: number;
   private readonly reconnectDelaysMs: readonly number[];
@@ -272,6 +579,19 @@ export class SwarmActivityController {
   private catchupRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private catchupRetryAttempt = 0;
   private pendingCatchupKind: "incremental" | "full" = "incremental";
+
+  private unsubscribeDirectoryUpdates: (() => void) | null = null;
+  private directorySubscriptionToken = 0;
+  private directoryReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private directoryReconnectAttempt = 0;
+  private projectionAvailable: boolean;
+  private directorySubscriptionSupported: boolean;
+  private latestDirectoryEventRevision = -1;
+  private latestAppliedDirectoryRevision = -1;
+  private directoryDirtyVersion = 0;
+  private appliedDirectoryDirtyVersion = 0;
+  private pendingDirectoryRefresh = false;
+  private queuedDirectorySyncAfterFlight = false;
 
   private coalesceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingFullResync = false;
@@ -296,34 +616,27 @@ export class SwarmActivityController {
     readonly minRevision: number;
     readonly mutationSeq: number;
   } | null = null;
+  private hasCommittedScope = false;
   private syncInFlight = false;
   private queuedSyncAfterFlight: "none" | "incremental" | "full" = "none";
 
-  private snapshot: SwarmActivitySnapshot = {
-    board: null,
-    agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
-    events: [],
-    filteredEvents: [],
-    loading: false,
-    syncing: false,
-    loadingOlder: false,
-    error: null,
-    hasMoreOlder: false,
-    nextBeforeSeq: null,
-    consumedSeq: 0,
-    latestEventSeq: 0,
-    latestSeq: 0,
-    evictedThroughSeq: 0,
-    needsResync: false,
-    subscribed: false,
-    subscriptionState: "disconnected",
-    filter: { taskId: null, kind: null },
-  };
+  private snapshot: SwarmActivitySnapshot;
 
   constructor(options: SwarmActivityControllerOptions) {
+    this.hostId = options.hostId?.trim() || null;
     this.workspaceId = options.workspaceId;
     this.rootCommanderId = options.rootCommanderId;
     this.transport = options.transport;
+    this.dashboardVersion =
+      options.dashboardVersion === SWARM_DASHBOARD_PROJECTION_VERSION
+        ? SWARM_DASHBOARD_PROJECTION_VERSION
+        : null;
+    this.dashboardV1Enabled =
+      this.dashboardVersion === SWARM_DASHBOARD_PROJECTION_VERSION;
+    this.projectionAvailable = this.dashboardV1Enabled;
+    this.directorySubscriptionSupported =
+      this.dashboardV1Enabled &&
+      typeof this.transport.subscribeDirectoryUpdates === "function";
     this.coalesceDelayMs =
       options.coalesceDelayMs ?? SWARM_ACTIVITY_COALESCE_DELAY_MS;
     this.pageSize = options.pageSize ?? DEFAULT_SWARM_EVENT_PAGE;
@@ -335,6 +648,147 @@ export class SwarmActivityController {
       setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
       clearTimeout: (handle) => globalThis.clearTimeout(handle),
     };
+    this.snapshot = {
+      board: null,
+      agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
+      events: [],
+      filteredEvents: [],
+      loading: false,
+      syncing: false,
+      loadingOlder: false,
+      error: null,
+      hasMoreOlder: false,
+      nextBeforeSeq: null,
+      consumedSeq: 0,
+      latestEventSeq: 0,
+      latestSeq: 0,
+      evictedThroughSeq: 0,
+      needsResync: false,
+      subscribed: false,
+      subscriptionState: "disconnected",
+      filter: { taskId: null, kind: null },
+      dashboardVersion: this.dashboardVersion,
+      dashboard: null,
+      authoritativeCapacity: null,
+      emptyRun: false,
+      directoryRevoked: false,
+      projectionDegraded: false,
+      directorySubscriptionDegraded: false,
+      directorySubscriptionSupported: this.directorySubscriptionSupported,
+      directorySubscriptionState: "disconnected",
+      scopeKey: this.buildScopeKey(null, 0),
+      focusedMemberId: null,
+    };
+  }
+
+  private buildScopeKey(runId: string | null, generation: number): string {
+    return buildSwarmActivityScopeKey({
+      hostId: this.hostId,
+      workspaceId: this.workspaceId,
+      rootCommanderId: this.rootCommanderId,
+      runId,
+      generation,
+    });
+  }
+
+  private getEventServerId(): string {
+    return this.hostId ?? this.workspaceId;
+  }
+
+  private hasActiveSubscription(): boolean {
+    return Boolean(this.unsubscribeUpdates || this.unsubscribeDirectoryUpdates);
+  }
+
+  private hasPendingDirectoryDirty(): boolean {
+    return (
+      this.dashboardV1Enabled &&
+      this.projectionAvailable &&
+      this.snapshot.directoryRevoked !== true &&
+      this.directoryDirtyVersion > this.appliedDirectoryDirtyVersion
+    );
+  }
+
+  private buildBoardDetailInput(): SwarmBoardDetailInput {
+    if (this.dashboardV1Enabled) {
+      return {
+        workspaceId: this.workspaceId,
+        rootCommanderId: this.rootCommanderId,
+        dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION,
+      };
+    }
+    return {
+      workspaceId: this.workspaceId,
+      rootCommanderId: this.rootCommanderId,
+    };
+  }
+
+  private buildChangesInput(params: {
+    readonly runId: string;
+    readonly generation: number;
+    readonly afterSeq: number;
+  }): SwarmChangesInput {
+    if (this.dashboardV1Enabled) {
+      return {
+        workspaceId: this.workspaceId,
+        rootCommanderId: this.rootCommanderId,
+        runId: params.runId,
+        generation: params.generation,
+        afterSeq: params.afterSeq,
+        limit: this.pageSize,
+        dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION,
+      };
+    }
+    return {
+      workspaceId: this.workspaceId,
+      rootCommanderId: this.rootCommanderId,
+      runId: params.runId,
+      generation: params.generation,
+      afterSeq: params.afterSeq,
+      limit: this.pageSize,
+    };
+  }
+
+  private isValidDashboardForScope(
+    dashboard: SwarmDashboardProjectionV1,
+    expectedRunId: string | null,
+    expectedGeneration: number,
+    expectedRevision?: number,
+  ): boolean {
+    if (dashboard.version !== SWARM_DASHBOARD_PROJECTION_VERSION) {
+      return false;
+    }
+    if (dashboard.rootCommanderId.trim() !== this.rootCommanderId.trim()) {
+      return false;
+    }
+    if (dashboard.runId !== expectedRunId) {
+      return false;
+    }
+    if (expectedRunId === null) {
+      return true;
+    }
+    if (dashboard.generation !== expectedGeneration) {
+      return false;
+    }
+    if (
+      expectedRevision !== undefined &&
+      dashboard.revision !== expectedRevision
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  getScopeKey = (): string => {
+    return this.snapshot.scopeKey ?? this.buildScopeKey(null, 0);
+  };
+
+  setFocusedMemberId(agentId: string | null): void {
+    if (this.disposed) return;
+    const normalized = agentId?.trim() || null;
+    if ((this.snapshot.focusedMemberId ?? null) === normalized) {
+      return;
+    }
+    this.emit({ focusedMemberId: normalized });
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -392,9 +846,11 @@ export class SwarmActivityController {
       this.historyEpoch += 1;
       this.syncInFlight = false;
       this.queuedSyncAfterFlight = "none";
+      this.queuedDirectorySyncAfterFlight = false;
       this.emit({
         subscribed: false,
         subscriptionState: "disconnected",
+        directorySubscriptionState: "disconnected",
         loading: false,
         syncing: false,
         loadingOlder: false,
@@ -403,12 +859,19 @@ export class SwarmActivityController {
     }
 
     this.reconnectAttempt = 0;
+    this.directoryReconnectAttempt = 0;
     this.ensureSubscription({
       isReconnect: false,
       skipSyncImmediateCatchup: true,
     });
+    if (this.dashboardV1Enabled) {
+      this.ensureDirectorySubscription({
+        isReconnect: false,
+        skipSyncImmediateCatchup: true,
+      });
+    }
     if (!this.snapshot.board) {
-      void this.loadFull({ showLoading: true });
+      void this.loadFull({ showLoading: !this.snapshot.emptyRun });
     } else if (this.snapshot.needsResync) {
       void this.loadFull({ showLoading: false });
     } else {
@@ -424,6 +887,7 @@ export class SwarmActivityController {
     this.historyEpoch += 1;
     this.syncInFlight = false;
     this.queuedSyncAfterFlight = "none";
+    this.queuedDirectorySyncAfterFlight = false;
     this.announcedHead = null;
     this.teardownSubscriptionAndTimers();
     this.listeners.clear();
@@ -549,7 +1013,25 @@ export class SwarmActivityController {
         skipSyncImmediateCatchup: true,
       });
     }
-    await this.loadFull({ showLoading: this.snapshot.board === null });
+    if (
+      this.visible &&
+      this.dashboardV1Enabled &&
+      this.directorySubscriptionSupported &&
+      !this.unsubscribeDirectoryUpdates
+    ) {
+      this.clearDirectoryReconnectTimer();
+      this.directoryReconnectAttempt = 0;
+      this.ensureDirectorySubscription({
+        isReconnect: true,
+        skipSyncImmediateCatchup: true,
+      });
+    }
+    await this.loadFull({
+      showLoading:
+        this.snapshot.board === null &&
+        !this.snapshot.emptyRun &&
+        !this.snapshot.directoryRevoked,
+    });
   }
 
   async loadFull(options?: {
@@ -562,13 +1044,17 @@ export class SwarmActivityController {
     this.clearCoalesceTimer();
     this.pendingFullResync = false;
     this.pendingIncremental = false;
+    this.pendingDirectoryRefresh = false;
 
     const epoch = ++this.requestEpoch;
     const startBriefMutationSeq = this.briefMutationSeq;
     const startAnnouncedHead = this.announcedHead;
     const stateVersionAtStart = this.announcedStateVersion;
+    const directoryVersionAtStart = this.directoryDirtyVersion;
+    const directoryRevisionAtStart = this.latestDirectoryEventRevision;
     this.syncInFlight = true;
     this.queuedSyncAfterFlight = "none";
+    this.queuedDirectorySyncAfterFlight = false;
     let loadSucceeded = false;
 
     this.emit({
@@ -578,10 +1064,9 @@ export class SwarmActivityController {
     });
 
     try {
-      const detail = await this.transport.getBoardDetail({
-        workspaceId: this.workspaceId,
-        rootCommanderId: this.rootCommanderId,
-      });
+      const detail = await this.transport.getBoardDetail(
+        this.buildBoardDetailInput(),
+      );
 
       if (this.disposed || epoch !== this.requestEpoch) {
         return;
@@ -597,14 +1082,107 @@ export class SwarmActivityController {
       }
 
       if (!detail.found || !detail.board) {
+        const nextScopeKey = this.buildScopeKey(null, 0);
+        const wasSameEmptyRun =
+          this.hasCommittedScope &&
+          this.snapshot.board === null &&
+          this.snapshot.emptyRun === true &&
+          this.snapshot.directoryRevoked !== true &&
+          this.snapshot.scopeKey === nextScopeKey;
+        const scopeChanged =
+          this.hasCommittedScope &&
+          (!wasSameEmptyRun || this.snapshot.scopeKey !== nextScopeKey);
+
         this.historyEpoch += 1;
         this.committedRunFloor = null;
         if (this.announcedHead === startAnnouncedHead) {
           this.announcedHead = null;
         }
+
+        let nextDashboard: SwarmDashboardProjectionV1 | null = null;
+        if (this.dashboardV1Enabled) {
+          if (detail.dashboard === undefined) {
+            this.projectionAvailable = false;
+            nextDashboard = null;
+          } else if (
+            detail.dashboard !== null &&
+            this.isValidDashboardForScope(detail.dashboard, null, 0)
+          ) {
+            this.projectionAvailable = true;
+            nextDashboard = detail.dashboard;
+          } else {
+            nextDashboard = null;
+          }
+        }
+
+        const detailWithTitles = detail as SwarmBoardDetailOutput &
+          WithOptionalAgentTitles;
+        const removedSet = normalizeTitleIdSet(
+          detailWithTitles.removedAgentTitleIds,
+        );
+        const filteredIncoming = filterTitlesExcludingRemoved(
+          detailWithTitles.agentTitles,
+          removedSet,
+        );
+        const hasEmptyRunTitlePayload =
+          this.dashboardV1Enabled ||
+          detail.dashboard !== undefined ||
+          detailWithTitles.agentTitles !== undefined ||
+          detailWithTitles.removedAgentTitleIds !== undefined;
+
+        const nextAgentTitles = hasEmptyRunTitlePayload
+          ? reconcileSwarmAgentTitles({
+              existing: wasSameEmptyRun
+                ? this.snapshot.agentTitlesById
+                : EMPTY_SWARM_AGENT_TITLES,
+              incoming: filteredIncoming,
+              removedIds:
+                removedSet.size > 0 ? [...removedSet] : undefined,
+              authoritative:
+                detailWithTitles.agentTitlesAuthoritative === true,
+              resetAll: !wasSameEmptyRun,
+              referencedAgentIds: collectReferencedSwarmAgentIdsWithDashboard(
+                null,
+                [],
+                nextDashboard,
+              ),
+            })
+          : EMPTY_SWARM_AGENT_TITLES;
+
+        if (
+          scopeChanged &&
+          this.directoryDirtyVersion === directoryVersionAtStart
+        ) {
+          this.latestDirectoryEventRevision = -1;
+          this.latestAppliedDirectoryRevision = -1;
+        } else {
+          this.latestAppliedDirectoryRevision = Math.max(
+            this.latestAppliedDirectoryRevision,
+            directoryRevisionAtStart,
+          );
+        }
+        this.appliedDirectoryDirtyVersion = Math.max(
+          this.appliedDirectoryDirtyVersion,
+          directoryVersionAtStart,
+        );
+        this.hasCommittedScope = true;
+
         this.emit({
           board: null,
-          agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
+          dashboard: nextDashboard,
+          authoritativeCapacity: detail.authoritativeCapacity ?? null,
+          emptyRun: true,
+          directoryRevoked: false,
+          projectionDegraded:
+            this.dashboardV1Enabled && !this.projectionAvailable,
+          scopeKey: nextScopeKey,
+          ...(scopeChanged
+            ? {
+                focusedMemberId: null,
+                filter: { taskId: null, kind: null },
+              }
+            : {}),
+          agentTitlesById: nextAgentTitles,
           events: [],
           loading: false,
           syncing: false,
@@ -619,12 +1197,37 @@ export class SwarmActivityController {
           needsResync: false,
         });
         loadSucceeded = true;
+        this.ensureDirectorySubscriptionIfNeeded();
         return;
       }
 
       const detailBoard = detail.board;
       const detailSeq = detailBoard.eventSeq ?? 0;
       const detailRev = detailBoard.revision;
+      let workingDashboard: SwarmDashboardProjectionV1 | null = null;
+      let hasAuthoritativeDetailDashboard = false;
+      if (this.dashboardV1Enabled) {
+        if (detail.dashboard === undefined) {
+          this.projectionAvailable = false;
+          workingDashboard = null;
+          hasAuthoritativeDetailDashboard = true;
+        } else if (
+          detail.dashboard !== null &&
+          this.isValidDashboardForScope(
+            detail.dashboard,
+            detailBoard.runId,
+            detailBoard.generation,
+            detailRev,
+          )
+        ) {
+          this.projectionAvailable = true;
+          workingDashboard = detail.dashboard;
+          hasAuthoritativeDetailDashboard = true;
+        } else if (detail.dashboard === null) {
+          workingDashboard = null;
+          hasAuthoritativeDetailDashboard = true;
+        }
+      }
 
       const eventsResult = await this.transport.getEvents({
         workspaceId: this.workspaceId,
@@ -683,6 +1286,7 @@ export class SwarmActivityController {
       );
       const catchupEvents: SwarmEvent[] = [];
       const catchupTitleDeltas: SwarmAgentTitleDeltaEntry[] = [];
+      const cumulativeTombstonedIds = new Set<string>();
 
       // If events moved ahead while board_detail and getEvents were in flight,
       // catch up board + events strictly from detailSeq until completely caught
@@ -702,15 +1306,17 @@ export class SwarmActivityController {
           pages += 1;
           let delta: SwarmChangesOutput;
           try {
-            delta = await this.transport.getChanges({
-              workspaceId: this.workspaceId,
-              rootCommanderId: this.rootCommanderId,
-              runId: detailBoard.runId,
-              generation: detailBoard.generation,
-              afterSeq: cursor,
-              limit: this.pageSize,
-            });
+            delta = await this.transport.getChanges(
+              this.buildChangesInput({
+                runId: detailBoard.runId,
+                generation: detailBoard.generation,
+                afterSeq: cursor,
+              }),
+            );
           } catch (err) {
+            if (this.disposed || epoch !== this.requestEpoch) {
+              return;
+            }
             catchupError = err instanceof Error ? err.message : String(err);
             break;
           }
@@ -750,17 +1356,49 @@ export class SwarmActivityController {
             workingBoard = updatedBoard;
           }
           if (passesCatchupDeltaGuard) {
+            if (this.dashboardV1Enabled) {
+              if (
+                delta.dashboard !== undefined &&
+                delta.dashboard !== null &&
+                this.isValidDashboardForScope(
+                  delta.dashboard,
+                  workingBoard.runId,
+                  workingBoard.generation,
+                  workingBoard.revision,
+                )
+              ) {
+                workingDashboard = delta.dashboard;
+                hasAuthoritativeDetailDashboard = true;
+              } else if (delta.dashboard === null) {
+                workingDashboard = null;
+                hasAuthoritativeDetailDashboard = true;
+              }
+            }
+
             const deltaWithTitles = delta as SwarmChangesOutput &
               WithOptionalAgentTitles;
+            const deltaRemovedSet = normalizeTitleIdSet(
+              deltaWithTitles.removedAgentTitleIds,
+            );
+            const deltaFilteredIncoming = filterTitlesExcludingRemoved(
+              deltaWithTitles.agentTitles,
+              deltaRemovedSet,
+            );
+            for (const removedId of deltaRemovedSet) {
+              cumulativeTombstonedIds.add(removedId);
+            }
+            for (const entry of deltaFilteredIncoming ?? []) {
+              const id = entry.agentId?.trim();
+              if (id) cumulativeTombstonedIds.delete(id);
+            }
             if (
-              (deltaWithTitles.agentTitles &&
-                deltaWithTitles.agentTitles.length > 0) ||
-              (deltaWithTitles.removedAgentTitleIds &&
-                deltaWithTitles.removedAgentTitleIds.length > 0)
+              (deltaFilteredIncoming && deltaFilteredIncoming.length > 0) ||
+              deltaRemovedSet.size > 0
             ) {
               catchupTitleDeltas.push({
-                incoming: deltaWithTitles.agentTitles,
-                removedIds: deltaWithTitles.removedAgentTitleIds,
+                incoming: deltaFilteredIncoming,
+                removedIds:
+                  deltaRemovedSet.size > 0 ? [...deltaRemovedSet] : undefined,
               });
             }
           }
@@ -793,6 +1431,10 @@ export class SwarmActivityController {
             break;
           }
           cursor = nextCursor;
+        }
+
+        if (this.disposed || epoch !== this.requestEpoch) {
+          return;
         }
 
         if (!catchupComplete) {
@@ -935,7 +1577,7 @@ export class SwarmActivityController {
           }
           const mergedWindow = mergeSwarmEvents(
             {
-              serverId: this.workspaceId,
+              serverId: this.getEventServerId(),
               rootCommanderId: this.rootCommanderId,
               runId: detailBoard.runId,
               generation: detailBoard.generation,
@@ -943,7 +1585,7 @@ export class SwarmActivityController {
               events: existingValid,
             },
             {
-              serverId: this.workspaceId,
+              serverId: this.getEventServerId(),
               rootCommanderId: this.rootCommanderId,
               runId: detailBoard.runId,
               generation: detailBoard.generation,
@@ -994,7 +1636,24 @@ export class SwarmActivityController {
           : null;
       }
 
-      const committedNextBoard: WorkspaceSwarmBoardSummary = {
+      const nextScopeKey = this.buildScopeKey(
+        workingBoard.runId,
+        workingBoard.generation,
+      );
+      const scopeChanged =
+        this.hasCommittedScope &&
+        (!isSameCommittedRun || this.snapshot.scopeKey !== nextScopeKey);
+
+      const nextDashboard: SwarmDashboardProjectionV1 | null = this
+        .dashboardV1Enabled
+        ? hasAuthoritativeDetailDashboard
+          ? workingDashboard
+          : isSameCommittedRun
+            ? (this.snapshot.dashboard ?? null)
+            : null
+        : null;
+
+      let committedNextBoard: WorkspaceSwarmBoardSummary = {
         ...workingBoard,
         eventSeq: workingConsumedSeq,
         evictedThroughSeq: nextEvictedThrough,
@@ -1009,30 +1668,90 @@ export class SwarmActivityController {
 
       const detailBoardWithTitles = detailBoard as WorkspaceSwarmBoardSummary &
         WithOptionalAgentTitles;
-      // Full reload title reconciliation (R2 P2-7 / R3-2-P2-7):
-      // 1. Reconcile the full-load baseline from `detailBoard` (clearing old run
-      //    titles on run change, or pruning stale unreferenced keys when
-      //    `agentTitlesAuthoritative === true` on same-run reload).
+      const detailTopWithTitles = detail as SwarmBoardDetailOutput &
+        WithOptionalAgentTitles;
+      const baselineRemovedSet = normalizeTitleIdSet([
+        ...(detailBoardWithTitles.removedAgentTitleIds ?? []),
+        ...(detailTopWithTitles.removedAgentTitleIds ?? []),
+      ]);
+      const baselineIncoming = mergeBaselineTitleEntries(
+        detailBoardWithTitles.agentTitles,
+        detailTopWithTitles.agentTitles,
+        baselineRemovedSet,
+      );
+      const baselineAuthoritative =
+        detailTopWithTitles.agentTitlesAuthoritative !== undefined
+          ? detailTopWithTitles.agentTitlesAuthoritative === true
+          : detailBoardWithTitles.agentTitlesAuthoritative === true;
+
+      const allTombstonedIds = new Set<string>(baselineRemovedSet);
+      for (const id of cumulativeTombstonedIds) {
+        allTombstonedIds.add(id);
+      }
+
+      // Full reload title reconciliation (R2 P2-7 / R3-2-P2-7 / v0.20.0 §8.2):
+      // 1. Reconcile the full-load baseline from `detailBoard` + top-level
+      //    `detail` titles (tombstones take precedence over stale entries,
+      //    clearing old run titles on scope switch, and preserving titles
+      //    referenced by `dashboard` members/otherAgents/routes/graph).
       // 2. Sequentially apply every catch-up page's `agentTitles` writes and
-      //    `removedAgentTitleIds` deletions in exact page order so deletions
-      //    emitted during catch-up (e.g. rev 1 -> rev 2) are never lost from
-      //    `agentTitlesById` or lingering in historical events.
+      //    `removedAgentTitleIds` deletions in exact page order.
+      // 3. Strip any tombstoned or pruned titles from `committedNextBoard.agentTitles`
+      //    so stale board copies can never resurrect cleared titles.
       const nextAgentTitles = reconcileSwarmFullLoadAgentTitles({
         existing: this.snapshot.agentTitlesById,
-        baselineIncoming: detailBoardWithTitles.agentTitles,
-        baselineRemovedIds: detailBoardWithTitles.removedAgentTitleIds,
-        baselineAuthoritative:
-          detailBoardWithTitles.agentTitlesAuthoritative === true,
+        baselineIncoming,
+        baselineRemovedIds:
+          baselineRemovedSet.size > 0 ? [...baselineRemovedSet] : undefined,
+        baselineAuthoritative,
         resetAll: !isSameCommittedRun,
-        referencedAgentIds: collectReferencedSwarmAgentIds(
+        referencedAgentIds: collectReferencedSwarmAgentIdsWithDashboard(
           committedNextBoard,
           mergedEvents,
+          nextDashboard,
         ),
         catchupDeltas: catchupTitleDeltas,
       });
 
+      committedNextBoard = sanitizeBoardAgentTitles(
+        committedNextBoard,
+        nextAgentTitles,
+        allTombstonedIds,
+      );
+
+      if (
+        scopeChanged &&
+        this.directoryDirtyVersion === directoryVersionAtStart
+      ) {
+        this.latestDirectoryEventRevision = -1;
+        this.latestAppliedDirectoryRevision = -1;
+      } else {
+        this.latestAppliedDirectoryRevision = Math.max(
+          this.latestAppliedDirectoryRevision,
+          directoryRevisionAtStart,
+        );
+      }
+      this.appliedDirectoryDirtyVersion = Math.max(
+        this.appliedDirectoryDirtyVersion,
+        directoryVersionAtStart,
+      );
+      this.hasCommittedScope = true;
+
       this.emit({
         board: committedNextBoard,
+        dashboard: nextDashboard,
+        authoritativeCapacity: committedNextBoard.authoritativeCapacity,
+        emptyRun: false,
+        directoryRevoked: false,
+        projectionDegraded:
+          this.dashboardV1Enabled && !this.projectionAvailable,
+        scopeKey: nextScopeKey,
+        ...(scopeChanged
+          ? {
+              focusedMemberId: null,
+              filter: { taskId: null, kind: null },
+            }
+          : {}),
         agentTitlesById: nextAgentTitles,
         events: mergedEvents,
         loading: false,
@@ -1052,6 +1771,7 @@ export class SwarmActivityController {
         needsResync: false,
       });
       loadSucceeded = true;
+      this.ensureDirectorySubscriptionIfNeeded();
     } catch (err) {
       if (this.disposed || epoch !== this.requestEpoch) {
         return;
@@ -1064,29 +1784,49 @@ export class SwarmActivityController {
     } finally {
       if (!this.disposed && epoch === this.requestEpoch) {
         this.syncInFlight = false;
+        const directoryDirtyDuringFlight =
+          this.queuedDirectorySyncAfterFlight ||
+          this.directoryDirtyVersion > directoryVersionAtStart;
         if (this.queuedSyncAfterFlight !== "none") {
+          this.queuedDirectorySyncAfterFlight = false;
           this.drainQueuedSync();
+        } else if (directoryDirtyDuringFlight) {
+          this.queuedDirectorySyncAfterFlight = false;
+          this.catchupRetryAttempt = 0;
+          this.clearCatchupRetryTimer();
+          this.drainDirectoryFollowupSync();
         } else {
           const announcedPending = this.resolvePendingAnnouncedCatchupKind();
-          if (loadSucceeded && announcedPending === "none") {
+          const directoryPending = this.hasPendingDirectoryDirty();
+          if (loadSucceeded && announcedPending === "none" && !directoryPending) {
             this.awaitingSubscriptionCatchup = false;
             this.catchupRetryAttempt = 0;
             this.clearCatchupRetryTimer();
             this.finalizeConnectedIfReady();
-          } else if (loadSucceeded && announcedPending !== "none") {
-            if (this.unsubscribeUpdates) {
-              this.scheduleCatchupRetry(announcedPending);
+          } else if (
+            loadSucceeded &&
+            (announcedPending !== "none" || directoryPending)
+          ) {
+            if (this.hasActiveSubscription()) {
+              const retryKind =
+                announcedPending === "full" ||
+                (!this.snapshot.board && directoryPending)
+                  ? "full"
+                  : "incremental";
+              this.scheduleCatchupRetry(retryKind);
             }
           } else if (
-            this.unsubscribeUpdates &&
-            (this.awaitingSubscriptionCatchup || announcedPending !== "none")
+            this.hasActiveSubscription() &&
+            (this.awaitingSubscriptionCatchup ||
+              announcedPending !== "none" ||
+              directoryPending)
           ) {
             const retryKind =
               this.snapshot.needsResync ||
               announcedPending === "full" ||
               !this.snapshot.board
                 ? "full"
-                : announcedPending === "incremental"
+                : announcedPending === "incremental" || directoryPending
                   ? "incremental"
                   : "full";
             this.scheduleCatchupRetry(retryKind);
@@ -1100,7 +1840,7 @@ export class SwarmActivityController {
     if (this.disposed) return;
     const board = this.snapshot.board;
     if (!board) {
-      await this.loadFull({ showLoading: true });
+      await this.loadFull({ showLoading: !this.snapshot.emptyRun });
       return;
     }
 
@@ -1111,21 +1851,23 @@ export class SwarmActivityController {
 
     const epoch = ++this.requestEpoch;
     this.syncInFlight = true;
+    this.queuedDirectorySyncAfterFlight = false;
     const afterSeq = this.snapshot.consumedSeq;
     const stateVersionAtStart = this.announcedStateVersion;
+    const directoryVersionAtStart = this.directoryDirtyVersion;
+    const directoryRevisionAtStart = this.latestDirectoryEventRevision;
     let syncSucceeded = false;
 
     this.emit({ syncing: true, error: null });
 
     try {
-      const delta = await this.transport.getChanges({
-        workspaceId: this.workspaceId,
-        rootCommanderId: this.rootCommanderId,
-        runId: board.runId,
-        generation: board.generation,
-        afterSeq,
-        limit: this.pageSize,
-      });
+      const delta = await this.transport.getChanges(
+        this.buildChangesInput({
+          runId: board.runId,
+          generation: board.generation,
+          afterSeq,
+        }),
+      );
 
       if (this.disposed || epoch !== this.requestEpoch) {
         return;
@@ -1169,7 +1911,7 @@ export class SwarmActivityController {
         (delta.revision > currentBoardSnapshot.revision ||
           (delta.revision === currentBoardSnapshot.revision &&
             incomingMaxSeqForGuard >= currentSeq));
-      const nextBoard = skipBoardRegression
+      let nextBoard = skipBoardRegression
         ? this.snapshot.board
         : applySwarmChangesToBoard(this.snapshot.board, delta);
       const nextEvictedThrough = Math.max(
@@ -1181,7 +1923,7 @@ export class SwarmActivityController {
       if (delta.events.length > 0) {
         const mergedDeltaWindow = mergeSwarmEvents(
           {
-            serverId: this.workspaceId,
+            serverId: this.getEventServerId(),
             rootCommanderId: this.rootCommanderId,
             runId: board.runId,
             generation: board.generation,
@@ -1189,7 +1931,7 @@ export class SwarmActivityController {
             events: this.snapshot.events,
           },
           {
-            serverId: this.workspaceId,
+            serverId: this.getEventServerId(),
             rootCommanderId: this.rootCommanderId,
             runId: board.runId,
             generation: board.generation,
@@ -1238,21 +1980,62 @@ export class SwarmActivityController {
       const deltaWithTitles = delta as SwarmChangesOutput &
         WithOptionalAgentTitles;
       let nextAgentTitles = this.snapshot.agentTitlesById;
+      let nextDashboard = this.snapshot.dashboard ?? null;
       if (passesBoardRevisionGuard) {
+        const deltaRemovedSet = normalizeTitleIdSet(
+          deltaWithTitles.removedAgentTitleIds,
+        );
+        const deltaFilteredIncoming = filterTitlesExcludingRemoved(
+          deltaWithTitles.agentTitles,
+          deltaRemovedSet,
+        );
         // Incremental deltas NEVER replace the full title map (which would wipe
         // titles for retained older history pages); merge incoming and delete
-        // explicitly removed IDs only.
+        // explicitly removed IDs only, with tombstones taking precedence.
         nextAgentTitles = reconcileSwarmAgentTitles({
           existing: this.snapshot.agentTitlesById,
-          incoming: deltaWithTitles.agentTitles,
-          removedIds: deltaWithTitles.removedAgentTitleIds,
+          incoming: deltaFilteredIncoming,
+          removedIds:
+            deltaRemovedSet.size > 0 ? [...deltaRemovedSet] : undefined,
           authoritative: false,
           resetAll: false,
         });
+        if (nextBoard) {
+          nextBoard = sanitizeBoardAgentTitles(
+            nextBoard,
+            nextAgentTitles,
+            deltaRemovedSet,
+          );
+        }
+
+        if (this.dashboardV1Enabled && nextBoard) {
+          if (delta.dashboard === null) {
+            nextDashboard = null;
+          } else if (
+            delta.dashboard !== undefined &&
+            this.isValidDashboardForScope(
+              delta.dashboard,
+              nextBoard.runId,
+              nextBoard.generation,
+              nextBoard.revision,
+            )
+          ) {
+            // Complete replacement of directory, messageRoutes, and graph edges
+            // (never accumulate graph counts across incremental pages).
+            nextDashboard = delta.dashboard;
+          }
+        }
       }
 
       this.emit({
         board: nextBoard,
+        dashboard: nextDashboard,
+        authoritativeCapacity:
+          nextBoard?.authoritativeCapacity ??
+          this.snapshot.authoritativeCapacity ??
+          null,
+        emptyRun: false,
+        directoryRevoked: false,
         agentTitlesById: nextAgentTitles,
         events: nextEvents,
         syncing: false,
@@ -1274,7 +2057,16 @@ export class SwarmActivityController {
           this.emit({ needsResync: true });
         }
       } else {
+        this.appliedDirectoryDirtyVersion = Math.max(
+          this.appliedDirectoryDirtyVersion,
+          directoryVersionAtStart,
+        );
+        this.latestAppliedDirectoryRevision = Math.max(
+          this.latestAppliedDirectoryRevision,
+          directoryRevisionAtStart,
+        );
         syncSucceeded = true;
+        this.ensureDirectorySubscriptionIfNeeded();
       }
     } catch (err) {
       if (this.disposed || epoch !== this.requestEpoch) {
@@ -1287,25 +2079,47 @@ export class SwarmActivityController {
     } finally {
       if (!this.disposed && epoch === this.requestEpoch) {
         this.syncInFlight = false;
+        const directoryDirtyDuringFlight =
+          this.queuedDirectorySyncAfterFlight ||
+          this.directoryDirtyVersion > directoryVersionAtStart;
         if (this.queuedSyncAfterFlight !== "none") {
+          this.queuedDirectorySyncAfterFlight = false;
           this.drainQueuedSync();
+        } else if (directoryDirtyDuringFlight) {
+          this.queuedDirectorySyncAfterFlight = false;
+          this.catchupRetryAttempt = 0;
+          this.clearCatchupRetryTimer();
+          this.drainDirectoryFollowupSync();
         } else {
           const announcedPending = this.resolvePendingAnnouncedCatchupKind();
-          if (syncSucceeded && announcedPending === "none") {
+          const directoryPending = this.hasPendingDirectoryDirty();
+          if (syncSucceeded && announcedPending === "none" && !directoryPending) {
             this.awaitingSubscriptionCatchup = false;
             this.catchupRetryAttempt = 0;
             this.clearCatchupRetryTimer();
             this.finalizeConnectedIfReady();
-          } else if (syncSucceeded && announcedPending !== "none") {
-            if (this.unsubscribeUpdates) {
-              this.scheduleCatchupRetry(announcedPending);
+          } else if (
+            syncSucceeded &&
+            (announcedPending !== "none" || directoryPending)
+          ) {
+            if (this.hasActiveSubscription()) {
+              const retryKind =
+                announcedPending === "full" ||
+                (!this.snapshot.board && directoryPending)
+                  ? "full"
+                  : "incremental";
+              this.scheduleCatchupRetry(retryKind);
             }
           } else if (
-            this.unsubscribeUpdates &&
-            (this.awaitingSubscriptionCatchup || announcedPending !== "none")
+            this.hasActiveSubscription() &&
+            (this.awaitingSubscriptionCatchup ||
+              announcedPending !== "none" ||
+              directoryPending)
           ) {
             const retryKind =
-              this.snapshot.needsResync || announcedPending === "full"
+              this.snapshot.needsResync ||
+              announcedPending === "full" ||
+              !this.snapshot.board
                 ? "full"
                 : "incremental";
             this.scheduleCatchupRetry(retryKind);
@@ -1370,7 +2184,7 @@ export class SwarmActivityController {
 
       const mergedWindow = mergeSwarmEvents(
         {
-          serverId: this.workspaceId,
+          serverId: this.getEventServerId(),
           rootCommanderId: this.rootCommanderId,
           runId: targetRunId,
           generation: targetGeneration,
@@ -1378,7 +2192,7 @@ export class SwarmActivityController {
           events: this.snapshot.events,
         },
         {
-          serverId: this.workspaceId,
+          serverId: this.getEventServerId(),
           rootCommanderId: this.rootCommanderId,
           runId: targetRunId,
           generation: targetGeneration,
@@ -1732,6 +2546,147 @@ export class SwarmActivityController {
     return head.forceFull ? "full" : "incremental";
   }
 
+  handleDirectoryUpdateEvent = (
+    event: SwarmDirectoryUpdatesEvent,
+    options?: { readonly skipImmediateSyncPull?: boolean },
+  ): void => {
+    if (this.disposed || !this.visible || !this.dashboardV1Enabled) return;
+    if (
+      event.workspaceId.trim() !== this.workspaceId.trim() ||
+      event.rootCommanderId.trim() !== this.rootCommanderId.trim()
+    ) {
+      return;
+    }
+
+    if (event.reason === "revoked") {
+      // Immediately clear all sensitive members, off-board agents, titles,
+      // routes, and navigation eligibility, release the revoked directory
+      // subscription handle so manual refresh/recovery can re-subscribe cleanly,
+      // and fence off any in-flight RPCs.
+      this.requestEpoch += 1;
+      this.historyEpoch += 1;
+      this.syncInFlight = false;
+      this.queuedSyncAfterFlight = "none";
+      this.queuedDirectorySyncAfterFlight = false;
+      this.clearCoalesceTimer();
+      this.clearCatchupRetryTimer();
+      this.clearDirectoryReconnectTimer();
+      this.directoryReconnectAttempt = 0;
+      this.directorySubscriptionToken += 1;
+      if (this.unsubscribeDirectoryUpdates) {
+        const releaseDir = this.unsubscribeDirectoryUpdates;
+        this.unsubscribeDirectoryUpdates = null;
+        try {
+          releaseDir();
+        } catch {
+          // Ignore teardown errors on revoked directory subscription
+        }
+      }
+      this.pendingFullResync = false;
+      this.pendingIncremental = false;
+      this.pendingDirectoryRefresh = false;
+      this.announcedHead = null;
+      this.committedRunFloor = null;
+      this.latestDirectoryEventRevision = Math.max(
+        this.latestDirectoryEventRevision,
+        event.revision,
+      );
+      this.latestAppliedDirectoryRevision = this.latestDirectoryEventRevision;
+      this.appliedDirectoryDirtyVersion = this.directoryDirtyVersion;
+      this.hasCommittedScope = true;
+      this.emit({
+        board: null,
+        dashboard: null,
+        authoritativeCapacity: null,
+        agentTitlesById: EMPTY_SWARM_AGENT_TITLES,
+        events: [],
+        emptyRun: false,
+        directoryRevoked: true,
+        directorySubscriptionState: "disconnected",
+        scopeKey: this.buildScopeKey(null, 0),
+        focusedMemberId: null,
+        filter: { taskId: null, kind: null },
+        loading: false,
+        syncing: false,
+        loadingOlder: false,
+        error: null,
+        hasMoreOlder: false,
+        nextBeforeSeq: null,
+        consumedSeq: 0,
+        latestEventSeq: 0,
+        latestSeq: 0,
+        evictedThroughSeq: 0,
+        needsResync: false,
+      });
+      return;
+    }
+
+    if (event.reason === "sync") {
+      // Accept server reset/advance on reconnect handshake.
+      this.latestDirectoryEventRevision = event.revision;
+      if (
+        this.unsubscribeDirectoryUpdates &&
+        this.snapshot.directorySubscriptionState !== "connected"
+      ) {
+        this.directoryReconnectAttempt = 0;
+        this.emit({ directorySubscriptionState: "connected" });
+      }
+      if (options?.skipImmediateSyncPull) {
+        this.latestAppliedDirectoryRevision = event.revision;
+        return;
+      }
+      this.directoryDirtyVersion += 1;
+      if (this.catchupRetryTimer !== null) {
+        this.clearCatchupRetryTimer();
+        this.catchupRetryAttempt = 0;
+      }
+      this.pendingDirectoryRefresh = false;
+      if (this.syncInFlight) {
+        this.queuedDirectorySyncAfterFlight = true;
+        return;
+      }
+      this.drainDirectoryFollowupSync();
+      return;
+    }
+
+    // reason === "dirty": enforce monotonic revision order and drop stale packets.
+    if (
+      this.unsubscribeDirectoryUpdates &&
+      this.snapshot.directorySubscriptionState !== "connected"
+    ) {
+      this.directoryReconnectAttempt = 0;
+      this.emit({ directorySubscriptionState: "connected" });
+    }
+    if (event.revision <= this.latestDirectoryEventRevision) {
+      return;
+    }
+    this.latestDirectoryEventRevision = event.revision;
+    this.directoryDirtyVersion += 1;
+    if (this.catchupRetryTimer !== null) {
+      this.clearCatchupRetryTimer();
+      this.catchupRetryAttempt = 0;
+    }
+
+    if (this.syncInFlight) {
+      this.queuedDirectorySyncAfterFlight = true;
+      return;
+    }
+
+    this.pendingDirectoryRefresh = true;
+    this.scheduleCoalescedFlush();
+  };
+
+  private drainDirectoryFollowupSync(): void {
+    if (this.disposed || !this.visible || this.syncInFlight) {
+      return;
+    }
+    if (!this.snapshot.board || this.snapshot.needsResync) {
+      void this.loadFull({ showLoading: false });
+    } else {
+      void this.syncIncremental();
+    }
+  }
+
   private finalizeConnectedIfReady(): void {
     if (
       this.disposed ||
@@ -1741,6 +2696,8 @@ export class SwarmActivityController {
       this.awaitingSubscriptionCatchup ||
       this.syncInFlight ||
       this.queuedSyncAfterFlight !== "none" ||
+      this.queuedDirectorySyncAfterFlight ||
+      this.hasPendingDirectoryDirty() ||
       this.snapshot.needsResync ||
       this.snapshot.error !== null ||
       this.resolvePendingAnnouncedCatchupKind() !== "none"
@@ -1776,8 +2733,10 @@ export class SwarmActivityController {
       if (this.disposed || !this.visible) return;
       const shouldFull = this.pendingFullResync;
       const shouldInc = this.pendingIncremental;
+      const shouldDir = this.pendingDirectoryRefresh;
       this.pendingFullResync = false;
       this.pendingIncremental = false;
+      this.pendingDirectoryRefresh = false;
 
       if (shouldFull) {
         if (this.syncInFlight) {
@@ -1785,8 +2744,22 @@ export class SwarmActivityController {
         } else {
           void this.loadFull({ showLoading: false });
         }
-      } else if (shouldInc) {
-        void this.syncIncremental();
+      } else if (shouldDir && (!this.snapshot.board || this.snapshot.needsResync)) {
+        if (this.syncInFlight) {
+          this.queuedDirectorySyncAfterFlight = true;
+        } else {
+          void this.loadFull({ showLoading: false });
+        }
+      } else if (shouldInc || shouldDir) {
+        if (this.syncInFlight) {
+          if (shouldInc) {
+            this.queueSync("incremental");
+          } else {
+            this.queuedDirectorySyncAfterFlight = true;
+          }
+        } else {
+          void this.syncIncremental();
+        }
       }
     }, this.coalesceDelayMs);
   }
@@ -1812,7 +2785,8 @@ export class SwarmActivityController {
       return;
     }
     this.clearReconnectTimer();
-    const token = ++this.subscriptionToken;
+    const attemptToken = ++this.subscriptionToken;
+    let attemptClosed = false;
     this.subscriptionConfirmed = false;
     this.awaitingSubscriptionCatchup = true;
 
@@ -1826,7 +2800,15 @@ export class SwarmActivityController {
         this.handleUpdateEvent,
         {
           onClosed: () => {
-            if (this.disposed || token !== this.subscriptionToken) return;
+            if (
+              attemptClosed ||
+              this.disposed ||
+              attemptToken !== this.subscriptionToken
+            ) {
+              return;
+            }
+            attemptClosed = true;
+            this.subscriptionToken += 1;
             this.unsubscribeUpdates = null;
             this.subscriptionConfirmed = false;
             this.awaitingSubscriptionCatchup = false;
@@ -1843,15 +2825,38 @@ export class SwarmActivityController {
         },
       );
     } catch {
-      this.unsubscribeUpdates = null;
-      this.subscriptionConfirmed = false;
-      this.awaitingSubscriptionCatchup = false;
-      this.emit({
-        subscribed: false,
-        subscriptionState: "disconnected",
-      });
-      if (this.visible) {
-        this.scheduleReconnect();
+      if (!attemptClosed && attemptToken === this.subscriptionToken) {
+        attemptClosed = true;
+        this.subscriptionToken += 1;
+        this.unsubscribeUpdates = null;
+        this.subscriptionConfirmed = false;
+        this.awaitingSubscriptionCatchup = false;
+        this.emit({
+          subscribed: false,
+          subscriptionState: "disconnected",
+        });
+        if (this.visible) {
+          this.scheduleReconnect();
+        }
+      }
+      return;
+    }
+
+    // Guard against synchronous `onClosed`, hide, or `dispose` fired before
+    // `subscribeUpdates(...)` returned. Attach a rejection handler to
+    // `handle.ready` before releasing so a subsequent rejection never leaks an
+    // unhandledRejection (R4-2-P1-1).
+    if (
+      attemptClosed ||
+      this.disposed ||
+      !this.visible ||
+      attemptToken !== this.subscriptionToken
+    ) {
+      swallowReadyRejection(handle);
+      try {
+        handle();
+      } catch {
+        // Ignore cleanup errors on invalidated handle
       }
       return;
     }
@@ -1862,7 +2867,13 @@ export class SwarmActivityController {
     );
 
     const onReady = () => {
-      if (this.disposed || !this.visible || token !== this.subscriptionToken) {
+      if (
+        attemptClosed ||
+        this.disposed ||
+        !this.visible ||
+        attemptToken !== this.subscriptionToken ||
+        this.unsubscribeUpdates !== handle
+      ) {
         return;
       }
       this.subscriptionConfirmed = true;
@@ -1903,7 +2914,16 @@ export class SwarmActivityController {
 
     if (hasAsyncReady && handle.ready) {
       handle.ready.then(onReady, () => {
-        if (this.disposed || token !== this.subscriptionToken) return;
+        if (
+          attemptClosed ||
+          this.disposed ||
+          attemptToken !== this.subscriptionToken ||
+          this.unsubscribeUpdates !== handle
+        ) {
+          return;
+        }
+        attemptClosed = true;
+        this.subscriptionToken += 1;
         const current = this.unsubscribeUpdates;
         this.unsubscribeUpdates = null;
         this.subscriptionConfirmed = false;
@@ -1959,12 +2979,15 @@ export class SwarmActivityController {
 
   private scheduleCatchupRetry(kind: "incremental" | "full"): void {
     const announcedPending = this.resolvePendingAnnouncedCatchupKind();
+    const directoryPending = this.hasPendingDirectoryDirty();
     const needsCatchup =
-      this.awaitingSubscriptionCatchup || announcedPending !== "none";
+      this.awaitingSubscriptionCatchup ||
+      announcedPending !== "none" ||
+      directoryPending;
     if (
       this.disposed ||
       !this.visible ||
-      !this.unsubscribeUpdates ||
+      !this.hasActiveSubscription() ||
       !needsCatchup
     ) {
       return;
@@ -1984,8 +3007,9 @@ export class SwarmActivityController {
       this.catchupRetryDelaysMs.length === 0 ||
       this.catchupRetryAttempt >= this.catchupRetryDelaysMs.length
     ) {
-      // Bounded backoff budget exhausted while still behind announced head or
-      // requiring full resync: expose honest degraded resync state.
+      // Bounded backoff budget exhausted while still behind announced head,
+      // pending directory invalidation, or requiring full resync: expose honest
+      // degraded resync state.
       this.emit({
         subscribed: false,
         needsResync: true,
@@ -2006,11 +3030,14 @@ export class SwarmActivityController {
     this.catchupRetryTimer = this.timers.setTimeout(() => {
       this.catchupRetryTimer = null;
       const stillPending = this.resolvePendingAnnouncedCatchupKind();
+      const stillDirectoryPending = this.hasPendingDirectoryDirty();
       if (
         this.disposed ||
         !this.visible ||
-        !this.unsubscribeUpdates ||
-        (!this.awaitingSubscriptionCatchup && stillPending === "none")
+        !this.hasActiveSubscription() ||
+        (!this.awaitingSubscriptionCatchup &&
+          stillPending === "none" &&
+          !stillDirectoryPending)
       ) {
         return;
       }
@@ -2031,6 +3058,249 @@ export class SwarmActivityController {
         void this.syncIncremental();
       }
     }, delayMs);
+  }
+
+  private degradeDirectorySubscription(): void {
+    this.directorySubscriptionSupported = false;
+    this.clearDirectoryReconnectTimer();
+    this.directoryReconnectAttempt = 0;
+    this.appliedDirectoryDirtyVersion = this.directoryDirtyVersion;
+    if (
+      this.snapshot.directorySubscriptionDegraded !== true ||
+      this.snapshot.directorySubscriptionSupported !== false ||
+      this.snapshot.directorySubscriptionState !== "disconnected"
+    ) {
+      this.emit({
+        directorySubscriptionDegraded: true,
+        directorySubscriptionSupported: false,
+        directorySubscriptionState: "disconnected",
+      });
+    }
+  }
+
+  /**
+   * Re-establishes the v1 directory invalidation subscription whenever
+   * authorization is active/restored (via board push, reconnect, or manual
+   * refresh) and no active directory subscription handle or pending backoff
+   * reconnect timer exists (R2-2-P1-1 / R3-2-P1-1).
+   */
+  private ensureDirectorySubscriptionIfNeeded(): void {
+    if (
+      this.disposed ||
+      !this.visible ||
+      !this.dashboardV1Enabled ||
+      !this.directorySubscriptionSupported ||
+      this.unsubscribeDirectoryUpdates ||
+      this.directoryReconnectTimer !== null ||
+      this.snapshot.directoryRevoked === true
+    ) {
+      return;
+    }
+    this.clearDirectoryReconnectTimer();
+    this.directoryReconnectAttempt = 0;
+    this.ensureDirectorySubscription({
+      isReconnect: true,
+      skipSyncImmediateCatchup: true,
+    });
+  }
+
+  private ensureDirectorySubscription(options: {
+    readonly isReconnect: boolean;
+    readonly skipSyncImmediateCatchup?: boolean;
+  }): void {
+    if (
+      !this.dashboardV1Enabled ||
+      !this.directorySubscriptionSupported ||
+      this.unsubscribeDirectoryUpdates ||
+      this.disposed ||
+      !this.visible ||
+      typeof this.transport.subscribeDirectoryUpdates !== "function"
+    ) {
+      return;
+    }
+    this.clearDirectoryReconnectTimer();
+    const attemptToken = ++this.directorySubscriptionToken;
+    let attemptClosed = false;
+    let subscribingNow = true;
+    let handle: SwarmDirectoryUpdatesSubscriptionHandle;
+    try {
+      handle = this.transport.subscribeDirectoryUpdates(
+        {
+          workspaceId: this.workspaceId,
+          rootCommanderId: this.rootCommanderId,
+        },
+        (event) => {
+          if (
+            attemptClosed ||
+            this.disposed ||
+            !this.visible ||
+            attemptToken !== this.directorySubscriptionToken
+          ) {
+            return;
+          }
+          this.handleDirectoryUpdateEvent(event, {
+            skipImmediateSyncPull:
+              subscribingNow && options.skipSyncImmediateCatchup === true,
+          });
+        },
+        {
+          onClosed: (closed) => {
+            if (
+              attemptClosed ||
+              this.disposed ||
+              attemptToken !== this.directorySubscriptionToken
+            ) {
+              return;
+            }
+            attemptClosed = true;
+            this.directorySubscriptionToken += 1;
+            this.unsubscribeDirectoryUpdates = null;
+            if (isUnsupportedDirectorySubscriptionError(closed?.error)) {
+              this.degradeDirectorySubscription();
+              return;
+            }
+            this.emit({ directorySubscriptionState: "disconnected" });
+            if (this.visible) {
+              this.scheduleDirectoryReconnect();
+            }
+          },
+        },
+      );
+    } catch (err) {
+      subscribingNow = false;
+      if (!attemptClosed && attemptToken === this.directorySubscriptionToken) {
+        attemptClosed = true;
+        this.directorySubscriptionToken += 1;
+        this.unsubscribeDirectoryUpdates = null;
+        if (isUnsupportedDirectorySubscriptionError(err)) {
+          this.degradeDirectorySubscription();
+          return;
+        }
+        this.emit({ directorySubscriptionState: "disconnected" });
+        if (this.visible) {
+          this.scheduleDirectoryReconnect();
+        }
+      }
+      return;
+    }
+    subscribingNow = false;
+
+    // Guard against synchronous `onClosed`, `revoked`, hide, or `dispose` fired
+    // before `subscribeDirectoryUpdates(...)` returned (R3-2-P1-1 / R4-2-P1-1).
+    // Always attach a rejection handler to `handle.ready` before releasing so a
+    // subsequent rejection never triggers an unhandledRejection.
+    if (
+      attemptClosed ||
+      this.disposed ||
+      !this.visible ||
+      attemptToken !== this.directorySubscriptionToken
+    ) {
+      swallowReadyRejection(handle);
+      try {
+        handle();
+      } catch {
+        // Ignore cleanup errors on invalidated handle
+      }
+      return;
+    }
+
+    this.unsubscribeDirectoryUpdates = handle;
+    const hasAsyncReady = Boolean(
+      handle.ready && typeof handle.ready.then === "function",
+    );
+    if (hasAsyncReady && handle.ready) {
+      this.emit({
+        directorySubscriptionState: options.isReconnect
+          ? "reconnecting"
+          : "connecting",
+      });
+      handle.ready.then(
+        () => {
+          if (
+            attemptClosed ||
+            this.disposed ||
+            !this.visible ||
+            attemptToken !== this.directorySubscriptionToken ||
+            this.unsubscribeDirectoryUpdates !== handle
+          ) {
+            return;
+          }
+          this.directoryReconnectAttempt = 0;
+          this.emit({ directorySubscriptionState: "connected" });
+        },
+        (err) => {
+          if (
+            attemptClosed ||
+            this.disposed ||
+            attemptToken !== this.directorySubscriptionToken ||
+            this.unsubscribeDirectoryUpdates !== handle
+          ) {
+            return;
+          }
+          attemptClosed = true;
+          this.directorySubscriptionToken += 1;
+          const current = this.unsubscribeDirectoryUpdates;
+          this.unsubscribeDirectoryUpdates = null;
+          if (current) {
+            try {
+              current();
+            } catch {
+              // Ignore cleanup errors on failed directory subscribe
+            }
+          }
+          if (isUnsupportedDirectorySubscriptionError(err)) {
+            this.degradeDirectorySubscription();
+            return;
+          }
+          this.emit({ directorySubscriptionState: "disconnected" });
+          if (this.visible) {
+            this.scheduleDirectoryReconnect();
+          }
+        },
+      );
+    } else {
+      this.directoryReconnectAttempt = 0;
+      this.emit({ directorySubscriptionState: "connected" });
+    }
+  }
+
+  private scheduleDirectoryReconnect(): void {
+    if (
+      !this.dashboardV1Enabled ||
+      !this.directorySubscriptionSupported ||
+      this.disposed ||
+      !this.visible ||
+      this.directoryReconnectTimer !== null ||
+      this.reconnectDelaysMs.length === 0 ||
+      this.directoryReconnectAttempt >= this.reconnectDelaysMs.length
+    ) {
+      return;
+    }
+
+    const delayMs =
+      this.reconnectDelaysMs[this.directoryReconnectAttempt] ?? 2_000;
+    this.directoryReconnectAttempt += 1;
+
+    this.directoryReconnectTimer = this.timers.setTimeout(() => {
+      this.directoryReconnectTimer = null;
+      if (
+        this.disposed ||
+        !this.visible ||
+        this.unsubscribeDirectoryUpdates ||
+        !this.dashboardV1Enabled
+      ) {
+        return;
+      }
+      this.emit({ directorySubscriptionState: "reconnecting" });
+      this.ensureDirectorySubscription({ isReconnect: true });
+    }, delayMs);
+  }
+
+  private clearDirectoryReconnectTimer(): void {
+    if (this.directoryReconnectTimer !== null) {
+      this.timers.clearTimeout(this.directoryReconnectTimer);
+      this.directoryReconnectTimer = null;
+    }
   }
 
   private clearCatchupRetryTimer(): void {
@@ -2057,17 +3327,30 @@ export class SwarmActivityController {
   private teardownSubscriptionAndTimers(): void {
     this.clearCoalesceTimer();
     this.clearReconnectTimer();
+    this.clearDirectoryReconnectTimer();
     this.clearCatchupRetryTimer();
     this.catchupRetryAttempt = 0;
     this.pendingCatchupKind = "incremental";
     this.pendingFullResync = false;
     this.pendingIncremental = false;
+    this.pendingDirectoryRefresh = false;
+    this.queuedDirectorySyncAfterFlight = false;
     this.subscriptionConfirmed = false;
     this.awaitingSubscriptionCatchup = false;
     this.subscriptionToken += 1;
+    this.directorySubscriptionToken += 1;
     if (this.unsubscribeUpdates) {
       const release = this.unsubscribeUpdates;
       this.unsubscribeUpdates = null;
+      try {
+        release();
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+    if (this.unsubscribeDirectoryUpdates) {
+      const release = this.unsubscribeDirectoryUpdates;
+      this.unsubscribeDirectoryUpdates = null;
       try {
         release();
       } catch {

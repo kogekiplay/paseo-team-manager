@@ -15,6 +15,7 @@ import {
   Icon,
   Loading,
   ScrollView,
+  SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -978,8 +979,11 @@ function TeamPanelView({
   }, [panelVisible]);
 
   const swarmBanner = useMemo(
-    () => deriveSwarmBannerView(rawSwarmSource, swarmNowMs),
-    [rawSwarmSource, swarmNowMs],
+    () =>
+      deriveSwarmBannerView(rawSwarmSource, swarmNowMs, {
+        enforceSwarmDispatch: scopedState?.swarmEnforceDispatch,
+      }),
+    [rawSwarmSource, swarmNowMs, scopedState?.swarmEnforceDispatch],
   );
   const resolvedSwarmState = useMemo(
     () => resolveSwarmModeState(rawSwarmSource, swarmNowMs),
@@ -4427,6 +4431,20 @@ function TeamPanelView({
                   );
                 })}
               </View>
+
+              <SettingsSwitch
+                label={t("settings.swarm.enforceSwarmDispatchLabel")}
+                hint={t("settings.swarm.enforceSwarmDispatchHint")}
+                value={swarmBanner.enforceSwarmDispatch}
+                disabled={swarmToggling}
+                onValueChange={(nextValue) => {
+                  if (swarmBanner.enforceSwarmDispatch !== nextValue) {
+                    void handlePatchSwarmMode({
+                      enforceSwarmDispatch: nextValue,
+                    });
+                  }
+                }}
+              />
             </View>
           ) : null}
         </View>
@@ -4917,7 +4935,9 @@ function TeamPanelView({
               const opened = openSwarmDashboardPanel(workspaceLayout, {
                 agentId: targetAgentId,
                 taskId: focus?.focusTaskId,
-                tab: focus?.focusContractKey ? "collaboration" : undefined,
+                tab:
+                  focus?.focusTab ??
+                  (focus?.focusContractKey ? "overview" : undefined),
                 contractKey: focus?.focusContractKey,
                 contractVersion: focus?.focusContractVersion ?? undefined,
               });

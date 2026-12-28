@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
 import type {
+  SwarmBoardDetailInput,
   SwarmBoardDetailOutput,
   SwarmChangesInput,
   SwarmChangesOutput,
+  SwarmDashboardProjectionV1,
+  SwarmDirectoryUpdatesEvent,
+  SwarmDirectoryUpdatesInput,
   SwarmEvent,
   SwarmEventsInput,
   SwarmEventsOutput,
@@ -11,7 +17,10 @@ import type {
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
+import { swarmDirectoryUpdatesSubscription } from "../../shared/contracts.ts";
 import {
+  buildSwarmActivityScopeKey,
+  createClientSwarmActivityTransport,
   extractLatestContiguousEvents,
   filterSwarmEvents,
   SwarmActivityController,
@@ -2499,5 +2508,3154 @@ describe("SwarmActivityController (v0.18.0 Fix Wave 5B regressions)", () => {
     assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-a"), false);
     assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-history"), false);
     ctrl.dispose();
+  });
+});
+
+function makeDashboardProjection(
+  overrides: Partial<SwarmDashboardProjectionV1> = {},
+): SwarmDashboardProjectionV1 {
+  const members = overrides.members ?? [
+    {
+      agentId: "cmd-1",
+      roleId: null,
+      roleKind: "commander",
+      parentAgentId: null,
+      taskId: null,
+      status: "running",
+      pendingWakeup: false,
+      agentWorkspaceId: "ws-1",
+      navigable: true,
+    },
+    {
+      agentId: "agent-fe-1",
+      roleId: "frontend",
+      roleKind: "worker",
+      parentAgentId: "cmd-1",
+      taskId: "t-1",
+      status: "running",
+      pendingWakeup: false,
+      agentWorkspaceId: "ws-1",
+      navigable: true,
+    },
+  ];
+  const otherAgents = overrides.otherAgents ?? [];
+  return {
+    version: 1,
+    rootCommanderId: "cmd-1",
+    runId: "run-1",
+    generation: 1,
+    revision: 5,
+    members,
+    otherAgents,
+    messageRoutes: [],
+    graph: {
+      edges: [],
+      rootAnnouncementCount: 0,
+      retainedMessageCount: 0,
+      evictedThroughRevision: 0,
+      edgesTruncated: false,
+    },
+    membersTotal: members.length,
+    otherAgentsTotal: otherAgents.length,
+    truncated: false,
+    directoryComplete: true,
+    ...overrides,
+  };
+}
+
+function makeManualTimers() {
+  let nextId = 1;
+  const timers = new Map<number, { fn: () => void; ms: number }>();
+  const clearedIds: number[] = [];
+  return {
+    timers,
+    clearedIds,
+    api: {
+      setTimeout: (fn: () => void, ms: number) => {
+        const id = nextId++;
+        timers.set(id, { fn, ms });
+        return id as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeout: (handle: ReturnType<typeof setTimeout>) => {
+        const id = handle as unknown as number;
+        timers.delete(id);
+        clearedIds.push(id);
+      },
+    },
+    fireNext: () => {
+      const entry = timers.entries().next().value as
+        | [number, { fn: () => void; ms: number }]
+        | undefined;
+      assert.ok(entry, "expected a scheduled timer");
+      timers.delete(entry[0]);
+      entry[1].fn();
+      return entry[1].ms;
+    },
+    fireAll: () => {
+      const entries = [...timers.entries()];
+      timers.clear();
+      for (const [, entry] of entries) {
+        entry.fn();
+      }
+    },
+  };
+}
+
+describe("SwarmActivityController (v0.20.0 Wave 2A: v1 projection, directory updates & atomic sync)", () => {
+  it("negotiates dashboardVersion: 1 strictly; legacy servers never receive dashboardVersion input or directory subscription", async () => {
+    const legacyDetailInputs: SwarmBoardDetailInput[] = [];
+    const legacyChangeInputs: SwarmChangesInput[] = [];
+    let legacyDirSubCalls = 0;
+
+    const legacyTransport: SwarmActivityTransport = {
+      async getBoardDetail(input) {
+        legacyDetailInputs.push(input);
+        return {
+          ok: true,
+          found: true,
+          board: makeBoard({ revision: 5, eventSeq: 5 }),
+        };
+      },
+      async getEvents() {
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 5,
+          eventSeq: 5,
+          evictedThroughSeq: 0,
+          events: [makeEvent(5)],
+          nextAfterSeq: 5,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges(input) {
+        legacyChangeInputs.push(input);
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 6,
+          eventSeq: 6,
+          evictedThroughSeq: 0,
+          events: [makeEvent(6)],
+          nextAfterSeq: 6,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: ["tasks"],
+        };
+      },
+      subscribeUpdates() {
+        return () => {};
+      },
+      subscribeDirectoryUpdates() {
+        legacyDirSubCalls += 1;
+        return () => {};
+      },
+    };
+
+    const legacyCtrl = new SwarmActivityController({
+      hostId: "host-a",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      transport: legacyTransport,
+    });
+    legacyCtrl.setVisible(true);
+    await flushMicrotasks();
+    await legacyCtrl.syncIncremental();
+    await flushMicrotasks();
+
+    assert.equal(legacyDetailInputs.length, 1);
+    assert.equal(Object.hasOwn(legacyDetailInputs[0]!, "dashboardVersion"), false);
+    assert.equal(legacyChangeInputs.length, 1);
+    assert.equal(Object.hasOwn(legacyChangeInputs[0]!, "dashboardVersion"), false);
+    assert.equal(legacyDirSubCalls, 0);
+    assert.equal(legacyCtrl.getSnapshot().dashboardVersion, null);
+    assert.equal(legacyCtrl.getSnapshot().dashboard, null);
+    legacyCtrl.dispose();
+
+    // Now test dashboardVersion === 1 negotiated client
+    const v1DetailInputs: SwarmBoardDetailInput[] = [];
+    const v1ChangeInputs: SwarmChangesInput[] = [];
+    const v1DirSubInputs: SwarmDirectoryUpdatesInput[] = [];
+    const initialProj = makeDashboardProjection({ revision: 5 });
+    const updatedProj = makeDashboardProjection({ revision: 6 });
+
+    const v1Transport: SwarmActivityTransport = {
+      async getBoardDetail(input) {
+        v1DetailInputs.push(input);
+        return {
+          ok: true,
+          found: true,
+          board: makeBoard({ revision: 5, eventSeq: 5 }),
+          dashboard: initialProj,
+        };
+      },
+      async getEvents() {
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 5,
+          eventSeq: 5,
+          evictedThroughSeq: 0,
+          events: [makeEvent(5)],
+          nextAfterSeq: 5,
+          nextBeforeSeq: null,
+          hasMore: false,
+          needsResync: false,
+        };
+      },
+      async getChanges(input) {
+        v1ChangeInputs.push(input);
+        return {
+          ok: true,
+          runId: "run-1",
+          generation: 1,
+          revision: 6,
+          eventSeq: 6,
+          evictedThroughSeq: 0,
+          events: [makeEvent(6)],
+          nextAfterSeq: 6,
+          hasMore: false,
+          needsResync: false,
+          tasks: [],
+          changedSections: ["tasks"],
+          dashboard: updatedProj,
+        };
+      },
+      subscribeUpdates() {
+        return () => {};
+      },
+      subscribeDirectoryUpdates(input) {
+        v1DirSubInputs.push(input);
+        return () => {};
+      },
+    };
+
+    const v1Ctrl = new SwarmActivityController({
+      hostId: "host-a",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      transport: v1Transport,
+    });
+    v1Ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    assert.equal(v1DetailInputs.length, 1);
+    assert.equal(v1DetailInputs[0]?.dashboardVersion, 1);
+    assert.deepEqual(v1DirSubInputs, [
+      { workspaceId: "ws-1", rootCommanderId: "cmd-1" },
+    ]);
+    assert.equal(v1Ctrl.getSnapshot().dashboardVersion, 1);
+    assert.deepEqual(v1Ctrl.getSnapshot().dashboard, initialProj);
+
+    await v1Ctrl.syncIncremental();
+    await flushMicrotasks();
+    assert.equal(v1ChangeInputs.length, 1);
+    assert.equal(v1ChangeInputs[0]?.dashboardVersion, 1);
+    assert.deepEqual(v1Ctrl.getSnapshot().dashboard, updatedProj);
+    v1Ctrl.dispose();
+
+    // Verify createClientSwarmActivityTransport wires subscribeDirectoryUpdates to the frozen subscription
+    const subscribedNames: string[] = [];
+    let released = false;
+    const wiredTransport = createClientSwarmActivityTransport({
+      rpc: (async () => ({})) as unknown as Parameters<
+        typeof createClientSwarmActivityTransport
+      >[0]["rpc"],
+      subscribe: ((def: { name: string }) => {
+        subscribedNames.push(def.name);
+        return Object.assign(
+          () => {
+            released = true;
+          },
+          { ready: Promise.resolve() },
+        );
+      }) as unknown as Parameters<
+        typeof createClientSwarmActivityTransport
+      >[0]["subscribe"],
+    });
+    assert.equal(typeof wiredTransport.subscribeDirectoryUpdates, "function");
+    const dirHandle = wiredTransport.subscribeDirectoryUpdates!(
+      { workspaceId: "ws-1", rootCommanderId: "cmd-1" },
+      () => {},
+    );
+    assert.deepEqual(subscribedNames, [swarmDirectoryUpdatesSubscription.name]);
+    dirHandle();
+    assert.equal(released, true);
+  });
+
+  it("handles authoritative empty run without treating it as a load error, distinguishes read errors, and refreshes on directory dirty via getBoardDetail", async () => {
+    const manual = makeManualTimers();
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let detailCalls = 0;
+    let changeCalls = 0;
+    let phase: "empty_v1" | "empty_dirty" | "read_error" | "empty_timeout" =
+      "empty_v1";
+
+    const emptyCap = {
+      totalCap: 6,
+      totalRunning: 1,
+      totalStandby: 1,
+      totalReserved: 0,
+      totalPendingWakeup: 0,
+      totalAvailableSlots: 5,
+      capacityKnown: true,
+      overSubscribedBy: 0,
+      byRole: {},
+    };
+
+    const emptyProj1 = makeDashboardProjection({
+      runId: null,
+      generation: 0,
+      revision: 0,
+      members: [
+        {
+          agentId: "cmd-1",
+          roleId: null,
+          roleKind: "commander",
+          parentAgentId: null,
+          taskId: null,
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      otherAgents: [
+        {
+          agentId: "other-be-1",
+          roleId: "backend",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+    });
+
+    const emptyProj2 = makeDashboardProjection({
+      runId: null,
+      generation: 0,
+      revision: 0,
+      members: emptyProj1.members,
+      otherAgents: [
+        {
+          agentId: "other-be-1",
+          roleId: "backend",
+          status: "idle",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+        {
+          agentId: "other-qa-2",
+          roleId: "qa",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-2",
+          navigable: true,
+        },
+      ],
+    });
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail(input) {
+          detailCalls += 1;
+          assert.equal(input.dashboardVersion, 1);
+          if (phase === "read_error") {
+            return {
+              ok: false,
+              found: false,
+              board: null,
+              error: "backend offline",
+            };
+          }
+          if (phase === "empty_timeout") {
+            return {
+              ok: true,
+              found: false,
+              board: null,
+              dashboard: emptyProj2,
+              authoritativeCapacity: emptyCap,
+              agentTitles: [],
+              agentTitlesAuthoritative: false,
+            };
+          }
+          if (phase === "empty_dirty") {
+            return {
+              ok: true,
+              found: false,
+              board: null,
+              dashboard: emptyProj2,
+              authoritativeCapacity: emptyCap,
+              agentTitles: [
+                { agentId: "other-be-1", title: "[backend] Renamed Idle" },
+                { agentId: "other-qa-2", title: "[qa] New Helper" },
+              ],
+              agentTitlesAuthoritative: true,
+            };
+          }
+          return {
+            ok: true,
+            found: false,
+            board: null,
+            dashboard: emptyProj1,
+            authoritativeCapacity: emptyCap,
+            agentTitles: [
+              { agentId: "other-be-1", title: "[backend] Pre-existing Helper" },
+            ],
+            agentTitlesAuthoritative: true,
+          };
+        },
+        async getEvents() {
+          throw new Error("getEvents must not run on empty run");
+        },
+        async getChanges() {
+          changeCalls += 1;
+          throw new Error("getChanges must not run on empty run");
+        },
+        subscribeUpdates() {
+          return () => {};
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          onDirEvent = onEvent;
+          return () => {};
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    const snap1 = ctrl.getSnapshot();
+    assert.equal(snap1.board, null);
+    assert.equal(snap1.emptyRun, true);
+    assert.equal(snap1.error, null);
+    assert.equal(snap1.directoryRevoked, false);
+    assert.deepEqual(snap1.dashboard, emptyProj1);
+    assert.deepEqual(snap1.authoritativeCapacity, emptyCap);
+    assert.equal(
+      snap1.agentTitlesById.get("other-be-1"),
+      "[backend] Pre-existing Helper",
+    );
+
+    // Directory dirty on empty run refreshes via getBoardDetail (not getChanges)
+    phase = "empty_dirty";
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 1,
+      changedAt: 1_700_000_001_000,
+      reason: "dirty",
+    });
+    assert.equal(manual.fireNext(), 350);
+    await flushMicrotasks();
+
+    assert.equal(detailCalls, 2);
+    assert.equal(changeCalls, 0);
+    const snap2 = ctrl.getSnapshot();
+    assert.equal(snap2.emptyRun, true);
+    assert.equal(snap2.error, null);
+    assert.equal(snap2.dashboard?.otherAgents.length, 2);
+    assert.equal(snap2.agentTitlesById.get("other-be-1"), "[backend] Renamed Idle");
+    assert.equal(snap2.agentTitlesById.get("other-qa-2"), "[qa] New Helper");
+
+    // Non-authoritative title timeout on same empty run preserves existing titles
+    phase = "empty_timeout";
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 2,
+      changedAt: 1_700_000_002_000,
+      reason: "dirty",
+    });
+    manual.fireNext();
+    await flushMicrotasks();
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-be-1"),
+      "[backend] Renamed Idle",
+    );
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-qa-2"),
+      "[qa] New Helper",
+    );
+
+    // Read error (ok: false) sets error and preserves last committed empty-run dashboard
+    phase = "read_error";
+    await ctrl.refreshFull();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().error, "backend offline");
+    assert.deepEqual(ctrl.getSnapshot().dashboard, emptyProj2);
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-be-1"),
+      "[backend] Renamed Idle",
+    );
+
+    ctrl.dispose();
+  });
+
+  it("refreshes members & renames on same revision/eventSeq directory dirty, shares 350ms coalescer, replaces dashboard atomically without accumulating Graph counts, and preserves dashboard when omitted", async () => {
+    const manual = makeManualTimers();
+    let onUpdateEvent: ((ev: SwarmUpdatesEvent) => void) | null = null;
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let changeCalls = 0;
+    let phase:
+      | "same_cursor_dirty"
+      | "multipage_replace"
+      | "omitted_dashboard"
+      | "explicit_empty" = "same_cursor_dirty";
+
+    const projInitial = makeDashboardProjection({
+      revision: 5,
+      otherAgents: [
+        {
+          agentId: "other-1",
+          roleId: "backend",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      graph: {
+        edges: [
+          { fromAgentId: "cmd-1", toAgentId: "agent-fe-1", count: 2, lastRevision: 4 },
+        ],
+        rootAnnouncementCount: 1,
+        retainedMessageCount: 3,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+
+    const projSameCursorRefreshed = makeDashboardProjection({
+      revision: 5,
+      members: [
+        projInitial.members[0]!,
+        { ...projInitial.members[1]!, status: "idle" },
+      ],
+      otherAgents: [
+        {
+          agentId: "other-1",
+          roleId: "backend",
+          status: "idle",
+          pendingWakeup: true,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      graph: projInitial.graph,
+    });
+
+    const projPage1 = makeDashboardProjection({
+      revision: 7,
+      graph: {
+        edges: [
+          { fromAgentId: "cmd-1", toAgentId: "agent-fe-1", count: 3, lastRevision: 6 },
+        ],
+        rootAnnouncementCount: 1,
+        retainedMessageCount: 4,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+    const projPage2 = makeDashboardProjection({
+      revision: 7,
+      graph: {
+        edges: [
+          { fromAgentId: "cmd-1", toAgentId: "agent-fe-1", count: 4, lastRevision: 7 },
+        ],
+        rootAnnouncementCount: 2,
+        retainedMessageCount: 6,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+    const projExplicitEmpty = makeDashboardProjection({
+      revision: 8,
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...makeBoard({ revision: 5, eventSeq: 5 }),
+              agentTitles: [{ agentId: "other-1", title: "Old Helper Name" }],
+            } as WorkspaceSwarmBoardSummary,
+            dashboard: projInitial,
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            nextAfterSeq: 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges(input) {
+          changeCalls += 1;
+          assert.equal(input.dashboardVersion, 1);
+          if (phase === "same_cursor_dirty") {
+            assert.equal(input.afterSeq, 5);
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 5,
+              eventSeq: 5,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 5,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+              dashboard: projSameCursorRefreshed,
+              agentTitles: [{ agentId: "other-1", title: "Renamed Helper Name" }],
+            };
+          }
+          if (phase === "multipage_replace") {
+            if (input.afterSeq === 5) {
+              return {
+                ok: true,
+                runId: "run-1",
+                generation: 1,
+                revision: 7,
+                eventSeq: 7,
+                evictedThroughSeq: 0,
+                events: [makeEvent(6)],
+                nextAfterSeq: 6,
+                hasMore: true,
+                needsResync: false,
+                tasks: [],
+                changedSections: ["messages"],
+                dashboard: projPage1,
+              };
+            }
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 7,
+              eventSeq: 7,
+              evictedThroughSeq: 0,
+              events: [makeEvent(7)],
+              nextAfterSeq: 7,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["messages"],
+              dashboard: projPage2,
+            };
+          }
+          if (phase === "omitted_dashboard") {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 8,
+              eventSeq: 8,
+              evictedThroughSeq: 0,
+              events: [makeEvent(8)],
+              nextAfterSeq: 8,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["tasks"],
+              // dashboard deliberately undefined -> retain committed version
+            };
+          }
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 8,
+            eventSeq: 8,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 8,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+            dashboard: projExplicitEmpty,
+          };
+        },
+        subscribeUpdates(_input, onEvent) {
+          onUpdateEvent = onEvent;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          onDirEvent = onEvent;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    // Burst of swarm_updates + directory dirty within 350ms shares ONE coalesce timer & ONE getChanges call
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 1,
+      changedAt: 1_700_000_001_000,
+      reason: "dirty",
+    });
+    onUpdateEvent!({
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      eventSeq: 5,
+      evictedThroughSeq: 0,
+      status: "active",
+      reason: "capacity",
+      warningCount: 0,
+      errorCount: 0,
+      totalAvailableSlots: 4,
+      totalReserved: 0,
+      updatedAtMs: 1_700_000_001_010,
+    });
+    assert.equal(manual.timers.size, 1, "must share single 350ms coalesce timer");
+    assert.equal(manual.fireNext(), 350);
+    await flushMicrotasks();
+
+    assert.equal(changeCalls, 1);
+    assert.equal(ctrl.getSnapshot().dashboard?.members[1]?.status, "idle");
+    assert.equal(ctrl.getSnapshot().dashboard?.otherAgents[0]?.pendingWakeup, true);
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-1"),
+      "Renamed Helper Name",
+    );
+
+    // Multi-page changes: page 1 -> page 2 replaces graph completely (count === 4, NOT 3+4=7!)
+    phase = "multipage_replace";
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 2,
+      changedAt: 1_700_000_002_000,
+      reason: "dirty",
+    });
+    manual.fireNext();
+    await flushMicrotasks(24);
+    assert.equal(ctrl.getSnapshot().consumedSeq, 7);
+    assert.equal(ctrl.getSnapshot().dashboard?.graph.edges[0]?.count, 4);
+    assert.equal(ctrl.getSnapshot().dashboard?.graph.rootAnnouncementCount, 2);
+
+    // Omitted dashboard (undefined) retains last committed dashboard in same scope
+    phase = "omitted_dashboard";
+    await ctrl.syncIncremental();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().board?.revision, 8);
+    assert.equal(ctrl.getSnapshot().dashboard?.graph.edges[0]?.count, 4);
+
+    // Explicit empty arrays replace & clear collections
+    phase = "explicit_empty";
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 3,
+      changedAt: 1_700_000_003_000,
+      reason: "dirty",
+    });
+    manual.fireNext();
+    await flushMicrotasks();
+    assert.deepEqual(ctrl.getSnapshot().dashboard?.otherAgents, []);
+    assert.deepEqual(ctrl.getSnapshot().dashboard?.graph.edges, []);
+    assert.deepEqual(ctrl.getSnapshot().dashboard?.messageRoutes, []);
+
+    ctrl.dispose();
+  });
+
+  it("records in-flight directory invalidation and runs exactly one follow-up pull after the active request completes", async () => {
+    const manual = makeManualTimers();
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let resolveFirstChange: ((out: SwarmChangesOutput) => void) | null = null;
+    let changeCallCount = 0;
+
+    const projV1 = makeDashboardProjection({ revision: 5 });
+    const projV2 = makeDashboardProjection({
+      revision: 5,
+      otherAgents: [
+        {
+          agentId: "other-in-flight",
+          roleId: "backend",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+    });
+    const projV3 = makeDashboardProjection({
+      revision: 5,
+      otherAgents: [
+        {
+          agentId: "other-in-flight",
+          roleId: "backend",
+          status: "idle",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+    });
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: 5, eventSeq: 5 }),
+            dashboard: projV1,
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            nextAfterSeq: 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          changeCallCount += 1;
+          if (changeCallCount === 1) {
+            return new Promise<SwarmChangesOutput>((resolve) => {
+              resolveFirstChange = resolve;
+            });
+          }
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 5,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+            dashboard: projV3,
+            agentTitles: [{ agentId: "other-in-flight", title: "Final Followup Name" }],
+          };
+        },
+        subscribeUpdates() {
+          return () => {};
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          onDirEvent = onEvent;
+          return () => {};
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    // Trigger first directory dirty and start in-flight getChanges #1
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 1,
+      changedAt: 1_700_000_001_000,
+      reason: "dirty",
+    });
+    manual.fireNext();
+    await flushMicrotasks();
+    assert.equal(changeCallCount, 1);
+
+    // While getChanges #1 is still in flight, two higher directory revisions arrive!
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 2,
+      changedAt: 1_700_000_002_000,
+      reason: "dirty",
+    });
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 3,
+      changedAt: 1_700_000_003_000,
+      reason: "dirty",
+    });
+    assert.equal(changeCallCount, 1, "must not launch overlapping request while in flight");
+
+    // Complete getChanges #1 -> must immediately chain exactly ONE follow-up getChanges #2
+    resolveFirstChange!({
+      ok: true,
+      runId: "run-1",
+      generation: 1,
+      revision: 5,
+      eventSeq: 5,
+      evictedThroughSeq: 0,
+      events: [],
+      nextAfterSeq: 5,
+      hasMore: false,
+      needsResync: false,
+      tasks: [],
+      changedSections: [],
+      dashboard: projV2,
+      agentTitles: [{ agentId: "other-in-flight", title: "Intermediate Name" }],
+    });
+    await flushMicrotasks(24);
+
+    assert.equal(changeCallCount, 2, "must trigger exactly one follow-up pull");
+    assert.equal(ctrl.getSnapshot().dashboard?.otherAgents[0]?.status, "idle");
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-in-flight"),
+      "Final Followup Name",
+    );
+    ctrl.dispose();
+  });
+
+  it("handles directory reason='sync' reconnect catch-up (transparent & after onClosed) and skips duplicate pull on synchronous initial attach", async () => {
+    const manual = makeManualTimers();
+    const dirSubs: Array<{
+      onEvent: (ev: SwarmDirectoryUpdatesEvent) => void;
+      onClosed?: (closed: { error?: Error }) => void;
+      released: boolean;
+    }> = [];
+    let detailCalls = 0;
+    let changeCalls = 0;
+    let latestHelperTitle = "Initial Helper";
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      reconnectDelaysMs: [1_000, 2_000],
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          detailCalls += 1;
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...makeBoard({ revision: 5, eventSeq: 5 }),
+              agentTitles: [{ agentId: "other-1", title: latestHelperTitle }],
+            } as WorkspaceSwarmBoardSummary,
+            dashboard: makeDashboardProjection({ revision: 5 }),
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            nextAfterSeq: 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          changeCalls += 1;
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 5,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+            dashboard: makeDashboardProjection({ revision: 5 }),
+            agentTitles: [{ agentId: "other-1", title: latestHelperTitle }],
+          };
+        },
+        subscribeUpdates() {
+          return () => {};
+        },
+        subscribeDirectoryUpdates(_input, onEvent, options) {
+          const entry = { onEvent, onClosed: options?.onClosed, released: false };
+          dirSubs.push(entry);
+          // Emit synchronous initial sync handshake on first attach only
+          if (dirSubs.length === 1) {
+            onEvent({
+              workspaceId: "ws-1",
+              rootCommanderId: "cmd-1",
+              revision: 4,
+              changedAt: 1_700_000_000_000,
+              reason: "sync",
+            });
+          }
+          return () => {
+            entry.released = true;
+          };
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(detailCalls, 1, "synchronous initial sync must not duplicate initial loadFull");
+    assert.equal(changeCalls, 0);
+
+    // 1. Transparent reconnect pushes reason="sync" (even with reset revision=0) -> immediate pull!
+    latestHelperTitle = "Renamed During Transparent Reconnect";
+    dirSubs[0]!.onEvent({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 0,
+      changedAt: 1_700_000_005_000,
+      reason: "sync",
+    });
+    await flushMicrotasks();
+    assert.equal(changeCalls, 1);
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-1"),
+      "Renamed During Transparent Reconnect",
+    );
+
+    // 2. Directory subscription drops via onClosed -> bounded backoff reconnect -> sync triggers pull!
+    dirSubs[0]!.onClosed?.({ error: new Error("socket dropped") });
+    assert.equal(manual.timers.size, 1);
+    assert.equal(manual.fireNext(), 1_000);
+    assert.equal(dirSubs.length, 2);
+
+    latestHelperTitle = "Renamed After Reconnect";
+    dirSubs[1]!.onEvent({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 1,
+      changedAt: 1_700_000_006_000,
+      reason: "sync",
+    });
+    await flushMicrotasks();
+    assert.equal(changeCalls, 2);
+    assert.equal(
+      ctrl.getSnapshot().agentTitlesById.get("other-1"),
+      "Renamed After Reconnect",
+    );
+
+    ctrl.dispose();
+    assert.equal(dirSubs[1]!.released, true);
+  });
+
+  it("clears sensitive members, off-board agents, titles, routes, focus & blocks late in-flight RPC resurrection on directory reason='revoked'", async () => {
+    const manual = makeManualTimers();
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let resolveInFlightChange: ((out: SwarmChangesOutput) => void) | null = null;
+    let changeCalls = 0;
+
+    const activeProj = makeDashboardProjection({
+      revision: 5,
+      otherAgents: [
+        {
+          agentId: "secret-helper",
+          roleId: "backend",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      messageRoutes: [
+        {
+          messageId: "message-4",
+          revision: 4,
+          toAgentIds: ["agent-fe-1"],
+          audience: "direct",
+          recipientCount: 1,
+          recipientsTruncated: false,
+        },
+      ],
+    });
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...makeBoard({ revision: 5, eventSeq: 5 }),
+              agentTitles: [
+                { agentId: "agent-fe-1", title: "Sensitive FE Session" },
+                { agentId: "secret-helper", title: "Sensitive Off-board Helper" },
+              ],
+            } as WorkspaceSwarmBoardSummary,
+            dashboard: activeProj,
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            nextAfterSeq: 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          changeCalls += 1;
+          return new Promise<SwarmChangesOutput>((resolve) => {
+            resolveInFlightChange = resolve;
+          });
+        },
+        subscribeUpdates() {
+          return () => {};
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          onDirEvent = onEvent;
+          return () => {};
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    ctrl.setFocusedMemberId("agent-fe-1");
+    ctrl.setFilter({ taskId: "t-1" });
+    assert.equal(ctrl.getSnapshot().dashboard?.otherAgents.length, 1);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 2);
+
+    // Kick off an in-flight getChanges before revocation arrives
+    const inFlightSync = ctrl.syncIncremental();
+    await flushMicrotasks();
+    assert.equal(changeCalls, 1);
+
+    // Scope revoked!
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 9,
+      changedAt: 1_700_000_009_000,
+      reason: "revoked",
+    });
+
+    const revokedSnap = ctrl.getSnapshot();
+    assert.equal(revokedSnap.directoryRevoked, true);
+    assert.equal(revokedSnap.emptyRun, false);
+    assert.equal(revokedSnap.board, null);
+    assert.equal(revokedSnap.dashboard, null);
+    assert.equal(revokedSnap.authoritativeCapacity, null);
+    assert.equal(revokedSnap.agentTitlesById.size, 0);
+    assert.deepEqual(revokedSnap.events, []);
+    assert.equal(revokedSnap.focusedMemberId, null);
+    assert.deepEqual(revokedSnap.filter, { taskId: null, kind: null });
+    assert.equal(
+      revokedSnap.scopeKey,
+      buildSwarmActivityScopeKey({
+        hostId: "host-1",
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        runId: null,
+        generation: 0,
+      }),
+    );
+
+    // Late in-flight getChanges resolves AFTER revocation -> MUST be dropped!
+    resolveInFlightChange!({
+      ok: true,
+      runId: "run-1",
+      generation: 1,
+      revision: 6,
+      eventSeq: 6,
+      evictedThroughSeq: 0,
+      events: [makeEvent(6)],
+      nextAfterSeq: 6,
+      hasMore: false,
+      needsResync: false,
+      tasks: [],
+      changedSections: ["tasks"],
+      dashboard: makeDashboardProjection({ revision: 6 }),
+      agentTitles: [{ agentId: "secret-helper", title: "Resurrected Secret" }],
+    });
+    await inFlightSync;
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().directoryRevoked, true);
+    assert.equal(ctrl.getSnapshot().board, null);
+    assert.equal(ctrl.getSnapshot().dashboard, null);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 0);
+
+    // Stale dirty with revision <= 9 is also dropped
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 8,
+      changedAt: 1_700_000_008_000,
+      reason: "dirty",
+    });
+    assert.equal(manual.timers.size, 0);
+    ctrl.dispose();
+  });
+
+  it("drops out-of-order/wrong-scope directory events, stale/mismatched dashboards, enforces title tombstones without board.agentTitles resurrection, and preserves dashboard-referenced titles on authoritative reload", async () => {
+    const manual = makeManualTimers();
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let changeCalls = 0;
+    let phase:
+      | "initial"
+      | "stale_delta"
+      | "wrong_scope_dashboard"
+      | "tombstone_delta"
+      | "post_tombstone_delta"
+      | "authoritative_reload" = "initial";
+
+    const projInitial = makeDashboardProjection({
+      revision: 5,
+      otherAgents: [
+        {
+          agentId: "other-kept",
+          roleId: "backend",
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      messageRoutes: [
+        {
+          messageId: "message-3",
+          revision: 3,
+          toAgentIds: ["route-recipient"],
+          audience: "direct",
+          recipientCount: 1,
+          recipientsTruncated: false,
+        },
+      ],
+      graph: {
+        edges: [
+          { fromAgentId: "graph-actor", toAgentId: "agent-fe-1", count: 1, lastRevision: 4 },
+        ],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 1,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          if (phase === "authoritative_reload") {
+            return {
+              ok: true,
+              found: true,
+              board: {
+                ...makeBoard({ revision: 7, eventSeq: 7 }),
+                agentTitles: [
+                  { agentId: "agent-fe-1", title: "FE Kept" },
+                  // Even if board.agentTitles has stale tombstoned entry, top-level tombstone must win!
+                  { agentId: "agent-cleared", title: "Should Never Resurrect" },
+                ],
+                agentTitlesAuthoritative: true,
+              } as WorkspaceSwarmBoardSummary,
+              removedAgentTitleIds: ["agent-cleared"],
+              dashboard: { ...projInitial, revision: 7 },
+            };
+          }
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...makeBoard({ revision: 5, eventSeq: 5 }),
+              agentTitles: [
+                { agentId: "agent-fe-1", title: "FE Initial" },
+                { agentId: "agent-cleared", title: "Cleared Target" },
+                { agentId: "other-kept", title: "Off-board Kept" },
+                { agentId: "route-recipient", title: "Route Recipient Kept" },
+                { agentId: "graph-actor", title: "Graph Actor Kept" },
+                { agentId: "truly-unused", title: "Unreferenced Stale" },
+              ],
+              agentTitlesAuthoritative: true,
+            } as WorkspaceSwarmBoardSummary,
+            dashboard: projInitial,
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: phase === "authoritative_reload" ? 7 : 5,
+            eventSeq: phase === "authoritative_reload" ? 7 : 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(phase === "authoritative_reload" ? 7 : 5)],
+            nextAfterSeq: phase === "authoritative_reload" ? 7 : 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          changeCalls += 1;
+          if (phase === "stale_delta") {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 4, // stale!
+              eventSeq: 4,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 5,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+              dashboard: makeDashboardProjection({ revision: 4, otherAgents: [] }),
+              agentTitles: [{ agentId: "agent-fe-1", title: "STALE V4" }],
+            };
+          }
+          if (phase === "wrong_scope_dashboard") {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 5,
+              eventSeq: 5,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 5,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+              dashboard: makeDashboardProjection({
+                rootCommanderId: "cmd-OTHER",
+                revision: 5,
+                otherAgents: [],
+              }),
+            };
+          }
+          if (phase === "tombstone_delta") {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 6,
+              eventSeq: 6,
+              evictedThroughSeq: 0,
+              events: [makeEvent(6)],
+              nextAfterSeq: 6,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: ["tasks"],
+              // Same payload carries stale incoming entry alongside tombstone: tombstone MUST win!
+              agentTitles: [{ agentId: "agent-cleared", title: "Stale Same-Payload Copy" }],
+              removedAgentTitleIds: ["agent-cleared"],
+            };
+          }
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 7,
+            eventSeq: 7,
+            evictedThroughSeq: 0,
+            events: [makeEvent(7)],
+            nextAfterSeq: 7,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: ["tasks"],
+          };
+        },
+        subscribeUpdates() {
+          return () => {};
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          onDirEvent = onEvent;
+          return () => {};
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+
+    // 1. Out-of-scope directory events are ignored
+    onDirEvent!({
+      workspaceId: "ws-other",
+      rootCommanderId: "cmd-1",
+      revision: 10,
+      changedAt: 1_700_000_001_000,
+      reason: "dirty",
+    });
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-other",
+      revision: 10,
+      changedAt: 1_700_000_001_000,
+      reason: "dirty",
+    });
+    assert.equal(manual.timers.size, 0);
+
+    // 2. Monotonic dirty revision drops lower/duplicate revisions
+    phase = "stale_delta";
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 5,
+      changedAt: 1_700_000_002_000,
+      reason: "dirty",
+    });
+    manual.fireNext();
+    await flushMicrotasks();
+    assert.equal(changeCalls, 1);
+    // Stale rev 4 delta must NOT overwrite dashboard or title
+    assert.equal(ctrl.getSnapshot().dashboard?.otherAgents.length, 1);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-fe-1"), "FE Initial");
+
+    // Duplicate rev 5 and lower rev 3 dirty packets are ignored
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 5,
+      changedAt: 1_700_000_003_000,
+      reason: "dirty",
+    });
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 3,
+      changedAt: 1_700_000_004_000,
+      reason: "dirty",
+    });
+    assert.equal(manual.timers.size, 0);
+
+    // 3. Mismatched rootCommanderId inside delta.dashboard is ignored
+    phase = "wrong_scope_dashboard";
+    await ctrl.syncIncremental();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().dashboard?.rootCommanderId, "cmd-1");
+    assert.equal(ctrl.getSnapshot().dashboard?.otherAgents.length, 1);
+
+    // 4. Tombstone removes agent-cleared from BOTH agentTitlesById AND board.agentTitles
+    phase = "tombstone_delta";
+    await ctrl.syncIncremental();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-cleared"), false);
+    const boardTitlesAfterTombstone = ctrl.getSnapshot().board?.agentTitles ?? [];
+    assert.equal(
+      boardTitlesAfterTombstone.some((entry) => entry.agentId === "agent-cleared"),
+      false,
+      "board.agentTitles must strip tombstoned IDs so stale copies cannot resurrect them",
+    );
+
+    // 5. Subsequent delta without titles keeps agent-cleared absent
+    phase = "post_tombstone_delta";
+    await ctrl.syncIncremental();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("agent-cleared"), false);
+
+    // 6. Authoritative full reload keeps dashboard-referenced titles (otherAgents, messageRoutes, graph)
+    //    prunes truly-unused, and honors top-level removedAgentTitleIds over stale board.agentTitles
+    phase = "authoritative_reload";
+    await ctrl.refreshFull();
+    await flushMicrotasks();
+    const titles = ctrl.getSnapshot().agentTitlesById;
+    assert.equal(titles.get("agent-fe-1"), "FE Kept");
+    assert.equal(titles.get("other-kept"), "Off-board Kept");
+    assert.equal(titles.get("route-recipient"), "Route Recipient Kept");
+    assert.equal(titles.get("graph-actor"), "Graph Actor Kept");
+    assert.equal(titles.has("truly-unused"), false);
+    assert.equal(titles.has("agent-cleared"), false);
+    assert.equal(
+      (ctrl.getSnapshot().board?.agentTitles ?? []).some(
+        (entry) => entry.agentId === "agent-cleared",
+      ),
+      false,
+    );
+
+    ctrl.dispose();
+  });
+
+  it("uses delimiter-safe structured scopeKey, resets focus/filter/titles/directory watermark on scope switch, and cleanly tears down directory subscriptions on hide/Strict Mode/dispose with zero setInterval", async () => {
+    // 1. Delimiter ambiguity check for buildSwarmActivityScopeKey
+    const keyA = buildSwarmActivityScopeKey({
+      hostId: "h:1",
+      workspaceId: "ws",
+      rootCommanderId: "cmd",
+      runId: "r:1",
+      generation: 1,
+    });
+    const keyB = buildSwarmActivityScopeKey({
+      hostId: "h",
+      workspaceId: "1:ws",
+      rootCommanderId: "cmd",
+      runId: "r:1",
+      generation: 1,
+    });
+    assert.notEqual(keyA, keyB);
+
+    // 2. Scope switch reset + Strict Mode double-mount + hide/dispose cleanup
+    const manual = makeManualTimers();
+    let activeDirSubs = 0;
+    let totalDirSubs = 0;
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let onDirClosed: ((closed: { error?: Error }) => void) | undefined;
+    let currentRun: "run-1" | "run-2" = "run-1";
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host:alpha",
+      workspaceId: "ws:1",
+      rootCommanderId: "cmd:1",
+      dashboardVersion: 1,
+      reconnectDelaysMs: [1_000],
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          const gen = currentRun === "run-1" ? 1 : 2;
+          return {
+            ok: true,
+            found: true,
+            board: {
+              ...makeBoard({
+                runId: currentRun,
+                generation: gen,
+                revision: 2,
+                eventSeq: 2,
+              }),
+              agentTitles: [
+                {
+                  agentId: currentRun === "run-1" ? "a-run1" : "a-run2",
+                  title: currentRun === "run-1" ? "Run 1 Agent" : "Run 2 Agent",
+                },
+              ],
+            } as WorkspaceSwarmBoardSummary,
+            dashboard: makeDashboardProjection({
+              rootCommanderId: "cmd:1",
+              runId: currentRun,
+              generation: gen,
+              revision: 2,
+            }),
+          };
+        },
+        async getEvents() {
+          const gen = currentRun === "run-1" ? 1 : 2;
+          return {
+            ok: true,
+            runId: currentRun,
+            generation: gen,
+            revision: 2,
+            eventSeq: 2,
+            evictedThroughSeq: 0,
+            events: [makeEvent(2)],
+            nextAfterSeq: 2,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          const gen = currentRun === "run-1" ? 1 : 2;
+          return {
+            ok: true,
+            runId: currentRun,
+            generation: gen,
+            revision: 2,
+            eventSeq: 2,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 2,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+            dashboard: makeDashboardProjection({
+              rootCommanderId: "cmd:1",
+              runId: currentRun,
+              generation: gen,
+              revision: 2,
+            }),
+          };
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, onEvent, options) {
+          activeDirSubs += 1;
+          totalDirSubs += 1;
+          let released = false;
+          const release = () => {
+            if (!released) {
+              released = true;
+              activeDirSubs -= 1;
+            }
+          };
+          onDirEvent = onEvent;
+          onDirClosed = (closed) => {
+            release();
+            options?.onClosed?.(closed);
+          };
+          return Object.assign(release, { ready: Promise.resolve() });
+        },
+      },
+    });
+
+    // Strict Mode double-mount: visible true -> false -> true
+    ctrl.setVisible(true);
+    assert.equal(activeDirSubs, 1);
+    ctrl.setVisible(false);
+    assert.equal(activeDirSubs, 0, "hiding must release directory subscription immediately");
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(activeDirSubs, 1);
+    assert.equal(totalDirSubs, 2);
+
+    // Establish focus, filter, and directory revision 5 on run-1
+    ctrl.setFocusedMemberId("agent-fe-1");
+    ctrl.setFilter({ taskId: "t-1" });
+    onDirEvent!({
+      workspaceId: "ws:1",
+      rootCommanderId: "cmd:1",
+      revision: 5,
+      changedAt: 1_700_000_005_000,
+      reason: "dirty",
+    });
+    manual.fireNext();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().focusedMemberId, "agent-fe-1");
+    assert.equal(ctrl.getSnapshot().filter.taskId, "t-1");
+    const run1ScopeKey = ctrl.getScopeKey();
+
+    // Switch to run-2 -> resets scopeKey, focus, filter, titles, and directory watermark
+    currentRun = "run-2";
+    await ctrl.refreshFull();
+    await flushMicrotasks();
+
+    assert.notEqual(ctrl.getScopeKey(), run1ScopeKey);
+    assert.equal(ctrl.getSnapshot().focusedMemberId, null);
+    assert.deepEqual(ctrl.getSnapshot().filter, { taskId: null, kind: null });
+    assert.equal(ctrl.getSnapshot().agentTitlesById.has("a-run1"), false);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("a-run2"), "Run 2 Agent");
+
+    // Because directory watermark reset on scope switch, rev=1 on new scope is accepted
+    onDirEvent!({
+      workspaceId: "ws:1",
+      rootCommanderId: "cmd:1",
+      revision: 1,
+      changedAt: 1_700_000_006_000,
+      reason: "dirty",
+    });
+    assert.equal(manual.timers.size, 1);
+
+    // Trigger a pending directory reconnect timer, then hide -> timer & subscription fully cleared
+    onDirClosed?.({});
+    assert.equal(activeDirSubs, 0);
+    assert.ok(manual.timers.size >= 1);
+    ctrl.setVisible(false);
+    assert.equal(manual.timers.size, 0, "hiding must clear all pending timers");
+    assert.equal(activeDirSubs, 0);
+
+    // Re-show and dispose -> clean teardown
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(activeDirSubs, 1);
+    ctrl.dispose();
+    assert.equal(activeDirSubs, 0);
+    assert.equal(manual.timers.size, 0);
+
+    // Static guard: zero setInterval usage in swarm-activity-store.ts
+    const storeSource = fs.readFileSync(
+      path.join(process.cwd(), "client", "swarm-activity-store.ts"),
+      "utf8",
+    );
+    assert.doesNotMatch(storeSource, /\bsetInterval\b/);
+  });
+
+  it("Wave 5B P1-1: directory revoked releases the old subscription handle immediately and allows full re-subscribe recovery on refreshFull", async () => {
+    const manual = makeManualTimers();
+    let dirSubSeq = 0;
+    let activeDirSubs = 0;
+    const releasedSeqs: number[] = [];
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let phase: "initial" | "recovered" = "initial";
+
+    const ctrl = new SwarmActivityController({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          const rev = phase === "initial" ? 1 : 2;
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: rev, eventSeq: rev }),
+            dashboard: makeDashboardProjection({
+              revision: rev,
+              members: [
+                {
+                  agentId: "agent-a",
+                  roleId: "frontend",
+                  roleKind: "worker",
+                  parentAgentId: "cmd-1",
+                  taskId: null,
+                  status: "running",
+                  pendingWakeup: false,
+                  agentWorkspaceId: "ws-1",
+                  navigable: true,
+                },
+              ],
+            }),
+            agentTitles: [
+              {
+                agentId: "agent-a",
+                title: phase === "initial" ? "Worker Initial" : "Worker Recovered",
+              },
+            ],
+          };
+        },
+        async getEvents() {
+          const rev = phase === "initial" ? 1 : 2;
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: rev,
+            eventSeq: rev,
+            evictedThroughSeq: 0,
+            events: [makeEvent(rev)],
+            nextAfterSeq: rev,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          const rev = phase === "initial" ? 1 : 2;
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: rev,
+            eventSeq: rev,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: rev,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+          };
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          const seq = ++dirSubSeq;
+          activeDirSubs += 1;
+          let released = false;
+          onDirEvent = onEvent;
+          return Object.assign(
+            () => {
+              if (!released) {
+                released = true;
+                activeDirSubs -= 1;
+                releasedSeqs.push(seq);
+              }
+            },
+            { ready: Promise.resolve() },
+          );
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(dirSubSeq, 1);
+    assert.equal(activeDirSubs, 1);
+    assert.equal(ctrl.getSnapshot().directoryRevoked, false);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-a"), "Worker Initial");
+
+    // Revoke access -> MUST release handle #1 immediately and scrub sensitive data
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 9,
+      changedAt: 1_700_000_010_000,
+      reason: "revoked",
+    });
+
+    assert.equal(activeDirSubs, 0, "revoked must release the active directory subscription handle");
+    assert.deepEqual(releasedSeqs, [1]);
+    assert.equal(ctrl.getSnapshot().directoryRevoked, true);
+    assert.equal(ctrl.getSnapshot().dashboard, null);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.size, 0);
+
+    // Manual refresh recovery -> MUST re-establish a fresh directory subscription (#2)
+    phase = "recovered";
+    await ctrl.refreshFull();
+    await flushMicrotasks();
+
+    assert.equal(dirSubSeq, 2, "refreshFull must establish a fresh directory subscription after revoked");
+    assert.equal(activeDirSubs, 1);
+    assert.equal(ctrl.getSnapshot().directoryRevoked, false);
+    assert.equal(ctrl.getSnapshot().dashboard?.members.length, 1);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-a"), "Worker Recovered");
+
+    ctrl.dispose();
+    assert.equal(activeDirSubs, 0);
+    assert.deepEqual(releasedSeqs, [1, 2]);
+  });
+
+  it("Wave 5B P1-2: pure directory dirty refresh retains pending revision on transient failure and retries with bounded backoff until applied", async () => {
+    const manual = makeManualTimers();
+    let onDirEvent: ((ev: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let changesAttempts = 0;
+
+    const ctrl = new SwarmActivityController({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      coalesceDelayMs: 50,
+      catchupRetryDelaysMs: [200, 400],
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: 3, eventSeq: 5 }),
+            dashboard: makeDashboardProjection({
+              revision: 3,
+              members: [
+                {
+                  agentId: "agent-fe-1",
+                  roleId: "frontend",
+                  roleKind: "worker",
+                  parentAgentId: "cmd-1",
+                  taskId: null,
+                  status: "running",
+                  pendingWakeup: false,
+                  agentWorkspaceId: "ws-1",
+                  navigable: true,
+                },
+              ],
+            }),
+            agentTitles: [{ agentId: "agent-fe-1", title: "Initial Title" }],
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 3,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(5)],
+            nextAfterSeq: 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          changesAttempts += 1;
+          if (changesAttempts === 1) {
+            throw new Error("transient network timeout");
+          }
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 3,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 5,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+            dashboard: makeDashboardProjection({
+              revision: 3,
+              members: [
+                {
+                  agentId: "agent-fe-1",
+                  roleId: "frontend",
+                  roleKind: "worker",
+                  parentAgentId: "cmd-1",
+                  taskId: null,
+                  status: "idle",
+                  pendingWakeup: false,
+                  agentWorkspaceId: "ws-1",
+                  navigable: true,
+                },
+              ],
+            }),
+            agentTitles: [{ agentId: "agent-fe-1", title: "Renamed After Retry" }],
+          };
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, onEvent) {
+          onDirEvent = onEvent;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-fe-1"), "Initial Title");
+
+    // Emit pure directory dirty at same board revision/eventSeq
+    onDirEvent!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 4,
+      changedAt: 1_700_000_020_000,
+      reason: "dirty",
+    });
+
+    // Fire 50ms coalesce -> attempt #1 fails transiently
+    assert.equal(manual.fireNext(), 50);
+    await flushMicrotasks();
+    assert.equal(changesAttempts, 1);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-fe-1"), "Initial Title");
+    assert.equal(
+      manual.timers.size,
+      1,
+      "transient directory dirty failure must retain pending revision and arm bounded backoff retry",
+    );
+
+    // Fire 200ms retry -> attempt #2 succeeds and applies renamed title + updated member status
+    assert.equal(manual.fireNext(), 200);
+    await flushMicrotasks();
+    assert.equal(changesAttempts, 2);
+    assert.equal(ctrl.getSnapshot().agentTitlesById.get("agent-fe-1"), "Renamed After Retry");
+    assert.equal(ctrl.getSnapshot().dashboard?.members[0]?.status, "idle");
+    assert.equal(ctrl.getSnapshot().needsResync, false);
+    assert.equal(manual.timers.size, 0);
+
+    ctrl.dispose();
+  });
+
+  it("Wave 5B P1-3: stale inner getChanges failure during loadFull is strictly isolated by requestEpoch and never pollutes a newer visible epoch", async () => {
+    const manual = makeManualTimers();
+    let detailCall = 0;
+    const rejectHolder: { fn: ((err: Error) => void) | null } = { fn: null };
+
+    const ctrl = new SwarmActivityController({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          detailCall += 1;
+          // Epoch 1 returns board at eventSeq=2 while getEvents reports eventSeq=4 so loadFull enters inner getChanges catch-up
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: detailCall, eventSeq: detailCall === 1 ? 2 : 5 }),
+            dashboard: makeDashboardProjection({ revision: detailCall }),
+          };
+        },
+        async getEvents() {
+          if (detailCall === 1) {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 4,
+              evictedThroughSeq: 0,
+              events: [makeEvent(1), makeEvent(2)],
+              nextAfterSeq: 2,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          }
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 2,
+            eventSeq: 5,
+            evictedThroughSeq: 0,
+            events: [makeEvent(4), makeEvent(5)],
+            nextAfterSeq: 5,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        getChanges() {
+          return new Promise<SwarmChangesOutput>((_resolve, reject) => {
+            rejectHolder.fn = reject;
+          });
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+      },
+    });
+
+    // Epoch 1 starts loadFull and pauses inside inner getChanges
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.ok(rejectHolder.fn, "epoch 1 should be paused inside inner getChanges");
+
+    // Visibility bounces false -> true -> starts Epoch 2 which settles cleanly at seq 5
+    ctrl.setVisible(false);
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().consumedSeq, 5);
+    assert.equal(ctrl.getSnapshot().needsResync, false);
+    assert.equal(ctrl.getSnapshot().error, null);
+
+    // Now stale Epoch 1's inner getChanges rejects late -> MUST be silently ignored!
+    rejectHolder.fn(new Error("stale epoch-1 inner catch-up failed"));
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().consumedSeq, 5);
+    assert.equal(
+      ctrl.getSnapshot().needsResync,
+      false,
+      "stale inner getChanges rejection must never flip needsResync on the newer epoch",
+    );
+    assert.equal(
+      ctrl.getSnapshot().error,
+      null,
+      "stale inner getChanges rejection must never overwrite error on the newer epoch",
+    );
+
+    ctrl.dispose();
+  });
+
+  it("Wave 5B P2-1: degrades projection and unsupported directory subscriptions cleanly without reconnect storms while keeping backoff for transient disconnects", async () => {
+    // (a) Server omits `dashboard` AND rejects subscribeDirectoryUpdates as unsupported -> graceful degradation, zero retry timers
+    {
+      const manual = makeManualTimers();
+      let dirSubAttempts = 0;
+
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        dashboardVersion: 1,
+        timers: manual.api,
+        transport: {
+          async getBoardDetail() {
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ revision: 2, eventSeq: 2 }),
+              // Omitted dashboard despite dashboardVersion: 1
+            };
+          },
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 2,
+              eventSeq: 2,
+              evictedThroughSeq: 0,
+              events: [makeEvent(2)],
+              nextAfterSeq: 2,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+          async getChanges() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 2,
+              eventSeq: 2,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 2,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+            };
+          },
+          subscribeUpdates() {
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+          subscribeDirectoryUpdates() {
+            dirSubAttempts += 1;
+            return Object.assign(() => {}, {
+              ready: Promise.reject(
+                new Error("Unknown subscription: team.swarm_directory_updates not supported"),
+              ),
+            });
+          },
+        },
+      });
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+
+      assert.equal(dirSubAttempts, 1);
+      assert.equal(ctrl.getSnapshot().projectionDegraded, true);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionDegraded, true);
+      assert.equal(
+        manual.timers.size,
+        0,
+        "unsupported directory subscription must degrade cleanly without scheduling reconnect timers",
+      );
+      assert.equal(ctrl.getSnapshot().board?.runId, "run-1");
+      ctrl.dispose();
+    }
+
+    // (b) Transient directory disconnect -> NOT degraded, schedules bounded backoff reconnect
+    {
+      const manual = makeManualTimers();
+      let dirSubAttempts = 0;
+      let triggerClose: ((closed?: { error?: Error }) => void) | null = null;
+
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        dashboardVersion: 1,
+        reconnectDelaysMs: [300, 600],
+        timers: manual.api,
+        transport: {
+          async getBoardDetail() {
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ revision: 2, eventSeq: 2 }),
+              dashboard: makeDashboardProjection({ revision: 2 }),
+            };
+          },
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 2,
+              eventSeq: 2,
+              evictedThroughSeq: 0,
+              events: [makeEvent(2)],
+              nextAfterSeq: 2,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+          async getChanges() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 2,
+              eventSeq: 2,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 2,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+            };
+          },
+          subscribeUpdates() {
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+          subscribeDirectoryUpdates(_input, _onEvent, options) {
+            dirSubAttempts += 1;
+            triggerClose = (closed) => options?.onClosed?.(closed ?? {});
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(dirSubAttempts, 1);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionDegraded, false);
+
+      triggerClose!({ error: new Error("socket reset") });
+      assert.equal(ctrl.getSnapshot().directorySubscriptionDegraded, false);
+      assert.equal(manual.timers.size, 1, "transient disconnect must arm bounded reconnect timer");
+      assert.equal(manual.fireNext(), 300);
+      await flushMicrotasks();
+      assert.equal(dirSubAttempts, 2);
+      ctrl.dispose();
+    }
+  });
+
+  it("Wave 6B R2-2-P1-1: rebuilds directory subscription after revoked recovery via board push, reconnect sync, or empty-run refreshFull", async () => {
+    // (a) revoked -> permission restored -> ordinary run `board` push triggers loadFull -> activeDirSubs === 1
+    {
+      const manual = makeManualTimers();
+      let activeDirSubs = 0;
+      let totalDirSubCalls = 0;
+      let dirEmit: ((event: SwarmDirectoryUpdatesEvent) => void) | null = null;
+      let runEmit: ((event: SwarmUpdatesEvent) => void) | null = null;
+      let detailCalls = 0;
+      let changesCalls = 0;
+
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        dashboardVersion: 1,
+        coalesceDelayMs: 50,
+        timers: manual.api,
+        transport: {
+          async getBoardDetail() {
+            detailCalls += 1;
+            const rev = detailCalls === 1 ? 2 : 3;
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ revision: rev, eventSeq: rev }),
+              dashboard: makeDashboardProjection({ revision: rev }),
+            };
+          },
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 3,
+              eventSeq: 3,
+              evictedThroughSeq: 0,
+              events: [makeEvent(2), makeEvent(3)],
+              nextAfterSeq: 3,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+          async getChanges() {
+            changesCalls += 1;
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 3,
+              eventSeq: 3,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 3,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+              dashboard: makeDashboardProjection({ revision: 4 }),
+            };
+          },
+          subscribeUpdates(_input, onEvent) {
+            runEmit = onEvent;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+          subscribeDirectoryUpdates(_input, onEvent) {
+            totalDirSubCalls += 1;
+            activeDirSubs += 1;
+            dirEmit = onEvent;
+            let unsubbed = false;
+            return Object.assign(
+              () => {
+                if (!unsubbed) {
+                  unsubbed = true;
+                  activeDirSubs -= 1;
+                }
+              },
+              { ready: Promise.resolve() },
+            );
+          },
+        },
+      });
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(activeDirSubs, 1);
+      assert.equal(ctrl.getSnapshot().directoryRevoked, false);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+
+      // Step 1: revoke directory authorization -> releases directory subscription
+      dirEmit!({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        revision: 2,
+        reason: "revoked",
+        changedAt: 5_000,
+      });
+      assert.equal(ctrl.getSnapshot().directoryRevoked, true);
+      assert.equal(activeDirSubs, 0);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+
+      // Step 2: permission restored; ordinary run `board` push triggers loadFull recovery
+      runEmit!({
+        rootCommanderId: "cmd-1",
+        runId: "run-1",
+        generation: 1,
+        revision: 3,
+        eventSeq: 3,
+        evictedThroughSeq: 0,
+        status: "active",
+        reason: "board",
+        warningCount: 0,
+        errorCount: 0,
+        totalAvailableSlots: 4,
+        totalReserved: 0,
+        updatedAtMs: 6_000,
+        requiresFullRefresh: false,
+      });
+      manual.fireAll();
+      await flushMicrotasks();
+
+      assert.equal(ctrl.getSnapshot().directoryRevoked, false);
+      assert.equal(ctrl.getSnapshot().subscribed, true);
+      assert.equal(
+        activeDirSubs,
+        1,
+        "revoked -> board push recovery MUST rebuild exactly one active directory subscription",
+      );
+      assert.equal(totalDirSubCalls, 2);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+
+      // Verify rebuilt directory subscription actively receives dirty invalidations
+      const changesBeforeDirty = changesCalls;
+      dirEmit!({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        revision: 4,
+        reason: "dirty",
+        changedAt: 7_000,
+      });
+      manual.fireAll();
+      await flushMicrotasks();
+      assert.ok(changesCalls > changesBeforeDirty);
+
+      ctrl.dispose();
+      assert.equal(activeDirSubs, 0);
+    }
+
+    // (b) revoked -> manual refreshFull recovers to authoritative empty run -> activeDirSubs === 1
+    {
+      const manual = makeManualTimers();
+      let activeDirSubs = 0;
+      let dirEmit: ((event: SwarmDirectoryUpdatesEvent) => void) | null = null;
+      let mode: "active" | "empty" = "active";
+
+      const ctrl = new SwarmActivityController({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        dashboardVersion: 1,
+        timers: manual.api,
+        transport: {
+          async getBoardDetail() {
+            if (mode === "empty") {
+              return { ok: true, found: false, board: null };
+            }
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ revision: 1, eventSeq: 1 }),
+              dashboard: makeDashboardProjection({ revision: 1 }),
+            };
+          },
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 1,
+              evictedThroughSeq: 0,
+              events: [makeEvent(1)],
+              nextAfterSeq: 1,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+          async getChanges() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 1,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 1,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+            };
+          },
+          subscribeUpdates() {
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+          subscribeDirectoryUpdates(_input, onEvent) {
+            activeDirSubs += 1;
+            dirEmit = onEvent;
+            let unsubbed = false;
+            return Object.assign(
+              () => {
+                if (!unsubbed) {
+                  unsubbed = true;
+                  activeDirSubs -= 1;
+                }
+              },
+              { ready: Promise.resolve() },
+            );
+          },
+        },
+      });
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(activeDirSubs, 1);
+
+      dirEmit!({
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        revision: 1,
+        reason: "revoked",
+        changedAt: 5_000,
+      });
+      assert.equal(activeDirSubs, 0);
+
+      mode = "empty";
+      await ctrl.refreshFull();
+      assert.equal(ctrl.getSnapshot().directoryRevoked, false);
+      assert.equal(ctrl.getSnapshot().emptyRun, true);
+      assert.equal(activeDirSubs, 1);
+      ctrl.dispose();
+    }
+  });
+
+  it("Wave 6B R2-2-P2-1 & P2-3: tracks directorySubscriptionState across disconnect/reconnect and keeps directoryRevoked intact on failed refreshFull", async () => {
+    const manual = makeManualTimers();
+    let dirEmit: ((event: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let triggerClose: ((closed?: { error?: Error }) => void) | null = null;
+    let failBoardDetail = false;
+    let resolveNextReady: (() => void) | null = null;
+
+    const ctrl = new SwarmActivityController({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      reconnectDelaysMs: [200],
+      timers: manual.api,
+      transport: {
+        async getBoardDetail() {
+          if (failBoardDetail) {
+            return {
+              ok: false,
+              found: false,
+              board: null,
+              error: "permission still revoked",
+            };
+          }
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: 2, eventSeq: 2 }),
+            dashboard: makeDashboardProjection({ revision: 2 }),
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 2,
+            eventSeq: 2,
+            evictedThroughSeq: 0,
+            events: [makeEvent(2)],
+            nextAfterSeq: 2,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 2,
+            eventSeq: 2,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 2,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+          };
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, onEvent, options) {
+          dirEmit = onEvent;
+          triggerClose = (closed) => options?.onClosed?.(closed ?? {});
+          const ready =
+            resolveNextReady === null
+              ? Promise.resolve()
+              : new Promise<void>((resolve) => {
+                  resolveNextReady = resolve;
+                });
+          return Object.assign(() => {}, { ready });
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().directorySubscriptionSupported, true);
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+
+    // Transient disconnect -> snapshot reflects disconnected -> reconnecting -> connected
+    resolveNextReady = () => {};
+    triggerClose!({ error: new Error("reset") });
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+
+    manual.fireNext();
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "reconnecting");
+
+    resolveNextReady!();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+
+    // Revoke, then click refresh while still unauthorized -> keeps directoryRevoked=true, loading=false, exposes error
+    dirEmit!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 3,
+      reason: "revoked",
+      changedAt: 8_000,
+    });
+    assert.equal(ctrl.getSnapshot().directoryRevoked, true);
+
+    failBoardDetail = true;
+    const refreshPromise = ctrl.refreshFull();
+    assert.equal(
+      ctrl.getSnapshot().loading,
+      false,
+      "refreshFull during directoryRevoked must NOT flip full-screen loading=true",
+    );
+    await refreshPromise;
+    assert.equal(ctrl.getSnapshot().directoryRevoked, true);
+    assert.equal(ctrl.getSnapshot().error, "permission still revoked");
+
+    ctrl.dispose();
+  });
+
+  it("R3-2-P1-1: synchronous onClosed during directory subscribe after revoked refresh does not retain dead handle or report connected, and reconnect timer restores active subscription to 1", async () => {
+    const manual = makeManualTimers();
+    let activeDirSubs = 0;
+    let totalDirSubCalls = 0;
+    let syncCloseNextSubscribe = false;
+    let dirEmit: ((event: SwarmDirectoryUpdatesEvent) => void) | null = null;
+    let returnEmptyRun = false;
+
+    const emptyDashboard = makeDashboardProjection({
+      runId: null,
+      generation: 0,
+      revision: 0,
+      members: [
+        {
+          agentId: "cmd-1",
+          roleId: "commander",
+          roleKind: "commander",
+          parentAgentId: null,
+          taskId: null,
+          status: "running",
+          pendingWakeup: false,
+          agentWorkspaceId: "ws-1",
+          navigable: true,
+        },
+      ],
+      otherAgents: [],
+      messageRoutes: [],
+      graph: {
+        edges: [],
+        rootAnnouncementCount: 0,
+        retainedMessageCount: 0,
+        evictedThroughRevision: 0,
+        edgesTruncated: false,
+      },
+    });
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      reconnectDelaysMs: [100, 200],
+      transport: {
+        async getBoardDetail() {
+          if (returnEmptyRun) {
+            return {
+              ok: true,
+              found: false,
+              board: null,
+              dashboard: emptyDashboard,
+            };
+          }
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: 1, eventSeq: 1 }),
+            dashboard: makeDashboardProjection({ revision: 1 }),
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 1,
+            eventSeq: 1,
+            evictedThroughSeq: 0,
+            events: [makeEvent(1)],
+            nextAfterSeq: 1,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 1,
+            eventSeq: 1,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 1,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+          };
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, onEvent, options) {
+          totalDirSubCalls += 1;
+          dirEmit = onEvent;
+          let closed = false;
+          activeDirSubs += 1;
+          const unsub = Object.assign(
+            () => {
+              if (!closed) {
+                closed = true;
+                activeDirSubs -= 1;
+              }
+            },
+            { ready: Promise.resolve() },
+          );
+          if (syncCloseNextSubscribe) {
+            syncCloseNextSubscribe = false;
+            // Synchronously fire onClosed BEFORE returning the handle!
+            options?.onClosed?.({ error: new Error("sync transport drop") });
+          }
+          return unsub;
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(activeDirSubs, 1);
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+
+    // 1. Revoked event drops active directory subscription to 0
+    dirEmit!({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 2,
+      reason: "revoked",
+      changedAt: 9_000,
+    });
+    assert.equal(activeDirSubs, 0);
+    assert.equal(ctrl.getSnapshot().directoryRevoked, true);
+
+    // 2. Manual refresh: subscribeDirectoryUpdates synchronously fires onClosed
+    //    before returning handle, while getBoardDetail succeeds with an empty run.
+    syncCloseNextSubscribe = true;
+    returnEmptyRun = true;
+    await ctrl.refreshFull();
+    await flushMicrotasks();
+
+    assert.equal(ctrl.getSnapshot().directoryRevoked, false);
+    assert.equal(ctrl.getSnapshot().emptyRun, true);
+    assert.equal(
+      activeDirSubs,
+      0,
+      "synchronously closed directory handle must be cleaned up and NOT retained",
+    );
+    assert.notEqual(
+      ctrl.getSnapshot().directorySubscriptionState,
+      "connected",
+      "snapshot must NOT falsely report directorySubscriptionState='connected' when onClosed fired synchronously",
+    );
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+
+    // 3. Fire the scheduled reconnect timer -> active directory subscriptions recover to 1
+    const firedDelay = manual.fireNext();
+    assert.equal(firedDelay, 100);
+    await flushMicrotasks();
+
+    assert.equal(activeDirSubs, 1);
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+    assert.equal(totalDirSubCalls, 3);
+
+    ctrl.dispose();
+    assert.equal(activeDirSubs, 0);
+  });
+
+  it("R3-2-P1-1: async onClosed before handle.ready resolves never flips directorySubscriptionState to connected", async () => {
+    const manual = makeManualTimers();
+    let activeDirSubs = 0;
+    let resolveFirstReady: (() => void) | null = null;
+    let triggerFirstClose: ((closed?: { error?: Error }) => void) | null =
+      null;
+    let subscribeCalls = 0;
+
+    const ctrl = new SwarmActivityController({
+      hostId: "host-1",
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      dashboardVersion: 1,
+      timers: manual.api,
+      reconnectDelaysMs: [150],
+      transport: {
+        async getBoardDetail() {
+          return {
+            ok: true,
+            found: true,
+            board: makeBoard({ revision: 1, eventSeq: 1 }),
+            dashboard: makeDashboardProjection({ revision: 1 }),
+          };
+        },
+        async getEvents() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 1,
+            eventSeq: 1,
+            evictedThroughSeq: 0,
+            events: [makeEvent(1)],
+            nextAfterSeq: 1,
+            nextBeforeSeq: null,
+            hasMore: false,
+            needsResync: false,
+          };
+        },
+        async getChanges() {
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 1,
+            eventSeq: 1,
+            evictedThroughSeq: 0,
+            events: [],
+            nextAfterSeq: 1,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+          };
+        },
+        subscribeUpdates() {
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        },
+        subscribeDirectoryUpdates(_input, _onEvent, options) {
+          subscribeCalls += 1;
+          let closed = false;
+          activeDirSubs += 1;
+          const ready =
+            subscribeCalls === 1
+              ? new Promise<void>((resolve) => {
+                  resolveFirstReady = resolve;
+                })
+              : Promise.resolve();
+          if (subscribeCalls === 1) {
+            triggerFirstClose = (c) => {
+              if (!closed) {
+                closed = true;
+                activeDirSubs -= 1;
+              }
+              options?.onClosed?.(c ?? {});
+            };
+          }
+          return Object.assign(
+            () => {
+              if (!closed) {
+                closed = true;
+                activeDirSubs -= 1;
+              }
+            },
+            { ready },
+          );
+        },
+      },
+    });
+
+    ctrl.setVisible(true);
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connecting");
+
+    // Fire onClosed BEFORE ready resolves
+    triggerFirstClose!({ error: new Error("dropped while connecting") });
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+    assert.equal(activeDirSubs, 0);
+
+    // Late resolution of the dead handle's ready promise must be ignored
+    resolveFirstReady!();
+    await flushMicrotasks();
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+    assert.equal(activeDirSubs, 0);
+
+    // Reconnect timer restores directory subscription cleanly
+    assert.equal(manual.fireNext(), 150);
+    await flushMicrotasks();
+    assert.equal(activeDirSubs, 1);
+    assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+
+    ctrl.dispose();
+  });
+});
+
+describe("v0.20.0 Fix Wave 8B: Round 4 #2 regressions", () => {
+  it("R4-2-P1-1: synchronous onClosed before subscribeDirectoryUpdates returns swallows subsequent handle.ready rejection (0 unhandledRejection) and recovers on 3rd attempt", async () => {
+    const manual = makeManualTimers();
+    let dirSubscribeCalls = 0;
+    let activeDirSubs = 0;
+    const rejectors: Array<(err: Error) => void> = [];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const ctrl = new SwarmActivityController({
+        hostId: "host-1",
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        dashboardVersion: 1,
+        timers: manual.api,
+        reconnectDelaysMs: [100, 200, 400],
+        transport: {
+          async getBoardDetail() {
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ revision: 1, eventSeq: 1 }),
+              dashboard: makeDashboardProjection({ revision: 1 }),
+            };
+          },
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 1,
+              evictedThroughSeq: 0,
+              events: [makeEvent(1)],
+              nextAfterSeq: 1,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+          async getChanges() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 1,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 1,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+            };
+          },
+          subscribeUpdates() {
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+          subscribeDirectoryUpdates(_input, _onEvent, options) {
+            dirSubscribeCalls += 1;
+            let closed = false;
+            activeDirSubs += 1;
+            const cleanup = () => {
+              if (!closed) {
+                closed = true;
+                activeDirSubs -= 1;
+              }
+            };
+            if (dirSubscribeCalls <= 2) {
+              // Synchronously fire onClosed BEFORE returning handle, AND
+              // return a handle.ready Promise that rejects afterwards.
+              let rejectReady!: (err: Error) => void;
+              const ready = new Promise<void>((_resolve, reject) => {
+                rejectReady = reject;
+              });
+              rejectors.push(rejectReady);
+              options?.onClosed?.({
+                error: new Error(`sync closed attempt ${dirSubscribeCalls}`),
+              });
+              return Object.assign(cleanup, { ready });
+            }
+            return Object.assign(cleanup, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      // Attempt 1: sync onClosed on initial visible
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(dirSubscribeCalls, 1);
+      assert.equal(activeDirSubs, 0);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+
+      // Reject attempt 1's handle.ready AFTER early release -> must NOT leak unhandledRejection
+      rejectors[0]!(new Error("ready rejected after sync close #1"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(
+        unhandledRejections.length,
+        0,
+        "early-released handle.ready rejection must be caught (attempt 1)",
+      );
+
+      // Attempt 2 via backoff reconnect timer (100ms): also sync onClosed + ready reject
+      assert.equal(manual.fireNext(), 100);
+      await flushMicrotasks();
+      assert.equal(dirSubscribeCalls, 2);
+      assert.equal(activeDirSubs, 0);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionState, "disconnected");
+
+      rejectors[1]!(new Error("ready rejected after sync close #2"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(
+        unhandledRejections.length,
+        0,
+        "early-released handle.ready rejection must be caught (attempt 2)",
+      );
+
+      // Attempt 3 via backoff reconnect timer (200ms): succeeds and recovers "connected"
+      assert.equal(manual.fireNext(), 200);
+      await flushMicrotasks();
+      assert.equal(dirSubscribeCalls, 3);
+      assert.equal(activeDirSubs, 1);
+      assert.equal(ctrl.getSnapshot().directorySubscriptionState, "connected");
+      assert.equal(unhandledRejections.length, 0);
+
+      ctrl.dispose();
+      assert.equal(activeDirSubs, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("R4-2-P1-1: synchronous onClosed before subscribeUpdates returns also swallows handle.ready rejection and reconnects cleanly", async () => {
+    const manual = makeManualTimers();
+    let mainSubCalls = 0;
+    let activeMainSubs = 0;
+    let rejectFirstMainReady: ((err: Error) => void) | null = null;
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const ctrl = new SwarmActivityController({
+        hostId: "host-1",
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        dashboardVersion: 1,
+        timers: manual.api,
+        reconnectDelaysMs: [120],
+        transport: {
+          async getBoardDetail() {
+            return {
+              ok: true,
+              found: true,
+              board: makeBoard({ revision: 1, eventSeq: 1 }),
+              dashboard: makeDashboardProjection({ revision: 1 }),
+            };
+          },
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 1,
+              evictedThroughSeq: 0,
+              events: [makeEvent(1)],
+              nextAfterSeq: 1,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+          async getChanges() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 1,
+              eventSeq: 1,
+              evictedThroughSeq: 0,
+              events: [],
+              nextAfterSeq: 1,
+              hasMore: false,
+              needsResync: false,
+              tasks: [],
+              changedSections: [],
+            };
+          },
+          subscribeUpdates(_input, _onEvent, options) {
+            mainSubCalls += 1;
+            let closed = false;
+            activeMainSubs += 1;
+            const cleanup = () => {
+              if (!closed) {
+                closed = true;
+                activeMainSubs -= 1;
+              }
+            };
+            if (mainSubCalls === 1) {
+              const ready = new Promise<void>((_resolve, reject) => {
+                rejectFirstMainReady = reject;
+              });
+              options?.onClosed?.({});
+              return Object.assign(cleanup, { ready });
+            }
+            return Object.assign(cleanup, { ready: Promise.resolve() });
+          },
+          subscribeDirectoryUpdates() {
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      });
+
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+      assert.equal(mainSubCalls, 1);
+      assert.equal(activeMainSubs, 0);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "disconnected");
+
+      rejectFirstMainReady!(new Error("main handle.ready rejected after sync close"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(unhandledRejections.length, 0);
+
+      assert.equal(manual.fireNext(), 120);
+      await flushMicrotasks();
+      assert.equal(mainSubCalls, 2);
+      assert.equal(activeMainSubs, 1);
+      assert.equal(ctrl.getSnapshot().subscriptionState, "connected");
+
+      ctrl.dispose();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
