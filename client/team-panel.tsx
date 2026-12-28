@@ -89,6 +89,7 @@ import {
   buildAgentDisplaySignature,
   buildPanelActionScopeKey,
   buildPanelAgentGroupKey,
+  buildPanelCatalogAutoCatchupKey,
   buildPanelCatalogScopeKey,
   buildSwarmProviderOptions,
   classifyResponsiveWidth,
@@ -97,6 +98,7 @@ import {
   createScopedCatalogLoader,
   createScopedPanelLoader,
   createWorkspaceQueuePoller,
+  decidePanelCatalogAutoLoad,
   deriveAgentQueueBadge,
   deriveLiveSwarmCapacityView,
   derivePanelMemberConcurrencyView,
@@ -123,7 +125,6 @@ import {
   resolveEffectiveParentAgentId,
   resolveScopedCatalogCwd,
   resolveSwarmTimerTickNowMs,
-  shouldForceReloadPanelCatalogOnOpen,
   shouldHideStaleSwarmAgentSyncAdvice,
   shouldHideStaleSwarmMemberOverride,
   SwarmFixedExpiryPastError,
@@ -177,6 +178,7 @@ import {
   hasEligibleBusyQueueMembers,
   localizeModeLabel,
   localizeThinkingLabel,
+  resolveCatalogModelLabel,
   resolveSwarmRootCommanderId,
   updateWorkspaceOverride,
 } from "./team-state.ts";
@@ -458,6 +460,7 @@ function TeamPanelView({
     scopeKey: currentScopeKey,
     seq: 0,
   });
+  const [catalogLoadedSeq, setCatalogLoadedSeq] = useState<number>(0);
   const catalogLoaderRef =
     useRef<ScopedCatalogLoader<ProviderCatalogOutput> | null>(null);
   if (!catalogLoaderRef.current) {
@@ -465,6 +468,9 @@ function TeamPanelView({
       panelCatalogState.scopeKey,
       (nextState) => {
         setPanelCatalogState(nextState);
+        if (nextState.status === "loaded") {
+          setCatalogLoadedSeq((seq) => seq + 1);
+        }
         if (nextState.status === "loaded" || nextState.status === "error") {
           const nextSeq = bumpCatalogFreshSeq(currentScopeKeyRef.current);
           setPanelCatalogUpdated({
@@ -637,9 +643,25 @@ function TeamPanelView({
   const workspaceCatalogFreshRef = useRef<Bool | undefined>(undefined);
   workspaceCatalogFreshRef.current = scopedState?.catalogFresh;
   const effectivePanelCatalogFreshRef = useRef<Bool | null>(null);
+  const autoCatchupAttemptedKeyRef = useRef<NullableStr>(null);
+  const prevPanelVisibleRef = useRef<Bool>(panelVisible);
+  const prevRosterOpenRef = useRef<Bool>(rosterOpen);
+  const prevSwarmScopeExpandedRef = useRef<Bool>(swarmScopeExpanded);
 
   useEffect(() => {
-    if (!swarmScopeExpanded) return;
+    const becameVisible = !prevPanelVisibleRef.current && panelVisible;
+    const expandedRoster = !prevRosterOpenRef.current && rosterOpen;
+    const expandedSwarmScope =
+      !prevSwarmScopeExpandedRef.current && swarmScopeExpanded;
+    prevPanelVisibleRef.current = panelVisible;
+    prevRosterOpenRef.current = rosterOpen;
+    prevSwarmScopeExpandedRef.current = swarmScopeExpanded;
+    if (becameVisible || expandedRoster || expandedSwarmScope) {
+      autoCatchupAttemptedKeyRef.current = null;
+    }
+
+    const hasTabId = Boolean(tabId);
+    if (hasTabId && !panelVisible) return;
     const loaderState = catalogLoaderRef.current?.getState();
     const sameScope = loaderState?.scopeKey === catalogScopeKey;
     const currentStatus: ScopedCatalogStatus = sameScope
@@ -652,25 +674,50 @@ function TeamPanelView({
         : currentData !== null
           ? currentData.catalogFresh !== false
           : null;
-    const forceReload = shouldForceReloadPanelCatalogOnOpen({
+    const catchupKey = buildPanelCatalogAutoCatchupKey({
+      scopeKey: catalogScopeKey,
+      workspaceCatalogVersion: workspaceCatalogVersionRef.current,
+      workspaceCatalogFresh: workspaceCatalogFreshRef.current,
+    });
+    const decision = decidePanelCatalogAutoLoad({
+      panelVisible,
+      hasTabId,
       panelCatalogStatus: currentStatus,
       panelCatalogFresh: currentFresh,
       panelCatalogVersion: currentData?.catalogVersion ?? null,
       workspaceCatalogVersion: workspaceCatalogVersionRef.current,
       workspaceCatalogFresh: workspaceCatalogFreshRef.current,
       effectivePanelCatalogFresh: effectivePanelCatalogFreshRef.current,
+      catchupKey,
+      attemptedCatchupKey: autoCatchupAttemptedKeyRef.current,
     });
-    if (forceReload) {
-      const needsServerRefresh =
-        currentStatus === "error" ||
-        currentFresh === false ||
-        workspaceCatalogFreshRef.current === false ||
-        effectivePanelCatalogFreshRef.current === false;
-      void loadPanelCatalog({ force: true, refresh: needsServerRefresh });
+    if (decision.action !== "load") {
+      if (
+        currentStatus === "loaded" &&
+        autoCatchupAttemptedKeyRef.current !== catchupKey
+      ) {
+        autoCatchupAttemptedKeyRef.current = null;
+      }
       return;
     }
-    void loadPanelCatalog();
-  }, [swarmScopeExpanded, catalogScopeKey, loadPanelCatalog]);
+    if (currentStatus === "loaded") {
+      autoCatchupAttemptedKeyRef.current = catchupKey;
+    }
+    void loadPanelCatalog({
+      force: decision.force,
+      refresh: decision.refresh,
+    });
+  }, [
+    panelVisible,
+    tabId,
+    catalogScopeKey,
+    rosterOpen,
+    swarmScopeExpanded,
+    scopedState?.catalogVersion,
+    scopedState?.catalogFresh,
+    catalogLoadedSeq,
+    loadPanelCatalog,
+  ]);
 
   const effectiveSessionKind = useMemo<SessionKind | null>(() => {
     if (!agentId) return null;
@@ -3527,6 +3574,7 @@ function TeamPanelView({
             theme={theme}
             compact={true}
             locale={locale}
+            providers={panelCatalog?.providers}
             primaryLabel={t("settings.members.primaryRankLabel")}
             candidateLabel={(index) =>
               t("settings.members.candidateRankLabel", { index })
@@ -3579,10 +3627,21 @@ function TeamPanelView({
 
   const renderAgentCard = (item: WorkspaceTeamAgent) => {
     const dotColor = getStatusColor(item.status, theme.colors);
-    const providerLabel = formatProviderModel(
-      item.provider,
-      item.model ?? "",
-    );
+    const rawModel = (item.model ?? "").trim();
+    const providerTrimmed = item.provider.trim();
+    const friendlyModelLabel = rawModel
+      ? resolveCatalogModelLabel(
+          item.provider,
+          rawModel,
+          panelCatalog?.providers,
+        )
+      : "";
+    const providerLabel =
+      friendlyModelLabel && friendlyModelLabel !== rawModel
+        ? providerTrimmed
+          ? `${providerTrimmed} · ${friendlyModelLabel}`
+          : friendlyModelLabel
+        : formatProviderModel(item.provider, item.model ?? "");
     const hideStaleSyncAdvice = shouldHideStaleSwarmAgentSyncAdvice({
       hasStaleOverrideModels: staleSwarmOverrideModels,
       item,

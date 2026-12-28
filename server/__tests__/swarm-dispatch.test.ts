@@ -24,6 +24,7 @@ type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]
 const serverId = "host";
 const now = () => 1000;
 const modes = [{ id: "plan", label: "Plan", isUnattended: false }, { id: "admin", label: "Admin", isUnattended: true }];
+const alternateUnattended = { id: "other-unattended", label: "Other unattended", isUnattended: true };
 const model = "gpt-test";
 const member = { provider: "codex", model, modeId: "", thinkingOptionId: "", features: {} };
 
@@ -32,7 +33,8 @@ function success(result: SwarmStoreResult) {
   return result.state;
 }
 
-async function fixture(t: TestContext, crossProvider = false) {
+async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-access" = "plan") {
+  const crossProvider = callerMode !== "plan";
   const codex = {
     provider: "codex", status: "ready", models: [{ id: model }],
     defaultModeId: crossProvider ? "auto-review" : undefined,
@@ -42,8 +44,8 @@ async function fixture(t: TestContext, crossProvider = false) {
     ] : modes,
   };
   const caller = crossProvider ? {
-    provider: "antigravity", currentModeId: "full-access",
-    availableModes: [{ id: "full-access", label: "Full Access", isUnattended: true }],
+    provider: "antigravity", currentModeId: callerMode,
+    availableModes: [{ id: callerMode, label: callerMode, isUnattended: callerMode === "full-access" }],
   } : { provider: "codex", currentModeId: "plan", availableModes: modes };
   const path = await mkdtemp(join(tmpdir(), "swarm-auto-"));
   t.after(() => rm(path, { force: true, recursive: true }));
@@ -125,8 +127,8 @@ async function fixture(t: TestContext, crossProvider = false) {
           throw Object.assign(new Error("open rejected"), { code: "AGENT_CREATE_REJECTED" });
         }
         const agent = {
-          id: input.agentId!, provider: codex.provider, model, currentModeId: crossProvider ? "auto" : "plan",
-          availableModes: codex.modes, options: {},
+          id: input.agentId!, provider: codex.provider, model,
+          currentModeId: input.config?.modeId ?? (crossProvider ? "auto" : "plan"), availableModes: codex.modes, options: {},
           workspaceId: id, cwd: workspaces.get(id)?.workspaceDirectory, status: "idle", parentAgentId: input.parent,
           labels: input.labels, metadata: input.metadata,
         };
@@ -342,8 +344,48 @@ test("effective permission ceiling, changed preflight and manual fallback preced
   assert.equal(requests.length + sends.length, 0);
 });
 
+test("a constrained Root needs manual approval before a cross-provider launch", async t => {
+  const f = await fixture(t, "default");
+  const [job] = await f.stage();
+  const result = await f.coordinator.dispatch(job);
+  assert.equal(result.mode, "manual");
+  assert.equal(result.errorCode, "MODE_CEILING_UNVERIFIED");
+  assert.equal(f.state().reservations[0].deliveryOwner, "native");
+  assert.equal(f.requests.length + f.sends.length, 0);
+});
+
+for (const actual of ["full-access", "auto", "unlisted"]) {
+  test("cross-provider dispatch pins the only unattended Codex mode, live mode " + actual, async t => {
+    const f = await fixture(t, "full-access");
+    const [job] = await f.stage();
+    if (actual !== "full-access") f.faults.afterCreate = async (_input, agent) => { agent.currentModeId = actual; };
+    const result = await f.coordinator.dispatch(job);
+    const config = { provider: "codex/" + model, modeId: "full-access" };
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.requests[0].config, config);
+    assert.equal(job.configDigest, computeSwarmLaunchConfigDigest(config, "main", job.policyVersion, f.main));
+    assert.equal(f.requests[0].metadata?.[SWARM_LAUNCH_DIGEST_KEY], job.configDigest);
+    if (actual === "full-access") {
+      assert.equal(result.state, "queued");
+      assert.equal(f.state().reservations[0].status, "bound");
+      assert.equal(f.sends.length, 1);
+      assert.equal(f.sends[0].id, job.preallocatedAgentId);
+      assert.deepEqual(f.sends[0].options, { messageId: job.initialMessageId, sourceAgentId: "root", activeTurnBehavior: "queue" });
+      return;
+    }
+    assert.equal(result.errorCode, "LAUNCH_POLICY_DRIFT");
+    assert.equal(result.state, "failed");
+    assert.equal(f.state().reservations[0].status, "released");
+    assert.deepEqual(await f.coordinator.recover(f.state()), []);
+    assert.equal(f.sends.length, 0);
+  });
+}
+
+// A constrained caller cannot reach create. Ambiguous unattended catalogs keep
+// the mode omitted while allowing the live session checks below to run.
 test("an omitted cross-provider mode admits the Codex auto default without pinning it or changing the digest", async t => {
-  const f = await fixture(t, true);
+  const f = await fixture(t, "full-access");
+  f.codex.modes.push(alternateUnattended);
   const [job] = await f.stage();
   const approval = await evaluateSwarmLaunchPolicy(f.deps.paseo, {
     ...f.context, serverId, callerAgentId: "root", rootCommanderId: "root", callerWorkspaceId: "main",
@@ -384,11 +426,12 @@ for (const [provider, catalog, actual] of [
   ["codex", "auto", "auto-review"], ["codex", "auto", "full-access"],
 ]) {
   test(provider + " refuses an omitted mode resolved from " + catalog + " to " + actual, async t => {
-    const f = await fixture(t, true);
+    const f = await fixture(t, "full-access");
     f.context.member = { ...member, provider };
     f.context.configured = f.context.member;
     Object.assign(f.codex, { provider, defaultModeId: catalog,
       modes: [catalog, actual].map(id => ({ id, label: id, isUnattended: id === "full-access" })) });
+    if (actual === "full-access") f.codex.modes.push(alternateUnattended);
     const [job] = await f.stage();
     f.faults.afterCreate = async (_input, agent) => { agent.currentModeId = actual; };
     const result = await f.coordinator.dispatch(job);
@@ -402,7 +445,8 @@ for (const [provider, catalog, actual] of [
 }
 
 test("Codex auto must be listed and attended in both catalog and live session", async t => {
-  const f = await fixture(t, true);
+  const f = await fixture(t, "full-access");
+  f.codex.modes.push(alternateUnattended);
   await f.stage();
   f.codex.modes[1].isUnattended = true;
   for (const listed of [true, false]) {
@@ -417,7 +461,7 @@ test("Codex auto must be listed and attended in both catalog and live session", 
 });
 
 test("missing dynamic flags cannot admit built-in unattended alternatives", async t => {
-  const f = await fixture(t, true);
+  const f = await fixture(t, "full-access");
   await f.stage();
   for (const [provider, modeId] of [["claude", "bypassPermissions"], ["copilot", "allow-all"], ["omp", "full"]]) {
     const target = { ...member, provider };
@@ -434,7 +478,7 @@ test("missing dynamic flags cannot admit built-in unattended alternatives", asyn
 });
 
 test("the Root ceiling independently restricts a full-access Lead's default mode candidates", async t => {
-  const f = await fixture(t, true);
+  const f = await fixture(t, "full-access");
   await f.stage();
   const caller = f.agents.get("root")!;
   f.agents.set("lead", { ...caller, id: "lead", parentAgentId: "root" });
@@ -449,13 +493,15 @@ test("the Root ceiling independently restricts a full-access Lead's default mode
 
 for (const scenario of ["full-access", "unmarked full-access", "unknown", "explicit auto-review", "live unattended"]) {
   test("Codex mode drift isolates the created session before first send: " + scenario, async t => {
-    const f = await fixture(t, true);
+    const f = await fixture(t, "full-access");
     if (scenario === "unmarked full-access") delete f.codex.modes[2].isUnattended;
-    if (scenario === "explicit auto-review") f.context.member.modeId = "auto-review";
+    else if (scenario === "explicit auto-review") f.context.member.modeId = "auto-review";
+    else f.codex.modes.push(alternateUnattended);
     const [job] = await f.stage();
     f.faults.afterCreate = async (_input, agent) => {
       if (scenario.endsWith("full-access")) agent.currentModeId = "full-access";
       if (scenario === "unknown") agent.currentModeId = "unlisted";
+      if (scenario === "explicit auto-review") agent.currentModeId = "auto";
       if (scenario === "live unattended") agent.availableModes = [{ id: "auto", label: "Auto", isUnattended: true }];
     };
     const result = await f.coordinator.dispatch(job);

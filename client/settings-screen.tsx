@@ -3351,6 +3351,7 @@ function ReadyTeamSettingsContent({
                 theme={theme}
                 compact={true}
                 locale={locale}
+                providers={catalog?.providers ?? EMPTY_PROVIDERS}
                 muted={isOptional}
               />
             ) : (

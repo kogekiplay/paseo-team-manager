@@ -828,9 +828,31 @@ function classifyModeTone(modeId: Str): ModePillTone {
   return "neutral";
 }
 
+export function resolveCatalogModelLabel(
+  provider: Str,
+  modelId: Str,
+  providers?: readonly ProviderCatalogEntry[],
+): Str {
+  const modelTrimmed = modelId.trim();
+  const providerLower = provider.trim().toLowerCase();
+  if (!modelTrimmed || !providerLower || !providers || providers.length === 0) {
+    return modelTrimmed;
+  }
+  for (const entry of providers) {
+    if (entry.provider.trim().toLowerCase() !== providerLower) continue;
+    for (const model of entry.models) {
+      if (model.id !== modelTrimmed) continue;
+      const labelTrimmed = (model.label ?? "").trim();
+      if (labelTrimmed) return labelTrimmed;
+    }
+  }
+  return modelTrimmed;
+}
+
 export function buildModelSpecPills(
   spec: MemberConfigSummaryInput,
   locale?: Str,
+  providers?: readonly ProviderCatalogEntry[],
 ): ModelSpecPill[] {
   const pills: ModelSpecPill[] = [];
   const providerTrimmed = spec.provider.trim();
@@ -851,7 +873,7 @@ export function buildModelSpecPills(
     pills.push({
       key: `model:${modelTrimmed}`,
       kind: "model",
-      label: modelTrimmed,
+      label: resolveCatalogModelLabel(providerTrimmed, modelTrimmed, providers),
       providerKey,
     });
   }

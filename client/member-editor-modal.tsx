@@ -57,6 +57,7 @@ import {
   MAX_MODEL_POOL_SIZE,
   promotePoolSlotToPrimary,
   removePoolSlot,
+  resolveCatalogModelLabel,
   shouldApplyModelPickerSelection,
   shouldUseModelPicker,
   slugifyIdentifier,
@@ -1244,11 +1245,13 @@ export function MemberEditorModal({
           color: theme.colors.foreground,
           fontSize: 12,
           fontWeight: "500",
+          flexShrink: 1,
         },
         slotTabTextActive: {
           color: theme.colors.accentForeground,
           fontSize: 12,
           fontWeight: "600",
+          flexShrink: 1,
         },
         slotAddTab: {
           backgroundColor: theme.colors.surface1,
@@ -1599,9 +1602,18 @@ export function MemberEditorModal({
                       index === 0
                         ? primarySlotLabel
                         : formatCandidateSlotLabel(index + 1);
-                    const shortModel = formatShortModelLabel(slot.model);
-                    const tabLabel = shortModel
-                      ? `${rankText} · ${shortModel}`
+                    const trimmedModel = slot.model.trim();
+                    const resolvedModelLabel = resolveCatalogModelLabel(
+                      slot.provider,
+                      slot.model,
+                      providers,
+                    );
+                    const displayModel =
+                      resolvedModelLabel && resolvedModelLabel !== trimmedModel
+                        ? resolvedModelLabel
+                        : formatShortModelLabel(slot.model);
+                    const tabLabel = displayModel
+                      ? `${rankText} · ${displayModel}`
                       : rankText;
                     return (
                       <Pressable
@@ -1732,6 +1744,7 @@ export function MemberEditorModal({
                         theme={theme}
                         compact={layout.compact}
                         locale={locale}
+                        providers={providers}
                         primaryLabel={primarySlotLabel}
                         candidateLabel={formatCandidateSlotLabel}
                       />

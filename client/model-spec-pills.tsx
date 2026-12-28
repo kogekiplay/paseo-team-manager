@@ -1,6 +1,7 @@
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
+import type { ProviderCatalogEntry } from "../shared/contracts.ts";
 import {
   buildModelSpecPills,
   isDarkSurfaceColor,
@@ -201,6 +202,7 @@ export interface ModelSpecPillsRowProps {
   readonly theme: PluginSurfaceProps["theme"];
   readonly compact?: boolean;
   readonly locale?: string;
+  readonly providers?: readonly ProviderCatalogEntry[];
   readonly rankLabel?: string;
   readonly isPrimaryRank?: boolean;
   readonly muted?: boolean;
@@ -214,6 +216,7 @@ export interface ModelPoolPillsListProps {
   readonly theme: PluginSurfaceProps["theme"];
   readonly compact?: boolean;
   readonly locale?: string;
+  readonly providers?: readonly ProviderCatalogEntry[];
   readonly primaryLabel: string;
   readonly candidateLabel: (index: number) => string;
   readonly muted?: boolean;
@@ -226,14 +229,15 @@ export function ModelSpecPillsRow({
   theme,
   compact = false,
   locale,
+  providers,
   rankLabel,
   isPrimaryRank = false,
   muted = false,
   unavailableLabel,
 }: ModelSpecPillsRowProps) {
   const pills = useMemo(
-    () => buildModelSpecPills(spec, locale),
-    [spec, locale],
+    () => buildModelSpecPills(spec, locale, providers),
+    [spec, locale, providers],
   );
   const isDark = useMemo(
     () => isDarkSurfaceColor(theme.colors.surface0, theme.colors.foreground),
@@ -463,6 +467,7 @@ export function ModelPoolPillsList({
   theme,
   compact = false,
   locale,
+  providers,
   primaryLabel,
   candidateLabel,
   muted = false,
@@ -491,6 +496,7 @@ export function ModelPoolPillsList({
         theme={theme}
         compact={compact}
         locale={locale}
+        providers={providers}
         muted={muted || slotUnavailable}
         unavailableLabel={slotUnavailable ? unavailableLabel : undefined}
       />
@@ -508,6 +514,7 @@ export function ModelPoolPillsList({
             theme={theme}
             compact={compact}
             locale={locale}
+            providers={providers}
             rankLabel={index === 0 ? primaryLabel : candidateLabel(index + 1)}
             isPrimaryRank={index === 0}
             muted={muted || slotUnavailable}

@@ -23,6 +23,7 @@ import {
   Pressable,
   StyleSheet,
   Text,
+  useWindowDimensions,
   View,
   type LayoutChangeEvent,
   type ScrollView as NativeScrollView,
@@ -35,7 +36,11 @@ import {
   type WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
-import { isPanelTabVisible } from "./settings-layout-model.ts";
+import {
+  isPanelTabVisible,
+  type SwarmDashboardPresenceRegistry,
+  type SwarmDashboardWindowRect,
+} from "./settings-layout-model.ts";
 import {
   EMPTY_SWARM_AGENT_TITLES,
   SwarmActivityController,
@@ -183,10 +188,12 @@ const EMPTY_SNAPSHOT: SwarmActivitySnapshot = {
 };
 
 const NOOP_SUBSCRIBE = () => () => {};
+let nextSwarmDashboardInstanceSeq = 0;
 
 export interface SwarmDashboardPanelProps
   extends PluginAgentPanelProps<SwarmDashboardParams> {
   readonly transport?: SwarmActivityTransport;
+  readonly presenceRegistry?: SwarmDashboardPresenceRegistry;
 }
 
 export function SwarmDashboardPanel({
@@ -199,9 +206,11 @@ export function SwarmDashboardPanel({
   layout,
   navigation,
   transport,
+  presenceRegistry,
 }: SwarmDashboardPanelProps) {
   const { t } = useTranslation(swarmMessages);
   const toast = useToast();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const decideBriefRpc = useRpc(decideSwarmBriefRpc);
   const fetchWorkspaceTeamState = useRpc(getWorkspaceTeamStateRpc);
   const workspaceLayout = useWorkspaceLayout(workspaceId);
@@ -302,6 +311,104 @@ export function SwarmDashboardPanel({
           error: null,
         };
   const effectiveRootCommanderId = activeRootResolution.rootCommanderId;
+  const presenceRootCommanderId =
+    effectiveRootCommanderId?.trim() || params.agentId.trim();
+  const instanceIdRef = useRef<string | null>(null);
+  if (instanceIdRef.current === null) {
+    nextSwarmDashboardInstanceSeq += 1;
+    instanceIdRef.current = `swarm-dashboard-${nextSwarmDashboardInstanceSeq}`;
+  }
+  const mountedRef = useRef(true);
+  const rootViewRef = useRef<View | null>(null);
+  const latestPresenceRectRef = useRef<SwarmDashboardWindowRect | null>(null);
+
+  const publishPresence = useCallback(
+    (rect: SwarmDashboardWindowRect | null) => {
+      latestPresenceRectRef.current = rect;
+      if (!presenceRegistry || !presenceRootCommanderId || !instanceIdRef.current) {
+        return;
+      }
+      presenceRegistry.upsert(instanceIdRef.current, {
+        workspaceId,
+        tabId: tab?.id ?? null,
+        rootCommanderId: presenceRootCommanderId,
+        rect,
+      });
+    },
+    [presenceRegistry, presenceRootCommanderId, tab?.id, workspaceId],
+  );
+
+  const measureRootWindowRect = useCallback(() => {
+    if (!presenceRegistry) {
+      return;
+    }
+    const node = rootViewRef.current as
+      | (View & {
+          measureInWindow?: (
+            cb: (x: number, y: number, width: number, height: number) => void,
+          ) => void;
+        })
+      | null;
+    if (!node || typeof node.measureInWindow !== "function") {
+      publishPresence(null);
+      return;
+    }
+    try {
+      node.measureInWindow((x, y, width, height) => {
+        if (!mountedRef.current) {
+          return;
+        }
+        const nextRect: SwarmDashboardWindowRect | null =
+          Number.isFinite(x) &&
+          Number.isFinite(y) &&
+          Number.isFinite(width) &&
+          Number.isFinite(height) &&
+          width > 0 &&
+          height > 0
+            ? { x, y, width, height }
+            : null;
+        publishPresence(nextRect);
+      });
+    } catch {
+      publishPresence(null);
+    }
+  }, [presenceRegistry, publishPresence]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const instanceId = instanceIdRef.current;
+    return () => {
+      mountedRef.current = false;
+      if (instanceId) {
+        presenceRegistry?.remove(instanceId);
+      }
+    };
+  }, [presenceRegistry]);
+
+  useEffect(() => {
+    if (!presenceRegistry) {
+      return;
+    }
+    const instanceId = instanceIdRef.current;
+    if (!presenceRootCommanderId) {
+      if (instanceId) {
+        presenceRegistry.remove(instanceId);
+      }
+      return;
+    }
+    publishPresence(latestPresenceRectRef.current);
+    measureRootWindowRect();
+  }, [
+    isTabVisible,
+    measureRootWindowRect,
+    presenceRegistry,
+    presenceRootCommanderId,
+    publishPresence,
+    tab?.id,
+    windowHeight,
+    windowWidth,
+    workspaceId,
+  ]);
 
   const briefBusyRef = useRef(false);
   const scrollViewRef = useRef<NativeScrollView | null>(null);
@@ -713,14 +820,18 @@ export function SwarmDashboardPanel({
     ],
   );
 
-  const handleLayout = useCallback((event: LayoutChangeEvent) => {
-    const nextWidth = Math.round(event.nativeEvent.layout.width);
-    if (nextWidth > 0) {
-      setPanelWidth((prev) =>
-        Math.abs(prev - nextWidth) >= 8 ? nextWidth : prev,
-      );
-    }
-  }, []);
+  const handleLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const nextWidth = Math.round(event.nativeEvent.layout.width);
+      if (nextWidth > 0) {
+        setPanelWidth((prev) =>
+          Math.abs(prev - nextWidth) >= 8 ? nextWidth : prev,
+        );
+      }
+      measureRootWindowRect();
+    },
+    [measureRootWindowRect],
+  );
 
   const styles = useMemo(
     () =>
@@ -1504,7 +1615,12 @@ export function SwarmDashboardPanel({
 
   if (activeRootResolution.status === "loading") {
     return (
-      <View style={styles.screen} onLayout={handleLayout}>
+      <View
+        ref={rootViewRef}
+        collapsable={false}
+        style={styles.screen}
+        onLayout={handleLayout}
+      >
         <Loading />
       </View>
     );
@@ -1512,74 +1628,89 @@ export function SwarmDashboardPanel({
 
   if (activeRootResolution.status === "error") {
     return (
-      <ScrollView
+      <View
+        ref={rootViewRef}
+        collapsable={false}
         style={styles.screen}
-        contentContainerStyle={styles.content}
         onLayout={handleLayout}
       >
-        <View style={styles.emptyCard}>
-          <Text style={styles.emptyTitle}>
-            {t("dashboard.loadErrorTitle")}
-          </Text>
-          <Text style={styles.errorText}>
-            {activeRootResolution.error ?? "unknown error"}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setRootResolveNonce((n) => n + 1)}
-            style={[styles.btn, styles.btnPrimary]}
-          >
-            <Icon
-              name="RefreshCw"
-              size={13}
-              color={theme.colors.accentForeground}
-            />
-            <Text style={styles.btnTextPrimary}>
-              {t("dashboard.retryAction")}
+        <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyTitle}>
+              {t("dashboard.loadErrorTitle")}
             </Text>
-          </Pressable>
-        </View>
-      </ScrollView>
+            <Text style={styles.errorText}>
+              {activeRootResolution.error ?? "unknown error"}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setRootResolveNonce((n) => n + 1)}
+              style={[styles.btn, styles.btnPrimary]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={13}
+                color={theme.colors.accentForeground}
+              />
+              <Text style={styles.btnTextPrimary}>
+                {t("dashboard.retryAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
     );
   }
 
   if (activeRootResolution.status === "unresolved") {
     return (
-      <ScrollView
+      <View
+        ref={rootViewRef}
+        collapsable={false}
         style={styles.screen}
-        contentContainerStyle={styles.content}
         onLayout={handleLayout}
       >
-        <View style={styles.emptyCard}>
-          <Icon name="ShieldAlert" size={22} color={theme.colors.statusWarning} />
-          <Text style={styles.emptyTitle}>
-            {t("dashboard.unresolvedRootTitle")}
-          </Text>
-          <Text style={styles.emptyBody}>
-            {t("dashboard.unresolvedRootBody")}
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setRootResolveNonce((n) => n + 1)}
-            style={[styles.btn, styles.btnPrimary]}
-          >
+        <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+          <View style={styles.emptyCard}>
             <Icon
-              name="RefreshCw"
-              size={13}
-              color={theme.colors.accentForeground}
+              name="ShieldAlert"
+              size={22}
+              color={theme.colors.statusWarning}
             />
-            <Text style={styles.btnTextPrimary}>
-              {t("dashboard.retryAction")}
+            <Text style={styles.emptyTitle}>
+              {t("dashboard.unresolvedRootTitle")}
             </Text>
-          </Pressable>
-        </View>
-      </ScrollView>
+            <Text style={styles.emptyBody}>
+              {t("dashboard.unresolvedRootBody")}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setRootResolveNonce((n) => n + 1)}
+              style={[styles.btn, styles.btnPrimary]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={13}
+                color={theme.colors.accentForeground}
+              />
+              <Text style={styles.btnTextPrimary}>
+                {t("dashboard.retryAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
     );
   }
 
   if (snapshot.loading && !board) {
     return (
-      <View style={styles.screen} onLayout={handleLayout}>
+      <View
+        ref={rootViewRef}
+        collapsable={false}
+        style={styles.screen}
+        onLayout={handleLayout}
+      >
         <Loading />
       </View>
     );
@@ -1587,32 +1718,35 @@ export function SwarmDashboardPanel({
 
   if (snapshot.error && !board) {
     return (
-      <ScrollView
+      <View
+        ref={rootViewRef}
+        collapsable={false}
         style={styles.screen}
-        contentContainerStyle={styles.content}
         onLayout={handleLayout}
       >
-        <View style={styles.emptyCard}>
-          <Text style={styles.emptyTitle}>
-            {t("dashboard.loadErrorTitle")}
-          </Text>
-          <Text style={styles.errorText}>{snapshot.error}</Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void controller?.refreshFull()}
-            style={[styles.btn, styles.btnPrimary]}
-          >
-            <Icon
-              name="RefreshCw"
-              size={13}
-              color={theme.colors.accentForeground}
-            />
-            <Text style={styles.btnTextPrimary}>
-              {t("dashboard.retryAction")}
+        <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyTitle}>
+              {t("dashboard.loadErrorTitle")}
             </Text>
-          </Pressable>
-        </View>
-      </ScrollView>
+            <Text style={styles.errorText}>{snapshot.error}</Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => void controller?.refreshFull()}
+              style={[styles.btn, styles.btnPrimary]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={13}
+                color={theme.colors.accentForeground}
+              />
+              <Text style={styles.btnTextPrimary}>
+                {t("dashboard.retryAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </ScrollView>
+      </View>
     );
   }
 
@@ -1682,7 +1816,12 @@ export function SwarmDashboardPanel({
   const watchdog = board?.watchdog;
 
   return (
-    <View style={styles.screen} onLayout={handleLayout}>
+    <View
+      ref={rootViewRef}
+      collapsable={false}
+      style={styles.screen}
+      onLayout={handleLayout}
+    >
       <ScrollView
         ref={scrollViewRef}
         style={styles.screen}
@@ -2066,10 +2205,17 @@ export function SwarmDashboardPanel({
  */
 export function createSwarmDashboardPanel(
   transport: SwarmActivityTransport,
+  presenceRegistry?: SwarmDashboardPresenceRegistry,
 ): ComponentType<PluginAgentPanelProps<SwarmDashboardParams>> {
   return function BoundSwarmDashboardPanel(
     props: PluginAgentPanelProps<SwarmDashboardParams>,
   ) {
-    return <SwarmDashboardPanel {...props} transport={transport} />;
+    return (
+      <SwarmDashboardPanel
+        {...props}
+        transport={transport}
+        presenceRegistry={presenceRegistry}
+      />
+    );
   };
 }

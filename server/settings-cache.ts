@@ -13,30 +13,40 @@ export function createSettingsCache(server: Pick<PluginServerContext, "registerS
   let disposed = false;
   let initialized = false;
   const listeners = new Set<SettingsListener>();
+  const readyListeners = new Set<() => void>();
+
+  function acceptSettings(values: TeamSettingsValues) {
+    const becameReady = status !== "ready";
+    status = "ready";
+    hasValidSettings = true;
+    const prev = settings;
+    settings = values;
+    if (becameReady) {
+      for (const listener of readyListeners) listener();
+    }
+    if (initialized && !isDeepStrictEqual(prev, settings)) {
+      for (const listener of listeners) listener(settings, prev);
+    }
+  }
 
   const unsubscribe = registration.subscribe((state) => {
     if (disposed) return;
-    status = state.status;
     if (state.status !== "ready") {
+      status = state.status;
       onInvalid?.();
       return;
     }
     observedUpdate = true;
-    hasValidSettings = true;
-    const prev = settings;
-    settings = state.values;
-    if (initialized && !isDeepStrictEqual(prev, settings)) {
-      for (const listener of listeners) listener(settings, prev);
-    }
+    acceptSettings(state.values);
   });
   const ready = Promise.resolve().then(() => registration.read()).then((state) => {
     if (disposed || observedUpdate) return;
     // A later invalid event freezes desktop commands even when an older valid read completes.
-    if (status !== "invalid") status = state.status;
-    if (state.status === "ready") {
+    if (state.status !== "ready") status = state.status;
+    else if (status === "invalid") {
       settings = state.values;
       hasValidSettings = true;
-    }
+    } else acceptSettings(state.values);
   }).catch(() => {
     if (!disposed && !observedUpdate) status = "invalid";
   }).finally(() => { initialized = true; });
@@ -46,6 +56,10 @@ export function createSettingsCache(server: Pick<PluginServerContext, "registerS
     isReady: () => hasValidSettings,
     getStatus: () => status,
     waitReady: () => ready,
+    subscribeReady(listener: () => void) {
+      if (!disposed) readyListeners.add(listener);
+      return () => { readyListeners.delete(listener); };
+    },
     subscribe(listener: SettingsListener) {
       if (!disposed) listeners.add(listener);
       return () => { listeners.delete(listener); };
@@ -54,6 +68,7 @@ export function createSettingsCache(server: Pick<PluginServerContext, "registerS
       if (disposed) return;
       disposed = true;
       listeners.clear();
+      readyListeners.clear();
       await unsubscribe();
     },
   };

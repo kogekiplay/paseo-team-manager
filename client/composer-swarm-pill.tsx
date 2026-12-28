@@ -1,10 +1,13 @@
 import {
   useAgent,
+  useComposers,
   useTranslation,
   useWorkspaceLayout,
+  type PluginComposer,
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
   type PluginWorkspaceLayout,
+  type PluginWorkspaceLayoutState,
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { ComponentType } from "react";
@@ -16,21 +19,43 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { AppState, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import {
+  AppState,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from "react-native";
 import type { WorkspaceTeamBadge } from "../shared/contracts.ts";
 import {
+  buildComposerSwarmPillPolicySignature,
+  buildComposerSwarmPillTargetCacheKey,
+  buildSessionPillRefreshSignature,
   createComposerSwarmPillPressHandler,
   createSwarmExpiryWakeupController,
   deriveComposerSwarmPillView,
+  listConfirmedRightSideSwarmDashboardRootIds,
+  PASEO_DESKTOP_SPLIT_MIN_WIDTH,
   resolveComposerSwarmPickerSelection,
+  shouldCommitSwarmPillTargetResolution,
+  shouldHideComposerSwarmPillForRightDashboard,
   type ComposerSwarmPillPressTarget,
+  type ComposerSwarmPillResolvedTargetCache,
   type ComposerSwarmPillViewModel,
+  type ComposerSwarmRootResolutionResult,
+  type SwarmDashboardPresenceEntry,
+  type SwarmDashboardPresenceRegistry,
+  type SwarmDashboardWindowRect,
 } from "./settings-layout-model.ts";
 import {
   getSettingsStoreSnapshot,
   useTeamSettingsStore,
 } from "./settings-store.ts";
 import { formatShortAgentIdTag } from "./swarm-dashboard-model.ts";
+import { SWARM_DASHBOARD_PANEL_ID } from "./swarm-task-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import type {
   WorkspaceBadgeHostStore,
@@ -39,14 +64,127 @@ import type {
 
 const NOOP_SUBSCRIBE = () => () => {};
 const EMPTY_BADGE = (): WorkspaceTeamBadge | null => null;
+const EMPTY_PRESENCE_ENTRIES: readonly SwarmDashboardPresenceEntry[] =
+  Object.freeze([]);
+
+export const HIDDEN_PILL_ANCHOR_STYLE = Object.freeze({
+  position: "absolute" as const,
+  left: 0,
+  bottom: 0,
+  width: 1,
+  height: 1,
+  opacity: 0,
+});
+
+function hashPromptDualFnv1a(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    h1 ^= code & 0xff;
+    h1 = Math.imul(h1, 0x01000193);
+    h1 ^= code >>> 8;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (code + i + 1) & 0xffff;
+    h2 = Math.imul(h2, 0x85ebca6b);
+    h2 ^= h2 >>> 13;
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+}
+
+function safeJsonSignature(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? null);
+  } catch {
+    return "";
+  }
+}
+
+export function buildComposerPromptMetricsSignal(
+  composers: readonly PluginComposer[],
+): string {
+  if (composers.length === 0) {
+    return "";
+  }
+  return composers
+    .map((composer) => {
+      const prompt = typeof composer.prompt === "string" ? composer.prompt : "";
+      let newlineCount = 0;
+      for (let i = 0; i < prompt.length; i += 1) {
+        if (prompt.charCodeAt(i) === 10) {
+          newlineCount += 1;
+        }
+      }
+      const promptHash = hashPromptDualFnv1a(prompt);
+      const attachments = Array.isArray(composer.attachments)
+        ? composer.attachments
+        : [];
+      const attachmentDetails = attachments
+        .map((att) => {
+          const sourceId = typeof att?.sourceId === "string" ? att.sourceId : "";
+          const item = att?.item as
+            | {
+                readonly id?: unknown;
+                readonly label?: unknown;
+                readonly title?: unknown;
+              }
+            | undefined;
+          const itemId = typeof item?.id === "string" ? item.id : "";
+          const itemLabel =
+            typeof item?.label === "string"
+              ? item.label
+              : typeof item?.title === "string"
+                ? item.title
+                : "";
+          return `${sourceId}:${itemId}:${itemLabel}`;
+        })
+        .join(",");
+      const agent = composer.agent;
+      const provider = typeof agent?.provider === "string" ? agent.provider : "";
+      const model = typeof agent?.model === "string" ? agent.model : "";
+      const mode = typeof agent?.mode === "string" ? agent.mode : "";
+      const thinking = typeof agent?.thinking === "string" ? agent.thinking : "";
+      const optionsSig = safeJsonSignature(agent?.options);
+      const metadataSig = safeJsonSignature(agent?.metadata);
+      return `${composer.context}:${prompt.length}:${newlineCount}:${promptHash}:${attachments.length}:${attachmentDetails}:${provider}:${model}:${mode}:${thinking}:${optionsSig}:${metadataSig}`;
+    })
+    .join("|");
+}
+
+function ComposerSwarmMetricsWatcher({
+  agentId,
+  onSignalChange,
+}: {
+  readonly agentId: string;
+  readonly onSignalChange: (signal: string) => void;
+}) {
+  const selector = useMemo(() => ({ agentId }), [agentId]);
+  const composers = useComposers(selector);
+  const contentSignal = useMemo(
+    () => buildComposerPromptMetricsSignal(composers),
+    [composers],
+  );
+  const revisionRef = useRef(0);
+  useEffect(() => {
+    revisionRef.current += 1;
+    onSignalChange(`${revisionRef.current}:${contentSignal}`);
+  }, [composers, contentSignal, onSignalChange]);
+  return null;
+}
 
 export interface CreateComposerSwarmPillOptions {
   readonly workspaceBadgeRegistry: WorkspaceBadgeRegistry;
+  readonly swarmDashboardPresenceRegistry?: SwarmDashboardPresenceRegistry;
   readonly resolveDashboardRootTarget: (
     workspaceId: string,
     agentId: string,
     cwd?: string,
   ) => Promise<ComposerSwarmPillPressTarget | null>;
+  readonly resolveDashboardRootTargetDetailed?: (
+    workspaceId: string,
+    agentId: string,
+    cwd?: string,
+  ) => Promise<ComposerSwarmRootResolutionResult>;
   readonly openDashboardForRootTarget: (
     target: ComposerSwarmPillPressTarget,
     currentWorkspaceId: string,
@@ -59,6 +197,7 @@ export interface ComposerSwarmPillProps
   extends PluginComposerPillItemProps,
     CreateComposerSwarmPillOptions {
   readonly store?: WorkspaceBadgeHostStore | null;
+  readonly composerMeasureSignal?: string;
 }
 
 function SwarmTargetCandidateRow({
@@ -246,8 +385,11 @@ export function ComposerSwarmPill({
   host,
   openPopover,
   workspaceBadgeRegistry,
+  swarmDashboardPresenceRegistry,
   store: storeOverride,
+  composerMeasureSignal,
   resolveDashboardRootTarget,
+  resolveDashboardRootTargetDetailed,
   openDashboardForRootTarget,
 }: ComposerSwarmPillProps) {
   const { t } = useTranslation(swarmMessages);
@@ -255,9 +397,25 @@ export function ComposerSwarmPill({
   const { values: settings } = useTeamSettingsStore();
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const agentCwd = useAgent(agentId, (agent) => agent.cwd);
+  const sessionIdentitySignature =
+    useAgent(agentId, (agent) => buildSessionPillRefreshSignature(agent)) ?? "";
+  const teamPolicySignature = useMemo(
+    () => buildComposerSwarmPillPolicySignature(settings, workspaceId, agentCwd),
+    [
+      agentCwd,
+      settings.enabled,
+      settings.autoApplyToNewTopLevelAgents,
+      settings.defaultPresetId,
+      settings.workspaceOverrides,
+      settings.excludedDirectories,
+      workspaceId,
+    ],
+  );
 
   const [swarmNowMs, setSwarmNowMs] = useState<number>(() => Date.now());
   const [opening, setOpening] = useState<boolean>(false);
+  const [watchedComposerSignal, setWatchedComposerSignal] =
+    useState<string>("");
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
   const activeContextRef = useRef({
@@ -318,6 +476,344 @@ export function ComposerSwarmPill({
       }),
     [settings.enabled, settings.swarmMode, badge, swarmNowMs],
   );
+
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const supportsDesktopSplitPanes =
+    Platform.OS === "web" && windowWidth >= PASEO_DESKTOP_SPLIT_MIN_WIDTH;
+
+  const subscribePresence = swarmDashboardPresenceRegistry
+    ? swarmDashboardPresenceRegistry.subscribe
+    : NOOP_SUBSCRIBE;
+  const getPresenceSnapshot = useCallback(
+    () =>
+      swarmDashboardPresenceRegistry
+        ? swarmDashboardPresenceRegistry.getWorkspaceEntries(workspaceId)
+        : EMPTY_PRESENCE_ENTRIES,
+    [swarmDashboardPresenceRegistry, workspaceId],
+  );
+  const presenceEntries = useSyncExternalStore(
+    subscribePresence,
+    getPresenceSnapshot,
+  );
+
+  const pillViewRef = useRef<View | null>(null);
+  const [measuredPillRect, setMeasuredPillRect] = useState<{
+    readonly rect: SwarmDashboardWindowRect;
+    readonly windowWidth: number;
+    readonly windowHeight: number;
+  } | null>(null);
+
+  const effectivePillRect =
+    measuredPillRect &&
+    measuredPillRect.windowWidth === windowWidth &&
+    measuredPillRect.windowHeight === windowHeight
+      ? measuredPillRect.rect
+      : null;
+
+  useEffect(() => {
+    setMeasuredPillRect((prev) =>
+      prev &&
+      prev.windowWidth === windowWidth &&
+      prev.windowHeight === windowHeight
+        ? prev
+        : null,
+    );
+  }, [windowWidth, windowHeight]);
+
+  const measurePillRect = useCallback(() => {
+    if (!supportsDesktopSplitPanes) {
+      return;
+    }
+    const node = pillViewRef.current as
+      | (View & {
+          measureInWindow?: (
+            cb: (x: number, y: number, width: number, height: number) => void,
+          ) => void;
+        })
+      | null;
+    if (!node || typeof node.measureInWindow !== "function") {
+      setMeasuredPillRect(null);
+      return;
+    }
+    try {
+      node.measureInWindow((x, y, width, height) => {
+        if (!mountedRef.current) {
+          return;
+        }
+        if (
+          !Number.isFinite(x) ||
+          !Number.isFinite(y) ||
+          !Number.isFinite(width) ||
+          !Number.isFinite(height) ||
+          width <= 0 ||
+          height <= 0
+        ) {
+          setMeasuredPillRect(null);
+          return;
+        }
+        setMeasuredPillRect((prev) => {
+          if (
+            prev &&
+            prev.windowWidth === windowWidth &&
+            prev.windowHeight === windowHeight &&
+            prev.rect.x === x &&
+            prev.rect.y === y &&
+            prev.rect.width === width &&
+            prev.rect.height === height
+          ) {
+            return prev;
+          }
+          return {
+            rect: { x, y, width, height },
+            windowWidth,
+            windowHeight,
+          };
+        });
+      });
+    } catch {
+      setMeasuredPillRect(null);
+    }
+  }, [supportsDesktopSplitPanes, windowHeight, windowWidth]);
+
+  const selectConfirmedRightDashboardSignature = useCallback(
+    (layoutState: PluginWorkspaceLayoutState) => {
+      if (!view.visible || !supportsDesktopSplitPanes) {
+        return "";
+      }
+      return listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState,
+        panelId: SWARM_DASHBOARD_PANEL_ID,
+        workspaceId,
+        currentAgentId: agentId,
+        supportsDesktopSplitPanes,
+        presenceEntries,
+        pillRect: effectivePillRect,
+        pillWindowWidth: measuredPillRect?.windowWidth,
+        pillWindowHeight: measuredPillRect?.windowHeight,
+        currentWindowWidth: windowWidth,
+        currentWindowHeight: windowHeight,
+      }).join(",");
+    },
+    [
+      agentId,
+      effectivePillRect,
+      measuredPillRect?.windowHeight,
+      measuredPillRect?.windowWidth,
+      presenceEntries,
+      supportsDesktopSplitPanes,
+      view.visible,
+      windowHeight,
+      windowWidth,
+      workspaceId,
+    ],
+  );
+  const selectLayoutStructureSignature = useCallback(
+    (layoutState: PluginWorkspaceLayoutState) => {
+      if (!view.visible || !supportsDesktopSplitPanes) {
+        return "";
+      }
+      const panesSig = layoutState.panes
+        .map((pane) => `${pane.id}:${pane.kind}:${pane.activeTabId ?? ""}`)
+        .join(",");
+      return `${layoutState.focusedPaneId ?? ""}|${layoutState.explorer?.visible ? "1" : "0"}|${panesSig}`;
+    },
+    [supportsDesktopSplitPanes, view.visible],
+  );
+  const layoutStructureSignature = useWorkspaceLayout(
+    workspaceId,
+    selectLayoutStructureSignature,
+  );
+
+  const visibleRightDashboardSignature = useWorkspaceLayout(
+    workspaceId,
+    selectConfirmedRightDashboardSignature,
+  );
+  const visibleRightDashboardRootIds = useMemo(
+    () =>
+      visibleRightDashboardSignature
+        ? visibleRightDashboardSignature.split(",").filter(Boolean)
+        : [],
+    [visibleRightDashboardSignature],
+  );
+
+  const targetCacheKey = useMemo(
+    () =>
+      buildComposerSwarmPillTargetCacheKey({
+        workspaceId,
+        agentId,
+        agentCwd,
+        swarmActive: view.swarmActive,
+        verifiedRootCommanderIds: view.verifiedRootCommanderIds,
+        sessionIdentitySignature,
+        teamPolicySignature,
+      }),
+    [
+      agentCwd,
+      agentId,
+      sessionIdentitySignature,
+      teamPolicySignature,
+      view.swarmActive,
+      view.verifiedRootCommanderIds,
+      workspaceId,
+    ],
+  );
+  const targetCacheKeyRef = useRef(targetCacheKey);
+  targetCacheKeyRef.current = targetCacheKey;
+
+  const [resolvedTargetCache, setResolvedTargetCache] =
+    useState<ComposerSwarmPillResolvedTargetCache | null>(null);
+  const targetResolutionSeqRef = useRef(0);
+  const cacheInvalidationSeqRef = useRef(0);
+  const resolveTargetInFlightKeyRef = useRef<string | null>(null);
+  const hadVisibleRightDashboardRef = useRef(false);
+
+  const resolveRootDetailed = useCallback(
+    async (
+      targetWorkspaceId: string,
+      targetAgentId: string,
+      targetCwd?: string,
+    ): Promise<ComposerSwarmRootResolutionResult> => {
+      if (resolveDashboardRootTargetDetailed) {
+        try {
+          return await resolveDashboardRootTargetDetailed(
+            targetWorkspaceId,
+            targetAgentId,
+            targetCwd,
+          );
+        } catch {
+          return { status: "error" };
+        }
+      }
+      try {
+        const target = await resolveDashboardRootTarget(
+          targetWorkspaceId,
+          targetAgentId,
+          targetCwd,
+        );
+        return { status: "resolved", target };
+      } catch {
+        return { status: "error" };
+      }
+    },
+    [resolveDashboardRootTarget, resolveDashboardRootTargetDetailed],
+  );
+
+  useEffect(() => {
+    targetResolutionSeqRef.current += 1;
+    cacheInvalidationSeqRef.current += 1;
+    resolveTargetInFlightKeyRef.current = null;
+  }, [targetCacheKey]);
+
+  useEffect(() => {
+    if (!view.visible || visibleRightDashboardRootIds.length === 0) {
+      if (hadVisibleRightDashboardRef.current) {
+        hadVisibleRightDashboardRef.current = false;
+        setResolvedTargetCache(null);
+      } else if (resolvedTargetCache?.status === "error") {
+        setResolvedTargetCache(null);
+      }
+      return;
+    }
+    hadVisibleRightDashboardRef.current = true;
+    if (resolvedTargetCache && resolvedTargetCache.key === targetCacheKey) {
+      return;
+    }
+    if (resolveTargetInFlightKeyRef.current === targetCacheKey) {
+      return;
+    }
+
+    const requestSeq = targetResolutionSeqRef.current + 1;
+    targetResolutionSeqRef.current = requestSeq;
+    resolveTargetInFlightKeyRef.current = targetCacheKey;
+    let cancelled = false;
+    const requestCacheKey = targetCacheKey;
+    const capturedWorkspaceId = workspaceId;
+    const capturedAgentId = agentId;
+    const capturedAgentCwd = agentCwd ?? undefined;
+
+    void resolveRootDetailed(
+      capturedWorkspaceId,
+      capturedAgentId,
+      capturedAgentCwd,
+    ).then((result) => {
+      if (cancelled) {
+        return;
+      }
+      if (resolveTargetInFlightKeyRef.current === requestCacheKey) {
+        resolveTargetInFlightKeyRef.current = null;
+      }
+      if (
+        !shouldCommitSwarmPillTargetResolution({
+          mounted: mountedRef.current,
+          requestSeq,
+          latestSeq: targetResolutionSeqRef.current,
+          requestCacheKey,
+          currentCacheKey: targetCacheKeyRef.current,
+        })
+      ) {
+        return;
+      }
+      if (result.status === "resolved") {
+        setResolvedTargetCache({
+          key: requestCacheKey,
+          status: "ready",
+          target: result.target,
+        });
+      } else {
+        setResolvedTargetCache({
+          key: requestCacheKey,
+          status: "error",
+          target: null,
+        });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      if (resolveTargetInFlightKeyRef.current === requestCacheKey) {
+        resolveTargetInFlightKeyRef.current = null;
+      }
+    };
+  }, [
+    agentCwd,
+    agentId,
+    resolveRootDetailed,
+    resolvedTargetCache,
+    targetCacheKey,
+    view.visible,
+    visibleRightDashboardRootIds.length,
+    workspaceId,
+  ]);
+
+  const dashboardVisibleInMainPane = shouldHideComposerSwarmPillForRightDashboard({
+    visible: view.visible,
+    swarmActive: view.swarmActive,
+    verifiedRootCommanderIds: view.verifiedRootCommanderIds,
+    currentWorkspaceId: workspaceId,
+    currentTargetKey: targetCacheKey,
+    visibleRightDashboardRootIds,
+    resolvedTargetCache,
+  });
+
+  const effectiveComposerMeasureSignal =
+    composerMeasureSignal ?? watchedComposerSignal;
+
+  useEffect(() => {
+    if (!view.visible || !supportsDesktopSplitPanes) {
+      return;
+    }
+    measurePillRect();
+  }, [
+    dashboardVisibleInMainPane,
+    effectiveComposerMeasureSignal,
+    layoutStructureSignature,
+    measurePillRect,
+    presenceEntries,
+    supportsDesktopSplitPanes,
+    view.visible,
+    windowHeight,
+    windowWidth,
+  ]);
 
   const swarmActiveForTimer = settings.enabled && view.swarmActive;
   const swarmExpiresAtMs = view.expiresAt;
@@ -400,18 +896,63 @@ export function ComposerSwarmPill({
       setOpening(true);
     }
     try {
+      const capturedAgentCwd = agentCwd ?? undefined;
+      const requestSeq = targetResolutionSeqRef.current + 1;
+      targetResolutionSeqRef.current = requestSeq;
+      const requestCacheKey = targetCacheKeyRef.current;
+      const capturedCacheInvalidationSeq = cacheInvalidationSeqRef.current;
+      const isCacheContextStale = () =>
+        targetCacheKeyRef.current !== requestCacheKey ||
+        cacheInvalidationSeqRef.current !== capturedCacheInvalidationSeq;
       const controller = createComposerSwarmPillPressHandler({
-        resolveRootTarget: () =>
-          resolveDashboardRootTarget(
+        resolveRootTarget: async () => {
+          const result = await resolveRootDetailed(
             capturedWorkspaceId,
             capturedAgentId,
-            agentCwd ?? undefined,
-          ),
+            capturedAgentCwd,
+          );
+          if (
+            !isCacheContextStale() &&
+            shouldCommitSwarmPillTargetResolution({
+              mounted: mountedRef.current,
+              requestSeq,
+              latestSeq: targetResolutionSeqRef.current,
+              requestCacheKey,
+              currentCacheKey: targetCacheKeyRef.current,
+            })
+          ) {
+            if (result.status === "resolved") {
+              setResolvedTargetCache({
+                key: requestCacheKey,
+                status: "ready",
+                target: result.target,
+              });
+            } else {
+              setResolvedTargetCache({
+                key: requestCacheKey,
+                status: "error",
+                target: null,
+              });
+            }
+          }
+          if (isCacheContextStale()) {
+            return null;
+          }
+          if (result.status === "resolved") {
+            return result.target;
+          }
+          return resolveDashboardRootTarget(
+            capturedWorkspaceId,
+            capturedAgentId,
+            capturedAgentCwd,
+          );
+        },
         openDashboard: openTargetInMainPane,
         isContextStale: () =>
           activeContextRef.current.workspaceId !== capturedWorkspaceId ||
           activeContextRef.current.agentId !== capturedAgentId ||
-          activeContextRef.current.clickSeq !== capturedClickSeq,
+          activeContextRef.current.clickSeq !== capturedClickSeq ||
+          isCacheContextStale(),
         getLivePillView: () =>
           readLivePillViewForWorkspace(capturedWorkspaceId),
         currentWorkspaceId: capturedWorkspaceId,
@@ -448,6 +989,7 @@ export function ComposerSwarmPill({
       }
     }
   }, [
+    resolveRootDetailed,
     resolveDashboardRootTarget,
     openTargetInMainPane,
     openPickedTargetInMainPane,
@@ -464,6 +1006,28 @@ export function ComposerSwarmPill({
     return null;
   }
 
+  const metricsWatcher =
+    composerMeasureSignal === undefined ? (
+      <ComposerSwarmMetricsWatcher
+        agentId={agentId}
+        onSignalChange={setWatchedComposerSignal}
+      />
+    ) : null;
+
+  if (dashboardVisibleInMainPane) {
+    return (
+      <View
+        ref={pillViewRef}
+        collapsable={false}
+        pointerEvents="none"
+        style={HIDDEN_PILL_ANCHOR_STYLE}
+        onLayout={measurePillRect}
+      >
+        {metricsWatcher}
+      </View>
+    );
+  }
+
   const label =
     view.labelKind === "running"
       ? t("composerPill.runningLabel", { count: view.runningCount })
@@ -474,13 +1038,16 @@ export function ComposerSwarmPill({
       : t("composerPill.a11yBoard");
 
   return (
-    <ComposerPill
-      icon="Zap"
-      label={label}
-      title={title}
-      disabled={opening}
-      onPress={handlePress}
-    />
+    <View ref={pillViewRef} collapsable={false} onLayout={measurePillRect}>
+      {metricsWatcher}
+      <ComposerPill
+        icon="Zap"
+        label={label}
+        title={title}
+        disabled={opening}
+        onPress={handlePress}
+      />
+    </View>
   );
 }
 

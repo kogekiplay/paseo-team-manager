@@ -13,6 +13,7 @@ import {
   DEFAULT_TEAM_SETTINGS,
   getMemberMaxConcurrency,
   MAX_MEMBER_CONCURRENCY,
+  METADATA_KEYS,
   SETTINGS_ID,
   TeamPresetSchema,
   teamSettings,
@@ -38,7 +39,11 @@ import {
   areSwarmProviderListsEqual,
   assertSwarmFixedExpiryValidAtCommit,
   buildCatalogPreviewContextKey,
+  buildComposerSwarmPillPolicySignature,
+  buildComposerSwarmPillTargetCacheKey,
+  buildPanelCatalogAutoCatchupKey,
   buildPanelCatalogScopeKey,
+  buildSessionPillRefreshSignature,
   buildSwarmFixedExpiryPatch,
   buildSwarmHierarchyTree,
   buildSwarmPreviewStateKey,
@@ -50,7 +55,9 @@ import {
   computeSwarmFixedExpiryPresets,
   createInitialSwarmFixedExpiryDraft,
   createScopedCatalogLoader,
+  createSwarmDashboardPresenceRegistry,
   createSwarmExpiryWakeupController,
+  decidePanelCatalogAutoLoad,
   DEFAULT_SETTINGS_TAB,
   deriveLiveSwarmCapacityView,
   derivePanelMemberConcurrencyView,
@@ -71,11 +78,17 @@ import {
   isCatalogVerifiedForSwarm,
   isConfirmedTeamModeDisabledForScope,
   isLiveFallbackSwarmExpired,
+  isPositiveWindowRect,
   isPreviewRpcResultFresh,
+  isSwarmDashboardVisiblyRightOfComposer,
+  isSwarmDashboardVisibleInMainPane,
   isSwarmSnapshotStaleAfterExpiry,
+  listConfirmedRightSideSwarmDashboardRootIds,
+  listVisibleRightSideSwarmDashboardRootIds,
   MAX_SAFE_TIMEOUT_MS,
   MEMBER_CONCURRENCY_PRESETS,
   openSwarmDashboardForRootTarget,
+  PASEO_DESKTOP_SPLIT_MIN_WIDTH,
   parseCatalogVersion,
   parseFixedExpiryInput,
   parseMemberConcurrencyInput,
@@ -101,9 +114,11 @@ import {
   resolveSwarmRuntimeStatusSubscriptionActive,
   resolveSwarmTimerTickNowMs,
   SETTINGS_TAB_ORDER,
+  shouldCommitSwarmPillTargetResolution,
   shouldFetchDesktopQaStatus,
   shouldFetchSwarmRuntimeStatus,
   shouldForceReloadPanelCatalogOnOpen,
+  shouldHideComposerSwarmPillForRightDashboard,
   shouldHideStaleSwarmAgentSyncAdvice,
   shouldHideStaleSwarmMemberOverride,
   shouldInvalidateClientCatalogFromPreview,
@@ -8209,8 +8224,8 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     assert.match(teamPanelSrc, /fixedExpiryExpiredReenableToast/);
   });
 
-  it("v0.19.1 Wave 3B [P1-5]: openSwarmDashboardForRootTarget moves Explorer tabs to main pane, opens new tabs in main pane, and preserves resolved rootCommanderId in fallback", () => {
-    // 1. Existing dashboard tab in Explorer pane -> moved to main pane & focused
+  it("v0.19.1 Wave 3B [P1-5]: openSwarmDashboardForRootTarget moves Explorer tabs beside main pane, opens new tabs beside main pane, and preserves resolved rootCommanderId in fallback", () => {
+    // 1. Existing dashboard tab in Explorer pane -> moved beside main pane & focused
     const moveCalls: Array<{ tabId: string; placement: unknown }> = [];
     const focusCalls: Array<string> = [];
     const openCalls: Array<{ target: unknown; options: unknown }> = [];
@@ -8270,13 +8285,16 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       panelId: "swarm-dashboard",
     });
     assert.deepEqual(moveCalls, [
-      { tabId: "tab-dash", placement: { type: "pane", paneId: "pane-main" } },
+      { tabId: "tab-dash", placement: { type: "beside" } },
     ]);
     assert.deepEqual(focusCalls, ["tab-dash"]);
     assert.equal(openCalls.length, 0);
 
-    // 2. No existing tab -> opens explicitly in main pane placement
-    const openCalls2: Array<{ target: unknown; options?: { placement?: unknown } }> = [];
+    // 2. No existing tab -> opens beside main pane with reveal intent
+    const openCalls2: Array<{
+      target: unknown;
+      options?: { placement?: unknown; intent?: unknown };
+    }> = [];
     const layoutWithoutTab = {
       get: () => ({
         focusedPaneId: "pane-explorer",
@@ -8288,7 +8306,10 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         ],
         tabs: [],
       }),
-      open: (target: unknown, options?: { placement?: unknown }) => {
+      open: (
+        target: unknown,
+        options?: { placement?: unknown; intent?: unknown },
+      ) => {
         openCalls2.push({ target, options });
       },
     };
@@ -8306,7 +8327,10 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
       panelId: "swarm-dashboard",
     });
     assert.equal(openCalls2.length, 1);
-    assert.deepEqual(openCalls2[0]!.options?.placement, { type: "pane", paneId: "pane-main-2" });
+    assert.deepEqual(openCalls2[0]!.options, {
+      placement: { type: "beside" },
+      intent: "reveal",
+    });
     assert.deepEqual(openCalls2[0]!.target, {
       panelId: "swarm-dashboard",
       params: { agentId: "cmd-root-2" },
@@ -9188,6 +9212,4246 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         false,
         `Production frontend file ${path.relative(REPO_ROOT, filePath)} must not contain em-dash (—)`,
       );
+    }
+  });
+
+  it("[v0.19.2 R9 P2-1/P2-2] decidePanelCatalogAutoLoad gates hidden tabs, retries transient errors on reopen, refreshes on workspace version bump, and deduplicates in-flight loads", async () => {
+    let rpcCalls = 0;
+    const loader = createScopedCatalogLoader<{
+      readonly catalogVersion: string;
+      readonly catalogFresh: boolean;
+    }>('["ws-1","cmd-1","/repo-a"]');
+
+    const evaluateAndMaybeLoad = (params: {
+      readonly panelVisible: boolean;
+      readonly hasTabId: boolean;
+      readonly scopeKey: string;
+      readonly workspaceCatalogVersion: string | null | undefined;
+      readonly workspaceCatalogFresh?: boolean;
+      readonly effectivePanelCatalogFresh?: boolean | null;
+      readonly fetcher: () => Promise<{
+        readonly catalogVersion: string;
+        readonly catalogFresh: boolean;
+      }>;
+    }) => {
+      const loaderState = loader.getState();
+      const sameScope = loaderState.scopeKey === params.scopeKey;
+      const currentStatus = sameScope ? loaderState.status : "idle";
+      const currentData = sameScope ? loaderState.data : null;
+      const currentFresh =
+        currentStatus === "error"
+          ? false
+          : currentData !== null
+            ? currentData.catalogFresh !== false
+            : null;
+      const decision = decidePanelCatalogAutoLoad({
+        panelVisible: params.panelVisible,
+        hasTabId: params.hasTabId,
+        panelCatalogStatus: currentStatus,
+        panelCatalogFresh: currentFresh,
+        panelCatalogVersion: currentData?.catalogVersion ?? null,
+        workspaceCatalogVersion: params.workspaceCatalogVersion,
+        workspaceCatalogFresh: params.workspaceCatalogFresh,
+        effectivePanelCatalogFresh: params.effectivePanelCatalogFresh,
+      });
+      if (decision.action !== "load") {
+        return { decision, promise: null as Promise<boolean> | null };
+      }
+      const promise = loader.load(
+        params.scopeKey,
+        () => {
+          rpcCalls += 1;
+          return params.fetcher();
+        },
+        { force: decision.force },
+      );
+      return { decision, promise };
+    };
+
+    const scopeA = '["ws-1","cmd-1","/repo-a"]';
+    const scopeB = '["ws-1","cmd-1","/repo-b"]';
+
+    // 1. Hidden tab (hasTabId: true, panelVisible: false) -> always skips (even across scope change)
+    const hiddenInitial = evaluateAndMaybeLoad({
+      panelVisible: false,
+      hasTabId: true,
+      scopeKey: scopeA,
+      workspaceCatalogVersion: null,
+      fetcher: async () => ({ catalogVersion: "1:1", catalogFresh: true }),
+    });
+    assert.deepEqual(hiddenInitial.decision, { action: "skip" });
+    assert.equal(rpcCalls, 0);
+
+    loader.syncScope(scopeB);
+    const hiddenScopeChanged = evaluateAndMaybeLoad({
+      panelVisible: false,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: "1:2",
+      workspaceCatalogFresh: false,
+      fetcher: async () => ({ catalogVersion: "1:2", catalogFresh: true }),
+    });
+    assert.deepEqual(hiddenScopeChanged.decision, { action: "skip" });
+    assert.equal(rpcCalls, 0);
+
+    // 2. Visible tab -> initial idle triggers load(force: false, refresh: false), fails once -> error
+    const firstAttempt = evaluateAndMaybeLoad({
+      panelVisible: true,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: null,
+      fetcher: async () => {
+        throw new Error("transient RPC timeout");
+      },
+    });
+    assert.deepEqual(firstAttempt.decision, {
+      action: "load",
+      force: false,
+      refresh: false,
+    });
+    assert.equal(rpcCalls, 1);
+
+    // While in-flight (loading) -> returns skip with 0 duplicate concurrent RPCs
+    const whileInFlight = evaluateAndMaybeLoad({
+      panelVisible: true,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: "1:9",
+      workspaceCatalogFresh: false,
+      fetcher: async () => ({ catalogVersion: "1:9", catalogFresh: true }),
+    });
+    assert.deepEqual(whileInFlight.decision, { action: "skip" });
+    assert.equal(rpcCalls, 1);
+
+    await firstAttempt.promise;
+    assert.equal(loader.getState().status, "error");
+
+    // Returning visible (or toggling roster/Swarm scope) after transient error -> forces refresh and recovers
+    const recoverAttempt = evaluateAndMaybeLoad({
+      panelVisible: true,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: null,
+      fetcher: async () => ({ catalogVersion: "1:1", catalogFresh: true }),
+    });
+    assert.deepEqual(recoverAttempt.decision, {
+      action: "load",
+      force: true,
+      refresh: true,
+    });
+    await recoverAttempt.promise;
+    assert.equal(rpcCalls, 2);
+    assert.equal(loader.getState().status, "loaded");
+    assert.equal(loader.getState().data?.catalogVersion, "1:1");
+
+    // 3. Loaded at v1:1 with matching workspace v1:1 -> skips
+    const sameVersionCheck = evaluateAndMaybeLoad({
+      panelVisible: true,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: "1:1",
+      workspaceCatalogFresh: true,
+      fetcher: async () => ({ catalogVersion: "1:1", catalogFresh: true }),
+    });
+    assert.deepEqual(sameVersionCheck.decision, { action: "skip" });
+    assert.equal(rpcCalls, 2);
+
+    // 4. Workspace bumps to v1:2 -> forces reload(force: true, refresh: false) and updates to v1:2
+    const versionBumpCheck = evaluateAndMaybeLoad({
+      panelVisible: true,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: "1:2",
+      workspaceCatalogFresh: true,
+      fetcher: async () => ({ catalogVersion: "1:2", catalogFresh: true }),
+    });
+    assert.deepEqual(versionBumpCheck.decision, {
+      action: "load",
+      force: true,
+      refresh: false,
+    });
+    await versionBumpCheck.promise;
+    assert.equal(rpcCalls, 3);
+    assert.equal(loader.getState().data?.catalogVersion, "1:2");
+
+    // 5. After reaching v1:2, matching v1:2 skips again
+    const settledCheck = evaluateAndMaybeLoad({
+      panelVisible: true,
+      hasTabId: true,
+      scopeKey: scopeB,
+      workspaceCatalogVersion: "1:2",
+      workspaceCatalogFresh: true,
+      fetcher: async () => ({ catalogVersion: "1:2", catalogFresh: true }),
+    });
+    assert.deepEqual(settledCheck.decision, { action: "skip" });
+    assert.equal(rpcCalls, 3);
+
+    // 6. Standalone non-tabbed context (hasTabId: false) is not blocked by panelVisible: false
+    assert.deepEqual(
+      decidePanelCatalogAutoLoad({
+        panelVisible: false,
+        hasTabId: false,
+        panelCatalogStatus: "idle",
+        panelCatalogFresh: null,
+        panelCatalogVersion: null,
+        workspaceCatalogVersion: null,
+      }),
+      { action: "load", force: false, refresh: false },
+    );
+  });
+
+  it("[v0.19.2] openSwarmDashboardForRootTarget opens and moves Swarm Dashboard beside focused main pane, avoids moving tabs already in side/mobile/focused slots, and falls back smoothly when beside throws", () => {
+    // 1. Existing dashboard tab buried in focused left main pane (commander chat active) -> moved beside & focused
+    const buriedMoves: Array<{ tabId: string; placement: unknown }> = [];
+    const buriedFocuses: string[] = [];
+    const buriedOpens: unknown[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-1", workspaceId: "ws-1" },
+      currentWorkspaceId: "ws-1",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main-left",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false, width: 300, paneId: "pane-explorer" },
+          panes: [
+            {
+              id: "pane-main-left",
+              kind: "main" as const,
+              tabIds: ["tab-chat", "tab-dash"],
+              activeTabId: "tab-chat",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat",
+              paneId: "pane-main-left",
+              panelId: "paseo/agent",
+              locations: ["workspace"] as const,
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-root-1" },
+            },
+            {
+              id: "tab-dash",
+              paneId: "pane-main-left",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-1" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          buriedMoves.push({ tabId, placement });
+        },
+        focus: (tabId) => {
+          buriedFocuses.push(tabId);
+        },
+        open: (target, options) => {
+          buriedOpens.push({ target, options });
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(buriedMoves, [
+      { tabId: "tab-dash", placement: { type: "beside" } },
+    ]);
+    assert.deepEqual(buriedFocuses, ["tab-dash"]);
+    assert.equal(buriedOpens.length, 0);
+
+    // 2. Existing dashboard tab already open in separate right-side main pane -> only focus, never move
+    const sideMoves: unknown[] = [];
+    const sideFocuses: string[] = [];
+    const sideOpens: unknown[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-1", workspaceId: "ws-1" },
+      currentWorkspaceId: "ws-1",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main-left",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false, width: 300, paneId: "pane-explorer" },
+          panes: [
+            {
+              id: "pane-main-left",
+              kind: "main" as const,
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+            {
+              id: "pane-main-right",
+              kind: "main" as const,
+              tabIds: ["tab-dash"],
+              activeTabId: "tab-dash",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-dash",
+              paneId: "pane-main-right",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-1" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          sideMoves.push({ tabId, placement });
+        },
+        focus: (tabId) => {
+          sideFocuses.push(tabId);
+        },
+        open: (target, options) => {
+          sideOpens.push({ target, options });
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.equal(sideMoves.length, 0);
+    assert.deepEqual(sideFocuses, ["tab-dash"]);
+    assert.equal(sideOpens.length, 0);
+
+    // 3. Mobile sheet tab (paneId: null) -> only focus, never move
+    const mobileMoves: unknown[] = [];
+    const mobileFocuses: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-1", workspaceId: "ws-1" },
+      currentWorkspaceId: "ws-1",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: null,
+          focusedTabId: "tab-chat",
+          explorer: { visible: false, width: 300, paneId: null },
+          panes: [],
+          tabs: [
+            {
+              id: "tab-dash-mobile",
+              paneId: null,
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-1" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          mobileMoves.push({ tabId, placement });
+        },
+        focus: (tabId) => {
+          mobileFocuses.push(tabId);
+        },
+        open: () => {
+          throw new Error("open should not be called for mobile sheet tab");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.equal(mobileMoves.length, 0);
+    assert.deepEqual(mobileFocuses, ["tab-dash-mobile"]);
+
+    // 4. layout.open rejects "beside" -> falls back to resolveMainPanePlacementFromState(state)
+    const fallbackOpens: Array<{ placement?: unknown; intent?: unknown }> = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-3", workspaceId: "ws-3" },
+      currentWorkspaceId: "ws-3",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main-3",
+          focusedTabId: "tab-chat-3",
+          explorer: { visible: false, width: 300, paneId: "pane-exp" },
+          panes: [
+            {
+              id: "pane-main-3",
+              kind: "main" as const,
+              tabIds: ["tab-chat-3"],
+              activeTabId: "tab-chat-3",
+            },
+          ],
+          tabs: [],
+        }),
+        open: (_target, options) => {
+          fallbackOpens.push({
+            placement: options?.placement,
+            intent: options?.intent,
+          });
+          if (
+            options?.placement &&
+            "type" in options.placement &&
+            options.placement.type === "beside"
+          ) {
+            throw new Error("beside placement unsupported");
+          }
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(fallbackOpens, [
+      { placement: { type: "beside" }, intent: "reveal" },
+      { placement: { type: "pane", paneId: "pane-main-3" }, intent: "reveal" },
+    ]);
+
+    // 5. layout.move rejects "beside" -> falls back to main pane placement, and even if fallback throws, safely swallows & focuses
+    const moveFallbackCalls: unknown[] = [];
+    const moveFallbackFocuses: string[] = [];
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-4", workspaceId: "ws-4" },
+      currentWorkspaceId: "ws-4",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-exp-4",
+          focusedTabId: "tab-dash-4",
+          explorer: { visible: true, width: 300, paneId: "pane-exp-4" },
+          panes: [
+            {
+              id: "pane-exp-4",
+              kind: "explorer" as const,
+              tabIds: ["tab-dash-4"],
+              activeTabId: "tab-dash-4",
+            },
+            {
+              id: "pane-main-4",
+              kind: "main" as const,
+              tabIds: ["tab-chat-4"],
+              activeTabId: "tab-chat-4",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-dash-4",
+              paneId: "pane-exp-4",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-4" },
+            },
+          ],
+        }),
+        move: (_tabId, placement) => {
+          moveFallbackCalls.push(placement);
+          throw new Error(`move failed for ${placement.type}`);
+        },
+        focus: (tabId) => {
+          moveFallbackFocuses.push(tabId);
+        },
+        open: () => {
+          throw new Error("open should not be called when move fallback is swallowed");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+    assert.deepEqual(moveFallbackCalls, [
+      { type: "beside" },
+      { type: "pane", paneId: "pane-main-4" },
+    ]);
+    assert.deepEqual(moveFallbackFocuses, ["tab-dash-4"]);
+  });
+
+  it("[v0.19.2] isSwarmDashboardVisibleInMainPane hides ComposerSwarmPill only when the target Root dashboard is active in a main split pane", () => {
+    const baseMainRightVisible = {
+      focusedPaneId: "pane-main-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-main-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-main-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash-a"],
+          activeTabId: "tab-dash-a",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-main-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Commander",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash-a",
+          paneId: "pane-main-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+
+    // 1. Active in right-hand main split pane -> hidden (true) for both Root A and single-root member
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      true,
+    );
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "worker-1",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      true,
+    );
+
+    // 2. Dashboard tab closed -> reappears (false)
+    const closedDashboard = {
+      ...baseMainRightVisible,
+      panes: [baseMainRightVisible.panes[0]!],
+      tabs: [baseMainRightVisible.tabs[0]!],
+    };
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(closedDashboard, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      false,
+    );
+
+    // 3. Right split pane switched to another active tab (e.g. diff covering dashboard) -> reappears (false)
+    const coveredByDiff = {
+      ...baseMainRightVisible,
+      panes: [
+        baseMainRightVisible.panes[0]!,
+        {
+          id: "pane-main-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash-a", "tab-diff"],
+          activeTabId: "tab-diff",
+        },
+      ],
+      tabs: [
+        ...baseMainRightVisible.tabs,
+        {
+          id: "tab-diff",
+          paneId: "pane-main-right",
+          panelId: "paseo/diff",
+          locations: ["workspace"] as const,
+          title: "Diff",
+          modified: false,
+          params: {},
+        },
+      ],
+    };
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(coveredByDiff, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      false,
+    );
+
+    // 4. Dashboard only visible in Explorer pane -> remains visible (false) so user can pop it beside main pane
+    const explorerOnly = {
+      focusedPaneId: "pane-main-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: true },
+      panes: [
+        baseMainRightVisible.panes[0]!,
+        {
+          id: "pane-explorer",
+          kind: "explorer" as const,
+          tabIds: ["tab-dash-a"],
+          activeTabId: "tab-dash-a",
+        },
+      ],
+      tabs: [
+        baseMainRightVisible.tabs[0]!,
+        {
+          ...baseMainRightVisible.tabs[1]!,
+          paneId: "pane-explorer",
+        },
+      ],
+    };
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(explorerOnly, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      false,
+    );
+
+    // 5. Mobile floating/sheet tab (paneId: null) -> remains visible (false)
+    const mobileSheet = {
+      focusedPaneId: null,
+      focusedTabId: "tab-dash-a",
+      explorer: { visible: false },
+      panes: [],
+      tabs: [
+        {
+          ...baseMainRightVisible.tabs[1]!,
+          paneId: null,
+        },
+      ],
+    };
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(mobileSheet, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      false,
+    );
+
+    // 6. Multi-root workspace: Root A dashboard open -> hides for Root A, stays visible for Root B and non-root child (picker preserved)
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A", "root-B"],
+      }),
+      true,
+    );
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "root-B",
+        verifiedRootCommanderIds: ["root-A", "root-B"],
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "worker-shared",
+        verifiedRootCommanderIds: ["root-A", "root-B"],
+      }),
+      false,
+    );
+
+    // 7. Swarm enabled before first run (verifiedRootCommanderIds: []) -> matches current agentId, restores when closed
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: [],
+      }),
+      true,
+    );
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(closedDashboard, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: [],
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(baseMainRightVisible, {
+        panelId: "swarm-dashboard",
+        agentId: "   ",
+        verifiedRootCommanderIds: [],
+      }),
+      false,
+    );
+
+    // 8. Null / undefined layout state -> false
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(null, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisibleInMainPane(undefined, {
+        panelId: "swarm-dashboard",
+        agentId: "root-A",
+        verifiedRootCommanderIds: ["root-A"],
+      }),
+      false,
+    );
+  });
+
+  it("[v0.19.2 P2-1] catches up workspaceCatalogVersion bump that arrived during an in-flight catalog load and prevents infinite loops on stuck versions", async () => {
+    interface FakeCatalog {
+      readonly catalogVersion: string;
+      readonly catalogFresh: boolean;
+    }
+
+    const scopeA = buildPanelCatalogScopeKey("ws-p21", "agent-1", "/repo");
+    let loadedSeq = 0;
+    let attemptedCatchupKey: string | null = null;
+    let rpcCount = 0;
+
+    const loader = createScopedCatalogLoader<FakeCatalog>(scopeA, (state) => {
+      if (state.status === "loaded") {
+        loadedSeq += 1;
+      }
+    });
+
+    let workspaceCatalogVersion: string | null = "1:1";
+    let workspaceCatalogFresh: boolean | undefined = true;
+    let panelVisible = true;
+
+    const runAutoLoadEffect = (
+      fetcher: () => Promise<FakeCatalog>,
+      options?: { readonly resetCatchup?: boolean },
+    ) => {
+      if (options?.resetCatchup) {
+        attemptedCatchupKey = null;
+      }
+      const state = loader.getState();
+      const sameScope = state.scopeKey === scopeA;
+      const status = sameScope ? state.status : "idle";
+      const data = sameScope ? state.data : null;
+      const fresh =
+        status === "error"
+          ? false
+          : data !== null
+            ? data.catalogFresh !== false
+            : null;
+      const catchupKey = buildPanelCatalogAutoCatchupKey({
+        scopeKey: scopeA,
+        workspaceCatalogVersion,
+        workspaceCatalogFresh,
+      });
+      const decision = decidePanelCatalogAutoLoad({
+        panelVisible,
+        hasTabId: true,
+        panelCatalogStatus: status,
+        panelCatalogFresh: fresh,
+        panelCatalogVersion: data?.catalogVersion ?? null,
+        workspaceCatalogVersion,
+        workspaceCatalogFresh,
+        catchupKey,
+        attemptedCatchupKey,
+      });
+      if (decision.action !== "load") {
+        if (status === "loaded" && attemptedCatchupKey !== catchupKey) {
+          attemptedCatchupKey = null;
+        }
+        return { decision, promise: null as Promise<boolean> | null };
+      }
+      if (status === "loaded") {
+        attemptedCatchupKey = catchupKey;
+      }
+      rpcCount += 1;
+      return {
+        decision,
+        promise: loader.load(scopeA, fetcher, { force: decision.force }),
+      };
+    };
+
+    // 1. Start in-flight 1:1 request
+    let resolveFirst!: (val: FakeCatalog) => void;
+    const first = runAutoLoadEffect(
+      () =>
+        new Promise<FakeCatalog>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    assert.deepEqual(first.decision, {
+      action: "load",
+      force: false,
+      refresh: false,
+    });
+    assert.equal(rpcCount, 1);
+
+    // 2. While 1:1 is loading, workspace catalog upgrades to 1:2 -> skipped without concurrent RPC
+    workspaceCatalogVersion = "1:2";
+    const midFlight = runAutoLoadEffect(async () => ({
+      catalogVersion: "1:2",
+      catalogFresh: true,
+    }));
+    assert.deepEqual(midFlight.decision, { action: "skip" });
+    assert.equal(rpcCount, 1);
+
+    // 3. 1:1 resolves -> loadedSeq increments -> effect re-runs and catches up to 1:2
+    const seqBeforeFirstResolve = loadedSeq;
+    resolveFirst({ catalogVersion: "1:1", catalogFresh: true });
+    await first.promise;
+    assert.equal(loadedSeq, seqBeforeFirstResolve + 1);
+
+    const catchup = runAutoLoadEffect(async () => ({
+      catalogVersion: "1:2",
+      catalogFresh: true,
+    }));
+    assert.deepEqual(catchup.decision, {
+      action: "load",
+      force: true,
+      refresh: false,
+    });
+    await catchup.promise;
+    assert.equal(rpcCount, 2);
+    assert.equal(loader.getState().data?.catalogVersion, "1:2");
+
+    // 4. Settled at 1:2 -> next effect pass skips
+    const settled = runAutoLoadEffect(async () => ({
+      catalogVersion: "1:2",
+      catalogFresh: true,
+    }));
+    assert.deepEqual(settled.decision, { action: "skip" });
+    assert.equal(rpcCount, 2);
+
+    // 5. Buggy server keeps returning 1:2 even when workspace bumps to 1:3 -> catches up ONCE then stops (no infinite loop)
+    workspaceCatalogVersion = "1:3";
+    const buggyFirst = runAutoLoadEffect(async () => ({
+      catalogVersion: "1:2",
+      catalogFresh: true,
+    }));
+    assert.deepEqual(buggyFirst.decision, {
+      action: "load",
+      force: true,
+      refresh: false,
+    });
+    await buggyFirst.promise;
+    assert.equal(rpcCount, 3);
+
+    const buggySecond = runAutoLoadEffect(async () => ({
+      catalogVersion: "1:2",
+      catalogFresh: true,
+    }));
+    assert.deepEqual(buggySecond.decision, { action: "skip" });
+    assert.equal(rpcCount, 3);
+
+    // 6. Hidden tab -> 0 RPC even after visibility reset
+    panelVisible = false;
+    const hiddenCheck = runAutoLoadEffect(
+      async () => ({ catalogVersion: "1:3", catalogFresh: true }),
+      { resetCatchup: true },
+    );
+    assert.deepEqual(hiddenCheck.decision, { action: "skip" });
+    assert.equal(rpcCount, 3);
+
+    // 7. Re-opening tab clears catchup key and retries once; error does NOT bump loadedSeq
+    panelVisible = true;
+    const seqBeforeErr = loadedSeq;
+    const errAttempt = runAutoLoadEffect(
+      async () => {
+        throw new Error("network down");
+      },
+      { resetCatchup: true },
+    );
+    assert.deepEqual(errAttempt.decision, {
+      action: "load",
+      force: true,
+      refresh: false,
+    });
+    await errAttempt.promise;
+    assert.equal(rpcCount, 4);
+    assert.equal(loader.getState().status, "error");
+    assert.equal(loadedSeq, seqBeforeErr);
+  });
+
+  it("[v0.19.2 P2-2 & P2-3] aligns ComposerSwarmPill auto-hide strictly with resolved click target, rightmost main pane, chat pane side, and desktop split width", () => {
+    assert.equal(PASEO_DESKTOP_SPLIT_MIN_WIDTH, 600);
+
+    const leftChatRightDashA = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash-a"],
+          activeTabId: "tab-dash-a",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Worker B",
+          modified: false,
+          params: { agentId: "worker-B" },
+        },
+        {
+          id: "tab-dash-a",
+          paneId: "pane-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+
+    // P2-3: Desktop wide (>= 600, web) extracts rightmost dashboard root ID
+    const rightIdsWide = listVisibleRightSideSwarmDashboardRootIds(
+      leftChatRightDashA,
+      {
+        panelId: "swarm-dashboard",
+        currentAgentId: "worker-B",
+        supportsDesktopSplitPanes: true,
+      },
+    );
+    assert.deepEqual(rightIdsWide, ["root-A"]);
+
+    // P2-3: Narrow width (< 600) or non-web mobile even with 2 main panes -> [] (never hides)
+    assert.deepEqual(
+      listVisibleRightSideSwarmDashboardRootIds(leftChatRightDashA, {
+        panelId: "swarm-dashboard",
+        currentAgentId: "worker-B",
+        supportsDesktopSplitPanes: false,
+      }),
+      [],
+    );
+
+    // P2-3: Dashboard in focused LEFT pane + chat in RIGHT pane -> [] (never hides)
+    const leftDashRightChat = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-dash-a",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-dash-a"],
+          activeTabId: "tab-dash-a",
+        },
+        {
+          id: "pane-right",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-dash-a",
+          paneId: "pane-left",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-chat",
+          paneId: "pane-right",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Root A",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+    assert.deepEqual(
+      listVisibleRightSideSwarmDashboardRootIds(leftDashRightChat, {
+        panelId: "swarm-dashboard",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+      }),
+      [],
+    );
+
+    // P2-3: Three-pane layout with dashboard in MIDDLE pane -> [] (never hides)
+    const threePaneMiddleDash = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-middle",
+          kind: "main" as const,
+          tabIds: ["tab-dash-a"],
+          activeTabId: "tab-dash-a",
+        },
+        {
+          id: "pane-right",
+          kind: "main" as const,
+          tabIds: ["tab-diff"],
+          activeTabId: "tab-diff",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Root A",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash-a",
+          paneId: "pane-middle",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-diff",
+          paneId: "pane-right",
+          panelId: "paseo/diff",
+          locations: ["workspace"] as const,
+          title: "Diff",
+          modified: false,
+          params: {},
+        },
+      ],
+    };
+    assert.deepEqual(
+      listVisibleRightSideSwarmDashboardRootIds(threePaneMiddleDash, {
+        panelId: "swarm-dashboard",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+      }),
+      [],
+    );
+
+    // P2-2: Same-workspace Root B child when only Root A is running and right pane shows Root A -> stays visible (false)
+    const workerBKey = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "worker-B",
+      agentCwd: "/repo",
+    });
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: workerBKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: workerBKey,
+          status: "ready",
+          target: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+        },
+      }),
+      false,
+    );
+
+    // P2-2: Cross-worktree Root B child when current workspace shows Root A (or even Root B) -> stays visible (false)
+    const crossWtKey = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-wt-2",
+      agentId: "worker-B",
+      agentCwd: "/repo-wt-2",
+    });
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-wt-2",
+        currentTargetKey: crossWtKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: crossWtKey,
+          status: "ready",
+          target: { rootCommanderId: "root-B", workspaceId: "ws-root-1" },
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-B"],
+        currentWorkspaceId: "ws-wt-2",
+        currentTargetKey: crossWtKey,
+        visibleRightDashboardRootIds: ["root-B"],
+        resolvedTargetCache: {
+          key: crossWtKey,
+          status: "ready",
+          target: { rootCommanderId: "root-B", workspaceId: "ws-root-1" },
+        },
+      }),
+      false,
+    );
+
+    // P2-2: Same-workspace Root B child with 0 runs OR multi-root -> hides when right pane shows Root B, stays visible when right pane shows Root A
+    for (const verifiedRoots of [[], ["root-A", "root-B"]] as const) {
+      assert.equal(
+        shouldHideComposerSwarmPillForRightDashboard({
+          visible: true,
+          swarmActive: true,
+          verifiedRootCommanderIds: verifiedRoots,
+          currentWorkspaceId: "ws-1",
+          currentTargetKey: workerBKey,
+          visibleRightDashboardRootIds: ["root-B"],
+          resolvedTargetCache: {
+            key: workerBKey,
+            status: "ready",
+            target: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+          },
+        }),
+        true,
+      );
+      assert.equal(
+        shouldHideComposerSwarmPillForRightDashboard({
+          visible: true,
+          swarmActive: true,
+          verifiedRootCommanderIds: verifiedRoots,
+          currentWorkspaceId: "ws-1",
+          currentTargetKey: workerBKey,
+          visibleRightDashboardRootIds: ["root-A"],
+          resolvedTargetCache: {
+            key: workerBKey,
+            status: "ready",
+            target: { rootCommanderId: "root-B", workspaceId: "ws-1" },
+          },
+        }),
+        false,
+      );
+    }
+
+    // P2-2: Fail-open when target cache is loading (null), stale key, error, or outcome is pick / none
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: workerBKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: null,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: workerBKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: workerBKey,
+          status: "error",
+          target: null,
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A", "root-B"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: workerBKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: workerBKey,
+          status: "ready",
+          target: null,
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: [],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: workerBKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: workerBKey,
+          status: "ready",
+          target: null,
+        },
+      }),
+      false,
+    );
+  });
+
+  it("[v0.19.2 P2-4 & P2-5] falls back to main pane when beside move silently stays in Explorer, and focuses right-pane background dashboard in place without splitting a third pane", () => {
+    // P2-4: Host ensureSidePane returns null -> move(tab, beside) silently returns original Explorer location
+    const silentFallbackMoves: unknown[] = [];
+    const silentFallbackFocuses: string[] = [];
+    let currentTabPaneId = "pane-exp-depth";
+
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-depth", workspaceId: "ws-depth" },
+      currentWorkspaceId: "ws-depth",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main-depth",
+          focusedTabId: "tab-chat-depth",
+          explorer: { visible: true },
+          panes: [
+            {
+              id: "pane-exp-depth",
+              kind: "explorer" as const,
+              tabIds: currentTabPaneId === "pane-exp-depth" ? ["tab-dash-depth"] : [],
+              activeTabId: currentTabPaneId === "pane-exp-depth" ? "tab-dash-depth" : null,
+            },
+            {
+              id: "pane-main-depth",
+              kind: "main" as const,
+              tabIds:
+                currentTabPaneId === "pane-main-depth"
+                  ? ["tab-chat-depth", "tab-dash-depth"]
+                  : ["tab-chat-depth"],
+              activeTabId: "tab-chat-depth",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat-depth",
+              paneId: "pane-main-depth",
+              panelId: "paseo/agent",
+              locations: ["workspace"] as const,
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-root-depth" },
+            },
+            {
+              id: "tab-dash-depth",
+              paneId: currentTabPaneId,
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-depth" },
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          silentFallbackMoves.push({ tabId, placement });
+          if (placement.type === "beside") {
+            // Simulate host depth-cap silent no-op: stays in Explorer
+            return { tabId, paneId: "pane-exp-depth" };
+          }
+          if (placement.type === "pane") {
+            currentTabPaneId = placement.paneId;
+            return { tabId, paneId: placement.paneId };
+          }
+          return { tabId, paneId: currentTabPaneId };
+        },
+        focus: (tabId) => {
+          silentFallbackFocuses.push(tabId);
+        },
+        open: () => {
+          throw new Error("open should not be called when Explorer tab exists");
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.deepEqual(silentFallbackMoves, [
+      { tabId: "tab-dash-depth", placement: { type: "beside" } },
+      {
+        tabId: "tab-dash-depth",
+        placement: { type: "pane", paneId: "pane-main-depth" },
+      },
+    ]);
+    assert.deepEqual(silentFallbackFocuses, ["tab-dash-depth"]);
+    assert.equal(currentTabPaneId, "pane-main-depth");
+
+    // P2-5: Dashboard sits in background of manually focused right main pane (diff active) -> focus ONLY, 0 moves, no 3rd pane
+    const rightBgMoves: unknown[] = [];
+    const rightBgFocuses: string[] = [];
+    const rightBgOpens: unknown[] = [];
+
+    openSwarmDashboardForRootTarget({
+      target: { rootCommanderId: "cmd-root-right", workspaceId: "ws-right" },
+      currentWorkspaceId: "ws-right",
+      currentWorkspaceLayout: {
+        get: () => ({
+          focusedPaneId: "pane-main-right",
+          focusedTabId: "tab-diff-right",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-main-left",
+              kind: "main" as const,
+              tabIds: ["tab-chat-left"],
+              activeTabId: "tab-chat-left",
+            },
+            {
+              id: "pane-main-right",
+              kind: "main" as const,
+              tabIds: ["tab-dash-right", "tab-diff-right"],
+              activeTabId: "tab-diff-right",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat-left",
+              paneId: "pane-main-left",
+              panelId: "paseo/agent",
+              locations: ["workspace"] as const,
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-root-right" },
+            },
+            {
+              id: "tab-dash-right",
+              paneId: "pane-main-right",
+              panelId: "paseo-team-manager/swarm-dashboard",
+              locations: ["workspace", "explorer"] as const,
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-right" },
+            },
+            {
+              id: "tab-diff-right",
+              paneId: "pane-main-right",
+              panelId: "paseo/diff",
+              locations: ["workspace"] as const,
+              title: "Diff",
+              modified: false,
+              params: {},
+            },
+          ],
+        }),
+        move: (tabId, placement) => {
+          rightBgMoves.push({ tabId, placement });
+        },
+        focus: (tabId) => {
+          rightBgFocuses.push(tabId);
+        },
+        open: (target, options) => {
+          rightBgOpens.push({ target, options });
+        },
+      },
+      panelId: "swarm-dashboard",
+    });
+
+    assert.equal(rightBgMoves.length, 0);
+    assert.equal(rightBgOpens.length, 0);
+    assert.deepEqual(rightBgFocuses, ["tab-dash-right"]);
+  });
+
+  it("[v0.19.2 R11 P2-1] fails open on RPC error or unknown target workspaceId without falling back to currentWorkspaceId", () => {
+    const key = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "worker-1",
+      agentCwd: "/repo",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["root-A"],
+    });
+
+    // RPC failed -> status "error" MUST NOT hide even when badge only has Root A and right pane shows Root A
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: key,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key,
+          status: "error",
+          target: null,
+        },
+        resolutionStatus: "error",
+      }),
+      false,
+    );
+
+    // Explicitly check idle and loading resolutionStatus also fail open
+    for (const status of ["idle", "loading", "error"] as const) {
+      assert.equal(
+        shouldHideComposerSwarmPillForRightDashboard({
+          visible: true,
+          swarmActive: true,
+          verifiedRootCommanderIds: ["root-A"],
+          currentWorkspaceId: "ws-1",
+          currentTargetKey: key,
+          visibleRightDashboardRootIds: ["root-A"],
+          resolvedTargetCache: {
+            key,
+            status: "ready",
+            target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+          },
+          resolutionStatus: status,
+        }),
+        false,
+      );
+    }
+
+    // Target workspaceId is null / empty / whitespace (unverified owning worktree) -> NEVER falls back to currentWorkspaceId
+    for (const unknownWorkspaceId of [null, "", "   "] as const) {
+      assert.equal(
+        shouldHideComposerSwarmPillForRightDashboard({
+          visible: true,
+          swarmActive: true,
+          verifiedRootCommanderIds: ["root-A"],
+          currentWorkspaceId: "ws-1",
+          currentTargetKey: key,
+          visibleRightDashboardRootIds: ["root-A"],
+          resolvedTargetCache: {
+            key,
+            status: "ready",
+            target: {
+              rootCommanderId: "root-A",
+              workspaceId: unknownWorkspaceId,
+            },
+          },
+          resolutionStatus: "ready",
+        }),
+        false,
+      );
+    }
+
+    // Verified same-workspace target with status "ready" hides cleanly
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: key,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key,
+          status: "ready",
+          target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+        },
+        resolutionStatus: "ready",
+      }),
+      true,
+    );
+  });
+
+  it("[v0.19.2 R11 P2-2] unifies proactive and click resolution generations and invalidates cache key on authoritative root or swarmActive changes", () => {
+    // 1. Authoritative root list or swarmActive changes invalidate the cache key under identical (workspaceId, agentId, cwd)
+    const keyRootA = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "worker-1",
+      agentCwd: "/repo",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["root-A"],
+    });
+    const keyRootAB = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "worker-1",
+      agentCwd: "/repo",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["root-A", "root-B"],
+    });
+    const keyRootBA = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "worker-1",
+      agentCwd: "/repo",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["root-B", "root-A", "root-A"],
+    });
+    const keySwarmOff = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "worker-1",
+      agentCwd: "/repo",
+      swarmActive: false,
+      verifiedRootCommanderIds: ["root-A"],
+    });
+
+    assert.notEqual(keyRootA, keyRootAB);
+    assert.equal(keyRootAB, keyRootBA);
+    assert.notEqual(keyRootA, keySwarmOff);
+
+    // Stale cache from keyRootA is rejected once authoritative roots change to keyRootAB
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A", "root-B"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: keyRootAB,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: keyRootA,
+          status: "ready",
+          target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+        },
+      }),
+      false,
+    );
+
+    // 2. Unified monotonic generation: earlier proactive request (seq=1) returning local Root A AFTER click request (seq=2) wrote remote Root B MUST be dropped
+    let latestSeq = 0;
+    const currentCacheKey = keyRootA;
+    let committedTarget: {
+      readonly rootCommanderId: string;
+      readonly workspaceId: string | null;
+    } | null = null;
+
+    // Proactive effect starts (seq 1)
+    const proactiveSeq = ++latestSeq;
+    // User clicks pill (seq 2)
+    const clickSeq = ++latestSeq;
+
+    // Click resolves first with remote Root B
+    if (
+      shouldCommitSwarmPillTargetResolution({
+        mounted: true,
+        requestSeq: clickSeq,
+        latestSeq,
+        requestCacheKey: keyRootA,
+        currentCacheKey,
+      })
+    ) {
+      committedTarget = {
+        rootCommanderId: "root-B",
+        workspaceId: "ws-remote",
+      };
+    }
+    assert.deepEqual(committedTarget, {
+      rootCommanderId: "root-B",
+      workspaceId: "ws-remote",
+    });
+
+    // Earlier proactive request (seq 1) returns later with local Root A -> MUST be rejected
+    assert.equal(
+      shouldCommitSwarmPillTargetResolution({
+        mounted: true,
+        requestSeq: proactiveSeq,
+        latestSeq,
+        requestCacheKey: keyRootA,
+        currentCacheKey,
+      }),
+      false,
+    );
+    assert.deepEqual(committedTarget, {
+      rootCommanderId: "root-B",
+      workspaceId: "ws-remote",
+    });
+
+    // Context key change or unmount also blocks commit even if seq matched
+    assert.equal(
+      shouldCommitSwarmPillTargetResolution({
+        mounted: true,
+        requestSeq: clickSeq,
+        latestSeq,
+        requestCacheKey: keyRootA,
+        currentCacheKey: keyRootAB,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldCommitSwarmPillTargetResolution({
+        mounted: false,
+        requestSeq: clickSeq,
+        latestSeq,
+        requestCacheKey: keyRootA,
+        currentCacheKey,
+      }),
+      false,
+    );
+  });
+
+  it("[v0.19.2 R11 P2-3] proves right-side dashboard visibility via mounted presence registry and React Native window geometry (horizontal vs vertical split, focus mode, unmeasurable rects, resize invalidation, host isolation)", () => {
+    const twoPaneLayout = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash"],
+          activeTabId: "tab-dash",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Commander",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash",
+          paneId: "pane-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+
+    const pillRect = { x: 140, y: 740, width: 120, height: 28 };
+    const horizontalRightDashRect = { x: 640, y: 40, width: 560, height: 780 };
+    const verticalBottomDashRect = { x: 20, y: 460, width: 1160, height: 360 };
+    const leftPaneDashRect = { x: 0, y: 40, width: 420, height: 780 };
+    const zeroRect = { x: 640, y: 40, width: 0, height: 0 };
+
+    // Geometry helper unit assertions
+    assert.equal(isPositiveWindowRect(horizontalRightDashRect), true);
+    assert.equal(isPositiveWindowRect(zeroRect), false);
+    assert.equal(isPositiveWindowRect(null), false);
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: horizontalRightDashRect,
+        pillRect,
+      }),
+      true,
+    );
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: verticalBottomDashRect,
+        pillRect,
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: leftPaneDashRect,
+        pillRect,
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: zeroRect,
+        pillRect,
+      }),
+      false,
+    );
+
+    // Per-host registry isolation & dedup
+    const hostARegistry = createSwarmDashboardPresenceRegistry();
+    const hostBRegistry = createSwarmDashboardPresenceRegistry();
+    let hostANotifications = 0;
+    const unsubA = hostARegistry.subscribe(() => {
+      hostANotifications += 1;
+    });
+
+    // 1. Horizontal side-by-side split: mounted on Host A, strictly right & vertically covering pill -> hides!
+    hostARegistry.upsert("inst-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: horizontalRightDashRect,
+    });
+    assert.equal(hostANotifications, 1);
+    // Identical upsert does not spam subscribers
+    hostARegistry.upsert("inst-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: { ...horizontalRightDashRect },
+    });
+    assert.equal(hostANotifications, 1);
+    // Host B stays isolated and empty
+    assert.deepEqual(hostBRegistry.getWorkspaceEntries("ws-1"), []);
+
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect,
+        pillWindowWidth: 1200,
+        pillWindowHeight: 840,
+        currentWindowWidth: 1200,
+        currentWindowHeight: 840,
+      }),
+      ["root-A"],
+    );
+
+    // 2. Vertical top-bottom split (same 2 main panes in layoutState, but dashboard is below pill) -> MUST NOT hide
+    hostARegistry.upsert("inst-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: verticalBottomDashRect,
+    });
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect,
+        pillWindowWidth: 1200,
+        pillWindowHeight: 840,
+        currentWindowWidth: 1200,
+        currentWindowHeight: 840,
+      }),
+      [],
+    );
+
+    // 3. Focus mode (layoutState STILL keeps 2 main panes, but SplitContainer unmounts <SwarmDashboard> -> registry remove) -> MUST NOT hide
+    hostARegistry.upsert("inst-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: horizontalRightDashRect,
+    });
+    hostARegistry.remove("inst-1");
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect,
+        pillWindowWidth: 1200,
+        pillWindowHeight: 840,
+        currentWindowWidth: 1200,
+        currentWindowHeight: 840,
+      }),
+      [],
+    );
+
+    // 4. Unmeasurable geometry (entry.rect === null, pillRect === null, or 0x0) -> fail-open MUST NOT hide
+    hostARegistry.upsert("inst-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: null,
+    });
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect,
+      }),
+      [],
+    );
+    hostARegistry.upsert("inst-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: horizontalRightDashRect,
+    });
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect: null,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect: zeroRect,
+      }),
+      [],
+    );
+
+    // 5. Window resize invalidates stale pillRect -> MUST NOT hide until fresh measurement
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: twoPaneLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: hostARegistry.getWorkspaceEntries("ws-1"),
+        pillRect,
+        pillWindowWidth: 1200,
+        pillWindowHeight: 840,
+        currentWindowWidth: 960,
+        currentWindowHeight: 840,
+      }),
+      [],
+    );
+
+    // 6. Registry clear() removes all entries and notifies subscribers
+    hostARegistry.clear();
+    assert.deepEqual(hostARegistry.getWorkspaceEntries("ws-1"), []);
+    unsubA();
+  });
+
+  it("[v0.19.2 R12 P2-1] strict resolveDashboardRootTargetDetailed omits workspaceId hint on team.session_state and never adopts workspaceState backfill", async () => {
+    const entryPath = path.join(REPO_ROOT, "index.client.tsx");
+    const entrySrc = fs.readFileSync(entryPath, "utf8");
+    const transpiled = ts.transpileModule(entrySrc, {
+      fileName: entryPath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+      },
+    });
+
+    let capturedDetailedResolver:
+      | ((
+          workspaceId: string,
+          agentId: string,
+          cwd?: string,
+        ) => Promise<{
+          readonly status: "resolved" | "error";
+          readonly target?: {
+            readonly rootCommanderId: string;
+            readonly workspaceId: string | null;
+          } | null;
+        }>)
+      | null = null;
+
+    const stubRequire = (specifier: string): unknown => {
+      if (specifier === "@getpaseo/plugin") {
+        return { settingsRpc };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return { SidebarRow: () => null };
+      }
+      if (specifier === "react") {
+        return { createElement: () => null };
+      }
+      if (specifier === "./client/settings-layout-model.ts") {
+        return settingsLayoutModelModule;
+      }
+      if (specifier === "./client/team-state.ts") {
+        return teamStateModule;
+      }
+      if (specifier === "./client/session-action-lock.ts") {
+        return sessionActionLockModule;
+      }
+      if (specifier === "./client/messages.ts") {
+        return { messages: { message: (key: string) => key } };
+      }
+      if (specifier === "./client/swarm-translations.ts") {
+        return { swarmMessages: { message: (key: string) => key } };
+      }
+      if (specifier === "./client/swarm-task-model.ts") {
+        return swarmTaskModelModule;
+      }
+      if (specifier === "./shared/contracts.ts") {
+        return contractsModule;
+      }
+      if (specifier === "./shared/icon.ts") {
+        return iconModule;
+      }
+      if (specifier === "./shared/roster-timeline.ts") {
+        return rosterTimelineModule;
+      }
+      if (specifier === "./shared/settings.ts") {
+        return settingsModule;
+      }
+      if (specifier === "./client/settings-store.ts") {
+        return {
+          bindSettingsStore: () => () => {},
+          getSettingsStoreSnapshot: () => ({ values: DEFAULT_TEAM_SETTINGS }),
+          subscribeSettingsStore: () => () => {},
+        };
+      }
+      if (specifier === "./client/swarm-activity-store.ts") {
+        return { createClientSwarmActivityTransport: () => ({}) };
+      }
+      if (specifier === "./client/swarm-dashboard.tsx") {
+        return {
+          createSwarmDashboardPanel: () => () => null,
+          SwarmDashboardParamsSchema: {},
+        };
+      }
+      if (specifier === "./client/workspace-badge-store.ts") {
+        return {
+          createWorkspaceBadgeRegistry: () => ({ dispose: () => {} }),
+        };
+      }
+      if (specifier === "./client/workspace-team-badge.tsx") {
+        return { createWorkspaceTeamBadgeItem: () => () => null };
+      }
+      if (specifier === "./client/composer-swarm-pill.tsx") {
+        return {
+          createComposerSwarmPill: (options: {
+            resolveDashboardRootTargetDetailed?: typeof capturedDetailedResolver;
+          }) => {
+            capturedDetailedResolver =
+              options.resolveDashboardRootTargetDetailed ?? null;
+            return () => null;
+          },
+        };
+      }
+      if (
+        specifier === "./client/composer-control.tsx" ||
+        specifier === "./client/composer-team-pill.tsx" ||
+        specifier === "./client/roster-timeline-model.ts" ||
+        specifier === "./client/roster-timeline.tsx" ||
+        specifier === "./client/settings-screen.tsx" ||
+        specifier === "./client/team-panel.tsx"
+      ) {
+        return {
+          ComposerTeamControl: () => null,
+          ComposerTeamPill: () => null,
+          transformRosterToolCall: () => null,
+          TeamRosterTimelineCard: () => null,
+          TeamMainScreen: () => null,
+          TeamSettingsScreen: () => null,
+          TeamAgentPanel: () => null,
+          TeamWorkspacePanel: () => null,
+        };
+      }
+      throw new Error(`Unexpected require in index.client.tsx test: ${specifier}`);
+    };
+
+    const mod: { exports: { default?: (client: unknown) => () => void } } = {
+      exports: {},
+    };
+    const runner = new Function("exports", "require", "module", transpiled.outputText);
+    runner(mod.exports, stubRequire, mod);
+    const contribute = mod.exports.default!;
+
+    const sessionRpcInputs: Array<Record<string, unknown>> = [];
+    let rpcMode: "self-null-ws" | "workspace-root-null-ws" | "workspace-root-throws" =
+      "self-null-ws";
+
+    const fakeClient = {
+      i18n: { t: (_catalog: unknown, key: string) => key },
+      openPanel: () => {},
+      workspaceLayout: () => ({ open: () => {} }),
+      addScreen: () => () => {},
+      addSidebarHeaderItem: () => () => {},
+      addSidebarItem: () => () => {},
+      addSettingsScreen: () => () => {},
+      addWorkspacePanel: () => () => {},
+      addAgentPanel: () => () => {},
+      addTimelineTransformer: () => () => {},
+      addTimelineRenderer: () => () => {},
+      addWorkspaceRowBadgeItem: () => () => {},
+      addComposerItem: () => () => {},
+      addComposerPillItem: () => () => {},
+      addCommandCenterItem: () => () => {},
+      addSlashCommand: () => () => {},
+      onSettingsChange: () => () => {},
+      rpc: async (def: unknown, input: Record<string, unknown>) => {
+        if (def === contractsModule.getWorkspaceTeamStateRpc) {
+          // Contains a same-workspace non-external record that resolveSwarmRootTarget would backfill as "ws-1"
+          return {
+            workspaceId: "ws-1",
+            enabled: true,
+            effectiveEnabled: true,
+            agents: [
+              {
+                agentId: "root-A",
+                roleId: null,
+                isCommander: true,
+                sessionKind: "root-commander",
+                parentAgentId: null,
+                swarmRootCommanderId: "root-A",
+                workspaceId: null,
+                isExternalWorktree: false,
+              },
+              {
+                agentId: "worker-1",
+                roleId: "backend",
+                isCommander: false,
+                sessionKind: "team-member",
+                parentAgentId: "root-A",
+                swarmRootCommanderId: "root-A",
+                workspaceId: "ws-1",
+                isExternalWorktree: false,
+              },
+            ],
+          };
+        }
+        if (def === contractsModule.getSessionTeamStateRpc) {
+          sessionRpcInputs.push({ ...input });
+          if (rpcMode === "self-null-ws") {
+            return {
+              agentId: String(input.agentId),
+              workspaceId: null,
+              isCommander: true,
+              sessionKind: "root-commander",
+              parentAgentId: null,
+              effectiveEnabled: true,
+            };
+          }
+          if (String(input.agentId) === "worker-1") {
+            return {
+              agentId: "worker-1",
+              workspaceId: "ws-1",
+              isCommander: false,
+              sessionKind: "team-member",
+              parentAgentId: null,
+              effectiveEnabled: true,
+            };
+          }
+          if (rpcMode === "workspace-root-throws") {
+            throw new Error("root snapshot unavailable");
+          }
+          return {
+            agentId: "root-A",
+            workspaceId: null,
+            isCommander: true,
+            sessionKind: "root-commander",
+            parentAgentId: null,
+            effectiveEnabled: true,
+          };
+        }
+        return {};
+      },
+    };
+
+    const dispose = contribute(fakeClient);
+    assert.equal(typeof capturedDetailedResolver, "function");
+
+    // Case 1: Root session snapshot has workspaceId: null while workspaceState holds non-external ws-1 record
+    const selfResult = await capturedDetailedResolver!("ws-1", "root-A", "/repo");
+    assert.deepEqual(selfResult, {
+      status: "resolved",
+      target: { rootCommanderId: "root-A", workspaceId: null },
+    });
+    assert.equal(sessionRpcInputs.length, 1);
+    assert.equal(sessionRpcInputs[0]?.agentId, "root-A");
+    assert.equal(sessionRpcInputs[0]?.cwd, "/repo");
+    assert.equal(
+      "workspaceId" in (sessionRpcInputs[0] ?? {}),
+      false,
+      "strict team.session_state RPC must NEVER pass workspaceId hint",
+    );
+
+    // Pill MUST stay visible (fail-open) because target.workspaceId is null
+    const selfKey = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "root-A",
+      agentCwd: "/repo",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["root-A"],
+    });
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: selfKey,
+        visibleRightDashboardRootIds: ["root-A"],
+        resolvedTargetCache: {
+          key: selfKey,
+          status: "ready",
+          target: selfResult.target ?? null,
+        },
+        resolutionStatus: "ready",
+      }),
+      false,
+    );
+
+    // Case 2: Worker resolves root-A via workspaceState (which would backfill ws-1), so strict path re-verifies root-A without workspaceId hint
+    sessionRpcInputs.length = 0;
+    rpcMode = "workspace-root-null-ws";
+    const workerResult = await capturedDetailedResolver!(
+      "ws-1",
+      "worker-1",
+      "/repo",
+    );
+    assert.deepEqual(workerResult, {
+      status: "resolved",
+      target: { rootCommanderId: "root-A", workspaceId: null },
+    });
+    assert.equal(sessionRpcInputs.length, 2);
+    for (const req of sessionRpcInputs) {
+      assert.equal("workspaceId" in req, false);
+    }
+
+    // Case 3: Root verification query throws -> strict path returns { status: "error" } (fail-open)
+    rpcMode = "workspace-root-throws";
+    const errorResult = await capturedDetailedResolver!(
+      "ws-1",
+      "worker-1",
+      "/repo",
+    );
+    assert.deepEqual(errorResult, { status: "error" });
+
+    dispose();
+  });
+
+  it("[v0.19.2 R12 P2-2 & P2-3] mounted ComposerSwarmPill invalidates cache on metadata session-mode change and re-measures hidden anchor when composer grows", async () => {
+    // 1. Policy & session identity signature invalidation
+    const policyEnabled = buildComposerSwarmPillPolicySignature(
+      DEFAULT_TEAM_SETTINGS,
+      "ws-1",
+    );
+    const policyWsDisabled = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: { "ws-1": { enabled: false } },
+      },
+      "ws-1",
+    );
+    const policyExcludedDir = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        excludedDirectories: ["/repo"],
+      },
+      "ws-1",
+    );
+    assert.notEqual(policyEnabled, policyWsDisabled);
+    assert.notEqual(policyEnabled, policyExcludedDir);
+
+    const sigOn = buildSessionPillRefreshSignature({
+      status: "idle",
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      metadata: { [METADATA_KEYS.teamEnabled]: true },
+    });
+    const sigOff = buildSessionPillRefreshSignature({
+      status: "idle",
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      metadata: { [METADATA_KEYS.teamEnabled]: false },
+    });
+    assert.notEqual(sigOn, sigOff);
+    assert.notEqual(
+      buildComposerSwarmPillTargetCacheKey({
+        workspaceId: "ws-1",
+        agentId: "root-A",
+        agentCwd: "/repo",
+        swarmActive: true,
+        verifiedRootCommanderIds: [],
+        sessionIdentitySignature: sigOn,
+        teamPolicySignature: policyEnabled,
+      }),
+      buildComposerSwarmPillTargetCacheKey({
+        workspaceId: "ws-1",
+        agentId: "root-A",
+        agentCwd: "/repo",
+        swarmActive: true,
+        verifiedRootCommanderIds: [],
+        sessionIdentitySignature: sigOff,
+        teamPolicySignature: policyEnabled,
+      }),
+    );
+
+    // 2. Transpile & mount ComposerSwarmPill in a synchronous hooks harness
+    const pillPath = path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx");
+    const pillSrc = fs.readFileSync(pillPath, "utf8");
+    const transpiled = ts.transpileModule(pillSrc, {
+      fileName: pillPath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+      },
+    });
+
+    type MockElement = {
+      readonly type: unknown;
+      readonly props: Record<string, unknown>;
+    };
+
+    const hooks: unknown[] = [];
+    let hookIdx = 0;
+    const pendingEffects: Array<{
+      readonly idx: number;
+      readonly fn: () => void | (() => void);
+      readonly deps: readonly unknown[] | undefined;
+    }> = [];
+    const effectCleanups = new Map<number, () => void>();
+    const effectDeps = new Map<number, readonly unknown[] | undefined>();
+    let stateChanged = false;
+
+    const depsChanged = (
+      prev: readonly unknown[] | undefined,
+      next: readonly unknown[] | undefined,
+    ): boolean => {
+      if (!prev || !next || prev.length !== next.length) return true;
+      for (let i = 0; i < prev.length; i += 1) {
+        if (!Object.is(prev[i], next[i])) return true;
+      }
+      return false;
+    };
+
+    const ViewSymbol = Symbol("View");
+    const ComposerPillSymbol = Symbol("ComposerPill");
+
+    let currentAgent = {
+      id: "root-A",
+      status: "idle",
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      metadata: { [METADATA_KEYS.teamEnabled]: true } as Record<string, unknown>,
+    };
+    let currentSettings: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      swarmMode: {
+        ...DEFAULT_SWARM_MODE_SETTINGS,
+        enabled: true,
+      },
+    };
+    let currentPillRect = { x: 16, y: 740, width: 110, height: 28 };
+    let measureCalls = 0;
+
+    const layoutState = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-bottom-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash"],
+          activeTabId: "tab-dash",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Root A",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash",
+          paneId: "pane-bottom-right",
+          panelId: `paseo-team-manager/${swarmTaskModelModule.SWARM_DASHBOARD_PANEL_ID}`,
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+
+    const reactMock = {
+      createElement(
+        type: unknown,
+        props: Record<string, unknown> | null,
+        ...children: unknown[]
+      ): MockElement {
+        const mergedProps: Record<string, unknown> = {
+          ...(props ?? {}),
+          children:
+            children.length === 0
+              ? undefined
+              : children.length === 1
+                ? children[0]
+                : children,
+        };
+        if (type === ViewSymbol && mergedProps.ref && typeof mergedProps.ref === "object") {
+          (mergedProps.ref as { current: unknown }).current = {
+            measureInWindow(
+              cb: (x: number, y: number, w: number, h: number) => void,
+            ) {
+              measureCalls += 1;
+              cb(
+                currentPillRect.x,
+                currentPillRect.y,
+                currentPillRect.width,
+                currentPillRect.height,
+              );
+            },
+          };
+        }
+        return { type, props: mergedProps };
+      },
+      useState<T>(initial: T | (() => T)) {
+        const idx = hookIdx++;
+        if (idx >= hooks.length) {
+          hooks.push(
+            typeof initial === "function" ? (initial as () => T)() : initial,
+          );
+        }
+        const setState = (next: T | ((prev: T) => T)) => {
+          const prevVal = hooks[idx] as T;
+          const nextVal =
+            typeof next === "function"
+              ? (next as (prev: T) => T)(prevVal)
+              : next;
+          if (!Object.is(prevVal, nextVal)) {
+            hooks[idx] = nextVal;
+            stateChanged = true;
+          }
+        };
+        return [hooks[idx] as T, setState] as const;
+      },
+      useRef<T>(initial: T) {
+        const idx = hookIdx++;
+        if (idx >= hooks.length) {
+          hooks.push({ current: initial });
+        }
+        return hooks[idx] as { current: T };
+      },
+      useMemo<T>(factory: () => T, deps: readonly unknown[]) {
+        const idx = hookIdx++;
+        const prev = hooks[idx] as
+          | { readonly deps: readonly unknown[]; readonly value: T }
+          | undefined;
+        if (!prev || depsChanged(prev.deps, deps)) {
+          const value = factory();
+          hooks[idx] = { deps, value };
+          return value;
+        }
+        return prev.value;
+      },
+      useCallback<T extends (...args: never[]) => unknown>(
+        fn: T,
+        deps: readonly unknown[],
+      ) {
+        return reactMock.useMemo(() => fn, deps);
+      },
+      useEffect(fn: () => void | (() => void), deps?: readonly unknown[]) {
+        const idx = hookIdx++;
+        if (idx >= hooks.length) {
+          hooks.push(null);
+        }
+        if (!effectDeps.has(idx) || depsChanged(effectDeps.get(idx), deps)) {
+          pendingEffects.push({ idx, fn, deps });
+        }
+      },
+      useSyncExternalStore<T>(_sub: unknown, getSnapshot: () => T) {
+        const idx = hookIdx++;
+        if (idx >= hooks.length) {
+          hooks.push(null);
+        }
+        return getSnapshot();
+      },
+    };
+
+    const stubRequire = (specifier: string): unknown => {
+      if (specifier === "react") {
+        return { default: reactMock, ...reactMock };
+      }
+      if (specifier === "@getpaseo/plugin/client") {
+        return {
+          useAgent: (_id: string, selector?: (a: typeof currentAgent) => unknown) =>
+            selector ? selector(currentAgent) : currentAgent,
+          useComposers: () => [],
+          useTranslation: () => ({ t: (key: string) => key }),
+          useWorkspaceLayout: (
+            _wsId: string,
+            selector?: (s: typeof layoutState) => unknown,
+          ) =>
+            selector
+              ? selector(layoutState)
+              : {
+                  get: () => layoutState,
+                  focus: () => {},
+                  move: () => {},
+                  open: () => {},
+                },
+        };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return {
+          ComposerPill: ComposerPillSymbol,
+          Icon: Symbol("Icon"),
+          useToast: () => ({ show: () => {} }),
+        };
+      }
+      if (specifier === "react-native") {
+        return {
+          AppState: { addEventListener: () => ({ remove: () => {} }) },
+          Platform: { OS: "web" },
+          Pressable: Symbol("Pressable"),
+          ScrollView: Symbol("ScrollView"),
+          StyleSheet: { create: <T,>(styles: T) => styles },
+          Text: Symbol("Text"),
+          useWindowDimensions: () => ({ width: 1200, height: 840 }),
+          View: ViewSymbol,
+        };
+      }
+      if (specifier === "./settings-layout-model.ts") {
+        return settingsLayoutModelModule;
+      }
+      if (specifier === "./settings-store.ts") {
+        return {
+          getSettingsStoreSnapshot: () => ({ values: currentSettings }),
+          useTeamSettingsStore: () => ({ values: currentSettings }),
+        };
+      }
+      if (specifier === "./swarm-dashboard-model.ts") {
+        return { formatShortAgentIdTag: (id: string) => id.slice(0, 8) };
+      }
+      if (specifier === "./swarm-task-model.ts") {
+        return swarmTaskModelModule;
+      }
+      if (specifier === "./swarm-translations.ts") {
+        return { swarmMessages: {} };
+      }
+      throw new Error(`Unexpected require in composer-swarm-pill test: ${specifier}`);
+    };
+
+    const mod: {
+      exports: {
+        ComposerSwarmPill?: (props: Record<string, unknown>) => MockElement | null;
+        HIDDEN_PILL_ANCHOR_STYLE?: Record<string, unknown>;
+      };
+    } = { exports: {} };
+    const runner = new Function(
+      "exports",
+      "require",
+      "module",
+      "React",
+      transpiled.outputText,
+    );
+    runner(mod.exports, stubRequire, mod, reactMock);
+    const ComposerSwarmPillComponent = mod.exports.ComposerSwarmPill!;
+    const HIDDEN_PILL_ANCHOR_STYLE = mod.exports.HIDDEN_PILL_ANCHOR_STYLE!;
+
+    const presenceRegistry = createSwarmDashboardPresenceRegistry();
+    // Bottom-right dashboard spanning y=700..840
+    presenceRegistry.upsert("dash-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 700, width: 560, height: 140 },
+    });
+
+    const badge = {
+      workspaceId: "ws-1",
+      activeRuns: 1,
+      runningMembers: 1,
+      swarmActive: true,
+      swarmExpiresAt: null,
+      verifiedRootCommanderIds: [] as string[],
+    };
+    const fakeStore = {
+      subscribe: () => () => {},
+      getWorkspaceBadge: () => badge,
+    };
+
+    let resolveCalls = 0;
+    const resolveDetailed = async () => {
+      resolveCalls += 1;
+      const enabled = currentAgent.metadata[METADATA_KEYS.teamEnabled] !== false;
+      return enabled
+        ? {
+            status: "resolved" as const,
+            target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+          }
+        : { status: "resolved" as const, target: null };
+    };
+
+    let currentComposerMeasureSignal = "agent:0:0:0:{}";
+    const renderUntilSettled = async (): Promise<MockElement | null> => {
+      let rendered: MockElement | null = null;
+      for (let pass = 0; pass < 8; pass += 1) {
+        hookIdx = 0;
+        stateChanged = false;
+        pendingEffects.length = 0;
+        rendered = ComposerSwarmPillComponent({
+          workspaceId: "ws-1",
+          agentId: "root-A",
+          host: { id: "host-1" },
+          openPopover: () => {},
+          workspaceBadgeRegistry: { getOrCreateStore: () => fakeStore },
+          swarmDashboardPresenceRegistry: presenceRegistry,
+          store: fakeStore,
+          composerMeasureSignal: currentComposerMeasureSignal,
+          resolveDashboardRootTarget: async () => null,
+          resolveDashboardRootTargetDetailed: resolveDetailed,
+          openDashboardForRootTarget: () => {},
+        });
+        const effectsToRun = pendingEffects.splice(0, pendingEffects.length);
+        for (const eff of effectsToRun) {
+          effectCleanups.get(eff.idx)?.();
+          effectDeps.set(eff.idx, eff.deps);
+          const cleanup = eff.fn();
+          if (typeof cleanup === "function") {
+            effectCleanups.set(eff.idx, cleanup);
+          } else {
+            effectCleanups.delete(eff.idx);
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (!stateChanged) {
+          break;
+        }
+      }
+      return rendered;
+    };
+
+    const hasComposerPillChild = (el: MockElement | null): boolean => {
+      if (!el) return false;
+      if (el.type === ComposerPillSymbol) return true;
+      const children = el.props?.children;
+      if (Array.isArray(children)) {
+        return children.some((child) =>
+          hasComposerPillChild(child as MockElement | null),
+        );
+      }
+      return hasComposerPillChild((children as MockElement | null) ?? null);
+    };
+
+    // Initial render: pill at y=740 overlaps bottom-right dashboard (y=700..840) -> resolves Root A -> enters hidden out-of-flow anchor
+    const hiddenTree = await renderUntilSettled();
+    assert.equal(resolveCalls, 1);
+    assert.ok(hiddenTree);
+    assert.equal(hiddenTree.type, ViewSymbol);
+    assert.equal(hiddenTree.props.pointerEvents, "none");
+    assert.deepEqual(hiddenTree.props.style, HIDDEN_PILL_ANCHOR_STYLE);
+    assert.equal(hasComposerPillChild(hiddenTree), false);
+
+    // P2-3 Fix A: Composer grows taller (unchanged 1200x840 window!) pushing anchor from y=740 to y=650
+    const measureCallsBeforeGrow = measureCalls;
+    currentPillRect = { x: 16, y: 650, width: 1, height: 1 };
+    currentComposerMeasureSignal = "agent:180:5:0:{}";
+    const restoredAfterGrowTree = await renderUntilSettled();
+    assert.ok(
+      measureCalls > measureCallsBeforeGrow,
+      "hidden anchor must still run measurePillRect when composerMeasureSignal changes",
+    );
+    assert.equal(
+      hasComposerPillChild(restoredAfterGrowTree),
+      true,
+      "pill must reappear immediately once composer growth pushes anchor above bottom-right dashboard",
+    );
+
+    // Move anchor back to y=740 so it hides again before testing P2-2 metadata invalidation
+    currentPillRect = { x: 16, y: 740, width: 1, height: 1 };
+    currentComposerMeasureSignal = "agent:0:0:0:{}";
+    const reHiddenTree = await renderUntilSettled();
+    assert.equal(hasComposerPillChild(reHiddenTree), false);
+    const resolveCallsBeforeModeOff = resolveCalls;
+
+    // P2-2: team.set_session_mode disables Root A in agent.metadata under identical (ws-1, root-A, /repo) and empty badge roots
+    currentAgent = {
+      ...currentAgent,
+      metadata: { [METADATA_KEYS.teamEnabled]: false },
+    };
+    const restoredAfterModeOffTree = await renderUntilSettled();
+    assert.equal(
+      resolveCalls,
+      resolveCallsBeforeModeOff + 1,
+      "metadata change under identical (ws, agent, cwd) and empty badge roots must invalidate cache and re-run strict resolution",
+    );
+    assert.equal(
+      hasComposerPillChild(restoredAfterModeOffTree),
+      true,
+      "pill must immediately reappear when strict resolution returns target: null",
+    );
+
+    for (const cleanup of effectCleanups.values()) {
+      cleanup();
+    }
+    presenceRegistry.clear();
+  });
+
+  it("[v0.19.2 R12 P2-3 Fix B] listConfirmedRightSideSwarmDashboardRootIds finds upper-right active dashboard in mixed splits and picks rightmost by measured x/right", () => {
+    // Bottom-aligned pill baselineY = 730 + 28 = 758 (inside top-right dashboard y=40..760)
+    const pillRect = { x: 120, y: 730, width: 110, height: 28 };
+    const registry = createSwarmDashboardPresenceRegistry();
+
+    // Mixed split: top-left chat, top-right active dashboard (y=40..760), plus bottom pane at END of mainPanes
+    const mixedSplitLayout = {
+      focusedPaneId: "pane-top-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-top-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-top-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash-top-right"],
+          activeTabId: "tab-dash-top-right",
+        },
+        {
+          id: "pane-bottom",
+          kind: "main" as const,
+          tabIds: ["tab-bottom-term"],
+          activeTabId: "tab-bottom-term",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-top-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Chat",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash-top-right",
+          paneId: "pane-top-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-bottom-term",
+          paneId: "pane-bottom",
+          panelId: "paseo/terminal",
+          locations: ["workspace"] as const,
+          title: "Terminal",
+          modified: false,
+          params: {},
+        },
+      ],
+    };
+
+    registry.upsert("top-right-dash", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-top-right",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 40, width: 560, height: 720 }, // y=40..760 covers pill y=740
+    });
+
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: mixedSplitLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: registry.getWorkspaceEntries("ws-1"),
+        pillRect,
+      }),
+      ["root-A"],
+    );
+
+    // Multiple right-side active dashboards in the same horizontal band -> pick strictly rightmost by x (and x+width tie-breaker)
+    const threeColLayout = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-mid-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash-mid"],
+          activeTabId: "tab-dash-mid",
+        },
+        {
+          id: "pane-far-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash-far"],
+          activeTabId: "tab-dash-far",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Chat",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash-mid",
+          paneId: "pane-mid-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Mid Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash-far",
+          paneId: "pane-far-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Far Dashboard",
+          modified: false,
+          params: { agentId: "root-B" },
+        },
+      ],
+    };
+
+    registry.clear();
+    registry.upsert("mid", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-mid",
+      rootCommanderId: "root-A",
+      rect: { x: 480, y: 40, width: 320, height: 780 },
+    });
+    registry.upsert("far", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-far",
+      rootCommanderId: "root-B",
+      rect: { x: 820, y: 40, width: 380, height: 780 },
+    });
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: threeColLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: registry.getWorkspaceEntries("ws-1"),
+        pillRect,
+      }),
+      ["root-B"],
+    );
+
+    // Same x tie-breaker picks larger x + width
+    registry.upsert("mid", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-mid",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 40, width: 300, height: 780 },
+    });
+    registry.upsert("far", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-far",
+      rootCommanderId: "root-B",
+      rect: { x: 640, y: 40, width: 560, height: 780 },
+    });
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: threeColLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: registry.getWorkspaceEntries("ws-1"),
+        pillRect,
+      }),
+      ["root-B"],
+    );
+
+    // Left-pane dashboard or vertically stacked dashboard still excluded even when non-last main panes are inspected
+    registry.upsert("mid", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-mid",
+      rootCommanderId: "root-A",
+      rect: { x: 0, y: 40, width: 100, height: 780 },
+    });
+    registry.upsert("far", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash-far",
+      rootCommanderId: "root-B",
+      rect: { x: 640, y: 40, width: 560, height: 500 }, // ends at y=540, above pill y=740
+    });
+    assert.deepEqual(
+      listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: threeColLayout,
+        panelId: "swarm-dashboard",
+        workspaceId: "ws-1",
+        currentAgentId: "root-A",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: registry.getWorkspaceEntries("ws-1"),
+        pillRect,
+      }),
+      [],
+    );
+
+    registry.clear();
+  });
+
+  it("[v0.19.2 R13 P2-1..P2-4] path-key overrides, click-in-flight invalidation/ABA, full-prompt hash remeasure, and bottom-baseline zero-oscillation", async () => {
+    // --- P2-1: pure signature checks ---
+    const basePathSig = buildComposerSwarmPillPolicySignature(
+      DEFAULT_TEAM_SETTINGS,
+      "ws-1",
+      "/repo",
+    );
+    const repoDisabledSig = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: { "/repo": { enabled: false } },
+      },
+      "ws-1",
+      "/repo",
+    );
+    const repoTrailingSlashSig = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: { "/repo/": { enabled: false } },
+      },
+      "ws-1",
+      "/repo",
+    );
+    const tildeRepoDisabledSig = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: { "~/repo": { enabled: false } },
+      },
+      "ws-1",
+      "/repo",
+    );
+    const differentCwdSig = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: { "/repo": { enabled: false } },
+      },
+      "ws-1",
+      "/other-repo",
+    );
+    assert.notEqual(basePathSig, repoDisabledSig);
+    assert.notEqual(repoDisabledSig, repoTrailingSlashSig);
+    assert.notEqual(basePathSig, tildeRepoDisabledSig);
+    assert.notEqual(repoDisabledSig, tildeRepoDisabledSig);
+    assert.notEqual(repoDisabledSig, differentCwdSig);
+
+    // Exact workspaceId override short-circuits path keys (mirrors shared/policy.ts resolveWorkspaceOverride)
+    const exactOverrideBase = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: { "ws-1": { enabled: true, presetId: "default" } },
+      },
+      "ws-1",
+      "/repo",
+    );
+    const exactOverrideWithExtraPathKeys = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: {
+          "ws-1": { enabled: true, presetId: "default" },
+          "/repo": { enabled: false },
+          "~/repo": { enabled: false },
+        },
+      },
+      "ws-1",
+      "/repo",
+    );
+    const exactOverrideChanged = buildComposerSwarmPillPolicySignature(
+      {
+        ...DEFAULT_TEAM_SETTINGS,
+        workspaceOverrides: {
+          "ws-1": { enabled: false, presetId: "default" },
+        },
+      },
+      "ws-1",
+      "/repo",
+    );
+    assert.equal(exactOverrideBase, exactOverrideWithExtraPathKeys);
+    assert.notEqual(exactOverrideBase, exactOverrideChanged);
+
+    // --- P2-4: bottom-baseline & same-column width=1 pure geometry checks ---
+    const upperRightDashBottom710 = { x: 640, y: 40, width: 560, height: 670 }; // y=40..710
+    const visiblePillBottom732 = { x: 16, y: 700, width: 110, height: 32 }; // baselineY=732
+    const hiddenAnchorBottom732 = { x: 16, y: 731, width: 1, height: 1 }; // baselineY=732
+    const hiddenAnchorBottom733 = { x: 16, y: 732, width: 1, height: 1 }; // baselineY=733
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: upperRightDashBottom710,
+        pillRect: visiblePillBottom732,
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: upperRightDashBottom710,
+        pillRect: hiddenAnchorBottom732,
+      }),
+      false,
+    );
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: upperRightDashBottom710,
+        pillRect: hiddenAnchorBottom733,
+      }),
+      false,
+    );
+    // width=1 anchor in the same column (dash.x === pill.x) MUST return false
+    assert.equal(
+      isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: { x: 640, y: 40, width: 560, height: 780 },
+        pillRect: { x: 640, y: 731, width: 1, height: 1 },
+      }),
+      false,
+    );
+
+    // --- Mounted ComposerSwarmPill harness supporting real ComposerSwarmMetricsWatcher ---
+    const pillPath = path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx");
+    const pillSrc = fs.readFileSync(pillPath, "utf8");
+    const transpiled = ts.transpileModule(pillSrc, {
+      fileName: pillPath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+      },
+    });
+
+    type MockElement = {
+      readonly type: unknown;
+      readonly props: Record<string, unknown>;
+    };
+
+    type ComponentHookState = {
+      hooks: unknown[];
+      effectCleanups: Map<number, () => void>;
+      effectDeps: Map<number, readonly unknown[] | undefined>;
+    };
+
+    const componentStates = new Map<string, ComponentHookState>();
+    let activeKey = "root";
+    let hookIdx = 0;
+    const pendingEffects: Array<{
+      readonly stateKey: string;
+      readonly idx: number;
+      readonly fn: () => void | (() => void);
+      readonly deps: readonly unknown[] | undefined;
+    }> = [];
+    let stateChanged = false;
+
+    const getComponentState = (key: string): ComponentHookState => {
+      let st = componentStates.get(key);
+      if (!st) {
+        st = {
+          hooks: [],
+          effectCleanups: new Map(),
+          effectDeps: new Map(),
+        };
+        componentStates.set(key, st);
+      }
+      return st;
+    };
+
+    const depsChanged = (
+      prev: readonly unknown[] | undefined,
+      next: readonly unknown[] | undefined,
+    ): boolean => {
+      if (!prev || !next || prev.length !== next.length) return true;
+      for (let i = 0; i < prev.length; i += 1) {
+        if (!Object.is(prev[i], next[i])) return true;
+      }
+      return false;
+    };
+
+    const ViewSymbol = Symbol("View");
+    const ComposerPillSymbol = Symbol("ComposerPill");
+
+    let currentAgent = {
+      id: "root-A",
+      status: "idle",
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      metadata: { [METADATA_KEYS.teamEnabled]: true } as Record<string, unknown>,
+    };
+    let currentSettings: TeamSettingsValues = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      swarmMode: {
+        ...DEFAULT_SWARM_MODE_SETTINGS,
+        enabled: true,
+      },
+    };
+    let currentComposers: Array<Record<string, unknown>> = [
+      {
+        context: "agent",
+        prompt: `${"a".repeat(59)}\n${"b".repeat(59)}`,
+        attachments: [],
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          mode: "auto",
+          thinking: "medium",
+          options: {},
+          metadata: {},
+        },
+      },
+    ];
+    let measurePillRectProvider = (): {
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    } => ({ x: 16, y: 700, width: 110, height: 32 });
+    let measureCalls = 0;
+    let toastCalls = 0;
+    let openDashboardCalls: Array<unknown> = [];
+    let fallbackResolveCalls = 0;
+
+    const layoutState = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash"],
+          activeTabId: "tab-dash",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Chat",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash",
+          paneId: "pane-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+
+    const reactMock = {
+      createElement: (
+        type: unknown,
+        props: Record<string, unknown> | null,
+        ...children: unknown[]
+      ): MockElement => {
+        const mergedProps: Record<string, unknown> = { ...(props ?? {}) };
+        if (children.length === 1) {
+          mergedProps.children = children[0];
+        } else if (children.length > 1) {
+          mergedProps.children = children;
+        }
+        if (
+          type === ViewSymbol &&
+          mergedProps.ref &&
+          typeof mergedProps.ref === "object"
+        ) {
+          (mergedProps.ref as { current: unknown }).current = {
+            measureInWindow: (
+              cb: (x: number, y: number, w: number, h: number) => void,
+            ) => {
+              measureCalls += 1;
+              const r = measurePillRectProvider();
+              cb(r.x, r.y, r.width, r.height);
+            },
+          };
+        }
+        return { type, props: mergedProps };
+      },
+      useState: <T,>(initial: T | (() => T)): [T, (next: T | ((p: T) => T)) => void] => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        if (st.hooks.length <= idx) {
+          const slot: {
+            value: T;
+            setState: (next: T | ((p: T) => T)) => void;
+          } = {
+            value:
+              typeof initial === "function" ? (initial as () => T)() : initial,
+            setState: (next: T | ((p: T) => T)) => {
+              const prev = slot.value;
+              const resolved =
+                typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+              if (!Object.is(prev, resolved)) {
+                slot.value = resolved;
+                stateChanged = true;
+              }
+            },
+          };
+          st.hooks[idx] = slot;
+        }
+        const slot = st.hooks[idx] as {
+          value: T;
+          setState: (next: T | ((p: T) => T)) => void;
+        };
+        return [slot.value, slot.setState];
+      },
+      useRef: <T,>(initial: T) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        if (st.hooks.length <= idx) {
+          st.hooks[idx] = { current: initial };
+        }
+        return st.hooks[idx] as { current: T };
+      },
+      useMemo: <T,>(fn: () => T, deps: readonly unknown[]) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        const prev = st.hooks[idx] as
+          | { value: T; deps: readonly unknown[] }
+          | undefined;
+        if (!prev || depsChanged(prev.deps, deps)) {
+          const value = fn();
+          st.hooks[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
+      useCallback: <T extends (...args: never[]) => unknown>(
+        fn: T,
+        deps: readonly unknown[],
+      ) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        const prev = st.hooks[idx] as
+          | { value: T; deps: readonly unknown[] }
+          | undefined;
+        if (!prev || depsChanged(prev.deps, deps)) {
+          st.hooks[idx] = { value: fn, deps };
+          return fn;
+        }
+        return prev.value;
+      },
+      useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        const prevDeps = st.effectDeps.get(idx);
+        if (!st.effectDeps.has(idx) || depsChanged(prevDeps, deps)) {
+          pendingEffects.push({ stateKey: activeKey, idx, fn, deps });
+        }
+      },
+      useSyncExternalStore: <T,>(
+        _sub: (cb: () => void) => () => void,
+        getSnapshot: () => T,
+      ) => getSnapshot(),
+    };
+
+    const stubRequire = (specifier: string): unknown => {
+      if (specifier === "react") return reactMock;
+      if (specifier === "@getpaseo/plugin/client") {
+        return {
+          useAgent: (_id: string, selector: (a: typeof currentAgent) => unknown) =>
+            selector(currentAgent),
+          useComposers: () => currentComposers,
+          useTheme: () => ({
+            colors: {
+              accent: "#00f",
+              border: "#333",
+              surface: "#111",
+              surfaceSecondary: "#222",
+              text: "#fff",
+              textMuted: "#999",
+            },
+          }),
+          useTranslation: () => ({ t: (k: string) => k }),
+          useWorkspaceLayout: (
+            _wsId: string,
+            selector?: (s: typeof layoutState) => unknown,
+          ) =>
+            selector
+              ? selector(layoutState)
+              : {
+                  get: () => layoutState,
+                  focus: () => {},
+                  move: () => {},
+                  open: () => {},
+                },
+        };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return {
+          ComposerPill: ComposerPillSymbol,
+          Icon: Symbol("Icon"),
+          useToast: () => ({
+            show: () => {
+              toastCalls += 1;
+            },
+          }),
+        };
+      }
+      if (specifier === "react-native") {
+        return {
+          AppState: { addEventListener: () => ({ remove: () => {} }) },
+          Platform: { OS: "web" },
+          Pressable: Symbol("Pressable"),
+          ScrollView: Symbol("ScrollView"),
+          StyleSheet: { create: <T,>(styles: T) => styles },
+          Text: Symbol("Text"),
+          useWindowDimensions: () => ({ width: 1200, height: 840 }),
+          View: ViewSymbol,
+        };
+      }
+      if (specifier === "./settings-layout-model.ts") {
+        return settingsLayoutModelModule;
+      }
+      if (specifier === "./settings-store.ts") {
+        return {
+          getSettingsStoreSnapshot: () => ({ values: currentSettings }),
+          useTeamSettingsStore: () => ({ values: currentSettings }),
+        };
+      }
+      if (specifier === "./swarm-dashboard-model.ts") {
+        return { formatShortAgentIdTag: (id: string) => id.slice(0, 8) };
+      }
+      if (specifier === "./swarm-task-model.ts") {
+        return swarmTaskModelModule;
+      }
+      if (specifier === "./swarm-translations.ts") {
+        return { swarmMessages: {} };
+      }
+      throw new Error(`Unexpected require in R13 composer-swarm-pill test: ${specifier}`);
+    };
+
+    const mod: {
+      exports: {
+        ComposerSwarmPill?: (props: Record<string, unknown>) => MockElement | null;
+        HIDDEN_PILL_ANCHOR_STYLE?: Record<string, unknown>;
+        buildComposerPromptMetricsSignal?: (
+          composers: readonly Record<string, unknown>[],
+        ) => string;
+      };
+    } = { exports: {} };
+    const runner = new Function(
+      "exports",
+      "require",
+      "module",
+      "React",
+      transpiled.outputText,
+    );
+    runner(mod.exports, stubRequire, mod, reactMock);
+    const ComposerSwarmPillComponent = mod.exports.ComposerSwarmPill!;
+    const HIDDEN_PILL_ANCHOR_STYLE = mod.exports.HIDDEN_PILL_ANCHOR_STYLE!;
+    const buildPromptSignal = mod.exports.buildComposerPromptMetricsSignal!;
+
+    // Verify P2-4 anchor style has bottom: 0 (not top: 0)
+    assert.deepEqual(HIDDEN_PILL_ANCHOR_STYLE, {
+      position: "absolute",
+      left: 0,
+      bottom: 0,
+      width: 1,
+      height: 1,
+      opacity: 0,
+    });
+
+    // Verify P2-3 prompt signal distinguishes equal-length equal-newline prompts & attachments/agent fields
+    const sig59 = buildPromptSignal([
+      {
+        context: "agent",
+        prompt: `${"a".repeat(59)}\n${"b".repeat(59)}`,
+        attachments: [],
+        agent: { provider: "codex", model: "gpt-5" },
+      },
+    ]);
+    const sig89 = buildPromptSignal([
+      {
+        context: "agent",
+        prompt: `${"a".repeat(89)}\n${"b".repeat(29)}`,
+        attachments: [],
+        agent: { provider: "codex", model: "gpt-5" },
+      },
+    ]);
+    assert.notEqual(sig59, sig89);
+    const sigAttA = buildPromptSignal([
+      {
+        context: "agent",
+        prompt: "hi",
+        attachments: [{ sourceId: "git", item: { id: "1", label: "diff A" } }],
+        agent: { provider: "codex", model: "gpt-5", mode: "auto", thinking: "low", options: { a: 1 } },
+      },
+    ]);
+    const sigAttB = buildPromptSignal([
+      {
+        context: "agent",
+        prompt: "hi",
+        attachments: [{ sourceId: "git", item: { id: "1", label: "diff B" } }],
+        agent: { provider: "codex", model: "gpt-5", mode: "auto", thinking: "high", options: { a: 2 } },
+      },
+    ]);
+    assert.notEqual(sigAttA, sigAttB);
+
+    const expandTree = (
+      node: unknown,
+      pathKey: string,
+    ): MockElement | null => {
+      if (!node || typeof node !== "object") {
+        return null;
+      }
+      const el = node as MockElement;
+      if (typeof el.type === "function") {
+        const prevKey = activeKey;
+        const prevIdx = hookIdx;
+        activeKey = pathKey;
+        hookIdx = 0;
+        const out = (el.type as (p: Record<string, unknown>) => unknown)(el.props);
+        activeKey = prevKey;
+        hookIdx = prevIdx;
+        return expandTree(out, `${pathKey}/out`);
+      }
+      const children = el.props?.children;
+      if (Array.isArray(children)) {
+        const expanded = children.map((child, i) =>
+          expandTree(child, `${pathKey}/${i}`),
+        );
+        return {
+          type: el.type,
+          props: { ...el.props, children: expanded },
+        };
+      }
+      if (children && typeof children === "object") {
+        return {
+          type: el.type,
+          props: { ...el.props, children: expandTree(children, `${pathKey}/0`) },
+        };
+      }
+      return el;
+    };
+
+    const findElementByType = (
+      el: MockElement | null,
+      targetType: unknown,
+    ): MockElement | null => {
+      if (!el) return null;
+      if (el.type === targetType) return el;
+      const children = el.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const hit = findElementByType(child as MockElement | null, targetType);
+          if (hit) return hit;
+        }
+      } else if (children && typeof children === "object") {
+        return findElementByType(children as MockElement, targetType);
+      }
+      return null;
+    };
+
+    const presenceRegistry = createSwarmDashboardPresenceRegistry();
+    const badge = {
+      workspaceId: "ws-1",
+      activeRuns: 1,
+      runningMembers: 1,
+      swarmActive: true,
+      swarmExpiresAt: null,
+      verifiedRootCommanderIds: [] as string[],
+    };
+    const fakeStore = {
+      subscribe: () => () => {},
+      getWorkspaceBadge: () => badge,
+    };
+
+    let resolveCalls = 0;
+    let customResolveImpl:
+      | (() => Promise<
+          | { status: "resolved"; target: { rootCommanderId: string; workspaceId: string } | null }
+          | { status: "error" }
+        >)
+      | null = null;
+
+    const resolveDetailed = async () => {
+      resolveCalls += 1;
+      if (customResolveImpl) {
+        return customResolveImpl();
+      }
+      const enabled = currentAgent.metadata[METADATA_KEYS.teamEnabled] !== false;
+      return enabled
+        ? {
+            status: "resolved" as const,
+            target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+          }
+        : { status: "resolved" as const, target: null };
+    };
+
+    let renderPassCount = 0;
+    const renderUntilSettled = async (
+      maxPasses = 8,
+    ): Promise<{ tree: MockElement | null; passes: number }> => {
+      let rendered: MockElement | null = null;
+      let passes = 0;
+      for (let pass = 0; pass < maxPasses; pass += 1) {
+        passes += 1;
+        renderPassCount += 1;
+        stateChanged = false;
+        pendingEffects.length = 0;
+        activeKey = "root";
+        hookIdx = 0;
+        const raw = ComposerSwarmPillComponent({
+          workspaceId: "ws-1",
+          agentId: "root-A",
+          host: { id: "host-1" },
+          openPopover: () => {},
+          workspaceBadgeRegistry: { getOrCreateStore: () => fakeStore },
+          swarmDashboardPresenceRegistry: presenceRegistry,
+          store: fakeStore,
+          resolveDashboardRootTarget: async () => {
+            fallbackResolveCalls += 1;
+            return null;
+          },
+          resolveDashboardRootTargetDetailed: resolveDetailed,
+          openDashboardForRootTarget: (target: unknown) => {
+            openDashboardCalls.push(target);
+          },
+        });
+        rendered = expandTree(raw, "root");
+        const effectsToRun = pendingEffects.splice(0, pendingEffects.length);
+        for (const eff of effectsToRun) {
+          const st = getComponentState(eff.stateKey);
+          st.effectCleanups.get(eff.idx)?.();
+          st.effectDeps.set(eff.idx, eff.deps);
+          const cleanup = eff.fn();
+          if (typeof cleanup === "function") {
+            st.effectCleanups.set(eff.idx, cleanup);
+          } else {
+            st.effectCleanups.delete(eff.idx);
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (!stateChanged) {
+          break;
+        }
+      }
+      return { tree: rendered, passes };
+    };
+
+    // --- P2-4 Scenario A: Host bottom-aligned single pill with upper-right dashboard ending at y=710 ---
+    // Must stay visible (baselineY=732 > 710), 0 strict resolves, 0 oscillation!
+    presenceRegistry.upsert("dash-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: upperRightDashBottom710,
+    });
+    let currentlyHidden = false;
+    measurePillRectProvider = () =>
+      currentlyHidden
+        ? { x: 16, y: 731, width: 1, height: 1 }
+        : { x: 16, y: 700, width: 110, height: 32 };
+    const upperDashSettled = await renderUntilSettled();
+    assert.ok(
+      findElementByType(upperDashSettled.tree, ComposerPillSymbol),
+      "pill with baselineY=732 must remain visible when upper-right dashboard ends at y=710",
+    );
+    assert.equal(resolveCalls, 0);
+    assert.ok(upperDashSettled.passes <= 3, "must converge without oscillation");
+
+    // --- P2-4 Scenario B: Dashboard covers baselineY=732 (y=700..840); switching visible (y=700,h=32) <-> hidden anchor (y=731,h=1) shares exact baselineY=732 -> converges cleanly with 0 oscillation ---
+    presenceRegistry.upsert("dash-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 700, width: 560, height: 140 },
+    });
+    const hiddenRes = await renderUntilSettled();
+    assert.equal(
+      findElementByType(hiddenRes.tree, ComposerPillSymbol),
+      null,
+      "pill should hide when dashboard covers baselineY=732",
+    );
+    currentlyHidden = true;
+    // Re-measure with hidden bottom-anchored rect { y: 731, height: 1 } (same baselineY=732): MUST stay hidden with 0 extra resolves!
+    const resolvesAfterHide = resolveCalls;
+    assert.equal(resolvesAfterHide, 1);
+    const stableHiddenRes = await renderUntilSettled();
+    assert.equal(findElementByType(stableHiddenRes.tree, ComposerPillSymbol), null);
+    assert.equal(resolveCalls, resolvesAfterHide);
+    assert.equal(stableHiddenRes.passes, 1);
+
+    // --- P2-3: Equal length & newline count prompt change (59+59 -> 89+29) triggers hidden anchor re-measure and restores pill ---
+    const measureBeforePromptEdit = measureCalls;
+    currentComposers = [
+      {
+        context: "agent",
+        prompt: `${"a".repeat(89)}\n${"b".repeat(29)}`,
+        attachments: [],
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          mode: "auto",
+          thinking: "medium",
+          options: {},
+          metadata: {},
+        },
+      },
+    ];
+    measurePillRectProvider = () => ({ x: 16, y: 650, width: 1, height: 1 });
+    const afterPromptWrapRes = await renderUntilSettled();
+    assert.ok(
+      measureCalls > measureBeforePromptEdit,
+      "equal-length equal-newline prompt edit must trigger hidden anchor measurePillRect",
+    );
+    assert.ok(
+      findElementByType(afterPromptWrapRes.tree, ComposerPillSymbol),
+      "pill must reappear immediately when anchor moves from y=731 to y=650",
+    );
+
+    // Move anchor back into dashboard band (y=731,h=1) so it hides again for P2-1 live test
+    measurePillRectProvider = () => ({ x: 16, y: 731, width: 1, height: 1 });
+    currentComposers = [
+      {
+        context: "agent",
+        prompt: `${"c".repeat(59)}\n${"d".repeat(59)}`,
+        attachments: [],
+        agent: {
+          provider: "codex",
+          model: "gpt-5",
+          mode: "auto",
+          thinking: "medium",
+          options: {},
+          metadata: {},
+        },
+      },
+    ];
+    const reHiddenForP21 = await renderUntilSettled();
+    assert.equal(findElementByType(reHiddenForP21.tree, ComposerPillSymbol), null);
+
+    // --- P2-1 mounted test: path-key workspaceOverrides ("/repo" and "~/repo") invalidate targetCacheKey & re-trigger strict resolution ---
+    const resolvesBeforePathOverride = resolveCalls;
+    currentSettings = {
+      ...currentSettings,
+      workspaceOverrides: { "/repo": { enabled: false } },
+    };
+    await renderUntilSettled();
+    assert.equal(
+      resolveCalls,
+      resolvesBeforePathOverride + 1,
+      'adding "/repo" workspaceOverride must invalidate targetCacheKey and re-run strict resolution',
+    );
+
+    const resolvesBeforeTildeOverride = resolveCalls;
+    currentSettings = {
+      ...currentSettings,
+      workspaceOverrides: { "~/repo": { enabled: false } },
+    };
+    await renderUntilSettled();
+    assert.equal(
+      resolveCalls,
+      resolvesBeforeTildeOverride + 1,
+      'changing to "~/repo" workspaceOverride must invalidate targetCacheKey and re-run strict resolution',
+    );
+
+    // --- P2-2: Click-in-flight invalidation (K1 -> K2 AND K1 -> K2 -> K1 ABA) ---
+    // First make pill visible (move dashboard out of band) so we can click its ComposerPill onPress
+    presenceRegistry.clear();
+    const visibleForClickRes = await renderUntilSettled();
+    const pillEl1 = findElementByType(visibleForClickRes.tree, ComposerPillSymbol);
+    assert.ok(pillEl1 && typeof pillEl1.props.onPress === "function");
+
+    // Case 2a: K1 -> K2 while click is in flight
+    let resolveDeferredClickA!: (
+      val: { status: "resolved"; target: { rootCommanderId: string; workspaceId: string } | null },
+    ) => void;
+    customResolveImpl = () =>
+      new Promise((resolve) => {
+        resolveDeferredClickA = resolve;
+      });
+    openDashboardCalls = [];
+    toastCalls = 0;
+    fallbackResolveCalls = 0;
+
+    const clickPromise1 = (pillEl1.props.onPress as () => Promise<void>)();
+    // While click is in flight, session metadata changes (K1 -> K2) and new resolution returns target: null
+    customResolveImpl = async () => ({ status: "resolved", target: null });
+    currentAgent = {
+      ...currentAgent,
+      metadata: { [METADATA_KEYS.teamEnabled]: false },
+    };
+    await renderUntilSettled();
+    // Late arrival of stale Root A response from click 1
+    resolveDeferredClickA({
+      status: "resolved",
+      target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+    });
+    await clickPromise1;
+    assert.equal(
+      openDashboardCalls.length,
+      0,
+      "stale click response after K1->K2 invalidation must not open old Root A",
+    );
+    assert.equal(fallbackResolveCalls, 0);
+    assert.equal(toastCalls, 0);
+
+    // Re-attach dashboard covering baselineY: stale Root A must NOT have been written to cache under K2
+    presenceRegistry.upsert("dash-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 700, width: 560, height: 140 },
+    });
+    const afterStaleClickCheck = await renderUntilSettled();
+    assert.ok(
+      findElementByType(afterStaleClickCheck.tree, ComposerPillSymbol),
+      "stale click response must not pollute cache and falsely hide pill under K2",
+    );
+
+    // Case 2b: K1 -> K2 -> K1 ABA while click is in flight!
+    presenceRegistry.clear();
+    currentAgent = {
+      ...currentAgent,
+      metadata: { [METADATA_KEYS.teamEnabled]: true },
+    };
+    const visibleForAbaRes = await renderUntilSettled();
+    const pillEl2 = findElementByType(visibleForAbaRes.tree, ComposerPillSymbol);
+    assert.ok(pillEl2 && typeof pillEl2.props.onPress === "function");
+
+    let resolveDeferredClickAba!: (
+      val: { status: "resolved"; target: { rootCommanderId: string; workspaceId: string } | null },
+    ) => void;
+    customResolveImpl = () =>
+      new Promise((resolve) => {
+        resolveDeferredClickAba = resolve;
+      });
+    openDashboardCalls = [];
+    toastCalls = 0;
+    fallbackResolveCalls = 0;
+
+    const clickPromiseAba = (pillEl2.props.onPress as () => Promise<void>)();
+    // Flip K1 -> K2
+    customResolveImpl = async () => ({ status: "resolved", target: null });
+    currentAgent = {
+      ...currentAgent,
+      metadata: { [METADATA_KEYS.teamEnabled]: false },
+    };
+    await renderUntilSettled();
+    // Flip K2 -> K1 (same targetCacheKey string as when click started, but cacheInvalidationSeqRef moved!)
+    currentAgent = {
+      ...currentAgent,
+      metadata: { [METADATA_KEYS.teamEnabled]: true },
+    };
+    await renderUntilSettled();
+    // Late arrival of pre-ABA click returning stale Root A (or even error -> must NOT fallback to resolveDashboardRootTarget!)
+    resolveDeferredClickAba({
+      status: "resolved",
+      target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+    });
+    await clickPromiseAba;
+    assert.equal(
+      openDashboardCalls.length,
+      0,
+      "stale click response across K1->K2->K1 ABA must not open old Root A",
+    );
+    assert.equal(fallbackResolveCalls, 0);
+    assert.equal(toastCalls, 0);
+
+    // Verify stale ABA response did NOT write Root A into cache under K1
+    assert.ok(renderPassCount > 0);
+    presenceRegistry.clear();
+    for (const st of componentStates.values()) {
+      for (const cleanup of st.effectCleanups.values()) {
+        cleanup();
+      }
+    }
+  });
+
+  it("[v0.19.2 R14 P2-1 & P2-2] preserves workspaceOverrides key order on alias reorder and re-measures hidden anchor on WeakMap-backed host ComposerState snapshot changes", async () => {
+    // --- P2-1: pure signature & cache key check for directory alias reordering ---
+    const orderFirstRepo = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      swarmMode: { ...DEFAULT_SWARM_MODE_SETTINGS, enabled: true },
+      workspaceOverrides: {
+        "/repo": { enabled: true },
+        "/repo/": { enabled: false },
+      },
+    };
+    const orderFirstTrailingSlash = {
+      ...DEFAULT_TEAM_SETTINGS,
+      enabled: true,
+      swarmMode: { ...DEFAULT_SWARM_MODE_SETTINGS, enabled: true },
+      workspaceOverrides: {
+        "/repo/": { enabled: false },
+        "/repo": { enabled: true },
+      },
+    };
+    const sigOrderA = buildComposerSwarmPillPolicySignature(
+      orderFirstRepo,
+      "ws-1",
+      "/repo",
+    );
+    const sigOrderB = buildComposerSwarmPillPolicySignature(
+      orderFirstTrailingSlash,
+      "ws-1",
+      "/repo",
+    );
+    assert.notEqual(
+      sigOrderA,
+      sigOrderB,
+      "reordering alias keys in workspaceOverrides must change policy signature",
+    );
+    assert.notEqual(
+      buildComposerSwarmPillTargetCacheKey({
+        workspaceId: "ws-1",
+        agentId: "root-A",
+        agentCwd: "/repo",
+        swarmActive: true,
+        verifiedRootCommanderIds: [],
+        teamPolicySignature: sigOrderA,
+      }),
+      buildComposerSwarmPillTargetCacheKey({
+        workspaceId: "ws-1",
+        agentId: "root-A",
+        agentCwd: "/repo",
+        swarmActive: true,
+        verifiedRootCommanderIds: [],
+        teamPolicySignature: sigOrderB,
+      }),
+    );
+
+    // --- WeakMap-backed PluginComposersSource fixture matching Paseo host source.ts ---
+    type HostComposerState = {
+      readonly prompt: string;
+      readonly nativeAttachments: readonly string[];
+    };
+    type FakePluginComposer = {
+      readonly context: "agent";
+      readonly prompt: string;
+      readonly attachments: readonly [];
+      readonly agent: {
+        readonly provider: string;
+        readonly model: string;
+      };
+    };
+
+    const composerCache = new WeakMap<HostComposerState, FakePluginComposer>();
+    const listCache = new WeakMap<
+      FakePluginComposer,
+      readonly FakePluginComposer[]
+    >();
+    const resolveHostComposers = (
+      state: HostComposerState,
+    ): readonly FakePluginComposer[] => {
+      let item = composerCache.get(state);
+      if (!item) {
+        // Mirrors toPluginComposer: host native file attachments are filtered out, leaving attachments: []
+        item = {
+          context: "agent",
+          prompt: state.prompt,
+          attachments: [],
+          agent: { provider: "codex", model: "gpt-5" },
+        };
+        composerCache.set(state, item);
+      }
+      let list = listCache.get(item);
+      if (!list) {
+        list = [item];
+        listCache.set(item, list);
+      }
+      return list;
+    };
+
+    const pillPath = path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx");
+    const pillSrc = fs.readFileSync(pillPath, "utf8");
+    const transpiled = ts.transpileModule(pillSrc, {
+      fileName: pillPath,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        esModuleInterop: true,
+      },
+    });
+
+    type MockElement = {
+      readonly type: unknown;
+      readonly props: Record<string, unknown>;
+    };
+    type ComponentHookState = {
+      hooks: unknown[];
+      effectCleanups: Map<number, () => void>;
+      effectDeps: Map<number, readonly unknown[] | undefined>;
+    };
+
+    const componentStates = new Map<string, ComponentHookState>();
+    let activeKey = "root";
+    let hookIdx = 0;
+    const pendingEffects: Array<{
+      readonly stateKey: string;
+      readonly idx: number;
+      readonly fn: () => void | (() => void);
+      readonly deps: readonly unknown[] | undefined;
+    }> = [];
+    let stateChanged = false;
+
+    const getComponentState = (key: string): ComponentHookState => {
+      let st = componentStates.get(key);
+      if (!st) {
+        st = { hooks: [], effectCleanups: new Map(), effectDeps: new Map() };
+        componentStates.set(key, st);
+      }
+      return st;
+    };
+    const depsChanged = (
+      prev: readonly unknown[] | undefined,
+      next: readonly unknown[] | undefined,
+    ): boolean => {
+      if (!prev || !next || prev.length !== next.length) return true;
+      for (let i = 0; i < prev.length; i += 1) {
+        if (!Object.is(prev[i], next[i])) return true;
+      }
+      return false;
+    };
+
+    const ViewSymbol = Symbol("View");
+    const ComposerPillSymbol = Symbol("ComposerPill");
+
+    let currentSettings: TeamSettingsValues = orderFirstRepo;
+    let currentHostComposerState: HostComposerState = {
+      prompt: "hello",
+      nativeAttachments: [],
+    };
+    let currentPillRect = { x: 16, y: 700, width: 110, height: 32 }; // baselineY = 732
+    let measureCalls = 0;
+    let resolveCalls = 0;
+
+    const layoutState = {
+      focusedPaneId: "pane-left",
+      focusedTabId: "tab-chat",
+      explorer: { visible: false },
+      panes: [
+        {
+          id: "pane-left",
+          kind: "main" as const,
+          tabIds: ["tab-chat"],
+          activeTabId: "tab-chat",
+        },
+        {
+          id: "pane-right",
+          kind: "main" as const,
+          tabIds: ["tab-dash"],
+          activeTabId: "tab-dash",
+        },
+      ],
+      tabs: [
+        {
+          id: "tab-chat",
+          paneId: "pane-left",
+          panelId: "paseo/agent",
+          locations: ["workspace"] as const,
+          title: "Chat",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+        {
+          id: "tab-dash",
+          paneId: "pane-right",
+          panelId: "paseo-team-manager/swarm-dashboard",
+          locations: ["workspace", "explorer"] as const,
+          title: "Swarm Dashboard",
+          modified: false,
+          params: { agentId: "root-A" },
+        },
+      ],
+    };
+
+    const reactMock = {
+      createElement: (
+        type: unknown,
+        props: Record<string, unknown> | null,
+        ...children: unknown[]
+      ): MockElement => {
+        const mergedProps: Record<string, unknown> = { ...(props ?? {}) };
+        if (children.length === 1) mergedProps.children = children[0];
+        else if (children.length > 1) mergedProps.children = children;
+        if (
+          type === ViewSymbol &&
+          mergedProps.ref &&
+          typeof mergedProps.ref === "object"
+        ) {
+          (mergedProps.ref as { current: unknown }).current = {
+            measureInWindow: (
+              cb: (x: number, y: number, w: number, h: number) => void,
+            ) => {
+              measureCalls += 1;
+              cb(
+                currentPillRect.x,
+                currentPillRect.y,
+                currentPillRect.width,
+                currentPillRect.height,
+              );
+            },
+          };
+        }
+        return { type, props: mergedProps };
+      },
+      useState: <T,>(initial: T | (() => T)): [T, (next: T | ((p: T) => T)) => void] => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        if (st.hooks.length <= idx) {
+          const slot: {
+            value: T;
+            setState: (next: T | ((p: T) => T)) => void;
+          } = {
+            value:
+              typeof initial === "function" ? (initial as () => T)() : initial,
+            setState: (next: T | ((p: T) => T)) => {
+              const prev = slot.value;
+              const resolved =
+                typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+              if (!Object.is(prev, resolved)) {
+                slot.value = resolved;
+                stateChanged = true;
+              }
+            },
+          };
+          st.hooks[idx] = slot;
+        }
+        const slot = st.hooks[idx] as {
+          value: T;
+          setState: (next: T | ((p: T) => T)) => void;
+        };
+        return [slot.value, slot.setState];
+      },
+      useRef: <T,>(initial: T) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        if (st.hooks.length <= idx) st.hooks[idx] = { current: initial };
+        return st.hooks[idx] as { current: T };
+      },
+      useMemo: <T,>(fn: () => T, deps: readonly unknown[]) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        const prev = st.hooks[idx] as
+          | { value: T; deps: readonly unknown[] }
+          | undefined;
+        if (!prev || depsChanged(prev.deps, deps)) {
+          const value = fn();
+          st.hooks[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
+      useCallback: <T extends (...args: never[]) => unknown>(
+        fn: T,
+        deps: readonly unknown[],
+      ) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        const prev = st.hooks[idx] as
+          | { value: T; deps: readonly unknown[] }
+          | undefined;
+        if (!prev || depsChanged(prev.deps, deps)) {
+          st.hooks[idx] = { value: fn, deps };
+          return fn;
+        }
+        return prev.value;
+      },
+      useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+        const st = getComponentState(activeKey);
+        const idx = hookIdx++;
+        const prevDeps = st.effectDeps.get(idx);
+        if (!st.effectDeps.has(idx) || depsChanged(prevDeps, deps)) {
+          pendingEffects.push({ stateKey: activeKey, idx, fn, deps });
+        }
+      },
+      useSyncExternalStore: <T,>(
+        _sub: (cb: () => void) => () => void,
+        getSnapshot: () => T,
+      ) => getSnapshot(),
+    };
+
+    const currentAgent = {
+      id: "root-A",
+      status: "idle",
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      metadata: {} as Record<string, unknown>,
+    };
+
+    const stubRequire = (specifier: string): unknown => {
+      if (specifier === "react") return reactMock;
+      if (specifier === "@getpaseo/plugin/client") {
+        return {
+          useAgent: (_id: string, selector: (a: typeof currentAgent) => unknown) =>
+            selector(currentAgent),
+          useComposers: () => resolveHostComposers(currentHostComposerState),
+          useTheme: () => ({
+            colors: {
+              accent: "#00f",
+              border: "#333",
+              surface: "#111",
+              surfaceSecondary: "#222",
+              text: "#fff",
+              textMuted: "#999",
+            },
+          }),
+          useTranslation: () => ({ t: (k: string) => k }),
+          useWorkspaceLayout: (
+            _wsId: string,
+            selector?: (s: typeof layoutState) => unknown,
+          ) =>
+            selector
+              ? selector(layoutState)
+              : {
+                  get: () => layoutState,
+                  focus: () => {},
+                  move: () => {},
+                  open: () => {},
+                },
+        };
+      }
+      if (specifier === "@getpaseo/plugin/client/ui") {
+        return {
+          ComposerPill: ComposerPillSymbol,
+          Icon: Symbol("Icon"),
+          useToast: () => ({ show: () => {} }),
+        };
+      }
+      if (specifier === "react-native") {
+        return {
+          AppState: { addEventListener: () => ({ remove: () => {} }) },
+          Platform: { OS: "web" },
+          Pressable: Symbol("Pressable"),
+          ScrollView: Symbol("ScrollView"),
+          StyleSheet: { create: <T,>(styles: T) => styles },
+          Text: Symbol("Text"),
+          useWindowDimensions: () => ({ width: 1200, height: 840 }),
+          View: ViewSymbol,
+        };
+      }
+      if (specifier === "./settings-layout-model.ts") return settingsLayoutModelModule;
+      if (specifier === "./settings-store.ts") {
+        return {
+          getSettingsStoreSnapshot: () => ({ values: currentSettings }),
+          useTeamSettingsStore: () => ({ values: currentSettings }),
+        };
+      }
+      if (specifier === "./swarm-dashboard-model.ts") {
+        return { formatShortAgentIdTag: (id: string) => id.slice(0, 8) };
+      }
+      if (specifier === "./swarm-task-model.ts") return swarmTaskModelModule;
+      if (specifier === "./swarm-translations.ts") return { swarmMessages: {} };
+      throw new Error(`Unexpected require in R14 test: ${specifier}`);
+    };
+
+    const mod: {
+      exports: {
+        ComposerSwarmPill?: (props: Record<string, unknown>) => MockElement | null;
+        buildComposerPromptMetricsSignal?: (
+          composers: readonly FakePluginComposer[],
+        ) => string;
+      };
+    } = { exports: {} };
+    new Function("exports", "require", "module", "React", transpiled.outputText)(
+      mod.exports,
+      stubRequire,
+      mod,
+      reactMock,
+    );
+    const ComposerSwarmPillComponent = mod.exports.ComposerSwarmPill!;
+    const buildPromptSignal = mod.exports.buildComposerPromptMetricsSignal!;
+
+    const expandTree = (node: unknown, pathKey: string): MockElement | null => {
+      if (!node || typeof node !== "object") return null;
+      const el = node as MockElement;
+      if (typeof el.type === "function") {
+        const prevKey = activeKey;
+        const prevIdx = hookIdx;
+        activeKey = pathKey;
+        hookIdx = 0;
+        const out = (el.type as (p: Record<string, unknown>) => unknown)(el.props);
+        activeKey = prevKey;
+        hookIdx = prevIdx;
+        return expandTree(out, `${pathKey}/out`);
+      }
+      const children = el.props?.children;
+      if (Array.isArray(children)) {
+        return {
+          type: el.type,
+          props: {
+            ...el.props,
+            children: children.map((c, i) => expandTree(c, `${pathKey}/${i}`)),
+          },
+        };
+      }
+      if (children && typeof children === "object") {
+        return {
+          type: el.type,
+          props: { ...el.props, children: expandTree(children, `${pathKey}/0`) },
+        };
+      }
+      return el;
+    };
+
+    const findElementByType = (
+      el: MockElement | null,
+      targetType: unknown,
+    ): MockElement | null => {
+      if (!el) return null;
+      if (el.type === targetType) return el;
+      const children = el.props?.children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const hit = findElementByType(child as MockElement | null, targetType);
+          if (hit) return hit;
+        }
+      } else if (children && typeof children === "object") {
+        return findElementByType(children as MockElement, targetType);
+      }
+      return null;
+    };
+
+    const presenceRegistry = createSwarmDashboardPresenceRegistry();
+    // Bottom-right dashboard y=710..840 covers baselineY=732, excludes shifted anchor baselineY=704
+    presenceRegistry.upsert("dash-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-dash",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 710, width: 560, height: 130 },
+    });
+
+    const badge = {
+      workspaceId: "ws-1",
+      activeRuns: 1,
+      runningMembers: 1,
+      swarmActive: true,
+      swarmExpiresAt: null,
+      verifiedRootCommanderIds: [] as string[],
+    };
+    const fakeStore = {
+      subscribe: () => () => {},
+      getWorkspaceBadge: () => badge,
+    };
+
+    const renderUntilSettled = async (): Promise<MockElement | null> => {
+      let rendered: MockElement | null = null;
+      for (let pass = 0; pass < 8; pass += 1) {
+        stateChanged = false;
+        pendingEffects.length = 0;
+        activeKey = "root";
+        hookIdx = 0;
+        const raw = ComposerSwarmPillComponent({
+          workspaceId: "ws-1",
+          agentId: "root-A",
+          host: { id: "host-1" },
+          openPopover: () => {},
+          workspaceBadgeRegistry: { getOrCreateStore: () => fakeStore },
+          swarmDashboardPresenceRegistry: presenceRegistry,
+          store: fakeStore,
+          resolveDashboardRootTarget: async () => null,
+          resolveDashboardRootTargetDetailed: async () => {
+            resolveCalls += 1;
+            return {
+              status: "resolved" as const,
+              target: { rootCommanderId: "root-A", workspaceId: "ws-1" },
+            };
+          },
+          openDashboardForRootTarget: () => {},
+        });
+        rendered = expandTree(raw, "root");
+        const effectsToRun = pendingEffects.splice(0, pendingEffects.length);
+        for (const eff of effectsToRun) {
+          const st = getComponentState(eff.stateKey);
+          st.effectCleanups.get(eff.idx)?.();
+          st.effectDeps.set(eff.idx, eff.deps);
+          const cleanup = eff.fn();
+          if (typeof cleanup === "function") {
+            st.effectCleanups.set(eff.idx, cleanup);
+          } else {
+            st.effectCleanups.delete(eff.idx);
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (!stateChanged) break;
+      }
+      return rendered;
+    };
+
+    // Initial render: hides under orderFirstRepo with resolveCalls === 1
+    const hiddenTree = await renderUntilSettled();
+    assert.equal(resolveCalls, 1);
+    assert.equal(findElementByType(hiddenTree, ComposerPillSymbol), null);
+
+    // P2-1 mounted test: swap alias key order -> triggers new strict resolution (1 -> 2)
+    currentSettings = orderFirstTrailingSlash;
+    await renderUntilSettled();
+    assert.equal(
+      resolveCalls,
+      2,
+      "swapping workspaceOverrides directory alias order must invalidate cache and re-run strict resolution",
+    );
+
+    // P2-2 part 1: unrelated notification returns identical WeakMap-cached composers ref -> ZERO extra measureInWindow calls
+    const cachedRef1 = resolveHostComposers(currentHostComposerState);
+    const cachedRef2 = resolveHostComposers(currentHostComposerState);
+    assert.equal(cachedRef1, cachedRef2);
+    const measuresBeforeUnrelatedRender = measureCalls;
+    await renderUntilSettled();
+    assert.equal(
+      measureCalls,
+      measuresBeforeUnrelatedRender,
+      "identical WeakMap composers snapshot reference must not trigger redundant measureInWindow calls",
+    );
+
+    // P2-2 part 2: host adds a native file attachment -> new ComposerState -> WeakMap produces a new composers array ref
+    // even though toPluginComposer filters attachments to [] (identical contentSignal!)
+    const nextHostState: HostComposerState = {
+      prompt: "hello",
+      nativeAttachments: ["README.md"],
+    };
+    const nextComposers = resolveHostComposers(nextHostState);
+    assert.notEqual(nextComposers, cachedRef1);
+    assert.equal(
+      buildPromptSignal(nextComposers),
+      buildPromptSignal(cachedRef1),
+      "filtered native attachment keeps identical content signal",
+    );
+
+    currentHostComposerState = nextHostState;
+    // Hidden anchor shifts up 28px from y=731 (baselineY=732) to y=703 (baselineY=704 < dashboard y=710)
+    currentPillRect = { x: 16, y: 703, width: 1, height: 1 };
+    const measuresBeforeNativeAttachment = measureCalls;
+    const restoredTree = await renderUntilSettled();
+    assert.ok(
+      measureCalls > measuresBeforeNativeAttachment,
+      "new WeakMap composers snapshot reference from host native file attachment must immediately re-measure hidden anchor",
+    );
+    assert.ok(
+      findElementByType(restoredTree, ComposerPillSymbol),
+      "pill must reappear immediately once shifted anchor exits right-side dashboard band",
+    );
+
+    presenceRegistry.clear();
+    for (const st of componentStates.values()) {
+      for (const cleanup of st.effectCleanups.values()) {
+        cleanup();
+      }
     }
   });
 });

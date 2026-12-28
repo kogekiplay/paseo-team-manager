@@ -154,6 +154,77 @@ test("cross-provider constrained callers cannot rely on matching names or unknow
   denied(await evaluate({ ...other, modeId: "full-access" }), "MODE_CEILING_EXCEEDED");
 });
 
+test("an unattended Antigravity caller pins the unique Codex mode and signs its refreshed controls", async () => {
+  const { evaluate, agents, entries, drafts, paseo } = fixture("full-access");
+  agents.root.provider = entries[1].provider = "antigravity";
+  const target = spec({ thinkingOptionId: "high", features: { service_tier: "fast" } });
+  Object.assign(paseo.providers, {
+    async listControls(draft: HostProviderControlsInput) {
+      drafts.push(draft);
+      return { provider: draft.provider.split("/")[0], controls, options: {
+        ...draft.providerOptions, ...(draft.cwd === "/target" && draft.modeId && { plan_mode: false }),
+      } };
+    },
+  });
+  const approval = approved(await evaluate(target));
+  const config = { provider: selection, modeId: "full-access", thinkingOptionId: "high", options: target.features };
+  assert.deepEqual(drafts.filter(draft => draft.cwd === "/target").map(draft => draft.modeId), [undefined, "full-access"]);
+  assert.deepEqual(approval.launchConfig, config);
+  assert.equal(approval.effectiveModeId, "full-access");
+  assert.equal(approval.effectiveModeUnattended, true);
+  assert.deepEqual(approval.allowedDefaultModeIds, []);
+  assert.deepEqual(approval.effectiveOptions, { plan_mode: false });
+  assert.equal(approval.configDigest, computeSwarmLaunchConfigDigest(config, "target", approval.policyVersion, "/target"));
+  type Snapshot = NonNullable<Parameters<typeof verifySpawnedAgentAgainstPolicy>[0]>;
+  const child: Partial<Snapshot> = { ...agent("child", "auto"), status: "idle", parentAgentId: "root",
+    workspaceId: "target", cwd: "/target", options: { ...target.features, plan_mode: false }, thinkingOptionId: "high" };
+  const verify = (currentModeId: string) => verifySpawnedAgentAgainstPolicy({ ...child, currentModeId } as Snapshot, approval);
+  assert.deepEqual(verify("auto"), { ok: false, driftReason: "currentModeId" });
+  assert.deepEqual(verify("full-access"), { ok: true });
+});
+
+test("bridging depends on both principals, affirmative unique flags and an omitted member mode", async () => {
+  const { evaluate, entries, agents } = fixture("full-access");
+  const other = spec({ provider: "other" });
+  const helper = { callerAgentId: "lead" };
+  denied(await evaluate(other, helper), "MODE_CEILING_UNVERIFIED", true);
+  agents.lead.currentModeId = "full-access";
+  entries[1].modes = modes.map(mode => mode.isUnattended ? { ...mode, id: "provider-admin" } : mode);
+  assert.equal(approved(await evaluate(other, helper)).launchConfig.modeId, "provider-admin");
+  assert.equal(approved(await evaluate({ ...other, modeId: "plan" }, helper)).launchConfig.modeId, "plan");
+  agents.root.currentModeId = "auto";
+  denied(await evaluate(other, helper), "MODE_CEILING_UNVERIFIED", true);
+  agents.root.currentModeId = "full-access";
+  for (const list of [modes.slice(1), [...entries[1].modes, modes[0]]]) {
+    entries[1].modes = list;
+    const approval = approved(await evaluate(other, helper));
+    assert.equal(approval.launchConfig.modeId, undefined);
+    assert.equal(approval.effectiveModeId, "auto");
+  }
+});
+
+test("a changed catalog or unsafe controls on the pinned draft fail closed", async () => {
+  for (const fault of ["ambiguous", "revoked", "offline", "invalid", "override"]) {
+    const { evaluate, entries, paseo } = fixture("full-access");
+    Object.assign(paseo.providers, {
+      async listControls(draft: HostProviderControlsInput) {
+        const provider = draft.provider.split("/")[0];
+        if (provider === "other" && !draft.modeId) {
+          if (fault === "revoked") entries[1].modes = modes.slice(1);
+          if (fault === "ambiguous") entries[1].modes = [...modes, { ...modes[0], id: "another" }];
+        }
+        if (provider === "other" && draft.modeId) {
+          if (fault === "offline") throw new Error("unavailable");
+          if (fault === "invalid") return { provider, options: { plan_mode: 1 } };
+          if (fault === "override") return { provider, options: { sandbox_mode: "danger-full-access" } };
+        }
+        return { provider, options: {} };
+      },
+    });
+    denied(await evaluate(spec({ provider: "other" })), "MODE_CEILING_UNVERIFIED", true);
+  }
+});
+
 test("only unconfined modes may cross providers and both Root and Lead must qualify", async () => {
   const { evaluate, agents, settings } = fixture("full-access");
   const other = spec({ provider: "other" });

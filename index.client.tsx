@@ -17,8 +17,10 @@ import {
 } from "./client/session-action-lock.ts";
 import {
   createHostTeamSettingsReader,
+  createSwarmDashboardPresenceRegistry,
   openSwarmDashboardForRootTarget,
   slashArgsRequireHostPresets,
+  type ComposerSwarmRootResolutionResult,
 } from "./client/settings-layout-model.ts";
 import { TeamMainScreen, TeamSettingsScreen } from "./client/settings-screen.tsx";
 import {
@@ -54,6 +56,7 @@ import {
   getWorkspaceTeamStateRpc,
   setSessionTeamModeRpc,
   type SessionTeamStateOutput,
+  type WorkspaceTeamStateOutput,
 } from "./shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "./shared/icon.ts";
 import {
@@ -103,8 +106,10 @@ export default function contribute(client: PluginClientContext) {
   const unbindStore = bindSettingsStore(client);
   const teamSettingsRpc = settingsRpc(teamSettings.id);
   const swarmActivityTransport = createClientSwarmActivityTransport(client);
+  const swarmDashboardPresenceRegistry = createSwarmDashboardPresenceRegistry();
   const BoundSwarmDashboardPanel = createSwarmDashboardPanel(
     swarmActivityTransport,
+    swarmDashboardPresenceRegistry,
   );
   const workspaceBadgeRegistry = createWorkspaceBadgeRegistry(client);
   const BoundWorkspaceTeamBadgeItem = createWorkspaceTeamBadgeItem(
@@ -119,6 +124,105 @@ export default function contribute(client: PluginClientContext) {
   const hostSettingsReader = createHostTeamSettingsReader();
   const readHostTeamSettings = (rpc: PluginClientContext["rpc"]) =>
     hostSettingsReader.read(() => rpc(teamSettingsRpc.read, {}));
+
+  /**
+   * Strict Root resolution used by `<ComposerSwarmPill>` auto-hide: never
+   * swallows RPC rejections and never fabricates `currentWorkspaceId` when the
+   * root's owning workspace cannot be verified.
+   */
+  const resolveDashboardRootTargetDetailed = async (
+    rpc: PluginClientContext["rpc"],
+    workspaceId: string,
+    agentId: string,
+    cwd?: string,
+  ): Promise<ComposerSwarmRootResolutionResult> => {
+    let workspaceState: WorkspaceTeamStateOutput;
+    let sessionState: SessionTeamStateOutput;
+    try {
+      [workspaceState, sessionState] = await Promise.all([
+        rpc(getWorkspaceTeamStateRpc, { workspaceId, agentId }),
+        rpc(getSessionTeamStateRpc, { agentId, cwd }),
+      ]);
+    } catch {
+      return { status: "error" };
+    }
+    if (!workspaceState || !sessionState) {
+      return { status: "error" };
+    }
+
+    const ancestorSessions: SessionTeamStateOutput[] = [];
+    const seen = new Set<string>([agentId]);
+    let parentCursor = sessionState?.parentAgentId?.trim() || null;
+
+    if (sessionState && !sessionState.isCommander && parentCursor) {
+      for (let hop = 0; hop < 2 && parentCursor; hop += 1) {
+        if (seen.has(parentCursor)) break;
+        seen.add(parentCursor);
+        let parentSession: SessionTeamStateOutput | null;
+        try {
+          parentSession = await rpc(getSessionTeamStateRpc, {
+            agentId: parentCursor,
+          });
+        } catch {
+          return { status: "error" };
+        }
+        if (!parentSession) {
+          return { status: "error" };
+        }
+        ancestorSessions.push(parentSession);
+        if (parentSession.isCommander) {
+          break;
+        }
+        parentCursor = parentSession.parentAgentId?.trim() || null;
+      }
+    }
+
+    const resolved = resolveSwarmRootTarget({
+      agentId,
+      sessionState,
+      ancestorSessions,
+      workspaceState,
+    });
+    if (!resolved) {
+      return { status: "resolved", target: null };
+    }
+
+    const resolvedRootId = resolved.rootCommanderId.trim();
+    const normalizedAgentId = agentId.trim();
+    let verifiedWorkspaceId: string | null = null;
+
+    if (resolvedRootId === normalizedAgentId) {
+      verifiedWorkspaceId = sessionState?.workspaceId?.trim() || null;
+    } else {
+      const matchedAncestor = ancestorSessions.find(
+        (ancestor) => ancestor.agentId.trim() === resolvedRootId,
+      );
+      if (matchedAncestor) {
+        verifiedWorkspaceId = matchedAncestor.workspaceId?.trim() || null;
+      } else {
+        let rootSession: SessionTeamStateOutput | null;
+        try {
+          rootSession = await rpc(getSessionTeamStateRpc, {
+            agentId: resolvedRootId,
+          });
+        } catch {
+          return { status: "error" };
+        }
+        if (!rootSession) {
+          return { status: "error" };
+        }
+        verifiedWorkspaceId = rootSession.workspaceId?.trim() || null;
+      }
+    }
+
+    return {
+      status: "resolved",
+      target: {
+        rootCommanderId: resolvedRootId,
+        workspaceId: verifiedWorkspaceId,
+      },
+    };
+  };
 
   /**
    * Resolves the authoritative Swarm Root Commander AND its owning `workspaceId`
@@ -268,8 +372,11 @@ export default function contribute(client: PluginClientContext) {
 
   const BoundComposerSwarmPill = createComposerSwarmPill({
     workspaceBadgeRegistry,
+    swarmDashboardPresenceRegistry,
     resolveDashboardRootTarget: (workspaceId, agentId, cwd) =>
       resolveDashboardRootTarget(client.rpc, workspaceId, agentId, cwd),
+    resolveDashboardRootTargetDetailed: (workspaceId, agentId, cwd) =>
+      resolveDashboardRootTargetDetailed(client.rpc, workspaceId, agentId, cwd),
     openDashboardForRootTarget: (
       target,
       currentWorkspaceId,
@@ -728,6 +835,7 @@ export default function contribute(client: PluginClientContext) {
     void removeSidebarItem();
     void removeScreen();
     workspaceBadgeRegistry.dispose();
+    swarmDashboardPresenceRegistry.clear();
     unbindStore();
   };
 }

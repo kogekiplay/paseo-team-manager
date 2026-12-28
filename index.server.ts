@@ -7,7 +7,7 @@ import { MacAccessibilityReader } from "./server/macos-ax-reader.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings, resolveDesktopQaDeciderPolicy } from "./shared/desktop-qa-settings.ts";
 import { WorkflowStore } from "./server/workflow-store.ts";
 import { homedir } from "node:os";
-import type { PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
+import type { AgentToolDefinition, PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { resolveSessionIdentity, readLabelValue, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, METADATA_KEYS, LABEL_KEYS } from "./shared/settings.ts";
@@ -82,8 +82,16 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     ),
   });
   const getProtectedAgentIds = () => new Set([...getDesktopProtectedAgentIds(), ...swarmRuntime.getAllProtectedAgentIds()]);
-  const boardTool = createSwarmBoardTool(swarmRuntime);
-  const planTool = createSwarmPlanTool(swarmRuntime);
+  const observePaseo = (paseo: HostPaseoApi) => swarmRuntime.observePaseo(paseo);
+  const unsubscribeReady = cache.subscribeReady(() => swarmRuntime.onSettingsReady());
+  function observeTool(tool: AgentToolDefinition): AgentToolDefinition {
+    return { ...tool, execute(input, context) {
+      observePaseo(context.paseo);
+      return tool.execute(input, context);
+    } };
+  }
+  const boardTool = observeTool(createSwarmBoardTool(swarmRuntime));
+  const planTool = observeTool(createSwarmPlanTool(swarmRuntime));
   const swarmTools = [boardTool, planTool];
   const trackingSwarm = () => isReady() && cache.getSettings().enabled && (
     resolveSwarmModeState(cache.getSettings().swarmMode).active ||
@@ -122,8 +130,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   };
   const desktopTool = () => {
     const lock = coordinator();
-    if (lock) return desktopQaTool ??= createDesktopQaLockTool(cache.getSettings, homeDir, lock, cache.getStatus,
-      id => runtime.configGeneration.get(id)?.generation ?? 0);
+    if (lock) return desktopQaTool ??= observeTool(createDesktopQaLockTool(cache.getSettings, homeDir, lock, cache.getStatus,
+      id => runtime.configGeneration.get(id)?.generation ?? 0));
   };
   let syncRevision = 0;
   function modelAuthorization(settings: ReturnType<typeof cache.getSettings>) {
@@ -134,6 +142,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   }
   const unsubscribeSettings = cache.subscribe((next, prev) => {
     emptyRoots.clear();
+    swarmRuntime.ensureStartupPermissionRecovery();
     rpcServices.invalidate("settings");
     void swarmRuntime.onSettingsChanged(next, prev).catch(() => {});
     const modelChanged = modelAuthorization(next) !== modelAuthorization(prev);
@@ -145,12 +154,12 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     } else if (!next.autoArchiveStaleSubagents) cancelAutoArchive();
   });
   const rosterHistory = createRosterHistory();
-  const rosterTool = createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator, undefined, isReady, swarmRuntime);
-  const updateMemberModelTool = createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache);
+  const rosterTool = observeTool(createRosterTool(effectiveSettings, homeDir, catalogCache, rosterHistory, coordinator, undefined, isReady, swarmRuntime));
+  const updateMemberModelTool = observeTool(createUpdateMemberModelTool(cache.getSettings, homeDir, catalogCache));
   const commanderTools = [rosterTool, updateMemberModelTool];
   const titleTurns = new SessionTitleTurns();
   const titleSettingsStatus = () => disposed ? "invalid" : cache.getStatus();
-  const renameTool = createRenameSessionTool(cache.getSettings, homeDir, sessionTitleWriter, titleSettingsStatus, titleTurns);
+  const renameTool = observeTool(createRenameSessionTool(cache.getSettings, homeDir, sessionTitleWriter, titleSettingsStatus, titleTurns));
   function scheduleAutoArchive(paseo: HostPaseoApi, commanderId: string, openingCommander?: PluginHookRequests["agent.open.before"]) {
     const generation = runtime.configGeneration.get(commanderId);
     void cache.waitReady().then(async () => {
@@ -175,6 +184,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     }).catch(() => {}); // Cleanup must never delay or fail a lifecycle hook.
   }
   const removeCreateHook = server.addHook("agent.create.before", async ({ request }, context) => {
+    observePaseo(context.paseo);
     const marked = hasSwarmMarkers(request);
     try {
       await cache.waitReady();
@@ -197,6 +207,10 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     }
   });
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }, context) => {
+    if (!disposed && request.purpose !== "history" && !request.background) {
+      swarmRuntime.onAgentLifecycleOpened(context.paseo, request.agentId, request.labels, request.metadata);
+    }
+    observePaseo(context.paseo);
     const guarded = request.reason === "create" && (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined ||
       request.metadata?.[SWARM_METADATA_KEYS.createNonce] !== undefined);
     const previous = runtime.opened.get(request.agentId);
@@ -358,6 +372,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       driftCurrent ? { driftedSubagents, swarmMode: openSwarm } : []);
   });
   async function onAgentEnded(paseo: HostPaseoApi, agent: PluginHookAgent & { openSeq?: number }, archived = false) {
+    observePaseo(paseo);
     const agentId = agent.id;
     const opened = runtime.opened.get(agentId);
     const nonce = parseSwarmAgentMarkers(null, agent.metadata).createNonce;
@@ -437,10 +452,12 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   }
   const lifecycleHooks = [
     server.addHook("agent.create.after", async ({ agent }, context) => {
+      observePaseo(context.paseo);
       rpcServices.invalidate("directory");
       if (trackingSwarm() && !agent.background) void swarmRuntime.onAgentCreated(context.paseo, agent).catch(() => {});
     }),
     server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
+      observePaseo(context.paseo);
       if (agent.background || disposed) return;
       pendingWakeups.delete(agent.id);
       rpcServices.invalidate("directory");
@@ -458,6 +475,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       else earlyTurns.set(agent.id, turnId);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
+      observePaseo(context.paseo);
       titleTurns.end(agent.id, turnId);
       if (earlyTurns.get(agent.id) === turnId) earlyTurns.delete(agent.id);
       // Fence a failed/canceled delivery before releasing any Desktop QA waiter.
@@ -473,6 +491,18 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       void turnCommander(context.paseo, agent).then(rootId => {
         if (rootId && !disposed) scheduleAutoArchive(context.paseo, rootId);
       }).catch(() => {});
+    }),
+    server.addHook("agent.permission.before", async ({ agent, request }, context) => {
+      observePaseo(context.paseo);
+      if (agent.background || disposed || !isReady() || !cache.getSettings().enabled) return;
+      void swarmRuntime.onAgentPermissionRequested(context.paseo, agent, request).catch(() => {});
+      rpcServices.invalidate("directory");
+    }),
+    server.addHook("agent.permission.after", async ({ agent, requestId, resolution }, context) => {
+      observePaseo(context.paseo);
+      if (agent.background || disposed) return;
+      void swarmRuntime.onAgentPermissionResolved(context.paseo, agent, requestId, resolution).catch(() => {});
+      rpcServices.invalidate("directory");
     }),
     server.addHook("agent.close.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent)),
     server.addHook("agent.archive.after", async ({ agent }, context) => onAgentEnded(context.paseo, agent, true)),
@@ -497,6 +527,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       Promise.resolve().then(removeCreateHook),
       Promise.resolve().then(removeOpenHook),
       ...lifecycleHooks.map((remove) => Promise.resolve().then(remove)),
+      Promise.resolve().then(unsubscribeReady),
       Promise.resolve().then(unsubscribeSettings),
       cache.dispose(),
       Promise.resolve().then(() => catalogCache.dispose()),

@@ -53,14 +53,23 @@ async function until(check: () => boolean) {
   assert.ok(check());
 }
 
-async function fixture(t: TestContext, faults: { missingDirectory?: boolean; revokeBeforeOpen?: boolean; onSend?: () => Promise<void>; startDuringSend?: boolean; skipTools?: boolean; refuseTaskId?: string } = {}) {
+async function fixture(t: TestContext, faults: {
+  missingDirectory?: boolean; revokeBeforeOpen?: boolean; onSend?: () => Promise<void>; startDuringSend?: boolean;
+  skipTools?: boolean; refuseTaskId?: string; crossProvider?: boolean; permissionReconcileMs?: number;
+} = {}) {
   const directory = await mkdtemp(join(tmpdir(), "team-v019-"));
   const main = join(directory, "main");
   const tree = join(directory, "tree");
   await mkdir(main);
+  const { crossProvider } = faults;
+  const full = { id: "full-access", label: "Full access", isUnattended: true };
+  const targetModes = crossProvider ? [{ id: "auto", label: "Default", isUnattended: false }, full] : modes;
+  const targetModeId = crossProvider ? full.id : "plan";
   const root = {
-    id: "root", workspaceId: "main", cwd: main, status: "idle" as const, provider: "codex", model: "main",
-    availableModes: modes, currentModeId: "plan", options: { auto_accept: false },
+    id: "root", workspaceId: "main", cwd: main, status: "idle" as const,
+    provider: crossProvider ? "antigravity" : "codex", model: "main",
+    availableModes: crossProvider ? [full] : modes, currentModeId: targetModeId,
+    options: crossProvider ? {} : { auto_accept: false },
   };
   type Row = Omit<typeof root, "status"> & SwarmCaller & { status: string };
   const rows = new Map<string, Row>([[root.id, root]]);
@@ -76,16 +85,18 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
   };
   const desktop = new Set<string>();
   const sends: { id: string; text: string; options: { messageId: string; sourceAgentId: string } }[] = [];
+  const withdrawals: { id: string; messageId: string; timeout: number }[] = [];
   const opens: boolean[] = [];
   const failures: unknown[] = [];
   const creates: Create[] = [];
   const options: SwarmRuntimeServiceOptions = {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
+    permissionReconcileMs: faults.permissionReconcileMs,
     getDesktopProtectedAgentIds: () => desktop,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
     catalogCache: { ensureFreshDetailed: async () => ({
       fresh: true, version: "catalog", providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
-        enabled: true, defaultModeId: "plan", modes, controls: [],
+        enabled: true, defaultModeId: targetModes[0].id, modes: targetModes, controls: [],
         models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }] }],
     }) },
   };
@@ -105,7 +116,13 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
     return {
       address: { serverId, agentId: id },
       async refresh() { return rows.has(id) ? { agent: rows.get(id) } : null; },
-      queue: { list: async () => ({ held: false, items: [] }) },
+      queue: {
+        list: async () => ({ held: false, items: [] }),
+        async withdraw(messageId: string, { timeout }: { timeout: number }) {
+          withdrawals.push({ id, messageId, timeout });
+          return { withdrawn: true, item: { id: messageId } };
+        },
+      },
       timeline: { refetch: async () => {
         if (store.isRootLockHeld()) failures.push("timeline under lock");
         return { agentId: id, projection: "canonical", entries: timeline.get(id) ?? [] };
@@ -139,16 +156,18 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
           throw Object.assign(new Error("rejected"), { code: "AGENT_CREATE_REJECTED" });
         }
         try {
-          const providerOptions = { auto_accept: false };
+          const providerOptions = crossProvider ? undefined : { auto_accept: false };
           assert.deepEqual(input.config?.options, providerOptions);
-          const config = { provider: "codex", model: root.model, modeId: "plan", cwd,
+          assert.equal(input.config?.modeId, targetModeId);
+          const config = { provider: "codex", model: root.model, modeId: targetModeId, cwd,
             providerOptions, featureValues: { ...providerOptions } };
           const request = { workspaceId: id, metadata: input.metadata, config };
           assert.ok(request.metadata?.[SWARM_LAUNCH_DIGEST_KEY]);
           assert.ok(request.metadata?.[SWARM_METADATA_KEYS.createNonce]);
           for (const patch of [{ cwd: cwd + "/other" }, { toolPolicy: {} }, { provider: "other" },
             { thinkingOptionId: "higher" }, { featureValues: { auto_accept: true } },
-            { featureValues: { ...providerOptions, extra: false } }, { providerOptions: {} }]) {
+            { featureValues: { ...providerOptions, extra: false } }, { providerOptions: crossProvider ? { auto_accept: true } : {} },
+            { modeId: "auto" }]) {
             await assert.rejects(runtime.authorizeCreateBefore(paseo, { ...request, config: { ...config, ...patch } } as typeof request));
           }
           await assert.rejects(runtime.authorizeCreateBefore(paseo, { ...request, env: { EXTRA: "x" } }));
@@ -163,7 +182,7 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
           const parent = rows.get(String(input.parent))!;
           assert.ok(parent);
           const opening: Parameters<typeof applyAgentOpenBefore>[0] = {
-            agentId: input.agentId!, workspaceId: id, cwd, provider: root.provider, purpose: "interactive", reason: "create",
+            agentId: input.agentId!, workspaceId: id, cwd, provider: config.provider, purpose: "interactive", reason: "create",
             title: input.title ?? null, background: false, metadata: input.metadata ?? {},
             labels: { ...input.labels, [PARENT_AGENT_ID_LABEL]: parent.id }, tools: [], env: {}, mcpServers: {},
             capabilities: { tools: !faults.skipTools, appendSystemPrompt: true, disabledTools: [], mcpServers: true },
@@ -184,6 +203,7 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
             if (attached?.tools.includes(boardTool)) assert.ok(await authorization.recordTools?.());
           }
           const row = { ...root, id: opening.agentId, cwd, workspaceId: id, parentAgentId: parent.id,
+            provider: config.provider, currentModeId: config.modeId, availableModes: targetModes,
             labels: opening.labels, metadata: opening.metadata };
           assert.equal(state().reservations.find(ticket => ticket.createNonce === input.metadata?.[SWARM_METADATA_KEYS.createNonce])!.status, "reserved");
           rows.set(row.id, row);
@@ -200,8 +220,13 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
     hosts: { list: async () => ({ self: { serverId } }) },
     providers: {
       waitForReady: async ({ cwd }: { cwd: string }) => ({ cwd,
-        entries: [{ provider: "codex", status: "ready", modes, models: [{ id: root.model }] }] }),
-      listControls: async () => ({ provider: "codex", options: root.options, controls: [] }),
+        entries: [
+          { provider: "codex", status: "ready", modes: targetModes, models: [{ id: root.model }] },
+          ...(crossProvider ? [{ provider: root.provider, status: "ready", modes: root.availableModes }] : []),
+        ] }),
+      listControls: async ({ provider }: { provider: string }) => ({
+        provider: provider.split("/")[0], options: root.options, controls: [],
+      }),
     },
     workspaces: { ref: workspace },
     agents: { ref, list: async () => ({ entries: Array.from(rows.values(), agent => ({ agent })), pageInfo: { nextCursor: null } }) },
@@ -215,7 +240,7 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
     action: "post", operationId: "post-" + body, expectedVersion: state().board.revision, messageKind, body, toTaskId,
   });
   return {
-    root, rows, main, tree, settings, state, creates, failures, opens, updates, sends, paseo, desktop, timeline,
+    root, rows, main, tree, settings, state, creates, failures, opens, updates, sends, withdrawals, paseo, desktop, timeline,
     get runtime() { return runtime; }, get store() { return store; }, open, board, plan, agent, post,
     async restart() {
       await runtime.dispose();
@@ -223,6 +248,807 @@ async function fixture(t: TestContext, faults: { missingDirectory?: boolean; rev
       runtime = new SwarmRuntimeService({ ...options, store });
     },
   };
+}
+
+test("Antigravity full access reaches the Codex SDK create, open and first queued handoff", async t => {
+  const f = await fixture(t, { crossProvider: true });
+  await f.plan([task("api")]);
+  assert.equal(f.root.provider, "antigravity");
+  assert.deepEqual(f.creates.map(input => input.config), [{ provider: "codex/main", modeId: "full-access" }]);
+  assert.deepEqual(f.failures, []);
+  assert.deepEqual(f.opens, [true]);
+  assert.equal(f.state().dispatchJobs![0].phase, "queued");
+  assert.deepEqual(f.sends.map(item => item.id), [f.agent("api").id]);
+});
+
+test("a pre-claim permission alerts the parent with peer wakes off and clears Watchdog on resolution", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode = { ...f.settings.swarmMode, peerWake: false };
+  await f.plan([task("api")]);
+  const child = f.agent("api");
+  const request = { id: "request-A", kind: "tool", name: "team_swarm_board", provider: "codex" } as const;
+  Object.assign(child, { pendingPermissions: [request] });
+  const notify = () => f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+  const watchdogUpdates = () => f.updates.filter(item => item.reason === "watchdog").length;
+  const initial = watchdogUpdates();
+  await Promise.all([notify(), notify()]);
+  assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id]);
+  assert.equal(f.state().permissionDeliveries?.length, 1);
+  await until(() => watchdogUpdates() > initial);
+  const read = () => f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+  const before = await read();
+  assert.partialDeepStrictEqual(before?.watchdog.warnings[0], {
+    kind: "awaiting_permission", agentId: child.id, taskId: "api",
+  });
+  assert.partialDeepStrictEqual(f.state().board.tasks[0], { status: "pending", ownerAgentId: null });
+  const waiting = watchdogUpdates();
+  Object.assign(child, { pendingPermissions: [] });
+  await f.runtime.onAgentPermissionResolved(f.paseo, child, request.id, { behavior: "deny" });
+  await until(() => watchdogUpdates() > waiting);
+  assert.deepEqual((await read())?.watchdog.warnings, []);
+  assert.deepEqual(f.state().permissionDeliveries, []);
+  await notify();
+  assert.equal(f.sends.length, 2);
+});
+
+test("a cold permission hook can validate the persisted ticket before the first directory scan", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const { id, parentAgentId, metadata } = f.agent("api");
+  const agent = { id, parentAgentId, metadata };
+  const request = { id: "before-scan", kind: "tool", name: "board", provider: "codex" } as const;
+  Object.assign(f.agent("api"), { pendingPermissions: [request] });
+  await f.restart();
+  assert.equal(f.store.listLoadedRoots().length, 0);
+  await f.runtime.onAgentPermissionRequested(f.paseo, agent, request);
+  assert.deepEqual(f.sends.map(send => send.id), [id, f.root.id]);
+  assert.equal(f.state().permissionDeliveries?.length, 1);
+  await f.restart();
+  await f.runtime.onAgentPermissionRequested(f.paseo, agent, request);
+  assert.equal(f.sends.length, 2);
+  await f.runtime.onAgentPermissionResolved(f.paseo, agent, request.id, { behavior: "deny" });
+  assert.deepEqual(f.state().permissionDeliveries, []);
+});
+
+for (const reason of ["close", "archive"]) {
+  test("a cold " + reason + " hook withdraws persisted approvals before startup discovery", async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    const request = { id: "before-close", kind: "tool", name: "board", provider: "codex" } as const;
+    Object.assign(child, { pendingPermissions: [request] });
+    await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+    const { messageId } = f.sends[1].options;
+    await f.restart();
+    await f.runtime.onAgentEnded(f.paseo, child, reason === "archive");
+    await f.runtime.flush();
+    assert.deepEqual(f.withdrawals, [{ id: f.root.id, messageId, timeout: 2_000 }]);
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal(f.state().reservations[0].status, "released");
+  });
+}
+
+test("a cold Root close withdraws every bound child and orphaned receipt from disk", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api"), task("worker")]);
+  const messages: string[] = [];
+  for (const taskId of ["api", "worker"]) {
+    const child = f.agent(taskId);
+    const request = { id: "request-" + taskId, kind: "tool", name: "board", provider: "codex" } as const;
+    Object.assign(child, { pendingPermissions: [request] });
+    await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+    messages.push(f.sends.at(-1)!.options.messageId);
+  }
+  const orphan = { digest: "0".repeat(64), recipientId: "former-lead", status: "settled" as const };
+  assert.ok((await f.store.mutateRoot(serverId, f.root.id, state => ({
+    permissionDeliveries: [...state.permissionDeliveries!, orphan],
+  }))).ok);
+  await f.restart();
+  assert.equal(f.store.listLoadedRoots().length, 0);
+  await f.runtime.onAgentEnded(f.paseo, f.root);
+  await f.runtime.flush();
+  assert.deepEqual(f.withdrawals.filter(item => item.id === f.root.id).map(item => item.messageId).sort(), messages.sort());
+  assert.deepEqual(f.withdrawals.find(item => item.id === "former-lead"),
+    { id: "former-lead", messageId: "00000000-0000-8000-8000-000000000000", timeout: 2_000 });
+  assert.deepEqual(f.state().permissionDeliveries?.map(item => [item.recipientId, item.status]),
+    [[f.root.id, "standby"], [f.root.id, "standby"]]);
+});
+
+async function planHelper(f: Fixture) {
+  await f.plan([{ ...task("lead"), allowLeadSpawn: true }]);
+  const lead = f.agent("lead");
+  await f.board({ action: "claim", taskId: "lead", operationId: "take", expectedVersion: 1 }, lead);
+  await f.board({ action: "update", status: "in_progress", taskId: "lead", operationId: "start", expectedVersion: 2 }, lead);
+  success(await f.runtime.planDispatch(f.paseo, lead, { operationId: "delegate", tasks: [task("helper")] }));
+  return { lead, helper: f.agent("helper") };
+}
+
+test("opening and ending 1,000 non-Root sessions leaves no permission checks or closure fences", async t => {
+  const f = await fixture(t);
+  const permissions = f.runtime["permissions"];
+  for (let index = 0; index < 1_000; index++) {
+    const role = ["lead", "helper", "ordinary"][index % 3];
+    const id = role + "-" + index;
+    const parentAgentId = role === "helper" ? "lead-" + (index - 1) : role === "lead" ? f.root.id : null;
+    const labels = parentAgentId ? { [PARENT_AGENT_ID_LABEL]: parentAgentId } : undefined;
+    f.runtime.onAgentLifecycleOpened(f.paseo, id, labels, {});
+    await f.runtime.onAgentEnded(f.paseo, { id, labels, parentAgentId }, index % 2 === 0);
+  }
+  assert.equal(permissions["activeRootChecks"].size, 0);
+  assert.equal(permissions["closedRoots"].size, 0);
+  assert.equal(f.runtime["permissionChecks"].size, 0);
+});
+
+for (const inFlight of [true, false]) {
+  test("ending only the Lead retracts the Helper alert and pins the original recipient, inFlight=" + inFlight, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let block = false;
+    const f = await fixture(t, { onSend: () => block ? gate : Promise.resolve() });
+    const { lead, helper } = await planHelper(f);
+    await f.runtime.flush();
+    const request = { id: "helper-pending", kind: "tool", name: "board", provider: "codex" } as const;
+    Object.assign(helper, { pendingPermissions: [request] });
+    const queued = new Set<string>();
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id !== lead.id) return handle;
+      const send = handle.send.bind(handle);
+      const withdraw = handle.queue.withdraw.bind(handle.queue);
+      Object.assign(handle, { async send(...args: Parameters<typeof send>) {
+        const receipt = await send(...args);
+        queued.add(args[1]!.messageId!);
+        return receipt;
+      } });
+      Object.assign(handle.queue, { async withdraw(...args: Parameters<typeof withdraw>) {
+        if (!queued.delete(args[0])) return { withdrawn: false, reason: "not_found" };
+        return withdraw(...args);
+      } });
+      return handle;
+    });
+    const statuses: string[] = [];
+    t.after(f.store.subscribe(() => {
+      const record = f.state().permissionDeliveries?.[0];
+      if (record) statuses.push(record.status);
+    }));
+    const messages = () => f.sends.filter(item => item.text.includes("helper-pending"));
+    block = inFlight;
+    const sending = f.runtime.onAgentPermissionRequested(f.paseo, helper, request);
+    try {
+      await until(() => messages().length === 1);
+      if (!inFlight) await sending;
+      assert.equal(f.state().permissionDeliveries?.[0].status, inFlight ? "pending" : "settled");
+      assert.equal(queued.size, inFlight ? 0 : 1);
+      lead.status = inFlight ? "archived" : "closed";
+      await f.runtime.onAgentEnded(f.paseo, lead, inFlight);
+      assert.equal(f.runtime["permissions"].count(serverId, helper.id), 0);
+      assert.equal(f.state().permissionDeliveries?.[0].status, inFlight ? "unacked" : "standby");
+      assert.equal(f.withdrawals.length, inFlight ? 0 : 1);
+    } finally {
+      release();
+    }
+    await sending;
+    const { messageId } = messages()[0].options;
+    for (let pass = 0; pass < 3; pass++) {
+      await f.runtime["schedulePermissionRecovery"]({ paseo: f.paseo }, f.state());
+      assert.equal(queued.size, 0);
+      assert.partialDeepStrictEqual(f.state().permissionDeliveries, [{ status: "standby", recipientId: lead.id }]);
+    }
+    assert.equal(statuses.includes("settled"), !inFlight);
+    assert.deepEqual(f.withdrawals, [{ id: lead.id, messageId, timeout: 2_000 }]);
+    assert.deepEqual(messages().map(item => item.id), [lead.id]);
+    if (inFlight) {
+      lead.status = "idle";
+      await f.runtime.onAgentOpened(f.paseo, lead);
+      t.mock.timers.tick(2_000);
+      await until(() => f.state().permissionDeliveries?.[0].status === "settled");
+      assert.deepEqual(messages().map(item => [item.id, item.options.messageId]), [[lead.id, messageId], [lead.id, messageId]]);
+    }
+    Object.assign(helper, { pendingPermissions: [] });
+    await f.runtime.onAgentPermissionResolved(f.paseo, helper, request.id, { behavior: "deny" });
+    await f.runtime.flush();
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal(queued.size, 0);
+  });
+}
+
+for (const restart of [false, true]) {
+  test("a Root reopening after a Lead withdrawal keeps the original Helper route, restart=" + restart, async t => {
+    const f = await fixture(t);
+    const { lead, helper } = await planHelper(f);
+    const request = { id: "helper-approval", kind: "tool", name: "board", provider: "codex" } as const;
+    Object.assign(helper, { pendingPermissions: [request] });
+    const notify = () => f.runtime.onAgentPermissionRequested(f.paseo, helper, request);
+    await notify();
+    const { messageId } = f.sends.at(-1)!.options;
+    const recipients = () => f.sends.filter(item => item.options.messageId === messageId).map(item => item.id);
+    assert.deepEqual(recipients(), [lead.id]);
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    let blocked = restart;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === lead.id && blocked) Object.assign(handle.queue, {
+        withdraw: async () => { throw new Error("Host read timeout"); },
+        list: async () => ({ items: [{ id: messageId }] }),
+      });
+      return handle;
+    });
+    Object.assign(f.root, { status: "closed" });
+    await f.runtime.onAgentEnded(f.paseo, f.root);
+    await f.runtime.flush();
+    if (restart) {
+      assert.equal(f.state().permissionDeliveries?.[0].status, "retract");
+      await f.restart();
+      blocked = false;
+      f.runtime.observePaseo(f.paseo);
+      await f.runtime.flush();
+    }
+    assert.deepEqual(f.withdrawals, [{ id: lead.id, messageId, timeout: 2_000 }]);
+    assert.partialDeepStrictEqual(f.state().permissionDeliveries, [{ recipientId: lead.id, status: "standby" }]);
+    lead.status = "closed";
+    Object.assign(f.root, { status: "idle" });
+    f.runtime.onAgentLifecycleOpened(f.paseo, f.root.id);
+    await f.runtime.onAgentOpened(f.paseo, f.root);
+    await notify();
+    await f.runtime.flush();
+    assert.deepEqual(recipients(), [lead.id]);
+    assert.equal(f.state().permissionDeliveries?.[0].status, "standby");
+    Object.assign(helper, { pendingPermissions: [] });
+    await f.runtime.onAgentPermissionResolved(f.paseo, helper, request.id, { behavior: "allow" });
+    await f.runtime.flush();
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal(f.withdrawals.length, 1);
+  });
+}
+
+test("Watchdog retries a cold Root read and retracts both Lead and Root alerts after an offline close", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t, { permissionReconcileMs: 500 });
+  const { lead, helper } = await planHelper(f);
+  const queued = new Map<string, string>();
+  for (const agent of [lead, helper]) {
+    const request = { id: "cold-" + agent.id, kind: "tool", name: "board", provider: "codex" } as const;
+    Object.assign(agent, { pendingPermissions: [request] });
+    await f.runtime.onAgentPermissionRequested(f.paseo, agent, request);
+    const send = f.sends.at(-1)!;
+    queued.set(send.id, send.options.messageId);
+  }
+  await f.runtime.flush();
+  const receipts = f.state().permissionDeliveries!;
+  assert.deepEqual(receipts.map(item => [item.recipientId, item.status]), [[f.root.id, "settled"], [lead.id, "settled"]]);
+  const expected = Array.from(queued, ([id, messageId]) => ({ id, messageId, timeout: 2_000 }));
+  await f.restart();
+  Object.assign(f.root, { status: "closed" });
+  const original = f.paseo.agents.ref.bind(f.paseo.agents);
+  let unavailable = true;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = original(id);
+    if (id === f.root.id && unavailable) Object.assign(handle, {
+      refresh: async () => { throw new Error("Host read stopped"); },
+    });
+    const withdraw = handle.queue.withdraw.bind(handle.queue);
+    Object.assign(handle.queue, {
+      async withdraw(...args: Parameters<typeof withdraw>) {
+        if (queued.get(id) !== args[0]) throw new Error("unexpected UUID");
+        queued.delete(id);
+        return withdraw(...args);
+      },
+    });
+    return handle;
+  });
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  assert.deepEqual(f.state().permissionDeliveries, receipts);
+  assert.deepEqual(f.withdrawals, []);
+  assert.equal(f.runtime["permissionChecks"].size, 1);
+  unavailable = false;
+  t.mock.timers.tick(500);
+  await f.runtime.flush();
+  assert.deepEqual(f.withdrawals, expected);
+  assert.equal(queued.size, 0);
+  assert.deepEqual(f.state().permissionDeliveries, receipts.map(item => ({ ...item, status: "standby" })));
+  assert.equal(f.runtime["permissions"].count(serverId, helper.id), 0);
+  assert.equal(f.runtime["permissions"].count(serverId, lead.id), 0);
+});
+
+async function exhaustStartupRetries(t: TestContext, f: Fixture) {
+  const scans = t.mock.method(f.store, "listPermissionRoots");
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  for (const delay of [2_000, 10_000, 30_000]) {
+    t.mock.timers.tick(delay);
+    await f.runtime.flush();
+  }
+  assert.equal(scans.mock.callCount(), 4);
+  assert.equal(f.runtime["startupRetry"], undefined);
+  assert.equal(f.runtime["pendingPermissionRecovery"].size, 1);
+  assert.equal(f.runtime["permissionChecks"].size, 1);
+  assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), Date.now() + 18_000);
+}
+
+for (const status of ["active", "draining"]) {
+  test("Watchdog discovers a host-only approval after all four cold Root reads fail, " + status, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const f = await fixture(t, { permissionReconcileMs: 60_000 });
+    await f.plan([task("api")]);
+    if (status === "draining") await disableSwarm(f);
+    const child = f.agent("api");
+    Object.assign(child, { pendingPermissions: [{ id: "host-only", kind: "tool", provider: "codex" }] });
+    await f.restart();
+    const original = f.paseo.agents.ref.bind(f.paseo.agents);
+    let failed = 0;
+    const refs = t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = original(id);
+      if (id === f.root.id) Object.assign(handle, { refresh: async () => {
+        failed++;
+        throw new Error("Host read stopped");
+      } });
+      return handle;
+    });
+    await exhaustStartupRetries(t, f);
+    assert.equal(failed, 4);
+    assert.equal(f.runtime["permissions"].hasPending(f.state()), false);
+    assert.equal(f.runtime["permissions"]["bindings"].size, 0);
+    assert.equal(f.sends.length, 1);
+    refs.mock.restore();
+    t.mock.timers.tick(18_000);
+    await f.runtime.flush();
+    assert.equal(f.runtime["pendingPermissionRecovery"].size, 0);
+    assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id]);
+    assert.match(f.sends[1].text, /host-only/);
+    assert.equal(f.state().permissionDeliveries?.[0].status, "settled");
+    Object.assign(child, { pendingPermissions: [] });
+    t.mock.timers.tick(60_000);
+    await f.runtime.flush();
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal(f.runtime["permissionChecks"].size, 0);
+    assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), null);
+  });
+}
+
+for (const failure of ["discovery", "isLocal"]) {
+  test("completed cleanup outlives all cold retries and skips the Root read, outage=" + failure, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const f = await fixture(t, { permissionReconcileMs: 60_000 });
+    success(await f.store.getOrCreateRun(serverId, f.root.id, "cold"));
+    success(await f.store.markDraining(serverId, f.root.id));
+    success(await f.store.completeRun(serverId, f.root.id));
+    const record = { digest: "0".repeat(64), recipientId: "old-lead", status: "unacked" as const };
+    success(await f.store.saveState(f.state(), { permissionDeliveries: [record] }));
+    await f.restart();
+    let calls = 0;
+    const hosts = t.mock.method(f.paseo.hosts, "list", async () => {
+      calls++;
+      if (failure === "discovery" || calls % 2 === 0) throw new Error("host unavailable");
+      return { self: { serverId } };
+    });
+    const original = f.paseo.agents.ref.bind(f.paseo.agents);
+    let rootReads = 0;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = original(id);
+      if (id === f.root.id) Object.assign(handle, { refresh: async () => {
+        rootReads++;
+        throw new Error("closed Root cannot refresh");
+      } });
+      return handle;
+    });
+    await exhaustStartupRetries(t, f);
+    assert.equal(calls, failure === "discovery" ? 4 : 8);
+    assert.deepEqual(f.state().permissionDeliveries, [record]);
+    assert.deepEqual(f.withdrawals, []);
+    hosts.mock.restore();
+    t.mock.timers.tick(18_000);
+    await f.runtime.flush();
+    assert.equal(rootReads, 0);
+    assert.deepEqual(f.withdrawals, [{ id: "old-lead", messageId: "00000000-0000-8000-8000-000000000000", timeout: 2_000 }]);
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal(f.runtime["permissions"]["withdrawals"].size, 0);
+    assert.equal(f.runtime["pendingPermissionRecovery"].size, 0);
+    assert.equal(f.runtime["permissionChecks"].size, 0);
+    assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), null);
+    assert.deepEqual(f.runtime["watchdog"].listSummaries(), []);
+    t.mock.timers.tick(120_000);
+    await f.runtime.flush();
+    assert.equal(f.withdrawals.length, 1);
+  });
+}
+
+async function setTeamEnabled(f: Fixture, enabled: boolean) {
+  const previous = { ...f.settings };
+  f.settings.enabled = enabled;
+  await f.runtime.onSettingsChanged(f.settings, previous);
+  await f.runtime.flush();
+}
+
+test("team disable pauses standby and new approvals, then re-enabling resumes both without a board read", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t, { permissionReconcileMs: 500 });
+  await f.plan([task("api")]);
+  const child = f.agent("api");
+  const request = { id: "paused", kind: "tool", name: "board", provider: "codex" } as const;
+  Object.assign(child, { pendingPermissions: [request] });
+  await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  await f.runtime.onAgentEnded(f.paseo, f.root);
+  const standby = f.state().permissionDeliveries![0];
+  assert.equal(standby.status, "standby");
+  await setTeamEnabled(f, false);
+  f.runtime.onAgentLifecycleOpened(f.paseo, f.root.id);
+  const next = { ...request, id: "while-off" };
+  Object.assign(child, { pendingPermissions: [request, next] });
+  await f.runtime.onAgentPermissionRequested(f.paseo, child, next);
+  await f.runtime["schedulePermissionRecovery"]({ paseo: f.paseo }, f.state());
+  t.mock.timers.tick(60_000);
+  await f.runtime.flush();
+  assert.equal(f.runtime["permissionChecks"].size, 0);
+  assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), null);
+  assert.deepEqual(f.state().permissionDeliveries, [standby]);
+  assert.equal(f.sends.length, 2);
+  await setTeamEnabled(f, true);
+  assert.equal(f.state().board.status, "draining");
+  assert.deepEqual(f.state().permissionDeliveries?.map(item => item.status), ["settled", "settled"]);
+  assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id, f.root.id, f.root.id]);
+  assert.equal(f.sends.filter(item => item.options.messageId === f.sends[1].options.messageId).length, 2);
+  assert.equal(f.runtime["permissionChecks"].size, 1);
+});
+
+for (const status of ["unacked", "retract"] as const) {
+  test("team disable keeps cleanup running and stops Watchdog after " + status, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const f = await fixture(t, { permissionReconcileMs: 500 });
+    await f.plan([task("api")]);
+    await f.runtime.flush();
+    const child = f.agent("api");
+    Object.assign(child, { pendingPermissions: [{ id: "held", kind: "tool", provider: "codex" }] });
+    const record = { digest: "a".repeat(64), recipientId: f.root.id, status };
+    success(await f.store.saveState(f.state(), { permissionDeliveries: [record] }));
+    await setTeamEnabled(f, false);
+    assert.equal(f.runtime["permissionChecks"].size, 1);
+    t.mock.timers.tick(500);
+    await f.runtime.flush();
+    assert.equal(f.withdrawals.length, 1);
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal(f.runtime["permissionChecks"].size, 0);
+    assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), null);
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+test("disabling only Swarm still forwards fresh approvals during draining", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  await disableSwarm(f);
+  assert.ok(f.settings.enabled);
+  const child = f.agent("api");
+  const request = { id: "draining-new", kind: "tool", name: "board", provider: "codex" } as const;
+  Object.assign(child, { pendingPermissions: [request] });
+  await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+  assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id]);
+  assert.match(f.sends[1].text, /draining-new/);
+  assert.equal(f.state().permissionDeliveries?.[0].status, "settled");
+});
+
+test("startup retries a transient snapshot scan once without new host events", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const child = f.agent("api");
+  Object.assign(child, { pendingPermissions: [{ id: "startup-retry", kind: "tool", provider: "codex" }] });
+  await f.restart();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scan = f.store.listPermissionRoots.bind(f.store);
+  const scans = t.mock.method(f.store, "listPermissionRoots", scan);
+  scans.mock.mockImplementationOnce(async () => { throw new Error("temporarily unavailable"); });
+  f.runtime.observePaseo(f.paseo);
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  assert.equal(scans.mock.callCount(), 1);
+  assert.equal(f.sends.length, 1);
+  t.mock.timers.tick(2_000);
+  await f.runtime.flush();
+  assert.equal(scans.mock.callCount(), 2);
+  assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id]);
+  assert.equal(f.state().permissionDeliveries?.[0].status, "settled");
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  assert.equal(scans.mock.callCount(), 2);
+});
+
+test("a stalled permission send cannot hold board reconciliation or plugin disposal", { timeout: 5_000 }, async t => {
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  let stall = false;
+  const f = await fixture(t, { onSend: () => stall ? blocked : Promise.resolve() });
+  await f.plan([task("api")]);
+  const child = f.agent("api");
+  Object.assign(child, { pendingPermissions: [{ id: "slow-send", kind: "tool", provider: "codex" }] });
+  await f.restart();
+  stall = true;
+  const read = () => f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+  try {
+    const summary = await read();
+    assert.ok(summary?.watchdog.warnings.some(warning => warning.kind === "awaiting_permission"));
+    await until(() => f.sends.length === 2);
+    assert.ok(await read());
+    assert.equal(f.state().permissionDeliveries?.[0].status, "pending");
+    await f.runtime.dispose();
+  } finally {
+    release();
+  }
+  assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id]);
+});
+
+for (const delayed of [false, true]) {
+  test("an empty directory cannot narrow a pending full permission scan, delayed=" + delayed, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    Object.assign(child, { pendingPermissions: [{ id: "full-scan", kind: "tool", provider: "codex" }] });
+    await f.restart();
+    await f.store.ensureLoaded(serverId, f.root.id, { readOnly: true });
+    const schedule = (full: boolean) => f.runtime["schedulePermissionRecovery"](
+      full ? { paseo: f.paseo } : { paseo: f.paseo, context: { directory: new Map() } }, f.state());
+    const permissions = f.runtime["permissions"];
+    const recover = permissions.recover.bind(permissions);
+    const passes: string[] = [];
+    t.mock.method(permissions, "recover", (...args: Parameters<typeof recover>) => {
+      passes.push(args[2] ? "directory" : "full");
+      if (delayed && passes.length <= 4) void schedule(passes.length === 4);
+      return recover(...args);
+    });
+    if (delayed) {
+      await schedule(false);
+      assert.deepEqual(passes, Array(4).fill("directory"));
+      assert.equal(f.runtime["permissionRechecks"].size, 1);
+      t.mock.timers.tick(49);
+    } else {
+      void schedule(true);
+    }
+    await schedule(false);
+    t.mock.timers.tick(50);
+    await f.runtime.flush();
+    assert.deepEqual(passes, delayed ? ["directory", "directory", "directory", "directory", "full"] : ["full"]);
+    assert.equal(f.runtime["permissionRechecks"].size, 0);
+    assert.deepEqual(f.sends.map(item => item.id), [child.id, f.root.id]);
+    assert.match(f.sends[1].text, /full-scan/);
+    assert.equal(f.state().permissionDeliveries?.[0].status, "settled");
+  });
+}
+
+test("three overlapping board recoveries probe once, then recheck the latest pending permissions serially", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const child = f.agent("api");
+  Object.assign(child, { pendingPermissionsCount: 1, pendingPermissions: [] });
+  await f.restart();
+  let release!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const original = f.paseo.agents.ref.bind(f.paseo.agents);
+  let reads = 0;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = original(id);
+    if (id !== child.id) return handle;
+    const refresh = handle.refresh.bind(handle);
+    return Object.assign(handle, { async refresh() {
+      reads++;
+      if (reads !== 1) return refresh();
+      const snapshot = { agent: { ...child, pendingPermissions: [] } };
+      await waiting;
+      return snapshot;
+    } });
+  });
+  const read = () => f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+  try {
+    assert.ok(await read());
+    await until(() => reads === 1);
+    assert.ok(await read());
+    Object.assign(child, { pendingPermissions: [{ id: "merged-rerun", kind: "tool", provider: "codex" }] });
+    assert.ok(await read());
+    assert.equal(reads, 1);
+  } finally {
+    release();
+  }
+  await f.runtime.flush();
+  assert.equal(reads, 3); // First probe, one merged follow-up and the pre-send live check.
+  assert.equal(f.sends.length, 2);
+  assert.match(f.sends[1].text, /merged-rerun/);
+});
+
+for (const staleReads of [2, 4]) {
+  test("a new approval arriving during recovery pass " + staleReads + " schedules the next live probe", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    Object.assign(child, { pendingPermissionsCount: 1, pendingPermissions: [] });
+    await f.restart();
+    const original = f.paseo.agents.ref.bind(f.paseo.agents);
+    const gates = Array.from({ length: staleReads }, () => {
+      let release!: () => void;
+      const promise = new Promise<void>(resolve => { release = resolve; });
+      return { promise, release };
+    });
+    let probes = 0;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = original(id);
+      if (id !== child.id) return handle;
+      const refresh = handle.refresh.bind(handle);
+      return Object.assign(handle, { async refresh() {
+        const gate = gates[probes++];
+        if (!gate) return refresh();
+        const snapshot = { agent: { ...child, pendingPermissions: [] } };
+        await gate.promise;
+        return snapshot;
+      } });
+    });
+    const read = () => f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+    try {
+      assert.ok(await read());
+      for (const [index, gate] of gates.entries()) {
+        await until(() => probes === index + 1);
+        if (index === staleReads - 1) {
+          Object.assign(child, { pendingPermissions: [{ id: "after-empty-read", kind: "tool", provider: "codex" }] });
+        }
+        assert.ok(await read());
+        assert.equal(probes, index + 1);
+        gate.release();
+      }
+      await f.runtime.flush();
+      if (staleReads === 4) {
+        assert.equal(probes, 4);
+        t.mock.timers.tick(50);
+        await f.runtime.flush();
+      }
+      assert.equal(probes, staleReads + 2); // Discovery and a final live check just before send.
+      assert.equal(f.sends.length, 2);
+      assert.match(f.sends[1].text, /after-empty-read/);
+      assert.equal(f.state().permissionDeliveries?.[0].status, "settled");
+    } finally {
+      for (const gate of gates) gate.release();
+    }
+  });
+}
+
+for (const draining of [false, true]) {
+  for (const missing of [false, true]) {
+    const event = missing ? "a deleted child" : "a lost resolution";
+    test("Watchdog alone clears " + event + " and stops polling, draining=" + draining, async t => {
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const f = await fixture(t, { permissionReconcileMs: 500 });
+      await f.plan([task("api")]);
+      const child = f.agent("api");
+      const request = { id: "timer-only", kind: "tool", name: "board", provider: "codex" } as const;
+      Object.assign(child, { pendingPermissions: [request] });
+      await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+      if (draining) await disableSwarm(f);
+      await f.runtime.flush();
+      const updates = () => f.updates.filter(item => item.reason === "watchdog").length;
+      const before = updates();
+      const original = f.paseo.agents.ref.bind(f.paseo.agents);
+      let probes = 0;
+      t.mock.method(f.paseo.agents, "ref", (id: string) => {
+        const handle = original(id);
+        if (id !== child.id) return handle;
+        const refresh = handle.refresh.bind(handle);
+        return Object.assign(handle, { async refresh() {
+          probes++;
+          return refresh();
+        } });
+      });
+      assert.equal(f.runtime["permissions"].count(serverId, child.id), 1);
+      if (missing) f.rows.delete(child.id);
+      else Object.assign(child, { pendingPermissions: [], pendingPermissionsCount: 0 });
+      t.mock.timers.tick(499);
+      await f.runtime.flush();
+      assert.equal(probes, 0);
+      t.mock.timers.tick(1);
+      await f.runtime.flush();
+      assert.equal(probes, 1);
+      assert.deepEqual(f.withdrawals, [{ id: f.root.id, messageId: f.sends[1].options.messageId, timeout: 2_000 }]);
+      assert.deepEqual(f.state().permissionDeliveries, []);
+      assert.equal(f.runtime["permissions"].count(serverId, child.id), 0);
+      assert.equal(f.runtime["permissionChecks"].size, 0);
+      assert.ok(updates() > before);
+      t.mock.timers.tick(2_000);
+      await f.runtime.flush();
+      assert.equal(probes, 1);
+    });
+  }
+
+  test("first workspace badge RPC discovers pending permissions without hooks or board reads, draining=" + draining, async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    const request = { id: "cold-badge", kind: "tool", provider: "codex", name: "board" } as const;
+    Object.assign(child, { pendingPermissions: [request] });
+    if (draining) await disableSwarm(f);
+    success(await f.store.getOrCreateRun(serverId, "empty", "config"));
+    success(await f.store.getOrCreateRun(serverId, "done", "config"));
+    success(await f.store.markDraining(serverId, "done"));
+    success(await f.store.completeRun(serverId, "done"));
+    await f.restart();
+    assert.deepEqual(f.store.listLoadedRoots(), []);
+    type Handler = (input: unknown, ctx: { paseo: HostPaseoApi }) => Promise<unknown>;
+    let read!: Handler;
+    const server = { handle(contract: { name: string }, handler: Handler) {
+      if (contract.name === getWorkspaceBadgesSnapshotRpc.name) read = handler;
+    } } as unknown as Parameters<typeof registerTeamRpcs>[0];
+    const services = registerTeamRpcs(server, {
+      getSettings: () => f.settings, waitReady: async () => {}, isReady: () => true,
+    }, f.main, undefined, undefined, undefined, undefined, undefined, undefined, f.runtime);
+    t.after(() => services.dispose());
+    await read({}, { paseo: f.paseo });
+    await f.runtime.flush();
+    assert.deepEqual(f.store.listLoadedRoots().map(state => state.rootCommanderId), [f.root.id]);
+    assert.equal(f.state().board.status, draining ? "draining" : "active");
+    assert.deepEqual(f.sends.map(send => send.id), [child.id, f.root.id]);
+    assert.match(f.sends[1].text, /cold-badge/);
+    assert.equal(f.state().permissionDeliveries?.[0].status, "settled");
+    await read({}, { paseo: f.paseo });
+    await f.runtime.flush();
+    assert.equal(f.sends.length, 2);
+  });
+
+  test("Watchdog reconciles a missed resolution even when the directory count is zero, draining=" + draining, async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    if (draining) await disableSwarm(f);
+    const request = { id: "stale", kind: "tool", name: "board", provider: "codex" } as const;
+    Object.assign(child, { pendingPermissions: [request] });
+    const updates = () => f.updates.filter(update => update.reason === "watchdog").length;
+    const initial = updates();
+    await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+    await f.runtime.flush();
+    assert.ok(updates() > initial);
+    const board = () => f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+    assert.ok((await board())?.watchdog.warnings.some(w => w.kind === "awaiting_permission"));
+    await f.runtime.flush();
+    const prior = updates();
+    Object.assign(child, { pendingPermissions: [], pendingPermissionsCount: 0 });
+    await board();
+    await f.runtime.flush();
+    assert.ok(updates() > prior);
+    assert.deepEqual(f.withdrawals, [{ id: f.root.id, messageId: f.sends[1].options.messageId, timeout: 2_000 }]);
+    assert.deepEqual(f.state().permissionDeliveries, []);
+    assert.equal((await board())?.watchdog.warnings.some(w => w.kind === "awaiting_permission"), false);
+  });
+
+  test("cold directory recovery uses live requests and durable receipts, draining=" + draining, async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const child = f.agent("api");
+    if (draining) await disableSwarm(f);
+    const request = { id: "cold-1", kind: "tool", name: "board", provider: "codex" } as const;
+    const pendingPermissions = [request, { ...request, id: "cold-2" }];
+    Object.assign(child, { pendingPermissions });
+    // Directory projections can omit the complete permission payload.
+    t.mock.method(f.paseo.agents, "list", async () => ({
+      entries: [{ agent: f.root }, { agent: { ...child, pendingPermissions: undefined, pendingPermissionsCount: 2 } }],
+      pageInfo: { nextCursor: null },
+    }));
+    await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+    assert.equal(f.sends.length, 2);
+    await f.restart();
+    const read = () => f.runtime.getWorkspaceBoardSummary(f.paseo, f.root.id);
+    assert.ok(await read());
+    await f.runtime.flush();
+    assert.equal(f.sends.length, 3);
+    assert.match(f.sends[2].text, /cold-2/);
+    assert.equal(f.state().permissionDeliveries?.length, 2);
+    assert.doesNotMatch(JSON.stringify(f.state()), /cold-[12]/);
+    await f.restart();
+    await read();
+    await f.runtime.flush();
+    await f.runtime.onAgentPermissionRequested(f.paseo, child, request);
+    assert.equal(f.sends.length, 3);
+    await f.runtime.onAgentPermissionResolved(f.paseo, child, request.id, { behavior: "allow" });
+    await read();
+    assert.equal(f.sends.length, 3);
+  });
 }
 
 test("loading an active v9 window without policy fields enables SDK dispatch, peer wakes and live delta titles", async t => {

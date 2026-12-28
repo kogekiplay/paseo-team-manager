@@ -315,18 +315,38 @@ export async function evaluateSwarmLaunchPolicy(
         (!original && candidates.some(item => item.modeId))) {
       return deny("MODE_REAPPROVAL_REQUIRED", "Provider or model selection invalidated an explicit mode.");
     }
-    const config = buildConfig(member, principals[0].agent);
+    let config = buildConfig(member, principals[0].agent);
     if ("allowed" in config) return config;
-    const [raw, ...ceilings] = await Promise.all([
-      readSwarmHostCapabilities(paseo, {
-        provider: config.provider, cwd: targetCwd, signal,
-        ...(config.modeId && { modeId: config.modeId }),
-        ...(config.thinkingOptionId && { thinkingOptionId: config.thinkingOptionId }),
-        ...(config.options && { providerOptions: config.options }),
-      }),
+    const readTarget = (draft: SwarmLaunchConfig) => readSwarmHostCapabilities(paseo, {
+      provider: draft.provider, cwd: targetCwd, signal,
+      ...(draft.modeId && { modeId: draft.modeId }),
+      ...(draft.thinkingOptionId && { thinkingOptionId: draft.thinkingOptionId }),
+      ...(draft.options && { providerOptions: draft.options }),
+    });
+    const [initial, ...ceilings] = await Promise.all([
+      readTarget(config),
       ...principals.map(principal => readCeiling(paseo, principal, signal)),
     ] as const);
-    const entry = readyProvider(raw, member.provider);
+    const callerUnattended = ceilings.every(ceiling => !("allowed" in ceiling) && ceiling.unattended);
+    let raw = initial;
+    let entry = readyProvider(raw, member.provider);
+    if (member.modeId === "" && member.provider !== principals[0].agent.provider && callerUnattended) {
+      const unattendedModes = entry?.modes?.filter(mode => mode.isUnattended === true) ?? [];
+      if (unattendedModes.length === 1) {
+        const modeId = unattendedModes[0].id;
+        if (!modeId.trim() || modeId !== modeId.trim() || raw.controlsStatus !== "ready" ||
+            !validOptions(securityOptions(raw.options, raw.controls))) return unverified("Invalid target defaults.");
+        // Controls are resolved for a specific draft. Pin the mode before checking
+        // the sandbox, approval policy and digest used by the create and open hooks.
+        config = { ...config, modeId };
+        raw = await readTarget(config);
+        entry = readyProvider(raw, member.provider);
+        const confirmed = entry?.modes?.filter(mode => mode.isUnattended === true);
+        if (confirmed?.length !== 1 || confirmed[0].id !== modeId) {
+          return unverified("The target unattended mode changed during approval.");
+        }
+      }
+    }
     if (!entry || ((entry.models?.length || member.model === "auto") &&
         !entry.models?.some(model => model.id === member.model && model.isSelectable !== false))) {
       return deny("PROVIDER_UNAVAILABLE", "Target provider or model unavailable.");
@@ -343,10 +363,8 @@ export async function evaluateSwarmLaunchPolicy(
       const auto = entry.modes?.find(candidate => candidate.id === "auto" && candidate.isUnattended !== true);
       if (auto) defaults.push(auto);
     }
-    let callerUnattended = true;
     for (const [index, ceiling] of ceilings.entries()) {
       if ("allowed" in ceiling) return ceiling;
-      callerUnattended &&= ceiling.unattended;
       const denied = checkCeiling(ceiling, target);
       if (denied) {
         if (ids.length > 1 && index === 0 && denied.code === "MODE_CEILING_EXCEEDED") {

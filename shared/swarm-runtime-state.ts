@@ -6,6 +6,7 @@ import { isSafeSwarmPublicText, SWARM_DISPATCH_PHASES, swarmUtf8ByteLength } fro
 import type { SwarmManualBindingRecord } from "./swarm-scope.ts";
 
 export const MAX_SWARM_RUNTIME_PRIVATE_BYTES = 131_072;
+export const MAX_SWARM_PERMISSION_IDS = 256;
 const count = z.int().nonnegative();
 const positive = z.int().positive();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -141,8 +142,18 @@ export const SwarmHandoffSchema = z.strictObject({
 });
 export type SwarmHandoff = z.infer<typeof SwarmHandoffSchema>;
 
+const permissionDelivery = z.strictObject({
+  // All five states cost seven bytes, even when a closed Root resumes its original route.
+  digest, recipientId: id, status: z.enum(["pending", "settled", "retract", "unacked", "standby"]),
+});
+export type SwarmPermissionDelivery = z.infer<typeof permissionDelivery>;
+
+const permissionChanges = z.array(permissionDelivery).max(MAX_SWARM_PERMISSION_IDS)
+  .refine(items => new Set(items.map(item => item.digest)).size === items.length);
+
 // All extensions remain absent on legacy snapshots.
 export const swarmRuntimePrivateFields = {
+  permissionDeliveries: permissionChanges.optional(),
   criticalAlerts: z.array(criticalAlert).max(512).optional(),
   failureKeys: z.array(digest).optional(),
   wakeAttempts: z.array(z.strictObject({
@@ -180,6 +191,7 @@ export function pruneSwarmRuntimePrivateState(
     });
   }
   if (bytes(next) <= budget) return next;
+  // Never evict outstanding approvals or unconfirmed withdrawals to make room.
   if (next.pendingNotifications) {
     next.pendingNotifications = next.pendingNotifications.filter(item => {
       if (item.needsResync) return true;

@@ -838,6 +838,7 @@ export function registerTeamRpcs(
   runtime: SessionRuntime = { opened: new Map(), configGeneration: new Map() },
   swarmRuntime?: SwarmRuntimeService,
 ) {
+  const observePaseo = (paseo: PaseoApi) => swarmRuntime?.observePaseo(paseo);
   const hubs = new Map<string, WorkspaceBadgeHub>();
   const files = new Map<string, ProjectTeamFiles>();
   const planning = new Map<string, TeamPlanningSession>();
@@ -920,9 +921,12 @@ export function registerTeamRpcs(
     if (cache.isReady() && settings.enabled && resolveDesktopQaSettings(settings).enabled)
       return getDesktopCoordinator?.();
   };
-  server.handle(getDesktopQaStatusRpc, async ({ workspaceId, detailVersion }) =>
-    desktop()?.getManagementStatus(workspaceId, detailVersion) ?? { enabled: false as const });
-  server.handle(refreshDesktopQaRpc, async (input): Promise<RefreshDesktopQaOutput> => {
+  server.handle(getDesktopQaStatusRpc, async ({ workspaceId, detailVersion }, context) => {
+    observePaseo(context?.paseo);
+    return desktop()?.getManagementStatus(workspaceId, detailVersion) ?? { enabled: false as const };
+  });
+  server.handle(refreshDesktopQaRpc, async (input, context): Promise<RefreshDesktopQaOutput> => {
+    observePaseo(context?.paseo);
     const { scope } = input;
     try {
       const lock = desktop();
@@ -937,6 +941,7 @@ export function registerTeamRpcs(
     }
   });
   server.handle(getProviderCatalogRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     if (!catalogCache) return handleProviderCatalog(input, paseo, homeDir);
     const snapshot = await catalogCache.refreshDetailed(paseo, { cwd: input.cwd, forceRefresh: input.refresh });
     return {
@@ -945,14 +950,17 @@ export function registerTeamRpcs(
     };
   });
   server.handle(getProviderControlsRpc, (input, { paseo }) => {
+    observePaseo(paseo);
     catalogCache?.bind(paseo);
     return handleProviderControls(input, paseo, homeDir);
   });
   server.handle(getSessionTeamStateRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     return handleSessionTeamState(input, paseo, cache.getSettings(), homeDir, runtime);
   });
   server.handle(setSessionTeamModeRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     return handleSetSessionTeamMode(input, paseo, cache.getSettings, homeDir, runtime,
       () => cache.getStatus ? cache.getStatus() === "ready" : cache.isReady());
@@ -966,12 +974,14 @@ export function registerTeamRpcs(
     return { providers: snapshot?.providers ?? [], fresh: !!snapshot };
   }
   server.handle(getWorkspaceTeamStateRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
       (cwd, options) => readCatalog(paseo, cwd, options),
       cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache), swarmRuntime, runtime.loadSwarmRun);
   });
   server.handle(getSwarmBoardDetailRpc, async ({ workspaceId, rootCommanderId }, { paseo }) => {
+    observePaseo(paseo);
     const missing = { found: false, ok: false, board: null, error: "swarm-board-unavailable" } as const;
     try {
       await cache.waitReady();
@@ -1001,6 +1011,7 @@ export function registerTeamRpcs(
     }
   });
   server.handle(swarmUpdatesSubscription, async ({ workspaceId, rootCommanderId }, { paseo, push, signal }) => {
+    observePaseo(paseo);
     if (!swarmRuntime || swarmRuntime.signal.aborted) throw new Error("蜂群订阅尚未就绪或已关闭。");
     if (!swarmRuntime.isReady()) await readCatalogHost(() => cache.waitReady(), signal, undefined, swarmRuntime.signal);
     if (!swarmRuntime.isReady() || signal.aborted) throw new Error("蜂群订阅尚未就绪或已关闭。");
@@ -1089,15 +1100,18 @@ export function registerTeamRpcs(
     nextAfterSeq: 0, hasMore: false, needsResync: true, error: "swarm-board-unavailable",
   };
   server.handle(getSwarmEventsRpc, async (input, { paseo }): Promise<SwarmEventsOutput> => {
+    observePaseo(paseo);
     await cache.waitReady();
     const page = await swarmRuntime?.eventPage(paseo, input, swarmRuntime.signal).catch(() => null);
     return page ?? { ...missingPage, nextBeforeSeq: null };
   });
   server.handle(getSwarmRuntimeStatusRpc, async (_input, { paseo }) => {
+    observePaseo(paseo);
     const serverId = await localHost(paseo).catch(() => null);
     return { autoDispatchStatus: serverId && swarmRuntime ? swarmRuntime.autoDispatchStatus(serverId) : null };
   });
   server.handle(swarmRuntimeStatusSubscription, async (_input, { paseo, push, signal }) => {
+    observePaseo(paseo);
     const serverId = await localHost(paseo);
     if (!serverId || !swarmRuntime?.isReady() || signal.aborted) throw new Error("无法确认蜂群派发状态范围。");
     let unsubscribe: (() => void) | undefined;
@@ -1120,6 +1134,7 @@ export function registerTeamRpcs(
     return cleanup;
   });
   server.handle(getSwarmChangesRpc, async (input, { paseo }): Promise<SwarmChangesOutput> => {
+    observePaseo(paseo);
     await cache.waitReady();
     const missing = { ...missingPage, tasks: [], changedSections: [] };
     if (!swarmRuntime?.isReady()) return missing;
@@ -1138,6 +1153,7 @@ export function registerTeamRpcs(
     return { ...changes, ...commitTitles(), agentTitlesAuthoritative: false };
   });
   server.handle(decideSwarmBriefRpc, async (input, { paseo }): Promise<SwarmBriefDecisionOutput> => {
+    observePaseo(paseo);
     await cache.waitReady();
     const result = await swarmRuntime?.decideBrief(paseo, input).catch(() => null);
     return result?.ok ? result : {
@@ -1145,23 +1161,31 @@ export function registerTeamRpcs(
     };
   });
   server.handle(workspaceBadgesSubscription, async (_input, { paseo, push, signal }) => {
+    observePaseo(paseo);
     const hub = await badgeHub(paseo);
     return hub.subscribe(event => push(event), signal);
   });
-  server.handle(getWorkspaceBadgesSnapshotRpc, async (_input, { paseo }) => (await badgeHub(paseo)).readSnapshot());
+  server.handle(getWorkspaceBadgesSnapshotRpc, async (_input, { paseo }) => {
+    observePaseo(paseo);
+    return (await badgeHub(paseo)).readSnapshot();
+  });
   server.handle(listProjectTeamsRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     const service = await projectFiles(paseo, input.workspaceId);
     return service ? service.list(input) : { ok: false, projectId: null, files: [], truncated: false, error: "UNVERIFIED_WORKSPACE" };
   });
   server.handle(previewProjectTeamRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     const service = await projectFiles(paseo, input.workspaceId);
     return service ? service.preview(input) : { ok: false, digest: null, team: null, warnings: [], error: "UNVERIFIED_WORKSPACE" };
   });
   server.handle(exportProjectTeamRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     const service = await projectFiles(paseo, input.workspaceId);
     return service ? service.export(input) : { ok: false, relativePath: null, digest: null, error: "UNVERIFIED_WORKSPACE" };
   });
   server.handle(prepareTeamPlanningRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     const scope = await planningScope(paseo, input);
     if (!scope) return { ok: false as const, error: "UNAUTHORIZED" as const };
     const prepared = createTeamPlanningSession(input, scope.catalog);
@@ -1178,6 +1202,7 @@ export function registerTeamRpcs(
     return { ok: true as const, request, choices: [...(previous?.choices ?? choices)] };
   });
   server.handle(validateTeamProposalRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     const scope = await planningScope(paseo, input);
     if (!scope) return { ok: false as const, error: "UNAUTHORIZED" as const };
     const session = planning.get(scope.key);
@@ -1185,6 +1210,7 @@ export function registerTeamRpcs(
     return session.revalidate(input.json, scope.catalog);
   });
   server.handle(previewCommanderPromptRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     let catalog = await readCatalog(paseo, input.cwd);
     if (!catalog.fresh) {
@@ -1195,21 +1221,29 @@ export function registerTeamRpcs(
     const version = fresh ? catalog.version ?? null : null;
     return handlePreviewCommanderPrompt(input, cache.getSettings(), homeDir, { providers: catalog.providers, fresh, version });
   });
-  server.handle(getRosterCallDetailRpc, (input, { paseo }) =>
-    handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, swarmRuntime));
+  server.handle(getRosterCallDetailRpc, (input, { paseo }) => {
+    observePaseo(paseo);
+    return handleRosterCallDetail(input, paseo, cache, homeDir, catalogCache, rosterHistory, getProtectedAgentIds, swarmRuntime);
+  });
   server.handle(clearSessionOverridesRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     if (!cache.isReady()) return { ok: false, sessionMemberOverrides: {}, error: "团队设置尚未就绪。" };
     return clearCommanderSessionOverrides(paseo, input, cache.getSettings, homeDir);
   });
   server.handle(setSessionTitleManagementRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     return handleSetSessionTitleManagement(
       input, paseo, () => cache.getStatus?.() ?? "invalid", sessionTitleWriter, cache.getSettings, homeDir, runtime,
     );
   });
-  server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => handleReloadIdleSessions(paseo, { runtime }));
+  server.handle(reloadIdleSessionsRpc, (_input, { paseo }) => {
+    observePaseo(paseo);
+    return handleReloadIdleSessions(paseo, { runtime });
+  });
   server.handle(archiveStaleSubagentsRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
     await cache.waitReady();
     if (!cache.isReady()) {
       return {

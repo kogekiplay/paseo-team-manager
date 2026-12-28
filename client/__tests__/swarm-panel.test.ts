@@ -4197,4 +4197,172 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
 
     controller.dispose();
   });
+
+  it("[v0.19.2] wires ComposerSwarmPill auto-hide to presence registry + RN window geometry + unified resolution generation while keeping expiry wakeup active", () => {
+    const pillSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "composer-swarm-pill.tsx"),
+      "utf8",
+    );
+    const dashboardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+    const indexSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "index.client.tsx"),
+      "utf8",
+    );
+
+    assert.match(pillSrc, /\blistConfirmedRightSideSwarmDashboardRootIds\b/);
+    assert.match(pillSrc, /\bshouldHideComposerSwarmPillForRightDashboard\b/);
+    assert.match(pillSrc, /\bshouldCommitSwarmPillTargetResolution\b/);
+    assert.match(pillSrc, /\bPASEO_DESKTOP_SPLIT_MIN_WIDTH\b/);
+    assert.match(pillSrc, /\bPlatform\.OS\s*===\s*"web"/);
+    assert.match(pillSrc, /\buseWindowDimensions\b/);
+    assert.match(pillSrc, /\bSWARM_DASHBOARD_PANEL_ID\b/);
+    assert.match(pillSrc, /\bmeasureInWindow\b/);
+    assert.match(pillSrc, /\bcollapsable=\{false\}/);
+    assert.match(pillSrc, /\btargetResolutionSeqRef\b/);
+    assert.match(pillSrc, /\bresolveDashboardRootTargetDetailed\b/);
+    assert.match(pillSrc, /\bbuildSessionPillRefreshSignature\b/);
+    assert.match(pillSrc, /\bbuildComposerSwarmPillPolicySignature\b/);
+    assert.match(pillSrc, /\buseComposers\b/);
+    assert.match(pillSrc, /\bComposerSwarmMetricsWatcher\b/);
+    assert.match(pillSrc, /\bHIDDEN_PILL_ANCHOR_STYLE\b/);
+    assert.match(pillSrc, /pointerEvents="none"/);
+    assert.match(
+      pillSrc,
+      /useWorkspaceLayout\(\s*workspaceId,\s*selectConfirmedRightDashboardSignature,?\s*\)/,
+    );
+    assert.match(
+      pillSrc,
+      /if\s*\(\s*!view\.visible\s*\)\s*\{\s*return null;\s*\}/,
+    );
+    assert.match(
+      pillSrc,
+      /if\s*\(\s*dashboardVisibleInMainPane\s*\)\s*\{\s*return\s*\(\s*<View\b/,
+    );
+    // Zero HTML/DOM APIs in pill & dashboard presence measurements
+    assert.doesNotMatch(pillSrc, /\bgetBoundingClientRect\b|\bdocument\./);
+    assert.doesNotMatch(dashboardSrc, /\bgetBoundingClientRect\b|\bdocument\./);
+
+    // Dashboard reports mounted presence + window rect and removes on unmount
+    assert.match(dashboardSrc, /\bpresenceRegistry\b/);
+    assert.match(dashboardSrc, /\bmeasureInWindow\b/);
+    assert.match(dashboardSrc, /\bcollapsable=\{false\}/);
+    assert.match(dashboardSrc, /\bpresenceRegistry\.upsert\b/);
+    assert.match(dashboardSrc, /\bpresenceRegistry\?\.remove\b/);
+
+    // index.client.tsx creates per-host presence registry, clears on dispose, and wires detailed root resolver
+    assert.match(indexSrc, /\bcreateSwarmDashboardPresenceRegistry\(\)/);
+    assert.match(indexSrc, /\bswarmDashboardPresenceRegistry\.clear\(\)/);
+    assert.match(indexSrc, /\bresolveDashboardRootTargetDetailed\b/);
+
+    // Ensure createSwarmExpiryWakeupController runs unconditionally BEFORE the early return
+    const wakeupIdx = pillSrc.indexOf("createSwarmExpiryWakeupController");
+    const returnNullIdx = pillSrc.indexOf("if (!view.visible)");
+    assert.ok(wakeupIdx > 0 && returnNullIdx > wakeupIdx);
+
+    // Runtime smoke check with exported SWARM_DASHBOARD_PANEL_ID + presence registry + geometry
+    const panelId = swarmTaskModelModule.SWARM_DASHBOARD_PANEL_ID;
+    const presenceRegistry =
+      settingsLayoutModelModule.createSwarmDashboardPresenceRegistry();
+    presenceRegistry.upsert("dash-1", {
+      workspaceId: "ws-1",
+      tabId: "tab-board",
+      rootCommanderId: "cmd-root-1",
+      rect: { x: 640, y: 40, width: 560, height: 780 },
+    });
+    const rightVisibleIds =
+      settingsLayoutModelModule.listConfirmedRightSideSwarmDashboardRootIds({
+        layoutState: {
+          focusedPaneId: "pane-left",
+          focusedTabId: "tab-chat",
+          explorer: { visible: false },
+          panes: [
+            {
+              id: "pane-left",
+              kind: "main",
+              tabIds: ["tab-chat"],
+              activeTabId: "tab-chat",
+            },
+            {
+              id: "pane-right",
+              kind: "main",
+              tabIds: ["tab-board"],
+              activeTabId: "tab-board",
+            },
+          ],
+          tabs: [
+            {
+              id: "tab-chat",
+              paneId: "pane-left",
+              panelId: "paseo/agent",
+              locations: ["workspace"],
+              title: "Commander",
+              modified: false,
+              params: { agentId: "cmd-root-1" },
+            },
+            {
+              id: "tab-board",
+              paneId: "pane-right",
+              panelId: `paseo-team-manager/${panelId}`,
+              locations: ["workspace", "explorer"],
+              title: "Swarm Dashboard",
+              modified: false,
+              params: { agentId: "cmd-root-1" },
+            },
+          ],
+        },
+        panelId,
+        workspaceId: "ws-1",
+        currentAgentId: "cmd-root-1",
+        supportsDesktopSplitPanes: true,
+        presenceEntries: presenceRegistry.getWorkspaceEntries("ws-1"),
+        pillRect: { x: 120, y: 740, width: 110, height: 28 },
+        pillWindowWidth: 1200,
+        pillWindowHeight: 840,
+        currentWindowWidth: 1200,
+        currentWindowHeight: 840,
+      });
+    assert.deepEqual(rightVisibleIds, ["cmd-root-1"]);
+
+    const key = settingsLayoutModelModule.buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "cmd-root-1",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["cmd-root-1"],
+    });
+    assert.equal(
+      settingsLayoutModelModule.shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["cmd-root-1"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: key,
+        visibleRightDashboardRootIds: rightVisibleIds,
+        resolvedTargetCache: {
+          key,
+          status: "ready",
+          target: { rootCommanderId: "cmd-root-1", workspaceId: "ws-1" },
+        },
+      }),
+      true,
+    );
+    // P2-4 contract: bottom-aligned baseline & strict same-column guard for 1px hidden anchor
+    assert.equal(
+      settingsLayoutModelModule.isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: { x: 640, y: 40, width: 560, height: 670 },
+        pillRect: { x: 16, y: 700, width: 110, height: 32 },
+      }),
+      false,
+    );
+    assert.equal(
+      settingsLayoutModelModule.isSwarmDashboardVisiblyRightOfComposer({
+        dashboardRect: { x: 640, y: 40, width: 560, height: 780 },
+        pillRect: { x: 640, y: 731, width: 1, height: 1 },
+      }),
+      false,
+    );
+    presenceRegistry.clear();
+  });
 });

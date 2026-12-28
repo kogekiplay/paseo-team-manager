@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { AgentToolDefinition, PluginHookRequests, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
@@ -17,6 +17,7 @@ import { LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL, parseTeamSettings, te
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import { SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
+import { SwarmStore } from "../swarm-store.ts";
 import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
 import { createSettingsCache } from "../settings-cache.ts";
 import type { SessionTitleWriter } from "../session-title.ts";
@@ -86,8 +87,142 @@ const controls = [
 ];
 
 const hookNames = [
-  "agent.create.before", "agent.open.before", "agent.create.after", "agent.turn.before", "agent.turn.after", "agent.close.after", "agent.archive.after",
+  "agent.create.before", "agent.open.before", "agent.create.after", "agent.turn.before", "agent.turn.after",
+  "agent.permission.before", "agent.permission.after", "agent.close.after", "agent.archive.after",
 ];
+
+test("an early host context starts one permission scan when default settings become ready", async t => {
+  let ready!: (state: SettingsState) => void;
+  const initial = new Promise<SettingsState>(resolve => { ready = resolve; });
+  const fixture = createServerFixture(() => initial);
+  const scans = t.mock.method(SwarmStore.prototype, "listPermissionRoots", async () => []);
+  const dispose = contribute(fixture.context);
+  t.after(dispose);
+  const context = { paseo: { hosts: { list: async () => ({ self: { serverId: "local" } }) } } as unknown as PaseoApi };
+  const hook = fixture.hooks.get("agent.create.after")!;
+  await hook({ agent: { id: "ordinary", background: true } }, context);
+  assert.equal(scans.mock.callCount(), 0);
+  ready({ status: "ready", revision: "1", values: parseTeamSettings({}) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(scans.mock.callCount(), 1);
+  await hook({ agent: { id: "ordinary", background: true } }, context);
+  assert.equal(scans.mock.callCount(), 1);
+});
+
+async function drainingPermissionEntry(t: TestContext, readSettings: () => Promise<SettingsState>, parentAgentId = "root") {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const directory = await mkdtemp(join(tmpdir(), "permission-ready-"));
+  const store = new SwarmStore({ paseoHome: directory });
+  const fixture = createServerFixture(readSettings);
+  let dispose: ReturnType<typeof contribute> | undefined;
+  t.after(async () => {
+    await dispose?.();
+    await store.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+  const created = await store.getOrCreateRun("local", "root", "config");
+  assert.ok(created.ok);
+  const { board, updatedAtMs } = created.state;
+  assert.ok((await store.saveState(created.state, { reservations: [{
+    dispatchId: "dispatch", runId: board.runId, generation: board.generation, taskId: "api", roleId: "backend",
+    rootCommanderId: "root", parentAgentId, depth: parentAgentId === "root" ? 1 : 2, isReuse: false, workspaceId: "ws",
+    targetProvider: "codex", createdAtMs: updatedAtMs, updatedAtMs, expiresAtMs: updatedAtMs + 60_000,
+    status: "bound", boundAgentId: "child", deliveryOwner: "doorbell",
+  }] })).ok);
+  assert.ok((await store.markDraining("local", "root")).ok);
+  await store.dispose();
+  const previous = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = directory;
+  try {
+    dispose = contribute(fixture.context);
+  } finally {
+    if (previous === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previous;
+  }
+  return fixture;
+}
+
+test("initially invalid settings returning to defaults trigger a cold draining approval without a second hook", async t => {
+  const sends: string[] = [];
+  const withdrawals: string[] = [];
+  const pendingPermissions = [{ id: "waiting-during-invalid", kind: "tool" }];
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    agents: { ref: (id: string) => ({
+      address: { serverId: "local" },
+      refresh: async () => ({ agent: id === "root" ? { id, status: "idle" } : {
+        id, parentAgentId: "root", pendingPermissions,
+      } }),
+      send: async (text: string) => sends.push(id + " " + text),
+      queue: { withdraw: async () => {
+        withdrawals.push(id);
+        return { withdrawn: true };
+      } },
+    }) },
+  } as unknown as PaseoApi;
+  const observer = t.mock.method(SwarmRuntimeService.prototype, "observePaseo");
+  const change = t.mock.method(SwarmRuntimeService.prototype, "onSettingsChanged");
+  const scans = t.mock.method(SwarmStore.prototype, "listPermissionRoots");
+  let resolve!: (state: SettingsState) => void;
+  const initial = new Promise<SettingsState>(done => { resolve = done; });
+  const fixture = await drainingPermissionEntry(t, () => initial);
+  await fixture.hooks.get("agent.create.after")!({ agent: { id: "ordinary", background: true } }, { paseo });
+  resolve({ status: "invalid", revision: "1", error: "invalid settings" });
+  await new Promise(done => setImmediate(done));
+  assert.equal(scans.mock.callCount(), 0);
+  fixture.updateSettings({ status: "ready", revision: "2", values: parseTeamSettings({}) });
+  const runtime = observer.mock.calls[0].this as SwarmRuntimeService;
+  await runtime.flush();
+  assert.equal(change.mock.callCount(), 0);
+  assert.equal(scans.mock.callCount(), 1);
+  assert.equal(sends.length, 1);
+  assert.match(sends[0], /^root .*waiting-during-invalid/);
+  // Let the timer expire during another invalid interval and lose the resolution event.
+  fixture.updateSettings({ status: "invalid", revision: "3", error: "invalid settings" });
+  pendingPermissions.length = 0;
+  t.mock.timers.tick(15_000);
+  await runtime.flush();
+  assert.deepEqual(withdrawals, []);
+  fixture.updateSettings({ status: "ready", revision: "4", values: parseTeamSettings({}) });
+  await runtime.flush();
+  assert.deepEqual(withdrawals, ["root"]);
+  assert.equal(scans.mock.callCount(), 1);
+  assert.equal(change.mock.callCount(), 0);
+});
+
+test("permission hooks accept draining work with Swarm off and resolutions after plugin disable", async t => {
+  const values = parseTeamSettings({ swarmMode: buildSwarmModeTogglePatch(undefined, true) });
+  const f = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
+  const before = t.mock.method(SwarmRuntimeService.prototype, "onAgentPermissionRequested", async () => {});
+  const after = t.mock.method(SwarmRuntimeService.prototype, "onAgentPermissionResolved", async () => {});
+  const dispose = contribute(f.context);
+  const context = { paseo: {} as PaseoApi };
+  const request = { id: "permission" };
+  const agent = { id: "child" };
+  const resolution = { behavior: "deny" };
+  const requested = f.hooks.get("agent.permission.before")!;
+  const resolved = f.hooks.get("agent.permission.after")!;
+  const emit = async (current: typeof agent) => {
+    await requested({ agent: current, request }, context);
+    await resolved({ agent: current, requestId: request.id, resolution }, context);
+  };
+  f.updateSettings({ status: "ready", revision: "2", values });
+  await emit(Object.assign({ background: true }, agent));
+  assert.equal(before.mock.callCount() + after.mock.callCount(), 0);
+  await emit(agent);
+  assert.deepEqual(before.mock.calls[0].arguments, [context.paseo, agent, request]);
+  assert.deepEqual(after.mock.calls[0].arguments, [context.paseo, agent, request.id, resolution]);
+  f.updateSettings({ status: "ready", revision: "3", values: parseTeamSettings({}) });
+  await emit(agent);
+  assert.equal(before.mock.callCount(), 2);
+  f.updateSettings({ status: "ready", revision: "4", values: parseTeamSettings({ enabled: false }) });
+  await emit(agent);
+  await dispose();
+  await emit(agent);
+  assert.equal(before.mock.callCount(), 2);
+  assert.equal(after.mock.callCount(), 3);
+  assert.equal(f.hooks.size, 0);
+});
 
 test("entry registers all hooks and all RPCs, uses a racing settings update and cleans up", async (t) => {
   let resolveInitial!: (state: SettingsState) => void;
@@ -324,6 +459,167 @@ const interactiveOpen: PluginHookRequests["agent.open.before"] = {
   agentId: "commander", workspaceId: "workspace", provider: "codex", cwd, reason: "resume", purpose: "interactive",
   title: null, background: false, labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
 };
+
+test("only local foreground opens signal permissions synchronously while settings are loading", async t => {
+  let ready!: (state: SettingsState) => void;
+  const initial = new Promise<SettingsState>(resolve => { ready = resolve; });
+  const fixture = createServerFixture(() => initial);
+  const observe = t.mock.method(SwarmRuntimeService.prototype, "observePaseo");
+  const scans = t.mock.method(SwarmStore.prototype, "listPermissionRoots", async () => []);
+  const dispose = contribute(fixture.context);
+  const read = t.mock.fn(async () => null);
+  const paseo = {
+    hosts: { list: read },
+    agents: { ref: (id: string) => ({ address: { serverId: id === "unknown" ? "" : "local" }, refresh: read }) },
+  } as unknown as PaseoApi;
+  await fixture.hooks.get("agent.create.after")!({ agent: { id: "ordinary", background: true } }, { paseo });
+  const runtime = observe.mock.calls[0].this as SwarmRuntimeService;
+  const permissions = runtime["permissions"];
+  const opened = t.mock.method(permissions, "rootOpened");
+  const lifecycle = t.mock.method(runtime, "onAgentLifecycleOpened");
+  const open = fixture.hooks.get("agent.open.before")!;
+  const requests = [
+    { agentId: "background", background: true },
+    { agentId: "history", purpose: "history" },
+    { agentId: "created", reason: "create", background: true },
+    { agentId: "created", reason: "create", purpose: "history" },
+    { agentId: "unknown" },
+    { agentId: "remote-label", labels: { "paseo.parent-server-id": "other" } },
+    { agentId: "remote-metadata", metadata: { "paseo.parent-server-id": "other" } },
+    { agentId: "conflict", labels: { "paseo.parent-server-id": "local" }, metadata: { parentServerId: "other" } },
+    { agentId: "root", metadata: { parentServerId: "local" } },
+  ];
+  const key = JSON.stringify(["local", "created"]);
+  const check = { invalidated: false };
+  permissions["closedRoots"].set(key, {});
+  permissions["activeRootChecks"].set(key, new Set([check]));
+  const opening = requests.map(fields => open({ request: { ...interactiveOpen, ...fields } }, { paseo }));
+  const create = { ...interactiveOpen, reason: "create", agentId: "created" };
+  try {
+    assert.deepEqual(opened.mock.calls.map(call => call.arguments), [["local", "root"]]);
+    assert.equal(check.invalidated, false);
+    assert.equal(permissions["closedRoots"].has(key), true);
+    const observePaseo = runtime.observePaseo.bind(runtime);
+    let invalidatedAtObservation = false;
+    t.mock.method(runtime, "observePaseo", (host: PaseoApi) => {
+      invalidatedAtObservation = check.invalidated;
+      observePaseo(host);
+    });
+    opening.push(open({ request: create }, { paseo }));
+    assert.deepEqual(opened.mock.calls.map(call => call.arguments), [["local", "root"], ["local", "created"]]);
+    assert.equal(invalidatedAtObservation, true);
+    assert.equal(permissions["closedRoots"].has(key), false);
+    assert.equal(scans.mock.callCount(), 0);
+    assert.equal(read.mock.callCount(), 0);
+  } finally {
+    ready({ status: "ready", revision: "1", values: parseTeamSettings({ enabled: false }) });
+    await Promise.all(opening);
+    await dispose();
+  }
+  assert.equal(opened.mock.callCount(), 2);
+  const calls = lifecycle.mock.callCount();
+  await open({ request: create }, { paseo });
+  assert.equal(lifecycle.mock.callCount(), calls);
+});
+
+for (const disabled of [true, false]) {
+  test("the registered open hook resumes standby after host publication, team disabled during open=" + disabled, async t => {
+    const observe = t.mock.method(SwarmRuntimeService.prototype, "observePaseo");
+    const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+    const opened = t.mock.method(SwarmRuntimeService.prototype, "onAgentOpened");
+    const settingsChanged = t.mock.method(SwarmRuntimeService.prototype, "onSettingsChanged");
+    const values = parseTeamSettings({ autoArchiveStaleSubagents: false });
+    const recipient = disabled ? "root" : "lead";
+    const fixture = await drainingPermissionEntry(t, async () => ({ status: "ready", revision: "1", values }), recipient);
+    const root = { ...commanderSnapshot("root", cwd, "ws"), status: "idle" };
+    const lead = { ...commanderSnapshot("lead", cwd, "ws"), parentAgentId: root.id };
+    const child = { ...commanderSnapshot("child", cwd, "ws"), parentAgentId: recipient,
+      pendingPermissions: [{ id: "still-pending", kind: "tool" }] };
+    const agents = [root, lead, child];
+    const sends: { id: string; messageId: string }[] = [];
+    const withdrawals: typeof sends = [];
+    const rootReads: string[] = [];
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "local" } }) },
+      providers: { snapshot: async () => snapshot, listControls: async () => ({ controls }) },
+      agents: {
+        list: async () => ({ entries: agents.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+        ref: (id: string) => ({
+          address: { serverId: "local", agentId: id },
+          async refresh() {
+            if (id === root.id) rootReads.push(root.status);
+            return { agent: agents.find(agent => agent.id === id) };
+          },
+          async send(_text: string, { messageId }: { messageId: string }) {
+            sends.push({ id, messageId });
+          },
+          queue: {
+            list: async () => ({ items: [] }),
+            async withdraw(messageId: string) {
+              withdrawals.push({ id, messageId });
+              return { withdrawn: true };
+            },
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+    const hook = (name: string, input: object) => fixture.hooks.get(name)!(input, { paseo });
+    await hook("agent.create.after", { agent: { id: "ordinary", background: true } });
+    await new Promise(resolve => setImmediate(resolve));
+    const runtime = observe.mock.calls[0].this as SwarmRuntimeService;
+    const permissions = runtime["permissions"];
+    const deliveries = () => runtime["store"].getState("local", root.id)!.permissionDeliveries;
+    const toggle = async (enabled: boolean) => {
+      fixture.updateSettings({ status: "ready", revision: enabled ? "3" : "2", values: { ...values, enabled } });
+      await settingsChanged.mock.calls.at(-1)!.result;
+      await runtime.flush();
+    };
+    await runtime.flush();
+    assert.equal(sends.length, 1);
+    const first = sends[0];
+    assert.equal(first.id, recipient);
+    assert.match(first.messageId, /^[0-9a-f-]{36}$/);
+    const settled = deliveries();
+    assert.equal(settled?.[0].status, "settled");
+    root.status = "closed";
+    await hook("agent.close.after", { agent: root });
+    await ended.mock.calls.at(-1)!.result;
+    await runtime.flush();
+    assert.deepEqual(withdrawals, [first]);
+    assert.equal(deliveries()?.[0].status, "standby");
+    if (disabled) await toggle(false);
+    assert.equal(permissions["closedRoots"].size, 1);
+    const opening = hook("agent.open.before", { request: { ...interactiveOpen, agentId: root.id, workspaceId: "ws" } });
+    assert.equal(permissions["closedRoots"].size, 0); // Synchronous, even before the settings await.
+    await opening;
+    if (disabled) {
+      assert.equal(opened.mock.callCount(), 0);
+    } else {
+      await opened.mock.calls.at(-1)!.result;
+      await runtime.flush();
+      rootReads.length = 0;
+      t.mock.timers.tick(15_000);
+      await runtime.flush();
+      assert.deepEqual(rootReads, ["closed"]);
+      assert.equal(permissions["closedRoots"].size, 1);
+    }
+    assert.equal(deliveries()?.[0].status, "standby");
+    assert.deepEqual(sends, [first]);
+    rootReads.length = 0;
+    root.status = "idle";
+    if (disabled) await toggle(true);
+    else {
+      t.mock.timers.tick(15_000);
+      await runtime.flush();
+    }
+    assert.equal(rootReads[0], "idle");
+    assert.equal(permissions["closedRoots"].size, 0);
+    assert.equal(permissions["activeRootChecks"].size, 0);
+    assert.deepEqual(deliveries(), settled);
+    assert.deepEqual(sends, [first, first]);
+    assert.deepEqual(withdrawals, [first]);
+  });
+}
 
 test("both waiting hooks skip invalid initial settings and recover on a valid subscription update", async (t) => {
   for (const read of [

@@ -155,7 +155,7 @@ function withReceipt(board: SwarmBoardSnapshot, receipt?: LifecycleReceipt): Swa
 }
 
 function safeToPrune(state: SwarmPersistedRootState) {
-  if (hasPendingSwarmRuntimeWork(state)) return false;
+  if (state.permissionDeliveries?.length || hasPendingSwarmRuntimeWork(state)) return false;
   const { board, reservations } = state;
   if (board.fileClaims?.length || board.returnedWorktrees?.length || board.brief?.status === "pending" || board.briefMode === "required") return false;
   if (board.status === "completed") return true;
@@ -163,6 +163,17 @@ function safeToPrune(state: SwarmPersistedRootState) {
   return !board.tasks.some(task =>
     (task.ownerAgentId && task.status !== "done" && task.status !== "failed") ||
     (task.isolation === "worktree" && task.integrationStatus !== "merged"));
+}
+
+// A run boundary cancels delivery, but the previous recipient may still have the queued message.
+function retirePermissions(state: SwarmPersistedRootState | null) {
+  if (!state?.permissionDeliveries?.length) return {};
+  const permissionDeliveries = state.permissionDeliveries
+    .filter(item => item.status !== "standby")
+    .map(item => ({
+      ...item, status: item.status === "pending" || item.status === "unacked" ? "unacked" as const : "retract" as const,
+    }));
+  return { permissionDeliveries };
 }
 
 export class InvalidSwarmSnapshotError extends Error {}
@@ -235,8 +246,35 @@ export class SwarmStore {
     return [...this.roots.values()];
   }
 
-  // On a cold badge subscription, read only boards belonging to listed local Commanders.
-  async loadBadgeRoots(server: string, ids: readonly string[], signal: AbortSignal) {
+  // The first host context may be a subscription with no Commander IDs.
+  // Discover candidates without hydrating other hosts or requiring a host lookup on an empty store.
+  async listPermissionRoots(signal: AbortSignal) {
+    const names = await readdir(this.directory).catch(error => {
+      if (isMissing(error)) return [];
+      throw error;
+    });
+    const roots: { serverId: string; rootCommanderId: string }[] = [];
+    for (const key of names) {
+      if (signal.aborted || this.disposed) break;
+      if (!/^[a-f0-9]{32}\.json$/.test(key)) continue;
+      await this.enqueue(key, async () => {
+        const cached = this.roots.get(key);
+        const snapshot = cached ?? await readSnapshot(join(this.directory, key));
+        if (signal.aborted || this.disposed || !snapshot || snapshot === "corrupt" || cached?.corrupted ||
+            fileName(snapshot.serverId, snapshot.rootCommanderId) !== key) return;
+        const hasBindings = snapshot.board.status !== "completed" &&
+            snapshot.reservations.some(ticket => ticket.status === "bound" && ticket.deliveryOwner === "doorbell" &&
+              ticket.boundAgentId && ticket.generation === snapshot.runGeneration && ticket.runId === snapshot.board.runId &&
+              ticket.rootCommanderId === snapshot.rootCommanderId);
+        if (!hasBindings && !snapshot.permissionDeliveries?.length) return;
+        roots.push({ serverId: snapshot.serverId, rootCommanderId: snapshot.rootCommanderId });
+      });
+    }
+    return roots;
+  }
+
+  // Completed boards can still have unfinished queue withdrawals.
+  async loadUnfinishedRoots(server: string, ids: readonly string[], signal: AbortSignal) {
     const missing = ids.filter(id => rootCommanderId.safeParse(id).success && !this.getState(server, id));
     if (!missing.length || signal.aborted) return;
     const names = new Set(await readdir(this.directory).catch(error => {
@@ -408,7 +446,8 @@ export class SwarmStore {
     if (cached) return cached;
     const path = join(this.directory, key);
     const snapshot = await readSnapshot(path);
-    if (unfinishedOnly && (!snapshot || snapshot === "corrupt" || snapshot.board.status === "completed" ||
+    if (unfinishedOnly && (!snapshot || snapshot === "corrupt" ||
+        (snapshot.board.status === "completed" && !snapshot.permissionDeliveries?.length) ||
         snapshot.serverId !== serverId || snapshot.rootCommanderId !== rootCommanderId)) return null;
     const quarantine = path + ".corrupt";
     if (snapshot && snapshot !== "corrupt" && snapshot.serverId === serverId && snapshot.rootCommanderId === rootCommanderId) {
@@ -671,7 +710,7 @@ export class SwarmStore {
         if (initial.board.generation !== runGeneration || initial.board.status !== "active" ||
             initial.board.runId === prev?.board.runId) return { ok: false, code: "VERSION_CONFLICT" };
         return this.commit(key, {
-          version: 1, serverId, rootCommanderId, configGeneration, runGeneration, ...initial, updatedAtMs: nowMs,
+          version: 1, serverId, rootCommanderId, configGeneration, runGeneration, ...initial, ...retirePermissions(prev), updatedAtMs: nowMs,
         }, true, prev?.corrupted ? "reset" : "lifecycle", undefined, undefined,
         { actorAgentId: rootCommanderId, actorRoleId: "commander" });
       }
@@ -684,7 +723,7 @@ export class SwarmStore {
           : { ...ticket, status: "expired" as const, updatedAtMs: Math.max(nowMs, ticket.updatedAtMs) });
       return this.commit(key, {
         version: 1, serverId, rootCommanderId, configGeneration, runGeneration,
-        board: withReceipt(next.board, receipt), reservations, updatedAtMs: nowMs,
+        board: withReceipt(next.board, receipt), reservations, ...retirePermissions(prev), updatedAtMs: nowMs,
       }, !prev || prev.corrupted || prev.reconciled, prev?.corrupted ? "reset" : "lifecycle");
     });
   }
@@ -788,6 +827,7 @@ export class SwarmStore {
             ? { ...job, phase: "cancelled" as const, phaseUpdatedAtMs: Math.max(this.now(), job.phaseUpdatedAtMs) } : job),
         }),
         ...(state.pendingNotifications && { pendingNotifications: [] }),
+        ...(status === "completed" && retirePermissions(state)),
         ...(state.criticalAlerts && { criticalAlerts: [] }),
         ...(state.deliveryState && { deliveryState: Object.fromEntries(Object.entries(state.deliveryState)
           .map(([key, cursor]) => [key, cursor.inFlightMessageId ? cursor : { ...cursor, retryCount: 0, nextRetryAtMs: null }])) }),

@@ -65,6 +65,9 @@ import { evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy,
   type SwarmLaunchDecision } from "./swarm-launch-policy.ts";
 import { verifyExistingSwarmWorkspace } from "./swarm-workspace.ts";
 import { SwarmDoorbell, swarmMemberDeliveryKey, type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
+import {
+  PERMISSION_RETRY_MS, SwarmPermissionAlerts, type SwarmPermissionRequest, type SwarmPermissionResolution,
+} from "./swarm-permission.ts";
 import { evaluateSwarmStall } from "./swarm-stall.ts";
 import { WorkspaceClaimCoordinator, type WorkspaceClaimLease, projectWorkspaceClaimRoot, workspaceClaimIds } from "./workspace-claim-coordinator.ts";
 import {
@@ -112,6 +115,7 @@ class BriefParentIndex extends Map<string, string> {
 export interface SwarmRuntimeServiceOptions extends SwarmStoreOptions {
   store?: SwarmStore;
   watchdog?: SwarmWatchdogScheduler;
+  permissionReconcileMs?: number;
   getSettings: () => TeamSettingsValues;
   isReady: () => boolean;
   homeDir: string;
@@ -1027,11 +1031,35 @@ type SubscriptionSyncResult =
   | { kind: "none" };
 type UpdateListener = (event: SwarmUpdatesEvent) => void;
 type UpdateFilter = { serverId?: string; workspaceId?: string; rootCommanderId?: string };
+type PermissionSource = { paseo: HostPaseoApi; context?: Pick<LiveSwarmContext, "directory"> };
+type PermissionCheck = { serverId: string; rootCommanderId: string; paseo: HostPaseoApi; atMs: number };
+type PermissionRecovery = { work: Promise<boolean>; pendingRerun?: PermissionSource };
+type PermissionRecheck = { timer: ReturnType<typeof setTimeout>; source: PermissionSource };
+
+function permissionRecoveryKey({ serverId, rootCommanderId, board }: SwarmRootRuntimeState) {
+  return JSON.stringify([serverId, rootCommanderId, board.runId]);
+}
+
+function mergePermissionSource(prior: PermissionSource | undefined, incoming: PermissionSource): PermissionSource {
+  // A directory is only a hint. A requested full scan must run before hints can narrow the next pass.
+  if (prior && (!prior.context?.directory || !incoming.context?.directory)) return { paseo: incoming.paseo };
+  return incoming;
+}
 
 export class SwarmRuntimeService {
   private readonly options: SwarmRuntimeServiceOptions;
   private readonly store: SwarmStore;
   private readonly watchdog: SwarmWatchdogScheduler;
+  private readonly permissions: SwarmPermissionAlerts;
+  private readonly permissionWork = new Set<Promise<unknown>>();
+  private readonly permissionRecoveries = new Map<string, PermissionRecovery>();
+  private readonly permissionRechecks = new Map<string, PermissionRecheck>();
+  private readonly permissionChecks = new Map<string, PermissionCheck>();
+  private readonly pendingPermissionRecovery = new Set<string>();
+  private readonly permissionReconcileMs: number;
+  private observedPaseo?: HostPaseoApi;
+  private startupRecovery: "idle" | "running" | "rerun" | "complete" = "idle";
+  private startupRetry?: ReturnType<typeof setTimeout>;
   private readonly now: () => number;
   private readonly dispatchers = new Map<string, SwarmDispatchCoordinator>();
   private readonly bells = new Map<string, SwarmDoorbell>();
@@ -1078,6 +1106,7 @@ export class SwarmRuntimeService {
   constructor(options: SwarmRuntimeServiceOptions) {
     this.options = options;
     this.now = options.now ?? Date.now;
+    this.permissionReconcileMs = Math.max(1, options.permissionReconcileMs ?? 15_000);
     this.store = options.store ?? new SwarmStore({
       directory: options.directory, paseoHome: options.paseoHome ?? process.env.PASEO_HOME ?? join(options.homeDir, ".paseo"),
       now: this.now,
@@ -1092,6 +1121,7 @@ export class SwarmRuntimeService {
         if (!settings.enabled || !swarm.enabled) return null;
         const view = this.views.get(key);
         const state = view && this.store.getState(view.localServerId, view.rootCommanderId);
+        if (!state || state.board.status !== "active") return null;
         let deadline = swarm.expiresAt;
         for (const ticket of state?.reservations ?? []) {
           if (ticket.status !== "reserved") continue;
@@ -1103,21 +1133,41 @@ export class SwarmRuntimeService {
       runtimeDeadlineMs: key => {
         const view = this.views.get(key);
         const state = view && this.store.getState(view.localServerId, view.rootCommanderId);
-        if (!state) return null;
+        const permission = this.permissionChecks.get(key)?.atMs;
+        if (!state || state.board.status !== "active") return permission ?? null;
         const deadlines = this.dispatchDeadlines(state).filter(at => at > this.now());
+        if (permission !== undefined) deadlines.push(permission);
         if (view?.stallDeadlineMs) deadlines.push(view.stallDeadlineMs);
         const busy = this.bells.get(state.serverId)?.busyDeadline(state.rootCommanderId);
         if (busy !== undefined) deadlines.push(busy);
         return deadlines.length ? Math.min(...deadlines) : null;
       },
       evaluateRoot: async (key, nowMs) => {
+        const check = this.permissionChecks.get(key);
+        if (check && check.atMs <= nowMs) {
+          const current = this.store.getState(check.serverId, check.rootCommanderId);
+          if (!current || !this.needsPermissionCheck(current)) {
+            this.permissionChecks.delete(key);
+          } else {
+            check.atMs = nowMs + this.permissionReconcileMs;
+            void this.schedulePermissionRecovery(check, current);
+          }
+        }
         let view = this.views.get(key);
-        if (!view) return null;
+        // Cold or completed runs can still need a deadline without a live board summary.
+        const permissionOnly = () => this.permissionChecks.has(key) ? {
+          evaluatedAtMs: nowMs, warnings: [], warningCount: 0, errorCount: 0, nextDeadlineMs: null,
+          bottleneckReason: "none" as const, recommendedAction: "none" as const,
+        } : null;
+        if (!view) return permissionOnly();
         let state = this.store.getState(view.localServerId, view.rootCommanderId);
-        if (!state || state.corrupted || state.board.status !== "active") return null;
+        if (!state || state.corrupted || state.board.status === "completed") return permissionOnly();
+        if (state.board.status === "draining") {
+          return { ...this.evaluate(state, view, nowMs), nextDeadlineMs: null };
+        }
         if (!this.enabled()) {
           await this.loadRun(state.serverId, state.rootCommanderId);
-          return null;
+          return permissionOnly();
         }
         const dispatchDue = this.dispatchDeadlines(state).some(at => at <= nowMs);
         if (dispatchDue || state.reservations.some(ticket =>
@@ -1150,9 +1200,26 @@ export class SwarmRuntimeService {
         return summary;
       },
     });
+    this.permissions = new SwarmPermissionAlerts(this.store, this.signal, ({ serverId, ticket, agentId, paseo }, count) => {
+      const key = rootKey(serverId, ticket.rootCommanderId);
+      const view = this.views.get(key);
+      if (this.disposed) return;
+      const state = this.store.getState(serverId, ticket.rootCommanderId);
+      if (state) this.trackPermissionCheck(state, paseo);
+      if (!view) {
+        if (state) this.emit(state, "watchdog");
+        return;
+      }
+      const item = view.watchdogAgents.find(agent => agent.agentId === agentId);
+      if (item?.pendingPermissionsCount === count || (!item && !count)) return;
+      const updated = { agentId, status: "running", ...item, pendingPermissionsCount: count, updatedAtMs: this.now() };
+      view.watchdogAgents = [...view.watchdogAgents.filter(agent => agent !== item), updated];
+      void this.watchdog.notifyRootActivity(key).catch(() => {});
+    }, () => this.isReady() && this.options.getSettings().enabled);
     this.unsubscribeStore = this.store.subscribe(event => {
       const state = this.store.getState(event.serverId, event.rootCommanderId);
       if (!state) return;
+      this.permissions.reconcile(state);
       if (event.reason === "reset" || event.status !== "active" || event.reason === "lifecycle") {
         this.bells.get(event.serverId)?.cancelRoot(event.rootCommanderId);
         for (const [id, turn] of this.turns) {
@@ -1181,6 +1248,17 @@ export class SwarmRuntimeService {
         this.publishedSeq.delete(key);
       }
       const key = rootKey(state.serverId, state.rootCommanderId);
+      if (this.pendingPermissionRecovery.size && (event.reason === "lifecycle" || event.reason === "reset")) {
+        const activeKeys = new Set(this.store.listLoadedRoots().filter(root => this.permissions.hasRecoveryWork(root))
+          .map(permissionRecoveryKey));
+        for (const pending of this.pendingPermissionRecovery) {
+          if (!activeKeys.has(pending)) this.pendingPermissionRecovery.delete(pending);
+        }
+      }
+      const paseo = this.views.get(key)?.paseo ?? this.permissionChecks.get(key)?.paseo ?? this.observedPaseo;
+      if (paseo && (state.permissionDeliveries?.length || this.permissionChecks.has(key))) {
+        this.trackPermissionCheck(state, paseo);
+      }
       const observed = this.views.get(key)?.liveAgentsById;
       const registered = this.registrations.get(key);
       if (registered) {
@@ -1220,6 +1298,158 @@ export class SwarmRuntimeService {
 
   get signal() {
     return this.disposeController.signal;
+  }
+
+  observePaseo(paseo: HostPaseoApi) {
+    if (this.disposed || !paseo || this.startupRecovery === "complete") return;
+    this.observedPaseo = paseo;
+    this.ensureStartupPermissionRecovery(paseo);
+  }
+
+  onSettingsReady() {
+    this.ensureStartupPermissionRecovery();
+    // The single Watchdog timer may have expired while the settings were invalid.
+    for (const key of this.permissionChecks.keys()) void this.watchdog.notifyRootActivity(key);
+  }
+
+  ensureStartupPermissionRecovery(paseo = this.observedPaseo, attempt = 0) {
+    if (!paseo || this.startupRecovery !== "idle" || this.startupRetry || !this.isReady()) return;
+    this.startupRecovery = "running";
+    const work = this.recoverStartupPermissions(paseo).catch(() => false).then(complete => {
+      this.permissionWork.delete(work);
+      if (this.disposed) return;
+      if (this.startupRecovery === "rerun") {
+        this.startupRecovery = "idle";
+        this.ensureStartupPermissionRecovery();
+        return;
+      }
+      this.startupRecovery = complete ? "complete" : "idle";
+      if (complete || attempt >= PERMISSION_RETRY_MS.length) return;
+      this.startupRetry = setTimeout(() => {
+        this.startupRetry = undefined;
+        this.ensureStartupPermissionRecovery(this.observedPaseo ?? paseo, attempt + 1);
+      }, PERMISSION_RETRY_MS[attempt]);
+      this.startupRetry.unref?.();
+    });
+    this.permissionWork.add(work);
+  }
+
+  private async recoverStartupPermissions(paseo: HostPaseoApi) {
+    const candidates = await this.store.listPermissionRoots(this.signal);
+    if (!candidates.length) return true;
+    const hosts = await boundedRead(() => paseo.hosts.list(), this.signal, 2_000).catch(() => undefined);
+    const serverId = hosts?.self.serverId?.trim();
+    if (!serverId) {
+      // Address hints can schedule another local check, never authorize a send or withdrawal.
+      for (const root of candidates) {
+        if (this.signal.aborted || swarmServerId(paseo, root.rootCommanderId) !== root.serverId) continue;
+        await this.store.loadUnfinishedRoots(root.serverId, [root.rootCommanderId], this.signal);
+        const state = this.store.getState(root.serverId, root.rootCommanderId);
+        if (state) this.recordPermissionRecovery(state, paseo, false);
+      }
+      return false;
+    }
+    const roots = candidates.filter(root => root.serverId === serverId).map(root => root.rootCommanderId);
+    await this.store.loadUnfinishedRoots(serverId, roots, this.signal);
+    if (!this.isReady()) return false;
+    const recovered = await Promise.allSettled(roots.map(id => {
+      const state = this.store.getState(serverId, id);
+      if (!state || (!this.options.getSettings().enabled && !this.needsPermissionCheck(state))) return true;
+      return this.schedulePermissionRecovery({ paseo }, state);
+    }));
+    return recovered.every(item => item.status === "fulfilled" && item.value);
+  }
+
+  private needsPermissionCheck(state: SwarmRootRuntimeState) {
+    if (state.corrupted) return false;
+    if (state.board.status === "completed") return !!state.permissionDeliveries?.length;
+    if (!this.options.getSettings().enabled) {
+      return !!state.permissionDeliveries?.some(record => record.status === "retract" || record.status === "unacked");
+    }
+    return this.permissions.hasPending(state) || this.pendingPermissionRecovery.has(permissionRecoveryKey(state));
+  }
+
+  private recordPermissionRecovery(state: SwarmRootRuntimeState, paseo: HostPaseoApi, recovered: boolean) {
+    if (this.disposed) return;
+    const key = permissionRecoveryKey(state);
+    if (!recovered && this.permissions.hasRecoveryWork(state)) this.pendingPermissionRecovery.add(key);
+    else this.pendingPermissionRecovery.delete(key);
+    this.trackPermissionCheck(state, paseo);
+  }
+
+  private trackPermissionCheck(state: SwarmRootRuntimeState, paseo: HostPaseoApi) {
+    if (this.disposed) return;
+    this.observedPaseo ??= paseo;
+    const { serverId, rootCommanderId } = state;
+    const key = rootKey(serverId, rootCommanderId);
+    const existing = this.permissionChecks.get(key);
+    if (!this.permissions.hasRecoveryWork(state)) this.pendingPermissionRecovery.delete(permissionRecoveryKey(state));
+    if (!this.needsPermissionCheck(state)) {
+      if (!this.permissionChecks.delete(key)) return;
+    } else if (existing) {
+      existing.paseo = paseo;
+      return;
+    } else {
+      this.permissionChecks.set(key, { serverId, rootCommanderId, paseo, atMs: this.now() + this.permissionReconcileMs });
+    }
+    void this.watchdog.notifyRootActivity(key);
+  }
+
+  private schedulePermissionRecovery(source: PermissionSource, state: SwarmRootRuntimeState): Promise<boolean> {
+    if (this.signal.aborted || state.corrupted) return Promise.resolve(false);
+    const { serverId, rootCommanderId, board } = state;
+    const key = permissionRecoveryKey(state);
+    const recheck = this.permissionRechecks.get(key);
+    if (recheck) {
+      clearTimeout(recheck.timer);
+      source = mergePermissionSource(recheck.source, source);
+      this.permissionRechecks.delete(key);
+    }
+    const existing = this.permissionRecoveries.get(key);
+    if (existing) {
+      existing.pendingRerun = mergePermissionSource(existing.pendingRerun, source);
+      return existing.work;
+    }
+    const recover = async (latest: PermissionSource) => {
+      const current = this.store.getState(serverId, rootCommanderId);
+      if (this.signal.aborted || !current || current.corrupted || current.board.runId !== board.runId) return false;
+      this.trackPermissionCheck(current, latest.paseo);
+      // Retry failed probes with a full scan even when the directory reports zero approvals.
+      const directory = this.pendingPermissionRecovery.has(key) ? undefined : latest.context?.directory;
+      const recovered = await this.permissions.recover(latest.paseo, current, directory).catch(() => false);
+      const after = this.store.getState(serverId, rootCommanderId);
+      if (after?.board.runId === board.runId) this.recordPermissionRecovery(after, latest.paseo, recovered);
+      return recovered;
+    };
+    const work = Promise.resolve().then(async () => {
+      try {
+        let recovered = false;
+        for (let pass = 0; pass < 4 && recovery.pendingRerun && !this.signal.aborted; pass++) {
+          const latest = recovery.pendingRerun;
+          recovery.pendingRerun = undefined;
+          recovered = await recover(latest);
+        }
+        return recovered;
+      } finally {
+        this.permissionRecoveries.delete(key);
+        this.permissionWork.delete(work);
+        // Yield under continuous board activity, even if the last probe saw no pending requests.
+        const pending = recovery.pendingRerun;
+        if (pending && !this.signal.aborted) {
+          const timer = setTimeout(() => {
+            this.permissionRechecks.delete(key);
+            const current = this.store.getState(serverId, rootCommanderId);
+            if (current?.board.runId === board.runId) void this.schedulePermissionRecovery(pending, current);
+          }, 50);
+          timer.unref?.();
+          this.permissionRechecks.set(key, { timer, source: pending });
+        }
+      }
+    });
+    const recovery: PermissionRecovery = { work, pendingRerun: source };
+    this.permissionRecoveries.set(key, recovery);
+    this.permissionWork.add(work);
+    return work;
   }
 
   beginAgentTitleRead() {
@@ -1408,6 +1638,7 @@ export class SwarmRuntimeService {
     if (!this.isReady() || signal.aborted || !state.reconciled || state.corrupted) return;
     const { serverId, rootCommanderId } = state;
     const { paseo } = view;
+    this.schedulePermissionRecovery(view, state);
     if (state.board.status === "draining") {
       if (!hasPendingSwarmRuntimeWork(state)) return;
       if (state.dispatchJobs?.length) await this.dispatcher(paseo, serverId).recover(state, signal);
@@ -2124,7 +2355,8 @@ export class SwarmRuntimeService {
     const watchdogAgents = [...context.agentsById.values()].map(agent => ({
       agentId: agent.id, status: agent.status,
       updatedAtMs: Math.max(lastActivity.get(agent.id) ?? 0, Date.parse(agent.updatedAt ?? "") || 0) || nowMs,
-      pendingPermissionsCount: agent.pendingPermissionsCount, waitingOn: agent.waitingOn, pendingWakeup: pendingWakeupAgentIds.has(agent.id),
+      pendingPermissionsCount: Math.max(agent.pendingPermissionsCount, this.permissions.count(localServerId, agent.id)),
+      waitingOn: agent.waitingOn, pendingWakeup: pendingWakeupAgentIds.has(agent.id),
     }));
     return {
       members,
@@ -2231,9 +2463,19 @@ export class SwarmRuntimeService {
   }
 
   private evaluate(state: SwarmRootRuntimeState, view: RootView, nowMs: number) {
+    // The first board call may itself require approval. Project the binding
+    // only for Watchdog so the real task stays pending until the child claims it.
+    const reservations = state.reservations.filter(item => item.generation === state.runGeneration);
+    const waiting = new Set(view.watchdogAgents.filter(item => item.pendingPermissionsCount).map(item => item.agentId));
+    const preClaim = new Map(reservations.filter(item => item.status === "bound" && item.deliveryOwner === "doorbell" &&
+      item.runId === state.board.runId && item.boundAgentId && waiting.has(item.boundAgentId)).map(item => [item.taskId, item]));
+    const tasks = preClaim.size ? state.board.tasks.map(task => {
+      const ticket = preClaim.get(task.taskId);
+      return ticket && task.status === "pending" && !task.ownerAgentId && task.attempt === (ticket.taskAttempt ?? 1)
+        ? { ...task, ownerAgentId: ticket.boundAgentId } : task;
+    }) : state.board.tasks;
     return evaluateSwarmWatchdog({
-      nowMs, tasks: state.board.tasks, agents: view.watchdogAgents, liveAgentsById: view.liveAgentsById,
-      reservations: state.reservations.filter(item => item.generation === state.runGeneration),
+      nowMs, tasks, agents: view.watchdogAgents, liveAgentsById: view.liveAgentsById, reservations,
       capacity: computeSwarmAuthoritativeCapacity(capacityInput(view, state, nowMs)),
       desktopLockAgentIds: this.options.getDesktopProtectedAgentIds?.(), depthOverflowAgentIds: view.depthOverflowAgentIds,
       snapshotCorrupt: state.corrupted, draining: state.board.status === "draining", providerScopeLimited: view.providerScopeLimited,
@@ -2346,14 +2588,18 @@ export class SwarmRuntimeService {
     // (including fingerprint conflicts) must never start that work.
     const readOnlyPlan = operation === "plan" &&
       (result?.ok ? result.replayed : result?.code === "OPERATION_ID_CONFLICT");
+    const enabled = this.enabled();
     if (!this.store.getState(localServerId, rootCommanderId)) {
       this.views.delete(key);
       // A member scan can discover a different Root than the initial caller.
       if (!this.inFlightScansByRoot.has(key)) this.lastCommittedScanSeq.delete(key);
-    } else if (this.enabled() && !readOnlyPlan && !operation) {
+    } else if (!readOnlyPlan && !operation) {
       const current = this.store.getState(localServerId, rootCommanderId);
-      if (current && result?.ok && !this.dispatching(current)) await this.recoverWork(root.view, current, signal);
-      await this.watchdog.notifyRootActivity(key);
+      if (current && result?.ok && !this.dispatching(current)) {
+        if (enabled) await this.recoverWork(root.view, current, signal);
+        else if (current.board.status === "draining") this.schedulePermissionRecovery(root.view, current);
+      }
+      if (enabled) await this.watchdog.notifyRootActivity(key);
     }
     if (root.context.scanSeq < (this.lastCommittedScanSeq.get(key) ?? 0) && root.workspaceId) return fail("VERSION_CONFLICT");
     return result;
@@ -3031,7 +3277,7 @@ export class SwarmRuntimeService {
   }
 
   async loadBadgeRuns(serverId: string, roots: readonly string[], signal: AbortSignal) {
-    if (this.isReady()) await this.store.loadBadgeRoots(serverId, roots, signal);
+    if (this.isReady()) await this.store.loadUnfinishedRoots(serverId, roots, signal);
   }
 
   badgeRuns(serverId: string) {
@@ -3141,6 +3387,20 @@ export class SwarmRuntimeService {
       }
     }
     return this.refreshAgent(paseo, agent, false);
+  }
+
+  // Observe the lifecycle edge before settings or tool attachment can delay the open hook.
+  onAgentLifecycleOpened(
+    paseo: HostPaseoApi, agentId: string, labels?: SwarmCaller["labels"], metadata?: SwarmCaller["metadata"],
+  ) {
+    if (this.disposed) return;
+    const serverId = swarmServerId(paseo, agentId);
+    if (!serverId) return;
+    const parentServers = [
+      readLabelValue(labels, "paseo.parent-server-id"), metadata?.["paseo.parent-server-id"], metadata?.parentServerId,
+    ];
+    if (parentServers.some(id => id != null && id !== serverId)) return;
+    this.permissions.rootOpened(serverId, agentId);
   }
 
   onAgentOpened(paseo: HostPaseoApi, agent: SwarmCaller) {
@@ -3275,10 +3535,26 @@ export class SwarmRuntimeService {
     return result;
   }
 
+  async onAgentPermissionRequested(paseo: HostPaseoApi, agent: SwarmCaller, request: SwarmPermissionRequest) {
+    if (this.isReady()) await this.permissions.handle(paseo, agent, request);
+  }
+
+  async onAgentPermissionResolved(
+    paseo: HostPaseoApi, agent: SwarmCaller, requestId: string, _resolution: SwarmPermissionResolution,
+  ) {
+    await this.permissions.handle(paseo, agent, requestId);
+  }
+
   async onAgentEnded(paseo: HostPaseoApi, agent: SwarmCaller, archived = false) {
     if (this.disposed || agent.background) return;
     const serverId = paseo.agents.ref(agent.id).address.serverId?.trim();
     if (!serverId || (agent.parentServerId && agent.parentServerId !== serverId)) return;
+    const root = readLabelValue(agent.labels, SWARM_ROOT_LABEL) ?? agent.metadata?.[SWARM_ROOT_LABEL];
+    const openSeq = this.options.getOpenSeq?.(agent.id);
+    if (openSeq == null || openSeq === agent.openSeq) {
+      await this.permissions.cancel(serverId, agent.id, paseo, typeof root === "string" ? root : undefined);
+      if (this.disposed) return;
+    }
     const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
     // A child may close between native creation and the first directory scan.
     // The close hook is then the only observation that can release its ticket.
@@ -3369,8 +3645,8 @@ export class SwarmRuntimeService {
       if (this.options.getOpenSeq?.(agent.id) == null || this.options.getOpenSeq?.(agent.id) === agent.openSeq) {
         this.turns.delete(agent.id);
         this.bells.get(serverId)?.forgetAgent(rootCommanderId, agent.id);
-        if (agent.id === rootCommanderId) this.watchdog.removeRoot(key);
-        else if (this.enabled()) await this.watchdog.notifyRootActivity(key);
+        if (agent.id === rootCommanderId && !this.permissionChecks.has(key)) this.watchdog.removeRoot(key);
+        else if (this.enabled() || this.permissionChecks.has(key)) await this.watchdog.notifyRootActivity(key);
       }
     }
   }
@@ -3387,13 +3663,23 @@ export class SwarmRuntimeService {
     }
   }
 
-  async onSettingsChanged(_next: TeamSettingsValues, _prev: TeamSettingsValues) {
+  async onSettingsChanged(_next: TeamSettingsValues, prev: TeamSettingsValues) {
     const seq = ++this.settingsSeq;
     this.syncDispatchWindow();
+    const teamEnabled = this.options.getSettings().enabled;
+    if (!teamEnabled) this.permissions.pauseDeliveries();
     if (!this.enabled()) this.watchdog.clearAll();
+    if (teamEnabled && !prev.enabled) {
+      if (this.startupRetry) clearTimeout(this.startupRetry);
+      this.startupRetry = undefined;
+      this.startupRecovery = this.startupRecovery === "running" || this.startupRecovery === "rerun" ? "rerun" : "idle";
+      this.ensureStartupPermissionRecovery();
+    }
     await Promise.all(this.store.listLoadedRoots().map(async loaded => {
       const { serverId, rootCommanderId } = loaded;
       const key = rootKey(serverId, rootCommanderId);
+      const paseo = this.views.get(key)?.paseo ?? this.permissionChecks.get(key)?.paseo ?? this.observedPaseo;
+      if (paseo) this.trackPermissionCheck(loaded, paseo);
       try {
         await this.store.withRootLock(serverId, rootCommanderId, async () => {
           if (this.disposed || seq !== this.settingsSeq) return;
@@ -3410,7 +3696,9 @@ export class SwarmRuntimeService {
           if (!result.ok) throw new Error(result.code);
           this.emit(result.state, "reset");
         });
-        if (seq === this.settingsSeq && this.enabled()) await this.watchdog.notifyRootActivity(key);
+        if (seq === this.settingsSeq && (this.enabled() || this.permissionChecks.has(key))) {
+          await this.watchdog.notifyRootActivity(key);
+        }
       } catch {
         if (!this.disposed) console.warn("Swarm settings reconciliation failed for one Root.");
       }
@@ -3554,12 +3842,23 @@ export class SwarmRuntimeService {
 
   async flush() {
     await this.watchdog.flush();
+    await Promise.allSettled(this.permissionWork);
+    await this.permissions.flush();
+    await this.watchdog.flush();
     await this.store.flush();
   }
 
   async dispose() {
     this.disposed = true;
     this.disposeController.abort();
+    if (this.startupRetry) clearTimeout(this.startupRetry);
+    this.observedPaseo = undefined;
+    this.permissions.dispose();
+    this.permissionChecks.clear();
+    this.pendingPermissionRecovery.clear();
+    this.permissionRecoveries.clear();
+    for (const { timer } of this.permissionRechecks.values()) clearTimeout(timer);
+    this.permissionRechecks.clear();
     this.agentTitles.clear();
     if (this.statusExpiry) clearTimeout(this.statusExpiry.timer);
     this.statusListeners.clear();
@@ -3575,6 +3874,8 @@ export class SwarmRuntimeService {
     this.evictedAnonymousTurns.clear();
     await Promise.all([...this.dispatchers.values()].map(coordinator => coordinator.dispose()));
     this.dispatchers.clear();
+    await Promise.allSettled(this.permissionWork);
+    this.permissionWork.clear();
     await this.store.dispose();
     this.views.clear();
     this.lastCommittedScanSeq.clear();

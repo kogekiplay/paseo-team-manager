@@ -1,4 +1,7 @@
-import type { PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
+import type {
+  PluginTabLocation,
+  PluginWorkspaceLayoutState,
+} from "@getpaseo/plugin/client";
 import type {
   DesktopQaStatusOutput,
   PreviewCommanderPromptOutput,
@@ -3146,6 +3149,77 @@ export function shouldForceReloadPanelCatalogOnOpen(params: {
   return false;
 }
 
+export type PanelCatalogAutoLoadDecision =
+  | { readonly action: "skip" }
+  | {
+      readonly action: "load";
+      readonly force: boolean;
+      readonly refresh: boolean;
+    };
+
+export function buildPanelCatalogAutoCatchupKey(params: {
+  readonly scopeKey: string;
+  readonly workspaceCatalogVersion: string | null | undefined;
+  readonly workspaceCatalogFresh?: boolean | undefined;
+}): string {
+  return `${params.scopeKey}|${params.workspaceCatalogVersion ?? ""}|${params.workspaceCatalogFresh ?? ""}`;
+}
+
+export function decidePanelCatalogAutoLoad(params: {
+  readonly panelVisible: boolean;
+  readonly hasTabId: boolean;
+  readonly panelCatalogStatus: ScopedCatalogStatus;
+  readonly panelCatalogFresh: boolean | null;
+  readonly panelCatalogVersion: string | null;
+  readonly workspaceCatalogVersion: string | null | undefined;
+  readonly workspaceCatalogFresh?: boolean | undefined;
+  readonly effectivePanelCatalogFresh?: boolean | null;
+  readonly catchupKey?: string | null;
+  readonly attemptedCatchupKey?: string | null;
+}): PanelCatalogAutoLoadDecision {
+  if (params.hasTabId && !params.panelVisible) {
+    return { action: "skip" };
+  }
+  if (params.panelCatalogStatus === "loading") {
+    return { action: "skip" };
+  }
+  if (
+    shouldForceReloadPanelCatalogOnOpen({
+      panelCatalogStatus: params.panelCatalogStatus,
+      panelCatalogFresh: params.panelCatalogFresh,
+      panelCatalogVersion: params.panelCatalogVersion,
+      workspaceCatalogVersion: params.workspaceCatalogVersion,
+      workspaceCatalogFresh: params.workspaceCatalogFresh,
+      effectivePanelCatalogFresh: params.effectivePanelCatalogFresh,
+    })
+  ) {
+    if (
+      params.panelCatalogStatus === "loaded" &&
+      params.catchupKey &&
+      params.attemptedCatchupKey === params.catchupKey
+    ) {
+      return { action: "skip" };
+    }
+    return {
+      action: "load",
+      force: true,
+      refresh:
+        params.panelCatalogStatus === "error" ||
+        params.panelCatalogFresh === false ||
+        params.workspaceCatalogFresh === false ||
+        params.effectivePanelCatalogFresh === false,
+    };
+  }
+  if (params.panelCatalogStatus === "idle") {
+    return {
+      action: "load",
+      force: false,
+      refresh: false,
+    };
+  }
+  return { action: "skip" };
+}
+
 export interface PanelCatalogWorkspaceSyncDecision {
   readonly shouldRefresh: boolean;
   readonly reason: "stale-catalog" | "newer-version" | "recovered-catalog" | null;
@@ -5316,6 +5390,7 @@ export function slashArgsRequireHostPresets(rawArgs: string): boolean {
 
 export type WorkspaceLayoutMainPlacement =
   | { readonly type: "focused" }
+  | { readonly type: "beside" }
   | { readonly type: "pane"; readonly paneId: string };
 
 export interface WorkspaceLayoutDashboardController {
@@ -5330,7 +5405,10 @@ export interface WorkspaceLayoutDashboardController {
     },
   ): unknown;
   get?: () => PluginWorkspaceLayoutState;
-  move?: (tabId: string, placement: WorkspaceLayoutMainPlacement) => unknown;
+  move?: (
+    tabId: string,
+    placement: WorkspaceLayoutMainPlacement,
+  ) => PluginTabLocation | void;
   focus?: (tabId: string) => void;
 }
 
@@ -5421,6 +5499,679 @@ function isMatchingDashboardTab(
   return tabAgentId === rootCommanderId;
 }
 
+export const PASEO_DESKTOP_SPLIT_MIN_WIDTH = 600;
+
+export type ComposerSwarmRootResolutionResult =
+  | {
+      readonly status: "resolved";
+      readonly target: ComposerSwarmPillPressTarget | null;
+    }
+  | { readonly status: "error" };
+
+export type ComposerSwarmPillResolutionStatus =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "error";
+
+export interface ComposerSwarmPillResolvedTargetCache {
+  readonly key: string;
+  readonly status: "ready" | "error";
+  readonly target: ComposerSwarmPillPressTarget | null;
+}
+
+export interface SwarmDashboardWindowRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface SwarmDashboardPresenceEntry {
+  readonly workspaceId: string;
+  readonly tabId: string | null;
+  readonly rootCommanderId: string;
+  readonly rect: SwarmDashboardWindowRect | null;
+}
+
+export interface SwarmDashboardPresenceRegistry {
+  upsert(instanceId: string, entry: SwarmDashboardPresenceEntry): void;
+  remove(instanceId: string): void;
+  getWorkspaceEntries(
+    workspaceId: string,
+  ): readonly SwarmDashboardPresenceEntry[];
+  subscribe(listener: () => void): () => void;
+  clear(): void;
+}
+
+const EMPTY_SWARM_DASHBOARD_PRESENCE_ENTRIES: readonly SwarmDashboardPresenceEntry[] =
+  Object.freeze([]);
+
+function areWindowRectsEqual(
+  a: SwarmDashboardWindowRect | null,
+  b: SwarmDashboardWindowRect | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.width === b.width &&
+    a.height === b.height
+  );
+}
+
+function arePresenceEntriesEqual(
+  a: SwarmDashboardPresenceEntry,
+  b: SwarmDashboardPresenceEntry,
+): boolean {
+  return (
+    a.workspaceId === b.workspaceId &&
+    a.tabId === b.tabId &&
+    a.rootCommanderId === b.rootCommanderId &&
+    areWindowRectsEqual(a.rect, b.rect)
+  );
+}
+
+export function createSwarmDashboardPresenceRegistry(): SwarmDashboardPresenceRegistry {
+  const entries = new Map<string, SwarmDashboardPresenceEntry>();
+  const cachedByWorkspace = new Map<
+    string,
+    readonly SwarmDashboardPresenceEntry[]
+  >();
+  const listeners = new Set<() => void>();
+
+  const notify = (): void => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  return {
+    upsert(instanceId: string, entry: SwarmDashboardPresenceEntry): void {
+      const normalizedEntry: SwarmDashboardPresenceEntry = {
+        workspaceId: entry.workspaceId.trim(),
+        tabId: entry.tabId?.trim() || null,
+        rootCommanderId: entry.rootCommanderId.trim(),
+        rect: entry.rect,
+      };
+      const prev = entries.get(instanceId);
+      if (prev && arePresenceEntriesEqual(prev, normalizedEntry)) {
+        return;
+      }
+      entries.set(instanceId, normalizedEntry);
+      if (prev) {
+        cachedByWorkspace.delete(prev.workspaceId);
+      }
+      cachedByWorkspace.delete(normalizedEntry.workspaceId);
+      notify();
+    },
+
+    remove(instanceId: string): void {
+      const prev = entries.get(instanceId);
+      if (!prev) {
+        return;
+      }
+      entries.delete(instanceId);
+      cachedByWorkspace.delete(prev.workspaceId);
+      notify();
+    },
+
+    getWorkspaceEntries(
+      workspaceId: string,
+    ): readonly SwarmDashboardPresenceEntry[] {
+      const normalizedWorkspaceId = workspaceId.trim();
+      if (!normalizedWorkspaceId) {
+        return EMPTY_SWARM_DASHBOARD_PRESENCE_ENTRIES;
+      }
+      const cached = cachedByWorkspace.get(normalizedWorkspaceId);
+      if (cached) {
+        return cached;
+      }
+      const list: SwarmDashboardPresenceEntry[] = [];
+      for (const entry of entries.values()) {
+        if (entry.workspaceId === normalizedWorkspaceId) {
+          list.push(entry);
+        }
+      }
+      const snapshot =
+        list.length === 0
+          ? EMPTY_SWARM_DASHBOARD_PRESENCE_ENTRIES
+          : Object.freeze(list);
+      cachedByWorkspace.set(normalizedWorkspaceId, snapshot);
+      return snapshot;
+    },
+
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    clear(): void {
+      if (entries.size === 0 && cachedByWorkspace.size === 0) {
+        return;
+      }
+      entries.clear();
+      cachedByWorkspace.clear();
+      notify();
+    },
+  };
+}
+
+export function isPositiveWindowRect(
+  rect: SwarmDashboardWindowRect | null | undefined,
+): rect is SwarmDashboardWindowRect {
+  return (
+    rect !== null &&
+    rect !== undefined &&
+    Number.isFinite(rect.x) &&
+    Number.isFinite(rect.y) &&
+    Number.isFinite(rect.width) &&
+    Number.isFinite(rect.height) &&
+    rect.width > 0 &&
+    rect.height > 0
+  );
+}
+
+export function isSwarmDashboardVisiblyRightOfComposer(params: {
+  readonly dashboardRect: SwarmDashboardWindowRect | null | undefined;
+  readonly pillRect: SwarmDashboardWindowRect | null | undefined;
+}): boolean {
+  if (
+    !isPositiveWindowRect(params.dashboardRect) ||
+    !isPositiveWindowRect(params.pillRect)
+  ) {
+    return false;
+  }
+  const dash = params.dashboardRect;
+  const pill = params.pillRect;
+  const isStrictlyToRight =
+    dash.x > pill.x && dash.x >= pill.x + pill.width - 2;
+  const baselineY = pill.y + pill.height;
+  const overlapsVertically =
+    dash.y <= baselineY && dash.y + dash.height >= baselineY;
+  return isStrictlyToRight && overlapsVertically;
+}
+
+export function buildComposerSwarmPillPolicySignature(
+  settings: {
+    readonly enabled?: boolean;
+    readonly autoApplyToNewTopLevelAgents?: boolean;
+    readonly defaultPresetId?: string;
+    readonly workspaceOverrides?: Readonly<
+      Record<
+        string,
+        {
+          readonly enabled?: boolean;
+          readonly presetId?: string;
+        }
+      >
+    >;
+    readonly excludedDirectories?: readonly string[];
+  },
+  workspaceId: string,
+  agentCwd?: string | null,
+): string {
+  const overrides = settings.workspaceOverrides;
+  const normalizedWorkspaceId = workspaceId.trim();
+  const hasDirectWorkspaceOverride =
+    overrides !== undefined &&
+    workspaceId.length > 0 &&
+    Object.prototype.hasOwnProperty.call(overrides, workspaceId);
+  const hasTrimmedWorkspaceOverride =
+    !hasDirectWorkspaceOverride &&
+    overrides !== undefined &&
+    normalizedWorkspaceId.length > 0 &&
+    Object.prototype.hasOwnProperty.call(overrides, normalizedWorkspaceId);
+
+  let workspaceOverrideSig: string;
+  if (hasDirectWorkspaceOverride || hasTrimmedWorkspaceOverride) {
+    const exactOverride = hasDirectWorkspaceOverride
+      ? overrides![workspaceId]
+      : overrides![normalizedWorkspaceId];
+    const overrideEnabled =
+      exactOverride?.enabled === undefined
+        ? ""
+        : exactOverride.enabled
+          ? "1"
+          : "0";
+    const overridePreset = exactOverride?.presetId?.trim() ?? "";
+    workspaceOverrideSig = `exact:${overrideEnabled}:${overridePreset}`;
+  } else {
+    const serializedOverrides = overrides
+      ? Object.entries(overrides)
+          .map(([rawKey, entry]) => {
+            const key = rawKey.trim();
+            const entryEnabled =
+              entry?.enabled === undefined ? "" : entry.enabled ? "1" : "0";
+            const entryPreset = entry?.presetId?.trim() ?? "";
+            return `${key}=${entryEnabled}:${entryPreset}`;
+          })
+          .join("\u001f")
+      : "";
+    workspaceOverrideSig = `path:${agentCwd?.trim() ?? ""}:${serializedOverrides}`;
+  }
+
+  const excludedDirs = Array.isArray(settings.excludedDirectories)
+    ? settings.excludedDirectories
+        .map((dir) => (typeof dir === "string" ? dir.trim() : ""))
+        .filter(Boolean)
+        .sort()
+        .join("\u001f")
+    : "";
+  return [
+    settings.enabled === undefined ? "" : settings.enabled ? "1" : "0",
+    settings.autoApplyToNewTopLevelAgents === undefined
+      ? ""
+      : settings.autoApplyToNewTopLevelAgents
+        ? "1"
+        : "0",
+    settings.defaultPresetId?.trim() ?? "",
+    workspaceOverrideSig,
+    excludedDirs,
+  ].join("|");
+}
+
+export function buildComposerSwarmPillTargetCacheKey(params: {
+  readonly workspaceId: string;
+  readonly agentId: string;
+  readonly agentCwd?: string | null;
+  readonly swarmActive?: boolean;
+  readonly verifiedRootCommanderIds?: readonly string[];
+  readonly sessionIdentitySignature?: string | null;
+  readonly teamPolicySignature?: string | null;
+}): string {
+  const normalizedRoots = normalizeVerifiedSwarmRootIds(
+    params.verifiedRootCommanderIds,
+  )
+    .slice()
+    .sort()
+    .join(",");
+  const swarmFlag =
+    params.swarmActive === undefined
+      ? ""
+      : params.swarmActive
+        ? "1"
+        : "0";
+  const sessionSig = params.sessionIdentitySignature?.trim() ?? "";
+  const policySig = params.teamPolicySignature?.trim() ?? "";
+  return `${params.workspaceId.trim()}|${params.agentId.trim()}|${params.agentCwd?.trim() ?? ""}|${swarmFlag}|${normalizedRoots}|${sessionSig}|${policySig}`;
+}
+
+export function shouldCommitSwarmPillTargetResolution(params: {
+  readonly mounted: boolean;
+  readonly requestSeq: number;
+  readonly latestSeq: number;
+  readonly requestCacheKey: string;
+  readonly currentCacheKey: string;
+}): boolean {
+  return (
+    params.mounted &&
+    params.requestSeq === params.latestSeq &&
+    params.requestCacheKey === params.currentCacheKey
+  );
+}
+
+export function listConfirmedRightSideSwarmDashboardRootIds(params: {
+  readonly layoutState: PluginWorkspaceLayoutState | null | undefined;
+  readonly panelId: string;
+  readonly workspaceId: string;
+  readonly currentAgentId: string;
+  readonly supportsDesktopSplitPanes: boolean;
+  readonly presenceEntries: readonly SwarmDashboardPresenceEntry[];
+  readonly pillRect: SwarmDashboardWindowRect | null | undefined;
+  readonly pillWindowWidth?: number;
+  readonly pillWindowHeight?: number;
+  readonly currentWindowWidth?: number;
+  readonly currentWindowHeight?: number;
+}): readonly string[] {
+  if (!params.supportsDesktopSplitPanes) {
+    return [];
+  }
+  if (
+    params.currentWindowWidth !== undefined &&
+    params.pillWindowWidth !== undefined &&
+    params.currentWindowWidth !== params.pillWindowWidth
+  ) {
+    return [];
+  }
+  if (
+    params.currentWindowHeight !== undefined &&
+    params.pillWindowHeight !== undefined &&
+    params.currentWindowHeight !== params.pillWindowHeight
+  ) {
+    return [];
+  }
+  if (!isPositiveWindowRect(params.pillRect)) {
+    return [];
+  }
+  if (
+    !params.layoutState ||
+    !Array.isArray(params.layoutState.tabs) ||
+    !Array.isArray(params.layoutState.panes) ||
+    params.presenceEntries.length === 0
+  ) {
+    return [];
+  }
+
+  const mainPanes = params.layoutState.panes.filter(
+    (pane) => pane.kind === "main",
+  );
+  if (mainPanes.length < 2) {
+    return [];
+  }
+
+  const normalizedCurrentAgentId = params.currentAgentId.trim();
+  let chatPaneId: string | null = null;
+  if (normalizedCurrentAgentId) {
+    const chatTab = params.layoutState.tabs.find(
+      (tab) =>
+        tab.panelId === "paseo/agent" &&
+        typeof tab.params?.agentId === "string" &&
+        tab.params.agentId.trim() === normalizedCurrentAgentId &&
+        tab.paneId !== null,
+    );
+    if (chatTab) {
+      chatPaneId = chatTab.paneId;
+    }
+  }
+  if (chatPaneId === null) {
+    chatPaneId = params.layoutState.focusedPaneId ?? null;
+  }
+
+  const activeNonChatMainPanes = new Map<string, string>();
+  for (const pane of mainPanes) {
+    if (pane.id === chatPaneId || !pane.activeTabId) {
+      continue;
+    }
+    activeNonChatMainPanes.set(pane.id, pane.activeTabId);
+  }
+  if (activeNonChatMainPanes.size === 0) {
+    return [];
+  }
+
+  const normalizedWorkspaceId = params.workspaceId.trim();
+  const candidates: Array<{
+    readonly rootCommanderId: string;
+    readonly x: number;
+    readonly right: number;
+  }> = [];
+
+  for (const tab of params.layoutState.tabs) {
+    if (
+      tab.paneId === null ||
+      activeNonChatMainPanes.get(tab.paneId) !== tab.id
+    ) {
+      continue;
+    }
+    const matchesPanel =
+      tab.panelId === params.panelId ||
+      tab.panelId.endsWith(`/${params.panelId}`);
+    if (!matchesPanel) {
+      continue;
+    }
+    const tabRootId =
+      typeof tab.params?.agentId === "string"
+        ? tab.params.agentId.trim()
+        : typeof tab.params?.rootCommanderId === "string"
+          ? tab.params.rootCommanderId.trim()
+          : "";
+    if (!tabRootId) {
+      continue;
+    }
+
+    for (const entry of params.presenceEntries) {
+      if (entry.workspaceId.trim() !== normalizedWorkspaceId) {
+        continue;
+      }
+      if (entry.rootCommanderId.trim() !== tabRootId) {
+        continue;
+      }
+      if (entry.tabId !== null && entry.tabId.trim() !== tab.id) {
+        continue;
+      }
+      if (
+        !isSwarmDashboardVisiblyRightOfComposer({
+          dashboardRect: entry.rect,
+          pillRect: params.pillRect,
+        })
+      ) {
+        continue;
+      }
+      const rect = entry.rect!;
+      candidates.push({
+        rootCommanderId: tabRootId,
+        x: rect.x,
+        right: rect.x + rect.width,
+      });
+    }
+  }
+
+  if (candidates.length === 0) {
+    return [];
+  }
+
+  let bestX = -Infinity;
+  let bestRight = -Infinity;
+  for (const candidate of candidates) {
+    if (
+      candidate.x > bestX ||
+      (candidate.x === bestX && candidate.right > bestRight)
+    ) {
+      bestX = candidate.x;
+      bestRight = candidate.right;
+    }
+  }
+
+  const confirmedRootIds: string[] = [];
+  for (const candidate of candidates) {
+    if (
+      candidate.x === bestX &&
+      candidate.right === bestRight &&
+      !confirmedRootIds.includes(candidate.rootCommanderId)
+    ) {
+      confirmedRootIds.push(candidate.rootCommanderId);
+    }
+  }
+
+  return confirmedRootIds;
+}
+
+export function listVisibleRightSideSwarmDashboardRootIds(
+  layoutState: PluginWorkspaceLayoutState | null | undefined,
+  params: {
+    readonly panelId: string;
+    readonly currentAgentId: string;
+    readonly supportsDesktopSplitPanes: boolean;
+  },
+): readonly string[] {
+  if (!params.supportsDesktopSplitPanes) {
+    return [];
+  }
+  if (
+    !layoutState ||
+    !Array.isArray(layoutState.tabs) ||
+    !Array.isArray(layoutState.panes)
+  ) {
+    return [];
+  }
+
+  const mainPanes = layoutState.panes.filter((pane) => pane.kind === "main");
+  if (mainPanes.length < 2) {
+    return [];
+  }
+  const rightmostMainPane = mainPanes[mainPanes.length - 1]!;
+  if (!rightmostMainPane.activeTabId) {
+    return [];
+  }
+
+  const normalizedCurrentAgentId = params.currentAgentId.trim();
+  let chatPaneId: string | null = null;
+  if (normalizedCurrentAgentId) {
+    const chatTab = layoutState.tabs.find(
+      (tab) =>
+        tab.panelId === "paseo/agent" &&
+        typeof tab.params?.agentId === "string" &&
+        tab.params.agentId.trim() === normalizedCurrentAgentId &&
+        tab.paneId !== null,
+    );
+    if (chatTab) {
+      chatPaneId = chatTab.paneId;
+    }
+  }
+  if (chatPaneId === null) {
+    chatPaneId = layoutState.focusedPaneId ?? null;
+  }
+  if (chatPaneId === rightmostMainPane.id) {
+    return [];
+  }
+
+  const visibleRootIds: string[] = [];
+  for (const tab of layoutState.tabs) {
+    if (
+      tab.paneId !== rightmostMainPane.id ||
+      tab.id !== rightmostMainPane.activeTabId
+    ) {
+      continue;
+    }
+    const matchesPanel =
+      tab.panelId === params.panelId ||
+      tab.panelId.endsWith(`/${params.panelId}`);
+    if (!matchesPanel) {
+      continue;
+    }
+    const tabRootId =
+      typeof tab.params?.agentId === "string"
+        ? tab.params.agentId.trim()
+        : typeof tab.params?.rootCommanderId === "string"
+          ? tab.params.rootCommanderId.trim()
+          : "";
+    if (tabRootId && !visibleRootIds.includes(tabRootId)) {
+      visibleRootIds.push(tabRootId);
+    }
+  }
+  return visibleRootIds;
+}
+
+export function shouldHideComposerSwarmPillForRightDashboard(params: {
+  readonly visible: boolean;
+  readonly swarmActive: boolean;
+  readonly verifiedRootCommanderIds: readonly string[];
+  readonly currentWorkspaceId: string;
+  readonly currentTargetKey: string;
+  readonly visibleRightDashboardRootIds: readonly string[];
+  readonly resolvedTargetCache: ComposerSwarmPillResolvedTargetCache | null;
+  readonly resolutionStatus?: ComposerSwarmPillResolutionStatus;
+}): boolean {
+  if (!params.visible || params.visibleRightDashboardRootIds.length === 0) {
+    return false;
+  }
+  if (
+    params.resolutionStatus !== undefined &&
+    params.resolutionStatus !== "ready"
+  ) {
+    return false;
+  }
+  const cache = params.resolvedTargetCache;
+  if (
+    !cache ||
+    cache.status !== "ready" ||
+    cache.key !== params.currentTargetKey
+  ) {
+    return false;
+  }
+  const outcome = resolveComposerSwarmPillClickOutcome({
+    swarmActive: params.swarmActive,
+    resolvedTarget: cache.target,
+    verifiedRootCommanderIds: params.verifiedRootCommanderIds,
+    currentWorkspaceId: params.currentWorkspaceId,
+  });
+  if (outcome.action !== "open") {
+    return false;
+  }
+  const normalizedCurrentWorkspaceId = params.currentWorkspaceId.trim();
+  const targetWorkspaceId = outcome.target.workspaceId?.trim() || "";
+  if (
+    !normalizedCurrentWorkspaceId ||
+    !targetWorkspaceId ||
+    targetWorkspaceId !== normalizedCurrentWorkspaceId
+  ) {
+    return false;
+  }
+  return params.visibleRightDashboardRootIds.includes(
+    outcome.target.rootCommanderId.trim(),
+  );
+}
+
+export function isSwarmDashboardVisibleInMainPane(
+  layoutState: PluginWorkspaceLayoutState | null | undefined,
+  params: {
+    readonly panelId: string;
+    readonly agentId: string;
+    readonly verifiedRootCommanderIds: readonly string[];
+    readonly supportsDesktopSplitPanes?: boolean;
+    readonly currentWorkspaceId?: string;
+    readonly swarmActive?: boolean;
+    readonly resolvedTarget?: ComposerSwarmPillPressTarget | null;
+    readonly hasResolvedTarget?: boolean;
+  },
+): boolean {
+  const visibleRightIds = listVisibleRightSideSwarmDashboardRootIds(
+    layoutState,
+    {
+      panelId: params.panelId,
+      currentAgentId: params.agentId,
+      supportsDesktopSplitPanes: params.supportsDesktopSplitPanes ?? true,
+    },
+  );
+  if (visibleRightIds.length === 0) {
+    return false;
+  }
+
+  if (params.hasResolvedTarget || params.resolvedTarget !== undefined) {
+    const workspaceId = params.currentWorkspaceId?.trim() ?? "";
+    const key = buildComposerSwarmPillTargetCacheKey({
+      workspaceId,
+      agentId: params.agentId,
+    });
+    return shouldHideComposerSwarmPillForRightDashboard({
+      visible: true,
+      swarmActive: params.swarmActive ?? true,
+      verifiedRootCommanderIds: params.verifiedRootCommanderIds,
+      currentWorkspaceId: workspaceId,
+      currentTargetKey: key,
+      visibleRightDashboardRootIds: visibleRightIds,
+      resolvedTargetCache: {
+        key,
+        status: "ready",
+        target: params.resolvedTarget ?? null,
+      },
+    });
+  }
+
+  const currentAgentId = params.agentId.trim();
+  const roots = params.verifiedRootCommanderIds
+    .map((id) => id.trim())
+    .filter(Boolean);
+
+  let targetRootId: string | null = null;
+  if (currentAgentId && roots.includes(currentAgentId)) {
+    targetRootId = currentAgentId;
+  } else if (roots.length === 1) {
+    targetRootId = roots[0]!;
+  } else if (roots.length === 0) {
+    targetRootId = currentAgentId || null;
+  } else {
+    return false;
+  }
+  if (!targetRootId) {
+    return false;
+  }
+  return visibleRightIds.includes(targetRootId);
+}
+
 function resolveMainPanePlacementFromState(
   state: PluginWorkspaceLayoutState | null | undefined,
 ): WorkspaceLayoutMainPlacement {
@@ -5449,7 +6200,8 @@ function openDashboardInMainWorkspacePane(
 ): void {
   const state =
     typeof layout.get === "function" ? layout.get() : undefined;
-  const placement = resolveMainPanePlacementFromState(state);
+  const mainPlacement = resolveMainPanePlacementFromState(state);
+  const besidePlacement: WorkspaceLayoutMainPlacement = { type: "beside" };
 
   if (state && Array.isArray(state.tabs)) {
     const existingTab = state.tabs.find((tab) =>
@@ -5460,43 +6212,96 @@ function openDashboardInMainWorkspacePane(
       const currentPane = existingTab.paneId
         ? paneById.get(existingTab.paneId)
         : undefined;
+      const mainPanes = state.panes.filter((pane) => pane.kind === "main");
+      const rightmostMainPane =
+        mainPanes.length >= 2 ? mainPanes[mainPanes.length - 1] : undefined;
+      const inIndependentRightMainPane =
+        currentPane?.kind === "main" &&
+        rightmostMainPane !== undefined &&
+        currentPane.id === rightmostMainPane.id;
       const inExplorerPane =
         currentPane?.kind === "explorer" ||
         (existingTab.paneId !== null &&
           currentPane === undefined &&
-          placement.type === "pane");
-      if (inExplorerPane && typeof layout.move === "function") {
-        layout.move(existingTab.id, placement);
-        layout.focus?.(existingTab.id);
-        return;
-      }
-      if (
-        !inExplorerPane &&
+          mainPlacement.type === "pane");
+      const buriedInFocusedMainPane =
+        !inIndependentRightMainPane &&
         currentPane?.kind === "main" &&
-        typeof layout.focus === "function"
+        Boolean(state.focusedPaneId) &&
+        currentPane.id === state.focusedPaneId &&
+        existingTab.id !== state.focusedTabId;
+
+      if (inExplorerPane || buriedInFocusedMainPane) {
+        if (typeof layout.move === "function") {
+          let needsMainFallback = false;
+          try {
+            const moved = layout.move(existingTab.id, besidePlacement);
+            if (inExplorerPane && moved && typeof moved === "object" && "paneId" in moved) {
+              const movedPaneId = moved.paneId;
+              const latestState =
+                typeof layout.get === "function" ? layout.get() : state;
+              const latestPane = movedPaneId
+                ? latestState?.panes.find((pane) => pane.id === movedPaneId)
+                : undefined;
+              needsMainFallback =
+                movedPaneId === existingTab.paneId ||
+                movedPaneId === null ||
+                (latestPane !== undefined && latestPane.kind !== "main");
+            }
+          } catch {
+            needsMainFallback = true;
+          }
+          if (needsMainFallback) {
+            try {
+              layout.move(existingTab.id, mainPlacement);
+            } catch {
+              // Ignore fallback move errors and still focus the existing tab.
+            }
+          }
+          layout.focus?.(existingTab.id);
+          return;
+        }
+        if (!inExplorerPane && typeof layout.focus === "function") {
+          layout.focus(existingTab.id);
+          return;
+        }
+      } else if (
+        existingTab.paneId === null ||
+        currentPane?.kind === "main"
       ) {
-        layout.focus(existingTab.id);
-        return;
+        if (typeof layout.focus === "function") {
+          layout.focus(existingTab.id);
+          return;
+        }
       }
     }
   }
 
-  layout.open(
-    {
-      panelId,
-      params: { agentId: rootCommanderId },
-    },
-    { placement, intent: "reveal" },
-  );
+  const target = {
+    panelId,
+    params: { agentId: rootCommanderId },
+  };
+  try {
+    layout.open(target, { placement: besidePlacement, intent: "reveal" });
+  } catch {
+    layout.open(target, { placement: mainPlacement, intent: "reveal" });
+  }
 }
 
 /**
- * Opens the Swarm Dashboard for a resolved Root target in a main workspace pane
- * (Wave 6B P2-2 / R2-P2-3 / v0.19.1 P1-5).
+ * Opens the Swarm Dashboard for a resolved Root target beside the focused
+ * workspace pane (with automatic fallback to a main workspace pane, never
+ * Explorer) (Wave 6B P2-2 / R2-P2-3 / v0.19.1 P1-5).
  *
- * - Inspects `workspaceLayout.get()` to target a `"main"` pane (never Explorer).
- * - When a matching dashboard tab is already open in Explorer, moves it into
- *   the target main pane via `workspaceLayout.move(...)` and focuses it.
+ * - Defaults to `{ placement: { type: "beside" }, intent: "reveal" }` so desktop
+ *   hosts split/reuse the right-hand side pane without covering the commander
+ *   conversation, falling back to `resolveMainPanePlacementFromState(state)` if
+ *   the host rejects `"beside"`.
+ * - When a matching dashboard tab is already open in Explorer or buried as an
+ *   inactive tab inside the currently focused main pane, moves it via
+ *   `workspaceLayout.move(tabId, { type: "beside" })` (with main-pane fallback)
+ *   and focuses it; if it is already in a separate main pane, mobile sheet, or
+ *   already focused, only focuses it without moving.
  * - Cross-workspace (`targetWorkspaceId !== currentWorkspaceId`): opens in
  *   Root's workspace and switches foreground via `navigation.openWorkspace` or
  *   `client.openPanel(..., { workspaceId, agentId: rootCommanderId, location: "workspace" })`.

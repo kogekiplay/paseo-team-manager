@@ -44,18 +44,24 @@ import {
 import type * as DesktopQaSettingsModule from "../desktop-qa-settings.tsx";
 import {
   buildAgentDisplaySignature,
+  buildComposerSwarmPillPolicySignature,
+  buildComposerSwarmPillTargetCacheKey,
   buildPanelAgentGroupKey,
   classifyDesktopQaTabIndicator,
   classifyResponsiveWidth,
   classifySessionTitleMutationFeedback,
   createHostTeamSettingsReader,
+  createSwarmDashboardPresenceRegistry,
   DEFAULT_SETTINGS_TAB,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
   getCompactMemberPoolSummary,
+  listConfirmedRightSideSwarmDashboardRootIds,
   openSwarmDashboardForRootTarget,
   SwarmDashboardOpenError,
+  shouldCommitSwarmPillTargetResolution,
   shouldFetchDesktopQaStatus,
+  shouldHideComposerSwarmPillForRightDashboard,
   slashArgsRequireHostPresets,
   splitPresetMembers,
 } from "../settings-layout-model.ts";
@@ -106,6 +112,7 @@ import {
   removeExcludedDirectory,
   removePoolSlot,
   removeSessionMemberOverride,
+  resolveCatalogModelLabel,
   resolveProviderBrandKey,
   resolveSwarmRootCommanderId,
   resolveSwarmRootTarget,
@@ -849,6 +856,178 @@ describe("semantic model spec pills and model pool helpers", () => {
       );
       assert.equal(pills.some((p) => p.kind === "thinking"), false);
     }
+  });
+
+  it("resolves catalog model friendly labels and wires them into buildModelSpecPills while keeping raw model keys stable", () => {
+    const rawModelId =
+      "nexus-plan/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast";
+    const friendlyLabel =
+      "DeepSeek V4.1 Flash 1214 Ultra-fast · Fireworks Nexus";
+    const providers: ProviderCatalogEntry[] = [
+      {
+        provider: "Codex",
+        label: "Codex",
+        enabled: true,
+        status: "ready",
+        defaultModeId: "auto",
+        modes: [],
+        models: [
+          {
+            id: rawModelId,
+            label: "   ",
+            thinkingOptions: [],
+          },
+          {
+            id: rawModelId,
+            label: `  ${friendlyLabel}  `,
+            thinkingOptions: [],
+          },
+          {
+            id: "codex/blank-label",
+            label: "   ",
+            thinkingOptions: [],
+          },
+          {
+            id: "codex/empty-label",
+            label: "",
+            thinkingOptions: [],
+          },
+        ],
+        controls: [],
+      },
+    ];
+
+    // Exact match resolves friendly label and supports case-insensitive + trimmed provider matching
+    assert.equal(
+      resolveCatalogModelLabel("codex", rawModelId, providers),
+      friendlyLabel,
+    );
+    assert.equal(
+      resolveCatalogModelLabel("  CODEX  ", `  ${rawModelId}  `, providers),
+      friendlyLabel,
+    );
+
+    // Fallback to trimmed raw model ID when providers omitted, unknown model/provider, or empty/whitespace catalog label
+    assert.equal(resolveCatalogModelLabel("codex", rawModelId), rawModelId);
+    assert.equal(
+      resolveCatalogModelLabel("codex", "unknown/model", providers),
+      "unknown/model",
+    );
+    assert.equal(
+      resolveCatalogModelLabel("claude", rawModelId, providers),
+      rawModelId,
+    );
+    assert.equal(
+      resolveCatalogModelLabel("codex", "codex/blank-label", providers),
+      "codex/blank-label",
+    );
+    assert.equal(
+      resolveCatalogModelLabel("codex", "codex/empty-label", providers),
+      "codex/empty-label",
+    );
+    assert.equal(resolveCatalogModelLabel("codex", "   ", providers), "");
+
+    // buildModelSpecPills renders friendly label on model pill while preserving stable raw model key
+    const pillsWithCatalog = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: rawModelId,
+        thinkingOptionId: "xhigh",
+        modeId: "",
+      },
+      "zh-CN",
+      providers,
+    );
+    assert.deepEqual(
+      pillsWithCatalog.find((pill) => pill.kind === "model"),
+      {
+        key: `model:${rawModelId}`,
+        kind: "model",
+        label: friendlyLabel,
+        providerKey: "codex",
+      },
+    );
+
+    // Case-insensitive provider match inside buildModelSpecPills
+    const upperProviderPills = buildModelSpecPills(
+      {
+        provider: "CODEX",
+        model: rawModelId,
+        thinkingOptionId: "",
+        modeId: "",
+      },
+      "en",
+      providers,
+    );
+    assert.deepEqual(
+      upperProviderPills.find((pill) => pill.kind === "model"),
+      {
+        key: `model:${rawModelId}`,
+        kind: "model",
+        label: friendlyLabel,
+        providerKey: "codex",
+      },
+    );
+
+    // Omitting providers or hitting unknown/blank-label entries falls back to raw model ID
+    const pillsWithoutCatalog = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: rawModelId,
+        thinkingOptionId: "",
+        modeId: "",
+      },
+      "zh-CN",
+    );
+    assert.deepEqual(
+      pillsWithoutCatalog.find((pill) => pill.kind === "model"),
+      {
+        key: `model:${rawModelId}`,
+        kind: "model",
+        label: rawModelId,
+        providerKey: "codex",
+      },
+    );
+
+    const pillsWithBlankLabel = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: "codex/blank-label",
+        thinkingOptionId: "",
+        modeId: "",
+      },
+      "zh-CN",
+      providers,
+    );
+    assert.deepEqual(
+      pillsWithBlankLabel.find((pill) => pill.kind === "model"),
+      {
+        key: "model:codex/blank-label",
+        kind: "model",
+        label: "codex/blank-label",
+        providerKey: "codex",
+      },
+    );
+
+    const pillsWithUnknownModel = buildModelSpecPills(
+      {
+        provider: "codex",
+        model: "codex/unknown-model",
+        thinkingOptionId: "",
+        modeId: "",
+      },
+      "zh-CN",
+      providers,
+    );
+    assert.deepEqual(
+      pillsWithUnknownModel.find((pill) => pill.kind === "model"),
+      {
+        key: "model:codex/unknown-model",
+        kind: "model",
+        label: "codex/unknown-model",
+        providerKey: "codex",
+      },
+    );
   });
 
   it("resolves provider brand keys and detects dark surface colors accurately", () => {
@@ -4477,10 +4656,22 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
       );
     }
 
+    const layoutModelSrc = fs.readFileSync(
+      path.join(repoRoot, "client", "settings-layout-model.ts"),
+      "utf8",
+    );
     assert.match(panelSrc, /isCommanderSwarmPoolChild\(item\)/);
     assert.match(panelSrc, /effectivePanelCatalogFresh/);
     assert.match(panelSrc, /resolveEffectivePanelCatalogFresh/);
-    assert.match(panelSrc, /shouldForceReloadPanelCatalogOnOpen/);
+    assert.match(panelSrc, /decidePanelCatalogAutoLoad/);
+    assert.match(panelSrc, /buildPanelCatalogAutoCatchupKey/);
+    assert.match(panelSrc, /catalogLoadedSeq/);
+    assert.match(panelSrc, /autoCatchupAttemptedKeyRef/);
+    assert.match(
+      panelSrc,
+      /if\s*\(\s*nextState\.status\s*===\s*"loaded"\s*\)\s*\{\s*setCatalogLoadedSeq\(/,
+    );
+    assert.match(layoutModelSrc, /shouldForceReloadPanelCatalogOnOpen/);
     assert.match(
       panelSrc,
       /panelCatalogError !== null \|\|\s*panelCatalog\?\.catalogFresh === false/,
@@ -5009,12 +5200,12 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     });
 
     assert.deepEqual(events, [
-      'move:tab-dash-root:{"type":"pane","paneId":"pane-main-root"}',
+      'move:tab-dash-root:{"type":"beside"}',
       "focus:tab-dash-root",
       "nav:ws-root",
     ]);
 
-    // 2. Cross-worktree WITHOUT navigation or openPanelOnClient: moves Explorer tab to main pane THEN calls openPanelFallback with resolved target
+    // 2. Cross-worktree WITHOUT navigation or openPanelOnClient: moves Explorer tab beside main pane THEN calls openPanelFallback with resolved target
     events.length = 0;
     openSwarmDashboardForRootTarget({
       target: { rootCommanderId: "root-cmd-1", workspaceId: "ws-root" },
@@ -5031,7 +5222,7 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     });
 
     assert.deepEqual(events, [
-      'move:tab-dash-root:{"type":"pane","paneId":"pane-main-root"}',
+      'move:tab-dash-root:{"type":"beside"}',
       "focus:tab-dash-root",
       "fallback:swarm-dashboard:ws-root:root-cmd-1",
     ]);
@@ -5421,5 +5612,152 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
       resolveTeamSlashCommand("swarm-dashboard", okB.values.presets),
       { kind: "dashboard" },
     );
+  });
+
+  it("[v0.19.2 R11 P2-1/P2-2/P2-3] preserves strict error & unknown-workspace fail-open in index.client.tsx and verifies end-to-end pill visibility invariants", () => {
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "..",
+    );
+    const indexSrc = fs.readFileSync(
+      path.join(repoRoot, "index.client.tsx"),
+      "utf8",
+    );
+    const detailedStart = indexSrc.indexOf(
+      "const resolveDashboardRootTargetDetailed =",
+    );
+    const legacyStart = indexSrc.indexOf(
+      "const resolveDashboardRootTarget =",
+    );
+    assert.ok(
+      detailedStart > 0 && legacyStart > detailedStart,
+      "resolveDashboardRootTargetDetailed must be defined alongside resolveDashboardRootTarget",
+    );
+    const detailedBlock = indexSrc.slice(detailedStart, legacyStart);
+    assert.doesNotMatch(
+      detailedBlock,
+      /\.catch\(\(\)\s*=>\s*null\)/,
+      "resolveDashboardRootTargetDetailed must NEVER swallow RPC failures into null",
+    );
+    assert.match(detailedBlock, /return\s*\{\s*status:\s*"error"\s*\}/);
+    assert.match(
+      detailedBlock,
+      /rpc\(getSessionTeamStateRpc,\s*\{\s*agentId,\s*cwd\s*\}\)/,
+      "strict team.session_state lookup must NOT pass workspaceId hint",
+    );
+    assert.doesNotMatch(
+      detailedBlock,
+      /rpc\(getSessionTeamStateRpc,\s*\{[^}]*\bworkspaceId\b/,
+      "no strict getSessionTeamStateRpc call may pass workspaceId hint",
+    );
+    assert.doesNotMatch(
+      detailedBlock,
+      /\bresolved\.workspaceId\b/,
+      "strict resolver must never trust workspaceState-backfilled resolved.workspaceId",
+    );
+
+    // Verify end-to-end invariant: unknown workspaceId or error never hides pill even with confirmed right-side presence
+    const registry = createSwarmDashboardPresenceRegistry();
+    registry.upsert("d1", {
+      workspaceId: "ws-1",
+      tabId: "tab-board",
+      rootCommanderId: "root-A",
+      rect: { x: 640, y: 40, width: 560, height: 780 },
+    });
+    const confirmed = listConfirmedRightSideSwarmDashboardRootIds({
+      layoutState: {
+        focusedPaneId: "pane-left",
+        focusedTabId: "tab-chat",
+        explorer: { visible: false },
+        panes: [
+          {
+            id: "pane-left",
+            kind: "main",
+            tabIds: ["tab-chat"],
+            activeTabId: "tab-chat",
+          },
+          {
+            id: "pane-right",
+            kind: "main",
+            tabIds: ["tab-board"],
+            activeTabId: "tab-board",
+          },
+        ],
+        tabs: [
+          {
+            id: "tab-chat",
+            paneId: "pane-left",
+            panelId: "paseo/agent",
+            locations: ["workspace"],
+            title: "Commander",
+            modified: false,
+            params: { agentId: "root-A" },
+          },
+          {
+            id: "tab-board",
+            paneId: "pane-right",
+            panelId: "paseo-team-manager/swarm-dashboard",
+            locations: ["workspace", "explorer"],
+            title: "Swarm Dashboard",
+            modified: false,
+            params: { agentId: "root-A" },
+          },
+        ],
+      },
+      panelId: "swarm-dashboard",
+      workspaceId: "ws-1",
+      currentAgentId: "root-A",
+      supportsDesktopSplitPanes: true,
+      presenceEntries: registry.getWorkspaceEntries("ws-1"),
+      pillRect: { x: 100, y: 740, width: 110, height: 28 },
+    });
+    assert.deepEqual(confirmed, ["root-A"]);
+
+    const key = buildComposerSwarmPillTargetCacheKey({
+      workspaceId: "ws-1",
+      agentId: "root-A",
+      swarmActive: true,
+      verifiedRootCommanderIds: ["root-A"],
+    });
+    assert.equal(
+      shouldHideComposerSwarmPillForRightDashboard({
+        visible: true,
+        swarmActive: true,
+        verifiedRootCommanderIds: ["root-A"],
+        currentWorkspaceId: "ws-1",
+        currentTargetKey: key,
+        visibleRightDashboardRootIds: confirmed,
+        resolvedTargetCache: {
+          key,
+          status: "ready",
+          target: { rootCommanderId: "root-A", workspaceId: null },
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      shouldCommitSwarmPillTargetResolution({
+        mounted: true,
+        requestSeq: 1,
+        latestSeq: 2,
+        requestCacheKey: key,
+        currentCacheKey: key,
+      }),
+      false,
+    );
+    // P2-1 contract: path-key workspaceOverrides invalidate policy signature when workspaceId has no exact override
+    const sigBase = buildComposerSwarmPillPolicySignature(
+      { enabled: true, workspaceOverrides: {} },
+      "ws-1",
+      "/repo",
+    );
+    const sigTilde = buildComposerSwarmPillPolicySignature(
+      { enabled: true, workspaceOverrides: { "~/repo": { enabled: false } } },
+      "ws-1",
+      "/repo",
+    );
+    assert.notEqual(sigBase, sigTilde);
+    registry.clear();
   });
 });
