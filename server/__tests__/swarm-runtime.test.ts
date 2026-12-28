@@ -1287,6 +1287,33 @@ test("an older scan cannot overwrite a newer workspace view or leak its events a
   assert.equal(await runtime.getWorkspaceBoardSummary(paseo, root.id, { workspaceId: "new", scanResult: scanned }), null);
 });
 
+test("claim_files selects the bound task's hint only after ownership, attempt and version checks", async t => {
+  const { dispatch, state, attach, board } = await fixture(t, 2);
+  const { dispatches } = success(await dispatch({ operationId: "plan", tasks: [
+    { ...task, taskId: "dynamic", claimScopes: ["generated"] },
+    { ...task, taskId: "static", writePaths: ["export.ts"] },
+  ] }));
+  const generator = await attach(dispatches[0], "generator");
+  const exporter = await attach(dispatches[1], "exporter");
+  const files = {
+    action: "claim_files", taskId: "static", operationId: "files", paths: ["export.ts"], attempt: 1, expectedVersion: 2,
+  };
+  assert.deepEqual(await board(files, exporter), { ok: false, code: "UNAUTHORIZED" });
+  success(await board(claim("dynamic"), generator));
+  success(await board(claim("static"), exporter));
+  const before = state().board;
+  for (const stale of [{ attempt: 2 }, { expectedVersion: 1 }]) {
+    const result = await board({ ...files, ...stale }, exporter);
+    denied(result, "VERSION_CONFLICT");
+    assert.ok(!("hint" in result));
+  }
+  assert.deepEqual(await board({ ...files, taskId: "dynamic" }, generator), { ok: false, code: "CLAIM_SCOPE_VIOLATION" });
+  const result = await board(files, exporter);
+  denied(result, "CLAIM_SCOPE_VIOLATION");
+  assert.ok("hint" in result && result.hint?.includes("静态 writePaths"));
+  assert.deepEqual(state().board, before);
+});
+
 test("reassignment retires the previous ticket and redispatches the same task ID at attempt two", async t => {
   const { dispatch, state, attach, board, env } = await fixture(t, 1);
   const input = { operationId: "first", tasks: [{ ...task, taskId: "a", writePaths: ["server/file.ts"] }] };

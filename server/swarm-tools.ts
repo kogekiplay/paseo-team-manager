@@ -172,7 +172,7 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 查黑板，events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现、blocker 或契约。mention 指定 toAgentId、toTaskId、toRoleId 之一。claim_files、release_files 带 paths 与 attempt。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
+    description: "read 查黑板，events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现、blocker 或契约。mention 指定 toAgentId、toTaskId、toRoleId 之一。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {

@@ -3759,6 +3759,22 @@ export class SwarmRuntimeService {
     if (!shouldCommit()) return fail("VERSION_CONFLICT");
     const key = rootKey(serverId, rootCommanderId);
     const { result, cache, replayed } = claimSwarmFilesWithReplay(board, target, scope, this.conflictCache.get(key));
+    if (!result.ok && result.code === "CLAIM_SCOPE_VIOLATION") {
+      const task = board.tasks.find(item => item.taskId === target.taskId);
+      if (!task) return result;
+      if (!task.claimScopes?.length) {
+        const hint = task.writePaths.length
+          ? "本任务使用静态 writePaths 授权（无 claimScopes），无需调用 claim_files；claim 任务后可直接写入 writePaths 范围内文件，勿因无 claimScopes 标记 blocked。"
+          : "本任务为只读任务（无 writePaths 与 claimScopes），禁止写入或认领文件。";
+        return { ...result, hint };
+      }
+      if (task.writePaths.length) {
+        return {
+          ...result,
+          hint: "请先 read 核对任务的 claimScopes，仅认领 claimScopes 范围内的动态文件；静态 writePaths 内文件无需 claim_files，claim 任务后可直接写入。",
+        };
+      }
+    }
     if (result.ok || !result.conflicts) return result;
     if (replayed) return { ...result, ...this.conflictAudits.get(result.conflicts) };
     // An external holder deliberately omits the path. Record only our own matching request.

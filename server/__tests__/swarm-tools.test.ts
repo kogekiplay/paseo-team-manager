@@ -10,6 +10,7 @@ import { WindowFeaturesSchema, WorkflowTargetSchema, WorkflowValueRefSchema } fr
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS } from "../../shared/settings.ts";
 import { SwarmReservationTicketSchema } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { sanitizeSwarmHint } from "../../shared/swarm-plan.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import { SwarmWatchdogWarningSchema } from "../../shared/swarm-watchdog.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
@@ -232,6 +233,50 @@ test("a text-only MCP host can dispatch, subscribe, retry and complete a worktre
   assert.deepEqual(await failure(planTool, plan), { ok: false, code: "SWARM_INACTIVE" });
   assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "SWARM_INACTIVE" });
 });
+
+test("team_swarm_board explains when static writes and dynamic claims are permitted", async t => {
+  const { boardTool } = await setup(t);
+  assert.ok(boardTool.description.includes(
+    "仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。",
+  ));
+});
+
+for (const { taskId, boundaries, hint } of [
+  {
+    taskId: "static", boundaries: { writePaths: ["export.ts"] },
+    hint: "本任务使用静态 writePaths 授权（无 claimScopes），无需调用 claim_files；claim 任务后可直接写入 writePaths 范围内文件，勿因无 claimScopes 标记 blocked。",
+  },
+  {
+    taskId: "read-only", boundaries: {},
+    hint: "本任务为只读任务（无 writePaths 与 claimScopes），禁止写入或认领文件。",
+  },
+  {
+    taskId: "mixed", boundaries: { writePaths: ["export.ts"], claimScopes: ["generated"] },
+    hint: "请先 read 核对任务的 claimScopes，仅认领 claimScopes 范围内的动态文件；静态 writePaths 内文件无需 claim_files，claim 任务后可直接写入。",
+  },
+  {
+    taskId: "dynamic", boundaries: { claimScopes: ["generated"] },
+    hint: "请先 read 核对任务的 claimScopes，再认领范围内的文件。",
+  },
+]) {
+  test("CLAIM_SCOPE_VIOLATION preserves the " + taskId + " task hint in both MCP channels", async t => {
+    const { boardTool, board, dispatch, execute, createAgent } = await setup(t);
+    const { dispatches } = await dispatch(commander, { operationId: "plan", tasks: [{ ...task, taskId, ...boundaries }] });
+    const worker = await createAgent(commander, dispatches[0], "exporter");
+    const claimed = await board(worker, { action: "claim", operationId: "claim", taskId, expectedVersion: 1 });
+    assert.ok("taskVersion" in claimed);
+    const result = await execute(boardTool, {
+      action: "claim_files", operationId: "files", taskId, paths: ["export.ts"], attempt: 1, expectedVersion: claimed.taskVersion,
+    }, worker);
+    assert.equal(result.isError, true);
+    assert.equal(sanitizeSwarmHint(hint), hint);
+    const expected = { ok: false, code: "CLAIM_SCOPE_VIOLATION", hint };
+    assert.deepEqual(result.structuredContent, expected);
+    // The Paseo host forwards AgentToolResult.text as the first MCP text block.
+    const content = [{ type: "text", text: result.text }];
+    assert.deepEqual(textPayload(content[0].text), expected);
+  });
+}
 
 test("VERSION_CONFLICT gives plan, board read/events and write distinct public recovery instructions", async t => {
   const { planTool, boardTool, failure, dispatch } = await setup(t);
@@ -489,25 +534,33 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     createRenameSessionTool(getSettings, homeDir, createPaseoCliSessionTitleWriter(), () => "ready"),
     desktopTool(), boardTool, planTool,
   ];
-  assert.deepEqual(tools.map(tool => tool.name), [
-    "team_get_roster", "team_update_member_model", "team_rename_session", "team_desktop_qa_lock",
-    "team_swarm_board", "team_swarm_plan",
-  ]);
-  function check(name: string, schema: z.ZodType) {
+  function check(name: string, schema: z.ZodType, target: "draft-7" | "draft-2020-12" = "draft-2020-12") {
+    const sizes: number[] = [];
     for (const io of ["input", "output"] as const) {
-      const json = z.toJSONSchema(schema, { io });
+      const json = z.toJSONSchema(schema, { io, target });
       if (name.startsWith("team_")) {
         const wire = JSON.stringify(json);
         assert.doesNotMatch(wire, /\$ref|\$defs|\\[pP]\{/);
         if (name.startsWith("team_swarm_")) assert.ok(Buffer.byteLength(wire) < 4096);
-        t.diagnostic(name + " " + io + " " + Buffer.byteLength(wire) + " bytes");
+        sizes.push(Buffer.byteLength(wire));
       }
       for (const [path, pattern] of schemaPatterns(json, name + "." + io)) {
         assert.doesNotMatch(pattern, /\\[pP]\{|\\x00-\\x1f/, path + " " + pattern);
       }
     }
+    return sizes;
   }
-  for (const tool of tools) check(tool.name, tool.input);
+  // v0.20.1 wire sizes in bytes, input and output for each draft.
+  assert.deepEqual(tools.map(tool => [
+    tool.name, check(tool.name, tool.input, "draft-7"), check(tool.name, tool.input, "draft-2020-12"),
+  ]), [
+    ["team_get_roster", [85, 114], [90, 119]],
+    ["team_update_member_model", [560, 560], [565, 565]],
+    ["team_rename_session", [190, 190], [195, 195]],
+    ["team_desktop_qa_lock", [15944, 15944], [15949, 15949]],
+    ["team_swarm_board", [3150, 3150], [3155, 3155]],
+    ["team_swarm_plan", [4069, 4069], [4074, 4074]],
+  ]);
   for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {
     if (schema instanceof z.ZodType) check(name, schema);
   }
