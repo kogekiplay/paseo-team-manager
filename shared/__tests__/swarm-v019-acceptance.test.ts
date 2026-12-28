@@ -238,9 +238,9 @@ export function testV019Acceptance(kit: SwarmTestKit) {
       { swarmActive: false }, { peerWakeEnabled: false }]) assert.deepEqual(targets({ ...post, ...change }), []);
   });
 
-  test("role expansion is atomic at 3 for Worker and Lead and 12 for Root", () => {
+  test("role expansion is atomic at 8 for Worker and Lead and 32 for Root", () => {
     for (const role of ["worker", "lead", "commander"]) {
-      const limit = role === "commander" ? 12 : 3;
+      const limit = role === "commander" ? 32 : 8;
       for (const count of [limit, limit + 1]) {
         const board = running(register([spec("T1", { allowLeadSpawn: role === "lead" }),
           ...Array.from({ length: count }, (_, index) => spec("f" + index, { roleId: "frontend" }))]));
@@ -369,7 +369,9 @@ export function testV019Acceptance(kit: SwarmTestKit) {
       [rootKey]: { ...cursor, pausedReason: "closed" as const } } };
     assert.deepEqual(runtime.pruneSwarmRuntimePrivateState(stale, bytes(retained)), retained);
     assert.deepEqual(state.pendingNotifications, pending);
-    const large = { ...state, pendingNotifications: [...pending, ...Array(2000).fill({ ...intent, throughSeq: 10 })] };
+    const unread = { ...intent, throughSeq: 10 };
+    const count = Math.ceil(runtime.MAX_SWARM_RUNTIME_PRIVATE_BYTES / bytes(unread));
+    const large = { ...state, pendingNotifications: [...pending, ...Array(count).fill(unread)] };
     assert.equal(runtime.SwarmRuntimePrivateStateSchema.safeParse(large).success, false);
     const compact = runtime.pruneSwarmRuntimePrivateState(large);
     assert.deepEqual(compact, { ...small, pendingNotifications: [{ needsResync: true, fromSeq: 6, throughSeq: 10 }] });

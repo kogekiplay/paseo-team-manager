@@ -1243,7 +1243,7 @@ async function fillPrivateSnapshot(f: Awaited<ReturnType<typeof fixture>>) {
   const saved = await f.store.saveState(f.state(), patch);
   assert.ok(saved.ok);
   const size = () => Buffer.byteLength(JSON.stringify(swarmPrivateFields(f.state())));
-  assert.equal(size(), 131_072);
+  assert.equal(size(), 524_288);
   const transitions: [string, number][] = [];
   const stop = f.store.subscribe(() => {
     const record = f.state().permissionDeliveries?.[0];
@@ -1251,14 +1251,14 @@ async function fillPrivateSnapshot(f: Awaited<ReturnType<typeof fixture>>) {
   });
   return (statuses: string[]) => {
     stop();
-    assert.deepEqual(transitions, statuses.map(status => [status, 131_072]));
+    assert.deepEqual(transitions, statuses.map(status => [status, 524_288]));
     assert.deepEqual(f.state().failureKeys, patch.failureKeys);
     assert.deepEqual(f.state().wakeAttempts, patch.wakeAttempts);
     assert.deepEqual(f.state().permissionDeliveries, []);
   };
 }
 
-test("a full 131072-byte snapshot preserves the Lead route through closure, reopen and resolution", async t => {
+test("a full 524288-byte snapshot preserves the Lead route through closure, reopen and resolution", async t => {
   const f = await fixture(t);
   await f.before();
   const messageId = f.sends[0].options.messageId;
@@ -1278,7 +1278,7 @@ test("a full 131072-byte snapshot preserves the Lead route through closure, reop
   assert.equal(f.options.queued, "");
 });
 
-test("a full 131072-byte snapshot retains an unacked timeout until late enqueue is withdrawn", async t => {
+test("a full 524288-byte snapshot retains an unacked timeout until late enqueue is withdrawn", async t => {
   const f = await fixture(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   f.options.requireQueued = true;
@@ -1459,13 +1459,13 @@ for (const boundary of ["cold", "new-run", "completed"]) {
   });
 }
 
-test("legacy private snapshots and all five equal-width recipient locks survive real 128 KiB compaction", () => {
+test("legacy private snapshots and all five equal-width recipient locks survive real 512 KiB compaction", () => {
   const statuses = ["pending", "settled", "retract", "unacked", "standby"] as const;
   assert.ok(statuses.every(status => Buffer.byteLength(status) === 7));
   const locks = Array.from({ length: MAX_SWARM_PERMISSION_IDS }, (_, i) => ({
     digest: i.toString(16).padStart(64, "0"), recipientId: "lead", status: statuses[i % statuses.length],
   }));
-  assert.equal(MAX_SWARM_RUNTIME_PRIVATE_BYTES, 131_072);
+  assert.equal(MAX_SWARM_RUNTIME_PRIVATE_BYTES, 524_288);
   assert.equal(MAX_SWARM_PERMISSION_IDS, 256);
   assert.deepEqual(SwarmRuntimePrivateStateSchema.parse({}), {});
   const first = locks[0];
@@ -1474,13 +1474,13 @@ test("legacy private snapshots and all five equal-width recipient locks survive 
     [...locks, { ...first, digest: "a".repeat(64) }]]) {
     assert.equal(SwarmRuntimePrivateStateSchema.safeParse({ permissionDeliveries: invalid }).success, false);
   }
-  const pendingNotifications = Array.from({ length: 2500 }, (_, index) => ({
+  const pendingNotifications = Array.from({ length: 11000 }, (_, index) => ({
     fromSeq: index + 1, throughSeq: index + 1, needsResync: true as const,
   }));
   const state = { permissionDeliveries: locks, pendingNotifications };
   assert.ok(Buffer.byteLength(JSON.stringify(state)) > MAX_SWARM_RUNTIME_PRIVATE_BYTES);
   const pruned = pruneSwarmRuntimePrivateState(state);
   assert.deepEqual(pruned.permissionDeliveries, locks);
-  assert.deepEqual(pruned.pendingNotifications, [{ fromSeq: 1, throughSeq: 2500, needsResync: true }]);
+  assert.deepEqual(pruned.pendingNotifications, [{ fromSeq: 1, throughSeq: 11000, needsResync: true }]);
   assert.throws(() => pruneSwarmRuntimePrivateState(state, 100), /SNAPSHOT_TOO_LARGE/);
 });

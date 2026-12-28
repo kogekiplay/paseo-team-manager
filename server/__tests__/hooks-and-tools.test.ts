@@ -1661,7 +1661,7 @@ test("team_get_roster records compact board progress and authoritative slots and
   assert.doesNotMatch(baseline.text!, /swarmProgress|runId|revision/);
   assert.equal(Object.hasOwn(snapshots[0], "swarmProgress"), false);
   values = { ...configured, swarmMode: buildSwarmModeTogglePatch(undefined, true, {
-    durationHours: null, concurrencyMode: "target", targetConcurrency: 4,
+    durationHours: null, concurrencyMode: "target", targetConcurrency: 4, dispatchStyle: "aggressive",
   }) };
   const plan = await runtime.planDispatch(paseo, agent, {
     operationId: "reserve", tasks: [{ taskId: "first", title: "Implement", roleId: "backend", goal: "private work" }],
@@ -1678,6 +1678,7 @@ test("team_get_roster records compact board progress and authoritative slots and
   });
   assert.deepEqual(extractEmbeddedRosterOutput(result).snapshot?.swarmProgress, snapshots[1].swarmProgress);
   assert.match(result.text!, /黑板.*完成 0\/1.*预留 1.*权威可用槽位 3/);
+  assert.match(result.text!, /高扇出.*每批≤32项/);
   const progress = snapshots[1].swarmProgress!;
   for (const key of ["runId", "revision", "pendingTasks", "failedTasks", "leadCount", "helperCount", "bottleneckReason"] as const) {
     assert.ok(result.text!.includes(JSON.stringify(key) + ":" + JSON.stringify(progress[key])), key);

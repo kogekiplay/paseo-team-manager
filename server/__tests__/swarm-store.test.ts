@@ -781,13 +781,15 @@ test("oversized pending intent becomes one resync range and irreducible private 
   const directory = await temporaryDirectory(t);
   const store = new SwarmStore({ directory, now });
   const initial = success(await store.getOrCreateRun(server, root, generation));
-  const pendingNotifications = Array.from({ length: 3500 }, (_, index) => ({
+  const pendingNotifications = Array.from({ length: 14000 }, (_, index) => ({
     fromSeq: index + 1, throughSeq: index + 2, needsResync: true as const,
   }));
   const saved = success(await store.saveState(initial, { pendingNotifications }));
-  assert.deepEqual(saved.pendingNotifications, [{ fromSeq: 1, throughSeq: 3501, needsResync: true }]);
+  assert.deepEqual(saved.pendingNotifications, [{ fromSeq: 1, throughSeq: 14001, needsResync: true }]);
   const before = await readFile(snapshotPath(directory));
-  const handoffs = [{ taskId: "task", attempt: 1, decisions: Array(64).fill("界".repeat(1000)) }];
+  const handoffs = Array.from({ length: 3 }, (_, i) => ({
+    taskId: "task" + i, attempt: 1, decisions: Array(64).fill("界".repeat(1000)),
+  }));
   assert.deepEqual(await store.saveState(saved, { handoffs }), { ok: false, code: "SNAPSHOT_TOO_LARGE" });
   assert.deepEqual(await readFile(snapshotPath(directory)), before);
   assert.equal(store.getState(server, root), saved);

@@ -122,10 +122,10 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   async function loadRun(paseo: HostPaseoApi, id: string) {
     const serverId = swarmServerId(paseo, id);
     if (!serverId || !isReady()) return null;
-    // While Swarm stays off only a cold open needs to check for a persisted run.
+    // Reuse an empty lookup until a run is published, settings change or the session closes.
     if (emptyRoots.get(id) === serverId && !swarmStore.getState(serverId, id)) return null;
     const state = await swarmRuntime.loadRun(serverId, id);
-    if (!state && isReady() && !resolveSwarmModeState(cache.getSettings().swarmMode).active) emptyRoots.set(id, serverId);
+    if (!state && isReady()) emptyRoots.set(id, serverId);
     return state;
   }
   let workflowStore: WorkflowStore | undefined;
@@ -408,7 +408,10 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         }
         const allowLeadSpawn = swarm.active && authorization.status === "active" && roleKind === "lead" &&
           swarm.maxDepth === 2 && request.capabilities.tools && !request.capabilities.disabledTools.includes("create_agent");
-        swarmContext = { active: true, roleKind, maxDepth: swarm.maxDepth, taskId: task.taskId, allowLeadSpawn };
+        swarmContext = {
+          active: swarm.active && authorization.status === "active", roleKind, maxDepth: swarm.maxDepth,
+          dispatchStyle: swarm.dispatchStyle, taskId: task.taskId, allowLeadSpawn,
+        };
       }
       // A ticket-only child has no independent role or Commander authority.
       if (identity.kind !== "team-member" || (guarded && !swarmContext)) return skip();
@@ -444,8 +447,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const openSwarm = resolveSwarmModeState(openSettings.swarmMode);
     const { providers, fresh } = driftCatalog;
     const { resolved } = resolvePresetMembers(preset, providers, request.provider, openSwarm, { catalogFresh: fresh });
+    let swarmCapacityKnown = false;
     const driftedSubagents = await listCommanderDriftedSubagents(
-      context.paseo, request.agentId, resolved, presetId, { catalogProviders: providers },
+      context.paseo, request.agentId, resolved, presetId, {
+        catalogProviders: providers, onCapacityKnown: () => { swarmCapacityKnown = true; },
+      },
     );
     const canRename = titleSettingsStatus() === "ready" && canOfferSessionRename(request, cache.getSettings(), homeDir) &&
       (await probeSessionTitleCapability(sessionTitleWriter, () => context.paseo.agents.ref(request.agentId)?.address?.serverId, context.signal)).available;
@@ -456,8 +462,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const postSwarm = resolveSwarmModeState(cache.getSettings().swarmMode);
       if (refreshed.fresh && postSwarm.active && postSwarm.providers.length > 0) catalog = refreshed;
     }
-    const run = !resolveSwarmModeState(cache.getSettings().swarmMode).active
-      ? await loadRun(context.paseo, request.agentId).catch(() => null) : null;
+    const serverId = swarmServerId(context.paseo, request.agentId);
+    // Re-enabling Swarm does not reactivate a persisted draining run.
+    const cached = serverId && resolveSwarmModeState(cache.getSettings().swarmMode).active
+      ? swarmStore.getState(serverId, request.agentId) : null;
+    const run = cached ?? await loadRun(context.paseo, request.agentId).catch(() => null);
     while (needsCheck()) await checkDispatch();
     if (guarded) return skip();
     const currentSettings = injectionSettings();
@@ -465,7 +474,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const tools = canRename && revision === syncRevision && titleSettingsStatus() === "ready" && !context.signal?.aborted
       ? [...commanderTools, renameTool] : commanderTools;
     if (disposed || runtime.configGeneration.get(request.agentId) !== config || runtime.opened.get(request.agentId) !== opened) return;
-    const active = resolveSwarmModeState(currentSettings.swarmMode).active;
+    const active = resolveSwarmModeState(currentSettings.swarmMode).active && run?.board.status !== "draining";
     const attachSwarm = isReady() && !context.signal?.aborted && (active || run?.board.status === "draining") &&
       resolveEffectiveTeamConfig({ ...request, settings: currentSettings, homeDir }).enabled;
     if (attachSwarm) {
@@ -474,8 +483,16 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     if (revision === syncRevision) scheduleAutoArchive(context.paseo, request.agentId, request);
     const driftCurrent = revision === syncRevision && catalog === driftCatalog && fresh === catalog.fresh;
     const allTools = attachSwarm ? [...tools, ...(active ? swarmTools : [boardTool])] : tools;
-    return applyAgentOpenBefore(request, currentSettings, allTools, homeDir, catalog,
-      driftCurrent ? { driftedSubagents, swarmMode: openSwarm } : []);
+    const promptSettings = run?.board.status === "draining" ? { ...currentSettings, swarmMode: undefined } : currentSettings;
+    const result = applyAgentOpenBefore(request, promptSettings, allTools, homeDir, catalog, {
+      driftedSubagents: driftCurrent ? driftedSubagents : [], swarmMode: openSwarm,
+      swarmCapacityKnown: swarmCapacityKnown && !run?.corrupted,
+    });
+    if (run?.board.status === "draining" && result?.tools.includes(boardTool) && request.capabilities.appendSystemPrompt) {
+      const guidance = "### Swarm 排空中\n本轮只用 team_swarm_board 核对现有任务并收尾。待成员提交证据、所有任务结算后调用 complete_run。";
+      return { ...result, appendSystemPrompt: [...(result.appendSystemPrompt ?? []), guidance] };
+    }
+    return result;
   });
   function rememberEndedLabels(agentId: string, labels: Readonly<Record<string, string>>) {
     const immutable = extractIdentityLabels(labels);

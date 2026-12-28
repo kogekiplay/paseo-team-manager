@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { TeamMemberSchema } from "./settings.ts";
-import { isCommanderSwarmPoolChild, SwarmMaxDepthSchema } from "./swarm-mode.ts";
+import { DEFAULT_LEAD_MAX_HELPERS, isCommanderSwarmPoolChild, SwarmMaxDepthSchema } from "./swarm-mode.ts";
 import type { SwarmDispatchJob } from "./swarm-runtime-state.ts";
 import { parseSwarmAgentMarkers } from "./swarm-scope.ts";
 
@@ -184,7 +184,7 @@ function memberRole(agent: SwarmCapacityAgent) {
   return !agent.sessionKind || agent.sessionKind === "team-member" ? agent.roleId : null;
 }
 
-function measureCapacity(input: SwarmCapacityInput) {
+export function measureCapacity(input: SwarmCapacityInput) {
   const { rootCommanderId } = input;
   const parsedCap = SwarmAuthoritativeCapacitySchema.shape.totalCap.safeParse(input.totalCap);
   const totalCap = parsedCap.success ? parsedCap.data : null;
@@ -300,7 +300,7 @@ export function reserveSwarmSlots(
   requests: readonly SwarmReservationRequest[],
   capacityInput: Omit<SwarmCapacityInput, "reservations" | "nowMs">,
   nowMs: number,
-  { ttlMs, worktreeTtlMs, maxHelpersPerLead = 3 }: {
+  { ttlMs, worktreeTtlMs, maxHelpersPerLead = DEFAULT_LEAD_MAX_HELPERS }: {
     ttlMs?: number;
     worktreeTtlMs?: number;
     maxHelpersPerLead?: number;

@@ -10,6 +10,12 @@ export const MAX_SWARM_MULTIPLIER = 16;
 export const SWARM_MAX_DEPTH_VALUES = [1, 2] as const;
 export type SwarmMaxDepth = (typeof SWARM_MAX_DEPTH_VALUES)[number];
 export const DEFAULT_SWARM_MAX_DEPTH: SwarmMaxDepth = 2;
+export const DEFAULT_LEAD_MAX_HELPERS = 8;
+export const MAX_SWARM_PLAN_BATCH = 32;
+export const SWARM_DISPATCH_STYLES = ["balanced", "aggressive"] as const;
+export const SwarmDispatchStyleSchema = z.enum(SWARM_DISPATCH_STYLES);
+export type SwarmDispatchStyle = z.infer<typeof SwarmDispatchStyleSchema>;
+export const DEFAULT_SWARM_DISPATCH_STYLE: SwarmDispatchStyle = "balanced";
 export const SwarmMaxDepthSchema = z.union([z.literal(1), z.literal(2)]);
 export const SWARM_PROVIDER_POLICIES = ["filter", "override"] as const;
 export const SwarmProviderPolicySchema = z.enum(SWARM_PROVIDER_POLICIES);
@@ -61,6 +67,7 @@ function dispatchDefaults(settings: SwarmModeSettings) {
 // Keep absent policy fields distinguishable from explicit choices across a restart.
 export const SwarmModeSettingsSchema = z.object({
   ...dispatchPreferences,
+  dispatchStyle: SwarmDispatchStyleSchema.optional(),
   enforceSwarmDispatch: z.boolean().optional(),
   enabled: z.boolean().default(false),
   providers: swarmProvidersWireSchema,
@@ -99,6 +106,7 @@ export const SwarmModeSummarySchema = z.strictObject({
 export type SwarmModeSummary = z.infer<typeof SwarmModeSummarySchema>;
 export interface ResolvedSwarmModeState extends SwarmModeSummary {
   readonly configured: SwarmModeSettings;
+  readonly dispatchStyle: SwarmDispatchStyle;
   readonly enforceSwarmDispatch: boolean;
   readonly autoDispatchEnabled: boolean;
   readonly peerWakeEnabled: boolean;
@@ -120,6 +128,7 @@ export type SwarmCapacitySummary = z.infer<typeof SwarmCapacitySummarySchema>;
 // Keep valid preferences when a hand-edited field is invalid. The wire schema stays strict.
 const defaults = DEFAULT_SWARM_MODE_SETTINGS;
 const tolerantSettings = z.object({
+  dispatchStyle: SwarmDispatchStyleSchema.catch(DEFAULT_SWARM_DISPATCH_STYLE).optional(),
   autoDispatch: z.boolean().catch(true).optional(),
   peerWake: z.boolean().catch(true).optional(),
   enforceSwarmDispatch: z.boolean().catch(true).optional(),
@@ -165,6 +174,7 @@ export function resolveSwarmModeState(raw?: SwarmModeSettings | null, nowMs = Da
   const active = enabled && (expiresAt === null ? resolveSwarmExpiryMode(configured) === "manual" : nowMs < expiresAt);
   return {
     ...configured, ...dispatchDefaults(configured), configured, expiresAt, active,
+    dispatchStyle: configured.dispatchStyle ?? DEFAULT_SWARM_DISPATCH_STYLE,
     autoDispatchEnabled: active && configured.autoDispatch !== false,
     peerWakeEnabled: active && configured.peerWake !== false,
     enforceSwarmDispatchEnabled: active && configured.enforceSwarmDispatch !== false,
@@ -192,6 +202,7 @@ export function buildSwarmModeTogglePatch(
   current: SwarmModeSettings | undefined,
   enabled: boolean,
   options: {
+    dispatchStyle?: SwarmDispatchStyle;
     autoDispatch?: boolean;
     peerWake?: boolean;
     enforceSwarmDispatch?: boolean;
@@ -207,7 +218,10 @@ export function buildSwarmModeTogglePatch(
   } = {},
 ): SwarmModeSettings {
   const settings = normalizeSwarmModeSettings(current);
-  if (!enabled) return { ...settings, enabled: false, activatedAt: null, expiresAt: null };
+  if (!enabled) {
+    const next = mergeSwarmSettings(settings, { dispatchStyle: options.dispatchStyle });
+    return { ...next, enabled: false, activatedAt: null, expiresAt: null };
+  }
   const { nowMs = Date.now(), ...preferences } = options;
   const next = mergeSwarmSettings(settings, preferences);
   return {
@@ -221,6 +235,9 @@ export function applySwarmModePatch(
 ): SwarmModeSettings {
   const previous = resolveSwarmModeState(current, nowMs);
   const next = mergeSwarmSettings(previous.configured, patch);
+  // A style edit must preserve even an inferred (unpersisted) deadline.
+  if (patch.dispatchStyle !== undefined && Object.entries(patch).every(([key, value]) =>
+    key === "dispatchStyle" || value === undefined)) return next;
   if (!next.enabled) return { ...next, activatedAt: null, expiresAt: null };
   if (patch.enabled === true) {
     return { ...next, ...dispatchDefaults(next), activatedAt: nowMs, expiresAt: next.fixedExpiresAt ?? expiration(nowMs, next.durationHours) };
@@ -308,7 +325,7 @@ interface SwarmCapMember {
   readonly swarmProviderVerified?: boolean;
 }
 
-function hasVerifiedSwarmScope(swarm: SwarmCapState, resolvedMembers: readonly SwarmCapMember[] = []): boolean {
+export function hasVerifiedSwarmScope(swarm: SwarmCapState, resolvedMembers: readonly SwarmCapMember[] = []): boolean {
   if (swarm.providers.length === 0) return true;
   // An explicit null from the resolver takes precedence over summary fields.
   return resolvedMembers.some(member => member.catalogVerifiedProvider !== undefined
@@ -367,7 +384,7 @@ export function computeSwarmCapacitySummary(
 }
 
 export function toSwarmModeSummary({
-  configured, autoDispatchEnabled, peerWakeEnabled, enforceSwarmDispatch, enforceSwarmDispatchEnabled, ...summary
+  configured, dispatchStyle, autoDispatchEnabled, peerWakeEnabled, enforceSwarmDispatch, enforceSwarmDispatchEnabled, ...summary
 }: ResolvedSwarmModeState): SwarmModeSummary {
   return summary;
 }
@@ -387,6 +404,10 @@ function omitSwarmModeFields(raw: unknown, keys: readonly (keyof SwarmModeSettin
   const swarmMode = { ...mode };
   for (const key of keys) delete swarmMode[key];
   return { ...raw, swarmMode };
+}
+
+export function downgradeTeamSettingsV021ToV020(raw: unknown): unknown {
+  return omitSwarmModeFields(raw, ["dispatchStyle"]);
 }
 
 export function downgradeTeamSettingsV020ToV019(raw: unknown): unknown {

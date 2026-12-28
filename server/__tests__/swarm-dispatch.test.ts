@@ -67,6 +67,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
       return workspaces.get(id) ?? null;
     },
   });
+  store.setClaimCoordinator(serverId, claims);
   function checkLock(action: string) {
     if (store.isRootLockHeld() || claims.isWorkspaceLockHeld()) sdkLocks.push(action);
   }
@@ -78,6 +79,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
   const probes: string[] = [];
   const worktreeRequests: { idempotencyKey: string; source: { branchName: string } }[] = [];
   const faults = {
+    beforeWorkspaceCreate: async () => {},
     beforeCreate: async (_input: Create) => {},
     afterCreate: async (_input: Create, _agent: Record<string, unknown>) => {},
     send: async (id: string, messageId: string) => { queues.set(id, [messageId]); },
@@ -158,6 +160,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
       async create(input: typeof worktreeRequests[number]) {
         checkLock("workspaces.create");
         worktreeRequests.push(input);
+        await faults.beforeWorkspaceCreate();
         if (faults.workspaceError) throw Object.assign(new Error("rejected"), { code: faults.workspaceError });
         tree("created", faults.returnBranch || input.source.branchName);
         return workspace("created");
@@ -192,7 +195,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
         dispatchId: "dispatch-" + task.taskId, taskId: task.taskId, parentAgentId: rootCommanderId,
         rootCommanderId, roleId: task.roleId, targetProvider: context.member.provider, runId: board.runId,
         generation: board.generation, taskAttempt: 1, isReuse: false, workspaceId: "main", depth: 1,
-        status: "reserved", createdAtMs: now(), updatedAtMs: now(), expiresAtMs: now() + 90000,
+        status: "reserved", createdAtMs: now(), updatedAtMs: now(), expiresAtMs: now() + (task.branchName ? 300_000 : 90_000),
       };
       const input = { board, reservation, operationId: "op", model, decision, nowMs: now() };
       const result = stageSwarmDispatch(input);
@@ -208,6 +211,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
     await coordinator.dispose();
     await store.dispose();
     store = new SwarmStore({ directory, now });
+    store.setClaimCoordinator(serverId, claims);
     const service = new SwarmDispatchCoordinator({ ...deps, store });
     t.after(() => service.dispose());
     const load = async (id: string) => {
@@ -719,26 +723,71 @@ test("CAS rejects wrong generation, attempt, dispatch, phase, nonce epoch and st
   assert.equal(requests.length, 0);
 });
 
+test("staged worktrees inherit the initial ticket deadline while old snapshots keep their 90s lease", async t => {
+  const { stage, state } = await fixture(t);
+  const [job] = await stage([{ isolation: "worktree", branchName: "long-queue" }]);
+  const [ticket] = state().reservations;
+  assert.equal(job.stagedDeadlineMs, now() + 300_000);
+  assert.equal(swarmDispatchDeadline(job, ticket), ticket.expiresAtMs);
+  assert.equal(swarmDispatchDeadline(job, { ...ticket, expiresAtMs: now() + 60_000 }), now() + 60_000);
+  const { stagedDeadlineMs, ...legacy } = job;
+  assert.equal(swarmDispatchDeadline(legacy, ticket), now() + 90_000);
+  assert.equal(swarmDispatchDeadline({ ...job, phase: "provisioning", phaseUpdatedAtMs: stagedDeadlineMs }, ticket),
+    now() + 480_000);
+});
+
+test("worktree provisioning caps each Root at four and the host at eight", async t => {
+  const { stage, coordinator, faults, worktreeRequests, requests, tree } = await fixture(t);
+  tree();
+  const jobs: SwarmDispatchJob[] = [];
+  for (const root of ["root", "second"]) {
+    jobs.push(...await stage(Array.from({ length: 5 }, (_, i) => ({
+      isolation: "worktree" as const, branchName: root + "-" + i,
+    })), root));
+  }
+  let signal!: () => void;
+  const full = new Promise<void>(resolve => { signal = resolve; });
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  faults.workspaceError = "BRANCH_CONFLICT";
+  faults.beforeWorkspaceCreate = async () => {
+    if (worktreeRequests.length === 8) signal();
+    await blocked;
+  };
+  const running = coordinator.dispatchAll(jobs);
+  try {
+    await Promise.race([full, running]);
+    await setImmediate();
+    assert.equal(worktreeRequests.length, 8);
+    assert.equal(worktreeRequests.filter(req => req.source.branchName.startsWith("root-")).length, 4);
+  } finally {
+    release();
+  }
+  assert.equal((await running).length, 10);
+  assert.equal(worktreeRequests.length, 10);
+  assert.equal(requests.length, 0);
+});
+
 test("pool caps same-Root and host-wide jobs, dispose releases running and waiting callers", async t => {
   const { stage, coordinator, faults, requests, sends, state, deps } = await fixture(t);
   const jobs: SwarmDispatchJob[] = [];
   for (const id of ["root", "two", "three", "four"]) {
-    jobs.push(...await stage([{}, {}, {}, {}], id));
+    jobs.push(...await stage(Array.from({ length: 9 }, () => ({})), id));
   }
   let signal!: () => void;
   const full = new Promise<void>(resolve => { signal = resolve; });
   let release!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
   faults.beforeCreate = async () => {
-    if (requests.length === 8) signal();
+    if (requests.length === 16) signal();
     await blocked;
   };
   const running = coordinator.dispatchAll(jobs);
   await full;
   await setImmediate();
-  assert.equal(requests.length, 8);
+  assert.equal(requests.length, 16);
   for (const id of ["root", "two", "three", "four"]) {
-    assert.ok(requests.filter(input => input.parent === id).length <= 3);
+    assert.equal(requests.filter(input => input.parent === id).length, 4);
   }
   await coordinator.dispose();
   const results = await running;
@@ -748,9 +797,9 @@ test("pool caps same-Root and host-wide jobs, dispose releases running and waiti
   await replacement.dispose();
   release();
   await setImmediate();
-  assert.equal(results.length, 16);
+  assert.equal(results.length, 36);
   assert.equal(sends.length, 0);
-  assert.equal(state().dispatchJobs!.filter(job => job.phase === "staged").length, 1);
+  assert.equal(state().dispatchJobs!.filter(job => job.phase === "staged").length, 5);
 });
 
 test("a live tool permission downgrade during SDK creation fences the first message", async t => {
@@ -847,7 +896,7 @@ test("a cold staged existingWorkspaceId excludes another Root with no static pat
 
 test("timed-out host creates keep their physical slots until late settlement, leaving siblings recoverable", async t => {
   const { deps, coordinator, faults, stage, requests, state, sends } = await fixture(t);
-  const jobs = await stage([{}, {}, {}, {}]);
+  const jobs = await stage(Array.from({ length: 9 }, () => ({})));
   const workspace = deps.paseo.workspaces.ref("main");
   t.mock.method(deps.paseo.workspaces, "ref", (id: string) => {
     assert.equal(id, "main");
@@ -860,13 +909,13 @@ test("timed-out host creates keep their physical slots until late settlement, le
   const blocked = new Promise<void>(resolve => { release = resolve; });
   const lateFailure = new Error("host rejected creation after the local timeout");
   faults.beforeCreate = async input => {
-    if (input.agentId === jobs[3].preallocatedAgentId) return;
-    if (requests.length === 3) signalFull();
+    if (input.agentId === jobs[8].preallocatedAgentId) return;
+    if (requests.length === 8) signalFull();
     await blocked;
     throw lateFailure;
   };
 
-  // Expire the real creation leases only once all three SDK calls are pending.
+  // Expire the real creation leases only once all eight SDK calls are pending.
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const dispatching = coordinator.dispatchAll(jobs);
   await full;
@@ -876,21 +925,21 @@ test("timed-out host creates keep their physical slots until late settlement, le
   t.mock.timers.tick(deadline - now());
   const results = await dispatching;
   t.mock.timers.reset();
-  assert.equal(requests.length, 3);
-  assert.deepEqual(results.slice(0, 3).map(item => item.state), Array(3).fill("outcome_unknown"));
-  assert.equal(results[3].errorCode, "DISPATCH_BUSY");
-  assert.equal((await coordinator.dispatch(jobs[3])).errorCode, "DISPATCH_BUSY");
-  assert.equal(state().dispatchJobs![3].phase, "staged");
+  assert.equal(requests.length, 8);
+  assert.deepEqual(results.slice(0, 8).map(item => item.state), Array(8).fill("outcome_unknown"));
+  assert.equal(results[8].errorCode, "DISPATCH_BUSY");
+  assert.equal((await coordinator.dispatch(jobs[8])).errorCode, "DISPATCH_BUSY");
+  assert.equal(state().dispatchJobs![8].phase, "staged");
 
   // Wait for the SDK promises tracked by the physical pool, not just the gate.
   const settled = Promise.allSettled(create.mock.calls.map(call => call.result));
   release();
-  assert.deepEqual(await settled, Array(3).fill({ status: "rejected", reason: lateFailure }));
+  assert.deepEqual(await settled, Array(8).fill({ status: "rejected", reason: lateFailure }));
   const [resumed] = await coordinator.recover(state());
-  assert.equal(resumed.taskId, jobs[3].taskId);
+  assert.equal(resumed.taskId, jobs[8].taskId);
   assert.equal(resumed.state, "queued");
-  assert.equal(requests.length, 4);
-  assert.deepEqual(sends.map(send => send.id), [jobs[3].preallocatedAgentId]);
+  assert.equal(requests.length, 9);
+  assert.deepEqual(sends.map(send => send.id), [jobs[8].preallocatedAgentId]);
 });
 
 test("expired host authorization holds capacity through late settlement, once per Worker", async t => {
@@ -909,9 +958,9 @@ test("expired host authorization holds capacity through late settlement, once pe
   }
 });
 
-test("cold admission counts durable 3/Root and 8/host across other unloaded roots", async t => {
+test("cold admission counts durable 8/Root and 16/host across other unloaded roots", async t => {
   const f = await fixture(t);
-  for (const [id, count] of [["root", 3], ["two", 3], ["three", 2]] as const) {
+  for (const [id, count] of [["root", 8], ["two", 5], ["three", 3]] as const) {
     const jobs = await f.stage(Array.from({ length: count + 1 }, () => ({})), id);
     const dispatchJobs = jobs.map((job, i) => i === count ? job : { ...job, phase: "outcome_unknown" as const });
     success(await f.store.saveState(f.state(id), { dispatchJobs }));
@@ -930,23 +979,23 @@ test("cold admission counts durable 3/Root and 8/host across other unloaded root
 
 test("late queue evidence releases a cold slot before admitting a sibling without resending", async t => {
   const f = await fixture(t);
-  const jobs = await f.stage([{}, {}, {}, {}]);
+  const jobs = await f.stage(Array.from({ length: 9 }, () => ({})));
   f.faults.send = async () => { throw new Error("uncertain"); };
-  const first = await f.coordinator.dispatchAll(jobs.slice(0, 3));
-  assert.deepEqual(first.map(item => item.errorCode), Array(3).fill("DELIVERY_UNKNOWN"));
+  const first = await f.coordinator.dispatchAll(jobs.slice(0, 8));
+  assert.deepEqual(first.map(item => item.errorCode), Array(8).fill("DELIVERY_UNKNOWN"));
   await f.coordinator.dispose();
 
   const cold = new SwarmDispatchCoordinator(f.deps);
   t.after(() => cold.dispose());
-  assert.equal((await cold.dispatch(jobs[3])).errorCode, "DISPATCH_BUSY");
+  assert.equal((await cold.dispatch(jobs[8])).errorCode, "DISPATCH_BUSY");
   f.queues.set(jobs[0].preallocatedAgentId, [jobs[0].initialMessageId]);
   f.faults.send = async () => {};
   const resumed = await cold.recover(f.state());
   assert.deepEqual(resumed.map(item => item.state), ["queued", "queued"]);
   assert.deepEqual(f.state().dispatchJobs!.map(item => item.phase),
-    ["queued", "outcome_unknown", "outcome_unknown", "queued"]);
-  assert.equal(f.requests.length, 4);
-  assert.equal(f.sends.length, 4);
+    ["queued", ...Array(7).fill("outcome_unknown"), "queued"]);
+  assert.equal(f.requests.length, 9);
+  assert.equal(f.sends.length, 9);
   assert.deepEqual(new Set(f.sends.map(send => send.options.messageId)), new Set(jobs.map(job => job.initialMessageId)));
 });
 
@@ -973,11 +1022,11 @@ test("a late closed Worker only settles the creation with the matching nonce and
   assert.deepEqual([f.requests.length, f.sends.length], [1, 0]);
 });
 
-test("three late completed workspace receipts release every timed-out slot and survive a cold reload", async t => {
+test("four late completed workspace receipts release every timed-out slot and survive a cold reload", async t => {
   const f = await fixture(t);
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: f.main });
-  const specs = ["a", "b", "c"].map(branchName => ({ branchName, isolation: "worktree" as const }));
-  const jobs = await f.stage([...specs, {}]);
+  const specs = ["a", "b", "c", "d"].map(branchName => ({ branchName, isolation: "worktree" as const }));
+  const jobs = await f.stage([...specs, { isolation: "worktree", branchName: "e" }]);
   type Request = Parameters<HostPaseoApi["workspaces"]["create"]>[0];
   const requests: Request[] = [];
   let signalFull!: () => void;
@@ -990,7 +1039,7 @@ test("three late completed workspace receipts release every timed-out slot and s
   t.after(releaseTransport);
   const created = t.mock.method(f.deps.paseo.workspaces, "create", async (input: Request) => {
     requests.push(input);
-    if (requests.length === 3) signalFull();
+    if (requests.length === 4) signalFull();
     await blocked;
     const job = jobs.find(item => item.workspaceIdempotencyKey === input.idempotencyKey)!;
     assert.equal(input.metadata?.[SWARM_WORKSPACE_RECEIPT_KEY], workspaceRequestDigest(job));
@@ -1010,21 +1059,22 @@ test("three late completed workspace receipts release every timed-out slot and s
   t.mock.timers.tick(300_000);
   const results = await running;
   t.mock.timers.reset();
-  assert.deepEqual(results.map(item => item.errorCode), [...Array(3).fill("WORKSPACE_CREATE_UNKNOWN"), "DISPATCH_BUSY"]);
+  assert.deepEqual(results.map(item => item.errorCode), [...Array(4).fill("WORKSPACE_CREATE_UNKNOWN"), "DISPATCH_BUSY"]);
   const all = Promise.all(created.mock.calls.map(call => call.result));
   release();
   const end = performance.now() + 8000;
   while (f.state().dispatchJobs!.some(job => job.phase === "outcome_unknown") && performance.now() < end) await setImmediate();
-  const targets = jobs.slice(0, 3).map(job => "late-" + job.taskId);
-  assert.deepEqual(f.state().dispatchJobs!.slice(0, 3).map(job => job.targetWorkspaceId), targets);
-  assert.equal((await f.coordinator.dispatch(jobs[3])).state, "queued");
+  const targets = jobs.slice(0, 4).map(job => "late-" + job.taskId);
+  assert.deepEqual(f.state().dispatchJobs!.slice(0, 4).map(job => job.targetWorkspaceId), targets);
+  created.mock.restore();
+  assert.equal((await f.coordinator.dispatch(jobs[4])).state, "queued");
   releaseTransport();
   await all;
-  assert.deepEqual([requests.length, f.requests.length, f.sends.length], [3, 1, 1]);
+  assert.deepEqual([requests.length, f.requests.length, f.sends.length], [4, 1, 1]);
   const cold = await f.restart();
   const restored = await cold.load("root");
-  assert.deepEqual(restored.dispatchJobs!.slice(0, 3).map(job => job.completedWorkspaceId), targets);
-  assert.deepEqual(restored.reservations.slice(0, 3).map(item => item.status), Array(3).fill("released"));
+  assert.deepEqual(restored.dispatchJobs!.slice(0, 4).map(job => job.completedWorkspaceId), targets);
+  assert.deepEqual(restored.reservations.slice(0, 4).map(item => item.status), Array(4).fill("released"));
 });
 
 test("only legacy workspace jobs without a launch digest may use exact unmarked branch names", async t => {
@@ -1045,20 +1095,20 @@ test("only legacy workspace jobs without a launch digest may use exact unmarked 
   assert.deepEqual([f.worktreeRequests.length, f.requests.length, f.sends.length], [0, 0, 0]);
 });
 
-test("four persisted DELIVERY_UNKNOWN per Root and twelve per host settle through the bounded read pool before a fifth launch", async t => {
+test("eight persisted DELIVERY_UNKNOWN per Root and sixteen per host settle through the bounded read pool before a ninth launch", async t => {
   const f = await fixture(t);
-  const roots = ["root", "second", "third"];
+  const roots = ["root", "second"];
   f.faults.send = async () => { throw new Error("uncertain"); };
   for (const root of roots) {
-    const jobs = await f.stage(Array.from({ length: root === "root" ? 5 : 4 }, () => ({})), root);
-    const results = await f.coordinator.dispatchAll(jobs.slice(0, 4));
-    assert.deepEqual(results.map(item => item.errorCode), Array(4).fill("DELIVERY_UNKNOWN"));
-    for (const job of jobs.slice(0, 4)) f.queues.set(job.preallocatedAgentId, [job.initialMessageId]);
+    const jobs = await f.stage(Array.from({ length: root === "root" ? 9 : 8 }, () => ({})), root);
+    const results = await f.coordinator.dispatchAll(jobs.slice(0, 8));
+    assert.deepEqual(results.map(item => item.errorCode), Array(8).fill("DELIVERY_UNKNOWN"));
+    for (const job of jobs.slice(0, 8)) f.queues.set(job.preallocatedAgentId, [job.initialMessageId]);
   }
   const cold = await f.restart();
   const snapshots = await Promise.all(roots.map(cold.load));
-  const fifth = snapshots[0].dispatchJobs![4];
-  assert.equal((await cold.service.dispatch(fifth)).errorCode, "DISPATCH_BUSY");
+  const ninth = snapshots[0].dispatchJobs![8];
+  assert.equal((await cold.service.dispatch(ninth)).errorCode, "DISPATCH_BUSY");
   let active = 0, peak = 0;
   const ref = f.deps.paseo.agents.ref.bind(f.deps.paseo.agents);
   t.mock.method(f.deps.paseo.agents, "ref", (id: string) => {
@@ -1076,18 +1126,18 @@ test("four persisted DELIVERY_UNKNOWN per Root and twelve per host settle throug
   f.faults.send = async () => {};
   await Promise.all(snapshots.map(state => cold.service.recover(state)));
   assert.equal(peak, SWARM_RECEIPT_PROBES_PER_HOST);
-  assert.equal(new Set(f.probes).size, 12);
-  for (const root of roots) assert.deepEqual(f.state(root).dispatchJobs!.slice(0, 4).map(job => job.phase), Array(4).fill("queued"));
-  if (f.state().dispatchJobs![4].phase === "staged") await cold.service.dispatch(fifth);
-  assert.equal(f.state().dispatchJobs![4].phase, "queued");
-  assert.deepEqual([f.requests.length, f.sends.length], [13, 13]);
+  assert.equal(new Set(f.probes).size, 16);
+  for (const root of roots) assert.deepEqual(f.state(root).dispatchJobs!.slice(0, 8).map(job => job.phase), Array(8).fill("queued"));
+  if (f.state().dispatchJobs![8].phase === "staged") await cold.service.dispatch(ninth);
+  assert.equal(f.state().dispatchJobs![8].phase, "queued");
+  assert.deepEqual([f.requests.length, f.sends.length], [17, 17]);
 });
 
 for (const marked of [true, false]) {
   test("timed-out workspace requests ignore unmarked exact branches, matching suffixed entries = " + marked, async t => {
     const f = await fixture(t);
     execFileSync("git", ["init", "-q", "-b", "main"], { cwd: f.main });
-    const jobs = await f.stage([...["a", "b", "c"].map(branchName => ({ branchName, isolation: "worktree" as const })), {}]);
+    const jobs = await f.stage([...["a", "b", "c", "d"].map(branchName => ({ branchName, isolation: "worktree" as const })), { isolation: "worktree", branchName: "e" }]);
     let release!: () => void;
     let full!: () => void;
     const transport = new Promise<void>(resolve => { release = resolve; });
@@ -1095,7 +1145,7 @@ for (const marked of [true, false]) {
     t.after(release);
     let count = 0;
     const requests = t.mock.method(f.deps.paseo.workspaces, "create", async () => {
-      if (++count === 3) full();
+      if (++count === 4) full();
       await transport;
       throw new Error("disconnected");
     });
@@ -1103,24 +1153,25 @@ for (const marked of [true, false]) {
     const running = f.coordinator.dispatchAll(jobs);
     await admitted;
     t.mock.timers.tick(300_000);
-    assert.deepEqual((await running).map(item => item.errorCode), [...Array(3).fill("WORKSPACE_CREATE_UNKNOWN"), "DISPATCH_BUSY"]);
+    assert.deepEqual((await running).map(item => item.errorCode), [...Array(4).fill("WORKSPACE_CREATE_UNKNOWN"), "DISPATCH_BUSY"]);
     t.mock.timers.reset();
     release();
     await Promise.allSettled(requests.mock.calls.map(call => call.result));
-    for (const job of jobs.slice(0, 3)) {
+    for (const job of jobs.slice(0, 4)) {
       f.tree("old-" + job.taskId, job.branchName!);
       if (!marked) continue;
       f.tree(job.taskId, job.branchName! + "-2");
       Object.assign(f.workspaces.get(job.taskId)!, { metadata: { [SWARM_WORKSPACE_RECEIPT_KEY]: workspaceRequestDigest(job) } });
     }
+    requests.mock.restore();
     const cold = await f.restart();
     await cold.service.recover(await cold.load("root"));
-    const recovered = f.state().dispatchJobs!.slice(0, 3);
-    assert.deepEqual(recovered.map(job => job.targetWorkspaceId), marked ? ["task0", "task1", "task2"] : [null, null, null]);
-    assert.deepEqual(recovered.map(job => job.errorCode), Array(3).fill(marked ? "WORKSPACE_RECOVERED" : "WORKSPACE_CREATE_UNKNOWN"));
-    assert.deepEqual(f.state().reservations.slice(0, 3).map(ticket => ticket.status), Array(3).fill(marked ? "released" : "reserved"));
-    assert.equal(f.state().dispatchJobs![3].phase, marked ? "queued" : "staged");
-    assert.deepEqual([requests.mock.callCount(), f.requests.length, f.sends.length], marked ? [3, 1, 1] : [3, 0, 0]);
+    const recovered = f.state().dispatchJobs!.slice(0, 4);
+    assert.deepEqual(recovered.map(job => job.targetWorkspaceId), marked ? ["task0", "task1", "task2", "task3"] : [null, null, null, null]);
+    assert.deepEqual(recovered.map(job => job.errorCode), Array(4).fill(marked ? "WORKSPACE_RECOVERED" : "WORKSPACE_CREATE_UNKNOWN"));
+    assert.deepEqual(f.state().reservations.slice(0, 4).map(ticket => ticket.status), Array(4).fill(marked ? "released" : "reserved"));
+    assert.equal(f.state().dispatchJobs![4].phase, marked ? "queued" : "staged");
+    assert.deepEqual([requests.mock.callCount(), f.requests.length, f.sends.length], marked ? [4, 1, 1] : [4, 0, 0]);
   });
 }
 

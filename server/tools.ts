@@ -18,7 +18,7 @@ import {
   resolveSessionTitleManagementState, sanitizeCommanderSessionTitle,
 } from "../shared/session-title.ts";
 import { managedSessionTitlePatch, probeSessionTitleCapability, sessionTitleFailureMessage, type SessionTitleWriter } from "./session-title.ts";
-import { buildMemberCreateAgentParams, formatModelPoolCandidates, formatSwarmModeInstructions, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
+import { buildMemberCreateAgentParams, formatModelPoolCandidates, formatSwarmCollabGuidance, formatSwarmDispatchStyleGuidance, formatSwarmModeInstructions, type DriftedSubagentPromptItem } from "../shared/prompt-builder.ts";
 import {
   computeSwarmCapacitySummary, isCommanderSwarmPoolChild, resolveSwarmModeState, resolveSwarmTotalConcurrencyCap,
   shouldOverrideMemberProviderForSwarm, type ResolvedSwarmModeState, type SwarmCapacitySummary,
@@ -754,13 +754,19 @@ export async function listCommanderDriftedSubagents(
   commanderId: string,
   resolved: readonly ResolvedTeamMember[],
   presetId: string,
-  { timeoutMs = 1000, catalogProviders = [] }: { timeoutMs?: number; catalogProviders?: readonly ProviderCatalogEntry[] } = {},
+  { timeoutMs = 1000, catalogProviders = [], onCapacityKnown }: {
+    timeoutMs?: number; catalogProviders?: readonly ProviderCatalogEntry[]; onCapacityKnown?: () => void;
+  } = {},
 ): Promise<DriftedSubagentPromptItem[]> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const listing = listCommanderActiveChildren(paseo, commanderId, controller.signal)
-      .then(children => planTeamAgents(paseo, commanderId, children, resolved, presetId, { enabled: true, catalogProviders }));
+      .then(children => {
+        const listing = planTeamAgents(paseo, commanderId, children, resolved, presetId, { enabled: true, catalogProviders });
+        if (!controller.signal.aborted && listing.agentListError === null) onCapacityKnown?.();
+        return listing;
+      });
     const deadline = new Promise<DriftedSubagentPromptItem[]>((resolve) => {
       timer = setTimeout(() => {
         controller.abort();
@@ -827,8 +833,14 @@ function formatTeamAgents({ agents, agentListError }: TeamAgentListing): string[
   return lines;
 }
 
-function formatSwarmCapacity({ totalCap, totalRunning, totalIdle, totalAvailableSlots, capacityKnown }: SwarmCapacitySummary) {
+function formatSwarmCapacity({
+  totalCap, totalRunning, totalIdle, totalAvailableSlots, capacityKnown, reservedCount, pendingWakeupCount, authoritative,
+}: SwarmCapacitySummary) {
   if (!capacityKnown) return `Swarm 总并发上限：${totalCap}（子智能体列表读取失败，当前总占用未知，请重新查询后再派发）`;
+  if (authoritative) {
+    return `Swarm 总并发：运行中 ${totalRunning}/${totalCap} · 已预留 ${reservedCount} · 待唤醒 ${pendingWakeupCount}` +
+      ` · 剩余总槽位 ${totalAvailableSlots} · 待命 ${totalIdle}。`;
+  }
   return `Swarm 总并发：运行中 ${totalRunning}/${totalCap} · 待命 ${totalIdle} · 剩余总槽位 ${totalAvailableSlots}（本指挥下全部运行中子智能体合计不超过 ${totalCap}）`;
 }
 
@@ -959,7 +971,11 @@ async function buildRosterResult(
   const text = [
     ...(swarmMode.active || swarmProgress ? [
       "## Swarm 并行模式",
-      ...(swarmMode.active ? [formatSwarmModeInstructions(swarmMode, dispatchable)] : []),
+      ...(swarmMode.active && swarmProgress?.status !== "draining" ? [
+        formatSwarmModeInstructions(swarmMode, dispatchable),
+        formatSwarmDispatchStyleGuidance(swarmMode, dispatchable, swarmCapacity?.capacityKnown ?? capacityKnown),
+        formatSwarmCollabGuidance(swarmMode),
+      ] : []),
       ...(swarmCapacity ? [formatSwarmCapacity(swarmCapacity)] : []),
       ...(swarmProgress ? [
         `黑板${swarmProgress.status === "draining" ? "（排空中）" : ""}：完成 ${swarmProgress.doneTasks}/${swarmProgress.totalTasks}` +

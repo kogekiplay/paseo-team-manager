@@ -242,7 +242,7 @@ test("batch admission debits the Lead, role and Root in order, including existin
     request("excess-backend", { roleId: "Backend" }),
     request("qa", { roleId: "qa" }),
     request("last"),
-  ], snapshot, nowMs);
+  ], snapshot, nowMs, { maxHelpersPerLead: 3 });
   assert.deepEqual(batch.granted.map(ticket => ticket.taskId), ["third", "other-lead", "qa"]);
   assert.deepEqual(batch.rejected.map(item => item.reason),
     ["lead-helper-cap-exhausted", "role-cap-exhausted", "total-cap-exhausted"]);

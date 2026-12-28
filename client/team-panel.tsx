@@ -114,6 +114,7 @@ import {
   formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
+  formatSwarmStrategyWithDispatchStyle,
   hasStaleSwarmOverrideModels,
   isConfirmedTeamModeDisabledForScope,
   isPanelTabVisible,
@@ -125,6 +126,7 @@ import {
   resolveEffectivePanelSwarmSource,
   resolveEffectiveParentAgentId,
   resolveScopedCatalogCwd,
+  resolveSwarmDispatchStyleLabelKey,
   resolveSwarmTimerTickNowMs,
   shouldHideStaleSwarmAgentSyncAdvice,
   shouldHideStaleSwarmMemberOverride,
@@ -962,6 +964,7 @@ function TeamPanelView({
     confirmedSwarmMode: settingsConfirmed
       ? storeSettingsValues.swarmMode
       : undefined,
+    hasConfirmedSettings: settingsConfirmed,
     fallbackSwarmMode: storeSettingsValues.swarmMode,
     nowMs: swarmNowMs,
   });
@@ -982,8 +985,14 @@ function TeamPanelView({
     () =>
       deriveSwarmBannerView(rawSwarmSource, swarmNowMs, {
         enforceSwarmDispatch: scopedState?.swarmEnforceDispatch,
+        dispatchStyle: scopedState?.swarmDispatchStyle,
       }),
-    [rawSwarmSource, swarmNowMs, scopedState?.swarmEnforceDispatch],
+    [
+      rawSwarmSource,
+      swarmNowMs,
+      scopedState?.swarmEnforceDispatch,
+      scopedState?.swarmDispatchStyle,
+    ],
   );
   const resolvedSwarmState = useMemo(
     () => resolveSwarmModeState(rawSwarmSource, swarmNowMs),
@@ -1106,6 +1115,7 @@ function TeamPanelView({
     confirmedSwarmMode: settingsConfirmed
       ? storeSettingsValues.swarmMode
       : undefined,
+    hasConfirmedSettings: settingsConfirmed,
     nowMs: swarmNowMs,
   });
   const shouldSubscribeSwarmRef = useRef<Bool>(shouldSubscribeSwarm);
@@ -2853,6 +2863,14 @@ function TeamPanelView({
           target: swarmBanner.targetConcurrency,
         });
 
+  const swarmDispatchStyleLabel = t(
+    resolveSwarmDispatchStyleLabelKey(swarmBanner.dispatchStyle),
+  );
+  const swarmStrategyWithStyleLabel = formatSwarmStrategyWithDispatchStyle(
+    swarmStrategyLabel,
+    swarmDispatchStyleLabel,
+  );
+
   const swarmRemainingLabel = formatSwarmRemainingTime(
     swarmBanner.remainingMs,
     locale,
@@ -2868,14 +2886,16 @@ function TeamPanelView({
       swarmUntilLabel !== null &&
       swarmRemainingLabel !== null
       ? t("panel.swarm.statusActiveUntil", {
-          strategy: swarmStrategyLabel,
+          strategy: swarmStrategyWithStyleLabel,
           until: swarmUntilLabel,
           remaining: swarmRemainingLabel,
         })
       : swarmBanner.manual || swarmRemainingLabel === null
-        ? t("panel.swarm.statusActiveManual", { strategy: swarmStrategyLabel })
+        ? t("panel.swarm.statusActiveManual", {
+            strategy: swarmStrategyWithStyleLabel,
+          })
         : t("panel.swarm.statusActiveTimed", {
-            strategy: swarmStrategyLabel,
+            strategy: swarmStrategyWithStyleLabel,
             remaining: swarmRemainingLabel,
           })
     : swarmBanner.expired

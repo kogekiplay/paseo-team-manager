@@ -63,7 +63,11 @@ export function testSwarmReview(kit: SwarmTestKit) {
     expectCode(sendBackSwarmTask(current, forged), "INVALID_TRANSITION");
     const child = success(claimSwarmTask(current, { ...claim, actor: other, taskId: "T2" })).board;
     assert.deepEqual(expectCode(sendBackSwarmTask(child, input), "DEPENDENT_ALREADY_STARTED").dependentTaskIds, ["T2"]);
-    const parent = finished(register([spec("T1", { allowLeadSpawn: true }), spec("helper", { parentTaskId: "T1" })]));
+    // A previously completed task can still have an unsettled child in a restored snapshot.
+    const completed = finished(register([spec("T1", { allowLeadSpawn: true })]));
+    const parent = restore(success(registerSwarmTasks(completed, {
+      actor: commander, operationId: "helper", nowMs: 6, tasks: [spec("helper", { parentTaskId: "T1" })],
+    })).board);
     expectCode(sendBackSwarmTask(parent, input), "ACTIVE_HELPERS");
     let board: SwarmBoard = current;
     for (const integrationStatus of ["accepted", "merged"] as const) {

@@ -14,7 +14,10 @@ import {
   SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
 } from "./swarm-board.ts";
 import { refineSwarmId, SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
-import { MAX_SWARM_DATE_MS, SwarmCapacitySummarySchema, SwarmMaxDepthSchema, SwarmModeSettingsSchema, SwarmModeSummarySchema } from "./swarm-mode.ts";
+import {
+  MAX_SWARM_DATE_MS, SwarmCapacitySummarySchema, SwarmDispatchStyleSchema, SwarmMaxDepthSchema,
+  SwarmModeSettingsSchema, SwarmModeSummarySchema,
+} from "./swarm-mode.ts";
 import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmText, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
@@ -556,6 +559,7 @@ export const workspaceTeamStateOutputSchema = z.object({
   activePreset: TeamPresetSchema,
   swarmMode: SwarmModeSummarySchema.optional(),
   swarmEnforceDispatch: z.boolean().optional(),
+  swarmDispatchStyle: SwarmDispatchStyleSchema.optional(),
   swarmCapacity: SwarmCapacitySummarySchema.optional(),
   swarmBoard: WorkspaceSwarmBoardSummarySchema.optional(),
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
@@ -739,6 +743,7 @@ export const previewCommanderPromptOutputSchema = z.object({
   catalogVersion: z.string().nullable().optional(),
   swarmMode: SwarmModeSummarySchema.optional(),
   swarmEnforceDispatch: z.boolean().optional(),
+  swarmDispatchStyle: SwarmDispatchStyleSchema.optional(),
   commanderPrompt: z.string(),
   rolePrompt: z.string().nullable(),
   resolvedMembers: z.array(ResolvedMemberSummarySchema),

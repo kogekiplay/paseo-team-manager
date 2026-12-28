@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
+import { SwarmStore } from "../swarm-store.ts";
 import {
-  WorkspaceClaimCoordinator, type WorkspaceClaimPorts, type WorkspaceClaimRoot,
+  projectWorkspaceClaimRoot, workspaceClaimDigest, WorkspaceClaimCoordinator, type WorkspaceClaimPorts, type WorkspaceClaimRoot,
 } from "../workspace-claim-coordinator.ts";
 
 function root(rootCommanderId: string, paths = ["src/a"], workspaceId = "main", serverId = "server"): WorkspaceClaimRoot {
@@ -86,6 +87,19 @@ test("restore before granting, fail closed on missing/corrupt snapshots and rech
     const service = new WorkspaceClaimCoordinator({ ...ports, loadRoots: async () => result });
     assert.deepEqual(await publish(root("new"), service), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
   }
+});
+
+test("a bare committedOnDisk flag cannot replace a trusted Root digest on retry", async t => {
+  const { publish, coordinator, disk } = await setup(t);
+  const original = root("one");
+  assert.ok((await publish(original)).ok);
+  assert.deepEqual(await publish(root("one", ["changed"]), coordinator, "ambiguous"),
+    { ok: false, code: "WRITE_FAILED", committedOnDisk: true });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.deepEqual(await publish(root("two")), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  }
+  disk.set("serverone", original);
+  assert.partialDeepStrictEqual(await publish(root("two")), { ok: false, code: "FILE_CLAIM_CONFLICT" });
 });
 
 test("static globs and new dynamic claims exclude each other and failed batches never publish", async t => {
@@ -294,4 +308,137 @@ test("nested nonexclusive files, directories and globs intersect relative to the
       assert.ok((await publish(root("independent", ["src/a.ts"]))).ok);
     }
   }
+});
+
+test("claim digests ignore progress, evidence, notes and versions but bind ownership and paths", () => {
+  const holder = root("A");
+  const task = holder.board.tasks[0];
+  const digest = workspaceClaimDigest(holder);
+  Object.assign(task, {
+    updatedAtMs: 42, notes: ["note"], summary: "update", evidence: "pass", progressNote: "running", version: 3,
+  });
+  Object.assign(holder.board.fileClaims![0], { claimedAtMs: 999, revision: 77 });
+  assert.deepEqual(projectWorkspaceClaimRoot(holder).board.fileClaims, [{
+    workspaceId: "main", path: "src/a", taskId: "job", attempt: 1, ownerAgentId: "private-agent", roleId: "dev",
+  }]);
+  assert.equal(workspaceClaimDigest(holder), digest);
+  assert.equal(Object.hasOwn(projectWorkspaceClaimRoot(holder).board.tasks[0], "version"), false);
+  task.ownerAgentId = "other";
+  assert.notEqual(workspaceClaimDigest(holder), digest);
+  assert.notEqual(workspaceClaimDigest(root("A", ["new"])), digest);
+});
+
+test("versioned Roots publish in place and reject external changes before a disjoint commit", async t => {
+  const { directory, ports, disk, publish } = await setup(t);
+  await mkdir(join(directory, "blender"));
+  await mkdir(join(directory, "paseo-team-manager"));
+  const service = new WorkspaceClaimCoordinator({
+    ...ports,
+    async loadRoots(serverId) {
+      const snapshot = await ports.loadRoots(serverId);
+      const rootDigests = new Map(snapshot.roots.map(item => [item.rootCommanderId, workspaceClaimDigest(item)]));
+      return { ...snapshot, version: JSON.stringify([...rootDigests]), rootDigests };
+    },
+  });
+  const a = root("A", ["src/a"], "blender");
+  const b = root("B", ["src/a"], "paseo-team-manager");
+  assert.deepEqual(await Promise.all([publish(a, service), publish(b, service)]), [{ ok: true }, { ok: true }]);
+  Object.assign(a.board.tasks[0], { version: 2, progressNote: "ok" });
+  assert.ok((await publish(b, service)).ok);
+  const scope = { serverId: "server", rootCommanderId: "B", workspaceIds: ["paseo-team-manager"] };
+  const rejected = await service.withWorkspaceLocks(scope, async lease => {
+    disk.set("serverA", root("A", ["src/b"], "blender"));
+    return lease.commit(b, async () => assert.fail("published despite external claim drift"));
+  });
+  assert.deepEqual(rejected, { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(await publish(b, service), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  disk.set("serverA", a);
+  assert.ok((await publish(b, service)).ok);
+  disk.delete("serverA");
+  assert.deepEqual(await publish(b, service), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(await publish(b, service), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+});
+
+test("cold recovery retries the marker-only scan during another Root's first local publication", async t => {
+  const { directory, ports } = await setup(t);
+  const store = new SwarmStore({ directory: join(directory, "snapshots") });
+  t.after(() => store.dispose());
+  let scans = 0;
+  let markerOnly = false;
+  const service = new WorkspaceClaimCoordinator({
+    ...ports,
+    async loadRoots(serverId) {
+      if (++scans === 1) {
+        let duringRename: Awaited<ReturnType<typeof store.readClaimRoots>> | undefined;
+        const created = await store.getOrCreateRun(serverId, "A", "config", {
+          async shouldCommit(phase) {
+            if (phase === "beforeRename") duringRename = await store.readClaimRoots(serverId);
+            return true;
+          },
+        });
+        assert.ok(created.ok && duringRename);
+        markerOnly = !duringRename.complete;
+        return duringRename;
+      }
+      return store.readClaimRoots(serverId);
+    },
+  });
+  store.setClaimCoordinator("server", service);
+  const scope = { serverId: "server", rootCommanderId: "B", workspaceIds: ["worktree"] };
+  const result = await service.withWorkspaceLocks(scope, async lease => lease.claimContext("worktree").indexAvailable);
+  assert.equal(markerOnly, true);
+  assert.equal(result, true);
+  assert.equal(scans, 3);
+});
+
+test("verification retries an incomplete scan only if a disjoint first publication crossed it", async t => {
+  const { ports, disk, publish } = await setup(t);
+  const first = root("A", []);
+  let scans = 0;
+  let incomplete = false;
+  const service = new WorkspaceClaimCoordinator({
+    ...ports,
+    async loadRoots(serverId) {
+      const snapshot = await ports.loadRoots(serverId);
+      if (++scans === 2) {
+        // A's fence marker is visible before its first rename.
+        const finish = service.trackLocalWrite(undefined, first);
+        await Promise.resolve();
+        disk.set("serverA", first);
+        finish!(true);
+        return { complete: false, roots: [] };
+      }
+      if (incomplete) return { complete: false, roots: [] };
+      return { ...snapshot, version: "disk" };
+    },
+  });
+  assert.deepEqual(await publish(root("B", ["other"], "worktree"), service), { ok: true });
+  assert.equal(scans, 4);
+  incomplete = true;
+  assert.deepEqual(await publish(root("C"), service), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+});
+
+test("digest-only scans retain consecutive store publications and fence a later external write", async t => {
+  const { ports, disk, publish } = await setup(t);
+  const service = new WorkspaceClaimCoordinator({
+    ...ports,
+    async loadRoots(serverId) {
+      const snapshot = await ports.loadRoots(serverId);
+      return { ...snapshot, rootDigests: new Map(snapshot.roots.map(item => [item.rootCommanderId, workspaceClaimDigest(item)])) };
+    },
+  });
+  const a = root("A", ["src/a", "src/b", "src/c"]);
+  const b = root("B", ["other"], "worktree");
+  assert.ok((await publish(a, service)).ok);
+  const reduced = root("A", ["src/a", "src/b"]);
+  const last = root("A", ["src/a"]);
+  for (const [previous, next] of [[a, reduced], [reduced, last]]) {
+    const finish = service.trackLocalWrite(previous, next);
+    disk.set("serverA", next);
+    finish!(true);
+    await Promise.resolve();
+  }
+  assert.ok((await publish(b, service)).ok);
+  disk.set("serverA", reduced);
+  assert.deepEqual(await publish(b, service), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
 });

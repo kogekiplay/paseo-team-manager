@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.20.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.21.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
@@ -74,7 +74,9 @@ v0.20.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
 
 每位顶层或显式下级指挥各自作为 Root（深度 0），按 `(serverId, rootCommanderId)` 隔离任务黑板、运行代次和预留账本。Root 与其 Lead 共享本机跨 worktree 的调度容量。独立下级指挥及其子树另计。
 
-`swarmMode.maxDepth` 取 `1 | 2`，缺省为 `2`。设为 `1` 时仅 Root 可派发直属成员。设为 `2` 时，Root 可给深度 1 的顶层任务标记 `allowLeadSpawn: true`。Lead 保持 `team-member` 身份，认领后按需拆分任务，同一 Lead 最多并发 3 个深度 2 的 Helper。Helper 向直接父级汇报，禁止派发深度 ≥3 的任务。发现既有越界后代时仅冻结违规分支的派发，继续计入占用与归档保护。
+v0.21.0 在 `swarmMode.dispatchStyle` 提供默认均衡调度 `balanced` 和高扇出调度 `aggressive`。活跃阶段根据容量可信度生成指挥、Lead 和名册引导，排空阶段仅开放黑板收尾。工作区状态和提示词预览通过顶层可选 `swarmDispatchStyle` 传递风格。两种风格共用容量、授权和文件互斥规则。
+
+`swarmMode.maxDepth` 取 `1 | 2`，缺省为 `2`。设为 `1` 时仅 Root 可派发直属成员。设为 `2` 时，Root 可给深度 1 的顶层任务标记 `allowLeadSpawn: true`。Lead 保持 `team-member` 身份，认领后按需拆分任务，同一 Lead 最多并发 8 个深度 2 的 Helper。已授权的 Lead 可通过黑板只读字段 `remainingHelperSlots` 查询剩余配额。Helper 向直接父级汇报，禁止派发深度 ≥3 的任务。发现既有越界后代时仅冻结违规分支的派发，继续计入占用与归档保护。
 
 宿主设置的可选字段 `swarmMode` 作用于所有团队，省略时按关闭处理。全栈与 Blender 预设的基础并行上限依次为 `2/2/2/1/2/3/3`、`2/2/2/1/1/2/3`。角色保存的 `maxConcurrency` 作为基础值，倍率模式（`multiplier`）按角色乘以 2–16（默认 4），每个角色最多 128 个并发实例。团队同步指纹只计入角色基础值，成员模型指纹只取模型配置。
 
@@ -304,44 +306,48 @@ v0.20.1 中，空 Root 的工作区摘要读盘后直接返回。V1 详情在 Ro
 
 目录等待响应请求取消，首次建板、已有运行写入及生命周期切换在原子替换前复查取消状态。替换期间发生取消时，存储层在同一把 Root 锁内恢复先前快照或移除首次生成的快照。
 
-1. Root 或有派发权限的一级 Lead 传 `operationId`，以及 `tasks` 或 `fanout` 二选一，每次 1–12 项。显式任务必填 `roleId`、`title`、`goal`，可指定 `taskId`、`dependsOn`、`contractRefs`、`acceptance` 等。`fanout` 要求 `roleId`、`titlePrefix`、`goalTemplate`、`count` 和字符串数组 `targets`，数量必须匹配，模板支持 `{scope}`、`{index}`。服务端按调用者推导 `parentTaskId`。
+1. Root 或有派发权限的一级 Lead 传 `operationId`，以及 `tasks` 或 `fanout` 二选一，每次 1–32 项。顶层 `goal` 作为共享前缀合并到每个任务，展开超限返回 `PAYLOAD_TOO_LARGE`。显式任务必填 `roleId`、`title`、`goal`，可指定 `taskId`、`dependsOn`、`contractRefs`、`acceptance` 等。`fanout` 要求 `roleId`、`titlePrefix`、`goalTemplate`、`count` 和字符串数组 `targets`，数量必须匹配，模板支持 `{scope}`、`{index}`。服务端按调用者推导 `parentTaskId`。
 2. 合并现有任务和本批任务，校验依赖图（DAG）。引用不存在的任务或出现环时返回 `UNMET_DEPENDENCY`。对照活动任务和批内其他任务检查相对路径 `writePaths`（含 glob）和互斥 `resources`。冲突返回 `BATCH_CONFLICT`。同一工作区内写路径、`build`、`test`、`deps`、`git-commit` 冲突可通过独立 worktree 隔离，跨工作区共享的资源需串行。桌面操作由 Root 直属 QA 操作员持锁执行。
 3. `server/swarm-store.ts` 在同一 Root 的写队列内提交黑板和预留账本，快照以临时文件原子替换，存放在 `<paseoHome>/plugin-data/paseo-team-manager/swarm-v1/`。首次快照同时写入任务、预留、操作回执和已确定的手动票据摘要，容量不足返回 `CAPACITY_EXCEEDED`。`reserveSwarmSlots` 按请求逐张设置 `expiresAtMs`。手动项默认 `inherit` 租约为 90 秒，`worktree` 租约为 300 秒，包含创建工作区的时间。混合批次在自动项阶段变更的同一次写入中续期尚待交付的手动票据。自动项临时回退为手动时，服务端复核权限后写入摘要。遇到取消或权限撤销时，原子释放待交付的预留并记录作业结果供重放。`readTargetWorkspace` 在 Root 锁外等待宿主最多 3 秒，核验工作区 ID、类型、父工作区和分支。旧标签票据消费后的恢复截止时间取原截止时间和消费后 15 秒两者中的较晚值。SDK 直派按作业阶段核实，宿主目录扫描只能观察尚待验证的创建。若到期扫描或持久化失败，单定时器依次等待 2、5、15、30 秒，之后每 60 秒重试，成功对账即重置退避。来源异常的 worktree 只影响该票据的绑定。
 4. 可执行参数只签发一次（at-most-once）。同一调用者以原 `operationId` 和相同内容重放时只返回只读回执 `replayed: true`、`existingReservations` 和 `dispatches: []`，变更内容会触发 `OPERATION_ID_CONFLICT`。请求指纹覆盖规范化后的全部调用参数，包括 `newRun`、`resetCorrupted`、`goal`、`tasks` 或 `fanout` 及显式分支参数。自动生成的分支名写入任务和回执，指纹仅取自原始请求。每个 run 的 `planOperationDigests` 按调用者和 `operationId` 持久保存，普通回执环的 1,024 条记录轮转后仍能只读重放。计划摘要达到 1,024 条后，新计划返回 `PLAN_IDEMPOTENCY_LIMIT_REACHED`，已有摘要保留至本次运行结束。
 5. 首次响应丢失或派发失败时，可对无人认领的 `pending` 任务执行 `reassign_task`，原子退役旧票据并递增 `attempt`，也可等待票据过期。随后以新 `operationId` 对原 `taskId` 重新调用 `team_swarm_plan` 取得可执行参数。直接重派已过期或已释放票据的任务时，规划事务递增 `attempt`。
 6. 仅对非空 `dispatches` 中的手动项依次执行原生 Paseo MCP。默认 `isolation: "inherit"`。使用 `"worktree"` 时可传 `branchName` 和 `baseBranch`，省略分支名则自动生成，裸基线名 `main` 展开为 `refs/heads/main`。先用 `createWorkspaceParams` 调用 `create_workspace`，将实际 `workspaceId` 填入 `createAgentParams`。用生成的零 `null` 参数调用 `create_agent`，保留任务和票据标签。将 `subscribeAgentParams` 中的 `$createdAgentId` 替换为返回的会话 ID，再调用 `subscribe_agent`。此路径保留 Paseo 0.22.4 的持久父唤醒订阅与权限继承。
 
+不同 Root 按物理工作区取锁，同一工作区串行。认领索引用 `rootDigests` 分别保存各 Root 的任务、尝试、归属、工作区、路径和文件认领投影摘要，忽略进度文本、证据、时间和任务版本。提交前核对磁盘完整性及全部摘要，成功后原地替换本 Root 的条目。扫描期间若本地发布代次变化，先重扫再判断完整性。校验与重建都比对已加载 Root 的内存和磁盘认领摘要。文件缺失、损坏、隔离或摘要不一致会清空索引并返回 `CLAIM_INDEX_UNAVAILABLE`，重试时仍须核对一致。锁集合重试上限独立为 12 次，派发工作区集合最多重试 3 次。
+
 **SDK 直派与权限天花板**
 
-- MCP 入参、共享任务和私有 `handoffs` 共用 `swarmHandoffFields`，`blueprintRefs`、`decisions`、`acceptance`、`forbidden` 各限 64 条，每条最多 1,500 个字符。逐条去除两端空白，允许绝对路径与普通 `nonce` 文本，拒绝空值、NUL、双向文本控制字符和敏感凭证。交接备注计入 128 KiB 私有状态预算，公开摘要和事件省略备注。MCP 读取时仍对路径脱敏。
+- MCP 入参、共享任务和私有 `handoffs` 共用 `swarmHandoffFields`，`blueprintRefs`、`decisions`、`acceptance`、`forbidden` 各限 64 条，每条最多 1,500 个字符。逐条去除两端空白，允许绝对路径与普通 `nonce` 文本，拒绝空值、NUL、双向文本控制字符和敏感凭证。交接备注计入 512 KiB 私有状态预算，公开摘要和事件省略备注。MCP 读取时仍对路径脱敏。
 - `swarmMode.autoDispatch` 控制宿主授权，计划顶层 `autoDispatch: false` 可单批转为手动。锁外调用 `evaluateSwarmLaunchPolicy`，核验调用者与 Root 实时身份、工具开关、授权模式、模型和选项，并按目标目录读取提供商能力。Lead 同时受 Root 上限约束。跨提供商或模式要求两者各自具备经核实的无限制 unattended 模式，逐项比较沙盒、审批、计划模式及工具约束。两级主体的会话与宿主 `disabledTools` 均参与核验，Claude 的 `allowedTools`、`disallowedTools`、`sandbox` 和 `settings` 也纳入安全选项。无法证明目标遵守限制时交回原生流程。`auto_accept` 只描述审批选项。创建新工作树还需要独立的 `workspace.manage` 授权证据。权限不足时由宿主的原生流程接手，响应给出 `fallbackReason` 和 `hint`，手动参数仅使用提供商、标题、必要的工作区、短引导和标签。
 - v0.19.2 在成员省略模式且跨提供商启动时，先校验调用者与 Root 的权限上限。所有主体都具备已核验的无人值守权限且目标目录中恰有一个 `isUnattended === true` 的模式时，按该 ID 重新读取目标能力、控件与有效安全选项，复核模式唯一性和每一层权限上限。审批摘要覆盖实际启动模式。显式指定的成员模式优先。
 - `launchConfig.modeId` 已指定时，实开模式须精确匹配。省略时，`allowedDefaultModeIds` 默认只接纳目录的 `defaultModeId`。目录缺省模式为 `null` 时实开模式也须为 `null`。仅 Codex 的目录默认 `auto-review` 可单向兼容 `auto`，需在目录和实开会话可用列表中同时确认该模式、核验非无人值守标记，并通过 Root 和 Lead 双重权限上限及沙盒、审批选项检查。该集合仅用于核验，启动参数与摘要仍按原请求计算。首次交接前发现 `LAUNCH_POLICY_DRIFT` 时停止投递，释放预留并返回脱敏提示。
 - `inherit` 按 SDK 实际使用的 `workspaceDirectory` 锁定启动目录和配置摘要，校验调用者实际目录与工作区相同或位于其内。目录证据缺失时回退手动。每个显式任务可以通过 `isolation: "worktree"` 和 `existingWorkspaceId` 接管独立工作树。同批 ID 唯一。核验项目、父工作区、Git 分支、关联工作树、真实路径以及设备与 inode，支持空工作树。通过 `readClaimRoots` 和 `projectWorkspaceClaimRoot` 汇总票据、在途目标、任务和退回的工作树。即使写路径为空也保留独占目标。`swarm-v1.claims-v1/` 在数据目录外记录目录设备、inode 和已知 Root 文件名。清理超过 24 小时的快照前，按宿主与 Root 的文件名在该目录的身份子目录原子持久化代次下界。Plan、Brief 和存储层提交共用 `max(下界, 旧快照代次) + 1`。锁外重读完整快照集合，提交时比较声明投影的版本及本地目录物理身份。目录丢失、记录缺失或损坏时以 `CLAIM_INDEX_UNAVAILABLE` 拒绝授权。嵌套工作区按共同物理祖先折算路径，动态声明和 `settle_returned_worktree` 通过同一 `lease.commit` 发布。
-- 按物理工作区、Root 的顺序取锁。`stageSwarmDispatch` 将任务、预留、交接和派发阶段一次写入 v1 快照。锁外 `dispatchAll` 使用进程内共享并发池，每个 Root 3 个槽位、每宿主 8 个。超时或销毁后，仍在执行的宿主请求保留槽位至其 Promise 结算。工作树例外为收到同幂等键的 `completed` 终态事件并已按作业 CAS 持久化工作区 ID。每项持久化预分配 ID、工作区和会话幂等键以及首条消息 ID。
-- 新进程首次接单前扫描该宿主的全部持久化 Root，按会话幂等键为 `provisioning`、`creating`、`bound` 和 `outcome_unknown` 预占 3/8 并发池。只读结算使用独立的每宿主 4 路并发池，核实宿主结果并提交阶段变更后释放原写入配额。工作树优先核对已落盘的终态 ID，冷启动缺少 ID 时分页检查项目、父工作区、分支和创建请求幂等键摘要，旧目录仅接受唯一的精确分支匹配。刷新通过后保存实际 ID 并以 `WORKSPACE_RECOVERED` 结算中断的派发，接管目录仍需走显式复用核验。快照集合缺失或损坏时暂停接单。跨进程恢复依赖交接时已落盘的作业，两个进程若同时写入同一宿主，扫描之后的新请求仍有并发窗口。Paseo 当前未提供 daemon 级原子配额。业务容量另按预分配 ID 和派发 ID 对运行成员、在途作业、预留和待唤醒成员去重。票据到期后停止接受新的消费请求，未核实作业持续占用容量。
+- 按物理工作区、Root 的顺序取锁。`stageSwarmDispatch` 将任务、预留、交接和派发阶段一次写入 v1 快照。锁外 `dispatchAll` 使用进程内共享并发池，按 Root 轮转，每个 Root 8 个槽位、每宿主 16 个。其中新建工作树子池为每个 Root 4 个、每宿主 8 个。启动预检和复核各限 8 路并发。超时或销毁后，仍在执行的宿主请求保留槽位至其 Promise 结算。工作树例外为收到同幂等键的 `completed` 终态事件并已按作业 CAS 持久化工作区 ID。每项持久化预分配 ID、工作区和会话幂等键以及首条消息 ID。
+- 新进程首次接单前扫描该宿主的全部持久化 Root，按会话幂等键为 `provisioning`、`creating`、`bound` 和 `outcome_unknown` 预占 8/16 并发池和对应的工作树配额。只读结算使用独立的每宿主 4 路并发池，核实宿主结果并提交阶段变更后释放原写入配额。工作树优先核对已落盘的终态 ID，冷启动缺少 ID 时分页检查项目、父工作区、分支和创建请求幂等键摘要，旧目录仅接受唯一的精确分支匹配。刷新通过后保存实际 ID 并以 `WORKSPACE_RECOVERED` 结算中断的派发，接管目录仍需走显式复用核验。快照集合缺失或损坏时暂停接单。跨进程恢复依赖交接时已落盘的作业，两个进程若同时写入同一宿主，扫描之后的新请求仍有并发窗口。Paseo 当前未提供 daemon 级原子配额。业务容量另按预分配 ID 和派发 ID 对运行成员、在途作业、预留和待唤醒成员去重。票据到期后停止接受新的消费请求，未核实作业持续占用容量。
 - 创建前持久化 nonce 并消费预留。仅本进程发起的 SDK 调用可登记一次性授权。`agent.create.before` 原子消费授权，核对工作区、规范化 cwd、提供商、模型、模式、思考选项、提供商参数、工具策略及空环境。兼容镜像 `featureValues` 必须与 `providerOptions` 深度等值。宿主在注册会话前调用 `agent.open.before`，插件以预分配身份、父链、nonce 和配置摘要授权，再比对物理 checkout，成功注入提示与黑板工具后写入 `openedWithSwarmTools`。携带创建 nonce 或直派摘要的首次打开在任一检查失败时抛出 `SWARM_LAUNCH_MISMATCH`，宿主在启动提供商前中止创建。注册完成后用 `handle.refresh()` 核实实态、权限和工具回执，全部通过才正式绑定。
 - 依赖未就绪时进入 `waiting_dependency`。就绪后先提交发送意图，锁外重验 Root 和 Lead 权限、Worker 实态和物理 checkout，检查停止屏障后调用 `handle.send()`。宿主仅支持无条件发送，末次核验至宿主受理之间仍可能发生权限或目录变化。首条消息的成功回执或匹配 `initialMessageId` 的队列记录推进到 `queued`，已绑定成员认领后推进到 `started`。普通回合开始仅登记忙碌状态。
 - v0.19.2 通过 `agent.permission.before` 跟踪本机 `active` 和 `draining` 运行中当前代次已绑定的 `doorbell` 成员，覆盖首次认领前的审批。关闭 `peerWake` 时仍以成员身份排队通知已核验的直接父级。原生创建由 Paseo 订阅处理。消息仅含固定引导、通过白名单校验的成员、任务、角色、请求、工具和动作标识符及枚举值。发送时传入已核验的 `sourceAgentServerId`，避免宿主在信封中附加原始标题。父级调用 `list_pending_permissions` 核实详情，再通过 `respond_to_permission` 审批或交给用户处理。
 - 权限消息按宿主、Root、运行、代次、成员及请求 ID 派生 UUIDv8。发送前先在 `permissionDeliveries` 持久化摘要、收件人和 `pending`，再复核绑定与实时请求。宿主受理或队列确认后记为 `settled`。首次选址时 Lead 不可用可回退 Root。已选定 Lead 后，只有本进程确认拒收（含队列已满、限流、投递关闭）、队列可读且缺少该 UUID、此前无结果未知的投递且路由未锁定时，才允许回退。队列中的其他消息不影响判定。发送退避间隔为 2、10、30 秒，耗尽后后续事件或对账可重新尝试。
 - Paseo v0.22.3 未提供发送回执查询或取消在途发送的 RPC。进程内按 UUID 串行发送，30 秒本地等待超时后仍由实际 SDK Promise 持有该 UUID。审批解除、会话关闭或归档、绑定失效及运行结束或重置时，取消发送重试并持久化撤回状态。在途发送须等 SDK 结算后再完成撤回，即使收件人已归档也先尝试 `queue.withdraw`，以捕获迟到入队的消息。
 - 已受理、确认拒收或确定尚未调用发送接口的记录进入 `retract`，撤回成功、队列确认缺少该 UUID 或收件人已关闭、归档或不存在即可结束。SDK 超时、结果未知及冷启动遗留的 `pending` 在撤回时进入 `unacked`。此时撤回成功或宿主确认收件人已关闭、归档或不存在即可收敛。其余情况需要同一宿主连续 5 次返回 `withdrawn: false` 且每轮队列列表均缺少该 UUID。首次确认后依次等待 250 毫秒、1 秒、3 秒和 10 秒，读取失败、宿主漂移或队列出现该 UUID 均清零计数。探测失败按 2、10、30 秒退避，之后每 30 秒重试。观察计数仅保存在内存中，重启后重新累计。约 14.25 秒的观察窗为已消费和崩溃前尚未发出的提醒释放槽位，窗口结束后才入队的消息仍可能残留。
-- Root 关闭时同步暂停该代次投递。对于仍绑定且审批尚未终结的成员，撤回确认后保留 `standby`，重开时用原 Lead 或 Root 和原 UUID 再次写入 `pending`。从持久化记录恢复的投递始终锁定原收件人。审批终结、成员退出、运行结束或换代后释放 `standby`。五种状态均占 7 字节，原收件人的状态切换在 128 KiB 满额快照上也无需新增空间。单表最多 256 条，容量耗尽时推迟新提醒。
+- Root 关闭时同步暂停该代次投递。对于仍绑定且审批尚未终结的成员，撤回确认后保留 `standby`，重开时用原 Lead 或 Root 和原 UUID 再次写入 `pending`。从持久化记录恢复的投递始终锁定原收件人。审批终结、成员退出、运行结束或换代后释放 `standby`。五种状态均占 7 字节，原收件人的状态切换在 512 KiB 满额快照上也无需新增空间。单表最多 256 条，容量耗尽时推迟新提醒。
 - 取得宿主上下文且设置就绪后，后台扫描本机活跃和收尾中的绑定及遗留撤回记录。恢复绑定前先核验 Root 实态。读取失败时保留记录并延后对账。若 Root 在插件离线期间消失、关闭、归档或失去指挥身份，立即暂停该代次投递并撤回 Lead 与 Root 的队列提醒。按宿主、Root 和运行合并并发恢复。若有全量扫描请求，保留至该轮实际开始，其他情况沿用最新目录。连续四轮仍有新请求时，延迟 50 毫秒继续，等待期间沿用同一合并规则。Watchdog 按票据关联待认领任务，复用单一定时器每 15 秒核实仍有审批或投递记录的活跃及收尾中运行。同宿主确认成员已删除时清理审批，读取失败时保留重试，清空后停止权限对账。插件卸载时终止后台恢复并清理计时器。
 - `results` 只返回每项的阶段、身份、工作区和受控错误信息。自动项由 Doorbell 向父级汇报。手动项通过原生订阅汇报，`ptm_swarm` 为单次随机票据，磁盘仅保存摘要。服务端在规划预检、取得 Root 锁后和原子替换前复核调用方及 Root 的工具权限、审批模式和提供商可用性。写入前出现新的硬拒绝时，紧凑批次根据逐项拒绝码最多重排一次。SDK 回退签票也在原子替换前复核权限。提交前已过期的手动票据会中止该次写入。提交后至交付期间到期的票据在账本中转为 `expired`，对应作业记为失败，响应同步刷新容量和事件位置。Watchdog 异步处理后续检查。首次打开时原子消费并写入 `manualBindings`，后续按规范化身份检查。v0.18 老标签路径按宿主提供的能力复核实时授权。
-- 冷启动先做权威目录扫描，再按阶段、尝试和幂等标识核验工作区、成员和队列。父级关闭时只取消确认未发请求的阶段。对创建、投递中或结果未知的作业保留幂等键、目标占用和在途意图，标记 `outcome_unknown`，只按宿主证据与原作业 CAS 结算。单项失败按本项释放资源。私有扩展上限 128 KiB，优先裁掉已确认历史，超限时将待送通知折叠为 `needsResync`。写入临时文件并同步后原子替换。
+- 冷启动先做权威目录扫描，再按阶段、尝试和幂等标识核验工作区、成员和队列。父级关闭时只取消确认未发请求的阶段。对创建、投递中或结果未知的作业保留幂等键、目标占用和在途意图，标记 `outcome_unknown`，只按宿主证据与原作业 CAS 结算。单项失败按本项释放资源。计划按 384 KiB 软限额预估后续游标、手动绑定及工作区 ID，私有扩展硬上限 512 KiB，优先裁掉已确认历史，超限时将待送通知折叠为 `needsResync`。写入临时文件并同步后原子替换。
 
 **Doorbell 与 Stall**
 
-黑板写入在同一 Root 事务内按 `computeSwarmWakeRoutes` 提交 `pendingNotifications`。定向 `mention` 在 `toAgentId`、`toTaskId`、`toRoleId` 中恰选一项，角色目标在提交时冻结，Worker 和 Lead 最多 3 个，Root 最多 12 个。契约触达消费者，任务完成按就绪边沿解锁下游。退回任务会取消旧尝试意图。
+黑板写入在同一 Root 事务内按 `computeSwarmWakeRoutes` 提交 `pendingNotifications`。定向 `mention` 在 `toAgentId`、`toTaskId`、`toRoleId` 中恰选一项，角色目标在提交时冻结，普通成员最多 8 个，Root 最多 32 个。契约触达消费者，任务完成按就绪边沿解锁下游。退回任务会取消旧尝试意图。
+
+黑板 `read` 先校验任务可见性，再按可选 `taskId` 过滤关联消息、契约及认领，显式查询包含已完成和失败任务。默认读取最近 40 个修订，`limit` 最大 256，同修订消息与契约一并返回。用 `sinceRevision` 前进或用 `beforeRevision` 严格向前翻页，二者互斥。返回 `totalMessages`、`omittedOlderMessages`、`hasOlderMessages` 与下一次翻页所用的 `firstReturnedRevision`。越过消息保留边界时返回 `needsResync`，保留中的契约仍按自身修订参与分页。反向页的 `nextRevision` 为实际返回的末条修订，空页为 0。非 Root 定向读取隐藏或不存在的任务时，计数、修订和事件游标均归零。
 
 读消息和事件分别走 `projectVisibleSwarmMessages`、`projectVisibleSwarmEvents`，仪表盘最近消息复用同一脱敏投影。读取从原 `lastReadSeq` 计算实际返回内容覆盖的连续可见前缀，跳页或截断留下的缺口保留未读通知。日志淘汰后从保留区首个可见事件连续读取即可跨过淘汰前缀。定向私密阻塞、任务更新为 `blocked` 或 `failed` 时另发脱敏父级告警，来源、收件人、任务、attempt、失败去重键和通知在同一 Root 事务提交。普通完成汇总只统计同父级当前有效绑定的子任务。压缩范围按日志中的定向消息与独立父级告警恢复，逐收件人核对已读、已投递和显式结算水位，所有存活收件人均已覆盖时移除该范围。
 
-锁外触发 Doorbell，同一收件人合并 500 ms，间隔至少 8 秒，每分钟每人最多 6 次、每个运行最多 32 次。每条合并至多 6 个事件，先脱敏，超过 1,200 字节改用摘要与黑板指针。回合以绑定代次、`openSeq` 和可核实的 `turnId` 关联，空 ID 重叠回合按绑定计数，末次回调再查宿主，存疑时安排 8 秒重检。Watchdog 通过空闲探查回收缺失结束回调的匿名回合后，同一会话中无法归属的空 ID 回调只可按空闲证据回收忙碌状态。冷启动尚未观察到回合开始时，空 ID 的失败或取消也立即停止发送。停止屏障和写入失败回补随代次取消。取消和失败同步设置停止屏障，完成身份核验后先落盘暂停，再处理恢复队列。仅当同一绑定的新回合完成且宿主时间线末回合包含匹配 `turnId` 的 `user_message` 时解除该暂停。已完成回合、桌面 QA 释放触发重检，后台工作或队列挂起等暂时忙碌态由统一 Watchdog 间隔 8 秒重检。
+锁外触发 Doorbell，同一收件人合并 500 ms，间隔至少 8 秒，每分钟每人最多 6 次、每个运行最多 64 次。定向发送每分钟 Root 单独限 32 次，其他发送者各限 8 次。冻结前与依赖就绪后在 Root 锁内复核总池、角色与 Lead 配额。容量不足时保留意图等待重试。每条合并至多 6 个事件，先脱敏，超过 1,200 字节改用摘要与黑板指针。回合以绑定代次、`openSeq` 和可核实的 `turnId` 关联，空 ID 重叠回合按绑定计数，末次回调再查宿主，存疑时安排 8 秒重检。Watchdog 通过空闲探查回收缺失结束回调的匿名回合后，同一会话中无法归属的空 ID 回调只可按空闲证据回收忙碌状态。冷启动尚未观察到回合开始时，空 ID 的失败或取消也立即停止发送。停止屏障和写入失败回补随代次取消。取消和失败同步设置停止屏障，完成身份核验后先落盘暂停，再处理恢复队列。仅当同一绑定的新回合完成且宿主时间线末回合包含匹配 `turnId` 的 `user_message` 时解除该暂停。已完成回合、桌面 QA 释放触发重检，后台工作或队列挂起等暂时忙碌态由统一 Watchdog 间隔 8 秒重检。
 
-发送前将冻结正文、来源、消息 ID 和批内逐项授权纳入 128 KiB 预算裁剪并持久化。释放 Root 锁后再次查询宿主空闲状态、队列及桌面 QA 保护，检查通过才调用 `send`。本地拦截时回滚预占速率额度并延后，实际失败和结果未知的发送仍按发送者、接收者和进展代次计入窗口。恢复时先查宿主队列，已受理项按冻结元数据恢复未读定向请求序号。重试前逐项核实发送者绑定、原因和 `peerWake` 权限，再按同一 ID 和载荷重试。原授权失效或载荷缺失且队列持续不可读时，最多重查三次后显式记录 `DELIVERY_UNKNOWN`，释放该项并保留其他收件人的进度。派发进入 `queued` 或 `started` 后才可接收自动通知。归档保护覆盖合并窗口和直派途中预分配的会话。`peer_wake` 只推进 `eventSeq`，同一修订号也经 `team.swarm_updates` 通知面板与仪表盘。
+发送前将冻结正文、来源、消息 ID 和批内逐项授权纳入 512 KiB 预算裁剪并持久化。释放 Root 锁后再次查询宿主空闲状态、队列及桌面 QA 保护，检查通过才调用 `send`。本地拦截时回滚预占速率额度并延后，实际失败和结果未知的发送仍按发送者、接收者和进展代次计入窗口。恢复时先查宿主队列，已受理项按冻结元数据恢复未读定向请求序号。重试前逐项核实发送者绑定、原因和 `peerWake` 权限，重新检查容量准入后按同一 ID 和载荷重试。原授权失效或载荷缺失且队列持续不可读时，最多重查三次后显式记录 `DELIVERY_UNKNOWN`，释放该项并保留其他收件人的进度。派发进入 `queued` 或 `started` 后才可接收自动通知。归档保护覆盖合并窗口和直派途中预分配的会话。`peer_wake` 只推进 `eventSeq`，同一修订号也经 `team.swarm_updates` 通知面板与仪表盘。
 
-`SwarmWatchdogScheduler` 在全部 Root 间复用一个最早截止定时器，整合预留、直派阶段租约、Watchdog 与 Stall。直派各阶段期限分别为预备 90 秒、创建工作区 300 秒、工作区就绪 30 秒、创建成员 90 秒、绑定后投递 30 秒，创建总计至多 480 秒。Stall 在业务进展静默 180 秒后实时复查当前 Root 的已验证成员及队列，优先采用宿主实态更新缓存中的 `running` 和 `nextTurnPending`。忙碌、权限等待、后台工作、挂起队列、在途创建或发送、桌面 QA 持锁或排队均阻止提醒。暂时豁免到期后每 30 秒重检，桌面 QA 释放时立即重算。每条已投递的定向请求分别记录序号，连续读到该序号后解除优先级。依次选择最早收到未读定向请求的成员、就绪且已绑定但未认领的 Worker、已认领或进行中且无阻塞的空闲 Worker、应汇总已完成 Helper 的 Lead、需要审批或处理失败、补派及集成的 Root。无安全人选或缺少合法消息来源时仅写入脱敏 UI 事件。每周期最多 3 次，有效业务进展重置计数。进入 `draining` 时同事务清理未发送的普通通知与退避，保留在途回执。已有发送可按原冻结 ID 提交成功或失败回执。读板和 `complete_run` 在锁外对首条消息及冻结 Doorbell 项做一次有界队列核对，匹配则确认，缺少证据则记录 `DELIVERY_UNKNOWN` 并结束重试。创建和重发均要求 `active`。进入 `draining`、完成、重置或销毁时立即清理相应代次的内存队列与定时器。
+`SwarmWatchdogScheduler` 在全部 Root 间复用一个最早截止定时器，整合预留、直派阶段租约、Watchdog 与 Stall。直派各阶段期限分别为新自动工作树预备 300 秒（`stagedDeadlineMs` 受初始票据约束，旧快照与继承任务预备 90 秒）、创建工作区 300 秒、工作区就绪 30 秒、创建成员 90 秒、绑定后投递 30 秒，创建总计至多 480 秒。Stall 在业务进展静默 180 秒后实时复查当前 Root 的已验证成员及队列，优先采用宿主实态更新缓存中的 `running` 和 `nextTurnPending`。忙碌、权限等待、后台工作、挂起队列、在途创建或发送、桌面 QA 持锁或排队均阻止提醒。暂时豁免到期后每 30 秒重检，桌面 QA 释放时立即重算。每条已投递的定向请求分别记录序号，连续读到该序号后解除优先级。依次选择最早收到未读定向请求的成员、就绪且已绑定但未认领的 Worker、已认领或进行中且无阻塞的空闲 Worker、应汇总已完成 Helper 的 Lead、需要审批或处理失败、补派及集成的 Root。无安全人选或缺少合法消息来源时仅写入脱敏 UI 事件。每周期最多 3 次，有效业务进展重置计数。进入 `draining` 时同事务清理未发送的普通通知与退避，保留在途回执。已有发送可按原冻结 ID 提交成功或失败回执。读板和 `complete_run` 在锁外对首条消息及冻结 Doorbell 项做一次有界队列核对，匹配则确认，缺少证据则记录 `DELIVERY_UNKNOWN` 并结束重试。创建和重发均要求 `active`。进入 `draining`、完成、重置或销毁时立即清理相应代次的内存队列与定时器。
 
 **Brief 确认门禁**
 
@@ -536,6 +542,8 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 **性能指标**。每项记录值与来源 plugin、executor、freefall 或 unavailable。总耗时、排队、外层规划次数、Freefall 内部规划轮次、MCP 调用、批次数、首响应、首动作、Luna 决策、稳定等待、风险检查超时、降级和重试次数、请求与实际策略及降级原因独立记录。稳定等待、决策请求及风险检查超时独立累加，记录外层规划、连续无进展、可观测确认、限流和额度次数。核心指标区分调度、内部任务、操作至可见、操作至核验与总耗时。各段独立测量，重叠阶段不相加。同批共享的 `latency_ms` 只计一次。无法观测时值为 null，不按题数、帧数或耗时推算内部规划轮次。
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
+
+从 v0.21.0 离线回滚到 v0.20 时，先停宿主并成套备份。使用 `server/swarm-snapshot-compat.ts` 的 `preflightSwarmRootV021ToV020` 逐个检查已解析快照。私有状态超过 128 KiB、`wakeAttempts` 超过 32 条、含 `stagedDeadlineMs` 或任一计划回执、摘要超过 12 个任务均会阻断降级。冻结中的投递、未结算派发作业和未过期预留分别返回 `UNSETTLED_DELIVERY`、`UNSETTLED_DISPATCH`、`UNSETTLED_RESERVATION`。检查失败时在新版本结算并等待快照退役，或恢复配套旧备份。全部通过后用 `shared/settings.ts` 的 `downgradeTeamSettingsV021ToV020` 离线移除 `swarmMode.dispatchStyle`，校验并替换设置，版本仍为 9。
 
 从 v0.20.0 离线回滚到 v0.19.x 时，停止宿主并成套备份设置与 Swarm 数据。在 v0.20.0 中对裸设置或 `{ version: 9, values }` 副本调用 `shared/settings.ts` 导出的 `downgradeTeamSettingsV020ToV019`。函数幂等地移除 `swarmMode.enforceSwarmDispatch`，保留版本 9、激活窗口、`autoDispatch`、`peerWake` 与 `fixedExpiresAt`。校验后离线替换设置，沿用已有 v1 运行快照启动目标版本。恢复时还原原版本和配套备份。
 

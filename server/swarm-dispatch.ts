@@ -29,7 +29,9 @@ import { provisionSwarmWorktree, verifyExistingSwarmWorkspace, type VerifiedSwar
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
 
 export const SWARM_LAUNCH_DIGEST_KEY = PLUGIN_ID + ".swarm-launch-config-digest";
-export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 3, perHost: 8 });
+export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 8, perHost: 16 });
+export const SWARM_WORKTREE_LIMITS = Object.freeze({ perRoot: 4, perHost: 8 });
+export const MAX_DISPATCH_WORKSPACE_SET_RETRIES = 3;
 
 export interface SwarmDispatchGenerations {
   configGeneration: string;
@@ -63,6 +65,7 @@ export interface SwarmDispatchContext extends SwarmDispatchGenerations,
   callerCwd: string;
   workspaceDirectory?: string;
   getDesktopProtectedAgentIds(): ReadonlySet<string>;
+  canResume?(state: SwarmRootRuntimeState): boolean;
 }
 
 export interface SwarmDispatchDependencies {
@@ -118,6 +121,9 @@ export function stageSwarmDispatch(input: SwarmDispatchStage) {
     throw new Error("INVALID_DISPATCH");
   }
   const job = buildSwarmDispatchJob(input);
+  if (job.phase === "staged" && job.branchName) {
+    job.stagedDeadlineMs = Math.min(reservation.expiresAtMs, reservation.createdAtMs + SWARM_DISPATCH_LEASES.provisioning);
+  }
   const ticket: SwarmReservation = {
     ...reservation, targetWorkspaceId: job.targetWorkspaceId, targetBranchName: job.branchName, autoDispatch: job.phase === "staged",
     deliveryOwner: job.deliveryOwner, updatedAtMs: nowMs,
@@ -191,9 +197,15 @@ type Phase = SwarmDispatchJob["phase"];
 type Change = Partial<Pick<SwarmDispatchJob, "targetWorkspaceId" | "branchName" | "configDigest" | "errorCode" | "completedWorkspaceId">>;
 class DispatchFailure extends Error {}
 
+interface HeldSlot {
+  root: string;
+  worktree: boolean;
+}
+
 interface Slot {
   key: string;
-  recovered: ReadonlyMap<string, string>;
+  recovered: ReadonlyMap<string, HeldSlot | string>;
+  worktree?: boolean;
   server: string;
   root: string;
   signal: AbortSignal;
@@ -217,29 +229,57 @@ function trackCall<T>(signal: AbortSignal, call: Promise<T>): Promise<T> {
   });
 }
 
-// Host limits apply even if two runtime instances overlap during shutdown.
-function pump() {
-  for (const slot of [...pending]) {
-    const host = [...running.values()].filter(active => active.server === slot.server);
-    const root = host.filter(active => active.root === slot.root);
-    // A write continuation replaces the matching persisted slot.
-    // A live SDK promise takes precedence over its on-disk representation.
-    const cold = new Map(slot.recovered);
-    cold.delete(slot.key);
-    for (const active of host) cold.delete(active.key);
-    const coldRoot = [...cold.values()].filter(id => id === slot.root).length;
-    const blocked = root.length + coldRoot >= SWARM_DISPATCH_LIMITS.perRoot ? root :
-      host.length + cold.size >= SWARM_DISPATCH_LIMITS.perHost ? host : null;
-    if (blocked?.some(active => !active.finished)) continue;
-    pending.splice(pending.indexOf(slot), 1);
-    // If every blocking job timed out, leave this job staged for the watchdog.
-    if (!blocked) running.set(slot.signal, slot);
-    slot.start(!!blocked);
+// The shared pool may contain slots from the previous module during hot reload.
+// An old cold slot carried only its Root ID, so conservatively count it as a tree.
+function blockedBy(slot: Slot) {
+  const active = [...running.values()].filter(item => item.server === slot.server);
+  const cold = new Map(slot.recovered);
+  cold.delete(slot.key);
+  for (const item of active) cold.delete(item.key);
+  const held = [...cold.values()].map(item => typeof item === "string" ? { root: item, worktree: true } : item);
+  const root = active.filter(item => item.root === slot.root);
+  const coldRoot = held.filter(item => item.root === slot.root);
+  if (slot.worktree) {
+    const trees = root.filter(item => item.worktree !== false);
+    if (trees.length + coldRoot.filter(item => item.worktree).length >= SWARM_WORKTREE_LIMITS.perRoot) return trees;
+    const allTrees = active.filter(item => item.worktree !== false);
+    if (allTrees.length + held.filter(item => item.worktree).length >= SWARM_WORKTREE_LIMITS.perHost) return allTrees;
   }
+  if (root.length + coldRoot.length >= SWARM_DISPATCH_LIMITS.perRoot) return root;
+  if (active.length + held.length >= SWARM_DISPATCH_LIMITS.perHost) return active;
+}
+
+let pumpScheduled = false;
+function pump() {
+  if (pumpScheduled || !pending.length) return;
+  // Gather synchronous submissions, then rotate each admitted Root to the end.
+  pumpScheduled = true;
+  queueMicrotask(() => {
+    pumpScheduled = false;
+    let skipped = 0;
+    while (skipped < pending.length) {
+      const slot = pending[skipped];
+      const blocked = blockedBy(slot);
+      if (blocked?.some(item => !item.finished)) {
+        skipped++;
+        continue;
+      }
+      pending.splice(skipped, 1);
+      // A timed-out SDK promise retains its physical slot until settlement.
+      if (!blocked) running.set(slot.signal, slot);
+      slot.start(!!blocked);
+      const siblings = pending.filter(item => item.server === slot.server && item.root === slot.root);
+      if (siblings.length) {
+        const others = pending.filter(item => item.server !== slot.server || item.root !== slot.root);
+        pending.splice(0, pending.length, ...others, ...siblings);
+      }
+      skipped = 0;
+    }
+  });
 }
 
 async function withSlot<T>(
-  job: SwarmDispatchJob, signal: AbortSignal, recovered: Map<string, string>, run: () => Promise<T>,
+  job: SwarmDispatchJob, signal: AbortSignal, recovered: Map<string, HeldSlot>, run: () => Promise<T>,
 ): Promise<T> {
   let slot: Slot;
   await new Promise<void>((resolve, reject) => {
@@ -248,7 +288,7 @@ async function withSlot<T>(
       if (index >= 0) pending.splice(index, 1);
       reject(new DispatchFailure("CANCELLED"));
     };
-    slot = { key: job.agentIdempotencyKey, recovered, server: job.serverId, root: job.rootCommanderId, signal, calls: 0, finished: false, start(busy) {
+    slot = { key: job.agentIdempotencyKey, worktree: !!job.branchName && !job.targetWorkspaceId, recovered, server: job.serverId, root: job.rootCommanderId, signal, calls: 0, finished: false, start(busy) {
       signal.removeEventListener("abort", abort);
       if (busy) reject(new DispatchFailure("DISPATCH_BUSY"));
       else resolve();
@@ -364,17 +404,19 @@ export class SwarmDispatchCoordinator {
   }>();
   private disposed = false;
   private readonly receipts = new Set<Promise<void>>();
-  private readonly scans = new Map<string, Promise<Map<string, string>>>();
+  private readonly scans = new Map<string, Promise<Map<string, HeldSlot>>>();
 
   private recoverSlots(serverId: string) {
     const scanning = this.scans.get(serverId);
     if (scanning) return scanning;
     const scan = this.deps.store.readClaimRoots(serverId).then(snapshot => {
       if (!snapshot.complete) throw new DispatchFailure("CLAIM_INDEX_UNAVAILABLE");
-      const held = new Map<string, string>();
+      const held = new Map<string, HeldSlot>();
       for (const state of snapshot.roots) {
         for (const job of state.dispatchJobs ?? []) {
-          if (holdsSwarmDispatchSlot(job)) held.set(job.agentIdempotencyKey, job.rootCommanderId);
+          if (holdsSwarmDispatchSlot(job)) {
+            held.set(job.agentIdempotencyKey, { root: job.rootCommanderId, worktree: workspacePending(job) });
+          }
         }
       }
       return held;
@@ -586,6 +628,7 @@ export class SwarmDispatchCoordinator {
       intent?: string;
       clearIntent?: boolean;
       bind?: boolean;
+      canResume?: SwarmDispatchContext["canResume"];
       release?: boolean;
     } = {},
   ): Promise<SwarmDispatchJob> {
@@ -594,6 +637,9 @@ export class SwarmDispatchCoordinator {
     const { workspace, signal } = options;
     const apply = (lease?: WorkspaceClaimLease) => store.withRootLock(serverId, rootCommanderId, async () => {
       const { state, task, ticket } = signal ? this.live(job, signal) : this.current(job);
+      if (job.phase === "waiting_dependency" && options.canResume?.(state) === false) {
+        return { ok: true as const, state };
+      }
       const nowMs = Math.max(this.now(), job.phaseUpdatedAtMs, state.updatedAtMs);
       const next: SwarmDispatchJob = {
         ...job, phase, errorCode: null, ...change, phaseUpdatedAtMs: nowMs,
@@ -607,6 +653,8 @@ export class SwarmDispatchCoordinator {
         ...(signal && { shouldCommit: () => !signal.aborted && !this.disposed }),
       };
       let updated = ticket;
+      if (job.phase === "staged" && phase === "provisioning" &&
+          nowMs >= swarmDispatchDeadline(job, ticket, this.leases)!) throw new DispatchFailure("DISPATCH_TIMEOUT");
       if (phase === "provisioning" || phase === "workspace_ready" || phase === "creating") {
         if (ticket.status !== "reserved" || task.status !== "pending" || nowMs >= ticket.expiresAtMs) {
           throw new DispatchFailure("RESERVATION_EXPIRED");
@@ -691,7 +739,7 @@ export class SwarmDispatchCoordinator {
     if (workspace || (options.release && (current.task.isolation === "worktree" || current.task.writePaths.length))) {
       // A sibling may publish another new checkout while resolving these IDs.
       // Rebuild from the current Root if the acquired set is no longer complete.
-      for (let retry = 0; retry <= SWARM_DISPATCH_LIMITS.perRoot; retry++) {
+      for (let retry = 0; retry <= MAX_DISPATCH_WORKSPACE_SET_RETRIES; retry++) {
         const ids = new Set(workspaceClaimIds(this.current(job).state));
         if (workspace) ids.add(workspace.workspaceId);
         const saved = await claims.withWorkspaceLocks({ serverId, rootCommanderId, workspaceIds: [...ids] }, async lease => {
@@ -815,7 +863,7 @@ export class SwarmDispatchCoordinator {
       ...paseo, workspaces: {
         ...paseo.workspaces,
         create: async request => {
-          if (expired) throw new DispatchFailure("DISPATCH_TIMEOUT");
+          if (expired || this.now() >= ticket.expiresAtMs) throw new DispatchFailure("DISPATCH_TIMEOUT");
           this.live(job, signal);
           try {
             const created = await trackCall(signal, paseo.workspaces.create({
@@ -892,12 +940,14 @@ export class SwarmDispatchCoordinator {
 
   private async create(job: SwarmDispatchJob, context: SwarmDispatchContext, approval: SwarmLaunchApproval, signal: AbortSignal) {
     const current = this.live(job, signal);
-    const duration = swarmDispatchDeadline(job, current.ticket, this.leases)! - this.now();
+    const deadline = swarmDispatchDeadline(job, current.ticket, this.leases)!;
     let handle: Handle;
     let refusal: string | undefined;
     let outcomeUnknown = false;
     const nonce = current.ticket.createNonce!;
     const approved = await this.verifyPlacement(job, context, signal, approval.targetCwd);
+    const duration = deadline - this.now();
+    if (duration <= 0 || this.now() >= current.ticket.expiresAtMs) throw new DispatchFailure("DISPATCH_TIMEOUT");
     creations.set(nonce, {
       job, approval, store: this.deps.store, consumed: false, opening: false,
       verifyCheckout: async () => {
@@ -987,7 +1037,8 @@ export class SwarmDispatchCoordinator {
     if (drift || agent.cwd !== actual.agent.cwd) {
       return this.transition(job, "failed", { errorCode: drift ?? "CHECKOUT_UNVERIFIED" }, { release: true });
     }
-    const bound = await this.transition(job, "bound", {}, { recovery, bind: true, signal });
+    const bound = await this.transition(job, "bound", {}, { recovery, bind: true, signal, canResume: latestContext.canResume });
+    if (bound.phase === "waiting_dependency") return bound;
     const { state, task } = this.live(bound, signal);
     if (!isSwarmTaskReady(state.board, job.taskId)) {
       return this.transition(bound, "waiting_dependency", {}, { signal });

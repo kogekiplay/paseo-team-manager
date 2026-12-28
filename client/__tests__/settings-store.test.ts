@@ -5514,4 +5514,128 @@ describe("client settings-store hardening", () => {
       unbind();
     }
   });
+
+  it("v0.21.0 Wave 2B: persists dispatchStyle across conflict replay, preserves active timer, rolls back on failure, and supports v021->v020 downgrade", async () => {
+    const {
+      applySwarmModePatch,
+      buildSwarmModeTogglePatch,
+      downgradeTeamSettingsV021ToV020,
+    } = await import("../../shared/swarm-mode.ts");
+
+    const nowMs = 1_770_500_000_000;
+    const readContract = settingsRpc(teamSettings.id).read;
+    const writeContract = settingsRpc(teamSettings.id).write;
+
+    let currentRev = "rev-v021-0";
+    let currentValues = structuredClone(DEFAULT_TEAM_SETTINGS);
+    let writeCount = 0;
+    let injectNextConflict = false;
+    let failNextWrite = false;
+
+    const client = {
+      async rpc(contract: { name?: string }, input: unknown) {
+        if (contract?.name === readContract.name) {
+          return {
+            status: "ready",
+            revision: currentRev,
+            values: structuredClone(currentValues),
+          };
+        }
+        if (contract?.name === writeContract.name) {
+          const payload = input as { revision: string; values: TeamSettingsValues };
+          if (failNextWrite) {
+            failNextWrite = false;
+            return { status: "error", error: "simulated write failure" };
+          }
+          if (injectNextConflict) {
+            injectNextConflict = false;
+            // Concurrent server edit bumped revision and updated maxDepth to 1 before our write landed
+            currentRev = "rev-v021-concurrent";
+            currentValues = {
+              ...currentValues,
+              swarmMode: applySwarmModePatch(
+                currentValues.swarmMode,
+                { maxDepth: 1 },
+                nowMs + 30_000,
+              ),
+            };
+            return { status: "conflict", revision: currentRev };
+          }
+          if (payload.revision !== currentRev) {
+            return { status: "conflict", revision: currentRev };
+          }
+          writeCount += 1;
+          currentRev = `rev-v021-${writeCount}`;
+          currentValues = structuredClone(payload.values);
+          return {
+            status: "saved",
+            revision: currentRev,
+            values: structuredClone(currentValues),
+          };
+        }
+        throw new Error("Unexpected RPC");
+      },
+    } as unknown as PluginClientContext;
+
+    const unbind = bindSettingsStore(client);
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      // 1. Enable Swarm -> default dispatchStyle omitted/balanced with fresh 6h window
+      const enabledOk = await patchTeamSettings((cur) => ({
+        swarmMode: buildSwarmModeTogglePatch(cur.swarmMode, true, {
+          durationHours: 6,
+          concurrencyMode: "target",
+          targetConcurrency: 128,
+          nowMs,
+        }),
+      }));
+      assert.equal(enabledOk, true);
+      const afterEnable = getSettingsStoreSnapshot().values.swarmMode;
+      assert.ok(afterEnable);
+      assert.equal(afterEnable.activatedAt, nowMs);
+      assert.equal(afterEnable.expiresAt, nowMs + 6 * 3_600_000);
+
+      // 2. Switch dispatchStyle -> aggressive while hitting a revision conflict -> replays cleanly on latest server state
+      injectNextConflict = true;
+      const conflictReplayOk = await patchTeamSettings((cur) => ({
+        swarmMode: applySwarmModePatch(
+          cur.swarmMode,
+          { dispatchStyle: "aggressive" },
+          nowMs + 120_000,
+        ),
+      }));
+      assert.equal(conflictReplayOk, true);
+      const afterReplay = getSettingsStoreSnapshot().values.swarmMode;
+      assert.ok(afterReplay);
+      assert.equal(afterReplay.dispatchStyle, "aggressive");
+      assert.equal(afterReplay.maxDepth, 1, "concurrent server change must be preserved on conflict replay");
+      assert.equal(afterReplay.activatedAt, nowMs, "dispatchStyle switch must not reset activatedAt");
+      assert.equal(afterReplay.expiresAt, nowMs + 6 * 3_600_000, "dispatchStyle switch must not reset expiresAt");
+
+      // 3. Failed write leaves confirmed store snapshot unchanged (rollback)
+      failNextWrite = true;
+      const failedOk = await patchTeamSettings((cur) => ({
+        swarmMode: applySwarmModePatch(
+          cur.swarmMode,
+          { dispatchStyle: "balanced" },
+          nowMs + 180_000,
+        ),
+      }));
+      assert.equal(failedOk, false);
+      assert.equal(getSettingsStoreSnapshot().values.swarmMode?.dispatchStyle, "aggressive");
+
+      // 4. Offline downgrade strips dispatchStyle while preserving v9 envelope and other fields
+      const downgraded = downgradeTeamSettingsV021ToV020({
+        version: 9,
+        values: getSettingsStoreSnapshot().values,
+      }) as { version: number; values: { swarmMode: Record<string, unknown> } };
+      assert.equal(downgraded.version, 9);
+      assert.equal(Object.hasOwn(downgraded.values.swarmMode, "dispatchStyle"), false);
+      assert.equal(downgraded.values.swarmMode.targetConcurrency, 128);
+      assert.equal(downgraded.values.swarmMode.maxDepth, 1);
+    } finally {
+      unbind();
+    }
+  });
 });

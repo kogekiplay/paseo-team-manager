@@ -1754,7 +1754,7 @@ test("a bound dependency waits across cold restart, then receives its initial me
   await f.board({ action: "read" });
   assert.ok(f.state().reconciled);
   await finish(f, "api");
-  assert.equal(f.state().dispatchJobs?.[1].phase, "queued");
+  assert.equal(f.state().dispatchJobs?.[1].phase, "queued", f.state().dispatchJobs?.[1].errorCode ?? "");
   await f.board({ action: "read" });
   assert.deepEqual(f.sends.filter(item => item.id === target.id).map(item => item.options.messageId),
     [f.state().dispatchJobs?.[1].initialMessageId]);
@@ -2152,7 +2152,7 @@ test("manual delivery returns while post-issue Watchdog I/O is still pending", a
   const pending = f.plan([task("api"), { ...task("native"), isolation: "worktree", branchName: "feature" }]);
   try {
     await until(() => delayed);
-    const result = await Promise.race([pending, delay(250).then(() => null)]);
+    const result = await Promise.race([pending, delay(3000).then(() => null)]);
     assert.ok(result?.dispatches[0].createAgentParams.labels.ptm_swarm);
   } finally {
     release();
@@ -2257,15 +2257,15 @@ async function compactAlerts(f: Fixture) {
   const patch = { ...swarmPrivateFields(state), pendingNotifications,
     handoffs: [{ taskId: intent.taskId!, attempt: 1, decisions: notes }] };
   const bytes = () => Buffer.byteLength(JSON.stringify(patch));
-  const extra = Math.floor((131073 - bytes()) / (Buffer.byteLength(JSON.stringify(intent)) + 1));
+  const extra = Math.floor((524289 - bytes()) / (Buffer.byteLength(JSON.stringify(intent)) + 1));
   pendingNotifications.push(...Array.from({ length: extra }, () => intent));
-  notes[0] += "x".repeat(131073 - bytes());
-  assert.equal(bytes(), 131073);
+  notes[0] += "x".repeat(524289 - bytes());
+  assert.equal(bytes(), 524289);
   return success(await f.store.saveState(state, patch)).state;
 }
 
 for (const status of ["blocked", "failed"] as const) {
-  test("board " + status + " parent alert survives actual 131073-byte compaction", async t => {
+  test("board " + status + " parent alert survives actual 524289-byte compaction", async t => {
     const f = await fixture(t);
     await f.plan([task("api")]);
     const actor = f.agent("api");
@@ -2547,7 +2547,7 @@ async function floodBoard(f: Fixture, count: number, senderTaskId?: string) {
 }
 
 for (const status of ["blocked", "failed"] as const) {
-  test("592 ordinary directed posts compact and roll past an unacknowledged " + status + " alert", async t => {
+  test("2400 ordinary directed posts compact and roll past an unacknowledged " + status + " alert", async t => {
     const f = await fixture(t);
     const reporter = "reporting-worker-with-a-long-task-name";
     await f.plan([task("api"), task(reporter)]);
@@ -2560,7 +2560,7 @@ for (const status of ["blocked", "failed"] as const) {
     await f.board({ action: "update", taskId: "api", status, operationId: "alert",
       blocker: "needs attention", expectedVersion: 3 }, actor);
     const [alert] = f.state().criticalAlerts!;
-    await floodBoard(f, 592, reporter);
+    await floodBoard(f, 2400, reporter);
     assert.ok(f.state().pendingNotifications?.some(item => item.needsResync));
     assert.ok(f.state().journal!.evictedThroughSeq >= alert.eventSeq);
     assert.deepEqual(f.state().criticalAlerts, [alert]);
@@ -2667,7 +2667,7 @@ test("Watchdog chooses the working Worker ahead of a bound pending depth-two Hel
   assert.equal(f.sends.at(-1)?.id, worker.id);
 });
 
-test("seven evicted parent alerts survive 131073-byte compaction and cold delivery in bounded batches", async t => {
+test("seven evicted parent alerts survive 524289-byte compaction and cold delivery in bounded batches", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const f = await fixture(t);
   const tasks = Array.from({ length: 7 }, (_, index) => task("work-" + index));

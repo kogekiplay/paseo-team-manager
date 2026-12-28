@@ -47,7 +47,9 @@ import {
 import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
 import {
   computeSwarmCapacitySummary,
+  DEFAULT_SWARM_DISPATCH_STYLE,
   DEFAULT_SWARM_MAX_DEPTH,
+  DEFAULT_SWARM_MODE_SETTINGS,
   isCommanderSwarmPoolChild,
   isProviderIncludedInSwarm,
   isSwarmFixedExpiryInPast,
@@ -62,6 +64,7 @@ import {
   type ResolvedSwarmModeState,
   type SwarmCapacitySummary,
   type SwarmConcurrencyMode,
+  type SwarmDispatchStyle,
   type SwarmDurationHours,
   type SwarmExpiryMode,
   type SwarmMaxDepth,
@@ -1524,6 +1527,7 @@ export interface SwarmBannerView {
   readonly providers: readonly string[];
   readonly providerPolicy: SwarmProviderPolicy;
   readonly maxDepth: SwarmMaxDepth;
+  readonly dispatchStyle: SwarmDispatchStyle;
   readonly concurrencyMode: SwarmConcurrencyMode;
   readonly multiplier: number;
   readonly targetConcurrency: number;
@@ -2225,8 +2229,42 @@ function isSwarmModeSummary(
   return "active" in swarm && "expired" in swarm && "remainingMs" in swarm;
 }
 
+function normalizeSwarmDispatchStyleOption(
+  value: SwarmDispatchStyle | undefined,
+): SwarmDispatchStyle | undefined {
+  return value === "balanced" || value === "aggressive" ? value : undefined;
+}
+
+export function resolveSwarmDispatchStyleLabelKey(
+  dispatchStyle: SwarmDispatchStyle,
+):
+  | "settings.swarm.dispatchStyleAggressive"
+  | "settings.swarm.dispatchStyleBalanced" {
+  return dispatchStyle === "aggressive"
+    ? "settings.swarm.dispatchStyleAggressive"
+    : "settings.swarm.dispatchStyleBalanced";
+}
+
+export function resolveSwarmDispatchStyleHintKey(
+  dispatchStyle: SwarmDispatchStyle,
+):
+  | "settings.swarm.dispatchStyleAggressiveHint"
+  | "settings.swarm.dispatchStyleBalancedHint" {
+  return dispatchStyle === "aggressive"
+    ? "settings.swarm.dispatchStyleAggressiveHint"
+    : "settings.swarm.dispatchStyleBalancedHint";
+}
+
+export function formatSwarmStrategyWithDispatchStyle(
+  strategyLabel: string,
+  dispatchStyleLabel: string,
+): string {
+  return `${strategyLabel} · ${dispatchStyleLabel}`;
+}
+
 export interface DeriveSwarmBannerViewOptions {
   readonly enforceSwarmDispatch?: boolean;
+  readonly dispatchStyle?: SwarmDispatchStyle;
 }
 
 export function deriveSwarmBannerView(
@@ -2241,6 +2279,9 @@ export function deriveSwarmBannerView(
       options?.enforceSwarmDispatch !== undefined
         ? options.enforceSwarmDispatch
         : resolved.configured.enforceSwarmDispatch !== false;
+    const dispatchStyle =
+      normalizeSwarmDispatchStyleOption(options?.dispatchStyle) ??
+      resolved.dispatchStyle;
     return {
       active: resolved.active,
       expired: resolved.expired,
@@ -2253,6 +2294,7 @@ export function deriveSwarmBannerView(
       providers: [...resolved.providers],
       providerPolicy: resolved.providerPolicy,
       maxDepth: resolved.maxDepth,
+      dispatchStyle,
       concurrencyMode: resolved.concurrencyMode,
       multiplier: resolved.multiplier,
       targetConcurrency: resolved.targetConcurrency,
@@ -2279,6 +2321,9 @@ export function deriveSwarmBannerView(
     const autoDispatch = swarm.autoDispatch !== false;
     const peerWake = swarm.peerWake !== false;
     const enforceSwarmDispatch = options?.enforceSwarmDispatch ?? true;
+    const dispatchStyle =
+      normalizeSwarmDispatchStyleOption(options?.dispatchStyle) ??
+      DEFAULT_SWARM_DISPATCH_STYLE;
     const autoDispatchActive = swarm.active && autoDispatch;
     const peerWakeActive = swarm.active && peerWake;
     const enforceSwarmDispatchActive = swarm.active && enforceSwarmDispatch;
@@ -2301,6 +2346,7 @@ export function deriveSwarmBannerView(
       providerPolicy:
         swarm.providerPolicy === "override" ? "override" : "filter",
       maxDepth: swarm.maxDepth === 1 ? 1 : DEFAULT_SWARM_MAX_DEPTH,
+      dispatchStyle,
       concurrencyMode: swarm.concurrencyMode,
       multiplier: swarm.multiplier,
       targetConcurrency: swarm.targetConcurrency,
@@ -2321,6 +2367,10 @@ export function deriveSwarmBannerView(
   const enforceSwarmDispatch = fromSummary
     ? (options?.enforceSwarmDispatch ?? true)
     : resolved.configured.enforceSwarmDispatch !== false;
+  const dispatchStyle = fromSummary
+    ? (normalizeSwarmDispatchStyleOption(options?.dispatchStyle) ??
+      DEFAULT_SWARM_DISPATCH_STYLE)
+    : resolved.dispatchStyle;
   return {
     active: resolved.active,
     expired: resolved.expired,
@@ -2335,6 +2385,7 @@ export function deriveSwarmBannerView(
     providers: [...resolved.providers],
     providerPolicy: resolved.providerPolicy,
     maxDepth: resolved.maxDepth,
+    dispatchStyle,
     concurrencyMode: resolved.concurrencyMode,
     multiplier: resolved.multiplier,
     targetConcurrency: resolved.targetConcurrency,
@@ -3882,6 +3933,7 @@ export interface SwarmPreviewTargetOptions {
   readonly roleId?: string | null;
   readonly swarmRoleKind?: SwarmRoleKind | null;
   readonly enforceSwarmDispatch?: boolean;
+  readonly dispatchStyle?: SwarmDispatchStyle;
 }
 
 export function buildSwarmPreviewStateKey(
@@ -3902,6 +3954,7 @@ export function buildSwarmPreviewStateKey(
     readonly autoDispatch?: boolean;
     readonly peerWake?: boolean;
     readonly enforceSwarmDispatch?: boolean;
+    readonly dispatchStyle?: SwarmDispatchStyle;
   },
   options?: SwarmPreviewTargetOptions,
 ): string {
@@ -3915,6 +3968,11 @@ export function buildSwarmPreviewStateKey(
     state.providerPolicy === "override" ? "override" : "filter";
   const maxDepthToken: SwarmMaxDepth =
     state.maxDepth === 1 ? 1 : DEFAULT_SWARM_MAX_DEPTH;
+  const activeDispatchStyle: SwarmDispatchStyle | null = state.active
+    ? (normalizeSwarmDispatchStyleOption(options?.dispatchStyle) ??
+      normalizeSwarmDispatchStyleOption(state.dispatchStyle) ??
+      DEFAULT_SWARM_DISPATCH_STYLE)
+    : null;
   const fixedExpiresAtToken =
     typeof state.fixedExpiresAt === "number" &&
     Number.isFinite(state.fixedExpiresAt)
@@ -3955,6 +4013,7 @@ export function buildSwarmPreviewStateKey(
     normalizedProviders,
     policyToken,
     maxDepthToken,
+    activeDispatchStyle,
     state.concurrencyMode,
     state.multiplier,
     state.targetConcurrency,
@@ -4140,11 +4199,13 @@ export function acceptPreviewRpcResult(params: {
     readonly rolePrompt?: string | null;
     readonly swarmMode?: SwarmModeSummary | null;
     readonly swarmEnforceDispatch?: boolean;
+    readonly swarmDispatchStyle?: SwarmDispatchStyle;
     readonly catalogFresh?: boolean;
     readonly catalogVersion?: string | null;
   };
   readonly expectedStateKey: string;
   readonly expectedEnforceSwarmDispatch?: boolean;
+  readonly expectedDispatchStyle?: SwarmDispatchStyle;
   readonly expectedCatalogContextKey?: string;
   readonly currentCatalogFresh?: boolean;
   readonly expectedCatalogVersion?: string | null;
@@ -4188,10 +4249,21 @@ export function acceptPreviewRpcResult(params: {
   ) {
     return null;
   }
+  const resolvedResultDispatchStyle =
+    normalizeSwarmDispatchStyleOption(params.result.swarmDispatchStyle) ??
+    DEFAULT_SWARM_DISPATCH_STYLE;
+  if (
+    params.result.swarmMode.active &&
+    params.expectedDispatchStyle !== undefined &&
+    resolvedResultDispatchStyle !== params.expectedDispatchStyle
+  ) {
+    return null;
+  }
   const normalizedRoleId = params.roleId?.trim() || null;
   const actualStateKey = buildSwarmPreviewStateKey(params.result.swarmMode, {
     roleId: normalizedRoleId,
     swarmRoleKind: params.swarmRoleKind,
+    dispatchStyle: resolvedResultDispatchStyle,
     ...(hasDispatchPolicyFields
       ? { enforceSwarmDispatch: resolvedResultEnforceSwarmDispatch }
       : {}),
@@ -4252,6 +4324,8 @@ export function resolvePreviewTextForCopy(params: {
   const liveKey = buildSwarmPreviewStateKey(liveSwarmState, {
     roleId: params.roleId,
     swarmRoleKind: params.swarmRoleKind,
+    enforceSwarmDispatch: liveSwarmState.enforceSwarmDispatch,
+    dispatchStyle: liveSwarmState.dispatchStyle,
   });
   if (liveKey !== params.renderedSwarmStateKey) {
     return {
@@ -5135,14 +5209,22 @@ export function buildSwarmHierarchyTree(
 export function resolveEffectivePanelSwarmSource(params: {
   readonly scopedSwarmMode: SwarmModeSummary | null | undefined;
   readonly confirmedSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
+  readonly hasConfirmedSettings?: boolean;
   readonly fallbackSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
   readonly nowMs?: number;
 }): SwarmModeSettings | SwarmModeSummary | null | undefined {
   // Always prefer confirmed settings state over a potentially stale workspace snapshot:
   // - confirmed disabled / expired / shortened immediately vetoes stale active snapshot;
-  // - confirmed active / extended (e.g. 2h -> 6h when silent RPC fails) keeps Swarm & subscription active.
+  // - confirmed active / extended (e.g. 2h -> 6h when silent RPC fails) keeps Swarm & subscription active;
+  // - when settings are confirmed (`hasConfirmedSettings: true`) and `confirmedSwarmMode` is omitted/null
+  //   (e.g. after restoring defaults where `swarmMode` is `undefined`), return the canonical disabled
+  //   default settings instead of falling back to a stale workspace snapshot (preventing stale summary
+  //   flags like `swarmDispatchStyle` / `swarmEnforceDispatch` from leaking through as well).
   if (params.confirmedSwarmMode != null) {
     return params.confirmedSwarmMode;
+  }
+  if (params.hasConfirmedSettings === true) {
+    return DEFAULT_SWARM_MODE_SETTINGS;
   }
   return params.scopedSwarmMode ?? params.fallbackSwarmMode;
 }
@@ -5211,6 +5293,7 @@ export interface SwarmUpdatesSubscriptionGateInput {
   readonly confirmedSessionEnabled?: boolean | null;
   readonly confirmedScopedTeamDisabled?: boolean | null;
   readonly confirmedSwarmMode?: SwarmModeSettings | SwarmModeSummary | null;
+  readonly hasConfirmedSettings?: boolean;
   readonly nowMs?: number;
   readonly boardStatus?: WorkspaceSwarmBoardSummary["status"] | null;
   readonly swarmBoardStatus?: WorkspaceSwarmBoardSummary["status"] | null;
@@ -5240,7 +5323,9 @@ export function shouldSubscribeSwarmUpdates(
           input.confirmedSwarmMode,
           input.nowMs ?? Date.now(),
         ).active
-      : input.swarmActive === true;
+      : input.hasConfirmedSettings === true
+        ? false
+        : input.swarmActive === true;
   const boardNeedsLiveUpdates =
     input.boardStatus === "active" || input.boardStatus === "draining";
   if (!effectiveSwarmActive && !boardNeedsLiveUpdates) {

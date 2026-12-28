@@ -1,10 +1,14 @@
 import { hasConcreteProviderModel, type ResolvedTeamMember } from "./catalog-defaults.ts";
 import { buildMemberCreateAgentParams, resolveFreefallRoleTier } from "./prompt-builder.ts";
 import { LABEL_KEYS, TeamMemberSchema } from "./settings.ts";
+import { MAX_SWARM_PLAN_BATCH } from "./swarm-mode.ts";
 import { SWARM_LABEL_KEYS } from "./swarm-scope.ts";
 
-export const MAX_SWARM_PLAN_BATCH = 12;
-export const DEFAULT_LEAD_MAX_HELPERS = 3;
+export { DEFAULT_LEAD_MAX_HELPERS, MAX_SWARM_PLAN_BATCH } from "./swarm-mode.ts";
+export const MAX_SWARM_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+export const MAX_SWARM_CONTRACT_CHARS = 4096;
+const MAX_BRANCH_CHARS = 256;
+const MAX_PLAN_WRITE_PATHS = 64;
 export const SWARM_HANDOFF_MAX_CHARS = 1500;
 export const MAX_AGENT_TITLE_CHARS = 60;
 export const SWARM_TICKET_LABEL_KEY = "ptm_swarm";
@@ -125,6 +129,7 @@ export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "tit
 }
 
 export interface SwarmPlanExtensions {
+  goal?: string;
   autoDispatch?: boolean;
   runId?: string;
   generation?: number;
@@ -166,16 +171,64 @@ function checkBatchSize(count: number) {
   }
 }
 
-function expandFanout(fanout: SwarmPlanFanout): SwarmPlanTaskSpec[] {
+function checkPayloadSize(size: number, limit: number) {
+  if (size > limit) throw new RangeError("PAYLOAD_TOO_LARGE");
+}
+
+function checkWritePaths(paths: readonly string[] = []) {
+  checkPayloadSize(paths.length, MAX_PLAN_WRITE_PATHS);
+  for (const path of paths) checkPayloadSize(path.length, 1024);
+}
+
+function explicitBranchName(value: string): string {
+  const name = requiredText(value, "branchName");
+  if (name.length > MAX_BRANCH_CHARS) throw new TypeError("Invalid branchName");
+  return name;
+}
+
+function renderFanoutTemplate(
+  template: string, fields: Record<"scope" | "label" | "index" | "id", string>,
+  target: "goal" | "branchName", limit: number,
+): string {
+  // Bound each substitution before appending it, especially for repeated {{scope}}.
+  let rendered = "";
+  let offset = 0;
+  function checkLength(length: number) {
+    if (length <= limit) return;
+    if (target === "branchName") throw new TypeError("Invalid branchName");
+    throw new RangeError("PAYLOAD_TOO_LARGE");
+  }
+  for (const match of template.matchAll(/\{\{?(label|scope|index|id)\}\}?/g)) {
+    const value = fields[match[1] as keyof typeof fields];
+    const literal = template.slice(offset, match.index);
+    checkLength(rendered.length + literal.length + value.length);
+    rendered += literal + value;
+    offset = match.index + match[0].length;
+  }
+  checkLength(rendered.length + template.length - offset);
+  return rendered + template.slice(offset);
+}
+
+function expandFanout(fanout: SwarmPlanFanout, goalPrefix: string): SwarmPlanTaskSpec[] {
   if ("existingWorkspaceId" in fanout) throw new TypeError("existingWorkspaceId requires an explicit task");
   const { count, slices, titlePrefix, goalTemplate, ...common } = fanout;
   checkBatchSize(count);
   if (!Array.isArray(slices) || slices.length !== count) throw new RangeError("slices.length must equal count");
   const prefix = requiredText(titlePrefix, "titlePrefix");
   const template = requiredText(goalTemplate, "goalTemplate");
-  const branch = common.branchName === undefined ? undefined : requiredText(common.branchName, "branchName");
+  checkPayloadSize(template.length, MAX_SWARM_CONTRACT_CHARS);
+  const branch = common.branchName === undefined ? undefined : explicitBranchName(common.branchName);
+  // Charge repeated data before copying arrays or interpolating potentially large scopes.
+  checkWritePaths(common.writePaths);
+  for (const slice of slices) {
+    checkWritePaths(slice.writePaths);
+    checkPayloadSize((common.writePaths?.length ?? 0) + (slice.writePaths?.length ?? 0), MAX_PLAN_WRITE_PATHS);
+  }
+  const sharedBytes = swarmUtf8ByteLength(JSON.stringify(common)) + swarmUtf8ByteLength(prefix + goalPrefix);
+  let projectedBytes = sharedBytes * count;
+  checkPayloadSize(projectedBytes, MAX_SWARM_SNAPSHOT_BYTES);
   const seen = { label: new Set<string>(), scope: new Set<string>() };
-  return Array.from(slices, (slice: SwarmPlanSlice, index) => {
+  const prepared = Array.from(slices, (slice: SwarmPlanSlice, index) => {
     const label = requiredText(slice.label, "label");
     const scope = requiredText(slice.scope, "scope");
     for (const field of ["label", "scope"] as const) {
@@ -186,31 +239,40 @@ function expandFanout(fanout: SwarmPlanFanout): SwarmPlanTaskSpec[] {
     const number = String(index + 1);
     const taskId = slice.id === undefined ? undefined : markerId(slice.id, "slice.id");
     const fields = { label, scope, index: number, id: taskId ?? number };
-    const render = (text: string) => text.replace(/\{\{?(label|scope|index|id)\}\}?/g,
-      (_, field: keyof typeof fields) => fields[field]);
-    const goal = render(template);
+    const suffix = template.includes("{scope}") ? "" : `\n范围：${scope}`;
+    const goalLimit = MAX_SWARM_CONTRACT_CHARS - goalPrefix.length - suffix.length;
+    const goal = renderFanoutTemplate(template, fields, "goal", goalLimit) + suffix;
+    const rendered = branch && renderFanoutTemplate(branch, fields, "branchName", MAX_BRANCH_CHARS);
+    const branchName = count > 1 && branch && branch === rendered ? explicitBranchName(`${branch}-${number}`) : rendered;
+    const { writePaths, resources, acceptance } = slice;
+    projectedBytes += swarmUtf8ByteLength(JSON.stringify({ label, goal, writePaths, resources, acceptance }));
+    checkPayloadSize(projectedBytes, MAX_SWARM_SNAPSHOT_BYTES);
+    return { taskId, title: `${prefix} · ${label}`, goal, ...(branchName && { branchName }) };
+  });
+  return prepared.map((task, index) => {
+    const slice = slices[index];
     const merge = (field: "writePaths" | "resources" | "acceptance") =>
       [...list(common[field], field), ...list(slice[field], field)];
-    const branchName = branch && render(branch);
     return {
       ...common,
-      taskId,
-      title: `${prefix} · ${label}`,
-      goal: template.includes("{scope}") ? goal : `${goal}\n范围：${scope}`,
+      ...task,
       writePaths: merge("writePaths"),
       resources: merge("resources"),
       acceptance: merge("acceptance"),
-      ...(branch && { branchName: count > 1 && branch === branchName ? `${branch}-${number}` : branchName }),
     };
   });
+}
+
+function stableHash(content: string) {
+  let hash = 2166136261;
+  for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
+  return (hash >>> 0).toString(36);
 }
 
 // Stable across retries and batch reordering. Collisions are rejected like explicit duplicate IDs.
 function defaultTaskId(roleId: string, title: string, goal: string, paths: string[], resources: string[], scopes?: string[]) {
   const content = JSON.stringify([roleId, title, goal, paths, resources, ...(scopes ? [scopes] : [])]);
-  let hash = 2166136261;
-  for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
-  return `${roleId}-${(hash >>> 0).toString(36)}`;
+  return `${roleId}-${stableHash(content)}`;
 }
 
 export function validSwarmWorkspaceTargets(tasks: readonly Pick<SwarmPlanTaskSpec, "existingWorkspaceId" | "isolation">[]): boolean {
@@ -229,9 +291,18 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
   if ((input.tasks === undefined) === (input.fanout === undefined)) {
     throw new TypeError("Provide exactly one of tasks or fanout");
   }
-  const tasks = input.tasks === undefined ? expandFanout(input.fanout) : input.tasks;
+  const goalPrefix = input.goal ? requiredText(input.goal, "goal") + "\n" : "";
+  const tasks = input.tasks === undefined ? expandFanout(input.fanout, goalPrefix) : input.tasks;
   if (!Array.isArray(tasks)) throw new TypeError("tasks must be an array");
   checkBatchSize(tasks.length);
+  let bytes = tasks.length + 1; // Array brackets and commas.
+  const prefixBytes = swarmUtf8ByteLength(JSON.stringify(goalPrefix)) - 2;
+  for (const task of tasks) {
+    checkWritePaths(task.writePaths);
+    checkPayloadSize(goalPrefix.length + requiredText(task.goal, "goal").length, MAX_SWARM_CONTRACT_CHARS);
+    bytes += swarmUtf8ByteLength(JSON.stringify(task)) + prefixBytes;
+    checkPayloadSize(bytes, MAX_SWARM_SNAPSHOT_BYTES);
+  }
   if (!validSwarmWorkspaceTargets(tasks)) throw new TypeError("Invalid or duplicate existingWorkspaceId");
   const ids = new Set<string>();
   return Array.from(tasks, (spec: SwarmPlanTaskSpec) => {
@@ -250,11 +321,11 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
     if (isolation !== "inherit" && isolation !== "worktree") throw new TypeError("Invalid isolation");
     if (typeof allowLeadSpawn !== "boolean") throw new TypeError("allowLeadSpawn must be boolean");
     return {
-      taskId, roleId, title, goal, writePaths, resources, isolation, allowLeadSpawn,
+      taskId, roleId, title, goal: goalPrefix + goal, writePaths, resources, isolation, allowLeadSpawn,
       ...(spec.existingWorkspaceId && { existingWorkspaceId: spec.existingWorkspaceId.trim() }),
       ...(claimScopes && { claimScopes }),
       ...(spec.baseRef !== undefined && { baseRef: requiredText(spec.baseRef, "baseRef") }),
-      ...(spec.branchName !== undefined && { branchName: requiredText(spec.branchName, "branchName") }),
+      ...(spec.branchName !== undefined && { branchName: explicitBranchName(spec.branchName) }),
       dependsOn: list(spec.dependsOn, "dependsOn").map(id => markerId(id, "dependsOn")),
       contractRefs: list(spec.contractRefs, "contractRefs"),
       blueprintRefs: list(spec.blueprintRefs, "blueprintRefs"),
@@ -436,12 +507,10 @@ function sameWorkspace(a: SwarmConflictTask, b: SwarmConflictTask): boolean {
   return true;
 }
 
-export function analyzeSwarmBatchConflicts(
+function* swarmBatchConflicts(
   activeTasks: readonly SwarmConflictTask[], incomingTasks: readonly SwarmConflictTask[],
-  caseInsensitive = caseInsensitivePaths,
-) {
-  const conflicts: SwarmBatchConflict[] = [];
-  const rootQaTaskIds: string[] = [];
+  caseInsensitive: boolean, rootQaTaskIds?: string[],
+): Generator<SwarmBatchConflict> {
   const prepare = (task: SwarmConflictTask) => ({
     ...task,
     paths: (task.writePaths ?? []).map(raw => {
@@ -453,7 +522,7 @@ export function analyzeSwarmBatchConflicts(
   const prior = activeTasks.map(prepare);
   for (const item of incomingTasks) {
     const task = prepare(item);
-    if (task.locks.has(desktopResource)) rootQaTaskIds.push(task.taskId);
+    if (task.locks.has(desktopResource)) rootQaTaskIds?.push(task.taskId);
     for (const other of prior) {
       const pair = { taskId: task.taskId, otherTaskId: other.taskId };
       const shared = sameWorkspace(task, other);
@@ -462,7 +531,7 @@ export function analyzeSwarmBatchConflicts(
         for (const path of task.paths) {
           for (const otherPath of other.paths) {
             if (globsOverlap(path.parts, otherPath.parts, "**")) {
-              conflicts.push({ ...pair, kind: "write-path", path: path.display, otherPath: otherPath.display, resolution });
+              yield { ...pair, kind: "write-path", path: path.display, otherPath: otherPath.display, resolution };
             }
           }
         }
@@ -471,14 +540,29 @@ export function analyzeSwarmBatchConflicts(
         if (!other.locks.has(resource)) continue;
         const local = workspaceResources.has(resource);
         if (local && !shared) continue;
-        conflicts.push({
+        yield {
           ...pair, kind: "resource", resource,
           resolution: resource === desktopResource ? "root-qa-lock" : local ? resolution : "serialize",
-        });
+        };
       }
     }
     prior.push(task);
   }
+}
+
+export function hasSwarmBatchConflict(
+  activeTasks: readonly SwarmConflictTask[], incomingTasks: readonly SwarmConflictTask[],
+  caseInsensitive = caseInsensitivePaths,
+): boolean {
+  return !swarmBatchConflicts(activeTasks, incomingTasks, caseInsensitive).next().done;
+}
+
+export function analyzeSwarmBatchConflicts(
+  activeTasks: readonly SwarmConflictTask[], incomingTasks: readonly SwarmConflictTask[],
+  caseInsensitive = caseInsensitivePaths,
+) {
+  const rootQaTaskIds: string[] = [];
+  const conflicts = [...swarmBatchConflicts(activeTasks, incomingTasks, caseInsensitive, rootQaTaskIds)];
   return { conflicts, rootQaTaskIds };
 }
 
@@ -572,18 +656,26 @@ function baseBranch(ref: string): string {
     ? ref : `refs/heads/${ref}`;
 }
 
+function automaticBranchName(taskId: string, dispatchId: string) {
+  const identity = `${taskId}-${dispatchId}`;
+  const branch = "swarm/" + identity.replace(/[^a-z0-9_-]+/gi, "-");
+  if (branch.length <= MAX_BRANCH_CHARS) return branch;
+  // Keep the dispatch UUID visible and distinguish tasks with the same truncated prefix.
+  const tail = `-${stableHash(identity)}-${dispatchId.replace(/[^a-z0-9_-]+/gi, "-").slice(-36)}`;
+  return branch.slice(0, MAX_BRANCH_CHARS - tail.length) + tail;
+}
+
 function workspaceParams(task: ExpandedSwarmTask, dispatchId: string) {
-  const suffix = `${task.taskId}-${dispatchId}`.replace(/[^a-z0-9_-]+/gi, "-");
   return {
     isolation: "worktree" as const,
-    branchName: task.branchName || `swarm/${suffix}`,
+    branchName: task.branchName ?? automaticBranchName(task.taskId, dispatchId),
     ...(task.baseRef && { baseBranch: baseBranch(task.baseRef) }),
   };
 }
 
 export type SwarmDispatchRejection =
   | "unresolved-model" | "fallback-caller" | "role-mismatch" | "invalid-depth"
-  | "root-qa-required" | "worktree-required" | "invalid-settings" | "returned-owner-excluded";
+  | "root-qa-required" | "worktree-required" | "invalid-settings" | "returned-owner-excluded" | "invalid-input";
 
 function checkSwarmDispatchMember(resolvedMember: SwarmNativeDispatchInput["resolvedMember"]) {
   if (!resolvedMember || resolvedMember.status === "unresolved") return { ok: false, reason: "unresolved-model" } as const;
@@ -608,6 +700,7 @@ export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
     dispatchId: markerId(input.dispatchId, "dispatchId"),
   };
   const reject = (reason: SwarmDispatchRejection) => ({ ...identity, ok: false as const, reason });
+  if (task.branchName !== undefined && task.branchName.length > MAX_BRANCH_CHARS) return reject("invalid-input");
   const checked = checkSwarmDispatchMember(resolvedMember);
   if (!checked.ok) return reject(checked.reason);
   const { member, status } = checked;

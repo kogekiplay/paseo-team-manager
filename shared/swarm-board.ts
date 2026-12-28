@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
-  analyzeSwarmBatchConflicts, detectSensitiveSwarmSecret, isSafeSwarmPublicId, isSafeSwarmPublicText, MAX_SWARM_PLAN_BATCH,
+  detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText,
+  MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
   normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmText, swarmWritePathsConflict,
   validateSwarmTaskDag, validSwarmWorkspaceTargets, type ExpandedSwarmTask,
 } from "./swarm-plan.ts";
@@ -21,9 +22,8 @@ export const MAX_SWARM_TASKS = 512;
 export const MAX_SWARM_HANDOFF_NOTES = 64;
 export const MAX_SWARM_MESSAGES = 256;
 export const MAX_SWARM_MESSAGE_CHARS = 1500;
-export const MAX_SWARM_CONTRACT_CHARS = 4096;
-export const DEFAULT_SWARM_INCREMENTAL_LIMIT = 20;
-export const MAX_SWARM_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+export { MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_SNAPSHOT_BYTES };
+export const DEFAULT_SWARM_INCREMENTAL_LIMIT = 40;
 export const SWARM_SNAPSHOT_RETENTION_MS = 24 * 60 * 60 * 1000;
 export const MAX_SWARM_OPERATION_RECEIPTS = 1024;
 export const MAX_SWARM_POST_DIGESTS = 4096;
@@ -611,7 +611,7 @@ export function registerSwarmTasks(
     if (!validTaskGraph(all)) return failure("UNMET_DEPENDENCY");
     if (replanTaskIds?.size) {
       const existing = board.tasks.filter(task => !incoming.has(task.taskId) && (live(task) || task.status === "pending"));
-      if (analyzeSwarmBatchConflicts(existing, all.filter(task => incoming.has(task.taskId))).conflicts.length) {
+      if (hasSwarmBatchConflict(existing, all.filter(task => incoming.has(task.taskId)))) {
         return failure("UNMET_DEPENDENCY");
       }
     }
@@ -629,7 +629,7 @@ function ready(board: SwarmBoard, task: SwarmTask) {
   if (board.status !== "active" || task.status !== "pending" || task.needsContractReview) return false;
   if (!task.dependsOn.every(id => board.tasks.some(other => other.taskId === id && other.status === "done"))) return false;
   if (!task.contractRefs.every(ref => acceptedContract(board, ref.contractKey)?.version === ref.version)) return false;
-  return analyzeSwarmBatchConflicts(board.tasks.filter(live), [task]).conflicts.length === 0;
+  return !hasSwarmBatchConflict(board.tasks.filter(live), [task]);
 }
 
 export function isSwarmTaskReady(board: SwarmBoard, taskId: string): boolean {
@@ -813,6 +813,11 @@ export function updateSwarmTask(board: SwarmBoard, input: z.input<typeof updateI
     }
     if ((status === "done" && !evidence) || (status === "blocked" && !blocker && !waitingOn?.length)) {
       return failure("INVALID_TRANSITION");
+    }
+    // The current owner and attempt were verified above. Losing spawn permission
+    // cannot discharge responsibility for Helpers already assigned to this task.
+    if (board.status === "active" && status === "done" && hasUnsettledHelpers(board, task)) {
+      return failure("ACTIVE_HELPERS");
     }
     if (status === task.status && !progressNote && !evidence && !waitingOn) return failure("INVALID_TRANSITION");
     return replaceTask(board, {
@@ -1154,50 +1159,70 @@ export function settleSwarmItem(
 }
 
 const readInput = z.strictObject({
-  actor: SwarmActorSchema, sinceRevision: nonnegative.optional(),
+  actor: SwarmActorSchema, taskId: id.optional(), sinceRevision: nonnegative.optional(), beforeRevision: positive.optional(),
   limit: positive.max(MAX_SWARM_MESSAGES).default(DEFAULT_SWARM_INCREMENTAL_LIMIT),
   includeCompleted: z.boolean().default(false),
-});
+}).refine(data => data.sinceRevision === undefined || data.beforeRevision === undefined);
 
 export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof readInput>) {
   const parsed = readInput.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
-  const { actor, sinceRevision, limit, includeCompleted } = parsed.data;
+  const { actor, taskId, sinceRevision, beforeRevision, limit, includeCompleted } = parsed.data;
   if (!authorized(board, actor)) return failure("UNAUTHORIZED");
-  const counts = { total: board.tasks.length, pending: 0, claimed: 0, in_progress: 0, blocked: 0, done: 0, failed: 0 };
   const owned = new Set<string>();
   const tasks: SwarmTask[] = [];
   const readyTaskIds: string[] = [];
   for (const task of board.tasks) {
-    counts[task.status]++;
     if (task.ownerAgentId === actor.agentId) owned.add(task.taskId);
+    if (taskId && task.taskId !== taskId) continue;
     const managed = mayManage(board, actor, task);
     const candidate = actor.agentId !== task.returnedBy && (managed || task.roleId === actor.roleId) && ready(board, task);
     if (candidate) readyTaskIds.push(task.taskId);
     if ((managed || owned.has(task.taskId) || candidate)
-      && (includeCompleted || (task.status !== "done" && task.status !== "failed"))) tasks.push(task);
+      && (taskId || includeCompleted || (task.status !== "done" && task.status !== "failed"))) tasks.push(task);
   }
-  const needsResync = sinceRevision !== undefined
-    && (sinceRevision < board.oldestAvailableRevision || sinceRevision > board.revision);
-  const since = needsResync ? 0 : sinceRevision ?? 0;
+  const scoped = !!taskId && actor.agentId !== board.rootCommanderId;
+  const counted = scoped ? tasks : board.tasks;
+  const counts = { total: counted.length, pending: 0, claimed: 0, in_progress: 0, blocked: 0, done: 0, failed: 0 };
+  for (const task of counted) counts[task.status]++;
+  const hidden = scoped && !tasks.length;
+  const revision = hidden ? 0 : board.revision;
+  const oldestAvailableRevision = hidden ? 0 : board.oldestAvailableRevision;
+  const needsResync = !hidden && (sinceRevision !== undefined
+    ? sinceRevision < oldestAvailableRevision || sinceRevision > revision
+    : beforeRevision !== undefined && beforeRevision <= oldestAvailableRevision);
   const directedToActor = (message: SwarmMessage) => message.toAgentIds.length
     ? message.toAgentIds.includes(actor.agentId)
-    : !directed(message) || message.toRoleIds.includes(actor.roleId) || message.toTaskIds.some(taskId => owned.has(taskId));
-  const messages = board.messages.filter(message => message.revision > since && directedToActor(message));
-  const contracts = board.contracts.filter(contract => contract.revision > since)
+    : !directed(message) || message.toRoleIds.includes(actor.roleId) || message.toTaskIds.some(id => owned.has(id));
+  const target = taskId && tasks[0];
+  const visibleMessages = board.messages.filter(message => directedToActor(message) &&
+    (!taskId || (target && (message.taskId === taskId || message.toTaskIds.includes(taskId) || message.toTaskId === taskId))));
+  const since = sinceRevision ?? 0;
+  const inWindow = ({ revision }: { revision: number }) => beforeRevision === undefined
+    ? revision > since : revision < beforeRevision;
+  // Only messages roll out of the ring. Contracts retain their own revisions.
+  const messages = visibleMessages.filter(message => message.revision > oldestAvailableRevision && inWindow(message));
+  const contracts = board.contracts.filter(contract => inWindow(contract) && (!taskId ||
+    (target && (contract.taskId === taskId || target.contractRefs.some(ref => ref.contractKey === contract.contractKey)))))
     .sort((a, b) => a.revision - b.revision);
-  // Keep changes from one atomic revision together. A cursor can continue a truncated page
-  // even when both the proposal message and the contract changed at the same revision.
+  // A proposal and the corresponding contract share a single revision.
   const revisions = [...new Set([...messages, ...contracts].map(item => item.revision))].sort((a, b) => a - b);
-  const page = sinceRevision === undefined || needsResync ? revisions.slice(-limit) : revisions.slice(0, limit);
-  const start = page[0] ?? 0;
-  const nextRevision = page.at(-1) === revisions.at(-1) ? board.revision : page.at(-1)!;
-  const inPage = (item: { revision: number }) => item.revision >= start && item.revision <= nextRevision;
+  const page = sinceRevision === undefined ? revisions.slice(-limit) : revisions.slice(0, limit);
+  const firstReturnedRevision = page[0] ?? null;
+  const omittedOlderMessages = firstReturnedRevision === null ? 0
+    : visibleMessages.filter(message => message.revision < firstReturnedRevision).length;
+  const last = page.at(-1);
+  const nextRevision = beforeRevision === undefined && last === revisions.at(-1) ? revision : last ?? 0;
+  const included = new Set(page);
+  const inPage = (item: { revision: number }) => included.has(item.revision);
   return {
-    ok: true as const, status: board.status, revision: board.revision, oldestAvailableRevision: board.oldestAvailableRevision,
+    ok: true as const, status: board.status, revision, oldestAvailableRevision,
     needsResync, nextRevision, counts, tasks, readyTaskIds, contracts: contracts.filter(inPage),
-    ...(board.brief && { brief: board.brief }),
-    ...(board.fileClaims && { fileClaims: board.fileClaims.filter(claim => tasks.some(task => task.taskId === claim.taskId)) }),
+    totalMessages: visibleMessages.length, omittedOlderMessages, hasOlderMessages: omittedOlderMessages > 0, firstReturnedRevision,
+    ...(!hidden && board.brief && { brief: board.brief }),
+    ...(board.fileClaims || taskId ? {
+      fileClaims: (board.fileClaims ?? []).filter(claim => tasks.some(task => task.taskId === claim.taskId)),
+    } : {}),
     messages: messages.filter(inPage).map(({ operationId, fingerprint, ...message }) => message),
   };
 }

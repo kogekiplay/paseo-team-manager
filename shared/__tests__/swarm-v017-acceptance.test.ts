@@ -176,8 +176,8 @@ test("12-task plans and fanout enforce DAG admission and isolate conflicting wri
   const explicit = expandSwarmPlanInput({ tasks: tasks.slice(0, 12) });
   assert.equal(batch.length, 12);
   assert.deepEqual(batch.map(item => [item.taskId, item.goal]), explicit.map(item => [item.taskId, item.goal]));
-  assert.throws(() => expandSwarmPlanInput({ tasks }), RangeError);
-  assert.throws(() => expandSwarmPlanInput({ fanout: { ...fanout, count: 13, slices } }), RangeError);
+  assert.equal(expandSwarmPlanInput({ tasks }).length, 13);
+  assert.equal(expandSwarmPlanInput({ fanout: { ...fanout, count: 13, slices } }).length, 13);
   assert.deepEqual(validateSwarmTaskDag(new Set(), new Map(), batch), { ok: true });
   assert.equal(boardAfter(register(batch)).tasks.length, 12);
   const [first, second] = batch;
@@ -565,7 +565,7 @@ test("Commander and backend collaboration text fits the budgets and matches effe
     assert.match(banner, /合计≤7.*共享总池/);
     assert.match(guidance, /team_swarm_plan.*原子预留.*直派后勿重复创建或订阅.*非空dispatches.*team_swarm_board/);
     if (maxDepth === 2) {
-      assert.match(guidance, /allowLeadSpawn.*Lead直派≤3个Helper.*两级共享Root总池/);
+      assert.match(guidance, /allowLeadSpawn.*Lead直派≤8个Helper.*两级共享Root总池/);
     } else {
       assert.match(guidance, /仅指挥直属派发.*禁Lead再派发/);
       assert.doesNotMatch(guidance, /allowLeadSpawn|Helper/);
@@ -594,7 +594,7 @@ test("Commander and backend collaboration text fits the budgets and matches effe
     assert.ok(prompt.length <= 500 && guidance.length <= budget, JSON.stringify(context));
     assert.match(guidance, /team_swarm_board/);
     if (capabilities.canSpawnHelpers) {
-      assert.match(prompt, /直派≤3个Helper.*先结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);
+      assert.match(prompt, /直派≤8个Helper.*先结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);
       assert.match(guidance, /同步任务\/契约.*team_swarm_plan.*直派勿重复创建或订阅/);
     } else {
       assert.doesNotMatch(prompt, /team_swarm_plan|create_agent|直派≤/);

@@ -112,6 +112,7 @@ import {
   formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
+  formatSwarmStrategyWithDispatchStyle,
   getCompactMemberPoolSummary,
   isCatalogVerifiedForSwarm,
   isPreviewRpcResultFresh,
@@ -121,6 +122,7 @@ import {
   resolveDisplayedPreviewText,
   resolvePreviewTextForCopy,
   resolveSwarmAutoDispatchEnabled,
+  resolveSwarmDispatchStyleLabelKey,
   resolveSwarmRuntimeStatusSubscriptionActive,
   resolveSwarmTimerTickNowMs,
   shouldFetchDesktopQaStatus,
@@ -1671,6 +1673,7 @@ function ReadyTeamSettingsContent({
             ? effectivePreviewSwarmRoleKind
             : null,
         enforceSwarmDispatch: resolvedSwarmState.enforceSwarmDispatch,
+        dispatchStyle: resolvedSwarmState.dispatchStyle,
       }),
     [
       resolvedSwarmState,
@@ -1718,6 +1721,7 @@ function ReadyTeamSettingsContent({
                 maxDepth: liveSwarmState.maxDepth,
                 allowLeadSpawn:
                   liveRoleKind === "lead" && liveSwarmState.maxDepth === 2,
+                dispatchStyle: liveSwarmState.dispatchStyle,
               }
             : undefined,
         });
@@ -1753,6 +1757,7 @@ function ReadyTeamSettingsContent({
     const expectedStateKey = swarmPreviewStateKey;
     const expectedEnforceSwarmDispatch =
       resolvedSwarmState.enforceSwarmDispatch;
+    const expectedDispatchStyle = resolvedSwarmState.dispatchStyle;
     const expectedCatalogContextKey = catalogPreviewContextKey;
     const expectedCatalogVersion = catalogVersion;
     const requestedRoleId = effectivePreviewRoleId;
@@ -1814,6 +1819,7 @@ function ReadyTeamSettingsContent({
               result,
               expectedStateKey,
               expectedEnforceSwarmDispatch,
+              expectedDispatchStyle,
               expectedCatalogContextKey,
               currentCatalogFresh: liveCatalogFresh,
               expectedCatalogVersion: liveCatalogVersion,
@@ -1842,6 +1848,8 @@ function ReadyTeamSettingsContent({
     resolvedDesktopQa,
     localValues.swarmMode,
     resolvedSwarmState.active,
+    resolvedSwarmState.enforceSwarmDispatch,
+    resolvedSwarmState.dispatchStyle,
     effectivePreviewRoleId,
     effectivePreviewSwarmRoleKind,
     swarmPreviewStateKey,
@@ -2508,6 +2516,14 @@ function ReadyTeamSettingsContent({
           target: swarmBanner.targetConcurrency,
         });
 
+  const swarmDispatchStyleLabel = t(
+    resolveSwarmDispatchStyleLabelKey(swarmBanner.dispatchStyle),
+  );
+  const swarmStrategyWithStyleLabel = formatSwarmStrategyWithDispatchStyle(
+    swarmStrategyLabel,
+    swarmDispatchStyleLabel,
+  );
+
   const swarmRemainingLabel = formatSwarmRemainingTime(
     swarmBanner.remainingMs,
     locale,
@@ -2523,16 +2539,16 @@ function ReadyTeamSettingsContent({
       swarmUntilLabel !== null &&
       swarmRemainingLabel !== null
       ? t("settings.overview.swarmStatusActiveUntil", {
-          strategy: swarmStrategyLabel,
+          strategy: swarmStrategyWithStyleLabel,
           until: swarmUntilLabel,
           remaining: swarmRemainingLabel,
         })
       : swarmBanner.manual || swarmRemainingLabel === null
         ? t("settings.overview.swarmStatusActiveManual", {
-            strategy: swarmStrategyLabel,
+            strategy: swarmStrategyWithStyleLabel,
           })
         : t("settings.overview.swarmStatusActiveTimed", {
-            strategy: swarmStrategyLabel,
+            strategy: swarmStrategyWithStyleLabel,
             remaining: swarmRemainingLabel,
           })
     : swarmBanner.expired

@@ -2408,4 +2408,193 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.equal(singleBraceRe.test(zhVal ?? ""), false);
     }
   });
+
+  it("v0.21.0 Wave 2B: enforces dispatchStyle keys, {{count}} maxDepthHint interpolation, subtitle formatting, and OVERVIEW compliance", async () => {
+    const { DEFAULT_LEAD_MAX_HELPERS, MAX_SWARM_PLAN_BATCH } = await import(
+      "../../shared/swarm-mode.ts"
+    );
+    const { formatSwarmStrategyWithDispatchStyle } = await import(
+      "../settings-layout-model.ts"
+    );
+
+    const v021Keys: ReadonlyArray<readonly [string, string, string]> = [
+      ["settings.swarm.dispatchStyleLabel", "Task scheduling", "任务调度"],
+      ["settings.swarm.dispatchStyleBalanced", "Balanced", "均衡"],
+      ["settings.swarm.dispatchStyleAggressive", "High fan-out", "高扇出"],
+      [
+        "settings.swarm.dispatchStyleBalancedHint",
+        "Split independent work and reuse idle members when appropriate.",
+        "按任务边界并行分工，适时复用空闲成员。",
+      ],
+      [
+        "settings.swarm.dispatchStyleAggressiveHint",
+        "Split independent work into smaller tasks to make full use of available slots.",
+        "优先细分独立任务，充分利用可用槽位。",
+      ],
+    ];
+
+    const singleBraceRe = /(?<!\{)\{[A-Za-z0-9_.-]+\}(?!\})/;
+    for (const [key, expectedEn, expectedZh] of v021Keys) {
+      assert.equal(en.get(key), expectedEn, `en.json mismatch for ${key}`);
+      assert.equal(zhCN.get(key), expectedZh, `zh-CN.json mismatch for ${key}`);
+      assert.equal(en.get(key)?.includes("—"), false);
+      assert.equal(singleBraceRe.test(en.get(key) ?? ""), false);
+      assert.equal(singleBraceRe.test(zhCN.get(key) ?? ""), false);
+    }
+
+    // maxDepthHint uses {{count}} interpolation instead of legacy hardcoded 3
+    const enMaxDepthHint = en.get("settings.swarm.maxDepthHint") ?? "";
+    const zhMaxDepthHint = zhCN.get("settings.swarm.maxDepthHint") ?? "";
+    assert.ok(enMaxDepthHint.includes("{{count}}"));
+    assert.ok(zhMaxDepthHint.includes("{{count}}"));
+    assert.equal(enMaxDepthHint.includes("up to 3 Helpers"), false);
+    assert.equal(zhMaxDepthHint.includes("最多 3 个 Helper"), false);
+    assert.equal(enMaxDepthHint.includes("—"), false);
+    assert.equal(singleBraceRe.test(enMaxDepthHint), false);
+    assert.equal(singleBraceRe.test(zhMaxDepthHint), false);
+
+    // Real runtime interpolation via PluginTranslationRuntime
+    let activeLocale: "en" | "zh-CN" = "en";
+    const listeners = new Set<() => void>();
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => activeLocale,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+    const mainBundle = defineTranslations({
+      resources: {
+        en: enRaw as Record<string, never>,
+        "zh-CN": zhRaw as Record<string, never>,
+      },
+    });
+    const tMain = (
+      locale: "en" | "zh-CN",
+      key: string,
+      opts?: Record<string, string | number>,
+    ): string => {
+      activeLocale = locale;
+      for (const listener of listeners) listener();
+      return (
+        runtime.t as (
+          messages: typeof mainBundle,
+          k: string,
+          o?: Record<string, string | number>,
+        ) => string
+      )(mainBundle, key, opts);
+    };
+
+    try {
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.maxDepthHint", {
+          count: DEFAULT_LEAD_MAX_HELPERS,
+        }),
+        `允许直属 Lead 同时派发最多 ${DEFAULT_LEAD_MAX_HELPERS} 个 Helper，两级共享团队总并发池。`,
+      );
+      assert.equal(
+        tMain("en", "settings.swarm.maxDepthHint", {
+          count: DEFAULT_LEAD_MAX_HELPERS,
+        }),
+        `Each direct Lead can delegate to up to ${DEFAULT_LEAD_MAX_HELPERS} Helpers at once. Both levels share the team capacity pool.`,
+      );
+
+      // Active status subtitle format with dispatch style in TeamPanel & SwarmModeCard
+      assert.equal(
+        tMain("zh-CN", "panel.swarm.statusActiveTimed", {
+          strategy: formatSwarmStrategyWithDispatchStyle(
+            tMain("zh-CN", "panel.swarm.strategyTargetShort", { target: 128 }),
+            tMain("zh-CN", "settings.swarm.dispatchStyleAggressive"),
+          ),
+          remaining: "5小时 42分",
+        }),
+        "总上限 128 · 高扇出 · 剩余 5小时 42分",
+      );
+      assert.equal(
+        tMain("en", "panel.swarm.statusActiveTimed", {
+          strategy: formatSwarmStrategyWithDispatchStyle(
+            tMain("en", "panel.swarm.strategyTargetShort", { target: 128 }),
+            tMain("en", "settings.swarm.dispatchStyleAggressive"),
+          ),
+          remaining: "5h 42m",
+        }),
+        "Total cap 128 · High fan-out · 5h 42m left",
+      );
+      assert.equal(
+        tMain("zh-CN", "settings.swarm.subtitleActiveTimed", {
+          strategy: formatSwarmStrategyWithDispatchStyle(
+            tMain("zh-CN", "settings.swarm.strategyTargetShort", { target: 128 }),
+            tMain("zh-CN", "settings.swarm.dispatchStyleBalanced"),
+          ),
+          remaining: "2小时",
+        }),
+        "生效中 · 总上限 128 · 均衡 · 剩余 2小时",
+      );
+    } finally {
+      runtime.dispose();
+    }
+
+    // OVERVIEW.md & OVERVIEW.zh-CN.md v0.21.0 scheduling, 32-batch & 8-Helper coverage + line structure preservation
+    const repoRoot = path.resolve(LOCALES_DIR, "..", "..");
+    const pluginManifest = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, "paseo-plugin.json"), "utf8"),
+    ) as { version?: unknown };
+    assert.equal(
+      typeof pluginManifest.version,
+      "string",
+      "paseo-plugin.json must declare a string version",
+    );
+    const manifestVersion = pluginManifest.version as string;
+    const enOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.md"), "utf8");
+    const zhOverview = fs.readFileSync(path.join(repoRoot, "OVERVIEW.zh-CN.md"), "utf8");
+    const enLines = enOverview.split("\n");
+    const zhLines = zhOverview.split("\n");
+
+    // Fix Wave 3B P2-3: extract the complete version string bounded by closing delimiter and strictly equal manifest.version
+    const extractEnLeadVersion = (line: string): string | null =>
+      line.match(/Paseo Team Manager \(v([^)\s]+)\)/)?.[1] ?? null;
+    const extractZhLeadVersion = (line: string): string | null =>
+      line.match(/Paseo 团队管理（Paseo Team Manager v([^）\s]+)）/)?.[1] ?? null;
+
+    assert.equal(
+      extractEnLeadVersion(enLines[0] ?? ""),
+      manifestVersion,
+      `OVERVIEW.md line 1 must strictly match paseo-plugin.json version v${manifestVersion}`,
+    );
+    assert.equal(
+      extractZhLeadVersion(zhLines[0] ?? ""),
+      manifestVersion,
+      `OVERVIEW.zh-CN.md line 1 must strictly match paseo-plugin.json version v${manifestVersion}`,
+    );
+    assert.notEqual(
+      extractEnLeadVersion(`Paseo Team Manager (v${manifestVersion}-rc.1) equips`),
+      manifestVersion,
+      "EN version extractor must reject prerelease suffix mismatch",
+    );
+    assert.notEqual(
+      extractZhLeadVersion(`Paseo 团队管理（Paseo Team Manager v${manifestVersion}-rc.1）为`),
+      manifestVersion,
+      "ZH version extractor must reject prerelease suffix mismatch",
+    );
+
+    assert.equal(enOverview.includes("—"), false, "OVERVIEW.md must have 0 em-dash");
+    assert.match(enOverview, /Balanced or High fan-out/i);
+    assert.match(enOverview, new RegExp(`up to ${MAX_SWARM_PLAN_BATCH} tasks`, "i"));
+    assert.match(enOverview, new RegExp(`up to ${DEFAULT_LEAD_MAX_HELPERS} Helpers`, "i"));
+    assert.equal(enOverview.includes("up to 3 Helpers"), false);
+
+    assert.match(zhOverview, /均衡与高扇出|均衡 \/ 高扇出/);
+    assert.match(zhOverview, new RegExp(`最多规划 ${MAX_SWARM_PLAN_BATCH} 项任务`));
+    assert.match(zhOverview, new RegExp(`最多(?:同时分派)?\\s*${DEFAULT_LEAD_MAX_HELPERS}\\s*个 Helper`));
+    assert.equal(zhOverview.includes("最多 3 个 Helper"), false);
+
+    // Fixed-line invariants remain intact on lines 1, 37, 62, 68
+    for (const idx of [0, 36, 67]) {
+      assert.match(enLines[idx] ?? "", /Balanced or High fan-out/i);
+      assert.match(zhLines[idx] ?? "", /均衡/);
+      assert.match(zhLines[idx] ?? "", /高扇出/);
+    }
+    assert.match(enLines[61] ?? "", /0\.22\.3/);
+    assert.match(zhLines[61] ?? "", /0\.22\.3/);
+  });
 });

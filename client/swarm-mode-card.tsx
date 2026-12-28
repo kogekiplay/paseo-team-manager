@@ -12,14 +12,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { MAX_MEMBER_CONCURRENCY } from "../shared/settings.ts";
 import {
+  DEFAULT_LEAD_MAX_HELPERS,
   isSwarmFixedExpiryInPast,
   MAX_SWARM_MULTIPLIER,
+  SWARM_DISPATCH_STYLES,
   SWARM_DURATION_PRESETS_HOURS,
   SWARM_MAX_DEPTH_VALUES,
   SWARM_MULTIPLIER_PRESETS,
   SWARM_PROVIDER_POLICIES,
   SWARM_TARGET_PRESETS,
   type SwarmConcurrencyMode,
+  type SwarmDispatchStyle,
   type SwarmDurationHours,
   type SwarmMaxDepth,
   type SwarmProviderPolicy,
@@ -35,11 +38,14 @@ import {
   formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
+  formatSwarmStrategyWithDispatchStyle,
   parseMemberConcurrencyInput,
   partitionSwarmProviderOptions,
   planSwarmFixedExpiryPresetsRefreshDelayMs,
   refreshSwarmFixedExpiryDraftOnBoundary,
   resolveSwarmAutoDispatchReasonKey,
+  resolveSwarmDispatchStyleHintKey,
+  resolveSwarmDispatchStyleLabelKey,
   resolveSwarmFixedExpiryApply,
   subscribeSwarmVisibilityRefresh,
   type SwarmAutoDispatchRuntimeStatus,
@@ -296,6 +302,14 @@ export function SwarmModeCard({
           target: banner.targetConcurrency,
         });
 
+  const dispatchStyleLabel = t(
+    resolveSwarmDispatchStyleLabelKey(banner.dispatchStyle),
+  );
+  const strategyWithStyleLabel = formatSwarmStrategyWithDispatchStyle(
+    strategyLabel,
+    dispatchStyleLabel,
+  );
+
   const remainingLabel = formatSwarmRemainingTime(
     banner.remainingMs,
     effectiveLocale,
@@ -332,14 +346,16 @@ export function SwarmModeCard({
       untilDeadlineLabel !== null &&
       remainingLabel !== null
       ? t("settings.swarm.subtitleActiveUntil", {
-          strategy: strategyLabel,
+          strategy: strategyWithStyleLabel,
           until: untilDeadlineLabel,
           remaining: remainingLabel,
         })
       : banner.manual || remainingLabel === null
-        ? t("settings.swarm.subtitleActiveManual", { strategy: strategyLabel })
+        ? t("settings.swarm.subtitleActiveManual", {
+            strategy: strategyWithStyleLabel,
+          })
         : t("settings.swarm.subtitleActiveTimed", {
-            strategy: strategyLabel,
+            strategy: strategyWithStyleLabel,
             remaining: remainingLabel,
           })
     : banner.expired
@@ -475,15 +491,20 @@ export function SwarmModeCard({
         },
         headerRow: {
           flexDirection: isNarrow ? "column" : "row",
-          alignItems: isNarrow ? "flex-start" : "center",
+          alignItems: isNarrow ? "stretch" : "center",
           justifyContent: "space-between",
           paddingHorizontal: isNarrow ? 12 : 16,
           paddingVertical: 11,
           gap: 8,
         },
         headerLeft: {
-          flex: 1,
+          flex: isNarrow ? undefined : 1,
+          width: isNarrow ? "100%" : undefined,
+          minWidth: 0,
           gap: 3,
+        },
+        headerSubtitle: {
+          flexShrink: 1,
         },
         titleRow: {
           flexDirection: "row",
@@ -924,6 +945,14 @@ export function SwarmModeCard({
         : t("settings.swarm.maxDepth2"),
   }));
 
+  const dispatchStyleOptions: readonly {
+    readonly id: SwarmDispatchStyle;
+    readonly label: Str;
+  }[] = SWARM_DISPATCH_STYLES.map((style) => ({
+    id: style,
+    label: t(resolveSwarmDispatchStyleLabelKey(style)),
+  }));
+
   const bodyVisible = !embedded || expanded;
 
   const renderProviderPill = (option: SwarmProviderOption) => {
@@ -1036,7 +1065,10 @@ export function SwarmModeCard({
                   </View>
                 ) : null}
               </View>
-              <Text numberOfLines={2} style={styles.mutedText}>
+              <Text
+                numberOfLines={isNarrow ? undefined : 2}
+                style={[styles.mutedText, styles.headerSubtitle]}
+              >
                 {summarySubtitle}
               </Text>
             </Pressable>
@@ -1105,7 +1137,7 @@ export function SwarmModeCard({
                   </View>
                 ) : null}
               </View>
-              <Text numberOfLines={1} style={styles.mutedText}>
+              <Text style={[styles.mutedText, styles.headerSubtitle]}>
                 {summarySubtitle}
               </Text>
             </View>
@@ -1532,6 +1564,52 @@ export function SwarmModeCard({
               </View>
             </View>
 
+            {/* Task scheduling style (balanced / aggressive) */}
+            <View style={styles.fieldBlock}>
+              <Text style={styles.fieldLabel}>
+                {t("settings.swarm.dispatchStyleLabel")}
+              </Text>
+              <View
+                accessibilityRole="tablist"
+                style={[styles.segmentBar, styles.segmentBarWrap]}
+              >
+                {dispatchStyleOptions.map((option) => {
+                  const selected = banner.dispatchStyle === option.id;
+                  return (
+                    <Pressable
+                      key={`dispatch-style-${option.id}`}
+                      accessibilityRole="tab"
+                      accessibilityState={{ selected, disabled }}
+                      disabled={disabled}
+                      onPress={() => {
+                        if (banner.dispatchStyle !== option.id) {
+                          void onPatch({ dispatchStyle: option.id });
+                        }
+                      }}
+                      style={[
+                        styles.segmentBtn,
+                        selected ? styles.segmentBtnSwarmActive : null,
+                        disabled ? styles.chipBtnDisabled : null,
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.segmentText,
+                          selected ? styles.segmentTextSwarmActive : null,
+                        ]}
+                      >
+                        {option.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              <Text style={styles.mutedText}>
+                {t(resolveSwarmDispatchStyleHintKey(banner.dispatchStyle))}
+              </Text>
+            </View>
+
             {/* Row 4: Auto-expiry duration / fixed-time / manual segmented switcher */}
             <View style={styles.fieldBlock}>
               <Text style={styles.fieldLabel}>
@@ -1892,7 +1970,9 @@ export function SwarmModeCard({
                         : t("settings.swarm.targetHint")}
                     </Text>
                     <Text style={styles.safetyBody}>
-                      {t("settings.swarm.maxDepthHint")}
+                      {t("settings.swarm.maxDepthHint", {
+                        count: DEFAULT_LEAD_MAX_HELPERS,
+                      })}
                     </Text>
                     <Text style={styles.safetyBody}>
                       {t("settings.swarm.durationHint")}

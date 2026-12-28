@@ -532,6 +532,7 @@ export async function handleWorkspaceTeamState(
     ...(sessionTitleManagement ? { sessionTitleManagement } : {}),
     sessionMemberOverrides: effective.sessionMemberOverrides,
     swarmMode: toSwarmModeSummary(swarmMode),
+    swarmDispatchStyle: swarmMode.dispatchStyle,
     swarmEnforceDispatch: swarmMode.configured.enforceSwarmDispatch !== false,
     ...(swarmBoard ? { swarmBoard } : {}),
     ...(swarmCapacity ? { swarmCapacity } : {}),
@@ -789,6 +790,7 @@ export function handlePreviewCommanderPrompt(
   );
   const swarmContext: SwarmPromptContext | undefined = swarmRoleKind && swarmRoleKind !== "commander" ? {
     active: swarmMode.active, roleKind: swarmRoleKind, maxDepth: swarmMode.maxDepth, taskId: "preview-task",
+    dispatchStyle: swarmMode.dispatchStyle,
     allowLeadSpawn: swarmMode.active && swarmRoleKind === "lead" && swarmMode.maxDepth === 2,
   } : undefined;
   return {
@@ -796,8 +798,12 @@ export function handlePreviewCommanderPrompt(
     catalogFresh: fresh,
     catalogVersion: version,
     swarmMode: toSwarmModeSummary(swarmMode),
+    swarmDispatchStyle: swarmMode.dispatchStyle,
     swarmEnforceDispatch: swarmMode.configured.enforceSwarmDispatch !== false,
-    commanderPrompt: buildCommanderPrompt({ preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform, swarmMode }),
+    commanderPrompt: buildCommanderPrompt({
+      preset, cwd, workspaceId, resolvedMembers: resolved, desktopQA, enableFreefallMcp, hostPlatform, swarmMode,
+      swarmCapacityKnown: fresh,
+    }),
     rolePrompt: member ? buildSubagentRolePrompt({ preset, member, cwd, desktopQA, enableFreefallMcp, hostPlatform, swarmContext }) : null,
     resolvedMembers: resolved.map((item) => summarizeResolvedMember(item, false, swarmMode)),
   };

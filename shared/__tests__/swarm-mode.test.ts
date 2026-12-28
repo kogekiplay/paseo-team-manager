@@ -822,7 +822,7 @@ test("multipliers saturate at 128, targets match the shared cap, and inactive ro
 });
 
 test("Swarm instructions preserve the global text and describe both scoped policies", () => {
-  const dispatch = '按独立模块/文件/测试/多角度审查并行扇出。文件/构建/测试/git冲突先用`create_workspace(isolation:"worktree")`隔离，新分支传branchName勿传branch。统一审diff合入。' +
+  const dispatch = '按独立模块/文件/测试/多角度审查并行扇出。文件/构建/测试/git冲突仅手动用`create_workspace(isolation:"worktree")`，新分支传branchName勿传branch。统一审diff合入。' +
     "单机锁Freefall=1，同设备锁严格串行。";
   const restore = "到期/关闭恢复常规上限，不中断任务。";
   const providers = ["codex", "claude"];

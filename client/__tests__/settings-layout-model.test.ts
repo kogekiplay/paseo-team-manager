@@ -7,7 +7,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { settingsRpc } from "@getpaseo/plugin";
 import { SWARM_AUTO_DISPATCH_REASON_CODES } from "../../shared/contracts.ts";
-import { buildCommanderPrompt } from "../../shared/prompt-builder.ts";
+import {
+  buildCommanderPrompt,
+  buildSubagentRolePrompt,
+} from "../../shared/prompt-builder.ts";
 import { resolvePresetMembers } from "../../shared/catalog-defaults.ts";
 import {
   DEFAULT_TEAM_SETTINGS,
@@ -24,6 +27,8 @@ import {
   applySwarmModePatch,
   buildSwarmModeTogglePatch,
   computeSwarmGeneration,
+  DEFAULT_LEAD_MAX_HELPERS,
+  DEFAULT_SWARM_DISPATCH_STYLE,
   DEFAULT_SWARM_MODE_SETTINGS,
   isCommanderSwarmPoolChild,
   MAX_SWARM_PROVIDERS,
@@ -74,6 +79,7 @@ import {
   formatSwarmLocalDeadlineShort,
   formatSwarmProviderScope,
   formatSwarmRemainingTime,
+  formatSwarmStrategyWithDispatchStyle,
   hasStaleSwarmOverrideModels,
   isCatalogVerifiedForSwarm,
   isConfirmedTeamModeDisabledForScope,
@@ -110,6 +116,8 @@ import {
   resolveScopedCatalogCwd,
   resolveSwarmAutoDispatchEnabled,
   resolveSwarmAutoDispatchReasonKey,
+  resolveSwarmDispatchStyleHintKey,
+  resolveSwarmDispatchStyleLabelKey,
   resolveSwarmFixedExpiryApply,
   resolveSwarmRuntimeStatusSubscriptionActive,
   resolveSwarmTimerTickNowMs,
@@ -7920,6 +7928,328 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     );
   });
 
+  it("v0.21.0 Wave 2B: derives dispatchStyle across settings/summary/legacy fallback, guards out-of-order preview RPCs and copy drift, and wires SwarmModeCard/SettingsScreen", () => {
+    const nowMs = 1_770_000_000_000;
+
+    // 1. Default balanced when omitted, undefined, or legacy server summary omits swarmDispatchStyle
+    const emptyBanner = deriveSwarmBannerView(undefined, nowMs);
+    assert.equal(emptyBanner.dispatchStyle, DEFAULT_SWARM_DISPATCH_STYLE);
+    assert.equal(emptyBanner.dispatchStyle, "balanced");
+
+    const emptyWithOption = deriveSwarmBannerView(undefined, nowMs, {
+      dispatchStyle: "aggressive",
+    });
+    assert.equal(emptyWithOption.dispatchStyle, "aggressive");
+
+    const activeBalancedSettings = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      concurrencyMode: "target",
+      targetConcurrency: 128,
+      nowMs,
+    });
+    const activeAggressiveSettings = applySwarmModePatch(
+      activeBalancedSettings,
+      { dispatchStyle: "aggressive" },
+      nowMs + 30_000,
+    );
+    assert.equal(
+      deriveSwarmBannerView(activeBalancedSettings, nowMs + 60_000).dispatchStyle,
+      "balanced",
+    );
+    assert.equal(
+      deriveSwarmBannerView(activeAggressiveSettings, nowMs + 60_000).dispatchStyle,
+      "aggressive",
+    );
+
+    // 2. Manual summary fast-path & timed summary path honor options.dispatchStyle and fall back to balanced when legacy server omits it
+    const manualSummary = {
+      enabled: true,
+      active: true,
+      expired: false,
+      providers: [] as string[],
+      providerPolicy: "filter" as const,
+      maxDepth: 2 as const,
+      concurrencyMode: "target" as const,
+      multiplier: 4,
+      targetConcurrency: 128,
+      durationHours: null,
+      activatedAt: nowMs - 10_000,
+      expiresAt: null,
+      remainingMs: null,
+    };
+    assert.equal(deriveSwarmBannerView(manualSummary, nowMs).dispatchStyle, "balanced");
+    assert.equal(
+      deriveSwarmBannerView(manualSummary, nowMs, {
+        dispatchStyle: "aggressive",
+      }).dispatchStyle,
+      "aggressive",
+    );
+
+    const timedSummary = {
+      ...manualSummary,
+      durationHours: 6 as const,
+      expiresAt: nowMs + 6 * 3_600_000 - 10_000,
+      remainingMs: 6 * 3_600_000 - 10_000,
+    };
+    assert.equal(deriveSwarmBannerView(timedSummary, nowMs).dispatchStyle, "balanced");
+    assert.equal(
+      deriveSwarmBannerView(timedSummary, nowMs, {
+        dispatchStyle: "aggressive",
+      }).dispatchStyle,
+      "aggressive",
+    );
+
+    // 3. Locally confirmed SwarmModeSettings ALWAYS wins over stale workspace summary options.dispatchStyle
+    assert.equal(
+      deriveSwarmBannerView(activeAggressiveSettings, nowMs + 60_000, {
+        dispatchStyle: "balanced",
+      }).dispatchStyle,
+      "aggressive",
+    );
+    assert.equal(
+      deriveSwarmBannerView(activeBalancedSettings, nowMs + 60_000, {
+        dispatchStyle: "aggressive",
+      }).dispatchStyle,
+      "balanced",
+    );
+
+    // Label/hint key helpers and subtitle formatting
+    assert.equal(
+      resolveSwarmDispatchStyleLabelKey("balanced"),
+      "settings.swarm.dispatchStyleBalanced",
+    );
+    assert.equal(
+      resolveSwarmDispatchStyleLabelKey("aggressive"),
+      "settings.swarm.dispatchStyleAggressive",
+    );
+    assert.equal(
+      resolveSwarmDispatchStyleHintKey("balanced"),
+      "settings.swarm.dispatchStyleBalancedHint",
+    );
+    assert.equal(
+      resolveSwarmDispatchStyleHintKey("aggressive"),
+      "settings.swarm.dispatchStyleAggressiveHint",
+    );
+    assert.equal(
+      formatSwarmStrategyWithDispatchStyle("总上限 128", "高扇出"),
+      "总上限 128 · 高扇出",
+    );
+
+    // 4. Preview state key & out-of-order / legacy RPC guards for dispatchStyle
+    const balancedState = resolveSwarmModeState(activeBalancedSettings, nowMs);
+    const aggressiveState = resolveSwarmModeState(activeAggressiveSettings, nowMs);
+    const balancedKey = buildSwarmPreviewStateKey(balancedState);
+    const aggressiveKey = buildSwarmPreviewStateKey(aggressiveState);
+    assert.notEqual(balancedKey, aggressiveKey);
+
+    // Summary key matches resolved state when dispatchStyle matches
+    assert.equal(
+      buildSwarmPreviewStateKey(toSwarmModeSummary(balancedState)),
+      balancedKey,
+    );
+    assert.equal(
+      buildSwarmPreviewStateKey(toSwarmModeSummary(aggressiveState), {
+        dispatchStyle: "aggressive",
+      }),
+      aggressiveKey,
+    );
+
+    // Inactive states normalize active dispatchStyle to null so legacy inactive RPCs still match
+    const inactiveBalanced = resolveSwarmModeState(
+      { ...activeBalancedSettings, enabled: false, activatedAt: null, expiresAt: null },
+      nowMs,
+    );
+    const inactiveAggressive = resolveSwarmModeState(
+      { ...activeAggressiveSettings, enabled: false, activatedAt: null, expiresAt: null },
+      nowMs,
+    );
+    assert.equal(
+      buildSwarmPreviewStateKey(inactiveBalanced),
+      buildSwarmPreviewStateKey(inactiveAggressive),
+    );
+
+    const preset = DEFAULT_TEAM_SETTINGS.presets[0]!;
+    const backendMember = preset.members.find((m) => m.roleId === "backend")!;
+    const balancedPrompt = buildCommanderPrompt({ preset, swarmMode: balancedState });
+    const aggressivePrompt = buildCommanderPrompt({ preset, swarmMode: aggressiveState });
+    assert.match(balancedPrompt, /均衡：/);
+    assert.match(aggressivePrompt, /高扇出：/);
+
+    const balancedLeadPrompt = buildSubagentRolePrompt({
+      preset,
+      member: backendMember,
+      swarmContext: {
+        active: true,
+        roleKind: "lead",
+        maxDepth: 2,
+        allowLeadSpawn: true,
+        dispatchStyle: "balanced",
+      },
+    });
+    const aggressiveLeadPrompt = buildSubagentRolePrompt({
+      preset,
+      member: backendMember,
+      swarmContext: {
+        active: true,
+        roleKind: "lead",
+        maxDepth: 2,
+        allowLeadSpawn: true,
+        dispatchStyle: "aggressive",
+      },
+    });
+    assert.notEqual(balancedLeadPrompt, aggressiveLeadPrompt);
+    assert.match(aggressiveLeadPrompt, /主动拆细/);
+    assert.match(aggressiveLeadPrompt, new RegExp(`≤${DEFAULT_LEAD_MAX_HELPERS}个Helper`));
+
+    // Out-of-order RPC: stale balanced response rejected when UI expects aggressive
+    assert.equal(
+      acceptPreviewRpcResult({
+        result: {
+          commanderPrompt: balancedPrompt,
+          swarmMode: toSwarmModeSummary(balancedState),
+          swarmEnforceDispatch: true,
+          swarmDispatchStyle: "balanced",
+        },
+        expectedStateKey: aggressiveKey,
+        expectedEnforceSwarmDispatch: true,
+        expectedDispatchStyle: "aggressive",
+      }),
+      null,
+    );
+
+    // Out-of-order RPC: stale aggressive response rejected when UI expects balanced
+    assert.equal(
+      acceptPreviewRpcResult({
+        result: {
+          commanderPrompt: aggressivePrompt,
+          swarmMode: toSwarmModeSummary(aggressiveState),
+          swarmEnforceDispatch: true,
+          swarmDispatchStyle: "aggressive",
+        },
+        expectedStateKey: balancedKey,
+        expectedEnforceSwarmDispatch: true,
+        expectedDispatchStyle: "balanced",
+      }),
+      null,
+    );
+
+    // Legacy RPC omitting swarmDispatchStyle defaults to balanced: accepted for balanced, rejected for aggressive
+    const legacyAcceptedForBalanced = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: `${balancedPrompt}\n<!-- legacy-balanced -->`,
+        swarmMode: toSwarmModeSummary(balancedState),
+        swarmEnforceDispatch: true,
+      },
+      expectedStateKey: balancedKey,
+      expectedEnforceSwarmDispatch: true,
+      expectedDispatchStyle: "balanced",
+    });
+    assert.ok(legacyAcceptedForBalanced !== null);
+    assert.equal(
+      acceptPreviewRpcResult({
+        result: {
+          commanderPrompt: balancedPrompt,
+          swarmMode: toSwarmModeSummary(balancedState),
+          swarmEnforceDispatch: true,
+        },
+        expectedStateKey: aggressiveKey,
+        expectedEnforceSwarmDispatch: true,
+        expectedDispatchStyle: "aggressive",
+      }),
+      null,
+    );
+
+    // Matching aggressive RPC accepted and invalidated immediately when switching back to balanced
+    const acceptedAggressive = acceptPreviewRpcResult({
+      result: {
+        commanderPrompt: `${aggressivePrompt}\n<!-- rpc-aggressive -->`,
+        swarmMode: toSwarmModeSummary(aggressiveState),
+        swarmEnforceDispatch: true,
+        swarmDispatchStyle: "aggressive",
+      },
+      expectedStateKey: aggressiveKey,
+      expectedEnforceSwarmDispatch: true,
+      expectedDispatchStyle: "aggressive",
+    });
+    assert.ok(acceptedAggressive !== null);
+    assert.equal(
+      resolveDisplayedPreviewText({
+        rpcPreview: acceptedAggressive,
+        currentStateKey: aggressiveKey,
+        localFallbackPreview: aggressivePrompt,
+      }),
+      acceptedAggressive.text,
+    );
+    assert.equal(
+      resolveDisplayedPreviewText({
+        rpcPreview: acceptedAggressive,
+        currentStateKey: balancedKey,
+        localFallbackPreview: balancedPrompt,
+      }),
+      balancedPrompt,
+    );
+
+    // 5. resolvePreviewTextForCopy detects both dispatchStyle drift and expiry
+    const copyAfterStyleChange = resolvePreviewTextForCopy({
+      swarmMode: activeAggressiveSettings,
+      renderedSwarmStateKey: balancedKey,
+      displayedPreview: balancedPrompt,
+      nowMs,
+      buildLiveFallbackPreview: (liveSwarmState) =>
+        buildCommanderPrompt({ preset, swarmMode: liveSwarmState }),
+    });
+    assert.equal(copyAfterStyleChange.staleSwarmState, true);
+    assert.match(copyAfterStyleChange.text, /高扇出：/);
+
+    const copyAfterExpiry = resolvePreviewTextForCopy({
+      swarmMode: activeAggressiveSettings,
+      renderedSwarmStateKey: aggressiveKey,
+      displayedPreview: aggressivePrompt,
+      nowMs: activeAggressiveSettings.expiresAt! + 1_000,
+      buildLiveFallbackPreview: (liveSwarmState) =>
+        buildCommanderPrompt({ preset, swarmMode: liveSwarmState }),
+    });
+    assert.equal(copyAfterExpiry.staleSwarmState, true);
+    assert.doesNotMatch(copyAfterExpiry.text, /高扇出：/);
+
+    // 6. SwarmModeCard & SettingsScreen wiring assertions
+    const cardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-mode-card.tsx"),
+      "utf8",
+    );
+    assert.equal(cardSrc.includes("setInterval"), false);
+    assert.equal(/<(div|span|button|input|svg)\b/i.test(cardSrc), false);
+    assert.match(cardSrc, /SWARM_DISPATCH_STYLES/);
+    assert.match(cardSrc, /DEFAULT_LEAD_MAX_HELPERS/);
+    assert.match(cardSrc, /settings\.swarm\.dispatchStyleLabel/);
+    assert.match(cardSrc, /resolveSwarmDispatchStyleLabelKey/);
+    assert.match(cardSrc, /resolveSwarmDispatchStyleHintKey/);
+    assert.match(cardSrc, /formatSwarmStrategyWithDispatchStyle/);
+    assert.match(cardSrc, /accessibilityState=\{\{\s*selected,\s*disabled\s*\}\}/);
+    assert.match(cardSrc, /onPatch\(\{\s*dispatchStyle:\s*option\.id\s*\}\)/);
+    assert.match(
+      cardSrc,
+      /t\("settings\.swarm\.maxDepthHint",\s*\{\s*count:\s*DEFAULT_LEAD_MAX_HELPERS,?\s*\}\)/,
+    );
+    const maxDepthIdx = cardSrc.indexOf("settings.swarm.maxDepthLabel");
+    const dispatchStyleIdx = cardSrc.indexOf("settings.swarm.dispatchStyleLabel");
+    const durationIdx = cardSrc.indexOf("settings.swarm.durationLabel");
+    assert.ok(
+      maxDepthIdx > 0 && dispatchStyleIdx > maxDepthIdx && durationIdx > dispatchStyleIdx,
+      "Task scheduling selector must appear below maxDepth and above auto-expiry duration",
+    );
+
+    const settingsScreenSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "settings-screen.tsx"),
+      "utf8",
+    );
+    assert.equal(settingsScreenSrc.includes("setInterval"), false);
+    assert.match(settingsScreenSrc, /dispatchStyle:\s*resolvedSwarmState\.dispatchStyle/);
+    assert.match(settingsScreenSrc, /dispatchStyle:\s*liveSwarmState\.dispatchStyle/);
+    assert.match(settingsScreenSrc, /expectedDispatchStyle/);
+    assert.match(settingsScreenSrc, /formatSwarmStrategyWithDispatchStyle/);
+  });
+
   it("v0.19.1 Wave 2B: deriveSwarmAutoDispatchNotice hides normal/static states and only surfaces real runtime fallback or rejection warnings", () => {
     // Disabled -> hidden
     assert.deepEqual(
@@ -13780,5 +14110,116 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         cleanup();
       }
     }
+  });
+
+  it("v0.21.0 Fix Wave 3B P2-1: confirmed default settings with swarmMode=undefined override stale manual high fan-out workspace snapshot", () => {
+    const nowMs = 1_770_000_000_000;
+    const staleManualActiveSummary = {
+      enabled: true,
+      active: true,
+      expired: false,
+      providers: [] as string[],
+      providerPolicy: "filter" as const,
+      maxDepth: 2 as const,
+      concurrencyMode: "target" as const,
+      multiplier: 4,
+      targetConcurrency: 128,
+      durationHours: null,
+      fixedExpiresAt: null,
+      activatedAt: nowMs - 120_000,
+      expiresAt: null,
+      remainingMs: null,
+      autoDispatch: true,
+      peerWake: true,
+    };
+
+    // 1. Settings confirmed ("ready") after restoring defaults (swarmMode === undefined):
+    // must NOT fall back to stale manual high fan-out snapshot or leak stale wire options.
+    const confirmedDefaultSource = resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: staleManualActiveSummary,
+      confirmedSwarmMode: undefined,
+      hasConfirmedSettings: true,
+      fallbackSwarmMode: undefined,
+      nowMs,
+    });
+    const confirmedDefaultBanner = deriveSwarmBannerView(
+      confirmedDefaultSource,
+      nowMs,
+      {
+        enforceSwarmDispatch: false,
+        dispatchStyle: "aggressive",
+      },
+    );
+    assert.equal(confirmedDefaultBanner.active, false);
+    assert.equal(confirmedDefaultBanner.enabled, false);
+    assert.equal(confirmedDefaultBanner.expired, false);
+    assert.equal(confirmedDefaultBanner.dispatchStyle, "balanced");
+    assert.equal(confirmedDefaultBanner.enforceSwarmDispatch, true);
+
+    // Subscription gate also vetoes stale swarmActive when settings are confirmed with swarmMode=undefined
+    assert.equal(
+      shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        boardStatus: null,
+        isPanelVisible: true,
+        workspaceId: "ws-1",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: undefined,
+        hasConfirmedSettings: true,
+        nowMs,
+      }),
+      false,
+    );
+
+    // 2. Settings NOT yet confirmed (hasConfirmedSettings: false / omitted):
+    // still falls back to workspace snapshot + top-level wire dispatchStyle as before.
+    const unconfirmedSource = resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: staleManualActiveSummary,
+      confirmedSwarmMode: undefined,
+      hasConfirmedSettings: false,
+      fallbackSwarmMode: undefined,
+      nowMs,
+    });
+    const unconfirmedBanner = deriveSwarmBannerView(unconfirmedSource, nowMs, {
+      enforceSwarmDispatch: false,
+      dispatchStyle: "aggressive",
+    });
+    assert.equal(unconfirmedBanner.active, true);
+    assert.equal(unconfirmedBanner.manual, true);
+    assert.equal(unconfirmedBanner.dispatchStyle, "aggressive");
+    assert.equal(unconfirmedBanner.enforceSwarmDispatch, false);
+  });
+
+  it("v0.21.0 Fix Wave 3B P2-2: SwarmModeCard allows natural full-width subtitle wrapping on narrow screens without truncating fixed-expiry countdown", () => {
+    const swarmCardSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-mode-card.tsx"),
+      "utf8",
+    );
+
+    // Narrow header column stretches headerLeft to full available width (no flex: 1 collapse on column axis)
+    assert.match(
+      swarmCardSrc,
+      /headerRow:\s*\{[\s\S]*?flexDirection:\s*isNarrow\s*\?\s*"column"\s*:\s*"row"[\s\S]*?alignItems:\s*isNarrow\s*\?\s*"stretch"\s*:\s*"center"/,
+    );
+    assert.match(
+      swarmCardSrc,
+      /headerLeft:\s*\{[\s\S]*?flex:\s*isNarrow\s*\?\s*undefined\s*:\s*1[\s\S]*?width:\s*isNarrow\s*\?\s*"100%"\s*:\s*undefined[\s\S]*?minWidth:\s*0/,
+    );
+    // Must not hard-truncate summarySubtitle to a single line
+    assert.doesNotMatch(
+      swarmCardSrc,
+      /<Text\s+numberOfLines=\{1\}[^>]*>\s*\{summarySubtitle\}\s*<\/Text>/,
+    );
+    // Embedded summarySubtitle removes line cap when isNarrow so fixed-expiry countdown stays visible
+    assert.match(
+      swarmCardSrc,
+      /<Text[\s\S]*?numberOfLines=\{isNarrow\s*\?\s*undefined\s*:\s*2\}[\s\S]*?>\s*\{summarySubtitle\}\s*<\/Text>/,
+    );
+    // Non-embedded summarySubtitle renders without numberOfLines cap and allows shrinking/wrapping
+    assert.match(
+      swarmCardSrc,
+      /<Text\s+style=\{\[styles\.mutedText,\s*styles\.headerSubtitle\]\}>\s*\{summarySubtitle\}\s*<\/Text>/,
+    );
   });
 });

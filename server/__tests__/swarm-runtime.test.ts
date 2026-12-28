@@ -667,9 +667,21 @@ test("Lead authorization is live, requires ownership, native create, depth, and 
   env.settings.swarmMode.maxDepth = 2;
   denied(await dispatch({ ...child, tasks: [{ ...task, allowLeadSpawn: true }] }, lead), "DEPTH_EXCEEDED");
   denied(await dispatch({ ...child, tasks: [{ ...task, parentTaskId: "other" }] }, lead), "INVALID_INPUT");
+  assert.partialDeepStrictEqual(success(await board({ action: "read" }, lead)), { remainingHelperSlots: 8 });
   const helperPlan = success(await dispatch(child, lead));
+  assert.partialDeepStrictEqual(success(await board({ action: "read" }, lead)), { remainingHelperSlots: 7 });
   assert.equal(helperPlan.tasks[0].parentTaskId, "lead");
   assert.equal(helperPlan.tasks[0].allowLeadSpawn, false);
+  success(await board({
+    action: "update", status: "in_progress", operationId: "start-lead", taskId: "lead", expectedVersion: 2,
+  }, lead));
+  env.native = false;
+  denied(await board({
+    action: "update", status: "done", operationId: "finish-lead", taskId: "lead",
+    expectedVersion: 3, attempt: 1, evidence: "done",
+  }, lead), "ACTIVE_HELPERS");
+  assert.equal(state().board.tasks.find(item => item.taskId === "lead")?.version, 3);
+  env.native = true;
   const helper = await attach(helperPlan.dispatches[0], "helper", lead.id);
   denied(await dispatch(plan("more"), helper), "DEPTH_EXCEEDED");
   success(await board(claim("child"), helper));
@@ -682,6 +694,8 @@ test("Lead authorization is live, requires ownership, native create, depth, and 
     const view = success(await board({ action: "read" }, caller));
     assert.ok("tasks" in view);
     assert.deepEqual(view.tasks.map(item => item.taskId), expected);
+    assert.equal("remainingHelperSlots" in view, caller === lead);
+    if (caller === lead) assert.partialDeepStrictEqual(view, { remainingHelperSlots: 7 });
   }
   const deep = { ...worker, id: "deep", parentAgentId: helper.id };
   rows.push(deep);

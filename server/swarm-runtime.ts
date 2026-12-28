@@ -21,17 +21,17 @@ import {
 } from "../shared/swarm-board.ts";
 import {
   bindSwarmReservation, consumeSwarmReservation, computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds,
-  holdsSwarmDispatchSlot, indexSwarmBindingEvidence, reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
+  holdsSwarmDispatchSlot, indexSwarmBindingEvidence, measureCapacity, reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
   resolveSwarmReservationDeadline, DEFAULT_SWARM_RESERVATION_TTL_MS, DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS,
   type SwarmAuthoritativeCapacity, type SwarmCapacityInput, type SwarmLiveAgent,
   type SwarmReservation, type SwarmReservationLedger, type SwarmReservationRequest,
 } from "../shared/swarm-capacity.ts";
 import {
-  isCommanderSwarmPoolChild, isProviderIncludedInSwarm, resolveEffectiveMemberConcurrency,
+  DEFAULT_LEAD_MAX_HELPERS, isCommanderSwarmPoolChild, isProviderIncludedInSwarm, resolveEffectiveMemberConcurrency,
   resolveSwarmManagedTotalCap, resolveSwarmModeState, type SwarmMaxDepth,
 } from "../shared/swarm-mode.ts";
 import {
-  analyzeSwarmBatchConflicts, buildSwarmNativeDispatchSpec, expandSwarmPlanInput, isSwarmMemberDispatchable,
+  hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, expandSwarmPlanInput, isSwarmMemberDispatchable,
   SWARM_TICKET_LABEL_KEY, type SwarmDispatchResultItem,
   isSafeSwarmPublicText, serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
@@ -58,7 +58,11 @@ import { readSwarmEvents, readSwarmJournal, type SwarmEvent, type JournalWarning
 import { computeSwarmWakeRoutes, projectVisibleSwarmEvents, projectVisibleSwarmMessages,
   SWARM_DOORBELL_LIMITS, type SwarmRoutingContext, type SwarmWakeResult } from "../shared/swarm-routing.ts";
 import { deriveSwarmEvents, type SwarmEventDraft } from "../shared/swarm-events.ts";
-import { swarmDeliveryKey, type SwarmRuntimePrivateState, type SwarmDispatchJob } from "../shared/swarm-runtime-state.ts";
+import {
+  initialSwarmDeliveryState, swarmDeliveryKey, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES,
+  type SwarmRuntimePrivateState, type SwarmDispatchJob,
+} from "../shared/swarm-runtime-state.ts";
+import { swarmPrivateFields } from "./swarm-snapshot-compat.ts";
 import {
   buildSwarmDispatchJob, consumeSwarmCreate, matchesSwarmDispatchGeneration, swarmDispatchGenerations, swarmOpenReceipt,
   SwarmDispatchCoordinator, stageSwarmDispatch, swarmDispatchResult, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchGenerations,
@@ -72,7 +76,9 @@ import {
   PERMISSION_RETRY_MS, SwarmPermissionAlerts, type SwarmPermissionRequest, type SwarmPermissionResolution,
 } from "./swarm-permission.ts";
 import { evaluateSwarmStall } from "./swarm-stall.ts";
-import { WorkspaceClaimCoordinator, type WorkspaceClaimLease, projectWorkspaceClaimRoot, workspaceClaimIds } from "./workspace-claim-coordinator.ts";
+import {
+  committedWriteFailure, WorkspaceClaimCoordinator, type WorkspaceClaimLease, projectWorkspaceClaimRoot, workspaceClaimIds,
+} from "./workspace-claim-coordinator.ts";
 import {
   fileName as swarmSnapshotFileName, InvalidSwarmSnapshotError, SwarmStore, hasPendingSwarmRuntimeWork,
   type SwarmRootRuntimeState, type SwarmRootPatch, type SwarmStoreOptions, type SwarmStoreResult,
@@ -388,6 +394,28 @@ function registrationPending(view: RootView, ticket: SwarmReservation, nowMs: nu
   return registeredAt == null ? nowMs < ticket.updatedAtMs + REGISTRATION_GRACE_MS : view.scanSeq <= registeredAt;
 }
 
+function resolveMemberLimits(
+  { root, team, swarm }: Pick<LiveSwarmContext, "root" | "team" | "swarm">, catalog: ProviderCatalogReadResult,
+) {
+  const { resolved } = resolvePresetMembers(team.preset, catalog.providers, root.provider, swarm, { catalogFresh: catalog.fresh });
+  // Keep every preset role, including on-demand members and roles that lost their model.
+  const members = new Map(resolved.map(item => {
+    const roleId = item.member.roleId.toLowerCase();
+    return [roleId, { ...item, member: { ...item.member, roleId } }];
+  }));
+  // A zero cap retains running and reserved occupancy without granting new slots.
+  const dispatchable = resolved.filter(isSwarmMemberDispatchable);
+  const roleCaps = Object.fromEntries(Array.from(members.keys(), roleId => [roleId, 0]));
+  for (const item of dispatchable) {
+    roleCaps[item.member.roleId.toLowerCase()] = resolveEffectiveMemberConcurrency(item.configured, swarm, item.catalogVerifiedProvider);
+  }
+  const totalCap = resolveSwarmManagedTotalCap(swarm, Object.values(roleCaps), { resolvedMembers: dispatchable });
+  const providerScopeLimited = swarm.providers.length > 0 &&
+    (!catalog.fresh || !dispatchable.some(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm)));
+  const capacityKnown = swarm.active && !providerScopeLimited && totalCap !== null;
+  return { members, limits: { roleCaps, totalCap, capacityKnown, providerScopeLimited } };
+}
+
 function capacityInput(view: RootView, state: SwarmRootRuntimeState, nowMs: number): SwarmCapacityInput {
   // Project only the occupied slot. The original dispatch deadline stays in the persisted ledger.
   const reservations = state.reservations.map(ticket =>
@@ -400,6 +428,23 @@ function capacityInput(view: RootView, state: SwarmRootRuntimeState, nowMs: numb
     capacityKnown: view.capacityKnown && state.reconciled && state.board.status === "active",
     pendingWakeupAgentIds: view.pendingWakeupAgentIds, liveAgentsById: view.liveAgentsById,
   };
+}
+
+// Measure the prospective wake under the Root lock. R/P/W identity precedence
+// makes a running, already reserved or queued recipient cost zero extra slots.
+function canStartMember(view: RootView, state: SwarmRootRuntimeState, nowMs: number, agentId: string) {
+  if (agentId === state.rootCommanderId) return true;
+  const agent = view.agents.find(item => item.agentId === agentId);
+  if (!agent?.roleId || !isCommanderSwarmPoolChild(agent)) return false;
+  const input = capacityInput(view, state, nowMs);
+  input.pendingWakeupAgentIds = new Set([...view.pendingWakeupAgentIds, agentId]);
+  const { capacity, helpersByLead } = measureCapacity(input);
+  const role = capacity.byRole[agent.roleId.toLowerCase()];
+  if (!capacity.capacityKnown || capacity.totalCap === null || !role ||
+      capacity.totalRunning + capacity.totalReserved + capacity.totalPendingWakeup > capacity.totalCap ||
+      role.running + role.reserved > role.effectiveCap) return false;
+  return agent.parentAgentId === state.rootCommanderId || !!agent.parentAgentId &&
+    (helpersByLead.get(agent.parentAgentId) ?? 0) <= DEFAULT_LEAD_MAX_HELPERS;
 }
 
 function taskWorkspaces(context: LiveSwarmContext, state: SwarmRootRuntimeState) {
@@ -552,6 +597,15 @@ function resolveActor(context: DiscoveredRoot, state: SwarmRootRuntimeState, cap
   return actor;
 }
 
+async function mapLaunchChecks<T, R>(items: readonly T[], check: (item: T) => Promise<R>) {
+  const results: R[] = [];
+  const queue = items.entries();
+  await Promise.all(Array.from({ length: Math.min(items.length, 8) }, async () => {
+    for (const [index, item] of queue) results[index] = await check(item);
+  }));
+  return results;
+}
+
 function expandTasks(input: SwarmPlanToolInput, actor: Pick<SwarmActor, "leadTaskId">, context: LiveSwarmContext): PlanTask[] {
   const { fanout, tasks, goal } = input;
   const parentTaskId = actor.leadTaskId ?? null;
@@ -560,17 +614,17 @@ function expandTasks(input: SwarmPlanToolInput, actor: Pick<SwarmActor, "leadTas
   if (fanout) {
     const { targets, baseBranch, parentTaskId: parent, ...common } = fanout;
     if (parent && parent !== parentTaskId) throw new Error("Invalid task parent");
-    expanded = expandSwarmPlanInput({ fanout: {
+    expanded = expandSwarmPlanInput({ goal, fanout: {
       ...common, baseRef: baseBranch, slices: targets.map(scope => ({ label: scope, scope })),
     } });
   } else {
-    expanded = expandSwarmPlanInput({ tasks: tasks!.map(({ baseBranch, parentTaskId: parent, ...task }) => {
+    expanded = expandSwarmPlanInput({ goal, tasks: tasks!.map(({ baseBranch, parentTaskId: parent, ...task }) => {
       if (parent && parent !== parentTaskId) throw new Error("Invalid task parent");
       return { ...task, baseRef: baseBranch };
     }) });
   }
   return expanded.map(task => ({
-    ...task, roleId: task.roleId.toLowerCase(), goal: goal ? goal + "\n" + task.goal : task.goal,
+    ...task, roleId: task.roleId.toLowerCase(),
     parentTaskId, workspaceId: task.isolation === "inherit" ? workspace : task.existingWorkspaceId ?? null,
   }));
 }
@@ -675,7 +729,8 @@ function stagePlan(
       if (!branch) return fail("INVALID_WORKSPACE");
       task.branchName = branch;
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof RangeError && error.message === "PAYLOAD_TOO_LARGE") return fail("PAYLOAD_TOO_LARGE");
     return fail("INVALID_INPUT");
   }
   if (launch.compact && !launch.evaluated) return fail("VERSION_CONFLICT");
@@ -710,8 +765,7 @@ function stagePlan(
   const active = board.tasks.filter(task => activeTask(task) && !replacements.has(task.taskId)).map(task => ({
     ...task, workspaceId: workspaces.get(task.taskId) ?? task.workspaceId,
   }));
-  const { conflicts } = analyzeSwarmBatchConflicts(active, tasks);
-  if (conflicts.length) return fail("BATCH_CONFLICT");
+  if (hasSwarmBatchConflict(active, tasks)) return fail("BATCH_CONFLICT");
 
   const requests: SwarmReservationRequest[] = [];
   const native: NativeCreate[] = [];
@@ -818,6 +872,33 @@ function stagePlan(
   }
   if (jobs.length) extensions.dispatchJobs = [...state.dispatchJobs ?? [], ...jobs];
   if (handoffs.length) extensions.handoffs = handoffs;
+  // Budget the durable state after first delivery, including manual fallback and
+  // worktree IDs that only become known after host creation. Never trim receipts here.
+  const projected = { ...swarmPrivateFields(state), ...extensions };
+  const deliveryState = { ...projected.deliveryState };
+  const manualBindings = [...projected.manualBindings ?? []];
+  const placeholder = "0".repeat(36);
+  for (const ticket of batch.granted) {
+    const job = jobs.find(item => item.dispatchId === ticket.dispatchId);
+    const agentId = job?.preallocatedAgentId ?? placeholder;
+    const attempt = ticket.taskAttempt ?? 1;
+    const { dispatchId, taskId, roleId, parentAgentId, targetProvider: provider } = ticket;
+    const { serverId, rootCommanderId, runId, generation } = board;
+    deliveryState[swarmDeliveryKey({ runId, generation, agentId, dispatchId, attempt })] =
+      initialSwarmDeliveryState(state.journal?.seq ?? 0);
+    if (job?.phase === "staged") continue;
+    manualBindings.push({
+      serverId, rootCommanderId, runId, generation, dispatchId, taskId, roleId, parentAgentId, provider, agentId,
+      depth, attempt, presetId: context.team.presetId, workspaceId: ticket.targetWorkspaceId ?? placeholder,
+      leadFlag: !!tasks.find(task => task.taskId === taskId)?.allowLeadSpawn,
+    });
+  }
+  const dispatchJobs = projected.dispatchJobs?.map(job =>
+    job.phase === "staged" && !job.targetWorkspaceId ? { ...job, targetWorkspaceId: placeholder } : job);
+  const future = { ...projected, deliveryState, manualBindings, dispatchJobs };
+  if (Buffer.byteLength(JSON.stringify(future)) > SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES) {
+    return fail("SNAPSHOT_TOO_LARGE");
+  }
   const selected = new Set(tasks.map(task => task.taskId));
   return {
     ok: true as const, board: registered.board, reservations, extensions, jobs: jobs.filter(job => job.phase === "staged"), tickets, candidates,
@@ -896,26 +977,35 @@ function readEvents(context: LiveSwarmContext, state: SwarmRootRuntimeState, act
   return { ...page, ok: true as const, status: state.board.status };
 }
 
-function readBoard(context: LiveSwarmContext, state: SwarmRootRuntimeState, actor: SwarmActor, input: SwarmBoardInput) {
+function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: SwarmActor, input: SwarmBoardInput, nowMs: number) {
+  const { context } = root;
   const { board } = state;
-  const { sinceRevision, limit, includeCompleted } = input;
-  const projected = projectVisibleSwarmMessages(routingContext(context, state), actor.agentId);
-  const allowed = new Set(projected.map(message => message.messageId));
-  // The board paginates by revision. Filter first so invisible traffic cannot displace visible records.
-  const messages = board.messages.filter(item => allowed.has(item.messageId)).map(item => ({
-    ...item, toAgentIds: [actor.agentId],
-  }));
-  const view = readSwarmBoardView({ ...board, messages }, { actor, sinceRevision, limit, includeCompleted });
-  if (!view.ok) return view;
-  const visible = board.tasks.filter(task => visibleTask(actor, context.member.markers.taskId, task));
+  const { taskId, sinceRevision, beforeRevision, limit, includeCompleted } = input;
+  const commander = actor.agentId === actor.rootCommanderId;
+  const visible = board.tasks.filter(task => (!taskId || task.taskId === taskId) &&
+    visibleTask(actor, context.member.markers.taskId, task));
   const taskIds = new Set(visible.map(task => task.taskId));
   const keys = new Set(visible.flatMap(task => task.contractRefs.map(ref => ref.contractKey)));
-  const commander = actor.agentId === actor.rootCommanderId;
+  // Filter both streams before pagination. A hidden task must behave like an absent task,
+  // even if the caller received a direct message about it or shares its role.
+  const unavailable = !!taskId && !taskIds.has(taskId);
+  const projected = unavailable ? [] : projectVisibleSwarmMessages(routingContext(context, state), actor.agentId);
+  const messages = projected.map(item => ({ ...item, toAgentIds: [actor.agentId] }));
+  const contracts = board.contracts.filter(item =>
+    (commander && !taskId) || keys.has(item.contractKey) || (item.taskId && taskIds.has(item.taskId)));
+  const tasks = unavailable && !commander ? [] : board.tasks;
+  const view = readSwarmBoardView({ ...board, tasks, messages, contracts }, { actor, taskId, sinceRevision, beforeRevision, limit, includeCompleted });
+  if (!view.ok) return view;
+  const hidden = !commander && !!taskId && !view.tasks.length;
+  const position = hidden ? { eventSeq: 0, evictedThroughSeq: 0 } : journalPosition(state);
+  const lead = !hidden && actor.leadTaskId && context.member.depth === 1 && board.status === "active";
+  const helpers = lead ? measureCapacity(capacityInput(root.view, state, nowMs)).helpersByLead.get(actor.agentId) ?? 0 : 0;
   return {
-    ...view, runId: board.runId, generation: board.generation, ...journalPosition(state),
-    brief: board.brief ? summarizeSwarmBrief(board.brief) : null,
-    fileClaims: (board.fileClaims ?? []).filter(claim => taskIds.has(claim.taskId)),
-    ...(commander && { returnedWorktrees: board.returnedWorktrees ?? [] }),
+    ...(lead && { remainingHelperSlots: Math.max(0, DEFAULT_LEAD_MAX_HELPERS - helpers) }),
+    ...view, runId: board.runId, generation: board.generation, ...position,
+    brief: view.brief ? summarizeSwarmBrief(view.brief) : null,
+    fileClaims: hidden ? [] : (board.fileClaims ?? []).filter(claim => taskIds.has(claim.taskId)),
+    ...(commander && { returnedWorktrees: (board.returnedWorktrees ?? []).filter(tree => !taskId || taskIds.has(tree.taskId)) }),
     tasks: view.tasks.filter(task => taskIds.has(task.taskId)).map(task => ({
       ...state.handoffs?.find(entry => entry.taskId === task.taskId && entry.attempt === task.attempt),
       claimScopes: task.claimScopes, feedback: task.feedback, returnedBy: task.returnedBy, reviewedBy: task.reviewedBy,
@@ -925,7 +1015,6 @@ function readBoard(context: LiveSwarmContext, state: SwarmRootRuntimeState, acto
     })),
     readyTaskIds: view.readyTaskIds.filter(id => taskIds.has(id)),
     messages: projected.filter(message => view.messages.some(item => item.messageId === message.messageId)),
-    contracts: view.contracts.filter(item => commander || keys.has(item.contractKey) || (item.taskId && taskIds.has(item.taskId))),
   };
 }
 
@@ -1746,12 +1835,23 @@ export class SwarmRuntimeService {
       const view = this.views.get(rootKey(serverId, id));
       const state = this.store.getState(serverId, id);
       if (!view || !state || state.corrupted || !state.reconciled) return null;
-      const swarm = resolveSwarmModeState(this.options.getSettings().swarmMode, this.now());
+      const settings = this.options.getSettings();
+      const swarm = resolveSwarmModeState(settings.swarmMode, this.now());
       const routing = routingContext(view.context, state);
       return {
-        ...state, ...routing, swarmActive: this.enabled() && checkSwarmBriefPlan(state.board.brief, state.board).ok,
+        ...state, ...routing,
+        swarmActive: this.isReady() && settings.enabled && swarm.active && checkSwarmBriefPlan(state.board.brief, state.board).ok,
         peerWakeEnabled: swarm.peerWakeEnabled,
         canWakeAgent: (agentId: string) => !this.options.getDesktopProtectedAgentIds?.().has(agentId),
+        canAdmitWake: (agentId: string) => {
+          if (agentId === id) return true;
+          // The host probe can outlive a settings change. Reuse the observed occupants
+          // but resolve their limits from the settings at this admission check.
+          const team = resolveEffectiveTeamConfig({ ...view.root, settings, homeDir: this.options.homeDir });
+          if (!team.enabled || (swarm.providers.length && view.catalog.unchanged === false)) return false;
+          const { limits } = resolveMemberLimits({ root: view.root, team, swarm }, view.catalog);
+          return canStartMember({ ...view, ...limits }, state, this.now(), agentId);
+        },
       };
     };
     bell = new SwarmDoorbell({
@@ -1843,8 +1943,8 @@ export class SwarmRuntimeService {
       coordinator = new WorkspaceClaimCoordinator({
         loadRoots: async server => {
           await this.coldPrunes.get(server);
-          const { complete, claimRoots, version } = await this.store.readClaimRoots(server);
-          return { complete, roots: claimRoots, version };
+          const { complete, claimRoots, version, rootDigests } = await this.store.readClaimRoots(server);
+          return { complete, roots: claimRoots, version, rootDigests };
         },
         resolveWorkspace: async (server, id) => {
           if (server !== serverId || !this.isReady()) return null;
@@ -1861,6 +1961,7 @@ export class SwarmRuntimeService {
         },
       });
       this.coordinators.set(serverId, coordinator);
+      this.store.setClaimCoordinator(serverId, coordinator);
     }
     return coordinator;
   }
@@ -2111,8 +2212,7 @@ export class SwarmRuntimeService {
       if (!saved.ok || current()) return saved;
       // Keep compensation inside both locks, so the index never advertises a reverted binding.
       const restored = await this.store.restoreState(saved.state, state, { beforePublish: rollbackScan }).catch(() => null);
-      return restored?.ok ? { ok: false, code: "VERSION_CONFLICT" }
-        : { ok: false, code: "WRITE_FAILED", committedOnDisk: true };
+      return restored?.ok ? { ok: false, code: "VERSION_CONFLICT" } : committedWriteFailure(saved.state);
     };
     return lease ? lease.commit(projectWorkspaceClaimRoot({ ...state, reservations: [...patch.reservations] }), persist) : persist();
   }
@@ -2739,27 +2839,13 @@ export class SwarmRuntimeService {
   private prepareView(
     paseo: HostPaseoApi, context: LiveSwarmContext, read?: ProviderCatalogReadResult, pendingWakeups?: ReadonlySet<string>,
   ): Pick<PreparedRoot, "members" | "view"> {
-    const { root, team, swarm, tree, localServerId, rootCommanderId } = context;
+    const { root, tree, localServerId, rootCommanderId } = context;
     const previous = this.views.get(rootKey(localServerId, rootCommanderId));
     // Creation already has a directory scan. Reuse only a same-directory catalog
     // and its live freshness check, without starting another host read.
     const cached = previous && previous.root.cwd === root.cwd ? previous.catalog : undefined;
     const catalog = read ?? cached ?? { providers: [], fresh: false };
-    const { resolved } = resolvePresetMembers(team.preset, catalog.providers, root.provider, swarm, { catalogFresh: catalog.fresh });
-    // Keep every preset role, including on-demand members and roles that lost their model.
-    const members = new Map(resolved.map(item => {
-      const roleId = item.member.roleId.toLowerCase();
-      return [roleId, { ...item, member: { ...item.member, roleId } }];
-    }));
-    // A zero cap retains running and reserved occupancy without granting new slots.
-    const dispatchable = resolved.filter(isSwarmMemberDispatchable);
-    const roleCaps = Object.fromEntries(Array.from(members.keys(), roleId => [roleId, 0]));
-    for (const item of dispatchable) {
-      roleCaps[item.member.roleId.toLowerCase()] = resolveEffectiveMemberConcurrency(item.configured, swarm, item.catalogVerifiedProvider);
-    }
-    const totalCap = resolveSwarmManagedTotalCap(swarm, Object.values(roleCaps), { resolvedMembers: dispatchable });
-    const providerScopeLimited = swarm.providers.length > 0 &&
-      (!catalog.fresh || !dispatchable.some(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm)));
+    const { members, limits } = resolveMemberLimits(context, catalog);
     const pendingWakeupAgentIds = new Set([
       ...pendingWakeups ?? [],
       ...this.bells.get(localServerId)?.getPendingWakeupAgentIds(rootCommanderId) ?? [],
@@ -2784,10 +2870,10 @@ export class SwarmRuntimeService {
       view: {
         context, paseo, localServerId, rootCommanderId, root, catalog, workspaceId: root.workspaceId ?? null,
         scanSeq: context.scanSeq, registeredAt: this.registrationsFor(rootKey(localServerId, rootCommanderId)),
-        roleCaps, totalCap, capacityKnown: swarm.active && !providerScopeLimited && totalCap !== null,
+        ...limits,
         agents: toSwarmCapacityAgents(tree).filter(agent => !this.isClosed(localServerId, agent.agentId)),
         pendingWakeupAgentIds, watchdogAgents, liveAgentsById: new Map(),
-        depthOverflowAgentIds: tree.depthOverflowAgentIds, providerScopeLimited,
+        depthOverflowAgentIds: tree.depthOverflowAgentIds,
       },
     };
   }
@@ -3197,7 +3283,19 @@ export class SwarmRuntimeService {
           if (!actor.bound || (context.member.depth && !actor.leadTaskId)) return null;
           const root = await this.prepare(paseo, context, { signal });
           if (this.validateRoot(root, signal, true)) return null;
-          return this.launchContext(root, job.roleId, signal);
+          const launch = await this.launchContext(root, job.roleId, signal);
+          if (!launch || job.phase !== "waiting_dependency") return launch;
+          return {
+            ...launch,
+            canResume: (current: SwarmRootRuntimeState) => {
+              const key = rootKey(job.serverId, job.rootCommanderId);
+              const latest = this.views.get(key);
+              const view = latest && latest.scanSeq > root.view.scanSeq ? latest : root.view;
+              const pending = this.bells.get(serverId)?.getPendingWakeupAgentIds(job.rootCommanderId) ?? [];
+              return canStartMember({ ...view, pendingWakeupAgentIds: new Set([...view.pendingWakeupAgentIds, ...pending]) },
+                current, this.now(), job.preallocatedAgentId);
+            },
+          };
         },
       });
       this.dispatchers.set(serverId, coordinator);
@@ -3241,7 +3339,7 @@ export class SwarmRuntimeService {
       return plan; // stagePlan returns INVALID_INPUT after checking the caller and receipt.
     }
     const contexts = new Map<string, ReturnType<SwarmRuntimeService["launchContext"]>>();
-    const evaluated = await Promise.all(tasks.map(async task => {
+    const evaluated = await mapLaunchChecks(tasks, async task => {
       if (!contexts.has(task.roleId)) contexts.set(task.roleId, this.launchContext(root, task.roleId, signal));
       const launch = await contexts.get(task.roleId);
       let targetCwd = task.isolation === "inherit" ? launch?.workspaceDirectory : launch?.callerCwd;
@@ -3275,7 +3373,7 @@ export class SwarmRuntimeService {
       // Explicit manual mode and legacy dispatch still honor hard denials.
       if ((compact && auto) || !decision.allowed) plan.decisions.set(task.taskId, decision);
       return true;
-    }));
+    });
     plan.evaluated = evaluated.every(Boolean);
     return plan;
   }
@@ -3291,12 +3389,12 @@ export class SwarmRuntimeService {
 
   private async recheckLaunch(paseo: HostPaseoApi, launch: LaunchPlan, taskIds?: ReadonlySet<string>) {
     // Preserve explicit manual mode and earlier denials. Only narrow existing approvals.
-    await Promise.all([...launch.policies].map(async ([id, policy]) => {
+    await mapLaunchChecks([...launch.policies], async ([id, policy]) => {
       const prior = launch.decisions.get(id);
       if (!policy || (taskIds && !taskIds.has(id)) || (prior && !prior.allowed && !prior.fallbackToManual)) return;
       const decision = await evaluateSwarmLaunchPolicy(paseo, policy);
       if (!decision.allowed || prior?.allowed) launch.decisions.set(id, decision);
-    }));
+    });
   }
 
   private ticketCommitGuard(
@@ -3836,7 +3934,7 @@ export class SwarmRuntimeService {
       if (state.corrupted) return fail("SNAPSHOT_CORRUPTED");
       const actor = resolveActor(context, state, this.options.getAgentCapabilities?.(caller.id));
       if (!actor.bound) return fail("FORBIDDEN_ROLE");
-      if (action === "read") return readBoard(context, state, actor, input);
+      if (action === "read") return readBoard(root, state, actor, input, this.now());
       if (action === "events") return readEvents(context, state, actor, input);
       const nowMs = Math.max(this.now(), state.updatedAtMs);
       if (dropStarted !== undefined && input.taskId) {
@@ -3878,7 +3976,10 @@ export class SwarmRuntimeService {
       };
     }, input);
     if (files && (!context.member.workspaceId || context.member.markers.taskId !== input.taskId)) return fail("FORBIDDEN_ROLE");
-    const terminal = action === "update" && (input.status === "done" || input.status === "failed");
+    const ownership = action === "claim" || action === "update" || resolution === "unblock_task";
+    if (ownership && context.member.depth && context.liveAgentsById.get(caller.id)?.workspaceProvenanceVerified === false) {
+      return fail("FORBIDDEN_ROLE");
+    }
     const settle = resolution === "settle_returned_worktree" || action === "send_back" || action === "complete_run" || resolution === "drop_task" || resolution === "reassign_task";
     const { localServerId, rootCommanderId } = context;
     // complete_run can be the first action after restart. Reconcile the
@@ -3893,7 +3994,7 @@ export class SwarmRuntimeService {
         if (snapshot.state?.board.status === "draining") await this.recoverWork(root.view, snapshot.state, signal);
       }
     }
-    const result = !files && !terminal && !settle ? await run()
+    const result = !files && !ownership && !settle ? await run()
       : await this.withClaimLocks(paseo, localServerId, rootCommanderId, files ? [context.member.workspaceId!] : [], run);
     if (!result.ok) return result;
     const current = this.store.getState(localServerId, rootCommanderId);

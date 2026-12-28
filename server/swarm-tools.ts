@@ -44,12 +44,16 @@ export const swarmBoardInputSchema = z.strictObject({
   breaking: z.boolean().optional(),
   resolution: z.enum(["accept_contract", "unblock_task", "reassign_task", "drop_task", "set_integration_status", "settle_returned_worktree"]).optional(),
   sinceRevision: z.int().nonnegative().optional(),
+  beforeRevision: z.int().positive().optional(),
   includeCompleted: z.boolean().optional(),
   limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
 }).superRefine((data, ctx) => {
   const { action, operationId, taskId, expectedVersion, messageKind, resolution } = data;
   function requireField(field: string) {
     ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible action field" });
+  }
+  if (data.beforeRevision !== undefined && (action !== "read" || data.sinceRevision !== undefined)) {
+    requireField("beforeRevision");
   }
   if (action !== "read" && action !== "events") {
     if (!operationId) requireField("operationId");
@@ -172,7 +176,7 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 查黑板，events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现、blocker 或契约。mention 指定 toAgentId、toTaskId、toRoleId 之一。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
+    description: "read 支持 taskId 按任务过滤、limit(默认40,最大256)、sinceRevision 增量或 beforeRevision 向前翻页查历史消息。events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。先 claim 再 in_progress，done 附 evidence。post 提交发现、blocker 或契约。mention 指定 toAgentId、toTaskId、toRoleId 之一。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt 和 feedback。resolve 可 drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
@@ -182,8 +186,13 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
           return failure({ ...result, hint: "当前运行版本或归属已变化，请省略 runId 与 generation 重试 read 以获取最新运行。" });
         }
         if (!result.ok) return failure(result);
-        const text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision +
-          ("tasks" in result ? " · 可见任务 " + result.tasks.length + " · 消息 " + result.messages.length : "");
+        let text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision;
+        if ("tasks" in result) {
+          text += " · 可见任务 " + result.tasks.length + " · 消息 " + result.messages.length;
+          if (result.omittedOlderMessages > 0) {
+            text += `/${result.totalMessages}（较早 ${result.omittedOlderMessages} 条未展示，可用 beforeRevision:${result.firstReturnedRevision}、sinceRevision:0+limit:256 或 taskId 过滤读取）`;
+          }
+        }
         return swarmResponse(text, result);
       } catch {
         return failure({ ok: false, code: "HOST_UNAVAILABLE" });
@@ -197,7 +206,7 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
   const tool = defineAgentTool({
     name: "team_swarm_plan",
     title: "蜂群批量派发计划",
-    description: "提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–12 项。按同一 operationId 重试。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。",
+    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。按同一 operationId 重试。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
     input: swarmPlanInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {

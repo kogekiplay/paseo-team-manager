@@ -550,7 +550,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     }
     return sizes;
   }
-  // v0.20.1 wire sizes in bytes, input and output for each draft.
+  // v0.21.0 wire sizes in bytes, input and output for each draft.
   assert.deepEqual(tools.map(tool => [
     tool.name, check(tool.name, tool.input, "draft-7"), check(tool.name, tool.input, "draft-2020-12"),
   ]), [
@@ -558,7 +558,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     ["team_update_member_model", [560, 560], [565, 565]],
     ["team_rename_session", [190, 190], [195, 195]],
     ["team_desktop_qa_lock", [15944, 15944], [15949, 15949]],
-    ["team_swarm_board", [3150, 3150], [3155, 3155]],
+    ["team_swarm_board", [3234, 3234], [3239, 3239]],
     ["team_swarm_plan", [4069, 4069], [4074, 4074]],
   ]);
   for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {
@@ -717,7 +717,7 @@ test("flat strict JSON schemas expose all fields directly without references or 
   }
   const fields = z.toJSONSchema(planTool.inputSchema).properties;
   assert.partialDeepStrictEqual(fields, {
-    tasks: { type: "array", maxItems: 12, items: { type: "object", additionalProperties: false } },
+    tasks: { type: "array", maxItems: 32, items: { type: "object", additionalProperties: false } },
     fanout: { type: "object", additionalProperties: false },
   });
 });
@@ -726,10 +726,10 @@ test("tools reject malformed input, secrets, invalid CAS and unavailable hosts w
   const { planTool, boardTool, execute, runtime, host } = await setup(t);
   const fanout = { roleId: "backend", count: 1, targets: ["x"], goalTemplate: "check", titlePrefix: "Review" };
   for (const input of [
-    {}, { operationId: "empty", tasks: [] }, { ...plan, tasks: Array(13).fill(task) }, { ...plan, fanout },
+    {}, { operationId: "empty", tasks: [] }, { ...plan, tasks: Array(33).fill(task) }, { ...plan, fanout },
     { ...plan, tasks: [{ ...task, branch: "main" }] }, { ...plan, tasks: [{ ...task, allowLeadSpawn: null }] },
     { ...plan, goal: "x".repeat(4097) }, { ...plan, tasks: [{ ...task, title: "Authorization: Bearer abc" }] },
-    { operationId: "count", fanout: { ...fanout, count: 13 } }, { operationId: "targets", fanout: { ...fanout, count: 2 } },
+    { operationId: "count", fanout: { ...fanout, count: 33 } }, { operationId: "targets", fanout: { ...fanout, count: 2 } },
     { operationId: "secret", fanout: { ...fanout, targets: ["api_key=private"] } },
   ]) {
     assert.equal(planTool.inputSchema.safeParse(input).success, false);
@@ -740,7 +740,8 @@ test("tools reject malformed input, secrets, invalid CAS and unavailable hosts w
   for (const input of [
     { action: "claim", taskId: "t", operationId: "claim" }, { action: "update", expectedVersion: 1, taskId: "t" },
     { action: "resolve", operationId: "resolve", expectedVersion: 1, resolution: "accept_contract" },
-    { action: "read", limit: 257 }, { action: "read", extra: true }, { action: "read", limit: -1 },
+    { action: "read", beforeRevision: 0 }, { action: "read", beforeRevision: 2, sinceRevision: 0 },
+    { action: "events", beforeRevision: 1 }, { action: "read", limit: 257 }, { action: "read", extra: true }, { action: "read", limit: -1 },
     { action: "reset_corrupted" }, { action: "post", messageKind: "mention", operationId: "a", expectedVersion: 1, body: "test" },
     { action: "post", messageKind: "finding", operationId: "b", expectedVersion: 1, body: "token=private" },
     { action: "post", messageKind: "contract", operationId: "c", expectedVersion: 1, contractKey: "x", contractValue: "sk-private" },

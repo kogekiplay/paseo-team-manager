@@ -127,6 +127,98 @@ function fixture(size = 2) {
   return { bell, deps, root, members, key, cursor, host, advance, timers, sent, events, capacity, intent, append };
 }
 
+test("capacity deferral leaves the intent available without charging a wake or pending slot", async () => {
+  const f = fixture();
+  f.root.canAdmitWake = () => false;
+  f.intent();
+  await f.bell.flush("root", "w1");
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.bell.getPendingWakeupAgentIds("root").size, 0);
+  assert.equal(f.root.pendingNotifications?.length, 1);
+  assert.equal(f.root.wakeAttempts?.length ?? 0, 0);
+  f.root.canAdmitWake = () => true;
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.root.pendingNotifications?.length, 0);
+  assert.equal(f.root.wakeAttempts?.length, 1);
+  f.bell.dispose();
+});
+
+async function freezeBeforeSend() {
+  const f = fixture();
+  const commit = f.deps.commitRootPatch;
+  f.deps.commitRootPatch = async (id, patch) => {
+    const result = await commit(id, patch);
+    if (f.cursor().inFlightMessageId) f.bell.dispose();
+    return result;
+  };
+  const seq = f.intent();
+  await f.bell.flush("root", "w1");
+  const frozen = f.cursor().inFlightMessageId;
+  assert.ok(frozen);
+  assert.equal(f.sent.length, 0);
+  f.deps.commitRootPatch = commit;
+  await f.advance(limits.minRecipientIntervalMs);
+  return { f, seq, frozen };
+}
+
+test("restart after freezing and before send requires capacity unless the queue already accepted the ID", async () => {
+  for (const accepted of [false, true]) {
+    const { f, seq, frozen } = await freezeBeforeSend();
+    f.root.canAdmitWake = () => false;
+    if (accepted) f.host.queue.items = [{ id: frozen }];
+    const restarted = new SwarmDoorbell(f.deps);
+    await restarted.flush("root", "w1");
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.root.wakeAttempts?.length, 1);
+    if (!accepted) {
+      assert.equal(f.cursor().inFlightMessageId, frozen);
+      assert.equal(restarted.getPendingWakeupAgentIds("root").size, 0);
+      f.root.canAdmitWake = () => true;
+      await f.advance(limits.minRecipientIntervalMs);
+      assert.deepEqual(f.sent.map(item => item.messageId), [frozen]);
+    }
+    assert.equal(f.cursor().inFlightMessageId, null);
+    assert.equal(f.cursor().lastNudgedSeq, seq);
+    assert.equal(f.root.pendingNotifications?.length, 0);
+    restarted.dispose();
+  }
+});
+
+test("recovery rechecks capacity after the second host inspection and still settles a late queue receipt", async () => {
+  for (const mode of ["full", "full-without-cache", "accepted"]) {
+    const { f, seq, frozen } = await freezeBeforeSend();
+    f.root.canAdmitWake = () => true;
+    let inspections = 0;
+    if (mode !== "full-without-cache") f.deps.currentRootState = () => ({ ...f.root, canAdmitWake: () => inspections < 2 });
+    f.deps.inspectAgentState = async () => {
+      if (++inspections === 2) {
+        if (mode === "full-without-cache") f.root.canAdmitWake = () => false;
+        if (mode === "accepted") f.host.queue.items = [{ id: frozen }];
+      }
+      return f.host;
+    };
+    const restarted = new SwarmDoorbell(f.deps);
+    await restarted.flush("root", "w1");
+    assert.equal(inspections, 2);
+    assert.equal(f.sent.length, 0, mode);
+    assert.equal(f.root.wakeAttempts?.length, 1);
+    if (mode !== "accepted") {
+      assert.equal(f.cursor().inFlightMessageId, frozen);
+      assert.equal(f.root.pendingNotifications?.length, 1);
+      assert.equal(restarted.getPendingWakeupAgentIds("root").size, 0);
+      f.root.canAdmitWake = () => true;
+      f.deps.currentRootState = () => f.root;
+      await f.advance(limits.minRecipientIntervalMs);
+      assert.deepEqual(f.sent.map(item => item.messageId), [frozen]);
+    }
+    assert.equal(f.cursor().inFlightMessageId, null);
+    assert.equal(f.cursor().lastNudgedSeq, seq);
+    assert.equal(f.root.pendingNotifications?.length, 0);
+    restarted.dispose();
+  }
+});
+
 test("500 ms coalescence, pending capacity, private text projection and independent read receipts", async () => {
   const f = fixture();
   f.intent("w1", "w0", "password=example /Users/private");
@@ -387,11 +479,17 @@ test("recipient, sender mention and per-run budgets apply across different pairs
     await g.bell.flush("root", "w" + i);
   }
   assert.equal(g.sent.length, limits.senderMentionsPerMinute);
-  const h = fixture(10);
+  const root = fixture(33);
+  for (let i = 0; i < 33; i++) {
+    root.intent("w" + i, "root");
+    await root.bell.flush("root", "w" + i);
+  }
+  assert.equal(root.sent.length, limits.rootSenderMentionsPerMinute);
+  const h = fixture(18);
   for (let i = 0; i < 4; i++) {
-    for (let j = 0; j < 9; j++) {
+    for (let j = 0; j < 17; j++) {
       const target = "w" + j;
-      h.intent(target, "w" + ((j + i + 1) % 10), undefined, "contract");
+      h.intent(target, "w" + ((j + i + 1) % 18), undefined, "contract");
       await h.bell.flush("root", target);
     }
     await h.advance(8000);
@@ -760,7 +858,7 @@ test("a revoked ambiguous freeze with unreadable queue settles within three prob
   restored.dispose();
 });
 
-test("a 131051 byte private snapshot fits the freeze after pruning acknowledged intents", async () => {
+test("a 524267 byte private snapshot fits the freeze after pruning acknowledged intents", async () => {
   const f = fixture();
   f.intent();
   const spare = f.key("root");
@@ -769,12 +867,12 @@ test("a 131051 byte private snapshot fits the freeze after pruning acknowledged 
   const duplicate = { fromSeq: 1, throughSeq: 1, deliveryKey: spare, wakeReason: "mention" as const };
   const size = () => Buffer.byteLength(JSON.stringify({ pendingNotifications: pending, deliveryState: f.root.deliveryState }));
   const bytes = Buffer.byteLength(JSON.stringify(duplicate)) + 1;
-  const remaining = 131051 - size() - 2 * bytes;
+  const remaining = 524267 - size() - 2 * bytes;
   pending.push(...Array.from({ length: Math.floor(remaining / bytes) }, () => duplicate));
   pending.push(duplicate);
-  const extra = 131051 - size() - bytes - ',"actorAgentId":""'.length;
+  const extra = 524267 - size() - bytes - ',"actorAgentId":""'.length;
   pending.push({ ...duplicate, actorAgentId: "x".repeat(extra) });
-  assert.equal(size(), 131051);
+  assert.equal(size(), 524267);
   SwarmRuntimePrivateStateSchema.parse({ pendingNotifications: pending, deliveryState: f.root.deliveryState });
   await f.bell.flush("root", "w1");
   assert.equal(f.sent.length, 1);

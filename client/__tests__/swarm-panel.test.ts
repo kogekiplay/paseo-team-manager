@@ -4407,7 +4407,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
 
     assert.match(
       teamPanelSrc,
-      /deriveSwarmBannerView\(rawSwarmSource,\s*swarmNowMs,\s*\{\s*enforceSwarmDispatch:\s*scopedState\?\.swarmEnforceDispatch,\s*\}\)/,
+      /deriveSwarmBannerView\(rawSwarmSource,\s*swarmNowMs,\s*\{\s*enforceSwarmDispatch:\s*scopedState\?\.swarmEnforceDispatch,\s*dispatchStyle:\s*scopedState\?\.swarmDispatchStyle,\s*\}\)/,
     );
     assert.match(teamPanelSrc, /settings\.swarm\.enforceSwarmDispatchLabel/);
     assert.match(teamPanelSrc, /settings\.swarm\.enforceSwarmDispatchHint/);
@@ -4415,6 +4415,149 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     assert.match(
       teamPanelSrc,
       /handlePatchSwarmMode\(\{\s*enforceSwarmDispatch:\s*nextValue,?\s*\}\)/,
+    );
+  });
+
+  it("v0.21.0 Wave 2B: wires dispatchStyle into TeamPanel active status subtitle and keeps confirmed settings precedence over stale workspace snapshot", () => {
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+
+    assert.equal(teamPanelSrc.includes("setInterval"), false);
+    assert.match(teamPanelSrc, /dispatchStyle:\s*scopedState\?\.swarmDispatchStyle/);
+    assert.match(teamPanelSrc, /resolveSwarmDispatchStyleLabelKey\(swarmBanner\.dispatchStyle\)/);
+    assert.match(
+      teamPanelSrc,
+      /formatSwarmStrategyWithDispatchStyle\(\s*swarmStrategyLabel,\s*swarmDispatchStyleLabel,\s*\)/,
+    );
+    assert.match(teamPanelSrc, /strategy:\s*swarmStrategyWithStyleLabel/);
+
+    const nowMs = 1_770_000_000_000;
+    const staleWorkspaceSummary = {
+      enabled: true,
+      active: true,
+      expired: false,
+      providers: [] as string[],
+      providerPolicy: "filter" as const,
+      maxDepth: 2 as const,
+      concurrencyMode: "target" as const,
+      multiplier: 4,
+      targetConcurrency: 128,
+      durationHours: 6 as const,
+      activatedAt: nowMs - 60_000,
+      expiresAt: nowMs + 6 * 3_600_000 - 60_000,
+      remainingMs: 6 * 3_600_000 - 60_000,
+    };
+
+    // Unconfirmed settings: uses workspace snapshot's top-level swarmDispatchStyle (or balanced if legacy server omitted it)
+    const legacySource = settingsLayoutModelModule.resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: staleWorkspaceSummary,
+      confirmedSwarmMode: undefined,
+      fallbackSwarmMode: undefined,
+      nowMs,
+    });
+    assert.equal(
+      settingsLayoutModelModule.deriveSwarmBannerView(legacySource, nowMs, {
+        dispatchStyle: undefined,
+      }).dispatchStyle,
+      "balanced",
+    );
+    assert.equal(
+      settingsLayoutModelModule.deriveSwarmBannerView(legacySource, nowMs, {
+        dispatchStyle: "aggressive",
+      }).dispatchStyle,
+      "aggressive",
+    );
+
+    // Confirmed settings: local aggressive preference overrides stale balanced workspace snapshot
+    const confirmedAggressive = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      concurrencyMode: "target",
+      targetConcurrency: 128,
+      dispatchStyle: "aggressive",
+      nowMs,
+    });
+    const confirmedSource = settingsLayoutModelModule.resolveEffectivePanelSwarmSource({
+      scopedSwarmMode: staleWorkspaceSummary,
+      confirmedSwarmMode: confirmedAggressive,
+      fallbackSwarmMode: confirmedAggressive,
+      nowMs,
+    });
+    const banner = settingsLayoutModelModule.deriveSwarmBannerView(
+      confirmedSource,
+      nowMs + 10_000,
+      { dispatchStyle: "balanced" },
+    );
+    assert.equal(banner.dispatchStyle, "aggressive");
+  });
+
+  it("v0.21.0 Fix Wave 3B P2-1: TeamPanel treats confirmed defaults (swarmMode=undefined) as Off instead of falling back to stale manual high fan-out workspace snapshot", () => {
+    const teamPanelSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "team-panel.tsx"),
+      "utf8",
+    );
+
+    assert.match(
+      teamPanelSrc,
+      /resolveEffectivePanelSwarmSource\(\{[\s\S]*?confirmedSwarmMode:\s*settingsConfirmed[\s\S]*?hasConfirmedSettings:\s*settingsConfirmed/,
+    );
+    assert.match(
+      teamPanelSrc,
+      /shouldSubscribeSwarmUpdates\(\{[\s\S]*?confirmedSwarmMode:\s*settingsConfirmed[\s\S]*?hasConfirmedSettings:\s*settingsConfirmed/,
+    );
+
+    const nowMs = 1_770_000_000_000;
+    const staleManualHighFanOutSnapshot = {
+      enabled: true,
+      active: true,
+      expired: false,
+      providers: [] as string[],
+      providerPolicy: "filter" as const,
+      maxDepth: 2 as const,
+      concurrencyMode: "target" as const,
+      multiplier: 4,
+      targetConcurrency: 128,
+      durationHours: null,
+      fixedExpiresAt: null,
+      activatedAt: nowMs - 60_000,
+      expiresAt: null,
+      remainingMs: null,
+    };
+
+    const restoredDefaultSource =
+      settingsLayoutModelModule.resolveEffectivePanelSwarmSource({
+        scopedSwarmMode: staleManualHighFanOutSnapshot,
+        confirmedSwarmMode: undefined,
+        hasConfirmedSettings: true,
+        fallbackSwarmMode: undefined,
+        nowMs,
+      });
+    const restoredBanner = settingsLayoutModelModule.deriveSwarmBannerView(
+      restoredDefaultSource,
+      nowMs,
+      {
+        enforceSwarmDispatch: false,
+        dispatchStyle: "aggressive",
+      },
+    );
+    assert.equal(restoredBanner.active, false);
+    assert.equal(restoredBanner.enabled, false);
+    assert.equal(restoredBanner.dispatchStyle, "balanced");
+    assert.equal(restoredBanner.enforceSwarmDispatch, true);
+    assert.equal(
+      settingsLayoutModelModule.shouldSubscribeSwarmUpdates({
+        enabled: true,
+        swarmActive: true,
+        boardStatus: null,
+        isPanelVisible: true,
+        workspaceId: "ws-restore-defaults",
+        confirmedGlobalEnabled: true,
+        confirmedSwarmMode: undefined,
+        hasConfirmedSettings: true,
+        nowMs,
+      }),
+      false,
     );
   });
 });

@@ -67,7 +67,7 @@ test("Commander appends one bounded collaboration line for each dispatch policy 
   ] as const) {
     for (const [maxDepth, suffix] of [
       [1, "仅指挥直属派发，禁Lead再派发。"],
-      [2, "开启allowLeadSpawn后Lead直派≤3个Helper，两级共享Root总池。"],
+      [2, "开启allowLeadSpawn后Lead直派≤8个Helper，两级共享Root总池。"],
     ] as const) {
       const swarmMode = resolveSwarmModeState({ ...opened, maxDepth, enforceSwarmDispatch }, nowMs);
       const banner = formatSwarmModeInstructions(swarmMode);
@@ -131,9 +131,9 @@ function activeBackend(context: Omit<SwarmContext, "active">, lineBudget: number
 
 test("an authorized Lead ends its dispatch turn before waiting for all Helper callbacks and submitting the parent", () => {
   const lead = activeBackend({ roleKind: "lead", maxDepth: 2, allowLeadSpawn: true }, 62);
-  assert.match(lead, /直派≤3个Helper.*先结束本轮等回调.*收齐后再汇总并提交父任务.*免回执/);
+  assert.match(lead, /直派≤8个Helper.*先结束本轮等回调.*收齐后再汇总并提交父任务.*免回执/);
   assert.doesNotMatch(lead, /等其收尾后汇报并结束本轮/);
-  assert.match(lead, /team_swarm_board同步任务\/契约.*优先team_swarm_plan.*直派勿重复创建或订阅。$/);
+  assert.match(lead, /team_swarm_board同步任务\/契约.*用team_swarm_plan.*直派勿重复创建或订阅。$/);
 });
 
 test("workers and Leads without both depth and permission can only report progress, contracts and blockers", () => {

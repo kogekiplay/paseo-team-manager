@@ -3,10 +3,12 @@ import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { detectSensitiveSwarmSecret, type SwarmTask, type SwarmRunStatus } from "../shared/swarm-board.ts";
-import { MAX_SWARM_PLAN_BATCH, normalizeSwarmWritePath, swarmWritePathsConflict, type SwarmPathType } from "../shared/swarm-plan.ts";
+import { normalizeSwarmWritePath, swarmWritePathsConflict, type SwarmPathType } from "../shared/swarm-plan.ts";
 import type { SwarmReservationLedger } from "../shared/swarm-capacity.ts";
 import type { SwarmDispatchJob } from "../shared/swarm-runtime-state.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
+
+export const MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS = 12;
 
 export interface SwarmFileClaim {
   workspaceId: string;
@@ -65,7 +67,7 @@ export interface WorkspaceClaimRoot {
     generation?: number;
     status: SwarmRunStatus;
     tasks: readonly ClaimTask[];
-    fileClaims?: readonly SwarmFileClaim[];
+    fileClaims?: readonly Omit<SwarmFileClaim, "claimedAtMs" | "revision">[];
     returnedWorktrees?: readonly { taskId: string; attempt: number; ownerAgentId: string; workspaceId?: string }[];
   };
 }
@@ -75,7 +77,14 @@ export function projectWorkspaceClaimRoot(root: WorkspaceClaimRoot): WorkspaceCl
   const { serverId, rootCommanderId, workspaceId, board } = root;
   const current = (item: { rootCommanderId: string; runId: string; generation: number }) =>
     item.rootCommanderId === rootCommanderId && item.runId === board.runId && item.generation === board.generation;
-  const tasks = board.tasks.map(task => {
+  const tasks = board.tasks.map(source => {
+    // Never include task versions, progress or handoff text in the claim identity.
+    const { taskId, roleId, ownerAgentId, attempt, status, writePaths, parentTaskId, isolation,
+      allowLeadSpawn, awaitingRedispatch, exclusiveWorkspace: exclusive } = source;
+    const task: ClaimTask = {
+      taskId, roleId, ownerAgentId, workspaceId: source.workspaceId, attempt, status, writePaths,
+      parentTaskId, isolation, allowLeadSpawn, awaitingRedispatch, exclusiveWorkspace: exclusive,
+    };
     if (task.awaitingRedispatch) return { ...task, workspaceId: null, writePaths: [] };
     const tickets = root.reservations?.filter(item => current(item) && item.taskId === task.taskId &&
       (item.taskAttempt ?? 1) === task.attempt && (item.status === "bound" || item.status === "reserved")) ?? [];
@@ -95,9 +104,17 @@ export function projectWorkspaceClaimRoot(root: WorkspaceClaimRoot): WorkspaceCl
       jobs.some(job => job.phase !== "started") || (task.status !== "done" && task.status !== "failed");
     return target ? { ...task, workspaceId: target, exclusiveWorkspace } : { ...task, workspaceId: null, writePaths: [] };
   });
-  return { serverId, rootCommanderId, workspaceId, corrupted: root.corrupted, board: {
-    status: board.status, tasks, fileClaims: board.fileClaims, returnedWorktrees: board.returnedWorktrees,
+  const fileClaims = board.fileClaims?.map(({ workspaceId, path, taskId, attempt, ownerAgentId, roleId }) =>
+    ({ workspaceId, path, taskId, attempt, ownerAgentId, roleId }));
+  const returnedWorktrees = board.returnedWorktrees?.map(({ taskId, attempt, ownerAgentId, workspaceId }) =>
+    ({ taskId, attempt, ownerAgentId, workspaceId }));
+  return { serverId, rootCommanderId, workspaceId, ...(root.corrupted && { corrupted: true }), board: {
+    status: board.status === "completed" ? "completed" : "active", tasks, fileClaims, returnedWorktrees,
   } };
+}
+
+export function workspaceClaimDigest(root: WorkspaceClaimRoot) {
+  return createHash("sha256").update(JSON.stringify(projectWorkspaceClaimRoot(root))).digest("hex");
 }
 
 export function workspaceClaimIds(root: WorkspaceClaimRoot): string[] {
@@ -113,7 +130,7 @@ export function workspaceClaimIds(root: WorkspaceClaimRoot): string[] {
 }
 type Workspace = NonNullable<Awaited<ReturnType<ReturnType<HostPaseoApi["workspaces"]["ref"]>["refresh"]>>>;
 export interface WorkspaceClaimPorts {
-  loadRoots(serverId: string): Promise<{ complete: boolean; roots: readonly WorkspaceClaimRoot[]; version?: string }>;
+  loadRoots(serverId: string): Promise<{ complete: boolean; roots: readonly WorkspaceClaimRoot[]; version?: string; rootDigests?: ReadonlyMap<string, string> }>;
   resolveWorkspace(serverId: string, workspaceId: string): Promise<Pick<Workspace, "id" | "workspaceDirectory"> | null>;
   caseInsensitive?: boolean;
 }
@@ -126,7 +143,12 @@ export interface WorkspaceClaimScope {
 type ClaimFailure =
   | { ok: false; code: "CLAIM_INDEX_UNAVAILABLE" | "INVALID_CLAIM_PATH" }
   | { ok: false; code: "FILE_CLAIM_CONFLICT"; conflicts: SwarmFileConflict[] };
-type Published = { ok: boolean; committedOnDisk?: boolean };
+const localPublication = Symbol("localPublication");
+type Published = {
+  ok: boolean;
+  committedOnDisk?: boolean;
+  [localPublication]?: { serverId: string; rootCommanderId: string; digest: string | undefined };
+};
 export interface WorkspaceClaimLease {
   /** Private input for the board's conflict check. Only SwarmFileConflict may leave this transaction. */
   claimContext(workspaceId: string): SwarmClaimContext;
@@ -160,7 +182,60 @@ interface Entry {
   ownerAgentId: string | null;
   attempt: number;
 }
-type Index = Map<string, Entry[]> & { version?: string; superseded?: boolean };
+class Index extends Map<string, Entry[]> {
+  readonly version?: string;
+  readonly hasRootDigests: boolean;
+  readonly recoveredAtEpoch: number;
+
+  constructor(snapshot: Awaited<ReturnType<WorkspaceClaimPorts["loadRoots"]>>, epoch: number) {
+    super();
+    this.version = snapshot.version;
+    this.hasRootDigests = snapshot.rootDigests !== undefined;
+    this.recoveredAtEpoch = epoch;
+  }
+}
+
+// A failed scan discards the physical index, never the last verified holders or
+// the record of a local rename in progress. This includes Roots cold to SwarmStore.
+class ServerClaims {
+  readonly trustedRootDigests = new Map<string, string>();
+  readonly publishing = new Map<string, Promise<void>>();
+  localWriteEpoch = 0;
+  pending?: Promise<Index>;
+  current?: Index;
+
+  invalidate(pending: Promise<Index>) {
+    if (this.pending !== pending) return;
+    this.pending = undefined;
+    this.current = undefined;
+  }
+
+  publish(rootId: string, digest: string | undefined, entries: Entry[]) {
+    if (entries.length) this.current?.set(rootId, entries);
+    else this.current?.delete(rootId);
+    this.trust(rootId, digest);
+  }
+
+  trust(rootId: string, digest: string | undefined) {
+    if (digest) this.trustedRootDigests.set(rootId, digest);
+    else this.trustedRootDigests.delete(rootId);
+  }
+}
+
+function retainedDigest(root: WorkspaceClaimRoot) {
+  return root.board.status === "completed" && !root.board.returnedWorktrees?.length
+    ? undefined : workspaceClaimDigest(root);
+}
+
+// Only the snapshot published by this process can advance trust after a failed
+// rollback. Keep that evidence private to the result, outside the tool response.
+export function committedWriteFailure(root: WorkspaceClaimRoot) {
+  const result = { ok: false, code: "WRITE_FAILED", committedOnDisk: true } as const;
+  return Object.defineProperty(result, localPublication, {
+    value: { serverId: root.serverId, rootCommanderId: root.rootCommanderId, digest: retainedDigest(root) },
+  });
+}
+
 const retryAcquisition = Symbol("retryAcquisition");
 
 function commonPaths(left: Entry, right: Entry) {
@@ -312,12 +387,21 @@ function findConflicts(
 
 export class WorkspaceClaimCoordinator {
   private readonly ports: WorkspaceClaimPorts;
-  private readonly indexes = new Map<string, Promise<Index>>();
+  private readonly servers = new Map<string, ServerClaims>();
   private readonly gates = new Map<string, { done: Promise<void>; location?: Location }>();
   private readonly lock = new AsyncLocalStorage<{ active: boolean }>();
 
   constructor(ports: WorkspaceClaimPorts) {
     this.ports = ports;
+  }
+
+  private serverClaims(serverId: string) {
+    let claims = this.servers.get(serverId);
+    if (!claims) {
+      claims = new ServerClaims();
+      this.servers.set(serverId, claims);
+    }
+    return claims;
   }
 
   isWorkspaceLockHeld() {
@@ -411,25 +495,106 @@ export class WorkspaceClaimCoordinator {
     return result;
   }
 
-  private async recover(serverId: string) {
-    // An uncertain disk rollback invalidates the host index. Wait for disjoint in-flight
-    // publications to finish before taking the next disk snapshot.
+  private async recover(serverId: string, claims: ServerClaims) {
+    // A disjoint lease may still be settling after another lease invalidated the index.
     const outstanding = [...this.gates].filter(([key]) => JSON.parse(key)[0] === serverId);
     await Promise.all(outstanding.map(([, gate]) => gate.done));
-    const snapshot = await this.ports.loadRoots(serverId);
-    if (!snapshot.complete) throw new Error("INCOMPLETE_INDEX");
-    const index: Index = new Map();
-    index.version = snapshot.version;
-    const locations = new Map<string, Location>();
-    for (const root of snapshot.roots) {
-      if (root.serverId !== serverId || index.has(root.rootCommanderId)) throw new Error("INVALID_ROOT");
-      const entries = await this.entries(root, locations, true);
-      if (findConflicts(entries, index, root.rootCommanderId, this.ports.caseInsensitive, true).length) {
-        throw new Error("AMBIGUOUS_INDEX");
+    for (let attempt = 0; attempt < MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS; attempt++) {
+      if (claims.publishing.size) {
+        await Promise.all(claims.publishing.values());
+        if (claims.publishing.size) continue;
       }
-      if (entries.length) index.set(root.rootCommanderId, entries);
+      const epoch = claims.localWriteEpoch;
+      const snapshot = await this.ports.loadRoots(serverId);
+      if (claims.localWriteEpoch !== epoch) continue;
+      if (!snapshot.complete) throw new Error("INCOMPLETE_INDEX");
+      const index = new Index(snapshot, epoch);
+      const digests = new Map<string, string>();
+      for (const root of snapshot.roots) {
+        if (root.serverId !== serverId || digests.has(root.rootCommanderId)) throw new Error("INVALID_ROOT");
+        digests.set(root.rootCommanderId, workspaceClaimDigest(root));
+      }
+      for (const [id, trusted] of claims.trustedRootDigests) {
+        if (digests.get(id) !== trusted) throw new Error("STALE_INDEX");
+      }
+      const locations = new Map<string, Location>();
+      for (const root of snapshot.roots) {
+        const entries = await this.entries(root, locations, true);
+        if (findConflicts(entries, index, root.rootCommanderId, this.ports.caseInsensitive, true).length) {
+          throw new Error("AMBIGUOUS_INDEX");
+        }
+        if (entries.length) index.set(root.rootCommanderId, entries);
+      }
+      // Workspace resolution also yields. Publish only a complete, stable recovery.
+      if (claims.localWriteEpoch !== epoch) continue;
+      for (const [id, digest] of digests) claims.trustedRootDigests.set(id, digest);
+      claims.current = index;
+      return index;
     }
-    return index;
+    throw new Error("INCOMPLETE_INDEX");
+  }
+
+  // Track the entire marker/rename window, even before the first index exists.
+  // Waiting for the index here would deadlock a recovery waiting for the write.
+  trackLocalWrite(previous: WorkspaceClaimRoot | undefined, next: WorkspaceClaimRoot) {
+    const { serverId, rootCommanderId } = next;
+    const claims = this.serverClaims(serverId);
+    claims.localWriteEpoch++;
+    const previousWrite = claims.publishing.get(rootCommanderId);
+    // A lease publishes its own entries and digest on successful commit.
+    if (previousWrite && this.isWorkspaceLockHeld()) return;
+    const prior = previous && !previous.corrupted ? retainedDigest(previous) : undefined;
+    const digest = retainedDigest(next);
+    if (prior === digest && !previous?.corrupted) return;
+    let finish!: (committed: boolean) => void;
+    const written = new Promise<boolean>(resolve => { finish = resolve; });
+    const update = written.then(async committed => {
+      if (previousWrite) await previousWrite;
+      if (!committed) return;
+      // A successful reset of a quarantined Root explicitly retires its old claims.
+      if (!previous?.corrupted && claims.trustedRootDigests.get(rootCommanderId) !== prior) return;
+      if (!claims.current) {
+        claims.publish(rootCommanderId, digest, []);
+        return;
+      }
+      // Store-only writes can shrink the physical footprint. Only a lease may grow it.
+      const held = claims.current.get(rootCommanderId) ?? [];
+      const locations = new Map(held.map(entry => [entry.workspaceId, entry.location]));
+      const entries = await this.entries(next, locations, false);
+      if (!entries.every(entry => held.some(old => old.key === entry.key && old.path === entry.path &&
+        old.taskId === entry.taskId && old.attempt === entry.attempt && old.source === entry.source &&
+        old.exclusive === entry.exclusive))) return;
+      claims.publish(rootCommanderId, digest, entries);
+    }).catch(() => {
+      // Leave the previous digest in place. The next verification will fence the change.
+    }).finally(() => {
+      if (claims.publishing.get(rootCommanderId) === update) claims.publishing.delete(rootCommanderId);
+    });
+    claims.publishing.set(rootCommanderId, update);
+    return finish;
+  }
+
+  private async verify(serverId: string, claims: ServerClaims, index: Index) {
+    if (!index.version && !index.hasRootDigests) return;
+    // A disjoint local publication can straddle readdir/read/rename. Only compare
+    // a stable scan, never adopt another Root's digest from an untrusted scan.
+    for (;;) {
+      if (claims.publishing.size) {
+        await Promise.all(claims.publishing.values());
+        continue;
+      }
+      const epoch = claims.localWriteEpoch;
+      const check = await this.ports.loadRoots(serverId);
+      if (claims.localWriteEpoch !== epoch) continue;
+      if (!check.complete || (index.version && !check.version) || (index.hasRootDigests && !check.rootDigests)) {
+        throw new Error("INCOMPLETE_INDEX");
+      }
+      const digests = check.rootDigests ?? new Map(check.roots.map(root => [root.rootCommanderId, workspaceClaimDigest(root)]));
+      if (digests.size !== check.roots.length || digests.size !== claims.trustedRootDigests.size ||
+          (epoch === index.recoveredAtEpoch && check.version !== index.version) ||
+          [...digests].some(([id, digest]) => claims.trustedRootDigests.get(id) !== digest)) throw new Error("STALE_INDEX");
+      return;
+    }
   }
 
   // Queue the entire sorted set synchronously. No transaction waits while holding a subset.
@@ -460,7 +625,7 @@ export class WorkspaceClaimCoordinator {
     Promise<T | ClaimFailure> {
     // A sibling may publish while we wait for its gates. Only repeat discovery
     // before the caller's operation has started, always outside those gates.
-    for (let attempt = 0; attempt < MAX_SWARM_PLAN_BATCH; attempt++) {
+    for (let attempt = 0; attempt < MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS; attempt++) {
       const result = await this.acquire(scope, operation);
       if (result !== retryAcquisition) return result;
     }
@@ -471,23 +636,14 @@ export class WorkspaceClaimCoordinator {
     Promise<T | ClaimFailure | typeof retryAcquisition> {
     const { serverId, rootCommanderId } = scope;
     if (!serverId || !rootCommanderId) return unavailable();
-    const pending = this.indexes.get(serverId) ?? this.recover(serverId);
-    this.indexes.set(serverId, pending);
+    const claims = this.serverClaims(serverId);
+    const pending = claims.pending ??= this.recover(serverId, claims);
     let index: Index;
     try {
       index = await pending;
-      if (index.version) {
-        // Validate every hot grant, even if no recovery or host restart occurred.
-        const checked = await this.ports.loadRoots(serverId);
-        if (!checked.complete) throw new Error("INCOMPLETE_INDEX");
-        if (checked.version !== index.version) {
-          if (this.indexes.get(serverId) === pending) this.indexes.delete(serverId);
-          index.superseded = true;
-          return retryAcquisition;
-        }
-      }
+      await this.verify(serverId, claims, index);
     } catch {
-      if (this.indexes.get(serverId) === pending) this.indexes.delete(serverId);
+      claims.invalidate(pending);
       return unavailable();
     }
     const locations = new Map<string, Location>();
@@ -500,9 +656,8 @@ export class WorkspaceClaimCoordinator {
     for (const entry of index.get(rootCommanderId) ?? []) keys.add(entry.key);
     keys.add(JSON.stringify([serverId, rootCommanderId]));
     return this.locked<T | ClaimFailure | typeof retryAcquisition>([...keys].sort(), locations, async () => {
-      if (index.superseded) return retryAcquisition;
-      if (this.indexes.get(serverId) !== pending
-          || index.get(rootCommanderId)?.some(entry => !keys.has(entry.key))) return unavailable();
+      if (claims.pending !== pending) return unavailable();
+      if (index.get(rootCommanderId)?.some(entry => !keys.has(entry.key))) return retryAcquisition;
       for (const entries of index.values()) {
         for (const entry of entries) {
           const current = locations.get(entry.workspaceId);
@@ -512,7 +667,7 @@ export class WorkspaceClaimCoordinator {
       let active = true;
       const claimContext = (workspaceId: string): SwarmClaimContext => {
         const location = locations.get(workspaceId);
-        const indexAvailable = active && !!location && this.indexes.get(serverId) === pending;
+        const indexAvailable = active && !!location && claims.pending === pending;
         const externalHolders = [];
         if (indexAvailable) {
           for (const [holder, entries] of index) {
@@ -548,14 +703,6 @@ export class WorkspaceClaimCoordinator {
           for (const held of index.values()) for (const entry of held) {
             if (entry.exclusive || [...locations.values()].some(target => related(target, entry.location))) check.add(entry.location);
           }
-          if (index.version) {
-            // loadRoots reads local snapshots only. No host call under the gates.
-            const check = await this.ports.loadRoots(serverId);
-            if (!check.complete || check.version !== index.version) {
-              if (this.indexes.get(serverId) === pending) this.indexes.delete(serverId);
-              return unavailable();
-            }
-          }
           for (const location of check) {
             if (await realpath(location.registeredPath) !== location.directory ||
                 await directoryKey(serverId, location.directory) !== location.key) return unavailable();
@@ -563,33 +710,43 @@ export class WorkspaceClaimCoordinator {
         } catch (error) {
           return error instanceof InvalidPath ? { ok: false, code: "INVALID_CLAIM_PATH" } as const : unavailable();
         }
-        if (this.indexes.get(serverId) !== pending) return unavailable();
+        try {
+          await this.verify(serverId, claims, index);
+        } catch {
+          claims.invalidate(pending);
+          return unavailable();
+        }
+        if (claims.pending !== pending) return unavailable();
         const previous = index.get(rootCommanderId) ?? [];
         const reducing = entries.length < previous.length && entries.every(entry => previous.some(old =>
           entry.key === old.key && entry.exclusive === old.exclusive && entry.path === old.path && entry.source === old.source &&
           entry.taskId === old.taskId && entry.attempt === old.attempt && entry.workspaceId === old.workspaceId));
         const conflicts = reducing ? [] : findConflicts(entries, index, rootCommanderId, this.ports.caseInsensitive);
         if (conflicts.length) return { ok: false, code: "FILE_CLAIM_CONFLICT", conflicts } as const;
-        let result: R;
+        const nextDigest = retainedDigest(candidate);
+        let release!: () => void;
+        const publication = new Promise<void>(resolve => { release = resolve; });
+        claims.publishing.set(rootCommanderId, publication);
+        claims.localWriteEpoch++;
         try {
-          result = await persist();
-        } catch (error) {
-          if (this.indexes.get(serverId) === pending) this.indexes.delete(serverId);
-          throw error;
-        }
-        if (result.ok) {
-          if (entries.length) index.set(rootCommanderId, entries);
-          else index.delete(rootCommanderId);
-          // Rebuild from the next verified disk generation. Never bless an unrelated
-          // Root's concurrent change by sampling a new version after publication.
-          if (index.version && this.indexes.get(serverId) === pending) {
-            index.superseded = true;
-            this.indexes.delete(serverId);
+          const result = await persist();
+          if (result.ok) {
+            claims.publish(rootCommanderId, nextDigest, entries);
+          } else if (result.committedOnDisk) {
+            const proof = result[localPublication];
+            if (proof?.serverId === serverId && proof.rootCommanderId === rootCommanderId) {
+              claims.trust(rootCommanderId, proof.digest);
+            }
+            claims.invalidate(pending);
           }
-        } else if (result.committedOnDisk && this.indexes.get(serverId) === pending) {
-          this.indexes.delete(serverId);
+          return result;
+        } catch (error) {
+          claims.invalidate(pending);
+          throw error;
+        } finally {
+          claims.publishing.delete(rootCommanderId);
+          release();
         }
-        return result;
       };
       try {
         return await operation({

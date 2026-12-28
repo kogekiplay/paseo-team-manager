@@ -366,6 +366,7 @@ export function applyAgentOpenBefore(
   drift: readonly DriftedSubagentPromptItem[] | {
     driftedSubagents: readonly DriftedSubagentPromptItem[];
     swarmMode: ResolvedSwarmModeState;
+    swarmCapacityKnown?: boolean;
   } = [],
   parentEffective?: EffectiveTeamConfig | null,
   desktopQaTool?: AgentToolDefinition | (() => AgentToolDefinition | undefined),
@@ -417,5 +418,6 @@ export function applyAgentOpenBefore(
   return attach("execute" in commanderTools ? [commanderTools] : commanderTools, () => buildCommanderPrompt({
     preset: effective.preset, cwd, workspaceId, resolvedMembers: resolved, sessionMemberOverrides: effective.sessionMemberOverrides, driftedSubagents,
     desktopQA, enableFreefallMcp: desktopQA.enabled, hostPlatform, swarmMode,
+    swarmCapacityKnown: "swarmMode" in drift ? drift.swarmCapacityKnown : undefined,
   }));
 }

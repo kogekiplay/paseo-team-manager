@@ -11,10 +11,12 @@ import {
   pickCatalogDefaultModel,
   resolvePresetMembers,
 } from "../../shared/catalog-defaults.ts";
-import type {
-  DesktopQaStatusOutput,
-  ProviderCatalogEntry,
-  WorkspaceTeamAgent,
+import {
+  previewCommanderPromptOutputSchema,
+  workspaceTeamStateOutputSchema,
+  type DesktopQaStatusOutput,
+  type ProviderCatalogEntry,
+  type WorkspaceTeamAgent,
 } from "../../shared/contracts.ts";
 import * as desktopQaSettingsShared from "../../shared/desktop-qa-settings.ts";
 import {
@@ -55,9 +57,11 @@ import {
   DEFAULT_SETTINGS_TAB,
   deriveSessionModeSegment,
   deriveSessionTitlePanelView,
+  deriveSwarmBannerView,
   getCompactMemberPoolSummary,
   listConfirmedRightSideSwarmDashboardRootIds,
   openSwarmDashboardForRootTarget,
+  resolveEffectivePanelSwarmSource,
   SwarmDashboardOpenError,
   shouldCommitSwarmPillTargetResolution,
   shouldFetchDesktopQaStatus,
@@ -5759,5 +5763,116 @@ describe("v0.16.0 Wave 11 overview & UI synchronization", () => {
     );
     assert.notEqual(sigBase, sigTilde);
     registry.clear();
+  });
+
+  it("v0.21.0 Wave 2B: handles top-level swarmDispatchStyle wire compatibility (present & legacy omitted) and confirmed settings priority", async () => {
+    const { buildSwarmModeTogglePatch, resolveSwarmModeState, toSwarmModeSummary } =
+      await import("../../shared/swarm-mode.ts");
+
+    const nowMs = 1_771_000_000_000;
+    const activeSwarm = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      concurrencyMode: "target",
+      targetConcurrency: 128,
+      dispatchStyle: "aggressive",
+      nowMs,
+    });
+    const summary = toSwarmModeSummary(resolveSwarmModeState(activeSwarm, nowMs));
+    const baseWorkspaceState = {
+      workspaceId: "ws-v021",
+      cwd: "/repo",
+      homeDir: "/Users/test",
+      effectiveEnabled: true,
+      decisionSource: "global-default" as const,
+      excludedByDirectory: null,
+      activePresetId: DEFAULT_TEAM_SETTINGS.defaultPresetId,
+      activePreset: DEFAULT_TEAM_SETTINGS.presets[0]!,
+      swarmMode: summary,
+      swarmEnforceDispatch: true,
+      sessionMemberOverrides: {},
+      resolvedMembers: [],
+      agents: [],
+    };
+
+    // 1. Legacy server omitting top-level swarmDispatchStyle parses cleanly and falls back to balanced
+    const legacyParsed = workspaceTeamStateOutputSchema.parse(baseWorkspaceState);
+    assert.equal(legacyParsed.swarmDispatchStyle, undefined);
+    const legacyBanner = deriveSwarmBannerView(
+      resolveEffectivePanelSwarmSource({
+        scopedSwarmMode: legacyParsed.swarmMode,
+        confirmedSwarmMode: undefined,
+        fallbackSwarmMode: undefined,
+        nowMs,
+      }),
+      nowMs,
+      {
+        enforceSwarmDispatch: legacyParsed.swarmEnforceDispatch,
+        dispatchStyle: legacyParsed.swarmDispatchStyle,
+      },
+    );
+    assert.equal(legacyBanner.dispatchStyle, "balanced");
+
+    // 2. New server returning top-level swarmDispatchStyle="aggressive" flows into TeamPanel banner
+    const aggressiveParsed = workspaceTeamStateOutputSchema.parse({
+      ...baseWorkspaceState,
+      swarmDispatchStyle: "aggressive",
+    });
+    assert.equal(aggressiveParsed.swarmDispatchStyle, "aggressive");
+    const remoteBanner = deriveSwarmBannerView(
+      resolveEffectivePanelSwarmSource({
+        scopedSwarmMode: aggressiveParsed.swarmMode,
+        confirmedSwarmMode: undefined,
+        fallbackSwarmMode: undefined,
+        nowMs,
+      }),
+      nowMs,
+      {
+        enforceSwarmDispatch: aggressiveParsed.swarmEnforceDispatch,
+        dispatchStyle: aggressiveParsed.swarmDispatchStyle,
+      },
+    );
+    assert.equal(remoteBanner.dispatchStyle, "aggressive");
+
+    // 3. Locally confirmed balanced settings override stale aggressive workspace snapshot
+    const confirmedBalanced = buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: 6,
+      concurrencyMode: "target",
+      targetConcurrency: 128,
+      dispatchStyle: "balanced",
+      nowMs,
+    });
+    const confirmedBanner = deriveSwarmBannerView(
+      resolveEffectivePanelSwarmSource({
+        scopedSwarmMode: aggressiveParsed.swarmMode,
+        confirmedSwarmMode: confirmedBalanced,
+        fallbackSwarmMode: confirmedBalanced,
+        nowMs,
+      }),
+      nowMs,
+      {
+        enforceSwarmDispatch: aggressiveParsed.swarmEnforceDispatch,
+        dispatchStyle: aggressiveParsed.swarmDispatchStyle,
+      },
+    );
+    assert.equal(confirmedBanner.dispatchStyle, "balanced");
+
+    // 4. previewCommanderPromptOutputSchema accepts both omitted (legacy) and explicit swarmDispatchStyle
+    const previewLegacy = previewCommanderPromptOutputSchema.parse({
+      presetId: DEFAULT_TEAM_SETTINGS.defaultPresetId,
+      swarmMode: summary,
+      commanderPrompt: "ok",
+      rolePrompt: null,
+      resolvedMembers: [],
+    });
+    assert.equal(previewLegacy.swarmDispatchStyle, undefined);
+    const previewAggressive = previewCommanderPromptOutputSchema.parse({
+      presetId: DEFAULT_TEAM_SETTINGS.defaultPresetId,
+      swarmMode: summary,
+      swarmDispatchStyle: "aggressive",
+      commanderPrompt: "ok",
+      rolePrompt: null,
+      resolvedMembers: [],
+    });
+    assert.equal(previewAggressive.swarmDispatchStyle, "aggressive");
   });
 });

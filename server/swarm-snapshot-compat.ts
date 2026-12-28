@@ -1,9 +1,12 @@
 import { toUSVString } from "node:util";
 import { z } from "zod";
 import { MAX_SWARM_MESSAGES, MAX_SWARM_SNAPSHOT_BYTES, SwarmBoardSnapshotSchema } from "../shared/swarm-board.ts";
-import { SwarmReservationSchema } from "../shared/swarm-capacity.ts";
+import { resolveSwarmReservationDeadline, SwarmReservationSchema } from "../shared/swarm-capacity.ts";
 import { SwarmJournalSchema } from "../shared/swarm-events.ts";
-import { swarmRuntimePrivateFields, SwarmRuntimePrivateStateSchema, type SwarmRuntimePrivateState } from "../shared/swarm-runtime-state.ts";
+import {
+  swarmRuntimePrivateFields, SwarmRuntimePrivateStateSchema, type SwarmRuntimePrivateState,
+  V020_MAX_SWARM_PLAN_BATCH, V020_MAX_SWARM_RUNTIME_PRIVATE_BYTES, V020_MAX_SWARM_WAKE_ATTEMPTS,
+} from "../shared/swarm-runtime-state.ts";
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 
 const boardExtensions = ["briefMode", "brief", "fileClaims", "returnedWorktrees"];
@@ -51,6 +54,39 @@ export const SwarmRootSnapshotSchema = envelope.safeExtend({
 }).refine(root => SwarmRuntimePrivateStateSchema.safeParse(swarmPrivateFields(root)).success
   && root.dispatchJobs?.every(job => matchesSwarmRunScope(root.board, job)) !== false
   && root.manualBindings?.every(binding => matchesSwarmRunScope(root.board, binding)) !== false);
+
+export function hasUnsettledSwarmDispatch(root: SwarmRuntimePrivateState): boolean {
+  return !!root.dispatchJobs?.some(job => !["started", "cancelled", "failed", "manual"].includes(job.phase));
+}
+
+/** Offline compatibility check only. Never rewrite a live job or discard a receipt. */
+export function preflightSwarmRootV021ToV020(raw: unknown, nowMs = Date.now()) {
+  const issues: string[] = [];
+  try {
+    if (Buffer.byteLength(JSON.stringify(raw)) > MAX_SWARM_SNAPSHOT_BYTES) issues.push("SNAPSHOT_TOO_LARGE");
+    const parsed = SwarmRootSnapshotSchema.safeParse(raw);
+    if (!parsed.success) return { ok: false, issues: [...issues, "INVALID_SNAPSHOT"] };
+    const root = parsed.data;
+    if (Buffer.byteLength(JSON.stringify(swarmPrivateFields(root))) > V020_MAX_SWARM_RUNTIME_PRIVATE_BYTES) {
+      issues.push("PRIVATE_STATE_TOO_LARGE");
+    }
+    if ((root.wakeAttempts?.length ?? 0) > V020_MAX_SWARM_WAKE_ATTEMPTS) issues.push("TOO_MANY_WAKE_ATTEMPTS");
+    if (root.dispatchJobs?.some(job => job.stagedDeadlineMs !== undefined)) issues.push("STAGED_DEADLINE");
+    if (Object.values(root.deliveryState ?? {}).some(cursor => cursor.inFlightMessageId)) issues.push("UNSETTLED_DELIVERY");
+    if (hasUnsettledSwarmDispatch(root)) issues.push("UNSETTLED_DISPATCH");
+    if (root.reservations.some(ticket => ticket.status === "reserved" && !resolveSwarmReservationDeadline(ticket, nowMs).expired)) {
+      issues.push("UNSETTLED_RESERVATION");
+    }
+    const { operationReceipts, planOperationDigests } = root.board;
+    if (operationReceipts.some(receipt => (receipt.plan?.taskIds.length ?? 0) > V020_MAX_SWARM_PLAN_BATCH) ||
+        Object.values(planOperationDigests ?? {}).some(plan => plan.taskIds.length > V020_MAX_SWARM_PLAN_BATCH)) {
+      issues.push("PLAN_BATCH_TOO_LARGE");
+    }
+  } catch {
+    issues.push("INVALID_SNAPSHOT");
+  }
+  return { ok: !issues.length, issues };
+}
 
 // Freeze the old wire shape separately from the new writer. In particular, the
 // old message decoder required toAgentIds even when the list was empty.

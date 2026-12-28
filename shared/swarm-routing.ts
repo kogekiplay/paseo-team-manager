@@ -4,7 +4,7 @@ import {
 import type { SwarmReservationLedger } from "./swarm-capacity.ts";
 import { SwarmEventSchema, type SwarmEvent, type SwarmWakeReason } from "./swarm-events.ts";
 import { isSafeSwarmPublicId, sanitizeSwarmPublicSummary, swarmUtf8ByteLength } from "./swarm-plan.ts";
-import { swarmDeliveryKey } from "./swarm-runtime-state.ts";
+import { MAX_SWARM_WAKE_ATTEMPTS, swarmDeliveryKey } from "./swarm-runtime-state.ts";
 import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "./swarm-scope.ts";
 
 export const SWARM_DOORBELL_LIMITS = Object.freeze({
@@ -12,9 +12,10 @@ export const SWARM_DOORBELL_LIMITS = Object.freeze({
   minRecipientIntervalMs: 8_000,
   recipientPerMinute: 6,
   senderMentionsPerMinute: 8,
+  rootSenderMentionsPerMinute: 32,
   pairPerMinute: 3,
   rateWindowMs: 60_000,
-  runPerMinute: 32,
+  runPerMinute: MAX_SWARM_WAKE_ATTEMPTS,
   maxInlineEvents: 6,
   maxInlineBytes: 1_200,
   retryBackoffMs: Object.freeze([2_000, 10_000, 30_000] as const),
@@ -22,8 +23,8 @@ export const SWARM_DOORBELL_LIMITS = Object.freeze({
   circuitBreakerMs: 300_000,
   stallAfterMs: 180_000,
   maxStallReminders: 3,
-  memberFanout: 3,
-  rootFanout: 12,
+  memberFanout: 8,
+  rootFanout: 32,
 });
 
 export interface SwarmRoutingContext {

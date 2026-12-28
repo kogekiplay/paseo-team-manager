@@ -1854,7 +1854,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
     })) }],
   });
   const active = { ...configured, swarmMode: buildSwarmModeTogglePatch(undefined, true, {
-    durationHours: null, concurrencyMode: "target", targetConcurrency: 8,
+    durationHours: null, concurrencyMode: "target", targetConcurrency: 8, dispatchStyle: "aggressive",
   }) };
   // This fixture exercises the v0.18 six-label protocol on an existing active window.
   active.swarmMode.enforceSwarmDispatch = false;
@@ -1869,11 +1869,11 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const summaries = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSummary");
   const watchdog = t.mock.method(SwarmWatchdogScheduler.prototype, "notifyRootActivity");
   const cleared = t.mock.method(SwarmWatchdogScheduler.prototype, "clearAll");
-  const boot = () => {
+  const boot = (values = configured) => {
     const previous = process.env.PASEO_HOME;
     process.env.PASEO_HOME = directory;
     try {
-      const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values: configured }));
+      const fixture = createServerFixture(async () => ({ status: "ready", revision: "1", values }));
       return { ...fixture, dispose: contribute(fixture.context) };
     } finally {
       if (previous === undefined) delete process.env.PASEO_HOME;
@@ -1954,6 +1954,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   fixture.updateSettings({ status: "ready", revision: "2", values: active });
   const commander = await open(root);
   assert.deepEqual(names(commander), [board, plan]);
+  assert.match(commander!.appendSystemPrompt!.join(""), /高扇出.*每批≤32项/);
   assert.deepEqual(await open(ordinary), original);
   const invalid = make("invalid-manual", root.id, { ptm_swarm: "Z".repeat(22) });
   rows.push(invalid);
@@ -2011,7 +2012,10 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   await created.mock.calls[0].result;
   const leadOpen = await open(lead, "create");
   assert.deepEqual(names(leadOpen), [board, plan]);
-  assert.match(leadOpen!.appendSystemPrompt![0], /team_swarm_plan/);
+  const leadPrompt = leadOpen!.appendSystemPrompt![0];
+  assert.match(leadPrompt, /team_swarm_plan/);
+  assert.match(leadPrompt, /主动拆细.*直派≤8个Helper/);
+  assert.ok(leadPrompt.length <= 500, String(leadPrompt.length));
   const workerOpen = await open(worker, "create");
   assert.deepEqual(names(workerOpen), [board]);
   assert.match(workerOpen!.appendSystemPrompt![0], /team_swarm_board/);
@@ -2107,9 +2111,18 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   await fixture.dispose();
   assert.equal(disposed.mock.callCount(), 1);
   assert.equal((await call(commander, root, board, { action: "read" })).isError, true);
+  fixture = boot(active);
+  for (const cache of ["cold", "warm"]) {
+    const resumed = await open(root);
+    assert.deepEqual(names(resumed), [board], cache);
+    assert.match(resumed!.appendSystemPrompt!.join(""), /排空/);
+    assert.doesNotMatch(resumed!.appendSystemPrompt!.join(""), /高扇出|每批≤32项|team_swarm_plan/);
+  }
+  await fixture.dispose();
   fixture = boot();
   const draining = await open(root);
   assert.deepEqual(names(draining), [board]);
+  assert.doesNotMatch(draining!.appendSystemPrompt!.join(""), /高扇出|每批≤32项|team_swarm_plan/);
   const read = await call(draining, root, board, { action: "read" });
   assert.partialDeepStrictEqual(read.structuredContent, { ok: true, status: "draining" });
   const finished = await call(await open(lead), lead, board, {

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { initialSwarmDeliveryState } from "../../shared/swarm-runtime-state.ts";
 import {
-  downgradeSwarmRootV018ToV017, downgradeSwarmRootV019ToV018, validateSwarmRootV017, validateSwarmRootV018,
+  downgradeSwarmRootV018ToV017, downgradeSwarmRootV019ToV018, preflightSwarmRootV021ToV020,
+  validateSwarmRootV017, validateSwarmRootV018,
 } from "../swarm-snapshot-compat.ts";
 
 function legacy() {
@@ -177,4 +178,44 @@ test("offline downgrade fails closed on unfinished jobs, critical deliveries, ac
     { taskId: "t", attempt: 1, ownerAgentId: "prior", workspaceId: "old" },
   ] } }), ["UNRESOLVED_WORKTREES"]);
   assert.deepEqual(issues({ unexpected: true }), ["INVALID_SNAPSHOT"]);
+});
+
+test("v0.20 preflight reports frozen deliveries, pending dispatches and live reservations independently", () => {
+  const raw = modern();
+  const deliveryState = { '["root","run",1,"root"]': {
+    ...initialSwarmDeliveryState(1), inFlightMessageId: "frozen", inFlightThroughSeq: 2, inFlightPayloadHash: "b".repeat(64),
+  } };
+  const { boundAgentId, createNonce, ...ticket } = raw.reservations[0];
+  const reservations = [{ ...ticket, status: "reserved" }];
+  const inspect = (patch: object, nowMs = ticket.expiresAtMs - 1) => preflightSwarmRootV021ToV020({ ...raw, ...patch }, nowMs);
+  assert.deepEqual(inspect({ deliveryState }), { ok: false, issues: ["UNSETTLED_DELIVERY"] });
+  assert.deepEqual(inspect({ reservations }), { ok: false, issues: ["UNSETTLED_RESERVATION"] });
+  assert.deepEqual(inspect({ reservations }, ticket.expiresAtMs), { ok: true, issues: [] });
+  for (const phase of ["staged", "provisioning", "workspace_ready", "creating", "bound", "queued", "waiting_dependency", "outcome_unknown"]) {
+    const dispatchJobs = [{ ...raw.dispatchJobs[0], phase }];
+    assert.deepEqual(inspect({ dispatchJobs }), { ok: false, issues: ["UNSETTLED_DISPATCH"] }, phase);
+    assert.deepEqual(inspect({ deliveryState, dispatchJobs, reservations }), {
+      ok: false, issues: ["UNSETTLED_DELIVERY", "UNSETTLED_DISPATCH", "UNSETTLED_RESERVATION"],
+    });
+  }
+  for (const phase of ["failed", "cancelled", "manual", "started"]) {
+    assert.deepEqual(inspect({ dispatchJobs: [{ ...raw.dispatchJobs[0], phase }] }), { ok: true, issues: [] });
+  }
+});
+
+test("v0.20 preflight reports private size, wake and staged lease incompatibilities without modifying input", () => {
+  const raw = modern();
+  const wake = { at: 1, target: "recipient", senders: ["root"], mentions: ["root"], progress: -1 };
+  const wakeAttempts = Array.from({ length: 32 }, () => wake);
+  assert.deepEqual(preflightSwarmRootV021ToV020({ ...raw, wakeAttempts }), { ok: true, issues: [] });
+  const oversized = {
+    ...raw, wakeAttempts: [...wakeAttempts, wake], failureKeys: Array(2100).fill("a".repeat(64)),
+    dispatchJobs: [{ ...raw.dispatchJobs[0], stagedDeadlineMs: 300_000 }],
+  };
+  const original = JSON.stringify(oversized);
+  assert.deepEqual(preflightSwarmRootV021ToV020(oversized), {
+    ok: false, issues: ["PRIVATE_STATE_TOO_LARGE", "TOO_MANY_WAKE_ATTEMPTS", "STAGED_DEADLINE"],
+  });
+  assert.equal(JSON.stringify(oversized), original);
+  assert.equal(preflightSwarmRootV021ToV020(null).ok, false);
 });

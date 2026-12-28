@@ -302,18 +302,20 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   const { v019Mode, v019State, v019Preview } = frozenRpcDecodersV0191AndV0192();
   const workspace = async () => {
     const raw = await handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId, agentId }, { paseo });
-    const { swarmEnforceDispatch, dashboardVersion, ...legacy } = getWorkspaceTeamStateRpc.output.parse(raw);
+    const { swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion, ...legacy } = getWorkspaceTeamStateRpc.output.parse(raw);
     assert.deepEqual(v019State.parse(JSON.parse(JSON.stringify(raw))), JSON.parse(JSON.stringify(legacy)));
-    return { ...legacy, swarmEnforceDispatch, dashboardVersion };
+    return { ...legacy, swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion };
   };
   const preview = async (draft: unknown = {}) => {
     const raw = await handlers.get(previewCommanderPromptRpc.name)!(previewCommanderPromptRpc.input.parse(draft), { paseo });
-    const { swarmEnforceDispatch, ...legacy } = previewCommanderPromptRpc.output.parse(raw);
+    const { swarmEnforceDispatch, swarmDispatchStyle, ...legacy } = previewCommanderPromptRpc.output.parse(raw);
     assert.deepEqual(v019Preview.parse(JSON.parse(JSON.stringify(raw))), JSON.parse(JSON.stringify(legacy)));
-    return { ...legacy, swarmEnforceDispatch };
+    return { ...legacy, swarmEnforceDispatch, swarmDispatchStyle };
   };
   const baseline = await preview();
   assert.equal(baseline.swarmEnforceDispatch, true);
+  assert.equal(baseline.swarmDispatchStyle, "balanced");
+  assert.equal((await workspace()).swarmDispatchStyle, "balanced");
   assert.equal((await workspace()).swarmEnforceDispatch, true);
   assert.equal(v019Mode.safeParse({ ...baseline.swarmMode, enforceSwarmDispatch: true }).success, false);
   assert.partialDeepStrictEqual(baseline.swarmMode, { enabled: false, active: false, expired: false });

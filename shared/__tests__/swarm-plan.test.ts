@@ -72,10 +72,10 @@ function assertDefined(value: unknown) {
   if (value && typeof value === "object") Object.values(value).forEach(assertDefined);
 }
 
-test("C01: 12 independent tasks preserve stable identities and produce 12 distinct create_agent calls", () => {
-  assert.equal(MAX_SWARM_PLAN_BATCH, 12);
-  assert.equal(DEFAULT_LEAD_MAX_HELPERS, 3);
-  const tasks = Array.from({ length: 12 }, (_, index) => ({
+test("C01: a full batch preserves stable identities and distinct create_agent calls", () => {
+  assert.equal(MAX_SWARM_PLAN_BATCH, 32);
+  assert.equal(DEFAULT_LEAD_MAX_HELPERS, 8);
+  const tasks = Array.from({ length: MAX_SWARM_PLAN_BATCH }, (_, index) => ({
     ...work, title: work.title + index, writePaths: ["./src/" + index, "src/" + index + "/."],
     resources: ["test-" + index, " test-" + index], dependsOn: [],
   }));
@@ -85,11 +85,11 @@ test("C01: 12 independent tasks preserve stable identities and produce 12 distin
   assert.deepEqual(expanded[0].resources, ["test-0"]);
   assert.equal(expanded[0].isolation, "inherit");
   assert.equal(expanded[0].allowLeadSpawn, false);
-  assert.equal(new Set(expanded.map(item => item.taskId)).size, 12);
+  assert.equal(new Set(expanded.map(item => item.taskId)).size, MAX_SWARM_PLAN_BATCH);
   assert.deepEqual(analyzeSwarmBatchConflicts([], expanded).conflicts, []);
   const ready = expanded.map(item => dispatch(item));
-  assert.equal(ready.length, 12);
-  assert.equal(new Set(ready.map(spec => spec.dispatchId)).size, 12);
+  assert.equal(ready.length, MAX_SWARM_PLAN_BATCH);
+  assert.equal(new Set(ready.map(spec => spec.dispatchId)).size, MAX_SWARM_PLAN_BATCH);
   for (const spec of ready) {
     assert.ok(spec.ok && spec.kind === "create");
     assertDefined(spec);
@@ -99,8 +99,8 @@ test("C01: 12 independent tasks preserve stable identities and produce 12 distin
 
 test("expansion rejects ambiguous, empty, oversized, duplicate or malformed batches atomically", () => {
   for (const input of [
-    {}, { tasks: [work], fanout }, { tasks: [] }, { tasks: Array(13).fill(work) },
-    { fanout: { ...fanout, count: 13 } }, { fanout: { ...fanout, count: 1.5 } },
+    {}, { tasks: [work], fanout }, { tasks: [] }, { tasks: Array(33).fill(work) },
+    { fanout: { ...fanout, count: 33 } }, { fanout: { ...fanout, count: 1.5 } },
     { tasks: [work, work] }, { tasks: [{ ...work, taskId: "X" }, { ...work, taskId: " X " }] },
     { tasks: [{ ...work, roleId: "" }] }, { tasks: [{ ...work, goal: " " }] },
     { tasks: [{ ...work, isolation: "shared" }] }, { tasks: [{ ...work, allowLeadSpawn: "false" }] },

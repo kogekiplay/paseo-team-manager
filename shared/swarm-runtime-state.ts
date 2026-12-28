@@ -5,7 +5,12 @@ import { SwarmWakeReasonSchema } from "./swarm-events.ts";
 import { isSafeSwarmPublicText, SWARM_DISPATCH_PHASES, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import type { SwarmManualBindingRecord } from "./swarm-scope.ts";
 
-export const MAX_SWARM_RUNTIME_PRIVATE_BYTES = 131_072;
+export const V020_MAX_SWARM_RUNTIME_PRIVATE_BYTES = 128 * 1024;
+export const V020_MAX_SWARM_WAKE_ATTEMPTS = 32;
+export const V020_MAX_SWARM_PLAN_BATCH = 12;
+export const MAX_SWARM_RUNTIME_PRIVATE_BYTES = 512 * 1024;
+export const SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES = 384 * 1024;
+export const MAX_SWARM_WAKE_ATTEMPTS = 64;
 export const MAX_SWARM_PERMISSION_IDS = 256;
 const count = z.int().nonnegative();
 const positive = z.int().positive();
@@ -33,6 +38,7 @@ export const SwarmDispatchJobSchema = z.strictObject({
   deliveryOwner: SwarmDeliveryOwnerSchema,
   errorCode: z.string().max(80).regex(/^[A-Z][A-Z_0-9]*$/).nullable(),
   phaseUpdatedAtMs: count,
+  stagedDeadlineMs: positive.optional(),
   recoveryCount: count,
 }).refine(job => !!job.configDigest || (!!job.branchName && (
   (!job.targetWorkspaceId && (job.phase === "provisioning" || job.phase === "outcome_unknown")) ||
@@ -158,7 +164,7 @@ export const swarmRuntimePrivateFields = {
   failureKeys: z.array(digest).optional(),
   wakeAttempts: z.array(z.strictObject({
     at: count, target: id, senders: z.array(id), mentions: z.array(id), progress: z.int().min(-1),
-  })).max(32).optional(),
+  })).max(MAX_SWARM_WAKE_ATTEMPTS).optional(),
   dispatchJobs: z.array(SwarmDispatchJobSchema)
     .refine(jobs => new Set(jobs.map(job => job.dispatchId)).size === jobs.length).optional(),
   deliveryState: z.record(deliveryKey, SwarmDeliveryStateSchema).optional(),

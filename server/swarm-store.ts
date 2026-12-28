@@ -16,8 +16,10 @@ import type { SwarmReservationLedger } from "../shared/swarm-capacity.ts";
 import { deriveSwarmEvents, type SwarmCommitContext } from "../shared/swarm-events.ts";
 import { pruneSwarmRuntimePrivateState, swarmRuntimePrivateFields, type SwarmRuntimePrivateState } from "../shared/swarm-runtime-state.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
-import { swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
-import { projectWorkspaceClaimRoot, type WorkspaceClaimRoot } from "./workspace-claim-coordinator.ts";
+import { hasUnsettledSwarmDispatch, swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
+import {
+  committedWriteFailure, projectWorkspaceClaimRoot, workspaceClaimDigest, type WorkspaceClaimCoordinator, type WorkspaceClaimRoot,
+} from "./workspace-claim-coordinator.ts";
 
 // UTF-8 hashing replaces lone surrogates with U+FFFD. Reject ambiguous keys.
 export const SwarmPersistedRootStateSchema = SwarmRootSnapshotSchema;
@@ -48,7 +50,7 @@ export type SwarmInitialRoot = Pick<SwarmPersistedRootState, "board" | "reservat
 export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): boolean {
   return !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
     Object.values(state.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null) ||
-    !!state.dispatchJobs?.some(job => !["started", "cancelled", "failed", "manual"].includes(job.phase));
+    hasUnsettledSwarmDispatch(state);
 }
 export type SwarmStoreResult =
   | { ok: true; state: SwarmRootRuntimeState }
@@ -188,6 +190,7 @@ export class SwarmStore {
   private readonly directory: string;
   private readonly now: () => number;
   private readonly roots = new Map<string, SwarmRootRuntimeState>();
+  private readonly claimCoordinators = new Map<string, WorkspaceClaimCoordinator>();
   private readonly pendingBriefs = new Map<string, {
     serverId: string; rootCommanderId: string; memberIds: readonly string[];
   }>();
@@ -201,6 +204,10 @@ export class SwarmStore {
   private disposed = false;
   private pruneCursor = 0;
   private claimDirectorySeen = false;
+
+  setClaimCoordinator(serverId: string, coordinator: WorkspaceClaimCoordinator) {
+    this.claimCoordinators.set(serverId, coordinator);
+  }
 
   // The sibling survives removal of swarm-v1 itself. Record each known Root before
   // its first publication so a torn creation or a missing snapshot fails closed.
@@ -377,7 +384,7 @@ export class SwarmStore {
   async readClaimRoots(server: string) {
     const roots: SwarmPersistedRootState[] = [];
     const claimRoots: WorkspaceClaimRoot[] = [];
-    const incomplete = { complete: false, roots, claimRoots, version: undefined };
+    const incomplete = { complete: false, roots, claimRoots, version: undefined, rootDigests: undefined };
     try {
       const { fence, known, identity } = await this.claimDirectory();
       const names = new Set(await readdir(this.directory));
@@ -393,8 +400,12 @@ export class SwarmStore {
         const state = await readSnapshot(join(this.directory, name));
         if (!state || state === "corrupt" || fileName(state.serverId, state.rootCommanderId) !== name) return incomplete;
         if (!known.includes(name)) await mkdir(join(fence, name), { recursive: true, mode: 0o700 });
-        if (state.serverId === server && (state.board.status !== "completed" ||
-            state.board.returnedWorktrees?.length || hasPendingSwarmRuntimeWork(state))) {
+        if (state.serverId !== server) continue;
+        // A rebuild must respect holders still published in memory. Compare before
+        // filtering completed snapshots, since an external edit could retire a Root.
+        const loaded = this.roots.get(name);
+        if (loaded && workspaceClaimDigest(loaded) !== workspaceClaimDigest(state)) return incomplete;
+        if (state.board.status !== "completed" || state.board.returnedWorktrees?.length || hasPendingSwarmRuntimeWork(state)) {
           roots.push(state);
           claimRoots.push(projectWorkspaceClaimRoot(state));
         }
@@ -402,9 +413,10 @@ export class SwarmStore {
     } catch {
       return incomplete;
     }
-    const version = createHash("sha256").update(JSON.stringify(claimRoots.sort((a, b) =>
-      a.rootCommanderId.localeCompare(b.rootCommanderId)))).digest("hex");
-    return { complete: true, roots, claimRoots, version };
+    claimRoots.sort((a, b) => a.rootCommanderId.localeCompare(b.rootCommanderId));
+    const rootDigests = new Map(claimRoots.map(root => [root.rootCommanderId, workspaceClaimDigest(root)]));
+    const version = createHash("sha256").update(JSON.stringify([...rootDigests])).digest("hex");
+    return { complete: true, roots, claimRoots, version, rootDigests };
   }
 
   private enqueue<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
@@ -640,6 +652,8 @@ export class SwarmStore {
     const path = join(this.directory, key);
     let diskCommitted = false;
     let rollbackFailed = false;
+    const finish = this.claimCoordinators.get(candidate.serverId)?.trackLocalWrite(this.roots.get(key), parsed.data);
+    let committed = false;
     try {
       if (!await this.writeSnapshot(path, json, shouldCommit)) return { ok: false, code: "VERSION_CONFLICT" };
       diskCommitted = true;
@@ -666,10 +680,13 @@ export class SwarmStore {
         }
         return { ok: false, code: "VERSION_CONFLICT" };
       }
+      committed = true;
     } catch {
       if (!diskCommitted) return { ok: false, code: "WRITE_FAILED" };
       // The first rename still owns the path. Publish that snapshot before reporting the failed rollback.
       rollbackFailed = true;
+    } finally {
+      finish?.(committed || rollbackFailed);
     }
     if (reason === "reset") {
       // A failed quarantine removal must keep the gate closed across this process and the next.
@@ -690,7 +707,7 @@ export class SwarmStore {
       ticket.status === "bound" && previous.get(ticket.dispatchId) !== ticket.boundAgentId)
       .map(ticket => Object.freeze({ runId: ticket.runId, taskId: ticket.taskId, attempt: ticket.taskAttempt ?? 1 }));
     const published = this.publish(key, state, reason, Object.freeze(bindings));
-    if (rollbackFailed) return { ok: false, code: "WRITE_FAILED", committedOnDisk: true };
+    if (rollbackFailed) return committedWriteFailure(state);
     return published;
   }
 
@@ -960,6 +977,7 @@ export class SwarmStore {
     await this.flush();
     this.lock.disable();
     this.roots.clear();
+    this.claimCoordinators.clear();
     this.pendingBriefs.clear();
     this.corruptBriefKeys.clear();
     this.activeBriefScanClearEpochs = null;

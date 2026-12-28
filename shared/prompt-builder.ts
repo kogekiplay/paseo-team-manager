@@ -6,8 +6,9 @@ import type { ResolvedModelSpec } from "./roster-timeline.ts";
 import type { SubagentSyncPlan } from "./team-sync.ts";
 import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberModelSpecs, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
 import {
-  isProviderIncludedInSwarm, resolveEffectiveMemberConcurrency, resolveSwarmTotalConcurrencyCap,
-  type ResolvedSwarmModeState, type SwarmMaxDepth,
+  DEFAULT_LEAD_MAX_HELPERS, DEFAULT_SWARM_DISPATCH_STYLE, hasVerifiedSwarmScope, isProviderIncludedInSwarm,
+  MAX_SWARM_PLAN_BATCH, resolveEffectiveMemberConcurrency, resolveSwarmTotalConcurrencyCap,
+  type ResolvedSwarmModeState, type SwarmDispatchStyle, type SwarmMaxDepth,
 } from "./swarm-mode.ts";
 
 function buildModelParams(spec: ResolvedModelSpec, status?: ResolvedTeamMember["status"]) {
@@ -111,15 +112,39 @@ function desktopRoleInstructions(roleId: string, hostPlatform: HostPlatform, set
 }
 
 const worktreeIsolation = '先用`create_workspace(isolation:"worktree")`隔离，新分支传branchName勿传branch';
+const swarmHeading = "### Swarm 并行模式";
+
+export function formatSwarmDispatchStyleGuidance(
+  swarm: ResolvedSwarmModeState,
+  resolvedMembers: readonly Pick<ResolvedTeamMember, "catalogVerifiedProvider">[] = [],
+  capacityKnown = true,
+): string {
+  if (!swarm.active) return "";
+  if (!capacityKnown || !hasVerifiedSwarmScope(swarm, resolvedMembers)) {
+    return "范围或容量未确认，先查team_get_roster，确认后再拆分派发。";
+  }
+  const aggressive = swarm.dispatchStyle === "aggressive";
+  const split = aggressive
+    ? "高扇出：按独立模块/文件/测试/多角度审查/多方案调研拆细，同类优先fanout。优先用满可用槽位，勿把多模块塞给单个idle。"
+    : "均衡：按独立模块/文件/测试/多角度审查并行扇出。同类批量用fanout，单项可复用匹配idle。";
+  const lead = swarm.maxDepth === 2
+    ? `复杂大模块${aggressive ? "主动" : "按需"}设allowLeadSpawn=true，给二层拆分留槽。`
+    : "";
+  return split + `异构用tasks。按角色和总池余量分批，每批≤${MAX_SWARM_PLAN_BATCH}项。` +
+    lead + "复用限同提供方/模型/工作区的健康idle，每实例每批≤1项。";
+}
 
 export function formatSwarmModeInstructions(
   swarm: ResolvedSwarmModeState,
   resolvedMembers: readonly Pick<ResolvedTeamMember, "catalogVerifiedProvider" | "swarmProviderOverridden">[] = [],
   audience: "roster" | "commander" = "roster",
 ): string {
+  if (!swarm.active) return "";
   const totalCap = resolveSwarmTotalConcurrencyCap(swarm, resolvedMembers);
+  const verified = resolvedMembers.filter(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm));
+  const unverified = swarm.providers.length > 0 && !verified.length;
   const strategy = swarm.concurrencyMode === "multiplier"
-    ? `倍率 ×${swarm.multiplier}`
+    ? `倍率 ×${swarm.multiplier}${unverified ? " 暂未生效" : ""}`
     : `总上限 ${swarm.targetConcurrency}${totalCap === null ? " 暂未生效" : ""}`;
   const minutes = swarm.remainingMs === null ? null : Math.ceil(swarm.remainingMs / 60_000);
   const duration = minutes === null ? "手动关闭" : `剩余约${minutes}分钟`;
@@ -132,7 +157,7 @@ export function formatSwarmModeInstructions(
   const dispatch = (totalCap === null
     ? "按独立模块/文件/测试/多角度审查并行扇出。文件/构建/测试/git冲突"
     : pool + "模块/文件/测试/审查并行。冲突") +
-    worktreeIsolation + "。统一审diff合入。" + locks;
+    '仅手动用`create_workspace(isolation:"worktree")`，新分支传branchName勿传branch。统一审diff合入。' + locks;
   const restore = longCountdown ? "到期/关闭恢复上限，任务继续" : "到期/关闭恢复常规上限，不中断任务。";
   if (!swarm.providers.length) {
     const schedule = totalCap === null ? "，按角色生效上限调度" : "";
@@ -147,8 +172,7 @@ export function formatSwarmModeInstructions(
   const providerList = names.join("、") + (hasMore ? `等${swarm.providers.length}个` : "");
   const override = swarm.providerPolicy === "override";
   const scope = `${start}，${override ? "临时改用" : "仅限"}提供商：${providerList}`;
-  const verified = resolvedMembers.filter(item => isProviderIncludedInSwarm(item.catalogVerifiedProvider, swarm));
-  if (!verified.length && (override || swarm.concurrencyMode === "target")) {
+  if (unverified) {
     return `${scope}；当前目录未确认可用 ${providerList} 模型，暂保持原模型与常规上限）。${locks}`;
   }
   const applied = override && (verified.length === resolvedMembers.length || verified.some(item => item.swarmProviderOverridden));
@@ -157,8 +181,13 @@ export function formatSwarmModeInstructions(
     const selection = applied && names.length === 1
       ? `已将非 ${providerList} 角色临时切至 ${providerList}，`
       : "仅范围内角色";
-    return `${scope}）。${selection}${lift}。${pool}` +
-      "冲突用worktree，统一审diff。Freefall=1，同设备串行。到期/关闭恢复原模型与上限，不中断任务。";
+    const head = `${scope}）。${selection}${lift}。`;
+    const tail = "独立模块/文件/测试/多角度审查并行扇出。冲突用worktree。Freefall=1，同设备串行。到期/关闭恢复原模型和上限，任务继续。";
+    const banner = head + pool + tail;
+    if (totalCap !== null && swarmHeading.length + 1 + banner.length > 240) {
+      return head + `本指挥运行中合计≤${totalCap}，共享总池。` + tail;
+    }
+    return banner;
   }
   if (override) {
     const selection = applied
@@ -179,14 +208,14 @@ export function formatSwarmCollabGuidance(swarm: ResolvedSwarmModeState): string
     ? "新建一律用team_swarm_plan原子预留(禁直接create_agent)，直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board协同。"
     : "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board同步任务/契约/定向推送，免回执。";
   const depth = swarm.maxDepth === 2
-    ? "开启allowLeadSpawn后Lead直派≤3个Helper，两级共享Root总池。"
+    ? `开启allowLeadSpawn后Lead直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，两级共享Root总池。`
     : "仅指挥直属派发，禁Lead再派发。";
   return dispatch + depth;
 }
 
 export function buildCommanderPrompt({
   preset, cwd, workspaceId, resolvedMembers, sessionMemberOverrides = {}, driftedSubagents = [], desktopQA, enableFreefallMcp = false,
-  hostPlatform = detectHostPlatform(), swarmMode,
+  hostPlatform = detectHostPlatform(), swarmMode, swarmCapacityKnown,
 }: {
   preset: TeamPreset;
   cwd?: string | null;
@@ -198,8 +227,10 @@ export function buildCommanderPrompt({
   enableFreefallMcp?: boolean;
   desktopQA?: DesktopQaSettings;
   swarmMode?: ResolvedSwarmModeState;
+  swarmCapacityKnown?: boolean;
 }): string {
   const labels = { [LABEL_KEYS.role]: "<roleId>", [LABEL_KEYS.preset]: "<presetId>" };
+  const manualOnly = swarmMode?.active && swarmMode.enforceSwarmDispatchEnabled;
   const lines = [
     "## 指挥 Commander",
     [`${preset.name}（${preset.id}）`, cwd && `目录\`${cwd}\``, workspaceId && `工作区\`${workspaceId}\``].filter(Boolean).join(" "),
@@ -207,7 +238,8 @@ export function buildCommanderPrompt({
       ? "严禁直接修改业务源码。限需求、只读调研、架构/契约、互斥文件边界、派发、审diff和测试、汇报"
       : "优先委派，必要时可自行处理小型修改。确认契约与文件边界、审diff和测试并汇报。",
     "### 常驻团队成员",
-    `\`create_agent\`传provider/settings、\`labels: ${JSON.stringify(labels)}\`、\`title: "[<roleId>] 任务简述"\`（并行在]后加 #2）initialPrompt（目标/文件边界/契约/验收）。未用可选字段省略勿传null`,
+    (manualOnly ? "仅供手动dispatches参数核对：" : "") +
+      `\`create_agent\`传provider/settings、\`labels: ${JSON.stringify(labels)}\`、\`title: "[<roleId>] 任务简述"\`（并行在]后加 #2）initialPrompt（目标/文件边界/契约/验收）。未用可选字段省略勿传null`,
   ];
 
   function memberLine(member: TeamMember, item?: Pick<ResolvedTeamMember, "catalogVerifiedProvider" | "swarmProviderOverridden">) {
@@ -305,10 +337,19 @@ export function buildCommanderPrompt({
 
   lines.push(
     "### 调度与协作",
-    '1. 宿主MCP Paseo懒加载`call_mcp_tool(ServerName="paseo",…)`，勿臆造`mcp_paseo_*`。原生create_agent/send_agent_prompt保留Subagents轨道与唤醒',
+    '1. 宿主MCP Paseo懒加载`call_mcp_tool(ServerName="paseo",…)`，勿臆造`mcp_paseo_*`。' +
+      (manualOnly ? "原生create_agent示例仅供手动dispatches参数核对" : "原生create_agent/send_agent_prompt保留Subagents轨道与唤醒"),
     "2. 按注入名册，勿查list_profiles。派发/复用前查`team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤上限。超额等回调，忙时禁派无关任务",
-    "3. 优先复用同提供方/模型/工作区idle，每批各≤1项。in-sync优先，update-in-place先同步设置。换任务改名update_agent(agentId, name: \"[<roleId>] 新任务简述\")，同任务追问/返工保留原标题。replace-provider按需新建交接摘要，接管后归档旧会话，勿克隆。用户选权限模式。同模型并行用主模型。idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree",
-    `4. 只读共享并行。共享写须文件白名单互斥且构建/依赖/提交无冲突，禁子并发git commit或装依赖。冲突含测试锁/方案竞争，${worktreeIsolation}，基线baseBranch。指挥审查合入。`,
+    "3. " + (swarmMode?.active
+      ? formatSwarmDispatchStyleGuidance(swarmMode, resolvedMembers, swarmCapacityKnown)
+      : "优先复用同提供方/模型/工作区idle，每批各≤1项。") +
+      'in-sync优先，update-in-place先同步设置。换任务改名update_agent(agentId, name: "[<roleId>] 新任务简述")，同任务追问/返工保留原标题。replace-provider按需新建交接摘要，接管后归档旧会话，勿克隆。用户选权限模式。同模型并行用主模型。' +
+      (swarmMode?.active ? "仅无预留且无待唤醒的" : "") +
+      "idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree",
+    "4. 只读共享并行。共享写须文件白名单互斥且构建/依赖/提交无冲突，禁子并发git commit或装依赖。" +
+      (swarmMode?.active
+        ? "文件、测试锁或方案冲突先在计划选worktree，仅手动项按返回参数创建，基线baseBranch，新分支传branchName勿传branch。指挥审查合入。"
+        : `冲突含测试锁/方案竞争，${worktreeIsolation}，基线baseBranch。指挥审查合入。`),
     swarmMode?.active
       ? "5. 同批派发后结束本轮等回调。原生挂接默认订阅，禁重复订阅、反向订阅和轮询。忙时勿连发steer，目标作废或止损用interrupt。"
       : "5. 仅父订阅子，挂接默认subscribe=true，复用先subscribe_agent，发信不改订阅。同批连派即结束本轮等回调，禁轮询、反向订阅和回执。忙时勿连发steer，目标作废或止损用interrupt。",
@@ -320,7 +361,7 @@ export function buildCommanderPrompt({
 
   if (swarmMode?.active) {
     lines.push(
-      "### Swarm 并行模式", formatSwarmModeInstructions(swarmMode, resolvedMembers, "commander"),
+      swarmHeading, formatSwarmModeInstructions(swarmMode, resolvedMembers, "commander"),
       formatSwarmCollabGuidance(swarmMode),
     );
   }
@@ -346,6 +387,15 @@ export function buildCommanderPrompt({
   return lines.join("\n");
 }
 
+export interface SwarmPromptContext {
+  active: boolean;
+  roleKind: "lead" | "worker" | "helper";
+  maxDepth: SwarmMaxDepth;
+  /** Effective permission from the host's binding and tool capability checks. */
+  allowLeadSpawn?: boolean;
+  dispatchStyle?: SwarmDispatchStyle;
+}
+
 export function buildSubagentRolePrompt({
   preset, member, cwd, desktopQA, enableFreefallMcp = false, hostPlatform = detectHostPlatform(), swarmContext,
 }: {
@@ -355,17 +405,13 @@ export function buildSubagentRolePrompt({
   hostPlatform?: HostPlatform;
   enableFreefallMcp?: boolean;
   desktopQA?: DesktopQaSettings;
-  swarmContext?: {
-    active: boolean;
-    roleKind: "lead" | "worker" | "helper";
-    maxDepth: SwarmMaxDepth;
-    allowLeadSpawn?: boolean;
-  };
+  swarmContext?: SwarmPromptContext;
 }): string {
   const responsibilities = member.responsibilities.trim();
   const instructions = member.rolePrompt.trim();
   const canSpawnHelpers = swarmContext?.active && swarmContext.roleKind === "lead" &&
     swarmContext.maxDepth === 2 && swarmContext.allowLeadSpawn === true;
+  const dispatchStyle = swarmContext?.dispatchStyle ?? DEFAULT_SWARM_DISPATCH_STYLE;
   const lines = [
     `## 团队子智能体 · ${member.name}（\`${member.roleId}\`）`,
     `${preset.name}（\`${preset.id}\`）成员，听从父会话（指挥）调度。`,
@@ -378,7 +424,8 @@ export function buildSubagentRolePrompt({
     "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
     "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
     canSpawnHelpers
-      ? "- 直派≤3个Helper，仅按非空dispatches手动执行。先结束本轮等回调，收齐后再汇总并提交父任务，免回执。"
+      ? (dispatchStyle === "aggressive" ? "- 认领后按余量主动拆细，优先fanout，" : "- 认领后按余量拆分独立项，") +
+        `直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，仅按非空dispatches手动执行。先结束本轮等回调，收齐后再汇总并提交父任务，免回执。`
       : swarmContext?.active
         ? "- 完成后输出最终汇报并结束本轮，免回执。"
         : "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
@@ -388,7 +435,7 @@ export function buildSubagentRolePrompt({
   ];
   if (swarmContext?.active) {
     if (canSpawnHelpers) {
-      lines.push("- team_swarm_board同步任务/契约。优先team_swarm_plan，直派勿重复创建或订阅。");
+      lines.push("- team_swarm_board同步任务/契约。用team_swarm_plan，直派勿重复创建或订阅。");
     } else if (swarmContext.roleKind === "helper") {
       lines.push("- team_swarm_board 更新所领任务，向父 Lead 汇报，严禁再派发子智能体。");
     } else {

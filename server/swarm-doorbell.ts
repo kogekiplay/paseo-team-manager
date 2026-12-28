@@ -54,6 +54,7 @@ export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePriv
   peerWakeEnabled: boolean;
   /** Optional additional capacity gate, evaluated on the same snapshot as the freeze. */
   canWakeAgent?: (agentId: string) => boolean;
+  canAdmitWake?: (agentId: string) => boolean;
 }
 
 export interface SwarmDoorbellPatch extends Pick<SwarmRuntimePrivateState, "deliveryState" | "pendingNotifications" | "criticalAlerts" | "wakeAttempts" | "failureKeys"> {
@@ -132,7 +133,6 @@ interface Batch {
 type WakeDetails = Pick<Batch, "fromSeq" | "throughSeq" | "count" | "reason" | "taskId" | "attempt"> &
   Partial<Pick<Batch, "actor" | "fingerprints" | "authorizations">>;
 interface Flight {
-  canWakeAgent?: SwarmDoorbellRoot["canWakeAgent"];
   prior: SwarmDeliveryState;
   at: number;
   key: string;
@@ -443,7 +443,9 @@ function rateDeadline(batch: Batch, target: Target, history: Stamp[], now: numbe
   for (const sender of batch.senders) {
     limit(recipient.filter(stamp => stamp.senders.has(sender)), limits.pairPerMinute);
     if (!batch.mentions.has(sender)) continue;
-    limit(history.filter(stamp => stamp.mentions.has(sender)), limits.senderMentionsPerMinute);
+    const rootSender = sender === root.board.rootCommanderId && memberFor(root, sender)?.roleKind === "commander";
+    limit(history.filter(stamp => stamp.mentions.has(sender)),
+      rootSender ? limits.rootSenderMentionsPerMinute : limits.senderMentionsPerMinute);
     // Count only alternating, unsolicited mentions without intervening business progress.
     let previous = sender;
     let rounds = 0;
@@ -890,6 +892,11 @@ export class SwarmDoorbell {
     } else this.schedule(lane, deadline);
   }
 
+  private deferCapacity(lane: Lane) {
+    this.pending(lane, false);
+    this.schedule(lane, this.now() + limits.minRecipientIntervalMs);
+  }
+
   private async deferUnsent(lane: Lane, target: Target, flight: Flight) {
     const { root, key, cursor } = target;
     // The freeze reserved a rate slot to serialize concurrent recipients.
@@ -903,7 +910,6 @@ export class SwarmDoorbell {
       : { ...cursor, ...clearFlight };
     await this.commit(lane.rootId, { deliveryState: { ...root.deliveryState, [key]: next }, wakeAttempts },
       peerWake(target.member, flight.batch, "deferred", "BUSY"));
-    if (!lane.canceled && !this.isStopped(lane.agentId)) this.deferBusy(lane);
   }
 
   private async deliver(lane: Lane, options: SwarmDoorbellRingOptions, flush: boolean) {
@@ -931,14 +937,17 @@ export class SwarmDoorbell {
     // then check local gates synchronously, immediately before invoking send.
     const fresh = await this.inspect(agentId);
     if (this.disposed || lane.canceled) return;
-    const latest = this.deps.currentRootState?.(rootId);
-    const current = targetFor(latest ?? null, agentId, flight.key);
-    const revoked = this.deps.currentRootState && (!current || !current.root.swarmActive ||
+    const latest = this.deps.currentRootState ? this.deps.currentRootState(rootId)
+      : await this.deps.withRootLock(rootId, async () => this.deps.readRootState(rootId));
+    if (this.disposed || lane.canceled) return;
+    const current = targetFor(latest, agentId, flight.key);
+    const revoked = !current || !current.root.swarmActive ||
       current.root.board.status !== "active" || current.cursor.inFlightMessageId !== flight.messageId ||
-      !frozenBatch(current) || current.cursor.lastReadSeq >= flight.batch.throughSeq);
+      !frozenBatch(current) || current.cursor.lastReadSeq >= flight.batch.throughSeq;
     const accepted = typeof fresh !== "string" && fresh.queue.items.some(item => item.id === flight.messageId);
-    const intercepted = !accepted && (revoked || typeof fresh === "string" || isSwarmAgentBusy(fresh) ||
-      this.active.has(agentId) || this.isStopped(agentId) || flight.canWakeAgent?.(agentId) === false);
+    const full = !accepted && !revoked && latest?.canAdmitWake?.(agentId) === false;
+    const intercepted = !accepted && (revoked || full || typeof fresh === "string" || isSwarmAgentBusy(fresh) ||
+      this.active.has(agentId) || this.isStopped(agentId) || latest?.canWakeAgent?.(agentId) === false);
     if (!intercepted && !accepted) {
       this.sending.add(flight.messageId);
       try {
@@ -969,7 +978,11 @@ export class SwarmDoorbell {
       }
       if (intercepted || accepted) {
         await this.deferUnsent(lane, target, flight);
-        if (!accepted) return;
+        if (!accepted) {
+          if (lane.canceled || this.isStopped(agentId)) return;
+          if (full) return this.deferCapacity(lane);
+          return this.deferBusy(lane);
+        }
         const updated = targetFor(await this.deps.readRootState(rootId), agentId, flight.key);
         if (updated) await this.settle(lane, updated, flight.batch);
         return;
@@ -1110,6 +1123,12 @@ export class SwarmDoorbell {
       await this.settle(lane, target, batch, failure);
       return;
     }
+    // A frozen ID survives a restart without its in-memory slot. Queue receipts
+    // settle above, but every prospective send must pass admission under the lock.
+    if (root.canAdmitWake?.(agentId) === false) {
+      this.deferCapacity(lane);
+      return;
+    }
     if (this.active.has(agentId) || isSwarmAgentBusy(host) || root.canWakeAgent?.(agentId) === false) {
       if (this.active.has(agentId)) this.pending(lane, true);
       else this.deferBusy(lane);
@@ -1169,7 +1188,7 @@ export class SwarmDoorbell {
     await this.commit(rootId, { deliveryState: trimmed.deliveryState, wakeAttempts,
       ...(root.pendingNotifications && { pendingNotifications: trimmed.pendingNotifications ?? [] }) });
     history.push(stamp);
-    return { key, messageId, payloadHash, batch, at: now, prior: cursor, canWakeAgent: root.canWakeAgent };
+    return { key, messageId, payloadHash, batch, at: now, prior: cursor };
   }
 
   private async settle(lane: Lane, target: Target, batch: WakeDetails, failure?: Failure) {

@@ -216,7 +216,9 @@ test("re-registration requires an explicit pending retry, preserves history and 
   const request = {
     actor: commander, operationId: "retry", nowMs: 9, tasks: [replacement], reassignTaskIds: new Set(["T1"]),
   };
-  for (const board of [initial, active, success(updateSwarmTask(active, done)).board]) {
+  expectCode(updateSwarmTask(active, done), "ACTIVE_HELPERS");
+  const settled = success(resolve(active, { kind: "drop_task", taskId: "T2", expectedVersion: 1 })).board;
+  for (const board of [initial, active, success(updateSwarmTask(settled, done)).board]) {
     expectCode(registerSwarmTasks(board, request), "UNMET_DEPENDENCY");
   }
   expectCode(registerSwarmTasks(pending, { ...request, reassignTaskIds: undefined }), "UNMET_DEPENDENCY");
@@ -409,7 +411,7 @@ test("B08 the 2 MiB bound counts UTF-8 bytes on load, serialization and before c
 test("B09 the ring rolls over independently of receipts, with gap detection and a lossless incremental cursor", () => {
   assert.equal(MAX_SWARM_MESSAGES, 256);
   assert.equal(MAX_SWARM_OPERATION_RECEIPTS, 1024);
-  assert.equal(DEFAULT_SWARM_INCREMENTAL_LIMIT, 20);
+  assert.equal(DEFAULT_SWARM_INCREMENTAL_LIMIT, 40);
   let board = empty();
   for (let i = 1; i <= MAX_SWARM_OPERATION_RECEIPTS + 1; i++) {
     board = success(postSwarmMessage(board, { ...finding, operationId: "m-" + i, body: String(i), nowMs: i })).board;
@@ -425,6 +427,22 @@ test("B09 the ring rolls over independently of receipts, with gap detection and 
   const recent = success(readSwarmBoardView(board, { actor: worker }));
   assert.equal(recent.messages.length, DEFAULT_SWARM_INCREMENTAL_LIMIT);
   assert.equal(recent.messages.at(-1)?.revision, board.revision);
+  assert.equal(recent.totalMessages, 256);
+  assert.equal(recent.omittedOlderMessages, 216);
+  assert.equal(recent.hasOlderMessages, true);
+  assert.equal(recent.firstReturnedRevision, recent.messages[0].revision);
+  const prior = success(readSwarmBoardView(board, {
+    actor: worker, beforeRevision: recent.firstReturnedRevision!, limit: 256,
+  }));
+  assert.deepEqual([...prior.messages, ...recent.messages], board.messages.map(publicMessage));
+  assert.equal(prior.hasOlderMessages, false);
+  assert.equal(prior.omittedOlderMessages, 0);
+  const expired = success(readSwarmBoardView(board, { actor: worker, beforeRevision: board.oldestAvailableRevision }));
+  assert.equal(expired.needsResync, true);
+  assert.equal(expired.firstReturnedRevision, null);
+  assert.deepEqual(expired.messages, []);
+  expectCode(readSwarmBoardView(board, { actor: worker, beforeRevision: 3, sinceRevision: 0 }), "INVALID_TRANSITION");
+  expectCode(readSwarmBoardView(board, { actor: worker, beforeRevision: 0 }), "INVALID_TRANSITION");
   let cursor = board.oldestAvailableRevision;
   const received = [];
   while (cursor < board.revision) {
@@ -886,4 +904,89 @@ test("plan digests are scoped by actor, survive a snapshot without the receipt r
   const extra = { ...digest, operationId: "extra" };
   plans[JSON.stringify([extra.agentId, extra.operationId])] = extra;
   expectCode(serializeSwarmBoardSnapshot({ ...board, planOperationDigests: plans }), "INVALID_SNAPSHOT");
+});
+
+function boardWithEvictedProposals() {
+  const first = success(postSwarmMessage(empty(), proposal)).board;
+  let board = success(postSwarmMessage(first, { ...proposal, operationId: "next" })).board;
+  for (let i = 0; i < MAX_SWARM_MESSAGES; i++) {
+    board = success(postSwarmMessage(board, { ...finding, operationId: "m-" + i })).board;
+  }
+  return restore(board);
+}
+
+test("backward paging reaches retained contracts even after the message ring evicts both proposals", () => {
+  const board = boardWithEvictedProposals();
+  assert.equal(board.oldestAvailableRevision, 2);
+  const query = { actor: commander, limit: 1 };
+  const page = success(readSwarmBoardView(board, { ...query, beforeRevision: board.messages[0].revision }));
+  assert.deepEqual(page.messages, []);
+  assert.deepEqual(page.contracts.map(item => item.revision), [2]);
+  assert.equal(page.nextRevision, 2);
+  const older = success(readSwarmBoardView(board, { ...query, beforeRevision: page.firstReturnedRevision! }));
+  assert.deepEqual(older.contracts.map(item => item.revision), [1]);
+  assert.equal(older.nextRevision, 1);
+});
+
+test("forward reads across a message gap page retained contracts before newer messages", () => {
+  const board = boardWithEvictedProposals();
+  const actor = commander;
+  const start = success(readSwarmBoardView(board, { actor, sinceRevision: 0, limit: 256 }));
+  assert.equal(start.needsResync, true);
+  assert.deepEqual(start.contracts.map(item => item.revision), [1, 2]);
+  assert.equal(start.nextRevision, 256);
+  const tail = success(readSwarmBoardView(board, { actor, sinceRevision: start.nextRevision }));
+  assert.deepEqual([...start.messages, ...tail.messages], board.messages.map(publicMessage));
+  const previous = success(readSwarmBoardView(board, { actor, beforeRevision: 2, limit: 1 }));
+  assert.equal(previous.nextRevision, 1);
+  const forward = success(readSwarmBoardView(board, { actor, sinceRevision: previous.nextRevision, limit: 1 }));
+  assert.equal(forward.needsResync, true);
+  assert.deepEqual(forward.contracts.map(item => item.revision), [2]);
+  assert.deepEqual(forward.messages, []);
+  assert.equal(forward.nextRevision, 2);
+  const next = success(readSwarmBoardView(board, { actor, sinceRevision: forward.nextRevision, limit: 1 }));
+  assert.equal(next.needsResync, false);
+  assert.deepEqual(next.messages.map(item => item.revision), [3]);
+});
+
+test("switching from a reverse page to forward reads resumes at the last returned revision, including empty pages", () => {
+  let board = empty();
+  for (const operationId of ["one", "two", "three", "four"]) {
+    board = success(postSwarmMessage(board, { ...finding, operationId })).board;
+  }
+  const actor = commander;
+  const previous = success(readSwarmBoardView(board, { actor, beforeRevision: 3 }));
+  assert.equal(previous.nextRevision, 2);
+  const forward = success(readSwarmBoardView(board, { actor, sinceRevision: previous.nextRevision }));
+  assert.deepEqual(forward.messages.map(item => item.revision), [3, 4]);
+  const emptyPage = success(readSwarmBoardView(board, { actor, beforeRevision: 1 }));
+  assert.equal(emptyPage.firstReturnedRevision, null);
+  assert.equal(emptyPage.nextRevision, 0);
+});
+
+test("task history filters before pagination and returns atomic proposal revisions and completed assignments", () => {
+  const active = running(register([spec(), spec("T2", { roleId: "frontend" })]));
+  const completed = success(updateSwarmTask(active, done)).board;
+  const posted = success(postSwarmMessage(completed, { ...proposal, taskId: "T1" })).board;
+  const directed = success(postSwarmMessage(posted, {
+    ...finding, kind: "mention", operationId: "direct", toTaskIds: ["T1"],
+  })).board;
+  const board = success(postSwarmMessage(directed, { ...finding, operationId: "other", taskId: "T2" })).board;
+  const query = { actor: worker, taskId: "T1", limit: 1 };
+  const page = success(readSwarmBoardView(board, query));
+  assert.equal(page.tasks[0].status, "done");
+  assert.deepEqual(page.messages.map(message => message.kind), ["mention"]);
+  assert.equal(page.omittedOlderMessages, 1);
+  assert.equal(page.totalMessages, 2);
+  const first = success(readSwarmBoardView(board, { ...query, beforeRevision: page.firstReturnedRevision! }));
+  assert.equal(first.messages[0].revision, first.contracts[0].revision);
+  assert.equal(first.firstReturnedRevision, posted.revision);
+  assert.equal(first.hasOlderMessages, false);
+  const hidden = success(readSwarmBoardView(board, { ...query, actor: frontend }));
+  assert.partialDeepStrictEqual(hidden, {
+    tasks: [], fileClaims: [], contracts: [], messages: [], totalMessages: 0, firstReturnedRevision: null,
+    revision: 0, oldestAvailableRevision: 0, nextRevision: 0, counts: { total: 0, done: 0, pending: 0 },
+  });
+  assert.deepEqual(hidden, success(readSwarmBoardView(posted, { ...query, actor: frontend, sinceRevision: 100 })));
+  assert.deepEqual(hidden, success(readSwarmBoardView(board, { ...query, actor: frontend, taskId: "unknown" })));
 });

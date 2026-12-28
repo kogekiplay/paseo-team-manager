@@ -21,7 +21,10 @@ export function swarmDispatchDeadline(
   const phase = job.phase;
   if (phase === "bound") return job.phaseUpdatedAtMs + leases.queueing;
   if (phase !== "staged" && phase !== "provisioning" && phase !== "workspace_ready" && phase !== "creating") return null;
-  return Math.min(ticket.createdAtMs + leases.total, job.phaseUpdatedAtMs + leases[phase]);
+  const deadline = phase === "staged" && job.stagedDeadlineMs !== undefined
+    ? Math.min(job.stagedDeadlineMs, ticket.expiresAtMs, ticket.createdAtMs + SWARM_DISPATCH_LEASES.provisioning)
+    : job.phaseUpdatedAtMs + leases[phase];
+  return Math.min(ticket.createdAtMs + leases.total, deadline);
 }
 
 /** Exact job CAS, including same-phase queue intent and recovery epochs.

@@ -119,7 +119,7 @@ test("Commander dispatch omits unused optional fields and shares a target across
     concurrencyMode: "target", targetConcurrency: 128, durationHours: null,
   }));
   const prompt = buildCommanderPrompt({ preset, swarmMode });
-  assert.match(prompt, /### 常驻团队成员\n`create_agent`.*未用可选字段省略勿传null/);
+  assert.match(prompt, /### 常驻团队成员\n仅供手动dispatches参数核对：`create_agent`.*未用可选字段省略勿传null/);
   assert.match(prompt, /### Swarm 并行模式\n.*总上限 128.*本指挥下所有运行中子智能体合计≤128，范围内角色共享总池/);
 });
 
