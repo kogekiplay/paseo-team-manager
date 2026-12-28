@@ -25,10 +25,10 @@ import {
   SwarmPlanRequiredError, SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmOpenRequest,
   type SwarmPlanResult, type SwarmRuntimeServiceOptions,
 } from "../swarm-runtime.ts";
-import { scanSwarmHostAgents } from "../swarm-scope.ts";
+import { resolveLiveSwarmContext, scanSwarmHostAgents } from "../swarm-scope.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
 import { SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL } from "../hooks.ts";
-import { SwarmStore, type SwarmRootRuntimeState } from "../swarm-store.ts";
+import { fileName, SwarmStore, type SwarmRootRuntimeState } from "../swarm-store.ts";
 
 function assertCompensation(state: SwarmRootRuntimeState | null, previous: SwarmRootRuntimeState | null) {
   assert.ok(state?.journal && previous);
@@ -2013,24 +2013,43 @@ test("a transient expiry write failure automatically drains after the first back
   assert.equal(disk?.board.status, "draining");
 });
 
-test("empty Root watermarks survive older in-flight scans and are reclaimed on the last return", async t => {
-  const { runtime, rows, paseo, dispatch, board } = await fixture(t);
+test("empty Root close fences survive in-flight scans, reopening and reclaim of the write watermark", async t => {
+  let openSeq = 1;
+  const { runtime, rows, paseo, env, board } = await fixture(t, 5, { getOpenSeq: () => openSeq });
+  rows.push({ ...root, id: "pending", parentAgentId: root.id, nextTurnPending: true });
+  const scanResult = await scanSwarmHostAgents(paseo);
+  const context = await resolveLiveSwarmContext(paseo, { actorAgentId: root.id, settings: env.settings, scanResult });
+  assert.ok(context.ok);
   const startScan = barrier();
   const returnScan = barrier();
-  const list = paseo.agents.list.bind(paseo.agents);
-  t.mock.method(paseo.agents, "list", async () => {
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
     startScan.signal();
     await returnScan.ready;
-    return list();
+    return verify(...args);
   }, { times: 1 });
-  const stale = dispatch(plan("old"));
+  const stale = runtime.reconcileRoot(paseo, context);
   await startScan.ready;
   denied(await board({ action: "read" }), "ROOT_NOT_FOUND");
+  assert.equal(runtime["lastCommittedScanSeq"].size, 0);
+  await runtime.onAgentEnded(paseo, { id: root.id, openSeq });
+  rows.pop();
   await runtime.pruneExpired();
   assert.equal(runtime["lastCommittedScanSeq"].size, 1);
+  const watermark = runtime["lastCommittedScanSeq"].get(JSON.stringify(["local", root.id]))!;
+  assert.ok(watermark > context.scanSeq);
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, scanResult }), null);
+  assert.equal(runtime["lastCommittedScanSeq"].get(JSON.stringify(["local", root.id])), watermark);
   returnScan.signal();
-  denied(await stale, "VERSION_CONFLICT");
+  denied(await stale, "FORBIDDEN_ROLE");
   assert.equal(runtime["lastCommittedScanSeq"].size, 0);
+  openSeq++;
+  await runtime.onAgentOpened(paseo, { id: root.id, openSeq });
+  await runtime.pruneExpired();
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, scanResult }), null);
+  const fresh = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+  assert.equal(fresh?.summary, null);
+  assert.equal(fresh?.authoritativeCapacity.totalPendingWakeup, 0);
   for (let index = 0; index < 25; index++) {
     const empty = { ...root, id: "empty-" + index };
     rows.push(empty);
@@ -2045,6 +2064,1267 @@ test("empty Root watermarks survive older in-flight scans and are reclaimed on t
   runtime["lastCommittedScanSeq"].set("orphan", 1);
   await runtime.pruneExpired();
   assert.equal(runtime["lastCommittedScanSeq"].size, 0);
+});
+
+test("an unrelated reopen preserves an explicit scan but a reopened pool member invalidates it", async t => {
+  const { runtime, rows, paseo } = await fixture(t);
+  const child = { ...root, id: "member", parentAgentId: root.id };
+  rows.push(child);
+  const scanResult = await scanSwarmHostAgents(paseo);
+  const snapshot = () => runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, scanResult });
+  assert.ok(await snapshot());
+  for (const id of ["unrelated", child.id]) {
+    await runtime.onAgentEnded(paseo, { id, openSeq: 1 });
+    await runtime.onAgentOpened(paseo, { id, openSeq: 2 });
+    assert.equal(!!await snapshot(), id !== child.id);
+  }
+});
+
+async function overflowCloseHistory({ runtime, paseo }: Awaited<ReturnType<typeof fixture>>, otherTrees = false) {
+  for (let index = 0; index < 4097; index++) {
+    const id = "unrelated-" + index;
+    const agent = otherTrees ? { id, parentAgentId: "other-tree-" + index } : { id };
+    await runtime.onAgentEnded(paseo, { ...agent, openSeq: 1 });
+    await runtime.onAgentOpened(paseo, { ...agent, openSeq: 2 });
+  }
+}
+
+async function reopenAfterScan(host: Awaited<ReturnType<typeof fixture>>) {
+  const { env, runtime, rows, paseo } = host;
+  const child = rows[1];
+  env.ready = false;
+  try {
+    await runtime.onAgentEnded(paseo, child);
+    rows[1] = { ...child, nextTurnPending: true };
+    await runtime.onAgentOpened(paseo, rows[1]);
+    await overflowCloseHistory(host, true);
+  } finally {
+    env.ready = true;
+  }
+  assert.equal(runtime["treeCloseSeqByOwner"].size, 4096);
+  assert.ok(!runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", root.id])));
+  assert.ok(!runtime["retiredCloseSeqByAgent"].has(JSON.stringify(["local", child.id])));
+}
+
+for (const missing of [undefined, Infinity]) {
+  test("a non-finite child openSeq cannot prove a scan after both histories evict it: " + missing, async t => {
+    const getOpenSeq = (id: string) => id === root.id ? 1 : id === "worker" ? missing : undefined;
+    const host = await fixture(t, 1, { getOpenSeq });
+    const { runtime, paseo, rows } = host;
+    rows.push({ ...root, id: "worker", parentAgentId: root.id });
+    const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq });
+    assert.ok(scanResult.ok && scanResult.openSeqs?.has("worker"));
+    assert.ok(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, scanResult }));
+    if (missing === undefined) {
+      await reopenAfterScan(host);
+    } else {
+      // The same infinite value on both reads cannot establish continuity even for unrelated churn.
+      host.env.ready = false;
+      try {
+        await overflowCloseHistory(host, true);
+        rows[1] = { ...rows[1], nextTurnPending: true };
+      } finally {
+        host.env.ready = true;
+      }
+    }
+    assert.ok(runtime["evictedCloseSeq"] > scanResult.scanSeq);
+    assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, scanResult }), null);
+    const fresh = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+    assert.equal(fresh?.state, null);
+    assert.partialDeepStrictEqual(fresh.authoritativeCapacity, { totalPendingWakeup: 1, totalAvailableSlots: 0 });
+  });
+}
+
+for (const protocol of ["compact", "legacy"]) {
+  for (const phase of ["preflight", "generation", "beforeRename"]) {
+    test(protocol + " rescans missing openSeq after tree eviction during " + phase, async t => {
+      const host = await fixture(t, 1, { getOpenSeq: id => id === root.id ? 1 : undefined });
+      const { runtime, rows, dispatch, paseo, directory } = host;
+      rows.push({ ...root, id: "worker", parentAgentId: root.id });
+      const store = runtime["store"];
+      const list = t.mock.method(paseo.agents, "list");
+      if (phase === "preflight") {
+        const preflight = runtime["preflight"].bind(runtime);
+        runtime["preflight"] = async (...args) => {
+          runtime["preflight"] = preflight;
+          const checked = await preflight(...args);
+          await reopenAfterScan(host);
+          return checked;
+        };
+      } else if (phase === "generation") {
+        const generation = store.nextRunGeneration.bind(store);
+        t.mock.method(store, "nextRunGeneration", async (...args: Parameters<typeof generation>) => {
+          const result = await generation(...args);
+          await reopenAfterScan(host);
+          return result;
+        }, { times: 1 });
+      } else {
+        const write = store["writeSnapshot"].bind(store);
+        store["writeSnapshot"] = (path, json, guard) => {
+          store["writeSnapshot"] = write;
+          return write(path, json, async point => {
+            if (point === "beforeRename") await reopenAfterScan(host);
+            return guard!(point);
+          });
+        };
+      }
+      const result = await dispatch({ ...plan("eviction"), ...(protocol === "compact" && { autoDispatch: false }) });
+      denied(result, "CAPACITY_EXCEEDED");
+      assert.partialDeepStrictEqual(result, { authoritativeCapacity: { totalPendingWakeup: 1, totalReserved: 0 } });
+      assert.equal(list.mock.callCount(), 2);
+      assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+      assert.deepEqual(await readdir(directory), []);
+    });
+  }
+}
+
+test("a failed live member check before rename refreshes the plan even with matching finite generations", async t => {
+  const host = await fixture(t, 1, { getOpenSeq: id => id.startsWith("unrelated-") ? undefined : 1 });
+  const { runtime, rows, paseo, env, dispatch, directory } = host;
+  rows.push({ ...root, id: "worker", parentAgentId: root.id });
+  const store = runtime["store"];
+  const write = store["writeSnapshot"].bind(store);
+  store["writeSnapshot"] = (path, json, guard) => {
+    store["writeSnapshot"] = write;
+    return write(path, json, async phase => {
+      if (phase === "beforeRename") {
+        env.ready = false;
+        try {
+          await overflowCloseHistory(host, true);
+          rows[1] = { ...root, id: "replacement", parentAgentId: root.id, nextTurnPending: true };
+        } finally {
+          env.ready = true;
+        }
+      }
+      return guard!(phase);
+    });
+  };
+  const list = t.mock.method(paseo.agents, "list");
+  denied(await dispatch(plan("late-exit")), "CAPACITY_EXCEEDED");
+  assert.equal(list.mock.callCount(), 2);
+  assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+for (const overflow of [false, true]) {
+  test("a nested Commander close leaves the outer scan valid, overflow = " + overflow, async t => {
+    const getOpenSeq = (id: string) => id.startsWith("unrelated-") ? undefined : 1;
+    const host = await fixture(t, 1, { getOpenSeq });
+    const { runtime, rows, paseo, env } = host;
+    const nested = { ...root, id: "nested", parentAgentId: root.id, labels: { [LABEL_KEYS.kind]: "commander" } };
+    rows.push(nested, { ...root, id: "worker", parentAgentId: root.id, nextTurnPending: true });
+    const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq });
+    const detail = (id: string) => runtime.getWorkspaceBoardSnapshot(paseo, id, { dashboardVersion: 1, scanResult });
+    assert.ok(await detail(root.id));
+    assert.ok(await detail(nested.id));
+    await runtime.onAgentEnded(paseo, { ...nested, labels: { ...nested.labels, [SWARM_ROOT_LABEL]: root.id } });
+    rows.splice(1, 1);
+    if (overflow) {
+      env.ready = false;
+      try {
+        await overflowCloseHistory(host);
+      } finally {
+        env.ready = true;
+      }
+    }
+    const outer = await detail(root.id);
+    assert.equal(outer?.state, null);
+    assert.equal(outer.authoritativeCapacity.totalPendingWakeup, 1);
+    assert.equal(await detail(nested.id), null);
+    assert.ok(!runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", root.id])));
+  });
+}
+
+test("archiving a pool child or conflicting Commander records its parent's close evidence", async t => {
+  const { runtime, paseo } = await fixture(t);
+  for (const id of ["ordinary", "conflict"]) {
+    const parentAgentId = "parent-" + id;
+    const labels = id === "conflict" ? { [LABEL_KEYS.kind]: "commander", [LABEL_KEYS.role]: "backend" } : undefined;
+    await runtime.onAgentEnded(paseo, { id, parentAgentId, labels, archivedAt: new Date(start).toISOString() }, true);
+    assert.ok(runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", parentAgentId])));
+  }
+});
+
+for (const operation of ["detail", "plan", "explicit"]) {
+  test("a delayed " + operation + " list cannot inherit a reopened child's generation across eviction", async t => {
+    let generation = 1;
+    const getOpenSeq = (id: string) => id === "child" ? generation : undefined;
+    const host = await fixture(t, 1, { getOpenSeq });
+    const { runtime, rows, paseo, env, directory, dispatch } = host;
+    const child = { ...root, id: "child", parentAgentId: root.id };
+    rows.push(child);
+    const captured = barrier();
+    const resume = barrier();
+    const list = paseo.agents.list.bind(paseo.agents);
+    const calls = t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
+      const snapshot = await list(...args);
+      captured.signal();
+      await resume.ready;
+      return snapshot;
+    });
+    const detail = () => runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+    const pending = operation === "detail" ? detail() : operation === "plan"
+      ? dispatch(plan("delayed")) : scanSwarmHostAgents(paseo, { getOpenSeq });
+    await captured.ready;
+    env.ready = false;
+    try {
+      await runtime.onAgentEnded(paseo, { ...child, openSeq: generation });
+      rows[1] = { ...child, nextTurnPending: true };
+      await runtime.onAgentOpened(paseo, { ...child, openSeq: ++generation });
+      await overflowCloseHistory(host);
+      assert.ok(!runtime["retiredCloseSeqByAgent"].has(JSON.stringify(["local", child.id])));
+    } finally {
+      env.ready = true;
+      resume.signal();
+    }
+    const result = await pending;
+    assert.ok(result);
+    if (operation === "explicit") {
+      assert.ok("liveAgentsById" in result && result.ok);
+      assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, scanResult: result }), null);
+      assert.equal(result.openSeqs, undefined);
+    } else {
+      if (operation === "plan") assert.partialDeepStrictEqual(result, { ok: false, code: "CAPACITY_EXCEEDED" });
+      assert.partialDeepStrictEqual(result, { authoritativeCapacity: { totalPendingWakeup: 1, totalAvailableSlots: 0 } });
+      assert.equal(calls.mock.callCount(), 2);
+    }
+    assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+    assert.deepEqual(await readdir(directory), []);
+  });
+}
+
+for (const source of ["no registry", "no generations", "partial generations", "complete generations"]) {
+  test("explicit scan after close history overflow requires complete tree evidence: " + source, async t => {
+    const generations = new Map([root.id, "child", "other-root", "stable", "stable-child"].map(id => [id, 1]));
+    const getOpenSeq = (id: string) => generations.get(id);
+    const host = await fixture(t, 1, source === "no registry" ? {} : { getOpenSeq });
+    const { runtime, rows, paseo, env } = host;
+    const child = { ...root, id: "child", parentAgentId: root.id };
+    rows.push(child, { ...root, id: "other-root" }, { ...root, id: "stable" },
+      { ...root, id: "stable-child", parentAgentId: "stable" });
+    const scanResult = await scanSwarmHostAgents(paseo, source === "no generations" ? {} : { getOpenSeq });
+    assert.ok(scanResult.ok);
+    if (source === "partial generations") {
+      assert.ok(scanResult.openSeqs instanceof Map);
+      scanResult.openSeqs.delete("stable-child");
+    }
+    const detail = (id: string) => runtime.getWorkspaceBoardSnapshot(paseo, id, { dashboardVersion: 1, scanResult });
+    assert.ok(await detail(root.id));
+    assert.ok(await detail("other-root"));
+    assert.ok(await detail("stable"));
+    env.ready = false;
+    try {
+      for (const agent of [child, { id: "other-root" }]) {
+        await runtime.onAgentEnded(paseo, agent);
+        generations.set(agent.id, 2);
+        await runtime.onAgentOpened(paseo, agent);
+      }
+      await overflowCloseHistory(host);
+    } finally {
+      env.ready = true;
+    }
+    assert.ok(runtime["evictedCloseSeq"] > scanResult.scanSeq);
+    assert.equal(await detail(root.id), null);
+    assert.equal(!!await detail("stable"), source === "complete generations");
+    assert.equal(await detail("other-root"), null);
+    assert.ok(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 }));
+  });
+}
+
+test("an ID-only child close preserves the in-flight tree's evidence after unrelated history eviction", async t => {
+  const host = await fixture(t, 1, { getOpenSeq: () => undefined });
+  const { runtime, rows, paseo, env, dispatch, directory } = host;
+  const child = { ...root, id: "child", parentAgentId: root.id };
+  rows.push(child);
+  const key = JSON.stringify(["local", root.id]);
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const checked = await preflight(...args);
+    runtime["preflight"] = preflight;
+    env.ready = false;
+    try {
+      await runtime.onAgentEnded(paseo, { id: child.id });
+      rows[1] = { ...child, nextTurnPending: true };
+      await runtime.onAgentOpened(paseo, { id: child.id });
+      await overflowCloseHistory(host);
+    } finally {
+      env.ready = true;
+    }
+    assert.equal(runtime["treeCloseSeqByOwner"].size, 1);
+    assert.ok(runtime["treeCloseSeqByOwner"].get(key)!.scanSeq > args[0].context.scanSeq);
+    return checked;
+  };
+  denied(await dispatch(plan("still-occupied")), "CAPACITY_EXCEEDED");
+  assert.deepEqual(await readdir(directory), []);
+  assert.equal(runtime["inFlightScansByRoot"].size, 0);
+  await runtime.pruneExpired(env.now + 86_400_001);
+  assert.equal(runtime["treeCloseSeqByOwner"].size, 0);
+});
+
+test("a listed close during each page read bounds internal rescans, unrelated closes leave a clean read alone", async t => {
+  const { paseo, runtime, rows, dispatch, directory } = await fixture(t, 1);
+  rows.push({ ...root, id: "child", parentAgentId: root.id });
+  let id = "unrelated";
+  const list = paseo.agents.list.bind(paseo.agents);
+  const calls = t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
+    const snapshot = await list(...args);
+    await runtime.onAgentEnded(paseo, { id });
+    return snapshot;
+  });
+  assert.ok(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 }));
+  assert.equal(calls.mock.callCount(), 1);
+  id = "child";
+  denied(await dispatch(plan("unstable")), "VERSION_CONFLICT");
+  assert.equal(calls.mock.callCount(), 4);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("4097 unrelated reopens preserve scoped scans and plans but cannot hide a closed or reopened child", async t => {
+  const generations = new Map([root.id, "current", "closed", "reopened", "root-closed", "root-reopened"].map(id => [id, 1]));
+  const getOpenSeq = (id: string) => generations.get(id);
+  const { runtime, rows, paseo, dispatch, env } = await fixture(t, 5, { getOpenSeq });
+  rows.push({ ...root, id: "current", parentAgentId: root.id });
+  for (const id of ["closed", "reopened"]) {
+    rows.push({ ...root, id: "root-" + id }, { ...root, id, parentAgentId: "root-" + id });
+  }
+  const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq });
+  const snapshot = (id: string) => runtime.getWorkspaceBoardSnapshot(paseo, id, { dashboardVersion: 1, scanResult });
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const launch = await preflight(...args);
+    runtime["preflight"] = preflight;
+    // Skip directory refreshes from unrelated open hooks during the simulated burst.
+    env.ready = false;
+    await runtime.onAgentEnded(paseo, { id: "closed" });
+    rows.splice(rows.findIndex(row => row.id === "closed"), 1);
+    await runtime.onAgentEnded(paseo, { id: "reopened", openSeq: 1 });
+    generations.set("reopened", 2);
+    await runtime.onAgentOpened(paseo, { id: "reopened", openSeq: 2 });
+    for (let index = 0; index < 4097; index++) {
+      await runtime.onAgentEnded(paseo, { id: "other-" + index, openSeq: 1 });
+    }
+    for (let index = 0; index < 4097; index++) {
+      await runtime.onAgentOpened(paseo, { id: "other-" + index, openSeq: 2 });
+    }
+    env.ready = true;
+    assert.ok(runtime["evictedCloseSeq"] > args[0].context.scanSeq);
+    assert.ok(!runtime["closedAgents"].has(JSON.stringify(["local", "closed"])));
+    assert.ok(!runtime["retiredCloseSeqByAgent"].has(JSON.stringify(["local", "reopened"])));
+    assert.ok(await snapshot(root.id));
+    assert.equal(await snapshot("root-reopened"), null);
+    assert.equal(await snapshot("root-closed"), null);
+    return launch;
+  };
+  assert.equal(success(await dispatch(plan("still-current"))).dispatches.length, 1);
+});
+
+test("4096 subsequent closes cannot discard a paused binding release or authorize an evicted empty Root", async t => {
+  const { runtime, paseo, state, dispatch, rows } = await fixture(t);
+  const [spec] = success(await dispatch(plan("bound"))).dispatches;
+  const open = nativeOpen(spec, "waiting");
+  assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+  const paused = barrier();
+  const proceed = barrier();
+  t.mock.method(runtime["permissions"], "cancel", async () => {
+    paused.signal();
+    await proceed.ready;
+  }, { times: 1 });
+  const closing = runtime.onAgentEnded(paseo, { id: open.agentId });
+  await paused.ready;
+  const empty = { ...root, id: "evicted" };
+  rows.push(empty);
+  try {
+    await runtime.onAgentEnded(paseo, empty);
+    for (let index = 0; index < 4096; index++) await runtime.onAgentEnded(paseo, { id: "other-" + index });
+    assert.ok(runtime["closedAgents"].size <= 4096);
+    assert.equal(runtime["closedAgents"].has(JSON.stringify(["local", empty.id])), false);
+  } finally {
+    proceed.signal();
+    await closing;
+  }
+  assert.equal(state().reservations[0].status, "released");
+  let refreshes = 0;
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  t.mock.method(paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id !== empty.id) return handle;
+    return Object.assign(handle, { refresh: async () => ({
+      agent: ++refreshes === 1 ? empty : { ...empty, status: "closed" },
+    }) });
+  });
+  denied(await dispatch(plan("late"), empty), "FORBIDDEN_ROLE");
+  assert.ok(refreshes >= 2);
+  assert.equal(runtime.getRootRunSnapshot("local", empty.id), null);
+});
+
+test("an empty Root board read overtaking preflight leaves the first plan eligible without rediscovery", async t => {
+  const { dispatch, runtime, board, state, paseo } = await fixture(t);
+  const preflight = runtime["preflight"].bind(runtime);
+  const key = JSON.stringify(["local", root.id]);
+  let scanSeq = 0;
+  runtime["preflight"] = async (...args) => {
+    const result = await preflight(...args);
+    denied(await board({ action: "read" }), "ROOT_NOT_FOUND");
+    assert.equal(runtime["lastCommittedScanSeq"].get(key), undefined);
+    scanSeq = args[0].context.scanSeq;
+    return result;
+  };
+  const list = t.mock.method(paseo.agents, "list");
+  const prepare = t.mock.fn(runtime["prepare"].bind(runtime));
+  runtime["prepare"] = prepare;
+  success(await dispatch(plan("start")));
+  assert.equal(list.mock.callCount(), 2);
+  assert.equal(prepare.mock.callCount(), 2);
+  assert.equal(runtime["views"].get(key)!.scanSeq, scanSeq);
+  assert.equal(state().reservations.length, 1);
+});
+
+test("active read/events scans publish newer views without fencing the pending plan", async t => {
+  const { dispatch, runtime, board, paseo } = await fixture(t);
+  success(await dispatch(plan("first")));
+  const key = JSON.stringify(["local", root.id]);
+  const start = runtime["lastCommittedScanSeq"].get(key);
+  const preflight = runtime["preflight"].bind(runtime);
+  let latest = runtime["views"].get(key)!;
+  runtime["preflight"] = async (...args) => {
+    const launch = await preflight(...args);
+    success(await board({ action: "read" }));
+    success(await board({ action: "events" }));
+    latest = runtime["views"].get(key)!;
+    assert.ok(latest.scanSeq > args[0].context.scanSeq);
+    assert.equal(runtime["lastCommittedScanSeq"].get(key), start);
+    return launch;
+  };
+  const list = t.mock.method(paseo.agents, "list");
+  success(await dispatch(plan("second")));
+  assert.equal(list.mock.callCount(), 3);
+  assert.equal(runtime["views"].get(key), latest);
+});
+
+for (const occupied of [false, true]) {
+  test("4097 " + (occupied ? "occupied" : "vacant") + " empty Roots preserve in-flight and late first-plan capacity", async t => {
+    const { runtime, rows, paseo, dispatch, directory } = await fixture(t, 1);
+    const roots = ["active-compact", "active-legacy", "late-compact", "late-legacy"].map(id => ({ ...root, id }));
+    rows.splice(0, rows.length, ...roots);
+    const scanResult = await scanSwarmHostAgents(paseo);
+    assert.ok(scanResult.ok);
+    const waiting = barrier();
+    const resume = barrier();
+    const preflight = runtime["preflight"].bind(runtime);
+    const attempts = new Map<string, number>();
+    runtime["preflight"] = async (...args) => {
+      const launch = await preflight(...args);
+      const id = args[0].context.rootCommanderId;
+      attempts.set(id, (attempts.get(id) ?? 0) + 1);
+      if (attempts.size === 2) waiting.signal();
+      if (id.startsWith("active-")) await resume.ready;
+      return launch;
+    };
+    const startPlan = (agent: Row) =>
+      dispatch({ ...plan("initial"), ...(agent.id.endsWith("compact") && { autoDispatch: false }) }, agent);
+    const active = roots.slice(0, 2).map(startPlan);
+    await waiting.ready;
+    const detail = (id: string) => runtime.getWorkspaceBoardSnapshot(paseo, id, { dashboardVersion: 1 });
+    const pending = (agent: Row) => ({ ...root, id: agent.id + "-queued", parentAgentId: agent.id, nextTurnPending: true });
+    rows.push(...roots.map(pending));
+    for (const agent of roots) {
+      const snapshot = await detail(agent.id);
+      assert.equal(snapshot?.state, null);
+      assert.partialDeepStrictEqual(snapshot.authoritativeCapacity, { totalPendingWakeup: 1, totalAvailableSlots: 0 });
+    }
+    const original = rows.splice(0);
+    try {
+      for (let index = 0; index < 4097; index++) {
+        const other = { ...root, id: "poll-" + index };
+        rows[0] = other;
+        if (occupied) rows[1] = pending(other);
+        const snapshot = await detail(other.id);
+        assert.equal(snapshot?.state, null);
+        assert.equal(snapshot.authoritativeCapacity.totalPendingWakeup, occupied ? 1 : 0);
+      }
+    } finally {
+      rows.splice(0, rows.length, ...original);
+      resume.signal();
+    }
+    const discover = runtime["discover"].bind(runtime);
+    const late = new Set(roots.slice(2).map(agent => agent.id));
+    runtime["discover"] = (api, caller, options) =>
+      discover(api, caller, late.delete(caller.id) ? { ...options, scanResult } : options);
+    const results = await Promise.all([...active, ...roots.slice(2).map(startPlan)]);
+    for (const [index, agent] of roots.entries()) {
+      denied(results[index], "CAPACITY_EXCEEDED");
+      assert.partialDeepStrictEqual(results[index], { authoritativeCapacity: { totalPendingWakeup: 1, totalAvailableSlots: 0 } });
+      assert.equal(attempts.get(agent.id), index >= 2 ? 2 : 1);
+      assert.equal(runtime.getRootRunSnapshot("local", agent.id), null);
+    }
+    assert.equal(runtime["emptyRootViews"].size, 4096);
+    assert.equal(runtime["lastCommittedScanSeq"].size, 0);
+    assert.deepEqual(await readdir(directory), []);
+    rows.splice(roots.length);
+    await detail(roots[0].id);
+    assert.equal(runtime["emptyRootViews"].get(JSON.stringify(["local", roots[0].id]))?.view, null);
+  });
+}
+
+for (const protocol of ["compact", "legacy"]) {
+  for (const queued of [false, true]) {
+    test(protocol + " first lifecycle publishes the issuance capacity after V1 sets pending wakeup to " + queued, async t => {
+      const { runtime, rows, paseo, dispatch } = await fixture(t, 2);
+      const events: SwarmUpdatesEvent[] = [];
+      runtime.subscribeUpdates({ serverId: "local", rootCommanderId: root.id, workspaceId: root.workspaceId },
+        event => events.push(event));
+      const worker = { ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true };
+      if (!queued) rows.push(worker);
+      const preflight = runtime["preflight"].bind(runtime);
+      runtime["preflight"] = async (...args) => {
+        const launch = await preflight(...args);
+        assert.equal(args[0].view.pendingWakeupAgentIds.has(worker.id), !queued);
+        if (queued) rows.push(worker);
+        else rows.pop();
+        const detail = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+        assert.equal(detail?.state, null);
+        assert.equal(detail.authoritativeCapacity.totalPendingWakeup, Number(queued));
+        return launch;
+      };
+      const result = success(await dispatch({ ...plan("first"), ...(protocol === "compact" && { autoDispatch: false }) }));
+      assert.equal(result.dispatches.length, 1);
+      const capacity = { totalReserved: 1, totalAvailableSlots: queued ? 0 : 1 };
+      assert.partialDeepStrictEqual(result.authoritativeCapacity, capacity);
+      const published = events.filter(event => event.reason === "lifecycle");
+      assert.equal(published.length, 1);
+      assert.partialDeepStrictEqual(published[0], {
+        runId: result.runId, generation: result.generation, revision: result.revision, ...capacity,
+      });
+    });
+  }
+
+  for (const delayed of [false, true]) {
+    test("the latest zero occupancy frees the first " + protocol + " slot, older detail delayed = " + delayed, async t => {
+      const { runtime, dispatch, rows, paseo, state } = await fixture(t, 1);
+      const key = JSON.stringify(["local", root.id]);
+      rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+      const detail = () => runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+      const preflight = runtime["preflight"].bind(runtime);
+      let latestSeq = 0;
+      const checks = t.mock.fn(async (...args: Parameters<typeof preflight>) => {
+        const launch = await preflight(...args);
+        assert.ok(args[0].view.pendingWakeupAgentIds.has("queued"));
+        const captured = barrier();
+        const resume = barrier();
+        const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+        t.mock.method(runtime, "verifyWorkspaceCommander", async (...params: Parameters<typeof verify>) => {
+          captured.signal();
+          if (delayed) await resume.ready;
+          return verify(...params);
+        }, { times: 1 });
+        const older = detail();
+        await captured.ready;
+        if (!delayed) await older;
+        rows.pop();
+        const latest = await detail().finally(resume.signal);
+        assert.equal(latest?.state, null);
+        assert.partialDeepStrictEqual(latest.authoritativeCapacity, { totalPendingWakeup: 0, totalAvailableSlots: 1 });
+        latestSeq = runtime["emptyRootViews"].get(key)?.scanSeq ?? 0;
+        const late = await older;
+        assert.equal(late?.state, null);
+        assert.equal(late.authoritativeCapacity.totalPendingWakeup, 1);
+        assert.equal(runtime["lastCommittedScanSeq"].size, 0);
+        return launch;
+      });
+      runtime["preflight"] = checks;
+      const result = success(await dispatch({ ...plan("cleared"), ...(protocol === "compact" && { autoDispatch: false }) }));
+      assert.equal(checks.mock.callCount(), 1);
+      assert.equal(result.dispatches.length, 1);
+      assert.equal(state().reservations.length, 1);
+      assert.partialDeepStrictEqual(result.authoritativeCapacity, { totalPendingWakeup: 0, totalReserved: 1 });
+      assert.equal(runtime["emptyRootViews"].has(key), false);
+      const view = runtime["views"].get(key)!;
+      assert.ok(latestSeq > 0);
+      assert.equal(view.scanSeq, latestSeq);
+      assert.deepEqual(view.agents, []);
+      assert.equal(view.pendingWakeupAgentIds.size, 0);
+      assert.equal(view.context.agentsById.has("queued"), false);
+    });
+  }
+
+  test("empty V1 occupancy fences the first " + protocol + " reservation without advancing the write watermark", async t => {
+    const { runtime, dispatch, rows, paseo, directory } = await fixture(t, 1);
+    const preflight = runtime["preflight"].bind(runtime);
+    const checks = t.mock.fn(async (...args: Parameters<typeof preflight>) => {
+      const launch = await preflight(...args);
+      rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+      const detail = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+      assert.equal(detail?.state, null);
+      assert.partialDeepStrictEqual(detail.authoritativeCapacity, {
+        totalPendingWakeup: 1, totalReserved: 0, totalAvailableSlots: 0,
+      });
+      assert.equal(runtime["lastCommittedScanSeq"].size, 0);
+      assert.equal(runtime["views"].size, 0);
+      return launch;
+    });
+    runtime["preflight"] = checks;
+    const result = await dispatch({ ...plan("initial"), ...(protocol === "compact" && { autoDispatch: false }) });
+    denied(result, "CAPACITY_EXCEEDED");
+    assert.partialDeepStrictEqual(result, { authoritativeCapacity: { totalPendingWakeup: 1, totalAvailableSlots: 0 } });
+    assert.equal(checks.mock.callCount(), 1);
+    assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+    assert.deepEqual(await readdir(directory), []);
+    runtime["preflight"] = preflight;
+    rows.pop();
+    success(await dispatch(plan("released")));
+    assert.equal(runtime["emptyRootViews"].size, 0);
+  });
+
+  for (const when of ["before", "after"]) {
+    test(protocol + " ticket expiring " + when + " the first rename cannot be delivered or retain capacity", async t => {
+      const { runtime, dispatch, directory, env, state } = await fixture(t, 1);
+      const store = runtime["store"];
+      const write = store["writeSnapshot"].bind(store);
+      store["writeSnapshot"] = async (...args) => {
+        store["writeSnapshot"] = write;
+        const deadline = JSON.parse(args[1]).reservations[0].expiresAtMs;
+        if (when === "before") env.now = deadline + 1;
+        const committed = await write(...args);
+        if (when === "after") env.now = deadline + 1;
+        return committed;
+      };
+      const input = { ...plan("initial"), ...(protocol === "compact" && { autoDispatch: false }) };
+      const result = await dispatch(input);
+      if (when === "before") {
+        denied(result, "RESERVATION_UNAVAILABLE");
+        assert.equal(state(), null);
+        assert.deepEqual(await readdir(directory), []);
+        return;
+      }
+      const delivered = success(result);
+      assert.deepEqual(delivered.dispatches, []);
+      assert.partialDeepStrictEqual(delivered.authoritativeCapacity, { totalReserved: 0, totalAvailableSlots: 1 });
+      if (protocol === "compact") {
+        assert.partialDeepStrictEqual(delivered.results, [{ state: "failed", errorCode: "RESERVATION_UNAVAILABLE" }]);
+        assert.partialDeepStrictEqual(state().dispatchJobs, [{ phase: "failed", errorCode: "RESERVATION_UNAVAILABLE" }]);
+      }
+      assert.equal(delivered.eventSeq, state().journal?.seq);
+      assert.equal(state().reservations[0].status, "expired");
+      const disk = JSON.parse(await readFile(join(directory, (await readdir(directory))[0]), "utf8"));
+      assert.deepEqual(disk.reservations, state().reservations);
+      assert.partialDeepStrictEqual(success(await dispatch(input)), {
+        replayed: true, dispatches: [], existingReservations: [{ status: "expired" }],
+      });
+    });
+  }
+}
+
+for (const action of ["newRun", "resetCorrupted", "reset_corrupted"]) {
+  test(action + " publishes the capacity of the replacement run at its own revision", async t => {
+    const { runtime, rows, directory, dispatch, board, paseo, state } = await fixture(t, 2);
+    if (action === "newRun") {
+      success(await runtime["store"].getOrCreateRun("local", root.id, "initial"));
+    } else {
+      await writeFile(join(directory, fileName("local", root.id)), "{broken");
+      denied(await dispatch(plan("blocked")), "SNAPSHOT_CORRUPTED");
+    }
+    const previous = state().board.runId;
+    const events: SwarmUpdatesEvent[] = [];
+    runtime.subscribeUpdates({ rootCommanderId: root.id, workspaceId: root.workspaceId }, event => events.push(event));
+    const worker = { ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true };
+    if (action === "reset_corrupted") {
+      rows.push(worker);
+      success(await board({ action, operationId: "restore", expectedVersion: 0 }));
+    } else {
+      const preflight = runtime["preflight"].bind(runtime);
+      runtime["preflight"] = async (...args) => {
+        const launch = await preflight(...args);
+        rows.push(worker);
+        const latest = await runtime.getWorkspaceBoardSummary(paseo, root.id);
+        assert.ok(latest);
+        return launch;
+      };
+      const receipt = success(await dispatch({ ...plan("issued"), [action]: true }));
+      assert.equal(receipt.dispatches.length, 1);
+      assert.partialDeepStrictEqual(receipt.authoritativeCapacity, { totalReserved: 1, totalAvailableSlots: 0 });
+    }
+    const { runId, generation, revision } = state().board;
+    assert.notEqual(runId, previous);
+    const reason = action === "newRun" ? "lifecycle" : "reset";
+    const published = events.filter(event => event.reason === reason);
+    assert.equal(published.length, 1);
+    const reserved = action === "reset_corrupted" ? 0 : 1;
+    assert.partialDeepStrictEqual(published[0], {
+      runId, generation, revision, totalAvailableSlots: 1 - reserved, totalReserved: reserved,
+    });
+  });
+}
+
+for (const action of ["newRun", "resetCorrupted"]) {
+  test(action + " rollback after rename preserves the latest published view and discards the pending plan", async t => {
+    const { runtime, rows, directory, dispatch, paseo, state } = await fixture(t, 2);
+    const store = runtime["store"];
+    const path = join(directory, fileName("local", root.id));
+    if (action === "newRun") success(await store.getOrCreateRun("local", root.id, "initial"));
+    else {
+      await writeFile(path, "{broken");
+      denied(await dispatch(plan("blocked")), "SNAPSHOT_CORRUPTED");
+    }
+    const key = JSON.stringify(["local", root.id]);
+    const events: SwarmUpdatesEvent[] = [];
+    runtime.subscribeUpdates({ rootCommanderId: root.id }, event => events.push(event));
+    const preflight = runtime["preflight"].bind(runtime);
+    let latest = runtime["views"].get(key);
+    runtime["preflight"] = async (...args) => {
+      const launch = await preflight(...args);
+      rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+      assert.ok(await runtime.getWorkspaceBoardSummary(paseo, root.id));
+      latest = runtime["views"].get(key);
+      return launch;
+    };
+    const previous = state();
+    const controller = new AbortController();
+    const write = store["writeSnapshot"].bind(store);
+    let hadPendingView = false;
+    store["writeSnapshot"] = async (...args) => {
+      store["writeSnapshot"] = write;
+      const written = await write(...args);
+      hadPendingView = written && runtime["pendingPlanViews"].has(key);
+      controller.abort();
+      return written;
+    };
+    denied(await runtime.planDispatch(paseo, root, { ...plan("replacement"), [action]: true }, controller.signal), "ABORTED");
+    assert.equal(hadPendingView, true);
+    assert.equal(runtime["pendingPlanViews"].size, 0);
+    assert.ok(latest?.pendingWakeupAgentIds.has("queued"));
+    assert.equal(runtime["views"].get(key), latest);
+    assert.equal(state().board.runId, previous.board.runId);
+    assert.equal(events.some(event => event.reason === "reset" || event.reason === "lifecycle"), false);
+    if (previous.corrupted) assert.deepEqual(await readdir(directory), [fileName("local", root.id) + ".corrupt"]);
+    else assert.equal(JSON.parse(await readFile(path, "utf8")).board.runId, previous.board.runId);
+  });
+}
+
+test("failed first publication discards the pending plan view before a clean retry", async t => {
+  const { runtime, rows, dispatch, paseo, directory } = await fixture(t, 2);
+  const events: SwarmUpdatesEvent[] = [];
+  runtime.subscribeUpdates({ rootCommanderId: root.id }, event => events.push(event));
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    runtime["preflight"] = preflight;
+    const launch = await preflight(...args);
+    rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+    assert.ok(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 }));
+    return launch;
+  };
+  const store = runtime["store"];
+  const write = store["writeSnapshot"].bind(store);
+  store["writeSnapshot"] = async () => {
+    store["writeSnapshot"] = write;
+    throw new Error("snapshot write failed");
+  };
+  const input = plan("retry");
+  denied(await dispatch(input), "WRITE_FAILED");
+  assert.equal(events.length, 0);
+  assert.equal(runtime["views"].size, 0);
+  assert.equal(runtime["pendingPlanViews"].size, 0);
+  assert.deepEqual(await readdir(directory), []);
+  rows.pop();
+  const result = success(await dispatch(input));
+  assert.partialDeepStrictEqual(result.authoritativeCapacity, { totalAvailableSlots: 1, totalReserved: 1 });
+  assert.partialDeepStrictEqual(events.find(event => event.reason === "lifecycle"), {
+    runId: result.runId, revision: result.revision, totalAvailableSlots: 1, totalReserved: 1,
+  });
+  assert.equal(runtime["pendingPlanViews"].size, 0);
+});
+
+test("a first plan carries the newer empty V1 occupancy into its receipt and published view", async t => {
+  const { runtime, dispatch, rows, paseo } = await fixture(t, 2);
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const launch = await preflight(...args);
+    rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+    await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+    return launch;
+  };
+  const result = success(await dispatch(plan("first")));
+  assert.partialDeepStrictEqual(result.authoritativeCapacity, { totalPendingWakeup: 1, totalReserved: 1, totalAvailableSlots: 0 });
+  assert.equal(runtime["emptyRootViews"].size, 0);
+  assert.ok(runtime["views"].get(JSON.stringify(["local", root.id]))?.pendingWakeupAgentIds.has("queued"));
+});
+
+test("a newer V1 wakeup consumes the last slot of an older plan without a scan retry", async t => {
+  const { runtime, dispatch, rows, state, paseo } = await fixture(t, 2);
+  success(await dispatch(plan("first")));
+  const preflight = runtime["preflight"].bind(runtime);
+  const key = JSON.stringify(["local", root.id]);
+  const fence = runtime["lastCommittedScanSeq"].get(key);
+  const checks = t.mock.fn(async (...args: Parameters<typeof preflight>) => {
+    const launch = await preflight(...args);
+    rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+    const detail = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+    assert.partialDeepStrictEqual(detail?.summary?.authoritativeCapacity, {
+      totalPendingWakeup: 1, totalReserved: 1, totalAvailableSlots: 0,
+    });
+    assert.equal(runtime["lastCommittedScanSeq"].get(key), fence);
+    return launch;
+  });
+  runtime["preflight"] = checks;
+  const result = await dispatch(plan("second"));
+  denied(result, "CAPACITY_EXCEEDED");
+  assert.partialDeepStrictEqual(result, { authoritativeCapacity: { totalPendingWakeup: 1, totalAvailableSlots: 0 } });
+  assert.equal(checks.mock.callCount(), 1);
+  assert.equal(state().reservations.length, 1);
+});
+
+test("a later first publication during the empty V1 lookup refreshes the directory and returns the new run", async t => {
+  const { runtime, paseo, dispatch, rows } = await fixture(t);
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    success(await dispatch(plan("published")));
+    rows.push({ ...root, id: "queued", parentAgentId: root.id, nextTurnPending: true });
+    return verify(...args);
+  }, { times: 1 });
+  const list = t.mock.method(paseo.agents, "list");
+  const result = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1, workspaceId: root.workspaceId });
+  assert.ok(result?.state);
+  assert.equal(result.summary.tasks[0].taskId, "published");
+  assert.equal(result.summary.authoritativeCapacity.totalPendingWakeup, 1);
+  assert.equal(list.mock.callCount(), 3);
+});
+
+test("an empty V1 probe sees the earlier plan that committed during its catalog lookup", async t => {
+  const { runtime, paseo, dispatch } = await fixture(t);
+  const started = barrier();
+  const resume = barrier();
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const result = await preflight(...args);
+    started.signal();
+    await resume.ready;
+    return result;
+  };
+  const pending = dispatch(plan("published"));
+  await started.ready;
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    resume.signal();
+    await pending;
+    return verify(...args);
+  }, { times: 1 });
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+  assert.ok(snapshot?.state);
+  assert.equal(snapshot.dashboard.runId, success(await pending).runId);
+  assert.equal(snapshot.summary.tasks[0].taskId, "published");
+});
+
+test("a real post between preflight and the Root lock reacquires claims and repeats preflight", async t => {
+  const { runtime, paseo, dispatch, state } = await fixture(t);
+  success(await dispatch(plan("first")));
+  const preflight = t.mock.fn(runtime["preflight"].bind(runtime));
+  runtime["preflight"] = preflight;
+  const lock = runtime["store"].withRootLock.bind(runtime["store"]);
+  t.mock.method(runtime["store"], "withRootLock", async (...args: Parameters<typeof lock>) => {
+    success(await runtime.executeBoardAction(paseo, root, {
+      action: "post", operationId: "winner", messageKind: "finding", body: "Ready", expectedVersion: 1,
+    }));
+    return lock(...args);
+  }, { times: 1 });
+  const list = t.mock.method(paseo.agents, "list");
+  const result = success(await dispatch({ operationId: "write", tasks: [{ ...task, taskId: "edit", writePaths: ["a.ts"] }] }));
+  assert.equal(preflight.mock.callCount(), 2);
+  assert.equal(list.mock.callCount(), 3);
+  assert.equal(result.replayed, false);
+  assert.equal(state().reservations.length, 2);
+});
+
+for (const race of ["visible", "sibling", "exited"] as const) {
+  test("drop_task compares the original scan only with its target attempt: " + race, async t => {
+    const { runtime, paseo, rows, board, dispatch, state } = await fixture(t);
+    const [target, sibling] = success(await dispatch({ operationId: "batch", tasks: [
+      { ...task, taskId: "target" }, { ...task, taskId: "sibling" },
+    ] })).dispatches;
+    const bind = async (spec: SwarmDispatch) => {
+      const request = nativeOpen(spec, spec.taskId);
+      assert.ok((await runtime.authorizeOpenBefore(paseo, request, openContext)).authorized);
+      return { ...root, id: request.agentId, labels: request.labels, parentAgentId: root.id };
+    };
+    if (race === "sibling") await bind(target); // Initial registration grace, absent from both scans.
+    const list = paseo.agents.list.bind(paseo.agents);
+    t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
+      const row = await bind(race === "sibling" ? sibling : target);
+      if (race === "exited") await runtime.onAgentEnded(paseo, row);
+      else rows.push(row);
+      return list(...args);
+    }, { times: 1 });
+    const drop = { action: "resolve", resolution: "drop_task", taskId: "target", expectedVersion: 1, operationId: "drop" };
+    denied(await board(drop), race === "sibling" ? "INVALID_TRANSITION" : "VERSION_CONFLICT");
+    assert.equal(state().board.tasks[0].status, "pending");
+    assert.equal(state().reservations[0].status, race === "exited" ? "released" : "bound");
+    if (race === "exited") success(await board(drop));
+    else denied(await board(drop), "INVALID_TRANSITION");
+  });
+}
+
+test("drop_task rescans after a sibling binds and settles only the unbound target", async t => {
+  const { runtime, paseo, rows, board, dispatch, state } = await fixture(t);
+  const [spec] = success(await dispatch({ operationId: "both", tasks: [
+    { ...task, taskId: "sibling" }, { ...task, taskId: "unbound" },
+  ] })).dispatches;
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    const open = nativeOpen(spec, "worker");
+    assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+    rows.push({ ...root, id: open.agentId, labels: open.labels, parentAgentId: root.id });
+    return verify(...args);
+  }, { times: 1 });
+  const list = t.mock.method(paseo.agents, "list");
+  const result = success(await board({
+    action: "resolve", resolution: "drop_task", taskId: "unbound", expectedVersion: 1, operationId: "drop",
+  }));
+  assert.equal(list.mock.callCount(), 2);
+  assert.partialDeepStrictEqual(result, { dropped: true, taskId: "unbound" });
+  assert.deepEqual(state().reservations.map(ticket => ticket.status), ["bound", "released"]);
+});
+
+test("a close during plan preflight releases the slot and fresh discovery cannot revive the pending wakeup", async t => {
+  const { runtime, dispatch, rows, paseo, state } = await fixture(t, 1);
+  const [spec] = success(await dispatch(plan("old"))).dispatches;
+  const open = nativeOpen(spec, "worker");
+  assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+  rows.push({ ...root, id: open.agentId, labels: open.labels, parentAgentId: root.id, nextTurnPending: true });
+  assert.equal((await runtime.getWorkspaceBoardSummary(paseo, root.id))?.authoritativeCapacity.totalPendingWakeup, 1);
+  const key = JSON.stringify(["local", root.id]);
+  const preflight = runtime["preflight"].bind(runtime);
+  let closed = 0;
+  runtime["preflight"] = async (...args) => {
+    const result = await preflight(...args);
+    if (closed) {
+      assert.equal(args[0].view.pendingWakeupAgentIds.has(open.agentId), false);
+      assert.equal(args[0].view.context.agentsById.has(open.agentId), false);
+      return result;
+    }
+    assert.ok(args[0].view.pendingWakeupAgentIds.has(open.agentId));
+    // The host list deliberately lags the close.
+    await runtime.onAgentEnded(paseo, { id: open.agentId });
+    closed = runtime["lastCommittedScanSeq"].get(key)!;
+    assert.ok(closed > args[0].context.scanSeq);
+    return result;
+  };
+  const next = success(await dispatch(plan("replacement")));
+  assert.partialDeepStrictEqual(next.authoritativeCapacity, { totalPendingWakeup: 0, totalReserved: 1, totalAvailableSlots: 0 });
+  assert.deepEqual(state().reservations.map(ticket => ticket.status), ["released", "reserved"]);
+  const view = runtime["views"].get(key)!;
+  assert.ok(view.scanSeq > closed);
+  assert.equal(view.pendingWakeupAgentIds.has(open.agentId), false);
+  assert.equal(runtime.getAllProtectedAgentIds().has(open.agentId), false);
+});
+
+test("an empty Root closed after preflight cannot publish its first plan without a newer open", async t => {
+  let openSeq = 4;
+  const { runtime, paseo, directory, dispatch } = await fixture(t, 1, { getOpenSeq: () => openSeq });
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const launch = await preflight(...args);
+    runtime["preflight"] = preflight;
+    await runtime.onAgentEnded(paseo, { ...root, openSeq });
+    return launch;
+  };
+  denied(await dispatch(plan("new")), "FORBIDDEN_ROLE");
+  denied(await dispatch(plan("new")), "FORBIDDEN_ROLE");
+  assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+  assert.deepEqual(await readdir(directory), []);
+  await runtime.onAgentOpened(paseo, { ...root, openSeq: ++openSeq });
+  await runtime.onAgentEnded(paseo, { ...root, openSeq: openSeq - 1 });
+  assert.equal(success(await dispatch(plan("new"))).generation, 1);
+});
+
+for (const initial of [1, undefined] as const) {
+  test("closing and reopening an empty Root during nextRunGeneration fences openSeq " + initial, async t => {
+    let openSeq: number | undefined = initial;
+    const { runtime, paseo, directory, dispatch } = await fixture(t, 1, { getOpenSeq: () => openSeq });
+    const store = runtime["store"];
+    const generation = store.nextRunGeneration.bind(store);
+    t.mock.method(store, "nextRunGeneration", async (...args: Parameters<typeof generation>) => {
+      const next = await generation(...args);
+      await runtime.onAgentEnded(paseo, { ...root, openSeq });
+      openSeq = (openSeq ?? 0) + 1;
+      await runtime.onAgentOpened(paseo, { ...root, openSeq });
+      return next;
+    }, { times: 1 });
+    const result = await dispatch(plan("first"));
+    assert.equal(result.ok, false);
+    assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+    assert.deepEqual(await readdir(directory), []);
+    assert.equal(success(await dispatch(plan("first"))).generation, 1);
+  });
+}
+
+test("an openSeq first appearing at rename invalidates an in-flight request without a close hook", async t => {
+  let openSeq: number | undefined;
+  const { runtime, directory, dispatch } = await fixture(t, 1, { getOpenSeq: () => openSeq });
+  const store = runtime["store"];
+  const write = store["writeSnapshot"].bind(store);
+  store["writeSnapshot"] = (...args) => {
+    openSeq = 1;
+    return write(...args);
+  };
+  assert.equal((await dispatch(plan("first"))).ok, false);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("a six-label host with a capability registry checks tool revocation at the first write", async t => {
+  const { runtime, env, dispatch, directory } = await fixture(t);
+  const store = runtime["store"];
+  const write = store["writeSnapshot"].bind(store);
+  store["writeSnapshot"] = (...args) => {
+    env.native = false;
+    return write(...args);
+  };
+  denied(await dispatch(plan("legacy")), "TOOL_DISABLED");
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("manual tickets and receipts survive cancellation at first publication with no second write", async t => {
+  const { runtime, paseo, state, directory, dispatch } = await fixture(t);
+  const controller = new AbortController();
+  const store = runtime["store"];
+  const write = store["writeSnapshot"].bind(store);
+  const snapshots: SwarmRootRuntimeState[] = [];
+  store["writeSnapshot"] = (...args) => {
+    snapshots.push(JSON.parse(args[1]));
+    if (snapshots.length === 2) controller.abort();
+    return write(...args);
+  };
+  store.subscribe(() => controller.abort());
+  const input = { ...plan("manual"), autoDispatch: false };
+  const result = success(await runtime.planDispatch(paseo, root, input, controller.signal));
+  assert.equal(result.dispatches.length, 1);
+  assert.equal(snapshots.length, 1);
+  const ticket = snapshots[0].reservations[0];
+  assert.ok(ticket.ticketDigest);
+  assert.equal(ticket.expiresAtMs, start + 90_000);
+  assert.equal(ticket.expiresAtMs, result.dispatches[0].expiresAtMs);
+  assert.deepEqual(snapshots[0].reservations, state().reservations);
+  assert.equal(snapshots[0].board.operationReceipts[0].operationId, input.operationId);
+  const disk = await readFile(join(directory, (await readdir(directory))[0]), "utf8");
+  assert.ok(!disk.includes(result.dispatches[0].createAgentParams.labels[SWARM_TICKET_LABEL_KEY]));
+  assert.partialDeepStrictEqual(success(await dispatch(input)), {
+    replayed: true, dispatches: [], existingReservations: [{ status: "reserved", expiresAtMs: ticket.expiresAtMs }],
+  });
+});
+
+test("an unevaluated compact launch cannot issue a manual ticket", async t => {
+  const { runtime, dispatch, directory } = await fixture(t);
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const launch = await preflight(...args);
+    assert.ok(launch.compact);
+    return { ...launch, evaluated: false, decisions: new Map() };
+  };
+  denied(await dispatch({ ...plan("unchecked"), autoDispatch: false }), "VERSION_CONFLICT");
+  assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("a replay observed in generation one cannot launch again after a replacement run wins", async t => {
+  const { runtime, board, dispatch, state } = await fixture(t);
+  const input = { ...plan("original"), autoDispatch: false };
+  const first = success(await dispatch(input));
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const launch = await preflight(...args);
+    runtime["preflight"] = preflight;
+    assert.equal(launch.observedReplayRunId, first.runId);
+    success(await board({ action: "complete_run", operationId: "complete", expectedVersion: first.revision }));
+    assert.equal(success(await dispatch(plan("replacement"))).generation, 2);
+    return launch;
+  };
+  denied(await dispatch(input), "VERSION_CONFLICT");
+  assert.deepEqual(state().board.tasks.map(task => task.taskId), ["replacement"]);
+  assert.equal(state().reservations.length, 1);
+});
+
+for (const action of ["plan", "board"] as const) {
+  test(action + " aborts a blocked catalog wait before the shared lookup resolves", async t => {
+    const started = barrier();
+    const resume = barrier();
+    const { runtime, paseo, directory } = await fixture(t, 2, {
+      catalogCache: { ensureFreshDetailed: async () => {
+        started.signal();
+        await resume.ready;
+        return { providers: [], fresh: false };
+      } },
+    });
+    const controller = new AbortController();
+    const pending = action === "plan" ? runtime.planDispatch(paseo, root, plan("first"), controller.signal)
+      : runtime.executeBoardAction(paseo, root, { action: "read" }, controller.signal);
+    await started.ready;
+    controller.abort();
+    try {
+      const result = await Promise.race([pending, new Promise<null>(resolve => setImmediate(() => resolve(null)))]);
+      assert.deepEqual(result, { ok: false, code: "ABORTED" });
+    } finally {
+      resume.signal();
+    }
+    assert.deepEqual(await readdir(directory), []);
+  });
+}
+
+for (const phase of ["draft", "store", "rename"] as const) {
+  test("aborting the first plan during " + phase + " leaves no snapshot or publication", async t => {
+    const { runtime, paseo, directory } = await fixture(t);
+    const store = runtime["store"];
+    const controller = new AbortController();
+    const published = t.mock.fn();
+    store.subscribe(published);
+    if (phase === "rename") {
+      const write = store["writeSnapshot"].bind(store);
+      store["writeSnapshot"] = async (...args) => {
+        const saved = await write(...args);
+        controller.abort();
+        return saved;
+      };
+    } else {
+      const generation = store.nextRunGeneration.bind(store);
+      let calls = 0;
+      t.mock.method(store, "nextRunGeneration", async (...args: Parameters<typeof generation>) => {
+        const next = await generation(...args);
+        if (++calls === (phase === "draft" ? 1 : 2)) controller.abort();
+        return next;
+      });
+    }
+    denied(await runtime.planDispatch(paseo, root, plan("first"), controller.signal), "ABORTED");
+    assert.equal(runtime.getRootRunSnapshot("local", root.id), null);
+    assert.equal(published.mock.callCount(), 0);
+    assert.deepEqual(await readdir(directory), []);
+  });
+}
+
+for (const action of ["plan", "post", "complete_run"] as const) {
+  test("cancellation at the existing " + action + " snapshot boundary preserves the original ledger", async t => {
+    const { runtime, paseo, dispatch, state, directory } = await fixture(t);
+    const first = success(await dispatch(plan("initial")));
+    await runtime.flush();
+    const before = state();
+    const path = join(directory, (await readdir(directory))[0]);
+    const disk = await readFile(path);
+    const controller = new AbortController();
+    const store = runtime["store"];
+    const write = store["writeSnapshot"].bind(store);
+    store["writeSnapshot"] = (...args) => {
+      controller.abort();
+      return write(...args);
+    };
+    const result = action === "plan" ? await runtime.planDispatch(paseo, root, plan("new"), controller.signal)
+      : await runtime.executeBoardAction(paseo, root, { action, operationId: action, expectedVersion: first.revision,
+        ...(action === "post" && { messageKind: "finding", body: "Ready" }) }, controller.signal);
+    denied(result, "ABORTED");
+    assert.equal(state(), before);
+    assert.deepEqual(await readFile(path), disk);
+  });
+}
+
+test("an update overtaken by a turn rechecks the member and the task version exactly once", async t => {
+  const { runtime, paseo, dispatch, attach, board, state } = await fixture(t);
+  const worker = await attach(success(await dispatch(plan("work"))).dispatches[0], "worker");
+  success(await board(claim("work"), worker));
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    await runtime.onAgentTurn(paseo, root);
+    return verify(...args);
+  }, { times: 1 });
+  const update = { action: "update", status: "in_progress", taskId: "work", operationId: "progress", expectedVersion: 2 };
+  assert.partialDeepStrictEqual(success(await board(update, worker)), { replayed: false, taskVersion: 3 });
+  const list = t.mock.method(paseo.agents, "list");
+  denied(await board({ ...update, operationId: "outdated" }, worker), "VERSION_CONFLICT");
+  assert.equal(list.mock.callCount(), 1);
+  assert.equal(state().board.tasks[0].version, 3);
+});
+
+for (const operation of ["plan", "post"] as const) {
+  test(operation + " stops after three fresh scans when each lock acquisition is overtaken by a commit", async t => {
+    const { runtime, dispatch, board, state, paseo } = await fixture(t);
+    const first = success(await dispatch(plan("initial")));
+    const list = paseo.agents.list.bind(paseo.agents);
+    let polling = false;
+    let attempts = 0;
+    t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
+      if (!polling) {
+        attempts++;
+        assert.ok(attempts <= 4);
+        polling = true;
+        const current = state();
+        success(await runtime["store"].saveState(current, { reservations: [...current.reservations] }));
+        polling = false;
+      }
+      return list(...args);
+    });
+    const result = operation === "plan" ? await dispatch(plan("new")) : await board({
+      action: "post", messageKind: "finding", body: "Progress", expectedVersion: first.revision, operationId: "post",
+    });
+    assert.deepEqual(result, { ok: false, code: "VERSION_CONFLICT" });
+    assert.equal(attempts, 4);
+    assert.equal(state().board.revision, first.revision);
+    assert.equal(state().reservations.length, 1);
+  });
+}
+
+test("explicit run, generation and store CAS conflicts do not trigger discovery retries", async t => {
+  const { runtime, dispatch, board, state, paseo } = await fixture(t);
+  const first = success(await dispatch(plan("initial")));
+  const list = t.mock.method(paseo.agents, "list");
+  const post = { action: "post", messageKind: "finding", body: "Progress", expectedVersion: first.revision, operationId: "post" };
+  for (const target of [{ runId: "different" }, { generation: first.generation + 1 }]) {
+    denied(await dispatch({ ...plan("new"), ...target }), "VERSION_CONFLICT");
+    denied(await board({ ...post, ...target }), "VERSION_CONFLICT");
+  }
+  assert.equal(list.mock.callCount(), 4);
+  t.mock.method(runtime["store"], "saveState", async () => ({ ok: false, code: "VERSION_CONFLICT" }));
+  denied(await dispatch(plan("new")), "VERSION_CONFLICT");
+  denied(await board(post), "VERSION_CONFLICT");
+  assert.equal(list.mock.callCount(), 6);
+  assert.equal(state().board.revision, first.revision);
+});
+
+test("a newer turn cannot hide a configuration change during preflight", async t => {
+  const { runtime, dispatch, env, paseo, state } = await fixture(t);
+  const first = success(await dispatch(plan("initial")));
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const result = await preflight(...args);
+    env.settings.presets[0].members[0].model = "different";
+    await runtime.onAgentTurn(paseo, root);
+    return result;
+  };
+  const list = t.mock.method(paseo.agents, "list");
+  denied(await dispatch(plan("new")), "VERSION_CONFLICT");
+  assert.equal(list.mock.callCount(), 2);
+  assert.equal(state().board.revision, first.revision);
+});
+
+test("a fresh plan scan rejects a session model override introduced after preflight", async t => {
+  const { runtime, rows, dispatch, board, state } = await fixture(t);
+  const initial = success(await dispatch(plan("existing")));
+  const preflight = runtime["preflight"].bind(runtime);
+  runtime["preflight"] = async (...args) => {
+    const result = await preflight(...args);
+    success(await board({ action: "post", messageKind: "finding", body: "Ready", operationId: "post", expectedVersion: initial.revision }));
+    rows[0] = { ...root, metadata: { [METADATA_KEYS.memberOverrides]: { backend: { provider: "codex", model: "other" } } } };
+    return result;
+  };
+  denied(await dispatch(plan("changed")), "VERSION_CONFLICT");
+  assert.deepEqual(state().board.tasks.map(task => task.taskId), ["existing"]);
+});
+
+test("a concurrent post advances the revision and a fresh scan preserves the losing writer's expectedVersion", async t => {
+  const { runtime, state, board, dispatch, paseo } = await fixture(t);
+  const { revision } = success(await dispatch(plan("first")));
+  const input = { action: "post", messageKind: "finding", body: "Progress", expectedVersion: revision };
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    success(await board({ ...input, operationId: "winner" }));
+    return verify(...args);
+  }, { times: 1 });
+  const list = t.mock.method(paseo.agents, "list");
+  denied(await board({ ...input, operationId: "loser" }), "VERSION_CONFLICT");
+  assert.equal(list.mock.callCount(), 3);
+  assert.equal(state().board.messages.length, 1);
 });
 
 test("post replays across restart and both ring evictions before applying the current revision check", async t => {
@@ -2214,7 +3494,7 @@ test("pre-publication rollback EIO retains the cancelled cold open's binding, sc
   assert.ok(staged && "view" in staged);
   assert.ok(staged.view.liveAgentsById.has(worker.id));
   assert.equal(cold["views"].get(key), staged.view);
-  assert.equal(cold["lastCommittedScanSeq"].get(key), staged.scanSeq);
+  assert.ok(cold["lastCommittedScanSeq"].get(key)! > staged.view.scanSeq);
   assert.equal(pending.size, 0);
   assert.deepEqual(rootEvents.map(event => [event.reason, event.totalAvailableSlots, event.totalReserved]), [["capacity", 1, 0]]);
   assert.deepEqual(workspaceEvents, rootEvents);

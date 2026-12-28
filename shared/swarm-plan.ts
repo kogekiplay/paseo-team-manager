@@ -492,7 +492,16 @@ export function formatSwarmAgentTitle(prefix: string, title: string, copyIndex?:
   const role = TeamMemberSchema.shape.roleId.parse(prefix.trim().replace(/^\[(.+)\]$/, "$1"));
   const copy = copyIndex !== undefined && copyIndex > 1 ? ` #${copyIndex}` : "";
   const summary = requiredText(title, "title").replace(/\s+/g, " ");
-  return truncate(`[${role}]${copy} ${summary}`, MAX_AGENT_TITLE_CHARS);
+  const escapedRole = role.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const sameRole = new RegExp(String.raw`^\[${escapedRole}\](?:\s*#\d+(?=\s|\[|$))?\s*`, "i");
+  let body = summary;
+  while (true) {
+    const match = sameRole.exec(body);
+    if (!match) break;
+    body = body.slice(match[0].length).trimStart();
+  }
+  const heading = `[${role}]${copy}`;
+  return truncate(body ? `${heading} ${body}` : heading, MAX_AGENT_TITLE_CHARS);
 }
 
 export type SwarmContextHandoffSpec = SwarmPlanTaskSpec & {

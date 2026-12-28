@@ -233,6 +233,29 @@ test("a text-only MCP host can dispatch, subscribe, retry and complete a worktre
   assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "SWARM_INACTIVE" });
 });
 
+test("VERSION_CONFLICT gives plan, board read/events and write distinct public recovery instructions", async t => {
+  const { planTool, boardTool, failure, dispatch } = await setup(t);
+  const first = await dispatch(commander, plan);
+  const planning = await failure(planTool, { ...plan, operationId: "retry", generation: first.generation + 1 });
+  assert.equal(planning.code, "VERSION_CONFLICT");
+  assert.ok("hint" in planning && typeof planning.hint === "string");
+  assert.match(planning.hint, /复用.*operationId/);
+  assert.doesNotMatch(planning.hint, /expectedVersion|read/);
+  assert.doesNotMatch(JSON.stringify(planning), /scanSeq|STALE_SCAN|lastCommitted|watermark|水位/i);
+  for (const action of ["read", "events"]) {
+    const reading = await failure(boardTool, { action, runId: "unknown", generation: first.generation + 1 });
+    assert.deepEqual(reading, {
+      ok: false, code: "VERSION_CONFLICT", hint: "当前运行版本或归属已变化，请省略 runId 与 generation 重试 read 以获取最新运行。",
+    });
+  }
+  const writing = await failure(boardTool, {
+    operationId: "write", action: "post", messageKind: "finding", body: "Ready", expectedVersion: first.revision + 1,
+  });
+  assert.deepEqual(writing, {
+    ok: false, code: "VERSION_CONFLICT", hint: "请 read 最新任务与运行版本，更新 expectedVersion 后用新 operationId 重试。",
+  });
+});
+
 test("a text-only host receives the replacement run after reset_corrupted", async t => {
   const { runtime, options, dispatch, execute } = await setup(t);
   const original = await dispatch(commander, plan);

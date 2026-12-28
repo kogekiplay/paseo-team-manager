@@ -10,10 +10,29 @@ import {
 import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
 
 const SCAN_TIMEOUT_MS = 6_000;
+const MAX_OVERLAP_RETRIES = 2;
 let scanSequence = 0;
+let closeBoundary = 0;
+let evictionBoundary = 0;
 
 export function nextSwarmScanSeq() {
   return ++scanSequence;
+}
+
+export function noteSwarmCloseBoundary() {
+  closeBoundary++;
+}
+
+export function currentSwarmCloseBoundary() {
+  return closeBoundary;
+}
+
+export function noteSwarmEvictionBoundary() {
+  evictionBoundary++;
+}
+
+export function currentSwarmEvictionBoundary() {
+  return evictionBoundary;
 }
 
 const REFRESH_TIMEOUT_MS = 500;
@@ -33,14 +52,18 @@ export interface SwarmHostAgentRecord extends SwarmScopeAgentRecord {
 
 export interface SwarmHostScanOptions {
   localServerId?: string | null;
+  getOpenSeq?: (agentId: string) => number | undefined;
+  isScanClosed?: (serverId: string, ids: Iterable<string>, scanSeq: number) => boolean;
   signal?: AbortSignal;
   maxPages?: number;
   pageLimit?: number;
 }
 
-type ScanErrorCode = "aborted" | "agent-list-unavailable" | "scan-truncated" | "invalid-scan-options";
+type ScanErrorCode = "aborted" | "agent-list-unavailable" | "scan-truncated" | "scan-overlap" | "invalid-scan-options";
 export type SwarmHostScanResult = {
   readonly agentsById: ReadonlyMap<string, SwarmHostAgentRecord>;
+  readonly openSeqs?: ReadonlyMap<string, number | undefined>;
+  readonly openSeqsOverlappedClose?: true;
   // Host-wide observations. Reservation reconciliation uses the Root-scoped map on LiveSwarmContext.
   readonly liveAgentsById: ReadonlyMap<string, SwarmLiveAgent>;
 } & (
@@ -121,22 +144,39 @@ export async function boundedRead<T>(read: () => Promise<T>, signal: AbortSignal
   }
 }
 
-export async function scanSwarmHostAgents(
-  paseo: HostPaseoApi, { localServerId, signal, maxPages = 20, pageLimit = 100 }: SwarmHostScanOptions = {},
-): Promise<SwarmHostScanResult> {
-  function fail(errorCode: ScanErrorCode): SwarmHostScanResult {
-    return { ok: false, errorCode, agentsById: new Map(), liveAgentsById: new Map(), truncated: errorCode === "scan-truncated" };
+function scanFailure(errorCode: ScanErrorCode): SwarmHostScanResult {
+  return { ok: false, errorCode, agentsById: new Map(), liveAgentsById: new Map(), truncated: errorCode === "scan-truncated" };
+}
+
+export function scanSwarmHostAgents(paseo: HostPaseoApi, options: SwarmHostScanOptions = {}) {
+  return readDirectory(paseo, options, Date.now() + SCAN_TIMEOUT_MS);
+}
+
+// Internal readers can restart pagination. Explicit callers retain the original scan and its provenance.
+export async function scanConsistentSwarmHostAgents(paseo: HostPaseoApi, options: SwarmHostScanOptions) {
+  const deadline = Date.now() + SCAN_TIMEOUT_MS;
+  for (let attempt = 0; attempt <= MAX_OVERLAP_RETRIES; attempt++) {
+    const scan = await readDirectory(paseo, options, deadline);
+    if (!scan.ok || !scan.openSeqsOverlappedClose) return scan;
   }
-  if (signal?.aborted) return fail("aborted");
+  return scanFailure("scan-overlap");
+}
+
+async function readDirectory(
+  paseo: HostPaseoApi, { localServerId, getOpenSeq, isScanClosed, signal, maxPages = 20, pageLimit = 100 }: SwarmHostScanOptions,
+  deadline: number,
+): Promise<SwarmHostScanResult> {
+  if (signal?.aborted) return scanFailure("aborted");
   if (!Number.isSafeInteger(maxPages) || maxPages < 1 || !Number.isSafeInteger(pageLimit) || pageLimit < 1) {
-    return fail("invalid-scan-options");
+    return scanFailure("invalid-scan-options");
   }
   const agentsById = new Map<string, SwarmHostAgentRecord>();
   const liveAgentsById = new Map<string, SwarmLiveAgent>();
   const seen = new Set<string>();
   const local = text(localServerId);
   const scanSeq = nextSwarmScanSeq();
-  const deadline = Date.now() + SCAN_TIMEOUT_MS;
+  const closeBefore = currentSwarmCloseBoundary();
+  const evictionBefore = currentSwarmEvictionBoundary();
   let cursor: string | undefined;
   let serverId: string | null = null;
   let includeArchived = true;
@@ -160,7 +200,7 @@ export async function scanSwarmHostAgents(
         includeArchived = false;
         result = await readPage();
       }
-      if (signal?.aborted) return fail("aborted");
+      if (signal?.aborted) return scanFailure("aborted");
       for (const { agent } of result.entries) {
         const record = normalizeAgent(agent);
         if (!agentsById.size) serverId = serverIdFor(paseo, record.id);
@@ -173,24 +213,37 @@ export async function scanSwarmHostAgents(
       }
       const next = result.pageInfo?.nextCursor ?? ("nextCursor" in result ? result.nextCursor : null);
       if (next == null || next === "") {
-        if (result.pageInfo?.hasMore) return fail("scan-truncated");
-        const scan: SwarmHostScanResult = { ok: true, agentsById, liveAgentsById, truncated: false, scanSeq };
+        if (result.pageInfo?.hasMore) return scanFailure("scan-truncated");
+        // A row may have been captured before a close and delivered after the next open.
+        // Sample generations once for the final directory, guarding the entire pagination interval.
+        const openSeqs = getOpenSeq && new Map<string, number | undefined>();
+        if (getOpenSeq && openSeqs) {
+          for (const id of agentsById.keys()) openSeqs.set(id, getOpenSeq(id));
+        }
+        const overlap = evictionBefore !== currentSwarmEvictionBoundary() || (closeBefore !== currentSwarmCloseBoundary() &&
+          (!isScanClosed || !serverId || isScanClosed(serverId, agentsById.keys(), scanSeq)));
+        const scan: SwarmHostScanResult = {
+          ok: true, agentsById, liveAgentsById, truncated: false, scanSeq,
+          ...(overlap ? { openSeqsOverlappedClose: true as const } : openSeqs && { openSeqs }),
+        };
         scanHosts.set(scan, { paseo, serverId });
         return scan;
       }
-      if (typeof next !== "string" || !next.trim() || seen.has(next)) return fail("scan-truncated");
+      if (typeof next !== "string" || !next.trim() || seen.has(next)) return scanFailure("scan-truncated");
       seen.add(next);
       cursor = next;
     }
-    return fail("scan-truncated");
+    return scanFailure("scan-truncated");
   } catch (error) {
-    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return fail("aborted");
-    return fail("agent-list-unavailable");
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return scanFailure("aborted");
+    return scanFailure("agent-list-unavailable");
   }
 }
 
 export interface ResolveLiveSwarmContextInput {
   actorAgentId: string;
+  getOpenSeq?: SwarmHostScanOptions["getOpenSeq"];
+  isScanClosed?: SwarmHostScanOptions["isScanClosed"];
   settings: TeamSettingsValues;
   homeDir?: string;
   signal?: AbortSignal;
@@ -209,6 +262,7 @@ export interface ResolveLiveSwarmContextInput {
 export interface LiveSwarmContext {
   readonly ok: true;
   readonly scanSeq: number;
+  readonly agentOpenSeqs?: ReadonlyMap<string, number | undefined>;
   readonly directory: ReadonlyMap<string, SwarmHostAgentRecord>;
   readonly localServerId: string;
   readonly rootCommanderId: string;
@@ -319,7 +373,7 @@ export async function resolveCreationParentRoot(
         // A complete local directory can still verify an ancestor when refresh is unavailable.
       }
       if (!record && !directory) {
-        const scan = await scanSwarmHostAgents(paseo, { localServerId, signal });
+        const scan = await scanConsistentSwarmHostAgents(paseo, { localServerId, signal });
         if (!scan.ok || scanHosts.get(scan)?.serverId !== localServerId) return { kind: "lookup_failed" };
         directory = scan.agentsById;
         record = directory.get(id);
@@ -347,7 +401,9 @@ export async function resolveLiveSwarmContext(
   if (!text(actorAgentId)) return fail("orphan-parent");
   const localServerId = serverIdFor(paseo, actorAgentId);
   if (!localServerId) return fail("server-id-unavailable");
-  const scan = input.scanResult ?? await scanSwarmHostAgents(paseo, { localServerId, signal });
+  const scan = input.scanResult ?? await scanConsistentSwarmHostAgents(paseo, {
+    localServerId, signal, getOpenSeq: input.getOpenSeq, isScanClosed: input.isScanClosed,
+  });
   if (!scan.ok) return fail(scan.errorCode);
   const source = scanHosts.get(scan);
   if (source?.paseo !== paseo || (source.serverId && source.serverId !== localServerId)) return fail("cross-host");
@@ -402,6 +458,7 @@ export async function resolveLiveSwarmContext(
   }
   return {
     ok: true, scanSeq: scan.scanSeq, directory, localServerId, rootCommanderId, root, member, team, swarm, tree,
+    ...(scan.openSeqs && !scan.openSeqsOverlappedClose && { agentOpenSeqs: scan.openSeqs }),
     capabilities, agentsById, liveAgentsById,
   };
 }

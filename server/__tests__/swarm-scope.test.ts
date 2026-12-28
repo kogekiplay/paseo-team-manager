@@ -7,7 +7,7 @@ import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { SWARM_LABEL_KEYS } from "../../shared/swarm-scope.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import {
-  buildSwarmActorFromContext, resolveLiveSwarmContext, scanSwarmHostAgents, toSwarmCapacityAgents,
+  buildSwarmActorFromContext, noteSwarmEvictionBoundary, resolveLiveSwarmContext, scanSwarmHostAgents, toSwarmCapacityAgents,
   type LiveSwarmContextResult, type ResolveLiveSwarmContextInput, type SwarmHostScanResult,
 } from "../swarm-scope.ts";
 
@@ -404,4 +404,23 @@ test("scan sequence stamps reflect request order even when the second directory 
   release();
   const stale = await pending;
   assert.ok(stale.ok && latest.ok && stale.scanSeq < latest.scanSeq);
+});
+
+test("an eviction on the last page restarts discovery from the first page with a consistent generation", async () => {
+  let generation = 1;
+  const { paseo, pages } = host([], { list: ({ page }) => {
+    if (!page?.cursor) return {
+      entries: entries(root, child("worker", root.id, { status: "idle", nextTurnPending: generation === 2 })),
+      pageInfo: { nextCursor: "last" },
+    };
+    if (generation === 1) {
+      generation++;
+      noteSwarmEvictionBoundary();
+    }
+    return { entries: [] };
+  } });
+  const context = success(await resolve(paseo, root.id, { getOpenSeq: () => generation }));
+  assert.deepEqual(pages.map(page => page.page?.cursor), [undefined, "last", undefined, "last"]);
+  assert.equal(context.agentOpenSeqs?.get("worker"), 2);
+  assert.equal(context.agentsById.get("worker")?.nextTurnPending, true);
 });

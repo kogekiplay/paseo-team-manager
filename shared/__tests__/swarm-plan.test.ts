@@ -309,6 +309,53 @@ test("handoff preserves boundaries, ancestry and references when truncated and k
   assert.doesNotMatch(brief, /截断|undefined|null/);
 });
 
+test("native title removes repeated leading role labels and uses the assigned copy index", () => {
+  const title = "[rigger] Astra 拆解 漆包细节.mp4";
+  assert.equal(formatSwarmAgentTitle("rigger", title), title);
+  assert.equal(formatSwarmAgentTitle("rigger", "[RIGGER] [rigger] #2 Astra 拆解", 3), "[rigger] #3 Astra 拆解");
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger][rigger] Astra"), "[rigger] Astra");
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger]"), "[rigger]");
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger] #2", 2), "[rigger] #2");
+});
+
+test("native title accepts attached text and removes only standalone copy numbers", () => {
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger]Astra"), "[rigger] Astra");
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger][rigger]Astra"), "[rigger] Astra");
+  assert.equal(formatSwarmAgentTitle("rigger", "[RiGGeR][RIGGER]拆解", 3), "[rigger] #3 拆解");
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger] #200px 渲染"), "[rigger] #200px 渲染");
+  assert.equal(formatSwarmAgentTitle("rigger", "[rigger] #2[rigger]Astra"), "[rigger] Astra");
+  assert.equal(formatSwarmAgentTitle("backend", "[backend][frontend] 联调"), "[backend] [frontend] 联调");
+  assert.equal(formatSwarmAgentTitle("backend", "[backend] [API] 升级"), "[backend] [API] 升级");
+});
+
+test("manual dispatch normalizes attached role labels while preserving the original task title and ID", () => {
+  const title = "[rigger][rigger]Astra 拆解";
+  const [item] = expandSwarmPlanInput({ tasks: [{ roleId: "rigger", title, goal: "拆解模型" }] });
+  const created = dispatch(item);
+  assert.ok(created.ok && created.kind === "create");
+  assert.equal(item.title, title);
+  assert.equal(item.taskId, "rigger-zebzwm");
+  assert.equal(created.taskId, item.taskId);
+  assert.equal(created.createAgentParams.title, "[rigger] Astra 拆解");
+});
+
+test("native title keeps other roles, bracketed text and embedded role labels", () => {
+  assert.equal(formatSwarmAgentTitle("backend", "[API] 升级接口"), "[backend] [API] 升级接口");
+  assert.equal(formatSwarmAgentTitle("backend", "[frontend] 联调"), "[backend] [frontend] 联调");
+  assert.equal(formatSwarmAgentTitle("backend", "[backend]#2[API] 与 [backend] 联调"), "[backend] [API] 与 [backend] 联调");
+});
+
+test("native title formatting preserves original plan titles and distinct generated task IDs", () => {
+  const title = "[backend] 校验依赖";
+  const [plain, prefixed] = expandSwarmPlanInput({ tasks: [work, { ...work, title }] });
+  const created = dispatch(prefixed);
+  assert.ok(created.ok && created.kind === "create");
+  assert.equal(created.createAgentParams.title, title);
+  assert.equal(prefixed.title, title);
+  assert.notEqual(prefixed.taskId, plain.taskId);
+  assert.equal(created.taskId, prefixed.taskId);
+});
+
 test("native title preserves role and copy index within the 60-unit limit", () => {
   assert.equal(MAX_AGENT_TITLE_CHARS, 60);
   assert.equal(formatSwarmAgentTitle("backend", "实现\n接口"), "[backend] 实现 接口");

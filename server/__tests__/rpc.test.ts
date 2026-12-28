@@ -1815,6 +1815,37 @@ async function swarmRpcFixture(t: TestContext) {
   return { directory, values, runtime, store, root, rows, paseo };
 }
 
+test("workspace_state skips empty Root preparation while V1 detail verifies absence without publishing a scan", async t => {
+  const { values, runtime, root, paseo, store } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const snapshots = t.mock.method(runtime, "getWorkspaceBoardSnapshot");
+  const lock = t.mock.method(store, "withRootLock");
+  const publish = t.mock.method(runtime["lastCommittedScanSeq"], "set");
+  const view = t.mock.method(runtime["views"], "set");
+  const prepare = runtime["prepare"].bind(runtime);
+  const prepared = t.mock.fn(prepare);
+  runtime["prepare"] = prepared;
+  const panel = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: root.workspaceId, agentId: root.id,
+  }, { paseo }));
+  assert.equal(panel.dashboardVersion, 1);
+  assert.equal(panel.swarmBoard, undefined);
+  assert.equal(snapshots.mock.callCount(), 1);
+  assert.equal(snapshots.mock.calls[0].arguments[2]?.dashboardVersion, undefined);
+  assert.equal(prepared.mock.callCount(), 0);
+  assert.equal(lock.mock.callCount(), 0);
+  const detail = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!({
+    ...scope, dashboardVersion: 1,
+  }, { paseo }));
+  assert.partialDeepStrictEqual(detail, { ok: true, found: false, board: null, dashboard: { runId: null } });
+  assert.equal(prepared.mock.callCount(), 1);
+  assert.equal(lock.mock.callCount(), 1);
+  assert.equal(publish.mock.callCount(), 0);
+  assert.equal(view.mock.callCount(), 0);
+});
+
 for (const window of ["duration", "fixed", "manual"]) {
   test("v0.19.2 decodes registered workspace and preview JSON with a live board and Swarm off, " + window, async t => {
     const now = Date.parse(recordedAt);
@@ -2802,6 +2833,37 @@ test("Swarm RPCs skip live and stored board reads on child scan cancellation but
   await workspace();
   await detail();
   assert.equal(loadSwarmRun.mock.callCount(), 2);
+});
+
+test("workspace_state captures Doorbell wakeups replaced during snapshot recovery with the same capacity", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const planned = await runtime.planDispatch(paseo, root, {
+    operationId: "start", tasks: [{ taskId: "worker", roleId: "backend", title: "Work", goal: "Test" }],
+  });
+  assert.ok(planned.ok);
+  const worker = { ...root, id: "worker", parentAgentId: root.id, status: "idle" as const, nextTurnPending: false,
+    labels: planned.dispatches[0].createAgentParams.labels };
+  rows.push(worker);
+  const opened = await runtime.authorizeOpenBefore(paseo, {
+    ...worker, agentId: worker.id, purpose: "interactive", reason: "create",
+  }, { root, parent: root, maxDepth: 2 });
+  assert.ok(opened.authorized);
+  const recover = runtime["recoverWork"].bind(runtime);
+  runtime["recoverWork"] = async (...args) => {
+    await recover(...args);
+    const [view] = args;
+    assert.equal(view.pendingWakeupAgentIds.has(worker.id), false);
+    runtime["doorbell"](paseo, "local")["deps"].onPendingWakeupChange!(root.id, new Set([worker.id]));
+    assert.equal(view.pendingWakeupAgentIds.has(worker.id), true);
+  };
+  const panel = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: root.workspaceId, agentId: root.id,
+  }, { paseo }));
+  assert.equal(panel.agents.find(row => row.agentId === worker.id)?.swarmPendingWakeup, true);
+  assert.equal(panel.swarmBoard?.authoritativeCapacity.totalPendingWakeup, 1);
+  assert.equal(panel.swarmCapacity?.pendingWakeupCount, 1);
 });
 
 test("Swarm RPCs scope live board, workspace hierarchy and invalidations to the local Root", async t => {

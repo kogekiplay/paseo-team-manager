@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../../index.server.ts";
 import {
   MAX_SWARM_DASHBOARD_PROJECTION_BYTES, getSessionTeamStateRpc, getSwarmBoardDetailRpc, getSwarmChangesRpc, getWorkspaceTeamStateRpc,
@@ -16,6 +16,7 @@ import { SWARM_TICKET_LABEL_KEY } from "../../shared/swarm-plan.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
 import { SwarmLaunchRejected, SwarmPlanRequiredError, SwarmRuntimeService, type SwarmDispatch } from "../swarm-runtime.ts";
+import { scanSwarmHostAgents } from "../swarm-scope.ts";
 import { SwarmStore } from "../swarm-store.ts";
 import { capabilities, commanderSnapshot, notifications } from "./test-helpers.ts";
 
@@ -26,14 +27,17 @@ const modes = [{ id: "plan", label: "Plan", isUnattended: false }, { id: "admin"
 const scope = { workspaceId: "main", rootCommanderId: "root" };
 const task = (taskId: string) => ({ taskId, roleId: "backend", title: taskId, goal: "Review " + taskId });
 
-async function fixture(t: TestContext, { withHistory = false, invalidSettings = false, workspaceEnabled = true } = {}) {
+async function fixture(t: TestContext, {
+  withHistory = false, invalidSettings = false, workspaceEnabled = true, backendAutoAccept = false,
+} = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "swarm-v020-"));
   const [preset] = DEFAULT_TEAM_SETTINGS.presets;
   const settings = parseTeamSettings({
     ...DEFAULT_TEAM_SETTINGS, allowCommanderSessionRename: true, autoArchiveStaleSubagents: false,
     workspaceOverrides: workspaceEnabled ? {} : { [scope.workspaceId]: { enabled: false } },
     presets: [{ ...preset, members: preset.members.map(member => ({
-      ...member, provider: "codex", model: "main", modeId: "", thinkingOptionId: "", features: {}, additionalModels: [],
+      ...member, provider: "codex", model: "main", modeId: "", thinkingOptionId: "", additionalModels: [],
+      features: backendAutoAccept && member.roleId === "backend" ? { auto_accept: true } : {},
     })) }],
     swarmMode: buildSwarmModeTogglePatch(undefined, true, {
       durationHours: null, concurrencyMode: "target", targetConcurrency: 8, maxDepth: 2,
@@ -167,6 +171,952 @@ async function fixture(t: TestContext, { withHistory = false, invalidSettings = 
     update(state());
   };
   return { rows, root, created, sends, agent, handlers, context, hook, open, call, plan, detail, session, configure, commander };
+}
+
+function endedAgent(row: Awaited<ReturnType<typeof fixture>>["root"]): PluginHookAgent {
+  const { id, cwd, workspaceId, provider, title, background, parentAgentId, metadata } = row;
+  return { id, cwd, workspaceId, provider, title, background, parentAgentId, metadata };
+}
+
+async function captureOuterScan(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
+  const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+  await f.detail();
+  const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+  const { paseo } = f.context;
+  const rescan = async () => {
+    const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq: runtime["options"].getOpenSeq });
+    assert.ok(scanResult.ok);
+    return () => runtime.getWorkspaceBoardSnapshot(paseo, f.root.id, { dashboardVersion: 1, scanResult });
+  };
+  const outer = await rescan();
+  assert.ok(await outer());
+  return { outer, runtime, rescan };
+}
+
+function pauseColdEndRead(t: TestContext, agents: HostPaseoApi["agents"], id: string, snapshot: object | null) {
+  const ref = agents.ref.bind(agents);
+  let release!: () => void;
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  let first = true;
+  t.mock.method(agents, "ref", (key: string) => {
+    const handle = ref(key);
+    if (key !== id) return handle;
+    const refresh = handle.refresh.bind(handle);
+    return Object.assign(handle, { refresh: async () => {
+      if (!first) return refresh();
+      first = false;
+      entered();
+      await resume;
+      return snapshot ? { agent: snapshot } : null;
+    } });
+  });
+  return { waiting, release };
+}
+
+for (const event of ["close", "archive"]) {
+  for (const staleRow of [false, true]) {
+    test("cold SDK " + event + " is invalidated by a reopen and close before lookup returns, stale row = " + staleRow, async t => {
+      const f = await fixture(t);
+      const { runtime, outer } = await captureOuterScan(t, f);
+      const ended = t.mock.method(runtime, "onAgentEnded");
+      const old = f.agent("reused", f.root.id, { [LABEL_KEYS.role]: "backend" });
+      const paused = pauseColdEndRead(t, f.context.paseo.agents, old.id, staleRow ? { ...old, status: "closed" } : null);
+      const stale = f.hook("agent." + event + ".after", { agent: endedAgent(old) });
+      const nested = f.agent(old.id, f.root.id, { [LABEL_KEYS.kind]: "commander" });
+      try {
+        await Promise.race([paused.waiting, stale.then(() => assert.fail("missing cold lookup"))]);
+        f.rows.set(nested.id, nested);
+        await f.open(nested, "resume");
+        assert.ok(runtime["options"].getOpenSeq?.(nested.id));
+        f.rows.delete(nested.id);
+        await f.hook("agent.close.after", { agent: endedAgent(nested) });
+        await ended.mock.calls[0].result;
+        assert.equal(runtime["options"].getOpenSeq?.(nested.id), undefined);
+      } finally {
+        paused.release();
+      }
+      await stale;
+      assert.equal(ended.mock.callCount(), 1);
+      assert.equal(ended.mock.calls[0].arguments[1].identity?.kind, "nested-commander");
+      assert.ok(await outer());
+      await f.hook("agent.archive.after", { agent: endedAgent(nested) });
+      assert.equal(ended.mock.calls[1].arguments[1].identity?.kind, "nested-commander");
+      assert.ok(await outer());
+    });
+  }
+}
+
+test("a completed SDK archive invalidates a pending cold close before it can repopulate the cache", async t => {
+  const f = await fixture(t);
+  const { runtime, outer } = await captureOuterScan(t, f);
+  const ended = t.mock.method(runtime, "onAgentEnded");
+  const old = f.agent("late", f.root.id, { [LABEL_KEYS.role]: "backend" });
+  const paused = pauseColdEndRead(t, f.context.paseo.agents, old.id, { ...old, status: "closed" });
+  const closing = f.hook("agent.close.after", { agent: endedAgent(old) });
+  const nested = f.agent(old.id, f.root.id, { [LABEL_KEYS.kind]: "commander" });
+  f.rows.set(nested.id, Object.assign(nested, { archivedAt: new Date().toISOString() }));
+  try {
+    await Promise.race([paused.waiting, closing.then(() => assert.fail("missing cold lookup"))]);
+    await f.hook("agent.archive.after", { agent: endedAgent(nested) });
+    await ended.mock.calls[0].result;
+    assert.equal(ended.mock.calls[0].arguments[2], true);
+  } finally {
+    paused.release();
+  }
+  await closing;
+  assert.equal(ended.mock.callCount(), 1);
+  await f.hook("agent.archive.after", { agent: endedAgent(nested) });
+  assert.equal(ended.mock.calls[1].arguments[1].identity?.kind, "nested-commander");
+  assert.ok(await outer());
+});
+
+const commanderLabel = { [LABEL_KEYS.kind]: "commander" };
+const memberLabel = { [LABEL_KEYS.role]: "backend" };
+const conflictLabels = { ...commanderLabel, ...memberLabel };
+const roleMetadata = { [METADATA_KEYS.roleId]: "backend" };
+const commanderMetadata = { [METADATA_KEYS.kind]: "commander" };
+
+for (const { labels, closeMetadata = {}, archiveMetadata = {}, closeKind, archiveKind, evict, staleRole } of [
+  { labels: commanderLabel, closeKind: "nested-commander", archiveKind: "nested-commander" },
+  { labels: commanderLabel, closeMetadata: roleMetadata, closeKind: "conflict", archiveKind: "nested-commander" },
+  { labels: memberLabel, closeMetadata: roleMetadata, closeKind: "team-member", archiveKind: "team-member" },
+  { labels: conflictLabels, closeMetadata: roleMetadata, closeKind: "conflict", archiveKind: "conflict" },
+  { labels: commanderLabel, evict: true, closeKind: "nested-commander", archiveKind: "nested-commander" },
+  { labels: commanderLabel, evict: true, staleRole: true, closeKind: "nested-commander", archiveKind: "nested-commander" },
+  { labels: memberLabel, evict: true, archiveMetadata: commanderMetadata, closeKind: "team-member", archiveKind: "conflict" },
+  { labels: conflictLabels, evict: true, archiveMetadata: commanderMetadata, closeKind: "conflict", archiveKind: "conflict" },
+]) {
+  const churn = evict ? " after 4097 same-category closes" : "";
+  const transition = (staleRole ? "cleared host role, " : "") + closeKind + " to " + archiveKind;
+  test("concurrent cold SDK close and archive reuse labels on a null lookup" + churn + ": " + transition, async t => {
+    const f = await fixture(t);
+    const { runtime, outer, rescan } = await captureOuterScan(t, f);
+    // Keep the archive's 500 ms lookup deadline under test control during churn.
+    if (evict) t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ended = t.mock.method(runtime, "onAgentEnded");
+    const owner = JSON.stringify(["local", f.root.id]);
+    const treeClose = () => runtime["treeCloseSeqByOwner"].get(owner)?.scanSeq ?? 0;
+    const row = f.agent("cold", f.root.id, { ...labels, "paseo.parent-server-id": "local" });
+    row.metadata = closeMetadata;
+    const closed = { agent: { ...row, status: "closed", metadata: staleRole ? roleMetadata : closeMetadata } };
+    type Lookup = typeof closed | null;
+    const pending: ((result: Lookup) => void)[] = [];
+    const refresh = () => new Promise<Lookup>(resolve => pending.push(resolve));
+    const { agents } = f.context.paseo;
+    const ref = agents.ref.bind(agents);
+    t.mock.method(agents, "ref", (id: string) => id === row.id ? { ...ref(id), refresh } : ref(id));
+
+    const closing = f.hook("agent.close.after", { agent: endedAgent(row) });
+    const archiving = f.hook("agent.archive.after", { agent: { ...endedAgent(row), metadata: archiveMetadata } });
+    let afterClose: number;
+    let beforeArchive = outer;
+    try {
+      assert.equal(pending.length, 2);
+      pending[0](closed);
+      await closing;
+      await ended.mock.calls[0].result;
+      assert.equal(ended.mock.calls[0].arguments[1].identity?.kind, closeKind);
+      assert.equal(!!(await outer()), closeKind === "nested-commander");
+      afterClose = treeClose();
+      ended.mock.resetCalls();
+      if (evict) {
+        for (let i = 0; i < 4097; i++) {
+          const other = f.agent("other-" + i, "another-root", labels);
+          f.rows.set(other.id, Object.assign(other, { status: "closed" }));
+          await f.hook("agent.close.after", { agent: endedAgent(other) });
+          await ended.mock.calls[0].result;
+          ended.mock.resetCalls();
+          f.rows.delete(other.id);
+        }
+        assert.equal(treeClose(), afterClose);
+      }
+      // Only a pool member's close invalidated the original scan.
+      if (closeKind !== "nested-commander") beforeArchive = await rescan();
+      assert.ok(await beforeArchive());
+    } finally {
+      pending[1]?.(null);
+    }
+    await archiving;
+    assert.equal(ended.mock.callCount(), 1);
+    const archive = ended.mock.calls[0];
+    await archive.result;
+    assert.equal(archive.arguments[2], true);
+    assert.equal(archive.arguments[1].identity?.kind, archiveKind);
+    assert.deepEqual(archive.arguments[1].metadata, archiveMetadata);
+    assert.deepEqual(archive.arguments[1].labels, row.labels);
+    assert.equal(treeClose() > afterClose, archiveKind !== "nested-commander");
+    assert.equal(!!(await beforeArchive()), archiveKind === "nested-commander");
+  });
+}
+
+for (const sequence of [["close"], ["archive"], ["close", "archive"]]) {
+  test("SDK " + sequence.join(" then ") + " recomputes membership after a metadata role is cleared", async t => {
+    const f = await fixture(t);
+    const rows = [
+      f.agent("member", f.root.id),
+      f.agent("metadata-conflict", f.root.id),
+      f.agent("label-conflict", f.root.id, { ['"' + LABEL_KEYS.kind + '"']: "commander" }),
+    ];
+    for (const row of rows) {
+      row.metadata = {
+        [METADATA_KEYS.roleId]: "backend",
+        ...(row.id === "metadata-conflict" && { [METADATA_KEYS.kind]: "commander" }),
+      };
+      f.rows.set(row.id, row);
+      await f.open(row, "resume");
+      row.metadata = row.id === "label-conflict" ? {} : { [METADATA_KEYS.kind]: "commander" };
+    }
+    const { runtime, outer } = await captureOuterScan(t, f);
+    const ended = t.mock.method(runtime, "onAgentEnded");
+    for (const row of rows) {
+      f.rows.delete(row.id);
+      for (const event of sequence) {
+        await f.hook("agent." + event + ".after", { agent: endedAgent(row) });
+        const call = ended.mock.calls.at(-1)!;
+        await call.result;
+        assert.equal(call.arguments[1].id, row.id);
+        assert.equal(call.arguments[1].identity?.kind, "nested-commander", row.id);
+        assert.ok(await outer(), row.id + " " + event);
+      }
+    }
+    assert.equal(ended.mock.callCount(), rows.length * sequence.length);
+  });
+}
+
+test("cached SDK labels retain only normalized identity keys and re-evaluate archive metadata", async t => {
+  const f = await fixture(t);
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  for (const kind of ["team-member", "conflict", "demoted"]) {
+    const parent = "outer-" + kind;
+    const row = f.agent(kind, parent);
+    row.labels = {
+      ['"' + PARENT_AGENT_ID_LABEL + '"']: parent, "'paseo.parent-server-id'": "local",
+      ...(kind !== "demoted" && { ['"' + LABEL_KEYS.role + '"']: " backend " }),
+      ...(kind === "conflict" && { [LABEL_KEYS.kind]: "commander" }),
+      unrelated: "private",
+    };
+    row.metadata = { [METADATA_KEYS.kind]: "commander" };
+    f.rows.set(row.id, row);
+    await f.open(row, "resume");
+    f.rows.delete(row.id);
+    const agent = endedAgent(row);
+    if (kind !== "demoted") agent.metadata = {};
+    await f.hook("agent.close.after", { agent });
+    agent.metadata = {};
+    await f.hook("agent.archive.after", { agent });
+    const call = ended.mock.calls.at(-1)!;
+    await call.result;
+    const closing = call.arguments[1];
+    assert.equal(closing.identity?.kind, kind === "demoted" ? "unmanaged-child" : kind);
+    assert.deepEqual(closing.labels, {
+      [PARENT_AGENT_ID_LABEL]: parent, "paseo.parent-server-id": "local",
+      ...(kind !== "demoted" && { [LABEL_KEYS.role]: "backend" }),
+      ...(kind === "conflict" && { [LABEL_KEYS.kind]: "commander" }),
+    });
+    const runtime = call.this as SwarmRuntimeService;
+    assert.ok(runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", parent])));
+  }
+});
+
+test("a cold SDK lookup supplies labels without replacing the end event's metadata, title or background", async t => {
+  const f = await fixture(t);
+  const { runtime, outer } = await captureOuterScan(t, f);
+  const ended = t.mock.method(runtime, "onAgentEnded");
+  const row = f.agent("cold", f.root.id, { [LABEL_KEYS.kind]: "commander", extra: "omit from cache" });
+  const agent = endedAgent(row);
+  f.rows.set(row.id, Object.assign(row, {
+    status: "closed", title: "[backend] old", background: true, metadata: { [METADATA_KEYS.roleId]: "backend" },
+  }));
+  await f.hook("agent.close.after", { agent });
+  assert.equal(ended.mock.calls[0].arguments[1].identity?.kind, "nested-commander");
+  assert.ok(await outer());
+  f.rows.delete(row.id);
+  await f.hook("agent.archive.after", { agent });
+  assert.deepEqual(ended.mock.calls[1].arguments[1].labels, {
+    [PARENT_AGENT_ID_LABEL]: f.root.id, [LABEL_KEYS.kind]: "commander",
+  });
+  assert.ok(await outer());
+});
+
+test("an SDK close with a confirmed empty label set avoids a second lookup on archive", async t => {
+  const f = await fixture(t);
+  const { agents } = f.context.paseo;
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  const row = f.agent("empty-labels");
+  row.labels = {};
+  f.rows.set(row.id, Object.assign(row, { status: "closed" }));
+  const ref = agents.ref.bind(agents);
+  const refresh = t.mock.fn(() => ref(row.id).refresh());
+  t.mock.method(agents, "ref", (id: string) => id === row.id ? { ...ref(id), refresh } : ref(id));
+  await f.hook("agent.close.after", { agent: endedAgent(row) });
+  const agent = endedAgent(row);
+  agent.metadata = { [METADATA_KEYS.kind]: "commander" };
+  await f.hook("agent.archive.after", { agent });
+  assert.equal(refresh.mock.callCount(), 1);
+  assert.deepEqual(ended.mock.calls.map(call => call.arguments[1].identity?.kind), ["unmanaged-child", "nested-commander"]);
+});
+
+test("a detached SDK ticket retains verified parent labels and forwards Swarm markers only on the bound close", async t => {
+  const f = await fixture(t);
+  const [ticket] = (await f.plan([task("assigned")], false)).dispatches;
+  const row = f.agent("detached-worker", f.root.id, { ...ticket.createAgentParams.labels, "paseo.parent-server-id": "local" });
+  f.rows.set(row.id, row);
+  const opened = await f.open({ ...row, labels: ticket.createAgentParams.labels });
+  assert.ok(opened?.tools.some(tool => tool.name === "team_swarm_board"));
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  f.rows.delete(row.id);
+  const agent = { ...endedAgent(row), parentAgentId: null };
+  await f.hook("agent.close.after", { agent });
+  await ended.mock.calls[0].result;
+  const closing = ended.mock.calls[0].arguments[1];
+  assert.equal(closing.identity?.parentAgentId, f.root.id);
+  assert.equal(closing.parentServerId, "local");
+  assert.ok(closing.labels?.[SWARM_TICKET_LABEL_KEY]);
+  await f.hook("agent.archive.after", { agent });
+  await ended.mock.calls[1].result;
+  assert.deepEqual(ended.mock.calls[1].arguments[1].labels, {
+    [PARENT_AGENT_ID_LABEL]: f.root.id, "paseo.parent-server-id": "local", [LABEL_KEYS.role]: "backend",
+  });
+});
+
+for (const churn of ["ordinary sessions", "label Commanders"]) {
+  test("an SDK archive after 4097 " + churn + " close preserves the original outer scan", async t => {
+    const f = await fixture(t);
+    const { paseo } = f.context;
+    const nested = f.agent("nested", f.root.id, { [LABEL_KEYS.kind]: "commander" });
+    const worker = f.agent("worker", f.root.id, { [LABEL_KEYS.role]: "backend" });
+    f.rows.set(nested.id, nested);
+    f.rows.set(worker.id, worker);
+    assert.ok((await f.open(nested))?.tools.some(tool => tool.name === "team_swarm_plan"));
+    await f.open(worker, "resume");
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq: runtime["options"].getOpenSeq });
+    assert.ok(scanResult.ok);
+    const outer = () => runtime.getWorkspaceBoardSnapshot(paseo, f.root.id, { dashboardVersion: 1, scanResult });
+    const before = await outer();
+    assert.deepEqual(before?.dashboard.otherAgents.map(agent => agent.agentId), [worker.id]);
+    const agent = endedAgent(nested);
+    f.rows.delete(nested.id);
+    const ended = t.mock.method(runtime, "onAgentEnded");
+    await f.hook("agent.close.after", { agent });
+    await ended.mock.calls[0].result;
+    assert.ok(runtime["closedAgents"].has(JSON.stringify(["local", nested.id])));
+
+    const commanders = churn === "label Commanders";
+    for (let i = 0; i < 4097; i++) {
+      const row = f.agent("unrelated-" + i, "other-root",
+        commanders ? { [LABEL_KEYS.kind]: "commander" } : { [LABEL_KEYS.role]: "backend" });
+      await f.open(row, "resume");
+      await f.hook("agent.close.after", { agent: endedAgent(row) });
+      // The SDK hook returns before the runtime finishes releasing its close fence.
+      if (i % 128 === 0) {
+        await Promise.all(ended.mock.calls.map(call => call.result));
+        ended.mock.resetCalls();
+      }
+    }
+    assert.ok(runtime["evictedCloseSeq"] > scanResult.scanSeq);
+    assert.deepEqual((await outer())?.dashboard.otherAgents, before.dashboard.otherAgents);
+    if (commanders) f.rows.set(nested.id, Object.assign(nested, { archivedAt: new Date().toISOString() }));
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    const refresh = t.mock.fn(() => ref(nested.id).refresh());
+    t.mock.method(paseo.agents, "ref", (id: string) => id === nested.id ? { ...ref(id), refresh } : ref(id));
+    await f.hook("agent.archive.after", { agent });
+    assert.equal(ended.mock.callCount(), 1);
+    await ended.mock.calls[0].result;
+    assert.deepEqual((await outer())?.dashboard.otherAgents, before.dashboard.otherAgents);
+    assert.equal(refresh.mock.callCount(), commanders ? 1 : 0);
+    assert.equal(ended.mock.calls[0].arguments[1].identity?.kind, "nested-commander");
+    assert.ok(!runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", f.root.id])));
+  });
+}
+
+test("cold SDK archive recovers the host labels, identity and parent server for each pool boundary", async t => {
+  const f = await fixture(t);
+  const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+  await f.detail();
+  const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+  const ended = t.mock.method(runtime, "onAgentEnded");
+  const { paseo } = f.context;
+  const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq: runtime["options"].getOpenSeq });
+  const outer = () => runtime.getWorkspaceBoardSnapshot(paseo, f.root.id, { dashboardVersion: 1, scanResult });
+  assert.ok(await outer());
+  for (const kind of ["nested-commander", "team-member", "conflict"]) {
+    const parent = kind === "nested-commander" ? f.root.id : "parent-" + kind;
+    const row = f.agent(kind, parent, {
+      "paseo.parent-server-id": "local",
+      ...(kind !== "team-member" && { [LABEL_KEYS.kind]: "commander" }),
+      ...(kind !== "nested-commander" && { [LABEL_KEYS.role]: "backend" }),
+    });
+    f.rows.set(row.id, Object.assign(row, { archivedAt: new Date().toISOString() }));
+    await f.hook("agent.archive.after", { agent: endedAgent(row) });
+    const call = ended.mock.calls.at(-1)!;
+    await call.result;
+    assert.partialDeepStrictEqual(call.arguments[1], {
+      id: row.id, labels: row.labels, parentServerId: "local", identity: { kind },
+    });
+    assert.equal(runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", parent])), kind !== "nested-commander");
+  }
+  assert.ok(await outer());
+});
+
+test("a cold SDK close retains recovered Commander labels until the archive consumes them", async t => {
+  const f = await fixture(t);
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  const row = f.agent("nested", f.root.id, { [LABEL_KEYS.kind]: "commander" });
+  const agent = endedAgent(row);
+  f.rows.set(row.id, Object.assign(row, { status: "closed" }));
+  await f.hook("agent.close.after", { agent });
+  f.rows.delete(row.id);
+  await f.hook("agent.archive.after", { agent });
+  assert.deepEqual(ended.mock.calls.map(call => call.arguments[1].identity?.kind), ["nested-commander", "nested-commander"]);
+  const runtime = ended.mock.calls[0].this as SwarmRuntimeService;
+  const outer = JSON.stringify(["local", f.root.id]);
+  assert.ok(!runtime["treeCloseSeqByOwner"].has(outer));
+  // Without the consumed entry or a host row, use the current event's parent.
+  await f.hook("agent.archive.after", { agent });
+  assert.ok(runtime["treeCloseSeqByOwner"].has(outer));
+});
+
+test("cold SDK end events ignore a live host row and a reopen during the bounded lookup", async t => {
+  const f = await fixture(t);
+  const { agents } = f.context.paseo;
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  const row = f.agent("reopened", f.root.id, { [LABEL_KEYS.role]: "backend" });
+  const agent = endedAgent(row);
+  f.rows.set(row.id, row);
+  await f.hook("agent.archive.after", { agent });
+  assert.equal(ended.mock.callCount(), 0);
+  const ref = agents.ref.bind(agents);
+  let release!: () => void;
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  t.mock.method(agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id !== row.id) return handle;
+    return Object.assign(handle, { refresh: async () => {
+      entered();
+      await resume;
+      return { agent: { ...row, status: "closed" } };
+    } });
+  });
+  const closing = f.hook("agent.close.after", { agent });
+  try {
+    await Promise.race([waiting, closing.then(() => assert.fail("missing host lookup"))]);
+    await f.open(row, "resume");
+  } finally {
+    release();
+  }
+  await closing;
+  assert.equal(ended.mock.callCount(), 0);
+  await f.hook("agent.archive.after", { agent });
+  assert.equal(ended.mock.callCount(), 1);
+  assert.equal(ended.mock.calls[0].arguments[1].identity?.kind, "team-member");
+  assert.ok(ended.mock.calls[0].arguments[1].openSeq);
+});
+
+for (const sequence of [["close"], ["archive"], ["close", "archive"]]) {
+  test("SDK " + sequence.join(" then ") + " preserves a label-only nested Commander across outer scan reuse and eviction", async t => {
+    const f = await fixture(t);
+    const nested = f.agent("nested", f.root.id, { [LABEL_KEYS.kind]: "commander" });
+    const child = f.agent("worker", f.root.id, { [LABEL_KEYS.role]: "backend" });
+    f.rows.set(nested.id, nested);
+    f.rows.set(child.id, child);
+    assert.ok((await f.open(nested))?.tools.some(tool => tool.name === "team_swarm_plan"));
+    await f.open(child, "resume");
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const { paseo } = f.context;
+    const scanResult = await scanSwarmHostAgents(paseo, { getOpenSeq: runtime["options"].getOpenSeq });
+    assert.ok(scanResult.ok);
+    const outer = () => runtime.getWorkspaceBoardSnapshot(paseo, f.root.id, { dashboardVersion: 1, scanResult });
+    const before = await outer();
+    assert.deepEqual(before?.dashboard.otherAgents.map(agent => agent.agentId), [child.id]);
+    const agent = endedAgent(nested);
+    assert.ok(!("labels" in agent));
+    f.rows.delete(nested.id);
+    const ended = t.mock.method(runtime, "onAgentEnded");
+    for (const event of sequence) {
+      await f.hook("agent." + event + ".after", { agent });
+      await ended.mock.calls.at(-1)?.result;
+      assert.deepEqual((await outer())?.dashboard.otherAgents, before.dashboard.otherAgents);
+    }
+    assert.equal(ended.mock.callCount(), sequence.length);
+    ended.mock.restore();
+    for (let i = 0; i < 4097; i++) await runtime.onAgentEnded(paseo, { id: "unrelated-" + i });
+    assert.ok(runtime["evictedCloseSeq"] > scanResult.scanSeq);
+    assert.deepEqual((await outer())?.dashboard.otherAgents, before.dashboard.otherAgents);
+    assert.equal(runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", f.root.id])), false);
+  });
+}
+
+for (const event of ["close", "archive"]) {
+  test("SDK " + event + " preserves member and conflict labels and rechecks mutable Commander metadata", async t => {
+    const f = await fixture(t);
+    const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+    const commander = { [METADATA_KEYS.kind]: "commander" };
+    for (const kind of ["member", "conflict", "promoted", "demoted"]) {
+      const parent = "outer-" + kind;
+      const row = f.agent(kind, parent, {
+        ...((kind === "member" || kind === "conflict") && { [LABEL_KEYS.role]: "backend" }),
+        ...(kind === "conflict" && { [LABEL_KEYS.kind]: "commander" }),
+      });
+      if (kind === "demoted") row.metadata = commander;
+      f.rows.set(row.id, row);
+      await f.open(row, "resume");
+      f.rows.delete(row.id);
+      const agent = endedAgent(row);
+      agent.metadata = kind === "demoted" ? {} : commander;
+      await f.hook("agent." + event + ".after", { agent });
+      const call = ended.mock.calls.at(-1)!;
+      await call.result;
+      assert.equal(call.arguments[1].id, row.id);
+      const runtime = call.this as SwarmRuntimeService;
+      assert.equal(runtime["treeCloseSeqByOwner"].has(JSON.stringify(["local", parent])), kind !== "promoted", kind);
+    }
+  });
+}
+
+test("a new SDK open supersedes the identity retained for a follow-up archive", async t => {
+  const f = await fixture(t);
+  const ended = t.mock.method(SwarmRuntimeService.prototype, "onAgentEnded");
+  const nested = f.agent("reused", f.root.id, { [LABEL_KEYS.kind]: "commander" });
+  f.rows.set(nested.id, nested);
+  await f.open(nested);
+  f.rows.delete(nested.id);
+  await f.hook("agent.close.after", { agent: endedAgent(nested) });
+  await ended.mock.calls[0].result;
+  const runtime = ended.mock.calls[0].this as SwarmRuntimeService;
+  const outer = JSON.stringify(["local", f.root.id]);
+  assert.equal(runtime["treeCloseSeqByOwner"].has(outer), false);
+  const member = f.agent(nested.id, f.root.id);
+  f.rows.set(member.id, member);
+  await f.open(member, "resume");
+  f.rows.delete(member.id);
+  await f.hook("agent.archive.after", { agent: endedAgent(member) });
+  await ended.mock.calls[1].result;
+  assert.ok(runtime["treeCloseSeqByOwner"].has(outer));
+});
+
+test("a nested Commander can start its first plan while workspace and empty V1 detail poll during launch checks", async t => {
+  const f = await fixture(t);
+  const nested = f.agent("fa49d658", f.root.id, { [LABEL_KEYS.kind]: "commander" });
+  f.rows.set(nested.id, nested);
+  const tool = (await f.open(nested))?.tools.find(entry => entry.name === "team_swarm_plan");
+  assert.ok(tool);
+  const target = { rootCommanderId: nested.id };
+  const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+  assert.equal((await f.detail(target)).dashboard?.runId, null);
+  const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+  const watermark = t.mock.method(runtime["lastCommittedScanSeq"], "set");
+  const views = t.mock.method(runtime["views"], "set");
+  const { providers } = f.context.paseo;
+  const controls = providers.listControls.bind(providers);
+  let release!: () => void;
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { entered = resolve; });
+  t.mock.method(providers, "listControls", async (...args: Parameters<typeof controls>) => {
+    entered();
+    await resume;
+    return controls(...args);
+  }, { times: 1 });
+  const pending = tool.execute({ operationId: "initial", tasks: [task("first")], autoDispatch: false },
+    { ...f.context, agent: nested, notifications });
+  try {
+    await Promise.race([waiting, Promise.resolve(pending).then(() => assert.fail("missing launch check"))]);
+    const [panel, detail] = await Promise.all([
+      f.handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: scope.workspaceId, agentId: nested.id }, f.context),
+      f.detail(target),
+    ]);
+    assert.partialDeepStrictEqual(getWorkspaceTeamStateRpc.output.parse(panel), { dashboardVersion: 1 });
+    assert.partialDeepStrictEqual(detail, { ok: true, found: false, board: null, dashboard: { runId: null } });
+    assert.equal(reads.mock.calls.filter(call => call.arguments[1] === nested.id).length, 3);
+    assert.equal(watermark.mock.callCount(), 0);
+    assert.equal(views.mock.callCount(), 0);
+  } finally {
+    release();
+  }
+  const response = await pending;
+  assert.equal(response.isError, undefined, response.text ?? "");
+  assert.partialDeepStrictEqual(response.structuredContent, { ok: true, replayed: false, generation: 1 });
+  assert.equal((await f.detail(target)).board?.tasks[0].taskId, "first");
+  assert.equal((await f.detail()).found, false);
+});
+
+test("ten active detail polls plus workspace, changes and turn reads cannot preempt a plan or post", async t => {
+  const f = await fixture(t);
+  const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+  await f.plan([task("first")], false);
+  const { board } = await f.detail();
+  assert.ok(board);
+  const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+  const preflight = runtime["preflight"].bind(runtime);
+  const key = JSON.stringify(["local", f.root.id]);
+  async function poll() {
+    const start = runtime["lastCommittedScanSeq"].get(key)!;
+    const previous = runtime["views"].get(key)!.scanSeq;
+    const page = getSwarmChangesRpc.output.parse(await f.handlers.get(getSwarmChangesRpc.name)!({
+      ...scope, runId: board!.runId, generation: board!.generation, afterSeq: 0, dashboardVersion: 1,
+    }, f.context));
+    assert.ok(page.ok && page.dashboard);
+    for (let index = 0; index < 10; index++) assert.ok((await f.detail()).found);
+    const panel = await f.handlers.get(getWorkspaceTeamStateRpc.name)!(scope, f.context);
+    assert.equal(getWorkspaceTeamStateRpc.output.parse(panel).swarmBoard?.runId, board!.runId);
+    await runtime.onAgentTurn(f.context.paseo, f.root);
+    assert.ok(runtime["views"].get(key)!.scanSeq > previous);
+    assert.equal(runtime["lastCommittedScanSeq"].get(key), start);
+  }
+  const checks = t.mock.fn(async (...args: Parameters<typeof preflight>) => {
+    const result = await preflight(...args);
+    await poll();
+    return result;
+  });
+  runtime["preflight"] = checks;
+  const planned = await f.call("team_swarm_plan", { operationId: "next", tasks: [task("second")], autoDispatch: false });
+  assert.partialDeepStrictEqual(planned, { ok: true, replayed: false, revision: board.revision + 1 });
+  assert.equal(checks.mock.callCount(), 1);
+  const verify = runtime.verifyWorkspaceCommander.bind(runtime);
+  const post = t.mock.fn(runtime["boardFromScan"].bind(runtime));
+  runtime["boardFromScan"] = post;
+  t.mock.method(runtime, "verifyWorkspaceCommander", async (...args: Parameters<typeof verify>) => {
+    await poll();
+    return verify(...args);
+  }, { times: 1 });
+  const posted = await f.call("team_swarm_board", {
+    action: "post", operationId: "post", messageKind: "finding", body: "Ready", expectedVersion: board.revision + 1,
+  });
+  assert.partialDeepStrictEqual(posted, { ok: true, replayed: false, revision: board.revision + 2 });
+  assert.equal(post.mock.callCount(), 1);
+  const latest = (await f.detail()).board;
+  assert.deepEqual(latest?.tasks.map(row => row.taskId), ["first", "second"]);
+  assert.equal(latest?.recentMessages.length, 1);
+});
+
+for (const denial of ["MODE_CEILING_EXCEEDED", "TOOL_DISABLED", "CALLER_UNVERIFIED"] as const) {
+  test("a plan refresh checks live launch authority before issuing a manual ticket: " + denial, async t => {
+    const f = await fixture(t);
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    const brief = denial === "CALLER_UNVERIFIED";
+    f.root.options.auto_accept = true;
+    if (brief) await f.call("team_swarm_board", {
+      action: "set_brief", operationId: "brief", brief: "Review", briefApproval: "required", expectedVersion: 0,
+    });
+    else await f.plan([task("first")], false);
+    const { board } = await f.detail();
+    assert.ok(board);
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const preflight = runtime["preflight"].bind(runtime);
+    const before = runtime.getRootRunSnapshot("local", f.root.id)!.reservations;
+    let checks = 0;
+    runtime["preflight"] = async (...args) => {
+      const launch = await preflight(...args);
+      if (++checks !== 1) return launch;
+      assert.equal(launch.evaluated, !brief);
+      assert.equal(launch.decisions.size, 0);
+      if (brief) {
+        const approved = await runtime.decideBrief(f.context.paseo, {
+          ...scope, runId: board.runId, generation: board.generation, operationId: "confirm",
+          decision: "confirm", briefVersion: 1, expectedVersion: board.revision,
+        });
+        assert.ok(approved.ok);
+      } else {
+        await f.call("team_swarm_board", {
+          action: "post", operationId: "concurrent", expectedVersion: board.revision, messageKind: "finding", body: "Ready",
+        });
+      }
+      if (denial === "TOOL_DISABLED") {
+        const capabilities = runtime["options"].getAgentCapabilities!;
+        runtime["options"].getAgentCapabilities = id => ({ ...capabilities(id)!, disabledTools: ["create_agent"] });
+      } else {
+        const agents = f.context.paseo.agents;
+        const ref = agents.ref.bind(agents);
+        t.mock.method(agents, "ref", (id: string) => {
+          const live = ref(id);
+          if (id !== f.root.id) return live;
+          const change = brief ? { providerUnavailable: true } : { options: { auto_accept: false } };
+          return Object.assign(live, { refresh: async () => ({ agent: { ...f.root, ...change } }) });
+        });
+      }
+      return launch;
+    };
+    const result = await f.call("team_swarm_plan", { operationId: "rechecked", tasks: [task("second")], autoDispatch: false });
+    assert.equal(checks, 2);
+    assert.partialDeepStrictEqual(result, { dispatches: [], results: [{ taskId: "second", errorCode: denial }] });
+    assert.deepEqual(runtime.getRootRunSnapshot("local", f.root.id)!.reservations, before);
+    assert.deepEqual(f.created, []);
+  });
+}
+
+for (const denial of ["TOOL_DISABLED", "MODE_CEILING_EXCEEDED", "CALLER_UNVERIFIED"] as const) {
+  test("six-label dispatch honors live " + denial + " at rename when host policy is available", async t => {
+    const f = await fixture(t);
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const settings = structuredClone(runtime["options"].getSettings());
+    delete settings.swarmMode!.autoDispatch;
+    delete settings.swarmMode!.peerWake;
+    runtime["options"].getSettings = () => settings;
+    const { paseo } = f.context;
+    const workspace = paseo.workspaces.ref.bind(paseo.workspaces);
+    t.mock.method(paseo.workspaces, "ref", (id: string) => ({ ...workspace(id), agents: undefined }));
+    f.root.options.auto_accept = true;
+    const store = runtime["store"];
+    const write = store["writeSnapshot"].bind(store);
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    const change = denial === "TOOL_DISABLED" ? { disabledTools: ["create_agent"] }
+      : denial === "MODE_CEILING_EXCEEDED" ? { options: { auto_accept: false } } : { providerUnavailable: true };
+    store["writeSnapshot"] = (...args) => {
+      store["writeSnapshot"] = write;
+      t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+        refresh: async () => ({ agent: { ...f.root, ...change } }),
+      }));
+      return write(...args);
+    };
+    for (const id of ["in-flight", "control"]) {
+      const result = await runtime.planDispatch(paseo, f.root, { operationId: id, tasks: [task(id)] });
+      assert.deepEqual(result, { ok: false, code: denial });
+      assert.equal(runtime.getRootRunSnapshot("local", f.root.id), null);
+    }
+  });
+
+  for (const boundary of ["queue", "rename"]) {
+    test("live " + denial + " at the " + boundary + " boundary matches a new manual request", async t => {
+      const f = await fixture(t);
+      const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+      await f.detail();
+      const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+      const store = runtime["store"];
+      f.root.options.auto_accept = true;
+      const { agents } = f.context.paseo;
+      const ref = agents.ref.bind(agents);
+      const change = denial === "TOOL_DISABLED" ? { disabledTools: ["create_agent"] }
+        : denial === "MODE_CEILING_EXCEEDED" ? { options: { auto_accept: false } } : { providerUnavailable: true };
+      let revoked = false;
+      t.mock.method(agents, "ref", (id: string) => Object.assign(ref(id), {
+        refresh: async () => ({ agent: revoked ? { ...f.root, ...change } : f.root }),
+      }));
+      const write = store["writeSnapshot"].bind(store);
+      const published: number[] = [];
+      store["writeSnapshot"] = async (...args) => {
+        if (boundary === "rename") revoked = true;
+        const committed = await write(...args);
+        if (committed) published.push(JSON.parse(args[1]).reservations.length);
+        return committed;
+      };
+      if (boundary === "queue") {
+        const lock = store.withRootLock.bind(store);
+        t.mock.method(store, "withRootLock", (...args: Parameters<typeof lock>) => {
+          void lock("local", f.root.id, async () => { revoked = true; });
+          return lock(...args);
+        }, { times: 1 });
+      }
+      for (const id of ["in-flight", "control"]) {
+        const result = await f.call("team_swarm_plan", { operationId: id, tasks: [task(id)], autoDispatch: false });
+        assert.equal(revoked, true);
+        assert.partialDeepStrictEqual(result, { dispatches: [], results: [{ taskId: id, state: "failed", errorCode: denial }] });
+        assert.deepEqual(runtime.getRootRunSnapshot("local", f.root.id)?.reservations ?? [], []);
+      }
+      assert.ok(published.every(count => count === 0));
+      assert.deepEqual(f.created, []);
+    });
+  }
+
+  test("revocation after final preflight matches a fresh manual plan without another write: " + denial, async t => {
+    const f = await fixture(t);
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    f.root.options.auto_accept = true;
+    const preflight = runtime["preflight"].bind(runtime);
+    runtime["preflight"] = async (...args) => {
+      const checked = await preflight(...args);
+      runtime["preflight"] = preflight;
+      assert.ok(checked.evaluated && !checked.decisions.size);
+      if (denial === "TOOL_DISABLED") {
+        const capabilities = runtime["options"].getAgentCapabilities!;
+        runtime["options"].getAgentCapabilities = id => ({ ...capabilities(id)!, disabledTools: ["create_agent"] });
+      } else {
+        const { agents } = f.context.paseo;
+        const ref = agents.ref.bind(agents);
+        const change = denial === "CALLER_UNVERIFIED" ? { providerUnavailable: true } : { options: { auto_accept: false } };
+        t.mock.method(agents, "ref", (id: string) => Object.assign(ref(id), {
+          refresh: async () => ({ agent: { ...f.root, ...change } }),
+        }));
+      }
+      return checked;
+    };
+    for (const id of ["in-flight", "control"]) {
+      const result = await f.call("team_swarm_plan", { operationId: id, tasks: [task(id)], autoDispatch: false });
+      assert.partialDeepStrictEqual(result, { dispatches: [], results: [{ taskId: id, state: "failed", errorCode: denial }] });
+    }
+    assert.deepEqual(runtime.getRootRunSnapshot("local", f.root.id)!.reservations, []);
+  });
+}
+
+for (const claims of [false, true]) {
+  test("partial revocation at rename restages only eligible tickets" + (claims ? " under workspace claims" : ""), async t => {
+    const f = await fixture(t, { backendAutoAccept: true });
+    f.root.options.auto_accept = true;
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const { paseo } = f.context;
+    const store = runtime["store"];
+    if (claims) await f.plan([task("initial")], false);
+    const write = store["writeSnapshot"].bind(store);
+    const writes: boolean[] = [];
+    store["writeSnapshot"] = async (...args) => {
+      f.root.options.auto_accept = false;
+      const committed = await write(...args);
+      writes.push(committed);
+      return committed;
+    };
+    const input = { operationId: "partial", autoDispatch: false, tasks: [
+      { ...task("restricted"), ...(claims && { writePaths: ["restricted.ts"] }) },
+      { ...task("allowed"), roleId: "frontend" },
+    ] };
+    const result = await runtime.planDispatch(paseo, f.root, input);
+    assert.ok(result.ok);
+    assert.deepEqual(writes, [false, true]);
+    assert.partialDeepStrictEqual(result.results, [
+      { taskId: "restricted", state: "failed", errorCode: "MODE_CEILING_EXCEEDED" },
+      { taskId: "allowed", state: "manual" },
+    ]);
+    assert.deepEqual(result.dispatches.map(item => item.taskId), ["allowed"]);
+    assert.deepEqual(runtime.getRootRunSnapshot("local", f.root.id)!.reservations.map(item => item.taskId),
+      claims ? ["initial", "allowed"] : ["allowed"]);
+    const replay = await runtime.planDispatch(paseo, f.root, input);
+    assert.partialDeepStrictEqual(replay, { ok: true, replayed: true, dispatches: [],
+      results: [{ taskId: "restricted", errorCode: "MODE_CEILING_EXCEEDED" }] });
+  });
+}
+
+for (const principal of ["root", "lead"]) {
+  test("a Lead cannot issue a Helper ticket after " + principal + " capability revocation at commit", async t => {
+    const f = await fixture(t);
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    const [dispatch] = (await f.plan([{ ...task("delegate"), allowLeadSpawn: true }], false)).dispatches;
+    const lead = f.agent("lead", f.root.id, dispatch.createAgentParams.labels);
+    await f.open(lead);
+    f.rows.set(lead.id, lead);
+    await f.hook("agent.create.after", { agent: lead });
+    const { board } = await f.detail();
+    assert.ok(board);
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const { paseo } = f.context;
+    const claimed = await runtime.executeBoardAction(paseo, lead, {
+      action: "claim", taskId: "delegate", operationId: "claim", expectedVersion: board.revision,
+    });
+    assert.ok(claimed.ok);
+    const store = runtime["store"];
+    const write = store["writeSnapshot"].bind(store);
+    const get = runtime["options"].getAgentCapabilities!;
+    store["writeSnapshot"] = (...args) => {
+      runtime["options"].getAgentCapabilities = id =>
+        id === principal ? { ...get(id)!, disabledTools: ["create_agent"] } : get(id);
+      return write(...args);
+    };
+    const result = await runtime.planDispatch(paseo, lead, {
+      operationId: "helper", tasks: [task("helper")], autoDispatch: false,
+    });
+    assert.deepEqual(result, { ok: false, code: "TOOL_DISABLED" });
+    const run = runtime.getRootRunSnapshot("local", f.root.id)!;
+    assert.deepEqual(run.reservations.map(ticket => ticket.taskId), ["delegate"]);
+    assert.deepEqual(run.board.tasks.map(task => task.taskId), ["delegate"]);
+  });
+}
+
+for (const disabled of ["create_agent", "send_agent_prompt", "another_tool"]) {
+  test("a capability revoked at the manual snapshot boundary blocks " + disabled, async t => {
+    const f = await fixture(t);
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const store = runtime["store"];
+    const write = store["writeSnapshot"].bind(store);
+    store["writeSnapshot"] = (...args) => {
+      const get = runtime["options"].getAgentCapabilities!;
+      runtime["options"].getAgentCapabilities = id => ({ ...get(id)!, disabledTools: [disabled] });
+      return write(...args);
+    };
+    const result = await runtime.planDispatch(f.context.paseo, f.root, {
+      operationId: "commit", tasks: [task("manual")], autoDispatch: false,
+    });
+    assert.deepEqual(result, { ok: false, code: "TOOL_DISABLED" });
+    assert.equal(runtime.getRootRunSnapshot("local", f.root.id), null);
+  });
+}
+
+for (const failure of ["cancel", "cancel-during-write", "revoke", "lower-mode", "lower-mode-during-write"] as const) {
+  test("a mixed plan releases an unpublished SDK fallback on " + failure + " and replays the settled ledger", async t => {
+    const f = await fixture(t);
+    if (failure.startsWith("lower-mode")) f.root.options.auto_accept = true;
+    const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+    await f.detail();
+    const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+    const controller = new AbortController();
+    const { paseo } = f.context;
+    const coordinator = runtime["dispatcher"](paseo, "local");
+    const dispatchAll = coordinator.dispatchAll.bind(coordinator);
+    const snapshot = () => runtime.getRootRunSnapshot("local", f.root.id)!;
+    const input = { operationId: "mixed", tasks: [
+      task("dynamic"), { ...task("known"), isolation: "worktree", branchName: "feature" },
+    ] };
+    let initialDigest: string | null | undefined;
+    t.mock.method(coordinator, "dispatchAll", async (...args: Parameters<typeof dispatchAll>) => {
+      initialDigest = snapshot().reservations.find(ticket => ticket.taskId === "known")?.ticketDigest;
+      const controls = t.mock.method(paseo.providers, "listControls", async () => { throw new Error("unverified"); });
+      const outcomes = await dispatchAll(...args);
+      controls.mock.restore();
+      assert.equal(outcomes[0].mode, "manual");
+      if (failure === "cancel") controller.abort();
+      const lowerMode = () => {
+        const ref = paseo.agents.ref.bind(paseo.agents);
+        t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+          refresh: async () => ({ agent: { ...f.root, options: { auto_accept: false } } }),
+        }));
+      };
+      if (failure === "cancel-during-write" || failure === "lower-mode-during-write") {
+        const store = runtime["store"];
+        const write = store["writeSnapshot"].bind(store);
+        store["writeSnapshot"] = (...args) => {
+          store["writeSnapshot"] = write;
+          if (failure === "cancel-during-write") controller.abort();
+          else lowerMode();
+          return write(...args);
+        };
+      }
+      if (failure === "revoke") {
+        const get = runtime["options"].getAgentCapabilities!;
+        runtime["options"].getAgentCapabilities = id => ({ ...get(id)!, disabledTools: ["create_agent"] });
+      }
+      if (failure === "lower-mode") lowerMode();
+      return outcomes;
+    }, { times: 1 });
+    const result = await runtime.planDispatch(paseo, f.root, input, controller.signal);
+    assert.ok(initialDigest);
+    assert.ok(result.ok);
+    const cancelled = failure === "cancel" || failure === "cancel-during-write";
+    const expected = { taskId: "dynamic", state: cancelled ? "cancelled" : "failed",
+      errorCode: cancelled ? "CANCELLED" : failure === "revoke" ? "TOOL_DISABLED" : "MODE_CEILING_EXCEEDED" };
+    assert.partialDeepStrictEqual(result.results?.[0], expected);
+    assert.equal(result.dispatches.some(item => item.taskId === "dynamic"), false);
+    if (!cancelled) assert.equal(result.dispatches.length, 0);
+    assert.equal(snapshot().reservations.find(ticket => ticket.taskId === "dynamic")?.status, "released");
+    assert.ok(snapshot().reservations.every(ticket => ticket.status !== "reserved" || ticket.ticketDigest));
+    const replay = await runtime.planDispatch(paseo, f.root, input);
+    assert.ok(replay.ok && replay.replayed);
+    assert.deepEqual(replay.dispatches, []);
+    assert.partialDeepStrictEqual(replay.results?.[0], expected);
+    assert.equal(replay.existingReservations.find(ticket => ticket.taskId === "dynamic")?.status, "released");
+  });
 }
 
 test("default enforcement rejects a bare or role-tagged create without recording an open, and respects exemptions", async t => {
@@ -432,6 +1382,23 @@ test("manual plan tickets bind once, reject forged and expired creates, and enfo
   assert.equal(JSON.stringify(detail).includes(token), false);
   now = late.expiresAtMs + 1;
   await assert.rejects(f.open(f.agent("expired", "root", late.createAgentParams.labels)), SwarmLaunchRejected);
+});
+
+test("auto dispatch deduplicates adjacent role labels in agents.create and preserves the board title", async t => {
+  const f = await fixture(t);
+  const { workspaces } = f.context.paseo;
+  const ref = workspaces.ref.bind(workspaces);
+  const workspace = ref(scope.workspaceId);
+  const create = t.mock.method(workspace.agents, "create");
+  t.mock.method(workspaces, "ref", (id: string) => id === scope.workspaceId ? workspace : ref(id));
+  const title = "[backend][backend]Astra 拆解";
+  const plan = await f.plan([{ ...task("auto-title"), title }], true);
+  const deadline = performance.now() + 4000;
+  while (!f.sends.length && performance.now() < deadline) await delay(15);
+  assert.equal(f.sends.length, 1, JSON.stringify(plan.results));
+  assert.equal(create.mock.callCount(), 1);
+  assert.equal((await f.detail()).board?.tasks[0].title, title);
+  assert.equal(create.mock.calls[0].arguments[0].title, "[backend] Astra 拆解");
 });
 
 test("auto dispatch crosses create.before and open.before with the tool receipt and publishes the bound member", async t => {

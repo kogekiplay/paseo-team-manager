@@ -178,6 +178,9 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
       try {
         if (!isReady()) return failure({ ok: false, code: "SWARM_INACTIVE" });
         const result = await runtime.executeBoardAction(paseo, agent, input, signal);
+        if (!result.ok && result.code === "VERSION_CONFLICT" && (input.action === "read" || input.action === "events")) {
+          return failure({ ...result, hint: "当前运行版本或归属已变化，请省略 runId 与 generation 重试 read 以获取最新运行。" });
+        }
         if (!result.ok) return failure(result);
         const text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision +
           ("tasks" in result ? " · 可见任务 " + result.tasks.length + " · 消息 " + result.messages.length : "");
@@ -200,6 +203,9 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
       try {
         if (!isReady()) return failure({ ok: false, code: "SWARM_INACTIVE" });
         const result = await runtime.planDispatch(paseo, agent, input, signal);
+        if (!result.ok && result.code === "VERSION_CONFLICT") {
+          return failure({ ...result, hint: "规划期间运行、配置或目录已变化，请核对当前状态后重试。同批参数可复用原 operationId。" });
+        }
         if (!result.ok) return failure(result);
         if (result.replayed) {
           const { tasks, authoritativeCapacity, ...receipt } = result;

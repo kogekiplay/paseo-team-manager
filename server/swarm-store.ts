@@ -32,10 +32,13 @@ export interface SwarmStoreChangeEvent extends Pick<SwarmBoardSnapshot,
   reason: "board" | "capacity" | "lifecycle" | "reset" | "watchdog" | "peer_wake";
   journalOnly?: true;
 }
+// Only the last check before rename needs a fresh host authorization. A
+// synchronous post-rename check can still publish in the same turn.
+type CommitGuard = (phase?: "prepare" | "beforeRename" | "afterRename") => boolean | Promise<boolean>;
 export interface SwarmRootPatch extends SwarmRuntimePrivateState {
   board?: SwarmBoardSnapshot;
   reservations?: SwarmReservationLedger;
-  shouldCommit?: () => boolean;
+  shouldCommit?: CommitGuard;
   beforePublish?: () => void;
   markReconciled?: boolean;
   context?: Omit<SwarmCommitContext, "atMs">;
@@ -61,7 +64,10 @@ export interface SwarmStoreOptions {
   now?: () => number;
 }
 
-type Listener = (event: SwarmStoreChangeEvent) => void;
+// An absent second argument denotes the in-memory markReconciled publication.
+// Only committed transitions into a binding count, including SDK recovery.
+type BindingChange = { runId: string; taskId: string; attempt: number };
+type Listener = (event: SwarmStoreChangeEvent, bindings?: readonly BindingChange[]) => void;
 type Reason = SwarmStoreChangeEvent["reason"];
 type Queue = Map<string, Promise<void>>;
 
@@ -190,6 +196,7 @@ export class SwarmStore {
   private briefScan?: Promise<void>;
   private readonly writes: Queue = new Map();
   private readonly lock = new AsyncLocalStorage<{ key: string; queue: Queue; active: boolean }>();
+  private readonly pendingManualLeases = new Map<string, ReadonlySet<string>>();
   private readonly listeners = new Set<Listener>();
   private disposed = false;
   private pruneCursor = 0;
@@ -485,7 +492,7 @@ export class SwarmStore {
     return state;
   }
 
-  private publish(key: string, state: SwarmRootRuntimeState, reason: Reason): SwarmStoreResult {
+  private publish(key: string, state: SwarmRootRuntimeState, reason: Reason, bindings?: readonly BindingChange[]): SwarmStoreResult {
     this.cacheRoot(key, state);
     const { serverId, rootCommanderId, runId, generation, revision, status } = state.board;
     const event = Object.freeze({ serverId, rootCommanderId, runId, generation, revision, status,
@@ -493,7 +500,7 @@ export class SwarmStore {
     this.lock.exit(() => {
       for (const listener of this.listeners) {
         void Promise.resolve().then(() => {
-          if (this.listeners.has(listener)) return listener(event);
+          if (this.listeners.has(listener)) return listener(event, bindings);
         }).catch(() => {});
       }
     });
@@ -553,7 +560,7 @@ export class SwarmStore {
     }
   }
 
-  private async writeSnapshot(path: string, json: string, shouldCommit?: () => boolean): Promise<boolean> {
+  private async writeSnapshot(path: string, json: string, shouldCommit?: CommitGuard): Promise<boolean> {
     const tmp = join(this.directory, "." + randomUUID() + ".tmp");
     try {
       const { fence } = await this.claimDirectory();
@@ -572,10 +579,14 @@ export class SwarmStore {
       } finally {
         await file.close();
       }
-      if (shouldCommit && !shouldCommit()) return false;
+      if (shouldCommit && !await shouldCommit("prepare")) return false;
       const marker = join(fence, basename(path));
       const added = await mkdir(marker, { recursive: true, mode: 0o700 });
       try {
+        if (shouldCommit && !await shouldCommit("beforeRename")) {
+          if (added) await rmdir(marker);
+          return false;
+        }
         await rename(tmp, path);
       } catch (error) {
         if (added) await rmdir(marker).catch(() => {});
@@ -597,7 +608,7 @@ export class SwarmStore {
 
   private async commit(
     key: string, candidate: SwarmPersistedRootState, reconciled: boolean, reason: Reason,
-    shouldCommit?: () => boolean, beforePublish?: () => void, context?: SwarmRootPatch["context"],
+    shouldCommit?: CommitGuard, beforePublish?: () => void, context?: SwarmRootPatch["context"],
   ): Promise<SwarmStoreResult> {
     const privateState = swarmPrivateFields(candidate);
     if (Object.keys(privateState).length) {
@@ -635,11 +646,24 @@ export class SwarmStore {
 
       // A resume or cancellation can arrive while rename is in flight. Restore
       // the still-published snapshot under the same Root lock before any reader runs.
-      if (shouldCommit && !shouldCommit()) {
+      let approved = true;
+      try {
+        const result = shouldCommit?.("afterRename") ?? true;
+        approved = typeof result === "boolean" ? result : await result;
+      } catch {
+        approved = false;
+      }
+      if (!approved) {
         const current = this.roots.get(key);
-        if (!current) throw new Error("Missing previous Swarm snapshot for rollback");
-        const { reconciled, corrupted, ...previous } = current;
-        await this.writeSnapshot(path, JSON.stringify(previous));
+        if (!current || current.corrupted) {
+          // A first run has no previous file. A reset still has its quarantine.
+          const { fence } = await this.claimDirectory();
+          await unlink(path);
+          if (!current) await rmdir(join(fence, key)).catch(() => {});
+        } else {
+          const { reconciled, corrupted, ...previous } = current;
+          await this.writeSnapshot(path, JSON.stringify(previous));
+        }
         return { ok: false, code: "VERSION_CONFLICT" };
       }
     } catch {
@@ -660,7 +684,12 @@ export class SwarmStore {
     } catch {
       console.warn("Swarm snapshot committed but its beforePublish callback failed.");
     }
-    const published = this.publish(key, state, reason);
+    const previous = new Map(this.roots.get(key)?.reservations
+      .filter(ticket => ticket.status === "bound").map(ticket => [ticket.dispatchId, ticket.boundAgentId]));
+    const bindings = state.reservations.filter(ticket =>
+      ticket.status === "bound" && previous.get(ticket.dispatchId) !== ticket.boundAgentId)
+      .map(ticket => Object.freeze({ runId: ticket.runId, taskId: ticket.taskId, attempt: ticket.taskAttempt ?? 1 }));
+    const published = this.publish(key, state, reason, Object.freeze(bindings));
     if (rollbackFailed) return { ok: false, code: "WRITE_FAILED", committedOnDisk: true };
     return published;
   }
@@ -679,22 +708,24 @@ export class SwarmStore {
 
   getOrCreateRun(
     serverId: string, rootCommanderId: string, configGeneration: string,
-    options: { newRun?: boolean; initial?: SwarmInitialRoot } = {},
+    options: { newRun?: boolean; initial?: SwarmInitialRoot; shouldCommit?: CommitGuard } = {},
   ): Promise<SwarmStoreResult> {
-    return this.startRun(serverId, rootCommanderId, configGeneration, options.newRun ? "new" : "ensure", undefined, options.initial);
+    return this.startRun(serverId, rootCommanderId, configGeneration, options.newRun ? "new" : "ensure",
+      undefined, options.initial, options.shouldCommit);
   }
 
-  resetCorruptedRoot(serverId: string, rootCommanderId: string, configGeneration: string, receipt?: LifecycleReceipt) {
-    return this.startRun(serverId, rootCommanderId, configGeneration, "reset", receipt);
+  resetCorruptedRoot(serverId: string, rootCommanderId: string, configGeneration: string, receipt?: LifecycleReceipt, shouldCommit?: CommitGuard) {
+    return this.startRun(serverId, rootCommanderId, configGeneration, "reset", receipt, undefined, shouldCommit);
   }
 
   private startRun(
     serverId: string, rootCommanderId: string, configGeneration: string, mode: "ensure" | "new" | "reset",
-    receipt?: LifecycleReceipt, initial?: SwarmInitialRoot,
+    receipt?: LifecycleReceipt, initial?: SwarmInitialRoot, shouldCommit?: CommitGuard,
   ): Promise<SwarmStoreResult> {
     const key = fileName(serverId, rootCommanderId);
     return this.enqueue<SwarmStoreResult>(key, async () => {
       const prev = await this.load(key, serverId, rootCommanderId);
+      if (shouldCommit && !await shouldCommit("prepare")) return { ok: false, code: "VERSION_CONFLICT" };
       if (mode === "reset" && !prev?.corrupted) return { ok: false, code: "INVALID_TRANSITION" };
       if (mode === "ensure" && prev) {
         if (prev.corrupted) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
@@ -705,13 +736,14 @@ export class SwarmStore {
       if (prev && hasPendingSwarmRuntimeWork(prev)) return { ok: false, code: "INVALID_TRANSITION" };
       const nowMs = Math.max(this.now(), prev?.updatedAtMs ?? 0);
       const runGeneration = await this.nextRunGeneration(serverId, rootCommanderId, prev).catch(() => null);
+      if (shouldCommit && !await shouldCommit("prepare")) return { ok: false, code: "VERSION_CONFLICT" };
       if (!runGeneration) return { ok: false, code: "WRITE_FAILED" };
       if (initial) {
         if (initial.board.generation !== runGeneration || initial.board.status !== "active" ||
             initial.board.runId === prev?.board.runId) return { ok: false, code: "VERSION_CONFLICT" };
         return this.commit(key, {
           version: 1, serverId, rootCommanderId, configGeneration, runGeneration, ...initial, ...retirePermissions(prev), updatedAtMs: nowMs,
-        }, true, prev?.corrupted ? "reset" : "lifecycle", undefined, undefined,
+        }, true, prev?.corrupted ? "reset" : "lifecycle", shouldCommit, undefined,
         { actorAgentId: rootCommanderId, actorRoleId: "commander" });
       }
       const next = createSwarmBoard({ serverId, rootCommanderId, runId: randomUUID(), generation: runGeneration, nowMs });
@@ -724,12 +756,38 @@ export class SwarmStore {
       return this.commit(key, {
         version: 1, serverId, rootCommanderId, configGeneration, runGeneration,
         board: withReceipt(next.board, receipt), reservations, ...retirePermissions(prev), updatedAtMs: nowMs,
-      }, !prev || prev.corrupted || prev.reconciled, prev?.corrupted ? "reset" : "lifecycle");
+      }, !prev || prev.corrupted || prev.reconciled, prev?.corrupted ? "reset" : "lifecycle", shouldCommit);
     });
+  }
+
+  /** Only undelivered tickets in the same response share the SDK siblings' elapsed time. */
+  async withManualLeases<T>(manualIds: readonly string[], autoIds: ReadonlySet<string>, dispatch: () => Promise<T>) {
+    for (const id of manualIds) this.pendingManualLeases.set(id, autoIds);
+    try {
+      return await dispatch();
+    } finally {
+      for (const id of manualIds) this.pendingManualLeases.delete(id);
+    }
   }
 
   /** A snapshot obtained before an external call may only replace that exact state. */
   saveState(base: SwarmRootRuntimeState, patch: SwarmRootPatch) {
+    // Fold lease renewal into the automatic job's own write. Never replace the digest,
+    // extend a delivered ticket or revive a released, expired or consumed reservation.
+    if (patch.dispatchJobs && this.pendingManualLeases.size) {
+      const phases = new Map(base.dispatchJobs?.map(job => [job.dispatchId, job.phase]));
+      const changed = patch.dispatchJobs.filter(job => phases.has(job.dispatchId) && phases.get(job.dispatchId) !== job.phase);
+      if (changed.length) {
+        const reservations = (patch.reservations ?? base.reservations).map(ticket => {
+          const siblings = this.pendingManualLeases.get(ticket.dispatchId);
+          if (!siblings || !ticket.ticketDigest || ticket.status !== "reserved" || ticket.createNonce) return ticket;
+          const atMs = changed.reduce((at, job) => siblings.has(job.dispatchId) ? Math.max(at, job.phaseUpdatedAtMs) : at, 0);
+          if (atMs <= ticket.createdAtMs) return ticket;
+          return { ...ticket, createdAtMs: atMs, updatedAtMs: atMs, expiresAtMs: atMs + (ticket.expiresAtMs - ticket.createdAtMs) };
+        });
+        patch = { ...patch, reservations };
+      }
+    }
     return this.mutateRoot(base.serverId, base.rootCommanderId, () => patch, base);
   }
 
@@ -804,16 +862,16 @@ export class SwarmStore {
     }, expected);
   }
 
-  markDraining(serverId: string, rootCommanderId: string) {
-    return this.transition(serverId, rootCommanderId, "draining");
+  markDraining(serverId: string, rootCommanderId: string, shouldCommit?: CommitGuard) {
+    return this.transition(serverId, rootCommanderId, "draining", undefined, shouldCommit);
   }
 
-  completeRun(serverId: string, rootCommanderId: string, receipt?: LifecycleReceipt) {
-    return this.transition(serverId, rootCommanderId, "completed", receipt);
+  completeRun(serverId: string, rootCommanderId: string, receipt?: LifecycleReceipt, shouldCommit?: CommitGuard) {
+    return this.transition(serverId, rootCommanderId, "completed", receipt, shouldCommit);
   }
 
   private transition(
-    serverId: string, rootCommanderId: string, status: "draining" | "completed", receipt?: LifecycleReceipt,
+    serverId: string, rootCommanderId: string, status: "draining" | "completed", receipt?: LifecycleReceipt, shouldCommit?: CommitGuard,
   ): Promise<SwarmStoreResult> {
     return this.updateRoot(serverId, rootCommanderId, (key, state) => {
       if (state.board.status === status) return { ok: true, state };
@@ -853,7 +911,7 @@ export class SwarmStore {
       const reservations = status === "completed" ? [] : state.reservations;
       return this.commit(key, {
         ...persisted, ...retired, board: withReceipt(board, receipt), reservations, updatedAtMs: nowMs,
-      }, reconciled, "lifecycle");
+      }, reconciled, "lifecycle", shouldCommit);
     });
   }
 

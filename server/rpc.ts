@@ -457,9 +457,8 @@ export async function handleWorkspaceTeamState(
   }
   const targetCatalog = catalogs.get(directory)!;
   // The snapshot owns its ledger, directory and pending set through rendering.
-  const boardRead = readBoard && swarmRuntime
-    ? await swarmRuntime.getWorkspaceBoardSnapshot(paseo, active.id, { workspaceId, dashboardVersion: 1 }).catch(() => null) : null;
-  const snapshot = boardRead?.state ? boardRead : null;
+  const snapshot = readBoard && swarmRuntime
+    ? await swarmRuntime.getWorkspaceBoardSnapshot(paseo, active.id, { workspaceId, publicMessagesOnly: true }).catch(() => null) : null;
   const commitTitles = snapshot && active && swarmRuntime && serverId && snapshot.state.serverId === serverId && titleReadSeq !== undefined
     ? await swarmAgentTitles(paseo, swarmRuntime, serverId, active.id, snapshot.summary,
       snapshot.titleDirectory ?? snapshot.agentsById, workspaceId, titleReadSeq, directoryScan.visibleAgents) : undefined;

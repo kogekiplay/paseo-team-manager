@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import type { AgentToolDefinition, PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
 import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { resolveSessionIdentity, readLabelValue, readTeamEnabled, resolveEffectiveTeamConfig } from "./shared/policy.ts";
-import { computeTeamSyncFingerprint, LABEL_KEYS } from "./shared/settings.ts";
+import { computeTeamSyncFingerprint, LABEL_KEYS, PARENT_AGENT_ID_LABEL, SESSION_KIND_COMMANDER } from "./shared/settings.ts";
 import { resolveSwarmModeState } from "./shared/swarm-mode.ts";
 import { parseSwarmAgentMarkers, SWARM_METADATA_KEYS } from "./shared/swarm-scope.ts";
 import {
@@ -18,7 +18,7 @@ import {
   hasSwarmMarkers, readSwarmTicket, resolveSwarmBinding, sessionModeKey, stripSwarmMarkers,
   summarizeCapabilities, swarmServerId, type SessionRuntime, type SwarmPromptContext,
 } from "./server/hooks.ts";
-import type { HostPaseoApi } from "./server/paseo-types.ts";
+import type { HostAgent, HostPaseoApi } from "./server/paseo-types.ts";
 import { hasLocalParent } from "./server/agent-message-queue.ts";
 import { registerTeamRpcs } from "./server/rpc.ts";
 import { createRosterHistory } from "./server/roster-history.ts";
@@ -36,15 +36,32 @@ import { SwarmStore } from "./server/swarm-store.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "./server/swarm-tools.ts";
 
 const MAX_OPEN_DISPATCH_CHECKS = 3;
+const MAX_RECENT_ENDED_LABELS = 4096;
+const PARENT_SERVER_ID_LABEL = "paseo.parent-server-id";
+const IDENTITY_LABEL_KEYS = [PARENT_AGENT_ID_LABEL, PARENT_SERVER_ID_LABEL, LABEL_KEYS.role, LABEL_KEYS.kind];
+type OpenedSession = NonNullable<ReturnType<SessionRuntime["opened"]["get"]>> & { openLabels: Record<string, string> };
+type PendingEndLookup = { labels?: Readonly<Record<string, string>> };
+
+function extractIdentityLabels(labels: Readonly<Record<string, string>>) {
+  const result: Record<string, string> = {};
+  for (const key of IDENTITY_LABEL_KEYS) {
+    const value = readLabelValue(labels, key);
+    if (value) result[key] = value;
+  }
+  return result;
+}
 
 export default function contribute(server: PluginServerContext, sessionTitleWriter: SessionTitleWriter = createPaseoCliSessionTitleWriter()) {
   const homeDir = homedir();
   let desktopQaCoordinator: DesktopQaCoordinator | undefined;
   const earlyTurns = new Map<string, string | null>();
+  const recentEndedLabels = new Map<string, Readonly<Record<string, string>>>();
+  const closedLabelCommanderLabels = new Map<string, Readonly<Record<string, string>>>();
+  const inFlightEndTokens = new Map<string, Set<PendingEndLookup>>();
   const getDesktopProtectedAgentIds = () => desktopQaCoordinator?.getProtectedAgentIds() ?? new Set<string>();
   const archiveJobs = new Map<string, AbortController>();
   const archiveCooldowns = new Map<string, ReturnType<typeof setTimeout>>();
-  const runtime: SessionRuntime = {
+  const runtime: Omit<SessionRuntime, "opened"> & { opened: Map<string, OpenedSession> } = {
     opened: new Map(), configGeneration: new Map(),
     loadSwarmRun: loadRun,
     cancelAutoArchive(id) {
@@ -302,12 +319,16 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       { id: request.agentId, parentAgentId: identity.parentAgentId }, context.paseo);
     if (!guarded) notifyOpen();
     const opened = {
-      identity, capabilities: summarizeCapabilities(request.capabilities), swarmMarked: marked,
+      identity, openLabels: extractIdentityLabels(request.labels),
+      capabilities: summarizeCapabilities(request.capabilities), swarmMarked: marked,
       openSeq: ++openSeq, swarmNonce: markers.createNonce,
     };
     previous = runtime.opened.get(request.agentId);
     if (guarded && previous?.swarmMarked) return skip();
     provisionalSeq = opened.openSeq;
+    recentEndedLabels.delete(request.agentId);
+    closedLabelCommanderLabels.delete(request.agentId);
+    inFlightEndTokens.delete(request.agentId);
     runtime.opened.set(request.agentId, opened);
     if (request.background) return skip();
     await cache.waitReady();
@@ -325,6 +346,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       const source = resolveSessionIdentity(host);
       if (!source.parentAgentId || !hasLocalParent(context.paseo, source, source.parentAgentId) ||
           source.kind === "conflict") return skip();
+      opened.openLabels[PARENT_AGENT_ID_LABEL] = source.parentAgentId;
+      if (source.parentServerId) opened.openLabels[PARENT_SERVER_ID_LABEL] = source.parentServerId;
       identity = resolveSessionIdentity({ ...request, parentAgentId: source.parentAgentId });
       if (identity.kind !== "team-member" && !(ticket && identity.kind === "unmanaged-child")) return skip();
       opened.identity = identity;
@@ -454,25 +477,79 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     return applyAgentOpenBefore(request, currentSettings, allTools, homeDir, catalog,
       driftCurrent ? { driftedSubagents, swarmMode: openSwarm } : []);
   });
-  async function onAgentEnded(paseo: HostPaseoApi, agent: PluginHookAgent & { openSeq?: number }, archived = false) {
+  function rememberEndedLabels(agentId: string, labels: Readonly<Record<string, string>>) {
+    const immutable = extractIdentityLabels(labels);
+    // An overlapping archive can outlive this entry in either bounded cache.
+    for (const pending of inFlightEndTokens.get(agentId) ?? []) pending.labels = immutable;
+    const commander = immutable[LABEL_KEYS.kind]?.toLowerCase() === SESSION_KIND_COMMANDER && !immutable[LABEL_KEYS.role];
+    const cache = commander ? closedLabelCommanderLabels : recentEndedLabels;
+    recentEndedLabels.delete(agentId);
+    closedLabelCommanderLabels.delete(agentId);
+    cache.set(agentId, immutable);
+    if (cache.size > MAX_RECENT_ENDED_LABELS) cache.delete(cache.keys().next().value!);
+  }
+
+  async function onAgentEnded(
+    paseo: HostPaseoApi, agent: PluginHookAgent & { openSeq?: number; labels?: Readonly<Record<string, string>> }, archived = false,
+  ) {
+    if (disposed) return;
     observePaseo(paseo);
     const agentId = agent.id;
     const opened = runtime.opened.get(agentId);
     const nonce = parseSwarmAgentMarkers(null, agent.metadata).createNonce;
     if (opened && agent.openSeq != null && agent.openSeq !== opened.openSeq) return;
     if (nonce && opened && opened.swarmNonce !== nonce) return;
+    // An empty label set is a known observation. Only a missing one needs a host read.
+    let labels = agent.labels ?? opened?.openLabels ?? closedLabelCommanderLabels.get(agentId) ?? recentEndedLabels.get(agentId);
+    const recoverLabels = labels === undefined && !!agent.parentAgentId;
     // Native close/archive events have no open sequence. A live host row after
     // delivery can belong to a newer open, even with the same creation nonce.
-    if (agent.openSeq == null && opened && (opened.swarmMarked || (opened.identity.isCommander && trackingSwarm()))) {
-      const current = await readAgentBounded(paseo, agentId, swarmRuntime.signal);
-      if (disposed || runtime.opened.get(agentId)?.openSeq !== opened.openSeq) return;
-      if (current && !current.archivedAt && current.status !== "closed" && current.status !== "error") return;
+    const verifyOpen = agent.openSeq == null && opened && (opened.swarmMarked || (opened.identity.isCommander && trackingSwarm()));
+    if (recoverLabels || verifyOpen) {
+      // A session can reopen and close again before this read returns. Its
+      // new open invalidates every outstanding read for the previous lifetime.
+      const pending: PendingEndLookup | undefined = opened ? undefined : {};
+      if (pending) {
+        const tokens = inFlightEndTokens.get(agentId) ?? new Set<PendingEndLookup>();
+        tokens.add(pending);
+        inFlightEndTokens.set(agentId, tokens);
+      }
+      try {
+        const current: HostAgent | null = await readAgentBounded(paseo, agentId, swarmRuntime.signal);
+        if (disposed || (pending && !inFlightEndTokens.get(agentId)?.has(pending))) return;
+        if (opened && runtime.opened.get(agentId)?.openSeq !== opened.openSeq) return;
+        if (agent.openSeq == null && current && !current.archivedAt && current.status !== "closed" && current.status !== "error") return;
+        if (recoverLabels) {
+          if (current) {
+            labels = current.labels;
+            agent = {
+              ...agent, parentAgentId: agent.parentAgentId ?? current.parentAgentId ?? null,
+              metadata: agent.metadata ?? current.metadata,
+            };
+          } else {
+            // A concurrent close may have recovered this lifetime's labels during the read.
+            labels = pending?.labels ?? closedLabelCommanderLabels.get(agentId) ?? recentEndedLabels.get(agentId);
+          }
+        }
+      } finally {
+        if (pending) {
+          const tokens = inFlightEndTokens.get(agentId);
+          if (tokens?.delete(pending) && !tokens.size) inFlightEndTokens.delete(agentId);
+        }
+      }
     }
-    if (!disposed) {
-      void swarmRuntime.onAgentEnded(paseo, {
-        labels: opened?.swarmLabels, ...agent, openSeq: agent.openSeq ?? opened?.openSeq, parentServerId: opened?.identity.parentServerId,
-      }, archived).catch(() => {});
+    const identity = resolveSessionIdentity({ ...agent, labels });
+    if (archived) {
+      inFlightEndTokens.delete(agentId);
+      recentEndedLabels.delete(agentId);
+      closedLabelCommanderLabels.delete(agentId);
+    } else if (labels !== undefined) {
+      rememberEndedLabels(agentId, labels);
     }
+    void swarmRuntime.onAgentEnded(paseo, {
+      ...agent, labels: opened?.swarmLabels ? { ...opened.swarmLabels, ...labels } : labels,
+      identity, openSeq: agent.openSeq ?? opened?.openSeq, parentServerId: identity.parentServerId,
+    }, archived).catch(() => {});
     rpcServices.invalidate("directory", agent, paseo);
     pendingWakeups.delete(agentId);
     emptyRoots.delete(agentId);
@@ -596,6 +673,9 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
   return async () => {
     disposed = true;
     runtime.opened.clear();
+    recentEndedLabels.clear();
+    closedLabelCommanderLabels.clear();
+    inFlightEndTokens.clear();
     runtime.configGeneration.clear();
     pendingWakeups.clear();
     emptyRoots.clear();

@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.20.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.20.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -408,6 +408,8 @@ Review the Brief in `/team dashboard` and confirm or cancel it. The Root remembe
 
 #### Plan and dispatch a batch
 
+Dashboard polling and read-only board queries can refresh the directory without interrupting a plan. Even the first plan counts pending wakeups seen by a newer dashboard read. When a concurrent write, binding or session closure invalidates a scan, the server can rescan up to three times and recheck dispatch permissions each time. If `team_swarm_plan` returns `VERSION_CONFLICT`, check the selected run and team settings. Reuse the original `operationId` when retrying the same batch with identical parameters in that run.
+
 Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for **1–12 tasks per call**. Each explicit task needs `roleId`, `title` and `goal`. Give tasks a `taskId` to reference them in `dependsOn`. For repeated work, set `fanout.count` to the number of distinct `targets` and use `{scope}` or `{index}` in the template.
 
 Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `acceptance` and `forbidden`, with up to 1,500 characters per note. Private handoff notes accept absolute references and technical terms such as `nonce`. The planner trims each note and rejects blank entries, NUL, bidirectional text controls and credentials. Public summaries and events omit the notes, and MCP responses redact absolute paths.
@@ -447,7 +449,9 @@ Pass `autoDispatch: false` for manual creation in this batch. If SDK dispatch ex
 
 For `inherit`, the SDK starts the Worker at the verified workspace root even when the caller works in a subdirectory. Missing workspace evidence or a tool or sandbox restriction the SDK cannot enforce leads to manual dispatch. If permissions change during creation, the opening hook can reject the Worker before the provider starts.
 
-Each manual dispatch carries its own `expiresAtMs`. In mixed batches the service issues fresh tickets for the manual items when it prepares the response after automatic dispatch. Watchdog checks run asynchronously after issuance. Tickets for `inherit` last **90 seconds**. Tickets for `worktree` last **5 minutes (300 seconds)**, including the time spent creating the workspace. The plugin waits up to 3 seconds for the host to return the worktree's branch and parent workspace for verification. At the deadline an unused ticket expires and Watchdog reports `reservation_timeout`. An unresolved SDK operation continues to occupy capacity until host evidence settles it, including across a restart.
+Each manual dispatch carries its own `expiresAtMs`. The service rechecks live dispatch permissions after queuing and just before saving the batch. It saves each known manual ticket’s digest together with its task, reservation and operation receipt. If a ticket expires before delivery, the service omits it from `dispatches` and releases its slot. In mixed batches, automatic dispatch progress renews the leases of manual items awaiting delivery. If a committed batch is cancelled during fallback, check `results` for cancelled items and `existingReservations` on replay for released slots.
+
+Tickets for `inherit` last **90 seconds**. Tickets for `worktree` last **5 minutes (300 seconds)**, including the time spent creating the workspace. The plugin waits up to 3 seconds for the host to return the worktree's branch and parent workspace for verification. At the deadline an unused ticket expires and Watchdog reports `reservation_timeout`. An unresolved SDK operation continues to occupy capacity until host evidence settles it, including across a restart.
 
 Execute only the entries in a nonempty `dispatches` array through native Paseo MCP.
 
@@ -461,7 +465,7 @@ Both Swarm tools return the same public JSON in `structuredContent` and after th
 
 #### Coordinate through the shared board
 
-Use `team_swarm_board` with `action: "read"` to see visible tasks, contracts and messages. Pass `nextRevision` back as `sinceRevision` for incremental reads. If `needsResync` is true, refresh the view. Each write takes an `operationId` for retries and an `expectedVersion` for compare-and-swap (CAS). On `VERSION_CONFLICT`, read the current state before issuing a new operation.
+Use `team_swarm_board` with `action: "read"` to see visible tasks, contracts and messages. Pass `nextRevision` back as `sinceRevision` for incremental reads. If `needsResync` is true, refresh the view. On a `read` or `events` version conflict, call `read` with `runId` and `generation` omitted to locate the current run. Each write takes an `operationId` for retries and an `expectedVersion` for compare-and-swap (CAS). After a write conflict, read the current state and submit the revised operation with a new ID.
 
 - Members `claim` their ready task using `taskId` and its version, then `update` it to `in_progress`. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`. Each successful transition returns the next `taskVersion`.
 - Use `post` for findings, mentions, blockers, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the task version for updates and the board revision to settle a returned worktree.
