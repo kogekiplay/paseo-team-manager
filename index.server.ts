@@ -31,6 +31,7 @@ import { createDesktopQaLockTool } from "./server/desktop-qa-tool.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "./server/swarm-dispatch.ts";
 import {
   BriefConfirmationRequired, SwarmDispatchVerificationError, SwarmLaunchRejected, SwarmPlanRequiredError, SwarmRuntimeService,
+  type SwarmLaunchRejectReason,
 } from "./server/swarm-runtime.ts";
 import { SwarmStore } from "./server/swarm-store.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "./server/swarm-tools.ts";
@@ -251,11 +252,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         else runtime.opened.delete(request.agentId);
       }
     };
-    const skip = () => {
+    const skip = (reason?: SwarmLaunchRejectReason) => {
       if (!guarded) return undefined;
       rollbackOpen();
       if (detachedMember) throw new SwarmPlanRequiredError();
-      throw new SwarmLaunchRejected();
+      throw new SwarmLaunchRejected(reason);
     };
     if (request.purpose === "history" || disposed) return skip();
     const markers = parseSwarmAgentMarkers(request.labels, request.metadata);
@@ -324,7 +325,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       openSeq: ++openSeq, swarmNonce: markers.createNonce,
     };
     previous = runtime.opened.get(request.agentId);
-    if (guarded && previous?.swarmMarked) return skip();
+    if (guarded && previous?.swarmMarked) return skip(ticket ? "TICKET_ALREADY_USED" : undefined);
     provisionalSeq = opened.openSeq;
     recentEndedLabels.delete(request.agentId);
     closedLabelCommanderLabels.delete(request.agentId);
@@ -338,7 +339,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     if (!settings?.enabled) return skip();
     // The open request has no parentAgentId. If the host also omitted its
     // parent label, a dispatch must not inherit top-level Commander rights.
-    if (ticket === null) return skip();
+    if (ticket === null) return skip("TICKET_NOT_FOUND");
     if (identity.isCommander && marked) {
       const host = await readAgentBounded(context.paseo, request.agentId, swarmRuntime.signal);
       if (!host || host.archivedAt || host.background || host.workspaceId !== request.workspaceId ||
@@ -373,12 +374,6 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
           root = grandparent;
         }
       }
-      if (guarded && ticket && root && serverId) {
-        // authorizeOpenBefore also supports resuming an existing binding.
-        // A fresh create must not reuse that path, even after a daemon restart.
-        const state = await swarmStore.ensureLoaded(serverId, root.id, { readOnly: true }).catch(() => null);
-        if (!state || state.reservations.some(item => item.ticketDigest === ticket && item.status === "bound")) return skip();
-      }
       const authorization = root && parent && marked && request.purpose === "interactive"
         ? await swarmRuntime.authorizeOpenBefore(paseo, request, {
           root, parent, maxDepth: resolveSwarmModeState(effectiveSettings().swarmMode).maxDepth,
@@ -391,7 +386,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       if (disposed || context.signal?.aborted || runtime.opened.get(request.agentId) !== opened) return skip();
       if (guarded && (!authorization?.authorized || (needsReceipt && !authorization.recordTools) ||
           (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined && request.capabilities.disabledTools.length))) {
-        return skip();
+        return skip(authorization?.authorized === false ? authorization.rejectReason : undefined);
       }
       const currentSettings = injectionSettings();
       if (!currentSettings?.enabled) return skip();
@@ -657,8 +652,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       if (earlyTurns.get(agent.id) === turnId) earlyTurns.delete(agent.id);
       // Fence a failed/canceled delivery before releasing any Desktop QA waiter.
       if (!disposed && !agent.background && trackingSwarm()) {
-        // Anonymous callbacks carry no session identity. The runtime pairs them with before hooks in order.
-        void swarmRuntime.onAgentTurnAfter(context.paseo, agent, turnId, outcome?.kind ?? "completed")
+        const openSeq = runtime.opened.get(agent.id)?.openSeq;
+        void swarmRuntime.onAgentTurnAfter(context.paseo, { ...agent, openSeq }, turnId, outcome?.kind ?? "completed")
           .catch(() => {});
         void trackWakeup(context.paseo, agent.id).catch(() => {});
       }

@@ -131,18 +131,24 @@ type WakeTrigger =
   | { action: "resolve"; resolution: "unblock_task"; taskId: string; previousBoard: SwarmBoard }
   | { action: "resolve"; resolution: "accept_contract"; contractKey: string; previousBoard: SwarmBoard }
   | { action: "send_back"; taskId: string; previousBoard: SwarmBoard }
-  | { action: "turn.after"; outcome: "failed" | "completed" | "canceled"; turnId?: string | null; currentTurnId?: string | null }
-  | { action: "close" | "archive" | "peer_wake" | "watchdog" | "read" | "events" | "receipt" };
+  | {
+    action: "turn.after"; outcome: "failed" | "completed" | "canceled"; errorOutputDetected?: boolean;
+    turnId?: string | null; currentTurnId?: string | null;
+  }
+  | { action: "close" | "archive" | "agent.ended" | "peer_wake" | "watchdog" | "read" | "events" | "receipt" };
 
-export type SwarmWakeInput = SwarmRoutingContext & WakeTrigger & {
+export interface SwarmEndedInput extends SwarmRoutingContext {
   actorAgentId: string;
-  previousBoard?: SwarmBoard;
   swarmActive: boolean;
   peerWakeEnabled: boolean;
+  pausedAgentIds?: ReadonlySet<string>;
+}
+
+export type SwarmWakeInput = SwarmEndedInput & WakeTrigger & {
+  previousBoard?: SwarmBoard;
   replayed?: boolean;
   deduplicated?: boolean;
   lateProposal?: boolean;
-  pausedAgentIds?: ReadonlySet<string>;
 };
 
 export interface SwarmWakeRoute {
@@ -150,10 +156,32 @@ export interface SwarmWakeRoute {
   targetRoleId: string;
   deliveryKey: string;
   wakeReason: SwarmWakeReason;
+  peerWakeRequired: boolean;
   taskId?: string;
   attempt?: number;
   summary?: string;
   deduplicationKey?: string;
+}
+
+// Check the switch after verifying the sender and parent binding. Legacy intents carry no exemption.
+export function isSwarmWakeEnabled(
+  peerWakeEnabled: boolean, wakeReason: SwarmWakeReason, peerWakeRequired?: boolean,
+) {
+  return peerWakeEnabled || (wakeReason === "blocker" && peerWakeRequired === false);
+}
+
+export interface SwarmEndedAlert extends SwarmWakeRoute {
+  kind: "agent_exited_unsubmitted" | "lead_exited_with_children";
+  coalescedKinds?: ["agent_exited_unsubmitted"];
+  sourceAgentId: string;
+  taskId: string;
+  attempt: number;
+  roleId: string;
+  dispatchId: string;
+  deliveryOwner: "doorbell" | "native";
+  escalatedToRoot?: true;
+  settledSiblings: boolean;
+  activeChildTaskIds: string[];
 }
 
 export type SwarmWakeResult =
@@ -203,10 +231,56 @@ function explicitRecipients(
   return targets;
 }
 
-function settledSiblings(board: SwarmBoard, task: SwarmTask, members: Map<string | null | undefined, SwarmRunMember>) {
+function settledSiblings(board: SwarmBoard, task: SwarmTask, members: ReadonlyMap<string | undefined, SwarmRunMember>) {
   return !board.tasks.some(item => item.parentTaskId === task.parentTaskId &&
-    !item.dropped && !item.awaitingRedispatch && item.status !== "done" && item.status !== "failed" &&
-    members.has(item.taskId));
+    !item.dropped && actionable(item) && members.has(item.taskId));
+}
+
+// Capture the bound ledger before releasing tickets. The host may have removed the
+// exiting member already, so use the live directory only for recipients and siblings.
+export function computeSwarmEndedAlerts(input: SwarmEndedInput): SwarmEndedAlert[] {
+  const { board, actorAgentId, reservations } = input;
+  if (!input.swarmActive || board.status !== "active" || actorAgentId === board.rootCommanderId) return [];
+  const members = directory(input);
+  const tasks = new Map(board.tasks.map(task => [task.taskId, task]));
+  const remaining = [...members.values()].filter(member => member.agentId !== actorAgentId && member.status !== "error");
+  const byTask = new Map(remaining.map(member => [member.taskId, member]));
+  const root = remaining.find(member => member.agentId === board.rootCommanderId);
+  const alerts: SwarmEndedAlert[] = [];
+  for (const ticket of reservations) {
+    const { taskId, dispatchId, deliveryOwner, parentAgentId } = ticket;
+    if (ticket.status !== "bound" || ticket.boundAgentId !== actorAgentId ||
+        ticket.rootCommanderId !== board.rootCommanderId || ticket.runId !== board.runId ||
+        ticket.generation !== board.generation || (deliveryOwner !== "doorbell" && deliveryOwner !== "native")) continue;
+    const peerWakeRequired = deliveryOwner !== "doorbell";
+    if (!isSwarmWakeEnabled(input.peerWakeEnabled, "blocker", peerWakeRequired)) continue;
+    const task = tasks.get(taskId);
+    if (!task || task.dropped || task.awaitingRedispatch || task.attempt !== (ticket.taskAttempt ?? 1) ||
+        task.roleId !== ticket.roleId || task.returnedBy === actorAgentId ||
+        (task.ownerAgentId && task.ownerAgentId !== actorAgentId)) continue;
+    const parentTask = task.parentTaskId ? tasks.get(task.parentTaskId) : undefined;
+    if (task.parentTaskId) {
+      if (ticket.depth !== 2 || !parentTask?.allowLeadSpawn || parentTask.parentTaskId ||
+          parentAgentId === board.rootCommanderId || parentAgentId === actorAgentId) continue;
+    } else if (ticket.depth !== 1 || parentAgentId !== board.rootCommanderId) continue;
+    const children = task.allowLeadSpawn ? board.tasks.filter(child =>
+      child.parentTaskId === taskId && !child.dropped && actionable(child)).map(child => child.taskId) : [];
+    if (!actionable(task) && !children.length) continue;
+    const lead = parentTask && actionable(parentTask) && byTask.get(parentTask.taskId);
+    const target = lead && lead.agentId === parentAgentId && !input.pausedAgentIds?.has(parentAgentId) ? lead : root;
+    if (!target || input.pausedAgentIds?.has(target.agentId)) continue;
+    const kind = children.length ? "lead_exited_with_children" : "agent_exited_unsubmitted";
+    alerts.push({
+      kind, sourceAgentId: actorAgentId, taskId, attempt: task.attempt, roleId: task.roleId, dispatchId, deliveryOwner,
+      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: recipientKey(target),
+      ...(target.agentId !== parentAgentId && { escalatedToRoot: true }),
+      ...(children.length > 0 && actionable(task) && { coalescedKinds: ["agent_exited_unsubmitted"] }),
+      wakeReason: "blocker", summary: kind.toUpperCase(), peerWakeRequired,
+      deduplicationKey: JSON.stringify([kind, taskId, task.attempt, dispatchId]),
+      settledSiblings: settledSiblings(board, task, byTask), activeChildTaskIds: children,
+    });
+  }
+  return alerts;
 }
 
 // Compute from a single Root transaction. For posts use toAgentIds to freeze
@@ -218,12 +292,12 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   if (input.replayed || input.deduplicated || input.lateProposal ||
       ["peer_wake", "watchdog", "read", "events", "receipt"].includes(input.action)) return result;
   if (previousBoard && !matchesSwarmRunScope(board, previousBoard)) return unauthorized;
-  if (input.action === "close" || input.action === "archive") {
+  if (input.action === "close" || input.action === "archive" || input.action === "agent.ended") {
     // The host may have already removed the live row by the time the close hook runs.
     const known = actorAgentId === board.rootCommanderId || reservations.some(ticket =>
       ticket.rootCommanderId === board.rootCommanderId && ticket.runId === board.runId &&
       ticket.generation === board.generation && ticket.boundAgentId === actorAgentId);
-    return known ? { ...result, cancelAgentId: actorAgentId } : unauthorized;
+    return known ? { ...result, cancelAgentId: actorAgentId, routes: computeSwarmEndedAlerts(input) } : unauthorized;
   }
   const byId = directory(input);
   const actor = byId.get(actorAgentId);
@@ -239,8 +313,8 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   }
   if (input.action === "turn.after") {
     if (input.currentTurnId && input.currentTurnId !== input.turnId) return result;
-    if (input.outcome !== "completed") {
-      result.pause = { agentId: actorAgentId, reason: input.outcome === "failed" ? "turn_failed" : "user_canceled" };
+    if (input.outcome !== "completed" || input.errorOutputDetected === true) {
+      result.pause = { agentId: actorAgentId, reason: input.outcome === "canceled" ? "user_canceled" : "turn_failed" };
     }
   }
   if (!input.swarmActive || board.status !== "active") return result;
@@ -254,27 +328,27 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   const owner = reservations.find(ticket => ticket.dispatchId === actor.dispatchId)?.deliveryOwner;
   function notify(
     target: SwarmRunMember | undefined, wakeReason: SwarmWakeReason, source?: SwarmTask,
-    summary?: string, deduplicationKey?: string,
+    summary?: string, deduplicationKey?: string, peerWakeRequired = true,
   ) {
     if (!target || target.status === "error" || target.agentId === actorAgentId || sent.has(target.agentId) ||
         input.pausedAgentIds?.has(target.agentId)) return;
-    // A server-created child still owes its parent a result when P2P is disabled.
-    if (!input.peerWakeEnabled && !(owner === "doorbell" && (wakeReason === "completion" || wakeReason === "blocker") &&
-      (target.agentId === actor?.parentAgentId || target.agentId === board.rootCommanderId))) return;
+    if (!isSwarmWakeEnabled(input.peerWakeEnabled, wakeReason, peerWakeRequired)) return;
     sent.add(target.agentId);
     result.routes.push({
-      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: recipientKey(target), wakeReason,
+      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: recipientKey(target), wakeReason, peerWakeRequired,
       ...(source && { taskId: source.taskId, attempt: source.attempt }),
       ...(summary && { summary: sanitizeSwarmPublicSummary(summary) }),
       ...(deduplicationKey && { deduplicationKey }),
     });
   }
-  function parentAlert(source: SwarmTask, failure = false, summary?: string) {
+  function parentAlert(source: SwarmTask, summary?: string, deduplicationKey?: string) {
     const parent = recipients.find(member => member.agentId === actor?.parentAgentId &&
       !input.pausedAgentIds?.has(member.agentId));
-    const key = failure ? JSON.stringify(["failed", source.taskId, source.attempt]) : undefined;
     notify(parent ?? byId.get(board.rootCommanderId), "blocker", source,
-      failure ? "TASK_FAILED" : summary ?? source.blocker ?? undefined, key);
+      summary ?? source.blocker ?? undefined, deduplicationKey, owner !== "doorbell");
+  }
+  function failureAlert(source: SwarmTask) {
+    parentAlert(source, "TASK_FAILED", JSON.stringify(["failed", source.taskId, source.attempt]));
   }
 
   if (input.action === "post") {
@@ -311,7 +385,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
       return result;
     }
     if (/^(?:收到|已阅|已收到|明白|ok|ack|noted)[.!。！\s]*$/i.test((message?.body ?? input.body ?? summary ?? "").trim())) return result;
-    if (input.messageKind === "blocker" && task) parentAlert(task, false,
+    if (input.messageKind === "blocker" && task) parentAlert(task,
       addressed.length && !addressed.some(member => member.agentId === actor.parentAgentId) ? "TASK_BLOCKED" : summary);
     for (const target of addressed) {
       notify(target, input.messageKind === "blocker" ? "blocker" : "mention", task, summary);
@@ -320,8 +394,15 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   }
 
   if (input.action === "turn.after") {
-    if (input.outcome === "completed" && !input.pausedAgentIds?.has(actorAgentId)) result.flushAgentId = actorAgentId;
-    if (input.outcome === "failed" && task && actionable(task)) parentAlert(task, true);
+    if (!result.pause) {
+      if (!input.pausedAgentIds?.has(actorAgentId)) result.flushAgentId = actorAgentId;
+    } else if (task && actionable(task)) {
+      if (input.outcome === "failed") failureAlert(task);
+      else {
+        const code = input.outcome === "canceled" ? "TURN_CANCELED" : "TURN_ERROR_OUTPUT";
+        parentAlert(task, code, JSON.stringify([code, task.taskId, task.attempt, input.turnId ?? null]));
+      }
+    }
     return result;
   }
   if (input.action === "send_back" && task) {
@@ -331,7 +412,8 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   if (input.action === "update") {
     if (!task || !previous || task.taskId !== actor.taskId || task.ownerAgentId !== actorAgentId) return unauthorized;
     if (previous.attempt !== task.attempt || previous.status === task.status) return result;
-    if (task.status === "failed" || task.status === "blocked") parentAlert(task, task.status === "failed");
+    if (task.status === "failed") failureAlert(task);
+    if (task.status === "blocked") parentAlert(task);
     if (task.status !== "done") return result;
     for (const candidate of board.tasks) {
       if (candidate.status !== "pending" || !byTask.has(candidate.taskId)) continue;

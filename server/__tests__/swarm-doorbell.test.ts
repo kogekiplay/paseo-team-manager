@@ -11,7 +11,7 @@ import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
 import type { SwarmRunMember } from "../../shared/swarm-scope.ts";
 import {
-  SwarmDoorbell, swarmMemberDeliveryKey, type SwarmDoorbellAgentState, type SwarmDoorbellDependencies,
+  stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey, type SwarmDoorbellAgentState, type SwarmDoorbellDependencies,
   type SwarmDoorbellRoot,
 } from "../swarm-doorbell.ts";
 
@@ -91,8 +91,9 @@ function fixture(size = 2) {
       assert.ok(locked);
       return root;
     },
-    commitRootPatch(_, { context, ...patch }) {
+    commitRootPatch(_, { context, shouldCommit, parentAlertOverflowAdded, ...patch }) {
       assert.ok(locked);
+      if (shouldCommit?.() === false) return { ok: false };
       SwarmRuntimePrivateStateSchema.parse(patch);
       if (context) append(...context.explicitEvents);
       Object.assign(root, patch);
@@ -101,8 +102,15 @@ function fixture(size = 2) {
     async sendAgentMessage(agentId, text, options) {
       assert.equal(locked, false);
       assert.equal(options.activeTurnBehavior, "queue");
-      assert.equal(cursor(agentId).inFlightMessageId, options.messageId);
-      assert.match(cursor(agentId).inFlightPayloadHash!, /^[a-f0-9]{64}$/);
+      assert.equal(options.sourceAgentServerId, scope.serverId);
+      const alert = root.parentAlerts?.find(item => item.messageId === options.messageId);
+      if (alert) {
+        assert.partialDeepStrictEqual(alert, { status: "frozen", frozenRecipientId: agentId,
+          frozenSourceAgentId: options.sourceAgentId, frozenText: text });
+      } else {
+        assert.equal(cursor(agentId).inFlightMessageId, options.messageId);
+        assert.match(cursor(agentId).inFlightPayloadHash!, /^[a-f0-9]{64}$/);
+      }
       sent.push({ agentId, text, ...options });
     },
     appendPeerWakeEvent(_, draft) {
@@ -126,6 +134,47 @@ function fixture(size = 2) {
   const bell = new SwarmDoorbell(deps);
   return { bell, deps, root, members, key, cursor, host, advance, timers, sent, events, capacity, intent, append };
 }
+
+test("a Root Stall can address itself while ordinary self-mentions stay suppressed", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const seq = f.append({ kind: "peer_wake", deliveryStatus: "deferred", wakeReason: "stall",
+    targetAgentId: "root", actorAgentId: "root", summary: "review" });
+  f.root.pendingNotifications!.push({ deliveryKey: f.key("root"), actorAgentId: "root",
+    wakeReason: "stall", fromSeq: seq, throughSeq: seq });
+  await f.bell.flush("root", "root");
+  assert.deepEqual(f.sent.map(item => [item.agentId, item.sourceAgentId]), [["root", "root"]]);
+  assert.equal(f.cursor("root").lastNudgedSeq, seq);
+  await f.advance(limits.minRecipientIntervalMs);
+  f.intent("root", "root");
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 1);
+});
+
+test("capacity deferral escalates once per continuous wait and clears on recovery", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.root.canAdmitWake = id => id === "root";
+  f.root.capacityReason = () => "role_cap";
+  f.intent();
+  await f.bell.flush("root", "w1");
+  assert.partialDeepStrictEqual(f.root.capacityDeferrals?.[0], { deliveryKey: f.key(), firstDeferredAtMs: 10,
+    reason: "role_cap", nextRetryAtMs: 10 + limits.minRecipientIntervalMs });
+  await f.advance(limits.stallAfterMs - 1);
+  assert.equal(f.root.parentAlerts?.length ?? 0, 0);
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.equal(f.root.capacityDeferrals?.[0].escalated, true);
+  assert.partialDeepStrictEqual(f.root.parentAlerts?.[0], { kind: "capacity_starved", recipientId: "root",
+    taskId: "T1", progressEpoch: 10, lastErrorCode: "ROLE_CAP" });
+  await f.advance(limits.mergeWindowMs);
+  await f.advance(limits.stallAfterMs);
+  assert.deepEqual(f.sent.map(item => item.agentId), ["root"]);
+  assert.equal(f.root.parentAlerts?.length, 1);
+  f.root.canAdmitWake = () => true;
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.deepEqual(f.sent.map(item => item.agentId), ["root", "w1"]);
+  assert.deepEqual(f.root.capacityDeferrals, []);
+});
 
 test("capacity deferral leaves the intent available without charging a wake or pending slot", async () => {
   const f = fixture();
@@ -497,7 +546,7 @@ test("recipient, sender mention and per-run budgets apply across different pairs
   assert.equal(h.sent.length, limits.runPerMinute);
 });
 
-test("late turn.after cannot clear a newer turn, failed/canceled turns pause the recipient and only failure alerts the parent", async () => {
+test("late turn.after cannot clear a newer turn, failed/canceled turns pause the recipient and alert the parent", async () => {
   for (const outcome of ["failed", "canceled"] as const) {
     const f = fixture();
     const old = f.bell.markTurnStarted("w1", { rootId: "root" });
@@ -512,11 +561,9 @@ test("late turn.after cannot clear a newer turn, failed/canceled turns pause the
     await f.advance(limits.mergeWindowMs);
     assert.equal(f.cursor().pausedReason, outcome === "failed" ? "turn_failed" : "user_canceled");
     assert.equal(f.sent.some(send => send.agentId === "w1"), false);
-    if (outcome === "failed") {
-      assert.equal(f.sent[0].agentId, "root");
-      assert.equal(f.sent[0].sourceAgentId, "w1");
-      assert.match(f.sent[0].text, /TASK_FAILED/);
-    } else assert.equal(f.sent.length, 0);
+    assert.equal(f.sent[0].agentId, "root");
+    assert.equal(f.sent[0].sourceAgentId, "w1");
+    assert.match(f.sent[0].text, outcome === "failed" ? /TURN_FAILED/ : /TURN_CANCELED/);
   }
 });
 
@@ -642,6 +689,14 @@ test("a replaced recipient binding cancels the old timer without consuming the n
   assert.match(f.sent[0].text, /afterSeq:1/);
 });
 
+test("orphan stop callbacks cannot allocate a Doorbell entry without a binding or turn", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.bell.registerStop("archived", "failed", {});
+  await f.bell.markTurnEnded("another", "failed");
+  assert.equal(f.bell["unscopedStops"].size, 0);
+});
+
 test("a stop before the first ring and a canceled merge timer both fence later callbacks", async () => {
   for (const before of [true, false]) {
     const f = fixture();
@@ -656,8 +711,8 @@ test("a stop before the first ring and a canceled merge timer both fence later c
     await f.advance(500);
     await f.bell.flush("root", "w1");
     assert.equal(f.cursor().pausedReason, "user_canceled");
-    assert.equal(f.sent.length, 0);
-    assert.equal(f.timers.size, 0);
+    assert.deepEqual(f.sent.map(send => send.agentId), ["root"]);
+    assert.equal(f.bell.getPendingWakeupAgentIds("root").has("w1"), false);
   }
 });
 
@@ -678,8 +733,25 @@ test("a failed Helper directs a single sanitized alert to its Lead and ignores d
   await f.bell.markTurnEnded("w1", "failed", turn);
   await f.advance(500);
   assert.deepEqual(f.sent.map(send => send.agentId), ["w0"]);
-  assert.match(f.sent[0].text, /TASK_FAILED/);
-  assert.equal(f.events.filter(event => event.summary === "TASK_FAILED").length, 1);
+  assert.match(f.sent[0].text, /TURN_FAILED/);
+  assert.equal(f.events.filter(event => event.summary === "TURN_FAILED" && event.deliveryStatus === "queued").length, 1);
+});
+
+test("successive parent alerts respect the recipient interval across a completed Root turn", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  for (const agent of ["w0", "w1"]) {
+    await f.bell.markTurnEnded(agent, "canceled", { rootId: "root", turnId: agent });
+  }
+  await f.advance(limits.mergeWindowMs);
+  assert.deepEqual(f.sent.map(item => item.sourceAgentId), ["w0"]);
+  f.bell.markTurnStarted("root", { rootId: "root" });
+  await f.bell.markTurnEnded("root", "completed", { rootId: "root" });
+  await f.advance(limits.minRecipientIntervalMs - 1);
+  assert.equal(f.sent.length, 1);
+  await f.advance(1);
+  assert.deepEqual(f.sent.map(item => item.sourceAgentId), ["w0", "w1"]);
+  assert.equal(f.cursor("root").lastReadSeq, 0);
 });
 
 test("strictly private payloads and evicted directed ranges use a safe board pointer", async () => {
@@ -984,6 +1056,7 @@ test("cancelRoot invalidates a stale failed pause write and stops only matching 
 test("every authorization in a mixed blocker and mention is rechecked on frozen replay", async () => {
   const f = fixture();
   f.intent("root", "w0", "managed", "blocker");
+  Object.assign(f.root.pendingNotifications![0], { peerWakeRequired: false });
   f.intent("root", "w0", "ordinary", "mention");
   const send = f.deps.sendAgentMessage;
   f.deps.sendAgentMessage = async (...args) => {
@@ -1129,4 +1202,721 @@ test("a maximum-width task ID still fits one alert without the optional role hea
   assert.ok(Buffer.byteLength(f.sent[0].text) <= limits.maxInlineBytes);
   assert.deepEqual(f.root.criticalAlerts, []);
   f.bell.dispose();
+});
+
+test("a null refresh keeps the anonymous fence until an idle probe confirms its pending stop", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const binding = { rootId: "root", deliveryKey: f.key(), turnId: null };
+  const seq = f.bell.markTurnStarted("w1", binding);
+  f.bell.bindTurnScope("w1", seq, binding, true);
+  const idle = t.mock.fn(() => ({ outcome: "canceled" as const }));
+  f.deps.onIdleTurn = idle;
+  f.deps.inspectAgentState = async () => null;
+  await f.bell.recheckBusy("root", f.bell.busyDeadline("root")!);
+  assert.ok(f.bell.getActiveTurnAgentIds().has("w1"));
+  assert.equal(f.bell.isStopped("w1"), false);
+  assert.equal(idle.mock.callCount(), 0);
+  assert.equal(f.cursor().pausedReason, null);
+  f.deps.inspectAgentState = async () => f.host;
+  await f.bell.recheckBusy("root", f.bell.busyDeadline("root")!);
+  assert.equal(idle.mock.callCount(), 1);
+  assert.equal(f.bell.getActiveTurnAgentIds().size, 0);
+  assert.equal(f.cursor().pausedReason, "user_canceled");
+});
+
+test("a lost named turn survives a failed read and active execution, then releases on queue-only or terminal evidence", async t => {
+  for (const status of ["idle", "closed", "archived", "error"]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    const binding = { rootId: "root", deliveryKey: f.key() };
+    const seq = f.bell.markTurnStarted("w1", { ...binding, turnId: "lost" });
+    f.bell.bindTurnScope("w1", seq, binding, false);
+    const recheck = async () => {
+      const due = f.bell.busyDeadline("root")!;
+      assert.ok(due);
+      await f.advance(due - f.deps.now!());
+      await f.bell.recheckBusy("root", due);
+    };
+    f.deps.inspectAgentState = async () => { throw new Error("unavailable"); };
+    await recheck();
+    assert.ok(f.bell.getActiveTurnAgentIds().has("w1"));
+    f.deps.inspectAgentState = async id => id === "w1" ? { ...f.host, status: "running" } : f.host;
+    await recheck();
+    assert.ok(f.bell.getActiveTurnAgentIds().has("w1"));
+    f.deps.inspectAgentState = async id => id === "w1"
+      ? { ...f.host, status, nextTurnPending: true, queue: { held: true, items: [{ id: "next" }] } } : f.host;
+    await recheck();
+    assert.equal(f.bell.getActiveTurnAgentIds().size, 0);
+    assert.equal(f.root.parentAlerts?.[0].kind, "turn_lost");
+    assert.equal(f.cursor().pausedReason, "turn_failed");
+  }
+});
+
+test("retiring or reading a deferred intent atomically frees its capacity entry", async t => {
+  for (const action of ["read", "empty", "retire", "busy", "receipt"]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    f.root.canAdmitWake = () => false;
+    const seq = f.intent();
+    await f.bell.flush("root", "w1");
+    assert.equal(f.root.capacityDeferrals?.length, 1);
+    f.root.canAdmitWake = () => true;
+    if (action === "read") await f.bell.markAgentRead("root", "w1", seq);
+    else {
+      if (action === "empty") f.root.pendingNotifications = [];
+      if (action === "retire") f.root.peerWakeEnabled = false;
+      if (action === "busy") f.host.status = "running";
+      if (action === "receipt") {
+        Object.assign(f.cursor(), { inFlightMessageId: "id", inFlightThroughSeq: seq, inFlightPayloadHash: "0".repeat(64) });
+        f.host.queue.items = [{ id: "id" }];
+      }
+      await f.bell.flush("root", "w1");
+    }
+    assert.deepEqual(f.root.capacityDeferrals, [], action);
+    assert.equal(f.sent.length, 0);
+  }
+});
+
+test("a compacted blocker requires explicit peer exemption even for a managed parent", async t => {
+  for (const peerWakeRequired of [true, undefined, false]) {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    f.root.peerWakeEnabled = false;
+    const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0", deliveryStatus: "deferred",
+      wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
+    f.root.pendingNotifications = [{ fromSeq: eventSeq, throughSeq: eventSeq, needsResync: true }];
+    f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
+      deliveryKey: f.key("root"), recipientAgentId: "root", senderAgentId: "w0", peerWakeRequired }];
+    await f.bell.flush("root", "root");
+    assert.equal(f.sent.length, peerWakeRequired === false ? 1 : 0);
+  }
+});
+
+function helperFixture() {
+  const f = fixture();
+  const lead = f.members[1];
+  lead.roleKind = "lead";
+  f.root.board.tasks[0].allowLeadSpawn = true;
+  f.root.board.tasks[1].parentTaskId = "T0";
+  Object.assign(f.members[2], { roleKind: "helper", parentAgentId: lead.agentId });
+  const ticket = f.root.reservations[1];
+  Object.assign(ticket, { depth: 2, parentAgentId: lead.agentId });
+  return { ...f, lead, ticket };
+}
+
+test("a retired Lead timer probes both legacy frozen and unknown receipts before redirecting", async t => {
+  for (const unknown of [false, true]) {
+    const f = helperFixture();
+    t.after(() => f.bell.dispose());
+    const { lead, ticket } = f;
+    const first = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_failed" }, 10)!;
+    const second = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_canceled" }, 10)!;
+    f.host.status = "running";
+    await f.bell.flush("root", lead.agentId);
+    assert.equal(f.timers.size, 1);
+    Object.assign(first, { status: unknown ? "outcome_unknown" : "frozen",
+      frozenRecipientId: lead.agentId, frozenSourceAgentId: "w1" });
+    const probes: string[] = [];
+    f.deps.listReceiptIds = async id => { probes.push(id); return new Set([first.messageId]); };
+    lead.status = "closed";
+    f.host.status = "idle";
+    await f.advance(limits.minRecipientIntervalMs);
+    assert.deepEqual(probes, [lead.agentId]);
+    const alerts = f.root.parentAlerts!;
+    assert.equal(alerts[0].status, "settled");
+    const pending = alerts.filter(item => item.status === "pending");
+    assert.equal(pending.length, 1);
+    assert.ok(pending.every(item => item.escalatedToRoot && item.recipientId === "root" && !item.frozenRecipientId));
+    assert.notEqual(alerts[1].messageId, second.messageId);
+    await f.advance(limits.mergeWindowMs);
+    assert.deepEqual(f.sent.map(item => item.agentId), ["root"]);
+    await f.advance(limits.minRecipientIntervalMs);
+    assert.deepEqual(f.sent.map(item => item.agentId), ["root"]);
+  }
+});
+
+for (const phase of ["lock", "commit", "external"]) {
+  test("Watchdog fences a lost named turn across " + phase, async t => {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    const binding = { rootId: "root", deliveryKey: f.key() };
+    let current = true;
+    const old = f.bell.markTurnStarted("w1", { ...binding, turnId: "old", isCurrent: () => current });
+    f.bell.bindTurnScope("w1", old, binding, false);
+    const replace = () => f.bell.markTurnStarted("w1", { ...binding, turnId: "new" });
+    if (phase === "commit") {
+      const commit = f.deps.commitRootPatch;
+      f.deps.commitRootPatch = (id, patch) => {
+        replace();
+        return commit(id, patch);
+      };
+    } else {
+      const read = f.deps.readRootState;
+      f.deps.readRootState = id => {
+        if (phase === "external") current = false;
+        else replace();
+        return read(id);
+      };
+    }
+    await f.bell.recheckBusy("root", f.bell.busyDeadline("root")!);
+    assert.equal(f.cursor().pausedReason, null);
+    assert.equal(f.root.parentAlerts, undefined);
+    assert.equal(f.events.length, 0);
+    if (phase !== "external") assert.ok(f.bell.getActiveTurnAgentIds().has("w1"));
+  });
+}
+
+test("a named after arriving inside the Watchdog commit retains its active token", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const binding = { rootId: "root", deliveryKey: f.key(), turnId: "turn" };
+  const openSeq = f.bell.markTurnStarted("w1", binding);
+  f.bell.bindTurnScope("w1", openSeq, binding, false);
+  const idle: number[] = [];
+  f.deps.onIdleTurn = (_, seq) => { idle.push(seq); };
+  const commit = f.deps.commitRootPatch;
+  let release: (() => void) | undefined;
+  f.deps.commitRootPatch = (id, patch) => {
+    release = f.bell.beginTurnSettlement("w1", "turn", openSeq);
+    return commit(id, patch);
+  };
+  await f.bell.recheckBusy("root", f.bell.busyDeadline("root")!);
+  assert.ok(release);
+  assert.deepEqual(idle, []);
+  assert.equal(f.cursor().pausedReason, null);
+  assert.ok(f.bell.getActiveTurnAgentIds().has("w1"));
+  await f.bell.markTurnEnded("w1", "completed", { ...binding, openSeq });
+  release();
+  assert.equal(f.bell.getActiveTurnAgentIds().size, 0);
+});
+
+test("forgetting a turn releases its fence and reuse cannot revive an old commit", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const binding = { rootId: "root", deliveryKey: f.key(), turnId: "turn" };
+  const openSeq = f.bell.markTurnStarted("w1", binding);
+  f.bell.bindTurnScope("w1", openSeq, binding, false);
+  const commit = f.deps.commitRootPatch;
+  let retained = -1;
+  f.deps.commitRootPatch = (id, patch) => {
+    f.bell.forgetAgent("root", "w1");
+    retained = f.bell["turnFences"].size;
+    f.bell.markTurnStarted("w1", binding);
+    return commit(id, patch);
+  };
+  await f.bell.recheckBusy("root", f.bell.busyDeadline("root")!);
+  assert.equal(retained, 0);
+  assert.equal(f.cursor().pausedReason, null);
+  assert.ok(f.bell.getActiveTurnAgentIds().has("w1"));
+});
+
+test("ordinary transient queue failure keeps the original capacity starvation deadline", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.root.canAdmitWake = () => false;
+  f.intent();
+  await f.bell.flush("root", "w1");
+  const deferred = f.root.capacityDeferrals![0];
+  f.deps.inspectAgentState = async () => { throw new Error("offline"); };
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.equal(f.root.capacityDeferrals?.[0]?.firstDeferredAtMs, deferred.firstDeferredAtMs);
+  f.deps.inspectAgentState = async () => f.host;
+  await f.advance(limits.stallAfterMs - limits.minRecipientIntervalMs);
+  assert.equal(f.root.capacityDeferrals![0].escalated, true);
+});
+
+for (const wait of ["merge", "rate", "retry", "ordinary retry"]) {
+  test("capacity recovery clears deferral before " + wait, async t => {
+    const f = helperFixture();
+    t.after(() => f.bell.dispose());
+    const id = f.lead.agentId;
+    f.root.canAdmitWake = () => false;
+    if (wait === "ordinary retry") f.intent(id, "w1");
+    else stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10);
+    await f.bell.flush("root", id);
+    assert.equal(f.root.capacityDeferrals?.length, 1);
+    f.root.canAdmitWake = () => true;
+    if (wait === "rate") f.cursor(id).lastWakeAtMs = 10;
+    if (wait === "retry") f.root.parentAlerts![0].nextRetryAtMs = 1_000;
+    if (wait === "ordinary retry") f.cursor(id).nextRetryAtMs = 1_000;
+    if (wait === "merge") {
+      f.bell.dispose();
+      const restored = new SwarmDoorbell(f.deps);
+      t.after(() => restored.dispose());
+      await restored.ring("root", id);
+    } else await f.bell.flush("root", id);
+    assert.deepEqual(f.root.capacityDeferrals, []);
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.timers.size, 1);
+  });
+}
+
+test("only a synchronous pre-send interception skips the retired Lead's queue", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10);
+  let inspections = 0;
+  f.deps.inspectAgentState = async id => id === f.lead.agentId && ++inspections === 2 ? null : f.host;
+  let reads = 0;
+  f.deps.listReceiptIds = async () => { reads++; throw new Error("offline"); };
+  await f.bell.flush("root", f.lead.agentId);
+  assert.equal(reads, 0);
+  assert.partialDeepStrictEqual(f.root.parentAlerts?.[0], { status: "pending", recipientId: "root", escalatedToRoot: true });
+  await setImmediate();
+  await f.advance(limits.mergeWindowMs);
+  assert.deepEqual(f.sent.map(send => send.agentId), ["root"]);
+});
+
+for (const draining of [true, false]) {
+  for (const legacy of [true, false]) {
+    test("cold frozen receipt retries a failed queue read, draining=" + draining + " legacy=" + legacy, async t => {
+      const f = helperFixture();
+      t.after(() => f.bell.dispose());
+      const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10)!;
+      Object.assign(alert, { status: "frozen", frozenRecipientId: f.lead.agentId, frozenSourceAgentId: "w1",
+        ...(!legacy && { sendAttempted: true }) });
+      f.lead.status = "closed";
+      if (draining) f.root.board.status = "draining";
+      f.deps.readRootState = () => f.root;
+      let probes = 0;
+      f.deps.listReceiptIds = async id => {
+        assert.equal(id, f.lead.agentId);
+        if (++probes === 1) throw new Error("offline");
+        return new Set([alert.messageId]);
+      };
+      const check = () => draining ? f.bell.settleDraining("root") : f.bell.flush("root", f.lead.agentId);
+      await check();
+      assert.partialDeepStrictEqual(f.root.parentAlerts?.[0], {
+        recipientId: f.lead.agentId, frozenRecipientId: f.lead.agentId, messageId: alert.messageId,
+        nextRetryAtMs: 10 + limits.retryBackoffMs[0], receiptProbes: 1, lastErrorCode: "RECEIPT_UNAVAILABLE",
+      });
+      await f.advance(limits.retryBackoffMs[0]);
+      if (draining) await check();
+      assert.equal(f.root.parentAlerts![0].status, "settled");
+      assert.equal(probes, 2);
+      assert.deepEqual(f.sent, []);
+    });
+  }
+}
+
+test("draining coalesces concurrent probes and skips future parent and ordinary receipt deadlines", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0], kind: "turn_failed" }, 10)!;
+  Object.assign(alert, { status: "frozen", frozenRecipientId: "root", frozenSourceAgentId: "w0",
+    sendAttempted: true, frozenOverflowCount: 3 });
+  Object.assign(f.cursor(), { inFlightMessageId: "ordinary", inFlightPayloadHash: "0".repeat(64),
+    inFlightThroughSeq: 1, nextRetryAtMs: 10 + limits.retryBackoffMs[0], receiptProbes: 1 });
+  f.root.board.status = "draining";
+  f.deps.readRootState = () => f.root;
+  const probes: string[] = [];
+  f.deps.listReceiptIds = async id => {
+    probes.push(id);
+    if (probes.length === 1) throw new Error("offline");
+    return new Set([alert.messageId, "ordinary"]);
+  };
+  const check = () => Promise.all(Array.from({ length: 4 }, () => f.bell.settleDraining("root")));
+  await check();
+  await check();
+  assert.deepEqual(probes, ["root"]);
+  assert.equal(f.root.parentAlerts![0].frozenOverflowCount, 3);
+  await f.advance(limits.retryBackoffMs[0]);
+  await check();
+  assert.deepEqual(probes, ["root", "root", "w1"]);
+  assert.equal(f.root.parentAlerts![0].status, "settled");
+  assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
+  assert.equal(f.cursor().inFlightMessageId, null);
+});
+
+for (const error of ["AGENT_CLOSED", "TIMEOUT"]) {
+  test("active Root keeps its unconfirmed ID and frozen count after " + error, async t => {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0], kind: "turn_failed" }, 10)!;
+    alert.overflowCount = 3;
+    let sends = 0;
+    f.deps.sendAgentMessage = async () => {
+      sends++;
+      f.root.parentAlerts![0].overflowCount = 2;
+      throw new Error(error);
+    };
+    f.deps.listReceiptIds = async () => { throw new Error("offline"); };
+    await f.bell.flush("root", "root");
+    assert.partialDeepStrictEqual(f.root.parentAlerts![0], {
+      status: "outcome_unknown", sendAttempted: true, messageId: alert.messageId, lastErrorCode: "RECEIPT_UNAVAILABLE",
+      frozenOverflowCount: 3, overflowCount: 2, receiptProbes: 1, nextRetryAtMs: 10 + limits.retryBackoffMs[0],
+    });
+    f.host.queue.items = [{ id: alert.messageId }];
+    await f.advance(limits.retryBackoffMs[0]);
+    assert.equal(sends, 1);
+    assert.equal(f.root.parentAlerts![0].overflowCount, 2);
+    assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
+    assert.notEqual(f.root.parentAlerts![0].messageId, alert.messageId);
+  });
+}
+
+test("a Lead closing during send and drain keeps an attempted ID while its queue is unavailable", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10)!;
+  f.deps.readRootState = () => f.root;
+  f.deps.sendAgentMessage = async () => {
+    f.root.board.status = "draining";
+    throw new Error("AGENT_CLOSED");
+  };
+  f.deps.listReceiptIds = async () => { throw new Error("offline"); };
+  await f.bell.flush("root", f.lead.agentId);
+  assert.partialDeepStrictEqual(f.root.parentAlerts![0], {
+    sendAttempted: true, messageId: alert.messageId, lastErrorCode: "RECEIPT_UNAVAILABLE", receiptProbes: 1,
+  });
+  f.deps.listReceiptIds = async () => new Set([alert.messageId]);
+  await f.advance(limits.retryBackoffMs[0]);
+  await f.bell.settleDraining("root");
+  assert.equal(f.root.parentAlerts![0].status, "settled");
+});
+
+test("retired Lead without a receipt returns its frozen and later counts to the same gated Root delivery", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed", peerWakeRequired: true }, 10)!;
+  Object.assign(alert, { status: "frozen", frozenRecipientId: f.lead.agentId, frozenSourceAgentId: "w1",
+    frozenOverflowCount: 3, overflowCount: 2, frozenText: alert.frozenText + " PARENT_ALERT_OVERFLOW +3" });
+  f.lead.status = "closed";
+  f.deps.listReceiptIds = async () => new Set();
+  await f.bell.flush("root", f.lead.agentId);
+  const next = f.root.parentAlerts![0];
+  assert.partialDeepStrictEqual(next, { recipientId: "root", peerWakeRequired: true, overflowCount: 5 });
+  assert.equal(next.frozenOverflowCount, undefined);
+  await setImmediate();
+  await f.advance(limits.mergeWindowMs);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.sent[0].text.match(/PARENT_ALERT_OVERFLOW \+\d+/g), ["PARENT_ALERT_OVERFLOW +5"]);
+});
+
+test("new alert text collapses all Unicode line breaks and legacy frozen bodies use separate overflow rows", t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const ticket = f.root.reservations[0];
+  ticket.taskId = f.root.board.tasks[0].taskId = "A\u2028B\u2029C";
+  const first = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_failed" }, 10)!;
+  assert.match(first.frozenText!, /^A B C #1/);
+  f.root.parentAlerts = Array.from({ length: 256 }, (_, index) => ({
+    ...first, digest: index.toString(16).padStart(64, "0"), messageId: "legacy-" + index,
+    status: "frozen", frozenRecipientId: "root", frozenSourceAgentId: "w0", frozenText: "A\u2028B\u2029C",
+  }));
+  const original = structuredClone(f.root.parentAlerts);
+  stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_canceled" }, 11);
+  assert.ok(f.root.parentAlerts.every(item => !item.overflowCount));
+  assert.deepEqual(f.root.parentAlerts, original);
+  assert.deepEqual(f.root.parentAlertOverflows, [{ recipientId: "root", peerWakeRequired: false, count: 1, updatedAtMs: 11 }]);
+  SwarmRuntimePrivateStateSchema.parse({ parentAlerts: f.root.parentAlerts, parentAlertOverflows: f.root.parentAlertOverflows });
+});
+
+test("a legacy multiline Lead bucket keeps its overflow identity even with an available Root fallback", t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const first = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10)!;
+  f.root.parentAlerts = Array.from({ length: 256 }, (_, index) => ({
+    ...first, digest: index.toString(16).padStart(64, "0"), messageId: "legacy-" + index,
+    recipientId: index ? "root" : f.lead.agentId, status: "frozen",
+    frozenRecipientId: index ? "root" : f.lead.agentId, frozenSourceAgentId: "w1",
+    frozenText: index ? "fallback" : "legacy\u2029body",
+  }));
+  stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_canceled" }, 11);
+  assert.deepEqual(f.root.parentAlertOverflows, [{ recipientId: f.lead.agentId, peerWakeRequired: false, count: 1, updatedAtMs: 11 }]);
+  assert.ok(f.root.parentAlerts.every(item => !item.overflowCount));
+});
+
+test("a confirmed retired Lead receipt redirects only its post-freeze overflow", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10)!;
+  Object.assign(alert, { status: "outcome_unknown", frozenRecipientId: f.lead.agentId, frozenSourceAgentId: "w1",
+    sendAttempted: true, overflowCount: 4, frozenOverflowCount: 7 });
+  f.lead.status = "closed";
+  // The overflow also covers other tasks. Completing the original one cannot retire it.
+  f.root.board.tasks.find(task => task.taskId === f.ticket.taskId)!.status = "done";
+  f.deps.listReceiptIds = async () => new Set([alert.messageId]);
+  await f.bell.flush("root", f.lead.agentId);
+  const next = f.root.parentAlerts![0];
+  assert.partialDeepStrictEqual(next, { recipientId: "root", escalatedToRoot: true, status: "pending", overflowCount: 4 });
+  assert.notEqual(next.messageId, alert.messageId);
+  assert.equal(next.sendAttempted, undefined);
+  assert.ok(f.root.parentAlertDedupKeys?.includes(alert.digest));
+  await setImmediate();
+  await f.advance(limits.mergeWindowMs);
+  assert.deepEqual(f.sent.map(send => send.agentId), ["root"]);
+  assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+4/);
+  assert.doesNotMatch(f.sent[0].text, /TURN_FAILED/);
+});
+
+test("an empty retired Lead queue authorizes a single new Root ID after backoff and peer re-enable", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const first = stageSwarmParentAlert(f.root, f.root, {
+    ticket: f.ticket, kind: "task_stalled", peerWakeRequired: true,
+  }, 10)!;
+  Object.assign(first, { status: "frozen", frozenRecipientId: f.lead.agentId, frozenSourceAgentId: "w1", sendAttempted: true });
+  f.lead.status = "closed";
+  f.root.peerWakeEnabled = false;
+  let available = false;
+  f.deps.listReceiptIds = async () => {
+    if (!available) throw new Error("offline");
+    return new Set();
+  };
+  await f.bell.flush("root", f.lead.agentId);
+  for (const ms of limits.retryBackoffMs) await f.advance(ms);
+  assert.equal(f.root.parentAlerts![0].nextRetryAtMs, f.deps.now!() + limits.retryBackoffMs.at(-1)!);
+  available = true;
+  await f.advance(limits.retryBackoffMs.at(-1)!);
+  assert.equal(f.root.parentAlerts![0].messageId, first.messageId);
+  assert.equal(f.sent.length, 0);
+  f.bell.dispose();
+  const restored = new SwarmDoorbell(f.deps);
+  t.after(() => restored.dispose());
+  f.root.peerWakeEnabled = true;
+  await restored.flush("root", f.lead.agentId);
+  const redirected = f.root.parentAlerts![0];
+  assert.partialDeepStrictEqual(redirected, { recipientId: "root", peerWakeRequired: true, escalatedToRoot: true });
+  assert.equal(redirected.sendAttempted, undefined);
+  assert.notEqual(redirected.messageId, first.messageId);
+  await setImmediate();
+  await f.advance(limits.mergeWindowMs);
+  assert.deepEqual(f.sent.map(send => send.messageId), [redirected.messageId]);
+});
+
+test("an unavailable retired handle is not evidence of an empty receipt queue", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const first = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10)!;
+  Object.assign(first, { status: "frozen", frozenRecipientId: f.lead.agentId, frozenSourceAgentId: "w1" });
+  f.lead.status = "closed";
+  f.deps.inspectAgentState = async () => null;
+  await f.bell.flush("root", f.lead.agentId);
+  assert.partialDeepStrictEqual(f.root.parentAlerts![0], {
+    status: "frozen", messageId: first.messageId, lastErrorCode: "RECEIPT_UNAVAILABLE",
+  });
+});
+
+test("a legacy native blocker still reaches its parent when only its batch index requires peer wake", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  f.root.peerWakeEnabled = false;
+  const ticket = f.root.reservations[0];
+  ticket.deliveryOwner = "native";
+  const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
+    deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
+  f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
+    deliveryKey: f.key("root"), recipientAgentId: "root", senderAgentId: "w0", peerWakeRequired: true }];
+  const first = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "task_stalled", progressEpoch: eventSeq }, 10)!;
+  await f.bell.flush("root", "root");
+  assert.deepEqual(f.sent.map(send => send.messageId), [first.messageId]);
+  assert.equal(f.root.parentAlerts![0].status, "settled");
+});
+
+test("settling a live Lead refills a full frozen outbox in recipient order and rings Root", async t => {
+  const f = helperFixture();
+  t.after(() => f.bell.dispose());
+  const first = stageSwarmParentAlert(f.root, f.root, { ticket: f.ticket, kind: "turn_failed" }, 10)!;
+  f.root.parentAlerts = Array.from({ length: 256 }, (_, index) => ({
+    ...first, digest: index.toString(16).padStart(64, "0"), messageId: "lead-" + index,
+    status: "frozen", frozenRecipientId: f.lead.agentId, frozenSourceAgentId: "w1",
+  }));
+  const second = { recipientId: "root", count: 2, updatedAtMs: 9 };
+  f.root.parentAlertOverflows = [{ recipientId: "gone", count: 3, updatedAtMs: 8 }, second];
+  f.deps.inspectAgentState = async id => id === f.lead.agentId
+    ? { ...f.host, queue: { held: false, items: [{ id: "lead-0" }] } } : f.host;
+  await f.bell.flush("root", f.lead.agentId);
+  assert.deepEqual(f.root.parentAlertOverflows, [second]);
+  assert.equal(f.root.parentAlerts.length, 256);
+  assert.ok(f.root.parentAlertDedupKeys?.includes("0".repeat(64)));
+  assert.partialDeepStrictEqual(f.root.parentAlerts.find(item => item.recipientId === "root"),
+    { status: "pending", escalatedToRoot: true, overflowCount: 3 });
+  await setImmediate();
+  await f.advance(limits.mergeWindowMs);
+  assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+3/);
+  assert.deepEqual(f.root.parentAlertOverflows, []);
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.match(f.sent[1].text, /PARENT_ALERT_OVERFLOW \+2/);
+});
+
+for (const completion of ["batch", "read"]) {
+  test("a " + completion + " receipt preserves overflow added after the original blocker", async t => {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
+      deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
+    f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
+      deliveryKey: f.key("root"), recipientAgentId: "root", senderAgentId: "w0", peerWakeRequired: false }];
+    const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0],
+      progressEpoch: eventSeq, kind: "task_stalled" }, 10)!;
+    if (completion === "batch") {
+      const send = f.deps.sendAgentMessage;
+      f.deps.sendAgentMessage = async (...args) => {
+        await send(...args);
+        alert.overflowCount = 2;
+      };
+      await f.bell.flush("root", "root");
+    } else {
+      alert.overflowCount = 2;
+      await f.bell.markAgentRead("root", "root", eventSeq);
+    }
+    const next = f.root.parentAlerts![0];
+    assert.equal(next.status, "pending");
+    assert.equal(next.overflowCount, 2);
+    assert.notEqual(next.messageId, alert.messageId);
+    await setImmediate();
+    await f.advance(limits.minRecipientIntervalMs);
+    assert.match(f.sent.at(-1)!.text, /PARENT_ALERT_OVERFLOW \+2/);
+    assert.equal(f.root.parentAlerts![0].status, "settled");
+  });
+}
+
+for (const gated of [true, false]) {
+  for (const layout of ["existing", "missing", "opposite"]) {
+    test("a full overflow table folds into the Root without crossing wake gates: " + gated + " " + layout, t => {
+      const f = fixture();
+      t.after(() => f.bell.dispose());
+      const ticket = f.root.reservations[0];
+      const first = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_failed", recipientId: "other" }, 10)!;
+      f.root.parentAlerts = Array.from({ length: 256 }, (_, index) => ({
+        ...first, digest: index.toString(16).padStart(64, "0"), messageId: "old-" + index,
+        status: "frozen", frozenRecipientId: "other", frozenSourceAgentId: first.sourceAgentId,
+      }));
+      f.root.parentAlertOverflows = Array.from({ length: 256 }, (_, index) => ({
+        recipientId: index === 1 && layout === "existing" ? "root" : "lead-" + index,
+        peerWakeRequired: layout === "opposite" || index % 2 === 0 ? !gated : gated,
+        count: 2, updatedAtMs: 256 - index,
+      }));
+      const total = (gate: boolean) => f.root.parentAlertOverflows!
+        .filter(row => (row.peerWakeRequired !== false) === gate).reduce((sum, row) => sum + row.count, 0);
+      const prior = total(gated);
+      const opposite = total(!gated);
+      const stage = () => stageSwarmParentAlert(f.root, f.root, {
+        ticket, kind: "task_stalled", recipientId: "new-lead", peerWakeRequired: gated, progressEpoch: 42,
+      }, 300);
+      stage();
+      stage();
+      assert.equal(f.root.parentAlertOverflows.length, 256);
+      assert.equal(total(gated), prior + 1);
+      assert.equal(total(!gated), opposite);
+      assert.equal(f.root.parentAlertOverflows.find(row => row.recipientId === "root" &&
+        row.peerWakeRequired === gated)?.count, layout === "opposite" ? 1 : 3);
+      if (layout === "missing") assert.ok(!f.root.parentAlertOverflows.some(row => row.recipientId === "lead-255"));
+      SwarmRuntimePrivateStateSchema.parse({ parentAlerts: f.root.parentAlerts, parentAlertOverflows: f.root.parentAlertOverflows });
+    });
+  }
+}
+
+test("reading the indexed blocker during an accepted send keeps the attempted frozen summary ID", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
+    deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
+  f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
+    deliveryKey: f.key("root"), recipientAgentId: "root", senderAgentId: "w0", peerWakeRequired: false }];
+  const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0],
+    progressEpoch: eventSeq, kind: "task_stalled" }, 10)!;
+  alert.overflowCount = 3;
+  const send = f.deps.sendAgentMessage;
+  let during;
+  f.deps.sendAgentMessage = async (...args) => {
+    await send(...args);
+    await f.bell.markAgentRead("root", "root", eventSeq);
+    during = f.root.parentAlerts![0];
+  };
+  await f.bell.flush("root", "root");
+  assert.partialDeepStrictEqual(during, {
+    status: "frozen", messageId: alert.messageId, sendAttempted: true, frozenOverflowCount: 3,
+  });
+  await f.advance(limits.minRecipientIntervalMs);
+  await f.bell.flush("root", "root");
+  assert.deepEqual(f.sent.map(s => s.messageId), [alert.messageId]);
+  assert.equal(f.root.parentAlerts![0].status, "settled");
+  assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
+});
+
+for (const accepted of [true, false]) {
+  test("draining during parent send retires leftover overflow once, accepted=" + accepted, async t => {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0], kind: "turn_failed" }, 10)!;
+    alert.overflowCount = 3;
+    const send = f.deps.sendAgentMessage;
+    f.deps.readRootState = () => f.root;
+    f.deps.sendAgentMessage = async (...args) => {
+      await send(...args);
+      f.root.parentAlerts![0].overflowCount = 2;
+      f.root.board.status = "draining";
+      if (!accepted) throw Object.assign(new Error("refused"), { code: "NOT_ACCEPTED" });
+    };
+    await f.bell.flush("root", "root");
+    await f.bell.settleDraining("root");
+    assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+3/);
+    assert.equal(f.root.parentAlerts![0].status, accepted ? "settled" : "suppressed");
+    assert.deepEqual(f.root.journal!.events.filter(e => e.summary === "PARENT_ALERT_OVERFLOW")
+      .map(e => [e.deliveryStatus, e.count]), [["suppressed", accepted ? 2 : 5]]);
+    assert.equal(f.root.parentAlerts![0].overflowCount, undefined);
+    assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
+  });
+}
+
+test("reading between freeze and send returns both overflow counts and retires the unsent marker", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
+    deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
+  f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
+    deliveryKey: f.key("root"), recipientAgentId: "root", senderAgentId: "w0", peerWakeRequired: true }];
+  const alert = stageSwarmParentAlert(f.root, f.root, { ticket: f.root.reservations[0],
+    progressEpoch: eventSeq, kind: "task_stalled", peerWakeRequired: true }, 10)!;
+  alert.overflowCount = 3;
+  let inspections = 0;
+  let frozenCount: number | undefined;
+  f.deps.inspectAgentState = async () => {
+    if (++inspections === 2) {
+      const record = f.root.parentAlerts![0];
+      frozenCount = record.frozenOverflowCount;
+      record.overflowCount = 2;
+      f.root.peerWakeEnabled = false;
+      await f.bell.markAgentRead("root", "root", eventSeq);
+    }
+    return f.host;
+  };
+  await f.bell.flush("root", "root");
+  assert.equal(f.bell["unsentFrozen"].size, 0);
+  assert.equal(frozenCount, 3);
+  assert.partialDeepStrictEqual(f.root.parentAlerts![0], { status: "pending", overflowCount: 5, peerWakeRequired: true });
+  assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
+  assert.equal(f.sent.length, 0);
+  f.root.peerWakeEnabled = true;
+  await f.advance(limits.minRecipientIntervalMs);
+  await f.bell.flush("root", "root");
+  assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+5/);
+  assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
+});
+
+test("a gated parent alert survives revocation at freeze and never blocks a critical legacy alert", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const ticket = f.root.reservations[0];
+  const gated = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "task_stalled" }, 10)!;
+  gated.peerWakeRequired = true;
+  const commit = f.deps.commitRootPatch;
+  f.deps.commitRootPatch = (id, patch) => {
+    if (patch.parentAlerts?.some(item => item.status === "frozen")) f.root.peerWakeEnabled = false;
+    return commit(id, patch);
+  };
+  await f.bell.flush("root", "root");
+  assert.equal(f.sent.length, 0);
+  f.deps.commitRootPatch = commit;
+  ticket.deliveryOwner = "native";
+  const critical = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_failed" }, 10)!;
+  await f.bell.flush("root", "root");
+  assert.deepEqual(f.sent.map(send => send.messageId), [critical.messageId]);
+  ticket.deliveryOwner = "doorbell";
+  f.root.peerWakeEnabled = true;
+  await f.advance(limits.minRecipientIntervalMs);
+  assert.deepEqual(f.sent.map(send => send.messageId), [critical.messageId, gated.messageId]);
 });

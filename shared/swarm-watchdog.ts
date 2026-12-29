@@ -100,6 +100,8 @@ export interface SwarmWatchdogTask {
   readonly waitingOn?: readonly string[];
   readonly needsContractReview?: boolean;
   readonly blocker?: string | null;
+  readonly awaitingRedispatch?: boolean;
+  readonly dropped?: boolean;
 }
 
 export interface SwarmWatchdogReservation extends Readonly<Partial<Omit<SwarmReservation, "boundAgentId">>> {
@@ -141,9 +143,12 @@ export interface SwarmWatchdogInput {
     readonly byRole?: Readonly<Record<string, { readonly available: number }>>;
   };
   readonly desktopLockAgentIds?: ReadonlySet<string> | readonly string[];
+  readonly pausedAgentIds?: ReadonlySet<string> | readonly string[];
+  readonly heldAgentIds?: ReadonlySet<string> | readonly string[];
   readonly depthOverflowAgentIds?: ReadonlySet<string> | readonly string[];
   readonly snapshotCorrupt?: boolean;
   readonly draining?: boolean;
+  readonly completed?: boolean;
   readonly providerScopeLimited?: boolean;
   readonly thresholds?: Readonly<z.input<typeof thresholdSchema>>;
 }
@@ -161,6 +166,7 @@ function bottleneck(
   input: SwarmWatchdogInput, kinds: ReadonlySet<SwarmWarningKind>, readyCount: number, slots: number,
 ): SwarmBottleneckReason {
   if (input.snapshotCorrupt) return "snapshot_corrupt";
+  if (input.completed) return "none";
   if (input.draining) return "draining";
   if (kinds.has("awaiting_permission")) return "permission_wait";
   if (kinds.has("awaiting_desktop_lock")) return "desktop_lock";
@@ -186,6 +192,28 @@ function recommend(
 // Keep identifiers and closed codes only. Blocker text and host diagnostics never cross this boundary.
 function safeId(value?: string | null): string | undefined {
   return value && referenceId.safeParse(value).success ? value : undefined;
+}
+
+// A pending task has no board owner until claim. Keep the last binding through
+// exit reconciliation, but never carry it into a newer dispatch or attempt.
+function pendingReservations(tasks: readonly SwarmWatchdogTask[], reservations: readonly SwarmWatchdogReservation[]) {
+  const pending = new Map(tasks.filter(task => task.status === "pending").map(task => [task.taskId, task]));
+  const latest = new Map<string, SwarmWatchdogReservation>();
+  for (const ticket of reservations) {
+    const task = pending.get(ticket.taskId);
+    if (!task || (task.attempt != null && task.attempt !== (ticket.taskAttempt ?? 1))) continue;
+    const prior = latest.get(ticket.taskId);
+    if (!prior || prior.createdAtMs < ticket.createdAtMs ||
+        (prior.createdAtMs === ticket.createdAtMs && (prior.status === "expired" || prior.status === "released"))) {
+      latest.set(ticket.taskId, ticket);
+    }
+  }
+  // A retired retry still supersedes an older exit or timeout.
+  for (const [taskId, ticket] of latest) {
+    const released = ticket.status === "released" && !(ticket.releaseReason === "ended" && ticket.boundAgentId);
+    if (released || (ticket.status === "expired" && ticket.releaseReason !== "timeout")) latest.delete(taskId);
+  }
+  return latest;
 }
 
 export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogSummary {
@@ -223,62 +251,53 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
     });
   }
 
-  const pending = new Map(tasks.filter(task => task.status === "pending" && !task.ownerAgentId)
-    .map(task => [task.taskId, task]));
+  const inactive = input.draining || input.completed;
+  const active = inactive ? [] : tasks.filter(task =>
+    task.status !== "done" && task.status !== "failed" && !task.dropped && !task.awaitingRedispatch);
+  const completed = new Set(tasks.filter(task => task.status === "done").map(task => task.taskId));
+  const waiting = new Set(active.filter(task =>
+    task.waitingOn?.length || task.dependsOn?.some(id => !completed.has(id))).map(task => task.taskId));
+  const pending = pendingReservations(active, reservations);
   const evidence = indexSwarmBindingEvidence(input.liveAgentsById);
-  const dispatched = new Map<string, number>();
-  const timeouts = new Map<string, SwarmWatchdogReservation>();
-  for (const reservation of reservations) {
-    const { taskId, createdAtMs, expiresAtMs, boundAgentId, status, taskAttempt } = reservation;
-    const task = pending.get(taskId);
-    if (!task || status === "released" || (task.attempt != null && task.attempt !== (taskAttempt ?? 1))) continue;
-    if (status === "expired") {
-      if (reservation.releaseReason !== "timeout") continue;
-    } else {
-      const ticket = {
-        ...reservation, status: status ?? "reserved", boundAgentId: boundAgentId ?? undefined,
-        expiresAtMs: expiresAtMs ?? createdAtMs + thresholds.unboundReservationMs,
-      };
-      const { expiry, observedAgentId, expired } = resolveSwarmReservationDeadline(ticket, nowMs, evidence);
-      if (status === "bound" || boundAgentId || !expired) {
-        if (!boundAgentId && status !== "bound" && !observedAgentId) due(createdAtMs, expiry - createdAtMs);
-        dispatched.set(taskId, Math.max(dispatched.get(taskId) ?? 0, createdAtMs));
-        continue;
-      }
-    }
-    const previous = timeouts.get(taskId);
-    if (!previous || previous.createdAtMs < createdAtMs) timeouts.set(taskId, reservation);
-  }
-  // Reconciliation can run before or after this evaluation. A live retry supersedes the old timeout.
-  for (const { taskId, dispatchId, createdAtMs } of timeouts.values()) {
-    const latestDispatch = dispatched.get(taskId);
-    if (latestDispatch == null || latestDispatch < createdAtMs) add("reservation_timeout", createdAtMs, { taskId, dispatchId });
+  for (const task of active) {
+    const reservation = pending.get(task.taskId);
+    if (!reservation || task.ownerAgentId || reservation.boundAgentId || reservation.status === "bound" ||
+        waiting.has(task.taskId) || task.needsContractReview || task.blocker) continue;
+    const { taskId, createdAtMs, expiresAtMs, dispatchId, status } = reservation;
+    const { expiry, observedAgentId, expired } = resolveSwarmReservationDeadline({
+      ...reservation, status: status ?? "reserved", boundAgentId: undefined,
+      expiresAtMs: expiresAtMs ?? createdAtMs + thresholds.unboundReservationMs,
+    }, nowMs, evidence);
+    if (status === "expired" || expired) {
+      add("reservation_timeout", createdAtMs, { taskId, dispatchId });
+      pending.delete(taskId);
+    } else if (!observedAgentId) due(createdAtMs, expiry - createdAtMs);
   }
 
   const agentsById = new Map(agents.map(agent => [agent.agentId, agent]));
   const desktopLocks = new Set(input.desktopLockAgentIds);
-  const completed = new Set(tasks.filter(task => task.status === "done").map(task => task.taskId));
-  for (const task of tasks) {
-    const { taskId, ownerAgentId: agentId, status, updatedAtMs } = task;
-    if (status === "done" || status === "failed") continue;
+  const quiet = new Set([...(input.pausedAgentIds ?? []), ...(input.heldAgentIds ?? [])]);
+  for (const task of active) {
+    const { taskId, status, updatedAtMs } = task;
+    const binding = pending.get(taskId);
+    const agentId = task.ownerAgentId ?? binding?.boundAgentId;
+    if (agentId && quiet.has(agentId)) continue;
     const agent = agentId ? agentsById.get(agentId) : undefined;
     const refs = { taskId, agentId };
 
     const permission = (agent?.pendingPermissionsCount ?? 0) > 0;
     const locked = !!agentId && desktopLocks.has(agentId);
     const blocked = status === "blocked" || !!task.blocker || task.needsContractReview;
-    const dependency = !!task.waitingOn?.length || task.dependsOn?.some(id => !completed.has(id));
 
     // Idle owners, including queued wakeups, remain live and keep their task progress clock.
-    if (agentId && (status === "claimed" || status === "in_progress") && (!agent || exitedStatuses.has(agent.status))) {
-      add("agent_exited_unsubmitted", agent?.updatedAtMs ?? updatedAtMs, refs);
+    const bound = binding?.boundAgentId && binding.boundAgentId === agentId;
+    const retired = bound && (binding.status === "released" || binding.status === "expired");
+    if (agentId && (status !== "pending" || bound) && (retired || !agent || exitedStatuses.has(agent.status))) {
+      const since = retired ? binding.updatedAtMs : agent?.updatedAtMs;
+      add("agent_exited_unsubmitted", since ?? binding?.updatedAtMs ?? updatedAtMs, {
+        ...refs, dispatchId: bound ? binding.dispatchId : undefined,
+      });
       continue;
-    }
-
-    // The first-start deadline is independent of progress checks on work already in flight.
-    if (status === "claimed" && task.lastProgressAtMs == null) {
-      const since = task.claimedAtMs ?? updatedAtMs;
-      if (due(since, thresholds.claimedNoStartMs)) add("claimed_not_started", since, refs);
     }
 
     if (agent && permission) {
@@ -289,10 +308,13 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
       add("awaiting_dependency", agent.updatedAtMs, refs, "waiting_on_agent");
     } else if (blocked) {
       add("awaiting_dependency", updatedAtMs, refs, "task_blocked");
-    } else if (dependency) {
+    } else if (waiting.has(taskId)) {
       add("awaiting_dependency", updatedAtMs, refs);
     } else if (status === "pending") {
-      if (!dispatched.has(taskId) && !agentId) readyCount++;
+      if (!binding && !agentId) readyCount++;
+    } else if (status === "claimed" && task.lastProgressAtMs == null) {
+      const since = task.claimedAtMs ?? updatedAtMs;
+      if (due(since, thresholds.claimedNoStartMs)) add("claimed_not_started", since, refs);
     } else if (status === "in_progress") {
       // Agent activity alone is not task progress. Escalation replaces the stale warning.
       const since = task.lastProgressAtMs ?? updatedAtMs;
@@ -301,9 +323,11 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
     }
   }
 
-  if (capacity.overSubscribedBy > 0) add("capacity_oversubscribed", nowMs);
-  for (const agentId of new Set(input.depthOverflowAgentIds)) {
-    add("depth_overflow", nowMs, { agentId });
+  if (!inactive) {
+    if (capacity.overSubscribedBy > 0) add("capacity_oversubscribed", nowMs);
+    for (const agentId of new Set(input.depthOverflowAgentIds)) {
+      add("depth_overflow", nowMs, { agentId });
+    }
   }
   if (input.snapshotCorrupt) add("snapshot_corrupt", nowMs);
 
@@ -313,4 +337,9 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
     nextDeadlineMs, bottleneckReason: bottleneck(input, kinds, readyCount, slots),
     recommendedAction: recommend(input, kinds, readyCount > 0 && slots > 0),
   };
+}
+
+/** Earliest future transition for this run, using the same waits and leases as the summary. */
+export function nextSwarmWatchdogDeadlineMs(input: SwarmWatchdogInput): number | null {
+  return evaluateSwarmWatchdog(input).nextDeadlineMs;
 }

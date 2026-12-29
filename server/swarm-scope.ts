@@ -9,7 +9,7 @@ import {
 } from "../shared/swarm-scope.ts";
 import type { HostAgent, HostPaseoApi } from "./paseo-types.ts";
 
-const SCAN_TIMEOUT_MS = 6_000;
+const SCAN_TIMEOUT_MS = 10_000;
 const MAX_OVERLAP_RETRIES = 2;
 let scanSequence = 0;
 let closeBoundary = 0;
@@ -55,6 +55,10 @@ export interface SwarmHostScanOptions {
   getOpenSeq?: (agentId: string) => number | undefined;
   isScanClosed?: (serverId: string, ids: Iterable<string>, scanSeq: number) => boolean;
   signal?: AbortSignal;
+  includeArchived?: boolean;
+  workspaceId?: string;
+  cwd?: string;
+  statuses?: readonly string[];
   maxPages?: number;
   pageLimit?: number;
 }
@@ -78,7 +82,7 @@ function text(value: unknown): string | null {
   return typeof value === "string" ? value.trim() || null : null;
 }
 
-function normalizeAgent(agent: HostAgent & {
+export function normalizeAgent(agent: HostAgent & {
   parentServerId?: string | null; archived?: boolean; pendingPermission?: boolean; pendingPermissionsCount?: number;
 }): SwarmHostAgentRecord {
   const { id, status } = agent;
@@ -163,44 +167,58 @@ export async function scanConsistentSwarmHostAgents(paseo: HostPaseoApi, options
 }
 
 async function readDirectory(
-  paseo: HostPaseoApi, { localServerId, getOpenSeq, isScanClosed, signal, maxPages = 20, pageLimit = 100 }: SwarmHostScanOptions,
+  paseo: HostPaseoApi,
+  { localServerId, getOpenSeq, isScanClosed, signal, includeArchived = false, workspaceId, cwd, statuses,
+    maxPages = 50, pageLimit = 100 }: SwarmHostScanOptions,
   deadline: number,
 ): Promise<SwarmHostScanResult> {
   if (signal?.aborted) return scanFailure("aborted");
   if (!Number.isSafeInteger(maxPages) || maxPages < 1 || !Number.isSafeInteger(pageLimit) || pageLimit < 1) {
     return scanFailure("invalid-scan-options");
   }
+  if (statuses && !statuses.every((status): status is HostAgent["status"] =>
+    ["running", "initializing", "idle", "error", "closed"].includes(status))) return scanFailure("invalid-scan-options");
   const agentsById = new Map<string, SwarmHostAgentRecord>();
   const liveAgentsById = new Map<string, SwarmLiveAgent>();
   const seen = new Set<string>();
   const local = text(localServerId);
+  const directory = text(cwd);
   const scanSeq = nextSwarmScanSeq();
   const closeBefore = currentSwarmCloseBoundary();
   const evictionBefore = currentSwarmEvictionBoundary();
   let cursor: string | undefined;
   let serverId: string | null = null;
-  let includeArchived = true;
   try {
     for (let index = 0; index < maxPages; index++) {
       const page = cursor ? { limit: pageLimit, cursor } : { limit: pageLimit };
-      // The SDK nests these options. Lightweight host adapters also accept flat pagination.
-      const options = { page, ...page, includeBackground: true, signal };
       const readPage = () => {
-        const query = includeArchived ? { ...options, includeArchived, filter: { includeArchived } } : options;
+        // Keep SDK filters and lightweight adapters' flat options in sync, including on fallback.
+        const filter = {
+          includeBackground: true,
+          ...(includeArchived && { includeArchived: true }),
+          ...(workspaceId !== undefined && { workspaceId }),
+          ...(directory && { cwd: directory }),
+          ...(statuses !== undefined && { statuses: [...statuses] }),
+        };
+        const query = { page, ...page, ...filter, filter, signal };
         return boundedRead(() => paseo.agents.list(query), signal, deadline - Date.now());
       };
       let result;
       try {
         result = await readPage();
       } catch (error) {
-        // Downgrade only an explicit unsupported-option rejection on the initial page.
-        if (cursor || signal?.aborted || !(error instanceof Error) || error.name === "AbortError" ||
+        // Targeted scans need archive coverage to establish that a checkout is idle.
+        if (!includeArchived || workspaceId !== undefined || directory || statuses !== undefined || cursor ||
+            signal?.aborted || !(error instanceof Error) || error.name === "AbortError" ||
             !/includeArchived/i.test(error.message) ||
             !/unknown|unsupported|not supported|unrecognized|unexpected/i.test(error.message)) throw error;
         includeArchived = false;
         result = await readPage();
       }
       if (signal?.aborted) return scanFailure("aborted");
+      if (!Array.isArray(result.entries) || ("error" in result && result.error) || ("ok" in result && result.ok === false)) {
+        return scanFailure("agent-list-unavailable");
+      }
       for (const { agent } of result.entries) {
         const record = normalizeAgent(agent);
         if (!agentsById.size) serverId = serverIdFor(paseo, record.id);
@@ -294,25 +312,45 @@ export async function verifySwarmRootAncestors(
   localServerId: string, signal: AbortSignal, memberIds: readonly string[],
 ): Promise<boolean> {
   const visited = new Set([root.id, ...memberIds]);
+  return !await completeRootAncestors(paseo, root, chain, localServerId, signal, visited);
+}
+
+async function completeRootAncestors(
+  paseo: HostPaseoApi, root: SwarmScopeAgentRecord, chain: Map<string, SwarmScopeAgentRecord>,
+  localServerId: string, signal: AbortSignal | undefined, visited: Set<string>,
+): Promise<ContextFailure | undefined> {
   let current = root;
   for (let hops = 0; ; hops++) {
-    if (signal.aborted) return false;
+    if (signal?.aborted) return "aborted";
     const identity = resolveSessionIdentity(current);
     const parentId = identity.parentAgentId;
-    if (identity.kind === "conflict") return false;
+    if (identity.kind === "conflict") return "role-conflict";
     if (!parentId || (current.parentServerId && current.parentServerId !== localServerId) ||
-        (identity.parentServerId && identity.parentServerId !== localServerId)) return true;
-    if (hops >= 16 || visited.has(parentId)) return false;
+        (identity.parentServerId && identity.parentServerId !== localServerId)) return;
+    if (visited.has(parentId)) return "cycle";
+    if (hops >= 16) return "depth-overflow";
     visited.add(parentId);
     let parent = chain.get(parentId);
     if (!parent) {
-      const ref = paseo.agents.ref(parentId);
-      if (ref.address.serverId !== localServerId) return false;
-      const snapshot = await boundedRead(() => ref.refresh(), signal, REFRESH_TIMEOUT_MS);
-      if (snapshot?.agent === null) return true;
-      if (snapshot?.agent?.id !== parentId) return false;
-      parent = normalizeAgent(snapshot.agent);
-      chain.set(parentId, parent);
+      try {
+        const ref = paseo.agents.ref(parentId);
+        if (!text(ref?.address?.serverId)) return "server-id-unavailable";
+        if (ref.address.serverId !== localServerId) return "cross-host";
+        const snapshot = await boundedRead(() => ref.refresh(), signal, REFRESH_TIMEOUT_MS);
+        if (!text(ref?.address?.serverId)) return "server-id-unavailable";
+        if (ref.address.serverId !== localServerId) return "cross-host";
+        if (snapshot === null) return "orphan-parent";
+        if (!snapshot || !("agent" in snapshot) || ("error" in snapshot && snapshot.error) ||
+            ("ok" in snapshot && snapshot.ok === false)) return "agent-list-unavailable";
+        if (snapshot.agent === null) return;
+        if (snapshot.agent === undefined) return "orphan-parent";
+        if (snapshot.agent.id !== parentId) return "agent-list-unavailable";
+        parent = normalizeAgent(snapshot.agent);
+        chain.set(parentId, parent);
+      } catch (error) {
+        if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return "aborted";
+        return "agent-list-unavailable";
+      }
     }
     current = parent;
   }
@@ -323,8 +361,10 @@ async function completeChain(
   localServerId: string, signal?: AbortSignal,
 ) {
   let id = actorAgentId;
-  // Read at most Helper -> Lead -> Commander, stopping at independent nested Commanders.
+  const visited = new Set<string>();
+  // Membership stops at the Commander. Check its upstream edges separately, even through archives.
   for (let depth = 0; depth <= 2; depth++) {
+    visited.add(id);
     let record = agents.get(id);
     if (!record) {
       const ref = paseo.agents.ref(id);
@@ -341,8 +381,13 @@ async function completeChain(
     }
     const identity = resolveSessionIdentity(record);
     if (record.archived || record.archivedAt || record.background || record.status === "closed" ||
-        identity.isCommander || !identity.parentAgentId || identity.kind === "conflict" ||
+        !identity.parentAgentId || identity.kind === "conflict" ||
         hasForeignParent(record, localServerId)) return;
+    if (identity.isCommander) {
+      const failure = await completeRootAncestors(paseo, record, agents, localServerId, signal, visited);
+      // Independent Commanders can outlive their parent. Unavailable reads still deny scope.
+      return failure === "orphan-parent" ? undefined : failure;
+    }
     id = identity.parentAgentId;
   }
 }

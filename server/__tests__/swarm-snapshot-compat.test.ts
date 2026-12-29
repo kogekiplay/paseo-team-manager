@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { initialSwarmDeliveryState } from "../../shared/swarm-runtime-state.ts";
 import {
-  downgradeSwarmRootV018ToV017, downgradeSwarmRootV019ToV018, preflightSwarmRootV021ToV020,
+  initialSwarmDeliveryState, pruneSwarmRuntimePrivateState, type SwarmRuntimePrivateState,
+} from "../../shared/swarm-runtime-state.ts";
+import {
+  downgradeSwarmRootV018ToV017, downgradeSwarmRootV019ToV018, hasUnsettledParentAlerts, preflightSwarmRootV021ToV020,
   validateSwarmRootV017, validateSwarmRootV018,
 } from "../swarm-snapshot-compat.ts";
 
@@ -34,6 +36,96 @@ function legacy() {
     },
   };
 }
+
+test("v0.21.1 downgrade checks all new private fields and outstanding receipts", () => {
+  for (const field of ["parentAlerts", "parentAlertOverflows", "parentAlertDedupKeys", "capacityDeferrals"]) {
+    assert.deepEqual(preflightSwarmRootV021ToV020({ ...legacy(), [field]: [] }),
+      { ok: false, issues: ["V0211_PRIVATE_FIELDS"] });
+  }
+  const cleared = pruneSwarmRuntimePrivateState({
+    parentAlerts: [], parentAlertOverflows: [], parentAlertDedupKeys: [], capacityDeferrals: [],
+  });
+  assert.deepEqual(preflightSwarmRootV021ToV020({ ...legacy(), ...cleared }), { ok: true, issues: [] });
+  const record = {
+    digest: "1".repeat(64), messageId: "alert", kind: "turn_failed", taskId: "t", sourceAgentId: "worker",
+    recipientId: "root", progressEpoch: 1, deliveryOwner: "doorbell", retryCount: 0, createdAtMs: 1, updatedAtMs: 2,
+    frozenText: "TURN_FAILED", frozenRecipientId: "root", frozenSourceAgentId: "worker",
+  };
+  for (const status of ["pending", "deferred", "frozen", "outcome_unknown", "queued", "settled", "suppressed"]) {
+    const parentAlerts = [{ ...record, status, overflowCount: 1 }];
+    const raw = { ...legacy(), parentAlerts };
+    const result = preflightSwarmRootV021ToV020(raw);
+    const pending = status !== "settled" && status !== "suppressed";
+    assert.deepEqual(result, {
+      ok: false, issues: pending ? ["UNSETTLED_PARENT_ALERTS", "V0211_PRIVATE_FIELDS"] : ["V0211_PRIVATE_FIELDS"],
+    });
+    const projection = downgradeSwarmRootV019ToV018({ ...modern(), parentAlerts });
+    if (pending) assert.deepEqual(projection, { ok: false, issues: ["PENDING_PARENT_ALERTS"] });
+    else assert.deepEqual(projection, downgradeSwarmRootV019ToV018(modern()));
+  }
+});
+
+function assertPendingParentAlerts(state: SwarmRuntimePrivateState) {
+  assert.equal(hasUnsettledParentAlerts(state), true);
+  assert.deepEqual(preflightSwarmRootV021ToV020({ ...legacy(), ...state }), {
+    ok: false, issues: ["UNSETTLED_PARENT_ALERTS", "V0211_PRIVATE_FIELDS"],
+  });
+  assert.deepEqual(downgradeSwarmRootV019ToV018({ ...modern(), ...state }), {
+    ok: false, issues: ["PENDING_PARENT_ALERTS"],
+  });
+}
+
+test("outstanding recipient overflows alone block both parent alert downgrade paths", () => {
+  const row = { recipientId: "lead", count: 2, updatedAtMs: 0 };
+  const exempt = { ...row, peerWakeRequired: false };
+  const gated = { ...row, peerWakeRequired: true };
+  for (const parentAlertOverflows of [[row], [exempt], [gated], [row, exempt], [gated, exempt]]) {
+    assertPendingParentAlerts({ parentAlertOverflows });
+  }
+  assert.equal(hasUnsettledParentAlerts({ parentAlertOverflows: [] }), false);
+  assert.deepEqual(downgradeSwarmRootV019ToV018({ ...modern(), parentAlertOverflows: [] }),
+    downgradeSwarmRootV019ToV018(modern()));
+});
+
+test("unconsumed frozen counts survive compaction and block downgrade until reconciled", () => {
+  const record = {
+    digest: "a".repeat(64), messageId: "alert", kind: "turn_failed", taskId: "t", sourceAgentId: "worker",
+    recipientId: "root", progressEpoch: 1, deliveryOwner: "doorbell", retryCount: 0, createdAtMs: 1, updatedAtMs: 2,
+    frozenText: "TURN_FAILED PARENT_ALERT_OVERFLOW +2", frozenRecipientId: "root", frozenSourceAgentId: "worker",
+  } as const;
+  for (const status of ["frozen", "outcome_unknown", "settled", "suppressed"] as const) {
+    const state = { parentAlerts: [{ ...record, status, frozenOverflowCount: 2 }] };
+    assertPendingParentAlerts(state);
+    assert.throws(() => pruneSwarmRuntimePrivateState(state, 128), /SNAPSHOT_TOO_LARGE/);
+  }
+  const accepted = { parentAlerts: [{ ...record, status: "settled" as const }] };
+  assert.equal(hasUnsettledParentAlerts(accepted), false);
+  assert.deepEqual(preflightSwarmRootV021ToV020({ ...legacy(), ...accepted }), {
+    ok: false, issues: ["V0211_PRIVATE_FIELDS"],
+  });
+  assert.deepEqual(downgradeSwarmRootV019ToV018({ ...modern(), ...accepted }), downgradeSwarmRootV019ToV018(modern()));
+});
+
+test("v0.20 preflight detects explicit wake policies even after an intent collapses into a range", () => {
+  const deliveryKey = '["root","run",1,"root"]';
+  const notification = { deliveryKey, wakeReason: "blocker", fromSeq: 1, throughSeq: 1 };
+  const critical = {
+    deliveryKey, kind: "TASK_FAILED", senderAgentId: "worker", recipientAgentId: "root",
+    taskId: "t", attempt: 1, eventSeq: 1, revision: 1,
+  };
+  const raw = { ...legacy(), pendingNotifications: [notification], criticalAlerts: [critical] };
+  assert.deepEqual(preflightSwarmRootV021ToV020(raw), { ok: true, issues: [] });
+  for (const peerWakeRequired of [false, true]) {
+    const expected = { ok: false, issues: ["V0211_PRIVATE_FIELDS"] };
+    assert.deepEqual(preflightSwarmRootV021ToV020({
+      ...raw, pendingNotifications: [{ ...notification, peerWakeRequired }],
+    }), expected);
+    assert.deepEqual(preflightSwarmRootV021ToV020({
+      ...raw, pendingNotifications: [{ needsResync: true, fromSeq: 1, throughSeq: 1 }],
+      criticalAlerts: [{ ...critical, peerWakeRequired }],
+    }), expected);
+  }
+});
 
 test("v0.17 snapshots preserve object identity, bytes, tickets, nonce, digests and replay fields", () => {
   const raw = legacy();

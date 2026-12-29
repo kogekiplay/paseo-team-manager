@@ -358,3 +358,43 @@ test("§10.2 restricts dispatch_ready and continue_work to Workers even with a v
   } };
   assert.deepEqual(choose(), { agentId: "helper", taskId: "child", reason: "directed_request" });
 });
+
+test("capacity-only deferral skips one lane while host queues and frozen sends still veto Stall", () => {
+  const input = fixture();
+  const member = bind(input);
+  const deliveryKey = swarmMemberDeliveryKey(member);
+  input.board.tasks[0].status = "blocked";
+  input.pendingNotifications = [{ deliveryKey, actorAgentId: "root", wakeReason: "mention", fromSeq: 1, throughSeq: 1 }];
+  quiet(input);
+  input.capacityDeferrals = [{ deliveryKey, firstDeferredAtMs: 2, lastCheckedAtMs: due,
+    reason: "role_cap", nextRetryAtMs: due + 8000 }];
+  assert.equal(evaluateSwarmStall(input).actor?.agentId, "root");
+  member.queue.held = true;
+  quiet(input);
+  member.queue.held = false;
+  input.deliveryState = { [deliveryKey]: { ...initialSwarmDeliveryState(0), inFlightMessageId: "sent",
+    inFlightPayloadHash: "0".repeat(64), inFlightThroughSeq: 1 } };
+  quiet(input);
+});
+
+test("an outstanding overflow summary vetoes another Stall wake until the outbox refills", () => {
+  const input = fixture();
+  const pending = { ...input, parentAlertOverflows: [{ recipientId: "root", count: 3, updatedAtMs: due }] };
+  quiet(pending);
+  assert.equal(nextStallDeadlineMs(pending), due + limits.retryBackoffMs.at(-1)!);
+  assert.equal(evaluateSwarmStall(input).actor?.agentId, "root");
+});
+
+test("a settled task with a frozen overflow still vetoes Stall before refill", () => {
+  const input = fixture();
+  input.parentAlerts = [{
+    taskId: "T", sourceAgentId: "worker", recipientId: "root", digest: "a".repeat(64),
+    deliveryOwner: "doorbell", kind: "task_stalled", status: "settled", progressEpoch: 2,
+    messageId: "frozen", retryCount: 0, createdAtMs: 2, updatedAtMs: 3,
+    frozenText: "PARENT_ALERT_OVERFLOW +2", frozenRecipientId: "root", frozenSourceAgentId: "worker",
+    frozenOverflowCount: 2,
+  }];
+  quiet(input);
+  delete input.parentAlerts[0].frozenOverflowCount;
+  assert.equal(evaluateSwarmStall(input).actor?.agentId, "root");
+});

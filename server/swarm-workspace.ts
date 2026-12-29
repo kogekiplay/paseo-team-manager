@@ -1,8 +1,8 @@
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { HostPaseoApi } from "./paseo-types.ts";
-import { boundedRead, scanSwarmHostAgents } from "./swarm-scope.ts";
+import type { HostAgentListOptions, HostPaseoApi } from "./paseo-types.ts";
+import { boundedRead, normalizeAgent, scanSwarmHostAgents, type SwarmHostAgentRecord } from "./swarm-scope.ts";
 import type { WorkspaceClaimCoordinator, WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
 
 const READ_MS = 3000;
@@ -116,11 +116,14 @@ async function identity(path: string): Promise<PhysicalDirectory> {
   if (!isAbsolute(path)) throw new Error("Relative workspace path");
   const directory = await realpath(path);
   const info = await lstat(directory, { bigint: true });
-  if (!info.isDirectory() || !info.ino) throw new Error("Invalid directory identity");
+  if (!info.isDirectory()) throw Object.assign(new Error("Not a directory"), { code: "ENOTDIR" });
+  if (!info.ino) throw new Error("Invalid directory identity");
   return { realpath: directory, deviceInode: String(info.dev) + ":" + String(info.ino) };
 }
 
-async function includesDirectory(child: PhysicalDirectory, parent: PhysicalDirectory, sameCheckout = false) {
+async function includesDirectory(
+  child: PhysicalDirectory, parent: PhysicalDirectory, sameCheckout = false, lookup = identity,
+) {
   let current = child;
   while (true) {
     if (current.deviceInode === parent.deviceInode || current.realpath === parent.realpath) return true;
@@ -133,7 +136,7 @@ async function includesDirectory(child: PhysicalDirectory, parent: PhysicalDirec
     }
     const next = dirname(current.realpath);
     if (next === current.realpath) return false;
-    current = await identity(next);
+    current = await lookup(next);
   }
 }
 
@@ -232,36 +235,121 @@ async function inspect(
   }
 }
 
-async function scanWriters(paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, target: VerifiedSwarmWorkspace) {
+function hasActiveWork(record: SwarmHostAgentRecord): boolean {
+  const { status, snapshot } = record;
+  const work = snapshot.backgroundWork;
+  return Boolean(status === "running" || status === "initializing" || record.pendingPermission ||
+    record.nextTurnPending || record.waitingOn || snapshot.activeTurn || snapshot.pendingPermissions?.length ||
+    work?.count || work?.runningCount || work?.heartbeatCount);
+}
+
+function preferWriter(record: SwarmHostAgentRecord, previous: SwarmHostAgentRecord): boolean {
+  const active = hasActiveWork(record);
+  if (active !== hasActiveWork(previous)) return active;
+  if ((record.status === "closed") !== (previous.status === "closed")) return record.status !== "closed";
+  return (Date.parse(record.updatedAt ?? "") || 0) >= (Date.parse(previous.updatedAt ?? "") || 0);
+}
+
+function missingDirectory(error: unknown) {
+  return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+async function sessionDirectory(cwd: string, allowMissing: boolean, lookup: typeof identity) {
+  let path = cwd;
+  while (true) {
+    try {
+      return { location: await lookup(path), missing: path !== cwd };
+    } catch (error) {
+      const parent = dirname(path);
+      if (!allowMissing || !missingDirectory(error) || parent === path) throw error;
+      path = parent;
+    }
+  }
+}
+
+// The generic host scan can retry without includeArchived on older adapters.
+// A second active-only page cannot establish that a checkout is safe to reuse.
+function requireArchives(paseo: HostPaseoApi): HostPaseoApi {
+  const list = (options?: HostAgentListOptions) => {
+    if (!options?.filter?.includeArchived) throw new Error("Missing archive coverage");
+    return paseo.agents.list(options);
+  };
+  // Forward the SDK's subscription overload as well as the ordinary list call.
+  return { ...paseo, agents: { ...paseo.agents, list: list as typeof paseo.agents.list } };
+}
+
+async function scanWriters(
+  paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, target: VerifiedSwarmWorkspace, mode: "create" | "reuse",
+) {
   const busy = fail("WORKSPACE_BUSY", "The checkout has active, pending, queued or Desktop QA work.");
   const unavailable = fail("SCAN_UNAVAILABLE", "The full session, queue or Desktop QA scan could not be verified.");
   try {
-    const scan = await (input.scanAgents ?? scanSwarmHostAgents)(paseo, {
-      localServerId: input.serverId, signal: input.signal,
-    });
-    if (!scan.ok || scan.truncated) return unavailable;
-    const protectedIds = input.getDesktopProtectedAgentIds();
-    for (const id of protectedIds) if (!scan.agentsById.has(id)) return unavailable;
-    for (const record of scan.agentsById.values()) {
-      const { snapshot, id, workspaceId, cwd, status } = record;
-      // An alias or subdirectory may be registered under another workspace ID.
-      if (workspaceId !== target.workspaceId) {
-        if (!cwd) return unavailable;
-        try {
-          if (!await includesDirectory(await identity(cwd), target)) continue;
-        } catch {
-          if ((record.archived || record.archivedAt || status === "closed") && !protectedIds.has(id)) continue;
-          return unavailable;
-        }
+    const records = new Map<string, SwarmHostAgentRecord>();
+    const scanAgents = input.scanAgents ?? scanSwarmHostAgents;
+    // Paseo 0.22 hides archived workspace IDs and matches cwd literally. Only
+    // a host-wide archive scan covers all aliases of a pre-existing checkout.
+    const archives = mode === "reuse" ? [{ includeArchived: true }] : [
+      { includeArchived: true, statuses: ["running", "initializing", "idle", "error"] },
+      { includeArchived: true, workspaceId: target.workspaceId },
+    ];
+    for (const filter of [{}, ...archives]) {
+      const host = mode === "reuse" && "includeArchived" in filter ? requireArchives(paseo) : paseo;
+      const scan = await scanAgents(host, { localServerId: input.serverId, signal: input.signal, ...filter });
+      if (!scan.ok || scan.truncated) return unavailable;
+      for (const record of scan.agentsById.values()) {
+        const previous = records.get(record.id);
+        if (!previous || preferWriter(record, previous)) records.set(record.id, record);
       }
-      const work = snapshot.backgroundWork;
-      if (status === "running" || status === "initializing" || record.pendingPermission || record.nextTurnPending ||
-          record.waitingOn || snapshot.activeTurn || snapshot.pendingPermissions?.length || protectedIds.has(id) ||
-          work?.count || work?.runningCount || work?.heartbeatCount) return busy;
-      if (!cwd || !await includesDirectory(await identity(cwd), target, true)) return unavailable;
-      const queue = paseo.agents.ref(id).queue;
-      const state = await boundedRead(() => queue.list({ timeout: READ_MS }), input.signal, READ_MS);
-      if (!Array.isArray(state.items)) return unavailable;
+    }
+    const protectedIds = input.getDesktopProtectedAgentIds();
+    for (const id of protectedIds) {
+      if (records.has(id)) continue;
+      const ref = paseo.agents.ref(id);
+      if (ref.address?.serverId !== input.serverId) return unavailable;
+      const snapshot = await boundedRead(() => ref.refresh(), input.signal, READ_MS);
+      if (ref.address?.serverId !== input.serverId || snapshot?.agent?.id !== id || ("error" in snapshot && snapshot.error) ||
+          ("ok" in snapshot && snapshot.ok === false)) return unavailable;
+      // Stale metadata cannot establish that a missing protected session is elsewhere.
+      const { workspaceId, cwd } = snapshot.agent;
+      if (workspaceId !== target.workspaceId && (!cwd || !isAbsolute(cwd))) return unavailable;
+      records.set(id, normalizeAgent(snapshot.agent));
+    }
+    // Share both successful and failed lookups, including common ancestors.
+    // Each session still decides independently whether a missing cwd is safe.
+    const directories = new Map<string, Promise<PhysicalDirectory>>();
+    function lookup(path: string) {
+      let location = directories.get(path);
+      if (!location) {
+        location = identity(path).catch(async error => {
+          // A dangling symlink can point outside its lexical parent. Cache this
+          // check with the lookup so repeated archives share the same failure.
+          if (missingDirectory(error) && (await lstat(path)).isSymbolicLink()) {
+            throw new Error("Unresolved session symlink");
+          }
+          throw error;
+        });
+        directories.set(path, location);
+      }
+      return location;
+    }
+    for (const record of records.values()) {
+      const { id, workspaceId, cwd, status } = record;
+      const active = protectedIds.has(id) || hasActiveWork(record);
+      if (!cwd || !isAbsolute(cwd)) return unavailable;
+      const inactiveArchive = status === "closed" && !!(record.archived || record.archivedAt) && !active;
+      const { location, missing } = await sessionDirectory(cwd, inactiveArchive, lookup);
+      // A surviving ancestor inside the worktree still requires a queue read,
+      // even when the archive is registered under another workspace ID.
+      if (!await includesDirectory(location, target, false, lookup)) {
+        if (workspaceId === target.workspaceId) return unavailable;
+        continue;
+      }
+      if (active) return busy;
+      if (!missing && !await includesDirectory(location, target, true, lookup)) return unavailable;
+      const ref = paseo.agents.ref(id);
+      if (ref.address?.serverId !== input.serverId) return unavailable;
+      const state = await boundedRead(() => ref.queue.list({ timeout: READ_MS }), input.signal, READ_MS);
+      if (ref.address?.serverId !== input.serverId || !Array.isArray(state.items)) return unavailable;
       if (state.items.length) return busy;
     }
   } catch {
@@ -304,7 +392,7 @@ async function verifyWorkspace(
         return fail("BRANCH_MISMATCH", "Unexpected branch after worktree creation.");
       }
     }
-    const busy = await scanWriters(paseo, input, initial);
+    const busy = await scanWriters(paseo, input, initial, creation ? "create" : "reuse");
     if (busy) return busy;
     if (reservation && (await identity(initial.directory)).deviceInode !== initial.deviceInode) {
       return fail("CLAIM_INDEX_UNAVAILABLE", "The verified physical identity changed during discovery.");

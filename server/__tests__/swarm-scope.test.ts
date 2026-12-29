@@ -85,7 +85,11 @@ test("scan normalizes SDK fields, quoted labels, metadata and permission counts 
   assert.equal(scan.ok, true);
   assert.equal(scan.truncated, false);
   assert.deepEqual(pages.map(page => page.page), [{ limit: 2 }, { limit: 2, cursor: "two" }]);
-  assert.equal(pages[0].filter?.includeArchived, true);
+  for (const page of pages) {
+    assert.equal(page.includeBackground, true);
+    assert.equal("includeArchived" in page, false);
+    assert.deepEqual(page.filter, { includeBackground: true });
+  }
   assert.equal(scan.agentsById.size, 3);
   assert.equal(scan.agentsById.get("root")?.pendingPermissionsCount, 3);
   assert.equal(scan.agentsById.get("old")?.archivedAt, updatedAt);
@@ -113,14 +117,103 @@ test("scan accepts flat pagination and single-page hosts, keeping inactive recor
   assert.deepEqual([...scan.liveAgentsById.keys()], ["busy"]);
 });
 
+test("a host with 1,942 archived and 61 active sessions needs one page and refreshes only missing ancestors or actors", async () => {
+  const archivedAt = "2026-12-01T01:02:03.000Z";
+  const archived = [
+    { ...root, id: "old-root", archivedAt },
+    child("old-lead", root.id, { archived: true }),
+    child("old-helper", "lead", { archivedAt }),
+    ...Array.from({ length: 1_942 - 3 }, (_, i) => child("archived-" + i, root.id, { archivedAt })),
+  ];
+  const active = [
+    root, child("helper", "old-lead"), child("lead", "old-root"), child("other-helper", "lead"),
+    ...Array.from({ length: 61 - 4 }, (_, i) => child("active-" + i)),
+  ];
+  const { paseo, pages, refreshes } = host([], {
+    list: ({ page, filter, includeArchived }) => {
+      const rows = filter?.includeArchived || includeArchived ? [...active, ...archived] : active;
+      const start = Number(page?.cursor ?? 0);
+      const end = start + (page?.limit ?? 100);
+      return { entries: entries(...rows.slice(start, end)), pageInfo: { nextCursor: end < rows.length ? String(end) : null } };
+    },
+    refresh: id => ({ agent: archived.find(agent => agent.id === id) }),
+  });
+  const scanResult = await scanSwarmHostAgents(paseo);
+  assert.equal(scanResult.ok, true);
+  assert.equal(scanResult.agentsById.size, 61);
+  assert.equal(scanResult.liveAgentsById.size, 61);
+  assert.deepEqual(refreshes, []);
+  for (const id of ["old-helper", "helper", "other-helper"]) {
+    assert.deepEqual(await resolve(paseo, id, { scanResult }), { ok: false, code: "archived", reason: "archived" });
+  }
+  assert.deepEqual(refreshes, ["old-helper", "old-lead", "old-root"]);
+  assert.equal(pages.length, 1);
+  assert.equal(scanResult.agentsById.size, 61);
+
+  const history = await scanSwarmHostAgents(paseo, { includeArchived: true });
+  assert.equal(history.ok, true);
+  assert.equal(history.agentsById.size, 2_003);
+  assert.equal(history.liveAgentsById.size, 61);
+  assert.equal(pages.length, 1 + 21);
+});
+
 test("a host AbortError takes precedence over the includeArchived fallback with a live signal", async () => {
   const { paseo, pages } = host([], { list: () => {
     throw new DOMException("unsupported includeArchived", "AbortError");
   } });
   const { signal } = new AbortController();
-  scanFailed(await scanSwarmHostAgents(paseo, { signal }), "aborted");
+  scanFailed(await scanSwarmHostAgents(paseo, { signal, includeArchived: true }), "aborted");
   assert.equal(signal.aborted, false);
   assert.equal(pages.length, 1);
+});
+
+test("targeted scans send the same optional filters to SDK and flat adapters on every page", async () => {
+  for (const options of [
+    { includeArchived: true, statuses: ["running", "initializing", "idle", "error"] },
+    { includeArchived: true, workspaceId: "target" },
+    { includeArchived: true, cwd: "/project/worker" },
+    { workspaceId: "target", statuses: ["closed"] },
+  ]) {
+    const { paseo, pages } = host([], {
+      list: ({ cursor }) => cursor ? { entries: [] } : { entries: [], nextCursor: "next" },
+    });
+    assert.ok((await scanSwarmHostAgents(paseo, options)).ok);
+    assert.equal(pages.length, 2);
+    for (const page of pages) {
+      const { filter, page: _pagination, cursor: _cursor, limit: _limit, signal: _signal, ...flat } = page;
+      assert.deepEqual(filter, { includeBackground: true, ...options });
+      assert.deepEqual(flat, filter);
+    }
+  }
+});
+
+test("blank cwd values leave both directory filter formats unchanged", async () => {
+  for (const cwd of ["", "  ", "\t"]) {
+    const { paseo, pages } = host([]);
+    assert.ok((await scanSwarmHostAgents(paseo, { cwd })).ok);
+    assert.deepEqual(pages[0].filter, { includeBackground: true });
+    assert.equal("cwd" in pages[0], false);
+  }
+});
+
+test("targeted archive scans cannot downgrade unsupported filters to an active scan", async () => {
+  for (const [name, code] of [["TypeError", "agent-list-unavailable"], ["AbortError", "aborted"]]) {
+    const { paseo, pages } = host([], { list: options => {
+      if (options.includeArchived) throw new DOMException("unsupported includeArchived", name);
+      return { entries: [] };
+    } });
+    scanFailed(await scanSwarmHostAgents(paseo, { includeArchived: true, workspaceId: "target" }), code);
+    assert.equal(pages.length, 1);
+    scanFailed(await scanSwarmHostAgents(paseo, { includeArchived: true, cwd: "/project/worker" }), code);
+    assert.equal(pages.length, 2);
+  }
+});
+
+test("a failed cwd page cannot establish that a checkout has no archived sessions", async () => {
+  for (const failure of [{ ok: false }, { error: "offline" }]) {
+    const { paseo } = host([], { list: () => ({ entries: [], ...failure }) });
+    scanFailed(await scanSwarmHostAgents(paseo, { includeArchived: true, cwd: "/project/worker" }), "agent-list-unavailable");
+  }
 });
 
 test("a host that explicitly rejects archive filtering and lacks cursors can still return a complete page", async () => {
@@ -129,18 +222,29 @@ test("a host that explicitly rejects archive filtering and lacks cursors can sti
     if ("cursor" in options || options.page && "cursor" in options.page) throw new TypeError("unsupported cursor");
     return { entries: entries(root) };
   } });
-  const scan = await scanSwarmHostAgents(paseo);
+  const scan = await scanSwarmHostAgents(paseo, { includeArchived: true });
   assert.equal(scan.ok, true);
   assert.equal(scan.agentsById.has(root.id), true);
   assert.equal(pages.length, 2);
+  assert.equal(pages[0].includeArchived, true);
+  assert.deepEqual(pages[0].filter, { includeBackground: true, includeArchived: true });
+  assert.equal("includeArchived" in pages[1], false);
+  assert.deepEqual(pages[1].filter, { includeBackground: true });
+  assert.ok(pages.every(page => page.includeBackground));
 });
 
-test("the default 20-page budget, an explicit limit, cursor cycles and missing continuation fail closed", async () => {
+test("a default scan never retries a rejection for an option it did not request", async () => {
+  const { paseo, pages } = host([], { list: () => { throw new TypeError("unsupported includeArchived"); } });
+  scanFailed(await scanSwarmHostAgents(paseo), "agent-list-unavailable");
+  assert.equal(pages.length, 1);
+});
+
+test("the default 50-page budget, an explicit limit, cursor cycles and missing continuation fail closed", async () => {
   for (const maxPages of [undefined, 1, 3]) {
     let page = 0;
     const { paseo, pages } = host([], { list: () => ({ entries: entries(root), pageInfo: { nextCursor: String(++page) } }) });
     scanFailed(await scanSwarmHostAgents(paseo, { maxPages }), "scan-truncated");
-    assert.equal(pages.length, maxPages ?? 20);
+    assert.equal(pages.length, maxPages ?? 50);
   }
   for (const pageInfo of [{ nextCursor: "repeat" }, { nextCursor: null, hasMore: true }]) {
     const { paseo, pages } = host([], { list: () => ({ entries: entries(root), pageInfo }) });
@@ -220,9 +324,81 @@ test("nested Commanders isolate both trees, capacity and live reservation maps",
   assert.deepEqual([...inner.agentsById.keys()], ["nested", "lead", "helper"]);
   assert.deepEqual([...inner.liveAgentsById.keys()], ["lead", "helper"]);
   assert.equal(inner.liveAgentsById.get("helper")?.rootCommanderId, "nested");
-  const independent = host([nested]);
+  const independent = host([nested], { serverId: () => "local" });
   assert.equal(success(await resolve(independent.paseo, "nested")).member.roleKind, "commander");
-  assert.deepEqual(independent.refreshes, []);
+  assert.deepEqual(independent.refreshes, [root.id]);
+});
+
+const nested = child("nested", "archived-parent", { labels: { [LABEL_KEYS.kind]: "commander" } });
+
+for (const actor of ["nested", "worker"]) {
+  test("a hidden archived parent cannot hide a nested Commander cycle from " + actor, async () => {
+    const { paseo, pages, refreshes } = host([nested, child("worker", nested.id)], {
+      serverId: () => "local",
+      refresh: id => ({ agent: child(id, nested.id, { archivedAt: "2026-12-01", status: "closed" }) }),
+    });
+    assert.deepEqual(await resolve(paseo, actor), { ok: false, code: "cycle", reason: "cycle" });
+    assert.deepEqual(refreshes, ["archived-parent"]);
+    assert.deepEqual(pages.map(page => page.filter), [{ includeBackground: true }]);
+  });
+}
+
+test("archived ancestors verify local edges without joining a nested Commander's pool", async () => {
+  const { paseo, pages, refreshes } = host([nested, child("worker", nested.id)], {
+    serverId: () => "local",
+    refresh: id => ({ agent: { ...root, id, archivedAt: "2026-12-01", status: "closed" } }),
+  });
+  const context = success(await resolve(paseo, "worker"));
+  assert.equal(context.rootCommanderId, nested.id);
+  assert.equal(context.directory.get("archived-parent")?.archivedAt, "2026-12-01");
+  assert.deepEqual([...context.agentsById.keys()], ["nested", "worker"]);
+  assert.deepEqual(refreshes, ["archived-parent"]);
+  assert.deepEqual(pages.map(page => page.filter), [{ includeBackground: true }]);
+});
+
+test("nested ancestor verification continues through archived rows and bounds unresolved chains", async () => {
+  const loop = host([nested], {
+    serverId: () => "local",
+    refresh: id => ({ agent: child(id, id === "archived-parent" ? "older" : nested.id, { archived: true }) }),
+  });
+  assert.partialDeepStrictEqual(await resolve(loop.paseo, nested.id), { ok: false, code: "cycle" });
+  assert.deepEqual(loop.refreshes, ["archived-parent", "older"]);
+  const deep = host([nested], {
+    serverId: () => "local", refresh: id => ({ agent: child(id, id + "-p", { archived: true }) }),
+  });
+  assert.partialDeepStrictEqual(await resolve(deep.paseo, nested.id), { ok: false, code: "depth-overflow" });
+  assert.equal(deep.refreshes.length, 16);
+});
+
+test("nested ancestor lookups deny unavailable, mismatched and aborted reads", async () => {
+  for (const [server, code] of [[undefined, "server-id-unavailable"], ["remote", "cross-host"]] as const) {
+    const { paseo, refreshes } = host([nested], { serverId: id => id === nested.id ? "local" : server });
+    assert.partialDeepStrictEqual(await resolve(paseo, nested.id), { ok: false, code });
+    assert.deepEqual(refreshes, []);
+  }
+  for (const [refresh, code] of [
+    [() => ({ agent: root }), "agent-list-unavailable"],
+    [() => ({ error: "offline", agent: null }), "agent-list-unavailable"],
+    [() => { throw new Error("unavailable"); }, "agent-list-unavailable"],
+    [() => { throw new DOMException("cancelled", "AbortError"); }, "aborted"],
+  ] as const) {
+    const { paseo, refreshes } = host([nested], { serverId: () => "local", refresh });
+    assert.partialDeepStrictEqual(await resolve(paseo, nested.id), { ok: false, code });
+    assert.deepEqual(refreshes, ["archived-parent"]);
+  }
+});
+
+test("a hidden ancestor changing host during refresh invalidates the entire lookup", async t => {
+  const { paseo } = host([nested]);
+  const address = { serverId: "local" };
+  t.mock.method(paseo.agents, "ref", (id: string) => ({
+    address: id === nested.id ? { serverId: "local" } : address,
+    refresh: async () => {
+      address.serverId = "remote";
+      return { agent: { ...root, id } };
+    },
+  }));
+  assert.partialDeepStrictEqual(await resolve(paseo, nested.id), { ok: false, code: "cross-host" });
 });
 
 test("server identity comes from the actor ref and both parent address signals must be local", async () => {

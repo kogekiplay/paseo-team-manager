@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { evaluateSwarmWatchdog, type SwarmWatchdogSummary } from "../../shared/swarm-watchdog.ts";
-import { SwarmWatchdogScheduler, type SwarmWatchdogUpdateEvent } from "../swarm-watchdog.ts";
+import { SwarmWatchdogRetry, SwarmWatchdogScheduler, type SwarmWatchdogUpdateEvent } from "../swarm-watchdog.ts";
 
 class FakeClock {
   private timeMs = 0;
@@ -73,6 +73,63 @@ function collect(scheduler: SwarmWatchdogScheduler) {
   return events;
 }
 
+test("cold Roots retain future and overdue expiry without a live summary", async () => {
+  const clock = new FakeClock();
+  const calls: number[] = [];
+  const scheduler = new SwarmWatchdogScheduler({
+    ...clock, expiresAtMs: () => calls.length < 3 ? 10 : null,
+    evaluateRoot: async (_, now) => {
+      calls.push(now);
+      return null;
+    },
+  });
+  await scheduler.notifyRootActivity("cold");
+  assert.equal(clock.dueMs, 10);
+  await clock.advanceTo(10);
+  assert.equal(clock.dueMs, 2010);
+  await clock.advanceTo(2010);
+  assert.deepEqual(calls, [0, 10, 2010]);
+  assert.equal(clock.dueMs, null);
+});
+
+test("a retry remains scheduled from its deadline until the timer consumes it", async () => {
+  const clock = new FakeClock();
+  let now = 0;
+  const scheduler = new SwarmWatchdogScheduler({
+    ...clock, now: () => now,
+    evaluateRoot: async () => {
+      if (!now) throw new SwarmWatchdogRetry();
+      return null;
+    },
+  });
+  await scheduler.notifyRootActivity("root");
+  assert.equal(clock.dueMs, 2_000);
+  now = 2_000;
+  assert.ok(scheduler.hasScheduledWork("root"));
+  await clock.advanceTo(now);
+  assert.equal(scheduler.hasScheduledWork("root"), false);
+  assert.equal(clock.dueMs, null);
+});
+
+test("a null summary keeps the last runtime receipt deadline until settlement", async () => {
+  const clock = new FakeClock();
+  let pending = true;
+  let calls = 0;
+  const scheduler = new SwarmWatchdogScheduler({
+    ...clock, runtimeDeadlineMs: () => pending ? 0 : null,
+    evaluateRoot: async () => {
+      if (++calls === 2) pending = false;
+      return null;
+    },
+  });
+  await scheduler.notifyRootActivity("draining");
+  assert.equal(clock.dueMs, 2000);
+  assert.deepEqual(scheduler.listSummaries(), []);
+  await clock.advanceTo(2000);
+  assert.equal(calls, 2);
+  assert.equal(clock.dueMs, null);
+});
+
 test("idle, disabled and deadline-free roots own no timer, and null removes the last root", async () => {
   const clock = new FakeClock();
   let enabled = false;
@@ -112,6 +169,39 @@ test("idle, disabled and deadline-free roots own no timer, and null removes the 
   await clock.advanceTo(20);
   assert.equal(clock.dueMs, null);
   assert.equal(calls, 5);
+});
+
+test("a due runtime receipt retries failed draining commits with capped backoff", async () => {
+  const clock = new FakeClock();
+  let failures = 6;
+  const scheduler = new SwarmWatchdogScheduler({
+    ...clock, runtimeDeadlineMs: () => failures >= 0 ? 0 : null,
+    evaluateRoot: async () => {
+      if (failures-- > 0) throw new Error("DOORBELL_COMMIT_FAILED");
+      return null;
+    },
+  });
+  await scheduler.notifyRootActivity("cold");
+  for (const delay of [2000, 5000, 15000, 30000, 60000, 60000]) {
+    assert.equal(clock.dueMs, clock.now() + delay);
+    await clock.advanceTo(clock.now() + delay);
+  }
+  assert.equal(clock.dueMs, null);
+});
+
+test("runtime work skipped by a live sender retains a bounded retry", async () => {
+  const clock = new FakeClock();
+  let sending = true;
+  const scheduler = new SwarmWatchdogScheduler({
+    ...clock, runtimeDeadlineMs: () => sending ? 0 : null,
+    evaluateRoot: async () => sending ? { ...summary(clock.now()), bottleneckReason: "draining" } : null,
+  });
+  await scheduler.notifyRootActivity("busy");
+  assert.equal(clock.dueMs, 2_000);
+  sending = false;
+  await clock.advanceTo(2_000);
+  assert.equal(clock.dueMs, null);
+  assert.deepEqual(scheduler.listSummaries(), []);
 });
 
 test("one timer moves earlier and later, evaluates only tied due roots and rearms for the rest", async () => {

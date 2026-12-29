@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import { claimSwarmTask, registerSwarmTasks, updateSwarmTask, type SwarmTaskInpu
 import { computeSwarmAuthoritativeCapacity, type SwarmReservation } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState, SwarmModeSettingsSchema } from "../../shared/swarm-mode.ts";
 import type { SwarmDispatchJob } from "../../shared/swarm-runtime-state.ts";
+import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
@@ -18,6 +19,7 @@ import { currentSwarmDispatch, probeSwarmDispatch, swarmDispatchDeadline, SWARM_
   SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
 import { computeSwarmLaunchConfigDigest, evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy } from "../swarm-launch-policy.ts";
 import { SwarmStore, type SwarmStoreResult } from "../swarm-store.ts";
+import { SwarmRuntimeService } from "../swarm-runtime.ts";
 import { WorkspaceClaimCoordinator } from "../workspace-claim-coordinator.ts";
 
 type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
@@ -284,7 +286,7 @@ test("atomic launch freezes IDs, re-enters Root and workspace locks from create,
   assert.equal(state().reservations[0].deliveryOwner, "doorbell");
   assert.equal(state().reservations[0].status, "bound");
   assert.equal(sends.length, 1);
-  assert.deepEqual(sends[0].options, { messageId: job.initialMessageId, activeTurnBehavior: "queue", sourceAgentId: "root" });
+  assert.deepEqual(sends[0].options, { messageId: job.initialMessageId, activeTurnBehavior: "queue", sourceAgentId: "root", sourceAgentServerId: job.serverId });
   assert.match(sends[0].text, /team_swarm_board/);
   assert.deepEqual(await coordinator.recover(state()), []);
   assert.equal((await coordinator.dispatch(job)).errorCode, "VERSION_CONFLICT");
@@ -374,7 +376,7 @@ for (const actual of ["full-access", "auto", "unlisted"]) {
       assert.equal(f.state().reservations[0].status, "bound");
       assert.equal(f.sends.length, 1);
       assert.equal(f.sends[0].id, job.preallocatedAgentId);
-      assert.deepEqual(f.sends[0].options, { messageId: job.initialMessageId, sourceAgentId: "root", activeTurnBehavior: "queue" });
+      assert.deepEqual(f.sends[0].options, { messageId: job.initialMessageId, sourceAgentId: "root", sourceAgentServerId: job.serverId, activeTurnBehavior: "queue" });
       return;
     }
     assert.equal(result.errorCode, "LAUNCH_POLICY_DRIFT");
@@ -672,8 +674,12 @@ test("timeout and unavailable delivery evidence leave durable outcome_unknown fe
   assert.deepEqual(results.map(item => item.state), ["outcome_unknown", "outcome_unknown"]);
   assert.deepEqual(results.map(item => item.errorCode), ["AGENT_CREATE_UNKNOWN", "DELIVERY_UNKNOWN"]);
   assert.deepEqual(state().reservations.map(item => item.status), ["reserved", "bound"]);
+  const alerts = state().parentAlerts ?? [];
+  assert.deepEqual(alerts.map(alert => alert.dispatchId).sort(), [job.dispatchId, other.dispatchId].sort());
+  assert.ok(alerts.every(alert => alert.kind === "dispatch_outcome_unknown" && alert.recipientId === job.parentAgentId));
   assert.ok(probes.includes(other.preallocatedAgentId));
   assert.deepEqual(await coordinator.recover(state()), []);
+  assert.deepEqual(state().parentAlerts, alerts);
   assert.deepEqual([requests.length, sends.length], [2, 1]);
 });
 
@@ -702,6 +708,27 @@ test("cold recovery for interrupted create and send reuses observed bindings, id
   assert.deepEqual(results.map(item => item.state), ["queued", "queued"]);
   assert.equal(requests.length, 2);
   assert.deepEqual(sends.map(item => item.options.messageId), [other.initialMessageId, job.initialMessageId]);
+});
+
+test("v0.21.1 interrupted creates and provisioning are probed with a corrupt unrelated claim file", async t => {
+  const f = await fixture(t);
+  const [creating, provisioning] = await f.stage([{}, { isolation: "worktree", branchName: "topic" }]);
+  success(await f.store.saveState(f.state(), {
+    dispatchJobs: [{ ...creating, phase: "creating" }, { ...provisioning, phase: "provisioning" }],
+  }));
+  const cold = await f.restart();
+  await writeFile(join(f.directory, "0".repeat(32) + ".json"), "{");
+  await cold.service.recover(await cold.load("root"));
+  const state = f.state();
+  assert.deepEqual(state.dispatchJobs!.map(job => job.errorCode), ["AGENT_CREATE_UNKNOWN", "WORKSPACE_CREATE_UNKNOWN"]);
+  for (const [index, job] of state.dispatchJobs!.entries()) {
+    const ticket = state.reservations[index];
+    assert.equal(job.phase, "outcome_unknown");
+    assert.equal(swarmDispatchDeadline(job, ticket), now() + 10_000);
+    assert.equal(swarmDispatchDeadline({ ...job, recoveryCount: 2 }, ticket), now() + 20_000);
+    assert.equal(swarmDispatchDeadline({ ...job, recoveryCount: 3 }, ticket), null);
+  }
+  assert.deepEqual([f.requests.length, f.worktreeRequests.length, f.sends.length], [0, 0, 0]);
 });
 
 test("CAS rejects wrong generation, attempt, dispatch, phase, nonce epoch and stale launches", async t => {
@@ -867,6 +894,70 @@ test("branch conflicts release only the failed slot, and a missing queue snapsho
   assert.deepEqual(state().reservations.map(ticket => ticket.status), ["released", "reserved"]);
   assert.deepEqual(await coordinator.recover(state()), []);
   assert.deepEqual([requests.length, sends.length], [1, 0]);
+});
+
+test("a live handoff timeout in draining keeps the intent until a later queue receipt", async t => {
+  const f = await fixture(t);
+  const [job] = await f.stage();
+  f.faults.send = async () => {
+    success(await f.store.markDraining(serverId, "root"));
+    f.faults.queueUnavailable = true;
+    throw new Error("TIMEOUT");
+  };
+  const result = await f.coordinator.dispatch(job);
+  assert.equal(result.state, "outcome_unknown");
+  assert.equal(result.errorCode, "DELIVERY_UNKNOWN");
+  const inFlight = () => Object.values(f.state().deliveryState!).some(c => c.inFlightMessageId === job.initialMessageId);
+  assert.ok(inFlight());
+  await f.coordinator.recover(f.state());
+  assert.ok(inFlight());
+  f.faults.queueUnavailable = false;
+  f.queues.set(job.preallocatedAgentId, [job.initialMessageId]);
+  await f.coordinator.recover(f.state());
+  assert.equal(f.state().dispatchJobs![0].phase, "queued");
+  assert.equal(inFlight(), false);
+  assert.equal(f.sends.length, 1);
+});
+
+test("Watchdog backs off failed handoff writes even for repeated outcome_unknown probes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const [job] = await f.stage();
+  f.faults.send = async () => {
+    success(await f.store.markDraining(serverId, "root"));
+    f.faults.queueUnavailable = true;
+    throw new Error("TIMEOUT");
+  };
+  assert.equal((await f.coordinator.dispatch(job)).state, "outcome_unknown");
+  let time = now() + 60_000;
+  const runtime = new SwarmRuntimeService({
+    store: f.store, isReady: () => true, getSettings: () => DEFAULT_TEAM_SETTINGS, homeDir: f.path, now: () => time,
+  });
+  t.after(() => runtime.dispose());
+  runtime["dispatchers"].set(serverId, new SwarmDispatchCoordinator({ ...f.deps, now: () => time }));
+  runtime["observedPaseo"] = f.deps.paseo;
+  const watchdog = runtime["watchdog"];
+  const save = f.store.saveState.bind(f.store);
+  let attempts = 0;
+  f.store.saveState = async (...args: Parameters<typeof save>) => {
+    if (++attempts <= 6) return { ok: false, code: "WRITE_FAILED" };
+    return save(...args);
+  };
+  await watchdog.notifyRootActivity(JSON.stringify([serverId, "root"]));
+  for (const delay of [2000, 5000, 15000, 30000, 60000, 60000]) {
+    assert.equal(watchdog.getNextDeadlineMs(), time + delay);
+    if (attempts === 6) {
+      f.faults.queueUnavailable = false;
+      f.queues.set(job.preallocatedAgentId, [job.initialMessageId]);
+    }
+    time += delay;
+    t.mock.timers.tick(delay);
+    await runtime.flush();
+  }
+  assert.equal(attempts, 7);
+  assert.equal(f.state().dispatchJobs![0].phase, "queued");
+  assert.equal(f.sends.length, 1);
+  assert.equal(watchdog.getNextDeadlineMs(), null);
 });
 
 test("a stopped run cancels staged jobs before another host request", async t => {

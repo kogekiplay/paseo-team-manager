@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.21.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.21.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 ---
 
@@ -74,7 +74,7 @@ v0.21.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
 
 每位顶层或显式下级指挥各自作为 Root（深度 0），按 `(serverId, rootCommanderId)` 隔离任务黑板、运行代次和预留账本。Root 与其 Lead 共享本机跨 worktree 的调度容量。独立下级指挥及其子树另计。
 
-v0.21.0 在 `swarmMode.dispatchStyle` 提供默认均衡调度 `balanced` 和高扇出调度 `aggressive`。活跃阶段根据容量可信度生成指挥、Lead 和名册引导，排空阶段仅开放黑板收尾。工作区状态和提示词预览通过顶层可选 `swarmDispatchStyle` 传递风格。两种风格共用容量、授权和文件互斥规则。
+v0.21.1 沿用 `swarmMode.dispatchStyle` 的两种调度风格，即默认均衡调度 `balanced` 和高扇出调度 `aggressive`。活跃阶段根据容量可信度生成指挥、Lead 和名册引导，排空阶段仅开放黑板收尾。工作区状态和提示词预览通过顶层可选 `swarmDispatchStyle` 传递风格。两种风格共用容量、授权和文件互斥规则。
 
 `swarmMode.maxDepth` 取 `1 | 2`，缺省为 `2`。设为 `1` 时仅 Root 可派发直属成员。设为 `2` 时，Root 可给深度 1 的顶层任务标记 `allowLeadSpawn: true`。Lead 保持 `team-member` 身份，认领后按需拆分任务，同一 Lead 最多并发 8 个深度 2 的 Helper。已授权的 Lead 可通过黑板只读字段 `remainingHelperSlots` 查询剩余配额。Helper 向直接父级汇报，禁止派发深度 ≥3 的任务。发现既有越界后代时仅冻结违规分支的派发，继续计入占用与归档保护。
 
@@ -275,7 +275,7 @@ v0.20.0 注册 **28 个 RPC/订阅**（24 个请求和 4 个订阅）、**9 个 
 
 `agent.open.before` 在 Brief 检查后、登记打开状态前调用 `SwarmRuntimeService.checkOpenDispatchGate`。仅处理交互式前台新建。全局团队模式、指挥作用域的有效团队配置和 `enforceSwarmDispatchEnabled` 必须同时生效。服务端按本机父链核验顶层或独立下级指挥，`maxDepth === 2` 时沿 Lead 标记或已绑定的手动票据追溯 Root。本机父级读取失败或超过 500 ms 时补查完整宿主目录。已核实父级缺失、关闭、归档或团队禁用时放行。目录无法完整核验或紧凑票据的绑定快照无法确认时，抛出可重试的 `SWARM_DISPATCH_VERIFICATION_UNAVAILABLE`。
 
-Paseo 0.22.x 兼容参数 `relationship: { kind: "detached" }` 会剥离 `paseo.parent-agent-id`。服务端统一去除标签和元数据键名的成对外层引号，检查 `paseo-team-manager.role`、`preset`、`presetId`、`swarm-*` 及手动票据。无父级且携带成员标记时，门控与工具注入使用相同的会话元数据、工作区和目录计算有效配置。会话显式启用团队模式会将强制策略扩展到已禁用的工作区。带成员标记的请求也不能靠自行关闭会话团队模式绕过工作区已有的强制策略。
+Paseo 0.22.x 兼容参数 `relationship: { kind: "detached" }` 会剥离 `paseo.parent-agent-id`。无父级请求中，Composer 通过未加引号的规范键 `metadata["paseo-team-manager.presetId"]` 选择或清除模板时，服务端正常放行顶级指挥。强制派发生效时，服务端仍校验 `labels` 中的角色、模板和 Swarm 标记，`metadata` 中的团队键 `paseo-team-manager.role`、`preset`、加引号的 `presetId`、`swarm-*`、`swarmUnverified`，以及手动票据。门控与工具注入使用相同的会话元数据、工作区和目录计算有效配置。在已禁用的工作区中，会话显式启用团队模式且携带上述成员标记时，同样拦截未经授权的创建。带成员标记的请求也不能靠自行关闭会话团队模式绕过工作区已有的强制策略。
 
 每次 `agent.create.before` 清除无效派发字段时都写入布尔元数据 `paseo-team-manager.swarmUnverified: true`，包括设置尚未就绪或无效的情况。显式独立指挥可以选择模板。角色冲突、未验证的 Swarm 标记和清理记录均阻止指挥豁免。`agent.open.before` 在异步读取后核对设置就绪状态和快照。设置恢复或更新时，服务端在注入工具和提示词前重跑派发门控。强制策略下无票据的成员创建返回 `SWARM_PLAN_REQUIRED`，失败时仅回滚本次临时登记。
 
@@ -348,6 +348,19 @@ v0.20.1 中，空 Root 的工作区摘要读盘后直接返回。V1 详情在 Ro
 发送前将冻结正文、来源、消息 ID 和批内逐项授权纳入 512 KiB 预算裁剪并持久化。释放 Root 锁后再次查询宿主空闲状态、队列及桌面 QA 保护，检查通过才调用 `send`。本地拦截时回滚预占速率额度并延后，实际失败和结果未知的发送仍按发送者、接收者和进展代次计入窗口。恢复时先查宿主队列，已受理项按冻结元数据恢复未读定向请求序号。重试前逐项核实发送者绑定、原因和 `peerWake` 权限，重新检查容量准入后按同一 ID 和载荷重试。原授权失效或载荷缺失且队列持续不可读时，最多重查三次后显式记录 `DELIVERY_UNKNOWN`，释放该项并保留其他收件人的进度。派发进入 `queued` 或 `started` 后才可接收自动通知。归档保护覆盖合并窗口和直派途中预分配的会话。`peer_wake` 只推进 `eventSeq`，同一修订号也经 `team.swarm_updates` 通知面板与仪表盘。
 
 `SwarmWatchdogScheduler` 在全部 Root 间复用一个最早截止定时器，整合预留、直派阶段租约、Watchdog 与 Stall。直派各阶段期限分别为新自动工作树预备 300 秒（`stagedDeadlineMs` 受初始票据约束，旧快照与继承任务预备 90 秒）、创建工作区 300 秒、工作区就绪 30 秒、创建成员 90 秒、绑定后投递 30 秒，创建总计至多 480 秒。Stall 在业务进展静默 180 秒后实时复查当前 Root 的已验证成员及队列，优先采用宿主实态更新缓存中的 `running` 和 `nextTurnPending`。忙碌、权限等待、后台工作、挂起队列、在途创建或发送、桌面 QA 持锁或排队均阻止提醒。暂时豁免到期后每 30 秒重检，桌面 QA 释放时立即重算。每条已投递的定向请求分别记录序号，连续读到该序号后解除优先级。依次选择最早收到未读定向请求的成员、就绪且已绑定但未认领的 Worker、已认领或进行中且无阻塞的空闲 Worker、应汇总已完成 Helper 的 Lead、需要审批或处理失败、补派及集成的 Root。无安全人选或缺少合法消息来源时仅写入脱敏 UI 事件。每周期最多 3 次，有效业务进展重置计数。进入 `draining` 时同事务清理未发送的普通通知与退避，保留在途回执。已有发送可按原冻结 ID 提交成功或失败回执。读板和 `complete_run` 在锁外对首条消息及冻结 Doorbell 项做一次有界队列核对，匹配则确认，缺少证据则记录 `DELIVERY_UNKNOWN` 并结束重试。创建和重发均要求 `active`。进入 `draining`、完成、重置或销毁时立即清理相应代次的内存队列与定时器。
+
+**v0.21.1 父级告警与故障恢复**
+
+- **宿主机目录扫描**。Swarm 默认排除已归档会话，保留后台会话。调用者、归属链祖先或桌面 QA 持锁及排队会话缺失时，通过 `ref.refresh()` 按 ID 回查并核实宿主身份。
+- **工作树复用守卫**。宿主可能先设置 `archivedAt` 再关闭会话。接管工作树前，扫描仍未关闭的归档会话，按物理目录核对跨工作区的写入者、活跃回合与待办。另按目标工作区核查归档会话的队列，覆盖已关闭会话。其他工作区已关闭的归档会话不占用扫描额度，避免超过 2,000 条历史记录时截断核查。
+- **回合异常**。对仍有待办的绑定，`turn.after` 的 `failed`、`canceled` 以及带错误输出的 `completed` 都会暂停该成员的自动唤醒并通知父级。取消和静默失败分别按 `turn_canceled`、`turn_error_output` 记录。`detectSwarmTurnErrorOutput` 有界读取当前回合的时间线尾部，核验宿主、成员与回合后检查最后一条助手消息。独立错误段落 `request failed (code 503)` 归为 `upstream_5xx`，普通讨论或代码示例中的 503 不触发告警。探测只返回检测结果与错误枚举，原文留在宿主。
+- **退出与兄弟任务收敛**。`computeSwarmEndedAlerts` 在释放票据前根据当前运行、代次、任务尝试和派发绑定识别未提交退出（`agent_exited_unsubmitted`），覆盖已绑定但尚未认领的成员。计算 `settledSiblings` 时排除退出者，检查同一父任务下是否还有已绑定且可继续执行的兄弟任务。Lead 退出且仍有未完成子任务时，合并上报 `lead_exited_with_children`，由 Root 接手。
+- **收件人与唤醒权限**。活跃运行中，Helper 优先通知直属 Lead，Lead 不可达或已暂停时回退至可接收的 Root。关闭 `peerWake` 后，`doorbell` 自动派发成员的关键父级告警仍可投递，普通提及、依赖就绪和完成汇总受开关控制。Stall 选中 Root 时允许发送给自身，避免收发双方相同导致停滞提醒被抑制。
+- **目录失效与容量推迟**。提供商目录失效时触发刷新，再按最新目录复核容量。`capacityDeferrals` 按投递键保存首次推迟时间、原因和下次重试时间。持续受限时升级为 `capacity_starved` 告警，记录升级状态以避免反复提醒。
+- **持久化与冷启动恢复**。Root 私有快照通过 `parentAlerts` 保存告警摘要、收件人、消息 ID 与投递状态，最多保留 256 条记录。冷重启后恢复待处理记录，对结果未知的发送先用原消息 ID 核对宿主队列，再决定是否重试。裁剪时将已结算或已抑制且无待处理冻结计数的告警压缩为 `parentAlertDedupKeys` 中的去重摘要。
+- **溢出分桶**。仅合并唤醒权限相同的告警。队列满载且无法合并时，`parentAlertOverflows` 按 `(recipientId, peerWakeRequired)` 累计条数，合计最多 256 桶。每个收件人可同时拥有豁免桶（显式 `false`）和受控桶（`true` 或旧行缺省）。关闭 `peerWake` 时，受控桶回填后仍须等待开关开启。512 KiB 私有预算裁剪保留非空溢出表和未结算告警，仍超限时返回 `SNAPSHOT_TOO_LARGE`。
+- **冻结计数**。首次冻结单行脱敏正文 `frozenText`（最多 1200 字节）与收发身份时，用 `frozenOverflowCount` 持久化已写入正文的条数，后续溢出另计入 `overflowCount`。仅在确认消息入队时消费冻结计数。若 `markAgentRead` 在入队前结算原告警，或确认未送达，须将冻结计数还原到待补发条数。仍带冻结计数的记录即使已标记为 `settled` 或 `suppressed`，也按未结算处理。
+- **通知压缩与权限**。`pendingNotifications` 的定向项与 `criticalAlerts` 均可记录 `peerWakeRequired`。关闭 `peerWake` 后，仅通过父级身份校验且显式标记为 `false` 的关键阻塞告警可获得豁免。旧记录缺省时仍检查开关。定向项压缩为 `needsResync` 范围后无法直接识别收件人，裁剪时保留尚无游标的容量延后记录，延续原 `firstDeferredAtMs`。
 
 **Brief 确认门禁**
 
@@ -543,11 +556,18 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
 
-从 v0.21.0 离线回滚到 v0.20 时，先停宿主并成套备份。使用 `server/swarm-snapshot-compat.ts` 的 `preflightSwarmRootV021ToV020` 逐个检查已解析快照。私有状态超过 128 KiB、`wakeAttempts` 超过 32 条、含 `stagedDeadlineMs` 或任一计划回执、摘要超过 12 个任务均会阻断降级。冻结中的投递、未结算派发作业和未过期预留分别返回 `UNSETTLED_DELIVERY`、`UNSETTLED_DISPATCH`、`UNSETTLED_RESERVATION`。检查失败时在新版本结算并等待快照退役，或恢复配套旧备份。全部通过后用 `shared/settings.ts` 的 `downgradeTeamSettingsV021ToV020` 离线移除 `swarmMode.dispatchStyle`，校验并替换设置，版本仍为 9。
+从 v0.21.1 离线回滚到 v0.20 时，先停宿主并成套备份。使用 `server/swarm-snapshot-compat.ts` 的 `preflightSwarmRootV021ToV020` 逐个检查已解析快照。私有状态超过 128 KiB、`wakeAttempts` 超过 32 条、含 `stagedDeadlineMs` 或任一计划回执、摘要超过 12 个任务均会阻断降级。冻结中的投递、未结算派发作业和未过期预留分别返回 `UNSETTLED_DELIVERY`、`UNSETTLED_DISPATCH`、`UNSETTLED_RESERVATION`。
+
+v0.21.1 新增两项预检。
+
+- `UNSETTLED_PARENT_ALERTS` 表示仍有未结算父级告警、未消费的 `frozenOverflowCount` 或非空的 `parentAlertOverflows`。
+- `V0211_PRIVATE_FIELDS` 覆盖 4 个私有扩展数组 `parentAlerts`、`parentAlertOverflows`、`parentAlertDedupKeys`、`capacityDeferrals`，以及待送通知或关键告警中显式保存的 `peerWakeRequired`。写入时在计算私有预算前逐项省略这 4 个数组中的空数组。已存的空数组（包括 `parentAlertOverflows: []`）和结算后保留的去重摘要仍会阻断回滚。
+
+检查失败时在 v0.21.1 结算并等待快照退役后复检，或恢复配套旧备份。全部通过后用 `shared/settings.ts` 的 `downgradeTeamSettingsV021ToV020` 离线移除 `swarmMode.dispatchStyle`，校验并替换设置，版本仍为 9。
 
 从 v0.20.0 离线回滚到 v0.19.x 时，停止宿主并成套备份设置与 Swarm 数据。在 v0.20.0 中对裸设置或 `{ version: 9, values }` 副本调用 `shared/settings.ts` 导出的 `downgradeTeamSettingsV020ToV019`。函数幂等地移除 `swarmMode.enforceSwarmDispatch`，保留版本 9、激活窗口、`autoDispatch`、`peerWake` 与 `fixedExpiresAt`。校验后离线替换设置，沿用已有 v1 运行快照启动目标版本。恢复时还原原版本和配套备份。
 
-从 v0.19.x 离线回滚到 v0.18.x 前，先在新版中结清所有派发、待送通知、手动绑定、退回工作树和运行。停止宿主，成套备份设置、`swarm-v1/` 与同级完整性目录 `swarm-v1.claims-v1/`。使用新版 `downgradeTeamSettingsV019ToV018` 投影裸设置或 v9 envelope，移除 `autoDispatch`、`peerWake`、`fixedExpiresAt` 并保留当前窗口的时间戳。按文件执行 `downgradeSwarmRootV019ToV018`，仅允许 `completed`，遇到 `draining`、活跃运行、结果未知或未结算记录时保留原始文件，按 `issues` 回新版处理。验证通过的投影保留 v1、原事件序号和已冻结接收者，移除私有扩展以及消息和事件中的 `toTaskId`，将 `blocker` 转为 `finding`，淘汰至最后一条 `peer_wake`。所有快照通过旧版严格 Schema 后离线整体替换并启动目标版本。需恢复时停机还原原版本和整套备份。
+从 v0.19.x 离线回滚到 v0.18.x 前，先在新版中结清所有派发、待送通知、手动绑定、退回工作树和运行。停止宿主，成套备份设置、`swarm-v1/` 与同级完整性目录 `swarm-v1.claims-v1/`。使用新版 `downgradeTeamSettingsV019ToV018` 投影裸设置或 v9 envelope，移除 `autoDispatch`、`peerWake`、`fixedExpiresAt` 并保留当前窗口的时间戳。按文件执行 `downgradeSwarmRootV019ToV018`，仅允许 `completed`。新版快照仍有待处理的父级告警、未消费的冻结计数或非空的 `parentAlertOverflows` 时返回 `PENDING_PARENT_ALERTS`。遇到此项、`draining`、活跃运行、结果未知或其他未结算记录时保留原始文件，按 `issues` 回写入该快照的版本处理。验证通过的投影保留 v1、原事件序号和已冻结接收者，移除私有扩展以及消息和事件中的 `toTaskId`，将 `blocker` 转为 `finding`，淘汰至最后一条 `peer_wake`。所有快照通过旧版严格 Schema 后离线整体替换并启动目标版本。需恢复时停机还原原版本和整套备份。
 
 从 v0.17.0 离线回滚到 v0.16.x 时，如有 Swarm 运行，先由 Root 用 `complete_run` 结束。停止宿主并备份后，按 README 在 v0.17.0 代码目录对设置值或 `{ version: 9, values }` 运行 `shared/swarm-mode.ts` 中的 `downgradeTeamSettingsV017ToV016`。核对结果只移除了 `swarmMode.maxDepth`，保留版本 9、激活窗口和提供商设置，再离线恢复投影并启动目标版本。
 

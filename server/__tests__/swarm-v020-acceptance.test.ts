@@ -31,14 +31,14 @@ async function fixture(t: TestContext, {
   withHistory = false, invalidSettings = false, workspaceEnabled = true, backendAutoAccept = false,
 } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "swarm-v020-"));
-  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const [preset, ...otherPresets] = DEFAULT_TEAM_SETTINGS.presets;
   const settings = parseTeamSettings({
     ...DEFAULT_TEAM_SETTINGS, allowCommanderSessionRename: true, autoArchiveStaleSubagents: false,
     workspaceOverrides: workspaceEnabled ? {} : { [scope.workspaceId]: { enabled: false } },
     presets: [{ ...preset, members: preset.members.map(member => ({
       ...member, provider: "codex", model: "main", modeId: "", thinkingOptionId: "", additionalModels: [],
       features: backendAutoAccept && member.roleId === "backend" ? { auto_accept: true } : {},
-    })) }],
+    })) }, ...otherPresets],
     swarmMode: buildSwarmModeTogglePatch(undefined, true, {
       durationHours: null, concurrencyMode: "target", targetConcurrency: 8, maxDepth: 2,
     }),
@@ -1054,6 +1054,33 @@ for (const disabled of ["create_agent", "send_agent_prompt", "another_tool"]) {
   });
 }
 
+test("a late SDK downgrade issues a full five-minute manual ticket with the persisted deadline", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = await fixture(t);
+  const reads = t.mock.method(SwarmRuntimeService.prototype, "getWorkspaceBoardSnapshot");
+  await f.detail();
+  const runtime = reads.mock.calls[0].this as SwarmRuntimeService;
+  const snapshot = () => runtime.getRootRunSnapshot("local", f.root.id)!;
+  const coordinator = runtime["dispatcher"](f.context.paseo, "local");
+  const dispatchAll = coordinator.dispatchAll.bind(coordinator);
+  t.mock.method(coordinator, "dispatchAll", async (...args: Parameters<typeof dispatchAll>) => {
+    const [staged] = snapshot().reservations;
+    assert.equal(staged.autoDispatch, true);
+    assert.equal(staged.expiresAtMs, now + 90_000);
+    now += 1_000;
+    const controls = t.mock.method(f.context.paseo.providers, "listControls", async () => { throw new Error("unverified"); });
+    const outcomes = await dispatchAll(...args);
+    controls.mock.restore();
+    return outcomes;
+  });
+  const plan = await f.plan([task("downgrade")], true);
+  assert.equal(plan.dispatches.length, 1);
+  assert.ok(plan.dispatches[0].createAgentParams.labels[SWARM_TICKET_LABEL_KEY]);
+  assert.equal(plan.dispatches[0].expiresAtMs, now + 300_000);
+  assert.equal(snapshot().reservations[0].expiresAtMs, plan.dispatches[0].expiresAtMs);
+});
+
 for (const failure of ["cancel", "cancel-during-write", "revoke", "lower-mode", "lower-mode-during-write"] as const) {
   test("a mixed plan releases an unpublished SDK fallback on " + failure + " and replays the settled ledger", async t => {
     const f = await fixture(t);
@@ -1123,7 +1150,9 @@ test("default enforcement rejects a bare or role-tagged create without recording
   const f = await fixture(t);
   const bare = f.agent("bare");
   f.rows.set(bare.id, bare);
-  for (const child of [bare, f.agent("tagged", "root", { [LABEL_KEYS.role]: "backend", [LABEL_KEYS.preset]: "default" })]) {
+  const withPreset = f.agent("child-with-preset", f.root.id);
+  withPreset.metadata = { [METADATA_KEYS.presetId]: "default-fullstack" };
+  for (const child of [bare, withPreset, f.agent("tagged", "root", { [LABEL_KEYS.role]: "backend", [LABEL_KEYS.preset]: "default" })]) {
     await assert.rejects(f.open(child), (error: unknown) => error instanceof SwarmPlanRequiredError &&
       error.code === "SWARM_PLAN_REQUIRED" && error.message.includes("team_swarm_plan"));
   }
@@ -1220,17 +1249,46 @@ test("repeated settings changes exhaust the dispatch checks without applying a s
   assert.equal((await f.session(row.id)).capabilities, null);
 });
 
+for (const workspaceEnabled of [true, false]) {
+  test("Composer opens top-level Commanders with the chosen team mode, workspace enabled = " + workspaceEnabled, async t => {
+    const f = await fixture(t, { workspaceEnabled });
+    for (const [id, metadata, enabled, presetId] of [
+      ["modeling", { [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: "default-3d-modeling" }, true, "default-3d-modeling"],
+      ["preset-only", { [METADATA_KEYS.presetId]: "default-fullstack" }, workspaceEnabled, "default-fullstack"],
+      ["off", { [METADATA_KEYS.teamEnabled]: false, [METADATA_KEYS.presetId]: null }, false, "default-fullstack"],
+      ["auto", { [METADATA_KEYS.teamEnabled]: null, [METADATA_KEYS.presetId]: null }, workspaceEnabled, "default-fullstack"],
+    ] as const) {
+      const row = f.agent(id, null);
+      const request = { config: { cwd: row.cwd, provider: row.provider }, workspaceId: row.workspaceId, metadata };
+      const created = await f.hook("agent.create.before", { request }) as PluginHookRequests["agent.create.before"] | undefined;
+      row.metadata = created?.metadata ?? metadata;
+      f.rows.set(id, row);
+      const opened = await f.open(row);
+      assert.equal(opened?.tools.some(tool => tool.name === "team_swarm_plan") ?? false, enabled, id);
+      assert.partialDeepStrictEqual(await f.session(id), {
+        sessionKind: "root-commander", isCommander: true, parentAgentId: null,
+        activePresetId: presetId, effectiveEnabled: enabled,
+      }, id);
+    }
+  });
+}
+
 test("parentless interactive team markers cannot acquire top-level Commander rights", async t => {
   const f = await fixture(t);
   const role = f.agent("detached-role", null, { [LABEL_KEYS.role]: "backend" });
-  const metadata = f.agent("detached-metadata", null);
-  metadata.metadata = { "paseo-team-manager.swarm-custom": "marked" };
-  const preset = f.agent("detached-preset", null);
-  preset.metadata = { "paseo-team-manager.presetId": "default-fullstack" };
-  const forged = f.agent("detached-ticket", null, { [SWARM_TICKET_LABEL_KEY]: "Z".repeat(22) });
-  const digest = f.agent("detached-digest", null);
-  digest.metadata = { [SWARM_LAUNCH_DIGEST_KEY]: "invalid" };
-  for (const row of [role, metadata, preset, forged, digest]) {
+  const marked = (id: string, metadata: Open["metadata"]) => ({ ...f.agent(id, null), metadata });
+  for (const row of [
+    role,
+    f.agent("preset-label", null, { [LABEL_KEYS.preset]: "default-fullstack" }),
+    f.agent("preset-id-label", null, { [METADATA_KEYS.presetId]: "default-fullstack" }),
+    f.agent("detached-ticket", null, { [SWARM_TICKET_LABEL_KEY]: "Z".repeat(22) }),
+    marked("role-id", { [METADATA_KEYS.roleId]: "backend" }),
+    marked("role", { [LABEL_KEYS.role]: "backend" }),
+    marked("preset", { [LABEL_KEYS.preset]: "default-fullstack" }),
+    marked("quoted-preset-id", { "'paseo-team-manager.presetId'": "default-fullstack" }),
+    marked("detached-metadata", { "paseo-team-manager.swarm-custom": "marked" }),
+    marked("detached-digest", { [SWARM_LAUNCH_DIGEST_KEY]: "invalid" }),
+  ]) {
     f.rows.set(row.id, row);
     await assert.rejects(f.open(row), SwarmPlanRequiredError);
     assert.equal((await f.session(row.id)).capabilities, null);
@@ -1265,10 +1323,10 @@ test("declaring a Commander cannot hide stripped or unverified dispatch fields",
   }
 });
 
-test("the dispatch gate honors a detached session enabling its preset in a disabled workspace", async t => {
+test("a detached role is still gated when its session opts in to a disabled workspace", async t => {
   const f = await fixture(t, { workspaceEnabled: false });
   assert.equal(f.commander, undefined);
-  const row = f.agent("session-enabled", null);
+  const row = f.agent("session-enabled", null, { [LABEL_KEYS.role]: "backend" });
   row.metadata = { [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: "default-fullstack" };
   f.rows.set(row.id, row);
   await assert.rejects(f.open(row), SwarmPlanRequiredError);
@@ -1338,20 +1396,35 @@ test("recovery after the first dispatch check revalidates stripped metadata befo
   assert.equal((await f.session(row.id)).capabilities, null);
 });
 
-test("a policy change during Commander roster lookup rolls back the provisional open", async t => {
-  const f = await fixture(t);
-  f.configure({ enforceSwarmDispatch: false });
-  const row = f.agent("changed-during-lookup", null);
-  row.metadata = { [METADATA_KEYS.presetId]: "default-fullstack" };
-  f.rows.set(row.id, row);
-  const agents = f.context.paseo.agents;
-  const list = agents.list.bind(agents);
-  t.mock.method(agents, "list", (options: Parameters<typeof list>[0]) => {
-    f.configure({ enforceSwarmDispatch: true });
-    return list(options);
-  }, { times: 1 });
-  await assert.rejects(f.open(row), SwarmPlanRequiredError);
-  assert.equal((await f.session(row.id)).capabilities, null);
+for (const detached of [true, false]) {
+  test("enabling enforcement during Commander roster lookup rechecks preset labels, detached = " + detached, async t => {
+    const f = await fixture(t);
+    f.configure({ enforceSwarmDispatch: false });
+    const row = f.agent("changed-during-lookup", null, detached ? { [LABEL_KEYS.preset]: "default-fullstack" } : {});
+    row.metadata = { [METADATA_KEYS.presetId]: "default-fullstack" };
+    f.rows.set(row.id, row);
+    const agents = f.context.paseo.agents;
+    const list = agents.list.bind(agents);
+    const lookup = t.mock.method(agents, "list", (options: Parameters<typeof list>[0]) => {
+      f.configure({ enforceSwarmDispatch: true });
+      return list(options);
+    }, { times: 1 });
+    if (detached) {
+      await assert.rejects(f.open(row), SwarmPlanRequiredError);
+      assert.equal((await f.session(row.id)).capabilities, null);
+    } else {
+      assert.ok((await f.open(row))?.tools.some(tool => tool.name === "team_swarm_plan"));
+      assert.ok((await f.session(row.id)).capabilities);
+    }
+    assert.ok(lookup.mock.callCount() > 0);
+  });
+}
+
+test("launch rejections accept only fixed reason codes at runtime", () => {
+  for (const reason of [undefined, "constructor", "__proto__", "/private/workspace", "TICKET_NOT_FOUND\nsecret"]) {
+    const error = new SwarmLaunchRejected(reason as ConstructorParameters<typeof SwarmLaunchRejected>[0]);
+    assert.equal(error.message, "SWARM_LAUNCH_MISMATCH");
+  }
 });
 
 test("manual plan tickets bind once, reject forged and expired creates, and enforce Lead dispatch", async t => {
@@ -1363,25 +1436,37 @@ test("manual plan tickets bind once, reject forged and expired creates, and enfo
   const [lead, late] = plan.dispatches;
   const token = lead.createAgentParams.labels[SWARM_TICKET_LABEL_KEY];
   assert.ok(token);
+  assert.equal(lead.expiresAtMs, now + 300_000);
+  const rejected = (reason: string) => (error: unknown) => {
+    assert.ok(error instanceof SwarmLaunchRejected);
+    assert.ok(error.message.startsWith("SWARM_LAUNCH_MISMATCH: " + reason + " "));
+    for (const value of [token, f.root.cwd, lead.dispatchId, late.dispatchId, "Z".repeat(22), "/private/workspace"]) {
+      assert.equal(error.message.includes(value), false);
+    }
+    if (reason === "RESERVATION_EXPIRED") assert.match(error.message, /新的 operationId.*team_swarm_plan.*勿重试旧工单/);
+    return true;
+  };
   const forged = f.agent("forged", "root", { [SWARM_TICKET_LABEL_KEY]: "Z".repeat(22) });
   f.rows.set(forged.id, forged);
-  await assert.rejects(f.open(forged), SwarmLaunchRejected);
+  await assert.rejects(f.open(forged), rejected("TICKET_NOT_FOUND"));
   assert.equal((await f.session(forged.id)).capabilities, null);
   f.rows.delete(forged.id);
   const worker = f.agent("worker", "root", { [SWARM_TICKET_LABEL_KEY]: token });
+  await assert.rejects(f.open({ ...worker, workspaceId: "/private/workspace" }), rejected("TARGET_MISMATCH"));
+  now += 120_000;
   const opened = await f.open(worker);
   assert.ok(opened?.tools.some(tool => tool.name === "team_swarm_board"));
   f.rows.set(worker.id, worker);
   await f.hook("agent.create.after", { agent: worker });
-  await assert.rejects(f.open(f.agent("copy", "root", lead.createAgentParams.labels)), SwarmLaunchRejected);
-  await assert.rejects(f.open(worker), SwarmLaunchRejected);
+  await assert.rejects(f.open(f.agent("copy", "root", lead.createAgentParams.labels)), rejected("TICKET_ALREADY_USED"));
+  await assert.rejects(f.open(worker), rejected("TICKET_ALREADY_USED"));
   assert.ok((await f.open(worker, "resume"))?.tools.some(tool => tool.name === "team_swarm_board"));
   await assert.rejects(f.open(f.agent("child", worker.id)), SwarmPlanRequiredError);
   const detail = await f.detail();
   assert.deepEqual(detail.dashboard?.members.map(row => row.agentId), [f.root.id, worker.id]);
   assert.equal(JSON.stringify(detail).includes(token), false);
   now = late.expiresAtMs + 1;
-  await assert.rejects(f.open(f.agent("expired", "root", late.createAgentParams.labels)), SwarmLaunchRejected);
+  await assert.rejects(f.open(f.agent("expired", "root", late.createAgentParams.labels)), rejected("RESERVATION_EXPIRED"));
 });
 
 test("auto dispatch deduplicates adjacent role labels in agents.create and preserves the board title", async t => {

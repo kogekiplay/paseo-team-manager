@@ -742,6 +742,69 @@ test("restoreState CAS restores a draining binding and the exact cold reconcilia
   assert.deepEqual(await new SwarmStore({ directory, now }).ensureLoaded(server, root), restored);
 });
 
+test("Root overflow events count only additions across freezing and unconfirmed returns", async t => {
+  const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
+  t.after(() => store.dispose());
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const alert = {
+    digest: "a".repeat(64), kind: "turn_failed", taskId: "api", sourceAgentId: "worker", recipientId: root,
+    deliveryOwner: "doorbell", progressEpoch: nowMs, status: "pending", messageId: "initial",
+    retryCount: 0, createdAtMs: nowMs, updatedAtMs: nowMs,
+  } as const;
+  const events = (state: SwarmRootRuntimeState) => state.journal?.events
+    .filter(event => event.summary === "PARENT_ALERT_OVERFLOW")
+    .map(event => [event.targetAgentId, event.count]);
+  const freeze = (state: SwarmRootRuntimeState, count: number) => store.saveState(state, {
+    parentAlerts: [{ ...alert, status: "frozen", frozenRecipientId: root, frozenSourceAgentId: "worker",
+      frozenText: "PARENT_ALERT_OVERFLOW +" + count, frozenOverflowCount: count }],
+    parentAlertOverflows: [],
+  });
+  const restore = (state: SwarmRootRuntimeState, count: number) => store.saveState(state, {
+    parentAlerts: [], parentAlertOverflows: [{ recipientId: root, peerWakeRequired: false, count, updatedAtMs: nowMs }],
+  });
+
+  const pending = success(await store.saveState(initial, { parentAlerts: [{ ...alert, overflowCount: 3 }] }));
+  assert.deepEqual(events(pending), [[root, 3]]);
+  const frozen = success(await freeze(pending, 3));
+  assert.deepEqual(events(frozen), [[root, 3]]);
+  const returned = success(await restore(frozen, 3));
+  assert.deepEqual(events(returned), [[root, 3]]);
+  const refrozen = success(await freeze(returned, 4));
+  assert.deepEqual(events(refrozen), [[root, 3], [root, 1]]);
+  const added = success(await restore(refrozen, 6));
+  assert.deepEqual(events(added), [[root, 3], [root, 1], [root, 2]]);
+});
+
+test("overflow additions remain exact beside a saturated bucket and simultaneous consumption", async t => {
+  const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
+  t.after(() => store.dispose());
+  let state = success(await store.getOrCreateRun(server, root, generation));
+  const row = (recipientId: string, count: number) => ({ recipientId, count, updatedAtMs: nowMs });
+  const counts = () => state.journal!.events.filter(event => event.summary === "PARENT_ALERT_OVERFLOW").map(event => event.count);
+  const saturated = row(root, Number.MAX_SAFE_INTEGER);
+  state = success(await store.saveState(state, { parentAlertOverflows: [saturated] }));
+  for (const count of [1, 2, 3]) {
+    state = success(await store.saveState(state, { parentAlertOverflows: [saturated, row("lead", count)] }));
+  }
+  assert.deepEqual(counts(), [Number.MAX_SAFE_INTEGER, 1, 1, 1]);
+  state = success(await store.saveState(state, { parentAlertOverflows: [row("lead", 6)] }));
+  state = success(await store.saveState(state, { parentAlertOverflows: [row("another", 1)] }));
+  assert.deepEqual(counts().slice(-2), [3, 1]);
+});
+
+test("consuming six while adding a new overflow emits exactly one addition", async t => {
+  const store = new SwarmStore({ directory: await temporaryDirectory(t), now });
+  t.after(() => store.dispose());
+  const state = success(await store.getOrCreateRun(server, root, generation));
+  const prior = success(await store.saveState(state, {
+    parentAlertOverflows: [{ recipientId: root, count: 6, updatedAtMs: nowMs }],
+  }));
+  const next = success(await store.saveState(prior, {
+    parentAlertOverflows: [{ recipientId: root, peerWakeRequired: false, count: 1, updatedAtMs: nowMs }],
+  }));
+  assert.deepEqual(next.journal!.events.filter(e => e.summary === "PARENT_ALERT_OVERFLOW").map(e => e.count), [6, 1]);
+});
+
 test("private state, blocker, wake and journal survive one atomic save and cold reload without leaking to subscribers", async t => {
   const directory = await temporaryDirectory(t);
   const store = new SwarmStore({ directory, now });

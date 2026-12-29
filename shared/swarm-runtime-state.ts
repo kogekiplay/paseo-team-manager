@@ -12,6 +12,9 @@ export const MAX_SWARM_RUNTIME_PRIVATE_BYTES = 512 * 1024;
 export const SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES = 384 * 1024;
 export const MAX_SWARM_WAKE_ATTEMPTS = 64;
 export const MAX_SWARM_PERMISSION_IDS = 256;
+export const MAX_SWARM_PARENT_ALERTS = 256;
+export const MAX_SWARM_PARENT_ALERT_DEDUP_KEYS = 512;
+export const MAX_SWARM_CAPACITY_DEFERRALS = 256;
 const count = z.int().nonnegative();
 const positive = z.int().positive();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -120,7 +123,7 @@ const escalation = z.enum(["TASK_BLOCKED", "TASK_FAILED"]);
 // parent becomes idle. Retain only the original route and task event identity.
 const criticalAlert = z.strictObject({
   kind: escalation, senderAgentId: id, recipientAgentId: id, deliveryKey,
-  ...attemptFields, eventSeq: positive, revision: count,
+  ...attemptFields, eventSeq: positive, revision: count, peerWakeRequired: z.boolean().optional(),
 }).refine(alert => {
   if (!deliveryKey.safeParse(alert.deliveryKey).success) return false;
   const parts = JSON.parse(alert.deliveryKey);
@@ -129,7 +132,7 @@ const criticalAlert = z.strictObject({
 
 const notification = z.strictObject({
   ...range, deliveryKey, wakeReason: SwarmWakeReasonSchema, actorAgentId: id.optional(),
-  escalation: escalation.optional(),
+  escalation: escalation.optional(), peerWakeRequired: z.boolean().optional(),
   taskId: id.optional(), attempt: positive.optional(), needsResync: z.literal(false).optional(),
 }).refine(item => item.attempt === undefined || !!item.taskId);
 const resync = z.strictObject({ ...range, needsResync: z.literal(true) });
@@ -157,8 +160,77 @@ export type SwarmPermissionDelivery = z.infer<typeof permissionDelivery>;
 const permissionChanges = z.array(permissionDelivery).max(MAX_SWARM_PERMISSION_IDS)
   .refine(items => new Set(items.map(item => item.digest)).size === items.length);
 
+export const SwarmParentAlertKindSchema = z.enum([
+  "turn_failed", "turn_error_output", "turn_canceled", "turn_lost", "task_failed",
+  "agent_exited_unsubmitted", "lead_exited_with_children", "dispatch_failed", "dispatch_outcome_unknown",
+  "reservation_timeout", "task_stalled", "capacity_starved", "orphan_task",
+]);
+export type SwarmParentAlertKind = z.infer<typeof SwarmParentAlertKindSchema>;
+
+export const SwarmParentAlertRecordSchema = z.strictObject({
+  digest, kind: SwarmParentAlertKindSchema, taskId: id, attempt: positive.optional(),
+  dispatchId: id.optional(), roleId: id.optional(), sourceAgentId: id, selfSourceAllowed: z.literal(true).optional(),
+  recipientId: id, escalatedToRoot: z.literal(true).optional(), progressEpoch: count,
+  deliveryOwner: SwarmDeliveryOwnerSchema.extract(["doorbell", "native"]),
+  peerWakeRequired: z.boolean().optional(),
+  status: z.enum(["pending", "frozen", "queued", "outcome_unknown", "deferred", "settled", "suppressed"]),
+  messageId: id,
+  frozenText: z.string().min(1).refine(text => swarmUtf8ByteLength(text) <= 1200 && isSafeSwarmPublicText(text)).optional(),
+  frozenRecipientId: id.optional(), frozenSourceAgentId: id.optional(),
+  // Legacy frozen records may already have been sent despite the missing marker.
+  sendAttempted: z.literal(true).optional(),
+  retryCount: count, nextRetryAtMs: count.optional(), receiptProbes: count.max(3).optional(),
+  createdAtMs: count, updatedAtMs: count, lastErrorCode: z.string().max(80).regex(/^[A-Z0-9_]+$/).optional(),
+  overflowCount: positive.optional(),
+  // Already in frozenText. Consume on confirmed enqueue or restore to overflowCount on non-delivery.
+  frozenOverflowCount: positive.optional(),
+  coalescedKinds: z.array(SwarmParentAlertKindSchema).max(8)
+    .refine(kinds => new Set(kinds).size === kinds.length).optional(),
+}).refine(alert => {
+  // Legacy payloads predate overflow summaries. Keep new summaries on one line even with Unicode separators.
+  if ((alert.overflowCount || alert.frozenOverflowCount) && alert.frozenText && /[\u2028\u2029]/u.test(alert.frozenText)) return false;
+  if (!alert.selfSourceAllowed && (alert.sourceAgentId === alert.recipientId ||
+      (alert.frozenSourceAgentId && alert.frozenSourceAgentId === alert.frozenRecipientId))) return false;
+  if (alert.status === "frozen" || alert.status === "queued" || alert.status === "outcome_unknown") {
+    return !!alert.frozenText && !!alert.frozenRecipientId && !!alert.frozenSourceAgentId;
+  }
+  return true;
+});
+export type SwarmParentAlertRecord = z.infer<typeof SwarmParentAlertRecordSchema>;
+
+export function isSwarmParentAlertUnsettled(alert: SwarmParentAlertRecord): boolean {
+  // A read can settle the original alert before its frozen summary reaches the queue.
+  return alert.frozenOverflowCount !== undefined || (alert.status !== "settled" && alert.status !== "suppressed");
+}
+
+export const SwarmParentAlertOverflowSchema = z.strictObject({
+  recipientId: id, peerWakeRequired: z.boolean().optional(), count: positive, updatedAtMs: count,
+});
+export type SwarmParentAlertOverflow = z.infer<typeof SwarmParentAlertOverflowSchema>;
+
+// Legacy overflow rows have no proof of exemption. They share the gated bucket.
+export function swarmParentAlertOverflowKey(row: Pick<SwarmParentAlertOverflow, "recipientId" | "peerWakeRequired">) {
+  return JSON.stringify([row.recipientId, row.peerWakeRequired === false ? "exempt" : "gated"]);
+}
+
+export const SwarmCapacityDeferralSchema = z.strictObject({
+  deliveryKey,
+  reason: z.enum(["catalog_stale", "total_cap", "role_cap", "helper_cap", "provider_unavailable", "settings_disabled", "unknown"]),
+  firstDeferredAtMs: count, lastCheckedAtMs: count, nextRetryAtMs: count, escalated: z.literal(true).optional(),
+});
+export type SwarmCapacityDeferral = z.infer<typeof SwarmCapacityDeferralSchema>;
+
 // All extensions remain absent on legacy snapshots.
 export const swarmRuntimePrivateFields = {
+  parentAlerts: z.array(SwarmParentAlertRecordSchema).max(MAX_SWARM_PARENT_ALERTS)
+    .refine(items => new Set(items.map(item => item.digest)).size === items.length).optional(),
+  // A full frozen outbox may have no record addressed to this recipient.
+  parentAlertOverflows: z.array(SwarmParentAlertOverflowSchema).max(MAX_SWARM_PARENT_ALERTS)
+    .refine(items => new Set(items.map(swarmParentAlertOverflowKey)).size === items.length).optional(),
+  parentAlertDedupKeys: z.array(digest).max(MAX_SWARM_PARENT_ALERT_DEDUP_KEYS)
+    .refine(keys => new Set(keys).size === keys.length).optional(),
+  capacityDeferrals: z.array(SwarmCapacityDeferralSchema).max(MAX_SWARM_CAPACITY_DEFERRALS)
+    .refine(items => new Set(items.map(item => item.deliveryKey)).size === items.length).optional(),
   permissionDeliveries: permissionChanges.optional(),
   criticalAlerts: z.array(criticalAlert).max(512).optional(),
   failureKeys: z.array(digest).optional(),
@@ -182,6 +254,10 @@ const bytes = (state: unknown) => swarmUtf8ByteLength(JSON.stringify(state));
 export const SwarmRuntimePrivateStateSchema = privateState.refine(state => bytes(state) <= MAX_SWARM_RUNTIME_PRIVATE_BYTES);
 export type SwarmRuntimePrivateState = z.infer<typeof SwarmRuntimePrivateStateSchema>;
 
+export const SWARM_V0211_PRIVATE_ARRAYS = [
+  "parentAlerts", "parentAlertOverflows", "parentAlertDedupKeys", "capacityDeferrals",
+] as const;
+
 // The resync range belongs to the Root. Recovery must re-evaluate visibility and
 // the two independent per-recipient cursors before producing any new delivery.
 export function pruneSwarmRuntimePrivateState(
@@ -190,6 +266,10 @@ export function pruneSwarmRuntimePrivateState(
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid private state budget");
   const budget = Math.min(maxBytes, MAX_SWARM_RUNTIME_PRIVATE_BYTES);
   const next = privateState.parse(state);
+  // Clear the extension itself when the last entry retires. Older readers reject even an empty array.
+  for (const key of SWARM_V0211_PRIVATE_ARRAYS) {
+    if (!next[key]?.length) delete next[key];
+  }
   if (next.criticalAlerts) {
     next.criticalAlerts = next.criticalAlerts.filter(alert => {
       const cursor = next.deliveryState?.[alert.deliveryKey];
@@ -197,6 +277,32 @@ export function pruneSwarmRuntimePrivateState(
     });
   }
   if (bytes(next) <= budget) return next;
+  if (next.parentAlerts) {
+    // Refresh each retired digest at the tail so a full cache keeps the newly compacted records.
+    const keys = new Set(next.parentAlertDedupKeys);
+    next.parentAlerts = next.parentAlerts.filter(alert => {
+      if (isSwarmParentAlertUnsettled(alert)) return true;
+      keys.delete(alert.digest);
+      keys.add(alert.digest);
+      return false;
+    });
+    if (!next.parentAlerts.length) delete next.parentAlerts;
+    if (keys.size) next.parentAlertDedupKeys = [...keys].slice(-MAX_SWARM_PARENT_ALERT_DEDUP_KEYS);
+    if (bytes(next) <= budget) return next;
+  }
+  const needsResync = next.pendingNotifications?.some(item => item.needsResync);
+  if (next.capacityDeferrals) {
+    // A range loses the addresses of queued recipients, including those still awaiting a first cursor.
+    const queued = new Set(next.pendingNotifications?.flatMap(item => item.needsResync ? [] : [item.deliveryKey]));
+    for (const alert of next.criticalAlerts ?? []) queued.add(alert.deliveryKey);
+    next.capacityDeferrals = next.capacityDeferrals.filter(item => {
+      const cursor = next.deliveryState?.[item.deliveryKey];
+      if (cursor) return cursor.pausedReason !== "closed" || !!cursor.inFlightMessageId;
+      return needsResync || queued.has(item.deliveryKey);
+    });
+    if (!next.capacityDeferrals.length) delete next.capacityDeferrals;
+    if (bytes(next) <= budget) return next;
+  }
   // Never evict outstanding approvals or unconfirmed withdrawals to make room.
   if (next.pendingNotifications) {
     next.pendingNotifications = next.pendingNotifications.filter(item => {
@@ -208,7 +314,7 @@ export function pruneSwarmRuntimePrivateState(
     if (bytes(next) <= budget) return next;
   }
   const pending = next.pendingNotifications ?? [];
-  if (next.deliveryState && !pending.some(item => item.needsResync)) {
+  if (next.deliveryState && !needsResync) {
     const active = new Set(pending.flatMap(item => item.needsResync ? [] : [item.deliveryKey]));
     for (const alert of next.criticalAlerts ?? []) active.add(alert.deliveryKey);
     for (const [key, cursor] of Object.entries(next.deliveryState)) {

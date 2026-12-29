@@ -5,6 +5,7 @@ import type { SwarmDispatchJob } from "./swarm-runtime-state.ts";
 import { parseSwarmAgentMarkers } from "./swarm-scope.ts";
 
 export const DEFAULT_SWARM_RESERVATION_TTL_MS = 90_000;
+export const DEFAULT_SWARM_MANUAL_RESERVATION_TTL_MS = 300_000;
 export const DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS = 300_000;
 export const DEFAULT_SWARM_CONSUMED_RECOVERY_GRACE_MS = 15_000;
 

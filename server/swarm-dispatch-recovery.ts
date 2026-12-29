@@ -19,6 +19,11 @@ export function swarmDispatchDeadline(
   job: SwarmDispatchJob, ticket: SwarmReservation, leases: SwarmDispatchLeases = SWARM_DISPATCH_LEASES,
 ): number | null {
   const phase = job.phase;
+  if (phase === "outcome_unknown") {
+    // An unresolved receipt retains capacity even when automatic probing ends.
+    if (job.recoveryCount >= 3) return null;
+    return job.phaseUpdatedAtMs + leases.probe * (2 ** job.recoveryCount);
+  }
   if (phase === "bound") return job.phaseUpdatedAtMs + leases.queueing;
   if (phase !== "staged" && phase !== "provisioning" && phase !== "workspace_ready" && phase !== "creating") return null;
   const deadline = phase === "staged" && job.stagedDeadlineMs !== undefined

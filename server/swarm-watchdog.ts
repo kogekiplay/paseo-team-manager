@@ -3,6 +3,9 @@ import type { SwarmWatchdogSummary } from "../shared/swarm-watchdog.ts";
 const MAX_DELAY_MS = 2_147_483_647;
 const EXPIRY_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 
+/** A failed transition can precede creation of its first durable deadline. */
+export class SwarmWatchdogRetry extends Error {}
+
 type TimerHandle = number | { unref?(): void };
 
 export interface SwarmWatchdogSchedulerOptions {
@@ -46,7 +49,7 @@ async function deliver(listener: Listener, event: SwarmWatchdogUpdateEvent) {
   }
 }
 
-/** One timer across roots. Settings changes can call clearAll() to stop scheduling immediately. */
+/** One timer across roots, with independent retry state per Root. */
 export class SwarmWatchdogScheduler {
   private readonly options: SwarmWatchdogSchedulerOptions;
   private readonly now: () => number;
@@ -71,6 +74,12 @@ export class SwarmWatchdogScheduler {
 
   getNextDeadlineMs(): number | null {
     return this.enabled() ? this.timer?.deadlineMs ?? null : null;
+  }
+
+  hasScheduledWork(rootKey: string): boolean {
+    const root = this.roots.get(rootKey);
+    // A due deadline belongs to the Root until the timer hands it off to drain().
+    return !!root && (!!root.pending || root.deadlineMs !== null);
   }
 
   getSummary(rootKey: string): SwarmWatchdogSummary | null {
@@ -136,12 +145,15 @@ export class SwarmWatchdogScheduler {
       let summary: SwarmWatchdogSummary | null;
       try {
         summary = await this.options.evaluateRoot(rootKey, nowMs);
-      } catch {
+      } catch (error) {
         if (this.roots.get(rootKey) !== root || !this.enabled()) return;
-        // Only a failed expiry transition can rearm a consumed deadline.
-        const expiry = this.options.expiresAtMs?.(rootKey);
-        if (expiry != null && expiry <= this.now()) {
-          root.deadlineMs = this.now() + EXPIRY_RETRY_DELAYS_MS[root.expiryRetries];
+        const deadlines = [this.options.expiresAtMs?.(rootKey), this.options.runtimeDeadlineMs?.(rootKey)]
+          .filter((at): at is number => at != null && Number.isFinite(at));
+        if (error instanceof SwarmWatchdogRetry) deadlines.push(0);
+        if (deadlines.length) {
+          const now = this.now();
+          const retry = now + EXPIRY_RETRY_DELAYS_MS[root.expiryRetries];
+          root.deadlineMs = Math.min(...deadlines.map(at => at <= now ? retry : at));
           root.expiryRetries = Math.min(root.expiryRetries + 1, EXPIRY_RETRY_DELAYS_MS.length - 1);
           this.reschedule();
         }
@@ -151,10 +163,14 @@ export class SwarmWatchdogScheduler {
 
       root.expiryRetries = 0;
       root.summary = summary;
-      const expiry = summary && this.options.expiresAtMs?.(rootKey);
-      const runtime = summary && this.options.runtimeDeadlineMs?.(rootKey);
-      const deadlines = [summary?.nextDeadlineMs, expiry, runtime].filter((value): value is number =>
-        value != null && Number.isFinite(value) && value > nowMs);
+      // Cold Roots can own both expiry and receipt deadlines without a live summary.
+      // Revisit work still due after a slow evaluation without spinning on a busy sender.
+      const now = this.now();
+      const deadlines = [this.options.expiresAtMs?.(rootKey), this.options.runtimeDeadlineMs?.(rootKey)]
+        .filter((at): at is number => at != null && Number.isFinite(at))
+        .map(at => at <= now ? now + EXPIRY_RETRY_DELAYS_MS[0] : at);
+      const next = summary?.nextDeadlineMs;
+      if (next != null && Number.isFinite(next) && next > nowMs) deadlines.push(next);
       root.deadlineMs = deadlines.length ? Math.min(...deadlines) : null;
       this.reschedule();
       if (summary) this.publish(rootKey, root, summary);

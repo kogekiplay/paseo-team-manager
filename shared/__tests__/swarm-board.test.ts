@@ -9,6 +9,11 @@ import { testV019Acceptance } from "./swarm-v019-acceptance.test.ts";
 import { testProjectTeam } from "./project-team.test.ts";
 import { testTeamPlanning } from "./team-planning.test.ts";
 import { expandSwarmPlanInput } from "../swarm-plan.ts";
+import type { SwarmReservation } from "../swarm-capacity.ts";
+import {
+  computeSwarmEndedAlerts, computeSwarmWakeRoutes, isSwarmWakeEnabled, type SwarmWakeInput,
+} from "../swarm-routing.ts";
+import type { SwarmRunMember } from "../swarm-scope.ts";
 import {
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, parseSwarmBoardSnapshot, postSwarmMessage,
   readSwarmBoardView, registerSwarmTasks, resolveSwarmItem, sanitizeSwarmText, serializeSwarmBoardSnapshot,
@@ -60,6 +65,170 @@ function running(board = register()) {
   const claimed = success(claimSwarmTask(board, claim)).board;
   return success(updateSwarmTask(claimed, start)).board;
 }
+
+function boundContext(board: SwarmBoard, deliveryOwner: SwarmReservation["deliveryOwner"] = "doorbell") {
+  const reservations: SwarmReservation[] = [];
+  const members: SwarmRunMember[] = [{ ...commander, roleKind: "commander", parentAgentId: null, status: "idle" }];
+  for (const [index, task] of board.tasks.entries()) {
+    const { taskId, roleId, attempt } = task;
+    const agentId = task.ownerAgentId ?? "w" + (index + 1);
+    const parentAgentId = board.tasks.find(item => item.taskId === task.parentTaskId)?.ownerAgentId ?? commander.agentId;
+    const binding = { ...scope, taskId, roleId, parentAgentId, dispatchId: "dispatch-" + taskId, workspaceId: "ws" };
+    reservations.push({ ...binding, taskAttempt: attempt, status: "bound", boundAgentId: agentId, deliveryOwner,
+      depth: task.parentTaskId ? 2 : 1, targetProvider: "codex", isReuse: false, createdAtMs: 1, updatedAtMs: 2, expiresAtMs: 10 });
+    members.push({ ...binding, agentId, attempt, bound: true, status: "idle", provider: "codex",
+      roleKind: task.parentTaskId ? "helper" : task.allowLeadSpawn ? "lead" : "worker" });
+  }
+  return { board, reservations, members, actorAgentId: worker.agentId, swarmActive: true, peerWakeEnabled: false };
+}
+
+function wakeResult(input: SwarmWakeInput) {
+  const result = computeSwarmWakeRoutes(input);
+  assert.ok(result.ok);
+  return result;
+}
+
+test("turn outcomes pause and alert exactly once while clean completions flush and stale outcomes do nothing", () => {
+  const board = running();
+  const turn = { ...boundContext(board), action: "turn.after", turnId: "turn", currentTurnId: "turn" } as const;
+  const keys = new Set<string>();
+  for (const [outcome, summary, reason] of [
+    ["failed", "TASK_FAILED", "turn_failed"], ["canceled", "TURN_CANCELED", "user_canceled"],
+    ["completed", "TURN_ERROR_OUTPUT", "turn_failed"],
+  ] as const) {
+    const input = { ...turn, outcome, errorOutputDetected: true };
+    const result = wakeResult(input);
+    assert.deepEqual(result.pause, { agentId: worker.agentId, reason });
+    assert.equal(result.flushAgentId, undefined);
+    assert.equal(result.routes.length, 1);
+    const [route] = result.routes;
+    assert.partialDeepStrictEqual(route, {
+      targetAgentId: commander.agentId, taskId: "T1", attempt: 1, peerWakeRequired: false, wakeReason: "blocker", summary,
+    });
+    assert.ok(route.deduplicationKey);
+    keys.add(route.deduplicationKey);
+    assert.deepEqual(wakeResult(input), result);
+    for (const patch of [{ replayed: true }, { deduplicated: true }, { currentTurnId: "later" }]) {
+      assert.deepEqual(wakeResult({ ...input, ...patch }), { ok: true, routes: [], toAgentIds: [] });
+    }
+    for (const patch of [
+      { swarmActive: false }, { pausedAgentIds: new Set([commander.agentId]) }, boundContext(board, "native"),
+      boundContext(success(updateSwarmTask(board, done)).board),
+    ]) assert.deepEqual(wakeResult({ ...input, ...patch }).routes, []);
+  }
+  assert.equal(keys.size, 3);
+  const clean = wakeResult({ ...turn, outcome: "completed", errorOutputDetected: false });
+  assert.deepEqual(clean, { ok: true, routes: [], toAgentIds: [], flushAgentId: worker.agentId });
+  const native = wakeResult({ ...turn, ...boundContext(board, "native"), outcome: "canceled", peerWakeEnabled: true });
+  assert.equal(native.routes[0].peerWakeRequired, true);
+});
+
+test("peerWake gates ordinary completion, dependency, contract and mention routes", () => {
+  const previousBoard = running();
+  const finished = { action: "update", previousBoard, taskId: "T1",
+    ...boundContext(success(updateSwarmTask(previousBoard, done)).board) } as const;
+  const before = running(register([spec(), spec("T2", { dependsOn: ["T1"] })]));
+  const dependency = { ...finished, previousBoard: before, ...boundContext(success(updateSwarmTask(before, done)).board) };
+  const mention = { ...boundContext(before), action: "post", messageKind: "mention", toTaskId: "T2" } as const;
+  const contract = { ...boundContext(before), action: "post", messageKind: "contract", contractKey: "api",
+    contractVersion: 1, breaking: true } as const;
+  for (const [input, reason] of [
+    [finished, "completion"], [dependency, "dependency"], [mention, "mention"], [contract, "contract"],
+  ] as const) {
+    assert.deepEqual(wakeResult(input).routes, []);
+    const enabled = wakeResult({ ...input, peerWakeEnabled: true });
+    assert.deepEqual(enabled.routes.map(route => [route.wakeReason, route.peerWakeRequired]), [[reason, true]]);
+  }
+  const failed = success(updateSwarmTask(previousBoard, { ...done, status: "failed" })).board;
+  assert.partialDeepStrictEqual(wakeResult({ ...finished, ...boundContext(failed) }).routes[0], {
+    wakeReason: "blocker", peerWakeRequired: false, summary: "TASK_FAILED",
+  });
+});
+
+test("only an explicitly exempt parent blocker survives disabling peerWake", () => {
+  const lead = running(register([spec("T1", { allowLeadSpawn: true }), spec("T2", { parentTaskId: "T1" })]));
+  const board = success(claimSwarmTask(lead, { ...claim, actor: other, taskId: "T2", nowMs: 5 })).board;
+  const post = {
+    ...boundContext(board), actorAgentId: other.agentId, action: "post", messageKind: "blocker",
+    toAgentId: commander.agentId, body: "needs review",
+  } as const;
+  const [parent, addressed] = wakeResult({ ...post, peerWakeEnabled: true }).routes;
+  assert.partialDeepStrictEqual(parent, { targetAgentId: worker.agentId, wakeReason: "blocker", peerWakeRequired: false });
+  assert.partialDeepStrictEqual(addressed, { targetAgentId: commander.agentId, wakeReason: "blocker", peerWakeRequired: true });
+  assert.deepEqual(wakeResult(post).routes, [parent]);
+  assert.equal(isSwarmWakeEnabled(false, parent.wakeReason, parent.peerWakeRequired), true);
+  assert.equal(isSwarmWakeEnabled(false, addressed.wakeReason, addressed.peerWakeRequired), false);
+  assert.equal(isSwarmWakeEnabled(false, "blocker"), false);
+  assert.equal(isSwarmWakeEnabled(true, "blocker"), true);
+  assert.equal(isSwarmWakeEnabled(false, "mention", false), false);
+});
+
+test("ended workers use the pre-release binding even before claim or after the host row disappears", () => {
+  const pending = register();
+  const claimed = success(claimSwarmTask(pending, claim)).board;
+  const active = success(updateSwarmTask(claimed, start)).board;
+  const blocked = success(updateSwarmTask(active, { ...done, status: "blocked", blocker: "help" })).board;
+  for (const board of [pending, claimed, active, blocked]) {
+    const context = boundContext(board);
+    const [root] = context.members;
+    const ended = { ...context, members: [root] };
+    const before = structuredClone(ended);
+    const alerts = computeSwarmEndedAlerts(ended);
+    assert.deepEqual(ended, before);
+    assert.deepEqual(computeSwarmEndedAlerts(context), alerts);
+    assert.equal(alerts.length, 1);
+    assert.partialDeepStrictEqual(alerts[0], {
+      kind: "agent_exited_unsubmitted", taskId: "T1", attempt: 1, dispatchId: "dispatch-T1",
+      sourceAgentId: worker.agentId, targetAgentId: root.agentId, peerWakeRequired: false, settledSiblings: true,
+    });
+    for (const action of ["close", "archive", "agent.ended"] as const) {
+      const result = wakeResult({ ...ended, action });
+      assert.equal(result.cancelAgentId, worker.agentId);
+      assert.deepEqual(result.routes, alerts);
+    }
+  }
+  const context = boundContext(active);
+  for (const patch of [
+    { status: "released" as const }, { runId: "previous" }, { generation: 2 }, { taskAttempt: 2 },
+    { boundAgentId: "other" }, { parentAgentId: "unrelated" }, { roleId: "qa" },
+  ]) assert.deepEqual(computeSwarmEndedAlerts({ ...context, reservations: [{ ...context.reservations[0], ...patch }] }), []);
+  for (const status of ["done", "failed"] as const) {
+    const submitted = success(updateSwarmTask(active, { ...done, status })).board;
+    assert.deepEqual(computeSwarmEndedAlerts(boundContext(submitted)), []);
+  }
+  for (const status of ["draining", "completed"] as const) {
+    assert.deepEqual(computeSwarmEndedAlerts({ ...context, board: { ...active, status } }), []);
+  }
+});
+
+test("the last exiting sibling wakes its direct Lead or falls back to Root, and a Lead reports unfinished children", () => {
+  const board = running(register([spec("T1", { allowLeadSpawn: true }),
+    spec("T2", { parentTaskId: "T1" }), spec("T3", { parentTaskId: "T1" })]));
+  const actorAgentId = "w3";
+  const live = { ...boundContext(board), actorAgentId };
+  assert.equal(computeSwarmEndedAlerts(live)[0].settledSiblings, false);
+  const claimed = success(claimSwarmTask(board, { ...claim, taskId: "T2", actor: other, nowMs: 5 })).board;
+  const active = success(updateSwarmTask(claimed, { ...start, taskId: "T2", actor: other, nowMs: 6 })).board;
+  const finished = success(updateSwarmTask(active, { ...done, taskId: "T2", actor: other, nowMs: 7 })).board;
+  const context = boundContext(finished);
+  const ended = { ...context, actorAgentId };
+  assert.partialDeepStrictEqual(computeSwarmEndedAlerts(ended)[0], {
+    targetAgentId: worker.agentId, settledSiblings: true, taskId: "T3", peerWakeRequired: false,
+  });
+  for (const patch of [
+    { pausedAgentIds: new Set([worker.agentId]) },
+    { members: ended.members.filter(member => member.agentId !== worker.agentId) },
+  ]) assert.partialDeepStrictEqual(computeSwarmEndedAlerts({ ...ended, ...patch })[0], {
+    targetAgentId: commander.agentId, escalatedToRoot: true,
+  });
+  assert.deepEqual(computeSwarmEndedAlerts({ ...ended, pausedAgentIds: new Set([worker.agentId, commander.agentId]) }), []);
+  const lead = computeSwarmEndedAlerts(context);
+  assert.equal(lead.length, 1);
+  assert.partialDeepStrictEqual(lead[0], {
+    kind: "lead_exited_with_children", coalescedKinds: ["agent_exited_unsubmitted"],
+    taskId: "T1", activeChildTaskIds: ["T3"], targetAgentId: commander.agentId,
+  });
+});
 
 function resolve(board: SwarmBoard, resolution: SwarmResolution, actor = commander) {
   return resolveSwarmItem(board, {

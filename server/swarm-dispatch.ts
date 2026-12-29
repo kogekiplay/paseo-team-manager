@@ -27,6 +27,7 @@ import { boundedRead } from "./swarm-scope.ts";
 import type { SwarmRootPatch, SwarmRootRuntimeState, SwarmStore } from "./swarm-store.ts";
 import { provisionSwarmWorktree, verifyExistingSwarmWorkspace, type VerifiedSwarmWorkspace } from "./swarm-workspace.ts";
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
+import { stageSwarmParentAlert, type SwarmDoorbellPatch } from "./swarm-doorbell.ts";
 
 export const SWARM_LAUNCH_DIGEST_KEY = PLUGIN_ID + ".swarm-launch-config-digest";
 export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 8, perHost: 16 });
@@ -100,6 +101,20 @@ function needsHostProbe(job: SwarmDispatchJob, state: SwarmRootRuntimeState | nu
   if (workspacePending(job) || state?.board.status === "draining") return true;
   if (job.phase === "bound") return state?.deliveryState?.[deliveryKey(job)]?.inFlightMessageId === job.initialMessageId;
   return job.phase === "outcome_unknown" && !!job.targetWorkspaceId;
+}
+
+export function swarmDispatchRecoveryDeadline(
+  state: SwarmRootRuntimeState, job: SwarmDispatchJob, ticket: SwarmReservation,
+  leases: SwarmDispatchLeases = SWARM_DISPATCH_LEASES,
+) {
+  const deadline = swarmDispatchDeadline(job, ticket, leases);
+  // A draining handoff cannot be replayed. Keep checking its exact queued ID
+  // at the queueing interval after the normal recovery probes are exhausted.
+  if (deadline === null && state.board.status === "draining" && job.phase === "outcome_unknown" &&
+      ticket.status === "bound" && state.deliveryState?.[deliveryKey(job)]?.inFlightMessageId === job.initialMessageId) {
+    return job.phaseUpdatedAtMs + leases.queueing;
+  }
+  return deadline;
 }
 
 function digest(value: string) {
@@ -191,11 +206,26 @@ export function swarmDispatchResult(job: SwarmDispatchJob): SwarmDispatchResultI
   };
 }
 
+export function stageSwarmDispatchAlert(
+  state: Pick<SwarmRootRuntimeState, "board" | "reservations" | "parentAlerts" | "parentAlertOverflows" | "parentAlertDedupKeys">,
+  patch: Pick<SwarmDoorbellPatch, "parentAlerts" | "parentAlertOverflows" | "parentAlertDedupKeys">, job: SwarmDispatchJob,
+) {
+  if (job.deliveryOwner !== "doorbell" || (job.phase !== "failed" && job.phase !== "outcome_unknown") ||
+      job.errorCode === "PARENT_CLOSED") return;
+  const ticket = state.reservations.find(ticket => ticket.dispatchId === job.dispatchId);
+  return stageSwarmParentAlert(state, patch, {
+    ticket: ticket ?? { ...job, taskAttempt: job.attempt },
+    kind: job.phase === "failed" ? "dispatch_failed" : "dispatch_outcome_unknown",
+  }, job.phaseUpdatedAtMs);
+}
+
 type Current = NonNullable<ReturnType<typeof currentSwarmDispatch>>;
 type Handle = ReturnType<HostPaseoApi["agents"]["ref"]>;
 type Phase = SwarmDispatchJob["phase"];
 type Change = Partial<Pick<SwarmDispatchJob, "targetWorkspaceId" | "branchName" | "configDigest" | "errorCode" | "completedWorkspaceId">>;
 class DispatchFailure extends Error {}
+
+const persistenceErrors = new Set(["WRITE_FAILED", "SNAPSHOT_TOO_LARGE", "INVALID_SNAPSHOT", "SNAPSHOT_CORRUPTED"]);
 
 interface HeldSlot {
   root: string;
@@ -459,6 +489,21 @@ export class SwarmDispatchCoordinator {
     this.receipts.add(receipt);
   }
 
+  private async unresolved(state: SwarmRootRuntimeState, job: SwarmDispatchJob, ticket: SwarmReservation) {
+    const deadline = swarmDispatchRecoveryDeadline(state, job, ticket, this.leases);
+    if (job.phase !== "outcome_unknown" || deadline === null || this.now() < deadline) return swarmDispatchResult(job);
+    const next = await this.transition(job, "outcome_unknown", { errorCode: job.errorCode }, { recovery: true });
+    return swarmDispatchResult(next);
+  }
+
+  private settleDrainingHandoff(job: SwarmDispatchJob, unavailable: boolean, refused = false) {
+    if (unavailable && !refused) {
+      return this.transition(job, "outcome_unknown", { errorCode: "DELIVERY_UNKNOWN" }, { recovery: true });
+    }
+    return this.transition(job, "failed", { errorCode: refused ? "SEND_REJECTED" : "DELIVERY_UNKNOWN" },
+      { recovery: true, clearIntent: true });
+  }
+
   /** Probe existing side effects only. Never cross into prepare, create or send from this path. */
   private async settleExisting(job: SwarmDispatchJob, signal: AbortSignal) {
     const { state, ticket, task } = this.current(job);
@@ -473,8 +518,11 @@ export class SwarmDispatchCoordinator {
         return swarmDispatchResult(await this.transition(job, "cancelled", { ...receipt, errorCode: "WORKSPACE_RECOVERED" },
           { recovery: true, release: true }));
       }
-      return swarmDispatchResult(job.phase === "provisioning"
-        ? await this.transition(job, "outcome_unknown", { errorCode: "WORKSPACE_CREATE_UNKNOWN" }, { recovery: true }) : job);
+      if (job.phase === "provisioning") {
+        return swarmDispatchResult(await this.transition(job, "outcome_unknown",
+          { errorCode: "WORKSPACE_CREATE_UNKNOWN" }, { recovery: true }));
+      }
+      return this.unresolved(state, job, ticket);
     }
     const intent = state.deliveryState?.[deliveryKey(job)]?.inFlightMessageId;
     if (draining && job.phase === "queued") {
@@ -500,8 +548,8 @@ export class SwarmDispatchCoordinator {
         return swarmDispatchResult(await this.transition(job, phase, {}, { recovery: true, clearIntent: true }));
       }
       if (draining) {
-        return swarmDispatchResult(await this.transition(job, "failed", { errorCode: "DELIVERY_UNKNOWN" },
-          { recovery: true, clearIntent: true }));
+        if (probe.status === "unknown" && job.phase === "outcome_unknown") return this.unresolved(state, job, ticket);
+        return swarmDispatchResult(await this.settleDrainingHandoff(job, probe.status === "unknown"));
       }
       if (job.phase === "bound") {
         return swarmDispatchResult(await this.transition(job, "outcome_unknown", { errorCode: "DELIVERY_UNKNOWN" }, { recovery: true }));
@@ -510,7 +558,11 @@ export class SwarmDispatchCoordinator {
     if (verified && !intent && (draining || probe.agent.archivedAt || probe.agent.status === "closed")) {
       return swarmDispatchResult(await this.transition(job, "cancelled", {}, { recovery: true, release: true }));
     }
-    return swarmDispatchResult(job);
+    if (job.phase === "creating") {
+      return swarmDispatchResult(await this.transition(job, "outcome_unknown",
+        { errorCode: "AGENT_CREATE_UNKNOWN" }, { recovery: true }));
+    }
+    return this.unresolved(state, job, ticket);
   }
 
   constructor(deps: SwarmDispatchDependencies) {
@@ -545,7 +597,13 @@ export class SwarmDispatchCoordinator {
     const execute = async () => {
       const snapshot = this.deps.store.getState(job.serverId, job.rootCommanderId);
       if (needsHostProbe(job, snapshot)) return this.settleExisting(job, controller.signal);
-      const held = await this.recoverSlots(job.serverId);
+      const held = await this.recoverSlots(job.serverId).catch(error => {
+        // An unrelated corrupt claim blocks admission, but an interrupted
+        // creation can still be inspected without creating or sending.
+        if (job.phase === "creating") return null;
+        throw error;
+      });
+      if (!held) return this.settleExisting(job, controller.signal);
       return withSlot(job, controller.signal, held, () => this.execute(job, controller.signal));
     };
     const promise = execute()
@@ -568,6 +626,15 @@ export class SwarmDispatchCoordinator {
     return Promise.all(jobs.map(job => this.dispatch(job, signal)));
   }
 
+  private async recoverBatch(jobs: readonly SwarmDispatchJob[], signal?: AbortSignal) {
+    const results = await this.dispatchAll(jobs, signal);
+    // Direct dispatch reports per-job errors. Recovery must fail before filtering
+    // repeated outcome_unknown results so Watchdog retains its write retry count.
+    const failed = results.find(item => item.errorCode && persistenceErrors.has(item.errorCode));
+    if (failed) throw new DispatchFailure(failed.errorCode);
+    return results;
+  }
+
   /** Call after authoritative Root reconciliation, and again on dependency or claim edges. */
   async recover(state: SwarmRootRuntimeState, signal?: AbortSignal) {
     // Probe uncertain receipts before admitting new work. A confirmed queue
@@ -575,7 +642,7 @@ export class SwarmDispatchCoordinator {
     const probes = state.dispatchJobs?.filter(job => needsHostProbe(job, state) &&
       !(state.board.status === "draining" && this.isDispatching(job)) &&
       !["failed", "cancelled", "manual", "started"].includes(job.phase)) ?? [];
-    const settled = (await this.dispatchAll(probes, signal))
+    const settled = (await this.recoverBatch(probes, signal))
       .filter((result, index) => result.state !== "outcome_unknown" || probes[index].phase !== "outcome_unknown");
     if (state.board.status !== "active") return settled;
     const jobs = state.dispatchJobs?.filter(job => {
@@ -586,7 +653,7 @@ export class SwarmDispatchCoordinator {
         task.ownerAgentId === job.preallocatedAgentId && task.attempt === job.attempt);
       return true;
     });
-    return [...settled, ...await this.dispatchAll(jobs ?? [], signal)];
+    return [...settled, ...await this.recoverBatch(jobs ?? [], signal)];
   }
 
   async dispose() {
@@ -692,6 +759,7 @@ export class SwarmDispatchCoordinator {
           expiresAtMs: nowMs + this.leases.total };
       }
       if (updated !== ticket) patch.reservations = state.reservations.map(item => item === ticket ? updated : item);
+      stageSwarmDispatchAlert(state, patch, next);
       if (options.intent || options.clearIntent) {
         const key = deliveryKey(job);
         const head = state.journal?.seq ?? 0;
@@ -1073,7 +1141,7 @@ export class SwarmDispatchCoordinator {
     }
     try {
       await boundedRead(() => trackCall(signal, handle.send(text, {
-        sourceAgentId: job.parentAgentId, activeTurnBehavior: "queue", messageId: job.initialMessageId,
+        sourceAgentId: job.parentAgentId, sourceAgentServerId: job.serverId, activeTurnBehavior: "queue", messageId: job.initialMessageId,
       })), signal, this.leases.queueing);
     } catch (error) {
       if (signal.aborted) throw new DispatchFailure("CANCELLED");
@@ -1082,8 +1150,7 @@ export class SwarmDispatchCoordinator {
       const { state } = this.current(receipt);
       if (probe.status !== "found" || !probe.queued) {
         if (state.board.status === "draining") {
-          return this.transition(receipt, "failed", { errorCode: swarmSendRefused(error) ? "SEND_REJECTED" : "DELIVERY_UNKNOWN" },
-            { recovery: true, clearIntent: true });
+          return this.settleDrainingHandoff(receipt, probe.status === "unknown", swarmSendRefused(error));
         }
         if (swarmSendRefused(error)) {
           const missing = probe.status === "missing";
@@ -1132,7 +1199,7 @@ export class SwarmDispatchCoordinator {
     } catch (error) {
       if (signal.aborted) throw error;
       const code = error instanceof DispatchFailure ? error.message : "DISPATCH_UNAVAILABLE";
-      if (["VERSION_CONFLICT", "WRITE_FAILED", "SNAPSHOT_TOO_LARGE", "NOT_RECONCILED"].includes(code)) throw error;
+      if (persistenceErrors.has(code) || code === "VERSION_CONFLICT" || code === "NOT_RECONCILED") throw error;
       const current = store.getState(expected.serverId, expected.rootCommanderId);
       const job = this.active.get(this.key(expected))?.lastCommitted;
       if (!job || !currentSwarmDispatch(current, job)) throw error;

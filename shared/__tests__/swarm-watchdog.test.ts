@@ -4,7 +4,7 @@ import { reconcileSwarmReservations, type SwarmReservation } from "../swarm-capa
 import {
   SWARM_WATCHDOG_THRESHOLDS_MS, SwarmBottleneckReasonSchema, SwarmWarningKindSchema,
   SwarmWarningSeveritySchema, SwarmWatchdogSummarySchema, SwarmWatchdogWarningSchema,
-  evaluateSwarmWatchdog, type SwarmWatchdogInput, type SwarmWatchdogTask,
+  evaluateSwarmWatchdog, nextSwarmWatchdogDeadlineMs, type SwarmWatchdogInput, type SwarmWatchdogTask,
 } from "../swarm-watchdog.ts";
 
 const capacity = { totalAvailableSlots: 1, overSubscribedBy: 0 };
@@ -19,6 +19,7 @@ function evaluate(overrides: Partial<SwarmWatchdogInput> = {}) {
   const input = { nowMs: 1_200_000, tasks: [], agents: [], reservations: [], capacity, ...overrides };
   const before = structuredClone(input);
   const result = evaluateSwarmWatchdog(input);
+  assert.equal(nextSwarmWatchdogDeadlineMs(input), result.nextDeadlineMs);
   assert.deepEqual(input, before);
   assert.deepEqual(SwarmWatchdogSummarySchema.parse(result), result);
   return result;
@@ -110,7 +111,8 @@ test("reservation expiry and watchdog evaluation commute at the actual lease dea
       assert.deepEqual(evaluate({ ...input, reservations, nowMs: 100 }).warnings.map(w => w.dispatchId), ["retry"]);
     }
     const bound = { ...retry, status: "bound", boundAgentId: "worker" } as const;
-    assert.deepEqual(evaluate({ ...input, reservations: [bound, previous] }).warnings, []);
+    const worker = { ...lead, agentId: "worker", updatedAtMs: 50 };
+    assert.deepEqual(evaluate({ ...input, agents: [worker], reservations: [bound, previous] }).warnings, []);
     for (const tasks of [
       [], [{ ...reserved, ownerAgentId: "worker" }], [{ ...reserved, status: "done" as const }],
       [{ ...reserved, attempt: 2 }], [{ ...reserved, status: "claimed" as const }],
@@ -155,15 +157,106 @@ test("idle Lead waiting for a live Helper gets an explanation and only the Helpe
   });
 });
 
-test("a permission wait protects the owner while the first-start deadline still tracks an unstarted claim", () => {
-  const run = (nowMs: number) => evaluate({
+test("permission waits suppress first-start reminders until the owner can act again", () => {
+  const run = (nowMs: number, pendingPermissionsCount = 1) => evaluate({
     nowMs, tasks: [{ ...claimed, ownerAgentId: "lead" }],
-    agents: [{ ...lead, status: "idle", pendingPermissionsCount: 1 }],
+    agents: [{ ...lead, status: "idle", pendingPermissionsCount }],
   });
-  assert.equal(run(179_999).nextDeadlineMs, 180_000);
+  assert.equal(run(179_999).nextDeadlineMs, null);
   const result = run(180_000);
-  assert.deepEqual(result.warnings.map(item => item.kind), ["claimed_not_started", "awaiting_permission"]);
+  assert.deepEqual(result.warnings.map(item => item.kind), ["awaiting_permission"]);
   assert.partialDeepStrictEqual(result, { recommendedAction: "resolve_permission", nextDeadlineMs: null });
+  assert.deepEqual(run(180_000, 0).warnings.map(item => item.kind), ["claimed_not_started"]);
+});
+
+test("busy or newly progressing siblings never reset another task's claim, reservation or progress deadline", () => {
+  const run = (nowMs: number) => evaluate({
+    nowMs, reservations: [reservation],
+    tasks: [
+      { ...active, taskId: "busy", ownerAgentId: "busy", lastProgressAtMs: nowMs, updatedAtMs: nowMs },
+      { ...active, lastProgressAtMs: 10_000, updatedAtMs: nowMs },
+      { ...claimed, claimedAtMs: 30_000, updatedAtMs: nowMs, ownerAgentId: "new" },
+      reserved,
+    ],
+    agents: ["busy", "lead", "new"].map(agentId => ({ ...lead, agentId, updatedAtMs: nowMs })),
+  });
+  assert.equal(run(89_999).nextDeadlineMs, 90_000);
+  assert.equal(run(90_000).nextDeadlineMs, 210_000);
+  assert.equal(run(210_000).nextDeadlineMs, 490_000);
+  const stale = run(490_000);
+  assert.deepEqual(stale.warnings.map(item => [item.taskId, item.kind, item.sinceMs]), [
+    ["reserved", "reservation_timeout", 0], ["active", "progress_stale", 10_000], ["claimed", "claimed_not_started", 30_000],
+  ]);
+  assert.equal(stale.nextDeadlineMs, 970_000);
+  assert.equal(run(970_000).nextDeadlineMs, 1_210_000);
+  const stalled = run(1_210_000);
+  assert.equal(stalled.nextDeadlineMs, 1_690_000);
+  assert.deepEqual(stalled.warnings.filter(item => item.severity === "error").map(item => [item.taskId, item.kind]),
+    [["active", "suspected_stall"]]);
+});
+
+test("a bound pre-claim exit survives reconciliation and is superseded only by a retry or new attempt", () => {
+  const ticket = { ...reservation, status: "bound", boundAgentId: "worker", taskAttempt: 2, updatedAtMs: 4 } as const;
+  const task = { ...reserved, attempt: 2 };
+  const input = { nowMs: 100, tasks: [task], reservations: [ticket] };
+  const worker = { ...lead, agentId: "worker", updatedAtMs: 80 };
+  for (const agents of [[], [{ ...worker, status: "closed" }], [{ ...worker, status: "archived" }]]) {
+    const result = evaluate({ ...input, agents });
+    assert.equal(result.nextDeadlineMs, null);
+    assert.equal(result.warnings.length, 1);
+    assert.partialDeepStrictEqual(result.warnings[0], {
+      taskId: task.taskId, agentId: worker.agentId, dispatchId: ticket.dispatchId, kind: "agent_exited_unsubmitted",
+    });
+  }
+  assert.deepEqual(evaluate({ ...input, agents: [worker] }).warnings, []);
+  assert.deepEqual(evaluate({ ...input, tasks: [{ ...task, attempt: 3 }] }).warnings, []);
+  assert.deepEqual(evaluate({ ...input, agents: [{ ...worker, pendingPermissionsCount: 1 }] })
+    .warnings.map(item => item.kind), ["awaiting_permission"]);
+  const retry = { ...reservation, createdAtMs: 90, dispatchId: "retry", taskAttempt: 2 };
+  for (const previous of [
+    { ...ticket, status: "released", releaseReason: "ended" },
+    { ...ticket, status: "expired", releaseReason: "timeout" },
+  ] as const) {
+    assert.deepEqual(evaluate({ ...input, reservations: [previous] }).warnings.map(item => item.kind),
+      ["agent_exited_unsubmitted"]);
+    for (const reservations of [[previous, retry], [retry, previous]]) {
+      assert.partialDeepStrictEqual(evaluate({ ...input, reservations }), { warnings: [], nextDeadlineMs: 90_090 });
+    }
+    const canceled = { ...retry, status: "released", releaseReason: "cancelled" } as const;
+    assert.partialDeepStrictEqual(evaluate({ ...input, reservations: [canceled, previous] }), {
+      warnings: [], nextDeadlineMs: null, recommendedAction: "dispatch_ready",
+    });
+  }
+  assert.deepEqual(evaluate({ ...input, reservations: [{ ...ticket, status: "released", releaseReason: "reassigned" }] })
+    .warnings, []);
+});
+
+test("waiting, paused and held owners and inactive runs leave no actionable timers", () => {
+  const tasks = [active, { ...claimed, ownerAgentId: "lead" }];
+  for (const nowMs of [1, 1_200_000]) {
+    for (const flags of [{ pausedAgentIds: ["lead"] }, { heldAgentIds: new Set(["lead"]) }]) {
+      const result = evaluate({ nowMs, tasks, agents: [lead], ...flags });
+      assert.deepEqual(result.warnings, []);
+      assert.equal(result.nextDeadlineMs, null);
+    }
+    for (const flags of [{ completed: true }, { draining: true }]) {
+      const result = evaluate({ nowMs, tasks: [...tasks, reserved], reservations: [reservation], ...flags });
+      assert.partialDeepStrictEqual(result, { warnings: [], recommendedAction: "none", nextDeadlineMs: null });
+    }
+    for (const flags of [
+      { desktopLockAgentIds: ["lead"] }, { agents: [{ ...lead, waitingOn: true }] },
+      { tasks: tasks.map(task => ({ ...task, waitingOn: ["contract"] })) },
+      { tasks: [{ ...reserved, dependsOn: ["other"] }], reservations: [reservation] },
+    ]) {
+      const result = evaluate({ nowMs, tasks, agents: [lead], ...flags });
+      assert.ok(result.warnings.length && result.warnings.every(item => item.severity === "info"));
+      assert.equal(result.nextDeadlineMs, null);
+    }
+  }
+  const quiet = evaluate({ tasks: [{ ...reserved, awaitingRedispatch: true }], reservations: [reservation] });
+  assert.partialDeepStrictEqual(quiet, { warnings: [], nextDeadlineMs: null, recommendedAction: "none" });
+  const mixed = evaluate({ nowMs: 1, tasks: [...tasks, reserved], agents: [lead], reservations: [reservation], heldAgentIds: ["lead"] });
+  assert.equal(mixed.nextDeadlineMs, 90_000);
 });
 
 test("known waits are immediate and suppress both progress thresholds until an event clears the wait", () => {

@@ -1115,7 +1115,8 @@ for (const phase of ["workspace scan", "workspace discovery", "root discovery"])
     const list = paseo.agents.list.bind(paseo.agents);
     let attempts = 0;
     t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
-      const discovery = args[0] && "includeArchived" in args[0];
+      // The workspace and child lists also request background agents at the top level.
+      const discovery = args[0]?.filter?.includeBackground === true;
       if ((phase === "workspace scan" || discovery) && ++attempts === 1) {
         throw new DOMException("host cancelled", "AbortError");
       }
@@ -1178,7 +1179,7 @@ for (const scope of ["workspace", "root"]) {
       });
       t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
         const options = args[0];
-        if (options && "includeArchived" in options && ++discoveries === 1) {
+        if (options?.filter?.includeBackground === true && ++discoveries === 1) {
           if (failure === "list") throw new Error("directory offline");
           return { entries: [], pageInfo: { nextCursor: null } };
         }
@@ -1225,7 +1226,7 @@ for (const phase of ["chain", "commander", "lock"]) {
       let changed = false;
       let hits = 0;
       t.mock.method(paseo.agents, "list", async (...args: Parameters<typeof list>) => {
-        if (args[0] && "includeArchived" in args[0] && ++scans === 1 && phase === "chain") {
+        if (args[0]?.filter?.includeBackground === true && ++scans === 1 && phase === "chain") {
           return { entries: [], pageInfo: { nextCursor: null } };
         }
         return list(...args);

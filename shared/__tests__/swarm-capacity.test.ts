@@ -5,7 +5,7 @@ import { SWARM_METADATA_KEYS } from "../swarm-scope.ts";
 import {
   bindSwarmReservation, computeSwarmAuthoritativeCapacity, computeSwarmProtectedAgentIds, consumeSwarmReservation,
   DEFAULT_SWARM_CONSUMED_RECOVERY_GRACE_MS, getSwarmReservationEffectiveExpiryMs,
-  DEFAULT_SWARM_RESERVATION_TTL_MS, DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS,
+  DEFAULT_SWARM_RESERVATION_TTL_MS, DEFAULT_SWARM_MANUAL_RESERVATION_TTL_MS, DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS,
   reconcileSwarmReservations, releaseSwarmReservation, reserveSwarmSlots,
   retireSwarmReservationsForTask, SwarmAuthoritativeCapacitySchema, SwarmReservationSchema,
   SwarmReservationStatusSchema, SwarmReservationTicketSchema, SwarmRoleCapacitySnapshotSchema,
@@ -48,6 +48,7 @@ function input(patch: Partial<SwarmCapacityInput> = {}): SwarmCapacityInput {
 
 test("reservation and capacity wire schemas validate identities, lifetimes and nonnegative integer counts", () => {
   assert.equal(DEFAULT_SWARM_RESERVATION_TTL_MS, 90_000);
+  assert.equal(DEFAULT_SWARM_MANUAL_RESERVATION_TTL_MS, 300_000);
   assert.equal(DEFAULT_SWARM_WORKTREE_RESERVATION_TTL_MS, 300_000);
   assert.deepEqual(SwarmReservationStatusSchema.options, ["reserved", "bound", "released", "expired"]);
   for (const patch of [

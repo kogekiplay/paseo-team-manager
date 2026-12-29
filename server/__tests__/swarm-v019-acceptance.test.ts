@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -54,6 +54,7 @@ async function until(check: () => boolean) {
 }
 
 async function fixture(t: TestContext, faults: {
+  getOpenSeq?: (id: string) => number | undefined;
   missingDirectory?: boolean; revokeBeforeOpen?: boolean; onSend?: () => Promise<void>; startDuringSend?: boolean;
   skipTools?: boolean; refuseTaskId?: string; crossProvider?: boolean; permissionReconcileMs?: number;
 } = {}) {
@@ -84,14 +85,14 @@ async function fixture(t: TestContext, faults: {
     }),
   };
   const desktop = new Set<string>();
-  const sends: { id: string; text: string; options: { messageId: string; sourceAgentId: string } }[] = [];
+  const sends: { id: string; text: string; options: { messageId: string; sourceAgentId: string; sourceAgentServerId: string } }[] = [];
   const withdrawals: { id: string; messageId: string; timeout: number }[] = [];
   const opens: boolean[] = [];
   const failures: unknown[] = [];
   const creates: Create[] = [];
   const options: SwarmRuntimeServiceOptions = {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
-    permissionReconcileMs: faults.permissionReconcileMs,
+    permissionReconcileMs: faults.permissionReconcileMs, getOpenSeq: faults.getOpenSeq,
     getDesktopProtectedAgentIds: () => desktop,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
     catalogCache: { ensureFreshDetailed: async () => ({
@@ -111,7 +112,7 @@ async function fixture(t: TestContext, faults: {
     assert.deepEqual(failures, []);
   });
 
-  const timeline = new Map<string, { turnId: string; item: { type: string } }[]>();
+  const timeline = new Map<string, { turnId: string; timestamp?: string; item: { type: string; text?: string } }[]>();
   function ref(id: string) {
     return {
       address: { serverId, agentId: id },
@@ -240,7 +241,7 @@ async function fixture(t: TestContext, faults: {
     action: "post", operationId: "post-" + body, expectedVersion: state().board.revision, messageKind, body, toTaskId,
   });
   return {
-    root, rows, main, tree, settings, state, creates, failures, opens, updates, sends, withdrawals, paseo, desktop, timeline,
+    root, rows, main, tree, directory, settings, state, creates, failures, opens, updates, sends, withdrawals, paseo, desktop, timeline,
     get runtime() { return runtime; }, get store() { return store; }, open, board, plan, agent, post,
     async restart() {
       await runtime.dispose();
@@ -553,7 +554,7 @@ test("Watchdog retries a cold Root read and retracts both Lead and Root alerts a
   assert.equal(f.runtime["permissions"].count(serverId, lead.id), 0);
 });
 
-async function exhaustStartupRetries(t: TestContext, f: Fixture) {
+async function runInitialStartupRetries(t: TestContext, f: Fixture) {
   const scans = t.mock.method(f.store, "listPermissionRoots");
   f.runtime.observePaseo(f.paseo);
   await f.runtime.flush();
@@ -562,7 +563,7 @@ async function exhaustStartupRetries(t: TestContext, f: Fixture) {
     await f.runtime.flush();
   }
   assert.equal(scans.mock.callCount(), 4);
-  assert.equal(f.runtime["startupRetry"], undefined);
+  assert.ok(f.runtime["startupRetry"]);
   assert.equal(f.runtime["pendingPermissionRecovery"].size, 1);
   assert.equal(f.runtime["permissionChecks"].size, 1);
   assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), Date.now() + 18_000);
@@ -587,7 +588,7 @@ for (const status of ["active", "draining"]) {
       } });
       return handle;
     });
-    await exhaustStartupRetries(t, f);
+    await runInitialStartupRetries(t, f);
     assert.equal(failed, 4);
     assert.equal(f.runtime["permissions"].hasPending(f.state()), false);
     assert.equal(f.runtime["permissions"]["bindings"].size, 0);
@@ -634,7 +635,7 @@ for (const failure of ["discovery", "isLocal"]) {
       } });
       return handle;
     });
-    await exhaustStartupRetries(t, f);
+    await runInitialStartupRetries(t, f);
     assert.equal(calls, failure === "discovery" ? 4 : 8);
     assert.deepEqual(f.state().permissionDeliveries, [record]);
     assert.deepEqual(f.withdrawals, []);
@@ -754,6 +755,88 @@ test("startup retries a transient snapshot scan once without new host events", a
   f.runtime.observePaseo(f.paseo);
   await f.runtime.flush();
   assert.equal(scans.mock.callCount(), 2);
+});
+
+test("repeated host activity preserves startup backoff until the host instance changes", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  await f.restart();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const hosts = t.mock.method(f.paseo.hosts, "list", async () => { throw new Error("offline"); });
+  const observe = async (paseo = f.paseo) => {
+    f.runtime.observePaseo(paseo);
+    await f.runtime.flush();
+  };
+  for (let i = 0; i < 5; i++) await observe();
+  assert.equal(hosts.mock.callCount(), 1);
+  t.mock.timers.tick(2_000);
+  await f.runtime.flush();
+  t.mock.timers.tick(9_999);
+  await observe();
+  assert.equal(hosts.mock.callCount(), 2);
+  t.mock.timers.tick(1);
+  await f.runtime.flush();
+  assert.equal(hosts.mock.callCount(), 3);
+  const replacement = { ...f.paseo };
+  await observe(replacement);
+  await observe(replacement);
+  assert.equal(hosts.mock.callCount(), 4);
+  const { list } = replacement.hosts;
+  try {
+    Object.assign(replacement.hosts, { list: undefined });
+    await observe(replacement);
+  } finally {
+    Object.assign(replacement.hosts, { list });
+  }
+  await observe(replacement);
+  await observe(replacement);
+  assert.equal(hosts.mock.callCount(), 5);
+});
+
+test("startup keeps retrying host discovery at the last interval until a cold outbox recovers", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  f.desktop.add(f.root.id);
+  await f.runtime.onAgentEnded(f.paseo, worker);
+  const messageId = f.state().parentAlerts![0].messageId;
+  await f.restart();
+  f.desktop.clear();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const hosts = t.mock.method(f.paseo.hosts, "list", async () => { throw new Error("offline"); });
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  for (const ms of [2_000, 10_000, 30_000, 30_000]) {
+    t.mock.timers.tick(ms);
+    await f.runtime.flush();
+  }
+  assert.equal(hosts.mock.callCount(), 5);
+  hosts.mock.restore();
+  t.mock.timers.tick(29_999);
+  await f.runtime.flush();
+  assert.equal(f.runtime["startupRecovery"], "idle");
+  t.mock.timers.tick(1);
+  await f.runtime.flush();
+  assert.equal(f.runtime["startupRecovery"], "complete");
+  assert.equal(f.runtime["startupRetry"], undefined);
+  t.mock.timers.tick(500);
+  await until(() => f.state()?.parentAlerts?.[0].status === "settled");
+  assert.equal(f.sends.at(-1)?.options.messageId, messageId);
+});
+
+test("startup refills a cold overflow-only outbox and escalates a retired recipient to Root", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  success(await f.store.saveState(f.state(), {
+    parentAlertOverflows: [{ recipientId: "retired", count: 7, updatedAtMs: Date.now() }],
+  }));
+  await f.restart();
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  assert.equal(f.state().parentAlertOverflows, undefined);
+  assert.partialDeepStrictEqual(f.state().parentAlerts?.[0], { recipientId: "root", escalatedToRoot: true });
+  await until(() => f.state().parentAlerts?.[0]?.status === "settled");
+  assert.match(f.sends.at(-1)!.text, /PARENT_ALERT_OVERFLOW \+7/);
 });
 
 test("a stalled permission send cannot hold board reconciliation or plugin disposal", { timeout: 5_000 }, async t => {
@@ -1419,6 +1502,40 @@ test("a directed blocker has an independent parent event and survives a board re
   assert.doesNotMatch(sent.text, /private details/);
 });
 
+test("a native Helper blocker falling back to Root keeps its peer gate across restart", async t => {
+  const f = await fixture(t);
+  const { lead, helper } = await planHelper(f);
+  await f.board({ action: "claim", taskId: "helper", operationId: "claim-helper", expectedVersion: 1 }, helper);
+  const state = f.state();
+  success(await f.store.saveState(state, {
+    reservations: state.reservations.map(ticket => ticket.boundAgentId === helper.id
+      ? { ...ticket, deliveryOwner: "native" as const } : ticket),
+    deliveryState: Object.fromEntries(Object.entries(state.deliveryState!).map(([key, cursor]) =>
+      [key, JSON.parse(key)[2] === lead.id ? { ...cursor, pausedReason: "user_canceled" } : cursor])),
+  }));
+  f.desktop.add(f.root.id);
+  await f.board({ action: "post", operationId: "blocker", messageKind: "blocker", taskId: "helper",
+    body: "private details", toTaskId: "lead", expectedVersion: 2 }, helper);
+  const alert = f.state().parentAlerts?.[0];
+  assert.partialDeepStrictEqual(alert, {
+    recipientId: f.root.id, escalatedToRoot: true, peerWakeRequired: true, deliveryOwner: "native",
+  });
+  success(await f.store.saveState(f.state(), { pendingNotifications: [], criticalAlerts: [] }));
+  await f.restart();
+  f.settings.swarmMode.peerWake = false;
+  f.desktop.clear();
+  f.runtime.observePaseo(f.paseo);
+  await f.runtime.flush();
+  const bell = f.runtime["bells"].get(serverId)!;
+  await bell.flush(f.root.id, f.root.id);
+  assert.equal(f.state().parentAlerts![0].status, "pending");
+  assert.ok(!f.sends.some(item => item.id === f.root.id));
+  f.settings.swarmMode.peerWake = true;
+  await bell.flush(f.root.id, f.root.id);
+  assert.equal(f.sends.at(-1)?.options.messageId, alert!.messageId);
+  assert.equal(f.state().parentAlerts![0].status, "settled");
+});
+
 test("the shared Watchdog rechecks a deferred lane without a turn event and QA release can flush it sooner", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const f = await fixture(t);
@@ -1719,7 +1836,7 @@ test("busy target coalesces messages at turn end and publishes same-revision RPC
 });
 
 for (const outcome of ["failed", "canceled"] as const) {
-  test("turn.after " + outcome + " pauses delivery and only failures notify the parent", async t => {
+  test("turn.after " + outcome + " pauses delivery and notifies the parent", async t => {
     const f = await fixture(t);
     await f.plan([task("api")]);
     const target = f.agent("api");
@@ -1729,8 +1846,9 @@ for (const outcome of ["failed", "canceled"] as const) {
     await f.runtime.onAgentTurnAfter(f.paseo, target, "busy", outcome);
     const reason = outcome === "failed" ? "turn_failed" : "user_canceled";
     assert.ok(Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === reason));
-    if (outcome === "failed") await until(() => f.sends.length > 0);
-    assert.deepEqual(f.sends.map(item => item.id), outcome === "failed" ? [f.root.id] : []);
+    await until(() => f.sends.length > 0);
+    assert.deepEqual(f.sends.map(item => item.id), [f.root.id]);
+    assert.equal(f.state().parentAlerts?.[0].kind, outcome === "failed" ? "turn_failed" : "turn_canceled");
   });
 }
 
@@ -1743,6 +1861,178 @@ async function finish(f: Fixture, taskId: string) {
   await f.board({ operationId: "done-" + taskId, taskId, action: "update", status: "done", expectedVersion: 3,
     evidence: "tests passed" }, member);
 }
+
+test("v0.21.1 Watchdog delivers a review reminder to Root after the last task completes", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  await finish(f, "api");
+  t.mock.timers.tick(500);
+  await until(() => !!f.state().journal?.events.some(event => event.wakeReason === "completion" && event.deliveryStatus === "queued"));
+  await f.runtime.onAgentTurnBefore(f.paseo, f.root, "review");
+  await f.runtime.onAgentTurnAfter(f.paseo, f.root, "review", "completed");
+  f.sends.length = 0;
+  t.mock.timers.tick(180_000);
+  await f.runtime.flush();
+  const reminder = f.state().journal?.events.find(event => event.wakeReason === "stall");
+  assert.partialDeepStrictEqual(reminder, {
+    actorAgentId: f.root.id, targetAgentId: f.root.id, summary: "review", deliveryStatus: "deferred",
+  });
+  t.mock.timers.tick(500);
+  await until(() => !!f.state().journal?.events.some(event => event.wakeReason === "stall" && event.deliveryStatus === "queued"));
+  assert.deepEqual(f.sends.map(send => [send.id, send.options.sourceAgentId]), [[f.root.id, f.root.id]]);
+});
+
+test("v0.21.1 a pending mention refreshes an invalidated catalog outside the lock and retries on recovery", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  f.settings.swarmMode.providers = ["codex"];
+  const cache = f.runtime["options"].catalogCache;
+  assert.ok(cache && "ensureFreshDetailed" in cache);
+  const read = cache.ensureFreshDetailed.bind(cache);
+  let epoch = 0;
+  let unavailable = false;
+  const refreshes: boolean[] = [];
+  cache.ensureFreshDetailed = async (...args) => {
+    const version = epoch;
+    if (version) refreshes.push(f.store.isRootLockHeld());
+    if (unavailable) throw new Error("unavailable");
+    return { ...await read(...args), get unchanged() { return version === epoch; } };
+  };
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  f.sends.length = 0;
+  await f.post("api", "check");
+  epoch++;
+  unavailable = true;
+  t.mock.timers.tick(500);
+  await until(() => !!f.state().capacityDeferrals?.length);
+  assert.equal(f.state().capacityDeferrals?.[0]?.reason, "catalog_stale");
+  assert.equal(f.sends.length, 0);
+  unavailable = false;
+  t.mock.timers.tick(8_000);
+  await until(() => f.sends.length > 0 && !f.state().capacityDeferrals?.length);
+  assert.deepEqual(f.sends.map(send => send.id), [worker.id]);
+  assert.deepEqual(refreshes, [false, false]);
+});
+
+test("v0.21.1 completed turn with a standalone upstream error pauses the worker and only publishes a code", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  f.sends.length = 0;
+  for (const [turnId, text] of [["ordinary", "Consider how to handle code 503."],
+    ["error", 'request failed (code 503): {"error":"private-marker"}']]) {
+    await f.runtime.onAgentTurnBefore(f.paseo, worker, turnId);
+    f.timeline.set(worker.id, [{ turnId, timestamp: new Date().toISOString(), item: { type: "assistant_message", text } }]);
+    await f.runtime.onAgentTurnAfter(f.paseo, worker, turnId, "completed");
+    if (turnId === "ordinary") assert.equal(f.state().parentAlerts?.length ?? 0, 0);
+  }
+  await until(() => f.state().parentAlerts?.[0]?.status === "settled");
+  assert.deepEqual(f.sends.map(item => item.id), [f.root.id]);
+  assert.partialDeepStrictEqual(f.state().parentAlerts?.[0], {
+    kind: "turn_error_output", lastErrorCode: "UPSTREAM_5XX", sourceAgentId: worker.id, recipientId: f.root.id,
+  });
+  assert.ok(Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === "turn_failed"));
+  assert.equal(/private-marker|request failed/i.test(JSON.stringify([f.state(), f.sends, f.updates])), false);
+});
+
+test("v0.21.1 exiting preclaim workers preserve sibling convergence and replay only outstanding alerts", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan([task("left"), task("right")]);
+  const workers = [f.agent("left"), f.agent("right")];
+  f.sends.length = 0;
+  f.desktop.add(f.root.id);
+  for (const worker of workers) {
+    f.rows.delete(worker.id);
+    await f.runtime.onAgentEnded(f.paseo, worker);
+    await f.runtime.onAgentEnded(f.paseo, worker, true);
+  }
+  const records = f.state().parentAlerts!;
+  assert.deepEqual(records.map(item => item.kind), ["agent_exited_unsubmitted", "agent_exited_unsubmitted"]);
+  assert.deepEqual(records.map(item => item.frozenText?.includes("SIBLINGS_SETTLED")), [false, true]);
+  assert.ok(f.state().reservations.every(ticket => ticket.status === "released"));
+  assert.equal(f.sends.length, 0);
+  await f.restart();
+  f.desktop.clear();
+  f.runtime.observePaseo(f.paseo);
+  await until(() => f.state()?.parentAlerts?.[0]?.status === "settled");
+  assert.deepEqual(f.sends.map(item => [item.id, item.options.messageId]), [[f.root.id, records[0].messageId]]);
+});
+
+test("v0.21.1 an exiting Lead with an active Helper sends one consolidated alert", async t => {
+  const f = await fixture(t);
+  const { lead } = await planHelper(f);
+  f.sends.length = 0;
+  await f.runtime.onAgentEnded(f.paseo, lead);
+  await until(() => f.state().parentAlerts?.[0]?.status === "settled");
+  assert.deepEqual(f.sends.map(item => item.id), [f.root.id]);
+  assert.deepEqual(f.state().parentAlerts?.map(item => item.kind), ["lead_exited_with_children"]);
+  assert.deepEqual(f.state().parentAlerts?.[0].coalescedKinds, ["agent_exited_unsubmitted"]);
+  assert.match(f.sends[0].text, /ACTIVE_CHILDREN=1/);
+});
+
+for (const paused of [false, true]) {
+  test("v0.21.1 Helper exit routes with peer wake off and Lead paused=" + paused, async t => {
+    const f = await fixture(t);
+    f.settings.swarmMode.peerWake = false;
+    const { lead, helper } = await planHelper(f);
+    if (paused) {
+      await f.runtime.onAgentTurnBefore(f.paseo, lead, "cancel");
+      await f.runtime.onAgentTurnAfter(f.paseo, lead, "cancel", "canceled");
+    }
+    await f.runtime.onAgentEnded(f.paseo, helper);
+    const alert = f.state().parentAlerts?.find(item => item.taskId === "helper");
+    assert.equal(alert?.kind, "agent_exited_unsubmitted");
+    assert.equal(alert?.recipientId, paused ? f.root.id : lead.id);
+    assert.equal(!!alert?.escalatedToRoot, paused);
+  });
+}
+
+test("v0.21.1 a cold Helper close finds its live Lead before releasing the ticket", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  const { lead, helper } = await planHelper(f);
+  f.sends.length = 0;
+  await f.restart();
+  f.rows.delete(helper.id);
+  await f.runtime.onAgentEnded(f.paseo, helper);
+  const alert = f.state().parentAlerts?.find(item => item.taskId === "helper");
+  assert.equal(alert?.recipientId, lead.id);
+  assert.equal(f.state().reservations.find(ticket => ticket.taskId === "helper")?.status, "released");
+  await until(() => !!f.state().parentAlerts?.some(item => item.status === "settled"));
+  assert.deepEqual(f.sends.map(send => send.id), [lead.id]);
+});
+
+test("v0.21.1 peer wake off filters mentions and completion summaries while preserving cancellation", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  f.sends.length = 0;
+  await f.post("api", "check");
+  assert.equal(f.state().pendingNotifications?.length ?? 0, 0);
+  await f.runtime.onAgentTurnBefore(f.paseo, worker, "stop");
+  await f.runtime.onAgentTurnAfter(f.paseo, worker, "stop", "canceled");
+  await until(() => f.state().parentAlerts?.[0]?.status === "settled");
+  assert.equal(f.state().parentAlerts?.[0]?.kind, "turn_canceled");
+  await finish(f, "api");
+  assert.equal(f.state().pendingNotifications?.length ?? 0, 0);
+  assert.deepEqual(f.sends.map(send => send.id), [f.root.id]);
+});
+
+test("v0.21.1 failed dispatch notifies Root once across plan replay with peer wake off", async t => {
+  const f = await fixture(t, { refuseTaskId: "api" });
+  f.settings.swarmMode.peerWake = false;
+  const tasks = [task("api")];
+  await f.plan(tasks);
+  assert.equal((await f.plan(tasks)).replayed, true);
+  await until(() => f.state().parentAlerts?.[0]?.status === "settled");
+  assert.deepEqual(f.state().parentAlerts?.map(item => item.kind), ["dispatch_failed"]);
+  assert.deepEqual(f.sends.map(item => item.id), [f.root.id]);
+});
 
 test("a bound dependency waits across cold restart, then receives its initial message exactly once", async t => {
   const f = await fixture(t);
@@ -2091,7 +2381,8 @@ test("turn failure and task failure consume one persisted parent escalation per 
   await f.board({ operationId: "failure", action: "update", taskId: "api", status: "failed",
     blocker: "needs attention", expectedVersion: 3 }, member);
   assert.deepEqual(f.state().failureKeys, consumed);
-  assert.equal(f.state().pendingNotifications?.filter(item => !item.needsResync && item.wakeReason === "blocker").length, 1);
+  assert.deepEqual(f.state().parentAlerts?.map(item => item.kind), ["turn_failed"]);
+  assert.equal(f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "blocker") ?? false, false);
 });
 
 test("dashboard, changes and board use the same redaction for message summaries", async t => {
@@ -2229,7 +2520,142 @@ test("Stall rechecks stale running and pending rows after QA release and ignores
   assert.ok(f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "stall"));
 });
 
-test("a late anonymous cancellation after Watchdog retirement cannot stop an idle successor", async t => {
+test("peer wake revoked during a Stall queue read preserves the reminder budget", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan([task("work")]);
+  const worker = f.agent("work");
+  await f.board({ action: "claim", taskId: "work", operationId: "take", expectedVersion: 1 }, worker);
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let inspected = false;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === worker.id) Object.assign(handle.queue, { list: async () => {
+      inspected = true;
+      f.settings.swarmMode.peerWake = false;
+      return { held: false, items: [] };
+    } });
+    return handle;
+  });
+  t.mock.timers.tick(180_000);
+  await f.runtime.flush();
+  assert.ok(inspected);
+  assert.equal(f.state().stallState?.reminderCount ?? 0, 0);
+  assert.ok(!f.state().journal!.events.some(event => event.wakeReason === "stall"));
+  assert.ok(!f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "stall"));
+});
+
+test("Stall waits for an errored member's held, nonempty or unavailable queue", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan([task("error"), task("work")]);
+  const failed = f.agent("error");
+  await f.board({ action: "claim", taskId: "work", operationId: "take", expectedVersion: 1 }, f.agent("work"));
+  failed.status = "error";
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let mode = "held";
+  const checked = new Set<string>();
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === failed.id) Object.assign(handle.queue, { list: async () => {
+      checked.add(mode);
+      if (mode === "offline") throw new Error("offline");
+      return { held: mode === "held", items: mode === "queued" ? [{ id: "waiting" }] : [] };
+    } });
+    return handle;
+  });
+  for (mode of ["held", "queued", "offline", "clear"]) {
+    t.mock.timers.tick(mode === "held" ? 180_000 : 30_000);
+    await f.runtime.flush();
+    assert.ok(checked.has(mode), mode);
+    assert.equal(f.state().stallState?.reminderCount ?? 0, mode === "clear" ? 1 : 0, mode);
+  }
+  assert.equal(f.state().journal!.events.find(event => event.wakeReason === "stall")?.targetAgentId, f.agent("work").id);
+});
+
+async function anonymousSuccessor(t: TestContext, failRefresh: boolean) {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const worker = { ...f.agent("api"), openSeq: 7 };
+  await f.runtime.onAgentTurnBefore(f.paseo, worker, null);
+  const bell = f.runtime["bells"].get(serverId)!;
+  const recheck = () => bell.recheckBusy(f.root.id, bell.busyDeadline(f.root.id)!);
+  await recheck();
+  assert.equal(f.runtime["evictedAnonymousTurns"].get(worker.id), 1);
+  await f.runtime.onAgentTurnBefore(f.paseo, worker, null);
+  if (failRefresh) {
+    let failed = false;
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === worker.id && !failed) Object.assign(handle, { refresh: async () => {
+        failed = true;
+        throw new Error("offline");
+      } });
+      return handle;
+    });
+  }
+  const assertActive = () => {
+    assert.ok(bell.getActiveTurnAgentIds().has(worker.id));
+    assert.equal(bell.isStopped(worker.id), false);
+    assert.ok(Object.values(f.state().deliveryState!).every(cursor => !cursor.pausedReason));
+    assert.deepEqual(f.state().parentAlerts ?? [], []);
+  };
+  return { f, worker, bell, recheck, assertActive };
+}
+
+for (const outcome of ["canceled", "failed", "completed"] as const) {
+  for (const failRefresh of [true, false]) {
+    test("an evicted predecessor cannot mask anonymous " + outcome + ", refresh failed=" + failRefresh, async t => {
+      const { f, worker, assertActive } = await anonymousSuccessor(t, failRefresh);
+      if (outcome === "completed") f.timeline.set(worker.id, [{
+        turnId: "anonymous", timestamp: new Date().toISOString(), item: { type: "assistant_message", text: "request failed (code 503)" },
+      }]);
+      await f.runtime.onAgentTurnAfter(f.paseo, worker, null, outcome);
+      const reason = outcome === "canceled" ? "user_canceled" : "turn_failed";
+      const expected = outcome === "completed" ? "turn_error_output" : outcome === "canceled" ? "turn_canceled" : "turn_failed";
+      const assertSettled = () => {
+        assert.ok(Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === reason));
+        assert.deepEqual(f.state().parentAlerts?.map(a => a.kind), [expected]);
+      };
+      if (failRefresh) {
+        assertActive();
+        assert.equal(f.runtime["turns"].get(worker.id)?.pendingOutcome?.outcome, outcome === "canceled" ? "canceled" : "failed");
+        // Only the first callback can see the error output. The second is a clean completion.
+        f.timeline.delete(worker.id);
+      } else assertSettled();
+      await f.runtime.onAgentTurnAfter(f.paseo, worker, null, "completed");
+      assertSettled();
+      assert.equal(f.state().parentAlerts?.length, 1);
+    });
+  }
+}
+
+for (const status of ["idle", "running"] as const) {
+  test("Watchdog resolves a deferred anonymous cancellation without another after, host " + status, async t => {
+    const { f, worker, bell, recheck, assertActive } = await anonymousSuccessor(t, true);
+    await f.runtime.onAgentTurnAfter(f.paseo, worker, null, "canceled");
+    assertActive();
+    const pending = () => f.runtime["turns"].get(worker.id)?.pendingOutcome;
+    assert.equal(pending()?.outcome, "canceled");
+    f.agent("api").status = status;
+    await recheck();
+    assert.equal(pending(), undefined);
+    if (status === "running") {
+      assertActive();
+      f.agent("api").status = "idle";
+      await recheck();
+      assert.ok(Object.values(f.state().deliveryState!).every(cursor => !cursor.pausedReason));
+      assert.deepEqual(f.state().parentAlerts ?? [], []);
+    } else {
+      assert.ok(Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === "user_canceled"));
+      assert.deepEqual(f.state().parentAlerts?.map(a => a.kind), ["turn_canceled"]);
+    }
+    assert.equal(bell.getActiveTurnAgentIds().has(worker.id), false);
+  });
+}
+
+test("an idle anonymous successor retains its cancellation after Watchdog retirement", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const f = await fixture(t);
   await f.plan([task("api")]);
@@ -2242,7 +2668,7 @@ test("a late anonymous cancellation after Watchdog retirement cannot stop an idl
   await f.runtime.onAgentTurnBefore(f.paseo, target, null);
   await f.runtime.onAgentTurnAfter(f.paseo, target, null, "canceled");
   const paused = () => Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === "user_canceled");
-  assert.equal(paused(), false);
+  assert.equal(paused(), true);
   await f.runtime.onAgentTurnBefore(f.paseo, target, "identified");
   await f.runtime.onAgentTurnAfter(f.paseo, target, "identified", "canceled");
   assert.equal(paused(), true);
@@ -2283,7 +2709,7 @@ for (const status of ["blocked", "failed"] as const) {
     assert.ok(intent && !intent.needsResync);
     const compacted = await compactAlerts(f);
     assert.deepEqual(compacted.pendingNotifications, [{ fromSeq: alert.seq, throughSeq: alert.seq, needsResync: true }]);
-    const indexed = { kind: summary, eventSeq: alert.seq, revision: alert.revision, senderAgentId: actor.id,
+    const indexed = { kind: summary, eventSeq: alert.seq, revision: alert.revision, senderAgentId: actor.id, peerWakeRequired: false,
       recipientAgentId: f.root.id, deliveryKey: intent.deliveryKey, taskId: "api", attempt: 1 };
     assert.deepEqual(compacted.criticalAlerts, [indexed]);
     await floodBoard(f, 513);
@@ -2322,6 +2748,26 @@ function queueEvidence(f: Fixture, t: TestContext, target: string, id: string) {
 }
 
 for (const mode of ["confirmed", "unknown"] as const) {
+  test("v0.21.1 draining resolves a cold parent alert on first completion, receipt " + mode, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const f = await fixture(t, { refuseTaskId: "api", async onSend() { throw new Error("private-marker"); } });
+    await f.plan([task("api")]);
+    await until(() => f.state().parentAlerts?.[0]?.status === "outcome_unknown");
+    const id = f.state().parentAlerts![0].messageId;
+    await disableSwarm(f);
+    const expectedVersion = f.state().board.revision;
+    const retryAt = f.state().parentAlerts![0].nextRetryAtMs!;
+    await f.restart();
+    t.mock.timers.tick(retryAt - Date.now());
+    if (mode === "confirmed") queueEvidence(f, t, f.root.id, id);
+    await f.board({ action: "complete_run", operationId: "close", expectedVersion });
+    assert.equal(f.state().board.status, "completed");
+    const alert = f.state().parentAlerts![0];
+    assert.equal(alert.status, mode === "confirmed" ? "settled" : "suppressed");
+    if (mode === "unknown") assert.equal(alert.lastErrorCode, "DELIVERY_UNKNOWN");
+    assert.deepEqual(f.sends.map(send => send.options.messageId), [id]);
+  });
+
   test("draining after parent close settles a cold initial send without dispatch: " + mode, async t => {
     const f = await fixture(t, { async onSend() {
       await f.runtime.onAgentEnded(f.paseo, f.root);
@@ -2329,7 +2775,8 @@ for (const mode of ["confirmed", "unknown"] as const) {
     await f.plan([task("api")]);
     const job = f.state().dispatchJobs![0];
     assert.equal(job.errorCode, "PARENT_CLOSED");
-    await disableSwarm(f);
+    // Restart directly after the durable transition, before the settings hook can probe.
+    success(await f.store.markDraining(serverId, f.root.id));
     const expectedVersion = f.state().board.revision;
     await f.restart();
     if (mode === "confirmed") queueEvidence(f, t, job.preallocatedAgentId, job.initialMessageId);
@@ -2345,6 +2792,7 @@ for (const mode of ["confirmed", "unknown"] as const) {
 
 for (const mode of ["returned", "refused", "queued", "unknown"] as const) {
   test("draining settles the final Root notification without any replay: " + mode, async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     let release!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
     t.after(release);
@@ -2372,7 +2820,9 @@ for (const mode of ["returned", "refused", "queued", "unknown"] as const) {
       await until(() => f.state().journal!.events.some(event => event.summary === "DELIVERY_UNKNOWN"));
       await disableSwarm(f);
       if (mode === "queued") queueEvidence(f, t, "root", id);
+      const retryAt = Object.values(f.state().deliveryState!).find(cursor => cursor.inFlightMessageId === id)!.nextRetryAtMs!;
       await f.restart();
+      t.mock.timers.tick(retryAt - Date.now());
       await f.store.ensureLoaded(serverId, "root");
     }
     await f.board({ action: "complete_run", operationId: "close", expectedVersion: f.state().board.revision });
@@ -2471,7 +2921,7 @@ test("draining accepts a matching Root queue receipt before the first complete_r
 });
 
 for (const reopen of [true, false]) {
-  test("Watchdog consumes each retired anonymous callback once, reopened session = " + reopen, async t => {
+  test("Watchdog retirement preserves an idle successor's cancellation, reopened session = " + reopen, async t => {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
     const f = await fixture(t);
     await f.plan([task("api")]);
@@ -2489,10 +2939,10 @@ for (const reopen of [true, false]) {
     }
     await f.runtime.onAgentTurnBefore(f.paseo, session, null);
     await f.runtime.onAgentTurnAfter(f.paseo, f.root, null, "canceled");
-    assert.equal(pauses().length, reopen ? 0 : 1);
+    assert.equal(pauses().length, 1);
     if (reopen) {
       await f.runtime.onAgentTurnAfter(f.paseo, f.root, null, "completed");
-      assert.equal(pauses().length, 0);
+      assert.equal(pauses().length, 1);
     }
   });
 }
@@ -2600,7 +3050,7 @@ test("a second blocker on the same attempt has a new notification fingerprint", 
   assert.equal(new Set(f.sends.map(item => item.options.messageId)).size, 3);
 });
 
-test("a permanently missing anonymous after consumes just one cancellation across Watchdog checks", async t => {
+test("a permanently missing anonymous after cannot consume later cancellations across Watchdog checks", async t => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const f = await fixture(t);
   await f.plan([task("api")]);
@@ -2612,7 +3062,7 @@ test("a permanently missing anonymous after consumes just one cancellation acros
     await f.runtime.flush();
     await f.runtime.onAgentTurnBefore(f.paseo, next, null);
     await f.runtime.onAgentTurnAfter(f.paseo, f.root, null, "canceled");
-    assert.equal(paused().length, turn === 1 ? 0 : 1, "cancellation " + turn);
+    assert.equal(paused().length, 1, "cancellation " + turn);
     if (turn === 2) {
       f.timeline.set(f.root.id, [{ turnId: "resume", item: { type: "user_message" } }]);
       await f.runtime.onAgentTurnBefore(f.paseo, next, "resume");
@@ -2715,3 +3165,465 @@ test("seven evicted parent alerts survive 524289-byte compaction and cold delive
   assert.deepEqual(f.state().criticalAlerts, []);
   assert.deepEqual(f.state().pendingNotifications, []);
 });
+
+test("v0.21.1 stale timeline reads cannot pause a successor, a reopened session or a terminal task", async t => {
+  for (const change of ["turn", "session", "terminal", "close"]) {
+    let session = 1;
+    const f = await fixture(t, { getOpenSeq: () => session });
+    await f.plan([task("api")]);
+    const actor = f.agent("api");
+    const turnId = "old";
+    await f.board({ action: "claim", taskId: "api", expectedVersion: 1, operationId: "claim" }, actor);
+    await f.runtime.onAgentTurnBefore(f.paseo, { ...actor, openSeq: session }, turnId);
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    let started = false;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (actor.id === id && !started) Object.assign(handle.timeline, { refetch: async () => {
+        started = true;
+        await wait;
+        return { agentId: id, projection: "canonical", entries: [
+          { turnId, timestamp: new Date().toISOString(), item: { type: "assistant_message", text: "request failed (code 503)" } },
+        ] };
+      } });
+      return handle;
+    });
+    const reading = f.runtime.onAgentTurnAfter(f.paseo, { ...actor, openSeq: session }, turnId, "completed");
+    assert.ok(started);
+    if (change === "turn") {
+      await f.runtime.onAgentTurnBefore(f.paseo, actor, "next");
+      await f.runtime.onAgentTurnAfter(f.paseo, actor, "next", "completed");
+    } else if (change === "session") session++;
+    else if (change === "close") await f.runtime.onAgentEnded(f.paseo, actor);
+    else {
+      await f.board({ action: "update", taskId: "api", expectedVersion: 2, status: "in_progress", operationId: "start" }, actor);
+      await f.board({ action: "update", taskId: "api", expectedVersion: 3, status: "done", operationId: "finish", evidence: "done" }, actor);
+    }
+    release();
+    await reading;
+    assert.ok(!f.state().parentAlerts?.some(alert => alert.kind === "turn_error_output"), change);
+    assert.ok(!Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === "turn_failed"), change);
+  }
+});
+
+test("v0.21.1 anonymous completion without a start never consults the timeline", async t => {
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let probes = 0;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    Object.assign(handle.timeline, { refetch: async () => { probes++; throw new Error("unavailable"); } });
+    return handle;
+  });
+  await f.runtime.onAgentTurnAfter(f.paseo, worker, null, "completed");
+  assert.equal(probes, 0);
+});
+
+for (const anonymous of [false, true]) {
+  test(anonymous ? "a late evicted T1 receipt keeps T2 overlapping T3 until verified"
+    : "Watchdog cannot lose a named completion during its timeline probe", async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const worker = f.agent("api");
+    const turnId = anonymous ? null : "named";
+    const before = () => f.runtime.onAgentTurnBefore(f.paseo, worker, turnId);
+    await before();
+    const bell = f.runtime["bells"].get(serverId)!;
+    const recheck = () => bell.recheckBusy(f.root.id, bell.busyDeadline(f.root.id)!);
+    if (anonymous) {
+      await recheck();
+      assert.equal(f.runtime["evictedAnonymousTurns"].get(worker.id), 1);
+      await before();
+    }
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    let started = false;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === worker.id && !started) {
+        const wait = async () => { started = true; await gate; return null; };
+        if (anonymous) Object.assign(handle, { refresh: wait });
+        else Object.assign(handle.timeline, { refetch: wait });
+      }
+      return handle;
+    });
+    const after = f.runtime.onAgentTurnAfter(f.paseo, worker, turnId, "completed");
+    assert.ok(started);
+    if (anonymous) await before();
+    else await recheck();
+    release();
+    await after;
+    if (anonymous) await f.runtime.onAgentTurnAfter(f.paseo, worker, null, "canceled");
+    assert.ok(Object.values(f.state().deliveryState!).every(cursor => !cursor.pausedReason));
+    assert.deepEqual(f.state().parentAlerts ?? [], []);
+    assert.equal(bell.getActiveTurnAgentIds().has(worker.id), anonymous);
+    if (anonymous) {
+      await f.runtime.onAgentTurnAfter(f.paseo, worker, null, "canceled");
+      assert.ok(Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === "user_canceled"));
+    }
+  });
+}
+
+for (const probe of ["timeline", "refresh"]) {
+  test("anonymous cancellation survives a predecessor awaiting " + probe, async t => {
+    const f = await fixture(t);
+    await f.plan([task("api")]);
+    const worker = f.agent("api");
+    const before = () => f.runtime.onAgentTurnBefore(f.paseo, worker, null);
+    const after = (outcome: "completed" | "canceled") => f.runtime.onAgentTurnAfter(f.paseo, worker, null, outcome);
+    if (probe === "refresh") {
+      await before();
+      await after("completed");
+    }
+    await before();
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    let started = false;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === worker.id && !started) {
+        const wait = async () => { started = true; await gate; return null; };
+        if (probe === "refresh") Object.assign(handle, { refresh: wait });
+        else Object.assign(handle.timeline, { refetch: wait });
+      }
+      return handle;
+    });
+    const old = after("completed");
+    assert.ok(started);
+    await before();
+    release();
+    await old;
+    await after("canceled");
+    assert.ok(Object.values(f.state().deliveryState!).some(cursor => cursor.pausedReason === "user_canceled"));
+    assert.deepEqual(f.state().parentAlerts?.map(alert => alert.kind), ["turn_canceled"]);
+  });
+}
+
+for (const status of ["blocked", "failed"] as const) {
+  test("v0.21.1 " + status + " outbox survives worker closure with peer wake off and a corrupt unrelated snapshot", async t => {
+    const f = await fixture(t);
+    f.settings.swarmMode.peerWake = false;
+    await f.plan([task("api")]);
+    const actor = f.agent("api");
+    f.desktop.add(f.root.id);
+    await f.board({ operationId: "take", action: "claim", taskId: "api", expectedVersion: 1 }, actor);
+    await f.board({ operationId: "start", action: "update", taskId: "api", status: "in_progress", expectedVersion: 2 }, actor);
+    await f.board({ operationId: "alert", action: "update", taskId: "api", status, blocker: "private-marker", expectedVersion: 3 }, actor);
+    const record = f.state().parentAlerts![0];
+    assert.equal(record.kind, status === "failed" ? "task_failed" : "task_stalled");
+    const intent = f.state().pendingNotifications!.find(item => item.fromSeq === record.progressEpoch);
+    assert.ok(intent && !intent.needsResync && intent.peerWakeRequired === false);
+    assert.equal(f.state().criticalAlerts![0].peerWakeRequired, false);
+    f.rows.delete(actor.id);
+    await f.runtime.onAgentEnded(f.paseo, actor);
+    assert.equal(f.state().criticalAlerts?.[0]?.recipientAgentId, f.root.id);
+    await f.restart();
+    await writeFile(join(f.directory, "state", "0".repeat(32) + ".json"), "{");
+    f.desktop.clear();
+    f.runtime.observePaseo(f.paseo);
+    await until(() => f.state()?.parentAlerts?.[0]?.status === "settled");
+    const messages = f.sends.filter(item => item.id === f.root.id);
+    assert.equal(messages.length, 1);
+    assert.partialDeepStrictEqual(messages[0].options, {
+      sourceAgentId: actor.id, sourceAgentServerId: serverId, messageId: record.messageId,
+    });
+    assert.match(messages[0].text, status === "failed" ? /TASK_FAILED/ : /TASK_BLOCKED/);
+    assert.doesNotMatch(messages[0].text, /private-marker/);
+  });
+}
+
+test("v0.21.1 active complete_run drains first and preserves operation identity across queue failure and restart", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t, { refuseTaskId: "api", async onSend() { throw new Error("transport"); } });
+  await f.plan([task("api")]);
+  await until(() => f.state().parentAlerts?.[0]?.status === "outcome_unknown");
+  const messageId = f.state().parentAlerts![0].messageId;
+  const complete = { action: "complete_run", operationId: "finish", expectedVersion: f.state().board.revision };
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let available = false;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === f.root.id) Object.assign(handle.queue, { list: async () => {
+      if (!available) throw new Error("temporarily unavailable");
+      return { held: false, items: [{ id: messageId }] };
+    } });
+    return handle;
+  });
+  t.mock.timers.tick(f.state().parentAlerts![0].nextRetryAtMs! - Date.now());
+  const first = await f.runtime.executeBoardAction(f.paseo, f.root, complete);
+  assert.partialDeepStrictEqual(first, { ok: false, code: "INVALID_TRANSITION" });
+  assert.equal(f.state().board.status, "draining");
+  assert.partialDeepStrictEqual(f.state().parentAlerts?.[0], { status: "outcome_unknown", messageId,
+    lastErrorCode: "RECEIPT_UNAVAILABLE" });
+  const retryAt = f.state().parentAlerts![0].nextRetryAtMs!;
+  await f.restart();
+  t.mock.timers.tick(retryAt - Date.now());
+  available = true;
+  await writeFile(join(f.directory, "state", "0".repeat(32) + ".json"), "{");
+  f.runtime.observePaseo(f.paseo);
+  await until(() => f.state()?.parentAlerts?.[0]?.status === "settled");
+  await rm(join(f.directory, "state", "0".repeat(32) + ".json"));
+  await f.board(complete);
+  assert.equal(f.state().board.status, "completed");
+  assert.partialDeepStrictEqual(await f.board(complete), { replayed: true });
+  assert.equal(f.sends.length, 1);
+});
+
+test("v0.21.1 held queue suppresses claimed warnings until Watchdog observes its release", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan([task("api")]);
+  const worker = f.agent("api");
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let held = true;
+  let reads = 0;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === worker.id) Object.assign(handle.queue, { list: async () => {
+      if (f.store.isRootLockHeld()) f.failures.push("held probe under lock");
+      reads++;
+      return { held, items: [] };
+    } });
+    return handle;
+  });
+  await f.board({ action: "claim", taskId: "api", operationId: "take", expectedVersion: 1 }, worker);
+  await f.runtime.flush();
+  const warnings = () => f.runtime["watchdog"].getSummary(JSON.stringify([serverId, f.root.id]))?.warnings ?? [];
+  const count = reads;
+  t.mock.timers.tick(180_001);
+  await f.runtime.flush();
+  assert.ok(reads > count);
+  assert.ok(!warnings().some(item => item.kind === "claimed_not_started"));
+  held = false;
+  t.mock.timers.tick(8000);
+  await f.runtime.flush();
+  assert.ok(warnings().some(item => item.kind === "claimed_not_started"));
+});
+
+for (const draining of [false, true]) {
+  test("v0.21.1 Watchdog recovers a cold uncertain dispatch without a new host hook, draining=" + draining, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const f = await fixture(t, { async onSend() { throw new Error("unconfirmed"); } });
+    f.desktop.add(f.root.id);
+    await f.plan([task("api")]);
+    const job = f.state().dispatchJobs![0];
+    assert.equal(job.phase, "outcome_unknown");
+    if (draining) success(await f.store.markDraining(serverId, f.root.id));
+    await f.restart();
+    await writeFile(join(f.directory, "state", "0".repeat(32) + ".json"), "{");
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    let available = false;
+    let probes = 0;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === job.preallocatedAgentId) Object.assign(handle.queue, { list: async () => {
+        probes++;
+        if (!available) throw new Error("queue unavailable");
+        return { held: false, items: [{ id: job.initialMessageId }] };
+      } });
+      return handle;
+    });
+    f.runtime.observePaseo(f.paseo);
+    await f.runtime.flush();
+    assert.ok(probes);
+    const currentJob = () => f.state().dispatchJobs![0];
+    assert.equal(currentJob().phase, "outcome_unknown");
+    const cursor = () => Object.values(f.state().deliveryState!).find(item => item.inFlightMessageId === job.initialMessageId);
+    assert.ok(cursor());
+    t.mock.timers.tick(10_000);
+    await f.runtime.flush();
+    assert.equal(currentJob().recoveryCount, 2);
+    assert.ok(cursor());
+    available = true;
+    t.mock.timers.tick(20_000);
+    await f.runtime.flush();
+    assert.equal(currentJob().phase, "queued");
+    assert.equal(cursor(), undefined);
+    assert.equal(f.creates.length, 1);
+    assert.equal(f.sends.length, 1);
+  });
+}
+
+for (const entry of ["startup", "settings"]) {
+  test("cold excluded draining receipts settle without directory discovery via " + entry, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const f = await fixture(t, { async onSend() { throw new Error("TIMEOUT"); } });
+    f.desktop.add(f.root.id);
+    await f.plan([task("api")]);
+    const job = f.state().dispatchJobs![0];
+    assert.equal(job.phase, "outcome_unknown");
+    const alert = f.state().parentAlerts![0];
+    Object.assign(f.agent("api"), { pendingPermissions: [] });
+    success(await f.store.markDraining(serverId, f.root.id));
+    success(await f.store.saveState(f.state(), {
+      parentAlerts: ["frozen", "outcome_unknown"].map((status, index) => ({
+        ...alert, status: status as "frozen" | "outcome_unknown", digest: String(index).repeat(64),
+        messageId: "receipt-" + index, sendAttempted: true, frozenRecipientId: f.root.id,
+        frozenSourceAgentId: alert.sourceAgentId, nextRetryAtMs: undefined,
+      })),
+      parentAlertOverflows: [{ recipientId: f.root.id, count: 2, updatedAtMs: Date.now() }],
+      capacityDeferrals: [{ deliveryKey: Object.keys(f.state().deliveryState!)[0], reason: "unknown",
+        firstDeferredAtMs: Date.now(), lastCheckedAtMs: Date.now(), nextRetryAtMs: Date.now() }],
+    }));
+    await f.restart();
+    const prev = { ...f.settings };
+    f.settings.excludedDirectories = [f.main];
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    const scans = t.mock.method(f.paseo.agents, "list", async () => { throw new Error("excluded"); });
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      const receipt = id === f.root.id ? "receipt-0" : job.initialMessageId;
+      Object.assign(handle.queue, { list: async () => {
+        if (f.store.isRootLockHeld()) f.failures.push("queue under lock");
+        return { held: false, items: [{ id: receipt }] };
+      } });
+      return handle;
+    });
+    if (entry === "settings") {
+      await f.store.ensureLoaded(serverId, f.root.id);
+      assert.equal(f.state().reconciled, false);
+      f.runtime["observedPaseo"] = f.paseo;
+      await f.runtime.onSettingsChanged(f.settings, prev);
+    } else f.runtime.observePaseo(f.paseo);
+    await f.runtime.flush();
+    assert.deepEqual(f.state().parentAlerts?.map(a => a.status), ["settled", "suppressed"]);
+    assert.equal(f.state().parentAlertOverflows, undefined);
+    assert.equal(f.state().capacityDeferrals, undefined);
+    assert.equal(f.state().dispatchJobs![0].phase, "queued");
+    assert.ok(Object.values(f.state().deliveryState!).every(cursor => !cursor.inFlightMessageId));
+    assert.equal(f.runtime["views"].size, 0);
+    assert.equal(scans.mock.callCount(), 0);
+    assert.equal(f.runtime["watchdog"].getNextDeadlineMs(), null);
+    assert.deepEqual([f.creates.length, f.sends.length], [1, 1]);
+  });
+}
+
+test("a settings change probes an uncertain handoff immediately and Watchdog confirms it without resending", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t, { async onSend() { throw new Error("TIMEOUT"); } });
+  f.desktop.add(f.root.id);
+  await f.plan([task("api")]);
+  const job = f.state().dispatchJobs![0];
+  assert.equal(job.phase, "outcome_unknown");
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let probes = 0;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === job.preallocatedAgentId) Object.assign(handle.queue, { list: async () => {
+      if (f.store.isRootLockHeld()) f.failures.push("queue under lock");
+      if (++probes < 5) throw new Error("offline");
+      return { held: false, items: [{ id: job.initialMessageId }] };
+    } });
+    return handle;
+  });
+  await disableSwarm(f);
+  await f.runtime.flush();
+  assert.equal(probes, 1);
+  for (const [index, delay] of [10_000, 20_000, 30_000, 30_000].entries()) {
+    assert.equal(f.state().dispatchJobs![0].phase, "outcome_unknown");
+    assert.ok(Object.values(f.state().deliveryState!).some(c => c.inFlightMessageId === job.initialMessageId));
+    t.mock.timers.tick(delay - 1);
+    await f.runtime.flush();
+    assert.equal(probes, index + 1);
+    t.mock.timers.tick(1);
+    await f.runtime.flush();
+    assert.equal(probes, index + 2);
+  }
+  t.mock.timers.tick(30_000);
+  await f.runtime.flush();
+  assert.equal(probes, 5);
+  assert.equal(f.state().dispatchJobs![0].phase, "queued");
+  assert.ok(Object.values(f.state().deliveryState!).every(c => !c.inFlightMessageId));
+  assert.equal(f.sends.length, 1);
+});
+
+test("disabling Swarm starts the first draining probe of a frozen parent and schedules its retry", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan([task("api")]);
+  f.desktop.add(f.root.id);
+  await f.runtime.onAgentEnded(f.paseo, f.agent("api"));
+  const alert = f.state().parentAlerts![0];
+  success(await f.store.saveState(f.state(), { parentAlerts: [{
+    ...alert, status: "frozen", frozenRecipientId: f.root.id, frozenSourceAgentId: alert.sourceAgentId,
+    sendAttempted: true, nextRetryAtMs: undefined,
+  }] }));
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let probes = 0;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === f.root.id) Object.assign(handle.queue, { list: async () => {
+      if (f.store.isRootLockHeld()) f.failures.push("queue under lock");
+      if (++probes === 1) throw new Error("offline");
+      return { held: false, items: [{ id: alert.messageId }] };
+    } });
+    return handle;
+  });
+  await disableSwarm(f);
+  await f.runtime.flush();
+  assert.equal(probes, 1);
+  assert.equal(f.state().parentAlerts![0].nextRetryAtMs, Date.now() + 2_000);
+  t.mock.timers.tick(2_000);
+  await f.runtime.flush();
+  assert.equal(probes, 2);
+  assert.equal(f.state().parentAlerts![0].status, "settled");
+  assert.equal(f.sends.length, 1);
+});
+
+for (const parentAlert of [false, true]) {
+  test("v0.21.1 a timeout crossing into draining keeps the frozen receipt until Watchdog confirms it, parent=" + parentAlert, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    const f = await fixture(t, {
+      refuseTaskId: parentAlert ? "api" : undefined,
+      async onSend() {
+        if (!parentAlert && f.sends.length === 1) return;
+        await pending;
+        throw new Error("TIMEOUT");
+      },
+    });
+    await f.plan([task("api")]);
+    if (!parentAlert) await finish(f, "api");
+    t.mock.timers.tick(500);
+    await until(() => f.sends.some(send => send.id === f.root.id));
+    const messageId = f.sends.at(-1)!.options.messageId;
+    await disableSwarm(f);
+    const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+    let available = false;
+    t.mock.method(f.paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === f.root.id) Object.assign(handle.queue, { list: async () => {
+        if (!available) throw new Error("queue unavailable");
+        return { held: false, items: [{ id: messageId }] };
+      } });
+      return handle;
+    });
+    release();
+    const receipt = () => parentAlert ? f.state().parentAlerts?.find(alert => alert.messageId === messageId)
+      : Object.values(f.state().deliveryState!).find(cursor => cursor.inFlightMessageId === messageId);
+    await until(() => !!receipt()?.receiptProbes || !receipt() || f.state().parentAlerts?.[0]?.status === "suppressed");
+    assert.equal(receipt()?.receiptProbes, 1);
+    await f.runtime.flush();
+    available = true;
+    t.mock.timers.tick(2_000);
+    await f.runtime.flush();
+    if (parentAlert) assert.equal(f.state().parentAlerts![0].status, "settled");
+    else {
+      assert.equal(receipt(), undefined);
+      assert.equal(f.state().journal!.events.findLast(event => event.kind === "peer_wake")?.summary, "ACCEPTED");
+    }
+    assert.equal(f.sends.filter(send => send.id === f.root.id).length, 1);
+  });
+}

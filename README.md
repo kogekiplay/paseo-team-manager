@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.21.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.21.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 ## Features
 
@@ -240,7 +240,14 @@ v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders
 
 ### Offline rollback from v0.21 to v0.20
 
-Stop the host and back up settings and Swarm snapshots together. Using v0.21, run `preflightSwarmRootV021ToV020` from `server/swarm-snapshot-compat.ts` on each parsed Root snapshot. Check `ok` and `issues`. v0.20 accepts at most 128 KiB of private state, 32 wake attempts and 12 tasks per plan receipt or digest. A job containing `stagedDeadlineMs` also requires v0.21. The preflight reports frozen deliveries (`UNSETTLED_DELIVERY`), pending dispatch jobs (`UNSETTLED_DISPATCH`) and unexpired reservations (`UNSETTLED_RESERVATION`) separately. If any check fails, finish the run under v0.21 and allow snapshot retirement, or restore a matching v0.20 backup.
+Stop the host and back up settings and Swarm snapshots together. Using v0.21.1, run `preflightSwarmRootV021ToV020` from `server/swarm-snapshot-compat.ts` on each parsed Root snapshot. Check `ok` and `issues`. v0.20 accepts at most 128 KiB of private state, 32 wake attempts and 12 tasks per plan receipt or digest. A job containing `stagedDeadlineMs` also requires v0.21. The preflight reports frozen deliveries (`UNSETTLED_DELIVERY`), pending dispatch jobs (`UNSETTLED_DISPATCH`) and unexpired reservations (`UNSETTLED_RESERVATION`) separately.
+
+Two additional checks apply in v0.21.1.
+
+- `UNSETTLED_PARENT_ALERTS` blocks rollback while a parent alert awaits reconciliation, a record retains an unconsumed `frozenOverflowCount`, or `parentAlertOverflows` contains any rows.
+- `V0211_PRIVATE_FIELDS` flags any of the four private arrays `parentAlerts`, `parentAlertOverflows`, `parentAlertDedupKeys` and `capacityDeferrals`. New writes omit each empty array before measuring private state. Previously saved fields, including `parentAlertOverflows: []` and deduplication keys from settled alerts, still block rollback. An explicit `peerWakeRequired` on a pending notification or retained critical alert also triggers this check.
+
+If any check fails, finish the run under v0.21.1, allow the snapshot to retire and repeat the preflight, or restore a matching v0.20 backup.
 
 Once all snapshots pass, run `downgradeTeamSettingsV021ToV020` from `shared/settings.ts` on a copy of the settings. Verify that the projection removes `swarmMode.dispatchStyle` and preserves version 9. Install the projected settings offline before starting v0.20.
 
@@ -275,7 +282,7 @@ function projectForV018(settings: unknown, roots: unknown[]) {
 }
 ```
 
-3. The projector requires `completed` for every run, including runs that entered `draining`. On any reported issue, use the original files with v0.19 to settle the run and repeat the projection. Verify that settings retain version 9 and the activation window, with `autoDispatch`, `peerWake` and `fixedExpiresAt` removed. The v1 snapshots lose private delivery and launch state. The projection removes `toTaskId` from both messages and journal events. Task-directed messages retain their frozen recipients, `blocker` becomes `finding`, and history through the last `peer_wake` is evicted. Older cursors require a fresh board.
+3. The projector requires `completed` for every run, including runs that entered `draining`. When checking a newer snapshot, `downgradeSwarmRootV019ToV018` reports `PENDING_PARENT_ALERTS` for outstanding parent alerts, unconsumed frozen counts or a nonempty `parentAlertOverflows` table. Resolve reported issues with the original files and the version that wrote them, then repeat the projection. Verify that settings retain version 9 and the activation window, with `autoDispatch`, `peerWake` and `fixedExpiresAt` removed. The v1 snapshots lose private delivery and launch state. The projection removes `toTaskId` from both messages and journal events. Task-directed messages retain their frozen recipients, `blocker` becomes `finding`, and history through the last `peer_wake` is evicted. Older cursors require a fresh board.
 4. After all files pass, replace the settings and each snapshot offline, preserving filenames, ownership and permissions. Install v0.18.x and restart the host. To undo the rollback, stop the host and restore v0.19 with the matching settings and snapshot backup.
 
 ### Offline rollback from v0.17 to v0.16.x or earlier
@@ -356,7 +363,7 @@ You can still open a top-level human session, create an [explicit nested Command
 
 If a local parent lookup times out, the server checks the host directory. If it still cannot verify the parent or a Lead's ticket binding, it stops the launch with `SWARM_DISPATCH_VERIFICATION_UNAVAILABLE`. Retry after the host or run storage recovers.
 
-Paseo 0.22.x removes `paseo.parent-agent-id` for legacy `relationship: { kind: "detached" }` creation. A parentless request with a team role, preset or Swarm marker still needs authorization when enforcement applies to the workspace, directory or session. This includes a session that explicitly enables team mode and supplies `paseo-team-manager.presetId` in a disabled workspace. An explicit Commander may select a preset. A conflicting role, an unverified dispatch marker or a record of stripped dispatch fields overrides that exemption.
+Paseo 0.22.x removes `paseo.parent-agent-id` for legacy `relationship: { kind: "detached" }` creation. Composer can open a top-level Commander without a parent by setting or clearing the exact, unquoted key `metadata["paseo-team-manager.presetId"]`. When enforcement applies to the workspace, directory or session, the server checks role, preset and Swarm markers in `labels`, team keys in `metadata` (`paseo-team-manager.role`, `preset`, quoted `presetId`, `swarm-*` and `swarmUnverified`), and manual tickets. These checks also apply when a session explicitly enables team mode in a disabled workspace. An explicit Commander may select a preset. A conflicting role, an unverified dispatch marker or a record of stripped dispatch fields overrides that exemption.
 
 The server checks quoted keys in both labels and metadata. For a new foreground session it injects Swarm tools and instructions only from a verified settings snapshot. If settings recover or change during the open hook, the server rechecks dispatch authorization before injection.
 
@@ -453,6 +460,8 @@ With automatic dispatch enabled, the service checks the caller’s live tool acc
 
 To use an existing checkout, set `isolation: "worktree"` and `existingWorkspaceId` on a single task in `tasks`. The checkout must be a verified linked worktree belonging to the same project and parent workspace. The service checks the branch and physical directory, including empty worktrees. Each workspace ID may appear only once per batch.
 
+Before reuse, Swarm checks archived sessions that are still closing for active work, including sessions using the checkout through another workspace. It also checks archived session queues in the target workspace. Closed archives in other workspaces stay outside the scan budget so more than 2,000 unrelated sessions cannot hide a writer.
+
 Pass `autoDispatch: false` for manual creation in this batch. If SDK dispatch exceeds the caller’s permissions or the host cannot verify a capability, check `fallbackReason` and `hint`. A manual item uses the host’s own permission checks. Its compact `ptm_swarm` ticket is tied to the parent, role, workspace and attempt. The initial prompt directs the child to read the board for the full assignment.
 
 For `inherit`, the SDK starts the Worker at the verified workspace root even when the caller works in a subdirectory. Missing workspace evidence or a tool or sandbox restriction the SDK cannot enforce leads to manual dispatch. If permissions change during creation, the opening hook can reject the Worker before the provider starts.
@@ -491,11 +500,27 @@ On a `read` or `events` version conflict, call `read` with `runId` and `generati
 
 For a `mention`, choose exactly one of `toAgentId`, `toTaskId` or `toRoleId`. Role targeting expands to current members at write time, up to eight recipients for a member and 32 for the Root. Doorbell allows 64 deliveries per run per minute. Each minute the Root can send 32 directed mentions and each other sender can send eight. A directed `blocker` can identify the task that needs to act. The parent receives a separate redacted alert while the original text stays within its audience. Members see authorized messages and events for their current binding.
 
-Doorbell merges notifications for 500 ms. A completed turn or a Desktop QA release triggers another delivery check. The shared Watchdog rechecks persistent busy conditions every 8 seconds. After saving a message, Doorbell checks the live session, queue and Desktop QA lock again immediately before sending. A local deferral preserves the sender’s rate allowance. An attributable cancellation or failure pauses automatic messages for that binding, including during restart recovery. If Watchdog already retired an anonymous turn, an ambiguous late callback can clear busy status only after a fresh idle check. Delivery resumes for that binding after a new completed turn with matching user input in the host timeline. Failure alerts go to the parent once per attempt.
+Doorbell merges notifications for 500 ms. A completed turn or a Desktop QA release triggers another delivery check. The shared Watchdog rechecks persistent busy conditions every 8 seconds. After saving a message, Doorbell checks the live session, queue and Desktop QA lock again immediately before sending. A local deferral preserves the sender’s rate allowance. An attributable cancellation or failure pauses automatic messages for that binding, including during restart recovery. If Watchdog already retired an anonymous turn, an ambiguous late callback can clear busy status only after a fresh idle check. Delivery resumes for that binding after a new completed turn with matching user input in the host timeline.
 
 Reading the board or an event page acknowledges only the consecutive visible events covered by the response from the previous read position. A skipped page or truncated result leaves gaps unread. When older events have expired, page forward from `afterSeq` equal to `evictedThroughSeq` to cover the retained history. For an uncertain send, the service checks the host queue first and reuses the same ID, redacted text and authorized source for a retry. Each item in a retry must still be authorized under the current peer wake setting. A queue-confirmed mention keeps its unread position even when peer wake is off. If the original payload or authorization is unavailable and the queue stays unreadable, Doorbell makes up to three further checks before recording `DELIVERY_UNKNOWN` and moving on. Members can act on useful information without sending acknowledgment messages. Watch `peer_wake` in the activity feed for delivery outcomes, even when the task revision stays the same.
 
 After 180 seconds without task progress, Stall checks the current run’s members and their live queues. It prioritizes the oldest unread directed request, then a bound Worker ready to claim, an idle Worker with unblocked work, a Lead ready to summarize completed Helpers, and finally the Root for approvals, failures, dispatch or integration. Active turns, pending permissions, background work, held queues, in-flight dispatches and Desktop QA owners or waiters suppress reminders. Temporary exclusions trigger another check after 30 seconds when a reminder is due. If nobody can act safely, the dashboard receives a redacted reminder. At most three reminders are issued per progress period. Review the dashboard when reminders pause. New business progress resets the count.
+
+#### Parent alerts and recovery in v0.21.1
+
+Swarm host scans now exclude archived sessions by default. Swarm calls `ref.refresh()` on demand for missing callers, their ancestors and Desktop QA lock holders or waiters. This cuts daemon list traffic and prevents host-wide `HOST_UNAVAILABLE` errors when archived sessions push the total past the former 2,000-session limit.
+
+When the Root is the only member who can act on a stall, it can receive its own reminder. During an active run, Swarm also routes critical alerts from automatically dispatched members to their direct parent even with `peerWake` off. If a Helper’s Lead is unreachable or paused, an available Root takes over. Routine teammate notifications still require `peerWake`.
+
+- Swarm reports a task failure once per attempt. It also alerts the parent when a turn fails, is canceled, or ends with a recognized provider error despite a `completed` status. For example, a reply consisting of `request failed (code 503)` triggers an error alert. Swarm classifies the error as `upstream_5xx` and keeps the original output private.
+- Before releasing an exiting member’s binding, Swarm records unfinished work, including exits before claim. It checks whether any bound siblings still have work so the parent can wrap up when the last one exits. If a Lead exits with active Helpers, the Root receives a single alert covering the unfinished children.
+- A stale provider catalog triggers a refresh and another capacity check. Swarm retries deferred wake-ups and escalates prolonged waits as `capacity_starved`. The parent can inspect the roster and board to decide whether to free capacity or reassign work.
+
+Swarm persists parent alerts and their message IDs in the Root snapshot before sending. After a cold restart, it checks the host queue for uncertain deliveries before retrying. Saved deduplication keys prevent a repeated event from sending the same alert again.
+
+When the 256 alert slots fill, Swarm groups excess alerts by recipient and wake policy. `parentAlertOverflows` holds up to 256 buckets keyed by `(recipientId, peerWakeRequired)`. Each recipient can have one exempt bucket (`false`) and one gated bucket (`true` or a missing flag in an older row). Gated summaries wait while `peerWake` is off. Compaction preserves outstanding buckets within the 512 KiB private state budget.
+
+When Swarm freezes the message text, `frozenOverflowCount` records how many alerts the text already summarizes. Later arrivals accumulate separately in `overflowCount`. Only confirmed queue acceptance consumes the frozen count. If a board read settles the alert before enqueueing or delivery fails, Swarm restores that count for a follow-up.
 
 #### Claim files and review work
 

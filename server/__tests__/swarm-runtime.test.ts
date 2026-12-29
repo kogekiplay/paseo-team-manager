@@ -11,9 +11,9 @@ import {
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import {
-  MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_PLAN_OPERATION_DIGESTS, postSwarmMessage,
+  decideSwarmBrief, MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_PLAN_OPERATION_DIGESTS, postSwarmMessage,
 } from "../../shared/swarm-board.ts";
-import { getSwarmReservationEffectiveExpiryMs } from "../../shared/swarm-capacity.ts";
+import { DEFAULT_SWARM_RESERVATION_TTL_MS, getSwarmReservationEffectiveExpiryMs } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { SWARM_TICKET_LABEL_KEY } from "../../shared/swarm-plan.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
@@ -21,6 +21,7 @@ import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { handleWorkspaceTeamState } from "../rpc.ts";
 import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
+import { stageSwarmParentAlert } from "../swarm-doorbell.ts";
 import {
   SwarmPlanRequiredError, SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmOpenRequest,
   type SwarmPlanResult, type SwarmRuntimeServiceOptions,
@@ -974,6 +975,9 @@ test("dispatch gate blocks unplanned bare and role-labelled children of local an
   await assert.rejects(runtime.checkOpenDispatchGate(paseo, {
     ...childOpen(), labels: {}, parentAgentId: root.id, metadata: { [METADATA_KEYS.teamEnabled]: false },
   }), planRequired);
+  await assert.rejects(runtime.checkOpenDispatchGate(paseo, {
+    ...childOpen(), labels: {}, parentAgentId: root.id, metadata: { [METADATA_KEYS.presetId]: "default-fullstack" },
+  }), planRequired);
 });
 
 test("dispatch gate allows top-level, independent Commander, reconnect, background and disabled scopes", async t => {
@@ -1018,13 +1022,32 @@ test("dispatch gate allows top-level, independent Commander, reconnect, backgrou
   await assert.rejects(runtime.checkOpenDispatchGate(paseo, request), planRequired);
 });
 
+test("dispatch gate allows top-level Composer metadata without labels or a Commander marker", async t => {
+  const { runtime, paseo, env } = await fixture(t);
+  const request: SwarmOpenRequest = {
+    agentId: "human", purpose: "interactive", reason: "create", provider: root.provider,
+    workspaceId: root.workspaceId, cwd: root.cwd,
+  };
+  for (const enabled of [true, false]) {
+    env.settings.workspaceOverrides = { ws: { enabled } };
+    for (const metadata of [
+      { [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: "default-3d-modeling" },
+      { [METADATA_KEYS.presetId]: "default-fullstack" },
+      { [METADATA_KEYS.teamEnabled]: false, [METADATA_KEYS.presetId]: null },
+      { [METADATA_KEYS.teamEnabled]: null, [METADATA_KEYS.presetId]: null },
+    ]) {
+      assert.equal(await runtime.checkOpenDispatchGate(paseo, { ...request, metadata }), "allow");
+    }
+  }
+});
+
 test("dispatch gate requires authorization for detached team labels and metadata only in enabled scopes", async t => {
   const { runtime, paseo, env } = await fixture(t);
   const detached = { ...childOpen(), labels: {}, cwd: root.cwd };
   const check = (patch: Partial<SwarmOpenRequest>) => runtime.checkOpenDispatchGate(paseo, { ...detached, ...patch });
   const markerSets: Record<string, string>[] = [
-    { [LABEL_KEYS.role]: "backend" }, { [LABEL_KEYS.preset]: "default" },
-    { [METADATA_KEYS.presetId]: "default" }, { "'paseo-team-manager.presetId'": "default" },
+    { [LABEL_KEYS.role]: "backend" }, { [METADATA_KEYS.roleId]: "backend" },
+    { [LABEL_KEYS.preset]: "default-fullstack" }, { "'paseo-team-manager.presetId'": "default-fullstack" },
     { '"paseo-team-manager.preset"': "default" }, { "'paseo-team-manager.role'": "backend" },
     { [SWARM_LABEL_KEYS.dispatchId]: "unknown" }, { '"paseo-team-manager.swarm-extra"': "x" },
     { [SWARM_TICKET_LABEL_KEY]: "x" },
@@ -1033,6 +1056,7 @@ test("dispatch gate requires authorization for detached team labels and metadata
     assert.equal(await check({ labels: markers }), "require-authorization");
     assert.equal(await check({ metadata: markers }), "require-authorization");
   }
+  assert.equal(await check({ labels: { [METADATA_KEYS.presetId]: "default-fullstack" } }), "require-authorization");
   const labels = { [LABEL_KEYS.role]: "backend" };
   assert.equal(await check({ labels, metadata: { [METADATA_KEYS.teamEnabled]: false } }), "require-authorization");
   assert.equal(await check({ labels: { [LABEL_KEYS.kind]: "commander" } }), "allow");
@@ -1045,6 +1069,9 @@ test("dispatch gate requires authorization for detached team labels and metadata
   assert.equal(await check({}), "allow");
   env.settings.workspaceOverrides = { ws: { enabled: false } };
   assert.equal(await check({ labels }), "allow");
+  assert.equal(await check({ labels, metadata: {
+    [METADATA_KEYS.teamEnabled]: true, [METADATA_KEYS.presetId]: "default-fullstack",
+  } }), "require-authorization");
   assert.equal(await check({ metadata: {
     '"paseo-team-manager.enabled"': true, "'paseo-team-manager.presetId'": "default-fullstack",
   } }), "require-authorization");
@@ -1149,9 +1176,9 @@ test("archive protection covers active owners, reservations, pending wakeups and
   assert.ok(runtime.getAllProtectedAgentIds().has("overflow"));
 });
 
-test("deactivation clears scheduler, drains without terminating owners, and emits reset", async t => {
+test("deactivation removes the idle Root, drains without terminating owners, and emits reset", async t => {
   const watchdog = new SwarmWatchdogScheduler({ evaluateRoot: async () => null });
-  const clear = t.mock.method(watchdog, "clearAll");
+  const remove = t.mock.method(watchdog, "removeRoot");
   const { env, dispatch, board, attach, runtime, state, rows } = await fixture(t, 3, { watchdog });
   const worker = await attach(success(await dispatch(plan("x"))).dispatches[0], "worker");
   success(await board(claim("x"), worker));
@@ -1160,7 +1187,7 @@ test("deactivation clears scheduler, drains without terminating owners, and emit
   const prev = env.settings;
   env.settings = { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
   await runtime.onSettingsChanged(env.settings, prev);
-  assert.equal(clear.mock.callCount(), 1);
+  assert.ok(remove.mock.calls.some(call => call.arguments[0] === JSON.stringify(["local", root.id])));
   assert.equal(state().board.status, "draining");
   assert.ok(events.some(event => event.reason === "reset"));
   assert.equal(rows[1].status, "running");
@@ -1169,6 +1196,692 @@ test("deactivation clears scheduler, drains without terminating owners, and emit
   success(await board({ action: "complete_run", operationId: "complete", expectedVersion: state().board.revision }));
   assert.equal(state().board.status, "completed");
   assert.deepEqual(runtime.getAllProtectedAgentIds(), new Set());
+});
+
+for (const change of ["disable Swarm", "exclude the Root directory"] as const) {
+  test("reset remains the final event for an idle draining Root after settings " + change, async t => {
+    const { env, dispatch, runtime, state } = await fixture(t);
+    success(await dispatch(plan("idle")));
+    await runtime.flush();
+    const events: SwarmUpdatesEvent[] = [];
+    runtime.subscribeUpdates({ workspaceId: root.workspaceId }, event => events.push(event));
+    const notify = t.mock.method(runtime["watchdog"], "notifyRootActivity");
+    const prev = env.settings;
+    env.settings = change === "disable Swarm"
+      ? { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } }
+      : { ...prev, excludedDirectories: [root.cwd] };
+    await runtime.onSettingsChanged(env.settings, prev);
+    await runtime.flush();
+    assert.equal(state().board.status, "draining");
+    assert.equal(events.at(-1)?.reason, "reset");
+    assert.equal(notify.mock.callCount(), 0);
+    assert.equal(runtime["watchdog"].getNextDeadlineMs(), null);
+  });
+}
+
+for (const retry of [false, true]) {
+  test("settings probe a draining parent receipt and retire the scheduler after settlement, retry=" + retry, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { env, dispatch, runtime, state, paseo } = await fixture(t);
+    success(await dispatch(plan("receipt")));
+    await runtime.flush();
+    const alert = stageSwarmParentAlert(state(), {}, {
+      ticket: { ...state().reservations[0], deliveryOwner: "native" }, kind: "turn_failed",
+    }, env.now);
+    assert.ok(alert);
+    success(await runtime["store"].saveState(state(), { parentAlerts: [{
+      ...alert, status: "frozen", frozenRecipientId: root.id, frozenSourceAgentId: alert.sourceAgentId, sendAttempted: true,
+    }] }));
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    let probes = 0;
+    t.mock.method(paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === root.id) Object.assign(handle, { queue: { list: async () => {
+        probes++;
+        if (retry && probes === 1) throw new Error("offline");
+        return { held: false, items: [{ id: alert.messageId }] };
+      } } });
+      return handle;
+    });
+    const prev = env.settings;
+    env.settings = { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
+    await runtime.onSettingsChanged(env.settings, prev);
+    assert.equal(state().board.status, "draining");
+    assert.equal(probes, 1);
+    const watchdog = runtime["watchdog"];
+    if (retry) {
+      assert.equal(state().parentAlerts![0].nextRetryAtMs, env.now + 2_000);
+      assert.equal(watchdog.getNextDeadlineMs(), env.now + 2_000);
+      env.now += 2_000;
+      t.mock.timers.tick(2_000);
+      await runtime.flush();
+      assert.equal(probes, 2);
+    }
+    assert.equal(state().parentAlerts![0].status, "settled");
+    assert.equal(watchdog.getNextDeadlineMs(), null);
+    assert.deepEqual(watchdog.listSummaries(), []);
+  });
+}
+
+for (const restored of ["nested", "top-level", "metadata"]) {
+  test("cold workspace fallback waits for Commander identity before applying defaults, " + restored, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { env, dispatch, runtime, rows, paseo, options } = await fixture(t);
+    const nested = { ...root, cwd: "/project", parentAgentId: "outer", labels: { [LABEL_KEYS.kind]: "commander" } };
+    rows[0] = nested;
+    success(await dispatch(plan("identity"), nested));
+    await runtime.dispose();
+    const service = new SwarmRuntimeService(options);
+    t.after(() => service.dispose());
+    const prev = env.settings;
+    env.settings = { ...prev, autoApplyToNewTopLevelAgents: false, excludedDirectories: ["/elsewhere"] };
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    let missing = true;
+    t.mock.method(paseo.workspaces, "ref", (id: string) => ({
+      refresh: async () => ({ id, workspaceDirectory: "/project" }),
+    }));
+    t.mock.method(paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (missing && id === root.id) Object.assign(handle, { refresh: async () => null });
+      return handle;
+    });
+    await service["store"].ensureLoaded("local", root.id);
+    service["observedPaseo"] = paseo;
+    const drain = t.mock.method(service["store"], "markDraining");
+    const status = () => service.getRootRunSnapshot("local", root.id)?.board.status;
+    await service.onSettingsChanged(env.settings, prev);
+    assert.equal(status(), "active");
+    assert.equal(drain.mock.callCount(), 0);
+    assert.equal(service["watchdog"].getNextDeadlineMs(), env.now + 2000);
+    missing = false;
+    if (restored === "top-level") rows[0] = { ...root, cwd: "/project" };
+    if (restored === "metadata") rows[0] = { ...root, cwd: undefined, metadata: { [METADATA_KEYS.teamEnabled]: true } };
+    env.now += 2000;
+    t.mock.timers.tick(2000);
+    await service.flush();
+    assert.equal(status(), restored === "top-level" ? "draining" : "active");
+    assert.equal(service["watchdog"].getNextDeadlineMs(), null);
+  });
+}
+
+for (const source of ["auto-expiry", "cold settings", "cold watchdog", "cold workspace", "cold override", "cold startup", "cold offline",
+  "cold expiry", "cold load", "concurrent load", "cold draining load", "cold load expiry", "ready expiry", "ready draining"]) {
+  test("frozen receipt survives " + source + " changing active to draining", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { env, dispatch, runtime, state, paseo, options, directory } = await fixture(t);
+    const hot = source === "auto-expiry";
+    if (source.endsWith("expiry")) env.settings.swarmMode.expiresAt = env.now + 10;
+    success(await dispatch(plan("frozen")));
+    await runtime.flush();
+    const alert = stageSwarmParentAlert(state(), {}, {
+      ticket: { ...state().reservations[0], deliveryOwner: "native" }, kind: "turn_failed",
+    }, env.now)!;
+    success(await runtime["store"].saveState(state(), { parentAlerts: [{
+      ...alert, status: "frozen", frozenRecipientId: root.id, frozenSourceAgentId: alert.sourceAgentId, sendAttempted: true,
+    }] }));
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    let probes = 0;
+    let offline = source === "cold offline";
+    const workspaceRef = paseo.workspaces.ref.bind(paseo.workspaces);
+    t.mock.method(paseo.workspaces, "ref", (id: string) => {
+      if (offline) throw new Error("offline");
+      return workspaceRef(id);
+    });
+    t.mock.method(paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      if (id === root.id) {
+        if (offline) Object.assign(handle, { refresh: async () => { throw new Error("offline"); } });
+        if (source === "cold workspace" || source === "cold override") Object.assign(handle, { refresh: async () => null });
+        Object.assign(handle, { queue: { list: async () => {
+          if (++probes === 1) throw new Error("offline");
+          return { held: false, items: [{ id: alert.messageId }] };
+        } } });
+      }
+      return handle;
+    });
+    if (source === "cold draining load") success(await runtime["store"].markDraining("local", root.id));
+    const service = hot ? runtime : new SwarmRuntimeService(options);
+    const current = () => service.getRootRunSnapshot("local", root.id)!;
+    if (hot) {
+      env.now += 10;
+      t.mock.timers.tick(10);
+    } else {
+      await runtime.dispose();
+      t.after(() => service.dispose());
+      const prev = env.settings;
+      if (source === "cold override") {
+        env.settings = { ...prev, workspaceOverrides: { [root.workspaceId]: { enabled: false } } };
+      } else if (!source.endsWith("expiry")) {
+        env.settings = { ...prev, excludedDirectories: [source === "cold workspace" ? directory : root.cwd] };
+      }
+      if (source === "cold startup") {
+        Object.assign(paseo, { hosts: { list: async () => ({ self: { serverId: "local" } }) } });
+        service.observePaseo(paseo);
+        await service.flush();
+      } else {
+        service["observedPaseo"] = paseo;
+        if (source.includes("load")) {
+          const events: SwarmUpdatesEvent[] = [];
+          service.subscribeUpdates({ rootCommanderId: root.id }, event => events.push(event));
+          const reads = source === "concurrent load" ? 3 : 1;
+          const [loaded] = await Promise.all(Array.from({ length: reads }, () => service.loadRun("local", root.id)));
+          assert.equal(loaded?.board.status, source.endsWith("expiry") ? "active" : "draining");
+          const transitioned = source === "cold load" || source === "concurrent load";
+          assert.equal(events.filter(event => event.reason === "reset").length, transitioned ? 1 : 0);
+          if (transitioned) assert.equal(probes, 1);
+        } else {
+          await service["store"].ensureLoaded("local", root.id);
+          if (source === "cold watchdog" || source.endsWith("expiry")) {
+            await service["watchdog"].notifyRootActivity(JSON.stringify(["local", root.id]));
+          } else await service.onSettingsChanged(env.settings, prev);
+        }
+        if (source.endsWith("expiry")) {
+          assert.equal(current().board.status, "active");
+          assert.equal(service["watchdog"].getNextDeadlineMs(), env.now + 10);
+          if (source === "ready expiry") env.ready = false;
+          env.now += 10;
+          t.mock.timers.tick(10);
+          if (source === "ready expiry") {
+            assert.equal(probes, 0);
+            env.ready = true;
+            service.onSettingsReady();
+          }
+        }
+        if (offline) {
+          assert.equal(current().board.status, "active");
+          assert.equal(service["watchdog"].getNextDeadlineMs(), env.now + 2_000);
+          offline = false;
+          env.now += 2_000;
+          t.mock.timers.tick(2_000);
+        }
+      }
+      assert.equal(service["views"].size, 0);
+    }
+    await service.flush();
+    assert.equal(current().board.status, "draining");
+    assert.equal(probes, 1);
+    assert.equal(service["watchdog"].getNextDeadlineMs(), env.now + 2_000);
+    if (source === "ready draining") env.ready = false;
+    env.now += 2_000;
+    t.mock.timers.tick(2_000);
+    if (source === "ready draining") {
+      assert.equal(probes, 1);
+      env.ready = true;
+      service.onSettingsReady();
+    }
+    await service.flush();
+    assert.equal(probes, 2);
+    assert.equal(current().parentAlerts![0].status, "settled");
+    assert.equal(service["watchdog"].getNextDeadlineMs(), null);
+  });
+}
+
+async function stagedDispatch(t: TestContext) {
+  const context = await fixture(t);
+  const { dispatch, runtime, state } = context;
+  success(await dispatch({ ...plan("write-backoff"), autoDispatch: false }));
+  await runtime.flush();
+  const store = runtime["store"];
+  const [ticket] = state().reservations;
+  const [job] = state().dispatchJobs!;
+  // Simulate shutdown after staging the dispatch, before any host effects.
+  success(await store.saveState(state(), {
+    reservations: [{ ...ticket, ticketDigest: undefined, autoDispatch: true, deliveryOwner: "doorbell",
+      expiresAtMs: ticket.createdAtMs + DEFAULT_SWARM_RESERVATION_TTL_MS }],
+    dispatchJobs: [{ ...job, phase: "staged", errorCode: null, deliveryOwner: "doorbell" }],
+  }));
+  return context;
+}
+
+test("direct cold loadRun schedules the active dispatch lease without a view", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { env, runtime, paseo, options } = await stagedDispatch(t);
+  await runtime.dispose();
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  cold["observedPaseo"] = paseo;
+  const state = await cold.loadRun("local", root.id);
+  assert.equal(state?.board.status, "active");
+  assert.equal(cold["views"].size, 0);
+  assert.equal(cold["watchdog"].getNextDeadlineMs(), env.now + 90_000);
+  env.now += 90_000;
+  t.mock.timers.tick(90_000);
+  await cold.flush();
+  assert.equal(cold.getRootRunSnapshot("local", root.id)?.reconciled, true);
+  assert.equal(cold["views"].size, 1);
+  assert.notEqual(cold.getRootRunSnapshot("local", root.id)?.dispatchJobs![0].phase, "staged");
+});
+
+test("unrelated settings preserve a draining dispatch write retry and its absolute deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { env, runtime, state } = await stagedDispatch(t);
+  const store = runtime["store"];
+  success(await store.markDraining("local", root.id));
+  env.settings = { ...env.settings, swarmMode: { ...env.settings.swarmMode, enabled: false } };
+  env.now += 90_000;
+  const watchdog = runtime["watchdog"];
+  const key = JSON.stringify(["local", root.id]);
+  const save = store.saveState.bind(store);
+  let attempts = 0;
+  store.saveState = async (...args: Parameters<typeof save>) => {
+    if (++attempts <= 4) return { ok: false, code: "WRITE_FAILED" };
+    return save(...args);
+  };
+  const advance = async (ms: number) => {
+    env.now += ms;
+    t.mock.timers.tick(ms);
+    await runtime.flush();
+  };
+  await watchdog.notifyRootActivity(key);
+  for (const delay of [2000, 5000]) {
+    assert.equal(watchdog.getNextDeadlineMs(), env.now + delay);
+    await advance(delay);
+  }
+  const deadline = env.now + 15_000;
+  assert.equal(attempts, 3);
+  assert.equal(watchdog.getNextDeadlineMs(), deadline);
+  await advance(1000);
+  const prev = env.settings;
+  env.settings = { ...prev, excludedDirectories: ["/unrelated"] };
+  await runtime.onSettingsChanged(env.settings, prev);
+  assert.equal(attempts, 3);
+  assert.equal(watchdog.getNextDeadlineMs(), deadline);
+  await advance(14_000);
+  assert.equal(attempts, 4);
+  assert.equal(watchdog.getNextDeadlineMs(), env.now + 30_000);
+  await advance(30_000);
+  assert.equal(attempts, 5);
+  assert.equal(state().dispatchJobs![0].phase, "cancelled");
+  assert.equal(watchdog.getNextDeadlineMs(), null);
+  assert.equal(watchdog["roots"].get(key)?.expiryRetries ?? 0, 0);
+});
+
+test("a draining parent write backs off, resets after progress and settles without a resend", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { env, dispatch, runtime, state, paseo } = await fixture(t);
+  success(await dispatch(plan("write-retry")));
+  await runtime.flush();
+  const store = runtime["store"];
+  const alert = stageSwarmParentAlert(state(), {}, {
+    ticket: { ...state().reservations[0], deliveryOwner: "native" }, kind: "turn_failed",
+  }, env.now)!;
+  success(await store.saveState(state(), { parentAlerts: [{
+    ...alert, status: "frozen", frozenRecipientId: root.id, frozenSourceAgentId: alert.sourceAgentId, sendAttempted: true,
+  }] }));
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  let probes = 0;
+  t.mock.method(paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    Object.assign(handle, { queue: { list: async () => {
+      if (++probes === 3) throw new Error("offline");
+      return { held: false, items: [{ id: alert.messageId }] };
+    } } });
+    return handle;
+  });
+  const save = store.saveState.bind(store);
+  store.saveState = async (...args: Parameters<typeof save>) => {
+    if ([1, 2, 4].includes(probes)) return { ok: false, code: "WRITE_FAILED" };
+    return save(...args);
+  };
+  const prev = env.settings;
+  env.settings = { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
+  await runtime.onSettingsChanged(env.settings, prev);
+  for (const delay of [2000, 5000, 2000, 2000]) {
+    assert.equal(runtime["watchdog"].getNextDeadlineMs(), env.now + delay);
+    env.now += delay;
+    t.mock.timers.tick(delay);
+    await runtime.flush();
+  }
+  assert.equal(probes, 5);
+  assert.equal(state().parentAlerts![0].status, "settled");
+  assert.equal(runtime["watchdog"].getNextDeadlineMs(), null);
+});
+
+test("a slow receipt crosses the next draining deadline without losing the second probe", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { env, dispatch, runtime, state, paseo } = await fixture(t);
+  success(await dispatch(plan("slow")));
+  await runtime.flush();
+  const parentAlerts = [0, 1000].map(delay => {
+    const alert = stageSwarmParentAlert(state(), {}, {
+      ticket: { ...state().reservations[0], deliveryOwner: "native" }, kind: "turn_failed", progressEpoch: delay,
+    }, env.now)!;
+    return { ...alert, status: "frozen" as const, frozenRecipientId: root.id, frozenSourceAgentId: alert.sourceAgentId,
+      sendAttempted: true as const, nextRetryAtMs: env.now + delay };
+  });
+  success(await runtime["store"].saveState(state(), { parentAlerts }));
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  let probes = 0;
+  t.mock.method(paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === root.id) Object.assign(handle, { queue: { list: async () => {
+      if (++probes === 1) env.now += 1500;
+      return { held: false, items: parentAlerts.map(item => ({ id: item.messageId })) };
+    } } });
+    return handle;
+  });
+  const prev = env.settings;
+  env.settings = { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
+  await runtime.onSettingsChanged(env.settings, prev);
+  env.now += 2000;
+  t.mock.timers.tick(2000);
+  await runtime.flush();
+  assert.equal(probes, 2);
+  assert.deepEqual(state().parentAlerts!.map(a => a.status), ["settled", "settled"]);
+  assert.equal(runtime["watchdog"].getNextDeadlineMs(), null);
+});
+
+for (const phase of ["beforeRename", "afterRename"]) {
+  test("loadRun rechecks settings at " + phase + " and returns the restored active state", async t => {
+    const { env, dispatch, runtime, state, options } = await fixture(t);
+    success(await dispatch(plan("load-race")));
+    await runtime.flush();
+    const previous = state();
+    const settings = env.settings;
+    env.settings = { ...settings, swarmMode: { ...settings.swarmMode, enabled: false } };
+    const store = runtime["store"];
+    const write = store["writeSnapshot"].bind(store);
+    store["writeSnapshot"] = async (...args: Parameters<typeof write>) => {
+      if (phase === "beforeRename") env.settings = settings;
+      const result = await write(...args);
+      if (phase === "afterRename") env.settings = settings;
+      return result;
+    };
+    const loaded = await runtime.loadRun("local", root.id);
+    assert.equal(env.settings, settings);
+    assert.equal(loaded?.board.status, "active");
+    assert.equal(loaded, state());
+    assert.equal(loaded?.board.revision, previous.board.revision);
+    const cold = new SwarmStore(options);
+    t.after(() => cold.dispose());
+    assert.equal((await cold.ensureLoaded("local", root.id))?.board.status, "active");
+  });
+
+  test("settings re-enable during " + phase + " cancels both the draining file and reset publication", async t => {
+    const { env, dispatch, runtime, state, directory } = await fixture(t);
+    success(await dispatch(plan("race")));
+    await runtime.flush();
+    const events: SwarmUpdatesEvent[] = [];
+    runtime.subscribeUpdates({ workspaceId: root.workspaceId }, event => events.push(event));
+    const prev = env.settings;
+    const disabled = phase === "beforeRename"
+      ? { ...prev, excludedDirectories: [root.cwd] }
+      : { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
+    const store = runtime["store"];
+    const write = store["writeSnapshot"].bind(store);
+    let enabled: Promise<void> | undefined;
+    const resume = () => {
+      env.settings = prev;
+      enabled = runtime.onSettingsChanged(prev, disabled);
+    };
+    store["writeSnapshot"] = async (...args: Parameters<typeof write>) => {
+      if (phase === "beforeRename" && !enabled) resume();
+      const result = await write(...args);
+      if (phase === "afterRename" && !enabled) resume();
+      return result;
+    };
+    env.settings = disabled;
+    await runtime.onSettingsChanged(disabled, prev);
+    assert.ok(enabled);
+    await enabled;
+    assert.equal(state().board.status, "active");
+    assert.equal(events.some(e => e.reason === "reset"), false);
+    const cold = new SwarmStore({ directory, now: () => env.now });
+    t.after(() => cold.dispose());
+    assert.equal((await cold.ensureLoaded("local", root.id))?.board.status, "active");
+  });
+}
+
+test("an evicted anonymous after arriving before its successor consumes exactly one callback", async t => {
+  const { runtime, dispatch, paseo, state } = await fixture(t);
+  success(await dispatch(plan("retired")));
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+    queue: { list: async () => ({ held: false, items: [] }) },
+  }));
+  const agent = { ...root, openSeq: 7 };
+  await runtime.onAgentTurnBefore(paseo, agent, null);
+  const bell = runtime["bells"].get("local")!;
+  await bell.recheckBusy(root.id, bell.busyDeadline(root.id)!);
+  assert.equal(runtime["evictedAnonymousTurns"].get(agent.id), 1);
+  await runtime.onAgentTurnAfter(paseo, agent, null, "canceled");
+  assert.equal(runtime["evictedAnonymousTurns"].has(agent.id), false);
+  assert.ok(Object.values(state().deliveryState ?? {}).every(cursor => !cursor.pausedReason));
+  await runtime.onAgentTurnBefore(paseo, agent, null);
+  await runtime.onAgentTurnAfter(paseo, agent, null, "completed");
+  assert.equal(runtime["turns"].has(agent.id), false);
+});
+
+for (const outcome of ["completed", "failed"] as const) {
+  test("a late anonymous failure cannot stop running C during A's delayed cancellation, C " + outcome, async t => {
+    const { runtime, env, dispatch, rows, board, paseo, state } = await fixture(t);
+    env.settings.swarmMode.peerWake = true;
+    const [spec] = success(await dispatch(plan("anonymous"))).dispatches;
+    const open = nativeOpen(spec, "worker");
+    const worker: Row = { ...root, id: open.agentId, parentAgentId: root.id, labels: open.labels };
+    rows.push(worker);
+    assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+    success(await board(claim("anonymous"), worker));
+    const session = { ...worker, openSeq: 7 };
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    let block = false;
+    t.mock.method(paseo.agents, "ref", (id: string) => {
+      const handle = ref(id);
+      Object.assign(handle, { queue: { list: async () => ({ held: false, items: [] }) } });
+      if (id === worker.id && block) Object.assign(handle, { refresh: async () => {
+        block = false;
+        await gate;
+        return null;
+      } });
+      return handle;
+    });
+    const before = () => runtime.onAgentTurnBefore(paseo, session, null);
+    const after = (result: "canceled" | "completed" | "failed") => runtime.onAgentTurnAfter(paseo, session, null, result);
+    const pauses = () => Object.values(state().deliveryState ?? {}).flatMap(c => c.pausedReason ? [c.pausedReason] : []);
+    await before();
+    const bell = runtime["bells"].get("local")!;
+    await bell.recheckBusy(root.id, bell.busyDeadline(root.id)!);
+    assert.equal(runtime["evictedAnonymousTurns"].get(worker.id), 1);
+    await before();
+    block = true;
+    const late = after("canceled");
+    assert.equal(block, false);
+    worker.status = "running";
+    await before();
+    const tokenC = runtime["turns"].get(worker.id);
+    assert.ok(tokenC);
+    if (outcome === "completed") {
+      release();
+      await late;
+    }
+    await after("failed");
+    release();
+    await late;
+    assert.equal(runtime["turns"].get(worker.id), tokenC);
+    assert.equal(bell.getActiveTurnAgentIds().has(worker.id), true);
+    assert.deepEqual(pauses(), []);
+    assert.deepEqual(state().parentAlerts ?? [], []);
+    assert.equal(runtime["evictedAnonymousTurns"].has(worker.id), false);
+    worker.status = "idle";
+    await after(outcome);
+    assert.equal(runtime["turns"].has(worker.id), false);
+    assert.deepEqual(pauses(), outcome === "failed" ? ["turn_failed"] : []);
+    assert.deepEqual(state().parentAlerts?.map(alert => alert.kind) ?? [], outcome === "failed" ? ["turn_failed"] : []);
+  });
+}
+
+for (const evidence of ["idle", "running", "error"] as const) {
+  test("after A and B retire, a null refresh defers A's cancellation while C awaits " + evidence, async t => {
+    const { runtime, env, dispatch, rows, board, paseo, state } = await fixture(t);
+    env.settings.swarmMode.peerWake = true;
+    const [spec] = success(await dispatch(plan("anonymous"))).dispatches;
+    const open = nativeOpen(spec, "worker");
+    const worker: Row = { ...root, id: open.agentId, parentAgentId: root.id, labels: open.labels };
+    rows.push(worker);
+    assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+    success(await board(claim("anonymous"), worker));
+    const session = { ...worker, openSeq: 7 };
+    const ref = paseo.agents.ref.bind(paseo.agents);
+    let unknown = false;
+    t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+      queue: { list: async () => ({ held: false, items: [] }) },
+      ...(id === worker.id && unknown && { refresh: async () => null }),
+    }));
+    const startTurn = () => runtime.onAgentTurnBefore(paseo, session, null);
+    const after = (outcome: "completed" | "failed" | "canceled") => runtime.onAgentTurnAfter(paseo, session, null, outcome);
+    const paused = () => Object.values(state().deliveryState ?? {}).find(cursor => cursor.pausedReason)?.pausedReason;
+    await startTurn();
+    const bell = runtime["bells"].get("local")!;
+    const probe = () => bell.recheckBusy(root.id, bell.busyDeadline(root.id)!);
+    await probe();
+    await startTurn();
+    await probe();
+    assert.equal(runtime["evictedAnonymousTurns"].get(worker.id), 2);
+    await startTurn();
+    unknown = true;
+    await after("canceled");
+    const current = runtime["turns"].get(worker.id);
+    assert.equal(current?.remainingAfters, 2);
+    assert.equal(current?.pendingOutcome?.outcome, "canceled");
+    await probe();
+    assert.ok(bell.getActiveTurnAgentIds().has(worker.id));
+    assert.equal(bell.isStopped(worker.id), false);
+    assert.equal(paused(), undefined);
+    assert.deepEqual(state().parentAlerts ?? [], []);
+    if (evidence === "error") {
+      await after("failed");
+      await after("completed");
+      assert.ok(bell.getActiveTurnAgentIds().has(worker.id));
+      assert.equal(paused(), undefined);
+    }
+    unknown = false;
+    worker.status = evidence;
+    await probe();
+    if (evidence === "running") {
+      assert.ok(bell.getActiveTurnAgentIds().has(worker.id));
+      await after("failed");
+      worker.status = "idle";
+      await after("completed");
+      assert.equal(paused(), undefined);
+      assert.deepEqual(state().parentAlerts ?? [], []);
+    } else {
+      assert.equal(paused(), evidence === "idle" ? "user_canceled" : "turn_failed");
+      if (evidence === "idle") {
+        await after("completed");
+        await after("failed");
+        assert.equal(paused(), "turn_failed");
+      }
+    }
+    assert.equal(bell.getActiveTurnAgentIds().has(worker.id), false);
+    assert.equal(runtime["turns"].has(worker.id), false);
+    assert.equal(runtime["evictedAnonymousTurns"].has(worker.id), false);
+  });
+}
+
+for (const status of ["idle", "missing", "overlapping hooks", "failure first", "extra callback"]) {
+  for (const outcome of ["failed", "completed"] as const) {
+    test("late anonymous cancellation and " + outcome + " preserve the strongest outcome, " + status, async t => {
+      const { runtime, env, dispatch, rows, board, paseo, state } = await fixture(t);
+      env.settings.swarmMode.peerWake = true;
+      const [spec] = success(await dispatch(plan("anonymous"))).dispatches;
+      const open = nativeOpen(spec, "worker");
+      const worker = { ...root, id: open.agentId, parentAgentId: root.id, labels: open.labels };
+      rows.push(worker);
+      assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+      success(await board(claim("anonymous"), worker));
+      const session = { ...worker, openSeq: 7 };
+      const ref = paseo.agents.ref.bind(paseo.agents);
+      let missing = false;
+      let reads = 0;
+      t.mock.method(paseo.agents, "ref", (id: string) => {
+        const handle = ref(id);
+        Object.assign(handle, { queue: { list: async () => ({ held: false, items: [] }) } });
+        if (id === worker.id) {
+          if (missing) Object.assign(handle, { refresh: async () => null });
+          Object.assign(handle, { timeline: { refetch: async () => {
+            reads++;
+            return { agentId: id, projection: "canonical", entries: [
+              { turnId: "anonymous", timestamp: new Date(env.now).toISOString(),
+                item: { type: "assistant_message", text: "request failed (code 503)" } },
+            ] };
+          } } });
+        }
+        return handle;
+      });
+      await runtime.onAgentTurnBefore(paseo, session, null);
+      const bell = runtime["bells"].get("local")!;
+      await bell.recheckBusy(root.id, bell.busyDeadline(root.id)!);
+      assert.equal(runtime["evictedAnonymousTurns"].get(worker.id), 1);
+      await runtime.onAgentTurnBefore(paseo, session, null);
+      missing = status === "missing";
+      const after = (result: "canceled" | "completed" | "failed") => runtime.onAgentTurnAfter(paseo, session, null, result);
+      const paused = () => Object.values(state().deliveryState ?? {}).find(cursor => cursor.pausedReason)?.pausedReason;
+      if (status === "extra callback") await Promise.all([after("canceled"), after(outcome), after("canceled")]);
+      else if (status === "overlapping hooks") await Promise.all([after("canceled"), after(outcome)]);
+      else if (status === "failure first") {
+        await after(outcome);
+        await after("canceled");
+      } else {
+        await after("canceled");
+        assert.equal(paused(), missing ? undefined : "user_canceled");
+        missing = false;
+        await after(outcome);
+      }
+      assert.equal(paused(), "turn_failed");
+      const failure = outcome === "failed" ? "turn_failed" : "turn_error_output";
+      assert.deepEqual(state().parentAlerts?.map(a => a.kind),
+        status === "failure first" || status === "missing" ? [failure] : ["turn_canceled", failure]);
+      assert.equal(reads, outcome === "completed" ? 1 : 0);
+      assert.equal(runtime["turns"].has(worker.id), false);
+      assert.equal(runtime["evictedAnonymousTurns"].has(worker.id), false);
+      await after("canceled");
+      assert.equal(paused(), "turn_failed");
+    });
+  }
+}
+
+test("late failures after 4096 newer closes cannot recreate unscoped stops", async t => {
+  const { runtime, paseo } = await fixture(t);
+  t.mock.method(runtime, "onAgentTurn", async () => undefined);
+  const retired = Array.from({ length: 20 }, (_, i) => ({ id: "retired-" + i, openSeq: 1 }));
+  for (const agent of retired) {
+    await runtime.onAgentTurnBefore(paseo, agent, null);
+    await runtime.onAgentEnded(paseo, agent, true);
+  }
+  for (let i = 0; i < 4096; i++) await runtime.onAgentEnded(paseo, { id: "next-" + i });
+  for (const [i, agent] of retired.entries()) {
+    assert.equal(runtime["closedAgents"].has(JSON.stringify(["local", agent.id])), false);
+    await runtime.onAgentTurnAfter(paseo, agent, i % 2 ? null : "late", "failed");
+  }
+  const bell = runtime["bells"].get("local")!;
+  assert.equal(bell["unscopedStops"].size, 0);
+  assert.equal(runtime["turnGenerations"].size, 0);
+});
+
+test("close and archive retire all unscoped turn state and preserve reopened fences", async t => {
+  const { runtime, paseo } = await fixture(t);
+  t.mock.method(runtime, "onAgentTurn", async () => undefined);
+  for (let i = 0; i < 100; i++) {
+    const session = { id: "unrelated-" + i, openSeq: 1 };
+    await runtime.onAgentTurnBefore(paseo, session, null);
+    if (i % 3 === 0) await runtime.onAgentTurnAfter(paseo, session, null, "completed");
+    runtime["evictedAnonymousTurns"].set(session.id, 1);
+    await runtime.onAgentEnded(paseo, { ...session, parentServerId: i % 5 === 0 ? "remote" : "local" }, i % 2 === 0);
+  }
+  const bell = runtime["bells"].get("local")!;
+  assert.deepEqual([runtime["turns"].size, runtime["turnGenerations"].size,
+    runtime["evictedAnonymousTurns"].size, bell["turnFences"].size, bell.getActiveTurnAgentIds().size], [0, 0, 0, 0, 0]);
+  await runtime.onAgentTurnAfter(paseo, { id: "unrelated-5", openSeq: 1 }, null, "canceled");
+  assert.equal(bell.isStopped("unrelated-5"), false);
+  await runtime.onAgentTurnBefore(paseo, { id: "unrelated-1", openSeq: 2 }, null);
+  const current = runtime["turns"].get("unrelated-1");
+  assert.ok(current);
+  await runtime.onAgentEnded(paseo, { id: "unrelated-1", openSeq: 1 }, true);
+  await runtime.onAgentTurnAfter(paseo, { id: "unrelated-1", openSeq: 1 }, null, "canceled");
+  assert.equal(runtime["turns"].get("unrelated-1"), current);
 });
 
 test("20 retries at cap one issue one native dispatch and consume the creation ticket exactly once", async t => {
@@ -1412,6 +2125,44 @@ test("watchdog persists expiry after six consecutive host scan failures without 
   assert.deepEqual((await disk.ensureLoaded("local", root.id))?.reservations, state().reservations);
   await disk.dispose();
 });
+
+for (const decision of ["confirm", "cancel"] as const) {
+  test("an expired window waits for a pending Brief without polling until " + decision, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { runtime, env, board, state } = await fixture(t);
+    env.settings.swarmMode.expiresAt = env.now + 10;
+    success(await board({
+      action: "set_brief", brief: "Review", briefApproval: "required", operationId: "brief", expectedVersion: 0,
+    }));
+    const watchdog = runtime["watchdog"];
+    const store = runtime["store"];
+    assert.equal(watchdog.getNextDeadlineMs(), env.now + 10);
+    env.now += 10;
+    t.mock.timers.tick(10);
+    await runtime.flush();
+    const waiting = state();
+    assert.equal(waiting.board.brief?.status, "pending");
+    assert.equal(waiting.board.status, "active");
+    assert.equal(watchdog.getNextDeadlineMs(), null);
+    const activity = t.mock.method(watchdog, "notifyRootActivity");
+    env.now += 10_000;
+    t.mock.timers.tick(10_000);
+    await runtime.flush();
+    assert.equal(activity.mock.callCount(), 0);
+    assert.equal(state(), waiting);
+    // Publish a trusted decision directly, without a foreground runtime read or settings change.
+    const { serverId, rootCommanderId, runId, generation, revision } = waiting.board;
+    const result = success(decideSwarmBrief(waiting.board, {
+      actor: { serverId, rootCommanderId, runId, generation, bound: true, agentId: root.id, roleId: "commander" },
+      operationId: decision, decision, expectedVersion: revision, briefVersion: 1, nowMs: env.now,
+    }));
+    success(await store.saveState(waiting, { board: result.board, context: { action: "decide_brief" } }));
+    await runtime.flush();
+    assert.equal(activity.mock.callCount(), 1);
+    assert.equal(state().board.status, decision === "confirm" ? "draining" : "completed");
+    assert.equal(watchdog.getNextDeadlineMs(), null);
+  });
+}
 
 test("the sole scheduler drains an expired window and publishes the transition without a foreground call", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -2025,6 +2776,47 @@ test("close advances the scan watermark so a scan that saw the worker cannot res
   assert.equal(runtime.getAllProtectedAgentIds().has(open.agentId), false);
   const after = await runtime.getWorkspaceBoardSummary(paseo, root.id);
   assert.equal(after?.authoritativeCapacity.totalAvailableSlots, 1);
+});
+
+test("disabling Swarm preserves a due drain retry when a slower Root finishes at the deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runtime, dispatch, state, env } = await fixture(t);
+  success(await dispatch(plan("fast")));
+  await runtime.flush();
+  const store = runtime["store"];
+  const watchdog = runtime["watchdog"];
+  success(await store.getOrCreateRun("local", "slow", "generation"));
+  const clear = t.mock.method(watchdog, "clearAll");
+  const drain = store.markDraining.bind(store);
+  let attempts = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
+  t.mock.method(store, "markDraining", async (...args: Parameters<typeof drain>) => {
+    if (args[1] === "slow") await gate;
+    else if (++attempts <= 2) return { ok: false, code: "WRITE_FAILED" };
+    return drain(...args);
+  });
+  const prev = env.settings;
+  env.settings = { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
+  const changed = runtime.onSettingsChanged(env.settings, prev);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await watchdog.flush();
+  assert.equal(watchdog.getNextDeadlineMs(), env.now + 2_000);
+  env.now += 2_000;
+  release();
+  await changed;
+  assert.equal(store.getState("local", "slow")?.board.status, "draining");
+  assert.equal(state().board.status, "active");
+  assert.equal(clear.mock.callCount(), 0);
+  assert.equal(watchdog.getNextDeadlineMs(), env.now);
+  t.mock.timers.tick(2_000);
+  await runtime.flush();
+  assert.equal(attempts, 3);
+  assert.equal(state().board.status, "draining");
+  assert.equal(watchdog.getNextDeadlineMs(), null);
+  await runtime.onSettingsChanged(env.settings, env.settings);
+  assert.ok(clear.mock.callCount() > 0);
 });
 
 test("a transient expiry write failure automatically drains after the first backoff", async t => {
@@ -3121,6 +3913,38 @@ test("a six-label host with a capability registry checks tool revocation at the 
   assert.deepEqual(await readdir(directory), []);
 });
 
+test("compact manual opens use the published five-minute deadline and only expose fixed rejection reasons", async t => {
+  const { runtime, paseo, state, env, dispatch } = await fixture(t);
+  const input = { operationId: "manual", autoDispatch: false, tasks: [
+    { ...task, taskId: "first" }, { ...task, taskId: "late" },
+  ] };
+  const [first, late] = success(await dispatch(input)).dispatches;
+  assert.ok(first.createAgentParams.labels[SWARM_TICKET_LABEL_KEY]);
+  assert.equal(first.expiresAtMs, start + 300_000);
+  assert.deepEqual(state().reservations.map(t => t.expiresAtMs), [first.expiresAtMs, late.expiresAtMs]);
+  const request = nativeOpen(first, "worker");
+  const authorize = (patch: Partial<SwarmOpenRequest>) =>
+    runtime.authorizeOpenBefore(paseo, { ...request, ...patch }, openContext);
+  const rejected = (rejectReason: string) => ({ authorized: false, rejectReason });
+  assert.deepEqual(await authorize({ labels: { [SWARM_TICKET_LABEL_KEY]: "Z".repeat(22) } }), rejected("TICKET_NOT_FOUND"));
+  assert.deepEqual(await authorize({ provider: "another-provider" }), rejected("TARGET_MISMATCH"));
+  assert.deepEqual(await authorize({ workspaceId: "/private/workspace" }), rejected("TARGET_MISMATCH"));
+  env.now = first.expiresAtMs - 1;
+  assert.ok((await authorize({})).authorized);
+  assert.deepEqual(await authorize({ agentId: "another-worker" }), rejected("TICKET_ALREADY_USED"));
+  assert.deepEqual(await authorize({}), rejected("TICKET_ALREADY_USED"));
+  env.now = late.expiresAtMs;
+  assert.ok((await authorize({ reason: "resume" })).authorized);
+  const expired = nativeOpen(late, "too-late");
+  assert.deepEqual(await authorize(expired), rejected("RESERVATION_EXPIRED"));
+  await runtime.getWorkspaceBoardSummary(paseo, root.id);
+  assert.equal(state().reservations[1].status, "expired");
+  assert.deepEqual(await authorize(expired), rejected("RESERVATION_EXPIRED"));
+  const replay = success(await dispatch(input));
+  assert.deepEqual(replay.dispatches, []);
+  assert.equal(replay.existingReservations[1].expiresAtMs, late.expiresAtMs);
+});
+
 test("manual tickets and receipts survive cancellation at first publication with no second write", async t => {
   const { runtime, paseo, state, directory, dispatch } = await fixture(t);
   const controller = new AbortController();
@@ -3139,7 +3963,7 @@ test("manual tickets and receipts survive cancellation at first publication with
   assert.equal(snapshots.length, 1);
   const ticket = snapshots[0].reservations[0];
   assert.ok(ticket.ticketDigest);
-  assert.equal(ticket.expiresAtMs, start + 90_000);
+  assert.equal(ticket.expiresAtMs, start + 300_000);
   assert.equal(ticket.expiresAtMs, result.dispatches[0].expiresAtMs);
   assert.deepEqual(snapshots[0].reservations, state().reservations);
   assert.equal(snapshots[0].board.operationReceipts[0].operationId, input.operationId);

@@ -14,9 +14,11 @@ import {
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import type { SwarmReservationLedger } from "../shared/swarm-capacity.ts";
 import { deriveSwarmEvents, type SwarmCommitContext } from "../shared/swarm-events.ts";
-import { pruneSwarmRuntimePrivateState, swarmRuntimePrivateFields, type SwarmRuntimePrivateState } from "../shared/swarm-runtime-state.ts";
+import {
+  pruneSwarmRuntimePrivateState, swarmParentAlertOverflowKey, swarmRuntimePrivateFields, type SwarmRuntimePrivateState,
+} from "../shared/swarm-runtime-state.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
-import { hasUnsettledSwarmDispatch, swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
+import { hasUnsettledParentAlerts, hasUnsettledSwarmDispatch, swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
 import {
   committedWriteFailure, projectWorkspaceClaimRoot, workspaceClaimDigest, type WorkspaceClaimCoordinator, type WorkspaceClaimRoot,
 } from "./workspace-claim-coordinator.ts";
@@ -43,6 +45,8 @@ export interface SwarmRootPatch extends SwarmRuntimePrivateState {
   shouldCommit?: CommitGuard;
   beforePublish?: () => void;
   markReconciled?: boolean;
+  /** Transaction-local ingress. Zero for transfers between existing records. */
+  parentAlertOverflowAdded?: number;
   context?: Omit<SwarmCommitContext, "atMs">;
 }
 export type SwarmInitialRoot = Pick<SwarmPersistedRootState, "board" | "reservations"> & SwarmRuntimePrivateState;
@@ -50,7 +54,30 @@ export type SwarmInitialRoot = Pick<SwarmPersistedRootState, "board" | "reservat
 export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): boolean {
   return !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
     Object.values(state.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null) ||
-    hasUnsettledSwarmDispatch(state);
+    hasUnsettledParentAlerts(state) || hasUnsettledSwarmDispatch(state);
+}
+
+// Direct state patches can omit the staging delta. Balance each recipient and
+// gate independently, including transfers between frozen and pending storage.
+function addedOverflow(previous: SwarmRuntimePrivateState | null, next: SwarmRuntimePrivateState) {
+  const deltas = new Map<string, bigint>();
+  function account(state: SwarmRuntimePrivateState, sign: bigint) {
+    for (const row of state.parentAlertOverflows ?? []) {
+      const key = swarmParentAlertOverflowKey(row);
+      deltas.set(key, (deltas.get(key) ?? 0n) + sign * BigInt(row.count));
+    }
+    for (const alert of state.parentAlerts ?? []) {
+      if (!alert.overflowCount && !alert.frozenOverflowCount) continue;
+      const key = swarmParentAlertOverflowKey({ recipientId: alert.recipientId, peerWakeRequired: alert.peerWakeRequired === true });
+      const count = BigInt(alert.overflowCount ?? 0) + BigInt(alert.frozenOverflowCount ?? 0);
+      deltas.set(key, (deltas.get(key) ?? 0n) + sign * count);
+    }
+  }
+  if (previous) account(previous, -1n);
+  account(next, 1n);
+  let added = 0n;
+  for (const delta of deltas.values()) if (delta > 0n) added += delta;
+  return Math.min(Number.MAX_SAFE_INTEGER, Number(added));
 }
 export type SwarmStoreResult =
   | { ok: true; state: SwarmRootRuntimeState }
@@ -262,7 +289,7 @@ export class SwarmStore {
 
   // The first host context may be a subscription with no Commander IDs.
   // Discover candidates without hydrating other hosts or requiring a host lookup on an empty store.
-  async listPermissionRoots(signal: AbortSignal) {
+  async listPermissionRoots(signal: AbortSignal, includeRuntimeWork = false) {
     const names = await readdir(this.directory).catch(error => {
       if (isMissing(error)) return [];
       throw error;
@@ -280,7 +307,10 @@ export class SwarmStore {
             snapshot.reservations.some(ticket => ticket.status === "bound" && ticket.deliveryOwner === "doorbell" &&
               ticket.boundAgentId && ticket.generation === snapshot.runGeneration && ticket.runId === snapshot.board.runId &&
               ticket.rootCommanderId === snapshot.rootCommanderId);
-        if (!hasBindings && !snapshot.permissionDeliveries?.length) return;
+        const recover = includeRuntimeWork && snapshot.board.status !== "completed" &&
+          (hasPendingSwarmRuntimeWork(snapshot) || snapshot.capacityDeferrals?.length ||
+            snapshot.reservations.some(ticket => ticket.status === "reserved" || ticket.status === "bound"));
+        if (!recover && !hasBindings && !snapshot.permissionDeliveries?.length) return;
         roots.push({ serverId: snapshot.serverId, rootCommanderId: snapshot.rootCommanderId });
       });
     }
@@ -621,6 +651,7 @@ export class SwarmStore {
   private async commit(
     key: string, candidate: SwarmPersistedRootState, reconciled: boolean, reason: Reason,
     shouldCommit?: CommitGuard, beforePublish?: () => void, context?: SwarmRootPatch["context"],
+    { parentAlertOverflowDelta }: { parentAlertOverflowDelta?: number } = {},
   ): Promise<SwarmStoreResult> {
     const privateState = swarmPrivateFields(candidate);
     if (Object.keys(privateState).length) {
@@ -636,8 +667,17 @@ export class SwarmStore {
     if (reason !== "watchdog") {
       // Derive from the last publication, including for compensating restores.
       try {
+        const previous = this.roots.get(key) ?? null;
+        // Staging can occur in board, lifecycle or dispatch transactions. Append
+        // the Root event after their explicitly addressed sequence numbers.
+        const overflow = parentAlertOverflowDelta ?? addedOverflow(previous, candidate);
+        if (!Number.isSafeInteger(overflow) || overflow < 0) return { ok: false, code: "INVALID_SNAPSHOT" };
+        if (overflow > 0) context = { ...context, explicitEvents: [...context?.explicitEvents ?? [], {
+          kind: "peer_wake", targetAgentId: candidate.rootCommanderId, wakeReason: "blocker",
+          deliveryStatus: "deferred", summary: "PARENT_ALERT_OVERFLOW", count: overflow,
+        }] };
         const prepared = prepareSwarmJournalCommit<SwarmPersistedRootState>(
-          this.roots.get(key) ?? null, candidate, { ...context, atMs: this.now() }, deriveSwarmEvents,
+          previous, candidate, { ...context, atMs: this.now() }, deriveSwarmEvents,
         );
         if (!prepared.ok) return prepared;
         candidate = prepared.state;
@@ -821,7 +861,7 @@ export class SwarmStore {
         !previous.reservations.some(prior => prior.dispatchId === ticket.dispatchId && isDeepStrictEqual(prior, ticket)));
       return this.commit(key, persisted, reconciled, "capacity", undefined, options?.beforePublish, {
         explicitEvents: [{ kind: "binding_reverted", ...(changed && { taskId: changed.taskId }) }],
-      });
+      }, { parentAlertOverflowDelta: 0 });
     }, current);
   }
 
@@ -868,7 +908,7 @@ export class SwarmStore {
         updatedAtMs: Math.max(state.updatedAtMs, board.updatedAtMs, this.now()),
       }, reconciled || !!patch?.markReconciled, board !== state.board ? "board" :
         patch?.context?.explicitEvents?.some(event => event.kind === "peer_wake") ? "peer_wake" : "capacity",
-      patch?.shouldCommit, patch?.beforePublish, patch?.context);
+      patch?.shouldCommit, patch?.beforePublish, patch?.context, { parentAlertOverflowDelta: patch?.parentAlertOverflowAdded });
     }, expected);
   }
 
@@ -879,8 +919,8 @@ export class SwarmStore {
     }, expected);
   }
 
-  markDraining(serverId: string, rootCommanderId: string, shouldCommit?: CommitGuard) {
-    return this.transition(serverId, rootCommanderId, "draining", undefined, shouldCommit);
+  markDraining(serverId: string, rootCommanderId: string, shouldCommit?: CommitGuard, receipt?: LifecycleReceipt) {
+    return this.transition(serverId, rootCommanderId, "draining", receipt, shouldCommit);
   }
 
   completeRun(serverId: string, rootCommanderId: string, receipt?: LifecycleReceipt, shouldCommit?: CommitGuard) {
@@ -902,6 +942,7 @@ export class SwarmStore {
             ? { ...job, phase: "cancelled" as const, phaseUpdatedAtMs: Math.max(this.now(), job.phaseUpdatedAtMs) } : job),
         }),
         ...(state.pendingNotifications && { pendingNotifications: [] }),
+        ...(state.capacityDeferrals && { capacityDeferrals: [] }),
         ...(status === "completed" && retirePermissions(state)),
         ...(state.criticalAlerts && { criticalAlerts: [] }),
         ...(state.deliveryState && { deliveryState: Object.fromEntries(Object.entries(state.deliveryState)

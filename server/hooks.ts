@@ -55,6 +55,7 @@ export function sessionModeKey(metadata?: Readonly<Record<string, unknown>> | nu
 
 const presetKeys = new Set<string>([LABEL_KEYS.preset, METADATA_KEYS.presetId]);
 const unverifiedDispatchKey = PLUGIN_ID + ".swarmUnverified";
+const memberKeys = new Set<string>([unverifiedDispatchKey, LABEL_KEYS.role, METADATA_KEYS.roleId]);
 
 function memberTemplateMarkers(request: Pick<SwarmScopeAgentRecord, "labels" | "metadata" | "title">) {
   const { labels, metadata } = request;
@@ -69,7 +70,10 @@ function memberTemplateMarkers(request: Pick<SwarmScopeAgentRecord, "labels" | "
   const conflict = !!commander && !!resolveSubagentRoleId(request);
   const marked = conflict || [labels, metadata].some(source => Object.keys(source ?? {}).some(raw => {
     const key = normalizeLabelKey(raw);
-    return key === unverifiedDispatchKey || swarmKey(key) || key === LABEL_KEYS.role || (!commander && presetKeys.has(key));
+    if (memberKeys.has(key) || swarmKey(key)) return true;
+    if (commander || !presetKeys.has(key)) return false;
+    // Composer selects or clears a top-level preset only via the exact metadata key.
+    return source === labels || key === LABEL_KEYS.preset || raw !== key;
   }));
   return { marked, presetIds };
 }

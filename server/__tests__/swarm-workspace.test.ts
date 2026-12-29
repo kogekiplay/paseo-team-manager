@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -22,6 +23,16 @@ function git(cwd: string, ...args: string[]) {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
 }
 
+interface DirectoryFilter {
+  includeBackground?: boolean;
+  includeArchived?: boolean;
+  statuses?: readonly string[];
+  workspaceId?: string;
+  cwd?: string;
+}
+
+type DirectoryPage = DirectoryFilter & { page?: { cursor?: string; limit: number }; filter: DirectoryFilter };
+
 async function fixture(t: TestContext, branch = "feature/worker") {
   const temp = await mkdtemp(join(tmpdir(), "swarm-workspace-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
@@ -40,7 +51,8 @@ async function fixture(t: TestContext, branch = "feature/worker") {
   const createCalls: unknown[] = [];
   const refreshes: string[] = [];
   const queues = new Map<string, unknown[]>();
-  const pages: { includeBackground?: boolean; page?: { cursor?: string } }[] = [];
+  const queueReads: string[] = [];
+  const pages: DirectoryPage[] = [];
   const caller = { id: "lead", workspaceId: "source", cwd: main, status: "idle" };
   const ref = (id: string) => ({
     id, refresh: async () => {
@@ -55,13 +67,23 @@ async function fixture(t: TestContext, branch = "feature/worker") {
     agents: {
       ref: (id: string) => ({
         address: { serverId: "local" }, refresh: async () => ({ agent: caller }),
-        queue: { list: async () => ({ held: false, items: queues.get(id) ?? [] }) },
+        queue: { list: async () => {
+          queueReads.push(id);
+          return { held: false, items: queues.get(id) ?? [] };
+        } },
       }),
       list: async (options: typeof pages[number]) => {
         pages.push(options);
+        const { includeArchived, statuses, workspaceId, cwd } = options.filter;
+        const rows = sessions.filter(row =>
+          (includeArchived || !(row.archived || row.archivedAt)) &&
+          (!statuses || statuses.includes(String(row.status))) &&
+          (!cwd || cwd === row.cwd) &&
+          (!workspaceId || workspaceId === row.workspaceId));
         const cursor = Number(options.page?.cursor ?? 0);
-        const entries = sessions.slice(cursor, cursor + 1).map(agent => ({ agent }));
-        return { entries, pageInfo: { nextCursor: cursor + 1 < sessions.length ? String(cursor + 1) : null } };
+        const end = cursor + (options.page?.limit ?? 100);
+        const entries = rows.slice(cursor, end).map(agent => ({ agent }));
+        return { entries, pageInfo: { nextCursor: end < rows.length ? String(end) : null } };
       },
     },
   } as unknown as HostPaseoApi;
@@ -78,7 +100,7 @@ async function fixture(t: TestContext, branch = "feature/worker") {
   });
   const idle = { id: "worker", status: "idle", workspaceId: "target", cwd: directory, pendingPermissions: [] };
   return { temp, main, directory, target, parent, workspaces, createCalls, refreshes, sessions, idle, caller,
-    protectedIds, pages, queues, verify, provision, paseo };
+    protectedIds, pages, queues, queueReads, verify, provision, paseo };
 }
 
 test("branch-off maps only baseBranch to refName and records the actual host suffix and physical identity", async t => {
@@ -235,7 +257,6 @@ test("full host scan blocks active writers, pending requests, queued messages, b
     sessions[1] = { ...idle, background: true, ...patch };
     failure(await verify(), "WORKSPACE_BUSY");
   }
-  assert.ok(pages.some(page => page.page?.cursor === "1"));
   assert.ok(pages.every(page => page.includeBackground));
   sessions[1] = idle;
   queues.set("worker", [{ id: "queued" }]);
@@ -249,6 +270,386 @@ test("full host scan blocks active writers, pending requests, queued messages, b
   await symlink(directory, alias);
   sessions[1] = { ...idle, workspaceId: "alias", status: "running", cwd: alias };
   failure(await verify(), "WORKSPACE_BUSY");
+});
+
+test("archive transitions still block writers and pending work on the linked worktree", async t => {
+  const { verify, sessions, idle } = await fixture(t);
+  for (const patch of [
+    { status: "running" }, { status: "initializing" }, { activeTurn: { turnId: "active" } },
+    { status: "error", nextTurnPending: true }, { pendingPermission: true }, { waitingOn: 1 },
+    { status: "closed", backgroundWork: { runningCount: 1 } },
+  ]) {
+    sessions[0] = { ...idle, archivedAt: "2026-12-01", ...patch };
+    failure(await verify(), "WORKSPACE_BUSY");
+  }
+});
+
+test("queued messages on idle or closed archived sessions and closed unarchived sessions block reuse", async t => {
+  const { verify, sessions, idle, queues, queueReads } = await fixture(t);
+  queues.set(idle.id, [{ id: "pending" }]);
+  for (const patch of [{ archivedAt: "2026-12-01" }, { archivedAt: "2026-12-01", status: "closed" }, { status: "closed" }]) {
+    sessions[0] = { ...idle, ...patch };
+    failure(await verify(), "WORKSPACE_BUSY");
+  }
+  assert.deepEqual(queueReads, [idle.id, idle.id, idle.id]);
+});
+
+test("an archived writer can reach the checkout through another workspace's symlink or subdirectory", async t => {
+  const { verify, sessions, idle, directory, temp } = await fixture(t);
+  const alias = join(temp, "alias");
+  const subdirectory = join(directory, "src");
+  await symlink(directory, alias);
+  await mkdir(subdirectory);
+  for (const cwd of [alias, subdirectory]) {
+    sessions[0] = { ...idle, archivedAt: "2026-12-01", workspaceId: "other", status: "running", cwd };
+    failure(await verify(), "WORKSPACE_BUSY");
+  }
+});
+
+test("a closed archive under another workspace ID blocks reuse by checkout path or realpath", async t => {
+  const { verify, sessions, idle, directory, target, temp, queues, queueReads } = await fixture(t);
+  const link = join(temp, "alias");
+  await symlink(temp, link);
+  target.workspaceDirectory = join(link, "worker");
+  queues.set(idle.id, [{ id: "pending" }]);
+  for (const cwd of [target.workspaceDirectory, await realpath(directory)]) {
+    sessions[0] = { ...idle, workspaceId: "other", archivedAt: "2026-12-01", status: "closed", cwd };
+    failure(await verify(), "WORKSPACE_BUSY");
+  }
+  assert.deepEqual(queueReads, [idle.id, idle.id]);
+});
+
+test("a hidden archived workspace can have a closed queued session in a symlinked subdirectory", async t => {
+  const { verify, sessions, idle, directory, temp, target, parent, queues, queueReads, pages, paseo } = await fixture(t);
+  const alias = join(temp, "alias");
+  await symlink(directory, alias);
+  await mkdir(join(directory, "packages", "sub"), { recursive: true });
+  const cwd = join(alias, "packages");
+  sessions.push({ ...idle, workspaceId: "hidden", status: "closed", archivedAt: "2026-12-01", cwd });
+  queues.set(idle.id, [{ id: "pending" }]);
+  Object.assign(paseo.workspaces, { list: async () => ({ entries: [target, parent] }) });
+  failure(await verify(), "WORKSPACE_BUSY");
+  assert.deepEqual(queueReads, [idle.id]);
+  assert.deepEqual(pages.map(page => page.filter), [
+    { includeBackground: true },
+    { includeBackground: true, includeArchived: true },
+  ]);
+
+  await rm(cwd, { recursive: true });
+  for (const deleted of [cwd, join(cwd, "sub")]) {
+    sessions[0].cwd = deleted;
+    queues.set(idle.id, [{ id: "pending" }]);
+    queueReads.length = 0;
+    failure(await verify(), "WORKSPACE_BUSY");
+    assert.deepEqual(queueReads, [idle.id]);
+    queues.clear();
+    queueReads.length = 0;
+    assert.ok((await verify()).ok);
+    assert.deepEqual(queueReads, [idle.id]);
+  }
+});
+
+test("a closed archive with a missing cwd must agree with its own checkout ID", async t => {
+  const { verify, sessions, idle, directory, main, queues, queueReads } = await fixture(t);
+  const cwd = join(directory, "src", "deleted", "sub");
+  await mkdir(join(directory, "src"));
+  sessions.push({ ...idle, status: "closed", archived: true, cwd });
+  queues.set(idle.id, [{ id: "pending" }]);
+  failure(await verify(), "WORKSPACE_BUSY");
+  assert.deepEqual(queueReads, [idle.id]);
+  queues.clear();
+  queueReads.length = 0;
+  assert.ok((await verify()).ok);
+  assert.deepEqual(queueReads, [idle.id]);
+
+  queueReads.length = 0;
+  sessions[0].cwd = join(main, "deleted", "sub");
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  assert.deepEqual(queueReads, []);
+});
+
+test("a missing cwd under the checkout needs an inactive closed archive to inspect the queue", async t => {
+  const { verify, sessions, idle, directory, queueReads } = await fixture(t);
+  const cwd = join(directory, "deleted", "child");
+  for (const workspaceId of ["other", idle.workspaceId]) {
+    const closed = { ...idle, workspaceId, status: "closed", archived: true, cwd };
+    for (const patch of [{ status: "idle" }, { archived: false }, { nextTurnPending: true }]) {
+      sessions[0] = { ...closed, ...patch };
+      failure(await verify(), "SCAN_UNAVAILABLE");
+    }
+    assert.deepEqual(queueReads, []);
+    sessions[0] = closed;
+    assert.ok((await verify()).ok);
+    assert.deepEqual(queueReads, [idle.id]);
+    queueReads.length = 0;
+  }
+});
+
+test("ENOTDIR inside the checkout rejects a closed archive with a matching ID and an empty queue", async t => {
+  const { verify, sessions, idle, directory, queueReads } = await fixture(t);
+  const file = join(directory, "replaced");
+  await writeFile(file, "not a directory");
+  sessions.push({ ...idle, status: "closed", archived: true, cwd: join(file, "child") });
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  assert.deepEqual(queueReads, []);
+});
+
+test("ENOTDIR outside the checkout rejects a closed archive with another workspace ID", async t => {
+  const { verify, sessions, idle, temp, queueReads } = await fixture(t);
+  const file = join(temp, "replaced");
+  await writeFile(file, "not a directory");
+  sessions.push({ ...idle, workspaceId: "other", status: "closed", archived: true, cwd: join(file, "child") });
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  assert.deepEqual(queueReads, []);
+});
+
+test("an unresolved symlink cannot establish the isolation of an archived cwd", async t => {
+  const { verify, sessions, idle, temp, queueReads } = await fixture(t);
+  const loop = join(temp, "loop");
+  const broken = join(temp, "broken");
+  await symlink(loop, loop);
+  await symlink(join(temp, "deleted"), broken);
+  for (const link of [loop, broken]) {
+    sessions[0] = { ...idle, status: "closed", archived: true, workspaceId: "other", cwd: join(link, "sub") };
+    failure(await verify(), "SCAN_UNAVAILABLE");
+  }
+  assert.deepEqual(queueReads, []);
+});
+
+test("2,601 unrelated closed archives share physical directory checks and need no queue reads", async t => {
+  const { verify, sessions, temp, pages, queueReads } = await fixture(t);
+  const other = join(temp, "other");
+  const deleted = join(temp, "deleted");
+  const ancestor = await realpath(temp);
+  await mkdir(other);
+  for (let i = 0; i < 2_601; i++) {
+    sessions.push({ id: "archived-" + i, status: "closed", archivedAt: "2026-12-01", workspaceId: "other",
+      cwd: i % 2 ? other : deleted });
+  }
+  const paths = t.mock.method(fs, "realpath");
+  syncBuiltinESMExports();
+  try {
+    assert.ok((await verify()).ok);
+    for (const path of [other, deleted, ancestor]) {
+      assert.equal(paths.mock.calls.filter(call => call.arguments[0] === path).length, 1, path);
+    }
+    assert.equal(pages.filter(page => page.includeArchived).length, 27);
+    assert.equal(pages.at(-1)?.page?.cursor, "2600");
+
+    await rm(other, { recursive: true });
+    paths.mock.resetCalls();
+    assert.ok((await verify()).ok);
+    for (const path of [other, deleted, temp]) {
+      assert.equal(paths.mock.calls.filter(call => call.arguments[0] === path).length, 1, path);
+    }
+  } finally {
+    paths.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(queueReads, []);
+});
+
+test("an unrelated deleted workspace in the host list does not block a valid checkout", async t => {
+  const { verify, target, temp, pages, paseo } = await fixture(t);
+  const list = t.mock.fn(async () => ({ entries: [target, { id: "old", workspaceDirectory: join(temp, "deleted") }] }));
+  Object.assign(paseo.workspaces, { list });
+  assert.ok((await verify()).ok);
+  assert.equal(list.mock.callCount(), 0);
+  assert.equal(pages.length, 2);
+});
+
+test("reusing a checkout fails closed when 5,001 archived sessions exceed the scan budget", async t => {
+  const { verify, provision, sessions, main, pages, queueReads } = await fixture(t);
+  for (let i = 0; i < 5_001; i++) {
+    sessions.push({ id: "archived-" + i, status: "closed", archived: true, workspaceId: "other", cwd: main });
+  }
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  assert.equal(pages.filter(page => page.includeArchived).length, 50);
+  assert.equal(pages.at(-1)?.page?.cursor, "4900");
+  assert.ok((await provision()).ok);
+  assert.deepEqual(queueReads, []);
+});
+
+test("overlapping scans check each checkout queue only once", async t => {
+  const { verify, sessions, idle, queueReads, queues } = await fixture(t);
+  sessions.push(idle, { ...idle, id: "old-target", archivedAt: "2026-12-01" },
+    { ...idle, id: "old-alias", archivedAt: "2026-12-01", workspaceId: "alias", status: "closed" });
+  assert.ok((await verify()).ok);
+  assert.deepEqual(queueReads.sort(), [idle.id, "old-target", "old-alias"].sort());
+  queues.set("old-alias", [{ id: "pending" }]);
+  failure(await verify(), "WORKSPACE_BUSY");
+});
+
+test("an unsupported archive filter cannot downgrade verification to another active scan", async t => {
+  const { verify, paseo } = await fixture(t);
+  t.mock.method(paseo.agents, "list", async ({ filter }: DirectoryPage) => {
+    if (filter.includeArchived) throw new TypeError("unsupported includeArchived");
+    return { entries: [] };
+  });
+  failure(await verify(), "SCAN_UNAVAILABLE");
+});
+
+test("an adapter returning deleted, closed archive paths cannot conceal pending activity", async t => {
+  const { verify, idle, temp, paseo, queueReads } = await fixture(t);
+  const agent = { ...idle, status: "closed", archived: true, workspaceId: "other", cwd: join(temp, "deleted"), nextTurnPending: false };
+  t.mock.method(paseo.agents, "list", async () => ({ entries: [{ agent }] }));
+  assert.ok((await verify()).ok);
+  agent.nextTurnPending = true;
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  agent.nextTurnPending = false;
+  agent.archived = false;
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  assert.deepEqual(queueReads, []);
+});
+
+test("only inactive closed archives may skip unrelated missing directory components", async t => {
+  const { verify, sessions, temp, queueReads } = await fixture(t);
+  for (const cwd of [join(temp, "missing"), join(temp, "missing", "child")]) {
+    const closed = { id: "old", status: "closed", archived: true, workspaceId: "other", cwd };
+    sessions.splice(0, sessions.length, closed);
+    assert.ok((await verify()).ok);
+    for (const patch of [{ status: "idle" }, { archived: false }, { pendingPermission: true }]) {
+      sessions[1] = { ...closed, ...patch, id: "new" };
+      failure(await verify(), "SCAN_UNAVAILABLE");
+    }
+  }
+  assert.deepEqual(queueReads, []);
+});
+
+test("permission and I/O errors on inactive closed archives prevent reuse", async t => {
+  const { verify, sessions, temp } = await fixture(t);
+  const cwd = join(temp, "unreadable");
+  sessions.push({ id: "old", status: "closed", archived: true, workspaceId: "other", cwd });
+  const resolvePath = fs.realpath;
+  let code = "EACCES";
+  const fault = t.mock.method(fs, "realpath", async (path: string) => {
+    if (path === cwd) throw Object.assign(new Error("unreadable"), { code });
+    return resolvePath(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    failure(await verify(), "SCAN_UNAVAILABLE");
+    code = "EIO";
+    failure(await verify(), "SCAN_UNAVAILABLE");
+    sessions[0].cwd = join(cwd, "deleted", "sub");
+    code = "EACCES";
+    failure(await verify(), "SCAN_UNAVAILABLE");
+    code = "ELOOP";
+    failure(await verify(), "SCAN_UNAVAILABLE");
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("overlapping scans retain a writer even when another scan has a closed snapshot", async t => {
+  const { verify, idle, paseo } = await fixture(t);
+  t.mock.method(paseo.agents, "list", async ({ includeArchived }: DirectoryPage) => ({
+    entries: [{ agent: { ...idle, status: includeArchived ? "closed" : "running" } }],
+  }));
+  failure(await verify(), "WORKSPACE_BUSY");
+});
+
+test("failure or truncation of the archive scan prevents verification", async t => {
+  const { verify, paseo } = await fixture(t);
+  let offline = false;
+  t.mock.method(paseo.agents, "list", async ({ includeArchived }: DirectoryPage) => {
+    if (!includeArchived) return { entries: [] };
+    if (offline) throw new Error("archive scan failed");
+    return { entries: [], pageInfo: { hasMore: true } };
+  });
+  failure(await verify(), "SCAN_UNAVAILABLE");
+  offline = true;
+  failure(await verify(), "SCAN_UNAVAILABLE");
+});
+
+test("a missing Desktop QA holder or waiter is refreshed once and blocks its physical checkout even after archive", async t => {
+  const { verify, sessions, idle, protectedIds, paseo, main, queueReads } = await fixture(t);
+  protectedIds.add(idle.id);
+  let agent: Record<string, unknown> = { ...idle, status: "running" };
+  const refresh = t.mock.fn(async () => ({ agent }));
+  t.mock.method(paseo.agents, "ref", (id: string) => {
+    assert.equal(id, idle.id);
+    return { address: { serverId: "local" }, refresh };
+  });
+  failure(await verify(), "WORKSPACE_BUSY");
+  assert.equal(refresh.mock.callCount(), 1);
+  agent = { ...idle, workspaceId: "alias", archived: true };
+  failure(await verify(), "WORKSPACE_BUSY");
+  assert.equal(refresh.mock.callCount(), 2);
+  agent = { ...agent, cwd: main };
+  assert.ok((await verify()).ok);
+  assert.equal(refresh.mock.callCount(), 3);
+  sessions.push({ ...idle, archivedAt: "2026-12-01" });
+  failure(await verify(), "WORKSPACE_BUSY");
+  assert.equal(refresh.mock.callCount(), 3);
+  assert.deepEqual(queueReads, []);
+});
+
+test("failed, absent or mismatched Desktop QA refreshes fail closed without a second read", async t => {
+  const { verify, idle, protectedIds, paseo, main } = await fixture(t);
+  protectedIds.add(idle.id);
+  let result: unknown;
+  const refresh = t.mock.fn(async () => {
+    if (result instanceof Error) throw result;
+    return result;
+  });
+  t.mock.method(paseo.agents, "ref", () => ({ address: { serverId: "local" }, refresh }));
+  for (result of [new Error("offline"), null, { agent: null }, { agent: { ...idle, id: "other" } },
+    { agent: idle, ok: false }, { agent: idle, error: "offline" },
+    { agent: { ...idle, workspaceId: "other", cwd: undefined } }, { agent: { ...idle, workspaceId: "other", cwd: "relative" } },
+    { agent: { ...idle, workspaceId: "other", cwd: undefined, metadata: { cwd: main } } }]) {
+    refresh.mock.resetCalls();
+    failure(await verify(), "SCAN_UNAVAILABLE");
+    assert.equal(refresh.mock.callCount(), 1);
+  }
+});
+
+test("a Desktop QA fallback can clear protection only with a local, stable handle and matching snapshot", async t => {
+  const { verify, idle, protectedIds, paseo, main } = await fixture(t);
+  protectedIds.add(idle.id);
+  const address: { serverId?: unknown } = {};
+  let afterRefresh: unknown = "local";
+  let agent = { ...idle, workspaceId: "other", cwd: main };
+  const refresh = t.mock.fn(async () => {
+    address.serverId = afterRefresh;
+    return { agent };
+  });
+  t.mock.method(paseo.agents, "ref", () => ({ address, refresh }));
+  for (address.serverId of ["remote", undefined, 42]) {
+    failure(await verify(), "SCAN_UNAVAILABLE");
+  }
+  assert.equal(refresh.mock.callCount(), 0);
+  for (afterRefresh of ["remote", undefined]) {
+    address.serverId = "local";
+    failure(await verify(), "SCAN_UNAVAILABLE");
+  }
+  address.serverId = "local";
+  afterRefresh = "local";
+  assert.ok((await verify()).ok);
+  agent = idle;
+  failure(await verify(), "WORKSPACE_BUSY");
+});
+
+test("queue reads require a local handle before and after the request", async t => {
+  const { verify, sessions, idle, paseo } = await fixture(t);
+  sessions.push(idle);
+  const address: { serverId?: unknown } = {};
+  let afterList: unknown = "local";
+  const list = t.mock.fn(async () => {
+    address.serverId = afterList;
+    return { items: [] };
+  });
+  t.mock.method(paseo.agents, "ref", () => ({ address, queue: { list } }));
+  for (address.serverId of ["remote", undefined, 42]) {
+    failure(await verify(), "SCAN_UNAVAILABLE");
+  }
+  assert.equal(list.mock.callCount(), 0);
+  for (afterList of ["remote", undefined]) {
+    address.serverId = "local";
+    failure(await verify(), "SCAN_UNAVAILABLE");
+  }
+  assert.equal(list.mock.callCount(), 2);
 });
 
 test("unknown scan, queue and Desktop QA evidence fail closed", async t => {
@@ -316,9 +717,11 @@ test("identity swaps, late quarantine and missing claim indexes prevent reservat
   complete = true;
   failure(await verify({ reservation, returnedWorktrees: () => quarantine ? [{ directory }] : [] }), "RETURNED_WORKTREE");
   failure(await verify({
-    reservation, scanAgents: async () => {
-      await rename(directory, join(temp, "old"));
-      await mkdir(directory);
+    reservation, scanAgents: async (_paseo, options) => {
+      if (!options?.includeArchived) {
+        await rename(directory, join(temp, "old"));
+        await mkdir(directory);
+      }
       return { ok: true, truncated: false, scanSeq: 12, agentsById: new Map(), liveAgentsById: new Map() };
     },
   }), "CLAIM_INDEX_UNAVAILABLE");

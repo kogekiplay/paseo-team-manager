@@ -4,6 +4,7 @@ import { MAX_SWARM_MESSAGES, MAX_SWARM_SNAPSHOT_BYTES, SwarmBoardSnapshotSchema 
 import { resolveSwarmReservationDeadline, SwarmReservationSchema } from "../shared/swarm-capacity.ts";
 import { SwarmJournalSchema } from "../shared/swarm-events.ts";
 import {
+  isSwarmParentAlertUnsettled, SWARM_V0211_PRIVATE_ARRAYS,
   swarmRuntimePrivateFields, SwarmRuntimePrivateStateSchema, type SwarmRuntimePrivateState,
   V020_MAX_SWARM_PLAN_BATCH, V020_MAX_SWARM_RUNTIME_PRIVATE_BYTES, V020_MAX_SWARM_WAKE_ATTEMPTS,
 } from "../shared/swarm-runtime-state.ts";
@@ -17,7 +18,7 @@ const receiptExtensions = [
   "claimedPaths", "alreadyHeldPaths", "releasedPaths", "returnedBy", "reviewedBy", "feedback", "briefVersion", "dropped",
 ];
 
-function hasExtension(value: object, fields: string[]) {
+function hasExtension(value: object, fields: readonly string[]) {
   return fields.some(key => Object.hasOwn(value, key));
 }
 
@@ -59,6 +60,10 @@ export function hasUnsettledSwarmDispatch(root: SwarmRuntimePrivateState): boole
   return !!root.dispatchJobs?.some(job => !["started", "cancelled", "failed", "manual"].includes(job.phase));
 }
 
+export function hasUnsettledParentAlerts(root: SwarmRuntimePrivateState): boolean {
+  return !!root.parentAlertOverflows?.length || !!root.parentAlerts?.some(isSwarmParentAlertUnsettled);
+}
+
 /** Offline compatibility check only. Never rewrite a live job or discard a receipt. */
 export function preflightSwarmRootV021ToV020(raw: unknown, nowMs = Date.now()) {
   const issues: string[] = [];
@@ -74,6 +79,12 @@ export function preflightSwarmRootV021ToV020(raw: unknown, nowMs = Date.now()) {
     if (root.dispatchJobs?.some(job => job.stagedDeadlineMs !== undefined)) issues.push("STAGED_DEADLINE");
     if (Object.values(root.deliveryState ?? {}).some(cursor => cursor.inFlightMessageId)) issues.push("UNSETTLED_DELIVERY");
     if (hasUnsettledSwarmDispatch(root)) issues.push("UNSETTLED_DISPATCH");
+    if (hasUnsettledParentAlerts(root)) issues.push("UNSETTLED_PARENT_ALERTS");
+    if (hasExtension(root, SWARM_V0211_PRIVATE_ARRAYS) ||
+        root.pendingNotifications?.some(item => Object.hasOwn(item, "peerWakeRequired")) ||
+        root.criticalAlerts?.some(item => Object.hasOwn(item, "peerWakeRequired"))) {
+      issues.push("V0211_PRIVATE_FIELDS");
+    }
     if (root.reservations.some(ticket => ticket.status === "reserved" && !resolveSwarmReservationDeadline(ticket, nowMs).expired)) {
       issues.push("UNSETTLED_RESERVATION");
     }
@@ -223,6 +234,7 @@ export function downgradeSwarmRootV019ToV018(raw: unknown): SwarmSnapshotProject
     if (reservations.some(ticket => ticket.status === "reserved" || (ticket.status === "bound" &&
         !settled({ taskId: ticket.taskId, attempt: ticket.taskAttempt ?? 1 })))) issues.push("UNSETTLED_RESERVATION");
     if (root.pendingNotifications?.length) issues.push("PENDING_NOTIFICATIONS");
+    if (hasUnsettledParentAlerts(root)) issues.push("PENDING_PARENT_ALERTS");
     if (Object.values(root.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null)) {
       issues.push("UNSETTLED_DELIVERY");
     }

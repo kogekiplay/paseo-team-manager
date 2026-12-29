@@ -2,12 +2,13 @@ import { isSwarmTaskReady, type SwarmBoard, type SwarmTask } from "../shared/swa
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { getSwarmReservationEffectiveExpiryMs, type SwarmReservationLedger } from "../shared/swarm-capacity.ts";
 import { SWARM_DOORBELL_LIMITS as limits } from "../shared/swarm-routing.ts";
-import type { SwarmRuntimePrivateState, SwarmStallState } from "../shared/swarm-runtime-state.ts";
+import { isSwarmParentAlertUnsettled, type SwarmRuntimePrivateState, type SwarmStallState } from "../shared/swarm-runtime-state.ts";
 import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "../shared/swarm-scope.ts";
 import { isSwarmAgentBusy, swarmMemberDeliveryKey, type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
 
 export interface SwarmStallInput extends Pick<SwarmRuntimePrivateState,
-  "stallState" | "deliveryState" | "dispatchJobs" | "pendingNotifications" | "criticalAlerts"> {
+  "stallState" | "deliveryState" | "dispatchJobs" | "pendingNotifications" | "criticalAlerts" |
+  "parentAlerts" | "parentAlertOverflows" | "capacityDeferrals"> {
   board: SwarmBoard;
   reservations: SwarmReservationLedger;
   /** Fresh, host-verified directory including the Commander. A failed refresh vetoes this evaluation. */
@@ -59,17 +60,19 @@ function progress(input: SwarmStallInput): SwarmStallState {
   };
 }
 
-function chooseActor(input: SwarmStallInput, members: readonly SwarmRunMember[]): SwarmStallActor | null {
+function chooseActor(
+  input: SwarmStallInput, members: readonly SwarmRunMember[], deferred: ReadonlySet<string>,
+): SwarmStallActor | null {
   const { board, reservations, deliveryState, pausedAgentIds } = input;
   const tasks = new Map(board.tasks.map(task => [task.taskId, task]));
   const eligible = members.filter(member => {
     const task = member.taskId && tasks.get(member.taskId);
-    return member.status === "idle" && !pausedAgentIds?.has(member.agentId) &&
+    return member.status === "idle" && !deferred.has(swarmMemberDeliveryKey(member)) && !pausedAgentIds?.has(member.agentId) &&
       !deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason && !(task && terminal(task));
   });
   const root = eligible.find(member => member.roleKind === "commander");
   const byTask = new Map(eligible.map(member => [member.taskId, member]));
-  const live = board.tasks.filter(task => !terminal(task));
+  const live = board.tasks.filter(task => !terminal(task) && !task.dropped);
   const requests = eligible.flatMap(member => {
     const cursor = deliveryState?.[swarmMemberDeliveryKey(member)];
     const seq = cursor?.unreadRequestSeqs?.find(seq => seq > cursor.lastReadSeq) ?? cursor?.firstUnreadRequestSeq;
@@ -149,6 +152,7 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
   if (stallState.paused) return skip();
   const members = input.members.filter(member => isSwarmRunMember(board, member, reservations));
   const ids = new Set(members.map(member => member.agentId));
+  const deferred = new Set(input.capacityDeferrals?.map(item => item.deliveryKey));
   const due = Math.max(stallState.lastProgressAtMs, stallState.lastReminderAtMs ?? 0) + limits.stallAfterMs;
   const retry = () => skip(Math.max(due, nowMs + limits.retryBackoffMs.at(-1)!));
   if (members.some(member => input.activeTurnAgentIds.has(member.agentId) || input.pendingWakeupAgentIds.has(member.agentId))) return retry();
@@ -167,10 +171,14 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
         isSwarmAgentBusy(host)) return retry();
     const key = swarmMemberDeliveryKey(member);
     const cursor = input.deliveryState?.[key];
-    if (cursor?.inFlightMessageId || input.criticalAlerts?.some(alert => alert.deliveryKey === key && !cursor?.pausedReason) ||
-        (!cursor?.pausedReason && input.pendingNotifications?.some(item =>
-      !item.needsResync && item.deliveryKey === key &&
-      item.throughSeq > Math.max(cursor?.lastReadSeq ?? 0, cursor?.lastNudgedSeq ?? 0)))) return retry();
+    if (cursor?.inFlightMessageId || input.parentAlerts?.some(alert => alert.recipientId === agentId &&
+        ["frozen", "queued", "outcome_unknown"].includes(alert.status))) return retry();
+    if (deferred.has(key) || cursor?.pausedReason) continue;
+    if (input.parentAlertOverflows?.some(row => row.recipientId === agentId) ||
+        input.parentAlerts?.some(alert => alert.recipientId === agentId && isSwarmParentAlertUnsettled(alert)) ||
+        input.criticalAlerts?.some(alert => alert.deliveryKey === key) ||
+        input.pendingNotifications?.some(item => !item.needsResync && item.deliveryKey === key &&
+          item.throughSeq > Math.max(cursor?.lastReadSeq ?? 0, cursor?.lastNudgedSeq ?? 0))) return retry();
   }
   if (input.dispatchJobs?.some(job => matchesSwarmRunScope(board, job) && dispatching.has(job.phase) &&
       !(job.phase === "queued" && members.some(m => m.dispatchId === job.dispatchId && m.agentId === job.preallocatedAgentId)) &&
@@ -181,7 +189,7 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
     .map(ticket => getSwarmReservationEffectiveExpiryMs(ticket)).filter(expiry => expiry > nowMs);
   if (outstanding.length) return skip(Math.max(due, Math.min(...outstanding)));
   if (nowMs < due) return skip(due);
-  const actor = chooseActor(input, members);
+  const actor = chooseActor(input, members, deferred);
   if (!actor) return { ...skip(nowMs + limits.stallAfterMs), uiOnly: true };
   stallState.reminderCount++;
   stallState.lastReminderAtMs = nowMs;
