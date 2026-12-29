@@ -1,9 +1,11 @@
 import { z } from "zod";
-import { SwarmDispatchIdentifierSchema as id, swarmHandoffFields } from "./swarm-board.ts";
+import { SwarmClaimSchema, SwarmDispatchIdentifierSchema as id, swarmHandoffFields, SwarmTaskSchema } from "./swarm-board.ts";
 import { SwarmDeliveryOwnerSchema } from "./swarm-capacity.ts";
 import { SwarmWakeReasonSchema } from "./swarm-events.ts";
+import { MAX_SWARM_ORIGIN_TASK_POSTS, MAX_SWARM_RUN_WORKER_POSTS, MAX_SWARM_SLOT_AUTO_RETRIES } from "./swarm-mode.ts";
 import { isSafeSwarmPublicText, SWARM_DISPATCH_PHASES, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import type { SwarmManualBindingRecord } from "./swarm-scope.ts";
+import { SwarmWorkerPoolSchema } from "./swarm-worker-pool.ts";
 
 export const V020_MAX_SWARM_RUNTIME_PRIVATE_BYTES = 128 * 1024;
 export const V020_MAX_SWARM_WAKE_ATTEMPTS = 32;
@@ -14,6 +16,7 @@ export const MAX_SWARM_WAKE_ATTEMPTS = 64;
 export const MAX_SWARM_PERMISSION_IDS = 256;
 export const MAX_SWARM_PARENT_ALERTS = 256;
 export const MAX_SWARM_PARENT_ALERT_DEDUP_KEYS = 512;
+export const MAX_SWARM_QUEUED_WITHDRAWALS = 16;
 export const MAX_SWARM_CAPACITY_DEFERRALS = 256;
 const count = z.int().nonnegative();
 const positive = z.int().positive();
@@ -88,12 +91,25 @@ const frozenWake = z.strictObject({
   fromSeq: positive, count: count, reason: SwarmWakeReasonSchema, taskId: id.optional(), attempt: positive.optional(),
 });
 
+// A single host wake may cover multiple tasks and seats. Freeze the identities at enqueue.
+const queuedWithdrawal = z.strictObject({
+  messageId: id, throughSeq: count, enqueuedAtMs: count,
+  tasks: z.array(z.strictObject({
+    ...attemptFields, sourceAgentId: id.optional(), ownerAgentId: id.optional(),
+    claimId: id.optional(), slotAttempt: positive.optional(), workerEpoch: positive.optional(),
+    terminal: z.enum(["done", "failed"]).optional(),
+  })),
+});
+export type SwarmQueuedWithdrawal = z.infer<typeof queuedWithdrawal>;
+
 export const SwarmDeliveryStateSchema = z.strictObject({
   lastReadSeq: count,
   lastNudgedSeq: count,
   // Explicitly retired notifications are neither read nor accepted by the host.
   retiredThroughSeq: count.optional(),
   lastWakeAtMs: count.nullable(),
+  queuedWithdrawals: z.array(queuedWithdrawal).max(MAX_SWARM_QUEUED_WITHDRAWALS)
+    .refine(items => new Set(items.map(item => item.messageId)).size === items.length).optional(),
   inFlightMessageId: id.nullable(),
   inFlightThroughSeq: count.nullable(),
   inFlightPayloadHash: digest.nullable(),
@@ -169,6 +185,7 @@ export type SwarmParentAlertKind = z.infer<typeof SwarmParentAlertKindSchema>;
 
 export const SwarmParentAlertRecordSchema = z.strictObject({
   digest, kind: SwarmParentAlertKindSchema, taskId: id, attempt: positive.optional(),
+  claimId: id.optional(), slotAttempt: positive.optional(), workerEpoch: positive.optional(), throughSeq: count.optional(),
   dispatchId: id.optional(), roleId: id.optional(), sourceAgentId: id, selfSourceAllowed: z.literal(true).optional(),
   recipientId: id, escalatedToRoot: z.literal(true).optional(), progressEpoch: count,
   deliveryOwner: SwarmDeliveryOwnerSchema.extract(["doorbell", "native"]),
@@ -177,6 +194,8 @@ export const SwarmParentAlertRecordSchema = z.strictObject({
   messageId: id,
   frozenText: z.string().min(1).refine(text => swarmUtf8ByteLength(text) <= 1200 && isSafeSwarmPublicText(text)).optional(),
   frozenRecipientId: id.optional(), frozenSourceAgentId: id.optional(),
+  // Settlement stops retries. The accepted host message remains withdrawable until consumed.
+  queuedReceiptPending: z.boolean().optional(), queuedDeliveryKey: deliveryKey.optional(),
   // Legacy frozen records may already have been sent despite the missing marker.
   sendAttempted: z.literal(true).optional(),
   retryCount: count, nextRetryAtMs: count.optional(), receiptProbes: count.max(3).optional(),
@@ -191,6 +210,11 @@ export const SwarmParentAlertRecordSchema = z.strictObject({
   if ((alert.overflowCount || alert.frozenOverflowCount) && alert.frozenText && /[\u2028\u2029]/u.test(alert.frozenText)) return false;
   if (!alert.selfSourceAllowed && (alert.sourceAgentId === alert.recipientId ||
       (alert.frozenSourceAgentId && alert.frozenSourceAgentId === alert.frozenRecipientId))) return false;
+  if (alert.queuedDeliveryKey) {
+    if (!deliveryKey.safeParse(alert.queuedDeliveryKey).success) return false;
+    const parts = JSON.parse(alert.queuedDeliveryKey);
+    if (parts[parts.length === 4 ? 3 : 2] !== alert.recipientId) return false;
+  }
   if (alert.status === "frozen" || alert.status === "queued" || alert.status === "outcome_unknown") {
     return !!alert.frozenText && !!alert.frozenRecipientId && !!alert.frozenSourceAgentId;
   }
@@ -220,8 +244,68 @@ export const SwarmCapacityDeferralSchema = z.strictObject({
 });
 export type SwarmCapacityDeferral = z.infer<typeof SwarmCapacityDeferralSchema>;
 
+const claimBinding = { claimId: id, workerId: id, workerEpoch: positive };
+export const ExecutionLeaseSchema = z.strictObject({
+  ...claimBinding, taskId: id, taskAttempt: positive, slotId: id, slotAttempt: positive,
+  workspaceId: id, checkoutIdentity: z.string().min(1).max(1024).refine(value => value.trim() === value),
+  writePaths: SwarmClaimSchema.shape.writePaths, claimScopes: SwarmClaimSchema.shape.claimScopes,
+  resources: SwarmTaskSchema.shape.resources, grantedAtMs: count, expiresAtMs: count,
+  status: z.enum(["active", "released", "expired", "revoked"]),
+}).refine(lease => lease.grantedAtMs < lease.expiresAtMs, "Invalid execution lease lifetime");
+export type ExecutionLease = z.infer<typeof ExecutionLeaseSchema>;
+
+export const AssignmentOutboxRecordSchema = z.strictObject({
+  ...claimBinding, messageId: id, retryCount: count, nextRetryAtMs: count.nullable(),
+  status: z.enum(["pending", "frozen", "sent", "acked", "outcome_unknown", "suppressed"]),
+});
+export type AssignmentOutboxRecord = z.infer<typeof AssignmentOutboxRecordSchema>;
+
+export function isUnsettledAssignment(record: AssignmentOutboxRecord) {
+  return record.status !== "acked" && record.status !== "suppressed";
+}
+
+// Counts survive worker rotation, receipt eviction and slot retries.
+export const SwarmPostingBudgetsSchema = z.strictObject({
+  runPosts: count.max(MAX_SWARM_RUN_WORKER_POSTS),
+  byWorker: z.record(id, count.max(MAX_SWARM_RUN_WORKER_POSTS)),
+  byOriginTask: z.record(id, count.max(MAX_SWARM_ORIGIN_TASK_POSTS)),
+  retriesBySlot: z.record(id, count.max(MAX_SWARM_SLOT_AUTO_RETRIES)),
+});
+export type SwarmPostingBudgets = z.infer<typeof SwarmPostingBudgetsSchema>;
+
+// Keep the portable snapshot shape free of the server dispatcher's Node dependencies.
+// The store also checks the deterministic host identities and phase invariants.
+const workerDispatch = z.strictObject({
+  ...scope, workerId: id, workerEpoch: positive, workerVersion: positive, leaseId: id,
+  parentAgentId: id, roleId: id, provider: id, model: id, presetId: id,
+  callerWorkspaceId: id, targetWorkspaceId: id.nullable(), branchName: id.nullable(), baseBranch: id.optional(),
+  completedWorkspaceId: id.optional(), agentIdempotencyKey: id, workspaceIdempotencyKey: id,
+  preallocatedAgentId: id, initialMessageId: id, policyVersion: positive, configDigest: digest.nullable(),
+  provisioningDigest: digest.optional(), checkoutDigest: digest.optional(), createNonce: z.uuid().nullable(),
+  openedWithSwarmTools: z.boolean(), inFlightMessageId: id.nullable(),
+  phase: z.enum(["staged", "provisioning", "creating", "bound", "queued", "outcome_unknown",
+    "awaiting_authorization", "failed"]),
+  phaseUpdatedAtMs: count, errorCode: z.string().regex(/^[A-Z][A-Z_0-9]{0,79}$/).nullable(),
+});
+
+export const swarmV022PrivateFields = {
+  workerDispatchJobs: z.array(workerDispatch)
+    .refine(jobs => new Set(jobs.map(job => job.workerId)).size === jobs.length).optional(),
+  workerPool: SwarmWorkerPoolSchema.optional(),
+  executionLeases: z.array(ExecutionLeaseSchema).refine(leases => {
+    const active = leases.filter(lease => lease.status === "active");
+    return new Set(leases.map(lease => lease.claimId)).size === leases.length &&
+      new Set(active.map(lease => lease.workerId)).size === active.length;
+  }).optional(),
+  assignmentOutbox: z.array(AssignmentOutboxRecordSchema).refine(records =>
+    new Set(records.map(item => item.messageId)).size === records.length &&
+    new Set(records.map(item => item.claimId)).size === records.length).optional(),
+  postingBudgets: SwarmPostingBudgetsSchema.optional(),
+  poolPolicyGeneration: z.string().regex(/^[a-f0-9]{16}$/).optional(),
+};
+
 // All extensions remain absent on legacy snapshots.
-export const swarmRuntimePrivateFields = {
+export const swarmV021PrivateFields = {
   parentAlerts: z.array(SwarmParentAlertRecordSchema).max(MAX_SWARM_PARENT_ALERTS)
     .refine(items => new Set(items.map(item => item.digest)).size === items.length).optional(),
   // A full frozen outbox may have no record addressed to this recipient.
@@ -248,6 +332,8 @@ export const swarmRuntimePrivateFields = {
   handoffs: z.array(SwarmHandoffSchema)
     .refine(items => new Set(items.map(item => JSON.stringify([item.taskId, item.attempt]))).size === items.length).optional(),
 };
+
+export const swarmRuntimePrivateFields = { ...swarmV021PrivateFields, ...swarmV022PrivateFields };
 
 const privateState = z.strictObject(swarmRuntimePrivateFields);
 const bytes = (state: unknown) => swarmUtf8ByteLength(JSON.stringify(state));
@@ -281,7 +367,7 @@ export function pruneSwarmRuntimePrivateState(
     // Refresh each retired digest at the tail so a full cache keeps the newly compacted records.
     const keys = new Set(next.parentAlertDedupKeys);
     next.parentAlerts = next.parentAlerts.filter(alert => {
-      if (isSwarmParentAlertUnsettled(alert)) return true;
+      if (isSwarmParentAlertUnsettled(alert) || alert.queuedReceiptPending) return true;
       keys.delete(alert.digest);
       keys.add(alert.digest);
       return false;
@@ -318,7 +404,7 @@ export function pruneSwarmRuntimePrivateState(
     const active = new Set(pending.flatMap(item => item.needsResync ? [] : [item.deliveryKey]));
     for (const alert of next.criticalAlerts ?? []) active.add(alert.deliveryKey);
     for (const [key, cursor] of Object.entries(next.deliveryState)) {
-      if (cursor.pausedReason === "closed" && !cursor.inFlightMessageId && !active.has(key)) {
+      if (cursor.pausedReason === "closed" && !cursor.inFlightMessageId && !cursor.queuedWithdrawals?.length && !active.has(key)) {
         delete next.deliveryState[key];
       }
     }

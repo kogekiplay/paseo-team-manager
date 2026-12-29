@@ -12,6 +12,67 @@ export type SwarmMaxDepth = (typeof SWARM_MAX_DEPTH_VALUES)[number];
 export const DEFAULT_SWARM_MAX_DEPTH: SwarmMaxDepth = 2;
 export const DEFAULT_LEAD_MAX_HELPERS = 8;
 export const MAX_SWARM_PLAN_BATCH = 32;
+export const SWARM_POOL_PROTOCOL_VERSION = 1;
+export const DEFAULT_SWARM_POOL_ENABLED = true;
+export const DEFAULT_SWARM_WORKER_POSTING = "scoped" as const;
+export const DEFAULT_SWARM_CROSS_PROVIDER_POLICY = "verified" as const;
+export const DEFAULT_SWARM_MAX_WORKER_POSTS = 16;
+export const DEFAULT_SWARM_MAX_POSTING_DEPTH = 2;
+export const DEFAULT_SWARM_MAX_PARTICIPANTS = 8;
+export const DEFAULT_SWARM_IDLE_RETIRE_MS = 300_000;
+export const DEFAULT_SWARM_MAX_CONSECUTIVE_CLAIMS = 8;
+export const MAX_SWARM_WORKER_POST_BATCH = 4;
+export const MAX_SWARM_ORIGIN_TASK_POSTS = 8;
+export const MAX_SWARM_RUN_WORKER_POSTS = 128;
+export const MAX_SWARM_PENDING_PROPOSALS = 32;
+export const MAX_SWARM_SLOT_AUTO_RETRIES = 2;
+export const DEFAULT_SWARM_TASK_PRIORITY = 5;
+export const MIN_SWARM_TASK_PRIORITY = 0;
+export const MAX_SWARM_TASK_PRIORITY = 9;
+export const MAX_SWARM_PARTICIPATION_SUMMARY_CHARS = 300;
+
+export const SwarmWorkerPostingModeSchema = z.enum(["off", "propose", "scoped"]);
+export type SwarmWorkerPostingMode = z.infer<typeof SwarmWorkerPostingModeSchema>;
+export const SwarmCrossProviderPolicySchema = z.enum(["same-provider", "verified", "approved-profiles"]);
+export type SwarmCrossProviderPolicy = z.infer<typeof SwarmCrossProviderPolicySchema>;
+export const SwarmTaskClaimModeSchema = z.enum(["exclusive", "collaborative"]);
+export type SwarmTaskClaimMode = z.infer<typeof SwarmTaskClaimModeSchema>;
+export const SwarmTaskSettlementSchema = z.enum(["all", "quorum", "review"]);
+export type SwarmTaskSettlement = z.infer<typeof SwarmTaskSettlementSchema>;
+
+const poolPreferences = z.object({
+  poolEnabled: z.boolean(),
+  workerPosting: SwarmWorkerPostingModeSchema,
+  crossProviderPolicy: SwarmCrossProviderPolicySchema,
+  maxWorkerPosts: z.int().min(0).max(MAX_SWARM_RUN_WORKER_POSTS),
+  maxPostingDepth: z.int().min(0).max(4),
+  maxParticipants: z.int().min(2).max(DEFAULT_SWARM_MAX_PARTICIPANTS),
+  idleRetireMs: z.int().min(30_000).max(3_600_000),
+  maxConsecutiveClaims: z.int().min(1).max(32),
+});
+const poolKeys = poolPreferences.keyof().options;
+const resolvedPoolPolicy = z.object({
+  poolEnabled: poolPreferences.shape.poolEnabled.catch(DEFAULT_SWARM_POOL_ENABLED),
+  workerPosting: poolPreferences.shape.workerPosting.catch(DEFAULT_SWARM_WORKER_POSTING),
+  crossProviderPolicy: poolPreferences.shape.crossProviderPolicy.catch(DEFAULT_SWARM_CROSS_PROVIDER_POLICY),
+  maxWorkerPosts: poolPreferences.shape.maxWorkerPosts.catch(DEFAULT_SWARM_MAX_WORKER_POSTS),
+  maxPostingDepth: poolPreferences.shape.maxPostingDepth.catch(DEFAULT_SWARM_MAX_POSTING_DEPTH),
+  maxParticipants: poolPreferences.shape.maxParticipants.catch(DEFAULT_SWARM_MAX_PARTICIPANTS),
+  idleRetireMs: poolPreferences.shape.idleRetireMs.catch(DEFAULT_SWARM_IDLE_RETIRE_MS),
+  maxConsecutiveClaims: poolPreferences.shape.maxConsecutiveClaims.catch(DEFAULT_SWARM_MAX_CONSECUTIVE_CLAIMS),
+});
+const tolerantPoolPreferences = resolvedPoolPolicy.partial();
+export type ResolvedSwarmPoolPolicy = z.infer<typeof resolvedPoolPolicy>;
+
+export function resolveSwarmPoolPolicy(swarmMode?: SwarmModeSettings | null): ResolvedSwarmPoolPolicy {
+  return resolvedPoolPolicy.parse(swarmMode ?? {});
+}
+
+export function computeSwarmPoolPolicyGeneration(swarmMode?: SwarmModeSettings | null): string {
+  const policy = resolveSwarmPoolPolicy(swarmMode);
+  return generationHash(JSON.stringify([SWARM_POOL_PROTOCOL_VERSION, ...poolKeys.map(key => policy[key])]));
+}
+
 export const SWARM_DISPATCH_STYLES = ["balanced", "aggressive"] as const;
 export const SwarmDispatchStyleSchema = z.enum(SWARM_DISPATCH_STYLES);
 export type SwarmDispatchStyle = z.infer<typeof SwarmDispatchStyleSchema>;
@@ -67,6 +128,7 @@ function dispatchDefaults(settings: SwarmModeSettings) {
 // Keep absent policy fields distinguishable from explicit choices across a restart.
 export const SwarmModeSettingsSchema = z.object({
   ...dispatchPreferences,
+  ...poolPreferences.partial().shape,
   dispatchStyle: SwarmDispatchStyleSchema.optional(),
   enforceSwarmDispatch: z.boolean().optional(),
   enabled: z.boolean().default(false),
@@ -104,7 +166,7 @@ export const SwarmModeSummarySchema = z.strictObject({
   remainingMs: z.number().int().nonnegative().nullable(),
 });
 export type SwarmModeSummary = z.infer<typeof SwarmModeSummarySchema>;
-export interface ResolvedSwarmModeState extends SwarmModeSummary {
+export interface ResolvedSwarmModeState extends SwarmModeSummary, Partial<ResolvedSwarmPoolPolicy> {
   readonly configured: SwarmModeSettings;
   readonly dispatchStyle: SwarmDispatchStyle;
   readonly enforceSwarmDispatch: boolean;
@@ -128,6 +190,7 @@ export type SwarmCapacitySummary = z.infer<typeof SwarmCapacitySummarySchema>;
 // Keep valid preferences when a hand-edited field is invalid. The wire schema stays strict.
 const defaults = DEFAULT_SWARM_MODE_SETTINGS;
 const tolerantSettings = z.object({
+  ...tolerantPoolPreferences.shape,
   dispatchStyle: SwarmDispatchStyleSchema.catch(DEFAULT_SWARM_DISPATCH_STYLE).optional(),
   autoDispatch: z.boolean().catch(true).optional(),
   peerWake: z.boolean().catch(true).optional(),
@@ -201,7 +264,7 @@ function mergeSwarmSettings(current: SwarmModeSettings, patch: SwarmModeSettings
 export function buildSwarmModeTogglePatch(
   current: SwarmModeSettings | undefined,
   enabled: boolean,
-  options: {
+  options: Partial<ResolvedSwarmPoolPolicy> & {
     dispatchStyle?: SwarmDispatchStyle;
     autoDispatch?: boolean;
     peerWake?: boolean;
@@ -219,7 +282,9 @@ export function buildSwarmModeTogglePatch(
 ): SwarmModeSettings {
   const settings = normalizeSwarmModeSettings(current);
   if (!enabled) {
-    const next = mergeSwarmSettings(settings, { dispatchStyle: options.dispatchStyle });
+    const next = mergeSwarmSettings(settings, {
+      dispatchStyle: options.dispatchStyle, ...tolerantPoolPreferences.parse(options),
+    });
     return { ...next, enabled: false, activatedAt: null, expiresAt: null };
   }
   const { nowMs = Date.now(), ...preferences } = options;
@@ -235,9 +300,11 @@ export function applySwarmModePatch(
 ): SwarmModeSettings {
   const previous = resolveSwarmModeState(current, nowMs);
   const next = mergeSwarmSettings(previous.configured, patch);
-  // A style edit must preserve even an inferred (unpersisted) deadline.
-  if (patch.dispatchStyle !== undefined && Object.entries(patch).every(([key, value]) =>
-    key === "dispatchStyle" || value === undefined)) return next;
+  // Policy-only edits must preserve even an inferred (unpersisted) deadline.
+  const edits = Object.entries(patch).filter(([, value]) => value !== undefined);
+  if (edits.length && edits.every(([key]) => key === "dispatchStyle" || Object.hasOwn(poolPreferences.shape, key))) {
+    return next;
+  }
   if (!next.enabled) return { ...next, activatedAt: null, expiresAt: null };
   if (patch.enabled === true) {
     return { ...next, ...dispatchDefaults(next), activatedAt: nowMs, expiresAt: next.fixedExpiresAt ?? expiration(nowMs, next.durationHours) };
@@ -277,6 +344,10 @@ export function computeSwarmGeneration(input: SwarmGenerationInput): string {
     input.maxDepth ?? DEFAULT_SWARM_MAX_DEPTH, input.presetId, input.teamSyncFingerprint, input.catalogVersion,
     ...(autoDispatch || peerWake ? [autoDispatch, peerWake] : []),
   ]);
+  return generationHash(canonical);
+}
+
+function generationHash(canonical: string): string {
   // Use the same portable two-direction hash as long member fingerprints.
   let forward = 0x811c9dc5;
   let reverse = 0x811c9dc5;
@@ -383,10 +454,26 @@ export function computeSwarmCapacitySummary(
   return { totalCap, totalRunning, totalIdle, totalAvailableSlots: Math.max(0, totalCap - totalRunning), capacityKnown };
 }
 
-export function toSwarmModeSummary({
-  configured, dispatchStyle, autoDispatchEnabled, peerWakeEnabled, enforceSwarmDispatch, enforceSwarmDispatchEnabled, ...summary
-}: ResolvedSwarmModeState): SwarmModeSummary {
-  return summary;
+export function toSwarmModeSummary(state: ResolvedSwarmModeState): SwarmModeSummary {
+  // Keep the strict v0.20 wire shape independent of additional runtime policies.
+  return {
+    ...(state.autoDispatch !== undefined && { autoDispatch: state.autoDispatch }),
+    ...(state.peerWake !== undefined && { peerWake: state.peerWake }),
+    enabled: state.enabled,
+    active: state.active,
+    expired: state.expired,
+    providers: state.providers,
+    providerPolicy: state.providerPolicy,
+    maxDepth: state.maxDepth,
+    concurrencyMode: state.concurrencyMode,
+    multiplier: state.multiplier,
+    targetConcurrency: state.targetConcurrency,
+    durationHours: state.durationHours,
+    ...(state.fixedExpiresAt !== undefined && { fixedExpiresAt: state.fixedExpiresAt }),
+    activatedAt: state.activatedAt,
+    expiresAt: state.expiresAt,
+    remainingMs: state.remainingMs,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -404,6 +491,10 @@ function omitSwarmModeFields(raw: unknown, keys: readonly (keyof SwarmModeSettin
   const swarmMode = { ...mode };
   for (const key of keys) delete swarmMode[key];
   return { ...raw, swarmMode };
+}
+
+export function downgradeTeamSettingsV022ToV021(raw: unknown): unknown {
+  return omitSwarmModeFields(raw, poolKeys);
 }
 
 export function downgradeTeamSettingsV021ToV020(raw: unknown): unknown {

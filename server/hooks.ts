@@ -18,7 +18,7 @@ import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID, type TeamSettingsValues } from ".
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { resolveSwarmModeState, type ResolvedSwarmModeState } from "../shared/swarm-mode.ts";
 import {
-  parseSwarmAgentMarkers, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord, type SwarmManualBindingRecord,
+  parseSwarmAgentMarkers, parseSwarmWorkerMarkers, SWARM_WORKER_LABEL_KEYS, resolveSwarmMemberRoot, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS, type SwarmScopeAgentRecord, type SwarmManualBindingRecord,
 } from "../shared/swarm-scope.ts";
 import type { SwarmRootRuntimeState } from "./swarm-store.ts";
 import { boundedRead } from "./swarm-scope.ts";
@@ -120,7 +120,7 @@ export const SWARM_ROOT_LABEL = PLUGIN_ID + ".swarm-root-commander-id";
 export const SWARM_GENERATION_LABEL = PLUGIN_ID + ".swarm-generation";
 
 const swarmIdentityKeys = new Set<string>([
-  ...Object.values(SWARM_LABEL_KEYS), SWARM_ROOT_LABEL, SWARM_GENERATION_LABEL,
+  ...Object.values(SWARM_LABEL_KEYS), ...Object.values(SWARM_WORKER_LABEL_KEYS), PLUGIN_ID + ".swarm-worker-epoch",
 ]);
 // Role and preset aliases must agree within labels. The ticket checks the metadata role separately.
 const swarmLabelKeys = new Set([...swarmIdentityKeys, LABEL_KEYS.role, LABEL_KEYS.preset]);
@@ -299,8 +299,40 @@ export function swarmServerId(paseo: HostPaseoApi, agentId: string) {
 }
 
 export type SwarmPromptContext = NonNullable<Parameters<typeof buildSubagentRolePrompt>[0]["swarmContext"]> & {
-  taskId: string;
+  taskId?: string;
+  workerId?: string;
 };
+
+export function resolveSwarmWorkerBinding(
+  state: SwarmRootRuntimeState, agentId: string, agents: ReadonlyMap<string, SwarmScopeAgentRecord>,
+  maxDepth: ResolvedSwarmModeState["maxDepth"],
+) {
+  const { board, workerPool, serverId, rootCommanderId } = state;
+  if (!board.poolProtocol || !workerPool || state.corrupted || board.status === "completed") return;
+  const agent = agents.get(agentId);
+  if (!agent || !consistentSwarmMarkers(agent) || readSwarmTicket(agent) !== undefined) return;
+  const markers = parseSwarmWorkerMarkers(agent.labels, agent.metadata);
+  if (!markers?.createNonce || markers.runId !== board.runId || markers.generation !== board.generation ||
+      markers.rootCommanderId !== rootCommanderId || markers.depth > maxDepth) return;
+  const worker = workerPool.workers.find(row => row.workerId === markers.workerId && row.agentId === agentId);
+  const job = state.workerDispatchJobs?.find(row => row.workerId === markers.workerId);
+  if (!worker || !job || !job.openedWithSwarmTools || job.phase !== "queued" ||
+      !["idle", "assigned", "working", "blocked"].includes(worker.state) ||
+      job.preallocatedAgentId !== agentId || job.createNonce !== markers.createNonce ||
+      String(job.workerEpoch) !== agent.metadata?.[PLUGIN_ID + ".swarm-worker-epoch"] ||
+      job.configDigest !== agent.metadata?.[PLUGIN_ID + ".swarm-launch-config-digest"] ||
+      job.presetId !== agent.metadata?.[METADATA_KEYS.presetId] || worker.provider !== agent.provider ||
+      worker.model !== agent.model || worker.workspaceId !== agent.workspaceId || worker.parentAgentId !== agent.parentAgentId ||
+      board.returnedWorktrees?.some(tree => tree.workspaceId === worker.workspaceId)) return;
+  const member = resolveSwarmMemberRoot({ agentId, agentsById: agents, localServerId: serverId, maxDepth, knownRunId: board.runId });
+  if (!member.ok || member.depth !== markers.depth || member.rootCommanderId !== rootCommanderId ||
+      member.roleId !== worker.roleId || member.markers.dispatchId || member.markers.taskId || member.markers.leadFlag) return;
+  const claim = board.claims?.find(row => row.workerId === worker.workerId);
+  if (claim ? claim.workerEpoch !== job.workerEpoch || claim.agentId !== agentId || claim.roleId !== worker.roleId ||
+      claim.workspaceId !== worker.workspaceId || worker.assignment?.taskId !== claim.taskId ||
+      worker.assignment.attempt !== claim.taskAttempt : !!worker.assignment) return;
+  return { worker, workerEpoch: job.workerEpoch, claim, job };
+}
 
 // Native labels alone cannot authorize a scan. Only an SDK creation carrying
 // the server-issued nonce can be recovered before the first successful open.

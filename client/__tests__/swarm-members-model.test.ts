@@ -10,16 +10,25 @@ import type {
   SwarmDashboardMember,
   SwarmDashboardOtherAgent,
   SwarmDashboardProjectionV1,
+  SwarmPoolWorkerSummary,
+  SwarmTaskParticipantSummary,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
+import {
+  swarmPoolMutateInputSchema,
+  SwarmPoolProjectionSchema,
+  WorkspaceSwarmTaskSummarySchema,
+} from "../../shared/contracts.ts";
+import { PoolWorkerStateSchema } from "../../shared/swarm-worker-pool.ts";
 import { buildSwarmDashboardAgentDisplayPartsMap } from "../swarm-dashboard-model.ts";
 import {
   buildMemberInteractionStatsMap,
   buildOfficialMembersModel,
   buildOtherAgentsModel,
   buildSwarmHeaderMetricsSummary,
+  buildSwarmPoolScaleInput,
   resolveMemberStatusBadge,
   resolveOtherAgentStatusBadge,
 } from "../swarm-members-model.ts";
@@ -886,5 +895,476 @@ describe("swarm-members-model (v0.20.0 Wave 2A)", () => {
     assert.doesNotMatch(source, /from\s+["']react["']/);
     assert.doesNotMatch(source, /from\s+["']react-native["']/);
     assert.doesNotMatch(source, /\b(?:window|document|setInterval|setTimeout)\b/);
+  });
+});
+
+const T0 = 1_700_000_000_000;
+
+function makeMember(
+  overrides: Partial<SwarmDashboardMember> & { readonly agentId: string },
+): SwarmDashboardMember {
+  return {
+    roleId: "backend",
+    roleKind: "worker",
+    parentAgentId: "cmd-root",
+    taskId: null,
+    status: "idle",
+    pendingWakeup: false,
+    agentWorkspaceId: "ws-main",
+    navigable: true,
+    ...overrides,
+  };
+}
+
+function makeWorker(
+  workerId: string,
+  overrides: Partial<SwarmPoolWorkerSummary> = {},
+): SwarmPoolWorkerSummary {
+  return {
+    workerId,
+    agentId: `agent-${workerId}`,
+    roleId: "backend",
+    provider: "codex",
+    workspaceId: "ws-main",
+    state: "idle",
+    currentClaimId: null,
+    currentTaskId: null,
+    completedCount: 0,
+    lastActiveAtMs: T0,
+    idleSinceMs: null,
+    retireRequested: false,
+    ...overrides,
+  };
+}
+
+function holding(
+  taskId: string,
+  state: SwarmPoolWorkerSummary["state"] = "working",
+): Partial<SwarmPoolWorkerSummary> {
+  return { state, currentClaimId: `claim-${taskId}`, currentTaskId: taskId };
+}
+
+function seat(
+  claimId: string,
+  workerId: string,
+  status: SwarmTaskParticipantSummary["status"],
+  updatedAtMs = T0,
+  agentId = `agent-${workerId}`,
+): SwarmTaskParticipantSummary {
+  return { claimId, workerId, agentId, roleId: "backend", status, updatedAtMs };
+}
+
+/** Tasks and pool go through the wire schemas, so each test uses data a server can send. */
+function buildPoolModel(input: {
+  readonly workers: readonly SwarmPoolWorkerSummary[];
+  /** Defaults to one row per worker session. */
+  readonly members?: readonly SwarmDashboardMember[];
+  readonly tasks?: readonly WorkspaceSwarmTaskSummary[];
+  readonly desiredByRole?: Readonly<Record<string, number>>;
+}) {
+  const { workers, tasks = [], desiredByRole = { backend: 2 } } = input;
+  const members =
+    input.members ??
+    workers.flatMap(({ agentId, roleId, currentTaskId }) =>
+      agentId ? [makeMember({ agentId, roleId, taskId: currentTaskId })] : [],
+    );
+  const model = buildOfficialMembersModel({
+    members,
+    tasks: tasks.map((task) => WorkspaceSwarmTaskSummarySchema.parse(task)),
+    pool: SwarmPoolProjectionSchema.parse({
+      poolProjectionVersion: 1,
+      poolVersion: 7,
+      desiredByRole,
+      workerSummaries: workers,
+      queueSummary: {
+        ready: 0,
+        waitingDependency: 0,
+        waitingResource: 0,
+        waitingRoleCapacity: 0,
+        waitingApproval: 0,
+        pendingProposals: 0,
+      },
+    }),
+  });
+  assert.ok(model.pool);
+  return { ...model, pool: model.pool };
+}
+
+describe("swarm-members-model worker pool (v0.22.0)", () => {
+  it("keeps a worker's finished tasks out of its bound tasks as it takes one task after another", () => {
+    // An exclusive task keeps its owner after it ends, so the board lists all of these under one session.
+    const owned = (
+      taskId: string,
+      status: WorkspaceSwarmTaskSummary["status"],
+      updatedAtMs: number,
+    ) => makeTask({ taskId, status, ownerAgentId: "agent-w1", updatedAtMs });
+    const viewAt = (
+      tasks: readonly WorkspaceSwarmTaskSummary[],
+      summary: Partial<SwarmPoolWorkerSummary>,
+    ) => {
+      const model = buildPoolModel({ workers: [makeWorker("w1", summary)], tasks });
+      const row = model.byAgentId.get("agent-w1");
+      const worker = row?.poolWorker;
+      assert.ok(row && worker);
+      const current = [row.taskId, row.taskTitle, row.taskStatus];
+      assert.deepEqual(
+        [worker.currentTaskId, worker.currentTaskTitle, worker.currentTaskStatus],
+        current,
+      );
+      assert.deepEqual(row.historyTasks, worker.historyTasks);
+      return {
+        state: worker.state,
+        completedCount: worker.completedCount,
+        current,
+        boundTaskIds: row.boundTaskIds,
+        history: worker.historyTasks.map((task) => [task.taskId, task.outcome]),
+      };
+    };
+
+    assert.deepEqual(
+      viewAt([owned("t-1", "in_progress", T0)], holding("t-1")),
+      {
+        state: "working",
+        completedCount: 0,
+        current: ["t-1", "Task t-1", "in_progress"],
+        boundTaskIds: ["t-1"],
+        history: [],
+      },
+    );
+    assert.deepEqual(
+      viewAt(
+        [owned("t-1", "done", T0 + 1), owned("t-2", "blocked", T0 + 2)],
+        { ...holding("t-2", "blocked"), completedCount: 1 },
+      ),
+      {
+        state: "blocked",
+        completedCount: 1,
+        current: ["t-2", "Task t-2", "blocked"],
+        boundTaskIds: ["t-2"],
+        history: [["t-1", "submitted"]],
+      },
+    );
+    assert.deepEqual(
+      viewAt(
+        [
+          owned("t-1", "done", T0 + 1),
+          owned("t-2", "failed", T0 + 3),
+          owned("t-3", "done", T0 + 4),
+        ],
+        { completedCount: 2 },
+      ),
+      {
+        state: "idle",
+        completedCount: 2,
+        current: [null, null, null],
+        boundTaskIds: [],
+        history: [
+          ["t-3", "submitted"],
+          ["t-2", "failed"],
+          ["t-1", "submitted"],
+        ],
+      },
+    );
+  });
+
+  it("follows the worker's claim when the member row names another task", () => {
+    const model = buildPoolModel({
+      workers: [makeWorker("w1", holding("t-2")), makeWorker("w2")],
+      members: [
+        makeMember({ agentId: "agent-w1", taskId: "t-1" }),
+        makeMember({ agentId: "agent-w2", taskId: "t-1" }),
+      ],
+      tasks: [makeTask({ taskId: "t-1" }), makeTask({ taskId: "t-2" })],
+    });
+    assert.deepEqual(
+      model.orderedRows.map((row) => [row.agentId, row.taskId, row.boundTaskIds]),
+      [
+        ["agent-w1", "t-2", ["t-2"]],
+        ["agent-w2", null, []],
+      ],
+    );
+  });
+
+  it("builds history from how each of the worker's own claims ended", () => {
+    const model = buildPoolModel({
+      workers: [
+        makeWorker("w1", holding("t-retry")),
+        makeWorker("w2", holding("t-open")),
+      ],
+      tasks: [
+        // w1 has submitted its seat while w2 is still working on the task.
+        makeTask({
+          taskId: "t-open",
+          claimMode: "collaborative",
+          participants: [
+            seat("c1", "w1", "submitted", T0 + 2),
+            seat("claim-t-open", "w2", "in_progress", T0 + 9),
+          ],
+        }),
+        // Quorum was reached without w1, which closed its seat.
+        makeTask({
+          taskId: "t-quorum",
+          claimMode: "collaborative",
+          status: "done",
+          participants: [
+            seat("c3", "w2", "submitted", T0 + 3),
+            seat("c4", "w1", "revoked", T0 + 3),
+          ],
+        }),
+        // The commander took this one back from w1. The task itself just reads as failed.
+        makeTask({
+          taskId: "t-revoked",
+          status: "failed",
+          ownerAgentId: "agent-w1",
+          updatedAtMs: T0 + 8,
+          participants: [seat("c8", "w1", "revoked", T0 + 2)],
+        }),
+        // w1 did this one in a session that has since been replaced.
+        makeTask({
+          taskId: "t-reopened",
+          status: "done",
+          ownerAgentId: "agent-w1-old",
+          participants: [seat("c5", "w1", "submitted", T0 + 1, "agent-w1-old")],
+        }),
+        // w1 failed here once and has claimed it again.
+        makeTask({
+          taskId: "t-retry",
+          claimMode: "collaborative",
+          participants: [
+            seat("c6", "w1", "failed", T0 + 4),
+            seat("claim-t-retry", "w1", "in_progress", T0 + 5),
+          ],
+        }),
+      ],
+    });
+    assert.deepEqual(
+      model.pool.workers.map((worker) => [
+        worker.workerId,
+        worker.currentTaskId,
+        worker.historyTasks.map((task) => [task.taskId, task.outcome]),
+      ]),
+      [
+        [
+          "w1",
+          "t-retry",
+          [
+            ["t-quorum", "revoked"],
+            ["t-open", "submitted"],
+            ["t-revoked", "revoked"],
+            ["t-reopened", "submitted"],
+          ],
+        ],
+        ["w2", "t-open", [["t-quorum", "submitted"]]],
+      ],
+    );
+  });
+
+  it("ends a claim as soon as the board does, even if the pool data is older", () => {
+    const model = buildPoolModel({
+      workers: [
+        makeWorker("w1", holding("t-done")),
+        makeWorker("w2", holding("t-shared")),
+        makeWorker("w3", { ...holding("t-shared"), currentClaimId: "c3" }),
+      ],
+      tasks: [
+        makeTask({ taskId: "t-done", status: "done", ownerAgentId: "agent-w1" }),
+        makeTask({
+          taskId: "t-shared",
+          claimMode: "collaborative",
+          participants: [
+            seat("claim-t-shared", "w2", "submitted"),
+            seat("c3", "w3", "in_progress"),
+          ],
+        }),
+      ],
+    });
+    assert.deepEqual(
+      model.orderedRows.map((row) => [
+        row.agentId,
+        row.boundTaskIds,
+        row.poolWorker?.currentClaimId,
+        row.historyTasks?.map((task) => task.taskId),
+      ]),
+      [
+        ["agent-w1", [], null, ["t-done"]],
+        ["agent-w2", [], null, ["t-shared"]],
+        ["agent-w3", ["t-shared"], "c3", []],
+      ],
+    );
+  });
+
+  it("also separates history for members that are not pool workers", () => {
+    const model = buildPoolModel({
+      // This worker has retired, and its session was then bound to a task directly.
+      workers: [makeWorker("w1", { state: "retired" })],
+      members: [
+        makeMember({ agentId: "lead-1", roleKind: "lead", taskId: "t-lead" }),
+        makeMember({ agentId: "agent-w1", taskId: "t-direct" }),
+      ],
+      tasks: [
+        makeTask({ taskId: "t-before", status: "done", ownerAgentId: "lead-1" }),
+        makeTask({ taskId: "t-lead", ownerAgentId: "lead-1" }),
+        makeTask({ taskId: "t-direct", ownerAgentId: "agent-w1" }),
+      ],
+    });
+    assert.deepEqual(
+      model.orderedRows.map((row) => [
+        row.agentId,
+        row.boundTaskIds,
+        row.historyTasks?.map((task) => task.taskId),
+        row.poolWorker,
+      ]),
+      [
+        ["lead-1", ["t-lead"], ["t-before"], undefined],
+        ["agent-w1", ["t-direct"], [], undefined],
+      ],
+    );
+  });
+
+  it("keeps worker rows in place when they swap tasks", () => {
+    const orderWith = (first: string, second: string) =>
+      buildPoolModel({
+        workers: [makeWorker("w1", holding(first)), makeWorker("w2", holding(second))],
+      }).orderedRows.map((row) => row.agentId);
+    assert.deepEqual(orderWith("t-1", "t-2"), ["agent-w1", "agent-w2"]);
+    assert.deepEqual(orderWith("t-2", "t-1"), ["agent-w1", "agent-w2"]);
+  });
+
+  it("counts each role's workers by state next to its desired headcount", () => {
+    const claimed = new Set(["assigned", "working", "blocked"]);
+    const { pool } = buildPoolModel({
+      workers: [
+        ...PoolWorkerStateSchema.options.map((state) =>
+          makeWorker(`w-${state}`, claimed.has(state) ? holding(`t-${state}`, state) : { state }),
+        ),
+        makeWorker("w-ui", { roleId: "Frontend" }),
+      ],
+      desiredByRole: { backend: 12, qa: 3 },
+    });
+    const none = {
+      desired: 0,
+      total: 0,
+      working: 0,
+      blocked: 0,
+      idle: 0,
+      starting: 0,
+      paused: 0,
+      retiring: 0,
+      unknown: 0,
+    };
+    assert.deepEqual(pool.roles, [
+      {
+        roleId: "backend",
+        desired: 12,
+        // Every state except `retired`.
+        total: 9,
+        working: 2,
+        blocked: 1,
+        idle: 1,
+        starting: 2,
+        paused: 1,
+        retiring: 1,
+        unknown: 1,
+      },
+      { ...none, roleId: "frontend", total: 1, idle: 1 },
+      { ...none, roleId: "qa", desired: 3 },
+    ]);
+  });
+
+  it("lists workers that have no member row yet", () => {
+    const { pool } = buildPoolModel({
+      workers: [
+        makeWorker("w-new", { agentId: null, state: "provisioning" }),
+        makeWorker("w-gone", { state: "retired" }),
+        makeWorker("w-hidden", { state: "paused", pauseReason: "Waiting for approval" }),
+        makeWorker("w-shown"),
+      ],
+      members: [makeMember({ agentId: "agent-w-shown" })],
+    });
+    assert.deepEqual(
+      pool.unlistedWorkers.map((worker) => [worker.workerId, worker.state]),
+      [
+        ["w-hidden", "paused"],
+        ["w-new", "provisioning"],
+      ],
+    );
+    assert.equal(pool.unlistedWorkers[0]?.pauseReason, "Waiting for approval");
+    // Without a session, the worker ID identifies the row.
+    assert.equal(pool.unlistedWorkers[1]?.display.fullLabel, "backend · w-new");
+  });
+
+  it("returns the v0.21 model when the server sends no pool projection", () => {
+    const params = {
+      members: [
+        makeMember({ agentId: "agent-a", taskId: "t-3" }),
+        makeMember({ agentId: "agent-b", taskId: "t-2" }),
+      ],
+      tasks: [
+        makeTask({ taskId: "t-1", status: "done", ownerAgentId: "agent-b" }),
+        makeTask({ taskId: "t-2", ownerAgentId: "agent-b" }),
+        makeTask({ taskId: "t-3", ownerAgentId: "agent-a" }),
+      ],
+    };
+    const legacy = buildOfficialMembersModel(params);
+    // v0.21 binds every owned task and sorts rows by task ID.
+    assert.deepEqual(
+      legacy.orderedRows.map((row) => [row.agentId, row.boundTaskIds]),
+      [
+        ["agent-b", ["t-2", "t-1"]],
+        ["agent-a", ["t-3"]],
+      ],
+    );
+    assert.equal("pool" in legacy, false);
+    for (const row of legacy.orderedRows) {
+      assert.equal("historyTasks" in row, false);
+      assert.equal("poolWorker" in row, false);
+    }
+    for (const pool of [null, makeBoard(), { poolVersion: 7, desiredByRole: { backend: 2 } }]) {
+      assert.deepEqual(buildOfficialMembersModel({ ...params, pool }), legacy);
+    }
+  });
+
+  it("builds a scale_pool request from the targets that changed", () => {
+    const { pool } = buildPoolModel({
+      workers: [],
+      desiredByRole: { backend: 2, docs: 1, qa: 1 },
+    });
+    const scale = (
+      targets: Readonly<Record<string, number>>,
+      poolVersion: number | null = pool.poolVersion,
+    ) =>
+      buildSwarmPoolScaleInput({
+        workspaceId: "ws-main",
+        rootCommanderId: "cmd-root",
+        board: makeBoard(),
+        pool: { ...pool, poolVersion },
+        targets,
+        operationId: "scale-1",
+      });
+
+    const input = scale({ QA: 0, backend: 2, frontend: 500, docs: 3.9 });
+    assert.deepEqual(input, {
+      workspaceId: "ws-main",
+      rootCommanderId: "cmd-root",
+      runId: "run-20",
+      generation: 2,
+      operationId: "scale-1",
+      // The pool version, not the board revision (15).
+      expectedVersion: 7,
+      action: "scale_pool",
+      pool: [
+        { roleId: "docs", count: 3 },
+        { roleId: "frontend", count: 128 },
+        { roleId: "qa", count: 0 },
+      ],
+    });
+    assert.deepEqual(swarmPoolMutateInputSchema.parse(input), input);
+    assert.deepEqual(scale({ qa: -5 })?.pool, [{ roleId: "qa", count: 0 }]);
+    // Version 0 is a pool that has never been resized.
+    assert.equal(scale({ qa: 2 }, 0)?.expectedVersion, 0);
+
+    assert.equal(scale({}), null);
+    assert.equal(scale({ backend: 2, frontend: 0, qa: Number.NaN }), null);
+    assert.equal(scale({ qa: 2 }, null), null);
   });
 });

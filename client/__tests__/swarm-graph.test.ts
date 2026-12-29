@@ -7,13 +7,17 @@ import { createRequire } from "node:module";
 import ts from "typescript";
 import { defineTranslations } from "@getpaseo/plugin/client";
 import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
-import type {
-  SwarmDashboardGraphEdge,
-  SwarmDashboardMember,
-  SwarmDashboardProjectionV1,
-  WorkspaceSwarmBoardSummary,
-  WorkspaceSwarmMessageSummary,
-  WorkspaceSwarmTaskSummary,
+import {
+  SwarmPoolProjectionSchema,
+  type SwarmCoParticipationEdge,
+  type SwarmDashboardGraphEdge,
+  type SwarmDashboardMember,
+  type SwarmDashboardProjectionV1,
+  type SwarmPoolProjection,
+  type SwarmPoolWorkerSummary,
+  type WorkspaceSwarmBoardSummary,
+  type WorkspaceSwarmMessageSummary,
+  type WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
 import * as swarmBoardModel from "../swarm-board-model.ts";
 import { buildSwarmDashboardAgentDisplayPartsMap } from "../swarm-dashboard-model.ts";
@@ -318,6 +322,25 @@ function collectText(node: RenderedChild): string {
   return node.children.map((child) => collectText(child)).join(" ");
 }
 
+function textOf(root: RenderedNode, testId: string): string {
+  const node = findByTestId(root, testId);
+  assert.ok(node, `Missing ${testId}`);
+  return collectText(node);
+}
+
+function press(root: RenderedNode, testId: string): void {
+  const node = findByTestId(root, testId);
+  assert.ok(node, `Missing ${testId}`);
+  (node.props.onPress as () => void)();
+}
+
+/** Lists what follows `prefix` in each testID that starts with it, in render order. */
+function listIds(root: RenderedNode, prefix: string): string[] {
+  return findAll(root, (node) => String(node.props.testID).startsWith(prefix)).map(
+    (node) => String(node.props.testID).slice(prefix.length),
+  );
+}
+
 function flattenStyle(style: unknown): Record<string, unknown> {
   if (!style) return {};
   if (Array.isArray(style)) {
@@ -503,6 +526,62 @@ function makeProjection(
     directoryComplete: true,
     ...overrides,
   };
+}
+
+/** Goes through the wire schema, so each test uses a pool that a server can send. */
+function makePool(
+  overrides: Partial<SwarmPoolProjection> = {},
+): SwarmPoolProjection {
+  return SwarmPoolProjectionSchema.parse({
+    poolProjectionVersion: 1,
+    poolVersion: 7,
+    desiredByRole: { backend: 2 },
+    workerSummaries: [],
+    queueSummary: {
+      ready: 0,
+      waitingDependency: 0,
+      waitingResource: 0,
+      waitingRoleCapacity: 0,
+      waitingApproval: 0,
+      pendingProposals: 0,
+    },
+    ...overrides,
+  });
+}
+
+function makePoolWorker(
+  agentId: string,
+  taskId: string | null,
+): SwarmPoolWorkerSummary {
+  return {
+    workerId: `pool-${agentId}`,
+    agentId,
+    roleId: "backend",
+    provider: "codex",
+    workspaceId: "ws-main",
+    state: taskId ? "working" : "idle",
+    currentClaimId: taskId ? `claim-${taskId}` : null,
+    currentTaskId: taskId,
+    completedCount: 0,
+    lastActiveAtMs: 1_700_000_000_000,
+    idleSinceMs: null,
+    retireRequested: false,
+  };
+}
+
+/** Like the server, returns one edge for each pair of members on the task. */
+function shareTask(
+  taskId: string,
+  ...agentIds: readonly string[]
+): SwarmCoParticipationEdge[] {
+  return agentIds.flatMap((fromAgentId, index) =>
+    agentIds.slice(index + 1).map((toAgentId) => ({
+      taskId,
+      fromAgentId,
+      toAgentId,
+      claimIds: [`${taskId}-${fromAgentId}`, `${taskId}-${toAgentId}`],
+    })),
+  );
 }
 
 describe("SwarmGraph UI component & pure view-model (v0.20.0 Wave 3A)", () => {
@@ -1235,5 +1314,484 @@ describe("SwarmGraph UI component & pure view-model (v0.20.0 Wave 3A)", () => {
         `client/swarm-graph.tsx must not use ${label}`,
       );
     }
+  });
+});
+
+describe("SwarmGraph with a worker pool (v0.22.0 W4E)", () => {
+  const MESSAGE_LINES = [
+    "cmd-1->lead-1",
+    "cmd-1->worker-1",
+    "helper-1->lead-1",
+    "lead-1->helper-1",
+    "lead-1->worker-1",
+  ];
+  const REPORTING_LINES = [
+    "cmd-1->lead-1:hierarchy",
+    "cmd-1->worker-1:hierarchy",
+    "lead-1->helper-1:hierarchy",
+  ];
+  const SHARED_TASK_LINES = [
+    "helper-1->lead-1:co_participation",
+    "helper-1->worker-1:co_participation",
+    "lead-1->worker-1:co_participation",
+  ];
+  const sharedTaskPool = makePool({
+    coParticipationEdges: [
+      ...shareTask("t-ui", "worker-1", "lead-1", "helper-1"),
+      ...shareTask("t-qa", "helper-1", "worker-1"),
+    ],
+  });
+  const baseProps = {
+    dashboard: makeProjection(),
+    currentWorkspaceId: "ws-main",
+    theme: TEST_THEME,
+  };
+
+  /** A commander with workers of the same role. */
+  const makeCrew = (
+    workers: ReadonlyArray<{ agentId: string; taskId?: string | null }>,
+    edges: SwarmDashboardGraphEdge[] = [],
+  ) =>
+    makeProjection({
+      members: [
+        makeMember({
+          agentId: "cmd-1",
+          roleId: null,
+          roleKind: "commander",
+          parentAgentId: null,
+        }),
+        ...workers.map((worker) => makeMember(worker)),
+      ],
+      graph: { ...makeProjection().graph, edges },
+    });
+  const linesOf = (tree: RenderedNode) => listIds(tree, "swarm-graph-line-").sort();
+  const styleOf = (tree: RenderedNode, testId: string) =>
+    flattenStyle(findByTestId(tree, testId)?.props.style);
+
+  it("stays as in v0.21 without `pool`, even if the dashboard carries pool fields", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const render = (
+      props: Pick<SwarmGraphModule.SwarmGraphProps, "dashboard" | "pool">,
+    ) => {
+      harness.reset();
+      return harness.render(mod.SwarmGraph, {
+        ...baseProps,
+        tasks: [makeTask({ taskId: "t-ui", title: "Build the graph" })],
+        focusedAgentId: "worker-1",
+        ...props,
+      });
+    };
+    // Press handlers are new on each render, so compare everything but functions.
+    const withoutFunctions = (tree: RenderedNode) =>
+      JSON.parse(JSON.stringify(tree)) as unknown;
+
+    const tree = render({ dashboard: makeProjection() });
+    assert.deepEqual(linesOf(tree), MESSAGE_LINES);
+    assert.equal(findByTestId(tree, "swarm-graph-relation-kinds"), null);
+    assert.equal(findByTestId(tree, "swarm-graph-detail-shared"), null);
+    assert.deepEqual(listIds(tree, "swarm-graph-node-task-"), []);
+    assert.doesNotMatch(collectText(tree), /Build the graph/);
+
+    const oldPool = makePool({
+      ...sharedTaskPool,
+      workerSummaries: [makePoolWorker("worker-1", null)],
+    });
+    for (const props of [
+      { dashboard: makeProjection(), pool: null },
+      { dashboard: { ...makeProjection(), ...oldPool } },
+    ]) {
+      assert.deepEqual(withoutFunctions(render(props)), withoutFunctions(tree));
+    }
+  });
+
+  it("draws only the chosen relation, and the scene snapshot agrees", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const props = { ...baseProps, pool: sharedTaskPool };
+    const expected = {
+      parent: REPORTING_LINES,
+      coParticipation: SHARED_TASK_LINES,
+      message: MESSAGE_LINES,
+      // Each reporting line here has a message right on top, so none is drawn.
+      all: [...MESSAGE_LINES, ...SHARED_TASK_LINES].sort(),
+    };
+
+    let tree = harness.render(mod.SwarmGraph, props);
+    assert.equal(
+      textOf(tree, "swarm-graph-relation-kinds"),
+      "Relationships All Reporting lines Messages Shared tasks",
+    );
+    assert.deepEqual(linesOf(tree), expected.all);
+
+    for (const kind of ["parent", "coParticipation", "message", "all"] as const) {
+      press(tree, `swarm-graph-relation-kind-${kind}`);
+      tree = harness.render(mod.SwarmGraph, props);
+      assert.deepEqual(linesOf(tree), expected[kind], kind);
+
+      for (const other of Object.keys(expected)) {
+        assert.deepEqual(
+          findByTestId(tree, `swarm-graph-relation-kind-${other}`)!.props
+            .accessibilityState,
+          { selected: other === kind },
+        );
+      }
+
+      const { edgeSelection } = mod.buildSwarmGraphSceneSnapshot({
+        ...props,
+        filter: { relationKind: kind },
+      });
+      assert.deepEqual(
+        edgeSelection.visibleEdges.map((edge) => edge.id).sort(),
+        expected[kind],
+        kind,
+      );
+    }
+  });
+
+  it("applies the message filters to messages only, and hides them when none are drawn", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const props = { ...baseProps, pool: sharedTaskPool };
+    const frequent = ["cmd-1->lead-1", "lead-1->helper-1", "lead-1->worker-1"];
+    const highFrequency = "swarm-graph-filter-relation-high-frequency";
+
+    press(harness.render(mod.SwarmGraph, props), highFrequency);
+    let tree = harness.render(mod.SwarmGraph, props);
+    // With its only message filtered out, this pair shows its reporting line again.
+    assert.deepEqual(
+      linesOf(tree),
+      [...frequent, "cmd-1->worker-1:hierarchy", ...SHARED_TASK_LINES].sort(),
+    );
+
+    for (const [kind, lines, hasMessageFilters] of [
+      ["parent", REPORTING_LINES, false],
+      ["coParticipation", SHARED_TASK_LINES, false],
+      ["message", frequent, true],
+    ] as const) {
+      press(tree, `swarm-graph-relation-kind-${kind}`);
+      tree = harness.render(mod.SwarmGraph, props);
+      assert.deepEqual(linesOf(tree), lines, kind);
+      assert.equal(findByTestId(tree, highFrequency) !== null, hasMessageFilters, kind);
+    }
+  });
+
+  it("draws one double line per pair that shares tasks, without arrows or a badge", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const props = { ...baseProps, pool: sharedTaskPool };
+    let tree = harness.render(mod.SwarmGraph, props);
+
+    for (const id of SHARED_TASK_LINES) {
+      const line = styleOf(tree, `swarm-graph-line-${id}`);
+      assert.equal(line.backgroundColor, "transparent");
+      assert.equal(line.borderTopWidth, 1);
+      assert.equal(line.borderBottomWidth, 1);
+      assert.ok((line.height as number) > 2, "The two borders need a gap between them");
+      assert.deepEqual(listIds(tree, `swarm-graph-arrow-${id}-`), []);
+      assert.equal(findByTestId(tree, `swarm-graph-badge-${id}`), null);
+    }
+    for (const id of MESSAGE_LINES) {
+      const line = styleOf(tree, `swarm-graph-line-${id}`);
+      assert.notEqual(line.backgroundColor, "transparent");
+      assert.equal(line.borderTopWidth, undefined);
+      assert.deepEqual(listIds(tree, `swarm-graph-arrow-${id}-`), ["0", "1"]);
+    }
+
+    press(tree, "swarm-graph-relation-kind-parent");
+    tree = harness.render(mod.SwarmGraph, props);
+    for (const id of REPORTING_LINES) {
+      assert.deepEqual(listIds(tree, `swarm-graph-arrow-${id}-`), ["0", "1"]);
+    }
+  });
+
+  it("keeps shared tasks out of all message counts", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const readCounts = (pool: SwarmPoolProjection | null, focusedAgentId: string) => {
+      const tree = harness.render(mod.SwarmGraph, {
+        ...baseProps,
+        pool,
+        focusedAgentId,
+      });
+      const texts = (prefix: string) =>
+        listIds(tree, prefix).map((id) => `${id}: ${textOf(tree, prefix + id)}`);
+      const { selectedDetail } = mod.buildSwarmGraphSceneSnapshot({
+        ...baseProps,
+        pool,
+        focusNodeId: focusedAgentId,
+      });
+      return {
+        badges: texts("swarm-graph-badge-"),
+        outgoing: texts("swarm-graph-detail-outgoing-"),
+        incoming: texts("swarm-graph-detail-incoming-"),
+        totals: textOf(tree, "swarm-graph-detail").match(
+          /(Outgoing|Incoming) \(\d+\)/g,
+        ),
+        banner: textOf(tree, "swarm-graph-focus-banner"),
+        window: textOf(tree, "swarm-graph-window-scope"),
+        snapshotTotals: [
+          selectedDetail?.outgoingMessageTotal,
+          selectedDetail?.incomingMessageTotal,
+        ],
+      };
+    };
+
+    const lead = readCounts(sharedTaskPool, "lead-1");
+    assert.deepEqual(lead.totals, ["Outgoing (7)", "Incoming (6)"]);
+    assert.deepEqual(lead.snapshotTotals, [7, 6]);
+    assert.match(lead.banner, /2 upstream · 2 downstream/);
+    assert.ok(lead.badges.includes("cmd-1->lead-1: 5"));
+    assert.equal(lead.window, "Based on recent 25 messages");
+
+    for (const agentId of ["cmd-1", "lead-1", "helper-1", "worker-1"]) {
+      const counts = readCounts(sharedTaskPool, agentId);
+      assert.deepEqual(counts, readCounts(makePool(), agentId), agentId);
+      assert.deepEqual(counts, readCounts(null, agentId), agentId);
+    }
+  });
+
+  it("still shows a message count where reporting lines pass close by", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const props = {
+      ...baseProps,
+      dashboard: makeCrew(
+        ["w-1", "w-2", "w-3", "w-4"].map((agentId) => ({ agentId })),
+        [{ fromAgentId: "cmd-1", toAgentId: "w-2", count: 2, lastRevision: 1 }],
+      ),
+      pool: makePool(),
+    };
+
+    const tree = harness.render(mod.SwarmGraph, props);
+    assert.deepEqual(linesOf(tree), [
+      "cmd-1->w-1:hierarchy",
+      "cmd-1->w-2",
+      "cmd-1->w-3:hierarchy",
+      "cmd-1->w-4:hierarchy",
+    ]);
+    assert.equal(textOf(tree, "swarm-graph-badge-cmd-1->w-2"), "2");
+    assert.deepEqual(
+      mod.buildSwarmGraphSceneSnapshot(props).badgePlacement.detailOnlyEdgeIds,
+      [],
+    );
+  });
+
+  it("lists the focused member's shared tasks in their own section", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const props = {
+      ...baseProps,
+      pool: sharedTaskPool,
+      initialFocusAgentId: "worker-1",
+    };
+    const shared = "swarm-graph-detail-shared";
+    let tree = harness.render(mod.SwarmGraph, props);
+
+    // Both peers are on t-ui, which counts once.
+    assert.match(textOf(tree, shared), /^Shared tasks \(2\)/);
+    assert.deepEqual(listIds(tree, `${shared}-`), ["helper-1", "lead-1"]);
+    assert.match(textOf(tree, `${shared}-helper-1`), /t-qa · t-ui Shared tasks: 2$/);
+    assert.match(textOf(tree, `${shared}-lead-1`), / t-ui Shared tasks: 1$/);
+
+    press(tree, "swarm-graph-relation-kind-message");
+    tree = harness.render(mod.SwarmGraph, props);
+    assert.equal(findByTestId(tree, shared), null);
+    assert.deepEqual(listIds(tree, "swarm-graph-detail-incoming-"), ["lead-1", "cmd-1"]);
+
+    press(tree, "swarm-graph-relation-kind-coParticipation");
+    tree = harness.render(mod.SwarmGraph, props);
+    assert.ok(findByTestId(tree, shared));
+    assert.deepEqual(listIds(tree, "swarm-graph-detail-incoming-"), []);
+    // Messages are only hidden, so the panel must not claim that there are none.
+    assert.equal(findByTestId(tree, "swarm-graph-detail-empty"), null);
+
+    press(tree, `${shared}-helper-1`);
+    tree = harness.render(mod.SwarmGraph, props);
+    assert.deepEqual(listIds(tree, `${shared}-`), ["worker-1", "lead-1"]);
+  });
+
+  it("keeps nodes and lines in place when workers switch tasks, while the cards follow", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const agentIds = ["cmd-1", "be-1", "be-2", "be-3"];
+    const propsFor = (heldTaskIds: readonly (string | null)[], hasPool: boolean) => {
+      const workers = agentIds
+        .slice(1)
+        .map((agentId, i) => ({ agentId, taskId: heldTaskIds[i] ?? null }));
+      return {
+        ...baseProps,
+        dashboard: makeCrew(workers),
+        pool: hasPool
+          ? makePool({
+              workerSummaries: workers.map(({ agentId, taskId }) =>
+                makePoolWorker(agentId, taskId),
+              ),
+              coParticipationEdges: shareTask("t-all", ...agentIds.slice(1)),
+            })
+          : null,
+        tasks: [
+          makeTask({ taskId: "t-1", title: "Build the API" }),
+          makeTask({ taskId: "t-2", title: "Write the docs" }),
+          makeTask({ taskId: "t-3", title: "Fix the login" }),
+          makeTask({ taskId: "t-9" }),
+        ],
+      };
+    };
+    const render = (...args: Parameters<typeof propsFor>) =>
+      harness.render(mod.SwarmGraph, propsFor(...args));
+    const topologyKey = (heldTaskIds: readonly (string | null)[]) =>
+      mod.buildSwarmGraphSceneSnapshot(propsFor(heldTaskIds, true)).topologyKey;
+    const positions = (tree: RenderedNode) =>
+      [
+        ...agentIds.map((id) => `swarm-graph-node-${id}`),
+        ...listIds(tree, "swarm-graph-line-").map((id) => `swarm-graph-line-${id}`),
+      ].map((testId) => {
+        const { left, top, width, height } = styleOf(tree, testId);
+        return { testId, left, top, width, height };
+      });
+    const cards = (tree: RenderedNode) =>
+      agentIds
+        .slice(1)
+        .map((id) => textOf(tree, `swarm-graph-node-task-${id}`));
+    const a11yLabel = (tree: RenderedNode, id: string) =>
+      String(findByTestId(tree, `swarm-graph-node-${id}`)!.props.accessibilityLabel);
+
+    const before = ["t-1", "t-2", "t-3"];
+    const first = render(before, true);
+    assert.deepEqual(cards(first), ["Build the API", "Write the docs", "Fix the login"]);
+    assert.match(a11yLabel(first, "be-1"), /Task t-1, Build the API$/);
+    assert.equal(findByTestId(first, "swarm-graph-node-task-cmd-1"), null);
+
+    for (const [after, expectedCards] of [
+      // The title of t-9 only repeats its ID.
+      [["t-9", "t-2", "t-3"], ["t-9", "Write the docs", "Fix the login"]],
+      [["t-3", "t-2", "t-1"], ["Fix the login", "Write the docs", "Build the API"]],
+      [[null, "t-2", "t-1"], ["No current task", "Write the docs", "Build the API"]],
+    ] as const) {
+      const tree = render(after, true);
+      assert.deepEqual(cards(tree), expectedCards);
+      assert.deepEqual(positions(tree), positions(first));
+      assert.equal(topologyKey(after), topologyKey(before));
+    }
+    assert.match(
+      a11yLabel(render([null, "t-2", "t-1"], true), "be-1"),
+      /, No current task$/,
+    );
+
+    // The same switch does move nodes without a pool, so the checks above mean something.
+    assert.notDeepEqual(
+      positions(render(["t-9", "t-2", "t-3"], false)),
+      positions(render(before, false)),
+    );
+  });
+
+  it("reads tasks from `pool`, not from an older copy on the dashboard", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const poolWith = (taskId: string, peerId: string) =>
+      makePool({
+        workerSummaries: [makePoolWorker("worker-1", taskId)],
+        coParticipationEdges: shareTask(taskId, "worker-1", peerId),
+      });
+
+    const tree = harness.render(mod.SwarmGraph, {
+      ...baseProps,
+      dashboard: { ...makeProjection(), ...poolWith("t-old", "helper-1") },
+      pool: poolWith("t-new", "lead-1"),
+      tasks: [
+        makeTask({ taskId: "t-old", title: "Old task" }),
+        makeTask({ taskId: "t-new", title: "New task" }),
+      ],
+      focusedAgentId: "worker-1",
+    });
+
+    assert.equal(textOf(tree, "swarm-graph-node-task-worker-1"), "New task");
+    assert.match(textOf(tree, "swarm-graph-detail"), /Task t-new · New task/);
+    assert.deepEqual(listIds(tree, "swarm-graph-detail-shared-"), ["lead-1"]);
+    assert.doesNotMatch(collectText(tree), /Old task|t-old/);
+  });
+
+  it("saves edge budget for shared tasks by leaving out covered reporting lines", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const workerIds = Array.from({ length: 24 }, (_, i) => `w-${i + 10}`);
+    // 25 nodes may draw 60 lines: 24 messages out, 24 back, and 12 shared tasks. The
+    // 24 reporting lines would take the place of the shared tasks.
+    const props = {
+      ...baseProps,
+      dashboard: makeCrew(
+        workerIds.map((agentId) => ({ agentId })),
+        workerIds.flatMap((agentId, i) => [
+          { fromAgentId: "cmd-1", toAgentId: agentId, count: 1, lastRevision: i },
+          { fromAgentId: agentId, toAgentId: "cmd-1", count: 1, lastRevision: i },
+        ]),
+      ),
+      pool: makePool({
+        coParticipationEdges: workerIds.flatMap((agentId, i) =>
+          i % 2 === 0 ? shareTask(`t-${i}`, agentId, workerIds[i + 1]!) : [],
+        ),
+      }),
+    };
+
+    const tree = harness.render(mod.SwarmGraph, props);
+    const lines = linesOf(tree);
+    assert.equal(lines.length, 60);
+    assert.equal(lines.filter((id) => id.endsWith(":co_participation")).length, 12);
+    assert.equal(findByTestId(tree, "swarm-graph-budget-collapsed-notice"), null);
+
+    press(tree, "swarm-graph-relation-kind-parent");
+    assert.deepEqual(
+      linesOf(harness.render(mod.SwarmGraph, props)),
+      workerIds.map((agentId) => `cmd-1->${agentId}:hierarchy`),
+    );
+  });
+
+  it("says when a relation is empty, and shows messages again if the pool goes away", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    const props = { ...baseProps, pool: makePool() };
+
+    press(
+      harness.render(mod.SwarmGraph, props),
+      "swarm-graph-relation-kind-coParticipation",
+    );
+    const empty = harness.render(mod.SwarmGraph, props);
+    assert.deepEqual(linesOf(empty), []);
+    assert.equal(
+      textOf(empty, "swarm-graph-empty-edges").trim(),
+      "No relationships of this type yet.",
+    );
+
+    // The buttons are gone as well, so the last choice must not stick.
+    const withoutPool = harness.render(mod.SwarmGraph, { ...props, pool: null });
+    assert.deepEqual(linesOf(withoutPool), MESSAGE_LINES);
+    assert.ok(findByTestId(withoutPool, "swarm-graph-filter-relation-all"));
+    assert.equal(findByTestId(withoutPool, "swarm-graph-relation-kinds"), null);
+  });
+
+  it("shows the pool texts in Chinese", () => {
+    const { mod, harness } = createGraphTestEnvironment();
+    harness.setLocale("zh-CN");
+    const props = {
+      ...baseProps,
+      locale: "zh-CN",
+      pool: makePool({
+        ...sharedTaskPool,
+        workerSummaries: [makePoolWorker("worker-1", null)],
+      }),
+      focusedAgentId: "worker-1",
+    };
+
+    const tree = harness.render(mod.SwarmGraph, props);
+    assert.equal(
+      textOf(tree, "swarm-graph-relation-kinds"),
+      "关系 全部 父子关系 消息互动 共同参与",
+    );
+    assert.equal(textOf(tree, "swarm-graph-node-task-worker-1"), "暂无任务");
+    assert.match(textOf(tree, "swarm-graph-detail-shared"), /^共同任务（2）/);
+    assert.match(
+      textOf(tree, "swarm-graph-detail-shared-helper-1"),
+      /共同参与 2 项任务$/,
+    );
+
+    const emptyProps = { ...props, pool: makePool() };
+    press(tree, "swarm-graph-relation-kind-coParticipation");
+    assert.equal(
+      textOf(
+        harness.render(mod.SwarmGraph, emptyProps),
+        "swarm-graph-empty-edges",
+      ).trim(),
+      "暂无此类关系。",
+    );
   });
 });

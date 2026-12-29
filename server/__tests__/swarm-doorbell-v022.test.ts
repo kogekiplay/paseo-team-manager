@@ -1,0 +1,491 @@
+import assert from "node:assert/strict";
+import { test, type TestContext } from "node:test";
+import { PLUGIN_ID } from "../../shared/settings.ts";
+import { buildSwarmWorkerMarkers } from "../../shared/swarm-scope.ts";
+import { claimSwarmPoolTask } from "../../shared/swarm-assignment.ts";
+import {
+  SWARM_SNAPSHOT_RETENTION_MS, claimSwarmTask, createSwarmBoard, parseSwarmBoardSnapshot, postSwarmMessage, registerSwarmTasks,
+  resolveSwarmItem, serializeSwarmBoardSnapshot, type SwarmBoardError,
+} from "../../shared/swarm-board.ts";
+import { appendSwarmEvents, readSwarmJournal } from "../../shared/swarm-events.ts";
+import {
+  computeSwarmEndedAlerts, computeSwarmWakeRoutes, memberFor, projectVisibleSwarmMessages, swarmClaimTicket,
+  swarmMemberDeliveryKey, type SwarmRoutingMember,
+} from "../../shared/swarm-routing.ts";
+import { initialSwarmDeliveryState, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
+import { enqueueSwarmTasks } from "../../shared/swarm-task-pool.ts";
+import type { PoolWorker } from "../../shared/swarm-worker-pool.ts";
+import type { HostPaseoApi } from "../paseo-types.ts";
+import {
+  stageSwarmParentAlert, SwarmDoorbell, type SwarmDoorbellDependencies, type SwarmDoorbellRoot,
+} from "../swarm-doorbell.ts";
+import { SwarmPermissionAlerts, type SwarmPermissionRequest } from "../swarm-permission.ts";
+import type { SwarmRootPatch, SwarmRootRuntimeState, SwarmStore } from "../swarm-store.ts";
+import { detectSwarmTurnErrorOutput } from "../swarm-turn-error.ts";
+
+const scope = { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1 };
+const commander = { ...scope, agentId: "root", roleId: "commander", bound: true };
+const parent: SwarmRoutingMember = { ...commander, roleKind: "commander", parentAgentId: null, status: "idle" };
+const spec = { taskId: "review", roleId: "backend", title: "Review", goal: "Verify result" };
+
+function ok<T extends { ok: true }>(value: T | SwarmBoardError) {
+  if (!value.ok) assert.fail(value.code);
+  return value;
+}
+
+function legacy(): SwarmDoorbellRoot {
+  const empty = ok(createSwarmBoard({ ...scope, nowMs: 1 })).board;
+  const registered = ok(registerSwarmTasks(empty, { actor: commander, tasks: [spec], operationId: "register", nowMs: 2 }));
+  const actor = { ...scope, agentId: "a", roleId: "backend", bound: true };
+  const { board } = ok(claimSwarmTask(registered.board, {
+    actor, taskId: spec.taskId, expectedVersion: 1, operationId: "claim", nowMs: 3,
+  }));
+  const member: SwarmRoutingMember = {
+    ...actor, status: "idle", taskId: spec.taskId, dispatchId: "dispatch", attempt: 1, workspaceId: "ws",
+    provider: "codex", roleKind: "worker", parentAgentId: "root",
+  };
+  return {
+    board, members: [parent, member], swarmActive: true, peerWakeEnabled: false,
+    reservations: [{
+      ...scope, dispatchId: "dispatch", taskId: spec.taskId, roleId: "backend", status: "bound", boundAgentId: "a",
+      workspaceId: "ws", targetProvider: "codex", depth: 1, parentAgentId: "root", isReuse: false,
+      deliveryOwner: "doorbell", createdAtMs: 1, updatedAtMs: 2, expiresAtMs: 100,
+    }],
+  };
+}
+
+function pool(): SwarmDoorbellRoot {
+  const empty = ok(createSwarmBoard({ ...scope, nowMs: 1 })).board;
+  let { board } = ok(enqueueSwarmTasks(empty, {
+    actor: commander, operationId: "enqueue", nowMs: 2,
+    tasks: [{ ...spec, claimMode: "collaborative", maxParticipants: 2, settlement: "quorum", quorum: 2 }],
+  }));
+  const members = [parent];
+  const workers: PoolWorker[] = [];
+  for (const agentId of ["a", "b", "idle"]) {
+    const actor = { ...scope, agentId, roleId: "backend", bound: true };
+    const worker: PoolWorker = {
+      ...scope, roleId: actor.roleId, agentId, workerId: "worker-" + agentId, parentAgentId: "root", workerVersion: 1, state: "idle",
+      workspaceId: "ws", provider: "codex", model: "model", assignment: null, idleSinceMs: 1, createdAtMs: 1, updatedAtMs: 1,
+    };
+    const member: SwarmRoutingMember = {
+      ...actor, parentAgentId: "root", roleKind: "worker", workspaceId: "ws", provider: "codex", status: "idle",
+      workerId: worker.workerId, workerEpoch: 7,
+    };
+    if (agentId !== "idle") {
+      const result = ok(claimSwarmPoolTask(board, { actor, operationId: agentId, nowMs: 4 }, { worker, workerEpoch: 7 }));
+      assert.ok(result.claim);
+      board = result.board;
+      member.taskId = spec.taskId;
+      member.attempt = result.claim.taskAttempt;
+      member.claimId = result.claim.claimId;
+      member.slotAttempt = result.claim.slotAttempt;
+      worker.assignment = { taskId: spec.taskId, attempt: 1 };
+      worker.state = "assigned";
+      worker.idleSinceMs = null;
+    }
+    members.push(member);
+    workers.push(worker);
+  }
+  return {
+    board: structuredClone(board), members, reservations: [], swarmActive: true, peerWakeEnabled: false,
+    workerPool: { ...scope, workers, desiredByRole: { backend: 3 }, leases: [], poolVersion: 1 },
+  };
+}
+
+function host(t: TestContext, root: SwarmDoorbellRoot) {
+  let locked = false;
+  const queue = new Map<string, { recipient: string; text: string }>();
+  const withdrawals: string[] = [];
+  const deps: SwarmDoorbellDependencies = {
+    now: () => 10,
+    async withRootLock(_, fn) {
+      assert.equal(locked, false);
+      locked = true;
+      try { return await fn(); } finally { locked = false; }
+    },
+    readRootState() {
+      assert.equal(locked, true);
+      return root;
+    },
+    commitRootPatch(_, { context, shouldCommit, parentAlertOverflowAdded, ...patch }) {
+      assert.equal(locked, true);
+      SwarmRuntimePrivateStateSchema.parse(patch);
+      if (context) root.journal = appendSwarmEvents(readSwarmJournal(root), context.explicitEvents,
+        { atMs: 10, revision: root.board.revision });
+      Object.assign(root, patch);
+    },
+    async inspectAgentState(id) {
+      const items = [...queue].filter(([, value]) => value.recipient === id).map(([id]) => ({ id }));
+      return { status: "idle", queue: { held: false, items } };
+    },
+    async sendAgentMessage(recipient, text, options) {
+      assert.equal(locked, false);
+      assert.equal(options.activeTurnBehavior, "queue");
+      queue.set(options.messageId, { recipient, text });
+    },
+    async withdrawAgentMessage(recipient, id) {
+      assert.equal(locked, false);
+      assert.equal(queue.get(id)?.recipient, recipient);
+      withdrawals.push(id);
+      return { withdrawn: queue.delete(id) };
+    },
+  };
+  const bell = new SwarmDoorbell(deps);
+  t.after(() => bell.dispose());
+  async function restart() {
+    const withdraw = deps.withdrawAgentMessage;
+    deps.withdrawAgentMessage = async () => { throw new Error("host unavailable during shutdown"); };
+    await bell.dispose();
+    deps.withdrawAgentMessage = withdraw;
+    Object.assign(root, structuredClone({ deliveryState: root.deliveryState, parentAlerts: root.parentAlerts }));
+    const restored = new SwarmDoorbell(deps);
+    t.after(() => restored.dispose());
+    return restored;
+  }
+  return { bell, deps, queue, withdrawals, restart };
+}
+
+function archiveAndDrop(root: SwarmDoorbellRoot) {
+  root.members = [parent];
+  root.reservations = root.reservations.map(ticket => ({ ...ticket, status: "released", releaseReason: "ended" }));
+  root.board = ok(resolveSwarmItem(root.board, {
+    actor: commander, nowMs: 12, operationId: "drop",
+    resolution: { kind: "drop_task", taskId: spec.taskId, attempt: 1, ownerExited: true, expectedVersion: 2 },
+  })).board;
+}
+
+for (const end of ["drop_task", "read", "drop_during_send", "read_during_send", "close_during_send"] as const) {
+  test("TURN_FAILED cannot surface after the commander's turn ends: " + end, async t => {
+    const root = legacy();
+    const { bell, deps, queue, withdrawals } = host(t, root);
+    await bell.markTurnEnded("a", "failed", { rootId: "root", turnId: "failed-turn" });
+    const id = root.parentAlerts![0].messageId;
+    const deferredSeq = readSwarmJournal(root).seq;
+    const settle = async () => {
+      assert.match(queue.get(id)!.text, /TURN_FAILED/);
+      if (end === "close_during_send") {
+        await bell.onAgentEnded("root", "a");
+      } else if (end.startsWith("drop")) {
+        archiveAndDrop(root);
+        await bell.withdrawStaleQueuedMessages("root");
+      } else await bell.markAgentRead("root", "root", deferredSeq);
+    };
+    if (end.endsWith("during_send")) {
+      const send = deps.sendAgentMessage;
+      deps.sendAgentMessage = async (...args) => {
+        await send(...args);
+        await settle();
+      };
+    }
+    await bell.flush("root", "root");
+    if (!end.endsWith("during_send")) await settle();
+    assert.deepEqual(withdrawals, [id]);
+    assert.equal(queue.size, 0);
+    await bell.markTurnEnded("root", "completed", { rootId: "root" });
+    await bell.flush("root", "root");
+    assert.equal(queue.size, 0);
+    assert.deepEqual(withdrawals, [id]);
+  });
+}
+
+async function acceptedBeforeCrash(t: TestContext, status: "frozen" | "outcome_unknown") {
+  const root = legacy();
+  const fixture = host(t, root);
+  await fixture.bell.markTurnEnded("a", "failed", { rootId: "root", turnId: "failed" });
+  const alert = root.parentAlerts![0];
+  Object.assign(alert, {
+    status, frozenRecipientId: alert.recipientId, frozenSourceAgentId: alert.sourceAgentId,
+    sendAttempted: status === "frozen" ? true : undefined, throughSeq: readSwarmJournal(root).seq,
+  });
+  fixture.queue.set(alert.messageId, { recipient: "root", text: alert.frozenText! });
+  const restored = await fixture.restart();
+  return { ...fixture, root, restored, id: alert.messageId };
+}
+
+for (const status of ["frozen", "outcome_unknown"] as const) {
+  for (const trigger of ["probe", "archive", "closed source", "archived root", "read", "drop"] as const) {
+    test("draining parent alert " + status + " after restart: " + trigger, async t => {
+      const { root, restored, id, deps, queue, withdrawals } = await acceptedBeforeCrash(t, status);
+      root.board = { ...root.board, status: "draining" };
+      deps.readRootState = () => root;
+      const probes: string[] = [];
+      deps.listReceiptIds = async recipient => {
+        probes.push(recipient);
+        return new Set(queue.keys());
+      };
+      if (trigger === "archive") await restored.onAgentEnded("root", "a");
+      if (trigger === "closed source") root.members[1].status = "closed";
+      if (trigger === "archived root") root.members = [{ ...parent, archived: true }, root.members[1]];
+      if (trigger === "read") await restored.markAgentRead("root", "root", readSwarmJournal(root).seq);
+      if (trigger === "drop") archiveAndDrop(root);
+      await restored.settleDraining("root");
+      const valid = trigger === "probe";
+      assert.deepEqual(probes, valid ? ["root"] : []);
+      assert.deepEqual(withdrawals, valid ? [] : [id]);
+      assert.equal(queue.has(id), valid);
+      assert.equal(root.parentAlerts![0].status, valid ? "settled" : "suppressed");
+    });
+  }
+
+  test("cold attempted alert persists withdrawal across a second restart on Root close: " + status, async t => {
+    const { root, restored, id, deps, queue, withdrawals, restart } = await acceptedBeforeCrash(t, status);
+    const withdraw = deps.withdrawAgentMessage;
+    const attempts: string[] = [];
+    deps.withdrawAgentMessage = async (_, messageId) => {
+      if (root.parentAlerts![0].queuedReceiptPending) attempts.push(messageId);
+      throw new Error("temporarily unavailable");
+    };
+    await restored.onAgentEnded("root", "root");
+    assert.deepEqual(attempts, [id]);
+    assert.equal(root.parentAlerts![0].status, "suppressed");
+    assert.equal(queue.has(id), true);
+    await restored.dispose();
+    deps.withdrawAgentMessage = withdraw;
+    const next = await restart();
+    await next.withdrawStaleQueuedMessages("root");
+    await next.flush("root", "root");
+    assert.deepEqual(withdrawals, [id]);
+    assert.equal(queue.size, 0);
+    assert.equal(root.parentAlerts![0].queuedReceiptPending, false);
+  });
+}
+
+for (const reason of ["source gone", "root archived", "task dropped", "task settled", "current"] as const) {
+  test("cold receipt rechecks the original TURN_FAILED before accepting: " + reason, async t => {
+    const { root, restored, id, deps, queue, withdrawals } = await acceptedBeforeCrash(t, "frozen");
+    if (reason === "source gone") root.members = [parent];
+    if (reason === "root archived") {
+      deps.inspectAgentState = async () => ({ status: "archived", queue: { held: false, items: [{ id }] } });
+    }
+    if (reason === "task dropped") archiveAndDrop(root);
+    if (reason === "task settled") await restored.onTaskSettled("root", spec.taskId, 1);
+    await restored.flush("root", "root");
+    await restored.withdrawStaleQueuedMessages("root");
+    const valid = reason === "current";
+    assert.deepEqual(withdrawals, valid ? [] : [id]);
+    assert.equal(queue.has(id), valid);
+    assert.equal(root.parentAlerts![0].status, valid ? "settled" : "suppressed");
+    assert.equal(root.parentAlerts![0].queuedReceiptPending, valid);
+    assert.equal(readSwarmJournal(root).events.some(event => event.deliveryStatus === "queued"), valid);
+  });
+}
+
+test("cold onTaskSettled withdraws only the original seat and retries a failed receipt patch without resending", async t => {
+  const root = pool();
+  const { bell, deps, queue, withdrawals, restart } = host(t, root);
+  const [first, sibling] = root.board.claims!;
+  await bell.markTurnEnded(first.agentId, "failed", { rootId: "root", turnId: "failed", claimId: first.claimId });
+  await bell.flush("root", "root");
+  const alert = root.parentAlerts![0];
+  assert.equal(alert.queuedReceiptPending, true);
+  const restored = await restart();
+  await restored.onTaskSettled("root", spec.taskId, 1, sibling.claimId);
+  assert.ok(queue.has(alert.messageId));
+  const commit = deps.commitRootPatch;
+  deps.commitRootPatch = () => ({ ok: false });
+  await restored.onTaskSettled("root", spec.taskId, 1, first.claimId);
+  assert.equal(queue.size, 0);
+  assert.equal(root.parentAlerts![0].queuedReceiptPending, true);
+  deps.commitRootPatch = commit;
+  await restored.withdrawStaleQueuedMessages("root");
+  assert.equal(root.parentAlerts![0].queuedReceiptPending, false);
+  assert.deepEqual(withdrawals, [alert.messageId]);
+});
+
+for (const outcome of ["not_found", "expired"]) {
+  test("a cold parent alert receipt retires after " + outcome, async t => {
+    const root = legacy();
+    const { bell, deps, queue, restart } = host(t, root);
+    await bell.markTurnEnded("a", "failed", { rootId: "root", turnId: "failed" });
+    await bell.flush("root", "root");
+    const { messageId, throughSeq } = root.parentAlerts![0];
+    if (outcome === "expired") deps.now = () => 10 + SWARM_SNAPSHOT_RETENTION_MS;
+    const restored = await restart();
+    queue.delete(messageId);
+    const ids: string[] = [];
+    deps.withdrawAgentMessage = async (_, id) => {
+      ids.push(id);
+      return { withdrawn: false, reason: "not_found" };
+    };
+    await restored.onBoardRead("root", "root", throughSeq!);
+    await restored.withdrawStaleQueuedMessages("root");
+    assert.equal(root.parentAlerts![0].queuedReceiptPending, false);
+    assert.deepEqual(ids, outcome === "expired" ? [] : [messageId]);
+  });
+}
+
+test("peerWake off admits authenticated assignments for resident and idle workers only", async t => {
+  const root = pool();
+  const { bell, queue, restart, withdrawals } = host(t, root);
+  const post = computeSwarmWakeRoutes({
+    ...root, actorAgentId: "root", action: "post", messageKind: "mention", toTaskId: spec.taskId,
+  });
+  assert.ok(post.ok);
+  assert.deepEqual(post.routes, []);
+  root.journal = appendSwarmEvents(readSwarmJournal(root), [{ kind: "pool_changed" }], { revision: 1, atMs: 5 });
+  for (const id of ["a", "idle"]) {
+    const target = memberFor(root, id)!;
+    const request = { ...root, action: "assignment" as const, actorAgentId: "root",
+      workerId: target.workerId!, workerEpoch: target.workerEpoch!, claimId: target.claimId };
+    assert.equal(computeSwarmWakeRoutes({ ...request, workerEpoch: 6 }).ok, false);
+    assert.equal(computeSwarmWakeRoutes({ ...request, actorAgentId: "b" }).ok, false);
+    const result = computeSwarmWakeRoutes(request);
+    assert.ok(result.ok);
+    const [{ channel, deliveryKey, wakeReason, peerWakeRequired, taskId, attempt }] = result.routes;
+    assert.equal(channel, "assignment");
+    root.pendingNotifications = [{ deliveryKey, wakeReason, peerWakeRequired, taskId, attempt,
+      actorAgentId: "root", fromSeq: 1, throughSeq: 1 }];
+    await bell.flush("root", id, { deliveryKey });
+  }
+  assert.deepEqual([...queue.values()].map(item => item.recipient), ["a", "idle"]);
+  const key = swarmMemberDeliveryKey(memberFor(root, "a")!);
+  const [queued] = root.deliveryState![key].queuedWithdrawals!;
+  const restored = await restart();
+  await restored.onBoardRead("root", "a", 1, key);
+  assert.deepEqual(withdrawals, [queued.messageId]);
+  assert.equal(root.deliveryState![key].queuedWithdrawals, undefined);
+  assert.deepEqual([...queue.values()].map(item => item.recipient), ["idle"]);
+});
+
+test("toTaskId freezes all seats and rejects a successor with the same host agent", () => {
+  const root = pool();
+  const post = { ...root, peerWakeEnabled: true, actorAgentId: "root", action: "post" as const,
+    messageKind: "mention" as const, toTaskId: spec.taskId };
+  const result = computeSwarmWakeRoutes(post);
+  assert.ok(result.ok);
+  assert.deepEqual(result.toAgentIds, ["a", "b"]);
+  assert.equal(new Set(result.routes.map(item => item.deliveryKey)).size, 2);
+  assert.deepEqual(result.recipientBindings?.map(item => item.claimId), root.board.claims?.map(item => item.claimId));
+  const message = { messageId: "msg", authorAgentId: "root", authorRoleId: "commander", kind: "mention" as const,
+    revision: 5, createdAtMs: 6, summary: "private", body: "private", toAgentIds: result.toAgentIds, toTaskId: spec.taskId,
+    toTaskIds: [], toRoleIds: [], recipientBindings: result.recipientBindings };
+  root.board.messages.push(message);
+  assert.equal(projectVisibleSwarmMessages(root, "a").length, 1);
+  assert.equal(projectVisibleSwarmMessages(root, "idle").length, 0);
+  assert.equal(memberFor(root, "a", root.board.claims![1].claimId), undefined);
+  const original = root.board.claims![0];
+  const next = { ...original, claimId: "replacement", slotAttempt: 2 };
+  root.board.claims![0] = next;
+  Object.assign(root.board.tasks[0].slots![0], { claimId: next.claimId, slotAttempt: 2 });
+  Object.assign(root.members[1], { claimId: next.claimId, slotAttempt: 2 });
+  assert.ok(memberFor(root, "a", next.claimId));
+  assert.equal(projectVisibleSwarmMessages(root, "a").length, 0);
+  const later = computeSwarmWakeRoutes({ ...post, messageId: message.messageId });
+  assert.ok(later.ok);
+  assert.deepEqual(later.routes.map(item => item.targetAgentId), ["b"]);
+});
+
+test("snapshots with only agent IDs need a matching claim receipt predating the private message", () => {
+  const root = pool();
+  const posted = ok(postSwarmMessage(root.board, {
+    actor: commander, operationId: "post", kind: "mention", nowMs: 5, summary: "instructions", body: "private",
+    toRoleIds: ["backend"],
+  }, ["a", "b"]));
+  const saved = ok(serializeSwarmBoardSnapshot(posted.board));
+  root.board = ok(parseSwarmBoardSnapshot(saved.json)).board;
+  assert.equal(projectVisibleSwarmMessages(root, "a").length, 1);
+  const earlier = { ...root.board.messages[0], revision: 1 };
+  root.board = { ...root.board, messages: [earlier] };
+  assert.equal(projectVisibleSwarmMessages(root, "a").length, 0);
+});
+
+test("a replaceable exit is quiet, exhausted quorum and write holders alert despite live siblings", async t => {
+  const root = pool();
+  const { bell, queue } = host(t, root);
+  const claim = root.board.claims![0];
+  const ticket = swarmClaimTicket(root, claim)!;
+  const input = { kind: "agent_exited_unsubmitted" as const, ticket };
+  assert.deepEqual(computeSwarmEndedAlerts({ ...root, actorAgentId: "a" }), []);
+  assert.equal(stageSwarmParentAlert(root, root, input, 5), undefined);
+  const slot = root.board.tasks[0].slots![0];
+  slot.retries = 2;
+  assert.equal(computeSwarmEndedAlerts({ ...root, actorAgentId: "a" }).length, 1);
+  const alert = stageSwarmParentAlert(root, root, input, 6);
+  assert.ok(alert);
+  assert.equal(stageSwarmParentAlert(root, root, input, 7), undefined);
+  slot.retries = 0;
+  claim.writePaths = ["src/index.ts"];
+  assert.equal(computeSwarmEndedAlerts({ ...root, actorAgentId: "a" }).length, 1);
+  root.reservations = [{ ...legacy().reservations[0], boundAgentId: "b", dispatchId: "other" }];
+  await bell.flush("root", "root");
+  assert.ok(queue.has(alert.messageId));
+  root.board.claims!.shift();
+  await bell.withdrawStaleQueuedMessages("root");
+  assert.equal(queue.size, 0);
+});
+
+test("reusing a resident and permission ID withdraws only the previous claim's approval", async t => {
+  const root = pool();
+  const state = { ...root, ...scope, runGeneration: scope.generation, reconciled: true, corrupted: false };
+  const store = {
+    getState: () => state,
+    listLoadedRoots: () => [state],
+    async mutateRoot(_server: string, _root: string, apply: (snapshot: SwarmRootRuntimeState) => SwarmRootPatch | null) {
+      const patch = apply(state as unknown as SwarmRootRuntimeState);
+      if (patch) Object.assign(state, patch);
+      return { ok: true, state };
+    },
+  } as unknown as SwarmStore;
+  const request: SwarmPermissionRequest = {
+    id: "same", kind: "tool", name: "read", input: {}, provider: "codex", actions: [],
+  };
+  const markers = buildSwarmWorkerMarkers({ ...scope, workerId: "worker-a", depth: 1, createNonce: "live" });
+  const child = {
+    id: "a", parentAgentId: "root", pendingPermissions: [request], labels: markers.labels,
+    metadata: { ...markers.metadata, [PLUGIN_ID + ".swarm-worker-epoch"]: "7" },
+  };
+  const queue = new Set<string>();
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId: "local" } }) },
+    agents: { ref: (id: string) => ({
+      address: { serverId: "local" },
+      refresh: async () => ({ agent: id === "a" ? child : { id, status: "idle" } }),
+      send: async (_text: string, options: { messageId: string }) => { queue.add(options.messageId); },
+      queue: { withdraw: async (key: string) => ({ withdrawn: queue.delete(key) }) },
+    }) },
+  } as unknown as HostPaseoApi;
+  const alerts = new SwarmPermissionAlerts(store, new AbortController().signal, () => {});
+  t.after(() => alerts.dispose());
+  const first = { ...root.board.claims![0] };
+  await alerts.handle(paseo, child, request, first);
+  const [id] = queue;
+  assert.ok(id);
+  const next = { ...first, claimId: "another" };
+  state.board.claims![0] = next;
+  state.board.tasks[0].slots![0].claimId = next.claimId;
+  await alerts.handle(paseo, child, request, next);
+  await alerts.flush();
+  assert.equal(queue.has(id), false);
+  assert.equal(queue.size, 1);
+  await alerts.handle(paseo, child, request.id, first);
+  await alerts.handle(paseo, child, request.id, { ...next, workerEpoch: 6 });
+  assert.equal(queue.size, 1);
+  await alerts.handle(paseo, child, request.id, next);
+  assert.equal(queue.size, 0);
+});
+
+test("a stale turn probe and failed after cannot pause the next resident assignment", async t => {
+  const root = pool();
+  const { bell } = host(t, root);
+  const claim = root.board.claims![0];
+  const current = { claimId: claim.claimId, workerEpoch: claim.workerEpoch };
+  let same = true;
+  const paseo = { agents: { ref: () => ({ address: { serverId: "local" }, timeline: {
+    async refetch() {
+      same = false;
+      return { agentId: "a", projection: "canonical", entries: [
+        { turnId: "turn", item: { type: "assistant_message", text: "API Error: 503" } },
+      ] };
+    },
+  } }) } } as unknown as HostPaseoApi;
+  const probe = { paseo, agentId: "a", serverId: "local", turnId: "turn", ...current };
+  assert.deepEqual(await detectSwarmTurnErrorOutput({ ...probe, isCurrent: () => same }), { detected: false });
+  assert.deepEqual(await detectSwarmTurnErrorOutput(probe), { detected: true, code: "upstream_5xx", ...current });
+  await bell.markTurnEnded("a", "failed", { rootId: "root", ...current, workerEpoch: 6 });
+  const key = swarmMemberDeliveryKey(root.members[1]);
+  assert.deepEqual(root.deliveryState?.[key] ?? initialSwarmDeliveryState(0), initialSwarmDeliveryState(0));
+  await bell.markTurnEnded("a", "failed", { rootId: "root", ...current });
+  assert.equal(root.deliveryState?.[key]?.pausedReason, "turn_failed");
+  assert.equal(root.parentAlerts?.length, 1);
+});

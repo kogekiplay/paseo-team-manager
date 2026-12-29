@@ -8,11 +8,21 @@ import { FlatList, Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type {
+  SwarmPoolProjection,
+  SwarmPoolWorkerSummary,
+  SwarmTaskParticipantSummary,
+  WorkspaceSwarmTaskSummary,
+} from "../shared/contracts.ts";
+import type {
   SwarmDeliveryStatus,
   SwarmEvent,
   SwarmEventKind,
 } from "../shared/swarm-events.ts";
 import type { SwarmActivityFilter } from "./swarm-activity-store.ts";
+import {
+  buildBoardActivityNotes,
+  type BoardActivityNote,
+} from "./swarm-board-model.ts";
 import {
   buildPeerWakeDisplayModel,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
@@ -89,8 +99,64 @@ function getPeerWakeDeliveryTone(
   }
 }
 
+function getWorkerStateTone(
+  state: SwarmPoolWorkerSummary["state"] | "removed",
+  colors: PluginTheme["colors"],
+): string {
+  switch (state) {
+    case "working":
+      return colors.statusSuccess;
+    case "provisioning":
+    case "opening":
+    case "assigned":
+      return colors.accent;
+    case "paused":
+    case "unknown":
+      return colors.statusWarning;
+    case "blocked":
+      return colors.statusDanger;
+    case "idle":
+    case "retiring":
+    case "retired":
+    case "removed":
+      return colors.foregroundMuted;
+  }
+}
+
+function getParticipantStatusTone(
+  status: SwarmTaskParticipantSummary["status"],
+  colors: PluginTheme["colors"],
+): string {
+  switch (status) {
+    case "claimed":
+    case "in_progress":
+      return colors.accent;
+    case "submitted":
+      return colors.statusSuccess;
+    case "blocked":
+    case "failed":
+      return colors.statusDanger;
+    case "revoked":
+      return colors.foregroundMuted;
+  }
+}
+
+interface PoolEventText {
+  readonly badge: { readonly label: string; readonly color: string } | null;
+  readonly text: string;
+}
+
 export interface SwarmEventFeedProps {
   readonly events: readonly SwarmEvent[];
+  /**
+   * Every loaded event, before filtering. A worker's handoff between tasks can only be
+   * told from two events, and a filter may hide one of them. Defaults to `events`.
+   */
+  readonly allEvents?: readonly SwarmEvent[] | null;
+  /** Current board tasks. Tell which tasks posted by a worker still await approval. */
+  readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
+  /** The run's worker pool, from the activity store's snapshot. Names its workers. */
+  readonly pool?: SwarmPoolProjection | null;
   readonly totalEventCount: number;
   readonly filter: SwarmActivityFilter;
   readonly evictedThroughSeq: number;
@@ -109,6 +175,9 @@ export interface SwarmEventFeedProps {
 
 export function SwarmEventFeed({
   events,
+  allEvents,
+  tasks,
+  pool,
   totalEventCount,
   filter,
   evictedThroughSeq,
@@ -353,8 +422,99 @@ export function SwarmEventFeed({
     [events],
   );
 
+  const activityNotes = useMemo(
+    () =>
+      buildBoardActivityNotes(allEvents ?? events, {
+        tasks,
+        workerSummaries: pool?.workerSummaries,
+        agentDisplayMap: agentDisplayPartsById ?? agentLabelById,
+      }),
+    [
+      agentDisplayPartsById,
+      agentLabelById,
+      allEvents,
+      events,
+      pool?.workerSummaries,
+      tasks,
+    ],
+  );
+
+  /**
+   * Words a worker pool event. Its `summary` holds an untranslated state, so it is never
+   * shown, not even when the state is unknown here. Null for all other events.
+   */
+  const describePoolEvent = (
+    kind: SwarmEventKind,
+    note: BoardActivityNote | undefined,
+  ): PoolEventText | null => {
+    switch (note?.kind) {
+      case "worker_post":
+        return {
+          badge: note.awaitingApproval
+            ? {
+                label: t("board.workerProposedBadge"),
+                color: theme.colors.statusWarning,
+              }
+            : {
+                label: t("board.workerPostedBadge"),
+                color: theme.colors.accent,
+              },
+          text: t("board.workerPostedBy", { worker: note.worker.fullLabel }),
+        };
+      case "worker_state":
+        return {
+          badge: {
+            label: t(`pool.workerState.${note.state}`),
+            color: getWorkerStateTone(note.state, theme.colors),
+          },
+          text: note.worker.fullLabel,
+        };
+      case "claim":
+        return {
+          badge: {
+            label: t(`pool.participantStatus.${note.status}`),
+            color: getParticipantStatusTone(note.status, theme.colors),
+          },
+          text: t(`board.claimEvent.${note.status}`, {
+            worker: note.worker.fullLabel,
+            taskId: note.taskId,
+          }),
+        };
+      case "handoff":
+        return {
+          badge: {
+            label: t("pool.participantStatus.claimed"),
+            color: getParticipantStatusTone("claimed", theme.colors),
+          },
+          text: t("board.claimHandoff", {
+            worker: note.worker.fullLabel,
+            fromTaskId: note.fromTaskId,
+            toTaskId: note.toTaskId,
+          }),
+        };
+    }
+    switch (kind) {
+      case "worker_changed":
+        return {
+          badge: {
+            label: t("pool.workerState.unknown"),
+            color: getWorkerStateTone("unknown", theme.colors),
+          },
+          text: t("events.kind.worker_changed"),
+        };
+      case "participant_changed":
+        return { badge: null, text: t("events.kind.participant_changed") };
+      case "pool_changed":
+        return { badge: null, text: t("events.kind.pool_changed") };
+      default:
+        return null;
+    }
+  };
+
   const renderEventItem = (item: SwarmEvent) => {
     const peerWake = buildPeerWakeDisplayModel(item, agentLabelById);
+    const note = activityNotes.get(item.seq);
+    const poolEvent = describePoolEvent(item.kind, note);
     const toneColor = peerWake
       ? getPeerWakeDeliveryTone(peerWake.deliveryStatus, theme.colors)
       : getEventKindTone(item.kind, theme.colors);
@@ -377,9 +537,12 @@ export function SwarmEventFeed({
     const wakeReasonLabel = peerWake?.wakeReason
       ? t(PEER_WAKE_REASON_LABEL_KEYS[peerWake.wakeReason])
       : kindLabel;
-    const wakeDeliveryLabel = peerWake?.deliveryStatus
-      ? t(PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[peerWake.deliveryStatus])
-      : null;
+    const statusBadge = peerWake?.deliveryStatus
+      ? {
+          label: t(PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[peerWake.deliveryStatus]),
+          color: toneColor,
+        }
+      : (poolEvent?.badge ?? null);
     const wakeRouteLine = peerWake
       ? t("events.peerWakeRoute", {
           source: peerWake.sourceLabel ?? t("events.peerWakeSystemActor"),
@@ -390,7 +553,8 @@ export function SwarmEventFeed({
 
     const summaryText = peerWake
       ? peerWake.summary
-      : (item.summary ??
+      : (poolEvent?.text ??
+        item.summary ??
         (item.path
           ? item.path
           : item.contractKey
@@ -398,6 +562,14 @@ export function SwarmEventFeed({
             : item.toStatus
               ? `${item.fromStatus ? `${item.fromStatus} → ` : ""}${item.toStatus}`
               : kindLabel));
+
+    // A note already names the worker. Without its own actor, such an event comes from the
+    // scheduler, and `actorDisplay` would credit the worker for it.
+    const showActor =
+      !note ||
+      (note.kind !== "worker_post" &&
+        item.actorAgentId !== undefined &&
+        item.actorAgentId !== item.ownerAgentId);
 
     return (
       <View key={`ev-${item.seq}`} style={styles.itemCard}>
@@ -419,18 +591,20 @@ export function SwarmEventFeed({
                 {kindLabel}
               </Text>
             </View>
-            {wakeDeliveryLabel ? (
+            {statusBadge ? (
               <View
                 style={[
                   styles.kindBadge,
                   {
-                    borderColor: `${toneColor}55`,
-                    backgroundColor: `${toneColor}12`,
+                    borderColor: `${statusBadge.color}55`,
+                    backgroundColor: `${statusBadge.color}12`,
                   },
                 ]}
               >
-                <Text style={[styles.kindBadgeText, { color: toneColor }]}>
-                  {wakeDeliveryLabel}
+                <Text
+                  style={[styles.kindBadgeText, { color: statusBadge.color }]}
+                >
+                  {statusBadge.label}
                 </Text>
               </View>
             ) : null}
@@ -519,7 +693,7 @@ export function SwarmEventFeed({
               })}
             </Text>
           ) : null}
-          {!peerWake && actorLabel ? (
+          {!peerWake && showActor && actorLabel ? (
             <View style={styles.actorRow}>
               <Text
                 numberOfLines={1}

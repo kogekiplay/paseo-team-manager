@@ -3,7 +3,7 @@ import {
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -14,20 +14,36 @@ import {
 import type {
   SwarmDashboardOtherAgent,
   SwarmDashboardProjectionV1,
+  SwarmPoolMutateInput,
+  SwarmPoolProjection,
   SwarmRoleKind,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
-import type { BoardAgentDisplayMap } from "./swarm-board-model.ts";
-import type { SwarmDashboardLayoutMode } from "./swarm-dashboard-model.ts";
+import { MAX_MEMBER_CONCURRENCY } from "../shared/member-concurrency.ts";
+import {
+  formatLocalTimeHHMM,
+  resolveSwarmRoleIconName,
+  type BoardAgentDisplayMap,
+} from "./swarm-board-model.ts";
+import {
+  createSwarmPoolOperationId,
+  type SwarmDashboardLayoutMode,
+} from "./swarm-dashboard-model.ts";
 import {
   buildOfficialMembersModel,
   buildOtherAgentsModel,
+  buildSwarmPoolScaleInput,
   SWARM_OTHER_AGENTS_DEFAULT_PREVIEW_LIMIT,
+  type BuildSwarmPoolScaleInputParams,
+  type SwarmMemberHistoryTask,
   type SwarmMemberItem,
   type SwarmMemberStatusBadge,
   type SwarmOtherAgentItem,
   type SwarmOtherAgentStatusBadge,
+  type SwarmPoolRoleStats,
+  type SwarmPoolWorkerItem,
+  type SwarmWorkerPoolModel,
 } from "./swarm-members-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 
@@ -54,6 +70,24 @@ export interface SwarmMembersViewProps {
   readonly layoutMode?: SwarmDashboardLayoutMode;
   readonly directoryRevoked?: boolean;
   readonly isLegacyServer?: boolean;
+  /**
+   * The run's worker pool. Pass `pool` from the activity store's snapshot, since
+   * the copy on `dashboard` can be older. Without it, the view stays as in v0.21.
+   */
+  readonly pool?: SwarmPoolProjection | null;
+  /** The run `pool` belongs to. Set both, or leave both out to use the run of `board`. */
+  readonly runId?: string | null;
+  readonly generation?: number | null;
+  /** Sends new worker targets. Without it, the pool is read-only. */
+  readonly onScalePool?: (
+    input: SwarmPoolMutateInput,
+  ) => Promise<unknown> | void;
+  readonly poolActionPending?: boolean;
+  /** How the last pool change went. */
+  readonly poolActionNotice?: {
+    readonly kind: "applied" | "proposed" | "rejected" | "failed";
+    readonly text: string;
+  } | null;
   readonly theme: PluginTheme;
   readonly onOpenAgent?: (agentId: string, workspaceId: string | null) => void;
   readonly onJumpToTask?: (taskId: string) => void;
@@ -191,6 +225,53 @@ function formatPeerCountSegment(
     return null;
   }
   return `${incomingPeerCount}/${outgoingPeerCount}`;
+}
+
+function getWorkerStateColor(
+  state: SwarmPoolWorkerItem["state"],
+  colors: PluginTheme["colors"],
+): string {
+  switch (state) {
+    case "working":
+      return colors.statusSuccess;
+    case "provisioning":
+    case "opening":
+    case "assigned":
+      return colors.accent;
+    case "paused":
+    case "unknown":
+      return colors.statusWarning;
+    case "blocked":
+      return colors.statusDanger;
+    case "idle":
+    case "retiring":
+    case "retired":
+      return colors.foregroundMuted;
+  }
+}
+
+function getHistoryOutcomeColor(
+  outcome: SwarmMemberHistoryTask["outcome"],
+  colors: PluginTheme["colors"],
+): string {
+  switch (outcome) {
+    case "submitted":
+      return colors.statusSuccess;
+    case "failed":
+      return colors.statusDanger;
+    case "revoked":
+      return colors.foregroundMuted;
+  }
+}
+
+/** Adds the title to a task badge, unless it only repeats the task ID. */
+function formatTaskLabel(
+  badge: string,
+  taskId: string,
+  title: string | null,
+): string {
+  const trimmed = title?.trim();
+  return trimmed && trimmed !== taskId ? `${badge} · ${trimmed}` : badge;
 }
 
 function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
@@ -560,10 +641,338 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       fontSize: 11.5,
       lineHeight: 16,
     },
+    historyBlock: {
+      gap: 6,
+      paddingTop: 7,
+      borderTopWidth: 1,
+      borderTopColor: theme.colors.border,
+    },
+    historyToggle: {
+      flexDirection: "row",
+      alignItems: "center",
+      alignSelf: "flex-start",
+      gap: 4,
+    },
+    historyEntry: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+    },
+    historyFixedText: {
+      flexShrink: 0,
+    },
+    poolRoleGrid: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      gap: 7,
+    },
+    poolRoleCell: {
+      flexGrow: 1,
+      flexBasis: "48%",
+    },
+    poolRowHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    poolCountRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      columnGap: 10,
+      rowGap: 4,
+    },
+    poolCount: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+    },
+    poolCountText: {
+      color: theme.colors.foreground,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    stepper: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      flexShrink: 0,
+    },
+    stepButton: {
+      width: isNarrow ? 32 : 26,
+      height: isNarrow ? 32 : 26,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    stepValue: {
+      minWidth: 28,
+      color: theme.colors.foreground,
+      fontSize: 13,
+      fontWeight: "700",
+      textAlign: "center",
+    },
+    scaleFooter: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      flexWrap: "wrap",
+      gap: 8,
+    },
+    scaleSummary: {
+      flexGrow: 1,
+      flexShrink: 1,
+      flexBasis: 200,
+      gap: 2,
+    },
   });
 }
 
 type MemberStyles = ReturnType<typeof createMemberStyles>;
+
+interface MemberPartProps {
+  readonly theme: PluginTheme;
+  readonly styles: MemberStyles;
+  readonly t: SwarmTranslator;
+  readonly onJumpToTask?: (taskId: string) => void;
+}
+
+interface StatusPillProps {
+  readonly testID: string;
+  readonly label: string;
+  readonly color: string;
+  readonly styles: MemberStyles;
+}
+
+function StatusPill({ testID, label, color, styles }: StatusPillProps) {
+  return (
+    <View
+      testID={testID}
+      style={[
+        styles.pill,
+        { borderColor: `${color}55`, backgroundColor: `${color}16` },
+      ]}
+    >
+      <View style={[styles.statusDot, { backgroundColor: color }]} />
+      <Text style={[styles.statusBadgeText, { color }]}>{label}</Text>
+    </View>
+  );
+}
+
+interface TaskPillProps extends MemberPartProps {
+  readonly testID: string;
+  readonly taskId: string;
+  readonly label: string;
+  readonly color: string;
+}
+
+function TaskPill({
+  testID,
+  taskId,
+  label,
+  color,
+  theme,
+  styles,
+  t,
+  onJumpToTask,
+}: TaskPillProps) {
+  if (onJumpToTask) {
+    return (
+      <Pressable
+        testID={testID}
+        accessibilityRole="button"
+        accessibilityLabel={`${t("members.locateTaskAction")}: ${taskId}`}
+        onPress={() => onJumpToTask(taskId)}
+        style={[
+          styles.pill,
+          styles.pillShrinkable,
+          { borderColor: `${color}50`, backgroundColor: `${color}14` },
+        ]}
+      >
+        <Icon name="CornerDownRight" size={10} color={color} />
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={[styles.taskPillText, { color }]}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  }
+
+  return (
+    <View
+      testID={testID}
+      style={[styles.pill, styles.pillShrinkable, styles.pillMuted]}
+    >
+      <Icon
+        name="CornerDownRight"
+        size={10}
+        color={theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={styles.pillTextMuted}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+interface WorkerProgressProps extends MemberPartProps {
+  readonly worker: SwarmPoolWorkerItem;
+  readonly testIdPrefix: string;
+  /** Tells apart the rows that share a prefix. */
+  readonly rowId: string;
+}
+
+/** The task a pool worker holds now, how many it has completed, and why it is paused. */
+function WorkerProgress({
+  worker,
+  testIdPrefix,
+  rowId,
+  theme,
+  styles,
+  t,
+  onJumpToTask,
+}: WorkerProgressProps) {
+  const { currentTaskId } = worker;
+  return (
+    <>
+      {currentTaskId ? (
+        <TaskPill
+          testID={`${testIdPrefix}-task-${rowId}-${currentTaskId}`}
+          taskId={currentTaskId}
+          label={formatTaskLabel(
+            t("members.workerPool.currentTask", { taskId: currentTaskId }),
+            currentTaskId,
+            worker.currentTaskTitle,
+          )}
+          color={getTaskStatusColor(worker.currentTaskStatus, theme.colors)}
+          theme={theme}
+          styles={styles}
+          t={t}
+          onJumpToTask={onJumpToTask}
+        />
+      ) : (
+        <Text style={styles.mutedText}>{t("members.workerPool.noTask")}</Text>
+      )}
+
+      {/* The server's own total. The history below can be shorter or longer. */}
+      <View
+        testID={`${testIdPrefix}-completed-${rowId}`}
+        style={[styles.pill, styles.pillMuted]}
+      >
+        <Icon name="Check" size={10} color={theme.colors.foregroundMuted} />
+        <Text style={styles.pillTextMuted}>
+          {t("members.workerPool.completed", { count: worker.completedCount })}
+        </Text>
+      </View>
+
+      {worker.pauseReason ? (
+        <Text
+          testID={`${testIdPrefix}-pause-reason-${rowId}`}
+          style={styles.mutedText}
+        >
+          {t("members.workerPool.pauseReason", { reason: worker.pauseReason })}
+        </Text>
+      ) : null}
+    </>
+  );
+}
+
+interface TaskHistoryProps extends MemberPartProps {
+  readonly tasks: readonly SwarmMemberHistoryTask[];
+  readonly testIdPrefix: string;
+  readonly rowId: string;
+}
+
+/** Tasks a member no longer holds, in a block of their own that starts collapsed. */
+function TaskHistory({
+  tasks,
+  testIdPrefix,
+  rowId,
+  theme,
+  styles,
+  t,
+  onJumpToTask,
+}: TaskHistoryProps) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <View
+      testID={`${testIdPrefix}-history-${rowId}`}
+      style={styles.historyBlock}
+    >
+      <Pressable
+        testID={`${testIdPrefix}-history-toggle-${rowId}`}
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
+        hitSlop={6}
+        onPress={() => setExpanded((prev) => !prev)}
+        style={styles.historyToggle}
+      >
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronRight"}
+          size={12}
+          color={theme.colors.foregroundMuted}
+        />
+        <Text style={styles.pillTextMuted}>
+          {`${t("members.workerPool.historyTitle")} · ${tasks.length}`}
+        </Text>
+      </Pressable>
+
+      {expanded && tasks.length === 0 ? (
+        <Text style={styles.mutedText}>
+          {t("members.workerPool.historyEmpty")}
+        </Text>
+      ) : null}
+
+      {expanded
+        ? tasks.map(({ taskId, title, outcome, updatedAtMs }) => {
+            const color = getHistoryOutcomeColor(outcome, theme.colors);
+            return (
+              <View key={taskId} style={styles.historyEntry}>
+                <Text
+                  style={[
+                    styles.statusBadgeText,
+                    styles.historyFixedText,
+                    { color },
+                  ]}
+                >
+                  {t(`pool.participantStatus.${outcome}`)}
+                </Text>
+                <TaskPill
+                  testID={`${testIdPrefix}-history-task-${rowId}-${taskId}`}
+                  taskId={taskId}
+                  label={formatTaskLabel(
+                    t("members.taskBadge", { taskId }),
+                    taskId,
+                    title,
+                  )}
+                  color={color}
+                  theme={theme}
+                  styles={styles}
+                  t={t}
+                  onJumpToTask={onJumpToTask}
+                />
+                <Text style={[styles.mutedText, styles.historyFixedText]}>
+                  {formatLocalTimeHHMM(updatedAtMs)}
+                </Text>
+              </View>
+            );
+          })
+        : null}
+    </View>
+  );
+}
 
 interface OfficialMemberRowProps {
   readonly member: SwarmMemberItem;
@@ -596,8 +1005,13 @@ function OfficialMemberRow({
   onRowLayout,
   onIndentLayout,
 }: OfficialMemberRowProps) {
-  const statusColor = getStatusColor(member.statusBadge, theme.colors);
-  const statusLabel = t(getStatusLabelKey(member.statusBadge));
+  const { poolWorker, historyTasks = [] } = member;
+  const statusColor = poolWorker
+    ? getWorkerStateColor(poolWorker.state, theme.colors)
+    : getStatusColor(member.statusBadge, theme.colors);
+  const statusLabel = poolWorker
+    ? t(`pool.workerState.${poolWorker.state}`)
+    : t(getStatusLabelKey(member.statusBadge));
   const roleKindLabel = t(getRoleKindLabelKey(member.roleKind));
   const showRoleIdPill = Boolean(
     member.roleId &&
@@ -717,100 +1131,63 @@ function OfficialMemberRow({
                   </Text>
                 </View>
               ) : null}
+
+              {/* The worker state alone would hide that the session failed. */}
+              {poolWorker && member.statusBadge === "error" ? (
+                <StatusPill
+                  testID={`swarm-member-session-error-${member.agentId}`}
+                  label={t("members.status.error")}
+                  color={theme.colors.statusDanger}
+                  styles={styles}
+                />
+              ) : null}
             </View>
           </View>
         </View>
 
-        <View
+        <StatusPill
           testID={`swarm-member-status-${member.agentId}`}
-          style={[
-            styles.pill,
-            {
-              borderColor: `${statusColor}55`,
-              backgroundColor: `${statusColor}16`,
-            },
-          ]}
-        >
-          <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
-          <Text style={[styles.statusBadgeText, { color: statusColor }]}>
-            {statusLabel}
-          </Text>
-        </View>
+          label={statusLabel}
+          color={statusColor}
+          styles={styles}
+        />
       </View>
 
       <View style={styles.metaRow}>
         <View style={styles.metaLeft}>
-          {member.boundTaskIds.length > 0 ? (
+          {poolWorker ? (
+            <WorkerProgress
+              worker={poolWorker}
+              testIdPrefix="swarm-member"
+              rowId={member.agentId}
+              theme={theme}
+              styles={styles}
+              t={t}
+              onJumpToTask={onJumpToTask}
+            />
+          ) : member.boundTaskIds.length > 0 ? (
             member.boundTaskIds.map((taskId) => {
               const isPrimary = taskId === member.taskId;
-              const taskColor = isPrimary
-                ? getTaskStatusColor(member.taskStatus, theme.colors)
-                : theme.colors.accent;
-              const badgeBase = t("members.taskBadge", { taskId });
-              const badgeText =
-                isPrimary &&
-                member.taskTitle &&
-                member.taskTitle.trim() &&
-                member.taskTitle.trim() !== taskId
-                  ? `${badgeBase} · ${member.taskTitle.trim()}`
-                  : badgeBase;
-
-              if (onJumpToTask) {
-                return (
-                  <Pressable
-                    key={`task-${member.agentId}-${taskId}`}
-                    testID={`swarm-member-task-${member.agentId}-${taskId}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${t("members.locateTaskAction")}: ${taskId}`}
-                    onPress={() => onJumpToTask(taskId)}
-                    style={[
-                      styles.pill,
-                      styles.pillShrinkable,
-                      {
-                        borderColor: `${taskColor}50`,
-                        backgroundColor: `${taskColor}14`,
-                      },
-                    ]}
-                  >
-                    <Icon
-                      name="CornerDownRight"
-                      size={10}
-                      color={taskColor}
-                    />
-                    <Text
-                      numberOfLines={1}
-                      ellipsizeMode="tail"
-                      style={[styles.taskPillText, { color: taskColor }]}
-                    >
-                      {badgeText}
-                    </Text>
-                  </Pressable>
-                );
-              }
-
               return (
-                <View
+                <TaskPill
                   key={`task-${member.agentId}-${taskId}`}
                   testID={`swarm-member-task-${member.agentId}-${taskId}`}
-                  style={[
-                    styles.pill,
-                    styles.pillShrinkable,
-                    styles.pillMuted,
-                  ]}
-                >
-                  <Icon
-                    name="CornerDownRight"
-                    size={10}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    ellipsizeMode="tail"
-                    style={styles.pillTextMuted}
-                  >
-                    {badgeText}
-                  </Text>
-                </View>
+                  taskId={taskId}
+                  label={formatTaskLabel(
+                    t("members.taskBadge", { taskId }),
+                    taskId,
+                    isPrimary ? member.taskTitle : null,
+                  )}
+                  color={
+                    isPrimary
+                      ? getTaskStatusColor(member.taskStatus, theme.colors)
+                      : theme.colors.accent
+                  }
+                  theme={theme}
+                  styles={styles}
+                  t={t}
+                  onJumpToTask={onJumpToTask}
+                />
               );
             })
           ) : (
@@ -966,6 +1343,18 @@ function OfficialMemberRow({
           </Text>
         </Pressable>
       </View>
+
+      {poolWorker || historyTasks.length > 0 ? (
+        <TaskHistory
+          tasks={historyTasks}
+          testIdPrefix="swarm-member"
+          rowId={member.agentId}
+          theme={theme}
+          styles={styles}
+          t={t}
+          onJumpToTask={onJumpToTask}
+        />
+      ) : null}
     </View>
   );
 
@@ -1189,6 +1578,541 @@ function OtherAgentRow({
   );
 }
 
+/** Worker counts of a role. `state` picks the color, and rare counts are left out at zero. */
+const POOL_ROLE_COUNTS = [
+  { key: "working", state: "working", rare: false },
+  { key: "idle", state: "idle", rare: false },
+  { key: "starting", state: "opening", rare: false },
+  { key: "blocked", state: "blocked", rare: true },
+  { key: "paused", state: "paused", rare: true },
+  { key: "retiring", state: "retiring", rare: true },
+  { key: "unknown", state: "unknown", rare: true },
+] as const;
+
+/** A new target for one role. It lapses once the role's current target is no longer `from`. */
+interface RoleTargetEdit {
+  readonly from: number;
+  readonly to: number;
+}
+
+type RoleTargetEdits = Readonly<Record<string, RoleTargetEdit>>;
+
+function dropLapsedEdits(
+  edits: RoleTargetEdits,
+  roles: readonly SwarmPoolRoleStats[],
+): RoleTargetEdits {
+  const entries = Object.entries(edits);
+  const valid = entries.filter(([roleId, { from }]) =>
+    roles.some((role) => role.roleId === roleId && role.desired === from),
+  );
+  return valid.length === entries.length ? edits : Object.fromEntries(valid);
+}
+
+function sum(values: readonly number[]): number {
+  return values.reduce((total, value) => total + value, 0);
+}
+
+interface StepButtonProps {
+  readonly testID: string;
+  readonly iconName: "Minus" | "Plus";
+  readonly label: string;
+  readonly disabled: boolean;
+  readonly theme: PluginTheme;
+  readonly styles: MemberStyles;
+  readonly onPress: () => void;
+}
+
+function StepButton({
+  testID,
+  iconName,
+  label,
+  disabled,
+  theme,
+  styles,
+  onPress,
+}: StepButtonProps) {
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      hitSlop={6}
+      onPress={onPress}
+      style={[styles.stepButton, disabled ? styles.actionBtnDisabled : null]}
+    >
+      <Icon
+        name={iconName}
+        size={12}
+        color={
+          disabled ? theme.colors.foregroundMuted : theme.colors.foreground
+        }
+      />
+    </Pressable>
+  );
+}
+
+interface PoolRoleRowProps {
+  readonly role: SwarmPoolRoleStats;
+  /** The role's target, or the user's unsent edit of it. */
+  readonly target: number;
+  readonly isWide: boolean;
+  readonly pending: boolean;
+  readonly theme: PluginTheme;
+  readonly styles: MemberStyles;
+  readonly t: SwarmTranslator;
+  /** Left out when the target can't be changed. */
+  readonly onStep?: (delta: 1 | -1) => void;
+}
+
+function PoolRoleRow({
+  role,
+  target,
+  isWide,
+  pending,
+  theme,
+  styles,
+  t,
+  onStep,
+}: PoolRoleRowProps) {
+  const { roleId } = role;
+  return (
+    <View
+      testID={`swarm-pool-role-${roleId}`}
+      style={[styles.compactRowCard, isWide ? styles.poolRoleCell : null]}
+    >
+      <View style={styles.poolRowHeader}>
+        <View style={styles.identityCluster}>
+          <View style={styles.iconAvatarCompact}>
+            <Icon
+              name={resolveSwarmRoleIconName(roleId)}
+              size={12}
+              color={theme.colors.foreground}
+            />
+          </View>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={styles.compactMemberName}
+          >
+            {roleId}
+          </Text>
+        </View>
+
+        {onStep ? (
+          <View style={styles.stepper}>
+            <StepButton
+              testID={`swarm-pool-decrease-${roleId}`}
+              iconName="Minus"
+              label={t("members.scale.decreaseA11y", { role: roleId })}
+              disabled={pending || target <= 0}
+              theme={theme}
+              styles={styles}
+              onPress={() => onStep(-1)}
+            />
+            <Text
+              testID={`swarm-pool-next-target-${roleId}`}
+              style={[
+                styles.stepValue,
+                target !== role.desired ? { color: theme.colors.accent } : null,
+              ]}
+            >
+              {target}
+            </Text>
+            <StepButton
+              testID={`swarm-pool-increase-${roleId}`}
+              iconName="Plus"
+              label={t("members.scale.increaseA11y", { role: roleId })}
+              disabled={pending || target >= MAX_MEMBER_CONCURRENCY}
+              theme={theme}
+              styles={styles}
+              onPress={() => onStep(1)}
+            />
+          </View>
+        ) : null}
+      </View>
+
+      <View style={styles.poolCountRow}>
+        <Text style={styles.poolCountText}>
+          {t("members.workerPool.target", { count: role.desired })}
+        </Text>
+        {POOL_ROLE_COUNTS.map(({ key, state, rare }) => {
+          const count = role[key];
+          if (rare && count === 0) return null;
+          return (
+            <View key={key} style={styles.poolCount}>
+              <View
+                style={[
+                  styles.statusDot,
+                  { backgroundColor: getWorkerStateColor(state, theme.colors) },
+                ]}
+              />
+              <Text style={count > 0 ? styles.poolCountText : styles.mutedText}>
+                {key === "unknown"
+                  ? `${t("pool.workerState.unknown")} ${count}`
+                  : t(`members.workerPool.${key}`, { count })}
+              </Text>
+            </View>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
+interface UnlistedWorkerRowProps extends MemberPartProps {
+  readonly worker: SwarmPoolWorkerItem;
+}
+
+/** A pool worker without a member row, such as one that is still starting. */
+function UnlistedWorkerRow({
+  worker,
+  theme,
+  styles,
+  t,
+  onJumpToTask,
+}: UnlistedWorkerRowProps) {
+  const { workerId, display, historyTasks } = worker;
+  const stateColor = getWorkerStateColor(worker.state, theme.colors);
+  return (
+    <View
+      testID={`swarm-pool-worker-row-${workerId}`}
+      style={styles.compactRowCard}
+    >
+      <View style={styles.poolRowHeader}>
+        <View style={styles.identityCluster}>
+          <View style={styles.iconAvatarCompact}>
+            <Icon
+              name={resolveSwarmRoleIconName(worker.roleId)}
+              size={12}
+              color={theme.colors.foreground}
+            />
+            <View
+              style={[styles.statusDotOverlay, { backgroundColor: stateColor }]}
+            />
+          </View>
+          <View style={styles.nameLine}>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={styles.compactMemberName}
+            >
+              {display.label}
+            </Text>
+            {display.disambiguator ? (
+              <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                {display.disambiguator}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+        <StatusPill
+          testID={`swarm-pool-worker-status-${workerId}`}
+          label={t(`pool.workerState.${worker.state}`)}
+          color={stateColor}
+          styles={styles}
+        />
+      </View>
+
+      <View style={styles.metaLeft}>
+        <WorkerProgress
+          worker={worker}
+          testIdPrefix="swarm-pool-worker"
+          rowId={workerId}
+          theme={theme}
+          styles={styles}
+          t={t}
+          onJumpToTask={onJumpToTask}
+        />
+      </View>
+
+      {historyTasks.length > 0 ? (
+        <TaskHistory
+          tasks={historyTasks}
+          testIdPrefix="swarm-pool-worker"
+          rowId={workerId}
+          theme={theme}
+          styles={styles}
+          t={t}
+          onJumpToTask={onJumpToTask}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+type PoolActionNotice = NonNullable<SwarmMembersViewProps["poolActionNotice"]>;
+
+function getNoticeColor(
+  kind: PoolActionNotice["kind"],
+  colors: PluginTheme["colors"],
+): string {
+  switch (kind) {
+    case "applied":
+      return colors.statusSuccess;
+    case "proposed":
+      return colors.statusWarning;
+    case "rejected":
+    case "failed":
+      return colors.statusDanger;
+  }
+}
+
+interface PoolNoticeBannerProps {
+  readonly notice: PoolActionNotice;
+  readonly theme: PluginTheme;
+  readonly styles: MemberStyles;
+}
+
+function PoolNoticeBanner({ notice, theme, styles }: PoolNoticeBannerProps) {
+  const color = getNoticeColor(notice.kind, theme.colors);
+  return (
+    <View
+      testID="swarm-pool-notice"
+      accessibilityRole="alert"
+      style={[
+        styles.noticeBanner,
+        { borderColor: `${color}48`, backgroundColor: `${color}12` },
+      ]}
+    >
+      <Icon
+        name={notice.kind === "applied" ? "CheckCircle2" : "AlertCircle"}
+        size={13}
+        color={color}
+      />
+      <Text style={styles.noticeText}>{notice.text}</Text>
+    </View>
+  );
+}
+
+interface WorkerPoolCardProps extends MemberPartProps {
+  readonly pool: SwarmWorkerPoolModel;
+  /** Where to send new targets. Null when the pool is read-only. */
+  readonly scaleScope: Pick<
+    BuildSwarmPoolScaleInputParams,
+    "workspaceId" | "rootCommanderId" | "board"
+  > | null;
+  readonly runActive: boolean;
+  readonly isWide: boolean;
+  readonly pending: boolean;
+  readonly notice: PoolActionNotice | null;
+  readonly onScalePool?: SwarmMembersViewProps["onScalePool"];
+}
+
+/**
+ * Workers and targets of each role. Needs a new `key` for each run, so that an
+ * unsent edit never reaches the next run.
+ */
+function WorkerPoolCard({
+  pool,
+  scaleScope,
+  runActive,
+  isWide,
+  pending,
+  notice,
+  theme,
+  styles,
+  t,
+  onScalePool,
+  onJumpToTask,
+}: WorkerPoolCardProps) {
+  const { roles, unlistedWorkers } = pool;
+  const [storedEdits, setEdits] = useState<RoleTargetEdits>({});
+  const edits = dropLapsedEdits(storedEdits, roles);
+  // Forget lapsed edits, or they would come back once a target returns to its old value.
+  if (edits !== storedEdits) setEdits(edits);
+  const lastInputRef = useRef<SwarmPoolMutateInput | null>(null);
+  const awaitingResultRef = useRef(false);
+
+  // A proposal leaves the targets as they are, so its edits would still look unsent.
+  useEffect(() => {
+    if (pending || !notice || !awaitingResultRef.current) return;
+    awaitingResultRef.current = false;
+    if (notice.kind === "proposed") setEdits({});
+  }, [notice, pending]);
+
+  const canScale = scaleScope !== null && runActive && roles.length > 0;
+  const changes = roles.flatMap(({ roleId }) =>
+    edits[roleId] ? [{ roleId, ...edits[roleId] }] : [],
+  );
+  const canSubmit = changes.length > 0 && !pending;
+  const added = sum(changes.map(({ from, to }) => Math.max(0, to - from)));
+  const removed = sum(changes.map(({ from, to }) => Math.max(0, from - to)));
+  const actual = sum(roles.map((role) => role.total));
+  const target = sum(roles.map((role) => role.desired));
+
+  const step = ({ roleId, desired }: SwarmPoolRoleStats, delta: 1 | -1) => {
+    setEdits((prev) => {
+      const { [roleId]: edit, ...others } = prev;
+      const to = Math.min(
+        MAX_MEMBER_CONCURRENCY,
+        Math.max(0, (edit?.to ?? desired) + delta),
+      );
+      return to === desired
+        ? others
+        : { ...others, [roleId]: { from: desired, to } };
+    });
+  };
+
+  const submit = () => {
+    if (!scaleScope) return;
+    const build = (operationId: string) =>
+      buildSwarmPoolScaleInput({
+        ...scaleScope,
+        pool,
+        targets: Object.fromEntries(
+          changes.map(({ roleId, to }) => [roleId, to]),
+        ),
+        operationId,
+      });
+    // Sending the same change again is a retry, and a retry must keep its ID.
+    const last = lastInputRef.current;
+    const isRetry =
+      last !== null &&
+      JSON.stringify(build(last.operationId)) === JSON.stringify(last);
+    const input = isRetry ? last : build(createSwarmPoolOperationId());
+    if (!input) return;
+    lastInputRef.current = input;
+    awaitingResultRef.current = true;
+    void onScalePool?.(input);
+  };
+
+  return (
+    <View testID="swarm-pool-card" style={styles.sectionCard}>
+      <View style={styles.sectionHeader}>
+        <View style={styles.sectionHeaderLeft}>
+          <Icon name="Users" size={14} color={theme.colors.accent} />
+          <Text style={styles.sectionTitle}>
+            {t("members.workerPool.title")}
+          </Text>
+        </View>
+        <View
+          testID="swarm-pool-headcount"
+          style={[styles.pill, styles.pillMuted]}
+        >
+          <Text style={styles.pillTextMuted}>
+            {t("members.workerPool.headcount", { actual, target })}
+          </Text>
+        </View>
+      </View>
+
+      {scaleScope && !runActive ? (
+        <View testID="swarm-pool-draining" style={styles.noticeBannerInfo}>
+          <Icon name="Info" size={12} color={theme.colors.foregroundMuted} />
+          <Text style={styles.noticeMutedText}>
+            {t("pool.notice.draining")}
+          </Text>
+        </View>
+      ) : null}
+
+      {actual === 0 && target === 0 ? (
+        <View testID="swarm-pool-empty" style={styles.emptyBox}>
+          <Text style={styles.emptyTitle}>
+            {t("members.workerPool.emptyTitle")}
+          </Text>
+          {canScale ? (
+            <Text style={styles.emptyBody}>
+              {t("members.workerPool.emptyBody")}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
+      {roles.length > 0 ? (
+        <View style={isWide ? styles.poolRoleGrid : styles.listGap}>
+          {roles.map((role) => (
+            <PoolRoleRow
+              key={role.roleId}
+              role={role}
+              target={edits[role.roleId]?.to ?? role.desired}
+              isWide={isWide}
+              pending={pending}
+              theme={theme}
+              styles={styles}
+              t={t}
+              onStep={canScale ? (delta) => step(role, delta) : undefined}
+            />
+          ))}
+        </View>
+      ) : null}
+
+      {canScale ? (
+        <View style={styles.scaleFooter}>
+          <View testID="swarm-pool-scale-summary" style={styles.scaleSummary}>
+            {changes.length > 0 ? (
+              <Text style={styles.poolCountText}>
+                {changes
+                  .map(({ roleId, from, to }) =>
+                    t("members.scale.change", { role: roleId, from, to }),
+                  )
+                  .join(" · ")}
+              </Text>
+            ) : (
+              <Text style={styles.mutedText}>{t("members.scale.hint")}</Text>
+            )}
+            {added > 0 ? (
+              <Text style={styles.mutedText}>
+                {t("members.scale.upNotice", { count: added })}
+              </Text>
+            ) : null}
+            {removed > 0 ? (
+              <Text style={styles.mutedText}>
+                {t("members.scale.downNotice", { count: removed })}
+              </Text>
+            ) : null}
+          </View>
+          <Pressable
+            testID="swarm-pool-scale-confirm"
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !canSubmit, busy: pending }}
+            accessibilityHint={
+              changes.length === 0 ? t("members.scale.unchanged") : undefined
+            }
+            disabled={!canSubmit}
+            onPress={submit}
+            style={[
+              styles.actionBtn,
+              canSubmit ? styles.actionBtnPrimary : styles.actionBtnDisabled,
+            ]}
+          >
+            <Text
+              style={
+                canSubmit
+                  ? styles.actionBtnPrimaryText
+                  : styles.actionBtnDisabledText
+              }
+            >
+              {pending
+                ? t("members.scale.submittingAction")
+                : t("members.scale.confirmAction")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {notice ? (
+        <PoolNoticeBanner notice={notice} theme={theme} styles={styles} />
+      ) : null}
+
+      {unlistedWorkers.length > 0 ? (
+        <View testID="swarm-pool-unlisted-workers" style={styles.listGap}>
+          {unlistedWorkers.map((worker) => (
+            <UnlistedWorkerRow
+              key={worker.workerId}
+              worker={worker}
+              theme={theme}
+              styles={styles}
+              t={t}
+              onJumpToTask={onJumpToTask}
+            />
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 interface MemberRowLayoutMeta {
   readonly y: number;
   readonly groupKey: "commander" | "leads" | "workers" | "orphan-helpers" | "other";
@@ -1201,6 +2125,7 @@ interface MemberRowLayoutMeta {
  * Renders two strictly isolated sections:
  * - Section A: Official Swarm members (Root -> Leads + indented Helpers -> Workers -> Orphan Helpers).
  * - Section B: Active subagents outside the current task board (`otherAgents`), with independent counts.
+ * With a v0.22 `pool`, a worker pool card comes before both.
  */
 export function SwarmMembersView({
   board,
@@ -1218,6 +2143,12 @@ export function SwarmMembersView({
   layoutMode = "medium",
   directoryRevoked = false,
   isLegacyServer,
+  pool,
+  runId,
+  generation,
+  onScalePool,
+  poolActionPending = false,
+  poolActionNotice = null,
   theme,
   onOpenAgent,
   onJumpToTask,
@@ -1257,6 +2188,7 @@ export function SwarmMembersView({
         recentMessages: directoryRevoked ? [] : (board?.recentMessages ?? []),
         currentWorkspaceId,
         agentDisplayMap: mergedDisplayMap,
+        pool: directoryRevoked ? null : pool,
       }),
     [
       board?.recentMessages,
@@ -1270,6 +2202,7 @@ export function SwarmMembersView({
       effectiveIsLegacyServer,
       effectiveRootCommanderId,
       mergedDisplayMap,
+      pool,
     ],
   );
 
@@ -1559,6 +2492,16 @@ export function SwarmMembersView({
   const showInteractionsDegradedNote = Boolean(
     effectiveIsLegacyServer || officialModel.interactionsDegraded,
   );
+  const run =
+    runId != null && generation != null ? { runId, generation } : board;
+  const scaleScope =
+    onScalePool && run && currentWorkspaceId && effectiveRootCommanderId
+      ? {
+          workspaceId: currentWorkspaceId,
+          rootCommanderId: effectiveRootCommanderId,
+          board: run,
+        }
+      : null;
 
   return (
     <View testID="swarm-members-view" style={styles.root}>
@@ -1588,6 +2531,23 @@ export function SwarmMembersView({
             {t("dashboard.directoryIncompleteNotice")}
           </Text>
         </View>
+      ) : null}
+
+      {officialModel.pool ? (
+        <WorkerPoolCard
+          key={`pool-${run?.runId}-${run?.generation}`}
+          pool={officialModel.pool}
+          scaleScope={scaleScope}
+          runActive={!board || board.status === "active"}
+          isWide={layoutMode === "wide"}
+          pending={poolActionPending}
+          notice={poolActionNotice}
+          theme={theme}
+          styles={styles}
+          t={t}
+          onScalePool={onScalePool}
+          onJumpToTask={onJumpToTask}
+        />
       ) : null}
 
       {/* Section A: Official Swarm Members */}

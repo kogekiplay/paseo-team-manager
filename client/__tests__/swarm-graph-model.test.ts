@@ -3,17 +3,24 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { SwarmCoParticipationEdge } from "../../shared/contracts.ts";
 import {
+  buildSwarmGraphCoParticipationEdges,
   buildSwarmGraphModel,
+  buildSwarmGraphParentEdges,
+  buildSwarmGraphTopology,
   clipSegmentToRect,
   computeCenterRotatedSegment,
   computeSwarmEdgeGeometry,
   computeSwarmGraphColumns,
+  computeSwarmGraphEdges,
+  filterSwarmGraphEdgesByRelation,
   layoutSwarmGraph,
   placeSwarmEdgeBadges,
   rectsOverlap,
   resolveGraphFocus,
   resolveSwarmGraphDensityBudget,
+  resolveSwarmGraphRelation,
   segmentIntersectsRect,
   selectVisibleSwarmEdges,
   SWARM_GRAPH_ARROW_CLEARANCE,
@@ -30,6 +37,7 @@ import {
   SWARM_GRAPH_DEFAULT_ROOT_NODE_WIDTH,
   SWARM_GRAPH_MAX_COLUMNS,
   SWARM_GRAPH_MIN_COLUMNS,
+  SWARM_GRAPH_RELATIONS,
   type SwarmGraphComputedEdge,
   type SwarmGraphEdgeInput,
   type SwarmGraphLayoutNode,
@@ -1267,5 +1275,282 @@ describe("swarm-graph-model: upstream & downstream focus resolution", () => {
     assert.equal(blockedRes.badges.length, 0);
     assert.equal(blockedRes.collisionSkippedCount, 2);
     assert.deepEqual(blockedRes.detailOnlyEdgeIds, ["a->b", "b->a"]);
+  });
+});
+
+describe("swarm-graph-model: relations and shared tasks (v0.22.0)", () => {
+  const nodes: readonly SwarmGraphNodeInput[] = deepFreeze([
+    { id: "root", roleKind: "commander" },
+    { id: "lead-1", roleKind: "lead", parentId: "root", taskId: "api" },
+    { id: "helper-1", roleKind: "helper", parentId: "lead-1", taskId: "docs" },
+    { id: "w-a", roleKind: "worker", parentId: "root", taskId: "tests" },
+    { id: "w-b", roleKind: "worker", parentId: "root", taskId: "ui" },
+  ]);
+  // Shared-task lines run from w-a to w-b, against the first message edge.
+  const messages: readonly SwarmGraphEdgeInput[] = deepFreeze([
+    { id: "b-to-a", sourceId: "w-b", targetId: "w-a", kind: "message", count: 3, lastSeq: 9, label: "3" },
+    { id: "lead-to-a", sourceId: "lead-1", targetId: "w-a", kind: "contract", count: 1, lastSeq: 4, label: "1" },
+  ]);
+
+  function share(
+    fromAgentId: string,
+    toAgentId: string,
+    taskId: string,
+    claimIds: string[] = [`${taskId}-${fromAgentId}`, `${taskId}-${toAgentId}`],
+  ): SwarmCoParticipationEdge {
+    return { fromAgentId, toAgentId, taskId, claimIds };
+  }
+
+  it("keeps reporting lines, messages, and shared tasks in separate, filterable sources", () => {
+    const layout = layoutSwarmGraph(
+      [...nodes, { id: "stray", roleKind: "worker", parentId: "gone" }],
+      900,
+    );
+    const parent = buildSwarmGraphParentEdges(layout.nodes);
+    // A node whose parent is missing gets no made-up reporting line.
+    assert.deepEqual(parent.map((edge) => edge.id).sort(), [
+      "lead-1->helper-1:hierarchy",
+      "root->lead-1:hierarchy",
+      "root->w-a:hierarchy",
+      "root->w-b:hierarchy",
+    ]);
+
+    const coParticipation = buildSwarmGraphCoParticipationEdges([share("w-a", "w-b", "t1")]);
+    const sources = { parent, message: messages, coParticipation };
+    assert.deepEqual(SWARM_GRAPH_RELATIONS, ["parent", "message", "coParticipation"]);
+    for (const relation of SWARM_GRAPH_RELATIONS) {
+      const filtered = filterSwarmGraphEdgesByRelation(sources, relation);
+      assert.deepEqual(filtered, sources[relation]);
+      assert.ok(filtered.every((edge) => resolveSwarmGraphRelation(edge.kind!) === relation));
+    }
+    assert.deepEqual(filterSwarmGraphEdgesByRelation(sources, "all"), [
+      ...parent,
+      ...messages,
+      ...coParticipation,
+    ]);
+    for (const kind of ["peer_wake", "message", "dependency", "contract", "blocker"] as const) {
+      assert.equal(resolveSwarmGraphRelation(kind), "message");
+    }
+  });
+
+  it("merges the server's per-task edges into one undirected line per pair", () => {
+    const serverEdges = deepFreeze([
+      share("w-b", "w-a", "t2", ["c3", "c4"]),
+      share("w-a", "w-b", "t1", ["c1", "c2"]),
+      share("w-a", "w-b", "t1", ["c2", "c1"]),
+      share("w-a", "lead-1", "t1", ["c1", "c5"]),
+    ]);
+    const expected = [
+      {
+        id: "lead-1->w-a:co_participation",
+        sourceId: "lead-1",
+        targetId: "w-a",
+        kind: "co_participation",
+        count: 1,
+        sharedTaskIds: ["t1"],
+        claimIds: ["c1", "c5"],
+      },
+      {
+        id: "w-a->w-b:co_participation",
+        sourceId: "w-a",
+        targetId: "w-b",
+        kind: "co_participation",
+        count: 2,
+        sharedTaskIds: ["t1", "t2"],
+        claimIds: ["c1", "c2", "c3", "c4"],
+      },
+    ];
+    assert.deepEqual(buildSwarmGraphCoParticipationEdges(serverEdges), expected);
+    assert.deepEqual(buildSwarmGraphCoParticipationEdges([...serverEdges].reverse()), expected);
+    // Older servers don't send the field.
+    assert.deepEqual(buildSwarmGraphCoParticipationEdges(undefined), []);
+    assert.deepEqual(buildSwarmGraphCoParticipationEdges(null), []);
+  });
+
+  it("leaves message edges, badges, and upstream/downstream alone when shared tasks are added", () => {
+    const build = (edges: readonly SwarmGraphEdgeInput[]) =>
+      buildSwarmGraphModel({
+        nodes,
+        edges,
+        viewportWidth: 900,
+        focusNodeId: "w-a",
+        layout: { gapX: 140 }, // Room for a badge between neighbors.
+      });
+    const before = build(messages);
+    assert.equal(before.badges.length, 2);
+
+    // Even a labeled line that runs right beside a message edge must not push its badge away.
+    const shared = buildSwarmGraphCoParticipationEdges([
+      share("w-a", "w-b", "t1"),
+      share("w-a", "w-b", "t2"),
+      share("w-a", "helper-1", "t1"),
+    ]).map((edge) => ({ ...edge, label: `Shared tasks: ${edge.count}` }));
+    const after = build([...shared, ...messages]);
+
+    const isMessage = (edge: { readonly kind: string }) => edge.kind !== "co_participation";
+    const isMessageBadge = (badge: { readonly edgeId: string }) =>
+      messages.some((edge) => edge.id === badge.edgeId);
+    assert.equal(after.allEdges.length, messages.length + shared.length);
+    assert.equal(after.droppedEdgeCount, 0);
+    assert.deepEqual(after.allEdges.filter(isMessage), before.allEdges);
+    assert.deepEqual(after.visibleEdges.filter(isMessage), before.visibleEdges);
+    assert.deepEqual(after.badges.filter(isMessageBadge), before.badges);
+    // Focus can rank a shared-task line above a message, but its label still goes last.
+    assert.deepEqual(
+      placeSwarmEdgeBadges(
+        [...after.visibleEdges.filter((edge) => !isMessage(edge)), ...before.visibleEdges],
+        after.nodes,
+      ).badges.filter(isMessageBadge),
+      placeSwarmEdgeBadges(before.visibleEdges, before.nodes).badges,
+    );
+    for (const key of [
+      "upstreamNodeIds",
+      "downstreamNodeIds",
+      "incidentEdgeIds",
+      "transitiveUpstreamNodeIds",
+      "transitiveDownstreamNodeIds",
+    ] as const) {
+      assert.deepEqual(after.focus[key], before.focus[key], key);
+    }
+    assert.deepEqual(before.focus.coParticipantNodeIds, []);
+    assert.deepEqual(after.focus.coParticipantNodeIds, ["helper-1", "w-b"]);
+  });
+
+  it("draws shared-task lines without arrowheads, stepping aside for a single message edge", () => {
+    const layout = layoutSwarmGraph(nodes, 900);
+    const shared = buildSwarmGraphCoParticipationEdges([share("w-a", "w-b", "t1")]);
+    const reply: SwarmGraphEdgeInput = { id: "a-to-b", sourceId: "w-a", targetId: "w-b", kind: "message" };
+    const lanes = (edges: readonly SwarmGraphEdgeInput[]) =>
+      Object.fromEntries(
+        computeSwarmGraphEdges(layout, edges).edges.map((edge) => [edge.id, edge.geometry.lane]),
+      );
+    const sharedId = "w-a->w-b:co_participation";
+
+    assert.deepEqual(lanes(shared), { [sharedId]: "center" });
+    const beside = lanes([messages[0], ...shared]);
+    assert.equal(beside["b-to-a"], "center");
+    assert.notEqual(beside[sharedId], "center");
+    const besideEdges = computeSwarmGraphEdges(layout, [messages[0], ...shared]).edges;
+    assert.ok(besideEdges.every((edge) => !edge.bidirectional));
+    // Two opposite message edges already use both side lanes.
+    const between = lanes([messages[0], reply, ...shared]);
+    assert.equal(between[sharedId], "center");
+    assert.deepEqual([between["a-to-b"], between["b-to-a"]].sort(), ["negative", "positive"]);
+
+    const { geometry } = computeSwarmGraphEdges(layout, shared).edges[0];
+    const [a, b] = [layout.nodeById.get("w-a")!, layout.nodeById.get("w-b")!];
+    const gap = Math.abs(a.centerX - b.centerX) - a.width;
+    assert.deepEqual(geometry.arrowSegments, []);
+    assertApprox(geometry.shaft.width, gap, 1e-6, "the line reaches both nodes");
+  });
+
+  it("never spends the edge budget on shared tasks before messages", () => {
+    const shared = buildSwarmGraphCoParticipationEdges([
+      share("w-a", "w-b", "t1"),
+      share("w-a", "w-b", "t2"),
+      share("w-a", "w-b", "t3"),
+      share("w-a", "w-b", "t4"),
+    ]);
+    assert.equal(shared[0].count, 4);
+    for (const focusNodeId of [null, "w-a"]) {
+      const model = buildSwarmGraphModel({
+        nodes,
+        edges: [...shared, ...messages],
+        viewportWidth: 900,
+        focusNodeId,
+        budgetOverride: { maxVisibleEdges: 2 },
+      });
+      assert.deepEqual(model.visibleEdges.map((edge) => edge.id).sort(), ["b-to-a", "lead-to-a"]);
+      assert.deepEqual(model.hiddenEdges.map((edge) => edge.id), [shared[0].id]);
+    }
+  });
+
+  it("highlights the focused member's co-participants without following them further", () => {
+    const edges = [
+      { id: "shared-ab", sourceId: "a", targetId: "b", kind: "co_participation" },
+      { id: "shared-bc", sourceId: "b", targetId: "c", kind: "co_participation" },
+      { id: "message-db", sourceId: "d", targetId: "b", kind: "message" },
+      { id: "message-ae", sourceId: "a", targetId: "e", kind: "message" },
+      { id: "shared-ae", sourceId: "a", targetId: "e", kind: "co_participation" },
+    ] as const;
+    const members = ["a", "b", "c", "d", "e"].map((id) => ({ id }));
+    for (const mode of ["direct", "transitive"] as const) {
+      const focus = resolveGraphFocus(members, edges, "a", { mode });
+      assert.deepEqual(focus.upstreamNodeIds, []);
+      assert.deepEqual(focus.downstreamNodeIds, ["e"]);
+      assert.deepEqual(focus.incidentEdgeIds, ["message-ae"]);
+      assert.deepEqual(focus.coParticipantNodeIds, ["b", "e"]);
+      assert.deepEqual(focus.coParticipationEdgeIds, ["shared-ab", "shared-ae"]);
+      assert.deepEqual(focus.dimmedNodeIds, ["c", "d"]);
+      assert.equal(focus.nodeRoles.b, "co_participant");
+      // A message says more about the pair than a shared task does.
+      assert.equal(focus.nodeRoles.e, "downstream");
+      assert.equal(focus.edgeRoles["shared-ab"], "co_participation");
+      assert.equal(focus.edgeRoles["shared-bc"], "dimmed");
+      assert.equal(focus.edgeRoles["message-db"], "dimmed");
+    }
+  });
+});
+
+describe("swarm-graph-model: stable topology for the worker pool (v0.22.0)", () => {
+  const team = (taskIds: readonly (string | null)[]): readonly SwarmGraphNodeInput[] =>
+    deepFreeze([
+      { id: "root", agentId: "root", roleKind: "commander" as const },
+      ...taskIds.map((taskId, index) => ({
+        id: `worker-${index + 1}`,
+        agentId: `worker-${index + 1}`,
+        roleId: "backend",
+        roleKind: "worker" as const,
+        parentId: "root",
+        taskId,
+      })),
+    ]);
+  const positions = (nodes: readonly SwarmGraphNodeInput[]) =>
+    Object.fromEntries(layoutSwarmGraph(nodes, 900).nodes.map(({ id, x, y }) => [id, { x, y }]));
+
+  it("keeps pool workers in place while they switch tasks", () => {
+    const before = buildSwarmGraphTopology(team(["t1", "t2", "t3"]), { poolMode: true });
+    for (const taskIds of [["t3", "t1", "t2"], ["t9", null, "t2"], [null, null, null]]) {
+      const after = buildSwarmGraphTopology(team(taskIds), { poolMode: true });
+      assert.equal(after.key, before.key);
+      assert.deepEqual(positions(after.nodes), positions(before.nodes));
+    }
+  });
+
+  it("still lays out by task without the pool", () => {
+    const nodes = team(["t1", "t2", "t3"]);
+    const switched = team(["t3", "t1", "t2"]);
+    const topology = buildSwarmGraphTopology(nodes);
+    assert.equal(topology.nodes, nodes);
+    assert.notEqual(buildSwarmGraphTopology(switched).key, topology.key);
+    assert.notDeepEqual(positions(switched), positions(nodes));
+  });
+
+  it("changes the key for a new structure, but not for display data or input order", () => {
+    const nodes = team(["t1", "t2"]);
+    const [root, first, second] = nodes;
+    for (const poolMode of [true, false]) {
+      const keyOf = (input: readonly SwarmGraphNodeInput[]) =>
+        buildSwarmGraphTopology(input, { poolMode }).key;
+      const key = keyOf(nodes);
+      assert.equal(
+        keyOf([
+          { ...second, title: "Renamed", status: "blocked", isBlocked: true, badgeCount: 7 },
+          first,
+          { ...root, isActive: true },
+        ]),
+        key,
+      );
+      const restructured = {
+        added: [...nodes, { ...second, id: "worker-9", agentId: "worker-9" }],
+        removed: [root, first],
+        "new role": [root, first, { ...second, roleId: "qa" }],
+        "new role kind": [root, { ...first, roleKind: "lead" as const }, second],
+        "new parent": [root, first, { ...second, parentId: "worker-1" }],
+      };
+      for (const [change, input] of Object.entries(restructured)) {
+        assert.notEqual(keyOf(input), key, `${change}, poolMode ${poolMode}`);
+      }
+    }
   });
 });

@@ -7,6 +7,22 @@ import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
 import { boundedRead } from "./swarm-scope.ts";
 import type { SwarmRootRuntimeState } from "./swarm-store.ts";
+import type { SwarmWorkerDispatchJob, SwarmWorkerDispatchState } from "./swarm-worker-dispatch.ts";
+
+export const SWARM_LAUNCH_DIGEST_KEY = PLUGIN_ID + ".swarm-launch-config-digest";
+export class DispatchFailure extends Error {}
+
+export function digest(value: string) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+// Deterministic UUIDv8, with independent namespaces for the agent and first message.
+export function stableId(seed: string) {
+  const bytes = Buffer.from(digest(seed).slice(0, 32), "hex");
+  bytes[6] = (bytes[6] & 15) | 0x80;
+  bytes[8] = (bytes[8] & 63) | 0x80;
+  return bytes.toString("hex").replace(/^(.{8})(.{4})(.{4})(.{4})(.*)$/, "$1-$2-$3-$4-$5");
+}
 
 export const SWARM_DISPATCH_LEASES = Object.freeze({
   staged: 90_000, provisioning: 300_000, workspace_ready: 30_000,
@@ -56,6 +72,23 @@ export function currentSwarmDispatch(state: SwarmRootRuntimeState | null, expect
   return { state, job, task, ticket };
 }
 
+/** Match the exact durable lease and receipt. An idle worker can be reused
+ * after later task claims have advanced its workerVersion. */
+export function currentSwarmWorkerDispatch(state: SwarmWorkerDispatchState, job: SwarmWorkerDispatchJob) {
+  const { workerPool: pool, workerDispatchJobs } = state;
+  const worker = pool.workers.find(row => row.workerId === job.workerId);
+  const lease = pool.leases.find(row => row.leaseId === job.leaseId);
+  if (!matchesSwarmRunScope(pool, job) || !worker || !lease ||
+      !isDeepStrictEqual(job, workerDispatchJobs.find(row => row.workerId === job.workerId)) ||
+      !matchesSwarmRunScope(worker, job) || !matchesSwarmRunScope(lease, job) || lease.workerId !== job.workerId ||
+      worker.agentId !== job.preallocatedAgentId || lease.agentId !== worker.agentId ||
+      worker.parentAgentId !== job.parentAgentId || lease.parentAgentId !== worker.parentAgentId ||
+      worker.roleId !== job.roleId || lease.roleId !== worker.roleId || worker.provider !== job.provider ||
+      worker.model !== job.model || worker.workspaceId !== (job.targetWorkspaceId ?? job.callerWorkspaceId) ||
+      (job.phase !== "queued" && worker.workerVersion !== job.workerVersion)) return;
+  return { worker, lease };
+}
+
 // Queue and workspace reads must remain possible even if every write slot
 // represents a cold, uncertain operation. Hand slots directly to FIFO waiters.
 export const SWARM_RECEIPT_PROBES_PER_HOST = 4;
@@ -99,13 +132,16 @@ export async function withSwarmReceiptProbe<T>(
 }
 
 export const SWARM_WORKSPACE_RECEIPT_KEY = PLUGIN_ID + ".swarm-workspace-request";
-export function workspaceRequestDigest(job: SwarmDispatchJob) {
-  return createHash("sha256").update(job.workspaceIdempotencyKey).digest("hex");
+type WorkspaceRequest = Pick<SwarmDispatchJob, "serverId" | "parentAgentId" | "branchName" | "targetWorkspaceId" |
+  "workspaceIdempotencyKey" | "agentIdempotencyKey" | "completedWorkspaceId"> & { configDigest?: string | null };
+
+export function workspaceRequestDigest(job: Pick<WorkspaceRequest, "workspaceIdempotencyKey">) {
+  return digest(job.workspaceIdempotencyKey);
 }
 
 /** Only identify a completed checkout. A listing never authorizes a launch. */
 export async function probeSwarmWorkspace(
-  paseo: HostPaseoApi, job: SwarmDispatchJob, parentId: string, signal: AbortSignal, timeoutMs: number,
+  paseo: HostPaseoApi, job: WorkspaceRequest, parentId: string, signal: AbortSignal, timeoutMs: number,
 ) {
   if (!job.branchName || job.workspaceIdempotencyKey !== job.agentIdempotencyKey + ":workspace") return;
   try {
@@ -166,9 +202,30 @@ export type SwarmDispatchProbe =
   | { status: "missing" | "unknown" }
   | { status: "found"; handle: HostHandle; agent: SwarmSpawnedAgent; queued: boolean };
 
+type DispatchReceipt = Pick<SwarmDispatchJob, "serverId" | "parentAgentId" | "preallocatedAgentId" | "initialMessageId">;
+
+/** A consumed message may have left the queue before the transport reports a timeout.
+ * Only the canonical host page for this recipient can supply the missing receipt. */
+async function confirmedOnTimeline(handle: HostHandle, job: DispatchReceipt, signal: AbortSignal | undefined, timeoutMs: number) {
+  if (!handle.timeline?.refetch) return false;
+  const page = await withSwarmReceiptProbe(job.serverId, () => handle.timeline.refetch({
+    direction: "tail", projection: "canonical", limit: 100,
+  }), signal, timeoutMs);
+  if (page.agentId !== job.preallocatedAgentId || page.projection !== "canonical" || page.staleCursor || page.gap) return false;
+  return page.entries.some(({ item }) => {
+    if (item.type === "user_message") {
+      return (item.clientMessageId ?? item.messageId) === job.initialMessageId;
+    }
+    if (item.type !== "tool_call" || item.status !== "completed" || item.agentMessage?.event !== "message") return false;
+    const sender = item.agentMessage.sender;
+    return sender.id === job.parentAgentId && (!sender.serverId || sender.serverId === job.serverId) &&
+      (item.messageId ?? item.callId) === job.initialMessageId;
+  });
+}
+
 /** A missing queue item does not establish non-delivery: it may already have run. */
 export async function probeSwarmDispatch(
-  paseo: HostPaseoApi, job: SwarmDispatchJob, signal?: AbortSignal, timeoutMs: number = SWARM_DISPATCH_LEASES.probe,
+  paseo: HostPaseoApi, job: DispatchReceipt, signal?: AbortSignal, timeoutMs: number = SWARM_DISPATCH_LEASES.probe,
 ): Promise<SwarmDispatchProbe> {
   try {
     const handle = paseo.agents.ref(job.preallocatedAgentId);
@@ -176,9 +233,12 @@ export async function probeSwarmDispatch(
     const result = await withSwarmReceiptProbe(job.serverId, () => handle.refresh(), signal, timeoutMs);
     if (result === null) return { status: "missing" };
     if (result.agent?.id !== job.preallocatedAgentId) return { status: "unknown" };
-    const queue = await withSwarmReceiptProbe(job.serverId, () => handle.queue.list({ timeout: timeoutMs }), signal, timeoutMs);
-    if (!Array.isArray(queue.items)) return { status: "unknown" };
-    return { status: "found", agent: result.agent, handle, queued: queue.items.some(item => item.id === job.initialMessageId) };
+    const queue = await withSwarmReceiptProbe(job.serverId, () => handle.queue.list({ timeout: timeoutMs }), signal, timeoutMs)
+      .catch(() => null);
+    const queued = (Array.isArray(queue?.items) && queue.items.some(item => item.id === job.initialMessageId)) ||
+      await confirmedOnTimeline(handle, job, signal, timeoutMs).catch(() => false);
+    if (!queued && !Array.isArray(queue?.items)) return { status: "unknown" };
+    return { status: "found", agent: result.agent, handle, queued };
   } catch {
     return { status: "unknown" };
   }
@@ -191,7 +251,7 @@ export function swarmCreationRefusal(error: unknown): string | undefined {
   if (failure.outcomeUnknown || typeof failure.code !== "string") return;
   const code = failure.code.toUpperCase();
   if (["PERMISSION_DENIED", "INVALID_ARGUMENT", "PROVIDER_UNAVAILABLE", "MODE_CEILING_EXCEEDED",
-    "MODE_CEILING_UNVERIFIED", "MODE_REAPPROVAL_REQUIRED", "TOOL_DISABLED", "AGENT_CREATE_REJECTED",
+    "MODE_CEILING_UNVERIFIED", "LEAD_CEILING_EXCEEDED", "MODE_REAPPROVAL_REQUIRED", "TOOL_DISABLED", "AGENT_CREATE_REJECTED",
     "AGENT_CREATE_FAILED", "WORKSPACE_CREATE_UNAUTHORIZED", "BRANCH_CONFLICT", "BRANCH_ALREADY_EXISTS"].includes(code)) {
     return code;
   }

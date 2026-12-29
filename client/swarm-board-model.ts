@@ -1,7 +1,10 @@
 import type {
   SwarmDashboardMessageRoute,
   SwarmEvent,
+  SwarmPoolWorkerSummary,
   SwarmRoleKind,
+  SwarmTaskParticipantSummary,
+  WorkspaceSwarmFileClaimSummary,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
@@ -9,10 +12,12 @@ import {
   formatShortAgentIdTag,
   type SwarmAgentDisplayParts,
 } from "./swarm-dashboard-model.ts";
+import { buildSwarmTaskCardModel } from "./swarm-task-model.ts";
 
 /**
  * Pure, deterministic Board message indexing, search, filtering, reference
  * tokenization, `#N` jump resolution, and card presentation model for v0.20.0.
+ * Since v0.22.0 it also covers collaborators, file occupancy, and pool activity.
  *
  * Hard invariants:
  * - Zero React, DOM, timers, or user-input `RegExp` compilation.
@@ -21,6 +26,8 @@ import {
  *   or `eventSeq`).
  * - Redacted / private placeholder markers are NEVER indexed for search and
  *   NEVER surfaced as raw body text.
+ * - The server uses "claim" for both a held file and a seat in a task. Files count
+ *   toward `claimCount`, seats toward `participantCount` and `submittedCount`.
  */
 
 export const SWARM_BOARD_SEARCH_MAX_LENGTH = 128;
@@ -120,6 +127,8 @@ export interface BoardMessageFilter {
   readonly fromAgentId?: string | null;
   readonly toAgentId?: string | null;
   readonly participantAgentId?: string | null;
+  /** Keeps messages from or to any of these members, such as everyone sharing a task. */
+  readonly participantAgentIds?: readonly string[] | null;
   readonly taskId?: string | null;
   readonly scope?: BoardMessageScopeFilter | null;
   readonly focusMemberId?: string | null;
@@ -131,6 +140,7 @@ export type BoardMessageFilterKey =
   | "fromAgentId"
   | "toAgentId"
   | "participantAgentId"
+  | "participantAgentIds"
   | "taskId"
   | "scope"
   | "focusMemberId";
@@ -142,6 +152,7 @@ export const DEFAULT_BOARD_MESSAGE_FILTER: Readonly<BoardMessageFilter> =
     fromAgentId: null,
     toAgentId: null,
     participantAgentId: null,
+    participantAgentIds: null,
     taskId: null,
     scope: "all",
     focusMemberId: null,
@@ -260,10 +271,81 @@ export interface BoardMessagePresentation {
   readonly routeDegraded: boolean;
 }
 
+/** An option in the participant filter. */
+export interface BoardCollaborator extends BoardParticipantDisplay {
+  /** Collaborative tasks this member has, or had, a seat in. */
+  readonly taskIds: readonly string[];
+}
+
+/** The server's file claim plus its holder. One row per claim, workspace, and path. */
+export interface BoardFileOccupancy extends Readonly<WorkspaceSwarmFileClaimSummary> {
+  /** Unique within the list, so it can serve as a React key. */
+  readonly key: string;
+  readonly holder: BoardParticipantDisplay;
+}
+
+export interface BoardTaskCounts {
+  /** Files the task holds. Null when neither the task nor a claim list tells. */
+  readonly claimCount: number | null;
+  /** Seats taken in a collaborative task. Null for a single-worker task. */
+  readonly participantCount: number | null;
+  /** Seats already submitted. Null for a single-worker task. */
+  readonly submittedCount: number | null;
+}
+
+export type BoardActivityNote =
+  /** A pool worker added a task to the board. */
+  | {
+      readonly kind: "worker_post";
+      readonly worker: SwarmAgentDisplayParts;
+      readonly taskId: string;
+      /** The task is still waiting for approval. */
+      readonly awaitingApproval: boolean;
+    }
+  /** A worker's claim on a task changed status. */
+  | {
+      readonly kind: "claim";
+      readonly worker: SwarmAgentDisplayParts;
+      readonly taskId: string;
+      readonly status: SwarmTaskParticipantSummary["status"];
+    }
+  /** A worker submitted one task and claimed the next in the same commit. */
+  | {
+      readonly kind: "handoff";
+      readonly worker: SwarmAgentDisplayParts;
+      readonly fromTaskId: string;
+      readonly toTaskId: string;
+    }
+  | {
+      readonly kind: "worker_state";
+      readonly worker: SwarmAgentDisplayParts;
+      readonly state: SwarmPoolWorkerSummary["state"] | "removed";
+      readonly taskId: string | null;
+    }
+  /** Worker targets or the pool roster changed. The scheduler acts without an actor. */
+  | {
+      readonly kind: "pool";
+      readonly actor: SwarmAgentDisplayParts | null;
+    };
+
+export interface BoardActivityContext {
+  readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
+  readonly workerSummaries?: readonly SwarmPoolWorkerSummary[] | null;
+  readonly agentDisplayMap?: BoardAgentDisplayMap | null;
+}
+
 function normalizeOptionalId(value: string | null | undefined): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+/** An empty selection matches everything. */
+function matchesAnyMember(
+  selectedIds: readonly string[] | null | undefined,
+  memberIds: readonly (string | null | undefined)[],
+): boolean {
+  return !selectedIds?.length || selectedIds.some((id) => memberIds.includes(id));
 }
 
 export function isSwarmBoardPrivatePlaceholder(
@@ -903,6 +985,7 @@ export function hasActiveBoardMessageFilter(
   if (normalizeOptionalId(filter.fromAgentId)) return true;
   if (normalizeOptionalId(filter.toAgentId)) return true;
   if (normalizeOptionalId(filter.participantAgentId)) return true;
+  if (filter.participantAgentIds?.length) return true;
   if (normalizeOptionalId(filter.taskId)) return true;
   if (filter.scope && filter.scope !== "all") return true;
   if (normalizeOptionalId(filter.focusMemberId)) return true;
@@ -918,6 +1001,7 @@ export function filterBoardMessages(
   const fromAgentId = normalizeOptionalId(filter?.fromAgentId);
   const toAgentId = normalizeOptionalId(filter?.toAgentId);
   const participantAgentId = normalizeOptionalId(filter?.participantAgentId);
+  const participantAgentIds = filter?.participantAgentIds ?? [];
   const taskId = normalizeOptionalId(filter?.taskId);
   const scope = filter?.scope ?? "all";
   const focusMemberId = normalizeOptionalId(filter?.focusMemberId);
@@ -928,6 +1012,7 @@ export function filterBoardMessages(
     fromAgentId !== null ||
     toAgentId !== null ||
     participantAgentId !== null ||
+    participantAgentIds.length > 0 ||
     taskId !== null ||
     scope !== "all" ||
     focusMemberId !== null;
@@ -957,6 +1042,9 @@ export function filterBoardMessages(
       participantAgentId !== null &&
       !entry.participantAgentIds.includes(participantAgentId)
     ) {
+      continue;
+    }
+    if (!matchesAnyMember(participantAgentIds, entry.participantAgentIds)) {
       continue;
     }
     if (
@@ -1475,6 +1563,11 @@ export function resolveBoardJump(
     nextFilter = { ...nextFilter, participantAgentId: null };
   }
 
+  if (!matchesAnyMember(baseFilter.participantAgentIds, entry.participantAgentIds)) {
+    clearedFilterKeys.push("participantAgentIds");
+    nextFilter = { ...nextFilter, participantAgentIds: null };
+  }
+
   const taskId = normalizeOptionalId(baseFilter.taskId);
   if (
     taskId !== null &&
@@ -1607,4 +1700,248 @@ export function buildBoardMessagePresentation(
         : entry.message.body,
     routeDegraded: entry.routeDegraded,
   };
+}
+
+function compareText(a: string, b: string): number {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
+
+/**
+ * Lists everyone with a seat in a collaborative task, submitted seats included,
+ * as options for the participant filter. Sorted by role, then agent ID.
+ */
+export function listBoardCollaborators(
+  tasks: readonly WorkspaceSwarmTaskSummary[] | null | undefined,
+  agentDisplayMap?: BoardAgentDisplayMap | null,
+): readonly BoardCollaborator[] {
+  const members = new Map<string, { roleId: string; taskIds: Set<string> }>();
+  for (const task of tasks ?? []) {
+    if (task.claimMode !== "collaborative") continue;
+    for (const { agentId, roleId } of task.participants ?? []) {
+      const member = members.get(agentId) ?? { roleId, taskIds: new Set() };
+      member.taskIds.add(task.taskId);
+      members.set(agentId, member);
+    }
+  }
+  return [...members]
+    .map(([agentId, { roleId, taskIds }]) => ({
+      ...resolveBoardParticipantDisplay(agentId, roleId, agentDisplayMap),
+      taskIds: [...taskIds],
+    }))
+    .sort(
+      (a, b) =>
+        compareText(a.roleId ?? "", b.roleId ?? "") ||
+        compareText(a.agentId, b.agentId),
+    );
+}
+
+/**
+ * Groups file claims by claim ID, workspace, and path. Each isolated workspace has
+ * its own copy of a file, so the same path can be listed more than once.
+ */
+export function buildBoardFileOccupancy(
+  fileClaims: readonly WorkspaceSwarmFileClaimSummary[] | null | undefined,
+  agentDisplayMap?: BoardAgentDisplayMap | null,
+): readonly BoardFileOccupancy[] {
+  const rows = new Map<string, BoardFileOccupancy>();
+  for (const claim of fileClaims ?? []) {
+    const { claimId, taskId, ownerAgentId, ownerRoleId, workspaceId, path } = claim;
+    // Without the worker pool there is no claim ID, so the task and owner stand in for it.
+    const key = JSON.stringify([claimId ?? [taskId, ownerAgentId], workspaceId, path]);
+    const known = rows.get(key);
+    if (known && known.claimedAtMs >= claim.claimedAtMs) continue;
+    rows.set(key, {
+      ...claim,
+      key,
+      holder: resolveBoardParticipantDisplay(ownerAgentId, ownerRoleId, agentDisplayMap),
+    });
+  }
+  return [...rows.values()];
+}
+
+/** Counts the files a task holds separately from the seats taken in it. */
+export function buildBoardTaskCounts(
+  task: WorkspaceSwarmTaskSummary,
+  fileClaims?: readonly WorkspaceSwarmFileClaimSummary[] | null,
+): BoardTaskCounts {
+  const { collaboration } = buildSwarmTaskCardModel(task);
+  return {
+    claimCount:
+      task.claimCount ??
+      fileClaims?.filter((claim) => claim.taskId === task.taskId).length ??
+      null,
+    participantCount: collaboration?.participantCount ?? null,
+    submittedCount: collaboration?.submittedCount ?? null,
+  };
+}
+
+/** Applies the participant filter to held files. An empty selection keeps them all. */
+export function filterBoardFileOccupancy(
+  rows: readonly BoardFileOccupancy[],
+  participantAgentIds: readonly string[] | null | undefined,
+): readonly BoardFileOccupancy[] {
+  return rows.filter((row) => matchesAnyMember(participantAgentIds, [row.ownerAgentId]));
+}
+
+/** Applies the participant filter to activity. An empty selection keeps it all. */
+export function filterBoardActivity(
+  events: readonly SwarmEvent[],
+  participantAgentIds: readonly string[] | null | undefined,
+): readonly SwarmEvent[] {
+  return events.filter((event) =>
+    matchesAnyMember(participantAgentIds, [
+      event.actorAgentId,
+      event.ownerAgentId,
+      event.previousOwnerAgentId,
+      event.targetAgentId,
+    ]),
+  );
+}
+
+const CLAIM_STATUSES: Readonly<Record<SwarmTaskParticipantSummary["status"], true>> = {
+  claimed: true,
+  in_progress: true,
+  blocked: true,
+  submitted: true,
+  failed: true,
+  revoked: true,
+};
+
+const WORKER_STATES: Readonly<Record<SwarmPoolWorkerSummary["state"] | "removed", true>> = {
+  provisioning: true,
+  opening: true,
+  idle: true,
+  assigned: true,
+  working: true,
+  blocked: true,
+  paused: true,
+  retiring: true,
+  retired: true,
+  unknown: true,
+  removed: true,
+};
+
+/** Events carry these as free text, which can be redacted or come from a newer server. */
+function isKnown<Value extends string>(
+  known: Readonly<Record<Value, true>>,
+  value: string | undefined,
+): value is Value {
+  return value !== undefined && known[value as Value] === true;
+}
+
+interface BoardWorkerIdentity {
+  readonly agentId: string | null;
+  readonly roleId: string | null;
+}
+
+/** Finds pool workers by worker ID or agent ID. Later sources know more, so they win. */
+function indexBoardWorkers(
+  events: readonly SwarmEvent[],
+  context: BoardActivityContext | null | undefined,
+): ReadonlyMap<string, BoardWorkerIdentity> {
+  const workers = new Map<string, BoardWorkerIdentity>();
+  const add = (workerId: string, agentId: string | null, roleId: string | null) => {
+    workers.set(workerId, { agentId, roleId });
+    if (agentId) workers.set(agentId, { agentId, roleId });
+  };
+  // A removed worker is gone from the snapshot and only appears in its own events.
+  for (const { workerId, ownerAgentId } of events) {
+    if (workerId && ownerAgentId) add(workerId, ownerAgentId, null);
+  }
+  for (const task of context?.tasks ?? []) {
+    for (const seat of task.participants ?? []) add(seat.workerId, seat.agentId, seat.roleId);
+  }
+  for (const worker of context?.workerSummaries ?? []) {
+    add(worker.workerId, worker.agentId, worker.roleId);
+  }
+  return workers;
+}
+
+/**
+ * Explains worker pool events, keyed by event `seq`. An event without a note, such as
+ * any from before v0.22.0, renders as it did. Pass the unfiltered list, because a
+ * handoff is recognized from two events.
+ */
+export function buildBoardActivityNotes(
+  events: readonly SwarmEvent[] | null | undefined,
+  context?: BoardActivityContext | null,
+): ReadonlyMap<number, BoardActivityNote> {
+  const allEvents = events ?? [];
+  const workers = indexBoardWorkers(allEvents, context);
+  const awaitingTaskIds = new Set(
+    (context?.tasks ?? [])
+      .filter((task) => task.pendingReason === "waiting_approval")
+      .map((task) => task.taskId),
+  );
+  // One commit has one revision, and a worker submits at most one task in it.
+  const commitKey = ({ revision, workerId }: SwarmEvent) =>
+    JSON.stringify([revision, workerId]);
+  const submittedTaskIds = new Map<string, string>();
+  for (const event of allEvents) {
+    const { kind, summary, taskId, workerId } = event;
+    if (kind === "participant_changed" && summary === "submitted" && taskId && workerId) {
+      submittedTaskIds.set(commitKey(event), taskId);
+    }
+  }
+
+  function describe(id: string, roleId?: string | null): SwarmAgentDisplayParts {
+    const { label, disambiguator, fullLabel } = resolveBoardParticipantDisplay(
+      id,
+      roleId,
+      context?.agentDisplayMap,
+    );
+    return { label, disambiguator, fullLabel };
+  }
+
+  function describeWorker({ workerId = "", ownerAgentId }: SwarmEvent) {
+    const known = workers.get(workerId) ?? workers.get(ownerAgentId ?? "");
+    // A worker exists before its agent does, so its own ID is the last resort.
+    return describe(ownerAgentId ?? known?.agentId ?? workerId, known?.roleId);
+  }
+
+  function explain(event: SwarmEvent): BoardActivityNote | null {
+    const { taskId, actorAgentId, actorRoleId, summary } = event;
+    switch (event.kind) {
+      case "task_created":
+        if (!taskId || !actorAgentId || !workers.has(actorAgentId)) return null;
+        return {
+          kind: "worker_post",
+          worker: describe(actorAgentId, actorRoleId),
+          taskId,
+          awaitingApproval: awaitingTaskIds.has(taskId),
+        };
+      case "participant_changed": {
+        if (!taskId || !isKnown(CLAIM_STATUSES, summary)) return null;
+        const worker = describeWorker(event);
+        const fromTaskId =
+          summary === "claimed" ? submittedTaskIds.get(commitKey(event)) : undefined;
+        return fromTaskId && fromTaskId !== taskId
+          ? { kind: "handoff", worker, fromTaskId, toTaskId: taskId }
+          : { kind: "claim", worker, taskId, status: summary };
+      }
+      case "worker_changed":
+        if (!isKnown(WORKER_STATES, summary)) return null;
+        return {
+          kind: "worker_state",
+          worker: describeWorker(event),
+          state: summary,
+          taskId: taskId ?? null,
+        };
+      case "pool_changed":
+        return {
+          kind: "pool",
+          actor: actorAgentId ? describe(actorAgentId, actorRoleId) : null,
+        };
+      default:
+        return null;
+    }
+  }
+
+  const notes = new Map<number, BoardActivityNote>();
+  for (const event of allEvents) {
+    const note = explain(event);
+    if (note) notes.set(event.seq, note);
+  }
+  return notes;
 }

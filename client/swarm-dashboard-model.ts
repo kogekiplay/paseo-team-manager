@@ -3,6 +3,8 @@ import type {
   SwarmChangesOutput,
   SwarmDashboardMessageRoute,
   SwarmDashboardProjectionV1,
+  SwarmPoolDetailOutput,
+  SwarmPoolProjection,
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmContractSummary,
@@ -1325,6 +1327,189 @@ export function buildSwarmBriefDecisionInput(params: {
   };
 }
 
+/**
+ * Creates the ID of one worker pool write. Retrying with the same ID never
+ * applies the write twice, so keep it until the write has a receipt. The random
+ * part keeps two devices that write in the same millisecond apart.
+ */
+export function createSwarmPoolOperationId(): string {
+  const time = Date.now().toString(16).padStart(12, "0");
+  const random = Math.floor(Math.random() * 0x1_0000_0000)
+    .toString(16)
+    .padStart(8, "0");
+  return `pool-${time}-${random}`;
+}
+
+const SWARM_POOL_FIELDS: readonly (keyof SwarmPoolProjection)[] = [
+  "poolProjectionVersion",
+  "poolVersion",
+  "desiredByRole",
+  "workerSummaries",
+  "queueSummary",
+  "coParticipationEdges",
+];
+
+/**
+ * Reads the pool projection from a board or dashboard. Returns null unless every
+ * required field is there, as for a run without a pool or a server before v0.22.
+ */
+export function readSwarmPoolProjection(
+  source: Partial<SwarmPoolProjection> | null | undefined,
+): SwarmPoolProjection | null {
+  if (!source) return null;
+  const {
+    poolProjectionVersion,
+    poolVersion,
+    desiredByRole,
+    workerSummaries,
+    queueSummary,
+    coParticipationEdges,
+  } = source;
+  if (
+    poolProjectionVersion === undefined ||
+    poolVersion === undefined ||
+    !desiredByRole ||
+    !workerSummaries ||
+    !queueSummary
+  ) {
+    return null;
+  }
+  return {
+    poolProjectionVersion,
+    poolVersion,
+    desiredByRole,
+    workerSummaries,
+    queueSummary,
+    ...(coParticipationEdges && { coParticipationEdges }),
+  };
+}
+
+/**
+ * Merges newer pool fields of the same run into the board.
+ *
+ * - A complete projection replaces the old one, including edges it leaves out.
+ * - A partial one changes only the fields it carries.
+ * - One with an older `poolVersion` is ignored. An equal version still applies,
+ *   because a worker can change state without a new pool version.
+ *
+ * Returns `board` itself when there is nothing to merge, so a board from a
+ * server without the pool keeps exactly its v0.21 fields.
+ */
+export function mergeSwarmPoolIntoBoard(
+  board: WorkspaceSwarmBoardSummary,
+  incoming: Partial<SwarmPoolProjection> | null | undefined,
+): WorkspaceSwarmBoardSummary {
+  if (
+    !incoming ||
+    SWARM_POOL_FIELDS.every((field) => incoming[field] === undefined)
+  ) {
+    return board;
+  }
+  if (
+    incoming.poolVersion !== undefined &&
+    board.poolVersion !== undefined &&
+    incoming.poolVersion < board.poolVersion
+  ) {
+    return board;
+  }
+  const isComplete = readSwarmPoolProjection(incoming) !== null;
+  return {
+    ...board,
+    poolProjectionVersion:
+      incoming.poolProjectionVersion ?? board.poolProjectionVersion,
+    poolVersion: incoming.poolVersion ?? board.poolVersion,
+    desiredByRole: incoming.desiredByRole ?? board.desiredByRole,
+    workerSummaries: incoming.workerSummaries ?? board.workerSummaries,
+    queueSummary: incoming.queueSummary ?? board.queueSummary,
+    coParticipationEdges:
+      incoming.coParticipationEdges ??
+      (isComplete ? undefined : board.coParticipationEdges),
+  };
+}
+
+/** Headline numbers of a run with a worker pool. */
+export interface SwarmPoolMetrics {
+  readonly totalTasks: number;
+  readonly doneTasks: number;
+  readonly blockedTasks: number;
+  /**
+   * Every task nobody has claimed, including those that cannot be claimed yet.
+   * `queueSummary` splits them by reason.
+   */
+  readonly pendingTasks: number;
+  /** Target headcount over all roles. */
+  readonly desiredWorkers: number;
+  /** Workers that hold a task: `assigned` or `working`. */
+  readonly workingWorkers: number;
+  readonly idleWorkers: number;
+  /** Proposals waiting for a decision. They also count as pending tasks. */
+  readonly pendingProposals: number;
+}
+
+/**
+ * Returns null without a pool, so the view can keep its v0.21 header. Workers in
+ * other states, such as starting, blocked or retiring, count as neither working
+ * nor idle.
+ */
+export function buildSwarmPoolMetrics(
+  board: Pick<WorkspaceSwarmBoardSummary, "counts"> | null | undefined,
+  pool: SwarmPoolProjection | null | undefined,
+): SwarmPoolMetrics | null {
+  if (!pool) return null;
+  let workingWorkers = 0;
+  let idleWorkers = 0;
+  for (const { state } of pool.workerSummaries) {
+    if (state === "assigned" || state === "working") workingWorkers += 1;
+    else if (state === "idle") idleWorkers += 1;
+  }
+  const counts = board?.counts;
+  return {
+    totalTasks: counts?.total ?? 0,
+    doneTasks: counts?.done ?? 0,
+    blockedTasks: counts?.blocked ?? 0,
+    pendingTasks: counts?.pending ?? 0,
+    desiredWorkers: Object.values(pool.desiredByRole).reduce(
+      (sum, count) => sum + count,
+      0,
+    ),
+    workingWorkers,
+    idleWorkers,
+    pendingProposals: pool.queueSummary.pendingProposals,
+  };
+}
+
+interface SwarmPoolDetailTarget {
+  readonly taskId: string;
+  readonly includeLateProposals: boolean;
+}
+
+/**
+ * Loading state of the open collaboration detail: who took part in one task and
+ * what each of them submitted. Only one detail is open at a time, so compare
+ * `taskId` before showing it. `detail` keeps the last loaded content during a
+ * reload and after a failed one.
+ */
+export type SwarmPoolDetailState =
+  | { readonly status: "idle" }
+  | (SwarmPoolDetailTarget & {
+      readonly status: "loading";
+      readonly detail: SwarmPoolDetailOutput | null;
+    })
+  | (SwarmPoolDetailTarget & {
+      readonly status: "ready";
+      readonly detail: SwarmPoolDetailOutput;
+    })
+  | (SwarmPoolDetailTarget & {
+      readonly status: "error";
+      readonly detail: SwarmPoolDetailOutput | null;
+      /** Why the server refused, or null when the request itself failed. */
+      readonly code: string | null;
+      /** What went wrong with the request, or null when the server refused. */
+      readonly error: string | null;
+    });
+
+export const IDLE_SWARM_POOL_DETAIL: SwarmPoolDetailState = { status: "idle" };
+
 export type SwarmUpdateDecision = "ignore" | "incremental" | "full_refresh";
 
 function hasSameCursorBoardDrift(
@@ -1475,6 +1660,8 @@ function getMaxEventSeq(events: readonly { readonly seq: number }[]): number {
  * When `delta.hasMore` is `true`, advances `board.eventSeq` only to the consumed
  * page cursor (`delta.nextAfterSeq` / last event in page) rather than jumping
  * to the journal head `delta.eventSeq`.
+ *
+ * Pool fields follow `mergeSwarmPoolIntoBoard`.
  */
 export function applySwarmChangesToBoard(
   currentBoard: WorkspaceSwarmBoardSummary | null,
@@ -1565,7 +1752,7 @@ export function applySwarmChangesToBoard(
     );
   }
 
-  return {
+  const nextBoard = {
     ...currentBoard,
     status: nextStatus,
     revision: Math.max(currentBoard.revision, delta.revision),
@@ -1594,6 +1781,7 @@ export function applySwarmChangesToBoard(
       ? { agentTitles: mergedAgentTitles }
       : {}),
   } as WorkspaceSwarmBoardSummary;
+  return mergeSwarmPoolIntoBoard(nextBoard, delta);
 }
 
 function deriveRunStatusFromDelta(
@@ -1887,9 +2075,9 @@ export function replaceSwarmAgentTitles(
 }
 
 /**
- * Collects every agent ID currently referenced by the committed board or
- * retained event stream so authoritative full-reload pruning never drops titles
- * still needed by loaded historical events.
+ * Collects every agent ID currently referenced by the committed board (including
+ * its worker pool) or retained event stream so authoritative full-reload pruning
+ * never drops titles still needed by loaded historical events.
  */
 export function collectReferencedSwarmAgentIds(
   board: WorkspaceSwarmBoardSummary | null | undefined,
@@ -1903,6 +2091,9 @@ export function collectReferencedSwarmAgentIds(
   if (board) {
     for (const task of board.tasks) {
       add(task.ownerAgentId);
+      for (const participant of task.participants ?? []) {
+        add(participant.agentId);
+      }
     }
     for (const claim of board.fileClaims ?? []) {
       add(claim.ownerAgentId);
@@ -1910,6 +2101,9 @@ export function collectReferencedSwarmAgentIds(
     for (const msg of board.recentMessages) {
       add(msg.fromAgentId);
       add(msg.toAgentId);
+    }
+    for (const worker of board.workerSummaries ?? []) {
+      add(worker.agentId);
     }
   }
   for (const ev of events) {
@@ -2195,6 +2389,17 @@ function buildRawSwarmDashboardAgentLabelMap(
       register(other.agentId, other.roleId);
     }
     register(dashboard.rootCommanderId, null);
+  }
+  if (board) {
+    // Pool workers can be missing above, for instance when the directory is truncated.
+    for (const worker of board.workerSummaries ?? []) {
+      register(worker.agentId, worker.roleId);
+    }
+    for (const task of board.tasks) {
+      for (const participant of task.participants ?? []) {
+        register(participant.agentId, participant.roleId);
+      }
+    }
   }
   for (const ev of events) {
     register(ev.actorAgentId, ev.actorRoleId);

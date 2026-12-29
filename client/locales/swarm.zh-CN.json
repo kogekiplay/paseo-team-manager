@@ -185,7 +185,10 @@
       "binding_reverted": "绑定回滚",
       "run_status_changed": "运行状态",
       "task_updated": "任务更新",
-      "reservation_released": "释放槽位"
+      "reservation_released": "释放槽位",
+      "worker_changed": "工人变更",
+      "participant_changed": "参与者变更",
+      "pool_changed": "工人池变更"
     }
   },
   "collaboration": {
@@ -295,7 +298,45 @@
     "outOfWindowOpenActivityAction": "在活动记录中查看（#{{seq}}）",
     "outOfWindowNoActivityNote": "此消息已超出当前显示范围，且未在已加载的活动记录中找到。",
     "jumpToMessageHint": "跳转到消息 #{{revision}}",
-    "resultCountSummary": "显示 {{shown}} / {{total}} 条消息"
+    "resultCountSummary": "显示 {{shown}} / {{total}} 条消息",
+    "filterParticipantLabel": "参与者",
+    "filterParticipantAll": "全部参与者",
+    "participantsTitle": "参与者（{{count}}）",
+    "seatLabel": "席位 {{seat}}",
+    "openSeat": "空席位",
+    "workerPostedBadge": "工人投递",
+    "workerProposedBadge": "工人提议",
+    "workerPostedBy": "由 {{worker}} 投递",
+    "claimEvent": {
+      "claimed": "{{worker}} 认领 {{taskId}}",
+      "in_progress": "{{worker}} 开始执行 {{taskId}}",
+      "blocked": "{{worker}} 在 {{taskId}} 受阻",
+      "submitted": "{{worker}} 提交 {{taskId}}",
+      "failed": "{{worker}} 未能完成 {{taskId}}",
+      "revoked": "{{worker}} 退出 {{taskId}}"
+    },
+    "claimHandoff": "{{worker}} 完成 {{fromTaskId}}，接手 {{toTaskId}}",
+    "fileClaimRef": "认领 {{claimId}}",
+    "fileClaimHeldBy": "{{worker}} 占用中",
+    "sendBack": {
+      "seatAction": "退回此席位",
+      "taskAction": "退回整项任务",
+      "seatHint": "仅此席位重做，其他提交保留。",
+      "taskHint": "所有席位重新开始。",
+      "feedbackPlaceholder": "需要修改的内容",
+      "sentToast": "已退回修改。"
+    },
+    "settle": {
+      "title": "汇聚结算",
+      "hint": "所选提交将汇总为最终结果，未完成的席位会关闭。",
+      "selected": "已选 {{selected}} · 至少 {{quorum}}",
+      "summaryPlaceholder": "概述最终结果",
+      "autoNotice": "提交人数达标后自动结算。",
+      "settledBadge": "已结算",
+      "settledToast": "结算完成。",
+      "lateTitle": "迟到结果（{{count}}）",
+      "lateHint": "席位关闭后才提交，仅供参考。"
+    }
   },
   "members": {
     "officialSectionTitle": "本轮成员（{{count}}）",
@@ -334,10 +375,61 @@
     "otherAgentsUsesCapacityBadge": "占用并发额度",
     "otherAgentsViewAllAction": "查看全部 {{count}} 人",
     "otherAgentsEmpty": "当前指挥下暂无其他活跃子智能体。",
-    "otherAgentsTruncatedNote": "当前展示 {{shown}} / {{total}} 个板外子智能体。"
+    "otherAgentsTruncatedNote": "当前展示 {{shown}} / {{total}} 个板外子智能体。",
+    "workerPool": {
+      "title": "工人池",
+      "headcount": "工人 {{actual}}/{{target}}",
+      "target": "目标 {{count}}",
+      "working": "工作中 {{count}}",
+      "idle": "空闲 {{count}}",
+      "starting": "启动中 {{count}}",
+      "blocked": "阻塞 {{count}}",
+      "paused": "暂停 {{count}}",
+      "retiring": "退役中 {{count}}",
+      "completed": "已完成 {{count}} 单",
+      "currentTask": "当前任务 {{taskId}}",
+      "noTask": "暂无任务",
+      "idleFor": "已空闲 {{duration}}",
+      "lastActive": "最近活跃 {{time}}",
+      "pauseReason": "暂停原因：{{reason}}",
+      "retireRequested": "完成后退役",
+      "historyTitle": "历史记录",
+      "historyEmpty": "暂无历史记录。",
+      "emptyTitle": "暂无工人",
+      "emptyBody": "设置各角色的目标人数后，工人会自动加入。"
+    },
+    "scale": {
+      "title": "调整工人",
+      "hint": "设置各角色的目标人数。",
+      "increaseA11y": "增加一名 {{role}} 工人",
+      "decreaseA11y": "减少一名 {{role}} 工人",
+      "change": "{{role}}：{{from}} → {{to}}",
+      "upNotice": "目标增加 {{count}}，有空位时启动新工人。",
+      "downNotice": "目标减少 {{count}}，进行中的任务不受影响，多出的工人空闲一段时间后退役。",
+      "unchanged": "人数未变化",
+      "confirmAction": "确认调整",
+      "submittingAction": "调整中...",
+      "appliedToast": "工人目标已更新。"
+    }
   },
   "overview": {
-    "viewTaskMessages": "查看任务消息"
+    "viewTaskMessages": "查看任务消息",
+    "taskPoolTitle": "任务池",
+    "taskPoolEmpty": "暂无待领取任务。",
+    "queue": {
+      "ready": "可领取 {{count}}",
+      "waitingDependency": "等待依赖 {{count}}",
+      "waitingResource": "等待写锁 {{count}}",
+      "waitingRoleCapacity": "角色不足 {{count}}",
+      "waitingApproval": "待审批 {{count}}",
+      "pendingProposals": "待审批提议 {{count}}"
+    },
+    "priorityBadge": "优先级 {{priority}}",
+    "participantCount": "参与者 {{count}}/{{max}}",
+    "submittedProgress": "已提交 {{submitted}}/{{total}}",
+    "quorumProgress": "已提交 {{submitted}} · 法定人数 {{quorum}}",
+    "quorumReached": "已达法定人数",
+    "progressA11y": "{{total}} 名参与者中 {{submitted}} 名已提交，需 {{quorum}} 名"
   },
   "graph": {
     "title": "协作关系图",
@@ -365,6 +457,159 @@
     "detailOpenSessionAction": "打开会话",
     "detailViewMessagesAction": "查看消息",
     "detailLocateTaskAction": "定位任务",
-    "viewInMembers": "在成员页查看"
+    "viewInMembers": "在成员页查看",
+    "filterRelationLabel": "关系",
+    "relation": {
+      "all": "全部",
+      "parent": "父子关系",
+      "message": "消息互动",
+      "coParticipation": "共同参与"
+    },
+    "relationEmpty": "暂无此类关系。",
+    "coParticipationEdge": "共同参与 {{count}} 项任务",
+    "detailSharedTasksLabel": "共同任务（{{count}}）"
+  },
+  "pool": {
+    "workerState": {
+      "provisioning": "准备中",
+      "opening": "启动中",
+      "idle": "空闲",
+      "assigned": "已接单",
+      "working": "工作中",
+      "blocked": "已阻塞",
+      "paused": "已暂停",
+      "retiring": "退役中",
+      "retired": "已退役",
+      "unknown": "状态未知",
+      "removed": "已移除"
+    },
+    "participantStatus": {
+      "claimed": "已领取",
+      "in_progress": "进行中",
+      "blocked": "已阻塞",
+      "submitted": "已提交",
+      "failed": "失败",
+      "revoked": "已关闭"
+    },
+    "pendingReason": {
+      "ready": "可领取",
+      "waiting_dependency": "等待依赖",
+      "waiting_resource": "等待写锁",
+      "waiting_role_capacity": "角色不足",
+      "waiting_approval": "待审批"
+    },
+    "pendingReasonHint": {
+      "ready": "对应角色的空闲工人可立即领取。",
+      "waiting_dependency": "前置任务完成后即可领取。",
+      "waiting_resource": "相同文件正被其他任务占用。",
+      "waiting_role_capacity": "该角色暂无空闲工人，可调整人数。",
+      "waiting_approval": "提议通过后才能领取。"
+    },
+    "approvalState": {
+      "approved": "已通过",
+      "proposed": "待审批",
+      "rejected": "已驳回"
+    },
+    "claimMode": {
+      "exclusive": "单人领取",
+      "collaborative": "多人协作"
+    },
+    "settlement": {
+      "all": "全员提交",
+      "quorum": "达到法定人数",
+      "review": "人工验收"
+    },
+    "action": {
+      "enqueue": "追加任务",
+      "scale_pool": "调整工人",
+      "reprioritize": "调整优先级",
+      "cancel_task": "取消任务",
+      "split_task": "拆分任务",
+      "settle_task": "汇聚结算",
+      "send_back": "退回",
+      "approve_task": "通过",
+      "reject_task": "驳回",
+      "approve_authorization": "批准授权",
+      "reject_authorization": "拒绝授权"
+    },
+    "result": {
+      "applied": "已生效",
+      "proposed": "已转为提议，待指挥审批",
+      "rejected": "操作被拒绝"
+    },
+    "rejectedReason": "操作被拒绝：{{reason}}",
+    "requestFailed": "操作失败：{{error}}",
+    "submittingAction": "提交中...",
+    "dismissAction": "返回",
+    "notice": {
+      "legacyHost": "当前宿主版本较旧，改动不会直接生效，将作为提议交由指挥审批。",
+      "readOnly": "当前会话仅可查看，不能修改。",
+      "unavailable": "本轮未启用工人池。",
+      "draining": "本轮正在收尾，不能再调整任务和工人。"
+    },
+    "confirm": {
+      "cancelTask": "取消 {{taskId}}？依赖它的任务也会失败。",
+      "rejectTask": "驳回此提议？依赖它的任务也会失败。",
+      "splitTask": "各部分完成后，由原任务汇总结果。",
+      "reprioritize": "仅影响尚未领取的部分。"
+    },
+    "enqueueForm": {
+      "title": "追加任务",
+      "hint": "对应角色的空闲工人会自动领取。",
+      "titleLabel": "标题",
+      "titlePlaceholder": "要做什么",
+      "goalLabel": "目标",
+      "goalPlaceholder": "预期结果和边界",
+      "roleLabel": "角色",
+      "priorityLabel": "优先级",
+      "priorityHint": "0 至 9，数字越大越优先。",
+      "claimModeLabel": "领取方式",
+      "participantsLabel": "参与人数",
+      "settlementLabel": "结算方式",
+      "quorumLabel": "法定人数",
+      "collaborativeHint": "参与者只读，或各用独立工作树。",
+      "dependsOnLabel": "前置任务",
+      "writePathsLabel": "写入路径",
+      "addRowAction": "再加一项",
+      "removeRowAction": "移除此项",
+      "batchLimitHint": "每次最多 {{max}} 项",
+      "incompleteError": "请填写每项任务的标题、目标和角色。",
+      "submitAction": "加入任务池",
+      "submittingAction": "追加中...",
+      "addedToast": "已追加 {{count}} 项任务"
+    },
+    "approval": {
+      "title": "待审批（{{count}}）",
+      "empty": "暂无待审批项。",
+      "proposedBy": "由 {{worker}} 提议",
+      "sourceTask": "来自任务 {{taskId}}",
+      "reasonPlaceholder": "原因（可选）",
+      "approvedToast": "已通过，任务已进入任务池。",
+      "rejectedToast": "提议已驳回。",
+      "authorizationTitle": "授权申请",
+      "authorizationApprovedToast": "已批准授权。",
+      "authorizationRejectedToast": "已拒绝授权。"
+    },
+    "error": {
+      "VERSION_CONFLICT": "看板已有更新，请核对后重试。",
+      "RUN_DRAINING": "本轮正在收尾，无法修改。",
+      "TASK_NOT_FOUND": "任务池中没有此任务。",
+      "CLAIM_NOT_FOUND": "该认领已结束。",
+      "TASK_LIMIT_EXCEEDED": "任务数已达上限。",
+      "UNAUTHORIZED": "没有权限执行此操作。",
+      "INVALID_TRANSITION": "任务当前状态不支持此操作。",
+      "INVALID_REQUEST": "信息不完整或有误。",
+      "UNMET_DEPENDENCY": "前置任务或契约复核尚未完成。",
+      "REVIEW_NOT_ALLOWED": "当前不能审批、退回或结算。",
+      "REVIEW_ALREADY_INTEGRATED": "结果已验收或合并，不能退回。",
+      "DEPENDENT_ALREADY_STARTED": "后续任务已开始，不能退回。",
+      "ACTIVE_HELPERS": "仍有助手在处理此任务。",
+      "BRIEF_CONFIRMATION_REQUIRED": "请先确认执行简报。",
+      "BRIEF_SCOPE_VIOLATION": "写入路径超出简报范围。",
+      "SENSITIVE_CONTENT_REJECTED": "内容包含敏感信息，请删除后重试。",
+      "VERIFICATION_REQUIRED": "宿主暂时无法核验，请稍后重试。",
+      "PAYLOAD_TOO_LARGE": "内容过长，请精简后重试。",
+      "unknown": "未知错误：{{code}}"
+    }
   }
 }

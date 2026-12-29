@@ -30,9 +30,11 @@ import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
   getProviderCatalogRpc,
+  getSwarmBoardDetailRpc,
   getWorkspaceTeamStateRpc,
   setSessionTeamModeRpc,
   setSessionTitleManagementRpc,
+  SWARM_POOL_PROJECTION_VERSION,
   type ArchiveStaleSubagentsOutput,
   type ProviderCatalogOutput,
   type ResolvedMemberSummary,
@@ -155,9 +157,11 @@ import {
   readFreshTeamSettings,
   useTeamSettingsStore,
 } from "./settings-store.ts";
+import { readSwarmPoolProjection } from "./swarm-dashboard-model.ts";
 import {
   createSwarmUpdateCoalescerLifecycle,
   resolveScopedEffectiveSwarmBoard,
+  selectFresherSwarmBoard,
   shouldAcceptSwarmDetailBoardUpdate,
   shouldClearSwarmDetailCache,
   SWARM_UPDATE_DEBOUNCE_MS,
@@ -368,6 +372,7 @@ function TeamPanelView({
     };
   }, []);
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
+  const fetchSwarmBoardDetail = useRpc(getSwarmBoardDetailRpc);
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const setSessionTeamMode = useRpc(setSessionTeamModeRpc);
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
@@ -420,6 +425,16 @@ function TeamPanelView({
     scopeKey: "",
     board: null,
   });
+  // The newest board that came with a worker pool. `acceptedSwarmDetail` is dropped
+  // once the workspace state catches up, but the workspace state never has the pool.
+  const [swarmPoolSource, setSwarmPoolSource] = useState<{
+    readonly scopeKey: Str;
+    readonly board: WorkspaceSwarmBoardSummary | null;
+  }>({
+    scopeKey: "",
+    board: null,
+  });
+  const requestedSwarmPoolKeyRef = useRef<NullableStr>(null);
   const [panelCatalogState, setPanelCatalogState] = useState<
     ScopedCatalogState<ProviderCatalogOutput>
   >(() => ({
@@ -1230,28 +1245,112 @@ function TeamPanelView({
     acceptedSwarmDetail.board,
   ]);
 
+  const canAcceptSwarmDetail = useCallback(
+    (scopeKey: Str, nextBoard: WorkspaceSwarmBoardSummary | null): Bool =>
+      shouldAcceptSwarmDetailBoardUpdate({
+        expectedScopeKey: currentSwarmDetailScopeKeyRef.current,
+        incomingScopeKey: scopeKey,
+        incomingBoard: nextBoard,
+        currentParentBoard: latestParentSwarmBoardRef.current,
+        clearedRunMarker: clearedSwarmRunMarkerRef.current,
+      }),
+    [],
+  );
+
+  const keepSwarmPoolSource = useCallback(
+    (scopeKey: Str, nextBoard: WorkspaceSwarmBoardSummary) => {
+      if (!readSwarmPoolProjection(nextBoard)) return;
+      setSwarmPoolSource((prev) => ({
+        scopeKey,
+        // Responses can arrive out of order.
+        board:
+          prev.scopeKey === scopeKey && prev.board?.runId === nextBoard.runId
+            ? selectFresherSwarmBoard(nextBoard, prev.board)
+            : nextBoard,
+      }));
+    },
+    [],
+  );
+
   const handleSwarmDetailBoardChange = useCallback(
     (scopeKey: Str, nextBoard: WorkspaceSwarmBoardSummary | null) => {
-      const expectedScope = currentSwarmDetailScopeKeyRef.current;
-      if (
-        !shouldAcceptSwarmDetailBoardUpdate({
-          expectedScopeKey: expectedScope,
-          incomingScopeKey: scopeKey,
-          incomingBoard: nextBoard,
-          currentParentBoard: latestParentSwarmBoardRef.current,
-          clearedRunMarker: clearedSwarmRunMarkerRef.current,
-        })
-      ) {
-        return;
-      }
+      if (!canAcceptSwarmDetail(scopeKey, nextBoard)) return;
       setAcceptedSwarmDetail((prev) =>
         prev.scopeKey === scopeKey && prev.board === nextBoard
           ? prev
           : { scopeKey, board: nextBoard },
       );
+      if (nextBoard) keepSwarmPoolSource(scopeKey, nextBoard);
     },
-    [],
+    [canAcceptSwarmDetail, keepSwarmPoolSource],
   );
+
+  const swarmPoolVersion =
+    scopedState?.poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION
+      ? SWARM_POOL_PROJECTION_VERSION
+      : null;
+
+  // The workspace state only says whether the host has worker pools. The pool itself
+  // comes with the board detail, so read that each time the board moves on. Every
+  // change of a worker or of the pool target moves the board's `eventSeq`.
+  useEffect(() => {
+    const board = scopedState?.swarmBoard;
+    if (
+      swarmPoolVersion === null ||
+      !panelVisible ||
+      !swarmRootCommanderId ||
+      !board
+    ) {
+      return;
+    }
+    const scopeKey = swarmDetailScopeKey;
+    const poolKey = [
+      scopeKey,
+      board.runId,
+      board.generation,
+      board.revision,
+      board.eventSeq ?? 0,
+    ].join(":");
+    if (requestedSwarmPoolKeyRef.current === poolKey) return;
+    requestedSwarmPoolKeyRef.current = poolKey;
+    // Keeps the last pool. The next refresh of the workspace state asks again.
+    const allowRetry = () => {
+      if (requestedSwarmPoolKeyRef.current === poolKey) {
+        requestedSwarmPoolKeyRef.current = null;
+      }
+    };
+    void fetchSwarmBoardDetail({
+      workspaceId: scopedSwarmWorkspaceId,
+      rootCommanderId: swarmRootCommanderId,
+      poolProjectionVersion: swarmPoolVersion,
+    }).then(({ board: detailBoard }) => {
+      if (detailBoard && canAcceptSwarmDetail(scopeKey, detailBoard)) {
+        keepSwarmPoolSource(scopeKey, detailBoard);
+      } else {
+        allowRetry();
+      }
+    }, allowRetry);
+  }, [
+    canAcceptSwarmDetail,
+    fetchSwarmBoardDetail,
+    keepSwarmPoolSource,
+    panelVisible,
+    scopedState?.swarmBoard,
+    scopedSwarmWorkspaceId,
+    swarmDetailScopeKey,
+    swarmPoolVersion,
+    swarmRootCommanderId,
+  ]);
+
+  const swarmPool = useMemo(() => {
+    const { scopeKey, board } = swarmPoolSource;
+    const isCurrentRun =
+      scopeKey === swarmDetailScopeKey &&
+      board?.runId === effectiveSwarmBoard?.runId &&
+      board?.generation === effectiveSwarmBoard?.generation;
+    return isCurrentRun ? readSwarmPoolProjection(board) : null;
+  }, [effectiveSwarmBoard, swarmDetailScopeKey, swarmPoolSource]);
+
   useEffect(() => {
     const plan = planSwarmCountdownSchedule({
       active: shouldRunSwarmTimer,
@@ -4926,6 +5025,8 @@ function TeamPanelView({
             maxDepth={swarmBanner.maxDepth}
             agents={scopedState.agents}
             board={scopedState.swarmBoard ?? null}
+            pool={swarmPool}
+            poolProjectionVersion={swarmPoolVersion}
             boardVersionToken={swarmBoardVersionToken}
             panelVisible={panelVisible}
             authoritativeCapacityView={unifiedSwarmCapacityView}

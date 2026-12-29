@@ -6,18 +6,31 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import { defineTranslations, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import type {
-  SwarmDashboardGraph,
-  SwarmDashboardMember,
-  SwarmDashboardOtherAgent,
-  SwarmDashboardProjectionV1,
-  WorkspaceSwarmBoardSummary,
-  WorkspaceSwarmMessageSummary,
-  WorkspaceSwarmTaskSummary,
+import {
+  SwarmPoolProjectionSchema,
+  swarmPoolMutateInputSchema,
+  WorkspaceSwarmTaskSummarySchema,
+  type SwarmDashboardGraph,
+  type SwarmDashboardMember,
+  type SwarmDashboardOtherAgent,
+  type SwarmDashboardProjectionV1,
+  type SwarmPoolMutateInput,
+  type SwarmPoolProjection,
+  type SwarmPoolWorkerSummary,
+  type SwarmTaskParticipantSummary,
+  type WorkspaceSwarmBoardSummary,
+  type WorkspaceSwarmMessageSummary,
+  type WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
-import { buildSwarmDashboardAgentDisplayPartsMap } from "../swarm-dashboard-model.ts";
+import * as memberConcurrencyModule from "../../shared/member-concurrency.ts";
+import * as sharedSettingsModule from "../../shared/settings.ts";
+import * as swarmModeModule from "../../shared/swarm-mode.ts";
+import * as settingsLayoutModelModule from "../settings-layout-model.ts";
+import * as swarmBoardModelModule from "../swarm-board-model.ts";
+import * as swarmDashboardModelModule from "../swarm-dashboard-model.ts";
 import * as swarmMembersModelModule from "../swarm-members-model.ts";
 import type * as SwarmMembersModule from "../swarm-members.tsx";
+import type * as SwarmModeCardModule from "../swarm-mode-card.tsx";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
@@ -29,18 +42,20 @@ const TEST_FILE_PATH = path.join(
   "swarm-members.test.ts",
 );
 const LOCALES_DIR = path.join(REPO_ROOT, "client", "locales");
-const swarmEn = JSON.parse(
-  fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
-) as Record<string, unknown>;
-const swarmZhCN = JSON.parse(
-  fs.readFileSync(path.join(LOCALES_DIR, "swarm.zh-CN.json"), "utf8"),
-) as Record<string, unknown>;
-const swarmMessages = defineTranslations({
-  resources: {
-    en: swarmEn as Record<string, never>,
-    "zh-CN": swarmZhCN as Record<string, never>,
-  },
-});
+const { buildSwarmDashboardAgentDisplayPartsMap } = swarmDashboardModelModule;
+
+/** Loads one translation bundle from its two locale files. */
+function loadMessages(enFile: string, zhFile: string) {
+  const read = (file: string) =>
+    JSON.parse(
+      fs.readFileSync(path.join(LOCALES_DIR, file), "utf8"),
+    ) as Record<string, never>;
+  return defineTranslations({
+    resources: { en: read(enFile), "zh-CN": read(zhFile) },
+  });
+}
+
+const swarmMessages = loadMessages("swarm.en.json", "swarm.zh-CN.json");
 
 type PluginTheme = PluginSurfaceProps["theme"];
 
@@ -52,306 +67,278 @@ interface VirtualNode {
 
 type VirtualChild = VirtualNode | string | number;
 
-function flattenChildren(raw: unknown): VirtualChild[] {
-  const out: VirtualChild[] = [];
-  const visit = (value: unknown) => {
-    if (
-      value === null ||
-      value === undefined ||
-      typeof value === "boolean"
-    ) {
-      return;
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        visit(item);
-      }
-      return;
-    }
-    if (typeof value === "string" || typeof value === "number") {
-      out.push(value);
-      return;
-    }
-    if (typeof value === "object") {
-      out.push(value as VirtualNode);
-    }
-  };
-  visit(raw);
-  return out;
+/** What JSX compiles to. `renderElement` turns it into virtual nodes. */
+interface VirtualElement {
+  readonly type: unknown;
+  readonly props: Record<string, unknown>;
+  readonly key: string | undefined;
 }
 
-function createVirtualElement(
-  type: unknown,
-  rawProps: Record<string, unknown> | null | undefined,
-  ...restChildren: unknown[]
-): VirtualNode | null {
-  const props = rawProps ? { ...rawProps } : {};
-  const combinedChildren =
-    restChildren.length > 0
-      ? restChildren
-      : props.children !== undefined
-        ? [props.children]
-        : [];
-  if (typeof type === "function") {
-    const rendered = (type as (p: Record<string, unknown>) => unknown)({
-      ...props,
-      children:
-        combinedChildren.length === 1
-          ? combinedChildren[0]
-          : combinedChildren.length > 1
-            ? combinedChildren
-            : undefined,
-    });
-    if (rendered === null || rendered === undefined || typeof rendered === "boolean") {
-      return null;
-    }
-    return rendered as VirtualNode;
-  }
-  const { children: _ignored, ...cleanProps } = props;
-  return {
-    type: String(type),
-    props: cleanProps,
-    children: flattenChildren(combinedChildren),
-  };
-}
+type Component = (props: Record<string, unknown>) => unknown;
+
+const FRAGMENT = Symbol("Fragment");
 
 let activeLocale: "en" | "zh-CN" = "en";
 
-interface HookHarnessState {
-  slots: unknown[];
-  cursor: number;
-  pendingEffects: Array<() => void>;
+interface MountedRoot {
+  /** Hook slots of each mounted component, by its path of keys and positions. */
+  readonly slotsByPath: Map<string, unknown[]>;
+  readonly pendingEffects: Array<() => void>;
+  dirty: boolean;
 }
 
-interface LoadedSwarmMembersModule {
-  mod: typeof SwarmMembersModule;
-  flushEffects: () => void;
-  resetStatelessHooks: () => void;
-  setActiveHookState: (state: HookHarnessState) => void;
-}
+/** The component that is rendering now, for the hooks below. */
+let active: { readonly root: MountedRoot; readonly slots: unknown[]; cursor: number };
 
-function loadSwarmMembersModule(): LoadedSwarmMembersModule {
-  const src = fs.readFileSync(COMPONENT_PATH, "utf8");
-  const transpiled = ts.transpileModule(src, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  });
+/**
+ * Renders the whole tree. As in React, a component keeps its hooks for as long
+ * as its type and its key, or without a key its position, stay the same.
+ */
+function renderElement(root: MountedRoot, element: VirtualElement): VirtualNode | null {
+  const livePaths = new Set<string>();
 
-  const jsxFactory = (
-    type: unknown,
-    props: Record<string, unknown> | null,
-  ) => createVirtualElement(type, props);
-
-  const mockReactJsxRuntime = {
-    jsx: jsxFactory,
-    jsxs: jsxFactory,
-    Fragment: "Fragment",
-  };
-
-  let activeHookState: HookHarnessState = {
-    slots: [],
-    cursor: 0,
-    pendingEffects: [],
-  };
-
-  function depsChanged(
-    prev: readonly unknown[] | undefined,
-    next: readonly unknown[] | undefined,
-  ): boolean {
-    if (!prev || !next || prev.length !== next.length) return true;
-    for (let i = 0; i < prev.length; i += 1) {
-      if (!Object.is(prev[i], next[i])) return true;
+  const visit = (value: unknown, parentPath: string): VirtualChild[] => {
+    if (value === null || value === undefined || typeof value === "boolean") return [];
+    if (typeof value === "string" || typeof value === "number") return [value];
+    if (Array.isArray(value)) {
+      return value.flatMap((item: VirtualElement | null | undefined, index) =>
+        visit(item, item?.key === undefined ? `${parentPath}/${index}` : parentPath),
+      );
     }
-    return false;
-  }
-
-  const mockReact = {
-    useMemo: <T,>(factory: () => T, deps?: readonly unknown[]) => {
-      const idx = activeHookState.cursor++;
-      const entry = activeHookState.slots[idx] as
-        | { value: T; deps?: readonly unknown[] }
-        | undefined;
-      if (!entry || depsChanged(entry.deps, deps)) {
-        const value = factory();
-        activeHookState.slots[idx] = { value, deps };
-        return value;
-      }
-      return entry.value;
-    },
-    useCallback: <T extends (...args: never[]) => unknown>(
-      fn: T,
-      deps?: readonly unknown[],
-    ) => {
-      const idx = activeHookState.cursor++;
-      const entry = activeHookState.slots[idx] as
-        | { value: T; deps?: readonly unknown[] }
-        | undefined;
-      if (!entry || depsChanged(entry.deps, deps)) {
-        activeHookState.slots[idx] = { value: fn, deps };
-        return fn;
-      }
-      return entry.value;
-    },
-    useRef: <T,>(initialValue: T) => {
-      const idx = activeHookState.cursor++;
-      if (!(idx in activeHookState.slots)) {
-        activeHookState.slots[idx] = { current: initialValue };
-      }
-      return activeHookState.slots[idx] as { current: T };
-    },
-    useEffect: (effect: () => void | (() => void), deps?: readonly unknown[]) => {
-      const idx = activeHookState.cursor++;
-      const entry = activeHookState.slots[idx] as
-        | { deps?: readonly unknown[]; cleanup?: void | (() => void) }
-        | undefined;
-      if (!entry || depsChanged(entry.deps, deps)) {
-        activeHookState.slots[idx] = { deps, cleanup: entry?.cleanup };
-        activeHookState.pendingEffects.push(() => {
-          if (typeof entry?.cleanup === "function") {
-            entry.cleanup();
-          }
-          const nextCleanup = effect();
-          activeHookState.slots[idx] = { deps, cleanup: nextCleanup };
-        });
-      }
-    },
-    createElement: createVirtualElement,
-    Fragment: "Fragment",
-  };
-
-  function flushEffects() {
-    while (activeHookState.pendingEffects.length > 0) {
-      const batch = activeHookState.pendingEffects.splice(0);
-      for (const run of batch) {
-        run();
-      }
+    const { type, props, key } = value as VirtualElement;
+    const name = typeof type === "function" ? type.name : String(type);
+    const path = `${parentPath}/${name}${key === undefined ? "" : `:${key}`}`;
+    if (type === FRAGMENT) return visit(props.children, path);
+    if (typeof type === "function") {
+      livePaths.add(path);
+      const slots = root.slotsByPath.get(path) ?? [];
+      root.slotsByPath.set(path, slots);
+      active = { root, slots, cursor: 0 };
+      return visit((type as Component)(props), path);
     }
+    const { children, ...ownProps } = props;
+    return [{ type: name, props: ownProps, children: visit(children, path) }];
+  };
+
+  const [node = null] = visit(element, "");
+  for (const path of root.slotsByPath.keys()) {
+    if (!livePaths.has(path)) root.slotsByPath.delete(path);
   }
-
-  function resetStatelessHooks() {
-    activeHookState = { slots: [], cursor: 0, pendingEffects: [] };
-  }
-
-  function setActiveHookState(state: HookHarnessState) {
-    activeHookState = state;
-  }
-
-  const mockReactNative = {
-    View: "View",
-    Text: "Text",
-    Pressable: "Pressable",
-    StyleSheet: {
-      create: <T extends Record<string, unknown>>(styles: T): T => styles,
-    },
-  };
-
-  const mockPluginClient = {
-    useTranslation: (resource: typeof swarmMessages) => {
-      const runtime = new PluginTranslationRuntime({
-        getLocale: () => activeLocale,
-        subscribe: () => () => {},
-      });
-      const t = (key: string, params?: Record<string, string | number>) =>
-        (
-          runtime.t as (
-            m: typeof swarmMessages,
-            k: string,
-            opts?: Record<string, string | number>,
-          ) => string
-        )(resource, key, params);
-      return { t, locale: activeLocale };
-    },
-  };
-
-  const mockPluginUi = {
-    Icon: "Icon",
-  };
-
-  const customRequire = (specifier: string): unknown => {
-    if (specifier === "react/jsx-runtime") return mockReactJsxRuntime;
-    if (specifier === "react") return mockReact;
-    if (specifier === "react-native") return mockReactNative;
-    if (specifier === "@getpaseo/plugin/client") return mockPluginClient;
-    if (specifier === "@getpaseo/plugin/client/ui") return mockPluginUi;
-    if (specifier === "./swarm-members-model.ts") return swarmMembersModelModule;
-    if (specifier === "./swarm-translations.ts") return { swarmMessages };
-    throw new Error(`Unexpected module require in test shim: ${specifier}`);
-  };
-
-  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
-  const runner = new Function("require", "module", "exports", transpiled.outputText);
-  runner(customRequire, moduleObj, moduleObj.exports);
-  return {
-    mod: moduleObj.exports as unknown as typeof SwarmMembersModule,
-    flushEffects,
-    resetStatelessHooks,
-    setActiveHookState,
-  };
+  return node as VirtualNode | null;
 }
 
-const {
-  mod: { SwarmMembersView, SwarmOtherAgentsSummaryCard },
-  flushEffects,
-  resetStatelessHooks,
-  setActiveHookState,
-} = loadSwarmMembersModule();
-
-function renderView(
-  props: SwarmMembersModule.SwarmMembersViewProps,
-  locale: "en" | "zh-CN" = "en",
-): VirtualNode | null {
-  activeLocale = locale;
-  resetStatelessHooks();
-  const tree = SwarmMembersView(props) as unknown as VirtualNode | null;
-  flushEffects();
-  return tree;
+function depsChanged(
+  prev: readonly unknown[] | undefined,
+  next: readonly unknown[] | undefined,
+): boolean {
+  if (!prev || !next || prev.length !== next.length) return true;
+  return prev.some((value, index) => !Object.is(value, next[index]));
 }
 
-function mountMembersView(
-  initialProps: SwarmMembersModule.SwarmMembersViewProps,
+/** Returns this hook's slot, created on the first render of the component. */
+function useSlot<T>(create: () => T): T {
+  const { slots } = active;
+  const index = active.cursor++;
+  if (!(index in slots)) slots[index] = create();
+  return slots[index] as T;
+}
+
+const mockReact = {
+  useState<T>(initial: T | (() => T)) {
+    const { root } = active;
+    const slot = useSlot(() => ({
+      value: typeof initial === "function" ? (initial as () => T)() : initial,
+    }));
+    const setValue = (next: T | ((prev: T) => T)) => {
+      const value =
+        typeof next === "function" ? (next as (prev: T) => T)(slot.value) : next;
+      if (Object.is(value, slot.value)) return;
+      slot.value = value;
+      root.dirty = true;
+    };
+    return [slot.value, setValue] as const;
+  },
+  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
+    const slot = useSlot(() => ({
+      value: undefined as T,
+      deps: undefined as readonly unknown[] | undefined,
+    }));
+    if (depsChanged(slot.deps, deps)) {
+      slot.value = factory();
+      slot.deps = deps;
+    }
+    return slot.value;
+  },
+  useCallback<T>(fn: T, deps?: readonly unknown[]): T {
+    return mockReact.useMemo(() => fn, deps);
+  },
+  useRef<T>(initial: T): { current: T } {
+    return useSlot(() => ({ current: initial }));
+  },
+  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+    const { root } = active;
+    const slot = useSlot(() => ({
+      deps: undefined as readonly unknown[] | undefined,
+      cleanup: undefined as void | (() => void),
+    }));
+    if (!depsChanged(slot.deps, deps)) return;
+    slot.deps = deps;
+    root.pendingEffects.push(() => {
+      slot.cleanup?.();
+      slot.cleanup = effect();
+    });
+  },
+};
+
+function mountComponent<Props extends object>(
+  component: (props: Props) => unknown,
+  initialProps: Props,
   locale: "en" | "zh-CN" = "en",
 ) {
-  const hookState = {
-    slots: [] as unknown[],
-    cursor: 0,
-    pendingEffects: [] as Array<() => void>,
+  const root: MountedRoot = {
+    slotsByPath: new Map(),
+    pendingEffects: [],
+    dirty: false,
   };
   let currentProps = { ...initialProps };
   let tree: VirtualNode | null = null;
 
   const render = () => {
     activeLocale = locale;
-    setActiveHookState(hookState);
-    hookState.cursor = 0;
-    tree = SwarmMembersView(currentProps) as unknown as VirtualNode | null;
-    flushEffects();
+    let passes = 0;
+    do {
+      assert.ok(++passes < 20, "The component keeps updating its own state");
+      root.dirty = false;
+      tree = renderElement(root, {
+        type: component,
+        props: currentProps as Record<string, unknown>,
+        key: undefined,
+      });
+      for (const run of root.pendingEffects.splice(0)) run();
+    } while (root.dirty);
     return tree;
   };
 
   render();
   return {
+    /** The current tree, including what event handlers have changed. */
     get tree() {
-      return tree;
+      return root.dirty ? render() : tree;
     },
-    rerender(next: Partial<SwarmMembersModule.SwarmMembersViewProps>) {
+    rerender(next: Partial<Props>) {
       currentProps = { ...currentProps, ...next };
       return render();
     },
   };
 }
 
+function loadClientModule<Module>(
+  fileName: string,
+  modules: Readonly<Record<string, unknown>>,
+): Module {
+  const source = fs.readFileSync(path.join(REPO_ROOT, "client", fileName), "utf8");
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  });
+  const jsx = (
+    type: unknown,
+    props: Record<string, unknown>,
+    key?: string,
+  ): VirtualElement => ({ type, props, key });
+  const available: Readonly<Record<string, unknown>> = {
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: FRAGMENT },
+    react: mockReact,
+    "react-native": {
+      View: "View",
+      Text: "Text",
+      Pressable: "Pressable",
+      StyleSheet: {
+        hairlineWidth: 1,
+        create: <T extends Record<string, unknown>>(styles: T): T => styles,
+      },
+    },
+    "@getpaseo/plugin/client": {
+      useTranslation: (resource: typeof swarmMessages) => {
+        const runtime = new PluginTranslationRuntime({
+          getLocale: () => activeLocale,
+          subscribe: () => () => {},
+        });
+        const t = (key: string, params?: Record<string, string | number>) =>
+          (
+            runtime.t as (
+              m: typeof swarmMessages,
+              k: string,
+              opts?: Record<string, string | number>,
+            ) => string
+          )(resource, key, params);
+        return { t, locale: activeLocale };
+      },
+    },
+    "./swarm-dashboard-model.ts": swarmDashboardModelModule,
+    "./swarm-translations.ts": { swarmMessages },
+    ...modules,
+  };
+  const customRequire = (specifier: string): unknown => {
+    if (specifier in available) return available[specifier];
+    throw new Error(`Unexpected module require in test shim: ${specifier}`);
+  };
+
+  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
+  const runner = new Function("require", "module", "exports", transpiled.outputText);
+  runner(customRequire, moduleObj, moduleObj.exports);
+  return moduleObj.exports as Module;
+}
+
+const { SwarmModeCard } = loadClientModule<typeof SwarmModeCardModule>(
+  "swarm-mode-card.tsx",
+  {
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon",
+      SettingsCard: "SettingsCard",
+      SettingsSwitch: "SettingsSwitch",
+      TextInput: "TextInput",
+    },
+    "../shared/settings.ts": sharedSettingsModule,
+    "../shared/swarm-mode.ts": swarmModeModule,
+    "./messages.ts": { messages: loadMessages("en.json", "zh-CN.json") },
+    "./model-spec-pills.tsx": {
+      getSwarmBadgePalette: () => ({ bg: "#f0f", border: "#f0f", text: "#f0f" }),
+    },
+    "./settings-layout-model.ts": settingsLayoutModelModule,
+  },
+);
+const { SwarmMembersView, SwarmOtherAgentsSummaryCard } = loadClientModule<
+  typeof SwarmMembersModule
+>("swarm-members.tsx", {
+  "@getpaseo/plugin/client/ui": { Icon: "Icon" },
+  "../shared/member-concurrency.ts": memberConcurrencyModule,
+  "./swarm-board-model.ts": swarmBoardModelModule,
+  "./swarm-members-model.ts": swarmMembersModelModule,
+});
+
+function mountMembersView(
+  initialProps: SwarmMembersModule.SwarmMembersViewProps,
+  locale: "en" | "zh-CN" = "en",
+) {
+  return mountComponent(SwarmMembersView, initialProps, locale);
+}
+
+function renderView(
+  props: SwarmMembersModule.SwarmMembersViewProps,
+  locale: "en" | "zh-CN" = "en",
+): VirtualNode | null {
+  return mountMembersView(props, locale).tree;
+}
+
 function renderSummaryCard(
   props: SwarmMembersModule.SwarmOtherAgentsSummaryCardProps,
   locale: "en" | "zh-CN" = "en",
 ): VirtualNode | null {
-  activeLocale = locale;
-  resetStatelessHooks();
-  const tree = SwarmOtherAgentsSummaryCard(props) as unknown as VirtualNode | null;
-  flushEffects();
-  return tree;
+  return mountComponent(SwarmOtherAgentsSummaryCard, props, locale).tree;
 }
 
 function findNodes(
@@ -568,6 +555,87 @@ function makeBoard(
       recommendedAction: "none",
     },
     ...overrides,
+  };
+}
+
+/** Presses a button the way a user would, so a disabled one fails the test. */
+function press(
+  mounted: { readonly tree: VirtualNode | null },
+  testID: string,
+): void {
+  const node = findByTestId(mounted.tree, testID);
+  assert.ok(node, `Missing ${testID}`);
+  assert.ok(!node.props.disabled, `${testID} is disabled`);
+  (node.props.onPress as () => void)();
+}
+
+function textOf(root: VirtualNode | null, testID: string): string {
+  const node = findByTestId(root, testID);
+  assert.ok(node, `Missing ${testID}`);
+  return collectText(node);
+}
+
+function isDisabled(root: VirtualNode | null, testID: string): boolean {
+  const node = findByTestId(root, testID);
+  assert.ok(node, `Missing ${testID}`);
+  return node.props.disabled === true;
+}
+
+function makeWorker(
+  workerId: string,
+  overrides: Partial<SwarmPoolWorkerSummary> = {},
+): SwarmPoolWorkerSummary {
+  return {
+    workerId,
+    agentId: `agent-${workerId}`,
+    roleId: "backend",
+    provider: "codex",
+    workspaceId: "ws-main",
+    state: "idle",
+    currentClaimId: null,
+    currentTaskId: null,
+    completedCount: 0,
+    lastActiveAtMs: 1_700_000_000_000,
+    idleSinceMs: null,
+    retireRequested: false,
+    ...overrides,
+  };
+}
+
+/** Goes through the wire schema, so each test uses a pool that a server can send. */
+function makePool(
+  overrides: Partial<SwarmPoolProjection> = {},
+): SwarmPoolProjection {
+  return SwarmPoolProjectionSchema.parse({
+    poolProjectionVersion: 1,
+    poolVersion: 7,
+    desiredByRole: { backend: 2 },
+    workerSummaries: [],
+    queueSummary: {
+      ready: 0,
+      waitingDependency: 0,
+      waitingResource: 0,
+      waitingRoleCapacity: 0,
+      waitingApproval: 0,
+      pendingProposals: 0,
+    },
+    ...overrides,
+  });
+}
+
+function makeSeat(
+  taskId: string,
+  workerId: string,
+  status: SwarmTaskParticipantSummary["status"],
+  updatedAtMs = 1_700_000_000_000,
+): SwarmTaskParticipantSummary {
+  return {
+    claimId: `claim-${taskId}`,
+    workerId,
+    agentId: `agent-${workerId}`,
+    roleId: "backend",
+    status,
+    updatedAtMs,
   };
 }
 
@@ -1426,6 +1494,674 @@ describe("SwarmOtherAgentsSummaryCard Overview preview behavior", () => {
     });
     assert.deepEqual(externalScrollOffsets, []);
     assert.deepEqual(handledSeqs, []);
+  });
+});
+
+describe("SwarmMembersView worker pool (v0.22.0)", () => {
+  const poolView: SwarmMembersModule.SwarmMembersViewProps = {
+    board: makeBoard(),
+    dashboard: makeDashboard({
+      members: [
+        makeMember({
+          agentId: "cmd-root",
+          roleId: "commander",
+          roleKind: "commander",
+          parentAgentId: null,
+        }),
+      ],
+    }),
+    currentWorkspaceId: "ws-main",
+    theme: makeTheme("dark"),
+  };
+
+  it("sums up each role above the members and leaves out rare counts at zero", () => {
+    const workerSummaries = [
+      makeWorker("be-1", {
+        state: "working",
+        currentClaimId: "claim-t-1",
+        currentTaskId: "t-1",
+      }),
+      makeWorker("be-2", { state: "assigned" }),
+      makeWorker("be-3", { state: "idle" }),
+      // A retired worker has given its slot back.
+      makeWorker("be-4", { state: "retired", retireRequested: true }),
+      ...(
+        ["provisioning", "opening", "blocked", "paused", "retiring", "unknown"] as const
+      ).map((state) => makeWorker(`fe-${state}`, { roleId: "frontend", state })),
+    ];
+    const props = {
+      ...poolView,
+      pool: makePool({
+        desiredByRole: { backend: 3, frontend: 4 },
+        workerSummaries,
+      }),
+    };
+
+    const zh = renderView(props, "zh-CN");
+    assert.equal(textOf(zh, "swarm-pool-headcount"), "工人 9/7");
+    assert.equal(
+      textOf(zh, "swarm-pool-role-backend"),
+      "backend 目标 3 工作中 2 空闲 1 启动中 0",
+    );
+    assert.equal(
+      textOf(zh, "swarm-pool-role-frontend"),
+      "frontend 目标 4 工作中 0 空闲 0 启动中 2 阻塞 1 暂停 1 退役中 1 状态未知 1",
+    );
+    assert.deepEqual(
+      zh?.children.map((child) => (child as VirtualNode).props.testID),
+      [
+        "swarm-pool-card",
+        "swarm-members-official-section",
+        "swarm-members-other-section",
+      ],
+    );
+
+    const en = renderView(props, "en");
+    assert.equal(textOf(en, "swarm-pool-headcount"), "Workers 9/7");
+    assert.equal(
+      textOf(en, "swarm-pool-role-backend"),
+      "backend Target 3 Working 2 Idle 1 Starting 0",
+    );
+  });
+
+  it("sends only the changed roles, guarded by the pool version, to the run on screen", () => {
+    const sent: SwarmPoolMutateInput[] = [];
+    const mounted = mountMembersView(
+      {
+        ...poolView,
+        board: makeBoard({ runId: "run-old", generation: 1, revision: 40 }),
+        pool: makePool({ desiredByRole: { backend: 2, frontend: 1, qa: 1 } }),
+        runId: "run-22",
+        generation: 5,
+        onScalePool: (input) => {
+          sent.push(input);
+        },
+      },
+      "zh-CN",
+    );
+
+    press(mounted, "swarm-pool-increase-backend");
+    press(mounted, "swarm-pool-increase-backend");
+    press(mounted, "swarm-pool-decrease-frontend");
+    assert.equal(textOf(mounted.tree, "swarm-pool-next-target-backend"), "4");
+    assert.equal(
+      textOf(mounted.tree, "swarm-pool-scale-summary"),
+      "backend：2 → 4 · frontend：1 → 0 " +
+        "目标增加 2，有空位时启动新工人。 " +
+        "目标减少 1，进行中的任务不受影响，多出的工人空闲一段时间后退役。",
+    );
+    // The counts still show the target in effect.
+    assert.match(textOf(mounted.tree, "swarm-pool-role-backend"), /目标 2/);
+
+    press(mounted, "swarm-pool-scale-confirm");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].operationId, /^pool-/);
+    assert.deepEqual(sent[0], {
+      workspaceId: "ws-main",
+      rootCommanderId: "cmd-root",
+      runId: "run-22",
+      generation: 5,
+      operationId: sent[0].operationId,
+      expectedVersion: 7,
+      action: "scale_pool",
+      pool: [
+        { roleId: "backend", count: 4 },
+        { roleId: "frontend", count: 0 },
+      ],
+    });
+    assert.deepEqual(swarmPoolMutateInputSchema.parse(sent[0]), sent[0]);
+
+    // Half a run is no run: both parts then come from the board. The unsent edits belonged to run-22.
+    mounted.rerender({ generation: null });
+    assert.equal(isDisabled(mounted.tree, "swarm-pool-scale-confirm"), true);
+    press(mounted, "swarm-pool-increase-qa");
+    press(mounted, "swarm-pool-scale-confirm");
+    assert.equal(sent[1].runId, "run-old");
+    assert.equal(sent[1].generation, 1);
+    assert.deepEqual(sent[1].pool, [{ roleId: "qa", count: 2 }]);
+  });
+
+  it("can only confirm a change, and locks the controls while it is on its way", () => {
+    const mounted = mountMembersView(
+      {
+        ...poolView,
+        pool: makePool({ desiredByRole: { backend: 1, frontend: 0, qa: 128 } }),
+        onScalePool: () => {},
+      },
+      "zh-CN",
+    );
+    const confirm = "swarm-pool-scale-confirm";
+
+    assert.equal(isDisabled(mounted.tree, confirm), true);
+    assert.equal(
+      findByTestId(mounted.tree, confirm)?.props.accessibilityHint,
+      "人数未变化",
+    );
+    assert.equal(isDisabled(mounted.tree, "swarm-pool-decrease-frontend"), true);
+    assert.equal(isDisabled(mounted.tree, "swarm-pool-increase-qa"), true);
+
+    // Going back to the current target leaves nothing to send.
+    press(mounted, "swarm-pool-increase-backend");
+    assert.equal(isDisabled(mounted.tree, confirm), false);
+    press(mounted, "swarm-pool-decrease-backend");
+    assert.equal(isDisabled(mounted.tree, confirm), true);
+
+    press(mounted, "swarm-pool-increase-backend");
+    mounted.rerender({ poolActionPending: true });
+    assert.equal(textOf(mounted.tree, confirm), "调整中...");
+    for (const testID of [
+      confirm,
+      "swarm-pool-increase-backend",
+      "swarm-pool-decrease-backend",
+    ]) {
+      assert.equal(isDisabled(mounted.tree, testID), true, testID);
+    }
+    assert.equal(textOf(mounted.tree, "swarm-pool-next-target-backend"), "2");
+  });
+
+  it("retries the same change with the same operation ID, and any other change with a new one", () => {
+    const sent: SwarmPoolMutateInput[] = [];
+    const mounted = mountMembersView({
+      ...poolView,
+      pool: makePool({ poolVersion: 7 }),
+      onScalePool: (input) => {
+        sent.push(input);
+      },
+    });
+
+    press(mounted, "swarm-pool-increase-backend");
+    press(mounted, "swarm-pool-scale-confirm");
+    mounted.rerender({ poolActionNotice: { kind: "failed", text: "Timed out" } });
+    press(mounted, "swarm-pool-scale-confirm");
+    assert.deepEqual(sent[1], sent[0]);
+
+    // The server rejects an ID that comes back with other content, such as a newer pool version.
+    mounted.rerender({ pool: makePool({ poolVersion: 8 }) });
+    press(mounted, "swarm-pool-scale-confirm");
+    assert.equal(sent[2].expectedVersion, 8);
+    assert.notEqual(sent[2].operationId, sent[0].operationId);
+  });
+
+  it("forgets an edit once the target it started from is gone", () => {
+    const mounted = mountMembersView({
+      ...poolView,
+      pool: makePool({ desiredByRole: { backend: 2, frontend: 1 } }),
+      onScalePool: () => {},
+    });
+    const next = (roleId: string) =>
+      textOf(mounted.tree, `swarm-pool-next-target-${roleId}`);
+
+    press(mounted, "swarm-pool-increase-backend");
+    press(mounted, "swarm-pool-increase-frontend");
+    assert.deepEqual([next("backend"), next("frontend")], ["3", "2"]);
+
+    // Someone else resizes backend. The edit of frontend still holds.
+    mounted.rerender({
+      pool: makePool({ poolVersion: 8, desiredByRole: { backend: 6, frontend: 1 } }),
+    });
+    assert.deepEqual([next("backend"), next("frontend")], ["6", "2"]);
+
+    // Back at the old target, the old edit must not come back.
+    mounted.rerender({
+      pool: makePool({ poolVersion: 9, desiredByRole: { backend: 2, frontend: 1 } }),
+    });
+    assert.deepEqual([next("backend"), next("frontend")], ["2", "2"]);
+  });
+
+  it("clears the edits when they became a proposal, and only then", () => {
+    const mounted = mountMembersView({
+      ...poolView,
+      pool: makePool(),
+      onScalePool: () => {},
+    });
+    const next = () => textOf(mounted.tree, "swarm-pool-next-target-backend");
+    const settle = (kind: "proposed" | "rejected") => {
+      mounted.rerender({ poolActionPending: true });
+      mounted.rerender({
+        poolActionPending: false,
+        poolActionNotice: { kind, text: kind },
+      });
+    };
+
+    press(mounted, "swarm-pool-increase-backend");
+    press(mounted, "swarm-pool-scale-confirm");
+    settle("rejected");
+    assert.equal(next(), "3");
+
+    press(mounted, "swarm-pool-scale-confirm");
+    settle("proposed");
+    assert.equal(next(), "2");
+
+    // The notice stays on screen, but it says nothing about the next edit.
+    press(mounted, "swarm-pool-increase-backend");
+    mounted.rerender({ poolActionNotice: { kind: "proposed", text: "proposed" } });
+    assert.equal(next(), "3");
+  });
+
+  it("is read-only without a callback and while the run is wrapping up", () => {
+    const controls = [
+      "swarm-pool-increase-backend",
+      "swarm-pool-decrease-backend",
+      "swarm-pool-scale-confirm",
+    ];
+    const readOnly = renderView({ ...poolView, pool: makePool() });
+    assert.ok(findByTestId(readOnly, "swarm-pool-role-backend"));
+    assert.equal(findByTestId(readOnly, "swarm-pool-draining"), null);
+
+    const draining = renderView(
+      {
+        ...poolView,
+        board: makeBoard({ status: "draining" }),
+        pool: makePool(),
+        onScalePool: () => {},
+      },
+      "zh-CN",
+    );
+    assert.equal(
+      textOf(draining, "swarm-pool-draining"),
+      "本轮正在收尾，不能再调整任务和工人。",
+    );
+    for (const testID of controls) {
+      assert.equal(findByTestId(readOnly, testID), null, testID);
+      assert.equal(findByTestId(draining, testID), null, testID);
+    }
+  });
+
+  it("shows how the last change went in the color of its outcome", () => {
+    const { colors } = makeTheme("dark");
+    for (const [kind, color] of [
+      ["applied", colors.statusSuccess],
+      ["proposed", colors.statusWarning],
+      ["rejected", colors.statusDanger],
+      ["failed", colors.statusDanger],
+    ] as const) {
+      const tree = renderView({
+        ...poolView,
+        pool: makePool(),
+        poolActionNotice: { kind, text: `Outcome: ${kind}` },
+      });
+      const notice = findByTestId(tree, "swarm-pool-notice");
+      assert.equal(collectText(notice), `Outcome: ${kind}`);
+      assert.equal(notice?.props.accessibilityRole, "alert");
+      assert.equal(flattenStyle(notice?.props.style).borderColor, `${color}48`);
+    }
+  });
+
+  it("keeps the current task, the completed total and the history of a worker apart", () => {
+    // t-now is held, t-done was submitted, and t-fail failed. All three list the worker as owner.
+    const task = (
+      taskId: string,
+      status: WorkspaceSwarmTaskSummary["status"],
+      seat: SwarmTaskParticipantSummary,
+    ) =>
+      WorkspaceSwarmTaskSummarySchema.parse(
+        makeTask({
+          taskId,
+          title: `Title of ${taskId}`,
+          status,
+          ownerAgentId: "agent-w1",
+          ownerRoleId: "backend",
+          participants: [seat],
+        }),
+      );
+    const tasks = [
+      task("t-now", "in_progress", makeSeat("t-now", "w1", "in_progress")),
+      task("t-done", "done", makeSeat("t-done", "w1", "submitted", 1_700_000_200_000)),
+      task("t-fail", "failed", makeSeat("t-fail", "w1", "failed", 1_700_000_100_000)),
+    ];
+    const worker = makeWorker("w1", {
+      state: "working",
+      currentClaimId: "claim-t-now",
+      currentTaskId: "t-now",
+      completedCount: 5,
+    });
+    const jumped: string[] = [];
+    const mounted = mountMembersView(
+      {
+        ...poolView,
+        board: makeBoard({ tasks }),
+        dashboard: makeDashboard({
+          members: [
+            makeMember({ agentId: "agent-w1", taskId: "t-now" }),
+            makeMember({ agentId: "agent-w2" }),
+          ],
+        }),
+        pool: makePool({ workerSummaries: [worker, makeWorker("w2")] }),
+        onJumpToTask: (taskId) => jumped.push(taskId),
+      },
+      "zh-CN",
+    );
+    const taskPills = () =>
+      findNodes(mounted.tree, ({ props }) =>
+        /^swarm-member-(?:history-)?task-/.test(String(props.testID)),
+      ).map(({ props }) => props.testID);
+
+    // Collapsed: only the held task shows, and the total comes from the server.
+    assert.equal(textOf(mounted.tree, "swarm-member-status-agent-w1"), "工作中");
+    assert.deepEqual(taskPills(), ["swarm-member-task-agent-w1-t-now"]);
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-task-agent-w1-t-now"),
+      "当前任务 t-now · Title of t-now",
+    );
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-completed-agent-w1"),
+      "已完成 5 单",
+    );
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-history-toggle-agent-w1"),
+      "历史记录 · 2",
+    );
+    press(mounted, "swarm-member-task-agent-w1-t-now");
+
+    // Expanded: newest first, in the history block, without the held task.
+    press(mounted, "swarm-member-history-toggle-agent-w1");
+    const history = findByTestId(mounted.tree, "swarm-member-history-agent-w1");
+    const time = swarmBoardModelModule.formatLocalTimeHHMM;
+    assert.equal(
+      collectText(history),
+      "历史记录 · 2 " +
+        `已提交 任务 t-done · Title of t-done ${time(1_700_000_200_000)} ` +
+        `失败 任务 t-fail · Title of t-fail ${time(1_700_000_100_000)}`,
+    );
+    assert.deepEqual(taskPills(), [
+      "swarm-member-task-agent-w1-t-now",
+      "swarm-member-history-task-agent-w1-t-done",
+      "swarm-member-history-task-agent-w1-t-fail",
+    ]);
+    press(mounted, "swarm-member-history-task-agent-w1-t-done");
+    assert.deepEqual(jumped, ["t-now", "t-done"]);
+
+    // t-done is sent back and leaves the history, but the total stays.
+    mounted.rerender({
+      board: makeBoard({
+        tasks: [tasks[0], makeTask({ taskId: "t-done", status: "pending" }), tasks[2]],
+      }),
+    });
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-completed-agent-w1"),
+      "已完成 5 单",
+    );
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-history-toggle-agent-w1"),
+      "历史记录 · 1",
+    );
+
+    // Each worker opens its own history.
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-row-agent-w2").includes("暂无历史记录。"),
+      false,
+    );
+    press(mounted, "swarm-member-history-toggle-agent-w2");
+    assert.equal(
+      textOf(mounted.tree, "swarm-member-history-agent-w2"),
+      "历史记录 · 0 暂无历史记录。",
+    );
+    assert.match(textOf(mounted.tree, "swarm-member-row-agent-w2"), /暂无任务/);
+  });
+
+  it("shows the state of the worker in place of the session, but not over a failed session", () => {
+    const states = [
+      ["provisioning", "Preparing", "准备中"],
+      ["opening", "Starting", "启动中"],
+      ["idle", "Idle", "空闲"],
+      ["assigned", "Assigned", "已接单"],
+      ["working", "Working", "工作中"],
+      ["blocked", "Blocked", "已阻塞"],
+      ["paused", "Paused", "已暂停"],
+      ["retiring", "Retiring", "退役中"],
+      ["unknown", "Unknown", "状态未知"],
+    ] as const;
+    const props = {
+      ...poolView,
+      dashboard: makeDashboard({
+        members: states.map(([state]) =>
+          makeMember({
+            agentId: `agent-${state}`,
+            status: state === "paused" ? "error" : "idle",
+          }),
+        ),
+      }),
+      pool: makePool({
+        workerSummaries: states.map(([state]) =>
+          makeWorker(state, {
+            state,
+            ...(state === "paused" && { pauseReason: "turn_failed" }),
+          }),
+        ),
+      }),
+    };
+    const en = renderView(props, "en");
+    const zh = renderView(props, "zh-CN");
+    for (const [state, enLabel, zhLabel] of states) {
+      const testID = `swarm-member-status-agent-${state}`;
+      assert.equal(textOf(en, testID), enLabel);
+      assert.equal(textOf(zh, testID), zhLabel);
+      assert.equal(
+        Boolean(findByTestId(zh, `swarm-member-session-error-agent-${state}`)),
+        state === "paused",
+      );
+    }
+    assert.equal(textOf(zh, "swarm-member-session-error-agent-paused"), "异常");
+    assert.equal(
+      textOf(zh, "swarm-member-pause-reason-agent-paused"),
+      "暂停原因：turn_failed",
+    );
+    // Nobody is missing from the member list, so the card has no worker rows of its own.
+    assert.equal(findByTestId(zh, "swarm-pool-unlisted-workers"), null);
+  });
+
+  it("lists workers without a member row in the pool card, outside the member count", () => {
+    const tree = renderView(
+      {
+        ...poolView,
+        pool: makePool({
+          workerSummaries: [
+            makeWorker("w-new", { agentId: null, state: "provisioning" }),
+            makeWorker("w-far", { state: "blocked", completedCount: 3 }),
+            makeWorker("w-gone", { state: "retired", retireRequested: true }),
+          ],
+        }),
+      },
+      "zh-CN",
+    );
+    const list = findByTestId(tree, "swarm-pool-unlisted-workers");
+    assert.deepEqual(
+      list?.children.map((child) => (child as VirtualNode).props.testID),
+      ["swarm-pool-worker-row-w-far", "swarm-pool-worker-row-w-new"],
+    );
+    assert.equal(textOf(tree, "swarm-pool-worker-status-w-new"), "准备中");
+    assert.equal(textOf(tree, "swarm-pool-worker-completed-w-far"), "已完成 3 单");
+    assert.equal(textOf(tree, "swarm-members-official-title"), "本轮成员（1）");
+  });
+
+  it("gives members outside the pool a history only once they have one", () => {
+    const tasks = [
+      makeTask({ taskId: "t-old", status: "done", ownerAgentId: "lead-1" }),
+      makeTask({ taskId: "t-new", ownerAgentId: "lead-1" }),
+    ];
+    const tree = renderView({
+      ...poolView,
+      board: makeBoard({ tasks }),
+      dashboard: makeDashboard({
+        members: [
+          makeMember({ agentId: "lead-1", roleKind: "lead", taskId: "t-old" }),
+          makeMember({ agentId: "lead-2", roleKind: "lead" }),
+        ],
+      }),
+      pool: makePool(),
+    });
+    assert.ok(findByTestId(tree, "swarm-member-task-lead-1-t-new"));
+    assert.equal(findByTestId(tree, "swarm-member-task-lead-1-t-old"), null);
+    assert.equal(textOf(tree, "swarm-member-history-lead-1"), "History · 1");
+    assert.equal(findByTestId(tree, "swarm-member-history-lead-2"), null);
+    // The total only exists for pool workers.
+    assert.equal(findByTestId(tree, "swarm-member-completed-lead-1"), null);
+  });
+
+  it("says so when the pool is empty, and how to fill it only if the user can", () => {
+    const body = "Set a target for each role to bring workers in.";
+    const idle = { ...poolView, pool: makePool({ desiredByRole: { backend: 0 } }) };
+    assert.equal(textOf(renderView(idle), "swarm-pool-empty"), "No workers yet");
+    assert.equal(
+      textOf(renderView({ ...idle, onScalePool: () => {} }), "swarm-pool-empty"),
+      `No workers yet ${body}`,
+    );
+
+    // Without any role, there is nothing to set a target for.
+    const bare = renderView({
+      ...poolView,
+      pool: makePool({ desiredByRole: {} }),
+      onScalePool: () => {},
+    });
+    assert.equal(textOf(bare, "swarm-pool-empty"), "No workers yet");
+    assert.equal(findByTestId(bare, "swarm-pool-scale-confirm"), null);
+  });
+
+  it("lays the roles out in two columns only on a wide panel, with larger buttons on a narrow one", () => {
+    const layoutOf = (layoutMode: "narrow" | "medium" | "wide") => {
+      const tree = renderView({
+        ...poolView,
+        layoutMode,
+        pool: makePool(),
+        onScalePool: () => {},
+      });
+      const styleOf = (testID: string) =>
+        flattenStyle(findByTestId(tree, testID)?.props.style);
+      return [
+        styleOf("swarm-pool-role-backend").flexBasis,
+        styleOf("swarm-pool-increase-backend").width,
+      ];
+    };
+    assert.deepEqual(layoutOf("narrow"), [undefined, 32]);
+    assert.deepEqual(layoutOf("medium"), [undefined, 26]);
+    assert.deepEqual(layoutOf("wide"), ["48%", 26]);
+  });
+
+  it("reads the pool from its own prop, never from the copy on the dashboard", () => {
+    const stale = makePool({ poolVersion: 3, desiredByRole: { backend: 9 } });
+    const dashboard = makeDashboard({
+      ...stale,
+      members: [makeMember({ agentId: "agent-w1", taskId: "t-1" })],
+    });
+    const without = renderView({ ...poolView, dashboard });
+    assert.equal(findByTestId(without, "swarm-pool-card"), null);
+
+    const fresh = renderView({ ...poolView, dashboard, pool: makePool() });
+    assert.match(textOf(fresh, "swarm-pool-role-backend"), /Target 2/);
+  });
+
+  it("stays as in v0.21 without a pool, whatever the other pool props are", () => {
+    const tasks = [
+      makeTask({ taskId: "t-1", status: "done", ownerAgentId: "agent-w1" }),
+      makeTask({ taskId: "t-2", ownerAgentId: "agent-w1" }),
+    ];
+    const v021: SwarmMembersModule.SwarmMembersViewProps = {
+      ...poolView,
+      board: makeBoard({ tasks }),
+      dashboard: makeDashboard({
+        members: [makeMember({ agentId: "agent-w1", taskId: "t-1" })],
+      }),
+      onJumpToTask: () => {},
+    };
+    const before = renderView(v021);
+    const after = renderView({
+      ...v021,
+      pool: null,
+      runId: "run-20",
+      generation: 2,
+      onScalePool: () => {},
+      poolActionPending: true,
+      poolActionNotice: { kind: "applied", text: "Worker targets updated." },
+    });
+    assert.equal(JSON.stringify(after), JSON.stringify(before));
+
+    // Finished tasks still show with the others, next to the session state.
+    assert.equal(textOf(before, "swarm-member-status-agent-w1"), "Running");
+    assert.ok(findByTestId(before, "swarm-member-task-agent-w1-t-1"));
+    assert.ok(findByTestId(before, "swarm-member-task-agent-w1-t-2"));
+    assert.deepEqual(
+      findNodes(before, ({ props }) =>
+        /^swarm-(?:pool|member-(?:history|completed|session))/.test(
+          String(props.testID),
+        ),
+      ),
+      [],
+    );
+  });
+});
+
+describe("SwarmModeCard worker pool summary (v0.22.0)", () => {
+  const summaryOf = (
+    preferences: Partial<swarmModeModule.SwarmModeSettings> | null,
+    pool: SwarmPoolProjection | null = null,
+    locale: "en" | "zh-CN" = "zh-CN",
+  ): string | null => {
+    const swarm = {
+      ...swarmModeModule.DEFAULT_SWARM_MODE_SETTINGS,
+      ...preferences,
+    };
+    const { tree } = mountComponent(
+      SwarmModeCard,
+      {
+        banner: settingsLayoutModelModule.deriveSwarmBannerView(swarm, 0),
+        availableProviders: [],
+        locale,
+        theme: makeTheme("dark"),
+        isNarrow: false,
+        isCompactLayout: false,
+        pool,
+        swarmMode: preferences && swarm,
+        onToggle: () => {},
+        onPatch: () => {},
+      },
+      locale,
+    );
+    const summary = findByTestId(tree, "swarm-mode-pool-summary");
+    return summary && collectText(summary);
+  };
+
+  it("shows nothing without a pool or a saved pool preference", () => {
+    assert.equal(summaryOf(null), null);
+    assert.equal(summaryOf({}), null);
+  });
+
+  it("shows pool mode and the posting policy that the settings lead to", () => {
+    assert.equal(summaryOf({ poolEnabled: true }), "工人池 · 开启 工人投递 · 开启");
+    assert.equal(
+      summaryOf({ workerPosting: "propose" }),
+      "工人池 · 开启 工人提议 · 开启",
+    );
+    assert.equal(
+      summaryOf({ workerPosting: "off" }),
+      "工人池 · 开启 工人投递 · 关闭",
+    );
+    // The posting policy has no effect without pool mode.
+    assert.equal(
+      summaryOf({ poolEnabled: false, workerPosting: "scoped" }),
+      "工人池 · 关闭",
+    );
+  });
+
+  it("adds the worker counts of a live pool", () => {
+    const pool = makePool({
+      desiredByRole: { backend: 2, frontend: 2 },
+      workerSummaries: [
+        makeWorker("w1", { state: "working" }),
+        makeWorker("w2", { state: "assigned" }),
+        makeWorker("w3", { state: "idle" }),
+        makeWorker("w4", { state: "blocked" }),
+      ],
+    });
+    const counts = "目标 4 · 工作中 2 · 空闲 1";
+    assert.equal(summaryOf(null, pool), `工人池 · 开启 ${counts}`);
+    assert.equal(
+      summaryOf({ workerPosting: "scoped" }, pool),
+      `工人池 · 开启 工人投递 · 开启 ${counts}`,
+    );
+    assert.equal(
+      summaryOf(null, pool, "en"),
+      "Worker Pool · On Target 4 · Working 2 · Idle 1",
+    );
   });
 });
 

@@ -5,8 +5,15 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   swarmBriefDecisionInputSchema,
+  swarmPoolDecideInputSchema,
+  swarmPoolMutateInputSchema,
+  WorkspaceSwarmBoardSummarySchema,
+  type SwarmChangesOutput,
   type SwarmDashboardProjectionV1,
+  type SwarmPoolProjection,
+  type SwarmPoolWorkerSummary,
   type WorkspaceSwarmBoardSummary,
+  type WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
 import {
   createSwarmDashboardPresenceRegistry,
@@ -21,23 +28,29 @@ import {
   buildSwarmContractOffsetKey,
   buildSwarmDashboardAgentDisplayPartsMap,
   buildSwarmDashboardAgentLabelMap,
+  buildSwarmPoolMetrics,
   buildSwarmTaskMessageLinkMap,
   canConsumeSwarmDashboardRetarget,
+  classifySwarmDashboardLayout,
   classifySwarmUpdateEvent,
+  collectReferencedSwarmAgentIds,
   computeDashboardContractScrollY,
   computeDashboardTaskScrollY,
   createSwarmBriefOperationId,
   createSwarmDashboardPresenceTracker,
   createSwarmDashboardScopeGuard,
+  createSwarmPoolOperationId,
   deduplicateSwarmAgentLabelMap,
   DEFAULT_SWARM_DASHBOARD_TAB_STATE,
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
   isSwarmTaskOwnerInteractive,
+  mergeSwarmPoolIntoBoard,
   normalizeSwarmDashboardTabState,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
   PEER_WAKE_REASON_LABEL_KEYS,
   pruneDashboardScrollOffsetsForFilter,
+  readSwarmPoolProjection,
   resolvePanelTaskScrollOffset,
   resolveSwarmAgentNavigation,
   resolveSwarmDashboardDegradationNotices,
@@ -2050,5 +2063,396 @@ describe("v0.20.0 Wave 3B: four-tab dashboard model, legacy migration, and retar
       }),
       { navigable: false, workspaceId: null, crossWorkspace: false },
     );
+  });
+});
+
+function makePoolWorker(
+  overrides: Partial<SwarmPoolWorkerSummary> = {},
+): SwarmPoolWorkerSummary {
+  return {
+    workerId: "worker-1",
+    agentId: "agent-worker-1",
+    roleId: "backend",
+    provider: "codex",
+    workspaceId: "ws-1",
+    state: "idle",
+    currentClaimId: null,
+    currentTaskId: null,
+    completedCount: 0,
+    lastActiveAtMs: 1_700_000_000_000,
+    idleSinceMs: null,
+    retireRequested: false,
+    ...overrides,
+  };
+}
+
+function makePool(
+  overrides: Partial<SwarmPoolProjection> = {},
+): SwarmPoolProjection {
+  return {
+    poolProjectionVersion: 1,
+    poolVersion: 4,
+    desiredByRole: { backend: 3, qa: 2 },
+    workerSummaries: [makePoolWorker()],
+    queueSummary: {
+      ready: 1,
+      waitingDependency: 1,
+      waitingResource: 0,
+      waitingRoleCapacity: 0,
+      waitingApproval: 1,
+      pendingProposals: 1,
+    },
+    coParticipationEdges: [
+      {
+        fromAgentId: "agent-worker-1",
+        toAgentId: "agent-worker-2",
+        taskId: "task-shared",
+        claimIds: ["claim-1", "claim-2"],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+const SHARED_TASK: WorkspaceSwarmTaskSummary = {
+  taskId: "task-shared",
+  parentTaskId: null,
+  roleId: "backend",
+  title: "Review the storage design",
+  status: "in_progress",
+  ownerAgentId: null,
+  ownerRoleId: null,
+  dependsOn: [],
+  isolation: "inherit",
+  workspaceId: null,
+  branchName: null,
+  allowLeadSpawn: false,
+  waitingOn: null,
+  integrationStatus: "none",
+  updatedAtMs: 1_700_000_000_000,
+  version: 3,
+  claimMode: "collaborative",
+  participants: [
+    {
+      claimId: "claim-2",
+      workerId: "worker-2",
+      agentId: "agent-worker-2",
+      roleId: "qa",
+      status: "submitted",
+      updatedAtMs: 1_700_000_000_000,
+    },
+  ],
+};
+
+/** A v0.21 board. Spread a pool into `overrides` for a v0.22 one. */
+function makeRunBoard(
+  overrides: Partial<WorkspaceSwarmBoardSummary> = {},
+): WorkspaceSwarmBoardSummary {
+  return {
+    runId: "run-1",
+    generation: 1,
+    status: "active",
+    revision: 5,
+    eventSeq: 5,
+    maxDepth: 2,
+    authoritativeCapacity: {
+      totalCap: 6,
+      totalRunning: 1,
+      totalStandby: 0,
+      totalReserved: 0,
+      totalPendingWakeup: 0,
+      totalAvailableSlots: 5,
+      capacityKnown: true,
+      overSubscribedBy: 0,
+      byRole: {},
+    },
+    counts: {
+      total: 12,
+      pending: 3,
+      claimed: 1,
+      inProgress: 2,
+      blocked: 1,
+      done: 4,
+      failed: 1,
+      cancelled: 0,
+    },
+    tasks: [SHARED_TASK],
+    recentMessages: [],
+    watchdog: {
+      evaluatedAtMs: 1_700_000_000_000,
+      warnings: [],
+      warningCount: 0,
+      errorCount: 0,
+      nextDeadlineMs: null,
+      bottleneckReason: "none",
+      recommendedAction: "none",
+    },
+    ...overrides,
+  };
+}
+
+function makeRunDelta(
+  overrides: Partial<SwarmChangesOutput> = {},
+): SwarmChangesOutput {
+  return {
+    ok: true,
+    runId: "run-1",
+    generation: 1,
+    revision: 6,
+    eventSeq: 6,
+    events: [],
+    nextAfterSeq: 6,
+    hasMore: false,
+    needsResync: false,
+    tasks: [],
+    changedSections: [],
+    ...overrides,
+  };
+}
+
+describe("v0.22.0 W4B: worker pool projection model", () => {
+  it("uses fixtures the wire schema accepts", () => {
+    WorkspaceSwarmBoardSummarySchema.parse(makeRunBoard());
+    WorkspaceSwarmBoardSummarySchema.parse(makeRunBoard(makePool()));
+  });
+
+  it("replaces the pool with a complete projection, including edges it leaves out", () => {
+    const { coParticipationEdges, ...withoutEdges } = makePool({
+      poolVersion: 5,
+      desiredByRole: { backend: 1 },
+      workerSummaries: [],
+    });
+    assert.ok(coParticipationEdges);
+
+    const merged = mergeSwarmPoolIntoBoard(
+      makeRunBoard(makePool()),
+      withoutEdges,
+    );
+
+    assert.deepEqual(readSwarmPoolProjection(merged), withoutEdges);
+    assert.equal(merged.revision, 5);
+    assert.deepEqual(merged.tasks, [SHARED_TASK]);
+  });
+
+  it("changes only the fields a partial projection carries", () => {
+    const pool = makePool();
+    const queueSummary = { ...pool.queueSummary, ready: 0, waitingResource: 1 };
+
+    const merged = mergeSwarmPoolIntoBoard(makeRunBoard(pool), {
+      poolVersion: 5,
+      queueSummary,
+    });
+
+    assert.deepEqual(readSwarmPoolProjection(merged), {
+      ...pool,
+      poolVersion: 5,
+      queueSummary,
+    });
+  });
+
+  it("ignores an older pool version but accepts an equal one, since workers change state without a new version", () => {
+    const board = makeRunBoard(makePool({ poolVersion: 4 }));
+    const busy = [
+      makePoolWorker({
+        state: "working",
+        currentClaimId: "claim-1",
+        currentTaskId: "task-shared",
+      }),
+    ];
+
+    assert.equal(
+      mergeSwarmPoolIntoBoard(
+        board,
+        makePool({ poolVersion: 3, workerSummaries: busy }),
+      ),
+      board,
+    );
+    assert.deepEqual(
+      mergeSwarmPoolIntoBoard(
+        board,
+        makePool({ poolVersion: 4, workerSummaries: busy }),
+      ).workerSummaries,
+      busy,
+    );
+  });
+
+  it("adds nothing to a board from a server without the pool", () => {
+    const board = makeRunBoard();
+
+    assert.equal(mergeSwarmPoolIntoBoard(board, null), board);
+    assert.equal(mergeSwarmPoolIntoBoard(board, undefined), board);
+    assert.equal(mergeSwarmPoolIntoBoard(board, makeRunDelta()), board);
+
+    const next = applySwarmChangesToBoard(board, makeRunDelta());
+    assert.ok(next);
+    assert.deepEqual(
+      Object.keys(makePool()).filter((field) => Object.hasOwn(next, field)),
+      [],
+    );
+  });
+
+  it("applySwarmChangesToBoard moves the pool with its delta, and leaves it alone when the delta is stale", () => {
+    const board = makeRunBoard(makePool());
+    const newer = makePool({ poolVersion: 5, desiredByRole: { backend: 6 } });
+
+    const merged = applySwarmChangesToBoard(board, makeRunDelta(newer));
+    assert.deepEqual(readSwarmPoolProjection(merged), newer);
+    assert.equal(merged?.revision, 6);
+
+    // A delta that has nothing to say about the pool keeps the current one.
+    assert.deepEqual(
+      readSwarmPoolProjection(applySwarmChangesToBoard(board, makeRunDelta())),
+      makePool(),
+    );
+    // Both the older revision and the other run carry a higher pool version.
+    assert.equal(
+      applySwarmChangesToBoard(board, makeRunDelta({ ...newer, revision: 4 })),
+      board,
+    );
+    assert.equal(
+      applySwarmChangesToBoard(
+        board,
+        makeRunDelta({ ...newer, runId: "run-2" }),
+      ),
+      board,
+    );
+  });
+
+  it("reads a pool only when every required field is there", () => {
+    const pool = makePool();
+    assert.deepEqual(readSwarmPoolProjection(makeRunBoard(pool)), pool);
+    assert.equal(readSwarmPoolProjection(null), null);
+    assert.equal(readSwarmPoolProjection(makeRunBoard()), null);
+
+    for (const field of [
+      "poolProjectionVersion",
+      "poolVersion",
+      "desiredByRole",
+      "workerSummaries",
+      "queueSummary",
+    ] as const) {
+      assert.equal(
+        readSwarmPoolProjection({ ...pool, [field]: undefined }),
+        null,
+        `${field} is required`,
+      );
+    }
+    // Zero is a valid version and must not read as missing.
+    assert.equal(
+      readSwarmPoolProjection(makePool({ poolVersion: 0 }))?.poolVersion,
+      0,
+    );
+  });
+
+  it("summarizes tasks, target headcount, working and idle workers, and proposals", () => {
+    const states = [
+      "provisioning",
+      "opening",
+      "idle",
+      "idle",
+      "assigned",
+      "working",
+      "working",
+      "blocked",
+      "paused",
+      "retiring",
+      "retired",
+      "unknown",
+    ] as const;
+    const pool = makePool({
+      workerSummaries: states.map((state, index) =>
+        makePoolWorker({ workerId: `worker-${index}`, state }),
+      ),
+    });
+
+    assert.deepEqual(buildSwarmPoolMetrics(makeRunBoard(), pool), {
+      totalTasks: 12,
+      doneTasks: 4,
+      blockedTasks: 1,
+      pendingTasks: 3,
+      desiredWorkers: 5,
+      workingWorkers: 3,
+      idleWorkers: 2,
+      pendingProposals: 1,
+    });
+  });
+
+  it("has no pool metrics without a pool, and zero tasks before the first run", () => {
+    assert.equal(buildSwarmPoolMetrics(makeRunBoard(), null), null);
+    assert.equal(buildSwarmPoolMetrics(null, undefined), null);
+
+    const metrics = buildSwarmPoolMetrics(
+      null,
+      makePool({ desiredByRole: {} }),
+    );
+    assert.equal(metrics?.totalTasks, 0);
+    assert.equal(metrics?.pendingTasks, 0);
+    assert.equal(metrics?.desiredWorkers, 0);
+  });
+
+  it("creates unique operation IDs that both write RPCs accept", () => {
+    const ids = Array.from({ length: 50 }, () => createSwarmPoolOperationId());
+    assert.equal(new Set(ids).size, ids.length);
+
+    const scope = {
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      operationId: ids[0],
+      expectedVersion: 3,
+      taskId: "task-shared",
+    };
+    assert.equal(
+      swarmPoolMutateInputSchema.safeParse({ ...scope, action: "cancel_task" })
+        .success,
+      true,
+    );
+    assert.equal(
+      swarmPoolDecideInputSchema.safeParse({
+        ...scope,
+        decision: "approve_task",
+      }).success,
+      true,
+    );
+  });
+
+  it("names workers and participants that own no task and are missing from the directory", () => {
+    const board = makeRunBoard(makePool());
+
+    const labels = buildSwarmDashboardAgentLabelMap(
+      board,
+      [],
+      new Map([["agent-worker-2", "[qa] Storage review"]]),
+    );
+    assert.equal(labels.get("agent-worker-1"), "backend · agent-worker-1");
+    assert.equal(labels.get("agent-worker-2"), "qa · Storage review");
+
+    // Otherwise an authoritative reload would drop the titles of idle workers.
+    const referenced = collectReferencedSwarmAgentIds(board);
+    assert.equal(referenced.has("agent-worker-1"), true);
+    assert.equal(referenced.has("agent-worker-2"), true);
+  });
+
+  it("keeps the four tabs, tab state v2 and the 560 / 960 breakpoints", () => {
+    assert.deepEqual(SWARM_DASHBOARD_TABS, [
+      "overview",
+      "board",
+      "members",
+      "graph",
+    ]);
+    assert.equal(SWARM_DASHBOARD_STATE_VERSION, 2);
+    const saved = {
+      version: 2,
+      activeTab: "members",
+      sideRailTab: "activity",
+      taskFilter: "blocked",
+      doneExpanded: true,
+    } as const;
+    assert.deepEqual(normalizeSwarmDashboardTabState(saved), saved);
+
+    assert.equal(classifySwarmDashboardLayout(559), "narrow");
+    assert.equal(classifySwarmDashboardLayout(560), "medium");
+    assert.equal(classifySwarmDashboardLayout(959), "medium");
+    assert.equal(classifySwarmDashboardLayout(960), "wide");
+    assert.equal(classifySwarmDashboardLayout(960, true), "narrow");
   });
 });

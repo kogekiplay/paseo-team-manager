@@ -8072,8 +8072,9 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
     const backendMember = preset.members.find((m) => m.roleId === "backend")!;
     const balancedPrompt = buildCommanderPrompt({ preset, swarmMode: balancedState });
     const aggressivePrompt = buildCommanderPrompt({ preset, swarmMode: aggressiveState });
-    assert.match(balancedPrompt, /均衡：/);
-    assert.match(aggressivePrompt, /高扇出：/);
+    const aggressiveDispatch = /高扇出按独立模块、测试和审查角度拆细，同类优先fanout。优先用满可用槽位，勿把多模块塞给单人。/;
+    assert.match(balancedPrompt, /均衡按独立范围拆分，同类批量用fanout，可复用匹配的空闲成员。/);
+    assert.match(aggressivePrompt, aggressiveDispatch);
 
     const balancedLeadPrompt = buildSubagentRolePrompt({
       preset,
@@ -8199,7 +8200,7 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         buildCommanderPrompt({ preset, swarmMode: liveSwarmState }),
     });
     assert.equal(copyAfterStyleChange.staleSwarmState, true);
-    assert.match(copyAfterStyleChange.text, /高扇出：/);
+    assert.match(copyAfterStyleChange.text, aggressiveDispatch);
 
     const copyAfterExpiry = resolvePreviewTextForCopy({
       swarmMode: activeAggressiveSettings,
@@ -8210,7 +8211,7 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         buildCommanderPrompt({ preset, swarmMode: liveSwarmState }),
     });
     assert.equal(copyAfterExpiry.staleSwarmState, true);
-    assert.doesNotMatch(copyAfterExpiry.text, /高扇出：/);
+    assert.doesNotMatch(copyAfterExpiry.text, /高扇出/);
 
     // 6. SwarmModeCard & SettingsScreen wiring assertions
     const cardSrc = fs.readFileSync(

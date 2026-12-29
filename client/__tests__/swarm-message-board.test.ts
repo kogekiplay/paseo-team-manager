@@ -8,6 +8,8 @@ import ts from "typescript";
 import type {
   SwarmDashboardMessageRoute,
   SwarmEvent,
+  SwarmPoolProjection,
+  SwarmTaskParticipantSummary,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
@@ -600,7 +602,10 @@ const TEST_THEME = {
 
 const FIXED_TIME_MS = new Date(2026, 5, 1, 14, 5, 0).getTime();
 
-function makeTask(taskId: string): WorkspaceSwarmTaskSummary {
+function makeTask(
+  taskId: string,
+  overrides: Partial<WorkspaceSwarmTaskSummary> = {},
+): WorkspaceSwarmTaskSummary {
   return {
     taskId,
     parentTaskId: null,
@@ -618,7 +623,55 @@ function makeTask(taskId: string): WorkspaceSwarmTaskSummary {
     integrationStatus: "none",
     updatedAtMs: FIXED_TIME_MS,
     version: 1,
+    ...overrides,
   };
+}
+
+const TEST_POOL: SwarmPoolProjection = {
+  poolProjectionVersion: 1,
+  poolVersion: 1,
+  desiredByRole: { backend: 2, qa: 1 },
+  workerSummaries: [],
+  queueSummary: {
+    ready: 0,
+    waitingDependency: 0,
+    waitingResource: 0,
+    waitingRoleCapacity: 0,
+    waitingApproval: 0,
+    pendingProposals: 0,
+  },
+};
+
+type Seat = readonly [
+  agentId: string,
+  roleId: string,
+  status: SwarmTaskParticipantSummary["status"],
+];
+
+function makeSharedTask(
+  taskId: string,
+  seats: readonly Seat[],
+  overrides: Partial<WorkspaceSwarmTaskSummary> = {},
+): WorkspaceSwarmTaskSummary {
+  return makeTask(taskId, {
+    ownerAgentId: null,
+    ownerRoleId: null,
+    claimMode: "collaborative",
+    settlement: "all",
+    maxParticipants: 3,
+    participants: seats.map(([agentId, roleId, status], index) => ({
+      claimId: `claim-${index + 1}`,
+      slotId: `slot-${index + 1}`,
+      workerId: `worker-${agentId}`,
+      agentId,
+      roleId,
+      status,
+      updatedAtMs: FIXED_TIME_MS,
+    })),
+    participantCount: seats.length,
+    submittedCount: seats.filter(([, , status]) => status === "submitted").length,
+    ...overrides,
+  });
 }
 
 function makeMessage(
@@ -712,7 +765,7 @@ describe("SwarmMessageBoard static and boundary audits", () => {
     const source = fs.readFileSync(BOARD_TSX_PATH, "utf8");
     const keyMatches = [
       ...source.matchAll(
-        /(?:translate\(\s*|:\s*)"((?:board|dashboard|collaboration|events|members|panel)\.[a-zA-Z0-9_.]+)"/g,
+        /(?:translate\(\s*|:\s*)"((?:board|dashboard|collaboration|events|members|overview|panel|pool)\.[a-zA-Z0-9_.]+)"/g,
       ),
     ];
     assert.ok(keyMatches.length >= 20, "expected translation keys in source");
@@ -770,6 +823,18 @@ describe("SwarmMessageBoard pure highlight and filter helpers", () => {
         focusMemberId: "agent-a",
       }),
       5,
+    );
+    // However many participants are selected, they form one filter.
+    assert.equal(
+      boardModule.countActiveBoardMessageFilters({
+        kind: "blocker",
+        participantAgentIds: ["agent-a", "agent-b"],
+      }),
+      2,
+    );
+    assert.equal(
+      boardModule.countActiveBoardMessageFilters({ participantAgentIds: [] }),
+      0,
     );
   });
 });
@@ -2424,6 +2489,323 @@ describe("SwarmMessageBoard rendering and interactions", () => {
         jumpRequest: { kind: "message", revision: 10, nonce: 2 },
       });
       assert.deepEqual(externalScrollOffsets, [250, 250]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
+describe("SwarmMessageBoard with a worker pool", () => {
+  const displayMap = new Map(
+    [
+      ["agent-b1", "Backend", "#b1"],
+      ["agent-b2", "Backend", "#b2"],
+      ["agent-qa", "QA", "#qa"],
+    ].map(([agentId, label, disambiguator]) => [
+      agentId!,
+      {
+        label: label!,
+        disambiguator: disambiguator!,
+        fullLabel: `${label} · ${disambiguator}`,
+      },
+    ]),
+  );
+  const sharedTask = makeSharedTask("api", [
+    ["agent-b1", "backend", "submitted"],
+    ["agent-qa", "qa", "in_progress"],
+    ["agent-b2", "backend", "in_progress"],
+  ]);
+  const messages = [
+    makeMessage({ messageId: "message-1", fromAgentId: "agent-b1" }),
+    makeMessage({ messageId: "message-2", fromAgentId: "agent-b2" }),
+    makeMessage({ messageId: "message-3", toAgentId: "agent-b1" }),
+    makeMessage({ messageId: "message-4", fromAgentId: "agent-qa" }),
+  ];
+  const messageRoutes = [
+    makeRoute({ messageId: "message-1", revision: 1, audience: "scoped" }),
+    makeRoute({ messageId: "message-2", revision: 2, audience: "scoped" }),
+    makeRoute({
+      messageId: "message-3",
+      revision: 3,
+      toAgentIds: ["agent-b1"],
+      recipientCount: 1,
+    }),
+    makeRoute({ messageId: "message-4", revision: 4, audience: "scoped" }),
+  ];
+  const props: SwarmMessageBoardProps = {
+    messages,
+    messageRoutes,
+    tasks: [sharedTask],
+    pool: TEST_POOL,
+    agentDisplayMap: displayMap,
+    theme: TEST_THEME,
+  };
+
+  const press = (mounted: MountedBoard, testID: string) => {
+    const node = mounted.findByTestId(testID);
+    assert.ok(node, `Missing node ${testID}`);
+    (node.props.onPress as () => void)();
+  };
+  const isChecked = (mounted: MountedBoard, agentId: string) =>
+    (
+      mounted.findByTestId(`board-filter-participant-${agentId}`)?.props
+        .accessibilityState as { checked: boolean }
+    ).checked;
+  const visibleRevisions = (mounted: MountedBoard) =>
+    mounted
+      .findAllByTestIdPrefix("board-message-card-message-")
+      .map((node) =>
+        Number(String(node.props.testID).slice("board-message-card-message-".length)),
+      );
+  const fireLayout = (mounted: MountedBoard, testID: string, y: number) => {
+    const node = mounted.findByTestId(testID);
+    assert.ok(node, `Missing node ${testID}`);
+    (node.props.onLayout as (event: unknown) => void)({
+      nativeEvent: { layout: { y } },
+    });
+  };
+
+  it("filters by any of the selected participants, and clears through the pill, All, and Reset", () => {
+    const changes: BoardMessageFilter[] = [];
+    const mounted = mountBoard({
+      ...props,
+      onFilterChange: (next) => changes.push(next),
+    });
+
+    try {
+      // One option per person with a seat, submitted ones included, by role then ID.
+      const row = mounted.findByTestId("board-filter-participants");
+      assert.equal(
+        mounted.collectText(row),
+        "Participant All participants Backend #b1 Backend #b2 QA #qa",
+      );
+      assert.equal(
+        mounted.findByTestId("board-filter-participant-agent-b2")!.props
+          .accessibilityLabel,
+        "Backend · #b2",
+      );
+      assert.deepEqual(visibleRevisions(mounted), [1, 2, 3, 4]);
+
+      // Messages from and to the member both count.
+      press(mounted, "board-filter-participant-agent-b1");
+      assert.deepEqual(visibleRevisions(mounted), [1, 3]);
+      assert.equal(isChecked(mounted, "agent-b1"), true);
+      assert.equal(isChecked(mounted, "agent-b2"), false);
+
+      press(mounted, "board-filter-participant-agent-b2");
+      assert.deepEqual(visibleRevisions(mounted), [1, 2, 3]);
+      assert.deepEqual(changes.at(-1)?.participantAgentIds, [
+        "agent-b1",
+        "agent-b2",
+      ]);
+
+      press(mounted, "board-filter-participant-agent-b1");
+      assert.deepEqual(visibleRevisions(mounted), [2]);
+
+      // Taking out the last one ends the filter.
+      press(mounted, "board-filter-participant-agent-b2");
+      assert.equal(changes.at(-1)?.participantAgentIds, null);
+      assert.deepEqual(visibleRevisions(mounted), [1, 2, 3, 4]);
+
+      for (const clearButton of [
+        "board-filter-participant-all",
+        "swarm-message-board-reset-filters",
+      ]) {
+        press(mounted, "board-filter-participant-agent-qa");
+        assert.deepEqual(visibleRevisions(mounted), [4]);
+        press(mounted, clearButton);
+        assert.deepEqual(visibleRevisions(mounted), [1, 2, 3, 4], clearButton);
+        assert.equal(isChecked(mounted, "agent-qa"), false);
+        assert.equal(
+          mounted.findByTestId("swarm-message-board-reset-filters"),
+          null,
+        );
+      }
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("keeps a selected participant listed after they lose their seat", () => {
+    const mounted = mountBoard(props);
+
+    try {
+      press(mounted, "board-filter-participant-agent-qa");
+      mounted.rerender({ tasks: [makeSharedTask("api", [])] });
+      assert.deepEqual(visibleRevisions(mounted), [4]);
+      assert.equal(isChecked(mounted, "agent-qa"), true);
+      assert.equal(
+        mounted.findByTestId("board-filter-participant-agent-b1"),
+        null,
+      );
+
+      press(mounted, "board-filter-participant-agent-qa");
+      assert.deepEqual(visibleRevisions(mounted), [1, 2, 3, 4]);
+      assert.equal(mounted.findByTestId("board-filter-participants"), null);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("clears only the participant filter when a jump targets a message it hides, and can restore it", () => {
+    const changes: BoardMessageFilter[] = [];
+    const mounted = mountBoard({
+      ...props,
+      onFilterChange: (next) => changes.push(next),
+    });
+
+    try {
+      press(mounted, "board-filter-kind-finding");
+      press(mounted, "board-filter-participant-agent-b1");
+      mounted.rerender({
+        jumpRequest: { kind: "message", revision: 2, nonce: 1 },
+      });
+      assert.deepEqual(visibleRevisions(mounted), [1, 2, 3, 4]);
+      assert.equal(changes.at(-1)?.participantAgentIds, null);
+      assert.equal(changes.at(-1)?.kind, "finding");
+      assert.ok(
+        mounted.findByTestId("swarm-message-board-jump-unfiltered-banner"),
+      );
+
+      press(mounted, "swarm-message-board-restore-filters");
+      assert.deepEqual(visibleRevisions(mounted), [1, 3]);
+      assert.deepEqual(changes.at(-1)?.participantAgentIds, ["agent-b1"]);
+      assert.equal(changes.at(-1)?.kind, "finding");
+      assert.equal(isChecked(mounted, "agent-b1"), true);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("measures the list again after the selection or the participant row changes", () => {
+    const scrollOffsets: number[] = [];
+    const listMeasures: Array<
+      (x: number, y: number, width: number, height: number) => void
+    > = [];
+    const mounted = mountBoard(
+      {
+        ...props,
+        scrollable: false,
+        onRequestExternalScroll: (offsetY) => {
+          scrollOffsets.push(offsetY);
+          return true;
+        },
+      },
+      {
+        measureListLayout: (_relativeToNode, onSuccess) => {
+          listMeasures.push(onSuccess);
+        },
+      },
+    );
+    let nonce = 0;
+    const jumpToFirst = () => {
+      nonce += 1;
+      mounted.rerender({ jumpRequest: { kind: "message", revision: 1, nonce } });
+    };
+
+    try {
+      press(mounted, "board-filter-participant-agent-b1");
+      fireLayout(mounted, "swarm-message-board-list", 80);
+      fireLayout(mounted, "board-message-card-message-1", 16);
+      jumpToFirst();
+      assert.deepEqual(scrollOffsets, [80]);
+
+      // A second participant changes nothing but the selection.
+      press(mounted, "board-filter-participant-agent-b2");
+      jumpToFirst();
+      assert.deepEqual(scrollOffsets, [80]);
+      listMeasures.at(-1)!(0, 90, 400, 300);
+      assert.deepEqual(scrollOffsets, [80, 90]);
+
+      // The row stays for as long as someone is selected, so clear the selection first.
+      press(mounted, "board-filter-participant-all");
+      fireLayout(mounted, "swarm-message-board-list", 80);
+      mounted.rerender({ pool: null });
+      assert.equal(mounted.findByTestId("board-filter-participants"), null);
+      const measuresBefore = listMeasures.length;
+      jumpToFirst();
+      assert.equal(listMeasures.length, measuresBefore + 1);
+      listMeasures.at(-1)!(0, 50, 400, 300);
+      assert.deepEqual(scrollOffsets, [80, 90, 50]);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("counts seats and held files apart, in both languages", () => {
+    const taskProps: SwarmMessageBoardProps = {
+      ...props,
+      messages: [
+        makeMessage({
+          messageId: "message-1",
+          taskId: "solo",
+          toTaskId: "api",
+        }),
+        makeMessage({ messageId: "message-2", taskId: "idle" }),
+      ],
+      messageRoutes: [],
+      tasks: [
+        { ...sharedTask, participantCount: 2, claimCount: 4 },
+        makeTask("solo", { claimMode: "exclusive", claimCount: 1 }),
+        makeTask("idle", { claimCount: 0 }),
+      ],
+    };
+
+    for (const [resource, seats, files, soloFiles] of [
+      [
+        EN_LOCALE,
+        "Participants 2/3 · Submitted 1/3",
+        "4 files",
+        "1 files",
+      ],
+      [ZH_LOCALE, "参与者 2/3 · 已提交 1/3", "4 个文件", "1 个文件"],
+    ] as const) {
+      const mounted = mountBoard({ ...taskProps, t: makeTranslator(resource) });
+      try {
+        const textOf = (testID: string) =>
+          mounted.collectText(mounted.findByTestId(testID));
+        assert.equal(textOf("board-task-participants-message-1-api"), seats);
+        assert.equal(textOf("board-task-files-message-1-api"), files);
+        assert.equal(textOf("board-task-files-message-1-solo"), soloFiles);
+        // A single-worker task has no seats, and no files means no count.
+        assert.deepEqual(
+          mounted
+            .findAllByTestIdPrefix("board-task-")
+            .map((node) => node.props.testID),
+          [
+            "board-task-files-message-1-solo",
+            "board-task-participants-message-1-api",
+            "board-task-files-message-1-api",
+          ],
+        );
+      } finally {
+        mounted.unmount();
+      }
+    }
+  });
+
+  it("stays as in v0.21 without a pool", () => {
+    const withTasks = messages.map((message) => ({ ...message, taskId: "api" }));
+    const mounted = mountBoard({
+      ...props,
+      messages: withTasks,
+      tasks: [{ ...sharedTask, claimCount: 4 }],
+      pool: undefined,
+    });
+
+    try {
+      assert.equal(mounted.findByTestId("board-filter-participants"), null);
+      assert.deepEqual(mounted.findAllByTestIdPrefix("board-task-"), []);
+      const withoutPool = mounted.collectText();
+      mounted.rerender({ tasks: [makeTask("api")] });
+      assert.equal(mounted.collectText(), withoutPool);
+
+      mounted.rerender({ pool: TEST_POOL });
+      assert.equal(
+        mounted.findByTestId("board-filter-participants"),
+        null,
+        "a pool without collaborative tasks has no one to choose from",
+      );
     } finally {
       mounted.unmount();
     }

@@ -7,16 +7,54 @@ type PluginTheme = PluginSurfaceProps["theme"];
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { WorkspaceSwarmTaskSummary } from "../shared/contracts.ts";
+import type {
+  SwarmPendingReason,
+  SwarmTaskParticipantSummary,
+  WorkspaceSwarmTaskSummary,
+} from "../shared/contracts.ts";
+import en from "./locales/swarm.en.json";
+import {
+  resolveBoardParticipantDisplay,
+  type BoardAgentDisplayMap,
+} from "./swarm-board-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
-import { isSwarmTaskOwnerInteractive } from "./swarm-dashboard-model.ts";
+import {
+  isSwarmTaskOwnerInteractive,
+  type SwarmPoolDetailState,
+} from "./swarm-dashboard-model.ts";
 import {
   isCrossWorkspaceOwner,
   navigateToSwarmAgent,
   normalizeTaskDependencies,
   type NormalizedSwarmDependency,
   type SwarmNavigationCapabilities,
+  type SwarmTaskCardModel,
+  type SwarmTaskCollaborationModel,
 } from "./swarm-task-model.ts";
+
+function useSwarmTranslator() {
+  return useTranslation(swarmMessages).t;
+}
+
+export type SwarmTranslator = ReturnType<typeof useSwarmTranslator>;
+
+type PoolErrorCode = Exclude<keyof typeof en.pool.error, "unknown">;
+
+function isPoolErrorCode(code: string): code is PoolErrorCode {
+  return code !== "unknown" && Object.hasOwn(en.pool.error, code);
+}
+
+/** Says why the server refused a worker pool request. */
+export function describeSwarmPoolError(
+  code: string,
+  t: SwarmTranslator,
+): string {
+  // The server's code for a request that fails validation has no wording of its own.
+  const known = code === "INVALID_INPUT" ? "INVALID_REQUEST" : code;
+  return isPoolErrorCode(known)
+    ? t(`pool.error.${known}`)
+    : t("pool.error.unknown", { code });
+}
 
 export interface SwarmTaskDependencyBadgesProps {
   readonly task: WorkspaceSwarmTaskSummary;
@@ -532,6 +570,670 @@ export function SwarmTaskMetaBadges({ task, theme }: SwarmTaskMetaBadgesProps) {
         <Text style={styles.blockerText}>
           {t("panel.blockerSummaryPrefix", { summary: blockerSummary })}
         </Text>
+      ) : null}
+    </View>
+  );
+}
+
+type ParticipantStatus = SwarmTaskParticipantSummary["status"];
+
+/** P9 is the most urgent priority and P0 the least. */
+function getPriorityColor(
+  priority: number,
+  colors: PluginTheme["colors"],
+): string {
+  if (priority >= 8) return colors.statusDanger;
+  if (priority >= 6) return colors.statusWarning;
+  if (priority >= 3) return colors.accent;
+  return colors.foregroundMuted;
+}
+
+/** Warning marks the reasons that wait for the user, not for other tasks. */
+function getPendingReasonColor(
+  reason: SwarmPendingReason,
+  colors: PluginTheme["colors"],
+): string {
+  switch (reason) {
+    case "ready":
+      return colors.statusSuccess;
+    case "waiting_role_capacity":
+    case "waiting_approval":
+      return colors.statusWarning;
+    case "waiting_dependency":
+    case "waiting_resource":
+      return colors.foregroundMuted;
+  }
+}
+
+function getParticipantStatusColor(
+  status: ParticipantStatus,
+  colors: PluginTheme["colors"],
+): string {
+  switch (status) {
+    case "claimed":
+    case "in_progress":
+      return colors.accent;
+    case "submitted":
+      return colors.statusSuccess;
+    case "blocked":
+    case "failed":
+      return colors.statusDanger;
+    case "revoked":
+      return colors.foregroundMuted;
+  }
+}
+
+type PoolTaskStyles = ReturnType<typeof createPoolTaskStyles>;
+
+function createPoolTaskStyles({ colors }: PluginTheme) {
+  return StyleSheet.create({
+    block: {
+      gap: 6,
+    },
+    row: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      alignItems: "center",
+      gap: 6,
+    },
+    pill: {
+      paddingHorizontal: 7,
+      paddingVertical: 3,
+      borderRadius: 999,
+      borderWidth: 1,
+    },
+    pillText: {
+      fontSize: 10.5,
+      fontWeight: "600",
+    },
+    avatar: {
+      width: 24,
+      height: 24,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+      alignItems: "center",
+      justifyContent: "center",
+      flexShrink: 0,
+    },
+    avatarLink: {
+      borderColor: `${colors.accent}48`,
+    },
+    statusDot: {
+      position: "absolute",
+      right: -2,
+      bottom: -2,
+      width: 8,
+      height: 8,
+      borderRadius: 4,
+      borderWidth: 1.5,
+      borderColor: colors.surface0,
+    },
+    btn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 7,
+      paddingVertical: 3,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+    },
+    btnText: {
+      color: colors.foreground,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    detail: {
+      gap: 8,
+      paddingTop: 8,
+      borderTopWidth: 1,
+      borderTopColor: colors.border,
+    },
+    entry: {
+      gap: 3,
+    },
+    entryName: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    entryNameText: {
+      color: colors.foreground,
+      fontSize: 11.5,
+      fontWeight: "600",
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    entryNameLink: {
+      color: colors.accent,
+    },
+    entryDisambiguator: {
+      color: colors.foregroundMuted,
+      fontSize: 10,
+      fontWeight: "600",
+      flexShrink: 0,
+    },
+    entrySummary: {
+      color: colors.foreground,
+      fontSize: 11,
+      lineHeight: 15,
+    },
+    subheading: {
+      color: colors.foreground,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    mutedText: {
+      color: colors.foregroundMuted,
+      fontSize: 11,
+      lineHeight: 15,
+    },
+    errorText: {
+      color: colors.statusDanger,
+      fontSize: 11,
+      lineHeight: 15,
+      flexShrink: 1,
+    },
+  });
+}
+
+interface TonePillProps {
+  readonly testID: string;
+  readonly label: string;
+  readonly color: string;
+  readonly theme: PluginTheme;
+  readonly styles: PoolTaskStyles;
+  readonly accessibilityLabel?: string;
+  readonly accessibilityHint?: string;
+}
+
+function TonePill({
+  testID,
+  label,
+  color,
+  theme: { colors },
+  styles,
+  accessibilityLabel,
+  accessibilityHint,
+}: TonePillProps) {
+  return (
+    <View
+      testID={testID}
+      style={[
+        styles.pill,
+        color === colors.foregroundMuted
+          ? { borderColor: colors.border, backgroundColor: colors.surface0 }
+          : { borderColor: `${color}48`, backgroundColor: `${color}18` },
+      ]}
+    >
+      <Text
+        accessibilityLabel={accessibilityLabel}
+        accessibilityHint={accessibilityHint}
+        style={[styles.pillText, { color }]}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+export interface SwarmTaskPoolBadgesProps {
+  readonly taskId: string;
+  readonly card: Pick<SwarmTaskCardModel, "pendingReason" | "priorityBadge">;
+  readonly theme: PluginTheme;
+}
+
+/** Why a pending task is waiting, and how urgent it is. */
+export function SwarmTaskPoolBadges({
+  taskId,
+  card: { pendingReason, priorityBadge },
+  theme,
+}: SwarmTaskPoolBadgesProps) {
+  const t = useSwarmTranslator();
+  const styles = useMemo(() => createPoolTaskStyles(theme), [theme]);
+
+  return (
+    <>
+      {pendingReason ? (
+        <TonePill
+          testID={`swarm-task-pending-reason-${taskId}`}
+          label={t(`pool.pendingReason.${pendingReason}`)}
+          color={getPendingReasonColor(pendingReason, theme.colors)}
+          accessibilityHint={t(`pool.pendingReasonHint.${pendingReason}`)}
+          theme={theme}
+          styles={styles}
+        />
+      ) : null}
+      {priorityBadge ? (
+        <TonePill
+          testID={`swarm-task-priority-${taskId}`}
+          label={priorityBadge.label}
+          color={getPriorityColor(priorityBadge.value, theme.colors)}
+          accessibilityLabel={t("overview.priorityBadge", {
+            priority: priorityBadge.value,
+          })}
+          theme={theme}
+          styles={styles}
+        />
+      ) : null}
+    </>
+  );
+}
+
+interface ParticipantPartProps {
+  readonly agentDisplayMap: BoardAgentDisplayMap;
+  readonly theme: PluginTheme;
+  readonly styles: PoolTaskStyles;
+  readonly t: SwarmTranslator;
+  readonly canNavigateAgent: (agentId: string) => boolean;
+  readonly onOpenAgent: (agentId: string, workspaceId: string | null) => void;
+}
+
+interface ParticipantAvatarProps extends ParticipantPartProps {
+  readonly participant: SwarmTaskParticipantSummary;
+}
+
+function ParticipantAvatar({
+  participant: { claimId, agentId, roleId, workspaceId, status },
+  agentDisplayMap,
+  theme,
+  styles,
+  t,
+  canNavigateAgent,
+  onOpenAgent,
+}: ParticipantAvatarProps) {
+  const member = resolveBoardParticipantDisplay(
+    agentId,
+    roleId,
+    agentDisplayMap,
+  );
+  const testID = `swarm-task-participant-${claimId}`;
+  const label = `${member.fullLabel} · ${t(`pool.participantStatus.${status}`)}`;
+  const face = (
+    <>
+      <Icon name={member.iconName} size={12} color={theme.colors.foreground} />
+      <View
+        style={[
+          styles.statusDot,
+          { backgroundColor: getParticipantStatusColor(status, theme.colors) },
+        ]}
+      />
+    </>
+  );
+
+  if (!canNavigateAgent(agentId)) {
+    return (
+      <View
+        testID={testID}
+        accessible
+        accessibilityLabel={label}
+        style={styles.avatar}
+      >
+        {face}
+      </View>
+    );
+  }
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityHint={t("graph.detailOpenSessionAction")}
+      hitSlop={3}
+      onPress={() => onOpenAgent(agentId, workspaceId ?? null)}
+      style={[styles.avatar, styles.avatarLink]}
+    >
+      {face}
+    </Pressable>
+  );
+}
+
+interface ParticipationEntryProps extends ParticipantPartProps {
+  readonly testID: string;
+  readonly agentId: string;
+  readonly roleId?: string;
+  readonly workspaceId?: string;
+  readonly status: ParticipantStatus;
+  /** The attempt the work was for, unless it is the current one. */
+  readonly earlierAttempt?: number;
+  readonly summary?: string;
+}
+
+function ParticipationEntry({
+  testID,
+  agentId,
+  roleId,
+  workspaceId,
+  status,
+  earlierAttempt,
+  summary,
+  agentDisplayMap,
+  theme,
+  styles,
+  t,
+  canNavigateAgent,
+  onOpenAgent,
+}: ParticipationEntryProps) {
+  const member = resolveBoardParticipantDisplay(
+    agentId,
+    roleId,
+    agentDisplayMap,
+  );
+  const navigable = canNavigateAgent(agentId);
+  const name = (
+    <>
+      <Icon
+        name={member.iconName}
+        size={12}
+        color={navigable ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={[styles.entryNameText, navigable ? styles.entryNameLink : null]}
+      >
+        {member.label}
+      </Text>
+      {member.disambiguator ? (
+        <Text numberOfLines={1} style={styles.entryDisambiguator}>
+          {member.disambiguator}
+        </Text>
+      ) : null}
+    </>
+  );
+
+  return (
+    <View testID={testID} style={styles.entry}>
+      <View style={styles.row}>
+        {navigable ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={member.fullLabel}
+            accessibilityHint={t("graph.detailOpenSessionAction")}
+            onPress={() => onOpenAgent(agentId, workspaceId ?? null)}
+            style={styles.entryName}
+          >
+            {name}
+          </Pressable>
+        ) : (
+          <View style={styles.entryName}>{name}</View>
+        )}
+        <TonePill
+          testID={`${testID}-status`}
+          label={t(`pool.participantStatus.${status}`)}
+          color={getParticipantStatusColor(status, theme.colors)}
+          theme={theme}
+          styles={styles}
+        />
+        {earlierAttempt !== undefined ? (
+          <TonePill
+            testID={`${testID}-attempt`}
+            label={t("dashboard.taskAttemptBadge", { attempt: earlierAttempt })}
+            color={theme.colors.foregroundMuted}
+            theme={theme}
+            styles={styles}
+          />
+        ) : null}
+      </View>
+      {summary ? <Text style={styles.entrySummary}>{summary}</Text> : null}
+    </View>
+  );
+}
+
+interface ParticipationDetailProps extends ParticipantPartProps {
+  readonly task: WorkspaceSwarmTaskSummary;
+  /** Participants the board already knows, shown until the details arrive. */
+  readonly participants: readonly SwarmTaskParticipantSummary[];
+  readonly state: Exclude<SwarmPoolDetailState, { readonly status: "idle" }>;
+  readonly onRetry: () => void;
+}
+
+/** What each participant delivered, in every attempt, plus results that came too late. */
+function ParticipationDetail({
+  task,
+  participants,
+  state,
+  onRetry,
+  ...part
+}: ParticipationDetailProps) {
+  const { styles, t } = part;
+  const { detail } = state;
+  const entries: readonly (SwarmTaskParticipantSummary & {
+    readonly taskAttempt?: number;
+  })[] = detail
+    ? [...detail.participants, ...detail.participations]
+    : participants;
+  const lateProposals = detail?.lateProposals ?? [];
+  const currentAttempt = task.attempt ?? 1;
+  const toEarlierAttempt = (attempt: number | undefined) =>
+    attempt !== undefined && attempt < currentAttempt ? attempt : undefined;
+
+  return (
+    <View
+      testID={`swarm-task-participation-detail-${task.taskId}`}
+      style={styles.detail}
+    >
+      {entries.map((entry) => (
+        <ParticipationEntry
+          key={entry.claimId}
+          testID={`swarm-task-participation-${entry.claimId}`}
+          agentId={entry.agentId}
+          roleId={entry.roleId}
+          workspaceId={entry.workspaceId}
+          status={entry.status}
+          earlierAttempt={toEarlierAttempt(entry.taskAttempt)}
+          summary={entry.summary}
+          {...part}
+        />
+      ))}
+      {entries.length === 0 && state.status === "ready" ? (
+        <Text style={styles.mutedText}>{t("board.openSeat")}</Text>
+      ) : null}
+      {state.status === "loading" && !detail ? (
+        <Text style={styles.mutedText}>{t("events.loadingOlderAction")}</Text>
+      ) : null}
+
+      {lateProposals.length > 0 ? (
+        <View
+          testID={`swarm-task-late-results-${task.taskId}`}
+          style={styles.block}
+        >
+          <Text style={styles.subheading}>
+            {t("board.settle.lateTitle", { count: lateProposals.length })}
+          </Text>
+          <Text style={styles.mutedText}>{t("board.settle.lateHint")}</Text>
+          {lateProposals.map((proposal) => (
+            <ParticipationEntry
+              key={`late-${proposal.authorAgentId}-${proposal.revision}`}
+              testID={`swarm-task-late-result-${proposal.revision}`}
+              agentId={proposal.authorAgentId}
+              roleId={
+                entries.find(
+                  ({ agentId }) => agentId === proposal.authorAgentId,
+                )?.roleId
+              }
+              status={proposal.status === "done" ? "submitted" : "failed"}
+              earlierAttempt={toEarlierAttempt(proposal.attempt)}
+              summary={proposal.summary}
+              {...part}
+            />
+          ))}
+        </View>
+      ) : null}
+
+      {state.status === "error" ? (
+        <View
+          testID={`swarm-task-participation-error-${task.taskId}`}
+          accessibilityRole="alert"
+          style={styles.row}
+        >
+          <Text style={styles.errorText}>
+            {state.code !== null
+              ? describeSwarmPoolError(state.code, t)
+              : t("pool.requestFailed", {
+                  error: state.error ?? "unknown error",
+                })}
+          </Text>
+          <Pressable
+            testID={`swarm-task-participation-retry-${task.taskId}`}
+            accessibilityRole="button"
+            onPress={onRetry}
+            style={styles.btn}
+          >
+            <Text style={styles.btnText}>{t("dashboard.retryAction")}</Text>
+          </Pressable>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export interface SwarmTaskParticipantsProps
+  extends Omit<ParticipantPartProps, "styles" | "t"> {
+  readonly task: WorkspaceSwarmTaskSummary;
+  readonly collaboration: SwarmTaskCollaborationModel;
+  /** The details are open while this state is about `task`. */
+  readonly poolDetail: SwarmPoolDetailState;
+  readonly onLoadDetail: (taskId: string) => void;
+  readonly onCloseDetail: () => void;
+}
+
+/** Who works on a collaborative task and how close it is to settling. */
+export function SwarmTaskParticipants({
+  task,
+  collaboration,
+  poolDetail,
+  onLoadDetail,
+  onCloseDetail,
+  ...shared
+}: SwarmTaskParticipantsProps) {
+  const t = useSwarmTranslator();
+  const { theme } = shared;
+  const styles = useMemo(() => createPoolTaskStyles(theme), [theme]);
+  const part: ParticipantPartProps = { ...shared, styles, t };
+  const { taskId, status } = task;
+  const {
+    participants,
+    visibleParticipants,
+    overflowCount,
+    participantCount,
+    submittedCount,
+    maxParticipants,
+    settlement,
+    quorumTarget,
+  } = collaboration;
+  const seatCount = maxParticipants ?? participantCount;
+  const quorum = quorumTarget ?? seatCount;
+  const quorumReached =
+    settlement !== "all" &&
+    submittedCount >= quorum &&
+    status !== "done" &&
+    status !== "failed";
+  const openDetail =
+    poolDetail.status !== "idle" && poolDetail.taskId === taskId
+      ? poolDetail
+      : null;
+
+  return (
+    <View testID={`swarm-task-participants-${taskId}`} style={styles.block}>
+      <View style={styles.row}>
+        {visibleParticipants.map((participant) => (
+          <ParticipantAvatar
+            key={participant.claimId}
+            participant={participant}
+            {...part}
+          />
+        ))}
+        {overflowCount > 0 ? (
+          <Text
+            testID={`swarm-task-participants-overflow-${taskId}`}
+            style={styles.mutedText}
+          >
+            {t("board.recipientsOverflowBadge", { count: overflowCount })}
+          </Text>
+        ) : null}
+        <Pressable
+          testID={`swarm-task-participants-toggle-${taskId}`}
+          accessibilityRole="button"
+          accessibilityState={{ expanded: openDetail !== null }}
+          onPress={() => {
+            if (openDetail) onCloseDetail();
+            else onLoadDetail(taskId);
+          }}
+          style={styles.btn}
+        >
+          <Text style={styles.btnText}>
+            {maxParticipants === null
+              ? t("board.participantsTitle", { count: participantCount })
+              : t("overview.participantCount", {
+                  count: participantCount,
+                  max: maxParticipants,
+                })}
+          </Text>
+          <Icon
+            name={openDetail ? "ChevronDown" : "ChevronRight"}
+            size={12}
+            color={theme.colors.foregroundMuted}
+          />
+        </Pressable>
+      </View>
+
+      <View style={styles.row}>
+        <TonePill
+          testID={`swarm-task-participants-progress-${taskId}`}
+          label={
+            settlement === "all"
+              ? t("overview.submittedProgress", {
+                  submitted: submittedCount,
+                  total: seatCount,
+                })
+              : t("overview.quorumProgress", {
+                  submitted: submittedCount,
+                  quorum,
+                })
+          }
+          color={theme.colors.foregroundMuted}
+          accessibilityLabel={t("overview.progressA11y", {
+            submitted: submittedCount,
+            total: seatCount,
+            quorum,
+          })}
+          theme={theme}
+          styles={styles}
+        />
+        {settlement === "quorum" ? null : (
+          <TonePill
+            testID={`swarm-task-participants-settlement-${taskId}`}
+            label={t(`pool.settlement.${settlement}`)}
+            color={theme.colors.foregroundMuted}
+            theme={theme}
+            styles={styles}
+          />
+        )}
+        {quorumReached ? (
+          <TonePill
+            testID={`swarm-task-participants-quorum-${taskId}`}
+            label={t("overview.quorumReached")}
+            color={theme.colors.accent}
+            theme={theme}
+            styles={styles}
+          />
+        ) : null}
+      </View>
+
+      {openDetail ? (
+        <ParticipationDetail
+          task={task}
+          participants={participants}
+          state={openDetail}
+          onRetry={() => onLoadDetail(taskId)}
+          {...part}
+        />
       ) : null}
     </View>
   );

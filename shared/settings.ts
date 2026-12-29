@@ -10,6 +10,7 @@ import { z } from "zod";
 export const PLUGIN_ID = "paseo-team-manager";
 export { getMemberMaxConcurrency, MAX_MEMBER_CONCURRENCY };
 export {
+  downgradeTeamSettingsV022ToV021,
   downgradeTeamSettingsV021ToV020,
   downgradeTeamSettingsV020ToV019,
   downgradeTeamSettingsV019ToV018,

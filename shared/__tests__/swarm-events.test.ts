@@ -1,4 +1,7 @@
+import { claimSwarmPoolTask, updateSwarmClaim } from "../swarm-assignment.ts";
 import { postSwarmMessage } from "../swarm-board.ts";
+import { enqueueSwarmTasks } from "../swarm-task-pool.ts";
+import type { PoolWorker, SwarmWorkerPool } from "../swarm-worker-pool.ts";
 import {
   appendSwarmEvents, deriveSwarmEvents, MAX_SWARM_EVENT_BYTES, paginateSwarmEvents,
   mergeSwarmEvents, readSwarmJournal, SwarmEventSchema, SwarmJournalSchema, type SwarmEventDraft,
@@ -11,6 +14,74 @@ export function testSwarmEvents(kit: SwarmTestKit) {
   const journal = readSwarmJournal(null);
   const timing = { revision: 4, atMs: 9 };
   const event = { kind: "task_updated" as const, taskId: "task" };
+
+  test("collaborative claims keep the parent ownerless and journal each seat through settlement", () => {
+    const queued = success(enqueueSwarmTasks(kit.empty(), {
+      actor: kit.commander, nowMs: 2, operationId: "enqueue",
+      tasks: [{ taskId: "T1", title: "Review", goal: "Review", roleId: "backend",
+        claimMode: "collaborative", maxParticipants: 2, settlement: "quorum", quorum: 1 }],
+    })).board;
+    const worker: PoolWorker = {
+      ...kit.scope, parentAgentId: kit.commander.agentId, roleId: kit.worker.roleId,
+      workerId: "one", agentId: kit.worker.agentId, provider: "codex", model: "model", workspaceId: "main",
+      state: "idle", assignment: null, workerVersion: 1, idleSinceMs: 1, createdAtMs: 1, updatedAtMs: 1,
+    };
+    const context = { worker, workerEpoch: 1 };
+    const second = { worker: { ...worker, workerId: "two", agentId: kit.other.agentId }, workerEpoch: 2 };
+    const first = success(claimSwarmPoolTask(queued, { actor: kit.worker, operationId: "claim", nowMs: 3 }, context));
+    assert.ok(first.claim);
+    assert.equal(first.board.tasks[0].ownerAgentId, null);
+    const events = (from: typeof queued, to: typeof queued) => {
+      const drafts = deriveSwarmEvents({ board: from, reservations: [] }, { board: to, reservations: [] }, timing);
+      return appendSwarmEvents(journal, drafts, timing).events;
+    };
+    const claimed = events(queued, first.board);
+    assert.ok(!claimed.some(event => event.kind === "claimed"));
+    assert.partialDeepStrictEqual(claimed.find(event => event.kind === "participant_changed"), {
+      claimId: first.claim.claimId, workerId: "one", slotId: "slot-1", ownerAgentId: kit.worker.agentId,
+    });
+    const scheduled = deriveSwarmEvents({ board: queued, reservations: [] }, { board: first.board, reservations: [] }, {
+      ...timing, explicitEvents: [{ kind: "claimed", taskId: "T1", ownerAgentId: kit.worker.agentId, attempt: 1 }],
+    });
+    assert.deepEqual(appendSwarmEvents(journal, scheduled, timing).events, claimed);
+    const joined = success(claimSwarmPoolTask(first.board, { actor: kit.other, operationId: "join", nowMs: 4 }, second));
+    assert.ok(joined.claim);
+    const participants = (from: typeof queued, to: typeof queued) =>
+      events(from, to).filter(event => event.kind === "participant_changed").map(event => [event.claimId, event.summary]);
+    assert.deepEqual(participants(first.board, joined.board), [[joined.claim.claimId, "claimed"]]);
+    const done = success(updateSwarmClaim(joined.board, {
+      actor: kit.worker, operationId: "finish", nowMs: 5, claimId: first.claim.claimId, claimVersion: 1,
+      status: "done", evidence: "private evidence",
+    }, context)).board;
+    assert.deepEqual(participants(joined.board, done), [[first.claim.claimId, "submitted"], [joined.claim.claimId, "revoked"]]);
+    assert.deepEqual(events(done, done), []);
+    assert.ok(!JSON.stringify(events(joined.board, done)).includes("private evidence"));
+  });
+
+  test("pool and worker changes are distinct, public and silent on replay", () => {
+    const base = { board: kit.empty(), reservations: [] };
+    const pool: SwarmWorkerPool = {
+      ...kit.scope, poolVersion: 1, desiredByRole: { backend: 1 }, leases: [], workers: [{
+        ...kit.scope, roleId: "backend", workerId: "one", agentId: null, parentAgentId: kit.commander.agentId,
+        provider: "codex", model: "model", workspaceId: "private-workspace", state: "provisioning",
+        workerVersion: 1, assignment: null, idleSinceMs: null, createdAtMs: 1, updatedAtMs: 1,
+      }],
+    };
+    const created = { ...base, workerPool: pool };
+    const started = appendSwarmEvents(journal, deriveSwarmEvents(base, created, timing), timing);
+    assert.deepEqual(started.events.map(event => event.kind), ["pool_changed", "worker_changed"]);
+    assert.ok(!JSON.stringify(started.events).includes("private-workspace"));
+    const opened = { ...base, workerPool: { ...pool, poolVersion: 2, workers: [
+      { ...pool.workers[0], workerVersion: 2, agentId: "w1", state: "opening" as const },
+    ] } };
+    const changed = deriveSwarmEvents(created, opened, timing);
+    assert.partialDeepStrictEqual(changed.find(event => event.kind === "worker_changed"), {
+      workerId: "one", ownerAgentId: "w1", summary: "opening",
+    });
+    assert.deepEqual(deriveSwarmEvents(opened, structuredClone(opened), timing), []);
+    assert.equal(SwarmEventSchema.safeParse({ ...timing, seq: 1, kind: "worker_changed" }).success, false);
+    assert.equal(SwarmEventSchema.safeParse({ ...timing, seq: 1, kind: "participant_changed", taskId: "T" }).success, false);
+  });
 
   test("contract and message share a revision with independent sequence cursors, replay is silent", () => {
     const before = { board: running(), reservations: [] };

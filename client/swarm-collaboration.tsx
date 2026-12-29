@@ -9,10 +9,17 @@ import { useCallback, useMemo, useRef } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type {
   SwarmDashboardProjectionV1,
+  SwarmPoolProjection,
+  SwarmTaskParticipantSummary,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmContractSummary,
   WorkspaceSwarmFileClaimSummary,
 } from "../shared/contracts.ts";
+import {
+  buildBoardFileOccupancy,
+  listBoardCollaborators,
+  resolveBoardParticipantDisplay,
+} from "./swarm-board-model.ts";
 import {
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
@@ -25,12 +32,18 @@ import {
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import {
+  buildSwarmTaskCardModel,
   navigateToSwarmAgent,
   type SwarmNavigationCapabilities,
 } from "./swarm-task-model.ts";
 
 export interface SwarmCollaborationViewProps {
   readonly board: WorkspaceSwarmBoardSummary;
+  /**
+   * The run's worker pool, from the activity store's snapshot. Adds the seats and
+   * settlement of collaborative tasks. Without it, the view stays as in v0.21.
+   */
+  readonly pool?: SwarmPoolProjection | null;
   readonly currentWorkspaceId: string;
   readonly agentLabelById: ReadonlyMap<string, string>;
   readonly agentDisplayPartsById?: ReadonlyMap<string, SwarmAgentDisplayParts>;
@@ -65,6 +78,24 @@ function getContractStatusLabelKey(
   }
 }
 
+function getSeatStatusColor(
+  status: SwarmTaskParticipantSummary["status"],
+  colors: PluginTheme["colors"],
+): string {
+  switch (status) {
+    case "claimed":
+    case "in_progress":
+      return colors.accent;
+    case "submitted":
+      return colors.statusSuccess;
+    case "blocked":
+    case "failed":
+      return colors.statusDanger;
+    case "revoked":
+      return colors.foregroundMuted;
+  }
+}
+
 function formatShortTime(tsMs: number): string {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
   try {
@@ -79,6 +110,7 @@ function formatShortTime(tsMs: number): string {
 
 export function SwarmCollaborationView({
   board,
+  pool,
   currentWorkspaceId,
   agentLabelById,
   agentDisplayPartsById,
@@ -94,9 +126,25 @@ export function SwarmCollaborationView({
 }: SwarmCollaborationViewProps) {
   const { t } = useTranslation(swarmMessages);
   const contracts = board.contracts ?? [];
-  const fileClaims = board.fileClaims ?? [];
+  const fileOccupancy = useMemo(
+    () => buildBoardFileOccupancy(board.fileClaims),
+    [board.fileClaims],
+  );
   const recentMessages = board.recentMessages ?? [];
   const brief = board.brief ?? null;
+
+  const hasPool = pool != null;
+  const collaborativeTasks = useMemo(() => {
+    if (!hasPool) return [];
+    return board.tasks
+      .flatMap((task) => {
+        const { collaboration, group } = buildSwarmTaskCardModel(task);
+        return collaboration
+          ? [{ task, collaboration, finished: group === "done" }]
+          : [];
+      })
+      .sort((a, b) => Number(a.finished) - Number(b.finished));
+  }, [board.tasks, hasPool]);
 
   const contractsSectionOffsetYRef = useRef<number | null>(null);
   const contractsListOffsetYRef = useRef<number | null>(null);
@@ -303,6 +351,14 @@ export function SwarmCollaborationView({
           flexShrink: 1,
           minWidth: 0,
           maxWidth: "100%",
+        },
+        seatRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+        },
+        seatStatus: {
+          flexShrink: 0,
         },
       }),
     [theme],
@@ -565,29 +621,270 @@ export function SwarmCollaborationView({
         )}
       </View>
 
-      {/* 3. File Claims */}
+      {/* 3. Participants: seats and settlement of collaborative tasks (pool only) */}
+      {collaborativeTasks.length > 0 ? (
+        <View
+          style={styles.sectionCard}
+          testID="swarm-collaboration-participants-section"
+        >
+          <View style={styles.sectionHeader}>
+            <Icon name="Users" size={14} color={theme.colors.accent} />
+            <Text style={styles.sectionTitle}>
+              {t("board.participantsTitle", {
+                count: listBoardCollaborators(board.tasks).length,
+              })}
+            </Text>
+          </View>
+
+          <View style={styles.listGap}>
+            {collaborativeTasks.map(({ task, collaboration, finished }) => {
+              const {
+                participants,
+                participantCount,
+                submittedCount,
+                maxParticipants,
+                settlement,
+                quorumTarget,
+              } = collaboration;
+              const seatCount = maxParticipants ?? participantCount;
+              // A participant moves to the end of the server's list when they submit.
+              // Sorting by seat keeps every row in place.
+              const seats = [...participants].sort((a, b) =>
+                (a.slotId ?? "").localeCompare(b.slotId ?? "", undefined, {
+                  numeric: true,
+                }),
+              );
+              const outcome =
+                task.status === "done"
+                  ? {
+                      label: t("board.settle.settledBadge"),
+                      color: theme.colors.statusSuccess,
+                    }
+                  : task.status === "failed"
+                    ? {
+                        label: t("dashboard.taskStatusFailed"),
+                        color: theme.colors.statusDanger,
+                      }
+                    : quorumTarget !== null && submittedCount >= quorumTarget
+                      ? {
+                          label: t("overview.quorumReached"),
+                          color: theme.colors.accent,
+                        }
+                      : null;
+
+              return (
+                <View
+                  key={task.taskId}
+                  style={styles.itemCard}
+                  testID={`swarm-collaboration-task-${task.taskId}`}
+                >
+                  <View style={styles.itemHeader}>
+                    <Text
+                      numberOfLines={2}
+                      ellipsizeMode="tail"
+                      style={styles.itemTitle}
+                    >
+                      {task.title}
+                    </Text>
+                    {onJumpToTask ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => onJumpToTask(task.taskId)}
+                        style={styles.linkPill}
+                      >
+                        <Icon
+                          name="CornerDownRight"
+                          size={10}
+                          color={theme.colors.accent}
+                        />
+                        <Text style={styles.pillTextAccent}>
+                          {t("collaboration.contractTaskLink", {
+                            taskId: task.taskId,
+                          })}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.titleRow}>
+                    <View style={[styles.pill, styles.pillMuted]}>
+                      <Text style={styles.pillTextMuted}>
+                        {t("overview.participantCount", {
+                          count: participantCount,
+                          max: seatCount,
+                        })}
+                      </Text>
+                    </View>
+                    {settlement === "quorum" ? null : (
+                      <View style={[styles.pill, styles.pillMuted]}>
+                        <Text style={styles.pillTextMuted}>
+                          {t(`pool.settlement.${settlement}`)}
+                        </Text>
+                      </View>
+                    )}
+                    <View
+                      style={[styles.pill, styles.pillMuted]}
+                      testID={`swarm-collaboration-progress-${task.taskId}`}
+                    >
+                      <Text
+                        accessibilityLabel={t("overview.progressA11y", {
+                          submitted: submittedCount,
+                          total: seatCount,
+                          quorum: quorumTarget ?? seatCount,
+                        })}
+                        style={styles.pillTextMuted}
+                      >
+                        {settlement === "all"
+                          ? t("overview.submittedProgress", {
+                              submitted: submittedCount,
+                              total: seatCount,
+                            })
+                          : t("overview.quorumProgress", {
+                              submitted: submittedCount,
+                              quorum: quorumTarget ?? seatCount,
+                            })}
+                      </Text>
+                    </View>
+                    {outcome ? (
+                      <View
+                        style={[
+                          styles.pill,
+                          {
+                            backgroundColor: `${outcome.color}18`,
+                            borderColor: `${outcome.color}48`,
+                          },
+                        ]}
+                        testID={`swarm-collaboration-outcome-${task.taskId}`}
+                      >
+                        <Text
+                          style={[
+                            styles.pillTextMuted,
+                            { color: outcome.color },
+                          ]}
+                        >
+                          {outcome.label}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  {finished
+                    ? null
+                    : seats.map((seat) => {
+                        const member = resolveBoardParticipantDisplay(
+                          seat.agentId,
+                          seat.roleId,
+                          agentDisplayPartsById ?? agentLabelById,
+                        );
+                        const statusColor = getSeatStatusColor(
+                          seat.status,
+                          theme.colors,
+                        );
+                        return (
+                          <View
+                            key={seat.claimId}
+                            style={styles.seatRow}
+                            testID={`swarm-collaboration-seat-${seat.claimId}`}
+                          >
+                            {seat.slotId ? (
+                              <Text style={styles.disambiguatorTag}>
+                                {t("board.seatLabel", {
+                                  seat: seat.slotId.replace("slot-", ""),
+                                })}
+                              </Text>
+                            ) : null}
+                            <Icon
+                              name={member.iconName}
+                              size={12}
+                              color={theme.colors.foregroundMuted}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              ellipsizeMode="tail"
+                              style={[styles.bodyText, styles.truncatableText]}
+                            >
+                              {member.label}
+                            </Text>
+                            {member.disambiguator ? (
+                              <Text
+                                numberOfLines={1}
+                                style={styles.disambiguatorTag}
+                              >
+                                {member.disambiguator}
+                              </Text>
+                            ) : null}
+                            <View
+                              style={[
+                                styles.pill,
+                                styles.seatStatus,
+                                {
+                                  backgroundColor: `${statusColor}18`,
+                                  borderColor: `${statusColor}48`,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.pillTextMuted,
+                                  { color: statusColor },
+                                ]}
+                              >
+                                {t(`pool.participantStatus.${seat.status}`)}
+                              </Text>
+                            </View>
+                          </View>
+                        );
+                      })}
+
+                  {!finished && seatCount > participantCount ? (
+                    <View
+                      style={styles.titleRow}
+                      testID={`swarm-collaboration-open-seats-${task.taskId}`}
+                    >
+                      {Array.from(
+                        { length: seatCount - participantCount },
+                        (_, index) => (
+                          <View
+                            key={`open-${index}`}
+                            style={[styles.pill, styles.pillMuted]}
+                          >
+                            <Text style={styles.pillTextMuted}>
+                              {t("board.openSeat")}
+                            </Text>
+                          </View>
+                        ),
+                      )}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        </View>
+      ) : null}
+
+      {/* 4. File Claims: one row per claim, workspace, and path */}
       <View style={styles.sectionCard}>
         <View style={styles.sectionHeader}>
           <Icon name="FileCode" size={14} color={theme.colors.accent} />
           <Text style={styles.sectionTitle}>
-            {t("collaboration.fileClaimsTitle", { count: fileClaims.length })}
+            {t("collaboration.fileClaimsTitle", {
+              count: fileOccupancy.length,
+            })}
           </Text>
         </View>
 
-        {fileClaims.length === 0 ? (
+        {fileOccupancy.length === 0 ? (
           <Text style={styles.mutedText}>
             {t("collaboration.fileClaimsEmpty")}
           </Text>
         ) : (
           <View style={styles.listGap}>
-            {fileClaims.map((claim) => {
+            {fileOccupancy.map((claim) => {
               const ownerName =
                 agentLabelById.get(claim.ownerAgentId) ?? claim.ownerAgentId;
               return (
-                <View
-                  key={`claim-${claim.path}-${claim.taskId}`}
-                  style={styles.itemCard}
-                >
+                <View key={claim.key} style={styles.itemCard}>
                   <View style={styles.itemHeader}>
                     <Text
                       numberOfLines={1}
@@ -735,6 +1032,14 @@ export function SwarmCollaborationView({
                         </Text>
                       </Pressable>
                     ) : null}
+
+                    {hasPool && claim.claimId ? (
+                      <View style={[styles.pill, styles.pillMuted]}>
+                        <Text style={styles.pillTextMuted}>
+                          {t("board.fileClaimRef", { claimId: claim.claimId })}
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
                 </View>
               );
@@ -743,7 +1048,7 @@ export function SwarmCollaborationView({
         )}
       </View>
 
-      {/* 4. Recent Messages */}
+      {/* 5. Recent Messages */}
       <View style={styles.sectionCard}>
         <View style={styles.sectionHeader}>
           <Icon name="MessageSquare" size={14} color={theme.colors.accent} />

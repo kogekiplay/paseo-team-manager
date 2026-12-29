@@ -1,18 +1,28 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import * as contractsModule from "../../shared/contracts.ts";
 import type {
+  SwarmBoardDetailInput,
+  SwarmBoardDetailOutput,
   SwarmEvent,
+  SwarmPoolProjection,
+  SwarmPoolWorkerSummary,
+  SwarmTaskParticipantSummary,
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
+  WorkspaceSwarmFileClaimSummary,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
   WorkspaceTeamAgent,
+  WorkspaceTeamStateOutput,
 } from "../../shared/contracts.ts";
+import * as iconModule from "../../shared/icon.ts";
+import * as policyModule from "../../shared/policy.ts";
+import * as settingsModule from "../../shared/settings.ts";
 import * as settingsLayoutModelModule from "../settings-layout-model.ts";
 import {
   buildSwarmHierarchyTree,
@@ -23,10 +33,16 @@ import {
   shouldSubscribeSwarmUpdates,
   SWARM_PANEL_SUBTABS,
 } from "../settings-layout-model.ts";
+import * as swarmModeModule from "../../shared/swarm-mode.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import * as swarmBoardModelModule from "../swarm-board-model.ts";
+import type * as SwarmCollaborationModule from "../swarm-collaboration.tsx";
 import * as swarmDashboardModelModule from "../swarm-dashboard-model.ts";
+import type * as SwarmEventDrawerModule from "../swarm-event-drawer.tsx";
 import * as swarmTaskModelModule from "../swarm-task-model.ts";
 import type * as SwarmPanelSectionModule from "../swarm-panel-section.tsx";
+import type * as TeamPanelModule from "../team-panel.tsx";
+import * as teamStateModule from "../team-state.ts";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
@@ -4559,5 +4575,1428 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
       }),
       false,
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.22.0 worker pool: panel card, activity feed, and collaboration view.
+// Each view renders once with its real models and wording. Effects do not run,
+// except in `createLiveView`.
+// ---------------------------------------------------------------------------
+
+interface ViewNode {
+  readonly type: unknown;
+  readonly props: Readonly<Record<string, unknown>>;
+  readonly children: readonly unknown[];
+}
+
+type ViewLocale = "en" | "zh-CN";
+const VIEW_LOCALES: readonly ViewLocale[] = ["en", "zh-CN"];
+
+function readViewLocale(fileName: string): unknown {
+  return JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "client", "locales", fileName), "utf8"),
+  );
+}
+
+const VIEW_WORDING = {
+  en: {
+    messages: readViewLocale("en.json"),
+    swarmMessages: readViewLocale("swarm.en.json"),
+  },
+  "zh-CN": {
+    messages: readViewLocale("zh-CN.json"),
+    swarmMessages: readViewLocale("swarm.zh-CN.json"),
+  },
+} as const;
+
+function readWording(
+  resource: unknown,
+  key: string,
+  params: Readonly<Record<string, unknown>> = {},
+): string {
+  const text = key
+    .split(".")
+    .reduce<unknown>(
+      (node, part) => (node as Record<string, unknown> | undefined)?.[part],
+      resource,
+    );
+  assert.ok(typeof text === "string", `Missing wording for ${key}`);
+  return text.replace(/\{\{(\w+)\}\}/g, (_placeholder, name: string) => {
+    assert.ok(name in params, `${key} needs ${name}`);
+    return String(params[name]);
+  });
+}
+
+const renderOnceReact = {
+  Fragment: "Fragment",
+  createElement: (
+    type: unknown,
+    props: Record<string, unknown> | null,
+    ...children: unknown[]
+  ): ViewNode => ({
+    type,
+    props: props ?? {},
+    children: children.flat(Number.POSITIVE_INFINITY),
+  }),
+  useCallback: (callback: unknown) => callback,
+  useEffect: () => {},
+  useMemo: (factory: () => unknown) => factory(),
+  useRef: (current: unknown) => ({ current }),
+  useState: (initial: unknown) => [
+    typeof initial === "function" ? initial() : initial,
+    () => {},
+  ],
+};
+
+/** Exports to replace, by import specifier. */
+type ViewOverrides = Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+
+function loadView<Module>(
+  fileName: string,
+  locale: ViewLocale,
+  overrides: ViewOverrides = {},
+): Module {
+  const filePath = path.join(REPO_ROOT, "client", fileName);
+  const { outputText } = ts.transpileModule(fs.readFileSync(filePath, "utf8"), {
+    fileName: filePath,
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.React,
+      esModuleInterop: true,
+    },
+  });
+  const getPalette = () => ({ bg: "#111111", border: "#222222", text: "#eeeeee" });
+  const modules: Readonly<Record<string, object>> = {
+    react: renderOnceReact,
+    "react-native": {
+      Pressable: "Pressable",
+      StyleSheet: { create: (styles: unknown) => styles },
+      Text: "Text",
+      View: "View",
+    },
+    "@getpaseo/plugin/client": {
+      useRpc: () => async () => ({ found: false, board: null }),
+      useSubscription: () => {},
+      useTranslation: (resource: unknown) => ({
+        locale,
+        t: (key: string, params?: Readonly<Record<string, unknown>>) =>
+          readWording(resource, key, params),
+      }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      FlatList: "FlatList",
+      Icon: "Icon",
+      Modal: "Modal",
+      ScrollView: "ScrollView",
+      useToast: () => ({ show: () => {} }),
+    },
+    "../shared/contracts.ts": contractsModule,
+    "./messages.ts": VIEW_WORDING[locale],
+    "./model-spec-pills.tsx": {
+      getSwarmBadgePalette: getPalette,
+      getWorktreeBadgePalette: getPalette,
+    },
+    "./settings-layout-model.ts": settingsLayoutModelModule,
+    "./swarm-board-model.ts": swarmBoardModelModule,
+    "./swarm-dashboard-model.ts": swarmDashboardModelModule,
+    "./swarm-task-links.tsx": {
+      SwarmTaskDependencyBadges: "SwarmTaskDependencyBadges",
+      SwarmTaskMetaBadges: "SwarmTaskMetaBadges",
+      SwarmTaskOwnerLink: "SwarmTaskOwnerLink",
+    },
+    "./swarm-task-model.ts": swarmTaskModelModule,
+    "./swarm-translations.ts": VIEW_WORDING[locale],
+  };
+  const importModule = (specifier: string): object => {
+    assert.ok(
+      specifier in modules || specifier in overrides,
+      `Unexpected import: ${specifier}`,
+    );
+    return { ...modules[specifier], ...overrides[specifier] };
+  };
+  const exported = {};
+  new Function("exports", "require", "React", outputText)(
+    exported,
+    importModule,
+    importModule("react"),
+  );
+  return exported as Module;
+}
+
+/** Runs one view with its state and effects. Load the view with `react`. */
+function createLiveView() {
+  interface StateHook {
+    value: unknown;
+    readonly set: (next: unknown) => void;
+  }
+  interface DepsHook {
+    deps?: readonly unknown[];
+    value?: unknown;
+    cleanup?: (() => void) | void;
+  }
+
+  const hooks: unknown[] = [];
+  const effects: Array<() => void> = [];
+  let hookIndex = 0;
+  let isStale = true;
+  let renderRoot = (): unknown => null;
+  let tree: unknown = null;
+
+  function useHook<Hook>(create: () => Hook): Hook {
+    const index = hookIndex;
+    hookIndex += 1;
+    if (index === hooks.length) hooks.push(create());
+    return hooks[index] as Hook;
+  }
+
+  /** The hook, and whether its dependencies changed since the last render. */
+  function useDeps(deps?: readonly unknown[]): readonly [DepsHook, boolean] {
+    const hook = useHook((): DepsHook => ({}));
+    const { deps: prev } = hook;
+    hook.deps = deps;
+    const isSame =
+      prev?.length === deps?.length &&
+      deps?.every((dep, index) => Object.is(dep, prev?.[index]));
+    return [hook, !isSame];
+  }
+
+  const useMemo = (factory: () => unknown, deps?: readonly unknown[]) => {
+    const [hook, hasChanged] = useDeps(deps);
+    if (hasChanged) hook.value = factory();
+    return hook.value;
+  };
+
+  const react = {
+    useCallback: (callback: unknown, deps?: readonly unknown[]) =>
+      useMemo(() => callback, deps),
+    useEffect: (
+      effect: () => (() => void) | void,
+      deps?: readonly unknown[],
+    ) => {
+      const [hook, hasChanged] = useDeps(deps);
+      if (!hasChanged) return;
+      effects.push(() => {
+        hook.cleanup?.();
+        hook.cleanup = effect();
+      });
+    },
+    useMemo,
+    useRef: (current: unknown) => useHook(() => ({ current })),
+    useState: (initial: unknown) => {
+      const hook = useHook((): StateHook => ({
+        value: typeof initial === "function" ? initial() : initial,
+        set: (next) => {
+          const value = typeof next === "function" ? next(hook.value) : next;
+          if (Object.is(value, hook.value)) return;
+          hook.value = value;
+          isStale = true;
+        },
+      }));
+      return [hook.value, hook.set];
+    },
+  };
+
+  function render(): void {
+    hookIndex = 0;
+    isStale = false;
+    tree = renderRoot();
+    // TeamWorkspacePanel only passes its props on to the actual panel.
+    while (typeof (tree as ViewNode).type === "function") {
+      const { type, props } = tree as ViewNode;
+      tree = (type as (props: unknown) => unknown)(props);
+    }
+    for (const runEffect of effects.splice(0)) runEffect();
+  }
+
+  return {
+    react,
+    /** Renders until nothing changes anymore and every answered request is applied. */
+    async settle(root?: () => unknown): Promise<unknown> {
+      if (root) renderRoot = root;
+      for (let pass = 0; pass < 20; pass += 1) {
+        if (isStale) render();
+        await new Promise((resolve) => setImmediate(resolve));
+        if (!isStale) return tree;
+      }
+      throw new Error("The view never comes to rest");
+    },
+    unmount(): void {
+      for (const hook of hooks) (hook as DepsHook).cleanup?.();
+    },
+  };
+}
+
+function findViewNodes(
+  node: unknown,
+  matches: (node: ViewNode) => boolean,
+): readonly ViewNode[] {
+  if (!node || typeof node !== "object") return [];
+  const viewNode = node as ViewNode;
+  return [
+    ...(matches(viewNode) ? [viewNode] : []),
+    ...viewNode.children.flatMap((child) => findViewNodes(child, matches)),
+  ];
+}
+
+function findViewByTestId(node: unknown, testID: string): ViewNode | undefined {
+  return findViewNodes(node, ({ props }) => props.testID === testID)[0];
+}
+
+function readPlainText(node: unknown): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (!node || typeof node !== "object") return "";
+  return (node as ViewNode).children.map(readPlainText).join("");
+}
+
+/** What a reader sees below a node, one entry per Text. */
+function readTexts(node: unknown): readonly string[] {
+  return findViewNodes(node, ({ type }) => type === "Text").map(readPlainText);
+}
+
+const VIEW_THEME = {
+  colors: {
+    accent: "#3b82f6",
+    accentForeground: "#ffffff",
+    border: "#2e3440",
+    foreground: "#e5e9f0",
+    foregroundMuted: "#9aa5b1",
+    statusDanger: "#ef4444",
+    statusSuccess: "#22c55e",
+    statusWarning: "#f59e0b",
+    surface0: "#0f172a",
+    surface1: "#1e293b",
+    surface2: "#334155",
+  },
+} as unknown as SwarmPanelSectionModule.SwarmPanelSectionProps["theme"];
+
+const POOL_AGENT_PARTS = new Map(
+  (
+    [
+      ["cmd-1", "Commander", null],
+      ["agent-b1", "Backend", "#b1"],
+      ["agent-b2", "Backend", "#b2"],
+      ["agent-qa", "QA", null],
+    ] as const
+  ).map(([agentId, label, disambiguator]) => [
+    agentId,
+    {
+      label,
+      disambiguator,
+      fullLabel: disambiguator ? `${label} · ${disambiguator}` : label,
+    },
+  ]),
+);
+const POOL_AGENT_LABELS = new Map(
+  [...POOL_AGENT_PARTS].map(([agentId, { fullLabel }]) => [agentId, fullLabel]),
+);
+
+function makePoolWorker(
+  agentId: string,
+  state: SwarmPoolWorkerSummary["state"],
+): SwarmPoolWorkerSummary {
+  return {
+    workerId: `worker-${agentId}`,
+    agentId,
+    roleId: "backend",
+    provider: "codex",
+    workspaceId: "ws-1",
+    state,
+    currentClaimId: null,
+    currentTaskId: null,
+    completedCount: 0,
+    lastActiveAtMs: 0,
+    idleSinceMs: null,
+    retireRequested: false,
+  };
+}
+
+function makePool(
+  overrides: Partial<SwarmPoolProjection> = {},
+): SwarmPoolProjection {
+  return {
+    poolProjectionVersion: 1,
+    poolVersion: 1,
+    desiredByRole: { backend: 3, qa: 2 },
+    workerSummaries: [],
+    queueSummary: {
+      ready: 0,
+      waitingDependency: 0,
+      waitingResource: 0,
+      waitingRoleCapacity: 0,
+      waitingApproval: 0,
+      pendingProposals: 0,
+    },
+    ...overrides,
+  };
+}
+
+function makePanelProps(
+  overrides: Partial<SwarmPanelSectionModule.SwarmPanelSectionProps> = {},
+): SwarmPanelSectionModule.SwarmPanelSectionProps {
+  return {
+    workspaceId: "ws-1",
+    rootCommanderId: "cmd-1",
+    maxDepth: 2,
+    agents: [],
+    board: makeBoard({
+      counts: { ...makeBoard().counts, pending: 3, blocked: 1 },
+    }),
+    authoritativeCapacityView: null,
+    theme: VIEW_THEME,
+    isNarrow: true,
+    ...overrides,
+  };
+}
+
+/** `useRpc` with these answers. Any other request stays open. */
+function createUseRpc(
+  answers: Readonly<Record<string, (input: never) => Promise<unknown>>>,
+) {
+  const stayOpen = () => new Promise(() => {});
+  // Effects depend on the request function, so it must stay the same one.
+  return ({ name }: { readonly name: string }) => answers[name] ?? stayOpen;
+}
+
+const BOARD_UNAVAILABLE: SwarmBoardDetailOutput = {
+  found: false,
+  ok: false,
+  board: null,
+  error: "swarm-board-unavailable",
+};
+
+describe("v0.22.0 SwarmPanelSection worker pool summary", () => {
+  function renderPanel(
+    overrides: Partial<SwarmPanelSectionModule.SwarmPanelSectionProps>,
+    locale: ViewLocale = "en",
+  ): unknown {
+    const { SwarmPanelSection } = loadView<typeof SwarmPanelSectionModule>(
+      "swarm-panel-section.tsx",
+      locale,
+    );
+    return SwarmPanelSection(makePanelProps(overrides));
+  }
+
+  const pool = makePool({
+    workerSummaries: (
+      ["working", "assigned", "idle", "idle", "paused", "retired"] as const
+    ).map((state, index) => makePoolWorker(`agent-${index}`, state)),
+  });
+
+  it("shows working, idle, and target workers next to the pending and blocked tasks", () => {
+    for (const [locale, expected] of [
+      [
+        "en",
+        [
+          "Worker Pool · Working 2 · Idle 2 · Target 5",
+          "Task Pool · Pending 3 · Blocked 1",
+        ],
+      ],
+      [
+        "zh-CN",
+        [
+          "工人池 · 工作中 2 · 空闲 2 · 目标 5",
+          "任务池 · 待领取 3 · 阻塞 1",
+        ],
+      ],
+    ] as const) {
+      const tree = renderPanel({ pool }, locale);
+      assert.deepEqual(
+        readTexts(findViewByTestId(tree, "swarm-panel-pool")),
+        expected,
+      );
+    }
+  });
+
+  it("highlights the task pool only while something is blocked", () => {
+    const borderColors = (board: WorkspaceSwarmBoardSummary) =>
+      [
+        findViewByTestId(renderPanel({ pool, board }), "swarm-panel-task-pool")!
+          .props.style,
+      ]
+        .flat()
+        .map((style) => (style as { borderColor?: string } | null)?.borderColor);
+    const { counts } = makeBoard();
+    assert.ok(
+      borderColors(makeBoard({ counts: { ...counts, blocked: 1 } })).includes(
+        VIEW_THEME.colors.statusWarning,
+      ),
+    );
+    assert.ok(
+      !borderColors(makeBoard({ counts: { ...counts, blocked: 0 } })).includes(
+        VIEW_THEME.colors.statusWarning,
+      ),
+    );
+  });
+
+  it("leaves the task pool out until the board has loaded", () => {
+    const tree = renderPanel({ pool, board: null });
+    assert.ok(findViewByTestId(tree, "swarm-panel-worker-pool"));
+    assert.equal(findViewByTestId(tree, "swarm-panel-task-pool"), undefined);
+  });
+
+  it("changes nothing else in the card, and nothing at all without a pool", () => {
+    const poolTexts = readTexts(
+      findViewByTestId(renderPanel({ pool }), "swarm-panel-pool"),
+    );
+    const legacyTexts = readTexts(renderPanel({}));
+    assert.deepEqual(
+      readTexts(renderPanel({ pool })).filter((text) => !poolTexts.includes(text)),
+      legacyTexts,
+    );
+    for (const absent of [null, undefined]) {
+      const tree = renderPanel({ pool: absent });
+      assert.equal(findViewByTestId(tree, "swarm-panel-pool"), undefined);
+      assert.deepEqual(readTexts(tree), legacyTexts);
+    }
+  });
+});
+
+describe("v0.22.0 SwarmPanelSection in use", () => {
+  async function mountPanel(
+    t: TestContext,
+    {
+      locale = "en",
+      readDetail = async () => BOARD_UNAVAILABLE,
+      ...overrides
+    }: Partial<SwarmPanelSectionModule.SwarmPanelSectionProps> & {
+      readonly locale?: ViewLocale;
+      readonly readDetail?: (
+        input: SwarmBoardDetailInput,
+      ) => Promise<SwarmBoardDetailOutput>;
+    },
+  ) {
+    const view = createLiveView();
+    t.after(view.unmount);
+    const { SwarmPanelSection } = loadView<typeof SwarmPanelSectionModule>(
+      "swarm-panel-section.tsx",
+      locale,
+      {
+        react: view.react,
+        "@getpaseo/plugin/client": {
+          useRpc: createUseRpc({
+            [contractsModule.getSwarmBoardDetailRpc.name]: readDetail,
+          }),
+        },
+      },
+    );
+    const props = makePanelProps(overrides);
+    let tree = await view.settle(() => SwarmPanelSection(props));
+    return {
+      readTexts: () => readTexts(tree),
+      async press(matches: (node: ViewNode) => boolean): Promise<void> {
+        const [button] = findViewNodes(
+          tree,
+          (node) => node.type === "Pressable" && matches(node),
+        );
+        await (button!.props.onPress as () => unknown)();
+        tree = await view.settle();
+      },
+    };
+  }
+
+  const isTasksTab = ({ props }: ViewNode) => props.key === "swarm-subtab-tasks";
+  const isRefreshButton = (node: ViewNode) => readPlainText(node) === "Refresh";
+
+  it("counts the dependencies of a task in both languages", async (t) => {
+    const board = makeBoard({
+      tasks: [
+        makeTask({ taskId: "schema" }),
+        makeTask({ taskId: "api", dependsOn: ["schema"] }),
+        makeTask({ taskId: "web", dependsOn: ["schema", "api"] }),
+        // The badges below the task list these one by one.
+        makeTask({
+          taskId: "docs",
+          dependsOn: ["schema", "api", "web"],
+          waitingRefs: [{ kind: "task", taskId: "web" }],
+        }),
+      ],
+    });
+    for (const [locale, expected] of [
+      ["en", ["Deps: 1", "Deps: 2"]],
+      ["zh-CN", ["依赖：1", "依赖：2"]],
+    ] as const) {
+      const panel = await mountPanel(t, { board, locale });
+      await panel.press(isTasksTab);
+      const texts = panel.readTexts();
+      assert.deepEqual(
+        texts.filter((text) => /^(?:Deps|依赖)/.test(text)),
+        expected,
+      );
+      assert.ok(!texts.some((text) => text.includes("{{")));
+    }
+  });
+
+  it("asks for the pool with its own board request, but only a host that has pools", async (t) => {
+    const request = { workspaceId: "ws-1", rootCommanderId: "cmd-1" };
+    for (const [poolProjectionVersion, expected] of [
+      [undefined, request],
+      [null, request],
+      [1, { ...request, poolProjectionVersion: 1 }],
+    ] as const) {
+      const requests: SwarmBoardDetailInput[] = [];
+      const loaded: Array<WorkspaceSwarmBoardSummary | null> = [];
+      const board = makeBoard({ revision: 6 });
+      const panel = await mountPanel(t, {
+        poolProjectionVersion,
+        readDetail: async (input) => {
+          requests.push(input);
+          return { found: true, ok: true, board };
+        },
+        onDetailBoardChange: (_scopeKey, detail) => loaded.push(detail),
+      });
+      assert.deepEqual(requests, []);
+      await panel.press(isRefreshButton);
+      assert.deepEqual(requests, [expected]);
+      assert.equal(loaded.at(-1), board);
+    }
+  });
+
+  it("still warns about a corrupt run, which has no pool projection", async (t) => {
+    const { watchdog } = makeBoard();
+    const corruptBoard = makeBoard({
+      watchdog: { ...watchdog, errorCount: 1, bottleneckReason: "snapshot_corrupt" },
+    });
+    const panel = await mountPanel(t, {
+      board: null,
+      poolProjectionVersion: 1,
+      readDetail: async ({ poolProjectionVersion }) =>
+        poolProjectionVersion
+          ? BOARD_UNAVAILABLE
+          : { found: true, ok: true, board: corruptBoard },
+    });
+    await panel.press(isRefreshButton);
+    const word = (key: string) => readWording(VIEW_WORDING.en.messages, key);
+    const texts = panel.readTexts();
+    assert.ok(texts.includes(word("panel.swarm.snapshotCorruptNotice")));
+    assert.ok(!texts.includes(word("panel.swarm.detailUnavailableError")));
+  });
+});
+
+describe("v0.22.0 TeamPanel worker pool", () => {
+  const pool = makePool({
+    workerSummaries: [
+      makePoolWorker("agent-b1", "working"),
+      makePoolWorker("agent-b2", "idle"),
+    ],
+  });
+  const newerPool = makePool({
+    workerSummaries: [
+      makePoolWorker("agent-b1", "idle"),
+      makePoolWorker("agent-b2", "idle"),
+    ],
+  });
+
+  function makeState(
+    board: Partial<WorkspaceSwarmBoardSummary> = {},
+    overrides: Partial<WorkspaceTeamStateOutput> = {},
+  ): WorkspaceTeamStateOutput {
+    const [activePreset] = settingsModule.DEFAULT_TEAM_SETTINGS.presets;
+    return {
+      workspaceId: "ws-1",
+      cwd: "/repo",
+      homeDir: "/home/me",
+      effectiveEnabled: true,
+      decisionSource: "global-default",
+      excludedByDirectory: null,
+      activePresetId: activePreset!.id,
+      activePreset: activePreset!,
+      activeCommanderId: "cmd-1",
+      poolProjectionVersion: 1,
+      sessionMemberOverrides: {},
+      resolvedMembers: [],
+      agents: [
+        {
+          ...makeAgent({ agentId: "cmd-1", isCommander: true }),
+          agentWorkspaceId: "ws-1",
+          cwd: "/repo",
+          isExternalWorktree: false,
+        },
+      ],
+      swarmBoard: makeBoard({ eventSeq: 1, ...board }),
+      ...overrides,
+    };
+  }
+
+  function answerWith(
+    board: Partial<WorkspaceSwarmBoardSummary>,
+  ): SwarmBoardDetailOutput {
+    return { found: true, ok: true, board: makeBoard({ eventSeq: 1, ...board }) };
+  }
+
+  /** A mounted panel. Change `host` to change what the next request gets. */
+  async function mountTeamPanel(
+    t: TestContext,
+    host: {
+      state: WorkspaceTeamStateOutput;
+      readDetail: () => Promise<SwarmBoardDetailOutput>;
+    },
+  ) {
+    const requests: SwarmBoardDetailInput[] = [];
+    const view = createLiveView();
+    t.after(view.unmount);
+
+    const agents: unknown[] = [];
+    const workspace = { id: "ws-1", title: "Repo", directory: "/repo" };
+    const layoutState = {
+      focusedTabId: "team",
+      explorer: { visible: true },
+      panes: [{ id: "main", kind: "main", activeTabId: "team" }],
+      tabs: [{ id: "team", paneId: "main" }],
+    };
+    const settingsStore = {
+      values: settingsModule.DEFAULT_TEAM_SETTINGS,
+      revision: "1",
+      status: "ready",
+      loaded: true,
+    };
+    const getPalette = () => ({ bg: "#111111", border: "#222222", text: "#eeeeee" });
+    const card = loadView<typeof SwarmPanelSectionModule>(
+      "swarm-panel-section.tsx",
+      "en",
+    );
+    const { TeamWorkspacePanel } = loadView<typeof TeamPanelModule>(
+      "team-panel.tsx",
+      "en",
+      {
+        react: view.react,
+        "@getpaseo/plugin/client": {
+          useAgents: () => agents,
+          useRpc: createUseRpc({
+            // Each answer is a new object, even if nothing changed.
+            [contractsModule.getWorkspaceTeamStateRpc.name]: async () =>
+              structuredClone(host.state),
+            [contractsModule.getSwarmBoardDetailRpc.name]: (
+              input: SwarmBoardDetailInput,
+            ) => {
+              requests.push(input);
+              return host.readDetail();
+            },
+          }),
+          useWorkspace: (_id: string, select: (value: unknown) => unknown) =>
+            select(workspace),
+          useWorkspaceLayout: (
+            _id: string,
+            select = (value: unknown): unknown => value,
+          ) => select(layoutState),
+        },
+        "@getpaseo/plugin/client/ui": {
+          Loading: "Loading",
+          SettingsSwitch: "SettingsSwitch",
+        },
+        "../shared/icon.ts": iconModule,
+        "../shared/policy.ts": policyModule,
+        "../shared/settings.ts": settingsModule,
+        "../shared/swarm-mode.ts": swarmModeModule,
+        "./model-spec-pills.tsx": {
+          getParallelBadgePalette: getPalette,
+          getPoolBadgePalette: getPalette,
+          ModelPoolPillsList: "ModelPoolPillsList",
+        },
+        "./session-action-lock.ts": {
+          subscribeSessionStateRefresh: () => () => {},
+          useIsSessionActionLocked: () => false,
+        },
+        "./settings-store.ts": { useTeamSettingsStore: () => settingsStore },
+        "./swarm-panel-section.tsx": { ...card },
+        "./team-state.ts": teamStateModule,
+      },
+    );
+
+    const props = {
+      workspaceId: "ws-1",
+      revision: 0,
+      tab: { id: "team" },
+      host: { id: "host-1" },
+      layout: { compact: false },
+      navigation: {},
+      theme: VIEW_THEME,
+    } as unknown as Parameters<typeof TeamWorkspacePanel>[0];
+    let tree = await view.settle(() => TeamWorkspacePanel(props));
+
+    const readCardProps = () => {
+      const [node] = findViewNodes(
+        tree,
+        ({ type }) => type === card.SwarmPanelSection,
+      );
+      return node!
+        .props as unknown as SwarmPanelSectionModule.SwarmPanelSectionProps;
+    };
+    const settle = async () => {
+      tree = await view.settle();
+    };
+    return {
+      requests,
+      readCardProps,
+      readTree: () => tree,
+      settle,
+      /** The worker line of the card, as a reader sees it. */
+      readWorkers: () =>
+        readTexts(
+          findViewByTestId(
+            card.SwarmPanelSection(readCardProps()),
+            "swarm-panel-worker-pool",
+          ),
+        ),
+      /** Loads the workspace state again, as an update of the run does. */
+      async refresh(state = host.state): Promise<void> {
+        host.state = state;
+        await readCardProps().onRefreshBoard!();
+        await settle();
+      },
+    };
+  }
+
+  it("reads the pool of the run and shows it in the card", async (t) => {
+    const panel = await mountTeamPanel(t, {
+      state: makeState(),
+      readDetail: async () => answerWith(pool),
+    });
+    assert.deepEqual(panel.requests, [
+      { workspaceId: "ws-1", rootCommanderId: "cmd-1", poolProjectionVersion: 1 },
+    ]);
+    assert.deepEqual(panel.readCardProps().pool, pool);
+    assert.equal(panel.readCardProps().poolProjectionVersion, 1);
+    assert.deepEqual(panel.readWorkers(), [
+      "Worker Pool · Working 1 · Idle 1 · Target 5",
+    ]);
+  });
+
+  it("asks a host from before v0.22.0 for nothing new", async (t) => {
+    const panel = await mountTeamPanel(t, {
+      state: makeState({}, { poolProjectionVersion: undefined }),
+      readDetail: async () => answerWith({}),
+    });
+    await panel.refresh(makeState({ eventSeq: 2 }, { poolProjectionVersion: undefined }));
+    assert.deepEqual(panel.requests, []);
+    assert.equal(panel.readCardProps().pool, null);
+    assert.equal(panel.readCardProps().poolProjectionVersion, null);
+    assert.deepEqual(panel.readWorkers(), []);
+
+    // The card can still load a board of its own.
+    panel.readCardProps().onDetailBoardChange!("ws-1:cmd-1", makeBoard({ revision: 6 }));
+    await panel.settle();
+    assert.equal(panel.readCardProps().pool, null);
+  });
+
+  it("reads the pool again once the board moves on, even without a new revision", async (t) => {
+    const host = { state: makeState(), readDetail: async () => answerWith(pool) };
+    const panel = await mountTeamPanel(t, host);
+    await panel.refresh();
+    assert.equal(panel.requests.length, 1);
+
+    host.readDetail = async () => answerWith({ ...newerPool, eventSeq: 2 });
+    await panel.refresh(makeState({ eventSeq: 2 }));
+    assert.equal(panel.requests.length, 2);
+    assert.deepEqual(panel.readWorkers(), [
+      "Worker Pool · Working 0 · Idle 2 · Target 5",
+    ]);
+  });
+
+  it("does not ask again for a run without a pool until it moves on", async (t) => {
+    const panel = await mountTeamPanel(t, {
+      state: makeState(),
+      readDetail: async () => answerWith({}),
+    });
+    await panel.refresh();
+    assert.equal(panel.requests.length, 1);
+    assert.equal(panel.readCardProps().pool, null);
+  });
+
+  it("keeps the last pool through a failed read, which the next refresh repeats", async (t) => {
+    const host = { state: makeState(), readDetail: async () => answerWith(pool) };
+    const panel = await mountTeamPanel(t, host);
+    const failures = [
+      async () => BOARD_UNAVAILABLE,
+      () => Promise.reject(new Error("offline")),
+    ];
+    for (const [index, readDetail] of failures.entries()) {
+      host.readDetail = readDetail;
+      await panel.refresh(makeState({ eventSeq: 2 }));
+      assert.equal(panel.requests.length, 2 + index);
+      assert.deepEqual(panel.readCardProps().pool, pool);
+    }
+    host.readDetail = async () => answerWith({ ...newerPool, eventSeq: 2 });
+    await panel.refresh();
+    assert.equal(panel.requests.length, 4);
+    assert.deepEqual(panel.readCardProps().pool, newerPool);
+  });
+
+  it("never shows the pool of another run", async (t) => {
+    const host = { state: makeState(), readDetail: async () => answerWith(pool) };
+    const panel = await mountTeamPanel(t, host);
+
+    const nextRun = { runId: "run-2", generation: 2, revision: 1 };
+    let answer = (_detail: SwarmBoardDetailOutput) => {};
+    host.readDetail = () => new Promise((resolve) => (answer = resolve));
+    await panel.refresh(makeState(nextRun));
+    assert.equal(panel.readCardProps().pool, null);
+
+    answer(answerWith({ ...newerPool, ...nextRun }));
+    await panel.settle();
+    assert.deepEqual(panel.readCardProps().pool, newerPool);
+
+    await panel.refresh(makeState({}, { swarmBoard: undefined }));
+    assert.equal(
+      findViewNodes(panel.readTree(), ({ props }) => "pool" in props).length,
+      0,
+    );
+  });
+
+  it("ignores an older answer that arrives late", async (t) => {
+    const answers: Array<(detail: SwarmBoardDetailOutput) => void> = [];
+    const panel = await mountTeamPanel(t, {
+      state: makeState(),
+      readDetail: () => new Promise((resolve) => answers.push(resolve)),
+    });
+    await panel.refresh(makeState({ eventSeq: 2 }));
+    assert.equal(answers.length, 2);
+
+    answers[1]!(answerWith({ ...newerPool, eventSeq: 2 }));
+    await panel.settle();
+    answers[0]!(answerWith(pool));
+    await panel.settle();
+    assert.deepEqual(panel.readCardProps().pool, newerPool);
+  });
+
+  it("takes the pool from a board that the card loaded, unless it came without one", async (t) => {
+    const panel = await mountTeamPanel(t, {
+      state: makeState(),
+      readDetail: async () => answerWith(pool),
+    });
+    const { onDetailBoardChange } = panel.readCardProps();
+    onDetailBoardChange!("ws-1:cmd-1", answerWith({ ...newerPool, eventSeq: 2 }).board);
+    await panel.settle();
+    assert.deepEqual(panel.readCardProps().pool, newerPool);
+
+    for (const [scopeKey, board] of [
+      ["ws-1:cmd-1", { eventSeq: 3 }],
+      ["ws-1:cmd-1", null],
+      ["ws-1:cmd-2", { ...pool, eventSeq: 4 }],
+    ] as const) {
+      onDetailBoardChange!(scopeKey, board && answerWith(board).board);
+      await panel.settle();
+      assert.deepEqual(panel.readCardProps().pool, newerPool);
+    }
+  });
+});
+
+describe("v0.22.0 settings screen worker pool preferences", () => {
+  it("hands the saved settings to the card that sums them up", () => {
+    const settingsScreenSrc = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "settings-screen.tsx"),
+      "utf8",
+    );
+    assert.match(
+      settingsScreenSrc,
+      /<SwarmModeCard\b(?:(?!\/>)[\s\S])*\bswarmMode=\{localValues\.swarmMode\}/,
+    );
+  });
+});
+
+describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
+  type FeedProps = SwarmEventDrawerModule.SwarmEventFeedProps;
+
+  function makeActivity(
+    seq: number,
+    event: Omit<Partial<SwarmEvent>, "seq"> & Pick<SwarmEvent, "kind">,
+  ): SwarmEvent {
+    return { seq, revision: seq, atMs: 0, ...event };
+  }
+
+  function workerEvent(seq: number, summary: string): SwarmEvent {
+    return makeActivity(seq, {
+      kind: "worker_changed",
+      workerId: "worker-agent-b1",
+      ownerAgentId: "agent-b1",
+      summary,
+    });
+  }
+
+  function claimEvent(
+    seq: number,
+    summary: string,
+    overrides: Partial<SwarmEvent> = {},
+  ): SwarmEvent {
+    return makeActivity(seq, {
+      kind: "participant_changed",
+      claimId: `claim-${seq}`,
+      workerId: "worker-agent-b1",
+      ownerAgentId: "agent-b1",
+      taskId: "api",
+      summary,
+      ...overrides,
+    });
+  }
+
+  /** The texts of each event card, newest first. */
+  function readFeed(
+    events: readonly SwarmEvent[],
+    overrides: Partial<FeedProps> = {},
+    locale: ViewLocale = "en",
+  ): ReadonlyArray<readonly string[]> {
+    const { SwarmEventFeed } = loadView<typeof SwarmEventDrawerModule>(
+      "swarm-event-drawer.tsx",
+      locale,
+    );
+    const tree = SwarmEventFeed({
+      events,
+      totalEventCount: events.length,
+      filter: { taskId: null, kind: null },
+      evictedThroughSeq: 0,
+      needsResync: false,
+      hasMoreOlder: false,
+      loadingOlder: false,
+      agentLabelById: POOL_AGENT_LABELS,
+      agentDisplayPartsById: POOL_AGENT_PARTS,
+      theme: VIEW_THEME,
+      embedded: true,
+      onChangeFilter: () => {},
+      onLoadOlder: () => {},
+      onResync: () => {},
+      ...overrides,
+    });
+    return findViewNodes(tree, ({ props }) =>
+      String(props.key ?? "").startsWith("ev-"),
+    ).map(readTexts);
+  }
+
+  it("words every worker state and claim status in both languages, with or without the pool", () => {
+    assert.deepEqual(readFeed([workerEvent(1, "working")], {}, "zh-CN"), [
+      ["工人变更", "工作中", "#1 · 版本 1", "Backend · #b1"],
+    ]);
+    assert.deepEqual(readFeed([claimEvent(2, "submitted")], {}, "zh-CN"), [
+      ["参与者变更", "已提交", "#2 · 版本 2", "Backend · #b1 提交 api", "任务 api"],
+    ]);
+
+    const { pool } = VIEW_WORDING.en.swarmMessages as {
+      pool: Record<"workerState" | "participantStatus", Record<string, string>>;
+    };
+    const params = { worker: "Backend · #b1", taskId: "api" };
+    for (const locale of VIEW_LOCALES) {
+      const word = (key: string) =>
+        readWording(VIEW_WORDING[locale].swarmMessages, key, params);
+      const position = locale === "en" ? "#1 · rev 1" : "#1 · 版本 1";
+      for (const overrides of [{}, { pool: makePool() }]) {
+        for (const state of Object.keys(pool.workerState)) {
+          assert.deepEqual(readFeed([workerEvent(1, state)], overrides, locale), [
+            [
+              word("events.kind.worker_changed"),
+              word(`pool.workerState.${state}`),
+              position,
+              "Backend · #b1",
+            ],
+          ]);
+        }
+        for (const status of Object.keys(pool.participantStatus)) {
+          assert.deepEqual(readFeed([claimEvent(1, status)], overrides, locale), [
+            [
+              word("events.kind.participant_changed"),
+              word(`pool.participantStatus.${status}`),
+              position,
+              word(`board.claimEvent.${status}`),
+              word("events.taskRefLabel"),
+            ],
+          ]);
+        }
+      }
+    }
+  });
+
+  it("never shows a state it has no wording for", () => {
+    for (const locale of VIEW_LOCALES) {
+      for (const raw of ["hibernating", "[REDACTED]"]) {
+        const [poolCard, claimCard, workerCard] = readFeed(
+          [
+            workerEvent(1, raw),
+            claimEvent(2, raw),
+            makeActivity(3, { kind: "pool_changed", summary: raw }),
+          ],
+          { pool: makePool() },
+          locale,
+        );
+        for (const card of [poolCard!, claimCard!, workerCard!]) {
+          assert.ok(!card.join("\n").includes(raw), `${locale} shows ${raw}`);
+        }
+        assert.equal(workerCard![1], locale === "en" ? "Unknown" : "状态未知");
+        assert.equal(claimCard![1], locale === "en" ? "#2 · rev 2" : "#2 · 版本 2");
+      }
+    }
+  });
+
+  it("recognizes a handoff from the unfiltered events", () => {
+    const commit = { revision: 7 };
+    const submitted = claimEvent(1, "submitted", { ...commit, taskId: "web" });
+    const claimed = claimEvent(2, "claimed", commit);
+
+    assert.deepEqual(readFeed([claimed], { allEvents: [submitted, claimed] }), [
+      [
+        "Participant Update",
+        "Joined",
+        "#2 · rev 7",
+        "Backend · #b1 finished web and picked up api",
+        "Task api",
+      ],
+    ]);
+    // The filtered list alone cannot tell.
+    for (const allEvents of [undefined, null]) {
+      assert.equal(
+        readFeed([claimed], { allEvents })[0]![3],
+        "Backend · #b1 claimed api",
+      );
+    }
+  });
+
+  it("marks tasks posted by a worker, and those still awaiting approval", () => {
+    const events = [
+      makeActivity(1, {
+        kind: "task_created",
+        taskId: "docs",
+        toStatus: "pending",
+        actorAgentId: "agent-b1",
+      }),
+    ];
+    const pool = makePool({
+      workerSummaries: [makePoolWorker("agent-b1", "working")],
+    });
+    const readCard = (task: Partial<WorkspaceSwarmTaskSummary>) =>
+      readFeed(events, { pool, tasks: [makeTask({ taskId: "docs", ...task })] })[0];
+
+    assert.deepEqual(readCard({ pendingReason: "waiting_approval" }), [
+      "Task Created",
+      "Worker proposal",
+      "#1 · rev 1",
+      "Posted by Backend · #b1",
+      "Task docs",
+    ]);
+    assert.equal(readCard({ pendingReason: "ready" })![1], "Posted by worker");
+  });
+
+  it("credits a change to its actor, never to the worker the scheduler moved", () => {
+    const readActor = (actorAgentId?: string) =>
+      readFeed([
+        claimEvent(1, "revoked", actorAgentId ? { actorAgentId } : {}),
+      ])[0]!.filter((text) => text.startsWith("Actor:"));
+
+    assert.deepEqual(readActor(), []);
+    assert.deepEqual(readActor("agent-b1"), []);
+    assert.deepEqual(readActor("cmd-1"), ["Actor: Commander"]);
+  });
+
+  it("leaves events from before v0.22.0 as they were", () => {
+    const events = [
+      makeActivity(1, {
+        kind: "task_created",
+        taskId: "api",
+        toStatus: "pending",
+        actorAgentId: "cmd-1",
+      }),
+      makeActivity(2, {
+        kind: "status_changed",
+        taskId: "api",
+        fromStatus: "in_progress",
+        toStatus: "done",
+        ownerAgentId: "agent-b1",
+      }),
+      makeActivity(3, {
+        kind: "file_claimed",
+        taskId: "api",
+        path: "src/api.ts",
+        actorAgentId: "agent-b1",
+      }),
+      makeActivity(4, {
+        kind: "peer_wake",
+        actorAgentId: "cmd-1",
+        targetAgentId: "agent-qa",
+        wakeReason: "mention",
+        deliveryStatus: "queued",
+        summary: "Please review",
+      }),
+    ];
+    const expected = [
+      [
+        "Peer Wake",
+        "Queued (pending wake)",
+        "#4 · rev 4",
+        "Commander → QA · Mention",
+        "Please review",
+      ],
+      ["File Claimed", "#3 · rev 3", "src/api.ts", "Task api", "Actor: Backend", "#b1"],
+      [
+        "Status Changed",
+        "#2 · rev 2",
+        "in_progress → done",
+        "Task api",
+        "Actor: Backend",
+        "#b1",
+      ],
+      ["Task Created", "#1 · rev 1", "pending", "Task api", "Actor: Commander"],
+    ];
+    assert.deepEqual(readFeed(events), expected);
+    assert.deepEqual(
+      readFeed(events, { allEvents: events, tasks: [], pool: null }),
+      expected,
+    );
+  });
+});
+
+describe("v0.22.0 SwarmCollaborationView seats and file occupancy", () => {
+  type CollaborationProps =
+    SwarmCollaborationModule.SwarmCollaborationViewProps;
+
+  function renderCollaboration(
+    overrides: Partial<CollaborationProps>,
+    locale: ViewLocale = "en",
+  ): unknown {
+    const { SwarmCollaborationView } = loadView<typeof SwarmCollaborationModule>(
+      "swarm-collaboration.tsx",
+      locale,
+    );
+    return SwarmCollaborationView({
+      board: makeBoard(),
+      pool: makePool(),
+      currentWorkspaceId: "ws-1",
+      agentLabelById: POOL_AGENT_LABELS,
+      agentDisplayPartsById: POOL_AGENT_PARTS,
+      navigation: {},
+      theme: VIEW_THEME,
+      ...overrides,
+    });
+  }
+
+  function makeSeat(
+    seat: number,
+    agentId: string,
+    status: SwarmTaskParticipantSummary["status"],
+  ): SwarmTaskParticipantSummary {
+    return {
+      claimId: `claim-${seat}`,
+      slotId: `slot-${seat}`,
+      workerId: `worker-${agentId}`,
+      agentId,
+      roleId: "backend",
+      status,
+      updatedAtMs: 0,
+    };
+  }
+
+  function makeSharedTask(
+    taskId: string,
+    overrides: Partial<WorkspaceSwarmTaskSummary> = {},
+  ): WorkspaceSwarmTaskSummary {
+    return makeTask({
+      taskId,
+      title: `Title of ${taskId}`,
+      status: "in_progress",
+      claimMode: "collaborative",
+      settlement: "all",
+      maxParticipants: 3,
+      // The server lists active claims before submissions.
+      participants: [
+        makeSeat(2, "agent-b2", "in_progress"),
+        makeSeat(1, "agent-b1", "submitted"),
+      ],
+      participantCount: 2,
+      submittedCount: 1,
+      ...overrides,
+    });
+  }
+
+  function makeFileClaim(
+    overrides: Partial<WorkspaceSwarmFileClaimSummary> = {},
+  ): WorkspaceSwarmFileClaimSummary {
+    return {
+      path: "src/api.ts",
+      taskId: "api",
+      ownerAgentId: "agent-b1",
+      ownerRoleId: "backend",
+      isolation: "worktree",
+      workspaceId: "ws-b1",
+      claimedAtMs: 1,
+      ...overrides,
+    };
+  }
+
+  const readTask = (tree: unknown, taskId: string) =>
+    readTexts(findViewByTestId(tree, `swarm-collaboration-task-${taskId}`));
+
+  it("shows each seat, the open ones, and how far the task is from settling", () => {
+    const board = makeBoard({ tasks: [makeSharedTask("api")] });
+
+    const tree = renderCollaboration({ board });
+    assert.deepEqual(readTask(tree, "api"), [
+      "Title of api",
+      "Participants 2/3",
+      "Everyone submits",
+      "Submitted 1/3",
+      "Seat 1",
+      "Backend",
+      "#b1",
+      "Submitted",
+      "Seat 2",
+      "Backend",
+      "#b2",
+      "Working",
+      "Open seat",
+    ]);
+    const progress = findViewByTestId(tree, "swarm-collaboration-progress-api");
+    assert.equal(
+      (progress!.children[0] as ViewNode).props.accessibilityLabel,
+      "1 of 3 participants submitted, 3 required",
+    );
+
+    assert.deepEqual(readTask(renderCollaboration({ board }, "zh-CN"), "api"), [
+      "Title of api",
+      "参与者 2/3",
+      "全员提交",
+      "已提交 1/3",
+      "席位 1",
+      "Backend",
+      "#b1",
+      "已提交",
+      "席位 2",
+      "Backend",
+      "#b2",
+      "进行中",
+      "空席位",
+    ]);
+  });
+
+  it("tells the settlement stages apart and keeps finished tasks last and short", () => {
+    const board = makeBoard({
+      tasks: [
+        makeSharedTask("settled", {
+          status: "done",
+          settlement: "quorum",
+          quorum: 1,
+        }),
+        makeSharedTask("dropped", { status: "failed", submittedCount: 0 }),
+        makeSharedTask("racing", { settlement: "quorum", quorum: 2 }),
+        makeSharedTask("reviewing", {
+          status: "blocked",
+          settlement: "review",
+          quorum: 1,
+          participants: [makeSeat(1, "agent-b1", "submitted")],
+          participantCount: 1,
+        }),
+        makeTask({ taskId: "solo", claimMode: "exclusive" }),
+      ],
+    });
+
+    const tree = renderCollaboration({ board });
+    const section = findViewByTestId(
+      tree,
+      "swarm-collaboration-participants-section",
+    );
+    // People, not seats: the same two members fill every task here.
+    assert.equal(readTexts(section)[0], "Participants (2)");
+    assert.deepEqual(
+      findViewNodes(section, ({ props }) =>
+        String(props.testID ?? "").startsWith("swarm-collaboration-task-"),
+      ).map(({ props }) => props.key),
+      ["racing", "reviewing", "settled", "dropped"],
+    );
+    assert.deepEqual(readTask(tree, "racing").slice(1, 4), [
+      "Participants 2/3",
+      "Submitted 1 · Quorum 2",
+      "Seat 1",
+    ]);
+    assert.deepEqual(readTask(tree, "reviewing").slice(1, 6), [
+      "Participants 1/3",
+      "Manual review",
+      "Submitted 1 · Quorum 1",
+      "Quorum reached",
+      "Seat 1",
+    ]);
+    assert.deepEqual(readTask(tree, "settled"), [
+      "Title of settled",
+      "Participants 2/3",
+      "Submitted 1 · Quorum 1",
+      "Settled",
+    ]);
+    assert.deepEqual(readTask(tree, "dropped"), [
+      "Title of dropped",
+      "Participants 2/3",
+      "Everyone submits",
+      "Submitted 0/3",
+      "Failed",
+    ]);
+  });
+
+  it("opens the task from its participants card", () => {
+    const opened: string[] = [];
+    const tree = renderCollaboration({
+      board: makeBoard({ tasks: [makeSharedTask("api")] }),
+      onJumpToTask: (taskId) => opened.push(taskId),
+    });
+    const [link] = findViewNodes(
+      findViewByTestId(tree, "swarm-collaboration-task-api"),
+      ({ type }) => type === "Pressable",
+    );
+    assert.deepEqual(readTexts(link), ["Task api"]);
+    (link!.props.onPress as () => void)();
+    assert.deepEqual(opened, ["api"]);
+  });
+
+  it("gives the same file in separate worktrees a row and a key of its own", () => {
+    const fileClaims = [
+      makeFileClaim({ claimId: "claim-1" }),
+      makeFileClaim({
+        claimId: "claim-2",
+        ownerAgentId: "agent-b2",
+        workspaceId: "ws-b2",
+      }),
+      // The same claim again after a retry.
+      makeFileClaim({ claimId: "claim-2", ownerAgentId: "agent-b2", workspaceId: "ws-b2" }),
+    ];
+    const readRows = (overrides: Partial<CollaborationProps>) => {
+      const tree = renderCollaboration({
+        board: makeBoard({ fileClaims }),
+        ...overrides,
+      });
+      assert.ok(readTexts(tree).includes("File Claims (2)"));
+      return findViewNodes(
+        tree,
+        ({ props, children }) =>
+          props.key !== undefined &&
+          readTexts({ children } as ViewNode)[0] === "src/api.ts",
+      );
+    };
+
+    const rows = readRows({});
+    assert.equal(new Set(rows.map(({ props }) => props.key)).size, 2);
+    assert.deepEqual(rows.map(readTexts), [
+      ["src/api.ts", "Worktree", "backend (Backend)", "#b1", "Claim claim-1"],
+      ["src/api.ts", "Worktree", "backend (Backend)", "#b2", "Claim claim-2"],
+    ]);
+    // Without a pool only the unique key remains.
+    const legacyRows = readRows({ pool: undefined });
+    assert.equal(new Set(legacyRows.map(({ props }) => props.key)).size, 2);
+    assert.deepEqual(legacyRows.map(readTexts), [
+      ["src/api.ts", "Worktree", "backend (Backend)", "#b1"],
+      ["src/api.ts", "Worktree", "backend (Backend)", "#b2"],
+    ]);
+  });
+
+  it("adds nothing without a pool, or while no task is shared", () => {
+    const readView = (
+      task: WorkspaceSwarmTaskSummary,
+      pool: SwarmPoolProjection | null | undefined,
+    ) =>
+      readTexts(
+        renderCollaboration({
+          board: makeBoard({ tasks: [task], fileClaims: [makeFileClaim()] }),
+          pool,
+        }),
+      );
+    const soloTask = makeTask({ taskId: "api" });
+    const legacyTexts = readView(soloTask, undefined);
+
+    assert.ok(legacyTexts.includes("src/api.ts"));
+    assert.deepEqual(readView(makeSharedTask("api"), undefined), legacyTexts);
+    assert.deepEqual(readView(makeSharedTask("api"), null), legacyTexts);
+    assert.deepEqual(readView(soloTask, makePool()), legacyTexts);
+    assert.notDeepEqual(readView(makeSharedTask("api"), makePool()), legacyTexts);
   });
 });

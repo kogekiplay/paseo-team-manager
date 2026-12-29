@@ -1,9 +1,13 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
+  decideSwarmPoolRpc,
   getSwarmBoardDetailRpc,
   getSwarmChangesRpc,
   getSwarmEventsRpc,
+  getSwarmPoolDetailRpc,
+  mutateSwarmPoolRpc,
   SWARM_DASHBOARD_PROJECTION_VERSION,
+  SWARM_POOL_PROJECTION_VERSION,
   swarmDirectoryUpdatesSubscription,
   swarmUpdatesSubscription,
   type SwarmBoardDetailInput,
@@ -16,6 +20,14 @@ import {
   type SwarmDirectoryUpdatesInput,
   type SwarmEventsInput,
   type SwarmEventsOutput,
+  type SwarmPoolDecideInput,
+  type SwarmPoolDecideOutput,
+  type SwarmPoolDetailInput,
+  type SwarmPoolDetailOutput,
+  type SwarmPoolMutateInput,
+  type SwarmPoolMutateOutput,
+  type SwarmPoolProjection,
+  type SwarmPoolProjectionVersion,
   type SwarmUpdatesEvent,
   type SwarmUpdatesInput,
   type WorkspaceSwarmBoardSummary,
@@ -31,11 +43,16 @@ import {
   applySwarmChangesToBoard,
   classifySwarmUpdateEvent,
   collectReferencedSwarmAgentIds,
+  createSwarmPoolOperationId,
+  IDLE_SWARM_POOL_DETAIL,
   isNewActiveRunAfterCompletedBoard,
+  mergeSwarmPoolIntoBoard,
+  readSwarmPoolProjection,
   reconcileSwarmAgentTitles,
   reconcileSwarmFullLoadAgentTitles,
   type SwarmAgentTitleDeltaEntry,
   type SwarmAgentTitleEntry,
+  type SwarmPoolDetailState,
 } from "./swarm-dashboard-model.ts";
 
 export const EMPTY_SWARM_AGENT_TITLES: ReadonlyMap<string, string> = new Map();
@@ -267,7 +284,44 @@ export interface SwarmActivityTransport {
     onEvent: (event: SwarmDirectoryUpdatesEvent) => void,
     options?: { onClosed?: (closed: { error?: Error }) => void },
   ) => SwarmDirectoryUpdatesSubscriptionHandle;
+  mutatePool?: (input: SwarmPoolMutateInput) => Promise<SwarmPoolMutateOutput>;
+  decidePool?: (input: SwarmPoolDecideInput) => Promise<SwarmPoolDecideOutput>;
+  getPoolDetail?: (
+    input: SwarmPoolDetailInput,
+  ) => Promise<SwarmPoolDetailOutput>;
 }
+
+/**
+ * A pool write without the parts the controller fills in: the workspace, the
+ * Root and, if left out, an operation ID and the run in the current snapshot.
+ * A form that can stay open while the run changes must pass the run it was
+ * opened on, or its write could reach a task with the same ID in the next run.
+ */
+type SwarmPoolWriteRequest<
+  Input extends SwarmPoolMutateInput | SwarmPoolDecideInput,
+> = Omit<Input, "workspaceId" | "rootCommanderId" | "operationId"> & {
+  readonly operationId?: string;
+};
+
+export type SwarmPoolMutateRequest =
+  SwarmPoolWriteRequest<SwarmPoolMutateInput>;
+export type SwarmPoolDecideRequest =
+  SwarmPoolWriteRequest<SwarmPoolDecideInput>;
+
+export type SwarmPoolWriteResult =
+  | {
+      readonly status: "applied" | "proposed" | "rejected";
+      readonly operationId: string;
+      readonly receipt: SwarmPoolMutateOutput;
+    }
+  /** No receipt arrived, so the write may have happened. Retry with this `operationId`. */
+  | {
+      readonly status: "failed";
+      readonly operationId: string;
+      readonly error: string;
+    }
+  /** Nothing was sent, because the server did not offer the pool. */
+  | { readonly status: "unavailable" };
 
 export interface SwarmActivityTimerApi {
   readonly setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -329,6 +383,15 @@ export interface SwarmActivitySnapshot {
   readonly scopeKey?: string;
   /** Currently focused member ID within the active scope; reset automatically on scope switch or revoke. */
   readonly focusedMemberId?: string | null;
+  /** Negotiated pool projection version (`1` when enabled, `null` for servers without the pool). */
+  readonly poolProjectionVersion: SwarmPoolProjectionVersion | null;
+  /**
+   * Worker pool of the current run, or null when it has none. Read the pool from
+   * here: the copy on `dashboard` can be older after an incremental sync.
+   */
+  readonly pool: SwarmPoolProjection | null;
+  /** The open collaboration detail; reset automatically on scope switch or revoke. */
+  readonly poolDetail: SwarmPoolDetailState;
 }
 
 export const EMPTY_SWARM_ACTIVITY_SNAPSHOT: SwarmActivitySnapshot = {
@@ -367,6 +430,9 @@ export const EMPTY_SWARM_ACTIVITY_SNAPSHOT: SwarmActivitySnapshot = {
     generation: 0,
   }),
   focusedMemberId: null,
+  poolProjectionVersion: null,
+  pool: null,
+  poolDetail: IDLE_SWARM_POOL_DETAIL,
 };
 
 export function createClientSwarmActivityTransport(
@@ -404,6 +470,9 @@ export function createClientSwarmActivityTransport(
         { ready: handle.ready },
       );
     },
+    mutatePool: (input) => client.rpc(mutateSwarmPoolRpc, input),
+    decidePool: (input) => client.rpc(decideSwarmPoolRpc, input),
+    getPoolDetail: (input) => client.rpc(getSwarmPoolDetailRpc, input),
   };
 }
 
@@ -506,6 +575,12 @@ export interface SwarmActivityControllerOptions {
    * on board/changes RPCs and subscribe to `team.swarm_directory_updates`.
    */
   readonly dashboardVersion?: SwarmDashboardProjectionVersion | null;
+  /**
+   * Negotiated from `team.workspace_state.poolProjectionVersion`, separately from
+   * `dashboardVersion`. Only when explicitly set to `1` does the controller ask for
+   * the worker pool or call its RPCs.
+   */
+  readonly poolProjectionVersion?: SwarmPoolProjectionVersion | null;
   readonly coalesceDelayMs?: number;
   readonly pageSize?: number;
   readonly reconnectDelaysMs?: readonly number[];
@@ -539,6 +614,8 @@ export interface SwarmActivityControllerOptions {
  *   and post-reconnect catch-up from `consumedSeq`.
  * - Restartable across `setVisible(false)` / `setVisible(true)` for React
  *   Strict Mode double-mount/unmount cycles.
+ * - Carries the worker pool on the same board sync, with no polling of its own.
+ *   Pool writes never patch the snapshot; every receipt triggers a sync instead.
  */
 function swallowReadyRejection(
   handle: { readonly ready?: Promise<void> } | null | undefined,
@@ -560,6 +637,7 @@ export class SwarmActivityController {
   private readonly transport: SwarmActivityTransport;
   private readonly dashboardVersion: SwarmDashboardProjectionVersion | null;
   private readonly dashboardV1Enabled: boolean;
+  private readonly poolProjectionVersion: SwarmPoolProjectionVersion | null;
   private readonly coalesceDelayMs: number;
   private readonly pageSize: number;
   private readonly reconnectDelaysMs: readonly number[];
@@ -609,6 +687,7 @@ export class SwarmActivityController {
 
   private requestEpoch = 0;
   private historyEpoch = 0;
+  private poolDetailEpoch = 0;
   private briefMutationSeq = 0;
   private committedRunFloor: {
     readonly runId: string;
@@ -633,6 +712,10 @@ export class SwarmActivityController {
         : null;
     this.dashboardV1Enabled =
       this.dashboardVersion === SWARM_DASHBOARD_PROJECTION_VERSION;
+    this.poolProjectionVersion =
+      options.poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION
+        ? SWARM_POOL_PROJECTION_VERSION
+        : null;
     this.projectionAvailable = this.dashboardV1Enabled;
     this.directorySubscriptionSupported =
       this.dashboardV1Enabled &&
@@ -678,6 +761,9 @@ export class SwarmActivityController {
       directorySubscriptionState: "disconnected",
       scopeKey: this.buildScopeKey(null, 0),
       focusedMemberId: null,
+      poolProjectionVersion: this.poolProjectionVersion,
+      pool: null,
+      poolDetail: IDLE_SWARM_POOL_DETAIL,
     };
   }
 
@@ -708,17 +794,26 @@ export class SwarmActivityController {
     );
   }
 
+  /** Older servers reject unknown keys, so a version is sent only once negotiated. */
+  private buildProjectionVersions(): Pick<
+    SwarmBoardDetailInput,
+    "dashboardVersion" | "poolProjectionVersion"
+  > {
+    return {
+      ...(this.dashboardVersion !== null && {
+        dashboardVersion: this.dashboardVersion,
+      }),
+      ...(this.poolProjectionVersion !== null && {
+        poolProjectionVersion: this.poolProjectionVersion,
+      }),
+    };
+  }
+
   private buildBoardDetailInput(): SwarmBoardDetailInput {
-    if (this.dashboardV1Enabled) {
-      return {
-        workspaceId: this.workspaceId,
-        rootCommanderId: this.rootCommanderId,
-        dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION,
-      };
-    }
     return {
       workspaceId: this.workspaceId,
       rootCommanderId: this.rootCommanderId,
+      ...this.buildProjectionVersions(),
     };
   }
 
@@ -727,17 +822,6 @@ export class SwarmActivityController {
     readonly generation: number;
     readonly afterSeq: number;
   }): SwarmChangesInput {
-    if (this.dashboardV1Enabled) {
-      return {
-        workspaceId: this.workspaceId,
-        rootCommanderId: this.rootCommanderId,
-        runId: params.runId,
-        generation: params.generation,
-        afterSeq: params.afterSeq,
-        limit: this.pageSize,
-        dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION,
-      };
-    }
     return {
       workspaceId: this.workspaceId,
       rootCommanderId: this.rootCommanderId,
@@ -745,6 +829,7 @@ export class SwarmActivityController {
       generation: params.generation,
       afterSeq: params.afterSeq,
       limit: this.pageSize,
+      ...this.buildProjectionVersions(),
     };
   }
 
@@ -817,7 +902,7 @@ export class SwarmActivityController {
       nextConsumed,
     );
 
-    this.snapshot = {
+    const next: SwarmActivitySnapshot = {
       ...this.snapshot,
       ...patch,
       events: nextEvents,
@@ -826,6 +911,20 @@ export class SwarmActivityController {
       consumedSeq: nextConsumed,
       latestEventSeq: nextLatestEvent,
       latestSeq: patch.latestSeq ?? nextConsumed,
+    };
+    const poolSourceChanged =
+      patch.board !== undefined || patch.dashboard !== undefined;
+    this.snapshot = {
+      ...next,
+      // An empty run has no board, only a dashboard.
+      pool:
+        this.poolProjectionVersion !== null && poolSourceChanged
+          ? readSwarmPoolProjection(next.board ?? next.dashboard)
+          : next.pool,
+      poolDetail:
+        next.scopeKey === this.snapshot.scopeKey
+          ? next.poolDetail
+          : IDLE_SWARM_POOL_DETAIL,
     };
 
     for (const listener of this.listeners) {
@@ -844,6 +943,7 @@ export class SwarmActivityController {
       // arrivals cannot mutate state; controller remains restartable.
       this.requestEpoch += 1;
       this.historyEpoch += 1;
+      this.poolDetailEpoch += 1;
       this.syncInFlight = false;
       this.queuedSyncAfterFlight = "none";
       this.queuedDirectorySyncAfterFlight = false;
@@ -876,6 +976,10 @@ export class SwarmActivityController {
       void this.loadFull({ showLoading: false });
     } else {
       void this.syncIncremental();
+    }
+    if (this.snapshot.poolDetail.status === "loading") {
+      // Hiding dropped this request's response, so ask again.
+      this.reloadPoolDetail();
     }
   }
 
@@ -1277,7 +1381,11 @@ export class SwarmActivityController {
       }
 
       // Start from board_detail's authoritative baseline (revision, eventSeq).
-      let workingBoard: WorkspaceSwarmBoardSummary = detailBoard;
+      // The server can put the pool on the board, the dashboard or both.
+      let workingBoard: WorkspaceSwarmBoardSummary = mergeSwarmPoolIntoBoard(
+        detailBoard,
+        workingDashboard,
+      );
       let workingConsumedSeq = detailSeq;
       let workingLatestEventSeq = Math.max(detailSeq, eventsResult.eventSeq);
       let workingEvictedThrough = Math.max(
@@ -1369,6 +1477,10 @@ export class SwarmActivityController {
               ) {
                 workingDashboard = delta.dashboard;
                 hasAuthoritativeDetailDashboard = true;
+                workingBoard = mergeSwarmPoolIntoBoard(
+                  workingBoard,
+                  delta.dashboard,
+                );
               } else if (delta.dashboard === null) {
                 workingDashboard = null;
                 hasAuthoritativeDetailDashboard = true;
@@ -1772,6 +1884,7 @@ export class SwarmActivityController {
       });
       loadSucceeded = true;
       this.ensureDirectorySubscriptionIfNeeded();
+      this.reloadPoolDetail();
     } catch (err) {
       if (this.disposed || epoch !== this.requestEpoch) {
         return;
@@ -2023,6 +2136,7 @@ export class SwarmActivityController {
             // Complete replacement of directory, messageRoutes, and graph edges
             // (never accumulate graph counts across incremental pages).
             nextDashboard = delta.dashboard;
+            nextBoard = mergeSwarmPoolIntoBoard(nextBoard, delta.dashboard);
           }
         }
       }
@@ -2047,6 +2161,13 @@ export class SwarmActivityController {
         nextBeforeSeq,
         needsResync: false,
       });
+      const { poolDetail } = this.snapshot;
+      if (
+        poolDetail.status !== "idle" &&
+        delta.events.some((event) => event.taskId === poolDetail.taskId)
+      ) {
+        this.reloadPoolDetail();
+      }
 
       // If more incremental pages remain immediately behind, chain a follow-up
       // incremental pull without downgrading any already-queued full refresh.
@@ -2126,6 +2247,168 @@ export class SwarmActivityController {
           }
         }
       }
+    }
+  }
+
+  /**
+   * Sends one change to the worker pool: enqueue, scale, reprioritize, cancel,
+   * split, settle or send back.
+   *
+   * `expectedVersion` is the version the user saw of what changes: `poolVersion`
+   * for `enqueue` and `scale_pool`, the task's own `version` for the rest. The
+   * board revision is wrong for all of them.
+   */
+  async mutatePool(
+    request: SwarmPoolMutateRequest,
+  ): Promise<SwarmPoolWriteResult> {
+    const send = this.transport.mutatePool?.bind(this.transport);
+    if (!send || !this.canUsePool()) {
+      return { status: "unavailable" };
+    }
+    const input = { ...request, ...this.buildPoolWriteScope(request) };
+    return this.settlePoolWrite(input.operationId, () => send(input));
+  }
+
+  /**
+   * Approves or rejects a proposed task or a worker waiting for authorization.
+   *
+   * `expectedVersion` is the task's own `version` for a proposal and `poolVersion`
+   * for an authorization.
+   */
+  async decidePool(
+    request: SwarmPoolDecideRequest,
+  ): Promise<SwarmPoolWriteResult> {
+    const send = this.transport.decidePool?.bind(this.transport);
+    if (!send || !this.canUsePool()) {
+      return { status: "unavailable" };
+    }
+    const input = { ...request, ...this.buildPoolWriteScope(request) };
+    return this.settlePoolWrite(input.operationId, () => send(input));
+  }
+
+  private canUsePool(): boolean {
+    return !this.disposed && this.poolProjectionVersion !== null;
+  }
+
+  private buildPoolWriteScope(request: {
+    readonly runId?: string;
+    readonly generation?: number;
+    readonly operationId?: string;
+  }) {
+    const { board } = this.snapshot;
+    return {
+      workspaceId: this.workspaceId,
+      rootCommanderId: this.rootCommanderId,
+      runId: request.runId ?? board?.runId,
+      generation: request.generation ?? board?.generation,
+      operationId: request.operationId ?? createSwarmPoolOperationId(),
+    };
+  }
+
+  /**
+   * Waits for the receipt, then syncs whatever the outcome: a rejection usually
+   * means the snapshot is behind, and after a lost response only the board can
+   * tell whether the write happened. A hidden controller syncs once it is shown.
+   */
+  private async settlePoolWrite(
+    operationId: string,
+    send: () => Promise<SwarmPoolMutateOutput>,
+  ): Promise<SwarmPoolWriteResult> {
+    let result: SwarmPoolWriteResult;
+    try {
+      const receipt = await send();
+      result = {
+        status: receipt.ok ? receipt.mode : "rejected",
+        operationId,
+        receipt,
+      };
+    } catch (err) {
+      result = {
+        status: "failed",
+        operationId,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    if (!this.disposed && this.visible) {
+      void this.syncIncremental();
+    }
+    return result;
+  }
+
+  /**
+   * Opens the collaboration detail of one task in `snapshot.poolDetail`, in place
+   * of any other. Until `closePoolDetail`, it reloads whenever a sync brings an
+   * event about that task.
+   */
+  async loadPoolDetail(
+    taskId: string,
+    options?: { readonly includeLateProposals?: boolean },
+  ): Promise<void> {
+    const { board, poolDetail: previous } = this.snapshot;
+    if (!this.transport.getPoolDetail || !this.canUsePool() || !board) {
+      return;
+    }
+    const epoch = ++this.poolDetailEpoch;
+    const target = {
+      taskId,
+      includeLateProposals: options?.includeLateProposals === true,
+    };
+    const lastDetail =
+      previous.status !== "idle" && previous.taskId === taskId
+        ? previous.detail
+        : null;
+    this.emit({
+      poolDetail: { ...target, status: "loading", detail: lastDetail },
+    });
+
+    let next: SwarmPoolDetailState;
+    try {
+      const detail = await this.transport.getPoolDetail({
+        workspaceId: this.workspaceId,
+        rootCommanderId: this.rootCommanderId,
+        runId: board.runId,
+        generation: board.generation,
+        ...target,
+      });
+      next = detail.ok
+        ? { ...target, status: "ready", detail }
+        : {
+            ...target,
+            status: "error",
+            detail: lastDetail,
+            code: detail.code ?? null,
+            error: null,
+          };
+    } catch (err) {
+      next = {
+        ...target,
+        status: "error",
+        detail: lastDetail,
+        code: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+    // A run switch or revoke has already reset the detail to idle.
+    if (
+      this.disposed ||
+      epoch !== this.poolDetailEpoch ||
+      this.snapshot.poolDetail.status !== "loading"
+    ) {
+      return;
+    }
+    this.emit({ poolDetail: next });
+  }
+
+  closePoolDetail(): void {
+    this.poolDetailEpoch += 1;
+    if (this.disposed || this.snapshot.poolDetail.status === "idle") return;
+    this.emit({ poolDetail: IDLE_SWARM_POOL_DETAIL });
+  }
+
+  private reloadPoolDetail(): void {
+    const { poolDetail } = this.snapshot;
+    if (poolDetail.status !== "idle") {
+      void this.loadPoolDetail(poolDetail.taskId, poolDetail);
     }
   }
 

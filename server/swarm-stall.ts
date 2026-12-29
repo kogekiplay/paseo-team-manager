@@ -1,18 +1,29 @@
-import { isSwarmTaskReady, type SwarmBoard, type SwarmTask } from "../shared/swarm-board.ts";
+import {
+  currentSwarmSubmissions, isActiveSwarmClaim, isSwarmTaskReady, type SwarmBoard, type SwarmTask,
+} from "../shared/swarm-board.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { getSwarmReservationEffectiveExpiryMs, type SwarmReservationLedger } from "../shared/swarm-capacity.ts";
-import { SWARM_DOORBELL_LIMITS as limits } from "../shared/swarm-routing.ts";
-import { isSwarmParentAlertUnsettled, type SwarmRuntimePrivateState, type SwarmStallState } from "../shared/swarm-runtime-state.ts";
-import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "../shared/swarm-scope.ts";
-import { isSwarmAgentBusy, swarmMemberDeliveryKey, type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
+import {
+  SWARM_DOORBELL_LIMITS as limits, swarmMemberDeliveryKey, swarmRoutingDirectory, type SwarmRoutingMember,
+} from "../shared/swarm-routing.ts";
+import {
+  isSwarmParentAlertUnsettled, isUnsettledAssignment, type SwarmRuntimePrivateState, type SwarmStallState,
+} from "../shared/swarm-runtime-state.ts";
+import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
+import { rankSwarmPoolTasks } from "../shared/swarm-task-pool.ts";
+import type { PoolWorker } from "../shared/swarm-worker-pool.ts";
+import { isSwarmAgentBusy, type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
+import { hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch } from "./swarm-snapshot-compat.ts";
+
+type StallMember = SwarmRoutingMember & SwarmDoorbellAgentState;
 
 export interface SwarmStallInput extends Pick<SwarmRuntimePrivateState,
   "stallState" | "deliveryState" | "dispatchJobs" | "pendingNotifications" | "criticalAlerts" |
-  "parentAlerts" | "parentAlertOverflows" | "capacityDeferrals"> {
+  "parentAlerts" | "parentAlertOverflows" | "capacityDeferrals" | "workerPool" | "assignmentOutbox" | "executionLeases"> {
   board: SwarmBoard;
   reservations: SwarmReservationLedger;
   /** Fresh, host-verified directory including the Commander. A failed refresh vetoes this evaluation. */
-  members: readonly (SwarmRunMember & SwarmDoorbellAgentState)[];
+  members: readonly StallMember[];
   refreshFailed?: boolean;
   swarmActive: boolean;
   nowMs: number;
@@ -30,11 +41,13 @@ export interface SwarmStallActor {
   agentId: string;
   reason: "directed_request" | "continue_work" | "dispatch_ready" | "unblock_task" | "review" | "stalled_lead" | "orphan_task";
   taskId?: string;
+  claimId?: string;
   contractKey?: string;
 }
 
 export interface SwarmStallResult {
   actor: SwarmStallActor | null;
+  triggerScheduler?: true;
   uiOnly?: boolean;
   stallState: SwarmStallState;
   nextDeadlineMs: number | null;
@@ -47,36 +60,62 @@ function progress(input: SwarmStallInput): SwarmStallState {
   const { board, stallState: prior } = input;
   // Messages, read receipts and peer_wake commits can update the Root independently of the work.
   let at = Math.max(board.createdAtMs, board.brief?.updatedAtMs ?? 0, input.lastProgressAtMs ?? 0);
-  for (const task of board.tasks) at = Math.max(at, task.updatedAtMs, task.lastProgressAtMs ?? 0);
+  for (const task of board.tasks) {
+    // Pool priority edits bump updatedAtMs without moving any seat's work clock.
+    const changed = task.claimMode && !terminal(task) ? task.createdAtMs : task.updatedAtMs;
+    at = Math.max(at, changed, task.claimedAtMs ?? 0, task.lastProgressAtMs ?? 0);
+  }
+  for (const claim of board.claims ?? []) at = Math.max(at, claim.lastProgressAtMs ?? claim.claimedAtMs);
   for (const contract of board.contracts) at = Math.max(at, contract.updatedAtMs);
   const seq = Math.max(input.lastProgressEventSeq ?? 0, prior?.lastProgressEventSeq ?? 0);
-  if (prior && seq > prior.lastProgressEventSeq && input.lastProgressAtMs === undefined && at <= prior.lastProgressAtMs) {
+  if (prior && !board.poolProtocol && seq > prior.lastProgressEventSeq && input.lastProgressAtMs === undefined && at <= prior.lastProgressAtMs) {
     at = input.nowMs;
   }
-  if (prior && at <= prior.lastProgressAtMs && seq === prior.lastProgressEventSeq) return { ...prior };
+  if (prior && at <= prior.lastProgressAtMs && (seq === prior.lastProgressEventSeq || board.poolProtocol)) {
+    return { ...prior, lastProgressEventSeq: seq };
+  }
   return {
     lastProgressAtMs: Math.max(at, prior?.lastProgressAtMs ?? 0), lastProgressEventSeq: seq,
     reminderCount: 0, lastReminderAtMs: null, paused: false,
   };
 }
 
+function canSchedule(input: SwarmStallInput, workers: readonly PoolWorker[]) {
+  const { board } = input;
+  if (!workers.length || board.brief?.status === "pending") return false;
+  for (const { task, slot } of rankSwarmPoolTasks(board, input.nowMs)) {
+    const parent = task.parentTaskId ? board.tasks.find(item => item.taskId === task.parentTaskId) : undefined;
+    if (task.parentTaskId && (!parent?.allowLeadSpawn || parent.cancelRequested || terminal(parent))) continue;
+    const submitted = currentSwarmSubmissions(task);
+    if (task.settlement === "review" && submitted.length >= (task.quorum ?? 1)) continue;
+    for (const worker of workers) {
+      if ((slot?.roleId ?? task.roleId) !== worker.roleId || worker.parentAgentId !== (parent?.ownerAgentId ?? board.rootCommanderId)
+        || task.returnedBy === worker.agentId || (task.workspaceId && task.workspaceId !== worker.workspaceId)
+        || submitted.some(entry => entry.workerId === worker.workerId)
+        || task.participations?.some(entry => entry.status === "revoked" && entry.workerId === worker.workerId &&
+          entry.taskAttempt === task.attempt && entry.slotId === slot?.slotId)) continue;
+      if (task.isolation === "worktree" && slot && (task.participations?.some(p => p.workspaceId === worker.workspaceId)
+        || board.claims?.some(c => c.taskId === task.taskId && c.workspaceId === worker.workspaceId))) continue;
+      // The scheduler revalidates capacity, physical checkout locks and live capabilities before assigning.
+      return true;
+    }
+  }
+  return false;
+}
+
 function chooseActor(
-  input: SwarmStallInput, members: readonly SwarmRunMember[], deferred: ReadonlySet<string>,
+  input: SwarmStallInput, eligible: readonly StallMember[],
 ): SwarmStallActor | null {
-  const { board, reservations, deliveryState, pausedAgentIds } = input;
+  const { board, reservations, deliveryState } = input;
   const tasks = new Map(board.tasks.map(task => [task.taskId, task]));
-  const eligible = members.filter(member => {
-    const task = member.taskId && tasks.get(member.taskId);
-    return member.status === "idle" && !deferred.has(swarmMemberDeliveryKey(member)) && !pausedAgentIds?.has(member.agentId) &&
-      !deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason && !(task && terminal(task));
-  });
   const root = eligible.find(member => member.roleKind === "commander");
-  const byTask = new Map(eligible.map(member => [member.taskId, member]));
+  const byAgent = new Map(eligible.map(member => [member.agentId, member]));
   const live = board.tasks.filter(task => !terminal(task) && !task.dropped);
   const requests = eligible.flatMap(member => {
     const cursor = deliveryState?.[swarmMemberDeliveryKey(member)];
-    const seq = cursor?.unreadRequestSeqs?.find(seq => seq > cursor.lastReadSeq) ?? cursor?.firstUnreadRequestSeq;
-    return seq && cursor && seq > cursor.lastReadSeq && seq <= cursor.lastNudgedSeq ? [{ member, seq }] : [];
+    if (!cursor) return [];
+    const seq = cursor.unreadRequestSeqs?.find(seq => seq > cursor.lastReadSeq) ?? cursor.firstUnreadRequestSeq;
+    return seq && seq > cursor.lastReadSeq && seq <= cursor.lastNudgedSeq ? [{ member, seq }] : [];
   }).sort((a, b) => a.seq - b.seq);
   if (requests.length) {
     const { agentId, taskId } = requests[0].member;
@@ -84,26 +123,36 @@ function chooseActor(
   }
   const ready = live.filter(task => task.status === "pending" && !task.awaitingRedispatch &&
     !task.waitingOn.length && !task.blocker && isSwarmTaskReady(board, task.taskId));
-  const bound = new Set(reservations.filter(ticket => ticket.rootCommanderId === board.rootCommanderId &&
+  const bound = new Map(reservations.filter(ticket => ticket.rootCommanderId === board.rootCommanderId &&
     ticket.runId === board.runId && ticket.generation === board.generation && ticket.status === "bound" &&
-    tasks.get(ticket.taskId)?.attempt === (ticket.taskAttempt ?? 1)).map(ticket => ticket.taskId));
+    tasks.get(ticket.taskId)?.attempt === (ticket.taskAttempt ?? 1)).map(ticket => [ticket.taskId, ticket.boundAgentId]));
   for (const task of ready) {
-    const actor = byTask.get(task.taskId);
-    if (actor?.roleKind === "worker" && !task.ownerAgentId && bound.has(task.taskId)) {
+    const agentId = bound.get(task.taskId);
+    const actor = agentId ? byAgent.get(agentId) : undefined;
+    if (actor?.roleKind === "worker" && !task.ownerAgentId && actor.taskId === task.taskId) {
       return { agentId: actor.agentId, reason: "dispatch_ready", taskId: task.taskId };
     }
   }
+  const claims = (board.claims ?? []).filter(isActiveSwarmClaim).sort((a, b) =>
+    (a.lastProgressAtMs ?? a.claimedAtMs) - (b.lastProgressAtMs ?? b.claimedAtMs));
+  for (const claim of claims) {
+    const task = tasks.get(claim.taskId);
+    const member = byAgent.get(claim.agentId);
+    if (!task || task.needsContractReview || claim.waitingOn?.length || claim.blocker || claim.status === "blocked" ||
+        member?.roleKind !== "worker" || member.claimId !== claim.claimId) continue;
+    return { agentId: claim.agentId, reason: "continue_work", taskId: claim.taskId, claimId: claim.claimId };
+  }
   for (const task of live) {
-    if ((task.status !== "claimed" && task.status !== "in_progress") ||
+    if (task.claimMode || (task.status !== "claimed" && task.status !== "in_progress") ||
         task.waitingOn.length || task.blocker || task.needsContractReview || task.awaitingRedispatch) continue;
-    const actor = byTask.get(task.taskId);
-    if (actor?.roleKind === "worker" && actor.agentId === task.ownerAgentId) {
+    const actor = task.ownerAgentId && byAgent.get(task.ownerAgentId);
+    if (actor && actor.roleKind === "worker" && actor.taskId === task.taskId) {
       return { agentId: actor.agentId, reason: "continue_work", taskId: task.taskId };
     }
   }
   for (const task of live) {
-    const lead = byTask.get(task.taskId);
-    if (lead?.roleKind === "lead" && lead.agentId === task.ownerAgentId &&
+    const lead = task.ownerAgentId && byAgent.get(task.ownerAgentId);
+    if (lead && lead.roleKind === "lead" && lead.taskId === task.taskId &&
         board.tasks.some(child => child.parentTaskId === task.taskId && child.status === "done") &&
         !task.needsContractReview && !task.awaitingRedispatch && (task.status === "claimed" || task.status === "in_progress") &&
         !task.waitingOn.length && !task.blocker && !live.some(child => child.parentTaskId === task.taskId)) {
@@ -114,10 +163,12 @@ function chooseActor(
   if (board.brief?.status === "pending") return { agentId: root.agentId, reason: "review" };
   const proposal = board.contracts.find(contract => contract.status === "proposed");
   if (proposal) return { agentId: root.agentId, reason: "review", contractKey: proposal.contractKey };
-  const failed = board.tasks.find(task => task.status === "failed");
+  const failed = board.tasks.find(task => task.status === "failed" && !task.dropped);
   if (failed) return { agentId: root.agentId, reason: "review", taskId: failed.taskId };
   for (const task of board.tasks) {
-    if (!task.needsContractReview && !task.awaitingRedispatch && task.integrationStatus !== "pending_review") continue;
+    if (!task.needsContractReview && !task.awaitingRedispatch && task.integrationStatus !== "pending_review" &&
+        task.approvalState !== "proposed" && !(task.settlement === "review" && !terminal(task) &&
+          currentSwarmSubmissions(task).length >= (task.quorum ?? 1))) continue;
     return { agentId: root.agentId, reason: "review", taskId: task.taskId };
   }
   for (const task of ready) {
@@ -132,8 +183,9 @@ function chooseActor(
         task.waitingOn.some(id => tasks.get(id)?.status !== "done" && !accepted.has(id))) continue;
     return { agentId: root.agentId, reason: "unblock_task", taskId: task.taskId };
   }
-  const orphan = live.find(task => (task.ownerAgentId && !byTask.has(task.taskId)) ||
-    (task.parentTaskId && !byTask.has(task.parentTaskId)) ||
+  const orphan = live.find(task => (task.ownerAgentId && !byAgent.has(task.ownerAgentId)) ||
+    claims.some(claim => claim.taskId === task.taskId && !byAgent.has(claim.agentId)) ||
+    (task.parentTaskId && !eligible.some(member => member.taskId === task.parentTaskId)) ||
     task.dependsOn.some(id => tasks.get(id)?.status === "failed"));
   if (orphan) return { agentId: root.agentId, reason: "orphan_task", taskId: orphan.taskId };
   if (!live.length || live.some(task => task.status === "blocked")) return { agentId: root.agentId, reason: "review" };
@@ -150,19 +202,26 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
       (!board.tasks.length || !checkSwarmBriefPlan(board.brief, board).ok)) return skip();
   if (stallState.reminderCount >= limits.maxStallReminders) stallState.paused = true;
   if (stallState.paused) return skip();
-  const members = input.members.filter(member => isSwarmRunMember(board, member, reservations));
+  const directory = swarmRoutingDirectory(input);
+  const members = input.members.flatMap(host => {
+    const binding = directory.get(host.agentId);
+    return binding ? [{ ...host, ...binding }] : [];
+  });
   const ids = new Set(members.map(member => member.agentId));
   const deferred = new Set(input.capacityDeferrals?.map(item => item.deliveryKey));
   const due = Math.max(stallState.lastProgressAtMs, stallState.lastReminderAtMs ?? 0) + limits.stallAfterMs;
   const retry = () => skip(Math.max(due, nowMs + limits.retryBackoffMs.at(-1)!));
   if (members.some(member => input.activeTurnAgentIds.has(member.agentId) || input.pendingWakeupAgentIds.has(member.agentId))) return retry();
-  if (input.refreshFailed || !ids.has(board.rootCommanderId) || ids.size !== members.length ||
+  if (input.refreshFailed || (input.workerPool && !matchesSwarmRunScope(board, input.workerPool)) ||
+      !ids.has(board.rootCommanderId) || ids.size !== members.length ||
       reservations.some(ticket => ticket.status === "bound" && ticket.generation === board.generation &&
         ticket.runId === board.runId && ticket.boundAgentId && !ids.has(ticket.boundAgentId) &&
         board.tasks.some(task => task.taskId === ticket.taskId && task.status === "pending" &&
           task.attempt === (ticket.taskAttempt ?? 1)))) {
     return skip(Math.max(due, nowMs + limits.retryBackoffMs.at(-1)!));
   }
+  const eligible: StallMember[] = [];
+  const idle: PoolWorker[] = [];
   for (const member of members) {
     const { agentId } = member;
     // An errored member cannot act, but its queue and outstanding permissions still veto a reminder.
@@ -179,6 +238,15 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
         input.criticalAlerts?.some(alert => alert.deliveryKey === key) ||
         input.pendingNotifications?.some(item => !item.needsResync && item.deliveryKey === key &&
           item.throughSeq > Math.max(cursor?.lastReadSeq ?? 0, cursor?.lastNudgedSeq ?? 0))) return retry();
+    if (member.status !== "idle" || input.pausedAgentIds?.has(agentId)) continue;
+    if (member.workerId && !member.claimId) {
+      const worker = input.workerPool?.workers.find(item => item.workerId === member.workerId);
+      if (worker && !input.assignmentOutbox?.some(record =>
+        record.workerId === worker.workerId && isUnsettledAssignment(record))) idle.push(worker);
+      continue;
+    }
+    if (member.taskId && board.tasks.some(task => task.taskId === member.taskId && terminal(task))) continue;
+    eligible.push(member);
   }
   if (input.dispatchJobs?.some(job => matchesSwarmRunScope(board, job) && dispatching.has(job.phase) &&
       !(job.phase === "queued" && members.some(m => m.dispatchId === job.dispatchId && m.agentId === job.preallocatedAgentId)) &&
@@ -189,11 +257,19 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
     .map(ticket => getSwarmReservationEffectiveExpiryMs(ticket)).filter(expiry => expiry > nowMs);
   if (outstanding.length) return skip(Math.max(due, Math.min(...outstanding)));
   if (nowMs < due) return skip(due);
-  const actor = chooseActor(input, members, deferred);
+  if (canSchedule(input, idle)) return { ...skip(nowMs + limits.stallAfterMs), triggerScheduler: true };
+  if (input.assignmentOutbox?.some(isUnsettledAssignment)) return retry();
+  const settled = board.tasks.length > 0 && board.tasks.every(task => (task.status === "done" || task.dropped) &&
+    !task.needsContractReview && task.integrationStatus !== "pending_review") &&
+    !board.contracts.some(contract => contract.status === "proposed") && board.brief?.status !== "pending";
+  if (settled && (board.claims?.length || board.fileClaims?.length || board.returnedWorktrees?.length ||
+      input.executionLeases?.some(lease => lease.status === "active") || input.workerPool?.leases.some(lease => lease.status === "active") ||
+      hasUnsettledPoolWorkers(input) || hasUnsettledParentAlerts(input) || hasUnsettledSwarmDispatch(input))) return retry();
+  const actor = chooseActor(input, eligible);
   if (!actor) return { ...skip(nowMs + limits.stallAfterMs), uiOnly: true };
   stallState.reminderCount++;
   stallState.lastReminderAtMs = nowMs;
-  stallState.paused = stallState.reminderCount >= limits.maxStallReminders;
+  stallState.paused = (settled && actor.reason === "review") || stallState.reminderCount >= limits.maxStallReminders;
   return { actor, stallState, nextDeadlineMs: stallState.paused ? null : nowMs + limits.stallAfterMs };
 }
 

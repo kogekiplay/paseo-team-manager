@@ -6,8 +6,8 @@ import {
 import { WorkspaceBadgeHub, type BadgeChange, type BadgeDirectoryPage, type WorkspaceBadgePorts } from "./workspace-badges.ts";
 import { ProjectTeamFiles } from "./project-team-files.ts";
 import { createTeamPlanningSession, type TeamPlanningSession } from "./team-planning.ts";
-import { safeSessionTitle, type SwarmRuntimeService } from "./swarm-runtime.ts";
-import { collectSwarmDashboardAgentIds } from "./swarm-dashboard.ts";
+import { safeSessionTitle, type SwarmCaller, type SwarmRuntimeService } from "./swarm-runtime.ts";
+import { collectSwarmDashboardAgentIds, projectSwarmBoardSnapshot } from "./swarm-dashboard.ts";
 import { boundedRead } from "./swarm-scope.ts";
 import type { DesktopQaCoordinator } from "./desktop-qa-lock.ts";
 import { applyDesktopQaPatch, resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
@@ -24,11 +24,13 @@ import {
   type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
   WorkspaceSwarmAgentTitleSchema, type WorkspaceSwarmAgentTitle, type WorkspaceSwarmBoardSummary, getSwarmRuntimeStatusRpc,
   swarmRuntimeStatusSubscription,
-  SWARM_DASHBOARD_PROJECTION_VERSION, swarmDirectoryUpdatesSubscription,
+  SWARM_DASHBOARD_PROJECTION_VERSION, SWARM_POOL_PROJECTION_VERSION, SwarmPoolProjectionVersionSchema, swarmDirectoryUpdatesSubscription,
   type SwarmDirectoryUpdatesInput, type SwarmDirectoryUpdatesEvent, type SwarmDashboardProjectionV1,
   type PreviewCommanderPromptInput, type PreviewCommanderPromptOutput,
   type RosterCallDetailInput, type RosterCallDetailOutput,
   getSwarmBoardDetailRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent, getSwarmEventsRpc, getSwarmChangesRpc, decideSwarmBriefRpc,
+  mutateSwarmPoolRpc, decideSwarmPoolRpc, getSwarmPoolDetailRpc, type SwarmPoolDetailInput,
+  type SwarmPoolMutateInput, type SwarmPoolDecideInput, type SwarmPoolDetailOutput,
   workspaceBadgesSubscription, getWorkspaceBadgesSnapshotRpc, listProjectTeamsRpc, previewProjectTeamRpc, exportProjectTeamRpc,
   prepareTeamPlanningRpc, validateTeamProposalRpc, type SwarmEventsOutput, type SwarmChangesOutput, type SwarmBriefDecisionOutput,
 } from "../shared/contracts.ts";
@@ -287,13 +289,17 @@ const CACHED_TITLE_BUDGET_MS = 30;
 
 async function swarmAgentTitles(
   paseo: PaseoApi, runtime: SwarmRuntimeService, serverId: string, rootCommanderId: string,
-  board: Pick<WorkspaceSwarmBoardSummary, "tasks" | "fileClaims" | "recentMessages"> & Partial<Pick<SwarmChangesOutput, "events">>,
-  agents: TitleDirectory, workspaceId: string, readStartSeq: number, workspace?: TitleDirectory,
+  board: Pick<WorkspaceSwarmBoardSummary, "tasks" | "fileClaims" | "recentMessages" | "workerSummaries"> & Partial<Pick<SwarmChangesOutput, "events">>,
+  agents: TitleDirectory, workspaceId: string, readStartSeq: number, poolRun: boolean, workspace?: TitleDirectory,
   dashboard?: SwarmDashboardProjectionV1,
 ) {
   const { signal } = runtime;
   const ids = new Set(dashboard ? collectSwarmDashboardAgentIds(dashboard) : [rootCommanderId]);
-  for (const task of board.tasks) if (task.ownerAgentId) ids.add(task.ownerAgentId);
+  for (const worker of board.workerSummaries ?? []) if (worker.agentId) ids.add(worker.agentId);
+  for (const task of board.tasks) {
+    if (task.ownerAgentId) ids.add(task.ownerAgentId);
+    for (const row of task.participants ?? []) ids.add(row.agentId);
+  }
   for (const claim of board.fileClaims ?? []) ids.add(claim.ownerAgentId);
   for (const message of board.recentMessages ?? []) {
     ids.add(message.fromAgentId);
@@ -309,9 +315,10 @@ async function swarmAgentTitles(
   const resolved = new Map<string, string | null>();
   // Keep the v1 projection's priority order. An old graph can reference more
   // agents than the whole title budget, including every current member.
-  const ordered = dashboard ? [...ids].filter(isSafeSwarmPublicId).slice(0, MAX_SWARM_AGENT_TITLES) : [...ids].sort();
+  const publicOnly = !!dashboard || poolRun || !!board.workerSummaries;
+  const ordered = publicOnly ? [...ids].filter(isSafeSwarmPublicId).slice(0, MAX_SWARM_AGENT_TITLES) : [...ids].sort();
   const resolveTitle = (id: string, title?: string | null) => {
-    const unsafe = dashboard && title && !isSafeSwarmPublicText(title.replace(/[\r\n\t]+/g, " "));
+    const unsafe = publicOnly && title && !isSafeSwarmPublicText(title.replace(/[\r\n\t]+/g, " "));
     resolved.set(id, unsafe ? null : title ?? null);
   };
   const missing: string[] = [];
@@ -370,7 +377,7 @@ async function swarmAgentTitles(
       const title = runtime.commitAgentTitleRead(paseo, serverId, id, readStartSeq, resolved.get(id));
       if (title === undefined) continue;
       const parsed = WorkspaceSwarmAgentTitleSchema.safeParse({ agentId: id, title });
-      if (parsed.success && (!dashboard || isSafeSwarmPublicText(parsed.data.title))) agentTitles.push(parsed.data);
+      if (parsed.success && (!publicOnly || isSafeSwarmPublicText(parsed.data.title))) agentTitles.push(parsed.data);
       else removedAgentTitleIds.push(id);
     }
     const complete = !signal.aborted && resolved.size === ids.size &&
@@ -394,6 +401,7 @@ export async function handleWorkspaceTeamState(
   queueSettings?: QueueSettings,
   swarmRuntime?: SwarmRuntimeService,
   loadSwarmRun?: SessionRuntime["loadSwarmRun"],
+  runtimeHost: PaseoApi = paseo,
 ): Promise<WorkspaceTeamStateOutput> {
   const getSettings = typeof settingsSource === "function" ? settingsSource : () => settingsSource;
   const settings = getSettings();
@@ -458,13 +466,16 @@ export async function handleWorkspaceTeamState(
   const targetCatalog = catalogs.get(directory)!;
   // The snapshot owns its ledger, directory and pending set through rendering.
   const snapshot = readBoard && swarmRuntime
-    ? await swarmRuntime.getWorkspaceBoardSnapshot(paseo, active.id, { workspaceId, publicMessagesOnly: true }).catch(() => null) : null;
-  const commitTitles = snapshot && active && swarmRuntime && serverId && snapshot.state.serverId === serverId && titleReadSeq !== undefined
-    ? await swarmAgentTitles(paseo, swarmRuntime, serverId, active.id, snapshot.summary,
-      snapshot.titleDirectory ?? snapshot.agentsById, workspaceId, titleReadSeq, directoryScan.visibleAgents) : undefined;
+    ? await swarmRuntime.getWorkspaceBoardSnapshot(runtimeHost, active.id, { workspaceId, publicMessagesOnly: true }).catch(() => null) : null;
+  // workspace_state advertises support before clients can request the pool projection.
+  const summary = snapshot && projectSwarmBoardSnapshot(snapshot).summary;
+  const commitTitles = snapshot && summary && active && swarmRuntime && serverId && snapshot.state.serverId === serverId && titleReadSeq !== undefined
+    ? await swarmAgentTitles(paseo, swarmRuntime, serverId, active.id, summary,
+      snapshot.titleDirectory ?? snapshot.agentsById, workspaceId, titleReadSeq, !!snapshot.state.board.poolProtocol,
+      directoryScan.visibleAgents) : undefined;
   const swarmMode = resolveSwarmModeState(getSettings().swarmMode);
   const swarmBoard = snapshot && commitTitles && active && swarmRuntime?.isReady() && swarmServerId(paseo, active.id) === serverId &&
-    (swarmMode.active || snapshot.summary.status === "draining") ? { ...snapshot.summary, ...commitTitles() } : null;
+    summary && (swarmMode.active || summary.status === "draining") ? { ...summary, ...commitTitles() } : null;
   const authoritative = swarmBoard?.authoritativeCapacity;
   if (swarmBoard && snapshot && active && serverId) {
     // The panel can also display these titles from its existing fallback fields.
@@ -519,6 +530,7 @@ export async function handleWorkspaceTeamState(
   return {
     workspaceId,
     dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION,
+    poolProjectionVersion: SWARM_POOL_PROJECTION_VERSION,
     cwd: directory,
     homeDir,
     catalogFresh,
@@ -1094,8 +1106,15 @@ function directoryScope(
   };
 }
 
+// The 0.22 SDK types predate the host-owned service API and RPC caller metadata.
+interface PoolRpcContext {
+  paseo: PaseoApi;
+  account?: { id: string; service: boolean; permissions: readonly string[] };
+  origin?: { agentId?: string; scheduleId?: string };
+}
+
 export function registerTeamRpcs(
-  server: Pick<PluginServerContext, "handle">,
+  server: Pick<PluginServerContext, "handle"> & { paseo?: PaseoApi },
   cache: Pick<ReturnType<typeof createSettingsCache>, "waitReady" | "getSettings" | "isReady"> &
     Partial<Pick<ReturnType<typeof createSettingsCache>, "getStatus">>,
   homeDir: string,
@@ -1107,7 +1126,10 @@ export function registerTeamRpcs(
   runtime: SessionRuntime = { opened: new Map(), configGeneration: new Map() },
   swarmRuntime?: SwarmRuntimeService,
 ) {
-  const observePaseo = (paseo: PaseoApi) => swarmRuntime?.observePaseo(paseo);
+  // On pre-scoping hosts the handler itself provides the shared API. Once the
+  // service API exists, recovery and persistent watches must always use it.
+  const serviceHost = server.paseo;
+  const observePaseo = (paseo: PaseoApi) => swarmRuntime?.observePaseo(serviceHost ?? paseo);
   const hubs = new Map<string, WorkspaceBadgeHub>();
   const feeds = new Map<string, ReturnType<typeof directoryFeed>>();
   const directoryScopes = new Map<string, ReturnType<typeof directoryScope> & SwarmDirectoryUpdatesInput & { serverId: string }>();
@@ -1130,7 +1152,7 @@ export function registerTeamRpcs(
     if (!serverId) throw new Error("无法确认工作区徽标范围。");
     let hub = hubs.get(serverId);
     if (!hub) {
-      const feed = directoryFeed(paseo, serverId, (ids, changedId) => {
+      const feed = directoryFeed(serviceHost ?? paseo, serverId, (ids, changedId) => {
         for (const scope of directoryScopes.values()) {
           if (scope.serverId !== serverId || (ids && !ids.has(scope.rootCommanderId))) continue;
           scope.invalidate(!ids || changedId === scope.rootCommanderId);
@@ -1277,10 +1299,10 @@ export function registerTeamRpcs(
     observePaseo(paseo);
     await cache.waitReady();
     return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
-      (cwd, options) => readCatalog(paseo, cwd, options),
-      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache), swarmRuntime, runtime.loadSwarmRun);
+      (cwd, options) => readCatalog(serviceHost ?? paseo, cwd, options),
+      cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache), swarmRuntime, runtime.loadSwarmRun, serviceHost);
   });
-  server.handle(getSwarmBoardDetailRpc, async ({ workspaceId, rootCommanderId, dashboardVersion }, { paseo }) => {
+  server.handle(getSwarmBoardDetailRpc, async ({ workspaceId, rootCommanderId, dashboardVersion, poolProjectionVersion }, { paseo }) => {
     observePaseo(paseo);
     const missing = { found: false, ok: false, board: null, error: "swarm-board-unavailable" } as const;
     try {
@@ -1300,22 +1322,24 @@ export function registerTeamRpcs(
       if (!active && runtime.loadSwarmRun && (await runtime.loadSwarmRun(paseo, rootCommanderId))?.board.status !== "draining") {
         return missing;
       }
-      const snapshot = await swarmRuntime.getWorkspaceBoardSnapshot(paseo, rootCommanderId,
-        dashboardVersion === 1 ? { workspaceId, dashboardVersion } : { workspaceId });
+      const snapshot = await swarmRuntime.getWorkspaceBoardSnapshot(serviceHost ?? paseo, rootCommanderId, {
+        workspaceId, dashboardVersion, publicMessagesOnly: poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION,
+      });
       if (!snapshot || (snapshot.state ? snapshot.state.serverId : snapshot.serverId) !== serverId) return missing;
-      const dashboard = snapshot.dashboard;
+      const { summary, dashboard } = snapshot.state
+        ? projectSwarmBoardSnapshot(snapshot, poolProjectionVersion) : snapshot;
       if (dashboardVersion === 1 && !dashboard) return missing;
       const commitTitles = await swarmAgentTitles(paseo, swarmRuntime, serverId, rootCommanderId,
-        snapshot.summary ?? { tasks: [], recentMessages: [] }, snapshot.titleDirectory ?? snapshot.agentsById,
-        workspaceId, titleReadSeq, workspaceAgents, dashboard);
+        summary ?? { tasks: [], recentMessages: [] }, snapshot.titleDirectory ?? snapshot.agentsById,
+        workspaceId, titleReadSeq, !!snapshot.state?.board.poolProtocol, workspaceAgents, dashboard);
       if (!commitTitles || !ready() || !swarmRuntime.isReady() || serverId !== swarmServerId(paseo, rootCommanderId)) return missing;
       const titles = commitTitles();
       if (dashboardVersion === 1) {
         const authoritativeCapacity = snapshot.state ? snapshot.summary.authoritativeCapacity : snapshot.authoritativeCapacity;
-        return { found: !!snapshot.state, ok: true, board: snapshot.summary, dashboard, authoritativeCapacity, ...titles };
+        return { found: !!snapshot.state, ok: true, board: summary, dashboard, authoritativeCapacity, ...titles };
       }
-      if (!snapshot.state) return missing;
-      return { found: true, ok: true, board: { ...snapshot.summary, ...titles } };
+      if (!summary) return missing;
+      return { found: true, ok: true, board: { ...summary, ...titles } };
     } catch {
       return missing;
     }
@@ -1469,7 +1493,11 @@ export function registerTeamRpcs(
     ok: false, runId: null, generation: 0, revision: 0, eventSeq: 0, evictedThroughSeq: 0, events: [],
     nextAfterSeq: 0, hasMore: false, needsResync: true, error: "swarm-board-unavailable",
   };
-  server.handle(getSwarmEventsRpc, async (input, { paseo }): Promise<SwarmEventsOutput> => {
+  const eventsRpc = {
+    ...getSwarmEventsRpc,
+    input: getSwarmEventsRpc.input.safeExtend({ poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional() }),
+  };
+  server.handle(eventsRpc, async (input, { paseo }): Promise<SwarmEventsOutput> => {
     observePaseo(paseo);
     await cache.waitReady();
     const page = await swarmRuntime?.eventPage(paseo, input, swarmRuntime.signal).catch(() => null);
@@ -1511,24 +1539,92 @@ export function registerTeamRpcs(
     const { signal } = swarmRuntime;
     const { rootCommanderId } = input;
     const titleReadSeq = swarmRuntime.beginAgentTitleRead();
-    let board: { agents: TitleDirectory; serverId: string; summary: WorkspaceSwarmBoardSummary } | undefined;
-    const changes = await swarmRuntime.changes(paseo, input, signal, (agents, serverId, summary) => {
-      board = { agents, serverId, summary };
+    let board: { agents: TitleDirectory; serverId: string; summary: WorkspaceSwarmBoardSummary;
+      state: ReturnType<SwarmRuntimeService["getRootRunSnapshot"]> } | undefined;
+    // Pool-only callers also need the public message projection. The dashboard
+    // envelope is returned only to clients requesting dashboardVersion.
+    const request = input.poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION
+      ? { ...input, dashboardVersion: SWARM_DASHBOARD_PROJECTION_VERSION } as const : input;
+    const changes = await swarmRuntime.changes(serviceHost ?? paseo, request, signal, (agents, serverId, summary) => {
+      board = { agents, serverId, summary, state: swarmRuntime.getRootRunSnapshot(serverId, rootCommanderId) };
     }).catch(() => null);
     if (!changes || !board || !board.serverId || swarmServerId(paseo, rootCommanderId) !== board.serverId) return missing;
+    const { state } = board;
+    // The journal page can race a newer store commit. Never join two revisions.
+    if (state?.board.poolProtocol && (state.board.runId !== changes.runId || state.board.generation !== changes.generation ||
+        state.board.revision !== changes.revision || (state.journal?.seq ?? 0) !== changes.eventSeq)) return missing;
     const commitTitles = await swarmAgentTitles(paseo, swarmRuntime, board.serverId, rootCommanderId,
-      { ...board.summary, events: changes.events }, board.agents, input.workspaceId, titleReadSeq, undefined, changes.dashboard);
+      { ...board.summary, events: changes.events }, board.agents, input.workspaceId, titleReadSeq,
+      !!state?.board.poolProtocol, undefined, changes.dashboard);
     if (!commitTitles || signal.aborted || !ready() || !swarmRuntime.isReady() ||
         swarmServerId(paseo, rootCommanderId) !== board.serverId) return missing;
-    return { ...changes, ...commitTitles(), agentTitlesAuthoritative: false };
+    const { dashboard, ...delta } = changes;
+    return { ...delta, ...commitTitles(), agentTitlesAuthoritative: false,
+      ...(input.dashboardVersion && dashboard && { dashboard }) };
   });
   server.handle(decideSwarmBriefRpc, async (input, { paseo }): Promise<SwarmBriefDecisionOutput> => {
     observePaseo(paseo);
     await cache.waitReady();
-    const result = await swarmRuntime?.decideBrief(paseo, input).catch(() => null);
+    const result = await swarmRuntime?.decideBrief(serviceHost ?? paseo, input).catch(() => null);
     return result?.ok ? result : {
       ok: false, revision: 0, eventSeq: 0, brief: null, error: result?.code ?? "HOST_UNAVAILABLE",
     };
+  });
+  async function poolCaller({ paseo, account, origin }: PoolRpcContext,
+    scope: Pick<SwarmPoolDetailInput, "serverId" | "workspaceId" | "rootCommanderId">, write: boolean) {
+    const { rootCommanderId, workspaceId } = scope;
+    if (!swarmRuntime || origin?.scheduleId || (origin?.agentId != null && origin.agentId !== rootCommanderId)) return null;
+    // An agent origin takes precedence over the permissions of its owner. Older
+    // hosts can serve verified workspace reads without a management identity.
+    if (account && (!account.id || account.service !== false || !Array.isArray(account.permissions))) return null;
+    const manager = account?.permissions.includes("daemon.manage");
+    if (write && (!serviceHost || (!manager && !origin?.agentId))) return null;
+    if (!write && account && !manager && !origin?.agentId && !account.permissions.includes("workspace.read")) return null;
+    const serverId = await localHost(paseo, swarmRuntime.signal);
+    if (!serverId || (scope.serverId && scope.serverId !== serverId) || !swarmRuntime.isReady() ||
+        swarmServerId(paseo, rootCommanderId) !== serverId ||
+        (serviceHost && swarmServerId(serviceHost, rootCommanderId) !== serverId)) return null;
+    const agent = await readAgentBounded(paseo, rootCommanderId, swarmRuntime.signal);
+    if (!agent || agent.workspaceId !== workspaceId || !isActiveCommander(agent) || agent.background ||
+        ("archived" in agent && agent.archived) || !ready() || swarmServerId(paseo, agent.id) !== serverId) return null;
+    const identity = resolveSessionIdentity(agent);
+    if (identity.kind !== "root-commander" || (identity.parentServerId && identity.parentServerId !== serverId)) return null;
+    const caller: SwarmCaller = { id: agent.id, identity, openSeq: runtime.opened.get(agent.id)?.openSeq };
+    return { serverId, caller };
+  }
+  async function writePool(input: SwarmPoolMutateInput | SwarmPoolDecideInput, context: PoolRpcContext) {
+    try {
+      const verified = await poolCaller(context, input, true);
+      if (!verified || !serviceHost || !swarmRuntime) return { ok: false, mode: "rejected", code: "UNAUTHORIZED" } as const;
+      // These operations can publish a view or start a dispatcher beyond the
+      // RPC lifetime. Only the plugin's service handle may reach the runtime.
+      const result = "action" in input
+        ? await swarmRuntime.mutateSwarmPool(serviceHost, verified.caller, input, swarmRuntime.signal)
+        : await swarmRuntime.decideSwarmPool(serviceHost, verified.caller, input, swarmRuntime.signal);
+      if (result.ok && (result.mode === "applied" || result.mode === "proposed")) {
+        // Store commits already emit journal deltas. Refresh matching directory
+        // subscribers too, including proposals with no new task event.
+        const key = JSON.stringify([verified.serverId, input.workspaceId, verified.caller.id]);
+        directoryScopes.get(key)?.invalidate(false);
+      }
+      return result;
+    } catch {
+      return { ok: false, mode: "rejected", code: "HOST_UNAVAILABLE" } as const;
+    }
+  }
+  server.handle(mutateSwarmPoolRpc, writePool);
+  server.handle(decideSwarmPoolRpc, writePool);
+  server.handle(getSwarmPoolDetailRpc, async (input, context): Promise<SwarmPoolDetailOutput> => {
+    const denied = (code: string): SwarmPoolDetailOutput => ({
+      ok: false, code, taskId: input.taskId, claimMode: "exclusive", participants: [], participations: [],
+    });
+    try {
+      const verified = await poolCaller(context, input, false);
+      if (!verified || !swarmRuntime) return denied("UNAUTHORIZED");
+      return await swarmRuntime.getSwarmPoolDetail(serviceHost ?? context.paseo, verified.caller, input, swarmRuntime.signal);
+    } catch {
+      return denied("HOST_UNAVAILABLE");
+    }
   });
   server.handle(workspaceBadgesSubscription, async (_input, { paseo, push, signal }) => {
     observePaseo(paseo);

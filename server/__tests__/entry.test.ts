@@ -237,6 +237,7 @@ test("entry registers all hooks and all RPCs, uses a racing settings update and 
     "team.desktop_qa_status", "team.desktop_qa_refresh", "team.provider_catalog", "team.provider_controls", "team.session_state", "team.set_session_mode", "team.workspace_state",
     "team.swarm_board_detail", "team.swarm_updates", "team.swarm_directory_updates", "team.swarm_events", "team.swarm_runtime_status",
     "team.swarm_runtime_status_updates", "team.swarm_changes", "team.swarm_brief_decide",
+    "team.swarm_pool_mutate", "team.swarm_pool_decide", "team.swarm_pool_detail",
     "team.workspace_badges", "team.workspace_badges_snapshot", "team.project_teams_list", "team.project_team_preview",
     "team.project_team_export", "team.planning_prepare", "team.planning_validate",
     "team.preview_prompt", "team.roster_call_detail", clearSessionOverridesRpc.name,

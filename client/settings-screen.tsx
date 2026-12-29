@@ -4177,6 +4177,7 @@ function ReadyTeamSettingsContent({
             isCompactLayout={isCompactLayout}
             disabled={swarmSaving}
             resetRevision={swarmResetRevision}
+            swarmMode={localValues.swarmMode}
             onToggle={handleToggleSwarmMode}
             onPatch={handlePatchSwarmMode}
             onExpiredFixedToggleBlocked={() => {

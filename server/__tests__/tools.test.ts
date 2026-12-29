@@ -506,7 +506,7 @@ test("Swarm target shares 128 slots across roles, including out-of-scope QA and 
       : { maxConcurrency: 128, availableSlots: 127 });
   }
   const text = spare.markdownText ?? "";
-  assert.match(text, /^## Swarm 并行模式\n.*总上限 128.*\n均衡：.*\n.*team_swarm_plan.*\nSwarm 总并发：运行中 1\/128 · 待命 1 · 剩余总槽位 127（本指挥下全部运行中子智能体合计不超过 128）/);
+  assert.match(text, /^## Swarm 并行模式\n.*总上限 128.*\n均衡按独立范围拆分，同类批量用fanout，可复用匹配的空闲成员。.*\n.*team_swarm_plan.*\nSwarm 总并发：运行中 1\/128 · 待命 1 · 剩余总槽位 127（本指挥下全部运行中子智能体合计不超过 128）/);
   assert.match(text, /运行中 0\/128 · 待命 1 · 剩余槽位 127（受 Swarm 总上限 128 约束，本轮复用\+新建合计不超过 127）/);
   assert.match(text, /### 团队成员\n调用 `create_agent` \/ `update_agent` 时未使用的可选字段（`settings` \/ `features` \/ `labels` \/ `modeId`）直接省略，禁止传 `null`。/);
   assert.match(text, /^## Swarm 并行模式\n.*create_workspace.*新分支传branchName勿传branch/);

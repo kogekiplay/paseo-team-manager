@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
 import { readLabelValue, resolveSessionIdentity } from "../shared/policy.ts";
-import { PARENT_AGENT_ID_LABEL } from "../shared/settings.ts";
+import { PARENT_AGENT_ID_LABEL, PLUGIN_ID } from "../shared/settings.ts";
 import type { SwarmReservation } from "../shared/swarm-capacity.ts";
 import { isSafeSwarmPublicId } from "../shared/swarm-plan.ts";
 import { MAX_SWARM_PERMISSION_IDS, type SwarmPermissionDelivery } from "../shared/swarm-runtime-state.ts";
-import { parseSwarmAgentMarkers } from "../shared/swarm-scope.ts";
+import { swarmClaimTicket } from "../shared/swarm-routing.ts";
+import { parseSwarmAgentMarkers, parseSwarmWorkerMarkers } from "../shared/swarm-scope.ts";
 import { SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL, swarmServerId } from "./hooks.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
 import { swarmSendRefused, withSwarmReceiptProbe } from "./swarm-dispatch-recovery.ts";
@@ -31,11 +32,20 @@ interface Alert {
   refusedLead?: boolean;
 }
 
+export interface SwarmPermissionContext {
+  claimId?: string;
+  workerEpoch?: number;
+}
+
+type PermissionTicket = Pick<SwarmReservation,
+  "rootCommanderId" | "generation" | "runId" | "parentAgentId" | "taskId" | "dispatchId" | "roleId" | "depth" |
+  "boundAgentId"> & SwarmPermissionContext & { workerId?: string };
+
 interface Binding {
   paseo: HostPaseoApi;
   serverId: string;
   agentId: string;
-  ticket: SwarmReservation;
+  ticket: PermissionTicket;
   scope: string;
   pending: Map<string, Alert>;
   resolved: Set<string>;
@@ -63,8 +73,31 @@ function isCurrentDoorbell(state: SwarmRootRuntimeState, ticket: SwarmReservatio
     ticket.runId === state.board.runId;
 }
 
+function boundTickets(state: SwarmRootRuntimeState, agentId?: string): PermissionTicket[] {
+  if (state.corrupted || state.board.status === "completed") return [];
+  const tickets: PermissionTicket[] = [];
+  for (const ticket of state.reservations) {
+    if (!ticket.boundAgentId || (agentId && ticket.boundAgentId !== agentId) || !isCurrentDoorbell(state, ticket)) continue;
+    const task = state.board.tasks.find(item => item.taskId === ticket.taskId);
+    if (!task?.claimMode) {
+      tickets.push(ticket);
+      continue;
+    }
+    const claim = state.board.claims?.find(item => item.agentId === ticket.boundAgentId && item.taskId === ticket.taskId &&
+      item.taskAttempt === (ticket.taskAttempt ?? 1) && item.roleId === ticket.roleId);
+    if (claim && !task.cancelRequested) tickets.push({ ...ticket, claimId: claim.claimId, workerEpoch: claim.workerEpoch });
+  }
+  for (const claim of state.board.claims ?? []) {
+    if (agentId && claim.agentId !== agentId) continue;
+    const ticket = swarmClaimTicket(state, claim);
+    if (ticket && !tickets.some(item => item.boundAgentId === ticket.boundAgentId)) tickets.push(ticket);
+  }
+  return tickets;
+}
+
 function boundTicket(state: SwarmRootRuntimeState, agentId: string) {
-  return state.reservations.find(ticket => ticket.boundAgentId === agentId && isCurrentDoorbell(state, ticket));
+  const matches = boundTickets(state, agentId);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function matchesParent(agent: SwarmCaller, serverId: string, parentId: string) {
@@ -103,7 +136,14 @@ function permissionFailure(error: unknown): "unknown" | "recipient_gone" | "refu
   return "unknown";
 }
 
-function matchesChild(agent: SwarmCaller, serverId: string, ticket: SwarmReservation) {
+function matchesChild(agent: SwarmCaller, serverId: string, ticket: PermissionTicket) {
+  if (ticket.workerId) {
+    const resident = parseSwarmWorkerMarkers(agent.labels, agent.metadata);
+    const epoch = agent.metadata?.[PLUGIN_ID + ".swarm-worker-epoch"];
+    if (!resident || resident.workerId !== ticket.workerId || resident.runId !== ticket.runId ||
+        resident.rootCommanderId !== ticket.rootCommanderId || resident.generation !== ticket.generation ||
+        resident.depth !== ticket.depth || String(epoch) !== String(ticket.workerEpoch)) return false;
+  }
   const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
   const generation = readLabelValue(agent.labels, SWARM_GENERATION_LABEL) ?? agent.metadata?.[SWARM_GENERATION_LABEL];
   const root = readLabelValue(agent.labels, SWARM_ROOT_LABEL) ?? agent.metadata?.[SWARM_ROOT_LABEL];
@@ -119,13 +159,15 @@ function hash128(parts: unknown[]) {
 
 // The suffix identifies a child's records even if its last request disappeared
 // while the plugin was offline. The prefix is the deterministic message UUID seed.
-function childScope(state: SwarmRootRuntimeState, agentId: string) {
-  return hash128([state.serverId, state.rootCommanderId, state.board.runId, state.runGeneration, agentId]);
+function childScope(state: SwarmRootRuntimeState, agentId: string, ticket = boundTicket(state, agentId)) {
+  // Keep the legacy digest stable. A resident can receive the same request ID on its next assignment.
+  const seat = ticket?.claimId ? [ticket.claimId, ticket.workerEpoch] : [];
+  return hash128([state.serverId, state.rootCommanderId, state.board.runId, state.runGeneration, agentId, ...seat]);
 }
 
 function boundScope(state: SwarmRootRuntimeState, digest: string) {
-  return state.reservations.some(ticket => ticket.boundAgentId && isCurrentDoorbell(state, ticket) &&
-    digest.endsWith(childScope(state, ticket.boundAgentId)));
+  return boundTickets(state).some(ticket => ticket.boundAgentId &&
+    digest.endsWith(childScope(state, ticket.boundAgentId, ticket)));
 }
 
 function retracting(record: SwarmPermissionDelivery) {
@@ -156,6 +198,7 @@ function permissionText({ agentId, ticket }: Binding, request: SwarmPermissionRe
   // Host titles, descriptions and labels can all be verbatim shell commands.
   const summary = {
     agentId: publicId(agentId), taskId: publicId(ticket.taskId), roleId: publicId(ticket.roleId), requestId: publicId(request.id),
+    ...(ticket.claimId && { claimId: publicId(ticket.claimId), workerEpoch: ticket.workerEpoch }),
     kind: ["tool", "plan", "question", "mode", "other"].includes(request.kind) ? request.kind : "unknown",
     name: toolId(request.name) ? request.name : undefined,
     mcp: request.mcp && toolId(request.mcp.server) && toolId(request.mcp.tool)
@@ -217,19 +260,25 @@ export class SwarmPermissionAlerts {
     const state = this.store.getState(serverId, ticket.rootCommanderId);
     if (!state || this.closed(state)) return;
     const live = boundTicket(state, agentId);
-    if (live && live.dispatchId === ticket.dispatchId && live.generation === ticket.generation &&
+    if (live && live.claimId === ticket.claimId && live.workerEpoch === ticket.workerEpoch &&
+        live.dispatchId === ticket.dispatchId && live.generation === ticket.generation &&
         live.runId === ticket.runId && live.parentAgentId === ticket.parentAgentId) return state;
   }
 
-  private bind(paseo: HostPaseoApi, state: SwarmRootRuntimeState, agent: SwarmCaller) {
+  private bind(paseo: HostPaseoApi, state: SwarmRootRuntimeState, agent: SwarmCaller, recovering = false) {
     if (this.closed(state)) return;
     const { serverId } = state;
     const ticket = boundTicket(state, agent.id);
-    if (!ticket || !matchesChild(agent, serverId, ticket) || this.signal.aborted) return;
+    if (!ticket || (!recovering && !matchesChild(agent, serverId, ticket)) || this.signal.aborted) return;
     const key = JSON.stringify([serverId, agent.id]);
     let binding = this.bindings.get(key);
+    const scope = childScope(state, agent.id, ticket);
+    if (binding && binding.scope !== scope && !this.current(binding)) {
+      this.bindings.delete(key);
+      void this.resolve(binding, [...binding.pending.keys()]).catch(() => {});
+      binding = undefined;
+    }
     if (!binding) {
-      const scope = childScope(state, agent.id);
       binding = { paseo, serverId, agentId: agent.id, ticket, scope, pending: new Map(), resolved: new Set() };
       this.bindings.set(key, binding);
       const current = this.current(binding);
@@ -250,7 +299,8 @@ export class SwarmPermissionAlerts {
         binding.ticket.runId === ticket.runId && binding.ticket.generation === ticket.generation) return binding;
   }
 
-  async handle(paseo: HostPaseoApi, agent: SwarmCaller, event: SwarmPermissionRequest | string) {
+  async handle(paseo: HostPaseoApi, agent: SwarmCaller, event: SwarmPermissionRequest | string,
+    context: SwarmPermissionContext = {}) {
     if (this.disposed || this.signal.aborted || agent.background) return;
     if (typeof event !== "string" && (!this.canDeliver() || unavailable(agent))) return;
     const root = readLabelValue(agent.labels, SWARM_ROOT_LABEL) ?? agent.metadata?.[SWARM_ROOT_LABEL];
@@ -264,6 +314,9 @@ export class SwarmPermissionAlerts {
     if (typeof event !== "string" && !this.canDeliver()) return;
     for (const state of this.store.listLoadedRoots()) {
       if (state.serverId !== serverId) continue;
+      const current = boundTicket(state, agent.id);
+      if ((context.claimId !== undefined && current?.claimId !== context.claimId) ||
+          (context.workerEpoch !== undefined && current?.workerEpoch !== context.workerEpoch)) continue;
       if (typeof event === "string" && this.closed(state) && boundTicket(state, agent.id)) {
         const digest = fingerprint({ scope: childScope(state, agent.id) }, event);
         return this.withdraw(paseo, serverId, state.rootCommanderId, digest, { terminal: true });
@@ -437,8 +490,7 @@ export class SwarmPermissionAlerts {
   }
 
   hasRecoveryWork(state: SwarmRootRuntimeState) {
-    return !!state.permissionDeliveries?.length || state.reservations.some(ticket =>
-      ticket.boundAgentId && isCurrentDoorbell(state, ticket));
+    return !!state.permissionDeliveries?.length || boundTickets(state).length > 0;
   }
 
   private async verifyRoot(paseo: HostPaseoApi, state: SwarmRootRuntimeState) {
@@ -502,10 +554,10 @@ export class SwarmPermissionAlerts {
     const children: Binding[] = [];
     const paused: string[] = [];
     const scopes = new Set<string>();
-    for (const ticket of state.reservations) {
+    for (const ticket of boundTickets(state)) {
       const id = ticket.boundAgentId;
-      if (!id || !isCurrentDoorbell(state, ticket)) continue;
-      const scope = childScope(state, id);
+      if (!id) continue;
+      const scope = childScope(state, id, ticket);
       scopes.add(scope);
       if (this.closed(state)) {
         if (records.some(item => item.digest.endsWith(scope))) paused.push(id);
@@ -516,7 +568,7 @@ export class SwarmPermissionAlerts {
       if (directory && !tracked && !records.length &&
           !child?.pendingPermissionsCount && !child?.pendingPermission) continue;
       // A projection may lag a reopen or omit labels. Validate the live child in recoverChild.
-      const binding = this.bind(paseo, state, { id });
+      const binding = this.bind(paseo, state, { id }, true);
       if (binding) children.push(binding);
     }
     const withdrawals = records.filter(item => retracting(item) || !scopes.has(item.digest.slice(32)) ||
@@ -799,8 +851,7 @@ export class SwarmPermissionAlerts {
 
   hasPending(state: SwarmRootRuntimeState) {
     if (state.permissionDeliveries?.length) return true;
-    return state.reservations.some(ticket => ticket.boundAgentId && isCurrentDoorbell(state, ticket) &&
-      this.count(state.serverId, ticket.boundAgentId) > 0);
+    return boundTickets(state).some(ticket => ticket.boundAgentId && this.count(state.serverId, ticket.boundAgentId) > 0);
   }
 
   async cancel(serverId: string, agentId: string, paseo?: HostPaseoApi, childRootId?: string) {

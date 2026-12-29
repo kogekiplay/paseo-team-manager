@@ -1,12 +1,13 @@
 import { z } from "zod";
 import {
   MAX_SWARM_SNAPSHOT_BYTES, SwarmBoardSnapshotSchema, SwarmIntegrationStatusSchema, SwarmRunStatusSchema,
-  SwarmTaskStatusSchema, type SwarmBoard, type SwarmTask,
+  SwarmTaskStatusSchema, type SwarmBoard, type SwarmClaim, type SwarmParticipation, type SwarmTask,
 } from "./swarm-board.ts";
 import { SwarmReservationSchema, type SwarmReservationLedger } from "./swarm-capacity.ts";
 import { SwarmClaimPathSchema, type SwarmFileClaim } from "./swarm-claims.ts";
 import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmPublicSummary, sanitizeSwarmText } from "./swarm-plan.ts";
 import { SwarmWarningKindSchema, SwarmWarningSeveritySchema } from "./swarm-watchdog.ts";
+import type { SwarmWorkerPool } from "./swarm-worker-pool.ts";
 
 export const MAX_SWARM_EVENTS = 512;
 export const MAX_SWARM_EVENT_BYTES = 192 * 1024;
@@ -18,7 +19,7 @@ export const SWARM_EVENT_KINDS = [
   "brief", "task_created", "reserved", "bound", "claimed", "status_changed", "blocked", "reassigned",
   "review_rejected", "verified", "merged", "file_claimed", "file_released", "file_conflict", "contract_updated",
   "message_posted", "watchdog_flagged", "binding_reverted", "run_status_changed", "task_updated", "reservation_released",
-  "peer_wake",
+  "peer_wake", "worker_changed", "participant_changed", "pool_changed",
 ] as const;
 export const SwarmEventKindSchema = z.enum(SWARM_EVENT_KINDS);
 export type SwarmEventKind = z.infer<typeof SwarmEventKindSchema>;
@@ -47,6 +48,7 @@ export const SwarmEventSchema = z.strictObject({
   seq: positive, revision: count, atMs: count, kind: SwarmEventKindSchema,
   actorAgentId: id.optional(), actorRoleId: id.optional(), taskId: id.optional(), attempt: positive.optional(),
   taskVersion: positive.optional(), ownerAgentId: id.optional(), previousOwnerAgentId: id.optional(),
+  claimId: id.optional(), workerId: id.optional(), slotId: id.optional(),
   fromStatus: SwarmTaskStatusSchema.optional(), toStatus: SwarmTaskStatusSchema.optional(),
   integrationStatus: SwarmIntegrationStatusSchema.optional(), runStatus: SwarmRunStatusSchema.optional(),
   contractKey: id.optional(), contractVersion: positive.optional(), messageId: id.optional(), toTaskId: id.optional(),
@@ -71,7 +73,10 @@ export const SwarmEventSchema = z.strictObject({
   function valid() {
     switch (event.kind) {
       case "brief":
+      case "pool_changed":
       case "binding_reverted": return true;
+      case "worker_changed": return event.workerId;
+      case "participant_changed": return event.taskId && event.claimId && event.ownerAgentId;
       case "run_status_changed": return event.runStatus;
       case "claimed": return event.taskId && event.attempt && event.ownerAgentId;
       case "bound": return event.taskId && event.ownerAgentId;
@@ -111,6 +116,7 @@ export interface SwarmCommitContext {
 export interface SwarmEventRoot {
   board: SwarmBoard;
   reservations: SwarmReservationLedger;
+  workerPool?: SwarmWorkerPool;
   journal?: SwarmJournal;
 }
 
@@ -132,7 +138,9 @@ function taskEvent(previous: SwarmTask | undefined, task: SwarmTask): SwarmEvent
     };
   }
   if (task.status !== previous.status) {
-    const kind = task.status === "claimed" ? "claimed" : task.status === "blocked" ? "blocked" : "status_changed";
+    // Collaborative parents have no single owner. Each seat has its own event.
+    const kind = task.status === "claimed" && task.ownerAgentId ? "claimed"
+      : task.status === "blocked" ? "blocked" : "status_changed";
     return { ...fields, kind, fromStatus: previous.status, toStatus: task.status,
       ...(task.dropped && { summary: "drop_task" }) };
   }
@@ -145,8 +153,53 @@ function taskEvent(previous: SwarmTask | undefined, task: SwarmTask): SwarmEvent
   }
 }
 
-const claimKey = ({ workspaceId, taskId, attempt, path }: SwarmFileClaim) =>
-  JSON.stringify([workspaceId, taskId, attempt, path]);
+const claimKey = ({ workspaceId, taskId, attempt, path, claimId }: SwarmFileClaim) =>
+  JSON.stringify([workspaceId, taskId, attempt, path, claimId]);
+
+function participantEvent(taskId: string, claim: SwarmClaim | SwarmParticipation): SwarmEventDraft {
+  const { claimId, taskAttempt, slotId, workerId, agentId, status } = claim;
+  return {
+    kind: "participant_changed", taskId, attempt: taskAttempt, claimId, workerId, slotId,
+    ownerAgentId: agentId, summary: status,
+  };
+}
+
+function participantEvents(before: SwarmBoard | undefined, board: SwarmBoard): SwarmEventDraft[] {
+  const drafts: SwarmEventDraft[] = [];
+  const prior = new Map(before?.claims?.map(claim => [claim.claimId, claim]));
+  for (const claim of board.claims ?? []) {
+    const old = prior.get(claim.claimId);
+    prior.delete(claim.claimId);
+    if (old?.version !== claim.version || old.status !== claim.status) drafts.push(participantEvent(claim.taskId, claim));
+  }
+  // Settlement can archive several seats and hand off to a new claim in a single commit.
+  const closed: SwarmEventDraft[] = [];
+  for (const task of board.tasks) {
+    for (const entry of task.participations ?? []) {
+      if (prior.delete(entry.claimId)) closed.push(participantEvent(task.taskId, entry));
+    }
+  }
+  return [...closed, ...drafts];
+}
+
+function poolEvents(before: SwarmWorkerPool | undefined, pool: SwarmWorkerPool): SwarmEventDraft[] {
+  const drafts: SwarmEventDraft[] = [];
+  if (before?.poolVersion !== pool.poolVersion) drafts.push({ kind: "pool_changed" });
+  const prior = new Map(before?.workers.map(worker => [worker.workerId, worker]));
+  for (const worker of pool.workers) {
+    const { workerId, state, agentId, assignment } = worker;
+    const old = prior.get(workerId);
+    prior.delete(workerId);
+    if (old?.state === state && old.agentId === agentId && old.assignment?.taskId === assignment?.taskId
+      && old.assignment?.attempt === assignment?.attempt) continue;
+    drafts.push({
+      kind: "worker_changed", workerId, summary: state,
+      ...(agentId && { ownerAgentId: agentId }), ...assignment,
+    });
+  }
+  for (const workerId of prior.keys()) drafts.push({ kind: "worker_changed", workerId, summary: "removed" });
+  return drafts;
+}
 
 // Called once with the two snapshots inside the Root commit. No inferred historical
 // events for old journals, no message bodies, operation IDs or binding nonces.
@@ -170,11 +223,11 @@ export function deriveSwarmEvents(
   const files: SwarmEventDraft[] = [];
   for (const [key, claim] of oldClaims) {
     if (!newClaims.has(key)) files.push({ kind: "file_released", taskId: claim.taskId,
-      attempt: claim.attempt, path: claim.path, ownerAgentId: claim.ownerAgentId });
+      attempt: claim.attempt, path: claim.path, ownerAgentId: claim.ownerAgentId, ...(claim.claimId && { claimId: claim.claimId }) });
   }
   for (const [key, claim] of newClaims) {
     if (!oldClaims.has(key)) files.push({ kind: "file_claimed", taskId: claim.taskId,
-      attempt: claim.attempt, path: claim.path, ownerAgentId: claim.ownerAgentId });
+      attempt: claim.attempt, path: claim.path, ownerAgentId: claim.ownerAgentId, ...(claim.claimId && { claimId: claim.claimId }) });
   }
   const fileTasks = new Set(files.map(event => event.taskId));
   const tasks = new Map(before?.tasks.map(task => [task.taskId, task]));
@@ -182,6 +235,8 @@ export function deriveSwarmEvents(
     const event = taskEvent(tasks.get(task.taskId), task);
     if (event && (event.kind !== "task_updated" || !fileTasks.has(task.taskId))) drafts.push(event);
   }
+  if (board.claims?.length || before?.claims?.length) drafts.push(...participantEvents(before, board));
+  if (candidate.workerPool) drafts.push(...poolEvents(sameRun ? previous.workerPool : undefined, candidate.workerPool));
   const tickets = new Map((sameRun ? previous.reservations : []).map(ticket => [ticket.dispatchId, ticket]));
   for (const ticket of reservations) {
     if (ticket.runId !== board.runId || ticket.generation !== board.generation || ticket.rootCommanderId !== board.rootCommanderId) continue;
@@ -219,7 +274,13 @@ export function deriveSwarmEvents(
       drafts.push(event);
       continue;
     }
+    // The scheduler also supplies a legacy claim draft. The seat event already
+    // identifies the actual participant without assigning the parent to them.
+    if (event.kind === "claimed" && board.tasks.some(task => task.taskId === event.taskId && task.claimMode === "collaborative")
+        && drafts.some(draft => draft.kind === "participant_changed" && draft.taskId === event.taskId &&
+          draft.ownerAgentId === event.ownerAgentId && draft.summary === "claimed")) continue;
     const index = drafts.findIndex(draft => draft.kind === event.kind && draft.taskId === event.taskId
+      && draft.claimId === event.claimId && draft.workerId === event.workerId && draft.slotId === event.slotId
       && draft.path === event.path && draft.contractKey === event.contractKey && draft.contractVersion === event.contractVersion
       && draft.messageId === event.messageId && draft.warningKind === event.warningKind && draft.ownerAgentId === event.ownerAgentId);
     if (index === -1) drafts.push(event);

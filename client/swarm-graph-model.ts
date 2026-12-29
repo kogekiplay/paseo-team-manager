@@ -7,7 +7,12 @@
  * - Inputs are never mutated; identical inputs always yield deeply identical outputs.
  * - Node coordinates depend ONLY on hierarchy/identity structure and viewport width -
  *   never on node title, status, badge counts, input array order, or active focus.
+ * - Reporting lines, messages, and shared tasks come from separate sources. Shared
+ *   tasks never add to message counts, make a message edge bidirectional, or count
+ *   as upstream/downstream.
  */
+
+import type { SwarmCoParticipationEdge } from "../shared/contracts.ts";
 
 export type SwarmGraphRoleKind = "commander" | "lead" | "worker" | "helper";
 
@@ -26,7 +31,16 @@ export type SwarmGraphEdgeKind =
   | "message"
   | "dependency"
   | "contract"
-  | "blocker";
+  | "blocker"
+  | "co_participation";
+
+/** What the relationship filter offers. Values match the `graph.relation.*` locale keys. */
+export const SWARM_GRAPH_RELATIONS = [
+  "parent",
+  "message",
+  "coParticipation",
+] as const;
+export type SwarmGraphRelation = (typeof SWARM_GRAPH_RELATIONS)[number];
 
 export type SwarmGraphLane = "center" | "positive" | "negative";
 
@@ -50,6 +64,7 @@ export type SwarmGraphFocusNodeRole =
   | "upstream"
   | "downstream"
   | "both"
+  | "co_participant"
   | "dimmed"
   | "normal";
 
@@ -58,6 +73,7 @@ export type SwarmGraphFocusEdgeRole =
   | "outgoing"
   | "upstream"
   | "downstream"
+  | "co_participation"
   | "dimmed"
   | "normal";
 
@@ -240,6 +256,30 @@ export interface SwarmGraphEdgeInput {
   readonly badgeHeight?: number;
 }
 
+/** One undirected line per pair of members, however many tasks they share. */
+export interface SwarmGraphCoParticipationEdge extends SwarmGraphEdgeInput {
+  readonly id: string;
+  readonly kind: "co_participation";
+  /** Number of shared tasks. Never a message count. */
+  readonly count: number;
+  readonly sharedTaskIds: readonly string[];
+  readonly claimIds: readonly string[];
+}
+
+/** The three edge sources, kept apart so each can be counted and filtered on its own. */
+export interface SwarmGraphRelationEdges {
+  readonly parent: readonly SwarmGraphEdgeInput[];
+  readonly message: readonly SwarmGraphEdgeInput[];
+  readonly coParticipation: readonly SwarmGraphCoParticipationEdge[];
+}
+
+export interface SwarmGraphTopology {
+  /** Changes only when the layout has to be computed again. */
+  readonly key: string;
+  /** The nodes to pass to `layoutSwarmGraph`. */
+  readonly nodes: readonly SwarmGraphNodeInput[];
+}
+
 export interface SwarmGraphNormalizedEdge {
   readonly id: string;
   readonly sourceId: string;
@@ -256,6 +296,8 @@ export interface SwarmGraphNormalizedEdge {
 }
 
 export interface SwarmEdgeGeometryOptions {
+  /** False draws a plain line, without arrowheads or the gap in front of them. */
+  readonly directed?: boolean;
   readonly bidirectional?: boolean;
   readonly thickness?: number;
   readonly arrowClearance?: number;
@@ -397,6 +439,9 @@ export interface SwarmGraphFocusResolution {
   readonly incidentEdgeIds: readonly string[];
   readonly transitiveUpstreamEdgeIds: readonly string[];
   readonly transitiveDownstreamEdgeIds: readonly string[];
+  /** Members that share a task with the focused one. Not part of upstream or downstream. */
+  readonly coParticipantNodeIds: readonly string[];
+  readonly coParticipationEdgeIds: readonly string[];
   readonly highlightedNodeIds: readonly string[];
   readonly highlightedEdgeIds: readonly string[];
   readonly dimmedNodeIds: readonly string[];
@@ -1399,6 +1444,7 @@ function buildDegenerateEdgeGeometry(params: {
  * - Bidirectional dual-lane separation using the unordered endpoint lexicographical
  *   canonical normal `n = (-uy, ux)`: `+5px` (42%) vs `-5px` (58%), with recomputed
  *   rectangle boundary intersections.
+ * - `directed: false` for plain lines that reach both nodes and have no arrowhead.
  */
 export function computeSwarmEdgeGeometry(
   sourceNode: Pick<
@@ -1411,15 +1457,15 @@ export function computeSwarmEdgeGeometry(
   >,
   options?: SwarmEdgeGeometryOptions,
 ): SwarmGraphEdgeGeometry {
+  const directed = options?.directed !== false;
   const bidirectional = options?.bidirectional === true;
   const thickness = sanitizePositive(
     options?.thickness,
     SWARM_GRAPH_DEFAULT_STROKE_WIDTH,
   );
-  const arrowClearance = sanitizeNonNegative(
-    options?.arrowClearance,
-    SWARM_GRAPH_ARROW_CLEARANCE,
-  );
+  const arrowClearance = directed
+    ? sanitizeNonNegative(options?.arrowClearance, SWARM_GRAPH_ARROW_CLEARANCE)
+    : 0;
   const arrowHeadLength = sanitizePositive(
     options?.arrowHeadLength,
     SWARM_GRAPH_ARROW_HEAD_LENGTH,
@@ -1552,10 +1598,12 @@ export function computeSwarmEdgeGeometry(
     y: end.y + arrowHeadLength * (-revX * sinT + revY * cosT),
   };
 
-  const arrowSegments: readonly SwarmGraphRotatedSegment[] = [
-    computeCenterRotatedSegment(end, wing1End, thickness),
-    computeCenterRotatedSegment(end, wing2End, thickness),
-  ];
+  const arrowSegments: readonly SwarmGraphRotatedSegment[] = directed
+    ? [
+        computeCenterRotatedSegment(end, wing1End, thickness),
+        computeCenterRotatedSegment(end, wing2End, thickness),
+      ]
+    : [];
 
   // Canonical endpoints always run from lexicographically smaller endpoint toward larger endpoint,
   // so 42% (+5px lane) and 58% (-5px lane) are guaranteed to stagger along opposite sides.
@@ -1591,17 +1639,22 @@ export function computeSwarmEdgeGeometry(
   };
 }
 
-function isInteractionEdgeKind(kind: SwarmGraphEdgeKind): boolean {
-  return kind !== "hierarchy";
-}
+/** A node is represented by its messages first, then shared tasks, then its reporting line. */
+const RELATION_STRENGTH_ORDER: Readonly<Record<SwarmGraphRelation, number>> =
+  Object.freeze({
+    message: 0,
+    coParticipation: 1,
+    parent: 2,
+  });
 
 function compareEdgeStrengthDesc(
   a: SwarmGraphComputedEdge,
   b: SwarmGraphComputedEdge,
 ): number {
-  const aInteraction = isInteractionEdgeKind(a.kind) ? 0 : 1;
-  const bInteraction = isInteractionEdgeKind(b.kind) ? 0 : 1;
-  if (aInteraction !== bInteraction) return aInteraction - bInteraction;
+  const relationDiff =
+    RELATION_STRENGTH_ORDER[resolveSwarmGraphRelation(a.kind)] -
+    RELATION_STRENGTH_ORDER[resolveSwarmGraphRelation(b.kind)];
+  if (relationDiff !== 0) return relationDiff;
   if (a.weight !== b.weight) return b.weight - a.weight;
   if (a.count !== b.count) return b.count - a.count;
   if (a.lastSeq !== b.lastSeq) return b.lastSeq - a.lastSeq;
@@ -1670,6 +1723,7 @@ function detectCrossedIntermediateNodes(
  *
  * Edges crossing intermediate nodes across rows are demoted within their priority tier
  * and reported in `crossRowCrossingHints` so the UI can surface a focus-to-inspect hint.
+ * Within a tier, shared-task lines come after every message and reporting line.
  */
 export function selectVisibleSwarmEdges(
   nodes: readonly SwarmGraphLayoutNode[],
@@ -1807,6 +1861,13 @@ export function selectVisibleSwarmEdges(
     const bucketDiff =
       PRIORITY_BUCKET_ORDER[a.bucket] - PRIORITY_BUCKET_ORDER[b.bucket];
     if (bucketDiff !== 0) return bucketDiff;
+
+    // Shared tasks and messages count different things, so their weights cannot be
+    // compared. Within a bucket, shared-task lines only take the room left over.
+    const sharedDiff =
+      Number(a.edge.kind === "co_participation") -
+      Number(b.edge.kind === "co_participation");
+    if (sharedDiff !== 0) return sharedDiff;
 
     // Cross-row / intermediate-node crossing edges are demoted within their priority bucket
     const crossDiff =
@@ -1978,7 +2039,16 @@ export function placeSwarmEdgeBadges(
   let collisionSkippedCount = 0;
   let budgetSkippedCount = 0;
 
-  for (const edge of visibleEdges) {
+  // A shared-task line often runs right beside the pair's message edge. Message badges
+  // go first and may cover those lines, so adding them never hides a message count.
+  const isSharedTaskLine = (edge: SwarmGraphComputedEdge) =>
+    edge.kind === "co_participation";
+  const placementOrder = [
+    ...visibleEdges.filter((edge) => !isSharedTaskLine(edge)),
+    ...visibleEdges.filter(isSharedTaskLine),
+  ];
+
+  for (const edge of placementOrder) {
     const label = typeof edge.label === "string" ? edge.label.trim() : "";
     if (!label) continue;
 
@@ -2083,6 +2153,7 @@ export function placeSwarmEdgeBadges(
       if (!collides) {
         for (const otherEdge of visibleEdges) {
           if (otherEdge.geometry.isDegenerate) continue;
+          if (isSharedTaskLine(otherEdge) && !isSharedTaskLine(edge)) continue;
           // Bidirectional badges must sit strictly clear of ALL visible shafts
           // (both their own lane and the reverse lane). Unidirectional badges
           // sit centered on their own shaft but must stay clear of all other
@@ -2162,10 +2233,14 @@ export function placeSwarmEdgeBadges(
 /**
  * Resolves direct and transitive upstream/downstream relationships around `focusNodeId`
  * cleanly without altering node coordinates, with full cycle safety.
+ *
+ * Shared tasks have no direction, so they are reported as co-participants instead.
+ * Only the focused node's own co-participants are highlighted, in both modes.
  */
 export function resolveGraphFocus(
   nodes: readonly Pick<SwarmGraphLayoutNode, "id">[],
-  edges: readonly Pick<SwarmGraphNormalizedEdge, "id" | "sourceId" | "targetId">[],
+  edges: readonly (Pick<SwarmGraphNormalizedEdge, "id" | "sourceId" | "targetId"> &
+    Partial<Pick<SwarmGraphNormalizedEdge, "kind">>)[],
   focusNodeId: string | null | undefined,
   options?: ResolveGraphFocusOptions,
 ): SwarmGraphFocusResolution {
@@ -2198,6 +2273,8 @@ export function resolveGraphFocus(
       incidentEdgeIds: [],
       transitiveUpstreamEdgeIds: [],
       transitiveDownstreamEdgeIds: [],
+      coParticipantNodeIds: [],
+      coParticipationEdgeIds: [],
       highlightedNodeIds: [],
       highlightedEdgeIds: [],
       dimmedNodeIds: [],
@@ -2216,8 +2293,21 @@ export function resolveGraphFocus(
     Array<Pick<SwarmGraphNormalizedEdge, "id" | "sourceId" | "targetId">>
   >();
 
+  const coParticipantNodes = new Set<string>();
+  const coParticipationEdgeSet = new Set<string>();
+
   for (const edge of edges) {
     if (!nodeIdSet.has(edge.sourceId) || !nodeIdSet.has(edge.targetId)) {
+      continue;
+    }
+    if (edge.kind === "co_participation") {
+      if (edge.sourceId === normalizedFocus) {
+        coParticipationEdgeSet.add(edge.id);
+        coParticipantNodes.add(edge.targetId);
+      } else if (edge.targetId === normalizedFocus) {
+        coParticipationEdgeSet.add(edge.id);
+        coParticipantNodes.add(edge.sourceId);
+      }
       continue;
     }
     let outList = outgoingByNode.get(edge.sourceId);
@@ -2301,10 +2391,12 @@ export function resolveGraphFocus(
     normalizedFocus,
     ...activeUpNodes,
     ...activeDownNodes,
+    ...coParticipantNodes,
   ]);
   const highlightedEdgeSet = new Set<string>([
     ...activeUpEdges,
     ...activeDownEdges,
+    ...coParticipationEdgeSet,
   ]);
 
   const nodeRoles: Record<string, SwarmGraphFocusNodeRole> = {};
@@ -2321,6 +2413,8 @@ export function resolveGraphFocus(
         nodeRoles[id] = "upstream";
       } else if (isDown) {
         nodeRoles[id] = "downstream";
+      } else if (coParticipantNodes.has(id)) {
+        nodeRoles[id] = "co_participant";
       } else {
         nodeRoles[id] = "dimmed";
         dimmedNodeIds.push(id);
@@ -2343,6 +2437,8 @@ export function resolveGraphFocus(
       transitiveDownstreamEdges.has(edge.id)
     ) {
       edgeRoles[edge.id] = "downstream";
+    } else if (coParticipationEdgeSet.has(edge.id)) {
+      edgeRoles[edge.id] = "co_participation";
     } else {
       edgeRoles[edge.id] = "dimmed";
       dimmedEdgeIds.push(edge.id);
@@ -2370,6 +2466,8 @@ export function resolveGraphFocus(
     transitiveDownstreamEdgeIds: [...transitiveDownstreamEdges].sort(
       compareAscii,
     ),
+    coParticipantNodeIds: [...coParticipantNodes].sort(compareAscii),
+    coParticipationEdgeIds: [...coParticipationEdgeSet].sort(compareAscii),
     highlightedNodeIds: [...highlightedNodeSet].sort(compareAscii),
     highlightedEdgeIds: [...highlightedEdgeSet].sort(compareAscii),
     dimmedNodeIds,
@@ -2379,11 +2477,122 @@ export function resolveGraphFocus(
   };
 }
 
+/**
+ * Builds the layout inputs and a cache key for them. Titles, status, and input order
+ * never change the key.
+ *
+ * With `poolMode`, tasks are left out of both. Pool workers keep changing tasks and
+ * the layout sorts by task, so every new claim would otherwise move nodes around.
+ */
+export function buildSwarmGraphTopology(
+  nodes: readonly SwarmGraphNodeInput[],
+  options?: { readonly poolMode?: boolean },
+): SwarmGraphTopology {
+  const layoutNodes = options?.poolMode
+    ? nodes.map((node) => ({ ...node, taskId: null }))
+    : nodes;
+  const rows: string[] = [];
+  for (const node of layoutNodes) {
+    const record = normalizeNodeInput(node);
+    if (!record) continue;
+    rows.push(
+      JSON.stringify([
+        record.id,
+        record.agentId,
+        record.taskId,
+        record.roleId,
+        record.roleKind,
+        record.parentId,
+        record.declaredDepth,
+        record.isRootFlag,
+      ]),
+    );
+  }
+  return { key: rows.sort(compareAscii).join("\n"), nodes: layoutNodes };
+}
+
+export function resolveSwarmGraphRelation(
+  kind: SwarmGraphEdgeKind,
+): SwarmGraphRelation {
+  if (kind === "hierarchy") return "parent";
+  return kind === "co_participation" ? "coParticipation" : "message";
+}
+
+/** Reporting lines as the layout resolved them: commander to members, leads to helpers. */
+export function buildSwarmGraphParentEdges(
+  nodes: readonly Pick<SwarmGraphLayoutNode, "id" | "resolvedParentId">[],
+): readonly SwarmGraphEdgeInput[] {
+  const edges: SwarmGraphEdgeInput[] = [];
+  for (const { id, resolvedParentId } of nodes) {
+    if (resolvedParentId === null) continue;
+    edges.push({
+      id: `${resolvedParentId}->${id}:hierarchy`,
+      sourceId: resolvedParentId,
+      targetId: id,
+      kind: "hierarchy",
+    });
+  }
+  return edges;
+}
+
+/**
+ * Merges the server's edges, one per shared task, into one line per pair of members.
+ * Lines carry no label, because a bare number would read as a message count.
+ */
+export function buildSwarmGraphCoParticipationEdges(
+  edges: readonly SwarmCoParticipationEdge[] | null | undefined,
+): readonly SwarmGraphCoParticipationEdge[] {
+  const pairs = new Map<
+    string,
+    {
+      readonly sourceId: string;
+      readonly targetId: string;
+      readonly taskIds: Set<string>;
+      readonly claimIds: Set<string>;
+    }
+  >();
+  for (const { fromAgentId, toAgentId, taskId, claimIds } of edges ?? []) {
+    const [sourceId, targetId] = [fromAgentId, toAgentId].sort(compareAscii);
+    const key = `${sourceId}\0${targetId}`;
+    let pair = pairs.get(key);
+    if (!pair) {
+      pair = { sourceId, targetId, taskIds: new Set(), claimIds: new Set() };
+      pairs.set(key, pair);
+    }
+    pair.taskIds.add(taskId);
+    for (const claimId of claimIds) pair.claimIds.add(claimId);
+  }
+  return [...pairs.values()]
+    .map(
+      ({ sourceId, targetId, taskIds, claimIds }): SwarmGraphCoParticipationEdge => ({
+        id: `${sourceId}->${targetId}:co_participation`,
+        sourceId,
+        targetId,
+        kind: "co_participation",
+        count: taskIds.size,
+        sharedTaskIds: [...taskIds].sort(compareAscii),
+        claimIds: [...claimIds].sort(compareAscii),
+      }),
+    )
+    .sort((a, b) => compareAscii(a.id, b.id));
+}
+
+export function filterSwarmGraphEdgesByRelation(
+  edges: SwarmGraphRelationEdges,
+  relation: SwarmGraphRelation | "all",
+): readonly SwarmGraphEdgeInput[] {
+  return relation === "all"
+    ? [...edges.parent, ...edges.message, ...edges.coParticipation]
+    : edges[relation];
+}
+
 function normalizeEdges(
   rawEdges: readonly SwarmGraphEdgeInput[],
   nodeById: ReadonlyMap<string, SwarmGraphLayoutNode>,
 ): {
   readonly edges: readonly SwarmGraphNormalizedEdge[];
+  /** `source\0target` of every edge that has a direction. */
+  readonly directedPairs: ReadonlySet<string>;
   readonly droppedCount: number;
 } {
   interface RawEdgeDraft {
@@ -2471,7 +2680,7 @@ function normalizeEdges(
         ? input.badgeHeight
         : null;
 
-    if (sourceId !== targetId) {
+    if (sourceId !== targetId && kind !== "co_participation") {
       directedPairs.add(`${sourceId}\0${targetId}`);
     }
 
@@ -2534,12 +2743,49 @@ function normalizeEdges(
   const normalized: SwarmGraphNormalizedEdge[] = drafts.map((draft) => ({
     ...draft,
     bidirectional:
+      draft.kind !== "co_participation" &&
       draft.sourceId !== draft.targetId &&
       directedPairs.has(`${draft.targetId}\0${draft.sourceId}`),
   }));
 
   normalized.sort((a, b) => compareAscii(a.id, b.id));
-  return { edges: normalized, droppedCount };
+  return { edges: normalized, directedPairs, droppedCount };
+}
+
+/**
+ * Normalizes edges against the layout and computes their geometry.
+ *
+ * A shared-task line is undirected. It runs down the middle of the pair, or in a side
+ * lane when a single directed edge already takes the middle.
+ */
+export function computeSwarmGraphEdges(
+  layout: Pick<SwarmGraphLayoutResult, "nodeById">,
+  edges: readonly SwarmGraphEdgeInput[],
+  geometryOptions?: Partial<SwarmEdgeGeometryOptions>,
+): {
+  readonly edges: readonly SwarmGraphComputedEdge[];
+  readonly droppedCount: number;
+} {
+  const normalized = normalizeEdges(edges, layout.nodeById);
+  const { directedPairs } = normalized;
+  return {
+    edges: normalized.edges.map((edge) => {
+      const directed = edge.kind !== "co_participation";
+      const sideLane = directed
+        ? edge.bidirectional
+        : directedPairs.has(`${edge.sourceId}\0${edge.targetId}`) !==
+          directedPairs.has(`${edge.targetId}\0${edge.sourceId}`);
+      return {
+        ...edge,
+        geometry: computeSwarmEdgeGeometry(
+          layout.nodeById.get(edge.sourceId)!,
+          layout.nodeById.get(edge.targetId)!,
+          { ...geometryOptions, directed, bidirectional: sideLane },
+        ),
+      };
+    }),
+    droppedCount: normalized.droppedCount,
+  };
 }
 
 /**
@@ -2554,21 +2800,8 @@ export function buildSwarmGraphModel(
     input.viewportWidth,
     input.layout,
   );
-  const { edges: normalizedEdges, droppedCount: droppedEdgeCount } =
-    normalizeEdges(input.edges, layout.nodeById);
-
-  const allEdges: SwarmGraphComputedEdge[] = normalizedEdges.map((edge) => {
-    const sourceNode = layout.nodeById.get(edge.sourceId)!;
-    const targetNode = layout.nodeById.get(edge.targetId)!;
-    const geometry = computeSwarmEdgeGeometry(sourceNode, targetNode, {
-      ...input.geometry,
-      bidirectional: edge.bidirectional,
-    });
-    return {
-      ...edge,
-      geometry,
-    };
-  });
+  const { edges: allEdges, droppedCount: droppedEdgeCount } =
+    computeSwarmGraphEdges(layout, input.edges, input.geometry);
 
   const selection = selectVisibleSwarmEdges(layout.nodes, allEdges, {
     focusNodeId: input.focusNodeId,

@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.21.2 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.22.0 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 In v0.21.2, Swarm replaces clearly delimited host paths with `[REDACTED_PATH]` in board text, including array items and message summaries and bodies returned by `read` after `post`. An ambiguous unquoted path suffix, a secret or a private ticket triggers whole-field redaction (`[REDACTED]`). Swarm preserves valid relative paths, HTTP routes on the public API allowlist, and complete public HTTP(S) URLs with a valid hostname, no user information or credentials, and no local file or UNC prefix. During cold recovery, Swarm checks host records outside locks. It accepts only `null` or a not-found error identifying the exact resource type and ID as proof of absence. Before retiring claims, it verifies twice that the workspace is missing, the old Root is archived or missing, every associated member and ancestor Lead is archived, closed or missing, and there are no unexpired reservations or unsettled dispatches for that workspace. Swarm then retires the missing workspace’s claims in the old Root’s saved snapshot, preserves claims for other workspaces and rebuilds the index from disk. A missing target workspace, an inconclusive or failed host lookup, or a failed write returns `CLAIM_INDEX_UNAVAILABLE`.
 
@@ -230,6 +230,8 @@ Reusable flows live in `<paseoHome>/plugin-data/paseo-team-manager/v3/workflows.
 
 ## Settings migration
 
+v0.22.0 keeps `SETTINGS_VERSION = 9` and resolves the optional worker-pool settings at runtime. The four inactive golden prompts remain byte-for-byte identical. The `team_swarm_plan` and `team_swarm_board` schemas stay under 4096 UTF-8 bytes in both JSON Schema drafts. The plan measures 3994 B in draft-7 and 3999 B in draft 2020-12. The board measures 3861 B and 3866 B, respectively.
+
 v0.20.0 keeps `SETTINGS_VERSION = 9`. Existing v9 settings load directly, including those without `swarmMode.fixedExpiresAt` or `swarmMode.enforceSwarmDispatch`. The optional host setting `swarmMode` defaults to off when absent. Older configurations default to `maxDepth: 2`, `providers: []` and `providerPolicy: "filter"` for missing fields. Swarm-only dispatch defaults to on during an active window. Team and member sync fingerprints exclude Swarm preferences, timestamps and the global rename preference.
 
 With Swarm off, opening a session adds zero Swarm tools or prompt text. A completed run can still have interrupted permission withdrawals (`retract` or `unacked`). Once settings are ready, the first available host context starts bounded background cleanup of those records. Plugin disposal stops the cleanup immediately. With cleanup complete and no run draining, Swarm has zero timers.
@@ -239,6 +241,12 @@ The v0.19.1 Commander prompt includes the idle subagent naming rule across all m
 Settings **v9** retain `enableFreefallMcp` as a compatibility mirror. The v8 → v9 step initializes `desktopQA.enabled` from a legacy true value only when the new object is absent. Explicit `desktopQA` takes precedence, including false. This step leaves presets, roles, model pools, permissions, concurrency, workspace overrides and excluded directories intact. Removing Blender or DevOps in v8 persists. Earlier versions first run the original migrations through v8, including the v7 addition of a missing Blender preset.
 
 v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders. The optional top-level `desktopQAOptions` holds `planner`, `decider`, `requireOutcomeCheck`, `requireVisualVerification` and `allowLocalRecovery`. The settings reader promotes inline extensions and gives explicit top-level options precedence. Store model identifiers only.
+
+### Offline rollback from v0.22 to v0.21.2 or v0.21.0
+
+Finish the runs and settle worker leases, execution claims, deliveries and withdrawals, proposals, reviews and returned worktrees. Stop the host and back up settings and all Swarm snapshots together. Run `preflightSwarmRootV022ToV021` from `server/swarm-snapshot-compat.ts` on every parsed Root snapshot. Pass the exact target version. The default is `"0.21.2"`. Target `"0.21.0"` also rejects private fields introduced in v0.21.1.
+
+Once every preflight passes, use `downgradeSwarmRootV022ToV021` with the same target and `downgradeTeamSettingsV022ToV021` from `shared/settings.ts`. Stage and validate the converted files together before replacing the originals while the host is stopped. The snapshot conversion projects settled collaboration evidence into the older single-owner format and stops if that evidence cannot be represented. If preflight reports issues, settle them under v0.22 or restore a matching backup of the target version.
 
 ### Offline rollback from v0.21 to v0.20
 
@@ -355,11 +363,27 @@ Outside Swarm mode, Commander instructions apply a soft limit of one concurrent 
 
 ### True Swarm
 
+#### Shared task and worker pools in v0.22.0
+
+The Root and its Leads enqueue work in a shared task pool. Resident workers are provisioned against per-role targets and can take multiple tasks in one session. Each execution receives a short-lived `Claim` with its own `claimId` and version. A worker can pull ready work with `claim_next`. It can also submit evidence with `status: "done", next: true` to finish one claim, release its file locks and acquire the next eligible claim in one atomic update. When no eligible next task can be granted, the completion can still commit on its own.
+
+Static `writePaths` take effect when a worker claims the task. Tasks with overlapping paths can enter the pool together and wait for the lock holder to finish. The event-driven scheduler rechecks dependencies, approvals, capacity and physical checkout identity before granting work. It rotates idle workers that reach their consecutive-claim limit or whose checkout cannot serve queued work. [Scheduler and lock order](DESIGN.md#v0220-共享任务池与常驻工人池)
+
+The worker-pool protocol uses verified host creation and claim handoffs. A launch that cannot be verified stays blocked or reports the failure at the pool boundary. It never falls back automatically to a plaintext `ptm_swarm` ticket. Cross-provider launches use `server/swarm-mode-ceiling.ts` to compare sandbox scope, writable roots, network access, tool grants and approval behavior against the applicable Root and Lead ceilings. Host control probes have an 8-second ceiling and coalesce concurrent probes within the same authorization scope.
+
+Use `claimMode: "collaborative"` when two to eight workers should contribute to one task. Choose `all` to collect all required submissions, `quorum` to finish at the configured threshold, or `review` to have an authorized reviewer settle the task. The 2A contract allows shared-workspace read-only collaboration or isolated worktrees for writing. File locks follow each `claimId`. With `send_back`, target one seat by `claimId` or return the whole task and start a new attempt.
+
+The default 3A policy, `workerPosting: "scoped"`, lets workers use `post_tasks` for follow-up work within the source claim’s scope. They can use `propose_tasks` for review. Quota usage survives worker rotation and restarts. Swarm checks dependencies and explicit waits together, including when a worker posts work and asks to wait for it, so a task cannot wait on a chain that leads back to itself.
+
+Swarm proactively withdraws stale reminders via the host’s `queue.withdraw`, including after a cold restart, archive, `drop_task` or a board read that settles the reminder. Reopening a dropped task by its original title with no explicit `taskId` allocates a fresh ID, and retries reuse that ID. Snapshot writers publish ownership with one atomic rename and enforce UTF-8 limits of 512 KiB for private state and 2 MiB for the full snapshot.
+
+#### Dispatch settings and legacy runs
+
 In v0.21, `swarmMode.dispatchStyle` controls how the Commander and Leads divide work. The default `balanced` style groups related work. Use `aggressive` for high fan-out across independent modules, tests or reviews. Check `team_get_roster` for running, reserved and pending wake-up counts before planning. Both styles share the same capacity and write restrictions.
 
 Open `/team settings` and select **Swarm** to set the capacity, provider scope, expiry and delegation depth for the host. Each Commander is the Root of an independent run. The Root and its Leads use one task board and one pool across worktrees. A nested Commander starts a separate pool.
 
-**Enforce Swarm-only dispatch** (`swarmMode.enforceSwarmDispatch`) defaults to on while Swarm is active, including windows opened before the upgrade. The server's `agent.open.before` hook blocks direct `create_agent` calls from a team-enabled Commander or Lead with `SWARM_PLAN_REQUIRED`, even if the child has role or preset labels. Call `team_swarm_plan` first. The server creates automatic items. For manual items, use only the returned nonempty `dispatches` and keep each ticket intact. The server rejects forged, expired or replayed tickets.
+**Enforce Swarm-only dispatch** (`swarmMode.enforceSwarmDispatch`) defaults to on while Swarm is active, including windows opened before the upgrade. The server's `agent.open.before` hook blocks direct `create_agent` calls from a team-enabled Commander or Lead with `SWARM_PLAN_REQUIRED`, even if the child has role or preset labels. Call `team_swarm_plan` first. In legacy runs, the server creates automatic items. For legacy manual items, use only the returned nonempty `dispatches` and keep each ticket intact. The server rejects forged, expired or replayed tickets.
 
 You can still open a top-level human session, create an [explicit nested Commander](#nested-commanders-and-subscriptions), run background tasks or reuse an existing child with `send_agent_prompt`. A nested Commander applies the policy to its own team. To allow direct creation, turn off **Enforce Swarm-only dispatch** under the advanced Swarm options in Settings or the team panel.
 
@@ -371,7 +395,7 @@ The server checks quoted keys in both labels and metadata. For a new foreground 
 
 A detached request with neither a parent ID nor team markers looks identical to a human top-level session in `agent.open.before`. Distinguishing those requests requires a trusted `callerAgentId` or `source` from the host.
 
-Automatic member creation (`swarmMode.autoDispatch`) and peer wake-ups (`swarmMode.peerWake`) also default to on. Turning off automatic creation selects manual tickets for planned tasks. Each switch persists across activations and keeps the current expiry time. All three features stop when Swarm expires or you turn it off.
+Automatic member creation (`swarmMode.autoDispatch`) and peer wake-ups (`swarmMode.peerWake`) also default to on. In the legacy dispatch protocol, turning off automatic creation selects manual tickets for planned tasks. Each switch persists across activations and keeps the current expiry time. All three features stop when Swarm expires or you turn it off.
 
 An existing v0.19.0 run can resume automatic dispatch with `autoDispatch` and `peerWake` omitted if the activation window, team configuration, capacity, provider selection, delegation depth and catalog version still match. Explicit changes to those two settings can require renewed approval (`MODE_REAPPROVAL_REQUIRED`).
 
@@ -429,6 +453,8 @@ Dashboard polling and read-only board queries can refresh the directory without 
 
 Call `team_swarm_plan` with an `operationId` and either `tasks` or `fanout` for **1–32 tasks per call**. An optional top-level `goal` precedes each task’s own instructions. Each explicit task needs `roleId`, `title` and `goal`. Give tasks a `taskId` to reference them in `dependsOn`. For repeated work, set `fanout.count` to the number of distinct `targets` and use `{scope}` or `{index}` in the template.
 
+For the v0.22 worker-pool path, include `pool: [{ roleId, count }]` to set resident worker targets. The plan validates the task graph and constraints, then enqueues the batch. The scheduler reserves write paths as claims are granted.
+
 Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `acceptance` and `forbidden`, with up to 1,500 characters per note. Private handoff notes accept absolute references and technical terms such as `nonce`. The planner trims each note and rejects blank entries, NUL, bidirectional text controls and credentials. Public summaries and events omit the notes, and MCP responses redact absolute paths.
 
 ```json
@@ -444,7 +470,9 @@ Each task can carry up to 64 notes per field in `blueprintRefs`, `decisions`, `a
 }
 ```
 
-The planner checks the dependency graph (DAG) for missing links and cycles, then checks `writePaths` and exclusive `resources` against the batch and active work. For overlapping paths, serialize the tasks or use `isolation: "worktree"`. You can specify `branchName` and `baseBranch` or let the planner generate a branch name. Shared desktop locks still apply across worktrees. The Root and an eligible Lead can each register tasks and reserve the entire batch atomically. A Lead can dispatch Helpers only under its assigned task. Only the Root can start a new run.
+#### Legacy ticket-based dispatch
+
+In legacy runs, the planner checks the dependency graph (DAG) for missing links and cycles, then checks `writePaths` and exclusive `resources` against the batch and active work. For overlapping paths, serialize the tasks or use `isolation: "worktree"`. You can specify `branchName` and `baseBranch` or let the planner generate a branch name. Shared desktop locks still apply across worktrees. The Root and an eligible Lead can each register tasks and reserve the entire batch atomically. A Lead can dispatch Helpers only under its assigned task. Only the Root can start a new run.
 
 In v0.19.2, when a member has no explicit permission mode and uses a different provider, Swarm can carry unattended access across providers. The caller and, for a Helper, the Root must each have verified unattended access. The target provider must advertise exactly one unattended mode. Swarm checks that mode's live controls against both permission limits before launch. For example, a verified Antigravity Commander with full access can launch a Codex Worker in `full-access`.
 
@@ -528,6 +556,8 @@ When Swarm freezes the message text, `frozenOverflowCount` records how many aler
 
 For files selected during implementation, declare a relative scope such as `"claimScopes": ["src/api"]` in the plan. The owner first claims the task, then calls `claim_files` with concrete `paths`, `taskId`, `attempt`, `expectedVersion` and `operationId` before editing. Use `release_files` with the latest task version when finished. Each request takes up to 16 paths. A scope defines where a member may claim files. Only a successful claim reserves them.
 
+In a worker-pool run, the workspace coordinator ties file occupancy to the active `claimId`. For `claim_files` and `release_files`, continue to pass the current task version as `expectedVersion`. Claim status updates use the claim version.
+
 Two Roots on the same host cannot claim overlapping paths in the same physical workspace or nested checkouts. Missing snapshots or a changed storage directory block new claims with `CLAIM_INDEX_UNAVAILABLE` until the index can be verified. A conflict rejects the entire batch. For a claim held by another Root, the response identifies the holder only by `rootRef`, `taskId` and `roleId`. Independently verified worktrees can use the same relative path.
 
 - **Return work for revision.** The Root or the direct Lead can `send_back` a `done` task with its current `attempt`, version and `feedback` before acceptance, merge or downstream execution. Replan the same `taskId` with a new operation and a new agent. The attempt advances once, the old ticket retires and the handoff includes feedback and the Brief. The new session’s working directory must resolve inside its assigned workspace and outside any protected worktree. After reviewing the old worktree, the Root uses `resolve` with `resolution: "settle_returned_worktree"`, the returned attempt and current board revision to release its protection.
@@ -535,14 +565,16 @@ Two Roots on the same host cannot claim overlapping paths in the same physical w
 
 #### Follow a run
 
-Open `/team dashboard` for the full-width, Antigravity-style Swarm dashboard introduced in v0.20.0. Its four tabs share the same live view of the selected Root.
+Open `/team dashboard` for the full-width, Antigravity-style Swarm Dashboard. In v0.22.0 its four tabs share a live view of the selected Root’s task and worker pools.
 
 | Tab | What you can do |
 | --- | --- |
-| **Overview** | Review progress, dependencies and blockers, confirm or cancel a pending Brief, inspect contracts and file claims, and follow the activity feed. |
-| **Board** | Read up to 50 recent message cards with sender and recipients. Expand `+N` for more recipients. Search literal text or filter by kind, audience or participant. Follow a `#N` reference to a message, open its task and return to related messages. Private bodies stay hidden. |
-| **Members** | Find the Root, Leads, Workers and Helpers, including members awaiting their first claim. Check other active subagents in a separate list and open a verified session across worktrees. |
-| **Graph** | Trace the hierarchy and directed message counts in a pure React Native view. Opposite directions use separate lanes. Single-line labels and collision checks keep counts legible. Four size tiers allow 36, 60, 72 or 96 visible edges. Focus a member to inspect its connections or filter the Board. |
+| **Overview** | See ready and waiting tasks, progress, dependencies, blockers, contracts and recent activity. Use authorized quick actions for tasks and proposals, or confirm or cancel a pending Brief. |
+| **Board** | Read up to 50 recent message cards, search literal text or filter by kind, audience or participant, and follow `#N` references to messages and tasks. Inspect file occupancy by `claimId`. Private bodies stay hidden. |
+| **Members** | Adjust per-role worker targets and see live worker status, the current claim and participation history. Retired workers and other off-board subagents are shown separately. Open verified sessions across worktrees. |
+| **Graph** | Trace the hierarchy, directed message counts and arrowless co-participation edges in a stable React Native layout. Focus a member to inspect connections or filter the Board. |
+
+Three controlled user RPCs back these views. `team.swarm_pool_mutate` handles task and pool changes, `team.swarm_pool_decide` handles proposal and authorization decisions, and `team.swarm_pool_detail` reads participant and submission history. The server checks caller identity and the selected host, workspace and Root. Writes also check the requested run and versions.
 
 Other active subagents (`otherAgents`) share the Root's [capacity pool](#capacity-and-provider-scope) and contribute to occupancy when running, initializing or awaiting wake-up. Only tasks on the board contribute to progress. Even before the first run, a verified Root with Swarm active can see these sessions and the authoritative pool totals update live.
 
@@ -553,6 +585,8 @@ The visible panel subscribes to `team.swarm_updates` when team mode is enabled, 
 The structured event journal uses its own sequence, independent of board revisions and chat messages. Call `team_swarm_board` with `action: "events"` to read visible events, optionally filtered by `taskId` or `kind`. Use `afterSeq` for updates or `beforeSeq` for older history. The journal retains up to 512 events within 192 KiB per Root. Refresh the board when `needsResync` is true.
 
 #### Dashboard protocol in v0.20.0
+
+The v0.22 server adds separate `poolProjectionVersion: 1` negotiation for live pool fields and events. Existing clients that omit it keep their strict legacy real-time payloads and cursor semantics while the server runs v0.22. Clients that negotiate it receive worker, task, participation and file-claim details.
 
 When `team.workspace_state` advertises `dashboardVersion: 1`, the dashboard requests that version on `team.swarm_board_detail` and `team.swarm_changes`. It also subscribes to `team.swarm_directory_updates` for the workspace and Root. The subscription shares the workspace badge directory stream, so renames and membership changes refresh the view without continuous polling. Older servers receive the original board requests and use `team.swarm_updates` alone.
 

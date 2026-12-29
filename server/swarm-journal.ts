@@ -88,7 +88,8 @@ export function fitSwarmSnapshot<T extends JournalRoot>(root: T, journal: SwarmJ
 function projectEventIds(draft: SwarmEventDraft) {
   const projected = { ...draft };
   for (const field of ["actorAgentId", "actorRoleId", "taskId", "ownerAgentId", "previousOwnerAgentId",
-    "contractKey", "messageId", "conflictTaskId", "targetAgentId", "targetRoleId"] as const) {
+    "contractKey", "messageId", "toTaskId", "conflictTaskId", "targetAgentId", "targetRoleId",
+    "claimId", "workerId", "slotId"] as const) {
     const value = draft[field];
     if (value !== undefined && !SwarmEventIdSchema.safeParse(value).success) {
       // Historical identifiers can contain private host paths. Keep a stable reference across events.
@@ -117,12 +118,19 @@ export interface JournalWarning {
   taskId?: string;
   agentId?: string;
   dispatchId?: string;
+  claimId?: string;
+  workerId?: string;
+  workerEpoch?: number;
+  slotId?: string;
 }
 
 function warningEdges(warnings: readonly JournalWarning[]) {
   return new Map(warnings.map(warning => {
-    const { kind, taskId, agentId, dispatchId, severity } = warning;
-    return [JSON.stringify([kind, taskId, agentId, dispatchId, severity]), warning];
+    const { kind, taskId, agentId, dispatchId, severity, claimId, workerId, workerEpoch, slotId } = warning;
+    // Preserve the v0.21 signature byte for byte on restart.
+    const key = [kind, taskId, agentId, dispatchId, severity];
+    const identity = claimId || workerId || workerEpoch || slotId ? [...key, claimId, workerId, workerEpoch, slotId] : key;
+    return [JSON.stringify(identity), warning];
   }));
 }
 
@@ -143,9 +151,10 @@ export function prepareWatchdogJournalCommit<T extends JournalRoot>(
   const drafts: SwarmEventDraft[] = [];
   for (const [key, warning] of warningEdges(warnings)) {
     if (prior.has(key)) continue;
-    const { kind, severity, taskId, agentId } = warning;
+    const { kind, severity, taskId, agentId, claimId, workerId, slotId } = warning;
     drafts.push(projectEventIds({ kind: "watchdog_flagged", warningKind: kind, severity,
-      ...(taskId && { taskId }), ...(agentId && { ownerAgentId: agentId }) }));
+      ...(taskId && { taskId }), ...(agentId && { ownerAgentId: agentId }),
+      ...(claimId && { claimId }), ...(workerId && { workerId }), ...(slotId && { slotId }) }));
   }
   const next = appendSwarmEvents(journal, root.board.revision, atMs, drafts);
   if (signature) next.watchdogSignature = signature;

@@ -1,0 +1,619 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
+import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import type { SwarmClaim } from "../../shared/swarm-board.ts";
+import type { HostPaseoApi } from "../paseo-types.ts";
+import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
+import { SwarmStore } from "../swarm-store.ts";
+
+type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
+const modes = [{ id: "plan", label: "Plan", isUnattended: false }];
+const roleId = "backend";
+const task = (taskId: string) => ({ roleId, taskId, title: "Review " + taskId, goal: "Inspect the changes" });
+const pool = (count: number) => [{ roleId, count }];
+const scope = { serverId: "local", rootCommanderId: "root", workspaceId: "main" };
+
+function success<T extends { ok: boolean }>(result: T) {
+  if (!result.ok) assert.fail(JSON.stringify(result));
+  return result as Extract<T, { ok: true }>;
+}
+
+async function fixture(t: TestContext, maxWorkerPosts = 16) {
+  const directory = await mkdtemp(join(tmpdir(), "swarm-w3a-"));
+  const { serverId, workspaceId } = scope;
+  const root = {
+    id: "root", workspaceId, cwd: directory, status: "idle", provider: "codex", model: "main",
+    availableModes: modes, currentModeId: "plan", options: { auto_accept: false },
+  };
+  type Row = typeof root & SwarmCaller;
+  const rows = new Map<string, Row>([[root.id, root]]);
+  const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+  const settings = {
+    ...DEFAULT_TEAM_SETTINGS,
+    presets: [{ ...preset, members: preset.members.map(member => ({
+      ...member, provider: "codex", model: "main", modeId: "", thinkingOptionId: "", features: {}, additionalModels: [],
+    })) }],
+    swarmMode: { ...buildSwarmModeTogglePatch(undefined, true, {
+      durationHours: null, concurrencyMode: "target", targetConcurrency: 8,
+    }), poolEnabled: true, workerPosting: "scoped" as const, maxWorkerPosts },
+  };
+  const options: SwarmRuntimeServiceOptions = {
+    directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
+    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
+    catalogCache: { ensureFreshDetailed: async () => ({
+      fresh: true, version: "catalog", providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
+        enabled: true, defaultModeId: "plan", modes, controls: [],
+        models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }] }],
+    }) },
+  };
+  let store = new SwarmStore(options);
+  let runtime = new SwarmRuntimeService({ ...options, store });
+  const state = () => store.getState(serverId, root.id)!;
+  const queue = new Map<string, { id: string; recipient: string; text: string }>();
+  const withdrawals: string[] = [];
+  const failures: unknown[] = [];
+  t.after(async () => {
+    await runtime.dispose();
+    await rm(directory, { recursive: true, force: true });
+    assert.deepEqual(failures, []);
+  });
+  function ref(id: string) {
+    return {
+      address: { serverId, agentId: id },
+      refresh: async () => rows.has(id) ? { agent: rows.get(id) } : null,
+      queue: {
+        list: async () => ({ held: false, items: [...queue.values()].filter(item => item.recipient === id) }),
+        async withdraw(messageId: string, { timeout }: { timeout: number }) {
+          assert.equal(store.isRootLockHeld(), false);
+          assert.equal(timeout, 2_000);
+          assert.equal(queue.get(messageId)?.recipient, id);
+          withdrawals.push(messageId);
+          return { withdrawn: queue.delete(messageId) };
+        },
+      },
+      async send(text: string, { messageId }: { messageId: string }) {
+        assert.equal(store.isRootLockHeld(), false);
+        if (id === root.id) queue.set(messageId, { id: messageId, recipient: id, text });
+      },
+    };
+  }
+  const workspace = { id: workspaceId, workspaceDirectory: directory, workspaceKind: "directory",
+    projectId: "project", parentWorkspaceId: "", branch: "main", metadata: {} };
+  const paseo = {
+    hosts: { list: async () => ({ self: { serverId } }) },
+    agents: { ref, list: async () => ({ entries: [...rows.values()].map(agent => ({ agent })), pageInfo: { nextCursor: null } }) },
+    providers: {
+      waitForReady: async () => ({ entries: [{ provider: "codex", status: "ready", modes, models: [{ id: root.model }] }] }),
+      listControls: async () => ({ provider: "codex", options: root.options, controls: [] }),
+    },
+    workspaces: {
+      list: async () => ({ entries: [workspace], pageInfo: { nextCursor: null } }),
+      ref: () => ({ refresh: async () => workspace, agents: { async create(input: Create) {
+        try {
+          assert.equal(store.isRootLockHeld(), false);
+          const request = { workspaceId, metadata: input.metadata, parentAgentId: root.id, config: {
+            cwd: directory, provider: root.provider, model: root.model,
+            modeId: input.config?.modeId, providerOptions: input.config?.options,
+          } };
+          await runtime.authorizeCreateBefore(paseo, request);
+          await assert.rejects(runtime.authorizeCreateBefore(paseo, request));
+          const opening = { workspaceId, agentId: input.agentId!, provider: root.provider, cwd: directory,
+            labels: input.labels!, metadata: input.metadata!, purpose: "interactive" as const, reason: "create" as const,
+            background: false, parentAgentId: root.id,
+            capabilities: { tools: true, disabledTools: [], workspaceManage: true, appendSystemPrompt: true, mcpServers: true } };
+          const auth = await runtime.authorizeOpenBefore(paseo, opening, { root, parent: root, maxDepth: 2 });
+          assert.ok(auth.authorized);
+          assert.ok(await auth.recordTools?.());
+          assert.equal(await auth.recordTools?.(), false);
+          rows.set(opening.agentId, { ...root, id: opening.agentId, status: "running", parentAgentId: root.id,
+            labels: input.labels, metadata: input.metadata });
+          return ref(opening.agentId);
+        } catch (error) {
+          failures.push(error);
+          throw error;
+        }
+      } } }),
+    },
+  } as unknown as HostPaseoApi;
+  const plan = async (input: unknown) => success(await runtime.planDispatch(paseo, root, input));
+  const board = (input: unknown, caller: SwarmCaller = root) => runtime.executeBoardAction(paseo, caller, input);
+  const worker = (index = 0) => state().workerPool!.workers[index];
+  const agent = (index = 0) => rows.get(worker(index).agentId!)!;
+  let seq = 0;
+  const pull = async (index = 0) => {
+    const result = success(await board({ action: "claim_next", operationId: "pull-" + ++seq,
+      expectedVersion: worker(index).workerVersion }, agent(index)));
+    assert.ok("claim" in result && result.claim, JSON.stringify(result));
+    return result.claim;
+  };
+  const done = async (claim: SwarmClaim, next = false) => success(await board({
+    action: "update", operationId: "done-" + claim.claimId, taskId: claim.taskId, status: "done", claimId: claim.claimId,
+    expectedVersion: claim.version, evidence: "verified " + claim.taskId, next,
+  }, rows.get(claim.agentId)!));
+  return {
+    state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo,
+    get runtime() { return runtime; },
+    async restart() {
+      await runtime.dispose();
+      store = new SwarmStore(options);
+      runtime = new SwarmRuntimeService({ ...options, store });
+    },
+  };
+}
+
+test("a capped single seat replaces on main while an earlier worktree task waits for its prerequisite", async t => {
+  const f = await fixture(t);
+  Object.assign(f.settings.swarmMode, { maxConsecutiveClaims: 1 });
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [
+    task("first"),
+    { ...task("downstream"), priority: 9, isolation: "worktree", dependsOn: ["prerequisite"] },
+    { ...task("prerequisite"), isolation: "inherit", dependsOn: ["first"] },
+  ] });
+  const first = await f.pull();
+  assert.equal(first.taskId, "first");
+  const result = await f.done(first, true);
+  assert.ok("next" in result && result.next === null);
+  f.agent().status = "idle";
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  await scheduler.schedule(JSON.stringify([scope.serverId, scope.rootCommanderId]));
+  assert.equal(f.worker().state, "retired");
+  const replacement = f.state().workerDispatchJobs?.find(job => job.workerId !== first.workerId);
+  assert.ok(replacement);
+  assert.equal(replacement.branchName, null);
+  assert.equal(replacement.targetWorkspaceId, scope.workspaceId);
+  assert.equal(replacement.phase, "queued");
+  const next = await f.pull(1);
+  assert.equal(next.taskId, "prerequisite");
+  assert.equal(next.workspaceId, scope.workspaceId);
+});
+
+test("32 tasks rotate through 7 resident workers with local CAS, replay and cold recovery", async t => {
+  const f = await fixture(t);
+  const batch = { operationId: "batch", tasks: Array.from({ length: 32 }, (_, n) => task("part-" + n)), pool: pool(7) };
+  const receipt = await f.plan(batch);
+  assert.deepEqual(receipt.dispatches, []);
+  assert.equal(f.state().board.poolProtocol, 1);
+  assert.equal(f.state().workerPool?.workers.length, 7, JSON.stringify(receipt));
+  assert.deepEqual(f.state().workerDispatchJobs?.map(job => job.phase), Array(7).fill("queued"),
+    JSON.stringify(f.state().workerDispatchJobs?.map(job => job.errorCode)));
+  assert.ok((await f.plan(batch)).replayed);
+  const workers = await Promise.all(Array.from({ length: 7 }, (_, i) => f.pull(i)));
+  assert.equal(new Set(workers.map(c => c.taskId)).size, 7);
+  const first = f.agent();
+  await f.restart();
+  success(await f.board({ action: "read" }, first));
+  for (let i = 0; i < 32; i++) {
+    const current = workers[i];
+    const result = await f.done(current, true);
+    if ("next" in result && result.next) workers.push(result.next);
+    if (!i) {
+      const replay = await f.done(current, true);
+      assert.ok("replayed" in replay && replay.replayed);
+      assert.ok("next" in replay && "next" in result && replay.next?.claimId === result.next?.claimId);
+    }
+  }
+  assert.equal(f.state().board.tasks.filter(item => item.status === "done").length, 32);
+  assert.equal(f.state().board.claims?.length, 0);
+  assert.equal(f.state().workerPool?.workers.length, 7);
+  const empty = success(await f.board({ action: "claim_next", operationId: "empty",
+    expectedVersion: f.worker().workerVersion }, f.agent()));
+  assert.equal(empty.status, "EMPTY");
+});
+
+for (const settlement of ["all", "quorum", "review"] as const) {
+  test("two collaborative seats settle by " + settlement + " with frozen recipients and scoped returns", async t => {
+    const f = await fixture(t);
+    const spec = { ...task("shared"), claimMode: "collaborative", maxParticipants: 2, settlement,
+      ...(settlement === "quorum" && { quorum: 1 }) };
+    assert.equal((await f.runtime.planDispatch(f.paseo, f.root, {
+      operationId: "unsafe", pool: pool(2), tasks: [{ ...spec, writePaths: ["shared.ts"] }],
+    })).ok, false);
+    await f.plan({ operationId: "batch", pool: pool(2), tasks: [spec] });
+    const first = await f.pull();
+    const second = await f.pull(1);
+    const target = () => f.state().board.tasks[0];
+    const mention = (operationId: string) => f.board({ action: "post", messageKind: "mention", toTaskId: "shared",
+      operationId, expectedVersion: f.state().board.revision, body: "Read the contract" });
+    success(await mention("message"));
+    success(await mention("repeat"));
+    assert.equal(f.state().board.messages.length, 1);
+    assert.deepEqual(new Set(f.state().board.messages[0].recipientBindings?.map(item => item.claimId)),
+      new Set([first.claimId, second.claimId]));
+    await f.done(first);
+    if (settlement === "quorum") {
+      assert.equal(f.state().board.claims?.length, 0);
+      assert.equal(f.worker(1).state, "idle");
+      await f.done(second);
+      assert.equal(target().lateProposals.length, 1);
+    } else {
+      await f.done(second);
+      if (settlement === "review") {
+        assert.equal(target().status, "blocked");
+        success(await f.board({ action: "resolve", resolution: "settle_task", operationId: "review",
+          taskId: "shared", expectedVersion: target().version, evidence: "Both reports checked" }));
+      }
+    }
+    assert.equal(target().status, "done");
+    const details = await f.runtime.getSwarmPoolDetail(f.paseo, f.root, {
+      ...scope, taskId: "shared", includeLateProposals: true,
+    });
+    assert.ok(details.ok);
+    assert.equal(details.participations.length, 2);
+    assert.equal(details.participants.length, 0);
+    const returning = { action: "send_back", taskId: "shared", attempt: 1, feedback: "Check again" };
+    success(await f.board({ ...returning, operationId: "seat", claimId: first.claimId, expectedVersion: target().version }));
+    assert.equal(target().attempt, 1);
+    assert.equal(target().slots![0].slotAttempt, 2);
+    const next = await f.pull();
+    success(await mention("new-generation"));
+    assert.deepEqual(f.state().board.messages.at(-1)?.recipientBindings?.map(item => item.claimId), [next.claimId]);
+    await f.done(next);
+    success(await f.board({ ...returning, operationId: "whole", expectedVersion: target().version }));
+    assert.equal(target().attempt, 2);
+  });
+}
+
+test("scoped worker posting uses claim CAS, proposal review, frozen quotas and RPC management identity", async t => {
+  const f = await fixture(t, 3);
+  const forbidden = { ...scope, action: "enqueue" as const, operationId: "inject", expectedVersion: 0, tasks: [task("x")] };
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, null, forbidden)).mode, "rejected");
+  const applied = await f.runtime.mutateSwarmPool(f.paseo, f.root, {
+    ...forbidden, operationId: "start", tasks: [{ ...task("origin"), writePaths: ["src/**"] }], pool: pool(1),
+  });
+  assert.equal(applied.mode, "applied");
+  const claim = await f.pull();
+  const post = (action: string, operationId: string, path: string, expectedVersion = 1) => f.board({
+    action, operationId, expectedVersion, claimId: claim.claimId,
+    tasks: [{ roleId, title: operationId, goal: "Check " + path, writePaths: [path] }],
+  }, f.agent());
+  assert.equal((await post("post_tasks", "bad-version", "src/a.ts", 2)).ok, false);
+  success(await post("post_tasks", "scoped", "src/a.ts"));
+  success(await post("post_tasks", "outside", "other/b.ts"));
+  success(await post("propose_tasks", "manual", "src/c.ts"));
+  const limited = await post("post_tasks", "fourth", "src/d.ts");
+  assert.ok(!limited.ok && limited.code === "POSTING_LIMIT_EXCEEDED");
+  const [, scoped, outside, proposed] = f.state().board.tasks;
+  assert.deepEqual([scoped.approvalState, outside.approvalState, proposed.approvalState],
+    ["approved", "proposed", "proposed"]);
+  const approval = { ...scope, taskId: outside.taskId, operationId: "allow", expectedVersion: outside.version,
+    decision: "approve_task" as const };
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.agent(), approval)).mode, "rejected");
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, approval)).mode, "applied");
+  assert.equal((await f.runtime.getSwarmPoolDetail(f.paseo, f.agent(), { ...scope, taskId: "origin" })).ok, false);
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.agent(), forbidden)).mode, "rejected");
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, { ...approval, taskId: proposed.taskId,
+    operationId: "reject", decision: "reject_task" })).mode, "applied");
+  const progress = f.state().stallState?.lastProgressAtMs;
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, taskId: scoped.taskId, priority: 9,
+    expectedVersion: scoped.version, operationId: "priority", action: "reprioritize" })).mode, "applied");
+  assert.equal(f.state().stallState?.lastProgressAtMs, progress);
+});
+
+async function enqueueTurnFailure(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("fault")] });
+  const agent = f.agent();
+  await f.runtime.onAgentTurnBefore(f.paseo, agent, "turn-a");
+  const claim = await f.pull();
+  await f.runtime.onAgentTurnAfter(f.paseo, agent, "turn-a", "failed");
+  const deadline = Date.now() + 3_000;
+  while (f.state().parentAlerts?.[0]?.status !== "settled" && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const [queued] = f.queue.values();
+  assert.ok(queued, JSON.stringify(f.state().parentAlerts));
+  assert.match(queued.text, /TURN_FAILED/);
+  return { agent, claim, queued };
+}
+
+test("TURN_FAILED reaches the host queue and drop_task withdraws the exact message outside the Root lock", async t => {
+  const f = await fixture(t);
+  const { agent, claim, queued } = await enqueueTurnFailure(f);
+  agent.status = "closed";
+  success(await f.board({ action: "resolve", resolution: "drop_task", taskId: claim.taskId,
+    expectedVersion: f.state().board.tasks[0].version, attempt: 1, operationId: "drop" }));
+  assert.equal(f.queue.has(queued.id), false);
+  assert.deepEqual(f.withdrawals, [queued.id]);
+});
+
+for (const trigger of ["drop_task", "read", "worker-close", "root-close"]) {
+  test("cold restart recovers a queued TURN_FAILED and withdraws it once on " + trigger, async t => {
+    const f = await fixture(t);
+    const { agent, claim, queued } = await enqueueTurnFailure(f);
+    const expectedVersion = f.state().board.tasks[0].version;
+    assert.equal(f.state().parentAlerts?.[0].queuedReceiptPending, true);
+    const original = f.runtime["bells"].get(scope.serverId);
+    assert.ok(original);
+    await f.restart();
+    assert.equal(f.runtime["bells"].size, 0);
+    assert.equal(f.queue.get(queued.id)?.recipient, f.root.id);
+    assert.deepEqual(f.withdrawals, []);
+    if (trigger === "drop_task") {
+      agent.status = "closed";
+      success(await f.board({ action: "resolve", resolution: "drop_task", taskId: claim.taskId,
+        expectedVersion, attempt: 1, operationId: "drop-cold" }));
+    } else if (trigger === "read") {
+      success(await f.board({ action: "read" }));
+    } else {
+      const closing = trigger === "root-close" ? f.root : agent;
+      closing.status = "closed";
+      await f.runtime.onAgentEnded(f.paseo, closing);
+    }
+    const restored = f.runtime["bells"].get(scope.serverId);
+    assert.ok(restored && restored !== original);
+    assert.equal(f.queue.has(queued.id), false);
+    assert.equal(f.state().parentAlerts?.find(alert => alert.messageId === queued.id)?.queuedReceiptPending, false);
+    await restored.withdrawStaleQueuedMessages(f.root.id);
+    assert.deepEqual(f.withdrawals, [queued.id]);
+  });
+}
+
+for (const status of ["frozen", "outcome_unknown"] as const) {
+  test("cold worker archive withdraws a host-accepted TURN_FAILED before local settlement: " + status, async t => {
+    const f = await fixture(t);
+    const { agent, queued } = await enqueueTurnFailure(f);
+    // Restore the last durable send marker, leaving the accepted host ID in the queue.
+    success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => ({
+      parentAlerts: state.parentAlerts!.map(alert => ({
+        ...alert, status, sendAttempted: true, queuedReceiptPending: undefined,
+      })),
+    })));
+    await f.restart();
+    assert.equal(f.queue.has(queued.id), true);
+    assert.deepEqual(f.withdrawals, []);
+    agent.status = "archived";
+    await f.runtime.onAgentEnded(f.paseo, agent, true);
+    const restored = f.runtime["bells"].get(scope.serverId)!;
+    await restored.flush(f.root.id, f.root.id);
+    await restored.withdrawStaleQueuedMessages(f.root.id);
+    assert.deepEqual(f.withdrawals, [queued.id]);
+    assert.equal(f.queue.has(queued.id), false);
+    const alert = f.state().parentAlerts?.find(item => item.messageId === queued.id);
+    assert.equal(alert?.status, "suppressed");
+    assert.equal(alert.queuedReceiptPending, false);
+  });
+}
+
+for (const outcome of ["failed", "canceled"] as const) {
+  test("an older anonymous " + outcome + " after the successor completed cannot pause its claim", async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("a"), task("b")] });
+    const first = await f.pull();
+    const agent = f.agent();
+    const session = { ...agent, openSeq: 7 };
+    await f.runtime.onAgentTurnBefore(f.paseo, session, null);
+    const result = await f.done(first, true);
+    assert.ok("next" in result && result.next);
+    const next = outcome === "failed" ? session : { ...session, openSeq: 8 };
+    await f.runtime.onAgentTurnBefore(f.paseo, next, null);
+    agent.status = "idle";
+    await f.runtime.onAgentTurnAfter(f.paseo, next, null, "completed");
+    // The hook supplies the current session sequence even for a late callback.
+    await f.runtime.onAgentTurnAfter(f.paseo, next, null, outcome);
+    const bell = f.runtime["bells"].get(scope.serverId)!;
+    assert.ok(bell.getActiveTurnAgentIds().has(agent.id));
+    assert.equal(bell.isStopped(agent.id), false);
+    await bell.recheckBusy(f.root.id, bell.busyDeadline(f.root.id)!);
+    assert.equal(bell.getActiveTurnAgentIds().has(agent.id), false);
+    assert.equal(f.state().board.claims?.[0].claimId, result.next.claimId);
+    assert.ok(Object.values(f.state().deliveryState ?? {}).every(cursor => !cursor.pausedReason));
+    assert.deepEqual(f.state().parentAlerts ?? [], []);
+    assert.equal(f.queue.size, 0);
+  });
+}
+
+test("an overlapping anonymous failure needs the host's current turn and claim before it can pause", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("a"), task("b")] });
+  const first = await f.pull();
+  const agent = f.agent();
+  await f.runtime.onAgentTurnBefore(f.paseo, agent, null);
+  const result = await f.done(first, true);
+  assert.ok("next" in result && result.next);
+  const timestamp = new Date().toISOString();
+  Object.assign(agent, { activeTurn: { turnId: "current", startedAt: timestamp } });
+  await f.runtime.onAgentTurnBefore(f.paseo, agent, null);
+  assert.equal(f.runtime["turns"].get(agent.id)?.turnGeneration.hostTurnId, "current");
+  Object.assign(agent, { activeTurn: null, status: "idle" });
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let turnId = "old";
+  t.mock.method(f.paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+    timeline: { refetch: async () => ({ agentId: id, projection: "canonical",
+      entries: [{ turnId, timestamp, item: { type: "assistant_message", text: "API Error: 503" } }] }) },
+  }));
+  await f.runtime.onAgentTurnAfter(f.paseo, agent, null, "failed");
+  assert.deepEqual(f.state().parentAlerts ?? [], []);
+  turnId = "current";
+  await f.runtime.onAgentTurnAfter(f.paseo, agent, null, "completed");
+  assert.deepEqual(f.state().parentAlerts?.map(alert => [alert.kind, alert.claimId]),
+    [["turn_error_output", result.next.claimId]]);
+});
+
+test("late turn.after cannot pause a resident's next claim and zero desired drains after done", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("a"), task("b")] });
+  const first = await f.pull();
+  const agent = f.agent();
+  await f.runtime.onAgentTurnBefore(f.paseo, agent, "first");
+  const result = await f.done(first, true);
+  assert.ok("next" in result && result.next);
+  await f.runtime.onAgentTurnAfter(f.paseo, agent, "first", "failed");
+  assert.ok(!f.state().parentAlerts?.length);
+  assert.equal(f.state().board.claims?.[0].claimId, result.next.claimId);
+  await f.plan({ operationId: "more", tasks: [task("c")], pool: [] });
+  await f.plan({ operationId: "shrink", expectedVersion: f.state().workerPool!.poolVersion, pool: pool(0) });
+  assert.equal(f.worker().assignment?.taskId, result.next.taskId);
+  const stopped = await f.done(result.next, true);
+  assert.ok("next" in stopped && stopped.next === null);
+  assert.equal(f.state().board.tasks[2].status, "pending");
+});
+
+test("fanout + pool and Stall trigger scheduling before a Commander reminder", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "fanout", pool: pool(1),
+    fanout: { roleId, titlePrefix: "Verify", count: 2, targets: ["a", "b"], goalTemplate: "Check {scope}" } });
+  const agent = f.agent();
+  agent.status = "idle";
+  success(await f.board({ action: "read" }, f.root));
+  const key = JSON.stringify([scope.serverId, scope.rootCommanderId]);
+  const view = f.runtime["views"].get(key)!;
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  const dirty = t.mock.method(scheduler, "markDirty");
+  await f.runtime["evaluateStall"](f.state(), view, Date.now() + 600_000);
+  assert.ok(dirty.mock.callCount());
+  await scheduler.flush(key);
+  assert.equal(f.state().board.claims?.length, 1);
+  assert.equal(f.queue.size, 0);
+});
+
+test("v0.21 snapshots stay on manual dispatch after a cold restart with the pool enabled", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.poolEnabled = false;
+  const legacy = await f.plan({ operationId: "old", autoDispatch: false, tasks: [task("first")] });
+  assert.equal(legacy.dispatches.length, 1);
+  await f.restart();
+  f.settings.swarmMode.poolEnabled = true;
+  const second = await f.plan({ operationId: "second", autoDispatch: false, tasks: [task("second")] });
+  assert.equal(second.dispatches.length, 1);
+  assert.equal(f.state().board.poolProtocol, undefined);
+  assert.equal(f.state().workerPool, undefined);
+});
+
+
+test("file locks follow the seat and local worker/claim versions survive unrelated writes", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "initial", pool: pool(2), tasks: [
+    { ...task("one"), claimScopes: ["src"] }, { ...task("two"), dependsOn: ["one"] },
+  ] });
+  const first = f.agent();
+  const input = { action: "claim_next", operationId: "reserve", expectedVersion: f.worker().workerVersion };
+  const stale = await f.board({ ...input, expectedVersion: input.expectedVersion + 1 }, first);
+  assert.ok(!stale.ok && stale.code === "VERSION_CONFLICT");
+  const claimed = success(await f.board(input, first));
+  assert.ok("claim" in claimed && claimed.claim);
+  const replayed = success(await f.board(input, first));
+  assert.ok("replayed" in replayed && replayed.replayed);
+  const waiting = success(await f.board({ ...input, operationId: "wait", expectedVersion: f.worker(1).workerVersion }, f.agent(1)));
+  assert.equal(waiting.status, "WAITING_DEPENDENCY");
+  const { claimId, taskId } = claimed.claim;
+  const files = { action: "claim_files", taskId, claimId, paths: ["src/handler.ts"], attempt: 1,
+    expectedVersion: f.state().board.tasks[0].version, operationId: "files" };
+  assert.equal((await f.board({ ...files, claimId: "wrong" }, first)).ok, false);
+  success(await f.board(files, first));
+  assert.partialDeepStrictEqual(f.state().board.fileClaims, [{ claimId, slotAttempt: 1 }]);
+  const update = { taskId, claimId, action: "update", status: "in_progress", operationId: "work", expectedVersion: 1 };
+  success(await f.board(update, first));
+  const conflict = await f.board({ ...update, operationId: "stale" }, first);
+  assert.ok(!conflict.ok && conflict.code === "VERSION_CONFLICT");
+  await f.done(f.state().board.claims![0], true);
+  assert.equal(f.state().board.fileClaims?.length, 0);
+  assert.equal(f.state().board.tasks[0].evidence, "verified one");
+  assert.equal(f.state().board.claims![0].taskId, "two");
+});
+
+test("the MCP plan entry defaults to a pool and preserves prior evidence when the next checkout requires verification", async t => {
+  const f = await fixture(t);
+  Reflect.deleteProperty(f.settings.swarmMode, "poolEnabled");
+  const plan = { operationId: "default", tasks: [task("shared")] };
+  const receipt = success(await f.runtime.planSwarm(f.paseo, f.root, plan));
+  assert.equal(f.state().board.poolProtocol, 1);
+  assert.deepEqual(receipt.dispatches, []);
+  const first = await f.pull();
+  await f.plan({ operationId: "tree", pool: [], tasks: [{ ...task("tree"), isolation: "worktree" }] });
+  const finished = await f.done(first, true);
+  assert.ok("next" in finished && finished.next === null);
+  assert.deepEqual(f.state().board.tasks.map(row => row.status), ["done", "pending"]);
+  assert.equal(f.state().board.tasks[0].evidence, "verified shared");
+});
+
+test("an enqueue-only plan and scale-only plan preserve target CAS and operation fingerprints", async t => {
+  const f = await fixture(t);
+  const batch = { operationId: "enqueue", tasks: [task("task")], pool: [] };
+  await f.plan(batch);
+  assert.equal(f.state().workerPool!.workers.length, 0);
+  const collision = await f.runtime.planDispatch(f.paseo, f.root, { ...batch, pool: pool(1) });
+  assert.ok(!collision.ok && collision.code === "OPERATION_ID_CONFLICT");
+  const resize = { operationId: "resize", expectedVersion: f.state().workerPool!.poolVersion, pool: pool(1) };
+  const stale = await f.runtime.planDispatch(f.paseo, f.root, { ...resize, expectedVersion: resize.expectedVersion + 1 });
+  assert.ok(!stale.ok && stale.code === "VERSION_CONFLICT");
+  assert.equal((await f.plan(resize)).replayed, false);
+  assert.equal((await f.plan(resize)).replayed, true);
+  assert.equal(f.state().workerPool!.workers.length, 1);
+  const split = { ...scope, action: "split_task" as const, taskId: "task", expectedVersion: 1,
+    operationId: "split", tasks: [task("left"), task("right")] };
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, split)).mode, "applied");
+  assert.deepEqual(f.state().board.tasks[0].dependsOn, ["left", "right"]);
+  const cancel = { ...scope, action: "cancel_task" as const, taskId: "left", operationId: "cancel", expectedVersion: 1 };
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, cancel)).mode, "applied");
+  assert.equal(f.state().board.tasks[1].dropped, true);
+});
+
+test("a missing launch ceiling preserves scale intent and needs a trusted decision before retry", async t => {
+  const f = await fixture(t);
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("not available"); });
+  const result = await f.plan({ operationId: "needs-approval", tasks: [task("a")], pool: pool(1) });
+  assert.deepEqual(result.dispatches, []);
+  assert.ok("approvalRequired" in result && result.approvalRequired);
+  const job = f.state().workerDispatchJobs![0];
+  assert.equal(job.phase, "awaiting_authorization");
+  assert.equal(f.rows.size, 1);
+  const decision = { ...scope, decision: "approve_authorization" as const, authorizationId: job.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion };
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, undefined, decision)).mode, "rejected");
+  controls.mock.restore();
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).mode, "applied");
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).replayed, true);
+  assert.equal(f.rows.size, 2);
+});
+
+test("reopening a dropped task with an omitted taskId allocates once across retries and restarts", async t => {
+  const spec = { roleId, title: "Review the same change", goal: "Verify the original scope" };
+  let reopenedId: string | undefined;
+  for (const poolEnabled of [true, false]) {
+    const f = await fixture(t);
+    f.settings.swarmMode.poolEnabled = poolEnabled;
+    const plan = (operationId: string) => poolEnabled
+      ? f.runtime.planSwarm(f.paseo, f.root, { operationId, tasks: [spec], pool: [] })
+      : f.runtime.planDispatch(f.paseo, f.root, { operationId, tasks: [spec], autoDispatch: false });
+    success(await plan("first"));
+    const original = f.state().board.tasks[0];
+    success(await f.board({ action: "resolve", resolution: "drop_task", operationId: "drop",
+      taskId: original.taskId, expectedVersion: original.version, attempt: original.attempt }));
+    const reopened = success(await plan("reopen"));
+    const [prior, current] = f.state().board.tasks;
+    assert.equal(prior.dropped, true);
+    assert.equal(current.title, original.title);
+    assert.equal(current.status, "pending");
+    assert.notEqual(current.taskId, original.taskId);
+    if (reopenedId) assert.equal(current.taskId, reopenedId);
+    reopenedId = current.taskId;
+    if (!poolEnabled) assert.equal(reopened.dispatches[0].taskId, current.taskId);
+    await f.restart();
+    const replay = success(await plan("reopen"));
+    assert.ok(replay.replayed);
+    assert.equal(replay.revision, reopened.revision);
+    assert.deepEqual(replay.dispatches, []);
+    assert.deepEqual(f.state().board.tasks.map(row => row.taskId), [original.taskId, current.taskId]);
+  }
+});
+
+test("an explicit duplicate taskId retains UNMET_DEPENDENCY with an actionable hint", async t => {
+  for (const poolEnabled of [true, false]) {
+    const f = await fixture(t);
+    f.settings.swarmMode.poolEnabled = poolEnabled;
+    const input = { tasks: [task("taken")], ...(poolEnabled ? { pool: [] } : { autoDispatch: false }) };
+    await f.plan({ ...input, operationId: "first" });
+    const revision = f.state().board.revision;
+    const duplicate = await f.runtime.planSwarm(f.paseo, f.root, { ...input, operationId: "duplicate" });
+    assert.ok(!duplicate.ok && duplicate.code === "UNMET_DEPENDENCY");
+    assert.ok("hint" in duplicate && typeof duplicate.hint === "string");
+    assert.match(duplicate.hint, /Duplicate taskId "taken".*omit taskId/);
+    assert.equal(f.state().board.revision, revision);
+    assert.equal(f.state().board.tasks.length, 1);
+  }
+});

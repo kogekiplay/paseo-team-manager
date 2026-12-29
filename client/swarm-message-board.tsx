@@ -21,6 +21,7 @@ import {
 import type {
   SwarmDashboardMessageRoute,
   SwarmEvent,
+  SwarmPoolProjection,
   SwarmRoleKind,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
@@ -30,8 +31,10 @@ import {
   BOARD_MESSAGE_SCOPE_FILTERS,
   buildBoardMessageIndex,
   buildBoardMessagePresentation,
+  buildBoardTaskCounts,
   DEFAULT_BOARD_MESSAGE_FILTER,
   filterBoardMessages,
+  listBoardCollaborators,
   normalizeBoardSearchText,
   resolveBoardJump,
   resolveBoardParticipantDisplay,
@@ -51,6 +54,7 @@ type PluginTheme = PluginSurfaceProps["theme"];
 
 export const SWARM_MESSAGE_HIGHLIGHT_DURATION_MS = 2_400;
 const SCROLL_RETRY_TIMEOUT_MS = 600;
+const NO_AGENT_IDS: readonly string[] = [];
 
 export type SwarmMessageBoardTranslator = (
   key: string,
@@ -119,6 +123,8 @@ export function countActiveBoardMessageFilters(
   ) {
     count += 1;
   }
+  // One filter, no matter how many participants are selected.
+  if (filter.participantAgentIds?.length) count += 1;
   if (typeof filter.taskId === "string" && filter.taskId.trim()) {
     count += 1;
   }
@@ -135,6 +141,12 @@ export interface SwarmMessageBoardProps {
   readonly messageRoutes?: readonly SwarmDashboardMessageRoute[] | null;
   /** Current board tasks used to recognize explicit task references in public body text. */
   readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
+  /**
+   * The run's worker pool, from the activity store's snapshot. Turns on the participant
+   * filter and the seat and file counts next to each task. Without it, the Board stays
+   * as in v0.21.
+   */
+  readonly pool?: SwarmPoolProjection | null;
   /** Loaded activity events used to look up out-of-window #N clues. */
   readonly events?: readonly SwarmEvent[] | null;
   /** Map of agentId to SwarmAgentDisplayParts or plain label string. */
@@ -321,6 +333,7 @@ export function SwarmMessageBoard({
   messages,
   messageRoutes,
   tasks,
+  pool,
   events,
   agentDisplayMap,
   roleKindByAgentId,
@@ -571,6 +584,36 @@ export function SwarmMessageBoard({
 
   const hasActiveFilters = activeFilterCount > 0;
 
+  const hasPool = pool != null;
+  const selectedParticipantIds =
+    effectiveFilter.participantAgentIds ?? NO_AGENT_IDS;
+  const participantOptions = useMemo<readonly BoardParticipantDisplay[]>(() => {
+    const collaborators = hasPool
+      ? listBoardCollaborators(tasks, agentDisplayMap)
+      : [];
+    const listedIds = new Set(collaborators.map(({ agentId }) => agentId));
+    // A selected member can lose their seat. Keep them listed, so the filter in
+    // effect can always be seen and undone.
+    const unlisted = selectedParticipantIds
+      .filter((agentId) => !listedIds.has(agentId))
+      .map((agentId) =>
+        resolveBoardParticipantDisplay(
+          agentId,
+          null,
+          agentDisplayMap,
+          roleKindByAgentId?.get(agentId) ?? null,
+        ),
+      );
+    return [...collaborators, ...unlisted];
+  }, [
+    agentDisplayMap,
+    hasPool,
+    roleKindByAgentId,
+    selectedParticipantIds,
+    tasks,
+  ]);
+  const showParticipantFilter = participantOptions.length > 0;
+
   // Axis 1: Full geometry reset (scope/layoutMode/scrollable/empty/revoked or list unmount).
   const fullResetSignature = useMemo(
     () =>
@@ -593,10 +636,11 @@ export function SwarmMessageBoard({
   );
 
   // Axis 2: Above-list structural changes that can actually alter listContainer Y
-  // (banners, jump feedback banner, focus bar, search truncation hint, active filter chips,
-  // and reset-filters button visibility). In-place pill selection switches that preserve the
-  // same above-list rows and banners (e.g. scope "all" -> "ordinary" with a kind filter already
-  // active) keep the valid listContainerOffsetYRef instead of stranding subsequent jumps.
+  // (banners, jump feedback banner, focus bar, search truncation hint, participant filter row,
+  // active filter chips, and reset-filters button visibility). In-place pill selection switches
+  // that preserve the same above-list rows and banners (e.g. scope "all" -> "ordinary" with a
+  // kind filter already active) keep the valid listContainerOffsetYRef instead of stranding
+  // subsequent jumps.
   const aboveListSignature = useMemo(
     () =>
       [
@@ -609,6 +653,8 @@ export function SwarmMessageBoard({
         effectiveFilter.fromAgentId ?? "",
         effectiveFilter.toAgentId ?? "",
         effectiveFilter.participantAgentId ?? "",
+        selectedParticipantIds.join(","),
+        showParticipantFilter ? "1" : "0",
         effectiveFilter.taskId ?? "",
       ].join("|"),
     [
@@ -620,7 +666,9 @@ export function SwarmMessageBoard({
       hasActiveFilters,
       isSearchTruncated,
       jumpBanner?.kind,
+      selectedParticipantIds,
       showLegacyBanner,
+      showParticipantFilter,
       showRoutesDegradedBanner,
     ],
   );
@@ -1103,6 +1151,17 @@ export function SwarmMessageBoard({
     [effectiveFilter, updateFilter],
   );
 
+  const handleParticipantSelect = useCallback(
+    (participantAgentIds: readonly string[]) => {
+      updateFilter({
+        ...effectiveFilter,
+        participantAgentIds:
+          participantAgentIds.length > 0 ? participantAgentIds : null,
+      });
+    },
+    [effectiveFilter, updateFilter],
+  );
+
   const handleParticipantPress = useCallback(
     (participant: BoardParticipantDisplay) => {
       const navigable = isAgentNavigable(
@@ -1209,6 +1268,15 @@ export function SwarmMessageBoard({
     );
   }, [effectiveFilter.toAgentId, agentDisplayMap, roleKindByAgentId]);
 
+  // Empty without a pool, which leaves the task pills as they were in v0.21.
+  const pooledTasksById = useMemo(
+    () =>
+      new Map(
+        (hasPool ? (tasks ?? []) : []).map((task) => [task.taskId, task]),
+      ),
+    [hasPool, tasks],
+  );
+
   const compact = layoutMode === "compact";
 
   const styles = useMemo(
@@ -1290,6 +1358,27 @@ export function SwarmMessageBoard({
           color: theme.colors.accent,
           fontSize: 11,
           fontWeight: "700",
+        },
+        participantFilterRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+        },
+        participantFilterScroll: {
+          flex: 1,
+          minWidth: 0,
+        },
+        participantFilterOptions: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+        },
+        participantFilterPill: {
+          maxWidth: 220,
+        },
+        participantFilterLabel: {
+          flexShrink: 1,
+          minWidth: 0,
         },
         summaryBar: {
           flexDirection: "row",
@@ -1653,6 +1742,52 @@ export function SwarmMessageBoard({
     );
   };
 
+  // The server counts both seats and held files as claims, so each gets its own pill.
+  const renderTaskCounts = (taskId: string, messageId: string) => {
+    const task = pooledTasksById.get(taskId);
+    if (!task) return null;
+    const { claimCount, participantCount, submittedCount } =
+      buildBoardTaskCounts(task);
+    const seatCount = task.maxParticipants ?? participantCount;
+
+    return (
+      <>
+        {participantCount !== null && seatCount !== null ? (
+          <View
+            style={[styles.pill, styles.pillMuted]}
+            testID={`board-task-participants-${messageId}-${taskId}`}
+          >
+            <Icon name="Users" size={10} color={theme.colors.foregroundMuted} />
+            <Text style={styles.pillTextMuted}>
+              {`${translate("overview.participantCount", {
+                count: participantCount,
+                max: seatCount,
+              })} · ${translate("overview.submittedProgress", {
+                submitted: submittedCount ?? 0,
+                total: seatCount,
+              })}`}
+            </Text>
+          </View>
+        ) : null}
+        {claimCount ? (
+          <View
+            style={[styles.pill, styles.pillMuted]}
+            testID={`board-task-files-${messageId}-${taskId}`}
+          >
+            <Icon
+              name="FileCode"
+              size={10}
+              color={theme.colors.foregroundMuted}
+            />
+            <Text style={styles.pillTextMuted}>
+              {translate("panel.fileClaimsCountBadge", { count: claimCount })}
+            </Text>
+          </View>
+        ) : null}
+      </>
+    );
+  };
+
   if (directoryRevoked) {
     return (
       <View style={styles.root} testID="swarm-message-board-revoked">
@@ -1797,6 +1932,103 @@ export function SwarmMessageBoard({
             );
           })}
         </View>
+
+        {/* Participant Filter Pills: one line that scrolls, since a pool can be large */}
+        {showParticipantFilter ? (
+          <View
+            style={styles.participantFilterRow}
+            testID="board-filter-participants"
+          >
+            <Text style={styles.filterGroupLabel}>
+              {translate("board.filterParticipantLabel")}
+            </Text>
+            <ScrollView
+              horizontal
+              style={styles.participantFilterScroll}
+              contentContainerStyle={styles.participantFilterOptions}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{
+                  selected: selectedParticipantIds.length === 0,
+                }}
+                onPress={() => handleParticipantSelect([])}
+                style={[
+                  styles.filterPill,
+                  selectedParticipantIds.length === 0
+                    ? styles.filterPillActive
+                    : null,
+                ]}
+                testID="board-filter-participant-all"
+              >
+                <Text
+                  style={
+                    selectedParticipantIds.length === 0
+                      ? styles.filterPillTextActive
+                      : styles.filterPillText
+                  }
+                >
+                  {translate("board.filterParticipantAll")}
+                </Text>
+              </Pressable>
+              {participantOptions.map((participant) => {
+                const selected = selectedParticipantIds.includes(
+                  participant.agentId,
+                );
+                return (
+                  <Pressable
+                    key={`participant-${participant.agentId}`}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked: selected }}
+                    accessibilityLabel={participant.fullLabel}
+                    onPress={() =>
+                      handleParticipantSelect(
+                        selected
+                          ? selectedParticipantIds.filter(
+                              (id) => id !== participant.agentId,
+                            )
+                          : [...selectedParticipantIds, participant.agentId],
+                      )
+                    }
+                    style={[
+                      styles.filterPill,
+                      styles.participantFilterPill,
+                      selected ? styles.filterPillActive : null,
+                    ]}
+                    testID={`board-filter-participant-${participant.agentId}`}
+                  >
+                    <Icon
+                      name={participant.iconName}
+                      size={11}
+                      color={
+                        selected
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={[
+                        selected
+                          ? styles.filterPillTextActive
+                          : styles.filterPillText,
+                        styles.participantFilterLabel,
+                      ]}
+                    >
+                      {participant.label}
+                    </Text>
+                    {participant.disambiguator ? (
+                      <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                        {participant.disambiguator}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
+        ) : null}
 
         {/* Focus Member Banner */}
         {focusMemberDisplay ? (
@@ -2437,6 +2669,12 @@ export function SwarmMessageBoard({
                         </Text>
                       </Pressable>
                     ) : null}
+                    {showSourceTaskPill && presentation.sourceTaskId
+                      ? renderTaskCounts(
+                          presentation.sourceTaskId,
+                          entry.messageId,
+                        )
+                      : null}
 
                     {showTargetTaskPill && presentation.targetTaskId ? (
                       <Pressable
@@ -2459,6 +2697,12 @@ export function SwarmMessageBoard({
                         </Text>
                       </Pressable>
                     ) : null}
+                    {showTargetTaskPill && presentation.targetTaskId
+                      ? renderTaskCounts(
+                          presentation.targetTaskId,
+                          entry.messageId,
+                        )
+                      : null}
 
                     {showContractPill && presentation.contractKey ? (
                       <Pressable

@@ -1,6 +1,9 @@
 import {
-  isSwarmTaskReady, MAX_SWARM_MESSAGE_CHARS, type SwarmBoard, type SwarmMessage, type SwarmMessageKind, type SwarmTask,
+  currentSwarmSubmissions, isActiveSwarmClaim, isSwarmTaskReady, MAX_SWARM_MESSAGE_CHARS,
+  type SwarmBoard, type SwarmClaim, type SwarmMessage, type SwarmMessageKind, type SwarmTask,
 } from "./swarm-board.ts";
+import { MAX_SWARM_SLOT_AUTO_RETRIES } from "./swarm-mode.ts";
+import type { SwarmWorkerPool } from "./swarm-worker-pool.ts";
 import type { SwarmReservationLedger } from "./swarm-capacity.ts";
 import { SwarmEventSchema, type SwarmEvent, type SwarmWakeReason } from "./swarm-events.ts";
 import { isSafeSwarmPublicId, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, swarmUtf8ByteLength } from "./swarm-plan.ts";
@@ -27,21 +30,105 @@ export const SWARM_DOORBELL_LIMITS = Object.freeze({
   rootFanout: 32,
 });
 
+export interface SwarmRoutingMember extends SwarmRunMember {
+  claimId?: string;
+  slotAttempt?: number;
+  workerId?: string;
+  workerEpoch?: number;
+}
+
+export interface SwarmRecipientBinding {
+  agentId: string;
+  taskId: string;
+  attempt: number;
+  claimId?: string;
+  slotAttempt?: number;
+  workerEpoch?: number;
+}
+
 export interface SwarmRoutingContext {
   board: SwarmBoard;
   reservations: SwarmReservationLedger;
   /** Current host-verified bindings, including the Root and pending bound workers. */
-  members: readonly SwarmRunMember[];
+  members: readonly SwarmRoutingMember[];
+  workerPool?: SwarmWorkerPool;
 }
 
-function directory({ board, reservations, members }: SwarmRoutingContext) {
-  const byId = new Map<string, SwarmRunMember>();
+/** Resolve a resident's authoritative assignment without creating a second capacity reservation. */
+export function swarmClaimTicket({ board, workerPool }: Pick<SwarmRoutingContext, "board" | "workerPool">, claim?: SwarmClaim) {
+  if (!claim || !workerPool || !matchesSwarmRunScope(board, workerPool) || !isActiveSwarmClaim(claim)) return;
+  const worker = workerPool.workers.find(item => item.workerId === claim.workerId && item.agentId === claim.agentId);
+  const task = board.tasks.find(item => item.taskId === claim.taskId);
+  if (!worker || !matchesSwarmRunScope(board, worker) || !task || !actionable(task) || task.attempt !== claim.taskAttempt ||
+      worker.roleId !== claim.roleId || worker.workspaceId !== claim.workspaceId ||
+      worker.assignment?.taskId !== task.taskId || worker.assignment.attempt !== claim.taskAttempt) return;
+  const { rootCommanderId, generation, runId, parentAgentId } = worker;
+  const parent = board.tasks.find(item => item.taskId === task.parentTaskId);
+  if (task.parentTaskId ? !parent?.allowLeadSpawn || parent.ownerAgentId !== parentAgentId
+    : parentAgentId !== rootCommanderId) return;
+  return {
+    rootCommanderId, generation, runId, parentAgentId, dispatchId: claim.claimId, deliveryOwner: "doorbell",
+    roleId: claim.roleId, taskId: claim.taskId, taskAttempt: claim.taskAttempt, boundAgentId: claim.agentId,
+    claimId: claim.claimId, slotAttempt: claim.slotAttempt, workerId: claim.workerId, workerEpoch: claim.workerEpoch,
+    depth: task.parentTaskId ? 2 : 1, status: "bound", returnedBy: task.returnedBy ?? undefined,
+  } as const;
+}
+
+function verifiedMember(context: SwarmRoutingContext, member: SwarmRoutingMember): SwarmRoutingMember | undefined {
+  const { board, reservations, workerPool } = context;
+  const task = board.tasks.find(item => item.taskId === member.taskId);
+  const worker = workerPool?.workers.find(row => row.agentId === member.agentId && row.state !== "retired");
+  const claim = board.claims?.find(row => row.agentId === member.agentId && isActiveSwarmClaim(row));
+  if (!worker && !claim && !task?.claimMode && !member.workerId && !member.claimId) {
+    return isSwarmRunMember(board, member, reservations) ? member : undefined;
+  }
+  if (claim && (claim.taskId !== task?.taskId || claim.taskAttempt !== task.attempt ||
+      member.attempt !== task.attempt || claim.workspaceId !== member.workspaceId || claim.roleId !== member.roleId ||
+      !actionable(task) || (member.claimId !== undefined && member.claimId !== claim.claimId) ||
+      (member.workerId !== undefined && member.workerId !== claim.workerId) ||
+      (member.workerEpoch !== undefined && member.workerEpoch !== claim.workerEpoch) ||
+      (member.slotAttempt !== undefined && member.slotAttempt !== claim.slotAttempt) ||
+      (task.slots && !task.slots.some(slot => slot.claimId === claim.claimId && slot.slotAttempt === claim.slotAttempt)))) return;
+  if (!worker) {
+    if (!claim || !task) return;
+    // A bound task ticket can also back a collaborative seat whose role differs from the task's default.
+    const scoped = task.roleId === member.roleId ? board : {
+      ...board, tasks: board.tasks.map(item => item === task ? { ...item, roleId: claim.roleId } : item),
+    };
+    if (!isSwarmRunMember(scoped, member, reservations)) return;
+  } else {
+    if (!member.bound || !matchesSwarmRunScope(board, member) || !matchesSwarmRunScope(board, worker) ||
+        member.archived || member.archivedAt || member.background || member.agentId === board.rootCommanderId ||
+        !["initializing", "idle", "running", "error"].includes(member.status) ||
+        (member.parentServerId && member.parentServerId !== board.serverId) ||
+        worker.workerId !== (member.workerId ?? claim?.workerId) || worker.roleId !== member.roleId ||
+        worker.workspaceId !== member.workspaceId || worker.provider.toLowerCase() !== member.provider?.trim().toLowerCase() ||
+        worker.parentAgentId !== member.parentAgentId || board.returnedWorktrees?.some(t => t.workspaceId === member.workspaceId)) return;
+    if (!claim) {
+      if (worker.state !== "idle" || worker.assignment || member.taskId || member.claimId || !member.workerEpoch ||
+          !Number.isSafeInteger(member.workerEpoch) || member.workerEpoch < 1) return;
+      const kind = worker.parentAgentId === board.rootCommanderId ? "worker" : "helper";
+      return member.roleKind === kind ? member : undefined;
+    }
+    if (!task || !["assigned", "working", "blocked"].includes(worker.state) || !swarmClaimTicket(context, claim)) return;
+    if (member.roleKind !== (task.parentTaskId ? "helper" : task.allowLeadSpawn ? "lead" : "worker")) return;
+  }
+  const { claimId, slotAttempt, workerId, workerEpoch } = claim;
+  return { ...member, claimId, slotAttempt, workerId, workerEpoch };
+}
+
+export function swarmRoutingDirectory(context: SwarmRoutingContext, claimId?: string) {
+  const { board, members } = context;
+  const byId = new Map<string, SwarmRoutingMember>();
   const seen = new Map<string, string>();
   const ambiguous = new Set<string>();
-  for (const member of members) {
-    if (!isSwarmRunMember(board, member, reservations)) continue;
+  for (const candidate of members) {
+    const member = verifiedMember(context, candidate);
+    if (!member) continue;
     const keys = ["agent:" + member.agentId];
-    if (member.taskId) keys.push("task:" + member.taskId);
+    if (member.claimId) keys.push("claim:" + member.claimId);
+    else if (member.taskId) keys.push("task:" + member.taskId);
+    if (member.workerId) keys.push("worker:" + member.workerId);
     if (member.createNonce) keys.push("nonce:" + member.createNonce);
     for (const key of keys) {
       const prior = seen.get(key);
@@ -60,28 +147,55 @@ function directory({ board, reservations, members }: SwarmRoutingContext) {
       byId.delete(member.agentId);
     }
   }
+  if (claimId !== undefined) {
+    for (const [id, member] of byId) if (member.claimId !== claimId) byId.delete(id);
+  }
   return byId;
+}
+
+export function memberFor(context: SwarmRoutingContext, agentId: string, claimId?: string) {
+  return swarmRoutingDirectory(context, claimId).get(agentId);
 }
 
 function manages(actor: SwarmRunMember, task: SwarmTask): boolean {
   return actor.roleKind === "commander" || (actor.roleKind === "lead" && task.parentTaskId === actor.taskId);
 }
 
+type AddressedMessage = SwarmMessage & { recipientBindings?: SwarmRecipientBinding[] };
+
+function addressedTo(board: SwarmBoard, message: AddressedMessage, member: SwarmRoutingMember) {
+  if (!message.toAgentIds.includes(member.agentId)) return false;
+  if (message.toTaskId && message.toTaskId !== member.taskId) return false;
+  if (message.recipientBindings && member.taskId) {
+    const binding = message.recipientBindings.find(item => item.agentId === member.agentId);
+    return binding?.taskId === member.taskId && binding.attempt === member.attempt && binding.claimId === member.claimId &&
+      binding.slotAttempt === member.slotAttempt && binding.workerEpoch === member.workerEpoch;
+  }
+  if (!member.workerId) return true;
+  // Snapshots with just the frozen agent IDs still retain each assignment's immutable receipt.
+  // A current claim can cover the old address only if it already existed at the post revision.
+  if (!member.claimId) return false;
+  return Object.values(board.poolOperationDigests ?? {}).some(receipt =>
+    receipt.agentId === member.agentId && receipt.revision < message.revision &&
+    (receipt.nextClaimId === member.claimId || (receipt.claimId === member.claimId &&
+      receipt.taskId === member.taskId && receipt.attempt === member.attempt)));
+}
+
 function visibility(context: SwarmRoutingContext, viewerAgentId: string) {
-  const viewer = directory(context).get(viewerAgentId);
-  if (!viewer) return;
+  const viewer = memberFor(context, viewerAgentId);
+  if (!viewer || (viewer.workerId && !viewer.claimId)) return;
   const root = viewer.roleKind === "commander";
   const visible = context.board.tasks.filter(task => task.taskId === viewer.taskId || manages(viewer, task));
   const tasks = new Set(visible.map(task => task.taskId));
   const contracts = new Set(visible.flatMap(task => task.contractRefs.map(ref => ref.contractKey)));
-  function canReadMessage(message: SwarmMessage) {
+  const canReadMessage = (message: SwarmMessage) => {
     if (root || message.authorAgentId === viewerAgentId) return true;
-    if (message.toAgentIds.length) return message.toAgentIds.includes(viewerAgentId);
+    if (message.toAgentIds.length) return addressedTo(context.board, message, viewer);
     // Historical role-only messages have no evidence identifying earlier recipients.
     if (message.toRoleIds.length || message.toTaskIds.length || message.toTaskId) return false;
     return !!((message.taskId && tasks.has(message.taskId)) ||
       (message.kind === "contract" && message.contractKey && contracts.has(message.contractKey)));
-  }
+  };
   return { root, tasks, contracts, canReadMessage };
 }
 
@@ -92,7 +206,8 @@ export function projectVisibleSwarmMessages(
   if (!view) return [];
   // A public dashboard must still recognize and reject a summary synthesized from a private body.
   const sanitize = audience === "board" ? sanitizeSwarmReadableMessage : sanitizeSwarmPublicSummary;
-  return context.board.messages.filter(view.canReadMessage).map(({ operationId, fingerprint, ...message }) => ({
+  return context.board.messages.filter(view.canReadMessage).map(({ operationId, fingerprint, recipientBindings,
+    ...message }: AddressedMessage) => ({
     ...message,
     toAgentIds: view.root || message.authorAgentId === viewerAgentId ? [...message.toAgentIds] :
       message.toAgentIds.filter(id => id === viewerAgentId),
@@ -127,6 +242,7 @@ export interface SwarmPostTarget {
 }
 
 type WakeTrigger =
+  | { action: "assignment"; workerId: string; workerEpoch: number; claimId?: string }
   | (SwarmPostTarget & {
     action: "post"; messageKind: SwarmMessageKind; taskId?: string; summary?: string; body?: string;
     contractKey?: string; contractVersion?: number; breaking?: boolean; messageId?: string;
@@ -155,7 +271,13 @@ export type SwarmWakeInput = SwarmEndedInput & WakeTrigger & {
   lateProposal?: boolean;
 };
 
+export type SwarmWakeChannel = "assignment" | "peer" | "critical";
+
 export interface SwarmWakeRoute {
+  channel: SwarmWakeChannel;
+  claimId?: string;
+  slotAttempt?: number;
+  workerEpoch?: number;
   targetAgentId: string;
   targetRoleId: string;
   deliveryKey: string;
@@ -169,9 +291,10 @@ export interface SwarmWakeRoute {
 
 // Check the switch after verifying the sender and parent binding. Legacy intents carry no exemption.
 export function isSwarmWakeEnabled(
-  peerWakeEnabled: boolean, wakeReason: SwarmWakeReason, peerWakeRequired?: boolean,
+  peerWakeEnabled: boolean, wakeReason: SwarmWakeReason, peerWakeRequired?: boolean, channel?: SwarmWakeChannel,
 ) {
-  return peerWakeEnabled || (wakeReason === "blocker" && peerWakeRequired === false);
+  return peerWakeEnabled || (peerWakeRequired === false &&
+    (wakeReason === "blocker" || (wakeReason === "dependency" && channel === "assignment")));
 }
 
 export interface SwarmEndedAlert extends SwarmWakeRoute {
@@ -195,6 +318,7 @@ export type SwarmWakeResult =
     routes: SwarmWakeRoute[];
     /** Only explicit addressees are frozen into the board message. */
     toAgentIds: string[];
+    recipientBindings?: SwarmRecipientBinding[];
     cancelAttempt?: { taskId: string; attempt: number };
     cancelAgentId?: string;
     pause?: { agentId: string; reason: "user_canceled" | "turn_failed" };
@@ -202,18 +326,21 @@ export type SwarmWakeResult =
   };
 
 function actionable(task: SwarmTask) {
-  return task.status !== "failed" && task.status !== "done" && !task.awaitingRedispatch;
+  return task.status !== "failed" && task.status !== "done" && !task.awaitingRedispatch && !task.cancelRequested && !task.dropped;
 }
 
-function recipientKey(member: SwarmRunMember) {
+export function swarmMemberDeliveryKey(member: SwarmRoutingMember) {
   const { runId, generation, agentId, rootCommanderId } = member;
   if (member.roleKind === "commander") return swarmDeliveryKey({ runId, generation, rootCommanderId });
-  // isSwarmRunMember has matched all three fields against a bound ticket.
+  // A resident may keep the same host agent and dispatch across several claims.
+  if (member.workerId && member.workerEpoch) {
+    return swarmDeliveryKey({ runId, generation, agentId, dispatchId: member.claimId ?? member.workerId, attempt: member.workerEpoch });
+  }
   return swarmDeliveryKey({ runId, generation, agentId, dispatchId: member.dispatchId!, attempt: member.attempt! });
 }
 
 function explicitRecipients(
-  input: Extract<SwarmWakeInput, { action: "post" }>, actor: SwarmRunMember, members: SwarmRunMember[],
+  input: Extract<SwarmWakeInput, { action: "post" }>, actor: SwarmRunMember, members: SwarmRoutingMember[],
   committed?: SwarmMessage,
 ) {
   const { toAgentId, toTaskId, toRoleId, messageKind } = input;
@@ -225,7 +352,7 @@ function explicitRecipients(
   }
   if (!count) return [];
   // Revalidate only the frozen recipients left after mention deduplication.
-  const eligible = committed ? members.filter(member => committed.toAgentIds.includes(member.agentId)) : members;
+  const eligible = committed ? members.filter(member => addressedTo(input.board, committed, member)) : members;
   const targets = eligible.filter(member => member.agentId !== actor.agentId && (
     member.agentId === toAgentId || (toTaskId !== undefined && member.taskId === toTaskId) || member.roleId === toRoleId
   ));
@@ -240,18 +367,33 @@ function settledSiblings(board: SwarmBoard, task: SwarmTask, members: ReadonlyMa
     !item.dropped && actionable(item) && members.has(item.taskId));
 }
 
+/** Count the exiting seat only if it can be filled again. A held write must be reconciled first. */
+export function requiresSwarmParentAlert(board: SwarmBoard, task: SwarmTask, claim: SwarmClaim) {
+  if (!task.slots || task.blocker === "INSUFFICIENT_PARTICIPANTS" || claim.writePaths.length ||
+      board.fileClaims?.some(file => file.taskId === task.taskId && file.ownerAgentId === claim.agentId &&
+        (!file.claimId || file.claimId === claim.claimId))) return true;
+  const required = task.settlement === "all" ? task.slots.length : task.quorum ?? 1;
+  const possible = task.slots.filter(slot => !slot.claimId ||
+    (slot.claimId === claim.claimId ? slot.retries < MAX_SWARM_SLOT_AUTO_RETRIES :
+      board.claims?.some(other => other.claimId === slot.claimId && isActiveSwarmClaim(other)))).length;
+  return currentSwarmSubmissions(task).length + possible < required;
+}
+
 // Capture the bound ledger before releasing tickets. The host may have removed the
 // exiting member already, so use the live directory only for recipients and siblings.
 export function computeSwarmEndedAlerts(input: SwarmEndedInput): SwarmEndedAlert[] {
   const { board, actorAgentId, reservations } = input;
   if (!input.swarmActive || board.status !== "active" || actorAgentId === board.rootCommanderId) return [];
-  const members = directory(input);
+  const members = swarmRoutingDirectory(input);
   const tasks = new Map(board.tasks.map(task => [task.taskId, task]));
   const remaining = [...members.values()].filter(member => member.agentId !== actorAgentId && member.status !== "error");
   const byTask = new Map(remaining.map(member => [member.taskId, member]));
   const root = remaining.find(member => member.agentId === board.rootCommanderId);
   const alerts: SwarmEndedAlert[] = [];
-  for (const ticket of reservations) {
+  const resident = swarmClaimTicket(input, board.claims?.find(item => item.agentId === actorAgentId));
+  const tickets = resident && !reservations.some(t => t.boundAgentId === actorAgentId && t.status === "bound")
+    ? [...reservations, resident] : reservations;
+  for (const ticket of tickets) {
     const { taskId, dispatchId, deliveryOwner, parentAgentId } = ticket;
     if (ticket.status !== "bound" || ticket.boundAgentId !== actorAgentId ||
         ticket.rootCommanderId !== board.rootCommanderId || ticket.runId !== board.runId ||
@@ -259,8 +401,10 @@ export function computeSwarmEndedAlerts(input: SwarmEndedInput): SwarmEndedAlert
     const peerWakeRequired = deliveryOwner !== "doorbell";
     if (!isSwarmWakeEnabled(input.peerWakeEnabled, "blocker", peerWakeRequired)) continue;
     const task = tasks.get(taskId);
-    if (!task || task.dropped || task.awaitingRedispatch || task.attempt !== (ticket.taskAttempt ?? 1) ||
-        task.roleId !== ticket.roleId || task.returnedBy === actorAgentId ||
+    const claim = board.claims?.find(item => item.taskId === taskId && item.agentId === actorAgentId);
+    if (!task || task.dropped || task.cancelRequested || task.awaitingRedispatch || task.attempt !== (ticket.taskAttempt ?? 1) ||
+        (claim?.roleId ?? task.roleId) !== ticket.roleId || task.returnedBy === actorAgentId ||
+        (task.claimMode && (!claim || claim.taskAttempt !== task.attempt || !requiresSwarmParentAlert(board, task, claim))) ||
         (task.ownerAgentId && task.ownerAgentId !== actorAgentId)) continue;
     const parentTask = task.parentTaskId ? tasks.get(task.parentTaskId) : undefined;
     if (task.parentTaskId) {
@@ -275,12 +419,13 @@ export function computeSwarmEndedAlerts(input: SwarmEndedInput): SwarmEndedAlert
     if (!target || input.pausedAgentIds?.has(target.agentId)) continue;
     const kind = children.length ? "lead_exited_with_children" : "agent_exited_unsubmitted";
     alerts.push({
-      kind, sourceAgentId: actorAgentId, taskId, attempt: task.attempt, roleId: task.roleId, dispatchId, deliveryOwner,
-      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: recipientKey(target),
+      channel: "critical", kind, sourceAgentId: actorAgentId, taskId, attempt: task.attempt, roleId: ticket.roleId, dispatchId, deliveryOwner,
+      ...(claim && { claimId: claim.claimId, slotAttempt: claim.slotAttempt, workerEpoch: claim.workerEpoch }),
+      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: swarmMemberDeliveryKey(target),
       ...(target.agentId !== parentAgentId && { escalatedToRoot: true }),
       ...(children.length > 0 && actionable(task) && { coalescedKinds: ["agent_exited_unsubmitted"] }),
       wakeReason: "blocker", summary: kind.toUpperCase(), peerWakeRequired,
-      deduplicationKey: JSON.stringify([kind, taskId, task.attempt, dispatchId]),
+      deduplicationKey: JSON.stringify([kind, taskId, task.attempt, dispatchId, ...(claim ? [claim.claimId, claim.slotAttempt] : [])]),
       settledSiblings: settledSiblings(board, task, byTask), activeChildTaskIds: children,
     });
   }
@@ -298,12 +443,13 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   if (previousBoard && !matchesSwarmRunScope(board, previousBoard)) return unauthorized;
   if (input.action === "close" || input.action === "archive" || input.action === "agent.ended") {
     // The host may have already removed the live row by the time the close hook runs.
-    const known = actorAgentId === board.rootCommanderId || reservations.some(ticket =>
+    const known = actorAgentId === board.rootCommanderId ||
+      !!swarmClaimTicket(input, board.claims?.find(item => item.agentId === actorAgentId)) || reservations.some(ticket =>
       ticket.rootCommanderId === board.rootCommanderId && ticket.runId === board.runId &&
       ticket.generation === board.generation && ticket.boundAgentId === actorAgentId);
     return known ? { ...result, cancelAgentId: actorAgentId, routes: computeSwarmEndedAlerts(input) } : unauthorized;
   }
-  const byId = directory(input);
+  const byId = swarmRoutingDirectory(input);
   const actor = byId.get(actorAgentId);
   if (!actor) return unauthorized;
   if (actor.status === "error" && input.action !== "turn.after") return unauthorized;
@@ -312,7 +458,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
   const previous = previousBoard?.tasks.find(item => item.taskId === task?.taskId);
   if (input.action === "send_back") {
     if (!task || !previous || !manages(actor, task)) return unauthorized;
-    if (task.attempt !== previous.attempt + 1 || !task.awaitingRedispatch) return result;
+    if (task.attempt !== previous.attempt + 1 || (!task.awaitingRedispatch && !task.claimMode)) return result;
     result.cancelAttempt = { taskId: task.taskId, attempt: previous.attempt };
   }
   if (input.action === "turn.after") {
@@ -322,16 +468,32 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
     }
   }
   if (!input.swarmActive || board.status !== "active") return result;
+  if (input.action === "assignment") {
+    const target = [...byId.values()].find(member => member.workerId === input.workerId &&
+      member.workerEpoch === input.workerEpoch && member.claimId === input.claimId);
+    if (!target || target.parentAgentId !== actorAgentId || target.status === "error" ||
+        !input.workerPool?.workers.some(worker => worker.agentId === target.agentId && worker.workerId === input.workerId) ||
+        (actor.roleKind !== "commander" && actor.roleKind !== "lead")) return unauthorized;
+    if (!input.pausedAgentIds?.has(target.agentId)) result.routes.push({
+      channel: "assignment", targetAgentId: target.agentId, targetRoleId: target.roleId,
+      deliveryKey: swarmMemberDeliveryKey(target), wakeReason: "dependency", peerWakeRequired: false,
+      workerEpoch: target.workerEpoch, claimId: target.claimId, slotAttempt: target.slotAttempt,
+      taskId: target.taskId, attempt: target.attempt,
+    });
+    return result;
+  }
   const recipients = [...byId.values()].filter(member => {
     if (member.status === "error") return false;
     if (member.roleKind === "commander") return true;
-    return actionable(tasks.get(member.taskId!)!) && byId.has(member.parentAgentId!);
+    return !!member.taskId && actionable(tasks.get(member.taskId)!) && byId.has(member.parentAgentId!);
   });
   const byTask = new Map(recipients.map(member => [member.taskId, member]));
   const sent = new Set<string>();
-  const owner = reservations.find(ticket => ticket.dispatchId === actor.dispatchId)?.deliveryOwner;
+  const owner = reservations.find(ticket => ticket.dispatchId === actor.dispatchId)?.deliveryOwner ??
+    (actor.claimId ? "doorbell" : undefined);
+  const seat = actor.claimId ? [actor.claimId, actor.slotAttempt] : [];
   function notify(
-    target: SwarmRunMember | undefined, wakeReason: SwarmWakeReason, source?: SwarmTask,
+    target: SwarmRoutingMember | undefined, wakeReason: SwarmWakeReason, source?: SwarmTask,
     summary?: string, deduplicationKey?: string, peerWakeRequired = true,
   ) {
     if (!target || target.status === "error" || target.agentId === actorAgentId || sent.has(target.agentId) ||
@@ -339,11 +501,18 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
     if (!isSwarmWakeEnabled(input.peerWakeEnabled, wakeReason, peerWakeRequired)) return;
     sent.add(target.agentId);
     result.routes.push({
-      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: recipientKey(target), wakeReason, peerWakeRequired,
+      channel: peerWakeRequired ? "peer" : "critical",
+      targetAgentId: target.agentId, targetRoleId: target.roleId, deliveryKey: swarmMemberDeliveryKey(target), wakeReason, peerWakeRequired,
+      ...(target.claimId && { claimId: target.claimId, slotAttempt: target.slotAttempt, workerEpoch: target.workerEpoch }),
       ...(source && { taskId: source.taskId, attempt: source.attempt }),
       ...(summary && { summary: sanitizeSwarmPublicSummary(summary) }),
       ...(deduplicationKey && { deduplicationKey }),
     });
+  }
+  function notifyTask(taskId: string, reason: SwarmWakeReason, source?: SwarmTask, summary?: string, once?: string) {
+    for (const member of recipients) {
+      if (member.taskId === taskId) notify(member, reason, source, summary, once);
+    }
   }
   function parentAlert(source: SwarmTask, summary?: string, deduplicationKey?: string) {
     const parent = recipients.find(member => member.agentId === actor?.parentAgentId &&
@@ -352,12 +521,13 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
       summary ?? source.blocker ?? undefined, deduplicationKey, owner !== "doorbell");
   }
   function failureAlert(source: SwarmTask) {
-    parentAlert(source, "TASK_FAILED", JSON.stringify(["failed", source.taskId, source.attempt]));
+    parentAlert(source, "TASK_FAILED", JSON.stringify(["failed", source.taskId, source.attempt, ...seat]));
   }
 
   if (input.action === "post") {
     if (input.taskId && !task) return unauthorized;
-    if (actor.roleKind !== "commander" && (!task || (task.ownerAgentId !== actorAgentId && !manages(actor, task)))) {
+    if (actor.roleKind !== "commander" && (!task || (task.ownerAgentId !== actorAgentId &&
+        !(actor.claimId && task.taskId === actor.taskId) && !manages(actor, task)))) {
       return unauthorized;
     }
     const message = input.messageId ? board.messages.find(item => item.messageId === input.messageId) : undefined;
@@ -368,6 +538,9 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
     const addressed = explicitRecipients(input, actor, recipients, message);
     if (typeof addressed === "string") return { ok: false, code: addressed };
     result.toAgentIds = addressed.map(target => target.agentId);
+    const bindings = addressed.flatMap(({ agentId, taskId, attempt, claimId, slotAttempt, workerEpoch }) =>
+      taskId && attempt ? [{ agentId, taskId, attempt, ...(claimId && { claimId, slotAttempt, workerEpoch }) }] : []);
+    if (bindings.length) result.recipientBindings = bindings;
     const summary = message?.summary ?? input.summary ?? input.body;
     if (input.messageKind === "contract") {
       const key = message?.contractKey ?? input.contractKey;
@@ -383,7 +556,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
       const note = breaking ? "破坏性变更待审，暂勿执行新版本" : "契约待审";
       const once = JSON.stringify(["contract", key, version]);
       for (const item of board.tasks) {
-        if (item.contractRefs.some(ref => ref.contractKey === key)) notify(byTask.get(item.taskId), "contract", task, note, once);
+        if (item.contractRefs.some(ref => ref.contractKey === key)) notifyTask(item.taskId, "contract", task, note, once);
       }
       if (breaking) notify(byId.get(board.rootCommanderId), "contract", task, note, once);
       return result;
@@ -404,17 +577,17 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
       if (input.outcome === "failed") failureAlert(task);
       else {
         const code = input.outcome === "canceled" ? "TURN_CANCELED" : "TURN_ERROR_OUTPUT";
-        parentAlert(task, code, JSON.stringify([code, task.taskId, task.attempt, input.turnId ?? null]));
+        parentAlert(task, code, JSON.stringify([code, task.taskId, task.attempt, ...seat, input.turnId ?? null]));
       }
     }
     return result;
   }
   if (input.action === "send_back" && task) {
-    if (task.parentTaskId) notify(byTask.get(task.parentTaskId), "blocker", task, "任务已退回，等待重新派发");
+    if (task.parentTaskId) notifyTask(task.parentTaskId, "blocker", task, "任务已退回，等待重新派发");
     return result;
   }
   if (input.action === "update") {
-    if (!task || !previous || task.taskId !== actor.taskId || task.ownerAgentId !== actorAgentId) return unauthorized;
+    if (!task || !previous || task.taskId !== actor.taskId || (!actor.claimId && task.ownerAgentId !== actorAgentId)) return unauthorized;
     if (previous.attempt !== task.attempt || previous.status === task.status) return result;
     if (task.status === "failed") failureAlert(task);
     if (task.status === "blocked") parentAlert(task);
@@ -424,7 +597,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
       const prior = input.previousBoard.tasks.find(item => item.taskId === candidate.taskId);
       if (prior?.attempt === candidate.attempt && isSwarmTaskReady(board, candidate.taskId) &&
           !isSwarmTaskReady(input.previousBoard, candidate.taskId)) {
-        notify(byTask.get(candidate.taskId), "dependency", candidate);
+        notifyTask(candidate.taskId, "dependency", candidate);
       }
     }
     if (owner === "doorbell" && settledSiblings(board, task, byTask)) {
@@ -445,7 +618,7 @@ export function computeSwarmWakeRoutes(input: SwarmWakeInput): SwarmWakeResult {
         (item.status === "claimed" || item.status === "in_progress");
       const review = !before.needsContractReview && item.needsContractReview;
       if (ready || resumed || review) {
-        notify(byTask.get(item.taskId), input.resolution === "accept_contract" ? "contract" : "dependency", item,
+        notifyTask(item.taskId, input.resolution === "accept_contract" ? "contract" : "dependency", item,
           review ? "契约变更需复核，暂勿执行" : undefined);
       }
     }

@@ -3,23 +3,36 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  SWARM_EVENT_KINDS,
+  SwarmEventSchema,
+} from "../../shared/swarm-events.ts";
 import type {
   SwarmDashboardMessageRoute,
   SwarmEvent,
+  SwarmPoolWorkerSummary,
+  SwarmTaskParticipantSummary,
   WorkspaceSwarmBoardSummary,
+  WorkspaceSwarmFileClaimSummary,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
 import {
+  buildBoardActivityNotes,
+  buildBoardFileOccupancy,
   buildBoardMessageIndex,
   buildBoardMessagePresentation,
+  buildBoardTaskCounts,
   DEFAULT_BOARD_MESSAGE_FILTER,
+  filterBoardActivity,
+  filterBoardFileOccupancy,
   filterBoardMessages,
   formatLocalTimeHHMM,
   hasActiveBoardMessageFilter,
   isLegacySwarmAnnouncementMessage,
   isSwarmBoardDefensivePrivateMessage,
   isSwarmBoardPrivatePlaceholder,
+  listBoardCollaborators,
   normalizeBoardSearchText,
   parseBoardMessageRevision,
   resolveBoardJump,
@@ -1313,5 +1326,435 @@ describe("swarm-board-model (v0.20.0 Wave 2A)", () => {
       /\b(?:window\.|document\.|globalThis\.window|globalThis\.document|setInterval\s*\(|setTimeout\s*\()/,
     );
     assert.doesNotMatch(source, /\bnew\s+RegExp\s*\(/);
+  });
+});
+
+function makeSeat(
+  overrides: Partial<SwarmTaskParticipantSummary> & { readonly agentId: string },
+): SwarmTaskParticipantSummary {
+  return {
+    claimId: `claim-${overrides.agentId}`,
+    workerId: `worker-${overrides.agentId}`,
+    roleId: "backend",
+    status: "in_progress",
+    updatedAtMs: 100,
+    ...overrides,
+  };
+}
+
+function makeFileClaim(
+  overrides: Partial<WorkspaceSwarmFileClaimSummary> = {},
+): WorkspaceSwarmFileClaimSummary {
+  return {
+    path: "src/api.ts",
+    taskId: "api",
+    ownerAgentId: "agent-a",
+    ownerRoleId: "backend",
+    isolation: "inherit",
+    workspaceId: "ws-main",
+    claimedAtMs: 100,
+    ...overrides,
+  };
+}
+
+function makeWorker(
+  overrides: Partial<SwarmPoolWorkerSummary> & { readonly workerId: string },
+): SwarmPoolWorkerSummary {
+  return {
+    agentId: null,
+    roleId: "backend",
+    provider: "codex",
+    workspaceId: "ws-main",
+    state: "idle",
+    currentClaimId: null,
+    currentTaskId: null,
+    completedCount: 0,
+    lastActiveAtMs: 100,
+    idleSinceMs: null,
+    retireRequested: false,
+    ...overrides,
+  };
+}
+
+/** Parsed with the shared schema, so a fixture cannot drift from what the server sends. */
+function makeEvent(
+  overrides: Partial<SwarmEvent> & Pick<SwarmEvent, "seq" | "kind">,
+): SwarmEvent {
+  return SwarmEventSchema.parse({ revision: 10, atMs: 100, ...overrides });
+}
+
+describe("swarm-board-model: collaborators, files, and counts (v0.22.0)", () => {
+  const messages = [
+    makeMessage({ messageId: "message-1", fromAgentId: "agent-a", toAgentId: "agent-b" }),
+    makeMessage({ messageId: "message-2", fromAgentId: "agent-c" }),
+    makeMessage({ messageId: "message-3", fromAgentId: "agent-d" }),
+  ];
+
+  it("filters messages by several participants at once", () => {
+    const index = buildBoardMessageIndex(messages);
+    const idsFor = (filter: Parameters<typeof filterBoardMessages>[1]) =>
+      filterBoardMessages(index, filter).items.map((entry) => entry.messageId);
+
+    assert.deepEqual(idsFor({ participantAgentIds: ["agent-b", "agent-c"] }), [
+      "message-1",
+      "message-2",
+    ]);
+    assert.deepEqual(
+      idsFor({ participantAgentIds: ["agent-b", "agent-c"], participantAgentId: "agent-a" }),
+      ["message-1"],
+    );
+    assert.deepEqual(idsFor({ participantAgentIds: ["agent-z"] }), []);
+    assert.equal(hasActiveBoardMessageFilter({ participantAgentIds: ["agent-b"] }), true);
+
+    // Nothing selected, or a filter saved before the field existed.
+    for (const filter of [{ participantAgentIds: [] }, { participantAgentIds: null }, {}]) {
+      assert.equal(hasActiveBoardMessageFilter(filter), false);
+      assert.equal(filterBoardMessages(index, filter).hasActiveFilter, false);
+      assert.equal(idsFor(filter).length, messages.length);
+    }
+    assert.equal(hasActiveBoardMessageFilter(DEFAULT_BOARD_MESSAGE_FILTER), false);
+  });
+
+  it("clears the participant selection on a jump only when it hides the target", () => {
+    const index = buildBoardMessageIndex(messages);
+    const filter = { participantAgentIds: ["agent-b", "agent-c"], taskId: "api" };
+
+    const hidden = resolveBoardJump({ kind: "message", revision: 3 }, filter, index);
+    assert.equal(hidden.status, "unfiltered");
+    assert.deepEqual(hidden.clearedFilterKeys, ["participantAgentIds"]);
+    assert.equal(hidden.nextFilter.participantAgentIds, null);
+    assert.equal(hidden.nextFilter.taskId, "api");
+    assert.deepEqual(hidden.previousFilter?.participantAgentIds, filter.participantAgentIds);
+
+    const visible = resolveBoardJump({ kind: "message", revision: 2 }, filter, index);
+    assert.equal(visible.status, "visible");
+    assert.deepEqual(visible.nextFilter.participantAgentIds, filter.participantAgentIds);
+  });
+
+  it("offers everyone with a seat in a collaborative task as a filter option", () => {
+    const tasks = [
+      makeTask({
+        taskId: "review",
+        claimMode: "collaborative",
+        participants: [
+          makeSeat({ agentId: "agent-f", roleId: "frontend" }),
+          makeSeat({ agentId: "agent-b", status: "submitted" }),
+        ],
+      }),
+      makeTask({
+        taskId: "design",
+        claimMode: "collaborative",
+        participants: [makeSeat({ agentId: "agent-b", claimId: "claim-b2" })],
+      }),
+      makeTask({
+        taskId: "solo",
+        claimMode: "exclusive",
+        participants: [makeSeat({ agentId: "agent-s" })],
+      }),
+      makeTask({ taskId: "legacy" }),
+    ];
+    const collaborators = listBoardCollaborators(tasks, new Map([["agent-f", "Mina"]]));
+    assert.deepEqual(
+      collaborators.map(({ agentId, roleId, fullLabel, taskIds }) => ({
+        agentId,
+        roleId,
+        fullLabel,
+        taskIds,
+      })),
+      [
+        {
+          agentId: "agent-b",
+          roleId: "backend",
+          fullLabel: "backend · agent-b",
+          taskIds: ["review", "design"],
+        },
+        { agentId: "agent-f", roleId: "frontend", fullLabel: "Mina", taskIds: ["review"] },
+      ],
+    );
+    assert.deepEqual(listBoardCollaborators([makeTask({ taskId: "legacy" })]), []);
+    assert.deepEqual(listBoardCollaborators(undefined), []);
+  });
+
+  it("groups held files by claim, workspace, and path", () => {
+    const pooled = makeFileClaim({ claimId: "c1", slotAttempt: 1 });
+    const rows = buildBoardFileOccupancy(
+      [
+        pooled,
+        { ...pooled, claimedAtMs: 300, slotAttempt: 2 },
+        { ...pooled, claimedAtMs: 200 },
+        { ...pooled, workspaceId: "ws-tree", isolation: "worktree" },
+        { ...pooled, claimId: "c2", ownerAgentId: "agent-b" },
+        { ...pooled, path: "src/web.ts" },
+      ],
+      new Map([["agent-a", "Avery"]]),
+    );
+    assert.deepEqual(
+      rows.map((row) => [
+        row.claimId,
+        row.workspaceId,
+        row.path,
+        row.claimedAtMs,
+        row.slotAttempt,
+        row.holder.fullLabel,
+      ]),
+      [
+        ["c1", "ws-main", "src/api.ts", 300, 2, "Avery"],
+        ["c1", "ws-tree", "src/api.ts", 100, 1, "Avery"],
+        ["c2", "ws-main", "src/api.ts", 100, 1, "backend · agent-b"],
+        ["c1", "ws-main", "src/web.ts", 100, 1, "Avery"],
+      ],
+    );
+    assert.equal(new Set(rows.map((row) => row.key)).size, rows.length);
+
+    assert.deepEqual(filterBoardFileOccupancy(rows, ["agent-b"]), [rows[2]]);
+    assert.deepEqual(filterBoardFileOccupancy(rows, []), rows);
+    assert.deepEqual(buildBoardFileOccupancy(undefined), []);
+  });
+
+  it("keeps file claims without a claim ID apart by task and owner", () => {
+    const claims = [
+      makeFileClaim(),
+      makeFileClaim({ taskId: "web" }),
+      makeFileClaim({ ownerAgentId: "agent-b" }),
+      makeFileClaim({ workspaceId: null }),
+    ];
+    const rows = buildBoardFileOccupancy(claims);
+    assert.equal(new Set(rows.map((row) => row.key)).size, claims.length);
+    assert.deepEqual(
+      rows.map(({ key: _key, holder: _holder, ...claim }) => claim),
+      claims,
+    );
+  });
+
+  it("never mixes held files with seats", () => {
+    const review = makeTask({
+      taskId: "review",
+      claimMode: "collaborative",
+      claimCount: 5,
+      participantCount: 3,
+      submittedCount: 1,
+    });
+    assert.deepEqual(buildBoardTaskCounts(review), {
+      claimCount: 5,
+      participantCount: 3,
+      submittedCount: 1,
+    });
+    assert.deepEqual(
+      buildBoardTaskCounts(
+        makeTask({
+          taskId: "review",
+          claimMode: "collaborative",
+          claimCount: 0,
+          participants: [
+            makeSeat({ agentId: "agent-a" }),
+            makeSeat({ agentId: "agent-b", status: "submitted" }),
+            makeSeat({ agentId: "agent-c", status: "revoked" }),
+          ],
+        }),
+        [makeFileClaim({ taskId: "review" })],
+      ),
+      { claimCount: 0, participantCount: 2, submittedCount: 1 },
+    );
+
+    // A single-worker task has no seats to count, even when the pool reports its worker.
+    const api = makeTask({ taskId: "api", claimMode: "exclusive", participantCount: 1 });
+    const claims = [makeFileClaim(), makeFileClaim({ path: "b.ts" }), makeFileClaim({ taskId: "web" })];
+    assert.deepEqual(buildBoardTaskCounts(api, claims), {
+      claimCount: 2,
+      participantCount: null,
+      submittedCount: null,
+    });
+    assert.deepEqual(buildBoardTaskCounts(makeTask({ taskId: "api" })), {
+      claimCount: null,
+      participantCount: null,
+      submittedCount: null,
+    });
+  });
+});
+
+describe("swarm-board-model: pool activity (v0.22.0)", () => {
+  const seat = (agentId: string, taskId: string, summary: string) => ({
+    kind: "participant_changed" as const,
+    taskId,
+    claimId: `${taskId}-${agentId}`,
+    workerId: `worker-${agentId}`,
+    ownerAgentId: agentId,
+    summary,
+  });
+  const parts = (fullLabel: string) => {
+    const [label, disambiguator = null] = fullLabel.split(" · ");
+    return { label, disambiguator, fullLabel };
+  };
+  const context = {
+    tasks: [
+      makeTask({ taskId: "idea", status: "pending", pendingReason: "waiting_approval" }),
+      makeTask({ taskId: "fix", status: "pending", pendingReason: "ready" }),
+    ],
+    workerSummaries: [
+      makeWorker({ workerId: "worker-agent-a", agentId: "agent-a" }),
+      makeWorker({ workerId: "worker-agent-b", agentId: "agent-b", roleId: "qa" }),
+      makeWorker({ workerId: "worker-new", state: "opening" }),
+    ],
+    agentDisplayMap: new Map([["agent-a", "Avery"]]),
+  };
+  const avery = parts("Avery");
+
+  it("tells tasks posted by pool workers from tasks anyone else created", () => {
+    const post = { kind: "task_created" as const, actorAgentId: "agent-b", actorRoleId: "qa" };
+    const notes = buildBoardActivityNotes(
+      [
+        makeEvent({ ...post, seq: 1, taskId: "fix" }),
+        makeEvent({ ...post, seq: 2, taskId: "idea" }),
+        makeEvent({ ...post, seq: 3, taskId: "plan", actorAgentId: "root", actorRoleId: "commander" }),
+        makeEvent({ ...post, seq: 4, taskId: "child", actorAgentId: "lead-1", actorRoleId: "lead" }),
+      ],
+      context,
+    );
+    const worker = parts("qa · agent-b");
+    assert.deepEqual([...notes], [
+      [1, { kind: "worker_post", worker, taskId: "fix", awaitingApproval: false }],
+      [2, { kind: "worker_post", worker, taskId: "idea", awaitingApproval: true }],
+    ]);
+  });
+
+  it("reads a submission and a new claim in one commit as a handoff", () => {
+    const events = [
+      makeEvent({ ...seat("agent-a", "api", "submitted"), seq: 1 }),
+      makeEvent({ ...seat("agent-b", "docs", "in_progress"), seq: 2 }),
+      makeEvent({ ...seat("agent-a", "web", "claimed"), seq: 3 }),
+    ];
+    const expected = [
+      [1, { kind: "claim", worker: avery, taskId: "api", status: "submitted" }],
+      [2, { kind: "claim", worker: parts("qa · agent-b"), taskId: "docs", status: "in_progress" }],
+      [3, { kind: "handoff", worker: avery, fromTaskId: "api", toTaskId: "web" }],
+    ];
+    assert.deepEqual([...buildBoardActivityNotes(events, context)], expected);
+    // The drawer lists the newest event first.
+    assert.deepEqual(
+      [...buildBoardActivityNotes([...events].reverse(), context)],
+      [...expected].reverse(),
+    );
+  });
+
+  it("does not read unrelated claims as a handoff", () => {
+    const claimed = (agentId: string) => ({ ...seat(agentId, "web", "claimed"), seq: 2 });
+    const cases: Record<string, readonly [Partial<SwarmEvent>, Partial<SwarmEvent>]> = {
+      "a later commit": [seat("agent-a", "api", "submitted"), { ...claimed("agent-a"), revision: 11 }],
+      "another worker": [seat("agent-a", "api", "submitted"), claimed("agent-b")],
+      "a revoked seat": [seat("agent-a", "api", "revoked"), claimed("agent-a")],
+      "the same task": [seat("agent-a", "web", "submitted"), claimed("agent-a")],
+    };
+    for (const [name, [first, second]] of Object.entries(cases)) {
+      const notes = buildBoardActivityNotes(
+        [
+          makeEvent({ kind: "participant_changed", seq: 1, ...first }),
+          makeEvent({ kind: "participant_changed", seq: 2, ...second }),
+        ],
+        context,
+      );
+      assert.deepEqual([...notes.values()].map((note) => note.kind), ["claim", "claim"], name);
+    }
+  });
+
+  it("names workers by agent, then by worker ID, and pool changes by who made them", () => {
+    const notes = buildBoardActivityNotes(
+      [
+        makeEvent({
+          kind: "worker_changed",
+          seq: 1,
+          workerId: "worker-agent-a",
+          ownerAgentId: "agent-a",
+          summary: "working",
+          taskId: "api",
+          attempt: 1,
+        }),
+        makeEvent({ kind: "worker_changed", seq: 2, workerId: "worker-new", summary: "opening" }),
+        // This worker is gone from the snapshot, so its earlier event names it.
+        makeEvent({
+          kind: "worker_changed",
+          seq: 3,
+          workerId: "worker-old",
+          ownerAgentId: "agent-old",
+          summary: "retired",
+        }),
+        makeEvent({ kind: "worker_changed", seq: 4, workerId: "worker-old", summary: "removed" }),
+        // The agent this worker ran before keeps its own name.
+        makeEvent({
+          kind: "worker_changed",
+          seq: 5,
+          workerId: "worker-agent-b",
+          ownerAgentId: "agent-b0",
+          summary: "unknown",
+        }),
+        makeEvent({
+          kind: "pool_changed",
+          seq: 6,
+          actorAgentId: "root",
+          actorRoleId: "commander",
+        }),
+        makeEvent({ kind: "pool_changed", seq: 7 }),
+      ],
+      context,
+    );
+    assert.deepEqual([...notes.values()], [
+      { kind: "worker_state", worker: avery, state: "working", taskId: "api" },
+      { kind: "worker_state", worker: parts("backend · worker-new"), state: "opening", taskId: null },
+      { kind: "worker_state", worker: parts("agent-old"), state: "retired", taskId: null },
+      { kind: "worker_state", worker: parts("agent-old"), state: "removed", taskId: null },
+      { kind: "worker_state", worker: parts("qa · agent-b0"), state: "unknown", taskId: null },
+      { kind: "pool", actor: parts("commander · root") },
+      { kind: "pool", actor: null },
+    ]);
+  });
+
+  it("adds no note to legacy events or to a status it does not know", () => {
+    const poolKinds = ["participant_changed", "worker_changed", "pool_changed"];
+    const legacy = SWARM_EVENT_KINDS.filter((kind) => !poolKinds.includes(kind)).map(
+      // Not every kind allows all of these fields, but the notes must not care.
+      (kind, index): SwarmEvent => ({
+        seq: index + 1,
+        revision: 10,
+        atMs: 100,
+        kind,
+        taskId: "api",
+        actorAgentId: "lead-1",
+        ownerAgentId: "agent-a",
+        summary: "submitted",
+      }),
+    );
+    assert.equal(buildBoardActivityNotes(legacy).size, 0);
+    assert.equal(buildBoardActivityNotes(legacy, context).size, 0);
+
+    for (const summary of ["[REDACTED]", "paused_by_policy", "constructor", undefined]) {
+      const unknown = [
+        makeEvent({ ...seat("agent-a", "api", "claimed"), seq: 1, summary }),
+        makeEvent({ kind: "worker_changed", seq: 2, workerId: "worker-agent-a", summary }),
+      ];
+      assert.equal(buildBoardActivityNotes(unknown, context).size, 0, String(summary));
+    }
+    assert.equal(buildBoardActivityNotes(undefined).size, 0);
+  });
+
+  it("filters activity by everyone an event involves", () => {
+    const events = [
+      makeEvent({ kind: "task_created", seq: 1, taskId: "api", actorAgentId: "agent-a" }),
+      makeEvent({ ...seat("agent-b", "api", "claimed"), seq: 2 }),
+      makeEvent({
+        kind: "review_rejected",
+        seq: 3,
+        taskId: "api",
+        attempt: 2,
+        actorAgentId: "root",
+        previousOwnerAgentId: "agent-a",
+      }),
+      makeEvent({ kind: "peer_wake", seq: 4, actorAgentId: "root", targetAgentId: "agent-a" }),
+      makeEvent({ kind: "pool_changed", seq: 5 }),
+    ];
+    const seqsFor = (ids: readonly string[] | null) =>
+      filterBoardActivity(events, ids).map((event) => event.seq);
+    assert.deepEqual(seqsFor(["agent-a"]), [1, 3, 4]);
+    assert.deepEqual(seqsFor(["agent-b", "agent-z"]), [2]);
+    assert.deepEqual(seqsFor([]), [1, 2, 3, 4, 5]);
+    assert.deepEqual(seqsFor(null), [1, 2, 3, 4, 5]);
   });
 });

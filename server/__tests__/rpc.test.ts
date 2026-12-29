@@ -12,6 +12,7 @@ import {
   archiveStaleSubagentsRpc, clearSessionOverridesRpc, getRosterCallDetailRpc, getWorkspaceTeamStateRpc, previewCommanderPromptRpc,
   reloadIdleSessionsRpc, WorkspaceTeamAgentSchema, getDesktopQaStatusRpc, refreshDesktopQaRpc, getProviderCatalogRpc,
   getSwarmBoardDetailRpc, getSwarmChangesRpc, getSwarmEventsRpc, swarmUpdatesSubscription, type SwarmUpdatesEvent,
+  getSwarmPoolDetailRpc, mutateSwarmPoolRpc, decideSwarmPoolRpc, SwarmDashboardProjectionV1Schema, SwarmPoolProjectionSchema,
   swarmDirectoryUpdatesSubscription, type SwarmDirectoryUpdatesEvent, workspaceBadgesSubscription,
   type WorkspaceSwarmFileClaimSummary, type ProviderCatalogEntry, type RosterCallDetailInput,
 } from "../../shared/contracts.ts";
@@ -260,12 +261,15 @@ test("agent panel prefers the session directory even with an explicit workspace 
 function registeredHandlers(getProtectedAgentIds?: () => ReadonlySet<string>,
     desktop?: Parameters<typeof registerTeamRpcs>[6], getSettings = settings.getSettings,
     catalogCache?: Parameters<typeof registerTeamRpcs>[3], swarmRuntime?: SwarmRuntimeService,
-    runtime?: Parameters<typeof registerTeamRpcs>[8]) {
+    runtime?: Parameters<typeof registerTeamRpcs>[8], serviceHost?: HostPaseoApi) {
   const handlers = new Map<string, (input: unknown, context: {
     paseo: HostPaseoApi; signal?: AbortSignal; push?: (event: SwarmUpdatesEvent) => Promise<void>;
+    account?: { id: string; service: boolean; permissions: string[] };
+    origin?: { agentId?: string; scheduleId?: string; sessionId?: string };
   }) => unknown>();
   type Contract = { name: string; input: { parse(value: unknown): unknown }; output?: { parse(value: unknown): unknown } };
   const server = {
+    paseo: serviceHost,
     handle(rpc: Contract, handler: NonNullable<ReturnType<typeof handlers.get>>) {
       if (swarmRuntime && rpc.output) {
         const output = rpc.output;
@@ -302,9 +306,10 @@ test("registered workspace and preview RPCs resolve live Swarm settings, draft p
   const { v019Mode, v019State, v019Preview } = frozenRpcDecodersV0191AndV0192();
   const workspace = async () => {
     const raw = await handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId, agentId }, { paseo });
-    const { swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion, ...legacy } = getWorkspaceTeamStateRpc.output.parse(raw);
+    const state = getWorkspaceTeamStateRpc.output.parse(raw);
+    const { swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion, poolProjectionVersion, ...legacy } = state;
     assert.deepEqual(v019State.parse(JSON.parse(JSON.stringify(raw))), JSON.parse(JSON.stringify(legacy)));
-    return { ...legacy, swarmEnforceDispatch, swarmDispatchStyle, dashboardVersion };
+    return state;
   };
   const preview = async (draft: unknown = {}) => {
     const raw = await handlers.get(previewCommanderPromptRpc.name)!(previewCommanderPromptRpc.input.parse(draft), { paseo });
@@ -1816,6 +1821,308 @@ async function swarmRpcFixture(t: TestContext) {
   } as unknown as HostPaseoApi;
   return { directory, values, runtime, store, root, rows, paseo };
 }
+
+const poolOwner = { id: "owner", service: false, permissions: ["daemon.manage"] };
+
+test("controlled pool RPCs use the host service for runtime work and publish pool snapshots and deltas", async t => {
+  const { values, runtime, root, paseo, store } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id, serverId: "local" };
+  const panel = { workspaceId: root.workspaceId, rootCommanderId: root.id, dashboardVersion: 1, poolProjectionVersion: 1 };
+  const scoped = Proxy.revocable(paseo, {});
+  const context = { paseo: scoped.proxy, account: poolOwner, origin: { sessionId: "ui" } };
+  const mutate = t.mock.method(runtime, "mutateSwarmPool");
+  const decide = t.mock.method(runtime, "decideSwarmPool");
+  const detail = t.mock.method(runtime, "getSwarmPoolDetail");
+  const observed = t.mock.method(runtime, "observePaseo");
+  const events: SwarmUpdatesEvent[] = [];
+  const stop = runtime.subscribeUpdates(scope, event => { events.push(event); });
+  t.after(stop);
+  const enqueue = { ...scope, action: "enqueue", operationId: "enqueue", expectedVersion: 0, pool: [],
+    tasks: [{ taskId: "work", roleId: "backend", title: "Review", goal: "Check implementation", priority: 8 }] };
+  const applied = mutateSwarmPoolRpc.output.parse(await handlers.get("team.swarm_pool_mutate")!(enqueue, context));
+  assert.partialDeepStrictEqual(applied, { ok: true, mode: "applied", enqueued: 1 });
+  assert.ok(events.some(event => event.rootCommanderId === root.id && event.revision === applied.revision));
+  const state = store.getState("local", root.id)!;
+  const run = { runId: state.board.runId, generation: state.board.generation };
+  const task = { ...scope, ...run, taskId: "work" };
+  const read = await handlers.get("team.swarm_pool_detail")!(task, context);
+  assert.partialDeepStrictEqual(read, { ok: true, claimMode: "exclusive", taskId: "work", participants: [] });
+  const stale = await handlers.get("team.swarm_pool_mutate")!({
+    ...task, action: "reprioritize", operationId: "stale", expectedVersion: 10, priority: 1,
+  }, context);
+  assert.deepEqual(stale, { ok: false, mode: "rejected", code: "VERSION_CONFLICT" });
+  const proposal = { ...state.board, revision: state.board.revision + 1,
+    tasks: state.board.tasks.map(row => ({ ...row, approvalState: "proposed" as const })) };
+  const saved = await store.withRootLock("local", root.id, () => store.saveState(state, { board: proposal }));
+  assert.ok(saved.ok);
+  const approved = await handlers.get("team.swarm_pool_decide")!({
+    ...task, operationId: "accept", expectedVersion: 1, decision: "approve_task",
+  }, { ...context, origin: { agentId: root.id } });
+  assert.partialDeepStrictEqual(approved, { ok: true, mode: "applied" });
+  const board = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!(panel, context));
+  const changes = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+    ...panel, ...run, afterSeq: 0,
+  }, context));
+  const poolOnly = { workspaceId: root.workspaceId, rootCommanderId: root.id, poolProjectionVersion: 1 };
+  const delta = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+    ...poolOnly, ...run, afterSeq: 0,
+  }, context));
+  assert.equal("dashboard" in delta, false);
+  assert.deepEqual(delta.queueSummary, changes.queueSummary);
+  const workspace = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: root.workspaceId, agentId: root.id,
+  }, context));
+  assert.equal(workspace.poolProjectionVersion, 1);
+  assert.equal(workspace.swarmBoard?.runId, run.runId);
+  assert.equal(Object.hasOwn(workspace.swarmBoard, "poolProjectionVersion"), false);
+  for (const snapshot of [board.board, changes, delta]) {
+    assert.equal(snapshot?.poolProjectionVersion, 1);
+    assert.equal(snapshot.poolVersion, applied.poolVersion);
+    assert.equal(snapshot.queueSummary?.waitingRoleCapacity, 1);
+    assert.partialDeepStrictEqual(snapshot.tasks[0], {
+      claimMode: "exclusive", priority: 8, pendingReason: "waiting_role_capacity", participantCount: 0, submittedCount: 0,
+    });
+  }
+  assert.equal(board.dashboard?.version, 1);
+  assert.equal(board.dashboard?.poolProjectionVersion, 1);
+  assert.deepEqual(changes.dashboard?.queueSummary, board.dashboard?.queueSummary);
+  scoped.revoke();
+  await runtime.flush();
+  for (const invocation of [...mutate.mock.calls, ...decide.mock.calls, ...detail.mock.calls]) {
+    assert.equal(invocation.arguments[0], paseo);
+    assert.equal(invocation.arguments[1]?.id, root.id);
+    assert.equal(invocation.arguments[1]?.identity?.kind, "root-commander");
+  }
+  assert.ok(observed.mock.calls.every(call => call.arguments[0] === paseo));
+  assert.ok([...runtime["views"].values()].every(view => view.paseo === paseo));
+});
+
+test("an active pool serves strict v0.21 pages and negotiated pool projections from the same run", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const context = { paseo, account: poolOwner };
+  const applied = await handlers.get(mutateSwarmPoolRpc.name)!({
+    ...scope, action: "enqueue", operationId: "joint", expectedVersion: 0, pool: [],
+    tasks: [{ taskId: "joint", roleId: "backend", title: "Review", goal: "Check implementation",
+      priority: 9, claimMode: "collaborative", settlement: "quorum", quorum: 2, maxParticipants: 3 }],
+  }, context);
+  assert.partialDeepStrictEqual(applied, { ok: true, mode: "applied" });
+
+  // The frozen pre-dashboard schemas pin the same strict board, claims, watchdog and events as v0.21.2.
+  const { v019State, v019Detail, v019Changes } = frozenRpcDecodersV0191AndV0192();
+  const dashboard = z.strictObject(SwarmDashboardProjectionV1Schema.shape).omit({
+    poolProjectionVersion: true, poolVersion: true, desiredByRole: true, workerSummaries: true,
+    queueSummary: true, coParticipationEdges: true,
+  });
+  const legacyChanges = v019Changes.extend({ dashboard: dashboard.optional() });
+  const state = await handlers.get(getWorkspaceTeamStateRpc.name)!({ workspaceId: root.workspaceId, agentId: root.id }, context);
+  assert.partialDeepStrictEqual(state, { dashboardVersion: 1, poolProjectionVersion: 1 });
+  const board = v019State.parse(state).swarmBoard;
+  assert.ok(board);
+  const cursor = { runId: board.runId, generation: board.generation };
+  for (const panel of [scope, { ...scope, dashboardVersion: 1 }]) {
+    const detail = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!(panel, context));
+    assert.deepEqual(v019Detail.parse(detail).board?.tasks, board.tasks);
+    if ("dashboardVersion" in panel) dashboard.parse(detail.dashboard);
+    else assert.equal(Object.hasOwn(detail, "dashboard"), false);
+    const changes = async (afterSeq: number) => legacyChanges.parse(await handlers.get(getSwarmChangesRpc.name)!({
+      ...panel, ...cursor, afterSeq,
+    }, context));
+    const page = await changes(0);
+    assert.equal(page.ok, true);
+    assert.deepEqual(page.tasks, board.tasks);
+    assert.equal(Object.hasOwn(page, "dashboard"), "dashboardVersion" in panel);
+    assert.deepEqual((await changes(page.eventSeq)).tasks, []);
+
+    const negotiated = { ...panel, poolProjectionVersion: 1 };
+    const full = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!(negotiated, context));
+    const delta = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+      ...negotiated, ...cursor, afterSeq: page.eventSeq,
+    }, context));
+    assert.deepEqual(delta.events, []);
+    for (const snapshot of [full.board, delta]) {
+      assert.ok(snapshot);
+      SwarmPoolProjectionSchema.parse(z.object(SwarmPoolProjectionSchema.shape).parse(snapshot));
+      assert.partialDeepStrictEqual(snapshot.tasks[0], {
+        priority: 9, claimMode: "collaborative", settlement: "quorum", quorum: 2, maxParticipants: 3,
+        participantCount: 0, submittedCount: 0, participants: [], pendingReason: "waiting_role_capacity",
+      });
+      assert.equal(snapshot.watchdog?.taskRisks?.[0].required, 2);
+    }
+    for (const projection of [full.dashboard, delta.dashboard]) {
+      if ("dashboardVersion" in panel) assert.equal(projection?.poolProjectionVersion, 1);
+      else assert.equal(projection, undefined);
+    }
+  }
+});
+
+test("team.swarm_events paginates v0.21.2 strict events and exposes pool rows only on negotiation", async t => {
+  const { values, runtime, root, paseo, store } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const context = { paseo, account: poolOwner };
+  const taskId = "review";
+  const created = await handlers.get(mutateSwarmPoolRpc.name)!({
+    ...scope, action: "enqueue", operationId: "new", expectedVersion: 0, pool: [],
+    tasks: [{ taskId, roleId: "backend", title: "Review", goal: "Verify files" }],
+  }, context);
+  assert.partialDeepStrictEqual(created, { ok: true, mode: "applied" });
+  const state = store.getState("local", root.id)!;
+  const start = state.journal!.seq;
+  const seat = { taskId, workerId: "worker", slotId: "slot", claimId: "claim" };
+  const saved = await store.withRootLock("local", root.id, () => store.saveState(state, {
+    context: { explicitEvents: [
+      { kind: "worker_changed", workerId: seat.workerId },
+      { kind: "file_claimed", path: "src/main.ts", ...seat },
+      { kind: "participant_changed", ownerAgentId: "member", ...seat },
+      { kind: "file_released", path: "src/main.ts", ...seat },
+      { kind: "pool_changed" },
+    ] },
+  }));
+  assert.ok(saved.ok);
+  const query = { ...scope, runId: state.board.runId, generation: state.board.generation, limit: 1 };
+  const handle = handlers.get("team.swarm_events")!;
+  const read = (input: object) => handle({ ...query, ...input }, context);
+  const { v0212Events } = frozenRpcDecodersV0191AndV0192();
+  const legacy = async (input: object) => v0212Events.parse(await read(input));
+  const full = getSwarmEventsRpc.output.parse(await read({ afterSeq: start, limit: 5, poolProjectionVersion: 1 }));
+  assert.deepEqual(full.events.map(event => event.kind),
+    ["worker_changed", "file_claimed", "participant_changed", "file_released", "pool_changed"]);
+  assert.partialDeepStrictEqual(full.events[1], seat);
+  assert.equal(v0212Events.safeParse(full).success, false);
+  assert.equal(v0212Events.safeParse({ ...full, events: [full.events[1]] }).success, false);
+  const first = await legacy({ afterSeq: start });
+  assert.deepEqual(first.events.map(event => event.kind), ["file_claimed"]);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextAfterSeq, start + 2);
+  const last = await legacy({ afterSeq: first.nextAfterSeq });
+  assert.deepEqual(last.events.map(event => event.kind), ["file_released"]);
+  assert.equal(last.hasMore, false);
+  assert.equal(last.nextAfterSeq, full.eventSeq);
+  const hidden = await legacy({ afterSeq: start + 4 });
+  assert.deepEqual(hidden.events, []);
+  assert.equal(hidden.nextAfterSeq, full.eventSeq);
+  assert.equal(hidden.hasMore, false);
+  const newest = await legacy({ beforeSeq: full.eventSeq + 1 });
+  assert.deepEqual(newest.events, last.events);
+  assert.equal(newest.hasMore, true);
+  assert.equal(newest.nextBeforeSeq, start + 4);
+  const older = await legacy({ beforeSeq: newest.nextBeforeSeq });
+  assert.deepEqual(older.events, first.events);
+  const single = await legacy({ beforeSeq: newest.nextBeforeSeq, kind: "file_claimed" });
+  assert.equal(single.nextBeforeSeq, null);
+  assert.equal(single.hasMore, false);
+  await assert.rejects(async () => read({ afterSeq: start, beforeSeq: full.eventSeq }));
+  await assert.rejects(async () => read({ poolProjectionVersion: 2 }));
+});
+
+test("host identity, local Root and workspace checks reject spoofed pool writes and out-of-scope reads", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const child = { ...root, id: "child", parentAgentId: root.id };
+  rows.push(child, { ...root, id: "second" });
+  const mutate = t.mock.method(runtime, "mutateSwarmPool");
+  const decide = t.mock.method(runtime, "decideSwarmPool");
+  const denied = { ok: false, mode: "rejected", code: "UNAUTHORIZED" };
+  const input = { ...scope, action: "scale_pool", operationId: "scale", expectedVersion: 0, pool: [{ roleId: "backend", count: 1 }] };
+  const owner = { paseo, account: poolOwner };
+  const write = handlers.get(mutateSwarmPoolRpc.name)!;
+  for (const caller of [
+    { paseo }, { ...owner, origin: { agentId: child.id } }, { ...owner, origin: { scheduleId: "job" } },
+    { paseo, account: { ...poolOwner, service: true } }, { paseo, account: { ...poolOwner, permissions: ["workspace.read"] } },
+  ]) assert.deepEqual(await write(input, caller), denied);
+  assert.deepEqual(await write({ ...input, serverId: "remote" }, owner), denied);
+  assert.deepEqual(await write({ ...input, workspaceId: "other" }, owner), denied);
+  assert.deepEqual(await write({ ...input, rootCommanderId: child.id }, owner), denied);
+  assert.deepEqual(await write({ ...input, rootCommanderId: "second" }, { ...owner, origin: { agentId: root.id } }), denied);
+  const legacy = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => legacy.services.dispose());
+  assert.deepEqual(await legacy.get(mutateSwarmPoolRpc.name)!(input, owner), denied);
+  assert.deepEqual(await handlers.get(decideSwarmPoolRpc.name)!({
+    ...scope, taskId: "work", expectedVersion: 1, operationId: "approve", decision: "approve_task",
+  }, { paseo }), denied);
+  assert.equal(mutate.mock.callCount() + decide.mock.callCount(), 0);
+  const read = handlers.get(getSwarmPoolDetailRpc.name)!;
+  assert.partialDeepStrictEqual(await read({ ...scope, taskId: "work", workspaceId: "other" }, { paseo }),
+    { ok: false, code: "UNAUTHORIZED", participants: [], participations: [] });
+  assert.partialDeepStrictEqual(await read({ ...scope, taskId: "work" }, { paseo }), { ok: false, code: "TASK_NOT_FOUND" });
+});
+
+test("a proposed pool write refreshes only the matching dashboard subscription", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime, undefined, paseo);
+  t.after(() => handlers.services.dispose());
+  rows.push({ ...root, id: "other" });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const events: SwarmDirectoryUpdatesEvent[] = [];
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  for (const rootCommanderId of [root.id, "other"]) {
+    await handlers.get(swarmDirectoryUpdatesSubscription.name)!({ ...scope, rootCommanderId }, {
+      paseo, signal: controller.signal, push: async event => { events.push(swarmDirectoryUpdatesSubscription.event.parse(event)); },
+    });
+  }
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(runtime, "mutateSwarmPool", async () => ({ ok: true, mode: "proposed" }));
+  const result = await handlers.get(mutateSwarmPoolRpc.name)!({
+    ...scope, action: "scale_pool", expectedVersion: 0, operationId: "scale", pool: [{ roleId: "backend", count: 1 }],
+  }, { paseo, account: poolOwner });
+  assert.deepEqual(result, { ok: true, mode: "proposed" });
+  t.mock.timers.tick(350);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events.filter(event => event.reason === "dirty").map(event => event.rootCommanderId), [root.id]);
+});
+
+test("workspace_state advertises pool v1 before a run and during a v0.21 run without projecting pool data", async t => {
+  const { values, runtime, root, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const context = { paseo };
+  const panel = { workspaceId: root.workspaceId, rootCommanderId: root.id, dashboardVersion: 1, poolProjectionVersion: 1 };
+  const workspace = async () => getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!({
+    workspaceId: root.workspaceId, agentId: root.id,
+  }, context));
+  const detail = async () => getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!(panel, context));
+  function assertNoPoolData(snapshot: object) {
+    for (const key of ["poolProjectionVersion", "poolVersion", "desiredByRole", "workerSummaries", "queueSummary", "coParticipationEdges"]) {
+      assert.equal(Object.hasOwn(snapshot, key), false, key);
+    }
+  }
+
+  const empty = await workspace();
+  assert.partialDeepStrictEqual(empty, { dashboardVersion: 1, poolProjectionVersion: 1 });
+  assert.equal(empty.swarmBoard, undefined);
+  const before = await detail();
+  assert.partialDeepStrictEqual(before, { ok: true, found: false, board: null, dashboard: { runId: null } });
+  assertNoPoolData(before.dashboard!);
+
+  const plan = await runtime.planDispatch(paseo, root, {
+    operationId: "legacy", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
+  });
+  if (!plan.ok) assert.fail(plan.code);
+  const live = await workspace();
+  assert.partialDeepStrictEqual(live, { dashboardVersion: 1, poolProjectionVersion: 1 });
+  assert.equal(live.swarmBoard?.runId, plan.runId);
+  const after = await detail();
+  assert.equal(after.board?.tasks[0].status, "pending");
+  const changes = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+    ...panel, runId: plan.runId, generation: plan.generation, afterSeq: after.board.eventSeq,
+  }, context));
+  assert.equal(changes.ok, true);
+  assert.deepEqual(changes.events, []);
+  assert.deepEqual(changes.tasks, []);
+  for (const snapshot of [live.swarmBoard, after.board, after.dashboard, changes, changes.dashboard]) {
+    assert.ok(snapshot);
+    assertNoPoolData(snapshot);
+  }
+});
 
 test("workspace_state skips empty Root preparation while V1 detail verifies absence without publishing a scan", async t => {
   const { values, runtime, root, paseo, store } = await swarmRpcFixture(t);
@@ -3921,6 +4228,8 @@ function frozenRpcDecodersV0191AndV0192() {
     changedSections: sections,
   });
   return {
+    // v0.21.2 shared/contracts.ts uses this same strict event schema and page envelope.
+    v0212Events: z.strictObject({ ...pageFields, evictedThroughSeq: swarmCount, nextBeforeSeq: positive.nullable() }),
     v019Mode: SwarmModeSummarySchema, v019State: workspaceTeamStateOutputSchema, v019Preview: previewCommanderPromptOutputSchema,
     v019Detail: swarmBoardDetailOutputSchema, v019Changes: swarmChangesOutputSchema,
   };

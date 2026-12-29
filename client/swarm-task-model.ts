@@ -1,8 +1,11 @@
 import type { PluginHostNavigationActions } from "@getpaseo/plugin/client";
 import type {
+  SwarmPendingReason,
+  SwarmTaskParticipantSummary,
   SwarmWaitingRef,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import type { SwarmTaskSettlement } from "../shared/swarm-mode.ts";
 
 export const SWARM_DASHBOARD_PANEL_ID = "swarm-dashboard";
 export const SWARM_TASK_HIGHLIGHT_DURATION_MS = 2_400;
@@ -230,6 +233,92 @@ export function classifySwarmTaskGroup(
   if (status === "pending") return "pending";
   if (status === "blocked") return "blocked";
   return "done";
+}
+
+const VISIBLE_PARTICIPANT_LIMIT = 3;
+
+export interface SwarmTaskPriorityBadge {
+  /** 0 to 9. The pool assigns higher values first, so P9 is the most urgent. */
+  readonly value: number;
+  readonly label: string;
+}
+
+export interface SwarmTaskCollaborationModel {
+  /** Every listed participant, with failed and revoked ones last. */
+  readonly participants: readonly SwarmTaskParticipantSummary[];
+  /** The first three of `participants`, for the avatar row. */
+  readonly visibleParticipants: readonly SwarmTaskParticipantSummary[];
+  /** The N in "+N", including participants the server counted but did not list. */
+  readonly overflowCount: number;
+  readonly participantCount: number;
+  readonly submittedCount: number;
+  readonly maxParticipants: number | null;
+  readonly settlement: SwarmTaskSettlement;
+  /** Submissions needed to settle the task or, under `review`, to start the review. */
+  readonly quorumTarget: number | null;
+}
+
+export interface SwarmTaskCardModel {
+  readonly group: SwarmTaskGroupKey;
+  /** Set only in the pending group. */
+  readonly pendingReason: SwarmPendingReason | null;
+  /** Set only in the pending group. */
+  readonly priorityBadge: SwarmTaskPriorityBadge | null;
+  /** Null for exclusive tasks, which keep the single-owner card. */
+  readonly collaboration: SwarmTaskCollaborationModel | null;
+}
+
+function hasLeftTask(participant: SwarmTaskParticipantSummary): boolean {
+  return participant.status === "failed" || participant.status === "revoked";
+}
+
+function buildCollaborationModel(
+  task: WorkspaceSwarmTaskSummary,
+): SwarmTaskCollaborationModel {
+  const listed = task.participants ?? [];
+  const current = listed.filter((participant) => !hasLeftTask(participant));
+  // A failed or revoked seat must not push a working participant into "+N".
+  const participants = [...current, ...listed.filter(hasLeftTask)];
+  const visibleParticipants = participants.slice(0, VISIBLE_PARTICIPANT_LIMIT);
+  const participantCount = task.participantCount ?? current.length;
+  const maxParticipants = task.maxParticipants ?? null;
+  const settlement = task.settlement ?? "all";
+
+  return {
+    participants,
+    visibleParticipants,
+    overflowCount:
+      Math.max(participants.length, participantCount) - visibleParticipants.length,
+    participantCount,
+    submittedCount:
+      task.submittedCount ??
+      current.filter((participant) => participant.status === "submitted").length,
+    maxParticipants,
+    settlement,
+    // Same rule the server settles by: everyone for `all`, otherwise the quorum or 1.
+    quorumTarget: settlement === "all" ? maxParticipants : (task.quorum ?? 1),
+  };
+}
+
+/**
+ * Pool and collaboration data for one task card. Tasks without pool fields
+ * (older servers, legacy exclusive tasks) get nulls and render as before.
+ */
+export function buildSwarmTaskCardModel(
+  task: WorkspaceSwarmTaskSummary,
+): SwarmTaskCardModel {
+  const group = classifySwarmTaskGroup(task.status);
+  const isPending = group === "pending";
+  return {
+    group,
+    pendingReason: isPending ? (task.pendingReason ?? null) : null,
+    priorityBadge:
+      isPending && task.priority !== undefined
+        ? { value: task.priority, label: `P${task.priority}` }
+        : null,
+    collaboration:
+      task.claimMode === "collaborative" ? buildCollaborationModel(task) : null,
+  };
 }
 
 export interface TaskJumpResolution {

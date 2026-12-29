@@ -6,7 +6,11 @@ export const SWARM_TURN_ERROR_CODES = [
   "upstream_5xx", "upstream_4xx", "upstream_timeout", "quota_exhausted", "stream_disconnected", "provider_error",
 ] as const;
 export type SwarmTurnErrorCode = typeof SWARM_TURN_ERROR_CODES[number];
-export type SwarmTurnErrorProbeResult = { detected: boolean; code?: SwarmTurnErrorCode };
+export interface SwarmTurnErrorContext {
+  claimId?: string;
+  workerEpoch?: number;
+}
+export type SwarmTurnErrorProbeResult = SwarmTurnErrorContext & { detected: boolean; code?: SwarmTurnErrorCode };
 
 const MAX_DIAGNOSTIC_LENGTH = 64 * 1024;
 const requestError = /^request failed \(code ([45]\d\d)\)(?:\.?$|[:：][ \t]*)/i;
@@ -302,7 +306,9 @@ export function classifyAssistantTurnError(text: string): SwarmTurnErrorCode | n
   return code;
 }
 
-export async function detectSwarmTurnErrorOutput(input: {
+export async function detectSwarmTurnErrorOutput(input: SwarmTurnErrorContext & {
+  /** Revalidate the captured assignment across the asynchronous timeline read. */
+  isCurrent?: () => boolean;
   paseo: HostPaseoApi;
   agentId: string;
   serverId: string;
@@ -314,7 +320,10 @@ export async function detectSwarmTurnErrorOutput(input: {
   const { paseo, agentId, serverId, turnId, turnStartedAtMs, signal, timeoutMs = 1_500 } = input;
   const none = { detected: false };
   try {
-    if (!agentId.trim() || !serverId.trim() || signal?.aborted) return none;
+    const { claimId, workerEpoch } = input;
+    if (!agentId.trim() || !serverId.trim() || signal?.aborted || input.isCurrent?.() === false) return none;
+    if (claimId !== undefined && (!claimId.trim() || claimId !== claimId.trim())) return none;
+    if (workerEpoch !== undefined && (!Number.isSafeInteger(workerEpoch) || workerEpoch <= 0)) return none;
     if (turnId == null && turnStartedAtMs == null) return none;
     if (turnId != null && !turnId.trim()) return none;
     if (turnStartedAtMs != null && !Number.isFinite(turnStartedAtMs)) return none;
@@ -323,7 +332,7 @@ export async function detectSwarmTurnErrorOutput(input: {
     const page = await boundedRead(() => ref.timeline.refetch({
       direction: "tail", limit: 8, projection: "canonical",
     }), signal, timeoutMs);
-    if (ref.address.serverId !== serverId || page.agentId !== agentId || page.error ||
+    if (input.isCurrent?.() === false || ref.address.serverId !== serverId || page.agentId !== agentId || page.error ||
         (page.projection !== "canonical" && page.projection !== "projected") ||
         page.staleCursor || page.gap || page.hasNewer || !Array.isArray(page.entries)) return none;
 
@@ -342,7 +351,7 @@ export async function detectSwarmTurnErrorOutput(input: {
         if (!Number.isFinite(timestamp) || timestamp < earliest) return none;
       }
       const code = classifyAssistantTurnError(item.text);
-      return code ? { detected: true, code } : none;
+      return code ? { detected: true, code, ...(claimId && { claimId }), ...(workerEpoch && { workerEpoch }) } : none;
     }
   } catch {
     // Host reads are best-effort. Neither the timeline nor error details leave the probe.

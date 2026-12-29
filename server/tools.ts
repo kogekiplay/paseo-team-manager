@@ -347,16 +347,24 @@ function hygieneCandidate(agent: PaseoAgent, syncStatus?: string | null): Subage
   };
 }
 
-function swarmArchiveFlags(agent: PaseoAgent, state?: SwarmRootRuntimeState | null) {
+function swarmArchiveFlags(agent: PaseoAgent, state?: SwarmRootRuntimeState | null): Partial<SubagentHygieneCandidate> {
   const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
   if (!state || state.corrupted) return { hasActiveSwarmTask: !!markers.runId };
   // A native single-ticket member can be bound before it claims the task or has any run labels.
   const bound = state.reservations.find(ticket => ticket.status === "bound" &&
     ticket.boundAgentId === agent.id && ticket.runId === state.board.runId && ticket.generation === state.runGeneration);
+  const worker = state.workerPool?.workers.find(row => row.agentId === agent.id);
+  const retiring = worker?.state === "retiring" || worker?.state === "retired";
   const tasks = state.board.tasks.filter(task => task.ownerAgentId === agent.id ||
+    task.participations?.some(item => item.agentId === agent.id) ||
     (bound?.taskId === task.taskId && (bound.taskAttempt ?? 1) === task.attempt) ||
     (markers.runId === state.board.runId && markers.taskId === task.taskId));
   return {
+    isSwarmPoolWorker: !!worker, swarmWorkerState: worker?.state,
+    hasActiveSwarmClaim: state.board.claims?.some(claim => claim.agentId === agent.id),
+    swarmPoolRetireRequested: retiring,
+    swarmPoolKeepIdle: !!worker && !retiring && state.board.status === "active" &&
+      (state.workerPool?.desiredByRole[worker.roleId.toLowerCase()] ?? 0) > 0,
     hasUnmergedWorktree: !!state.board.returnedWorktrees?.some(tree => tree.ownerAgentId === agent.id) ||
       tasks.some(task => task.isolation === "worktree" && task.integrationStatus !== "merged" && !task.dropped),
     hasActiveSwarmTask: !!state.board.fileClaims?.some(claim => claim.ownerAgentId === agent.id) ||
@@ -635,7 +643,10 @@ async function archiveSubagents(
         if (swarmRuntime && (!serverId || swarmServerId(paseo, parentId) !== serverId)) return false;
         if (current.status !== agent.status || current.nextTurnPending || protectedIds(parentId, serverId).has(agent.id)) return false;
         const state = serverId && swarmRuntime ? swarmRuntime.getRootRunSnapshot(serverId, parentId) : null;
-        if (Object.values(swarmArchiveFlags(current, state)).some(Boolean)) return false;
+        const flags = swarmArchiveFlags(current, state);
+        if (flags.hasActiveSwarmTask || flags.hasActiveSwarmClaim || flags.hasPendingSwarmReservation ||
+            flags.hasUnmergedWorktree || (current.status === "idle" && flags.swarmWorkerState === "idle" &&
+              flags.swarmPoolKeepIdle && !flags.swarmPoolRetireRequested)) return false;
         const identity = resolveSessionIdentity(current);
         if (identity.protectedFromParentArchive || !hasLocalParent(paseo, identity, lead?.id ?? parentId)) return false;
         if (current.status === "idle") {

@@ -12,7 +12,7 @@ import { resolvePresetMembers } from "./shared/catalog-defaults.ts";
 import { resolveSessionIdentity, readLabelValue, readTeamEnabled, resolveEffectiveTeamConfig } from "./shared/policy.ts";
 import { computeTeamSyncFingerprint, LABEL_KEYS, PARENT_AGENT_ID_LABEL, SESSION_KIND_COMMANDER } from "./shared/settings.ts";
 import { resolveSwarmModeState } from "./shared/swarm-mode.ts";
-import { parseSwarmAgentMarkers, SWARM_METADATA_KEYS } from "./shared/swarm-scope.ts";
+import { parseSwarmAgentMarkers, parseSwarmWorkerMarkers, SWARM_METADATA_KEYS, SWARM_WORKER_LABEL_KEYS } from "./shared/swarm-scope.ts";
 import {
   applyAgentCreateBefore, applyAgentOpenBefore, canOfferSessionRename, resolveAgentCreateMember, readAgentBounded,
   hasSwarmMarkers, readSwarmTicket, resolveSwarmBinding, sessionModeKey, stripSwarmMarkers,
@@ -216,7 +216,8 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     const marked = hasSwarmMarkers(request);
     try {
       await cache.waitReady();
-      if (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined) {
+      if (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined ||
+          request.metadata?.[SWARM_WORKER_LABEL_KEYS.workerId] !== undefined) {
         if (!isReady()) throw new SwarmLaunchRejected();
         return await swarmRuntime.authorizeCreateBefore(context.paseo, request, context.signal);
       }
@@ -238,9 +239,11 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       swarmRuntime.onAgentLifecycleOpened(context.paseo, request.agentId, request.labels, request.metadata);
     }
     observePaseo(context.paseo);
+    const workerMarkers = parseSwarmWorkerMarkers(request.labels, request.metadata);
     const needsReceipt = request.reason === "create" && (request.metadata?.[SWARM_LAUNCH_DIGEST_KEY] !== undefined ||
       request.metadata?.[SWARM_METADATA_KEYS.createNonce] !== undefined);
-    let guarded = needsReceipt;
+    let guarded = needsReceipt || !!workerMarkers || request.labels?.[SWARM_WORKER_LABEL_KEYS.workerId] !== undefined ||
+      request.metadata?.[SWARM_WORKER_LABEL_KEYS.workerId] !== undefined;
     let detachedMember = false;
     let previous: ReturnType<typeof runtime.opened.get>;
     let provisionalSeq: number | undefined;
@@ -325,7 +328,9 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
       openSeq: ++openSeq, swarmNonce: markers.createNonce,
     };
     previous = runtime.opened.get(request.agentId);
-    if (guarded && previous?.swarmMarked) return skip(ticket ? "TICKET_ALREADY_USED" : undefined);
+    if (guarded && previous?.swarmMarked && (!workerMarkers || checkCreate)) {
+      return skip(ticket ? "TICKET_ALREADY_USED" : undefined);
+    }
     provisionalSeq = opened.openSeq;
     recentEndedLabels.delete(request.agentId);
     closedLabelCommanderLabels.delete(request.agentId);
@@ -406,6 +411,7 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
         swarmContext = {
           active: swarm.active && authorization.status === "active", roleKind, maxDepth: swarm.maxDepth,
           dispatchStyle: swarm.dispatchStyle, taskId: task.taskId, allowLeadSpawn,
+          ...(workerMarkers && { workerId: workerMarkers.workerId }),
         };
       }
       // A ticket-only child has no independent role or Commander authority.

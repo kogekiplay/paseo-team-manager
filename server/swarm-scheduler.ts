@@ -1,0 +1,643 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  canUseSwarmWorkspace, claimSwarmPoolTask, reachedSwarmClaimLimit, updateSwarmClaim, type SwarmAssignmentContext,
+} from "../shared/swarm-assignment.ts";
+import {
+  findSwarmOperation, SwarmDispatchIdentifierSchema, swarmPoolWriteFields, swarmPrerequisitesMet, writeSwarmPool,
+  type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmClaim, type SwarmOperationReceipt, type SwarmTask,
+} from "../shared/swarm-board.ts";
+import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
+import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
+import type { SwarmCommitContext } from "../shared/swarm-events.ts";
+import { MAX_SWARM_TASK_PRIORITY, type ResolvedSwarmPoolPolicy } from "../shared/swarm-mode.ts";
+import type { SwarmPoolTarget } from "../shared/swarm-plan.ts";
+import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
+import { rankSwarmPoolTasks, SWARM_AGING_INTERVAL_MS, type SwarmPoolCandidate } from "../shared/swarm-task-pool.ts";
+import {
+  reconcileSwarmWorkerPool, transitionPoolWorker, type PoolWorker, type SwarmWorkerPool,
+} from "../shared/swarm-worker-pool.ts";
+import type { WorkspaceClaimCoordinator, WorkspaceClaimLease, WorkspaceClaimRoot } from "./workspace-claim-coordinator.ts";
+
+export interface SwarmSchedulerRoot extends Pick<WorkspaceClaimRoot, "workspaceId" | "reservations" | "dispatchJobs"> {
+  board: SwarmBoard;
+  workerPool: SwarmWorkerPool;
+  workerEpochs: ReadonlyMap<string, number>;
+  capacity: SwarmAuthoritativeCapacity;
+  policy: ResolvedSwarmPoolPolicy;
+  /** Invalidated by a change in live membership, policy or capability evidence. */
+  authorizationVersion: string;
+}
+
+export interface SwarmSchedulerHost extends SwarmSchedulerRoot {
+  evidence: ReadonlyMap<string, {
+    actor: SwarmActor;
+    idle: boolean;
+    verifiedTaskIds: ReadonlySet<string>;
+    verifiedWorktree?: boolean;
+  }>;
+  /** All relevant checkouts and aliases, using coordinator physical keys. */
+  workspaceIdentities: ReadonlyMap<string, string>;
+  taskWorkspaces?: ReadonlyMap<string, string>;
+  caseInsensitive?: boolean;
+}
+
+export interface SwarmSchedulerPatch {
+  board: SwarmBoard;
+  workerPool: SwarmWorkerPool;
+  context: SwarmCommitContext;
+}
+
+const pullInput = z.strictObject({
+  actor: swarmPoolWriteFields.actor, operationId: swarmPoolWriteFields.operationId,
+  workerId: SwarmDispatchIdentifierSchema, workerEpoch: z.int().positive(),
+});
+const doneInput = pullInput.extend({
+  claimId: SwarmDispatchIdentifierSchema, claimVersion: z.int().positive(),
+  evidence: z.string(), progressNote: z.string().optional(),
+});
+const waitInput = pullInput.extend({ nowMs: swarmPoolWriteFields.nowMs });
+export type SwarmClaimNextRequest = z.infer<typeof pullInput>;
+export type SwarmDoneNextRequest = z.infer<typeof doneInput>;
+
+const waiting = ["EMPTY", "WAITING_DEPENDENCY", "WAITING_RESOURCE", "WAITING_APPROVAL", "NO_MATCH", "DRAINING"] as const;
+type Waiting = typeof waiting[number];
+type Failure = SwarmBoardError | { ok: false; code: string; committedOnDisk?: boolean };
+type Persist = (patch: SwarmSchedulerPatch) => Promise<{ ok: true } | Failure>;
+type TimerHandle = number | { unref?(): void };
+type Request = SwarmClaimNextRequest | SwarmDoneNextRequest;
+
+export interface SwarmRotationSeat extends Pick<SwarmBoard, "runId" | "generation" | "revision"> {
+  taskId: string;
+  slotId?: string;
+}
+
+export interface SwarmPoolSchedulerOptions {
+  readHost(rootKey: string): Promise<SwarmSchedulerHost | null>;
+  coordinator: Pick<WorkspaceClaimCoordinator, "withWorkspaceLocks">;
+  /** Supply the latest local projection. Persist the patch and its journal in one Root write. */
+  withRootLock<T>(rootKey: string, operation: (root: SwarmSchedulerRoot, persist: Persist) => Promise<T>): Promise<T>;
+  onHandoff?(rootKey: string, claim: SwarmClaim): void | Promise<void>;
+  onScaleUp?(rootKey: string, targets: readonly SwarmPoolTarget[], replacement?: SwarmRotationSeat): void | Promise<void>;
+  onRetireIdle?(rootKey: string, workers: readonly PoolWorker[]): void | Promise<void>;
+  onError?(rootKey: string, error: unknown): void;
+  now?: () => number;
+  debounceMs?: number;
+  setTimeoutFn?: (callback: () => void, delayMs: number) => TimerHandle;
+  clearTimeoutFn?(handle: TimerHandle): void;
+}
+
+export type SwarmSchedulerResult = Failure | {
+  ok: true;
+  status: Waiting | "CLAIMED" | "DONE";
+  /** For DONE this is the next assignment, if any. The receipt survives its eventual completion. */
+  claim: SwarmClaim | null;
+  receipt: SwarmOperationReceipt | null;
+  replayed: boolean;
+};
+
+type Draft = Extract<SwarmSchedulerResult, { ok: true }> & { board: SwarmBoard };
+type Transaction = Failure | (Draft & { workerPool: SwarmWorkerPool });
+interface RootState {
+  dirty: boolean;
+  deadline: number;
+  pending?: Promise<void>;
+  replacement?: SwarmRotationSeat;
+}
+
+function failure(code: string): Failure {
+  return { ok: false, code };
+}
+
+// Resident idle workers already hold a capacity slot. Reusing one consumes no additional slot.
+function withinCapacity({ capacity }: SwarmSchedulerRoot, worker: PoolWorker) {
+  const role = capacity.byRole[worker.roleId.toLowerCase()];
+  const total = capacity.totalRunning + capacity.totalReserved + capacity.totalPendingWakeup;
+  return capacity.capacityKnown && (capacity.totalCap === null || total <= capacity.totalCap)
+    && !!role && role.running + role.reserved <= role.effectiveCap && role.effectiveCap > 0;
+}
+
+function canAssign(root: SwarmSchedulerRoot, worker: PoolWorker) {
+  return root.board.status === "active" && root.policy.poolEnabled && withinCapacity(root, worker)
+    && checkSwarmBriefPlan(root.board.brief, root.board).ok;
+}
+
+function waitingReason(board: SwarmBoard, worker: PoolWorker): Waiting {
+  let reason: Waiting = "EMPTY";
+  for (const task of board.tasks) {
+    if (!task.claimMode || task.cancelRequested || task.status === "done" || task.status === "failed") continue;
+    const slots = task.slots?.filter(slot => !slot.claimId);
+    if (slots ? !slots.length : task.status !== "pending") continue;
+    if (reason === "EMPTY") reason = "NO_MATCH";
+    if (slots ? !slots.some(slot => slot.roleId === worker.roleId) : task.roleId !== worker.roleId) continue;
+    if (task.returnedBy === worker.agentId) continue;
+    if (task.approvalState !== "approved") {
+      if (reason === "NO_MATCH") reason = "WAITING_APPROVAL";
+    } else if (!swarmPrerequisitesMet(board, task)) {
+      reason = "WAITING_DEPENDENCY";
+    } else {
+      return "WAITING_RESOURCE";
+    }
+  }
+  return reason;
+}
+
+// Use the pool's durable operation namespace for a negative pull as well. The action
+// fingerprint identifies the outcome without adding fields to the frozen receipt schema.
+function recordWait(board: SwarmBoard, input: SwarmClaimNextRequest, nowMs: number, status: Waiting): Draft | Failure {
+  if (board.status === "completed" && !findSwarmOperation(board, input.actor.agentId, input.operationId)) {
+    return { ok: true, board, status: "DRAINING", claim: null, receipt: null, replayed: false };
+  }
+  const result = writeSwarmPool(board, "claim_next." + status, waitInput, { ...input, nowMs },
+    () => ({ ok: true, patch: {} }));
+  return result.ok ? { ...result, status, claim: null } : result;
+}
+
+function sameTarget(before: SwarmTask | undefined, current: SwarmTask) {
+  return before?.version === current.version && before.attempt === current.attempt
+    && before.ownerAgentId === current.ownerAgentId && before.slots?.length === current.slots?.length
+    && !current.slots?.some((slot, index) => {
+      const old = before.slots?.[index];
+      return old?.slotId !== slot.slotId || old.slotAttempt !== slot.slotAttempt || old.claimId !== slot.claimId;
+    });
+}
+
+function workerWorkspace(host: SwarmSchedulerHost, worker: PoolWorker) {
+  return {
+    worker, verifiedWorktree: host.evidence.get(worker.workerId)?.verifiedWorktree, taskWorkspaces: host.taskWorkspaces,
+    workspaceIdentity(id: string) {
+      const key = host.workspaceIdentities.get(id);
+      if (!key) throw new Error("VERIFICATION_REQUIRED");
+      return key;
+    },
+  };
+}
+
+// Rotation and provisioning both need the open slot's role, which may differ
+// from the task default. Rebuild this ordering from the board at each commit.
+export function rankSwarmWorkerSeats(board: SwarmBoard, nowMs: number, replacement?: SwarmRotationSeat) {
+  const owners = new Map(board.tasks.map(task => [task.taskId, task.ownerAgentId]));
+  const ready = rankSwarmPoolTasks(board, nowMs);
+  // A higher-ranked seat can be waiting for a file lock. Keep the seat that
+  // actually triggered rotation only while the same board still offers it.
+  if (replacement && replacement.runId === board.runId && replacement.generation === board.generation &&
+      replacement.revision === board.revision) {
+    const index = ready.findIndex(({ task, slot }) =>
+      task.taskId === replacement.taskId && slot?.slotId === replacement.slotId);
+    if (index > 0) {
+      const [selected] = ready.splice(index, 1);
+      ready.unshift(selected);
+    }
+  }
+  return ready.map(candidate => ({
+    ...candidate,
+    roleId: candidate.slot?.roleId ?? candidate.task.roleId,
+    parentAgentId: candidate.task.parentTaskId ? owners.get(candidate.task.parentTaskId) : board.rootCommanderId,
+  }));
+}
+
+// Assignment already tried every idle worker. Rotate at most one seat per fresh
+// capacity read, and only for a durable limit or a known checkout mismatch.
+function rotationCandidate(
+  host: SwarmSchedulerHost, idle: PoolWorker[], ready: ReturnType<typeof rankSwarmWorkerSeats>, nowMs: number,
+): { worker: PoolWorker; candidate?: SwarmPoolCandidate } | undefined {
+  const { board, workerEpochs, policy } = host;
+  const capped = new Set<PoolWorker>();
+  for (const worker of idle) {
+    const epoch = workerEpochs.get(worker.workerId);
+    if (!epoch || !reachedSwarmClaimLimit(board, worker.workerId, epoch, policy.maxConsecutiveClaims)) continue;
+    if (nowMs - worker.idleSinceMs! >= policy.idleRetireMs) return { worker };
+    capped.add(worker);
+  }
+  for (const candidate of ready) {
+    const { task, roleId, parentAgentId } = candidate;
+    const matching = idle.filter(worker => worker.roleId === roleId && worker.parentAgentId === parentAgentId
+      && host.evidence.get(worker.workerId)?.verifiedTaskIds.has(task.taskId));
+    if (!matching.length) continue;
+    const exhausted = matching.find(worker => capped.has(worker));
+    if (exhausted) return { worker: exhausted, candidate };
+    try {
+      if (matching.every(worker => !canUseSwarmWorkspace(board, candidate, workerWorkspace(host, worker)))) {
+        return { worker: matching[0], candidate };
+      }
+    } catch {
+      // Defer rotation until the host can establish every checkout identity.
+    }
+  }
+}
+
+function prepare(
+  host: SwarmSchedulerHost, root: SwarmSchedulerRoot, input: Request, nowMs: number,
+  lease?: WorkspaceClaimLease, target?: SwarmPoolCandidate,
+): Draft | Failure {
+  const { actor, workerId, workerEpoch, operationId } = input;
+  const { board, workerPool, policy } = root;
+  const worker = workerPool.workers.find(w => w.workerId === workerId);
+  const before = host.workerPool.workers.find(w => w.workerId === workerId);
+  const proof = host.evidence.get(workerId);
+  if (!worker || !before || !proof?.actor.bound || !actor.bound || proof.actor.agentId !== actor.agentId
+    || proof.actor.roleId !== actor.roleId || worker.agentId !== actor.agentId || worker.roleId !== actor.roleId
+    || !matchesSwarmRunScope(board, actor) || !matchesSwarmRunScope(board, proof.actor)
+    || !matchesSwarmRunScope(board, workerPool) || !matchesSwarmRunScope(board, worker)
+    || !matchesSwarmRunScope(board, host.board) || host.authorizationVersion !== root.authorizationVersion
+    || host.workerEpochs.get(workerId) !== workerEpoch || root.workerEpochs.get(workerId) !== workerEpoch) {
+    return failure("UNAUTHORIZED");
+  }
+  const prior = findSwarmOperation(board, actor.agentId, operationId);
+  if (!prior && (before.workerVersion !== worker.workerVersion || before.state !== worker.state
+    || before.workspaceId !== worker.workspaceId || before.parentAgentId !== worker.parentAgentId)) {
+    return failure("VERSION_CONFLICT");
+  }
+  const physical = host.workspaceIdentities.get(worker.workspaceId);
+  const locked = lease?.claimContext(worker.workspaceId);
+  const finishOnly = !lease && "claimId" in input;
+  if (!finishOnly && (!physical || (locked && locked.workspaceIdentity(worker.workspaceId) !== physical))) {
+    return failure("VERIFICATION_REQUIRED");
+  }
+  const context: SwarmAssignmentContext = {
+    ...workerWorkspace(host, worker), workerEpoch, policy, caseInsensitive: host.caseInsensitive,
+    ...locked,
+    requiresVerification: task => !proof.verifiedTaskIds.has(task.taskId)
+      || !sameTarget(target?.task ?? host.board.tasks.find(t => t.taskId === task.taskId), task),
+  };
+  const command = { actor, nowMs, operationId };
+  if ("claimId" in input) {
+    const { claimId, claimVersion, evidence, progressNote } = input;
+    context.allowHandoff = !!locked?.indexAvailable && canAssign(root, worker);
+    const result = updateSwarmClaim(board, {
+      ...command, claimId, claimVersion, status: "done", evidence, progressNote, next: true,
+    }, context);
+    return result.ok ? { ...result, status: "DONE", claim: result.next } : result;
+  }
+  if (prior && !prior.claimId) {
+    for (const reason of waiting) {
+      const replay = recordWait(board, input, nowMs, reason);
+      if (replay.ok || replay.code !== "OPERATION_ID_CONFLICT") return replay;
+    }
+    return failure("OPERATION_ID_CONFLICT");
+  }
+  if (!prior) {
+    if (board.status !== "active" || !policy.poolEnabled) return recordWait(board, input, nowMs, "DRAINING");
+    if (!proof.idle || worker.state !== "idle" || worker.assignment) return failure("WORKER_BUSY");
+    if (!checkSwarmBriefPlan(board.brief, board).ok) return recordWait(board, input, nowMs, "WAITING_APPROVAL");
+    if (!withinCapacity(root, worker)) return recordWait(board, input, nowMs, "WAITING_RESOURCE");
+  }
+  const result = claimSwarmPoolTask(board, {
+    ...command, ...(target && { taskId: target.task.taskId, taskVersion: target.task.version, slotId: target.slot?.slotId }),
+  }, context);
+  if (result.ok) return { ...result, status: "CLAIMED" };
+  if (target || result.code !== "NO_READY_TASK") return result;
+  return recordWait(board, input, nowMs, waitingReason(board, worker));
+}
+
+function applyWorkers(root: SwarmSchedulerRoot, draft: Draft, input: Request) {
+  const { workerPool, board } = root;
+  const released = new Set(draft.receipt?.revokedClaimIds);
+  if ("claimId" in input && !draft.receipt?.lateProposal) released.add(input.claimId);
+  const workers = [...workerPool.workers];
+  for (const claim of board.claims ?? []) {
+    if (!released.has(claim.claimId)) continue;
+    const index = workers.findIndex(w => w.workerId === claim.workerId);
+    const worker = workers[index];
+    if (!worker || root.workerEpochs.get(worker.workerId) !== claim.workerEpoch
+      || worker.agentId !== claim.agentId || worker.assignment?.taskId !== claim.taskId
+      || worker.assignment.attempt !== claim.taskAttempt) return;
+    const result = transitionPoolWorker(worker, {
+      expectedWorkerVersion: worker.workerVersion, state: "idle", nowMs: draft.board.updatedAtMs,
+    });
+    if (!result.ok) return;
+    workers[index] = result.worker;
+  }
+  const claim = draft.claim;
+  if (claim) {
+    const index = workers.findIndex(w => w.workerId === claim.workerId);
+    const worker = workers[index];
+    const result = transitionPoolWorker(worker, {
+      expectedWorkerVersion: worker.workerVersion, state: "assigned", nowMs: draft.board.updatedAtMs,
+      assignment: { taskId: claim.taskId, attempt: claim.taskAttempt },
+    });
+    if (!result.ok) return;
+    workers[index] = result.worker;
+  }
+  return { ...workerPool, workers };
+}
+
+function commitContext(input: Request, { board, claim }: Draft): SwarmCommitContext {
+  // An additional collaborative seat can leave the aggregate status unchanged.
+  const task = claim && board.tasks.find(t => t.taskId === claim.taskId);
+  return {
+    actorAgentId: input.actor.agentId, actorRoleId: input.actor.roleId, operationId: input.operationId,
+    action: "claimId" in input ? "update_claim" : "claim_next", atMs: board.updatedAtMs,
+    explicitEvents: claim && task ? [{
+      kind: "claimed", taskId: claim.taskId, attempt: claim.taskAttempt, taskVersion: task.version,
+      ownerAgentId: claim.agentId, toStatus: task.status,
+    }] : [],
+  };
+}
+
+export class SwarmPoolScheduler {
+  private readonly options: SwarmPoolSchedulerOptions;
+  private readonly now: () => number;
+  private readonly roots = new Map<string, RootState>();
+  private timer?: { handle: TimerHandle; deadline: number };
+  private disposed = false;
+
+  constructor(options: SwarmPoolSchedulerOptions) {
+    this.options = options;
+    this.now = options.now ?? Date.now;
+  }
+
+  private async transact(rootKey: string, host: SwarmSchedulerHost, input: Request, target?: SwarmPoolCandidate) {
+    const { serverId, rootCommanderId } = host.board;
+    const workspaceIds = [...host.workspaceIdentities].sort(([a, left], [b, right]) =>
+      left === right ? a.localeCompare(b) : left < right ? -1 : 1).map(([id]) => id);
+    const publish = (lease?: WorkspaceClaimLease) =>
+      this.options.withRootLock<Transaction>(rootKey, async (root, persist) => {
+        if (this.disposed) return failure("RUN_DRAINING");
+        const draft = prepare(host, root, input, this.now(), lease, target);
+        if (!draft.ok) return draft;
+        if (draft.replayed || !draft.receipt) return { ...draft, workerPool: root.workerPool };
+        if (!lease && (draft.status !== "DONE" || draft.claim)) return failure("CLAIM_INDEX_UNAVAILABLE");
+        if (target && !draft.claim) return failure("NO_READY_TASK");
+        const workerPool = applyWorkers(root, draft, input);
+        if (!workerPool) return failure("INVALID_TRANSITION");
+        const { board } = draft;
+        const patch = { board, workerPool, context: commitContext(input, draft) };
+        const candidate = { ...root, board, workerPool, serverId, rootCommanderId };
+        const saved = lease
+          ? await lease.commit(candidate, () => persist(patch))
+          : await persist(patch);
+        return saved.ok ? { ...draft, workerPool } : saved;
+      });
+    let result = await this.options.coordinator.withWorkspaceLocks<Transaction>(
+      { serverId, rootCommanderId, workspaceIds }, publish);
+    // Acquisition can fail before a lease exists. A Root-only write can release the
+    // old claim without a new grant. Recheck CAS with the original next:true fingerprint.
+    if (!result.ok && "claimId" in input && !("committedOnDisk" in result && result.committedOnDisk)
+      && ["FILE_CLAIM_CONFLICT", "CLAIM_INDEX_UNAVAILABLE", "INVALID_CLAIM_PATH", "VERIFICATION_REQUIRED",
+        "SNAPSHOT_TOO_LARGE"].includes(result.code)) {
+      result = await publish();
+    }
+    if (result.ok && !result.replayed && result.claim && !this.disposed) {
+      const claim = result.claim;
+      await this.notify(rootKey, () => this.options.onHandoff?.(rootKey, claim));
+    }
+    return result;
+  }
+
+  async claimNextForWorker(rootKey: string, input: SwarmClaimNextRequest) {
+    const parsed = pullInput.safeParse(input);
+    return parsed.success ? this.pull(rootKey, parsed.data) : failure("INVALID_TRANSITION");
+  }
+
+  async doneAndClaimNext(rootKey: string, input: SwarmDoneNextRequest) {
+    const parsed = doneInput.safeParse(input);
+    return parsed.success ? this.pull(rootKey, parsed.data) : failure("INVALID_TRANSITION");
+  }
+
+  private async pull(rootKey: string, input: Request): Promise<SwarmSchedulerResult> {
+    if (this.disposed) return failure("RUN_DRAINING");
+    const host = await this.options.readHost(rootKey);
+    if (!host || this.disposed) return failure("UNAUTHORIZED");
+    const preview = prepare(host, host, input, this.now());
+    if (!preview.ok) return preview;
+    const result = await this.transact(rootKey, host, input);
+    if (!result.ok) return result;
+    const { status, claim, receipt, replayed } = result;
+    if (status === "DONE" && !replayed) this.markDirty(rootKey);
+    return { ok: true, status, claim, receipt, replayed };
+  }
+
+  private async notify(rootKey: string, send: () => void | Promise<void>) {
+    try {
+      await send();
+    } catch (error) {
+      // Delivery is downstream of publication. A failed send cannot undo a Root commit.
+      this.options.onError?.(rootKey, error);
+    }
+  }
+
+  private async evaluate(rootKey: string, refresh?: "contention" | "scale"): Promise<number> {
+    const host = await this.options.readHost(rootKey);
+    if (this.disposed || !host || host.board.status !== "active" || !host.policy.poolEnabled
+      || !checkSwarmBriefPlan(host.board.brief, host.board).ok) return Infinity;
+    const idle = host.workerPool.workers.filter(worker => {
+      const proof = host.evidence.get(worker.workerId);
+      return worker.state === "idle" && !worker.assignment && proof?.idle && proof.actor.bound &&
+        proof.actor.agentId === worker.agentId && proof.actor.roleId === worker.roleId &&
+        host.workerEpochs.has(worker.workerId) && withinCapacity(host, worker);
+    })
+      .sort((a, b) => a.idleSinceMs! - b.idleSinceMs! || a.workerId.localeCompare(b.workerId));
+    let snapshot = host;
+    // Only a seat filled by this pass can advance the task version covered by its proof.
+    // Changes to other tasks/workers in a concurrent commit still require a new host read.
+    const assigned = new Map<string, SwarmTask>();
+    for (const candidate of rankSwarmPoolTasks(host.board, this.now())) {
+      if (this.disposed || !idle.length) break;
+      const task = assigned.get(candidate.task.taskId) ?? candidate.task;
+      const slot = task.slots?.find(s => s.slotId === candidate.slot?.slotId);
+      if (slot?.claimId) continue;
+      const target = { ...candidate, task, slot };
+      for (const worker of idle) {
+        if ((slot?.roleId ?? task.roleId) !== worker.roleId) continue;
+        const proof = host.evidence.get(worker.workerId)!;
+        const workerEpoch = host.workerEpochs.get(worker.workerId);
+        if (!workerEpoch || !proof.verifiedTaskIds.has(task.taskId)) continue;
+        const input = { actor: proof.actor, workerId: worker.workerId, workerEpoch, operationId: "assign-" + randomUUID() };
+        const preview = prepare(host, snapshot, input, this.now(), undefined, target);
+        if (!preview.ok && preview.code !== "VERSION_CONFLICT") continue;
+        const result = preview.ok ? await this.transact(rootKey, host, input, target) : preview;
+        if (this.disposed) return Infinity;
+        if (!result.ok) {
+          if (result.code === "VERSION_CONFLICT" || result.code === "WORKER_BUSY") {
+            // Refresh once immediately after a competing pull. Persistent contention
+            // yields to the timer instead of spinning inside the Root's drain loop.
+            return refresh ? this.now() + (this.options.debounceMs ?? 10) : this.evaluate(rootKey, "contention");
+          }
+          if (result.code === "FILE_CLAIM_CONFLICT" || result.code === "VERIFICATION_REQUIRED") continue;
+          throw new Error(result.code);
+        }
+        snapshot = { ...snapshot, board: result.board, workerPool: result.workerPool };
+        if (slot) assigned.set(task.taskId, result.board.tasks.find(t => t.taskId === task.taskId)!);
+        idle.splice(idle.indexOf(worker), 1);
+        break;
+      }
+    }
+    return this.maintenance(rootKey, snapshot, idle, refresh === "scale");
+  }
+
+  private async rotateIdle(rootKey: string, host: SwarmSchedulerHost, worker: PoolWorker, candidate?: SwarmPoolCandidate) {
+    const { workerId } = worker;
+    const saved = await this.options.withRootLock(rootKey, async (root, persist) => {
+      const { board, workerPool } = root;
+      const current = workerPool.workers.find(w => w.workerId === workerId);
+      if (this.disposed || !matchesSwarmRunScope(board, host.board) || board.revision !== host.board.revision ||
+          root.authorizationVersion !== host.authorizationVersion || !current?.agentId || current.state !== "idle" ||
+          current.assignment || current.agentId !== worker.agentId || current.workerVersion !== worker.workerVersion ||
+          current.workspaceId !== worker.workspaceId || current.parentAgentId !== worker.parentAgentId ||
+          root.workerEpochs.get(workerId) !== host.workerEpochs.get(workerId) || !canAssign(root, current) ||
+          board.claims?.some(c => c.workerId === workerId)) return false;
+      const nowMs = this.now();
+      const plan = reconcileSwarmWorkerPool(workerPool, {
+        expectedPoolVersion: host.workerPool.poolVersion, nowMs, idleRetireMs: root.policy.idleRetireMs, rotateWorkerIds: [workerId],
+      });
+      if (!plan.ok) {
+        if (plan.code === "VERSION_CONFLICT") return false;
+        throw new Error(plan.code);
+      }
+      const retiring = plan.pool.workers.find(w => w.workerId === workerId)!;
+      const retired = transitionPoolWorker(retiring, {
+        expectedWorkerVersion: retiring.workerVersion, state: "retired", nowMs,
+      });
+      if (!retired.ok) throw new Error(retired.code);
+      // Commit just this replacement. The host separately reconciles surplus workers.
+      const workers = workerPool.workers.map(w => w === current ? retired.worker : w);
+      const result = await persist({
+        board, workerPool: { ...workerPool, poolVersion: plan.pool.poolVersion, workers },
+        context: { actorAgentId: current.agentId, actorRoleId: current.roleId, action: "retire_worker", atMs: nowMs },
+      });
+      if (!result.ok) throw new Error(result.code);
+      return true;
+    });
+    if (saved && !this.disposed) {
+      const state = this.roots.get(rootKey);
+      if (state && candidate) {
+        const { runId, generation, revision } = host.board;
+        state.replacement = { runId, generation, revision, taskId: candidate.task.taskId, slotId: candidate.slot?.slotId };
+      }
+      await this.notify(rootKey, () => this.options.onRetireIdle?.(rootKey, [worker]));
+      this.markDirty(rootKey);
+    }
+  }
+
+  private async maintenance(rootKey: string, root: SwarmSchedulerHost, idle: PoolWorker[], afterScale: boolean): Promise<number> {
+    const nowMs = this.now();
+    const { workerPool, capacity, policy } = root;
+    let deadline = Infinity;
+    const ready = rankSwarmWorkerSeats(root.board, nowMs);
+    for (const { task, effectivePriority } of ready) {
+      if (effectivePriority >= MAX_SWARM_TASK_PRIORITY) continue;
+      const age = Math.floor(Math.max(0, nowMs - task.createdAtMs) / SWARM_AGING_INTERVAL_MS);
+      deadline = Math.min(deadline, task.createdAtMs + (age + 1) * SWARM_AGING_INTERVAL_MS);
+    }
+    const plan = reconcileSwarmWorkerPool(workerPool, {
+      expectedPoolVersion: workerPool.poolVersion, nowMs, idleRetireMs: policy.idleRetireMs,
+    });
+    if (!plan.ok) throw new Error(plan.code);
+    const targets: SwarmPoolTarget[] = [];
+    if (!afterScale && this.options.onScaleUp && capacity.capacityKnown) {
+      let available = capacity.totalCap === null ? Infinity : capacity.totalAvailableSlots;
+      for (const target of plan.provision) {
+        const count = Math.min(target.count, capacity.byRole[target.roleId]?.available ?? 0, available);
+        if (count > 0) targets.push({ roleId: target.roleId, count });
+        available -= count;
+      }
+    }
+    if (!afterScale && (this.options.onRetireIdle || this.options.onScaleUp) && idle.length) {
+      const rotation = rotationCandidate(root, idle, ready, nowMs);
+      if (rotation && !targets.some(target => target.roleId === rotation.worker.roleId.toLowerCase())) {
+        await this.rotateIdle(rootKey, root, rotation.worker, rotation.candidate);
+        return nowMs + (this.options.debounceMs ?? 10);
+      }
+    }
+    if (targets.length) {
+      const state = this.roots.get(rootKey)!;
+      const replacement = state.replacement;
+      state.replacement = undefined;
+      await this.notify(rootKey, () => this.options.onScaleUp?.(rootKey, targets, replacement));
+      // A replacement can already be idle. Refresh once without repeating the scale request.
+      if (ready.length && !this.disposed) return this.evaluate(rootKey, "scale");
+    }
+    if (!this.disposed && this.options.onRetireIdle) {
+      const retire = workerPool.workers.filter(w => plan.retiringWorkerIds.includes(w.workerId));
+      if (retire.length) await this.notify(rootKey, () => this.options.onRetireIdle?.(rootKey, retire));
+      for (const worker of workerPool.workers) {
+        if (worker.idleSinceMs === null) continue;
+        const due = worker.idleSinceMs + policy.idleRetireMs;
+        if (due > nowMs) deadline = Math.min(deadline, due);
+      }
+    }
+    return deadline;
+  }
+
+  markDirty(rootKey: string) {
+    if (this.disposed) return;
+    const root = this.roots.get(rootKey) ?? { dirty: false, deadline: Infinity };
+    this.roots.set(rootKey, root);
+    root.dirty = true;
+    if (root.pending) return;
+    root.deadline = Math.min(root.deadline, this.now() + (this.options.debounceMs ?? 10));
+    this.arm();
+  }
+
+  schedule(rootKey: string): Promise<void> {
+    this.markDirty(rootKey);
+    const root = this.roots.get(rootKey);
+    return root ? this.start(rootKey, root) : Promise.resolve();
+  }
+
+  async flush(rootKey?: string) {
+    const pending = [];
+    for (const [key, root] of this.roots) {
+      if (rootKey !== undefined && key !== rootKey) continue;
+      if (root.dirty || root.deadline <= this.now()) pending.push(this.start(key, root));
+      else if (root.pending) pending.push(root.pending);
+    }
+    await Promise.all(pending);
+  }
+
+  private start(key: string, root: RootState) {
+    if (root.pending) return root.pending;
+    root.deadline = Infinity;
+    root.dirty = true;
+    root.pending = Promise.resolve().then(async () => {
+      try {
+        while (root.dirty && !this.disposed) {
+          root.dirty = false;
+          root.deadline = await this.evaluate(key);
+        }
+      } catch (error) {
+        root.deadline = this.now() + 2_000;
+        this.options.onError?.(key, error);
+      } finally {
+        root.pending = undefined;
+        if (root.deadline === Infinity) this.roots.delete(key);
+        this.arm();
+      }
+    });
+    this.arm();
+    return root.pending;
+  }
+
+  private arm() {
+    let deadline = Infinity;
+    for (const root of this.roots.values()) {
+      if (!root.pending) deadline = Math.min(deadline, root.deadline);
+    }
+    if (this.timer?.deadline === deadline) return;
+    this.cancel();
+    if (deadline === Infinity || this.disposed) return;
+    const handle = (this.options.setTimeoutFn ?? setTimeout)(() => {
+      if (this.timer?.handle !== handle) return;
+      this.timer = undefined;
+      const now = this.now();
+      for (const [key, root] of this.roots) {
+        if (!root.pending && root.deadline <= now) void this.start(key, root);
+      }
+      this.arm();
+    }, Math.max(0, Math.min(deadline - this.now(), 2_147_483_647)));
+    this.timer = { handle, deadline };
+    if (typeof handle !== "number") handle.unref?.();
+  }
+
+  private cancel() {
+    if (this.timer) (this.options.clearTimeoutFn ?? clearTimeout)(this.timer.handle);
+    this.timer = undefined;
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.cancel();
+    this.roots.clear();
+  }
+}

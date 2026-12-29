@@ -1,4 +1,4 @@
-import { matchesParentAddress, readLabelValue, resolveSessionIdentity, type SessionIdentity } from "./policy.ts";
+import { matchesParentAddress, normalizeLabelKey, readLabelValue, resolveSessionIdentity, type SessionIdentity } from "./policy.ts";
 import { METADATA_KEYS, PLUGIN_ID } from "./settings.ts";
 import { isCommanderSwarmPoolChild, type SwarmMaxDepth } from "./swarm-mode.ts";
 import type { SwarmBoard } from "./swarm-board.ts";
@@ -14,6 +14,13 @@ export const SWARM_LABEL_KEYS = {
 export const SWARM_METADATA_KEYS = {
   ...SWARM_LABEL_KEYS,
   createNonce: `${PLUGIN_ID}.swarm-create-nonce`,
+} as const;
+export const SWARM_WORKER_LABEL_KEYS = {
+  rootCommanderId: `${PLUGIN_ID}.swarm-root-commander-id`,
+  runId: SWARM_LABEL_KEYS.runId,
+  generation: `${PLUGIN_ID}.swarm-generation`,
+  workerId: `${PLUGIN_ID}.swarm-worker-id`,
+  depth: SWARM_LABEL_KEYS.depth,
 } as const;
 
 export type SwarmRoleKind = "commander" | "lead" | "worker" | "helper";
@@ -148,6 +155,63 @@ export function parseSwarmAgentMarkers(
     declaredDepth: markerDepth(marker(SWARM_LABEL_KEYS.depth)),
     leadFlag: lead === true || lead === "1" || (typeof lead === "string" && lead.toLowerCase() === "true"),
   };
+}
+
+// Resident identity survives assignment changes. Only the live host can attest to the agent and server.
+export interface SwarmWorkerMarkers {
+  rootCommanderId: string;
+  runId: string;
+  generation: number;
+  workerId: string;
+  depth: 1 | 2;
+  createNonce: string | null;
+}
+
+export function buildSwarmWorkerMarkers(input: SwarmWorkerMarkers) {
+  if (!markerId(input.rootCommanderId) || !markerId(input.runId) || !markerId(input.workerId) ||
+      !Number.isSafeInteger(input.generation) || input.generation < 0 || (input.depth !== 1 && input.depth !== 2) ||
+      (input.createNonce !== null && !markerId(input.createNonce))) throw new TypeError("Invalid Swarm worker markers");
+  const keys = SWARM_WORKER_LABEL_KEYS;
+  const labels = {
+    [keys.rootCommanderId]: input.rootCommanderId, [keys.runId]: input.runId,
+    [keys.generation]: String(input.generation), [keys.workerId]: input.workerId, [keys.depth]: String(input.depth),
+  };
+  const metadata = { ...labels, ...(input.createNonce && { [SWARM_METADATA_KEYS.createNonce]: input.createNonce }) };
+  return { labels, metadata };
+}
+
+const workerMarkerKeys = new Set<string>(Object.values(SWARM_WORKER_LABEL_KEYS));
+
+export function parseSwarmWorkerMarkers(
+  labels?: SwarmScopeAgentRecord["labels"], metadata?: SwarmScopeAgentRecord["metadata"],
+): SwarmWorkerMarkers | null {
+  const keys = SWARM_WORKER_LABEL_KEYS;
+  const values = new Map<string, string>();
+  let createNonce: string | null = null;
+  for (const source of [labels, metadata]) {
+    for (const [rawKey, raw] of Object.entries(source ?? {})) {
+      const key = normalizeLabelKey(rawKey);
+      if (key === SWARM_LABEL_KEYS.taskId || key === SWARM_LABEL_KEYS.dispatchId) return null;
+      if (key === SWARM_METADATA_KEYS.createNonce) {
+        createNonce = markerId(raw);
+        if (source === labels || rawKey !== key || !createNonce) return null;
+        continue;
+      }
+      if (!workerMarkerKeys.has(key)) continue;
+      const numeric = key === keys.generation || key === keys.depth;
+      const value = numeric && typeof raw === "number" ? String(raw) : markerId(raw);
+      if (!value || (values.has(key) && values.get(key) !== value)) return null;
+      values.set(key, value);
+    }
+  }
+  const rootCommanderId = values.get(keys.rootCommanderId);
+  const runId = values.get(keys.runId);
+  const workerId = values.get(keys.workerId);
+  const depth = markerDepth(values.get(keys.depth));
+  const generation = Number(values.get(keys.generation));
+  if (!rootCommanderId || !runId || !workerId || !depth || !Number.isSafeInteger(generation) ||
+      generation < 0 || String(generation) !== values.get(keys.generation)) return null;
+  return { rootCommanderId, runId, workerId, generation, depth, createNonce };
 }
 
 interface SwarmScopeOptions {

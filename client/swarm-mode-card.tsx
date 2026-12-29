@@ -10,21 +10,25 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import type { SwarmPoolProjection } from "../shared/contracts.ts";
 import { MAX_MEMBER_CONCURRENCY } from "../shared/settings.ts";
 import {
   DEFAULT_LEAD_MAX_HELPERS,
   isSwarmFixedExpiryInPast,
   MAX_SWARM_MULTIPLIER,
+  resolveSwarmPoolPolicy,
   SWARM_DISPATCH_STYLES,
   SWARM_DURATION_PRESETS_HOURS,
   SWARM_MAX_DEPTH_VALUES,
   SWARM_MULTIPLIER_PRESETS,
   SWARM_PROVIDER_POLICIES,
   SWARM_TARGET_PRESETS,
+  type ResolvedSwarmPoolPolicy,
   type SwarmConcurrencyMode,
   type SwarmDispatchStyle,
   type SwarmDurationHours,
   type SwarmMaxDepth,
+  type SwarmModeSettings,
   type SwarmProviderPolicy,
 } from "../shared/swarm-mode.ts";
 import { messages } from "./messages.ts";
@@ -58,6 +62,8 @@ import {
   type SwarmProviderMutation,
   type SwarmProviderOption,
 } from "./settings-layout-model.ts";
+import { buildSwarmPoolMetrics } from "./swarm-dashboard-model.ts";
+import { swarmMessages } from "./swarm-translations.ts";
 
 type Str = string;
 type Bool = boolean;
@@ -74,6 +80,10 @@ export interface SwarmModeCardProps {
   readonly embedded?: Bool;
   readonly disabled?: Bool;
   readonly resetRevision?: number;
+  /** The live worker pool of a run. Adds its counts to the pool summary. */
+  readonly pool?: SwarmPoolProjection | null;
+  /** The saved settings. The pool summary shows their pool preferences, if there are any. */
+  readonly swarmMode?: SwarmModeSettings | null;
   readonly onToggle: (enabled: Bool) => Promise<Bool> | void;
   readonly onPatch: (patch: SwarmModePatchInput) => Promise<Bool> | void;
   readonly onExpiredFixedToggleBlocked?: () => void;
@@ -121,6 +131,16 @@ export function clampSwarmTargetInput(raw: Str, fallback: number): number {
   return parseMemberConcurrencyInput(raw, fallback);
 }
 
+/** The pool policy, or null when the settings don't have any pool preference. */
+function readSwarmPoolPreferences(
+  swarmMode: SwarmModeSettings | null,
+): ResolvedSwarmPoolPolicy | null {
+  if (!swarmMode) return null;
+  const policy = resolveSwarmPoolPolicy(swarmMode);
+  const keys = Object.keys(policy) as (keyof ResolvedSwarmPoolPolicy)[];
+  return keys.some((key) => swarmMode[key] !== undefined) ? policy : null;
+}
+
 export function SwarmModeCard({
   banner,
   availableProviders,
@@ -133,12 +153,15 @@ export function SwarmModeCard({
   embedded = false,
   disabled = false,
   resetRevision = 0,
+  pool = null,
+  swarmMode = null,
   onToggle,
   onPatch,
   onExpiredFixedToggleBlocked,
   onMutateProviders,
 }: SwarmModeCardProps) {
   const { t, locale: translationLocale } = useTranslation(messages);
+  const { t: ts } = useTranslation(swarmMessages);
   const effectiveLocale = locale || translationLocale;
   const [expanded, setExpanded] = useState<Bool>(
     () => !embedded || banner.active || banner.expired,
@@ -522,6 +545,14 @@ export function SwarmModeCard({
           flexWrap: "wrap",
           alignItems: "center",
           gap: 6,
+        },
+        poolSummaryRow: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: isNarrow ? 12 : 16,
+          paddingBottom: 11,
         },
         badgeBase: {
           borderRadius: 999,
@@ -955,6 +986,12 @@ export function SwarmModeCard({
 
   const bodyVisible = !embedded || expanded;
 
+  const poolPolicy = readSwarmPoolPreferences(swarmMode);
+  const poolMetrics = buildSwarmPoolMetrics(null, pool);
+  // Without saved preferences, a live pool means that pool mode is on.
+  const poolEnabled = poolPolicy?.poolEnabled ?? true;
+  const poolHighlighted = banner.active && poolEnabled;
+
   const renderProviderPill = (option: SwarmProviderOption) => {
     const selected = banner.providers.includes(option.id);
     return (
@@ -1188,6 +1225,57 @@ export function SwarmModeCard({
             ) : null}
           </View>
         </View>
+
+        {poolPolicy || poolMetrics ? (
+          <View testID="swarm-mode-pool-summary" style={styles.poolSummaryRow}>
+            <View
+              style={[
+                styles.badgeBase,
+                poolHighlighted ? styles.swarmBadge : styles.mutedBadge,
+              ]}
+            >
+              <Text
+                style={
+                  poolHighlighted ? styles.swarmBadgeText : styles.mutedBadgeText
+                }
+              >
+                {`${ts("members.workerPool.title")} · ${
+                  poolEnabled ? t("panel.segmentOn") : t("panel.segmentOff")
+                }`}
+              </Text>
+            </View>
+            {poolPolicy?.poolEnabled ? (
+              <View style={[styles.badgeBase, styles.mutedBadge]}>
+                <Text style={styles.mutedBadgeText}>
+                  {`${
+                    poolPolicy.workerPosting === "propose"
+                      ? ts("board.workerProposedBadge")
+                      : ts("board.workerPostedBadge")
+                  } · ${
+                    poolPolicy.workerPosting === "off"
+                      ? t("panel.segmentOff")
+                      : t("panel.segmentOn")
+                  }`}
+                </Text>
+              </View>
+            ) : null}
+            {poolMetrics ? (
+              <Text style={styles.mutedText}>
+                {[
+                  ts("members.workerPool.target", {
+                    count: poolMetrics.desiredWorkers,
+                  }),
+                  ts("members.workerPool.working", {
+                    count: poolMetrics.workingWorkers,
+                  }),
+                  ts("members.workerPool.idle", {
+                    count: poolMetrics.idleWorkers,
+                  }),
+                ].join(" · ")}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
 
         {bodyVisible ? (
           <View style={styles.body}>

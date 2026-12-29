@@ -10,17 +10,21 @@ import {
 import { FeatureValueSchema, MAX_MEMBER_CONCURRENCY, SessionMemberOverridesMapSchema, TeamPresetSchema } from "./settings.ts";
 import { SessionTitleManagementStatusSchema } from "./session-title.ts";
 import {
-  detectSensitiveSwarmSecret, MAX_SWARM_MESSAGES, SwarmBoardSnapshotSchema, SwarmContractStatusSchema,
-  SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
+  detectSensitiveSwarmSecret, MAX_SWARM_MESSAGES, MAX_SWARM_TASKS, SwarmBoardSnapshotSchema, SwarmClaimStatusSchema, SwarmContractStatusSchema,
+  SwarmFailureSchema, SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmFeedbackSchema, SwarmHintSchema, SwarmRunStatusSchema, SwarmTaskStatusSchema,
 } from "./swarm-board.ts";
 import { refineSwarmId, SwarmAuthoritativeCapacitySchema } from "./swarm-capacity.ts";
 import {
-  MAX_SWARM_DATE_MS, SwarmCapacitySummarySchema, SwarmDispatchStyleSchema, SwarmMaxDepthSchema,
-  SwarmModeSettingsSchema, SwarmModeSummarySchema,
+  DEFAULT_SWARM_MAX_PARTICIPANTS, MAX_SWARM_DATE_MS, MAX_SWARM_PENDING_PROPOSALS, MAX_SWARM_PLAN_BATCH,
+  MAX_SWARM_WORKER_POST_BATCH, SwarmCapacitySummarySchema, SwarmDispatchStyleSchema, SwarmMaxDepthSchema,
+  SwarmModeSettingsSchema, SwarmModeSummarySchema, SwarmTaskClaimModeSchema, SwarmTaskSettlementSchema,
 } from "./swarm-mode.ts";
+import { PoolWorkerStateSchema } from "./swarm-worker-pool.ts";
 import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 import {
-  isSafeSwarmPublicId, isSafeSwarmPublicText, redactSwarmReadableText, sanitizeSwarmReadableMessage, swarmUtf8ByteLength,
+  detectSensitiveSwarmUrlUserinfo, isSafeSwarmPublicId, isSafeSwarmPublicText, redactSwarmReadableText,
+  sanitizeSwarmReadableMessage, SwarmCollaborativeSlotInputSchema, SwarmPlanRequestSchema, SwarmPlanTaskSchema,
+  SwarmPoolTargetSchema, swarmUtf8ByteLength, validSwarmWorkspaceTargets,
 } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
 import { MAX_SWARM_CLAIM_PATHS, SwarmClaimPathSchema, SwarmClaimPathsInputSchema, SwarmFileConflictSchema } from "./swarm-claims.ts";
@@ -234,6 +238,109 @@ export const SwarmBoardActionV018Schema = z.enum([
   "events", "claim_files", "release_files", "send_back", "set_brief",
 ]);
 export type SwarmBoardActionV018 = z.infer<typeof SwarmBoardActionV018Schema>;
+
+export const SwarmBoardActionV022Schema = z.enum([
+  ...SwarmBoardActionV018Schema.options, "claim_next", "post_tasks", "propose_tasks",
+]);
+export const SwarmResolutionV022Schema = z.enum([
+  "accept_contract", "unblock_task", "reassign_task", "drop_task", "set_integration_status", "settle_returned_worktree",
+  "reprioritize", "cancel_task", "split_task", "settle_task", "approve_task", "reject_task",
+]);
+export type SwarmBoardActionV022 = z.infer<typeof SwarmBoardActionV022Schema>;
+export type SwarmResolutionV022 = z.infer<typeof SwarmResolutionV022Schema>;
+
+// Use the plan decoder's compact strings and normalized slot paths on both MCP entry points.
+const planTask = SwarmPlanTaskSchema.shape;
+export const SwarmWorkerPostTaskSchema = z.strictObject({
+  roleId: planTask.roleId, title: planTask.title, goal: planTask.goal,
+  writePaths: SwarmCollaborativeSlotInputSchema.shape.writePaths.unwrap().min(1).max(16).optional(),
+  dependsOn: planTask.dependsOn.unwrap().min(1).max(16).optional(),
+});
+export type SwarmWorkerPostTask = z.infer<typeof SwarmWorkerPostTaskSchema>;
+export const swarmPlanV022ExtensionFields = {
+  ...swarmPlanExtensionFields, pool: SwarmPlanRequestSchema.shape.pool, expectedVersion: SwarmPlanRequestSchema.shape.expectedVersion,
+};
+export const swarmPlanTaskV022ExtensionFields = {
+  ...swarmPlanTaskExtensionFields, priority: planTask.priority, claimMode: planTask.claimMode,
+  maxParticipants: planTask.maxParticipants, quorum: planTask.quorum, settlement: planTask.settlement, slots: planTask.slots,
+};
+export const swarmPlanV022InputSchema = SwarmPlanRequestSchema;
+export type SwarmPlanV022Input = z.infer<typeof swarmPlanV022InputSchema>;
+
+const claimId = mcpId.max(64).refine(isSafeSwarmPublicId).refine(value => !detectSensitiveSwarmUrlUserinfo(value));
+export const swarmBoardV022ExtensionFields = {
+  ...swarmBoardExtensionFields, claimId: claimId.optional(), priority: planTask.priority, next: z.boolean().optional(),
+  tasks: z.array(SwarmWorkerPostTaskSchema).min(1).max(MAX_SWARM_WORKER_POST_BATCH).optional(),
+};
+function withoutUrlUserinfo(value: unknown): boolean {
+  if (typeof value === "string") return !detectSensitiveSwarmUrlUserinfo(value);
+  return !value || typeof value !== "object" || Object.values(value).every(withoutUrlUserinfo);
+}
+
+const boardId = SwarmPlanRequestSchema.shape.operationId;
+export const swarmBoardV022InputSchema = z.strictObject({
+  action: SwarmBoardActionV022Schema,
+  ...swarmBoardV022ExtensionFields,
+  operationId: boardId.optional(), taskId: boardId.optional(), expectedVersion: swarmCount.optional(),
+  attempt: z.int().positive().optional(), status: SwarmTaskStatusSchema.optional(),
+  waitingOn: z.array(boardId).max(64).optional(),
+  integrationStatus: SwarmIntegrationStatusSchema.exclude(["none"]).optional(),
+  summary: planTask.title.optional(), evidence: planTask.title.optional(), blocker: planTask.title.optional(),
+  messageKind: SwarmMessageKindSchema.optional(), body: planTask.title.optional(),
+  toAgentId: boardId.optional(), toRoleId: planTask.roleId.optional(),
+  contractKey: boardId.optional(), contractValue: planTask.goal.optional(), breaking: z.boolean().optional(),
+  resolution: SwarmResolutionV022Schema.optional(),
+  sinceRevision: swarmCount.optional(), beforeRevision: z.int().positive().optional(),
+  includeCompleted: z.boolean().optional(), limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
+}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").superRefine((data, ctx) => {
+  const { action, operationId, taskId, expectedVersion, messageKind, resolution } = data;
+  function invalid(field: keyof typeof data) {
+    ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible action field" });
+  }
+  const posting = action === "post_tasks" || action === "propose_tasks";
+  const files = action === "claim_files" || action === "release_files";
+  const returning = action === "send_back";
+  const accept = action === "resolve" && (resolution === "accept_contract" || (!resolution && data.contractKey));
+  if (action !== "read" && action !== "events") {
+    if (!operationId) invalid("operationId");
+    const localVersion = posting || files || returning || action === "claim_next" ||
+      action === "claim" || action === "update" || action === "resolve";
+    if (expectedVersion === undefined || (localVersion && !expectedVersion)) invalid("expectedVersion");
+  }
+  if ((files || returning || action === "claim" || action === "update" || (action === "resolve" && !accept)) && !taskId) {
+    invalid("taskId");
+  }
+  if (accept && !data.contractKey) invalid("contractKey");
+  if (resolution && action !== "resolve") invalid("resolution");
+  if (resolution === "set_integration_status" && !data.integrationStatus) invalid("integrationStatus");
+  if ((files || returning || resolution === "settle_returned_worktree") && !data.attempt) invalid("attempt");
+  if (files !== !!data.paths) invalid("paths");
+  if (returning !== !!data.feedback) invalid("feedback");
+  if (action === "set_brief" ? !data.brief : Object.keys(data).some(key => key.startsWith("brief"))) invalid("brief");
+  if (action === "update" && !data.status) invalid("status");
+  if (data.beforeRevision !== undefined && (action !== "read" || data.sinceRevision !== undefined)) invalid("beforeRevision");
+  if (action === "events") {
+    if (data.beforeSeq !== undefined && data.afterSeq !== undefined) invalid("afterSeq");
+    if (data.limit && data.limit > MAX_SWARM_EVENT_PAGE) invalid("limit");
+  } else if (data.kind || data.beforeSeq !== undefined || data.afterSeq !== undefined) invalid("kind");
+  if (action === "post") {
+    if (!messageKind) invalid("messageKind");
+    if (messageKind === "contract" && !data.contractKey) invalid("contractKey");
+    if (messageKind !== "contract" && (data.contractValue || data.breaking !== undefined)) invalid("contractValue");
+    if (!data.body && !data.contractValue && !data.summary) invalid("body");
+    const targets = [data.toAgentId, data.toRoleId, data.toTaskId].filter(Boolean).length;
+    if (targets > 1 || (messageKind === "mention" && !targets) || (messageKind === "contract" && targets)) invalid("toAgentId");
+  }
+  if (posting && !data.claimId) invalid("claimId");
+  if (data.claimId && !(posting || files || returning || action === "update" || resolution === "settle_task")) invalid("claimId");
+  if ((posting || resolution === "split_task") !== !!data.tasks) invalid("tasks");
+  if (resolution === "split_task" && data.tasks?.length === 1) invalid("tasks");
+  if ((resolution === "reprioritize") !== (data.priority !== undefined)) invalid("priority");
+  if (data.next !== undefined && (action !== "update" || data.status !== "done" || !data.claimId)) invalid("next");
+  if ((resolution === "settle_task" || (data.claimId && data.status === "done")) && !data.evidence) invalid("evidence");
+});
+export type SwarmBoardV022Input = z.infer<typeof swarmBoardV022InputSchema>;
+
 const taskMutation = {
   ...runTarget, operationId: mcpId, taskId: mcpId, expectedVersion: z.int().positive(), attempt: z.int().positive(),
 };
@@ -316,7 +423,26 @@ export function createSwarmWaitingRefResolver(
   };
 }
 
+const collaborationId = swarmId.refine(isSafeSwarmPublicId);
+const poolId = collaborationId.refine(value => !detectSensitiveSwarmUrlUserinfo(value));
+const poolSummary = publicSummary.refine(value => !detectSensitiveSwarmUrlUserinfo(value));
+const participantCount = swarmCount.max(DEFAULT_SWARM_MAX_PARTICIPANTS);
+export const SwarmTaskParticipantSummarySchema = z.strictObject({
+  claimId, slotId: poolId.optional(), workerId: poolId, agentId: poolId, roleId: poolId, workspaceId: poolId.optional(),
+  status: SwarmClaimStatusSchema, summary: poolSummary.optional(), updatedAtMs: swarmCount,
+});
+export type SwarmTaskParticipantSummary = z.infer<typeof SwarmTaskParticipantSummarySchema>;
+const participants = z.array(SwarmTaskParticipantSummarySchema).max(DEFAULT_SWARM_MAX_PARTICIPANTS)
+  .refine(rows => new Set(rows.map(row => row.claimId)).size === rows.length);
+export const SwarmPendingReasonSchema = z.enum([
+  "ready", "waiting_dependency", "waiting_resource", "waiting_role_capacity", "waiting_approval",
+]);
+export type SwarmPendingReason = z.infer<typeof SwarmPendingReasonSchema>;
 export const WorkspaceSwarmTaskSummarySchema = z.strictObject({
+  priority: planTask.priority, claimMode: planTask.claimMode, settlement: planTask.settlement,
+  quorum: planTask.quorum, maxParticipants: planTask.maxParticipants,
+  participantCount: participantCount.optional(), submittedCount: participantCount.optional(),
+  pendingReason: SwarmPendingReasonSchema.optional(), participants: participants.optional(),
   attempt: z.int().positive().optional(), waitingRefs: z.array(SwarmWaitingRefSchema).max(512).optional(),
   blockerSummary: publicSummary.nullish(), needsContractReview: z.boolean().optional(),
   ownerWorkspaceId: swarmId.nullish(), ownerNavigable: z.boolean().optional(),
@@ -350,7 +476,6 @@ export const WorkspaceSwarmMessageSummarySchema = z.strictObject({
   body: swarmSummaryText.max(300),
   createdAtMs: swarmCount,
 });
-const collaborationId = swarmId.refine(isSafeSwarmPublicId);
 export const WorkspaceSwarmContractSummarySchema = z.strictObject({
   contractKey: collaborationId,
   version: z.int().positive(),
@@ -361,6 +486,7 @@ export const WorkspaceSwarmContractSummarySchema = z.strictObject({
   updatedAtMs: swarmCount,
 });
 export const WorkspaceSwarmFileClaimSummarySchema = z.strictObject({
+  claimId: claimId.optional(), slotAttempt: z.int().positive().optional(),
   path: SwarmClaimPathSchema.refine(isSafeSwarmPublicText),
   taskId: collaborationId,
   ownerAgentId: collaborationId,
@@ -394,6 +520,52 @@ export const MAX_SWARM_DASHBOARD_MESSAGE_ROUTES = 50;
 export const MAX_SWARM_DASHBOARD_RECIPIENTS = 12;
 export const MAX_SWARM_DASHBOARD_GRAPH_EDGES = 512;
 export const MAX_SWARM_DASHBOARD_RETAINED_MESSAGES = MAX_SWARM_MESSAGES;
+
+export const SwarmPoolWorkerSummarySchema = z.strictObject({
+  workerId: poolId, agentId: poolId.nullable(), roleId: poolId, provider: poolId, model: poolId.optional(),
+  workspaceId: poolId, state: PoolWorkerStateSchema, currentClaimId: claimId.nullable(), currentTaskId: poolId.nullable(),
+  completedCount: swarmCount, lastActiveAtMs: swarmCount, idleSinceMs: swarmCount.nullable(),
+  retireRequested: z.boolean(), pauseReason: poolSummary.optional(),
+}).refine(worker => (worker.currentClaimId === null) === (worker.currentTaskId === null));
+const queueCount = swarmCount.max(MAX_SWARM_TASKS);
+export const SwarmPoolQueueSummarySchema = z.strictObject({
+  ready: queueCount, waitingDependency: queueCount, waitingResource: queueCount, waitingRoleCapacity: queueCount,
+  waitingApproval: queueCount, pendingProposals: swarmCount.max(MAX_SWARM_PENDING_PROPOSALS),
+});
+export const SwarmCoParticipationEdgeSchema = z.strictObject({
+  fromAgentId: poolId, toAgentId: poolId, taskId: poolId,
+  claimIds: z.array(claimId).min(2).max(DEFAULT_SWARM_MAX_PARTICIPANTS).refine(ids => new Set(ids).size === ids.length),
+}).refine(edge => edge.fromAgentId !== edge.toAgentId);
+export const SWARM_POOL_PROJECTION_VERSION = 1;
+export const SwarmPoolProjectionVersionSchema = z.literal(SWARM_POOL_PROJECTION_VERSION);
+export type SwarmPoolProjectionVersion = z.infer<typeof SwarmPoolProjectionVersionSchema>;
+const poolProjection = z.strictObject({
+  poolProjectionVersion: SwarmPoolProjectionVersionSchema,
+  poolVersion: swarmCount,
+  desiredByRole: z.record(poolId, SwarmPoolTargetSchema.shape.count),
+  workerSummaries: z.array(SwarmPoolWorkerSummarySchema).max(MAX_MEMBER_CONCURRENCY)
+    .refine(rows => new Set(rows.map(row => row.workerId)).size === rows.length),
+  queueSummary: SwarmPoolQueueSummarySchema,
+  coParticipationEdges: z.array(SwarmCoParticipationEdgeSchema).max(MAX_SWARM_DASHBOARD_GRAPH_EDGES).optional(),
+});
+const poolProjectionFields = poolProjection.partial().shape;
+function withinDashboardBudget(projection: object) {
+  return swarmUtf8ByteLength(JSON.stringify(projection)) <= MAX_SWARM_DASHBOARD_PROJECTION_BYTES;
+}
+export const SwarmPoolProjectionSchema = poolProjection.refine(withinDashboardBudget);
+export type SwarmPoolWorkerSummary = z.infer<typeof SwarmPoolWorkerSummarySchema>;
+export type SwarmPoolQueueSummary = z.infer<typeof SwarmPoolQueueSummarySchema>;
+export type SwarmCoParticipationEdge = z.infer<typeof SwarmCoParticipationEdgeSchema>;
+export type SwarmPoolProjection = z.infer<typeof SwarmPoolProjectionSchema>;
+
+// A board or delta can carry the negotiated pool fields without the v1 dashboard envelope.
+function withinEmbeddedPoolBudget(snapshot: Partial<SwarmPoolProjection>) {
+  const { poolProjectionVersion, poolVersion, desiredByRole, workerSummaries, queueSummary, coParticipationEdges } = snapshot;
+  if (!desiredByRole && !workerSummaries && !coParticipationEdges) return true;
+  return withinDashboardBudget({
+    poolProjectionVersion, poolVersion, desiredByRole, workerSummaries, queueSummary, coParticipationEdges,
+  });
+}
 
 const dashboardAgentFields = {
   agentId: collaborationId,
@@ -457,6 +629,7 @@ export const SwarmDashboardGraphSchema = z.strictObject({
 });
 
 export const SwarmDashboardProjectionV1Schema = z.strictObject({
+  ...poolProjectionFields,
   version: SwarmDashboardProjectionVersionSchema,
   rootCommanderId: collaborationId,
   runId: collaborationId.nullable(),
@@ -483,8 +656,7 @@ export const SwarmDashboardProjectionV1Schema = z.strictObject({
   messageRoutes.length <= graph.retainedMessageCount &&
   new Set(messageRoutes.map(route => route.messageId)).size === messageRoutes.length &&
   messageRoutes.every(route => route.revision > graph.evictedThroughRevision && route.revision <= revision))
-  .refine(projection => swarmUtf8ByteLength(JSON.stringify(projection)) <= MAX_SWARM_DASHBOARD_PROJECTION_BYTES,
-    "Dashboard projection exceeds the UTF-8 byte limit");
+  .refine(withinDashboardBudget, "Dashboard projection exceeds the UTF-8 byte limit");
 
 export type SwarmDashboardProjectionVersion = z.infer<typeof SwarmDashboardProjectionVersionSchema>;
 export type SwarmDashboardMember = z.infer<typeof SwarmDashboardMemberSchema>;
@@ -506,6 +678,7 @@ export const WorkspaceSwarmBoardCountsSchema = z.strictObject({
 });
 export const WorkspaceSwarmBoardSummarySchema = z.strictObject({
   ...collaborationFields,
+  ...poolProjectionFields,
   runId: swarmId,
   generation: swarmCount,
   status: SwarmRunStatusSchema,
@@ -520,7 +693,7 @@ export const WorkspaceSwarmBoardSummarySchema = z.strictObject({
   watchdog: SwarmWatchdogSummarySchema,
 }).refine(({ authoritativeCapacity }) => Object.entries(authoritativeCapacity.byRole).every(
   ([key, role]) => !detectSensitiveSwarmSecret(key) && !detectSensitiveSwarmSecret(role.roleId),
-), "SENSITIVE_CONTENT_REJECTED");
+), "SENSITIVE_CONTENT_REJECTED").refine(withinEmbeddedPoolBudget);
 
 export const providerCatalogInputSchema = z.object({ cwd: z.string().optional(), refresh: z.boolean().optional() });
 export const providerCatalogOutputSchema = z.object({
@@ -571,6 +744,7 @@ export const workspaceTeamStateOutputSchema = z.object({
   swarmCapacity: SwarmCapacitySummarySchema.optional(),
   swarmBoard: WorkspaceSwarmBoardSummarySchema.optional(),
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
+  poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
   activeCommanderId: z.string().nullable().optional(),
   sessionTitleManagement: SessionTitleManagementSummarySchema.optional(),
   sessionMemberOverrides: SessionMemberOverridesMapSchema.default({}),
@@ -627,6 +801,7 @@ export const swarmUpdatesEventSchema = z.strictObject({
 export const swarmBoardDetailInputSchema = z.strictObject({
   ...swarmUpdatesInputSchema.shape,
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
+  poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
 });
 function matchesDashboardSnapshot(
   dashboard: SwarmDashboardProjectionV1,
@@ -664,15 +839,18 @@ export const swarmEventsOutputSchema = z.strictObject({
 export const swarmChangesInputSchema = z.strictObject({
   ...runScope, afterSeq: swarmCount, limit: z.int().min(1).max(MAX_SWARM_EVENT_PAGE).default(DEFAULT_SWARM_EVENT_PAGE),
   dashboardVersion: SwarmDashboardProjectionVersionSchema.optional(),
+  poolProjectionVersion: SwarmPoolProjectionVersionSchema.optional(),
 });
 export const swarmChangesOutputSchema = z.strictObject({
   ...collaborationFields,
+  ...poolProjectionFields,
   dashboard: SwarmDashboardProjectionV1Schema.nullish(),
   ...pageFields, evictedThroughSeq: swarmCount.optional(), tasks: z.array(WorkspaceSwarmTaskSummarySchema).max(512), counts: WorkspaceSwarmBoardCountsSchema.optional(),
   authoritativeCapacity: SwarmAuthoritativeCapacitySchema.optional(), watchdog: SwarmWatchdogSummarySchema.optional(),
   recentMessages: z.array(WorkspaceSwarmMessageSummarySchema).max(MAX_SWARM_DASHBOARD_MESSAGE_ROUTES).optional(), brief: SwarmBriefSummarySchema.nullish(),
   changedSections: sections,
-}).refine(page => !page.dashboard || matchesDashboardSnapshot(page.dashboard, page));
+}).refine(page => !page.dashboard || matchesDashboardSnapshot(page.dashboard, page))
+  .refine(withinEmbeddedPoolBudget);
 export const swarmBriefDecisionInputSchema = z.strictObject({
   ...runScope, expectedVersion: swarmCount, briefVersion: z.int().positive(),
   operationId: swarmId, decision: z.enum(["confirm", "cancel"]),
@@ -681,6 +859,76 @@ export const swarmBriefDecisionOutputSchema = z.strictObject({
   boardStatus: SwarmRunStatusSchema.optional(),
   ok: z.boolean(), revision: swarmCount, eventSeq: swarmCount, brief: SwarmBriefSummarySchema.nullable(), error: rpcError,
 });
+
+// The host verifies the caller. Scope IDs select a run and never confer a role.
+const poolScope = {
+  serverId: poolId.optional(), workspaceId: poolId, rootCommanderId: poolId,
+  runId: poolId.optional(), generation: z.int().positive().optional(),
+};
+const poolWrite = { ...poolScope, operationId: boardId, expectedVersion: swarmCount };
+const poolWriteResult = {
+  ok: z.boolean(), mode: z.enum(["applied", "proposed", "rejected"]), code: SwarmFailureSchema.shape.code.optional(),
+  revision: swarmCount.optional(), poolVersion: swarmCount.optional(), message: poolSummary.optional(), replayed: z.boolean().optional(),
+};
+const poolTask = SwarmPlanTaskSchema.safeExtend({ writePaths: SwarmCollaborativeSlotInputSchema.shape.writePaths });
+export const swarmPoolMutateInputSchema = z.strictObject({
+  ...poolWrite,
+  action: z.enum(["enqueue", "scale_pool", "reprioritize", "cancel_task", "split_task", "settle_task", "send_back"]),
+  pool: swarmPlanV022ExtensionFields.pool,
+  tasks: z.array(poolTask).min(1).max(MAX_SWARM_PLAN_BATCH).refine(validSwarmWorkspaceTargets).optional(),
+  taskId: poolId.optional(), claimId: claimId.optional(), attempt: z.int().positive().optional(),
+  priority: planTask.priority, evidence: planTask.title.optional(), feedback: SwarmFeedbackSchema.optional(),
+}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").superRefine((input, ctx) => {
+  const { action, tasks } = input;
+  function invalid(field: keyof typeof input) {
+    ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible pool mutation field" });
+  }
+  const targeted = action !== "enqueue" && action !== "scale_pool";
+  if (targeted !== !!input.taskId) invalid("taskId");
+  if (targeted && !input.expectedVersion) invalid("expectedVersion");
+  if (action === "scale_pool" ? !input.pool?.length : action !== "enqueue" && input.pool) invalid("pool");
+  if ((action === "enqueue" || action === "split_task") !== !!tasks) invalid("tasks");
+  if (action === "split_task" && tasks?.length === 1) invalid("tasks");
+  if ((action === "reprioritize") !== (input.priority !== undefined)) invalid("priority");
+  if ((action === "send_back") !== !!input.attempt) invalid("attempt");
+  if ((action === "send_back") !== !!input.feedback) invalid("feedback");
+  if ((action === "settle_task") !== !!input.evidence) invalid("evidence");
+  if (input.claimId && action !== "send_back" && action !== "settle_task") invalid("claimId");
+});
+export const swarmPoolMutateOutputSchema = z.strictObject({
+  ...poolWriteResult, enqueued: swarmCount.max(MAX_SWARM_PLAN_BATCH).optional(),
+});
+export const swarmPoolDecideInputSchema = z.strictObject({
+  ...poolWrite,
+  decision: z.enum(["approve_task", "reject_task", "approve_authorization", "reject_authorization"]),
+  taskId: poolId.optional(), authorizationId: poolId.optional(), reason: SwarmFeedbackSchema.optional(),
+}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").refine(input =>
+  input.decision === "approve_task" || input.decision === "reject_task"
+    ? !!input.taskId && !input.authorizationId
+    : !!input.authorizationId && !input.taskId, "Decision requires the matching target");
+export const swarmPoolDecideOutputSchema = z.strictObject(poolWriteResult);
+export const swarmPoolDetailInputSchema = z.strictObject({
+  ...poolScope, taskId: poolId, includeLateProposals: z.boolean().optional(),
+});
+const participation = SwarmTaskParticipantSummarySchema.extend({
+  status: SwarmClaimStatusSchema.extract(["submitted", "failed", "revoked"]),
+  taskAttempt: z.int().positive().optional(), slotAttempt: z.int().positive().optional(),
+});
+const lateProposalSummary = z.strictObject({
+  claimId: claimId.optional(), authorAgentId: poolId, attempt: z.int().positive(),
+  status: z.enum(["done", "failed"]), summary: poolSummary.optional(), createdAtMs: swarmCount, revision: z.int().positive(),
+});
+export const swarmPoolDetailOutputSchema = z.strictObject({
+  ok: z.boolean(), taskId: poolId, claimMode: SwarmTaskClaimModeSchema, settlement: SwarmTaskSettlementSchema.optional(),
+  quorum: planTask.quorum, participants, participations: z.array(participation).max(MAX_SWARM_TASKS),
+  lateProposals: z.array(lateProposalSummary).max(MAX_SWARM_TASKS).optional(), code: SwarmFailureSchema.shape.code.optional(),
+});
+export type SwarmPoolMutateInput = z.input<typeof swarmPoolMutateInputSchema>;
+export type SwarmPoolMutateOutput = z.infer<typeof swarmPoolMutateOutputSchema>;
+export type SwarmPoolDecideInput = z.input<typeof swarmPoolDecideInputSchema>;
+export type SwarmPoolDecideOutput = z.infer<typeof swarmPoolDecideOutputSchema>;
+export type SwarmPoolDetailInput = z.input<typeof swarmPoolDetailInputSchema>;
+export type SwarmPoolDetailOutput = z.infer<typeof swarmPoolDetailOutputSchema>;
 
 export const SWARM_AUTO_DISPATCH_REASON_CODES = [
   "MODE_CEILING_EXCEEDED", "MODE_CEILING_UNVERIFIED", "MODE_REAPPROVAL_REQUIRED", "LEAD_CEILING_EXCEEDED",
@@ -854,6 +1102,15 @@ export const getSwarmChangesRpc = defineRpc({
 });
 export const decideSwarmBriefRpc = defineRpc({
   name: "team.swarm_brief_decide", input: swarmBriefDecisionInputSchema, output: swarmBriefDecisionOutputSchema,
+});
+export const mutateSwarmPoolRpc = defineRpc({
+  name: "team.swarm_pool_mutate", input: swarmPoolMutateInputSchema, output: swarmPoolMutateOutputSchema,
+});
+export const decideSwarmPoolRpc = defineRpc({
+  name: "team.swarm_pool_decide", input: swarmPoolDecideInputSchema, output: swarmPoolDecideOutputSchema,
+});
+export const getSwarmPoolDetailRpc = defineRpc({
+  name: "team.swarm_pool_detail", input: swarmPoolDetailInputSchema, output: swarmPoolDetailOutputSchema,
 });
 export const workspaceBadgesSubscription = defineSubscription({
   name: "team.workspace_badges", input: workspaceBadgesInputSchema, event: WorkspaceBadgesEventSchema,

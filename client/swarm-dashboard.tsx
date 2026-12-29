@@ -9,7 +9,13 @@ import {
 } from "@getpaseo/plugin/client";
 
 type PluginTheme = PluginSurfaceProps["theme"];
-import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import {
+  Icon,
+  Loading,
+  ScrollView,
+  TextInput,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
 import type { ComponentType } from "react";
 import {
   useCallback,
@@ -35,11 +41,27 @@ import {
   decideSwarmBriefRpc,
   getWorkspaceTeamStateRpc,
   type SwarmDashboardProjectionVersion,
+  type SwarmPoolMutateInput,
+  type SwarmPoolProjection,
+  type SwarmPoolProjectionVersion,
   type SwarmRoleKind,
   type WorkspaceSwarmBoardSummary,
   type WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import { TEAM_MANAGER_ICON } from "../shared/icon.ts";
+import { MAX_SWARM_MESSAGE_CHARS } from "../shared/swarm-board.ts";
+import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
+import type { SwarmEvent } from "../shared/swarm-events.ts";
+import {
+  DEFAULT_SWARM_MAX_PARTICIPANTS,
+  DEFAULT_SWARM_TASK_PRIORITY,
+  MAX_SWARM_PLAN_BATCH,
+  MAX_SWARM_TASK_PRIORITY,
+  MIN_SWARM_TASK_PRIORITY,
+  type SwarmTaskClaimMode,
+  type SwarmTaskSettlement,
+} from "../shared/swarm-mode.ts";
+import { MAX_SWARM_CONTRACT_CHARS } from "../shared/swarm-plan.ts";
 import {
   isPanelTabVisible,
   type SwarmDashboardPresenceRegistry,
@@ -51,9 +73,12 @@ import {
   SwarmActivityController,
   type SwarmActivitySnapshot,
   type SwarmActivityTransport,
+  type SwarmPoolWriteResult,
 } from "./swarm-activity-store.ts";
 import {
   DEFAULT_BOARD_MESSAGE_FILTER,
+  resolveBoardParticipantDisplay,
+  type BoardAgentDisplayMap,
   type BoardMessageFilter,
   type BoardOutOfWindowActivityClue,
 } from "./swarm-board-model.ts";
@@ -63,11 +88,13 @@ import {
   buildSwarmBriefDecisionInput,
   buildSwarmContractOffsetKey,
   buildSwarmDashboardAgentDisplayPartsMap,
+  buildSwarmPoolMetrics,
   buildSwarmTaskMessageLinkMap,
   canConsumeSwarmDashboardRetarget,
   classifySwarmDashboardLayout,
   computeDashboardContractScrollY,
   computeDashboardTaskScrollY,
+  createSwarmPoolOperationId,
   DEFAULT_SWARM_DASHBOARD_TAB_STATE,
   groupDashboardTasks,
   isSwarmBriefPendingConfirmation,
@@ -98,17 +125,23 @@ import {
 import {
   SwarmMembersView,
   SwarmOtherAgentsSummaryCard,
+  type SwarmMembersViewProps,
 } from "./swarm-members.tsx";
 import {
   SwarmMessageBoard,
   type SwarmMessageBoardJumpRequest,
 } from "./swarm-message-board.tsx";
 import {
+  describeSwarmPoolError,
   SwarmTaskDependencyBadges,
   SwarmTaskMetaBadges,
   SwarmTaskOwnerLink,
+  SwarmTaskParticipants,
+  SwarmTaskPoolBadges,
+  type SwarmTranslator,
 } from "./swarm-task-links.tsx";
 import {
+  buildSwarmTaskCardModel,
   clearTaskHighlightIfMatching,
   INITIAL_TASK_HIGHLIGHT_STATE,
   navigateToSwarmAgent,
@@ -225,6 +258,1114 @@ const EMPTY_SNAPSHOT: SwarmActivitySnapshot = {
 
 const NOOP_SUBSCRIBE = () => () => {};
 
+/** A board shows no more of a task title than this. */
+const MAX_POOL_TASK_TITLE_CHARS = 160;
+
+const POOL_QUEUE_REASONS = [
+  "ready",
+  "waitingDependency",
+  "waitingResource",
+  "waitingRoleCapacity",
+  "waitingApproval",
+] as const;
+
+type PoolActionNotice = NonNullable<SwarmMembersViewProps["poolActionNotice"]>;
+type PoolTaskSpecs = NonNullable<SwarmPoolMutateInput["tasks"]>;
+type PoolTaskDecision = "approve_task" | "reject_task";
+
+interface PoolWrite {
+  readonly kind: "scale" | "enqueue" | "decide";
+  /** The proposal, when `kind` is `decide`. */
+  readonly taskId?: string;
+  readonly appliedText: string;
+}
+
+interface UnconfirmedPoolWrite {
+  readonly content: string;
+  readonly operationId: string;
+  readonly expectedVersion: number;
+}
+
+/**
+ * Sends a pool write under an operation ID and the version the user saw.
+ *
+ * A write without a receipt may have been applied all the same. `unconfirmed`
+ * keeps it per `target`, so that sending the same content again repeats its ID
+ * and version and the server recognizes the retry.
+ */
+async function sendRetryablePoolWrite<Content extends object>({
+  unconfirmed,
+  target,
+  content,
+  expectedVersion,
+  send,
+}: {
+  readonly unconfirmed: Map<string, UnconfirmedPoolWrite>;
+  readonly target: string;
+  readonly content: Content;
+  readonly expectedVersion: number;
+  readonly send: (
+    request: Content & Omit<UnconfirmedPoolWrite, "content">,
+  ) => Promise<SwarmPoolWriteResult>;
+}): Promise<SwarmPoolWriteResult> {
+  const serialized = JSON.stringify(content);
+  const previous = unconfirmed.get(target);
+  const write =
+    previous?.content === serialized
+      ? previous
+      : {
+          content: serialized,
+          operationId: createSwarmPoolOperationId(),
+          expectedVersion,
+        };
+  const result = await send({
+    ...content,
+    operationId: write.operationId,
+    expectedVersion: write.expectedVersion,
+  });
+  if ("receipt" in result) unconfirmed.delete(target);
+  else unconfirmed.set(target, write);
+  return result;
+}
+
+function describePoolWriteResult(
+  result: SwarmPoolWriteResult,
+  appliedText: string,
+  t: SwarmTranslator,
+): PoolActionNotice {
+  switch (result.status) {
+    case "applied":
+      return { kind: "applied", text: appliedText };
+    case "proposed":
+      return { kind: "proposed", text: t("pool.result.proposed") };
+    case "rejected": {
+      const { code, message } = result.receipt;
+      const reason = code ? describeSwarmPoolError(code, t) : message;
+      return {
+        kind: "rejected",
+        text: reason
+          ? t("pool.rejectedReason", { reason })
+          : t("pool.result.rejected"),
+      };
+    }
+    case "failed":
+      return {
+        kind: "failed",
+        text: t("pool.requestFailed", { error: result.error }),
+      };
+    case "unavailable":
+      return { kind: "failed", text: t("pool.notice.unavailable") };
+  }
+}
+
+/**
+ * The proposals waiting for a decision, or null when they can't be told apart:
+ * until the Brief is confirmed, the server reports `waiting_approval` for every
+ * pending task, proposed or not.
+ */
+function findPoolProposals(
+  board: WorkspaceSwarmBoardSummary,
+  pool: SwarmPoolProjection,
+): readonly WorkspaceSwarmTaskSummary[] | null {
+  const waiting = board.tasks.filter(
+    (task) =>
+      buildSwarmTaskCardModel(task).pendingReason === "waiting_approval",
+  );
+  const { pendingProposals } = pool.queueSummary;
+  if (
+    !isSwarmBriefPendingConfirmation(board.brief) ||
+    waiting.length === pendingProposals
+  ) {
+    return waiting;
+  }
+  return pendingProposals === 0 ? [] : null;
+}
+
+/** Who proposed each task, as far back as the loaded events go. */
+function findPoolProposers(
+  events: readonly SwarmEvent[],
+  agentDisplayMap: BoardAgentDisplayMap,
+): ReadonlyMap<string, string> {
+  const labelByTaskId = new Map<string, string>();
+  for (const { kind, taskId, actorAgentId, actorRoleId } of events) {
+    if (kind !== "task_created" || !taskId || !actorAgentId) continue;
+    labelByTaskId.set(
+      taskId,
+      resolveBoardParticipantDisplay(actorAgentId, actorRoleId, agentDisplayMap)
+        .fullLabel,
+    );
+  }
+  return labelByTaskId;
+}
+
+/** Every role that can get a task. The roles already in the run come first. */
+function listPoolRoleIds(
+  board: WorkspaceSwarmBoardSummary,
+  pool: SwarmPoolProjection,
+  capacity: SwarmAuthoritativeCapacity | null,
+): readonly string[] {
+  const byLowerCase = new Map<string, string>();
+  for (const roleId of [
+    ...Object.keys(pool.desiredByRole),
+    ...pool.workerSummaries.map((worker) => worker.roleId),
+    ...board.tasks.map((task) => task.roleId),
+    // Lists the whole team, but spells every role in lower case.
+    ...Object.keys(capacity?.byRole ?? {}),
+  ]) {
+    const key = roleId.toLowerCase();
+    if (!byLowerCase.has(key)) byLowerCase.set(key, roleId);
+  }
+  return [...byLowerCase.values()];
+}
+
+interface PoolTaskDraft {
+  readonly key: number;
+  readonly title: string;
+  readonly goal: string;
+  readonly roleId: string | null;
+  readonly priority: number;
+  readonly claimMode: SwarmTaskClaimMode;
+  readonly maxParticipants: number;
+  readonly settlement: SwarmTaskSettlement;
+  readonly quorum: number;
+  readonly dependsOn: readonly string[];
+  /** As typed: paths on separate lines or with commas between them. */
+  readonly writePaths: string;
+}
+
+function createPoolTaskDraft(
+  key: number,
+  roleIds: readonly string[],
+): PoolTaskDraft {
+  return {
+    key,
+    title: "",
+    goal: "",
+    roleId: roleIds.length === 1 ? roleIds[0] : null,
+    priority: DEFAULT_SWARM_TASK_PRIORITY,
+    claimMode: "exclusive",
+    maxParticipants: 2,
+    settlement: "all",
+    quorum: 2,
+    dependsOn: [],
+    writePaths: "",
+  };
+}
+
+function getDraftQuorum(draft: PoolTaskDraft): number {
+  return Math.min(draft.quorum, draft.maxParticipants);
+}
+
+/** Returns null while any task lacks a title, a goal, or a role. */
+function buildPoolTaskSpecs(
+  drafts: readonly PoolTaskDraft[],
+): PoolTaskSpecs | null {
+  const specs: PoolTaskSpecs = [];
+  for (const draft of drafts) {
+    const title = draft.title.trim();
+    const goal = draft.goal.trim();
+    if (!title || !goal || !draft.roleId) return null;
+    const writePaths = draft.writePaths
+      .split(/[\n,，;；]/)
+      .map((path) => path.trim())
+      .filter(Boolean);
+    specs.push({
+      roleId: draft.roleId,
+      title,
+      goal,
+      priority: draft.priority,
+      claimMode: draft.claimMode,
+      ...(draft.claimMode === "collaborative" && {
+        maxParticipants: draft.maxParticipants,
+        settlement: draft.settlement,
+        ...(draft.settlement === "quorum" && { quorum: getDraftQuorum(draft) }),
+        // Participants may only write when each has a worktree of their own.
+        ...(writePaths.length > 0 && { isolation: "worktree" as const }),
+      }),
+      ...(draft.dependsOn.length > 0 && { dependsOn: [...draft.dependsOn] }),
+      ...(writePaths.length > 0 && { writePaths }),
+    });
+  }
+  return specs;
+}
+
+type PoolFormStyles = ReturnType<typeof createPoolFormStyles>;
+
+function createPoolFormStyles({ colors }: PluginTheme) {
+  return StyleSheet.create({
+    panel: {
+      gap: 10,
+      paddingTop: 10,
+      borderTopWidth: 1,
+      borderTopColor: colors.border,
+    },
+    item: {
+      gap: 8,
+      padding: 10,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+    },
+    itemHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    heading: {
+      color: colors.foreground,
+      fontSize: 12.5,
+      fontWeight: "700",
+      lineHeight: 17,
+    },
+    mutedText: {
+      color: colors.foregroundMuted,
+      fontSize: 11.5,
+      lineHeight: 16,
+    },
+    errorText: {
+      color: colors.statusDanger,
+      fontSize: 11.5,
+      lineHeight: 16,
+    },
+    columns: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      gap: 12,
+    },
+    column: {
+      flexGrow: 1,
+      flexShrink: 1,
+      flexBasis: 280,
+      minWidth: 0,
+      gap: 10,
+    },
+    field: {
+      gap: 4,
+    },
+    fieldLabelRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+    },
+    fieldLabel: {
+      color: colors.foregroundMuted,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    textField: {
+      width: "100%",
+      paddingHorizontal: 10,
+      paddingVertical: 7,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+      color: colors.foreground,
+      fontSize: 12.5,
+    },
+    textFieldMultiline: {
+      minHeight: 72,
+      textAlignVertical: "top",
+    },
+    choices: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    choice: {
+      maxWidth: 260,
+      flexShrink: 1,
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+    },
+    choiceSelected: {
+      borderColor: colors.accent,
+      backgroundColor: `${colors.accent}20`,
+    },
+    choiceText: {
+      color: colors.foregroundMuted,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    choiceTextSelected: {
+      color: colors.accent,
+    },
+    actions: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    btn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 5,
+      paddingHorizontal: 9,
+      paddingVertical: 5,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+    },
+    btnPrimary: {
+      borderColor: colors.accent,
+      backgroundColor: colors.accent,
+    },
+    btnDisabled: {
+      opacity: 0.5,
+    },
+    btnText: {
+      fontSize: 11.5,
+      fontWeight: "600",
+    },
+  });
+}
+
+interface PoolFormPartProps {
+  readonly theme: PluginTheme;
+  readonly styles: PoolFormStyles;
+}
+
+interface PoolButtonProps extends PoolFormPartProps {
+  readonly testID: string;
+  readonly label: string;
+  readonly icon?: string;
+  readonly tone?: "primary" | "warning" | "danger";
+  /** Set on a button that opens a part of the page. */
+  readonly expanded?: boolean;
+  readonly disabled?: boolean;
+  readonly onPress: () => void;
+}
+
+function PoolButton({
+  testID,
+  label,
+  icon,
+  tone,
+  expanded,
+  disabled = false,
+  theme: { colors },
+  styles,
+  onPress,
+}: PoolButtonProps) {
+  const tint =
+    tone === "warning"
+      ? colors.statusWarning
+      : tone === "danger"
+        ? colors.statusDanger
+        : null;
+  const color =
+    tint ?? (tone === "primary" ? colors.accentForeground : colors.foreground);
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityState={{ disabled, expanded }}
+      disabled={disabled}
+      onPress={onPress}
+      style={[
+        styles.btn,
+        tone === "primary" ? styles.btnPrimary : null,
+        tint
+          ? { borderColor: `${tint}48`, backgroundColor: `${tint}18` }
+          : null,
+        disabled ? styles.btnDisabled : null,
+      ]}
+    >
+      {icon ? <Icon name={icon} size={12} color={color} /> : null}
+      <Text style={[styles.btnText, { color }]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+interface PoolTextFieldProps extends PoolFormPartProps {
+  readonly testID: string;
+  readonly label: string;
+  readonly value: string;
+  readonly placeholder?: string;
+  readonly maxLength?: number;
+  readonly multiline?: boolean;
+  readonly locked: boolean;
+  readonly onChangeText: (text: string) => void;
+}
+
+function PoolTextField({
+  testID,
+  label,
+  value,
+  placeholder,
+  maxLength,
+  multiline = false,
+  locked,
+  theme,
+  styles,
+  onChangeText,
+}: PoolTextFieldProps) {
+  return (
+    <View style={styles.field}>
+      <Text style={styles.fieldLabel}>{label}</Text>
+      <TextInput
+        testID={testID}
+        accessibilityLabel={label}
+        value={value}
+        onChangeText={onChangeText}
+        placeholder={placeholder}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        maxLength={maxLength}
+        multiline={multiline}
+        editable={!locked}
+        style={[styles.textField, multiline ? styles.textFieldMultiline : null]}
+      />
+    </View>
+  );
+}
+
+interface PoolChoice<Value> {
+  readonly value: Value;
+  readonly label: string;
+}
+
+function toNumberChoices(
+  from: number,
+  to: number,
+  prefix = "",
+): readonly PoolChoice<number>[] {
+  return Array.from({ length: to - from + 1 }, (_, index) => ({
+    value: from + index,
+    label: `${prefix}${from + index}`,
+  }));
+}
+
+const PRIORITY_CHOICES = toNumberChoices(
+  MIN_SWARM_TASK_PRIORITY,
+  MAX_SWARM_TASK_PRIORITY,
+  "P",
+);
+const PARTICIPANT_CHOICES = toNumberChoices(2, DEFAULT_SWARM_MAX_PARTICIPANTS);
+
+interface PoolChoicesProps<Value> {
+  readonly testID: string;
+  /** Names the field for screen readers. */
+  readonly label: string;
+  readonly choices: readonly PoolChoice<Value>[];
+  readonly selected: readonly Value[];
+  readonly locked: boolean;
+  readonly styles: PoolFormStyles;
+  readonly onSelect: (value: Value) => void;
+}
+
+function PoolChoices<Value extends string | number>({
+  testID,
+  label,
+  choices,
+  selected,
+  locked,
+  styles,
+  onSelect,
+}: PoolChoicesProps<Value>) {
+  return (
+    <View style={styles.choices}>
+      {choices.map((choice) => {
+        const isSelected = selected.includes(choice.value);
+        return (
+          <Pressable
+            key={choice.value}
+            testID={`${testID}-${choice.value}`}
+            accessibilityRole="button"
+            accessibilityLabel={`${label}: ${choice.label}`}
+            accessibilityState={{ selected: isSelected, disabled: locked }}
+            disabled={locked}
+            onPress={() => onSelect(choice.value)}
+            style={[styles.choice, isSelected ? styles.choiceSelected : null]}
+          >
+            <Text
+              numberOfLines={1}
+              style={[
+                styles.choiceText,
+                isSelected ? styles.choiceTextSelected : null,
+              ]}
+            >
+              {choice.label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+interface PoolChoiceFieldProps<Value> extends PoolChoicesProps<Value> {
+  readonly hint?: string;
+}
+
+function PoolChoiceField<Value extends string | number>({
+  hint,
+  ...choicesProps
+}: PoolChoiceFieldProps<Value>) {
+  const { label, styles } = choicesProps;
+  return (
+    <View style={styles.field}>
+      <Text style={styles.fieldLabel}>{label}</Text>
+      <PoolChoices {...choicesProps} />
+      {hint ? <Text style={styles.mutedText}>{hint}</Text> : null}
+    </View>
+  );
+}
+
+interface PoolDependencyFieldProps extends PoolFormPartProps {
+  readonly testID: string;
+  readonly tasks: readonly WorkspaceSwarmTaskSummary[];
+  readonly selected: readonly string[];
+  readonly locked: boolean;
+  readonly onChange: (taskIds: readonly string[]) => void;
+}
+
+/** Lists only the selected tasks until it is opened, since a run can have hundreds. */
+function PoolDependencyField({
+  testID,
+  tasks,
+  selected,
+  locked,
+  theme,
+  styles,
+  onChange,
+}: PoolDependencyFieldProps) {
+  const { t } = useTranslation(swarmMessages);
+  const [isOpen, setIsOpen] = useState(false);
+  const label = t("pool.enqueueForm.dependsOnLabel");
+  const listed = tasks.filter(
+    ({ taskId, status }) =>
+      selected.includes(taskId) ||
+      (isOpen && status !== "done" && status !== "failed"),
+  );
+
+  return (
+    <View style={styles.field}>
+      <Pressable
+        testID={testID}
+        accessibilityRole="button"
+        accessibilityState={{ expanded: isOpen }}
+        onPress={() => setIsOpen((prev) => !prev)}
+        style={styles.fieldLabelRow}
+      >
+        <Text style={styles.fieldLabel}>{label}</Text>
+        <Icon
+          name={isOpen ? "ChevronDown" : "ChevronRight"}
+          size={12}
+          color={theme.colors.foregroundMuted}
+        />
+      </Pressable>
+      {listed.length > 0 ? (
+        <PoolChoices
+          testID={testID}
+          label={label}
+          choices={listed.map(({ taskId, title }) => ({
+            value: taskId,
+            label: `${taskId} · ${title}`,
+          }))}
+          selected={selected}
+          locked={locked}
+          styles={styles}
+          onSelect={(taskId) =>
+            onChange(
+              selected.includes(taskId)
+                ? selected.filter((id) => id !== taskId)
+                : [...selected, taskId],
+            )
+          }
+        />
+      ) : null}
+    </View>
+  );
+}
+
+interface PoolTaskFieldsProps extends PoolFormPartProps {
+  readonly draft: PoolTaskDraft;
+  readonly position: number;
+  readonly tasks: readonly WorkspaceSwarmTaskSummary[];
+  readonly roleIds: readonly string[];
+  readonly locked: boolean;
+  readonly onChange: (changes: Partial<PoolTaskDraft>) => void;
+  /** Left out for the only task in the form. */
+  readonly onRemove?: () => void;
+}
+
+function PoolTaskFields({
+  draft,
+  position,
+  tasks,
+  roleIds,
+  locked,
+  theme,
+  styles,
+  onChange,
+  onRemove,
+}: PoolTaskFieldsProps) {
+  const { t } = useTranslation(swarmMessages);
+  const part = { locked, theme, styles };
+  const testID = `swarm-pool-draft-${position}`;
+
+  return (
+    <View testID={testID} style={styles.item}>
+      {onRemove ? (
+        <View style={styles.itemHeader}>
+          <Text style={styles.heading}>#{position}</Text>
+          <PoolButton
+            testID={`${testID}-remove`}
+            icon="X"
+            label={t("pool.enqueueForm.removeRowAction")}
+            disabled={locked}
+            theme={theme}
+            styles={styles}
+            onPress={onRemove}
+          />
+        </View>
+      ) : null}
+
+      <View style={styles.columns}>
+        <View style={styles.column}>
+          <PoolTextField
+            testID={`${testID}-title`}
+            label={t("pool.enqueueForm.titleLabel")}
+            placeholder={t("pool.enqueueForm.titlePlaceholder")}
+            value={draft.title}
+            maxLength={MAX_POOL_TASK_TITLE_CHARS}
+            onChangeText={(title) => onChange({ title })}
+            {...part}
+          />
+          <PoolTextField
+            testID={`${testID}-goal`}
+            label={t("pool.enqueueForm.goalLabel")}
+            placeholder={t("pool.enqueueForm.goalPlaceholder")}
+            value={draft.goal}
+            maxLength={MAX_SWARM_CONTRACT_CHARS}
+            multiline
+            onChangeText={(goal) => onChange({ goal })}
+            {...part}
+          />
+          <PoolTextField
+            testID={`${testID}-write-paths`}
+            label={t("pool.enqueueForm.writePathsLabel")}
+            value={draft.writePaths}
+            multiline
+            onChangeText={(writePaths) => onChange({ writePaths })}
+            {...part}
+          />
+        </View>
+
+        <View style={styles.column}>
+          <PoolChoiceField
+            testID={`${testID}-role`}
+            label={t("pool.enqueueForm.roleLabel")}
+            choices={roleIds.map((roleId) => ({
+              value: roleId,
+              label: roleId,
+            }))}
+            selected={draft.roleId === null ? [] : [draft.roleId]}
+            locked={locked}
+            styles={styles}
+            onSelect={(roleId) => onChange({ roleId })}
+          />
+          <PoolChoiceField
+            testID={`${testID}-priority`}
+            label={t("pool.enqueueForm.priorityLabel")}
+            hint={t("pool.enqueueForm.priorityHint")}
+            choices={PRIORITY_CHOICES}
+            selected={[draft.priority]}
+            locked={locked}
+            styles={styles}
+            onSelect={(priority) => onChange({ priority })}
+          />
+          <PoolChoiceField
+            testID={`${testID}-claim-mode`}
+            label={t("pool.enqueueForm.claimModeLabel")}
+            hint={
+              draft.claimMode === "collaborative"
+                ? t("pool.enqueueForm.collaborativeHint")
+                : undefined
+            }
+            choices={(["exclusive", "collaborative"] as const).map(
+              (claimMode) => ({
+                value: claimMode,
+                label: t(`pool.claimMode.${claimMode}`),
+              }),
+            )}
+            selected={[draft.claimMode]}
+            locked={locked}
+            styles={styles}
+            onSelect={(claimMode) => onChange({ claimMode })}
+          />
+          {draft.claimMode === "collaborative" ? (
+            <>
+              <PoolChoiceField
+                testID={`${testID}-participants`}
+                label={t("pool.enqueueForm.participantsLabel")}
+                choices={PARTICIPANT_CHOICES}
+                selected={[draft.maxParticipants]}
+                locked={locked}
+                styles={styles}
+                onSelect={(maxParticipants) => onChange({ maxParticipants })}
+              />
+              <PoolChoiceField
+                testID={`${testID}-settlement`}
+                label={t("pool.enqueueForm.settlementLabel")}
+                choices={(["all", "quorum", "review"] as const).map(
+                  (settlement) => ({
+                    value: settlement,
+                    label: t(`pool.settlement.${settlement}`),
+                  }),
+                )}
+                selected={[draft.settlement]}
+                locked={locked}
+                styles={styles}
+                onSelect={(settlement) => onChange({ settlement })}
+              />
+              {draft.settlement === "quorum" ? (
+                <PoolChoiceField
+                  testID={`${testID}-quorum`}
+                  label={t("pool.enqueueForm.quorumLabel")}
+                  choices={toNumberChoices(1, draft.maxParticipants)}
+                  selected={[getDraftQuorum(draft)]}
+                  locked={locked}
+                  styles={styles}
+                  onSelect={(quorum) => onChange({ quorum })}
+                />
+              ) : null}
+            </>
+          ) : null}
+          {tasks.length > 0 ? (
+            <PoolDependencyField
+              testID={`${testID}-depends-on`}
+              tasks={tasks}
+              selected={draft.dependsOn}
+              onChange={(dependsOn) => onChange({ dependsOn })}
+              {...part}
+            />
+          ) : null}
+        </View>
+      </View>
+    </View>
+  );
+}
+
+interface PoolEnqueueFormProps {
+  readonly tasks: readonly WorkspaceSwarmTaskSummary[];
+  readonly roleIds: readonly string[];
+  /** Outlives the form, which unmounts on every tab switch and layout change. */
+  readonly draftsRef: { current: readonly PoolTaskDraft[] | null };
+  readonly locked: boolean;
+  readonly submitting: boolean;
+  readonly theme: PluginTheme;
+  readonly onSubmit: (tasks: PoolTaskSpecs) => void;
+  readonly onClose: () => void;
+}
+
+/** Holds the drafts itself, so that typing does not render the whole dashboard. */
+function PoolEnqueueForm({
+  tasks,
+  roleIds,
+  draftsRef,
+  locked,
+  submitting,
+  theme,
+  onSubmit,
+  onClose,
+}: PoolEnqueueFormProps) {
+  const { t } = useTranslation(swarmMessages);
+  const styles = useMemo(() => createPoolFormStyles(theme), [theme]);
+  const [drafts, setDrafts] = useState<readonly PoolTaskDraft[]>(
+    () => draftsRef.current ?? [createPoolTaskDraft(1, roleIds)],
+  );
+  const [wasSubmitted, setWasSubmitted] = useState(false);
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts, draftsRef]);
+
+  const specs = buildPoolTaskSpecs(drafts);
+  const isFull = drafts.length >= MAX_SWARM_PLAN_BATCH;
+
+  return (
+    <View testID="swarm-pool-enqueue-form" style={styles.panel}>
+      <View>
+        <Text style={styles.heading}>{t("pool.enqueueForm.title")}</Text>
+        <Text style={styles.mutedText}>{t("pool.enqueueForm.hint")}</Text>
+      </View>
+
+      {drafts.map((draft, index) => (
+        <PoolTaskFields
+          key={draft.key}
+          draft={draft}
+          position={index + 1}
+          tasks={tasks}
+          roleIds={roleIds}
+          locked={locked}
+          theme={theme}
+          styles={styles}
+          onChange={(changes) =>
+            setDrafts((prev) =>
+              prev.map((item) =>
+                item.key === draft.key ? { ...item, ...changes } : item,
+              ),
+            )
+          }
+          onRemove={
+            drafts.length > 1
+              ? () =>
+                  setDrafts((prev) =>
+                    prev.filter((item) => item.key !== draft.key),
+                  )
+              : undefined
+          }
+        />
+      ))}
+
+      <View style={styles.actions}>
+        <PoolButton
+          testID="swarm-pool-enqueue-add-row"
+          icon="Plus"
+          label={t("pool.enqueueForm.addRowAction")}
+          disabled={locked || isFull}
+          theme={theme}
+          styles={styles}
+          onPress={() =>
+            setDrafts((prev) => [
+              ...prev,
+              createPoolTaskDraft(
+                Math.max(...prev.map((item) => item.key)) + 1,
+                roleIds,
+              ),
+            ])
+          }
+        />
+        {isFull ? (
+          <Text style={styles.mutedText}>
+            {t("pool.enqueueForm.batchLimitHint", {
+              max: MAX_SWARM_PLAN_BATCH,
+            })}
+          </Text>
+        ) : null}
+      </View>
+
+      {wasSubmitted && !specs ? (
+        <Text
+          testID="swarm-pool-enqueue-incomplete"
+          accessibilityRole="alert"
+          style={styles.errorText}
+        >
+          {t("pool.enqueueForm.incompleteError")}
+        </Text>
+      ) : null}
+
+      <View style={styles.actions}>
+        <PoolButton
+          testID="swarm-pool-enqueue-submit"
+          tone="primary"
+          label={
+            submitting
+              ? t("pool.enqueueForm.submittingAction")
+              : t("pool.enqueueForm.submitAction")
+          }
+          disabled={locked}
+          theme={theme}
+          styles={styles}
+          onPress={() => {
+            setWasSubmitted(true);
+            if (specs) onSubmit(specs);
+          }}
+        />
+        <PoolButton
+          testID="swarm-pool-enqueue-close"
+          label={t("pool.dismissAction")}
+          theme={theme}
+          styles={styles}
+          onPress={onClose}
+        />
+      </View>
+    </View>
+  );
+}
+
+interface PoolApprovalsProps {
+  /** Null while they can't be told apart from tasks that wait for the Brief. */
+  readonly proposals: readonly WorkspaceSwarmTaskSummary[] | null;
+  readonly proposerByTaskId: ReadonlyMap<string, string>;
+  readonly locked: boolean;
+  /** The proposal whose decision is being sent. */
+  readonly decidingTaskId: string | null;
+  readonly theme: PluginTheme;
+  /** Resolves to whether the decision was accepted. */
+  readonly onDecide: (
+    task: WorkspaceSwarmTaskSummary,
+    decision: PoolTaskDecision,
+    reason?: string,
+  ) => Promise<boolean>;
+  readonly onJumpToTask: (taskId: string) => void;
+}
+
+function PoolApprovals({
+  proposals,
+  proposerByTaskId,
+  locked,
+  decidingTaskId,
+  theme,
+  onDecide,
+  onJumpToTask,
+}: PoolApprovalsProps) {
+  const { t } = useTranslation(swarmMessages);
+  const styles = useMemo(() => createPoolFormStyles(theme), [theme]);
+  const [rejection, setRejection] = useState<{
+    readonly taskId: string;
+    readonly reason: string;
+  } | null>(null);
+
+  const renderDecision = (task: WorkspaceSwarmTaskSummary) => {
+    const { taskId } = task;
+    const isDeciding = decidingTaskId === taskId;
+    if (rejection?.taskId !== taskId) {
+      return (
+        <View style={styles.actions}>
+          <PoolButton
+            testID={`swarm-pool-approve-${taskId}`}
+            tone="primary"
+            icon="Check"
+            label={
+              isDeciding
+                ? t("pool.submittingAction")
+                : t("pool.action.approve_task")
+            }
+            disabled={locked}
+            theme={theme}
+            styles={styles}
+            onPress={() => void onDecide(task, "approve_task")}
+          />
+          <PoolButton
+            testID={`swarm-pool-reject-${taskId}`}
+            icon="X"
+            label={t("pool.action.reject_task")}
+            disabled={locked}
+            theme={theme}
+            styles={styles}
+            onPress={() => setRejection({ taskId, reason: "" })}
+          />
+        </View>
+      );
+    }
+    return (
+      <>
+        <Text style={styles.mutedText}>{t("pool.confirm.rejectTask")}</Text>
+        <TextInput
+          testID={`swarm-pool-reject-reason-${taskId}`}
+          accessibilityLabel={t("pool.approval.reasonPlaceholder")}
+          value={rejection.reason}
+          onChangeText={(reason) => setRejection({ taskId, reason })}
+          placeholder={t("pool.approval.reasonPlaceholder")}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          maxLength={MAX_SWARM_MESSAGE_CHARS}
+          multiline
+          editable={!locked}
+          style={styles.textField}
+        />
+        <View style={styles.actions}>
+          <PoolButton
+            testID={`swarm-pool-reject-confirm-${taskId}`}
+            tone="danger"
+            label={
+              isDeciding
+                ? t("pool.submittingAction")
+                : t("pool.action.reject_task")
+            }
+            disabled={locked}
+            theme={theme}
+            styles={styles}
+            onPress={() => {
+              void onDecide(task, "reject_task", rejection.reason.trim()).then(
+                (accepted) => {
+                  if (accepted) setRejection(null);
+                },
+              );
+            }}
+          />
+          <PoolButton
+            testID={`swarm-pool-reject-cancel-${taskId}`}
+            label={t("pool.dismissAction")}
+            disabled={isDeciding}
+            theme={theme}
+            styles={styles}
+            onPress={() => setRejection(null)}
+          />
+        </View>
+      </>
+    );
+  };
+
+  return (
+    <View testID="swarm-pool-approvals" style={styles.panel}>
+      {proposals === null ? (
+        <Text style={styles.mutedText}>
+          {t("pool.error.BRIEF_CONFIRMATION_REQUIRED")}
+        </Text>
+      ) : proposals.length === 0 ? (
+        <Text style={styles.mutedText}>{t("pool.approval.empty")}</Text>
+      ) : (
+        proposals.map((task) => {
+          const { priorityBadge, collaboration } =
+            buildSwarmTaskCardModel(task);
+          const proposer = proposerByTaskId.get(task.taskId);
+          return (
+            <View
+              key={task.taskId}
+              testID={`swarm-pool-proposal-${task.taskId}`}
+              style={styles.item}
+            >
+              <Text style={styles.heading}>{task.title}</Text>
+              <Text style={styles.mutedText}>
+                {[
+                  task.roleId,
+                  priorityBadge &&
+                    t("overview.priorityBadge", {
+                      priority: priorityBadge.value,
+                    }),
+                  collaboration && t("pool.claimMode.collaborative"),
+                  proposer &&
+                    t("pool.approval.proposedBy", { worker: proposer }),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("panel.jumpToTaskHint", {
+                  taskId: task.taskId,
+                })}
+                onPress={() => onJumpToTask(task.taskId)}
+                style={styles.fieldLabelRow}
+              >
+                <Icon
+                  name="CornerDownRight"
+                  size={11}
+                  color={theme.colors.accent}
+                />
+                <Text style={[styles.choiceText, styles.choiceTextSelected]}>
+                  {task.taskId}
+                </Text>
+              </Pressable>
+              {renderDecision(task)}
+            </View>
+          );
+        })
+      )}
+    </View>
+  );
+}
+
 export interface SwarmDashboardPanelProps
   extends PluginAgentPanelProps<SwarmDashboardParams> {
   readonly transport?: SwarmActivityTransport;
@@ -288,18 +1429,28 @@ export function SwarmDashboardPanel({
   const [briefBusyAction, setBriefBusyAction] = useState<
     "confirm" | "cancel" | null
   >(null);
+  const [openPoolPanel, setOpenPoolPanel] = useState<
+    "enqueue" | "approvals" | null
+  >(null);
+  const [poolWrite, setPoolWrite] = useState<PoolWrite | null>(null);
+  const [poolNotice, setPoolNotice] = useState<{
+    readonly source: PoolWrite["kind"];
+    readonly notice: PoolActionNotice;
+  } | null>(null);
   const [rootResolveNonce, setRootResolveNonce] = useState(0);
   const [rootResolution, setRootResolution] = useState<{
     readonly scopeKey: string;
     readonly status: "loading" | "resolved" | "unresolved" | "error";
     readonly rootCommanderId: string | null;
     readonly dashboardVersion: SwarmDashboardProjectionVersion | null;
+    readonly poolProjectionVersion: SwarmPoolProjectionVersion | null;
     readonly error: string | null;
   }>({
     scopeKey: "",
     status: "loading",
     rootCommanderId: null,
     dashboardVersion: null,
+    poolProjectionVersion: null,
     error: null,
   });
 
@@ -312,6 +1463,7 @@ export function SwarmDashboardPanel({
       status: "loading",
       rootCommanderId: null,
       dashboardVersion: null,
+      poolProjectionVersion: null,
       error: null,
     });
 
@@ -332,6 +1484,8 @@ export function SwarmDashboardPanel({
           status: resolved ? "resolved" : "unresolved",
           rootCommanderId: resolved,
           dashboardVersion: negotiatedDashboardVersion,
+          poolProjectionVersion:
+            workspaceState.poolProjectionVersion === 1 ? 1 : null,
           error: null,
         });
       })
@@ -342,6 +1496,7 @@ export function SwarmDashboardPanel({
           status: "error",
           rootCommanderId: null,
           dashboardVersion: null,
+          poolProjectionVersion: null,
           error: err instanceof Error ? err.message : String(err),
         });
       });
@@ -365,10 +1520,13 @@ export function SwarmDashboardPanel({
           status: "loading" as const,
           rootCommanderId: null,
           dashboardVersion: null as SwarmDashboardProjectionVersion | null,
+          poolProjectionVersion: null as SwarmPoolProjectionVersion | null,
           error: null,
         };
   const effectiveRootCommanderId = activeRootResolution.rootCommanderId;
   const effectiveDashboardVersion = activeRootResolution.dashboardVersion;
+  const effectivePoolProjectionVersion =
+    activeRootResolution.poolProjectionVersion;
   const isLegacyServer = effectiveDashboardVersion !== 1;
   const presenceRootCommanderId =
     effectiveRootCommanderId?.trim() || params.agentId.trim();
@@ -384,6 +1542,12 @@ export function SwarmDashboardPanel({
   const briefBusyRef = useRef(false);
   const scopeTokenRef = useRef(0);
   const activeBriefTokenRef = useRef<number | null>(null);
+  // Same as `poolWrite`, but up to date at once, so a double press sends only one.
+  const activePoolWriteRef = useRef<PoolWrite | null>(null);
+  const unconfirmedPoolWritesRef = useRef(
+    new Map<string, UnconfirmedPoolWrite>(),
+  );
+  const poolDraftsRef = useRef<readonly PoolTaskDraft[] | null>(null);
   const authoritativeScopeKeyRef = useRef<string | null>(null);
   const activeControllerRef = useRef<SwarmActivityController | null>(null);
   const lastCommittedControllerRef = useRef<SwarmActivityController | null>(
@@ -427,7 +1591,7 @@ export function SwarmDashboardPanel({
   const boardJumpNonceRef = useRef<number>(0);
   const lastScopeKeyRef = useRef<string | null>(null);
 
-  // Create controller per (host.id, workspaceId, effectiveRootCommanderId, effectiveDashboardVersion, transport)
+  // Create controller per (host.id, workspaceId, effectiveRootCommanderId, negotiated versions, transport)
   const controller = useMemo(() => {
     if (!transport || !effectiveRootCommanderId) return null;
     return new SwarmActivityController({
@@ -435,6 +1599,8 @@ export function SwarmDashboardPanel({
       rootCommanderId: effectiveRootCommanderId,
       hostId: host.id,
       dashboardVersion: effectiveDashboardVersion,
+      // A server that did not offer the pool must never be asked for it.
+      poolProjectionVersion: effectivePoolProjectionVersion ?? undefined,
       transport,
     });
   }, [
@@ -442,6 +1608,7 @@ export function SwarmDashboardPanel({
     effectiveRootCommanderId,
     host.id,
     effectiveDashboardVersion,
+    effectivePoolProjectionVersion,
     transport,
   ]);
 
@@ -504,6 +1671,8 @@ export function SwarmDashboardPanel({
     scopeTokenRef.current += 1;
     activeBriefTokenRef.current = null;
     briefBusyRef.current = false;
+    activePoolWriteRef.current = null;
+    poolDraftsRef.current = null;
     boardContainerYRef.current = null;
     membersContainerYRef.current = null;
     narrowOverviewContainerOffsetYRef.current = null;
@@ -718,6 +1887,9 @@ export function SwarmDashboardPanel({
       activeBriefTokenRef.current = null;
       briefBusyRef.current = false;
       setBriefBusyAction(null);
+      setOpenPoolPanel(null);
+      setPoolWrite(null);
+      setPoolNotice(null);
       boardContainerYRef.current = null;
       membersContainerYRef.current = null;
       narrowOverviewContainerOffsetYRef.current = null;
@@ -745,6 +1917,8 @@ export function SwarmDashboardPanel({
   }, [controller, snapshot.scopeKey]);
 
   const board = snapshot.board;
+  // The only source of pool data. The copy on `dashboard` can be older.
+  const pool = snapshot.pool;
   const directoryRevoked = Boolean(snapshot.directoryRevoked);
   const emptyRun = Boolean(snapshot.emptyRun);
   const effectiveDashboard = directoryRevoked ? null : (snapshot.dashboard ?? null);
@@ -781,11 +1955,13 @@ export function SwarmDashboardPanel({
         recentMessages: board?.recentMessages ?? [],
         currentWorkspaceId: workspaceId,
         agentDisplayMap: agentDisplayPartsById,
+        pool: snapshot.pool,
       }),
     [
       board,
       effectiveDashboard,
       effectiveRootCommanderId,
+      snapshot.pool,
       workspaceId,
       agentDisplayPartsById,
     ],
@@ -945,6 +2121,7 @@ export function SwarmDashboardPanel({
     }
     if (tabState.activeTab !== "members") {
       membersContainerYRef.current = null;
+      setPoolNotice((prev) => (prev?.source === "scale" ? null : prev));
     }
   }, [tabState.activeTab]);
 
@@ -1348,6 +2525,17 @@ export function SwarmDashboardPanel({
     handleSelectTab("members");
   }, [handleSelectTab]);
 
+  const handleOpenWorkerPool = useCallback(() => {
+    pendingContractScrollRef.current = null;
+    setMembersScrollRequest(null);
+    setTabState({
+      ...tabState,
+      activeTab: "members",
+    });
+    // The pool comes first on Members, above any focused member.
+    scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+  }, [setTabState, tabState]);
+
   const handleViewMemberInMembers = useCallback(
     (agentId: string) => {
       const trimmed = agentId.trim();
@@ -1638,6 +2826,136 @@ export function SwarmDashboardPanel({
       toast,
       workspaceId,
     ],
+  );
+
+  /**
+   * Sends one pool write at a time, because each one changes the version that the
+   * next has to name. Resolves to whether the server accepted it.
+   */
+  const runPoolWrite = useCallback(
+    async (
+      write: PoolWrite,
+      send: () => Promise<SwarmPoolWriteResult>,
+    ): Promise<boolean> => {
+      if (activePoolWriteRef.current) {
+        return false;
+      }
+      activePoolWriteRef.current = write;
+      setPoolWrite(write);
+      setPoolNotice(null);
+      const result = await send();
+      // A new run has already reset the pool UI, so this result has no place there.
+      if (!mountedRef.current || activePoolWriteRef.current !== write) {
+        return false;
+      }
+      activePoolWriteRef.current = null;
+      setPoolWrite(null);
+      const notice = describePoolWriteResult(result, write.appliedText, t);
+      const accepted = notice.kind === "applied" || notice.kind === "proposed";
+      if (accepted && write.kind !== "scale") {
+        toast.show(notice.text, {
+          variant: notice.kind === "applied" ? "success" : "info",
+        });
+      } else {
+        setPoolNotice({ source: write.kind, notice });
+      }
+      return accepted;
+    },
+    [t, toast],
+  );
+
+  const handleScalePool = useCallback(
+    async (input: SwarmPoolMutateInput) => {
+      if (!controller) return;
+      await runPoolWrite(
+        { kind: "scale", appliedText: t("members.scale.appliedToast") },
+        () => controller.mutatePool(input),
+      );
+    },
+    [controller, runPoolWrite, t],
+  );
+
+  const handleEnqueueTasks = useCallback(
+    async (tasks: PoolTaskSpecs) => {
+      if (!controller || !board || !pool) return;
+      const accepted = await runPoolWrite(
+        {
+          kind: "enqueue",
+          appliedText: t("pool.enqueueForm.addedToast", {
+            count: tasks.length,
+          }),
+        },
+        () =>
+          sendRetryablePoolWrite({
+            unconfirmed: unconfirmedPoolWritesRef.current,
+            target: "enqueue",
+            content: {
+              action: "enqueue" as const,
+              runId: board.runId,
+              generation: board.generation,
+              tasks,
+            },
+            expectedVersion: pool.poolVersion,
+            send: (request) => controller.mutatePool(request),
+          }),
+      );
+      if (accepted) {
+        poolDraftsRef.current = null;
+        setOpenPoolPanel((prev) => (prev === "enqueue" ? null : prev));
+      }
+    },
+    [board, controller, pool, runPoolWrite, t],
+  );
+
+  const handleDecideProposal = useCallback(
+    async (
+      task: WorkspaceSwarmTaskSummary,
+      decision: PoolTaskDecision,
+      reason?: string,
+    ): Promise<boolean> => {
+      if (!controller || !board) return false;
+      const { taskId, version } = task;
+      return runPoolWrite(
+        {
+          kind: "decide",
+          taskId,
+          appliedText:
+            decision === "approve_task"
+              ? t("pool.approval.approvedToast")
+              : t("pool.approval.rejectedToast"),
+        },
+        () =>
+          sendRetryablePoolWrite({
+            unconfirmed: unconfirmedPoolWritesRef.current,
+            target: `decide:${taskId}`,
+            content: {
+              decision,
+              taskId,
+              runId: board.runId,
+              generation: board.generation,
+              ...(reason && { reason }),
+            },
+            expectedVersion: version,
+            send: (request) => controller.decidePool(request),
+          }),
+      );
+    },
+    [board, controller, runPoolWrite, t],
+  );
+
+  const handleTogglePoolPanel = useCallback(
+    (panel: "enqueue" | "approvals") => {
+      setPoolNotice(null);
+      setOpenPoolPanel((prev) => (prev === panel ? null : panel));
+    },
+    [],
+  );
+
+  const handleLoadPoolDetail = useCallback(
+    (taskId: string) => {
+      void controller?.loadPoolDetail(taskId, { includeLateProposals: true });
+    },
+    [controller],
   );
 
   const handleLayout = useCallback(
@@ -2109,9 +3427,20 @@ export function SwarmDashboardPanel({
           backgroundColor: theme.colors.surface1,
           gap: 10,
         },
+        poolMetrics: {
+          flexDirection: "row",
+          flexWrap: "wrap",
+          columnGap: 20,
+          rowGap: 10,
+        },
+        // Lets a group wrap its own pills once it no longer fits on one line.
+        poolMetricGroup: {
+          flexShrink: 1,
+        },
       }),
     [theme, layoutMode],
   );
+  const poolStyles = useMemo(() => createPoolFormStyles(theme), [theme]);
 
   const renderTaskCard = (
     task: WorkspaceSwarmTaskSummary,
@@ -2144,6 +3473,7 @@ export function SwarmDashboardPanel({
           ownerWorkspaceId: ownerNavResolution.workspaceId,
         }
       : task;
+    const poolCard = pool ? buildSwarmTaskCardModel(task) : null;
 
     return (
       <View
@@ -2178,6 +3508,13 @@ export function SwarmDashboardPanel({
                 {t(getTaskStatusLabelKey(task.status))}
               </Text>
             </View>
+            {poolCard ? (
+              <SwarmTaskPoolBadges
+                taskId={task.taskId}
+                card={poolCard}
+                theme={theme}
+              />
+            ) : null}
             <View style={[styles.pill, styles.pillMuted]}>
               <Text style={styles.pillTextMuted}>{task.roleId}</Text>
             </View>
@@ -2254,23 +3591,39 @@ export function SwarmDashboardPanel({
 
         <SwarmTaskMetaBadges task={task} theme={theme} />
 
-        <View style={styles.taskFooter}>
-          {task.ownerAgentId ? (
-            <View style={styles.taskOwnerWrap}>
-              <SwarmTaskOwnerLink
-                task={resolvedOwnerTask}
-                ownerLabel={ownerLabel}
-                ownerDisambiguator={ownerDisambiguator}
-                currentWorkspaceId={workspaceId}
-                navigation={navCapabilities}
-                theme={theme}
-                onToast={showInfoToast}
-              />
-            </View>
-          ) : (
-            <Text style={styles.mutedText}>{t("dashboard.taskUnassigned")}</Text>
-          )}
-        </View>
+        {poolCard?.collaboration ? (
+          <SwarmTaskParticipants
+            task={task}
+            collaboration={poolCard.collaboration}
+            poolDetail={snapshot.poolDetail}
+            agentDisplayMap={agentDisplayPartsById}
+            theme={theme}
+            canNavigateAgent={canNavigateAgent}
+            onOpenAgent={handleOpenAgentById}
+            onLoadDetail={handleLoadPoolDetail}
+            onCloseDetail={() => controller?.closePoolDetail()}
+          />
+        ) : (
+          <View style={styles.taskFooter}>
+            {task.ownerAgentId ? (
+              <View style={styles.taskOwnerWrap}>
+                <SwarmTaskOwnerLink
+                  task={resolvedOwnerTask}
+                  ownerLabel={ownerLabel}
+                  ownerDisambiguator={ownerDisambiguator}
+                  currentWorkspaceId={workspaceId}
+                  navigation={navCapabilities}
+                  theme={theme}
+                  onToast={showInfoToast}
+                />
+              </View>
+            ) : (
+              <Text style={styles.mutedText}>
+                {t("dashboard.taskUnassigned")}
+              </Text>
+            )}
+          </View>
+        )}
       </View>
     );
   };
@@ -2890,6 +4243,7 @@ export function SwarmDashboardPanel({
               agentLabelById={agentLabelById}
               agentDisplayPartsById={agentDisplayPartsById}
               dashboard={effectiveDashboard}
+              pool={snapshot.pool}
               directoryRevoked={directoryRevoked}
               isLegacyServer={isLegacyServer}
               focusedContract={focusedContract}
@@ -2913,6 +4267,9 @@ export function SwarmDashboardPanel({
           <View style={styles.railCard}>
             <SwarmEventFeed
               events={snapshot.filteredEvents}
+              allEvents={snapshot.events}
+              tasks={board?.tasks}
+              pool={snapshot.pool}
               totalEventCount={snapshot.events.length}
               filter={snapshot.filter}
               evictedThroughSeq={snapshot.evictedThroughSeq}
@@ -2952,6 +4309,208 @@ export function SwarmDashboardPanel({
       onOpenMembersTab={handleOpenMembersTab}
     />
   );
+
+  /** The run's task pool and workers. Renders nothing for a run without a pool. */
+  const renderPoolSection = () => {
+    const metrics = buildSwarmPoolMetrics(board, pool);
+    if (!board || !pool || !metrics) {
+      return null;
+    }
+    const runActive = board.status === "active";
+    const locked = !runActive || poolWrite !== null;
+    const { pendingProposals } = metrics;
+    const queueText = POOL_QUEUE_REASONS.filter(
+      (reason) => pool.queueSummary[reason] > 0,
+    )
+      .map((reason) =>
+        t(`overview.queue.${reason}`, { count: pool.queueSummary[reason] }),
+      )
+      .join(" · ");
+    const metricGroups: readonly {
+      readonly id: string;
+      readonly icon: string;
+      readonly title: string;
+      readonly values: readonly {
+        readonly label: string;
+        readonly isWarning?: boolean;
+      }[];
+    }[] = [
+      {
+        id: "tasks",
+        icon: "Layers",
+        title: t("overview.taskPoolTitle"),
+        values: [
+          {
+            label: t("dashboard.overviewMetricsProgress", {
+              done: metrics.doneTasks,
+              total: metrics.totalTasks,
+            }),
+          },
+          {
+            label: t("dashboard.filterBlocked", {
+              count: metrics.blockedTasks,
+            }),
+            isWarning: metrics.blockedTasks > 0,
+          },
+          {
+            label: t("dashboard.filterPending", {
+              count: metrics.pendingTasks,
+            }),
+          },
+        ],
+      },
+      {
+        id: "workers",
+        icon: "Users",
+        title: t("members.workerPool.title"),
+        values: [
+          {
+            label: t("members.workerPool.target", {
+              count: metrics.desiredWorkers,
+            }),
+          },
+          {
+            label: t("members.workerPool.working", {
+              count: metrics.workingWorkers,
+            }),
+          },
+          {
+            label: t("members.workerPool.idle", {
+              count: metrics.idleWorkers,
+            }),
+          },
+        ],
+      },
+    ];
+
+    return (
+      <View testID="swarm-overview-pool" style={styles.railCard}>
+        <View style={styles.poolMetrics}>
+          {metricGroups.map((group) => (
+            <View
+              key={group.id}
+              testID={`swarm-overview-pool-${group.id}`}
+              style={[styles.metaRow, styles.poolMetricGroup]}
+            >
+              <Icon name={group.icon} size={14} color={theme.colors.accent} />
+              <Text style={styles.columnTitle}>{group.title}</Text>
+              {group.values.map(({ label, isWarning }) => (
+                <View
+                  key={label}
+                  style={[
+                    styles.pill,
+                    isWarning ? styles.pillWarning : styles.pillMuted,
+                  ]}
+                >
+                  <Text
+                    style={
+                      isWarning ? styles.pillTextWarning : styles.pillTextMuted
+                    }
+                  >
+                    {label}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ))}
+        </View>
+        <Text testID="swarm-overview-pool-queue" style={styles.mutedText}>
+          {queueText || t("overview.taskPoolEmpty")}
+        </Text>
+
+        <View style={styles.actionsRow}>
+          <PoolButton
+            testID="swarm-overview-pool-enqueue"
+            icon="Plus"
+            label={t("pool.action.enqueue")}
+            expanded={openPoolPanel === "enqueue"}
+            disabled={!runActive && openPoolPanel !== "enqueue"}
+            theme={theme}
+            styles={poolStyles}
+            onPress={() => handleTogglePoolPanel("enqueue")}
+          />
+          <PoolButton
+            testID="swarm-overview-pool-scale"
+            icon="SlidersHorizontal"
+            label={t("pool.action.scale_pool")}
+            theme={theme}
+            styles={poolStyles}
+            onPress={handleOpenWorkerPool}
+          />
+          <PoolButton
+            testID="swarm-overview-pool-approvals"
+            icon="ShieldCheck"
+            tone={pendingProposals > 0 ? "warning" : undefined}
+            label={t("pool.approval.title", { count: pendingProposals })}
+            expanded={openPoolPanel === "approvals"}
+            theme={theme}
+            styles={poolStyles}
+            onPress={() => handleTogglePoolPanel("approvals")}
+          />
+        </View>
+
+        {!runActive ? (
+          <View
+            testID="swarm-overview-pool-draining"
+            style={styles.noticeBanner}
+          >
+            <Icon name="Info" size={13} color={theme.colors.foregroundMuted} />
+            <Text style={styles.noticeBannerText}>
+              {t("pool.notice.draining")}
+            </Text>
+          </View>
+        ) : null}
+
+        {openPoolPanel === "enqueue" ? (
+          <PoolEnqueueForm
+            tasks={board.tasks}
+            roleIds={listPoolRoleIds(board, pool, effectiveCapacity)}
+            draftsRef={poolDraftsRef}
+            locked={locked}
+            submitting={poolWrite?.kind === "enqueue"}
+            theme={theme}
+            onSubmit={(tasks) => void handleEnqueueTasks(tasks)}
+            onClose={() => handleTogglePoolPanel("enqueue")}
+          />
+        ) : openPoolPanel === "approvals" ? (
+          <PoolApprovals
+            proposals={findPoolProposals(board, pool)}
+            proposerByTaskId={findPoolProposers(
+              snapshot.events,
+              agentDisplayPartsById,
+            )}
+            locked={locked}
+            decidingTaskId={poolWrite?.taskId ?? null}
+            theme={theme}
+            onDecide={handleDecideProposal}
+            onJumpToTask={handleJumpToTask}
+          />
+        ) : null}
+
+        {poolNotice && poolNotice.source !== "scale" ? (
+          <View
+            testID="swarm-overview-pool-notice"
+            accessibilityRole="alert"
+            style={[styles.noticeBanner, styles.pillDanger]}
+          >
+            <Icon
+              name="AlertCircle"
+              size={13}
+              color={theme.colors.statusDanger}
+            />
+            <Text
+              style={[
+                styles.noticeBannerText,
+                { color: theme.colors.foreground },
+              ]}
+            >
+              {poolNotice.notice.text}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    );
+  };
 
   const renderOverviewTab = () => {
     if (!board) {
@@ -2998,27 +4557,30 @@ export function SwarmDashboardPanel({
 
     if (layoutMode === "wide") {
       return (
-        <View
-          style={styles.wideSplit}
-          onLayout={(event) => {
-            wideSplitOffsetYRef.current = event.nativeEvent.layout.y;
-            flushPendingTaskScroll();
-          }}
-        >
+        <>
+          {renderPoolSection()}
           <View
-            style={styles.wideMain}
+            style={styles.wideSplit}
             onLayout={(event) => {
-              wideMainOffsetYRef.current = event.nativeEvent.layout.y;
+              wideSplitOffsetYRef.current = event.nativeEvent.layout.y;
               flushPendingTaskScroll();
             }}
           >
-            {renderTaskBoard(board)}
+            <View
+              style={styles.wideMain}
+              onLayout={(event) => {
+                wideMainOffsetYRef.current = event.nativeEvent.layout.y;
+                flushPendingTaskScroll();
+              }}
+            >
+              {renderTaskBoard(board)}
+            </View>
+            <View style={styles.wideRail}>
+              {renderOtherAgentsSummaryCard()}
+              {renderOverviewSidePanels(board)}
+            </View>
           </View>
-          <View style={styles.wideRail}>
-            {renderOtherAgentsSummaryCard()}
-            {renderOverviewSidePanels(board)}
-          </View>
-        </View>
+        </>
       );
     }
 
@@ -3035,6 +4597,7 @@ export function SwarmDashboardPanel({
           flushPendingContractScroll();
         }}
       >
+        {renderPoolSection()}
         {renderOtherAgentsSummaryCard()}
         {renderTaskBoard(board)}
         {renderOverviewSidePanels(board)}
@@ -3053,6 +4616,8 @@ export function SwarmDashboardPanel({
         ref={scrollViewRef}
         style={styles.screen}
         contentContainerStyle={styles.content}
+        // With the keyboard open, a press must reach the pool form's buttons.
+        keyboardShouldPersistTaps={pool ? "handled" : undefined}
       >
         {/* Header Card */}
         <View style={styles.headerCard}>
@@ -3409,6 +4974,7 @@ export function SwarmDashboardPanel({
               messageRoutes={effectiveDashboard?.messageRoutes ?? null}
               tasks={board?.tasks ?? []}
               events={snapshot.events}
+              pool={snapshot.pool}
               agentDisplayMap={agentDisplayPartsById}
               roleKindByAgentId={roleKindByAgentId}
               navigableByAgentId={navigableByAgentId}
@@ -3465,6 +5031,14 @@ export function SwarmDashboardPanel({
               layoutMode={layoutMode}
               directoryRevoked={directoryRevoked}
               isLegacyServer={isLegacyServer}
+              pool={snapshot.pool}
+              runId={board?.runId ?? null}
+              generation={board?.generation ?? null}
+              onScalePool={handleScalePool}
+              poolActionPending={poolWrite !== null}
+              poolActionNotice={
+                poolNotice?.source === "scale" ? poolNotice.notice : null
+              }
               theme={theme}
               onOpenAgent={(agentId, targetWorkspaceId) =>
                 handleOpenAgentById(agentId, targetWorkspaceId)
@@ -3478,6 +5052,7 @@ export function SwarmDashboardPanel({
           <SwarmGraph
             dashboard={effectiveDashboard}
             board={board}
+            pool={snapshot.pool}
             recentMessages={board?.recentMessages ?? []}
             tasks={board?.tasks ?? []}
             agentDisplayMap={agentDisplayPartsById}
@@ -3505,6 +5080,9 @@ export function SwarmDashboardPanel({
         open={drawerOpen}
         onOpenChange={setDrawerOpen}
         events={snapshot.filteredEvents}
+        allEvents={snapshot.events}
+        tasks={board?.tasks}
+        pool={snapshot.pool}
         totalEventCount={snapshot.events.length}
         filter={snapshot.filter}
         evictedThroughSeq={snapshot.evictedThroughSeq}

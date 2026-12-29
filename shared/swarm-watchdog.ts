@@ -1,7 +1,11 @@
 import { z } from "zod";
+import { isActiveSwarmClaim, type SwarmClaim, type SwarmTask } from "./swarm-board.ts";
 import {
   indexSwarmBindingEvidence, resolveSwarmReservationDeadline, type SwarmLiveAgent, type SwarmReservation,
 } from "./swarm-capacity.ts";
+import type { SwarmFileClaim } from "./swarm-claims.ts";
+import { MAX_SWARM_SLOT_AUTO_RETRIES, SwarmTaskSettlementSchema } from "./swarm-mode.ts";
+import type { SwarmWorkerPool } from "./swarm-worker-pool.ts";
 
 export const SWARM_WATCHDOG_THRESHOLDS_MS = {
   unboundReservationMs: 90_000,
@@ -54,6 +58,10 @@ export const SwarmWatchdogWarningSchema = z.strictObject({
   taskId: referenceId.optional(),
   agentId: referenceId.optional(),
   dispatchId: referenceId.optional(),
+  claimId: referenceId.optional(),
+  workerId: referenceId.optional(),
+  workerEpoch: z.int().positive().optional(),
+  slotId: referenceId.optional(),
   sinceMs: nonnegativeInt,
   elapsedMs: nonnegativeInt,
   detailCode: z.enum([...SwarmWarningKindSchema.options, "waiting_on_agent", "task_blocked"]),
@@ -70,9 +78,16 @@ function warningCounts(warnings: readonly SwarmWatchdogWarning[]) {
   return { warningCount, errorCount };
 }
 
+// Keep individual alerts even when enough other seats can still settle the task.
+const taskRisk = z.strictObject({
+  taskId: referenceId, settlement: SwarmTaskSettlementSchema, required: z.int().positive(),
+  submitted: nonnegativeInt, healthy: nonnegativeInt, vacant: nonnegativeInt, replaceable: nonnegativeInt, atRisk: z.boolean(),
+}).refine(risk => risk.atRisk === (risk.submitted + risk.healthy + risk.vacant + risk.replaceable < risk.required));
+
 export const SwarmWatchdogSummarySchema = z.strictObject({
   evaluatedAtMs: nonnegativeInt,
   warnings: z.array(SwarmWatchdogWarningSchema),
+  taskRisks: z.array(taskRisk).optional(),
   warningCount: nonnegativeInt,
   errorCount: nonnegativeInt,
   nextDeadlineMs: nonnegativeInt.nullable(),
@@ -88,7 +103,8 @@ export const SwarmWatchdogSummarySchema = z.strictObject({
 });
 export type SwarmWatchdogSummary = z.infer<typeof SwarmWatchdogSummarySchema>;
 
-export interface SwarmWatchdogTask {
+export interface SwarmWatchdogTask extends Readonly<Pick<SwarmTask,
+  "claimMode" | "slots" | "participations" | "settlement" | "quorum" | "approvalState" | "cancelRequested">> {
   readonly taskId: string;
   readonly attempt?: number;
   readonly status: "pending" | "claimed" | "in_progress" | "blocked" | "done" | "failed";
@@ -132,6 +148,9 @@ const thresholdSchema = z.strictObject({
 export interface SwarmWatchdogInput {
   readonly nowMs: number;
   readonly tasks: readonly SwarmWatchdogTask[];
+  readonly claims?: readonly SwarmClaim[];
+  readonly fileClaims?: readonly SwarmFileClaim[];
+  readonly workerPool?: SwarmWorkerPool;
   readonly reservations: readonly SwarmWatchdogReservation[];
   readonly agents: readonly SwarmWatchdogAgent[];
   readonly liveAgentsById?: ReadonlyMap<string, SwarmLiveAgent>;
@@ -221,6 +240,7 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
   nonnegativeInt.parse(nowMs);
   const thresholds = input.thresholds ? thresholdSchema.parse(input.thresholds) : SWARM_WATCHDOG_THRESHOLDS_MS;
   const warnings: SwarmWatchdogWarning[] = [];
+  const taskRisks: z.infer<typeof taskRisk>[] = [];
   const kinds = new Set<SwarmWarningKind>();
   let nextDeadlineMs: number | null = null;
   let readyCount = 0;
@@ -234,30 +254,51 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
 
   function add(
     kind: SwarmWarningKind, sinceMs: number,
-    refs: { taskId?: string; agentId?: string | null; dispatchId?: string } = {},
+    refs: { taskId?: string; agentId?: string | null; dispatchId?: string; workerId?: string; claim?: SwarmClaim } = {},
     detailCode: SwarmWatchdogWarning["detailCode"] = kind,
   ) {
     const taskId = safeId(refs.taskId);
     const agentId = safeId(refs.agentId);
     const dispatchId = safeId(refs.dispatchId);
-    const subject = dispatchId ?? taskId ?? agentId;
+    const claimId = safeId(refs.claim?.claimId);
+    const workerId = safeId(refs.claim?.workerId ?? refs.workerId);
+    const workerEpoch = refs.claim?.workerEpoch;
+    const slotId = safeId(refs.claim?.slotId);
+    const subject = claimId ? claimId + ":" + workerEpoch : workerId ?? dispatchId ?? taskId ?? agentId;
     const since = Math.min(nowMs, nonnegativeInt.parse(sinceMs));
     kinds.add(kind);
     warnings.push({
       id: subject ? `${kind}:${subject}` : kind,
       kind, severity: severityByKind[kind], detailCode,
       ...(taskId && { taskId }), ...(agentId && { agentId }), ...(dispatchId && { dispatchId }),
+      ...(claimId && { claimId }), ...(workerId && { workerId }), ...(workerEpoch && { workerEpoch }), ...(slotId && { slotId }),
       sinceMs: since, elapsedMs: nowMs - since,
     });
   }
 
   const inactive = input.draining || input.completed;
+  if (!inactive && input.workerPool) {
+    // Provisioning and opening share one startup clock, even if a lease predates the agent.
+    const starts = new Map<string, number>();
+    for (const lease of input.workerPool.leases) {
+      if (lease.status === "active") starts.set(lease.workerId, lease.createdAtMs);
+    }
+    for (const worker of input.workerPool.workers) {
+      if (worker.state === "provisioning" || worker.state === "opening") {
+        starts.set(worker.workerId, Math.min(starts.get(worker.workerId) ?? Infinity, worker.createdAtMs));
+      } else starts.delete(worker.workerId);
+    }
+    for (const [workerId, since] of starts) {
+      if (due(since, thresholds.unboundReservationMs)) add("reservation_timeout", since, { workerId });
+    }
+  }
   const active = inactive ? [] : tasks.filter(task =>
-    task.status !== "done" && task.status !== "failed" && !task.dropped && !task.awaitingRedispatch);
+    task.status !== "done" && task.status !== "failed" && !task.dropped && !task.awaitingRedispatch &&
+    (!task.approvalState || task.approvalState === "approved"));
   const completed = new Set(tasks.filter(task => task.status === "done").map(task => task.taskId));
   const waiting = new Set(active.filter(task =>
     task.waitingOn?.length || task.dependsOn?.some(id => !completed.has(id))).map(task => task.taskId));
-  const pending = pendingReservations(active, reservations);
+  const pending = pendingReservations(active.filter(task => !task.claimMode), reservations);
   const evidence = indexSwarmBindingEvidence(input.liveAgentsById);
   for (const task of active) {
     const reservation = pending.get(task.taskId);
@@ -277,17 +318,24 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
   const agentsById = new Map(agents.map(agent => [agent.agentId, agent]));
   const desktopLocks = new Set(input.desktopLockAgentIds);
   const quiet = new Set([...(input.pausedAgentIds ?? []), ...(input.heldAgentIds ?? [])]);
-  for (const task of active) {
-    const { taskId, status, updatedAtMs } = task;
-    const binding = pending.get(taskId);
-    const agentId = task.ownerAgentId ?? binding?.boundAgentId;
-    if (agentId && quiet.has(agentId)) continue;
+  for (const worker of input.workerPool?.workers ?? []) {
+    if (worker.state === "paused" && worker.agentId) quiet.add(worker.agentId);
+  }
+  function assess(task: SwarmWatchdogTask, claim?: SwarmClaim) {
+    const { taskId } = task;
+    const status = claim?.status ?? task.status;
+    const updatedAtMs = claim ? claim.lastProgressAtMs ?? claim.claimedAtMs : task.updatedAtMs;
+    const binding = claim ? undefined : pending.get(taskId);
+    const agentId = claim?.agentId ?? task.ownerAgentId ?? binding?.boundAgentId;
+    if (agentId && quiet.has(agentId)) return "paused";
     const agent = agentId ? agentsById.get(agentId) : undefined;
-    const refs = { taskId, agentId };
+    const refs = { taskId, agentId, claim };
 
     const permission = (agent?.pendingPermissionsCount ?? 0) > 0;
     const locked = !!agentId && desktopLocks.has(agentId);
-    const blocked = status === "blocked" || !!task.blocker || task.needsContractReview;
+    const blocked = status === "blocked" || !!(claim ?? task).blocker || task.needsContractReview;
+    // The parent's waitingOn is the union of all seats. Only explicit task dependencies are shared.
+    const waitingHere = claim ? claim.waitingOn?.length || task.dependsOn?.some(id => !completed.has(id)) : waiting.has(taskId);
 
     // Idle owners, including queued wakeups, remain live and keep their task progress clock.
     const bound = binding?.boundAgentId && binding.boundAgentId === agentId;
@@ -297,9 +345,10 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
       add("agent_exited_unsubmitted", since ?? binding?.updatedAtMs ?? updatedAtMs, {
         ...refs, dispatchId: bound ? binding.dispatchId : undefined,
       });
-      continue;
+      return "exited";
     }
 
+    const count = warnings.length;
     if (agent && permission) {
       add("awaiting_permission", agent.updatedAtMs, refs);
     } else if (locked) {
@@ -308,18 +357,73 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
       add("awaiting_dependency", agent.updatedAtMs, refs, "waiting_on_agent");
     } else if (blocked) {
       add("awaiting_dependency", updatedAtMs, refs, "task_blocked");
-    } else if (waiting.has(taskId)) {
+    } else if (waitingHere) {
       add("awaiting_dependency", updatedAtMs, refs);
     } else if (status === "pending") {
-      if (!binding && !agentId) readyCount++;
-    } else if (status === "claimed" && task.lastProgressAtMs == null) {
-      const since = task.claimedAtMs ?? updatedAtMs;
+      if (!binding && !agentId && !task.cancelRequested) readyCount++;
+    } else if (status === "claimed" && (claim ?? task).lastProgressAtMs == null) {
+      const since = (claim ?? task).claimedAtMs ?? updatedAtMs;
       if (due(since, thresholds.claimedNoStartMs)) add("claimed_not_started", since, refs);
     } else if (status === "in_progress") {
       // Agent activity alone is not task progress. Escalation replaces the stale warning.
-      const since = task.lastProgressAtMs ?? updatedAtMs;
+      const since = (claim ?? task).lastProgressAtMs ?? updatedAtMs;
       if (due(since, thresholds.stalledErrorMs)) add("suspected_stall", since, refs);
       else if (due(since, thresholds.staleProgressWarnMs)) add("progress_stale", since, refs);
+    }
+    return warnings.length === count ? "healthy" : "waiting";
+  }
+
+  const byTask = new Map<string, SwarmClaim[]>();
+  for (const claim of input.claims ?? []) {
+    if (!isActiveSwarmClaim(claim)) continue;
+    const group = byTask.get(claim.taskId) ?? [];
+    group.push(claim);
+    byTask.set(claim.taskId, group);
+  }
+  for (const task of active) {
+    const claims = byTask.get(task.taskId)?.filter(claim => claim.taskAttempt === (task.attempt ?? 1)) ?? [];
+    if (!task.slots || !task.settlement) {
+      const exclusive = claims.find(claim => claim.slotId === "exclusive" && claim.agentId === task.ownerAgentId
+        && claim.slotAttempt === claim.taskAttempt);
+      if (!task.claimMode || task.status === "pending" || exclusive || !input.claims) assess(task, exclusive);
+      continue;
+    }
+    const { taskId, slots, settlement } = task;
+    const required = settlement === "all" ? slots.length : task.quorum ?? 1;
+    let submitted = 0;
+    let healthy = 0;
+    let vacant = 0;
+    let replaceable = 0;
+    for (const slot of slots) {
+      if (!slot.claimId) {
+        if (!task.cancelRequested) vacant++;
+        continue;
+      }
+      const claim = claims.find(item => item.claimId === slot.claimId && item.slotId === slot.slotId
+        && item.slotAttempt === slot.slotAttempt);
+      if (claim) {
+        const state = assess(task, claim);
+        if (state === "healthy") healthy++;
+        // An exited read-only seat can be reclaimed on retry. Held writes require reconciliation.
+        if (state === "exited" && slot.retries < MAX_SWARM_SLOT_AUTO_RETRIES && !claim.writePaths.length &&
+            !input.fileClaims?.some(file => file.taskId === taskId && file.ownerAgentId === claim.agentId &&
+              (!file.claimId || file.claimId === claim.claimId))) replaceable++;
+      } else if (task.participations?.some(item => item.claimId === slot.claimId && item.status === "submitted"
+        && item.taskAttempt === (task.attempt ?? 1) && item.slotId === slot.slotId && item.slotAttempt === slot.slotAttempt)) {
+        submitted++;
+      }
+    }
+    if (!claims.length && (task.status === "blocked" || task.needsContractReview || waiting.has(taskId))) {
+      add("awaiting_dependency", task.lastProgressAtMs ?? task.updatedAtMs, { taskId }, "task_blocked");
+    }
+    if (!task.needsContractReview && !task.dependsOn?.some(id => !completed.has(id)) && submitted < required) {
+      readyCount += vacant;
+    }
+    if (safeId(taskId) && !task.cancelRequested) {
+      taskRisks.push({
+        taskId, settlement, required, submitted, healthy, vacant, replaceable,
+        atRisk: submitted + healthy + vacant + replaceable < required,
+      });
     }
   }
 
@@ -333,7 +437,7 @@ export function evaluateSwarmWatchdog(input: SwarmWatchdogInput): SwarmWatchdogS
 
   const slots = availableSlots(capacity);
   return {
-    evaluatedAtMs: nowMs, warnings, ...warningCounts(warnings),
+    evaluatedAtMs: nowMs, warnings, ...warningCounts(warnings), ...(taskRisks.length && { taskRisks }),
     nextDeadlineMs, bottleneckReason: bottleneck(input, kinds, readyCount, slots),
     recommendedAction: recommend(input, kinds, readyCount > 0 && slots > 0),
   };

@@ -6,7 +6,7 @@ import {
   buildCommanderPrompt, buildSubagentRolePrompt, formatSwarmCollabGuidance, formatSwarmModeInstructions,
 } from "../prompt-builder.ts";
 import { createDefaultPresets } from "../settings.ts";
-import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../swarm-mode.ts";
+import { buildSwarmModeTogglePatch, resolveSwarmModeState, type SwarmModeSettings } from "../swarm-mode.ts";
 
 const [preset] = createDefaultPresets();
 const commander = { preset, hostPlatform: "darwin" as const };
@@ -62,8 +62,8 @@ test("explicitly disabled Swarm preserves the fullstack and modeling prompt bund
 
 test("Commander appends one bounded collaboration line for each dispatch policy and depth", () => {
   for (const [enforceSwarmDispatch, prefix] of [
-    [true, "新建一律用team_swarm_plan原子预留(禁直接create_agent)，直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board协同。"],
-    [false, "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board同步任务/契约/定向推送，免回执。"],
+    [true, "新建一律用team_swarm_plan原子预留(禁直接create_agent)，"],
+    [false, "并行优先用team_swarm_plan原子预留。服务端"],
   ] as const) {
     for (const [maxDepth, suffix] of [
       [1, "仅指挥直属派发，禁Lead再派发。"],
@@ -76,11 +76,23 @@ test("Commander appends one bounded collaboration line for each dispatch policy 
       const section = prompt.slice(prompt.indexOf("### Swarm"), prompt.indexOf("### 桌面操作")).trimEnd();
       assert.deepEqual(section.split("\n"), ["### Swarm 并行模式", banner, guidance]);
       assert.ok(("### Swarm 并行模式\n" + banner).length <= 240);
-      assert.equal(guidance, prefix + suffix);
+      assert.equal(guidance, prefix + "直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board查阻塞和证据。" + suffix);
       assert.ok(guidance.length <= 140, "collaboration line grew to " + guidance.length);
-      assert.doesNotMatch(prompt, /复用先subscribe_agent/);
+      assert.ok(section.length <= 382);
+      assert.doesNotMatch(prompt, /复用先subscribe_agent|每实例每批≤1项|每角色仅留最新1个健康idle|超额等回调/);
     }
   }
+});
+
+test("Commander describes the active pool, isolation and configured participation limit", () => {
+  const prompt = (options: Partial<SwarmModeSettings>) =>
+    buildCommanderPrompt({ ...commander, swarmMode: resolveSwarmModeState({ ...opened, ...options }, nowMs) });
+  assert.match(prompt({}), /team_swarm_plan.*pool按角色设工人数.*工人自动续领.*claimMode=collaborative.*2–8人.*只读.*独立worktree/);
+  assert.match(prompt({ dispatchStyle: "aggressive" }), /冲突排队.*并行写用worktree/);
+  assert.match(prompt({ maxParticipants: 2 }), /限2人/);
+  assert.match(prompt({ maxParticipants: 4 }), /2–4人.*settlement.*all.*quorum.*review/);
+  assert.doesNotMatch(prompt({ poolEnabled: false }), /claimMode|settlement/);
+  assert.doesNotMatch(prompt({ enabled: false, poolEnabled: true }), /claimMode|settlement/);
 });
 
 test("Commander fits 32 × 64 provider names into the banner and still verifies providers outside the preview", () => {
@@ -123,6 +135,9 @@ function activeBackend(context: Omit<SwarmContext, "active">, lineBudget: number
   const lines = prompt.split("\n");
   assert.equal(lines.length, buildSubagentRolePrompt(backend).split("\n").length + 1);
   assert.ok(prompt.length <= 500, "backend prompt grew to " + prompt.length);
+  assert.match(prompt, /动态写先claim_files.*共同任务各交证据/);
+  assert.match(prompt, /post_tasks.*空闲时claim_next/);
+  assert.match(prompt, /done附evidence及next=true.*有新单续做.*无单或待决策结束本轮.*勿反向订阅/);
   const last = lines.at(-1)!;
   assert.match(last, /^- .*team_swarm_board/);
   assert.ok(last.length <= lineBudget, "collaboration line grew to " + last.length);
@@ -131,12 +146,14 @@ function activeBackend(context: Omit<SwarmContext, "active">, lineBudget: number
 
 test("an authorized Lead ends its dispatch turn before waiting for all Helper callbacks and submitting the parent", () => {
   const lead = activeBackend({ roleKind: "lead", maxDepth: 2, allowLeadSpawn: true }, 62);
+  const aggressive = activeBackend({ roleKind: "lead", maxDepth: 2, allowLeadSpawn: true, dispatchStyle: "aggressive" }, 62);
+  assert.match(aggressive, /主动拆细，优先fanout/);
   assert.match(lead, /直派≤8个Helper.*先结束本轮等回调.*收齐后再汇总并提交父任务.*免回执/);
   assert.doesNotMatch(lead, /等其收尾后汇报并结束本轮/);
   assert.match(lead, /team_swarm_board同步任务\/契约.*用team_swarm_plan.*直派勿重复创建或订阅。$/);
 });
 
-test("workers and Leads without both depth and permission can only report progress, contracts and blockers", () => {
+test("workers and Leads without delegation permission can post tasks but cannot dispatch agents", () => {
   for (const context of [
     { roleKind: "worker", maxDepth: 1 },
     { roleKind: "worker", maxDepth: 2, allowLeadSpawn: true },

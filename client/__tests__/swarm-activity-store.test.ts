@@ -13,17 +13,31 @@ import type {
   SwarmEvent,
   SwarmEventsInput,
   SwarmEventsOutput,
+  SwarmPoolDecideInput,
+  SwarmPoolDetailInput,
+  SwarmPoolDetailOutput,
+  SwarmPoolMutateInput,
+  SwarmPoolMutateOutput,
+  SwarmPoolProjection,
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
-import { swarmDirectoryUpdatesSubscription } from "../../shared/contracts.ts";
+import {
+  swarmBoardDetailInputSchema,
+  swarmChangesInputSchema,
+  swarmDirectoryUpdatesSubscription,
+  swarmPoolDecideInputSchema,
+  swarmPoolDetailInputSchema,
+  swarmPoolMutateInputSchema,
+} from "../../shared/contracts.ts";
 import {
   buildSwarmActivityScopeKey,
   createClientSwarmActivityTransport,
   extractLatestContiguousEvents,
   filterSwarmEvents,
   SwarmActivityController,
+  type SwarmActivityControllerOptions,
   type SwarmActivityTransport,
 } from "../swarm-activity-store.ts";
 
@@ -5657,5 +5671,898 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 regressions", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+function makePool(
+  overrides: Partial<SwarmPoolProjection> = {},
+): SwarmPoolProjection {
+  return {
+    poolProjectionVersion: 1,
+    poolVersion: 4,
+    desiredByRole: { frontend: 2 },
+    workerSummaries: [makePoolWorker("idle")],
+    queueSummary: {
+      ready: 1,
+      waitingDependency: 0,
+      waitingResource: 0,
+      waitingRoleCapacity: 0,
+      waitingApproval: 0,
+      pendingProposals: 0,
+    },
+    coParticipationEdges: [],
+    ...overrides,
+  };
+}
+
+function makePoolWorker(
+  state: "idle" | "working",
+): SwarmPoolProjection["workerSummaries"][number] {
+  return {
+    workerId: "worker-1",
+    agentId: "agent-fe-1",
+    roleId: "frontend",
+    provider: "claude",
+    workspaceId: "ws-1",
+    state,
+    currentClaimId: state === "working" ? "claim-1" : null,
+    currentTaskId: state === "working" ? "t-1" : null,
+    completedCount: 0,
+    lastActiveAtMs: 1_700_000_000_000,
+    idleSinceMs: null,
+    retireRequested: false,
+  };
+}
+
+function makePoolDetail(
+  taskId: string,
+  overrides: Partial<SwarmPoolDetailOutput> = {},
+): SwarmPoolDetailOutput {
+  return {
+    ok: true,
+    taskId,
+    claimMode: "collaborative",
+    settlement: "quorum",
+    quorum: 2,
+    participants: [],
+    participations: [],
+    ...overrides,
+  };
+}
+
+function defer<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((onResolve, onReject) => {
+    resolve = onResolve;
+    reject = onReject;
+  });
+  return { promise, resolve, reject };
+}
+
+/** A controller on a fake server. Change `server` to decide what the next request returns. */
+function makePoolHarness(
+  overrides: {
+    readonly options?: Partial<SwarmActivityControllerOptions>;
+    readonly transport?: Partial<SwarmActivityTransport>;
+  } = {},
+) {
+  const manual = makeManualTimers();
+  const detailInputs: SwarmBoardDetailInput[] = [];
+  const changeInputs: SwarmChangesInput[] = [];
+  const server: {
+    board: WorkspaceSwarmBoardSummary | null;
+    dashboard: SwarmDashboardProjectionV1 | undefined;
+    changes: Partial<SwarmChangesOutput>;
+  } = { board: makeBoard(makePool()), dashboard: undefined, changes: {} };
+  let onUpdate: ((event: SwarmUpdatesEvent) => void) | undefined;
+
+  const page = () => ({
+    ok: true,
+    runId: server.board?.runId ?? null,
+    generation: server.board?.generation ?? 0,
+    revision: server.board?.revision ?? 0,
+    eventSeq: server.board?.eventSeq ?? 0,
+    nextAfterSeq: server.board?.eventSeq ?? 0,
+    events: [],
+    hasMore: false,
+    needsResync: false,
+  });
+  const ctrl = new SwarmActivityController({
+    hostId: "host-1",
+    workspaceId: "ws-1",
+    rootCommanderId: "cmd-1",
+    poolProjectionVersion: 1,
+    timers: manual.api,
+    ...overrides.options,
+    transport: {
+      async getBoardDetail(input) {
+        detailInputs.push(input);
+        const { board, dashboard } = server;
+        return { ok: true, found: board !== null, board, dashboard };
+      },
+      async getEvents() {
+        return { ...page(), evictedThroughSeq: 0, nextBeforeSeq: null };
+      },
+      async getChanges(input) {
+        changeInputs.push(input);
+        return { ...page(), tasks: [], changedSections: [], ...server.changes };
+      },
+      subscribeUpdates(_input, onEvent) {
+        onUpdate = onEvent;
+        return () => {};
+      },
+      ...overrides.transport,
+    },
+  });
+  return {
+    ctrl,
+    manual,
+    server,
+    detailInputs,
+    changeInputs,
+    async open() {
+      ctrl.setVisible(true);
+      await flushMicrotasks();
+    },
+    push(event: Partial<SwarmUpdatesEvent>) {
+      assert.ok(onUpdate, "expected an updates subscription");
+      onUpdate({
+        rootCommanderId: "cmd-1",
+        runId: "run-1",
+        generation: 1,
+        revision: 5,
+        eventSeq: 5,
+        status: "active",
+        reason: "board",
+        warningCount: 0,
+        errorCount: 0,
+        totalAvailableSlots: 5,
+        totalReserved: 0,
+        updatedAtMs: 1_700_000_000_000,
+        ...event,
+      });
+    },
+  };
+}
+
+describe("v0.22.0 W4B: worker pool projection sync", () => {
+  it("sends poolProjectionVersion only when negotiated, independently of dashboardVersion", async () => {
+    const scope = { workspaceId: "ws-1", rootCommanderId: "cmd-1" };
+    for (const [versions, expected] of [
+      [{}, {}],
+      [{ dashboardVersion: 1 }, { dashboardVersion: 1 }],
+      [{ poolProjectionVersion: 1 }, { poolProjectionVersion: 1 }],
+      [
+        { dashboardVersion: 1, poolProjectionVersion: 1 },
+        { dashboardVersion: 1, poolProjectionVersion: 1 },
+      ],
+      // A version this client does not know counts as not negotiated.
+      [{ poolProjectionVersion: 2 as unknown as 1 }, {}],
+    ] as const) {
+      const { ctrl, detailInputs, changeInputs, open } = makePoolHarness({
+        options: { poolProjectionVersion: undefined, ...versions },
+      });
+      await open();
+      await ctrl.syncIncremental();
+
+      // Strict equality also proves that a key left out is absent, not undefined.
+      assert.deepEqual(detailInputs, [{ ...scope, ...expected }]);
+      assert.deepEqual(changeInputs, [
+        {
+          ...scope,
+          runId: "run-1",
+          generation: 1,
+          afterSeq: 5,
+          limit: changeInputs[0]!.limit,
+          ...expected,
+        },
+      ]);
+      swarmBoardDetailInputSchema.parse(detailInputs[0]);
+      swarmChangesInputSchema.parse(changeInputs[0]);
+      assert.equal(
+        ctrl.getSnapshot().poolProjectionVersion,
+        "poolProjectionVersion" in expected ? 1 : null,
+      );
+      ctrl.dispose();
+    }
+  });
+
+  it("keeps a dashboardVersion 1 server on v0.21 behavior: no pool, no pool RPC", async () => {
+    let poolCalls = 0;
+    const refuse = async () => {
+      poolCalls += 1;
+      throw new Error("method not found");
+    };
+    const { ctrl, server, changeInputs, open } = makePoolHarness({
+      options: { dashboardVersion: 1, poolProjectionVersion: null },
+      transport: {
+        mutatePool: refuse,
+        decidePool: refuse,
+        getPoolDetail: refuse,
+      },
+    });
+    server.board = makeBoard();
+    server.dashboard = makeDashboardProjection();
+    await open();
+
+    assert.deepEqual(ctrl.getSnapshot().board, {
+      ...makeBoard(),
+      evictedThroughSeq: 0,
+    });
+    assert.deepEqual(ctrl.getSnapshot().dashboard, server.dashboard);
+    assert.equal(ctrl.getSnapshot().pool, null);
+
+    const target = { taskId: "t-1", expectedVersion: 1 };
+    assert.deepEqual(
+      await ctrl.mutatePool({ ...target, action: "cancel_task" }),
+      { status: "unavailable" },
+    );
+    assert.deepEqual(
+      await ctrl.decidePool({ ...target, decision: "approve_task" }),
+      { status: "unavailable" },
+    );
+    await ctrl.loadPoolDetail("t-1");
+    assert.deepEqual(ctrl.getSnapshot().poolDetail, { status: "idle" });
+    assert.equal(poolCalls, 0);
+    assert.equal(changeInputs.length, 0);
+
+    // A pool that nobody asked for does not turn the feature on.
+    server.board = makeBoard(makePool());
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().board?.poolVersion, 4);
+    assert.equal(ctrl.getSnapshot().pool, null);
+    ctrl.dispose();
+  });
+
+  it("finds the pool on the board or the dashboard, in a full load and in a delta", async () => {
+    const { ctrl, server, open } = makePoolHarness({
+      options: { dashboardVersion: 1 },
+    });
+    server.board = makeBoard();
+    server.dashboard = makeDashboardProjection(makePool({ poolVersion: 4 }));
+    await open();
+    assert.deepEqual(ctrl.getSnapshot().pool, makePool({ poolVersion: 4 }));
+
+    server.changes = {
+      dashboard: makeDashboardProjection(makePool({ poolVersion: 5 })),
+    };
+    await ctrl.syncIncremental();
+    assert.deepEqual(ctrl.getSnapshot().pool, makePool({ poolVersion: 5 }));
+
+    // This delta has the pool beside the dashboard, whose own copy is now older.
+    server.changes = makePool({ poolVersion: 6 });
+    await ctrl.syncIncremental();
+    assert.equal(ctrl.getSnapshot().dashboard?.poolVersion, 5);
+    assert.deepEqual(ctrl.getSnapshot().pool, makePool({ poolVersion: 6 }));
+
+    // A dashboard for another Root is refused together with its pool.
+    server.changes = {
+      dashboard: makeDashboardProjection({
+        ...makePool({ poolVersion: 9 }),
+        rootCommanderId: "cmd-2",
+      }),
+    };
+    await ctrl.syncIncremental();
+    assert.equal(ctrl.getSnapshot().pool?.poolVersion, 6);
+    ctrl.dispose();
+  });
+
+  it("drops the pool when the run ends or a full load no longer has one", async () => {
+    const { ctrl, server, open } = makePoolHarness({
+      options: { dashboardVersion: 1 },
+    });
+    await open();
+    assert.equal(ctrl.getSnapshot().pool?.poolVersion, 4);
+
+    server.board = makeBoard();
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().pool, null);
+
+    server.board = makeBoard(makePool());
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().pool?.poolVersion, 4);
+
+    server.board = null;
+    const emptyRun = { runId: null, generation: 0 };
+    server.dashboard = makeDashboardProjection(emptyRun);
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().emptyRun, true);
+    assert.equal(ctrl.getSnapshot().pool, null);
+
+    // Without a board, only the dashboard can carry a pool.
+    server.dashboard = makeDashboardProjection({ ...makePool(), ...emptyRun });
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().board, null);
+    assert.deepEqual(ctrl.getSnapshot().pool, makePool());
+    ctrl.dispose();
+  });
+
+  it("follows a worker state change from a pushed event, with one coalesced sync and no timer left behind", async () => {
+    const { ctrl, manual, server, changeInputs, open, push } =
+      makePoolHarness();
+    await open();
+    assert.equal(manual.timers.size, 0);
+    assert.equal(changeInputs.length, 0);
+
+    // Workers move without a new board revision or pool version.
+    const event = makeEvent(6, { kind: "worker_changed", revision: 5 });
+    server.changes = {
+      eventSeq: 6,
+      nextAfterSeq: 6,
+      events: [event],
+      ...makePool({ workerSummaries: [makePoolWorker("working")] }),
+    };
+    push({ eventSeq: 6 });
+    push({ eventSeq: 6 });
+    assert.equal(manual.timers.size, 1);
+    assert.equal(manual.fireNext(), 350);
+    await flushMicrotasks();
+
+    const { pool, board } = ctrl.getSnapshot();
+    assert.equal(changeInputs.length, 1);
+    assert.equal(pool?.workerSummaries[0]?.state, "working");
+    assert.equal(pool?.poolVersion, 4);
+    assert.equal(board?.revision, 5);
+    assert.equal(manual.timers.size, 0);
+    ctrl.dispose();
+  });
+
+  it("publishes only the caught-up pool when a full load falls behind", async () => {
+    const newer = makePool({ poolVersion: 5 });
+    for (const catchup of [
+      newer,
+      { dashboard: makeDashboardProjection({ ...newer, revision: 6 }) },
+    ]) {
+      const { ctrl, server, open } = makePoolHarness({
+        options: { dashboardVersion: 1 },
+        transport: {
+          async getEvents() {
+            return {
+              ok: true,
+              runId: "run-1",
+              generation: 1,
+              revision: 6,
+              eventSeq: 6,
+              evictedThroughSeq: 0,
+              events: [makeEvent(6)],
+              nextAfterSeq: 6,
+              nextBeforeSeq: null,
+              hasMore: false,
+              needsResync: false,
+            };
+          },
+        },
+      });
+      server.changes = {
+        revision: 6,
+        eventSeq: 6,
+        nextAfterSeq: 6,
+        ...catchup,
+      };
+      const published = new Set<number | undefined>();
+      ctrl.subscribe(() => published.add(ctrl.getSnapshot().pool?.poolVersion));
+
+      await open();
+      assert.deepEqual([...published], [undefined, 5]);
+      ctrl.dispose();
+    }
+  });
+});
+
+describe("v0.22.0 W4B: worker pool writes", () => {
+  const SCALE = {
+    action: "scale_pool",
+    pool: [{ roleId: "frontend", count: 5 }],
+    expectedVersion: 4,
+  } as const satisfies Partial<SwarmPoolMutateInput>;
+  const scaleRequest = () => ({ ...SCALE, pool: [...SCALE.pool] });
+
+  it("returns applied, proposed and rejected receipts, and syncs once after each", async () => {
+    for (const mode of ["applied", "proposed", "rejected"] as const) {
+      const receipt: SwarmPoolMutateOutput = {
+        ok: mode !== "rejected",
+        mode,
+        ...(mode === "rejected" && { code: "VERSION_CONFLICT" }),
+        // Deliberately not what the sync returns: receipts never patch the pool.
+        poolVersion: 99,
+      };
+      const inputs: SwarmPoolMutateInput[] = [];
+      const { ctrl, manual, server, changeInputs, open } = makePoolHarness({
+        transport: {
+          async mutatePool(input) {
+            inputs.push(input);
+            return receipt;
+          },
+        },
+      });
+      await open();
+      server.changes = makePool({ poolVersion: 5 });
+
+      const result = await ctrl.mutatePool({
+        ...scaleRequest(),
+        operationId: "op-1",
+      });
+      await flushMicrotasks();
+
+      assert.deepEqual(result, { status: mode, operationId: "op-1", receipt });
+      assert.deepEqual(inputs, [
+        {
+          ...scaleRequest(),
+          workspaceId: "ws-1",
+          rootCommanderId: "cmd-1",
+          runId: "run-1",
+          generation: 1,
+          operationId: "op-1",
+        },
+      ]);
+      swarmPoolMutateInputSchema.parse(inputs[0]);
+      assert.equal(changeInputs.length, 1, `${mode} syncs once`);
+      assert.equal(ctrl.getSnapshot().pool?.poolVersion, 5);
+      assert.equal(manual.timers.size, 0);
+      ctrl.dispose();
+    }
+  });
+
+  it("decides proposals by task version and authorizations by pool version, with a generated operation ID", async () => {
+    const inputs: SwarmPoolDecideInput[] = [];
+    const { ctrl, changeInputs, open } = makePoolHarness({
+      transport: {
+        async decidePool(input) {
+          inputs.push(input);
+          return input.taskId
+            ? { ok: true, mode: "applied" }
+            : { ok: false, mode: "rejected", code: "VERSION_CONFLICT" };
+        },
+      },
+    });
+    await open();
+
+    const approved = await ctrl.decidePool({
+      decision: "approve_task",
+      taskId: "t-1",
+      expectedVersion: 1,
+    });
+    const refused = await ctrl.decidePool({
+      decision: "reject_authorization",
+      authorizationId: "worker-1",
+      expectedVersion: 4,
+      reason: "Not needed",
+    });
+    await flushMicrotasks();
+
+    assert.equal(approved.status, "applied");
+    assert.ok(refused.status === "rejected");
+    assert.equal(refused.receipt.code, "VERSION_CONFLICT");
+    for (const input of inputs) swarmPoolDecideInputSchema.parse(input);
+    assert.deepEqual(
+      inputs.map((input) => input.expectedVersion),
+      [1, 4],
+    );
+    assert.notEqual(inputs[0]?.operationId, inputs[1]?.operationId);
+    assert.equal(changeInputs.length, 2);
+    ctrl.dispose();
+  });
+
+  it("never reports a refused write as applied", async () => {
+    const { ctrl, open } = makePoolHarness({
+      transport: {
+        async mutatePool() {
+          return { ok: false, mode: "applied", code: "UNAUTHORIZED" };
+        },
+      },
+    });
+    await open();
+    assert.equal((await ctrl.mutatePool(scaleRequest())).status, "rejected");
+    ctrl.dispose();
+  });
+
+  it("reports a lost response as failed, syncs to find out, and can retry with the same operation ID", async () => {
+    const operationIds: string[] = [];
+    const { ctrl, changeInputs, open } = makePoolHarness({
+      transport: {
+        async mutatePool(input) {
+          operationIds.push(input.operationId);
+          if (operationIds.length === 1) throw new Error("connection lost");
+          return { ok: true, mode: "applied", replayed: true };
+        },
+      },
+    });
+    await open();
+
+    const lost = await ctrl.mutatePool(scaleRequest());
+    await flushMicrotasks();
+    assert.equal(lost.status, "failed");
+    assert.ok(lost.status === "failed");
+    assert.equal(lost.error, "connection lost");
+    assert.equal(changeInputs.length, 1);
+
+    const retried = await ctrl.mutatePool({
+      ...scaleRequest(),
+      operationId: lost.operationId,
+    });
+    assert.equal(retried.status, "applied");
+    assert.deepEqual(operationIds, [lost.operationId, lost.operationId]);
+    ctrl.dispose();
+  });
+
+  it("writes to the run the caller names, else to the current one, else to none", async () => {
+    const inputs: SwarmPoolMutateInput[] = [];
+    const { ctrl, server, open } = makePoolHarness({
+      options: { dashboardVersion: 1 },
+      transport: {
+        async mutatePool(input) {
+          inputs.push(input);
+          return { ok: true, mode: "applied" };
+        },
+      },
+    });
+    await open();
+    await ctrl.mutatePool({ ...scaleRequest(), runId: "run-0", generation: 7 });
+    await ctrl.mutatePool(scaleRequest());
+
+    server.board = null;
+    server.dashboard = makeDashboardProjection({ runId: null, generation: 0 });
+    await ctrl.refreshFull();
+    await ctrl.mutatePool(scaleRequest());
+
+    assert.deepEqual(
+      inputs.map(({ runId, generation }) => [runId, generation]),
+      [
+        ["run-0", 7],
+        ["run-1", 1],
+        [undefined, undefined],
+      ],
+    );
+    for (const input of inputs) swarmPoolMutateInputSchema.parse(input);
+    ctrl.dispose();
+  });
+
+  it("keeps every write in the controller's own workspace and Root", async () => {
+    const inputs: SwarmPoolMutateInput[] = [];
+    const { ctrl, open } = makePoolHarness({
+      transport: {
+        async mutatePool(input) {
+          inputs.push(input);
+          return { ok: true, mode: "applied" };
+        },
+      },
+    });
+    await open();
+
+    // The members page builds complete inputs, which also fit the request type.
+    const complete: SwarmPoolMutateInput = {
+      ...scaleRequest(),
+      operationId: "op-1",
+      workspaceId: "ws-2",
+      rootCommanderId: "cmd-2",
+    };
+    await ctrl.mutatePool(complete);
+    assert.equal(inputs[0]?.workspaceId, "ws-1");
+    assert.equal(inputs[0]?.rootCommanderId, "cmd-1");
+    ctrl.dispose();
+  });
+
+  it("syncs again after a sync that was already running when the receipt arrived", async () => {
+    const running = defer<void>();
+    let changeCalls = 0;
+    const { ctrl, open } = makePoolHarness({
+      transport: {
+        async getChanges() {
+          changeCalls += 1;
+          const poolVersion = changeCalls === 1 ? 4 : 5;
+          if (changeCalls === 1) await running.promise;
+          return {
+            ok: true,
+            runId: "run-1",
+            generation: 1,
+            revision: 5,
+            eventSeq: 5,
+            events: [],
+            nextAfterSeq: 5,
+            hasMore: false,
+            needsResync: false,
+            tasks: [],
+            changedSections: [],
+            ...makePool({ poolVersion }),
+          };
+        },
+        async mutatePool() {
+          return { ok: true, mode: "applied" };
+        },
+      },
+    });
+    await open();
+    void ctrl.syncIncremental();
+    await ctrl.mutatePool(scaleRequest());
+    assert.equal(changeCalls, 1);
+
+    running.resolve();
+    await flushMicrotasks(30);
+    assert.equal(changeCalls, 2);
+    assert.equal(ctrl.getSnapshot().pool?.poolVersion, 5);
+    ctrl.dispose();
+  });
+
+  it("still returns the receipt after hide or dispose, and leaves the sync to the next show", async () => {
+    const receipts = [
+      defer<SwarmPoolMutateOutput>(),
+      defer<SwarmPoolMutateOutput>(),
+    ];
+    let writes = 0;
+    const { ctrl, changeInputs, open } = makePoolHarness({
+      transport: { mutatePool: () => receipts[writes++]!.promise },
+    });
+    await open();
+
+    const hidden = ctrl.mutatePool(scaleRequest());
+    ctrl.setVisible(false);
+    receipts[0]!.resolve({ ok: true, mode: "applied" });
+    assert.equal((await hidden).status, "applied");
+    assert.equal(changeInputs.length, 0);
+
+    await open();
+    assert.equal(changeInputs.length, 1);
+
+    const disposed = ctrl.mutatePool(scaleRequest());
+    ctrl.dispose();
+    receipts[1]!.resolve({ ok: true, mode: "applied" });
+    assert.equal((await disposed).status, "applied");
+    assert.equal(changeInputs.length, 1);
+    assert.deepEqual(await ctrl.mutatePool(scaleRequest()), {
+      status: "unavailable",
+    });
+    assert.equal(writes, 2);
+  });
+});
+
+describe("v0.22.0 W4B: collaboration detail", () => {
+  /** Every request stays open until the test settles it. */
+  function makeDetailHarness(
+    options?: Partial<SwarmActivityControllerOptions>,
+  ) {
+    const requests: Array<{
+      readonly input: SwarmPoolDetailInput;
+      readonly response: ReturnType<typeof defer<SwarmPoolDetailOutput>>;
+    }> = [];
+    const harness = makePoolHarness({
+      options,
+      transport: {
+        getPoolDetail(input) {
+          const response = defer<SwarmPoolDetailOutput>();
+          requests.push({ input, response });
+          return response.promise;
+        },
+      },
+    });
+    return {
+      ...harness,
+      requests,
+      state: () => harness.ctrl.getSnapshot().poolDetail,
+      async respond(index: number, detail: SwarmPoolDetailOutput) {
+        requests[index]!.response.resolve(detail);
+        await flushMicrotasks();
+      },
+    };
+  }
+
+  it("goes from idle through loading to ready, and back to idle on close", async () => {
+    const { ctrl, open, requests, respond, state } = makeDetailHarness();
+    await open();
+    assert.deepEqual(state(), { status: "idle" });
+
+    void ctrl.loadPoolDetail("t-1", { includeLateProposals: true });
+    const target = { taskId: "t-1", includeLateProposals: true };
+    assert.deepEqual(state(), { ...target, status: "loading", detail: null });
+    assert.deepEqual(requests[0]?.input, {
+      ...target,
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+    });
+    swarmPoolDetailInputSchema.parse(requests[0]?.input);
+
+    const detail = makePoolDetail("t-1");
+    await respond(0, detail);
+    assert.deepEqual(state(), { ...target, status: "ready", detail });
+
+    ctrl.closePoolDetail();
+    assert.deepEqual(state(), { status: "idle" });
+    ctrl.dispose();
+  });
+
+  it("tells a refusal from a failed request, and keeps the last detail through both", async () => {
+    const { ctrl, open, requests, respond, state } = makeDetailHarness();
+    await open();
+    const detail = makePoolDetail("t-1");
+    const target = { taskId: "t-1", includeLateProposals: false };
+
+    void ctrl.loadPoolDetail("t-1");
+    await respond(0, detail);
+    void ctrl.loadPoolDetail("t-1");
+    assert.deepEqual(state(), { ...target, status: "loading", detail });
+    await respond(
+      1,
+      makePoolDetail("t-1", { ok: false, code: "TASK_NOT_FOUND" }),
+    );
+    assert.deepEqual(state(), {
+      ...target,
+      status: "error",
+      detail,
+      code: "TASK_NOT_FOUND",
+      error: null,
+    });
+
+    void ctrl.loadPoolDetail("t-1");
+    requests[2]!.response.reject(new Error("connection lost"));
+    await flushMicrotasks();
+    assert.deepEqual(state(), {
+      ...target,
+      status: "error",
+      detail,
+      code: null,
+      error: "connection lost",
+    });
+    // Neither failure is a board error.
+    assert.equal(ctrl.getSnapshot().error, null);
+    ctrl.dispose();
+  });
+
+  it("ignores the answer for a task that was replaced or closed", async () => {
+    const { ctrl, open, respond, state } = makeDetailHarness();
+    await open();
+
+    const loading = {
+      includeLateProposals: false,
+      status: "loading",
+      detail: null,
+    };
+    void ctrl.loadPoolDetail("t-1");
+    void ctrl.loadPoolDetail("t-2");
+    await respond(0, makePoolDetail("t-1"));
+    assert.deepEqual(state(), { ...loading, taskId: "t-2" });
+    await respond(1, makePoolDetail("t-2"));
+    const current = state();
+    assert.ok(current.status === "ready");
+    assert.equal(current.detail.taskId, "t-2");
+
+    // The other task's content is never shown while this one loads.
+    void ctrl.loadPoolDetail("t-1");
+    assert.deepEqual(state(), { ...loading, taskId: "t-1" });
+    ctrl.closePoolDetail();
+    await respond(2, makePoolDetail("t-1"));
+    assert.deepEqual(state(), { status: "idle" });
+    ctrl.dispose();
+  });
+
+  it("reloads the open detail when an event names its task, not for other tasks", async () => {
+    const { ctrl, server, open, requests, respond, state } =
+      makeDetailHarness();
+    const syncEvent = async (seq: number, taskId: string) => {
+      const event = makeEvent(seq, { kind: "participant_changed", taskId });
+      server.changes = { eventSeq: seq, nextAfterSeq: seq, events: [event] };
+      await ctrl.syncIncremental();
+      assert.equal(ctrl.getSnapshot().consumedSeq, seq);
+    };
+    await open();
+    void ctrl.loadPoolDetail("t-1", { includeLateProposals: true });
+    await respond(0, makePoolDetail("t-1"));
+
+    await syncEvent(6, "t-9");
+    assert.equal(requests.length, 1);
+
+    await syncEvent(7, "t-1");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1]?.input.includeLateProposals, true);
+    const fresh = makePoolDetail("t-1", { quorum: 3 });
+    await respond(1, fresh);
+    const reloaded = state();
+    assert.ok(reloaded.status === "ready");
+    assert.deepEqual(reloaded.detail, fresh);
+
+    // A full load may have skipped events, so it reloads as well.
+    server.board = makeBoard({ ...makePool(), eventSeq: 7 });
+    await ctrl.refreshFull();
+    assert.equal(requests.length, 3);
+
+    ctrl.closePoolDetail();
+    await syncEvent(8, "t-1");
+    assert.equal(requests.length, 3);
+    ctrl.dispose();
+  });
+
+  it("resets on a run switch and drops the late answer", async () => {
+    const { ctrl, server, open, respond, state } = makeDetailHarness();
+    await open();
+    void ctrl.loadPoolDetail("t-1");
+
+    // The next run has a task with the same ID.
+    server.board = makeBoard({ ...makePool(), runId: "run-2", generation: 2 });
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().board?.runId, "run-2");
+    assert.deepEqual(state(), { status: "idle" });
+
+    await respond(0, makePoolDetail("t-1"));
+    assert.deepEqual(state(), { status: "idle" });
+    ctrl.dispose();
+  });
+
+  it("clears pool and detail on revoke, and stays closed when access to the same run returns", async () => {
+    const { ctrl, server, open, respond, state } = makeDetailHarness({
+      dashboardVersion: 1,
+    });
+    server.dashboard = makeDashboardProjection(makePool());
+    await open();
+    void ctrl.loadPoolDetail("t-1");
+
+    ctrl.handleDirectoryUpdateEvent({
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      revision: 1,
+      changedAt: 1_700_000_000_000,
+      reason: "revoked",
+    });
+    assert.equal(ctrl.getSnapshot().pool, null);
+    assert.deepEqual(state(), { status: "idle" });
+
+    await ctrl.refreshFull();
+    assert.equal(ctrl.getSnapshot().pool?.poolVersion, 4);
+    await respond(0, makePoolDetail("t-1"));
+    assert.deepEqual(state(), { status: "idle" });
+    ctrl.dispose();
+  });
+
+  it("drops an answer that arrives while hidden and asks again once shown", async () => {
+    const { ctrl, open, requests, respond, state } = makeDetailHarness();
+    await open();
+    void ctrl.loadPoolDetail("t-1");
+
+    ctrl.setVisible(false);
+    await respond(0, makePoolDetail("t-1", { quorum: 2 }));
+    assert.equal(state().status, "loading");
+
+    await open();
+    assert.equal(requests.length, 2);
+    await respond(1, makePoolDetail("t-1", { quorum: 3 }));
+    const shown = state();
+    assert.ok(shown.status === "ready");
+    assert.equal(shown.detail.quorum, 3);
+
+    // A detail that finished loading needs no new request.
+    ctrl.setVisible(false);
+    await open();
+    assert.equal(requests.length, 2);
+    ctrl.dispose();
+  });
+
+  it("calls the three pool RPCs through the client transport", async () => {
+    const names: string[] = [];
+    const transport = createClientSwarmActivityTransport({
+      rpc: (async (contract: { readonly name: string }) => {
+        names.push(contract.name);
+        return { ok: true };
+      }) as unknown as Parameters<
+        typeof createClientSwarmActivityTransport
+      >[0]["rpc"],
+      subscribe: (() => () => {}) as unknown as Parameters<
+        typeof createClientSwarmActivityTransport
+      >[0]["subscribe"],
+    });
+    const scope = { workspaceId: "ws-1", rootCommanderId: "cmd-1" };
+    const write = {
+      ...scope,
+      operationId: "op-1",
+      expectedVersion: 1,
+      taskId: "t-1",
+    };
+    await transport.mutatePool?.({ ...write, action: "cancel_task" });
+    await transport.decidePool?.({ ...write, decision: "approve_task" });
+    await transport.getPoolDetail?.({ ...scope, taskId: "t-1" });
+    assert.deepEqual(names, [
+      "team.swarm_pool_mutate",
+      "team.swarm_pool_decide",
+      "team.swarm_pool_detail",
+    ]);
   });
 });

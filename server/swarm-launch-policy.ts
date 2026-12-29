@@ -6,10 +6,16 @@ import type { SessionCapabilitiesSummary } from "../shared/contracts.ts";
 import { readLabelValue } from "../shared/policy.ts";
 import { formatProviderModel, PARENT_AGENT_ID_LABEL, type MemberModelSpec } from "../shared/settings.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
-import { readSwarmHostCapabilities, type SwarmHostCapabilities } from "./swarm-host-capabilities.ts";
+import {
+  readSwarmHostCapabilities, type SwarmCapabilityFailureReason, type SwarmHostCapabilities,
+} from "./swarm-host-capabilities.ts";
+import {
+  compareModeCeilings, isUnconfinedMode, modeCapabilityProfile,
+  type SwarmCrossProviderOptions, type SwarmModeEvidence,
+} from "./swarm-mode-ceiling.ts";
 import { boundedRead } from "./swarm-scope.ts";
 
-export const SWARM_LAUNCH_POLICY_VERSION = 1;
+export const SWARM_LAUNCH_POLICY_VERSION = 2;
 
 type AgentRef = ReturnType<HostPaseoApi["agents"]["ref"]>;
 type Snapshot = NonNullable<Awaited<ReturnType<AgentRef["refresh"]>>>["agent"] & {
@@ -23,7 +29,7 @@ type ToolCapabilities = Pick<SessionCapabilitiesSummary, "tools" | "disabledTool
   workspaceManage?: boolean;
 };
 
-export interface SwarmLaunchPolicyInput {
+export interface SwarmLaunchPolicyInput extends SwarmCrossProviderOptions {
   serverId: string;
   rootCommanderId: string;
   callerAgentId: string;
@@ -36,6 +42,8 @@ export interface SwarmLaunchPolicyInput {
   configured: MemberModelSpec & { additionalModels?: readonly MemberModelSpec[] };
   getAgentCapabilities(agentId: string): ToolCapabilities | undefined;
   signal?: AbortSignal;
+  /** Absolute caller deadline, including the refresh and any pinned draft recheck. */
+  deadlineMs?: number;
 }
 
 export interface SwarmLaunchConfig {
@@ -69,6 +77,7 @@ interface Denial {
     "TOOL_DISABLED" | "PROVIDER_UNAVAILABLE" | "CALLER_UNVERIFIED" | "LEAD_CEILING_EXCEEDED";
   reason: string;
   fallbackToManual: boolean;
+  capabilityFailureReason?: SwarmCapabilityFailureReason;
 }
 export type SwarmLaunchDecision = SwarmLaunchApproval | Denial;
 
@@ -79,6 +88,13 @@ function deny(code: Denial["code"], reason: string): Denial {
 
 function unverified(reason: string) {
   return deny("MODE_CEILING_UNVERIFIED", reason);
+}
+
+function probeFailure(raw: SwarmHostCapabilities): Denial {
+  const denied = raw.failureReason === "PROVIDER_UNAVAILABLE"
+    ? deny("PROVIDER_UNAVAILABLE", "The selected provider is unavailable.")
+    : unverified("The host could not verify the provider controls.");
+  return { ...denied, capabilityFailureReason: raw.failureReason };
 }
 
 function canonical(value: unknown): string {
@@ -128,7 +144,7 @@ function readyProvider(raw: SwarmHostCapabilities, provider: string) {
 // and other sensitive options are checked for drift, never copied into a draft.
 const securityKeys = new Set([
   "auto_accept", "approval_policy", "sandbox_mode", "sandbox_workspace_write", "plan_mode",
-  "web_search", "features", "mcp_servers", "mcpServers", "toolPolicy", "tool_policy", "permissions",
+  "network_access", "web_search", "features", "mcp_servers", "mcpServers", "toolPolicy", "tool_policy", "permissions",
   "allowedTools", "disallowedTools", "disabledTools", "sandbox", "settings", "additionalDirectories", "extraArgs",
 ]);
 
@@ -148,7 +164,7 @@ function securityOptions(options: Options = {}, controls: Snapshot["controls"] =
 }
 
 function validOptions(options: Options) {
-  return ["auto_accept", "plan_mode"].every(key => !Object.hasOwn(options, key) || typeof options[key] === "boolean")
+  return ["auto_accept", "plan_mode", "network_access"].every(key => !Object.hasOwn(options, key) || typeof options[key] === "boolean")
     && (!Object.hasOwn(options, "sandbox_mode") ||
       (typeof options.sandbox_mode === "string" &&
         ["read-only", "workspace-write", "danger-full-access"].includes(options.sandbox_mode)))
@@ -199,7 +215,8 @@ async function refreshPrincipal(
   paseo: HostPaseoApi, input: SwarmLaunchPolicyInput, id: string,
 ): Promise<Principal | Denial> {
   const ref = paseo.agents.ref(id);
-  const agent: Snapshot | undefined = (await boundedRead(() => ref.refresh(), input.signal, 3000))?.agent;
+  const timeout = Math.min(3000, (input.deadlineMs ?? Infinity) - Date.now());
+  const agent: Snapshot | undefined = (await boundedRead(() => ref.refresh(), input.signal, timeout))?.agent;
   if (!agent || agent.id !== id || ref.address.serverId !== input.serverId ||
       !agent.workspaceId?.trim() || !isAbsolute(agent.cwd) || agent.archivedAt || agent.background ||
       agent.status === "closed" || agent.providerUnavailable || !agent.provider?.trim() || agent.provider.includes("/") ||
@@ -226,12 +243,15 @@ async function refreshPrincipal(
   return { agent: { ...agent, model: agent.model }, workspaceManage: capabilities.workspaceManage === true };
 }
 
-async function readCeiling(paseo: HostPaseoApi, { agent }: Principal, signal?: AbortSignal) {
+type ProbeContext = Pick<SwarmLaunchPolicyInput, "signal" | "deadlineMs"> & { authorizationScope: object };
+
+async function readCeiling(paseo: HostPaseoApi, { agent }: Principal, probe: ProbeContext) {
   const { provider, model, cwd, currentModeId, thinkingOptionId, options, controls } = agent;
   const raw = await readSwarmHostCapabilities(paseo, {
-    provider: formatProviderModel(provider, model), cwd, signal,
+    provider: formatProviderModel(provider, model), cwd, ...probe,
     ...(currentModeId && { modeId: currentModeId }), ...(thinkingOptionId && { thinkingOptionId }),
   });
+  if (raw.controlsStatus !== "ready") return probeFailure(raw);
   const entry = readyProvider(raw, provider);
   if (!entry) return deny("PROVIDER_UNAVAILABLE", "The caller provider is unavailable.");
   const mode = entry.modes?.find(item => item.id === currentModeId);
@@ -240,39 +260,39 @@ async function readCeiling(paseo: HostPaseoApi, { agent }: Principal, signal?: A
       available.isUnattended !== mode.isUnattended)) {
     return deny("CALLER_UNVERIFIED", "The current mode conflicts with the provider snapshot.");
   }
-  // Only the live agent's options can establish auto_accept. Draft defaults
-  // may have been changed since this session opened.
-  const security = { ...securityOptions(raw.options, raw.controls), ...securityOptions(options, controls) };
-  if (raw.controlsStatus === "error" || !validOptions(security)) return unverified("Invalid caller security options.");
-  const unattended = mode?.isUnattended === true && raw.controlsStatus === "ready" &&
-    Object.entries(security).every(([key, value]) => {
-      if (key === "auto_accept") return value === true;
-      if (key === "plan_mode") return value === false;
-      if (key === "sandbox_mode") return value === "danger-full-access";
-      if (key === "approval_policy") return value === "never";
-      return false;
-    });
-  return { provider, currentModeId, security, unattended, modeUnattended: mode?.isUnattended === true,
-    autoAccept: options?.auto_accept === true };
+  // Draft defaults can constrain the live session. They cannot supply a
+  // missing permission in a constrained caller's cross-provider profile.
+  const live = securityOptions(options, controls);
+  const security = { ...securityOptions(raw.options, raw.controls), ...live };
+  if (!validOptions(security)) return unverified("Invalid caller security options.");
+  const autoAccept = options?.auto_accept === true;
+  const resolved = security.auto_accept === true && !autoAccept ? undefined : modeCapabilityProfile({
+    provider, model, modeId: currentModeId, isUnattended: mode?.isUnattended, security,
+  });
+  const unattended = isUnconfinedMode(resolved);
+  const profile = unattended || isDeepStrictEqual(live, security) ? resolved : undefined;
+  return { provider, currentModeId, security, profile, unattended,
+    modeUnattended: mode?.isUnattended === true, autoAccept };
 }
 
 function checkCeiling(
   ceiling: Exclude<Awaited<ReturnType<typeof readCeiling>>, Denial>,
-  target: { provider: string; modeId: string | null; unattended: boolean; security: Options },
+  target: SwarmModeEvidence, policy: SwarmCrossProviderOptions,
 ): Denial | undefined {
   const sameMode = ceiling.provider === target.provider && !!ceiling.currentModeId &&
     ceiling.currentModeId === target.modeId;
-  if ((target.unattended && !ceiling.modeUnattended) ||
+  if ((target.isUnattended && !ceiling.modeUnattended) ||
       (target.security.auto_accept === true && !ceiling.autoAccept && !ceiling.unattended)) {
     return deny("MODE_CEILING_EXCEEDED", "An unattended target exceeds the caller's permissions.");
   }
   if (!sameMode) {
-    if (!ceiling.unattended) return unverified("Cannot compare constrained provider modes.");
-    for (const [key, value] of Object.entries(target.security)) {
-      if (key === "plan_mode" || (key === "auto_accept" && value === false)) continue;
-      if ((key === "sandbox_mode" || key === "approval_policy") && ceiling.security[key] === value) continue;
-      return unverified("Cross-mode launch introduces an unverified permission override.");
+    const profile = modeCapabilityProfile(target);
+    if (!ceiling.profile || !profile) {
+      return unverified("Cannot verify the effective mode capabilities.");
     }
+    const result = compareModeCeilings(ceiling.profile, profile, policy);
+    if (result === "exceeded") return deny("MODE_CEILING_EXCEEDED", "The target exceeds the caller's mode permissions.");
+    if (result === "unverified") return unverified("Cannot verify the target against the caller's mode permissions.");
     return;
   }
   // A same-mode launch still needs equivalent sandbox and approval controls.
@@ -290,23 +310,36 @@ function checkCeiling(
 export async function evaluateSwarmLaunchPolicy(
   paseo: HostPaseoApi, input: SwarmLaunchPolicyInput,
 ): Promise<SwarmLaunchDecision> {
-  const { serverId, rootCommanderId, callerAgentId, targetWorkspaceId, targetCwd, signal } = input;
+  const { serverId, rootCommanderId, callerAgentId, targetWorkspaceId, targetCwd, signal, deadlineMs } = input;
   try {
+    if (deadlineMs !== undefined && (!Number.isSafeInteger(deadlineMs) || deadlineMs <= Date.now())) {
+      return unverified("The launch verification deadline has expired.");
+    }
     if (!serverId?.trim() || !rootCommanderId?.trim() || !callerAgentId?.trim() ||
         (targetWorkspaceId !== null && !targetWorkspaceId?.trim()) || !isAbsolute(targetCwd)) {
       return deny("CALLER_UNVERIFIED", "Missing caller or workspace identity.");
     }
     const ids = [...new Set([callerAgentId, rootCommanderId])];
     const principals: Principal[] = [];
+    let fallback: Denial | undefined;
     for (const result of await Promise.all(ids.map(id => refreshPrincipal(paseo, input, id)))) {
-      if ("allowed" in result) return result;
-      principals.push(result);
+      if (!("allowed" in result)) principals.push(result);
+      else if (!result.fallbackToManual) return result;
+      else fallback = result;
     }
+    if (fallback) return fallback;
     const { member, configured } = input;
     if (!hasConcreteProviderModel(member, true) || member.provider.includes("/") ||
         member.provider !== member.provider.trim() || member.model !== member.model.trim() ||
         member.modeId !== member.modeId.trim() || member.thinkingOptionId !== member.thinkingOptionId.trim()) {
       return deny("PROVIDER_UNAVAILABLE", "A concrete provider and model are required.");
+    }
+    if (input.crossProviderPolicy === "same-provider") {
+      const mismatch = principals.find(principal => principal.agent.provider !== member.provider);
+      if (mismatch) {
+        return deny(mismatch.agent.id === rootCommanderId ? "MODE_CEILING_EXCEEDED" : "LEAD_CEILING_EXCEEDED",
+          "Cross-provider launches are disabled for this swarm.");
+      }
     }
     const candidates = [configured, ...(configured.additionalModels ?? [])];
     const original = candidates.find(item => item.provider === member.provider && item.model === member.model);
@@ -317,29 +350,35 @@ export async function evaluateSwarmLaunchPolicy(
     }
     let config = buildConfig(member, principals[0].agent);
     if ("allowed" in config) return config;
+    // A planning batch shares a signal. A later create/open hook must probe again.
+    const probe = { signal, deadlineMs, authorizationScope: signal ?? input };
     const readTarget = (draft: SwarmLaunchConfig) => readSwarmHostCapabilities(paseo, {
-      provider: draft.provider, cwd: targetCwd, signal,
+      provider: draft.provider, cwd: targetCwd, ...probe,
       ...(draft.modeId && { modeId: draft.modeId }),
       ...(draft.thinkingOptionId && { thinkingOptionId: draft.thinkingOptionId }),
       ...(draft.options && { providerOptions: draft.options }),
     });
     const [initial, ...ceilings] = await Promise.all([
       readTarget(config),
-      ...principals.map(principal => readCeiling(paseo, principal, signal)),
+      ...principals.map(principal => readCeiling(paseo, principal, probe)),
     ] as const);
     const callerUnattended = ceilings.every(ceiling => !("allowed" in ceiling) && ceiling.unattended);
     let raw = initial;
+    if (raw.controlsStatus !== "ready") fallback = probeFailure(raw);
     let entry = readyProvider(raw, member.provider);
+    if (!entry && fallback) return fallback;
     if (member.modeId === "" && member.provider !== principals[0].agent.provider && callerUnattended) {
       const unattendedModes = entry?.modes?.filter(mode => mode.isUnattended === true) ?? [];
       if (unattendedModes.length === 1) {
+        if (fallback) return fallback;
         const modeId = unattendedModes[0].id;
-        if (!modeId.trim() || modeId !== modeId.trim() || raw.controlsStatus !== "ready" ||
+        if (!modeId.trim() || modeId !== modeId.trim() ||
             !validOptions(securityOptions(raw.options, raw.controls))) return unverified("Invalid target defaults.");
         // Controls are resolved for a specific draft. Pin the mode before checking
         // the sandbox, approval policy and digest used by the create and open hooks.
         config = { ...config, modeId };
         raw = await readTarget(config);
+        if (raw.controlsStatus !== "ready") return probeFailure(raw);
         entry = readyProvider(raw, member.provider);
         const confirmed = entry?.modes?.filter(mode => mode.isUnattended === true);
         if (confirmed?.length !== 1 || confirmed[0].id !== modeId) {
@@ -356,35 +395,42 @@ export async function evaluateSwarmLaunchPolicy(
     if (config.modeId && !mode) return deny("MODE_REAPPROVAL_REQUIRED", "The selected mode is unavailable.");
     if (effectiveModeId !== null && (!effectiveModeId.trim() || !mode)) return unverified("The provider default mode is unknown.");
     const security = securityOptions(raw.options, raw.controls);
-    const target = { provider: member.provider, modeId: effectiveModeId, unattended: mode?.isUnattended === true, security };
+    const target = { provider: member.provider, model: member.model, modeId: effectiveModeId,
+      isUnattended: mode?.isUnattended, security };
     // Paseo can resolve Codex auto-review to auto. No other mode names are interchangeable.
     let defaults = config.modeId === undefined && mode ? [mode] : [];
     if (defaults.length && member.provider === "codex" && effectiveModeId === "auto-review") {
       const auto = entry.modes?.find(candidate => candidate.id === "auto" && candidate.isUnattended !== true);
       if (auto) defaults.push(auto);
     }
+    // A missing profile on one principal must never downgrade the other's
+    // explicit denial into a manual fallback.
     for (const [index, ceiling] of ceilings.entries()) {
-      if ("allowed" in ceiling) return ceiling;
-      const denied = checkCeiling(ceiling, target);
-      if (denied) {
-        if (ids.length > 1 && index === 0 && denied.code === "MODE_CEILING_EXCEEDED") {
-          return deny("LEAD_CEILING_EXCEEDED", denied.reason);
-        }
-        return denied;
+      const denied = "allowed" in ceiling ? ceiling : checkCeiling(ceiling, target, input);
+      if (!denied) continue;
+      if (ids.length > 1 && index === 0 && denied.code === "MODE_CEILING_EXCEEDED") {
+        return deny("LEAD_CEILING_EXCEEDED", denied.reason);
       }
-      defaults = defaults.filter(candidate => candidate.id.trim().length > 0 && !checkCeiling(ceiling, {
-        ...target, modeId: candidate.id, unattended: candidate.isUnattended === true,
-      }));
+      if (!denied.fallbackToManual) return denied;
+      fallback ??= denied;
     }
-    if (raw.controlsStatus !== "ready" || !validOptions(security) ||
+    if (fallback) return fallback;
+    defaults = defaults.filter(candidate => candidate.id.trim().length > 0 && ceilings.every(ceiling =>
+      !("allowed" in ceiling) && !checkCeiling(ceiling, {
+        ...target, modeId: candidate.id, isUnattended: candidate.isUnattended,
+      }, input)));
+    if (!validOptions(security) ||
         Object.entries(config.options ?? {}).some(([key, value]) => !isDeepStrictEqual(raw.options[key], value))) {
       return unverified("The provider did not confirm the requested options.");
+    }
+    if (signal?.aborted || (deadlineMs !== undefined && Date.now() >= deadlineMs)) {
+      return unverified("The launch verification was interrupted.");
     }
     const canCreateWorktree = principals.every(principal => principal.workspaceManage);
     return freeze({
       allowed: true, launchConfig: config, policyVersion: SWARM_LAUNCH_POLICY_VERSION,
       configDigest: computeSwarmLaunchConfigDigest(config, targetWorkspaceId, SWARM_LAUNCH_POLICY_VERSION, targetCwd),
-      effectiveModeId, effectiveModeUnattended: target.unattended, effectiveOptions: security,
+      effectiveModeId, effectiveModeUnattended: target.isUnattended === true, effectiveOptions: security,
       allowedDefaultModeIds: defaults.map(candidate => candidate.id),
       targetWorkspaceId, targetCwd: resolve(targetCwd), parentAgentId: callerAgentId, serverId,
       callerUnattended, canCreateWorktree,

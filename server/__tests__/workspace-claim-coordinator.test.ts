@@ -6,7 +6,8 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { SwarmStore } from "../swarm-store.ts";
 import {
-  projectWorkspaceClaimRoot, workspaceClaimDigest, WorkspaceClaimCoordinator, type WorkspaceClaimPorts, type WorkspaceClaimRoot,
+  committedWriteFailure, projectWorkspaceClaimRoot, workspaceClaimDigest, workspaceClaimIds, WorkspaceClaimCoordinator,
+  type WorkspaceClaimPorts, type WorkspaceClaimRoot,
 } from "../workspace-claim-coordinator.ts";
 
 function root(rootCommanderId: string, paths = ["src/a"], workspaceId = "main", serverId = "server"): WorkspaceClaimRoot {
@@ -40,7 +41,8 @@ async function setup(t: TestContext) {
   const coordinator = new WorkspaceClaimCoordinator(ports);
   function publish(candidate: WorkspaceClaimRoot, service = coordinator, fail?: "fail" | "ambiguous") {
     const { serverId, rootCommanderId } = candidate;
-    const workspaceIds = candidate.board.tasks.map(task => task.workspaceId ?? "main");
+    const workspaceIds = candidate.board.poolProtocol ? workspaceClaimIds(candidate)
+      : candidate.board.tasks.map(task => task.workspaceId ?? "main");
     return service.withWorkspaceLocks({ serverId, rootCommanderId, workspaceIds }, lease => lease.commit(candidate, async () => {
       await setImmediate();
       if (fail !== "fail") disk.set(serverId + rootCommanderId, candidate);
@@ -50,6 +52,113 @@ async function setup(t: TestContext) {
   }
   return { directory, disk, scans: () => scans, ports, publish, coordinator };
 }
+
+function poolRoot(id: string, workspaces: string[], isolation: "inherit" | "worktree" = "inherit"): WorkspaceClaimRoot {
+  const item = root(id, []);
+  item.board.poolProtocol = 1;
+  const task = item.board.tasks[0];
+  task.claimMode = isolation === "worktree" ? "collaborative" : "exclusive";
+  task.isolation = isolation;
+  task.workspaceId = null;
+  task.writePaths = ["queued/**"];
+  task.status = workspaces.length ? "in_progress" : "pending";
+  task.ownerAgentId = workspaces.length && isolation === "inherit" ? "agent-0" : null;
+  item.board.claims = workspaces.map((workspaceId, i) => ({
+    claimId: "claim-" + i, slotAttempt: 1, taskId: task.taskId, taskAttempt: 1, agentId: "agent-" + i, roleId: "dev",
+    workspaceId, writePaths: ["src/" + i], claimScopes: ["docs"], status: i ? "blocked" : "in_progress",
+  }));
+  return item;
+}
+
+test("pool projection excludes the queue, keeps slot identity across repeated projections and retains returned trees", () => {
+  const pending = poolRoot("A", [], "worktree");
+  const digest = workspaceClaimDigest(pending);
+  pending.board.tasks[0].workspaceId = "missing";
+  pending.board.tasks[0].writePaths = ["changed"];
+  assert.equal(workspaceClaimDigest(pending), digest);
+  assert.deepEqual(workspaceClaimIds(pending), []);
+  pending.board.returnedWorktrees = [{ taskId: "job", attempt: 1, ownerAgentId: "old", workspaceId: "prior" }];
+  assert.deepEqual(workspaceClaimIds(pending), ["prior"]);
+  assert.equal(workspaceClaimDigest(projectWorkspaceClaimRoot(pending)), workspaceClaimDigest(pending));
+
+  const current = poolRoot("A", ["left", "right"], "worktree");
+  const claims = current.board.claims!;
+  current.board.claims = [...claims, { ...claims[0], claimId: "old", workspaceId: "gone", status: "revoked" }];
+  current.board.fileClaims = claims.map(c => ({
+    claimId: c.claimId, slotAttempt: c.slotAttempt, taskId: c.taskId, ownerAgentId: c.agentId,
+    attempt: c.taskAttempt, workspaceId: c.workspaceId, roleId: c.roleId, path: "docs/api",
+  }));
+  const projection = projectWorkspaceClaimRoot(current);
+  assert.deepEqual(workspaceClaimIds(projection), ["left", "right"]);
+  assert.deepEqual(projectWorkspaceClaimRoot(projection), projection);
+  assert.deepEqual(projection.board.tasks.map(t => [t.claimId, t.writePaths]), [["claim-0", ["src/0"]], ["claim-1", ["src/1"]]]);
+  const prior = workspaceClaimDigest(projection);
+  Object.assign(claims[0], { progressNote: "update", version: 3 });
+  assert.equal(workspaceClaimDigest(current), prior);
+  current.board.fileClaims = [];
+  const before = workspaceClaimDigest(current);
+  claims[0].slotAttempt++;
+  assert.notEqual(workspaceClaimDigest(current), before);
+  claims[0].slotAttempt--;
+  claims[0].claimId = "replacement";
+  assert.notEqual(workspaceClaimDigest(current), before);
+});
+
+test("pool admission permits overlapping queue entries and serializes actual claims across Roots and aliases", async t => {
+  const { publish, ports, disk } = await setup(t);
+  const queued = poolRoot("queue", []);
+  queued.board.tasks[0].workspaceId = "missing";
+  queued.board.tasks[0].writePaths = ["src/**"];
+  assert.ok((await publish(queued)).ok);
+  const results = await Promise.all([publish(poolRoot("A", ["main"])), publish(poolRoot("B", ["alias"]))]);
+  assert.equal(results.filter(r => r.ok).length, 1);
+  const denied = results.find(r => !r.ok);
+  assert.ok(denied && denied.code === "FILE_CLAIM_CONFLICT");
+  assert.deepEqual(Object.keys(denied.conflicts[0]).sort(), ["roleId", "rootRef", "taskId"]);
+  const cold = new WorkspaceClaimCoordinator(ports);
+  assert.ok((await publish(root("worker", ["queued/other"]), cold)).ok);
+  assert.partialDeepStrictEqual(await publish(root("worker", ["src/0"]), cold), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  disk.set("serverbad", poolRoot("bad", ["main"]));
+  assert.deepEqual(await publish(root("check", ["free"]), new WorkspaceClaimCoordinator(ports)),
+    { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+});
+
+test("a whole-Root commit retains sibling seats, rejects aliased worktrees and releases only settled entries", async t => {
+  const { directory, coordinator, disk, ports, publish } = await setup(t);
+  await mkdir(join(directory, "other"));
+  await symlink(join(directory, "worktree"), join(directory, "tree-alias"));
+  const colliding = poolRoot("joint", ["worktree", "tree-alias"], "worktree");
+  assert.partialDeepStrictEqual(await publish(colliding), { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  assert.equal(disk.size, 0);
+  const one = poolRoot("joint", ["worktree"], "worktree");
+  assert.ok((await publish(one)).ok);
+  const both = poolRoot("joint", ["worktree", "other"], "worktree");
+  both.board.fileClaims = both.board.claims!.map(c => ({
+    taskId: c.taskId, attempt: 1, ownerAgentId: c.agentId, roleId: c.roleId, workspaceId: c.workspaceId, path: "docs/api",
+  }));
+  const result = await coordinator.withWorkspaceLocks({
+    serverId: "server", rootCommanderId: "joint", workspaceIds: ["other"],
+  }, async lease => {
+    assert.equal(lease.claimContext("worktree").indexAvailable, true);
+    return lease.commit(projectWorkspaceClaimRoot(both), async () => {
+      disk.set("serverjoint", both);
+      return committedWriteFailure(both);
+    });
+  });
+  assert.deepEqual(result, { ok: false, code: "WRITE_FAILED", committedOnDisk: true });
+  for (const workspace of ["tree-alias", "other"]) {
+    assert.partialDeepStrictEqual(await publish(root("external", ["free"], workspace)),
+      { ok: false, code: "FILE_CLAIM_CONFLICT" });
+  }
+  assert.ok((await publish(one)).ok);
+  assert.ok((await publish(root("external", ["free"], "other"))).ok);
+  const returned = poolRoot("joint", [], "worktree");
+  returned.board.returnedWorktrees = [{ taskId: "job", attempt: 1, ownerAgentId: "old", workspaceId: "worktree" }];
+  assert.ok((await publish(returned)).ok);
+  const cold = new WorkspaceClaimCoordinator(ports);
+  assert.partialDeepStrictEqual(await publish(root("next", ["free"], "tree-alias"), cold),
+    { ok: false, code: "FILE_CLAIM_CONFLICT" });
+});
 
 test("100 Roots share a cold load and a physical workspace gate, with minimal external conflict references", async t => {
   const { publish, disk, scans } = await setup(t);

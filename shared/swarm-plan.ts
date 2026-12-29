@@ -1,7 +1,12 @@
+import { z } from "zod";
 import { hasConcreteProviderModel, type ResolvedTeamMember } from "./catalog-defaults.ts";
 import { buildMemberCreateAgentParams, resolveFreefallRoleTier } from "./prompt-builder.ts";
-import { LABEL_KEYS, TeamMemberSchema } from "./settings.ts";
-import { MAX_SWARM_PLAN_BATCH } from "./swarm-mode.ts";
+import { LABEL_KEYS, MAX_MEMBER_CONCURRENCY, TeamMemberSchema } from "./settings.ts";
+import { refineSwarmId } from "./swarm-capacity.ts";
+import {
+  DEFAULT_SWARM_MAX_PARTICIPANTS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_TASK_PRIORITY, MIN_SWARM_TASK_PRIORITY,
+  SwarmTaskClaimModeSchema, SwarmTaskSettlementSchema,
+} from "./swarm-mode.ts";
 import { SWARM_LABEL_KEYS } from "./swarm-scope.ts";
 
 export { DEFAULT_LEAD_MAX_HELPERS, MAX_SWARM_PLAN_BATCH } from "./swarm-mode.ts";
@@ -323,7 +328,76 @@ export function serializeSwarmPlanRequest(request: Readonly<Record<string, unkno
   });
 }
 
-export interface SwarmPlanTaskSpec {
+// Validate repeated string bounds at runtime to keep both MCP JSON Schema drafts below 4 KiB.
+function safePlanText(value: string) {
+  return !detectSensitiveSwarmSecret(value) && !detectSensitiveSwarmUrlUserinfo(value);
+}
+
+function planText(max: number, schema = z.string().trim()) {
+  return schema.refine(value => value.length <= max && !!value.trim())
+    .refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
+}
+
+const planRole = TeamMemberSchema.shape.roleId.refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
+const planId = planText(256).superRefine(refineSwarmId);
+const exactPlanId = planText(256, z.string()).superRefine(refineSwarmId);
+const planGoal = planText(MAX_SWARM_CONTRACT_CHARS);
+const planNotes = z.array(planText(SWARM_HANDOFF_MAX_CHARS, z.string()
+  .refine(value => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(value))
+  .trim())).max(64).optional();
+
+export const SwarmPoolTargetSchema = z.strictObject({
+  roleId: planRole,
+  count: z.int().min(0).max(MAX_MEMBER_CONCURRENCY),
+});
+export type SwarmPoolTarget = z.infer<typeof SwarmPoolTargetSchema>;
+
+const poolTargets = z.array(SwarmPoolTargetSchema).max(MAX_SWARM_PLAN_BATCH).superRefine((targets, ctx) => {
+  const roles = new Set<string>();
+  for (const [index, target] of targets.entries()) {
+    const roleId = target.roleId.toLowerCase();
+    if (roles.has(roleId)) ctx.addIssue({ code: "custom", path: [index, "roleId"], message: "Duplicate pool roleId" });
+    roles.add(roleId);
+  }
+});
+const poolFields = z.object({
+  pool: poolTargets.optional(),
+  expectedVersion: z.int().nonnegative().optional(),
+});
+
+const planWritePath = z.codec(planText(1024), z.string(), {
+  decode(value, ctx) {
+    try {
+      const path = normalizeSwarmWritePath(value, false);
+      if (path === path.trim() && safePlanText(path)) return path;
+    } catch {
+      // Never include the submitted path in a public error.
+    }
+    ctx.issues.push({ code: "custom", input: value, message: "Invalid write path" });
+    return z.NEVER;
+  },
+  encode: path => path,
+});
+
+export const SwarmCollaborativeSlotInputSchema = z.strictObject({
+  roleId: planRole.optional(),
+  goal: planGoal.optional(),
+  writePaths: z.array(planWritePath).max(MAX_PLAN_WRITE_PATHS).optional(),
+});
+export type SwarmCollaborativeSlotInput = z.infer<typeof SwarmCollaborativeSlotInputSchema>;
+
+const taskOptions = z.object({
+  priority: z.int().min(MIN_SWARM_TASK_PRIORITY).max(MAX_SWARM_TASK_PRIORITY).optional(),
+  claimMode: SwarmTaskClaimModeSchema.optional(),
+  maxParticipants: z.int().min(2).max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
+  quorum: z.int().min(1).max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
+  settlement: SwarmTaskSettlementSchema.optional(),
+  slots: z.array(SwarmCollaborativeSlotInputSchema).min(2).max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
+});
+type TaskOptions = z.infer<typeof taskOptions>;
+
+export interface SwarmPlanTaskSpec extends Omit<TaskOptions, "slots"> {
+  slots?: readonly (Omit<SwarmCollaborativeSlotInput, "writePaths"> & { writePaths?: readonly string[] })[];
   taskId?: string;
   roleId: string;
   title: string;
@@ -350,7 +424,8 @@ export interface SwarmPlanSlice extends Pick<SwarmPlanTaskSpec, "writePaths" | "
   scope: string;
 }
 
-export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "title" | "goal" | "existingWorkspaceId"> {
+export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec,
+  "taskId" | "title" | "goal" | "existingWorkspaceId" | keyof TaskOptions> {
   count: number;
   titlePrefix: string;
   goalTemplate: string;
@@ -358,6 +433,8 @@ export interface SwarmPlanFanout extends Omit<SwarmPlanTaskSpec, "taskId" | "tit
 }
 
 export interface SwarmPlanExtensions {
+  pool?: readonly SwarmPoolTarget[];
+  expectedVersion?: number;
   goal?: string;
   autoDispatch?: boolean;
   runId?: string;
@@ -371,11 +448,116 @@ export interface SwarmPlanExtensions {
 export type SwarmPlanInput = SwarmPlanExtensions & (
   | { tasks: readonly SwarmPlanTaskSpec[]; fanout?: never }
   | { fanout: SwarmPlanFanout; tasks?: never }
+  | { pool: readonly SwarmPoolTarget[]; tasks?: never; fanout?: never }
 );
 
-type OptionalTaskFields = "baseRef" | "branchName" | "claimScopes" | "existingWorkspaceId";
+type OptionalTaskFields = "baseRef" | "branchName" | "claimScopes" | "existingWorkspaceId" | keyof TaskOptions;
 export type ExpandedSwarmTask = Required<Omit<SwarmPlanTaskSpec, OptionalTaskFields>>
   & Pick<SwarmPlanTaskSpec, OptionalTaskFields>;
+
+function collaborationError(task: SwarmPlanTaskSpec): string | undefined {
+  const { maxParticipants, slots, settlement, quorum } = task;
+  if (task.claimMode !== "collaborative") {
+    if (maxParticipants !== undefined || slots !== undefined || settlement !== undefined || quorum !== undefined) {
+      return "Participant settings require claimMode collaborative";
+    }
+    if (task.claimScopes?.length === 0) return "Expected 1..16 claim scopes";
+    return;
+  }
+  if (task.isolation !== "worktree") {
+    if (task.writePaths?.length || task.claimScopes?.length || slots?.some(slot => slot.writePaths?.length)) {
+      return "Collaborative writes require isolated worktrees";
+    }
+  } else if (task.existingWorkspaceId !== undefined || task.branchName !== undefined) {
+    return "Collaborative worktrees require a distinct checkout per participant";
+  }
+  const participants = maxParticipants ?? slots?.length ?? DEFAULT_SWARM_MAX_PARTICIPANTS;
+  if (slots && slots.length !== participants) return "slots.length must match maxParticipants";
+  if (settlement === "quorum" && quorum === undefined) return "Missing quorum";
+  if (quorum !== undefined && quorum > participants) return "quorum exceeds participant count";
+}
+
+function planScopes(min: 0 | 1) {
+  const paths = z.array(z.string()).min(min).max(16);
+  return z.codec(paths, paths, {
+    decode(values, ctx) {
+      if (!values.length) return [];
+      try {
+        const scopes = normalizeSwarmClaimScopes(values);
+        if (scopes.every(safePlanText)) return scopes;
+      } catch {
+        // Keep malformed host paths out of validation messages.
+      }
+      ctx.issues.push({ code: "custom", input: values, message: "Invalid claim paths" });
+      return z.NEVER;
+    },
+    encode: values => values,
+  }).optional();
+}
+
+const planIds = z.array(planId).max(64).optional();
+const commonPlanFields = {
+  roleId: planRole,
+  parentTaskId: planId.optional(),
+  isolation: z.enum(["inherit", "worktree"]).optional(),
+  branchName: planId.optional(),
+  baseBranch: planId.optional(),
+  allowLeadSpawn: z.boolean().optional(),
+  dependsOn: planIds,
+  writePaths: z.array(planText(1024)).max(MAX_PLAN_WRITE_PATHS).optional(),
+  resources: z.array(planText(256)).max(64).optional(),
+  contractRefs: planIds,
+  acceptance: planNotes,
+};
+
+export const SwarmPlanTaskSchema = z.strictObject({
+  ...commonPlanFields,
+  ...taskOptions.shape,
+  claimScopes: planScopes(0),
+  existingWorkspaceId: exactPlanId.optional(),
+  taskId: planId.optional(),
+  title: planText(SWARM_HANDOFF_MAX_CHARS),
+  goal: planGoal,
+  blueprintRefs: planNotes,
+  decisions: planNotes,
+  forbidden: planNotes,
+}).superRefine((task, ctx) => {
+  const message = collaborationError(task);
+  if (message) ctx.addIssue({ code: "custom", message });
+});
+
+const planBatchSize = z.int().min(1).max(MAX_SWARM_PLAN_BATCH);
+const planFanout = z.strictObject({
+  ...commonPlanFields,
+  claimScopes: planScopes(1),
+  count: planBatchSize,
+  titlePrefix: planText(160),
+  goalTemplate: planGoal,
+  targets: z.array(planText(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
+}).refine(fanout => fanout.count === fanout.targets.length, "Target count mismatch");
+const briefItems = z.array(planText(300, z.string())).min(1).max(8).optional();
+
+// Keep the MCP envelope flat. Internal expansion uses slices and baseRef instead of targets and baseBranch.
+export const SwarmPlanRequestSchema = z.strictObject({
+  ...poolFields.shape,
+  operationId: z.string().trim().min(1).max(256).refine(safePlanText, "SENSITIVE_CONTENT_REJECTED").superRefine(refineSwarmId),
+  runId: exactPlanId.optional(),
+  generation: z.int().positive().optional(),
+  goal: planGoal.optional(),
+  autoDispatch: z.boolean().optional(),
+  newRun: z.boolean().optional(),
+  resetCorrupted: z.boolean().optional(),
+  brief: planText(1000, z.string()).optional(),
+  briefApproval: z.enum(["auto", "required"]).optional(),
+  briefAcceptance: briefItems,
+  briefNonGoals: briefItems,
+  briefWritePaths: planScopes(1),
+  tasks: z.array(SwarmPlanTaskSchema).min(1).max(MAX_SWARM_PLAN_BATCH).optional(),
+  fanout: planFanout.optional(),
+}).refine(({ tasks, fanout, pool }) => tasks ? !fanout : !!fanout || !!pool?.length, "Choose tasks, fanout or pool")
+  .refine(({ tasks }) => !tasks || validSwarmWorkspaceTargets(tasks), "Invalid existing workspace")
+  .refine(data => !!data.brief || !(data.briefAcceptance || data.briefWritePaths || data.briefNonGoals), "Missing brief");
+export type SwarmPlanRequest = z.infer<typeof SwarmPlanRequestSchema>;
 
 function requiredText(value: string, field: string): string {
   if (typeof value !== "string" || !value.trim()) throw new TypeError(`${field} must be a non-empty string`);
@@ -440,6 +622,7 @@ function renderFanoutTemplate(
 
 function expandFanout(fanout: SwarmPlanFanout, goalPrefix: string): SwarmPlanTaskSpec[] {
   if ("existingWorkspaceId" in fanout) throw new TypeError("existingWorkspaceId requires an explicit task");
+  if (Object.keys(taskOptions.shape).some(key => key in fanout)) throw new TypeError("Task options require explicit tasks");
   const { count, slices, titlePrefix, goalTemplate, ...common } = fanout;
   checkBatchSize(count);
   if (!Array.isArray(slices) || slices.length !== count) throw new RangeError("slices.length must equal count");
@@ -517,11 +700,13 @@ export function validSwarmWorkspaceTargets(tasks: readonly Pick<SwarmPlanTaskSpe
 }
 
 export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[] {
+  const { pool } = poolFields.parse(input);
   if ((input.tasks === undefined) === (input.fanout === undefined)) {
-    throw new TypeError("Provide exactly one of tasks or fanout");
+    if (input.tasks === undefined && pool?.length) return [];
+    throw new TypeError("Choose tasks, fanout or pool");
   }
   const goalPrefix = input.goal ? requiredText(input.goal, "goal") + "\n" : "";
-  const tasks = input.tasks === undefined ? expandFanout(input.fanout, goalPrefix) : input.tasks;
+  const tasks = input.fanout === undefined ? input.tasks : expandFanout(input.fanout, goalPrefix);
   if (!Array.isArray(tasks)) throw new TypeError("tasks must be an array");
   checkBatchSize(tasks.length);
   let bytes = tasks.length + 1; // Array brackets and commas.
@@ -535,11 +720,15 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
   if (!validSwarmWorkspaceTargets(tasks)) throw new TypeError("Invalid or duplicate existingWorkspaceId");
   const ids = new Set<string>();
   return Array.from(tasks, (spec: SwarmPlanTaskSpec) => {
+    const options = taskOptions.parse(spec);
+    const message = collaborationError(spec);
+    if (message) throw new TypeError(message);
     const roleId = TeamMemberSchema.shape.roleId.parse(spec.roleId);
     const title = requiredText(spec.title, "title");
     const goal = requiredText(spec.goal, "goal");
     const writePaths = [...new Set(list(spec.writePaths, "writePaths").map(path => normalizeSwarmWritePath(path, false)))];
-    const claimScopes = spec.claimScopes === undefined ? undefined : normalizeSwarmClaimScopes(spec.claimScopes);
+    const claimScopes = spec.claimScopes === undefined || (Array.isArray(spec.claimScopes) && !spec.claimScopes.length)
+      ? undefined : normalizeSwarmClaimScopes(spec.claimScopes);
     const resources = list(spec.resources, "resources");
     const taskId = spec.taskId === undefined
       ? defaultTaskId(roleId, title, goal, writePaths, resources, claimScopes)
@@ -551,6 +740,7 @@ export function expandSwarmPlanInput(input: SwarmPlanInput): ExpandedSwarmTask[]
     if (typeof allowLeadSpawn !== "boolean") throw new TypeError("allowLeadSpawn must be boolean");
     return {
       taskId, roleId, title, goal: goalPrefix + goal, writePaths, resources, isolation, allowLeadSpawn,
+      ...options,
       ...(spec.existingWorkspaceId && { existingWorkspaceId: spec.existingWorkspaceId.trim() }),
       ...(claimScopes && { claimScopes }),
       ...(spec.baseRef !== undefined && { baseRef: requiredText(spec.baseRef, "baseRef") }),

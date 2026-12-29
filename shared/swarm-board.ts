@@ -14,6 +14,11 @@ import {
 } from "./swarm-brief.ts";
 import { retireSwarmReservationsForTask, type SwarmReservation, type SwarmReservationLedger } from "./swarm-capacity.ts";
 import { matchesSwarmRunScope } from "./swarm-scope.ts";
+import {
+  DEFAULT_SWARM_MAX_PARTICIPANTS, DEFAULT_SWARM_MAX_POSTING_DEPTH, MAX_SWARM_PARTICIPATION_SUMMARY_CHARS,
+  MAX_SWARM_SLOT_AUTO_RETRIES, MAX_SWARM_TASK_PRIORITY, MIN_SWARM_TASK_PRIORITY, SWARM_POOL_PROTOCOL_VERSION,
+  SwarmTaskClaimModeSchema, SwarmTaskSettlementSchema,
+} from "./swarm-mode.ts";
 
 export { detectSensitiveSwarmSecret, sanitizeSwarmText, sanitizeSwarmHint };
 
@@ -41,6 +46,7 @@ export const SwarmBoardErrorCodeSchema = z.enum([
   "FILE_CLAIM_CONFLICT", "CLAIM_SCOPE_VIOLATION", "CLAIM_LIMIT_EXCEEDED", "CLAIM_INDEX_UNAVAILABLE",
   "REVIEW_NOT_ALLOWED", "REVIEW_ALREADY_INTEGRATED", "DEPENDENT_ALREADY_STARTED", "ACTIVE_HELPERS", "RETURNED_OWNER_EXCLUDED",
   "BRIEF_CONFIRMATION_REQUIRED", "BRIEF_SCOPE_VIOLATION", "BRIEF_FROZEN", "FANOUT_LIMIT",
+  "POSTING_LIMIT_EXCEEDED", "NO_READY_TASK", "WORKER_BUSY", "CLAIM_NOT_FOUND", "VERIFICATION_REQUIRED",
 ]);
 export type SwarmRunStatus = z.infer<typeof SwarmRunStatusSchema>;
 export type SwarmTaskStatus = z.infer<typeof SwarmTaskStatusSchema>;
@@ -131,6 +137,7 @@ const terminalStatus = z.enum(["done", "failed"]);
 const lateProposal = z.strictObject({
   authorAgentId: id, attempt: positive, status: terminalStatus, evidence: note.nullable(),
   blocker: note.nullable(), createdAtMs: nonnegative, revision: positive,
+  claimId: id.optional(),
 });
 export const SwarmFeedbackSchema = note.refine(text => isSafeSwarmPublicText(text.replace(/[\n\r\t]/g, " ")));
 export const SwarmReviewReturnSchema = z.strictObject({
@@ -141,8 +148,53 @@ export type SwarmReviewReturn = z.infer<typeof SwarmReviewReturnSchema>;
 const returnedWorktree = z.strictObject({
   taskId: id, attempt: positive, ownerAgentId: id, workspaceId: id.optional(), branchName: id.optional(),
 });
+const priority = z.int().min(MIN_SWARM_TASK_PRIORITY).max(MAX_SWARM_TASK_PRIORITY);
+const participantCount = z.int().min(2).max(DEFAULT_SWARM_MAX_PARTICIPANTS);
+const summary = safeText(MAX_SWARM_PARTICIPATION_SUMMARY_CHARS);
+const poolScopes = z.union([z.tuple([]), SwarmClaimPathsSchema]);
+export const SwarmClaimStatusSchema = z.enum(["claimed", "in_progress", "blocked", "submitted", "failed", "revoked"]);
+export const SwarmClaimSchema = z.strictObject({
+  claimId: id, taskId: id, taskAttempt: positive, slotId: id, slotAttempt: positive,
+  workerId: id, workerEpoch: positive, agentId: id, roleId: id,
+  version: positive, status: SwarmClaimStatusSchema, claimedAtMs: nonnegative, lastProgressAtMs: nonnegative.nullable(),
+  workspaceId: id, writePaths: taskFields.writePaths, claimScopes: poolScopes,
+  progressNote: note.nullable(), evidence: note.nullable(), blocker: note.nullable(),
+  waitingOn: ids.optional(),
+}).refine(claim => (claim.status !== "submitted" || !!claim.evidence)
+  && (claim.status !== "blocked" || !!claim.blocker || !!claim.waitingOn?.length)
+  && (claim.lastProgressAtMs === null || claim.lastProgressAtMs >= claim.claimedAtMs));
+export type SwarmClaim = z.infer<typeof SwarmClaimSchema>;
+
+export function isActiveSwarmClaim(claim: SwarmClaim) {
+  return claim.status === "claimed" || claim.status === "in_progress" || claim.status === "blocked";
+}
+
+export const SwarmSlotSchema = z.strictObject({
+  slotId: id, slotAttempt: positive, roleId: id, goal: contractBody.optional(), writePaths: taskFields.writePaths.optional(),
+  priority, retries: nonnegative.max(MAX_SWARM_SLOT_AUTO_RETRIES), claimId: id.nullable(), feedback: SwarmFeedbackSchema.optional(),
+});
+export type SwarmSlot = z.infer<typeof SwarmSlotSchema>;
+
+export const SwarmParticipationSchema = z.strictObject({
+  claimId: id, taskAttempt: positive, slotId: id, slotAttempt: positive, workerId: id, workerEpoch: positive,
+  agentId: id, roleId: id, workspaceId: id, version: positive,
+  status: z.enum(["submitted", "failed", "revoked"]), summary, updatedAtMs: nonnegative,
+});
+export type SwarmParticipation = z.infer<typeof SwarmParticipationSchema>;
+
+const poolTaskFields = {
+  claimMode: SwarmTaskClaimModeSchema.optional(), priority: priority.optional(), enqueueSeq: positive.optional(),
+  maxParticipants: participantCount.optional(), settlement: SwarmTaskSettlementSchema.optional(),
+  quorum: positive.max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
+  slots: z.array(SwarmSlotSchema).min(2).max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
+  originTaskId: id.optional(), originClaimId: id.optional(), postedByAgentId: id.optional(), postedByWorkerId: id.optional(),
+  postingDepth: z.int().min(0).max(DEFAULT_SWARM_MAX_POSTING_DEPTH).optional(),
+  approvalState: z.enum(["approved", "proposed", "rejected"]).optional(), cancelRequested: z.boolean().optional(),
+  settlementSummary: summary.optional(), settledClaimIds: z.array(id).max(DEFAULT_SWARM_MAX_PARTICIPANTS).optional(),
+  participations: z.array(SwarmParticipationSchema).optional(),
+};
 export const SwarmTaskSchema = z.strictObject({
-  claimScopes: SwarmClaimPathsSchema.optional(), claimedAtMs: nonnegative.nullish(),
+  claimScopes: poolScopes.optional(), claimedAtMs: nonnegative.nullish(),
   returnedBy: id.nullish(), reviewedBy: id.nullish(), feedback: SwarmFeedbackSchema.nullish(),
   reviewHistory: z.array(SwarmReviewReturnSchema).max(8).optional(), dropped: z.literal(true).optional(),
   awaitingRedispatch: z.literal(true).optional(),
@@ -151,8 +203,17 @@ export const SwarmTaskSchema = z.strictObject({
   waitingOn: ids, progressNote: note.nullable(), createdAtMs: nonnegative, updatedAtMs: nonnegative,
   lastProgressAtMs: nonnegative.nullable(), evidence: note.nullable(), blocker: note.nullable(),
   previousOwnerAgentIds: z.array(id.nullable()), lateProposals: z.array(lateProposal),
+  ...poolTaskFields,
 }).refine(task =>
-  (task.dropped ? task.status === "failed" && !!task.blocker : (task.ownerAgentId === null) === (task.status === "pending"))
+  (task.claimMode === "collaborative"
+    ? task.ownerAgentId === null && task.claimedAtMs == null && !!task.slots && !!task.settlement
+      && task.slots.length === task.maxParticipants && new Set(task.slots.map(slot => slot.slotId)).size === task.slots.length
+      && (task.settlement !== "quorum" || !!task.quorum) && (task.quorum ?? 1) <= task.maxParticipants
+      && (task.isolation === "worktree" ? !task.workspaceId && !task.branchName
+        : !task.writePaths.length && !task.claimScopes?.length && !task.slots.some(slot => slot.writePaths?.length))
+      && (!task.dropped || task.status === "failed" && !!task.blocker)
+    : !task.slots && !task.maxParticipants && !task.quorum && !task.settlement && task.claimScopes?.length !== 0
+      && (task.dropped ? task.status === "failed" && !!task.blocker : (task.ownerAgentId === null) === (task.status === "pending")))
   && (!task.awaitingRedispatch || (task.status === "pending" && task.returnedBy && task.previousOwnerAgentIds.at(-1) === task.returnedBy))
   && (task.claimedAtMs == null || (task.ownerAgentId !== null && task.claimedAtMs >= task.createdAtMs && task.claimedAtMs <= task.updatedAtMs))
   && (!task.reviewHistory || task.reviewHistory.every((review, index, history) =>
@@ -166,8 +227,10 @@ export const SwarmTaskSchema = z.strictObject({
   && (task.status !== "done" || !!task.evidence)
   && (task.status !== "blocked" || !!task.blocker || task.waitingOn.length > 0 || task.needsContractReview)
   && task.previousOwnerAgentIds.length === task.attempt - 1
-  && task.lateProposals.every(item => task.previousOwnerAgentIds[item.attempt - 1] === item.authorAgentId
-    && !!(item.evidence || item.blocker))
+  && task.lateProposals.every(item => !!(item.evidence || item.blocker) && (item.claimId
+    ? !!task.claimMode && task.participations?.some(p => p.claimId === item.claimId && p.taskAttempt === item.attempt
+      && p.agentId === item.authorAgentId)
+    : task.previousOwnerAgentIds[item.attempt - 1] === item.authorAgentId))
   && task.updatedAtMs >= task.createdAtMs
   && (task.lastProgressAtMs === null
     || (task.lastProgressAtMs >= task.createdAtMs && task.lastProgressAtMs <= task.updatedAtMs)));
@@ -193,10 +256,19 @@ const messageFields = {
   kind: SwarmMessageKindSchema, taskId: id.optional(), contractKey: id.optional(), toTaskId: id.optional(),
   ...targetFields.shape, summary: note, body: note,
 };
+const recipientBinding = z.strictObject({
+  agentId: id, taskId: id, attempt: positive, claimId: id.optional(), slotAttempt: positive.optional(), workerEpoch: positive.optional(),
+});
+type RecipientBinding = z.infer<typeof recipientBinding>;
 export const SwarmMessageSchema = z.strictObject({
+  recipientBindings: z.array(recipientBinding).max(128).optional(),
   ...messageFields, messageId: id, revision: positive, authorAgentId: id, authorRoleId: id,
   operationId: id.nullish(), fingerprint: operationFingerprint.optional(), contractVersion: positive.optional(), createdAtMs: nonnegative,
 }).refine(message => !message.toTaskId || message.toAgentIds.length > 0)
+  .refine(message => !message.recipientBindings || (
+    new Set(message.recipientBindings.map(binding => binding.agentId)).size === message.recipientBindings.length &&
+    message.recipientBindings.every(binding => message.toAgentIds.includes(binding.agentId) &&
+      (!message.toTaskId || binding.taskId === message.toTaskId))))
   .refine(message => message.kind === "contract" ? !!message.contractKey && !!message.contractVersion
   : message.contractVersion === undefined && (message.kind !== "mention" || directed(message)));
 export type SwarmMessage = z.infer<typeof SwarmMessageSchema>;
@@ -213,6 +285,8 @@ export type SwarmPlanOperationDigest = z.infer<typeof planDigestSchema>;
 
 const receiptPaths = z.array(SwarmClaimPathsSchema.element).max(16).optional();
 const receiptSchema = z.strictObject({
+  taskIds: planIds.optional(), claimId: id.optional(), claimVersion: positive.optional(), nextClaimId: id.nullable().optional(),
+  revokedClaimIds: ids.optional(),
   plan: planDetails.optional(),
   claimedPaths: receiptPaths, alreadyHeldPaths: receiptPaths, releasedPaths: receiptPaths,
   returnedBy: id.optional(), reviewedBy: id.optional(), feedback: SwarmFeedbackSchema.optional(),
@@ -226,6 +300,130 @@ const postDigestSchema = receiptSchema.pick({
   contractKey: true, contractVersion: true, deduplicated: true,
 }).refine(item => item.deduplicated ? !item.messageId : item.messageId === "message-" + item.revision);
 export type SwarmOperationReceipt = z.infer<typeof receiptSchema>;
+
+// An origin records provenance. Only an explicit wait creates an edge back to a posted task.
+export function validSwarmPoolGraph(tasks: readonly SwarmTask[], claims: readonly SwarmClaim[] = []): boolean {
+  // Older snapshots can have a cleared task projection while a seat still waits.
+  const waits = new Map(tasks.map(task => [task.taskId, new Set(task.waitingOn)]));
+  for (const claim of claims) {
+    if (!isActiveSwarmClaim(claim)) continue;
+    const refs = waits.get(claim.taskId);
+    for (const ref of claim.waitingOn ?? []) refs?.add(ref);
+  }
+  const edges = tasks.map(task => {
+    const waitingOn = [...waits.get(task.taskId)!].filter(ref => waits.has(ref));
+    return { taskId: task.taskId, dependsOn: [...task.dependsOn, ...waitingOn] };
+  });
+  const ancestry = edges.map((edge, index) => {
+    const parent = tasks[index].parentTaskId;
+    return parent ? { ...edge, dependsOn: [...edge.dependsOn, parent] } : edge;
+  });
+  if (!validateSwarmTaskDag(new Set(), new Map(), ancestry).ok) return false;
+  const byId = new Map(edges.map(edge => [edge.taskId, edge.dependsOn]));
+  for (const task of tasks) {
+    if (!task.parentTaskId) continue;
+    const parent = byId.get(task.parentTaskId);
+    if (!parent) return false;
+    // Leads cannot finish until their Helpers have settled.
+    parent.push(task.taskId);
+  }
+  return validateSwarmTaskDag(new Set(), new Map(), edges).ok;
+}
+
+export function currentSwarmSubmissions(task: SwarmTask) {
+  return (task.participations ?? []).filter(p => p.taskAttempt === task.attempt && p.status === "submitted"
+    && (!task.slots || task.slots.some(s => s.claimId === p.claimId && s.slotAttempt === p.slotAttempt)));
+}
+
+export function aggregateSwarmPoolTask(task: SwarmTask, active: readonly SwarmClaim[]): SwarmTask {
+  const claims = active.filter(c => c.taskId === task.taskId);
+  const waitingOn = [...new Set(claims.flatMap(c => c.waitingOn ?? []))];
+  const submitted = currentSwarmSubmissions(task);
+  const blocked = claims.length > 0 && claims.every(c => c.status === "blocked");
+  const reviewing = !claims.length && task.settlement === "review" && submitted.length >= (task.quorum ?? 1);
+  let status: SwarmTask["status"] = "pending";
+  if (blocked || reviewing) status = "blocked";
+  else if (claims.some(c => c.status === "in_progress") || submitted.length) status = "in_progress";
+  else if (claims.length) status = "claimed";
+  return {
+    ...task, status, waitingOn,
+    blocker: task.cancelRequested ? task.blocker : reviewing ? "AWAITING_REVIEW"
+      : blocked ? claims.find(c => c.blocker)?.blocker ?? null : null,
+  };
+}
+
+function validPoolState(tasks: SwarmTask[], claims: SwarmClaim[], root: string, updatedAtMs: number) {
+  if (!validSwarmPoolGraph(tasks, claims)) return false;
+  const byId = new Map(tasks.map(task => [task.taskId, task]));
+  const claimIds = new Set<string>();
+  const workers = new Set<string>();
+  const agents = new Set<string>();
+  const seats = new Set<string>();
+  const sequences = new Set<number>();
+  const activeByTask = new Map<string, SwarmClaim[]>();
+  for (const claim of claims) {
+    const task = byId.get(claim.taskId);
+    const key = JSON.stringify([claim.workerId, claim.workerEpoch]);
+    const seat = JSON.stringify([claim.taskId, claim.slotId]);
+    if (!task?.claimMode || !live(task) || task.attempt !== claim.taskAttempt || !isActiveSwarmClaim(claim)
+      || claim.agentId === root || agents.has(claim.agentId) || workers.has(key) || seats.has(seat) || claimIds.has(claim.claimId)
+      || claim.claimedAtMs < task.createdAtMs || (claim.lastProgressAtMs ?? claim.claimedAtMs) > updatedAtMs) return false;
+    const slot = task.slots?.find(s => s.slotId === claim.slotId);
+    if (task.slots ? !slot || slot.claimId !== claim.claimId || slot.slotAttempt !== claim.slotAttempt
+      : task.ownerAgentId !== claim.agentId || claim.slotId !== "exclusive" || claim.slotAttempt !== task.attempt) return false;
+    if ((slot?.roleId ?? task.roleId) !== claim.roleId || task.workspaceId && task.workspaceId !== claim.workspaceId
+      || JSON.stringify(claim.writePaths) !== JSON.stringify(slot?.writePaths ?? task.writePaths)
+      || JSON.stringify(claim.claimScopes) !== JSON.stringify(task.claimScopes ?? [])) return false;
+    workers.add(key);
+    agents.add(claim.agentId);
+    seats.add(seat);
+    claimIds.add(claim.claimId);
+    const active = activeByTask.get(task.taskId) ?? [];
+    active.push(claim);
+    activeByTask.set(task.taskId, active);
+  }
+  for (const task of tasks) {
+    if (!task.claimMode) continue;
+    if (!task.enqueueSeq || sequences.has(task.enqueueSeq) || task.priority === undefined || !task.approvalState
+      || (task.approvalState !== "approved" && (live(task) || task.status === "done"))) return false;
+    sequences.add(task.enqueueSeq);
+    const active = activeByTask.get(task.taskId) ?? [];
+    if (!task.slots && live(task) !== !!active.length) return false;
+    if (task.approvalState === "rejected" && !task.dropped) return false;
+    if (task.cancelRequested && !active.length && !task.dropped) return false;
+    const results = currentSwarmSubmissions(task);
+    const participants = [...active, ...results];
+    if (live(task) && !participants.length) return false;
+    if (task.status === "pending" && participants.length) return false;
+    if (task.status === "done" && !task.slots && results[0]?.agentId !== task.ownerAgentId) return false;
+    if (new Set(participants.map(p => p.workerId)).size !== participants.length
+      || (!task.slots && participants.length > 1)
+      || (task.slots && task.isolation === "worktree" &&
+        new Set(participants.map(p => p.workspaceId)).size !== participants.length)) return false;
+    for (const p of task.participations ?? []) {
+      if (claimIds.has(p.claimId) || p.agentId === root || p.taskAttempt > task.attempt
+        || p.updatedAtMs < task.createdAtMs || p.updatedAtMs > updatedAtMs) return false;
+      claimIds.add(p.claimId);
+    }
+    if (task.slots?.some(slot => slot.claimId && ![...active, ...task.participations ?? []].some(p =>
+      p.claimId === slot.claimId && p.slotId === slot.slotId && p.slotAttempt === slot.slotAttempt
+      && p.taskAttempt === task.attempt && p.roleId === slot.roleId))) return false;
+    const settled = task.settledClaimIds ?? [];
+    if (new Set(settled).size !== settled.length || settled.some(id => !results.some(p => p.claimId === id))
+      || (task.status === "done" ? settled.length < (task.settlement === "all" ? task.maxParticipants! : task.quorum ?? 1)
+        : !!settled.length)) return false;
+    const origin = task.originTaskId && byId.get(task.originTaskId);
+    if (origin) {
+      const source = [...activeByTask.get(origin.taskId) ?? [], ...origin.participations ?? []]
+        .find(p => p.claimId === task.originClaimId);
+      if (!source || source.workerId !== task.postedByWorkerId || source.agentId !== task.postedByAgentId
+        || task.postingDepth !== (origin.postingDepth ?? 0) + 1) return false;
+    } else if (task.originTaskId || task.postingDepth || task.originClaimId || task.postedByAgentId || task.postedByWorkerId) return false;
+  }
+  return !hasSwarmBatchConflict([], claims.map(claim => ({
+    ...claim, resources: byId.get(claim.taskId)!.resources,
+  })), false);
+}
 
 function validTaskGraph(tasks: SwarmTask[]): boolean {
   const parents = tasks.map(({ taskId, parentTaskId }) => ({ taskId, dependsOn: parentTaskId ? [parentTaskId] : [] }));
@@ -245,15 +443,21 @@ export const SwarmBoardSnapshotSchema = z.strictObject({
   postOperationDigests: z.array(postDigestSchema).max(MAX_SWARM_POST_DIGESTS).optional(),
   planOperationDigests: z.record(z.string(), planDigestSchema)
     .refine(plans => Object.keys(plans).length <= MAX_SWARM_PLAN_OPERATION_DIGESTS).optional(),
+  poolProtocol: z.literal(SWARM_POOL_PROTOCOL_VERSION).optional(), claims: z.array(SwarmClaimSchema).optional(),
+  poolOperationDigests: z.record(z.string(), receiptSchema).optional(),
 }).refine(board => {
   if (board.createdAtMs > board.updatedAtMs || board.oldestAvailableRevision > board.revision
     || !validTaskGraph(board.tasks)) return false;
   const taskIds = new Set(board.tasks.map(task => task.taskId));
+  if (board.poolProtocol) {
+    if (!validPoolState(board.tasks, board.claims ?? [], board.rootCommanderId, board.updatedAtMs)) return false;
+  } else if (board.claims || board.poolOperationDigests || board.tasks.some(task => task.claimMode)) return false;
   if (board.status === "completed" && board.tasks.some(live)) return false;
   if (board.brief && (board.brief.createdByAgentId !== board.rootCommanderId
     || board.brief.createdAtMs < board.createdAtMs || board.brief.updatedAtMs > board.updatedAtMs
     || (board.brief.status === "pending" && (board.tasks.length || board.status !== "active"))
-    || board.tasks.some(task => !withinSwarmBriefScope(board.brief, task)))) return false;
+    || board.tasks.some(task => !withinSwarmBriefScope(board.brief, task)
+      || task.slots?.some(slot => !withinSwarmBriefScope(board.brief, slot))))) return false;
   if (!validSwarmFileClaims(board) || board.fileClaims?.some(item =>
     item.claimedAtMs < board.createdAtMs || item.claimedAtMs > board.updatedAtMs)) return false;
   if (board.returnedWorktrees?.some(tree => board.tasks.find(task => task.taskId === tree.taskId)
@@ -274,6 +478,12 @@ export const SwarmBoardSnapshotSchema = z.strictObject({
         plan.taskIds.some(taskId => !taskIds.has(taskId))) return false;
   }
   const keys = new Set<string>();
+  for (const [key, receipt] of Object.entries(board.poolOperationDigests ?? {})) {
+    if (key !== JSON.stringify([receipt.agentId, receipt.operationId]) || receipt.revision > board.revision
+      || board.planOperationDigests?.[key] || (receipt.taskId && !taskIds.has(receipt.taskId))
+      || receipt.taskIds?.some(id => !taskIds.has(id))) return false;
+    keys.add(key);
+  }
   for (const receipt of board.operationReceipts) {
     const key = JSON.stringify([receipt.agentId, receipt.operationId]);
     if (keys.has(key) || receipt.revision > board.revision || (receipt.taskId && !taskIds.has(receipt.taskId))) return false;
@@ -292,7 +502,8 @@ export const SwarmBoardSnapshotSchema = z.strictObject({
   const posts = new Set<string>();
   for (const post of board.postOperationDigests ?? []) {
     const key = JSON.stringify([post.agentId, post.operationId]);
-    if (board.planOperationDigests?.[key] || posts.has(key) || post.revision > board.revision || (post.taskId && !taskIds.has(post.taskId))) return false;
+    if (board.planOperationDigests?.[key] || board.poolOperationDigests?.[key] || posts.has(key)
+      || post.revision > board.revision || (post.taskId && !taskIds.has(post.taskId))) return false;
     posts.add(key);
   }
   return board.messages.every((message, index) => message.revision <= board.revision
@@ -347,7 +558,9 @@ function immutable<T>(value: T): T {
   return value;
 }
 
-const createInput = z.strictObject({ ...scope, nowMs: nonnegative, briefMode: SwarmBriefModeSchema.optional() });
+const createInput = z.strictObject({
+  ...scope, nowMs: nonnegative, briefMode: SwarmBriefModeSchema.optional(), poolProtocol: SwarmBoardSnapshotSchema.shape.poolProtocol,
+});
 export function createSwarmBoard(input: z.input<typeof createInput>): SwarmBoardResult {
   const parsed = createInput.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
@@ -392,7 +605,7 @@ function live(task: SwarmTask) {
   return task.status === "claimed" || task.status === "in_progress" || task.status === "blocked";
 }
 
-function mayManage(board: SwarmBoard, actor: SwarmActor, task: SwarmTask) {
+export function mayManage(board: SwarmBoard, actor: SwarmActor, task: SwarmTask) {
   if (actor.agentId === board.rootCommanderId) return true;
   if (!actor.leadTaskId) return false;
   let parentId = task.parentTaskId;
@@ -424,13 +637,17 @@ export function findSwarmOperation(board: SwarmBoard, agentId: string, operation
   const sameOperation = (item: SwarmOperationReceipt) => item.agentId === agentId && item.operationId === operationId;
   const receipt = board.operationReceipts.find(sameOperation);
   if (receipt) return receipt;
-  const digest = board.planOperationDigests?.[JSON.stringify([agentId, operationId])];
+  const key = JSON.stringify([agentId, operationId]);
+  const pool = board.poolOperationDigests?.[key];
+  if (pool) return pool;
+  const digest = board.planOperationDigests?.[key];
   if (!digest) return board.postOperationDigests?.find(sameOperation);
   const { fingerprint, revision, taskIds, ticketIds, branchNames, recordedAtMs } = digest;
   return { agentId, operationId, fingerprint, revision, plan: { taskIds, ticketIds, branchNames, recordedAtMs } };
 }
 
 const writeFields = { actor: SwarmActorSchema, operationId: id, nowMs: nonnegative };
+export const swarmPoolWriteFields = { ...writeFields, operationId: SwarmDispatchIdentifierSchema };
 type WriteInput = { actor: SwarmActor; operationId: string; nowMs: number };
 const planInput = z.strictObject({ fingerprint: planFingerprint, ticketIds: planIds });
 type WriteContext = {
@@ -442,7 +659,7 @@ type WriteContext = {
 type Change = {
   ok: true;
   patch: Partial<Pick<SwarmBoard, "status" | "tasks" | "messages" | "contracts" | "oldestAvailableRevision"
-    | "fileClaims" | "brief" | "briefMode" | "returnedWorktrees">>;
+    | "fileClaims" | "brief" | "briefMode" | "returnedWorktrees" | "claims" | "poolProtocol">>;
   result?: Omit<SwarmOperationReceipt, "agentId" | "operationId" | "fingerprint" | "revision">;
 };
 
@@ -482,10 +699,16 @@ function write<T extends WriteInput & WriteContext>(
   if (!change.ok) return change;
   const revision = change.result?.deduplicated ? board.revision : board.revision + 1;
   const receipt = { agentId: actor.agentId, operationId, fingerprint: digest, revision, ...change.result };
+  const poolWrite = change.patch.poolProtocol !== undefined;
   const next = {
     ...board, ...change.patch, revision, updatedAtMs: change.result?.deduplicated ? board.updatedAtMs : updatedAtMs,
-    operationReceipts: [...board.operationReceipts, receipt].slice(-MAX_SWARM_OPERATION_RECEIPTS),
+    operationReceipts: poolWrite ? board.operationReceipts : [...board.operationReceipts, receipt].slice(-MAX_SWARM_OPERATION_RECEIPTS),
   };
+  if (poolWrite) {
+    next.poolOperationDigests = {
+      ...board.poolOperationDigests, [JSON.stringify([actor.agentId, operationId])]: receipt,
+    };
+  }
   if (next.brief === undefined) delete next.brief;
   if (receipt.plan) {
     next.planOperationDigests = {
@@ -497,7 +720,23 @@ function write<T extends WriteInput & WriteContext>(
   }
   if (action === "post") next.postOperationDigests = [...board.postOperationDigests ?? [], receipt];
   if (oversized(JSON.stringify(next))) return failure("SNAPSHOT_TOO_LARGE");
+  if (next.poolProtocol && !SwarmBoardSnapshotSchema.safeParse(next).success) return failure("INVALID_SNAPSHOT");
   return { ok: true, board: immutable(next), receipt, replayed: false };
+}
+
+export function writeSwarmPool<T extends WriteInput>(
+  board: SwarmBoard, action: string, schema: z.ZodType<T>, input: unknown,
+  apply: (data: T, revision: number) => Change | SwarmBoardError,
+): SwarmBoardWriteResult {
+  return write(board, "pool:" + action, schema, input, (data, revision) => {
+    const change = apply(data, revision);
+    if (!change.ok) return change;
+    const { tasks, claims } = change.patch;
+    if ((tasks || claims) && !validSwarmPoolGraph(tasks ?? board.tasks, claims ?? board.claims)) {
+      return failure("UNMET_DEPENDENCY");
+    }
+    return { ...change, patch: { ...change.patch, poolProtocol: SWARM_POOL_PROTOCOL_VERSION } };
+  });
 }
 
 function acceptedContract(board: SwarmBoard, key: string) {
@@ -539,6 +778,31 @@ export function decideSwarmBrief(board: SwarmBoard, input: z.input<typeof briefD
   });
 }
 
+export function buildPendingSwarmTask(
+  board: SwarmBoard, input: z.output<typeof SwarmTaskInputSchema>, nowMs: number, previous?: SwarmTask, replan = false,
+): SwarmTask {
+  const { blueprintRefs, decisions, acceptance, forbidden, existingWorkspaceId, ...spec } = input;
+  if (existingWorkspaceId) spec.workspaceId = existingWorkspaceId;
+  // Explicit reassign already advanced the attempt. An expired unused dispatch advances here.
+  const attempt = previous ? previous.attempt + Number(replan) : 1;
+  return {
+    ...spec, ownerAgentId: null, attempt, status: "pending", integrationStatus: "none",
+    version: (previous?.version ?? 0) + 1, createdAtMs: previous?.createdAtMs ?? nowMs,
+    previousOwnerAgentIds: previous && replan ? [...previous.previousOwnerAgentIds, null] : previous?.previousOwnerAgentIds ?? [],
+    lateProposals: previous?.lateProposals ?? [],
+    ...(previous?.returnedBy && {
+      returnedBy: previous.returnedBy, reviewedBy: previous.reviewedBy,
+      feedback: previous.feedback, reviewHistory: previous.reviewHistory,
+    }),
+    contractRefs: spec.contractRefs.map(({ contractKey, version }) => ({
+      contractKey, version: version ?? acceptedContract(board, contractKey)?.version ?? null,
+    })),
+    needsContractReview: spec.contractRefs.some(ref =>
+      ref.version !== null && ref.version < (acceptedContract(board, ref.contractKey)?.version ?? 0)),
+    waitingOn: [], updatedAtMs: nowMs, lastProgressAtMs: null, progressNote: null, evidence: null, blocker: null,
+  };
+}
+
 const registerInput = z.strictObject({
   ...writeFields, operationId: SwarmDispatchIdentifierSchema, plan: planInput.optional(),
   tasks: z.array(SwarmTaskInputSchema).min(1), reassignTaskIds: z.set(id).max(MAX_SWARM_TASKS).optional(),
@@ -567,12 +831,14 @@ export function registerSwarmTasks(
     const byId = new Map(board.tasks.map(task => [task.taskId, task]));
     const incoming = new Set<string>();
     // Accept expanded plans directly while leaving handoff-only instructions out of the snapshot.
-    for (const { blueprintRefs, decisions, acceptance, forbidden, existingWorkspaceId, ...spec } of tasks) {
+    for (const spec of tasks) {
+      const { existingWorkspaceId } = spec;
       if (existingWorkspaceId) {
         if (spec.workspaceId && spec.workspaceId !== existingWorkspaceId) return failure("INVALID_TRANSITION");
         spec.workspaceId = existingWorkspaceId;
       }
       const previous = byId.get(spec.taskId);
+      if (previous?.claimMode) return failure("INVALID_TRANSITION");
       if (incoming.has(spec.taskId)) return failure("UNMET_DEPENDENCY");
       incoming.add(spec.taskId);
       const replan = !previous?.awaitingRedispatch && replanTaskIds?.has(spec.taskId) === true;
@@ -584,24 +850,7 @@ export function registerSwarmTasks(
           && spec.writePaths.some(path => swarmWritePathsConflict(path.normalize("NFC"), claim.path)));
         if (conflicts) return failure("FILE_CLAIM_CONFLICT");
       }
-      // Explicit reassign already advanced the attempt. An expired unused dispatch advances here.
-      const attempt = previous ? previous.attempt + Number(replan) : 1;
-      const task: SwarmTask = {
-        ...spec, ownerAgentId: null, attempt, status: "pending", integrationStatus: "none",
-        version: (previous?.version ?? 0) + 1, createdAtMs: previous?.createdAtMs ?? nowMs,
-        previousOwnerAgentIds: previous && replan ? [...previous.previousOwnerAgentIds, null] : previous?.previousOwnerAgentIds ?? [],
-        lateProposals: previous?.lateProposals ?? [],
-        ...(previous?.returnedBy && {
-          returnedBy: previous.returnedBy, reviewedBy: previous.reviewedBy,
-          feedback: previous.feedback, reviewHistory: previous.reviewHistory,
-        }),
-        contractRefs: spec.contractRefs.map(({ contractKey, version }) => ({
-          contractKey, version: version ?? acceptedContract(board, contractKey)?.version ?? null,
-        })),
-        needsContractReview: spec.contractRefs.some(ref =>
-          ref.version !== null && ref.version < (acceptedContract(board, ref.contractKey)?.version ?? 0)),
-        waitingOn: [], updatedAtMs: nowMs, lastProgressAtMs: null, progressNote: null, evidence: null, blocker: null,
-      };
+      const task = buildPendingSwarmTask(board, spec, nowMs, previous, replan);
       if (actor.agentId !== board.rootCommanderId && (task.allowLeadSpawn || !mayManage(board, actor, task)
         || (previous && !mayManage(board, actor, previous)))) return failure("UNAUTHORIZED");
       byId.set(task.taskId, task);
@@ -625,11 +874,24 @@ export function registerSwarmTasks(
   });
 }
 
+export function swarmPrerequisitesMet(board: SwarmBoard, task: SwarmTask) {
+  return !task.needsContractReview
+    && task.dependsOn.every(id => board.tasks.some(other => other.taskId === id && other.status === "done"))
+    && task.contractRefs.every(ref => acceptedContract(board, ref.contractKey)?.version === ref.version);
+}
+
+export function readySwarmPoolTask(board: SwarmBoard, task: SwarmTask) {
+  return board.status === "active" && !!task.claimMode && task.approvalState === "approved" && !task.cancelRequested
+    && task.status !== "done" && task.status !== "failed" && swarmPrerequisitesMet(board, task)
+    && (task.slots ? task.slots.some(s => !s.claimId) : task.status === "pending");
+}
+
 function ready(board: SwarmBoard, task: SwarmTask) {
-  if (board.status !== "active" || task.status !== "pending" || task.needsContractReview) return false;
-  if (!task.dependsOn.every(id => board.tasks.some(other => other.taskId === id && other.status === "done"))) return false;
-  if (!task.contractRefs.every(ref => acceptedContract(board, ref.contractKey)?.version === ref.version)) return false;
-  return !hasSwarmBatchConflict(board.tasks.filter(live), [task]);
+  if (task.claimMode) return readySwarmPoolTask(board, task);
+  if (board.status !== "active" || task.status !== "pending" || !swarmPrerequisitesMet(board, task)) return false;
+  const active = board.tasks.filter(t => !t.claimMode && live(t));
+  const pool = (board.claims ?? []).map(c => ({ ...c, resources: board.tasks.find(t => t.taskId === c.taskId)?.resources }));
+  return !hasSwarmBatchConflict([...active, ...pool], [task]);
 }
 
 export function isSwarmTaskReady(board: SwarmBoard, taskId: string): boolean {
@@ -657,7 +919,7 @@ export function claimSwarmTask(board: SwarmBoard, input: z.input<typeof claimInp
     if (!task) return failure("TASK_NOT_FOUND");
     if (actor.agentId === board.rootCommanderId) return failure("UNAUTHORIZED");
     if (task.version !== expectedVersion) return failure("VERSION_CONFLICT", task);
-    if (task.status !== "pending") return failure("INVALID_TRANSITION");
+    if (task.claimMode || task.status !== "pending") return failure("INVALID_TRANSITION");
     if (task.roleId !== actor.roleId) return failure("ROLE_MISMATCH");
     if (task.returnedBy === actor.agentId) return failure("RETURNED_OWNER_EXCLUDED");
     if (!ready(board, task)) return failure("UNMET_DEPENDENCY");
@@ -680,13 +942,16 @@ function changeFiles(
     const task = board.tasks.find(item => item.taskId === taskId);
     if (!task) return failure("TASK_NOT_FOUND");
     const { workspaceId, caseInsensitive } = context;
-    if (!live(task) || actor.agentId !== task.ownerAgentId || actor.roleId !== task.roleId
+    const binding = board.claims?.find(c => c.taskId === taskId && c.agentId === actor.agentId && isActiveSwarmClaim(c));
+    if (context.claimId && context.claimId !== binding?.claimId) return failure("UNAUTHORIZED");
+    if (!live(task) || (task.claimMode ? !binding || binding.workspaceId !== workspaceId || binding.roleId !== actor.roleId
+      : actor.agentId !== task.ownerAgentId || actor.roleId !== task.roleId)
       || !id.safeParse(workspaceId).success || !isSafeSwarmPublicText(workspaceId)
       || (task.workspaceId && task.workspaceId !== workspaceId)
       || (context.taskWorkspaces?.has(taskId) && context.taskWorkspaces.get(taskId) !== workspaceId)) return failure("UNAUTHORIZED");
     if (attempt !== task.attempt || task.version !== expectedVersion) return failure("VERSION_CONFLICT", task);
     const claims = board.fileClaims ?? [];
-    const owned = claims.filter(item => item.taskId === taskId);
+    const owned = claims.filter(item => item.taskId === taskId && item.ownerAgentId === actor.agentId);
     if (owned.some(item => item.workspaceId !== workspaceId)) return failure("UNAUTHORIZED");
     const key = (path: string) => normalizeSwarmClaimPath(path, caseInsensitive);
     const requested = new Map(paths.map(path => [key(path), path]));
@@ -695,15 +960,16 @@ function changeFiles(
     const added = [...requested.values()].filter(path => !held.has(key(path)));
     const releasing = action === "release_files";
     if (!releasing) {
+      if (task.cancelRequested) return failure("INVALID_TRANSITION");
       if (board.status !== "active") return failure("RUN_DRAINING");
       if (context.indexAvailable === false) return failure("CLAIM_INDEX_UNAVAILABLE");
-      if (added.some(path => !withinSwarmClaimScope(path, task.claimScopes ?? [], caseInsensitive))) {
+      if (added.some(path => !withinSwarmClaimScope(path, binding?.claimScopes ?? task.claimScopes ?? [], caseInsensitive))) {
         return failure("CLAIM_SCOPE_VIOLATION");
       }
       if (owned.length + added.length > MAX_SWARM_TASK_CLAIMS || claims.length + added.length > MAX_SWARM_FILE_CLAIMS) {
         return failure("CLAIM_LIMIT_EXCEEDED");
       }
-      const conflicts = findSwarmFileConflicts(board, taskId, added, context);
+      const conflicts = findSwarmFileConflicts(board, taskId, added, { ...context, claimId: binding?.claimId });
       if (conflicts.length) return { ...failure("FILE_CLAIM_CONFLICT"), conflicts };
     }
     const result = releasing ? { releasedPaths: alreadyHeldPaths } : { claimedPaths: added, alreadyHeldPaths };
@@ -712,12 +978,13 @@ function changeFiles(
     }
     const change = replaceTask(board, {
       ...task, version: task.version + 1, updatedAtMs: nowMs,
-      ...(task.status === "claimed" && task.claimedAtMs == null && { claimedAtMs: task.updatedAtMs }),
+      ...(task.ownerAgentId && task.status === "claimed" && task.claimedAtMs == null && { claimedAtMs: task.updatedAtMs }),
     });
     change.patch.fileClaims = releasing
-      ? claims.filter(item => item.taskId !== taskId || !requested.has(key(item.path)))
+      ? claims.filter(item => !owned.includes(item) || !requested.has(key(item.path)))
       : [...claims, ...added.map(path => ({
-        workspaceId, path, taskId, attempt, ownerAgentId: actor.agentId, roleId: task.roleId, claimedAtMs: nowMs, revision,
+        workspaceId, path, taskId, attempt, ownerAgentId: actor.agentId, roleId: actor.roleId, claimedAtMs: nowMs, revision,
+        ...(binding && { claimId: binding.claimId, slotAttempt: binding.slotAttempt }),
       }))];
     return { ...change, result: { ...change.result, ...result } };
   });
@@ -774,6 +1041,7 @@ export function updateSwarmTask(board: SwarmBoard, input: z.input<typeof updateI
     const { actor, taskId, expectedVersion, status, progressNote, evidence, blocker, waitingOn, nowMs } = data;
     const task = board.tasks.find(item => item.taskId === taskId);
     if (!task) return failure("TASK_NOT_FOUND");
+    if (task.claimMode) return failure("INVALID_TRANSITION");
     if (actor.agentId === board.rootCommanderId) {
       if (data.confirmedOwnerExited !== true) return failure("UNAUTHORIZED");
       if (board.status !== "draining" || !live(task) || status !== "failed") return failure("INVALID_TRANSITION");
@@ -833,13 +1101,19 @@ const postInput = z.strictObject({
   ...writeFields, ...messageFields, body: contractBody, breaking: z.boolean().optional(),
   toAgentIds: ids.default([]), toTaskIds: ids.default([]), toRoleIds: ids.default([]),
 });
-function newMentionTargets(board: SwarmBoard, author: string, message: z.infer<typeof postInput>): Targets {
+function newMentionTargets(board: SwarmBoard, author: string, message: z.infer<typeof postInput>,
+  bindings?: readonly RecipientBinding[]): Targets {
   // Compare the exact summary within the bounded ring. A partial overlap should notify only new recipients.
   const matches = board.messages.filter(item =>
     item.kind === "mention" && item.authorAgentId === author && item.summary === message.summary);
   function fresh(field: keyof Targets) {
-    const seen = new Set(matches.flatMap(item => item[field]));
-    return [...new Set(message[field])].filter(target => !seen.has(target));
+    function key(target: string, recipients?: readonly RecipientBinding[]) {
+      const binding = field === "toAgentIds" && recipients?.find(entry => entry.agentId === target);
+      return binding ? JSON.stringify([target, binding.taskId, binding.attempt, binding.claimId,
+        binding.slotAttempt, binding.workerEpoch]) : JSON.stringify([target]);
+    }
+    const seen = new Set(matches.flatMap(item => item[field].map(target => key(target, item.recipientBindings))));
+    return [...new Set(message[field])].filter(target => !seen.has(key(target, bindings)));
   }
   return { toAgentIds: fresh("toAgentIds"), toRoleIds: fresh("toRoleIds"), toTaskIds: fresh("toTaskIds") };
 }
@@ -855,6 +1129,7 @@ function messageReceipt({ messageId, taskId, contractKey, contractVersion }: Swa
 // directory still matches the original operation fingerprint.
 export function postSwarmMessage(
   board: SwarmBoard, input: z.input<typeof postInput>, resolvedAgentIds?: readonly string[],
+  recipientBindings?: readonly RecipientBinding[],
 ): SwarmBoardWriteResult {
   return write(board, "post", postInput, input, (data, revision, digest) => {
     if (board.status !== "active") return failure("RUN_DRAINING");
@@ -874,12 +1149,27 @@ export function postSwarmMessage(
       const recipients = ids.min(1).safeParse(resolvedAgentIds ?? data.toAgentIds);
       if (!recipients.success) return failure("INVALID_TRANSITION");
       data.toAgentIds = [...new Set(recipients.data)];
-      if (toTaskId && data.toAgentIds.length !== 1) return failure("INVALID_TRANSITION");
+      if (toTaskId) {
+        const target = board.tasks.find(task => task.taskId === toTaskId)!;
+        if (!target.claimMode && data.toAgentIds.length !== 1) return failure("INVALID_TRANSITION");
+        if (target.claimMode && !recipientBindings) {
+          recipientBindings = board.claims?.filter(claim => claim.taskId === toTaskId && isActiveSwarmClaim(claim) &&
+            data.toAgentIds.includes(claim.agentId)).map(({ agentId, taskId, taskAttempt, claimId, slotAttempt, workerEpoch }) =>
+              ({ agentId, taskId, attempt: taskAttempt, claimId, slotAttempt, workerEpoch }));
+        }
+        if (target.claimMode && data.toAgentIds.some(agentId => !board.claims?.some(claim =>
+          claim.agentId === agentId && claim.taskId === toTaskId && isActiveSwarmClaim(claim) &&
+          recipientBindings?.some(binding => binding.agentId === agentId && binding.taskId === toTaskId &&
+            binding.attempt === claim.taskAttempt && binding.claimId === claim.claimId &&
+            binding.slotAttempt === claim.slotAttempt && binding.workerEpoch === claim.workerEpoch)))) {
+          return failure("UNAUTHORIZED");
+        }
+      }
     }
     let targets: Targets = { toAgentIds: data.toAgentIds, toRoleIds: data.toRoleIds, toTaskIds: data.toTaskIds };
     if (kind === "mention") {
       if (!directed(targets)) return failure("INVALID_TRANSITION");
-      targets = newMentionTargets(board, actor.agentId, data);
+      targets = newMentionTargets(board, actor.agentId, data, recipientBindings);
       if (frozen ? !targets.toAgentIds.length : !directed(targets)) {
         return { ok: true, patch: {}, result: { deduplicated: true } };
       }
@@ -897,7 +1187,9 @@ export function postSwarmMessage(
       contractLink = { contractKey, contractVersion: version };
     }
     const messageId = "message-" + revision;
+    const bindings = recipientBindings?.filter(binding => targets.toAgentIds.includes(binding.agentId));
     const message: SwarmMessage = {
+      ...(bindings?.length && { recipientBindings: bindings }),
       messageId, operationId: data.operationId, fingerprint: digest, revision, kind, summary, ...taskLink, ...contractLink, ...targets,
       ...(toTaskId && { toTaskId }),
       body: kind === "contract" ? sanitizeSwarmText(body.trim(), MAX_SWARM_MESSAGE_CHARS) : body,
@@ -914,10 +1206,10 @@ export function postSwarmMessage(
   });
 }
 
-function hasUnsettledHelpers(board: SwarmBoard, task: SwarmTask) {
+export function hasUnsettledHelpers(board: SwarmBoard, task: SwarmTask) {
   const parents = new Map(board.tasks.map(item => [item.taskId, item.parentTaskId]));
   return board.tasks.some(item => {
-    if (item.status === "done" || item.status === "failed") return false;
+    if (item.status === "done" || item.status === "failed" || item.approvalState === "proposed") return false;
     for (let id = item.parentTaskId; id; id = parents.get(id) ?? null) {
       if (id === task.taskId) return true;
     }
@@ -958,6 +1250,7 @@ export function sendBackSwarmTask(
     }
     if (task.version !== data.expectedVersion || task.attempt !== data.attempt) return failure("VERSION_CONFLICT", task);
     const returnedBy = task.ownerAgentId;
+    if (task.claimMode) return failure("INVALID_TRANSITION");
     const reviewedBy = actor.agentId;
     if (task.status !== "done" || !returnedBy || returnedBy === reviewedBy) return failure("REVIEW_NOT_ALLOWED");
     if (task.integrationStatus === "accepted" || task.integrationStatus === "merged") return failure("REVIEW_ALREADY_INTEGRATED");
@@ -1093,6 +1386,10 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
     const task = board.tasks.find(item => item.taskId === resolution.taskId);
     if (!task) return failure("TASK_NOT_FOUND");
     if (!mayManage(board, actor, task)) return failure("UNAUTHORIZED");
+    if (task.claimMode && resolution.kind !== "drop_task" &&
+        resolution.kind !== "set_integration_status" && resolution.kind !== "unblock_task") {
+      return failure("INVALID_TRANSITION");
+    }
     if (resolution.expectedVersion !== task.version) return failure("VERSION_CONFLICT", task);
     const next = { ...task, version: task.version + 1, updatedAtMs: nowMs };
     if (resolution.kind === "drop_task") {
@@ -1105,6 +1402,20 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
         ...current, status: "failed", dropped: true, waitingOn: [], needsContractReview: false,
         blocker: sanitizeSwarmHint(resolution.blocker ?? "任务已由指挥结算。") ?? "[REDACTED]",
       });
+      if (task.claimMode) {
+        const revoked = board.claims?.filter(claim => claim.taskId === task.taskId) ?? [];
+        const dropped = change.patch.tasks!.find(item => item.taskId === task.taskId)!;
+        dropped.cancelRequested = true;
+        dropped.participations = [...task.participations ?? [], ...revoked.map(claim => ({
+          claimId: claim.claimId, taskAttempt: claim.taskAttempt, slotId: claim.slotId, slotAttempt: claim.slotAttempt,
+          workerId: claim.workerId, workerEpoch: claim.workerEpoch, agentId: claim.agentId, roleId: claim.roleId,
+          workspaceId: claim.workspaceId, version: claim.version + 1, updatedAtMs: nowMs,
+          status: "revoked" as const, summary: "DROPPED",
+        }))];
+        change.patch.claims = board.claims?.filter(claim => claim.taskId !== task.taskId);
+        change.patch.poolProtocol = board.poolProtocol;
+        change.result = { ...change.result, revokedClaimIds: revoked.map(claim => claim.claimId) };
+      }
       return { ...change, result: { ...change.result, dropped: true } };
     }
     if (resolution.kind === "reassign_task") {
@@ -1123,13 +1434,28 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
         || resolution.integrationStatus !== nextIntegration[task.integrationStatus]) return failure("INVALID_TRANSITION");
       return replaceTask(board, { ...next, integrationStatus: resolution.integrationStatus });
     }
-    if (task.status !== "blocked" && !task.needsContractReview) return failure("INVALID_TRANSITION");
+    const blockedSeat = board.claims?.some(c => c.taskId === task.taskId && c.status === "blocked");
+    if (task.status !== "blocked" && !task.needsContractReview && !blockedSeat) return failure("INVALID_TRANSITION");
     const refs = task.contractRefs.map(ref => {
       const accepted = acceptedContract(board, ref.contractKey);
       return accepted && accepted.version >= (ref.version ?? 0) ? { ...ref, version: accepted.version } : ref;
     });
     if (!refs.every(ref => acceptedContract(board, ref.contractKey)?.version === ref.version)) {
       return failure("UNMET_DEPENDENCY");
+    }
+    if (task.claimMode && live(task)) {
+      const claims = (board.claims ?? []).map((claim): SwarmClaim => {
+        if (claim.taskId !== task.taskId || !isActiveSwarmClaim(claim) ||
+            (claim.status !== "blocked" && !claim.waitingOn?.length)) return claim;
+        return {
+          ...claim, version: claim.version + 1, status: "in_progress", waitingOn: [], blocker: null, lastProgressAtMs: nowMs,
+        };
+      });
+      const resumed = aggregateSwarmPoolTask({ ...next, needsContractReview: false, contractRefs: refs }, claims);
+      const change = replaceTask(board, resumed);
+      change.patch.claims = claims;
+      change.patch.poolProtocol = board.poolProtocol;
+      return change;
     }
     return replaceTask(board, {
       ...next, status: task.status === "blocked" ? "in_progress" : task.status,
@@ -1173,10 +1499,14 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
   const tasks: SwarmTask[] = [];
   const readyTaskIds: string[] = [];
   for (const task of board.tasks) {
-    if (task.ownerAgentId === actor.agentId) owned.add(task.taskId);
+    if (task.ownerAgentId === actor.agentId || board.claims?.some(c => c.taskId === task.taskId && c.agentId === actor.agentId)) {
+      owned.add(task.taskId);
+    }
     if (taskId && task.taskId !== taskId) continue;
     const managed = mayManage(board, actor, task);
-    const candidate = actor.agentId !== task.returnedBy && (managed || task.roleId === actor.roleId) && ready(board, task);
+    const matches = task.slots ? task.slots.some(slot => !slot.claimId && slot.roleId === actor.roleId) : task.roleId === actor.roleId;
+    const candidate = actor.agentId !== task.returnedBy && (managed || matches) && ready(board, task)
+      && (!task.claimMode || (!owned.has(task.taskId) && !currentSwarmSubmissions(task).some(p => p.agentId === actor.agentId)));
     if (candidate) readyTaskIds.push(task.taskId);
     if ((managed || owned.has(task.taskId) || candidate)
       && (taskId || includeCompleted || (task.status !== "done" && task.status !== "failed"))) tasks.push(task);
@@ -1191,9 +1521,18 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
   const needsResync = !hidden && (sinceRevision !== undefined
     ? sinceRevision < oldestAvailableRevision || sinceRevision > revision
     : beforeRevision !== undefined && beforeRevision <= oldestAvailableRevision);
-  const directedToActor = (message: SwarmMessage) => message.toAgentIds.length
-    ? message.toAgentIds.includes(actor.agentId)
-    : !directed(message) || message.toRoleIds.includes(actor.roleId) || message.toTaskIds.some(id => owned.has(id));
+  const directedToActor = (message: SwarmMessage) => {
+    if (!message.toAgentIds.length) {
+      return !directed(message) || message.toRoleIds.includes(actor.roleId) || message.toTaskIds.some(id => owned.has(id));
+    }
+    if (!message.toAgentIds.includes(actor.agentId)) return false;
+    const binding = message.recipientBindings?.find(row => row.agentId === actor.agentId);
+    if (!binding) return true;
+    if (!binding.claimId) return board.tasks.some(task => task.taskId === binding.taskId && task.attempt === binding.attempt);
+    return board.claims?.some(claim => claim.agentId === actor.agentId && claim.claimId === binding.claimId &&
+      claim.taskId === binding.taskId && claim.taskAttempt === binding.attempt && claim.slotAttempt === binding.slotAttempt &&
+      claim.workerEpoch === binding.workerEpoch);
+  };
   const target = taskId && tasks[0];
   const visibleMessages = board.messages.filter(message => directedToActor(message) &&
     (!taskId || (target && (message.taskId === taskId || message.toTaskIds.includes(taskId) || message.toTaskId === taskId))));

@@ -3,11 +3,16 @@ import type {
   SwarmDashboardMember,
   SwarmDashboardOtherAgent,
   SwarmDashboardProjectionV1,
+  SwarmPoolMutateInput,
+  SwarmPoolProjection,
+  SwarmPoolWorkerSummary,
   SwarmRoleKind,
+  SwarmTaskParticipantSummary,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { MAX_MEMBER_CONCURRENCY } from "../shared/member-concurrency.ts";
 import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
 import {
   formatShortAgentIdTag,
@@ -28,6 +33,9 @@ import {
  *   off-board agents NEVER contribute to official member counts, task totals,
  *   completion rates, blocked counts, or dispatch permissions.
  * - Capacity metrics always read `authoritativeCapacity`.
+ * - With a v0.22 pool projection, a worker's current claim decides its bound
+ *   task. A finished task keeps its owner on the board, so ownership only feeds
+ *   `historyTasks`. Without the projection, output is identical to v0.21.
  */
 
 export const SWARM_OTHER_AGENTS_DEFAULT_PREVIEW_LIMIT = 3;
@@ -84,6 +92,52 @@ export interface SwarmMemberItem {
   readonly isCrossWorkspace: boolean;
   readonly navigable: boolean;
   readonly interactions: SwarmMemberInteractionStats;
+  /** Pool boards only. Tasks this member no longer holds, newest first. Never overlaps `boundTaskIds`. */
+  readonly historyTasks?: readonly SwarmMemberHistoryTask[];
+  /** Pool boards only. The pool worker running in this session. */
+  readonly poolWorker?: SwarmPoolWorkerItem;
+}
+
+export interface SwarmMemberHistoryTask {
+  readonly taskId: string;
+  readonly title: string;
+  /** How this member's own claim ended. A shared task can stay open after one seat is submitted. */
+  readonly outcome: "submitted" | "failed" | "revoked";
+  readonly updatedAtMs: number;
+}
+
+/** The server's worker summary plus what the board knows about its tasks. */
+export interface SwarmPoolWorkerItem extends Readonly<SwarmPoolWorkerSummary> {
+  readonly display: SwarmAgentDisplayParts;
+  readonly currentTaskTitle: string | null;
+  readonly currentTaskStatus: WorkspaceSwarmTaskSummary["status"] | null;
+  /** Can be shorter than `completedCount`, which the server counts itself. */
+  readonly historyTasks: readonly SwarmMemberHistoryTask[];
+}
+
+export interface SwarmPoolRoleStats {
+  /** Lowercase, like the keys of `desiredByRole`. */
+  readonly roleId: string;
+  readonly desired: number;
+  /** Every worker that holds a slot. Equals the sum of the counts below. */
+  readonly total: number;
+  /** Holds a task: `assigned` or `working`. */
+  readonly working: number;
+  readonly blocked: number;
+  readonly idle: number;
+  /** No usable session yet: `provisioning` or `opening`. */
+  readonly starting: number;
+  readonly paused: number;
+  readonly retiring: number;
+  readonly unknown: number;
+}
+
+export interface SwarmWorkerPoolModel {
+  readonly poolVersion: number | null;
+  readonly roles: readonly SwarmPoolRoleStats[];
+  readonly workers: readonly SwarmPoolWorkerItem[];
+  /** Workers without a member row, such as those still provisioning. Leaves out retired ones. */
+  readonly unlistedWorkers: readonly SwarmPoolWorkerItem[];
 }
 
 export interface SwarmLeadMemberGroup {
@@ -103,6 +157,8 @@ export interface SwarmOfficialMembersModel {
   readonly interactionsDegraded: boolean;
   readonly interactionsSource: "graph" | "recent_messages_fallback";
   readonly truncated: boolean;
+  /** Set only when the server sent a pool projection. */
+  readonly pool?: SwarmWorkerPoolModel;
 }
 
 /**
@@ -384,6 +440,14 @@ export interface BuildOfficialMembersModelParams {
   readonly recentMessages?: readonly WorkspaceSwarmMessageSummary[] | null;
   readonly currentWorkspaceId?: string | null;
   readonly agentDisplayMap?: BoardAgentDisplayMap | null;
+  /**
+   * The v0.22 pool fields. Pass `pool` from the activity store's snapshot: the
+   * copy on the dashboard can be older after an incremental sync. Without
+   * `workerSummaries` the model behaves as in v0.21.
+   */
+  readonly pool?: Partial<
+    Pick<SwarmPoolProjection, "poolVersion" | "desiredByRole" | "workerSummaries">
+  > | null;
 }
 
 function compareOfficialSiblings(a: SwarmMemberItem, b: SwarmMemberItem): number {
@@ -394,12 +458,228 @@ function compareOfficialSiblings(a: SwarmMemberItem, b: SwarmMemberItem): number
   return compareStringsAsc(a.agentId, b.agentId);
 }
 
+/** Pool workers keep changing tasks, so sorting by task would make their rows jump. */
+function comparePoolSiblings(a: SwarmMemberItem, b: SwarmMemberItem): number {
+  return (
+    compareStringsAsc(a.roleId ?? "", b.roleId ?? "") ||
+    compareStringsAsc(a.agentId, b.agentId)
+  );
+}
+
+function isFinishedTask(task: WorkspaceSwarmTaskSummary | undefined): boolean {
+  return task?.status === "done" || task?.status === "failed";
+}
+
+function hasEnded(
+  seat: SwarmTaskParticipantSummary,
+): seat is SwarmTaskParticipantSummary & {
+  status: SwarmMemberHistoryTask["outcome"];
+} {
+  return (
+    seat.status === "submitted" ||
+    seat.status === "failed" ||
+    seat.status === "revoked"
+  );
+}
+
+type HistoryEntries = Map<string, SwarmMemberHistoryTask[]>;
+
+interface HistoryIndex {
+  readonly byAgentId: HistoryEntries;
+  /** A worker can be reopened in a new session, so its earlier seats are found by worker ID. */
+  readonly byWorkerId: HistoryEntries;
+}
+
+function addHistoryEntry(
+  entries: HistoryEntries,
+  id: string,
+  entry: SwarmMemberHistoryTask,
+): void {
+  const list = entries.get(id);
+  if (list) list.push(entry);
+  else entries.set(id, [entry]);
+}
+
+function indexHistoryTasks(
+  tasks: readonly WorkspaceSwarmTaskSummary[],
+): HistoryIndex {
+  const byAgentId: HistoryEntries = new Map();
+  const byWorkerId: HistoryEntries = new Map();
+
+  for (const task of tasks) {
+    const { taskId, title, ownerAgentId } = task;
+    let ownerHasSeat = false;
+    for (const seat of task.participants ?? []) {
+      if (!hasEnded(seat)) continue;
+      const entry: SwarmMemberHistoryTask = {
+        taskId,
+        title,
+        outcome: seat.status,
+        updatedAtMs: seat.updatedAtMs,
+      };
+      addHistoryEntry(byAgentId, seat.agentId, entry);
+      addHistoryEntry(byWorkerId, seat.workerId, entry);
+      if (seat.agentId === ownerAgentId) ownerHasSeat = true;
+    }
+    // Without a seat for the owner, the task status is the only record of how the work ended.
+    if (ownerAgentId && !ownerHasSeat && isFinishedTask(task)) {
+      addHistoryEntry(byAgentId, ownerAgentId, {
+        taskId,
+        title,
+        outcome: task.status === "done" ? "submitted" : "failed",
+        updatedAtMs: task.updatedAtMs,
+      });
+    }
+  }
+  return { byAgentId, byWorkerId };
+}
+
+/** One entry per task, newest first, without the tasks the member still holds. */
+function listHistoryTasks(
+  entries: readonly SwarmMemberHistoryTask[],
+  heldTaskIds: readonly string[],
+): readonly SwarmMemberHistoryTask[] {
+  const latestByTaskId = new Map<string, SwarmMemberHistoryTask>();
+  for (const entry of entries) {
+    if (heldTaskIds.includes(entry.taskId)) continue;
+    const known = latestByTaskId.get(entry.taskId);
+    if (!known || entry.updatedAtMs > known.updatedAtMs) {
+      latestByTaskId.set(entry.taskId, entry);
+    }
+  }
+  return [...latestByTaskId.values()].sort(
+    (a, b) =>
+      b.updatedAtMs - a.updatedAtMs || compareStringsAsc(a.taskId, b.taskId),
+  );
+}
+
+/**
+ * The task a worker holds, or null once the board shows that its claim has ended.
+ * After a partial update, the pool data can be older than the task list.
+ */
+function resolveHeldTaskId(
+  { currentClaimId, currentTaskId }: SwarmPoolWorkerSummary,
+  taskById: ReadonlyMap<string, WorkspaceSwarmTaskSummary>,
+): string | null {
+  const task = currentTaskId ? taskById.get(currentTaskId) : undefined;
+  const claimEnded =
+    isFinishedTask(task) ||
+    task?.participants?.some(
+      (seat) => seat.claimId === currentClaimId && hasEnded(seat),
+    );
+  return claimEnded ? null : currentTaskId;
+}
+
+function buildPoolWorkerItems(
+  summaries: readonly SwarmPoolWorkerSummary[],
+  taskById: ReadonlyMap<string, WorkspaceSwarmTaskSummary>,
+  history: HistoryIndex,
+  agentDisplayMap?: BoardAgentDisplayMap | null,
+): readonly SwarmPoolWorkerItem[] {
+  return summaries
+    .map((summary): SwarmPoolWorkerItem => {
+      const { workerId, agentId, roleId } = summary;
+      const currentTaskId = resolveHeldTaskId(summary, taskById);
+      const currentTask = currentTaskId ? taskById.get(currentTaskId) : undefined;
+      return {
+        ...summary,
+        currentClaimId: currentTaskId ? summary.currentClaimId : null,
+        currentTaskId,
+        display: resolveMemberDisplayParts(
+          agentId ?? workerId,
+          roleId,
+          agentDisplayMap,
+        ),
+        currentTaskTitle: currentTask?.title ?? null,
+        currentTaskStatus: currentTask?.status ?? null,
+        historyTasks: listHistoryTasks(
+          [
+            ...(history.byWorkerId.get(workerId) ?? []),
+            ...((agentId && history.byAgentId.get(agentId)) || []),
+          ],
+          currentTaskId ? [currentTaskId] : [],
+        ),
+      };
+    })
+    .sort(
+      (a, b) =>
+        compareStringsAsc(a.roleId.toLowerCase(), b.roleId.toLowerCase()) ||
+        compareStringsAsc(a.workerId, b.workerId),
+    );
+}
+
+const POOL_STATS_KEY_BY_STATE: Readonly<
+  Record<
+    SwarmPoolWorkerSummary["state"],
+    Exclude<keyof SwarmPoolRoleStats, "roleId" | "desired" | "total"> | null
+  >
+> = Object.freeze({
+  provisioning: "starting",
+  opening: "starting",
+  idle: "idle",
+  assigned: "working",
+  working: "working",
+  blocked: "blocked",
+  paused: "paused",
+  retiring: "retiring",
+  unknown: "unknown",
+  // A retired worker has given its slot back.
+  retired: null,
+});
+
+function buildPoolRoleStats(
+  workers: readonly SwarmPoolWorkerItem[],
+  desiredByRole: Readonly<Record<string, number>>,
+): readonly SwarmPoolRoleStats[] {
+  const statsByRoleId = new Map<
+    string,
+    { -readonly [Key in keyof SwarmPoolRoleStats]: SwarmPoolRoleStats[Key] }
+  >();
+  const statsFor = (role: string) => {
+    const roleId = role.toLowerCase();
+    let stats = statsByRoleId.get(roleId);
+    if (!stats) {
+      stats = {
+        roleId,
+        desired: 0,
+        total: 0,
+        working: 0,
+        blocked: 0,
+        idle: 0,
+        starting: 0,
+        paused: 0,
+        retiring: 0,
+        unknown: 0,
+      };
+      statsByRoleId.set(roleId, stats);
+    }
+    return stats;
+  };
+
+  for (const [role, desired] of Object.entries(desiredByRole)) {
+    statsFor(role).desired = desired;
+  }
+  for (const worker of workers) {
+    const key = POOL_STATS_KEY_BY_STATE[worker.state];
+    if (!key) continue;
+    const stats = statsFor(worker.roleId);
+    stats[key] += 1;
+    stats.total += 1;
+  }
+  return [...statsByRoleId.values()].sort((a, b) =>
+    compareStringsAsc(a.roleId, b.roleId),
+  );
+}
+
 /**
  * Builds the grouped and deterministically ordered official Swarm members view:
  * 1. Root Commander pinned at top.
  * 2. Leads grouped with their direct Helpers indented underneath (`indentLevel: 1`).
  * 3. Direct Workers under Root (`indentLevel: 0`).
  * 4. Any orphaned Helpers whose parent Lead is absent remain visible (never dropped).
+ *
+ * With `params.pool`, finished tasks move from `boundTaskIds` to `historyTasks`
+ * and the result gains `pool`.
  */
 export function buildOfficialMembersModel(
   params: BuildOfficialMembersModelParams,
@@ -429,6 +709,25 @@ export function buildOfficialMembersModel(
       }
     }
   }
+
+  const workerSummaries = params.pool?.workerSummaries;
+  const history = workerSummaries ? indexHistoryTasks(params.tasks ?? []) : null;
+  const poolWorkers =
+    workerSummaries && history
+      ? buildPoolWorkerItems(
+          workerSummaries,
+          taskById,
+          history,
+          params.agentDisplayMap,
+        )
+      : [];
+  const poolWorkerByAgentId = new Map<string, SwarmPoolWorkerItem>();
+  for (const worker of poolWorkers) {
+    if (worker.agentId && worker.state !== "retired") {
+      poolWorkerByAgentId.set(worker.agentId, worker);
+    }
+  }
+  const compareSiblings = history ? comparePoolSiblings : compareOfficialSiblings;
 
   // Deduplicate by agentId while preserving first authoritative entry.
   const dedupedMembers: SwarmDashboardMember[] = [];
@@ -463,8 +762,15 @@ export function buildOfficialMembersModel(
       const tid = normalizeOptionalId(owned.taskId);
       if (tid) boundTaskIdSet.add(tid);
     }
-    const boundTaskIds = [...boundTaskIdSet];
-    const resolvedPrimaryTaskId = primaryTaskId ?? boundTaskIds[0] ?? null;
+    let boundTaskIds = [...boundTaskIdSet];
+    const poolWorker = poolWorkerByAgentId.get(agentId);
+    if (poolWorker) {
+      boundTaskIds = poolWorker.currentTaskId ? [poolWorker.currentTaskId] : [];
+    } else if (history) {
+      // A member outside the pool has no claim to go by, only the state of its tasks.
+      boundTaskIds = boundTaskIds.filter((id) => !isFinishedTask(taskById.get(id)));
+    }
+    const resolvedPrimaryTaskId = boundTaskIds[0] ?? null;
     const primaryTask = resolvedPrimaryTaskId
       ? (taskById.get(resolvedPrimaryTaskId) ?? null)
       : null;
@@ -500,6 +806,12 @@ export function buildOfficialMembersModel(
       isCrossWorkspace,
       navigable,
       interactions: interactionSummary.byAgentId.get(agentId) ?? zeroStats,
+      ...(history && {
+        historyTasks:
+          poolWorker?.historyTasks ??
+          listHistoryTasks(history.byAgentId.get(agentId) ?? [], boundTaskIds),
+      }),
+      ...(poolWorker && { poolWorker }),
     };
   };
 
@@ -525,7 +837,7 @@ export function buildOfficialMembersModel(
 
   const leadItems = rawLeads
     .map((m) => toItem(m, 0, false))
-    .sort(compareOfficialSiblings);
+    .sort(compareSiblings);
   const leadIdSet = new Set(leadItems.map((item) => item.agentId));
 
   const helpersByLeadId = new Map<string, SwarmMemberItem[]>();
@@ -545,16 +857,16 @@ export function buildOfficialMembersModel(
 
   const leadGroups: SwarmLeadMemberGroup[] = leadItems.map((lead) => {
     const helpers = (helpersByLeadId.get(lead.agentId) ?? []).sort(
-      compareOfficialSiblings,
+      compareSiblings,
     );
     return { lead, helpers };
   });
 
   const directWorkers = rawWorkers
     .map((m) => toItem(m, 0, false))
-    .sort(compareOfficialSiblings);
+    .sort(compareSiblings);
 
-  orphanHelpers.sort(compareOfficialSiblings);
+  orphanHelpers.sort(compareSiblings);
 
   const orderedRows: SwarmMemberItem[] = [];
   if (commander) orderedRows.push(commander);
@@ -593,6 +905,66 @@ export function buildOfficialMembersModel(
     interactionsDegraded: interactionSummary.degraded,
     interactionsSource: interactionSummary.source,
     truncated: Boolean(params.truncated || totalMemberCount > orderedRows.length),
+    ...(history && {
+      pool: {
+        poolVersion: params.pool?.poolVersion ?? null,
+        roles: buildPoolRoleStats(poolWorkers, params.pool?.desiredByRole ?? {}),
+        workers: poolWorkers,
+        unlistedWorkers: poolWorkers.filter(
+          (worker) =>
+            worker.state !== "retired" &&
+            !(worker.agentId && byAgentId.has(worker.agentId)),
+        ),
+      },
+    }),
+  };
+}
+
+export interface BuildSwarmPoolScaleInputParams {
+  readonly workspaceId: string;
+  readonly rootCommanderId: string;
+  readonly board: Pick<WorkspaceSwarmBoardSummary, "runId" | "generation">;
+  readonly pool: Pick<SwarmWorkerPoolModel, "poolVersion" | "roles">;
+  /** Desired workers by role. A role left out keeps its current target. */
+  readonly targets: Readonly<Record<string, number>>;
+  /** Reuse the ID only to retry the same change. */
+  readonly operationId: string;
+}
+
+/**
+ * Builds the `team.swarm_pool_mutate` input that resizes the worker pool, with
+ * counts clamped to the range a role allows. Returns null when no target would
+ * change, since the RPC rejects an empty list.
+ */
+export function buildSwarmPoolScaleInput(
+  params: BuildSwarmPoolScaleInputParams,
+): SwarmPoolMutateInput | null {
+  const { poolVersion, roles } = params.pool;
+  if (poolVersion === null) return null;
+
+  const pool: NonNullable<SwarmPoolMutateInput["pool"]> = [];
+  for (const [role, requested] of Object.entries(params.targets)) {
+    if (!Number.isFinite(requested)) continue;
+    const roleId = role.toLowerCase();
+    const count = Math.min(
+      MAX_MEMBER_CONCURRENCY,
+      Math.max(0, Math.trunc(requested)),
+    );
+    const desired = roles.find((stats) => stats.roleId === roleId)?.desired ?? 0;
+    if (count !== desired) pool.push({ roleId, count });
+  }
+  if (pool.length === 0) return null;
+
+  return {
+    workspaceId: params.workspaceId,
+    rootCommanderId: params.rootCommanderId,
+    runId: params.board.runId,
+    generation: params.board.generation,
+    operationId: params.operationId,
+    // Resizing is guarded by the pool version, not by the board revision.
+    expectedVersion: poolVersion,
+    action: "scale_pool",
+    pool: pool.sort((a, b) => compareStringsAsc(a.roleId, b.roleId)),
   };
 }
 

@@ -5,7 +5,8 @@ import {
 } from "../../shared/swarm-runtime-state.ts";
 import {
   downgradeSwarmRootV018ToV017, downgradeSwarmRootV019ToV018, hasUnsettledParentAlerts, preflightSwarmRootV021ToV020,
-  validateSwarmRootV017, validateSwarmRootV018,
+  downgradeSwarmRootV022ToV021, preflightSwarmRootV022ToV021, SwarmRootSnapshotSchema,
+  SwarmRootV0210Schema, SwarmRootV021Schema, validateSwarmRootV017, validateSwarmRootV018,
 } from "../swarm-snapshot-compat.ts";
 
 function legacy() {
@@ -310,4 +311,276 @@ test("v0.20 preflight reports private size, wake and staged lease incompatibilit
   });
   assert.equal(JSON.stringify(oversized), original);
   assert.equal(preflightSwarmRootV021ToV020(null).ok, false);
+});
+
+function collaborativeRoot() {
+  const old = modern();
+  const participation = {
+    claimId: "c1", taskAttempt: 1, slotId: "s1", slotAttempt: 1, workerId: "w1", workerEpoch: 1,
+    agentId: "first", roleId: "backend", workspaceId: "main", version: 2, status: "submitted",
+    summary: "tested API", updatedAtMs: 3,
+  };
+  const slot = { slotId: "s1", slotAttempt: 1, roleId: "backend", priority: 5, retries: 0, claimId: "c1" };
+  const task = {
+    ...old.board.tasks[0], ownerAgentId: null, claimMode: "collaborative", approvalState: "approved", claimScopes: [],
+    priority: 5, enqueueSeq: 1, postingDepth: 0, maxParticipants: 2, settlement: "review", quorum: 1,
+    slots: [slot, { ...slot, slotId: "s2", claimId: "c2" }], settlementSummary: "review accepted",
+    settledClaimIds: ["c2"], participations: [participation, {
+      ...participation, claimId: "c2", workerId: "w2", slotId: "s2", agentId: "second", summary: "tested recovery",
+    }],
+  };
+  const receipt = { ...old.board.operationReceipts[0], taskIds: ["t"], claimId: "c2", claimVersion: 2,
+    nextClaimId: null, revokedClaimIds: [] };
+  return {
+    ...old, board: { ...old.board, poolProtocol: 1, claims: [], tasks: [task], operationReceipts: [receipt], poolOperationDigests: {} },
+    workerPool: { serverId: "local", rootCommanderId: "root", runId: "run", generation: 1, poolVersion: 4,
+      desiredByRole: {}, workers: [], leases: [] },
+    poolPolicyGeneration: "0123456789abcdef", executionLeases: [], assignmentOutbox: [],
+    postingBudgets: { runPosts: 0, byWorker: {}, byOriginTask: {}, retriesBySlot: {} },
+  };
+}
+
+test("frozen 0.21 readers reject every 0.22 extension and distinguish the 0.21.0 wire shape", () => {
+  const old = modern();
+  const current = collaborativeRoot();
+  assert.ok(SwarmRootSnapshotSchema.safeParse(current).success);
+  assert.ok(SwarmRootV0210Schema.safeParse(old).success);
+  assert.ok(SwarmRootV021Schema.safeParse(old).success);
+  for (const patch of [
+    { workerPool: current.workerPool }, { poolPolicyGeneration: current.poolPolicyGeneration },
+    { executionLeases: [] }, { assignmentOutbox: [] }, { postingBudgets: current.postingBudgets },
+    { board: { ...old.board, poolProtocol: 1 } },
+    { board: { ...old.board, tasks: [{ ...old.board.tasks[0], priority: 1 }] } },
+    { board: { ...old.board, operationReceipts: current.board.operationReceipts } },
+    { board: current.board },
+  ]) {
+    const raw = { ...old, ...patch };
+    assert.equal(SwarmRootV021Schema.safeParse(raw).success, false);
+    assert.equal(preflightSwarmRootV021ToV020(raw).ok, false);
+    assert.equal(downgradeSwarmRootV019ToV018(raw).ok, false);
+  }
+  for (const field of ["parentAlerts", "parentAlertOverflows", "capacityDeferrals", "parentAlertDedupKeys"]) {
+    const raw = { ...old, [field]: [] };
+    assert.equal(SwarmRootV0210Schema.safeParse(raw).success, false);
+    assert.deepEqual(preflightSwarmRootV022ToV021(raw, "0.21.0"), { ok: false, issues: ["V0211_PRIVATE_FIELDS"] });
+    for (const target of ["0.21.1", "0.21.2"] as const) {
+      assert.deepEqual(downgradeSwarmRootV022ToV021(raw, target), { ok: true, snapshot: raw, issues: [] });
+    }
+  }
+  const pending = { ...old, pendingNotifications: [{ fromSeq: 1, throughSeq: 1, deliveryKey: '["root","run",1,"root"]',
+    wakeReason: "blocker", peerWakeRequired: false }] };
+  assert.ok(SwarmRootV021Schema.safeParse(pending).success);
+  assert.equal(SwarmRootV0210Schema.safeParse(pending).success, false);
+});
+
+test("offline projection chooses the reviewed contributor, preserves summaries and evicts through the final pool event", () => {
+  const raw = collaborativeRoot();
+  const event = { atMs: 3, revision: 3 };
+  const journal = { seq: 6, evictedThroughSeq: 1, events: [
+    raw.journal.events[0], { ...event, seq: 3, kind: "worker_created", workerId: "w1" },
+    raw.journal.events[2], { ...event, seq: 5, kind: "claim_submitted", claimId: "c2" },
+    { ...event, seq: 6, kind: "run_status_changed", runStatus: "completed" },
+  ] };
+  const source = { ...raw, journal };
+  const before = JSON.stringify(source);
+  for (const target of ["0.21.0", "0.21.1", "0.21.2"] as const) {
+    assert.deepEqual(preflightSwarmRootV022ToV021(source, target), { ok: true, issues: [] });
+    const result = downgradeSwarmRootV022ToV021(source, target);
+    assert.ok(result.ok, JSON.stringify(result));
+    const { snapshot } = result;
+    const task = snapshot.board.tasks[0];
+    assert.equal(task.ownerAgentId, "second");
+    assert.match(task.evidence!, /tests passed.*review accepted.*tested recovery/);
+    assert.deepEqual(snapshot.journal, { seq: 6, evictedThroughSeq: 5, events: [journal.events.at(-1)] });
+    assert.deepEqual(snapshot.board.operationReceipts, modern().board.operationReceipts);
+    assert.deepEqual(snapshot.reservations, raw.reservations);
+    assert.deepEqual(snapshot.board.messages, raw.board.messages);
+    assert.deepEqual(SwarmRootV021Schema.parse(JSON.parse(JSON.stringify(snapshot))), snapshot);
+    assert.deepEqual(downgradeSwarmRootV022ToV021(snapshot, target), result);
+  }
+  assert.equal(JSON.stringify(source), before);
+  assert.deepEqual(preflightSwarmRootV022ToV021({ ...source, journal: { ...journal, evictedThroughSeq: 0 } }),
+    { ok: false, issues: ["INVALID_SNAPSHOT"] });
+  const last = downgradeSwarmRootV022ToV021({ ...source, journal: { ...journal, seq: 5, events: journal.events.slice(0, -1) } });
+  assert.ok(last.ok);
+  assert.deepEqual(last.snapshot.journal, { seq: 5, evictedThroughSeq: 5, events: [] });
+});
+
+test("0.21.2 and 0.21.0 read file_released after the final pool event and after journal eviction", () => {
+  const old = modern();
+  const binding = { claimId: "c1", workerId: "w1", slotId: "exclusive" };
+  const participation = {
+    ...binding, taskAttempt: 1, slotAttempt: 1, workerEpoch: 1, agentId: "worker", roleId: "backend",
+    workspaceId: "main", version: 2, status: "submitted", summary: "tests passed", updatedAtMs: 3,
+  };
+  const task = {
+    ...old.board.tasks[0], claimScopes: ["src"], claimMode: "exclusive", priority: 5, enqueueSeq: 1,
+    approvalState: "approved", participations: [participation], settledClaimIds: ["c1"],
+  };
+  const board = { ...old.board, tasks: [task], poolProtocol: 1, claims: [], fileClaims: [] };
+  const context = { atMs: 3, revision: 3, taskId: "t", attempt: 1, ownerAgentId: "worker" };
+  const participant = { ...context, ...binding, seq: 5, kind: "participant_changed" };
+  const release = { ...context, seq: 6, kind: "file_released", path: "src/main.ts" };
+  const completed = { seq: 7, atMs: 3, revision: 3, kind: "run_status_changed", runStatus: "completed" };
+  const expected = { seq: 7, evictedThroughSeq: 5, events: [release, completed], watchdogSignature: "a".repeat(64) };
+  const retained = [{ ...release, claimId: binding.claimId }, { ...completed, workerId: "w1", slotId: "exclusive" }];
+  for (const [target, reader] of [["0.21.2", SwarmRootV021Schema], ["0.21.0", SwarmRootV0210Schema]] as const) {
+    const journalReader = reader.shape.journal.unwrap();
+    for (const field of ["claimId", "workerId", "slotId"]) {
+      const journal = { ...expected, events: [{ ...release, [field]: "extra" }, completed] };
+      assert.equal(journalReader.safeParse(journal).success, false, field);
+    }
+    for (const journal of [
+      { ...expected, evictedThroughSeq: 4, events: [participant, ...retained] },
+      { ...expected, events: retained },
+    ]) {
+      const source = { ...old, board, journal };
+      const before = JSON.stringify(source);
+      assert.ok(SwarmRootSnapshotSchema.safeParse(source).success);
+      const result = downgradeSwarmRootV022ToV021(source, target);
+      assert.ok(result.ok, JSON.stringify(result));
+      const snapshot = JSON.parse(JSON.stringify(result.snapshot));
+      assert.deepEqual(journalReader.parse(snapshot.journal), expected);
+      assert.deepEqual(reader.parse(snapshot), snapshot);
+      assert.deepEqual(downgradeSwarmRootV022ToV021(snapshot, target), result);
+      assert.equal(JSON.stringify(source), before);
+    }
+  }
+});
+
+test("0.21 downgrade blocks outstanding withdrawals and preserves acknowledged delivery history", () => {
+  const old = modern();
+  const alert = {
+    digest: "b".repeat(64), messageId: "alert", kind: "turn_failed", taskId: "t", sourceAgentId: "worker",
+    recipientId: "root", progressEpoch: 1, deliveryOwner: "doorbell", retryCount: 0, createdAtMs: 1, updatedAtMs: 2,
+    status: "settled", peerWakeRequired: false, sendAttempted: true,
+  };
+  const key = '["root","run",1,"root"]';
+  const cursor = { ...initialSwarmDeliveryState(4), retiredThroughSeq: 3, unreadRequestSeqs: [4] };
+  const binding = { claimId: "c1", workerEpoch: 1, slotAttempt: 1 };
+  const queuedWithdrawals = [{
+    messageId: "queued", enqueuedAtMs: 2, throughSeq: 4, tasks: [{ ...binding, taskId: "t", attempt: 1 }],
+  }];
+  const deliveryState = { [key]: { ...cursor, queuedWithdrawals } };
+  const parentAlerts = [{
+    ...alert, ...binding, throughSeq: 4, queuedReceiptPending: true, queuedDeliveryKey: key,
+  }];
+  const source = { ...old, parentAlerts, deliveryState };
+  assert.ok(SwarmRootSnapshotSchema.safeParse(source).success);
+  assert.equal(SwarmRootV021Schema.safeParse({ ...old, parentAlerts }).success, false);
+  assert.equal(SwarmRootV021Schema.safeParse({ ...old, deliveryState }).success, false);
+  for (const target of ["0.21.2", "0.21.0"] as const) {
+    const reject = (patch: object, issue: string) => {
+      const input = { ...old, ...patch };
+      const original = structuredClone(input);
+      const result = preflightSwarmRootV022ToV021(input, target);
+      assert.equal(result.ok, false);
+      assert.ok(result.issues.includes(issue), JSON.stringify(result));
+      assert.deepEqual(downgradeSwarmRootV022ToV021(input, target), result);
+      assert.deepEqual(input, original);
+    };
+    reject({ deliveryState }, "UNSETTLED_DELIVERY");
+    reject({ parentAlerts }, "UNSETTLED_PARENT_ALERTS");
+    for (const status of ["frozen", "outcome_unknown"]) {
+      reject({ parentAlerts: [{ ...alert, status, frozenText: "TURN_FAILED",
+        frozenRecipientId: "root", frozenSourceAgentId: "worker" }] }, "UNSETTLED_PARENT_ALERTS");
+    }
+  }
+  const acknowledged = { ...old, deliveryState: { [key]: { ...cursor, queuedWithdrawals: [] } } };
+  const cleared = { ...acknowledged, parentAlerts: [{ ...parentAlerts[0], queuedReceiptPending: false }] };
+  assert.deepEqual(downgradeSwarmRootV022ToV021(cleared, "0.21.2"), {
+    ok: true, snapshot: { ...old, parentAlerts: [alert], deliveryState: { [key]: cursor } }, issues: [],
+  });
+  assert.deepEqual(downgradeSwarmRootV022ToV021(cleared, "0.21.0"), { ok: false, issues: ["V0211_PRIVATE_FIELDS"] });
+  assert.deepEqual(downgradeSwarmRootV022ToV021(acknowledged, "0.21.0"), {
+    ok: true, snapshot: { ...old, deliveryState: { [key]: cursor } }, issues: [],
+  });
+});
+
+test("a failed or redacted collaboration cannot fabricate a representative from a revoked or unselected seat", () => {
+  const raw = collaborativeRoot();
+  const task = raw.board.tasks[0];
+  const missing = { ...raw, board: { ...raw.board, tasks: [{ ...task, participations: [] }] } };
+  assert.deepEqual(downgradeSwarmRootV022ToV021(missing), { ok: false, issues: ["UNREPRESENTABLE_COLLABORATION"] });
+  for (const patch of [
+    { status: "failed", evidence: null, settledClaimIds: [], participations: task.participations.map(p => ({ ...p, status: "revoked" })) },
+    { participations: task.participations.map(p => p.claimId === "c2" ? { ...p, summary: "[REDACTED]" } : p) },
+  ]) {
+    const source = { ...raw, board: { ...raw.board, tasks: [{ ...task, ...patch }] } };
+    assert.ok(SwarmRootSnapshotSchema.safeParse(source).success);
+    const expected = { ok: false, issues: ["UNREPRESENTABLE_COLLABORATION"] };
+    assert.deepEqual(preflightSwarmRootV022ToV021(source), expected);
+    assert.deepEqual(downgradeSwarmRootV022ToV021(source), expected);
+  }
+});
+
+test("the projection preserves full evidence and carries the selected participant's summary across the old field limit", () => {
+  const raw = collaborativeRoot();
+  raw.board.tasks[0].evidence = "界".repeat(1500);
+  const projected = downgradeSwarmRootV022ToV021(raw);
+  assert.ok(projected.ok);
+  assert.equal(projected.snapshot.board.tasks[0].evidence, raw.board.tasks[0].evidence);
+  assert.equal(projected.snapshot.board.tasks[0].progressNote, "review accepted | tested recovery");
+});
+
+test("preflight and downgrade block unresolved authority, creation, delivery and collaboration without partial output", () => {
+  const raw = collaborativeRoot();
+  const task = raw.board.tasks[0];
+  const { board, workerPool } = raw;
+  const lease = {
+    serverId: "local", rootCommanderId: "root", runId: "run", generation: 1, leaseId: "l", workerId: "w1",
+    agentId: null, parentAgentId: "root", roleId: "backend", createdAtMs: 1, expiresAtMs: 2, status: "active",
+  };
+  const binding = { claimId: "c1", workerId: "w1", workerEpoch: 1 };
+  const execution = {
+    ...binding, taskId: "t", taskAttempt: 1, slotId: "s1", slotAttempt: 1, workspaceId: "main",
+    checkoutIdentity: "checkout", writePaths: [], claimScopes: [], resources: [], grantedAtMs: 1, expiresAtMs: 2, status: "active",
+  };
+  const pending = { ...task, status: "pending", settledClaimIds: [], participations: [], evidence: null,
+    slots: task.slots.map(slot => ({ ...slot, claimId: null })) };
+  const alert = {
+    digest: "b".repeat(64), messageId: "alert", kind: "turn_failed", taskId: "t", sourceAgentId: "worker",
+    recipientId: "root", progressEpoch: 1, deliveryOwner: "doorbell", retryCount: 0, createdAtMs: 1, updatedAtMs: 2,
+    frozenText: "TURN_FAILED", frozenRecipientId: "root", frozenSourceAgentId: "worker", status: "frozen",
+  };
+  const old = modern();
+  const verify = (patch: object, issue: string) => {
+    const source = { ...raw, ...patch };
+    const result = downgradeSwarmRootV022ToV021(source);
+    assert.equal(result.ok, false, issue);
+    assert.ok(!("snapshot" in result));
+    assert.ok(result.issues.includes(issue), JSON.stringify(result));
+    assert.deepEqual(preflightSwarmRootV022ToV021(source), result);
+  };
+  verify({ board: { ...board, status: "draining" } }, "ACTIVE_RUN");
+  verify({ workerPool: { ...workerPool, leases: [lease] } }, "ACTIVE_WORKER_LEASE");
+  verify({ executionLeases: [execution] }, "ACTIVE_EXECUTION_LEASE");
+  for (const status of ["pending", "frozen", "sent", "outcome_unknown"]) {
+    verify({ assignmentOutbox: [{ ...binding, messageId: "out", retryCount: 0, nextRetryAtMs: null, status }] },
+      "UNSETTLED_ASSIGNMENT_OUTBOX");
+  }
+  for (const phase of ["creating", "queued", "outcome_unknown"]) {
+    verify({ dispatchJobs: [{ ...raw.dispatchJobs[0], phase }] }, "UNSETTLED_DISPATCH");
+  }
+  verify({ reservations: legacy().reservations }, "UNSETTLED_RESERVATION");
+  verify({ deliveryState: { '["root","run",1,"root"]': { ...initialSwarmDeliveryState(0),
+    inFlightMessageId: "out", inFlightPayloadHash: "b".repeat(64), inFlightThroughSeq: 2 } } }, "UNSETTLED_DELIVERY");
+  verify({ pendingNotifications: [{ fromSeq: 1, throughSeq: 2, needsResync: true }] }, "PENDING_NOTIFICATIONS");
+  for (const status of ["unacked", "retract", "pending", "settled"]) {
+    verify({ permissionDeliveries: [{ digest: "a".repeat(64), recipientId: "root", status }] }, "UNSETTLED_PERMISSIONS");
+  }
+  verify({ parentAlerts: [alert] }, "UNSETTLED_PARENT_ALERTS");
+  verify({ parentAlerts: [{ ...alert, status: "settled", frozenOverflowCount: 1 }] }, "UNSETTLED_PARENT_ALERTS");
+  verify({ parentAlertOverflows: [{ recipientId: "root", count: 1, updatedAtMs: 3 }] }, "UNSETTLED_PARENT_ALERTS");
+  verify({ board: { ...board, tasks: [pending] } }, "UNSETTLED_COLLABORATION");
+  verify({ board: { ...board, tasks: [{ ...pending, approvalState: "proposed" }] } }, "PENDING_PROPOSALS");
+  verify({ board: { ...old.board, tasks: [{ ...old.board.tasks[0], isolation: "worktree", integrationStatus: "pending_review" }] } },
+    "UNRESOLVED_WORKTREES");
+  verify({ board: { ...old.board, tasks: [{ ...old.board.tasks[0], attempt: 2, previousOwnerAgentIds: ["prior"] }],
+    returnedWorktrees: [{ taskId: "t", attempt: 1, ownerAgentId: "prior", workspaceId: "old" }] } }, "UNRESOLVED_WORKTREES");
+  verify({ board: { ...old.board, status: "active", tasks: [{ ...old.board.tasks[0], status: "claimed", claimScopes: ["src"] }],
+    fileClaims: [{ path: "src/a", taskId: "t", workspaceId: "main", attempt: 1, ownerAgentId: "worker", roleId: "backend",
+      claimedAtMs: 2, revision: 2 }] } }, "ACTIVE_FILE_CLAIMS");
+  verify({ unexpected: 1 }, "INVALID_SNAPSHOT");
+  verify({ configGeneration: "界".repeat(700_000) }, "SNAPSHOT_TOO_LARGE");
 });

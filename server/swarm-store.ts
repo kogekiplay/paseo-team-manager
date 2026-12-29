@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import { constants, lstatSync, rmdirSync } from "node:fs";
+import { constants, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { lstat, mkdir, open, opendir, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -15,16 +15,28 @@ import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import type { SwarmReservationLedger } from "../shared/swarm-capacity.ts";
 import { deriveSwarmEvents, type SwarmCommitContext } from "../shared/swarm-events.ts";
 import {
-  pruneSwarmRuntimePrivateState, swarmParentAlertOverflowKey, swarmRuntimePrivateFields, type SwarmRuntimePrivateState,
+  isUnsettledAssignment, pruneSwarmRuntimePrivateState, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES,
+  swarmParentAlertOverflowKey, swarmRuntimePrivateFields, swarmV022PrivateFields, type SwarmRuntimePrivateState,
 } from "../shared/swarm-runtime-state.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
-import { hasUnsettledParentAlerts, hasUnsettledSwarmDispatch, swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017 } from "./swarm-snapshot-compat.ts";
+import {
+  hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch,
+  swarmPrivateFields, SwarmRootSnapshotSchema, validateSwarmRootV017,
+} from "./swarm-snapshot-compat.ts";
 import {
   committedWriteFailure, projectWorkspaceClaimRoot, workspaceClaimDigest, type WorkspaceClaimCoordinator, type WorkspaceClaimRoot,
 } from "./workspace-claim-coordinator.ts";
 
+import { SwarmWorkerDispatchJobSchema } from "./swarm-worker-dispatch.ts";
+
+export const SwarmPersistedRootStateSchema = SwarmRootSnapshotSchema.refine(root =>
+  !root.workerDispatchJobs?.length || (root.board.poolProtocol === 1 && root.workerDispatchJobs.every(job =>
+    SwarmWorkerDispatchJobSchema.safeParse(job).success && job.serverId === root.serverId &&
+    job.rootCommanderId === root.rootCommanderId && job.runId === root.board.runId && job.generation === root.runGeneration &&
+    root.workerPool?.workers.some(worker => worker.workerId === job.workerId && worker.agentId === job.preallocatedAgentId &&
+      worker.roleId === job.roleId && worker.parentAgentId === job.parentAgentId && worker.workerVersion >= job.workerVersion) &&
+    root.workerPool.leases.some(lease => lease.workerId === job.workerId && lease.leaseId === job.leaseId))));
 // UTF-8 hashing replaces lone surrogates with U+FFFD. Reject ambiguous keys.
-export const SwarmPersistedRootStateSchema = SwarmRootSnapshotSchema;
 const { serverId, rootCommanderId } = SwarmPersistedRootStateSchema.shape;
 export type SwarmPersistedRootState = z.infer<typeof SwarmPersistedRootStateSchema>;
 export interface SwarmRootRuntimeState extends SwarmPersistedRootState {
@@ -52,7 +64,12 @@ export interface SwarmRootPatch extends SwarmRuntimePrivateState {
 export type SwarmInitialRoot = Pick<SwarmPersistedRootState, "board" | "reservations"> & SwarmRuntimePrivateState;
 
 export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): boolean {
-  return !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
+  return !!state.workerDispatchJobs?.some(job => job.phase !== "queued" && job.phase !== "failed") ||
+    !!state.workerPool?.leases.some(lease => lease.status === "active") ||
+    hasUnsettledPoolWorkers(state) ||
+    !!state.executionLeases?.some(lease => lease.status === "active") ||
+    !!state.assignmentOutbox?.some(isUnsettledAssignment) || !!state.board.claims?.length ||
+    !!state.pendingNotifications?.length || !!state.criticalAlerts?.length ||
     Object.values(state.deliveryState ?? {}).some(item => item.inFlightMessageId || item.nextRetryAtMs !== null) ||
     hasUnsettledParentAlerts(state) || hasUnsettledSwarmDispatch(state);
 }
@@ -83,7 +100,8 @@ export type SwarmStoreResult =
   | { ok: true; state: SwarmRootRuntimeState }
   | {
       ok: false;
-      code: SwarmBoardErrorCode | "SNAPSHOT_CORRUPTED" | "ROOT_NOT_FOUND" | "NOT_RECONCILED" | "WRITE_FAILED";
+      code: SwarmBoardErrorCode | "SNAPSHOT_CORRUPTED" | "ROOT_NOT_FOUND" | "NOT_RECONCILED" | "WRITE_FAILED"
+        | "POOL_BUDGET_EXCEEDED" | "WRITER_CONFLICT";
       committedOnDisk?: boolean;
     };
 
@@ -132,6 +150,102 @@ function isMissing(error: unknown) {
 
 function claimFence(directory: string) {
   return directory + ".claims-v1";
+}
+
+// Stores in one daemon already share the snapshot CAS queues. Use the same
+// process boundary for ownership, with a marker in the physical directory's
+// generation ledger so neither snapshot enumeration nor a Root reset can erase it.
+interface WriterLease {
+  path: string;
+  marker: string;
+  references: number;
+}
+const writerLeases = new Map<string, WriterLease>();
+const writerHost = createHash("sha256").update(hostname()).digest("hex").slice(0, 16);
+class WriterConflict extends Error {}
+
+function ownsWriterMarker(lease: WriterLease) {
+  try {
+    return lstatSync(lease.path).isDirectory() && lstatSync(lease.marker).isDirectory()
+      && readdirSync(lease.path).length === 1;
+  } catch {
+    return false;
+  }
+}
+
+function recoverDeadWriter(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return;
+  if (info.isFile() && info.size === 0) {
+    unlinkSync(path);
+    return;
+  }
+  if (!info.isDirectory()) throw new WriterConflict();
+  const names = readdirSync(path);
+  // A legacy writer could die between creating the directory and its marker.
+  if (!names.length) {
+    rmdirSync(path);
+    return;
+  }
+  const match = names.length === 1 && /^([a-f0-9]{16})-([1-9]\d*)-([a-f0-9-]{36})$/.exec(names[0]);
+  if (!match || match[1] !== writerHost) throw new WriterConflict();
+  try {
+    process.kill(Number(match[2]), 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+      // Competing recoveries can only remove this exact dead owner's marker.
+      rmdirSync(join(path, names[0]));
+      rmdirSync(path);
+      return;
+    }
+  }
+  throw new WriterConflict();
+}
+
+function acquireWriter(path: string): WriterLease {
+  const current = writerLeases.get(path);
+  if (current) {
+    if (!ownsWriterMarker(current)) throw new WriterConflict();
+    current.references++;
+    return current;
+  }
+  try {
+    recoverDeadWriter(path);
+  } catch {
+    throw new WriterConflict();
+  }
+  const name = writerHost + "-" + process.pid + "-" + randomUUID();
+  // Publish ownership in one rename. A crash during staging leaves no lock,
+  // and rename cannot replace another writer's nonempty directory.
+  const staging = mkdtempSync(path + ".");
+  try {
+    mkdirSync(join(staging, name), { mode: 0o700 });
+    renameSync(staging, path);
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOTEMPTY" || code === "EEXIST" || lstatSync(path, { throwIfNoEntry: false })) {
+      throw new WriterConflict();
+    }
+    throw error;
+  }
+  const lease = { path, marker: join(path, name), references: 1 };
+  writerLeases.set(path, lease);
+  return lease;
+}
+
+function releaseWriter(lease: WriterLease) {
+  if (--lease.references) return;
+  writerLeases.delete(lease.path);
+  if (!ownsWriterMarker(lease)) return;
+  rmdirSync(lease.marker);
+  try {
+    rmdirSync(lease.path);
+  } catch (error) {
+    // A contender may already have removed or filled the empty directory.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTEMPTY" && code !== "EEXIST") throw error;
+  }
 }
 
 function snapshotPaths(directory: string, key: string) {
@@ -415,11 +529,12 @@ function releasesWorkspaceClaims(previous: SwarmPersistedRootState, next: SwarmP
   const before = projectWorkspaceClaimRoot(previous).board;
   const after = projectWorkspaceClaimRoot(next).board;
   if (before.status !== "completed" && after.status === "completed") return true;
-  const tasks = new Map(after.tasks.map(task => [task.taskId, task]));
+  const claimKey = (task: typeof after.tasks[number]) => JSON.stringify([task.taskId, task.claimId, task.slotAttempt]);
+  const tasks = new Map(after.tasks.map(task => [claimKey(task), task]));
   for (const task of before.tasks) {
     const active = task.status !== "done" && task.status !== "failed" && task.writePaths.length > 0;
     if (!task.workspaceId || (!active && !task.exclusiveWorkspace)) continue;
-    const current = tasks.get(task.taskId);
+    const current = tasks.get(claimKey(task));
     if (!current || current.workspaceId !== task.workspaceId || current.attempt !== task.attempt ||
         (task.exclusiveWorkspace && !current.exclusiveWorkspace)) return true;
     if (active && (current.status === "done" || current.status === "failed" ||
@@ -460,6 +575,21 @@ export class SwarmStore {
   private disposed = false;
   private pruneCursor = 0;
   private claimDirectorySeen = false;
+  private writer?: WriterLease;
+
+  private async writerFailure() {
+    try {
+      if (!this.writer) {
+        const { directory, identity } = await this.claimDirectory();
+        const ledger = await realpath(join(claimFence(directory), identity));
+        // Concurrent first writes to independent Roots can join the same lease.
+        this.writer ??= acquireWriter(join(ledger, "writer.lock"));
+      }
+      if (!ownsWriterMarker(this.writer)) throw new WriterConflict();
+    } catch (error) {
+      return { ok: false, code: error instanceof WriterConflict ? "WRITER_CONFLICT" : "WRITE_FAILED" } as const;
+    }
+  }
 
   setClaimCoordinator(serverId: string, coordinator: WorkspaceClaimCoordinator) {
     this.claimCoordinators.set(serverId, coordinator);
@@ -817,12 +947,18 @@ export class SwarmStore {
     const roots: SwarmPersistedRootState[] = [];
     const claimRoots: WorkspaceClaimRoot[] = [];
     const incomplete = { complete: false, roots, claimRoots, version: undefined, rootDigests: undefined };
+    let scanLease: WriterLease | undefined;
     try {
       // A guard can request a scan through either store. Waiting for its own
       // publication would deadlock, and reading the tentative file is unsafe.
       const scope = SwarmStore.snapshotScope.getStore();
       if (scope?.active && scope.directory === (await this.canonicalDirectory()).path) return incomplete;
       const { directory, known, identity } = await this.claimDirectory();
+      const owner = join(await realpath(join(claimFence(directory), identity)), "writer.lock");
+      if (this.disposed || this.writer && this.writer.path !== owner) return incomplete;
+      // An index rebuild registers missing markers and can be the first action
+      // after a crash. Hold ownership through the scan, including across dispose.
+      scanLease = acquireWriter(owner);
       const names = new Set(await readdir(directory));
       for (const entry of known) {
         if (entry !== identity && (!/^[a-f0-9]{32}\.json$/.test(entry) || !names.has(entry))) return incomplete;
@@ -854,6 +990,8 @@ export class SwarmStore {
       }
     } catch {
       return incomplete;
+    } finally {
+      if (scanLease) releaseWriter(scanLease);
     }
     claimRoots.sort((a, b) => a.rootCommanderId.localeCompare(b.rootCommanderId));
     const rootDigests = new Map(claimRoots.map(root => [root.rootCommanderId, workspaceClaimDigest(root)]));
@@ -955,7 +1093,7 @@ export class SwarmStore {
           this.noteCorruptSnapshot(key);
           throw new InvalidSwarmSnapshotError("Invalid Swarm snapshot");
         }
-        await rename(path, quarantine).catch(() => {});
+        if (!await this.writerFailure()) await rename(path, quarantine).catch(() => {});
         this.corruptBriefKeys.add(key);
         this.notifyBriefWatchers();
       }
@@ -1053,7 +1191,10 @@ export class SwarmStore {
     const tmp = join(dirname(path), "." + randomUUID() + ".tmp");
     let renamed = false;
     try {
-      const { directory: base } = await this.claimDirectory();
+      const { directory: base, identity } = await this.claimDirectory();
+      const ledger = await realpath(join(claimFence(base), identity));
+      const writer = this.writer;
+      if (!writer || writer.path !== join(ledger, "writer.lock") || !ownsWriterMarker(writer)) throw new WriterConflict();
       const { path: target, marker } = snapshotPaths(base, basename(path));
       if (path !== target) throw new InvalidSwarmSnapshotError("Swarm snapshot directory changed");
       if (process.platform !== "win32") {
@@ -1073,6 +1214,7 @@ export class SwarmStore {
         let outcome: SnapshotWriteResult | undefined;
         try {
           outcome = await writeSnapshot(path, marker, options, async () => {
+            if (!ownsWriterMarker(writer)) throw new WriterConflict();
             await rename(tmp, path);
             renamed = true;
           }, () => this.notifyBriefWatchers());
@@ -1103,14 +1245,18 @@ export class SwarmStore {
     // A reset can replace a missing snapshot or a publication still fenced as pending.
     const expectedDisk = reason === "reset" ? null : base ?? persistedSnapshot(this.roots.get(key));
     const privateState = swarmPrivateFields(candidate);
+    let privateBytes = 0;
     if (Object.keys(privateState).length) {
       try {
         const trimmed = pruneSwarmRuntimePrivateState(privateState);
+        privateBytes = Buffer.byteLength(JSON.stringify(trimmed), "utf8");
         candidate = { ...candidate };
         for (const key of Object.keys(swarmRuntimePrivateFields) as (keyof SwarmRuntimePrivateState)[]) delete candidate[key];
         Object.assign(candidate, trimmed);
       } catch (error) {
-        return { ok: false, code: error instanceof RangeError ? "SNAPSHOT_TOO_LARGE" : "INVALID_SNAPSHOT" };
+        if (!(error instanceof RangeError)) return { ok: false, code: "INVALID_SNAPSHOT" };
+        const hasPoolState = Object.keys(swarmV022PrivateFields).some(field => Object.hasOwn(privateState, field));
+        return { ok: false, code: hasPoolState ? "POOL_BUDGET_EXCEEDED" : "SNAPSHOT_TOO_LARGE" };
       }
     }
     if (reason !== "watchdog") {
@@ -1158,8 +1304,8 @@ export class SwarmStore {
         expectedDisk, persisted, reason, needsApproval, shouldCommit: shouldCommit ?? (() => true),
         report(result) { outcome = result; },
       });
-    } catch {
-      return { ok: false, code: "WRITE_FAILED" };
+    } catch (error) {
+      return { ok: false, code: error instanceof WriterConflict ? "WRITER_CONFLICT" : "WRITE_FAILED" };
     } finally {
       finish?.(committed);
     }
@@ -1195,6 +1341,10 @@ export class SwarmStore {
       ticket.status === "bound" && previous.get(ticket.dispatchId) !== ticket.boundAgentId)
       .map(ticket => Object.freeze({ runId: ticket.runId, taskId: ticket.taskId, attempt: ticket.taskAttempt ?? 1 }));
     const published = this.publish(key, state, reason, Object.freeze(bindings));
+    if (privateBytes >= SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES &&
+        (!expectedDisk || Buffer.byteLength(JSON.stringify(swarmPrivateFields(expectedDisk))) < SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES)) {
+      console.warn("Swarm private state reached the soft budget (UTF-8 bytes):", privateBytes);
+    }
     if (outcome.rollbackFailed) return committedWriteFailure(state);
     return published;
   }
@@ -1231,6 +1381,8 @@ export class SwarmStore {
     return this.enqueue<SwarmStoreResult>(key, async () => {
       const prev = await this.load(key, serverId, rootCommanderId);
       if (!prev && this.corruptBriefKeys.has(key)) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
+      const failure = await this.writerFailure();
+      if (failure) return failure;
       if (shouldCommit && !await shouldCommit("prepare")) return { ok: false, code: "VERSION_CONFLICT" };
       if (mode === "reset" && !prev?.corrupted) return { ok: false, code: "INVALID_TRANSITION" };
       if (mode === "ensure" && prev) {
@@ -1329,6 +1481,8 @@ export class SwarmStore {
       if (!state) return { ok: false, code: "ROOT_NOT_FOUND" };
       if (state.corrupted) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
       if (expected && state !== expected) return { ok: false, code: "VERSION_CONFLICT" };
+      const failure = await this.writerFailure();
+      if (failure) return failure;
       return update(key, state);
     });
   }
@@ -1343,6 +1497,8 @@ export class SwarmStore {
     return this.withRootLock<SwarmStoreResult>(serverId, rootCommanderId, async () => {
       const state = await this.load(key, serverId, rootCommanderId, { readOnly: true });
       if (!state || state.corrupted) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
+      const failure = await this.writerFailure();
+      if (failure) return failure;
       const patch = prepare(state);
       if (!patch || !canWrite()) return { ok: false, code: "VERSION_CONFLICT" };
       // A rename can overwrite a read-only file, and writeSnapshot normally tightens directory permissions.
@@ -1474,6 +1630,7 @@ export class SwarmStore {
         // Take workspace gates before the Root queue and recheck the candidate under both locks.
         const remove = () => this.serialize(name, () => this.withSnapshotCommitLock(path, async () => {
           if (await exists(pending) || !isDeepStrictEqual(await readSnapshot(path), candidate)) return { ok: false };
+          if (await this.writerFailure()) return { ok: false };
           await this.retainGeneration(name, candidate.runGeneration);
           await unlink(path);
           await rmdir(marker).catch(() => {});
@@ -1500,6 +1657,10 @@ export class SwarmStore {
     this.briefScan = undefined;
     this.listeners.clear();
     await Promise.allSettled([this.flush(), scan]);
+    if (this.writer) {
+      releaseWriter(this.writer);
+      this.writer = undefined;
+    }
     this.lock.disable();
     this.roots.clear();
     this.claimCoordinators.clear();

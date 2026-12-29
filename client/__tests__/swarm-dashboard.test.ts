@@ -2,17 +2,31 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import module from "node:module";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import {
   swarmBriefDecisionInputSchema,
+  swarmPoolDecideInputSchema,
+  swarmPoolDetailInputSchema,
+  swarmPoolDetailOutputSchema,
+  swarmPoolMutateInputSchema,
+  SwarmPoolProjectionSchema,
+  type SwarmBoardDetailInput,
   type SwarmBoardDetailOutput,
   type SwarmChangesInput,
   type SwarmChangesOutput,
   type SwarmDashboardProjectionV1,
   type SwarmEventsInput,
   type SwarmEventsOutput,
+  type SwarmPoolDecideInput,
+  type SwarmPoolDecideOutput,
+  type SwarmPoolDetailInput,
+  type SwarmPoolDetailOutput,
+  type SwarmPoolMutateInput,
+  type SwarmPoolMutateOutput,
+  type SwarmPoolProjection,
+  type SwarmTaskParticipantSummary,
   type SwarmUpdatesEvent,
   type WorkspaceSwarmBoardSummary,
   type WorkspaceSwarmTaskSummary,
@@ -1415,6 +1429,7 @@ interface DashHarnessState {
   windowDimensions: { width: number; height: number };
   rpcHandler: (rpcDef: unknown, input: unknown) => Promise<unknown>;
   tabStateStore: Map<string, unknown>;
+  toastCalls: Array<{ message: string; variant: string | undefined }>;
   onUpdate: (() => void) | null;
 }
 
@@ -1428,6 +1443,7 @@ function createDashHarnessState(): DashHarnessState {
     windowDimensions: { width: 1200, height: 800 },
     rpcHandler: async () => ({}),
     tabStateStore: new Map(),
+    toastCalls: [],
     onUpdate: null,
   };
 }
@@ -1651,8 +1667,23 @@ function installDashTestHooks(): void {
           source: `
             const R = globalThis.__SWARM_DASH_TEST_REACT__;
             export function defineTranslations(x) { return x; }
-            export function useTranslation() {
-              return { locale: "en", t: (key, params) => params ? key + ":" + JSON.stringify(params) : key };
+            // The SDK throws for these two mistakes as well, which takes the whole panel down.
+            function checkMessage({ resources: { en } }, key, params) {
+              const find = (path) => path.split(".").reduce((node, name) => node?.[name], en);
+              const text = find(key) ?? find(key + "_other");
+              if (typeof text !== "string") throw new Error("Unknown translation key: " + key);
+              for (const [, name] of text.matchAll(/{{-?\\s*([^},\\s]+)/g)) {
+                if (params?.[name] === undefined) {
+                  throw new Error("Missing translation value: " + name + " (" + key + ")");
+                }
+              }
+            }
+            export function useTranslation(messages) {
+              const t = (key, params) => {
+                checkMessage(messages, key, params);
+                return params ? key + ":" + JSON.stringify(params) : key;
+              };
+              return { locale: "en", t };
             }
             export function useRpc(rpcDef) {
               return R.useCallback((input) => globalThis.__SWARM_DASH_TEST_HARNESS__.rpcHandler(rpcDef, input), [rpcDef]);
@@ -1697,7 +1728,10 @@ function installDashTestHooks(): void {
             export const Modal = "Modal";
             export const FlatList = "FlatList";
             export function useToast() {
-              return { show: () => {}, info: () => {}, error: () => {}, success: () => {} };
+              const show = (message, options) => {
+                globalThis.__SWARM_DASH_TEST_HARNESS__.toastCalls.push({ message, variant: options?.variant });
+              };
+              return { show, info: () => {}, error: () => {}, success: () => {} };
             }
           `,
         };
@@ -1771,11 +1805,17 @@ function expandDashTree(
   refBindings: {
     readonly onScrollViewRef?: (refObj: { current: unknown }) => void;
     readonly onRootViewRef?: (refObj: { current: unknown }) => void;
+    /** Reports every component the tree renders, since the result keeps only host nodes. */
+    readonly onComponent?: (
+      name: string,
+      props: Record<string, unknown>,
+    ) => void;
   },
 ): DashVChild {
   if (!node || typeof node !== "object") return node;
   if (typeof node.type === "function") {
     const fnName = node.type.name || "Anon";
+    refBindings.onComponent?.(fnName, node.props);
     const keyProp = node.props.key !== undefined ? String(node.props.key) : "";
     const instanceKey = `${pathKey}/${fnName}${keyProp ? `:${keyProp}` : ""}`;
     let inst = dashHarness.instances.get(instanceKey);
@@ -3251,5 +3291,1286 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
     }
     flushDashLayoutEffects();
     flushDashPassiveEffects();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.22.0 W4C: the worker pool on the four pages
+// ---------------------------------------------------------------------------
+
+const EMPTY_POOL_QUEUE: SwarmPoolProjection["queueSummary"] = {
+  ready: 0,
+  waitingDependency: 0,
+  waitingResource: 0,
+  waitingRoleCapacity: 0,
+  waitingApproval: 0,
+  pendingProposals: 0,
+};
+
+/** The pool fields, which sit directly on a board next to its tasks. */
+function makePool(
+  overrides: Partial<SwarmPoolProjection> = {},
+): SwarmPoolProjection {
+  return SwarmPoolProjectionSchema.parse({
+    poolProjectionVersion: 1,
+    // Differs from the board revision (4) and from every task version, so that
+    // a write that names the wrong version fails its test.
+    poolVersion: 7,
+    desiredByRole: { backend: 2 },
+    workerSummaries: [],
+    queueSummary: EMPTY_POOL_QUEUE,
+    ...overrides,
+  });
+}
+
+function makePoolWorker(
+  id: string,
+  state: SwarmPoolProjection["workerSummaries"][number]["state"],
+): SwarmPoolProjection["workerSummaries"][number] {
+  const holdsTask = state === "assigned" || state === "working";
+  return {
+    workerId: `worker-${id}`,
+    agentId: `a-${id}`,
+    roleId: "backend",
+    provider: "claude",
+    workspaceId: "ws-1",
+    state,
+    currentClaimId: holdsTask ? `claim-${id}` : null,
+    currentTaskId: holdsTask ? "t-1" : null,
+    completedCount: 0,
+    lastActiveAtMs: 1_700_000_000_000,
+    idleSinceMs: null,
+    retireRequested: false,
+  };
+}
+
+function makeParticipant(
+  id: string,
+  overrides: Partial<SwarmTaskParticipantSummary> = {},
+): SwarmTaskParticipantSummary {
+  return {
+    claimId: `claim-${id}`,
+    workerId: `worker-${id}`,
+    agentId: `a-${id}`,
+    roleId: "backend",
+    workspaceId: "ws-1",
+    status: "in_progress",
+    updatedAtMs: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+/** The directory lists the commander, `a-1`, and `a-2`. */
+function makePoolDashboard(
+  overrides: Partial<SwarmDashboardProjectionV1> = {},
+): SwarmDashboardProjectionV1 {
+  return {
+    version: 1,
+    rootCommanderId: "cmd-1",
+    runId: "run-1",
+    generation: 1,
+    revision: 4,
+    directoryComplete: true,
+    truncated: false,
+    membersTotal: 3,
+    otherAgentsTotal: 0,
+    members: (["cmd-1", "a-1", "a-2"] as const).map((agentId) => ({
+      agentId,
+      roleId: agentId === "cmd-1" ? "commander" : "backend",
+      roleKind: agentId === "cmd-1" ? "commander" : "worker",
+      parentAgentId: null,
+      taskId: null,
+      status: "running",
+      pendingWakeup: false,
+      agentWorkspaceId: agentId === "a-2" ? "ws-2" : "ws-1",
+      navigable: true,
+    })),
+    otherAgents: [],
+    messageRoutes: [],
+    graph: {
+      edges: [],
+      rootAnnouncementCount: 0,
+      retainedMessageCount: 0,
+      evictedThroughRevision: 0,
+      edgesTruncated: false,
+    },
+    ...overrides,
+  };
+}
+
+function collectDashText(node: DashVChild): string {
+  if (node === null || node === undefined || typeof node === "boolean") {
+    return "";
+  }
+  if (typeof node !== "object") return String(node);
+  return node.children.map(collectDashText).join("");
+}
+
+function flattenDashStyle(style: unknown): Record<string, unknown> {
+  return Array.isArray(style)
+    ? Object.assign({}, ...style.map(flattenDashStyle))
+    : { ...(style as Record<string, unknown> | null) };
+}
+
+function unmountDash(): void {
+  for (const key of dashHarness.instances.keys()) {
+    dashHarness.unmountedKeys.add(key);
+  }
+  flushDashLayoutEffects();
+  flushDashPassiveEffects();
+}
+
+interface PoolDashboardOptions {
+  readonly board?: Partial<WorkspaceSwarmBoardSummary>;
+  readonly dashboard?: Partial<SwarmDashboardProjectionV1>;
+  readonly events?: readonly SwarmEvent[];
+  readonly workspaceState?: Record<string, unknown>;
+  readonly transport?: Partial<SwarmActivityTransport>;
+  readonly tab?: "overview" | "board" | "members" | "graph";
+  readonly compact?: boolean;
+}
+
+/**
+ * Opens the real panel on a fake server. Set the fields of `server` to decide
+ * what the next request returns. Every action renders the panel again.
+ */
+async function openPoolDashboard({
+  board,
+  dashboard,
+  events = [],
+  workspaceState = { poolProjectionVersion: 1 },
+  transport,
+  tab = "overview",
+  compact = false,
+}: PoolDashboardOptions = {}) {
+  unmountDash();
+  dashHarness.onUpdate = null;
+  dashHarness.toastCalls = [];
+  dashHarness.tabStateStore.set("tab-1", {
+    version: 2,
+    activeTab: tab,
+    sideRailTab: "collaboration",
+    taskFilter: "all",
+    doneExpanded: false,
+  });
+  dashHarness.rpcHandler = async () => ({
+    workspaceId: "ws-1",
+    activeCommanderId: "cmd-1",
+    dashboardVersion: 1,
+    agents: [
+      { agentId: "cmd-1", role: "commander", swarmRootCommanderId: "cmd-1" },
+    ],
+    ...workspaceState,
+  });
+
+  const server = {
+    board: makeBoard({ brief: null, ...makePool(), ...board }),
+    dashboard: makePoolDashboard(dashboard),
+    changes: {} as Partial<SwarmChangesOutput>,
+    mutate: async (): Promise<SwarmPoolMutateOutput> => ({
+      ok: true,
+      mode: "applied",
+    }),
+    decide: async (): Promise<SwarmPoolDecideOutput> => ({
+      ok: true,
+      mode: "applied",
+    }),
+    detail: async (): Promise<SwarmPoolDetailOutput> => ({
+      ok: false,
+      taskId: "t-1",
+      claimMode: "exclusive",
+      participants: [],
+      participations: [],
+    }),
+  };
+  const sent = {
+    board: [] as SwarmBoardDetailInput[],
+    mutate: [] as SwarmPoolMutateInput[],
+    decide: [] as SwarmPoolDecideInput[],
+    detail: [] as SwarmPoolDetailInput[],
+  };
+  const page = () => ({
+    ok: true,
+    runId: server.board.runId,
+    generation: server.board.generation,
+    revision: server.board.revision,
+    eventSeq: server.board.eventSeq ?? 0,
+    evictedThroughSeq: 0,
+    nextAfterSeq: server.board.eventSeq ?? 0,
+    hasMore: false,
+    needsResync: false,
+  });
+  const subscribe = () => Object.assign(() => {}, { ready: Promise.resolve() });
+  const fakeTransport: SwarmActivityTransport = {
+    async getBoardDetail(input) {
+      sent.board.push(input);
+      return {
+        ok: true,
+        found: true,
+        board: server.board,
+        dashboard: server.dashboard,
+      };
+    },
+    async getEvents() {
+      return { ...page(), events: [...events], nextBeforeSeq: null };
+    },
+    async getChanges() {
+      return {
+        ...page(),
+        events: [],
+        tasks: [],
+        changedSections: [],
+        ...server.changes,
+      };
+    },
+    // Like the real server, these refuse input that breaks the contract.
+    async mutatePool(input) {
+      sent.mutate.push(input);
+      swarmPoolMutateInputSchema.parse(input);
+      return server.mutate();
+    },
+    async decidePool(input) {
+      sent.decide.push(input);
+      swarmPoolDecideInputSchema.parse(input);
+      return server.decide();
+    },
+    async getPoolDetail(input) {
+      sent.detail.push(input);
+      swarmPoolDetailInputSchema.parse(input);
+      return swarmPoolDetailOutputSchema.parse(await server.detail());
+    },
+    subscribeUpdates: subscribe,
+    subscribeDirectoryUpdates: subscribe,
+    ...transport,
+  };
+
+  const openedAgents: unknown[] = [];
+  const scrolls: unknown[] = [];
+  const scrollView = { scrollTo: (target: unknown) => scrolls.push(target) };
+  const props = {
+    workspaceId: "ws-1",
+    params: { agentId: "cmd-1", rootCommanderId: "cmd-1" },
+    revision: 1,
+    tab: { id: "tab-1" },
+    theme: createTestTheme(),
+    host: { id: "host-1" },
+    layout: { compact },
+    navigation: { openAgent: (target: unknown) => openedAgents.push(target) },
+    transport: fakeTransport,
+  };
+
+  let tree: DashVChild = null;
+  /** The props of the first component of each name in the last render. */
+  const components = new Map<string, Record<string, unknown>>();
+  const render = async (): Promise<void> => {
+    for (let pass = 0; pass < 4; pass += 1) {
+      const mounted = [...dashHarness.instances.keys()];
+      dashHarness.mountedKeysInRender = new Set();
+      components.clear();
+      tree = expandDashTree(
+        createDashVNode(dashboardModule.SwarmDashboardPanel, props),
+        "pool-dash",
+        {
+          onScrollViewRef: (ref) => {
+            ref.current = scrollView;
+          },
+          onComponent: (name, componentProps) => {
+            if (!components.has(name)) components.set(name, componentProps);
+          },
+        },
+      );
+      for (const key of mounted) {
+        if (!dashHarness.mountedKeysInRender.has(key)) {
+          dashHarness.unmountedKeys.add(key);
+        }
+      }
+      flushDashLayoutEffects();
+      flushDashPassiveEffects();
+      await flushDashMicrotasks();
+    }
+  };
+
+  const get = (testID: string): DashVNode => {
+    const node = findNodeByTestId(tree, testID);
+    assert.ok(node, `${testID} should be on the page`);
+    return node;
+  };
+  const pressNode = async (node: DashVNode, name: string): Promise<void> => {
+    assert.equal(node.type, "Pressable", `${name} should be a button`);
+    assert.ok(!node.props.disabled, `${name} should be enabled`);
+    (node.props.onPress as () => void)();
+    await render();
+  };
+
+  await render();
+  return {
+    server,
+    sent,
+    openedAgents,
+    scrolls,
+    components,
+    render,
+    get,
+    has: (testID: string) => findNodeByTestId(tree, testID) !== null,
+    text: (testID: string) => collectDashText(get(testID)),
+    testIds: () =>
+      collectNodesByPredicate(
+        tree,
+        (node) => typeof node.props.testID === "string",
+      ).map((node) => String(node.props.testID)),
+    press: (testID: string) => pressNode(get(testID), testID),
+    /** Presses the first button or tab whose text starts with `label`. */
+    async pressText(label: string) {
+      const [node] = collectNodesByPredicate(
+        tree,
+        (candidate) =>
+          candidate.type === "Pressable" &&
+          collectDashText(candidate).startsWith(label),
+      );
+      assert.ok(node, `${label} should be on the page`);
+      await pressNode(node, label);
+    },
+    async type(testID: string, value: string) {
+      const node = get(testID);
+      assert.equal(node.type, "TextInput");
+      assert.notEqual(node.props.editable, false);
+      (node.props.onChangeText as (text: string) => void)(value);
+      await render();
+    },
+  };
+}
+
+type PoolDashboard = Awaited<ReturnType<typeof openPoolDashboard>>;
+
+async function fillPoolDraft(ui: PoolDashboard, title: string): Promise<void> {
+  await ui.press("swarm-overview-pool-enqueue");
+  await ui.type("swarm-pool-draft-1-title", title);
+  await ui.type("swarm-pool-draft-1-goal", `${title} works`);
+}
+
+describe("v0.22.0 W4C: worker pool on the four pages", () => {
+  afterEach(unmountDash);
+
+  it("asks for the pool only when the server offers version 1 of it", async () => {
+    for (const [workspaceState, expected] of [
+      [{ poolProjectionVersion: 1 }, 1],
+      [{}, undefined],
+      [{ poolProjectionVersion: 2 }, undefined],
+    ] as const) {
+      const ui = await openPoolDashboard({ workspaceState });
+      assert.ok(ui.sent.board.length > 0);
+      for (const input of ui.sent.board) {
+        assert.equal(input.dashboardVersion, 1);
+        assert.equal("poolProjectionVersion" in input, expected === 1);
+        assert.equal(input.poolProjectionVersion, expected);
+      }
+      assert.equal(ui.has("swarm-overview-pool"), expected === 1);
+    }
+  });
+
+  it("gives every view the pool of the store, never the older copy on the dashboard", async () => {
+    const ui = await openPoolDashboard({
+      dashboard: makePool({ poolVersion: 3, desiredByRole: { backend: 9 } }),
+      events: [makeEvent(3), makeEvent(4, { taskId: "t-2" })],
+    });
+    const pools = new Set<unknown>();
+    const checkPool = (name: string): Record<string, unknown> => {
+      const props = ui.components.get(name);
+      assert.ok(props, `${name} should be on the page`);
+      assert.equal((props.pool as SwarmPoolProjection)?.poolVersion, 7, name);
+      pools.add(props.pool);
+      return props;
+    };
+
+    checkPool("SwarmCollaborationView");
+    await ui.pressText("dashboard.tabActivity");
+    const { onChangeFilter } = checkPool("SwarmEventFeed");
+    (onChangeFilter as (filter: { taskId: string }) => void)({ taskId: "t-2" });
+    await ui.render();
+    for (const name of ["SwarmEventFeed", "SwarmEventDrawer"]) {
+      const { events, allEvents, tasks } = checkPool(name);
+      assert.deepEqual(
+        (events as SwarmEvent[]).map(({ seq }) => seq),
+        [4],
+      );
+      assert.deepEqual(
+        (allEvents as SwarmEvent[]).map(({ seq }) => seq),
+        [3, 4],
+      );
+      assert.deepEqual(tasks, ui.server.board.tasks);
+    }
+
+    await ui.pressText("dashboard.tabMessagesBoard");
+    checkPool("SwarmMessageBoard");
+
+    await ui.pressText("dashboard.tabMembers");
+    const members = checkPool("SwarmMembersView");
+    assert.equal(members.runId, "run-1");
+    assert.equal(members.generation, 1);
+    assert.equal(
+      ui.text("swarm-pool-headcount"),
+      'members.workerPool.headcount:{"actual":0,"target":2}',
+    );
+
+    await ui.pressText("dashboard.tabGraph");
+    checkPool("SwarmGraph");
+    assert.ok(ui.has("swarm-graph-relation-kinds"));
+
+    assert.equal(pools.size, 1, "every view gets the same object");
+    // Nothing on the page depends on this one yet, so look at the source.
+    const source = fs.readFileSync(
+      path.join(REPO_ROOT, "client", "swarm-dashboard.tsx"),
+      "utf8",
+    );
+    assert.match(
+      source,
+      /buildOfficialMembersModel\(\{[^}]*\bpool: snapshot\.pool,/,
+    );
+  });
+
+  it("sums up tasks, workers, and the queue on Overview, wide and narrow", async () => {
+    const pool = makePool({
+      desiredByRole: { backend: 3, frontend: 1 },
+      workerSummaries: [
+        makePoolWorker("1", "working"),
+        makePoolWorker("2", "assigned"),
+        makePoolWorker("3", "idle"),
+        makePoolWorker("4", "blocked"),
+      ],
+      queueSummary: {
+        ...EMPTY_POOL_QUEUE,
+        ready: 2,
+        waitingApproval: 1,
+        pendingProposals: 1,
+      },
+    });
+    const counts = {
+      total: 9,
+      pending: 3,
+      claimed: 0,
+      inProgress: 2,
+      blocked: 1,
+      done: 3,
+      failed: 0,
+      cancelled: 0,
+    };
+    for (const compact of [false, true]) {
+      const ui = await openPoolDashboard({
+        board: { ...pool, counts },
+        compact,
+      });
+      assert.equal(ui.has("swarm-overview-narrow-container"), compact);
+      assert.equal(
+        ui.text("swarm-overview-pool-tasks"),
+        [
+          "overview.taskPoolTitle",
+          'dashboard.overviewMetricsProgress:{"done":3,"total":9}',
+          'dashboard.filterBlocked:{"count":1}',
+          'dashboard.filterPending:{"count":3}',
+        ].join(""),
+      );
+      assert.equal(
+        ui.text("swarm-overview-pool-workers"),
+        [
+          "members.workerPool.title",
+          'members.workerPool.target:{"count":4}',
+          'members.workerPool.working:{"count":2}',
+          'members.workerPool.idle:{"count":1}',
+        ].join(""),
+      );
+      assert.equal(
+        ui.text("swarm-overview-pool-queue"),
+        'overview.queue.ready:{"count":2} · overview.queue.waitingApproval:{"count":1}',
+      );
+      assert.equal(
+        ui.text("swarm-overview-pool-enqueue"),
+        "pool.action.enqueue",
+      );
+      assert.equal(
+        ui.text("swarm-overview-pool-scale"),
+        "pool.action.scale_pool",
+      );
+      assert.equal(
+        ui.text("swarm-overview-pool-approvals"),
+        'pool.approval.title:{"count":1}',
+      );
+    }
+  });
+
+  it("colors P9 as the most urgent priority and P0 as the least", async () => {
+    const tasks = Array.from({ length: 10 }, (_, priority) =>
+      makeTask({ taskId: `p-${priority}`, priority }),
+    );
+    const ui = await openPoolDashboard({ board: { tasks } });
+    const muted = "#999";
+    const accent = "#3b82f6";
+    const warning = "#f59e0b";
+    const danger = "#ef4444";
+    assert.deepEqual(
+      tasks.map(({ taskId }) => {
+        const badge = ui.get(`swarm-task-priority-${taskId}`);
+        const [label] = badge.children as DashVNode[];
+        return [
+          collectDashText(label),
+          flattenDashStyle(label.props.style).color,
+        ];
+      }),
+      [
+        ["P0", muted],
+        ["P1", muted],
+        ["P2", muted],
+        ["P3", accent],
+        ["P4", accent],
+        ["P5", accent],
+        ["P6", warning],
+        ["P7", warning],
+        ["P8", danger],
+        ["P9", danger],
+      ],
+    );
+  });
+
+  it("says why a pending task waits, and only for pending tasks", async () => {
+    const reasons = {
+      ready: "#22c55e",
+      waiting_dependency: "#999",
+      waiting_resource: "#999",
+      waiting_role_capacity: "#f59e0b",
+      waiting_approval: "#f59e0b",
+    } as const;
+    const pendingReasons = Object.keys(reasons) as (keyof typeof reasons)[];
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [
+          ...pendingReasons.map((pendingReason) =>
+            makeTask({ taskId: pendingReason, pendingReason }),
+          ),
+          makeTask({
+            taskId: "running",
+            status: "in_progress",
+            pendingReason: "ready",
+            priority: 9,
+          }),
+        ],
+      },
+    });
+    for (const reason of pendingReasons) {
+      const badge = ui.get(`swarm-task-pending-reason-${reason}`);
+      const [label] = badge.children as DashVNode[];
+      assert.equal(collectDashText(label), `pool.pendingReason.${reason}`);
+      assert.equal(
+        label.props.accessibilityHint,
+        `pool.pendingReasonHint.${reason}`,
+      );
+      assert.equal(flattenDashStyle(label.props.style).color, reasons[reason]);
+    }
+    assert.ok(!ui.has("swarm-task-pending-reason-running"));
+    assert.ok(!ui.has("swarm-task-priority-running"));
+  });
+
+  it("shows three participants, opens their sessions, and keeps unlisted agents static", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [
+          makeTask({
+            taskId: "t-9",
+            status: "in_progress",
+            claimMode: "collaborative",
+            maxParticipants: 5,
+            settlement: "quorum",
+            quorum: 3,
+            submittedCount: 1,
+            participants: [
+              makeParticipant("1"),
+              makeParticipant("2", { workspaceId: "ws-2" }),
+              makeParticipant("gone"),
+              makeParticipant("4"),
+              makeParticipant("5"),
+            ],
+          }),
+        ],
+      },
+    });
+
+    await ui.press("swarm-task-participant-claim-1");
+    await ui.press("swarm-task-participant-claim-2");
+    assert.deepEqual(ui.openedAgents, [
+      { agentId: "a-1", serverId: "host-1" },
+      { agentId: "a-2", serverId: "host-1" },
+    ]);
+    const unlisted = ui.get("swarm-task-participant-claim-gone");
+    assert.equal(unlisted.type, "View");
+    assert.equal(unlisted.props.onPress, undefined);
+    assert.match(String(unlisted.props.accessibilityLabel), /a-gone/);
+
+    assert.ok(!ui.has("swarm-task-participant-claim-4"));
+    assert.equal(
+      ui.text("swarm-task-participants-overflow-t-9"),
+      'board.recipientsOverflowBadge:{"count":2}',
+    );
+    assert.equal(
+      ui.text("swarm-task-participants-toggle-t-9"),
+      'overview.participantCount:{"count":5,"max":5}',
+    );
+    assert.equal(
+      ui.text("swarm-task-participants-progress-t-9"),
+      'overview.quorumProgress:{"submitted":1,"quorum":3}',
+    );
+    // A collaborative task has participants instead of one owner.
+    assert.ok(!ui.components.has("SwarmTaskOwnerLink"));
+  });
+
+  it("loads who delivered what on demand, late results included", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [
+          makeTask({
+            taskId: "t-9",
+            status: "in_progress",
+            attempt: 2,
+            claimMode: "collaborative",
+            maxParticipants: 2,
+            settlement: "all",
+            participants: [makeParticipant("1")],
+          }),
+        ],
+      },
+    });
+    assert.deepEqual(ui.sent.detail, [], "nothing loads before it is opened");
+
+    let reply!: (detail: SwarmPoolDetailOutput) => void;
+    ui.server.detail = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    await ui.press("swarm-task-participants-toggle-t-9");
+    assert.deepEqual(ui.sent.detail, [
+      {
+        workspaceId: "ws-1",
+        rootCommanderId: "cmd-1",
+        runId: "run-1",
+        generation: 1,
+        taskId: "t-9",
+        includeLateProposals: true,
+      },
+    ]);
+    assert.ok(
+      ui.has("swarm-task-participation-claim-1"),
+      "the participants of the board fill the wait",
+    );
+    assert.match(
+      ui.text("swarm-task-participation-detail-t-9"),
+      /events\.loadingOlderAction/,
+    );
+
+    reply({
+      ok: true,
+      taskId: "t-9",
+      claimMode: "collaborative",
+      settlement: "all",
+      participants: [makeParticipant("1")],
+      participations: [
+        {
+          ...makeParticipant("2"),
+          status: "submitted",
+          summary: "Parser split in two",
+          taskAttempt: 1,
+        },
+      ],
+      lateProposals: [
+        {
+          authorAgentId: "a-2",
+          attempt: 2,
+          status: "done",
+          summary: "Benchmark numbers",
+          createdAtMs: 1_700_000_000_000,
+          revision: 12,
+        },
+      ],
+    });
+    await ui.render();
+    assert.match(
+      ui.text("swarm-task-participation-claim-2"),
+      /Parser split in two/,
+    );
+    assert.equal(
+      ui.text("swarm-task-participation-claim-2-attempt"),
+      'dashboard.taskAttemptBadge:{"attempt":1}',
+    );
+    assert.ok(!ui.has("swarm-task-participation-claim-1-attempt"));
+    assert.match(ui.text("swarm-task-late-result-12"), /Benchmark numbers/);
+    const [icon, lateIcon] = [
+      "swarm-task-participation-claim-2",
+      "swarm-task-late-result-12",
+    ].map(
+      (testID) =>
+        collectNodesByPredicate(
+          ui.get(testID),
+          ({ type }) => type === "Icon",
+        )[0]?.props.name,
+    );
+    assert.equal(lateIcon, icon, "a late result shows its author's role");
+    assert.ok(
+      !ui.has("swarm-task-late-result-12-attempt"),
+      "only earlier attempts need a label",
+    );
+    assert.doesNotMatch(
+      ui.text("swarm-task-participation-detail-t-9"),
+      /events\.loadingOlderAction/,
+    );
+
+    await ui.press("swarm-task-participants-toggle-t-9");
+    assert.ok(!ui.has("swarm-task-participation-detail-t-9"));
+    assert.equal(ui.sent.detail.length, 1, "closing loads nothing");
+  });
+
+  it("says why the participation details failed to load, and retries", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [makeTask({ taskId: "t-9", claimMode: "collaborative" })],
+      },
+    });
+    ui.server.detail = async () => ({
+      ok: false,
+      taskId: "t-9",
+      claimMode: "collaborative",
+      participants: [],
+      participations: [],
+      code: "VERSION_CONFLICT",
+    });
+    await ui.press("swarm-task-participants-toggle-t-9");
+    assert.match(
+      ui.text("swarm-task-participation-error-t-9"),
+      /pool\.error\.VERSION_CONFLICT/,
+    );
+
+    ui.server.detail = async () => {
+      throw new Error("connection lost");
+    };
+    await ui.press("swarm-task-participation-retry-t-9");
+    assert.match(
+      ui.text("swarm-task-participation-error-t-9"),
+      /pool\.requestFailed:\{"error":"connection lost"\}/,
+    );
+
+    ui.server.detail = async () => ({
+      ok: true,
+      taskId: "t-9",
+      claimMode: "collaborative",
+      participants: [],
+      participations: [],
+    });
+    await ui.press("swarm-task-participation-retry-t-9");
+    assert.ok(!ui.has("swarm-task-participation-error-t-9"));
+    assert.equal(
+      ui.text("swarm-task-participation-detail-t-9"),
+      "board.openSeat",
+    );
+    assert.equal(ui.sent.detail.length, 3);
+  });
+
+  it("adds a batch of tasks to the pool version on screen", async () => {
+    const ui = await openPoolDashboard({
+      board: makePool({ desiredByRole: { backend: 2, frontend: 1 } }),
+    });
+    await ui.press("swarm-overview-pool-enqueue");
+    await ui.press("swarm-pool-enqueue-submit");
+    assert.ok(ui.has("swarm-pool-enqueue-incomplete"));
+    assert.equal(ui.sent.mutate.length, 0);
+
+    await ui.type("swarm-pool-draft-1-title", "  Parse the log ");
+    await ui.type("swarm-pool-draft-1-goal", "Every line has a type");
+    await ui.press("swarm-pool-draft-1-role-frontend");
+    await ui.press("swarm-pool-draft-1-priority-9");
+    await ui.press("swarm-pool-draft-1-claim-mode-collaborative");
+    await ui.press("swarm-pool-draft-1-participants-3");
+    await ui.press("swarm-pool-draft-1-settlement-quorum");
+    await ui.press("swarm-pool-draft-1-depends-on");
+    assert.ok(
+      !ui.has("swarm-pool-draft-1-depends-on-t-3"),
+      "a finished task holds nothing up",
+    );
+    await ui.press("swarm-pool-draft-1-depends-on-t-1");
+    await ui.type(
+      "swarm-pool-draft-1-write-paths",
+      "client/a.ts\n client/b.ts，client/c.ts;",
+    );
+    await ui.press("swarm-pool-enqueue-add-row");
+    await ui.type("swarm-pool-draft-2-title", "Write the docs");
+    await ui.type("swarm-pool-draft-2-goal", "One page");
+    await ui.press("swarm-pool-draft-2-role-backend");
+    assert.ok(!ui.has("swarm-pool-enqueue-incomplete"));
+    await ui.press("swarm-pool-enqueue-submit");
+
+    assert.equal(ui.sent.mutate.length, 1);
+    const { operationId, ...input } = ui.sent.mutate[0];
+    assert.ok(operationId);
+    assert.deepEqual(input, {
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      expectedVersion: 7,
+      action: "enqueue",
+      tasks: [
+        {
+          roleId: "frontend",
+          title: "Parse the log",
+          goal: "Every line has a type",
+          priority: 9,
+          claimMode: "collaborative",
+          maxParticipants: 3,
+          settlement: "quorum",
+          quorum: 2,
+          isolation: "worktree",
+          dependsOn: ["t-1"],
+          writePaths: ["client/a.ts", "client/b.ts", "client/c.ts"],
+        },
+        {
+          roleId: "backend",
+          title: "Write the docs",
+          goal: "One page",
+          priority: 5,
+          claimMode: "exclusive",
+        },
+      ],
+    });
+  });
+
+  it("reports each outcome of adding tasks, and keeps the form unless they were accepted", async () => {
+    const lost = async (): Promise<never> => {
+      throw new Error("connection lost");
+    };
+    const cases: readonly {
+      readonly mutate?: () => Promise<SwarmPoolMutateOutput>;
+      readonly transport?: Partial<SwarmActivityTransport>;
+      readonly toast?: { readonly message: string; readonly variant: string };
+      readonly notice?: string;
+    }[] = [
+      {
+        mutate: async () => ({ ok: true, mode: "applied", enqueued: 1 }),
+        toast: {
+          message: 'pool.enqueueForm.addedToast:{"count":1}',
+          variant: "success",
+        },
+      },
+      {
+        mutate: async () => ({ ok: true, mode: "proposed" }),
+        toast: { message: "pool.result.proposed", variant: "info" },
+      },
+      {
+        mutate: async () => ({
+          ok: false,
+          mode: "rejected",
+          code: "VERSION_CONFLICT",
+        }),
+        notice: 'pool.rejectedReason:{"reason":"pool.error.VERSION_CONFLICT"}',
+      },
+      {
+        mutate: async () => ({
+          ok: false,
+          mode: "rejected",
+          code: "INVALID_INPUT",
+        }),
+        notice: 'pool.rejectedReason:{"reason":"pool.error.INVALID_REQUEST"}',
+      },
+      {
+        // A newer server can refuse with a code that has no wording here.
+        mutate: async () => ({
+          ok: false,
+          mode: "rejected",
+          code: "BRAND_NEW_CODE",
+        }),
+        notice:
+          'pool.rejectedReason:{"reason":"pool.error.unknown:{\\"code\\":\\"BRAND_NEW_CODE\\"}"}',
+      },
+      {
+        mutate: async () => ({ ok: false, mode: "rejected" }),
+        notice: "pool.result.rejected",
+      },
+      {
+        mutate: lost,
+        notice: 'pool.requestFailed:{"error":"connection lost"}',
+      },
+      {
+        transport: { mutatePool: undefined },
+        notice: "pool.notice.unavailable",
+      },
+    ];
+    for (const { mutate, transport, toast, notice } of cases) {
+      const ui = await openPoolDashboard({ transport });
+      if (mutate) ui.server.mutate = mutate;
+      await fillPoolDraft(ui, "Parse the log");
+      await ui.press("swarm-pool-enqueue-submit");
+
+      assert.deepEqual(dashHarness.toastCalls, toast ? [toast] : []);
+      assert.equal(ui.has("swarm-pool-enqueue-form"), notice !== undefined);
+      if (notice === undefined) {
+        assert.ok(!ui.has("swarm-overview-pool-notice"));
+        await ui.press("swarm-overview-pool-enqueue");
+        assert.equal(ui.get("swarm-pool-draft-1-title").props.value, "");
+      } else {
+        assert.equal(ui.text("swarm-overview-pool-notice"), notice);
+        assert.equal(
+          ui.get("swarm-pool-draft-1-title").props.value,
+          "Parse the log",
+        );
+      }
+    }
+  });
+
+  it("repeats a lost write under its operation ID and version, and changed content under new ones", async () => {
+    const ui = await openPoolDashboard();
+    ui.server.mutate = async () => {
+      throw new Error("connection lost");
+    };
+    await fillPoolDraft(ui, "Parse the log");
+    // The lost write went through after all, so the next sync moves the pool on.
+    ui.server.changes = makePool({ poolVersion: 8 });
+    await ui.press("swarm-pool-enqueue-submit");
+    await ui.press("swarm-pool-enqueue-submit");
+    await ui.type("swarm-pool-draft-1-title", "Parse both logs");
+    ui.server.mutate = async () => ({
+      ok: false,
+      mode: "rejected",
+      code: "VERSION_CONFLICT",
+    });
+    await ui.press("swarm-pool-enqueue-submit");
+    // A receipt settles the write, so pressing again asks anew.
+    await ui.press("swarm-pool-enqueue-submit");
+
+    const [lost, retry, changed, again] = ui.sent.mutate;
+    assert.deepEqual(retry, lost);
+    assert.equal(lost.expectedVersion, 7);
+    assert.equal(changed.expectedVersion, 8);
+    assert.equal(
+      new Set([lost, changed, again].map(({ operationId }) => operationId))
+        .size,
+      3,
+    );
+  });
+
+  it("sends one write for a double press, and locks the form until the receipt", async () => {
+    const ui = await openPoolDashboard();
+    let reply!: (receipt: SwarmPoolMutateOutput) => void;
+    ui.server.mutate = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    await fillPoolDraft(ui, "Parse the log");
+    const submit = ui.get("swarm-pool-enqueue-submit").props
+      .onPress as () => void;
+    submit();
+    submit();
+    await ui.render();
+
+    assert.equal(ui.sent.mutate.length, 1);
+    assert.equal(
+      ui.text("swarm-pool-enqueue-submit"),
+      "pool.enqueueForm.submittingAction",
+    );
+    assert.equal(ui.get("swarm-pool-enqueue-submit").props.disabled, true);
+    assert.equal(ui.get("swarm-pool-draft-1-title").props.editable, false);
+
+    reply({ ok: true, mode: "applied" });
+    await ui.render();
+    assert.ok(!ui.has("swarm-pool-enqueue-form"));
+  });
+
+  it("keeps an unsent draft across tabs but not across runs", async () => {
+    const ui = await openPoolDashboard();
+    await fillPoolDraft(ui, "Parse the log");
+    await ui.pressText("dashboard.tabMembers");
+    await ui.pressText("dashboard.tabOverview");
+    assert.equal(
+      ui.get("swarm-pool-draft-1-title").props.value,
+      "Parse the log",
+    );
+
+    let reply!: (receipt: SwarmPoolMutateOutput) => void;
+    ui.server.mutate = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    await ui.press("swarm-pool-enqueue-submit");
+    const nextRun = { runId: "run-2", generation: 2 };
+    ui.server.board = makeBoard({ brief: null, ...makePool(), ...nextRun });
+    ui.server.dashboard = makePoolDashboard(nextRun);
+    await ui.pressText("dashboard.refreshAction");
+    assert.ok(!ui.has("swarm-pool-enqueue-form"));
+
+    reply({ ok: true, mode: "applied" });
+    await ui.render();
+    assert.deepEqual(
+      dashHarness.toastCalls,
+      [],
+      "a receipt for the last run says nothing about this one",
+    );
+    await ui.press("swarm-overview-pool-enqueue");
+    assert.equal(ui.get("swarm-pool-draft-1-title").props.value, "");
+    assert.ok(!ui.get("swarm-pool-enqueue-submit").props.disabled);
+  });
+
+  it("decides proposals by their own version", async () => {
+    const proposal = (taskId: string, version: number) =>
+      makeTask({
+        taskId,
+        version,
+        title: `Proposal ${taskId}`,
+        pendingReason: "waiting_approval",
+        priority: 8,
+      });
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [
+          proposal("p-1", 2),
+          proposal("p-2", 3),
+          makeTask({ taskId: "t-1", pendingReason: "ready" }),
+        ],
+        queueSummary: {
+          ...EMPTY_POOL_QUEUE,
+          ready: 1,
+          waitingApproval: 2,
+          pendingProposals: 2,
+        },
+      },
+      events: [
+        makeEvent(3, {
+          kind: "task_created",
+          taskId: "p-1",
+          actorAgentId: "a-1",
+        }),
+      ],
+    });
+    await ui.press("swarm-overview-pool-approvals");
+    assert.ok(!ui.has("swarm-pool-proposal-t-1"));
+    assert.match(ui.text("swarm-pool-proposal-p-1"), /Proposal p-1/);
+    assert.match(
+      ui.text("swarm-pool-proposal-p-1"),
+      /overview\.priorityBadge:\{"priority":8\}/,
+    );
+    assert.match(
+      ui.text("swarm-pool-proposal-p-1"),
+      /pool\.approval\.proposedBy/,
+    );
+    assert.doesNotMatch(
+      ui.text("swarm-pool-proposal-p-2"),
+      /pool\.approval\.proposedBy/,
+      "the events no longer say who proposed it",
+    );
+
+    await ui.press("swarm-pool-approve-p-1");
+    await ui.press("swarm-pool-reject-p-2");
+    assert.equal(
+      ui.sent.decide.length,
+      1,
+      "a rejection asks for a reason first",
+    );
+    await ui.type("swarm-pool-reject-reason-p-2", " Already done ");
+    ui.server.decide = async () => ({
+      ok: false,
+      mode: "rejected",
+      code: "VERSION_CONFLICT",
+    });
+    await ui.press("swarm-pool-reject-confirm-p-2");
+    assert.equal(
+      ui.text("swarm-overview-pool-notice"),
+      'pool.rejectedReason:{"reason":"pool.error.VERSION_CONFLICT"}',
+    );
+    assert.equal(
+      ui.get("swarm-pool-reject-reason-p-2").props.value,
+      " Already done ",
+      "a refused decision keeps the reason",
+    );
+    ui.server.decide = async () => ({ ok: true, mode: "applied" });
+    await ui.press("swarm-pool-reject-confirm-p-2");
+    assert.ok(!ui.has("swarm-pool-reject-reason-p-2"));
+    assert.ok(!ui.has("swarm-overview-pool-notice"));
+
+    const scope = {
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+    };
+    const rejection = {
+      ...scope,
+      decision: "reject_task",
+      taskId: "p-2",
+      expectedVersion: 3,
+      reason: "Already done",
+    };
+    assert.deepEqual(
+      ui.sent.decide.map(({ operationId: _, ...input }) => input),
+      [
+        {
+          ...scope,
+          decision: "approve_task",
+          taskId: "p-1",
+          expectedVersion: 2,
+        },
+        rejection,
+        rejection,
+      ],
+    );
+    assert.equal(
+      new Set(ui.sent.decide.map(({ operationId }) => operationId)).size,
+      3,
+    );
+    assert.deepEqual(dashHarness.toastCalls, [
+      { message: "pool.approval.approvedToast", variant: "success" },
+      { message: "pool.approval.rejectedToast", variant: "success" },
+    ]);
+  });
+
+  it("offers no decision on tasks that only wait for the Brief", async () => {
+    const waiting = ["t-1", "t-2"].map((taskId) =>
+      makeTask({ taskId, pendingReason: "waiting_approval" }),
+    );
+    const { brief } = makeBoard();
+    for (const [pendingProposals, message, proposalCount] of [
+      [0, "pool.approval.empty", 0],
+      [1, "pool.error.BRIEF_CONFIRMATION_REQUIRED", 0],
+      [2, null, 2],
+    ] as const) {
+      const ui = await openPoolDashboard({
+        board: {
+          brief,
+          tasks: waiting,
+          queueSummary: {
+            ...EMPTY_POOL_QUEUE,
+            waitingApproval: 2,
+            pendingProposals,
+          },
+        },
+      });
+      await ui.press("swarm-overview-pool-approvals");
+      if (message) assert.equal(ui.text("swarm-pool-approvals"), message);
+      assert.equal(
+        ui.testIds().filter((id) => id.startsWith("swarm-pool-approve-"))
+          .length,
+        proposalCount,
+      );
+    }
+  });
+
+  it("resizes the pool from Members and reports the outcome there", async () => {
+    const ui = await openPoolDashboard();
+    await ui.press("swarm-overview-pool-scale");
+    assert.deepEqual(dashHarness.tabStateStore.get("tab-1"), {
+      version: 2,
+      activeTab: "members",
+      sideRailTab: "collaboration",
+      taskFilter: "all",
+      doneExpanded: false,
+    });
+    assert.deepEqual(ui.scrolls.at(-1), { y: 0, animated: true });
+
+    let reply!: (receipt: SwarmPoolMutateOutput) => void;
+    ui.server.mutate = () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      });
+    await ui.press("swarm-pool-increase-backend");
+    await ui.press("swarm-pool-scale-confirm");
+    assert.equal(
+      ui.components.get("SwarmMembersView")?.poolActionPending,
+      true,
+    );
+    const { operationId, ...input } = ui.sent.mutate[0];
+    assert.ok(operationId);
+    assert.deepEqual(input, {
+      workspaceId: "ws-1",
+      rootCommanderId: "cmd-1",
+      runId: "run-1",
+      generation: 1,
+      expectedVersion: 7,
+      action: "scale_pool",
+      pool: [{ roleId: "backend", count: 3 }],
+    });
+
+    reply({ ok: true, mode: "proposed" });
+    await ui.render();
+    assert.equal(
+      ui.components.get("SwarmMembersView")?.poolActionPending,
+      false,
+    );
+    assert.equal(ui.text("swarm-pool-notice"), "pool.result.proposed");
+    assert.deepEqual(dashHarness.toastCalls, []);
+
+    await ui.pressText("dashboard.tabOverview");
+    assert.ok(!ui.has("swarm-overview-pool-notice"));
+    await ui.pressText("dashboard.tabMembers");
+    assert.ok(
+      !ui.has("swarm-pool-notice"),
+      "an old outcome does not come back",
+    );
+  });
+
+  it("says on Members when the pool cannot be changed", async () => {
+    const ui = await openPoolDashboard({
+      tab: "members",
+      transport: { mutatePool: undefined },
+    });
+    await ui.press("swarm-pool-decrease-backend");
+    await ui.press("swarm-pool-scale-confirm");
+    assert.deepEqual(ui.components.get("SwarmMembersView")?.poolActionNotice, {
+      kind: "failed",
+      text: "pool.notice.unavailable",
+    });
+  });
+
+  it("locks the pool while the run winds down", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        status: "draining",
+        tasks: [makeTask({ taskId: "p-1", pendingReason: "waiting_approval" })],
+      },
+    });
+    assert.ok(ui.has("swarm-overview-pool-draining"));
+    assert.equal(ui.get("swarm-overview-pool-enqueue").props.disabled, true);
+    await ui.press("swarm-overview-pool-approvals");
+    assert.equal(ui.get("swarm-pool-approve-p-1").props.disabled, true);
+    assert.equal(ui.get("swarm-pool-reject-p-1").props.disabled, true);
+  });
+
+  it("leaves the four pages as they were when the server has no pool", async () => {
+    for (const compact of [false, true]) {
+      for (const tab of ["overview", "board", "members", "graph"] as const) {
+        const ui = await openPoolDashboard({
+          workspaceState: {},
+          tab,
+          compact,
+          board: {
+            tasks: [
+              makeTask({
+                taskId: "t-1",
+                status: "in_progress",
+                ownerAgentId: "a-1",
+                claimMode: "collaborative",
+                participants: [makeParticipant("1")],
+              }),
+              makeTask({ taskId: "t-2", pendingReason: "ready", priority: 9 }),
+            ],
+          },
+        });
+        assert.deepEqual(
+          ui
+            .testIds()
+            .filter((id) =>
+              /pool|participa|pending-reason|priority|relation-kind/.test(id),
+            ),
+          [],
+          `${tab} compact=${compact}`,
+        );
+        for (const [name, componentProps] of ui.components) {
+          assert.equal(componentProps.pool ?? null, null, name);
+        }
+        assert.equal(
+          ui.components.has("SwarmTaskOwnerLink"),
+          tab === "overview",
+        );
+      }
+    }
   });
 });

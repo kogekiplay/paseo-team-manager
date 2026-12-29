@@ -3,6 +3,7 @@ import { TeamMemberSchema } from "./settings.ts";
 import { DEFAULT_LEAD_MAX_HELPERS, isCommanderSwarmPoolChild, SwarmMaxDepthSchema } from "./swarm-mode.ts";
 import type { SwarmDispatchJob } from "./swarm-runtime-state.ts";
 import { parseSwarmAgentMarkers } from "./swarm-scope.ts";
+import type { PoolWorker, WorkerLease } from "./swarm-worker-pool.ts";
 
 export const DEFAULT_SWARM_RESERVATION_TTL_MS = 90_000;
 export const DEFAULT_SWARM_MANUAL_RESERVATION_TTL_MS = 300_000;
@@ -130,6 +131,9 @@ export interface SwarmProtectionInput {
   nowMs: number;
   agents: readonly SwarmCapacityAgent[];
   reservations?: SwarmReservationLedger;
+  currentRunId?: string;
+  poolWorkers?: readonly PoolWorker[];
+  workerLeases?: readonly WorkerLease[];
   // Supplied by the Root identity and workspace verifier, independently of pool occupancy.
   liveAgentsById?: ReadonlyMap<string, SwarmLiveAgent>;
   // Confirmed queued work or callbacks for this Root, never inferred from idle alone.
@@ -185,6 +189,39 @@ function memberRole(agent: SwarmCapacityAgent) {
   return !agent.sessionKind || agent.sessionKind === "team-member" ? agent.roleId : null;
 }
 
+// Worker IDs span task attempts. An active lease can supply the preallocated host ID before opening.
+export function collectWorkerSlots(
+  workers: readonly PoolWorker[], leases: readonly WorkerLease[], nowMs: number,
+) {
+  const slots = new Map<string, Pick<PoolWorker, "workerId" | "agentId" | "parentAgentId" | "roleId">>();
+  for (const lease of leases) {
+    if (lease.status !== "active" || nowMs < lease.createdAtMs || nowMs >= lease.expiresAtMs) continue;
+    if (lease.agentId || !slots.has(lease.workerId)) slots.set(lease.workerId, lease);
+  }
+  for (const worker of workers) {
+    if (worker.state === "retired") {
+      slots.delete(worker.workerId);
+      continue;
+    }
+    const { workerId, parentAgentId, roleId } = worker;
+    const agentId = worker.agentId ?? slots.get(workerId)?.agentId ?? null;
+    slots.set(workerId, { workerId, parentAgentId, roleId, agentId });
+  }
+  return slots;
+}
+
+function scopedWorkerSlots(input: SwarmProtectionInput) {
+  if (!input.poolWorkers?.length && !input.workerLeases?.length) return [];
+  function inScope(row: PoolWorker | WorkerLease) {
+    return row.serverId === input.localServerId && row.rootCommanderId === input.rootCommanderId &&
+      row.generation === input.currentGeneration && (input.currentRunId === undefined || row.runId === input.currentRunId) &&
+      row.agentId !== input.rootCommanderId;
+  }
+  return collectWorkerSlots(
+    input.poolWorkers?.filter(inScope) ?? [], input.workerLeases?.filter(inScope) ?? [], input.nowMs,
+  ).values();
+}
+
 export function measureCapacity(input: SwarmCapacityInput) {
   const { rootCommanderId } = input;
   const parsedCap = SwarmAuthoritativeCapacitySchema.shape.totalCap.safeParse(input.totalCap);
@@ -221,6 +258,16 @@ export function measureCapacity(input: SwarmCapacityInput) {
 
   // R takes precedence over P, then W. A binding bridges the gap until the host row appears.
   let totalReserved = 0;
+  // A resident idle agent is already allocated to the pool and cannot be reused by a legacy ticket.
+  for (const slot of scopedWorkerSlots(input)) {
+    if (slot.agentId) {
+      if (occupied.has(slot.agentId)) continue;
+      standby.delete(slot.agentId);
+      occupied.add(slot.agentId);
+    }
+    totalReserved++;
+    occupy(slot.parentAgentId, slot.roleId, "reserved");
+  }
   // Authorization leases expire independently from unresolved host effects.
   // Count each dispatch once, including when the host already shows an idle row.
   const heldDispatches = new Set<string>();
@@ -625,6 +672,10 @@ export function computeSwarmProtectedAgentIds(input: SwarmProtectionInput): Set<
     protect(ticket.parentAgentId);
     protect(ticket.boundAgentId);
     protect(ticket.reuseAgentId);
+  }
+  for (const slot of scopedWorkerSlots(input)) {
+    protect(slot.agentId);
+    protect(slot.parentAgentId);
   }
   for (const agentId of input.pendingWakeupAgentIds ?? []) protect(agentId);
   return protectedIds;

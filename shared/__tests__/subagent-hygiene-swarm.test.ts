@@ -14,6 +14,52 @@ const lead = (agentId: string, fields: Partial<SubagentHygieneCandidate> = {}) =
   idle(agentId, { parentAgentId: "root", swarmDepth: 1, swarmRoleKind: "lead", ...fields });
 const helper = (agentId: string, parentAgentId: string, fields: Partial<SubagentHygieneCandidate> = {}) =>
   idle(agentId, { parentAgentId, swarmDepth: 2, swarmRoleKind: "helper", ...fields });
+const poolIdle = { isSwarmPoolWorker: true, swarmWorkerState: "idle", swarmPoolKeepIdle: true } as const;
+
+for (const mode of ["auto", "manual"] as const) {
+  test(mode + " protects desired idle pool workers independently of ordinary warm slots", () => {
+    const directChildren = [
+      idle("resident-a", { ...poolIdle, updatedAt: ago(0) }), idle("resident-b", poolIdle),
+      idle("warm", { updatedAt: ago(10) }), idle("old", { syncStatus: "replace-provider" }),
+    ];
+    const plan = selectSwarmManagedArchivePlan({
+      ...options, mode, keepWarmPerRole: 1, directChildren, helpers: [],
+    });
+    assert.deepEqual(plan.skippedProtectedIds, ["resident-a", "resident-b"]);
+    assert.deepEqual(plan.keptWarmIds, ["warm"]);
+    assert.deepEqual(plan.directChildCandidates, [{ agentId: "old", reason: "superseded-provider" }]);
+  });
+
+  test(mode + " allows scale-down and ordinary idle cleanup while protecting active claims", () => {
+    const agents = [
+      idle("requested", { ...poolIdle, swarmPoolRetireRequested: true }),
+      idle("retiring", { ...poolIdle, swarmWorkerState: "retiring" }),
+      idle("retired", { ...poolIdle, swarmWorkerState: "retired" }),
+      idle("excess", { ...poolIdle, swarmPoolKeepIdle: false }),
+      idle("non-pool", { ...poolIdle, isSwarmPoolWorker: false }),
+      idle("legacy", { swarmRoleKind: "worker", swarmDepth: 1 }),
+      idle("claimed", { isSwarmPoolWorker: true, swarmWorkerState: "assigned", hasActiveSwarmClaim: true }),
+      idle("wanted", poolIdle),
+    ];
+    const plan = selectSubagentsToArchive({ ...options, mode, agents });
+    assert.deepEqual(plan.skippedProtectedIds, ["claimed", "wanted"]);
+    assert.deepEqual(plan.archiveCandidates, ["excess", "legacy", "non-pool", "requested", "retired", "retiring"]
+      .map(agentId => ({ agentId, reason: "surplus-idle" })));
+  });
+}
+
+test("closed sessions follow the usual grace period even with stale idle pool flags", () => {
+  const closed = { ...poolIdle, status: "closed" };
+  const agents = [
+    idle("recent", { ...closed, updatedAt: ago(CLOSED_ARCHIVE_GRACE_MS - 1) }),
+    idle("old", { ...closed, updatedAt: ago(CLOSED_ARCHIVE_GRACE_MS) }),
+  ];
+  const old = { agentId: "old", reason: "closed" };
+  assert.deepEqual(selectSubagentsToArchive({ ...options, agents }).archiveCandidates, [old]);
+  assert.deepEqual(selectSubagentsToArchive({ ...options, agents, mode: "manual" }).archiveCandidates, [
+    { agentId: "recent", reason: "closed" }, old,
+  ]);
+});
 
 test("Helpers drain by default and a Lead only becomes eligible after the host confirms archival", () => {
   const helpers = [helper("idle", "a"), helper("closed", "b", { status: "closed", roleId: null })];

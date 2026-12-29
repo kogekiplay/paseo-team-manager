@@ -163,6 +163,31 @@ async function checkout(directory: string) {
   return { common, branch: head.startsWith(prefix) ? head.slice(prefix.length) : null };
 }
 
+/** Verify a host-resolved checkout without an SDK call. Aliases share a
+ * device/inode even when they were registered under different workspace IDs. */
+export async function verifySwarmCheckoutIdentity(input: {
+  workspaceId: string; directory: string; agentCwd?: string;
+}) {
+  const failure = { ok: false, code: "CHECKOUT_UNVERIFIED", reason: "Could not verify the physical checkout." } as const;
+  try {
+    const { workspaceId, directory, agentCwd } = input;
+    if (!validId(workspaceId)) return failure;
+    const target = await identity(directory);
+    const marker = await lstat(join(target.realpath, ".git")).catch(error => {
+      if (!missingDirectory(error)) throw error;
+    });
+    // Ordinary folders can be workspaces. A Git pointer, when present,
+    // must resolve back to this checkout rather than a different worktree.
+    if (marker && !marker.isDirectory()) await checkout(target.realpath);
+    if (agentCwd !== undefined && !await includesDirectory(await identity(agentCwd), target, true)) return failure;
+    const current = await stat(directory, { bigint: true });
+    if (!current.isDirectory() || target.deviceInode !== String(current.dev) + ":" + String(current.ino)) return failure;
+    return { ok: true, workspaceId, ...target } as const;
+  } catch {
+    return failure;
+  }
+}
+
 async function verifyCheckout(
   paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, workspace: Workspace, branch: string,
 ): Promise<PhysicalDirectory> {
@@ -411,7 +436,8 @@ async function verifyWorkspace(
       const key = JSON.stringify([serverId, ...initial.deviceInode.split(":")]);
       if (!context.indexAvailable || context.workspaceIdentity(workspaceId) !== key) return unavailable;
       if (context.externalHolders.length) return fail("WORKSPACE_BUSY", "Another Root holds this checkout.");
-      if ((await identity(initial.directory)).deviceInode !== initial.deviceInode) {
+      const verified = await verifySwarmCheckoutIdentity({ workspaceId, directory: initial.directory, agentCwd: input.agentCwd });
+      if (!verified.ok || verified.deviceInode !== initial.deviceInode || verified.realpath !== initial.realpath) {
         return fail("WORKSPACE_CHANGED", "The worktree identity changed.");
       }
       if (!await reservation.commit(current, lease)) return fail("WORKSPACE_BUSY", "The reservation was declined.");

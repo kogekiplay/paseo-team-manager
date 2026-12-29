@@ -3,6 +3,12 @@ import { createHash } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { detectSensitiveSwarmSecret, type SwarmTask, type SwarmRunStatus } from "../shared/swarm-board.ts";
+import {
+  isSwarmLockActive, MAX_SWARM_FILE_CLAIMS, MAX_SWARM_TASK_CLAIMS, swarmFileClaimHolder, swarmPoolClaimHolders,
+  usesSwarmClaimLocks, type SwarmClaimContext as BoardClaimContext, type SwarmExternalHolder,
+  type SwarmFileClaim, type SwarmFileConflict, type SwarmLockClaim,
+} from "../shared/swarm-claims.ts";
+import { SWARM_POOL_PROTOCOL_VERSION } from "../shared/swarm-mode.ts";
 import { normalizeSwarmWritePath, swarmWritePathsConflict, type SwarmPathType } from "../shared/swarm-plan.ts";
 import type { SwarmReservationLedger } from "../shared/swarm-capacity.ts";
 import type { SwarmDispatchJob } from "../shared/swarm-runtime-state.ts";
@@ -10,49 +16,15 @@ import type { HostPaseoApi } from "./paseo-types.ts";
 
 export const MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS = 12;
 
-export interface SwarmFileClaim {
-  workspaceId: string;
-  path: string;
-  taskId: string;
-  attempt: number;
-  ownerAgentId: string;
-  roleId: string;
-  claimedAtMs: number;
-  revision: number;
-}
+export type { SwarmExternalHolder, SwarmFileClaim, SwarmFileConflict };
 
-export interface SwarmExternalHolder {
-  rootRef: string;
-  taskId: string;
-  roleId: string;
-}
-
-export type SwarmFileConflict = SwarmExternalHolder | {
-  requestedPath: string;
-  heldPath: string;
-  ownerAgentId: string | null;
-  ownerRoleId: string | null;
-  taskId: string | null;
-  attempt: number | null;
-  workspaceId: string;
-  source: "dynamic" | "static";
-};
-
-export interface SwarmClaimContext {
-  workspaceId: string;
-  caseInsensitive?: boolean;
-  workspaceIdentity(id: string): string;
-  pathTypes?: ReadonlyMap<string, SwarmPathType>;
-  externalHolders: readonly (SwarmExternalHolder & {
-    serverId: string; workspaceId: string; path: string; source: "dynamic" | "static";
-  })[];
-  indexAvailable: boolean;
-}
+export type SwarmClaimContext = BoardClaimContext &
+  Required<Pick<BoardClaimContext, "workspaceIdentity" | "externalHolders" | "indexAvailable">>;
 
 type ClaimTask = Pick<SwarmTask, "taskId" | "roleId" | "ownerAgentId" | "workspaceId"
   | "attempt" | "status" | "writePaths">
-  & Partial<Pick<SwarmTask, "isolation" | "awaitingRedispatch" | "parentTaskId" | "allowLeadSpawn">>
-  & { exclusiveWorkspace?: boolean };
+  & Partial<Pick<SwarmTask, "isolation" | "awaitingRedispatch" | "parentTaskId" | "allowLeadSpawn" | "claimMode" | "claimScopes">>
+  & { exclusiveWorkspace?: boolean; claimId?: string; slotAttempt?: number };
 
 export interface WorkspaceClaimRoot {
   serverId: string;
@@ -67,17 +39,21 @@ export interface WorkspaceClaimRoot {
     generation?: number;
     status: SwarmRunStatus;
     tasks: readonly ClaimTask[];
+    poolProtocol?: number;
+    claims?: readonly SwarmLockClaim[];
     fileClaims?: readonly Omit<SwarmFileClaim, "claimedAtMs" | "revision">[];
     returnedWorktrees?: readonly { taskId: string; attempt: number; ownerAgentId: string; workspaceId?: string }[];
   };
 }
 
-/** Use the same attempt-scoped projection for plan, lifecycle commits and cold recovery. */
+/** The store, lifecycle commits and cold recovery all use this idempotent projection. */
 export function projectWorkspaceClaimRoot(root: WorkspaceClaimRoot): WorkspaceClaimRoot {
   const { serverId, rootCommanderId, workspaceId, board } = root;
+  const pool = usesSwarmClaimLocks(board);
   const current = (item: { rootCommanderId: string; runId: string; generation: number }) =>
     item.rootCommanderId === rootCommanderId && item.runId === board.runId && item.generation === board.generation;
-  const tasks = board.tasks.map(source => {
+  const holders = pool ? swarmPoolClaimHolders(board) : board.tasks;
+  const tasks = holders.map((source): ClaimTask => {
     // Never include task versions, progress or handoff text in the claim identity.
     const { taskId, roleId, ownerAgentId, attempt, status, writePaths, parentTaskId, isolation,
       allowLeadSpawn, awaitingRedispatch, exclusiveWorkspace: exclusive } = source;
@@ -85,6 +61,15 @@ export function projectWorkspaceClaimRoot(root: WorkspaceClaimRoot): WorkspaceCl
       taskId, roleId, ownerAgentId, workspaceId: source.workspaceId, attempt, status, writePaths,
       parentTaskId, isolation, allowLeadSpawn, awaitingRedispatch, exclusiveWorkspace: exclusive,
     };
+    // One task can own multiple checkouts. Its tickets cannot override an
+    // individual seat's verified workspace or slot-specific paths.
+    if (pool && source.claimId) {
+      if (!source.workspaceId || !source.ownerAgentId || !source.slotAttempt ||
+          (source.claimMode === "collaborative" && isolation !== "worktree" &&
+            (writePaths.length || source.claimScopes?.length))) throw new Error("INVALID_CLAIM");
+      return { ...task, claimId: source.claimId, slotAttempt: source.slotAttempt,
+        exclusiveWorkspace: !!exclusive || isolation === "worktree" };
+    }
     if (task.awaitingRedispatch) return { ...task, workspaceId: null, writePaths: [] };
     const tickets = root.reservations?.filter(item => current(item) && item.taskId === task.taskId &&
       (item.taskAttempt ?? 1) === task.attempt && (item.status === "bound" || item.status === "reserved")) ?? [];
@@ -104,11 +89,33 @@ export function projectWorkspaceClaimRoot(root: WorkspaceClaimRoot): WorkspaceCl
       jobs.some(job => job.phase !== "started") || (task.status !== "done" && task.status !== "failed");
     return target ? { ...task, workspaceId: target, exclusiveWorkspace } : { ...task, workspaceId: null, writePaths: [] };
   });
-  const fileClaims = board.fileClaims?.map(({ workspaceId, path, taskId, attempt, ownerAgentId, roleId }) =>
-    ({ workspaceId, path, taskId, attempt, ownerAgentId, roleId }));
+  const fileClaims = board.fileClaims?.flatMap(file => {
+    const { workspaceId, path, taskId, attempt, ownerAgentId, roleId } = file;
+    const holder = pool ? swarmFileClaimHolder(tasks, file) : undefined;
+    if (pool && !holder) {
+      // Only a known terminal binding proves that this lock was released.
+      const closed = board.claims?.some(c => !isSwarmLockActive(c.status) && c.taskId === taskId &&
+        c.taskAttempt === attempt && c.agentId === ownerAgentId && c.workspaceId === workspaceId &&
+        (!file.claimId || file.claimId === c.claimId) && (file.slotAttempt === undefined || file.slotAttempt === c.slotAttempt));
+      if (closed) return [];
+      throw new Error("INVALID_CLAIM");
+    }
+    return [{ workspaceId, path, taskId, attempt, ownerAgentId, roleId,
+      ...(holder?.claimId && { claimId: holder.claimId, slotAttempt: holder.slotAttempt }) }];
+  });
   const returnedWorktrees = board.returnedWorktrees?.map(({ taskId, attempt, ownerAgentId, workspaceId }) =>
     ({ taskId, attempt, ownerAgentId, workspaceId }));
+  // A returned checkout can outlive every live seat. Retain only the task
+  // identity needed to attribute its exclusive lock, never the queued paths.
+  if (pool) for (const tree of returnedWorktrees ?? []) {
+    if (tasks.some(task => task.taskId === tree.taskId)) continue;
+    const source = board.tasks.find(task => task.taskId === tree.taskId);
+    if (!source) throw new Error("UNVERIFIED_RETURNED_WORKTREE");
+    tasks.push({ taskId: tree.taskId, roleId: source.roleId, attempt: tree.attempt,
+      ownerAgentId: null, workspaceId: null, writePaths: [], status: "done" });
+  }
   return { serverId, rootCommanderId, workspaceId, ...(root.corrupted && { corrupted: true }), board: {
+    ...(pool && { poolProtocol: board.poolProtocol ?? SWARM_POOL_PROTOCOL_VERSION }),
     status: board.status === "completed" ? "completed" : "active", tasks, fileClaims, returnedWorktrees,
   } };
 }
@@ -121,7 +128,7 @@ export function workspaceClaimIds(root: WorkspaceClaimRoot): string[] {
   const { board } = projectWorkspaceClaimRoot(root);
   const ids = new Set<string>();
   for (const task of board.tasks) {
-    if (task.workspaceId && (task.exclusiveWorkspace ||
+    if (task.workspaceId && (task.claimId || task.exclusiveWorkspace ||
         (task.status !== "done" && task.status !== "failed" && task.writePaths.length))) ids.add(task.workspaceId);
   }
   for (const claim of board.fileClaims ?? []) ids.add(claim.workspaceId);
@@ -182,6 +189,14 @@ interface Entry {
   roleId: string;
   ownerAgentId: string | null;
   attempt: number;
+  claimId?: string;
+  slotAttempt?: number;
+}
+
+function sameHolder(left: Entry, right: Entry) {
+  return left.taskId === right.taskId && left.attempt === right.attempt
+    && left.claimId === right.claimId && left.slotAttempt === right.slotAttempt
+    && (!left.claimId || (left.ownerAgentId === right.ownerAgentId && left.roleId === right.roleId));
 }
 
 class Index extends Map<string, Entry[]> {
@@ -360,8 +375,9 @@ function findConflicts(
     // A Lead can delegate within its own checkout. Ordinary file reservations
     // still conflict, and this exemption never crosses a Root or an attempt.
     const delegated = (parent: Entry, child: Entry) => parent.exclusive && !child.exclusive &&
-      parent.taskId === child.inheritedFrom?.taskId && parent.attempt === child.inheritedFrom.attempt;
-    const own = earlier.find(held => (held.taskId !== item.taskId || held.attempt !== item.attempt) &&
+      parent.taskId === child.inheritedFrom?.taskId && parent.attempt === child.inheritedFrom.attempt &&
+      parent.claimId === child.inheritedFrom.claimId;
+    const own = earlier.find(held => !sameHolder(held, item) &&
       !delegated(held, item) && !delegated(item, held) && overlaps(held));
     earlier.push(item);
     if (own) {
@@ -374,7 +390,7 @@ function findConflicts(
       for (const [holder, entries] of index) {
         if (holder === root) continue;
         // v0.17 allowed different Roots to publish overlapping static reservations.
-        const other = entries.find(held => (!restoring || held.exclusive || item.exclusive ||
+        const other = entries.find(held => (!restoring || held.claimId || item.claimId || held.exclusive || item.exclusive ||
           held.source !== "static" || item.source !== "static") && overlaps(held));
         if (other) {
           conflicts.push(externalHolder(holder, other));
@@ -454,41 +470,50 @@ export class WorkspaceClaimCoordinator {
     if (snapshot.corrupted || !snapshot.rootCommanderId) throw new Error("INVALID_ROOT");
     const root = projectWorkspaceClaimRoot(snapshot);
     const result: Entry[] = [];
-    const tasks = new Map(root.board.tasks.map(task => [task.taskId, task]));
+    const tasks = new Map<string, ClaimTask>();
+    const seats = new Map<string, ClaimTask>();
+    for (const task of root.board.tasks) {
+      const previous = tasks.get(task.taskId);
+      if (previous && (!previous.claimId || !task.claimId)) throw new Error("INVALID_ROOT");
+      tasks.set(task.taskId, task);
+      if (!task.claimId) continue;
+      if (seats.has(task.claimId) || root.board.status === "completed") throw new Error("INVALID_CLAIM");
+      seats.set(task.claimId, task);
+    }
     const claims = root.board.fileClaims ?? [];
-    const perTask = new Map<string, number>();
+    const perHolder = new Map<ClaimTask, number>();
     const claimed = new Set<string>();
-    if (tasks.size !== root.board.tasks.length || claims.length > 512) throw new Error("INVALID_ROOT");
+    if (claims.length > MAX_SWARM_FILE_CLAIMS) throw new Error("INVALID_ROOT");
     const active = (task: ClaimTask) => task.status !== "done" && task.status !== "failed";
     const add = async (task: ClaimTask, workspaceId: string | undefined, raw: string, source: Entry["source"], exclusive = false) => {
       if (!workspaceId) throw new Error("UNVERIFIED_WORKSPACE");
       const location = locations.get(workspaceId);
       if (!location) throw new Error("UNLOCKED_WORKSPACE");
       const { path, pathType } = await checkedPath(location.directory, raw, source === "dynamic");
-      const { taskId, roleId, ownerAgentId, attempt } = task;
+      const { taskId, roleId, ownerAgentId, attempt, claimId, slotAttempt } = task;
       if (source === "dynamic") {
         const fold = this.ports.caseInsensitive ?? (process.platform === "darwin" || process.platform === "win32");
         const key = JSON.stringify([location.key, fold ? path.toLowerCase().normalize("NFC") : path]);
-        const count = (perTask.get(taskId) ?? 0) + 1;
-        if (claimed.has(key) || count > 64) throw new Error("INVALID_CLAIM");
-        perTask.set(taskId, count);
+        const count = (perHolder.get(task) ?? 0) + 1;
+        if (claimed.has(key) || count > MAX_SWARM_TASK_CLAIMS) throw new Error("INVALID_CLAIM");
+        perHolder.set(task, count);
         claimed.add(key);
       }
-      const parent = task.parentTaskId && task.isolation === "inherit" ? tasks.get(task.parentTaskId) : undefined;
-      const inheritedFrom = parent?.allowLeadSpawn && parent.workspaceId === workspaceId ? parent : undefined;
+      const inheritedFrom = task.parentTaskId && task.isolation === "inherit" ? root.board.tasks.find(parent =>
+        parent.taskId === task.parentTaskId && parent.allowLeadSpawn && parent.workspaceId === workspaceId) : undefined;
       result.push({ workspaceId, key: location.key, location, exclusive, inheritedFrom,
-        path, pathType, source, taskId, roleId, ownerAgentId, attempt });
+        path, pathType, source, taskId, roleId, ownerAgentId, attempt, claimId, slotAttempt });
     };
     for (const claim of claims) {
-      const task = tasks.get(claim.taskId);
-      if (!task || !["claimed", "in_progress", "blocked"].includes(task.status)
+      const task = claim.claimId ? seats.get(claim.claimId) : tasks.get(claim.taskId);
+      if (!task || !isSwarmLockActive(task.status)
           || !task.ownerAgentId || task.ownerAgentId !== claim.ownerAgentId
           || task.attempt !== claim.attempt || task.roleId !== claim.roleId || root.board.status === "completed"
           || (task.workspaceId && task.workspaceId !== claim.workspaceId)) throw new Error("INVALID_CLAIM");
       await add(task, claim.workspaceId, claim.path, "dynamic");
     }
     if (root.board.status !== "completed") {
-      for (const task of tasks.values()) {
+      for (const task of root.board.tasks) {
         if (task.exclusiveWorkspace && task.workspaceId) await add(task, task.workspaceId, "**", "static", true);
         if (!active(task)) continue;
         for (const path of task.writePaths) await add(task, task.workspaceId ?? root.workspaceId, path, "static");
@@ -497,7 +522,8 @@ export class WorkspaceClaimCoordinator {
     for (const tree of root.board.returnedWorktrees ?? []) {
       const task = tasks.get(tree.taskId);
       if (!task || !tree.workspaceId) throw new Error("UNVERIFIED_RETURNED_WORKTREE");
-      await add({ ...task, attempt: tree.attempt, ownerAgentId: tree.ownerAgentId }, tree.workspaceId, "**", "static", true);
+      await add({ ...task, attempt: tree.attempt, ownerAgentId: tree.ownerAgentId, claimId: undefined, slotAttempt: undefined },
+        tree.workspaceId, "**", "static", true);
     }
     return result;
   }
@@ -589,7 +615,7 @@ export class WorkspaceClaimCoordinator {
       const locations = new Map(held.map(entry => [entry.workspaceId, entry.location]));
       const entries = await this.entries(next, locations);
       if (!entries.every(entry => held.some(old => old.key === entry.key && old.path === entry.path &&
-        old.taskId === entry.taskId && old.attempt === entry.attempt && old.source === entry.source &&
+        sameHolder(old, entry) && old.source === entry.source &&
         old.exclusive === entry.exclusive))) return;
       claims.publish(rootCommanderId, digest, entries);
     }).catch(() => {
@@ -674,8 +700,14 @@ export class WorkspaceClaimCoordinator {
       return unavailable();
     }
     const locations = new Map<string, Location>();
+    const workspaceIds = new Set(scope.workspaceIds);
+    // A sibling may have acquired another seat since the caller read the
+    // board. Include that checkout before queuing the entire physical gate set.
+    for (const entry of index.get(rootCommanderId) ?? []) {
+      if (entry.claimId) workspaceIds.add(entry.workspaceId);
+    }
     try {
-      for (const id of new Set(scope.workspaceIds)) locations.set(id, await this.location(serverId, id));
+      for (const id of workspaceIds) locations.set(id, await this.location(serverId, id));
     } catch {
       return unavailable();
     }
@@ -684,7 +716,8 @@ export class WorkspaceClaimCoordinator {
     keys.add(JSON.stringify([serverId, rootCommanderId]));
     return this.locked<T | ClaimFailure | typeof retryAcquisition>([...keys].sort(), locations, async () => {
       if (claims.pending !== pending) return unavailable();
-      if (index.get(rootCommanderId)?.some(entry => !keys.has(entry.key))) return retryAcquisition;
+      if (index.get(rootCommanderId)?.some(entry => !keys.has(entry.key) ||
+          (entry.claimId && !locations.has(entry.workspaceId)))) return retryAcquisition;
       for (const entries of index.values()) {
         for (const entry of entries) {
           const current = locations.get(entry.workspaceId);
@@ -747,7 +780,7 @@ export class WorkspaceClaimCoordinator {
         const previous = index.get(rootCommanderId) ?? [];
         const reducing = entries.length < previous.length && entries.every(entry => previous.some(old =>
           entry.key === old.key && entry.exclusive === old.exclusive && entry.path === old.path && entry.source === old.source &&
-          entry.taskId === old.taskId && entry.attempt === old.attempt && entry.workspaceId === old.workspaceId));
+          sameHolder(entry, old) && entry.workspaceId === old.workspaceId));
         const conflicts = reducing ? [] : findConflicts(entries, index, rootCommanderId, this.ports.caseInsensitive);
         if (conflicts.length) return { ok: false, code: "FILE_CLAIM_CONFLICT", conflicts } as const;
         const nextDigest = retainedDigest(candidate);

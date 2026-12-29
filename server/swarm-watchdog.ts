@@ -36,9 +36,12 @@ interface RootState {
 }
 
 function alertSignature(summary: SwarmWatchdogSummary) {
-  const alerts = summary.warnings.map(({ id, kind, severity, taskId, agentId, dispatchId }) =>
-    JSON.stringify([id, kind, severity, taskId, agentId, dispatchId])).sort();
-  return JSON.stringify([summary.bottleneckReason, summary.warningCount, summary.errorCount, alerts]);
+  const alerts = summary.warnings.map(warning => {
+    const { id, kind, severity, taskId, agentId, dispatchId, claimId, workerId, workerEpoch, slotId } = warning;
+    return JSON.stringify([id, kind, severity, taskId, agentId, dispatchId, claimId, workerId, workerEpoch, slotId]);
+  }).sort();
+  const risks = summary.taskRisks?.filter(task => task.atRisk).map(task => task.taskId).sort();
+  return JSON.stringify([summary.bottleneckReason, summary.warningCount, summary.errorCount, alerts, risks]);
 }
 
 async function deliver(listener: Listener, event: SwarmWatchdogUpdateEvent) {
@@ -182,7 +185,7 @@ export class SwarmWatchdogScheduler {
 
   private publish(rootKey: string, root: RootState, summary: SwarmWatchdogSummary) {
     const last = root.lastUpdate;
-    if (!last && !summary.warnings.length && summary.bottleneckReason === "none") return;
+    if (!last && !summary.warnings.length && !summary.taskRisks?.some(task => task.atRisk) && summary.bottleneckReason === "none") return;
     const signature = alertSignature(summary);
     const atMs = this.now();
     const cooldownMs = this.options.cooldownMs ?? 60_000;

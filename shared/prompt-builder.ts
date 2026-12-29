@@ -7,7 +7,7 @@ import type { SubagentSyncPlan } from "./team-sync.ts";
 import { AUTO_PROVIDER, LABEL_KEYS, formatProviderModel, getMemberModelSpecs, type SessionMemberOverridesMap, type TeamMember, type TeamPreset } from "./settings.ts";
 import {
   DEFAULT_LEAD_MAX_HELPERS, DEFAULT_SWARM_DISPATCH_STYLE, hasVerifiedSwarmScope, isProviderIncludedInSwarm,
-  MAX_SWARM_PLAN_BATCH, resolveEffectiveMemberConcurrency, resolveSwarmTotalConcurrencyCap,
+  MAX_SWARM_PLAN_BATCH, resolveEffectiveMemberConcurrency, resolveSwarmPoolPolicy, resolveSwarmTotalConcurrencyCap,
   type ResolvedSwarmModeState, type SwarmDispatchStyle, type SwarmMaxDepth,
 } from "./swarm-mode.ts";
 
@@ -125,13 +125,14 @@ export function formatSwarmDispatchStyleGuidance(
   }
   const aggressive = swarm.dispatchStyle === "aggressive";
   const split = aggressive
-    ? "高扇出：按独立模块/文件/测试/多角度审查/多方案调研拆细，同类优先fanout。优先用满可用槽位，勿把多模块塞给单个idle。"
-    : "均衡：按独立模块/文件/测试/多角度审查并行扇出。同类批量用fanout，单项可复用匹配idle。";
+    ? "高扇出按独立模块、测试和审查角度拆细，同类优先fanout。优先用满可用槽位，勿把多模块塞给单人。"
+    : "均衡按独立范围拆分，同类批量用fanout，可复用匹配的空闲成员。";
   const lead = swarm.maxDepth === 2
-    ? `复杂大模块${aggressive ? "主动" : "按需"}设allowLeadSpawn=true，给二层拆分留槽。`
+    ? `复杂模块${aggressive ? "主动" : "按需"}设allowLeadSpawn=true，给二层留槽。`
     : "";
-  return split + `异构用tasks。按角色和总池余量分批，每批≤${MAX_SWARM_PLAN_BATCH}项。` +
-    lead + "复用限同提供方/模型/工作区的健康idle，每实例每批≤1项。";
+  const pool = swarm.poolEnabled === false ? "" : "按角色和总池余量用pool设工人数，空数组仅追加任务。";
+  return split + `异构用tasks，每批≤${MAX_SWARM_PLAN_BATCH}项。` + pool + lead +
+    "复用限同提供方/模型/工作区的健康idle。冲突排队，需并行写用worktree。";
 }
 
 export function formatSwarmModeInstructions(
@@ -205,12 +206,12 @@ export function formatSwarmModeInstructions(
 export function formatSwarmCollabGuidance(swarm: ResolvedSwarmModeState): string {
   if (!swarm.active) return "";
   const dispatch = swarm.enforceSwarmDispatchEnabled
-    ? "新建一律用team_swarm_plan原子预留(禁直接create_agent)，直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board协同。"
-    : "并行优先用team_swarm_plan原子预留。服务端直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board同步任务/契约/定向推送，免回执。";
+    ? "新建一律用team_swarm_plan原子预留(禁直接create_agent)，"
+    : "并行优先用team_swarm_plan原子预留。服务端";
   const depth = swarm.maxDepth === 2
     ? `开启allowLeadSpawn后Lead直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，两级共享Root总池。`
     : "仅指挥直属派发，禁Lead再派发。";
-  return dispatch + depth;
+  return dispatch + "直派后勿重复创建或订阅，仅按非空dispatches手动执行。team_swarm_board查阻塞和证据。" + depth;
 }
 
 export function buildCommanderPrompt({
@@ -231,6 +232,7 @@ export function buildCommanderPrompt({
 }): string {
   const labels = { [LABEL_KEYS.role]: "<roleId>", [LABEL_KEYS.preset]: "<presetId>" };
   const manualOnly = swarmMode?.active && swarmMode.enforceSwarmDispatchEnabled;
+  const pool = swarmMode?.active ? resolveSwarmPoolPolicy(swarmMode.configured) : undefined;
   const lines = [
     "## 指挥 Commander",
     [`${preset.name}（${preset.id}）`, cwd && `目录\`${cwd}\``, workspaceId && `工作区\`${workspaceId}\``].filter(Boolean).join(" "),
@@ -339,16 +341,21 @@ export function buildCommanderPrompt({
     "### 调度与协作",
     '1. 宿主MCP Paseo懒加载`call_mcp_tool(ServerName="paseo",…)`，勿臆造`mcp_paseo_*`。' +
       (manualOnly ? "原生create_agent示例仅供手动dispatches参数核对" : "原生create_agent/send_agent_prompt保留Subagents轨道与唤醒"),
-    "2. 按注入名册，勿查list_profiles。派发/复用前查`team_get_roster` 核对容量与同步计划。同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤上限。超额等回调，忙时禁派无关任务",
+    "2. 按注入名册，勿查list_profiles。派发/复用前查`team_get_roster` 核对容量与同步计划。" +
+      (swarmMode?.active
+        ? "按权威余量控制并发。容量不足时任务排队，忙时禁派无关任务。"
+        : "同角色跨模型/worktree运行中（含initializing）+本轮复用+新建≤上限。超额等回调，忙时禁派无关任务"),
     "3. " + (swarmMode?.active
       ? formatSwarmDispatchStyleGuidance(swarmMode, resolvedMembers, swarmCapacityKnown)
       : "优先复用同提供方/模型/工作区idle，每批各≤1项。") +
       'in-sync优先，update-in-place先同步设置。换任务改名update_agent(agentId, name: "[<roleId>] 新任务简述")，同任务追问/返工保留原标题。replace-provider按需新建交接摘要，接管后归档旧会话，勿克隆。用户选权限模式。同模型并行用主模型。' +
-      (swarmMode?.active ? "仅无预留且无待唤醒的" : "") +
-      "idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree",
+      (swarmMode?.active
+        ? (pool?.poolEnabled ? "常驻工人由池调度和回收。" : "") + "池外仅无预留且无待唤醒的idle不占槽。"
+        : "idle不占槽，每角色仅留最新1个健康idle。多余/已合入worktree/closed用archive_agent。") +
+      "禁归档运行中、下级指挥、持桌面锁/排队或未合入worktree",
     "4. 只读共享并行。共享写须文件白名单互斥且构建/依赖/提交无冲突，禁子并发git commit或装依赖。" +
       (swarmMode?.active
-        ? "文件、测试锁或方案冲突先在计划选worktree，仅手动项按返回参数创建，基线baseBranch，新分支传branchName勿传branch。指挥审查合入。"
+        ? "并行写有冲突先在计划选worktree，仅手动项按返回参数创建，基线baseBranch，新分支传branchName勿传branch。指挥审查合入。"
         : `冲突含测试锁/方案竞争，${worktreeIsolation}，基线baseBranch。指挥审查合入。`),
     swarmMode?.active
       ? "5. 同批派发后结束本轮等回调。原生挂接默认订阅，禁重复订阅、反向订阅和轮询。忙时勿连发steer，目标作废或止损用interrupt。"
@@ -360,6 +367,14 @@ export function buildCommanderPrompt({
   );
 
   if (swarmMode?.active) {
+    if (pool?.poolEnabled) {
+      const participants = pool.maxParticipants === 2 ? "2" : `2–${pool.maxParticipants}`;
+      lines.push(
+        "8. team_swarm_plan用tasks或fanout入池，pool按角色设工人数。任务入队后工人自动续领。" +
+        `多人协作设claimMode=collaborative，限${participants}人，只读共享或各用独立worktree。` +
+        "按settlement选all全员提交、quorum达标或review人工验收。",
+      );
+    }
     lines.push(
       swarmHeading, formatSwarmModeInstructions(swarmMode, resolvedMembers, "commander"),
       formatSwarmCollabGuidance(swarmMode),
@@ -421,26 +436,31 @@ export function buildSubagentRolePrompt({
     ...((desktopQA?.enabled ?? enableFreefallMcp)
       ? desktopRoleInstructions(member.roleId, hostPlatform, desktopQA ?? DEFAULT_DESKTOP_QA_SETTINGS) : []),
     "### 执行与回报",
-    "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
-    "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
+  ];
+  if (!swarmContext?.active) {
+    lines.push(
+      "- 遵守接口契约和文件边界，扩大范围前向指挥说明依赖与影响。",
+      "- 自测或只读验证，记录命令与结果。汇报完成事项、涉及文件、验证结果和待协调项。",
+      "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
+      "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。",
+    );
+    return lines.join("\n");
+  }
+  lines.push(
+    "- 遵守契约和认领范围，动态写先claim_files，共同任务各交证据。",
+    "- 按授权用post_tasks，越界提议，空闲时claim_next。",
     canSpawnHelpers
       ? (dispatchStyle === "aggressive" ? "- 认领后按余量主动拆细，优先fanout，" : "- 认领后按余量拆分独立项，") +
         `直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，仅按非空dispatches手动执行。先结束本轮等回调，收齐后再汇总并提交父任务，免回执。`
-      : swarmContext?.active
-        ? "- 完成后输出最终汇报并结束本轮，免回执。"
-        : "- 完成后输出最终汇报并结束本轮，由 Paseo 通知已订阅的指挥，无需另发回执。",
-    swarmContext?.active
-      ? "- 定向推送免回执，勿反向订阅。需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。"
-      : "- 仅进度、阻塞、询问可用 send_agent_prompt 联系指挥，不反向订阅。阶段汇报后同轮禁接长任务，需决策或可能改向先结束本轮。无新任务的确认或收尾不回复。",
-  ];
-  if (swarmContext?.active) {
-    if (canSpawnHelpers) {
-      lines.push("- team_swarm_board同步任务/契约。用team_swarm_plan，直派勿重复创建或订阅。");
-    } else if (swarmContext.roleKind === "helper") {
-      lines.push("- team_swarm_board 更新所领任务，向父 Lead 汇报，严禁再派发子智能体。");
-    } else {
-      lines.push("- 用 team_swarm_board 同步进度、契约和阻塞，不自行派发子智能体。");
-    }
+      : "- 验证后汇报完成事项、文件、命令与结果及待协调项。定向推送免回执。",
+    "- done附evidence及next=true，有新单续做，无单或待决策结束本轮，勿反向订阅。",
+  );
+  if (canSpawnHelpers) {
+    lines.push("- team_swarm_board同步任务/契约。用team_swarm_plan，直派勿重复创建或订阅。");
+  } else if (swarmContext.roleKind === "helper") {
+    lines.push("- team_swarm_board 更新所领任务，向父 Lead 汇报，严禁再派发子智能体。");
+  } else {
+    lines.push("- 用 team_swarm_board 同步进度、契约和阻塞，不自行派发子智能体。");
   }
   return lines.join("\n");
 }

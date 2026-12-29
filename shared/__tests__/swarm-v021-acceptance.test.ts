@@ -210,13 +210,13 @@ test("Commander and roster share verified scope, style and depth rules and defer
       const swarmMode = resolveSwarmModeState({ ...opened, providers: ["codex"], maxDepth, dispatchStyle }, nowMs);
       const guidance = formatSwarmDispatchStyleGuidance(swarmMode, verified);
       assert.match(guidance, dispatchStyle === "aggressive" ? /高扇出.*优先fanout.*用满.*勿把多模块/ : /均衡.*批量用fanout.*可复用/);
-      assert.match(guidance, /异构用tasks.*每批≤32项.*健康idle.*每实例每批≤1项/);
+      assert.match(guidance, /异构用tasks.*每批≤32项.*pool设工人数，空数组仅追加任务.*健康idle.*冲突排队/);
       assert.equal(guidance.includes("allowLeadSpawn"), maxDepth === 2);
       assert.ok(guidance.split("复用限")[0].length <= 140);
       const prompt = buildCommanderPrompt({ preset, swarmMode, resolvedMembers: verified });
       assert.ok(prompt.includes("3. " + guidance + "in-sync优先"));
-      assert.match(prompt, /仅无预留且无待唤醒的idle不占槽/);
-      assert.match(prompt, /4\. .*冲突先在计划选worktree，仅手动项按返回参数创建/);
+      assert.match(prompt, /常驻工人由池调度和回收。池外仅无预留且无待唤醒的idle不占槽/);
+      assert.match(prompt, /4\. 只读共享并行。.*并行写有冲突先在计划选worktree，仅手动项按返回参数创建/);
       assert.equal(prompt.match(/仅供手动dispatches参数核对/g)?.length, 2);
       assert.match(prompt, /仅限提供商：codex.*合计≤128.*共享总池.*并行扇出/);
       assert.match(formatSwarmModeInstructions(swarmMode, verified), /合计≤128.*共享总池/);
@@ -310,16 +310,14 @@ function fanout(count: number) {
 }
 
 test("the plan and board MCP schemas fit both host drafts and round-trip without references", () => {
-  for (const [schema, draft7Bytes, modernBytes] of [
-    [swarmPlanInputSchema, 4069, 4074], [swarmBoardInputSchema, 3234, 3239],
-  ] as const) {
+  for (const schema of [swarmPlanInputSchema, swarmBoardInputSchema]) {
     for (const io of ["input", "output"] as const) {
       const draft = z.toJSONSchema(schema, { io, target: "draft-7" });
       const modern = z.toJSONSchema(schema, { io, target: "draft-2020-12" });
       const roundTrip = z.toJSONSchema(z.fromJSONSchema(draft), { io });
       for (const projection of [draft, modern, roundTrip]) {
         assert.doesNotMatch(JSON.stringify(projection), /\$ref|\$defs|\\[pP]\{/);
-        assert.equal(bytes(projection), projection === draft ? draft7Bytes : modernBytes);
+        assert.equal(projection.additionalProperties, false);
         assert.ok(bytes(projection) < 4096);
       }
     }

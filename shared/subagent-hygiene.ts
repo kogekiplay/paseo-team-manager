@@ -1,3 +1,5 @@
+import type { PoolWorkerState } from "./swarm-worker-pool.ts";
+
 export const DEFAULT_WARM_IDLE_PER_ROLE = 1;
 export const CLOSED_ARCHIVE_GRACE_MS = 5 * 60 * 1000;
 
@@ -17,6 +19,11 @@ export interface SubagentHygieneCandidate {
   swarmRoleKind?: "commander" | "lead" | "worker" | "helper";
   hasActiveSwarmTask?: boolean;
   hasPendingSwarmReservation?: boolean;
+  isSwarmPoolWorker?: boolean;
+  swarmWorkerState?: PoolWorkerState;
+  hasActiveSwarmClaim?: boolean;
+  swarmPoolRetireRequested?: boolean;
+  swarmPoolKeepIdle?: boolean;
   hasUnmergedWorktree?: boolean;
 }
 
@@ -58,8 +65,11 @@ export function selectSubagentsToArchive({
   for (const agent of agents) {
     const { agentId, status, workspaceId } = agent;
     if (agent.archivedAt || agent.background) continue;
+    // Desired pool workers have their own slots outside the ordinary per-role warm limit.
+    const keepPoolIdle = status === "idle" && agent.isSwarmPoolWorker && agent.swarmWorkerState === "idle"
+      && agent.swarmPoolKeepIdle && !agent.swarmPoolRetireRequested;
     const protectedFromArchive = agent.protectedFromParentArchive || agent.hasLiveChildren
-      || agent.hasActiveSwarmTask || agent.hasPendingSwarmReservation;
+      || agent.hasActiveSwarmTask || agent.hasPendingSwarmReservation || agent.hasActiveSwarmClaim || keepPoolIdle;
     if (protectedFromArchive) skippedProtectedIds.push(agentId);
     if (agent.hasUnmergedWorktree) skippedWorktreeIds.push(agentId);
     if (protectedFromArchive || agent.hasUnmergedWorktree) continue;

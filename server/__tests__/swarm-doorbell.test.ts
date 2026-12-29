@@ -132,7 +132,8 @@ function fixture(size = 2) {
     return seq;
   }
   const bell = new SwarmDoorbell(deps);
-  return { bell, deps, root, members, key, cursor, host, advance, timers, sent, events, capacity, intent, append };
+  return { bell, deps, root, members, key, cursor, host, advance, timers, sent, events, capacity, intent, append,
+    locked: () => locked };
 }
 
 test("a Root Stall can address itself while ordinary self-mentions stay suppressed", async t => {
@@ -341,6 +342,12 @@ test("host activity and held queues always defer, including during a turn.after 
 test("same-recipient calls serialize outside the Root lock, a concurrent read and newer intent survive settlement", async () => {
   const f = fixture();
   const first = f.intent();
+  const withdrawn: string[] = [];
+  f.deps.withdrawAgentMessage = async (agentId, id) => {
+    assert.equal(f.locked(), false);
+    withdrawn.push(agentId + "/" + id);
+    return { withdrawn: true };
+  };
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const send = f.deps.sendAgentMessage;
@@ -357,12 +364,77 @@ test("same-recipient calls serialize outside the Root lock, a concurrent read an
   assert.equal(f.cursor().inFlightThroughSeq, first);
   release();
   await Promise.all([start, duplicate]);
+  assert.deepEqual(withdrawn, ["w1/" + f.sent[0].messageId]);
   assert.equal(f.cursor().lastReadSeq, first);
   assert.equal(f.cursor().lastNudgedSeq, first);
   assert.equal(f.root.pendingNotifications?.[0].throughSeq, newer);
   await f.advance(limits.minRecipientIntervalMs);
   assert.equal(f.sent.length, 2);
   assert.equal(f.cursor().lastNudgedSeq, newer);
+});
+
+test("a partial read retains a merged peer wake until the last event is covered", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const ids: string[] = [];
+  f.deps.withdrawAgentMessage = async (_, id) => {
+    assert.equal(f.locked(), false);
+    ids.push(id);
+    return { withdrawn: false, reason: "not_found" };
+  };
+  const first = f.intent();
+  const last = f.intent();
+  await f.bell.flush("root", "w1");
+  await f.bell.onBoardRead("root", "w1", first);
+  assert.deepEqual(ids, []);
+  await f.bell.onBoardRead("root", "w1", last);
+  await f.bell.withdrawStaleQueuedMessages("root");
+  assert.deepEqual(ids, [f.sent[0].messageId]);
+});
+
+for (const change of ["done", "failed", "cancel_task", "reassign_task", "draining", "completed", "dispose"] as const) {
+  test("queued peer wakes retire on " + change + " outside the Root lock", async () => {
+    const f = fixture();
+    const ids: string[] = [];
+    f.deps.withdrawAgentMessage = async (_, id) => {
+      assert.equal(f.locked(), false);
+      ids.push(id);
+      return true;
+    };
+    f.intent();
+    await f.bell.flush("root", "w1");
+    const task = f.root.board.tasks[0];
+    assert.deepEqual(ids, []);
+    if (change === "dispose") await f.bell.dispose();
+    else if (change === "draining" || change === "completed") {
+      f.root.board.status = change;
+      f.deps.readRootState = () => f.root;
+      await f.bell.settleDraining("root");
+    } else {
+      if (change === "cancel_task") task.cancelRequested = true;
+      else if (change === "reassign_task") task.attempt++;
+      else task.status = change;
+      await f.bell.withdrawStaleQueuedMessages("root");
+    }
+    await f.bell.dispose();
+    assert.deepEqual(ids, [f.sent[0].messageId]);
+  });
+}
+
+test("a failed withdrawal retries the same host ID, even with concurrent settlement", async t => {
+  const f = fixture();
+  t.after(() => f.bell.dispose());
+  const ids: string[] = [];
+  f.deps.withdrawAgentMessage = async (_, id) => {
+    ids.push(id);
+    if (ids.length === 1) throw new Error("temporary host failure");
+  };
+  f.intent();
+  await f.bell.flush("root", "w1");
+  await f.bell.onTaskSettled("root", "T0", 1);
+  await f.advance(limits.retryBackoffMs[0]);
+  await f.bell.withdrawStaleQueuedMessages("root");
+  assert.deepEqual(ids, [f.sent[0].messageId, f.sent[0].messageId]);
 });
 
 test("retryable errors roll back, keep unread work and retry with a stable ID", async () => {

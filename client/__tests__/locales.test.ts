@@ -1223,7 +1223,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
   });
 
-  it("interpolates all 93 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+  it("interpolates all 147 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
     const swarmEnRaw = JSON.parse(
       fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
     ) as Record<string, unknown>;
@@ -1357,6 +1357,60 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "graph.badgeOverflowSummary": { count: 14 },
       "graph.detailIncomingLabel": { count: 6 },
       "graph.detailOutgoingLabel": { count: 9 },
+      "board.participantsTitle": { count: 3 },
+      "board.seatLabel": { seat: 2 },
+      "board.workerPostedBy": { worker: "backend-2" },
+      "board.claimEvent.claimed": { worker: "backend-2", taskId: "T-12" },
+      "board.claimEvent.in_progress": { worker: "backend-2", taskId: "T-12" },
+      "board.claimEvent.blocked": { worker: "backend-2", taskId: "T-12" },
+      "board.claimEvent.submitted": { worker: "backend-2", taskId: "T-12" },
+      "board.claimEvent.failed": { worker: "backend-2", taskId: "T-12" },
+      "board.claimEvent.revoked": { worker: "backend-2", taskId: "T-12" },
+      "board.claimHandoff": { worker: "backend-2", fromTaskId: "T-12", toTaskId: "T-18" },
+      "board.fileClaimRef": { claimId: "claim-7" },
+      "board.fileClaimHeldBy": { worker: "backend-2" },
+      "board.settle.selected": { selected: 2, quorum: 3 },
+      "board.settle.lateTitle": { count: 3 },
+      "members.workerPool.headcount": { actual: 4, target: 6 },
+      "members.workerPool.target": { count: 3 },
+      "members.workerPool.working": { count: 3 },
+      "members.workerPool.idle": { count: 3 },
+      "members.workerPool.starting": { count: 3 },
+      "members.workerPool.blocked": { count: 3 },
+      "members.workerPool.paused": { count: 3 },
+      "members.workerPool.retiring": { count: 3 },
+      "members.workerPool.completed": { count: 3 },
+      "members.workerPool.currentTask": { taskId: "T-12" },
+      "members.workerPool.idleFor": { duration: "3m" },
+      "members.workerPool.lastActive": { time: "09:41" },
+      "members.workerPool.pauseReason": { reason: "access denied" },
+      "members.scale.increaseA11y": { role: "frontend" },
+      "members.scale.decreaseA11y": { role: "frontend" },
+      "members.scale.change": { role: "frontend", from: 2, to: 5 },
+      "members.scale.upNotice": { count: 3 },
+      "members.scale.downNotice": { count: 3 },
+      "overview.queue.ready": { count: 3 },
+      "overview.queue.waitingDependency": { count: 3 },
+      "overview.queue.waitingResource": { count: 3 },
+      "overview.queue.waitingRoleCapacity": { count: 3 },
+      "overview.queue.waitingApproval": { count: 3 },
+      "overview.queue.pendingProposals": { count: 3 },
+      "overview.priorityBadge": { priority: 7 },
+      "overview.participantCount": { count: 3, max: 8 },
+      "overview.submittedProgress": { submitted: 2, total: 5 },
+      "overview.quorumProgress": { submitted: 2, quorum: 3 },
+      "overview.progressA11y": { submitted: 2, total: 5, quorum: 3 },
+      "graph.coParticipationEdge": { count: 3 },
+      "graph.detailSharedTasksLabel": { count: 3 },
+      "pool.rejectedReason": { reason: "access denied" },
+      "pool.requestFailed": { error: "timeout" },
+      "pool.confirm.cancelTask": { taskId: "T-12" },
+      "pool.enqueueForm.batchLimitHint": { max: 8 },
+      "pool.enqueueForm.addedToast": { count: 3 },
+      "pool.approval.title": { count: 3 },
+      "pool.approval.proposedBy": { worker: "backend-2" },
+      "pool.approval.sourceTask": { taskId: "T-12" },
+      "pool.error.unknown": { code: "HOST_OFFLINE" },
     };
 
     try {
@@ -1365,13 +1419,13 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
       assert.equal(
         interpolatedKeys.length,
-        93,
-        "Expected all 93 interpolated swarm locale keys to be covered",
+        147,
+        "Expected all 147 interpolated swarm locale keys to be covered",
       );
       assert.deepEqual(
         Object.keys(explicitParamsByKey).sort(),
         interpolatedKeys.map(([key]) => key).sort(),
-        "Explicit swarm interpolation test table must match all 93 interpolated keys exactly",
+        "Explicit swarm interpolation test table must match all 147 interpolated keys exactly",
       );
 
       for (const locale of ["en", "zh-CN"] as const) {
@@ -2596,5 +2650,162 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
     assert.match(enLines[61] ?? "", /0\.22\.3/);
     assert.match(zhLines[61] ?? "", /0\.22\.3/);
+  });
+
+  it("v0.22.0 W4F: covers every pool enum, dashboard surface, and proposal fallback hint in both locales", async () => {
+    const { SWARM_EVENT_KINDS } = await import("../../shared/swarm-events.ts");
+    const { PoolWorkerStateSchema } = await import("../../shared/swarm-worker-pool.ts");
+    const { SwarmBoardErrorCodeSchema, SwarmClaimStatusSchema, SwarmTaskSchema } = await import(
+      "../../shared/swarm-board.ts"
+    );
+    const { SwarmTaskClaimModeSchema, SwarmTaskSettlementSchema } = await import(
+      "../../shared/swarm-mode.ts"
+    );
+    const {
+      SwarmPendingReasonSchema,
+      SwarmPoolQueueSummarySchema,
+      swarmPoolDecideInputSchema,
+      swarmPoolMutateInputSchema,
+      swarmPoolMutateOutputSchema,
+    } = await import("../../shared/contracts.ts");
+    const swarmEn = flattenResource(
+      JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8")),
+    );
+    const swarmZh = flattenResource(
+      JSON.parse(fs.readFileSync(path.join(LOCALES_DIR, "swarm.zh-CN.json"), "utf8")),
+    );
+    const bundles = [
+      ["swarm.en.json", swarmEn],
+      ["swarm.zh-CN.json", swarmZh],
+    ] as const;
+
+    // The UI looks these labels up by raw contract value, so each group must match its schema
+    // exactly. Adding an enum member without copy, or leaving a stale label, fails here.
+    const enumGroups: ReadonlyArray<readonly [string, readonly string[]]> = [
+      ["events.kind", SWARM_EVENT_KINDS],
+      // A worker_changed event reports "removed" once the worker leaves the pool.
+      ["pool.workerState", [...PoolWorkerStateSchema.options, "removed"]],
+      ["pool.participantStatus", SwarmClaimStatusSchema.options],
+      ["board.claimEvent", SwarmClaimStatusSchema.options],
+      ["pool.pendingReason", SwarmPendingReasonSchema.options],
+      ["pool.pendingReasonHint", SwarmPendingReasonSchema.options],
+      ["pool.approvalState", SwarmTaskSchema.shape.approvalState.unwrap().options],
+      ["pool.claimMode", SwarmTaskClaimModeSchema.options],
+      ["pool.settlement", SwarmTaskSettlementSchema.options],
+      [
+        "pool.action",
+        [
+          ...swarmPoolMutateInputSchema.shape.action.options,
+          ...swarmPoolDecideInputSchema.shape.decision.options,
+        ],
+      ],
+      ["pool.result", swarmPoolMutateOutputSchema.shape.mode.options],
+      ["overview.queue", Object.keys(SwarmPoolQueueSummarySchema.shape)],
+    ];
+    for (const [prefix, values] of enumGroups) {
+      const expectedKeys = values.map((value) => `${prefix}.${value}`).sort();
+      for (const [bundleName, bundle] of bundles) {
+        const actualKeys = [...bundle.keys()].filter((key) => key.startsWith(`${prefix}.`));
+        assert.deepEqual(
+          actualKeys.sort(),
+          expectedKeys,
+          `${bundleName} "${prefix}" must match its contract values`,
+        );
+        const labels = actualKeys.map((key) => bundle.get(key));
+        assert.equal(
+          new Set(labels).size,
+          labels.length,
+          `${bundleName} "${prefix}" labels must stay distinguishable: ${labels.join(", ")}`,
+        );
+      }
+    }
+
+    // Failure copy is keyed by server code. A misspelled code would never be displayed.
+    const failureCodes = new Set<string>([
+      ...SwarmBoardErrorCodeSchema.options,
+      "INVALID_REQUEST",
+      "unknown",
+    ]);
+    const errorKeys = [...swarmEn.keys()].filter((key) => key.startsWith("pool.error."));
+    assert.ok(errorKeys.includes("pool.error.unknown"), "Unlisted codes need a fallback");
+    for (const key of errorKeys) {
+      assert.ok(
+        failureCodes.has(key.slice("pool.error.".length)),
+        `"${key}" is not a code the server can return`,
+      );
+    }
+
+    const v022Keys: ReadonlyArray<readonly [string, string, string]> = [
+      // Overview: task pool, claim readiness, approvals and collaborative progress
+      ["overview.taskPoolTitle", "Task Pool", "任务池"],
+      ["pool.pendingReason.ready", "Ready to claim", "可领取"],
+      ["pool.pendingReason.waiting_dependency", "Waiting on dependencies", "等待依赖"],
+      ["pool.pendingReason.waiting_resource", "Waiting for file lock", "等待写锁"],
+      ["pool.pendingReason.waiting_role_capacity", "Role at capacity", "角色不足"],
+      ["pool.pendingReason.waiting_approval", "Awaiting approval", "待审批"],
+      ["overview.queue.pendingProposals", "Pending proposals {{count}}", "待审批提议 {{count}}"],
+      ["pool.action.enqueue", "Add tasks", "追加任务"],
+      ["pool.action.scale_pool", "Adjust workers", "调整工人"],
+      ["pool.action.approve_task", "Approve", "通过"],
+      ["pool.action.reject_task", "Reject", "驳回"],
+      [
+        "overview.quorumProgress",
+        "Submitted {{submitted}} · Quorum {{quorum}}",
+        "已提交 {{submitted}} · 法定人数 {{quorum}}",
+      ],
+      // Members: worker pool counts, history and resizing
+      ["members.workerPool.title", "Worker Pool", "工人池"],
+      ["members.workerPool.target", "Target {{count}}", "目标 {{count}}"],
+      ["members.workerPool.working", "Working {{count}}", "工作中 {{count}}"],
+      ["members.workerPool.idle", "Idle {{count}}", "空闲 {{count}}"],
+      ["members.workerPool.starting", "Starting {{count}}", "启动中 {{count}}"],
+      ["members.workerPool.blocked", "Blocked {{count}}", "阻塞 {{count}}"],
+      ["members.workerPool.paused", "Paused {{count}}", "暂停 {{count}}"],
+      ["members.workerPool.retiring", "Retiring {{count}}", "退役中 {{count}}"],
+      ["members.workerPool.completed", "Completed {{count}}", "已完成 {{count}} 单"],
+      ["members.workerPool.currentTask", "Current task {{taskId}}", "当前任务 {{taskId}}"],
+      ["members.workerPool.historyTitle", "History", "历史记录"],
+      ["members.scale.confirmAction", "Apply", "确认调整"],
+      ["members.scale.appliedToast", "Worker targets updated.", "工人目标已更新。"],
+      // Board: participants, worker posts, handoffs, single-seat returns, settlement and file claims
+      ["board.filterParticipantLabel", "Participant", "参与者"],
+      ["board.workerPostedBadge", "Posted by worker", "工人投递"],
+      [
+        "board.claimHandoff",
+        "{{worker}} finished {{fromTaskId}} and picked up {{toTaskId}}",
+        "{{worker}} 完成 {{fromTaskId}}，接手 {{toTaskId}}",
+      ],
+      ["board.sendBack.seatAction", "Send back this seat", "退回此席位"],
+      ["board.settle.title", "Settle Results", "汇聚结算"],
+      ["board.fileClaimRef", "Claim {{claimId}}", "认领 {{claimId}}"],
+      [
+        "pool.notice.draining",
+        "This run is wrapping up. Tasks and workers can no longer be changed.",
+        "本轮正在收尾，不能再调整任务和工人。",
+      ],
+      // Graph: relationship filters
+      ["graph.relation.parent", "Reporting lines", "父子关系"],
+      ["graph.relation.message", "Messages", "消息互动"],
+      ["graph.relation.coParticipation", "Shared tasks", "共同参与"],
+      // RPC outcome and older hosts that can only propose changes
+      ["pool.result.applied", "Applied", "已生效"],
+      ["pool.result.proposed", "Sent to the commander for approval", "已转为提议，待指挥审批"],
+      ["pool.result.rejected", "Request rejected", "操作被拒绝"],
+      [
+        "pool.notice.legacyHost",
+        "This host version can't apply pool changes directly. They go to the commander as proposals.",
+        "当前宿主版本较旧，改动不会直接生效，将作为提议交由指挥审批。",
+      ],
+    ];
+    for (const [key, expectedEn, expectedZh] of v022Keys) {
+      assert.equal(swarmEn.get(key), expectedEn, `swarm.en.json mismatch for ${key}`);
+      assert.equal(swarmZh.get(key), expectedZh, `swarm.zh-CN.json mismatch for ${key}`);
+    }
+
+    // Rejecting or cancelling also fails dependent tasks, so the confirmation has to say so.
+    for (const key of ["pool.confirm.cancelTask", "pool.confirm.rejectTask"]) {
+      assert.match(swarmEn.get(key) ?? "", /depend on it will fail too/);
+      assert.match(swarmZh.get(key) ?? "", /依赖它的任务也会失败/);
+    }
   });
 });

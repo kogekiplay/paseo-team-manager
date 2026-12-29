@@ -21,6 +21,8 @@ import {
   type SwarmChangesOutput,
   type SwarmEvent,
   type SwarmEventsOutput,
+  type SwarmPoolProjection,
+  type SwarmPoolProjectionVersion,
   type SwarmRoleKind,
   type SwarmUpdatesEvent,
   type WorkspaceSwarmBoardSummary,
@@ -63,6 +65,7 @@ import {
 } from "./swarm-task-model.ts";
 import {
   buildPeerWakeDisplayModel,
+  buildSwarmPoolMetrics,
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
@@ -1742,6 +1745,10 @@ export interface SwarmPanelSectionProps {
   readonly maxDepth: SwarmMaxDepth;
   readonly agents: readonly WorkspaceTeamAgent[];
   readonly board: WorkspaceSwarmBoardSummary | null | undefined;
+  /** The run's worker pool. Without it, the card stays as in v0.21. */
+  readonly pool?: SwarmPoolProjection | null;
+  /** Set if the host supports it. Older hosts reject a detail request that carries it. */
+  readonly poolProjectionVersion?: SwarmPoolProjectionVersion | null;
   readonly boardVersionToken?: number;
   readonly panelVisible?: Bool;
   readonly authoritativeCapacityView: SwarmAuthoritativeCapacityView | null;
@@ -1773,6 +1780,8 @@ export function SwarmPanelSection({
   maxDepth,
   agents,
   board,
+  pool,
+  poolProjectionVersion = null,
   boardVersionToken = 0,
   panelVisible = true,
   authoritativeCapacityView,
@@ -1944,13 +1953,26 @@ export function SwarmPanelSection({
     if (currentDetailScopeKeyRef.current !== detailScopeKey) {
       return Promise.resolve(false);
     }
-    return loader.load(detailScopeKey, () =>
-      fetchSwarmBoardDetail({
-        workspaceId,
-        rootCommanderId: trimmedRoot,
-      }),
-    );
-  }, [detailScopeKey, fetchSwarmBoardDetail, rootCommanderId, workspaceId]);
+    return loader.load(detailScopeKey, async () => {
+      const request = { workspaceId, rootCommanderId: trimmedRoot };
+      if (poolProjectionVersion !== null) {
+        const detail = await fetchSwarmBoardDetail({
+          ...request,
+          poolProjectionVersion,
+        });
+        // The host leaves a corrupt run out of the pool projection. Then ask for
+        // the plain board, so that the card can still warn about the run.
+        if (detail.board) return detail;
+      }
+      return fetchSwarmBoardDetail(request);
+    });
+  }, [
+    detailScopeKey,
+    fetchSwarmBoardDetail,
+    poolProjectionVersion,
+    rootCommanderId,
+    workspaceId,
+  ]);
 
   const handleManualRefresh = useCallback(async () => {
     const capturedScopeKey = detailScopeKey;
@@ -2024,6 +2046,8 @@ export function SwarmPanelSection({
   // Single source of truth: always render parent-provided unified authoritativeCapacityView
   // directly (zero secondary capacity derivation inside SwarmPanelSection).
   const authoritativeCapacity = authoritativeCapacityView;
+
+  const poolMetrics = buildSwarmPoolMetrics(effectiveBoard, pool);
 
   const watchdogBanner = useMemo(
     () => deriveSwarmWatchdogBanner(effectiveBoard?.watchdog),
@@ -2616,6 +2640,12 @@ export function SwarmPanelSection({
           fontSize: 11,
           fontWeight: "600",
         },
+        poolPill: {
+          maxWidth: "100%",
+        },
+        poolPillText: {
+          flexShrink: 1,
+        },
         watchdogBox: {
           backgroundColor: theme.colors.surface2,
           borderWidth: 1,
@@ -2905,6 +2935,57 @@ export function SwarmPanelSection({
                 {t("panel.swarm.authoritativeCapacityOversubscribedBadge", {
                   over: authoritativeCapacity.overSubscribedBy,
                 })}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* Worker Pool & Task Pool Summary */}
+      {poolMetrics ? (
+        <View style={styles.pillRow} testID="swarm-panel-pool">
+          <View
+            style={[styles.pill, styles.poolPill]}
+            testID="swarm-panel-worker-pool"
+          >
+            <Text style={[styles.pillTextMuted, styles.poolPillText]}>
+              {[
+                ts("members.workerPool.title"),
+                ts("members.workerPool.working", {
+                  count: poolMetrics.workingWorkers,
+                }),
+                ts("members.workerPool.idle", {
+                  count: poolMetrics.idleWorkers,
+                }),
+                ts("members.workerPool.target", {
+                  count: poolMetrics.desiredWorkers,
+                }),
+              ].join(" · ")}
+            </Text>
+          </View>
+          {/* Task counts come from the board, which can still be loading. */}
+          {effectiveBoard ? (
+            <View
+              style={[
+                styles.pill,
+                styles.poolPill,
+                poolMetrics.blockedTasks > 0 ? styles.pillWarning : null,
+              ]}
+              testID="swarm-panel-task-pool"
+            >
+              <Text
+                style={[
+                  poolMetrics.blockedTasks > 0
+                    ? styles.pillTextWarning
+                    : styles.pillTextMuted,
+                  styles.poolPillText,
+                ]}
+              >
+                {[
+                  ts("overview.taskPoolTitle"),
+                  `${t("panel.swarm.taskStatuses.pending")} ${poolMetrics.pendingTasks}`,
+                  `${t("panel.swarm.taskStatuses.blocked")} ${poolMetrics.blockedTasks}`,
+                ].join(" · ")}
               </Text>
             </View>
           ) : null}
@@ -3342,7 +3423,7 @@ export function SwarmPanelSection({
                       !(task.waitingRefs && task.waitingRefs.length > 0) ? (
                         <Text numberOfLines={1} style={styles.mutedText}>
                           {t("panel.swarm.taskDeps", {
-                            deps: task.dependsOn.join(", "),
+                            count: task.dependsOn.length,
                           })}
                         </Text>
                       ) : null}

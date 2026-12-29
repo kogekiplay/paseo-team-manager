@@ -14,6 +14,7 @@ import {
 import type {
   SwarmDashboardMember,
   SwarmDashboardProjectionV1,
+  SwarmPoolProjection,
   SwarmRoleKind,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmMessageSummary,
@@ -25,13 +26,20 @@ import {
   type BoardAgentDisplayMap,
 } from "./swarm-board-model.ts";
 import {
-  computeSwarmEdgeGeometry,
+  buildSwarmGraphCoParticipationEdges,
+  buildSwarmGraphParentEdges,
+  buildSwarmGraphTopology,
+  computeSwarmGraphEdges,
+  filterSwarmGraphEdgesByRelation,
   layoutSwarmGraph,
   placeSwarmEdgeBadges,
   resolveGraphFocus,
+  resolveSwarmGraphRelation,
   selectVisibleSwarmEdges,
+  SWARM_GRAPH_RELATIONS,
   type SwarmGraphBadgePlacementResult,
   type SwarmGraphComputedEdge,
+  type SwarmGraphCoParticipationEdge,
   type SwarmGraphEdgeInput,
   type SwarmGraphEdgeSelectionResult,
   type SwarmGraphFocusEdgeRole,
@@ -41,7 +49,7 @@ import {
   type SwarmGraphLayoutNode,
   type SwarmGraphLayoutResult,
   type SwarmGraphNodeInput,
-  type SwarmGraphNormalizedEdge,
+  type SwarmGraphRelation,
   type SwarmGraphRotatedSegment,
   type SwarmGraphSelectedEdge,
 } from "./swarm-graph-model.ts";
@@ -58,13 +66,26 @@ type PluginTheme = PluginSurfaceProps["theme"];
 export const SWARM_GRAPH_DEFAULT_VIEWPORT_WIDTH = 640;
 export const SWARM_GRAPH_DEFAULT_MAX_CANVAS_HEIGHT = 420;
 export const SWARM_GRAPH_HIGH_FREQUENCY_MIN_COUNT = 2;
+const SHARED_TASK_LINE_HEIGHT = 4;
 
+/** Narrows down the messages. Leaves reporting lines and shared tasks alone. */
 export type SwarmGraphRelationFilter = "all" | "high_frequency" | "direct";
+/** Which relations to draw. Only pool boards have more than messages. */
+export type SwarmGraphRelationKind = "all" | SwarmGraphRelation;
+const RELATION_KINDS: readonly SwarmGraphRelationKind[] = [
+  "all",
+  ...SWARM_GRAPH_RELATIONS,
+];
 export type SwarmGraphRoleFilter = "all" | SwarmRoleKind;
 
 export interface SwarmGraphProps {
   /** Authoritative v0.20.0 dashboard projection (null/undefined on legacy server or empty run). */
   readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  /**
+   * The run's worker pool. Pass `pool` from the activity store's snapshot, since
+   * the copy on `dashboard` can be older. Without it, the graph stays as in v0.21.
+   */
+  readonly pool?: SwarmPoolProjection | null;
   /** Optional board summary fallback for legacy servers or when tasks/messages are passed via board. */
   readonly board?: WorkspaceSwarmBoardSummary | null;
   /** Recent board messages (fallback edge source when dashboard.graph is unavailable). */
@@ -107,7 +128,11 @@ export interface SwarmGraphProps {
 
 export interface SwarmGraphDerivedData {
   readonly officialMembers: SwarmOfficialMembersModel;
+  readonly hasPool: boolean;
+  /** Messages only. */
   readonly rawEdges: readonly SwarmGraphEdgeInput[];
+  /** One per pair of members with a shared task. Empty without the pool. */
+  readonly coParticipationEdges: readonly SwarmGraphCoParticipationEdge[];
   readonly rootCommanderId: string | null;
   readonly rootAnnouncementCount: number;
   readonly retainedMessageCount: number;
@@ -138,8 +163,15 @@ export interface SwarmGraphSelectedNodeDetail {
   readonly hasDetailOnlyOverflow: boolean;
 }
 
+/** A member that shares tasks with the selected one. */
+export interface SwarmGraphSharedTaskPeer {
+  readonly member: SwarmMemberItem;
+  readonly taskIds: readonly string[];
+}
+
 export interface DeriveSwarmGraphDataInput {
   readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly pool?: SwarmPoolProjection | null;
   readonly board?: WorkspaceSwarmBoardSummary | null;
   readonly recentMessages?: readonly WorkspaceSwarmMessageSummary[] | null;
   readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
@@ -150,6 +182,7 @@ export interface DeriveSwarmGraphDataInput {
 }
 
 export interface SwarmGraphFilterState {
+  readonly relationKind: SwarmGraphRelationKind;
   readonly relationFilter: SwarmGraphRelationFilter;
   readonly roleFilter: SwarmGraphRoleFilter;
   readonly activeOnly: boolean;
@@ -167,6 +200,7 @@ export interface SwarmGraphSceneSnapshot {
   readonly focus: SwarmGraphFocusResolution;
   readonly effectiveFocusNodeId: string | null;
   readonly selectedDetail: SwarmGraphSelectedNodeDetail | null;
+  readonly sharedTaskPeers: readonly SwarmGraphSharedTaskPeer[];
 }
 
 function normalizeId(value: string | null | undefined): string | null {
@@ -247,6 +281,12 @@ function getRoleKindLabelKey(
     default:
       return "members.roleKind.worker";
   }
+}
+
+/** The title of the member's current task, unless it only repeats the task ID. */
+function getCurrentTaskTitle(member: SwarmMemberItem): string | null {
+  const title = member.taskTitle?.trim();
+  return title && title !== member.taskId ? title : null;
 }
 
 function synthesizeLegacyMembers(
@@ -433,7 +473,8 @@ function buildLegacyFallbackEdges(
 /**
  * Pure adapter that converts authoritative `SwarmDashboardProjectionV1` (or legacy
  * fallback `recentMessages` / `tasks`) into official members, directed graph edges,
- * `@all` announcement count, and window metadata.
+ * `@all` announcement count, and window metadata. Shared tasks come from `pool` and
+ * are never mixed into the messages.
  */
 export function deriveSwarmGraphData(
   input: DeriveSwarmGraphDataInput,
@@ -472,6 +513,7 @@ export function deriveSwarmGraphData(
     recentMessages: effectiveMessages,
     currentWorkspaceId,
     agentDisplayMap: input.agentDisplayMap,
+    pool: input.pool,
   });
 
   const resolvedRootId = officialMembers.commander?.agentId ?? effectiveRootId;
@@ -529,7 +571,11 @@ export function deriveSwarmGraphData(
 
   return {
     officialMembers,
+    hasPool: input.pool != null,
     rawEdges,
+    coParticipationEdges: buildSwarmGraphCoParticipationEdges(
+      input.pool?.coParticipationEdges,
+    ),
     rootCommanderId: resolvedRootId,
     rootAnnouncementCount,
     retainedMessageCount,
@@ -568,6 +614,7 @@ export function filterSwarmGraphMembers(
  * Projects members into purely structural layout inputs.
  * Intentionally omits volatile fields (display title, status, badge counts)
  * so node coordinates never jitter on renames or runtime status transitions.
+ * With a pool, `buildSwarmGraphTopology` leaves out `taskId` as well.
  */
 export function buildStructuralGraphNodeInputs(
   members: readonly SwarmMemberItem[],
@@ -584,23 +631,7 @@ export function buildStructuralGraphNodeInputs(
 }
 
 /**
- * Stable topology key capturing ONLY structural layout determinants.
- * Title changes, status updates, and focus changes do not alter this key.
- */
-export function buildStructuralTopologyKey(
-  nodes: readonly SwarmGraphNodeInput[],
-): string {
-  const sorted = [...nodes].sort((a, b) => compareAscii(a.id, b.id));
-  return sorted
-    .map(
-      (node) =>
-        `${node.id}|${node.roleKind}|${node.roleId ?? ""}|${node.parentId ?? ""}|${node.taskId ?? ""}|${node.isRoot ? "1" : "0"}`,
-    )
-    .join(";");
-}
-
-/**
- * Filters directed edges according to the selected relation filter.
+ * Filters messages according to the selected relation filter.
  */
 export function filterSwarmGraphEdges(
   rawEdges: readonly SwarmGraphEdgeInput[],
@@ -636,65 +667,48 @@ export function filterSwarmGraphEdges(
 }
 
 /**
- * Normalizes filtered edges against layout nodes, resolves bidirectional pairs,
- * and computes rotated segment geometry using `computeSwarmEdgeGeometry`.
+ * Collects the edges to draw. Without a pool there are only messages, as in v0.21.
  */
-export function buildComputedSwarmEdges(
+export function selectSwarmGraphEdgeInputs(
+  derived: Pick<
+    SwarmGraphDerivedData,
+    "hasPool" | "rawEdges" | "coParticipationEdges"
+  >,
   layout: SwarmGraphLayoutResult,
-  edges: readonly SwarmGraphEdgeInput[],
-): readonly SwarmGraphComputedEdge[] {
-  const directedPairs = new Set<string>();
-  const validDrafts: Array<{
-    readonly id: string;
-    readonly sourceId: string;
-    readonly targetId: string;
-    readonly kind: SwarmGraphNormalizedEdge["kind"];
-    readonly count: number;
-    readonly weight: number;
-    readonly lastSeq: number;
-    readonly lastAtMs: number;
-    readonly label: string | null;
-  }> = [];
+  filter: Pick<SwarmGraphFilterState, "relationKind" | "relationFilter">,
+): readonly SwarmGraphEdgeInput[] {
+  const message = filterSwarmGraphEdges(
+    derived.rawEdges,
+    layout.nodeById,
+    filter.relationFilter,
+    layout.rootNodeId,
+  );
+  if (!derived.hasPool) return message;
 
-  for (const edge of edges) {
-    const sourceId = normalizeId(edge.sourceId);
-    const targetId = normalizeId(edge.targetId);
-    if (!sourceId || !targetId || sourceId === targetId) continue;
-    if (!layout.nodeById.has(sourceId) || !layout.nodeById.has(targetId)) {
-      continue;
-    }
-    directedPairs.add(`${sourceId}\0${targetId}`);
-    const count = Math.max(1, Math.trunc(edge.count ?? 1));
-    validDrafts.push({
-      id: edge.id ?? `${sourceId}->${targetId}`,
-      sourceId,
-      targetId,
-      kind: edge.kind ?? "message",
-      count,
-      weight: edge.weight ?? count,
-      lastSeq: edge.lastSeq ?? 0,
-      lastAtMs: edge.lastAtMs ?? 0,
-      label: edge.label ?? String(count),
-    });
+  let parent = buildSwarmGraphParentEdges(layout.nodes);
+  if (filter.relationKind === "all") {
+    // A message from parent to child is drawn right over their reporting line. Leaving
+    // that line out saves edge budget for shared tasks, which are the first to collapse.
+    const pairs = new Set(
+      message.map((edge) => `${edge.sourceId}\0${edge.targetId}`),
+    );
+    parent = parent.filter(
+      (edge) => !pairs.has(`${edge.sourceId}\0${edge.targetId}`),
+    );
   }
+  return filterSwarmGraphEdgesByRelation(
+    { parent, message, coParticipation: derived.coParticipationEdges },
+    filter.relationKind,
+  );
+}
 
-  validDrafts.sort((a, b) => compareAscii(a.id, b.id));
-
-  return validDrafts.map((draft) => {
-    const bidirectional = directedPairs.has(`${draft.targetId}\0${draft.sourceId}`);
-    const sourceNode = layout.nodeById.get(draft.sourceId)!;
-    const targetNode = layout.nodeById.get(draft.targetId)!;
-    const geometry = computeSwarmEdgeGeometry(sourceNode, targetNode, {
-      bidirectional,
-    });
-    return {
-      ...draft,
-      badgeWidth: null,
-      badgeHeight: null,
-      bidirectional,
-      geometry,
-    };
-  });
+/** Picks the edges that count as messages, the only ones message totals may include. */
+export function selectSwarmGraphMessageEdges(
+  edges: readonly SwarmGraphComputedEdge[],
+): readonly SwarmGraphComputedEdge[] {
+  return edges.filter(
+    (edge) => resolveSwarmGraphRelation(edge.kind) === "message",
+  );
 }
 
 /**
@@ -710,11 +724,13 @@ export function toggleSwarmGraphFocus(
 /**
  * Builds the bottom detail panel model for the selected node, including edges whose
  * canvas badge collided or was collapsed by density budgets so no count is ever lost.
+ *
+ * Every edge adds to the message totals, so pass messages only.
  */
 export function buildSwarmGraphDetailForNode(
   nodeId: string | null,
   membersById: ReadonlyMap<string, SwarmMemberItem>,
-  allEdges: readonly SwarmGraphComputedEdge[],
+  messageEdges: readonly SwarmGraphComputedEdge[],
   visibleEdgeIdSet: ReadonlySet<string>,
   detailOnlyEdgeIdSet: ReadonlySet<string>,
 ): SwarmGraphSelectedNodeDetail | null {
@@ -728,7 +744,7 @@ export function buildSwarmGraphDetailForNode(
   let outgoingMessageTotal = 0;
   let hasDetailOnlyOverflow = false;
 
-  for (const edge of allEdges) {
+  for (const edge of messageEdges) {
     if (edge.targetId === nodeId) {
       const peer = membersById.get(edge.sourceId);
       const isDetailOnlyBadge = detailOnlyEdgeIdSet.has(edge.id);
@@ -793,6 +809,32 @@ export function buildSwarmGraphDetailForNode(
 }
 
 /**
+ * Lists the members that share tasks with the selected node, most shared tasks first.
+ * `computedEdges` limits the list to what the current filters let through.
+ */
+export function buildSwarmGraphSharedTaskPeers(
+  nodeId: string | null,
+  membersById: ReadonlyMap<string, SwarmMemberItem>,
+  coParticipationEdges: readonly SwarmGraphCoParticipationEdge[],
+  computedEdges: readonly SwarmGraphComputedEdge[],
+): readonly SwarmGraphSharedTaskPeer[] {
+  if (!nodeId) return [];
+  const computedIds = new Set(computedEdges.map((edge) => edge.id));
+  const peers: SwarmGraphSharedTaskPeer[] = [];
+  for (const { id, sourceId, targetId, sharedTaskIds } of coParticipationEdges) {
+    if (!computedIds.has(id)) continue;
+    if (sourceId !== nodeId && targetId !== nodeId) continue;
+    const member = membersById.get(sourceId === nodeId ? targetId : sourceId);
+    if (member) peers.push({ member, taskIds: sharedTaskIds });
+  }
+  return peers.sort(
+    (a, b) =>
+      b.taskIds.length - a.taskIds.length ||
+      compareAscii(a.member.agentId, b.member.agentId),
+  );
+}
+
+/**
  * Pure end-to-end scene snapshot helper mirroring the exact staged pipeline inside `SwarmGraph`.
  */
 export function buildSwarmGraphSceneSnapshot(
@@ -804,6 +846,7 @@ export function buildSwarmGraphSceneSnapshot(
 ): SwarmGraphSceneSnapshot {
   const derived = deriveSwarmGraphData(input);
   const filter: SwarmGraphFilterState = {
+    relationKind: input.filter?.relationKind ?? "all",
     relationFilter: input.filter?.relationFilter ?? "all",
     roleFilter: input.filter?.roleFilter ?? "all",
     activeOnly: input.filter?.activeOnly ?? false,
@@ -816,8 +859,10 @@ export function buildSwarmGraphSceneSnapshot(
       activeOnly: filter.activeOnly,
     },
   );
-  const structuralNodes = buildStructuralGraphNodeInputs(visibleMembers);
-  const topologyKey = buildStructuralTopologyKey(structuralNodes);
+  const topology = buildSwarmGraphTopology(
+    buildStructuralGraphNodeInputs(visibleMembers),
+    { poolMode: derived.hasPool },
+  );
   const viewportWidth =
     typeof input.viewportWidth === "number" &&
     Number.isFinite(input.viewportWidth) &&
@@ -825,14 +870,11 @@ export function buildSwarmGraphSceneSnapshot(
       ? input.viewportWidth
       : SWARM_GRAPH_DEFAULT_VIEWPORT_WIDTH;
 
-  const layout = layoutSwarmGraph(structuralNodes, viewportWidth);
-  const filteredEdgeInputs = filterSwarmGraphEdges(
-    derived.rawEdges,
-    layout.nodeById,
-    filter.relationFilter,
-    layout.rootNodeId,
+  const layout = layoutSwarmGraph(topology.nodes, viewportWidth);
+  const { edges: computedEdges } = computeSwarmGraphEdges(
+    layout,
+    selectSwarmGraphEdgeInputs(derived, layout, filter),
   );
-  const computedEdges = buildComputedSwarmEdges(layout, filteredEdgeInputs);
   const effectiveFocusNodeId =
     input.focusNodeId && layout.nodeById.has(input.focusNodeId)
       ? input.focusNodeId
@@ -842,7 +884,7 @@ export function buildSwarmGraphSceneSnapshot(
     focusNodeId: effectiveFocusNodeId,
   });
   const badgePlacement = placeSwarmEdgeBadges(
-    edgeSelection.visibleEdges,
+    selectSwarmGraphMessageEdges(edgeSelection.visibleEdges),
     layout.nodes,
     {
       maxVisibleBadges: edgeSelection.budget.maxVisibleBadges,
@@ -866,15 +908,21 @@ export function buildSwarmGraphSceneSnapshot(
   const selectedDetail = buildSwarmGraphDetailForNode(
     effectiveFocusNodeId,
     derived.officialMembers.byAgentId,
-    computedEdges,
+    selectSwarmGraphMessageEdges(computedEdges),
     visibleEdgeIdSet,
     detailOnlyEdgeIdSet,
+  );
+  const sharedTaskPeers = buildSwarmGraphSharedTaskPeers(
+    effectiveFocusNodeId,
+    derived.officialMembers.byAgentId,
+    derived.coParticipationEdges,
+    computedEdges,
   );
 
   return {
     derived,
     visibleMembers,
-    topologyKey,
+    topologyKey: topology.key,
     layout,
     computedEdges,
     edgeSelection,
@@ -882,6 +930,7 @@ export function buildSwarmGraphSceneSnapshot(
     focus,
     effectiveFocusNodeId,
     selectedDetail,
+    sharedTaskPeers,
   };
 }
 
@@ -916,13 +965,22 @@ function resolveEdgeStrokeStyle(
     case "incoming":
     case "upstream":
       return { color: theme.colors.statusWarning, opacity: 0.95 };
+    case "co_participation":
+      return { color: theme.colors.foreground, opacity: 0.85 };
     case "dimmed":
       return { color: theme.colors.border, opacity: 0.24 };
     case "normal":
     default:
-      return edge.count >= 3
-        ? { color: theme.colors.accent, opacity: 0.85 }
-        : { color: theme.colors.foregroundMuted, opacity: 0.65 };
+      switch (resolveSwarmGraphRelation(edge.kind)) {
+        case "parent":
+          return { color: theme.colors.foregroundMuted, opacity: 0.35 };
+        case "coParticipation":
+          return { color: theme.colors.foreground, opacity: 0.6 };
+        case "message":
+          return edge.count >= 3
+            ? { color: theme.colors.accent, opacity: 0.85 }
+            : { color: theme.colors.foregroundMuted, opacity: 0.65 };
+      }
   }
 }
 
@@ -961,6 +1019,13 @@ function resolveNodeContainerStyle(
     case "both":
       return {
         borderColor: theme.colors.accent,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1.5,
+        opacity: 1,
+      };
+    case "co_participant":
+      return {
+        borderColor: theme.colors.foregroundMuted,
         backgroundColor: theme.colors.surface1,
         borderWidth: 1.5,
         opacity: 1,
@@ -1008,6 +1073,23 @@ function buildRotatedSegmentStyle(
   };
 }
 
+/** A shared task is a double line, so it differs from a message by more than color. */
+function buildSharedTaskLineStyle(
+  segment: SwarmGraphRotatedSegment,
+  color: string,
+  opacity: number,
+) {
+  return {
+    ...buildRotatedSegmentStyle(segment, "transparent", opacity),
+    top: segment.midpoint.y - SHARED_TASK_LINE_HEIGHT / 2,
+    height: SHARED_TASK_LINE_HEIGHT,
+    borderRadius: 0,
+    borderColor: color,
+    borderTopWidth: 1,
+    borderBottomWidth: 1,
+  };
+}
+
 /**
  * Returns true iff the Members tab actually renders a row for `agentId` under
  * the current dashboard directory projection. On legacy servers (`dashboard == null`)
@@ -1041,6 +1123,7 @@ export function canLocateGraphMemberInMembers(
  */
 export function SwarmGraph({
   dashboard,
+  pool,
   board,
   recentMessages,
   tasks,
@@ -1071,6 +1154,8 @@ export function SwarmGraph({
   const [measuredWidth, setMeasuredWidth] = useState<number>(
     SWARM_GRAPH_DEFAULT_VIEWPORT_WIDTH,
   );
+  const [selectedRelationKind, setRelationKind] =
+    useState<SwarmGraphRelationKind>("all");
   const [relationFilter, setRelationFilter] =
     useState<SwarmGraphRelationFilter>("all");
   const [roleFilter, setRoleFilter] = useState<SwarmGraphRoleFilter>("all");
@@ -1109,6 +1194,7 @@ export function SwarmGraph({
     () =>
       deriveSwarmGraphData({
         dashboard,
+        pool,
         board,
         recentMessages,
         tasks,
@@ -1119,6 +1205,7 @@ export function SwarmGraph({
       }),
     [
       dashboard,
+      pool,
       board,
       recentMessages,
       tasks,
@@ -1128,6 +1215,9 @@ export function SwarmGraph({
       isLegacyServer,
     ],
   );
+  // Without a pool there are no buttons to undo an earlier choice, so ignore it.
+  const relationKind = derived.hasPool ? selectedRelationKind : "all";
+  const showsMessages = relationKind === "all" || relationKind === "message";
 
   // Filter visible members by explicit role/active-only toggles.
   const visibleMembers = useMemo(
@@ -1139,28 +1229,19 @@ export function SwarmGraph({
     [derived.officialMembers.orderedRows, roleFilter, activeOnly],
   );
 
-  // Stage 1: Structural layout caching. Coordinates depend ONLY on topologyKey + measuredWidth.
-  // Renames, status transitions, and focus changes NEVER invalidate this cache.
-  const structuralNodesCandidate = useMemo(
-    () => buildStructuralGraphNodeInputs(visibleMembers),
-    [visibleMembers],
+  // Stage 1: Structural layout caching. Coordinates depend ONLY on the topology key + measuredWidth.
+  // Renames, status transitions, and focus changes NEVER invalidate this cache, and neither
+  // does a pool worker that switches tasks.
+  const topology = useMemo(
+    () =>
+      buildSwarmGraphTopology(buildStructuralGraphNodeInputs(visibleMembers), {
+        poolMode: derived.hasPool,
+      }),
+    [visibleMembers, derived.hasPool],
   );
-  const topologyKey = useMemo(
-    () => buildStructuralTopologyKey(structuralNodesCandidate),
-    [structuralNodesCandidate],
-  );
-  const stableTopologyRef = useRef<{
-    key: string;
-    nodes: readonly SwarmGraphNodeInput[];
-  }>({
-    key: topologyKey,
-    nodes: structuralNodesCandidate,
-  });
-  if (stableTopologyRef.current.key !== topologyKey) {
-    stableTopologyRef.current = {
-      key: topologyKey,
-      nodes: structuralNodesCandidate,
-    };
+  const stableTopologyRef = useRef(topology);
+  if (stableTopologyRef.current.key !== topology.key) {
+    stableTopologyRef.current = topology;
   }
   const stableStructuralNodes = stableTopologyRef.current.nodes;
 
@@ -1170,20 +1251,16 @@ export function SwarmGraph({
   );
 
   // Stage 2: Filtered edges & geometry (reuses layout without touching node coordinates).
-  const filteredEdgeInputs = useMemo(
-    () =>
-      filterSwarmGraphEdges(
-        derived.rawEdges,
-        layout.nodeById,
-        relationFilter,
-        layout.rootNodeId,
-      ),
-    [derived.rawEdges, layout.nodeById, relationFilter, layout.rootNodeId],
-  );
-
   const computedEdges = useMemo(
-    () => buildComputedSwarmEdges(layout, filteredEdgeInputs),
-    [layout, filteredEdgeInputs],
+    () =>
+      computeSwarmGraphEdges(
+        layout,
+        selectSwarmGraphEdgeInputs(derived, layout, {
+          relationKind,
+          relationFilter,
+        }),
+      ).edges,
+    [derived, layout, relationKind, relationFilter],
   );
 
   const effectiveFocusNodeId = useMemo(
@@ -1200,16 +1277,21 @@ export function SwarmGraph({
     [layout.nodes, computedEdges, effectiveFocusNodeId],
   );
 
-  // Stage 4: Collision-free count badge placement.
+  // Stage 4: Collision-free count badge placement. Only messages have a count, and their
+  // badges may cover the other lines.
   const badgePlacement = useMemo(
     () =>
-      placeSwarmEdgeBadges(edgeSelection.visibleEdges, layout.nodes, {
-        maxVisibleBadges: edgeSelection.budget.maxVisibleBadges,
-        canvasBounds: {
-          width: layout.canvasWidth,
-          height: layout.canvasHeight,
+      placeSwarmEdgeBadges(
+        selectSwarmGraphMessageEdges(edgeSelection.visibleEdges),
+        layout.nodes,
+        {
+          maxVisibleBadges: edgeSelection.budget.maxVisibleBadges,
+          canvasBounds: {
+            width: layout.canvasWidth,
+            height: layout.canvasHeight,
+          },
         },
-      }),
+      ),
     [
       edgeSelection.visibleEdges,
       edgeSelection.budget.maxVisibleBadges,
@@ -1242,7 +1324,7 @@ export function SwarmGraph({
       buildSwarmGraphDetailForNode(
         effectiveFocusNodeId,
         derived.officialMembers.byAgentId,
-        computedEdges,
+        selectSwarmGraphMessageEdges(computedEdges),
         visibleEdgeIdSet,
         detailOnlyEdgeIdSet,
       ),
@@ -1252,6 +1334,21 @@ export function SwarmGraph({
       computedEdges,
       visibleEdgeIdSet,
       detailOnlyEdgeIdSet,
+    ],
+  );
+  const sharedTaskPeers = useMemo(
+    () =>
+      buildSwarmGraphSharedTaskPeers(
+        effectiveFocusNodeId,
+        derived.officialMembers.byAgentId,
+        derived.coParticipationEdges,
+        computedEdges,
+      ),
+    [
+      effectiveFocusNodeId,
+      derived.officialMembers.byAgentId,
+      derived.coParticipationEdges,
+      computedEdges,
     ],
   );
 
@@ -1517,9 +1614,11 @@ export function SwarmGraph({
           height: 7,
           borderRadius: 999,
         },
-        nodeLabelGroup: {
+        nodeTextGroup: {
           flex: 1,
           minWidth: 0,
+        },
+        nodeLabelRow: {
           flexDirection: "row",
           alignItems: "center",
           gap: 4,
@@ -1535,6 +1634,10 @@ export function SwarmGraph({
           color: theme.colors.foregroundMuted,
           fontSize: 10,
           fontWeight: "600",
+        },
+        nodeTask: {
+          color: theme.colors.foregroundMuted,
+          fontSize: 10,
         },
         rootAnnouncementMini: {
           flexShrink: 0,
@@ -1592,6 +1695,10 @@ export function SwarmGraph({
           borderColor: theme.colors.border,
           backgroundColor: theme.colors.surface0,
         },
+        detailTagShrinkable: {
+          flexShrink: 1,
+          minWidth: 0,
+        },
         detailTagText: {
           color: theme.colors.foregroundMuted,
           fontSize: 11,
@@ -1638,6 +1745,27 @@ export function SwarmGraph({
           fontSize: 11,
           fontWeight: "700",
         },
+        detailSharedPeer: {
+          flex: 1,
+          minWidth: 0,
+          gap: 1,
+        },
+        detailSharedPeerName: {
+          color: theme.colors.foreground,
+          fontSize: 12,
+          fontWeight: "500",
+        },
+        detailSharedPill: {
+          paddingHorizontal: 7,
+          paddingVertical: 2,
+          borderRadius: 999,
+          backgroundColor: theme.colors.surface2,
+        },
+        detailSharedPillText: {
+          color: theme.colors.foreground,
+          fontSize: 11,
+          fontWeight: "600",
+        },
         detailActionsRow: {
           flexDirection: "row",
           flexWrap: "wrap",
@@ -1682,6 +1810,10 @@ export function SwarmGraph({
     ? derived.officialMembers.byAgentId.get(effectiveFocusNodeId)?.display
         .fullLabel ?? effectiveFocusNodeId
     : null;
+  const detailTaskTitle =
+    derived.hasPool && selectedDetail
+      ? getCurrentTaskTitle(selectedDetail.member)
+      : null;
 
   const isEmptyRun = layout.nodes.length === 0;
   const hasZeroEdges = !isEmptyRun && computedEdges.length === 0;
@@ -1694,73 +1826,113 @@ export function SwarmGraph({
     >
       {/* Top Filter & Scope Toolbar */}
       <View style={styles.toolbar} testID="swarm-graph-toolbar">
+        {/* Relation Kind (pool boards only) */}
+        {derived.hasPool ? (
+          <View style={styles.toolbarRow} testID="swarm-graph-relation-kinds">
+            <Text style={styles.scopeText}>
+              {t("graph.filterRelationLabel")}
+            </Text>
+            {RELATION_KINDS.map((kind) => (
+              <Pressable
+                key={kind}
+                accessibilityRole="button"
+                accessibilityState={{ selected: relationKind === kind }}
+                onPress={() => setRelationKind(kind)}
+                style={[
+                  styles.chip,
+                  relationKind === kind ? styles.chipActive : null,
+                ]}
+                testID={`swarm-graph-relation-kind-${kind}`}
+              >
+                <Text
+                  style={[
+                    styles.chipText,
+                    relationKind === kind ? styles.chipTextActive : null,
+                  ]}
+                >
+                  {t(`graph.relation.${kind}`)}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+
         {/* Relation Filter + Active Only + Role Filter + Focus Mode */}
         <View style={styles.toolbarRow}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ selected: relationFilter === "all" }}
-            onPress={() => setRelationFilter("all")}
-            style={[
-              styles.chip,
-              relationFilter === "all" ? styles.chipActive : null,
-            ]}
-            testID="swarm-graph-filter-relation-all"
-          >
-            <Text
-              style={[
-                styles.chipText,
-                relationFilter === "all" ? styles.chipTextActive : null,
-              ]}
-            >
-              {t("board.filterScopeAll")}
-            </Text>
-          </Pressable>
+          {showsMessages ? (
+            <>
+              {derived.hasPool ? (
+                <Text style={styles.scopeText}>
+                  {t("graph.relation.message")}
+                </Text>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: relationFilter === "all" }}
+                onPress={() => setRelationFilter("all")}
+                style={[
+                  styles.chip,
+                  relationFilter === "all" ? styles.chipActive : null,
+                ]}
+                testID="swarm-graph-filter-relation-all"
+              >
+                <Text
+                  style={[
+                    styles.chipText,
+                    relationFilter === "all" ? styles.chipTextActive : null,
+                  ]}
+                >
+                  {t("board.filterScopeAll")}
+                </Text>
+              </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{
-              selected: relationFilter === "high_frequency",
-            }}
-            onPress={() => setRelationFilter("high_frequency")}
-            style={[
-              styles.chip,
-              relationFilter === "high_frequency" ? styles.chipActive : null,
-            ]}
-            testID="swarm-graph-filter-relation-high-frequency"
-          >
-            <Text
-              style={[
-                styles.chipText,
-                relationFilter === "high_frequency"
-                  ? styles.chipTextActive
-                  : null,
-              ]}
-            >
-              {inlineLabels.relationHighFreq}
-            </Text>
-          </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{
+                  selected: relationFilter === "high_frequency",
+                }}
+                onPress={() => setRelationFilter("high_frequency")}
+                style={[
+                  styles.chip,
+                  relationFilter === "high_frequency" ? styles.chipActive : null,
+                ]}
+                testID="swarm-graph-filter-relation-high-frequency"
+              >
+                <Text
+                  style={[
+                    styles.chipText,
+                    relationFilter === "high_frequency"
+                      ? styles.chipTextActive
+                      : null,
+                  ]}
+                >
+                  {inlineLabels.relationHighFreq}
+                </Text>
+              </Pressable>
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ selected: relationFilter === "direct" }}
-            onPress={() => setRelationFilter("direct")}
-            style={[
-              styles.chip,
-              relationFilter === "direct" ? styles.chipActive : null,
-            ]}
-            testID="swarm-graph-filter-relation-direct"
-          >
-            <Text
-              style={[
-                styles.chipText,
-                relationFilter === "direct" ? styles.chipTextActive : null,
-              ]}
-            >
-              {inlineLabels.relationDirect}
-            </Text>
-          </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: relationFilter === "direct" }}
+                onPress={() => setRelationFilter("direct")}
+                style={[
+                  styles.chip,
+                  relationFilter === "direct" ? styles.chipActive : null,
+                ]}
+                testID="swarm-graph-filter-relation-direct"
+              >
+                <Text
+                  style={[
+                    styles.chipText,
+                    relationFilter === "direct" ? styles.chipTextActive : null,
+                  ]}
+                >
+                  {inlineLabels.relationDirect}
+                </Text>
+              </Pressable>
 
-          <View style={styles.dividerDot} />
+              <View style={styles.dividerDot} />
+            </>
+          ) : null}
 
           <Pressable
             accessibilityRole="button"
@@ -2044,10 +2216,16 @@ export function SwarmGraph({
                 size={15}
                 color={theme.colors.foregroundMuted}
               />
-              <View style={{ flex: 1, gap: 2 }}>
-                <Text style={styles.emptyTitle}>{t("graph.emptyTitle")}</Text>
-                <Text style={styles.emptyBody}>{t("graph.emptyBody")}</Text>
-              </View>
+              {relationKind === "all" ? (
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={styles.emptyTitle}>{t("graph.emptyTitle")}</Text>
+                  <Text style={styles.emptyBody}>{t("graph.emptyBody")}</Text>
+                </View>
+              ) : (
+                <Text style={[styles.emptyBody, { flex: 1 }]}>
+                  {t("graph.relationEmpty")}
+                </Text>
+              )}
             </View>
           ) : null}
 
@@ -2093,11 +2271,15 @@ export function SwarmGraph({
                       }
                       const role = focus.edgeRoles[edge.id] ?? "normal";
                       const stroke = resolveEdgeStrokeStyle(edge, role, theme);
+                      const buildLineStyle =
+                        edge.kind === "co_participation"
+                          ? buildSharedTaskLineStyle
+                          : buildRotatedSegmentStyle;
                       return (
                         <View
                           key={`line:${edge.id}`}
                           testID={`swarm-graph-line-${edge.id}`}
-                          style={buildRotatedSegmentStyle(
+                          style={buildLineStyle(
                             edge.geometry.shaft,
                             stroke.color,
                             stroke.opacity,
@@ -2198,6 +2380,17 @@ export function SwarmGraph({
                       const roleKindLabel = t(
                         getRoleKindLabelKey(member.roleKind),
                       );
+                      // The layout ignores a pool worker's task, so read it from the member.
+                      const taskTitle = derived.hasPool
+                        ? getCurrentTaskTitle(member)
+                        : null;
+                      const noTaskLabel =
+                        member.poolWorker && !member.taskId
+                          ? t("members.workerPool.noTask")
+                          : null;
+                      const taskLine = derived.hasPool
+                        ? (taskTitle ?? member.taskId ?? noTaskLabel)
+                        : null;
                       const a11yParts = [
                         member.display.fullLabel,
                         roleKindLabel,
@@ -2208,6 +2401,8 @@ export function SwarmGraph({
                           t("members.taskBadge", { taskId: member.taskId }),
                         );
                       }
+                      if (taskTitle) a11yParts.push(taskTitle);
+                      if (noTaskLabel) a11yParts.push(noTaskLabel);
                       if (node.isRoot && derived.rootAnnouncementCount > 0) {
                         a11yParts.push(
                           t("graph.announcementPill", {
@@ -2253,16 +2448,27 @@ export function SwarmGraph({
                                 : theme.colors.foregroundMuted
                             }
                           />
-                          <View style={styles.nodeLabelGroup}>
-                            <Text style={styles.nodeLabel} numberOfLines={1}>
-                              {member.display.label}
-                            </Text>
-                            {member.display.disambiguator ? (
+                          <View style={styles.nodeTextGroup}>
+                            <View style={styles.nodeLabelRow}>
+                              <Text style={styles.nodeLabel} numberOfLines={1}>
+                                {member.display.label}
+                              </Text>
+                              {member.display.disambiguator ? (
+                                <Text
+                                  style={styles.nodeDisambiguator}
+                                  numberOfLines={1}
+                                >
+                                  {member.display.disambiguator}
+                                </Text>
+                              ) : null}
+                            </View>
+                            {taskLine ? (
                               <Text
-                                style={styles.nodeDisambiguator}
+                                style={styles.nodeTask}
                                 numberOfLines={1}
+                                testID={`swarm-graph-node-task-${node.id}`}
                               >
-                                {member.display.disambiguator}
+                                {taskLine}
                               </Text>
                             ) : null}
                           </View>
@@ -2337,11 +2543,24 @@ export function SwarmGraph({
               </Text>
             </View>
             {selectedDetail.member.taskId ? (
-              <View style={styles.detailTag}>
-                <Text style={styles.detailTagText}>
-                  {t("members.taskBadge", {
-                    taskId: selectedDetail.member.taskId,
-                  })}
+              <View
+                style={[
+                  styles.detailTag,
+                  detailTaskTitle ? styles.detailTagShrinkable : null,
+                ]}
+              >
+                <Text
+                  style={styles.detailTagText}
+                  numberOfLines={detailTaskTitle ? 1 : undefined}
+                >
+                  {[
+                    t("members.taskBadge", {
+                      taskId: selectedDetail.member.taskId,
+                    }),
+                    detailTaskTitle,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </Text>
               </View>
             ) : null}
@@ -2354,7 +2573,8 @@ export function SwarmGraph({
             ) : null}
           </View>
 
-          {selectedDetail.incomingEdges.length === 0 &&
+          {showsMessages &&
+          selectedDetail.incomingEdges.length === 0 &&
           selectedDetail.outgoingEdges.length === 0 ? (
             <Text style={styles.detailHintText} testID="swarm-graph-detail-empty">
               {t("graph.detailNoEdges")}
@@ -2442,6 +2662,44 @@ export function SwarmGraph({
               ) : null}
             </>
           )}
+
+          {sharedTaskPeers.length > 0 ? (
+            <View style={styles.detailSection} testID="swarm-graph-detail-shared">
+              <Text style={styles.detailSectionHeading}>
+                {t("graph.detailSharedTasksLabel", {
+                  count: new Set(sharedTaskPeers.flatMap((peer) => peer.taskIds))
+                    .size,
+                })}
+              </Text>
+              {sharedTaskPeers.map(({ member, taskIds }) => (
+                <Pressable
+                  key={`shared:${member.agentId}`}
+                  accessibilityRole="button"
+                  onPress={() => updateFocusId(member.agentId)}
+                  style={styles.detailEdgeRow}
+                  testID={`swarm-graph-detail-shared-${member.agentId}`}
+                >
+                  <View style={styles.detailSharedPeer}>
+                    <Text style={styles.detailSharedPeerName} numberOfLines={1}>
+                      {member.display.disambiguator
+                        ? `${member.display.label} ${member.display.disambiguator}`
+                        : member.display.label}
+                    </Text>
+                    <Text style={styles.detailHintText} numberOfLines={1}>
+                      {taskIds.join(" · ")}
+                    </Text>
+                  </View>
+                  <View style={styles.detailSharedPill}>
+                    <Text style={styles.detailSharedPillText}>
+                      {t("graph.coParticipationEdge", {
+                        count: taskIds.length,
+                      })}
+                    </Text>
+                  </View>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
 
           {/* Action Buttons */}
           <View style={styles.detailActionsRow}>

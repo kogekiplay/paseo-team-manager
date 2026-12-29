@@ -185,7 +185,10 @@
       "binding_reverted": "Binding Reverted",
       "run_status_changed": "Run Status",
       "task_updated": "Task Updated",
-      "reservation_released": "Slot Released"
+      "reservation_released": "Slot Released",
+      "worker_changed": "Worker Update",
+      "participant_changed": "Participant Update",
+      "pool_changed": "Worker Pool Update"
     }
   },
   "collaboration": {
@@ -295,7 +298,45 @@
     "outOfWindowOpenActivityAction": "View in Activity (#{{seq}})",
     "outOfWindowNoActivityNote": "This message is no longer in the recent window or loaded activity log.",
     "jumpToMessageHint": "Jump to message #{{revision}}",
-    "resultCountSummary": "Showing {{shown}} of {{total}} messages"
+    "resultCountSummary": "Showing {{shown}} of {{total}} messages",
+    "filterParticipantLabel": "Participant",
+    "filterParticipantAll": "All participants",
+    "participantsTitle": "Participants ({{count}})",
+    "seatLabel": "Seat {{seat}}",
+    "openSeat": "Open seat",
+    "workerPostedBadge": "Posted by worker",
+    "workerProposedBadge": "Worker proposal",
+    "workerPostedBy": "Posted by {{worker}}",
+    "claimEvent": {
+      "claimed": "{{worker}} claimed {{taskId}}",
+      "in_progress": "{{worker}} started {{taskId}}",
+      "blocked": "{{worker}} is blocked on {{taskId}}",
+      "submitted": "{{worker}} submitted {{taskId}}",
+      "failed": "{{worker}} couldn't finish {{taskId}}",
+      "revoked": "{{worker}} left {{taskId}}"
+    },
+    "claimHandoff": "{{worker}} finished {{fromTaskId}} and picked up {{toTaskId}}",
+    "fileClaimRef": "Claim {{claimId}}",
+    "fileClaimHeldBy": "Held by {{worker}}",
+    "sendBack": {
+      "seatAction": "Send back this seat",
+      "taskAction": "Send back the whole task",
+      "seatHint": "Only this seat redoes its work. Other submissions are kept.",
+      "taskHint": "Every seat starts over.",
+      "feedbackPlaceholder": "What needs to change",
+      "sentToast": "Sent back for changes."
+    },
+    "settle": {
+      "title": "Settle Results",
+      "hint": "The selected submissions become the final result. Unfinished seats will close.",
+      "selected": "Selected {{selected}} · At least {{quorum}}",
+      "summaryPlaceholder": "Summarize the final result",
+      "autoNotice": "Settles automatically once enough results are in.",
+      "settledBadge": "Settled",
+      "settledToast": "Results settled.",
+      "lateTitle": "Late Results ({{count}})",
+      "lateHint": "Arrived after the seat closed. For reference only."
+    }
   },
   "members": {
     "officialSectionTitle": "Swarm Members ({{count}})",
@@ -334,10 +375,61 @@
     "otherAgentsUsesCapacityBadge": "Uses capacity",
     "otherAgentsViewAllAction": "View all {{count}}",
     "otherAgentsEmpty": "No other active subagents under this commander.",
-    "otherAgentsTruncatedNote": "Showing {{shown}} of {{total}} subagents outside the task board."
+    "otherAgentsTruncatedNote": "Showing {{shown}} of {{total}} subagents outside the task board.",
+    "workerPool": {
+      "title": "Worker Pool",
+      "headcount": "Workers {{actual}}/{{target}}",
+      "target": "Target {{count}}",
+      "working": "Working {{count}}",
+      "idle": "Idle {{count}}",
+      "starting": "Starting {{count}}",
+      "blocked": "Blocked {{count}}",
+      "paused": "Paused {{count}}",
+      "retiring": "Retiring {{count}}",
+      "completed": "Completed {{count}}",
+      "currentTask": "Current task {{taskId}}",
+      "noTask": "No current task",
+      "idleFor": "Idle for {{duration}}",
+      "lastActive": "Last active {{time}}",
+      "pauseReason": "Paused: {{reason}}",
+      "retireRequested": "Retires when done",
+      "historyTitle": "History",
+      "historyEmpty": "No finished tasks yet.",
+      "emptyTitle": "No workers yet",
+      "emptyBody": "Set a target for each role to bring workers in."
+    },
+    "scale": {
+      "title": "Adjust Workers",
+      "hint": "Choose how many workers each role keeps.",
+      "increaseA11y": "Add one {{role}} worker",
+      "decreaseA11y": "Remove one {{role}} worker",
+      "change": "{{role}}: {{from}} → {{to}}",
+      "upNotice": "Target goes up by {{count}}. New workers start as capacity allows.",
+      "downNotice": "Target goes down by {{count}}. Current work continues, and extra workers retire after a period of inactivity.",
+      "unchanged": "No changes",
+      "confirmAction": "Apply",
+      "submittingAction": "Applying...",
+      "appliedToast": "Worker targets updated."
+    }
   },
   "overview": {
-    "viewTaskMessages": "Task messages"
+    "viewTaskMessages": "Task messages",
+    "taskPoolTitle": "Task Pool",
+    "taskPoolEmpty": "No tasks waiting to be claimed.",
+    "queue": {
+      "ready": "Ready {{count}}",
+      "waitingDependency": "Waiting on dependencies {{count}}",
+      "waitingResource": "Waiting for file lock {{count}}",
+      "waitingRoleCapacity": "Role at capacity {{count}}",
+      "waitingApproval": "Awaiting approval {{count}}",
+      "pendingProposals": "Pending proposals {{count}}"
+    },
+    "priorityBadge": "Priority {{priority}}",
+    "participantCount": "Participants {{count}}/{{max}}",
+    "submittedProgress": "Submitted {{submitted}}/{{total}}",
+    "quorumProgress": "Submitted {{submitted}} · Quorum {{quorum}}",
+    "quorumReached": "Quorum reached",
+    "progressA11y": "{{submitted}} of {{total}} participants submitted, {{quorum}} required"
   },
   "graph": {
     "title": "Collaboration Graph",
@@ -365,6 +457,159 @@
     "detailOpenSessionAction": "Open session",
     "detailViewMessagesAction": "View messages",
     "detailLocateTaskAction": "Locate task",
-    "viewInMembers": "View in Members"
+    "viewInMembers": "View in Members",
+    "filterRelationLabel": "Relationships",
+    "relation": {
+      "all": "All",
+      "parent": "Reporting lines",
+      "message": "Messages",
+      "coParticipation": "Shared tasks"
+    },
+    "relationEmpty": "No relationships of this type yet.",
+    "coParticipationEdge": "Shared tasks: {{count}}",
+    "detailSharedTasksLabel": "Shared tasks ({{count}})"
+  },
+  "pool": {
+    "workerState": {
+      "provisioning": "Preparing",
+      "opening": "Starting",
+      "idle": "Idle",
+      "assigned": "Assigned",
+      "working": "Working",
+      "blocked": "Blocked",
+      "paused": "Paused",
+      "retiring": "Retiring",
+      "retired": "Retired",
+      "unknown": "Unknown",
+      "removed": "Removed"
+    },
+    "participantStatus": {
+      "claimed": "Joined",
+      "in_progress": "Working",
+      "blocked": "Blocked",
+      "submitted": "Submitted",
+      "failed": "Failed",
+      "revoked": "Closed"
+    },
+    "pendingReason": {
+      "ready": "Ready to claim",
+      "waiting_dependency": "Waiting on dependencies",
+      "waiting_resource": "Waiting for file lock",
+      "waiting_role_capacity": "Role at capacity",
+      "waiting_approval": "Awaiting approval"
+    },
+    "pendingReasonHint": {
+      "ready": "An idle worker in this role can claim it now.",
+      "waiting_dependency": "Can be claimed once its dependencies finish.",
+      "waiting_resource": "Another task is using the same files.",
+      "waiting_role_capacity": "No free worker in this role. Add workers to start sooner.",
+      "waiting_approval": "Can be claimed once the proposal is approved."
+    },
+    "approvalState": {
+      "approved": "Approved",
+      "proposed": "Awaiting approval",
+      "rejected": "Rejected"
+    },
+    "claimMode": {
+      "exclusive": "Single worker",
+      "collaborative": "Collaborative"
+    },
+    "settlement": {
+      "all": "Everyone submits",
+      "quorum": "Quorum",
+      "review": "Manual review"
+    },
+    "action": {
+      "enqueue": "Add tasks",
+      "scale_pool": "Adjust workers",
+      "reprioritize": "Change priority",
+      "cancel_task": "Cancel task",
+      "split_task": "Split task",
+      "settle_task": "Settle results",
+      "send_back": "Send back",
+      "approve_task": "Approve",
+      "reject_task": "Reject",
+      "approve_authorization": "Allow",
+      "reject_authorization": "Deny"
+    },
+    "result": {
+      "applied": "Applied",
+      "proposed": "Sent to the commander for approval",
+      "rejected": "Request rejected"
+    },
+    "rejectedReason": "Request rejected: {{reason}}",
+    "requestFailed": "Request failed: {{error}}",
+    "submittingAction": "Submitting...",
+    "dismissAction": "Back",
+    "notice": {
+      "legacyHost": "This host version can't apply pool changes directly. They go to the commander as proposals.",
+      "readOnly": "You can view the pool here, but not change it.",
+      "unavailable": "This run has no worker pool.",
+      "draining": "This run is wrapping up. Tasks and workers can no longer be changed."
+    },
+    "confirm": {
+      "cancelTask": "Cancel {{taskId}}? Tasks that depend on it will fail too.",
+      "rejectTask": "Reject this proposal? Tasks that depend on it will fail too.",
+      "splitTask": "The original task combines the results once every part is done.",
+      "reprioritize": "Only affects work that hasn't been claimed."
+    },
+    "enqueueForm": {
+      "title": "Add Tasks",
+      "hint": "Idle workers in the matching role claim ready tasks automatically.",
+      "titleLabel": "Title",
+      "titlePlaceholder": "What needs to be done",
+      "goalLabel": "Goal",
+      "goalPlaceholder": "Expected result and boundaries",
+      "roleLabel": "Role",
+      "priorityLabel": "Priority",
+      "priorityHint": "0 to 9. Higher numbers go first.",
+      "claimModeLabel": "Claim mode",
+      "participantsLabel": "Participants",
+      "settlementLabel": "Settlement",
+      "quorumLabel": "Quorum",
+      "collaborativeHint": "Participants work read-only or each use a separate worktree.",
+      "dependsOnLabel": "Depends on",
+      "writePathsLabel": "Write paths",
+      "addRowAction": "Add another task",
+      "removeRowAction": "Remove this task",
+      "batchLimitHint": "Up to {{max}} tasks at a time",
+      "incompleteError": "Enter a title, goal, and role for each task.",
+      "submitAction": "Add to pool",
+      "submittingAction": "Adding...",
+      "addedToast": "Tasks added: {{count}}"
+    },
+    "approval": {
+      "title": "Pending Approval ({{count}})",
+      "empty": "Nothing is waiting for approval.",
+      "proposedBy": "Proposed by {{worker}}",
+      "sourceTask": "From task {{taskId}}",
+      "reasonPlaceholder": "Reason (optional)",
+      "approvedToast": "Approved. The task is now in the pool.",
+      "rejectedToast": "Proposal rejected.",
+      "authorizationTitle": "Authorization Request",
+      "authorizationApprovedToast": "Authorization granted.",
+      "authorizationRejectedToast": "Authorization denied."
+    },
+    "error": {
+      "VERSION_CONFLICT": "The board has changed. Check the latest state and try again.",
+      "RUN_DRAINING": "This run is wrapping up and can't be changed.",
+      "TASK_NOT_FOUND": "This task isn't in the pool.",
+      "CLAIM_NOT_FOUND": "This claim has already ended.",
+      "TASK_LIMIT_EXCEEDED": "The board has reached its task limit.",
+      "UNAUTHORIZED": "You don't have permission to do this.",
+      "INVALID_TRANSITION": "The task's current state doesn't allow this.",
+      "INVALID_REQUEST": "Some details are missing or invalid.",
+      "UNMET_DEPENDENCY": "Its dependencies or contract review aren't finished.",
+      "REVIEW_NOT_ALLOWED": "This can't be reviewed right now.",
+      "REVIEW_ALREADY_INTEGRATED": "This result has already been accepted or merged.",
+      "DEPENDENT_ALREADY_STARTED": "A task that depends on this one has already started.",
+      "ACTIVE_HELPERS": "Helpers are still working on this task.",
+      "BRIEF_CONFIRMATION_REQUIRED": "Confirm the execution brief first.",
+      "BRIEF_SCOPE_VIOLATION": "Write paths go beyond the brief.",
+      "SENSITIVE_CONTENT_REJECTED": "Remove sensitive information and try again.",
+      "VERIFICATION_REQUIRED": "The host couldn't verify this request. Try again shortly.",
+      "PAYLOAD_TOO_LARGE": "The content is too long. Shorten it and try again.",
+      "unknown": "Unexpected error: {{code}}"
+    }
   }
 }

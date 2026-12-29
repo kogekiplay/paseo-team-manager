@@ -1049,7 +1049,7 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     }
     return sizes;
   }
-  // v0.21.0 wire sizes in bytes, input and output for each draft.
+  // v0.22.0 wire sizes in bytes, input and output for each draft.
   assert.deepEqual(tools.map(tool => [
     tool.name, check(tool.name, tool.input, "draft-7"), check(tool.name, tool.input, "draft-2020-12"),
   ]), [
@@ -1057,8 +1057,8 @@ test("MCP inputs and shared contracts keep Unicode and control checks out of JSO
     ["team_update_member_model", [560, 560], [565, 565]],
     ["team_rename_session", [190, 190], [195, 195]],
     ["team_desktop_qa_lock", [15944, 15944], [15949, 15949]],
-    ["team_swarm_board", [3234, 3234], [3239, 3239]],
-    ["team_swarm_plan", [4069, 4069], [4074, 4074]],
+    ["team_swarm_board", [3861, 3861], [3866, 3866]],
+    ["team_swarm_plan", [3994, 3994], [3999, 3999]],
   ]);
   for (const [name, schema] of Object.entries({ ...contracts, BusinessProgressRecordSchema, SwarmReservationTicketSchema })) {
     if (schema instanceof z.ZodType) check(name, schema);
