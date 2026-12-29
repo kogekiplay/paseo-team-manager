@@ -1475,8 +1475,9 @@ test("automatic MCP plans persist private path and nonce notes without publishin
   assert.doesNotMatch(publicData, /handoffs|blueprintRefs|contract\.md|Users|outside|nonce binding|nonce rotation/);
   const read = await createSwarmBoardTool(f.runtime).execute({ action: "read" }, context);
   assert.ok(read.text && !read.isError);
-  assert.doesNotMatch(read.text, /handoffs|contract\.md|Users|outside/);
-  assert.match(read.text, /\[REDACTED\]/);
+  assert.doesNotMatch(read.text, /handoffs|contract\.md|Users|worktree|private|\/tmp/);
+  assert.match(read.text, /"Do NOT edit anything outside \[REDACTED_PATH\]"/);
+  assert.match(read.text, /"\[REDACTED_PATH\]"/);
 });
 
 test("a directed blocker has an independent parent event and survives a board read before delivery", async t => {

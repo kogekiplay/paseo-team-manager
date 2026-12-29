@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, opendir, readdir, rename, rmdir, unlink } from "node:fs/promises";
+import { constants, lstatSync, rmdirSync } from "node:fs";
+import { lstat, mkdir, open, opendir, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -100,6 +100,17 @@ type Listener = (event: SwarmStoreChangeEvent, bindings?: readonly BindingChange
 type Reason = SwarmStoreChangeEvent["reason"];
 type Queue = Map<string, Promise<void>>;
 
+function serializeOperation<T>(queue: Queue, key: string, fn: () => T | Promise<T>): Promise<T> {
+  const previous = queue.get(key) ?? Promise.resolve();
+  const operation = previous.then(fn);
+  const settled = operation.then(() => {}, () => {});
+  queue.set(key, settled);
+  void settled.then(() => {
+    if (queue.get(key) === settled) queue.delete(key);
+  });
+  return operation;
+}
+
 export function fileName(server: string, root: string) {
   // The board ID schemas also exclude the separator.
   serverId.parse(server);
@@ -117,6 +128,15 @@ function immutable<T>(value: T): T {
 
 function isMissing(error: unknown) {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+function claimFence(directory: string) {
+  return directory + ".claims-v1";
+}
+
+function snapshotPaths(directory: string, key: string) {
+  const marker = join(claimFence(directory), key);
+  return { path: join(directory, key), marker, pending: join(marker, "pending") };
 }
 
 // Reconciliation may bind, release or expire existing dispatches. Reusing an ID
@@ -177,6 +197,168 @@ async function readSnapshot(path: string): Promise<SwarmPersistedRootState | "co
   }
 }
 
+function persistedSnapshot(state?: SwarmRootRuntimeState): SwarmPersistedRootState | null {
+  if (!state) return null;
+  const { reconciled, corrupted, ...snapshot } = state;
+  return snapshot;
+}
+
+async function exists(path: string) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if (isMissing(error)) return false;
+    throw error;
+  }
+}
+
+type SnapshotMismatch = { status: "conflict"; disk: SwarmPersistedRootState } | { status: "corrupted" };
+type SnapshotWriteResult = SnapshotMismatch | { status: "cancelled" } |
+  { status: "committed"; rollbackFailed?: true; quarantineRetained?: boolean } |
+  { status: "fenced"; committedOnDisk: boolean };
+interface SnapshotWrite {
+  expectedDisk: SwarmPersistedRootState | null;
+  persisted: SwarmPersistedRootState;
+  reason: Reason;
+  shouldCommit: CommitGuard;
+  needsApproval: boolean;
+}
+
+// Only the transaction holding the path lock can check its own fenced rename for rollback.
+async function matchesSnapshot(
+  path: string, marker: string, expectedDisk: SwarmPersistedRootState | null, reason: Reason, ownPending = false,
+): Promise<SnapshotMismatch | { status: "matched" }> {
+  const pending = await exists(join(marker, "pending"));
+  if (reason !== "reset" && (await exists(path + ".corrupt") || (pending && !ownPending))) {
+    return { status: "corrupted" };
+  }
+  // A failed first publication can leave a valid-looking file. A competing
+  // successful reset removes the pending marker and must win the normal CAS.
+  if (reason === "reset" && !expectedDisk && pending) return { status: "matched" };
+  const disk = await readSnapshot(path);
+  if (expectedDisk && disk === "corrupt" && (await lstat(path)).isDirectory()) {
+    throw new InvalidSwarmSnapshotError("Snapshot path is a directory");
+  }
+  if (!disk) {
+    if (expectedDisk || (reason !== "reset" && await exists(marker))) return { status: "corrupted" };
+    return { status: "matched" };
+  }
+  if (disk === "corrupt" || fileName(disk.serverId, disk.rootCommanderId) !== basename(path)) {
+    return { status: "corrupted" };
+  }
+  return isDeepStrictEqual(disk, expectedDisk) ? { status: "matched" } : { status: "conflict", disk };
+}
+
+async function writeSyncedFile(path: string, json: string) {
+  const file = await open(path, "wx", 0o600);
+  try {
+    await file.writeFile(json);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+}
+
+// Fence creation and rollback must survive a restart. A normal publication
+// has already committed by the time it syncs its parent directory.
+async function syncSnapshotDirectory(directory: string, required = false) {
+  try {
+    const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    await parent.sync().finally(() => parent.close());
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (required && code !== "EINVAL" && code !== "ENOTSUP" && !(process.platform === "win32" && code === "EPERM")) {
+      throw error;
+    }
+  }
+}
+
+async function restoreSnapshot(path: string, previous: SwarmPersistedRootState | null) {
+  if (!previous) return unlink(path);
+  const restoreTmp = join(dirname(path), "." + randomUUID() + ".tmp");
+  try {
+    await writeSyncedFile(restoreTmp, JSON.stringify(previous));
+    await rename(restoreTmp, path);
+  } catch (error) {
+    await unlink(restoreTmp).catch(() => {});
+    throw error;
+  }
+}
+
+// The path lock spans the baseline check, both authorization points and any rollback.
+async function writeSnapshot(
+  path: string, marker: string, { expectedDisk, persisted, reason, shouldCommit, needsApproval }: SnapshotWrite,
+  replace: () => Promise<void>, pendingCreated: () => void,
+): Promise<SnapshotWriteResult> {
+  const baseline = await matchesSnapshot(path, marker, expectedDisk, reason);
+  if (baseline.status !== "matched") return baseline;
+  const added = await mkdir(marker, { recursive: true, mode: 0o700 });
+  if (!added && !expectedDisk && reason !== "reset") return { status: "corrupted" };
+  const pendingMarker = join(marker, "pending");
+  let addedPending = false;
+  let renamed = false;
+  try {
+    if (needsApproval) {
+      addedPending = !!await mkdir(pendingMarker, { recursive: true, mode: 0o700 });
+      pendingCreated();
+      if (!addedPending && reason !== "reset") return { status: "corrupted" };
+      await syncSnapshotDirectory(marker, true);
+      if (added) await syncSnapshotDirectory(dirname(marker), true);
+    }
+    if (!await shouldCommit("beforeRename")) return { status: "cancelled" };
+    await replace();
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      if (addedPending) await rmdir(pendingMarker);
+      if (added) await rmdir(marker);
+    }
+  }
+  await syncSnapshotDirectory(dirname(path));
+  let approved = false;
+  try {
+    // No microtask may invalidate a synchronous verdict before the pending
+    // marker is removed. An asynchronous guard yields only for its verdict.
+    const verdict = shouldCommit("afterRename");
+    approved = typeof verdict === "boolean" ? verdict : await verdict;
+  } catch {
+    // An unavailable guard cannot approve a tentative publication.
+  }
+  if (!approved) {
+    try {
+      const current = await matchesSnapshot(path, marker, persisted, reason, needsApproval);
+      if (current.status !== "matched") return needsApproval ? { status: "fenced", committedOnDisk: true } : current;
+      await restoreSnapshot(path, expectedDisk);
+      await syncSnapshotDirectory(dirname(path), needsApproval);
+    } catch {
+      // The pending marker already fences the unapproved publication.
+      if (needsApproval) return { status: "fenced", committedOnDisk: true };
+      return { status: "committed", rollbackFailed: true };
+    }
+    try {
+      if (addedPending) await rmdir(pendingMarker);
+      if (!expectedDisk && reason !== "reset") await rmdir(marker);
+    } catch {
+      return { status: "fenced", committedOnDisk: false };
+    }
+    return { status: "cancelled" };
+  }
+  if (needsApproval || reason === "reset") {
+    try {
+      if (needsApproval || lstatSync(pendingMarker, { throwIfNoEntry: false })) rmdirSync(pendingMarker);
+      await syncSnapshotDirectory(marker);
+    } catch {
+      return { status: "fenced", committedOnDisk: true };
+    }
+  }
+  if (reason === "reset") {
+    const cleared = await unlink(path + ".corrupt").then(() => true, isMissing);
+    return { status: "committed", quarantineRetained: !cleared };
+  }
+  return { status: "committed" };
+}
+
 interface LifecycleReceipt {
   operationId: string;
   fingerprint: string;
@@ -213,8 +395,52 @@ function retirePermissions(state: SwarmPersistedRootState | null) {
 
 export class InvalidSwarmSnapshotError extends Error {}
 
+function pendingBriefGate(state: SwarmPersistedRootState | null) {
+  if (!state) return;
+  const { serverId, rootCommanderId, board, reservations } = state;
+  if (checkSwarmBriefPlan(board.brief, { briefMode: board.briefMode, newRun: board.status === "completed" }).ok) return;
+  const memberIds = reservations.flatMap(ticket =>
+    ticket.status === "bound" && ticket.boundAgentId ? [ticket.boundAgentId] : []);
+  return { serverId, rootCommanderId, memberIds };
+}
+
+function briefGateChanged(previous: SwarmPersistedRootState | null, current: SwarmPersistedRootState) {
+  return !isDeepStrictEqual(previous?.board.brief, current.board.brief) ||
+    !isDeepStrictEqual(pendingBriefGate(previous), pendingBriefGate(current));
+}
+
+// Compare individual claims, since releasing one path can leave the workspace
+// and every other claim in the index. Adding a task or binding is not a release.
+function releasesWorkspaceClaims(previous: SwarmPersistedRootState, next: SwarmPersistedRootState) {
+  const before = projectWorkspaceClaimRoot(previous).board;
+  const after = projectWorkspaceClaimRoot(next).board;
+  if (before.status !== "completed" && after.status === "completed") return true;
+  const tasks = new Map(after.tasks.map(task => [task.taskId, task]));
+  for (const task of before.tasks) {
+    const active = task.status !== "done" && task.status !== "failed" && task.writePaths.length > 0;
+    if (!task.workspaceId || (!active && !task.exclusiveWorkspace)) continue;
+    const current = tasks.get(task.taskId);
+    if (!current || current.workspaceId !== task.workspaceId || current.attempt !== task.attempt ||
+        (task.exclusiveWorkspace && !current.exclusiveWorkspace)) return true;
+    if (active && (current.status === "done" || current.status === "failed" ||
+        task.writePaths.some(path => !current.writePaths.includes(path)))) return true;
+  }
+  for (const field of ["fileClaims", "returnedWorktrees"] as const) {
+    if (!before[field]?.length) continue;
+    const retained = new Set(after[field]?.map(claim => JSON.stringify(claim)));
+    if (before[field].some(claim => !retained.has(JSON.stringify(claim)))) return true;
+  }
+  return false;
+}
+
 export class SwarmStore {
+  // Root queues are instance-local. A cold reader must wait for the writer's
+  // post-rename approval or compensation, including across store instances.
+  private static readonly snapshotCommitLocks: Queue = new Map();
+  private static readonly snapshotScope = new AsyncLocalStorage<{ directory: string; active: boolean }>();
+  private static readonly briefWatchers = new Map<string, Set<SwarmStore>>();
   private readonly directory: string;
+  private readonly directDirectory?: string;
   private readonly now: () => number;
   private readonly roots = new Map<string, SwarmRootRuntimeState>();
   private readonly claimCoordinators = new Map<string, WorkspaceClaimCoordinator>();
@@ -223,6 +449,9 @@ export class SwarmStore {
   }>();
   private readonly corruptBriefKeys = new Set<string>();
   private activeBriefScanClearEpochs: Map<string, number> | null = null;
+  private briefDirectory?: string;
+  private briefDirectoryIdentity?: string;
+  private briefScanDirty = false;
   private briefScan?: Promise<void>;
   private readonly writes: Queue = new Map();
   private readonly lock = new AsyncLocalStorage<{ key: string; queue: Queue; active: boolean }>();
@@ -239,7 +468,8 @@ export class SwarmStore {
   // The sibling survives removal of swarm-v1 itself. Record each known Root before
   // its first publication so a torn creation or a missing snapshot fails closed.
   private async claimDirectory() {
-    const fence = this.directory + ".claims-v1";
+    const directory = await this.snapshotDirectory();
+    const fence = claimFence(directory);
     const entries = await opendir(fence).catch(error => {
       if (isMissing(error)) return null;
       throw error;
@@ -253,20 +483,31 @@ export class SwarmStore {
     } else {
       if (this.claimDirectorySeen) throw new Error("CLAIM_INDEX_UNAVAILABLE");
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
-      await mkdir(fence, { recursive: true, mode: 0o700 });
     }
     const handle = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     const info = await handle.stat({ bigint: true }).finally(() => handle.close());
     const identity = "v1-" + info.dev + "-" + info.ino;
     if (!info.isDirectory() || (known.length && !known.includes(identity))) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+    // Invalidate an empty preflight scan before this store publishes its
+    // first Root, so a later gate check cannot evict the new binding view.
+    if (this.briefDirectoryIdentity === "missing" && !this.activeBriefScanClearEpochs) {
+      this.invalidateBriefDirectory();
+    }
     if (!known.length) await mkdir(join(fence, identity), { recursive: true, mode: 0o700 });
     this.claimDirectorySeen = true;
-    return { fence, identity, known };
+    return { directory, identity, known };
   }
 
   constructor(options: SwarmStoreOptions = {}) {
     const home = options.paseoHome ?? process.env.PASEO_HOME ?? join(homedir(), ".paseo");
-    this.directory = options.directory ?? join(home, "plugin-data", "paseo-team-manager", "swarm-v1");
+    // The kernel must follow a parent symlink before interpreting a subsequent "..".
+    const raw = options.directory ?? home + sep + join("plugin-data", "paseo-team-manager", "swarm-v1");
+    const absolute = isAbsolute(raw) ? raw : process.cwd() + sep + raw;
+    const { root } = parse(absolute);
+    this.directory = root + absolute.slice(root.length).replace(process.platform === "win32" ? /[\\/]+$/ : /\/+$/, "");
+    // Only append filenames lexically when join() cannot collapse a dot segment.
+    const parts = this.directory.split(process.platform === "win32" ? /[\\/]/ : sep);
+    if (!parts.includes(".") && !parts.includes("..")) this.directDirectory = this.directory;
     this.now = options.now ?? Date.now;
   }
 
@@ -287,10 +528,17 @@ export class SwarmStore {
     return [...this.roots.values()];
   }
 
+  private fenceRoot(key: string) {
+    this.roots.delete(key);
+    this.pendingBriefs.delete(key);
+    this.corruptBriefKeys.add(key);
+  }
+
   // The first host context may be a subscription with no Commander IDs.
   // Discover candidates without hydrating other hosts or requiring a host lookup on an empty store.
   async listPermissionRoots(signal: AbortSignal, includeRuntimeWork = false) {
-    const names = await readdir(this.directory).catch(error => {
+    const directory = await this.snapshotDirectory();
+    const names = await readdir(directory).catch(error => {
       if (isMissing(error)) return [];
       throw error;
     });
@@ -300,7 +548,12 @@ export class SwarmStore {
       if (!/^[a-f0-9]{32}\.json$/.test(key)) continue;
       await this.enqueue(key, async () => {
         const cached = this.roots.get(key);
-        const snapshot = cached ?? await readSnapshot(join(this.directory, key));
+        const { path, pending } = snapshotPaths(directory, key);
+        if (cached && lstatSync(pending, { throwIfNoEntry: false })) return;
+        const snapshot = cached ?? await this.withSnapshotCommitLock(path, async () => {
+          if (await exists(pending)) return null;
+          return readSnapshot(path);
+        });
         if (signal.aborted || this.disposed || !snapshot || snapshot === "corrupt" || cached?.corrupted ||
             fileName(snapshot.serverId, snapshot.rootCommanderId) !== key) return;
         const hasBindings = snapshot.board.status !== "completed" &&
@@ -321,7 +574,8 @@ export class SwarmStore {
   async loadUnfinishedRoots(server: string, ids: readonly string[], signal: AbortSignal) {
     const missing = ids.filter(id => rootCommanderId.safeParse(id).success && !this.getState(server, id));
     if (!missing.length || signal.aborted) return;
-    const names = new Set(await readdir(this.directory).catch(error => {
+    const directory = await this.snapshotDirectory();
+    const names = new Set(await readdir(directory).catch(error => {
       if (isMissing(error)) return [];
       throw error;
     }));
@@ -344,14 +598,82 @@ export class SwarmStore {
   }
 
   private indexBrief(key: string, state: SwarmPersistedRootState) {
-    const { serverId, rootCommanderId, board, reservations } = state;
-    if (checkSwarmBriefPlan(board.brief, { briefMode: board.briefMode, newRun: board.status === "completed" }).ok) {
-      this.pendingBriefs.delete(key);
-      return;
+    const gate = pendingBriefGate(state);
+    if (gate) this.pendingBriefs.set(key, gate);
+    else this.pendingBriefs.delete(key);
+  }
+
+  private async snapshotDirectory() {
+    return this.directDirectory ?? (await this.canonicalDirectory()).path;
+  }
+
+  private async canonicalDirectory(finalCheck = false) {
+    // Strip only missing suffixes. dirname preserves any link/.. in the
+    // existing prefix so realpath resolves it in filesystem order.
+    let directory = this.directory;
+    const missing: string[] = [];
+    let existing: string;
+    for (;;) {
+      try {
+        existing = await realpath(directory);
+        break;
+      } catch (error) {
+        const parent = dirname(directory);
+        if (!isMissing(error) || directory === parent) throw error;
+        const part = basename(directory);
+        // A missing component cannot be traversed, even by "..".
+        if (part === "..") throw error;
+        if (part !== ".") missing.push(part);
+        directory = parent;
+      }
     }
-    const memberIds = reservations.flatMap(ticket =>
-      ticket.status === "bound" && ticket.boundAgentId ? [ticket.boundAgentId] : []);
-    this.pendingBriefs.set(key, { serverId, rootCommanderId, memberIds });
+    const path = join(existing, ...missing.reverse());
+    // Check the original leaf, including dangling links and links followed by "/.".
+    let leaf = this.directory;
+    while (basename(leaf) === ".") leaf = dirname(leaf);
+    // At handoff, sample the leaf synchronously after resolving the prefix.
+    const info = finalCheck
+      ? lstatSync(leaf, { bigint: true, throwIfNoEntry: false })
+      : await lstat(leaf, { bigint: true }).catch(error => {
+        if (isMissing(error)) return null;
+        throw error;
+      });
+    if (info?.isSymbolicLink()) throw new InvalidSwarmSnapshotError("Invalid Swarm snapshot directory");
+    return { path, identity: info ? info.dev + ":" + info.ino : "missing" };
+  }
+
+  private unregisterBriefWatcher() {
+    if (!this.briefDirectory) return;
+    const peers = SwarmStore.briefWatchers.get(this.briefDirectory);
+    peers?.delete(this);
+    if (!peers?.size) SwarmStore.briefWatchers.delete(this.briefDirectory);
+    this.briefDirectory = undefined;
+    this.briefDirectoryIdentity = undefined;
+  }
+
+  private invalidateBriefDirectory() {
+    this.unregisterBriefWatcher();
+    this.briefScan = undefined;
+    this.pendingBriefs.clear();
+    this.corruptBriefKeys.clear();
+    this.roots.clear();
+  }
+
+  // Called under the snapshot lock using the same directory key as the scan.
+  private notifyBriefWatchers() {
+    if (!SwarmStore.briefWatchers.size) return;
+    const directory = SwarmStore.snapshotScope.getStore()!.directory;
+    for (const peer of SwarmStore.briefWatchers.get(directory) ?? []) {
+      if (peer === this || peer.disposed) continue;
+      peer.briefScanDirty = true;
+      if (!peer.activeBriefScanClearEpochs) peer.briefScan = undefined;
+    }
+  }
+
+  private noteCorruptSnapshot(key: string) {
+    if (this.corruptBriefKeys.has(key)) return;
+    this.corruptBriefKeys.add(key);
+    this.notifyBriefWatchers();
   }
 
   private clearCorruptBriefKey(key: string) {
@@ -361,40 +683,73 @@ export class SwarmStore {
   }
 
   // Recover only the gate identities. Do not hydrate, reconcile or quarantine unrelated Roots.
-  private async scanBriefRoots() {
+  private async scanBriefRoots(directory: string) {
     const clearEpochs = new Map<string, number>();
     this.activeBriefScanClearEpochs = clearEpochs;
+    this.briefScanDirty = false;
     try {
-      const names = await readdir(this.directory).catch(error => {
+      const names = await readdir(directory).catch(error => {
         if (isMissing(error)) return [];
         throw error;
       });
+      if (this.disposed) return;
       // Only suspect entries need the Root queue. A load or reset may have cleared them during readdir.
-      const recordCorruption = (key: string, quarantined: boolean) => this.enqueue(key, async () => {
-        if (clearEpochs.has(key)) return;
-        if (quarantined) {
-          const missing = await lstat(join(this.directory, key + ".corrupt")).then(() => false, isMissing);
-          if (missing) return;
-        } else if (this.roots.has(key)) return;
-        this.corruptBriefKeys.add(key);
-      });
-      const coldKeys: string[] = [];
+      const keys = new Set<string>();
       for (const name of names) {
         const match = /^([a-f0-9]{32}\.json)(\.corrupt)?$/.exec(name);
         if (!match) continue;
         const [, key, quarantined] = match;
-        if (quarantined) await recordCorruption(key, true);
-        else if (!this.roots.has(key)) coldKeys.push(key);
+        if (quarantined) {
+          await this.enqueue(key, async () => {
+            if (this.disposed || clearEpochs.has(key)) return;
+            const missing = await lstat(join(directory, name)).then(() => false, isMissing);
+            if (this.disposed) return;
+            if (!missing) this.corruptBriefKeys.add(key);
+          });
+          if (this.disposed) return;
+        } else keys.add(key);
       }
-      for (const key of coldKeys) {
-        const state = await readSnapshot(join(this.directory, key));
-        // A concurrent load or publication supersedes this disk observation.
-        if (!state || this.roots.has(key)) continue;
-        if (state === "corrupt" || fileName(state.serverId, state.rootCommanderId) !== key) {
-          await recordCorruption(key, false);
-        } else {
+      // A crash can leave a pending marker before the snapshot first appears.
+      const markers = await readdir(claimFence(directory)).catch(error => {
+        if (isMissing(error)) return [];
+        throw error;
+      });
+      if (this.disposed) return;
+      for (const key of markers) {
+        if (/^[a-f0-9]{32}\.json$/.test(key) && !this.corruptBriefKeys.has(key)) keys.add(key);
+      }
+      for (const key of keys) {
+        if (clearEpochs.has(key)) continue;
+        const { path, pending } = snapshotPaths(directory, key);
+        await this.withSnapshotCommitLock(path, async () => {
+          if (this.disposed || clearEpochs.has(key)) return;
+          const fenced = await exists(pending);
+          if (this.disposed) return;
+          if (fenced) {
+            this.fenceRoot(key);
+            return;
+          }
+          const state = await readSnapshot(path);
+          if (this.disposed || !state) return;
+          if (state === "corrupt" || fileName(state.serverId, state.rootCommanderId) !== key) {
+            this.corruptBriefKeys.add(key);
+            return;
+          }
+          const quarantined = !await lstat(path + ".corrupt").then(() => false, isMissing);
+          if (this.disposed) return;
+          if (quarantined) {
+            this.corruptBriefKeys.add(key);
+            return;
+          }
+          // A peer reset can replace a cached corrupt placeholder with a new
+          // run even when neither snapshot has a pending Brief.
+          const loaded = this.roots.get(key);
+          if (loaded && !loaded.corrupted && !briefGateChanged(loaded, state)) return;
+          if (loaded) this.roots.delete(key);
+          if (this.corruptBriefKeys.has(key)) this.clearCorruptBriefKey(key);
           this.indexBrief(key, state);
-        }
+        });
+        if (this.disposed) return;
       }
     } finally {
       this.activeBriefScanClearEpochs = null;
@@ -402,12 +757,59 @@ export class SwarmStore {
   }
 
   async readPendingBriefGateState() {
-    this.briefScan ??= this.scanBriefRoots().catch(error => {
+    const scope = SwarmStore.snapshotScope.getStore();
+    let retriedReplacement = false;
+    // A previously missing leaf can become a symlink without notifying the
+    // old watcher. Validate the directory even when enumeration is cached.
+    for (;;) {
+      if (this.disposed) throw new Error("SwarmStore is disposed");
+      const previous = this.briefScan;
+      const current = await this.canonicalDirectory().catch(error => {
+        if (this.activeBriefScanClearEpochs) this.briefScanDirty = true;
+        else if (!this.disposed && this.briefDirectory) this.invalidateBriefDirectory();
+        throw error;
+      });
+      if (this.disposed) throw new Error("SwarmStore is disposed");
+      if (scope?.active && scope.directory === current.path) {
+        throw new InvalidSwarmSnapshotError("Cannot verify a Brief during its own publication");
+      }
+      if (previous !== this.briefScan) continue;
+      if (this.briefDirectory && (this.briefDirectory !== current.path || this.briefDirectoryIdentity !== current.identity)) {
+        if (this.activeBriefScanClearEpochs) {
+          this.briefScanDirty = true;
+          await previous;
+          continue;
+        }
+        this.invalidateBriefDirectory();
+      }
+      if (!this.briefDirectory) {
+        const peers = SwarmStore.briefWatchers.get(current.path) ?? new Set<SwarmStore>();
+        peers.add(this);
+        SwarmStore.briefWatchers.set(current.path, peers);
+        this.briefDirectory = current.path;
+        this.briefDirectoryIdentity = current.identity;
+      }
+      const scan = this.briefScan ??= this.scanBriefRoots(this.directDirectory ?? current.path);
+      try {
+        await scan;
+        if (this.disposed) throw new Error("SwarmStore is disposed");
+        if (this.briefScan !== scan) continue;
+        const verified = await this.canonicalDirectory(true);
+        if (this.disposed) throw new Error("SwarmStore is disposed");
+        if (this.briefScan !== scan) continue;
+        if (verified.path !== current.path || verified.identity !== current.identity) {
+          this.invalidateBriefDirectory();
+          if (retriedReplacement) throw new InvalidSwarmSnapshotError("Unstable Swarm snapshot directory");
+          retriedReplacement = true;
+          continue;
+        }
+      } catch (error) {
+        if (this.briefScan === scan) this.invalidateBriefDirectory();
+        throw error;
+      }
+      if (!this.briefScanDirty) return { roots: [...this.pendingBriefs.values()], corruptKeys: new Set(this.corruptBriefKeys) };
       this.briefScan = undefined;
-      throw error;
-    });
-    await this.briefScan;
-    return { roots: [...this.pendingBriefs.values()], corruptKeys: new Set(this.corruptBriefKeys) };
+    }
   }
 
   /** Index recovery reads cold Roots too. A missing or quarantined holder must fence new claims. */
@@ -416,8 +818,12 @@ export class SwarmStore {
     const claimRoots: WorkspaceClaimRoot[] = [];
     const incomplete = { complete: false, roots, claimRoots, version: undefined, rootDigests: undefined };
     try {
-      const { fence, known, identity } = await this.claimDirectory();
-      const names = new Set(await readdir(this.directory));
+      // A guard can request a scan through either store. Waiting for its own
+      // publication would deadlock, and reading the tentative file is unsafe.
+      const scope = SwarmStore.snapshotScope.getStore();
+      if (scope?.active && scope.directory === (await this.canonicalDirectory()).path) return incomplete;
+      const { directory, known, identity } = await this.claimDirectory();
+      const names = new Set(await readdir(directory));
       for (const entry of known) {
         if (entry !== identity && (!/^[a-f0-9]{32}\.json$/.test(entry) || !names.has(entry))) return incomplete;
       }
@@ -427,9 +833,15 @@ export class SwarmStore {
       for (const name of names) {
         if (/^[a-f0-9]{32}\.json\.corrupt$/.test(name)) return incomplete;
         if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
-        const state = await readSnapshot(join(this.directory, name));
-        if (!state || state === "corrupt" || fileName(state.serverId, state.rootCommanderId) !== name) return incomplete;
-        if (!known.includes(name)) await mkdir(join(fence, name), { recursive: true, mode: 0o700 });
+        const { path, marker, pending } = snapshotPaths(directory, name);
+        const state = await this.withSnapshotCommitLock(path, async () => {
+          if (await exists(pending)) return null;
+          const snapshot = await readSnapshot(path);
+          if (!snapshot || snapshot === "corrupt" || fileName(snapshot.serverId, snapshot.rootCommanderId) !== name) return null;
+          if (!known.includes(name)) await mkdir(marker, { recursive: true, mode: 0o700 });
+          return snapshot;
+        });
+        if (!state) return incomplete;
         if (state.serverId !== server) continue;
         // A rebuild must respect holders still published in memory. Compare before
         // filtering completed snapshots, since an external edit could retire a Root.
@@ -457,14 +869,22 @@ export class SwarmStore {
   private serialize<T>(key: string, fn: () => T | Promise<T>): Promise<T> {
     const parent = this.lock.getStore();
     const queue = parent?.active && parent.key === key ? parent.queue : this.writes;
-    const previous = queue.get(key) ?? Promise.resolve();
-    const operation = previous.then(fn);
-    const settled = operation.then(() => {}, () => {});
-    queue.set(key, settled);
-    void settled.then(() => {
-      if (queue.get(key) === settled) queue.delete(key);
+    return serializeOperation(queue, key, fn);
+  }
+
+  private async withSnapshotCommitLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
+    const { path: directory } = await this.canonicalDirectory();
+    if (!this.directDirectory && dirname(path) !== directory) {
+      throw new InvalidSwarmSnapshotError("Swarm snapshot directory changed");
+    }
+    return serializeOperation(SwarmStore.snapshotCommitLocks, join(directory, basename(path)), async () => {
+      const scope = { directory, active: true };
+      try {
+        return await SwarmStore.snapshotScope.run(scope, fn);
+      } finally {
+        scope.active = false;
+      }
     });
-    return operation;
   }
 
   /** Only for short local operations. Take host snapshots before entering the queue.
@@ -491,36 +911,65 @@ export class SwarmStore {
     key: string, serverId: string, rootCommanderId: string,
     { readOnly, unfinishedOnly }: { readOnly?: boolean; unfinishedOnly?: boolean } = {},
   ): Promise<SwarmRootRuntimeState | null> {
+    const directory = this.directDirectory ?? await this.snapshotDirectory();
+    const { path, marker, pending } = snapshotPaths(directory, key);
     const cached = this.roots.get(key);
-    if (cached) return cached;
-    const path = join(this.directory, key);
-    const snapshot = await readSnapshot(path);
-    if (unfinishedOnly && (!snapshot || snapshot === "corrupt" ||
-        (snapshot.board.status === "completed" && !snapshot.permissionDeliveries?.length) ||
-        snapshot.serverId !== serverId || snapshot.rootCommanderId !== rootCommanderId)) return null;
+    // Subscription sync consumes a hot Root in the current turn. Only a fence
+    // or a cold read needs to wait behind an in-flight publication.
+    if (cached && !cached.corrupted && !lstatSync(pending, { throwIfNoEntry: false })) return cached;
     const quarantine = path + ".corrupt";
-    if (snapshot && snapshot !== "corrupt" && snapshot.serverId === serverId && snapshot.rootCommanderId === rootCommanderId) {
-      // A read-only subscription may hydrate a valid replacement before the first Brief scan.
-      const missing = await lstat(quarantine).then(() => false, isMissing);
-      if (missing) this.clearCorruptBriefKey(key);
-      else this.corruptBriefKeys.add(key);
+    const snapshot = await this.withSnapshotCommitLock(path, async () => {
+      if (await exists(pending)) {
+        this.noteCorruptSnapshot(key);
+        this.fenceRoot(key);
+        if (readOnly) throw new InvalidSwarmSnapshotError("Unapproved Swarm snapshot");
+        return "corrupt" as const;
+      }
+      const disk = await readSnapshot(path);
+      if (unfinishedOnly && (!disk || disk === "corrupt" ||
+          (disk.board.status === "completed" && !disk.permissionDeliveries?.length) ||
+          disk.serverId !== serverId || disk.rootCommanderId !== rootCommanderId)) return null;
+      if (disk && disk !== "corrupt" && disk.serverId === serverId && disk.rootCommanderId === rootCommanderId) {
+        // A read-only subscription may hydrate a valid replacement before the first Brief scan.
+        const missing = await lstat(quarantine).then(() => false, isMissing);
+        if (missing) this.clearCorruptBriefKey(key);
+        else this.noteCorruptSnapshot(key);
+        return disk;
+      }
+      if (disk === null) {
+        // Only an actual quarantine can authorize a reset. Never synthesize a
+        // resettable Root from a marker whose snapshot disappeared.
+        try {
+          await lstat(quarantine);
+          this.noteCorruptSnapshot(key);
+        } catch (error) {
+          if (!isMissing(error)) throw error;
+          if (!await lstat(marker).then(() => false, isMissing)) {
+            this.noteCorruptSnapshot(key);
+            if (readOnly) throw new InvalidSwarmSnapshotError("Missing fenced Swarm snapshot");
+          }
+          return null;
+        }
+      } else {
+        if (readOnly) {
+          this.noteCorruptSnapshot(key);
+          throw new InvalidSwarmSnapshotError("Invalid Swarm snapshot");
+        }
+        await rename(path, quarantine).catch(() => {});
+        this.corruptBriefKeys.add(key);
+        this.notifyBriefWatchers();
+      }
+      return "corrupt" as const;
+    });
+    if (!snapshot) return null;
+    if (snapshot !== "corrupt") {
       const state = immutable({ ...snapshot, reconciled: false, corrupted: false });
       this.cacheRoot(key, state);
       return state;
     }
-
-    // The quarantine file doubles as a durable fence across subsequent restarts.
-    if (snapshot === null) {
-      try {
-        await lstat(quarantine);
-      } catch (error) {
-        if (isMissing(error)) return null;
-        throw error;
-      }
-    } else {
-      this.corruptBriefKeys.add(key);
-      if (readOnly) throw new InvalidSwarmSnapshotError("Invalid Swarm snapshot");
-      await rename(path, quarantine).catch(() => {});
+    if (cached?.corrupted) {
+      this.cacheRoot(key, cached);
+      return cached;
     }
     const nowMs = this.now();
     const empty = createSwarmBoard({ serverId, rootCommanderId, runId: randomUUID(), generation: 1, nowMs });
@@ -552,8 +1001,8 @@ export class SwarmStore {
   // The claim sentinel is separate from snapshot enumeration. Retain only a
   // decimal high-water mark, keyed by the existing server/Root filename.
   private async generationFloor(key: string) {
-    const { fence, identity } = await this.claimDirectory();
-    const directory = join(fence, identity);
+    const { identity, directory: base } = await this.claimDirectory();
+    const directory = join(claimFence(base), identity);
     const path = join(directory, key + ".generation");
     const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
       if (isMissing(error)) return null;
@@ -585,13 +1034,7 @@ export class SwarmStore {
     if (floor >= generation) return;
     const tmp = join(directory, "." + randomUUID() + ".tmp");
     try {
-      const file = await open(tmp, "wx", 0o600);
-      try {
-        await file.writeFile(String(generation));
-        await file.sync();
-      } finally {
-        await file.close();
-      }
+      await writeSyncedFile(tmp, String(generation));
       await rename(tmp, path);
       if (process.platform !== "win32") {
         const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -602,10 +1045,17 @@ export class SwarmStore {
     }
   }
 
-  private async writeSnapshot(path: string, json: string, shouldCommit?: CommitGuard): Promise<boolean> {
-    const tmp = join(this.directory, "." + randomUUID() + ".tmp");
+  // Existing dispatch observers consume the publication bit. The caller also
+  // needs the precise transaction result, including the winning disk snapshot.
+  private async writeSnapshot(
+    path: string, json: string, options: SnapshotWrite & { report: (result: SnapshotWriteResult) => void },
+  ): Promise<boolean> {
+    const tmp = join(dirname(path), "." + randomUUID() + ".tmp");
+    let renamed = false;
     try {
-      const { fence } = await this.claimDirectory();
+      const { directory: base } = await this.claimDirectory();
+      const { path: target, marker } = snapshotPaths(base, basename(path));
+      if (path !== target) throw new InvalidSwarmSnapshotError("Swarm snapshot directory changed");
       if (process.platform !== "win32") {
         const directory = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
         try {
@@ -614,45 +1064,44 @@ export class SwarmStore {
           await directory.close();
         }
       }
-      const file = await open(tmp, "wx", 0o600);
-      try {
-        await file.writeFile(json);
-        await file.sync();
-      } finally {
-        await file.close();
+      await writeSyncedFile(tmp, json);
+      if (!await options.shouldCommit("prepare")) {
+        options.report({ status: "cancelled" });
+        return false;
       }
-      if (shouldCommit && !await shouldCommit("prepare")) return false;
-      const marker = join(fence, basename(path));
-      const added = await mkdir(marker, { recursive: true, mode: 0o700 });
-      try {
-        if (shouldCommit && !await shouldCommit("beforeRename")) {
-          if (added) await rmdir(marker);
-          return false;
+      const result = await this.withSnapshotCommitLock(path, async () => {
+        let outcome: SnapshotWriteResult | undefined;
+        try {
+          outcome = await writeSnapshot(path, marker, options, async () => {
+            await rename(tmp, path);
+            renamed = true;
+          }, () => this.notifyBriefWatchers());
+          return outcome;
+        } finally {
+          if (options.needsApproval || options.reason === "reset" || outcome?.status === "fenced" ||
+              outcome?.status === "corrupted" ||
+              (outcome?.status === "committed" && briefGateChanged(options.expectedDisk, options.persisted))) {
+            this.notifyBriefWatchers();
+          }
         }
-        await rename(tmp, path);
-      } catch (error) {
-        if (added) await rmdir(marker).catch(() => {});
-        throw error;
-      }
-      // A directory sync can be unsupported (EPERM/EINVAL). The rename is
-      // already committed, so never report a pre-commit failure past this point.
-      const parent = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
-        .catch(() => null);
-      if (parent) {
-        await parent.sync().catch(() => {});
-        await parent.close().catch(() => {});
-      }
-      return true;
+      });
+      options.report(result);
+      return result.status === "committed";
     } finally {
-      await unlink(tmp).catch(() => {});
+      if (!renamed) await unlink(tmp).catch(() => {});
     }
   }
 
   private async commit(
     key: string, candidate: SwarmPersistedRootState, reconciled: boolean, reason: Reason,
     shouldCommit?: CommitGuard, beforePublish?: () => void, context?: SwarmRootPatch["context"],
-    { parentAlertOverflowDelta }: { parentAlertOverflowDelta?: number } = {},
+    { parentAlertOverflowDelta, expectedDisk: base }: {
+      parentAlertOverflowDelta?: number;
+      expectedDisk?: SwarmPersistedRootState;
+    } = {},
   ): Promise<SwarmStoreResult> {
+    // A reset can replace a missing snapshot or a publication still fenced as pending.
+    const expectedDisk = reason === "reset" ? null : base ?? persistedSnapshot(this.roots.get(key));
     const privateState = swarmPrivateFields(candidate);
     if (Object.keys(privateState).length) {
       try {
@@ -689,52 +1138,51 @@ export class SwarmStore {
     if (!parsed.success) return { ok: false, code: "INVALID_SNAPSHOT" };
     const json = JSON.stringify(parsed.data);
     if (Buffer.byteLength(json, "utf8") > MAX_SWARM_SNAPSHOT_BYTES) return { ok: false, code: "SNAPSHOT_TOO_LARGE" };
-    const path = join(this.directory, key);
-    let diskCommitted = false;
-    let rollbackFailed = false;
-    const finish = this.claimCoordinators.get(candidate.serverId)?.trackLocalWrite(this.roots.get(key), parsed.data);
+    // Optional fields explicitly cleared with undefined disappear on disk. Keep
+    // the published baseline identical to what a cold reader will compare.
+    const persisted: SwarmPersistedRootState = JSON.parse(json);
+    // Cold retirement supplies its own disk baseline. A guarded ordinary
+    // transition can also release just one claim or open a Brief gate.
+    const needsApproval = !!shouldCommit && (!expectedDisk || !!base ||
+      (persisted.board.brief?.status === "pending" && !isDeepStrictEqual(expectedDisk.board.brief, persisted.board.brief)) ||
+      (expectedDisk.board.brief?.status === "pending" && !persisted.board.brief) ||
+      (!!pendingBriefGate(expectedDisk) && !pendingBriefGate(persisted)) ||
+      releasesWorkspaceClaims(expectedDisk, persisted));
+    const finish = this.claimCoordinators.get(candidate.serverId)?.trackLocalWrite(this.roots.get(key), persisted);
     let committed = false;
+    let outcome!: SnapshotWriteResult;
     try {
-      if (!await this.writeSnapshot(path, json, shouldCommit)) return { ok: false, code: "VERSION_CONFLICT" };
-      diskCommitted = true;
-
-      // A resume or cancellation can arrive while rename is in flight. Restore
-      // the still-published snapshot under the same Root lock before any reader runs.
-      let approved = true;
-      try {
-        const result = shouldCommit?.("afterRename") ?? true;
-        approved = typeof result === "boolean" ? result : await result;
-      } catch {
-        approved = false;
-      }
-      if (!approved) {
-        const current = this.roots.get(key);
-        if (!current || current.corrupted) {
-          // A first run has no previous file. A reset still has its quarantine.
-          const { fence } = await this.claimDirectory();
-          await unlink(path);
-          if (!current) await rmdir(join(fence, key)).catch(() => {});
-        } else {
-          const { reconciled, corrupted, ...previous } = current;
-          await this.writeSnapshot(path, JSON.stringify(previous));
-        }
-        return { ok: false, code: "VERSION_CONFLICT" };
-      }
-      committed = true;
+      const directory = await this.snapshotDirectory();
+      const { path } = snapshotPaths(directory, key);
+      committed = await this.writeSnapshot(path, json, {
+        expectedDisk, persisted, reason, needsApproval, shouldCommit: shouldCommit ?? (() => true),
+        report(result) { outcome = result; },
+      });
     } catch {
-      if (!diskCommitted) return { ok: false, code: "WRITE_FAILED" };
-      // The first rename still owns the path. Publish that snapshot before reporting the failed rollback.
-      rollbackFailed = true;
+      return { ok: false, code: "WRITE_FAILED" };
     } finally {
-      finish?.(committed || rollbackFailed);
+      finish?.(committed);
+    }
+    switch (outcome.status) {
+      case "conflict":
+        this.roots.delete(key);
+        this.clearCorruptBriefKey(key);
+        this.indexBrief(key, outcome.disk);
+        return { ok: false, code: "VERSION_CONFLICT" };
+      case "cancelled":
+        return { ok: false, code: "VERSION_CONFLICT" };
+      case "corrupted":
+        this.fenceRoot(key);
+        return { ok: false, code: "SNAPSHOT_CORRUPTED" };
+      case "fenced":
+        this.fenceRoot(key);
+        return outcome.committedOnDisk ? committedWriteFailure(persisted) : { ok: false, code: "WRITE_FAILED" };
     }
     if (reason === "reset") {
-      // A failed quarantine removal must keep the gate closed across this process and the next.
-      const cleared = await unlink(path + ".corrupt").then(() => true, isMissing);
-      if (cleared) this.clearCorruptBriefKey(key);
-      else this.corruptBriefKeys.add(key);
+      if (outcome.quarantineRetained) this.corruptBriefKeys.add(key);
+      else this.clearCorruptBriefKey(key);
     }
-    const state = immutable({ ...parsed.data, reconciled, corrupted: false });
+    const state = immutable({ ...persisted, reconciled, corrupted: false });
     // Disk has committed. Keep the synchronous handoff and publication in the same turn.
     try {
       beforePublish?.();
@@ -747,7 +1195,7 @@ export class SwarmStore {
       ticket.status === "bound" && previous.get(ticket.dispatchId) !== ticket.boundAgentId)
       .map(ticket => Object.freeze({ runId: ticket.runId, taskId: ticket.taskId, attempt: ticket.taskAttempt ?? 1 }));
     const published = this.publish(key, state, reason, Object.freeze(bindings));
-    if (rollbackFailed) return committedWriteFailure(state);
+    if (outcome.rollbackFailed) return committedWriteFailure(state);
     return published;
   }
 
@@ -782,6 +1230,7 @@ export class SwarmStore {
     const key = fileName(serverId, rootCommanderId);
     return this.enqueue<SwarmStoreResult>(key, async () => {
       const prev = await this.load(key, serverId, rootCommanderId);
+      if (!prev && this.corruptBriefKeys.has(key)) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
       if (shouldCommit && !await shouldCommit("prepare")) return { ok: false, code: "VERSION_CONFLICT" };
       if (mode === "reset" && !prev?.corrupted) return { ok: false, code: "INVALID_TRANSITION" };
       if (mode === "ensure" && prev) {
@@ -829,6 +1278,10 @@ export class SwarmStore {
 
   /** A snapshot obtained before an external call may only replace that exact state. */
   saveState(base: SwarmRootRuntimeState, patch: SwarmRootPatch) {
+    // Reconciliation alone only changes the in-memory flag, even for a fenced Brief.
+    if (patch.markReconciled && Object.keys(patch).length === 1) {
+      return this.markReconciled(base.serverId, base.rootCommanderId, base);
+    }
     // Fold lease renewal into the automatic job's own write. Never replace the digest,
     // extend a delivered ticket or revive a released, expired or consumed reservation.
     if (patch.dispatchJobs && this.pendingManualLeases.size) {
@@ -877,6 +1330,32 @@ export class SwarmStore {
       if (state.corrupted) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
       if (expected && state !== expected) return { ok: false, code: "VERSION_CONFLICT" };
       return update(key, state);
+    });
+  }
+
+  /** Cold recovery can finish a run and retire its last claims in one publication. */
+  retireWorkspaceClaims(
+    serverId: string, rootCommanderId: string,
+    prepare: (state: SwarmRootRuntimeState) => Pick<SwarmPersistedRootState, "board" | "reservations"> | null,
+    canWrite: () => boolean,
+  ): Promise<SwarmStoreResult> {
+    const key = fileName(serverId, rootCommanderId);
+    return this.withRootLock<SwarmStoreResult>(serverId, rootCommanderId, async () => {
+      const state = await this.load(key, serverId, rootCommanderId, { readOnly: true });
+      if (!state || state.corrupted) return { ok: false, code: "SNAPSHOT_CORRUPTED" };
+      const patch = prepare(state);
+      if (!patch || !canWrite()) return { ok: false, code: "VERSION_CONFLICT" };
+      // A rename can overwrite a read-only file, and writeSnapshot normally tightens directory permissions.
+      const directory = await this.snapshotDirectory();
+      const { path } = snapshotPaths(directory, key);
+      if (process.platform !== "win32" &&
+          (!((await lstat(path)).mode & 0o222) || !((await lstat(directory)).mode & 0o222))) {
+        return { ok: false, code: "WRITE_FAILED" };
+      }
+      const { reconciled, corrupted, ...previous } = state;
+      return this.commit(key, {
+        ...previous, ...patch, updatedAtMs: Math.max(previous.updatedAtMs, patch.board.updatedAtMs),
+      }, reconciled, "lifecycle", () => !this.disposed && canWrite(), undefined, undefined, { expectedDisk: previous });
     });
   }
 
@@ -978,7 +1457,8 @@ export class SwarmStore {
   ) => Promise<unknown>): Promise<number> {
     return this.enqueue("prune", async () => {
       z.int().nonnegative().parse(nowMs);
-      const entries = await readdir(this.directory, { withFileTypes: true }).catch(error => {
+      const directory = await this.snapshotDirectory();
+      const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
         if (isMissing(error)) return [];
         throw error;
       });
@@ -986,21 +1466,22 @@ export class SwarmStore {
       let removed = 0;
       for (let i = 0; i < Math.min(limit, names.length); i++) {
         const name = names[this.pruneCursor++ % names.length];
-        const path = join(this.directory, name);
-        const candidate = await readSnapshot(path);
+        const { path, marker, pending } = snapshotPaths(directory, name);
+        const candidate = await this.withSnapshotCommitLock(path, async () =>
+          await exists(pending) ? null : readSnapshot(path));
         if (!candidate || candidate === "corrupt" || fileName(candidate.serverId, candidate.rootCommanderId) !== name ||
             !safeToPrune(candidate) || nowMs - candidate.updatedAtMs <= SWARM_SNAPSHOT_RETENTION_MS) continue;
         // Take workspace gates before the Root queue and recheck the candidate under both locks.
-        const remove = () => this.serialize(name, async () => {
-          if (!isDeepStrictEqual(await readSnapshot(path), candidate)) return { ok: false };
+        const remove = () => this.serialize(name, () => this.withSnapshotCommitLock(path, async () => {
+          if (await exists(pending) || !isDeepStrictEqual(await readSnapshot(path), candidate)) return { ok: false };
           await this.retainGeneration(name, candidate.runGeneration);
           await unlink(path);
-          await rmdir(join(this.directory + ".claims-v1", name)).catch(() => {});
+          await rmdir(marker).catch(() => {});
           this.roots.delete(name);
           this.pendingBriefs.delete(name);
           removed++;
           return { ok: true };
-        });
+        }));
         if (withIndex) await withIndex(candidate, remove);
         else await remove();
       }
@@ -1014,13 +1495,18 @@ export class SwarmStore {
 
   async dispose() {
     this.disposed = true;
+    this.unregisterBriefWatcher();
+    const scan = this.briefScan;
+    this.briefScan = undefined;
     this.listeners.clear();
-    await this.flush();
+    await Promise.allSettled([this.flush(), scan]);
     this.lock.disable();
     this.roots.clear();
     this.claimCoordinators.clear();
     this.pendingBriefs.clear();
     this.corruptBriefKeys.clear();
     this.activeBriefScanClearEpochs = null;
+    this.briefScan = undefined;
+    this.briefScanDirty = false;
   }
 }

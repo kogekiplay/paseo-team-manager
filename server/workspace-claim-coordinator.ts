@@ -132,6 +132,7 @@ type Workspace = NonNullable<Awaited<ReturnType<ReturnType<HostPaseoApi["workspa
 export interface WorkspaceClaimPorts {
   loadRoots(serverId: string): Promise<{ complete: boolean; roots: readonly WorkspaceClaimRoot[]; version?: string; rootDigests?: ReadonlyMap<string, string> }>;
   resolveWorkspace(serverId: string, workspaceId: string): Promise<Pick<Workspace, "id" | "workspaceDirectory"> | null>;
+  retireArchivedMissingWorkspaceRoot?(serverId: string, root: WorkspaceClaimRoot, workspaceId: string): Promise<boolean>;
   caseInsensitive?: boolean;
 }
 export interface WorkspaceClaimScope {
@@ -182,6 +183,7 @@ interface Entry {
   ownerAgentId: string | null;
   attempt: number;
 }
+
 class Index extends Map<string, Entry[]> {
   readonly version?: string;
   readonly hasRootDigests: boolean;
@@ -408,12 +410,20 @@ export class WorkspaceClaimCoordinator {
     return !!this.lock.getStore()?.active;
   }
 
-  async location(serverId: string, workspaceId: string): Promise<Location> {
+  private async resolveLocation(serverId: string, workspaceId: string): Promise<Location | null> {
+    if (!workspaceId) throw new Error("UNVERIFIED_WORKSPACE");
     const workspace = await this.ports.resolveWorkspace(serverId, workspaceId);
-    if (!workspaceId || workspace?.id !== workspaceId || !isAbsolute(workspace.workspaceDirectory)) {
+    if (workspace === null) return null;
+    if (workspace?.id !== workspaceId || !isAbsolute(workspace.workspaceDirectory)) {
       throw new Error("UNVERIFIED_WORKSPACE");
     }
     return physicalLocation(serverId, workspace.workspaceDirectory);
+  }
+
+  async location(serverId: string, workspaceId: string): Promise<Location> {
+    const location = await this.resolveLocation(serverId, workspaceId);
+    if (!location) throw new Error("UNVERIFIED_WORKSPACE");
+    return location;
   }
 
   async verifyCheckout(
@@ -440,9 +450,9 @@ export class WorkspaceClaimCoordinator {
     return { checkoutKey: target.key, directoryKey: actual.key };
   }
 
-  private async entries(root: WorkspaceClaimRoot, locations: Map<string, Location>, restoring: boolean) {
-    if (root.corrupted || !root.rootCommanderId) throw new Error("INVALID_ROOT");
-    root = projectWorkspaceClaimRoot(root);
+  private async entries(snapshot: WorkspaceClaimRoot, locations: Map<string, Location>) {
+    if (snapshot.corrupted || !snapshot.rootCommanderId) throw new Error("INVALID_ROOT");
+    const root = projectWorkspaceClaimRoot(snapshot);
     const result: Entry[] = [];
     const tasks = new Map(root.board.tasks.map(task => [task.taskId, task]));
     const claims = root.board.fileClaims ?? [];
@@ -452,9 +462,6 @@ export class WorkspaceClaimCoordinator {
     const active = (task: ClaimTask) => task.status !== "done" && task.status !== "failed";
     const add = async (task: ClaimTask, workspaceId: string | undefined, raw: string, source: Entry["source"], exclusive = false) => {
       if (!workspaceId) throw new Error("UNVERIFIED_WORKSPACE");
-      if (restoring && !locations.has(workspaceId)) {
-        locations.set(workspaceId, await this.location(root.serverId, workspaceId));
-      }
       const location = locations.get(workspaceId);
       if (!location) throw new Error("UNLOCKED_WORKSPACE");
       const { path, pathType } = await checkedPath(location.directory, raw, source === "dynamic");
@@ -495,11 +502,12 @@ export class WorkspaceClaimCoordinator {
     return result;
   }
 
-  private async recover(serverId: string, claims: ServerClaims) {
+  private async recover(serverId: string, claims: ServerClaims, callerRootId: string) {
     // A disjoint lease may still be settling after another lease invalidated the index.
     const outstanding = [...this.gates].filter(([key]) => JSON.parse(key)[0] === serverId);
     await Promise.all(outstanding.map(([, gate]) => gate.done));
-    for (let attempt = 0; attempt < MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS; attempt++) {
+    const retired = new Set<string>();
+    rebuild: for (let attempt = 0; attempt < MAX_WORKSPACE_CLAIM_ACQUIRE_ATTEMPTS; attempt++) {
       if (claims.publishing.size) {
         await Promise.all(claims.publishing.values());
         if (claims.publishing.size) continue;
@@ -511,7 +519,9 @@ export class WorkspaceClaimCoordinator {
       const index = new Index(snapshot, epoch);
       const digests = new Map<string, string>();
       for (const root of snapshot.roots) {
-        if (root.serverId !== serverId || digests.has(root.rootCommanderId)) throw new Error("INVALID_ROOT");
+        if (root.serverId !== serverId || root.corrupted || !root.rootCommanderId || digests.has(root.rootCommanderId)) {
+          throw new Error("INVALID_ROOT");
+        }
         digests.set(root.rootCommanderId, workspaceClaimDigest(root));
       }
       for (const [id, trusted] of claims.trustedRootDigests) {
@@ -519,7 +529,24 @@ export class WorkspaceClaimCoordinator {
       }
       const locations = new Map<string, Location>();
       for (const root of snapshot.roots) {
-        const entries = await this.entries(root, locations, true);
+        for (const id of workspaceClaimIds(root)) {
+          const key = JSON.stringify([root.rootCommanderId, id]);
+          if (retired.has(key)) throw new Error("UNVERIFIED_WORKSPACE");
+          if (locations.has(id)) continue;
+          const location = await this.resolveLocation(serverId, id);
+          if (location) {
+            locations.set(id, location);
+            continue;
+          }
+          if (root.rootCommanderId === callerRootId || claims.localWriteEpoch !== epoch ||
+              await this.ports.retireArchivedMissingWorkspaceRoot?.(serverId, root, id).catch(() => false) !== true) {
+            throw new Error("UNVERIFIED_WORKSPACE");
+          }
+          // Retirement is a disk publication. Rebuild from scratch, even if the checkout has since returned.
+          retired.add(key);
+          continue rebuild;
+        }
+        const entries = await this.entries(root, locations);
         if (findConflicts(entries, index, root.rootCommanderId, this.ports.caseInsensitive, true).length) {
           throw new Error("AMBIGUOUS_INDEX");
         }
@@ -560,7 +587,7 @@ export class WorkspaceClaimCoordinator {
       // Store-only writes can shrink the physical footprint. Only a lease may grow it.
       const held = claims.current.get(rootCommanderId) ?? [];
       const locations = new Map(held.map(entry => [entry.workspaceId, entry.location]));
-      const entries = await this.entries(next, locations, false);
+      const entries = await this.entries(next, locations);
       if (!entries.every(entry => held.some(old => old.key === entry.key && old.path === entry.path &&
         old.taskId === entry.taskId && old.attempt === entry.attempt && old.source === entry.source &&
         old.exclusive === entry.exclusive))) return;
@@ -635,9 +662,9 @@ export class WorkspaceClaimCoordinator {
   private async acquire<T>(scope: WorkspaceClaimScope, operation: (lease: WorkspaceClaimLease) => Promise<T>):
     Promise<T | ClaimFailure | typeof retryAcquisition> {
     const { serverId, rootCommanderId } = scope;
-    if (!serverId || !rootCommanderId) return unavailable();
+    if (!serverId || !rootCommanderId || this.isWorkspaceLockHeld()) return unavailable();
     const claims = this.serverClaims(serverId);
-    const pending = claims.pending ??= this.recover(serverId, claims);
+    const pending = claims.pending ??= this.recover(serverId, claims, rootCommanderId);
     let index: Index;
     try {
       index = await pending;
@@ -695,7 +722,7 @@ export class WorkspaceClaimCoordinator {
         active = false;
         let entries: Entry[];
         try {
-          entries = await this.entries(candidate, locations, false);
+          entries = await this.entries(candidate, locations);
           if (entries.length) await refreshExternalPaths(index, rootCommanderId, locations);
           // resolveWorkspace can invoke an SDK refresh. Only use local filesystem
           // evidence while either the workspace gates or the Root lock is held.

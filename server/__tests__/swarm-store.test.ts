@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import syncFs, { existsSync, readFileSync } from "node:fs";
 import fs, { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -8,7 +8,8 @@ import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import {
-  claimSwarmTask, MAX_SWARM_SNAPSHOT_BYTES, postSwarmMessage, registerSwarmTasks, SWARM_SNAPSHOT_RETENTION_MS,
+  claimSwarmTask, createSwarmBoard, MAX_SWARM_SNAPSHOT_BYTES, postSwarmMessage, registerSwarmTasks, setSwarmBrief,
+  SWARM_SNAPSHOT_RETENTION_MS,
   type SwarmBoardSnapshot,
 } from "../../shared/swarm-board.ts";
 import { reconcileSwarmReservations, type SwarmReservation } from "../../shared/swarm-capacity.ts";
@@ -83,6 +84,298 @@ test("the claim sentinel distinguishes the first empty load from lost snapshots 
   }
 });
 
+test("a claim scan inside a commit guard fails closed without waiting for its own snapshot", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  const other = new SwarmStore({ directory, now });
+  t.after(() => Promise.all([store.dispose(), other.dispose()]));
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const scans: [string, boolean, number][] = [];
+  const result = await store.saveState(initial, {
+    board: post(initial.board, "cancelled"),
+    async shouldCommit(phase) {
+      if (phase === "beforeRename" || phase === "afterRename") {
+        const reader = phase === "beforeRename" ? store : other;
+        const scan = await reader.readClaimRoots(server);
+        scans.push([phase, scan.complete, scan.roots.length]);
+      }
+      return phase !== "afterRename";
+    },
+  });
+  assert.deepEqual(scans, [["beforeRename", false, 0], ["afterRename", false, 0]]);
+  assert.deepEqual(result, { ok: false, code: "VERSION_CONFLICT" });
+  const restored = await store.readClaimRoots(server);
+  assert.equal(restored.complete, true);
+  assert.deepEqual(restored.roots[0].board, initial.board);
+  assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+});
+
+test("first publication checks for a lost snapshot marker that appeared after load", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  t.after(() => store.dispose());
+  const marker = join(directory + ".claims-v1", basename(snapshotPath(directory)));
+  let added = false;
+  const result = await store.getOrCreateRun(server, root, generation, {
+    async shouldCommit(phase) {
+      if (phase === "prepare" && !added) {
+        assert.ok((await store.readClaimRoots(server)).complete);
+        await mkdir(marker);
+        added = true;
+      }
+      return true;
+    },
+  });
+  assert.equal(added, true);
+  assert.deepEqual(result, { ok: false, code: "SNAPSHOT_CORRUPTED" });
+  assert.equal(store.hasCorruptBriefKey(server, root), true);
+  assert.deepEqual(await readdir(directory), []);
+  assert.ok((await stat(marker)).isDirectory());
+  assert.equal(store.getState(server, root), null);
+  assert.equal((await store.readClaimRoots(server)).complete, false);
+  assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+});
+
+test("a directory occupying the first snapshot after load fences the Root", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  t.after(() => store.dispose());
+  const path = snapshotPath(directory);
+  const result = await store.getOrCreateRun(server, root, generation, {
+    async shouldCommit(phase) {
+      if (phase === "prepare") await mkdir(path, { recursive: true });
+      return true;
+    },
+  });
+  assert.deepEqual(result, { ok: false, code: "SNAPSHOT_CORRUPTED" });
+  assert.equal(store.getState(server, root), null);
+  assert.ok(store.hasCorruptBriefKey(server, root));
+  assert.ok((await stat(path)).isDirectory());
+  assert.equal((await store.readClaimRoots(server)).complete, false);
+});
+
+test("a conflicted writer refreshes the Brief index before the next load", async t => {
+  const directory = await temporaryDirectory(t);
+  const writer = new SwarmStore({ directory, now });
+  const other = new SwarmStore({ directory, now });
+  t.after(() => Promise.all([writer.dispose(), other.dispose()]));
+  const initial = success(await writer.getOrCreateRun(server, root, generation));
+  assert.deepEqual((await writer.readPendingBriefGateState()).roots, []);
+  const pending = setSwarmBrief(initial.board, {
+    actor: actor(initial.board), nowMs, operationId: "brief", brief: "Review", briefApproval: "required", expectedVersion: 0,
+  });
+  assert.ok(pending.ok);
+  success(await other.mutateRoot(server, root, () => ({ board: pending.board })));
+  assert.deepEqual(await writer.markDraining(server, root), { ok: false, code: "VERSION_CONFLICT" });
+  assert.equal(writer.getState(server, root), null);
+  assert.deepEqual(await writer.readPendingBriefGateState(), {
+    roots: [{ serverId: server, rootCommanderId: root, memberIds: [] }], corruptKeys: new Set(),
+  });
+  assert.deepEqual((await writer.ensureLoaded(server, root))?.board, pending.board);
+});
+
+test("a malformed or misidentified disk baseline immediately fences a cached writer", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  t.after(() => store.dispose());
+  success(await store.getOrCreateRun(server, "other", generation));
+  for (const [id, replacement] of [["broken", "{"], ["wrong", await readFile(snapshotPath(directory, server, "other"), "utf8")]]) {
+    success(await store.getOrCreateRun(server, id, generation));
+    const path = snapshotPath(directory, server, id);
+    await writeFile(path, replacement);
+    assert.deepEqual(await store.markDraining(server, id), { ok: false, code: "SNAPSHOT_CORRUPTED" });
+    assert.equal(store.getState(server, id), null);
+    assert.equal(store.hasCorruptBriefKey(server, id), true);
+    assert.equal((await store.readClaimRoots(server)).complete, false);
+    assert.equal(await readFile(path, "utf8"), replacement);
+  }
+});
+
+test("cancelling a guarded creation removes only its own fences", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  t.after(() => store.dispose());
+  const marker = join(directory + ".claims-v1", basename(snapshotPath(directory)));
+  const pending = join(marker, "pending");
+  const cancel = async (phase?: string) => {
+    if (phase !== "beforeRename") return true;
+    assert.ok((await stat(pending)).isDirectory());
+    return false;
+  };
+  const conflict = { ok: false, code: "VERSION_CONFLICT" };
+  assert.deepEqual(await store.getOrCreateRun(server, root, generation, { shouldCommit: cancel }), conflict);
+  await assert.rejects(stat(marker), { code: "ENOENT" });
+  await mkdir(pending, { recursive: true });
+  assert.deepEqual(await store.resetCorruptedRoot(server, root, generation, undefined, cancel), conflict);
+  assert.ok((await stat(pending)).isDirectory());
+  assert.equal((await store.readClaimRoots(server)).complete, false);
+  success(await store.resetCorruptedRoot(server, root, generation));
+  await assert.rejects(stat(pending), { code: "ENOENT" });
+});
+
+test("a pending Brief replacing a prior run remains fenced if the restore rename fails", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  t.after(() => store.dispose());
+  success(await store.getOrCreateRun(server, root, generation));
+  success(await store.markDraining(server, root));
+  success(await store.completeRun(server, root));
+  const draft = createSwarmBoard({ serverId: server, rootCommanderId: root, runId: "next", generation: 2, nowMs });
+  assert.ok(draft.ok);
+  const brief = setSwarmBrief(draft.board, {
+    actor: actor(draft.board), nowMs, operationId: "next", expectedVersion: 0, briefApproval: "required", brief: "Review",
+  });
+  assert.ok(brief.ok);
+  const path = snapshotPath(directory);
+  const pending = join(directory + ".claims-v1", basename(path), "pending");
+  const move = fs.rename;
+  let attempts = 0;
+  const fault = t.mock.method(fs, "rename", async (...args: Parameters<typeof move>) => {
+    if (args[1] === path && ++attempts === 2) throw Object.assign(new Error("rollback failed"), { code: "EIO" });
+    await move(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await store.getOrCreateRun(server, root, generation, {
+      initial: { board: brief.board, reservations: [] }, shouldCommit: phase => phase !== "afterRename",
+    });
+    assert.deepEqual(result, { ok: false, code: "WRITE_FAILED", committedOnDisk: true });
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(attempts, 2);
+  assert.ok((await stat(pending)).isDirectory());
+  assert.equal(store.getState(server, root), null);
+  assert.equal((await store.ensureLoaded(server, root))?.corrupted, true);
+  assert.equal((await store.readClaimRoots(server)).complete, false);
+});
+
+for (const asynchronous of [false, true]) {
+  test("the first microtask after " + (asynchronous ? "async" : "sync") + " approval sees the pending fence removed", async t => {
+    const directory = await temporaryDirectory(t);
+    const store = new SwarmStore({ directory, now });
+    t.after(() => store.dispose());
+    const pending = join(directory + ".claims-v1", basename(snapshotPath(directory)), "pending");
+    const observations: boolean[] = [];
+    const observe = () => observations.push(existsSync(pending));
+    success(await store.getOrCreateRun(server, root, generation, {
+      shouldCommit(phase) {
+        if (phase !== "afterRename") return true;
+        if (asynchronous) {
+          return new Promise<boolean>(resolve => queueMicrotask(() => {
+            observe();
+            resolve(true);
+            queueMicrotask(observe);
+          }));
+        }
+        observe();
+        queueMicrotask(observe);
+        return true;
+      },
+    }));
+    assert.deepEqual(observations, [true, false]);
+    assert.equal((await store.readClaimRoots(server)).complete, true);
+    assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+  });
+}
+
+test("failed pending marker cleanup blocks recovery of an otherwise approved snapshot", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory: directory + "//", now });
+  t.after(() => store.dispose());
+  const key = basename(snapshotPath(directory));
+  const pending = join(directory + ".claims-v1", key, "pending");
+  const remove = syncFs.rmdirSync;
+  const fault = t.mock.method(syncFs, "rmdirSync", (path: string) => {
+    if (path === pending) throw Object.assign(new Error("cleanup failed"), { code: "EIO" });
+    return remove(path);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await store.getOrCreateRun(server, root, generation, { shouldCommit: () => true });
+    assert.deepEqual(result, { ok: false, code: "WRITE_FAILED", committedOnDisk: true });
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.ok((await stat(pending)).isDirectory());
+  assert.equal(store.getState(server, root), null);
+  assert.equal(store.hasCorruptBriefKey(server, root), true);
+  success(await store.resetCorruptedRoot(server, root, generation));
+  const ready = success(await store.markReconciled(server, root));
+  success(await store.saveState(ready, { reservations: [reservation(ready, "worker")] }));
+  const signal = new AbortController().signal;
+  assert.equal((await store.listPermissionRoots(signal, true)).length, 1);
+  const cold = new SwarmStore({ directory: directory + "/.", now });
+  t.after(() => cold.dispose());
+  await mkdir(pending);
+  assert.deepEqual(await store.listPermissionRoots(signal, true), []);
+  assert.deepEqual(await cold.listPermissionRoots(signal, true), []);
+  assert.deepEqual(await store.readPendingBriefGateState(), { roots: [], corruptKeys: new Set([key]) });
+  assert.equal((await store.ensureLoaded(server, root))?.corrupted, true);
+});
+
+test("a trailing slash cannot turn a leaf symlink into a trusted snapshot directory", {
+  skip: process.platform === "win32",
+}, async t => {
+  const base = await temporaryDirectory(t);
+  const directory = join(base, "snapshots");
+  const alias = join(base, "link");
+  await mkdir(directory);
+  await symlink(directory, alias, "dir");
+  const reader = new SwarmStore({ directory: alias + "/", now });
+  t.after(() => reader.dispose());
+  assert.equal((await reader.readClaimRoots(server)).complete, false);
+  await assert.rejects(reader.readPendingBriefGateState());
+  await assert.rejects(stat(join(directory, ".claims-v1")), { code: "ENOENT" });
+});
+
+test("snapshot creation follows a symlink before .. even when the suffix does not exist yet", async t => {
+  const base = await temporaryDirectory(t);
+  const real = join(base, "real");
+  const nested = join(real, "nested");
+  await mkdir(nested, { recursive: true });
+  const link = join(base, "link");
+  await symlink(nested, link, "dir");
+  const directory = join(real, "missing", "snapshots");
+  const alias = new SwarmStore({ directory: link + "/../missing/snapshots/", now });
+  const reader = new SwarmStore({ directory, now });
+  t.after(() => Promise.all([alias.dispose(), reader.dispose()]));
+  await alias.readPendingBriefGateState();
+  await reader.readPendingBriefGateState();
+  assert.equal(alias["briefDirectory"], reader["briefDirectory"]);
+  const created = success(await alias.getOrCreateRun(server, root, generation));
+  assert.equal((await reader.ensureLoaded(server, root))?.board.runId, created.board.runId);
+  assert.ok((await stat(join(directory + ".claims-v1", basename(snapshotPath(directory))))).isDirectory());
+  assert.equal((await reader.readClaimRoots(server)).complete, true);
+  const invalid = new SwarmStore({ directory: link + "/../absent/../missing/snapshots", now });
+  t.after(() => invalid.dispose());
+  await assert.rejects(invalid.ensureLoaded(server, root, { readOnly: true }), { code: "ENOENT" });
+  await assert.rejects(invalid.readPendingBriefGateState(), { code: "ENOENT" });
+  assert.equal((await invalid.readClaimRoots(server)).complete, false);
+  await assert.rejects(stat(join(real, "absent")), { code: "ENOENT" });
+  const trailingDot = new SwarmStore({ directory: link + "/../missing/snapshots/.", now });
+  t.after(() => trailingDot.dispose());
+  assert.equal((await trailingDot.ensureLoaded(server, root))?.board.runId, created.board.runId);
+  await assert.rejects(stat(join(base, "missing")), { code: "ENOENT" });
+});
+
+test("a new inode at the same Brief directory invalidates the loaded Root and cached gate", async t => {
+  const base = await temporaryDirectory(t);
+  const directory = join(base, "snapshots");
+  const reader = new SwarmStore({ directory, now });
+  t.after(() => reader.dispose());
+  const first = success(await reader.getOrCreateRun(server, root, generation));
+  success(await reader.saveState(first, { board: { ...first.board, briefMode: "required" } }));
+  assert.equal((await reader.readPendingBriefGateState()).roots.length, 1);
+  await rename(directory, join(base, "previous"));
+  await rename(directory + ".claims-v1", join(base, "previous.claims-v1"));
+  await mkdir(directory);
+  assert.deepEqual(await reader.readPendingBriefGateState(), { roots: [], corruptKeys: new Set() });
+  assert.equal(reader.getState(server, root), null);
+});
+
 test("hashed paths isolate server/root pairs and atomic replacement keeps private directory and file modes", async t => {
   const paseoHome = await temporaryDirectory(t);
   const directory = join(paseoHome, "plugin-data", "paseo-team-manager", "swarm-v1");
@@ -154,6 +447,139 @@ test("cold roots stay frozen through reconciliation writes until the current sna
   const next = success(await store.saveState(ready, { reservations: [...ready.reservations, reservation(ready, "new")] }));
   const again = await new SwarmStore({ directory, now }).ensureLoaded(server, root);
   assert.deepEqual(again, { ...next, reconciled: false });
+});
+
+test("dispose drains a paused Brief scan and prevents late cache writes", async t => {
+  const directory = await temporaryDirectory(t);
+  const writer = new SwarmStore({ directory, now });
+  const reader = new SwarmStore({ directory, now });
+  t.after(() => Promise.all([writer.dispose(), reader.dispose()]));
+  const initial = success(await writer.getOrCreateRun(server, root, generation));
+  success(await writer.saveState(initial, { board: { ...initial.board, briefMode: "required" } }));
+  await writeFile(snapshotPath(directory, server, "other"), "{");
+  let entered!: () => void;
+  let resume!: () => void;
+  const paused = new Promise<void>(resolve => { entered = resolve; });
+  const release = new Promise<void>(resolve => { resume = resolve; });
+  const list = fs.readdir;
+  const scan = t.mock.method(fs, "readdir", async (path: string) => {
+    const names = await list(path);
+    if (path === directory) {
+      entered();
+      await release;
+    }
+    return names;
+  });
+  syncBuiltinESMExports();
+  try {
+    const read = reader.readPendingBriefGateState();
+    await paused;
+    assert.equal(SwarmStore["briefWatchers"].size, 1);
+    let disposed = false;
+    const disposing = reader.dispose().then(() => { disposed = true; });
+    await setImmediate();
+    assert.equal(SwarmStore["briefWatchers"].size, 0);
+    assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+    const drainedBeforeRelease = disposed;
+    resume();
+    await Promise.all([disposing, assert.rejects(read, { message: "SwarmStore is disposed" })]);
+    assert.equal(drainedBeforeRelease, false);
+    assert.equal(reader["briefScan"], undefined);
+    assert.equal(reader["activeBriefScanClearEpochs"], null);
+    assert.equal(reader["pendingBriefs"].size, 0);
+    assert.equal(reader["corruptBriefKeys"].size, 0);
+    assert.deepEqual(reader.listLoadedRoots(), []);
+    assert.equal(SwarmStore["briefWatchers"].size, 0);
+    assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+  } finally {
+    resume();
+    scan.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("a peer publication during the first Brief scan invalidates the listing for all waiting readers", async t => {
+  const directory = await temporaryDirectory(t);
+  const writer = new SwarmStore({ directory, now });
+  const reader = new SwarmStore({ directory, now });
+  t.after(() => Promise.all([writer.dispose(), reader.dispose()]));
+  const initial = createSwarmBoard({ serverId: server, rootCommanderId: root, runId: "new", generation: 1, nowMs });
+  assert.ok(initial.ok);
+  assert.equal((await writer.readClaimRoots(server)).complete, true);
+  const brief = setSwarmBrief(initial.board, {
+    actor: actor(initial.board), nowMs, operationId: "pending", brief: "Review", briefApproval: "required", expectedVersion: 0,
+  });
+  assert.ok(brief.ok);
+  const list = fs.readdir;
+  let scans = 0;
+  const scan = t.mock.method(fs, "readdir", async (path: string) => {
+    const names = await list(path);
+    if (path === directory) scans++;
+    if (path === directory + ".claims-v1" && scans === 1) {
+      assert.ok(reader["activeBriefScanClearEpochs"]);
+      success(await writer.getOrCreateRun(server, root, generation, { initial: { board: brief.board, reservations: [] } }));
+    }
+    return names;
+  });
+  syncBuiltinESMExports();
+  const gate = () => reader.readPendingBriefGateState();
+  const expected = { roots: [{ serverId: server, rootCommanderId: root, memberIds: [] }], corruptKeys: new Set() };
+  try {
+    assert.deepEqual(await Promise.all([gate(), gate()]), [expected, expected]);
+    assert.deepEqual(await gate(), expected);
+    assert.equal(scans, 2);
+  } finally {
+    scan.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("Brief watchers share the canonical directory and release it on disposal", async t => {
+  const base = await temporaryDirectory(t);
+  const directory = join(base, "original", "snapshots");
+  await mkdir(directory, { recursive: true });
+  await symlink(join(base, "original"), join(base, "alias"), "dir");
+  const writer = new SwarmStore({ directory, now });
+  const reader = new SwarmStore({ directory: join(base, "alias", "snapshots"), now });
+  t.after(() => Promise.all([writer.dispose(), reader.dispose()]));
+  const canonical = await fs.realpath(directory);
+  const gate = () => reader.readPendingBriefGateState();
+  assert.deepEqual(await gate(), { roots: [], corruptKeys: new Set() });
+  await writer.readPendingBriefGateState();
+  const watchers = SwarmStore["briefWatchers"];
+  assert.equal(watchers.get(canonical)?.size, 2);
+  const initial = success(await writer.getOrCreateRun(server, root, generation));
+  success(await writer.saveState(initial, { board: { ...initial.board, briefMode: "required" } }));
+  assert.deepEqual((await gate()).roots, [{ serverId: server, rootCommanderId: root, memberIds: [] }]);
+  await reader.dispose();
+  assert.equal(watchers.get(canonical)?.size, 1);
+  await writer.dispose();
+  assert.equal(watchers.has(canonical), false);
+});
+
+test("a cached Brief gate follows a peer quarantine and only clears it after a clean reset", async t => {
+  const directory = await temporaryDirectory(t);
+  const reader = new SwarmStore({ directory, now });
+  const writer = new SwarmStore({ directory, now });
+  t.after(() => Promise.all([reader.dispose(), writer.dispose()]));
+  const path = snapshotPath(directory);
+  const gate = () => reader.readPendingBriefGateState();
+  const empty = { roots: [], corruptKeys: new Set() };
+  const blocked = { roots: [], corruptKeys: new Set([basename(path)]) };
+  assert.deepEqual(await gate(), empty);
+  await writeFile(path, "{");
+  assert.equal((await writer.ensureLoaded(server, root))?.corrupted, true);
+  assert.deepEqual(await gate(), blocked);
+  await rm(path + ".corrupt");
+  await mkdir(path + ".corrupt");
+  success(await writer.resetCorruptedRoot(server, root, generation));
+  assert.deepEqual(await gate(), blocked);
+  await rm(path + ".corrupt", { recursive: true });
+  await writeFile(path, "{");
+  const recovery = new SwarmStore({ directory, now });
+  t.after(() => recovery.dispose());
+  success(await recovery.resetCorruptedRoot(server, root, generation));
+  assert.deepEqual(await gate(), empty);
 });
 
 test("Brief gate tracks mismatched file keys, hot quarantines and clean resets", async t => {
@@ -255,17 +681,22 @@ test("Brief scan rechecks stale quarantine entries and fences inaccessible ones 
   const denied = snapshotPath(directory, server, "denied");
   await writeFile(stale + ".corrupt", "{");
   await writeFile(denied + ".corrupt", "{");
+  const lstat = fs.lstat;
   const probe = t.mock.method(fs, "lstat", async (path: string) => {
     if (path === stale + ".corrupt") throw Object.assign(new Error("gone"), { code: "ENOENT" });
-    throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+    if (path === denied + ".corrupt") throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+    return lstat(path);
   });
   syncBuiltinESMExports();
   try {
     const gate = await store.readPendingBriefGateState();
     assert.deepEqual(gate.corruptKeys, new Set([basename(denied)]));
-    assert.equal(probe.mock.callCount(), 2);
+    const calls = probe.mock.calls.map(call => String(call.arguments[0]));
+    const quarantines = calls.filter(path => path.endsWith(".corrupt"));
+    assert.deepEqual(quarantines.sort(), [stale + ".corrupt", denied + ".corrupt"].sort());
     await store.readPendingBriefGateState();
-    assert.equal(probe.mock.callCount(), 2);
+    // Reuse the enumeration after checking only the directory identity.
+    assert.deepEqual(probe.mock.calls.slice(calls.length).map(call => call.arguments[0]), [directory]);
   } finally {
     probe.mock.restore();
     syncBuiltinESMExports();
@@ -279,14 +710,16 @@ test("Brief preload fences an unreadable quarantine even after an empty index sc
   const cold = new SwarmStore({ directory, now });
   assert.deepEqual((await cold.readPendingBriefGateState()).corruptKeys, new Set());
   const path = snapshotPath(directory);
-  const probe = t.mock.method(fs, "lstat", async () => {
+  const lstat = fs.lstat;
+  const probe = t.mock.method(fs, "lstat", async (name: string) => {
+    if (name !== path + ".corrupt") return lstat(name);
     throw Object.assign(new Error("quarantine unavailable"), { code: "EACCES" });
   });
   syncBuiltinESMExports();
   try {
     const loaded = await cold.ensureLoaded(server, root, { readOnly: true });
     assert.ok(loaded && !loaded.corrupted);
-    assert.equal(probe.mock.calls[0]?.arguments[0], path + ".corrupt");
+    assert.ok(probe.mock.calls.some(call => call.arguments[0] === path + ".corrupt"));
     success(await cold.saveState(loaded, { markReconciled: true }));
     assert.deepEqual((await cold.readPendingBriefGateState()).corruptKeys, new Set([basename(path)]));
   } finally {
@@ -892,6 +1325,40 @@ test("file fsync precedes rename and directory fsync is best effort after public
     t.mock.restoreAll();
     syncBuiltinESMExports();
   }
+});
+
+test("a guarded partial release fences the removed path even when the workspace stays claimed", async t => {
+  const directory = await temporaryDirectory(t);
+  const store = new SwarmStore({ directory, now });
+  t.after(() => store.dispose());
+  const initial = success(await store.getOrCreateRun(server, root, generation));
+  const registered = registerSwarmTasks(initial.board, {
+    actor: actor(initial.board), operationId: "two-paths", nowMs,
+    tasks: [{ roleId: "backend", taskId: "task", title: "Review", goal: "Check",
+      workspaceId: "workspace", writePaths: ["a.ts", "b.ts"] }],
+  });
+  assert.ok(registered.ok);
+  const state = success(await store.saveState(initial, { board: registered.board }));
+  const path = snapshotPath(directory);
+  const pending = join(directory + ".claims-v1", basename(path), "pending");
+  const before = await readFile(path, "utf8");
+  const phases: string[] = [];
+  const result = await store.mutateRoot(server, root, current => ({
+    board: {
+      ...current.board, revision: current.board.revision + 1,
+      tasks: current.board.tasks.map(task => ({ ...task, writePaths: ["b.ts"], version: task.version + 1 })),
+    },
+    shouldCommit: async phase => {
+      if (phase === "prepare") return true;
+      if (phase && (await stat(pending)).isDirectory()) phases.push(phase);
+      return phase !== "afterRename";
+    },
+  }));
+  assert.deepEqual(phases, ["beforeRename", "afterRename"]);
+  assert.deepEqual(result, { ok: false, code: "VERSION_CONFLICT" });
+  assert.equal(store.getState(server, root), state);
+  assert.equal(await readFile(path, "utf8"), before);
+  await assert.rejects(stat(pending), { code: "ENOENT" });
 });
 
 test("claim recovery projects empty-path pre-reservations and fences deleted holders", async t => {

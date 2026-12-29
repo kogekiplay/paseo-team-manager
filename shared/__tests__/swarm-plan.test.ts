@@ -5,10 +5,255 @@ import { TeamMemberSchema } from "../settings.ts";
 import { buildSwarmModeTogglePatch, resolveSwarmModeState } from "../swarm-mode.ts";
 import {
   analyzeSwarmBatchConflicts, buildSwarmContextHandoff, buildSwarmNativeDispatchSpec, DEFAULT_LEAD_MAX_HELPERS,
+  detectSensitiveSwarmSecret, detectSensitiveSwarmUrlUserinfo, isSafeSwarmPublicId, redactSwarmReadableText,
+  sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage,
   expandSwarmPlanInput, formatSwarmAgentTitle, isSwarmMemberDispatchable, MAX_AGENT_TITLE_CHARS, MAX_SWARM_PLAN_BATCH, normalizeSwarmWritePath,
   serializeSwarmPlanRequest, SWARM_HANDOFF_MAX_CHARS, swarmWritePathsConflict, validateSwarmTaskDag,
   type ExpandedSwarmTask, type SwarmNativeDispatchInput, type SwarmPlanInput, type SwarmPlanTaskSpec,
 } from "../swarm-plan.ts";
+
+test("URL authorities include spaces up to the scheme-specific path or query delimiter", () => {
+  for (const url of [
+    "https://Fixture User@example.test/a", "https:Fixture User@example.test/a",
+    "https://Fixture.Name First Last@example.test", "https://:@example.test/a",
+    "http://Fixture User:@example.test", "ws:Fixture\t User@example.test", "wss://@example.test",
+    "ftp://Fixture\r\n User@example.test/a", "postgresql://Fixture User@example.test/db",
+    "postgresql://Fixture\\User@example.test/db", "https://Fixture User:some value@example.test/a",
+  ]) {
+    for (const text of [url, "Review " + url + " before sending"]) {
+      assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+      assert.equal(redactSwarmReadableText(text), "[REDACTED]");
+      assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]");
+      assert.equal(sanitizeSwarmPublicSummary(text), "[REDACTED]");
+    }
+  }
+  assert.equal(detectSensitiveSwarmSecret("https://Fixture User@example.test/a"), false);
+  for (const text of [
+    "alice@example.com", "mailto:alice@example.com", "note:alice@example.com", "git@github.com:org/repo",
+    "https://example.com/a?to=alice@example.com", "https://example.com#alice@example.com",
+    "https://example.com/docs and alice@example.com", "https://example.com/docs\nContact alice@example.com",
+    "See https://example.com and alice@example.com", "https://example.com. Contact alice@example.com",
+    "https://example.com\nContact alice@example.com", "https://example.com 联系 alice@example.com。",
+  ]) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(redactSwarmReadableText(text), text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
+  }
+  assert.equal(detectSensitiveSwarmUrlUserinfo("https://example.com\\path@host"), false);
+});
+
+test("the contact exception validates every mailbox and the character after the authority", () => {
+  for (const text of [
+    "See <https://example.test> (alice@example.test)", "(https://example.test) (alice@example.test)",
+    '"https://example.test" alice@example.test', "'https://example.test' alice@example.test",
+    "[https://example.test] alice@example.test", "（https://example.test） alice@example.test",
+    "“https://example.test” alice@example.test", "‘https://example.test’ alice@example.test",
+    "See https://example.test:8443, contact alice@example.com",
+    "See https://example.test, 联系：alice@example.com",
+    "See https://example.test, contact alice@example.com or bob@example.com",
+    "See https://example.test, contact (alice@example.com)?",
+  ]) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
+  }
+  for (const tail of [
+    ",@final.test/a", ",bob@final.test/a", " or bob@final.test?next", " or bob@final.test#frag",
+    " or bob@final.test\\path", " or @final.test", " or bob:pass@final.test", " or bob@final",
+    " or alice@example.test and broken@", ",@final.test", "/path", "?next", "#frag",
+  ]) {
+    const text = "https://example.test contact user@example.test" + tail;
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+    assert.equal(redactSwarmReadableText(text), "[REDACTED]");
+    assert.equal(sanitizeSwarmPublicSummary(text), "[REDACTED]");
+  }
+});
+
+test("a paired URL ends before contact labels, while each following mailbox still needs clear boundaries", () => {
+  for (const text of [
+    "See <https://example.test> Contact: alice@example.test",
+    "See <https://example.test:8443> Contact: alice@example.test",
+    "See (https://example.test) Email: alice@example.test",
+    "See <https://example.test> contact demo:word pair@final.test",
+    "See [https://[::1]:8443] Email: alice@example.test or bob@example.test",
+    "See <https://example.test> Contact: alice@example.test? Please reply.",
+    "See <https://example.test> Contact: alice@example.test ?mode=review",
+    "See <https://example.test> Contact: (alice@example.test)\u3000?mode=review",
+  ]) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
+  }
+  for (const text of [
+    "<https://example.test> user:pass@evil.test",
+    "<https://example.test> @evil.test",
+    "<https://example.test> Contact: alice@example.test or user:pass@evil.test",
+    "<https://example.test> https://user:pass@evil.test",
+    "<https://user@example.test> Contact: alice@example.test",
+    "<https://example.test:99999> Contact: alice@example.test",
+    "https://example.test> Contact: alice@example.test",
+    "https://example.test Contact: alice@example.test",
+    "See <https://example.test> Contact: alice@example.test \t?mode=review",
+    "See <https://example.test> Contact: (alice@example.test)\r\n?mode=review",
+  ]) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+    assert.equal(redactSwarmReadableText(text), "[REDACTED]", text);
+  }
+});
+
+test("contact mailboxes require dot-separated atoms and complete DNS labels", () => {
+  const prefix = "See <https://example.test> Contact: ";
+  const maxLabel = "a".repeat(63);
+  for (const address of ["first.last+qa_2@sub-1.example.co", "a@" + maxLabel + "." + maxLabel]) {
+    const text = prefix + address + "?";
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(redactSwarmReadableText(text), text);
+  }
+  for (const address of [
+    ".fixture@final.test", "fixture.@final.test", "first..last@final.test", "user@final", "user@final.t",
+    "user@-final.test", "user@final-.test", "user@sub..final.test", "user@sub_name.test",
+    "user@final.-test", "user@final.test-", "user@final.te_st", "user@" + maxLabel + "a.test", "user@final." + maxLabel + "a",
+  ]) {
+    for (const intro of [prefix, "https://example.test, contact alice@example.test or "]) {
+      const text = intro + address;
+      assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+      assert.equal(redactSwarmReadableText(text), "[REDACTED]", text);
+    }
+  }
+});
+
+test("only balanced contact text can end with a sentence question mark", () => {
+  const paired = "See <https://example.test> Contact: ";
+  const bare = "https://example.test:8443, contact ";
+  for (const address of [
+    "alice@example.test", "(alice@example.test)", "[{（<alice@example.test>）}]", '“‘"alice@example.test"’”',
+  ]) {
+    const text = paired + address + "?";
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
+  }
+  for (const prefix of [paired, bare, "https://example.test, contact "]) {
+    for (const contact of [
+      "([user@final.test)]", "(user@final.test", '"user@final.test', "user@final.test (reply",
+      ...[")", "]", "}", "）", ">", "”", "’", '"', "'"].map(close => "user@final.test" + close),
+    ]) {
+      for (const suffix of ["", "?", "?mode=review", " ?mode=review"]) {
+        const text = prefix + contact + suffix;
+        assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+        assert.equal(redactSwarmReadableText(text), "[REDACTED]", text);
+      }
+    }
+    for (const contact of ["alice@example.test", "(user@final.test)", '"user@final.test"', "（user@final.test）"]) {
+      for (const suffix of ["?mode=review", "/a", "#anchor", "\\path"]) {
+        const text = prefix + contact + suffix;
+        assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+        assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]", text);
+        assert.equal(detectSensitiveSwarmUrlUserinfo(prefix + contact + " " + suffix), false, text);
+      }
+    }
+  }
+});
+
+test("a bare port needs a terminator and WHATWG-stripped controls cannot separate a mailbox from a URL suffix", () => {
+  const port = "https://example.test:8443";
+  for (const separator of [", ", ". ", "; ", "! ", "，", "。", "；", "！", "？", "、"]) {
+    const text = port + separator + "contact alice@example.test";
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(redactSwarmReadableText(text), text);
+  }
+  for (const controls of ["\r", "\n", "\r\n", "\t", "\r\n\t"]) {
+    for (const contact of [".fixture@final.test", "fixture@final.test", "contact alice@final.test"]) {
+      const text = port + controls + contact;
+      assert.ok(new URL(text).password);
+      assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+      assert.equal(redactSwarmReadableText(text), "[REDACTED]", text);
+    }
+    const text = "https://example.test" + controls + "fixture@final.test";
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]", text);
+  }
+  for (const intro of ["\nContact ", "\r\n ", "\n\u3000", "\r\n\tEmail "]) {
+    const text = "https://example.com" + intro + "alice@example.com";
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), false, text);
+    assert.equal(redactSwarmReadableText(text), text);
+  }
+  const ambiguous = port + " contact user@final.test";
+  assert.ok(new URL(ambiguous + "\t?mode=review").password);
+  for (const text of [
+    ambiguous, port + "\tcontact user@final.test", "https://example.test\t:8443, contact user@final.test",
+    "https://example.test:84\n43, contact user@final.test", "<https://example.test:84\t43> Contact: alice@example.test",
+    "https://example.test contact user@final.test\t?mode=review", "https://example.test, contact alice@example.com\t/a",
+    "https://example.test, contact alice@example.com\n?x=1",
+  ]) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+    assert.equal(sanitizeSwarmPublicSummary(text), "[REDACTED]", text);
+  }
+  for (const prefix of [ambiguous, "https://example.test, contact alice@example.com", "<https://example.test> user@final.test"]) {
+    for (const controls of ["\t", "\r", "\n", "\r\n\t"]) {
+      for (const suffix of ["?", "?mode=review", "/a", "#anchor", "\\path"]) {
+        const text = prefix + controls + suffix;
+        assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+        assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]", text);
+      }
+    }
+  }
+});
+
+test("contact text cannot hide a password or use an unmatched URL closer", () => {
+  const password = "https://example.test contact demo:word pair@final.test";
+  assert.equal(new URL(password).password, "word%20pair");
+  assert.equal(detectSensitiveSwarmSecret(password), false);
+  for (const text of [
+    password, "https://example.test:8443 contact demo:word pair@final.test",
+    "See <https://example.test> user:pass@final.test",
+    "https://example.test contact first@example.test and demo:word pair@final.test",
+    ...[">", ")", "]", "）", '"', "'", "”", "’"].flatMap(close => [
+      "https://example.test" + close + " (alice@example.test)",
+      (close === ">" ? "(" : "<") + "https://example.test" + close + " alice@example.test",
+    ]),
+  ]) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), true, text);
+    assert.equal(redactSwarmReadableText(text), "[REDACTED]", text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]", text);
+    assert.equal(sanitizeSwarmPublicSummary(text), "[REDACTED]", text);
+  }
+});
+
+test("unclosed URL delimiters cannot mask host roots following an ASCII word", () => {
+  for (const opener of ["(", "[", "{", "（"]) {
+    const prefix = "https://example.test/report" + opener;
+    for (const path of ["section/Users/fixture/private.txt", "x/etc/passwd", "sectionC:/Users/fixture", "sectionfile:///tmp/key"]) {
+      assert.equal(redactSwarmReadableText(prefix + path), "[REDACTED]", path);
+      assert.equal(sanitizeSwarmReadableMessage(prefix + path, 300), "[REDACTED]", path);
+    }
+    for (const path of ["./Users/fixture/private.txt", "../Users/fixture/private.txt", "section/sub/file.ts"]) {
+      assert.equal(sanitizeSwarmReadableMessage(prefix + path, 300), prefix + path);
+    }
+    assert.equal(redactSwarmReadableText(prefix + "未闭合/Users/fixture/private.txt"), prefix + "未闭合[REDACTED_PATH]");
+  }
+});
+
+test("adjacent host paths are private while localized text and relative path components remain readable", () => {
+  for (const path of ["/Users/fixture/private.txt", "/etc/private", "C:\\Users\\fixture", "file:///tmp/private", "\\\\server\\share"]) {
+    for (const prefix of ["请检查", "é", "確認"]) {
+      assert.equal(isSafeSwarmPublicId(prefix + path), false);
+      assert.equal(redactSwarmReadableText(prefix + path), prefix + "[REDACTED_PATH]");
+      assert.equal(redactSwarmReadableText(prefix + path + " now"), "[REDACTED]");
+    }
+  }
+  for (const text of [
+    "开/关", "中/英文", "读/写", "成功/失败", "支持中/英双语", "请检查./Users/fixture/private.txt",
+    "开/关、读/写，成功/失败", "資料/界面/组件.ts", "文档/设计/接口.md", "資料/assets/logo.svg", "前端/src/app.ts",
+    "请检查../tmp/a", "src/bin/cli.ts", "src/界面/bin/cli.ts", "P0/P1/P2",
+  ]) {
+    assert.equal(isSafeSwarmPublicId(text), true, text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
+  }
+  assert.equal(redactSwarmReadableText("请检查/Users/测试/私有.txt"), "请检查[REDACTED_PATH]");
+  assert.equal(redactSwarmReadableText("请检查/etc/hosts"), "请检查[REDACTED_PATH]");
+  for (const text of [" /custom/secret.txt", "请检查 /secret/private.txt", "请检查：/custom/secret.txt"]) {
+    assert.equal(redactSwarmReadableText(text), "[REDACTED]");
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]");
+  }
+});
 
 const work = { roleId: "backend", title: "校验依赖", goal: "拒绝环和缺失依赖" };
 const fanout = {

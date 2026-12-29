@@ -3,7 +3,7 @@ import {
 } from "./swarm-board.ts";
 import type { SwarmReservationLedger } from "./swarm-capacity.ts";
 import { SwarmEventSchema, type SwarmEvent, type SwarmWakeReason } from "./swarm-events.ts";
-import { isSafeSwarmPublicId, sanitizeSwarmPublicSummary, swarmUtf8ByteLength } from "./swarm-plan.ts";
+import { isSafeSwarmPublicId, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, swarmUtf8ByteLength } from "./swarm-plan.ts";
 import { MAX_SWARM_WAKE_ATTEMPTS, swarmDeliveryKey } from "./swarm-runtime-state.ts";
 import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "./swarm-scope.ts";
 
@@ -85,15 +85,19 @@ function visibility(context: SwarmRoutingContext, viewerAgentId: string) {
   return { root, tasks, contracts, canReadMessage };
 }
 
-export function projectVisibleSwarmMessages(context: SwarmRoutingContext, viewerAgentId: string) {
+export function projectVisibleSwarmMessages(
+  context: SwarmRoutingContext, viewerAgentId: string, audience: "public" | "board" = "public",
+) {
   const view = visibility(context, viewerAgentId);
   if (!view) return [];
+  // A public dashboard must still recognize and reject a summary synthesized from a private body.
+  const sanitize = audience === "board" ? sanitizeSwarmReadableMessage : sanitizeSwarmPublicSummary;
   return context.board.messages.filter(view.canReadMessage).map(({ operationId, fingerprint, ...message }) => ({
     ...message,
     toAgentIds: view.root || message.authorAgentId === viewerAgentId ? [...message.toAgentIds] :
       message.toAgentIds.filter(id => id === viewerAgentId),
-    summary: sanitizeSwarmPublicSummary(message.summary, MAX_SWARM_MESSAGE_CHARS),
-    body: sanitizeSwarmPublicSummary(message.body, MAX_SWARM_MESSAGE_CHARS),
+    summary: sanitize(message.summary, MAX_SWARM_MESSAGE_CHARS),
+    body: sanitize(message.body, MAX_SWARM_MESSAGE_CHARS),
   }));
 }
 

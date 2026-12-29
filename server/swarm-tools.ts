@@ -9,18 +9,27 @@ import {
   swarmHandoffFields, SwarmIntegrationStatusSchema, SwarmMessageKindSchema, SwarmTaskStatusSchema,
 } from "../shared/swarm-board.ts";
 import { refineSwarmId } from "../shared/swarm-capacity.ts";
-import { MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, validSwarmWorkspaceTargets } from "../shared/swarm-plan.ts";
+import {
+  detectSensitiveSwarmUrlUserinfo, MAX_SWARM_PLAN_BATCH, redactSwarmReadableText, sanitizeSwarmHint, validSwarmWorkspaceTargets,
+} from "../shared/swarm-plan.ts";
 import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
 import type { SwarmRuntimeService } from "./swarm-runtime.ts";
 
-const safe = (max: number) => z.string().trim().min(1).max(max)
-  .refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
+const safeInputText = (value: string) => !detectSensitiveSwarmSecret(value) && !detectSensitiveSwarmUrlUserinfo(value);
+const safe = (max: number) => z.string().trim().min(1).max(max).refine(safeInputText, "SENSITIVE_CONTENT_REJECTED");
 const id = safe(256).superRefine(refineSwarmId);
-const role = TeamMemberSchema.shape.roleId.refine(value => !detectSensitiveSwarmSecret(value), "SENSITIVE_CONTENT_REJECTED");
+const role = TeamMemberSchema.shape.roleId.refine(safeInputText, "SENSITIVE_CONTENT_REJECTED");
 const note = safe(MAX_SWARM_MESSAGE_CHARS);
 const detail = safe(MAX_SWARM_CONTRACT_CHARS);
 const list = (item: z.ZodString) => z.array(item).max(64).optional();
 const batchSize = z.int().min(1).max(MAX_SWARM_PLAN_BATCH);
+
+// Brief, feedback and handoff fields reuse persisted schemas. Check their
+// parsed values at the request boundary without changing legacy decoders.
+function withoutUrlUserinfo(value: unknown): boolean {
+  if (typeof value === "string") return !detectSensitiveSwarmUrlUserinfo(value);
+  return !value || typeof value !== "object" || Object.values(value).every(withoutUrlUserinfo);
+}
 
 export const swarmBoardInputSchema = z.strictObject({
   action: SwarmBoardActionV018Schema,
@@ -47,7 +56,7 @@ export const swarmBoardInputSchema = z.strictObject({
   beforeRevision: z.int().positive().optional(),
   includeCompleted: z.boolean().optional(),
   limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
-}).superRefine((data, ctx) => {
+}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").superRefine((data, ctx) => {
   const { action, operationId, taskId, expectedVersion, messageKind, resolution } = data;
   function requireField(field: string) {
     ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible action field" });
@@ -121,7 +130,8 @@ export const swarmPlanInputSchema = z.strictObject({
     ...planFields, count: batchSize, titlePrefix: safe(160), goalTemplate: detail,
     targets: z.array(safe(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
   }).optional(),
-}).refine(({ tasks, fanout }) => Boolean(tasks) !== Boolean(fanout), "Choose tasks or fanout")
+}).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED")
+  .refine(({ tasks, fanout }) => Boolean(tasks) !== Boolean(fanout), "Choose tasks or fanout")
   .refine(({ tasks }) => !tasks || validSwarmWorkspaceTargets(tasks), "Invalid existing workspace")
   .refine(({ fanout }) => !fanout || fanout.count === fanout.targets.length, "Target count mismatch")
   .refine(data => !!data.brief || !(data.briefAcceptance || data.briefWritePaths || data.briefNonGoals), "Missing brief");
@@ -134,16 +144,18 @@ const privateFields = new Set([
   "dispatchJobs", "manualBindings", "pendingNotifications", "deliveryState", "ticketDigest", "configDigest",
   "reservations", "operationReceipts", "planOperationDigests", "postOperationDigests",
 ]);
+const readableFields = new Set([
+  "goal", "title", "body", "summary", "evidence", "blocker", "progressNote", "handoff", "initialPrompt",
+  "decisions", "acceptance", "forbidden", "blueprintRefs", "feedback", "brief",
+]);
+
 function publicWireValue(key: string, value: unknown) {
   if (privateFields.has(key)) return undefined;
-  if (typeof value !== "string") return value;
-  // HTTP routes in contract bodies such as GET /api are public API notation.
-  const text = value.replace(/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \//g, "");
-  if (detectSensitiveSwarmSecret(value) ||
-      /(?:file:\/\/|(?:^|[\s("'=[\x60:：])(?:\/\S|\\|[a-z]:[\\/])|(?:createNonce|swarm-create-nonce|nonce)\s*[:=])/iu.test(text)) {
-    return "[REDACTED]";
+  // JSON.stringify passes numeric keys for array entries. Scope the grant to direct strings only.
+  if (Array.isArray(value) && readableFields.has(key)) {
+    return value.map(item => typeof item === "string" ? redactSwarmReadableText(item) : item);
   }
-  return value;
+  return typeof value === "string" ? redactSwarmReadableText(value, readableFields.has(key)) : value;
 }
 
 // Some MCP hosts forward only text to the model, including on tool errors.

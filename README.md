@@ -1,6 +1,8 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.21.1 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.21.2 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+
+In v0.21.2, Swarm replaces clearly delimited host paths with `[REDACTED_PATH]` in board text, including array items and message summaries and bodies returned by `read` after `post`. An ambiguous unquoted path suffix, a secret or a private ticket triggers whole-field redaction (`[REDACTED]`). Swarm preserves valid relative paths, HTTP routes on the public API allowlist, and complete public HTTP(S) URLs with a valid hostname, no user information or credentials, and no local file or UNC prefix. During cold recovery, Swarm checks host records outside locks. It accepts only `null` or a not-found error identifying the exact resource type and ID as proof of absence. Before retiring claims, it verifies twice that the workspace is missing, the old Root is archived or missing, every associated member and ancestor Lead is archived, closed or missing, and there are no unexpired reservations or unsettled dispatches for that workspace. Swarm then retires the missing workspace’s claims in the old Root’s saved snapshot, preserves claims for other workspaces and rebuilds the index from disk. A missing target workspace, an inconclusive or failed host lookup, or a failed write returns `CLAIM_INDEX_UNAVAILABLE`.
 
 ## Features
 
@@ -240,14 +242,14 @@ v0.10.0 keeps the strict v0.9.0 `desktopQA` shape and its `inherit` placeholders
 
 ### Offline rollback from v0.21 to v0.20
 
-Stop the host and back up settings and Swarm snapshots together. Using v0.21.1, run `preflightSwarmRootV021ToV020` from `server/swarm-snapshot-compat.ts` on each parsed Root snapshot. Check `ok` and `issues`. v0.20 accepts at most 128 KiB of private state, 32 wake attempts and 12 tasks per plan receipt or digest. A job containing `stagedDeadlineMs` also requires v0.21. The preflight reports frozen deliveries (`UNSETTLED_DELIVERY`), pending dispatch jobs (`UNSETTLED_DISPATCH`) and unexpired reservations (`UNSETTLED_RESERVATION`) separately.
+Stop the host and back up settings and Swarm snapshots together. Using v0.21.2, run `preflightSwarmRootV021ToV020` from `server/swarm-snapshot-compat.ts` on each parsed Root snapshot. Check `ok` and `issues`. v0.20 accepts at most 128 KiB of private state, 32 wake attempts and 12 tasks per plan receipt or digest. A job containing `stagedDeadlineMs` also requires v0.21. The preflight reports frozen deliveries (`UNSETTLED_DELIVERY`), pending dispatch jobs (`UNSETTLED_DISPATCH`) and unexpired reservations (`UNSETTLED_RESERVATION`) separately.
 
-Two additional checks apply in v0.21.1.
+Two additional checks introduced in v0.21.1 continue to apply in v0.21.2.
 
 - `UNSETTLED_PARENT_ALERTS` blocks rollback while a parent alert awaits reconciliation, a record retains an unconsumed `frozenOverflowCount`, or `parentAlertOverflows` contains any rows.
 - `V0211_PRIVATE_FIELDS` flags any of the four private arrays `parentAlerts`, `parentAlertOverflows`, `parentAlertDedupKeys` and `capacityDeferrals`. New writes omit each empty array before measuring private state. Previously saved fields, including `parentAlertOverflows: []` and deduplication keys from settled alerts, still block rollback. An explicit `peerWakeRequired` on a pending notification or retained critical alert also triggers this check.
 
-If any check fails, finish the run under v0.21.1, allow the snapshot to retire and repeat the preflight, or restore a matching v0.20 backup.
+If any check fails, finish the run under v0.21.2, allow the snapshot to retire and repeat the preflight, or restore a matching v0.20 backup.
 
 Once all snapshots pass, run `downgradeTeamSettingsV021ToV020` from `shared/settings.ts` on a copy of the settings. Verify that the projection removes `swarmMode.dispatchStyle` and preserves version 9. Install the projected settings offline before starting v0.20.
 

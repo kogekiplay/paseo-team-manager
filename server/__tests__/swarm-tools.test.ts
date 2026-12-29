@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,7 +10,7 @@ import { WindowFeaturesSchema, WorkflowTargetSchema, WorkflowValueRefSchema } fr
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS } from "../../shared/settings.ts";
 import { SwarmReservationTicketSchema } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
-import { sanitizeSwarmHint } from "../../shared/swarm-plan.ts";
+import { detectSensitiveSwarmUrlUserinfo, sanitizeSwarmHint, sanitizeSwarmPublicSummary } from "../../shared/swarm-plan.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import { SwarmWatchdogWarningSchema } from "../../shared/swarm-watchdog.ts";
 import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
@@ -361,6 +361,505 @@ test("the Swarm wire boundary excludes private fields and redacts absolute paths
   assert.deepEqual(result.structuredContent, {
     ok: true, revision: 1, status: "active", metadata: {},
     messages: [{ body: "[REDACTED]" }, { body: "Review src/nonce.ts" }],
+  });
+});
+
+test("board prose retains instructions around host paths, including array elements", async t => {
+  const { runtime, boardTool, execute } = await setup(t);
+  const paths = [
+    "C:\\Users\\dev\\model.blend", "D:/work/spec.md", "\\\\host\\share\\a.txt",
+    "/Users/alice/ref.png", "file:///Users/alice/a.md", "/tmp/a", "/var/log/a",
+  ];
+  const fields = (path: string) => ({
+    goal: "读取 “" + path + "”，保留 GET /api/v1/users 和 src/app.ts。",
+    forbidden: ["禁止删除", "Do not change " + path + ", or references/incoming/v1", "Do not change " + path],
+    decisions: ["参考：‘" + path + "’；仅导出模型", "参考：" + path + "；仅导出模型", "读取 " + path + "，保留布局"],
+    acceptance: ['Check ("' + path + '") before signing off.'],
+    blueprintRefs: [path], messages: [{ body: 'review "' + path + '", then publish' }],
+    evidence: "Verified " + path + "\nTests passed.",
+  });
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, revision: 1, status: "active", tasks: paths.map(fields), messages: [],
+    summary: "Copy \"C:\\Users\\Test User\\a.blend\" to /tmp/example.blend.",
+  }));
+  const result = await execute(boardTool, { action: "read" });
+  assert.deepEqual(result.structuredContent, {
+    ok: true, revision: 1, status: "active", messages: [],
+    tasks: paths.map(() => ({
+      ...fields("[REDACTED_PATH]"), forbidden: ["禁止删除", "[REDACTED]", "Do not change [REDACTED_PATH]"],
+      decisions: ["参考：‘[REDACTED_PATH]’；仅导出模型", "[REDACTED]", "[REDACTED]"],
+    })),
+    summary: "Copy \"[REDACTED_PATH]\" to [REDACTED_PATH].",
+  });
+  assert.deepEqual(textPayload(result.text), result.structuredContent);
+});
+
+test("HTTP verbs cannot exempt host roots or backslashes and preserve normal routes and relative paths", async t => {
+  const { runtime, boardTool, execute } = await setup(t);
+  const roots = ["Users", "home", "var", "tmp", "etc", "private", "Applications", "Library", "System",
+    "Volumes", "opt", "root", "proc", "srv", "mnt", "cygdrive"];
+  const routes = "GET /api/v1, POST /v2/users. Read src/界面/app.ts, src/(group)/app.ts and src/[id]/view.ts";
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, revision: 1, status: "active", messages: [], summary: routes, decisions: [routes, "GET /api\\private"],
+    tasks: roots.map(root => ({ body: "GET /" + root + "/alice/key.txt", taskId: "GET /" + root + "/alice/key.txt" })),
+  }));
+  const result = await execute(boardTool, { action: "read" });
+  assert.deepEqual(result.structuredContent, {
+    ok: true, revision: 1, status: "active", messages: [], summary: routes, decisions: [routes, "[REDACTED]"],
+    tasks: roots.map(() => ({ body: "[REDACTED]", taskId: "[REDACTED]" })),
+  });
+  assert.doesNotMatch(result.text!, /alice|key\.txt|private/);
+});
+
+test("quoted host paths consume spaces and ambiguous unquoted continuations redact the entire field", async t => {
+  const { runtime, boardTool, execute } = await setup(t);
+  const ambiguous = ["See /Users/Jane Doe/a then export", "Copy C:\\Users\\My Docs\\a.blend",
+    "Check (/tmp/ref) before signing off.", "Do not change /tmp/ref or references/incoming/v1",
+    "See /Users/Jane Doe.txt now", "Read /tmp/model file.blend, then export", "See file:///tmp/A data/file"];
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, revision: 1, status: "active", forbidden: ambiguous,
+    body: "Open \"C:\\Users\\Jane Doe\\a.blend\", '/Users/Jane Doe/a' and `file:///Users/Jane Doe/a.md`.",
+    goal: '使用 "C:\\dev\\spec.md" 中的蓝图，禁止修改 /Users/alice/worktree',
+    decisions: ["Do NOT edit anything outside /Users/local/worktree", "查看 /Users/alice/a.md 后修改 src/app.ts"],
+  }));
+  const result = await execute(boardTool, { action: "read" });
+  assert.deepEqual(result.structuredContent, {
+    ok: true, revision: 1, status: "active", forbidden: ambiguous.map(() => "[REDACTED]"),
+    body: "Open \"[REDACTED_PATH]\", '[REDACTED_PATH]' and `[REDACTED_PATH]`.",
+    goal: '使用 "[REDACTED_PATH]" 中的蓝图，禁止修改 [REDACTED_PATH]',
+    decisions: ["Do NOT edit anything outside [REDACTED_PATH]", "[REDACTED]"],
+  });
+  assert.doesNotMatch(result.text!, /Jane|Doe|Docs|file\.blend/);
+});
+
+const ambiguousHostInstructions = [
+  ...[",", ";", "!", "?"].flatMap(mark => [
+    "Open file:///Users/alice/Acme" + mark + "%20Inc then export",
+    "Open file:///Users/alice/Acme" + mark + " Inc then export",
+    "Open file:///Users/alice/Acme" + mark + "Inc then export",
+    "review /tmp/ref" + mark + " then publish",
+  ]),
+  "Open /tmp/Acme North%20Inc then export",
+  "Open /tmp/Acme>Inc then export",
+  'GET "/Users/alice/key.txt"', "POST '/tmp/secret'", "DELETE `/tmp/secret`", 'GET "C:\\Users\\dev\\a.txt"',
+  "HEAD “/tmp/secret”", "OPTIONS ‘file:///tmp/secret’",
+];
+
+const readablePathCases = [
+  ["Do not change C:\\Users\\dev\\model.blend", "Do not change [REDACTED_PATH]"],
+  ["Verified /Users/alice/ref.png\nTests passed.", "Verified [REDACTED_PATH]\nTests passed."],
+  ['Copy "C:\\Users\\Test User\\a.blend" to /tmp/example.blend.', 'Copy "[REDACTED_PATH]" to [REDACTED_PATH].'],
+  ["Verified /tmp/Acme。  \nNext", "Verified [REDACTED_PATH]。  \nNext"],
+  ["Open /tmp/Acme. North Division", "[REDACTED]"],
+  ["Open /tmp/Acme，North Division", "[REDACTED]"],
+  ["Open /tmp/Acme。North Division", "[REDACTED]"],
+  ["Open /tmp/Acme North Division", "[REDACTED]"],
+  ["Open /tmp/Acme！", "[REDACTED]"],
+  ["Ready!/Users/Example/session-notes", "Ready![REDACTED_PATH]"],
+  ["就绪！/Users/Example/session-notes", "就绪！[REDACTED_PATH]"],
+  ["Done./Users/Example/session-notes", "Done.[REDACTED_PATH]"],
+  ["Ready!/path/to/private", "[REDACTED]"],
+  ["就绪！/path/to/private", "[REDACTED]"],
+  ["Ready!C:\\Users\\a", "Ready![REDACTED_PATH]"],
+  ["“/Users/Example/Acme North Division”", "“[REDACTED_PATH]”"],
+  ["‘/tmp/Acme North Division’", "‘[REDACTED_PATH]’"],
+  ["“/Users/Example/Acme North Division", "[REDACTED]"],
+  ["‘/tmp/Acme North Division”", "[REDACTED]"],
+  ["“/tmp/ref", "[REDACTED]"],
+  ["/tmp/Acme North Division", "[REDACTED]"],
+  ["/Users/alice/我的 目录", "[REDACTED]"],
+  ["Read /tmp/ref then publish", "[REDACTED]"],
+  ['Read "/tmp/ref" then publish', 'Read "[REDACTED_PATH]" then publish'],
+  ["Read /tmp/ref then /tmp/next", "[REDACTED]"],
+  ["Read “/tmp/ref” then /tmp/next.", "Read “[REDACTED_PATH]” then [REDACTED_PATH]."],
+  ["读取 /tmp/Acme，保留布局", "[REDACTED]"],
+  ["参考：/tmp/a；仅导出", "[REDACTED]"],
+  ["读取 “/tmp/a”，保留说明", "读取 “[REDACTED_PATH]”，保留说明"],
+  ["参考：‘/tmp/a’；仅导出", "参考：‘[REDACTED_PATH]’；仅导出"],
+  ["./tmp/a\\private", "[REDACTED]"],
+  ["Ready!./tmp/a\\\\host\\share", "[REDACTED]"],
+  ...["https://example.com:abc", "https://example.com:99999", "https://example.com!", "https://"]
+    .map(prefix => [prefix + "/Users/Example/a", "[REDACTED]"]),
+  ["https://example.com/abc\\private", "[REDACTED]"],
+  ["https://example.com/file:///Users/alice/key.txt", "[REDACTED]"],
+  ...["./tmp/a", "../tmp/a", "src/Users/app.ts", "foo.bar/tmp/a", "https://example.com/Users/foo",
+    "Ready!./tmp/a", "就绪！../tmp/a", "Ready!../src/(group)/[id]/view.ts", "https://example.com/!/Users/a",
+    "https://example.com?next=/Users/a", "https://example.com/docs_(v2)/Users/a",
+    "(https://example.com/wiki/Foo_(bar)/Users/a)", "https://example.com#section", "https://[::1]:8443/v1",
+    "See (https://example.com/wiki/Foo_(bar)).", "[https://[::1]:8443/v1?q=[ok]]!",
+    "See {https://example.com/docs_(v2)/Users/a}, then https://example.com?next=/Users/a.",
+    "http://localhost:3000/!/tmp/a", "GET /api/v1/users", "POST /v2/users"].map(text => [text, text]),
+];
+
+test("board reads redact ambiguous host paths in an automatic plan's task and handoff", async t => {
+  const { execute, planTool, boardTool } = await setup(t);
+  const planned = await execute(planTool, {
+    operationId: "automatic", autoDispatch: true,
+    tasks: [{ ...task, goal: ambiguousHostInstructions[0], forbidden: ambiguousHostInstructions,
+      acceptance: readablePathCases.map(([body]) => body),
+      decisions: ["GET /api/v1", "POST /v2/users", 'Read "/Users/Jane, Mary Doe/file.blend", then edit src/app.ts'] }],
+  });
+  assert.partialDeepStrictEqual(planned.structuredContent, { ok: true });
+  const result = await execute(boardTool, { action: "read" });
+  assert.partialDeepStrictEqual(result.structuredContent, { ok: true, tasks: [{
+    goal: "[REDACTED]", forbidden: ambiguousHostInstructions.map(() => "[REDACTED]"),
+    acceptance: readablePathCases.map(([, safe]) => safe),
+    decisions: ["GET /api/v1", "POST /v2/users", 'Read "[REDACTED_PATH]", then edit src/app.ts'],
+  }] });
+  assert.deepEqual(textPayload(result.text), result.structuredContent);
+  assert.doesNotMatch(result.text!, /Acme|Division|session-notes|目录|Inc|Jane|Doe|secret|key\.txt/);
+});
+
+test("real board post and read share the inline path policy for body and summary on both MCP channels", async t => {
+  const { dispatch, board, boardTool, execute } = await setup(t);
+  let { revision } = await dispatch(commander, plan);
+  const cases = [
+    ...readablePathCases,
+    ["GET /data/alice/key.txt", "[REDACTED]"],
+    ["GET /Users/alice/key.txt", "[REDACTED]"],
+    ["GET /api/v1, POST D:/work/spec.md", "[REDACTED]"],
+    ["PUT C:\\Users\\dev\\model.blend", "[REDACTED]"],
+    ["PATCH \\\\host\\share\\a.txt", "[REDACTED]"],
+    ["DELETE file:///Users/alice/a.md", "[REDACTED]"],
+    ["GET /api/../private", "[REDACTED]"],
+    ["GET /api/ok\\private", "[REDACTED]"],
+    ["GET /api-private/secret", "[REDACTED]"],
+    ...ambiguousHostInstructions.map(body => [body, "[REDACTED]"]),
+    ["See /Users/Jane Mary Doe/a then export", "[REDACTED]"],
+    ["Open file:///Users/Jane Mary Doe/a.md now", "[REDACTED]"],
+    ...[",", ";", "!", "?"].map(mark => ["Open file:///Users/Jane" + mark + " Mary Doe/file.blend then export", "[REDACTED]"]),
+    ['Read "/Users/Jane, Mary Doe/file.blend", then edit src/app.ts', 'Read "[REDACTED_PATH]", then edit src/app.ts'],
+    ["Open C:\\Users\\Jane (2)\\file (1).blend now", "[REDACTED]"],
+    ["Open /tmp/a then export the asset [2]", "[REDACTED]"],
+    ["Read /tmp/a and check the final file.md", "[REDACTED]"],
+    ['Read "/Users/Jane Mary Doe/a" then edit src/app.ts', 'Read "[REDACTED_PATH]" then edit src/app.ts'],
+    ['Open "C:\\Users\\Jane Mary Doe\\file (2).blend"', 'Open "[REDACTED_PATH]"'],
+    ["请参考 C:\\dev\\spec.md，禁止修改 /Users/alice/worktree", "[REDACTED]"],
+    ["src/app.ts", "src/app.ts"],
+    ["src/界面/app.ts", "src/界面/app.ts"],
+    ["src/(group)/app.ts", "src/(group)/app.ts"],
+    ["nonce binding /tmp/private", "[REDACTED]"],
+    ["diff --git a/file b/file", "[REDACTED]"],
+    ["at run (/tmp/app.ts:1:2)", "[REDACTED]"],
+  ];
+  for (const [body] of cases) {
+    const posted = await board(commander, {
+      action: "post", operationId: "post-" + revision, expectedVersion: revision,
+      messageKind: "finding", body, summary: body,
+    });
+    revision = posted.revision;
+  }
+  const result = await execute(boardTool, { action: "read", limit: cases.length });
+  const payload = textPayload(result.text);
+  assert.ok(payload.ok && "messages" in payload);
+  assert.deepEqual(payload.messages.map(({ body, summary }) => [body, summary]), cases.map(([, safe]) => [safe, safe]));
+  assert.deepEqual(result.structuredContent, payload);
+  assert.doesNotMatch(result.text!, /Jane|Doe|alice|Acme|Division|session-notes|目录|Inc|key\.txt|file:\/\/|\.blend|private/);
+});
+
+test("automatic acceptance and posted messages preserve complete public URLs and fence external host paths", async t => {
+  const { board, boardTool, planTool, execute } = await setup(t);
+  const maxLabel = "a".repeat(63);
+  const maxHost = [maxLabel, maxLabel, maxLabel, "b".repeat(61)].join(".");
+  const cases = [
+    ...["alice@example.com", "mailto:alice@example.com", "note:alice@example.com", "git@github.com:org/repo",
+      "https://example.com/docs and alice@example.com", "https://example.com/docs\nContact alice@example.com",
+      "https://example.com and alice@example.com", "https://example.com. Contact alice@example.com",
+      "See <https://example.test> (alice@example.test)", "(https://example.test) (alice@example.test)",
+      '"https://example.test" alice@example.test', "See https://example.test, contact alice@example.com or bob@example.com",
+      "“https://example.test” alice@example.test", "See https://example.test, contact alice@example.com",
+      "See <https://example.test> Contact: alice@example.test",
+      "See <https://example.test:8443> Contact: alice@example.test",
+      "See (https://example.test) Email: alice@example.test",
+      "See <https://example.test> contact demo:word pair@final.test",
+      "See https://example.test:8443, contact alice@example.com",
+      "See <https://example.test> Contact: alice@example.test?",
+      "See <https://example.test> Contact: (alice@example.test)?",
+      "See <https://example.test> Contact: alice@example.test? Please reply.",
+      "See https://example.test, contact (alice@example.com)?",
+      "See <https://example.test> Contact: alice@example.test ?mode=review",
+      "See <https://example.test> Contact: [“first.last+qa_2@sub-1.example.co”]?",
+      "https://example.com\nContact alice@example.com",
+      "資料/assets/logo.svg", "前端/src/app.ts",
+      "資料/界面/组件.ts", "文档/设计/接口.md", "https://example.test/report（./Users/fixture/private.txt",
+      "https://example.test/report（section/sub/file.ts",
+      "开/关", "中/英文", "读/写", "成功/失败", "支持中/英双语", "请检查./Users/fixture/private.txt",
+      "src/bin/cli.ts", "P0/P1/P2",
+      "https://[::1]:8443/v1", "http://localhost:3000/v1",
+      "https://sub-1.example.com/v1", "http://127.0.0.1/v1", "https://xn--bcher-kva.example./v1",
+      "https://" + maxHost + "./v1", "https://example.com/O'Connor/Users/a",
+      "https://example.com/文档（v2）/Users/a", "（https://example.com/文档（v2）/Users/a）",
+      "https://example.com/报告（甲，乙。）/Users/a", "（https://example.com/报告（甲，乙）/Users/a）",
+      "https://example.com/报告（甲[乙；丙]！？、：.!）/Users/a",
+      "https://example.com/a，https://example.com/文档（甲，乙）/Users/a",
+      "'https://example.com/Users/a'", "https://example.com/a?to=alice@example.com"].map(url => [url, url]),
+    ...["example..test", "-example.test", "example-.test", "a_b.test", ".example.test", "example.com!",
+      maxLabel + "a.test", maxHost + "b"].map(host => ["https://" + host + "/Users/Example/a", "[REDACTED]"]),
+    ["'https://example.com/a'/Users/Example/a", "[REDACTED]"],
+    ["(https://example.com/a)/Users/Example/a", "(https://example.com/a)[REDACTED_PATH]"],
+    ["（https://example.com/a）/Users/Example/a", "（https://example.com/a）[REDACTED_PATH]"],
+    ["https://example.com/a，/Users/Example/a", "https://example.com/a，[REDACTED_PATH]"],
+    ["https://example.com/a（未闭合，/Users/Example/a", "https://example.com/a（未闭合，[REDACTED_PATH]"],
+    ["请检查/Users/fixture/private.txt", "请检查[REDACTED_PATH]"],
+    ["请检查/Users/测试/私有.txt", "请检查[REDACTED_PATH]"],
+    ["请检查 /secret/private.txt", "[REDACTED]"],
+    ["Read /custom/secret.txt", "[REDACTED]"],
+    ["请检查/etc/hosts", "请检查[REDACTED_PATH]"],
+    ["请检查C:\\Users\\fixture\\private.txt", "请检查[REDACTED_PATH]"],
+    ["请检查/etc/fixture", "请检查[REDACTED_PATH]"],
+    ["请检查C:\\Users\\fixture", "请检查[REDACTED_PATH]"],
+    ["请检查file:///tmp/private.txt", "请检查[REDACTED_PATH]"],
+    ["请检查\\\\server\\share", "请检查[REDACTED_PATH]"],
+    ["请检查/Users/fixture/private.txt 然后发布", "[REDACTED]"],
+    ["https://example.test/报告（未闭合/Users/fixture/private.txt", "https://example.test/报告（未闭合[REDACTED_PATH]"],
+    ["https://example.test/report（section/Users/fixture/private.txt", "[REDACTED]"],
+    ["https://example.test/report(section/etc/passwd", "[REDACTED]"],
+    ["https://example.test/报告（未闭合，/secret/private.txt", "[REDACTED]"],
+  ];
+  const planned = await execute(planTool, {
+    ...plan, autoDispatch: true,
+    tasks: [cases.slice(0, 32), cases.slice(32)].map((batch, index) => ({
+      ...task, taskId: "urls-" + index, acceptance: batch.map(([input]) => input),
+    })),
+  });
+  const payload = textPayload(planned.text);
+  assert.ok(payload.ok);
+  let revision = payload.revision;
+  for (const [body] of cases) {
+    const posted = await board(commander, {
+      action: "post", operationId: "url-" + revision, expectedVersion: revision,
+      messageKind: "finding", body, summary: body,
+    });
+    revision = posted.revision;
+  }
+  const read = await execute(boardTool, { action: "read", limit: cases.length });
+  const result = textPayload(read.text);
+  assert.ok(result.ok && "messages" in result);
+  assert.deepEqual(result.tasks.flatMap(task => task.acceptance), cases.map(([, safe]) => safe));
+  assert.deepEqual(result.messages.map(({ body, summary }) => [body, summary]), cases.map(([, safe]) => [safe, safe]));
+  assert.deepEqual(read.structuredContent, result);
+  assert.doesNotMatch(read.text!, /\/Users\/Example\/a|section\/Users|section\/etc|私有\.txt/);
+});
+
+const ambiguousContacts = [
+  "See <https://example.test> Contact: alice@example.test?mode=review",
+  "See <https://example.test> Contact: alice@example.test \t?mode=review",
+  "See <https://example.test> Contact: (alice@example.test)\r\n?mode=review",
+  "https://example.test:8443, contact user@final.test)?mode=review",
+  "https://example.test:8443, contact (user@final.test)?mode=review",
+  "https://example.test:8443, contact (user@final.test)/a",
+  "https://example.test, contact user@final.test)?",
+  "https://example.test, contact ([user@final.test)]?",
+  "https://example.test, contact user@final.test”",
+  "https://example.test, contact .fixture@final.test",
+  "https://example.test, contact fixture.@final.test",
+  "https://example.test, contact first..last@final.test",
+  "https://example.test, contact user@-final.test",
+  "https://example.test, contact user@final.t",
+  "https://example.test:8443\n.fixture@final.test",
+  "https://example.test:8443\r\n.fixture@final.test",
+  "https://example.test:8443\nfixture@final.test",
+  "https://example.test:8443\ncontact alice@final.test",
+  "https://example.test\nfixture@final.test",
+  "https://example.test\r\n\tfixture@final.test",
+];
+
+const legacyUrls = [
+  "https://example.test:8443 contact user@final.test\t?mode=review",
+  "https://example.test:8443 contact user@final.test",
+  "https://example.test contact user@final.test\t?mode=review",
+  "https://example.test, contact alice@example.com\t/a",
+  "https://example.test, contact alice@example.com\n?x=1",
+  "<https://example.test> user@final.test\t?x=1",
+  "<https://example.test> user:pass@evil.test",
+  "<https://example.test> @evil.test",
+  "https://example.test contact demo:word pair@final.test",
+  "https://example.test> (alice@example.test)",
+  "(https://example.test> alice@example.test",
+  "https://example.test contact user@example.test,@final.test/a",
+  "https://example.test contact user@example.test,bob@final.test/a",
+  "https://Fixture User@example.test/a", "See https://Fixture User@example.test/a today",
+  "https://alice@example.com/a", "https://alice:@example.com/a", "https://@example.com/a",
+  "https:alice@example.com/a", "https:alice:pass@example.com/a", "https:@example.com/a",
+  "https://al\tice:pass@example.com/a", "https://al\tice@example.com/a",
+  "Read\thttps:alice@example.com/a", "See\nhttps:@example.com/a", "ht\ttps:alice@example.com/a",
+];
+
+test("credential URLs are rejected on input and fully redacted on both board output channels", async t => {
+  const { runtime, boardTool, planTool, execute } = await setup(t);
+  const texts = [
+    ...legacyUrls, "https://user:example@example.com/a", "https://:example@example.com/a",
+    "https:alice:@example.com/a", "https://al\r\nice@example.com/a", "postgresql://user@host/db",
+    "ws:alice@example.com", "wss:@example.com", "ftp:alice@example.com",
+  ].map(url => "See " + url + " for details");
+  texts.push(...ambiguousContacts);
+  for (const text of texts) {
+    assert.equal(detectSensitiveSwarmUrlUserinfo(text), true);
+    assert.equal(sanitizeSwarmPublicSummary(text), "[REDACTED]");
+    const post = { action: "post", messageKind: "finding", operationId: "credentials", expectedVersion: 1 };
+    const auto = { ...plan, autoDispatch: true, tasks: [{ ...task, acceptance: [text] }] };
+    for (const [tool, input] of [
+      [boardTool, { ...post, body: text }], [boardTool, { ...post, summary: text }], [planTool, auto],
+    ] as const) {
+      assert.equal(tool.inputSchema.safeParse(input).success, false, text);
+      const rejected = await execute(tool, input);
+      assert.partialDeepStrictEqual(rejected, { isError: true, structuredContent: { code: "SENSITIVE_CONTENT_REJECTED" } });
+      assert.doesNotMatch(JSON.stringify(rejected), /Fixture|alice|user:|example\.(?:com|test)|final\.test/);
+    }
+  }
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, status: "active", revision: 1, messages: texts.map(text => ({ body: text, summary: text })),
+    tasks: [{ acceptance: texts }],
+  }));
+  const read = await execute(boardTool, { action: "read" });
+  assert.partialDeepStrictEqual(read.structuredContent, {
+    messages: texts.map(() => ({ body: "[REDACTED]", summary: "[REDACTED]" })),
+    tasks: [{ acceptance: texts.map(() => "[REDACTED]") }],
+  });
+  assert.doesNotMatch(read.text!, /Fixture|alice|user:|example\.(?:com|test)|final\.test/);
+  assert.deepEqual(textPayload(read.text), read.structuredContent);
+});
+
+test("all board write fields reject URL userinfo before touching the run", async t => {
+  const { runtime, paseo, options } = await setup(t);
+  const text = "https:alice@example.com/a";
+  const base = { operationId: "userinfo", expectedVersion: 1 };
+  for (const data of [
+    { action: "set_brief", brief: text },
+    { action: "set_brief", brief: "Review", briefNonGoals: [text] },
+    { action: "send_back", taskId: "one", attempt: 1, feedback: text },
+    { action: "update", taskId: "one", status: "done", evidence: text },
+    { action: "resolve", taskId: "one", resolution: "unblock_task", summary: text },
+    { action: "post", messageKind: "contract", contractKey: "key", contractValue: text },
+    { action: "post", messageKind: "mention", toRoleId: text, body: "Hi" },
+  ]) {
+    assert.deepEqual(await runtime.executeBoardAction(paseo, commander, { ...base, ...data }),
+      { ok: false, code: "SENSITIVE_CONTENT_REJECTED" });
+  }
+  assert.deepEqual(await readdir(options.directory), []);
+});
+
+test("a fanout template cannot assemble userinfo from separately valid inputs", async t => {
+  const { runtime, paseo } = await setup(t);
+  const result = await runtime.planDispatch(paseo, commander, {
+    operationId: "fanout", fanout: {
+      roleId: "backend", count: 1, titlePrefix: "Test", goalTemplate: "Open https:{scope}", targets: ["alice@example.com/a"],
+    },
+  });
+  assert.deepEqual(result, { ok: false, code: "SENSITIVE_CONTENT_REJECTED" });
+});
+
+test("panel, Dashboard and both board channels sanitize task and Brief text before truncation", async t => {
+  const { runtime, planTool, boardTool, execute, paseo } = await setup(t);
+  const planResult = await execute(planTool, {
+    ...plan, autoDispatch: true,
+    brief: "请检查/Users/fixture/private.txt", briefAcceptance: ["读取/etc/fixture", "读/写"],
+    briefNonGoals: ["Skip /tmp/fixture with suffix"],
+    tasks: [{ ...task, title: "Review /Users/fixture/private.txt", acceptance: ["请检查/Users/fixture/private.txt"] }],
+  });
+  assert.partialDeepStrictEqual(planResult.structuredContent, { ok: true });
+  const expected = {
+    brief: { goal: "请检查[REDACTED_PATH]", acceptance: ["读取[REDACTED_PATH]", "读/写"], nonGoals: ["[REDACTED]"] },
+    tasks: [{ title: "Review [REDACTED_PATH]" }],
+  };
+  const read = await execute(boardTool, { action: "read" });
+  assert.partialDeepStrictEqual(textPayload(read.text), expected);
+  assert.partialDeepStrictEqual(read.structuredContent, expected);
+  const panel = await runtime.getWorkspaceBoardSummary(paseo, commander.id);
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, commander.id, { dashboardVersion: 1 });
+  assert.partialDeepStrictEqual(panel, expected);
+  assert.partialDeepStrictEqual(snapshot?.summary, expected);
+  assert.doesNotMatch(JSON.stringify([panel, snapshot?.summary, snapshot?.dashboard, read]), /fixture|private\.txt/);
+});
+
+test("a cold reader accepts legacy URL userinfo, redacts both channels and can still append", async t => {
+  const { runtime, options, planTool, board, execute, paseo } = await setup(t);
+  const legacyUserinfo = [...legacyUrls, ...ambiguousContacts];
+  const planned = textPayload((await execute(planTool, {
+    ...plan, autoDispatch: true, brief: "Original", tasks: [{ ...task, acceptance: ["original"] }],
+  })).text);
+  assert.ok(planned.ok);
+  let revision = planned.revision;
+  for (let i = 0; i < legacyUserinfo.length; i++) {
+    const result = await board(commander, {
+      action: "post", operationId: "original-" + revision, expectedVersion: revision,
+      messageKind: "finding", summary: "Summary", body: "Original",
+    });
+    revision = result.revision;
+  }
+  await runtime.dispose();
+  const [name] = await readdir(options.directory);
+  const path = join(options.directory, name);
+  const legacy = JSON.parse(await readFile(path, "utf8"));
+  legacy.handoffs[0].acceptance = legacyUserinfo;
+  legacy.board.brief.goal = legacyUserinfo[0];
+  legacy.board.brief.acceptance = legacyUserinfo.slice(0, 3);
+  legacy.board.brief.nonGoals = legacyUserinfo.slice(3, 6);
+  legacy.board.tasks[0].title = legacyUserinfo[0];
+  legacy.board.tasks[0].waitingOn = ["请检查/Users/fixture/private.txt", "读/写", legacyUserinfo[1]];
+  legacy.board.tasks[0].blocker = "Review /Users/fixture/private.txt";
+  for (const [index, url] of legacyUserinfo.entries()) {
+    Object.assign(legacy.board.messages[index], { body: url, summary: url });
+  }
+  await writeFile(path, JSON.stringify(legacy));
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  const tool = createSwarmBoardTool(cold);
+  const result = await execute(tool, { action: "read", limit: legacyUserinfo.length });
+  const read = textPayload(result.text);
+  assert.ok(read.ok && "messages" in read);
+  assert.equal(read.revision, revision);
+  assert.deepEqual(read.tasks[0].acceptance, legacyUserinfo.map(() => "[REDACTED]"));
+  assert.deepEqual(read.messages.map(({ body, summary }) => [body, summary]),
+    legacyUserinfo.map(() => ["[REDACTED]", "[REDACTED]"]));
+  assert.deepEqual(result.structuredContent, read);
+  assert.doesNotMatch(result.text!, /example\.(?:com|test)/);
+  const summary = await cold.getWorkspaceBoardSummary(paseo, commander.id);
+  assert.equal(summary?.tasks[0].title, "[REDACTED]");
+  assert.equal(summary?.tasks[0].waitingOn, "请检查[REDACTED_PATH], 读/写, [REDACTED]");
+  assert.equal(summary?.tasks[0].blockerSummary, "Review [REDACTED_PATH]");
+  assert.deepEqual(summary?.tasks[0].waitingRefs, ["请检查[REDACTED_PATH]", "读/写", "[REDACTED]"]
+    .map(label => ({ kind: "external", label })));
+  assert.partialDeepStrictEqual(summary?.brief, {
+    goal: "[REDACTED]", acceptance: Array(3).fill("[REDACTED]"), nonGoals: Array(3).fill("[REDACTED]"),
+  });
+  assert.deepEqual(summary?.recentMessages.map(message => message.body), legacyUserinfo.map(() => "[REDACTED]"));
+  const dashboard = await cold.getWorkspaceBoardSnapshot(paseo, commander.id, { dashboardVersion: 1 });
+  assert.ok(dashboard?.summary);
+  assert.doesNotMatch(JSON.stringify([dashboard.dashboard, dashboard.summary]), /example\.(?:com|test)|\/Users\/fixture/);
+  const followup = await execute(tool, {
+    action: "post", operationId: "followup", expectedVersion: revision, messageKind: "finding", body: "Ready",
+  });
+  assert.partialDeepStrictEqual(followup.structuredContent, { ok: true, revision: revision + 1 });
+  assert.deepEqual(await readdir(options.directory), [name]);
+  const persisted = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual(persisted.handoffs[0].acceptance, legacyUserinfo);
+  assert.equal(persisted.board.messages.at(-1).body, "Ready");
+});
+
+test("secrets, unrecognized paths and non-prose fields still redact the complete value", async t => {
+  const { runtime, boardTool, execute } = await setup(t);
+  const sentinels = ["\x00", "\x01", "\x02", "\x03", "\x020\x03"];
+  const secrets = [
+    "sk-example", "Bearer example", "api_key=example", "ptm_swarm=example", "nonce=example",
+    "createNonce: example", "swarm-create-nonce = example", "left\\over", "/unknown/private", "file://",
+  ];
+  const strict = ["taskId", "roleId", "agentId", "workspaceId", "branchName", "unknown"];
+  t.mock.method(runtime, "executeBoardAction", async () => ({
+    ok: true, revision: 1, status: "active", messages: [],
+    acceptance: sentinels.map(marker => "GET /api/v1 " + marker),
+    forbidden: secrets.map(secret => "Read /Users/alice/a " + secret + " only"),
+    tasks: strict.map(key => ({ [key]: "unsafe C:\\Users\\alice\\secret" })),
+    writePaths: ["/tmp/secret"], body: "Bearer abc /Users/alice/a",
+    handoff: { summary: "Ref /tmp/output", taskId: "/tmp/secret", ticket: "hidden" },
+  }));
+  const result = await execute(boardTool, { action: "read" });
+  assert.deepEqual(result.structuredContent, {
+    ok: true, revision: 1, status: "active", messages: [],
+    acceptance: sentinels.map(() => "[REDACTED]"),
+    forbidden: secrets.map(() => "[REDACTED]"), tasks: strict.map(key => ({ [key]: "[REDACTED]" })),
+    writePaths: ["[REDACTED]"], body: "[REDACTED]",
+    handoff: { summary: "Ref [REDACTED_PATH]", taskId: "[REDACTED]" },
   });
 });
 

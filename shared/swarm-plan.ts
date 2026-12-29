@@ -52,15 +52,104 @@ export function detectSensitiveSwarmSecret(text: string): boolean {
     || /(?<!\b(?:design|color|style|theme|spacing|font|layout|css|ui|motion)[_-])token["']?\s*[:=]/i.test(text);
 }
 
+const contactOpenerByCloser: Record<string, string> = {
+  ">": "<", ")": "(", "]": "[", "}": "{", "）": "（", '"': '"', "'": "'", "”": "“", "’": "‘",
+};
+const contactOpeners = new Set(Object.values(contactOpenerByCloser));
+const contactPunctuation = /^[.,;!?，。；！？、]/u;
+const contactMailbox = new RegExp(
+  String.raw`(?<=^|[\s(<\[{（“‘"'，。：>）)\]}”’])` +
+  String.raw`[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*@` +
+  String.raw`(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9][A-Za-z0-9-]{0,61}[A-Za-z0-9]` +
+  String.raw`(?=$|[\s>)\]}）”"'’，。；！？、,;!?]|\.(?=\s|$))`, "gu",
+);
+
+function hasBalancedContactDelimiters(tail: string) {
+  const stack: string[] = [];
+  for (const char of tail) {
+    const opener = contactOpenerByCloser[char];
+    // A straight quote closes a matching quote at the top or opens a new pair.
+    if (opener && stack.at(-1) === opener) stack.pop();
+    else if (contactOpeners.has(char)) stack.push(char);
+    else if (opener) return false;
+  }
+  return stack.length === 0;
+}
+
+// A bare host may end before a contact list. Every @ in the remaining
+// authority must belong to an independent mailbox, including the last one.
+function hostFollowedByContact(raw: string, afterRaw: string, openChar: string | undefined) {
+  // Match the original spelling so removing tabs or newlines cannot join a host or port.
+  const match = /^(?:\[[a-f0-9:.]+\]|[\p{L}\p{N}.-]+)(?::(\d+))?/iu.exec(raw);
+  if (!match) return false;
+  const opener = contactOpenerByCloser[raw[match[0].length]];
+  if (opener && opener !== openChar) return false;
+  const host = opener ? match[0] : match[0].replace(/\.$/, "");
+  if (!validHttpHost("https://" + host)) return false;
+  const tail = raw.slice(host.length + (opener ? 1 : 0));
+  if (!opener) {
+    if (!/[.\[]|^localhost\b/i.test(host)) return false;
+    // Without a paired closer, a numeric password can look like a port.
+    if (match[1] && !contactPunctuation.test(tail)) return false;
+    if (tail.slice(0, tail.lastIndexOf("@")).includes(":")) return false;
+  }
+  if (afterRaw) {
+    // WHATWG strips these controls before a path, query or fragment.
+    if (/[\t\r\n]$/u.test(tail)) return false;
+    if (!/\p{Zs}$/u.test(tail) && !/^\?(?:$|[\s)\]）"'”’.,;!，。；！？、])/u.test(afterRaw)) return false;
+  }
+  if (!hasBalancedContactDelimiters(tail)) return false;
+  const first = tail.search(contactMailbox);
+  if (first < 0 || tail.replace(contactMailbox, "").includes("@")) return false;
+  if (opener) return true;
+  const intro = tail.slice(0, first);
+  if (!/[\S\p{Zs}]/u.test(intro)) return false;
+  return contactPunctuation.test(intro) ||
+    (/^\s/.test(intro) && /[\r\n]|\b(?:and|or|contact|email|mail|reach|notify)\b|联系|邮箱|邮件/iu.test(intro));
+}
+
+// Persisted boards use the original secret predicate. Apply this stricter
+// userinfo policy only to new requests and public projections.
+export function detectSensitiveSwarmUrlUserinfo(text: string): boolean {
+  if (!text.includes("@")) return false;
+  // A tab can split the scheme itself or separate it from the previous word.
+  // Look ahead from each word boundary before normalizing the candidate.
+  for (const match of text.matchAll(/(?=\b([a-z][a-z0-9+.\t\r\n-]*:))/gi)) {
+    const scheme = match[1].replace(/[\t\r\n]/g, "");
+    const special = /^(?:https?|wss?|ftp):$/i.test(scheme);
+    const rest = text.slice(match.index + match[1].length);
+    if (!special && !/^[\t\r\n]*\/[\t\r\n]*\//.test(rest)) continue;
+    // Spaces are valid inside userinfo. Only a path, query or fragment
+    // ends the authority (backslashes also end it on special schemes).
+    const suffix = special ? rest.replace(/^[\\/\t\r\n]+/, "") : rest.replace(/^[\t\r\n]*\/[\t\r\n]*\//, "");
+    const raw = suffix.split(special ? /[\\/?#]/ : /[/?#]/, 1)[0];
+    if (!raw.includes("@")) continue;
+    const openChar = match.index > 0 ? text[match.index - 1] : undefined;
+    const afterRaw = suffix.slice(raw.length);
+    if (special && hostFollowedByContact(raw, afterRaw, openChar)) continue;
+    const authority = raw.replace(/[\t\r\n]/g, "");
+    try {
+      const url = new URL(scheme + "//" + authority);
+      // WHATWG normalizes away an empty username and password.
+      if (url.username || url.password || /^:?@/.test(authority)) return true;
+    } catch {
+      // A malformed host can still have a private authority.
+      return true;
+    }
+  }
+  return false;
+}
+
 export function sanitizeSwarmText(text: string, maxChars: number): string {
   // Redact the entire field before truncation, including multiline or incomplete PEM blocks.
-  const safe = detectSensitiveSwarmSecret(text) ? "[REDACTED]" : text;
+  const safe = detectSensitiveSwarmSecret(text) || detectSensitiveSwarmUrlUserinfo(text) ? "[REDACTED]" : text;
   return safe.slice(0, Math.max(0, maxChars)).replace(/[\ud800-\udbff]$/, "");
 }
 
 // Public diagnostics and projection fields must not contain host locations or private binding data.
 export function isSafeSwarmPublicId(text: string): boolean {
   return !detectSensitiveSwarmSecret(text)
+    && !adjacentHostPath.test(text)
     && !/(?:nonce["']?\s*[:=]|file:\/\/|(?:^|[\s("'=[\x60:：])(?:\/|\\|[a-z]:[\\/])|[\p{Cc}\p{Cs}\p{Bidi_Control}])/iu.test(text);
 }
 
@@ -68,14 +157,154 @@ export function isSafeSwarmPublicText(text: string): boolean {
   return !/nonce/i.test(text) && isSafeSwarmPublicId(text);
 }
 
+function containsPrivateDiagnostic(line: string) {
+  return /\b(?:ptm_swarm|ticketDigest|providerOptions|sdkOptions|process\.env|stackTrace|diff --git)\b/i.test(line) ||
+    /\b\w*Error:|(?:^|\s)at \S+ \(.+:\d+:\d+\)|\b(?:stack|env|ticket|toolInput|rawInput|rawError)["']?\s*[:=]/i.test(line);
+}
+
 export function sanitizeSwarmPublicSummary(text: string, maxChars = 240): string {
   const line = text.replace(/[\r\n\t]+/g, " ").trim();
-  if (detectSensitiveSwarmSecret(text) || !isSafeSwarmPublicText(line) ||
-      /\b(?:ptm_swarm|ticketDigest|providerOptions|sdkOptions|process\.env|stackTrace|diff --git)\b/i.test(line) ||
-      /\b\w*Error:|(?:^|\s)at \S+ \(.+:\d+:\d+\)|\b(?:stack|env|ticket|toolInput|rawInput|rawError)["']?\s*[:=]/i.test(line)) {
+  if (detectSensitiveSwarmSecret(text) || detectSensitiveSwarmUrlUserinfo(text) ||
+      !isSafeSwarmPublicText(line) || containsPrivateDiagnostic(line)) {
     return "[REDACTED]";
   }
   return sanitizeSwarmText(line, maxChars);
+}
+
+// Only a complete public route is exempt. In particular /api cannot match the prefix of /api/../private.
+const httpRoute = /\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]+\/(?:api|v\d+|healthz?|readyz?|metrics|status|graphql|rpc|oauth|auth|webhooks?|wss?)(?:\/(?:[A-Za-z0-9_:@~+-]|\.(?!\.))+)*\/?(?=$|[\s,;!?"'\x60)\]}，。；！？、】》]|\.(?=$|\s))/gu;
+const httpAbsolutePath = /\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)[ \t]+["'\x60“‘]?(?:\/|\\|[a-z]:[\\/]|file:\/\/)/iu;
+const httpUrlCandidate = /\bhttps?:\/\/[^\s"“”‘’\x60<>\\]+/giu;
+const explicitRelativePath = /(?<![A-Za-z0-9_.~/\\+-])(?:\.\.?\/)+(?:[\p{L}\p{N}_.~@+-]|\([\p{L}\p{N}_.-]+\)|\[[\p{L}\p{N}_.-]+\])+(?:\/(?:[\p{L}\p{N}_.~@+-]|\([\p{L}\p{N}_.-]+\)|\[[\p{L}\p{N}_.-]+\])+)*\/?/gu;
+const pathBoundary = /(?<![a-z0-9_~/\\+-])(?<![a-z0-9_.~-]\/[\p{L}\p{N}_.~@+-]+)/iu;
+const hostRoot = /\/(?:Users|Volumes|Applications|Library|System|private|home|root|tmp|var|etc|usr|opt|mnt|srv|bin|sbin|dev|proc|run|media|boot|lib|lib64|sys|cygdrive)(?![\p{L}\p{N}_.-])/iu;
+const hostPathStart = String.raw`(?:file:\/\/(?=\/?[^/\s])|\\\\(?=[^\\/\s]+[\\/])|[a-z]:[\\/]|${hostRoot.source})`;
+// Without a separator only a known host root distinguishes prose followed
+// by an absolute path from a relative path such as 資料/assets/logo.svg.
+const adjacentHostPath = new RegExp(
+  String.raw`(?<=[^\x00-\x7f])${pathBoundary.source}${hostPathStart}`, "iu",
+);
+const hostPathToken = new RegExp(
+  String.raw`(["'\x60])(?:${hostPathStart}|\/)(?:(?!\1)[^\r\n])*\1|` +
+  String.raw`“(?:${hostPathStart}|\/)[^”\r\n]*”|‘(?:${hostPathStart}|\/)[^’\r\n]*’|` +
+  String.raw`${pathBoundary.source}${hostPathStart}[^\s"'“”‘’\x60<>()[\]{},;!?，。；！？、：（）【】《》]*(?<!\.)`, "giu",
+);
+const absolutePath = new RegExp(
+  String.raw`(?<![\p{L}\p{N}_~/\\+-])(?:[a-z]:\/|\/\S)|${adjacentHostPath.source}`, "iu",
+);
+// A framework route segment in src/(group)/app.ts or src/[id]/view.ts continues a relative path.
+const relativeSegment = /(?<=\/)(?:\([\p{L}\p{N}_.-]+\)|\[[\p{L}\p{N}_.-]+\])(?=\/)/gu;
+// NUL marks a bare path and SOH a quoted path. Spaces can be part of a bare filename.
+const ambiguousPathTail = /\x00(?!(?:[.。]?[ \t]*(?:$|[\r\n])))/u;
+
+// Balanced delimiters belong to the URL. An outer closing quote or bracket
+// ends it even when a host path follows without intervening whitespace.
+const closingDelimiter: Record<string, string> = { "(": ")", "[": "]", "{": "}", "（": "）" };
+function httpUrlEnd(token: string, singleQuoted: boolean) {
+  const expected: string[] = [];
+  let end = 0;
+  for (let i = 0; i < token.length; i++) {
+    const char = token[i];
+    if (singleQuoted && char === "'") break;
+    if (!expected.length && /[，。；！？、：【】《》]/.test(char)) break;
+    if (closingDelimiter[char]) expected.push(closingDelimiter[char]);
+    if (char === ")" || char === "]" || char === "}" || char === "）") {
+      if (expected.at(-1) !== char) break;
+      expected.pop();
+    }
+    // Advance only outside balanced groups. An unmatched opening delimiter
+    // leaves the rest of the token available for host-path redaction.
+    if (!expected.length && !/[.,;!?']/.test(char)) end = i + 1;
+  }
+  return { end, unclosed: expected.length > 0 };
+}
+
+function isPublicHttpUrl(candidate: string) {
+  return !/^https?:\/\/\/|file:\/\/|\\/iu.test(candidate) &&
+    !detectSensitiveSwarmUrlUserinfo(candidate) && validHttpHost(candidate);
+}
+
+function validHttpHost(candidate: string) {
+  try {
+    const url = new URL(candidate);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const { hostname } = url;
+    if (hostname.startsWith("[")) return hostname.endsWith("]");
+    if (!hostname || hostname.startsWith(".") || hostname.includes("..")) return false;
+    const host = hostname.replace(/\.$/, "");
+    return host.length <= 253 && host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label));
+  } catch {
+    return false;
+  }
+}
+
+const unmaskedHostStart = new RegExp(String.raw`(?:${hostRoot.source}|file:\/\/|\\\\|[a-z]:[\\/\x00])`, "iu");
+
+function replacePublicHttpUrls(text: string, replace: (url: string) => string) {
+  // Resume at the actual end, since another URL can follow a delimiter
+  // without any intervening whitespace.
+  const candidates = new RegExp(httpUrlCandidate);
+  let result = "";
+  let start = 0;
+  for (let match; (match = candidates.exec(text));) {
+    const { index: offset, 0: token } = match;
+    const singleQuoted = offset > 0 && text[offset - 1] === "'";
+    const { end, unclosed } = httpUrlEnd(token, singleQuoted);
+    const candidate = token.slice(0, end);
+    candidates.lastIndex = offset + end;
+    if (!isPublicHttpUrl(candidate)) continue;
+    if (unclosed) {
+      // The discarded URL suffix is untrusted even when an ASCII word
+      // touches a host root. Leave recognized paths to the inline pass.
+      const tail = token.slice(end).replace(explicitRelativePath, "\x02").replace(hostPathToken, "\x00");
+      if (unmaskedHostStart.test(tail)) return null;
+    }
+    result += text.slice(start, offset) + replace(candidate);
+    start = candidates.lastIndex;
+  }
+  return result + text.slice(start);
+}
+
+export function redactSwarmReadableText(text: string, inlinePaths = true) {
+  if (/[\x00-\x03]/u.test(text) || detectSensitiveSwarmSecret(text) || detectSensitiveSwarmUrlUserinfo(text) ||
+      /(?:createNonce|swarm-create-nonce|nonce)["']?\s*[:=]/iu.test(text)) {
+    return "[REDACTED]";
+  }
+  if (httpAbsolutePath.test(text.replace(httpRoute, ""))) return "[REDACTED]";
+  // Protect complete public tokens before punctuation inside them can start a host path.
+  const tokens: string[] = [];
+  const protect = (token: string) => "\x02" + (tokens.push(token) - 1) + "\x03";
+  const urls = replacePublicHttpUrls(text.replace(httpRoute, protect), protect);
+  if (urls === null) return "[REDACTED]";
+  const masked = urls.replace(explicitRelativePath, protect);
+  // A backslash cannot continue a protected token, even if it also starts a UNC path.
+  if (/\x03\\/u.test(masked)) return "[REDACTED]";
+  const marked = inlinePaths
+    ? masked.replace(hostPathToken, (token, quote) => {
+      if (quote) return quote + "\x01" + quote;
+      if (token.startsWith("“")) return "“\x01”";
+      if (token.startsWith("‘")) return "‘\x01’";
+      return "\x00";
+    })
+    : masked;
+  if (ambiguousPathTail.test(marked) || /["'\x60“‘]\x00|file:\/\/|\\/iu.test(marked) ||
+      absolutePath.test(marked.replace(relativeSegment, "segment"))) {
+    return "[REDACTED]";
+  }
+  return marked.replace(/[\x00\x01]/g, "[REDACTED_PATH]").replace(/\x02(\d+)\x03/g, (_, index) => tokens[Number(index)]);
+}
+
+export function sanitizeSwarmReadableMessage(text: string, maxChars: number) {
+  const line = text.replace(/[\r\n\t]+/g, " ").trim();
+  // Inspect the original message before paths can hide a private marker or stack frame.
+  if (detectSensitiveSwarmUrlUserinfo(text) || /nonce|[\p{Cc}\p{Cs}\p{Bidi_Control}]/iu.test(line) ||
+      containsPrivateDiagnostic(line)) return "[REDACTED]";
+  const safe = redactSwarmReadableText(text).trim();
+  const check = replacePublicHttpUrls(safe.replace(/[\r\n\t]+/g, " ").replace(httpRoute, ""), () => "https:url");
+  if (check === null || !isSafeSwarmPublicText(check)) {
+    return "[REDACTED]";
+  }
+  return sanitizeSwarmText(safe, maxChars);
 }
 
 export function sanitizeSwarmHint(text: string): string | undefined {

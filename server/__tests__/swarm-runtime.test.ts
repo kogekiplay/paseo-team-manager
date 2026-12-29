@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import fs, { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  RosterSwarmProgressSchema, swarmBoardDetailOutputSchema, swarmChangesOutputSchema, swarmUpdatesEventSchema,
+  createSwarmWaitingRefResolver, RosterSwarmProgressSchema, swarmBoardDetailOutputSchema, swarmChangesOutputSchema, swarmUpdatesEventSchema,
   WorkspaceSwarmBoardSummarySchema, type SwarmUpdatesEvent,
 } from "../../shared/contracts.ts";
 import { RosterSnapshotSchema } from "../../shared/roster-timeline.ts";
 import { DEFAULT_TEAM_SETTINGS, LABEL_KEYS, METADATA_KEYS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
 import {
-  decideSwarmBrief, MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_PLAN_OPERATION_DIGESTS, postSwarmMessage,
+  decideSwarmBrief, MAX_SWARM_OPERATION_RECEIPTS, MAX_SWARM_PLAN_OPERATION_DIGESTS, postSwarmMessage, readSwarmBoardView,
 } from "../../shared/swarm-board.ts";
 import { DEFAULT_SWARM_RESERVATION_TTL_MS, getSwarmReservationEffectiveExpiryMs } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
@@ -20,7 +21,7 @@ import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.
 import type { HostAgent, HostPaseoApi } from "../paseo-types.ts";
 import { createProviderCatalogCache } from "../provider-catalog-cache.ts";
 import { handleWorkspaceTeamState } from "../rpc.ts";
-import { SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
+import { buildSwarmDispatchJob, SWARM_LAUNCH_DIGEST_KEY } from "../swarm-dispatch.ts";
 import { stageSwarmParentAlert } from "../swarm-doorbell.ts";
 import {
   SwarmPlanRequiredError, SwarmRuntimeService, type SwarmCaller, type SwarmDispatch, type SwarmOpenRequest,
@@ -29,7 +30,9 @@ import {
 import { resolveLiveSwarmContext, scanSwarmHostAgents } from "../swarm-scope.ts";
 import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
 import { SWARM_GENERATION_LABEL, SWARM_ROOT_LABEL } from "../hooks.ts";
-import { fileName, SwarmStore, type SwarmRootRuntimeState } from "../swarm-store.ts";
+import {
+  fileName, InvalidSwarmSnapshotError, SwarmPersistedRootStateSchema, SwarmStore, type SwarmRootRuntimeState,
+} from "../swarm-store.ts";
 
 function assertCompensation(state: SwarmRootRuntimeState | null, previous: SwarmRootRuntimeState | null) {
   assert.ok(state?.journal && previous);
@@ -40,6 +43,7 @@ function assertCompensation(state: SwarmRootRuntimeState | null, previous: Swarm
 }
 import { createRosterTool, resolveAgentLiveRosterSnapshot } from "../tools.ts";
 import { SwarmWatchdogScheduler } from "../swarm-watchdog.ts";
+import { workspaceClaimDigest, workspaceClaimIds } from "../workspace-claim-coordinator.ts";
 import { commanderSnapshot, notifications } from "./test-helpers.ts";
 
 const root = { id: "root", status: "idle", cwd: "/home/test/project", workspaceId: "ws", provider: "codex" } as const;
@@ -138,6 +142,47 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
     board: (raw: unknown, caller: SwarmCaller = root) => runtime.executeBoardAction(paseo, caller, raw),
   };
 }
+
+test("waiting refs preserve nonce-named tasks and contracts and redact external text on the Dashboard", async t => {
+  const { dispatch, attach, board, runtime, paseo } = await fixture(t);
+  const created = success(await dispatch({ operationId: "waiting", tasks: [
+    { ...task, taskId: "target-nonce" }, { ...task, taskId: "blocked" },
+  ] }));
+  const worker = await attach(created.dispatches[1], "worker");
+  success(await board(claim("blocked"), worker));
+  success(await board({
+    action: "post", taskId: "blocked", messageKind: "contract", operationId: "contract", expectedVersion: 2,
+    contractKey: "api-nonce", contractValue: "Shape",
+  }, worker));
+  success(await board({ action: "update", taskId: "blocked", status: "in_progress", operationId: "go", expectedVersion: 2 }, worker));
+  success(await board({
+    action: "update", taskId: "blocked", status: "blocked", operationId: "block", expectedVersion: 3,
+    waitingOn: ["target-nonce", "api-nonce", "api-nonce@1", "请检查/Users/fixture/private.txt", "external-nonce"],
+  }, worker));
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
+  const blocked = snapshot?.summary?.tasks.find(item => item.taskId === "blocked");
+  assert.deepEqual(blocked?.waitingRefs, [
+    { kind: "task", taskId: "target-nonce" },
+    { kind: "contract", contractKey: "api-nonce", version: null },
+    { kind: "contract", contractKey: "api-nonce", version: 1 },
+    { kind: "external", label: "请检查[REDACTED_PATH]" },
+    { kind: "external", label: "[REDACTED]" },
+  ]);
+  assert.equal(blocked?.waitingOn, "target-nonce, api-nonce, api-nonce@1, 请检查[REDACTED_PATH], [REDACTED]");
+  const result = success(await board({ action: "read" }));
+  assert.ok("tasks" in result);
+  assert.equal(result.tasks.find(item => item.taskId === "blocked")?.waitingOn, blocked?.waitingOn);
+});
+
+test("waiting links check the resolved ID and all external labels before projection", () => {
+  const unsafe = ["nonce=private", "password=private", "/Users/fixture/key", "bad\u0000id", "https:alice@example.test"];
+  const resolve = createSwarmWaitingRefResolver(unsafe.map(taskId => ({ taskId })),
+    [{ contractKey: "nonce=value", version: 1 }]);
+  assert.deepEqual(resolve([...unsafe, "nonce=value@1", "https://example.test contact user@example.test,@final.test/a",
+    "https://example.test/report（section/Users/fixture/private.txt", "資料/界面/组件.ts"]), [
+    { kind: "external", label: "[REDACTED]" }, { kind: "external", label: "資料/界面/组件.ts" },
+  ]);
+});
 
 test("team_swarm_plan reserves both on-demand explorers in one run and binds their native opens before board reads", async t => {
   const { env, runtime, paseo, rows, state } = await fixture(t, 2);
@@ -564,6 +609,1265 @@ test("operationId retries return read-only worktree receipts and preserve the ru
   assert.equal(state().board.revision, 1);
   await runtime.onAgentEnded(paseo, agent, true);
   assert.equal(state().reservations[0].status, "released");
+});
+
+async function missingWorkspacePlan(t: TestContext, unbound = false) {
+  const { dispatch, runtime, options, attach, board, rows, paseo, directory, env } = await fixture(t);
+  const first = success(await dispatch({ operationId: "seed", tasks: [
+    { ...task, taskId: "old", writePaths: ["a.ts", "b.ts", "c.ts"] },
+  ] }));
+  if (!unbound) {
+    const worker = await attach(first.dispatches[0], "worker");
+    success(await board(claim("old"), worker));
+    success(await board({ action: "update", taskId: "old", operationId: "work", expectedVersion: 2, status: "in_progress" }, worker));
+  }
+  await runtime.dispose();
+  const snapshotPath = join(directory, fileName("local", root.id));
+  const current = commanderSnapshot("other", "/home/test/other", "other-ws");
+  rows.splice(0, rows.length, current);
+  const archivedAt = new Date(start).toISOString();
+  const agents = new Map<string, Row>([
+    [root.id, { ...root, archivedAt }], ["worker", { id: "worker", archivedAt, status: "idle" }],
+  ]);
+  let workspaceReads = 0;
+  const agentReads: string[] = [];
+  let cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  const assertOutsideLocks = () => {
+    assert.equal(cold["store"].isRootLockHeld(), false);
+    assert.ok(!cold["coordinators"].get("local")?.isWorkspaceLockHeld());
+  };
+  const host = {
+    workspace: async (_read: number): Promise<unknown> => { throw new Error("Workspace " + root.workspaceId + " not found"); },
+    agent: async (id: string): Promise<unknown> => ({ agent: agents.get(id) }),
+  };
+  const coldHost = {
+    workspaces: { ref: (id: string) => id !== root.workspaceId ? paseo.workspaces.ref(id) :
+      { refresh: () => { assertOutsideLocks(); return host.workspace(++workspaceReads); } } },
+    agents: { ...paseo.agents, ref: (id: string) => id === current.id ? paseo.agents.ref(id) : {
+      address: { serverId: "local" },
+      refresh: () => { assertOutsideLocks(); agentReads.push(id); return host.agent(id); },
+    } },
+  } as unknown as HostPaseoApi;
+  const restart = async () => {
+    await cold.dispose();
+    cold = new SwarmRuntimeService(options);
+  };
+  const planOther = async (taskId = "current", path = "a.ts") => {
+    const response = await createSwarmPlanTool(cold).execute({
+      operationId: "next-" + taskId, tasks: [{ ...task, taskId, writePaths: [path] }],
+    }, { ...commanderContext(coldHost), agent: current });
+    return response.structuredContent as SwarmPlanResult;
+  };
+  const read = async () => SwarmPersistedRootStateSchema.parse(JSON.parse(await readFile(snapshotPath, "utf8")));
+  const snapshot = await read();
+  if (!unbound) env.now = getSwarmReservationEffectiveExpiryMs(snapshot.reservations[0]);
+  const save = () => writeFile(snapshotPath, JSON.stringify(SwarmPersistedRootStateSchema.parse(snapshot)));
+  return { planOther, agents, host, agentReads, workspaceReads: () => workspaceReads, snapshot, save, env, directory,
+    read, restart, snapshotPath, cold, coldHost };
+}
+
+test("team_swarm_plan recovers past an archived Root and worker in a deleted workspace", async t => {
+  const { planOther, agentReads, workspaceReads, snapshot, read, env } = await missingWorkspacePlan(t);
+  env.now--;
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.deepEqual(await read(), snapshot);
+  env.now++;
+  assert.equal(success(await planOther()).dispatches.length, 1);
+  assert.equal(workspaceReads(), 4);
+  assert.deepEqual(agentReads, [root.id, "worker", "worker", root.id]);
+  const retired = await read();
+  assert.deepEqual(workspaceClaimIds(retired), []);
+  assert.equal(retired.board.revision, snapshot.board.revision + 1);
+  assert.equal(retired.board.status, "completed");
+  assert.partialDeepStrictEqual(retired.board.tasks[0], {
+    status: "failed", dropped: true, version: snapshot.board.tasks[0].version + 1, updatedAtMs: env.now,
+  });
+  assert.partialDeepStrictEqual(retired.reservations[0], { status: "expired", releaseReason: "timeout" });
+  const view = success(readSwarmBoardView(retired.board, { actor: {
+    serverId: "local", rootCommanderId: root.id, runId: retired.board.runId, generation: retired.board.generation,
+    roleId: "commander", agentId: root.id, bound: true,
+  } }));
+  assert.partialDeepStrictEqual(view.counts, { failed: 1, total: 1, in_progress: 0 });
+});
+
+test("missing workspaces still fence live Roots and workers, including closed Commanders", async t => {
+  const { planOther, agents } = await missingWorkspacePlan(t);
+  const archived = agents.get(root.id)!;
+  for (const status of ["idle", "closed"] as const) {
+    agents.set(root.id, { ...root, archivedAt: null, status });
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  }
+  agents.set(root.id, archived);
+  for (const status of ["running", "initializing", "idle", "error"] as const) {
+    agents.set("worker", { id: "worker", archivedAt: null, status });
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  }
+  agents.set("worker", { id: "worker", archivedAt: null, status: "closed" });
+  success(await planOther());
+});
+
+test("recovery requires two definitive workspace misses and conclusive agent reads", async t => {
+  const { planOther, host, agentReads, workspaceReads } = await missingWorkspacePlan(t);
+  for (const failure of [
+    new Error("connection reset"), new Error("DNS host not found"), new Error("Workspace ws not found (timeout)"),
+    Object.assign(new Error("Workspace ws not found"), { name: "AbortError" }),
+    Object.assign(new Error("Workspace ws not found"), { transient: true }),
+    Object.assign(new Error("Workspace ws not found"), { cancelled: true }),
+    { code: "WORKSPACE_NOT_FOUND", resourceType: "workspace", resourceId: root.workspaceId, retryable: true },
+    Object.assign(new Error("not found"), { name: "NetworkError" }),
+    Object.assign(new Error("Workspace ws not found"), { code: "ETIMEDOUT" }),
+    Object.assign(new Error("DNS host not found"), { code: "NOT_FOUND" }),
+    Object.assign(new Error("Workspace other-ws not found"), { code: "NOT_FOUND" }),
+  ]) {
+    const before = workspaceReads();
+    host.workspace = async () => { throw failure; };
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.equal(workspaceReads(), before + 1);
+  }
+  for (const second of [async () => { throw new Error("offline"); }, async () => ({ id: root.workspaceId }),
+    async () => undefined]) {
+    const before = workspaceReads();
+    host.workspace = async read => read === before + 1 ? null : second();
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  }
+  assert.deepEqual(agentReads, []);
+  host.workspace = async () => null;
+  for (const id of [root.id, "worker"]) {
+    host.agent = async target => {
+      if (target === id) throw new Error("Agent not found: " + id + " (host read timeout)");
+      return null;
+    };
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  }
+  host.agent = async () => ({ agent: { id: "wrong", archivedAt: new Date(start).toISOString() } });
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  host.agent = async id => {
+    if (id === root.id) throw new Error("Agent " + id + " not found");
+    return null;
+  };
+  success(await planOther());
+});
+
+test("ambiguous workspace or agent lookup failures never prove deletion", async t => {
+  const { planOther, host, agentReads } = await missingWorkspacePlan(t);
+  const ambiguous = [
+    async () => undefined,
+    async () => { throw new Error("not found"); },
+    async () => { throw { code: "NOT_FOUND" }; },
+    async () => { throw { code: "AGENT_NOT_FOUND" }; },
+    async () => { throw { code: "WORKSPACE_NOT_FOUND" }; },
+    async () => { throw { code: "WORKSPACE_NOT_FOUND", resourceId: root.workspaceId }; },
+    async () => { throw { code: "AGENT_NOT_FOUND", resourceType: "agent" }; },
+    async () => { throw { code: "AGENT_NOT_FOUND", message: "agent not found" }; },
+    async () => { throw { code: "WORKSPACE_NOT_FOUND", message: "workspace not found" }; },
+    async () => { throw { code: "NOT_FOUND", name: "CancelledError", message: "Workspace ws not found" }; },
+    async () => { throw { code: "NOT_FOUND", resourceType: "agent", resourceId: "different" }; },
+  ];
+  for (const read of ambiguous) {
+    host.workspace = read;
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  }
+  host.workspace = async () => { throw new Error("Workspace WS not found"); };
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.deepEqual(agentReads, []);
+  host.workspace = async () => { throw { code: "NOT_FOUND", resourceType: "workspace", resourceId: root.workspaceId }; };
+  for (const id of [root.id, "worker"]) {
+    for (const read of ambiguous) {
+      host.agent = async target => target === id ? read() : null;
+      denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+      assert.equal(agentReads.at(-1), id);
+    }
+  }
+  host.agent = async id => { throw { code: "AGENT_NOT_FOUND", resourceType: "agent", resourceId: id }; };
+  success(await planOther());
+});
+
+test("cold recovery retains unbound reservations from the full snapshot", async t => {
+  const { planOther } = await missingWorkspacePlan(t, true);
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+});
+
+function recoveryJob(snapshot: ReturnType<typeof SwarmPersistedRootStateSchema.parse>) {
+  return buildSwarmDispatchJob({
+    board: snapshot.board, reservation: snapshot.reservations[0], operationId: "seed", model: "main", nowMs: start,
+    decision: { allowed: false, code: "MODE_CEILING_UNVERIFIED", reason: "test", fallbackToManual: true },
+  });
+}
+
+test("started jobs without tickets, manual bindings and consumed tickets retain their live holders", async t => {
+  const { planOther, agents, snapshot, save, read, agentReads } = await missingWorkspacePlan(t, true);
+  const job = recoveryJob(snapshot);
+  const [ticket] = snapshot.reservations;
+  snapshot.board.tasks[0].workspaceId = root.workspaceId;
+  snapshot.reservations = [];
+  snapshot.dispatchJobs = [{ ...job, phase: "started", targetWorkspaceId: root.workspaceId }];
+  const verify = async (id: string) => {
+    agents.set(id, { id, status: "running" });
+    await save();
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.equal(agentReads.at(-1), id);
+    assert.deepEqual(await read(), snapshot);
+    agents.set(id, { id, status: "closed" });
+  };
+  await verify(job.preallocatedAgentId);
+  snapshot.dispatchJobs[0].parentAgentId = "lead";
+  await verify("lead");
+  snapshot.dispatchJobs = [];
+  snapshot.manualBindings = [{
+    serverId: "local", rootCommanderId: root.id, runId: snapshot.board.runId, generation: snapshot.runGeneration,
+    roleId: task.roleId, presetId: "preset", provider: "codex", taskId: job.taskId, dispatchId: job.dispatchId,
+    attempt: 1, workspaceId: root.workspaceId, agentId: "manual", parentAgentId: "manual-lead", depth: 2, leadFlag: false,
+  }];
+  await verify("manual-lead");
+  await verify("manual");
+  snapshot.manualBindings = [];
+  snapshot.reservations = [{ ...ticket, status: "released", parentAgentId: "parent", boundAgentId: "former",
+    consumedAtMs: start, consumedWorkspaceId: root.workspaceId }];
+  await verify("parent");
+  await verify("former");
+  success(await planOther());
+});
+
+test("recovery rechecks earlier agents and the missing workspace after reading the last Worker", async t => {
+  const { planOther, agents, host, read, snapshot, directory } = await missingWorkspacePlan(t);
+  const archived = agents.get(root.id)!;
+  for (const change of ["root", "archive timestamp", "workspace"]) {
+    let restored = false;
+    agents.set(root.id, archived);
+    host.workspace = async () => restored ? { id: root.workspaceId, workspaceDirectory: directory } : null;
+    host.agent = async id => {
+      if (id === "worker") {
+        if (change === "root") agents.set(root.id, { ...root, status: "running" });
+        if (change === "archive timestamp") agents.set(root.id, { ...archived, archivedAt: new Date(start + 1).toISOString() });
+        if (change === "workspace") restored = true;
+      }
+      return { agent: agents.get(id) };
+    };
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.deepEqual(await read(), snapshot);
+  }
+});
+
+test("a lifecycle open after verification invalidates the synchronous retirement guard", async t => {
+  const { cold, coldHost, planOther, read, snapshot } = await missingWorkspacePlan(t);
+  atSnapshotPhase(cold["store"], "afterRename", () => cold.onAgentLifecycleOpened(coldHost, root.id));
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.deepEqual(await read(), snapshot);
+  assert.equal(cold["verifyingRetirements"].size, 0);
+  assert.equal((await cold["store"].readClaimRoots("local")).complete, true);
+});
+
+function watchRetirement(api: HostPaseoApi) {
+  type Listener = (value: unknown) => void;
+  type Observer = { update: Listener; snapshot: Listener; error: Listener };
+  let agent: Listener | undefined;
+  let workspace: Listener | undefined;
+  let observer: Observer | undefined;
+  const initial = { agents: [] as { agent: Row }[], workspaces: [] as { id: string }[] };
+  const directories = new Map<string, { subscriptionId: string | null }>();
+  function openDirectory(name: keyof typeof initial) {
+    const subscription = {
+      subscriptionId: name as string | null,
+      async release() { assert.ok(directories.delete(name)); },
+    };
+    directories.set(name, subscription);
+    return { subscriptionId: name, subscription, entries: initial[name], pageInfo: { nextCursor: null } };
+  }
+  const stream = {
+    subscriptionId: "watch" as string | null,
+    ready: Promise.resolve({ subscriptionId: "watch" }),
+    subscribe(listener: Observer) {
+      observer = listener;
+      listener.snapshot({ subscriptionId: "watch" });
+      return () => { observer = undefined; };
+    },
+    releases: 0,
+    async release() { this.releases++; },
+  };
+  const list = api.agents.list;
+  Object.assign(api.agents, {
+    subscribe(listener: Listener) {
+      agent = listener;
+      return () => { agent = undefined; };
+    },
+    async list(query: Parameters<typeof list>[0]) {
+      if (!query?.subscribe) return list(query);
+      assert.ok(agent);
+      assert.equal(query.filter?.includeArchived, true);
+      return openDirectory("agents");
+    },
+  });
+  Object.assign(api.workspaces, {
+    subscribe(listener: Listener) {
+      workspace = listener;
+      return () => { workspace = undefined; };
+    },
+    async list(query: Parameters<typeof api.workspaces.list>[0]) {
+      assert.ok(workspace && query?.subscribe);
+      assert.equal(query.filter?.idPrefix, root.workspaceId);
+      return openDirectory("workspaces");
+    },
+  });
+  Object.assign(api, { observeEvents(types: string[]) {
+    assert.ok(types.includes("workspace_setup_progress") && types.includes("agent_attention_required"));
+    return stream;
+  } });
+  return {
+    stream, directories, initial,
+    get agents() { assert.ok(agent && directories.has("agents")); return agent; },
+    get workspaces() { assert.ok(workspace && directories.has("workspaces")); return workspace; },
+    get events() { assert.ok(observer); return observer; },
+    checkReleased() {
+      assert.equal(agent, undefined);
+      assert.equal(workspace, undefined);
+      assert.equal(observer, undefined);
+      assert.equal(stream.releases, 1);
+      assert.equal(directories.size, 0);
+    },
+  };
+}
+
+for (const signal of [
+  "agent", "workspace", "setup", "activity", "reconnect", "reset", "disconnect", "error",
+  "agent update", "workspace update", "directory reconnect", "directory disconnect",
+] as const) {
+  test("retirement observes " + signal + " through the final commit guard and releases all listeners", async t => {
+    const { planOther, cold, coldHost, snapshot, read, host, agents } = await missingWorkspacePlan(t);
+    const watch = watchRetirement(coldHost);
+    let reads = 0;
+    host.agent = async id => {
+      assert.equal(typeof watch.agents, "function");
+      assert.equal(typeof watch.events.update, "function");
+      if (++reads === 4 && signal === "agent") {
+        watch.agents({ kind: "upsert", agent: { id: "worker", status: "running" } });
+      }
+      return { agent: agents.get(id) };
+    };
+    let fired = false;
+    if (signal !== "agent") atSnapshotPhase(cold["store"], "beforeRename", () => {
+      fired = true;
+      switch (signal) {
+        case "workspace": watch.workspaces({ kind: "upsert", workspace: { id: root.workspaceId } }); break;
+        case "agent update": watch.events.update({ type: "agent_update", payload: {
+          kind: "upsert", agent: { ...agents.get("worker"), archivedAt: new Date(start + 1).toISOString() },
+        } }); break;
+        case "workspace update": watch.events.update({ type: "workspace_update", payload: { kind: "remove", id: root.workspaceId } }); break;
+        case "directory reconnect": watch.directories.get("agents")!.subscriptionId = "new-agents"; break;
+        case "directory disconnect": watch.directories.get("workspaces")!.subscriptionId = null; break;
+        case "setup": watch.events.update({ type: "workspace_setup_progress", payload: { workspaceId: root.workspaceId } }); break;
+        case "activity": watch.events.update({ type: "agent_attention_required", payload: { agentId: "worker" } }); break;
+        case "reconnect": watch.events.snapshot({ subscriptionId: "new-watch" }); break;
+        case "reset": watch.events.update({ type: "status", payload: { status: "server_info" } }); break;
+        case "disconnect": watch.stream.subscriptionId = null; break;
+        case "error": watch.events.error(new Error("stream lost")); break;
+      }
+    });
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.equal(reads, 4);
+    assert.equal(fired, signal !== "agent");
+    assert.deepEqual(await read(), snapshot);
+    assert.equal(cold["verifyingRetirements"].size, 0);
+    watch.checkReleased();
+  });
+}
+
+for (const signal of ["workspace restore", "disconnect"] as const) {
+  test("retirement rolls back a " + signal + " during the post-rename directory sync", async t => {
+    const { planOther, coldHost, directory, snapshot, read } = await missingWorkspacePlan(t);
+    const watch = watchRetirement(coldHost);
+    const pending = join(directory + ".claims-v1", fileName("local", root.id), "pending");
+    const open = fs.open;
+    let fired = false;
+    const hook = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+      const handle = await open(...args);
+      if (args[0] === directory && !fired && existsSync(pending)) {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          const syncing = sync();
+          if (signal === "workspace restore") {
+            watch.workspaces({ kind: "upsert", workspace: { id: root.workspaceId } });
+          } else {
+            watch.stream.subscriptionId = null;
+          }
+          fired = true;
+          await syncing;
+        };
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    try {
+      denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.ok(fired);
+    assert.deepEqual(await read(), snapshot);
+    assert.equal(existsSync(pending), false);
+    watch.checkReleased();
+  });
+}
+
+test("a workspace update queued by the final synchronous retirement guard sees a published snapshot", async t => {
+  const { cold, coldHost, directory, planOther, read } = await missingWorkspacePlan(t);
+  const watch = watchRetirement(coldHost);
+  const store = cold["store"];
+  const pending = join(directory + ".claims-v1", fileName("local", root.id), "pending");
+  const fences: boolean[] = [];
+  const write = store["writeSnapshot"].bind(store);
+  store["writeSnapshot"] = (path, json, options) => {
+    store["writeSnapshot"] = write;
+    return write(path, json, {
+      ...options,
+      shouldCommit(phase) {
+        const verdict = options.shouldCommit(phase);
+        if (phase === "afterRename") {
+          assert.equal(verdict, true);
+          fences.push(existsSync(pending));
+          queueMicrotask(() => {
+            fences.push(existsSync(pending));
+            watch.workspaces({ kind: "upsert", workspace: { id: root.workspaceId } });
+          });
+        }
+        return verdict;
+      },
+    });
+  };
+  success(await planOther());
+  assert.deepEqual(fences, [true, false]);
+  assert.deepEqual(workspaceClaimIds(await read()), []);
+  watch.checkReleased();
+});
+
+test("retirement observes archive evidence changing between subscription and the first agent read", async t => {
+  const { planOther, coldHost, snapshot, read, host, agents } = await missingWorkspacePlan(t);
+  const watch = watchRetirement(coldHost);
+  host.agent = async id => {
+    watch.agents({ kind: "upsert", agent: { ...agents.get(id), archivedAt: new Date(start + 1).toISOString() } });
+    return { agent: agents.get(id) };
+  };
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.deepEqual(await read(), snapshot);
+  watch.checkReleased();
+});
+
+for (const name of ["agents", "workspaces"] as const) {
+  test("retirement observes a restored resource in the initial " + name + " directory snapshot", async t => {
+    const { planOther, coldHost, snapshot, read, agentReads } = await missingWorkspacePlan(t);
+    const watch = watchRetirement(coldHost);
+    if (name === "agents") watch.initial.agents.push({ agent: { id: "worker", status: "running" } });
+    else watch.initial.workspaces.push({ id: root.workspaceId });
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.deepEqual(agentReads, []);
+    assert.deepEqual(await read(), snapshot);
+    watch.checkReleased();
+  });
+}
+
+for (const restored of ["worker", "root", "workspace"] as const) {
+  test("retirement reads the same " + restored + " handle's current snapshot at afterRename", async t => {
+    const { planOther, cold, coldHost, snapshot, read } = await missingWorkspacePlan(t);
+    const watch = watchRetirement(coldHost);
+    const workspace = coldHost.workspaces.ref;
+    const agent = coldHost.agents.ref;
+    let restoredInCache = false;
+    let checked = false;
+    function current(id: string) {
+      if (!restoredInCache || id !== restored) return null;
+      checked = true;
+      return { id, status: "running" };
+    }
+    Object.assign(coldHost.agents, { ref: (id: string) => {
+      const ref = agent(id);
+      let refreshed = false;
+      return { ...ref, current: () => refreshed ? current(id) : null, refresh: () => {
+        refreshed = true;
+        return ref.refresh();
+      } };
+    } });
+    Object.assign(coldHost.workspaces, { ref: (id: string) => {
+      const ref = workspace(id);
+      let refreshed = false;
+      return { ...ref, current: () => refreshed && id === root.workspaceId ? current("workspace") : null, refresh: () => {
+        refreshed = true;
+        return ref.refresh();
+      } };
+    } });
+    atSnapshotPhase(cold["store"], "afterRename", () => { restoredInCache = true; });
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.ok(checked);
+    assert.deepEqual(await read(), snapshot);
+    watch.checkReleased();
+  });
+}
+
+test("unrelated event traffic allows retirement and a failed subscription blocks it before host verification", async t => {
+  const { planOther, cold, coldHost, agentReads, agents } = await missingWorkspacePlan(t);
+  const failed = watchRetirement(coldHost);
+  failed.stream.ready = Promise.reject(new Error("subscription unavailable"));
+  void failed.stream.ready.catch(() => {});
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.deepEqual(agentReads, []);
+  failed.checkReleased();
+  const active = watchRetirement(coldHost);
+  atSnapshotPhase(cold["store"], "afterRename", () => {
+    active.agents({ kind: "upsert", agent: agents.get("worker") });
+    active.agents({ kind: "upsert", agent: { id: "unrelated", status: "running" } });
+    active.events.update({ type: "workspace_setup_progress", payload: { workspaceId: "unrelated" } });
+  });
+  success(await planOther());
+  active.checkReleased();
+});
+
+test("a failed retirement rollback after disposal remains fenced across a cold restart", async t => {
+  const { planOther, cold, snapshotPath, directory, restart, read } = await missingWorkspacePlan(t);
+  const key = fileName("local", root.id);
+  const pending = join(directory + ".claims-v1", key, "pending");
+  const rename = fs.rename;
+  let disposal: Promise<void> | undefined;
+  let attempts = 0;
+  const fault = t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    if (args[1] !== snapshotPath) return rename(...args);
+    assert.ok((await stat(pending)).isDirectory());
+    if (++attempts === 2) throw Object.assign(new Error("failed restore"), { code: "EIO" });
+    await rename(...args);
+    disposal = cold.dispose();
+  });
+  syncBuiltinESMExports();
+  try {
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    await disposal;
+    assert.equal(attempts, 2);
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(workspaceClaimIds(await read()), []);
+  assert.ok((await stat(pending)).isDirectory());
+  const reader = new SwarmStore({ directory });
+  t.after(() => reader.dispose());
+  assert.equal((await reader.readClaimRoots("local")).complete, false);
+  await assert.rejects(reader.ensureLoaded("local", root.id, { readOnly: true }), InvalidSwarmSnapshotError);
+  assert.ok((await reader.readPendingBriefGateState()).corruptKeys.has(key));
+  await restart();
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.ok((await stat(pending)).isDirectory());
+});
+
+test("a nonterminal dispatch prevents recovery after ticket expiry even if its agent is closed", async t => {
+  const { planOther, agents, snapshot, save, agentReads, env, read } = await missingWorkspacePlan(t, true);
+  const [reservation] = snapshot.reservations;
+  const job = recoveryJob(snapshot);
+  snapshot.dispatchJobs = [{ ...job, phase: "creating", deliveryOwner: "doorbell", errorCode: null }];
+  Object.assign(reservation, { autoDispatch: true, targetWorkspaceId: job.targetWorkspaceId, deliveryOwner: "doorbell" });
+  await save();
+  agents.set(job.preallocatedAgentId, { id: job.preallocatedAgentId, status: "closed" });
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  env.now = reservation.expiresAtMs;
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.deepEqual(agentReads, []);
+  assert.deepEqual(await read(), snapshot);
+});
+
+test("pending writes in a deleted workspace still depend on their Lead and every ancestor", async t => {
+  const { planOther, agents, snapshot, save, agentReads } = await missingWorkspacePlan(t, true);
+  const [pending] = snapshot.board.tasks;
+  const lead = { ...pending, taskId: "lead", status: "in_progress" as const, writePaths: [],
+    workspaceId: "elsewhere", ownerAgentId: "lead-agent", allowLeadSpawn: true };
+  const middle = { ...lead, taskId: "middle", ownerAgentId: "middle-agent", parentTaskId: lead.taskId };
+  Object.assign(pending, { workspaceId: root.workspaceId, parentTaskId: middle.taskId });
+  snapshot.board.tasks.push(lead, middle);
+  snapshot.reservations = [];
+  await save();
+  agents.set("middle-agent", { id: "middle-agent", status: "closed" });
+  agents.set("lead-agent", { id: "lead-agent", status: "idle" });
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.ok(agentReads.includes("lead-agent"));
+  agents.set("lead-agent", { id: "lead-agent", status: "closed" });
+  success(await planOther());
+});
+
+test("an expired reuse reservation still requires a retired Lead and reuse target for its task", async t => {
+  const { planOther, agents, snapshot, save, agentReads, env } = await missingWorkspacePlan(t, true);
+  const [ticket] = snapshot.reservations;
+  snapshot.board.tasks[0].workspaceId = root.workspaceId;
+  Object.assign(ticket, { workspaceId: "elsewhere", targetWorkspaceId: null, parentAgentId: "lead",
+    isReuse: true, reuseAgentId: "reuse", depth: 2 });
+  await save();
+  agents.set("lead", { id: "lead", status: "running" });
+  agents.set("reuse", { id: "reuse", status: "idle" });
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  env.now = ticket.expiresAtMs;
+  for (const id of ["lead", "reuse"]) {
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.equal(agentReads.at(-1), id);
+    agents.set(id, { id, status: "closed" });
+  }
+  success(await planOther());
+});
+
+test("all eight unsettled job phases prevent retirement without tickets or live agents", async t => {
+  const { planOther, agents, snapshot, save, agentReads, read } = await missingWorkspacePlan(t, true);
+  const job = recoveryJob(snapshot);
+  snapshot.reservations = [];
+  snapshot.board.tasks[0].workspaceId = root.workspaceId;
+  agents.set("lead", { id: "lead", status: "closed" });
+  agents.set(job.preallocatedAgentId, { id: job.preallocatedAgentId, status: "closed" });
+  for (const phase of ["staged", "waiting_dependency", "workspace_ready", "creating", "provisioning",
+    "outcome_unknown", "queued", "bound"] as const) {
+    snapshot.dispatchJobs = [{ ...job, phase, parentAgentId: "lead", targetWorkspaceId: null }];
+    await save();
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.deepEqual(await read(), snapshot);
+  }
+  for (const key of ["completedWorkspaceId", "targetWorkspaceId"] as const) {
+    snapshot.dispatchJobs = [{ ...job, phase: "creating", taskId: "other", targetWorkspaceId: null, [key]: root.workspaceId }];
+    await save();
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.deepEqual(await read(), snapshot);
+  }
+  assert.deepEqual(agentReads, []);
+});
+
+for (const cached of [false, true]) {
+  test("workspace retirement rejects a concurrent ticket-only change, cached=" + cached, async t => {
+    const { planOther, cold, host, agents, snapshot, save, read } = await missingWorkspacePlan(t);
+    if (cached) await cold["store"].ensureLoaded("local", root.id, { readOnly: true });
+    const digest = workspaceClaimDigest(snapshot);
+    host.agent = async id => {
+      if (id === "worker") {
+        snapshot.reservations[0].boundAgentId = "replacement";
+        assert.equal(workspaceClaimDigest(snapshot), digest);
+        await save();
+      }
+      return { agent: agents.get(id) };
+    };
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.equal(snapshot.reservations[0].boundAgentId, "replacement");
+    assert.deepEqual(await read(), snapshot);
+  });
+}
+
+function atSnapshotPhase(
+  store: SwarmStore, phase: "prepare" | "beforeRename" | "afterRename", fire: (path: string) => void | Promise<void>,
+) {
+  const write = store["writeSnapshot"].bind(store);
+  store["writeSnapshot"] = (path, json, options) => {
+    store["writeSnapshot"] = write;
+    return write(path, json, {
+      ...options,
+      async shouldCommit(point) {
+        if (point === phase) await fire(path);
+        return options.shouldCommit(point);
+      },
+    });
+  };
+}
+
+for (const phase of ["prepare", "beforeRename"] as const) {
+  test("a second SwarmStore and workspace retirement cannot both commit at " + phase, async t => {
+    const { cold, directory, env, planOther, read, snapshotPath } = await missingWorkspacePlan(t);
+    const other = new SwarmStore({ directory, now: () => env.now });
+    t.after(() => other.dispose());
+    success(await other.markReconciled("local", root.id));
+    const prepared = barrier();
+    const resume = barrier();
+    const changeTicket = () => other.mutateRoot("local", root.id, state => ({
+      reservations: [{ ...state.reservations[0], boundAgentId: "competing-worker" }],
+      shouldCommit: async point => {
+        if (point === "prepare" && phase === "beforeRename") {
+          prepared.signal();
+          await resume.ready;
+        }
+        return true;
+      },
+    }));
+    let competing: ReturnType<typeof changeTicket> | undefined;
+    // Stage the stale writer before retirement installs its durable fence.
+    // A later cold read would correctly wait behind the publication lock.
+    if (phase === "beforeRename") {
+      competing = changeTicket();
+      await Promise.race([prepared.ready, competing]);
+    }
+    atSnapshotPhase(cold["store"], phase, async path => {
+      assert.equal(path, snapshotPath);
+      if (phase === "beforeRename") resume.signal();
+      else {
+        competing = changeTicket();
+        await competing;
+      }
+    });
+    const result = await planOther();
+    assert.ok(competing);
+    const changed = await competing;
+    const disk = await read();
+    if (phase === "prepare") {
+      const { reconciled, corrupted, ...published } = success(changed).state;
+      denied(result, "CLAIM_INDEX_UNAVAILABLE");
+      assert.equal(disk.reservations[0].boundAgentId, "competing-worker");
+      assert.deepEqual(disk, published);
+    } else {
+      assert.equal(success(result).dispatches.length, 1);
+      denied(changed, "VERSION_CONFLICT");
+      assert.equal(other.getState("local", root.id), null);
+      assert.deepEqual((await other.ensureLoaded("local", root.id))?.board, disk.board);
+      assert.partialDeepStrictEqual(disk.board.tasks[0], { status: "failed", dropped: true });
+      assert.partialDeepStrictEqual(disk.reservations[0], { status: "expired", releaseReason: "timeout" });
+      assert.deepEqual(workspaceClaimIds(disk), []);
+    }
+  });
+}
+
+test("another board cannot read or append to a first Brief aborted at afterRename", async t => {
+  const { runtime, options, paseo, directory, state } = await fixture(t);
+  const other = new SwarmRuntimeService(options);
+  t.after(() => other.dispose());
+  const store = runtime["store"];
+  const reader = other["store"];
+  const controller = new AbortController();
+  const waiting = barrier();
+  const lock = reader["withSnapshotCommitLock"].bind(reader);
+  reader["withSnapshotCommitLock"] = (path, fn) => {
+    const pending = lock(path, fn);
+    waiting.signal();
+    return pending;
+  };
+  const followUp = async () => {
+    const read = await other.executeBoardAction(paseo, root, { action: "read" });
+    const post = await other.executeBoardAction(paseo, root, {
+      action: "post", operationId: "followup", messageKind: "finding", body: "followup", expectedVersion: 1,
+    });
+    return { read, post };
+  };
+  let competing: ReturnType<typeof followUp> | undefined;
+  atSnapshotPhase(store, "afterRename", async () => {
+    competing = followUp();
+    // Let the reader reach the path lock without awaiting it under the writer's lock.
+    await Promise.race([waiting.ready, competing]);
+    controller.abort();
+  });
+  const result = await runtime.executeBoardAction(paseo, root, {
+    action: "set_brief", brief: "Review", briefApproval: "required", operationId: "first", expectedVersion: 0,
+  }, controller.signal);
+  denied(result, "ABORTED");
+  assert.ok(competing);
+  const { read, post } = await competing;
+  denied(read, "ROOT_NOT_FOUND");
+  denied(post, "ROOT_NOT_FOUND");
+  assert.equal(state(), null);
+  assert.equal(other.getRootRunSnapshot("local", root.id), null);
+  assert.deepEqual(await readdir(directory), []);
+  assert.equal((await readdir(directory + ".claims-v1")).includes(fileName("local", root.id)), false);
+  assert.equal((await reader.readClaimRoots("local")).complete, true);
+  assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+});
+
+async function failBriefCompensation(
+  t: TestContext, store: SwarmStore, path: string, rollback: "unlink" | "rename",
+  write: (signal: AbortSignal) => Promise<unknown>,
+) {
+  const controller = new AbortController();
+  let attempts = 0;
+  atSnapshotPhase(store, "afterRename", () => {
+    controller.abort();
+    const fail = () => {
+      attempts++;
+      throw Object.assign(new Error("rollback failed"), { code: "EIO" });
+    };
+    const { unlink, rename } = fs;
+    if (rollback === "unlink") {
+      t.mock.method(fs, "unlink", (target: string) => target === path ? fail() : unlink(target));
+    } else {
+      t.mock.method(fs, "rename", (from: string, to: string) => to === path ? fail() : rename(from, to));
+    }
+    syncBuiltinESMExports();
+  });
+  try {
+    const result = await write(controller.signal);
+    assert.deepEqual(result, { ok: false, code: "WRITE_FAILED", committedOnDisk: true });
+    assert.equal(attempts, 1);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+}
+
+test("the first interactive open discards a Brief scan if the directory was swapped during enumeration", async t => {
+  const base = await mkdtemp(join(tmpdir(), "swarm-brief-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const directory = join(base, "current");
+  const replacement = join(base, "replacement");
+  await fs.mkdir(directory);
+  const { options, paseo, board } = await fixture(t, 5, { directory: replacement });
+  success(await board({ action: "set_brief", brief: "Review", briefApproval: "required", expectedVersion: 0, operationId: "first" }));
+  const reader = new SwarmRuntimeService({ ...options, directory });
+  t.after(() => reader.dispose());
+  const list = fs.readdir;
+  let scans = 0;
+  const fault = t.mock.method(fs, "readdir", async (path: string) => {
+    const names = await list(path);
+    if (path === directory && ++scans === 1) {
+      assert.deepEqual(names, []);
+      await fs.rename(directory, join(base, "old"));
+      await fs.rename(replacement, directory);
+    }
+    return names;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(reader.checkOpenBrief(paseo, childOpen()), { message: "BRIEF_CONFIRMATION_REQUIRED" });
+    assert.equal(scans, 2);
+  } finally {
+    fault.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("an empty Brief scan through a symlinked parent observes a failed first publication via the real path", async t => {
+  const base = await mkdtemp(join(tmpdir(), "swarm-brief-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const parent = join(base, "real");
+  await fs.mkdir(parent);
+  const alias = join(base, "alias");
+  await fs.symlink(parent, alias, "dir");
+  const directory = join(parent, "missing", "snapshots");
+  const { runtime, options, paseo } = await fixture(t, 5, { directory });
+  const hot = new SwarmRuntimeService({ ...options, directory: join(alias, "missing", "snapshots") });
+  t.after(() => hot.dispose());
+  await hot.checkOpenBrief(paseo, childOpen());
+  await assert.rejects(stat(directory), { code: "ENOENT" });
+  const key = fileName("local", root.id);
+  await failBriefCompensation(t, runtime["store"], join(directory, key), "unlink", signal =>
+    runtime.executeBoardAction(paseo, root, {
+      action: "set_brief", brief: "Review", briefApproval: "required", expectedVersion: 0, operationId: "first",
+    }, signal));
+  assert.ok((await stat(join(directory + ".claims-v1", key, "pending"))).isDirectory());
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  for (const service of [hot, cold]) {
+    await assert.rejects(service.checkOpenBrief(paseo, childOpen()), { message: "BRIEF_VERIFICATION_UNAVAILABLE" });
+  }
+});
+
+const briefBaselines = ["absent", "required empty board", "pending Brief"] as const;
+for (const previous of briefBaselines) {
+  test("failed set_brief rollback from " + previous + " fences hot and cold gates until reset", async t => {
+    await failedBriefRollback(t, previous);
+  });
+}
+
+async function failedBriefRollback(t: TestContext, previous: typeof briefBaselines[number]) {
+  const { runtime, options, paseo, directory, board, state } = await fixture(t);
+  const hot = new SwarmRuntimeService(options);
+  t.after(() => hot.dispose());
+  const check = (service: SwarmRuntimeService) => service.checkOpenBrief(paseo, childOpen());
+  await check(hot);
+  if (previous !== "absent") {
+    const result = await createSwarmPlanTool(runtime).execute({
+      ...plan("require"), briefApproval: "required",
+    }, commanderContext(paseo));
+    assert.partialDeepStrictEqual(result.structuredContent, { ok: false, code: "BRIEF_CONFIRMATION_REQUIRED" });
+    assert.partialDeepStrictEqual(state().board, { revision: 0, briefMode: "required" });
+    if (previous === "pending Brief") {
+      success(await board({ action: "set_brief", brief: "Original", operationId: "original", expectedVersion: 0 }));
+      assert.equal(state().board.brief?.status, "pending");
+    }
+  }
+  const revision = previous === "pending Brief" ? 2 : 1;
+  const runId = state()?.board.runId;
+  const key = fileName("local", root.id);
+  const path = join(directory, key);
+  const pending = join(directory + ".claims-v1", key, "pending");
+  const store = runtime["store"];
+  await failBriefCompensation(t, store, path, previous === "absent" ? "unlink" : "rename", signal =>
+    runtime.executeBoardAction(paseo, root, {
+      action: "set_brief", brief: "Review", briefApproval: "required", operationId: "first", expectedVersion: revision - 1,
+    }, signal));
+  const tentative = await readFile(path, "utf8");
+  assert.partialDeepStrictEqual(JSON.parse(tentative).board, {
+    ...(runId && { runId }), revision, brief: { status: "pending", goal: "Review" },
+  });
+  assert.equal(store.getState("local", root.id), null);
+  assert.ok(store.hasCorruptBriefKey("local", root.id));
+  assert.ok((await stat(pending)).isDirectory());
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  for (const service of [hot, cold, runtime]) {
+    await assert.rejects(check(service), { message: "BRIEF_VERIFICATION_UNAVAILABLE" });
+  }
+  for (const service of [runtime, cold]) {
+    const reader = service["store"];
+    assert.deepEqual(await reader.readPendingBriefGateState(), { roots: [], corruptKeys: new Set([key]) });
+    assert.equal((await reader.readClaimRoots("local")).complete, false);
+    const readOnly = () => reader.ensureLoaded("local", root.id, { readOnly: true });
+    await assert.rejects(readOnly(), InvalidSwarmSnapshotError);
+    denied(await service.executeBoardAction(paseo, root, { action: "read" }), "SNAPSHOT_CORRUPTED");
+    const blocked = await service.executeBoardAction(paseo, root, {
+      action: "post", operationId: "followup", messageKind: "finding", body: "followup", expectedVersion: revision,
+    });
+    assert.ok(!blocked.ok && ["SNAPSHOT_CORRUPTED", "RUN_DRAINING"].includes(blocked.code));
+    assert.equal(reader.getState("local", root.id)?.corrupted, true);
+    await assert.rejects(readOnly(), InvalidSwarmSnapshotError);
+    assert.equal(await readFile(path, "utf8"), tentative);
+  }
+  denied(await hot.executeBoardAction(paseo, root, { action: "read" }), "SNAPSHOT_CORRUPTED");
+  assert.equal(hot["store"].getState("local", root.id)?.corrupted, true);
+  await writeFile(path + ".corrupt", "quarantine");
+  const restored = success(await board({
+    action: "reset_corrupted", operationId: "reset", expectedVersion: 0,
+  }));
+  assert.notEqual(restored.runId, JSON.parse(tentative).board.runId);
+  await check(hot);
+  await check(runtime);
+  const restarted = new SwarmRuntimeService(options);
+  t.after(() => restarted.dispose());
+  await check(restarted);
+  assert.equal(success(await hot.executeBoardAction(paseo, root, { action: "read" })).runId, restored.runId);
+  assert.equal(success(await board({ action: "read" })).runId, restored.runId);
+  assert.equal(store.hasCorruptBriefKey("local", root.id), false);
+  assert.equal((await store.readClaimRoots("local")).complete, true);
+  for (const name of [pending, path + ".corrupt"]) await assert.rejects(stat(name), { code: "ENOENT" });
+}
+
+for (const decision of ["confirm", "cancel"] as const) {
+  test("failed decideBrief rollback fences " + decision + " until an approved reset", async t => {
+    const base = await mkdtemp(join(tmpdir(), "swarm-brief-"));
+    t.after(() => rm(base, { recursive: true, force: true }));
+    const parent = join(base, "real");
+    const directory = join(parent, "snapshots");
+    const { runtime, options, paseo, board, state } = await fixture(t, 5, { directory });
+    success(await board({
+      action: "set_brief", brief: "Review", briefApproval: "required", operationId: "review", expectedVersion: 0,
+    }));
+    const alias = join(base, "alias");
+    await fs.symlink(parent, alias, "dir");
+    const nested = join(parent, "nested");
+    await fs.mkdir(nested);
+    const link = join(base, "link");
+    await fs.symlink(nested, link, "dir");
+    await fs.mkdir(join(directory, "child"));
+    const paths = [directory, directory + "/", directory + "//", directory + "/.", directory + "/child/..",
+      join(alias, "snapshots") + "/", link + "/../snapshots", link + "/../snapshots/"];
+    const readers = () => paths.map(path => {
+      const service = new SwarmRuntimeService({ ...options, directory: path });
+      t.after(() => service.dispose());
+      return service;
+    });
+    const check = (service: SwarmRuntimeService) => service.checkOpenBrief(paseo, childOpen());
+    const hot = readers();
+    for (const service of hot) await assert.rejects(check(service), { message: "BRIEF_CONFIRMATION_REQUIRED" });
+    const leaf = join(base, "late-link");
+    const leafReader = () => {
+      const service = new SwarmRuntimeService({ ...options, directory: leaf });
+      t.after(() => service.dispose());
+      return service;
+    };
+    const preheated = leafReader();
+    await check(preheated);
+    await fs.symlink(directory, leaf, "dir");
+    const { serverId, rootCommanderId, runId, generation, revision, brief } = state().board;
+    const key = fileName(serverId, rootCommanderId);
+    const marker = join(directory + ".claims-v1", key, "pending");
+    await failBriefCompensation(t, runtime["store"], join(directory, key), "rename", signal =>
+      runtime.decideBrief(paseo, {
+        rootCommanderId, workspaceId: root.workspaceId, runId, generation, operationId: decision,
+        decision, expectedVersion: revision, briefVersion: brief!.version,
+      }, signal));
+    assert.ok((await stat(marker)).isDirectory());
+    const services = [runtime, ...hot, ...readers()];
+    for (const service of [...services, preheated, leafReader()]) {
+      await assert.rejects(check(service), { message: "BRIEF_VERIFICATION_UNAVAILABLE" });
+      assert.equal((await service["store"].readClaimRoots(serverId)).complete, false);
+    }
+    assert.equal(preheated["store"]["briefDirectory"], undefined);
+    await assert.rejects(stat(join(base, "snapshots")), { code: "ENOENT" });
+    await assert.rejects(stat(join(directory, ".claims-v1")), { code: "ENOENT" });
+    const reset = success(await board({ action: "reset_corrupted", operationId: "reset", expectedVersion: 0 }));
+    assert.notEqual(reset.runId, runId);
+    await assert.rejects(stat(marker), { code: "ENOENT" });
+    for (const service of services) {
+      await check(service);
+      assert.equal((await service["store"].readClaimRoots(serverId)).complete, true);
+    }
+  });
+
+  test("a hot interactive gate follows a peer's pending Brief and guarded decision " + decision, async t => {
+    const { runtime, options, paseo, board, state, directory } = await fixture(t);
+    const hot = new SwarmRuntimeService(options);
+    t.after(() => hot.dispose());
+    const check = () => hot.checkOpenBrief(paseo, childOpen());
+    const initial = success(await board({ action: "set_brief", brief: "Draft", operationId: "draft", expectedVersion: 0 }));
+    await hot["store"].ensureLoaded("local", root.id);
+    await check();
+    success(await board({
+      action: "set_brief", brief: "Review", briefApproval: "required", operationId: "review", expectedVersion: initial.revision,
+    }));
+    await assert.rejects(check(), { message: "BRIEF_CONFIRMATION_REQUIRED" });
+    const pending = state();
+    const { serverId, rootCommanderId, runId, generation, revision, brief } = pending.board;
+    const result = success(decideSwarmBrief(pending.board, {
+      actor: { serverId, rootCommanderId, runId, generation, bound: true, agentId: root.id, roleId: "commander" },
+      operationId: decision, decision, expectedVersion: revision, briefVersion: brief!.version, nowMs: start,
+    }));
+    const marker = join(directory + ".claims-v1", fileName(serverId, rootCommanderId), "pending");
+    success(await runtime["store"].saveState(pending, {
+      board: result.board, context: { action: "decide_brief" },
+      async shouldCommit(phase) {
+        if (phase === "afterRename") assert.ok((await stat(marker)).isDirectory());
+        return true;
+      },
+    }));
+    await assert.rejects(stat(marker), { code: "ENOENT" });
+    if (decision === "confirm") await check();
+    else await assert.rejects(check(), { message: "BRIEF_CONFIRMATION_REQUIRED" });
+    const current = await hot["store"].ensureLoaded(serverId, rootCommanderId);
+    assert.deepEqual(current?.board.brief, result.board.brief);
+  });
+}
+
+test("a stale board reloads the winning revision after a disk conflict and can retry", async t => {
+  const { runtime, options, paseo, board } = await fixture(t);
+  const other = new SwarmRuntimeService(options);
+  t.after(() => other.dispose());
+  const post = (expectedVersion: number, operationId: string) => ({
+    action: "post", messageKind: "finding", body: operationId, expectedVersion, operationId,
+  });
+  const first = success(await board({
+    action: "set_brief", brief: "Review", briefApproval: "required", operationId: "first", expectedVersion: 0,
+  }));
+  assert.equal(first.revision, 1);
+  assert.equal(success(await other.executeBoardAction(paseo, root, post(1, "winner"))).revision, 2);
+  denied(await board(post(1, "stale")), "VERSION_CONFLICT");
+  const store = runtime["store"];
+  assert.equal(store.getState("local", root.id), null);
+  assert.equal((await store.readPendingBriefGateState()).roots.length, 1);
+  assert.equal(success(await board({ action: "read" })).revision, 2);
+  assert.equal(success(await board(post(2, "retry"))).revision, 3);
+  assert.deepEqual(store.getState("local", root.id)?.board.messages.map(item => item.body), ["winner", "retry"]);
+});
+
+test("set_brief preserves the missing snapshot fence of a Root with a bound workspace owner", async t => {
+  const { runtime, options, paseo, directory, dispatch, attach, board, state } = await fixture(t);
+  const [spec] = success(await dispatch({
+    operationId: "owner", tasks: [{ ...task, taskId: "old", writePaths: ["a.ts"] }],
+  })).dispatches;
+  success(await board(claim("old"), await attach(spec, "worker")));
+  await runtime.flush();
+  assert.deepEqual(workspaceClaimIds(state()), [root.workspaceId]);
+  assert.equal(state().reservations[0].status, "bound");
+  await runtime.dispose();
+  const key = fileName("local", root.id);
+  const marker = join(directory + ".claims-v1", key);
+  const before = await stat(marker);
+  await rm(join(directory, key));
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  const store = cold["store"];
+  assert.equal((await store.readClaimRoots("local")).complete, false);
+  denied(await cold.executeBoardAction(paseo, root, {
+    action: "set_brief", brief: "Replacement", operationId: "new", expectedVersion: 0,
+  }), "SNAPSHOT_CORRUPTED");
+  denied(await store.getOrCreateRun("local", root.id, "config", { newRun: true }), "SNAPSHOT_CORRUPTED");
+  assert.deepEqual(await cold.ensureRootProtectionLoaded("local", root.id), { ok: false, failClosed: true });
+  assert.equal(store.getState("local", root.id), null);
+  assert.equal(store.hasCorruptBriefKey("local", root.id), true);
+  assert.deepEqual(await readdir(directory), []);
+  assert.equal((await stat(marker)).ino, before.ino);
+  assert.equal((await store.readClaimRoots("local")).complete, false);
+  assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+});
+
+test("a second SwarmStore starts its fresh run from the restored owner after retirement rollback", async t => {
+  const { cold, directory, env, planOther, read, snapshotPath, snapshot } = await missingWorkspacePlan(t);
+  const other = new SwarmStore({ directory, now: () => env.now });
+  t.after(() => other.dispose());
+  let competing: ReturnType<typeof other.getOrCreateRun> | undefined;
+  atSnapshotPhase(cold["store"], "afterRename", path => {
+    assert.equal(path, snapshotPath);
+    competing = other.getOrCreateRun("local", root.id, snapshot.configGeneration, { newRun: true });
+    env.ready = false;
+  });
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.ok(competing);
+  success(await competing);
+  const disk = await read();
+  assert.equal(disk.runGeneration, snapshot.runGeneration + 1);
+  assert.equal(disk.board.runId, other.getState("local", root.id)?.board.runId);
+  assert.deepEqual(disk.reservations, snapshot.reservations);
+  assert.equal(SwarmStore["snapshotCommitLocks"].size, 0);
+});
+
+for (const reset of [false, true]) {
+  test("a second SwarmStore cannot replace a concurrent " + (reset ? "reset" : "first run"), async t => {
+    const { directory } = await fixture(t);
+    const first = new SwarmStore({ directory, now: () => start });
+    const other = new SwarmStore({ directory, now: () => start });
+    t.after(() => Promise.all([first.dispose(), other.dispose()]));
+    const path = join(directory, fileName("local", root.id));
+    if (reset) await writeFile(path, "{");
+    const publish = (store: SwarmStore, shouldCommit?: () => Promise<boolean>) => reset
+      ? store.resetCorruptedRoot("local", root.id, "config", undefined, shouldCommit)
+      : store.getOrCreateRun("local", root.id, "config", { shouldCommit });
+    const result = await publish(first, async () => {
+      if (!other.getState("local", root.id)) success(await publish(other));
+      return true;
+    });
+    denied(result, "VERSION_CONFLICT");
+    const winner = other.getState("local", root.id);
+    assert.ok(winner && !winner.corrupted);
+    assert.equal(first.getState("local", root.id), null);
+    assert.equal((await first.ensureLoaded("local", root.id))?.board.runId, winner.board.runId);
+    assert.equal(JSON.parse(await readFile(path, "utf8")).board.runId, winner.board.runId);
+  });
+}
+
+test("a cached SwarmStore cannot transition a quarantined or removed Root", async t => {
+  const { directory, read, snapshotPath, snapshot } = await missingWorkspacePlan(t);
+  const store = new SwarmStore({ directory, now: () => start });
+  t.after(() => store.dispose());
+  await store.ensureLoaded("local", root.id);
+  await writeFile(snapshotPath + ".corrupt", "quarantine");
+  denied(await store.markDraining("local", root.id), "SNAPSHOT_CORRUPTED");
+  assert.equal(store.getState("local", root.id), null);
+  assert.equal(store.hasCorruptBriefKey("local", root.id), true);
+  assert.deepEqual(await read(), snapshot);
+  await rm(snapshotPath + ".corrupt");
+  await store.ensureLoaded("local", root.id);
+  await rm(snapshotPath);
+  denied(await store.markDraining("local", root.id), "SNAPSHOT_CORRUPTED");
+  await assert.rejects(read(), { code: "ENOENT" });
+  assert.equal(store.getState("local", root.id), null);
+  assert.equal(store.hasCorruptBriefKey("local", root.id), true);
+});
+
+test("a quarantine appearing after rename fences the compensating write", async t => {
+  const { directory, read, snapshotPath } = await missingWorkspacePlan(t);
+  const store = new SwarmStore({ directory, now: () => start });
+  t.after(() => store.dispose());
+  let fenced: Awaited<ReturnType<typeof read>> | undefined;
+  const result = await store.markDraining("local", root.id, async phase => {
+    if (phase !== "afterRename") return true;
+    await writeFile(snapshotPath + ".corrupt", "quarantine");
+    fenced = await read();
+    return false;
+  });
+  denied(result, "SNAPSHOT_CORRUPTED");
+  assert.equal(fenced?.board.status, "draining");
+  assert.deepEqual(await read(), fenced);
+});
+
+test("workspace retirement stops if the Root is quarantined during host verification", async t => {
+  const { planOther, snapshotPath, snapshot, read, agents, host } = await missingWorkspacePlan(t);
+  host.agent = async id => {
+    if (id === "worker") await writeFile(snapshotPath + ".corrupt", "quarantine");
+    return { agent: agents.get(id) };
+  };
+  denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  assert.equal(await readFile(snapshotPath + ".corrupt", "utf8"), "quarantine");
+  assert.deepEqual(await read(), snapshot);
+});
+
+test("workspace retirement rejects read-only snapshots and failed atomic writes without losing claims", async t => {
+  const { planOther, snapshotPath, snapshot, read, cold } = await missingWorkspacePlan(t);
+  if (process.platform !== "win32") {
+    await fs.chmod(snapshotPath, 0o400);
+    try {
+      denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+      assert.deepEqual(await read(), snapshot);
+    } finally {
+      await fs.chmod(snapshotPath, 0o600);
+    }
+  }
+  const rename = fs.rename;
+  let failed = false;
+  const move = t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    if (args[1] !== snapshotPath) return rename(...args);
+    failed = true;
+    throw Object.assign(new Error("read-only volume"), { code: "EROFS" });
+  });
+  syncBuiltinESMExports();
+  try {
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+  } finally {
+    move.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(failed, true);
+  assert.deepEqual(await read(), snapshot);
+  assert.deepEqual(cold.getRootRunSnapshot("local", root.id)?.board, snapshot.board);
+  success(await planOther());
+});
+
+test("workspace retirement preserves another checkout's tasks, dynamic claims and live ticket", async t => {
+  const { planOther, snapshot, save, read, env, restart } = await missingWorkspacePlan(t);
+  const live = { ...snapshot.board.tasks[0], taskId: "live", ownerAgentId: "other-worker",
+    workspaceId: "other-ws", claimScopes: ["src"], writePaths: ["occupied.ts"] };
+  const claim = { workspaceId: "other-ws", path: "src/live.ts", taskId: live.taskId, attempt: live.attempt,
+    ownerAgentId: live.ownerAgentId, roleId: live.roleId, claimedAtMs: start, revision: snapshot.board.revision };
+  const ticket = { ...snapshot.reservations[0], dispatchId: "live-ticket", taskId: live.taskId, workspaceId: "other-ws",
+    consumedWorkspaceId: "other-ws", targetWorkspaceId: "other-ws", boundAgentId: live.ownerAgentId, expiresAtMs: env.now + 1000 };
+  snapshot.board.tasks.push(live);
+  snapshot.board.fileClaims = [claim];
+  snapshot.reservations.push(ticket);
+  await save();
+  success(await planOther());
+  const retired = await read();
+  assert.deepEqual(workspaceClaimIds(retired), ["other-ws"]);
+  assert.equal(retired.board.status, "active");
+  assert.equal(retired.board.tasks[0].status, "failed");
+  assert.deepEqual(retired.board.tasks[1], live);
+  assert.deepEqual(retired.board.fileClaims, [claim]);
+  assert.deepEqual(retired.reservations[1], ticket);
+  denied(await planOther("static", "occupied.ts"), "FILE_CLAIM_CONFLICT");
+  await restart();
+  denied(await planOther("dynamic", "src/live.ts"), "FILE_CLAIM_CONFLICT");
+});
+
+test("a workspace restored before recovery still conflicts with its published files", async t => {
+  const { planOther, host, directory, read, snapshot, agentReads } = await missingWorkspacePlan(t);
+  host.workspace = async () => ({ id: root.workspaceId, workspaceDirectory: directory });
+  denied(await planOther(), "FILE_CLAIM_CONFLICT");
+  assert.deepEqual(agentReads, []);
+  assert.deepEqual(await read(), snapshot);
+});
+
+test("restoring a checkout after durable retirement agrees on hot and cold plans", async t => {
+  const { planOther, host, directory, read, restart, workspaceReads } = await missingWorkspacePlan(t);
+  success(await planOther("first", "free.ts"));
+  const retired = await read();
+  host.workspace = async () => ({ id: root.workspaceId, workspaceDirectory: directory });
+  success(await planOther("hot", "a.ts"));
+  await restart();
+  success(await planOther("cold", "b.ts"));
+  assert.deepEqual(await read(), retired);
+  assert.equal(workspaceReads(), 3);
+});
+
+test("recovery verifies returned worktree owners, dynamic claim owners and bound tickets separately", async t => {
+  const { planOther, agents, snapshot, save, agentReads, read } = await missingWorkspacePlan(t);
+  const { board } = snapshot;
+  const [task] = board.tasks;
+  Object.assign(task, { attempt: 2, previousOwnerAgentIds: ["previous"], writePaths: [], claimScopes: ["src"] });
+  board.fileClaims = [{ workspaceId: root.workspaceId, path: "src/a", taskId: task.taskId, attempt: 2,
+    ownerAgentId: "worker", roleId: task.roleId, claimedAtMs: start, revision: board.revision }];
+  board.returnedWorktrees = [{ taskId: task.taskId, attempt: 1, ownerAgentId: "previous", workspaceId: root.workspaceId }];
+  snapshot.reservations[0].boundAgentId = "bound";
+  await save();
+  for (const id of ["previous", "bound"]) {
+    agents.set(id, { id, status: "running" });
+    denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
+    assert.equal(agentReads.at(-1), id);
+    agents.set(id, { id, status: "closed" });
+  }
+  agentReads.length = 0;
+  success(await planOther());
+  assert.deepEqual(agentReads, [root.id, "worker", "previous", "bound", "bound", "previous", "worker", root.id]);
+  const retired = await read();
+  assert.deepEqual(retired.board.fileClaims, []);
+  assert.deepEqual(retired.board.returnedWorktrees, []);
+  assert.equal(retired.board.status, "completed");
 });
 
 test("cold snapshots reconcile metadata-only members under the root lock before allowing reservations", async t => {
@@ -1571,7 +2875,7 @@ test("a slow receipt crosses the next draining deadline without losing the secon
   assert.equal(runtime["watchdog"].getNextDeadlineMs(), null);
 });
 
-for (const phase of ["beforeRename", "afterRename"]) {
+for (const phase of ["beforeRename", "afterRename"] as const) {
   test("loadRun rechecks settings at " + phase + " and returns the restored active state", async t => {
     const { env, dispatch, runtime, state, options } = await fixture(t);
     success(await dispatch(plan("load-race")));
@@ -1579,14 +2883,7 @@ for (const phase of ["beforeRename", "afterRename"]) {
     const previous = state();
     const settings = env.settings;
     env.settings = { ...settings, swarmMode: { ...settings.swarmMode, enabled: false } };
-    const store = runtime["store"];
-    const write = store["writeSnapshot"].bind(store);
-    store["writeSnapshot"] = async (...args: Parameters<typeof write>) => {
-      if (phase === "beforeRename") env.settings = settings;
-      const result = await write(...args);
-      if (phase === "afterRename") env.settings = settings;
-      return result;
-    };
+    atSnapshotPhase(runtime["store"], phase, () => { env.settings = settings; });
     const loaded = await runtime.loadRun("local", root.id);
     assert.equal(env.settings, settings);
     assert.equal(loaded?.board.status, "active");
@@ -1607,19 +2904,11 @@ for (const phase of ["beforeRename", "afterRename"]) {
     const disabled = phase === "beforeRename"
       ? { ...prev, excludedDirectories: [root.cwd] }
       : { ...prev, swarmMode: { ...prev.swarmMode, enabled: false } };
-    const store = runtime["store"];
-    const write = store["writeSnapshot"].bind(store);
     let enabled: Promise<void> | undefined;
-    const resume = () => {
+    atSnapshotPhase(runtime["store"], phase, () => {
       env.settings = prev;
       enabled = runtime.onSettingsChanged(prev, disabled);
-    };
-    store["writeSnapshot"] = async (...args: Parameters<typeof write>) => {
-      if (phase === "beforeRename" && !enabled) resume();
-      const result = await write(...args);
-      if (phase === "afterRename" && !enabled) resume();
-      return result;
-    };
+    });
     env.settings = disabled;
     await runtime.onSettingsChanged(disabled, prev);
     assert.ok(enabled);
@@ -2992,14 +4281,7 @@ for (const protocol of ["compact", "legacy"]) {
           return result;
         }, { times: 1 });
       } else {
-        const write = store["writeSnapshot"].bind(store);
-        store["writeSnapshot"] = (path, json, guard) => {
-          store["writeSnapshot"] = write;
-          return write(path, json, async point => {
-            if (point === "beforeRename") await reopenAfterScan(host);
-            return guard!(point);
-          });
-        };
+        atSnapshotPhase(store, "beforeRename", () => reopenAfterScan(host));
       }
       const result = await dispatch({ ...plan("eviction"), ...(protocol === "compact" && { autoDispatch: false }) });
       denied(result, "CAPACITY_EXCEEDED");
@@ -3016,22 +4298,15 @@ test("a failed live member check before rename refreshes the plan even with matc
   const { runtime, rows, paseo, env, dispatch, directory } = host;
   rows.push({ ...root, id: "worker", parentAgentId: root.id });
   const store = runtime["store"];
-  const write = store["writeSnapshot"].bind(store);
-  store["writeSnapshot"] = (path, json, guard) => {
-    store["writeSnapshot"] = write;
-    return write(path, json, async phase => {
-      if (phase === "beforeRename") {
-        env.ready = false;
-        try {
-          await overflowCloseHistory(host, true);
-          rows[1] = { ...root, id: "replacement", parentAgentId: root.id, nextTurnPending: true };
-        } finally {
-          env.ready = true;
-        }
-      }
-      return guard!(phase);
-    });
-  };
+  atSnapshotPhase(store, "beforeRename", async () => {
+    env.ready = false;
+    try {
+      await overflowCloseHistory(host, true);
+      rows[1] = { ...root, id: "replacement", parentAgentId: root.id, nextTurnPending: true };
+    } finally {
+      env.ready = true;
+    }
+  });
   const list = t.mock.method(paseo.agents, "list");
   denied(await dispatch(plan("late-exit")), "CAPACITY_EXCEEDED");
   assert.equal(list.mock.callCount(), 2);
@@ -3612,15 +4887,11 @@ for (const action of ["newRun", "resetCorrupted"]) {
     };
     const previous = state();
     const controller = new AbortController();
-    const write = store["writeSnapshot"].bind(store);
     let hadPendingView = false;
-    store["writeSnapshot"] = async (...args) => {
-      store["writeSnapshot"] = write;
-      const written = await write(...args);
-      hadPendingView = written && runtime["pendingPlanViews"].has(key);
+    atSnapshotPhase(store, "afterRename", () => {
+      hadPendingView = runtime["pendingPlanViews"].has(key);
       controller.abort();
-      return written;
-    };
+    });
     denied(await runtime.planDispatch(paseo, root, { ...plan("replacement"), [action]: true }, controller.signal), "ABORTED");
     assert.equal(hadPendingView, true);
     assert.equal(runtime["pendingPlanViews"].size, 0);
@@ -4039,12 +5310,7 @@ for (const phase of ["draft", "store", "rename"] as const) {
     const published = t.mock.fn();
     store.subscribe(published);
     if (phase === "rename") {
-      const write = store["writeSnapshot"].bind(store);
-      store["writeSnapshot"] = async (...args) => {
-        const saved = await write(...args);
-        controller.abort();
-        return saved;
-      };
+      atSnapshotPhase(store, "afterRename", () => controller.abort());
     } else {
       const generation = store.nextRunGeneration.bind(store);
       let calls = 0;

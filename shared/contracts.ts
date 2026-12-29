@@ -19,7 +19,9 @@ import {
   SwarmModeSettingsSchema, SwarmModeSummarySchema,
 } from "./swarm-mode.ts";
 import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
-import { isSafeSwarmPublicId, isSafeSwarmPublicText, sanitizeSwarmText, swarmUtf8ByteLength } from "./swarm-plan.ts";
+import {
+  isSafeSwarmPublicId, isSafeSwarmPublicText, redactSwarmReadableText, sanitizeSwarmReadableMessage, swarmUtf8ByteLength,
+} from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
 import { MAX_SWARM_CLAIM_PATHS, SwarmClaimPathSchema, SwarmClaimPathsInputSchema, SwarmFileConflictSchema } from "./swarm-claims.ts";
 import {
@@ -297,10 +299,16 @@ export function createSwarmWaitingRefResolver(
     for (const value of waitingOn) {
       const contract = versions.get(value);
       let ref: SwarmWaitingRef;
-      if (taskIds.has(value) && value !== self) ref = { kind: "task", taskId: value };
+      if (value !== self && taskIds.has(value)) ref = { kind: "task", taskId: value };
       else if (value !== self && keys.has(value)) ref = { kind: "contract", contractKey: value, version: null };
       else if (value !== self && contract) ref = { kind: "contract", contractKey: contract.contractKey, version: contract.version };
-      else ref = { kind: "external", label: isSafeSwarmPublicText(value) ? sanitizeSwarmText(value, 300) : "[REDACTED]" };
+      else {
+        const label = sanitizeSwarmReadableMessage(value, 300).replace(/[\r\n\t]+/g, " ").trim();
+        ref = { kind: "external", label: label && isSafeSwarmPublicText(label) ? label : "[REDACTED]" };
+      }
+      if (ref.kind !== "external" && (!isSafeSwarmPublicId(value) || redactSwarmReadableText(value, false) !== value)) {
+        ref = { kind: "external", label: "[REDACTED]" };
+      }
       refs.set(JSON.stringify(ref), ref);
       if (refs.size === 512) break;
     }

@@ -89,6 +89,109 @@ test("restore before granting, fail closed on missing/corrupt snapshots and rech
   }
 });
 
+test("cold recovery reloads persistent retirement once per Root and keeps its other claims", async t => {
+  const { ports, disk, publish } = await setup(t);
+  const previous = root("old", ["dynamic"], "missing");
+  const holder = previous.board.tasks[0];
+  holder.writePaths = ["one", "two", "three"];
+  previous.board.returnedWorktrees = [{ ...holder, ownerAgentId: "returned", workspaceId: "missing" }];
+  previous.board.tasks = [holder, { ...holder, taskId: "live", workspaceId: "main", writePaths: ["occupied"] }];
+  disk.set("serverold", previous);
+  const checks: string[] = [];
+  const resolve = t.mock.method(ports, "resolveWorkspace");
+  ports.retireArchivedMissingWorkspaceRoot = async (server, candidate, workspace) => {
+    checks.push([server, candidate.rootCommanderId, workspace].join("/"));
+    if (candidate.rootCommanderId !== "old") return false;
+    disk.set("serverold", { ...previous, board: {
+      ...previous.board, tasks: previous.board.tasks.slice(1), fileClaims: [], returnedWorktrees: [],
+    } });
+    return true;
+  };
+  assert.ok((await publish(root("new", ["free"]))).ok);
+  assert.deepEqual(checks, ["server/old/missing"]);
+  assert.equal(resolve.mock.calls.filter(call => call.arguments[1] === "missing").length, 1);
+  assert.partialDeepStrictEqual(await publish(root("other", ["occupied"])), { code: "FILE_CLAIM_CONFLICT" });
+  assert.deepEqual(await publish(root("other", ["target"], "missing")), { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(checks, ["server/old/missing"]);
+  checks.length = 0;
+  disk.set("serversecond", root("second", ["path"], "missing"));
+  assert.deepEqual(await publish(root("third"), new WorkspaceClaimCoordinator(ports)),
+    { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" });
+  assert.deepEqual(checks, ["server/second/missing"]);
+});
+
+test("a checkout restored after retirement cannot resurrect a claim during commit or a cold reload", async t => {
+  const { ports, disk, directory, publish, coordinator, scans } = await setup(t);
+  disk.set("serverold", root("old", ["held", "second"], "missing"));
+  const resolve = ports.resolveWorkspace;
+  let restored = false;
+  let active = coordinator;
+  ports.resolveWorkspace = async (server, id) => {
+    assert.equal(active.isWorkspaceLockHeld(), false);
+    return id === "missing" && restored ? { id, workspaceDirectory: directory } : resolve(server, id);
+  };
+  const retire = t.mock.fn(async () => {
+    assert.equal(active.isWorkspaceLockHeld(), false);
+    disk.delete("serverold");
+    return true;
+  });
+  ports.retireArchivedMissingWorkspaceRoot = retire;
+  const scope = { serverId: "server", rootCommanderId: "first", workspaceIds: ["main"] };
+  const result = await coordinator.withWorkspaceLocks(scope, async lease => {
+    assert.equal(scans(), 2);
+    assert.equal(disk.has("serverold"), false);
+    restored = true;
+    const first = root("first", ["held"]);
+    return lease.commit(first, async () => {
+      disk.set("serverfirst", first);
+      return { ok: true };
+    });
+  });
+  assert.ok(result.ok);
+  assert.partialDeepStrictEqual(await publish(root("second", ["held"])), { code: "FILE_CLAIM_CONFLICT" });
+  active = new WorkspaceClaimCoordinator(ports);
+  assert.partialDeepStrictEqual(await publish(root("second", ["held"]), active), { code: "FILE_CLAIM_CONFLICT" });
+  assert.ok((await publish(root("second", ["second"]), active)).ok);
+  assert.equal(retire.mock.callCount(), 1);
+});
+
+test("recovery cannot retire the caller or trust a success that leaves the claim on disk", async t => {
+  const { ports, disk, publish, scans } = await setup(t);
+  disk.set("serverold", root("old", ["held"], "missing"));
+  const retire = t.mock.fn(async () => true);
+  ports.retireArchivedMissingWorkspaceRoot = retire;
+  const expected = { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" };
+  assert.deepEqual(await publish(root("old")), expected);
+  assert.equal(retire.mock.callCount(), 0);
+  assert.deepEqual(await publish(root("other")), expected);
+  assert.equal(retire.mock.callCount(), 1);
+  assert.equal(scans(), 3);
+});
+
+test("missing archive proof, host failures and filesystem errors fence cold recovery", async t => {
+  const { ports, directory, publish } = await setup(t);
+  const expected = { ok: false, code: "CLAIM_INDEX_UNAVAILABLE" };
+  const loadRoots = async () => ({ complete: true, roots: [root("old", ["a"], "missing")] });
+  for (const retireArchivedMissingWorkspaceRoot of [undefined, async () => false, async () => { throw new Error("offline"); }]) {
+    const service = new WorkspaceClaimCoordinator({ ...ports, loadRoots, retireArchivedMissingWorkspaceRoot });
+    assert.deepEqual(await publish(root("current"), service), expected);
+  }
+  await writeFile(join(directory, "file"), "");
+  const verify = t.mock.fn(async () => true);
+  for (const resolveWorkspace of [
+    async () => { throw new Error("offline"); },
+    async () => ({ id: "wrong", workspaceDirectory: directory }),
+    async () => ({ id: "missing", workspaceDirectory: join(directory, "absent") }),
+    async () => ({ id: "missing", workspaceDirectory: join(directory, "file") }),
+  ]) {
+    const service = new WorkspaceClaimCoordinator({ ...ports, loadRoots, resolveWorkspace, retireArchivedMissingWorkspaceRoot: verify });
+    assert.deepEqual(await publish(root("current"), service), expected);
+  }
+  const target = new WorkspaceClaimCoordinator({ ...ports, retireArchivedMissingWorkspaceRoot: verify });
+  assert.deepEqual(await publish(root("current", ["a"], "missing"), target), expected);
+  assert.equal(verify.mock.callCount(), 0);
+});
+
 test("a bare committedOnDisk flag cannot replace a trusted Root digest on retry", async t => {
   const { publish, coordinator, disk } = await setup(t);
   const original = root("one");

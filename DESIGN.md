@@ -4,7 +4,11 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.21.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.21.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+
+v0.21.2 在黑板协作文本（含数组项及 `post -> read` 消息投影中的摘要和正文）中用 `[REDACTED_PATH]` 内联替换边界清晰的宿主机路径。未加引号的路径存在模糊残尾，或字段含密钥、私有票据时，整字段替换为 `[REDACTED]`。合法相对路径、白名单内的公共 API HTTP 路由，以及主机名合法、不含用户信息或凭据且无本地文件或 UNC 前缀的完整公开 HTTP(S) URL 原样保留。冷恢复在锁外查询宿主，仅将 `null` 或资源类型与目标 ID 精确匹配的未找到错误作为缺失依据。经两轮核验，确认旧工作区缺失、旧 Root 已归档或缺失、全部关联成员和祖先 Lead 已归档、关闭或缺失，且无关联的未过期预留或未结算派发后，系统将该 Root 在缺失工作区上的认领退役并持久化，保留其他工作区的认领，再从磁盘重建索引。目标工作区缺失、宿主查询结果模糊或异常、持久化失败时，均返回 `CLAIM_INDEX_UNAVAILABLE`。
+
+冷恢复在两轮宿主查验期间和提交完成前，通过生命周期钩子、`agents.subscribe`、`workspaces.subscribe` 和 `observeEvents` 监听会话恢复、工作区变化与连接重建，收到相关信号立即撤销退役许可。提交守卫在锁内仅同步读取已刷新句柄的 `current()` 缓存及本地生命周期记录。由于 `@getpaseo/plugin@0.22.3` 缺少跨资源宿主提交锁，未触发钩子或宿主事件、也未反映在同步缓存中的静默外部回写超出插件侧原子事务的覆盖范围。
 
 ---
 
@@ -74,7 +78,7 @@ v0.21.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
 
 每位顶层或显式下级指挥各自作为 Root（深度 0），按 `(serverId, rootCommanderId)` 隔离任务黑板、运行代次和预留账本。Root 与其 Lead 共享本机跨 worktree 的调度容量。独立下级指挥及其子树另计。
 
-v0.21.1 沿用 `swarmMode.dispatchStyle` 的两种调度风格，即默认均衡调度 `balanced` 和高扇出调度 `aggressive`。活跃阶段根据容量可信度生成指挥、Lead 和名册引导，排空阶段仅开放黑板收尾。工作区状态和提示词预览通过顶层可选 `swarmDispatchStyle` 传递风格。两种风格共用容量、授权和文件互斥规则。
+v0.21.2 沿用 `swarmMode.dispatchStyle` 的两种调度风格，即默认均衡调度 `balanced` 和高扇出调度 `aggressive`。活跃阶段根据容量可信度生成指挥、Lead 和名册引导，排空阶段仅开放黑板收尾。工作区状态和提示词预览通过顶层可选 `swarmDispatchStyle` 传递风格。两种风格共用容量、授权和文件互斥规则。
 
 `swarmMode.maxDepth` 取 `1 | 2`，缺省为 `2`。设为 `1` 时仅 Root 可派发直属成员。设为 `2` 时，Root 可给深度 1 的顶层任务标记 `allowLeadSpawn: true`。Lead 保持 `team-member` 身份，认领后按需拆分任务，同一 Lead 最多并发 8 个深度 2 的 Helper。已授权的 Lead 可通过黑板只读字段 `remainingHelperSlots` 查询剩余配额。Helper 向直接父级汇报，禁止派发深度 ≥3 的任务。发现既有越界后代时仅冻结违规分支的派发，继续计入占用与归档保护。
 
@@ -556,14 +560,14 @@ v0.16.0 保持 settings v9。持久化 `desktopQA` 沿用 v0.9.0 严格结构和
 
 **验收与离线回滚**。运行 `npm run typecheck`、`npm test`、`git diff --check`。`server/__tests__/freefall-v031-acceptance.test.ts` 模拟回放 16 项新版场景，另保留 `server/__tests__/freefall-v030-acceptance.test.ts` 的历史回归。真机验证另需隔离目标。回滚前安全结束任务、确认空闲、停止宿主并备份原始设置。
 
-从 v0.21.1 离线回滚到 v0.20 时，先停宿主并成套备份。使用 `server/swarm-snapshot-compat.ts` 的 `preflightSwarmRootV021ToV020` 逐个检查已解析快照。私有状态超过 128 KiB、`wakeAttempts` 超过 32 条、含 `stagedDeadlineMs` 或任一计划回执、摘要超过 12 个任务均会阻断降级。冻结中的投递、未结算派发作业和未过期预留分别返回 `UNSETTLED_DELIVERY`、`UNSETTLED_DISPATCH`、`UNSETTLED_RESERVATION`。
+从 v0.21.2 离线回滚到 v0.20 时，先停宿主并成套备份。使用 `server/swarm-snapshot-compat.ts` 的 `preflightSwarmRootV021ToV020` 逐个检查已解析快照。私有状态超过 128 KiB、`wakeAttempts` 超过 32 条、含 `stagedDeadlineMs` 或任一计划回执、摘要超过 12 个任务均会阻断降级。冻结中的投递、未结算派发作业和未过期预留分别返回 `UNSETTLED_DELIVERY`、`UNSETTLED_DISPATCH`、`UNSETTLED_RESERVATION`。
 
 v0.21.1 新增两项预检。
 
 - `UNSETTLED_PARENT_ALERTS` 表示仍有未结算父级告警、未消费的 `frozenOverflowCount` 或非空的 `parentAlertOverflows`。
 - `V0211_PRIVATE_FIELDS` 覆盖 4 个私有扩展数组 `parentAlerts`、`parentAlertOverflows`、`parentAlertDedupKeys`、`capacityDeferrals`，以及待送通知或关键告警中显式保存的 `peerWakeRequired`。写入时在计算私有预算前逐项省略这 4 个数组中的空数组。已存的空数组（包括 `parentAlertOverflows: []`）和结算后保留的去重摘要仍会阻断回滚。
 
-检查失败时在 v0.21.1 结算并等待快照退役后复检，或恢复配套旧备份。全部通过后用 `shared/settings.ts` 的 `downgradeTeamSettingsV021ToV020` 离线移除 `swarmMode.dispatchStyle`，校验并替换设置，版本仍为 9。
+检查失败时在 v0.21.2 结算并等待快照退役后复检，或恢复配套旧备份。全部通过后用 `shared/settings.ts` 的 `downgradeTeamSettingsV021ToV020` 离线移除 `swarmMode.dispatchStyle`，校验并替换设置，版本仍为 9。
 
 从 v0.20.0 离线回滚到 v0.19.x 时，停止宿主并成套备份设置与 Swarm 数据。在 v0.20.0 中对裸设置或 `{ version: 9, values }` 副本调用 `shared/settings.ts` 导出的 `downgradeTeamSettingsV020ToV019`。函数幂等地移除 `swarmMode.enforceSwarmDispatch`，保留版本 9、激活窗口、`autoDispatch`、`peerWake` 与 `fixedExpiresAt`。校验后离线替换设置，沿用已有 v1 运行快照启动目标版本。恢复时还原原版本和配套备份。
 
