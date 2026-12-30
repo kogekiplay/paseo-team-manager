@@ -371,7 +371,8 @@ export function buildCommanderPrompt({
       const participants = pool.maxParticipants === 2 ? "2" : `2–${pool.maxParticipants}`;
       lines.push(
         "8. team_swarm_plan用tasks或fanout入池，pool按角色设工人数。任务入队后工人自动续领。" +
-        `多人协作设claimMode=collaborative，限${participants}人，只读共享或各用独立worktree。` +
+        "优先用dependsOn串起实现→复核/测试流水线、跨模块约定发黑板contract，让工人直接对端协作，勿要求「做完回我」替代黑板流转。" +
+        `多视角审查/会诊设claimMode=collaborative，限${participants}人，只读共享或各用独立worktree。` +
         "按settlement选all全员提交、quorum达标或review人工验收。",
       );
     }
@@ -447,12 +448,12 @@ export function buildSubagentRolePrompt({
     return lines.join("\n");
   }
   lines.push(
-    "- 遵守契约和认领范围，动态写先claim_files，共同任务各交证据。",
-    "- 按授权用post_tasks，越界提议，空闲时claim_next。",
+    "- 遵守契约和认领范围，动态写先claim_files，共同任务各交证据；跨模块接口发黑板contract，依赖/联调问题直接黑板mention(@toTaskId/@toRoleId)找对端，非决策阻塞不绕指挥中转。",
+    "- 发现下游复核/缺口按授权用post_tasks（越界propose_tasks），空闲时claim_next。",
     canSpawnHelpers
       ? (dispatchStyle === "aggressive" ? "- 认领后按余量主动拆细，优先fanout，" : "- 认领后按余量拆分独立项，") +
         `直派≤${DEFAULT_LEAD_MAX_HELPERS}个Helper，仅按非空dispatches手动执行。先结束本轮等回调，收齐后再汇总并提交父任务，免回执。`
-      : "- 验证后汇报完成事项、文件、命令与结果及待协调项。定向推送免回执。",
+      : "- 验证后在黑板evidence记录完成事项、文件、命令与结果及待协调项，无需另向指挥中转汇报。定向推送免回执。",
     "- done附evidence及next=true，有新单续做，无单或待决策结束本轮，勿反向订阅。",
   );
   if (canSpawnHelpers) {

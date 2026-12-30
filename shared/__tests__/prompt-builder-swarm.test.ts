@@ -87,12 +87,16 @@ test("Commander appends one bounded collaboration line for each dispatch policy 
 test("Commander describes the active pool, isolation and configured participation limit", () => {
   const prompt = (options: Partial<SwarmModeSettings>) =>
     buildCommanderPrompt({ ...commander, swarmMode: resolveSwarmModeState({ ...opened, ...options }, nowMs) });
-  assert.match(prompt({}), /team_swarm_plan.*pool按角色设工人数.*工人自动续领.*claimMode=collaborative.*2–8人.*只读.*独立worktree/);
+  const pooled = prompt({});
+  assert.match(pooled, /team_swarm_plan.*pool按角色设工人数.*工人自动续领.*claimMode=collaborative.*2–8人.*只读.*独立worktree/);
+  assert.match(pooled, /dependsOn串起实现→复核\/测试流水线.*跨模块约定发黑板contract/);
+  assert.match(pooled, /工人直接对端协作.*勿要求「做完回我」替代黑板流转.*多视角审查\/会诊设claimMode=collaborative/);
   assert.match(prompt({ dispatchStyle: "aggressive" }), /冲突排队.*并行写用worktree/);
   assert.match(prompt({ maxParticipants: 2 }), /限2人/);
   assert.match(prompt({ maxParticipants: 4 }), /2–4人.*settlement.*all.*quorum.*review/);
-  assert.doesNotMatch(prompt({ poolEnabled: false }), /claimMode|settlement/);
-  assert.doesNotMatch(prompt({ enabled: false, poolEnabled: true }), /claimMode|settlement/);
+  const poolGuidance = /dependsOn|黑板contract|做完回我|claimMode|settlement/;
+  assert.doesNotMatch(prompt({ poolEnabled: false }), poolGuidance);
+  assert.doesNotMatch(prompt({ enabled: false, poolEnabled: true }), poolGuidance);
 });
 
 test("Commander fits 32 × 64 provider names into the banner and still verifies providers outside the preview", () => {
@@ -134,9 +138,10 @@ function activeBackend(context: Omit<SwarmContext, "active">, lineBudget: number
   const prompt = buildSubagentRolePrompt({ ...backend, swarmContext: { active: true, ...context } });
   const lines = prompt.split("\n");
   assert.equal(lines.length, buildSubagentRolePrompt(backend).split("\n").length + 1);
-  assert.ok(prompt.length <= 500, "backend prompt grew to " + prompt.length);
+  assert.ok(prompt.length <= 590, "backend prompt grew to " + prompt.length);
   assert.match(prompt, /动态写先claim_files.*共同任务各交证据/);
-  assert.match(prompt, /post_tasks.*空闲时claim_next/);
+  assert.match(prompt, /跨模块接口发黑板contract.*mention\(@toTaskId\/@toRoleId\).*非决策阻塞不绕指挥中转/);
+  assert.match(prompt, /下游复核\/缺口按授权用post_tasks.*越界propose_tasks.*空闲时claim_next/);
   assert.match(prompt, /done附evidence及next=true.*有新单续做.*无单或待决策结束本轮.*勿反向订阅/);
   const last = lines.at(-1)!;
   assert.match(last, /^- .*team_swarm_board/);
@@ -162,6 +167,7 @@ test("workers and Leads without delegation permission can post tasks but cannot 
     { roleKind: "lead", maxDepth: 2 },
   ] as const) {
     const worker = activeBackend(context, 50);
+    assert.match(worker, /验证后在黑板evidence记录.*无需另向指挥中转汇报.*定向推送免回执/);
     assert.match(worker, /team_swarm_board.*同步进度、契约和阻塞.*不自行派发子智能体。$/);
     assert.doesNotMatch(worker, /team_swarm_plan|create_agent|Helper/);
   }

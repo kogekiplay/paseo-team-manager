@@ -591,7 +591,7 @@ test("Commander and backend collaboration text fits the budgets and matches effe
     const lines = prompt.split("\n");
     const guidance = lines.at(-1)!;
     assert.equal(lines.length, base.split("\n").length + 1);
-    assert.ok(prompt.length <= 500 && guidance.length <= budget, JSON.stringify(context));
+    assert.ok(prompt.length <= 590 && guidance.length <= budget, JSON.stringify(context));
     assert.match(guidance, /team_swarm_board/);
     if (capabilities.canSpawnHelpers) {
       assert.match(prompt, /直派≤8个Helper.*先结束本轮.*回调.*收齐.*汇总.*提交父任务.*免回执/);

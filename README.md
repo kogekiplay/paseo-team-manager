@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.22.5 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.22.6 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -369,6 +369,12 @@ When `create_workspace` uses `isolation: "worktree"`, the default `mode: "branch
 Outside Swarm mode, Commander instructions apply a soft limit of one concurrent high-cost instance across roles. Fable and Astra versions older than 6.3 or unknown count toward this limit. Astra 6.3 and later may run in parallel up to each role's configured limit. Multiple high-cost instances require an explicit request in the current turn and remain subject to their role limits.
 
 ### True Swarm
+
+#### Commander and resident worker collaboration in v0.22.6
+
+When Swarm is active, the guidance encourages Commanders to link implementation and review with `dependsOn`. Commanders and resident workers record shared agreements as board contracts and coordinate directly through targeted mentions using `toTaskId` or `toRoleId`.
+
+Workers use `post_tasks` to add downstream reviews or follow-up work within the scope of their claim and `propose_tasks` when approval is needed. Use `claimMode: "collaborative"` to bring multiple perspectives to a review or investigate a problem together on one task.
 
 #### Shared task and worker pools in v0.22.0
 

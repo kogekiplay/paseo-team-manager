@@ -2040,7 +2040,7 @@ test("Paseo 0.22.4 opens bind labels once, route Helper cleanup to Root and resu
   const leadPrompt = leadOpen!.appendSystemPrompt![0];
   assert.match(leadPrompt, /team_swarm_plan/);
   assert.match(leadPrompt, /主动拆细.*直派≤8个Helper/);
-  assert.ok(leadPrompt.length <= 500, String(leadPrompt.length));
+  assert.ok(leadPrompt.length <= 590, String(leadPrompt.length));
   const workerOpen = await open(worker, "create");
   assert.deepEqual(names(workerOpen), [board]);
   assert.match(workerOpen!.appendSystemPrompt![0], /team_swarm_board/);

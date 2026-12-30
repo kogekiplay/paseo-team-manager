@@ -37,7 +37,7 @@ import { substituteRebootDevice } from "./swarm-workspace.ts";
 
 const epochKey = PLUGIN_ID + ".swarm-worker-epoch";
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
-const welcome = '先用 team_swarm_board(action:"read") 核实工人绑定、边界与依赖，就绪再领取匹配的任务。未授权则停止。';
+const welcome = '先用 team_swarm_board(action:"read") 核实工人绑定、边界与依赖，就绪再领取匹配的任务；跨模块对接优先发黑板 contract 或 mention(@toTaskId/@toRoleId) 直连对端，下游复核/缺口可用 post_tasks。未授权则停止。';
 type WorkerIdentity = SwarmRunScope & { workerId: string; workerEpoch: number };
 
 export function formatSwarmWorkerTitle(

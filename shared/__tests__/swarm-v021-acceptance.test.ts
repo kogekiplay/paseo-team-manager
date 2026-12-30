@@ -283,7 +283,7 @@ test("only a bound, capable depth-two Lead receives style-specific delegation gu
         for (const style of SWARM_DISPATCH_STYLES) {
           const text = prompt(style);
           assert.match(text, /直派≤8个Helper.*非空dispatches.*先结束本轮等回调.*收齐后再汇总并提交父任务/);
-          assert.ok(text.length <= 500 && text.split("\n").at(-1)!.length <= 62);
+          assert.ok(text.length <= 590 && text.split("\n").at(-1)!.length <= 62);
         }
       }
     }
