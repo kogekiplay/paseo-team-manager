@@ -124,10 +124,11 @@ const timing = z.strictObject({
 });
 const resize = timing.extend({ targets: SwarmPlanRequestSchema.shape.pool });
 
-// A refused create can leave a worker in opening. The host must also confirm
-// that creation never happened before releasing either kind of pending worker.
-export function isPendingPoolWorker(worker: PoolWorker) {
-  return (worker.state === "provisioning" || worker.state === "opening") && !worker.assignment;
+// Legacy worktree recovery could leave an authorization wait in unknown.
+// Only a confirmed authorization record can distinguish it from an unresolved host effect.
+export function isPendingPoolWorker(worker: PoolWorker, awaitingAuthorization = false) {
+  return !worker.assignment && (worker.state === "provisioning" || worker.state === "opening" ||
+    (awaitingAuthorization && worker.state === "unknown"));
 }
 
 function planResize(pool: SwarmWorkerPool, input: z.output<typeof resize>) {
@@ -152,7 +153,7 @@ function planResize(pool: SwarmWorkerPool, input: z.output<typeof resize>) {
   const pending = new Set(releasePendingWorkerIds);
   const retire: PoolWorker[] = [];
   for (const worker of pool.workers) {
-    if (!pending.has(worker.workerId) || !isPendingPoolWorker(worker)) continue;
+    if (!pending.has(worker.workerId) || !isPendingPoolWorker(worker, true)) continue;
     const role = worker.roleId.toLowerCase();
     const remaining = needed.get(role) ?? 0;
     if (!targetedRoles.has(role) || remaining >= 0) continue;
@@ -212,7 +213,7 @@ export function reconcileSwarmWorkerPool(pool: SwarmWorkerPool, input: z.input<t
       expectedWorkerVersion: worker.workerVersion, state: "retiring", nowMs,
     });
     if (!result.ok) return { ok: false, code: result.code, pool } as const;
-    if (isPendingPoolWorker(worker)) {
+    if (isPendingPoolWorker(worker, true)) {
       result = transitionPoolWorker(result.worker, {
         expectedWorkerVersion: result.worker.workerVersion, state: "retired", nowMs,
       });

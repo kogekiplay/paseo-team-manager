@@ -346,11 +346,19 @@ function describePoolWriteResult(
 ): PoolActionNotice {
   switch (result.status) {
     case "applied":
+      if (result.receipt.code === "MODE_CEILING_UNVERIFIED") {
+        return { kind: "pending", text: t("pool.approval.permissionStillUnverified") };
+      }
+      if (result.receipt.code === "SETTINGS_CHANGED") {
+        return { kind: "pending", text: t("pool.approval.settingsChangedAgain") };
+      }
       return { kind: "applied", text: appliedText };
     case "proposed":
       return { kind: "proposed", text: t("pool.result.proposed") };
     case "rejected": {
       const { code, message } = result.receipt;
+      if (code === "ROLE_REMOVED") return { kind: "rejected", text: t("pool.approval.roleRemoved") };
+      if (code === "UNRESOLVED_MODEL") return { kind: "rejected", text: t("pool.approval.missingModel") };
       const reason = code ? describeSwarmPoolError(code, t) : message;
       return {
         kind: "rejected",

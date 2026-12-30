@@ -15,7 +15,7 @@ import {
   type SwarmRunScope, type SwarmScopeAgentRecord,
 } from "../shared/swarm-scope.ts";
 import {
-  PoolWorkerSchema, SwarmWorkerPoolSchema, transitionPoolWorker, WorkerLeaseSchema,
+  isPendingPoolWorker, PoolWorkerSchema, SwarmWorkerPoolSchema, transitionPoolWorker, WorkerLeaseSchema,
   type PoolWorker, type SwarmWorkerPool, type WorkerLease,
 } from "../shared/swarm-worker-pool.ts";
 import { consistentSwarmMarkers, readSwarmTicket, type SwarmCreateRequest } from "./hooks.ts";
@@ -118,6 +118,30 @@ export function matchesSwarmDispatchGeneration(context: SwarmDispatchGenerations
     (context.stableGeneration !== undefined && context.stableGeneration === stored);
 }
 
+export function needsSwarmWorkerRecovery(job: SwarmWorkerDispatchJob) {
+  return job.phase !== "queued" && job.phase !== "failed" && job.phase !== "awaiting_authorization";
+}
+
+// Authorization may fail after open. No welcome has been delivered or remains in flight.
+export function pendingAuthorizationWorkerIds(state: Pick<SwarmRootRuntimeState, "workerPool" | "workerDispatchJobs">) {
+  const pending = new Set<string>();
+  const jobs = new Map(state.workerDispatchJobs?.filter(job => job.phase === "awaiting_authorization" &&
+    !job.inFlightMessageId).map(job => [job.workerId, job]));
+  for (const worker of state.workerPool?.workers ?? []) {
+    const job = jobs.get(worker.workerId);
+    if (job && isPendingPoolWorker(worker, true) && worker.workerVersion === job.workerVersion &&
+        worker.agentId === job.preallocatedAgentId && (!job.createNonce || worker.state !== "provisioning")) {
+      pending.add(worker.workerId);
+    }
+  }
+  return pending;
+}
+
+function workerApprovalReason(code: string) {
+  if (code === "SETTINGS_CHANGED") return code;
+  if (code === "MODE_CEILING_UNVERIFIED" || code === "MODE_REAPPROVAL_REQUIRED") return "MODE_CEILING_UNVERIFIED";
+}
+
 export interface SwarmWorkerDispatchPort {
   /** Immutable projection of the same reconciled Root, including cold Roots for slot accounting. */
   getState(serverId: string, rootCommanderId: string): SwarmWorkerDispatchState | undefined;
@@ -125,7 +149,8 @@ export interface SwarmWorkerDispatchPort {
   mutateRoot(serverId: string, rootCommanderId: string,
     update: (state: SwarmWorkerDispatchState) => SwarmWorkerDispatchState | null): Promise<boolean>;
   /** Resolve current settings and the live, authorized Root/Lead chain, as for task dispatch. */
-  resolveContext(job: SwarmWorkerDispatchJob, state: SwarmRootRuntimeState, signal: AbortSignal): Promise<WorkerContext | null>;
+  resolveContext(job: SwarmWorkerDispatchJob, state: SwarmRootRuntimeState, signal: AbortSignal):
+    Promise<WorkerContext | "SETTINGS_CHANGED" | null>;
 }
 
 export interface SwarmWorkerDispatchStage {
@@ -303,6 +328,8 @@ type Change = Partial<Pick<SwarmWorkerDispatchJob, "configDigest" | "checkoutDig
 // One execution follows one immutable expected job at a time. A sibling's poolVersion
 // change is harmless, but a replacement lease, epoch or worker transition fences every continuation.
 export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJob, execution: SwarmWorkerExecution) {
+  // Only the approval transaction can restage a waiting worker, even if permissions now verify.
+  if (expected.phase === "awaiting_authorization") return swarmWorkerDispatchResult(expected);
   const { port, signal, now, leases, paseo, store } = execution;
   const { serverId, rootCommanderId, parentAgentId, callerWorkspaceId, preallocatedAgentId, initialMessageId } = expected;
   let job = expected;
@@ -343,7 +370,9 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
       let status = lease.status;
       if (phase === "creating") next = advance(worker, "opening", time);
       if (phase === "outcome_unknown") next = advance(worker, "unknown", time);
-      if (phase === "bound" && worker.state === "unknown") next = advance(worker, "opening", time);
+      if ((phase === "bound" || phase === "awaiting_authorization") && worker.state === "unknown") {
+        next = advance(worker, "opening", time);
+      }
       if (phase === "queued") {
         next = advance(worker, "idle", time);
         status = "released";
@@ -386,7 +415,10 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
   async function authorize(batch = false) {
     const { root } = live();
     const context = await boundedRead(() => port.resolveContext(job, root, signal), signal, leases.probe).catch(() => null);
-    if (!context || !matchesSwarmDispatchGeneration(context, root.configGeneration) || context.member.provider !== job.provider ||
+    if (context === "SETTINGS_CHANGED" || (context && !matchesSwarmDispatchGeneration(context, root.configGeneration))) {
+      throw new DispatchFailure("SETTINGS_CHANGED");
+    }
+    if (!context || context.member.provider !== job.provider ||
         context.member.model !== job.model || context.presetId !== job.presetId) {
       throw new DispatchFailure("MODE_CEILING_UNVERIFIED");
     }
@@ -529,9 +561,8 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
       revoke();
     }
     if (!job.openedWithSwarmTools && refusal && !uncertain && !(await refresh()).agent) {
-      if (refusal === "MODE_CEILING_UNVERIFIED" || refusal === "MODE_REAPPROVAL_REQUIRED") {
-        return commit("awaiting_authorization", { createNonce: null, errorCode: "MODE_CEILING_UNVERIFIED" });
-      }
+      const reason = workerApprovalReason(refusal);
+      if (reason) return commit("awaiting_authorization", { createNonce: null, errorCode: reason });
       return commit("failed", { createNonce: null, errorCode: refusal });
     }
     if (!job.openedWithSwarmTools) return unknown("AGENT_CREATE_UNKNOWN");
@@ -586,15 +617,14 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
     const code = error instanceof DispatchFailure ? error.message : "DISPATCH_UNAVAILABLE";
     if (signal.aborted || code === "VERSION_CONFLICT" || code === "DISPATCH_BUSY" || code === "WRITE_FAILED" ||
         code === "RUN_DRAINING" || code === "WORKER_BUSY") return swarmWorkerDispatchResult(job, code);
+    const reason = workerApprovalReason(code);
     if (job.phase === "queued") {
-      const state = code === "MODE_CEILING_UNVERIFIED" ? "awaiting_authorization" : "failed";
-      return swarmWorkerDispatchResult({ ...job, phase: state }, code);
+      const state = reason ? "awaiting_authorization" : "failed";
+      return swarmWorkerDispatchResult({ ...job, phase: state }, reason ?? code);
     }
     if (job.inFlightMessageId) return unknown("DELIVERY_UNKNOWN");
     if (job.phase === "provisioning") return unknown("WORKSPACE_CREATE_UNKNOWN");
-    if (code === "MODE_CEILING_UNVERIFIED" || code === "MODE_REAPPROVAL_REQUIRED") {
-      return commit("awaiting_authorization", { errorCode: "MODE_CEILING_UNVERIFIED" });
-    }
+    if (reason) return commit("awaiting_authorization", { errorCode: reason });
     if (job.createNonce && ["DISPATCH_UNAVAILABLE", "AGENT_UNAVAILABLE", "CLAIM_INDEX_UNAVAILABLE"].includes(code)) {
       return unknown("AGENT_CREATE_UNKNOWN");
     }

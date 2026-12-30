@@ -2692,8 +2692,9 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
         "members.workerPool.pauseReason",
         [
           ...SwarmDeliveryStateSchema.shape.pausedReason.unwrap().options,
-          // The worker waits for approval, or for a reason that has no wording yet.
+          // Approval can follow a failed permission check or a settings change.
           "awaiting_authorization",
+          "settings_changed",
           "unknown",
         ],
       ],

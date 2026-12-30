@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL, PLUGIN_ID, type TeamSettingsValues } from "../../shared/settings.ts";
-import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
+import {
+  buildSwarmModeTogglePatch, computeSwarmGeneration, computeSwarmPoolPolicyGeneration, resolveSwarmModeState,
+} from "../../shared/swarm-mode.ts";
 import { SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
@@ -67,6 +69,8 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   let runtime = new SwarmRuntimeService({ ...options, store });
   const state = () => store.getState(serverId, root.id)!;
   const queue = new Map<string, { id: string; recipient: string; text: string }>();
+  const workerMessages: { agentId: string; messageId: string }[] = [];
+  const afterCreate = t.mock.fn((_request: Parameters<SwarmRuntimeService["authorizeCreateBefore"]>[1]) => {});
   const withdrawals: string[] = [];
   const failures: unknown[] = [];
   t.after(async () => {
@@ -91,6 +95,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
       async send(text: string, { messageId }: { messageId: string }) {
         assert.equal(store.isRootLockHeld(), false);
         if (id === root.id) queue.set(messageId, { id: messageId, recipient: id, text });
+        else workerMessages.push({ agentId: id, messageId });
       },
     };
   }
@@ -108,7 +113,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
     hosts: { list: async () => ({ self: { serverId } }) },
     agents: { ref, list: async () => ({ entries: [...rows.values()].map(agent => ({ agent })), pageInfo: { nextCursor: null } }) },
     providers: {
-      waitForReady: async () => ({ entries: [{ provider: "codex", status: "ready", modes, models: [{ id: root.model }] }] }),
+      waitForReady: async () => ({ entries: [{ provider: "codex", status: "ready", modes, models: catalog.models }] }),
       listControls: async () => ({ provider: "codex", options: root.options, controls: [] }),
     },
     workspaces: {
@@ -119,13 +124,14 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
         try {
           assert.equal(store.isRootLockHeld(), false);
           const cwd = workspaces.get(workspaceId)!.workspaceDirectory;
+          const [provider, model] = input.config!.provider!.split("/");
           const request = { workspaceId, metadata: input.metadata, parentAgentId: root.id, config: {
-            cwd, provider: root.provider, model: root.model,
+            cwd, provider, model,
             modeId: input.config?.modeId, providerOptions: input.config?.options,
           } };
           await runtime.authorizeCreateBefore(paseo, request);
           await assert.rejects(runtime.authorizeCreateBefore(paseo, request));
-          const opening = { workspaceId, agentId: input.agentId!, provider: root.provider, cwd,
+          const opening = { workspaceId, agentId: input.agentId!, provider, cwd,
             labels: input.labels!, metadata: input.metadata!, purpose: "interactive" as const, reason: "create" as const,
             background: false, parentAgentId: root.id,
             capabilities: { tools: true, disabledTools: [], workspaceManage: true, appendSystemPrompt: true, mcpServers: true } };
@@ -133,9 +139,10 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
           assert.ok(auth.authorized);
           assert.ok(await auth.recordTools?.());
           assert.equal(await auth.recordTools?.(), false);
-          rows.set(opening.agentId, { ...root, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id, title: input.title,
+          rows.set(opening.agentId, { ...root, provider, model, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id, title: input.title,
             status: workspaceId === scope.workspaceId ? "running" : "idle",
             labels: input.labels, metadata: input.metadata });
+          afterCreate(request);
           return ref(opening.agentId);
         } catch (error) {
           failures.push(error);
@@ -161,7 +168,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   }, rows.get(claim.agentId)!));
   return {
     state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo, workspaces, catalog, setTitle, setMetadata,
-    get runtime() { return runtime; },
+    workerMessages, afterCreate, get runtime() { return runtime; },
     async restart() {
       await runtime.dispose();
       store = new SwarmStore(options);
@@ -1712,7 +1719,90 @@ test("an enqueue-only plan and scale-only plan preserve target CAS and operation
   assert.equal(f.state().board.tasks[1].dropped, true);
 });
 
-test("only a matching approval refreshes the generation after an ordinary plan hits configuration drift", async t => {
+test("plan explains changed settings, preserves the wait across restart and resumes on approval", async t => {
+  const f = await fixture(t);
+  const plan = async (operationId: string, count: number) => {
+    const response = await createSwarmPlanTool(f.runtime).execute({ operationId, pool: pool(count) }, {
+      agent: { ...f.root, title: null, parentAgentId: null, background: false, metadata: {} },
+      paseo: f.paseo, notifications, signal: new AbortController().signal,
+    });
+    assert.ok(response.text && !response.isError);
+    const receipt = response.structuredContent;
+    assert.deepEqual(JSON.parse(response.text.split("\n\n")[1]), receipt);
+    assert.ok(receipt && typeof receipt === "object" && "approvalRequired" in receipt);
+    if ("hint" in receipt && typeof receipt.hint === "string") assert.ok(response.text.split("\n")[0].includes(receipt.hint));
+    return receipt;
+  };
+  await f.plan({ operationId: "enqueue", tasks: [task("review")], pool: [] });
+  addFrontendModel(f.settings);
+  const waiting = await plan("scale", 1);
+  assert.equal(waiting.approvalRequired, true);
+  assert.ok("hint" in waiting && typeof waiting.hint === "string");
+  assert.match(waiting.hint, /后端开发.*设置.*\/team dashboard.*成员.*批准授权.*核对.*通过.*继续.*无需重试/);
+  const job = f.state().workerDispatchJobs![0];
+  assert.equal(job.errorCode, "SETTINGS_CHANGED");
+  assert.equal(job.phase, "awaiting_authorization");
+  await f.restart();
+  const read = success(await f.board({ action: "read" }));
+  assert.partialDeepStrictEqual(read, {
+    hint: waiting.hint,
+    pendingAuthorizations: [{ workerId: job.workerId, roleId, reason: "SETTINGS_CHANGED" }],
+  });
+  const snapshot = await f.runtime.changes(f.paseo, {
+    workspaceId: scope.workspaceId, rootCommanderId: f.root.id, runId: job.runId, generation: job.generation,
+    afterSeq: 0, dashboardVersion: 1, poolProjectionVersion: 1,
+  });
+  assert.partialDeepStrictEqual(snapshot?.dashboard?.workerSummaries, [
+    { workerId: job.workerId, state: "provisioning", pauseReason: "SETTINGS_CHANGED" },
+  ]);
+  assert.partialDeepStrictEqual(await plan("scale", 1), { replayed: true, hint: waiting.hint });
+  assert.equal(f.rows.size, 1);
+  success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", authorizationId: job.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+  }));
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  assert.equal((await f.pull()).taskId, "review");
+  const next = await plan("more", 2);
+  assert.equal(next.approvalRequired, false);
+  assert.ok(!Object.hasOwn(next, "hint"));
+  assert.equal(f.rows.size, 3);
+  assert.ok(!("pendingAuthorizations" in success(await f.board({ action: "read" }))));
+});
+
+test("only the commander sees outstanding approvals and shrinking clears the settings wait", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1) });
+  addFrontendModel(f.settings);
+  const plan = await f.plan({ operationId: "increase", pool: pool(2) });
+  const tool = createSwarmBoardTool(f.runtime);
+  async function read(row: typeof f.root & SwarmCaller) {
+    const response = await tool.execute({ action: "read" }, {
+      agent: { ...row, title: null, parentAgentId: row.parentAgentId ?? null, background: false, metadata: {} },
+      paseo: f.paseo, notifications, signal: new AbortController().signal,
+    });
+    assert.ok(!response.isError && response.text);
+    const [summary, body] = response.text.split("\n\n");
+    const receipt = JSON.parse(body);
+    if (receipt.pendingAuthorizations) {
+      assert.equal(receipt.hint, plan.hint);
+      assert.ok(summary.includes(receipt.hint));
+    } else {
+      assert.ok(!("hint" in receipt));
+      assert.doesNotMatch(summary, /批准授权/);
+    }
+    return receipt;
+  }
+  assert.deepEqual((await read(f.root)).pendingAuthorizations, [
+    { workerId: f.worker(1).workerId, roleId, reason: "SETTINGS_CHANGED" },
+  ]);
+  assert.ok(!("pendingAuthorizations" in await read(f.agent())));
+  await f.plan({ operationId: "shrink", pool: pool(1) });
+  assert.equal(f.state().workerDispatchJobs?.[1].errorCode, "CANCELLED");
+  assert.ok(!("pendingAuthorizations" in await read(f.root)));
+});
+
+test("approval after reload uses the latest preset and model exactly once", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });
   const original = f.state().configGeneration;
@@ -1727,22 +1817,199 @@ test("only a matching approval refreshes the generation after an ordinary plan h
   const backend = preset.members.find(member => member.roleId === roleId)!;
   f.catalog.models.push({ id: "other", label: "Other", isDefault: false, thinkingOptions: [] });
   backend.model = "other";
-  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).code, "INVALID_TRANSITION");
-  backend.model = job.model;
   preset.id = "other-preset";
   f.settings.defaultPresetId = preset.id;
-  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).code, "INVALID_TRANSITION");
+  await f.restart();
+  success(await f.board({ action: "read" }));
   assert.equal(f.state().configGeneration, original);
   assert.equal(f.state().workerDispatchJobs![0].phase, "awaiting_authorization");
-  preset.id = job.presetId;
-  f.settings.defaultPresetId = job.presetId;
   const dirty = t.mock.method(f.runtime["scheduler"](f.paseo, scope.serverId), "markDirty");
   assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).mode, "applied");
   assert.equal(f.state().configGeneration, stableGeneration(f.settings));
   assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs![0], {
+    workerId: job.workerId, presetId: preset.id, model: "other", provider: backend.provider,
+  });
+  assert.equal(f.worker().model, "other");
+  assert.equal(f.agent().model, "other");
+  assert.equal((await f.pull()).taskId, "review");
   assert.ok(dirty.mock.calls.some(call => call.arguments[0] === rootKey));
   assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).replayed, true);
   assert.equal(f.rows.size, 2);
+});
+
+test("approval after a host refusal keeps the provisioned worktree and rechecks the new model", async t => {
+  const f = await worktreeFixture(t);
+  const ref = f.paseo.workspaces.ref.bind(f.paseo.workspaces);
+  const intents = new Map<string, string>();
+  t.mock.method(f.paseo.workspaces, "ref", (id: string) => ({
+    ...ref(id), agents: { create: async (input: Create) => {
+      const intent = JSON.stringify(input.config);
+      const previous = intents.get(input.idempotencyKey!);
+      if (previous && previous !== intent) throw { code: "INVALID_ARGUMENT" };
+      intents.set(input.idempotencyKey!, intent);
+      if (intents.size === 1) throw { code: "MODE_REAPPROVAL_REQUIRED" };
+      return ref(id).agents.create(input);
+    } },
+  }));
+  await f.plan({ operationId: "wait", pool: pool(1), tasks: [
+    { ...task("tree"), isolation: "worktree", baseBranch: "HEAD" },
+  ] });
+  const before = f.state().workerDispatchJobs![0];
+  assert.equal(before.phase, "awaiting_authorization");
+  assert.ok(before.checkoutDigest && before.configDigest && before.provisioningDigest);
+  f.catalog.models.push({ id: "other", label: "Other", isDefault: false, thinkingOptions: [] });
+  f.settings.presets[0].members.find(item => item.roleId === roleId)!.model = "other";
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", authorizationId: before.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+  }));
+  const after = f.state().workerDispatchJobs![0];
+  assert.equal(after.phase, "queued", JSON.stringify([after.phase, after.errorCode]));
+  assert.equal(after.targetWorkspaceId, before.targetWorkspaceId);
+  assert.equal(after.checkoutDigest, before.checkoutDigest);
+  assert.notEqual(after.configDigest, before.configDigest);
+  assert.equal(intents.size, 2);
+  assert.equal(f.agent().model, "other");
+  assert.equal(f.create.mock.callCount(), 1);
+});
+
+for (const action of ["approve_authorization", "reject_authorization", "shrink", "complete", "timeout"] as const) {
+  test("authorization after opening but before welcome: " + action, async t => {
+    const f = await fixture(t);
+    const dispatcher = f.runtime["dispatcher"](f.paseo, scope.serverId);
+    f.afterCreate.mock.mockImplementationOnce(() => {
+      if (action === "timeout") {
+        Object.assign(dispatcher["leases"], { probe: 20 });
+        t.mock.method(dispatcher["deps"].workers!, "resolveContext", () => new Promise(() => {}), { times: 1 });
+      } else {
+        f.settings.swarmMode.idleRetireMs = 60_000;
+      }
+    });
+    const plan = { operationId: "wait", pool: pool(1), tasks: [task("review")] };
+    await f.plan(plan);
+    const job = f.state().workerDispatchJobs![0];
+    const old = f.agent();
+    assert.ok(job.createNonce && job.openedWithSwarmTools && old);
+    assert.equal(job.phase, "awaiting_authorization");
+    assert.equal(job.errorCode, action === "timeout" ? "MODE_CEILING_UNVERIFIED" : "SETTINGS_CHANGED");
+    assert.deepEqual(f.workerMessages, []);
+    await f.restart();
+    success(await f.board({ action: "read" }));
+    if (action === "complete") {
+      success(await f.board({ action: "complete_run", operationId: action, expectedVersion: f.state().board.revision }));
+      assert.equal(f.state().board.status, "completed");
+    } else if (action === "shrink") {
+      await f.plan({ operationId: action, pool: pool(0), expectedVersion: f.state().workerPool!.poolVersion });
+    } else {
+      const input = { ...scope, decision: action === "timeout" ? "approve_authorization" as const : action,
+        operationId: action, expectedVersion: f.state().workerPool!.poolVersion, authorizationId: job.workerId };
+      success(await f.runtime.decideSwarmPool(f.paseo, f.root, input));
+      assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, input)).replayed, true);
+    }
+    const next = f.state().workerDispatchJobs![0];
+    const lease = f.state().workerPool!.leases[0];
+    assert.equal(lease.status, "released");
+    assert.equal(resolveSwarmWorkerBinding(f.state(), old.id, f.rows, 2), undefined);
+    await assert.rejects(f.runtime.authorizeCreateBefore(f.paseo, f.afterCreate.mock.calls[0].arguments[0]));
+    if (action === "approve_authorization" || action === "timeout") {
+      assert.equal(next.phase, "queued");
+      assert.equal(next.workerEpoch, job.workerEpoch + 1);
+      assert.notEqual(next.agentIdempotencyKey, job.agentIdempotencyKey);
+      assert.notEqual(next.initialMessageId, job.initialMessageId);
+      assert.notEqual(next.createNonce, job.createNonce);
+      assert.notEqual(next.preallocatedAgentId, old.id);
+      assert.equal(f.worker().agentId, next.preallocatedAgentId);
+      assert.equal(lease.agentId, next.preallocatedAgentId);
+      assert.deepEqual(f.workerMessages, [{ agentId: next.preallocatedAgentId, messageId: next.initialMessageId }]);
+      assert.equal((await f.board({ action: "claim_next", expectedVersion: f.worker().workerVersion,
+        operationId: "obsolete" }, old)).ok, false);
+      assert.equal((await f.plan(plan)).authoritativeCapacity?.totalRunning, 1);
+      assert.equal((await f.pull()).agentId, next.preallocatedAgentId);
+    } else {
+      assert.equal(next.phase, "failed");
+      assert.equal(f.worker().state, "retired");
+      assert.deepEqual(f.workerMessages, []);
+      if (action !== "complete") {
+        assert.partialDeepStrictEqual((await f.plan(plan)).authoritativeCapacity, { totalRunning: 0, totalReserved: 0 });
+      }
+    }
+  });
+}
+
+test("approval after an uncertain workspace receipt handles both opening and legacy unknown workers", async t => {
+  const f = await worktreeFixture(t);
+  f.paseo.workspaces.create = async input => {
+    await f.create(input);
+    throw new Error("response lost");
+  };
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [{ ...task("tree"), isolation: "worktree" }] });
+  assert.equal(f.worker().state, "unknown");
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  const job = f.state().workerDispatchJobs![0];
+  assert.equal(job.phase, "awaiting_authorization");
+  assert.equal(f.worker().state, "opening");
+  controls.mock.restore();
+  // Older snapshots left the worker in unknown even after confirming the workspace.
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => ({
+    workerPool: { ...state.workerPool!, workers: [{ ...f.worker(), state: "unknown" }] },
+  })));
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", authorizationId: job.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+  }));
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  assert.equal(f.worker().workspaceId, "tree");
+  assert.equal(f.create.mock.callCount(), 1);
+});
+
+test("an on-demand role can be approved while a removed role can only be rejected", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [], tasks: [task("check")] });
+  addFrontendModel(f.settings);
+  await f.plan({ operationId: "wait", pool: [...pool(1), { roleId: "reviewer", count: 1 }] });
+  const preset = f.settings.presets[0];
+  assert.equal(preset.members.find(item => item.roleId === "reviewer")!.enabled, false);
+  preset.members = preset.members.filter(item => item.roleId !== roleId);
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  const decide = (role: string, decision: "approve_authorization" | "reject_authorization") =>
+    f.runtime.decideSwarmPool(f.paseo, f.root, {
+      ...scope, decision, operationId: role + decision, expectedVersion: f.state().workerPool!.poolVersion,
+      authorizationId: f.state().workerDispatchJobs!.find(job => job.roleId === role)!.workerId,
+    });
+  const before = f.state().workerPool!.poolVersion;
+  assert.partialDeepStrictEqual(await decide(roleId, "approve_authorization"), {
+    ok: false, mode: "rejected", code: "ROLE_REMOVED",
+  });
+  assert.equal(f.state().workerPool!.poolVersion, before);
+  assert.equal(f.rows.size, 1);
+  success(await decide(roleId, "reject_authorization"));
+  success(await decide("reviewer", "approve_authorization"));
+  assert.equal(f.state().workerDispatchJobs!.find(job => job.roleId === "reviewer")!.phase, "queued");
+  assert.equal(f.rows.size, 2);
+});
+
+test("approval keeps a missing configured model separate from a removed role", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [], tasks: [task("check")] });
+  addFrontendModel(f.settings);
+  await f.plan({ operationId: "wait", pool: pool(1) });
+  f.settings.presets[0].members.find(item => item.roleId === roleId)!.model = "missing-model";
+  const result = await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+    authorizationId: f.worker().workerId,
+  });
+  assert.equal(result.code, "UNRESOLVED_MODEL");
+  assert.match(result.message!, /backend.*missing-model.*刷新.*更换/);
+  assert.equal(f.state().workerDispatchJobs![0].phase, "awaiting_authorization");
+  assert.equal(f.rows.size, 1);
 });
 
 test("manager scaling refreshes the generation atomically with a fresh resize under the same pool policy", async t => {
@@ -1770,23 +2037,130 @@ test("manager scaling refreshes the generation atomically with a fresh resize un
   assert.equal(f.state().configGeneration, approved);
 });
 
-test("a missing launch ceiling preserves scale intent and needs a trusted decision before retry", async t => {
+test("restart recovers a staged sibling without creating the worker waiting for approval", async t => {
+  const f = await fixture(t);
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  await f.plan({ operationId: "wait", pool: pool(1) });
+  controls.mock.restore();
+  // Interrupt the new batch after the scheduler has persisted the second worker.
+  t.mock.method(f.runtime["dispatcher"](f.paseo, scope.serverId), "dispatchWorkers", async () => []);
+  await f.plan({ operationId: "grow", pool: pool(2) });
+  const [waiting, staged] = f.state().workerDispatchJobs!;
+  assert.equal(waiting.phase, "awaiting_authorization");
+  assert.equal(staged.phase, "staged");
+  await f.restart();
+  const ref = f.paseo.workspaces.ref.bind(f.paseo.workspaces);
+  const create = t.mock.fn(ref(scope.workspaceId).agents.create);
+  t.mock.method(f.paseo.workspaces, "ref", (id: string) => ({ ...ref(id), agents: { create } }));
+  success(await f.board({ action: "read" }));
+  await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+  assert.deepEqual(f.state().workerDispatchJobs![0], waiting);
+  assert.equal(f.state().workerDispatchJobs![1].phase, "queued");
+  assert.deepEqual(create.mock.calls.map(call => call.arguments[0].agentId), [staged.preallocatedAgentId]);
+  success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", authorizationId: waiting.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+  }));
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  assert.deepEqual(create.mock.calls.map(call => call.arguments[0].agentId),
+    [staged.preallocatedAgentId, f.worker().agentId]);
+});
+
+test("a missing launch ceiling preserves scale intent and approval adopts the current pool policy", async t => {
   const f = await fixture(t);
   const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("not available"); });
   const result = await f.plan({ operationId: "needs-approval", tasks: [task("a")], pool: pool(1) });
   assert.deepEqual(result.dispatches, []);
   assert.ok("approvalRequired" in result && result.approvalRequired);
+  assert.match(result.hint!, /后端开发.*权限.*批准授权.*核对.*通过.*继续.*无需重试/);
+  assert.doesNotMatch(result.hint!, /设置变过|MODE_CEILING_UNVERIFIED|SETTINGS_CHANGED/);
   const job = f.state().workerDispatchJobs![0];
   assert.equal(job.phase, "awaiting_authorization");
+  assert.equal(job.errorCode, "MODE_CEILING_UNVERIFIED");
+  await f.restart();
+  assert.partialDeepStrictEqual(success(await f.board({ action: "read" })), {
+    pendingAuthorizations: [{ workerId: job.workerId, roleId, reason: "MODE_CEILING_UNVERIFIED" }],
+  });
   assert.equal(f.rows.size, 1);
   const decision = { ...scope, decision: "approve_authorization" as const, authorizationId: job.workerId,
     operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion };
   assert.equal((await f.runtime.decideSwarmPool(f.paseo, undefined, decision)).mode, "rejected");
   controls.mock.restore();
+  f.settings.swarmMode.crossProviderPolicy = "same-provider";
+  const policy = computeSwarmPoolPolicyGeneration(f.settings.swarmMode);
+  assert.notEqual(f.state().poolPolicyGeneration, policy);
   assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).mode, "applied");
+  assert.equal(f.state().poolPolicyGeneration, policy);
   assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
   assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).replayed, true);
   assert.equal(f.rows.size, 2);
+  assert.equal((await f.pull()).taskId, "a");
+});
+
+test("a pool policy change after approval reports changed settings and requires another decision", async t => {
+  const f = await fixture(t);
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  await f.plan({ operationId: "wait", pool: pool(1) });
+  controls.mock.restore();
+  const dispatcher = f.runtime["dispatcher"](f.paseo, scope.serverId);
+  const dispatch = dispatcher.dispatchWorker.bind(dispatcher);
+  t.mock.method(dispatcher, "dispatchWorker", (...args: Parameters<typeof dispatch>) => {
+    f.settings.swarmMode.idleRetireMs = 60_000;
+    return dispatch(...args);
+  });
+  const workerId = f.worker().workerId;
+  const decision = await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "approve_authorization", authorizationId: workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion,
+  });
+  assert.partialDeepStrictEqual(decision, { ok: true, mode: "applied", code: "SETTINGS_CHANGED" });
+  const read = success(await f.board({ action: "read" }));
+  assert.partialDeepStrictEqual(read, { pendingAuthorizations: [{ workerId, roleId, reason: "SETTINGS_CHANGED" }] });
+  assert.ok("hint" in read && read.hint);
+  assert.match(read.hint, /已批准.*设置又有变更/);
+  assert.equal(f.rows.size, 1);
+});
+
+test("approval rechecks live permissions and reports a persistent wait on replay and read", async t => {
+  const f = await fixture(t);
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  const plan = { operationId: "wait", pool: pool(1) };
+  await f.plan(plan);
+  const decision = { ...scope, decision: "approve_authorization" as const, authorizationId: f.worker().workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion };
+  for (const replayed of [false, true]) {
+    assert.partialDeepStrictEqual(await f.runtime.decideSwarmPool(f.paseo, f.root, decision), {
+      ok: true, mode: "applied", code: "MODE_CEILING_UNVERIFIED", replayed,
+    });
+    const read = success(await f.board({ action: "read" }));
+    assert.ok("hint" in read && read.hint);
+    assert.match(read.hint, /已批准.*仍.*权限/);
+    assert.equal((await f.plan(plan)).hint, read.hint);
+    assert.equal(f.rows.size, 1);
+    if (!replayed) await f.restart();
+  }
+  controls.mock.restore();
+  success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...decision, operationId: "retry", expectedVersion: f.state().workerPool!.poolVersion,
+  }));
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+});
+
+test("an older authorization receipt still supports rejection and scale-down after reload", async t => {
+  const f = await fixture(t);
+  t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("offline"); });
+  await f.plan({ operationId: "wait", pool: pool(2) });
+  assert.deepEqual(f.state().workerDispatchJobs?.map(job => job.errorCode), Array(2).fill("MODE_CEILING_UNVERIFIED"));
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  success(await f.runtime.decideSwarmPool(f.paseo, f.root, {
+    ...scope, decision: "reject_authorization", authorizationId: f.worker().workerId, operationId: "reject",
+    expectedVersion: f.state().workerPool!.poolVersion,
+  }));
+  const scaled = await f.plan({ operationId: "zero", pool: pool(0) });
+  assert.deepEqual(f.state().workerDispatchJobs?.map(job => job.errorCode), ["AUTHORIZATION_REJECTED", "CANCELLED"]);
+  assert.ok(f.state().workerPool!.leases.every(lease => lease.status === "released"));
+  assert.ok("approvalRequired" in scaled && !scaled.approvalRequired && !scaled.hint);
 });
 
 test("reopening a dropped task with an omitted taskId allocates once across retries and restarts", async t => {

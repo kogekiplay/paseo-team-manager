@@ -57,11 +57,15 @@ function swarmResponse(summary: string, result: object, dispatches: readonly Swa
   if (!safePayload || typeof safePayload !== "object" || Array.isArray(safePayload) || !Object.keys(safePayload).length) {
     throw new Error("Invalid Swarm JSON payload");
   }
-  return { text: singleLine + "\n\n" + json, structuredContent: safePayload };
+  const approval = ("approvalRequired" in safePayload && safePayload.approvalRequired === true) ||
+    ("pendingAuthorizations" in safePayload && Array.isArray(safePayload.pendingAuthorizations) && safePayload.pendingAuthorizations.length);
+  const hint = approval && "hint" in safePayload && typeof safePayload.hint === "string"
+    ? " · " + safePayload.hint.replace(/[\r\n\u2028\u2029]+/g, " ") : "";
+  return { text: singleLine + hint + "\n\n" + json, structuredContent: safePayload };
 }
 
 type Recovery = readonly [NonNullable<SwarmFailure["retry"]>, string];
-type DispatchFailureCode = "BASE_BRANCH_NOT_FOUND" | "UNKNOWN_BRANCH" | "BRANCH_ALREADY_CHECKED_OUT" |
+type DispatchFailureCode = "SETTINGS_CHANGED" | "ROLE_REMOVED" | "BASE_BRANCH_NOT_FOUND" | "UNKNOWN_BRANCH" | "BRANCH_ALREADY_CHECKED_OUT" |
   "MISSING_CHECKOUT_TARGET" | "DIRECTORY_NOT_FOUND" | "SOURCE_REQUIRED" | "TURN_START_FAILED";
 const recovery: Record<string, Recovery> = {
   INVALID_INPUT: ["no", "请按 issues 中的字段和原因修改参数。"],
@@ -115,6 +119,8 @@ const recovery: Record<string, Recovery> = {
   DIRECTORY_NOT_FOUND: ["no", "请核对工作区目录是否存在。"],
   SOURCE_REQUIRED: ["no", "请指定工作树来源。"],
   TURN_START_FAILED: ["read", "成员启动失败，请 read 核对任务和认领状态后再安排处理。"],
+  SETTINGS_CHANGED: ["no", "设置已变更，请用户在 /team dashboard 的成员页核对并批准授权。"],
+  ROLE_REMOVED: ["no", "当前方案已移除该角色，请用户在 /team dashboard 的成员页拒绝授权。"],
   UNRESOLVED_MODEL: ["no", "请核对角色配置，在可用厂商目录中选择已启用的模型。"],
   PROVIDER_SCOPE: ["no", "请将任务角色的厂商调整到当前运行允许的范围。"],
   PROVIDER_UNAVAILABLE: ["no", "请先检查并启用角色使用的厂商。"],

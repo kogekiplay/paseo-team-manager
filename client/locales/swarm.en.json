@@ -422,7 +422,8 @@
         "user_canceled": "Its last turn was interrupted by the user.",
         "closed": "Its session is closed and can't be reached.",
         "circuit_breaker": "Notifications are on hold and will retry automatically.",
-        "awaiting_authorization": "Waiting for authorization.",
+        "awaiting_authorization": "We couldn't verify this worker's permissions. Approve to check again and continue if the check passes.",
+        "settings_changed": "Settings changed after this run started. Approve to check permissions and create this worker with the current settings if the check passes.",
         "unknown": "It can't continue right now, for an unknown reason."
       },
       "nextStep": {
@@ -627,6 +628,10 @@
       "approvedToast": "Approved. The task is now in the pool.",
       "rejectedToast": "Proposal rejected.",
       "authorizationTitle": "Authorization Request",
+      "permissionStillUnverified": "You approved this worker, but we still couldn't verify its permissions. Check the permissions, then select Allow again.",
+      "settingsChangedAgain": "Settings changed again after approval. Review the current settings, then select Allow again.",
+      "roleRemoved": "This role is no longer in the current preset. Select Deny.",
+      "missingModel": "This role's model is unavailable. Refresh the model list or choose another model.",
       "authorizationApprovedToast": "Authorization granted.",
       "authorizationRejectedToast": "Authorization denied."
     },

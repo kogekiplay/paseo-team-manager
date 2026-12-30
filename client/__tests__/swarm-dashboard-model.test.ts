@@ -2413,6 +2413,7 @@ describe("v0.22.0 W4B: worker pool projection model", () => {
     for (const pauseReason of [
       "circuit_breaker",
       "MODE_CEILING_UNVERIFIED",
+      "SETTINGS_CHANGED",
       "BRAND_NEW_CODE",
     ]) {
       assert.deepEqual(countWorkers("working", pauseReason), [1, 0, 0]);

@@ -33,8 +33,8 @@ import {
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
 import { stageSwarmParentAlert, type SwarmDoorbellPatch } from "./swarm-doorbell.ts";
 import {
-  executeSwarmWorkerDispatch, matchesSwarmDispatchGeneration, swarmWorkerDispatchResult, SwarmWorkerDispatchJobSchema,
-  validWorkerCreate, validWorkerOpen,
+  executeSwarmWorkerDispatch, matchesSwarmDispatchGeneration, needsSwarmWorkerRecovery, swarmWorkerDispatchResult,
+  SwarmWorkerDispatchJobSchema, validWorkerCreate, validWorkerOpen,
   type SwarmWorkerDispatchJob, type SwarmWorkerDispatchPort, type SwarmWorkerDispatchResult, type SwarmWorkerOpenRequest,
 } from "./swarm-worker-dispatch.ts";
 
@@ -723,6 +723,8 @@ export class SwarmDispatchCoordinator {
     const parsed = SwarmWorkerDispatchJobSchema.safeParse(expected);
     if (!parsed.success) return Promise.reject(new DispatchFailure("INVALID_DISPATCH"));
     const job = parsed.data;
+    // A stale batch must not share a promise with a concurrent approved launch under the same key.
+    if (job.phase === "awaiting_authorization") return Promise.resolve(swarmWorkerDispatchResult(job));
     const key = job.agentIdempotencyKey;
     const prior = this.activeWorkers.get(key);
     if (prior) return prior.promise;
@@ -815,7 +817,7 @@ export class SwarmDispatchCoordinator {
   async recoverWorkers(state: SwarmRootRuntimeState, signal?: AbortSignal) {
     if (!state.board.poolProtocol || state.corrupted || !state.reconciled) return [];
     const projection = this.deps.workers?.getState(state.serverId, state.rootCommanderId);
-    const jobs = projection?.workerDispatchJobs.filter(job => job.phase !== "queued" && job.phase !== "failed" &&
+    const jobs = projection?.workerDispatchJobs.filter(job => needsSwarmWorkerRecovery(job) &&
       job.runId === state.board.runId && job.generation === state.runGeneration) ?? [];
     const probes = jobs.filter(job => job.inFlightMessageId || job.phase === "outcome_unknown" ||
       job.phase === "creating" || job.phase === "provisioning");

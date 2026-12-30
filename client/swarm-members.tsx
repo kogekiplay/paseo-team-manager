@@ -104,7 +104,7 @@ export interface SwarmMembersViewProps {
   } | null;
   /** How the last pool change went. */
   readonly poolActionNotice?: {
-    readonly kind: "applied" | "proposed" | "rejected" | "failed";
+    readonly kind: "applied" | "proposed" | "pending" | "rejected" | "failed";
     readonly text: string;
   } | null;
   readonly theme: PluginTheme;
@@ -1030,12 +1030,13 @@ function WorkerAuthorization({
   styles,
   t,
 }: WorkerAuthorizationProps) {
-  const { workerId, display, state, pauseReason } = worker;
+  const { workerId, display, state } = worker;
+  const reason = resolveSwarmWorkerPauseReason(worker);
   // A worker is already `opening` when the host refuses to create its session.
   if (
     !controls ||
     (state !== "provisioning" && state !== "opening") ||
-    pauseReason !== "MODE_CEILING_UNVERIFIED"
+    (reason !== "awaiting_authorization" && reason !== "settings_changed")
   ) {
     return null;
   }
@@ -2116,6 +2117,7 @@ function getNoticeColor(
     case "applied":
       return colors.statusSuccess;
     case "proposed":
+    case "pending":
       return colors.statusWarning;
     case "rejected":
     case "failed":

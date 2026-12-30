@@ -4812,6 +4812,26 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     ]);
   });
 
+  it("keeps approval feedback visible when a recheck still needs attention", async () => {
+    const ui = await openPoolDashboard({
+      tab: "members",
+      board: makePool({ workerSummaries: [makeWaitingPoolWorker("7")] }),
+    });
+    for (const [code, expected] of [
+      ["MODE_CEILING_UNVERIFIED", "permissionStillUnverified"],
+      ["SETTINGS_CHANGED", "settingsChangedAgain"],
+      ["ROLE_REMOVED", "roleRemoved"],
+      ["UNRESOLVED_MODEL", "missingModel"],
+    ] as const) {
+      const applied = code === "MODE_CEILING_UNVERIFIED" || code === "SETTINGS_CHANGED";
+      ui.server.decide = async () => ({ ok: applied, mode: applied ? "applied" : "rejected", code });
+      await ui.press("swarm-pool-worker-approve-worker-7");
+      assert.equal(ui.text("swarm-pool-notice"), "pool.approval." + expected);
+      assert.deepEqual(dashHarness.toastCalls, []);
+      assert.ok(!ui.get("swarm-pool-worker-reject-worker-7").props.disabled);
+    }
+  });
+
   it("sends one decision for a double press, and says on Members alone why it was refused", async () => {
     const ui = await openPoolDashboard({
       tab: "members",

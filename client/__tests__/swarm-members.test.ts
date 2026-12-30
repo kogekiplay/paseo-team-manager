@@ -2132,8 +2132,14 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
       [
         "opening",
         "MODE_CEILING_UNVERIFIED",
-        "Waiting for authorization.",
-        "等待授权。",
+        "We couldn't verify this worker's permissions. Approve to check again and continue if the check passes.",
+        "暂时无法核对这名成员的权限。批准后会再核对一次，通过就继续。",
+      ],
+      [
+        "provisioning",
+        "SETTINGS_CHANGED",
+        "Settings changed after this run started. Approve to check permissions and create this worker with the current settings if the check passes.",
+        "本次运行开始后，设置有过变更。批准后会按当前设置核对权限，通过后创建成员。",
       ],
       [
         "paused",
@@ -2323,6 +2329,29 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
         findByTestId(mounted.tree, "swarm-pool-worker-authorization-w-idle"),
         null,
       );
+    }
+  });
+
+  it("offers both decisions after a settings change, including on a restored opening worker", () => {
+    for (const state of ["provisioning", "opening"] as const) {
+      const decisions: unknown[] = [];
+      const mounted = mountMembersView({
+        ...poolView,
+        pool: makePool({
+          workerSummaries: [
+            makeWaitingWorker("w-settings", { state, agentId: null, pauseReason: "SETTINGS_CHANGED" }),
+          ],
+        }),
+        onDecideAuthorization: (...decision) => {
+          decisions.push(decision);
+        },
+      }, "zh-CN");
+      press(mounted, "swarm-pool-worker-approve-w-settings");
+      press(mounted, "swarm-pool-worker-reject-w-settings");
+      assert.deepEqual(decisions, [
+        ["w-settings", "approve_authorization"],
+        ["w-settings", "reject_authorization"],
+      ]);
     }
   });
 

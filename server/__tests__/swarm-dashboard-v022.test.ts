@@ -105,6 +105,7 @@ test("worker summaries hide reserved IDs until host creation and preserve worker
     [pending, job, null],
     [pending, { ...job, phase: "provisioning", targetWorkspaceId: null, branchName: "tree", configDigest: "a".repeat(64) }, null],
     [pending, { ...job, phase: "awaiting_authorization", errorCode: "MODE_CEILING_UNVERIFIED" }, null],
+    [pending, { ...job, phase: "awaiting_authorization", errorCode: "SETTINGS_CHANGED" }, null],
     [failed, refusal, null],
     [failed, { ...refusal, errorCode: "CANCELLED" }, null],
     [failed, created, job.preallocatedAgentId],

@@ -332,7 +332,8 @@ for (const change of [{ peerWake: false }, { presetId: "other" }, { teamSyncFing
     Object.assign(f.context, swarmDispatchGenerations(input, input), { presetId: input.presetId });
     const result = await f.coordinator().dispatchWorker(f.stage());
     assert.equal(result.state, "awaiting_authorization");
-    assert.equal(result.errorCode, "MODE_CEILING_UNVERIFIED");
+    assert.equal(result.errorCode, "SETTINGS_CHANGED");
+    assert.equal(f.state().workerDispatchJobs[0].errorCode, "SETTINGS_CHANGED");
     assert.equal(f.state().workerPool.leases[0].status, "active");
     assert.equal(f.workspaceRequests.length + f.requests.length + f.sends.length, 0);
   });
@@ -358,9 +359,12 @@ test("same-draft batch shares in-flight probes and preserves scale intent across
   assert.equal(f.state().workerPool.leases.every(row => row.status === "active"), true);
   assert.equal(f.requests.length, 0);
   f.faults.onControls = async () => {};
+  const waiting = f.state();
   await service.recover(f.root);
-  assert.deepEqual(f.state().workerDispatchJobs.map(job => job.phase), Array(3).fill("queued"));
-  assert.equal(new Set(f.sends).size, 3);
+  assert.deepEqual(await service.dispatchWorkers(waiting.workerDispatchJobs), results);
+  assert.equal(f.state(), waiting);
+  assert.equal(f.controls.length, 2);
+  assert.equal(f.requests.length + f.sends.length, 0);
 });
 
 for (const reason of ["MODE_CEILING_EXCEEDED", "LEAD_CEILING_EXCEEDED", "TOOL_DISABLED", "WORKSPACE_CREATE_UNAUTHORIZED"]) {
@@ -396,6 +400,9 @@ for (const crossProviderPolicy of ["verified", "approved-profiles"] as const) {
       f.context.approvedProfiles = [modeCapabilityProfile({
         provider: "other", model, modeId: "plan", isUnattended: false, security,
       })!];
+      assert.deepEqual(await service.recoverWorkers(f.root), []);
+      assert.equal(f.current().phase, "awaiting_authorization");
+      f.stage("new-worker", "lead");
     }
     const [result] = await service.recoverWorkers(f.root);
     assert.equal(result.state, "queued", JSON.stringify(result));

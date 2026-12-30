@@ -1436,6 +1436,7 @@ export type SwarmWorkerPauseReason =
   | SwarmWorkerStopReason
   | "circuit_breaker"
   | "awaiting_authorization"
+  | "settings_changed"
   | "unknown";
 
 /** Turns the server's pause code into one the UI has words for. Null without a pause. */
@@ -1453,6 +1454,8 @@ export function resolveSwarmWorkerPauseReason({
       return pauseReason;
     case "MODE_CEILING_UNVERIFIED":
       return "awaiting_authorization";
+    case "SETTINGS_CHANGED":
+      return "settings_changed";
     default:
       return "unknown";
   }

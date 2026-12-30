@@ -151,7 +151,7 @@ test("completion and newRun release an opening worker awaiting authorization onl
     const job = { ...pending.workerDispatchJobs[0], workerVersion: 2 };
     const creating = success(await f.store.saveState(f.initial, {
       board: pending.board, workerPool: { ...pending.workerPool, workers: [worker] },
-      workerDispatchJobs: [{ ...job, ...creation }],
+      workerDispatchJobs: [{ ...job, ...creation, phase: "creating" }],
     }));
     const finish = () => action === "complete" ? f.store.completeRun("local", "root")
       : f.store.getOrCreateRun("local", "root", "next", { newRun: true });

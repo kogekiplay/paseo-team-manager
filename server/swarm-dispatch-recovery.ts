@@ -294,7 +294,7 @@ export function swarmCreationRefusal(error: unknown): string | undefined {
   if (failure.outcomeUnknown || typeof failure.code !== "string") return;
   const code = failure.code.toUpperCase();
   if (["PERMISSION_DENIED", "INVALID_ARGUMENT", "PROVIDER_UNAVAILABLE", "MODE_CEILING_EXCEEDED",
-    "MODE_CEILING_UNVERIFIED", "LEAD_CEILING_EXCEEDED", "MODE_REAPPROVAL_REQUIRED", "TOOL_DISABLED", "AGENT_CREATE_REJECTED",
+    "MODE_CEILING_UNVERIFIED", "SETTINGS_CHANGED", "LEAD_CEILING_EXCEEDED", "MODE_REAPPROVAL_REQUIRED", "TOOL_DISABLED", "AGENT_CREATE_REJECTED",
     "AGENT_CREATE_FAILED", "WORKSPACE_CREATE_UNAUTHORIZED", "BRANCH_CONFLICT", "BRANCH_ALREADY_EXISTS"].includes(code)) {
     return code;
   }

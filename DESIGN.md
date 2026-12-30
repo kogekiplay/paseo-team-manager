@@ -340,7 +340,9 @@ Swarm 激活时，指挥提示词优先引导用 `dependsOn` 把开发与独立�
 - **工作树权限**。打开会话时从 Paseo 宿主传入的 `tools` 和 `disabledTools` 推导 `workspaceManage`。宿主授予工作区管理权限时，自动派发可据此创建隔离 worktree。
 - **确定性失败**。按 `(root, role, revision, poolVersion)` 熔断重复派发并上报具体错误码。公开投影对尚未创建会话的工人省略 `agentId`。
 - **重启恢复**。直接读取并核验活跃快照。重启时瞬态的 `status: "closed"` 不作为拒绝恢复的依据，避免误报 `SWARM_LAUNCH_MISMATCH`。
-- **缩容与待授权**。显式缩容立即退役空闲工人和处于 `awaiting_authorization` 且尚未创建会话的工人，同步释放槽位。未创建的待授权派发不阻塞结单或开启新轮次。Members 看板通过 `team.swarm_pool_decide` 提供一键批准和拒绝。待执行任务已有 worktree 时，调度器轮换空闲工人以承接任务。
+- **缩容与待授权**。显式缩容、结束运行和开启新轮次可释放待授权且没有任务和在途消息的工人，包括会话已打开但首条指令尚未发送的工人。工作树回执确认后，如果权限待核对，工人从 `unknown` 转到 `opening`。旧快照中处于 `unknown` 的待授权工人也可批准、拒绝或释放。Members 看板通过 `team.swarm_pool_decide` 提供一键批准和拒绝。待执行任务已有 worktree 时，调度器轮换空闲工人以承接任务。
+- **授权原因**。派发常驻工人时，团队配置或工人池策略的代际与运行记录不匹配记为 `SETTINGS_CHANGED`，无法核实权限记为 `MODE_CEILING_UNVERIFIED`。两者均以 `awaiting_authorization` 阶段和已有的 `errorCode` 保存。指挥的黑板 `read` 在有待授权成员时返回 `pendingAuthorizations`，每项包含 `workerId`、`roleId` 和 `reason`。此时 `team_swarm_plan` 返回 `approvalRequired: true`。两项工具的 `hint` 和文字首行都说明等待的角色、原因和操作。用户在 `/team dashboard` 的「成员」中点「批准授权」后，服务端再次核对权限，通过后继续派发，指挥无需重试。
+- **批准时的设置**。调度、批量派发和重启恢复都跳过待授权的成员，只有批准事务能把选中的派发记录从 `awaiting_authorization` 转回 `staged`。批准须核对租约、工人身份与首条消息状态，在同一事务内将工人和派发记录更新到当前方案、厂商及模型，并更新本轮的 `configGeneration` 和 `poolPolicyGeneration`。每次批准将 `workerEpoch` 加一，重新派生幂等键、会话 ID 和首条消息 ID，同步更新工人和租约绑定。已经置备的工作树、分支和校验摘要继续沿用。旧会话交由原有清理规则处理，释放名额并失去认领资格。工作树身份仍须验证，创建与打开会话前重新执行权限检查。按需角色照常批准。当前方案已移除该角色时返回 `ROLE_REMOVED` 并提示用户拒绝授权，找不到模型时返回 `UNRESOLVED_MODEL` 并提示刷新目录或更换模型。批准记录写入日志，重复提交同一请求复用回执。复核后仍待授权时，决定回执的 `code` 告知当前原因，成员页显示提示，指挥可通过黑板查看。
 - **死认领**。认领持有者已退出时，允许 `cancel_task` 取消任务，池任务也可通过 `reassign_task` 改派。两条路径同步清理对应的 `workerPool` 绑定。
 
 #### v0.22.3 常驻工人会话标题

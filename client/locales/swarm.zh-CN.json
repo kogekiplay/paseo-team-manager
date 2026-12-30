@@ -422,7 +422,8 @@
         "user_canceled": "上一轮被用户中断。",
         "closed": "会话已关闭，联系不上。",
         "circuit_breaker": "通知暂缓，稍后自动重试。",
-        "awaiting_authorization": "等待授权。",
+        "awaiting_authorization": "暂时无法核对这名成员的权限。批准后会再核对一次，通过就继续。",
+        "settings_changed": "本次运行开始后，设置有过变更。批准后会按当前设置核对权限，通过后创建成员。",
         "unknown": "暂时不能继续，原因未知。"
       },
       "nextStep": {
@@ -627,6 +628,10 @@
       "approvedToast": "已通过，任务已进入任务池。",
       "rejectedToast": "提议已驳回。",
       "authorizationTitle": "授权申请",
+      "permissionStillUnverified": "已批准，但仍无法核对权限。请检查权限设置，再点「批准授权」。",
+      "settingsChangedAgain": "已批准，但设置又有变更。请核对当前设置，再点「批准授权」。",
+      "roleRemoved": "当前方案里已经没有这个角色，请点「拒绝授权」。",
+      "missingModel": "找不到这个角色的模型，请刷新模型列表或更换模型。",
       "authorizationApprovedToast": "已批准授权。",
       "authorizationRejectedToast": "已拒绝授权。"
     },

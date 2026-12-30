@@ -18,7 +18,7 @@ import {
   isUnsettledAssignment, pruneSwarmRuntimePrivateState, SWARM_RUNTIME_PRIVATE_SOFT_LIMIT_BYTES,
   swarmParentAlertOverflowKey, swarmRuntimePrivateFields, swarmV022PrivateFields, type SwarmRuntimePrivateState,
 } from "../shared/swarm-runtime-state.ts";
-import { isPendingPoolWorker, transitionPoolWorker, type PoolWorker } from "../shared/swarm-worker-pool.ts";
+import { transitionPoolWorker, type PoolWorker } from "../shared/swarm-worker-pool.ts";
 import { prepareSwarmJournalCommit, prepareWatchdogJournalCommit, type JournalWarning } from "./swarm-journal.ts";
 import {
   hasUnsettledParentAlerts, hasUnsettledPoolWorkers, hasUnsettledSwarmDispatch,
@@ -28,7 +28,7 @@ import {
   committedWriteFailure, projectWorkspaceClaimRoot, workspaceClaimDigest, type WorkspaceClaimCoordinator, type WorkspaceClaimRoot,
 } from "./workspace-claim-coordinator.ts";
 
-import { SwarmWorkerDispatchJobSchema } from "./swarm-worker-dispatch.ts";
+import { pendingAuthorizationWorkerIds, SwarmWorkerDispatchJobSchema } from "./swarm-worker-dispatch.ts";
 import type { DeviceRebootAliases } from "./swarm-workspace.ts";
 
 export const SwarmPersistedRootStateSchema = SwarmRootSnapshotSchema.refine(root =>
@@ -77,17 +77,16 @@ export function hasPendingSwarmRuntimeWork(state: SwarmPersistedRootState): bool
 
 // Only an explicit run boundary can discard an authorization request. If any
 // transition fails, leave the original pending work in place to block the write.
-function settleUncreatedPendingAuthWorkers(
+function settlePendingAuthWorkers(
   state: SwarmPersistedRootState, nowMs: number,
 ): Pick<SwarmRuntimePrivateState, "workerPool" | "workerDispatchJobs"> {
   const { workerPool, workerDispatchJobs } = state;
   if (!workerPool || !workerDispatchJobs?.length) return {};
-  const pending = new Set(workerDispatchJobs.filter(job =>
-    job.phase === "awaiting_authorization" && !job.createNonce && !job.openedWithSwarmTools).map(job => job.workerId));
+  const pending = pendingAuthorizationWorkerIds(state);
   if (!pending.size || !Number.isSafeInteger(workerPool.poolVersion + 1)) return {};
   const retired = new Map<string, PoolWorker>();
   for (const worker of workerPool.workers) {
-    if (!pending.has(worker.workerId) || !isPendingPoolWorker(worker)) continue;
+    if (!pending.has(worker.workerId)) continue;
     const atMs = Math.max(nowMs, worker.updatedAtMs);
     const retiring = transitionPoolWorker(worker, {
       expectedWorkerVersion: worker.workerVersion, state: "retiring", nowMs: atMs,
@@ -1524,7 +1523,7 @@ export class SwarmStore {
       }
       const nowMs = Math.max(this.now(), prev?.updatedAtMs ?? 0);
       if (prev) {
-        const previous = mode === "new" ? { ...prev, ...settleUncreatedPendingAuthWorkers(prev, nowMs) } : prev;
+        const previous = mode === "new" ? { ...prev, ...settlePendingAuthWorkers(prev, nowMs) } : prev;
         if (hasPendingSwarmRuntimeWork(previous)) return { ok: false, code: "INVALID_TRANSITION" };
       }
       const runGeneration = await this.nextRunGeneration(serverId, rootCommanderId, prev).catch(() => null);
@@ -1703,7 +1702,7 @@ export class SwarmStore {
     return this.updateRoot(serverId, rootCommanderId, (key, state) => {
       if (state.board.status === status) return { ok: true, state };
       const nowMs = Math.max(this.now(), state.updatedAtMs);
-      const settledAuth = status === "completed" ? settleUncreatedPendingAuthWorkers(state, nowMs) : {};
+      const settledAuth = status === "completed" ? settlePendingAuthWorkers(state, nowMs) : {};
       // Once draining starts no ordinary notification can be sent. Preserve
       // all unresolved host receipts, including initial dispatch handoffs.
       const retired = {
