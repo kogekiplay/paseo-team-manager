@@ -6913,6 +6913,9 @@ describe("v0.17.0 True Swarm view-models, maxDepth, hierarchy tree, subscription
         specifier === "./client/composer-team-pill.tsx" ||
         specifier === "./client/roster-timeline-model.ts" ||
         specifier === "./client/roster-timeline.tsx" ||
+        specifier === "./client/team-tool-timeline-model.ts" ||
+        specifier === "./client/team-tool-timeline.tsx" ||
+        specifier === "./shared/team-tool-timeline.ts" ||
         specifier === "./client/settings-screen.tsx" ||
         specifier === "./client/team-panel.tsx"
       ) {
@@ -11781,6 +11784,9 @@ describe("v0.19.0 Wave 1C: 4-tab settings layout, Swarm tab indicator, offline p
         specifier === "./client/composer-team-pill.tsx" ||
         specifier === "./client/roster-timeline-model.ts" ||
         specifier === "./client/roster-timeline.tsx" ||
+        specifier === "./client/team-tool-timeline-model.ts" ||
+        specifier === "./client/team-tool-timeline.tsx" ||
+        specifier === "./shared/team-tool-timeline.ts" ||
         specifier === "./client/settings-screen.tsx" ||
         specifier === "./client/team-panel.tsx"
       ) {

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
-import { createSwarmBoard } from "../../shared/swarm-board.ts";
+import { buildPendingSwarmTask, createSwarmBoard, SwarmTaskInputSchema } from "../../shared/swarm-board.ts";
 import { collectWorkerSlots } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import { parseSwarmWorkerMarkers, SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
@@ -15,9 +15,9 @@ import {
   consumeSwarmCreate, swarmDispatchGenerations, swarmOpenReceipt, SwarmDispatchCoordinator, SWARM_LAUNCH_DIGEST_KEY,
   type SwarmDispatchContext,
 } from "../swarm-dispatch.ts";
-import { SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
+import { digest, SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
 import { modeCapabilityProfile, type SwarmCrossProviderOptions } from "../swarm-mode-ceiling.ts";
-import type { SwarmRootRuntimeState, SwarmStore } from "../swarm-store.ts";
+import { SwarmStore, type SwarmRootRuntimeState } from "../swarm-store.ts";
 import {
   stageSwarmWorkerDispatch, swarmWorkerDispatchIdentity, SwarmWorkerDispatchJobSchema,
   type SwarmWorkerDispatchPort, type SwarmWorkerDispatchStage, type SwarmWorkerDispatchState,
@@ -173,15 +173,16 @@ function fixture(t: TestContext, directory = process.cwd()) {
       },
     },
   } as unknown as HostPaseoApi;
-  const store = {
-    ensureLoaded: async () => root, getState: () => root, isRootLockHeld: () => false,
+  const mockStore = {
+    ensureLoaded: async () => root, getState: () => ({ ...root, workerPool: state.workerPool }), isRootLockHeld: () => false,
     readClaimRoots: async () => ({ complete: true, roots: [root] }),
+    getMigratedDeviceAliases: () => null,
   } as unknown as SwarmStore;
   const claims = new WorkspaceClaimCoordinator({
     resolveWorkspace: async (_server, id) => workspaces.get(id) ?? null,
     loadRoots: async () => ({ complete: true, roots: [] }),
   });
-  function coordinator(creating = 5000, queueing = 5000) {
+  function coordinator(creating = 5000, queueing = 5000, store = mockStore) {
     const service = new SwarmDispatchCoordinator({
       store, claims, paseo, workers: port, now: () => clock.now, leases: { creating, queueing }, resolveContext: async () => null,
     });
@@ -204,6 +205,61 @@ function fixture(t: TestContext, directory = process.cwd()) {
   return { stage, state: () => state, current, coordinator, agents, workspaces, tools, context, port, faults, root, clock,
     requests, sends, queues, confirmed, probes, hooks, controls, workspaceRequests };
 }
+
+test("resident titles preview matching pending tasks in seat order even when creation is reversed", async t => {
+  const f = fixture(t);
+  const { board } = f.root;
+  const pending = (taskId: string, title: string) => buildPendingSwarmTask(board,
+    SwarmTaskInputSchema.parse({ taskId, title, roleId, goal: "Check" }), f.clock.now);
+  board.tasks = [
+    { ...pending("other", "Other role"), roleId: "qa" },
+    { ...pending("closed", "Closed"), status: "done" },
+    { ...pending("dropped", "Dropped"), dropped: true },
+    pending("first", "核对工艺单写回约定"), pending("second", "复核旧选单窗口"),
+  ];
+  const first = f.stage("1138f749-5447-4b2b-b9b9-73c10f7648bc");
+  const second = f.stage("0c3a1f8d-e34e-44ec-85a4-8b2fa03633d7");
+  const third = f.stage("third");
+  const service = f.coordinator();
+  for (const job of [second, first, third]) assert.equal((await service.dispatchWorker(job)).state, "queued");
+  assert.deepEqual(f.requests.map(request => request.title), [
+    "[backend] #2 复核旧选单窗口", "[backend] 核对工艺单写回约定", "[backend] #3 核对工艺单写回约定",
+  ]);
+});
+
+test("a prewarmed pool uses numbered worker titles and excludes retired seats", async t => {
+  const f = fixture(t);
+  const service = f.coordinator();
+  f.tools.disabledTools.push("send_agent_prompt");
+  assert.equal((await service.dispatchWorker(f.stage("old"))).state, "failed");
+  assert.equal(f.state().workerPool.workers[0].state, "retired");
+  f.tools.disabledTools.length = 0;
+  const jobs = [f.stage("one"), f.stage("two")];
+  for (const job of jobs) assert.equal((await service.dispatchWorker(job)).state, "queued");
+  assert.deepEqual(f.requests.map(request => request.title), ["[backend] 蜂群工人", "[backend] #2 蜂群工人"]);
+});
+
+test("resident session titles reject credentials and host paths before publishing the preview", async t => {
+  const f = fixture(t);
+  const { board } = f.root;
+  const input = SwarmTaskInputSchema.parse({ taskId: "review", roleId, title: "Review", goal: "Check" });
+  // Exercise the display boundary independently of validation of new plans.
+  const pending = buildPendingSwarmTask(board, input, f.clock.now);
+  board.tasks = [
+    { ...pending, taskId: "long", title: "核对".repeat(40) },
+    { ...pending, taskId: "path", title: "检查 /Users/example/private/report.txt" },
+    { ...pending, title: "Review Authorization: Bearer private-example" },
+    { ...pending, taskId: "home", title: "核对 ~/private/report.txt" },
+    { ...pending, taskId: "prefix", title: "[backend]/Users/example/private/report.txt" },
+  ];
+  const jobs = [f.stage("one"), f.stage("two"), f.stage("three"), f.stage("four"), f.stage("five")];
+  const service = f.coordinator();
+  for (const job of jobs) assert.equal((await service.dispatchWorker(job)).state, "queued");
+  assert.deepEqual(f.requests.map(request => request.title), [
+    "[backend] " + "核对".repeat(24), "[backend] #2 蜂群工人", "[backend] #3 蜂群工人",
+    "[backend] #4 蜂群工人", "[backend] #5 蜂群工人",
+  ]);
+});
 
 test("resident identity covers all six fields and survives replay without task labels or a second welcome", async t => {
   const f = fixture(t);
@@ -451,6 +507,48 @@ async function worktreeFixture(t: TestContext) {
   f.workspaces.set("tree", { id: "tree", workspaceKind: "worktree", workspaceDirectory: tree, projectId: "project",
     parentWorkspaceId: "main", branch: "topic", baseBranch: "main", metadata: {} });
   return f;
+}
+
+for (const workspaceId of ["main", "tree"]) {
+  test("resident reuse on " + workspaceId + " accepts a migrated checkout digest but rejects a new inode", async t => {
+    const f = await worktreeFixture(t);
+    const checkout = f.workspaces.get(workspaceId)!.workspaceDirectory;
+    const job = f.stage("resident", "root", workspaceId === "tree" ? { targetWorkspaceId: "tree", branchName: "topic" } : {});
+    const service = f.coordinator();
+    assert.equal((await service.dispatchWorker(job)).state, "queued");
+    const { dev, ino } = await stat(checkout, { bigint: true });
+    const oldDev = String(dev + 1n);
+    const receipt = (device: string) => {
+      const key = JSON.stringify([serverId, device, String(ino)]);
+      return digest(workspaceId === "tree" ? device + ":" + ino : JSON.stringify([{ checkoutKey: key, directoryKey: key }]));
+    };
+    assert.equal(f.current().checkoutDigest, receipt(String(dev)));
+    await f.port.mutateRoot(serverId, rootCommanderId, state => ({
+      ...state, workerDispatchJobs: [{ ...f.current(), checkoutDigest: receipt(oldDev) }],
+    }));
+    assert.equal((await service.dispatchWorker(f.current())).errorCode, "CHECKOUT_UNVERIFIED");
+
+    const directory = join(dirname(checkout), "state");
+    const store = new SwarmStore({ directory, now: () => f.clock.now });
+    const initial = { board: f.root.board, reservations: [], workerPool: f.state().workerPool, workerDispatchJobs: [f.current()] };
+    const saved = await store.getOrCreateRun(serverId, rootCommanderId, "cfg", { initial });
+    assert.ok(saved.ok, JSON.stringify(saved));
+    await store.dispose();
+    const ledger = await stat(directory, { bigint: true });
+    const fence = directory + ".claims-v1";
+    await rename(join(fence, "v1-" + ledger.dev + "-" + ledger.ino), join(fence, "v1-" + oldDev + "-" + ledger.ino));
+    const cold = new SwarmStore({ directory, now: () => f.clock.now });
+    t.after(() => cold.dispose());
+    assert.ok((await cold.markReconciled(serverId, rootCommanderId)).ok);
+    const restored = f.coordinator(undefined, undefined, cold);
+    assert.equal((await restored.dispatchWorker(f.current())).state, "reused");
+    await rename(checkout, checkout + "-old");
+    await mkdir(checkout);
+    await rename(join(checkout + "-old", ".git"), join(checkout, ".git"));
+    assert.equal((await restored.dispatchWorker(f.current())).errorCode, "CHECKOUT_UNVERIFIED");
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(f.sends, [job.initialMessageId]);
+  });
 }
 
 test("an existing worktree needs no create permission and rechecks its declared base on reuse", async t => {

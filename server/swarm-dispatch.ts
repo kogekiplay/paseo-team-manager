@@ -679,7 +679,7 @@ export class SwarmDispatchCoordinator {
     const execute = async () => {
       await store.ensureLoaded(serverId, rootCommanderId);
       return executeSwarmWorkerDispatch(job, {
-        paseo, port: workers, signal: local, batchSignal: batchSignal ?? local, leases: this.leases, now: this.now,
+        paseo, store, port: workers, signal: local, batchSignal: batchSignal ?? local, leases: this.leases, now: this.now,
         root: () => store.getState(serverId, rootCommanderId), isStopped: this.deps.isStopped,
         withSlot: async (current, run) => {
           const held = await this.recoverSlots(serverId);
@@ -1005,6 +1005,7 @@ export class SwarmDispatchCoordinator {
     return {
       serverId: job.serverId, rootServerId: job.serverId, projectId: context.projectId, parentWorkspaceId,
       returnedWorktrees: snapshot.roots.flatMap(root => root.board.returnedWorktrees ?? []),
+      deviceAliases: this.deps.store.getMigratedDeviceAliases(),
       getDesktopProtectedAgentIds: context.getDesktopProtectedAgentIds, signal,
     };
   }

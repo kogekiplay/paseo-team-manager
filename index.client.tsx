@@ -40,6 +40,8 @@ import {
 } from "./client/swarm-task-model.ts";
 import { swarmMessages } from "./client/swarm-translations.ts";
 import { TeamAgentPanel, TeamWorkspacePanel } from "./client/team-panel.tsx";
+import { transformTeamToolCall } from "./client/team-tool-timeline-model.ts";
+import { TeamToolTimelineRow } from "./client/team-tool-timeline.tsx";
 import { createWorkspaceBadgeRegistry } from "./client/workspace-badge-store.ts";
 import { createWorkspaceTeamBadgeItem } from "./client/workspace-team-badge.tsx";
 import {
@@ -68,6 +70,11 @@ import {
   SETTINGS_ID,
   teamSettings,
 } from "./shared/settings.ts";
+import {
+  TEAM_TOOL_TIMELINE_KIND,
+  TEAM_TOOL_TIMELINE_VERSION,
+  TeamToolTimelineItemDataSchema,
+} from "./shared/team-tool-timeline.ts";
 
 function formatConflictReasonForClient(
   client: PluginClientContext,
@@ -806,6 +813,19 @@ export default function contribute(client: PluginClientContext) {
     Component: TeamRosterTimelineCard,
   });
 
+  const removeTeamToolTimelineTransformer = client.addTimelineTransformer({
+    id: "team-tool-call",
+    query: { itemType: "tool_call" },
+    transform: transformTeamToolCall,
+  });
+
+  const removeTeamToolTimelineRenderer = client.addTimelineRenderer({
+    kind: TEAM_TOOL_TIMELINE_KIND,
+    version: TEAM_TOOL_TIMELINE_VERSION,
+    schema: TeamToolTimelineItemDataSchema,
+    Component: TeamToolTimelineRow,
+  });
+
   return () => {
     disposed = true;
     unsubscribeStore();
@@ -820,6 +840,8 @@ export default function contribute(client: PluginClientContext) {
       void remover();
     }
     void removeComposerSwarmPillItem();
+    void removeTeamToolTimelineRenderer();
+    void removeTeamToolTimelineTransformer();
     void removeRosterTimelineRenderer();
     void removeRosterTimelineTransformer();
     void removeSlashCommand();

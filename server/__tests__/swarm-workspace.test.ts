@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
-  provisionSwarmWorktree, verifyExistingSwarmWorkspace, type ExistingSwarmWorkspaceInput,
+  equivalentDeviceInode, provisionSwarmWorktree, substituteRebootDevice, verifyExistingSwarmWorkspace, type ExistingSwarmWorkspaceInput,
   type ProvisionSwarmWorktreeInput, type SwarmWorkspaceResult,
 } from "../swarm-workspace.ts";
 import { WorkspaceClaimCoordinator } from "../workspace-claim-coordinator.ts";
@@ -223,6 +223,55 @@ test("a nested repository cannot supply the caller cwd or the spawned agent's ch
   failure(await provision({ cwd: caller.cwd }), "CHECKOUT_UNVERIFIED");
   assert.equal(createCalls.length, 0);
   failure(await verify({ agentCwd: join(directory, "inside") }), "CHECKOUT_UNVERIFIED");
+});
+
+test("device aliases are directional and only apply to matching decimal inodes", () => {
+  const aliases = { currentDev: "34", priorDevs: ["29", "31", "29"] };
+  assert.ok(equivalentDeviceInode("unchanged", "unchanged"));
+  assert.ok(equivalentDeviceInode("29:233131435", "34:233131435", aliases));
+  assert.equal(equivalentDeviceInode("29:7", "34:7"), false);
+  for (const [stored, live] of [["29:7", "34:8"], ["30:7", "34:7"], ["29:7", "31:7"], ["34:7", "29:7"],
+    ["29:a", "34:a"], ["29:7:8", "34:7:8"], ["29:07", "34:7"]]) {
+    assert.equal(equivalentDeviceInode(stored, live, aliases), false);
+  }
+  assert.deepEqual(substituteRebootDevice("34:7", aliases), ["34:7", "29:7", "31:7"]);
+  assert.deepEqual(substituteRebootDevice("29:7", aliases), ["29:7"]);
+  assert.deepEqual(substituteRebootDevice("34:7", null), ["34:7"]);
+});
+
+test("shared checkout aliases replace only matching devices in complete serialized keys and location pairs", () => {
+  const aliases = { currentDev: "34", priorDevs: ["29", "31", "29"] };
+  const key = (dev: string) => JSON.stringify(["34", dev, "34"]);
+  const other = JSON.stringify(["server", "75", "34"]);
+  const keys = (dev: string) => JSON.stringify([key(dev), other, key(dev)]);
+  const pairs = (dev: string) => JSON.stringify([
+    { checkoutKey: key(dev), directoryKey: other }, { checkoutKey: key(dev), directoryKey: key(dev) },
+  ]);
+  for (const identity of [keys, pairs]) {
+    assert.deepEqual(substituteRebootDevice(identity("34"), aliases), [identity("34"), identity("29"), identity("31")]);
+  }
+  for (const invalid of ["[", "[]", JSON.stringify([other]), JSON.stringify([key("34"), "bad"]),
+    JSON.stringify([key("34"), 1]), JSON.stringify([key("34"), '["server","34"]']),
+    JSON.stringify([{ checkoutKey: key("34"), directoryKey: other, extra: "field" }])]) {
+    assert.deepEqual(substituteRebootDevice(invalid, aliases), [invalid]);
+  }
+});
+
+test("returned checkout isolation survives a device change but rejects a replaced directory", async t => {
+  const { verify, provision, temp, directory } = await fixture(t);
+  const sibling = join(temp, "returned");
+  await mkdir(sibling);
+  const { dev, ino } = await stat(sibling, { bigint: true });
+  const old = String(dev + 1n);
+  const deviceAliases = { currentDev: String(dev), priorDevs: [old] };
+  const returnedWorktrees = [{ directory: sibling, deviceInode: old + ":" + ino }];
+  failure(await verify({ returnedWorktrees }), "CLAIM_INDEX_UNAVAILABLE");
+  assert.ok((await verify({ returnedWorktrees, deviceAliases })).ok);
+  assert.ok((await provision({ returnedWorktrees, deviceAliases })).ok);
+  failure(await verify({ returnedWorktrees: [{ directory, deviceInode: old + ":" + ino }], deviceAliases }), "RETURNED_WORKTREE");
+  await rename(sibling, sibling + "-old");
+  await mkdir(sibling);
+  failure(await verify({ returnedWorktrees, deviceAliases }), "CLAIM_INDEX_UNAVAILABLE");
 });
 
 test("returned worktrees block aliases and both physical ancestor directions, including other Roots", async t => {

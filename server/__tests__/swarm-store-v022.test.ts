@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import syncFs from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -407,6 +407,102 @@ async function writerLockPath(directory: string) {
   const fence = directory + ".claims-v1";
   const ledger = (await readdir(fence)).find(name => name.startsWith("v1-"))!;
   return join(fence, ledger, "writer.lock");
+}
+
+test("a cold dashboard read migrates the ledger, dead writer and generation floor across device renumbering", async t => {
+  const { store, directory, scope } = await fixture(t);
+  await store.dispose();
+  assert.deepEqual(otherProcess(directory, false), [scope.runId, true, null, null, null, true]);
+  const { dev, ino } = await stat(directory, { bigint: true });
+  const fence = directory + ".claims-v1";
+  const ledger = join(fence, "v1-" + dev + "-" + ino);
+  const generation = join(ledger, fileName("local", "root") + ".generation");
+  await writeFile(generation, "7");
+  const [deadOwner] = await readdir(join(ledger, "writer.lock"));
+  const priorDev = String(dev + 1n);
+  const old = join(fence, "v1-" + priorDev + "-" + ino);
+  await rename(ledger, old);
+  const cold = new SwarmStore({ directory });
+  t.after(() => cold.dispose());
+  const state = await cold.ensureLoaded("local", "root", { readOnly: true });
+  assert.ok(state && state.board.runId === scope.runId);
+  assert.deepEqual(cold.getMigratedDeviceAliases(), { currentDev: String(dev), priorDevs: [priorDev] });
+  await assert.rejects(stat(old), { code: "ENOENT" });
+  assert.deepEqual(await readdir(join(ledger, "writer.lock")), [deadOwner]);
+  assert.equal(await readFile(generation, "utf8"), "7");
+  assert.equal((await cold.readClaimRoots("local")).complete, true);
+  success(await cold.saveState(state, { postingBudgets }));
+  const next = success(await cold.getOrCreateRun("local", "root", "config", { newRun: true }));
+  assert.equal(next.runGeneration, 8);
+  await cold.dispose();
+
+  const reader = new SwarmStore({ directory });
+  assert.equal((await reader.ensureLoaded("local", "root"))?.runGeneration, 8);
+  assert.deepEqual(reader.getMigratedDeviceAliases()?.priorDevs, [priorDev]);
+  await reader.dispose();
+  const secondDev = String(dev + 2n);
+  await rename(ledger, join(fence, "v1-" + secondDev + "-" + ino));
+  const restarted = new SwarmStore({ directory });
+  t.after(() => restarted.dispose());
+  assert.equal((await restarted.readClaimRoots("local")).complete, true);
+  const aliases = { currentDev: String(dev), priorDevs: [secondDev, priorDev] };
+  assert.deepEqual(restarted.getMigratedDeviceAliases(), aliases);
+  assert.deepEqual(JSON.parse(await readFile(join(ledger, "device-aliases.json"), "utf8")), aliases);
+  assert.equal(success(await restarted.getOrCreateRun("local", "root", "config", { newRun: true })).runGeneration, 9);
+});
+
+test("concurrent cold readers retain the last 16 distinct devices including the previous alias file's currentDev", async t => {
+  const { store, directory } = await fixture(t);
+  await store.dispose();
+  const { dev, ino } = await stat(directory, { bigint: true });
+  const ledger = dirname(await writerLockPath(directory));
+  const history = Array.from({ length: 18 }, (_, index) => String(dev + BigInt(index + 1)));
+  await writeFile(join(ledger, "device-aliases.json"), JSON.stringify({
+    currentDev: history[1], priorDevs: [history[0], String(dev), ...history.slice(2)],
+  }));
+  await rename(ledger, join(dirname(ledger), "v1-" + history[0] + "-" + ino));
+  const readers = Array.from({ length: 4 }, () => new SwarmStore({ directory }));
+  await Promise.all(readers.map(async reader => {
+    t.after(() => reader.dispose());
+    assert.ok(await reader.ensureLoaded("local", "root", { readOnly: true }));
+    assert.deepEqual(reader.getMigratedDeviceAliases(), { currentDev: String(dev), priorDevs: history.slice(0, 16) });
+  }));
+  assert.deepEqual(await readdir(ledger), ["device-aliases.json"]);
+});
+
+test("missing, malformed and foreign device aliases do not grant checkout equivalence or block cold reads", async t => {
+  const { store, directory } = await fixture(t);
+  await store.dispose();
+  const { dev } = await stat(directory, { bigint: true });
+  const path = join(dirname(await writerLockPath(directory)), "device-aliases.json");
+  for (const contents of [null, "{", JSON.stringify({ currentDev: String(dev + 1n), priorDevs: ["1"] }),
+    JSON.stringify({ currentDev: String(dev), priorDevs: [1] })]) {
+    if (contents) await writeFile(path, contents);
+    const reader = new SwarmStore({ directory });
+    assert.ok(await reader.ensureLoaded("local", "root", { readOnly: true }));
+    assert.equal(reader.getMigratedDeviceAliases(), null);
+    await reader.dispose();
+  }
+});
+
+for (const scenario of ["different inode", "multiple ledgers"]) {
+  test("device migration fails closed with " + scenario, async t => {
+    const { store, directory } = await fixture(t);
+    await store.dispose();
+    const { dev, ino } = await stat(directory, { bigint: true });
+    const fence = directory + ".claims-v1";
+    const otherIno = scenario === "different inode" ? ino + 1n : ino;
+    await rename(dirname(await writerLockPath(directory)), join(fence, "v1-" + (dev + 1n) + "-" + otherIno));
+    if (scenario === "multiple ledgers") await mkdir(join(fence, "v1-" + (dev + 2n) + "-" + ino));
+    const before = await readdir(fence);
+    const cold = new SwarmStore({ directory });
+    t.after(() => cold.dispose());
+    await assert.rejects(cold.ensureLoaded("local", "root", { readOnly: true }), /CLAIM_INDEX_UNAVAILABLE/);
+    assert.equal((await cold.readClaimRoots("local")).complete, false);
+    assert.deepEqual(await cold.getOrCreateRun("local", "root", "config"), { ok: false, code: "WRITE_FAILED" });
+    assert.equal(cold.getMigratedDeviceAliases(), null);
+    assert.deepEqual(await readdir(fence), before);
+  });
 }
 
 test("a crashed empty writer lock recovers, blocks a live contender and releases on dispose", async t => {

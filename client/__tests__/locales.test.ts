@@ -2808,4 +2808,158 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       assert.match(swarmZh.get(key) ?? "", /依赖它的任务也会失败/);
     }
   });
+
+  it("v0.22.3: labels every team tool timeline value and interpolates it via the Paseo SDK in both locales", async () => {
+    const { z } = await import("zod");
+    const { SwarmBoardActionV022Schema, SwarmResolutionV022Schema } = await import(
+      "../../shared/contracts.ts"
+    );
+    const { SwarmMessageKindSchema, SwarmTaskStatusSchema } = await import(
+      "../../shared/swarm-board.ts"
+    );
+    const { createDesktopQaLockTool } = await import("../../server/desktop-qa-tool.ts");
+    const desktopQaInput = z.toJSONSchema(
+      createDesktopQaLockTool(() => ({}) as never, "/tmp", {} as never).input,
+      { io: "input" },
+    );
+    const { enum: desktopQaActions } = desktopQaInput.properties?.action as { enum: string[] };
+
+    // Contract-backed groups are looked up by raw tool input. A new action, resolution, or status
+    // without copy must fail here instead of reaching the timeline as an untranslated identifier.
+    const groups: Readonly<Record<string, readonly string[]>> = {
+      status: ["running", "completed", "failed", "canceled"],
+      tools: [
+        "team_swarm_board",
+        "team_swarm_plan",
+        "team_rename_session",
+        "team_update_member_model",
+        "team_desktop_qa_lock",
+      ],
+      boardActions: SwarmBoardActionV022Schema.options,
+      boardResolutions: SwarmResolutionV022Schema.options,
+      boardPostKinds: SwarmMessageKindSchema.options,
+      boardUpdateStatuses: SwarmTaskStatusSchema.options,
+      planActions: ["tasks", "tasksWithCount", "fanout", "fanoutWithCount", "pool_scale", "manual"],
+      renameActions: ["rename", "renameTo"],
+      modelActions: ["set_model", "clear_role", "clear_all"],
+      desktopQaActions,
+      ui: [
+        "expandA11y",
+        "collapseA11y",
+        "rawToolLabel",
+        "summaryHeading",
+        "detailHeading",
+        "errorHeading",
+        "noDetail",
+        "filesWithCount",
+        "tasksWithCount",
+      ],
+    };
+    type Values = Readonly<Record<string, string | number>>;
+    // Every key missing from this map must have no placeholders.
+    const samples: Readonly<Record<string, Values>> = {
+      "planActions.tasksWithCount": { count: 3 },
+      "planActions.fanoutWithCount": { count: 3 },
+      "renameActions.renameTo": { target: "Login fixes" },
+      "ui.expandA11y": { label: "Swarm board" },
+      "ui.collapseA11y": { label: "Swarm board" },
+      "ui.rawToolLabel": { tool: "team_swarm_board" },
+      "ui.filesWithCount": { count: 3 },
+      "ui.tasksWithCount": { count: 3 },
+    };
+
+    let activeLocale: "en" | "zh-CN" = "en";
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => activeLocale,
+      subscribe: () => () => {},
+    });
+    const mainBundle = defineTranslations({
+      resources: {
+        en: enRaw as Record<string, never>,
+        "zh-CN": zhRaw as Record<string, never>,
+      },
+    });
+    const translate = (locale: "en" | "zh-CN", key: string, values?: Values): string => {
+      activeLocale = locale;
+      return (runtime.t as (messages: typeof mainBundle, k: string, o?: Values) => string)(
+        mainBundle,
+        key,
+        values,
+      );
+    };
+
+    try {
+      for (const [locale, bundle] of [
+        ["en", en],
+        ["zh-CN", zhCN],
+      ] as const) {
+        const keys = [...bundle.keys()].filter((key) => key.startsWith("toolTimeline."));
+        assert.deepEqual(
+          [...keys].sort(),
+          Object.entries(groups)
+            .flatMap(([group, names]) => names.map((name) => `toolTimeline.${group}.${name}`))
+            .sort(),
+          `${locale} toolTimeline must match the tool contracts`,
+        );
+
+        for (const key of keys) {
+          const template = bundle.get(key) ?? "";
+          assert.ok(template.trim().length > 0, `Empty ${locale} copy for ${key}`);
+          if (locale === "zh-CN") {
+            assert.match(template, /\p{Script=Han}/u, `${key} must be translated`);
+          }
+          const values = samples[key.slice("toolTimeline.".length)] ?? {};
+          assert.deepEqual(
+            extractPlaceholders(template),
+            Object.keys(values),
+            `${locale} placeholders differ for ${key}`,
+          );
+          const expected = template.replace(/{{(\w+)}}/g, (_match, name: string) =>
+            String(values[name]),
+          );
+          assert.doesNotMatch(expected, /[{}]/, `${locale} ${key} must only use {{name}}`);
+          assert.equal(translate(locale, key, values), expected, `${locale} ${key} must render`);
+        }
+
+        for (const group of Object.keys(groups)) {
+          const labels = keys
+            .filter((key) => key.startsWith(`toolTimeline.${group}.`))
+            .map((key) => bundle.get(key));
+          assert.equal(
+            new Set(labels).size,
+            labels.length,
+            `${locale} "toolTimeline.${group}" labels must stay distinguishable: ${labels.join(", ")}`,
+          );
+        }
+      }
+
+      const rendered: ReadonlyArray<readonly [string, Values | undefined, string, string]> = [
+        ["tools.team_swarm_board", undefined, "Swarm board", "蜂群黑板"],
+        ["tools.team_swarm_plan", undefined, "Swarm plan", "蜂群计划"],
+        ["tools.team_rename_session", undefined, "Rename commander session", "重命名指挥会话"],
+        ["tools.team_update_member_model", undefined, "Update member model", "调整成员模型"],
+        ["tools.team_desktop_qa_lock", undefined, "Desktop QA lock", "桌面验收锁"],
+        // This call operates the desktop, so its label must not read as preparation only.
+        ["desktopQaActions.prepare_batch", undefined, "Run action batch", "执行操作批次"],
+        // i18next treats `count` as a plural lookup. Zero and one must keep the same copy.
+        ["planActions.tasksWithCount", { count: 1 }, "Dispatch tasks (1)", "派发 1 项任务"],
+        ["planActions.fanoutWithCount", { count: 32 }, "Fan out tasks (32)", "扇出 32 项任务"],
+        ["ui.filesWithCount", { count: 0 }, "Files: 0", "0 个文件"],
+        ["ui.tasksWithCount", { count: 1 }, "Tasks: 1", "1 项任务"],
+        // Session titles are free text and must not be escaped or read as a template.
+        [
+          "renameActions.renameTo",
+          { target: "Fix <login> & {{count}} $&" },
+          'Rename session to "Fix <login> & {{count}} $&"',
+          "重命名会话为「Fix <login> & {{count}} $&」",
+        ],
+      ];
+      for (const [key, values, expectedEn, expectedZh] of rendered) {
+        assert.equal(translate("en", `toolTimeline.${key}`, values), expectedEn);
+        assert.equal(translate("zh-CN", `toolTimeline.${key}`, values), expectedZh);
+      }
+    } finally {
+      runtime.dispose();
+    }
+  });
 });

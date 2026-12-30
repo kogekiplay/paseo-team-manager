@@ -87,12 +87,13 @@ import {
   isPendingPoolWorker, reconcileSwarmWorkerPool, transitionPoolWorker, type PoolWorker, type SwarmWorkerPool,
 } from "../shared/swarm-worker-pool.ts";
 import {
-  stageSwarmWorkerDispatch, type SwarmWorkerDispatchState, type SwarmWorkerDispatchJob, type SwarmWorkerOpenRequest,
+  formatSwarmWorkerTitle, stageSwarmWorkerDispatch,
+  type SwarmWorkerDispatchState, type SwarmWorkerDispatchJob, type SwarmWorkerOpenRequest,
 } from "./swarm-worker-dispatch.ts";
 import {
   rankSwarmWorkerSeats, SwarmPoolScheduler, type SwarmRotationSeat, type SwarmSchedulerHost, type SwarmSchedulerPatch, type SwarmSchedulerRoot,
 } from "./swarm-scheduler.ts";
-import { verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity } from "./swarm-workspace.ts";
+import { substituteRebootDevice, verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity } from "./swarm-workspace.ts";
 import { pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
   type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
 import { detectSwarmTurnErrorOutput, type SwarmTurnErrorCode } from "./swarm-turn-error.ts";
@@ -112,7 +113,7 @@ import {
   swarmBoardInputSchema, swarmPlanInputSchema, type SwarmBoardInput, type SwarmPlanToolInput,
 } from "./swarm-tools.ts";
 import { SwarmWatchdogRetry, SwarmWatchdogScheduler } from "./swarm-watchdog.ts";
-import { readToolCatalog, type CatalogCache } from "./tools.ts";
+import { queueCommanderWrite, readToolCatalog, type CatalogCache } from "./tools.ts";
 import { buildSwarmDashboardProjection, dashboardPublicSummary, projectSwarmBoardSnapshot, requiresSwarmMessageRedaction } from "./swarm-dashboard.ts";
 
 const turnOutcomePriority = { completed: 0, canceled: 1, failed: 2 };
@@ -201,6 +202,9 @@ export interface SwarmRuntimeServiceOptions extends SwarmStoreOptions {
   getPendingWakeupAgentIds?: (serverId: string, rootCommanderId: string) => ReadonlySet<string>;
   getOpenSeq?: (agentId: string) => number | undefined;
   getAgentCapabilities?: (agentId: string) => SessionCapabilitiesSummary | undefined;
+  renameWorkerTitle?: (
+    paseo: HostPaseoApi, serverId: string, agentId: string, title: string, previousTitle?: string | null,
+  ) => Promise<void>;
 }
 
 export interface SwarmRootReadOptions {
@@ -4688,7 +4692,8 @@ export class SwarmRuntimeService {
         if (!locations) return;
         identity = JSON.stringify(locations);
       }
-      if (ticketHash(identity) !== job.checkoutDigest) return;
+      if (!substituteRebootDevice(identity, this.store.getMigratedDeviceAliases())
+        .some(candidate => ticketHash(candidate) === job.checkoutDigest)) return;
       const resolved = prepared.members.get(roleId);
       const capabilities = this.options.getAgentCapabilities?.(agentId);
       const allowed = (!capabilities || (capabilities.tools && !capabilities.disabledTools.includes("team_swarm_board"))) &&
@@ -4709,6 +4714,24 @@ export class SwarmRuntimeService {
     if (signal.aborted || this.closedSince(context) || this.validateRoot(prepared, signal)) return null;
     this.publishView(key, prepared.view);
     return { ...root, evidence, workspaceIdentities, taskWorkspaces: taskWorkspaces(context, state) };
+  }
+
+  private syncWorkerTitle(paseo: HostPaseoApi, serverId: string, rootId: string, claim: SwarmClaim) {
+    const rename = this.options.renameWorkerTitle;
+    if (!rename) return;
+    const { agentId } = claim;
+    // Serialize host writes per session, and skip claims superseded while a previous rename was running.
+    void queueCommanderWrite(agentId, async () => {
+      if (this.disposed || this.isClosed(serverId, agentId)) return;
+      const state = this.store.getState(serverId, rootId);
+      if (!state?.board.claims?.some(row =>
+        row.claimId === claim.claimId && row.agentId === agentId && isActiveSwarmClaim(row))) return;
+      const task = state.board.tasks.find(row => row.taskId === claim.taskId && row.attempt === claim.taskAttempt);
+      if (!task) return;
+      const title = formatSwarmWorkerTitle(state, claim, task.title);
+      const previousTitle = this.cachedAgentTitle(serverId, agentId) ?? null;
+      if (title !== previousTitle) await rename(paseo, serverId, agentId, title, previousTitle);
+    }).catch(() => {});
   }
 
   private scheduler(paseo: HostPaseoApi, serverId: string) {
@@ -4755,8 +4778,11 @@ export class SwarmRuntimeService {
       },
       onHandoff: async (key, claim) => {
         const [, rootId] = JSON.parse(key) as [string, string];
+        // The scheduler publishes both pushed and pulled claims here after commit, excluding replays.
+        this.syncWorkerTitle(paseo, serverId, rootId, claim);
+        if (this.pullScope.getStore()) return;
         const state = this.store.getState(serverId, rootId);
-        if (!state || this.pullScope.getStore()) return;
+        if (!state) return;
         const deliveryKey = swarmDeliveryKey({ ...state.board, agentId: claim.agentId, dispatchId: claim.claimId,
           attempt: claim.workerEpoch });
         await this.doorbell(paseo, serverId).ring(rootId, claim.agentId, { deliveryKey });
@@ -5021,6 +5047,7 @@ export class SwarmRuntimeService {
           parentWorkspaceId: member.workspaceId, existingWorkspaceId: task.existingWorkspaceId,
           expectedBranchName: task.branchName, baseBranch: task.baseRef, signal,
           returnedWorktrees: snapshot.roots.flatMap(item => item.board.returnedWorktrees ?? []),
+          deviceAliases: this.store.getMigratedDeviceAliases(),
           getDesktopProtectedAgentIds: launch.getDesktopProtectedAgentIds,
         });
         if (!verified.ok) return;

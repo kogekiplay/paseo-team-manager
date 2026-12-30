@@ -29,6 +29,7 @@ import {
 } from "./workspace-claim-coordinator.ts";
 
 import { SwarmWorkerDispatchJobSchema } from "./swarm-worker-dispatch.ts";
+import type { DeviceRebootAliases } from "./swarm-workspace.ts";
 
 export const SwarmPersistedRootStateSchema = SwarmRootSnapshotSchema.refine(root =>
   !root.workerDispatchJobs?.length || (root.board.poolProtocol === 1 && root.workerDispatchJobs.every(job =>
@@ -192,6 +193,64 @@ function isMissing(error: unknown) {
 
 function claimFence(directory: string) {
   return directory + ".claims-v1";
+}
+
+const deviceNumber = z.string().regex(/^\d+$/);
+const deviceAliasesSchema = z.object({ currentDev: deviceNumber, priorDevs: z.array(deviceNumber) });
+const aliasesFile = "device-aliases.json";
+
+async function readDeviceAliases(ledger: string): Promise<DeviceRebootAliases | null> {
+  let file;
+  try {
+    file = await open(join(ledger, aliasesFile), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile() || info.size > 4096) return null;
+    return deviceAliasesSchema.parse(JSON.parse(await file.readFile("utf8")));
+  } catch {
+    return null;
+  } finally {
+    await file?.close();
+  }
+}
+
+function deviceHistory(currentDev: string, history: readonly string[]): DeviceRebootAliases {
+  const priorDevs = [...new Set(history)].filter(dev => dev !== currentDev).slice(0, 16);
+  return immutable({ currentDev, priorDevs });
+}
+
+async function migrateClaimLedger(fence: string, prior: string, identity: string, priorDev: string, currentDev: string) {
+  const source = join(fence, prior);
+  const target = join(fence, identity);
+  const tmp = "." + randomUUID() + ".tmp";
+  async function persist(ledger: string) {
+    const previous = await readDeviceAliases(ledger);
+    const aliases = deviceHistory(currentDev, previous
+      ? [priorDev, previous.currentDev, ...previous.priorDevs] : [priorDev]);
+    if (!isDeepStrictEqual(previous, aliases)) {
+      await writeSyncedFile(join(ledger, tmp), JSON.stringify(aliases));
+      await rename(join(ledger, tmp), join(ledger, aliasesFile));
+      await syncSnapshotDirectory(ledger, true);
+    }
+    return aliases;
+  }
+  try {
+    // Publish the aliases with the ledger. A crash or concurrent cold read
+    // must never see the new directory name without its prior device number.
+    const aliases = await persist(source);
+    await rename(source, target);
+    await syncSnapshotDirectory(fence, true);
+    return aliases;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "EEXIST" && code !== "ENOTEMPTY") throw error;
+    if (!(await lstat(target)).isDirectory()) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+    // A competing startup may have moved our temporary file with the ledger.
+    await unlink(join(target, tmp)).catch(() => {});
+    return await persist(target);
+  } finally {
+    await unlink(join(source, tmp)).catch(() => {});
+    await unlink(join(target, tmp)).catch(() => {});
+  }
 }
 
 // Stores in one daemon already share the snapshot CAS queues. Use the same
@@ -616,8 +675,13 @@ export class SwarmStore {
   private readonly listeners = new Set<Listener>();
   private disposed = false;
   private pruneCursor = 0;
-  private claimDirectorySeen = false;
+  private claimDirectoryIdentity?: string;
+  private deviceAliases: DeviceRebootAliases | null = null;
   private writer?: WriterLease;
+
+  getMigratedDeviceAliases(): DeviceRebootAliases | null {
+    return this.deviceAliases;
+  }
 
   private async writerFailure() {
     try {
@@ -642,31 +706,49 @@ export class SwarmStore {
   private async claimDirectory() {
     const directory = await this.snapshotDirectory();
     const fence = claimFence(directory);
-    const entries = await opendir(fence).catch(error => {
+    const fenceInfo = await lstat(fence, { bigint: true }).catch(error => {
       if (isMissing(error)) return null;
       throw error;
     });
     const known: string[] = [];
-    if (entries) {
-      for await (const entry of entries) {
+    if (fenceInfo) {
+      if (!fenceInfo.isDirectory()) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+      for await (const entry of await opendir(fence)) {
         if (!entry.isDirectory()) throw new Error("CLAIM_INDEX_UNAVAILABLE");
         known.push(entry.name);
       }
     } else {
-      if (this.claimDirectorySeen) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+      if (this.claimDirectoryIdentity) throw new Error("CLAIM_INDEX_UNAVAILABLE");
       await mkdir(this.directory, { recursive: true, mode: 0o700 });
     }
     const handle = await open(this.directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     const info = await handle.stat({ bigint: true }).finally(() => handle.close());
-    const identity = "v1-" + info.dev + "-" + info.ino;
-    if (!info.isDirectory() || (known.length && !known.includes(identity))) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+    const currentDev = String(info.dev);
+    const identity = "v1-" + currentDev + "-" + info.ino;
+    const ledgers = known.filter(name => /^v1-\d+-\d+$/.test(name));
+    if (!info.isDirectory() || ledgers.length > 1) throw new Error("CLAIM_INDEX_UNAVAILABLE");
+    if (known.length && !known.includes(identity)) {
+      const [prior] = ledgers;
+      const match = prior?.match(/^v1-(\d+)-(\d+)$/);
+      if (fenceInfo?.dev !== info.dev || !match || match[2] !== String(info.ino) || match[1] === currentDev) {
+        throw new Error("CLAIM_INDEX_UNAVAILABLE");
+      }
+      this.deviceAliases = await migrateClaimLedger(fence, prior, identity, match[1], currentDev).catch(() => {
+        throw new Error("CLAIM_INDEX_UNAVAILABLE");
+      });
+      known[known.indexOf(prior)] = identity;
+    } else if (this.claimDirectoryIdentity !== identity) {
+      const saved = known.length && fenceInfo?.dev === info.dev ? await readDeviceAliases(join(fence, identity)) : null;
+      const aliases = saved?.currentDev === currentDev ? deviceHistory(currentDev, saved.priorDevs) : null;
+      this.deviceAliases = aliases?.priorDevs.length ? aliases : null;
+    }
     // Invalidate an empty preflight scan before this store publishes its
     // first Root, so a later gate check cannot evict the new binding view.
     if (this.briefDirectoryIdentity === "missing" && !this.activeBriefScanClearEpochs) {
       this.invalidateBriefDirectory();
     }
     if (!known.length) await mkdir(join(fence, identity), { recursive: true, mode: 0o700 });
-    this.claimDirectorySeen = true;
+    this.claimDirectoryIdentity = identity;
     return { directory, identity, known };
   }
 
@@ -1084,12 +1166,14 @@ export class SwarmStore {
 
   ensureLoaded(serverId: string, rootCommanderId: string, options: { readOnly?: boolean } = {}): Promise<SwarmRootRuntimeState | null> {
     const key = fileName(serverId, rootCommanderId);
-    return this.enqueue(key, () => this.load(key, serverId, rootCommanderId, options));
+    return this.enqueue(key, () => this.load(key, serverId, rootCommanderId, { ...options, checkClaims: true }));
   }
 
   private async load(
     key: string, serverId: string, rootCommanderId: string,
-    { readOnly, unfinishedOnly }: { readOnly?: boolean; unfinishedOnly?: boolean } = {},
+    { readOnly, unfinishedOnly, checkClaims = readOnly }: {
+      readOnly?: boolean; unfinishedOnly?: boolean; checkClaims?: boolean;
+    } = {},
   ): Promise<SwarmRootRuntimeState | null> {
     const directory = this.directDirectory ?? await this.snapshotDirectory();
     const { path, marker, pending } = snapshotPaths(directory, key);
@@ -1097,6 +1181,9 @@ export class SwarmStore {
     // Subscription sync consumes a hot Root in the current turn. Only a fence
     // or a cold read needs to wait behind an in-flight publication.
     if (cached && !cached.corrupted && !lstatSync(pending, { throwIfNoEntry: false })) return cached;
+    // Hydrate a pre-existing ledger even for a dashboard-only cold start.
+    // Probing an empty store must leave the filesystem untouched.
+    if (checkClaims && !this.claimDirectoryIdentity && await exists(claimFence(directory))) await this.claimDirectory();
     const quarantine = path + ".corrupt";
     const snapshot = await this.withSnapshotCommitLock(path, async () => {
       if (await exists(pending)) {

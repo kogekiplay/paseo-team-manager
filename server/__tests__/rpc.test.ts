@@ -2655,7 +2655,9 @@ for (const draining of [false, true]) {
       assert.equal(release.mock.callCount(), 0);
       assert.ok((await store.completeRun("local", root.id)).ok);
     }
-    for (let i = 0; events.length === 1 && i < 25; i++) await tick(0);
+    // Expiry can read the run from disk while the mocked clock stays at the window boundary.
+    const deadline = performance.now() + 5_000;
+    while (!events.includes("revoked") && performance.now() < deadline) await tick(0);
     assert.deepEqual(events, ["sync", "revoked"]);
     assert.equal(detach.mock.callCount(), 1);
     assert.equal(release.mock.callCount(), 1);

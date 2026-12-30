@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.22.2 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.22.3 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
 
@@ -337,6 +337,15 @@ Paseo 0.22.x 兼容参数 `relationship: { kind: "detached" }` 会剥离 `paseo.
 - **缩容与待授权**。显式缩容立即退役空闲工人和处于 `awaiting_authorization` 且尚未创建会话的工人，同步释放槽位。未创建的待授权派发不阻塞结单或开启新轮次。Members 看板通过 `team.swarm_pool_decide` 提供一键批准和拒绝。待执行任务已有 worktree 时，调度器轮换空闲工人以承接任务。
 - **死认领**。认领持有者已退出时，允许 `cancel_task` 取消任务，池任务也可通过 `reassign_task` 改派。两条路径同步清理对应的 `workerPool` 绑定。
 
+#### v0.22.3 常驻工人会话标题
+
+- 创建工人时优先使用同角色的待领任务名，并附上角色与席位信息。没有可用任务名时使用带角色和席位信息的「蜂群工人」标题。可读标题取代原始工人 UUID。
+- 新认领提交后，调度器按会话串行异步更新标题，使用当前任务名。写入前复核认领仍有效，标题相同时跳过写入。宿主确认改名成功后刷新会话目录。
+
+#### v0.22.3 macOS APFS 重启容错
+
+macOS 重启导致 APFS 卷的 `st_dev` 重编号时，Swarm 仅在目录 `inode` 与同卷边界均保持不变的情况下，自动迁移存储台账目录并持久化经核验的重启设备号别名。黑板读写、Swarm 仪表盘以及重启前已有常驻工人和退回工作树的身份校验均可恢复。目录被替换或跨卷时继续严格失败关闭，拒绝迁移台账和接受别名。
+
 #### v0.19.0 True Swarm 运行时
 
 以下票据、预留及绑定流程适用于沿用原调度协议的运行。v0.22 工人池使用上节的认领流程。
@@ -661,6 +670,10 @@ v0.21.1 新增两项预检。
 - `registerTeamRpcs` 将请求交给 `handleReloadIdleSessions`。沿用 `listAgents` 分页并按会话 ID 去重，限前台、未归档的 `idle`、`running` 和 `initializing` 会话。全部页面读取成功后才开始重载。任何一页查询失败均返回 `ok: false`、三个零计数和格式化错误。
 - 服务端逐个处理空闲候选，在每次 `reload()` 前调用可用的 `refresh()`。新快照显示已归档、转入后台或不再空闲时跳过。列表和复核中发现的 `running`、`initializing` 均计入 `skippedRunningCount`。缺少刷新接口、刷新请求被拒绝或未返回快照时沿用列表状态。复核与重载之间仍有竞态，设置页应由用户主动触发，等待期间禁用重复点击。
 - `reloadedCount` 统计成功次数。单个会话失败时递增 `failedCount` 并继续，仅保留首条经 `formatToolCallErrorText` 格式化的 `error`。扫描成功且无重载失败时返回 `ok: true` 和 `error: null`，包括没有空闲候选的情况。
+
+#### 团队与 Swarm 工具时间线（v0.22.3）
+
+- 客户端通过 `addTimelineTransformer` 识别 `team_swarm_board`、`team_swarm_plan`、`team_rename_session`、`team_update_member_model` 和 `team_desktop_qa_lock`，并通过 `addTimelineRenderer` 渲染可展开的紧凑单行。折叠行显示本地化工具名，摘要覆盖各工具支持的动作、裁决、状态和报错，展开后可查看调用详情。摘要和详情支持英文与简体中文。
 
 #### 名册调用时间线详情（v0.3.4 起）
 

@@ -1415,5 +1415,111 @@
     "syncUnresolvedBadge": "未解析",
     "syncTargetHint": "目标：{{target}}",
     "rawOutputTitle": "工具返回"
+  },
+  "toolTimeline": {
+    "status": {
+      "running": "执行中",
+      "completed": "已完成",
+      "failed": "失败",
+      "canceled": "已取消"
+    },
+    "tools": {
+      "team_swarm_board": "蜂群黑板",
+      "team_swarm_plan": "蜂群计划",
+      "team_rename_session": "重命名指挥会话",
+      "team_update_member_model": "调整成员模型",
+      "team_desktop_qa_lock": "桌面验收锁"
+    },
+    "boardActions": {
+      "read": "读取",
+      "events": "查看事件",
+      "claim": "认领任务",
+      "claim_next": "认领下一项任务",
+      "update": "更新任务",
+      "post": "发送消息",
+      "resolve": "裁决任务",
+      "complete_run": "结束运行",
+      "reset_corrupted": "重置损坏运行",
+      "claim_files": "认领文件锁",
+      "release_files": "释放文件锁",
+      "send_back": "退回返工",
+      "set_brief": "提交简报",
+      "post_tasks": "追加任务",
+      "propose_tasks": "提议任务"
+    },
+    "boardResolutions": {
+      "accept_contract": "接受契约",
+      "unblock_task": "解除阻塞",
+      "reassign_task": "重新分配",
+      "drop_task": "放弃任务",
+      "set_integration_status": "更新合入状态",
+      "settle_returned_worktree": "结算退回工作树",
+      "reprioritize": "调整优先级",
+      "cancel_task": "取消任务",
+      "split_task": "拆分任务",
+      "settle_task": "结算任务",
+      "approve_task": "批准任务",
+      "reject_task": "驳回任务"
+    },
+    "boardPostKinds": {
+      "finding": "发布发现",
+      "contract": "发布契约",
+      "mention": "定向提醒",
+      "evidence": "提交证据",
+      "blocker": "回报阻塞"
+    },
+    "boardUpdateStatuses": {
+      "pending": "待认领",
+      "claimed": "已认领",
+      "in_progress": "进行中",
+      "blocked": "已阻塞",
+      "done": "已完成",
+      "failed": "失败"
+    },
+    "planActions": {
+      "tasks": "派发任务",
+      "tasksWithCount": "派发 {{count}} 项任务",
+      "fanout": "扇出任务",
+      "fanoutWithCount": "扇出 {{count}} 项任务",
+      "pool_scale": "调整工人池",
+      "manual": "手动派发计划"
+    },
+    "renameActions": {
+      "rename": "重命名会话",
+      "renameTo": "重命名会话为「{{target}}」"
+    },
+    "modelActions": {
+      "set_model": "调整成员模型",
+      "clear_role": "重置成员模型",
+      "clear_all": "恢复全部默认模型"
+    },
+    "desktopQaActions": {
+      "acquire": "申请锁",
+      "status": "查看锁状态",
+      "renew": "续期锁",
+      "prepare_submit": "准备提交任务",
+      "bind_task": "绑定桌面任务",
+      "check_stop": "检查停止条件",
+      "release": "释放锁",
+      "prepare_plan": "准备验收计划",
+      "prepare_batch": "执行操作批次",
+      "record_batch": "记录批次结果",
+      "verify": "核验结果",
+      "device_acquire": "申请设备锁",
+      "device_release": "释放设备锁",
+      "sync_task": "同步任务状态",
+      "prepare_verification": "准备核验"
+    },
+    "ui": {
+      "expandA11y": "展开 {{label}}",
+      "collapseA11y": "收起 {{label}}",
+      "rawToolLabel": "工具：{{tool}}",
+      "summaryHeading": "摘要",
+      "detailHeading": "详情",
+      "errorHeading": "错误信息",
+      "noDetail": "本次调用暂无详情。",
+      "filesWithCount": "{{count}} 个文件",
+      "tasksWithCount": "{{count}} 项任务"
+    }
   }
 }

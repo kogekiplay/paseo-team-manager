@@ -102,6 +102,12 @@ export default function contribute(server: PluginServerContext, sessionTitleWrit
     homeDir, getSettings: effectiveSettings, isReady, catalogCache, store: swarmStore,
     getOpenSeq: id => runtime.opened.get(id)?.openSeq,
     getDesktopProtectedAgentIds,
+    async renameWorkerTitle(paseo, serverId, agentId, title, previousTitle) {
+      const result = await sessionTitleWriter.rename({ agentId, title, expectedServerId: serverId, signal: swarmRuntime.signal });
+      if (!result.ok || disposed) return;
+      swarmRuntime.rememberAgentTitle(paseo, serverId, agentId, title, previousTitle);
+      rpcServices.invalidate("directory", { id: agentId }, paseo);
+    },
     getAgentCapabilities(id) {
       const opened = runtime.opened.get(id);
       return opened && { ...opened.capabilities, workspaceManage: opened.workspaceManage };

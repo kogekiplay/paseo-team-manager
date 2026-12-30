@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, rmdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,6 +9,7 @@ import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeStat
 import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
+import { digest } from "../swarm-dispatch-recovery.ts";
 import { capabilities } from "./test-helpers.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
@@ -26,7 +27,7 @@ function success<T extends { ok: boolean }>(result: T) {
   return result as Extract<T, { ok: true }>;
 }
 
-async function fixture(t: TestContext, maxWorkerPosts = 16) {
+async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: SwarmRuntimeServiceOptions["renameWorkerTitle"]) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-w3a-"));
   const { serverId, workspaceId } = scope;
   const catalog = { version: "0:1" };
@@ -48,6 +49,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
   };
   const options: SwarmRuntimeServiceOptions = {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
+    renameWorkerTitle,
     getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
     catalogCache: { ensureFreshDetailed: async () => ({
       fresh: true, version: catalog.version, providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
@@ -116,7 +118,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
           assert.ok(auth.authorized);
           assert.ok(await auth.recordTools?.());
           assert.equal(await auth.recordTools?.(), false);
-          rows.set(opening.agentId, { ...root, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id,
+          rows.set(opening.agentId, { ...root, workspaceId, cwd, id: opening.agentId, parentAgentId: root.id, title: input.title,
             status: workspaceId === scope.workspaceId ? "running" : "idle",
             labels: input.labels, metadata: input.metadata });
           return ref(opening.agentId);
@@ -153,6 +155,60 @@ async function fixture(t: TestContext, maxWorkerPosts = 16) {
   };
 }
 
+test("done+next renames after commit once, even when the title writer throws and the request is replayed", async t => {
+  const calls: unknown[] = [];
+  const f = await fixture(t, 16, async (paseo, serverId, agentId, title, previousTitle) => {
+    calls.push({ sameHost: paseo === f.paseo, serverId, agentId, title, previousTitle, locked: f.runtime["store"].isRootLockHeld() });
+    throw new Error("writer unavailable");
+  });
+  await f.plan({ operationId: "start", tasks: [task("one"), task("two")], pool: pool(1) });
+  const first = await f.pull();
+  assert.equal(first.taskId, "one");
+  assert.deepEqual(calls, []);
+  const result = await f.done(first, true);
+  assert.ok("next" in result && result.next?.taskId === "two");
+  assert.equal(f.state().board.claims?.[0].taskId, "two");
+  const replay = await f.done(first, true);
+  assert.ok("replayed" in replay && replay.replayed);
+  assert.deepEqual(calls, [{ sameHost: true, serverId: scope.serverId, agentId: f.agent().id,
+    title: "[backend] Review two", previousTitle: "[backend] Review one", locked: false }]);
+});
+
+test("claim_next replaces an old resident title and skips another claim with the same title", async t => {
+  const titles: string[] = [];
+  const f = await fixture(t, 16, async (paseo, serverId, agentId, title, previousTitle) => {
+    titles.push(title);
+    f.runtime.rememberAgentTitle(paseo, serverId, agentId, title, previousTitle);
+  });
+  await f.plan({ operationId: "start", tasks: [task("one"), { ...task("two"), title: "Review one" }], pool: pool(2) });
+  f.agent(1).title = "[backend] " + f.worker(1).workerId;
+  const first = await f.pull(1);
+  assert.equal(first.taskId, "one");
+  const next = await f.done(first, true);
+  assert.ok("next" in next && next.next?.taskId === "two");
+  assert.deepEqual(titles, ["[backend] #2 Review one"]);
+});
+
+test("a scheduler handoff rings the doorbell while the session title write is still pending", async t => {
+  const titles: string[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  const f = await fixture(t, 16, async (_paseo, _serverId, _agentId, title) => {
+    titles.push(title);
+    await pending;
+  });
+  await f.plan({ operationId: "start", tasks: [task("queued")], pool: pool(1) });
+  f.agent().title = "[backend] 蜂群工人";
+  f.agent().status = "idle";
+  const ring = t.mock.method(f.runtime["doorbell"](f.paseo, scope.serverId), "ring");
+  await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+  assert.equal(f.state().board.claims?.[0].taskId, "queued");
+  assert.deepEqual(titles, ["[backend] Review queued"]);
+  assert.ok(ring.mock.calls.some(call => call.arguments[1] === f.agent().id));
+  release();
+});
+
 test("a stable pool survives catalog recovery and restart through worker launch and assignment", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });
@@ -171,6 +227,59 @@ test("a stable pool survives catalog recovery and restart through worker launch 
   await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
   assert.equal(f.state().board.claims?.[0].taskId, "review");
 });
+
+for (const workspaceId of ["main", "tree"]) {
+  test("scheduler reuses the same resident on " + workspaceId + " after the claim volume is renumbered", async t => {
+    const f = await fixture(t);
+    const directory = join(f.root.cwd, "state");
+    f.root.cwd = join(f.root.cwd, "main");
+    await mkdir(f.root.cwd);
+    f.workspaces.get("main")!.workspaceDirectory = f.root.cwd;
+    const worktree = workspaceId === "tree";
+    if (worktree) {
+      const tree = join(f.root.cwd, "tree");
+      execFileSync("git", ["init", "-q", "-b", "main", f.root.cwd]);
+      execFileSync("git", ["worktree", "add", "--orphan", "-b", "topic", tree], { cwd: f.root.cwd, stdio: "pipe" });
+      f.workspaces.set("tree", { id: "tree", workspaceDirectory: tree, workspaceKind: "worktree", projectId: "project",
+        parentWorkspaceId: scope.workspaceId, branch: "topic", metadata: {} });
+    }
+    const target = worktree ? { isolation: "worktree", existingWorkspaceId: "tree", branchName: "topic" } : {};
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [
+      { ...task("before"), ...target }, { ...task("after"), isolation: worktree ? "worktree" : "inherit", dependsOn: ["before"] },
+    ] });
+    const agent = f.agent();
+    assert.equal(agent.workspaceId, workspaceId);
+    agent.status = "running";
+    await f.done(f.state().board.claims?.[0] ?? await f.pull());
+    const { dev, ino } = await stat(agent.cwd, { bigint: true });
+    const oldDev = String(dev + 1n);
+    const key = JSON.stringify([scope.serverId, oldDev, String(ino)]);
+    const checkoutDigest = digest(worktree ? oldDev + ":" + ino : JSON.stringify([{ checkoutKey: key, directoryKey: key }]));
+    const job = f.state().workerDispatchJobs![0];
+    assert.notEqual(job.checkoutDigest, checkoutDigest);
+    success(await f.runtime["store"].saveState(f.state(), { workerDispatchJobs: [{ ...job, checkoutDigest }] }));
+    const ledger = await stat(directory, { bigint: true });
+    const fence = directory + ".claims-v1";
+    await f.restart();
+    await rename(join(fence, "v1-" + ledger.dev + "-" + ledger.ino), join(fence, "v1-" + oldDev + "-" + ledger.ino));
+    success(await f.board({ action: "read" }, agent));
+    assert.deepEqual(f.runtime["store"].getMigratedDeviceAliases(), { currentDev: String(dev), priorDevs: [oldDev] });
+    await rename(agent.cwd, agent.cwd + "-old");
+    await mkdir(agent.cwd);
+    const replaced = await f.runtime["schedulerHost"](f.paseo, rootKey);
+    assert.ok(replaced && !replaced.evidence.has(job.workerId));
+    await rmdir(agent.cwd);
+    await rename(agent.cwd + "-old", agent.cwd);
+    const host = await f.runtime["schedulerHost"](f.paseo, rootKey);
+    assert.ok(host?.evidence.get(job.workerId)?.verifiedTaskIds.has("after"));
+    agent.status = "idle";
+    await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+    assert.equal(f.state().board.claims?.[0]?.taskId, "after");
+    assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+    assert.equal(f.state().workerPool?.workers.length, 1);
+    assert.equal(f.state().workerDispatchJobs?.[0].checkoutDigest, checkoutDigest);
+  });
+}
 
 test("a closed resident resumes with a parent label across concurrent board writes but rejects stale placement", async t => {
   const f = await fixture(t);

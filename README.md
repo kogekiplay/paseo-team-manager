@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.22.2 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.22.3 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -393,6 +393,14 @@ Swarm proactively withdraws stale reminders via the host’s `queue.withdraw`, i
 - Explicit scale-down immediately retires idle workers and workers awaiting authorization whose sessions have yet to be created, freeing their slots. Uncreated workers awaiting authorization no longer block closeout or a new round. Swarm rotates idle workers to serve tasks in existing worktrees.
 - If a claim holder has exited, use `cancel_task` to cancel the task or `reassign_task` for a pool task. Both actions clear the corresponding `workerPool` binding.
 
+#### Resident worker titles in v0.22.3
+
+Swarm creates each resident worker with a readable session title based on a pending task for its role. If there is no usable task title, it uses a role-based label, with seat numbers for additional workers. These titles replace raw worker UUIDs. Once a worker claims a task, Swarm updates the session title asynchronously to show the current task.
+
+#### macOS APFS restart recovery in v0.22.3
+
+When a macOS restart renumbers an APFS volume's `st_dev`, Swarm verifies that the directory's `inode` and same-volume boundary still match. It automatically migrates the Swarm storage ledger directory and records the verified reboot device-number alias. Board reads and writes, the Swarm Dashboard, and access to resident workers and returned worktrees from before the restart resume automatically. Recovery fails closed if the directory was replaced or the volume boundary changed.
+
 #### Dispatch settings and legacy runs
 
 In v0.21, `swarmMode.dispatchStyle` controls how the Commander and Leads divide work. The default `balanced` style groups related work. Use `aggressive` for high fan-out across independent modules, tests or reviews. Check `team_get_roster` for running, reserved and pending wake-up counts before planning. Both styles share the same capacity and write restrictions.
@@ -671,6 +679,10 @@ v0.8.2 adds the `team.reload_idle_sessions` RPC for an explicit action in global
 The server skips archived, background, closed and errored sessions. It counts running and initializing sessions as busy and rechecks each idle candidate just before reloading it. If a refresh is unavailable, fails or returns no snapshot, the server uses the listed state. Paseo checks and reloads in separate calls, so a turn that starts in between could still be interrupted.
 
 The response gives `reloadedCount`, `skippedRunningCount` and `failedCount`. Individual failures leave the remaining sessions eligible and return `ok: false` with the first message in `error`. A listing failure returns `ok: false` and zero counts before any reload. A successful scan with no idle sessions returns `ok: true` and `reloadedCount: 0`.
+
+## Team and Swarm tool timeline
+
+In v0.22.3, calls to `team_swarm_board`, `team_swarm_plan`, `team_rename_session`, `team_update_member_model`, and `team_desktop_qa_lock` appear as compact, single-line timeline entries in English and Simplified Chinese. Each collapsed row uses a localized tool label and summarizes actions, resolutions, statuses, and errors. Expand it to see the call details.
 
 ## Roster timeline details
 

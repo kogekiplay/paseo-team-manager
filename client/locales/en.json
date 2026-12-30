@@ -1415,5 +1415,111 @@
     "syncUnresolvedBadge": "Unresolved",
     "syncTargetHint": "Target: {{target}}",
     "rawOutputTitle": "Tool output"
+  },
+  "toolTimeline": {
+    "status": {
+      "running": "Running",
+      "completed": "Completed",
+      "failed": "Failed",
+      "canceled": "Canceled"
+    },
+    "tools": {
+      "team_swarm_board": "Swarm board",
+      "team_swarm_plan": "Swarm plan",
+      "team_rename_session": "Rename commander session",
+      "team_update_member_model": "Update member model",
+      "team_desktop_qa_lock": "Desktop QA lock"
+    },
+    "boardActions": {
+      "read": "Read",
+      "events": "View events",
+      "claim": "Claim task",
+      "claim_next": "Claim next task",
+      "update": "Update task",
+      "post": "Send message",
+      "resolve": "Resolve task",
+      "complete_run": "End run",
+      "reset_corrupted": "Reset corrupted run",
+      "claim_files": "Claim file locks",
+      "release_files": "Release file locks",
+      "send_back": "Send back for rework",
+      "set_brief": "Submit brief",
+      "post_tasks": "Add tasks",
+      "propose_tasks": "Propose tasks"
+    },
+    "boardResolutions": {
+      "accept_contract": "Accept contract",
+      "unblock_task": "Unblock task",
+      "reassign_task": "Reassign task",
+      "drop_task": "Drop task",
+      "set_integration_status": "Update merge status",
+      "settle_returned_worktree": "Settle returned worktree",
+      "reprioritize": "Change priority",
+      "cancel_task": "Cancel task",
+      "split_task": "Split task",
+      "settle_task": "Settle task",
+      "approve_task": "Approve task",
+      "reject_task": "Reject task"
+    },
+    "boardPostKinds": {
+      "finding": "Post finding",
+      "contract": "Post contract",
+      "mention": "Mention teammate",
+      "evidence": "Submit evidence",
+      "blocker": "Report blocker"
+    },
+    "boardUpdateStatuses": {
+      "pending": "Pending",
+      "claimed": "Claimed",
+      "in_progress": "In progress",
+      "blocked": "Blocked",
+      "done": "Done",
+      "failed": "Failed"
+    },
+    "planActions": {
+      "tasks": "Dispatch tasks",
+      "tasksWithCount": "Dispatch tasks ({{count}})",
+      "fanout": "Fan out tasks",
+      "fanoutWithCount": "Fan out tasks ({{count}})",
+      "pool_scale": "Adjust worker pool",
+      "manual": "Manual dispatch plan"
+    },
+    "renameActions": {
+      "rename": "Rename session",
+      "renameTo": "Rename session to \"{{target}}\""
+    },
+    "modelActions": {
+      "set_model": "Update member model",
+      "clear_role": "Reset member model",
+      "clear_all": "Restore all default models"
+    },
+    "desktopQaActions": {
+      "acquire": "Request lock",
+      "status": "Check lock status",
+      "renew": "Renew lock",
+      "prepare_submit": "Prepare task submission",
+      "bind_task": "Bind desktop task",
+      "check_stop": "Check stop conditions",
+      "release": "Release lock",
+      "prepare_plan": "Prepare QA plan",
+      "prepare_batch": "Run action batch",
+      "record_batch": "Record batch results",
+      "verify": "Verify results",
+      "device_acquire": "Request device lock",
+      "device_release": "Release device lock",
+      "sync_task": "Sync task status",
+      "prepare_verification": "Prepare verification"
+    },
+    "ui": {
+      "expandA11y": "Expand {{label}}",
+      "collapseA11y": "Collapse {{label}}",
+      "rawToolLabel": "Tool: {{tool}}",
+      "summaryHeading": "Summary",
+      "detailHeading": "Details",
+      "errorHeading": "Error",
+      "noDetail": "No details are available for this call.",
+      "filesWithCount": "Files: {{count}}",
+      "tasksWithCount": "Tasks: {{count}}"
+    }
   }
 }

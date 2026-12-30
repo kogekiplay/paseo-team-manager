@@ -9,7 +9,7 @@ import { SwarmDispatchIdentifierSchema as id, type SwarmBoard } from "../shared/
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
 import { collectWorkerSlots } from "../shared/swarm-capacity.ts";
 import { SWARM_POOL_PROTOCOL_VERSION } from "../shared/swarm-mode.ts";
-import { formatSwarmAgentTitle } from "../shared/swarm-plan.ts";
+import { formatSwarmAgentTitle, isSafeSwarmPublicText, sanitizeSwarmReadableMessage } from "../shared/swarm-plan.ts";
 import {
   buildSwarmWorkerMarkers, matchesSwarmRunScope, parseSwarmWorkerMarkers, SWARM_LABEL_KEYS,
   type SwarmRunScope, type SwarmScopeAgentRecord,
@@ -32,12 +32,36 @@ import {
 } from "./swarm-launch-policy.ts";
 import type { SwarmCrossProviderOptions } from "./swarm-mode-ceiling.ts";
 import { boundedRead } from "./swarm-scope.ts";
-import type { SwarmRootRuntimeState } from "./swarm-store.ts";
+import type { SwarmRootRuntimeState, SwarmStore } from "./swarm-store.ts";
+import { substituteRebootDevice } from "./swarm-workspace.ts";
 
 const epochKey = PLUGIN_ID + ".swarm-worker-epoch";
 const digestSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const welcome = '先用 team_swarm_board(action:"read") 核实工人绑定、边界与依赖，就绪再领取匹配的任务。未授权则停止。';
 type WorkerIdentity = SwarmRunScope & { workerId: string; workerEpoch: number };
+
+export function formatSwarmWorkerTitle(
+  root: SwarmRootRuntimeState, { workerId, roleId }: Pick<PoolWorker, "workerId" | "roleId">, assignedTitle?: string,
+) {
+  const role = roleId.toLowerCase();
+  const seats = (root.workerPool?.workers ?? []).filter(worker =>
+    worker.state !== "retired" && worker.roleId.toLowerCase() === role);
+  const seatIndex = Math.max(1, seats.findIndex(worker => worker.workerId === workerId) + 1);
+  // A newly created worker has no binding yet. Its actual claim supersedes this preview.
+  let title = assignedTitle;
+  if (title === undefined) {
+    const pending = root.board.tasks.filter(task =>
+      task.roleId.toLowerCase() === role && task.status === "pending" && !task.dropped);
+    title = (pending[seatIndex - 1] ?? pending[0])?.title;
+  }
+  const readable = sanitizeSwarmReadableMessage(title ?? "", 48).trim();
+  if (readable && readable !== "[REDACTED]") {
+    // Removing a repeated role prefix can expose a host path at the start of the title.
+    const candidate = formatSwarmAgentTitle(roleId, readable, seatIndex);
+    if (isSafeSwarmPublicText(candidate) && !/~[\\/]/.test(candidate)) return candidate;
+  }
+  return formatSwarmAgentTitle(roleId, "蜂群工人", seatIndex);
+}
 
 export function swarmWorkerDispatchIdentity(input: WorkerIdentity) {
   const { serverId, rootCommanderId, runId, generation, workerId, workerEpoch } = input;
@@ -247,6 +271,7 @@ export function validWorkerOpen(job: SwarmWorkerDispatchJob, request: SwarmWorke
 
 export interface SwarmWorkerExecution {
   paseo: HostPaseoApi;
+  store: Pick<SwarmStore, "getMigratedDeviceAliases">;
   port: SwarmWorkerDispatchPort;
   signal: AbortSignal;
   /** Shared only for concurrent preflight probes, never across open or send boundaries. */
@@ -278,7 +303,7 @@ type Change = Partial<Pick<SwarmWorkerDispatchJob, "configDigest" | "checkoutDig
 // One execution follows one immutable expected job at a time. A sibling's poolVersion
 // change is harmless, but a replacement lease, epoch or worker transition fences every continuation.
 export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJob, execution: SwarmWorkerExecution) {
-  const { port, signal, now, leases, paseo } = execution;
+  const { port, signal, now, leases, paseo, store } = execution;
   const { serverId, rootCommanderId, parentAgentId, callerWorkspaceId, preallocatedAgentId, initialMessageId } = expected;
   let job = expected;
 
@@ -366,7 +391,8 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
       throw new DispatchFailure("MODE_CEILING_UNVERIFIED");
     }
     const placement = job.targetWorkspaceId ? await execution.placement(job, context) : undefined;
-    if (job.checkoutDigest && (!placement || digest(placement.identity) !== job.checkoutDigest)) {
+    if (job.checkoutDigest && (!placement || !substituteRebootDevice(placement.identity, store.getMigratedDeviceAliases())
+      .some(candidate => digest(candidate) === job.checkoutDigest))) {
       throw new DispatchFailure("CHECKOUT_UNVERIFIED");
     }
     const targetCwd = placement?.directory ?? context.callerCwd;
@@ -485,7 +511,7 @@ export async function executeSwarmWorkerDispatch(expected: SwarmWorkerDispatchJo
     try {
       const handle = await boundedRead(() => execution.track(paseo.workspaces.ref(job.targetWorkspaceId!).agents.create({
         agentId: preallocatedAgentId, idempotencyKey: job.agentIdempotencyKey, parent: parentAgentId,
-        title: formatSwarmAgentTitle(job.roleId, job.workerId), config: approval.launchConfig, ...markers(job),
+        title: formatSwarmWorkerTitle(live().root, job), config: approval.launchConfig, ...markers(job),
         onEvent(event) {
           if (event.idempotencyKey !== creating.agentIdempotencyKey) return;
           uncertain ||= !!event.outcomeUnknown;

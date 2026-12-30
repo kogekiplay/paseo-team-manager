@@ -19,6 +19,69 @@ interface PhysicalDirectory {
   deviceInode: string;
 }
 
+export interface DeviceRebootAliases {
+  readonly currentDev: string;
+  readonly priorDevs: readonly string[];
+}
+
+const deviceInodePattern = /^(\d+):(\d+)$/;
+
+export function equivalentDeviceInode(
+  stored: string, current: string, aliases?: DeviceRebootAliases | null,
+): boolean {
+  if (stored === current) return true;
+  if (!aliases) return false;
+  const prior = deviceInodePattern.exec(stored);
+  const live = deviceInodePattern.exec(current);
+  return !!prior && !!live && live[1] === aliases.currentDev &&
+    prior[2] === live[2] && aliases.priorDevs.includes(prior[1]);
+}
+
+function checkoutTuple(key: unknown): [string, string, string] {
+  if (typeof key !== "string") throw new Error("Invalid checkout key");
+  const tuple = JSON.parse(key);
+  if (!Array.isArray(tuple) || tuple.length !== 3 || !tuple.every(value => typeof value === "string")) {
+    throw new Error("Invalid checkout tuple");
+  }
+  return [tuple[0], tuple[1], tuple[2]];
+}
+
+export function substituteRebootDevice(identity: string, aliases?: DeviceRebootAliases | null): string[] {
+  if (!aliases?.priorDevs.length) return [identity];
+  const { currentDev, priorDevs } = aliases;
+  const worktree = deviceInodePattern.exec(identity);
+  if (worktree && worktree[1] === currentDev) {
+    return [...new Set([identity, ...priorDevs.map(dev => dev + ":" + worktree[2])])];
+  }
+  if (!identity.startsWith("[")) return [identity];
+  try {
+    const locations = JSON.parse(identity);
+    if (!Array.isArray(locations)) return [identity];
+    // verifyCheckout records both the workspace root and the caller's cwd.
+    // Also recognize receipts containing just the serialized directory keys.
+    const paired = typeof locations[0] !== "string";
+    const keys = locations.map(location => {
+      if (!paired) return [checkoutTuple(location)];
+      if (!location || typeof location !== "object" || Object.keys(location).length !== 2) {
+        throw new Error("Invalid checkout location");
+      }
+      return [checkoutTuple(location.checkoutKey), checkoutTuple(location.directoryKey)];
+    });
+    if (!keys.some(row => row.some(([, dev]) => dev === currentDev))) return [identity];
+    const candidates = new Set([identity]);
+    for (const prior of priorDevs) {
+      candidates.add(JSON.stringify(keys.map(row => {
+        const [checkoutKey, directoryKey] = row.map(([serverId, dev, ino]) =>
+          JSON.stringify([serverId, dev === currentDev ? prior : dev, ino]));
+        return paired ? { checkoutKey, directoryKey } : checkoutKey;
+      })));
+    }
+    return [...candidates];
+  } catch {
+    return [identity];
+  }
+}
+
 export interface VerifiedSwarmWorkspace extends PhysicalDirectory {
   ok: true;
   workspaceId: string;
@@ -61,6 +124,7 @@ interface WorkspaceScope {
   parentWorkspaceId: string;
   /** All Roots on this host. A missing index cannot establish safe reuse. */
   returnedWorktrees: readonly ReturnedWorktree[] | (() => readonly ReturnedWorktree[]);
+  deviceAliases?: DeviceRebootAliases | null;
   getDesktopProtectedAgentIds(): ReadonlySet<string>;
   scanAgents?: typeof scanSwarmHostAgents;
   signal?: AbortSignal;
@@ -226,7 +290,9 @@ async function checkReturned(paseo: HostPaseoApi | null, input: ExistingSwarmWor
       for (const path of directories) {
         const other = await identity(path);
         if (await includesDirectory(target, other) || await includesDirectory(other, target)) return blocked;
-        if (tree.deviceInode && tree.deviceInode !== other.deviceInode) throw new Error("Returned identity changed");
+        if (tree.deviceInode && !equivalentDeviceInode(tree.deviceInode, other.deviceInode, input.deviceAliases)) {
+          throw new Error("Returned identity changed");
+        }
       }
     }
   } catch {
