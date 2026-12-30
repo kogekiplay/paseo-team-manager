@@ -2891,12 +2891,15 @@ export class SwarmRuntimeService {
     const bell = this.doorbell(paseo, serverId);
     const recipients = await ringParentAlerts(bell, current);
     await Promise.allSettled(members.map(async member => {
-      if (recipients.has(member.agentId)) return;
+      if (recipients.has(member.agentId) || !deliveryReady(current, member)) return;
       const deliveryKey = swarmMemberDeliveryKey(member);
-      if (!deliveryReady(current, member) || (!current.deliveryState?.[deliveryKey]?.inFlightMessageId &&
-          !current.capacityDeferrals?.some(item => item.deliveryKey === deliveryKey) &&
-          !current.criticalAlerts?.some(alert => alert.deliveryKey === deliveryKey) &&
-          !current.pendingNotifications?.some(item => item.needsResync || item.deliveryKey === deliveryKey))) return;
+      const cursor = current.deliveryState?.[deliveryKey];
+      if (!cursor?.inFlightMessageId && !current.capacityDeferrals?.some(item => item.deliveryKey === deliveryKey)) {
+        // A completed user turn rings the lane after lifting the pause.
+        if (cursor?.pausedReason === "turn_failed" || cursor?.pausedReason === "user_canceled") return;
+        if (!current.criticalAlerts?.some(alert => alert.deliveryKey === deliveryKey) &&
+            !current.pendingNotifications?.some(item => item.needsResync || item.deliveryKey === deliveryKey)) return;
+      }
       await bell.ring(rootCommanderId, member.agentId, { deliveryKey });
     }));
   }

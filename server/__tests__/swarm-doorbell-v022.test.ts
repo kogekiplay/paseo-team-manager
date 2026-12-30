@@ -10,7 +10,7 @@ import {
 import { appendSwarmEvents, readSwarmJournal } from "../../shared/swarm-events.ts";
 import {
   computeSwarmEndedAlerts, computeSwarmWakeRoutes, memberFor, projectVisibleSwarmMessages, swarmClaimTicket,
-  swarmMemberDeliveryKey, type SwarmRoutingMember,
+  swarmMemberDeliveryKey, SWARM_DOORBELL_LIMITS, type SwarmRoutingMember,
 } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
 import { enqueueSwarmTasks } from "../../shared/swarm-task-pool.ts";
@@ -310,6 +310,197 @@ function deferBlocker(root: SwarmDoorbellRoot) {
   }];
   return { deliveryKey, eventSeq };
 }
+
+function deferMention(root: SwarmDoorbellRoot, recipient = parent) {
+  root.peerWakeEnabled = true;
+  const sender = recipient.agentId === "root" ? root.members[1] : parent;
+  const messageId = "mention-" + readSwarmJournal(root).seq;
+  const message = { messageId, authorAgentId: sender.agentId, authorRoleId: sender.roleId, kind: "mention" as const,
+    summary: messageId, body: messageId, revision: root.board.revision, createdAtMs: 7,
+    toAgentIds: [recipient.agentId], toTaskIds: [], toRoleIds: [] };
+  root.board = { ...root.board, messages: [...root.board.messages, message] };
+  root.journal = appendSwarmEvents(readSwarmJournal(root), [{
+    kind: "message_posted", actorAgentId: sender.agentId, messageId,
+  }], { atMs: 7, revision: root.board.revision });
+  const throughSeq = root.journal.seq;
+  const deliveryKey = swarmMemberDeliveryKey(recipient);
+  root.pendingNotifications = [...root.pendingNotifications ?? [], {
+    deliveryKey, actorAgentId: sender.agentId, wakeReason: "mention", fromSeq: throughSeq, throughSeq,
+  }];
+  return throughSeq;
+}
+
+for (const pausedReason of ["turn_failed", "user_canceled"] as const) {
+  test("a " + pausedReason + " wake is recorded once per batch across restarts and delivered on resume", async t => {
+    const root = legacy();
+    const key = swarmMemberDeliveryKey(parent);
+    root.deliveryState = { [key]: { ...initialSwarmDeliveryState(0), pausedReason } };
+    const first = deferMention(root);
+    const { bell, deps, queue, restart } = host(t, root);
+    const commits = t.mock.method(deps, "commitRootPatch");
+    await bell.ring("root", "root");
+    await bell.flush("root", "root");
+    const restored = await restart();
+    await restored.ring("root", "root");
+    await restored.flush("root", "root");
+    assert.equal(commits.mock.callCount(), 1);
+    assert.partialDeepStrictEqual(root.journal!.events.at(-1), {
+      deliveryStatus: "suppressed", summary: pausedReason, throughSeq: first,
+    });
+    const second = deferMention(root);
+    await restored.flush("root", "root");
+    await restored.ring("root", "root");
+    assert.equal(commits.mock.callCount(), 2);
+    assert.deepEqual(root.journal!.events.filter(event => event.deliveryStatus === "suppressed")
+      .map(event => event.throughSeq), [first, second]);
+    assert.equal(root.pendingNotifications?.length, 2);
+    assert.equal(queue.size, 0);
+
+    root.deliveryState[key].pausedReason = null;
+    await restored.markTurnEnded("root", "completed", { rootId: "root", deliveryKey: key });
+    assert.equal(queue.size, 1);
+    assert.equal(root.deliveryState[key].lastNudgedSeq, second);
+    assert.deepEqual(root.pendingNotifications, []);
+    assert.equal(root.journal!.events.at(-1)?.deliveryStatus, "queued");
+  });
+}
+
+test("suppression survives journal eviction, clears deferrals and tracks a changed pause reason", async t => {
+  const root = legacy();
+  const deliveryKey = swarmMemberDeliveryKey(parent);
+  root.deliveryState = { [deliveryKey]: { ...initialSwarmDeliveryState(0), pausedReason: "turn_failed" } };
+  deferMention(root);
+  const { bell, deps } = host(t, root);
+  const commits = t.mock.method(deps, "commitRootPatch");
+  await bell.flush("root", "root");
+  const seq = root.journal!.seq;
+  root.journal = { seq, evictedThroughSeq: seq, events: [] };
+  await bell.ring("root", "root");
+  assert.equal(commits.mock.callCount(), 1);
+  root.capacityDeferrals = [{ deliveryKey, firstDeferredAtMs: 1, lastCheckedAtMs: 2, nextRetryAtMs: 20, reason: "total_cap" }];
+  await bell.flush("root", "root");
+  assert.deepEqual(root.capacityDeferrals, []);
+  assert.equal(root.journal.seq, seq);
+  root.deliveryState[deliveryKey].pausedReason = "user_canceled";
+  await bell.ring("root", "root");
+  await bell.flush("root", "root");
+  assert.equal(commits.mock.callCount(), 3);
+  assert.equal(root.journal.seq, seq + 1);
+  assert.equal(root.journal.events.at(-1)?.summary, "user_canceled");
+});
+
+test("a delivery outcome ends suppression only for its recipient", async t => {
+  const root = legacy();
+  const key = swarmMemberDeliveryKey(parent);
+  root.deliveryState = { [key]: { ...initialSwarmDeliveryState(0), pausedReason: "turn_failed" } };
+  deferMention(root);
+  const { bell, deps } = host(t, root);
+  const commits = t.mock.method(deps, "commitRootPatch");
+  await bell.ring("root", "root");
+  for (const [targetAgentId, deliveryStatus, expected] of [
+    ["a", "queued", 1], ["root", "failed", 2], ["root", "queued", 3],
+  ] as const) {
+    root.journal = appendSwarmEvents(readSwarmJournal(root), [{ kind: "peer_wake", targetAgentId, deliveryStatus }],
+      { atMs: 10, revision: root.board.revision });
+    await bell.flush("root", "root");
+    await bell.flush("root", "root");
+    assert.equal(commits.mock.callCount(), expected);
+  }
+});
+
+test("a closed recipient retires its critical alert and only its slice of a shared range", async t => {
+  const root = legacy();
+  root.board = structuredClone(root.board);
+  root.board.tasks[0].status = "blocked";
+  const { deliveryKey } = deferBlocker(root);
+  const fromSeq = deferMention(root);
+  const throughSeq = deferMention(root, root.members[1]);
+  root.pendingNotifications = [root.pendingNotifications![0], { needsResync: true, fromSeq, throughSeq }];
+  root.deliveryState = { [deliveryKey]: { ...initialSwarmDeliveryState(0), pausedReason: "closed" } };
+  const { bell, deps, queue } = host(t, root);
+  const commits = t.mock.method(deps, "commitRootPatch");
+  await bell.ring("root", "root");
+  await bell.flush("root", "root");
+  assert.equal(commits.mock.callCount(), 1);
+  assert.deepEqual(root.criticalAlerts, []);
+  assert.equal(root.deliveryState[deliveryKey].retiredThroughSeq, fromSeq);
+  assert.partialDeepStrictEqual(root.journal!.events.at(-1), { deliveryStatus: "suppressed", summary: "closed" });
+  assert.deepEqual(root.pendingNotifications, [{ needsResync: true, fromSeq, throughSeq }]);
+  await bell.flush("root", "a");
+  assert.deepEqual([...queue.values()].map(item => item.recipient), ["a"]);
+  assert.deepEqual(root.pendingNotifications, []);
+});
+
+test("a terminal task retires a frozen wake once while still accepting a late queue receipt", async t => {
+  const root = legacy();
+  root.board = structuredClone(root.board);
+  const key = swarmMemberDeliveryKey(root.members[1]);
+  const throughSeq = deferMention(root, root.members[1]);
+  const { bell, deps, queue } = host(t, root);
+  deps.sendAgentMessage = async () => { throw new Error("timeout"); };
+  await bell.flush("root", "a");
+  const messageId = root.deliveryState?.[key].inFlightMessageId;
+  assert.ok(messageId);
+  root.board.tasks[0].status = "done";
+  const commits = t.mock.method(deps, "commitRootPatch");
+  await bell.flush("root", "a");
+  await bell.flush("root", "a");
+  assert.equal(commits.mock.callCount(), 1);
+  assert.deepEqual(root.pendingNotifications, []);
+  assert.equal(root.deliveryState![key].inFlightMessageId, messageId);
+  queue.set(messageId, { recipient: "a", text: "accepted" });
+  await bell.flush("root", "a");
+  assert.equal(root.deliveryState![key].inFlightMessageId, null);
+  assert.equal(root.deliveryState![key].lastNudgedSeq, throughSeq);
+});
+
+for (const status of ["done", "failed"] as const) {
+  test("a " + status + " task retires the recipient's pending wake in one commit", async t => {
+    const root = legacy();
+    root.board = structuredClone(root.board);
+    deferMention(root, root.members[1]);
+    root.board.tasks[0].status = status;
+    const { bell, deps, queue } = host(t, root);
+    const commits = t.mock.method(deps, "commitRootPatch");
+    await bell.flush("root", "a");
+    await bell.ring("root", "a");
+    assert.equal(commits.mock.callCount(), 1);
+    assert.equal(queue.size, 0);
+    assert.deepEqual(root.pendingNotifications, []);
+    assert.partialDeepStrictEqual(root.journal!.events.at(-1), { deliveryStatus: "suppressed", summary: "INACTIVE" });
+  });
+}
+
+test("repeated rate-limited flushes keep the retry scheduled without writing duplicate events", async t => {
+  const root = legacy();
+  const key = swarmMemberDeliveryKey(parent);
+  root.deliveryState = { [key]: { ...initialSwarmDeliveryState(0), lastWakeAtMs: 10 } };
+  deferMention(root);
+  const { bell, deps, queue, restart } = host(t, root);
+  const commits = t.mock.method(deps, "commitRootPatch");
+  const timers = new Set<number>();
+  deps.setTimeoutFn = (_, delay) => {
+    timers.add(delay);
+    return delay;
+  };
+  deps.clearTimeoutFn = handle => { timers.delete(Number(handle)); };
+  await bell.flush("root", "root");
+  await bell.ring("root", "root");
+  await bell.flush("root", "root");
+  assert.equal(commits.mock.callCount(), 1);
+  assert.partialDeepStrictEqual(root.journal!.events.at(-1), { deliveryStatus: "suppressed", summary: "RATE_LIMIT" });
+  assert.deepEqual([...timers], [SWARM_DOORBELL_LIMITS.minRecipientIntervalMs]);
+  let now = 10;
+  deps.now = () => now;
+  const restored = await restart();
+  await restored.flush("root", "root");
+  assert.equal(commits.mock.callCount(), 1);
+  assert.equal(queue.size, 0);
+  now += SWARM_DOORBELL_LIMITS.minRecipientIntervalMs;
+  await restored.flush("root", "root");
+  assert.equal(queue.size, 1);
+  assert.deepEqual(root.pendingNotifications, []);
+});
 
 test("an old TASK_BLOCKED is suppressed at flush even when its task attempt did not change", async t => {
   for (const status of ["in_progress", "done", "failed", "dropped"] as const) {

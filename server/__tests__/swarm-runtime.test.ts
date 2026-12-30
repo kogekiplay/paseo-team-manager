@@ -2957,6 +2957,60 @@ for (const phase of ["beforeRename", "afterRename"] as const) {
   });
 }
 
+test("dashboard reads leave a failed Root's pending wake untouched until a new user turn completes", async t => {
+  const { runtime, env, dispatch, rows, board, paseo, state } = await fixture(t);
+  env.settings.swarmMode.peerWake = true;
+  const { runId, generation, dispatches } = success(await dispatch(plan("review")));
+  const open = nativeOpen(dispatches[0], "worker");
+  const worker = { ...root, id: open.agentId, parentAgentId: root.id, labels: open.labels };
+  rows.push(worker);
+  assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+  success(await board(claim("review"), worker));
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  const queue = t.mock.fn(async () => ({ held: false, items: [] }));
+  const sent: string[] = [];
+  t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
+    queue: { list: queue },
+    send: async () => { sent.push(id); },
+    timeline: { refetch: async () => ({ agentId: id, projection: "canonical",
+      entries: [{ turnId: "resume", item: { type: "user_message" } }] }) },
+  }));
+  await runtime.onAgentTurnBefore(paseo, root, "interrupted");
+  success(await board({ action: "post", operationId: "notify", taskId: "review", expectedVersion: 2,
+    messageKind: "mention", toAgentId: root.id, body: "Ready for review" }, worker));
+  await runtime.onAgentTurnAfter(paseo, root, "interrupted", "failed");
+  const pending = state().pendingNotifications;
+  assert.ok(pending?.length === 1 && !pending[0].needsResync);
+  const { deliveryKey, throughSeq } = pending[0];
+  assert.equal(state().board.status, "active");
+  assert.partialDeepStrictEqual(state().deliveryState?.[deliveryKey], {
+    pausedReason: "turn_failed", inFlightMessageId: null, lastOutcomeTurnId: "interrupted",
+  });
+
+  const suppressed = () => state().journal!.events.filter(event =>
+    event.kind === "peer_wake" && event.targetAgentId === root.id && event.deliveryStatus === "suppressed").length;
+  const count = suppressed();
+  const afterSeq = state().journal!.seq;
+  const options = { workspaceId: root.workspaceId, dashboardVersion: 1 } as const;
+  queue.mock.resetCalls();
+  for (let i = 0; i < 5; i++) {
+    const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, options);
+    assert.equal(snapshot?.summary?.eventSeq, afterSeq);
+    const page = await runtime.changes(paseo, { ...options, rootCommanderId: root.id, runId, generation, afterSeq });
+    assert.deepEqual(page?.events, []);
+    assert.equal(state().journal!.seq, afterSeq);
+    assert.equal(suppressed(), count);
+    assert.deepEqual(state().pendingNotifications, pending);
+  }
+  assert.equal(queue.mock.callCount(), 0);
+  assert.deepEqual(sent, []);
+  await runtime.onAgentTurnBefore(paseo, root, "resume");
+  await runtime.onAgentTurnAfter(paseo, root, "resume", "completed");
+  assert.deepEqual(sent, [root.id]);
+  assert.partialDeepStrictEqual(state().deliveryState?.[deliveryKey], { pausedReason: null, lastNudgedSeq: throughSeq });
+  assert.deepEqual(state().pendingNotifications ?? [], []);
+});
+
 test("an evicted anonymous after arriving before its successor consumes exactly one callback", async t => {
   const { runtime, dispatch, paseo, state } = await fixture(t);
   success(await dispatch(plan("retired")));

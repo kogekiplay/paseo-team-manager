@@ -177,6 +177,7 @@ interface Lane {
   recheckAt?: number;
   timer?: { handle: TimerHandle; at: number };
   awaitingStart?: string;
+  lastSuppressed?: { reason: string; throughSeq: number };
   redirect?: string;
 }
 type Authorizations = NonNullable<NonNullable<SwarmDeliveryState["inFlightPayload"]>["authorizations"]>;
@@ -943,6 +944,20 @@ function peerWake(member: { agentId: string; roleId?: string }, batch: WakeDetai
   return draft;
 }
 
+function recordedSuppression(root: SwarmDoorbellRoot, lane: Lane, reason: string, throughSeq: number) {
+  const events = readSwarmJournal(root).events;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.kind !== "peer_wake" || event.targetAgentId !== lane.agentId) continue;
+    if (event.deliveryStatus === "queued" || event.deliveryStatus === "failed") return;
+    if (event.deliveryStatus === "suppressed" && event.summary === reason &&
+        (event.throughSeq ?? 0) >= throughSeq) return event.throughSeq;
+  }
+  // The journal can roll over while the recipient is still paused.
+  const last = lane.lastSuppressed;
+  if (last?.reason === reason && last.throughSeq >= throughSeq) return last.throughSeq;
+}
+
 // A compacted Root range is not a broadcast. Recover only positive addressing evidence.
 function recoverRange(target: Target, events: readonly SwarmEvent[]): Intent[] {
   const { root, member, key } = target;
@@ -1490,8 +1505,9 @@ export class SwarmDoorbell {
     lane.timer = undefined;
   }
 
-  private clear(lane: Lane) {
+  private clear(lane: Lane, keepSuppression = false) {
     this.cancelTimer(lane);
+    if (!keepSuppression) lane.lastSuppressed = undefined;
     lane.awaitingStart = undefined;
     lane.recheckAt = undefined;
     lane.busy = false;
@@ -1525,7 +1541,9 @@ export class SwarmDoorbell {
         this.schedule(lane, this.now() + limits.minRecipientIntervalMs);
       } else this.clear(lane);
     }).finally(() => {
-      if (this.lanes.get(id) === lane && lane.tail === tail && !lane.timer && !lane.pending) this.lanes.delete(id);
+      if (this.lanes.get(id) !== lane || lane.tail !== tail) return;
+      lane.tail = undefined;
+      if (!lane.timer && !lane.pending && !lane.lastSuppressed) this.lanes.delete(id);
     });
     lane.tail = tail;
     return next;
@@ -1894,8 +1912,12 @@ export class SwarmDoorbell {
   }
 
   forgetAgent(rootId: string, agentId: string) {
-    const lane = this.lanes.get(JSON.stringify([rootId, agentId]));
-    if (lane) this.clear(lane);
+    const id = JSON.stringify([rootId, agentId]);
+    const lane = this.lanes.get(id);
+    if (lane) {
+      this.clear(lane);
+      if (!lane.tail) this.lanes.delete(id);
+    }
     const active = this.active.get(agentId);
     if (!active?.rootId || active.rootId === rootId) {
       this.active.delete(agentId);
@@ -2628,12 +2650,34 @@ export class SwarmDoorbell {
     const cleared = admitted ? clearDeferral(root, key) : {};
     const emit = (status: SwarmDeliveryStatus, summary: string, patch: SwarmDoorbellPatch = {}) =>
       this.commit(rootId, { ...cleared, ...patch }, peerWake(member, batch, status, summary));
+    const suppressOnce = async (reason: string, patch?: SwarmDoorbellPatch) => {
+      const recorded = recordedSuppression(root, lane, reason, batch.throughSeq);
+      if (recorded === undefined) await emit("suppressed", reason, patch);
+      else if (cleared.capacityDeferrals) await this.commit(rootId, cleared);
+      lane.lastSuppressed = { reason, throughSeq: recorded ?? batch.throughSeq };
+    };
     const paused = cursor.pausedReason;
     const task = root.board.tasks.find(item => item.taskId === member.taskId);
-    if (this.isStopped(agentId) || (paused && paused !== "circuit_breaker") ||
-        member.status === "error" || task?.status === "failed" || task?.status === "done") {
+    if (paused === "closed" || task?.status === "failed" || task?.status === "done") {
       this.clear(lane);
-      await emit("suppressed", paused ?? "INACTIVE");
+      const { throughSeq } = batch;
+      // A frozen batch survives pruning for late receipt checks above.
+      if ((cursor.retiredThroughSeq ?? 0) >= throughSeq) {
+        if (cleared.capacityDeferrals) await this.commit(rootId, cleared);
+        return;
+      }
+      const remaining = prune(root, key, throughSeq);
+      const retained = cursor.inFlightMessageId ||
+        remaining.pendingNotifications.some(item => item.needsResync && item.fromSeq <= throughSeq);
+      await emit("suppressed", paused ?? "INACTIVE", {
+        ...remaining,
+        ...(retained && { deliveryState: { ...root.deliveryState, [key]: { ...cursor, retiredThroughSeq: throughSeq } } }),
+      });
+      return;
+    }
+    if (this.isStopped(agentId) || (paused && paused !== "circuit_breaker") || member.status === "error") {
+      this.clear(lane, true);
+      await suppressOnce(paused ?? "INACTIVE");
       return;
     }
     if (cursor.nextRetryAtMs !== null && now < cursor.nextRetryAtMs) {
@@ -2665,12 +2709,16 @@ export class SwarmDoorbell {
     lane.busy = false;
     const { deadline, circuit } = rateDeadline(batch, target, history, now);
     if (deadline > now) {
-      const next = circuit ? { ...cursor, pausedReason: "circuit_breaker" as const, nextRetryAtMs: deadline } : cursor;
       this.schedule(lane, deadline);
-      await emit("suppressed", circuit ? "CIRCUIT_BREAKER" : "RATE_LIMIT",
-        { deliveryState: { ...root.deliveryState, [key]: next } });
+      if (circuit) {
+        const next = { ...cursor, pausedReason: "circuit_breaker" as const, nextRetryAtMs: deadline };
+        await emit("suppressed", "CIRCUIT_BREAKER", { deliveryState: { ...root.deliveryState, [key]: next } });
+      } else {
+        await suppressOnce("RATE_LIMIT", { deliveryState: { ...root.deliveryState, [key]: cursor } });
+      }
       return;
     }
+    lane.lastSuppressed = undefined;
     this.pending(lane, true);
     if (!flush && !cursor.inFlightMessageId && !cursor.retryCount) {
       if (cleared.capacityDeferrals) await this.commit(rootId, cleared);
@@ -2754,6 +2802,7 @@ export class SwarmDoorbell {
     const cleared = retired || root.canAdmitWake?.(agentId) !== false ? clearDeferral(root, key) : {};
     await this.commitParentChanges(root, { ...remaining, ...cleared, deliveryState: { ...root.deliveryState, [key]: next } },
       peerWake(member, batch, failure ? "failed" : "queued", code));
+    lane.lastSuppressed = undefined;
     if (this.disposed || this.active.has(agentId) || this.isStopped(agentId) ||
         (next.pausedReason && next.pausedReason !== "circuit_breaker")) return this.clear(lane);
     if (failure) {

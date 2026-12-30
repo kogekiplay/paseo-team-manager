@@ -49,9 +49,17 @@ export function TeamToolTimelineRow({
     data.status === "completed" ? null : t(`toolTimeline.status.${data.status}`);
   const label = [row.title, row.target, status].filter(Boolean).join(" · ");
 
-  const fontSize = theme.fontSize?.sm ?? 12;
-  const text = { fontSize, lineHeight: Math.round(fontSize * 1.45) };
-  const muted = [text, { color: colors.foregroundMuted }];
+  const rowFontSize = theme.fontSize?.base ?? 14;
+  const rowText = {
+    fontSize: rowFontSize,
+    lineHeight: Math.round(rowFontSize * 1.45),
+  };
+  const panelFontSize = theme.fontSize?.sm ?? 12;
+  const panelText = {
+    fontSize: panelFontSize,
+    lineHeight: Math.round(panelFontSize * 1.45),
+  };
+  const muted = [panelText, { color: colors.foregroundMuted }];
   const codeSize = theme.fontSize?.code ?? 12;
 
   return (
@@ -66,24 +74,16 @@ export function TeamToolTimelineRow({
             : t("toolTimeline.ui.expandA11y", { label })
         }
         onPress={() => setExpanded((previous) => !previous)}
-        style={({ pressed }) => [
-          styles.row,
-          pressed || expanded ? { backgroundColor: colors.surface1 } : null,
-        ]}
+        style={({ pressed }) => [styles.row, pressed ? styles.rowPressed : null]}
       >
-        <Icon
-          name={expanded ? "ChevronDown" : "ChevronRight"}
-          size={12}
-          color={colors.foregroundMuted}
-        />
-        <Icon name={row.icon} size={13} color={toneColor} />
+        <Icon name={row.icon} size={12} color={toneColor} />
         {/* One text line, so a narrow row cuts the target before the title. Expanding shows both in full. */}
         <Text
           numberOfLines={expanded ? undefined : 1}
           ellipsizeMode="tail"
           style={[
             styles.title,
-            text,
+            rowText,
             { color: colors[TITLE_COLORS[data.status]] },
           ]}
         >
@@ -97,9 +97,14 @@ export function TeamToolTimelineRow({
         {status ? (
           <View style={styles.status}>
             <View style={[styles.statusDot, { backgroundColor: toneColor }]} />
-            <Text style={[text, { color: statusColor }]}>{status}</Text>
+            <Text style={[rowText, { color: statusColor }]}>{status}</Text>
           </View>
         ) : null}
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronRight"}
+          size={12}
+          color={colors.foregroundMuted}
+        />
       </Pressable>
 
       {expanded ? (
@@ -116,7 +121,7 @@ export function TeamToolTimelineRow({
           {row.errorText ? (
             <View>
               <Text style={muted}>{t("toolTimeline.ui.errorHeading")}</Text>
-              <Text selectable style={[text, { color: colors.statusDanger }]}>
+              <Text selectable style={[panelText, { color: colors.statusDanger }]}>
                 {row.errorText}
               </Text>
             </View>
@@ -124,7 +129,7 @@ export function TeamToolTimelineRow({
           {row.subtitle ? (
             <View>
               <Text style={muted}>{t("toolTimeline.ui.summaryHeading")}</Text>
-              <Text selectable style={[text, { color: colors.foreground }]}>
+              <Text selectable style={[panelText, { color: colors.foreground }]}>
                 {row.subtitle}
               </Text>
             </View>
@@ -160,14 +165,19 @@ export function TeamToolTimelineRow({
 }
 
 const styles = StyleSheet.create({
+  // Matches the columns of Paseo's own tool rows: icon at the left edge, text 22px in.
   row: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 10,
     minHeight: 24,
-    paddingVertical: 3,
-    paddingHorizontal: 6,
+    paddingVertical: 2,
+    paddingLeft: 0,
+    paddingRight: 6,
     borderRadius: 6,
+  },
+  rowPressed: {
+    opacity: 0.78,
   },
   title: {
     flexShrink: 1,
@@ -191,9 +201,9 @@ const styles = StyleSheet.create({
     borderRadius: 6,
     borderLeftWidth: 2,
   },
-  // Lines the border up with the center of the chevron.
+  // Lines the border up with the center of the tool icon.
   panelInset: {
-    marginLeft: 11,
+    marginLeft: 5,
   },
   detailScroll: {
     flexGrow: 0,

@@ -620,16 +620,22 @@ describe("TeamToolTimelineRow", () => {
   it("renders a finished call as one quiet line", () => {
     const root = mountRow(completed).render();
     const row = find(root, "Pressable");
-    const { minHeight, paddingVertical, paddingHorizontal } = styleOf(row);
-    assert.deepEqual([minHeight, paddingVertical, paddingHorizontal], [24, 3, 6]);
-    assert.equal(styleOf(row).backgroundColor, undefined);
-    assert.equal(styleOf(row, true).backgroundColor, LIGHT.surface1);
-
+    const { minHeight, paddingVertical, paddingLeft, paddingRight, gap } = styleOf(row);
     assert.deepEqual(
-      findAll(row, "Icon").map(({ props }) => [props.name, props.size, props.color]),
+      [minHeight, paddingVertical, paddingLeft, paddingRight, gap],
+      [24, 2, 0, 6, 10],
+    );
+    assert.equal(styleOf(row).backgroundColor, undefined);
+    assert.equal(styleOf(row, true).opacity, 0.78);
+
+    const icons = findAll(row, "Icon");
+    assert.equal(row.children[0], icons[0]);
+    assert.equal(row.children.at(-1), icons[1]);
+    assert.deepEqual(
+      icons.map(({ props }) => [props.name, props.size, props.color]),
       [
+        ["LayoutGrid", 12, LIGHT.foregroundMuted],
         ["ChevronRight", 12, LIGHT.foregroundMuted],
-        ["LayoutGrid", 13, LIGHT.foregroundMuted],
       ],
     );
     // The title and target share one truncated line, and a finished call adds no status.
@@ -650,7 +656,7 @@ describe("TeamToolTimelineRow", () => {
       const root = mountRow({ ...completed, status }).render();
       assert.equal(styleOf(find(root, "Text")).color, LIGHT[title], status);
       assert.equal(styleOf(findText(root, label)).color, LIGHT[badge], status);
-      assert.equal(findAll(root, "Icon")[1].props.color, LIGHT[tone], status);
+      assert.equal(find(root, "Icon").props.color, LIGHT[tone], status);
       const [dot] = findAll(root, "View").filter(({ children }) => !children.length);
       assert.equal(styleOf(dot).backgroundColor, LIGHT[tone], status);
       // The badge keeps its width, so only the title line is cut in a narrow row.
@@ -665,10 +671,10 @@ describe("TeamToolTimelineRow", () => {
       for (const status of ["running", "completed", "failed", "canceled"] as const) {
         const errorText = status === "failed" ? "Rejected" : null;
         const row = mountRow({ ...completed, status, errorText }, { theme: { colors } });
-        // Collapsed rows sit on the chat background, expanded ones on surface1.
+        // The header sits on the chat background and only the detail panel uses surface1.
         for (const [root, background] of [
           [row.render(), colors.surface0],
-          [row.press(), colors.surface1],
+          [row.press().children[1] as RenderedNode, colors.surface1],
         ] as const) {
           for (const node of findAll(root, "Text")) {
             const ratio = contrast(String(styleOf(node).color), background);
@@ -682,8 +688,10 @@ describe("TeamToolTimelineRow", () => {
   it("expands into a light panel with the full text and collapses again", () => {
     const row = mountRow(completed);
     const root = row.press();
-    assert.equal(findAll(root, "Icon")[0].props.name, "ChevronDown");
-    assert.equal(styleOf(find(root, "Pressable")).backgroundColor, LIGHT.surface1);
+    const header = find(root, "Pressable");
+    const chevron = header.children.at(-1) as RenderedNode;
+    assert.equal(chevron.props.name, "ChevronDown");
+    assert.equal(styleOf(header).backgroundColor, undefined);
     assert.equal(find(root, "Text").props.numberOfLines, undefined);
 
     const panel = root.children[1] as RenderedNode;
@@ -749,7 +757,7 @@ describe("TeamToolTimelineRow", () => {
   });
 
   it("adapts to compact layouts, platforms, themes, and font sizes", () => {
-    const fontSize = { sm: 15, code: 14 } as PluginTheme["fontSize"];
+    const fontSize = { base: 15, sm: 13, code: 14 } as PluginTheme["fontSize"];
     const failed = { ...completed, status: "failed", errorText: "Rejected" } as const;
     for (const colors of [LIGHT, DARK]) {
       for (const compact of [false, true]) {
@@ -758,14 +766,28 @@ describe("TeamToolTimelineRow", () => {
           const root = mountRow(failed, { compact, platform, theme }).press();
 
           // Narrow screens use the full width instead of indenting the panel.
-          const panel = styleOf(root.children[1] as RenderedNode);
-          assert.equal(panel.marginLeft, compact ? undefined : 11);
-          assert.equal(panel.borderLeftColor, colors.border);
+          const panel = root.children[1] as RenderedNode;
+          assert.equal(styleOf(panel).marginLeft, compact ? undefined : 5);
+          assert.equal(styleOf(panel).borderLeftWidth, 2);
+          assert.equal(styleOf(panel).borderLeftColor, colors.border);
+
+          for (const node of [find(root, "Text"), findText(root, "失败")]) {
+            const style = styleOf(node);
+            assert.equal(style.fontSize, compact ? 15 : 14);
+            assert.equal(style.lineHeight, compact ? 22 : 20);
+          }
+          for (const label of [
+            "摘要",
+            "Board · revision 3",
+            "Rejected",
+            `工具：${failed.rawToolName}`,
+          ]) {
+            assert.equal(styleOf(findText(panel, label)).fontSize, compact ? 13 : 12);
+          }
 
           const code = styleOf(find(find(root, "ScrollView"), "Text"));
           assert.equal(code.fontFamily, platform === "ios" ? "Menlo" : "monospace");
           assert.equal(code.fontSize, compact ? 14 : 12);
-          assert.equal(styleOf(find(root, "Text")).fontSize, compact ? 15 : 12);
 
           const palette = new Set<unknown>(Object.values(colors));
           for (const node of findAll(root)) {
