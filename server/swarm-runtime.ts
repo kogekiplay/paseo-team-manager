@@ -126,6 +126,23 @@ interface TurnGeneration {
   sessionSeq?: number;
   deliveryKey?: string;
   hostTurnId?: string;
+  finishing?: Promise<void>;
+  userMessageAtStopMs?: number;
+}
+
+function userMessageTime(value: string | null | undefined) {
+  // null is a known empty history. Older hosts can omit the field entirely.
+  if (value === null) return 0;
+  const time = Date.parse(value ?? "");
+  return Number.isFinite(time) ? time : undefined;
+}
+
+function nextTurnGeneration(prior: TurnGeneration | undefined, sessionSeq?: number, deliveryKey?: string) {
+  const generation: TurnGeneration = { sessionSeq, deliveryKey };
+  if (prior && deliveryKey && prior.deliveryKey === deliveryKey && prior.sessionSeq === sessionSeq) {
+    generation.userMessageAtStopMs = prior.userMessageAtStopMs;
+  }
+  return generation;
 }
 
 const launchRejectionMessages = {
@@ -6782,7 +6799,7 @@ export class SwarmRuntimeService {
     return this.refreshAgent(paseo, agent, true);
   }
 
-  private turnScope(paseo: HostPaseoApi, agent: SwarmCaller) {
+  private turnScope(paseo: HostPaseoApi, agent: SwarmCaller, includeWelcome = false) {
     const serverId = swarmServerId(paseo, agent.id);
     if (!serverId || agent.background || this.disposed) return;
     for (const state of this.store.listLoadedRoots()) {
@@ -6791,7 +6808,8 @@ export class SwarmRuntimeService {
       if (rootId === agent.id) return { rootId, serverId, deliveryKey: swarmDeliveryKey({ runId, generation, rootCommanderId: rootId }) };
       const worker = state.workerPool?.workers.find(item => item.agentId === agent.id && item.state !== "retired");
       const job = worker && state.workerDispatchJobs?.find(item => item.workerId === worker.workerId);
-      if (job?.phase === "queued" && job.openedWithSwarmTools) {
+      if (job?.openedWithSwarmTools && (job.phase === "queued" ||
+          (includeWelcome && job.inFlightMessageId === job.initialMessageId))) {
         const claim = state.board.claims?.find(row => row.workerId === job.workerId && row.workerEpoch === job.workerEpoch);
         const deliveryKey = swarmDeliveryKey({ runId, generation, agentId: agent.id,
           dispatchId: claim?.claimId ?? job.workerId, attempt: job.workerEpoch });
@@ -6835,7 +6853,7 @@ export class SwarmRuntimeService {
     const evicted = this.evictedAnonymousTurns.get(agent.id) ?? 0;
     const prior = this.turnGenerations.get(agent.id);
     const ambiguous = turnId === null && agent.openSeq === undefined && !!prior;
-    const turnGeneration: TurnGeneration = { sessionSeq, deliveryKey: scope?.deliveryKey };
+    const turnGeneration = nextTurnGeneration(prior, sessionSeq, scope?.deliveryKey);
     this.turnGenerations.set(agent.id, turnGeneration);
     const idleWorker = scope?.workerId && !scope.claimId;
     const openSeq = bell.markTurnStarted(agent.id, {
@@ -6877,7 +6895,8 @@ export class SwarmRuntimeService {
       // Resolve the origin in the background so a slow host cannot hold up turn.before.
       const cursor = this.store.getState(serverId, current.rootId)?.deliveryState?.[current.deliveryKey];
       const active = this.turns.get(agent.id);
-      if (active === token && turnId && cursor?.pausedReason === "user_canceled" && cursor.lastOutcomeTurnId !== turnId) {
+      if (active === token && turnId && cursor?.pausedReason === "user_canceled" &&
+          cursor.lastOutcomeTurnId !== turnId && turnGeneration.userMessageAtStopMs === undefined) {
         active.origin = captureSwarmTurnOrigin({
           paseo, agentId: agent.id, serverId, turnId, signal: this.signal,
           isCurrent: () => this.turns.get(agent.id) === token,
@@ -6904,20 +6923,62 @@ export class SwarmRuntimeService {
     });
   }
 
+  private async reportWelcomeFailure(
+    paseo: HostPaseoApi, agentId: string, job: SwarmWorkerDispatchJob, currentTurn: () => boolean,
+  ) {
+    // The hook can precede send() returning and handBack/hold. The initial
+    // message is already durable while dispatching, and stays queued on failure.
+    const { serverId, rootCommanderId, initialMessageId, workerId, workerEpoch } = job;
+    const queue = await boundedRead(() => paseo.agents.ref(agentId).queue.list({ timeout: 2000 }), this.signal, 2000)
+      .catch(() => null);
+    if (!currentTurn() || !queue?.items.some(item => item.id === initialMessageId)) return;
+    const saved = await this.store.mutateRoot(serverId, rootCommanderId, state => {
+      if (!currentTurn() || !this.enabled()) return null;
+      const patch: SwarmRootPatch = { shouldCommit: currentTurn };
+      // One initial message per worker epoch. Its durable alert digest also
+      // fences replay after the recipient has read the alert or the plugin reloads.
+      stageSwarmParentAlert(state, patch, {
+        kind: "dispatch_failed", lastErrorCode: "TURN_START_FAILED", peerWakeRequired: false,
+        recipientId: rootCommanderId, progressEpoch: workerEpoch,
+        ticket: { ...job, taskId: workerId, taskAttempt: 1, dispatchId: initialMessageId, deliveryOwner: "doorbell" },
+      }, this.now());
+      return patch.parentAlerts || patch.parentAlertOverflows ? patch : null;
+    });
+    if (saved.ok) {
+      if (!saved.state.reconciled) await this.onAgentTurn(paseo, { id: rootCommanderId });
+      await this.doorbell(paseo, serverId).ring(rootCommanderId, rootCommanderId);
+    }
+  }
+
   async onAgentTurnAfter(
     paseo: HostPaseoApi, agent: SwarmCaller, turnId: string | null, outcome: TurnOutcome,
   ) {
     const serverId = swarmServerId(paseo, agent.id);
     if (!serverId || this.disposed || agent.background) return;
+    // The host does not await the previous after hook before trying the next
+    // start. Its rejection can race both refresh() and the old doorbell fence.
+    const previous = this.turnGenerations.get(agent.id);
+    if (turnId === null && outcome === "failed" && previous?.finishing) {
+      await previous.finishing;
+      if (this.turnGenerations.get(agent.id) !== previous ||
+          this.turnScope(paseo, agent)?.deliveryKey !== previous.deliveryKey) return;
+    }
     const before = this.turns.get(agent.id);
-    let scope = this.turnScope(paseo, agent);
+    const missingStart = !before && turnId === null && outcome === "failed";
+    let scope = this.turnScope(paseo, agent, missingStart);
+    // Never take the baseline from the cancellation refresh. By then the user
+    // may already have submitted the prompt that should lift this pause.
+    const stoppedAt = outcome === "canceled" ? this.now() : undefined;
+    const cachedUserAt = stoppedAt !== undefined && scope ? userMessageTime(
+      this.views.get(rootKey(serverId, scope.rootId))?.context.agentsById.get(agent.id)?.snapshot.lastUserMessageAt,
+    ) : undefined;
     const sessionSeq = agent.openSeq ?? before?.sessionSeq ?? this.options.getOpenSeq?.(agent.id);
     let turnGeneration = before?.turnGeneration ?? this.turnGenerations.get(agent.id);
     const currentTurn = () => !this.disposed && this.turnGenerations.get(agent.id) === turnGeneration &&
       (!this.options.getOpenSeq || this.options.getOpenSeq(agent.id) === sessionSeq) &&
       !this.isClosed(serverId, agent.id, sessionSeq) &&
       (before || !this.retiredCloseSeqByAgent.has(rootKey(serverId, agent.id))) &&
-      (!scope || this.turnScope(paseo, agent)?.deliveryKey === scope.deliveryKey);
+      (!scope || this.turnScope(paseo, agent, missingStart)?.deliveryKey === scope.deliveryKey);
     const wakeWorkerPool = () => {
       if (outcome !== "completed" || !scope?.workerId || !currentTurn() || !this.enabled() ||
           this.bells.get(serverId)?.isStopped(agent.id)) return;
@@ -6927,7 +6988,7 @@ export class SwarmRuntimeService {
       }
     };
     if (!currentTurn()) return;
-    if (!before && turnGeneration) {
+    if (!before && turnGeneration && (!missingStart || this.evictedAnonymousTurns.has(agent.id))) {
       if (turnId === null) this.consumeEvictedAfter(agent.id);
       return;
     }
@@ -6940,7 +7001,7 @@ export class SwarmRuntimeService {
       if (typeof root !== "string" || !root || this.store.getState(serverId, root)) return;
       await this.store.ensureLoaded(serverId, root, { readOnly: true });
       if (!currentTurn()) return;
-      scope = this.turnScope(paseo, agent);
+      scope = this.turnScope(paseo, agent, missingStart);
       if (!scope) return;
     }
     if (scope?.workerId && before) {
@@ -6976,9 +7037,14 @@ export class SwarmRuntimeService {
       before.overlapping--;
       return;
     }
+    if (before?.turnGeneration.finishing) return;
     const release = before && bell.beginTurnSettlement(agent.id, turnId, before.openSeq);
+    const releaseCheck = !before && scope && outcome === "canceled"
+      ? bell.beginStopCheck(agent.id, scope.rootId, scope.deliveryKey) : undefined;
     let finish: (() => void) | undefined;
-    if (before && (verifyWorkerTurn || evicted || before.pendingOutcome || before.settledOutcome)) {
+    if (before?.turnId) {
+      before.turnGeneration.finishing = new Promise(resolve => { finish = resolve; });
+    } else if (before && (verifyWorkerTurn || evicted || before.pendingOutcome || before.settledOutcome)) {
       before.settling = new Promise(resolve => { finish = resolve; });
     }
     try {
@@ -7009,16 +7075,52 @@ export class SwarmRuntimeService {
         before.afterReceived = !unconfirmed;
       }
       let errorOutputCode: SwarmTurnErrorCode | undefined;
+      let replaced = false;
+      let startFailed = false;
+      let userAtStop: number | undefined;
+      if (scope && ((outcome === "canceled" && !evicted && !verifyWorkerTurn) || missingStart)) {
+        const host = await readAgentBounded(paseo, agent.id, this.signal);
+        if (!currentTurn() || this.turns.get(agent.id) !== before) return;
+        // lastSettledTurnId was added after the SDK version we compile against.
+        const hasSettlement = host && "lastSettledTurnId" in host;
+        const settled = hasSettlement && typeof host.lastSettledTurnId === "string" ? host.lastSettledTurnId : undefined;
+        if (outcome === "canceled") {
+          const latest = host?.activeTurn ? host.activeTurn.turnId : settled;
+          replaced = !!host && !host.archivedAt &&
+            (host.nextTurnPending === true || !!(turnId && latest && latest !== turnId));
+          // A failed refresh cannot rule out a prompt recorded between the
+          // directory scan and Stop. A prompt after Stop is already a resume.
+          const observed = userMessageTime(host?.lastUserMessageAt);
+          if (cachedUserAt !== undefined && observed !== undefined && stoppedAt !== undefined &&
+              (observed === cachedUserAt || observed > stoppedAt)) userAtStop = cachedUserAt;
+        } else if (hasSettlement) {
+          if (!this.enabled() || agent.archivedAt || host.archivedAt || host.status !== "error" || host.activeTurn ||
+              host.nextTurnPending || !settled || scope.rootId === agent.id) return;
+          if (scope.workerId) {
+            const { workerId } = scope;
+            const job = this.store.getState(serverId, scope.rootId)?.workerDispatchJobs?.find(row => row.workerId === workerId);
+            if (!job || job.preallocatedAgentId !== host.id || job.workerEpoch !== scope.workerEpoch ||
+                job.createNonce !== host.metadata?.[SWARM_METADATA_KEYS.createNonce] ||
+                String(job.workerEpoch) !== agent.metadata?.[PLUGIN_ID + ".swarm-worker-epoch"]) return;
+            if (!scope.claimId) return this.reportWelcomeFailure(paseo, agent.id, job, currentTurn);
+          }
+          turnId = settled;
+          startFailed = true;
+        } else if (!host || turnGeneration || scope.workerId) {
+          // Only a legacy ticket's first cold failure predates settlement IDs.
+          return;
+        }
+      }
       const state = scope && this.store.getState(serverId, scope.rootId);
       const cursor = scope && (!before || before.deliveryKey === scope.deliveryKey)
         ? state?.deliveryState?.[scope.deliveryKey] : undefined;
       // Legacy dispatches still fence a cold stop before the first queue recovery.
       // Changing an existing pause or acting on a resident needs positive turn evidence.
-      const verifyCold = !before && (scope?.rootId === agent.id || !!scope?.workerId || !!cursor?.pausedReason ||
-        outcome === "completed");
+      const verifyCold = !before && !replaced && !startFailed &&
+        (scope?.rootId === agent.id || !!scope?.workerId || !!cursor?.pausedReason || outcome === "completed");
       if (verifyCold && (!turnId || !this.enabled() || !state || agent.archivedAt)) return;
       let claimedAtMs: number | undefined;
-      if (!before && scope?.workerId) {
+      if (!before && scope?.workerId && !replaced) {
         const claim = state?.board.claims?.find(item => item.claimId === scope?.claimId);
         if (!claim || claim.workerId !== scope.workerId || claim.workerEpoch !== scope.workerEpoch ||
             claim.agentId !== agent.id || agent.metadata?.[PLUGIN_ID + ".swarm-worker-epoch"] !== String(claim.workerEpoch)) return;
@@ -7039,12 +7141,24 @@ export class SwarmRuntimeService {
         return state?.board.tasks.some(task => task.taskId === ticket?.taskId && task.attempt === (ticket.taskAttempt ?? 1) &&
           activeTask(task) && !task.dropped && !task.awaitingRedispatch);
       };
+      if (startFailed) {
+        if (!actionable()) return;
+        turnGeneration = nextTurnGeneration(turnGeneration, sessionSeq, scope?.deliveryKey);
+        this.turnGenerations.set(agent.id, turnGeneration);
+      }
       const startedAt = before?.startedAtMs;
-      const checkOrigin = recovering && cursor.pausedReason === "user_canceled" && outcome !== "canceled";
+      const checkOrigin = !startFailed && recovering && cursor.pausedReason === "user_canceled" && outcome !== "canceled";
+      let userContinued: boolean | undefined;
+      if (checkOrigin && turnGeneration?.userMessageAtStopMs !== undefined) {
+        const host = await readAgentBounded(paseo, agent.id, this.signal);
+        if (!currentTurn() || this.turns.get(agent.id) !== before) return;
+        const latest = userMessageTime(host?.lastUserMessageAt);
+        if (latest !== undefined) userContinued = latest > turnGeneration.userMessageAtStopMs;
+      }
       const origin = checkOrigin && before?.origin ? await before.origin : undefined;
       if (origin && (!currentTurn() || this.turns.get(agent.id) !== before)) return;
-      let startedByUser = !!origin?.userMessage;
-      const findUserMessage = checkOrigin && !startedByUser;
+      let startedByUser = userContinued ?? !!origin?.userMessage;
+      const findUserMessage = checkOrigin && userContinued === undefined && !startedByUser;
       let resumeCursor: SwarmDeliveryState | undefined;
       const inspectOutput = (outcome === "completed" || verifyWorkerTurn || findUserMessage) && this.enabled() &&
         (recovering || actionable()) && (turnId || (startedAt !== undefined && Number.isFinite(startedAt) && startedAt > 0));
@@ -7068,12 +7182,15 @@ export class SwarmRuntimeService {
         }
         // A host completion suffices after failure. Cancellation requires a
         // matching user prompt (agent messages and schedules are tool calls).
-        const userTurn = output.turn === "matched" && startedByUser;
+        const userTurn = userContinued || (output.turn === "matched" && startedByUser);
         if (recovering && !output.code && output.turn !== "different" && (cursor.pausedReason === "turn_failed" || userTurn)) {
           resumeCursor = cursor;
         }
       }
       if (verifyWorkerTurn && !errorOutputCode) return;
+      // Finish the old turn without inspecting its successor's output or
+      // claiming a successful user prompt to clear an existing pause.
+      if (replaced) outcome = "completed";
       // Unknown host state is not an idle observation. Retain the strongest result
       // on this generation until a later after or the busy probe can settle it.
       if (before?.pendingOutcome && turnOutcomePriority[before.pendingOutcome.outcome] > turnOutcomePriority[outcome]) {
@@ -7088,11 +7205,13 @@ export class SwarmRuntimeService {
       if (!evicted) this.turns.delete(agent.id);
       if (prior && turnOutcomePriority[prior] >= turnOutcomePriority[outcome]) return;
       if (before && evicted) before.settledOutcome = outcome;
-      const turn = { ...scope, turnId, openSeq: before?.openSeq, startedByUser, errorOutputCode, upgrade: !!prior,
+      if (outcome === "canceled" && turnGeneration) turnGeneration.userMessageAtStopMs = userAtStop;
+      const turn = { ...scope, turnId, openSeq: before?.openSeq, startedByUser, errorOutputCode, startFailed, upgrade: !!prior,
         priorCancellation: before?.priorCancellation,
-        isCurrent: () => currentTurn() && (!errorOutputCode || (this.enabled() && !!actionable())) };
+        isCurrent: () => currentTurn() && (!(errorOutputCode || startFailed) || (this.enabled() && !!actionable())) };
       // Fence senders synchronously, including the first callbacks after restart.
       if (outcome !== "completed") bell.registerStop(agent.id, outcome, turn);
+      releaseCheck?.();
       const result = await this.onAgentTurn(paseo, agent);
       const current = this.turnScope(paseo, agent);
       if (current && currentTurn()) {
@@ -7108,9 +7227,11 @@ export class SwarmRuntimeService {
       if (before && finish) {
         // A successor already excluded this callback when it inherited remainingAfters.
         if (this.turns.get(agent.id) === before) this.consumeEvictedAfter(agent.id);
+        before.turnGeneration.finishing = undefined;
         before.settling = undefined;
         finish();
       }
+      releaseCheck?.();
       release?.();
     }
   }

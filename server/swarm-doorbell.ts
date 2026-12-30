@@ -48,7 +48,7 @@ export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
   const work = state.backgroundWork;
   return state.status !== "idle" || !!(state.isBusy || state.activeTurn || state.nextTurnPending ||
     state.pendingPermission || state.pendingPermissions?.length || state.pendingPermissionsCount ||
-    state.waitingOn || state.localWaitingOn || work?.count || work?.runningCount || work?.heartbeatCount ||
+    state.waitingOn || state.localWaitingOn || (work?.runningCount ?? work?.count) ||
     state.queue.held || state.queue.items.length);
 }
 
@@ -114,6 +114,7 @@ export interface SwarmDoorbellTurn {
   openSeq?: number;
   deliveryKey?: string;
   errorOutputCode?: SwarmTurnErrorCode;
+  startFailed?: boolean;
   startedByUser?: boolean;
   priorCancellation?: boolean;
   /** A stronger anonymous outcome for the same, already retired turn fence. */
@@ -431,6 +432,17 @@ function validWorkerFailure(
       readySwarmPoolTask(board, row) && (row.slots
         ? row.slots.some(slot => !slot.claimId && slot.roleId === roleId) : row.roleId === roleId));
   }
+  // A rejected welcome stays in the host queue. The dispatch itself succeeded,
+  // so identify this alert by its initial message, independent of retry codes.
+  const welcome = root.workerDispatchJobs?.find(item => item.initialMessageId === alert.dispatchId);
+  if (welcome) {
+    const worker = root.workerPool?.workers.find(item => item.workerId === welcome.workerId);
+    return board.status === "active" && matchesSwarmRunScope(board, welcome) && welcome.openedWithSwarmTools &&
+      (welcome.phase === "queued" || welcome.inFlightMessageId === welcome.initialMessageId) &&
+      worker?.agentId === welcome.preallocatedAgentId && !worker.assignment && !["retired", "retiring"].includes(worker.state) &&
+      alert.taskId === welcome.workerId && alert.roleId === welcome.roleId && alert.attempt === 1 &&
+      alert.deliveryOwner === "doorbell" && alert.sourceAgentId === board.rootCommanderId && alert.recipientId === board.rootCommanderId;
+  }
   const job = root.workerDispatchJobs?.find(item => item.workerId === alert.dispatchId && item.phase === "failed");
   if (!job || !matchesSwarmRunScope(board, job) || board.status !== "active" || job.roleId !== alert.roleId ||
       alert.deliveryOwner !== "doorbell" || alert.sourceAgentId !== board.rootCommanderId ||
@@ -587,7 +599,9 @@ export function stageSwarmParentAlert(
   if (lastErrorCode && lastErrorCode !== details[0]) details.push(lastErrorCode);
   if (input.settledSiblings) details.push("SIBLINGS_SETTLED");
   if (input.childCount) details.push("ACTIVE_CHILDREN=" + input.childCount);
-  const pointer = workerFailure ? '请使用 team_swarm_board(action:"read") 核对工人池和派发权限。'
+  const pointer = lastErrorCode === "TURN_START_FAILED"
+    ? "回合启动失败，队列可能已挂起。请用户打开该会话发一条消息，或归档该会话后换人。"
+    : workerFailure ? '请使用 team_swarm_board(action:"read") 核对工人池和派发权限。'
     : '请使用 team_swarm_board(action:"read") 核对任务并处理。';
   const anchor = workerFailure ? roleId + " 工人派发失败，" + (task ? "关联任务 " : "工人 ") + taskId : taskId;
   const text = singleLine([anchor, "#" + attempt, ...details, pointer].join(" "));
@@ -1269,7 +1283,7 @@ export class SwarmDoorbell {
   private readonly unsentFrozen = new Set<string>();
   private readonly active = new Map<string, ActiveTurn>();
   private readonly turnFences = new Map<string, number>();
-  private readonly stopping = new Map<string, { rootId: string; deliveryKey?: string }>();
+  private readonly stopping = new Map<string, { rootId: string; deliveryKey?: string; checking?: boolean }>();
   private readonly unscopedStops = new Map<string, { outcome: "canceled" | "failed"; turn: SwarmDoorbellTurn }>();
   private readonly history = new Map<string, Stamp[]>();
   private openSeq = 0;
@@ -1614,6 +1628,16 @@ export class SwarmDoorbell {
     return this.stopping.has(agentId) || this.unscopedStops.has(agentId);
   }
 
+  // After a reload there may be no active token to keep senders out during refresh().
+  beginStopCheck(agentId: string, rootId: string, deliveryKey: string) {
+    if (this.stopping.has(agentId)) return;
+    const barrier = { rootId, deliveryKey, checking: true };
+    this.stopping.set(agentId, barrier);
+    return () => {
+      if (this.stopping.get(agentId) === barrier) this.stopping.delete(agentId);
+    };
+  }
+
   registerStop(agentId: string, outcome: "failed" | "canceled", turn: SwarmDoorbellTurn) {
     if (!turn.rootId && !this.active.has(agentId)) return;
     this.unscopedStops.set(agentId, { outcome, turn });
@@ -1637,6 +1661,7 @@ export class SwarmDoorbell {
     const openSeq = ++this.openSeq;
     this.turnFences.set(agentId, openSeq);
     const started: ActiveTurn = { ...turn, openSeq, fence: openSeq, settlements: 0 };
+    if (this.stopping.get(agentId)?.checking) this.stopping.delete(agentId);
     if (this.unscopedStops.get(agentId)?.turn.isCurrent?.() === false) this.unscopedStops.delete(agentId);
     for (const lane of this.lanes.values()) {
       if (lane.agentId !== agentId || (turn.rootId && turn.rootId !== lane.rootId) ||
@@ -1740,7 +1765,7 @@ export class SwarmDoorbell {
           const alert = stageSwarmParentAlert(root, patch, {
             kind, ticket, recipientId: targetAgentId, peerWakeRequired: route.peerWakeRequired,
             progressEpoch: seq, throughSeq: seq,
-            lastErrorCode: turn.errorOutputCode?.toUpperCase(),
+            lastErrorCode: turn.startFailed ? "TURN_START_FAILED" : turn.errorOutputCode?.toUpperCase(),
           }, this.now());
           if (turnKey) rememberParentAlerts(root, patch, [turnKey]);
           if (!alert) {

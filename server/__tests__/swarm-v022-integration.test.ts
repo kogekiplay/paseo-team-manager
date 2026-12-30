@@ -933,6 +933,250 @@ test("scoped worker posting uses claim CAS, proposal review, frozen quotas and R
   assert.equal(f.state().stallState?.lastProgressAtMs, progress);
 });
 
+// Paseo 0.23.2 publishes only the identity to lifecycle hooks. Turn state is
+// visible through refresh(), and a replacement reserves its start before cancel.
+async function turnFixture(t: TestContext) {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first"), task("next")] });
+  const agent = Object.assign(f.agent(), {
+    activeTurn: null as { turnId: string; startedAt: string } | null,
+    lastSettledTurnId: null as string | null,
+    nextTurnPending: undefined as true | undefined,
+  });
+  const { id, metadata, parentAgentId, workspaceId, provider, cwd, title } = agent;
+  const hook = { id, metadata, parentAgentId, workspaceId, provider, cwd, title, background: false };
+  const sent: string[] = [];
+  const timeline: unknown[] = [];
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  t.mock.method(f.paseo.agents, "ref", (recipient: string) => {
+    const handle = ref(recipient);
+    if (recipient !== id) return handle;
+    return Object.assign(handle, {
+      send: async (text: string) => { sent.push(text); },
+      timeline: { refetch: async () => ({ agentId: id, projection: "projected", epoch: "one", entries: timeline }) },
+    });
+  });
+  const begin = async (turnId: string, user = false) => {
+    const timestamp = new Date().toISOString();
+    agent.status = "running";
+    agent.nextTurnPending = undefined;
+    agent.activeTurn = { turnId, startedAt: timestamp };
+    await f.runtime.onAgentTurnBefore(f.paseo, hook, turnId);
+    timeline.push({ turnId, timestamp, seqStart: timeline.length + 1, seqEnd: timeline.length + 1,
+      item: user ? { type: "user_message", text: "Continue" } : agentMessageItem(turnId, f.root.id) });
+  };
+  const finish = (outcome: "completed" | "canceled" | "failed", replace = false) => {
+    const { turnId } = agent.activeTurn!;
+    agent.lastSettledTurnId = turnId;
+    agent.activeTurn = null;
+    agent.status = replace ? "running" : outcome === "failed" ? "error" : "idle";
+    if (replace) agent.nextTurnPending = true;
+    if (outcome === "completed") timeline.push({ turnId, timestamp: new Date().toISOString(),
+      seqStart: timeline.length + 1, seqEnd: timeline.length + 1, item: { type: "assistant_message", text: "Done" } });
+    return f.runtime.onAgentTurnAfter(f.paseo, hook, turnId, outcome);
+  };
+  const failStart = (settledId: string) => {
+    agent.status = "error";
+    agent.nextTurnPending = undefined;
+    agent.lastSettledTurnId = settledId;
+    return f.runtime.onAgentTurnAfter(f.paseo, hook, null, "failed");
+  };
+  const bell = () => f.runtime["bells"].get(scope.serverId)!;
+  const pauses = () => Object.values(f.state().deliveryState ?? {}).flatMap(row => row.pausedReason ?? []);
+  return { f, agent, hook, sent, begin, finish, failStart, bell, pauses };
+}
+
+for (const count of [1, 2]) {
+  test("host signals: " + count + " interrupt(s) preserve delivery and the next claim", async t => {
+    const { f, agent, sent, begin, finish, bell, pauses } = await turnFixture(t);
+    await begin("welcome");
+    const claim = await f.pull();
+    success(await f.board({ action: "post", messageKind: "mention", toTaskId: claim.taskId,
+      operationId: "message", expectedVersion: f.state().board.revision, body: "Read the contract" }));
+    for (let n = 0; n < count; n++) {
+      await finish("canceled", true);
+      assert.deepEqual(pauses(), []);
+      assert.deepEqual(f.state().parentAlerts ?? [], []);
+      assert.equal(bell().getActiveTurnAgentIds().has(agent.id), false);
+      assert.deepEqual(sent, []);
+      await begin("interrupt-" + n);
+    }
+    await finish("completed");
+    await bell().flush(f.root.id, agent.id);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /commander message_posted/);
+    const done = await f.done(claim, true);
+    assert.ok("next" in done && done.next?.taskId === "next");
+  });
+}
+
+for (const phase of ["active", "settled"] as const) {
+  test("host signals: refresh observes a replacement already " + phase, async t => {
+    const { f, agent, hook, begin, pauses } = await turnFixture(t);
+    await begin("old");
+    await f.pull();
+    if (phase === "active") {
+      agent.activeTurn = { turnId: "new", startedAt: new Date().toISOString() };
+      agent.lastSettledTurnId = "old";
+    } else {
+      agent.status = "idle";
+      agent.activeTurn = null;
+      agent.lastSettledTurnId = "new";
+    }
+    await f.runtime.onAgentTurnAfter(f.paseo, hook, "old", "canceled");
+    assert.deepEqual(pauses(), []);
+    assert.deepEqual(f.state().parentAlerts ?? [], []);
+  });
+}
+
+test("host signals: an interrupt followed by Stop pauses until the user continues", async t => {
+  const { f, begin, finish, pauses } = await turnFixture(t);
+  await begin("old");
+  await f.pull();
+  await finish("canceled", true);
+  await begin("replacement");
+  await finish("canceled");
+  assert.deepEqual(pauses(), ["user_canceled"]);
+  assert.deepEqual(f.state().parentAlerts?.map(a => a.kind), ["turn_canceled"]);
+  await begin("resume", true);
+  await finish("completed");
+  assert.deepEqual(pauses(), []);
+});
+
+test("host signals: cancel holds delivery through refresh and fails closed if the session is unavailable", async t => {
+  const { f, agent, begin, finish, bell, sent, pauses } = await turnFixture(t);
+  await begin("old");
+  const claim = await f.pull();
+  success(await f.board({ action: "post", messageKind: "mention", toTaskId: claim.taskId,
+    operationId: "message", expectedVersion: f.state().board.revision, body: "Read the contract" }));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let probed = false;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === agent.id && !probed) Object.assign(handle, {
+      async refresh() { probed = true; await gate; return null; },
+    });
+    return handle;
+  });
+  const stop = finish("canceled");
+  try {
+    assert.ok(probed);
+    await bell().flush(f.root.id, agent.id);
+    assert.deepEqual(sent, []);
+    assert.deepEqual(pauses(), []);
+  } finally {
+    release();
+    await stop;
+  }
+  assert.deepEqual(pauses(), ["user_canceled"]);
+});
+
+test("host signals: a rejected start after a completed turn alerts once across reload", async t => {
+  const { f, agent, hook, begin, finish, failStart, bell, pauses } = await turnFixture(t);
+  await begin("old");
+  const claim = await f.pull();
+  await finish("completed");
+  // A delayed callback alone cannot stop an idle session or a newer start.
+  await f.runtime.onAgentTurnAfter(f.paseo, hook, null, "failed");
+  agent.status = "running";
+  agent.nextTurnPending = true;
+  await f.runtime.onAgentTurnAfter(f.paseo, hook, null, "failed");
+  assert.deepEqual(pauses(), []);
+  assert.deepEqual(f.state().parentAlerts ?? [], []);
+  const settled = "aa9e2bfa-8669-495f-8a0a-990b9043e996";
+  await failStart(settled);
+  await failStart(settled);
+  await bell().flush(f.root.id, f.root.id);
+  assert.deepEqual(pauses(), ["turn_failed"]);
+  assert.deepEqual(f.state().parentAlerts?.map(a => [a.claimId, a.lastErrorCode]), [[claim.claimId, "TURN_START_FAILED"]]);
+  assert.equal(f.queue.size, 1);
+  assert.match([...f.queue.values()][0].text, /TURN_START_FAILED.*用户.*发.*消息.*归档/);
+  await f.restart();
+  await failStart(settled);
+  success(await f.board({ action: "read" }));
+  assert.equal(f.state().parentAlerts?.length, 1);
+  assert.equal(f.queue.size, 1);
+  await failStart("3047dc62-1134-4d91-b9b0-69264560b6ba");
+  assert.equal(f.state().parentAlerts?.length, 2);
+});
+
+test("host signals: a failed replacement start is distinct from its canceled predecessor", async t => {
+  const { f, begin, finish, failStart, pauses } = await turnFixture(t);
+  await begin("old");
+  await f.pull();
+  const cancel = finish("canceled", true);
+  await Promise.all([cancel, failStart("3bbad495-14a0-482e-a580-cefec7f0f1a2")]);
+  assert.deepEqual(pauses(), ["turn_failed"]);
+  assert.deepEqual(f.state().parentAlerts?.map(a => a.lastErrorCode), ["TURN_START_FAILED"]);
+});
+
+test("host signals: an unassigned worker needs its own welcome in the held queue", async t => {
+  const { f, agent, failStart, bell, pauses } = await turnFixture(t);
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  const job = f.state().workerDispatchJobs![0];
+  let messageId = "unrelated";
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (agent.id === id) Object.assign(handle.queue, { list: async () => ({ held: true, items: [{ id: messageId }] }) });
+    return handle;
+  });
+  await failStart("44d414f7-13e1-4f54-a627-f051d192c93e");
+  assert.deepEqual(f.state().parentAlerts ?? [], []);
+  assert.deepEqual(pauses(), []);
+  messageId = job.initialMessageId;
+  const settled = "7f2bbe4d-ee08-47d8-bce6-89578976cc87";
+  await failStart(settled);
+  await bell().flush(f.root.id, f.root.id);
+  assert.equal(f.state().parentAlerts?.[0].lastErrorCode, "TURN_START_FAILED");
+  assert.match([...f.queue.values()][0].text, /TURN_START_FAILED.*用户.*发.*消息/);
+  await f.restart();
+  await failStart(settled);
+  success(await f.board({ action: "read" }));
+  assert.equal(f.state().parentAlerts?.length, 1);
+  assert.equal(f.queue.size, 1);
+});
+
+test("host signals: a rejected welcome can precede handBack and the send receipt", async t => {
+  const f = await fixture(t);
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  let initial: string | undefined;
+  let held = false;
+  t.mock.method(f.paseo.agents, "ref", (id: string) => {
+    const handle = ref(id);
+    if (id === f.root.id) return handle;
+    Object.assign(handle.queue, { list: async () => ({ held, items: initial ? [{ id: initial }] : [] }) });
+    return Object.assign(handle, { async send(_text: string, options: { messageId: string }) {
+      initial = options.messageId;
+      const { metadata, parentAgentId } = Object.assign(f.agent(), {
+        status: "error", activeTurn: null, lastSettledTurnId: "b97c5ff4-0c9e-4c4c-be9c-43a8baeef116",
+      });
+      await f.runtime.onAgentTurnAfter(f.paseo, { id, metadata, parentAgentId }, null, "failed");
+      held = true;
+    } });
+  });
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("first")] });
+  assert.ok(held);
+  assert.equal(f.state().workerDispatchJobs?.[0].phase, "queued");
+  assert.deepEqual(f.state().parentAlerts?.map(a => a.lastErrorCode), ["TURN_START_FAILED"]);
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  assert.equal(f.queue.size, 1);
+});
+
+test("host signals: a running command defers the commander until only its heartbeat remains", async t => {
+  const { f, begin, finish, bell } = await turnFixture(t);
+  await begin("welcome");
+  await f.pull();
+  Object.assign(f.root, { backgroundWork: { count: 2, runningCount: 1, heartbeatCount: 1 } });
+  await finish("failed");
+  await bell().flush(f.root.id, f.root.id);
+  assert.equal(f.queue.size, 0);
+  Object.assign(f.root, { backgroundWork: { count: 1, runningCount: 0, heartbeatCount: 1 } });
+  await bell().recheckBusy(f.root.id, bell().busyDeadline(f.root.id)!);
+  assert.equal(f.queue.size, 1);
+});
+
 async function enqueueTurnFailure(f: Awaited<ReturnType<typeof fixture>>) {
   await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("fault")] });
   const agent = f.agent();

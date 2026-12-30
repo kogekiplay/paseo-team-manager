@@ -51,9 +51,16 @@ async function fixture(t: TestContext, target: "root" | "worker" | "resident", g
   });
   type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
   const rows: (typeof root & SwarmCaller)[] = [root];
+  const session: { lastUserMessageAt?: string | null; lastSettledTurnId?: string | null;
+    activeTurn?: { turnId: string; startedAt: string } | null; status?: string } = {};
+  const snapshot = (row: typeof rows[number]) => {
+    const monitored = target === "root" ? root : rows[1];
+    return row === monitored ? { ...row, ...session } : row;
+  };
   const workspace = { id: root.workspaceId, workspaceDirectory: directory, workspaceKind: "directory",
     projectId: "project", parentWorkspaceId: "", branch: "main", metadata: {} };
   const timeline = { entries: [] as Entry[], unavailable: false, reads: 0, afterReads: 0, epoch: "one",
+    onRefresh: undefined as (() => void | Promise<void>) | undefined,
     firstRead: undefined as Promise<void> | undefined, onRead: undefined as (() => void) | undefined };
   const paseo = {
     hosts: { list: async () => ({ self: { serverId: "local" } }) },
@@ -83,9 +90,13 @@ async function fixture(t: TestContext, target: "root" | "worker" | "resident", g
       },
     }),
     agents: {
-      list: async () => ({ entries: rows.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+      list: async () => ({ entries: rows.map(agent => ({ agent: snapshot(agent) })), pageInfo: { nextCursor: null } }),
       ref: (id: string) => ({
-        address: { serverId: "local", agentId: id }, refresh: async () => ({ agent: rows.find(row => row.id === id) }),
+        address: { serverId: "local", agentId: id }, refresh: async () => {
+          if (timeline.onRefresh) await timeline.onRefresh();
+          const row = rows.find(agent => agent.id === id);
+          return row ? { agent: snapshot(row) } : null;
+        },
         queue: { list: async () => ({ held: false, items: [] }) }, send: async () => {},
         timeline: { async refetch({ limit, cursor, direction }: { limit: number; cursor?: { seq: number }; direction: string }) {
           timeline.reads++;
@@ -183,8 +194,118 @@ async function fixture(t: TestContext, target: "root" | "worker" | "resident", g
     t.after(release);
     return { reading, release };
   }
-  return { pause, begin, end, complete, timeline, reason, cursor, restart, state, enableAlerts, recheckBusy, nextClaim, holdRead };
+  return { pause, begin, end, complete, timeline, session, reason, cursor, restart, state, enableAlerts, recheckBusy, nextClaim, holdRead };
 }
+
+for (const target of ["root", "resident"] as const) {
+  for (const failure of ["error", "timeout", "missing field"]) {
+    test(target + " rejects an unconfirmed stop baseline after refresh " + failure, async t => {
+      const f = await fixture(t, target);
+      const { session, timeline } = f;
+      const startedAt = new Date().toISOString();
+      session.lastUserMessageAt = new Date(Date.now() - 1000).toISOString();
+      session.status = "running";
+      session.activeTurn = { turnId: "stop", startedAt };
+      await f.begin("stop");
+      // The host records the prompt after turn.before populated the directory.
+      const promptTime = new Date().toISOString();
+      session.lastUserMessageAt = promptTime;
+      timeline.entries = [{ turnId: "stop", item: user, timestamp: promptTime }];
+      session.activeTurn = null;
+      session.lastSettledTurnId = "stop";
+      session.status = "idle";
+      timeline.onRefresh = () => {
+        timeline.onRefresh = undefined;
+        if (failure === "error") throw new Error("offline");
+        if (failure === "timeout") return new Promise<void>(() => {});
+        delete session.lastUserMessageAt;
+      };
+      await f.end("stop", "canceled");
+      assert.equal(timeline.onRefresh, undefined);
+      assert.equal(f.reason(), "user_canceled");
+      session.lastUserMessageAt = promptTime;
+      for (const [turnId, source] of [["automated", peer], ["continue", user]] as const) {
+        session.status = "running";
+        session.activeTurn = { turnId, startedAt: new Date().toISOString() };
+        await f.begin(turnId);
+        const timestamp = new Date().toISOString();
+        if (source === user) session.lastUserMessageAt = timestamp;
+        timeline.entries.push({ turnId, item: source, timestamp }, { turnId, item: done, timestamp });
+        session.activeTurn = null;
+        session.lastSettledTurnId = turnId;
+        session.status = "idle";
+        await f.end(turnId);
+        assert.equal(f.reason(), source === user ? null : "user_canceled");
+      }
+    });
+  }
+
+  test(target + " uses lastUserMessageAt for a user steer outside both ends of a long peer turn", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const f = await fixture(t, target);
+    const { session, timeline } = f;
+    const startedAt = new Date().toISOString();
+    session.lastUserMessageAt = target === "resident" ? null : startedAt;
+    session.status = "running";
+    session.activeTurn = { turnId: "stop", startedAt };
+    await f.begin("stop");
+    session.lastSettledTurnId = "stop";
+    session.activeTurn = null;
+    session.status = "idle";
+    await f.end("stop", "canceled");
+    assert.equal(f.reason(), "user_canceled");
+    const reads = timeline.reads;
+    for (const turnId of ["peer", "takeover"]) {
+      session.status = "running";
+      session.activeTurn = { turnId, startedAt };
+      timeline.entries = [{ turnId, item: peer }];
+      await f.begin(turnId);
+      const log = { turnId, item: { type: "reasoning", text: "working" } };
+      timeline.entries.push(...Array(300).fill(log));
+      if (turnId === "takeover") {
+        timeline.entries.push({ turnId, item: user });
+        t.mock.timers.tick(1000);
+        session.lastUserMessageAt = new Date().toISOString();
+      }
+      timeline.entries.push(...Array(900).fill(log), { turnId, item: done });
+      session.activeTurn = null;
+      session.status = "idle";
+      session.lastSettledTurnId = turnId;
+      await f.end(turnId);
+      assert.equal(f.reason(), turnId === "peer" ? "user_canceled" : null);
+    }
+    assert.equal(timeline.reads - reads, 2, "only the final output of each turn needs a read");
+  });
+}
+
+test("a stop uses the snapshot before the canceled hook, then falls back to the timeline after reload", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const f = await fixture(t, "root");
+  const { session, timeline } = f;
+  session.lastUserMessageAt = new Date().toISOString();
+  await f.begin("stop");
+  session.lastSettledTurnId = "stop";
+  // The cancellation refresh can already see a newer user prompt.
+  timeline.onRefresh = () => {
+    timeline.onRefresh = undefined;
+    t.mock.timers.tick(1000);
+    session.lastUserMessageAt = new Date().toISOString();
+  };
+  await f.end("stop", "canceled");
+  timeline.unavailable = true;
+  await f.complete("quick", user);
+  assert.equal(f.reason(), null);
+  timeline.unavailable = false;
+  session.lastSettledTurnId = "canceled";
+  await f.pause("canceled");
+  await f.restart();
+  await f.complete("agent", peer);
+  assert.equal(f.reason(), "user_canceled");
+  t.mock.timers.tick(1000);
+  session.lastUserMessageAt = new Date().toISOString();
+  await f.complete("human", user);
+  assert.equal(f.reason(), null);
+});
 
 test("a commander can recover a failed turn even when the plugin reloads mid-reply", async t => {
   const f = await fixture(t, "root");
