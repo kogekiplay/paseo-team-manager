@@ -1797,16 +1797,29 @@ function sleepingWorker(context: LiveSwarmContext, state: SwarmRootRuntimeState,
   if (!pause || pause === "closed") return binding;
 }
 
+function claimDeliveryKey(state: SwarmRootRuntimeState, claim: SwarmClaim) {
+  return swarmDeliveryKey({ ...state.board, agentId: claim.agentId, dispatchId: claim.claimId, attempt: claim.workerEpoch });
+}
+
 function recoveredWorkerCursors(context: LiveSwarmContext, state: SwarmRootRuntimeState) {
-  if (!state.workerPool || !Object.values(state.deliveryState ?? {}).some(cursor => cursor.pausedReason === "closed")) return;
+  if (!state.workerPool) return;
   let restored: SwarmRootRuntimeState["deliveryState"];
+  for (const claim of state.board.claims ?? []) {
+    if (!isActiveSwarmClaim(claim) || !context.directory.get(claim.agentId)?.interrupted) continue;
+    const key = claimDeliveryKey(state, claim);
+    const cursor = state.deliveryState?.[key] ?? initialSwarmDeliveryState(state.journal?.seq ?? 0);
+    if (cursor.pausedReason) continue;
+    restored ??= { ...state.deliveryState };
+    restored[key] = { ...cursor, pausedReason: "closed" };
+  }
+  if (!Object.values(state.deliveryState ?? {}).some(cursor => cursor.pausedReason === "closed")) return restored;
   for (const worker of state.workerPool.workers) {
     const id = worker.agentId;
     if (!id) continue;
     // Shutdown can itself emit a close hook while startup recovery is pending.
     const binding = sleepingWorker(context, state, id) ?? (worker.assignment
       ? resolveSwarmWorkerBinding(state, id, context.agentsById, context.swarm.maxDepth) : undefined);
-    if (!binding) continue;
+    if (!binding || context.resumingOwners?.has(id)) continue;
     const key = swarmDeliveryKey({ runId: state.board.runId, generation: state.runGeneration,
       agentId: id, dispatchId: binding.claim?.claimId ?? worker.workerId, attempt: binding.workerEpoch });
     const cursor = state.deliveryState?.[key];
@@ -1873,11 +1886,13 @@ function stageEndedAlerts(
   const pausedAgentIds = new Set(members.filter(member =>
     state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason).map(member => member.agentId));
   const routes = computeSwarmEndedAlerts({
-    board, reservations, members, actorAgentId, swarmActive: true, peerWakeEnabled, pausedAgentIds,
+    board, reservations, workerPool: state.workerPool, members, actorAgentId, swarmActive: true, peerWakeEnabled, pausedAgentIds,
     rootPauseReason: state.deliveryState?.[swarmDeliveryKey(board)]?.pausedReason,
   });
   for (const route of routes) {
-    const ticket = reservations.find(item => item.dispatchId === route.dispatchId)!;
+    const ticket = reservations.find(item => item.dispatchId === route.dispatchId) ??
+      swarmClaimTicket(state, board.claims?.find(item => item.claimId === route.claimId));
+    if (!ticket) continue;
     stageSwarmParentAlert(state, patch, {
       ticket, kind: route.kind, recipientId: route.targetAgentId, peerWakeRequired: route.peerWakeRequired,
       coalescedKinds: route.coalescedKinds,
@@ -3184,7 +3199,8 @@ export class SwarmRuntimeService {
         return wakeCapacityReason({ ...view, ...limits }, state, this.now(), agentId);
       };
       return {
-        ...state, ...routing, capacityReason,
+        ...state, ...routing, capacityReason, resumingOwners: view.context.resumingOwners,
+        isLiveOwner: (agentId: string) => view.liveAgentsById.has(agentId),
         isModelMissing: (roleId: string, dispatchId: string) => {
           const team = resolveEffectiveTeamConfig({ ...view.root, settings, homeDir: this.options.homeDir });
           if (!team.enabled) return false;
@@ -4429,7 +4445,7 @@ export class SwarmRuntimeService {
   private async readInterruptedTurn(paseo: HostPaseoApi, serverId: string, id: string) {
     const ref = paseo.agents.ref(id);
     if (ref.address.serverId !== serverId) return false;
-    const page = await boundedRead(() => ref.timeline.refetch({ direction: "tail", limit: 1 }), this.signal, 2_000);
+    const page = await boundedRead(() => ref.timeline.refetch({ direction: "tail", limit: 20 }), this.signal, 2_000);
     const agent = page.agent;
     if (ref.address.serverId !== serverId || page.agentId !== id || page.error || page.reset || page.gap ||
         page.staleCursor || page.hasNewer || agent?.id !== id || agent.status !== "closed" || agent.archivedAt ||
@@ -4437,7 +4453,7 @@ export class SwarmRuntimeService {
     // The first interrupted turn has an explicit null settlement. Older hosts
     // omit this field, and untagged history is not proof of an interruption.
     const settled = agent.lastSettledTurnId;
-    const turnId = page.entries.at(-1)?.turnId;
+    const turnId = page.entries.findLast(entry => !!entry.turnId)?.turnId;
     return !!turnId && (settled === null || typeof settled === "string" && !!settled) && turnId !== settled;
   }
 
@@ -4467,23 +4483,32 @@ export class SwarmRuntimeService {
       isActiveSwarmClaim(claim) && context.directory.get(claim.agentId)?.status === "closed");
     if (!closed.length) return context;
     let directory: Map<string, SwarmHostAgentRecord> | undefined;
-    let resumeDeadlineMs: number | undefined;
+    const resumingOwners = new Set<string>();
     await mapLaunchChecks(closed, async claim => {
       const { agentId } = claim;
       const row = context.directory.get(agentId)!;
-      if (sleepingWorker(context, state, agentId, row)?.claim !== claim ||
-          !await this.interruptedOwner(paseo, state, claim)) return;
+      if (sleepingWorker(context, state, agentId, row)?.claim !== claim) return;
+      // The cursor is cleared on a verified reopen, so an older alert on the
+      // same claim cannot turn a later idle cleanup into another exit.
+      const marked = state.deliveryState?.[claimDeliveryKey(state, claim)]?.pausedReason === "closed";
+      const alert = marked && state.parentAlerts?.findLast(item => item.claimId === claim.claimId &&
+        (item.kind === "agent_exited_unsubmitted" || item.kind === "lead_exited_with_children"));
+      const reported = marked && (alert ? alert.status === "settled" || alert.status === "queued" :
+        state.journal?.events.some(event => event.claimId === claim.claimId && event.kind === "watchdog_flagged" &&
+          event.warningKind === "agent_exited_unsubmitted"));
+      if (!reported && !alert && !await this.interruptedOwner(paseo, state, claim)) return;
       // A runtime close observed by this plugin is definitive. At startup
       // Paseo also lists interrupted owners as closed while queuing resumes.
-      if (!this.closedAgents.has(rootKey(state.serverId, agentId)) && !this.turns.has(agentId) &&
+      if (!reported && !this.closedAgents.has(rootKey(state.serverId, agentId)) && !this.turns.has(agentId) &&
           this.now() < this.startupResumeDeadline) {
-        resumeDeadlineMs = this.startupResumeDeadline;
+        resumingOwners.add(agentId);
         return;
       }
       directory ??= new Map(context.directory);
       directory.set(agentId, { ...row, interrupted: true });
     });
-    return directory || resumeDeadlineMs ? { ...context, directory: directory ?? context.directory, resumeDeadlineMs } : context;
+    return directory || resumingOwners.size ? { ...context, directory: directory ?? context.directory,
+      ...(resumingOwners.size && { resumingOwners, resumeDeadlineMs: this.startupResumeDeadline }) } : context;
   }
 
   // A directory scan can recover a consumed SDK ticket without an open callback.
@@ -7910,8 +7935,7 @@ export class SwarmRuntimeService {
           state.board.claims?.find(claim => claim.agentId === agent.id && isActiveSwarmClaim(claim));
         let delivery = state.deliveryState;
         if (interrupted) {
-          const key = swarmDeliveryKey({ ...state.board, agentId: agent.id,
-            dispatchId: interrupted.claimId, attempt: interrupted.workerEpoch });
+          const key = claimDeliveryKey(state, interrupted);
           const cursor = delivery?.[key] ?? initialSwarmDeliveryState(state.journal?.seq ?? 0);
           if (!cursor.pausedReason) delivery = { ...delivery, [key]: { ...cursor, pausedReason: "closed" } };
         }

@@ -283,6 +283,7 @@ export interface ResolveLiveSwarmContextInput {
 export interface LiveSwarmContext {
   readonly ok: true;
   readonly resumeDeadlineMs?: number;
+  readonly resumingOwners?: ReadonlySet<string>;
   readonly scanSeq: number;
   readonly agentOpenSeqs?: ReadonlyMap<string, number | undefined>;
   readonly directory: ReadonlyMap<string, SwarmHostAgentRecord>;

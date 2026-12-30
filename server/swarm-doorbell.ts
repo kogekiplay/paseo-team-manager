@@ -56,6 +56,8 @@ export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
 
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {
   journal?: SwarmJournal;
+  resumingOwners?: ReadonlySet<string>;
+  isLiveOwner?: (agentId: string) => boolean;
   swarmActive: boolean;
   peerWakeEnabled: boolean;
   isModelMissing?: (roleId: string, dispatchId: string) => boolean;
@@ -283,11 +285,16 @@ function* persistedQueuedMessages(root: SwarmDoorbellRoot): Generator<QueuedMess
   }
 }
 
+function residentExit(alert: SwarmParentAlertRecord) {
+  return !!alert.claimId && (alert.kind === "agent_exited_unsubmitted" || alert.kind === "lead_exited_with_children");
+}
+
 function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, alert?: SwarmParentAlertRecord) {
   const { board } = root;
   const parts = JSON.parse(message.deliveryKey);
   const offset = parts.length === 4 ? 1 : 0;
   if (parts[offset] !== board.runId || parts[offset + 1] !== board.generation) return true;
+  if (alert && residentExit(alert)) return !currentParentAlert(root, alert);
   if (!message.carriesOverflow && (root.deliveryState?.[message.deliveryKey]?.lastReadSeq ?? 0) >=
       (alert?.throughSeq ?? message.throughSeq)) return true;
   const event = root.journal?.events.find(event => event.seq === message.throughSeq);
@@ -711,6 +718,7 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
     return other.claimId === claim.claimId || other.boundAgentId === claim.agentId;
   });
   if (superseded) return false;
+  if (residentExit(alert) && root.isLiveOwner?.(alert.sourceAgentId)) return false;
   if (alert.kind === "lead_exited_with_children") {
     return board.tasks.some(child => child.parentTaskId === task.taskId && !child.dropped && !child.awaitingRedispatch &&
       child.status !== "done" && child.status !== "failed");
@@ -1428,7 +1436,8 @@ export class SwarmDoorbell {
         // cancelRoot stops the live lanes on drain. A frozen parent ID still belongs
         // to the receipt probe unless a close, read or task/claim change invalidates it.
         const probing = root?.board.status === "draining" && pending && hasPendingParentReceipt(alert);
-        const retired = !probing && (this.disposed || message.stale || (root && root.board.status !== "active") ||
+        const keepExit = alert && residentExit(alert) && alert.status === "settled";
+        const retired = !probing && ((this.disposed && !keepExit) || message.stale || (root && root.board.status !== "active") ||
           this.now() - message.enqueuedAtMs >= SWARM_SNAPSHOT_RETENTION_MS);
         if (!retired && !matches?.(message) && (!root || !staleQueuedMessage(root, message, alert))) continue;
         message.stale = true;
@@ -2175,7 +2184,8 @@ export class SwarmDoorbell {
         root = await this.deps.readRootState(rootId);
       }
       const target = targetFor(root, agentId, options.deliveryKey);
-      const pending = root?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item));
+      const pending = root?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item) &&
+        !(residentExit(item) && root?.resumingOwners?.has(item.sourceAgentId)));
       const alert = pending?.find(item => item.status === "queued" || receipts?.has(item.messageId)) ??
         pending?.find(item => root && !peerGateClosed(root, item)) ?? pending?.[0];
       if (!this.disposed && !lane.canceled && root?.swarmActive && root.board.status === "active" && alert) {

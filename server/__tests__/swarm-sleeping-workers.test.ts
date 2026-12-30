@@ -244,18 +244,70 @@ const grace = 5 * 60_000;
 const exitReported = (host: Host) => host.state().journal?.events.some(event =>
   event.kind === "watchdog_flagged" && event.warningKind === "agent_exited_unsubmitted");
 
-test("a close during a turn after plugin reload immediately reports exit with one timeline read", async t => {
+for (const tail of [0, 19, 20]) {
+  test("interruption probes at most 20 rows, untagged tail=" + tail, async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    await host.start();
+    await host.complete(host.agent());
+    await host.before(host.agent(), "next");
+    for (let i = 0; i < tail; i++) host.appendTimeline(host.agent(),
+      { type: "plugin", id: "p" + i, pluginId: "other", kind: "status", version: 1, data: {} });
+    await host.reload();
+    const reads = host.calls.get("timeline.refetch") ?? 0;
+    await host.close(host.agent());
+    assert.equal(!!exitReported(host), tail < 20);
+    assert.equal((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"), tail < 20);
+    assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+  });
+}
+
+test("a reported exit stays actionable on reload until the owner reopens", async t => {
   const host = await swarmHost(t, { timers: t.mock.timers });
-  await host.start();
-  await host.complete(host.agent());
-  await host.before(host.agent(), "next");
-  await host.reload();
-  const reads = host.calls.get("timeline.refetch") ?? 0;
+  const [claim] = await host.start();
+  await host.before(host.agent(), "interrupted");
   await host.close(host.agent());
-  assert.ok(exitReported(host));
+  for (let i = 0; i < 20 && !host.state().parentAlerts?.some(item => item.status === "settled"); i++) {
+    await host.advance(500);
+  }
+  const sent = host.state().parentAlerts?.find(alert => alert.claimId === claim.claimId);
+  assert.equal(sent?.status, "settled");
+  assert.ok(host.notifications.some(item => item.id === sent?.messageId));
+  const withdrawals = host.calls.get("queue.withdraw");
+  await host.reload();
+  assert.equal(host.calls.get("queue.withdraw"), withdrawals);
   assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
-  assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+  assert.equal(host.notifications.filter(item => item.id === sent?.messageId).length, 1);
+  await host.reopen(host.agent());
+  assert.deepEqual(host.pauses(), []);
+  await host.complete(host.agent());
+  await host.close(host.agent());
+  await host.reload();
+  assert.ok(!(await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
 });
+
+for (const resume of [true, false]) {
+  test("shutdown persists an unsent exit before startup recovery, resume=" + resume, async t => {
+    const host = await swarmHost(t, { timers: t.mock.timers });
+    const [claim] = await host.start();
+    await host.pause(host.root, "stopped");
+    await host.before(host.agent(), "interrupted");
+    // The daemon snapshots running agents before closeAllAgents and drains the hooks before disposal.
+    await host.close(host.agent());
+    const alert = (await host.snapshot()).saved.parentAlerts?.find(item => item.claimId === claim.claimId);
+    assert.equal(alert?.status, "pending");
+    await host.reload();
+    await host.complete(host.root);
+    await host.advance(5000);
+    assert.equal(host.notifications.some(item => item.id === alert?.messageId), false);
+    if (resume) {
+      await host.reopen(host.agent());
+      await host.before(host.agent(), "startup-resume");
+    }
+    await host.advance(grace);
+    for (let i = 0; i < 20; i++) await host.advance(500);
+    assert.equal(host.notifications.filter(item => item.id === alert?.messageId).length, resume ? 0 : 1);
+  });
+}
 
 for (const resume of [false, true]) {
   test("a daemon restart waits for interrupted owners, resumeOnStartup=" + resume, async t => {
@@ -273,7 +325,13 @@ for (const resume of [false, true]) {
     assert.equal((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"), !resume);
     assert.deepEqual(host.state().board.claims, [claim]);
     assert.deepEqual(host.opens, resume ? [{ id: claim.agentId, trigger: "startup" }] : []);
-    if (!resume) assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+    if (!resume) {
+      assert.equal(host.calls.get("timeline.refetch"), reads + 1);
+      await host.reload();
+      assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
+      success(await host.board({ action: "resolve", resolution: "drop_task", operationId: "drop",
+        taskId: claim.taskId, expectedVersion: host.state().board.tasks[0].version }));
+    }
   });
 }
 
@@ -303,10 +361,7 @@ for (const reason of ["archive", "delete", "interrupted"] as const) {
     await host.close(actor, reason === "interrupted" ? undefined : reason);
     assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
     await host.reload();
-    if (reason === "interrupted") {
-      assert.ok(!(await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
-      await host.advance(grace);
-    }
+    if (reason === "interrupted") await host.advance(grace);
     assert.ok((await host.summary())?.watchdog.warnings.some(w => w.kind === "agent_exited_unsubmitted"));
     assert.equal((await host.board(mention(claim.taskId))).ok, false);
     assert.deepEqual(host.opens, []);
