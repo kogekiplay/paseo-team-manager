@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import module from "node:module";
+import { act, createRenderer, type VNode, type VChild } from "./helpers/renderer.ts";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import type {
   SwarmDashboardMessageRoute,
@@ -82,251 +82,8 @@ function makeTranslator(
 // Minimal deterministic React + RN virtual-tree harness for Node tests
 // ---------------------------------------------------------------------------
 
-interface VNode {
-  readonly type: string | ((props: Record<string, unknown>) => unknown);
-  readonly props: Record<string, unknown>;
-  readonly children: readonly VChild[];
-}
-
-type VChild = VNode | string | number | boolean | null | undefined;
-
-interface HookRuntimeState {
-  hookIndex: number;
-  hooks: unknown[];
-  pendingEffects: Array<{
-    index: number;
-    deps: readonly unknown[] | undefined;
-    create: () => void | (() => void);
-  }>;
-  effectCleanups: Map<number, (() => void) | undefined>;
-  effectDeps: Map<number, readonly unknown[] | undefined>;
-  onStateUpdate: (() => void) | null;
-}
-
-const activeRuntime: HookRuntimeState = {
-  hookIndex: 0,
-  hooks: [],
-  pendingEffects: [],
-  effectCleanups: new Map(),
-  effectDeps: new Map(),
-  onStateUpdate: null,
-};
-
-function depsChanged(
-  prev: readonly unknown[] | undefined,
-  next: readonly unknown[] | undefined,
-): boolean {
-  if (!prev || !next) return true;
-  if (prev.length !== next.length) return true;
-  for (let i = 0; i < prev.length; i += 1) {
-    if (!Object.is(prev[i], next[i])) return true;
-  }
-  return false;
-}
-
-function normalizeChildren(raw: unknown): VChild[] {
-  if (raw === undefined || raw === null || typeof raw === "boolean") return [];
-  if (Array.isArray(raw)) {
-    const out: VChild[] = [];
-    for (const item of raw) {
-      out.push(...normalizeChildren(item));
-    }
-    return out;
-  }
-  return [raw as VChild];
-}
-
-function createVNode(
-  type: VNode["type"],
-  props: Record<string, unknown> | null,
-  ...extraChildren: unknown[]
-): VNode {
-  const safeProps = props ? { ...props } : {};
-  const children =
-    extraChildren.length > 0
-      ? normalizeChildren(extraChildren)
-      : normalizeChildren(safeProps.children);
-  return {
-    type,
-    props: safeProps,
-    children,
-  };
-}
-
-const TEST_HOOK_SHIMS = {
-  useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
-    const idx = activeRuntime.hookIndex++;
-    if (!(idx in activeRuntime.hooks)) {
-      activeRuntime.hooks[idx] =
-        typeof initial === "function" ? (initial as () => T)() : initial;
-    }
-    const setState = (next: T | ((prev: T) => T)) => {
-      const prev = activeRuntime.hooks[idx] as T;
-      const value =
-        typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-      if (!Object.is(prev, value)) {
-        activeRuntime.hooks[idx] = value;
-        activeRuntime.onStateUpdate?.();
-      }
-    };
-    return [activeRuntime.hooks[idx] as T, setState];
-  },
-  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
-    const idx = activeRuntime.hookIndex++;
-    const existing = activeRuntime.hooks[idx] as
-      | { value: T; deps: readonly unknown[] | undefined }
-      | undefined;
-    if (!existing || depsChanged(existing.deps, deps)) {
-      const value = factory();
-      activeRuntime.hooks[idx] = { value, deps };
-      return value;
-    }
-    return existing.value;
-  },
-  useCallback<T extends (...args: never[]) => unknown>(
-    fn: T,
-    deps?: readonly unknown[],
-  ): T {
-    return TEST_HOOK_SHIMS.useMemo(() => fn, deps);
-  },
-  useRef<T>(initial: T): { current: T } {
-    const idx = activeRuntime.hookIndex++;
-    if (!(idx in activeRuntime.hooks)) {
-      activeRuntime.hooks[idx] = { current: initial };
-    }
-    return activeRuntime.hooks[idx] as { current: T };
-  },
-  useEffect(
-    create: () => void | (() => void),
-    deps?: readonly unknown[],
-  ): void {
-    const idx = activeRuntime.hookIndex++;
-    activeRuntime.pendingEffects.push({ index: idx, deps, create });
-  },
-};
-
-function installBoardTestModuleHooks(): void {
-  const globalBag = globalThis as Record<string, unknown>;
-  globalBag.__SWARM_MSG_BOARD_TEST_REACT__ = {
-    ...TEST_HOOK_SHIMS,
-    Fragment: "Fragment",
-    createElement: createVNode,
-  };
-  globalBag.__SWARM_MSG_BOARD_TEST_TRANSLATE__ = makeTranslator(EN_LOCALE);
-
-  const virtualPrefix = "swarm-board-test-stub:";
-  module.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (
-        specifier === "react" ||
-        specifier === "react/jsx-runtime" ||
-        specifier === "react-native" ||
-        specifier === "@getpaseo/plugin/client" ||
-        specifier === "@getpaseo/plugin/client/ui"
-      ) {
-        return {
-          url: `${virtualPrefix}${specifier}`,
-          shortCircuit: true,
-        };
-      }
-      return nextResolve(specifier, context);
-    },
-    load(url, context, nextLoad) {
-      if (url === `${virtualPrefix}react`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            const R = globalThis.__SWARM_MSG_BOARD_TEST_REACT__;
-            export const useState = (...a) => R.useState(...a);
-            export const useMemo = (...a) => R.useMemo(...a);
-            export const useCallback = (...a) => R.useCallback(...a);
-            export const useRef = (...a) => R.useRef(...a);
-            export const useEffect = (...a) => R.useEffect(...a);
-            export const Fragment = R.Fragment;
-            export const createElement = (...a) => R.createElement(...a);
-            export default R;
-          `,
-        };
-      }
-      if (url === `${virtualPrefix}react/jsx-runtime`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            const R = globalThis.__SWARM_MSG_BOARD_TEST_REACT__;
-            export const Fragment = R.Fragment;
-            export function jsx(type, props) { return R.createElement(type, props); }
-            export function jsxs(type, props) { return R.createElement(type, props); }
-          `,
-        };
-      }
-      if (url === `${virtualPrefix}react-native`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            export const View = "View";
-            export const Text = "Text";
-            export const Pressable = "Pressable";
-            export const StyleSheet = { create: (s) => s };
-          `,
-        };
-      }
-      if (url === `${virtualPrefix}@getpaseo/plugin/client`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            export function defineTranslations(x) { return x; }
-            export function useTranslation() {
-              return { locale: "en", t: globalThis.__SWARM_MSG_BOARD_TEST_TRANSLATE__ };
-            }
-          `,
-        };
-      }
-      if (url === `${virtualPrefix}@getpaseo/plugin/client/ui`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            export const Icon = "Icon";
-            export const ScrollView = "ScrollView";
-            export const TextInput = "TextInput";
-          `,
-        };
-      }
-      if (url.endsWith(".json")) {
-        const filePath = fileURLToPath(url);
-        return {
-          format: "json",
-          shortCircuit: true,
-          source: fs.readFileSync(filePath, "utf8"),
-        };
-      }
-      if (url.endsWith(".tsx")) {
-        const filePath = fileURLToPath(url);
-        const rawSource = fs.readFileSync(filePath, "utf8");
-        const transpiled = ts.transpileModule(rawSource, {
-          fileName: filePath,
-          compilerOptions: {
-            target: ts.ScriptTarget.ES2022,
-            module: ts.ModuleKind.ESNext,
-            jsx: ts.JsxEmit.ReactJSX,
-          },
-        });
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: transpiled.outputText,
-        };
-      }
-      return nextLoad(url, context);
-    },
-  });
-}
-
-installBoardTestModuleHooks();
+const renderer = createRenderer();
+Object.assign(renderer.sdk, { useTranslation: () => ({ locale: "en", t: makeTranslator(EN_LOCALE) }) });
 
 interface LoadedBoardModule {
   SwarmMessageBoard: (props: SwarmMessageBoardProps) => VNode;
@@ -345,9 +102,7 @@ interface LoadedBoardModule {
   ) => number;
 }
 
-const boardModule = (await import(
-  pathToFileURL(BOARD_TSX_PATH).href
-)) as unknown as LoadedBoardModule;
+const boardModule = renderer.load<LoadedBoardModule>(BOARD_TSX_PATH);
 
 interface MountBoardOptions {
   readonly measureListLayout?: (
@@ -379,8 +134,6 @@ function mountBoard(
   initialProps: SwarmMessageBoardProps,
   options?: MountBoardOptions,
 ): MountedBoard {
-  let currentProps = { ...initialProps };
-  let latestTree: VNode | null = null;
   const scrollCalls: Array<{ y: number; animated?: boolean }> = [];
   const fakeScrollRef = {
     scrollTo(opts: { y: number; animated?: boolean }) {
@@ -397,14 +150,6 @@ function mountBoard(
       : {}),
   };
   const cardHostNodes = new Map<string, Record<string, unknown>>();
-
-  activeRuntime.hooks = [];
-  activeRuntime.effectCleanups = new Map();
-  activeRuntime.effectDeps = new Map();
-  activeRuntime.pendingEffects = [];
-
-  let isRendering = false;
-  let dirty = false;
 
   const attachHostRefs = (node: VChild) => {
     if (!node || typeof node !== "object") return;
@@ -474,47 +219,7 @@ function mountBoard(
     }
   };
 
-  const renderCycle = (): VNode => {
-    isRendering = true;
-    try {
-      do {
-        dirty = false;
-        activeRuntime.hookIndex = 0;
-        activeRuntime.pendingEffects = [];
-        latestTree = boardModule.SwarmMessageBoard(currentProps);
-        attachHostRefs(latestTree);
-
-        const effects = activeRuntime.pendingEffects;
-        activeRuntime.pendingEffects = [];
-        for (const eff of effects) {
-          const prevDeps = activeRuntime.effectDeps.get(eff.index);
-          if (depsChanged(prevDeps, eff.deps)) {
-            const prevCleanup = activeRuntime.effectCleanups.get(eff.index);
-            if (prevCleanup) prevCleanup();
-            activeRuntime.effectDeps.set(eff.index, eff.deps);
-            const cleanup = eff.create();
-            activeRuntime.effectCleanups.set(
-              eff.index,
-              typeof cleanup === "function" ? cleanup : undefined,
-            );
-          }
-        }
-      } while (dirty);
-    } finally {
-      isRendering = false;
-    }
-    return latestTree!;
-  };
-
-  activeRuntime.onStateUpdate = () => {
-    if (isRendering) {
-      dirty = true;
-    } else {
-      renderCycle();
-    }
-  };
-
-  renderCycle();
+  const mounted = renderer.mount(boardModule.SwarmMessageBoard, initialProps, attachHostRefs);
 
   const walk = (node: VChild, visit: (v: VNode) => void) => {
     if (!node || typeof node !== "object") return;
@@ -524,7 +229,7 @@ function mountBoard(
     }
   };
 
-  const collectText = (node: VChild = latestTree): string => {
+  const collectText = (node: VChild = mounted.tree): string => {
     if (node === null || node === undefined || typeof node === "boolean") {
       return "";
     }
@@ -538,25 +243,17 @@ function mountBoard(
   };
 
   return {
-    getTree: () => latestTree!,
+    getTree: () => mounted.tree,
     rerender(nextProps) {
-      currentProps = { ...currentProps, ...nextProps };
-      return renderCycle();
+      return mounted.rerender(nextProps);
     },
-    unmount() {
-      for (const cleanup of activeRuntime.effectCleanups.values()) {
-        if (cleanup) cleanup();
-      }
-      activeRuntime.effectCleanups.clear();
-      activeRuntime.effectDeps.clear();
-      activeRuntime.onStateUpdate = null;
-    },
+    unmount: mounted.unmount,
     scrollCalls,
     boardRootHostNode,
     listContainerHostNode,
     findByTestId(testID) {
       let found: VNode | null = null;
-      walk(latestTree, (v) => {
+      walk(mounted.tree, (v) => {
         if (!found && v.props.testID === testID) {
           found = v;
         }
@@ -565,7 +262,7 @@ function mountBoard(
     },
     findAllByTestIdPrefix(prefix) {
       const results: VNode[] = [];
-      walk(latestTree, (v) => {
+      walk(mounted.tree, (v) => {
         if (
           typeof v.props.testID === "string" &&
           v.props.testID.startsWith(prefix)
@@ -1264,7 +961,7 @@ describe("SwarmMessageBoard rendering and interactions", () => {
       );
       assert.ok(highlightEntry, "expected 2400ms highlight auto-clear timer");
       activeTimers.delete(highlightEntry[0]);
-      highlightEntry[1].fn();
+      act(() => highlightEntry[1].fn());
       const postClearStyles = mounted.findByTestId(
         "board-message-card-message-20",
       )!.props.style as unknown[];

@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import { sampleWorkspace } from "./helpers/samples.ts";
+import { settle as flushReact, byAccessibility, byText, collectNodesByPredicate, createRenderer, press, textContent, type VChild } from "./helpers/renderer.ts";
 import type {
   DesktopQaRecheckState,
   RefreshDesktopQaOutput,
 } from "../../shared/contracts.ts";
 import {
   applyDesktopQaPatch,
+  resolveDesktopQaSettings,
   resolveDesktopQaDeciderPolicy,
   type DesktopQaDeciderProvider,
 } from "../../shared/desktop-qa-settings.ts";
@@ -108,66 +109,11 @@ type LoadedStatusViewSummary =
   | { available: false };
 
 function loadDesktopQaModule() {
-  const sourcePath = resolve(repoRoot, "client", "desktop-qa-settings.tsx");
-  const source = readFileSync(sourcePath, "utf8");
-  const transpiled = ts.transpileModule(source, {
-    fileName: sourcePath,
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.React,
-      esModuleInterop: true,
-    },
+  const renderer = createRenderer();
+  Object.assign(renderer.modules, {
+    "../shared/desktop-qa-settings.ts": { applyDesktopQaPatch, resolveDesktopQaDeciderPolicy },
   });
-
-  const sharedDesktopQa = {
-    applyDesktopQaPatch,
-    resolveDesktopQaDeciderPolicy,
-  };
-  const nativeRequire = createRequire(import.meta.url);
-  const stubRequire = (specifier: string): unknown => {
-    if (specifier === "../shared/desktop-qa-settings.ts") {
-      return sharedDesktopQa;
-    }
-    if (specifier === "react") {
-      return {
-        default: {},
-        useEffect: () => {},
-        useMemo: <T,>(fn: () => T) => fn(),
-        useState: <T,>(initial: T) => [initial, () => {}],
-      };
-    }
-    if (specifier === "react-native") {
-      return {
-        Pressable: "Pressable",
-        StyleSheet: { create: <T,>(styles: T) => styles },
-        Text: "Text",
-        View: "View",
-      };
-    }
-    if (
-      specifier === "@getpaseo/plugin/client" ||
-      specifier === "@getpaseo/plugin/client/ui"
-    ) {
-      return {};
-    }
-    if (specifier === "./messages.ts") {
-      return { messages: {} };
-    }
-    return nativeRequire(specifier);
-  };
-
-  const mod = { exports: {} as Record<string, unknown> };
-  const fn = new Function(
-    "exports",
-    "require",
-    "module",
-    "__filename",
-    "__dirname",
-    transpiled.outputText,
-  );
-  fn(mod.exports, stubRequire, mod, sourcePath, dirname(sourcePath));
-  return mod.exports as {
+  return renderer.load("desktop-qa-settings.tsx") as {
     DESKTOP_QA_DECIDER_PROVIDERS: readonly DesktopQaDeciderProvider[];
     summarizeDesktopQaStatusView: (
       status: DesktopQaStatusOutput | null | undefined,
@@ -713,39 +659,6 @@ describe("v0.14.0 Freefall v0.3.1 frontend view-models, policy helpers, and wiri
     }
   });
 
-  it("verifies settings-screen wiring for detailVersion: 2, manual-only model_recheck, and conditional desktopQADeciderPolicy cloning", () => {
-    const settingsScreenSrc = readFileSync(
-      resolve(repoRoot, "client", "settings-screen.tsx"),
-      "utf8",
-    );
-    assert.match(settingsScreenSrc, /detailVersion:\s*2/);
-    assert.match(settingsScreenSrc, /useRpc\(refreshDesktopQaRpc\)/);
-    assert.match(settingsScreenSrc, /scope:\s*"diagnostics"/);
-    assert.match(
-      settingsScreenSrc,
-      /scope:\s*"model_recheck"[\s\S]*?service:\s*"all"/,
-    );
-    assert.match(
-      settingsScreenSrc,
-      /desktopQADeciderPolicy\s*!==\s*undefined/,
-    );
-    assert.match(settingsScreenSrc, /desktopQaRefreshInFlightRef/);
-    // Ensure passive useEffect only calls loadDesktopQaStatus, never model_recheck
-    const idx = settingsScreenSrc.indexOf("const shouldLoadDesktopQaStatus");
-    assert.ok(idx >= 0, "Expected shouldLoadDesktopQaStatus declaration");
-    const sliceAfter = settingsScreenSrc.slice(idx);
-    const passiveEffectMatch = sliceAfter.match(
-      /useEffect\(\(\)\s*=>\s*\{[\s\S]*?\},\s*\[[\s\S]*?\]\);/,
-    );
-    assert.ok(
-      passiveEffectMatch,
-      "Expected passive desktop QA status useEffect",
-    );
-    assert.match(passiveEffectMatch[0], /loadDesktopQaStatus/);
-    assert.doesNotMatch(passiveEffectMatch[0], /model_recheck/);
-    assert.doesNotMatch(passiveEffectMatch[0], /refreshDesktopQa/);
-  });
-
   it("enforces OVERVIEW compliance: v0.14.0 Freefall v0.3.1 coverage, zero em-dashes in OVERVIEW.md, zero install commands in both", () => {
     const enOverview = readFileSync(resolve(repoRoot, "OVERVIEW.md"), "utf8");
     const zhOverview = readFileSync(
@@ -940,21 +853,41 @@ describe("v0.14.0 Freefall v0.3.1 frontend view-models, policy helpers, and wiri
     );
   });
 
-  it("[P1-1] renders detectQuotaExhaustion and reportActualBackend as read-only security baselines while keeping configurable decider policy fields interactive", () => {
-    const src = readFileSync(
-      resolve(repoRoot, "client", "desktop-qa-settings.tsx"),
-      "utf8",
-    );
-    assert.doesNotMatch(src, /patchDeciderPolicy\(\{\s*detectQuotaExhaustion/);
-    assert.doesNotMatch(src, /patchDeciderPolicy\(\{\s*reportActualBackend/);
-    assert.match(
-      src,
-      /settings\.desktopQA\.deciderPolicy\.enforcedBaselineBadge/,
-    );
-    assert.match(src, /patchDeciderPolicy\(\{\s*fallbackEnabled/);
-    assert.match(src, /patchDeciderPolicy\(\{\s*fallbackProviders:/);
-    assert.match(src, /patchDeciderPolicy\(\{\s*authorizedProviders:/);
-    assert.match(src, /patchDeciderPolicy\(\{\s*maxRetries:/);
+  it("[P1-1] renders detectQuotaExhaustion and reportActualBackend as read-only security baselines while keeping configurable decider policy fields interactive", t => {
+    const { renderer, samples } = sampleWorkspace();
+    const { DesktopQaSettingsSection } = renderer.load<Record<string, (props: object) => unknown>>("desktop-qa-settings.tsx");
+    const patches: unknown[] = [];
+    const view = renderer.mount(DesktopQaSettingsSection, {
+      ...samples.TeamSettingsScreen[1], value: { ...resolveDesktopQaSettings(DEFAULT_TEAM_SETTINGS), enabled: true },
+      deciderPolicy: { ...resolveDesktopQaDeciderPolicy(DEFAULT_TEAM_SETTINGS), fallbackProviders: [], authorizedProviders: [] },
+      onPatch: (patch: unknown) => { patches.push(patch); },
+    });
+    t.after(view.unmount);
+    press(qaButton(view.tree, "settings.desktopQA.deciderPolicy.title"));
+    const prefix = "settings.desktopQA.deciderPolicy.";
+    for (const baseline of ["detectQuotaExhaustion", "reportActualBackend"]) {
+      const label = prefix + baseline + "Label";
+      assert.equal(byText(view.tree, label).length, 1);
+      assert.equal(byAccessibility(view.tree, { label }).length, 0);
+    }
+    assert.equal(byText(view.tree, prefix + "enforcedBaselineBadge").length, 2);
+    function change(name: string, value: unknown) {
+      const handler = byAccessibility(view.tree, { label: prefix + name + "Label" })[0].props.onValueChange;
+      assert.ok(typeof handler === "function");
+      handler(value);
+    }
+    change("fallbackEnabled", true);
+    change("maxRetries", "0");
+    const choices = byAccessibility(view.tree, { accessibilityRole: "checkbox" });
+    const [provider] = desktopQaMod.DESKTOP_QA_DECIDER_PROVIDERS;
+    press(choices[0]);
+    press(choices[desktopQaMod.DESKTOP_QA_DECIDER_PROVIDERS.length]);
+    assert.deepEqual(patches, [
+      { desktopQADeciderPolicy: { fallbackEnabled: true } },
+      { desktopQADeciderPolicy: { maxRetries: 0 } },
+      { desktopQADeciderPolicy: { fallbackProviders: [provider] } },
+      { desktopQADeciderPolicy: { authorizedProviders: [provider] } },
+    ]);
     assert.ok(
       enKeys.has("settings.desktopQA.deciderPolicy.enforcedBaselineBadge"),
     );
@@ -1031,88 +964,7 @@ describe("v0.14.0 Freefall v0.3.1 frontend view-models, policy helpers, and wiri
     );
   });
 
-  it("[P2-4] guards desktop QA refresh finally release with generation check to prevent ABA unlock race", async () => {
-    const settingsScreenSrc = readFileSync(
-      resolve(repoRoot, "client", "settings-screen.tsx"),
-      "utf8",
-    );
-    const finallyMatch = settingsScreenSrc.match(
-      /\}\s*finally\s*\{\s*if\s*\(\s*desktopQaRefreshGenRef\.current\s*===\s*gen\s*\)\s*\{\s*desktopQaRefreshInFlightRef\.current\s*=\s*false;[\s\S]*?setDesktopQaDiagnosticsRefreshing\(false\);[\s\S]*?setDesktopQaModelRechecking\(false\);/,
-    );
-    assert.ok(
-      finallyMatch,
-      "Expected finally block in settings-screen.tsx to guard desktopQaRefreshInFlightRef.current = false and loading resets with desktopQaRefreshGenRef.current === gen",
-    );
-
-    // Deterministic ABA interleaving check mirroring runDesktopQaRefresh
-    const state = {
-      inFlight: false,
-      gen: 0,
-      mounted: true,
-      loadingDiagnostics: false,
-      loadingModels: false,
-    };
-    const resolvers: Array<() => void> = [];
-    const startRefresh = (scope: "diagnostics" | "model_recheck") => {
-      if (state.inFlight) return null;
-      state.inFlight = true;
-      const gen = (state.gen += 1);
-      if (scope === "diagnostics") state.loadingDiagnostics = true;
-      else state.loadingModels = true;
-      const promise = new Promise<void>((resolvePromise) => {
-        resolvers.push(resolvePromise);
-      }).finally(() => {
-        if (state.gen === gen) {
-          state.inFlight = false;
-          if (state.mounted) {
-            if (scope === "diagnostics") state.loadingDiagnostics = false;
-            else state.loadingModels = false;
-          }
-        }
-      });
-      return promise;
-    };
-
-    // 1. Request A starts (gen=1)
-    const reqA = startRefresh("diagnostics");
-    assert.ok(reqA);
-    assert.equal(state.inFlight, true);
-    assert.equal(state.loadingDiagnostics, true);
-
-    // 2. User disables & re-enables Desktop QA -> effect bumps gen=2 & resets inFlight
-    state.gen += 1;
-    state.inFlight = false;
-    state.loadingDiagnostics = false;
-
-    // 3. Request B starts (gen=3)
-    const reqB = startRefresh("model_recheck");
-    assert.ok(reqB);
-    assert.equal(state.inFlight, true);
-    assert.equal(state.loadingModels, true);
-
-    // 4. Stale Request A settles -> MUST NOT unlock Request B or clear Request B's loading state
-    resolvers[0]!();
-    await reqA;
-    assert.equal(state.inFlight, true);
-    assert.equal(state.loadingModels, true);
-    assert.equal(startRefresh("diagnostics"), null);
-
-    // 5. Request B settles -> cleanly releases lock and loading state
-    resolvers[1]!();
-    await reqB;
-    assert.equal(state.inFlight, false);
-    assert.equal(state.loadingModels, false);
-  });
-
   it("[P2-3] resolves quota-exhausted and cancelled failure reasons in both locales and desktop-qa-settings mapping", () => {
-    const src = readFileSync(
-      resolve(repoRoot, "client", "desktop-qa-settings.tsx"),
-      "utf8",
-    );
-    assert.match(
-      src,
-      /settings\.desktopQA\.statusPanel\.reasons\.\$\{statusView\.metrics\.lastFailureReason\}/,
-    );
     for (const reason of ["quota-exhausted", "cancelled"] as const) {
       const key = `settings.desktopQA.statusPanel.reasons.${reason}`;
       const enVal = enKeys.get(key);
@@ -1125,4 +977,77 @@ describe("v0.14.0 Freefall v0.3.1 frontend view-models, policy helpers, and wiri
       assert.notEqual(zhVal, reason);
     }
   });
+});
+
+function qaButton(tree: VChild, label: string) {
+  const button = collectNodesByPredicate(tree, node =>
+    typeof node.props.onPress === "function" && textContent(node).startsWith(label))[0];
+  assert.ok(button, label);
+  return button;
+}
+
+it("loads v2 diagnostics passively and keeps the new refresh locked across disable and re-enable", async t => {
+  const { renderer, samples } = sampleWorkspace();
+  const { TeamSettingsScreen } = renderer.load<Record<string, (props: object) => unknown>>("settings-screen.tsx");
+  function settings(enabled: boolean, revision: string) {
+    const values = { ...DEFAULT_TEAM_SETTINGS, desktopQA: { ...resolveDesktopQaSettings(DEFAULT_TEAM_SETTINGS), enabled } };
+    return { values, revision, loaded: true, status: "ready" };
+  }
+  let current = settings(true, "1");
+  Object.assign(renderer.sdk, { useSettings: () => current });
+  const requests: unknown[] = [];
+  const refreshes: unknown[] = [];
+  const finish: Array<() => void> = [];
+  const fallback = renderer.state.rpcHandler;
+  const status = makeBaseStatus();
+  renderer.state.rpcHandler = async (def, input) => {
+    switch ((def as { name: string }).name) {
+      case "team.desktop_qa_status":
+        requests.push(input);
+        return { ...status, metrics: { ...status.metrics, lastFailureReason: "quota-exhausted" } };
+      case "team.desktop_qa_refresh":
+        refreshes.push(input);
+        await new Promise<void>(resolve => finish.push(resolve));
+        return { ok: true, enabled: true, status, recheckState: "verified_available" };
+      default:
+        return fallback(def, input);
+    }
+  };
+  const view = renderer.mount(TeamSettingsScreen, samples.TeamSettingsScreen[1]);
+  t.after(view.unmount);
+  const settle = async () => {
+    await flushReact();
+    assert.ok(view.tree);
+  };
+  const health = "settings.desktopQA.healthAccordionTitle";
+  const action = (key: string) => qaButton(view.tree, "settings.desktopQA.statusPanel." + key);
+  assert.deepEqual(requests, []);
+  press(qaButton(view.tree, "settings.tabs.desktopQa"));
+  await settle();
+  assert.deepEqual(requests, [{ detailVersion: 2 }]);
+  assert.deepEqual(refreshes, []);
+  press(qaButton(view.tree, health));
+  assert.ok(textContent(view.tree).includes("settings.desktopQA.statusPanel.reasons.quota-exhausted"));
+  const refresh = action("refreshAction");
+  press(refresh);
+  press(refresh);
+  assert.deepEqual(refreshes, [{ scope: "diagnostics" }]);
+  current = settings(false, "2");
+  view.rerender({});
+  current = settings(true, "3");
+  view.rerender({});
+  await settle();
+  if (!textContent(view.tree).includes("settings.desktopQA.statusPanel.recheckModelsAction")) {
+    press(qaButton(view.tree, health));
+  }
+  const recheck = action("recheckModelsAction");
+  press(recheck);
+  assert.deepEqual(refreshes[1], { scope: "model_recheck", service: "all" });
+  finish[0]();
+  await settle();
+  press(recheck);
+  assert.equal(refreshes.length, 2);
+  finish[1]();
+  await settle();
+  assert.equal(action("refreshAction").props.disabled, false);
 });

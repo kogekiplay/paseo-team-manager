@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { defineTranslations } from "@getpaseo/plugin/client";
 import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
-import ts from "typescript";
+import { act, createRenderer } from "./helpers/renderer.ts";
+import { evaluateTsx } from "./helpers/loader.ts";
 import { z } from "zod";
 import { createDesktopQaLockTool } from "../../server/desktop-qa-tool.ts";
 import {
@@ -447,56 +448,21 @@ function createNode(type: unknown, props: Record<string, unknown>): RenderedNode
   };
 }
 
-function evaluateTsx(file: string, load: (specifier: string) => unknown) {
-  const { outputText } = ts.transpileModule(fs.readFileSync(file, "utf8"), {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.ReactJSX,
-      esModuleInterop: true,
-    },
-  });
-  const module = { exports: {} as Record<string, unknown> };
-  new Function("require", "module", "exports", outputText)(load, module, module.exports);
-  return module.exports;
-}
-
-let activeLocale: Locale = "zh-CN";
-let activeState: { expanded: boolean };
-const rowModules: Readonly<Record<string, unknown>> = {
-  react: {
-    useState: (initial: boolean) => {
-      activeState ??= { expanded: initial };
-      const state = activeState;
-      return [
-        state.expanded,
-        (update: (previous: boolean) => boolean) => {
-          state.expanded = update(state.expanded);
-        },
-      ];
-    },
-  },
-  "react/jsx-runtime": { jsx: createNode, jsxs: createNode },
-  "react-native": {
-    Pressable: "Pressable",
-    Text: "Text",
-    View: "View",
-    StyleSheet: { create: (styles: object) => styles },
-  },
-  "@getpaseo/plugin/client": {
-    useTranslation: () => ({ t: translator(activeLocale), locale: activeLocale }),
-  },
-  "@getpaseo/plugin/client/ui": { Icon: "Icon", ScrollView: "ScrollView" },
-  "./messages.ts": { messages },
-  "./team-tool-timeline-model.ts": timelineModel,
-};
-const rowModule = evaluateTsx(
-  path.join(CLIENT_DIR, "team-tool-timeline.tsx"),
-  (specifier) => {
+function timelineRenderer(locale: Locale) {
+  const renderer = createRenderer();
+  const rowModules: Record<string, unknown> = {
+    ...renderer.modules,
+    "react/jsx-runtime": { jsx: createNode, jsxs: createNode },
+    "@getpaseo/plugin/client": { useTranslation: () => ({ t: translator(locale), locale }) },
+    "./messages.ts": { messages },
+    "./team-tool-timeline-model.ts": timelineModel,
+  };
+  const rowModule = evaluateTsx<typeof TeamToolTimelineModule>("team-tool-timeline.tsx", specifier => {
     assert.ok(specifier in rowModules, `Unexpected import: ${specifier}`);
     return rowModules[specifier];
-  },
-) as unknown as typeof TeamToolTimelineModule;
+  });
+  return { renderer, rowModule };
+}
 
 // Paseo's default light and dark palettes.
 const LIGHT: PluginTheme["colors"] = {
@@ -555,11 +521,9 @@ function mountRow(
     theme?: PluginTheme;
   } = {},
 ) {
-  const state = { expanded: false };
-  const render = () => {
-    activeLocale = locale;
-    activeState = state;
-    return rowModule.TeamToolTimelineRow({
+  const { renderer, rowModule } = timelineRenderer(locale);
+  const render = () => renderer.withHooks("row", () =>
+    rowModule.TeamToolTimelineRow({
       agentId: "agent-1",
       host: { id: "host-1", label: "Host" },
       item: {
@@ -571,12 +535,12 @@ function mountRow(
       layout: { compact, platform },
       theme,
       timestamp: new Date(0),
-    }) as unknown as RenderedNode;
-  };
+    }) as unknown as RenderedNode);
   return {
     render,
     press() {
-      (find(render(), "Pressable").props.onPress as () => void)();
+      const button = find(render(), "Pressable");
+      act(button.props.onPress as () => void);
       return render();
     },
   };
@@ -817,6 +781,7 @@ describe("client entry", () => {
         return key === Symbol.toPrimitive ? () => "stub" : stub;
       },
     });
+    const { rowModule } = timelineRenderer("en");
     const entryModules: Readonly<Record<string, unknown>> = {
       "./client/team-tool-timeline-model.ts": timelineModel,
       "./client/team-tool-timeline.tsx": rowModule,

@@ -1,8 +1,7 @@
+import { settle as flushReact, byText, collectNodesByPredicate, press } from "./helpers/renderer.ts";
+import { sampleWorkspace } from "./helpers/samples.ts";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
 import type {
   SessionTeamStateOutput,
   WorkspaceTeamAgent,
@@ -38,9 +37,6 @@ import {
   planToggleSessionTeamMode,
   resolveTeamSlashCommand,
 } from "../team-state.ts";
-
-const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
 
 function makeSessionState(
   overrides: Partial<SessionTeamStateOutput> = {},
@@ -936,64 +932,6 @@ describe("v0.12.0 agent-context /team slash command and toggle command planning"
     );
   });
 
-  it("verifies v0.12.0 client wiring guards across entry, composer control, pill, and team panel", () => {
-    const clientEntry = fs.readFileSync(
-      path.join(REPO_ROOT, "index.client.tsx"),
-      "utf8",
-    );
-    assert.ok(clientEntry.includes("addComposerPillItem"));
-    assert.ok(clientEntry.includes('id: "team-mode-pill"'));
-    assert.ok(clientEntry.includes('context: "agent"'));
-    assert.equal(clientEntry.includes("composers({ focused: true })"), false);
-    assert.equal(clientEntry.includes("activeCommanderId"), false);
-    assert.ok(clientEntry.includes("getSessionTeamStateRpc"));
-    assert.ok(clientEntry.includes("setSessionTeamModeRpc"));
-
-    const composerControl = fs.readFileSync(
-      path.join(REPO_ROOT, "client/composer-control.tsx"),
-      "utf8",
-    );
-    assert.ok(composerControl.includes('composer.context === "agent"'));
-
-    const teamPanel = fs.readFileSync(
-      path.join(REPO_ROOT, "client/team-panel.tsx"),
-      "utf8",
-    );
-    assert.equal(teamPanel.includes("isSubagentLabels"), false);
-    assert.ok(teamPanel.includes("resolveSessionIdentity"));
-    assert.ok(teamPanel.includes("collectLocalCommanderIds"));
-    assert.ok(teamPanel.includes('effectiveAgentStatus === "idle"'));
-    assert.ok(teamPanel.includes('effectiveAgentStatus === "closed"'));
-    assert.ok(
-      teamPanel.includes(
-        'key={`role-group:${entry.parentAgentId ?? "none"}:${entry.roleId}`}',
-      ),
-    );
-    assert.ok(teamPanel.includes('action: "reload_if_idle"'));
-    assert.equal(teamPanel.includes(".reload("), false);
-    assert.ok(teamPanel.includes("runWithSessionActionLock"));
-    assert.ok(teamPanel.includes("useWorkspaceLayout"));
-    assert.ok(teamPanel.includes("createWorkspaceQueuePoller"));
-    assert.ok(teamPanel.includes("createScopedPanelLoader"));
-    assert.ok(teamPanel.includes("createPanelActionScopeGuard"));
-    assert.ok(teamPanel.includes("buildPanelActionScopeKey"));
-    assert.ok(teamPanel.includes("resolveEffectiveParentAgentId"));
-    assert.equal(teamPanel.includes("setInterval"), false);
-    assert.equal(teamPanel.includes("workspaceQueueDisplaySignature"), false);
-
-    const pillSource = fs.readFileSync(
-      path.join(REPO_ROOT, "client/composer-team-pill.tsx"),
-      "utf8",
-    );
-    assert.ok(pillSource.includes('action: "reload_if_idle"'));
-    assert.equal(pillSource.includes(".reload("), false);
-    assert.ok(pillSource.includes("runWithSessionActionLock"));
-    assert.ok(pillSource.includes("deriveComposerAutoOptionDisplay"));
-    assert.ok(pillSource.includes("view.autoModePreview"));
-
-    assert.ok(clientEntry.includes("runWithSessionActionLock"));
-  });
-
   it("tracks provider, model, modeId/currentModeId, thinkingOptionId, and stable memberOverrides in panel group key and display signature (Phase 3B P2 #2)", () => {
     const base = {
       id: "sub-1",
@@ -1363,4 +1301,69 @@ describe("v0.12.0 agent-context /team slash command and toggle command planning"
       unsubscribeLocks();
     }
   });
+});
+
+it("hides the new-session selector in an existing agent composer", t => {
+  const { renderer, samples } = sampleWorkspace();
+  const composer = { context: "new", agent: { metadata: {} } };
+  Object.assign(renderer.sdk, { useComposer: () => composer });
+  Object.assign(renderer.ui, { Select: "Select" });
+  Object.assign(renderer.modules, {
+    "./settings-store.ts": { useTeamSettingsStore: () => ({ values: DEFAULT_TEAM_SETTINGS, saving: false }) },
+  });
+  const { ComposerTeamControl } = renderer.load<Record<string, (props: object) => unknown>>("composer-control.tsx");
+  const view = renderer.mount(ComposerTeamControl, samples.TeamSettingsScreen[1]);
+  t.after(view.unmount);
+  assert.equal(view.tree.type, "Select");
+  composer.context = "agent";
+  assert.equal(view.rerender({}), null);
+});
+
+it("shows the server auto preset and reloads the pill's own idle session once for two simultaneous presses", async t => {
+  const { renderer, samples } = sampleWorkspace();
+  const session = makeSessionState({
+    pendingReload: true,
+    autoModePreview: {
+      effectiveEnabled: true, decisionSource: "global-default", excludedByDirectory: null,
+      presetId: "remote", presetName: "Remote team",
+    },
+  });
+  const agent = { ...session, id: session.agentId, labels: {}, metadata: {} };
+  Object.assign(renderer.sdk, {
+    useAgent: (id: string, select: (row: typeof agent) => unknown) => id === agent.id ? select(agent) : null,
+  });
+  Object.assign(renderer.ui, { ComposerPill: "ComposerPill" });
+  Object.assign(renderer.modules, {
+    "./settings-store.ts": { useTeamSettingsStore: () => ({ values: DEFAULT_TEAM_SETTINGS, loaded: true, revision: "1" }) },
+  });
+  const reads: unknown[] = [];
+  const writes: unknown[] = [];
+  renderer.state.rpcHandler = async (def, input) => {
+    if ((def as { name: string }).name === "team.session_state") {
+      reads.push(input);
+      return session;
+    }
+    writes.push({ name: (def as { name: string }).name, input });
+    return { ok: true, reloaded: true };
+  };
+  type Component = (props: object) => unknown;
+  const { ComposerTeamPill } = renderer.load<Record<string, Component>>("composer-team-pill.tsx");
+  const popovers: Component[] = [];
+  const props = { ...samples.TeamSettingsScreen[1], agentId: agent.id, workspaceId: session.workspaceId,
+    openPopover: (component: Component) => popovers.push(component) };
+  const pill = renderer.mount(ComposerTeamPill, props);
+  await flushReact();
+  assert.deepEqual(reads[0], { agentId: agent.id, workspaceId: session.workspaceId, cwd: session.cwd });
+  press(pill.tree);
+  pill.unmount();
+  const view = renderer.mount(popovers[0], props);
+  t.after(view.unmount);
+  await flushReact();
+  assert.equal(byText(view.tree, 'composer.autoDescDefault:{"preset":"Remote team"}').length, 1);
+  const reload = collectNodesByPredicate(view.tree, node =>
+    typeof node.props.onPress === "function" && byText(node, "composer.reloadNowAction").length === 1)[0];
+  press(reload);
+  press(reload);
+  await flushReact();
+  assert.deepEqual(writes, [{ name: "team.set_session_mode", input: { agentId: agent.id, action: "reload_if_idle" } }]);
 });

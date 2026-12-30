@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as ts from "typescript";
+import { createRenderer } from "./helpers/renderer.ts";
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
@@ -3490,51 +3490,9 @@ function loadDesktopQaSettingsHelpers(): Pick<
   | "summarizeDesktopQaStatusView"
   | "validateDesktopQaNumericDrafts"
 > {
-  const filePath = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "../desktop-qa-settings.tsx",
-  );
-  const source = fs.readFileSync(filePath, "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    fileName: filePath,
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  });
-  const mod: { exports: Record<string, unknown> } = { exports: {} };
-  const stubRequire = (specifier: string): unknown => {
-    if (specifier === "../shared/desktop-qa-settings.ts") {
-      return desktopQaSettingsShared;
-    }
-    if (specifier === "react" || specifier === "react/jsx-runtime") {
-      return {};
-    }
-    if (specifier === "react-native") {
-      return { StyleSheet: { create: (s: unknown) => s, hairlineWidth: 1 } };
-    }
-    if (
-      specifier === "@getpaseo/plugin/client" ||
-      specifier === "@getpaseo/plugin/client/ui" ||
-      specifier === "./messages.ts"
-    ) {
-      return {};
-    }
-    throw new Error(`Unexpected require in desktop-qa-settings helper test: ${specifier}`);
-  };
-  const fn = new Function("require", "module", "exports", outputText);
-  fn(stubRequire, mod, mod.exports);
-  return mod.exports as Pick<
-    typeof DesktopQaSettingsModule,
-    | "classifyDesktopQaGeminiStatus"
-    | "classifyDesktopQaLockHolder"
-    | "formatDesktopQaDuration"
-    | "formatDesktopQaPercent"
-    | "parseNonNegativeInt"
-    | "summarizeDesktopQaStatusView"
-    | "validateDesktopQaNumericDrafts"
-  >;
+  const renderer = createRenderer();
+  Object.assign(renderer.modules, { "../shared/desktop-qa-settings.ts": desktopQaSettingsShared });
+  return renderer.load("desktop-qa-settings.tsx");
 }
 
 describe("v0.10.0 desktopQA options, settings-store persistence, and status diagnostics helpers", () => {

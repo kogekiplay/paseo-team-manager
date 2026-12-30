@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import { act, createRenderer, settle as flushReact } from "./helpers/renderer.ts";
+import { evaluateTsx } from "./helpers/loader.ts";
 import * as contractsModule from "../../shared/contracts.ts";
 import type {
   SwarmBoardDetailInput,
@@ -89,16 +90,10 @@ function loadPureSwarmPanelHelpers(): PureSwarmPanelHelpers {
     "Expected pure helper markers in client/swarm-panel-section.tsx",
   );
   const pureSlice = src.slice(startIdx, endIdx);
-  const transpiled = ts.transpileModule(pureSlice, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-    },
-  });
-  const exportsObj: Record<string, unknown> = {};
-  const runner = new Function("exports", transpiled.outputText);
-  runner(exportsObj);
-  return exportsObj as unknown as PureSwarmPanelHelpers;
+  return evaluateTsx("swarm-panel-section.tsx", specifier => {
+    throw new Error("Unexpected import: " + specifier);
+  }, { source: pureSlice });
+
 }
 
 const {
@@ -1744,156 +1739,25 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
     }
 
     function createHookHarness() {
-      const states: unknown[] = [];
-      const refs: Array<{ current: unknown }> = [];
-      const memos: Array<{ deps?: readonly unknown[]; value: unknown }> = [];
-      const effects: Array<{
-        deps?: readonly unknown[];
-        effect: () => void | (() => void);
-        cleanup?: () => void;
-      }> = [];
-      let stateCursor = 0;
-      let refCursor = 0;
-      let memoCursor = 0;
-      let effectCursor = 0;
-      let scheduledRender: (() => void) | null = null;
-      let pendingEffects: Array<{ index: number; effect: () => void | (() => void) }> = [];
-
-      const depsChanged = (
-        prev: readonly unknown[] | undefined,
-        next: readonly unknown[] | undefined,
-      ): boolean => {
-        if (!prev || !next || prev.length !== next.length) return true;
-        for (let i = 0; i < prev.length; i += 1) {
-          if (!Object.is(prev[i], next[i])) return true;
-        }
-        return false;
-      };
-
-      const reactStub = {
-        Fragment: Symbol.for("react.fragment"),
-        createElement(
-          type: unknown,
-          rawProps: Record<string, unknown> | null,
-          ...children: unknown[]
-        ): MockVNode {
-          const props = rawProps ? { ...rawProps } : {};
-          const key = props.key ?? null;
-          return { type, key, props, children };
-        },
-        useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
-          const idx = stateCursor++;
-          if (!(idx in states)) {
-            states[idx] =
-              typeof initial === "function" ? (initial as () => T)() : initial;
-          }
-          const setState = (next: T | ((prev: T) => T)) => {
-            const prev = states[idx] as T;
-            const resolved =
-              typeof next === "function"
-                ? (next as (p: T) => T)(prev)
-                : next;
-            if (!Object.is(prev, resolved)) {
-              states[idx] = resolved;
-              scheduledRender?.();
-            }
-          };
-          return [states[idx] as T, setState];
-        },
-        useRef<T>(initial: T): { current: T } {
-          const idx = refCursor++;
-          if (!(idx in refs)) {
-            refs[idx] = { current: initial };
-          }
-          return refs[idx] as { current: T };
-        },
-        useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
-          const idx = memoCursor++;
-          const prev = memos[idx];
-          if (!prev || depsChanged(prev.deps, deps)) {
-            const value = factory();
-            memos[idx] = { deps, value };
-            return value;
-          }
-          return prev.value as T;
-        },
-        useCallback<T extends (...args: never[]) => unknown>(
-          fn: T,
-          deps?: readonly unknown[],
-        ): T {
-          return reactStub.useMemo(() => fn, deps);
-        },
-        useEffect(
-          effect: () => void | (() => void),
-          deps?: readonly unknown[],
-        ) {
-          const idx = effectCursor++;
-          const prev = effects[idx];
-          if (!prev || depsChanged(prev.deps, deps)) {
-            effects[idx] = {
-              deps,
-              effect,
-              cleanup: prev?.cleanup,
-            };
-            pendingEffects.push({ index: idx, effect });
-          }
-        },
-      };
-
-      const render = (component: () => MockVNode): MockVNode => {
-        stateCursor = 0;
-        refCursor = 0;
-        memoCursor = 0;
-        effectCursor = 0;
-        pendingEffects = [];
-        const tree = component();
-        const toRun = pendingEffects.slice();
-        pendingEffects = [];
-        for (const item of toRun) {
-          const slot = effects[item.index]!;
-          if (typeof slot.cleanup === "function") {
-            slot.cleanup();
-            slot.cleanup = undefined;
-          }
-          const nextCleanup = item.effect();
-          if (typeof nextCleanup === "function") {
-            slot.cleanup = nextCleanup;
-          }
-        }
-        return tree;
-      };
-
-      const unmount = () => {
-        for (const slot of effects) {
-          if (slot && typeof slot.cleanup === "function") {
-            slot.cleanup();
-            slot.cleanup = undefined;
-          }
-        }
-      };
-
+      const renderer = createRenderer();
       return {
-        reactStub,
-        render,
-        unmount,
-        setScheduledRender(fn: () => void) {
-          scheduledRender = fn;
+        reactStub: {
+          ...renderer.react,
+          createElement(type: unknown, rawProps: Record<string, unknown> | null, ...children: unknown[]): MockVNode {
+            const props = { ...rawProps };
+            return { type, key: props.key ?? null, props, children };
+          },
         },
+        render(component: () => MockVNode) {
+          return renderer.withHooks("section", component);
+        },
+        unmount: renderer.unmount,
+        latest: () => renderer.latest<MockVNode>("section"),
       };
     }
 
     function loadRealSwarmPanelSection(reactStub: unknown) {
       const sectionPath = path.join(REPO_ROOT, "client", "swarm-panel-section.tsx");
-      const sectionSrc = fs.readFileSync(sectionPath, "utf8");
-      const transpiled = ts.transpileModule(sectionSrc, {
-        fileName: sectionPath,
-        compilerOptions: {
-          module: ts.ModuleKind.CommonJS,
-          target: ts.ScriptTarget.ES2022,
-          jsx: ts.JsxEmit.React,
-          esModuleInterop: true,
-        },
-      });
 
       const SwarmTaskDependencyBadges = Symbol.for("SwarmTaskDependencyBadges");
       const SwarmTaskMetaBadges = Symbol.for("SwarmTaskMetaBadges");
@@ -1971,14 +1835,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
           SwarmPanelSection?: (props: Record<string, unknown>) => MockVNode;
         };
       } = { exports: {} };
-      const runner = new Function(
-        "exports",
-        "require",
-        "module",
-        "React",
-        transpiled.outputText,
-      );
-      runner(mod.exports, stubRequire, mod, reactStub);
+      evaluateTsx(sectionPath, stubRequire, { module: mod, classic: true, react: reactStub });
       assert.equal(typeof mod.exports.SwarmPanelSection, "function");
       return {
         SwarmPanelSection: mod.exports.SwarmPanelSection!,
@@ -2111,12 +1968,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         },
       };
 
-      let latestTree!: MockVNode;
-      const rerender = () => {
-        latestTree = harness.render(() => SwarmPanelSection(props));
-      };
-      harness.setScheduledRender(rerender);
-      rerender();
+      let latestTree = harness.render(() => SwarmPanelSection(props));
 
       // Switch to Tasks subtab via real tab button onPress
       const tasksTab = collectNodes(
@@ -2124,7 +1976,8 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
         (n) => n.key === "swarm-subtab-tasks",
       )[0];
       assert.ok(tasksTab, "Expected Tasks subtab Pressable");
-      (tasksTab.props.onPress as () => void)();
+      act(tasksTab.props.onPress as () => void);
+      latestTree = harness.latest();
 
       // Fire real tasks list container onLayout + task row refs & onLayouts
       const tasksListContainer = collectNodes(
@@ -2172,7 +2025,7 @@ describe("v0.17.0 Wave 3C SwarmPanelSection & SwarmLiveUpdatesBridge logic", () 
             (n.props.task as { taskId?: string } | undefined)?.taskId === "task-c",
         )[0];
         assert.ok(depBadges, "Expected rendered SwarmTaskDependencyBadges for task-c");
-        (depBadges.props.onJumpToTask as (id: string) => void)(targetTaskId);
+        act(() => (depBadges.props.onJumpToTask as (id: string) => void)(targetTaskId));
       };
 
       return {
@@ -4628,26 +4481,9 @@ function readWording(
   });
 }
 
-const renderOnceReact = {
-  Fragment: "Fragment",
-  createElement: (
-    type: unknown,
-    props: Record<string, unknown> | null,
-    ...children: unknown[]
-  ): ViewNode => ({
-    type,
-    props: props ?? {},
-    children: children.flat(Number.POSITIVE_INFINITY),
-  }),
-  useCallback: (callback: unknown) => callback,
-  useEffect: () => {},
-  useMemo: (factory: () => unknown) => factory(),
-  useRef: (current: unknown) => ({ current }),
-  useState: (initial: unknown) => [
-    typeof initial === "function" ? initial() : initial,
-    () => {},
-  ],
-};
+function viewElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]): ViewNode {
+  return { type, props: props ?? {}, children: children.flat(Number.POSITIVE_INFINITY) };
+}
 
 /** Exports to replace, by import specifier. */
 type ViewOverrides = Readonly<Record<string, Readonly<Record<string, unknown>>>>;
@@ -4658,24 +4494,11 @@ function loadView<Module>(
   overrides: ViewOverrides = {},
 ): Module {
   const filePath = path.join(REPO_ROOT, "client", fileName);
-  const { outputText } = ts.transpileModule(fs.readFileSync(filePath, "utf8"), {
-    fileName: filePath,
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.React,
-      esModuleInterop: true,
-    },
-  });
   const getPalette = () => ({ bg: "#111111", border: "#222222", text: "#eeeeee" });
+  const renderer = createRenderer();
   const modules: Readonly<Record<string, object>> = {
-    react: renderOnceReact,
-    "react-native": {
-      Pressable: "Pressable",
-      StyleSheet: { create: (styles: unknown) => styles },
-      Text: "Text",
-      View: "View",
-    },
+    ...renderer.modules,
+    react: { ...renderer.react, createElement: viewElement },
     "@getpaseo/plugin/client": {
       useRpc: () => async () => ({ found: false, board: null }),
       useSubscription: () => {},
@@ -4716,115 +4539,37 @@ function loadView<Module>(
     );
     return { ...modules[specifier], ...overrides[specifier] };
   };
-  const exported = {};
-  new Function("exports", "require", "React", outputText)(
-    exported,
-    importModule,
-    importModule("react"),
-  );
+  const exported = evaluateTsx<Record<string, unknown>>(filePath, importModule, {
+    classic: true, react: importModule("react"),
+  });
+  if (!overrides.react) {
+    // Static views intentionally inspect only the first render, before effects run.
+    for (const [name, value] of Object.entries(exported)) {
+      if (typeof value === "function" && /^[A-Z]/.test(name)) {
+        exported[name] = (props: unknown) => renderer.withHooks(name, () => value(props));
+      }
+    }
+  }
   return exported as Module;
 }
 
 /** Runs one view with its state and effects. Load the view with `react`. */
 function createLiveView() {
-  interface StateHook {
-    value: unknown;
-    readonly set: (next: unknown) => void;
-  }
-  interface DepsHook {
-    deps?: readonly unknown[];
-    value?: unknown;
-    cleanup?: (() => void) | void;
-  }
-
-  const hooks: unknown[] = [];
-  const effects: Array<() => void> = [];
-  let hookIndex = 0;
-  let isStale = true;
-  let renderRoot = (): unknown => null;
-  let tree: unknown = null;
-
-  function useHook<Hook>(create: () => Hook): Hook {
-    const index = hookIndex;
-    hookIndex += 1;
-    if (index === hooks.length) hooks.push(create());
-    return hooks[index] as Hook;
-  }
-
-  /** The hook, and whether its dependencies changed since the last render. */
-  function useDeps(deps?: readonly unknown[]): readonly [DepsHook, boolean] {
-    const hook = useHook((): DepsHook => ({}));
-    const { deps: prev } = hook;
-    hook.deps = deps;
-    const isSame =
-      prev?.length === deps?.length &&
-      deps?.every((dep, index) => Object.is(dep, prev?.[index]));
-    return [hook, !isSame];
-  }
-
-  const useMemo = (factory: () => unknown, deps?: readonly unknown[]) => {
-    const [hook, hasChanged] = useDeps(deps);
-    if (hasChanged) hook.value = factory();
-    return hook.value;
-  };
-
-  const react = {
-    useCallback: (callback: unknown, deps?: readonly unknown[]) =>
-      useMemo(() => callback, deps),
-    useEffect: (
-      effect: () => (() => void) | void,
-      deps?: readonly unknown[],
-    ) => {
-      const [hook, hasChanged] = useDeps(deps);
-      if (!hasChanged) return;
-      effects.push(() => {
-        hook.cleanup?.();
-        hook.cleanup = effect();
-      });
-    },
-    useMemo,
-    useRef: (current: unknown) => useHook(() => ({ current })),
-    useState: (initial: unknown) => {
-      const hook = useHook((): StateHook => ({
-        value: typeof initial === "function" ? initial() : initial,
-        set: (next) => {
-          const value = typeof next === "function" ? next(hook.value) : next;
-          if (Object.is(value, hook.value)) return;
-          hook.value = value;
-          isStale = true;
-        },
-      }));
-      return [hook.value, hook.set];
-    },
-  };
-
-  function render(): void {
-    hookIndex = 0;
-    isStale = false;
-    tree = renderRoot();
-    // TeamWorkspacePanel only passes its props on to the actual panel.
-    while (typeof (tree as ViewNode).type === "function") {
-      const { type, props } = tree as ViewNode;
-      tree = (type as (props: unknown) => unknown)(props);
-    }
-    for (const runEffect of effects.splice(0)) runEffect();
-  }
-
+  const renderer = createRenderer();
   return {
-    react,
-    /** Renders until nothing changes anymore and every answered request is applied. */
+    react: { ...renderer.react, createElement: viewElement },
     async settle(root?: () => unknown): Promise<unknown> {
-      if (root) renderRoot = root;
-      for (let pass = 0; pass < 20; pass += 1) {
-        if (isStale) render();
-        await new Promise((resolve) => setImmediate(resolve));
-        if (!isStale) return tree;
+      if (root) {
+        renderer.withHooks("panel", () => {
+          let element = root() as ViewNode;
+          while (typeof element.type === "function") element = element.type(element.props) as ViewNode;
+          return element;
+        });
       }
-      throw new Error("The view never comes to rest");
+      await flushReact();
+      return renderer.latest("panel");
     },
-    unmount(): void {
-      for (const hook of hooks) (hook as DepsHook).cleanup?.();
-    },
+    unmount: renderer.unmount,
   };
 }
 
@@ -5142,7 +4887,7 @@ describe("v0.22.0 SwarmPanelSection in use", () => {
           tree,
           (node) => node.type === "Pressable" && matches(node),
         );
-        await (button!.props.onPress as () => unknown)();
+        await flushReact(button!.props.onPress as () => unknown);
         tree = await view.settle();
       },
     };
@@ -5424,7 +5169,7 @@ describe("v0.22.0 TeamPanel worker pool", () => {
       /** Loads the workspace state again, as an update of the run does. */
       async refresh(state = host.state): Promise<void> {
         host.state = state;
-        await readCardProps().onRefreshBoard!();
+        await flushReact(() => readCardProps().onRefreshBoard!());
         await settle();
       },
     };
@@ -5457,7 +5202,7 @@ describe("v0.22.0 TeamPanel worker pool", () => {
     assert.deepEqual(panel.readWorkers(), []);
 
     // The card can still load a board of its own.
-    panel.readCardProps().onDetailBoardChange!("ws-1:cmd-1", makeBoard({ revision: 6 }));
+    act(() => panel.readCardProps().onDetailBoardChange!("ws-1:cmd-1", makeBoard({ revision: 6 })));
     await panel.settle();
     assert.equal(panel.readCardProps().pool, null);
   });
@@ -5548,7 +5293,7 @@ describe("v0.22.0 TeamPanel worker pool", () => {
       readDetail: async () => answerWith(pool),
     });
     const { onDetailBoardChange } = panel.readCardProps();
-    onDetailBoardChange!("ws-1:cmd-1", answerWith({ ...newerPool, eventSeq: 2 }).board);
+    act(() => onDetailBoardChange!("ws-1:cmd-1", answerWith({ ...newerPool, eventSeq: 2 }).board));
     await panel.settle();
     assert.deepEqual(panel.readCardProps().pool, newerPool);
 
@@ -5557,7 +5302,7 @@ describe("v0.22.0 TeamPanel worker pool", () => {
       ["ws-1:cmd-1", null],
       ["ws-1:cmd-2", { ...pool, eventSeq: 4 }],
     ] as const) {
-      onDetailBoardChange!(scopeKey, board && answerWith(board).board);
+      act(() => onDetailBoardChange!(scopeKey, board && answerWith(board).board));
       await panel.settle();
       assert.deepEqual(panel.readCardProps().pool, newerPool);
     }

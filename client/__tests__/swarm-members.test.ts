@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import { createRenderer } from "./helpers/renderer.ts";
 import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import { defineTranslations, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
@@ -68,200 +68,31 @@ interface VirtualNode {
 
 type VirtualChild = VirtualNode | string | number;
 
-/** What JSX compiles to. `renderElement` turns it into virtual nodes. */
-interface VirtualElement {
-  readonly type: unknown;
-  readonly props: Record<string, unknown>;
-  readonly key: string | undefined;
-}
-
-type Component = (props: Record<string, unknown>) => unknown;
-
-const FRAGMENT = Symbol("Fragment");
-
 let activeLocale: "en" | "zh-CN" = "en";
-
-interface MountedRoot {
-  /** Hook slots of each mounted component, by its path of keys and positions. */
-  readonly slotsByPath: Map<string, unknown[]>;
-  readonly pendingEffects: Array<() => void>;
-  dirty: boolean;
-}
-
-/** The component that is rendering now, for the hooks below. */
-let active: { readonly root: MountedRoot; readonly slots: unknown[]; cursor: number };
-
-/**
- * Renders the whole tree. As in React, a component keeps its hooks for as long
- * as its type and its key, or without a key its position, stay the same.
- */
-function renderElement(root: MountedRoot, element: VirtualElement): VirtualNode | null {
-  const livePaths = new Set<string>();
-
-  const visit = (value: unknown, parentPath: string): VirtualChild[] => {
-    if (value === null || value === undefined || typeof value === "boolean") return [];
-    if (typeof value === "string" || typeof value === "number") return [value];
-    if (Array.isArray(value)) {
-      return value.flatMap((item: VirtualElement | null | undefined, index) =>
-        visit(item, item?.key === undefined ? `${parentPath}/${index}` : parentPath),
-      );
-    }
-    const { type, props, key } = value as VirtualElement;
-    const name = typeof type === "function" ? type.name : String(type);
-    const path = `${parentPath}/${name}${key === undefined ? "" : `:${key}`}`;
-    if (type === FRAGMENT) return visit(props.children, path);
-    if (typeof type === "function") {
-      livePaths.add(path);
-      const slots = root.slotsByPath.get(path) ?? [];
-      root.slotsByPath.set(path, slots);
-      active = { root, slots, cursor: 0 };
-      return visit((type as Component)(props), path);
-    }
-    const { children, ...ownProps } = props;
-    return [{ type: name, props: ownProps, children: visit(children, path) }];
-  };
-
-  const [node = null] = visit(element, "");
-  for (const path of root.slotsByPath.keys()) {
-    if (!livePaths.has(path)) root.slotsByPath.delete(path);
-  }
-  return node as VirtualNode | null;
-}
-
-function depsChanged(
-  prev: readonly unknown[] | undefined,
-  next: readonly unknown[] | undefined,
-): boolean {
-  if (!prev || !next || prev.length !== next.length) return true;
-  return prev.some((value, index) => !Object.is(value, next[index]));
-}
-
-/** Returns this hook's slot, created on the first render of the component. */
-function useSlot<T>(create: () => T): T {
-  const { slots } = active;
-  const index = active.cursor++;
-  if (!(index in slots)) slots[index] = create();
-  return slots[index] as T;
-}
-
-const mockReact = {
-  useState<T>(initial: T | (() => T)) {
-    const { root } = active;
-    const slot = useSlot(() => ({
-      value: typeof initial === "function" ? (initial as () => T)() : initial,
-    }));
-    const setValue = (next: T | ((prev: T) => T)) => {
-      const value =
-        typeof next === "function" ? (next as (prev: T) => T)(slot.value) : next;
-      if (Object.is(value, slot.value)) return;
-      slot.value = value;
-      root.dirty = true;
-    };
-    return [slot.value, setValue] as const;
-  },
-  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
-    const slot = useSlot(() => ({
-      value: undefined as T,
-      deps: undefined as readonly unknown[] | undefined,
-    }));
-    if (depsChanged(slot.deps, deps)) {
-      slot.value = factory();
-      slot.deps = deps;
-    }
-    return slot.value;
-  },
-  useCallback<T>(fn: T, deps?: readonly unknown[]): T {
-    return mockReact.useMemo(() => fn, deps);
-  },
-  useRef<T>(initial: T): { current: T } {
-    return useSlot(() => ({ current: initial }));
-  },
-  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
-    const { root } = active;
-    const slot = useSlot(() => ({
-      deps: undefined as readonly unknown[] | undefined,
-      cleanup: undefined as void | (() => void),
-    }));
-    if (!depsChanged(slot.deps, deps)) return;
-    slot.deps = deps;
-    root.pendingEffects.push(() => {
-      slot.cleanup?.();
-      slot.cleanup = effect();
-    });
-  },
-};
+const renderer = createRenderer();
 
 function mountComponent<Props extends object>(
   component: (props: Props) => unknown,
   initialProps: Props,
   locale: "en" | "zh-CN" = "en",
 ) {
-  const root: MountedRoot = {
-    slotsByPath: new Map(),
-    pendingEffects: [],
-    dirty: false,
-  };
-  let currentProps = { ...initialProps };
-  let tree: VirtualNode | null = null;
-
-  const render = () => {
-    activeLocale = locale;
-    let passes = 0;
-    do {
-      assert.ok(++passes < 20, "The component keeps updating its own state");
-      root.dirty = false;
-      tree = renderElement(root, {
-        type: component,
-        props: currentProps as Record<string, unknown>,
-        key: undefined,
-      });
-      for (const run of root.pendingEffects.splice(0)) run();
-    } while (root.dirty);
-    return tree;
-  };
-
-  render();
+  activeLocale = locale;
+  renderer.unmount();
+  const mounted = renderer.mount(component, initialProps);
   return {
-    /** The current tree, including what event handlers have changed. */
     get tree() {
-      return root.dirty ? render() : tree;
+      activeLocale = locale;
+      return mounted.tree as VirtualNode | null;
     },
     rerender(next: Partial<Props>) {
-      currentProps = { ...currentProps, ...next };
-      return render();
+      activeLocale = locale;
+      return mounted.rerender(next) as VirtualNode | null;
     },
   };
 }
 
-function loadClientModule<Module>(
-  fileName: string,
-  modules: Readonly<Record<string, unknown>>,
-): Module {
-  const source = fs.readFileSync(path.join(REPO_ROOT, "client", fileName), "utf8");
-  const transpiled = ts.transpileModule(source, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  });
-  const jsx = (
-    type: unknown,
-    props: Record<string, unknown>,
-    key?: string,
-  ): VirtualElement => ({ type, props, key });
-  const available: Readonly<Record<string, unknown>> = {
-    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: FRAGMENT },
-    react: mockReact,
-    "react-native": {
-      View: "View",
-      Text: "Text",
-      Pressable: "Pressable",
-      StyleSheet: {
-        hairlineWidth: 1,
-        create: <T extends Record<string, unknown>>(styles: T): T => styles,
-      },
-    },
+function loadClientModule<Module>(fileName: string, modules: Readonly<Record<string, unknown>>): Module {
+  Object.assign(renderer.modules, {
     "@getpaseo/plugin/client": {
       useTranslation: (resource: typeof swarmMessages) => {
         const runtime = new PluginTranslationRuntime({
@@ -282,16 +113,8 @@ function loadClientModule<Module>(
     "./swarm-dashboard-model.ts": swarmDashboardModelModule,
     "./swarm-translations.ts": { swarmMessages },
     ...modules,
-  };
-  const customRequire = (specifier: string): unknown => {
-    if (specifier in available) return available[specifier];
-    throw new Error(`Unexpected module require in test shim: ${specifier}`);
-  };
-
-  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
-  const runner = new Function("require", "module", "exports", transpiled.outputText);
-  runner(customRequire, moduleObj, moduleObj.exports);
-  return moduleObj.exports as Module;
+  });
+  return renderer.load<Module>(fileName);
 }
 
 const { SwarmModeCard } = loadClientModule<typeof SwarmModeCardModule>(

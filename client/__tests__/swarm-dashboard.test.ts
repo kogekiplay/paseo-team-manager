@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import module from "node:module";
+
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import ts from "typescript";
+import { fileURLToPath } from "node:url";
+import {
+  settle as flushDashMicrotasks, createRenderer, createTestTheme, createVNode as createDashVNode, findNodeByTestId, collectNodesByPredicate,
+  type VNode as DashVNode, type VChild as DashVChild,
+} from "./helpers/renderer.ts";
 import {
   swarmBriefDecisionInputSchema,
   swarmPoolDecideInputSchema,
@@ -1393,585 +1396,20 @@ describe("SwarmActivityController (v0.18.0 Wave 2B + Fix Wave 4B)", () => {
 // jump pending scroll on layout ready).
 // ---------------------------------------------------------------------------
 
-interface DashVNode {
-  readonly type: string | ((props: Record<string, unknown>) => unknown);
-  readonly props: Record<string, unknown>;
-  readonly children: readonly DashVChild[];
-}
-
-type DashVChild = DashVNode | string | number | boolean | null | undefined;
-
-interface ComponentInstanceState {
-  hookIndex: number;
-  hooks: unknown[];
-  pendingLayoutEffects: Array<{
-    index: number;
-    deps: readonly unknown[] | undefined;
-    create: () => void | (() => void);
-  }>;
-  pendingPassiveEffects: Array<{
-    index: number;
-    deps: readonly unknown[] | undefined;
-    create: () => void | (() => void);
-  }>;
-  layoutCleanups: Map<number, (() => void) | undefined>;
-  layoutDeps: Map<number, readonly unknown[] | undefined>;
-  passiveCleanups: Map<number, (() => void) | undefined>;
-  passiveDeps: Map<number, readonly unknown[] | undefined>;
-}
-
-interface DashHarnessState {
-  instances: Map<string, ComponentInstanceState>;
-  activeInstance: ComponentInstanceState | null;
-  mountedKeysInRender: Set<string>;
-  unmountedKeys: Set<string>;
-  idSeq: number;
-  windowDimensions: { width: number; height: number };
-  rpcHandler: (rpcDef: unknown, input: unknown) => Promise<unknown>;
-  tabStateStore: Map<string, unknown>;
-  toastCalls: Array<{ message: string; variant: string | undefined }>;
-  /** What the panel opened through the layout of its workspace. */
-  layoutOpenCalls: unknown[];
-  onUpdate: (() => void) | null;
-}
-
-function createDashHarnessState(): DashHarnessState {
-  return {
-    instances: new Map(),
-    activeInstance: null,
-    mountedKeysInRender: new Set(),
-    unmountedKeys: new Set(),
-    idSeq: 0,
-    windowDimensions: { width: 1200, height: 800 },
-    rpcHandler: async () => ({}),
-    tabStateStore: new Map(),
-    toastCalls: [],
-    layoutOpenCalls: [],
-    onUpdate: null,
-  };
-}
-
-const dashHarness = createDashHarnessState();
-
-function dashDepsChanged(
-  prev: readonly unknown[] | undefined,
-  next: readonly unknown[] | undefined,
-): boolean {
-  if (!prev || !next) return true;
-  if (prev.length !== next.length) return true;
-  for (let i = 0; i < prev.length; i += 1) {
-    if (!Object.is(prev[i], next[i])) return true;
-  }
-  return false;
-}
-
-function normalizeDashChildren(raw: unknown): DashVChild[] {
-  if (raw === undefined || raw === null || typeof raw === "boolean") return [];
-  if (Array.isArray(raw)) {
-    const out: DashVChild[] = [];
-    for (const item of raw) {
-      out.push(...normalizeDashChildren(item));
-    }
-    return out;
-  }
-  return [raw as DashVChild];
-}
-
-function createDashVNode(
-  type: DashVNode["type"],
-  props: Record<string, unknown> | null,
-  ...extraChildren: unknown[]
-): DashVNode {
-  const safeProps = props ? { ...props } : {};
-  const children =
-    extraChildren.length > 0
-      ? normalizeDashChildren(extraChildren)
-      : normalizeDashChildren(safeProps.children);
-  return { type, props: safeProps, children };
-}
-
-function getActiveInst(): ComponentInstanceState {
-  const inst = dashHarness.activeInstance;
-  if (!inst) {
-    throw new Error("React hook called outside component render");
-  }
-  return inst;
-}
-
-const DASH_REACT_SHIMS = {
-  useState<T>(
-    initial: T | (() => T),
-  ): [T, (next: T | ((prev: T) => T)) => void] {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    if (!(idx in inst.hooks)) {
-      inst.hooks[idx] =
-        typeof initial === "function" ? (initial as () => T)() : initial;
-    }
-    const setState = (next: T | ((prev: T) => T)) => {
-      const prev = inst.hooks[idx] as T;
-      const value =
-        typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-      if (!Object.is(prev, value)) {
-        inst.hooks[idx] = value;
-        dashHarness.onUpdate?.();
-      }
-    };
-    return [inst.hooks[idx] as T, setState];
-  },
-  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    const existing = inst.hooks[idx] as
-      | { value: T; deps: readonly unknown[] | undefined }
-      | undefined;
-    if (!existing || dashDepsChanged(existing.deps, deps)) {
-      const value = factory();
-      inst.hooks[idx] = { value, deps };
-      return value;
-    }
-    return existing.value;
-  },
-  useCallback<T extends (...args: never[]) => unknown>(
-    fn: T,
-    deps?: readonly unknown[],
-  ): T {
-    return DASH_REACT_SHIMS.useMemo(() => fn, deps);
-  },
-  useRef<T>(initial: T): { current: T } {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    if (!(idx in inst.hooks)) {
-      inst.hooks[idx] = { current: initial };
-    }
-    return inst.hooks[idx] as { current: T };
-  },
-  useId(): string {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    if (!(idx in inst.hooks)) {
-      dashHarness.idSeq += 1;
-      inst.hooks[idx] = `:r${dashHarness.idSeq}:`;
-    }
-    return inst.hooks[idx] as string;
-  },
-  useEffect(
-    create: () => void | (() => void),
-    deps?: readonly unknown[],
-  ): void {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    inst.pendingPassiveEffects.push({ index: idx, deps, create });
-  },
-  useLayoutEffect(
-    create: () => void | (() => void),
-    deps?: readonly unknown[],
-  ): void {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    inst.pendingLayoutEffects.push({ index: idx, deps, create });
-  },
-  useSyncExternalStore<T>(
-    subscribe: (onStoreChange: () => void) => () => void,
-    getSnapshot: () => T,
-  ): T {
-    const inst = getActiveInst();
-    const idx = inst.hookIndex++;
-    const snap = getSnapshot();
-    const rec = inst.hooks[idx] as
-      | { subscribe: typeof subscribe; unsub?: () => void }
-      | undefined;
-    if (!rec || rec.subscribe !== subscribe) {
-      rec?.unsub?.();
-      const unsub = subscribe(() => {
-        dashHarness.onUpdate?.();
-      });
-      inst.hooks[idx] = { subscribe, unsub };
-    }
-    return snap;
-  },
-};
-
-function installDashTestHooks(): void {
-  const bag = globalThis as Record<string, unknown>;
-  bag.__SWARM_DASH_TEST_REACT__ = {
-    ...DASH_REACT_SHIMS,
-    Fragment: "Fragment",
-    createElement: createDashVNode,
-  };
-  bag.__SWARM_DASH_TEST_HARNESS__ = dashHarness;
-
-  const prefix = "swarm-dash-test-stub:";
-  module.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (
-        specifier === "react" ||
-        specifier === "react/jsx-runtime" ||
-        specifier === "react-native" ||
-        specifier === "@getpaseo/plugin/client" ||
-        specifier === "@getpaseo/plugin/client/ui"
-      ) {
-        return { url: `${prefix}${specifier}`, shortCircuit: true };
-      }
-      return nextResolve(specifier, context);
-    },
-    load(url, context, nextLoad) {
-      if (url === `${prefix}react`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            const R = globalThis.__SWARM_DASH_TEST_REACT__;
-            export const useState = (...a) => R.useState(...a);
-            export const useMemo = (...a) => R.useMemo(...a);
-            export const useCallback = (...a) => R.useCallback(...a);
-            export const useRef = (...a) => R.useRef(...a);
-            export const useId = (...a) => R.useId(...a);
-            export const useEffect = (...a) => R.useEffect(...a);
-            export const useLayoutEffect = (...a) => R.useLayoutEffect(...a);
-            export const useSyncExternalStore = (...a) => R.useSyncExternalStore(...a);
-            export const Fragment = R.Fragment;
-            export const createElement = (...a) => R.createElement(...a);
-            export default R;
-          `,
-        };
-      }
-      if (url === `${prefix}react/jsx-runtime`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            const R = globalThis.__SWARM_DASH_TEST_REACT__;
-            export const Fragment = R.Fragment;
-            export function jsx(type, props, key) { return R.createElement(type, key !== undefined ? { ...props, key } : props); }
-            export function jsxs(type, props, key) { return R.createElement(type, key !== undefined ? { ...props, key } : props); }
-          `,
-        };
-      }
-      if (url === `${prefix}react-native`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            export const View = "View";
-            export const Text = "Text";
-            export const Pressable = "Pressable";
-            export const StyleSheet = { create: (s) => s };
-            export function useWindowDimensions() {
-              return globalThis.__SWARM_DASH_TEST_HARNESS__.windowDimensions;
-            }
-          `,
-        };
-      }
-      if (url === `${prefix}@getpaseo/plugin/client`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            const R = globalThis.__SWARM_DASH_TEST_REACT__;
-            export function defineTranslations(x) { return x; }
-            // The SDK throws for these two mistakes as well, which takes the whole panel down.
-            function checkMessage({ resources: { en } }, key, params) {
-              const find = (path) => path.split(".").reduce((node, name) => node?.[name], en);
-              const text = find(key) ?? find(key + "_other");
-              if (typeof text !== "string") throw new Error("Unknown translation key: " + key);
-              for (const [, name] of text.matchAll(/{{-?\\s*([^},\\s]+)/g)) {
-                if (params?.[name] === undefined) {
-                  throw new Error("Missing translation value: " + name + " (" + key + ")");
-                }
-              }
-            }
-            export function useTranslation(messages) {
-              const t = (key, params) => {
-                checkMessage(messages, key, params);
-                return params ? key + ":" + JSON.stringify(params) : key;
-              };
-              return { locale: "en", t };
-            }
-            export function useRpc(rpcDef) {
-              return R.useCallback((input) => globalThis.__SWARM_DASH_TEST_HARNESS__.rpcHandler(rpcDef, input), [rpcDef]);
-            }
-            export function useWorkspaceLayout(_workspaceId, selector) {
-              const state = {
-                panes: [
-                  {
-                    tabs: [
-                      { id: "tab-1", active: true },
-                      { id: "tab-narrow", active: true },
-                    ],
-                    activeTabId: "tab-1",
-                  },
-                ],
-              };
-              if (typeof selector === "function") return selector(state);
-              const open = (target) => {
-                globalThis.__SWARM_DASH_TEST_HARNESS__.layoutOpenCalls.push(target);
-              };
-              return { open };
-            }
-            export function useTabState(tab, _schema, initial) {
-              const key = (tab && tab.id) || "default-tab";
-              const store = globalThis.__SWARM_DASH_TEST_HARNESS__.tabStateStore;
-              const [val, setVal] = R.useState(() => store.has(key) ? store.get(key) : initial);
-              const update = R.useCallback((next) => {
-                store.set(key, next);
-                setVal(next);
-              }, [key]);
-              return [val, update];
-            }
-          `,
-        };
-      }
-      if (url === `${prefix}@getpaseo/plugin/client/ui`) {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: `
-            export const Icon = "Icon";
-            export const Loading = "Loading";
-            export const ScrollView = "ScrollView";
-            export const TextInput = "TextInput";
-            export const Modal = "Modal";
-            export const FlatList = "FlatList";
-            export function useToast() {
-              const show = (message, options) => {
-                globalThis.__SWARM_DASH_TEST_HARNESS__.toastCalls.push({ message, variant: options?.variant });
-              };
-              return { show, info: () => {}, error: () => {}, success: () => {} };
-            }
-          `,
-        };
-      }
-      if (url.endsWith(".json")) {
-        const filePath = fileURLToPath(url);
-        return {
-          format: "json",
-          shortCircuit: true,
-          source: fs.readFileSync(filePath, "utf8"),
-        };
-      }
-      if (url.endsWith(".tsx")) {
-        const filePath = fileURLToPath(url);
-        const rawSource = fs.readFileSync(filePath, "utf8");
-        const transpiled = ts.transpileModule(rawSource, {
-          fileName: filePath,
-          compilerOptions: {
-            target: ts.ScriptTarget.ES2022,
-            module: ts.ModuleKind.ESNext,
-            jsx: ts.JsxEmit.ReactJSX,
-          },
-        });
-        return {
-          format: "module",
-          shortCircuit: true,
-          source: transpiled.outputText,
-        };
-      }
-      return nextLoad(url, context);
-    },
-  });
-}
-
-installDashTestHooks();
-
-const collaborationModule = (await import(
-  pathToFileURL(path.join(REPO_ROOT, "client", "swarm-collaboration.tsx")).href
-)) as {
-  SwarmCollaborationView: (props: Record<string, unknown>) => DashVNode;
-};
-
-const dashboardModule = (await import(
-  pathToFileURL(path.join(REPO_ROOT, "client", "swarm-dashboard.tsx")).href
-)) as {
-  SwarmDashboardPanel: (props: Record<string, unknown>) => DashVNode;
-};
-
-function createTestTheme(): Record<string, unknown> {
-  return {
-    colors: {
-      background: "#111",
-      surface0: "#161616",
-      surface1: "#1c1c1c",
-      surface2: "#222",
-      border: "#333",
-      foreground: "#eee",
-      foregroundMuted: "#999",
-      accent: "#3b82f6",
-      accentForeground: "#fff",
-      statusSuccess: "#22c55e",
-      statusWarning: "#f59e0b",
-      statusDanger: "#ef4444",
-    },
-  };
-}
-
-function expandDashTree(
-  node: DashVChild,
-  pathKey: string,
-  refBindings: {
-    readonly onScrollViewRef?: (refObj: { current: unknown }) => void;
-    readonly onRootViewRef?: (refObj: { current: unknown }) => void;
-    /** Reports every component the tree renders, since the result keeps only host nodes. */
-    readonly onComponent?: (
-      name: string,
-      props: Record<string, unknown>,
-    ) => void;
-  },
-): DashVChild {
-  if (!node || typeof node !== "object") return node;
-  if (typeof node.type === "function") {
-    const fnName = node.type.name || "Anon";
-    refBindings.onComponent?.(fnName, node.props);
-    const keyProp = node.props.key !== undefined ? String(node.props.key) : "";
-    const instanceKey = `${pathKey}/${fnName}${keyProp ? `:${keyProp}` : ""}`;
-    let inst = dashHarness.instances.get(instanceKey);
-    if (!inst) {
-      inst = {
-        hookIndex: 0,
-        hooks: [],
-        pendingLayoutEffects: [],
-        pendingPassiveEffects: [],
-        layoutCleanups: new Map(),
-        layoutDeps: new Map(),
-        passiveCleanups: new Map(),
-        passiveDeps: new Map(),
-      };
-      dashHarness.instances.set(instanceKey, inst);
-    }
-    dashHarness.mountedKeysInRender.add(instanceKey);
-    const prevActive = dashHarness.activeInstance;
-    dashHarness.activeInstance = inst;
-    inst.hookIndex = 0;
-    inst.pendingLayoutEffects = [];
-    inst.pendingPassiveEffects = [];
-    let rendered: unknown;
-    try {
-      rendered = node.type(node.props);
-    } finally {
-      dashHarness.activeInstance = prevActive;
-    }
-    return expandDashTree(rendered as DashVChild, instanceKey, refBindings);
-  }
-
-  // Attach host refs for ScrollView and root View
-  const rawRef = node.props.ref as { current: unknown } | undefined;
-  if (rawRef && typeof rawRef === "object") {
-    if (node.type === "ScrollView") {
-      refBindings.onScrollViewRef?.(rawRef);
-    } else if (node.type === "View" && node.props.collapsable === false) {
-      refBindings.onRootViewRef?.(rawRef);
-    }
-  }
-
-  const hostKeyProp =
-    node.props.key !== undefined ? `:k=${String(node.props.key)}` : "";
-  const hostPathKey = `${pathKey}${hostKeyProp}`;
-  const expandedChildren = node.children.map((child, idx) =>
-    expandDashTree(child, `${hostPathKey}.${idx}`, refBindings),
-  );
-  return {
-    type: node.type,
-    props: node.props,
-    children: expandedChildren,
-  };
-}
-
-function flushDashLayoutEffects(): void {
-  // Run layout cleanups for unmounted instances first
-  for (const key of dashHarness.unmountedKeys) {
-    const inst = dashHarness.instances.get(key);
-    if (!inst) continue;
-    for (const cleanup of inst.layoutCleanups.values()) {
-      cleanup?.();
-    }
-    inst.layoutCleanups.clear();
-  }
-  // Then run changed layout effects on mounted instances
-  for (const inst of dashHarness.instances.values()) {
-    const pending = inst.pendingLayoutEffects.splice(0);
-    for (const eff of pending) {
-      const prevDeps = inst.layoutDeps.get(eff.index);
-      if (
-        !inst.layoutDeps.has(eff.index) ||
-        dashDepsChanged(prevDeps, eff.deps)
-      ) {
-        inst.layoutCleanups.get(eff.index)?.();
-        inst.layoutDeps.set(eff.index, eff.deps);
-        const cleanup = eff.create();
-        inst.layoutCleanups.set(
-          eff.index,
-          typeof cleanup === "function" ? cleanup : undefined,
-        );
-      }
-    }
-  }
-}
-
-function flushDashPassiveEffects(): void {
-  for (const key of dashHarness.unmountedKeys) {
-    const inst = dashHarness.instances.get(key);
-    if (!inst) continue;
-    for (const cleanup of inst.passiveCleanups.values()) {
-      cleanup?.();
-    }
-    inst.passiveCleanups.clear();
-    dashHarness.instances.delete(key);
-  }
-  dashHarness.unmountedKeys.clear();
-  for (const inst of dashHarness.instances.values()) {
-    const pending = inst.pendingPassiveEffects.splice(0);
-    for (const eff of pending) {
-      const prevDeps = inst.passiveDeps.get(eff.index);
-      if (
-        !inst.passiveDeps.has(eff.index) ||
-        dashDepsChanged(prevDeps, eff.deps)
-      ) {
-        inst.passiveCleanups.get(eff.index)?.();
-        inst.passiveDeps.set(eff.index, eff.deps);
-        const cleanup = eff.create();
-        inst.passiveCleanups.set(
-          eff.index,
-          typeof cleanup === "function" ? cleanup : undefined,
-        );
-      }
-    }
-  }
-}
-
-function findNodeByTestId(node: DashVChild, testID: string): DashVNode | null {
-  if (!node || typeof node !== "object") return null;
-  if (node.props.testID === testID) return node;
-  for (const child of node.children) {
-    const found = findNodeByTestId(child, testID);
-    if (found) return found;
-  }
-  return null;
-}
-
-function collectNodesByPredicate(
-  node: DashVChild,
-  pred: (n: DashVNode) => boolean,
-  out: DashVNode[] = [],
-): DashVNode[] {
-  if (!node || typeof node !== "object") return out;
-  if (pred(node)) out.push(node);
-  for (const child of node.children) {
-    collectNodesByPredicate(child, pred, out);
-  }
-  return out;
-}
-
-async function flushDashMicrotasks(turns = 10): Promise<void> {
-  for (let i = 0; i < turns; i += 1) {
-    await Promise.resolve();
-  }
-}
+const {
+  state: dashHarness, load, expandTree: expandDashTree,
+  unmount: unmountDashboard, onNextLayout,
+} = createRenderer();
+const collaborationModule = load<{ SwarmCollaborationView: (props: Record<string, unknown>) => DashVNode }>(
+  "swarm-collaboration.tsx",
+);
+const dashboardModule = load<{ SwarmDashboardPanel: (props: Record<string, unknown>) => DashVNode }>(
+  "swarm-dashboard.tsx",
+);
 
 describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
   it("R3-2-P1-2: SwarmCollaborationView renders static non-interactive label for file claim owner absent from v1 directory with 0 openAgent calls, and uses resolved v1 workspaceId for present navigable owner", () => {
-    dashHarness.instances.clear();
-    dashHarness.unmountedKeys.clear();
-    dashHarness.onUpdate = null;
+    unmountDashboard();
 
     const openAgentCalls: Array<{ agentId: string }> = [];
     const openWorkspaceCalls: Array<{ workspaceId: string }> = [];
@@ -2043,7 +1481,6 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
       brief: null,
     });
 
-    dashHarness.mountedKeysInRender = new Set();
     const tree = expandDashTree(
       createDashVNode(collaborationModule.SwarmCollaborationView, {
         board,
@@ -2102,8 +1539,7 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
     assert.deepEqual(openAgentCalls, [{ agentId: "agent-live" }]);
 
     // 3. Cross-workspace openWorkspace fallback uses v1 directory workspaceId ("ws-live-dir"), NOT stale claim.workspaceId ("ws-stale-claim")
-    dashHarness.instances.clear();
-    dashHarness.mountedKeysInRender = new Set();
+    unmountDashboard();
     const fallbackTree = expandDashTree(
       createDashVNode(collaborationModule.SwarmCollaborationView, {
         board,
@@ -2134,8 +1570,7 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
   });
 
   it("R3-2-P2-1: SwarmDashboardPanel synchronously unregisters scope A from shared presence registry during commit-phase useLayoutEffect BEFORE passive useEffect runs on scope switch and unmount", async () => {
-    dashHarness.instances.clear();
-    dashHarness.unmountedKeys.clear();
+    unmountDashboard();
     dashHarness.tabStateStore.clear();
     dashHarness.windowDimensions = { width: 1200, height: 800 };
 
@@ -2228,8 +1663,6 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
     };
 
     const renderPanel = (props: Record<string, unknown>) => {
-      const prevMounted = new Set(dashHarness.instances.keys());
-      dashHarness.mountedKeysInRender = new Set();
       const tree = expandDashTree(
         createDashVNode(dashboardModule.SwarmDashboardPanel, props),
         "dash-root",
@@ -2239,18 +1672,11 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
           },
         },
       );
-      for (const key of prevMounted) {
-        if (!dashHarness.mountedKeysInRender.has(key)) {
-          dashHarness.unmountedKeys.add(key);
-        }
-      }
       return tree;
     };
 
     // 1. Mount scope A -> commit layout effects + passive effects -> A registered at x=600
     renderPanel(currentProps);
-    flushDashLayoutEffects();
-    flushDashPassiveEffects();
     await flushDashMicrotasks();
     assert.equal(presenceRegistry.getWorkspaceEntries("ws-A").length, 1);
     assert.equal(presenceRegistry.getWorkspaceEntries("ws-A")[0]?.rect?.x, 600);
@@ -2260,53 +1686,55 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
     );
 
     // 2. Switch to scope B (with B's measureInWindow pending, NOT completed yet).
-    //    Flush ONLY commit-phase useLayoutEffect — do NOT flush passive useEffect!
+    // Check presence from the following sibling’s layout effect, before passive effects.
     measureMode = "pending";
     currentProps = {
       ...currentProps,
       workspaceId: "ws-B",
       params: { agentId: "cmd-B", rootCommanderId: "cmd-B" },
     };
+    let checkedSwitch = false;
+    onNextLayout(() => {
+      // CRITICAL ASSERTION (R3-2-P2-1): BEFORE passive useEffect runs, scope A's
+      // stale entry MUST already be unregistered and NOT visible under A or B!
+      assert.equal(
+        presenceRegistry.getWorkspaceEntries("ws-A").length,
+        0,
+        "scope A presence entry must be synchronously unregistered during commit useLayoutEffect before passive effects run",
+      );
+      assert.equal(
+        presenceRegistry.getWorkspaceEntries("ws-B").length,
+        0,
+        "scope B must not inherit scope A's cached rect before B finishes measuring",
+      );
+      checkedSwitch = true;
+    });
     renderPanel(currentProps);
-    flushDashLayoutEffects();
+    assert.ok(checkedSwitch);
 
-    // CRITICAL ASSERTION (R3-2-P2-1): BEFORE passive useEffect runs, scope A's
-    // stale entry MUST already be unregistered and NOT visible under A or B!
-    assert.equal(
-      presenceRegistry.getWorkspaceEntries("ws-A").length,
-      0,
-      "scope A presence entry must be synchronously unregistered during commit useLayoutEffect before passive effects run",
-    );
-    assert.equal(
-      presenceRegistry.getWorkspaceEntries("ws-B").length,
-      0,
-      "scope B must not inherit scope A's cached rect before B finishes measuring",
-    );
-
-    // Now flush passive effects and complete B's measurement -> B registers at x=120
-    flushDashPassiveEffects();
+    // Complete B's measurement after passive effects -> B registers at x=120
     await flushDashMicrotasks();
     assert.ok(pendingMeasurements.length >= 1);
     pendingMeasurements[pendingMeasurements.length - 1]!(120, 40, 520, 760);
     assert.equal(presenceRegistry.getWorkspaceEntries("ws-B").length, 1);
     assert.equal(presenceRegistry.getWorkspaceEntries("ws-B")[0]?.rect?.x, 120);
 
-    // 3. Unmount: flush ONLY commit-phase layout cleanups -> B unregistered BEFORE passive effects!
-    for (const key of dashHarness.instances.keys()) {
-      dashHarness.unmountedKeys.add(key);
-    }
-    flushDashLayoutEffects();
-    assert.equal(
-      presenceRegistry.getWorkspaceEntries("ws-B").length,
-      0,
-      "unmount must synchronously unregister presence entry in commit-phase useLayoutEffect before passive effects",
-    );
-    flushDashPassiveEffects();
+    // 3. Observe the deletion commit before passive cleanups.
+    let checkedUnmount = false;
+    onNextLayout(() => {
+      assert.equal(
+        presenceRegistry.getWorkspaceEntries("ws-B").length,
+        0,
+        "unmount must synchronously unregister presence entry in commit-phase useLayoutEffect before passive effects",
+      );
+      checkedUnmount = true;
+    });
+    unmountDashboard();
+    assert.ok(checkedUnmount);
   });
 
   it("R3-2-P2-2: narrow Overview contract deep-link scrolls outer ScrollView to exact summed Y offset once collaboration and contract card layouts report", async () => {
-    dashHarness.instances.clear();
-    dashHarness.unmountedKeys.clear();
+    unmountDashboard();
     dashHarness.tabStateStore.clear();
     dashHarness.windowDimensions = { width: 420, height: 780 };
 
@@ -2472,8 +1900,6 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
     let latestTree: DashVChild = null;
     const renderAndFlush = async () => {
       for (let pass = 0; pass < 4; pass += 1) {
-        const prevMounted = new Set(dashHarness.instances.keys());
-        dashHarness.mountedKeysInRender = new Set();
         latestTree = expandDashTree(
           createDashVNode(dashboardModule.SwarmDashboardPanel, props),
           "dash-narrow-root",
@@ -2483,13 +1909,6 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
             },
           },
         );
-        for (const key of prevMounted) {
-          if (!dashHarness.mountedKeysInRender.has(key)) {
-            dashHarness.unmountedKeys.add(key);
-          }
-        }
-        flushDashLayoutEffects();
-        flushDashPassiveEffects();
         await flushDashMicrotasks();
       }
     };
@@ -2571,19 +1990,13 @@ describe("v0.20.0 Fix Wave 7B: Round 3 #2 real-component regressions", () => {
     assert.equal(scrollCalls.length, 1);
 
     // Clean unmount
-    for (const key of dashHarness.instances.keys()) {
-      dashHarness.unmountedKeys.add(key);
-    }
-    flushDashLayoutEffects();
-    flushDashPassiveEffects();
+    unmountDashboard();
   });
 });
 
 describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
   it("R4-2-P1-2: SwarmCollaborationView fails closed (static label, 0 openAgent) on v1 server when dashboard is null, and keeps legacy fallback when isLegacyServer=true", () => {
-    dashHarness.instances.clear();
-    dashHarness.unmountedKeys.clear();
-    dashHarness.onUpdate = null;
+    unmountDashboard();
 
     const board = makeBoard({
       runId: "run-null-dash",
@@ -2683,10 +2096,8 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
   });
 
   it("R4-2-P2-1: leaving Overview or Collaboration cancels pending contract scroll (0 scrollTo on return), while fresh Board -> Contract jump still scrolls accurately to Y=942", async () => {
-    dashHarness.instances.clear();
-    dashHarness.unmountedKeys.clear();
+    unmountDashboard();
     dashHarness.tabStateStore.clear();
-    dashHarness.onUpdate = null;
     dashHarness.windowDimensions = { width: 640, height: 900 };
 
     const scrollCalls: Array<{ y: number; animated?: boolean }> = [];
@@ -2836,8 +2247,6 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
     let latestTree: DashVChild = null;
     const renderAndFlush = async () => {
       for (let pass = 0; pass < 4; pass += 1) {
-        const prevMounted = new Set(dashHarness.instances.keys());
-        dashHarness.mountedKeysInRender = new Set();
         latestTree = expandDashTree(
           createDashVNode(dashboardModule.SwarmDashboardPanel, props),
           "dash-p2-1-root",
@@ -2847,13 +2256,6 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
             },
           },
         );
-        for (const key of prevMounted) {
-          if (!dashHarness.mountedKeysInRender.has(key)) {
-            dashHarness.unmountedKeys.add(key);
-          }
-        }
-        flushDashLayoutEffects();
-        flushDashPassiveEffects();
         await flushDashMicrotasks();
       }
     };
@@ -2992,18 +2394,12 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
     fireAllContractLayouts(latestTree);
     assert.deepEqual(scrollCalls, [{ y: 942, animated: true }]);
 
-    for (const key of dashHarness.instances.keys()) {
-      dashHarness.unmountedKeys.add(key);
-    }
-    flushDashLayoutEffects();
-    flushDashPassiveEffects();
+    unmountDashboard();
   });
 
   it("R4-2-P2-2: switching Run A -> Run B with identical dimensions remounts scope-keyed Overview measurement subtree, discards stale Run A onLayout, and accurately scrolls Run B contract deep-link", async () => {
-    dashHarness.instances.clear();
-    dashHarness.unmountedKeys.clear();
+    unmountDashboard();
     dashHarness.tabStateStore.clear();
-    dashHarness.onUpdate = null;
     dashHarness.windowDimensions = { width: 640, height: 900 };
 
     const scrollCalls: Array<{ y: number; animated?: boolean }> = [];
@@ -3176,8 +2572,6 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
     let latestTree: DashVChild = null;
     const renderAndFlush = async () => {
       for (let pass = 0; pass < 4; pass += 1) {
-        const prevMounted = new Set(dashHarness.instances.keys());
-        dashHarness.mountedKeysInRender = new Set();
         latestTree = expandDashTree(
           createDashVNode(dashboardModule.SwarmDashboardPanel, props),
           "dash-p2-2-root",
@@ -3187,13 +2581,6 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
             },
           },
         );
-        for (const key of prevMounted) {
-          if (!dashHarness.mountedKeysInRender.has(key)) {
-            dashHarness.unmountedKeys.add(key);
-          }
-        }
-        flushDashLayoutEffects();
-        flushDashPassiveEffects();
         await flushDashMicrotasks();
       }
     };
@@ -3292,11 +2679,7 @@ describe("v0.20.0 Fix Wave 8B: Round 4 #2 real-component regressions", () => {
       { y: 942, animated: true },
     ]);
 
-    for (const key of dashHarness.instances.keys()) {
-      dashHarness.unmountedKeys.add(key);
-    }
-    flushDashLayoutEffects();
-    flushDashPassiveEffects();
+    unmountDashboard();
   });
 });
 
@@ -3441,11 +2824,7 @@ function flattenDashStyle(style: unknown): Record<string, unknown> {
 }
 
 function unmountDash(): void {
-  for (const key of dashHarness.instances.keys()) {
-    dashHarness.unmountedKeys.add(key);
-  }
-  flushDashLayoutEffects();
-  flushDashPassiveEffects();
+  unmountDashboard();
 }
 
 interface PoolDashboardOptions {
@@ -3475,7 +2854,6 @@ async function openPoolDashboard({
   compact = false,
 }: PoolDashboardOptions = {}) {
   unmountDash();
-  dashHarness.onUpdate = null;
   dashHarness.toastCalls = [];
   dashHarness.layoutOpenCalls = [];
   dashHarness.tabStateStore.set("tab-1", {
@@ -3598,8 +2976,6 @@ async function openPoolDashboard({
   const components = new Map<string, Record<string, unknown>>();
   const render = async (): Promise<void> => {
     for (let pass = 0; pass < 4; pass += 1) {
-      const mounted = [...dashHarness.instances.keys()];
-      dashHarness.mountedKeysInRender = new Set();
       components.clear();
       tree = expandDashTree(
         createDashVNode(dashboardModule.SwarmDashboardPanel, props),
@@ -3613,13 +2989,6 @@ async function openPoolDashboard({
           },
         },
       );
-      for (const key of mounted) {
-        if (!dashHarness.mountedKeysInRender.has(key)) {
-          dashHarness.unmountedKeys.add(key);
-        }
-      }
-      flushDashLayoutEffects();
-      flushDashPassiveEffects();
       await flushDashMicrotasks();
     }
   };
@@ -3719,7 +3088,7 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     checkPool("SwarmCollaborationView");
     await ui.pressText("dashboard.tabActivity");
     const { onChangeFilter } = checkPool("SwarmEventFeed");
-    (onChangeFilter as (filter: { taskId: string }) => void)({ taskId: "t-2" });
+    await flushDashMicrotasks(() => (onChangeFilter as (filter: { taskId: string }) => void)({ taskId: "t-2" }));
     await ui.render();
     for (const name of ["SwarmEventFeed", "SwarmEventDrawer"]) {
       const { events, allEvents, tasks } = checkPool(name);

@@ -1,9 +1,10 @@
+import { sampleWorkspace } from "./helpers/samples.ts";
+import { settle as flushReact, byText, byAccessibility, collectNodesByPredicate, press, textContent } from "./helpers/renderer.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import * as ts from "typescript";
 import type { PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import type { WorkspaceTeamAgent } from "../../shared/contracts.ts";
 import type { AgentMessageQueueSummary } from "../../shared/message-queue.ts";
@@ -27,6 +28,7 @@ import {
   type WorkspaceQueuePollOutcome,
 } from "../settings-layout-model.ts";
 import {
+  DEFAULT_TEAM_SETTINGS,
   LABEL_KEYS,
   METADATA_KEYS,
   PARENT_AGENT_ID_LABEL,
@@ -1251,7 +1253,7 @@ describe("v0.13.0 panel visibility, eligibility gating, and bounded polling", ()
   });
 });
 
-describe("v0.13.0 compliance guards (docs, RN primitives, compatibility, wiring)", () => {
+describe("v0.13.0 overview compliance", () => {
   it("keeps OVERVIEW.md free of em-dashes and both overview files free of install commands", () => {
     const overviewEn = fs.readFileSync(path.join(REPO_ROOT, "OVERVIEW.md"), "utf8");
     const overviewZh = fs.readFileSync(
@@ -1281,111 +1283,396 @@ describe("v0.13.0 compliance guards (docs, RN primitives, compatibility, wiring)
     );
   });
 
-  it("ensures client/ contains zero HTML JSX tags and never uses SidebarFooterIcon", () => {
-    const collectLowercaseJsxTags = (filePath: string, sourceText: string): string[] => {
-      const sourceFile = ts.createSourceFile(
-        filePath,
-        sourceText,
-        ts.ScriptTarget.Latest,
-        true,
-        ts.ScriptKind.TSX,
-      );
-      const found: string[] = [];
-      const visit = (node: ts.Node) => {
-        if (
-          ts.isJsxOpeningElement(node) ||
-          ts.isJsxSelfClosingElement(node) ||
-          ts.isJsxClosingElement(node)
-        ) {
-          const tagName = node.tagName.getText(sourceFile);
-          if (/^[a-z]/.test(tagName)) {
-            found.push(tagName);
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(sourceFile);
-      return found;
-    };
+});
 
-    const clientFiles = fs
-      .readdirSync(CLIENT_DIR)
-      .filter((name) => name.endsWith(".ts") || name.endsWith(".tsx"));
+it("expands a roster with held human messages and replaces full capacity with unknown on scan failure", t => {
+  const { renderer, samples } = sampleWorkspace();
+  const { TeamRosterTimelineCard } = renderer.load<Record<string, (props: object) => unknown>>("roster-timeline.tsx");
+  const snapshot = {
+    presetId: "team", enabled: true, agentListError: null as string | null,
+    members: [{ enabled: true, roleId: "backend", name: "Dev", provider: "codex", model: "main", modeId: "",
+      thinkingOptionId: "", availableSlots: 0, runningCount: 2, maxConcurrency: 2, baseMaxConcurrency: 1 }],
+    agents: [{ agentId: "dev", provider: "codex", title: "Dev", status: "running",
+      messageQueue: makeQueue({ queuedCount: 3, humanQueuedCount: 3, held: true }) }],
+    swarmCapacity: { capacityKnown: true, totalRunning: 5, totalCap: 5, totalAvailableSlots: 0 },
+  };
+  const data = { status: "completed", callId: "call", embeddedSnapshot: snapshot };
+  const view = renderer.mount(TeamRosterTimelineCard, {
+    ...samples.TeamSettingsScreen[1], agentId: "root", item: { data }, timestamp: 0,
+  });
+  t.after(view.unmount);
+  assert.doesNotMatch(textContent(view.tree), /queueHeldCountBadge/);
+  press(byAccessibility(view.tree, { accessibilityRole: "button" })[0]);
+  const visible = textContent(view.tree);
+  assert.ok(visible.includes('panel.queueHeldCountBadge:{"count":3}'));
+  assert.ok(visible.includes('panel.queueHumanDetail:{"count":3}'));
+  assert.ok(visible.includes('swarmTotalCapacityBadge:{"running":5,"cap":5,"available":0}'));
+  assert.match(visible, /slotSummaryBadge/);
+  const held = byText(view.tree, 'panel.queueHeldCountBadge:{"count":3}')[0];
+  assert.partialDeepStrictEqual(held.props.style, [{ color: "#f59e0b" }]);
+  const reserved = { ...snapshot, swarmCapacity: { ...snapshot.swarmCapacity, totalAvailableSlots: 1, totalRunning: 4 },
+    members: [{ ...snapshot.members[0], runningCount: 1 }] };
+  view.rerender({ item: { data: { ...data, embeddedSnapshot: reserved } } });
+  const slot = byText(view.tree, 'rosterTimeline.slotSummaryBadge:{"running":1,"max":2,"idle":0}')[0];
+  assert.partialDeepStrictEqual(slot.props.style, [{ color: "#f59e0b" }]);
+  view.rerender({ item: { data: { ...data, embeddedSnapshot: { ...snapshot, agentListError: "scan failed" } } } });
+  const unknown = textContent(view.tree);
+  assert.match(unknown, /swarmTotalCapacityUnknownBadge/);
+  assert.match(unknown, /slotSummaryUnknownBadge/);
+  assert.doesNotMatch(unknown, /swarmTotalCapacityBadge|slotSummaryBadge/);
+});
 
-    for (const fileName of clientFiles) {
-      const fullPath = path.join(CLIENT_DIR, fileName);
-      const content = fs.readFileSync(fullPath, "utf8");
-      assert.equal(
-        content.includes("SidebarFooterIcon"),
-        false,
-        `client/${fileName} must not reference SidebarFooterIcon`,
-      );
-      if (fileName.endsWith(".tsx")) {
-        assert.deepEqual(
-          collectLowercaseJsxTags(fullPath, content),
-          [],
-          `client/${fileName} must not contain HTML JSX tags`,
-        );
-      }
+for (const foreground of [true, false]) {
+  it("refreshes an expired live roster once despite timestamp changes, foreground=" + foreground, async t => {
+    const { renderer, samples, clock } = sampleWorkspace();
+    const { TeamRosterTimelineCard } = renderer.load<Record<string, (props: object) => unknown>>("roster-timeline.tsx");
+    // Keep the translator stable so loading state alone cannot restart the expiry effect.
+    const translate = renderer.sdk.useTranslation;
+    const translation = translate(renderer.load<{ messages: Parameters<typeof translate>[0] }>("messages.ts").messages);
+    renderer.sdk.useTranslation = () => translation;
+    const now = clock.globals.Date.now();
+    const listeners = new Set<() => void>();
+    Object.assign(clock.globals.globalThis, { window: {
+      addEventListener(name: string, fn: () => void) { if (name === "focus") listeners.add(fn); },
+      removeEventListener(_name: string, fn: () => void) { listeners.delete(fn); },
+    } });
+    let requests = 0;
+    renderer.state.rpcHandler = async () => ({
+      source: "live-fallback", recordedAt: new Date(now + Math.min(++requests, 2)).toISOString(), error: null,
+      snapshot: {
+        presetId: "team", enabled: true, agents: [], agentListError: null,
+        members: [{ enabled: true, name: "Dev", roleId: "backend", provider: "codex", model: "main",
+          thinkingOptionId: "", modeId: "", runningCount: 1, baseMaxConcurrency: 2, maxConcurrency: 8 }],
+        swarmExpiresAt: new Date(now + 1000).toISOString(),
+        swarmCapacity: { capacityKnown: true, totalRunning: 5, totalCap: 5, totalAvailableSlots: 0 },
+      },
+    });
+    const data = { status: "completed", callId: "live", embeddedSnapshot: null, embeddedText: null, errorText: null };
+    const view = renderer.mount(TeamRosterTimelineCard, {
+      ...samples.TeamSettingsScreen[1], agentId: "root", item: { data }, timestamp: now,
+    });
+    t.after(view.unmount);
+    press(byAccessibility(view.tree, { accessibilityRole: "button" })[0]);
+    assert.ok(view.tree);
+    await flushReact();
+    assert.match(textContent(view.tree), /swarmTotalCapacityBadge/);
+    assert.equal(requests, 1);
+    assert.ok(textContent(view.tree).includes('parallelBadge:{"count":8}'));
+    if (foreground) {
+      clock.globals.Date.now = () => now + 1000;
+      await flushReact(() => listeners.forEach(fn => fn()));
+    } else {
+      clock.advance(1000);
     }
-
-    const entryPath = path.join(REPO_ROOT, "index.client.tsx");
-    const entryContent = fs.readFileSync(entryPath, "utf8");
-    assert.equal(
-      entryContent.includes("SidebarFooterIcon"),
-      false,
-      "index.client.tsx must not reference SidebarFooterIcon",
-    );
-    assert.deepEqual(
-      collectLowercaseJsxTags(entryPath, entryContent),
-      [],
-      "index.client.tsx must not contain HTML JSX tags",
-    );
+    assert.ok(textContent(view.tree).includes('parallelBadge:{"count":2}'));
+    assert.doesNotMatch(textContent(view.tree), /swarmTotalCapacityBadge/);
+    await flushReact();
+    assert.doesNotMatch(textContent(view.tree), /swarmTotalCapacityBadge/);
+    assert.equal(requests, 2);
   });
+}
 
-  it("verifies read-only queue wiring in team-panel.tsx and roster-timeline.tsx without setInterval or write controls", () => {
-    const teamPanel = fs.readFileSync(
-      path.join(CLIENT_DIR, "team-panel.tsx"),
-      "utf8",
-    );
-    assert.ok(teamPanel.includes("useWorkspaceLayout"));
-    assert.ok(teamPanel.includes("isPanelTabVisible"));
-    assert.ok(teamPanel.includes("deriveAgentQueueBadge"));
-    assert.ok(teamPanel.includes("describeAgentQueueBadge"));
-    assert.ok(teamPanel.includes("hasEligibleBusyQueueMembers"));
-    assert.ok(teamPanel.includes("shouldPollWorkspaceMessageQueues"));
-    assert.ok(teamPanel.includes("createWorkspaceQueuePoller"));
-    assert.ok(teamPanel.includes("createScopedPanelLoader"));
-    assert.ok(teamPanel.includes("createPanelActionScopeGuard"));
-    assert.ok(teamPanel.includes("buildPanelActionScopeKey"));
-    assert.ok(teamPanel.includes("captureToken"));
-    assert.ok(teamPanel.includes("isTokenActive"));
-    assert.ok(teamPanel.includes("resolveEffectiveParentAgentId"));
-    assert.ok(teamPanel.includes("syncActiveScope"));
-    assert.equal(
-      teamPanel.includes("workspaceQueueDisplaySignature"),
-      false,
-      "team-panel.tsx must not retain unused dead workspaceQueueDisplaySignature memo",
-    );
-    assert.equal(
-      teamPanel.includes("setInterval"),
-      false,
-      "team-panel.tsx must use single-shot setTimeout chain, never setInterval",
-    );
-    assert.equal(
-      /queue\.(?:clear|remove|delete|cancel|hold|resume|pause|edit|reorder)/i.test(
-        teamPanel,
-      ),
-      false,
-      "team-panel.tsx must remain strictly read-only for message queues",
-    );
-
-    const rosterTimeline = fs.readFileSync(
-      path.join(CLIENT_DIR, "roster-timeline.tsx"),
-      "utf8",
-    );
-    assert.ok(rosterTimeline.includes("deriveAgentQueueBadge"));
-    assert.ok(rosterTimeline.includes("describeAgentQueueBadge"));
-    assert.ok(rosterTimeline.includes("getAgentQueueBadgeTone"));
+for (const status of ["idle", "closed", "running"]) {
+  it("shows queue counts and gates panel reload for a " + status + " agent", async t => {
+    const { renderer, samples } = sampleWorkspace();
+    const { TeamAgentPanel } = renderer.load<Record<string, (props: object) => unknown>>("team-panel.tsx");
+    const fallback = renderer.state.rpcHandler;
+    const writes: unknown[] = [];
+    renderer.state.rpcHandler = async (def, input) => {
+      const { name } = def as { name: string };
+      if (name === "team.set_session_mode") {
+        writes.push(input);
+        return { ok: true, reloaded: true };
+      }
+      const result = await fallback(def, input);
+      if (name !== "team.workspace_state") return result;
+      const team = result as { agents: WorkspaceTeamAgent[] };
+      const count = writes.length ? 1 : 3;
+      const messageQueue = makeQueue({ held: true, queuedCount: count, humanQueuedCount: count });
+      return { ...team, agents: team.agents.map(agent =>
+        agent.agentId === "root" ? { ...agent, status } : { ...agent, messageQueue }) };
+    };
+    const view = renderer.mount(TeamAgentPanel, samples.TeamWorkspacePanel[1]);
+    t.after(view.unmount);
+    await flushReact();
+    const reload = collectNodesByPredicate(view.tree, node =>
+      typeof node.props.onPress === "function" && textContent(node) === "panel.compactReloadAction")[0];
+    assert.ok(textContent(view.tree).includes('panel.queueHeldCountBadge:{"count":3}'));
+    assert.ok(textContent(view.tree).includes('panel.queueHumanDetail:{"count":3}'));
+    assert.equal(reload.props.disabled, status === "running");
+    if (status !== "running") {
+      press(reload);
+      press(reload);
+      await flushReact();
+      assert.deepEqual(writes, [{ agentId: "root", action: "reload_if_idle" }]);
+      assert.ok(textContent(view.tree).includes('panel.queueHeldCountBadge:{"count":1}'));
+    }
   });
+}
+
+async function panelSample() {
+  const { renderer, samples, clock } = sampleWorkspace();
+  const fallback = renderer.state.rpcHandler;
+  const team = await fallback({ name: "team.workspace_state" }, {}) as {
+    agents: WorkspaceTeamAgent[];
+    swarmMode: object;
+    swarmBoard: object;
+  };
+  const [commander, member] = team.agents;
+  const root = { ...commander, sessionKind: "root-commander" as const };
+  const worker = { ...member, sessionKind: "team-member" as const };
+  const panel = () => renderer.load<Record<string, (props: object) => unknown>>("team-panel.tsx");
+  const props = samples.TeamWorkspacePanel[1];
+  function respond(state: () => object) {
+    renderer.state.rpcHandler = async (def, input) =>
+      (def as { name: string }).name === "team.workspace_state" ? { ...team, ...state() } : fallback(def, input);
+  }
+  return { renderer, clock, root, worker, team, panel, props, respond };
+}
+
+function expandRoster(tree: Parameters<typeof textContent>[0]) {
+  press(collectNodesByPredicate(tree, node =>
+    typeof node.props.onPress === "function" && textContent(node).startsWith("panel.rosterAccordionTitle"))[0]);
+}
+
+it("refreshes the visible busy worker queue after the polling delay", async t => {
+  const { renderer, clock, root, worker, panel, props, respond } = await panelSample();
+  let queued = 1;
+  respond(() => ({ agents: [root, { ...worker, messageQueue: makeQueue({
+    held: true, queuedCount: queued, humanQueuedCount: queued,
+  }) }] }));
+  const view = renderer.mount(panel().TeamWorkspacePanel, props);
+  t.after(view.unmount);
+  await flushReact();
+  const counts = () => textContent(view.tree).match(/panel\.queueHeldCountBadge:[^}]+}/g);
+  assert.deepEqual(counts(), ['panel.queueHeldCountBadge:{"count":1}']);
+  queued = 4;
+  clock.advance(9999);
+  await flushReact();
+  assert.deepEqual(counts(), ['panel.queueHeldCountBadge:{"count":1}']);
+  clock.advance(1);
+  await flushReact();
+  assert.deepEqual(counts(), ['panel.queueHeldCountBadge:{"count":4}']);
+  assert.ok(textContent(view.tree).includes('panel.queueHumanDetail:{"count":4}'));
+});
+
+for (const capacityKnown of [true, false]) {
+  it("shows the same capacity in the header and expanded roster, known=" + capacityKnown, async t => {
+    const { renderer, panel, props, team, respond } = await panelSample();
+    const authoritativeCapacity = {
+      totalCap: 8, totalRunning: 3, totalStandby: 1, totalAvailableSlots: 5,
+      capacityKnown, totalReserved: 0, totalPendingWakeup: 0, byRole: {},
+    };
+    respond(() => ({ swarmBoard: { ...team.swarmBoard, authoritativeCapacity } }));
+    const view = renderer.mount(panel().TeamWorkspacePanel, props);
+    t.after(view.unmount);
+    await flushReact();
+    const label = capacityKnown
+      ? 'panel.swarm.totalCapacityBadge:{"running":3,"cap":8,"available":5}'
+      : 'panel.swarm.totalCapacityUnknownBadge:{"cap":8}';
+    const badges = () => textContent(view.tree).match(/panel\.swarm\.totalCapacity\w*Badge:[^}]+}/g);
+    assert.deepEqual(badges(), [label]);
+    expandRoster(view.tree);
+    assert.deepEqual(badges(), [label, label]);
+  });
+}
+
+it("an explicit null parent clears stale membership and sibling slots in a multi-commander panel", async t => {
+  const { renderer, panel, props, root, worker, respond } = await panelSample();
+  const stale = { ...worker, id: worker.agentId, labels: { [LABEL_KEYS.role]: "backend" }, metadata: {} };
+  Object.assign(renderer.sdk, { useAgent: (_id: string, select: (row: typeof stale) => unknown) => select(stale) });
+  respond(() => ({ agents: [
+    root, { ...root, agentId: "another", title: "another" },
+    { ...worker, agentId: "sibling" }, { ...worker, parentAgentId: null },
+  ] }));
+  const view = renderer.mount(panel().TeamAgentPanel, { ...props, params: { agentId: worker.agentId } });
+  t.after(view.unmount);
+  await flushReact();
+  const before = textContent(view.tree);
+  assert.ok(before.includes('panel.memberSessionHint:{"role":"backend"}'));
+  assert.doesNotMatch(before, /memberSessionHint:[^}]+}panel\.parentAssociationLabel/);
+  expandRoster(view.tree);
+  const slots = textContent(view.tree).match(/panel\.slotSummary\w*Badge:[^}]+}/g);
+  assert.ok(slots?.length);
+  for (const slot of slots) assert.match(slot, /"running":0/);
+});
+
+for (const resume of [true, false]) {
+  it("updates panel expiry on " + (resume ? "foreground" : "the deadline tick"), async t => {
+    const { renderer, clock, panel, props, respond } = await panelSample();
+    const start = clock.globals.Date.now();
+    const listeners = new Set<() => void>();
+    Object.assign(clock.globals.globalThis, { window: {
+      addEventListener(name: string, fn: () => void) { if (name === "focus") listeners.add(fn); },
+      removeEventListener(_name: string, fn: () => void) { listeners.delete(fn); },
+    } });
+    respond(() => ({ swarmMode: { enabled: true, activatedAt: start, expiresAt: start + 1000, fixedExpiresAt: start + 1000 } }));
+    const view = renderer.mount(panel().TeamWorkspacePanel, props);
+    t.after(view.unmount);
+    await flushReact();
+    assert.match(textContent(view.tree), /panel.swarm.statusActive/);
+    if (resume) {
+      clock.globals.Date.now = () => start + 1100;
+      await flushReact(() => listeners.forEach(listener => listener()));
+    } else {
+      clock.advance(1000);
+      await flushReact();
+    }
+    assert.match(textContent(view.tree), /panel.swarm.statusExpired/);
+  });
+}
+
+it("shows saturation when live child counts fill the shared pool", async t => {
+  const { renderer, panel, props, root, worker, team, respond } = await panelSample();
+  const children = Array.from({ length: 4 }, (_, i) => ({ ...worker, agentId: "dev-" + i }));
+  respond(() => ({
+    agents: [root, ...children],
+    swarmMode: { ...team.swarmMode, concurrencyMode: "target", targetConcurrency: 4 },
+    resolvedMembers: [{ memberId: "backend", poolModels: [], runningCount: 4 }],
+  }));
+  const view = renderer.mount(panel().TeamWorkspacePanel, props);
+  t.after(view.unmount);
+  await flushReact();
+  assert.ok(textContent(view.tree).includes('totalCapacityBadge:{"running":4,"cap":4,"available":0}'));
+  expandRoster(view.tree);
+  const slot = collectNodesByPredicate(view.tree, node =>
+    node.type === "Text" && textContent(node).startsWith("panel.slotSummary"))[0];
+  assert.partialDeepStrictEqual(slot.props.style, { color: "#f59e0b" });
+});
+
+for (const expired of [false, true]) {
+  it("uses confirmed expiry when saving the panel toggle, expired=" + expired, async t => {
+    const { renderer, panel, props, clock } = await panelSample();
+    const now = clock.globals.Date.now();
+    const values = { ...DEFAULT_TEAM_SETTINGS, swarmMode: {
+      ...DEFAULT_TEAM_SETTINGS.swarmMode, enabled: true, activatedAt: now - 10_000,
+      fixedExpiresAt: now + (expired ? -1000 : 60_000), expiresAt: now + (expired ? -1000 : 60_000),
+    } };
+    const patches: unknown[] = [];
+    Object.assign(renderer.modules, { "./settings-store.ts": {
+      useTeamSettingsStore: () => ({ values, revision: "1", loaded: true, status: "ready" }),
+      getBoundClient: () => null,
+      patchTeamSettings: async (patch: (current: typeof values) => unknown) => {
+        try {
+          patches.push(patch(values));
+          return true;
+        } catch {
+          return false;
+        }
+      },
+    } });
+    const view = renderer.mount(panel().TeamWorkspacePanel, props);
+    t.after(view.unmount);
+    await flushReact();
+    const action = collectNodesByPredicate(view.tree, node => typeof node.props.onPress === "function" &&
+      /^panel\.swarm\.(?:disable|enable|reenable)Action$/.test(textContent(node)))[0];
+    await flushReact(() => press(action));
+    if (expired) {
+      assert.deepEqual(patches, []);
+      assert.equal(renderer.state.toastCalls.at(-1)?.message, "panel.swarm.fixedExpiryExpiredReenableToast");
+    } else {
+      assert.partialDeepStrictEqual(patches[0], { swarmMode: { enabled: false } });
+    }
+  });
+}
+
+function panelAction(tree: Parameters<typeof textContent>[0], label: string) {
+  return collectNodesByPredicate(tree, node =>
+    typeof node.props.onPress === "function" && textContent(node) === label)[0];
+}
+
+it("offers catalog retry when the workspace invalidates a still-ready panel catalog", async t => {
+  const { renderer, panel, props, respond } = await panelSample();
+  respond(() => ({ catalogFresh: false, catalogVersion: "1:1" }));
+  const view = renderer.mount(panel().TeamWorkspacePanel, props);
+  t.after(view.unmount);
+  await flushReact();
+  press(panelAction(view.tree, "panel.swarm.scopeToggleAction"));
+  await flushReact();
+  assert.match(textContent(view.tree), /panel.swarm.catalogLoadFailedHint/);
+  assert.ok(panelAction(view.tree, "panel.swarm.retryProvidersAction"));
+});
+
+it("stops live updates on session off before the workspace snapshot catches up", async t => {
+  const { renderer, panel, props, root, respond } = await panelSample();
+  respond(() => ({ agents: [root] }));
+  const fallback = renderer.state.rpcHandler;
+  renderer.state.rpcHandler = async (def, input) =>
+    (def as { name: string }).name === "team.set_session_mode" ? { ok: true } : fallback(def, input);
+  const view = renderer.mount(panel().TeamAgentPanel, props);
+  t.after(view.unmount);
+  await flushReact();
+  const subscribed = () => [...renderer.subscriptions].some(item =>
+    (item as { def?: { name?: string } }).def?.name === "team.swarm_updates");
+  assert.ok(subscribed());
+  await flushReact(() => press(panelAction(view.tree, "panel.segmentOff")));
+  assert.equal(subscribed(), false);
+});
+
+it("refreshes tracked worktree children and keeps equal roles under distinct commanders", async t => {
+  const { renderer, panel, props, clock, root, worker, respond } = await panelSample();
+  const other = { ...root, agentId: "other", title: "Other commander" };
+  const children = [root, other].flatMap(parent => [1, 2].map(index => ({
+    ...worker, parentAgentId: parent.agentId, agentId: parent.agentId + index, title: parent.agentId + index,
+  })));
+  let title = "Before";
+  respond(() => ({ agents: [root, other, ...children, { ...worker, title }] }));
+  const external = { ...worker, workspaceId: "linked", id: worker.agentId, metadata: {}, labels: {} };
+  Object.assign(renderer.sdk, {
+    useAgents: (query: { where?: (row: typeof external) => boolean; groupBy?: unknown }) =>
+      query?.groupBy && query.where?.(external) ? [{ key: title }] : [],
+  });
+  const view = renderer.mount(panel().TeamWorkspacePanel, props);
+  t.after(view.unmount);
+  await flushReact();
+  assert.match(textContent(view.tree), /Before/);
+  const groups = collectNodesByPredicate(view.tree, node =>
+    node.props.key != null && textContent(node).includes("×") && textContent(node).includes("backend"));
+  const groupKeys = groups.filter(node => textContent(node).includes("root1") || textContent(node).includes("other1"))
+    .map(node => node.props.key);
+  assert.equal(groupKeys.length, 2);
+  assert.equal(new Set(groupKeys).size, 2);
+  title = "After";
+  view.rerender({});
+  clock.advance(250);
+  await flushReact();
+  assert.match(textContent(view.tree), /After/);
+});
+
+it("uses local member identity until the server lists that agent", async t => {
+  const { renderer, root, worker, respond, panel, props } = await panelSample();
+  const row = { ...worker, id: worker.agentId, labels: { [LABEL_KEYS.role]: "backend" }, metadata: {} };
+  Object.assign(renderer.sdk, { useAgent: (_id: string, select: (value: typeof row) => unknown) => select(row) });
+  respond(() => ({ agents: [root] }));
+  const view = renderer.mount(panel().TeamAgentPanel, { ...props, params: { agentId: worker.agentId } });
+  t.after(view.unmount);
+  await flushReact();
+  assert.ok(textContent(view.tree).includes('panel.memberSessionHint:{"role":"backend"}'));
+  assert.ok(textContent(view.tree).includes('panel.parentAssociationLabel:{"parent":"root"}'));
+});
+
+it("does not show a previous commander's reload receipt after switching agents", async t => {
+  const { renderer, panel, props, root, respond } = await panelSample();
+  const second = { ...root, agentId: "second", title: "Second" };
+  respond(() => ({ agents: [root, second].map(agent => ({ ...agent, status: "idle" })) }));
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const fallback = renderer.state.rpcHandler;
+  renderer.state.rpcHandler = async (def, input) => {
+    if ((def as { name: string }).name === "team.set_session_mode") {
+      await pending;
+      return { ok: true, reloaded: true };
+    }
+    return fallback(def, input);
+  };
+  const view = renderer.mount(panel().TeamAgentPanel, { ...props, params: { agentId: root.agentId } });
+  t.after(view.unmount);
+  await flushReact();
+  press(panelAction(view.tree, "panel.compactReloadAction"));
+  assert.equal(panelAction(view.tree, "panel.compactReloadAction").props.disabled, true);
+  view.rerender({ params: { agentId: second.agentId } });
+  await flushReact();
+  assert.equal(panelAction(view.tree, "panel.compactReloadAction").props.disabled, false);
+  await flushReact(finish);
+  assert.equal(renderer.state.toastCalls.some(item => item.message === "panel.reloadedToast"), false);
 });

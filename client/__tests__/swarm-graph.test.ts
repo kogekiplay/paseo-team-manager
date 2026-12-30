@@ -3,8 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createRequire } from "node:module";
-import ts from "typescript";
+import { createRenderer } from "./helpers/renderer.ts";
 import { defineTranslations } from "@getpaseo/plugin/client";
 import { PluginTranslationRuntime } from "@getpaseo/plugin/client/host";
 import {
@@ -74,120 +73,7 @@ function createGraphTestEnvironment() {
     },
   });
 
-  const states: unknown[] = [];
-  const memos: Array<{ deps: readonly unknown[]; value: unknown }> = [];
-  const refs: Array<{ current: unknown }> = [];
-  let stateCursor = 0;
-  let memoCursor = 0;
-  let refCursor = 0;
-
-  function depsEqual(
-    prev: readonly unknown[] | undefined,
-    next: readonly unknown[],
-  ): boolean {
-    if (!prev || prev.length !== next.length) return false;
-    for (let i = 0; i < next.length; i += 1) {
-      if (!Object.is(prev[i], next[i])) return false;
-    }
-    return true;
-  }
-
-  function normalizeChildren(input: unknown): RenderedChild[] {
-    if (input === null || input === undefined || typeof input === "boolean") {
-      return [];
-    }
-    if (Array.isArray(input)) {
-      const out: RenderedChild[] = [];
-      for (const item of input) {
-        out.push(...normalizeChildren(item));
-      }
-      return out;
-    }
-    return [input as RenderedChild];
-  }
-
-  function createElementNode(
-    type: unknown,
-    props: Record<string, unknown> | null,
-  ): RenderedChild {
-    const safeProps = props ?? {};
-    if (type === FragmentSymbol) {
-      return {
-        type: "Fragment",
-        props: {},
-        children: normalizeChildren(safeProps.children),
-      };
-    }
-    if (typeof type === "function") {
-      return (type as (p: Record<string, unknown>) => RenderedChild)(safeProps);
-    }
-    const { children, ...restProps } = safeProps;
-    return {
-      type: String(type),
-      props: restProps,
-      children: normalizeChildren(children),
-    };
-  }
-
-  const FragmentSymbol = Symbol("Fragment");
-
-  const mockReact = {
-    Fragment: FragmentSymbol,
-    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
-      const idx = stateCursor++;
-      if (!(idx in states)) {
-        states[idx] =
-          typeof initial === "function" ? (initial as () => T)() : initial;
-      }
-      const setState = (next: T | ((prev: T) => T)) => {
-        const prev = states[idx] as T;
-        states[idx] =
-          typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-      };
-      return [states[idx] as T, setState];
-    },
-    useMemo<T>(factory: () => T, deps: readonly unknown[]): T {
-      const idx = memoCursor++;
-      const prev = memos[idx];
-      if (prev && depsEqual(prev.deps, deps)) {
-        return prev.value as T;
-      }
-      const value = factory();
-      memos[idx] = { deps, value };
-      return value;
-    },
-    useCallback<T extends (...args: never[]) => unknown>(
-      fn: T,
-      deps: readonly unknown[],
-    ): T {
-      return mockReact.useMemo(() => fn, deps);
-    },
-    useRef<T>(initial: T): { current: T } {
-      const idx = refCursor++;
-      if (!refs[idx]) {
-        refs[idx] = { current: initial };
-      }
-      return refs[idx] as { current: T };
-    },
-  };
-
-  const mockJsxRuntime = {
-    Fragment: FragmentSymbol,
-    jsx: createElementNode,
-    jsxs: createElementNode,
-  };
-
-  const mockReactNative = {
-    View: "View",
-    Text: "Text",
-    Pressable: "Pressable",
-    StyleSheet: {
-      create<T extends Record<string, unknown>>(styles: T): T {
-        return styles;
-      },
-    },
-  };
-
+  const renderer = createRenderer();
   const mockPaseoClient = {
     useTranslation(messages: typeof swarmMessages) {
       return {
@@ -211,55 +97,17 @@ function createGraphTestEnvironment() {
     ScrollView: "ScrollView",
   };
 
-  const src = fs.readFileSync(
-    path.join(REPO_ROOT, "client", "swarm-graph.tsx"),
-    "utf8",
-  );
-  const transpiled = ts.transpileModule(src, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      jsx: ts.JsxEmit.ReactJSX,
-      esModuleInterop: true,
-    },
+  Object.assign(renderer.modules, {
+    "@getpaseo/plugin/client": mockPaseoClient,
+    "@getpaseo/plugin/client/ui": mockPaseoUi,
+    "./swarm-board-model.ts": swarmBoardModel,
+    "./swarm-graph-model.ts": swarmGraphModel,
+    "./swarm-members-model.ts": swarmMembersModel,
+    "./swarm-translations.ts": { swarmMessages },
   });
-
-  const nodeRequire = createRequire(import.meta.url);
-  const customRequire = (specifier: string): unknown => {
-    switch (specifier) {
-      case "react":
-        return mockReact;
-      case "react/jsx-runtime":
-        return mockJsxRuntime;
-      case "react-native":
-        return mockReactNative;
-      case "@getpaseo/plugin/client":
-        return mockPaseoClient;
-      case "@getpaseo/plugin/client/ui":
-        return mockPaseoUi;
-      case "./swarm-board-model.ts":
-        return swarmBoardModel;
-      case "./swarm-graph-model.ts":
-        return swarmGraphModel;
-      case "./swarm-members-model.ts":
-        return swarmMembersModel;
-      case "./swarm-translations.ts":
-        return { swarmMessages };
-      default:
-        return nodeRequire(specifier);
-    }
-  };
-
-  const moduleObj: { exports: Record<string, unknown> } = { exports: {} };
-  const runner = new Function("require", "module", "exports", transpiled.outputText);
-  runner(customRequire, moduleObj, moduleObj.exports);
-
   const harness: MockHookHarness = {
     render(component, props) {
-      stateCursor = 0;
-      memoCursor = 0;
-      refCursor = 0;
-      const rendered = component(props);
+      const rendered = renderer.mount(component, props).tree;
       assert.ok(
         rendered && typeof rendered === "object",
         "Expected rendered root node",
@@ -270,17 +118,12 @@ function createGraphTestEnvironment() {
       activeLocale = nextLocale;
     },
     reset() {
-      states.length = 0;
-      memos.length = 0;
-      refs.length = 0;
-      stateCursor = 0;
-      memoCursor = 0;
-      refCursor = 0;
+      renderer.unmount();
     },
   };
 
   return {
-    mod: moduleObj.exports as unknown as typeof SwarmGraphModule,
+    mod: renderer.load<typeof SwarmGraphModule>("swarm-graph.tsx"),
     harness,
   };
 }
