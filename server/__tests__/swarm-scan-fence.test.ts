@@ -321,6 +321,8 @@ for (const [action, field] of [
   ["update", "model"], ["claim_next", SWARM_LAUNCH_DIGEST_KEY],
 ] as const) {
   test(action + " rechecks a pool caller after a newer post observes a changed " + field, async t => {
+    // Isolate the post's directory change from the scheduler's debounced scan after the post.
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
     const f = await fixture(t, 1);
     const [claim] = await f.claimTasks(action === "claim_next" ? 0 : 1);
     const worker = f.rows.get(f.state().workerPool!.workers[0].agentId!)!;

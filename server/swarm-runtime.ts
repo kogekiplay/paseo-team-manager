@@ -2251,6 +2251,7 @@ export class SwarmRuntimeService {
   private readonly agentTitles = new Map<string, {
     seq: number; title: string | null; rename?: { supersededTitles: Set<string | null>; until: number };
   }>();
+  private readonly pendingWorktreeClaims = new Map<string, SwarmClaim>();
   private titleReadSeq = 0;
   private evictedTitleSeq = 0;
   private readonly dispatchStatus = new Map<string, SwarmAutoDispatchRuntimeStatusOutput>();
@@ -5119,9 +5120,18 @@ export class SwarmRuntimeService {
       const task = state.board.tasks.find(row => row.taskId === claim.taskId && row.attempt === claim.taskAttempt);
       if (task) return formatSwarmWorkerTitle(state, claim, task.title);
     };
-    // Serialize worktree writes independently so a stalled host cannot delay session renames.
+    // A completed claim still names the worktree until a newer handoff supersedes it.
     const rootWorkspaceId = this.views.get(rootKey(serverId, rootId))?.workspaceId;
-    void setSwarmWorktreeTitle(paseo, serverId, rootWorkspaceId, workspaceId, getTargetTitle, this.signal).catch(() => {});
+    const worktreeTitle = rootWorkspaceId && workspaceId !== rootWorkspaceId && getTargetTitle();
+    if (worktreeTitle) {
+      const key = JSON.stringify([serverId, workspaceId]);
+      this.pendingWorktreeClaims.set(key, claim);
+      const latestTitle = () => this.pendingWorktreeClaims.get(key) === claim ? worktreeTitle : undefined;
+      void setSwarmWorktreeTitle(paseo, serverId, rootWorkspaceId, workspaceId, latestTitle, this.signal)
+        .catch(() => {}).finally(() => {
+          if (latestTitle()) this.pendingWorktreeClaims.delete(key);
+        });
+    }
     const rename = this.options.renameWorkerTitle;
     if (!rename) return;
     void queueCommanderWrite(agentId, async () => {
@@ -7728,6 +7738,7 @@ export class SwarmRuntimeService {
     for (const { timer } of this.permissionRechecks.values()) clearTimeout(timer);
     this.permissionRechecks.clear();
     this.agentTitles.clear();
+    this.pendingWorktreeClaims.clear();
     if (this.statusExpiry) clearTimeout(this.statusExpiry.timer);
     this.statusListeners.clear();
     this.dispatchStatus.clear();

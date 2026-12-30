@@ -43,6 +43,7 @@ export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 8, perHost: 16 });
 export const SWARM_WORKTREE_LIMITS = Object.freeze({ perRoot: 4, perHost: 8 });
 export const MAX_DISPATCH_WORKSPACE_SET_RETRIES = 3;
 const worktreeTitleKey = PLUGIN_ID + ".swarm-workspace-title";
+const MAX_WORKTREE_TITLES = 4;
 
 // The host checks the complete create request on replay. Rename only after the worktree exists.
 export async function setSwarmWorktreeTitle(
@@ -66,8 +67,9 @@ export async function setSwarmWorktreeTitle(
     const current = workspace.title;
     if (!title || current === title) return;
     const managed = workspace.metadata?.[worktreeTitleKey];
-    if (current && (!Array.isArray(managed) || managed.length > 2 ||
-        !managed.every(value => typeof value === "string") || !managed.includes(current))) return;
+    const history = Array.isArray(managed) && managed.length <= MAX_WORKTREE_TITLES &&
+      managed.every(value => typeof value === "string") ? managed : [];
+    if (current && !history.includes(current)) return;
 
     // Timeouts release the caller, but the queue must wait for the actual host write.
     const write = (start: () => Promise<unknown>) => boundedRead(() => {
@@ -75,11 +77,20 @@ export async function setSwarmWorktreeTitle(
       hold(pending);
       return pending;
     }, signal, 2_000);
-    // Either title can be visible after a failed response or a restart.
-    await write(() => handle.setMetadata({ [worktreeTitleKey]: current ? [current, title] : [title] }));
+    // A write queued before a restart can still land while this rename is pending.
+    const pendingTitles = [...new Set(history)].filter(value => value && value !== title);
+    if (pendingTitles.length === MAX_WORKTREE_TITLES) {
+      // Keep the observed title eligible if this write also fails.
+      pendingTitles.splice(pendingTitles.findIndex(value => value !== current), 1);
+    }
+    pendingTitles.push(title);
+    await write(() => handle.setMetadata({ [worktreeTitleKey]: pendingTitles }));
     const latest = await readWorktree();
     if (!latest || latest.title !== current || getTargetTitle() !== title) return;
     await write(() => handle.setTitle(title));
+    if (pendingTitles.length > 1) {
+      await write(() => handle.setMetadata({ [worktreeTitleKey]: [title] })).catch(() => {});
+    }
   });
 }
 

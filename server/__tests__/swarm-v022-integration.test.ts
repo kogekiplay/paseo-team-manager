@@ -344,12 +344,54 @@ for (const manual of [true, false]) {
     success(await f.board({ action: "read" }));
     await f.handoff(first);
     assert.equal(f.tree().title, manual ? "[backend] 我的清单" : "[backend] Review next");
-    assert.deepEqual(f.tree().metadata[titleKey], manual
-      ? ["[backend] Review one"] : ["[backend] Review one", "[backend] Review next"]);
-    assert.equal(f.setMetadata.mock.callCount(), manual ? 1 : 2);
+    assert.deepEqual(f.tree().metadata[titleKey], [manual ? "[backend] Review one" : "[backend] Review next"]);
+    assert.equal(f.setMetadata.mock.callCount(), manual ? 1 : 3);
     assert.equal(f.setTitle.mock.callCount(), manual ? 1 : 2);
   });
 }
+
+test("a previous automatic title restored by the user survives restart and another claim", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start("one", undefined, ["last"]);
+  const second = await f.handoff(first);
+  assert.equal(f.tree().title, "[backend] Review next");
+  await f.paseo.workspaces.ref("tree").setTitle("[backend] Review one");
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  await f.done(second);
+  await f.pull();
+  await setImmediate();
+  assert.equal(f.tree().title, "[backend] Review one");
+  assert.equal(f.setTitle.mock.callCount(), 3);
+});
+
+test("a late pre-restart title remains managed after the next rename fails", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start("one", undefined, ["third", "last"]);
+  let queuedTitle!: string;
+  f.setTitle.mock.mockImplementationOnce(async (_, title) => {
+    queuedTitle = title;
+    throw new Error("connection lost after queueing");
+  });
+  const second = await f.handoff(first);
+  assert.equal(queuedTitle, "[backend] Review next");
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  f.setTitle.mock.mockImplementationOnce(async () => {
+    f.tree().title = queuedTitle;
+    throw new Error("title unavailable");
+  });
+  await f.done(second);
+  const third = await f.pull();
+  await setImmediate();
+  assert.equal(f.tree().title, queuedTitle);
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review one", queuedTitle, "[backend] Review third"]);
+  await f.done(third);
+  await f.pull();
+  await setImmediate();
+  assert.equal(f.tree().title, "[backend] Review last");
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review last"]);
+});
 
 for (const restart of [false, true]) {
   test("a manual rename during the metadata write survives later claims, restart=" + restart, async t => {
@@ -443,7 +485,50 @@ test("a failed worktree rename leaves the previous title eligible for the follow
   await f.pull();
   await setImmediate();
   assert.equal(f.tree().title, "[backend] Review last");
-  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review one", "[backend] Review last"]);
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review last"]);
+});
+
+test("a failed title record cleanup keeps four distinct titles and allows a later rename", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start("one", undefined, ["last"]);
+  const one = "[backend] Review one";
+  const next = "[backend] Review next";
+  const last = "[backend] Review last";
+  f.tree().metadata[titleKey] = ["old", one, "queued", last];
+  f.setMetadata.mock.mockImplementationOnce(async () => {
+    throw new Error("cleanup unavailable");
+  }, f.setMetadata.mock.callCount() + 1);
+  const second = await f.handoff(first);
+  assert.equal(f.tree().title, next);
+  assert.deepEqual(f.tree().metadata[titleKey], [one, "queued", last, next]);
+  await f.done(second);
+  await f.pull();
+  await setImmediate();
+  assert.deepEqual(f.setMetadata.mock.calls.at(-2)!.arguments[1][titleKey], [one, "queued", next, last]);
+  assert.equal(f.tree().title, last);
+  assert.deepEqual(f.tree().metadata[titleKey], [last]);
+});
+
+test("a delayed worktree rename follows the latest claim even after it finishes", async t => {
+  const f = await worktreeFixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
+  f.setTitle.mock.mockImplementationOnce(async (_, title) => {
+    await pending;
+    f.tree().title = title;
+    return { title };
+  });
+  const first = await f.start("one");
+  t.mock.timers.tick(2_001);
+  const second = await f.handoff(first);
+  await f.done(second);
+  assert.equal(f.tree().title, null);
+  release();
+  await setImmediate();
+  assert.equal(f.tree().title, "[backend] Review next");
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review next"]);
 });
 
 for (const stalled of ["setTitle", "setMetadata"]) {
@@ -480,7 +565,7 @@ for (const stalled of ["setTitle", "setMetadata"]) {
     release();
     await setImmediate();
     assert.equal(ref.mock.calls.filter(call => call.arguments[0] === "tree").length, 1);
-    assert.equal(f.setMetadata.mock.callCount(), 2);
+    assert.equal(f.setMetadata.mock.callCount(), 3);
     assert.equal(f.setTitle.mock.callCount(), stalled === "setTitle" ? 2 : 1);
     assert.equal(f.tree().title, "[backend] Review last");
   });
