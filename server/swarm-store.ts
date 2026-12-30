@@ -54,6 +54,7 @@ export interface SwarmStoreChangeEvent extends Pick<SwarmBoardSnapshot,
 // synchronous post-rename check can still publish in the same turn.
 type CommitGuard = (phase?: "prepare" | "beforeRename" | "afterRename") => boolean | Promise<boolean>;
 export interface SwarmRootPatch extends SwarmRuntimePrivateState {
+  configGeneration?: string;
   board?: SwarmBoardSnapshot;
   reservations?: SwarmReservationLedger;
   shouldCommit?: CommitGuard;
@@ -1655,9 +1656,10 @@ export class SwarmStore {
       const patch = mutate(state);
       const board = patch?.board ?? state.board;
       const reservations = patch?.reservations ?? state.reservations;
+      const configGeneration = patch?.configGeneration ?? state.configGeneration;
       const extensions = swarmPrivateFields(patch ?? {});
-      if (board === state.board && reservations === state.reservations && !patch?.markReconciled &&
-          !patch?.context?.explicitEvents?.length && !Object.keys(extensions).length) return { ok: true, state };
+      if (board === state.board && reservations === state.reservations && configGeneration === state.configGeneration &&
+          !patch?.markReconciled && !patch?.context?.explicitEvents?.length && !Object.keys(extensions).length) return { ok: true, state };
       if (board.runId !== state.board.runId || board.revision < state.board.revision
         || board.createdAtMs !== state.board.createdAtMs || board.updatedAtMs < state.board.updatedAtMs) {
         return { ok: false, code: "VERSION_CONFLICT" };
@@ -1671,7 +1673,7 @@ export class SwarmStore {
       }
       const { reconciled, corrupted, ...persisted } = state;
       return this.commit(key, {
-        ...persisted, ...extensions, board, reservations: [...reservations],
+        ...persisted, ...extensions, configGeneration, board, reservations: [...reservations],
         updatedAtMs: Math.max(state.updatedAtMs, board.updatedAtMs, this.now()),
       }, reconciled || !!patch?.markReconciled, board !== state.board ? "board" :
         patch?.context?.explicitEvents?.some(event => event.kind === "peer_wake") ? "peer_wake" : "capacity",

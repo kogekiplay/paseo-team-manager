@@ -4,7 +4,8 @@ import {
   canUseSwarmWorkspace, claimSwarmPoolTask, reachedSwarmClaimLimit, updateSwarmClaim, type SwarmAssignmentContext,
 } from "../shared/swarm-assignment.ts";
 import {
-  findSwarmOperation, SwarmDispatchIdentifierSchema, swarmPoolWriteFields, swarmPrerequisitesMet, writeSwarmPool,
+  currentSwarmSubmissions, findSwarmOperation, SwarmDispatchIdentifierSchema, swarmPoolWriteFields,
+  swarmPrerequisitesMet, writeSwarmPool,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmClaim, type SwarmOperationReceipt, type SwarmTask,
 } from "../shared/swarm-board.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
@@ -15,7 +16,7 @@ import type { SwarmPoolTarget } from "../shared/swarm-plan.ts";
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import { rankSwarmPoolTasks, SWARM_AGING_INTERVAL_MS, type SwarmPoolCandidate } from "../shared/swarm-task-pool.ts";
 import {
-  reconcileSwarmWorkerPool, transitionPoolWorker, type PoolWorker, type SwarmWorkerPool,
+  isPendingPoolWorker, reconcileSwarmWorkerPool, transitionPoolWorker, type PoolWorker, type SwarmWorkerPool,
 } from "../shared/swarm-worker-pool.ts";
 import type { WorkspaceClaimCoordinator, WorkspaceClaimLease, WorkspaceClaimRoot } from "./workspace-claim-coordinator.ts";
 
@@ -206,8 +207,8 @@ export function rankSwarmWorkerSeats(board: SwarmBoard, nowMs: number, replaceme
   }));
 }
 
-// Assignment already tried every idle worker. Rotate at most one seat per fresh
-// capacity read, and only for a durable limit or a known checkout mismatch.
+// Assignment already tried every idle worker. A file lock can clear without
+// rotation, so only replace a worker when none can serve the seat once unlocked.
 function rotationCandidate(
   host: SwarmSchedulerHost, idle: PoolWorker[], ready: ReturnType<typeof rankSwarmWorkerSeats>, nowMs: number,
 ): { worker: PoolWorker; candidate?: SwarmPoolCandidate } | undefined {
@@ -224,15 +225,21 @@ function rotationCandidate(
     const matching = idle.filter(worker => worker.roleId === roleId && worker.parentAgentId === parentAgentId
       && host.evidence.get(worker.workerId)?.verifiedTaskIds.has(task.taskId));
     if (!matching.length) continue;
-    const exhausted = matching.find(worker => capped.has(worker));
-    if (exhausted) return { worker: exhausted, candidate };
+    const submissions = currentSwarmSubmissions(task);
+    const excludedFromCandidate = (worker: PoolWorker) => task.returnedBy === worker.agentId ||
+      task.participations?.some(p => p.status === "revoked" && p.slotId === candidate.slot?.slotId &&
+        p.taskAttempt === task.attempt && p.workerId === worker.workerId) ||
+      submissions.some(p => p.workerId === worker.workerId);
     try {
-      if (matching.every(worker => !canUseSwarmWorkspace(board, candidate, workerWorkspace(host, worker)))) {
-        return { worker: matching[0], candidate };
-      }
+      if (matching.some(worker => !excludedFromCandidate(worker) && !capped.has(worker) &&
+          canUseSwarmWorkspace(board, candidate, workerWorkspace(host, worker)))) continue;
     } catch {
-      // Defer rotation until the host can establish every checkout identity.
+      // An unresolved checkout may still belong to an eligible worker.
+      continue;
     }
+    if (host.workerPool.workers.some(worker => worker.roleId === roleId && worker.parentAgentId === parentAgentId
+      && isPendingPoolWorker(worker))) continue;
+    return { worker: matching.find(excludedFromCandidate) ?? matching[0], candidate };
   }
 }
 
@@ -297,7 +304,15 @@ function prepare(
   }, context);
   if (result.ok) return { ...result, status: "CLAIMED" };
   if (target || result.code !== "NO_READY_TASK") return result;
-  return recordWait(board, input, nowMs, waitingReason(board, worker));
+  const reason = waitingReason(board, worker);
+  if (reason === "WAITING_RESOURCE") {
+    const ready = rankSwarmPoolTasks(board, nowMs, worker.roleId).filter(({ task }) => task.returnedBy !== worker.agentId);
+    // Missing host verification is transient. A durable wait would mask a later grant on retry.
+    if (ready.length && ready.every(({ task }) => !proof.verifiedTaskIds.has(task.taskId))) {
+      return failure("VERIFICATION_REQUIRED");
+    }
+  }
+  return recordWait(board, input, nowMs, reason);
 }
 
 function applyWorkers(root: SwarmSchedulerRoot, draft: Draft, input: Request) {

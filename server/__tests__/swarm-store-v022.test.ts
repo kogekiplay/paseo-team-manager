@@ -233,6 +233,20 @@ test("the journal hides a staged ID through pre-creation failure but retains a c
   ]);
 });
 
+test("a config-only Root patch persists across restart and fences stale writers", async t => {
+  const { directory, store, initial } = await fixture(t);
+  const updated = success(await store.saveState(initial, { configGeneration: "approved" }));
+  assert.equal(updated.configGeneration, "approved");
+  assert.equal(updated.board.revision, initial.board.revision);
+  assert.equal(success(await store.saveState(updated, { configGeneration: "approved" })), updated);
+  assert.deepEqual(await store.saveState(initial, { configGeneration: "stale" }), { ok: false, code: "VERSION_CONFLICT" });
+  assert.deepEqual(await store.saveState(updated, { configGeneration: "" }), { ok: false, code: "INVALID_SNAPSHOT" });
+  await store.dispose();
+  const cold = new SwarmStore({ directory });
+  t.after(() => cold.dispose());
+  assert.equal((await cold.ensureLoaded("local", "root"))?.configGeneration, "approved");
+});
+
 test("one Root commit persists a claim, its private authority and retry state across restart", async t => {
   const { directory, path, store, initial, scope, worker, pool } = await fixture(t);
   assert.deepEqual(swarmPrivateFields(initial), {});

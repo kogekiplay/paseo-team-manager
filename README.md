@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.22.3 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.22.5 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -549,6 +549,12 @@ On a `read` or `events` version conflict, call `read` with `runId` and `generati
 - Members `claim` their ready task using `taskId` and its version, then `update` it to `in_progress`. Report a blocker or `waitingOn` for `blocked` and provide `evidence` for `done`. Each successful transition returns the next `taskVersion`.
 - Use `post` for findings, mentions, blockers, evidence or a versioned contract (`messageKind: "contract"`, `contractKey`, `contractValue`). The board rejects sensitive content and keeps a redacted ring of 256 messages. The Root or an authorized Lead can `resolve` a contract, unblock or reassign work, and record worktree integration. Accept a proposal with its contract version. Use the task version for updates and the board revision to settle a returned worktree.
 - Only the Root can `complete_run` with the current board revision after owners finish, or `reset_corrupted` with `expectedVersion: 0` to start fresh after a corrupt snapshot. When the service removes an eligible completed snapshot after 24 hours, it retains the last generation for that host and Root. The next run advances from that generation.
+
+#### Resident worker scheduling in v0.22.5
+
+Healthy resident workers continue claiming tasks after unrelated team settings change during an active run, such as adding a candidate model for another role. Those edits no longer leave ready tasks idle or cause a false “Waiting for resources” status. Reloading or resuming an active run automatically wakes idle workers to claim ready tasks. Approving authorization or adjusting worker counts on the Members tab also refreshes the configuration generation.
+
+When a task is sent back for revision and the only worker in its role is ineligible to reclaim it, Swarm automatically replaces that worker so a new session can claim the next attempt.
 
 #### Peer notifications and idle runs
 

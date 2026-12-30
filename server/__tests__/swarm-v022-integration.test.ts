@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rename, rm, rmdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL } from "../../shared/settings.ts";
+import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL, type TeamSettingsValues } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
@@ -30,7 +30,7 @@ function success<T extends { ok: boolean }>(result: T) {
 async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: SwarmRuntimeServiceOptions["renameWorkerTitle"]) {
   const directory = await mkdtemp(join(tmpdir(), "swarm-w3a-"));
   const { serverId, workspaceId } = scope;
-  const catalog = { version: "0:1" };
+  const catalog = { version: "0:1", models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }] };
   const root = {
     id: "root", workspaceId, cwd: directory, status: "idle", provider: "codex", model: "main",
     availableModes: modes, currentModeId: "plan", options: { auto_accept: false },
@@ -54,7 +54,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
     catalogCache: { ensureFreshDetailed: async () => ({
       fresh: true, version: catalog.version, providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
         enabled: true, defaultModeId: "plan", modes, controls: [],
-        models: [{ id: "main", label: "Main", isDefault: true, thinkingOptions: [] }] }],
+        models: catalog.models }],
     }) },
   };
   let store = new SwarmStore(options);
@@ -209,13 +209,90 @@ test("a scheduler handoff rings the doorbell while the session title write is st
   release();
 });
 
+function addFrontendModel(settings: TeamSettingsValues) {
+  const previous = structuredClone(settings);
+  const frontend = settings.presets[0].members.find(member => member.roleId === "frontend")!;
+  frontend.additionalModels.push({ provider: "codex", model: "candidate", modeId: "", thinkingOptionId: "", features: {} });
+  return previous;
+}
+
+function stableGeneration(settings: TeamSettingsValues) {
+  return computeSwarmGeneration({
+    ...resolveSwarmModeState(settings.swarmMode), catalogVersion: null,
+    presetId: settings.presets[0].id, teamSyncFingerprint: computeTeamSyncFingerprint(settings),
+  });
+}
+
+test("changing frontend candidates wakes existing backend and reviewer residents without a prior scale failure", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [...pool(1), { roleId: "reviewer", count: 1 }],
+    tasks: [task("implement"), { ...task("verify"), roleId: "reviewer" }] });
+  const original = f.state().configGeneration;
+  f.agent().status = "idle";
+  f.agent(1).status = "idle";
+  f.runtime["schedulers"].get(scope.serverId)!.dispose();
+  f.runtime["schedulers"].delete(scope.serverId);
+  const previous = addFrontendModel(f.settings);
+  assert.notEqual(stableGeneration(f.settings), original);
+  await f.runtime.onSettingsChanged(f.settings, previous);
+  const scheduler = f.runtime["schedulers"].get(scope.serverId);
+  assert.ok(scheduler);
+  await scheduler.flush(rootKey);
+  assert.deepEqual(f.state().board.claims?.map(c => [c.taskId, c.roleId]), [["implement", "backend"], ["verify", "reviewer"]]);
+  assert.equal(f.state().configGeneration, original);
+  assert.equal(f.state().workerPool?.workers.length, 2);
+});
+
+test("cold board reads wake an idle matching slot once per snapshot and authorization version", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [{
+    ...task("review"), roleId: "frontend", claimMode: "collaborative", slots: [{ roleId }, { roleId: "frontend" }],
+  }] });
+  const agent = f.agent();
+  agent.status = "idle";
+  await f.restart();
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  const dirty = t.mock.method(scheduler, "markDirty", () => {});
+  success(await f.board({ action: "read" }));
+  success(await f.board({ action: "read" }));
+  assert.deepEqual(dirty.mock.calls.map(call => call.arguments), [[rootKey]]);
+  dirty.mock.restore();
+  addFrontendModel(f.settings);
+  success(await f.board({ action: "read" }));
+  await scheduler.flush(rootKey);
+  assert.equal(f.state().board.claims?.[0]?.agentId, agent.id);
+  assert.equal(f.state().board.claims?.[0]?.slotId, "slot-1");
+});
+
+test("a changed resident model or preset requires verification and a retry can claim after restoration", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("review")] });
+  const preset = f.settings.presets[0];
+  const presetId = preset.id;
+  const backend = preset.members.find(member => member.roleId === roleId)!;
+  f.catalog.models.push({ id: "other", label: "Other", isDefault: false, thinkingOptions: [] });
+  backend.model = "other";
+  const input = { action: "claim_next", operationId: "pull", expectedVersion: f.worker().workerVersion };
+  const revision = f.state().board.revision;
+  const denied = await f.board(input, f.agent());
+  assert.ok(!denied.ok && denied.code === "VERIFICATION_REQUIRED");
+  backend.model = "main";
+  preset.id = "other-preset";
+  f.settings.defaultPresetId = preset.id;
+  const mismatch = await f.board(input, f.agent());
+  assert.ok(!mismatch.ok && mismatch.code === "VERIFICATION_REQUIRED");
+  assert.equal(f.state().board.revision, revision);
+  preset.id = presetId;
+  f.settings.defaultPresetId = presetId;
+  addFrontendModel(f.settings);
+  const result = success(await f.board(input, f.agent()));
+  assert.ok("claim" in result && result.claim?.taskId === "review");
+});
+
 test("a stable pool survives catalog recovery and restart through worker launch and assignment", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });
-  const stable = computeSwarmGeneration({
-    ...resolveSwarmModeState(f.settings.swarmMode), catalogVersion: null,
-    presetId: f.settings.presets[0].id, teamSyncFingerprint: computeTeamSyncFingerprint(f.settings),
-  });
+  const stable = stableGeneration(f.settings);
   assert.equal(f.state().configGeneration, stable);
   f.catalog.version = "0:2";
   await f.restart();
@@ -337,6 +414,39 @@ test("an idle turn rotates a resident onto an existing read-only worktree withou
   assert.equal(f.worker().state, "retired");
   assert.equal(f.state().workerDispatchJobs?.[1]?.phase, "queued", f.state().workerDispatchJobs?.[1]?.errorCode ?? "");
   assert.equal(f.state().board.claims?.[0]?.workspaceId, "tree");
+});
+
+test("send_back replaces a sole worker and automatically assigns the second attempt", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("review")] });
+  const first = await f.pull();
+  await f.done(first);
+  f.agent().status = "idle";
+  const scheduler = f.runtime["scheduler"](f.paseo, scope.serverId);
+  await scheduler.flush(rootKey);
+  const feedback = "Check the missing case";
+  success(await f.board({
+    action: "send_back", taskId: first.taskId, attempt: first.taskAttempt, feedback,
+    operationId: "return", expectedVersion: f.state().board.tasks[0].version,
+  }));
+  await scheduler.flush(rootKey);
+  assert.equal(f.worker().state, "retired");
+  assert.equal(f.state().workerPool?.workers.length, 2);
+  assert.equal(f.state().workerDispatchJobs?.[1]?.phase, "queued");
+
+  const replacement = f.agent(1);
+  await f.runtime.onAgentTurnBefore(f.paseo, replacement, "welcome");
+  replacement.status = "idle";
+  await f.runtime.onAgentTurnAfter(f.paseo, replacement, "welcome", "completed");
+  await scheduler.flush(rootKey);
+  const { claims, tasks } = f.state().board;
+  assert.equal(claims?.length, 1);
+  const claim = claims![0];
+  assert.equal(claim.taskId, first.taskId);
+  assert.equal(claim.taskAttempt, 2);
+  assert.notEqual(claim.agentId, first.agentId);
+  assert.equal(claim.agentId, replacement.id);
+  assert.equal(tasks[0].feedback, feedback);
 });
 
 test("a capped single seat replaces on main while an earlier worktree task waits for its prerequisite", async t => {
@@ -744,6 +854,64 @@ test("an enqueue-only plan and scale-only plan preserve target CAS and operation
   const cancel = { ...scope, action: "cancel_task" as const, taskId: "left", operationId: "cancel", expectedVersion: 1 };
   assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, cancel)).mode, "applied");
   assert.equal(f.state().board.tasks[1].dropped, true);
+});
+
+test("only a matching approval refreshes the generation after an ordinary plan hits configuration drift", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });
+  const original = f.state().configGeneration;
+  addFrontendModel(f.settings);
+  await f.plan({ operationId: "ordinary", pool: pool(1) });
+  const job = f.state().workerDispatchJobs![0];
+  assert.equal(job.phase, "awaiting_authorization");
+  assert.equal(f.state().configGeneration, original);
+  const decision = { ...scope, decision: "approve_authorization" as const, authorizationId: job.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion };
+  const preset = f.settings.presets[0];
+  const backend = preset.members.find(member => member.roleId === roleId)!;
+  f.catalog.models.push({ id: "other", label: "Other", isDefault: false, thinkingOptions: [] });
+  backend.model = "other";
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).code, "INVALID_TRANSITION");
+  backend.model = job.model;
+  preset.id = "other-preset";
+  f.settings.defaultPresetId = preset.id;
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).code, "INVALID_TRANSITION");
+  assert.equal(f.state().configGeneration, original);
+  assert.equal(f.state().workerDispatchJobs![0].phase, "awaiting_authorization");
+  preset.id = job.presetId;
+  f.settings.defaultPresetId = job.presetId;
+  const dirty = t.mock.method(f.runtime["scheduler"](f.paseo, scope.serverId), "markDirty");
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).mode, "applied");
+  assert.equal(f.state().configGeneration, stableGeneration(f.settings));
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  assert.ok(dirty.mock.calls.some(call => call.arguments[0] === rootKey));
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).replayed, true);
+  assert.equal(f.rows.size, 2);
+});
+
+test("manager scaling refreshes the generation atomically with a fresh resize under the same pool policy", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [], tasks: [task("review")] });
+  const original = f.state().configGeneration;
+  addFrontendModel(f.settings);
+  const scale = { ...scope, action: "scale_pool" as const, pool: pool(1), operationId: "scale",
+    expectedVersion: f.state().workerPool!.poolVersion };
+  const stale = await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scale, expectedVersion: scale.expectedVersion + 1 });
+  assert.equal(stale.code, "VERSION_CONFLICT");
+  assert.equal(f.state().configGeneration, original);
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, scale)).mode, "applied");
+  const approved = stableGeneration(f.settings);
+  assert.notEqual(approved, original);
+  assert.equal(f.state().configGeneration, approved);
+  assert.equal(f.state().workerDispatchJobs![0].phase, "queued");
+  f.settings.presets[0].members.find(member => member.roleId === "frontend")!.additionalModels = [];
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, scale)).replayed, true);
+  assert.equal(f.state().configGeneration, approved);
+  f.settings.swarmMode.maxWorkerPosts--;
+  assert.equal((await f.runtime.mutateSwarmPool(f.paseo, f.root, {
+    ...scale, operationId: "shrink", pool: pool(0), expectedVersion: f.state().workerPool!.poolVersion,
+  })).mode, "applied");
+  assert.equal(f.state().configGeneration, approved);
 });
 
 test("a missing launch ceiling preserves scale intent and needs a trusted decision before retry", async t => {

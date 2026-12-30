@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { test } from "node:test";
+import { revokeSwarmClaim, sendBackSwarmPoolTask } from "../../shared/swarm-assignment.ts";
 import {
   createSwarmBoard, SwarmBoardSnapshotSchema, type SwarmActor, type SwarmBoard, type SwarmClaim,
 } from "../../shared/swarm-board.ts";
@@ -9,7 +10,9 @@ import { appendSwarmEvents, readSwarmJournal, type SwarmJournal } from "../../sh
 import { resolveSwarmPoolPolicy } from "../../shared/swarm-mode.ts";
 import type { SwarmPlanTaskSpec } from "../../shared/swarm-plan.ts";
 import { enqueueSwarmTasks, SWARM_AGING_INTERVAL_MS } from "../../shared/swarm-task-pool.ts";
-import { SwarmWorkerPoolSchema, type PoolWorker, type SwarmWorkerPool } from "../../shared/swarm-worker-pool.ts";
+import {
+  SwarmWorkerPoolSchema, transitionPoolWorker, type PoolWorker, type SwarmWorkerPool,
+} from "../../shared/swarm-worker-pool.ts";
 import { WorkspaceClaimCoordinator, type SwarmClaimContext } from "../workspace-claim-coordinator.ts";
 import {
   rankSwarmWorkerSeats, SwarmPoolScheduler, type SwarmPoolSchedulerOptions, type SwarmRotationSeat,
@@ -372,6 +375,51 @@ test("negative claim_next outcomes are durable and never consume later work on r
   }
 });
 
+async function returnFirstTask(h: Harness, scheduler: SwarmPoolScheduler, fields?: Partial<SwarmPlanTaskSpec>) {
+  h.enqueue(task("returned", fields));
+  const claim = success(await scheduler.claimNextForWorker("root", h.request(0, "first"))).claim!;
+  success(await scheduler.doneAndClaimNext("root", h.done(claim)));
+  const { taskId, version, attempt } = h.board.tasks[0];
+  h.board = success(sendBackSwarmPoolTask(h.board, {
+    actor: commander, operationId: "return", nowMs: h.now, taskId, taskVersion: version, attempt, feedback: "Revise",
+  })).board;
+}
+
+test("claim_next can retry unverified ready seats with the same operation after authorization changes", async () => {
+  const h = new Harness();
+  const scheduler = h.scheduler();
+  await returnFirstTask(h, scheduler);
+  h.enqueue(task("review", {
+    roleId: "qa", claimMode: "collaborative", slots: [{ roleId: "backend" }, { roleId: "qa" }],
+  }), task("other", { roleId: "qa" }));
+  h.verify = (_worker, id) => id !== "review";
+  const request = h.request(0, "pull");
+  const before = h.board;
+  assert.deepEqual(await scheduler.claimNextForWorker("root", request), { ok: false, code: "VERIFICATION_REQUIRED" });
+  assert.equal(h.board, before);
+  h.verify = () => true;
+  const retry = success(await scheduler.claimNextForWorker("root", request));
+  assert.equal(retry.replayed, false);
+  assert.equal(retry.claim?.taskId, "review");
+  assert.equal(retry.claim?.slotId, "slot-1");
+  scheduler.dispose();
+});
+
+test("claim_next keeps resource waits for a verified blocked task or exhausted capacity", async () => {
+  const h = new Harness();
+  h.enqueue(task("unverified"), task("locked", { writePaths: ["src/a.ts"] }));
+  h.verify = (_worker, id) => id === "locked";
+  h.external = [{
+    serverId: "local", rootRef: "other", workspaceId: "main", roleId: "qa", taskId: "held", path: "src", source: "static",
+  }];
+  const scheduler = h.scheduler();
+  assert.equal(success(await scheduler.claimNextForWorker("root", h.request(0, "mixed"))).status, "WAITING_RESOURCE");
+  h.cap = 0;
+  h.verify = () => false;
+  assert.equal(success(await scheduler.claimNextForWorker("root", h.request(0, "full"))).status, "WAITING_RESOURCE");
+  scheduler.dispose();
+});
+
 test("worker requests reject mismatched bindings, invalid commands and operation reuse across epochs", async () => {
   const h = new Harness();
   h.enqueue(task("contract", { contractRefs: ["api"] }));
@@ -658,6 +706,112 @@ for (const reason of ["claim cap", "shared checkout"] as const) {
     scheduler.dispose();
   });
 }
+
+test("send_back rotates the only worker and requests a replacement for the returned task", async () => {
+  const h = new Harness();
+  h.cap = 1;
+  const replacements: (string | undefined)[] = [];
+  const scheduler = h.scheduler({
+    onScaleUp(_key, targets, replacement) {
+      assert.deepEqual(targets, [{ roleId: "backend", count: 1 }]);
+      replacements.push(replacement?.taskId);
+    },
+  });
+  await returnFirstTask(h, scheduler);
+  assert.equal(success(await scheduler.claimNextForWorker("root", h.request(0, "retry"))).status, "NO_MATCH");
+  await scheduler.flush("root");
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.pool.workers[0].state, "retired");
+  assert.deepEqual(replacements, ["returned"]);
+  scheduler.dispose();
+});
+
+for (const state of ["provisioning", "opening"] as const) {
+  test("send_back waits for a matching " + state + " worker before rotating again", async () => {
+    const h = new Harness(2);
+    h.pool.workers[1] = { ...worker(1), state, idleSinceMs: null };
+    const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+    await returnFirstTask(h, scheduler);
+    await scheduler.schedule("root");
+    assert.deepEqual(h.errors, []);
+    assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", state]);
+    scheduler.dispose();
+  });
+}
+
+test("send_back waits for a file lock when another idle worker can take the task", async () => {
+  const h = new Harness(2);
+  const scheduler = h.scheduler({ onScaleUp() { assert.fail("Unexpected replacement"); } });
+  await returnFirstTask(h, scheduler, { writePaths: ["src/a.ts"] });
+  h.external = [{
+    serverId: "local", rootRef: "other", workspaceId: "main", roleId: "qa", taskId: "held", path: "src", source: "static",
+  }];
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", "idle"]);
+  assert.equal(h.board.tasks[0].status, "pending");
+  h.external = [];
+  await scheduler.schedule("root");
+  assert.equal(h.board.claims?.[0]?.workerId, "worker-1");
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("send_back prefers the excluded worker once the other checkout is known to be incompatible", async () => {
+  const h = new Harness(2);
+  h.pool.workers[0].workspaceId = "alias";
+  h.identities.set("alias", "target-checkout");
+  h.identities.set("target", "target-checkout");
+  const scheduler = h.scheduler({
+    async readHost() { return { ...h.host(), taskWorkspaces: new Map([["returned", "target"]]) }; },
+    onScaleUp(_key, _targets, replacement) { assert.equal(replacement?.taskId, "returned"); },
+  });
+  await returnFirstTask(h, scheduler);
+  h.identities.delete("alias");
+  h.identities.delete("main");
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(w => w.state), ["idle", "idle"]);
+  h.identities.set("main", "physical");
+  await scheduler.schedule("root");
+  assert.deepEqual(h.pool.workers.map(w => w.state), ["retired", "idle"]);
+  assert.deepEqual(h.errors, []);
+  scheduler.dispose();
+});
+
+test("a sole submitter rotates for the remaining collaborative seat", async () => {
+  const h = new Harness();
+  h.enqueue(task("shared", { claimMode: "collaborative", maxParticipants: 2 }));
+  const slots: (string | undefined)[] = [];
+  const scheduler = h.scheduler({ onScaleUp(_key, _targets, replacement) { slots.push(replacement?.slotId); } });
+  await scheduler.schedule("root");
+  const done = success(await scheduler.doneAndClaimNext("root", h.done(h.sent[0])));
+  assert.equal(done.claim, null);
+  await scheduler.flush("root");
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.pool.workers[0].state, "retired");
+  assert.deepEqual(slots, ["slot-2"]);
+  scheduler.dispose();
+});
+
+test("a revoked worker rotates for the same collaborative seat on retry", async () => {
+  const h = new Harness();
+  h.enqueue(task("shared", { claimMode: "collaborative", slots: [{ roleId: "backend" }, { roleId: "qa" }] }));
+  const slots: (string | undefined)[] = [];
+  const scheduler = h.scheduler({ onScaleUp(_key, _targets, replacement) { slots.push(replacement?.slotId); } });
+  await scheduler.schedule("root");
+  const claim = h.sent[0];
+  h.board = success(revokeSwarmClaim(h.board, {
+    actor: commander, operationId: "revoke", nowMs: h.now, claimId: claim.claimId, claimVersion: claim.version,
+    reason: "Retry with a different worker",
+  })).board;
+  h.pool.workers[0] = success(transitionPoolWorker(h.pool.workers[0], {
+    expectedWorkerVersion: h.pool.workers[0].workerVersion, state: "idle", nowMs: h.now,
+  })).worker;
+  await scheduler.schedule("root");
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.pool.workers[0].state, "retired");
+  assert.deepEqual(slots, [claim.slotId]);
+  scheduler.dispose();
+});
 
 test("rotation follows priority and rechecks open slots, approvals and dependencies before provisioning", async () => {
   const h = new Harness();
