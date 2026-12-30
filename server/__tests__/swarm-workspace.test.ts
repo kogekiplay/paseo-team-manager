@@ -40,7 +40,7 @@ async function fixture(t: TestContext, branch = "feature/worker") {
   const directory = join(temp, "worker");
   git(temp, "init", "-q", "-b", "main", main);
   git(main, "worktree", "add", "--orphan", "-b", branch, directory);
-  const parent = { id: "source", projectId: "project", workspaceKind: "checkout", workspaceDirectory: main };
+  const parent = { id: "source", projectId: "project", workspaceKind: "checkout", workspaceDirectory: main, status: "done" };
   const target = {
     id: "target", projectId: "project", workspaceKind: "worktree", workspaceDirectory: directory,
     branch, baseBranch: "main", parentWorkspaceId: "source", setupStatus: "completed", status: "done",
@@ -150,21 +150,52 @@ test("created but unverifiable trees retain the returned ID and unknown outcomes
   target.parentWorkspaceId = "foreign";
   assert.equal(failure(await provision(), "PARENT_MISMATCH").workspaceId, "target");
   target.parentWorkspaceId = "source";
-  target.setupStatus = "failed";
-  assert.equal(failure(await provision(), "WORKSPACE_UNAVAILABLE").workspaceId, "target");
+  target.setupStatus = "blocked";
+  const blocked = failure(await provision(), "WORKSPACE_SETUP_BLOCKED");
+  assert.equal(blocked.workspaceId, "target");
+  assert.match(blocked.reason, /untrusted.*approval/i);
   Object.assign(paseo.workspaces, { create: async () => { throw new Error("lost response"); } });
   failure(await provision(), "WORKSPACE_CREATE_UNKNOWN");
   assert.equal(createCalls.length, 3);
 });
 
-test("existing worktree checks exact ID, host, visibility, setup, kind, project, parent, branch and known base", async t => {
+test("workspace session buckets and asynchronous setup allow provisioning and reuse", async t => {
+  const { parent, target, provision, verify } = await fixture(t);
+  parent.status = "failed";
+  for (const status of ["needs_input", "failed", "running", "waiting", "attention", "done"]) {
+    target.status = status;
+    assert.ok((await verify()).ok, status);
+  }
+  for (const setupStatus of ["completed", "failed"]) {
+    target.setupStatus = "running";
+    assert.ok((await provision()).ok);
+    assert.ok((await verify()).ok);
+    target.setupStatus = setupStatus;
+    assert.ok((await verify()).ok, setupStatus);
+  }
+  Object.assign(target, { setupStatus: null });
+  assert.ok((await verify()).ok);
+});
+
+test("untrusted setup requires user approval on both the source and destination", async t => {
+  const { parent, target, provision, verify, createCalls } = await fixture(t);
+  target.setupStatus = "blocked";
+  failure(await verify(), "WORKSPACE_SETUP_BLOCKED");
+  target.setupStatus = "running";
+  Object.assign(parent, { setupStatus: "blocked" });
+  failure(await verify(), "WORKSPACE_SETUP_BLOCKED");
+  failure(await provision(), "WORKSPACE_SETUP_BLOCKED");
+  assert.equal(createCalls.length, 0);
+});
+
+test("existing worktree checks exact ID, host, visibility, kind, project, parent, branch and known base", async t => {
   const { verify, target, refreshes, workspaces } = await fixture(t);
   failure(await verify({ serverId: "elsewhere" }), "SERVER_MISMATCH");
   assert.equal(refreshes.length, 0);
   failure(await verify({ existingWorkspaceId: "tar" }), "WORKSPACE_UNAVAILABLE");
   for (const patch of [
     { id: "prefix-target" }, { background: true }, { archived: true }, { archivedAt: "now" }, { archivingAt: "now" },
-    { archiving: true }, { available: false }, { setupStatus: "blocked" }, { setupStatus: "running" }, { status: "failed" },
+    { archiving: true }, { available: false },
   ]) {
     workspaces.set("target", { ...target, ...patch });
     failure(await verify(), "WORKSPACE_UNAVAILABLE");

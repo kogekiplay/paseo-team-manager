@@ -73,9 +73,11 @@ import { hasUnsettledParentAlerts, hasUnsettledSwarmDispatch, swarmPrivateFields
 import {
   buildSwarmDispatchJob, consumeSwarmCreate, matchesSwarmDispatchGeneration, swarmDispatchGenerations, swarmOpenReceipt,
   SwarmDispatchCoordinator, stageSwarmDispatch, stageSwarmDispatchAlert, swarmDispatchRecoveryDeadline,
-  setSwarmWorktreeTitle, swarmDispatchResult, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchGenerations,
+  setSwarmWorktreeTitle, swarmDispatchResult, workspaceDispatchHint, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchGenerations,
 } from "./swarm-dispatch.ts";
-import { withSwarmReceiptProbe, swarmDispatchDeadline, currentSwarmDispatch } from "./swarm-dispatch-recovery.ts";
+import {
+  withSwarmReceiptProbe, swarmDispatchDeadline, currentSwarmDispatch, workspaceCreationRefusals,
+} from "./swarm-dispatch-recovery.ts";
 import { evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy,
   type SwarmLaunchDecision, type SwarmLaunchPolicyInput } from "./swarm-launch-policy.ts";
 import { settleSwarmTask, sendBackSwarmPoolTask, updateSwarmClaim } from "../shared/swarm-assignment.ts";
@@ -93,7 +95,9 @@ import {
 import {
   rankSwarmWorkerSeats, SwarmPoolScheduler, type SwarmRotationSeat, type SwarmSchedulerHost, type SwarmSchedulerPatch, type SwarmSchedulerRoot,
 } from "./swarm-scheduler.ts";
-import { substituteRebootDevice, verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity } from "./swarm-workspace.ts";
+import {
+  isActiveSwarmWorkspace, substituteRebootDevice, verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity,
+} from "./swarm-workspace.ts";
 import { pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
   type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
 import { captureSwarmTurnOrigin, inspectSwarmTurnOutput, type SwarmTurnErrorCode } from "./swarm-turn-error.ts";
@@ -118,6 +122,7 @@ import { buildSwarmDashboardProjection, dashboardPublicSummary, projectSwarmBoar
 
 const turnOutcomePriority = { completed: 0, canceled: 1, failed: 2 };
 const deterministicDispatchErrors = new Set([
+  ...workspaceCreationRefusals.values(), "BASE_BRANCH_NOT_FOUND", "WORKSPACE_SETUP_BLOCKED",
   "WORKSPACE_CREATE_UNAUTHORIZED", "MODE_CEILING_EXCEEDED", "TOOL_DISABLED", "PROVIDER_UNAVAILABLE",
   "BRANCH_CONFLICT", "BRANCH_MISMATCH", "INVALID_WORKTREE_REQUEST", "CHECKOUT_UNVERIFIED", "NOT_WORKTREE", "PARENT_MISMATCH",
 ]);
@@ -302,7 +307,7 @@ type SwarmOpenAuthorization =
 type RuntimeCode = Extract<SwarmStoreResult, { ok: false }>["code"]
   | "SWARM_INACTIVE" | "TEAM_DISABLED" | "FORBIDDEN_ROLE" | "DEPTH_EXCEEDED" | "CAPACITY_EXCEEDED"
   | "CATALOG_STALE" | "PROVIDER_SCOPE" | "UNRESOLVED_MODEL" | "BATCH_CONFLICT" | "FANOUT_LIMIT" | "INVALID_TARGET" | "INVALID_WORKSPACE"
-  | "INVALID_CLAIM_PATH" | "INVALID_INPUT" | "HOST_UNAVAILABLE" | "ABORTED" | "RESERVATION_UNAVAILABLE"
+  | "INVALID_CLAIM_PATH" | "INVALID_INPUT" | "HOST_UNAVAILABLE" | "ABORTED" | "RESERVATION_UNAVAILABLE" | "WORKSPACE_SETUP_BLOCKED"
   | Extract<SwarmLaunchDecision, { allowed: false }>["code"];
 type MissingModel = { roleId: string; provider: string; model: string };
 export interface SwarmRuntimeFailure {
@@ -833,7 +838,7 @@ async function observeRetirement(
   }
   if (typeof paseo.workspaces.subscribe === "function" && typeof paseo.workspaces.list === "function") {
     await watchDirectory(paseo.workspaces.list({
-      subscribe: {}, page: { limit: 1 }, filter: { idPrefix: proof.workspaceId, includeInternal: true },
+      subscribe: {}, page: { limit: 1 }, filter: { query: proof.workspaceId },
     }));
   }
   if (typeof paseo.observeEvents !== "function") return connected;
@@ -1334,6 +1339,7 @@ function replayPlan(
 }
 
 interface LaunchPlan {
+  setupBlocked?: boolean;
   preflightIds: Map<string, string>;
   decisions: Map<string, SwarmLaunchDecision>;
   policies: Map<string, SwarmLaunchPolicyInput | undefined>;
@@ -4978,8 +4984,8 @@ export class SwarmRuntimeService {
     }
     await mapLaunchChecks([...ids], async workspaceId => {
       const workspace = await boundedRead(() => paseo.workspaces.ref(workspaceId).refresh(), signal, 2_000).catch(() => null);
-      if (!workspace || workspace.id !== workspaceId || !workspace.workspaceDirectory || workspace.background ||
-          workspace.archivingAt || ["archived", "archiving", "failed", "unavailable"].includes(workspace.status)) return;
+      if (!isActiveSwarmWorkspace(workspace, workspaceId) || !workspace.workspaceDirectory ||
+          workspace.setupStatus === "blocked") return;
       const directory = workspace.workspaceDirectory;
       const proof = await verifySwarmCheckoutIdentity({ workspaceId, directory });
       if (!proof.ok) return;
@@ -5282,18 +5288,22 @@ export class SwarmRuntimeService {
       beforePublish: () => scheduler.recordScaleFailure(key, scope, roleId, errorCode),
       context: { explicitEvents: [{
         kind: "watchdog_flagged", workerId, actorRoleId: roleId, severity: "error", summary,
-        warningKind: ["WORKSPACE_CREATE_UNAUTHORIZED", "MODE_CEILING_EXCEEDED", "TOOL_DISABLED"].includes(errorCode)
+        warningKind: ["WORKSPACE_CREATE_UNAUTHORIZED", "WORKSPACE_SETUP_BLOCKED", "MODE_CEILING_EXCEEDED", "TOOL_DISABLED"].includes(errorCode)
           ? "awaiting_permission" : "suspected_stall",
         ...(task && { taskId: task.taskId, attempt: task.attempt }),
       }] },
     };
-    stageSwarmParentAlert({ ...state, workerPool: next.workerPool, workerDispatchJobs: [...next.workerDispatchJobs] }, patch, {
+    const alert = stageSwarmParentAlert({ ...state, workerPool: next.workerPool, workerDispatchJobs: [...next.workerDispatchJobs] }, patch, {
       kind: "dispatch_failed", lastErrorCode: errorCode, peerWakeRequired: false, progressEpoch: board.revision,
       recipientId: rootCommanderId, ticket: {
         rootCommanderId, runId: board.runId, generation: board.generation, parentAgentId: job.parentAgentId,
         roleId, taskId: task?.taskId ?? workerId, taskAttempt: task?.attempt ?? 1, dispatchId: workerId, deliveryOwner: "doorbell",
       },
     }, phaseUpdatedAtMs);
+    const hint = workspaceDispatchHint(errorCode);
+    if (hint && alert?.dispatchId === workerId) {
+      alert.frozenText = publicSummary("DISPATCH_FAILED " + summary + " " + hint + (task ? " 任务 " + task.taskId : ""));
+    }
     return patch;
   }
 
@@ -5443,7 +5453,10 @@ export class SwarmRuntimeService {
           deviceAliases: this.store.getMigratedDeviceAliases(),
           getDesktopProtectedAgentIds: launch.getDesktopProtectedAgentIds,
         });
-        if (!verified.ok) return;
+        if (!verified.ok) {
+          if (verified.code === "WORKSPACE_SETUP_BLOCKED") plan.setupBlocked = true;
+          return;
+        }
         targetCwd = verified.directory;
         plan.branches.set(task.existingWorkspaceId, verified.branch);
       }
@@ -5705,6 +5718,9 @@ export class SwarmRuntimeService {
       // A Lead's native tool capabilities may have changed during reconciliation.
       const actor = resolveActor(context, base, this.options.getAgentCapabilities?.(member.agentId));
       if (!actor.bound || (!commander && !actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
+      if (launch.setupBlocked) {
+        return { ...fail("WORKSPACE_SETUP_BLOCKED"), hint: workspaceDispatchHint("WORKSPACE_SETUP_BLOCKED") };
+      }
       if (base.board.poolProtocol) {
         const staged = stagePoolPlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch.branches);
         if (!staged.ok) return staged;

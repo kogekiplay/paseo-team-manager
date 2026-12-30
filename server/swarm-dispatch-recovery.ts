@@ -6,6 +6,7 @@ import type { SwarmDispatchJob } from "../shared/swarm-runtime-state.ts";
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
 import { boundedRead } from "./swarm-scope.ts";
+import { isActiveSwarmWorkspace } from "./swarm-workspace.ts";
 import type { SwarmRootRuntimeState } from "./swarm-store.ts";
 import type { SwarmWorkerDispatchJob, SwarmWorkerDispatchState } from "./swarm-worker-dispatch.ts";
 
@@ -185,10 +186,9 @@ export async function probeSwarmWorkspace(
     // An ID pinned by a matching create completion is direct evidence even
     // when the host omits metadata on refresh. A listed candidate needs both.
     const pinned = job.completedWorkspaceId === id && marker === undefined;
-    if (workspace?.id !== id || id === parentId || workspace.workspaceKind !== "worktree" ||
+    if (!isActiveSwarmWorkspace(workspace, id) || id === parentId || workspace.workspaceKind !== "worktree" ||
         workspace.projectId !== parent.projectId || workspace.parentWorkspaceId !== parentId ||
-        (!pinned && marker !== digest) || !workspace.branch || !matches(workspace.branch, !!digest) ||
-        workspace.background || workspace.archivingAt) return;
+        (!pinned && marker !== digest) || !workspace.branch || !matches(workspace.branch, !!digest)) return;
     return { targetWorkspaceId: id, branchName: workspace.branch };
   } catch {
     return;
@@ -260,6 +260,31 @@ export async function probeSwarmDispatch(
   } catch {
     return { status: "unknown" };
   }
+}
+
+// Paseo 0.23.2 marks most workspace failures uncertain, even when resolving
+// checkout intent or a source branch failed before worktree creation.
+export const workspaceCreationRefusals: ReadonlyMap<string, string> = new Map([
+  ["unknown_branch", "UNKNOWN_BRANCH"],
+  ["branch_already_checked_out", "BRANCH_ALREADY_CHECKED_OUT"],
+  ["missing_checkout_target", "MISSING_CHECKOUT_TARGET"],
+  ["directory_not_found", "DIRECTORY_NOT_FOUND"],
+  ["source_required", "SOURCE_REQUIRED"],
+]);
+
+export function workspaceCreationRefusal(
+  event: { failedStage?: string; errorCode?: string; error: string | null; outcomeUnknown?: boolean; workspace?: unknown },
+  refName?: string,
+) {
+  if (event.workspace || event.failedStage !== "workspace" || !event.errorCode) return;
+  const { errorCode } = event;
+  // For these two codes creation/index.js checks whether the resource already exists.
+  if (event.outcomeUnknown && (errorCode === "directory_not_found" || errorCode === "source_required")) return;
+  // branch-off resolves the exact ref before provisioning and throws a plain Error.
+  if (errorCode === "unknown" && refName && event.error === "Base branch not found: " + refName.trim()) {
+    return "BASE_BRANCH_NOT_FOUND";
+  }
+  return workspaceCreationRefusals.get(errorCode);
 }
 
 /** Only an affirmative refusal, never a transport error, permits compensation. */

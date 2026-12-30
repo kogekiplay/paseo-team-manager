@@ -93,7 +93,7 @@ export interface VerifiedSwarmWorkspace extends PhysicalDirectory {
 
 interface WorkspaceFailure {
   ok: false;
-  code: "SERVER_MISMATCH" | "WORKSPACE_UNAVAILABLE" | "NOT_WORKTREE" | "PROJECT_MISMATCH" |
+  code: "SERVER_MISMATCH" | "WORKSPACE_UNAVAILABLE" | "WORKSPACE_SETUP_BLOCKED" | "NOT_WORKTREE" | "PROJECT_MISMATCH" |
     "PARENT_MISMATCH" | "BRANCH_MISMATCH" | "CHECKOUT_UNVERIFIED" | "RETURNED_WORKTREE" |
     "WORKSPACE_BUSY" | "SCAN_UNAVAILABLE" | "CLAIM_INDEX_UNAVAILABLE" | "WORKSPACE_CHANGED" |
     "WORKSPACE_CREATE_UNAUTHORIZED" | "INVALID_WORKTREE_REQUEST" | "WORKSPACE_CREATE_UNKNOWN";
@@ -165,11 +165,14 @@ function scopeFailure(input: WorkspaceScope) {
   }
 }
 
-function active(workspace: Workspace | null, id: string): workspace is Workspace {
+// Workspace status summarizes agent activity, including unread errors. Setup runs in the background.
+export function isActiveSwarmWorkspace(workspace: Workspace | null, id: string): workspace is Workspace {
   return !!workspace && workspace.id === id && !workspace.background && !workspace.archivingAt &&
-    !workspace.archivedAt && !workspace.archived && !workspace.archiving && workspace.available !== false &&
-    !["archived", "archiving", "unavailable", "failed"].includes(workspace.status) &&
-    (!workspace.setupStatus || workspace.setupStatus === "completed");
+    !workspace.archivedAt && !workspace.archived && !workspace.archiving && workspace.available !== false;
+}
+
+function setupBlocked() {
+  return fail("WORKSPACE_SETUP_BLOCKED", "Workspace setup from an untrusted source requires user approval.");
 }
 
 function refresh(ref: WorkspaceRef, signal?: AbortSignal) {
@@ -254,13 +257,14 @@ export async function verifySwarmCheckoutIdentity(input: {
 
 async function verifyCheckout(
   paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, workspace: Workspace, branch: string,
-): Promise<PhysicalDirectory> {
+): Promise<PhysicalDirectory | WorkspaceFailure> {
   const directory = workspace.workspaceDirectory;
   if (!(await lstat(directory)).isDirectory()) throw new Error("Workspace directory is an alias");
   const target = await identity(directory);
   const parentId = input.parentWorkspaceId;
   const parent = await refresh(paseo.workspaces.ref(parentId), input.signal);
-  if (!active(parent, parentId) || parent.projectId !== input.projectId) throw new Error("Invalid parent");
+  if (!isActiveSwarmWorkspace(parent, parentId) || parent.projectId !== input.projectId) throw new Error("Invalid parent");
+  if (parent.setupStatus === "blocked") return setupBlocked();
   const source = await identity(parent.workspaceDirectory);
   const [actual, origin] = await Promise.all([checkout(target.realpath), checkout(source.realpath)]);
   if (target.deviceInode === source.deviceInode || actual.common.deviceInode !== origin.common.deviceInode ||
@@ -305,12 +309,13 @@ async function inspect(
 ): Promise<SwarmWorkspaceResult> {
   const { existingWorkspaceId: workspaceId, projectId, parentWorkspaceId, expectedBranchName, baseBranch } = input;
   const workspace = await refresh(ref, input.signal).catch(() => null);
-  if (!active(workspace, workspaceId)) return fail("WORKSPACE_UNAVAILABLE", "Missing or inactive workspace.");
+  if (!isActiveSwarmWorkspace(workspace, workspaceId)) return fail("WORKSPACE_UNAVAILABLE", "Missing or inactive workspace.");
   if (workspace.workspaceKind !== "worktree") return fail("NOT_WORKTREE", "A linked worktree is required.");
   if (workspace.projectId !== projectId) return fail("PROJECT_MISMATCH", "Workspace project differs from the Root.");
   if (workspace.parentWorkspaceId !== parentWorkspaceId || workspaceId === parentWorkspaceId) {
     return fail("PARENT_MISMATCH", "Workspace parent differs from the dispatcher.");
   }
+  if (workspace.setupStatus === "blocked") return setupBlocked();
   const { branch, workspaceDirectory: directory } = workspace;
   if (!validId(branch) || (expectedBranchName != null && branch !== expectedBranchName) ||
       (workspace.gitRuntime?.currentBranch != null && workspace.gitRuntime.currentBranch !== branch) ||
@@ -319,6 +324,7 @@ async function inspect(
   }
   try {
     const location = await verifyCheckout(paseo, input, workspace, branch);
+    if ("code" in location) return location;
     const blocked = await checkReturned(paseo, input, location);
     return blocked ?? { ok: true, workspaceId, directory, ...location, branch, projectId, parentWorkspaceId };
   } catch {
@@ -537,8 +543,9 @@ export async function provisionSwarmWorktree(
     ]);
     const agent = snapshot?.agent;
     if (caller.address.serverId !== input.serverId || agent?.id !== callerAgentId || agent.workspaceId !== parentWorkspaceId ||
-        agent.archivedAt || agent.background || agent.status === "closed" || !active(parent, parentWorkspaceId) ||
+        agent.archivedAt || agent.background || agent.status === "closed" || !isActiveSwarmWorkspace(parent, parentWorkspaceId) ||
         parent.projectId !== projectId) return fail("PARENT_MISMATCH", "The source caller or project changed.");
+    if (parent.setupStatus === "blocked") return setupBlocked();
     const source = await identity(cwd);
     const origin = await identity(parent.workspaceDirectory);
     await checkout(origin.realpath);

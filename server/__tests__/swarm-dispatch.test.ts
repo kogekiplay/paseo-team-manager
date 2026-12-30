@@ -79,7 +79,8 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
   const sends: { text: string; id: string; options: { messageId: string; sourceAgentId: string; activeTurnBehavior: string } }[] = [];
   const queues = new Map<string, string[]>();
   const probes: string[] = [];
-  const worktreeRequests: { idempotencyKey: string; source: { branchName: string }; metadata: Record<string, unknown> }[] = [];
+  type WorkspaceRequest = Parameters<HostPaseoApi["workspaces"]["create"]>[0];
+  const worktreeRequests: (WorkspaceRequest & { source: { branchName: string } })[] = [];
   const titles: { id: string; title: string }[] = [];
   const titleRecords: Record<string, unknown>[] = [];
   const faults = {
@@ -176,7 +177,13 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
         checkLock("workspaces.create");
         worktreeRequests.push(input);
         await faults.beforeWorkspaceCreate();
-        if (faults.workspaceError) throw Object.assign(new Error("rejected"), { code: faults.workspaceError });
+        if (faults.workspaceError) {
+          const error = "Unknown branch: missing";
+          input.onEvent?.({ kind: "workspace", idempotencyKey: input.idempotencyKey!, revision: 1,
+            phase: "failed", workspaceId: "wks_reserved", agentId: null, failedStage: "workspace",
+            error, errorCode: faults.workspaceError, outcomeUnknown: true });
+          throw new Error(error);
+        }
         tree("created", faults.returnBranch || input.source.branchName);
         Object.assign(workspaces.get("created")!, { metadata: input.metadata });
         return workspace("created");
@@ -592,6 +599,23 @@ test("an inherited checkout replaced at the same path during intent publication 
   assert.equal(sends.length, 0);
 });
 
+test("inherited dispatch ignores unread errors but checks archive timestamps and untrusted setup", async t => {
+  const f = await fixture(t);
+  const main = f.workspaces.get("main")!;
+  Object.assign(main, { status: "failed", setupStatus: "running" });
+  const jobs = await f.stage([{}, {}, {}, {}]);
+  assert.equal((await f.coordinator.dispatch(jobs[0])).state, "queued");
+  Object.assign(main, { setupStatus: "blocked" });
+  const blocked = await f.coordinator.dispatch(jobs[1]);
+  assert.equal(blocked.errorCode, "WORKSPACE_SETUP_BLOCKED");
+  assert.match(blocked.hint!, /用户.*批准/);
+  Object.assign(main, { status: "done", setupStatus: "completed", archivingAt: "2026-12-01T00:00:00Z" });
+  assert.equal((await f.coordinator.dispatch(jobs[2])).errorCode, "PARENT_MISMATCH");
+  Object.assign(main, { archivingAt: null, archivedAt: "2026-12-01T00:01:00Z" });
+  assert.equal((await f.coordinator.dispatch(jobs[3])).errorCode, "PARENT_MISMATCH");
+  assert.equal(f.requests.length, 1);
+});
+
 test("concurrent siblings retain their versioned claims across separate worktree publications", async t => {
   const { stage, coordinator, tree } = await fixture(t);
   const ids = ["first", "second", "third"];
@@ -803,7 +827,7 @@ test("worktree provisioning caps each Root at four and the host at eight", async
   const full = new Promise<void>(resolve => { signal = resolve; });
   let release!: () => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
-  faults.workspaceError = "BRANCH_CONFLICT";
+  faults.workspaceError = "unknown_branch";
   faults.beforeWorkspaceCreate = async () => {
     if (worktreeRequests.length === 8) signal();
     await blocked;
@@ -909,18 +933,30 @@ test("unconfirmed worktree provisioning is fenced on restart and never calls cre
   assert.deepEqual([worktreeRequests.length, requests.length], [0, 0]);
 });
 
-test("branch conflicts release only the failed slot, and a missing queue snapshot never retries a create", async t => {
+test("a pre-creation branch refusal releases only the failed slot, and a missing queue snapshot never retries a create", async t => {
   const { stage, coordinator, state, tree, faults, requests, sends } = await fixture(t);
   tree();
-  faults.workspaceError = "BRANCH_CONFLICT";
+  faults.workspaceError = "unknown_branch";
   faults.queueUnavailable = true;
   faults.afterCreate = async () => { throw new Error("lost response"); };
   const jobs = await stage([{ isolation: "worktree", branchName: "feature" }, {}]);
   const results = await coordinator.dispatchAll(jobs);
-  assert.deepEqual(results.map(item => item.errorCode), ["BRANCH_CONFLICT", "AGENT_CREATE_UNKNOWN"]);
+  assert.deepEqual(results.map(item => item.errorCode), ["UNKNOWN_BRANCH", "AGENT_CREATE_UNKNOWN"]);
   assert.deepEqual(state().reservations.map(ticket => ticket.status), ["released", "reserved"]);
   assert.deepEqual(await coordinator.recover(state()), []);
   assert.deepEqual([requests.length, sends.length], [1, 0]);
+});
+
+test("a workspace snapshot with an unproven failure keeps the reservation even for a familiar error message", async t => {
+  const f = await fixture(t);
+  f.tree();
+  f.faults.workspaceError = "unknown";
+  const [job] = await f.stage([{ isolation: "worktree", branchName: "feature" }]);
+  const result = await f.coordinator.dispatch(job);
+  assert.equal(result.state, "outcome_unknown");
+  assert.equal(result.errorCode, "WORKSPACE_CREATE_UNKNOWN");
+  assert.equal(f.state().reservations[0].status, "reserved");
+  assert.equal(f.requests.length, 0);
 });
 
 test("a live handoff timeout in draining keeps the intent until a later queue receipt", async t => {

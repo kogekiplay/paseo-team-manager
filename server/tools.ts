@@ -1237,10 +1237,9 @@ export class SessionTitleTurns {
 const renameSessionInput = z.strictObject({ title: z.string().min(1).max(MAX_SESSION_TITLE_CHARS) });
 
 function workspaceUnavailable(workspace: {
-  background?: boolean; archiving?: boolean; archivingAt?: string | null; archivedAt?: string | null; status?: string;
+  background?: boolean; archiving?: boolean; archivingAt?: string | null; archivedAt?: string | null;
 } | null) {
-  return workspace && (workspace.background || workspace.archiving || workspace.archivingAt || workspace.archivedAt ||
-    workspace.status === "archiving" || workspace.status === "archived");
+  return workspace && (workspace.background || workspace.archiving || workspace.archivingAt || workspace.archivedAt);
 }
 
 export function createRenameSessionTool(

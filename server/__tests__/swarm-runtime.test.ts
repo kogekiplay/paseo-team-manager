@@ -873,7 +873,7 @@ function watchRetirement(api: HostPaseoApi) {
   let agent: Listener | undefined;
   let workspace: Listener | undefined;
   let observer: Observer | undefined;
-  const initial = { agents: [] as { agent: Row }[], workspaces: [] as { id: string }[] };
+  const initial = { agents: [] as { agent: Row }[], workspaces: [] as { id: string; background?: boolean }[] };
   const directories = new Map<string, { subscriptionId: string | null }>();
   function openDirectory(name: keyof typeof initial) {
     const subscription = {
@@ -914,7 +914,8 @@ function watchRetirement(api: HostPaseoApi) {
     },
     async list(query: Parameters<typeof api.workspaces.list>[0]) {
       assert.ok(workspace && query?.subscribe);
-      assert.equal(query.filter?.idPrefix, root.workspaceId);
+      assert.equal(query.filter?.query, root.workspaceId);
+      assert.equal(query.filter?.idPrefix, undefined);
       return openDirectory("workspaces");
     },
   });
@@ -1067,7 +1068,7 @@ for (const name of ["agents", "workspaces"] as const) {
     const { planOther, coldHost, snapshot, read, agentReads } = await missingWorkspacePlan(t);
     const watch = watchRetirement(coldHost);
     if (name === "agents") watch.initial.agents.push({ agent: { id: "worker", status: "running" } });
-    else watch.initial.workspaces.push({ id: root.workspaceId });
+    else watch.initial.workspaces.push({ id: root.workspaceId, background: true });
     denied(await planOther(), "CLAIM_INDEX_UNAVAILABLE");
     assert.deepEqual(agentReads, []);
     assert.deepEqual(await read(), snapshot);

@@ -17,7 +17,7 @@ import type { HostPaseoApi } from "./paseo-types.ts";
 import {
   digest, DispatchFailure, stableId, SWARM_LAUNCH_DIGEST_KEY,
   currentSwarmDispatch, probeSwarmDispatch, probeSwarmWorkspace, SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest,
-  swarmCreationRefusal, swarmDispatchDeadline, swarmSendRefused,
+  swarmCreationRefusal, swarmDispatchDeadline, swarmSendRefused, workspaceCreationRefusal,
   SWARM_DISPATCH_LEASES, type SwarmDispatchLeases, type SwarmSpawnedAgent,
 } from "./swarm-dispatch-recovery.ts";
 import {
@@ -27,7 +27,9 @@ import {
 import { boundedRead } from "./swarm-scope.ts";
 import { queueCommanderWrite } from "./tools.ts";
 import type { SwarmRootPatch, SwarmRootRuntimeState, SwarmStore } from "./swarm-store.ts";
-import { provisionSwarmWorktree, verifyExistingSwarmWorkspace, type VerifiedSwarmWorkspace } from "./swarm-workspace.ts";
+import {
+  isActiveSwarmWorkspace, provisionSwarmWorktree, verifyExistingSwarmWorkspace, type VerifiedSwarmWorkspace,
+} from "./swarm-workspace.ts";
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
 import { stageSwarmParentAlert, type SwarmDoorbellPatch } from "./swarm-doorbell.ts";
 import {
@@ -237,7 +239,16 @@ export function buildSwarmDispatchJob({ board, reservation, operationId, model, 
   });
 }
 
+export function workspaceDispatchHint(code: string | null) {
+  if (code === "WORKSPACE_SETUP_BLOCKED") return "工作区来源未受信任。请用户在 Paseo 中批准工作区初始化后再派发。";
+  if (code === "BASE_BRANCH_NOT_FOUND") return "基准分支不存在。请将 baseBranch 改为已有分支，或省略它使用默认分支。";
+  if (code === "UNKNOWN_BRANCH") return "分支不存在。请核对分支名和 baseBranch 后再派发。";
+}
+
 export function swarmDispatchResult(job: SwarmDispatchJob): SwarmDispatchResultItem {
+  const hint = job.errorCode === "LAUNCH_POLICY_DRIFT"
+    ? "会话实态与授权配置不一致，派发已停止。请核对成员的提供商、模型、权限模式和工具限制后重新派发。"
+    : workspaceDispatchHint(job.errorCode);
   return {
     taskId: job.taskId, attempt: job.attempt, state: job.phase, roleId: job.roleId,
     mode: job.phase === "manual" ? "manual" : "auto",
@@ -245,9 +256,7 @@ export function swarmDispatchResult(job: SwarmDispatchJob): SwarmDispatchResultI
     ...(job.branchName && { branchName: job.branchName }),
     ...(["bound", "queued", "started", "waiting_dependency"].includes(job.phase) && { agentId: job.preallocatedAgentId }),
     ...(job.errorCode && { errorCode: job.errorCode }),
-    ...(job.errorCode === "LAUNCH_POLICY_DRIFT" && {
-      hint: sanitizeSwarmHint("会话实态与授权配置不一致，派发已停止。请核对成员的提供商、模型、权限模式和工具限制后重新派发。"),
-    }),
+    ...(hint && { hint: sanitizeSwarmHint(hint) }),
   };
 }
 
@@ -1073,10 +1082,10 @@ export class SwarmDispatchCoordinator {
       boundedRead(() => paseo.workspaces.ref(id).refresh(), signal, this.leases.probe),
       this.workspaceScope(job, context, signal),
     ]);
-    if (index.parentWorkspaceId !== id || workspace?.id !== id || workspace.background || workspace.archivingAt ||
+    if (index.parentWorkspaceId !== id || !isActiveSwarmWorkspace(workspace, id) ||
         workspace.projectId !== context.projectId || parent?.agent.id !== job.parentAgentId ||
-        parent.agent.workspaceId !== id || !isAbsolute(context.callerCwd) ||
-        ["archived", "archiving", "failed", "unavailable"].includes(workspace.status)) throw new DispatchFailure("PARENT_MISMATCH");
+        parent.agent.workspaceId !== id || !isAbsolute(context.callerCwd)) throw new DispatchFailure("PARENT_MISMATCH");
+    if (workspace.setupStatus === "blocked") throw new DispatchFailure("WORKSPACE_SETUP_BLOCKED");
     if (!workspace.workspaceDirectory || !isAbsolute(workspace.workspaceDirectory)) {
       throw new DispatchFailure("MODE_REAPPROVAL_REQUIRED");
     }
@@ -1121,7 +1130,7 @@ export class SwarmDispatchCoordinator {
   ) {
     if (duration <= 0) throw new DispatchFailure("DISPATCH_TIMEOUT");
     // provisionSwarmWorktree collapses transport exceptions to an unknown outcome.
-    // Preserve only authoritative terminal error codes, never SDK text.
+    // Classify the matching host snapshot before the SDK throws a plain Error.
     const { paseo } = this.deps;
     let refusal: string | undefined;
     let outcomeUnknown = false;
@@ -1147,9 +1156,12 @@ export class SwarmDispatchCoordinator {
                 if (event.phase === "completed" && event.workspaceId && !event.outcomeUnknown) {
                   completed(event.workspaceId);
                 }
-                outcomeUnknown ||= !!event.outcomeUnknown;
+                const rejected = event.phase === "failed" && !completedId
+                  ? workspaceCreationRefusal(event, request.source.kind === "worktree" ? request.source.refName : undefined)
+                  : undefined;
+                outcomeUnknown ||= !!event.outcomeUnknown && !rejected;
                 if (event.phase === "failed" && !outcomeUnknown) {
-                  refusal = swarmCreationRefusal({ code: event.errorCode }) ?? "WORKSPACE_CREATE_FAILED";
+                  refusal = rejected ?? swarmCreationRefusal({ code: event.errorCode }) ?? "WORKSPACE_CREATE_FAILED";
                 }
               },
             }));

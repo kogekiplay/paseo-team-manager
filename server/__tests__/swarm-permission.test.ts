@@ -159,7 +159,8 @@ test("the verified Lead gets one queued, actionable request without raw paramete
     kind: "tool", name: request.name, mcp: request.mcp,
     actions: request.actions!.map(({ id, behavior }) => ({ id, behavior })),
   });
-  assert.match(text, /list_pending_permissions.*respond_to_permission\(agentId, requestId, actionId\).*user/);
+  assert.match(text, /list_pending_permissions.*respond_to_permission.*agentId, requestId, response: \{ behavior: "allow" \| "deny", selectedActionId\?: string \}.*user/);
+  assert.doesNotMatch(text, /requestId, actionId/);
   assert.doesNotMatch(text + JSON.stringify(f.state()), /private-arguments|private-metadata/);
   assert.match(f.state().permissionDeliveries![0].digest, /^[a-f0-9]{64}$/);
   const second = { ...request, id: "second" };

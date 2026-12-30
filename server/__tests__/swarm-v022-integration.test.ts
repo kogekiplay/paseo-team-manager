@@ -208,6 +208,64 @@ async function worktreeFixture(t: TestContext) {
   return Object.assign(f, { start, handoff, create, sessions, tree: () => f.workspaces.get("tree")! });
 }
 
+test("a resident starts during setup and reuses a failed-bucket checkout after setup fails", async t => {
+  const f = await worktreeFixture(t);
+  f.paseo.workspaces.create = async input => {
+    const handle = await f.create(input);
+    Object.assign(f.tree(), { status: "running", setupStatus: "running" });
+    return handle;
+  };
+  const first = await f.start();
+  Object.assign(f.tree(), { status: "failed", setupStatus: "failed" });
+  const next = await f.handoff(first);
+  assert.equal(next.workerId, first.workerId);
+  assert.equal(f.create.mock.callCount(), 1);
+  Object.assign(f.tree(), { setupStatus: "blocked" });
+  const host = await f.runtime["schedulerHost"](f.paseo, rootKey);
+  assert.ok(host && !host.evidence.has(first.workerId));
+});
+
+test("blocked workspace reuse reports the required user approval before adding a task", async t => {
+  const f = await worktreeFixture(t);
+  await f.create({ source: { kind: "worktree", action: "branch-off", branchName: "topic", cwd: f.root.cwd } });
+  Object.assign(f.tree(), { status: "done", setupStatus: "blocked" });
+  const result = await f.runtime.planDispatch(f.paseo, f.root, { operationId: "reuse", pool: pool(1),
+    tasks: [{ ...task("review"), isolation: "worktree", existingWorkspaceId: "tree" }] });
+  assert.ok(!result.ok && result.code === "WORKSPACE_SETUP_BLOCKED", JSON.stringify(result));
+  assert.match(result.hint!, /用户.*批准/);
+  assert.equal(f.rows.size, 1);
+});
+
+test("a pre-creation refusal retires a resident seat, alerts the Root and permits an explicit retry", async t => {
+  const f = await worktreeFixture(t);
+  const rejected = t.mock.fn(async (input: Parameters<HostPaseoApi["workspaces"]["create"]>[0]) => {
+    const error = "Base branch not found: refs/heads/missing";
+    input.onEvent?.({ kind: "workspace", idempotencyKey: input.idempotencyKey!, revision: 1,
+      phase: "failed", workspaceId: "wks_reserved", agentId: null, failedStage: "workspace",
+      error, errorCode: "unknown", outcomeUnknown: true });
+    throw new Error(error);
+  });
+  f.paseo.workspaces.create = rejected;
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [
+    { ...task("review"), isolation: "worktree", baseBranch: "missing" },
+  ] });
+  const state = f.state();
+  assert.partialDeepStrictEqual(state.workerDispatchJobs?.[0], { phase: "failed", errorCode: "BASE_BRANCH_NOT_FOUND" });
+  assert.equal(f.worker().state, "retired");
+  assert.equal(state.workerPool!.leases[0].status, "released");
+  assert.partialDeepStrictEqual(state.parentAlerts?.[0], {
+    kind: "dispatch_failed", recipientId: f.root.id, taskId: "review", lastErrorCode: "BASE_BRANCH_NOT_FOUND",
+  });
+  assert.match(state.parentAlerts![0].frozenText!, /基准分支不存在.*baseBranch/);
+  await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
+  assert.equal(rejected.mock.callCount(), 1);
+  f.paseo.workspaces.create = f.create;
+  success(await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, action: "scale_pool", operationId: "retry",
+    expectedVersion: f.state().workerPool!.poolVersion, pool: pool(1) }));
+  assert.equal(f.state().workerDispatchJobs?.at(-1)?.phase, "queued");
+  assert.equal(f.create.mock.callCount(), 1);
+});
+
 test("a resident titles its worktree even when the session already matches, then follows claims and keeps the last idle title", async t => {
   const f = await worktreeFixture(t);
   const first = await f.start();

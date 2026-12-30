@@ -13,7 +13,7 @@ v0.22.7 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Pa
 
 冷恢复在锁外查询宿主，仅将 `null` 或资源类型与目标 ID 精确匹配的未找到错误作为缺失依据。经两轮核验，确认旧工作区缺失、旧 Root 已归档或缺失、全部关联成员和祖先 Lead 已归档、关闭或缺失，且无关联的未过期预留或未结算派发后，系统将该 Root 在缺失工作区上的认领退役并持久化，保留其他工作区的认领，再从磁盘重建索引。目标工作区缺失、宿主查询结果模糊或异常、持久化失败时，均返回 `CLAIM_INDEX_UNAVAILABLE`。
 
-冷恢复在两轮宿主查验期间和提交完成前，通过生命周期钩子、`agents.subscribe`、`workspaces.subscribe` 和 `observeEvents` 监听会话恢复、工作区变化与连接重建，收到相关信号立即撤销退役许可。提交守卫在锁内仅同步读取已刷新句柄的 `current()` 缓存及本地生命周期记录。由于 `@getpaseo/plugin@0.22.3` 缺少跨资源宿主提交锁，未触发钩子或宿主事件、也未反映在同步缓存中的静默外部回写超出插件侧原子事务的覆盖范围。
+冷恢复在两轮宿主查验期间和提交完成前，通过生命周期钩子、`agents.subscribe`、`workspaces.subscribe` 和 `observeEvents` 监听会话恢复、工作区变化与连接重建，收到相关信号立即撤销退役许可。工作区订阅用完整 ID 作 `filter.query`，可命中后台工作区，首屏和后续事件均按 ID 精确核对。提交守卫在锁内仅同步读取已刷新句柄的 `current()` 缓存及本地生命周期记录。由于 `@getpaseo/plugin@0.22.3` 缺少跨资源宿主提交锁，未触发钩子或宿主事件、也未反映在同步缓存中的静默外部回写超出插件侧原子事务的覆盖范围。
 
 ---
 
@@ -390,6 +390,8 @@ v0.20.1 中，空 Root 的工作区摘要读盘后直接返回。V1 详情在 Ro
 
 **SDK 直派与权限天花板**
 
+- 工作区 `status` 汇总会话活动，`failed` 表示有未读报错。派发和复用通过 `archivingAt`、`archivedAt` 及实际目录核验工作区。宿主异步执行初始化，`setupStatus` 为空、`running`、`completed` 或 `failed` 时都可启动会话。`blocked` 表示来源尚未受信任，用户在 Paseo 中批准初始化后才能继续。
+- 单次派发和常驻工人按幂等键核对工作区创建回执。Paseo 0.23.2 在创建前解析来源时可能将 `unknown_branch` 等错误标为结果未知。`branch-off` 缺少基准分支时，只有失败快照中 `unknown` 的完整错误文本与 `Base branch not found: ` 加本次发出的 `refName` 精确相等，才返回 `BASE_BRANCH_NOT_FOUND`。确认创建前拒绝后释放预留或工人租约，指挥可更正参数后重新派发。其他结果未知的请求保留容量等待核对。
 - MCP 入参、共享任务和私有 `handoffs` 共用 `swarmHandoffFields`，`blueprintRefs`、`decisions`、`acceptance`、`forbidden` 各限 64 条，每条最多 1,500 个字符。逐条去除两端空白，允许绝对路径与普通 `nonce` 文本，拒绝空值、NUL、双向文本控制字符和敏感凭证。交接备注计入 512 KiB 私有状态预算，公开摘要和事件省略备注。MCP 读取时仍对路径脱敏。
 - `swarmMode.autoDispatch` 控制宿主授权，计划顶层 `autoDispatch: false` 可单批转为手动。锁外调用 `evaluateSwarmLaunchPolicy`，核验调用者与 Root 实时身份、工具开关、授权模式、模型和选项，并按目标目录读取提供商能力。Lead 同时受 Root 上限约束。跨提供商或模式要求两者各自具备经核实的无限制 unattended 模式，逐项比较沙盒、审批、计划模式及工具约束。两级主体的会话与宿主 `disabledTools` 均参与核验，Claude 的 `allowedTools`、`disallowedTools`、`sandbox` 和 `settings` 也纳入安全选项。无法证明目标遵守限制时交回原生流程。`auto_accept` 只描述审批选项。创建新工作树还需要独立的 `workspace.manage` 授权证据。权限不足时由宿主的原生流程接手，响应给出 `fallbackReason` 和 `hint`，手动参数仅使用提供商、标题、必要的工作区、短引导和标签。
 - v0.19.2 在成员省略模式且跨提供商启动时，先校验调用者与 Root 的权限上限。所有主体都具备已核验的无人值守权限且目标目录中恰有一个 `isUnattended === true` 的模式时，按该 ID 重新读取目标能力、控件与有效安全选项，复核模式唯一性和每一层权限上限。审批摘要覆盖实际启动模式。显式指定的成员模式优先。
@@ -400,7 +402,7 @@ v0.20.1 中，空 Root 的工作区摘要读盘后直接返回。V1 详情在 Ro
 - 创建前持久化 nonce 并消费预留。仅本进程发起的 SDK 调用可登记一次性授权。`agent.create.before` 原子消费授权，核对工作区、规范化 cwd、提供商、模型、模式、思考选项、提供商参数、工具策略及空环境。兼容镜像 `featureValues` 必须与 `providerOptions` 深度等值。宿主在注册会话前调用 `agent.open.before`，插件以预分配身份、父链、nonce 和配置摘要授权，再比对物理 checkout，成功注入提示与黑板工具后写入 `openedWithSwarmTools`。携带创建 nonce 或直派摘要的首次打开在任一检查失败时抛出 `SWARM_LAUNCH_MISMATCH`，宿主在启动提供商前中止创建。注册完成后用 `handle.refresh()` 核实实态、权限和工具回执，全部通过才正式绑定。
 - 依赖未就绪时进入 `waiting_dependency`。就绪后先提交发送意图，锁外重验 Root 和 Lead 权限、Worker 实态和物理 checkout，检查停止屏障后调用 `handle.send()`。宿主仅支持无条件发送，末次核验至宿主受理之间仍可能发生权限或目录变化。首条消息的成功回执或匹配 `initialMessageId` 的队列记录推进到 `queued`，已绑定成员认领后推进到 `started`。普通回合开始仅登记忙碌状态。
 - 首条消息被消费后，插件可从收件人的 `projected` 或 `canonical` 时间线补认回执。先查尾页，存在更早记录且尾页未命中时，在同一时限内按相同投影和 epoch 查首个保留页。已完成的 `agent_message` 工具调用须匹配父会话、宿主（如有）和 `paseo-agent-message:<initialMessageId>`，兼容旧版 `messageId`、原始调用编号和用户消息编号。确认后进入 `queued`，避免重复发送。
-- v0.19.2 通过 `agent.permission.before` 跟踪本机 `active` 和 `draining` 运行中当前代次已绑定的 `doorbell` 成员，覆盖首次认领前的审批。关闭 `peerWake` 时仍以成员身份排队通知已核验的直接父级。原生创建由 Paseo 订阅处理。消息仅含固定引导、通过白名单校验的成员、任务、角色、请求、工具和动作标识符及枚举值。发送时传入已核验的 `sourceAgentServerId`，避免宿主在信封中附加原始标题。父级调用 `list_pending_permissions` 核实详情，再通过 `respond_to_permission` 审批或交给用户处理。
+- v0.19.2 通过 `agent.permission.before` 跟踪本机 `active` 和 `draining` 运行中当前代次已绑定的 `doorbell` 成员，覆盖首次认领前的审批。关闭 `peerWake` 时仍以成员身份排队通知已核验的直接父级。原生创建由 Paseo 订阅处理。消息仅含固定引导、通过白名单校验的成员、任务、角色、请求、工具和动作标识符及枚举值。发送时传入已核验的 `sourceAgentServerId`，避免宿主在信封中附加原始标题。父级调用 `list_pending_permissions` 核实详情，再交给用户处理或调用 `respond_to_permission`，传入 `agentId`、`requestId` 和 `response`。其中 `response.behavior` 取 `allow` 或 `deny`，可选的 `response.selectedActionId` 指定具体动作。
 - 权限消息按宿主、Root、运行、代次、成员及请求 ID 派生 UUIDv8。发送前先在 `permissionDeliveries` 持久化摘要、收件人和 `pending`，再复核绑定与实时请求。宿主受理或队列确认后记为 `settled`。首次选址时 Lead 不可用可回退 Root。已选定 Lead 后，只有本进程确认拒收（含队列已满、限流、投递关闭）、队列可读且缺少该 UUID、此前无结果未知的投递且路由未锁定时，才允许回退。队列中的其他消息不影响判定。发送退避间隔为 2、10、30 秒，耗尽后后续事件或对账可重新尝试。
 - Paseo v0.22.3 未提供发送回执查询或取消在途发送的 RPC。进程内按 UUID 串行发送，30 秒本地等待超时后仍由实际 SDK Promise 持有该 UUID。审批解除、会话关闭或归档、绑定失效及运行结束或重置时，取消发送重试并持久化撤回状态。在途发送须等 SDK 结算后再完成撤回，即使收件人已归档也先尝试 `queue.withdraw`，以捕获迟到入队的消息。
 - 已受理、确认拒收或确定尚未调用发送接口的记录进入 `retract`，撤回成功、队列确认缺少该 UUID 或收件人已关闭、归档或不存在即可结束。SDK 超时、结果未知及冷启动遗留的 `pending` 在撤回时进入 `unacked`。此时撤回成功或宿主确认收件人已关闭、归档或不存在即可收敛。其余情况需要同一宿主连续 5 次返回 `withdrawn: false` 且每轮队列列表均缺少该 UUID。首次确认后依次等待 250 毫秒、1 秒、3 秒和 10 秒，读取失败、宿主漂移或队列出现该 UUID 均清零计数。探测失败按 2、10、30 秒退避，之后每 30 秒重试。观察计数仅保存在内存中，重启后重新累计。约 14.25 秒的观察窗为已消费和崩溃前尚未发出的提醒释放槽位，窗口结束后才入队的消息仍可能残留。

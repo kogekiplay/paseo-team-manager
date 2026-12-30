@@ -1394,7 +1394,7 @@ test("settings, workspace and live session vetoes supersede the original authori
   expectRenameFailure(await execute(), "not-authorized");
   assert.equal(calls.length, 0);
   assert.equal(patches.length, 0);
-  for (const state of [{ archivingAt: "now" }, { archiving: true }, { background: true }, { status: "archiving" }]) {
+  for (const state of [{ archivingAt: "now" }, { archiving: true }, { background: true }, { archivedAt: "now" }]) {
     const f = setupRenameTool();
     Object.assign(f.workspace, state);
     expectRenameFailure(await f.execute(), "workspace-unavailable");

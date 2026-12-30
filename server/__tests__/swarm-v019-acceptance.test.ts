@@ -94,7 +94,8 @@ async function fixture(t: TestContext, faults: {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
     permissionReconcileMs: faults.permissionReconcileMs, getOpenSeq: faults.getOpenSeq,
     getDesktopProtectedAgentIds: () => desktop,
-    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
+    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true,
+      workspaceManage: typeof paseo.workspaces.create === "function" }),
     catalogCache: { ensureFreshDetailed: async () => ({
       fresh: true, version: "catalog", providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
         enabled: true, defaultModeId: targetModes[0].id, modes: targetModes, controls: [],
@@ -1636,6 +1637,45 @@ test("v0.19 existingWorkspaceId adopts an empty linked worktree with zero edits"
   assert.equal(f.state().board.tasks[0].workspaceId, "tree");
   assert.deepEqual(await readdir(f.tree), before);
 });
+
+for (const [name, error, definitive] of [
+  ["exact requested ref", "Base branch not found: refs/heads/missing", true],
+  ["different ref", "Base branch not found: refs/heads/another", false],
+  ["extra text", "Base branch not found: refs/heads/missing (retry failed)", false],
+] as const) {
+  test("branch-off failure with " + name + " preserves the host outcome and retry boundary", async t => {
+    const f = await fixture(t);
+    const git = (args: string[]) => execFileSync("git", args, { cwd: f.main, stdio: "pipe" });
+    git(["init", "-q", "-b", "main"]);
+    const keys: string[] = [];
+    f.paseo.workspaces.create = async input => {
+      assert.equal(input.source.kind, "worktree");
+      keys.push(input.idempotencyKey!);
+      if (input.source.refName === "refs/heads/main") {
+        git(["worktree", "add", "--orphan", "-b", "feature", f.tree]);
+        return f.paseo.workspaces.ref("tree");
+      }
+      assert.equal(input.source.refName, "refs/heads/missing");
+      input.onEvent?.({ kind: "workspace", idempotencyKey: input.idempotencyKey!, revision: 1,
+        phase: "failed", workspaceId: "wks_reserved", agentId: null, failedStage: "workspace",
+        error, errorCode: "unknown", outcomeUnknown: true });
+      throw new Error(error);
+    };
+    const spec = { ...task("tree"), isolation: "worktree", branchName: "feature", baseBranch: "missing" };
+    const result = await f.plan([spec]);
+    const item = result.results?.[0];
+    assert.equal(item?.state, definitive ? "failed" : "outcome_unknown");
+    assert.equal(item?.errorCode, definitive ? "BASE_BRANCH_NOT_FOUND" : "WORKSPACE_CREATE_UNKNOWN");
+    assert.equal(f.state().reservations[0].status, definitive ? "released" : "reserved");
+    assert.equal(f.creates.length, 0);
+    if (definitive) {
+      assert.match(item!.hint!, /基准分支不存在.*baseBranch/);
+      const retry = await f.plan([{ ...spec, baseBranch: "main" }], { operationId: "corrected" });
+      assert.equal(retry.results?.[0].state, "queued", JSON.stringify(retry.results));
+      assert.equal(new Set(keys).size, 2);
+    }
+  });
+}
 
 test("a fresh worktree requires workspace.manage evidence and falls back to the native workspace flow", async t => {
   const f = await fixture(t);

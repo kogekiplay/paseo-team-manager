@@ -209,8 +209,9 @@ function permissionText({ agentId, ticket }: Binding, request: SwarmPermissionRe
   };
   return [
     "[Swarm permission-required] " + JSON.stringify(summary),
-    "Verify context with list_pending_permissions. Use respond_to_permission(agentId, requestId, actionId) " +
-      "to approve or deny, or ask the user to decide.",
+    "Verify context with list_pending_permissions. Use respond_to_permission with " +
+      '{ agentId, requestId, response: { behavior: "allow" | "deny", selectedActionId?: string } }, ' +
+      "or ask the user to decide.",
   ].join("\n");
 }
 
