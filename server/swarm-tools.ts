@@ -1,12 +1,13 @@
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import {
-  swarmBoardV022InputSchema, swarmPlanV022InputSchema, type SwarmBoardV022Input, type SwarmPlanV022Input,
+  swarmBoardV022InputSchema, swarmPlanV022InputSchema, type SwarmBoardV022Input, type SwarmFailure, type SwarmPlanV022Input,
 } from "../shared/contracts.ts";
 import {
   isSafeSwarmPublicId, MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, sanitizeSwarmReadableMessage, SWARM_TICKET_LABEL_KEY,
 } from "../shared/swarm-plan.ts";
 import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
-import type { SwarmDispatch, SwarmRuntimeService } from "./swarm-runtime.ts";
+import { workspaceDispatchHint } from "./swarm-dispatch.ts";
+import type { SwarmDispatch, SwarmRuntimeFailure, SwarmRuntimeService } from "./swarm-runtime.ts";
 
 export const swarmBoardInputSchema = swarmBoardV022InputSchema;
 export const swarmPlanInputSchema = swarmPlanV022InputSchema;
@@ -59,33 +60,105 @@ function swarmResponse(summary: string, result: object, dispatches: readonly Swa
   return { text: singleLine + "\n\n" + json, structuredContent: safePayload };
 }
 
-const hints: Record<string, string> = {
-  FORBIDDEN_ROLE: "成员只能更新自己的任务。指挥请用 resolve（unblock_task、reassign_task、drop_task、set_integration_status）、send_back 或 complete_run。",
-  VERSION_CONFLICT: "请 read 最新任务与运行版本，更新 expectedVersion 后用新 operationId 重试。",
-  BRIEF_CONFIRMATION_REQUIRED: "请先使用 set_brief 并等待用户确认，再用新的 operationId 派发。",
-  CLAIM_SCOPE_VIOLATION: "请先 read 核对任务的 claimScopes，再认领范围内的文件。",
-  CLAIM_INDEX_UNAVAILABLE: "请核实工作区与运行快照，恢复认领索引后再试。",
-};
+type Recovery = readonly [NonNullable<SwarmFailure["retry"]>, string];
+type DispatchFailureCode = "BASE_BRANCH_NOT_FOUND" | "UNKNOWN_BRANCH" | "BRANCH_ALREADY_CHECKED_OUT" |
+  "MISSING_CHECKOUT_TARGET" | "DIRECTORY_NOT_FOUND" | "SOURCE_REQUIRED" | "TURN_START_FAILED";
+const recovery: Record<string, Recovery> = {
+  INVALID_INPUT: ["no", "请按 issues 中的字段和原因修改参数。"],
+  PAYLOAD_TOO_LARGE: ["no", "请缩短超限字段或分批提交。"],
+  SENSITIVE_CONTENT_REJECTED: ["no", "请移除凭据和敏感内容，改用脱敏摘要。"],
+  INVALID_TARGET: ["read", "当前没有可接收的目标。请移除收件人，用 post finding 留在黑板上，或用 mention 联系指挥。"],
+  FANOUT_LIMIT: ["no", "收件人过多，请改用 toTaskId 或 toAgentId 定向发送。"],
+  INVALID_TRANSITION: ["read", "请 read 核对当前状态和 attempt，再选择允许的操作。"],
+  VERSION_CONFLICT: ["same", "运行、配置或目录正在变化，请原样重试，operationId 不变。"],
+  OPERATION_ID_CONFLICT: ["no", "该 operationId 已用于其他参数。重放请使用原参数，新操作请换用新的 operationId。"],
+  TASK_NOT_FOUND: ["read", "请 read 并带 includeCompleted=true，从可见任务中核对 taskId。"],
+  CLAIM_NOT_FOUND: ["read", "请 read 核对当前任务的 claimId 和 claimVersion，已结束的认领请停止更新。"],
+  CONTRACT_NOT_FOUND: ["read", "请 read 核对 contractKey 和提案 version，缺少提案时先 post contract。"],
+  WORKER_BUSY: ["read", "请 read 核对当前 claimId，完成当前任务后再 claim_next，也可在 done 时带 next=true。"],
+  NO_READY_TASK: ["read", "请 read 查看 readyTaskIds，等待依赖就绪后再认领。"],
+  ROLE_MISMATCH: ["no", "请用 team_get_roster 核对 roleId，派发时只填可用角色，认领时选择自己的角色。"],
+  UNMET_DEPENDENCY: ["read", "请 read 核对 dependsOn、waitingOn 与契约版本，检查任务是否重名、缺失或循环依赖。"],
+  ACTIVE_HELPERS: ["read", "请等待助手完成任务，再提交当前任务。"],
+  UNAUTHORIZED: ["no", "请核对当前会话绑定和操作权限，需要管理权限时联系指挥。"],
+  FORBIDDEN_ROLE: ["no", "成员只能更新自己的任务。指挥请用 resolve（unblock_task、reassign_task、drop_task、set_integration_status）、send_back 或 complete_run。"],
+  DEPTH_EXCEEDED: ["no", "已达派发深度上限，请交由上级指挥派发。"],
+  RUN_DRAINING: ["read", "请 read 确认运行状态。收尾时仅结清现有任务，追加工作请联系指挥。"],
+  ROOT_NOT_FOUND: ["no", "请核对指挥会话，由指挥先提交计划或 set_brief 建立运行。"],
+  SWARM_INACTIVE: ["no", "请先启用蜂群并等待服务就绪。"],
+  TEAM_DISABLED: ["no", "请先启用当前会话的团队管理。"],
+  BRIEF_CONFIRMATION_REQUIRED: ["read", "请先使用 set_brief 并等待用户确认，再用新的 operationId 派发。"],
+  BRIEF_SCOPE_VIOLATION: ["no", "请将任务的 writePaths 和 claimScopes 限制在运行说明授权的范围内。"],
+  BRIEF_FROZEN: ["no", "运行说明已锁定，请沿用当前说明，提交计划时省略 brief 字段。"],
+  INVALID_CLAIM_PATH: ["no", "请在 paths 中填写工作区内的相对路径，移除越界项和通配符。"],
+  CLAIM_SCOPE_VIOLATION: ["read", "请先 read 核对任务的 claimScopes，再认领范围内的文件。"],
+  CLAIM_INDEX_UNAVAILABLE: ["read", "请核实工作区与运行快照，恢复认领索引后再试。"],
+  CLAIM_LIMIT_EXCEEDED: ["no", "请缩小本次认领范围，先 release_files 释放闲置文件。"],
+  FILE_CLAIM_CONFLICT: ["read", "请 read 核对文件占用，待持有人释放后使用新的 operationId 认领。"],
+  VERIFICATION_REQUIRED: ["read", "请先核实工作区归属和当前派发权限，再认领任务。"],
+  REVIEW_NOT_ALLOWED: ["read", "请核对任务的状态和提交记录，由具备权限的其他成员复核。"],
+  REVIEW_ALREADY_INTEGRATED: ["no", "交付已接受或合入，请为后续修正创建新任务。"],
+  DEPENDENT_ALREADY_STARTED: ["no", "下游任务已启动，请联系下游并另建修正任务。"],
+  RETURNED_OWNER_EXCLUDED: ["no", "退回的任务请交由同角色的其他成员认领。"],
+  POSTING_LIMIT_EXCEEDED: ["no", "已达到追加任务的限制，请联系指挥安排后续任务。"],
+  TASK_LIMIT_EXCEEDED: ["no", "请减少本批任务数，本轮已满时由指挥另开运行。"],
+  PLAN_IDEMPOTENCY_LIMIT_REACHED: ["no", "本轮计划回执已满，请由指挥结清后开启新运行。"],
+  POST_DIGEST_LIMIT_EXCEEDED: ["no", "本轮消息回执已满，请由指挥结清后开启新运行。"],
+  CAPACITY_EXCEEDED: ["read", "请核对并发容量，减少本批任务或等待在途任务结束。"],
+  BATCH_CONFLICT: ["no", "请拆分存在写入或资源冲突的任务，或使用独立工作树。"],
+  INVALID_WORKSPACE: ["no", "请核对 existingWorkspaceId 和工作树归属，或省略该字段以创建新工作树。"],
+  WORKSPACE_SETUP_BLOCKED: ["no", workspaceDispatchHint("WORKSPACE_SETUP_BLOCKED")!],
+  BASE_BRANCH_NOT_FOUND: ["no", workspaceDispatchHint("BASE_BRANCH_NOT_FOUND")!],
+  UNKNOWN_BRANCH: ["no", workspaceDispatchHint("UNKNOWN_BRANCH")!],
+  BRANCH_ALREADY_CHECKED_OUT: ["no", "分支已被其他工作树使用，请更换 branchName。"],
+  MISSING_CHECKOUT_TARGET: ["no", "请核对要检出的仓库和分支。"],
+  DIRECTORY_NOT_FOUND: ["no", "请核对工作区目录是否存在。"],
+  SOURCE_REQUIRED: ["no", "请指定工作树来源。"],
+  TURN_START_FAILED: ["read", "成员启动失败，请 read 核对任务和认领状态后再安排处理。"],
+  UNRESOLVED_MODEL: ["no", "请核对角色配置，在可用厂商目录中选择已启用的模型。"],
+  PROVIDER_SCOPE: ["no", "请将任务角色的厂商调整到当前运行允许的范围。"],
+  PROVIDER_UNAVAILABLE: ["no", "请先检查并启用角色使用的厂商。"],
+  CATALOG_STALE: ["same", "模型目录正在更新，请稍后原样重试，operationId 不变。"],
+  TOOL_DISABLED: ["no", "请核对当前会话的创建工具权限，由具备权限的指挥派发。"],
+  MODE_CEILING_EXCEEDED: ["no", "请将成员权限模式调整到指挥授权范围内。"],
+  MODE_CEILING_UNVERIFIED: ["no", "请核实指挥和角色的权限模式后再派发。"],
+  MODE_REAPPROVAL_REQUIRED: ["no", "权限配置已变化，请重新确认派发权限。"],
+  LEAD_CEILING_EXCEEDED: ["no", "请降低助手权限或由根指挥派发。"],
+  CALLER_UNVERIFIED: ["no", "请核对当前会话和工作区归属后再派发。"],
+  RESERVATION_UNAVAILABLE: ["read", "请 read 核对任务和派发状态，避免重复创建成员。"],
+  SNAPSHOT_CORRUPTED: ["no", "请由指挥确认后使用 reset_corrupted，expectedVersion 填 0。"],
+  INVALID_SNAPSHOT: ["no", "请停止写入并联系指挥核查当前运行快照。"],
+  SNAPSHOT_TOO_LARGE: ["no", "请减少提交内容，本轮空间不足时由指挥结清后开启新运行。"],
+  POOL_BUDGET_EXCEEDED: ["no", "请减少本批工人或任务数量后再提交。"],
+  WRITER_CONFLICT: ["read", "请先核实运行的写入归属，再 read 核对最新状态。"],
+  NOT_RECONCILED: ["same", "运行正在恢复，请稍后原样重试，operationId 不变。"],
+  WRITE_FAILED: ["read", "写入结果待确认，请 read 核实是否已提交，重放时保留原 operationId。"],
+  ABORTED: ["read", "操作已中止，请先 read 核实提交结果。"],
+  HOST_UNAVAILABLE: ["same", "宿主暂时不可用，请稍后原样重试，operationId 不变。"],
+} satisfies Record<SwarmRuntimeFailure["code"] | DispatchFailureCode, Recovery>;
 
-function failure(result: { ok: false; code: string; hint?: string }) {
-  const { hint, ...fields } = result;
-  const safeHint = sanitizeSwarmHint(hint ?? hints[result.code] ?? "");
-  return { isError: true, ...swarmResponse("蜂群操作失败 · " + result.code, safeHint ? { ...fields, hint: safeHint } : fields) };
+function failure(result: SwarmFailure & Pick<SwarmRuntimeFailure, "latestTask">) {
+  const { hint, expected, currentStatus, latestTask } = result;
+  const [retry, fallback] = recovery[result.code] ?? ["no", "请核对参数和操作权限。"];
+  const attempt = latestTask ? `，attempt 为 ${latestTask.attempt}` : "";
+  const guidance = expected
+    ? `当前 ${expected.name} 为 ${expected.current}，状态为 ${currentStatus}${attempt}。请先 read 核对，仍需操作时将 expectedVersion 设为该版本并使用新 operationId。`
+    : fallback;
+  return { isError: true, ...swarmResponse("蜂群操作失败 · " + result.code, {
+    ...result, retry: result.retry ?? retry, hint: sanitizeSwarmHint(hint ?? guidance) ?? fallback,
+  }) };
 }
 
 export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () => runtime.isReady()) {
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 支持 taskId 按任务过滤、limit(默认40,最大256)、sinceRevision 增量或 beforeRevision 向前翻页查历史消息。events 查事件（afterSeq 或 beforeSeq）。写入必传 operationId 和 expectedVersion，使用任务版本、接受契约时的契约版本或无任务时的黑板修订号。常驻工人用 claim_next（workerVersion），update 带 claimId（claimVersion），done 附 evidence 可带 next，post_tasks/propose_tasks 需来源 claimId 与 claimVersion。旧运行先 claim 再 in_progress。post 提交发现、blocker 或契约。mention 指定 toAgentId、toTaskId、toRoleId 之一。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt 和 feedback。resolve 可 reprioritize、cancel_task、split_task、settle_task、approve_task、reject_task、drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
+    description: "read 可按 taskId 过滤，limit 默认40最大256，sinceRevision 增量或 beforeRevision 回翻。events 用 afterSeq 或 beforeSeq，最多100条。写入带 operationId 和 expectedVersion（任务版本、接受契约用契约版本、无任务用黑板 revision）。post 除 contract 外可省略 expectedVersion。mention 指定 toAgentId、toTaskId、toRoleId 之一。常驻工人用 claim_next（workerVersion），update、post_tasks、propose_tasks 带 claimId（claimVersion），done 附 evidence 可带 next。旧运行先 claim 再 in_progress。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt 和 feedback。resolve 可 reprioritize、cancel_task、split_task、settle_task、approve_task、reject_task、drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
         if (!isReady()) return failure({ ok: false, code: "SWARM_INACTIVE" });
         const result = await runtime.executeBoardAction(paseo, agent, input, signal);
-        if (!result.ok && result.code === "VERSION_CONFLICT" && (input.action === "read" || input.action === "events")) {
-          return failure({ ...result, hint: "当前运行版本或归属已变化，请省略 runId 与 generation 重试 read 以获取最新运行。" });
-        }
         if (!result.ok) return failure(result);
         let text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision;
         if ("tasks" in result) {
@@ -107,15 +180,12 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
   const tool = defineAgentTool({
     name: "team_swarm_plan",
     title: "蜂群批量派发计划",
-    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。pool 按角色指定目标工人数，空数组仅追加，单独传 pool 可调容，count=0 缩容。按同一 operationId 重试。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
+    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。pool 按角色调容，空数组仅追加，count=0 缩容，expectedVersion 可填 poolVersion。原样重试沿用 operationId。claimScopes 指定认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
     input: swarmPlanInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
         if (!isReady()) return failure({ ok: false, code: "SWARM_INACTIVE" });
         const result = await runtime.planSwarm(paseo, agent, input, signal);
-        if (!result.ok && result.code === "VERSION_CONFLICT") {
-          return failure({ ...result, hint: "规划期间运行、配置或目录已变化，请核对当前状态后重试。同批参数可复用原 operationId。" });
-        }
         if (!result.ok) return failure(result);
         if ("poolVersion" in result && "enqueued" in result) {
           const { tasks, authoritativeCapacity, ...receipt } = result;

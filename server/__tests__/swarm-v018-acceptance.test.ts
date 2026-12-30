@@ -994,7 +994,7 @@ test("MCP role matrix, filtered events and scoped RPC projections agree with str
   }
   assert.equal((await call(planTool, helper, { operationId: "overflow", tasks: [task("five")] })).code, "DEPTH_EXCEEDED");
   await board(lead, drop("four"));
-  const denied = await board(root, { action: "update", taskId: "two", expectedVersion: 2, operationId: "force", status: "done" }, "FORBIDDEN_ROLE");
+  const denied = await board(root, { action: "update", taskId: "two", expectedVersion: 2, operationId: "force", status: "done", evidence: "forced" }, "FORBIDDEN_ROLE");
   assert.match(String(denied.hint), /resolve.*drop_task.*send_back.*complete_run/);
   const message = { action: "post", taskId: "two", messageKind: "contract", operationId: "api",
     contractKey: "api", contractValue: "Request shape", expectedVersion: 2 };

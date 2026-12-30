@@ -98,6 +98,7 @@ interface WorkspaceFailure {
     "WORKSPACE_BUSY" | "SCAN_UNAVAILABLE" | "CLAIM_INDEX_UNAVAILABLE" | "WORKSPACE_CHANGED" |
     "WORKSPACE_CREATE_UNAUTHORIZED" | "INVALID_WORKTREE_REQUEST" | "WORKSPACE_CREATE_UNKNOWN";
   reason: string;
+  unavailableReason?: "missing" | "archived";
   /** Retain the created ID for recovery if post-create verification fails. */
   workspaceId?: string;
 }
@@ -165,10 +166,14 @@ function scopeFailure(input: WorkspaceScope) {
   }
 }
 
+function isArchivedOrArchiving(workspace: Workspace) {
+  return !!(workspace.archivingAt || workspace.archivedAt || workspace.archived || workspace.archiving);
+}
+
 // Workspace status summarizes agent activity, including unread errors. Setup runs in the background.
 export function isActiveSwarmWorkspace(workspace: Workspace | null, id: string): workspace is Workspace {
-  return !!workspace && workspace.id === id && !workspace.background && !workspace.archivingAt &&
-    !workspace.archivedAt && !workspace.archived && !workspace.archiving && workspace.available !== false;
+  return !!workspace && workspace.id === id && !workspace.background && !isArchivedOrArchiving(workspace) &&
+    workspace.available !== false;
 }
 
 function setupBlocked() {
@@ -308,8 +313,19 @@ async function inspect(
   paseo: HostPaseoApi, input: ExistingSwarmWorkspaceInput, ref: WorkspaceRef,
 ): Promise<SwarmWorkspaceResult> {
   const { existingWorkspaceId: workspaceId, projectId, parentWorkspaceId, expectedBranchName, baseBranch } = input;
-  const workspace = await refresh(ref, input.signal).catch(() => null);
-  if (!isActiveSwarmWorkspace(workspace, workspaceId)) return fail("WORKSPACE_UNAVAILABLE", "Missing or inactive workspace.");
+  let workspace: Workspace | null;
+  try {
+    workspace = await refresh(ref, input.signal);
+  } catch {
+    return fail("WORKSPACE_UNAVAILABLE", "Could not refresh the workspace.");
+  }
+  if (!workspace || workspace.id !== workspaceId) {
+    return { ...fail("WORKSPACE_UNAVAILABLE", "Workspace not found."), unavailableReason: "missing" };
+  }
+  if (isArchivedOrArchiving(workspace)) {
+    return { ...fail("WORKSPACE_UNAVAILABLE", "Workspace is archived or archiving."), unavailableReason: "archived" };
+  }
+  if (!isActiveSwarmWorkspace(workspace, workspaceId)) return fail("WORKSPACE_UNAVAILABLE", "Inactive workspace.");
   if (workspace.workspaceKind !== "worktree") return fail("NOT_WORKTREE", "A linked worktree is required.");
   if (workspace.projectId !== projectId) return fail("PROJECT_MISMATCH", "Workspace project differs from the Root.");
   if (workspace.parentWorkspaceId !== parentWorkspaceId || workspaceId === parentWorkspaceId) {

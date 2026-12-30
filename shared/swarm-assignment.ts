@@ -1,7 +1,8 @@
 import { z } from "zod";
 import {
   aggregateSwarmPoolTask, currentSwarmSubmissions, hasUnsettledHelpers, MAX_SWARM_MESSAGE_CHARS, MAX_SWARM_TASKS,
-  SwarmClaimSchema, SwarmDispatchIdentifierSchema, SwarmFeedbackSchema, swarmPoolWriteFields, writeSwarmPool,
+  SwarmClaimSchema, SwarmDispatchIdentifierSchema, SwarmFeedbackSchema, swarmPoolWriteFields, swarmTaskConflict,
+  swarmVersionConflict, writeSwarmPool,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmBoardWriteResult, type SwarmClaim,
   type SwarmParticipation, type SwarmTask,
 } from "./swarm-board.ts";
@@ -35,12 +36,17 @@ const updateInput = z.strictObject({
   ...swarmPoolWriteFields, ...workerKey, ...claimTarget, status: z.enum(["in_progress", "blocked", "done", "submitted", "failed"]),
   progressNote: text.optional(), evidence: text.optional(), blocker: text.optional(), waitingOn: z.array(id).max(MAX_SWARM_TASKS).optional(),
   next: z.boolean().optional(),
-}).refine(input => {
+}).superRefine((input, ctx) => {
   const done = input.status === "done" || input.status === "submitted";
-  if (done) return !!input.evidence && !input.waitingOn?.length;
-  if (input.next) return false;
-  if (input.status === "failed") return !!(input.blocker || input.evidence);
-  return input.status !== "blocked" || !!(input.blocker || input.waitingOn?.length);
+  if (done && !input.evidence) ctx.addIssue({ code: "custom", path: ["evidence"], message: "done 需要 evidence，请填写验证结果。" });
+  if (done && input.waitingOn?.length) ctx.addIssue({ code: "custom", path: ["waitingOn"], message: "完成时请清空 waitingOn。" });
+  if (!done && input.next) ctx.addIssue({ code: "custom", path: ["next"], message: "仅 done 时可续领。" });
+  if (input.status === "failed" && !input.blocker && !input.evidence) {
+    ctx.addIssue({ code: "custom", path: ["blocker"], message: "failed 需要填写 blocker 或 evidence。" });
+  }
+  if (input.status === "blocked" && !input.blocker && !input.waitingOn?.length) {
+    ctx.addIssue({ code: "custom", path: ["blocker"], message: "blocked 需要填写 blocker 或 waitingOn。" });
+  }
 });
 const revokeInput = z.strictObject({ ...swarmPoolWriteFields, ...claimTarget, reason: text });
 const settleInput = z.strictObject({
@@ -127,7 +133,7 @@ function eligibility(board: SwarmBoard, candidate: SwarmPoolCandidate, context: 
   }
   if (currentSwarmSubmissions(task).some(p => p.workerId === worker.workerId) ||
     board.claims?.some(c => c.taskId === task.taskId && c.workerId === worker.workerId)) {
-    return { ok: false, code: "WORKER_BUSY" };
+    return { ok: false, code: "WORKER_BUSY", hint: "你已参与该任务，请等待其他成员提交，或领取其他任务。" };
   }
   try {
     if (!canUseSwarmWorkspace(board, candidate, context) || context.requiresVerification?.(task)) {
@@ -167,7 +173,7 @@ function take(board: SwarmBoard, data: WorkerKey, context: SwarmAssignmentContex
     return { ok: false, code: "WORKER_BUSY" } as const;
   }
   if (reachedSwarmClaimLimit(board, workerId, workerEpoch, policy.maxConsecutiveClaims)) {
-    return { ok: false, code: "CLAIM_LIMIT_EXCEEDED" } as const;
+    return { ok: false, code: "CLAIM_LIMIT_EXCEEDED", hint: "当前工人已达连续认领上限，请等待调度器轮换工人。" } as const;
   }
   if (taskId) {
     const current = board.tasks.find(t => t.taskId === taskId);
@@ -330,7 +336,9 @@ function archiveLate(board: SwarmBoard, data: Update, revision: number) {
   if (!previous || !task) return { ok: false, code: "CLAIM_NOT_FOUND" } as const;
   if (previous.agentId !== data.actor.agentId || previous.workerId !== data.workerId || previous.workerEpoch !== data.workerEpoch
     || previous.roleId !== data.actor.roleId) return { ok: false, code: "UNAUTHORIZED" } as const;
-  if (data.claimVersion > previous.version) return { ok: false, code: "VERSION_CONFLICT" } as const;
+  if (data.claimVersion > previous.version) {
+    return { ok: false, code: "VERSION_CONFLICT", retry: "read", hint: "该认领已归档。请 read 核对当前认领，补交旧结果时使用原认领版本。" } as const;
+  }
   if (!(data.status === "done" || data.status === "submitted" || data.status === "failed") ||
     (previous.status !== "revoked" && previous.taskAttempt === task.attempt &&
       (!task.slots || task.slots.some(s => s.claimId === previous.claimId)))) {
@@ -380,7 +388,7 @@ function update(board: SwarmBoard, data: Update, context: SwarmAssignmentContext
     || claim.roleId !== data.actor.roleId || claim.workspaceId !== context.worker.workspaceId) {
     return { ok: false, code: "UNAUTHORIZED" } as const;
   }
-  if (claim.version !== data.claimVersion) return { ok: false, code: "VERSION_CONFLICT" } as const;
+  if (claim.version !== data.claimVersion) return swarmVersionConflict("claimVersion", claim.version, claim.status);
   const task = board.tasks.find(t => t.taskId === claim.taskId)!;
   if (data.status === "blocked" || data.status === "in_progress") {
     if (board.status !== "active") return { ok: false, code: "RUN_DRAINING" } as const;
@@ -458,7 +466,7 @@ export function sendBackSwarmPoolTask(board: SwarmBoard, input: z.input<typeof s
     const managed = managedPoolTask(board, data);
     if (!managed.ok) return managed;
     const { task } = managed;
-    if (task.attempt !== data.attempt) return { ok: false, code: "VERSION_CONFLICT" };
+    if (task.attempt !== data.attempt) return swarmTaskConflict(task);
     if (task.integrationStatus === "accepted" || task.integrationStatus === "merged") {
       return { ok: false, code: "REVIEW_ALREADY_INTEGRATED" };
     }

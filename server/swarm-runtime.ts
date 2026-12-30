@@ -18,6 +18,7 @@ import { readLabelValue, readTeamEnabled, resolveEffectiveTeamConfig, resolveSes
 import { computeTeamSyncFingerprint, LABEL_KEYS, METADATA_KEYS, normalizeDirectoryPath, PARENT_AGENT_ID_LABEL, PLUGIN_ID, type TeamSettingsValues } from "../shared/settings.ts";
 import {
   currentSwarmSubmissions, isActiveSwarmClaim, swarmPoolWriteFields, writeSwarmPool, type SwarmClaim,
+  swarmInputIssues, swarmTaskConflict, swarmVersionConflict, type SwarmFailure,
   claimSwarmFilesWithReplay, releaseSwarmFiles, type SwarmClaimReplayCache, sendBackSwarmTask, settleSwarmItem,
   settleSwarmReturnedWorktree, setSwarmBrief, decideSwarmBrief,
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, findSwarmOperation, MAX_SWARM_PLAN_OPERATION_DIGESTS, SWARM_SNAPSHOT_RETENTION_MS,
@@ -97,6 +98,7 @@ import {
 } from "./swarm-scheduler.ts";
 import {
   isActiveSwarmWorkspace, substituteRebootDevice, verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity,
+  type SwarmWorkspaceResult,
 } from "./swarm-workspace.ts";
 import { pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
   type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
@@ -310,17 +312,15 @@ type RuntimeCode = Extract<SwarmStoreResult, { ok: false }>["code"]
   | "INVALID_CLAIM_PATH" | "INVALID_INPUT" | "HOST_UNAVAILABLE" | "ABORTED" | "RESERVATION_UNAVAILABLE" | "WORKSPACE_SETUP_BLOCKED"
   | Extract<SwarmLaunchDecision, { allowed: false }>["code"];
 type MissingModel = { roleId: string; provider: string; model: string };
-export interface SwarmRuntimeFailure {
-  ok: false;
+export interface SwarmRuntimeFailure extends SwarmFailure {
   code: RuntimeCode;
-  hint?: string;
   missingModels?: MissingModel[];
   latestTask?: SwarmBoardError["latestTask"];
   authoritativeCapacity?: SwarmAuthoritativeCapacity;
 }
 
-function fail(code: RuntimeCode): SwarmRuntimeFailure {
-  return { ok: false, code };
+function fail(code: RuntimeCode, hint?: string): SwarmRuntimeFailure {
+  return hint ? { ok: false, code, hint } : { ok: false, code };
 }
 
 // Only this object identity means the scan lost the race before any transaction work.
@@ -329,9 +329,23 @@ const STALE_SCAN = Object.freeze(fail("VERSION_CONFLICT"));
 const MAX_SCAN_REFRESHES = 3;
 const MAX_CLOSED_AGENTS = 4096;
 
-function inputFailure(issues: readonly { code: string; message: string }[]) {
+function inputFailure(issues: readonly z.core.$ZodIssue[]): SwarmRuntimeFailure {
   if (issues.some(issue => issue.message === "SENSITIVE_CONTENT_REJECTED")) return fail("SENSITIVE_CONTENT_REJECTED");
-  return fail(issues.some(issue => issue.code === "too_big") ? "PAYLOAD_TOO_LARGE" : "INVALID_INPUT");
+  const code = issues.some(issue => issue.code === "too_big") ? "PAYLOAD_TOO_LARGE" : "INVALID_INPUT";
+  return { ...fail(code), issues: swarmInputIssues(issues) };
+}
+
+function invalidField(field: string, reason: string): SwarmRuntimeFailure {
+  return { ...fail("INVALID_INPUT", reason), issues: [{ field, reason }] };
+}
+
+function invalidPlan(input: SwarmPlanToolInput, actor: SwarmActor) {
+  const index = input.tasks?.findIndex(task => task.parentTaskId && task.parentTaskId !== actor.leadTaskId) ?? -1;
+  if (index >= 0 || (input.fanout?.parentTaskId && input.fanout.parentTaskId !== actor.leadTaskId)) {
+    return invalidField(index >= 0 ? `tasks.${index}.parentTaskId` : "fanout.parentTaskId", "请省略 parentTaskId，由服务端按当前指挥关系填写。");
+  }
+  return input.fanout ? invalidField("fanout", "请检查 targets 是否重复，缩短展开后的标题和目标并核对分支名。")
+    : invalidField("tasks", "请使用唯一的 taskId、有效的分支名和工作区相对写入范围。");
 }
 
 type CapacityScope = Omit<SwarmCapacityInput, "reservations" | "currentGeneration" | "nowMs">;
@@ -416,6 +430,14 @@ function briefFields(input: SwarmBoardInput | SwarmPlanToolInput): SwarmBriefFie
 function matchesRun(state: SwarmRootRuntimeState | null, target: { runId?: string; generation?: number }) {
   return (!target.runId || target.runId === state?.board.runId) &&
     (target.generation === undefined || target.generation === state?.runGeneration);
+}
+
+function runConflict(context: DiscoveredRoot, state: SwarmRootRuntimeState | null): SwarmRuntimeFailure {
+  const conflict: SwarmRuntimeFailure = {
+    ok: false, code: "VERSION_CONFLICT", retry: "read", hint: "请省略 runId 和 generation 执行 read，确认当前运行后再提交。",
+  };
+  if (!state || state.corrupted || !resolveActor(context, state).bound) return conflict;
+  return { ...conflict, runId: state.board.runId, generation: state.runGeneration, currentStatus: state.board.status };
 }
 
 function journalPosition(state: SwarmRootRuntimeState) {
@@ -1240,13 +1262,61 @@ const resizeInput = z.strictObject(swarmPoolWriteFields);
 const authorizationInput = resizeInput.extend({
   authorizationId: z.string(), expectedVersion: z.int().nonnegative(), reason: z.string().optional(),
 });
+
+function applyPlanWorkspace(task: PlanTask, index: number, checks: ReadonlyMap<string, SwarmWorkspaceResult>) {
+  const id = task.existingWorkspaceId;
+  if (!id) return;
+  const check = checks.get(id);
+  if (check?.ok) {
+    task.branchName = check.branch;
+    return;
+  }
+  // Keep room for the action in a 240-character hint. The field index also
+  // identifies the task when an ID is too long or unsafe for public text.
+  const label = (value: string) => {
+    const safe = sanitizeSwarmHint(value) ?? "[REDACTED]";
+    return safe.length <= 76 ? safe : sanitizeSwarmText(safe, 75) + "…";
+  };
+  const target = `任务 ${label(task.taskId)}，工作区 ${label(id)}。`;
+  const reason = check && sanitizeSwarmHint(check.code + " · " + check.reason);
+  function reject(retry: NonNullable<SwarmRuntimeFailure["retry"]>, guidance: string): SwarmRuntimeFailure {
+    return {
+      ...fail("INVALID_WORKSPACE", target + guidance), retry,
+      issues: [{ field: `tasks.${index}.existingWorkspaceId`, reason: reason ?? guidance }],
+    };
+  }
+  switch (check?.code) {
+    case "WORKSPACE_SETUP_BLOCKED":
+      return fail(check.code, workspaceDispatchHint(check.code));
+    case "WORKSPACE_BUSY":
+      return reject("read", "工作树里还有成员在工作，请等它空闲后再提交，或去掉 existingWorkspaceId，让空闲的成员接手。");
+    case "WORKSPACE_UNAVAILABLE":
+      if (check.unavailableReason === "missing") return reject("no", "工作区不存在，请核对并更正 existingWorkspaceId。");
+      if (check.unavailableReason === "archived") return reject("no", "工作区已归档或正在归档，请换用仍可用的工作树。");
+      break;
+    case "NOT_WORKTREE":
+      return reject("no", "需要 Git 工作树，请将 existingWorkspaceId 改为关联工作树的 ID。");
+    case "SERVER_MISMATCH":
+    case "PROJECT_MISMATCH":
+    case "PARENT_MISMATCH":
+      return reject("no", "工作树不属于当前指挥，请选择从当前指挥工作区创建的工作树。");
+    case "BRANCH_MISMATCH":
+      return reject("no", "分支与请求不符，请按工作树的实际分支和基线更正 branchName 和 baseBranch。");
+    case "RETURNED_WORKTREE":
+      return reject("read", "工作树已退回，请先由指挥用 resolve 的 settle_returned_worktree 结算。");
+  }
+  return reject("same", "暂时无法核对工作树，请稍后原样重试，沿用同一个 operationId。");
+}
+
 function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: SwarmActor,
-  input: SwarmPlanToolInput, nowMs: number, branches: ReadonlyMap<string, string>) {
+  input: SwarmPlanToolInput, nowMs: number, workspaces: ReadonlyMap<string, SwarmWorkspaceResult>) {
   const { context } = root;
   const policy = resolveSwarmPoolPolicy(context.swarm.configured);
   const pool = state.workerPool;
   if (!pool || !policy.poolEnabled || state.board.status !== "active") return fail("RUN_DRAINING");
-  if (input.expectedVersion !== undefined && input.expectedVersion !== pool.poolVersion) return fail("VERSION_CONFLICT");
+  if (input.expectedVersion !== undefined && input.expectedVersion !== pool.poolVersion) {
+    return swarmVersionConflict("poolVersion", pool.poolVersion, state.board.status);
+  }
   let tasks: PlanTask[];
   let board = state.board;
   try {
@@ -1257,22 +1327,23 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
       board = { ...board, brief: buildSwarmBrief(brief, actor.agentId, nowMs, board.brief) };
     }
   } catch {
-    return fail("INVALID_INPUT");
+    return invalidPlan(input, actor);
   }
   const invalid = resolvePlanTaskIds(board, input, tasks);
   if (invalid) return invalid;
   const roles = planRoles(input);
-  if (input.pool?.some(target => !root.members.has(target.roleId.toLowerCase()))) return fail("ROLE_MISMATCH");
-  for (const task of tasks) {
+  if (input.pool?.some(target => !root.members.has(target.roleId.toLowerCase()))) {
+    return fail("ROLE_MISMATCH", "请用 team_get_roster 查询可用角色，再更正 pool 中的 roleId。");
+  }
+  for (const [index, task] of tasks.entries()) {
     if (detectSensitiveSwarmUrlUserinfo(task.title) || detectSensitiveSwarmUrlUserinfo(task.goal)) {
       return fail("SENSITIVE_CONTENT_REJECTED");
     }
-    if (task.allowLeadSpawn && (context.swarm.maxDepth < 2 || actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
-    if (task.existingWorkspaceId) {
-      const branch = branches.get(task.existingWorkspaceId);
-      if (!branch) return fail("INVALID_WORKSPACE");
-      task.branchName = branch;
+    if (task.allowLeadSpawn && (context.swarm.maxDepth < 2 || actor.leadTaskId)) {
+      return fail("FORBIDDEN_ROLE", "仅允许两层派发时，根指挥可设置 allowLeadSpawn，请省略此字段。");
     }
+    const failure = applyPlanWorkspace(task, index, workspaces);
+    if (failure) return failure;
   }
   for (const roleId of roles) {
     const member = root.members.get(roleId);
@@ -1288,7 +1359,7 @@ function stagePoolPlan(root: PreparedRoot, state: SwarmRootRuntimeState, actor: 
     return { roleId, count: Math.min(demand, root.view.roleCaps[roleId] ?? 0) };
   });
   const resized = resizePool(state, targets, nowMs, policy.idleRetireMs);
-  if (!resized) return fail("INVALID_INPUT");
+  if (!resized) return invalidField("pool", "请核对角色及 count，减少目标工人数后再调容。");
   const write = { actor, operationId: input.operationId, nowMs };
   const result = tasks.length ? enqueueSwarmTasks(board, { ...write, tasks }, policy)
     : writeSwarmPool(board, "scale_pool", resizeInput, write, () => ({ ok: true, patch: {} }));
@@ -1339,12 +1410,11 @@ function replayPlan(
 }
 
 interface LaunchPlan {
-  setupBlocked?: boolean;
   preflightIds: Map<string, string>;
   decisions: Map<string, SwarmLaunchDecision>;
   policies: Map<string, SwarmLaunchPolicyInput | undefined>;
   disabledTools: Map<string, ReadonlySet<string>>;
-  branches: Map<string, string>;
+  workspaces: Map<string, SwarmWorkspaceResult>;
   compact: boolean;
   evaluated: boolean;
   observedReplayRunId?: string;
@@ -1412,19 +1482,17 @@ function stagePlan(
   let tasks: PlanTask[];
   try {
     tasks = expandTasks(input, actor, context);
-    for (const task of tasks) {
+    for (const [index, task] of tasks.entries()) {
       // Fanout interpolation can join a scheme and authority from separate fields.
       if (detectSensitiveSwarmUrlUserinfo(task.title) || detectSensitiveSwarmUrlUserinfo(task.goal)) {
         return fail("SENSITIVE_CONTENT_REJECTED");
       }
-      if (!task.existingWorkspaceId) continue;
-      const branch = launch.branches.get(task.existingWorkspaceId);
-      if (!branch) return fail("INVALID_WORKSPACE");
-      task.branchName = branch;
+      const failure = applyPlanWorkspace(task, index, launch.workspaces);
+      if (failure) return failure;
     }
   } catch (error) {
     if (error instanceof RangeError && error.message === "PAYLOAD_TOO_LARGE") return fail("PAYLOAD_TOO_LARGE");
-    return fail("INVALID_INPUT");
+    return invalidPlan(input, actor);
   }
   if (launch.compact && !launch.evaluated) return fail("VERSION_CONFLICT");
   if (launch.compact && input.autoDispatch !== false &&
@@ -1475,8 +1543,9 @@ function stagePlan(
       returnedBy: previous?.returnedBy, feedback: previous?.feedback, brief: input.brief ?? board.brief?.goal,
       parentTaskId: actor.leadTaskId, leadAuthorized: depth === 1 && context.swarm.maxDepth === 2, copyIndex,
     });
-    if (!spec.ok) return fail(spec.reason === "root-qa-required" ? "FORBIDDEN_ROLE" : "UNRESOLVED_MODEL");
-    if (spec.kind === "reuse") return fail("INVALID_INPUT");
+    if (!spec.ok) return spec.reason === "root-qa-required"
+      ? fail("FORBIDDEN_ROLE", "桌面 QA 任务请由根指挥直接派给具备操作权限的角色。") : fail("UNRESOLVED_MODEL");
+    if (spec.kind === "reuse") return invalidField("tasks", "请为派发任务选择可新建会话的角色。");
     // Handoff lists join independently validated items with 、. An adjacent
     // item's URL must not extend the preceding item's contact address.
     if (detectSensitiveSwarmSecret(JSON.stringify(spec)) ||
@@ -1857,7 +1926,9 @@ function boardWrite(
   const poolTarget = { ...write, taskId: taskId!, taskVersion: input.expectedVersion! };
   if (action === "post_tasks" || action === "propose_tasks") {
     if (!resident || !input.claimId || !input.tasks || (taskId && taskId !== ownTask)) return fail("FORBIDDEN_ROLE");
-    if (input.tasks.some(item => !root.members.has(item.roleId.toLowerCase()))) return fail("ROLE_MISMATCH");
+    if (input.tasks.some(item => !root.members.has(item.roleId.toLowerCase()))) {
+      return fail("ROLE_MISMATCH", "请用 team_get_roster 核对 tasks 中的 roleId，再提交后续任务。");
+    }
     const submit = action === "post_tasks" ? postSwarmTasks : proposeSwarmTasks;
     return submit(board, { ...write, claimId: input.claimId, claimVersion: input.expectedVersion!,
       tasks: input.tasks.map(item => ({ ...item, roleId: item.roleId.toLowerCase() })) }, policy);
@@ -1866,10 +1937,9 @@ function boardWrite(
     if (!resident || !task || !input.status || input.status === "pending" || input.status === "claimed") {
       return fail("FORBIDDEN_ROLE");
     }
-    if (resident.claim?.claimId !== input.claimId && !task.participations?.some(row => row.claimId === input.claimId)) {
-      return fail("CLAIM_NOT_FOUND");
-    }
-    if (resident.claim?.claimId === input.claimId && taskId !== ownTask) return fail("FORBIDDEN_ROLE");
+    const previous = task.participations?.some(row => row.claimId === input.claimId && row.agentId === actor.agentId);
+    if (taskId !== ownTask && !previous) return fail("FORBIDDEN_ROLE");
+    if (resident.claim?.claimId !== input.claimId && !previous) return fail("CLAIM_NOT_FOUND");
     return updateSwarmClaim(board, { ...write, claimId: input.claimId, claimVersion: input.expectedVersion!,
       status: input.status, progressNote: summary, evidence: input.evidence, blocker: input.blocker,
       waitingOn: input.waitingOn, next: input.next }, { worker: resident.worker, workerEpoch: resident.workerEpoch, policy });
@@ -1891,7 +1961,7 @@ function boardWrite(
         return sendBackSwarmPoolTask(board, { ...poolTarget, attempt: input.attempt!, feedback: input.feedback!,
           slotId: selected?.slotId });
       }
-      if (input.claimId) return fail("INVALID_INPUT");
+      if (input.claimId) return invalidField("claimId", "退回旧版任务时请省略 claimId。");
       return sendBackSwarmTask(board, { ...write, ...target, attempt: input.attempt!, feedback: input.feedback! }, reservations);
     case "claim":
       if (commander || taskId !== ownTask) return fail("FORBIDDEN_ROLE");
@@ -1917,14 +1987,19 @@ function boardWrite(
         swarmActive: context.swarm.active, peerWakeEnabled: context.swarm.peerWakeEnabled,
         messageKind: input.messageKind!, toAgentId, toTaskId, toRoleId, taskId,
       }) : undefined;
-      if (targets && !targets.ok) return fail(targets.code === "UNAUTHORIZED" ? "FORBIDDEN_ROLE" : targets.code);
+      if (targets && !targets.ok) {
+        if (targets.code === "INVALID_TARGET" && toTaskId) {
+          return fail("INVALID_TARGET", "目标任务当前无人可接收，可能已结束或尚未认领。请去掉 toTaskId，用 post finding 留在黑板上，或用 mention 和 toRoleId=commander 联系指挥。");
+        }
+        return fail(targets.code === "UNAUTHORIZED" ? "FORBIDDEN_ROLE" : targets.code);
+      }
       const body = input.contractValue ?? input.body ?? summary!;
       const result = postSwarmMessage(board, {
         ...write, kind: input.messageKind!, taskId, body, summary: summary ?? sanitizeSwarmText(body, 300),
         contractKey, breaking: input.breaking, toTaskId, toAgentIds: toAgentId ? [toAgentId] : [], toRoleIds: toRoleId ? [toRoleId] : [],
       }, targets?.toAgentIds, board.poolProtocol ? targets?.recipientBindings : undefined);
-      if (result.ok && !result.replayed && input.expectedVersion !== (task?.version ?? board.revision)) {
-        return fail("VERSION_CONFLICT");
+      if (result.ok && !result.replayed && input.expectedVersion !== undefined && input.expectedVersion !== (task?.version ?? board.revision)) {
+        return task ? swarmTaskConflict(task) : swarmVersionConflict("boardRevision", board.revision, board.status);
       }
       return result;
     }
@@ -1977,7 +2052,7 @@ function boardWrite(
       return resolveSwarmItem(board, { ...write, resolution: { kind, ...target } });
     }
     default:
-      return fail("INVALID_INPUT");
+      return invalidField("action", "请用 read 查询黑板并选择支持的写入操作。");
   }
 }
 
@@ -4890,7 +4965,7 @@ export class SwarmRuntimeService {
   }
 
   private async submitPlan(paseo: HostPaseoApi, caller: SwarmCaller, rawInput: unknown, source: PlanSource, signal?: AbortSignal) {
-    const parsed = swarmPlanInputSchema.safeParse(rawInput);
+    const parsed = swarmPlanInputSchema.safeParse(rawInput, { reportInput: true });
     if (!parsed.success) return inputFailure(parsed.error.issues);
     return this.trackScan(swarmServerId(paseo, caller.id), caller.id, tracking =>
       this.plan(paseo, caller, parsed.data, tracking, source, signal));
@@ -5165,7 +5240,12 @@ export class SwarmRuntimeService {
               return fail("UNAUTHORIZED");
             }
             if (pull && pull.operationId === operationId && (pull.workerId !== worker.workerId ||
-                pull.workerVersion !== worker.workerVersion || pull.signal?.aborted)) return fail("VERSION_CONFLICT");
+                pull.workerVersion !== worker.workerVersion || pull.signal?.aborted)) {
+              if (patch.context.action === "claim_next" && pull.workerId === worker.workerId && !pull.signal?.aborted) {
+                return swarmVersionConflict("workerVersion", worker.workerVersion, worker.state);
+              }
+              return fail("VERSION_CONFLICT");
+            }
             const receipt = findSwarmOperation(patch.board, actorAgentId, operationId!);
             let notification: SwarmRootPatch = {};
             if (patch.context.action === "update_claim" && receipt?.taskId) {
@@ -5409,7 +5489,7 @@ export class SwarmRuntimeService {
       // Only older hosts without the workspace SDK still need six-label dispatches.
       !!(member.workspaceId && typeof view.paseo.workspaces?.ref?.(member.workspaceId)?.agents?.create === "function");
     const plan: LaunchPlan = {
-      preflightIds: new Map(), decisions: new Map(), policies: new Map(), disabledTools: new Map(), branches: new Map(),
+      preflightIds: new Map(), decisions: new Map(), policies: new Map(), disabledTools: new Map(), workspaces: new Map(),
       compact, evaluated: false,
     };
     const previous = this.store.getState(localServerId, rootCommanderId);
@@ -5463,12 +5543,9 @@ export class SwarmRuntimeService {
           deviceAliases: this.store.getMigratedDeviceAliases(),
           getDesktopProtectedAgentIds: launch.getDesktopProtectedAgentIds,
         });
-        if (!verified.ok) {
-          if (verified.code === "WORKSPACE_SETUP_BLOCKED") plan.setupBlocked = true;
-          return;
-        }
+        plan.workspaces.set(task.existingWorkspaceId, verified);
+        if (!verified.ok) return;
         targetCwd = verified.directory;
-        plan.branches.set(task.existingWorkspaceId, verified.branch);
       }
       if (pool) return true;
       const policy = launch && targetCwd && member.workspaceId ? {
@@ -5657,7 +5734,7 @@ export class SwarmRuntimeService {
     let restaged = false;
     const run = (lease?: WorkspaceClaimLease) => this.transact(root, signal, async current => {
       const observed = this.planOccupancy(root, key);
-      if (!matchesRun(current, input)) return fail("VERSION_CONFLICT");
+      if (!matchesRun(current, input)) return runConflict(context, current);
       if (current?.corrupted && !input.newRun && !input.resetCorrupted) return fail("SNAPSHOT_CORRUPTED");
       if (replayRunId && current?.board.runId !== replayRunId) return fail("VERSION_CONFLICT");
       const capabilities = this.options.getAgentCapabilities?.(member.agentId);
@@ -5683,7 +5760,9 @@ export class SwarmRuntimeService {
         }
         return gate;
       }
-      if (start && current?.board.returnedWorktrees?.length) return fail("INVALID_TRANSITION");
+      if (start && current?.board.returnedWorktrees?.length) {
+        return fail("INVALID_TRANSITION", "请先用 resolve 的 settle_returned_worktree 结算退回的工作树，再开启新运行。");
+      }
       if (current && !current.corrupted) {
         const loaded = await this.reconcileLocked(current, observed.view, signal);
         if (!loaded.ok) return loaded;
@@ -5697,7 +5776,7 @@ export class SwarmRuntimeService {
       }
       if (context.swarm.providers.length && !root.catalog.fresh) return fail("CATALOG_STALE");
       if (root.view.providerScopeLimited) return fail("PROVIDER_SCOPE");
-      if (input.resetCorrupted && !current?.corrupted) return fail("INVALID_TRANSITION");
+      if (input.resetCorrupted && !current?.corrupted) return fail("INVALID_TRANSITION", "当前无需重置，请省略 resetCorrupted。");
       let state = current;
       if (start) {
         // Stage the first dispatch and the lifecycle change as one durable snapshot.
@@ -5716,7 +5795,9 @@ export class SwarmRuntimeService {
       if (start && root.startPool) {
         state = { ...state, ...initialPool(state.board, context) };
       }
-      if (!state.board.poolProtocol && usesPoolFields(input)) return fail("INVALID_TRANSITION");
+      if (!state.board.poolProtocol && usesPoolFields(input)) {
+        return fail("INVALID_TRANSITION", "旧版运行请省略 pool、expectedVersion、claimMode 和 priority。需要工人池时请先结束旧运行。");
+      }
       const base = state;
       if (context.scanSeq < this.evictedCloseSeq && !await this.verifyScanAgents(paseo, context, signal)) {
         return STALE_SCAN;
@@ -5728,11 +5809,8 @@ export class SwarmRuntimeService {
       // A Lead's native tool capabilities may have changed during reconciliation.
       const actor = resolveActor(context, base, this.options.getAgentCapabilities?.(member.agentId));
       if (!actor.bound || (!commander && !actor.leadTaskId)) return fail("FORBIDDEN_ROLE");
-      if (launch.setupBlocked) {
-        return { ...fail("WORKSPACE_SETUP_BLOCKED"), hint: workspaceDispatchHint("WORKSPACE_SETUP_BLOCKED") };
-      }
       if (base.board.poolProtocol) {
-        const staged = stagePoolPlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch.branches);
+        const staged = stagePoolPlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch.workspaces);
         if (!staged.ok) return staged;
         const shouldCommit = () => currentRoot() &&
           computeSwarmPoolPolicyGeneration(this.options.getSettings().swarmMode) === staged.patch.poolPolicyGeneration;
@@ -5766,7 +5844,7 @@ export class SwarmRuntimeService {
         const staged = stagePlan(observed, base, actor, input, Math.max(this.now(), base.updatedAtMs), launch, !start);
         if (!staged.ok) return staged;
         if (start && current && !current.corrupted && current.board.status !== "completed" &&
-            current.board.tasks.some(activeTask)) return fail("INVALID_TRANSITION");
+            current.board.tasks.some(activeTask)) return fail("INVALID_TRANSITION", "请先结清活跃任务，再用 newRun 开启新运行。");
         const ids = new Set([...staged.tickets.keys(), ...staged.result.dispatches.map(item => item.dispatchId)]);
         const issuing = staged.reservations.filter(ticket => ids.has(ticket.dispatchId));
         const outcome: TicketCommitOutcome = {};
@@ -5806,7 +5884,7 @@ export class SwarmRuntimeService {
       (input.fanout?.writePaths?.length && input.fanout.isolation !== "worktree");
     const workspaceId = member.workspaceId ?? context.root.workspaceId;
     if (writes && !workspaceId) return fail("CLAIM_INDEX_UNAVAILABLE");
-    const targets = [...launch.branches.keys()];
+    const targets = [...launch.workspaces.values()].flatMap(check => check.ok ? [check.workspaceId] : []);
     if (writes) targets.push(workspaceId!);
     let saved = await this.withClaimLocks(paseo, localServerId, rootCommanderId, targets, run);
     if (restage) {
@@ -5919,21 +5997,29 @@ export class SwarmRuntimeService {
     const prior = findSwarmOperation(state.board, rootCommanderId, operationId);
     if (prior && prior.fingerprint !== fingerprint) return fail("OPERATION_ID_CONFLICT");
     if (prior && (reset || state.board.status === "completed")) return boardResult(state.board, true);
-    if (!prior && input.expectedVersion !== state.board.revision) return fail("VERSION_CONFLICT");
+    if (!prior && input.expectedVersion !== state.board.revision) {
+      return swarmVersionConflict("boardRevision", state.board.revision, state.board.status);
+    }
     const receipt = { operationId, fingerprint };
     if (!reset && !prior && state.board.status === "completed") return fail("RUN_DRAINING");
-    if (!reset && hasUnsettledParentAlerts(state)) return fail("INVALID_TRANSITION");
+    if (!reset && hasUnsettledParentAlerts(state)) {
+      return fail("INVALID_TRANSITION", "请先用 events 核对并处理未结告警，再执行 complete_run。");
+    }
     const save = () => reset
       ? this.store.resetCorruptedRoot(serverId, rootCommanderId, root.configGeneration, receipt, shouldCommit)
       : this.store.completeRun(serverId, rootCommanderId, prior ? undefined : receipt, shouldCommit);
     const committed = lease ? await lease.commit({
       serverId, rootCommanderId, board: { status: "completed", tasks: [] },
     }, save) : await save();
+    if (!committed.ok && committed.code === "INVALID_TRANSITION") {
+      return fail("INVALID_TRANSITION", reset ? "仅快照损坏时可重置，请先 read 核对运行。"
+        : "请先结清活跃任务和退回的工作树，等待派发与通知处理完成，再执行 complete_run。");
+    }
     return committed.ok ? boardResult(committed.state.board, !!prior) : committed;
   }
 
   async executeBoardAction(paseo: HostPaseoApi, caller: SwarmCaller, rawInput: unknown, signal?: AbortSignal) {
-    const parsed = swarmBoardInputSchema.safeParse(rawInput);
+    const parsed = swarmBoardInputSchema.safeParse(rawInput, { reportInput: true });
     if (!parsed.success) return inputFailure(parsed.error.issues);
     return this.trackScan(swarmServerId(paseo, caller.id), caller.id, tracking =>
       this.boardAction(paseo, caller, parsed.data, tracking, signal));
@@ -6057,7 +6143,10 @@ export class SwarmRuntimeService {
     const key = rootKey(localServerId, rootCommanderId);
     const operationId = input.operationId!;
     const prepared = await this.transact(root, signal, state => {
-      if (!state?.workerPool || state.corrupted || !matchesRun(state, input)) return fail("VERSION_CONFLICT");
+      if (!matchesRun(state, input)) return runConflict(observedBoardRoot(root).context, state);
+      if (!state?.workerPool || state.corrupted) {
+        return { ...fail("VERSION_CONFLICT", "请先 read 核实工人池和当前绑定。旧版运行请按 taskId 认领或更新。"), retry: "read" as const };
+      }
       const observed = observedBoardRoot(root).context;
       const actor = resolveActor(observed, state);
       const binding = resolveSwarmWorkerBinding(state, actor.agentId, observed.agentsById, observed.swarm.maxDepth);
@@ -6065,14 +6154,15 @@ export class SwarmRuntimeService {
       const { worker, workerEpoch } = binding;
       const prior = findSwarmOperation(state.board, actor.agentId, operationId);
       if (input.action === "claim_next") {
-        if (!prior && worker.workerVersion !== input.expectedVersion) return fail("VERSION_CONFLICT");
+        if (!prior && worker.workerVersion !== input.expectedVersion) {
+          return swarmVersionConflict("workerVersion", worker.workerVersion, worker.state);
+        }
       } else {
         const task = state.board.tasks.find(item => item.taskId === input.taskId);
         if (!task || (binding.claim && binding.claim.claimId === input.claimId ? task.taskId !== binding.claim.taskId :
             !task.participations?.some(item => item.claimId === input.claimId && item.agentId === actor.agentId))) {
           return fail("CLAIM_NOT_FOUND");
         }
-        if (input.waitingOn?.length || input.blocker) return fail("INVALID_INPUT");
       }
       return { ok: true as const, actor, worker, workerEpoch };
     }, input);
@@ -6140,7 +6230,7 @@ export class SwarmRuntimeService {
     const shouldCommit = () => !this.validateRoot(root, signal, false, input) && !this.closedSince(context) &&
       (root.view.context === context || !this.closedSince(root.view.context));
     const run = (lease?: WorkspaceClaimLease) => this.transact(root, signal, async state => {
-      if (!matchesRun(state, input)) return fail("VERSION_CONFLICT");
+      if (!matchesRun(state, input)) return runConflict(observedBoardRoot(root).context, state);
       const integration = action === "resolve" && (resolution === "set_integration_status" ||
         resolution === "drop_task" || resolution === "settle_returned_worktree" ||
         (!resolution && !input.contractKey && !!input.integrationStatus));
@@ -6176,7 +6266,7 @@ export class SwarmRuntimeService {
         // dropping/reassigning the task proves a remote call has settled.
         if ((action === "send_back" || resolution === "reassign_task" || resolution === "drop_task") &&
             state.dispatchJobs?.some(job => job.taskId === input.taskId && holdsSwarmDispatchSlot(job))) {
-          return fail("INVALID_TRANSITION");
+          return fail("INVALID_TRANSITION", "请等待派发结束，核对当前负责人和 attempt 后再操作。");
         }
         const reservations = "reservations" in result && Array.isArray(result.reservations) ? result.reservations : state.reservations;
         const save = () => this.store.saveState(state, {
@@ -6225,7 +6315,7 @@ export class SwarmRuntimeService {
           previous.board.revision === input.expectedVersion && hasUnsettledParentAlerts(previous)) {
         if (previous.board.returnedWorktrees?.length || previous.board.tasks.some(task =>
           task.status === "claimed" || task.status === "in_progress" || task.status === "blocked")) {
-          return fail("INVALID_TRANSITION");
+          return fail("INVALID_TRANSITION", "请先结清活跃任务和退回的工作树，再执行 complete_run。");
         }
         // Persist the caller receipt on the draining edge. A retry after a crash
         // may then settle the same IDs using the original expectedVersion.

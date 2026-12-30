@@ -7,11 +7,12 @@ import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL, PLUGIN_ID, type TeamSettingsValues } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
-import type { SwarmClaim } from "../../shared/swarm-board.ts";
+import { SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
 import { digest, SWARM_WORKSPACE_RECEIPT_KEY } from "../swarm-dispatch-recovery.ts";
-import { agentMessageItem, capabilities } from "./test-helpers.ts";
+import { agentMessageItem, capabilities, notifications } from "./test-helpers.ts";
+import { createSwarmBoardTool, createSwarmPlanTool } from "../swarm-tools.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
 
@@ -238,14 +239,17 @@ test("blocked workspace reuse reports the required user approval before adding a
 
 test("a pre-creation refusal retires a resident seat, alerts the Root and permits an explicit retry", async t => {
   const f = await worktreeFixture(t);
-  const rejected = t.mock.fn(async (input: Parameters<HostPaseoApi["workspaces"]["create"]>[0]) => {
+  const attempts = t.mock.fn(async (input: Parameters<HostPaseoApi["workspaces"]["create"]>[0]) => {
+    assert.equal(input.source.kind, "worktree");
+    if (input.source.refName === "refs/heads/main") return f.create(input);
+    assert.equal(input.source.refName, "refs/heads/missing");
     const error = "Base branch not found: refs/heads/missing";
     input.onEvent?.({ kind: "workspace", idempotencyKey: input.idempotencyKey!, revision: 1,
       phase: "failed", workspaceId: "wks_reserved", agentId: null, failedStage: "workspace",
       error, errorCode: "unknown", outcomeUnknown: true });
     throw new Error(error);
   });
-  f.paseo.workspaces.create = rejected;
+  f.paseo.workspaces.create = attempts;
   await f.plan({ operationId: "start", pool: pool(1), tasks: [
     { ...task("review"), isolation: "worktree", baseBranch: "missing" },
   ] });
@@ -258,10 +262,14 @@ test("a pre-creation refusal retires a resident seat, alerts the Root and permit
   });
   assert.match(state.parentAlerts![0].frozenText!, /基准分支不存在.*baseBranch/);
   await f.runtime["scheduler"](f.paseo, scope.serverId).schedule(rootKey);
-  assert.equal(rejected.mock.callCount(), 1);
-  f.paseo.workspaces.create = f.create;
-  success(await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, action: "scale_pool", operationId: "retry",
-    expectedVersion: f.state().workerPool!.poolVersion, pool: pool(1) }));
+  assert.equal(attempts.mock.callCount(), 1);
+  success(await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, action: "cancel_task", operationId: "cancel",
+    taskId: "review", expectedVersion: f.state().board.tasks[0].version }));
+  await f.plan({ operationId: "retry", pool: pool(1), tasks: [
+    { ...task("review-main"), isolation: "worktree", baseBranch: "main" },
+  ] });
+  assert.equal(attempts.mock.callCount(), 2);
+  assert.partialDeepStrictEqual(attempts.mock.calls[1].arguments[0].source, { refName: "refs/heads/main" });
   assert.equal(f.state().workerDispatchJobs?.at(-1)?.phase, "queued");
   assert.equal(f.create.mock.callCount(), 1);
 });
@@ -606,6 +614,119 @@ for (const failure of ["throws", "never settles"]) {
     assert.ok(f.setTitle.mock.callCount() > 0);
   });
 }
+
+for (const poolEnabled of [false, true]) {
+  for (const [cause, retry, reason, guidance] of [
+    ["busy", "read", "WORKSPACE_BUSY", /还有成员在工作.*空闲后再提交.*去掉 existingWorkspaceId.*空闲的成员接手/],
+    ["archived", "no", "WORKSPACE_UNAVAILABLE", /已归档.*换用/],
+    ["missing", "no", "WORKSPACE_UNAVAILABLE", /不存在.*existingWorkspaceId/],
+    ["parent", "no", "PARENT_MISMATCH", /不属于当前指挥.*选择/],
+    ["branch", "no", "BRANCH_MISMATCH", /分支.*不符.*branchName.*baseBranch/],
+    ["timeout", "same", "WORKSPACE_UNAVAILABLE", /暂时无法核对.*原样重试.*operationId/],
+  ] as const) {
+    test("plan identifies the rejected workspace in a batch: " + cause + ", pool=" + poolEnabled, async t => {
+      const f = await fixture(t);
+      f.settings.swarmMode.poolEnabled = poolEnabled;
+      const tree = join(f.root.cwd, "tree");
+      const workspace = { id: "ws-review", workspaceDirectory: tree, workspaceKind: "worktree", projectId: "project",
+        parentWorkspaceId: cause === "parent" ? "other" : scope.workspaceId, branch: "topic", metadata: {},
+        archived: cause === "archived" };
+      if (cause !== "missing") f.workspaces.set(workspace.id, workspace);
+      if (cause === "busy") {
+        execFileSync("git", ["init", "-q", "-b", "main", f.root.cwd]);
+        execFileSync("git", ["worktree", "add", "--orphan", "-b", "topic", tree], { cwd: f.root.cwd, stdio: "pipe" });
+        f.rows.set("writer", { ...f.root, id: "writer", cwd: tree, workspaceId: workspace.id, status: "running" });
+      }
+      if (cause === "timeout") {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        const ref = f.paseo.workspaces.ref.bind(f.paseo.workspaces);
+        t.mock.method(f.paseo.workspaces, "ref", (id: string) => {
+          const handle = ref(id);
+          if (id === workspace.id) handle.refresh = () => {
+            queueMicrotask(() => t.mock.timers.tick(3000));
+            return new Promise<never>(() => {});
+          };
+          return handle;
+        });
+      }
+      const agent = { ...f.root, parentAgentId: null, title: null, background: false, metadata: {} };
+      const result = await createSwarmPlanTool(f.runtime).execute({
+        operationId: "batch", ...(poolEnabled && { pool: [] }), tasks: [
+          task("first"), { ...task("review-docs"), isolation: "worktree", existingWorkspaceId: workspace.id,
+            branchName: cause === "branch" ? "unexpected" : "topic" },
+        ],
+      }, { agent, paseo: f.paseo, notifications, signal: new AbortController().signal });
+      assert.ok(result.isError && result.text);
+      const error = SwarmFailureSchema.parse(result.structuredContent);
+      assert.deepEqual(JSON.parse(result.text.split("\n\n")[1]), error);
+      assert.partialDeepStrictEqual(error, { ok: false, code: "INVALID_WORKSPACE", retry });
+      assert.equal(error.issues?.[0].field, "tasks.1.existingWorkspaceId");
+      assert.ok(error.issues[0].reason.startsWith(reason));
+      assert.ok(error.hint);
+      assert.match(error.hint, /review-docs.*ws-review/);
+      assert.match(error.hint, guidance);
+      assert.equal(f.state()?.board.tasks.length ?? 0, 0);
+    });
+  }
+}
+
+test("pool tool errors identify each public CAS source without disclosing another worker's state", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", tasks: [task("one"), task("two")], pool: pool(1) });
+  const tool = createSwarmBoardTool(f.runtime);
+  const context = { paseo: f.paseo, notifications, signal: new AbortController().signal };
+  const root = { ...f.root, parentAgentId: null, title: null, background: false, metadata: {} };
+  const worker = { ...f.agent(), parentAgentId: root.id, title: null, background: false, metadata: {} };
+  async function error(input: unknown) {
+    const result = await tool.execute(input, { ...context, agent: worker });
+    assert.ok(result.text);
+    assert.ok(result.isError, result.text);
+    assert.deepEqual(JSON.parse(result.text.split("\n\n")[1]), result.structuredContent);
+    return result.structuredContent;
+  }
+  const stale = { operationId: "stale", expectedVersion: 999 };
+  const planError = await createSwarmPlanTool(f.runtime).execute({ ...stale, pool: pool(2) }, { ...context, agent: root });
+  assert.partialDeepStrictEqual(planError.structuredContent, { code: "VERSION_CONFLICT", retry: "read",
+    expected: { name: "poolVersion", current: f.state().workerPool!.poolVersion }, currentStatus: "active" });
+  assert.partialDeepStrictEqual(await error({ ...stale, action: "claim_next" }), {
+    code: "VERSION_CONFLICT", retry: "read", expected: { name: "workerVersion", current: f.worker().workerVersion },
+    currentStatus: f.worker().state,
+  });
+  const claim = await f.pull();
+  const { taskId, claimId } = claim;
+  const version = f.state().board.tasks[0].version;
+  assert.notEqual(claim.version, version);
+  const busy = await error({ ...stale, action: "claim_next", expectedVersion: f.worker().workerVersion });
+  assert.partialDeepStrictEqual(busy, { code: "WORKER_BUSY", retry: "read" });
+  assert.match(JSON.stringify(busy), /claimId/);
+  for (const command of [
+    { action: "update", status: "in_progress" }, { action: "update", status: "done", next: true, evidence: "ok" },
+    { action: "post_tasks", tasks: [{ roleId, title: "test", goal: "verify" }] },
+    { action: "propose_tasks", tasks: [{ roleId, title: "test", goal: "verify" }] },
+  ]) {
+    assert.partialDeepStrictEqual(await error({ ...command, ...stale, taskId, claimId }), {
+      code: "VERSION_CONFLICT", retry: "read", expected: { name: "claimVersion", current: claim.version },
+      currentStatus: claim.status,
+    });
+  }
+  const post = { ...stale, action: "post", messageKind: "finding", body: "test" };
+  assert.partialDeepStrictEqual(await error(post), { code: "VERSION_CONFLICT", retry: "read",
+    expected: { name: "taskVersion", current: version }, currentStatus: f.state().board.tasks[0].status });
+  const hidden = await error({ ...post, taskId: "two" });
+  assert.deepEqual(hidden, await error({ ...post, taskId: "absent" }));
+  assert.doesNotMatch(JSON.stringify(hidden), /expected|currentStatus|latestTask/);
+  const update = { ...stale, action: "update", status: "in_progress", claimId: "other" };
+  assert.deepEqual(await error({ ...update, taskId: "two" }), await error({ ...update, taskId: "absent" }));
+  const mention = { ...post, expectedVersion: undefined, messageKind: "mention", toTaskId: "two" };
+  const unavailable = await error(mention);
+  assert.partialDeepStrictEqual(unavailable, { code: "INVALID_TARGET", retry: "read" });
+  assert.match(JSON.stringify(unavailable), /finding.*指挥/);
+  assert.deepEqual(unavailable, await error({ ...mention, toTaskId: "absent" }));
+  await f.done(claim);
+  const ended = await tool.execute({ ...mention, toTaskId: taskId }, { ...context, agent: root });
+  assert.partialDeepStrictEqual(ended.structuredContent, { code: "INVALID_TARGET", retry: "read" });
+  assert.match(JSON.stringify(ended.structuredContent), /finding/);
+});
 
 test("done+next renames after commit once, even when the title writer throws and the request is replayed", async t => {
   const calls: unknown[] = [];

@@ -56,8 +56,16 @@ export type SwarmContractStatus = z.infer<typeof SwarmContractStatusSchema>;
 export type SwarmBoardErrorCode = z.infer<typeof SwarmBoardErrorCodeSchema>;
 
 export const SwarmHintSchema = z.string().min(1).max(240).refine(value => sanitizeSwarmHint(value) === value);
+const SwarmExpectedVersionSchema = z.strictObject({
+  name: z.enum(["claimVersion", "taskVersion", "workerVersion", "boardRevision", "contractVersion", "poolVersion"]),
+  current: z.int().nonnegative(),
+});
 export const SwarmFailureSchema = z.strictObject({
   ok: z.literal(false), code: z.string().min(1).max(80).regex(/^[A-Z][A-Z_0-9]*$/), hint: SwarmHintSchema.optional(),
+  retry: z.enum(["same", "read", "no"]).optional(),
+  issues: z.array(z.strictObject({ field: SwarmHintSchema, reason: SwarmHintSchema })).min(1).max(3).optional(),
+  expected: SwarmExpectedVersionSchema.optional(), currentStatus: SwarmHintSchema.optional(),
+  runId: SwarmHintSchema.optional(), generation: z.int().nonnegative().optional(),
 });
 export type SwarmFailure = z.infer<typeof SwarmFailureSchema>;
 
@@ -522,11 +530,9 @@ export type SwarmBoard = SwarmBoardSnapshot;
 function taskSummary({ taskId, ownerAgentId, status, version, attempt }: SwarmTask) {
   return { taskId, ownerAgentId, status, version, attempt };
 }
-export interface SwarmBoardError {
-  ok: false;
+export interface SwarmBoardError extends SwarmFailure {
   code: SwarmBoardErrorCode;
   latestTask?: ReturnType<typeof taskSummary>;
-  hint?: string;
   conflicts?: SwarmFileConflict[];
   dependentTaskIds?: string[];
 }
@@ -535,18 +541,51 @@ export type SwarmBoardWriteResult =
   | { ok: true; board: SwarmBoard; receipt: SwarmOperationReceipt; replayed: boolean; revokedClaimIds?: string[] }
   | SwarmBoardError;
 
-function failure(code: SwarmBoardErrorCode, task?: SwarmTask): SwarmBoardError {
-  return task ? { ok: false, code, latestTask: taskSummary(task) } : { ok: false, code };
+function failure(code: SwarmBoardErrorCode, hint?: string): SwarmBoardError {
+  return hint ? { ok: false, code, hint } : { ok: false, code };
+}
+
+export function swarmVersionConflict(
+  name: z.infer<typeof SwarmExpectedVersionSchema>["name"], current: number, currentStatus: string,
+): SwarmBoardError {
+  return { ok: false, code: "VERSION_CONFLICT", expected: { name, current }, currentStatus, retry: "read" };
+}
+
+export function swarmTaskConflict(task: SwarmTask): SwarmBoardError {
+  return { ...swarmVersionConflict("taskVersion", task.version, task.status), latestTask: taskSummary(task) };
+}
+
+// Only schema-defined paths and diagnostics are public. In particular, Zod's
+// unrecognized_keys message can contain arbitrary user-supplied strings.
+export function swarmInputIssues(issues: readonly z.core.$ZodIssue[]) {
+  return issues.slice(0, 3).map(issue => {
+    const field = sanitizeSwarmHint(issue.path.join(".")) || "input";
+    let reason = "请按字段要求填写有效值。";
+    switch (issue.code) {
+      case "too_big": {
+        const value = issue.input;
+        const size = typeof value === "string" || Array.isArray(value) ? value.length : undefined;
+        reason = `上限为 ${issue.maximum}` + (size === undefined ? "。" : `，实际长度为 ${size}，请缩短。`);
+        break;
+      }
+      case "too_small": reason = `最小值或最小长度为 ${issue.minimum}。`; break;
+      case "invalid_type": reason = `请填写 ${issue.expected} 类型的值。`; break;
+      case "invalid_format": reason = "请检查字段格式，标识符须去掉空格和控制字符。"; break;
+      case "invalid_value": reason = `请选用以下值之一：${issue.values.join("、")}。`; break;
+      case "unrecognized_keys": reason = "请移除工具定义之外的字段。"; break;
+      case "custom": reason = issue.message === "Invalid input" ? reason : issue.message; break;
+    }
+    return { field, reason: sanitizeSwarmHint(reason) ?? "请检查字段格式。" };
+  });
 }
 
 function invalid(error: z.ZodError, fallback: SwarmBoardErrorCode = "INVALID_TRANSITION") {
   if (error.issues.some(issue => issue.message === "SENSITIVE_CONTENT_REJECTED")) {
     return failure("SENSITIVE_CONTENT_REJECTED");
   }
-  if (fallback !== "INVALID_SNAPSHOT" && error.issues.some(issue => issue.code === "too_big")) {
-    return failure("PAYLOAD_TOO_LARGE");
-  }
-  return failure(fallback);
+  if (fallback === "INVALID_SNAPSHOT") return failure(fallback);
+  const code = error.issues.some(issue => issue.code === "too_big") ? "PAYLOAD_TOO_LARGE" : fallback;
+  return { ...failure(code), issues: swarmInputIssues(error.issues) };
 }
 
 // All external inputs pass through Zod first. Freeze only the new, structurally shared branches.
@@ -667,7 +706,7 @@ function write<T extends WriteInput & WriteContext>(
   board: SwarmBoard, action: string, schema: z.ZodType<T>, input: unknown,
   apply: (data: T, revision: number, digest: string) => Change | SwarmBoardError,
 ): SwarmBoardWriteResult {
-  const parsed = schema.safeParse(input);
+  const parsed = schema.safeParse(input, { reportInput: true });
   if (!parsed.success) return invalid(parsed.error);
   const { actor, operationId, nowMs, plan, reassignTaskIds, replanTaskIds, confirmedOwnerExited, ...payload } = parsed.data;
   if (!authorized(board, actor)) return failure("UNAUTHORIZED");
@@ -748,7 +787,7 @@ export function setSwarmBrief(board: SwarmBoard, input: z.input<typeof setBriefI
   return write(board, "set_brief", setBriefInput, input, data => {
     if (data.actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
     if (board.status !== "active") return failure("RUN_DRAINING");
-    if (board.revision !== data.expectedVersion) return failure("VERSION_CONFLICT");
+    if (board.revision !== data.expectedVersion) return swarmVersionConflict("boardRevision", board.revision, board.status);
     if (board.tasks.length || board.brief?.status === "confirmed") return failure("BRIEF_FROZEN");
     const required = board.briefMode === "required" || board.brief?.status === "pending";
     if (required && data.briefApproval === "auto") return failure("BRIEF_CONFIRMATION_REQUIRED");
@@ -941,8 +980,9 @@ export function claimSwarmTask(board: SwarmBoard, input: z.input<typeof claimInp
     const task = board.tasks.find(item => item.taskId === taskId);
     if (!task) return failure("TASK_NOT_FOUND");
     if (actor.agentId === board.rootCommanderId) return failure("UNAUTHORIZED");
-    if (task.version !== expectedVersion) return failure("VERSION_CONFLICT", task);
-    if (task.claimMode || task.status !== "pending") return failure("INVALID_TRANSITION");
+    if (task.version !== expectedVersion) return swarmTaskConflict(task);
+    if (task.claimMode) return failure("INVALID_TRANSITION", "工人池请用 claim_next，expectedVersion 填 workerVersion。");
+    if (task.status !== "pending") return failure("INVALID_TRANSITION", "仅 pending 可认领。已认领时用 update 更新进度。");
     if (task.roleId !== actor.roleId) return failure("ROLE_MISMATCH");
     if (task.returnedBy === actor.agentId) return failure("RETURNED_OWNER_EXCLUDED");
     if (!ready(board, task)) return failure("UNMET_DEPENDENCY");
@@ -972,7 +1012,7 @@ function changeFiles(
       || !id.safeParse(workspaceId).success || !isSafeSwarmPublicText(workspaceId)
       || (task.workspaceId && task.workspaceId !== workspaceId)
       || (context.taskWorkspaces?.has(taskId) && context.taskWorkspaces.get(taskId) !== workspaceId)) return failure("UNAUTHORIZED");
-    if (attempt !== task.attempt || task.version !== expectedVersion) return failure("VERSION_CONFLICT", task);
+    if (attempt !== task.attempt || task.version !== expectedVersion) return swarmTaskConflict(task);
     const claims = board.fileClaims ?? [];
     const owned = claims.filter(item => item.taskId === taskId && item.ownerAgentId === actor.agentId);
     if (owned.some(item => item.workspaceId !== workspaceId)) return failure("UNAUTHORIZED");
@@ -1028,7 +1068,7 @@ export type SwarmClaimReplayCache = readonly {
 export function claimSwarmFilesWithReplay(
   board: SwarmBoard, input: SwarmFileOperation, context: SwarmClaimContext, cache: SwarmClaimReplayCache = [],
 ): { result: SwarmBoardWriteResult; cache: SwarmClaimReplayCache; replayed: boolean } {
-  const parsed = fileInput.safeParse(input);
+  const parsed = fileInput.safeParse(input, { reportInput: true });
   if (!parsed.success) return { result: invalid(parsed.error), cache, replayed: false };
   const { actor, operationId, nowMs, ...payload } = parsed.data;
   if (!authorized(board, actor)) return { result: failure("UNAUTHORIZED"), cache, replayed: false };
@@ -1064,12 +1104,12 @@ export function updateSwarmTask(board: SwarmBoard, input: z.input<typeof updateI
     const { actor, taskId, expectedVersion, status, progressNote, evidence, blocker, waitingOn, nowMs } = data;
     const task = board.tasks.find(item => item.taskId === taskId);
     if (!task) return failure("TASK_NOT_FOUND");
-    if (task.claimMode) return failure("INVALID_TRANSITION");
+    if (task.claimMode) return failure("INVALID_TRANSITION", "请带上当前 claimId，expectedVersion 填 claimVersion。");
     if (actor.agentId === board.rootCommanderId) {
       if (data.confirmedOwnerExited !== true) return failure("UNAUTHORIZED");
       if (board.status !== "draining" || !live(task) || status !== "failed") return failure("INVALID_TRANSITION");
       if (task.version !== expectedVersion || (data.attempt !== undefined && data.attempt !== task.attempt)) {
-        return failure("VERSION_CONFLICT", task);
+        return swarmTaskConflict(task);
       }
       // Keep the last owner for reconciliation, but release the task for run completion.
       return replaceTask(board, {
@@ -1096,21 +1136,26 @@ export function updateSwarmTask(board: SwarmBoard, input: z.input<typeof updateI
       return replaceTask(board, { ...task, lateProposals: [...task.lateProposals, proposal] }, true);
     }
     if (actor.agentId !== task.ownerAgentId) return failure("UNAUTHORIZED");
-    if (task.version !== expectedVersion || attempt !== task.attempt) return failure("VERSION_CONFLICT", task);
+    if (task.version !== expectedVersion || attempt !== task.attempt) return swarmTaskConflict(task);
     if (board.status === "draining") {
       if (!terminal || !live(task) || !evidence) return failure("RUN_DRAINING");
     } else if (!transitions[task.status].includes(status)) {
-      return failure("INVALID_TRANSITION");
+      const allowed = transitions[task.status].join("、");
+      return failure("INVALID_TRANSITION", allowed ? `当前状态为 ${task.status}，请先更新到 ${allowed}。` : "任务已结束，请停止更新。");
     }
     if ((status === "done" && !evidence) || (status === "blocked" && !blocker && !waitingOn?.length)) {
-      return failure("INVALID_TRANSITION");
+      const issue = status === "done" ? { field: "evidence", reason: "done 需要 evidence，请填写完成事项和验证结果。" }
+        : { field: "blocker", reason: "blocked 需要填写 blocker 或 waitingOn。" };
+      return { ...failure("INVALID_TRANSITION", issue.reason), issues: [issue] };
     }
     // The current owner and attempt were verified above. Losing spawn permission
     // cannot discharge responsibility for Helpers already assigned to this task.
     if (board.status === "active" && status === "done" && hasUnsettledHelpers(board, task)) {
       return failure("ACTIVE_HELPERS");
     }
-    if (status === task.status && !progressNote && !evidence && !waitingOn) return failure("INVALID_TRANSITION");
+    if (status === task.status && !progressNote && !evidence && !waitingOn) {
+      return failure("INVALID_TRANSITION", "重复报告进度时请提供 summary、evidence 或 waitingOn。");
+    }
     return replaceTask(board, {
       ...task, status, version: task.version + 1, updatedAtMs: nowMs, lastProgressAtMs: nowMs,
       progressNote: progressNote ?? task.progressNote, waitingOn: terminal ? [] : waitingOn ?? [],
@@ -1162,7 +1207,11 @@ export function postSwarmMessage(
       || data.toTaskIds.some(target => !board.tasks.some(task => task.taskId === target))) {
       return failure("TASK_NOT_FOUND");
     }
-    if (kind !== "contract" && body.length > MAX_SWARM_MESSAGE_CHARS) return failure("PAYLOAD_TOO_LARGE");
+    if (kind !== "contract" && body.length > MAX_SWARM_MESSAGE_CHARS) {
+      return { ...failure("PAYLOAD_TOO_LARGE"), issues: [
+        { field: "body", reason: `最多 ${MAX_SWARM_MESSAGE_CHARS} 个字符，实际 ${body.length} 个字符，请缩短内容。` },
+      ] };
+    }
     if (kind !== "contract" && breaking !== undefined) return failure("INVALID_TRANSITION");
     if (toTaskId && (data.toTaskIds.length || data.toRoleIds.length || kind === "contract")) {
       return failure("INVALID_TRANSITION");
@@ -1271,7 +1320,7 @@ export function sendBackSwarmTask(
     if (!mayManage(board, actor, task) || (actor.agentId !== board.rootCommanderId && task.parentTaskId !== actor.leadTaskId)) {
       return failure("UNAUTHORIZED");
     }
-    if (task.version !== data.expectedVersion || task.attempt !== data.attempt) return failure("VERSION_CONFLICT", task);
+    if (task.version !== data.expectedVersion || task.attempt !== data.attempt) return swarmTaskConflict(task);
     const returnedBy = task.ownerAgentId;
     if (task.claimMode) return failure("INVALID_TRANSITION");
     const reviewedBy = actor.agentId;
@@ -1318,7 +1367,7 @@ export function settleSwarmReturnedWorktree(
 ): SwarmBoardWriteResult {
   return write(board, "settle_returned_worktree", worktreeDecision, input, data => {
     if (data.actor.agentId !== board.rootCommanderId) return failure("UNAUTHORIZED");
-    if (data.expectedVersion !== board.revision) return failure("VERSION_CONFLICT");
+    if (data.expectedVersion !== board.revision) return swarmVersionConflict("boardRevision", board.revision, board.status);
     const current = board.returnedWorktrees ?? [];
     const remaining = current.filter(tree => tree.taskId !== data.taskId || tree.attempt !== data.attempt);
     if (remaining.length === current.length) return failure("INVALID_TRANSITION");
@@ -1365,7 +1414,7 @@ function acceptContract(
 ): Change | SwarmBoardError {
   const history = board.contracts.filter(item => item.contractKey === contractKey);
   const proposal = history.find(item => item.version === version);
-  if (!proposal) return failure("CONTRACT_NOT_FOUND");
+  if (!history.length) return failure("CONTRACT_NOT_FOUND");
   // All versions and consumers must belong to this lead's subtree. A new proposal
   // carrying a local taskId cannot confer authority over an existing root contract.
   if (actor.agentId !== board.rootCommanderId) {
@@ -1376,7 +1425,11 @@ function acceptContract(
     if (outside || board.tasks.some(task => task.contractRefs.some(ref => ref.contractKey === contractKey)
       && !mayManage(board, actor, task))) return failure("UNAUTHORIZED");
   }
-  if (proposal.status !== "proposed") return failure("INVALID_TRANSITION");
+  if (!proposal) {
+    const latest = history.at(-1)!;
+    return swarmVersionConflict("contractVersion", latest.version, latest.status);
+  }
+  if (proposal.status !== "proposed") return failure("INVALID_TRANSITION", "只能接受 proposed 状态的提案，请先 read 核对契约版本。");
   const contracts = board.contracts.map((item): SwarmContract => {
     if (item.contractKey !== contractKey || item.version > version || item.status === "superseded") return item;
     if (item.version === version) {
@@ -1412,12 +1465,14 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
     if (task.claimMode && resolution.kind === "reassign_task" && !resolution.ownerExited) {
       return failure("INVALID_TRANSITION");
     }
-    if (resolution.expectedVersion !== task.version) return failure("VERSION_CONFLICT", task);
+    if (resolution.expectedVersion !== task.version) return swarmTaskConflict(task);
     const next = { ...task, version: task.version + 1, updatedAtMs: nowMs };
     if (resolution.kind === "drop_task") {
       if (actor.agentId !== board.rootCommanderId && task.parentTaskId !== actor.leadTaskId) return failure("UNAUTHORIZED");
-      if (resolution.attempt !== undefined && resolution.attempt !== task.attempt) return failure("VERSION_CONFLICT", task);
-      if (task.status !== "pending" && (!live(task) || !resolution.ownerExited)) return failure("INVALID_TRANSITION");
+      if (resolution.attempt !== undefined && resolution.attempt !== task.attempt) return swarmTaskConflict(task);
+      if (task.status !== "pending" && (!live(task) || !resolution.ownerExited)) {
+        return failure("INVALID_TRANSITION", "drop_task 仅适用于 pending 或负责人已退出的活跃任务，请先核对负责人状态。");
+      }
       if (hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
       const { awaitingRedispatch, ...current } = next;
       const dropped: SwarmTask = {
@@ -1431,7 +1486,7 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
     }
     if (resolution.kind === "reassign_task") {
       if (task.status === "done" || task.dropped || task.awaitingRedispatch || (task.ownerAgentId !== null && !resolution.ownerExited)) {
-        return failure("INVALID_TRANSITION");
+        return failure("INVALID_TRANSITION", "请核对任务是否已结束或已在等待重派，有负责人时需先确认其已退出。");
       }
       if (task.claimMode && hasUnsettledHelpers(board, task)) return failure("ACTIVE_HELPERS");
       const { claimedAtMs, awaitingRedispatch, dropped, settledClaimIds, settlementSummary, ...current } = next;
@@ -1448,11 +1503,15 @@ export function resolveSwarmItem(board: SwarmBoard, input: z.input<typeof resolv
     }
     if (resolution.kind === "set_integration_status") {
       if (task.status !== "done" || task.needsContractReview
-        || resolution.integrationStatus !== nextIntegration[task.integrationStatus]) return failure("INVALID_TRANSITION");
+        || resolution.integrationStatus !== nextIntegration[task.integrationStatus]) {
+        return failure("INVALID_TRANSITION", "完成任务和契约复核后，按 pending_review、accepted、merged 的顺序更新 integrationStatus。");
+      }
       return replaceTask(board, { ...next, integrationStatus: resolution.integrationStatus });
     }
     const blockedSeat = board.claims?.some(c => c.taskId === task.taskId && c.status === "blocked");
-    if (task.status !== "blocked" && !task.needsContractReview && !blockedSeat) return failure("INVALID_TRANSITION");
+    if (task.status !== "blocked" && !task.needsContractReview && !blockedSeat) {
+      return failure("INVALID_TRANSITION", "仅对 blocked 或等待契约复核的任务使用 unblock_task。");
+    }
     const refs = task.contractRefs.map(ref => {
       const accepted = acceptedContract(board, ref.contractKey);
       return accepted && accepted.version >= (ref.version ?? 0) ? { ...ref, version: accepted.version } : ref;

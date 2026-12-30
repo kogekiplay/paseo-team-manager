@@ -528,7 +528,9 @@ test("completion without an index rechecks claim CAS and propagates persistence 
   h.beforeRoot = () => {
     h.board = { ...h.board, claims: [{ ...h.sent[0], version: 2, status: "in_progress" }] };
   };
-  assert.deepEqual(await scheduler.doneAndClaimNext("root", input), { ok: false, code: "VERSION_CONFLICT" });
+  assert.deepEqual(await scheduler.doneAndClaimNext("root", input), {
+    ok: false, code: "VERSION_CONFLICT", retry: "read", expected: { name: "claimVersion", current: 2 }, currentStatus: "in_progress",
+  });
   h.failPersistence = true;
   const current = { ...input, claimVersion: 2 };
   assert.deepEqual(await scheduler.doneAndClaimNext("root", current), { ok: false, code: "WRITE_FAILED" });

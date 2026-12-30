@@ -250,9 +250,18 @@ function safePlanText(value: string) {
   return !detectSensitiveSwarmSecret(value) && !detectSensitiveSwarmUrlUserinfo(value);
 }
 
-function planText(max: number, schema = z.string().trim()) {
-  return schema.refine(value => value.length <= max && !!value.trim())
-    .refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
+function planText(max: number, schema = z.string().trim(), field = "") {
+  return schema.superRefine((value, ctx) => {
+    if (value.length > max) {
+      ctx.addIssue({ code: "custom", message: `${field}最多 ${max} 个字符，实际 ${value.length} 个字符，请缩短内容。` });
+    } else if (!value.trim()) {
+      ctx.addIssue({ code: "custom", message: `${field}请填写非空文本。` });
+    }
+  }).refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
+}
+
+export function swarmMessageText(field: string) {
+  return planText(SWARM_HANDOFF_MAX_CHARS, z.string().trim(), field + " ");
 }
 
 const planRole = TeamMemberSchema.shape.roleId.refine(safePlanText, "SENSITIVE_CONTENT_REJECTED");
@@ -433,7 +442,7 @@ export const SwarmPlanTaskSchema = z.strictObject({
   claimScopes: planScopes(0),
   existingWorkspaceId: exactPlanId.optional(),
   taskId: planId.optional(),
-  title: planText(SWARM_HANDOFF_MAX_CHARS),
+  title: swarmMessageText("title"),
   goal: planGoal,
   blueprintRefs: planNotes,
   decisions: planNotes,
@@ -451,7 +460,9 @@ const planFanout = z.strictObject({
   titlePrefix: planText(160),
   goalTemplate: planGoal,
   targets: z.array(planText(1024)).min(1).max(MAX_SWARM_PLAN_BATCH),
-}).refine(fanout => fanout.count === fanout.targets.length, "Target count mismatch");
+}).refine(fanout => fanout.count === fanout.targets.length, {
+  path: ["count"], message: "fanout.count 必须等于 targets 的项数。",
+});
 const briefItems = z.array(planText(300, z.string())).min(1).max(8).optional();
 
 // Keep the MCP envelope flat. Internal expansion uses slices and baseRef instead of targets and baseBranch.
@@ -471,9 +482,13 @@ export const SwarmPlanRequestSchema = z.strictObject({
   briefWritePaths: planScopes(1),
   tasks: z.array(SwarmPlanTaskSchema).min(1).max(MAX_SWARM_PLAN_BATCH).optional(),
   fanout: planFanout.optional(),
-}).refine(({ tasks, fanout, pool }) => tasks ? !fanout : !!fanout || !!pool?.length, "Choose tasks, fanout or pool")
-  .refine(({ tasks }) => !tasks || validSwarmWorkspaceTargets(tasks), "Invalid existing workspace")
-  .refine(data => !!data.brief || !(data.briefAcceptance || data.briefWritePaths || data.briefNonGoals), "Missing brief");
+}).refine(({ tasks, fanout, pool }) => tasks ? !fanout : !!fanout || !!pool?.length, {
+  path: ["tasks"], message: "tasks 与 fanout 任选一个，仅调容时请填写非空 pool。",
+}).refine(({ tasks }) => !tasks || validSwarmWorkspaceTargets(tasks), {
+  path: ["tasks"], message: "existingWorkspaceId 须唯一且无空格，并使用 worktree 隔离。",
+}).refine(data => !!data.brief || !(data.briefAcceptance || data.briefWritePaths || data.briefNonGoals), {
+  path: ["brief"], message: "提交运行说明的验收项、范围或非目标时须填写 brief。",
+});
 export type SwarmPlanRequest = z.infer<typeof SwarmPlanRequestSchema>;
 
 function requiredText(value: string, field: string): string {

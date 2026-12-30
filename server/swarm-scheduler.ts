@@ -5,7 +5,7 @@ import {
 } from "../shared/swarm-assignment.ts";
 import {
   currentSwarmSubmissions, findSwarmOperation, SwarmDispatchIdentifierSchema, swarmPoolWriteFields,
-  swarmPrerequisitesMet, writeSwarmPool,
+  swarmPrerequisitesMet, swarmVersionConflict, writeSwarmPool,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmClaim, type SwarmOperationReceipt, type SwarmTask,
 } from "../shared/swarm-board.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
@@ -265,6 +265,9 @@ function prepare(
   const prior = findSwarmOperation(board, actor.agentId, operationId);
   if (!prior && (before.workerVersion !== worker.workerVersion || before.state !== worker.state
     || before.workspaceId !== worker.workspaceId || before.parentAgentId !== worker.parentAgentId)) {
+    if (!target && !("claimId" in input) && before.workerVersion !== worker.workerVersion) {
+      return swarmVersionConflict("workerVersion", worker.workerVersion, worker.state);
+    }
     return failure("VERSION_CONFLICT");
   }
   const physical = host.workspaceIdentities.get(worker.workspaceId);

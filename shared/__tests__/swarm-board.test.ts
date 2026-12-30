@@ -867,7 +867,10 @@ test("B10 message, contract and evidence limits are inclusive with no oversized 
   assert.equal(posted.contracts[0].body, contract);
   expectCode(postSwarmMessage(board, { ...finding, body: body + "!" }), "PAYLOAD_TOO_LARGE");
   expectCode(postSwarmMessage(board, { ...proposal, body: contract + "!" }), "PAYLOAD_TOO_LARGE");
-  expectCode(updateSwarmTask(board, { ...done, evidence: body + "!" }), "PAYLOAD_TOO_LARGE");
+  const overflow = expectCode(updateSwarmTask(board, { ...done, evidence: body + "!" }), "PAYLOAD_TOO_LARGE");
+  assert.ok(overflow.issues);
+  assert.equal(overflow.issues[0].field, "evidence");
+  assert.match(overflow.issues[0].reason, /1500.*1501/);
   assert.equal(board.messages.length, 0);
   assert.equal(board.contracts.length, 0);
 });

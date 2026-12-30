@@ -89,7 +89,9 @@ test("claim CAS survives unrelated edits, rejects stale, unbound and cross-run w
   const other = take(board, b);
   const update = { ...command("progress", a.actor), claimId: claim.claimId, claimVersion: 1, status: "in_progress" } as const;
   const changed = success(updateSwarmClaim(other.board, update, a)).board;
-  assert.deepEqual(updateSwarmClaim(changed, { ...update, operationId: "stale" }, a), { ok: false, code: "VERSION_CONFLICT" });
+  assert.partialDeepStrictEqual(updateSwarmClaim(changed, { ...update, operationId: "stale" }, a), {
+    ok: false, code: "VERSION_CONFLICT", expected: { name: "claimVersion", current: 2 }, currentStatus: "in_progress",
+  });
   assert.deepEqual(updateSwarmClaim(changed, { ...update, actor: b.actor }, b), { ok: false, code: "UNAUTHORIZED" });
   assert.equal(updateSwarmClaim(board, update, { ...a, workerEpoch: 2 }).ok, false);
   assert.equal(updateSwarmClaim(changed, { ...update, status: "done", claimVersion: 2, operationId: "empty" }, a).ok, false);
@@ -113,9 +115,9 @@ test("unblocking clears claim waits atomically and allows the reverse wait to se
   assert.equal(unblocked.tasks[0].status, "in_progress");
   assert.deepEqual(unblocked.tasks[0].waitingOn, []);
   assert.deepEqual(unblocked.claims, [{ ...blocked.claims![0], version: 3, status: "in_progress", waitingOn: [] }, second.claim]);
-  assert.deepEqual(updateSwarmClaim(unblocked, {
+  assert.partialDeepStrictEqual(updateSwarmClaim(unblocked, {
     ...command("stale", a.actor), claimId: first.claim.claimId, claimVersion: 2, status: "done", evidence: "old",
-  }, a), { ok: false, code: "VERSION_CONFLICT" });
+  }, a), { ok: false, code: "VERSION_CONFLICT", expected: { name: "claimVersion", current: 3 }, currentStatus: "in_progress" });
   const waiting = success(updateSwarmClaim(unblocked, reverse, b)).board;
   assert.deepEqual(submit(submit(waiting, a), b).tasks.map(t => t.status), ["done", "done"]);
 });
@@ -210,7 +212,9 @@ test("the claim cap survives a second pull and resets on context rotation", () =
   const first = take(queue([task("one"), task("two")]), a);
   const completed = restart(submit(first.board, a));
   const request = command("pull", a.actor);
-  assert.deepEqual(claimSwarmPoolTask(completed, request, context), { ok: false, code: "CLAIM_LIMIT_EXCEEDED" });
+  assert.deepEqual(claimSwarmPoolTask(completed, request, context), {
+    ok: false, code: "CLAIM_LIMIT_EXCEEDED", hint: "当前工人已达连续认领上限，请等待调度器轮换工人。",
+  });
   const fresh = success(claimSwarmPoolTask(completed, request, { ...context, workerEpoch: 2 }));
   assert.equal(fresh.claim?.taskId, "two");
 });
@@ -322,7 +326,9 @@ test("review needs explicit unique valid results and local task CAS", () => {
     settledClaimIds: [first.claim.claimId, second.claim.claimId], settlementSummary: "both verified",
   };
   assert.equal(settleSwarmTask(pending, { ...input, actor: a.actor }).ok, false);
-  assert.deepEqual(settleSwarmTask(pending, { ...input, taskVersion: 1 }), { ok: false, code: "VERSION_CONFLICT" });
+  assert.partialDeepStrictEqual(settleSwarmTask(pending, { ...input, taskVersion: 1 }), {
+    ok: false, code: "VERSION_CONFLICT", expected: { name: "taskVersion", current: input.taskVersion }, currentStatus: "blocked",
+  });
   for (const ids of [[first.claim.claimId], [first.claim.claimId, first.claim.claimId], [first.claim.claimId, "missing"]]) {
     assert.equal(settleSwarmTask(pending, { ...input, settledClaimIds: ids }).ok, false);
   }

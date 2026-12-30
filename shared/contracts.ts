@@ -24,7 +24,7 @@ import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 import {
   detectSensitiveSwarmUrlUserinfo, isSafeSwarmPublicId, isSafeSwarmPublicText, redactSwarmReadableText,
   sanitizeSwarmReadableSummary, SwarmCollaborativeSlotInputSchema, SwarmPlanRequestSchema, SwarmPlanTaskSchema,
-  SwarmPoolTargetSchema, swarmUtf8ByteLength, validSwarmWorkspaceTargets,
+  SwarmPoolTargetSchema, swarmMessageText, swarmUtf8ByteLength, validSwarmWorkspaceTargets,
 } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
 import { MAX_SWARM_CLAIM_PATHS, SwarmClaimPathSchema, SwarmClaimPathsInputSchema, SwarmFileConflictSchema } from "./swarm-claims.ts";
@@ -285,8 +285,9 @@ export const swarmBoardV022InputSchema = z.strictObject({
   attempt: z.int().positive().optional(), status: SwarmTaskStatusSchema.optional(),
   waitingOn: z.array(boardId).max(64).optional(),
   integrationStatus: SwarmIntegrationStatusSchema.exclude(["none"]).optional(),
-  summary: planTask.title.optional(), evidence: planTask.title.optional(), blocker: planTask.title.optional(),
-  messageKind: SwarmMessageKindSchema.optional(), body: planTask.title.optional(),
+  summary: swarmMessageText("summary").optional(), evidence: swarmMessageText("evidence").optional(),
+  blocker: swarmMessageText("blocker").optional(), body: swarmMessageText("body").optional(),
+  messageKind: SwarmMessageKindSchema.optional(),
   toAgentId: boardId.optional(), toRoleId: planTask.roleId.optional(),
   contractKey: boardId.optional(), contractValue: planTask.goal.optional(), breaking: z.boolean().optional(),
   resolution: SwarmResolutionV022Schema.optional(),
@@ -294,8 +295,8 @@ export const swarmBoardV022InputSchema = z.strictObject({
   includeCompleted: z.boolean().optional(), limit: z.int().min(1).max(MAX_SWARM_MESSAGES).optional(),
 }).refine(withoutUrlUserinfo, "SENSITIVE_CONTENT_REJECTED").superRefine((data, ctx) => {
   const { action, operationId, taskId, expectedVersion, messageKind, resolution } = data;
-  function invalid(field: keyof typeof data) {
-    ctx.addIssue({ code: "custom", path: [field], message: "Missing or incompatible action field" });
+  function invalid(field: keyof typeof data, message = `${action} 需要填写 ${field}。`) {
+    ctx.addIssue({ code: "custom", path: [field], message });
   }
   const posting = action === "post_tasks" || action === "propose_tasks";
   const files = action === "claim_files" || action === "release_files";
@@ -303,41 +304,80 @@ export const swarmBoardV022InputSchema = z.strictObject({
   const accept = action === "resolve" && (resolution === "accept_contract" || (!resolution && data.contractKey));
   if (action !== "read" && action !== "events") {
     if (!operationId) invalid("operationId");
-    const localVersion = posting || files || returning || action === "claim_next" ||
-      action === "claim" || action === "update" || action === "resolve";
-    if (expectedVersion === undefined || (localVersion && !expectedVersion)) invalid("expectedVersion");
+    const append = action === "post" && messageKind && messageKind !== "contract";
+    const allowZero = action === "set_brief" || action === "complete_run" || action === "reset_corrupted" || action === "post";
+    if ((!append && expectedVersion === undefined) || (!allowZero && expectedVersion === 0)) {
+      let source = "taskVersion（任务的 version）";
+      if (action === "claim_next") source = "workerVersion";
+      else if (posting || (action === "update" && data.claimId)) source = "claimVersion";
+      else if (accept) source = "contractVersion（契约提案的 version）";
+      else if (action === "post") source = "来源任务的 taskVersion，指挥未指定任务时用黑板 revision";
+      else if (resolution === "settle_returned_worktree") source = "黑板 revision";
+      else if (allowZero) source = "黑板 revision（首次 set_brief 或重置损坏运行时填 0）";
+      invalid("expectedVersion", `${action} 的 expectedVersion 请填 ${source}。`);
+    }
   }
   if ((files || returning || action === "claim" || action === "update" || (action === "resolve" && !accept)) && !taskId) {
     invalid("taskId");
   }
   if (accept && !data.contractKey) invalid("contractKey");
-  if (resolution && action !== "resolve") invalid("resolution");
+  if (resolution && action !== "resolve") invalid("resolution", "仅 resolve 使用 resolution，请移除此字段。");
   if (resolution === "set_integration_status" && !data.integrationStatus) invalid("integrationStatus");
   if ((files || returning || resolution === "settle_returned_worktree") && !data.attempt) invalid("attempt");
-  if (files !== !!data.paths) invalid("paths");
-  if (returning !== !!data.feedback) invalid("feedback");
-  if (action === "set_brief" ? !data.brief : Object.keys(data).some(key => key.startsWith("brief"))) invalid("brief");
+  if (files !== !!data.paths) invalid("paths", "claim_files 和 release_files 需要 paths，其他操作请省略。");
+  if (returning !== !!data.feedback) invalid("feedback", "send_back 需要 feedback，其他操作请省略。");
+  if (action === "set_brief" ? !data.brief : Object.keys(data).some(key => key.startsWith("brief"))) {
+    invalid("brief", "set_brief 需要 brief，其他操作请省略所有 brief 字段。");
+  }
   if (action === "update" && !data.status) invalid("status");
-  if (data.beforeRevision !== undefined && (action !== "read" || data.sinceRevision !== undefined)) invalid("beforeRevision");
+  if (data.beforeRevision !== undefined && (action !== "read" || data.sinceRevision !== undefined)) {
+    invalid("beforeRevision", "仅 read 可用 beforeRevision，与 sinceRevision 二选一。");
+  }
   if (action === "events") {
-    if (data.beforeSeq !== undefined && data.afterSeq !== undefined) invalid("afterSeq");
-    if (data.limit && data.limit > MAX_SWARM_EVENT_PAGE) invalid("limit");
-  } else if (data.kind || data.beforeSeq !== undefined || data.afterSeq !== undefined) invalid("kind");
+    if (data.beforeSeq !== undefined && data.afterSeq !== undefined) invalid("afterSeq", "afterSeq 与 beforeSeq 二选一。");
+    if (data.limit && data.limit > MAX_SWARM_EVENT_PAGE) {
+      invalid("limit", `events 的 limit 上限为 ${MAX_SWARM_EVENT_PAGE}，实际为 ${data.limit}，请减小每页条数。`);
+    }
+  } else if (data.kind || data.beforeSeq !== undefined || data.afterSeq !== undefined) {
+    invalid(data.kind ? "kind" : data.beforeSeq !== undefined ? "beforeSeq" : "afterSeq", "仅 events 可用 kind、beforeSeq 和 afterSeq。");
+  }
   if (action === "post") {
     if (!messageKind) invalid("messageKind");
     if (messageKind === "contract" && !data.contractKey) invalid("contractKey");
-    if (messageKind !== "contract" && (data.contractValue || data.breaking !== undefined)) invalid("contractValue");
-    if (!data.body && !data.contractValue && !data.summary) invalid("body");
+    if (messageKind !== "contract" && (data.contractValue || data.breaking !== undefined)) {
+      invalid(data.contractValue ? "contractValue" : "breaking", "仅 contract 可用 contractValue 和 breaking，普通消息请填 body。");
+    }
+    if (!data.body && !data.contractValue && !data.summary) invalid("body", "请填写消息 body 或 summary，契约可填写 contractValue。");
     const targets = [data.toAgentId, data.toRoleId, data.toTaskId].filter(Boolean).length;
-    if (targets > 1 || (messageKind === "mention" && !targets) || (messageKind === "contract" && targets)) invalid("toAgentId");
+    if (targets > 1 || (messageKind === "mention" && !targets) || (messageKind === "contract" && targets)) {
+      invalid(data.toTaskId ? "toTaskId" : data.toRoleId ? "toRoleId" : "toAgentId",
+        "toAgentId、toRoleId、toTaskId 至多填一个，mention 必填一个，contract 全部省略。");
+    }
   }
   if (posting && !data.claimId) invalid("claimId");
-  if (data.claimId && !(posting || files || returning || action === "update" || resolution === "settle_task")) invalid("claimId");
-  if ((posting || resolution === "split_task") !== !!data.tasks) invalid("tasks");
-  if (resolution === "split_task" && data.tasks?.length === 1) invalid("tasks");
-  if ((resolution === "reprioritize") !== (data.priority !== undefined)) invalid("priority");
-  if (data.next !== undefined && (action !== "update" || data.status !== "done" || !data.claimId)) invalid("next");
-  if ((resolution === "settle_task" || (data.claimId && data.status === "done")) && !data.evidence) invalid("evidence");
+  if (data.claimId && !(posting || files || returning || action === "update" || resolution === "settle_task")) {
+    invalid("claimId", `${action} 请省略 claimId。`);
+  }
+  if ((posting || resolution === "split_task") !== !!data.tasks) {
+    invalid("tasks", "post_tasks、propose_tasks 和 split_task 需要 tasks，其他操作请省略。");
+  }
+  if (resolution === "split_task" && data.tasks?.length === 1) invalid("tasks", "split_task 至少需要两个子任务。");
+  if ((resolution === "reprioritize") !== (data.priority !== undefined)) invalid("priority", "仅 reprioritize 需要 priority。");
+  if (data.next !== undefined && (action !== "update" || data.status !== "done" || !data.claimId)) {
+    invalid("next", "仅 update 到 done 且带 claimId 时可用 next。");
+  }
+  if (resolution === "settle_task" && !data.evidence) invalid("evidence", "settle_task 需要在 evidence 中填写结算依据。");
+  if (action === "update" && data.status === "done") {
+    if (!data.evidence && (data.claimId || !data.summary)) invalid("evidence", "done 需要 evidence，请填写完成事项和验证结果。");
+    if (data.claimId && data.waitingOn?.length) invalid("waitingOn", "done 时请清空 waitingOn。");
+    if (data.next && data.blocker) invalid("blocker", "done 并续领时请省略 blocker。");
+  }
+  if (action === "update" && data.claimId && data.status === "failed" && !data.evidence && !data.blocker) {
+    invalid("blocker", "failed 需要填写 blocker 或 evidence。");
+  }
+  if (action === "update" && data.status === "blocked" && !data.blocker && !data.waitingOn?.length) {
+    invalid("blocker", "blocked 需要填写 blocker 或 waitingOn。");
+  }
 });
 export type SwarmBoardV022Input = z.infer<typeof swarmBoardV022InputSchema>;
 
@@ -356,7 +396,7 @@ export const SetBriefInputSchema = SwarmBriefFieldsSchema.extend({
 });
 export const ClaimFilesConflictOutputSchema = z.strictObject({
   ok: z.literal(false), code: z.literal("FILE_CLAIM_CONFLICT"), conflicts: z.array(SwarmFileConflictSchema).min(1).max(16),
-  eventSeq: swarmCount.optional(), hint: SwarmHintSchema.optional(),
+  eventSeq: swarmCount.optional(), hint: SwarmHintSchema.optional(), retry: SwarmFailureSchema.shape.retry,
 });
 const taskMutationResult = {
   ok: z.literal(true), status: SwarmRunStatusSchema, runId: swarmId, generation: z.int().positive(),

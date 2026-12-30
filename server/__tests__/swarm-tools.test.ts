@@ -234,8 +234,9 @@ test("a text-only MCP host can dispatch, subscribe, retry and complete a worktre
   const complete = await board(commander, { action: "complete_run", operationId: "end", expectedVersion: done.revision });
   assert.equal(complete.status, "completed");
   host.ready = false;
-  assert.deepEqual(await failure(planTool, plan), { ok: false, code: "SWARM_INACTIVE" });
-  assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "SWARM_INACTIVE" });
+  const inactive = { ok: false, code: "SWARM_INACTIVE", retry: "no", hint: "请先启用蜂群并等待服务就绪。" };
+  assert.deepEqual(await failure(planTool, plan), inactive);
+  assert.deepEqual(await failure(boardTool, { action: "read" }), inactive);
 });
 
 test("team_swarm_board explains when static writes and dynamic claims are permitted", async t => {
@@ -274,7 +275,7 @@ for (const { taskId, boundaries, hint } of [
     }, worker);
     assert.equal(result.isError, true);
     assert.equal(sanitizeSwarmHint(hint), hint);
-    const expected = { ok: false, code: "CLAIM_SCOPE_VIOLATION", hint };
+    const expected = { ok: false, code: "CLAIM_SCOPE_VIOLATION", retry: "read", hint };
     assert.deepEqual(result.structuredContent, expected);
     // The Paseo host forwards AgentToolResult.text as the first MCP text block.
     const content = [{ type: "text", text: result.text }];
@@ -282,27 +283,93 @@ for (const { taskId, boundaries, hint } of [
   });
 }
 
+test("both host validation and tool errors explain the field, limit and actual size", async t => {
+  const { planTool, boardTool, failure } = await setup(t);
+  const done = { action: "update", operationId: "end", status: "done", taskId: "one", claimId: "c", expectedVersion: 2 };
+  for (const [tool, input, field, detail] of [
+    [boardTool, { ...done, evidence: "x".repeat(1501) }, "evidence", /evidence.*1500.*1501/],
+    [boardTool, done, "evidence", /done.*evidence/],
+    [boardTool, { ...done, claimId: undefined }, "evidence", /done.*evidence/],
+    [boardTool, { ...done, evidence: "ok", expectedVersion: undefined }, "expectedVersion", /claimVersion/],
+    [boardTool, { action: "events", limit: 200 }, "limit", /100.*200/],
+    [planTool, { ...plan, tasks: [{ ...task, title: "x".repeat(1501) }] }, "tasks.0.title", /1500.*1501/],
+  ] as const) {
+    const parsed = tool.inputSchema.safeParse(input);
+    assert.ok(!parsed.success);
+    assert.equal(parsed.error.issues[0].path.join("."), field);
+    assert.match(parsed.error.issues[0].message, detail);
+    const result = await failure(tool, input);
+    assert.partialDeepStrictEqual(result, { code: "INVALID_INPUT", retry: "no", issues: [{ field }] });
+    assert.ok("issues" in result && result.issues);
+    assert.match(result.issues[0].reason, detail);
+  }
+  assert.ok(boardTool.inputSchema.safeParse({ ...done, claimId: undefined, summary: "verified" }).success);
+  assert.ok(!boardTool.inputSchema.safeParse({ ...done, summary: "verified" }).success);
+  const many = await failure(boardTool, { action: "post", messageKind: "contract", toTaskId: "one" });
+  assert.ok("issues" in many && many.issues?.length === 3);
+  const bad = await failure(planTool, { ...plan, tasks: [{ ...task, ["/path/to/private/key"]: "unsafe" }] });
+  assert.doesNotMatch(JSON.stringify(bad), /unsafe|private/);
+  const role = await failure(planTool, { ...plan, tasks: [{ ...task, roleId: "unknown" }] });
+  assert.partialDeepStrictEqual(role, { code: "ROLE_MISMATCH", retry: "no" });
+  assert.ok("hint" in role && role.hint?.includes("roleId"));
+});
+
+test("append-only posts can omit CAS, replay once and still enforce supplied versions and contract CAS", async t => {
+  const { boardTool, failure, dispatch, board, createAgent } = await setup(t);
+  const first = await dispatch(commander, { ...plan, tasks: [{ ...task, taskId: "api" }] });
+  const worker = await createAgent(commander, first.dispatches[0], "worker");
+  const claim = await board(worker, { action: "claim", operationId: "claim", taskId: "api", expectedVersion: 1 });
+  assert.ok("taskVersion" in claim);
+  const post = { action: "post", body: "Ready" };
+  for (const messageKind of ["finding", "mention", "evidence", "blocker"]) {
+    const input = { ...post, operationId: messageKind, messageKind, ...(messageKind === "mention" && { toAgentId: worker.id }) };
+    const sent = await board(commander, input);
+    assert.partialDeepStrictEqual(await board(commander, input), { replayed: true, revision: sent.revision });
+  }
+  const contract = { ...post, messageKind: "contract", contractKey: "api", operationId: "contract" };
+  assert.partialDeepStrictEqual(await failure(boardTool, contract), { code: "INVALID_INPUT", issues: [{ field: "expectedVersion" }] });
+  await board(worker, { ...contract, expectedVersion: claim.taskVersion });
+  assert.partialDeepStrictEqual(await failure(boardTool, {
+    action: "resolve", resolution: "accept_contract", operationId: "accept", contractKey: "api", expectedVersion: 99,
+  }), { code: "VERSION_CONFLICT", expected: { name: "contractVersion", current: 1 }, currentStatus: "proposed" });
+  const invalid = await failure(boardTool, { action: "update", operationId: "finish", taskId: "api",
+    expectedVersion: claim.taskVersion, status: "done", evidence: "ok" }, worker);
+  assert.partialDeepStrictEqual(invalid, { code: "INVALID_TRANSITION", retry: "read" });
+  assert.ok("hint" in invalid && invalid.hint?.includes("in_progress"));
+  const missing = await failure(boardTool, { ...post, messageKind: "finding", taskId: "missing", operationId: "bad" });
+  assert.partialDeepStrictEqual(missing, { code: "TASK_NOT_FOUND", retry: "read" });
+  assert.ok("hint" in missing && missing.hint?.includes("taskId"));
+});
+
 test("VERSION_CONFLICT gives plan, board read/events and write distinct public recovery instructions", async t => {
-  const { planTool, boardTool, failure, dispatch } = await setup(t);
+  const { runtime, planTool, boardTool, failure, dispatch } = await setup(t);
   const first = await dispatch(commander, plan);
   const planning = await failure(planTool, { ...plan, operationId: "retry", generation: first.generation + 1 });
   assert.equal(planning.code, "VERSION_CONFLICT");
   assert.ok("hint" in planning && typeof planning.hint === "string");
-  assert.match(planning.hint, /复用.*operationId/);
-  assert.doesNotMatch(planning.hint, /expectedVersion|read/);
+  const runConflict = {
+    ok: false, code: "VERSION_CONFLICT", retry: "read", currentStatus: "active",
+    runId: first.runId, generation: first.generation, hint: "请省略 runId 和 generation 执行 read，确认当前运行后再提交。",
+  };
+  assert.deepEqual(planning, runConflict);
   assert.doesNotMatch(JSON.stringify(planning), /scanSeq|STALE_SCAN|lastCommitted|watermark|水位/i);
   for (const action of ["read", "events"]) {
     const reading = await failure(boardTool, { action, runId: "unknown", generation: first.generation + 1 });
-    assert.deepEqual(reading, {
-      ok: false, code: "VERSION_CONFLICT", hint: "当前运行版本或归属已变化，请省略 runId 与 generation 重试 read 以获取最新运行。",
-    });
+    assert.deepEqual(reading, runConflict);
   }
   const writing = await failure(boardTool, {
     operationId: "write", action: "post", messageKind: "finding", body: "Ready", expectedVersion: first.revision + 1,
   });
   assert.deepEqual(writing, {
-    ok: false, code: "VERSION_CONFLICT", hint: "请 read 最新任务与运行版本，更新 expectedVersion 后用新 operationId 重试。",
+    ok: false, code: "VERSION_CONFLICT", retry: "read", currentStatus: "active",
+    expected: { name: "boardRevision", current: first.revision },
+    hint: `当前 boardRevision 为 ${first.revision}，状态为 active。请先 read 核对，仍需操作时将 expectedVersion 设为该版本并使用新 operationId。`,
   });
+  t.mock.method(runtime, "planSwarm", async () => ({ ok: false, code: "VERSION_CONFLICT" }));
+  const race = await failure(planTool, plan);
+  assert.partialDeepStrictEqual(race, { retry: "same" });
+  assert.ok(!("expected" in race));
+  assert.ok("hint" in race && race.hint?.includes("原样重试，operationId 不变"));
 });
 
 test("a text-only host receives the replacement run after reset_corrupted", async t => {
@@ -322,13 +389,15 @@ test("a text-only host receives the replacement run after reset_corrupted", asyn
   assert.notEqual(restored.runId, original.runId);
 });
 
+const unavailableHost = { ok: false, code: "HOST_UNAVAILABLE", retry: "same", hint: "宿主暂时不可用，请稍后原样重试，operationId 不变。" };
+
 test("serialization errors return a safe text-only HOST_UNAVAILABLE response", async t => {
   const { runtime, planTool, boardTool, failure } = await setup(t);
   const toJSON = () => { throw new Error("private host stack /path/to/private/key"); };
   t.mock.method(runtime, "planDispatch", async () => ({ ok: false, code: "VERSION_CONFLICT", toJSON }));
   t.mock.method(runtime, "executeBoardAction", async () => ({ ok: true, revision: 1, status: "active", toJSON }));
-  assert.deepEqual(await failure(planTool, plan), { ok: false, code: "HOST_UNAVAILABLE" });
-  assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "HOST_UNAVAILABLE" });
+  assert.deepEqual(await failure(planTool, plan), unavailableHost);
+  assert.deepEqual(await failure(boardTool, { action: "read" }), unavailableHost);
 });
 
 test("Swarm receipts reject missing or non-object JSON payloads", async t => {
@@ -337,7 +406,7 @@ test("Swarm receipts reject missing or non-object JSON payloads", async t => {
     const stub = t.mock.method(runtime, "executeBoardAction", async () => ({
       ok: true, revision: 1, status: "active", toJSON() { return value; },
     }));
-    assert.deepEqual(await failure(boardTool, { action: "read" }), { ok: false, code: "HOST_UNAVAILABLE" });
+    assert.deepEqual(await failure(boardTool, { action: "read" }), unavailableHost);
     stub.mock.restore();
   }
 });

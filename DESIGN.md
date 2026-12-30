@@ -458,7 +458,11 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 
 **共享任务黑板 `team_swarm_board`**
 
-写操作携带 `operationId` 和 `expectedVersion` 做幂等重试和比较交换（CAS）。一般任务操作取任务版本，接受契约取提案版本，结算退回的工作树和无任务的操作取黑板 `revision`。版本冲突返回 `VERSION_CONFLICT`，调用者重读后再提交新操作。
+写操作用 `operationId` 做幂等重试。`post` 追加 `finding`、`mention`、`blocker`、`evidence` 可省略 `expectedVersion`，提供时仍校验来源任务的版本，指挥未指定来源任务时校验黑板 `revision`。发布 `contract` 必须提供该版本。相同操作的已提交回执优先重放。
+
+其余写操作用 `expectedVersion` 做比较交换（CAS）。`claim_next` 用 `workerVersion`，携带 `claimId` 的 `update` 及 `post_tasks`、`propose_tasks` 用 `claimVersion`，接受契约用提案版本，结算退回的工作树和无任务的指挥操作用黑板 `revision`，其他任务操作用任务版本。`team_swarm_plan` 调容时可指定 `poolVersion` 作为 `expectedVersion`。
+
+宿主先校验参数，拦下不合法的调用时直接返回 schema 中的原因，没有 `code`、`retry` 等工具回执字段。两项工具在文本与结构化回执中保留 `ok`、`code`、`hint`，失败时用 `retry` 指明处理方式。`same` 表示原样重试并沿用 `operationId`，`read` 表示先核对最新状态，`no` 表示停止重试当前请求。`INVALID_TARGET` 返回 `retry: "read"`，请先核对收件人当前能否接收消息。输入错误的 `issues` 至多列出三项 `{field, reason}`，超长字段附上限和实际长度。可见对象的版本冲突附 `expected: {name, current}`、`currentStatus`，运行归属不匹配时向已绑定的调用者返回当前 `runId` 和 `generation`。配置和扫描竞争仅给出重试指引。诊断只随本次调用返回。
 
 | `action` | 状态与授权 |
 | --- | --- |

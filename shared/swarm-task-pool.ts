@@ -2,7 +2,7 @@ import { z } from "zod";
 import {
   buildPendingSwarmTask, hasUnsettledHelpers, MAX_SWARM_TASKS, mayManage,
   readySwarmPoolTask, revokeSwarmTaskClaims, SwarmDispatchIdentifierSchema, SwarmFeedbackSchema, swarmPoolWriteFields,
-  SwarmTaskInputSchema, writeSwarmPool, type SwarmActor, type SwarmBoard, type SwarmBoardError,
+  SwarmTaskInputSchema, swarmTaskConflict, swarmVersionConflict, writeSwarmPool, type SwarmActor, type SwarmBoard, type SwarmBoardError,
   type SwarmClaim, type SwarmSlot, type SwarmTask,
 } from "./swarm-board.ts";
 import { checkSwarmBriefPlan, withinSwarmBriefScope } from "./swarm-brief.ts";
@@ -138,13 +138,16 @@ function admittedBatch(board: SwarmBoard, data: Batch, policy: Policy, posting?:
   try {
     expanded = expandSwarmPlanInput({ tasks: data.tasks.map(spec => ({ ...spec, baseRef: spec.baseRef ?? spec.baseBranch })) });
   } catch {
-    return { ok: false, code: "INVALID_TRANSITION" } as const;
+    return { ok: false, code: "INVALID_TRANSITION", hint: "请核对 tasks 内任务是否重复，并检查写入范围和协作配置。" } as const;
   }
   let sequence = Math.max(0, ...board.tasks.map(task => task.enqueueSeq ?? 0));
   const incoming: SwarmTask[] = [];
   for (const [i, spec] of expanded.entries()) {
     const task = makeTask(board, spec, data.tasks[i], nowMs, ++sequence, policy);
-    if (!task) return { ok: false, code: "INVALID_TRANSITION" } as const;
+    if (!task) return {
+      ok: false, code: "INVALID_TRANSITION",
+      hint: `请核对 tasks 第 ${i + 1} 项的工作区和协作配置，参与人数上限为 ${policy.maxParticipants}。`,
+    } as const;
     if (!withinSwarmBriefScope(board.brief, task)
       || task.slots?.some(slot => !withinSwarmBriefScope(board.brief, slot))) {
       return { ok: false, code: "BRIEF_SCOPE_VIOLATION" } as const;
@@ -204,7 +207,7 @@ function post(board: SwarmBoard, input: WithTasks<z.input<typeof postInput>>, po
     const origin = board.tasks.find(t => t.taskId === claim?.taskId);
     if (!claim || !origin || origin.cancelRequested || claim.agentId !== data.actor.agentId
       || claim.roleId !== data.actor.roleId || policy.workerPosting === "off") return { ok: false, code: "UNAUTHORIZED" };
-    if (claim.version !== data.claimVersion) return { ok: false, code: "VERSION_CONFLICT" };
+    if (claim.version !== data.claimVersion) return swarmVersionConflict("claimVersion", claim.version, claim.status);
     return admittedBatch(board, data, policy, {
       origin, claim, propose: propose || policy.workerPosting === "propose", wait: !!data.waitForTasks,
     });
@@ -227,7 +230,7 @@ export function managedPoolTask(
   const task = board.tasks.find(t => t.taskId === data.taskId);
   if (!task?.claimMode) return { ok: false, code: "TASK_NOT_FOUND" };
   if (!mayManage(board, data.actor, task)) return { ok: false, code: "UNAUTHORIZED" };
-  if (task.version !== data.taskVersion) return { ok: false, code: "VERSION_CONFLICT" };
+  if (task.version !== data.taskVersion) return swarmTaskConflict(task);
   if (task.dropped || (task.cancelRequested && !finishingCancellation)) return { ok: false, code: "INVALID_TRANSITION" };
   return { ok: true, task };
 }
@@ -238,7 +241,7 @@ export function splitSwarmTask(board: SwarmBoard, input: WithTasks<z.input<typeo
     if (!managed.ok) return managed;
     const { task } = managed;
     if (task.status !== "pending" || task.approvalState !== "approved" || task.participations?.length || task.attempt > 1) {
-      return { ok: false, code: "INVALID_TRANSITION" };
+      return { ok: false, code: "INVALID_TRANSITION", hint: "仅可拆分已批准、首次排队且无人参与的 pending 任务。" };
     }
     return admittedBatch(board, data, policy, undefined, task);
   });
@@ -258,13 +261,19 @@ export function reprioritizeSwarmTask(board: SwarmBoard, input: z.input<typeof p
     if (!managed.ok) return managed;
     const { task } = managed;
     const { slotId, priority, nowMs } = data;
-    if (task.status === "failed" || task.status === "done") return { ok: false, code: "INVALID_TRANSITION" };
+    if (task.status === "failed" || task.status === "done") {
+      return { ok: false, code: "INVALID_TRANSITION", hint: "任务已结束，请选择仍在排队的任务调整优先级。" };
+    }
     if (!task.slots) {
-      if (task.status !== "pending" || slotId) return { ok: false, code: "INVALID_TRANSITION" };
+      if (task.status !== "pending" || slotId) {
+        return { ok: false, code: "INVALID_TRANSITION", hint: "独占任务仅在 pending 时可调整优先级。" };
+      }
       return edited(board, { ...task, priority }, nowMs);
     }
     const eligible = (slot: SwarmSlot) => !slot.claimId && (!slotId || slot.slotId === slotId);
-    if (!task.slots.some(eligible)) return { ok: false, code: "INVALID_TRANSITION" };
+    if (!task.slots.some(eligible)) {
+      return { ok: false, code: "INVALID_TRANSITION", hint: "协作任务只能调整尚未认领的席位，请 read 核对 slots。" };
+    }
     const slots = task.slots.map(slot => eligible(slot) ? { ...slot, priority } : slot);
     return edited(board, { ...task, ...(!slotId && { priority }), slots }, nowMs);
   });

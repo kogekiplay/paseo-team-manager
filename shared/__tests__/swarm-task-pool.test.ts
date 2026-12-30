@@ -82,7 +82,9 @@ test("pool ordering ages low priorities, keeps ties FIFO and persists local CAS 
   const edit = { ...command("edit"), taskId: "low", taskVersion: 1, priority: 8 };
   const changed = success(reprioritizeSwarmTask(board, edit)).board;
   assert.equal(changed.tasks[0].enqueueSeq, 1);
-  assert.deepEqual(reprioritizeSwarmTask(changed, { ...edit, operationId: "stale" }), { ok: false, code: "VERSION_CONFLICT" });
+  assert.partialDeepStrictEqual(reprioritizeSwarmTask(changed, { ...edit, operationId: "stale" }), {
+    ok: false, code: "VERSION_CONFLICT", expected: { name: "taskVersion", current: 2 }, currentStatus: "pending",
+  });
   assert.equal(reprioritizeSwarmTask(board, { ...edit, priority: 10 }).ok, false);
   assert.equal(enqueueSwarmTasks(board, { ...command("bad"), tasks: [{ ...task("bad"), priority: -1 }] }).ok, false);
   assert.equal(reprioritizeSwarmTask(take(board, a).board, edit).ok, false);
@@ -160,7 +162,9 @@ test("cancel after exit revokes the blocked claim and its locks atomically, reta
   }, a)).board;
   const input = { ...command("cancel", commander, 10), taskId: "x", taskVersion: 4, ownerExited: true, reason: "worker exited" };
   assert.deepEqual(cancelSwarmTask(before, { ...input, actor: b.actor }), { ok: false, code: "UNAUTHORIZED" });
-  assert.deepEqual(cancelSwarmTask(before, { ...input, taskVersion: 3 }), { ok: false, code: "VERSION_CONFLICT" });
+  assert.partialDeepStrictEqual(cancelSwarmTask(before, { ...input, taskVersion: 3 }), {
+    ok: false, code: "VERSION_CONFLICT", expected: { name: "taskVersion", current: 4 }, currentStatus: "blocked",
+  });
   const result = success(cancelSwarmTask(before, input));
   const board = restart(result.board);
   assert.equal(board.revision, before.revision + 1);
