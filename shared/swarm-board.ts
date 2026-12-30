@@ -2,7 +2,7 @@ import { z } from "zod";
 import {
   detectSensitiveSwarmSecret, hasSwarmBatchConflict, isSafeSwarmPublicId, isSafeSwarmPublicText,
   MAX_SWARM_CONTRACT_CHARS, MAX_SWARM_PLAN_BATCH, MAX_SWARM_SNAPSHOT_BYTES,
-  normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmText, swarmWritePathsConflict,
+  normalizeSwarmClaimPath, normalizeSwarmWritePath, sanitizeSwarmHint, sanitizeSwarmText, swarmUtf8ByteLength, swarmWritePathsConflict,
   validateSwarmTaskDag, validSwarmWorkspaceTargets, type ExpandedSwarmTask,
 } from "./swarm-plan.ts";
 import {
@@ -618,14 +618,18 @@ export function createSwarmBoard(input: z.input<typeof createInput>): SwarmBoard
 const encoder = new TextEncoder();
 const shortened = "\n…[Swarm 已精简]";
 
+export function isShortenedSwarmText(text?: string | null) {
+  return text?.endsWith(shortened) === true;
+}
+
 function excerpt(text: string, limit: number) {
   if (text.length <= limit + shortened.length) return text;
   return sanitizeSwarmText(text, limit).trimEnd() + shortened;
 }
 
 export function compactedReviewError(task: SwarmTask): SwarmBoardError | undefined {
-  if (task.goal.endsWith(shortened) || task.evidence?.endsWith(shortened) ||
-      currentSwarmSubmissions(task).some(entry => entry.summary.endsWith(shortened))) {
+  if (isShortenedSwarmText(task.goal) || isShortenedSwarmText(task.evidence) ||
+      currentSwarmSubmissions(task).some(entry => isShortenedSwarmText(entry.summary))) {
     return { ok: false, code: "REVIEW_NOT_ALLOWED", retry: "no", hint: "这个任务的说明已精简，请新建任务并写全目标。" };
   }
 }
@@ -1715,11 +1719,44 @@ const readInput = z.strictObject({
   includeCompleted: z.boolean().default(false),
 }).refine(data => data.sinceRevision === undefined || data.beforeRevision === undefined);
 
-export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof readInput>) {
+function readContract({ title, ...contract }: SwarmContract) {
+  return { ...contract, ...(!contract.body.startsWith(title) && { title }) };
+}
+
+type ReadContractRef = Pick<SwarmContract, "contractKey" | "version">;
+type ReadPage = Pick<SwarmBoard, "messages" | "contracts">;
+
+function readMessage({ operationId, fingerprint, recipientBindings, summary, body, ...message }: SwarmMessage,
+  contracts: readonly ReadContractRef[], inline: readonly ReadContractRef[]) {
+  const matches = (contract: ReadContractRef) =>
+    contract.contractKey === message.contractKey && contract.version === message.contractVersion;
+  const linked = message.kind === "contract" && contracts.some(matches);
+  const inHandoff = message.kind === "contract" && inline.some(matches);
+  // Retain the message ID for receipts. An accepted proposal can have moved
+  // to a different page, in which case this page still needs its own text.
+  return { ...message, ...(!linked && !inHandoff && { body }), ...(!linked && !body.startsWith(summary) && { summary }) };
+}
+
+export function compactSwarmReadPage({ messages, contracts }: ReadPage, inline: readonly ReadContractRef[] = []) {
+  return { messages: messages.map(message => readMessage(message, contracts, inline)), contracts: contracts.map(readContract) };
+}
+
+// The runtime verifies live recipients and can also supply a dependency
+// handoff. Use its final projection to measure each candidate page.
+interface SwarmReadProjection {
+  messages: SwarmMessage[];
+  projectPage(page: ReadPage & Pick<SwarmBoard, "tasks">): ReturnType<typeof compactSwarmReadPage>;
+}
+
+export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof readInput>, boundTask?: SwarmTask,
+  projection?: SwarmReadProjection) {
   const parsed = readInput.safeParse(input);
   if (!parsed.success) return invalid(parsed.error);
   const { actor, taskId, sinceRevision, beforeRevision, limit, includeCompleted } = parsed.data;
   if (!authorized(board, actor)) return failure("UNAUTHORIZED");
+  // Only the server can supply the verified assignment. A dependency grants
+  // a scoped read, never ownership, management or a ready-task grant.
+  const dependency = taskId && boundTask?.dependsOn.includes(taskId);
   const owned = new Set<string>();
   const tasks: SwarmTask[] = [];
   const readyTaskIds: string[] = [];
@@ -1733,7 +1770,7 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
     const candidate = actor.agentId !== task.returnedBy && (managed || matches) && ready(board, task)
       && (!task.claimMode || (!owned.has(task.taskId) && !currentSwarmSubmissions(task).some(p => p.agentId === actor.agentId)));
     if (candidate) readyTaskIds.push(task.taskId);
-    if ((managed || owned.has(task.taskId) || candidate)
+    if ((managed || owned.has(task.taskId) || candidate || dependency)
       && (taskId || includeCompleted || (task.status !== "done" && task.status !== "failed"))) tasks.push(task);
   }
   const scoped = !!taskId && actor.agentId !== board.rootCommanderId;
@@ -1759,35 +1796,67 @@ export function readSwarmBoardView(board: SwarmBoard, input: z.input<typeof read
       claim.workerEpoch === binding.workerEpoch);
   };
   const target = taskId && tasks[0];
-  const visibleMessages = board.messages.filter(message => directedToActor(message) &&
+  const visibleMessages = (projection?.messages ?? board.messages.filter(directedToActor)).filter(message =>
     (!taskId || (target && (message.taskId === taskId || message.toTaskIds.includes(taskId) || message.toTaskId === taskId))));
+  const visibleContracts = board.contracts.filter(contract => !taskId ||
+    (target && (contract.taskId === taskId || target.contractRefs.some(ref => ref.contractKey === contract.contractKey))));
   const since = sinceRevision ?? 0;
   const inWindow = ({ revision }: { revision: number }) => beforeRevision === undefined
     ? revision > since : revision < beforeRevision;
   // Only messages roll out of the ring. Contracts retain their own revisions.
   const messages = visibleMessages.filter(message => message.revision > oldestAvailableRevision && inWindow(message));
-  const contracts = board.contracts.filter(contract => inWindow(contract) && (!taskId ||
-    (target && (contract.taskId === taskId || target.contractRefs.some(ref => ref.contractKey === contract.contractKey)))))
-    .sort((a, b) => a.revision - b.revision);
+  const contracts = visibleContracts.filter(inWindow).sort((a, b) => a.revision - b.revision);
   // A proposal and the corresponding contract share a single revision.
   const revisions = [...new Set([...messages, ...contracts].map(item => item.revision))].sort((a, b) => a - b);
-  const page = sinceRevision === undefined ? revisions.slice(-limit) : revisions.slice(0, limit);
+  const forward = sinceRevision !== undefined;
+  const window = forward ? revisions.slice(0, limit) : revisions.slice(-limit);
+  const pageRows = (page: number[]) => {
+    const included = new Set(page);
+    const inPage = (item: { revision: number }) => included.has(item.revision);
+    return { messages: messages.filter(inPage), contracts: contracts.filter(inPage) };
+  };
+  let page = window;
+  if (input.limit === undefined && window.length > 1) {
+    // Measure the two serialized arrays together, including escaped text,
+    // independent summaries and retained contracts. Never split a revision
+    // or return an empty page when the first revision alone exceeds budget.
+    const fits = (rows: number[]) => {
+      const candidate = pageRows(rows);
+      const { messages, contracts } = projection
+        ? projection.projectPage({ ...candidate, tasks }) : compactSwarmReadPage(candidate);
+      return swarmUtf8ByteLength(JSON.stringify({ messages, contracts })) <= 16 * 1024;
+    };
+    if (!fits(window)) {
+      let low = 1;
+      let high = window.length - 1;
+      const take = (count: number) => forward ? window.slice(0, count) : window.slice(-count);
+      while (low < high) {
+        const count = Math.ceil((low + high) / 2);
+        if (fits(take(count))) low = count;
+        else high = count - 1;
+      }
+      page = take(low);
+    }
+  }
   const firstReturnedRevision = page[0] ?? null;
   const omittedOlderMessages = firstReturnedRevision === null ? 0
     : visibleMessages.filter(message => message.revision < firstReturnedRevision).length;
+  const omittedOlderContracts = firstReturnedRevision === null ? 0
+    : visibleContracts.filter(contract => contract.revision < firstReturnedRevision).length;
   const last = page.at(-1);
   const nextRevision = beforeRevision === undefined && last === revisions.at(-1) ? revision : last ?? 0;
-  const included = new Set(page);
-  const inPage = (item: { revision: number }) => included.has(item.revision);
+  const returned = pageRows(page);
   return {
     ok: true as const, status: board.status, revision, oldestAvailableRevision,
-    needsResync, nextRevision, counts, tasks, readyTaskIds, contracts: contracts.filter(inPage),
-    totalMessages: visibleMessages.length, omittedOlderMessages, hasOlderMessages: omittedOlderMessages > 0, firstReturnedRevision,
+    needsResync, nextRevision, counts, tasks, readyTaskIds, contracts: returned.contracts,
+    totalMessages: visibleMessages.length, omittedOlderMessages,
+    ...(omittedOlderContracts > 0 && { omittedOlderContracts }),
+    hasOlderMessages: omittedOlderMessages > 0 || omittedOlderContracts > 0, firstReturnedRevision,
     ...(!hidden && board.brief && { brief: board.brief }),
     ...(board.fileClaims || taskId ? {
       fileClaims: (board.fileClaims ?? []).filter(claim => tasks.some(task => task.taskId === claim.taskId)),
     } : {}),
-    messages: messages.filter(inPage).map(({ operationId, fingerprint, ...message }) => message),
+    messages: returned.messages.map(({ operationId, fingerprint, ...message }) => message),
   };
 }
 export type SwarmBoardView = Extract<ReturnType<typeof readSwarmBoardView>, { ok: true }>;

@@ -160,7 +160,7 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
   const tool = defineAgentTool({
     name: "team_swarm_board",
     title: "蜂群共享黑板",
-    description: "read 可按 taskId 过滤，limit 默认40最大256，sinceRevision 增量或 beforeRevision 回翻。events 用 afterSeq 或 beforeSeq，最多100条。写入带 operationId 和 expectedVersion（任务版本、接受契约用契约版本、无任务用黑板 revision）。post 除 contract 外可省略 expectedVersion。mention 指定 toAgentId、toTaskId、toRoleId 之一。常驻工人用 claim_next（workerVersion），update、post_tasks、propose_tasks 带 claimId（claimVersion），done 附 evidence 可带 next。旧运行先 claim 再 in_progress。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt 和 feedback。resolve 可 reprioritize、cancel_task、split_task、settle_task、approve_task、reject_task、drop_task、settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏的运行（版本 0）。",
+    description: "read 用 taskId 查详情，limit 默认40最大256，sinceRevision 增量或 beforeRevision 回翻。events 用 afterSeq/beforeSeq，最多100条。写入传 operationId 和 expectedVersion（任务版本、接受契约用契约版本、无任务用 revision）。post 发 finding/blocker/evidence/contract/mention，除 contract 外可省版本。mention 选 toAgentId/toTaskId/toRoleId。常驻工人 claim_next 用 workerVersion，update/post_tasks/propose_tasks 带 claimId（版本用 claimVersion），done 附 evidence 可带 next。旧运行先 claim 再 in_progress。仅任务含 claimScopes 时需用 claim_files、release_files（带 paths 与 attempt）动态认领；静态 writePaths 在 claim 任务后可直接写入，无需 claim_files。send_back 带 attempt、feedback。resolve 可 reprioritize/cancel_task/split_task/settle_task/approve_task/reject_task/drop_task/settle_returned_worktree（旧 attempt、黑板版本）。仅指挥可 set_brief、结束或重置损坏运行（版本0）。",
     input: swarmBoardInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {
@@ -170,8 +170,13 @@ export function createSwarmBoardTool(runtime: SwarmRuntimeService, isReady = () 
         let text = "**蜂群黑板** · " + result.status + " · 修订 " + result.revision;
         if ("tasks" in result) {
           text += " · 可见任务 " + result.tasks.length + " · 消息 " + result.messages.length;
-          if (result.omittedOlderMessages > 0) {
-            text += `/${result.totalMessages}（较早 ${result.omittedOlderMessages} 条未展示，可用 beforeRevision:${result.firstReturnedRevision}、sinceRevision:0+limit:256 或 taskId 过滤读取）`;
+          if (result.hasOlderMessages) {
+            const { omittedOlderMessages, omittedOlderContracts, firstReturnedRevision } = result;
+            if (omittedOlderMessages) text += `/${result.totalMessages}`;
+            const older = omittedOlderContracts
+              ? `还有 ${omittedOlderMessages} 条消息、${omittedOlderContracts} 份契约`
+              : `较早 ${omittedOlderMessages} 条未展示`;
+            text += `（${older}，可用 beforeRevision:${firstReturnedRevision} 继续读取）`;
           }
         }
         return swarmResponse(text, result);
@@ -187,7 +192,7 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
   const tool = defineAgentTool({
     name: "team_swarm_plan",
     title: "蜂群批量派发计划",
-    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。pool 按角色调容，空数组仅追加，count=0 缩容，expectedVersion 可填 poolVersion。原样重试沿用 operationId。claimScopes 指定认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
+    description: `提交 tasks 或 fanout（targets 为范围字符串，模板用 {scope}/{index}），每批 1–${MAX_SWARM_PLAN_BATCH} 项。pool 按角色指定目标工人数，空数组仅追加，单独传 pool 可调容，count=0 缩容，expectedVersion 填 poolVersion。原样重试沿用 operationId。claimScopes 指定按需认领范围。brief 指定运行目标，required 须先 set_brief 等待确认。worktree 可用 existingWorkspaceId。autoDispatch:false 本批手动。服务端直派勿重复创建或订阅，仅执行非空 dispatches。`,
     input: swarmPlanInputSchema,
     async execute(input, { agent, paseo, signal }) {
       try {

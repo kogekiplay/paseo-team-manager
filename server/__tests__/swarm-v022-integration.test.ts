@@ -11,7 +11,7 @@ import {
 } from "../../shared/swarm-mode.ts";
 import { enqueueSwarmTasks, reprioritizeSwarmTask } from "../../shared/swarm-task-pool.ts";
 import type { SwarmUpdatesEvent } from "../../shared/contracts.ts";
-import { MAX_SWARM_RECENT_POOL_RECEIPTS, SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
+import { MAX_SWARM_MESSAGES, MAX_SWARM_RECENT_POOL_RECEIPTS, postSwarmMessage, SwarmFailureSchema, type SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
 import { digest, SWARM_WORKSPACE_RECEIPT_KEY } from "../swarm-dispatch-recovery.ts";
@@ -737,6 +737,398 @@ test("pool tool errors identify each public CAS source without disclosing anothe
   assert.match(JSON.stringify(ended.structuredContent), /finding/);
 });
 
+test("commander read indexes 128 large tasks and fetches one full task on demand", async t => {
+  const f = await fixture(t);
+  const goal = "g".repeat(2048);
+  for (let batch = 0; batch < 4; batch++) {
+    const tasks = Array.from({ length: 32 }, (_, i) => ({ ...task("task-" + (batch * 32 + i)), goal }));
+    await f.plan({ operationId: "batch-" + batch, tasks, pool: [] });
+  }
+  const index = success(await f.board({ action: "read", includeCompleted: true }));
+  assert.ok("tasks" in index);
+  assert.equal(index.tasks.length, 128);
+  const chars = JSON.stringify(index).length;
+  t.diagnostic("128 tasks, 2048 characters per goal, " + chars + " characters in index response");
+  assert.ok(chars < 20_000, String(chars));
+  assert.match(index.taskDetailHint!, /taskId/);
+  const pending = success(await f.board({ action: "read" }));
+  assert.ok("tasks" in pending);
+  assert.match(pending.taskDetailHint!, /includeCompleted:true/);
+  for (const row of index.tasks) {
+    for (const key of ["goal", "evidence", "claims", "participations", "settlementSummary", "writePaths"]) {
+      assert.ok(!(key in row), key);
+    }
+  }
+  const detail = success(await f.board({ action: "read", taskId: "task-127" }));
+  assert.partialDeepStrictEqual(detail, { tasks: [{ taskId: "task-127", goal, writePaths: [] }] });
+});
+
+for (const collaborative of [false, true]) {
+  test("worker read exposes only direct dependencies and one claim, collaborative=" + collaborative, async t => {
+    const f = await fixture(t);
+    await f.plan({ operationId: "deps", pool: pool(2), tasks: [
+      task("ancestor"), { ...task("first"), dependsOn: ["ancestor"] }, task("second"),
+      { ...task("ship"), dependsOn: ["first", "second"], ...(collaborative && {
+        claimMode: "collaborative", settlement: "all", maxParticipants: 2,
+      }) },
+    ] });
+    for (let i = 0; i < 3; i++) {
+      const claim = await f.pull();
+      const { taskId } = claim;
+      const expectedVersion = f.state().board.tasks.find(row => row.taskId === taskId)!.version;
+      for (const kind of ["finding", "blocker", "evidence", "contract"]) {
+        success(await f.board({ action: "post", messageKind: kind, taskId, expectedVersion,
+          operationId: kind + taskId, body: kind + " from " + taskId,
+          ...(kind === "contract" && { contractKey: "api-" + taskId }) }, f.agent()));
+      }
+      await f.done(claim);
+    }
+    const claim = await f.pull(1);
+    assert.equal(claim.taskId, "ship");
+    const note = "building artifacts";
+    success(await f.board({ action: "update", status: "in_progress", operationId: "start", taskId: "ship",
+      expectedVersion: claim.version, claimId: claim.claimId, summary: note }, f.agent(1)));
+    for (const input of [{}, { taskId: "ship" }]) {
+      const result = success(await f.board({ action: "read", ...input }, f.agent(1)));
+      assert.ok("tasks" in result && result.dependencies);
+      assert.equal(result.claim?.claimId, claim.claimId);
+      assert.ok(!("claims" in result.tasks[0]));
+      assert.equal(JSON.stringify(result).split(note).length, 2);
+      assert.deepEqual(result.dependencies.map(row => row.taskId), ["first", "second"]);
+      for (const row of result.dependencies) {
+        assert.equal(row.evidence, "verified " + row.taskId);
+        assert.deepEqual(row.messages.map(message => message.body),
+          ["finding", "blocker", "evidence", "contract"].map(kind => kind + " from " + row.taskId));
+      }
+      assert.doesNotMatch(JSON.stringify(result), /from ancestor|verified ancestor/);
+    }
+    const hidden = success(await f.board({ action: "read", taskId: "ancestor" }, f.agent(1)));
+    assert.partialDeepStrictEqual(hidden, { tasks: [], messages: [] });
+    assert.ok(!("dependencies" in hidden));
+    const upstream = success(await f.board({ action: "read", taskId: "first" }, f.agent(1)));
+    assert.ok("tasks" in upstream && !("dependencies" in upstream));
+    assert.partialDeepStrictEqual(upstream.tasks[0], { taskId: "first", evidence: "verified first" });
+    assert.equal(upstream.messages.length, 4);
+    assert.doesNotMatch(JSON.stringify(upstream), /ancestor|verified second/);
+    const commander = success(await f.board({ action: "read", taskId: "ship" }));
+    assert.ok("tasks" in commander);
+    assert.equal(JSON.stringify(commander).split(note).length, 2);
+    assert.ok(!("dependencies" in commander));
+  });
+}
+
+test("both dependency reads enforce the same frozen recipient and claim for each kind", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "deps", pool: pool(2), tasks: [
+    task("api"), { ...task("ship"), dependsOn: ["api"] },
+  ] });
+  const source = await f.pull();
+  const post = async (kind: string, body: string, toAgentId?: string) => {
+    const row = f.state().board.tasks[0];
+    success(await f.board({ action: "post", messageKind: kind, operationId: body,
+      taskId: row.taskId, expectedVersion: row.version, body, toAgentId,
+      ...(kind === "contract" && { contractKey: "api-spec" }) }, row.status === "done" ? f.root : f.agent()));
+  };
+  for (const kind of ["finding", "evidence", "blocker", "mention"]) {
+    await post(kind, "private-" + kind, f.root.id);
+  }
+  await post("contract", "private-contract");
+  await post("contract", "open-contract");
+  await post("finding", "open-finding");
+  await f.done(source);
+  const next = await f.pull(1);
+  await post("evidence", "direct-evidence", f.agent(1).id);
+  await post("finding", "previous-claim", f.agent(1).id);
+  // Older snapshots can contain addressed contracts. Use two versions of
+  // the same key so a matching key alone cannot authorize the private body.
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => {
+    const board = structuredClone(state.board);
+    board.messages.find(row => row.body === "private-contract")!.toAgentIds = [f.root.id];
+    board.messages.find(row => row.body === "previous-claim")!.recipientBindings![0].claimId = "old";
+    return { board };
+  }));
+  const read = async (taskId: string) => success(await f.board({ action: "read", taskId }, f.agent(1)));
+  for (const view of [await read(next.taskId), await read("api")]) {
+    const json = JSON.stringify(view);
+    assert.doesNotMatch(json, /private-|previous-claim/);
+    for (const body of ["open-finding", "open-contract", "direct-evidence"]) {
+      assert.equal(json.split(body).length, 2, json);
+    }
+  }
+});
+
+test("a returning worker reads each upstream contract once with its new claim's permissions", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "deps", pool: pool(1), tasks: [
+    task("api"), { ...task("ship"), dependsOn: ["api"], contractRefs: ["spec@2"] },
+  ] });
+  const source = await f.pull();
+  const expectedVersion = f.state().board.tasks[0].version;
+  success(await f.board({ action: "post", messageKind: "finding", taskId: "api", operationId: "direct",
+    body: "private-finding", toAgentId: f.root.id, expectedVersion }, f.agent()));
+  const extra = "unique-prefix" + "界".repeat(1800);
+  success(await f.board({ action: "post", messageKind: "contract", contractKey: "extra",
+    taskId: "api", operationId: "extra", contractValue: extra, expectedVersion }, f.agent()));
+  for (const body of ["private-contract", "shared-contract"]) {
+    success(await f.board({ action: "post", messageKind: "contract", contractKey: "spec",
+      taskId: "api", operationId: body, body, expectedVersion }, f.agent()));
+  }
+  success(await f.board({ action: "resolve", resolution: "accept_contract", operationId: "accept",
+    contractKey: "spec", expectedVersion: 2 }));
+  await f.done(source);
+  await f.pull();
+  success(await f.runtime["store"].mutateRoot(scope.serverId, f.root.id, state => {
+    const board = structuredClone(state.board);
+    board.messages.find(row => row.body === "private-contract")!.toAgentIds = [f.root.id];
+    return { board };
+  }));
+  for (const taskId of [undefined, "ship", "api"]) {
+    const result = success(await f.board({ action: "read", taskId }, f.agent()));
+    const json = JSON.stringify(result);
+    assert.doesNotMatch(json, /private-/);
+    assert.equal(json.split("shared-contract").length, 2);
+    assert.equal(json.split("unique-prefix").length, 2);
+    assert.ok(json.includes(extra));
+  }
+  // The proposal preview is already in the handoff. Charging for it again
+  // would force a second page even though all visible rows fit.
+  for (let i = 0; i < 3; i++) {
+    success(await f.board({ action: "post", messageKind: "finding", taskId: "ship",
+      operationId: "note-" + i, body: i + "界".repeat(1350), expectedVersion: f.state().board.tasks[1].version }, f.agent()));
+  }
+  const all = success(await f.board({ action: "read", limit: 40 }, f.agent()));
+  assert.ok("contracts" in all);
+  assert.ok(Buffer.byteLength(JSON.stringify({ messages: all.messages, contracts: all.contracts })) <= 16 * 1024);
+  const page = success(await f.board({ action: "read" }, f.agent()));
+  assert.ok("messages" in page);
+  assert.deepEqual(page.messages.map(row => row.messageId), all.messages.map(row => row.messageId));
+});
+
+test("dependency reads page retained contracts after both proposals leave the message ring", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "deps", pool: pool(2), tasks: [
+    task("api"), { ...task("ship"), dependsOn: ["api"] },
+  ] });
+  const source = await f.pull();
+  const start = f.state().board.revision;
+  const older = "older interface " + "旧".repeat(3400);
+  const body = "public interface " + "界".repeat(3400);
+  success(await f.board({ action: "post", taskId: "api", operationId: "earlier",
+    messageKind: "contract", contractKey: "earlier", contractValue: older,
+    expectedVersion: f.state().board.tasks[0].version }, f.agent()));
+  success(await f.board({ action: "post", taskId: "api", operationId: "contract",
+    messageKind: "contract", contractKey: "spec", contractValue: body,
+    expectedVersion: f.state().board.tasks[0].version }, f.agent()));
+  await f.done(source);
+  await f.pull(1);
+  const { rootCommanderId, serverId, runId, generation } = f.state().board;
+  const actor = { rootCommanderId, serverId, runId, generation, agentId: rootCommanderId, roleId: "commander", bound: true };
+  success(await f.runtime["store"].mutateRoot(serverId, rootCommanderId, state => {
+    let board = state.board;
+    for (let i = 0; i <= MAX_SWARM_MESSAGES; i++) {
+      board = success(postSwarmMessage(board, { actor, operationId: "post-" + i, nowMs: Date.now(),
+        summary: "progress", body: "progress " + i, kind: "finding" })).board;
+    }
+    return { board };
+  }));
+  assert.ok(f.state().board.messages.every(row => row.kind !== "contract"));
+  const own = success(await f.board({ action: "read", taskId: "ship" }, f.agent(1)));
+  assert.partialDeepStrictEqual(own, { dependencies: [{ taskId: "api", messages: [{ kind: "contract", body }] }] });
+  const tool = createSwarmBoardTool(f.runtime);
+  const agent = { ...f.agent(1), parentAgentId: f.root.id, title: null, background: false, metadata: {} };
+  const query = { action: "read", taskId: "api" };
+  const read = (page = {}) => tool.execute({ ...query, ...page }, {
+    agent, paseo: f.paseo, notifications, signal: new AbortController().signal,
+  });
+  const detail = await read();
+  assert.partialDeepStrictEqual(detail.structuredContent, {
+    contracts: [{ contractKey: "spec", body }], messages: [],
+    omittedOlderMessages: 0, omittedOlderContracts: 1, hasOlderMessages: true,
+  });
+  const hint = detail.text?.split("\n")[0].match(/0 条消息、1 份契约.*beforeRevision:(\d+)/);
+  assert.ok(hint);
+  const previous = await read({ beforeRevision: Number(hint[1]) });
+  assert.partialDeepStrictEqual(previous.structuredContent, {
+    contracts: [{ contractKey: "earlier", body: older }], messages: [], hasOlderMessages: false,
+  });
+  assert.doesNotMatch(previous.text!, /omittedOlderContracts|beforeRevision:/);
+
+  const first = success(await f.board({ ...query, sinceRevision: start }, f.agent(1)));
+  assert.ok("contracts" in first);
+  assert.deepEqual(first.contracts.map(row => row.body), [older]);
+  assert.equal(first.nextRevision, first.contracts[0].revision);
+  const next = await read({ sinceRevision: first.nextRevision });
+  assert.partialDeepStrictEqual(next.structuredContent, { contracts: [{ body }], nextRevision: f.state().board.revision });
+
+  for (const operationId of ["note-1", "note-2"]) {
+    success(await f.board({ action: "post", taskId: "api", operationId, messageKind: "finding", body: operationId,
+      expectedVersion: f.state().board.tasks[0].version }));
+  }
+  const mixed = await read({ limit: 1 });
+  assert.partialDeepStrictEqual(mixed.structuredContent, { messages: [{ body: "note-2" }], contracts: [],
+    omittedOlderMessages: 1, omittedOlderContracts: 2, hasOlderMessages: true });
+  assert.match(mixed.text!.split("\n")[0], /1 条消息、2 份契约.*beforeRevision:\d+/);
+});
+
+for (const count of [3, 6]) {
+  test("preserve dependency evidence up to 24 KiB and retrieve a full submission by ID, count=" + count, async t => {
+    const f = await fixture(t);
+    const dependsOn = Array.from({ length: count }, (_, i) => "dep-" + i);
+    const evidence = (taskId: string) => taskId + "中".repeat(1490);
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [
+      ...dependsOn.map(task), { ...task("ship"), dependsOn },
+    ] });
+    for (const taskId of dependsOn) {
+      const claim = await f.pull();
+      const version = f.state().board.tasks.find(row => row.taskId === taskId)!.version;
+      success(await f.board({ action: "post", messageKind: "finding", operationId: "post-" + taskId,
+        taskId, expectedVersion: version, body: "older message" }, f.agent()));
+      success(await f.board({ action: "update", status: "done", operationId: "finish-" + taskId,
+        taskId, claimId: claim.claimId, expectedVersion: claim.version, evidence: evidence(taskId) }, f.agent()));
+    }
+    await f.pull();
+    const result = success(await f.board({ action: "read", taskId: "ship" }, f.agent()));
+    assert.ok("tasks" in result && result.dependencies);
+    assert.ok(Buffer.byteLength(result.dependencies.map(row => row.evidence).join("")) <= 24 * 1024);
+    assert.deepEqual(result.dependencies.map(row => row.taskId), dependsOn);
+    for (const row of result.dependencies) {
+      assert.partialDeepStrictEqual(row, { messages: [], omittedOlderMessages: 1, status: "done", title: "Review " + row.taskId });
+      if (count === 3) {
+        assert.equal(row.evidence, evidence(row.taskId));
+        assert.ok(!("evidenceTruncated" in row));
+      } else {
+        assert.ok(row.evidence?.startsWith(row.taskId));
+        assert.ok("evidenceTruncated" in row && row.evidenceTruncated && "evidenceHint" in row && typeof row.evidenceHint === "string");
+        assert.match(row.evidenceHint, /taskId/);
+      }
+    }
+    const detail = success(await f.board({ action: "read", taskId: dependsOn[0] }, f.agent()));
+    assert.partialDeepStrictEqual(detail, { tasks: [{ taskId: dependsOn[0], evidence: evidence(dependsOn[0]) }] });
+  });
+}
+
+test("dependency and task reads identify permanently shortened evidence", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "deps", pool: pool(1), tasks: [task("api"), { ...task("ship"), dependsOn: ["api"] }] });
+  await f.done(await f.pull());
+  await f.pull();
+  const state = f.state();
+  const tasks = state.board.tasks.map(row => row.taskId === "api" ? { ...row, evidence: "verified\n…[Swarm 已精简]" } : row);
+  success(await f.runtime["store"].saveState(state, { board: { ...state.board, tasks } }));
+  const notice = { evidenceTruncated: true, evidenceHint: "交付证据原文已缩短。" };
+  assert.partialDeepStrictEqual(success(await f.board({ action: "read" }, f.agent())), { dependencies: [notice] });
+  assert.partialDeepStrictEqual(success(await f.board({ action: "read", taskId: "api" }, f.agent())), { tasks: [notice] });
+  assert.partialDeepStrictEqual(success(await f.board({ action: "read", taskId: "api" })), { tasks: [notice] });
+});
+
+test("read keeps independently written contract titles and removes repeated prefixes", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [], tasks: [task("api")] });
+  for (const [contractKey, summary] of [["one", "API"], ["two", "Another title"]]) {
+    success(await f.board({ action: "post", operationId: contractKey, taskId: "api", expectedVersion: 1,
+      messageKind: "contract", contractKey, body: "API body", summary }));
+  }
+  const result = success(await f.board({ action: "read", taskId: "api" }));
+  assert.ok("contracts" in result);
+  assert.ok(!("title" in result.contracts[0]));
+  assert.ok(!("summary" in result.messages[0]));
+  assert.partialDeepStrictEqual(result.contracts[1], { title: "Another title", body: "API body" });
+  assert.partialDeepStrictEqual(result.messages[1], { contractKey: "two", contractVersion: 1 });
+  assert.ok(result.messages.every(message => !("body" in message)));
+  assert.equal(JSON.stringify(result).split("API body").length, 3);
+  assert.equal(JSON.stringify(result).split("Another title").length, 2);
+});
+
+test("contract pages count the full serialized content once and advance past an oversized revision", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [], tasks: [task("api")] });
+  const start = f.state().board.revision;
+  for (let i = 0; i < 4; i++) {
+    success(await f.board({ action: "post", messageKind: "contract", taskId: "api", expectedVersion: 1,
+      operationId: "long-" + i, contractKey: "api-" + i, contractValue: i + "界".repeat(4000) }));
+  }
+  const read = async (input = {}) => {
+    const result = success(await f.board({ action: "read", taskId: "api", ...input }));
+    assert.ok("contracts" in result);
+    return result;
+  };
+  const latest = await read();
+  assert.deepEqual(latest.contracts.map(row => row.contractKey), ["api-3"]);
+  assert.equal(latest.omittedOlderMessages, 3);
+  assert.ok(Buffer.byteLength(JSON.stringify([latest.messages, latest.contracts])) <= 16 * 1024);
+  assert.equal((await read({ beforeRevision: latest.firstReturnedRevision })).contracts[0].contractKey, "api-2");
+  assert.equal((await read({ limit: 4 })).contracts.length, 4);
+  const first = await read({ sinceRevision: start });
+  assert.equal(first.contracts[0].contractKey, "api-0");
+  assert.equal(first.nextRevision, start + 1);
+  assert.equal((await read({ sinceRevision: first.nextRevision })).contracts[0].contractKey, "api-1");
+  const before = f.state().board.revision;
+  // Accepting a newer version moves all superseded versions to the same revision.
+  for (let i = 0; i < 2; i++) {
+    success(await f.board({ action: "post", messageKind: "contract", taskId: "api", expectedVersion: 1,
+      operationId: "same-" + i, contractKey: "same", contractValue: i + "合".repeat(4000) }));
+  }
+  success(await f.board({ action: "resolve", resolution: "accept_contract", operationId: "accept",
+    contractKey: "same", expectedVersion: 2 }));
+  const oversized = await read({ sinceRevision: before + 2 });
+  assert.equal(oversized.contracts.length, 2);
+  assert.ok(Buffer.byteLength(JSON.stringify(oversized.contracts)) > 16 * 1024);
+  assert.equal(oversized.nextRevision, before + 3);
+});
+
+test("sinceRevision advances past a single contract larger than 16 KiB", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: [], tasks: [task("api")] });
+  const sinceRevision = f.state().board.revision;
+  const title = "题".repeat(1500);
+  const body = "合".repeat(4096);
+  success(await f.board({ action: "post", messageKind: "contract", taskId: "api", expectedVersion: 1,
+    operationId: "large", contractKey: "large", summary: title, contractValue: body }));
+  success(await f.board({ action: "post", messageKind: "finding", taskId: "api", expectedVersion: 1,
+    operationId: "small", body: "next" }));
+  const page = success(await f.board({ action: "read", sinceRevision }));
+  assert.ok("contracts" in page);
+  assert.partialDeepStrictEqual(page.contracts, [{ title, body }]);
+  assert.ok(Buffer.byteLength(JSON.stringify(page.contracts[0])) > 16 * 1024);
+  assert.equal(page.nextRevision, sinceRevision + 1);
+  const next = success(await f.board({ action: "read", sinceRevision: page.nextRevision }));
+  assert.partialDeepStrictEqual(next, { messages: [{ body: "next" }] });
+});
+
+test("read budgets whole messages by UTF-8 bytes and preserves both paging directions", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("one"), { ...task("two"), dependsOn: ["one"] }] });
+  const claim = await f.pull();
+  const expectedVersion = f.state().board.tasks[0].version;
+  const bodies = Array.from({ length: 8 }, (_, i) => i + "界".repeat(1400));
+  for (const [i, body] of bodies.entries()) {
+    success(await f.board({ action: "post", messageKind: "finding", taskId: "one", expectedVersion,
+      operationId: "msg-" + i, body }, f.agent()));
+  }
+  const page = async (input = {}) => {
+    const view = success(await f.board({ action: "read", taskId: "one", ...input }));
+    assert.ok("messages" in view);
+    assert.ok(view.messages.every(message => !("summary" in message)));
+    return view;
+  };
+  const recent = await page();
+  assert.deepEqual(recent.messages.map(row => row.body), bodies.slice(-3));
+  assert.equal(recent.omittedOlderMessages, 5);
+  const older = await page({ beforeRevision: recent.firstReturnedRevision });
+  assert.deepEqual(older.messages.map(row => row.body), bodies.slice(2, 5));
+  const first = await page({ sinceRevision: 0 });
+  assert.deepEqual(first.messages.map(row => row.body), bodies.slice(0, 3));
+  assert.deepEqual((await page({ sinceRevision: first.nextRevision })).messages.map(row => row.body), bodies.slice(3, 6));
+  assert.deepEqual((await page({ limit: 8 })).messages.map(row => row.body), bodies);
+  await f.done(claim);
+  await f.pull();
+  const result = success(await f.board({ action: "read" }, f.agent()));
+  assert.ok("tasks" in result && result.dependencies);
+  assert.ok(Buffer.byteLength(JSON.stringify(result.dependencies)) <= 12 * 1024);
+  assert.deepEqual(result.dependencies[0].messages.map(row => row.body), bodies.slice(-2));
+  assert.equal(result.dependencies[0].omittedOlderMessages, 6);
+});
+
 test("done+next renames after commit once, even when the title writer throws and the request is replayed", async t => {
   const calls: unknown[] = [];
   const f = await fixture(t, 16, async (paseo, serverId, agentId, title, previousTitle) => {
@@ -1277,7 +1669,7 @@ for (const count of [1, 2]) {
     await finish("completed");
     await bell().flush(f.root.id, agent.id);
     assert.equal(sent.length, 1);
-    assert.match(sent[0], /commander message_posted/);
+    assert.match(sent[0], /first 在问你「Read the contract」/);
     const done = await f.done(claim, true);
     assert.ok("next" in done && done.next?.taskId === "next");
   });
@@ -1365,7 +1757,7 @@ test("host signals: a rejected start after a completed turn alerts once across r
   assert.deepEqual(pauses(), ["turn_failed"]);
   assert.deepEqual(f.state().parentAlerts?.map(a => [a.claimId, a.lastErrorCode]), [[claim.claimId, "TURN_START_FAILED"]]);
   assert.equal(f.queue.size, 1);
-  assert.match([...f.queue.values()][0].text, /TURN_START_FAILED.*用户.*发.*消息.*归档/);
+  assert.match([...f.queue.values()][0].text, /回合启动失败.*用户.*发.*消息.*归档/);
   await f.restart();
   await failStart(settled);
   success(await f.board({ action: "read" }));
@@ -1403,7 +1795,7 @@ test("host signals: an unassigned worker needs its own welcome in the held queue
   await failStart(settled);
   await bell().flush(f.root.id, f.root.id);
   assert.equal(f.state().parentAlerts?.[0].lastErrorCode, "TURN_START_FAILED");
-  assert.match([...f.queue.values()][0].text, /TURN_START_FAILED.*用户.*发.*消息/);
+  assert.match([...f.queue.values()][0].text, /回合启动失败.*用户.*发.*消息/);
   await f.restart();
   await failStart(settled);
   success(await f.board({ action: "read" }));
@@ -1462,7 +1854,7 @@ async function enqueueTurnFailure(f: Awaited<ReturnType<typeof fixture>>) {
   }
   const [queued] = f.queue.values();
   assert.ok(queued, JSON.stringify(f.state().parentAlerts));
-  assert.match(queued.text, /TURN_FAILED/);
+  assert.match(queued.text, /这一轮失败了/);
   return { agent, claim, queued };
 }
 

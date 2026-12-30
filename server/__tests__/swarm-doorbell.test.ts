@@ -8,7 +8,7 @@ import {
   appendSwarmEvents, readSwarmJournal, SwarmEventSchema, type SwarmEventDraft, type SwarmWakeReason,
 } from "../../shared/swarm-events.ts";
 import { SWARM_DOORBELL_LIMITS as limits } from "../../shared/swarm-routing.ts";
-import { initialSwarmDeliveryState, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
+import { initialSwarmDeliveryState, SwarmParentAlertKindSchema, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
 import type { SwarmRunMember } from "../../shared/swarm-scope.ts";
 import {
   stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey, type SwarmDoorbellAgentState, type SwarmDoorbellDependencies,
@@ -134,6 +134,20 @@ function fixture(size = 2) {
   const bell = new SwarmDoorbell(deps);
   return { bell, deps, root, members, key, cursor, host, advance, timers, sent, events, capacity, intent, append,
     locked: () => locked };
+}
+
+for (const kind of SwarmParentAlertKindSchema.options) {
+  test("parent notice names the task and gives a next step for " + kind, t => {
+    const f = fixture();
+    t.after(() => f.bell.dispose());
+    const alert = stageSwarmParentAlert(f.root, f.root, {
+      kind, ticket: f.root.reservations[0], lastErrorCode: "PROVIDER_ERROR",
+    }, 10)!;
+    assert.match(alert.frozenText!, /T0 .*请/);
+    assert.doesNotMatch(alert.frozenText!, /[A-Z]+_[A-Z]+|peer_wake|status_changed/);
+    assert.ok(Buffer.byteLength(alert.frozenText!) <= limits.maxInlineBytes);
+    SwarmRuntimePrivateStateSchema.parse({ parentAlerts: [alert] });
+  });
 }
 
 test("a Root Stall can address itself while ordinary self-mentions stay suppressed", async t => {
@@ -635,7 +649,7 @@ test("late turn.after cannot clear a newer turn, failed/canceled turns pause the
     assert.equal(f.sent.some(send => send.agentId === "w1"), false);
     assert.equal(f.sent[0].agentId, "root");
     assert.equal(f.sent[0].sourceAgentId, "w1");
-    assert.match(f.sent[0].text, outcome === "failed" ? /TURN_FAILED/ : /TURN_CANCELED/);
+    assert.match(f.sent[0].text, outcome === "failed" ? /这一轮失败了/ : /这一轮已取消/);
   }
 });
 
@@ -806,7 +820,7 @@ test("a failed Helper directs a single sanitized alert to its Lead and ignores d
   await f.bell.markTurnEnded("w1", "failed", turn);
   await f.advance(500);
   assert.deepEqual(f.sent.map(send => send.agentId), ["w0"]);
-  assert.match(f.sent[0].text, /TURN_FAILED/);
+  assert.match(f.sent[0].text, /这一轮失败了/);
   assert.equal(f.events.filter(event => event.summary === "TURN_FAILED" && event.deliveryStatus === "queued").length, 1);
 });
 
@@ -964,7 +978,7 @@ test("a separate parent escalation conveys the blocker without exposing the priv
     actorAgentId: "w1", wakeReason: "blocker", taskId: "T1", attempt: 1, escalation: "TASK_BLOCKED" });
   await f.bell.flush("root", "w0");
   assert.equal(f.sent[0]?.agentId, "w0");
-  assert.match(f.sent[0].text, /TASK_BLOCKED/);
+  assert.match(f.sent[0].text, /任务受阻/);
   assert.doesNotMatch(f.sent[0].text, /private thread/);
   assert.equal(f.root.pendingNotifications?.length, 1);
   f.bell.dispose();
@@ -1108,7 +1122,7 @@ test("compacted parent blocker survives without messageId and retires after the 
   f.root.pendingNotifications = [{ fromSeq: direct, throughSeq: alert, needsResync: true }];
   await f.bell.flush("root", "w0");
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].text, /TASK_BLOCKED/);
+  assert.match(f.sent[0].text, /任务受阻/);
   assert.doesNotMatch(f.sent[0].text, /private text/);
   assert.equal(f.root.pendingNotifications.length, 1);
   await f.bell.markAgentRead("root", "w2", direct);
@@ -1288,7 +1302,7 @@ test("a maximum-width task ID still fits one alert without the optional role hea
   f.root.criticalAlerts = [{ kind: "TASK_FAILED", eventSeq: 1, revision: 2, senderAgentId: "w0",
     recipientAgentId: "root", deliveryKey: f.key("root"), taskId, attempt: 1 }];
   await f.bell.flush("root", "root");
-  assert.ok(f.sent[0].text.includes(taskId + " #1 TASK_FAILED"));
+  assert.ok(f.sent[0].text.includes(taskId + " 任务失败了"));
   assert.ok(Buffer.byteLength(f.sent[0].text) <= limits.maxInlineBytes);
   assert.deepEqual(f.root.criticalAlerts, []);
   f.bell.dispose();
@@ -1682,7 +1696,7 @@ test("retired Lead without a receipt returns its frozen and later counts to the 
   await setImmediate();
   await f.advance(limits.mergeWindowMs);
   assert.equal(f.sent.length, 1);
-  assert.deepEqual(f.sent[0].text.match(/PARENT_ALERT_OVERFLOW \+\d+/g), ["PARENT_ALERT_OVERFLOW +5"]);
+  assert.deepEqual(f.sent[0].text.match(/另有 \d+ 条告警待处理/g), ["另有 5 条告警待处理"]);
 });
 
 test("new alert text collapses all Unicode line breaks and legacy frozen bodies use separate overflow rows", t => {
@@ -1691,7 +1705,7 @@ test("new alert text collapses all Unicode line breaks and legacy frozen bodies 
   const ticket = f.root.reservations[0];
   ticket.taskId = f.root.board.tasks[0].taskId = "A\u2028B\u2029C";
   const first = stageSwarmParentAlert(f.root, f.root, { ticket, kind: "turn_failed" }, 10)!;
-  assert.match(first.frozenText!, /^A B C #1/);
+  assert.match(first.frozenText!, /^A B C .*这一轮失败了/);
   f.root.parentAlerts = Array.from({ length: 256 }, (_, index) => ({
     ...first, digest: index.toString(16).padStart(64, "0"), messageId: "legacy-" + index,
     status: "frozen", frozenRecipientId: "root", frozenSourceAgentId: "w0", frozenText: "A\u2028B\u2029C",
@@ -1738,8 +1752,8 @@ test("a confirmed retired Lead receipt redirects only its post-freeze overflow",
   await setImmediate();
   await f.advance(limits.mergeWindowMs);
   assert.deepEqual(f.sent.map(send => send.agentId), ["root"]);
-  assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+4/);
-  assert.doesNotMatch(f.sent[0].text, /TURN_FAILED/);
+  assert.match(f.sent[0].text, /另有 4 条告警待处理/);
+  assert.doesNotMatch(f.sent[0].text, /这一轮失败了/);
 });
 
 test("an empty retired Lead queue authorizes a single new Root ID after backoff and peer re-enable", async t => {
@@ -1827,10 +1841,10 @@ test("settling a live Lead refills a full frozen outbox in recipient order and r
     { status: "pending", escalatedToRoot: true, overflowCount: 3 });
   await setImmediate();
   await f.advance(limits.mergeWindowMs);
-  assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+3/);
+  assert.match(f.sent[0].text, /另有 3 条告警待处理/);
   assert.deepEqual(f.root.parentAlertOverflows, []);
   await f.advance(limits.minRecipientIntervalMs);
-  assert.match(f.sent[1].text, /PARENT_ALERT_OVERFLOW \+2/);
+  assert.match(f.sent[1].text, /另有 2 条告警待处理/);
 });
 
 for (const completion of ["batch", "read"]) {
@@ -1861,7 +1875,7 @@ for (const completion of ["batch", "read"]) {
     assert.notEqual(next.messageId, alert.messageId);
     await setImmediate();
     await f.advance(limits.minRecipientIntervalMs);
-    assert.match(f.sent.at(-1)!.text, /PARENT_ALERT_OVERFLOW \+2/);
+    assert.match(f.sent.at(-1)!.text, /另有 2 条告警待处理/);
     assert.equal(f.root.parentAlerts![0].status, "settled");
   });
 }
@@ -1947,7 +1961,7 @@ for (const accepted of [true, false]) {
     };
     await f.bell.flush("root", "root");
     await f.bell.settleDraining("root");
-    assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+3/);
+    assert.match(f.sent[0].text, /另有 3 条告警待处理/);
     assert.equal(f.root.parentAlerts![0].status, accepted ? "settled" : "suppressed");
     assert.deepEqual(f.root.journal!.events.filter(e => e.summary === "PARENT_ALERT_OVERFLOW")
       .map(e => [e.deliveryStatus, e.count]), [["suppressed", accepted ? 2 : 5]]);
@@ -1988,7 +2002,7 @@ test("reading between freeze and send returns both overflow counts and retires t
   f.root.peerWakeEnabled = true;
   await f.advance(limits.minRecipientIntervalMs);
   await f.bell.flush("root", "root");
-  assert.match(f.sent[0].text, /PARENT_ALERT_OVERFLOW \+5/);
+  assert.match(f.sent[0].text, /另有 5 条告警待处理/);
   assert.equal(f.root.parentAlerts![0].frozenOverflowCount, undefined);
 });
 

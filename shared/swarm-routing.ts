@@ -7,7 +7,7 @@ import type { SwarmWorkerPool } from "./swarm-worker-pool.ts";
 import type { SwarmReservationLedger } from "./swarm-capacity.ts";
 import { SwarmEventSchema, type SwarmEvent, type SwarmWakeReason } from "./swarm-events.ts";
 import { isSafeSwarmPublicId, sanitizeSwarmPublicSummary, sanitizeSwarmReadableMessage, swarmUtf8ByteLength } from "./swarm-plan.ts";
-import { MAX_SWARM_WAKE_ATTEMPTS, swarmDeliveryKey, type SwarmDeliveryState } from "./swarm-runtime-state.ts";
+import { MAX_SWARM_WAKE_ATTEMPTS, swarmDeliveryKey, type SwarmDeliveryState, type SwarmParentAlertKind } from "./swarm-runtime-state.ts";
 import { isSwarmRunMember, matchesSwarmRunScope, type SwarmRunMember } from "./swarm-scope.ts";
 
 export const SWARM_DOORBELL_LIMITS = Object.freeze({
@@ -196,6 +196,32 @@ function addressedTo(board: SwarmBoard, message: AddressedMessage, member: Swarm
       receipt.taskId === member.taskId && receipt.attempt === member.attempt)));
 }
 
+function readableDelivery(board: SwarmBoard, message: SwarmMessage, member: SwarmRoutingMember) {
+  if (message.toAgentIds.length) return addressedTo(board, message, member);
+  // A historical role or task selector alone cannot prove a current binding.
+  return !message.toTaskId && !message.toTaskIds.length && !message.toRoleIds.length;
+}
+
+/** Both the inline handoff and a dependency read use the original audience.
+ * Contract acceptance can change the revision, so match the proposal by version. */
+export function projectSwarmDependencies(context: SwarmRoutingContext, viewerAgentId: string) {
+  const { board } = context;
+  const member = memberFor(context, viewerAgentId);
+  const own = member && board.tasks.find(task => task.taskId === member.taskId);
+  if (!member || !own || (member.workerId && !member.claimId)) return { messages: [], contracts: [] };
+  const ids = new Set(own.dependsOn);
+  const messages = board.messages.filter(message => message.taskId && ids.has(message.taskId) &&
+    message.kind !== "mention" && readableDelivery(board, message, member));
+  const contracts = board.contracts.filter(contract => {
+    if (!contract.taskId || !ids.has(contract.taskId)) return false;
+    const proposal = board.messages.find(message => message.kind === "contract" &&
+      message.contractKey === contract.contractKey && message.contractVersion === contract.version);
+    // The contract outlives its message. Current proposals cannot be addressed.
+    return !proposal || readableDelivery(board, proposal, member);
+  });
+  return { messages: readableMessages(messages, viewerAgentId, false, "board"), contracts };
+}
+
 function visibility(context: SwarmRoutingContext, viewerAgentId: string) {
   const viewer = memberFor(context, viewerAgentId);
   if (!viewer || (viewer.workerId && !viewer.claimId)) return;
@@ -205,9 +231,8 @@ function visibility(context: SwarmRoutingContext, viewerAgentId: string) {
   const contracts = new Set(visible.flatMap(task => task.contractRefs.map(ref => ref.contractKey)));
   const canReadMessage = (message: SwarmMessage) => {
     if (root || message.authorAgentId === viewerAgentId) return true;
-    if (message.toAgentIds.length) return addressedTo(context.board, message, viewer);
-    // Historical role-only messages have no evidence identifying earlier recipients.
-    if (message.toRoleIds.length || message.toTaskIds.length || message.toTaskId) return false;
+    if (!readableDelivery(context.board, message, viewer)) return false;
+    if (message.toAgentIds.length) return true;
     return !!((message.taskId && tasks.has(message.taskId)) ||
       (message.kind === "contract" && message.contractKey && contracts.has(message.contractKey)));
   };
@@ -216,15 +241,23 @@ function visibility(context: SwarmRoutingContext, viewerAgentId: string) {
 
 export function projectVisibleSwarmMessages(
   context: SwarmRoutingContext, viewerAgentId: string, audience: "public" | "board" = "public",
+  dependencyId?: string,
 ) {
   const view = visibility(context, viewerAgentId);
   if (!view) return [];
+  if (dependencyId && audience === "board") {
+    return projectSwarmDependencies(context, viewerAgentId).messages.filter(message => message.taskId === dependencyId);
+  }
+  return readableMessages(context.board.messages.filter(view.canReadMessage), viewerAgentId, view.root, audience);
+}
+
+function readableMessages(messages: SwarmMessage[], viewerAgentId: string, root: boolean, audience: "public" | "board") {
   // A public dashboard must still recognize and reject a summary synthesized from a private body.
   const sanitize = audience === "board" ? sanitizeSwarmReadableMessage : sanitizeSwarmPublicSummary;
-  return context.board.messages.filter(view.canReadMessage).map(({ operationId, fingerprint, recipientBindings,
+  return messages.map(({ operationId, fingerprint, recipientBindings,
     ...message }: AddressedMessage) => ({
     ...message,
-    toAgentIds: view.root || message.authorAgentId === viewerAgentId ? [...message.toAgentIds] :
+    toAgentIds: root || message.authorAgentId === viewerAgentId ? [...message.toAgentIds] :
       message.toAgentIds.filter(id => id === viewerAgentId),
     summary: sanitize(message.summary, MAX_SWARM_MESSAGE_CHARS),
     body: sanitize(message.body, MAX_SWARM_MESSAGE_CHARS),
@@ -686,11 +719,131 @@ function publicToken(text: string | undefined) {
     !/[\s"'\x60\\]/.test(text) ? text : "";
 }
 
+type WakeMessage = Pick<SwarmMessage, "messageId" | "kind" | "body">;
+
 interface DoorbellWakeInput {
   events: readonly SwarmEvent[];
   afterSeq: number;
   needsResync?: boolean;
   targetRoleId?: string;
+  taskId?: string;
+  wakeReason?: SwarmWakeReason;
+  messages?: readonly WakeMessage[];
+}
+
+const blockedNotice = "任务受阻，请查看阻塞原因并协助解决。";
+
+export function containsBlockedNotice(text?: string) {
+  return !!text && (text.includes(blockedNotice) || /(?:^|\s)TASK_BLOCKED(?:\s|$)/.test(text));
+}
+
+const alertNotices: Record<SwarmParentAlertKind, string> = {
+  turn_failed: "的工人这一轮失败了",
+  turn_error_output: "的工人返回了错误",
+  turn_canceled: "的工人这一轮已取消",
+  turn_lost: "的工人这一轮没传回结果",
+  task_failed: "任务失败了，请带上 taskId 读取任务详情，核对失败原因。",
+  agent_exited_unsubmitted: "的工人已退出，尚未提交结果，请核对任务进度。",
+  lead_exited_with_children: "的组长已退出，请接手检查未完成的子任务。",
+  dispatch_failed: "派发失败，请先核对工人状态和派发权限。",
+  dispatch_outcome_unknown: "的派发结果尚未确认，请先核对工人是否已创建。",
+  reservation_timeout: "的工人预留已超时，请先核对工人状态。",
+  task_stalled: "长时间没有进展，请联系负责人核实进度。",
+  capacity_starved: "一直在等待可用名额，请检查并发上限和正在运行的任务。",
+  orphan_task: "暂时无法推进，请检查负责人和前置任务的状态。",
+};
+
+export function swarmAlertNotice(kind: SwarmParentAlertKind, code?: string,
+  recovery: { userCanceled?: boolean; collaborative?: boolean; activeHelpers?: boolean } = {}) {
+  if (code === "TURN_START_FAILED") {
+    return "回合启动失败，队列可能已挂起。请用户打开该会话发一条消息，或归档该会话后换人。";
+  }
+  if (kind === "task_stalled" && code === "TASK_BLOCKED") return blockedNotice;
+  if (kind.startsWith("turn_")) {
+    const outcome = kind === "turn_error_output" && code === "UPSTREAM_TIMEOUT"
+      ? "的工人等待模型响应超时" : alertNotices[kind];
+    const resume = kind === "turn_canceled" || recovery.userCanceled
+      ? "请用户亲自在该会话发消息，新回合成功后才会恢复"
+      : "请先发消息让它继续";
+    const others = recovery.collaborative ? "等其他认领人退出，" : "";
+    const children = recovery.activeHelpers ? "处理完子任务，" : "";
+    return outcome + "，" + resume + "。要换人，先归档该会话，" + others + children +
+      "再用 resolve 的 reassign_task 让任务重新排队。";
+  }
+  if (kind === "dispatch_failed") {
+    if (code === "WORKSPACE_CREATE_UNAUTHORIZED") return "派发失败，缺少创建工作区的权限。请用户检查工作区授权。";
+    if (code === "TOOL_DISABLED") return "派发失败，创建工人的工具已停用。请用户检查工具设置。";
+  }
+  return alertNotices[kind];
+}
+
+const stallNotices = new Map([
+  ["directed_request", "还有未读消息，请查看黑板。"],
+  ["continue_work", "正在等待你继续，请检查任务并更新进度。"],
+  ["dispatch_ready", "已就绪，请核对任务的认领情况。"],
+  ["unblock_task", blockedNotice],
+  ["review", "有待确认的事项，请用 read 加 includeCompleted:true 查看黑板。"],
+  ["stalled_lead", "的子任务已结束，请汇总交付结果。"],
+  ["orphan_task", alertNotices.orphan_task],
+]);
+
+function wakeNotice(event: SwarmEvent, message: WakeMessage | undefined, previewChars: number) {
+  if (event.kind === "message_posted") {
+    const type = message?.kind;
+    const label = type === "mention" ? "在问你" : type === "contract" ? "提交了契约" :
+      type === "blocker" ? "需要协助" : type === "evidence" ? "提交了交付证据" : "有新消息";
+    // Check the full body before shortening it. A private path or a diagnostic
+    // at the end must suppress the entire preview.
+    const preview = message && previewChars ? sanitizeSwarmPublicSummary(message.body, previewChars) : "";
+    if (!preview || preview === "[REDACTED]") return label + "。";
+    const suffix = message && message.body.length > previewChars ? "…" : "";
+    return label + "「" + preview + suffix + "」";
+  }
+  if (event.kind === "peer_wake") {
+    const code = event.summary ?? "";
+    if (code === "TASK_BLOCKED") return blockedNotice;
+    const kind = code.toLowerCase();
+    if (Object.hasOwn(alertNotices, kind)) return swarmAlertNotice(kind as SwarmParentAlertKind);
+    if (event.wakeReason === "stall") return stallNotices.get(code) ?? alertNotices.task_stalled;
+    if (event.wakeReason === "completion") return "已完成，请复核交付结果。";
+    if (event.wakeReason === "dependency") return "已就绪，请核对任务和依赖。";
+    if (event.wakeReason === "contract") return "的契约已更新，请核对接口约定。";
+    if (event.wakeReason === "blocker") return blockedNotice;
+    return "有消息等你查看。";
+  }
+  switch (event.kind) {
+    case "status_changed":
+      switch (event.toStatus) {
+        case "done": return "已完成，请复核交付结果。";
+        case "failed": return alertNotices.task_failed;
+        case "blocked": return blockedNotice;
+        case "in_progress": return "已开始执行。";
+        case "claimed": return "已被认领。";
+        default: return "正在等待认领。";
+      }
+    case "blocked": return blockedNotice;
+    case "contract_updated": return "的契约 " + publicToken(event.contractKey) + " 已更新，请核对约定。";
+    case "claimed": return "已被认领，请核对任务和依赖。";
+    case "reassigned": return "已改派，请核对最新负责人。";
+    case "review_rejected": return "已退回，请查看复核意见和派发状态。";
+    case "verified": return "已通过复核。";
+    case "merged": return "已合并，请检查后续任务。";
+    case "task_created": return "已创建，请核对任务要求。";
+    case "file_claimed": return "已认领文件。";
+    case "file_released": return "已释放文件。";
+    case "file_conflict": return "存在文件冲突，请与持有人协调。";
+    case "reserved": return "已预留工人。";
+    case "bound": return "已绑定工人。";
+    case "binding_reverted": return "的工人绑定已撤回。";
+    case "reservation_released": return "已释放工人名额。";
+    case "brief": return "的任务说明已更新。";
+    case "watchdog_flagged": return "需要你检查运行状态。";
+    case "run_status_changed": return "的运行状态已变更。";
+    case "worker_changed": return "的工人状态已变更。";
+    case "participant_changed": return "的参与情况已变更。";
+    case "pool_changed": return "的工人池已更新。";
+    case "task_updated": return "的任务信息已更新。";
+  }
 }
 
 /** Only pass events returned by projectVisibleSwarmEvents for this recipient. */
@@ -701,26 +854,40 @@ export function formatDoorbellWakeMessage(input: DoorbellWakeInput): string {
 /** A pointer can cover retained history, but cannot stand in for an evicted alert. */
 export function renderDoorbellWakeMessage(input: DoorbellWakeInput): { text: string; inline: boolean } {
   const { events, afterSeq } = input;
+  const taskId = publicToken(input.taskId ?? events[0]?.taskId ?? events[0]?.toTaskId);
+  if (input.wakeReason === "dependency" && taskId && events.length <= 1) {
+    return { inline: true, text: '🔔 ' + taskId + ' 已就绪。请用 team_swarm_board(action:"read") 核对认领和依赖后继续。' };
+  }
   if (input.needsResync || !Number.isSafeInteger(afterSeq) || afterSeq < 0) {
-    return { inline: false, text: '🔔 事件已裁剪，请用 team_swarm_board(action:"read") 核对当前任务。无需回执。' };
+    return { inline: false, text: '🔔 ' + (taskId || "黑板") + ' 的早期记录已归档，请用 team_swarm_board(action:"read") 核对当前任务。无需回执。' };
   }
   const pointer = 'team_swarm_board(action:"events", afterSeq:' + afterSeq + ')';
-  const read = events.some(event => event.messageId) ? '，用 team_swarm_board(action:"read") 查看正文' : "";
-  const footer = "使用 " + pointer + " 查看" + read + "，执行前核对当前任务版本。无需回执。";
+  const read = events.some(event => event.messageId) ? ' 用 team_swarm_board(action:"read") 查看正文。' : "";
+  const footer = "请用 " + pointer + " 查看详情。" + read + "执行前核对任务版本，无需回执。";
   const heading = "🔔 " + events.length + " 条更新";
-  const compact = { inline: false, text: heading + "\n" + footer };
+  const compact = { inline: false, text: heading + (taskId ? "，涉及 " + taskId : "") + "\n" + footer };
   if (events.length > SWARM_DOORBELL_LIMITS.maxInlineEvents) return compact;
-  const lines = events.map(event => {
-    // Validate the original payload before shortening any field. Never copy paths or raw tool inputs.
-    const safe = SwarmEventSchema.safeParse(event);
-    if (!safe.success) return "[REDACTED]";
-    const e = safe.data;
-    return [
-      publicToken(e.actorRoleId), e.kind, publicToken(e.taskId), e.attempt && "#" + e.attempt,
-      publicToken(e.contractKey), e.contractVersion && "v" + e.contractVersion, e.toStatus,
-      e.summary && sanitizeSwarmPublicSummary(e.summary),
-    ].filter(Boolean).join(" ");
+  const rows = events.map(event => {
+    const parsed = SwarmEventSchema.safeParse(event);
+    if (!parsed.success) return;
+    const e = parsed.data;
+    const message = e.messageId ? input.messages?.find(item => item.messageId === e.messageId) : undefined;
+    const label = publicToken(e.taskId ?? e.toTaskId) || taskId || publicToken(e.actorRoleId) || "团队";
+    return { event: e, label, message };
   });
-  const text = [heading, publicToken(input.targetRoleId), ...lines, footer].filter(Boolean).join("\n");
-  return swarmUtf8ByteLength(text) <= SWARM_DOORBELL_LIMITS.maxInlineBytes ? { inline: true, text } : compact;
+  const completed = rows.find(row => row?.event.toStatus === "done");
+  const id = publicToken(completed?.event.taskId);
+  const delivery = id ? '查看交付请用 team_swarm_board(action:"read", taskId:"' + id + '")。' : "";
+  for (const previewChars of [160, 64, 20, 0]) {
+    const lines = rows.map(row => row
+      ? row.label + " " + wakeNotice(row.event, row.message, previewChars) : "有一条更新，请查看黑板。");
+    const text = [heading, ...lines, delivery, footer].filter(Boolean).join("\n");
+    if (swarmUtf8ByteLength(text) <= SWARM_DOORBELL_LIMITS.maxInlineBytes) return { inline: true, text };
+    if (delivery && (!previewChars || !rows.some(row => row?.message))) {
+      const shorter = [heading, ...lines, footer].join("\n");
+      if (swarmUtf8ByteLength(shorter) <= SWARM_DOORBELL_LIMITS.maxInlineBytes) return { inline: true, text: shorter };
+    }
+    if (!rows.some(row => row?.message)) break;
+  }
+  return compact;
 }

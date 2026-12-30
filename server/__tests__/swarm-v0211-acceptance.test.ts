@@ -126,7 +126,7 @@ test("v0.21.1 restores a read-covered frozen count together with later additions
   f.enablePeerWake();
   await f.flush();
   assert.equal(f.sends[1].id, next.messageId);
-  assert.match(f.sends[1].text, /PARENT_ALERT_OVERFLOW \+5/);
+  assert.match(f.sends[1].text, /另有 5 条告警待处理/);
   assert.equal(f.state().parentAlerts![0].frozenOverflowCount, undefined);
   assert.deepEqual(await f.bell.recoverParentOverflows("root"), new Set());
   assert.equal(f.sends.length, 2);
@@ -270,7 +270,7 @@ test("index.server replays the 4c028d5e completed proxy failure to nested Comman
   assert.partialDeepStrictEqual(sends[0].options, {
     sourceAgentId: worker.id, sourceAgentServerId: "local", activeTurnBehavior: "queue",
   });
-  assert.match(sends[0].text, /TURN_ERROR_OUTPUT UPSTREAM_TIMEOUT/);
+  assert.match(sends[0].text, /等待模型响应超时/);
   const events = await commander("team_swarm_board", { action: "events", afterSeq: 0 });
   assert.doesNotMatch(JSON.stringify([sends, events]), /PRIVATE_DIAGNOSTIC|upstream\.invalid|request failed/i);
 });
@@ -491,7 +491,7 @@ for (const allFrozen of [false, true]) {
     f.queue.length = 0;
     await f.flush(limits.minRecipientIntervalMs);
     assert.equal(f.sends[1]?.id, next.messageId);
-    assert.match(f.sends[1].text, /PARENT_ALERT_OVERFLOW \+2/);
+    assert.match(f.sends[1].text, /另有 2 条告警待处理/);
     assert.equal(f.state().parentAlerts?.[position].status, "settled");
     assert.equal(stageSwarmParentAlert(f.state(), {}, { ticket: f.ticket, kind: first.kind, progressEpoch: 901 }, now), undefined);
   });

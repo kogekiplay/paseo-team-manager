@@ -23,7 +23,7 @@ import {
   claimSwarmFilesWithReplay, releaseSwarmFiles, type SwarmClaimReplayCache, sendBackSwarmTask, settleSwarmItem,
   settleSwarmReturnedWorktree, setSwarmBrief, decideSwarmBrief,
   claimSwarmTask, createSwarmBoard, detectSensitiveSwarmSecret, findSwarmOperation, MAX_SWARM_PLAN_OPERATION_DIGESTS, SWARM_SNAPSHOT_RETENTION_MS,
-  postSwarmMessage, readSwarmBoardView, registerSwarmTasks, resolveSwarmItem, sanitizeSwarmText, updateSwarmTask,
+  compactSwarmReadPage, postSwarmMessage, readSwarmBoardView, registerSwarmTasks, resolveSwarmItem, sanitizeSwarmText, updateSwarmTask,
   type SwarmActor, type SwarmBoard, type SwarmBoardError, type SwarmBoardWriteResult, type SwarmOperationReceipt, type SwarmTask,
 } from "../shared/swarm-board.ts";
 import {
@@ -64,7 +64,7 @@ import {
 import { findSwarmFileConflicts } from "../shared/swarm-claims.ts";
 import { buildSwarmBrief, checkSwarmBriefPlan, summarizeSwarmBrief, type SwarmBrief, type SwarmBriefFields } from "../shared/swarm-brief.ts";
 import { readSwarmEvents, readSwarmJournal, type SwarmEvent, type SwarmEventQuery, type JournalWarning } from "./swarm-journal.ts";
-import { computeSwarmEndedAlerts, computeSwarmWakeRoutes, projectVisibleSwarmEvents, projectVisibleSwarmMessages,
+import { computeSwarmEndedAlerts, computeSwarmWakeRoutes, projectSwarmDependencies, projectVisibleSwarmEvents, projectVisibleSwarmMessages,
   SWARM_DOORBELL_LIMITS, swarmClaimTicket, type SwarmRoutingMember, type SwarmRoutingContext, type SwarmWakeResult } from "../shared/swarm-routing.ts";
 import { deriveSwarmEvents, MAX_SWARM_EVENT_SUMMARY_CHARS, type SwarmEventDraft } from "../shared/swarm-events.ts";
 import {
@@ -120,6 +120,7 @@ import {
 import {
   swarmBoardInputSchema, swarmPlanInputSchema, type SwarmBoardInput, type SwarmPlanToolInput,
 } from "./swarm-tools.ts";
+import { claimDetails, evidenceNotice, taskDependencies, taskIndexEntry } from "./swarm-board-read.ts";
 import { SwarmWatchdogRetry, SwarmWatchdogScheduler } from "./swarm-watchdog.ts";
 import { queueCommanderWrite, readToolCatalog, type CatalogCache } from "./tools.ts";
 import { buildSwarmDashboardProjection, dashboardPublicSummary, projectSwarmBoardSnapshot, requiresSwarmMessageRedaction } from "./swarm-dashboard.ts";
@@ -602,7 +603,7 @@ function missingConfiguredModels(members: PreparedRoot["members"], roles: Iterab
 }
 
 function missingModelHint(missing: MissingModel[]) {
-  const action = "请刷新模型列表或更换模型。";
+  const action = "请用户刷新模型列表或更换角色使用的模型。";
   let hint = "";
   for (const { roleId, model } of missing) {
     // Validate the original before replacing route separators for the public hint.
@@ -1911,25 +1912,48 @@ function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: Swar
   const { board } = state;
   const { taskId, sinceRevision, beforeRevision, limit, includeCompleted } = input;
   const commander = actor.agentId === actor.rootCommanderId;
+  const indexOnly = commander && !taskId;
   const worker = state.workerPool?.workers.find(item => item.agentId === actor.agentId);
   const assignment = board.claims?.find(item => item.agentId === actor.agentId);
   const approvals = commander ? pendingAuthorizations(state) : [];
+  const ownTaskId = worker ? assignment?.taskId : context.member.markers.taskId;
+  const boundTask = commander ? undefined : board.tasks.find(task => task.taskId === ownTaskId);
+  const dependencyId = taskId && boundTask?.dependsOn.includes(taskId) ? taskId : undefined;
   const visible = board.tasks.filter(task => (!taskId || task.taskId === taskId) &&
-    visibleTask(actor, assignment?.taskId ?? context.member.markers.taskId, task));
+    (task.taskId === dependencyId || visibleTask(actor, ownTaskId ?? null, task)));
   const taskIds = new Set(visible.map(task => task.taskId));
   const keys = new Set(visible.flatMap(task => task.contractRefs.map(ref => ref.contractKey)));
   // Filter both streams before pagination. A hidden task must behave like an absent task,
   // even if the caller received a direct message about it or shares its role.
   const unavailable = !!taskId && !taskIds.has(taskId);
   const routing = unavailable ? undefined : routingContext(context, state);
-  const projected = routing ? projectVisibleSwarmMessages(routing, actor.agentId, "board") : [];
-  const messages = projected.map(item => ({ ...item, toAgentIds: [actor.agentId] }));
-  const contracts = board.contracts.filter(item =>
-    (commander && !taskId) || keys.has(item.contractKey) || (item.taskId && taskIds.has(item.taskId)));
+  const upstream = routing && boundTask?.dependsOn.length ? projectSwarmDependencies(routing, actor.agentId) : undefined;
+  // A resident can be both the previous author and the new downstream owner.
+  // Neither authorship nor a contract reference overrides the original audience.
+  const fromDependency = (id?: string) => !!id && boundTask?.dependsOn.includes(id);
+  const allowedMessages = new Set(upstream?.messages.map(item => item.messageId));
+  const projected = dependencyId ? upstream?.messages.filter(item => item.taskId === dependencyId) ?? []
+    : routing ? projectVisibleSwarmMessages(routing, actor.agentId, "board").filter(item =>
+      !fromDependency(item.taskId) || allowedMessages.has(item.messageId)) : [];
+  const contracts = board.contracts.filter(item => {
+    if (fromDependency(item.taskId) && !upstream?.contracts.includes(item)) return false;
+    if (dependencyId) return item.taskId === dependencyId;
+    return (commander && !taskId) || keys.has(item.contractKey) || (item.taskId && taskIds.has(item.taskId));
+  });
   const tasks = unavailable && !commander ? [] : board.tasks;
-  const view = readSwarmBoardView({ ...board, tasks, messages, contracts }, { actor, taskId, sinceRevision, beforeRevision, limit, includeCompleted });
+  function projectPage(page: Pick<SwarmBoard, "tasks" | "messages" | "contracts">) {
+    const dependencies = upstream && boundTask && page.tasks.includes(boundTask)
+      ? taskDependencies({ tasks, ...upstream }, boundTask, page.contracts) : undefined;
+    const inlineContracts = dependencies?.flatMap(row => row.messages.flatMap(message =>
+      message.body && message.contractKey && message.contractVersion
+        ? [{ contractKey: message.contractKey, version: message.contractVersion }] : []));
+    return { ...compactSwarmReadPage(page, inlineContracts), ...(dependencies && { dependencies }) };
+  }
+  const view = readSwarmBoardView({ ...board, tasks, contracts },
+    { actor, taskId, sinceRevision, beforeRevision, limit, includeCompleted }, boundTask, { messages: projected, projectPage });
   if (!view.ok) return view;
   const hidden = !commander && !!taskId && !view.tasks.length;
+  const ownTask = boundTask && view.tasks.includes(boundTask) ? boundTask : undefined;
   const position = hidden ? { eventSeq: 0, evictedThroughSeq: 0 } : journalPosition(state);
   const lead = !hidden && actor.leadTaskId && context.member.depth === 1 && board.status === "active";
   const helpers = lead ? measureCapacity(capacityInput(root.view, state, nowMs)).helpersByLead.get(actor.agentId) ?? 0 : 0;
@@ -1947,32 +1971,45 @@ function readBoard(root: PreparedRoot, state: SwarmRootRuntimeState, actor: Swar
     ...(nearLimit && { snapshotWarning: SWARM_SNAPSHOT_WARNING }),
     ...(pausedMembers.length && { pausedMembers }),
     ...(lead && { remainingHelperSlots: Math.max(0, DEFAULT_LEAD_MAX_HELPERS - helpers) }),
-    ...view, runId: board.runId, generation: board.generation, ...position,
+    ...view, ...projectPage(view), runId: board.runId, generation: board.generation, ...position,
     ...(state.workerPool && { poolVersion: state.workerPool.poolVersion, poolProtocol: board.poolProtocol,
       ...(commander && { desiredByRole: state.workerPool.desiredByRole }),
       ...(approvals.length && { pendingAuthorizations: approvals, hint: workerApprovalHint(approvals, root.view, state) }),
       ...(worker && { workerId: worker.workerId, workerVersion: worker.workerVersion, workerState: worker.state,
         workerEpoch: state.workerDispatchJobs?.find(job => job.workerId === worker.workerId)?.workerEpoch,
-        claim: assignment ?? null, claimId: assignment?.claimId, claimVersion: assignment?.version }),
+        claim: assignment ? claimDetails(assignment, ownTask) : null,
+        claimId: assignment?.claimId, claimVersion: assignment?.version }),
     }),
+    ...(indexOnly && { taskDetailHint: "带 taskId 读取任务详情。查看待合并任务请加 includeCompleted:true。" }),
     brief: view.brief ? publicBriefSummary(view.brief) : null,
-    fileClaims: hidden ? [] : (board.fileClaims ?? []).filter(claim => taskIds.has(claim.taskId)),
+    fileClaims: hidden || dependencyId ? [] : (board.fileClaims ?? []).filter(claim => taskIds.has(claim.taskId)),
     ...(commander && { returnedWorktrees: (board.returnedWorktrees ?? []).filter(tree => !taskId || taskIds.has(tree.taskId)) }),
-    tasks: view.tasks.filter(task => taskIds.has(task.taskId)).map(task => ({
-      ...state.handoffs?.find(entry => entry.taskId === task.taskId && entry.attempt === task.attempt),
-      ...(task.claimMode && { claimMode: task.claimMode, priority: task.priority, slots: task.slots,
-        quorum: task.quorum, maxParticipants: task.maxParticipants, settlement: task.settlement,
-        approvalState: task.approvalState, cancelRequested: task.cancelRequested,
-        claims: board.claims?.filter(item => item.taskId === task.taskId && (commander || item.agentId === actor.agentId)),
-        ...(commander && { participations: task.participations, settlementSummary: task.settlementSummary }),
-      }),
-      claimScopes: task.claimScopes, feedback: task.feedback, returnedBy: task.returnedBy, reviewedBy: task.reviewedBy,
-      ...taskSummary(task, waitingRefs(task.waitingOn, task.taskId)), goal: task.goal, writePaths: task.writePaths, resources: task.resources,
-      attempt: task.attempt, progressNote: task.progressNote, evidence: task.evidence, blocker: task.blocker,
-      contractRefs: task.contractRefs, needsContractReview: task.needsContractReview,
-    })),
+    tasks: view.tasks.filter(task => taskIds.has(task.taskId)).map(task => {
+      const summary = taskSummary(task, waitingRefs(task.waitingOn, task.taskId));
+      if (indexOnly) return taskIndexEntry(task, summary, board.claims ?? []);
+      if (dependencyId) {
+        const { taskId, roleId, title, status, version, integrationStatus, branchName } = summary;
+        return { taskId, roleId, title, status, version, attempt: task.attempt, integrationStatus, branchName,
+          evidence: task.evidence, ...evidenceNotice(task) };
+      }
+      return {
+        ...state.handoffs?.find(entry => entry.taskId === task.taskId && entry.attempt === task.attempt),
+        ...(task.claimMode && { claimMode: task.claimMode, priority: task.priority, slots: task.slots,
+          quorum: task.quorum, maxParticipants: task.maxParticipants, settlement: task.settlement,
+          approvalState: task.approvalState, cancelRequested: task.cancelRequested,
+          ...(commander && {
+            claims: board.claims?.filter(item => item.taskId === task.taskId).map(item => claimDetails(item, task)),
+            participations: task.participations, settlementSummary: task.settlementSummary,
+          }),
+        }),
+        claimScopes: task.claimScopes, feedback: task.feedback, returnedBy: task.returnedBy, reviewedBy: task.reviewedBy,
+        ...summary, goal: task.goal, writePaths: task.writePaths, resources: task.resources,
+        attempt: task.attempt, progressNote: task.progressNote, evidence: task.evidence, blocker: task.blocker,
+        ...evidenceNotice(task),
+        contractRefs: task.contractRefs, needsContractReview: task.needsContractReview,
+      };
+    }),
     readyTaskIds: view.readyTaskIds.filter(id => taskIds.has(id)),
-    messages: projected.filter(message => view.messages.some(item => item.messageId === message.messageId)),
   };
 }
 
@@ -5256,16 +5293,14 @@ export class SwarmRuntimeService {
       for (const model of missing) {
         // parentDigest adds the run scope. Use a stable anchor independent of task order and board revision.
         const dispatchId = missingModelId(model);
-        const alert = stageSwarmParentAlert(state, patch, {
+        stageSwarmParentAlert(state, patch, {
           kind: "dispatch_failed", lastErrorCode: "UNRESOLVED_MODEL", progressEpoch: 0, peerWakeRequired: false,
+          dispatchHint: missingModelHint([model]),
           ticket: {
             rootCommanderId: rootId, runId, generation: board.generation, parentAgentId: rootId,
             roleId: model.roleId, taskId: dispatchId, dispatchId, deliveryOwner: "doorbell",
           },
         }, this.now());
-        if (alert?.dispatchId === dispatchId) {
-          alert.frozenText = "DISPATCH_FAILED UNRESOLVED_MODEL " + missingModelHint([model]) + "任务仍在排队。";
-        }
       }
       return patch;
     });
@@ -5471,17 +5506,14 @@ export class SwarmRuntimeService {
         ...(task && { taskId: task.taskId, attempt: task.attempt }),
       }] },
     };
-    const alert = stageSwarmParentAlert({ ...state, workerPool: next.workerPool, workerDispatchJobs: [...next.workerDispatchJobs] }, patch, {
+    stageSwarmParentAlert({ ...state, workerPool: next.workerPool, workerDispatchJobs: [...next.workerDispatchJobs] }, patch, {
+      dispatchHint: workspaceDispatchHint(errorCode),
       kind: "dispatch_failed", lastErrorCode: errorCode, peerWakeRequired: false, progressEpoch: board.revision,
       recipientId: rootCommanderId, ticket: {
         rootCommanderId, runId: board.runId, generation: board.generation, parentAgentId: job.parentAgentId,
         roleId, taskId: task?.taskId ?? workerId, taskAttempt: task?.attempt ?? 1, dispatchId: workerId, deliveryOwner: "doorbell",
       },
     }, phaseUpdatedAtMs);
-    const hint = workspaceDispatchHint(errorCode);
-    if (hint && alert?.dispatchId === workerId) {
-      alert.frozenText = publicSummary("DISPATCH_FAILED " + summary + " " + hint + (task ? " 任务 " + task.taskId : ""));
-    }
     return patch;
   }
 

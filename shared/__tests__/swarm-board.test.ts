@@ -1202,9 +1202,12 @@ test("backward paging reaches retained contracts even after the message ring evi
   const page = success(readSwarmBoardView(board, { ...query, beforeRevision: board.messages[0].revision }));
   assert.deepEqual(page.messages, []);
   assert.deepEqual(page.contracts.map(item => item.revision), [2]);
+  assert.partialDeepStrictEqual(page, { omittedOlderMessages: 0, omittedOlderContracts: 1, hasOlderMessages: true });
   assert.equal(page.nextRevision, 2);
   const older = success(readSwarmBoardView(board, { ...query, beforeRevision: page.firstReturnedRevision! }));
   assert.deepEqual(older.contracts.map(item => item.revision), [1]);
+  assert.ok(!("omittedOlderContracts" in older));
+  assert.equal(older.hasOlderMessages, false);
   assert.equal(older.nextRevision, 1);
 });
 
@@ -1227,6 +1230,7 @@ test("forward reads across a message gap page retained contracts before newer me
   const next = success(readSwarmBoardView(board, { actor, sinceRevision: forward.nextRevision, limit: 1 }));
   assert.equal(next.needsResync, false);
   assert.deepEqual(next.messages.map(item => item.revision), [3]);
+  assert.partialDeepStrictEqual(next, { omittedOlderMessages: 0, omittedOlderContracts: 2, hasOlderMessages: true });
 });
 
 test("switching from a reverse page to forward reads resumes at the last returned revision, including empty pages", () => {
@@ -1257,12 +1261,14 @@ test("task history filters before pagination and returns atomic proposal revisio
   assert.equal(page.tasks[0].status, "done");
   assert.deepEqual(page.messages.map(message => message.kind), ["mention"]);
   assert.equal(page.omittedOlderMessages, 1);
+  assert.partialDeepStrictEqual(page, { omittedOlderContracts: 1, hasOlderMessages: true });
   assert.equal(page.totalMessages, 2);
   const first = success(readSwarmBoardView(board, { ...query, beforeRevision: page.firstReturnedRevision! }));
   assert.equal(first.messages[0].revision, first.contracts[0].revision);
   assert.equal(first.firstReturnedRevision, posted.revision);
   assert.equal(first.hasOlderMessages, false);
   const hidden = success(readSwarmBoardView(board, { ...query, actor: frontend }));
+  assert.ok(!("omittedOlderContracts" in hidden));
   assert.partialDeepStrictEqual(hidden, {
     tasks: [], fileClaims: [], contracts: [], messages: [], totalMessages: 0, firstReturnedRevision: null,
     revision: 0, oldestAvailableRevision: 0, nextRevision: 0, counts: { total: 0, done: 0, pending: 0 },

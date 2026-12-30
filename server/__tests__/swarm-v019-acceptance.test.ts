@@ -837,7 +837,7 @@ test("startup refills a cold overflow-only outbox and escalates a retired recipi
   assert.equal(f.state().parentAlertOverflows, undefined);
   assert.partialDeepStrictEqual(f.state().parentAlerts?.[0], { recipientId: "root", escalatedToRoot: true });
   await until(() => f.state().parentAlerts?.[0]?.status === "settled");
-  assert.match(f.sends.at(-1)!.text, /PARENT_ALERT_OVERFLOW \+7/);
+  assert.match(f.sends.at(-1)!.text, /另有 7 条告警待处理/);
 });
 
 test("a stalled permission send cannot hold board reconciliation or plugin disposal", { timeout: 5_000 }, async t => {
@@ -1474,7 +1474,7 @@ test("automatic MCP plans restore handoff paths for authorized board readers onl
   const events = await f.board({ action: "events" });
   const publicData = JSON.stringify([result, board, journal, summary, changes, events, f.updates, f.sends]);
   assert.doesNotMatch(publicData, /handoffs|blueprintRefs|contract\.md|Users|outside|nonce binding|nonce rotation/);
-  const read = await createSwarmBoardTool(f.runtime).execute({ action: "read" }, context);
+  const read = await createSwarmBoardTool(f.runtime).execute({ action: "read", taskId: work.taskId }, context);
   assert.ok(read.text && !read.isError);
   assert.doesNotMatch(read.text, /handoffs/);
   assert.partialDeepStrictEqual(read.structuredContent, { tasks: [notes] });
@@ -1506,7 +1506,7 @@ test("a directed blocker has an independent parent event and survives a board re
   assert.ok(f.state().pendingNotifications?.some(item => item.fromSeq === alert.seq));
   await f.runtime.onAgentTurnAfter(f.paseo, f.root, "awaiting", "completed");
   const sent = f.sends.find(item => item.id === f.root.id)!;
-  assert.match(sent.text, /TASK_BLOCKED/);
+  assert.match(sent.text, /任务受阻/);
   assert.doesNotMatch(sent.text, /private details/);
 });
 
@@ -1999,7 +1999,7 @@ test("v0.21.1 exiting preclaim workers preserve sibling convergence and replay o
   }
   const records = f.state().parentAlerts!;
   assert.deepEqual(records.map(item => item.kind), ["agent_exited_unsubmitted", "agent_exited_unsubmitted"]);
-  assert.deepEqual(records.map(item => item.frozenText?.includes("SIBLINGS_SETTLED")), [false, true]);
+  assert.deepEqual(records.map(item => item.frozenText?.includes("同级任务中暂时没有其他工人在执行")), [false, true]);
   assert.ok(f.state().reservations.every(ticket => ticket.status === "released"));
   assert.equal(f.sends.length, 0);
   await f.restart();
@@ -2018,7 +2018,7 @@ test("v0.21.1 an exiting Lead with an active Helper sends one consolidated alert
   assert.deepEqual(f.sends.map(item => item.id), [f.root.id]);
   assert.deepEqual(f.state().parentAlerts?.map(item => item.kind), ["lead_exited_with_children"]);
   assert.deepEqual(f.state().parentAlerts?.[0].coalescedKinds, ["agent_exited_unsubmitted"]);
-  assert.match(f.sends[0].text, /ACTIVE_CHILDREN=1/);
+  assert.match(f.sends[0].text, /还有 1 个子任务未结束/);
 });
 
 for (const paused of [false, true]) {
@@ -2446,7 +2446,7 @@ test("dashboard, changes and board preserve local paths and redact private diagn
   for (const view of [snapshot?.summary.recentMessages, changes?.recentMessages, board.messages]) {
     assert.deepEqual(view?.map(message => message.body), ["/Users/local/private", "[REDACTED]", "[REDACTED]"]);
   }
-  assert.deepEqual(board.messages.map(message => message.summary), ["/Users/local/private", "[REDACTED]", "[REDACTED]"]);
+  assert.ok(board.messages.every(message => !("summary" in message)));
 });
 
 test("caller downgrade after create.before stops the initial open before registration", async t => {
@@ -2767,8 +2767,8 @@ for (const status of ["blocked", "failed"] as const) {
     const messages = f.sends.filter(send => send.id === f.root.id);
     assert.equal(messages.length, 1);
     assert.equal(messages[0].options.sourceAgentId, actor.id);
-    assert.match(messages[0].text, new RegExp(summary));
-    assert.match(messages[0].text, /api #1/);
+    assert.match(messages[0].text, status === "failed" ? /任务失败了/ : /任务受阻/);
+    assert.match(messages[0].text, /api /);
     assert.deepEqual(f.state().pendingNotifications, []);
     assert.deepEqual(f.state().criticalAlerts, []);
   });
@@ -3068,7 +3068,7 @@ for (const status of ["blocked", "failed"] as const) {
     const messages = f.sends.filter(send => send.id === f.root.id);
     assert.equal(messages.length, 1);
     assert.equal(messages[0].options.sourceAgentId, actor.id);
-    assert.match(messages[0].text, new RegExp("api #1 TASK_" + status.toUpperCase()));
+    assert.match(messages[0].text, status === "failed" ? /api 任务失败了/ : /api 任务受阻/);
     assert.deepEqual(f.state().criticalAlerts, []);
     assert.deepEqual(f.state().pendingNotifications, []);
   });
@@ -3195,10 +3195,10 @@ test("seven evicted parent alerts survive 524289-byte compaction and cold delive
   await f.runtime.onAgentTurnAfter(f.paseo, f.root, "resume", "completed");
   assert.equal(messages().length, 1);
   const cursor = () => f.state().deliveryState![alerts[0].deliveryKey];
-  const expected = alerts.map(alert => alert.taskId + " #1 " + alert.kind);
+  const expected = alerts.map(alert => alert.taskId + (alert.kind === "TASK_FAILED" ? " 任务失败了" : " 任务受阻"));
   const received = () => messages().flatMap(({ text }) => {
     assert.ok(Buffer.byteLength(text) <= 1200);
-    return text.match(/work-\d+ #1 TASK_(?:BLOCKED|FAILED)/g) ?? [];
+    return text.match(/work-\d+ 任务(?:受阻|失败了)/g) ?? [];
   });
   const first = received().length;
   assert.ok(first >= 1 && first <= 6, messages()[0].text);
@@ -3384,7 +3384,7 @@ for (const status of ["blocked", "failed"] as const) {
     assert.partialDeepStrictEqual(messages[0].options, {
       sourceAgentId: actor.id, sourceAgentServerId: serverId, messageId: record.messageId,
     });
-    assert.match(messages[0].text, status === "failed" ? /TASK_FAILED/ : /TASK_BLOCKED/);
+    assert.match(messages[0].text, status === "failed" ? /任务失败了/ : /任务受阻/);
     assert.doesNotMatch(messages[0].text, /private-marker/);
   });
 }

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
-import { readySwarmPoolTask, SWARM_SNAPSHOT_RETENTION_MS, type SwarmBoard, type SwarmClaim, type SwarmTask } from "../shared/swarm-board.ts";
+import {
+  hasUnsettledHelpers, readySwarmPoolTask, SWARM_SNAPSHOT_RETENTION_MS, type SwarmBoard, type SwarmClaim, type SwarmTask,
+} from "../shared/swarm-board.ts";
 import type { SwarmReservation } from "../shared/swarm-capacity.ts";
 import { isSafeSwarmPublicText, swarmUtf8ByteLength } from "../shared/swarm-plan.ts";
 import { matchesSwarmRunScope } from "../shared/swarm-scope.ts";
@@ -8,7 +10,7 @@ import {
   type SwarmJournal, type SwarmWakeReason,
 } from "../shared/swarm-events.ts";
 import {
-  computeSwarmWakeRoutes, isSwarmTurnPaused, projectVisibleSwarmEvents, renderDoorbellWakeMessage,
+  computeSwarmWakeRoutes, containsBlockedNotice, isSwarmTurnPaused, projectVisibleSwarmEvents, renderDoorbellWakeMessage, swarmAlertNotice,
   isSwarmResident, memberFor, requiresSwarmParentAlert, submittedSwarmTask, swarmClaimTicket, swarmMemberDeliveryKey, swarmRoutingDirectory,
   SWARM_DOORBELL_LIMITS as limits, type SwarmRoutingContext, type SwarmRoutingMember as SwarmRunMember,
 } from "../shared/swarm-routing.ts";
@@ -239,10 +241,13 @@ function queuedTask(board: SwarmBoard, taskId?: string, attempt?: number, agentI
   }];
 }
 
+const overflowPattern = /(?:另有 \d+ 条告警待处理。|PARENT_ALERT_OVERFLOW \+\d+)/;
+const overflowPointer = '请用 team_swarm_board(action:"read", includeCompleted:true) 核对任务状态。';
+
 function carriesOverflow(alert: SwarmParentAlertRecord) {
   // Acceptance consumes the count, but the frozen host payload still covers
   // other alerts that cannot be acknowledged by reading the anchor event.
-  return !!alert.frozenOverflowCount || !!alert.frozenText?.includes("PARENT_ALERT_OVERFLOW +");
+  return !!alert.frozenOverflowCount || overflowPattern.test(alert.frozenText ?? "");
 }
 
 function* persistedQueuedMessages(root: SwarmDoorbellRoot): Generator<QueuedMessage> {
@@ -393,7 +398,9 @@ type ParentAlertInput = SeatContext & Pick<SwarmParentAlertRecord,
   recipientId?: string;
   progressEpoch?: number;
   settledSiblings?: boolean;
+  userCanceled?: boolean;
   childCount?: number;
+  dispatchHint?: string;
 };
 
 function seatMatches(seat: SeatContext, claim?: Required<SeatContext>) {
@@ -413,6 +420,11 @@ function isPoolDispatchFailure(board: SwarmBoard, kind: SwarmParentAlertRecord["
   return board.poolProtocol === 1 && kind === "dispatch_failed";
 }
 
+function readyForRole(board: SwarmBoard, roleId: string) {
+  return board.tasks.find(row => readySwarmPoolTask(board, row) && (row.slots
+    ? row.slots.some(slot => !slot.claimId && slot.roleId === roleId) : row.roleId === roleId));
+}
+
 function validWorkerFailure(
   root: Pick<SwarmDoorbellRoot, "board" | "workerPool" | "workerDispatchJobs" | "isModelMissing">, task: SwarmTask | undefined,
   alert: Pick<SwarmParentAlertRecord,
@@ -428,9 +440,7 @@ function validWorkerFailure(
         alert.deliveryOwner !== "doorbell" || !dispatchId || alert.taskId !== dispatchId ||
         !/^missing-model-[a-f0-9]{64}$/.test(dispatchId) || root.isModelMissing?.(roleId, dispatchId) === false) return false;
     const existing = pool.workers.filter(worker => worker.roleId === roleId && worker.state !== "retired").length;
-    return (pool.desiredByRole[roleId] ?? 0) > existing && board.tasks.some(row =>
-      readySwarmPoolTask(board, row) && (row.slots
-        ? row.slots.some(slot => !slot.claimId && slot.roleId === roleId) : row.roleId === roleId));
+    return (pool.desiredByRole[roleId] ?? 0) > existing && !!readyForRole(board, roleId);
   }
   // A rejected welcome stays in the host queue. The dispatch itself succeeded,
   // so identify this alert by its initial message, independent of retry codes.
@@ -519,7 +529,7 @@ function mergeableParentAlerts(records: SwarmParentAlertRecord[]) {
 }
 
 // Called inside the same transaction as the stop, dispatch transition or ticket release.
-// Only immutable identifiers and controlled codes cross the boundary into the outbox.
+// Use only public identifiers and controlled instructions in the outbox.
 export function stageSwarmParentAlert(
   root: SwarmRuntimePrivateState & { board: SwarmBoard },
   patch: ParentAlertPatch,
@@ -595,18 +605,19 @@ export function stageSwarmParentAlert(
         !item.queuedReceiptPending).map(item => item.digest));
     }
   }
-  const details = [lastErrorCode === "TASK_BLOCKED" ? lastErrorCode : kind.toUpperCase()];
-  if (lastErrorCode && lastErrorCode !== details[0]) details.push(lastErrorCode);
-  if (input.settledSiblings) details.push("SIBLINGS_SETTLED");
-  if (input.childCount) details.push("ACTIVE_CHILDREN=" + input.childCount);
-  const pointer = lastErrorCode === "TURN_START_FAILED"
-    ? "回合启动失败，队列可能已挂起。请用户打开该会话发一条消息，或归档该会话后换人。"
-    : workerFailure ? '请使用 team_swarm_board(action:"read") 核对工人池和派发权限。'
-    : '请使用 team_swarm_board(action:"read") 核对任务并处理。';
-  const anchor = workerFailure ? roleId + " 工人派发失败，" + (task ? "关联任务 " : "工人 ") + taskId : taskId;
-  const text = singleLine([anchor, "#" + attempt, ...details, pointer].join(" "));
+  const subject = task ?? (workerFailure ? readyForRole(board, roleId) : undefined);
+  const anchor = singleLine(subject?.taskId ?? roleId + " 工人");
+  const notice = swarmAlertNotice(kind, lastErrorCode, {
+    userCanceled: input.userCanceled, collaborative: !!task?.slots,
+    activeHelpers: !!task?.allowLeadSpawn && hasUnsettledHelpers(board, task),
+  });
+  const description = input.dispatchHint
+    ? "派发失败，任务仍在排队。" + input.dispatchHint : notice;
+  const siblings = input.settledSiblings ? "同级任务中暂时没有其他工人在执行。" : "";
+  const children = input.childCount ? "还有 " + input.childCount + " 个子任务未结束。" : "";
+  const text = singleLine(anchor + " " + description + siblings + children);
   const frozenText = isSafeSwarmPublicText(text) && swarmUtf8ByteLength(text) <= limits.maxInlineBytes
-    ? text : singleLine([...details, pointer].join(" "));
+    ? text : (isSafeSwarmPublicText(anchor) ? anchor : "当前任务") + " " + notice;
   const record: SwarmParentAlertRecord = {
     digest, kind, ...route, progressEpoch,
     ...(input.throughSeq !== undefined && { throughSeq: input.throughSeq }),
@@ -623,13 +634,15 @@ export function stageSwarmParentAlert(
 }
 
 function parentAlertText(alert: SwarmParentAlertRecord) {
-  const body = alert.frozenText ?? alert.kind.toUpperCase() + ' team_swarm_board(action:"read")';
+  const anchor = isSafeSwarmPublicText(alert.taskId) ? alert.taskId : "当前任务";
+  const body = alert.frozenText ?? (isOverflowSummary(alert) ? overflowPointer
+    : anchor + " " + swarmAlertNotice(alert.kind, alert.lastErrorCode));
   if (alert.frozenRecipientId) return body;
   const text = singleLine(body);
   if (!alert.overflowCount) return text;
-  const summary = "PARENT_ALERT_OVERFLOW +" + alert.overflowCount;
+  const summary = "另有 " + alert.overflowCount + " 条告警待处理。";
   return swarmUtf8ByteLength(text + " " + summary) <= limits.maxInlineBytes
-    ? text + " " + summary : summary + ' team_swarm_board(action:"read")';
+    ? text + " " + summary : summary + overflowPointer;
 }
 
 function isOverflowSummary(alert: SwarmParentAlertRecord) {
@@ -644,9 +657,10 @@ function releaseOverflow(alert: SwarmParentAlertRecord, enqueued: boolean) {
 }
 
 function redirectedText(alert: SwarmParentAlertRecord) {
-  if (!alert.frozenOverflowCount || !alert.frozenText) return alert.frozenText;
-  const summary = "PARENT_ALERT_OVERFLOW +" + alert.frozenOverflowCount;
-  return alert.frozenText.replace(summary, "").trim() || 'team_swarm_board(action:"read")';
+  if (!alert.frozenText) return;
+  const text = alert.frozenOverflowCount ? alert.frozenText.replace(overflowPattern, "").trim() : alert.frozenText;
+  const redirected = "组长暂时无法接收，已转给你处理。" + (text || overflowPointer);
+  return swarmUtf8ByteLength(redirected) <= limits.maxInlineBytes ? redirected : text;
 }
 
 function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertRecord) {
@@ -704,8 +718,7 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
   if (task.status === "done" || (task.status === "failed" && alert.kind !== "task_failed")) return false;
   if (alert.kind === "task_stalled") {
     const indexed = indexedParentAlert(root, alert);
-    if (indexed?.kind === "TASK_BLOCKED" || alert.lastErrorCode === "TASK_BLOCKED" ||
-        /(?:^|\s)TASK_BLOCKED\s/.test(alert.frozenText ?? "")) {
+    if (indexed?.kind === "TASK_BLOCKED" || alert.lastErrorCode === "TASK_BLOCKED" || containsBlockedNotice(alert.frozenText)) {
       const revision = indexed?.revision ?? root.journal?.events.find(event => event.seq === alert.progressEpoch)?.revision;
       if (staleTaskWake(board, { ...alert, revision, escalation: "TASK_BLOCKED" }, "blocker")) return false;
     }
@@ -799,7 +812,7 @@ function overflowSummary(
     ...(recipientId === rootId && { selfSourceAllowed: true }),
     ...(escalated && { escalatedToRoot: true }),
     ...(peerWakeRequired !== undefined && { peerWakeRequired }),
-    status: "pending", retryCount: 0, overflowCount: count, frozenText: 'team_swarm_board(action:"read")',
+    status: "pending", retryCount: 0, overflowCount: count, frozenText: overflowPointer,
     createdAtMs: now, updatedAtMs: now,
   };
 }
@@ -1151,11 +1164,7 @@ function collect(target: Target, history: readonly Stamp[]) {
       // Stop at the first alert that cannot be rendered. Nothing beyond
       // this prefix may enter the frozen grants, rate budget or receipt.
       const candidate = { events: [...alerts, events[0]], afterSeq: (first ?? item).fromSeq - 1 };
-      let rendered = renderDoorbellWakeMessage({ ...candidate, targetRoleId: member.roleId });
-      if (!rendered.inline && !alerts.length) {
-        // A single 256-character task ID always fits without the optional role.
-        rendered = renderDoorbellWakeMessage(candidate);
-      }
+      const rendered = renderDoorbellWakeMessage(candidate);
       if (!rendered.inline) break;
       alerts.push(events[0]);
       alertText = rendered.text;
@@ -1175,7 +1184,9 @@ function collect(target: Target, history: readonly Stamp[]) {
   if (!first || !actor) return { suppressed, intents: ordered };
   const events = [...selected.values()].sort((left, right) => left.seq - right.seq);
   const fromSeq = Math.min(first.fromSeq, events[0]?.seq ?? first.fromSeq);
-  const rendered = renderDoorbellWakeMessage({ events, afterSeq: fromSeq - 1, needsResync, targetRoleId: member.roleId });
+  const rendered = renderDoorbellWakeMessage({
+    events, afterSeq: fromSeq - 1, needsResync, taskId: first.taskId, wakeReason: first.wakeReason, messages: root.board.messages,
+  });
   // Ordinary updates can share a history pointer. Escalations need their own lines.
   const text = !rendered.inline && alertText ? alertText : rendered.text;
   const batch: Batch = { authorizations, actor, senders, mentions, fingerprints: [...fingerprints], fromSeq, throughSeq,
@@ -1207,7 +1218,7 @@ function staleGrant(target: Target, item: Authorizations[number]) {
   // was being probed. Never replay that payload after the blocker cleared.
   const summary = event?.kind === "peer_wake" ? event.summary : undefined;
   const escalation = summary === "TASK_BLOCKED" || summary === "TASK_FAILED" ? summary : undefined;
-  if (!event && cursor.inFlightPayload?.text.includes("TASK_BLOCKED") && item.reason === "blocker") {
+  if (!event && containsBlockedNotice(cursor.inFlightPayload?.text) && item.reason === "blocker") {
     return staleTaskWake(root.board, { ...item, escalation: "TASK_BLOCKED" }, item.reason);
   }
   return staleIntent(root, { ...item, deliveryKey: key, fromSeq: item.seq, throughSeq: item.seq,
@@ -1764,7 +1775,7 @@ export class SwarmDoorbell {
             outcome === "canceled" ? "turn_canceled" : "turn_failed";
           const alert = stageSwarmParentAlert(root, patch, {
             kind, ticket, recipientId: targetAgentId, peerWakeRequired: route.peerWakeRequired,
-            progressEpoch: seq, throughSeq: seq,
+            progressEpoch: seq, throughSeq: seq, userCanceled: next.pausedReason === "user_canceled",
             lastErrorCode: turn.startFailed ? "TURN_START_FAILED" : turn.errorOutputCode?.toUpperCase(),
           }, this.now());
           if (turnKey) rememberParentAlerts(root, patch, [turnKey]);

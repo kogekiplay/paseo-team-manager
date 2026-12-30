@@ -118,7 +118,9 @@ test("v0.21 admits 32 independent tasks, merges shared goals once and rejects ov
   assert.equal(result.dispatches.length, 32);
   assert.equal(result.revision, 1);
   assert.equal(result.authoritativeCapacity.totalAvailableSlots, 0);
-  assert.deepEqual((await read()).tasks.map(task => task.goal), tasks.map(task => "Shared\n" + task.goal));
+  for (const { taskId, goal } of tasks) {
+    assert.partialDeepStrictEqual(await read({ taskId }), { tasks: [{ goal: "Shared\n" + goal }] });
+  }
   assert.deepEqual(success(await plan(input)).dispatches, []);
   const snapshot = JSON.parse(await readFile(path, "utf8"));
   assert.deepEqual(preflightSwarmRootV021ToV020(snapshot, snapshot.updatedAtMs),
@@ -286,6 +288,29 @@ for (const accepted of [false, true]) {
     assert.equal(snapshot().pendingNotifications?.length, 0);
   });
 }
+
+test("a ticket holder sees its upstream finding and evidence without inheriting unrelated messages", async t => {
+  const { plan, attach, board, read } = await fixture(t);
+  const source = success(await plan({ operationId: "start", tasks: [task("api"), task("other")] }));
+  for (const spec of source.dispatches) {
+    const worker = await attach(spec);
+    const { taskId } = spec;
+    success(await board({ action: "claim", operationId: "take-" + taskId, taskId, expectedVersion: 1 }, worker));
+    success(await board({ action: "update", operationId: "start-" + taskId, status: "in_progress",
+      taskId, expectedVersion: 2 }, worker));
+    success(await board({ action: "post", operationId: "post-" + taskId, messageKind: "finding",
+      taskId, expectedVersion: 3, body: "finding-" + taskId }, worker));
+    success(await board({ action: "update", operationId: "done-" + taskId, status: "done",
+      taskId, expectedVersion: 3, evidence: "checked-" + taskId }, worker));
+  }
+  const next = success(await plan({ operationId: "next", tasks: [{ ...task("ship"), dependsOn: ["api"] }] }));
+  const worker = await attach(next.dispatches[0]);
+  const result = await read({ taskId: "ship" }, worker);
+  assert.partialDeepStrictEqual(result, {
+    dependencies: [{ taskId: "api", evidence: "checked-api", messages: [{ kind: "finding", body: "finding-api" }] }],
+  });
+  assert.doesNotMatch(JSON.stringify(result), /finding-other|checked-other/);
+});
 
 test("v0.21 board limits apply after task visibility, retain completed history and support backward and forward reads", async t => {
   const { a, plan, runtime, paseo, attach, board, read } = await fixture(t);

@@ -192,7 +192,7 @@ test("a worker dispatch failure reaches Root without a reservation or claim and 
   assert.equal(stage(), undefined);
   await bell.ring("root", "root", { turnEnded: true });
   assert.equal(queue.get(alert.messageId)?.recipient, "root");
-  assert.match(queue.get(alert.messageId)!.text, /DISPATCH_FAILED WORKSPACE_CREATE_UNAUTHORIZED/);
+  assert.match(queue.get(alert.messageId)!.text, /派发失败.*缺少创建工作区的权限/);
   assert.partialDeepStrictEqual(root.journal!.events.at(-1), { deliveryStatus: "queued", summary: "DISPATCH_FAILED" });
   const restored = await restart();
   await restored.withdrawStaleQueuedMessages("root");
@@ -214,7 +214,7 @@ for (const end of ["scale to zero", "run completion"]) {
     assert.equal(alert.attempt, 1);
     await bell.ring("root", "root", { turnEnded: true });
     assert.equal(queue.get(alert.messageId)?.recipient, "root");
-    assert.match(queue.get(alert.messageId)!.text, /WORKSPACE_CREATE_UNAUTHORIZED/);
+    assert.match(queue.get(alert.messageId)!.text, /缺少创建工作区的权限/);
     if (end === "scale to zero") root.workerPool!.desiredByRole.backend = 0;
     else root.board.status = "completed";
     await bell.withdrawStaleQueuedMessages("root");
@@ -543,7 +543,7 @@ test("one active blocked seat keeps the parent wake valid, with a second state c
       assert.deepEqual(root.pendingNotifications, []);
       assert.deepEqual(root.criticalAlerts, []);
       assert.equal(root.journal!.events.at(-1)?.summary, "STALE_INTENT");
-    } else assert.match([...queue.values()][0].text, /TASK_BLOCKED/);
+    } else assert.match([...queue.values()][0].text, /任务受阻/);
   }
 });
 
@@ -612,7 +612,7 @@ for (const end of ["drop_task", "read", "drop_during_send", "read_during_send", 
     const id = root.parentAlerts![0].messageId;
     const deferredSeq = readSwarmJournal(root).seq;
     const settle = async () => {
-      assert.match(queue.get(id)!.text, /TURN_FAILED/);
+      assert.match(queue.get(id)!.text, /这一轮失败了/);
       if (end === "close_during_send") {
         await bell.onAgentEnded("root", "a");
       } else if (end.startsWith("drop")) {

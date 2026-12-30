@@ -528,7 +528,8 @@ test("production instructions survive plan, post and read on both MCP channels a
   }
   const read = await board(commander, { action: "read" });
   assert.ok("messages" in read);
-  assert.partialDeepStrictEqual(read, {
+  const detail = await board(commander, { action: "read", taskId: read.tasks[0].taskId });
+  assert.partialDeepStrictEqual(detail, {
     brief: { goal, ...notes },
     tasks: [{ title, goal, acceptance: productionInstructions, forbidden: productionInstructions,
       decisions: productionInstructions, blueprintRefs: productionInstructions }],
@@ -591,7 +592,9 @@ test("automatic handoffs preserve paths regardless of punctuation, quoting or tr
     operationId: "automatic", autoDispatch: true, tasks: [{ ...task, ...notes }],
   });
   assert.partialDeepStrictEqual(planned.structuredContent, { ok: true });
-  assert.partialDeepStrictEqual(await board(commander, { action: "read" }), { tasks: [notes] });
+  const index = await board(commander, { action: "read" });
+  assert.ok("tasks" in index);
+  assert.partialDeepStrictEqual(await board(commander, { action: "read", taskId: index.tasks[0].taskId }), { tasks: [notes] });
 });
 
 test("independent Dashboard summaries keep private diagnostics and prompt data out of path-bearing text", async t => {
@@ -637,7 +640,8 @@ test("board post and read preserve paths and redact diagnostics in both body and
   const expected = [...instructions, ...diagnostics.map(() => "[REDACTED]")];
   const payload = await board(commander, { action: "read", limit: expected.length });
   assert.ok("messages" in payload);
-  assert.deepEqual(payload.messages.map(({ body, summary }) => [body, summary]), expected.map(text => [text, text]));
+  assert.deepEqual(payload.messages.map(message => message.body), expected);
+  assert.ok(payload.messages.every(message => !("summary" in message)));
 });
 
 test("automatic acceptance and posted messages preserve URLs next to paths and localized text", async t => {
@@ -718,8 +722,14 @@ test("automatic acceptance and posted messages preserve URLs next to paths and l
   const read = await execute(boardTool, { action: "read", limit: cases.length });
   const result = textPayload(read.text);
   assert.ok(result.ok && "messages" in result);
-  assert.deepEqual(result.tasks.flatMap(task => task.acceptance), cases);
-  assert.deepEqual(result.messages.map(({ body, summary }) => [body, summary]), cases.map(text => [text, text]));
+  for (const [index, row] of result.tasks.entries()) {
+    const detail = await execute(boardTool, { action: "read", taskId: row.taskId });
+    assert.partialDeepStrictEqual(textPayload(detail.text), {
+      tasks: [{ acceptance: index === 0 ? cases.slice(0, 32) : cases.slice(32) }],
+    });
+  }
+  assert.deepEqual(result.messages.map(message => message.body), cases);
+  assert.ok(result.messages.every(message => !("summary" in message)));
   assert.deepEqual(read.structuredContent, result);
 });
 
@@ -851,7 +861,10 @@ test("panel, Dashboard and both board channels preserve task and Brief paths", a
   const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, commander.id, { dashboardVersion: 1 });
   assert.partialDeepStrictEqual(panel, expected);
   assert.partialDeepStrictEqual(snapshot?.summary, expected);
-  assert.partialDeepStrictEqual(read.structuredContent, { tasks: [{ acceptance: ["请检查/Users/fixture/private.txt"] }] });
+  const index = textPayload(read.text);
+  assert.ok(index.ok && "messages" in index);
+  const detail = await execute(boardTool, { action: "read", taskId: index.tasks[0].taskId });
+  assert.partialDeepStrictEqual(detail.structuredContent, { tasks: [{ acceptance: ["请检查/Users/fixture/private.txt"] }] });
 });
 
 test("a cold reader accepts legacy URL userinfo, redacts both channels and can still append", async t => {
@@ -891,9 +904,10 @@ test("a cold reader accepts legacy URL userinfo, redacts both channels and can s
   const read = textPayload(result.text);
   assert.ok(read.ok && "messages" in read);
   assert.equal(read.revision, revision);
-  assert.deepEqual(read.tasks[0].acceptance, legacyUserinfo.map(() => "[REDACTED]"));
-  assert.deepEqual(read.messages.map(({ body, summary }) => [body, summary]),
-    legacyUserinfo.map(() => ["[REDACTED]", "[REDACTED]"]));
+  const detail = await execute(tool, { action: "read", taskId: read.tasks[0].taskId });
+  assert.partialDeepStrictEqual(textPayload(detail.text), { tasks: [{ acceptance: legacyUserinfo.map(() => "[REDACTED]") }] });
+  assert.deepEqual(read.messages.map(message => message.body), legacyUserinfo.map(() => "[REDACTED]"));
+  assert.ok(read.messages.every(message => !("summary" in message)));
   assert.deepEqual(result.structuredContent, read);
   assert.doesNotMatch(result.text!, /example\.(?:com|test)/);
   const summary = await cold.getWorkspaceBoardSummary(paseo, commander.id);

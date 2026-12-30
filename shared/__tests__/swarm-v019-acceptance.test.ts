@@ -456,7 +456,8 @@ export function testV019Acceptance(kit: SwarmTestKit) {
 
   test("doorbell rendering caps UTF-8 bytes, references a read on resync and suppresses private or oversized content", () => {
     const render = (events: SwarmEvent[]) => formatDoorbellWakeMessage({ events, afterSeq: 7 });
-    assert.match(render([wake]), /backend.*T1.*ready/);
+    assert.match(render([wake]), /T1 有消息等你查看/);
+    assert.doesNotMatch(render([wake]), /peer_wake|queued|ready/);
     assert.doesNotMatch(render([{ ...wake, summary: "x".repeat(280) + " token=unsafe" }]), /xxx|unsafe/);
     for (const events of [Array(7).fill(wake), Array(3).fill({ ...wake, summary: "界".repeat(230) })]) {
       const message = render(events);
@@ -465,6 +466,38 @@ export function testV019Acceptance(kit: SwarmTestKit) {
       assert.match(message, /team_swarm_board\(action:"events", afterSeq:7\)/);
     }
     assert.match(formatDoorbellWakeMessage({ events: [], afterSeq: 0, needsResync: true }), /action:"read"/);
+  });
+
+  test("each wake gives a task and next step without journal fields or diagnostic codes", () => {
+    for (const [wakeReason, phrase] of [
+      ["mention", "消息"], ["contract", "契约"], ["dependency", "就绪"], ["completion", "已完成"],
+      ["blocker", "受阻"], ["stall", "没有进展"],
+    ] as const) {
+      const event = { ...wake, wakeReason, summary: "HOST_UNAVAILABLE" };
+      const text = formatDoorbellWakeMessage({ events: [event], afterSeq: 1 });
+      assert.ok(text.includes("T1") && text.includes(phrase) && text.includes("请"), text);
+      assert.doesNotMatch(text, /HOST_UNAVAILABLE|peer_wake|queued/);
+    }
+    for (const summary of ["directed_request", "continue_work", "dispatch_ready", "unblock_task", "review", "stalled_lead", "orphan_task"]) {
+      const event = { ...wake, wakeReason: "stall" as const, summary };
+      const text = formatDoorbellWakeMessage({ events: [event], afterSeq: 1 });
+      assert.match(text, /T1 .*请/);
+      assert.ok(!text.includes(summary));
+    }
+  });
+
+  test("mention previews shrink by byte budget and validate the whole source before shortening", () => {
+    const taskId = "界".repeat(256);
+    const event = { kind: "message_posted" as const, seq: 1, revision: 1, atMs: 1, messageId: "m1", taskId };
+    const render = (body: string) => formatDoorbellWakeMessage({
+      events: [event], afterSeq: 0, messages: [{ messageId: "m1", kind: "mention", body }],
+    });
+    const body = "这个接口怎么用？" + "示例".repeat(350);
+    const text = render(body);
+    assert.ok(text.includes(taskId) && text.includes("在问你「这个接口怎么用？"));
+    assert.match(text, /action:"read"/);
+    assert.ok(swarmUtf8ByteLength(text) <= SWARM_DOORBELL_LIMITS.maxInlineBytes);
+    assert.doesNotMatch(render(body + " password=secret"), /接口|secret|message_posted/);
   });
 
   test("capacity counts running, reserved and pending wakes once and excludes Root", () => {

@@ -207,7 +207,7 @@ async function fixture(t: { after(cleanup: () => Promise<void>): void }, model =
     await after(root, turnId, "completed");
   }
   const pauses = () => Object.values(state().deliveryState ?? {}).flatMap(c => c.pausedReason ? [c.pausedReason] : []);
-  const alerts = () => sent.filter(text => text.includes("TURN_FAILED"));
+  const alerts = () => sent.filter(text => text.includes("这一轮失败了"));
   return { plan, start, agent, root, board, before, after, pause, complete, consumeWake, pauses, sent, alerts,
     creates, scans: () => scans, forced: () => forced };
 }
@@ -280,7 +280,7 @@ test("B2 last task completion survives commander pause", limit, async t => {
     taskId: claim.taskId, operationId: "finish", status: "done", evidence: "verified" }, f.agent()));
   assert.deepEqual(f.sent, []);
   await f.complete(f.root);
-  await eventually(() => f.sent.some(text => text.includes(claim.taskId) && text.includes("done")),
+  await eventually(() => f.sent.some(text => text.includes(claim.taskId) && text.includes("已完成")),
     () => "Expected job-0 completion, received " + JSON.stringify(f.sent));
 });
 

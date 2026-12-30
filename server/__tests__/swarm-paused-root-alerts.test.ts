@@ -74,7 +74,7 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
         withdraw: async (messageId: string) => ({ withdrawn: queue.delete(messageId) }),
       },
       async send(text: string, { messageId }: { messageId: string }) {
-        if (id !== rootId && text.includes("message_posted")) workerWakes.push(messageId);
+        if (id !== rootId && text.includes("在问你「Which endpoint should I use?」")) workerWakes.push(messageId);
         if (mode === "lead" && id !== rootId && messageId.startsWith("swarm-parent-")) leadAlerts.push(text);
         if (id !== rootId) return;
         if (mode === "dispatch-failure") {
@@ -143,6 +143,17 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
   return {
     root, worker, state, board, bell, queue, sends, pause, setPause, leadAlerts, workerWakes,
     setProjection(value: string) { projection = value; },
+    async archiveWorker() {
+      worker.status = "archived";
+      worker.archivedAt = new Date(now).toISOString();
+      await runtime.onAgentEnded(paseo, worker, true);
+      await board({ action: "read" });
+      if (poolEnabled) await runtime["scheduler"](paseo, serverId).flush();
+    },
+    reassign(operationId: string) {
+      return runtime.executeBoardAction(paseo, root, { action: "resolve", resolution: "reassign_task",
+        taskId, operationId, expectedVersion: state().board.tasks[0].version });
+    },
     async addTask(id: string, parent = root) {
       success(await runtime.planDispatch(paseo, parent, { operationId: "add-" + id,
         tasks: [{ taskId: id, roleId, title: "Follow-up", goal: "Check result" }], ...(poolEnabled && { pool: [] }) }));
@@ -199,6 +210,39 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
   };
 }
 
+for (const mode of ["legacy", "pool", "collaborative"] as const) {
+  for (const outcome of ["failed", "canceled"] as const) {
+    test(mode + " " + outcome + " requires archive then explicit reassignment to requeue", async t => {
+      const f = await fixture(t, mode);
+      if (mode !== "legacy") await f.take();
+      f.worker.status = "idle";
+      await f.turn(f.worker, "stop", outcome, true);
+      await f.flush();
+      assert.match(f.sends[0], outcome === "canceled" ? /请用户亲自.*发消息.*成功.*恢复/ : /请先发消息让它继续/);
+      assert.match(f.sends[0], /先归档.*再用 resolve 的 reassign_task/);
+      if (mode === "collaborative") assert.match(f.sends[0], /其他认领人/);
+      assert.partialDeepStrictEqual(await f.reassign("live"), { ok: false, code: "INVALID_TRANSITION" });
+      await f.archiveWorker();
+      assert.partialDeepStrictEqual(f.state().board.tasks[0], { status: "claimed", attempt: 1 });
+      success(await f.reassign("after-archive"));
+      assert.partialDeepStrictEqual(f.state().board.tasks[0], { status: "pending", attempt: 2 });
+    });
+  }
+}
+
+test("a failed automatic turn still gives user-only recovery instructions after cancellation", async t => {
+  const f = await fixture(t, "pool");
+  await f.take();
+  f.worker.status = "idle";
+  await f.turn(f.worker, "cancel", "canceled", true);
+  await f.flush();
+  f.queue.clear();
+  await f.turn(f.worker, "automatic", "failed");
+  await f.flush(limits.minRecipientIntervalMs);
+  assert.equal(f.sends.length, 2);
+  assert.match(f.sends[1], /这一轮失败了.*请用户亲自.*发消息.*成功.*恢复/);
+});
+
 for (const outcome of ["failed", "canceled"] as const) {
   test("a " + outcome + " Root keeps worker failures across restart without replaying callbacks", async t => {
     const f = await fixture(t);
@@ -217,7 +261,7 @@ for (const outcome of ["failed", "canceled"] as const) {
     await f.resume(f.root);
     await f.flush();
     assert.equal(f.sends.length, 1);
-    assert.match(f.sends[0], /TURN_FAILED/);
+    assert.match(f.sends[0], /这一轮失败了/);
   });
 }
 
@@ -266,14 +310,14 @@ test("only Root sees paused ticket holders and a busy board read preserves the p
   await f.board({ action: "read" });
   await f.bell().markTurnEnded(rootId, "completed", turn);
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0], /TURN_CANCELED/);
+  assert.match(f.sends[0], /这一轮已取消/);
 });
 
 test("Root read preserves dispatch failures until the matching event is returned", async t => {
   const f = await fixture(t, "dispatch-failure");
   await f.flush();
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0], /DISPATCH_FAILED/);
+  assert.match(f.sends[0], /派发失败/);
   const seq = f.state().journal!.events.find(event => event.summary === "DISPATCH_FAILED")!.seq;
   await f.board({ action: "read" });
   const previous = await f.board({ action: "events", beforeSeq: seq });
@@ -312,7 +356,7 @@ test("a paused Root receives the final pool completion after the seat is release
   await f.resume(f.root);
   await f.flush();
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0], /done/);
+  assert.match(f.sends[0], /已完成/);
 });
 
 for (const status of ["idle", "busy", "failed", "canceled"] as const) {
@@ -339,7 +383,7 @@ for (const status of ["idle", "busy", "failed", "canceled"] as const) {
     }
     await f.flush();
     assert.equal(f.sends.length, 1);
-    assert.match(f.sends[0], /TASK_FAILED/);
+    assert.match(f.sends[0], /任务失败了/);
     f.queue.clear();
     await f.board(fail, f.worker);
     await f.flush(limits.minRecipientIntervalMs);
@@ -358,7 +402,7 @@ test("the failed pool seat still identifies the sender after it closes during th
   await f.resume(f.root);
   await f.flush();
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0], /TASK_FAILED/);
+  assert.match(f.sends[0], /任务失败了/);
   assert.equal(f.queue.size, 1);
   assert.equal(f.state().criticalAlerts?.length, 0);
 });
@@ -368,14 +412,14 @@ test("a pool task failure after TURN_FAILED is a separate escalation for the sam
   const claim = await f.take();
   await f.pause(f.worker, "failed", "one");
   await f.flush();
-  assert.match(f.sends[0], /TURN_FAILED/);
+  assert.match(f.sends[0], /这一轮失败了/);
   f.queue.clear();
   await f.resume(f.worker);
   await f.board({ action: "update", operationId: "fail", taskId, status: "failed", claimId: claim.claimId,
     expectedVersion: claim.version, blocker: "failed after retry" }, f.worker);
   await f.flush(limits.minRecipientIntervalMs);
   assert.equal(f.sends.length, 2);
-  assert.match(f.sends[1], /TASK_FAILED/);
+  assert.match(f.sends[1], /任务失败了/);
 });
 
 test("only the final failed collaborative seat can report failure of the whole task", async t => {
@@ -393,7 +437,7 @@ test("only the final failed collaborative seat can report failure of the whole t
     }
     assert.equal(f.state().board.tasks[0].status, "failed");
     assert.equal(f.sends.length, 1);
-    assert.match(f.sends[0], /TASK_FAILED/);
+    assert.match(f.sends[0], /任务失败了/);
     const current = f.bell()["deps"].currentRootState!(rootId)!;
     const update = { ...current, action: "update" as const, actorAgentId: f.worker.id, taskId };
     for (const stale of [{ taskAttempt: 2 }, { claimId: "other" }, { workerEpoch: claim.workerEpoch + 1 }]) {
@@ -413,7 +457,7 @@ test("a task failure waits for the paused Root", async t => {
   assert.deepEqual(f.sends, []);
   await f.resume(f.root);
   await f.flush();
-  assert.match(f.sends[0], /TASK_FAILED/);
+  assert.match(f.sends[0], /任务失败了/);
 });
 
 test("the last completion waits for Root to resume and retires the superseded failure", async t => {
@@ -431,8 +475,8 @@ test("the last completion waits for Root to resume and retires the superseded fa
   await f.flush();
   await f.flush(limits.mergeWindowMs);
   assert.equal(f.sends.length, 1);
-  assert.doesNotMatch(f.sends[0], /TURN_FAILED/);
-  assert.match(f.sends[0], /done/);
+  assert.doesNotMatch(f.sends[0], /这一轮失败了/);
+  assert.match(f.sends[0], /已完成/);
 });
 
 test("an unsubmitted exit stays pending for a paused Root", async t => {
@@ -442,7 +486,7 @@ test("an unsubmitted exit stays pending for a paused Root", async t => {
   assert.equal(f.state().parentAlerts?.[0].status, "pending");
   await f.resume(f.root);
   await f.flush();
-  assert.match(f.sends[0], /AGENT_EXITED_UNSUBMITTED/);
+  assert.match(f.sends[0], /工人已退出，尚未提交结果/);
 });
 
 test("dropping the paused worker and completing the run retires the pending alert", async t => {
@@ -486,7 +530,7 @@ for (const receipt of ["filtered event", "contiguous cursor"]) {
     assert.equal(first.overflowCount, 1);
     await f.resume(f.root);
     await f.flush();
-    assert.match(f.queue.get(first.messageId)!, /PARENT_ALERT_OVERFLOW \+1/);
+    assert.match(f.queue.get(first.messageId)!, /另有 1 条告警待处理/);
     if (receipt === "filtered event") {
       const page = await f.board({ action: "events", afterSeq: first.throughSeq! - 1, kind: "peer_wake", limit: 1 });
       assert.ok("events" in page && page.events.length === 1 && page.events[0].summary === "TURN_FAILED");
@@ -515,7 +559,7 @@ test("a Lead receives a fresh alert for each failing Helper turn on the same tas
   await f.pause(helper, "failed", "first");
   assert.equal(f.state().parentAlerts?.length, 2);
   assert.equal(f.leadAlerts.length, 2);
-  assert.ok(f.leadAlerts.every(text => text.includes("TURN_FAILED")));
+  assert.ok(f.leadAlerts.every(text => text.includes("这一轮失败了")));
   assert.equal(f.sends.length, 0);
 });
 
@@ -532,7 +576,7 @@ for (const mode of ["lead", "pool"] as const) {
       await f.take();
     }
     sender.status = "idle";
-    const failures = () => (mode === "lead" ? f.leadAlerts : f.sends).filter(text => text.includes("TURN_FAILED"));
+    const failures = () => (mode === "lead" ? f.leadAlerts : f.sends).filter(text => text.includes("这一轮失败了"));
     async function consume() {
       await f.flush(limits.minRecipientIntervalMs);
       if (mode === "lead") await f.bell().flush(rootId, f.worker.id);
@@ -594,8 +638,8 @@ for (const status of ["error", "idle"]) {
     assert.deepEqual(f.sends, []);
     f.root.status = "idle";
     await f.turn(f.root, "recovered", "completed");
-    assert.match(f.sends.join(" "), /message_posted/);
-    assert.match(f.sends.join(" "), /contract_updated/);
+    assert.match(f.sends.join(" "), /在问你/);
+    assert.match(f.sends.join(" "), /契约 .*已更新/);
     assert.equal(f.state().pendingNotifications?.length, 0);
   });
 }
@@ -612,7 +656,7 @@ test("Root read covers the question and contract across an unread turn failure",
   assert.equal(f.state().pendingNotifications?.length, 0);
   await f.turn(f.root, "recovered", "completed");
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0], /TURN_FAILED/);
+  assert.match(f.sends[0], /这一轮失败了/);
 });
 
 test("resolved tasks retire questions and breaking contracts addressed to a paused Root", async t => {
@@ -645,9 +689,9 @@ test("a clean Root turn releases a completion, a new worker question and a faile
     await f.flush(limits.minRecipientIntervalMs);
   }
   const text = f.sends.join(" ");
-  assert.equal(text.match(/TURN_FAILED/g)?.length, 1, text);
-  assert.equal(text.match(/message_posted/g)?.length, 1, text);
-  assert.equal(text.match(/\bdone\b/g)?.length, 1, text);
+  assert.equal(text.match(/这一轮失败了/g)?.length, 1, text);
+  assert.equal(text.match(/在问你/g)?.length, 1, text);
+  assert.equal(text.match(/已完成/g)?.length, 1, text);
 });
 
 for (const projection of ["projected", "canonical"]) {
@@ -667,7 +711,7 @@ for (const projection of ["projected", "canonical"]) {
     f.queue.clear();
     await f.flush(limits.minRecipientIntervalMs);
     assert.equal(f.sends.length, 1);
-    assert.match(f.sends[0], /TURN_FAILED/);
+    assert.match(f.sends[0], /这一轮失败了/);
   });
 
   test(projection + " resumes a canceled resident once on user input after an automatic turn", async t => {
@@ -702,5 +746,5 @@ test("after user cancellation a clean automatic turn keeps notifications paused 
   await f.turn(f.root, "user", "completed", true);
   assert.equal(f.state().deliveryState?.[swarmDeliveryKey(f.state().board)].pausedReason, null);
   assert.equal(f.sends.length, 1);
-  assert.match(f.sends[0], /message_posted/);
+  assert.match(f.sends[0], /在问你/);
 });

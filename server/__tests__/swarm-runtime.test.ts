@@ -178,7 +178,9 @@ test("waiting refs preserve nonce-named IDs and same-host paths while redacting 
     "target-nonce, api-nonce, api-nonce@1, 请检查/Users/fixture/private.txt, external-nonce, /reports/m4/factory-twin, [REDACTED]");
   const result = success(await board({ action: "read" }));
   assert.ok("tasks" in result);
-  assert.equal(result.tasks.find(item => item.taskId === "blocked")?.waitingOn, blocked?.waitingOn);
+  const indexed = result.tasks.find(item => item.taskId === "blocked");
+  assert.ok(indexed && "waitingOn" in indexed);
+  assert.equal(indexed.waitingOn, blocked?.waitingOn);
 });
 
 test("waiting links check the resolved ID and all external labels before projection", () => {
@@ -235,8 +237,12 @@ test("team_swarm_plan reserves both on-demand explorers in one run and binds the
   }
   const read = await board.execute({ action: "read" }, context);
   assert.partialDeepStrictEqual(read.structuredContent, {
-    ok: true, runId: result.runId, tasks: taskIds.map(taskId => ({ taskId, roleId, isolation: "inherit" })),
+    ok: true, runId: result.runId, tasks: taskIds.map(taskId => ({ taskId, roleId })),
   });
+  for (const taskId of taskIds) {
+    const detail = await board.execute({ action: "read", taskId }, context);
+    assert.partialDeepStrictEqual(detail.structuredContent, { tasks: [{ taskId, roleId, isolation: "inherit" }] });
+  }
 });
 
 for (const concurrencyMode of ["target", "multiplier"] as const) {

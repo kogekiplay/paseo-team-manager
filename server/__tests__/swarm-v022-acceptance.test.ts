@@ -354,7 +354,7 @@ test("one deterministic worktree refusal stops rescaling and alerts the Root unt
     kind: "dispatch_failed", lastErrorCode: code, recipientId: f.root.id, taskId: "review",
   });
   await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
-  assert.equal(f.sent.filter(text => text.includes(code)).length, 1);
+  assert.equal(f.sent.filter(text => text.includes("缺少创建工作区的权限")).length, 1);
   success(await f.runtime.mutateSwarmPool(f.paseo, f.root, { ...scope, action: "scale_pool", operationId: "retry",
     expectedVersion: f.state().workerPool!.poolVersion, pool: pool(1) }));
   await scheduler.schedule(key);
@@ -375,7 +375,7 @@ test("concurrent scale-only refusals share one role alert and a settings change 
   assert.equal(state.parentAlerts?.[0].taskId, state.parentAlerts?.[0].dispatchId);
   assert.equal(state.journal?.events.filter(event => event.summary?.includes("TOOL_DISABLED")).length, 1);
   await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
-  assert.equal(f.sent.filter(text => text.includes("TOOL_DISABLED")).length, 1);
+  assert.equal(f.sent.filter(text => text.includes("创建工人的工具已停用")).length, 1);
   Object.assign(f.root, { disabledTools: [] });
   await f.runtime.onSettingsChanged(f.settings, f.settings);
   await scheduler.flush(key);
@@ -610,7 +610,7 @@ for (const peerWake of [false, true]) {
       assert.equal(f.queue.size, 1, JSON.stringify(f.state().journal?.events.slice(-5)));
       const [wake] = f.queue.values();
       assert.equal(wake.recipient, f.root.id);
-      assert.match(wake.text, /final.*done/);
+      assert.match(wake.text, /final.*已完成/);
       await f.runtime.flush();
       const replay = await f.done(claim, next);
       assert.ok("replayed" in replay && replay.replayed);
@@ -732,7 +732,7 @@ test("resolved blockers retire the busy Commander's indexed alert, fallback and 
   assert.ok(f.state().journal!.events.some(event => event.taskId === claim.taskId && event.summary === "STALE_INTENT"));
   await f.runtime.onAgentTurnAfter(f.paseo, f.root, "busy", "completed");
   await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
-  assert.ok(!f.sent.some(text => text.includes("TASK_BLOCKED")));
+  assert.ok(!f.sent.some(text => text.includes("任务受阻")));
 });
 
 for (const trigger of ["drop_task", "archive", "root-archive", "read"]) {
@@ -748,7 +748,7 @@ for (const trigger of ["drop_task", "archive", "root-archive", "read"]) {
     while (!f.queue.size && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
     const [queued] = f.queue.values();
     assert.ok(queued, JSON.stringify(f.state().parentAlerts));
-    assert.match(queued.text, /TURN_FAILED/);
+    assert.match(queued.text, /这一轮失败了/);
     if (trigger === "drop_task") {
       agent.status = "closed";
       success(await f.board({ action: "resolve", resolution: "drop_task", taskId: claim.taskId,
