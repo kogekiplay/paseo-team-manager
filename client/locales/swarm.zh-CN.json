@@ -27,6 +27,16 @@
     "fileClaimsCountBadge": "{{count}} 个文件",
     "contractReviewNeededBadge": "需复核契约",
     "blockerSummaryPrefix": "阻塞：{{summary}}",
+    "taskNote": {
+      "awaitingReview": "等待你验收",
+      "dependencyFailed": "前置任务没有完成",
+      "workspaceRetired": "工作区已停用",
+      "quorumMissed": "达不到法定人数",
+      "failed": "执行失败，没有说明原因",
+      "rejected": "没有通过审批",
+      "reassigned": "已改派给别人",
+      "cancelled": "已取消"
+    },
     "showFinishedTasksAction": "展开 {{count}} 项已结束任务",
     "hideFinishedTasksAction": "收起 {{count}} 项已结束任务"
   },

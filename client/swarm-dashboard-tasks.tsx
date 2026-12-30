@@ -19,6 +19,7 @@ import {
   type SwarmDashboardTaskFilter,
   type SwarmPoolDetailState,
   type SwarmWorkerStopReason,
+  SWARM_TASK_STATUS_LABEL_KEYS,
 } from "./swarm-dashboard-model.ts";
 import {
   StoppedNotice,
@@ -42,31 +43,6 @@ import {
 import { swarmMessages } from "./swarm-translations.ts";
 
 type PluginTheme = PluginSurfaceProps["theme"];
-
-function getTaskStatusLabelKey(
-  status: WorkspaceSwarmTaskSummary["status"],
-):
-  | "dashboard.taskStatusPending"
-  | "dashboard.taskStatusClaimed"
-  | "dashboard.taskStatusInProgress"
-  | "dashboard.taskStatusBlocked"
-  | "dashboard.taskStatusDone"
-  | "dashboard.taskStatusFailed" {
-  switch (status) {
-    case "pending":
-      return "dashboard.taskStatusPending";
-    case "claimed":
-      return "dashboard.taskStatusClaimed";
-    case "in_progress":
-      return "dashboard.taskStatusInProgress";
-    case "blocked":
-      return "dashboard.taskStatusBlocked";
-    case "done":
-      return "dashboard.taskStatusDone";
-    case "failed":
-      return "dashboard.taskStatusFailed";
-  }
-}
 
 function getTaskStatusColor(
   status: WorkspaceSwarmTaskSummary["status"],
@@ -282,7 +258,7 @@ const SwarmTaskCard = memo(function SwarmTaskCard({
             ]}
           >
             <Text style={[styles.pillTextMuted, { color: statusColor }]}>
-              {t(getTaskStatusLabelKey(task.status))}
+              {t(SWARM_TASK_STATUS_LABEL_KEYS[task.status])}
             </Text>
           </View>
           {poolCard ? (

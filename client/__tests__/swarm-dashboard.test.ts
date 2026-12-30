@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createUseTranslation } from "./helpers/app.ts";
 import { sampleWorkspace } from "./helpers/samples.ts";
 import { afterEach, describe, it } from "node:test";
 import {
@@ -3361,6 +3362,49 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
     assert.equal(ui.sent.detail.length, 1, "closing loads nothing");
   });
 
+  it("says in words why a participant left, and never repeats its status", async () => {
+    const ui = await openPoolDashboard({
+      board: {
+        tasks: [makeTask({ taskId: "t-9", claimMode: "collaborative" })],
+      },
+    });
+    const summaries = {
+      "1": "REASSIGNED",
+      "2": "DROPPED",
+      "3": "CANCELLED",
+      "4": "revoked",
+      "5": "Out of time, half done",
+    };
+    ui.server.detail = async () => ({
+      ok: true,
+      taskId: "t-9",
+      claimMode: "collaborative",
+      participants: [],
+      participations: Object.entries(summaries).map(([id, summary]) => ({
+        ...makeParticipant(id),
+        status: "revoked",
+        summary,
+        taskAttempt: 1,
+      })),
+    });
+    await ui.press("swarm-task-participants-toggle-t-9");
+    assert.deepEqual(
+      Object.keys(summaries).map(
+        (id) =>
+          ui
+            .text(`swarm-task-participation-claim-${id}`)
+            .split("pool.participantStatus.revoked")[1],
+      ),
+      [
+        "panel.taskNote.reassigned",
+        "panel.taskNote.cancelled",
+        "panel.taskNote.cancelled",
+        "",
+        "Out of time, half done",
+      ],
+    );
+  });
+
   it("says why the participation details failed to load, and retries", async () => {
     const ui = await openPoolDashboard({
       board: {
@@ -4470,6 +4514,49 @@ describe("dashboard navigation and live updates", () => {
 });
 
 describe("dashboard integration", () => {
+  it("puts the codes that hold or close a task into words here and in the session panel, and leaves what people wrote", async () => {
+    const notes = [
+      ["AWAITING_REVIEW", "等待你验收", "Waiting for your review"],
+      ["DEPENDENCY_FAILED", "前置任务没有完成", "A task it depends on didn't finish"],
+      ["WORKSPACE_RETIRED", "工作区已停用", "Its workspace is no longer in use"],
+      ["INSUFFICIENT_PARTICIPANTS", "达不到法定人数", "Can't reach the quorum"],
+      ["CLAIM_FAILED", "执行失败，没有说明原因", "Failed without giving a reason"],
+      ["REJECTED", "没有通过审批", "Not approved"],
+      ["CANCELLED", "已取消", "Cancelled"],
+      ["等 API 确认", "等 API 确认", "等 API 确认"],
+    ] as const;
+    for (const [locale, column, prefix, tasksTab] of [
+      ["zh-CN", 1, "阻塞：", "任务"],
+      ["en", 2, "Blocker: ", "Tasks"],
+    ] as const) {
+      const { renderer, samples, board, mount } = dashboardScenario();
+      Object.assign(renderer.sdk, { useTranslation: createUseTranslation(locale) });
+      const [task] = board.tasks;
+      Object.assign(board, { tasks: notes.map(([blockerSummary], index) =>
+        ({ ...task, taskId: `task-${index}`, status: "blocked", blockerSummary })) });
+      const readBlockers = (tree: DashVNode) =>
+        collectNodesByPredicate(tree, node => node.type === "Text").map(textContent)
+          .filter(text => text.startsWith(prefix)).map(text => text.slice(prefix.length));
+      const expected = notes.map(note => note[column]);
+
+      const { view } = mount();
+      await flushDashMicrotasks();
+      assert.deepEqual(readBlockers(view.tree), expected, `the dashboard in ${locale}`);
+      view.unmount();
+
+      const [file, props] = samples.SwarmPanelSection;
+      const { SwarmPanelSection } = renderer.load<{
+        SwarmPanelSection: (props: object) => unknown;
+      }>(`${file}.tsx`);
+      const panel = renderer.mount(SwarmPanelSection, props);
+      const [tab] = collectNodesByPredicate(panel.tree, node =>
+        node.type === "Pressable" && textContent(node).startsWith(tasksTab));
+      await flushDashMicrotasks(() => press(tab ?? null));
+      assert.deepEqual(readBlockers(panel.tree), expected, `the panel in ${locale}`);
+      panel.unmount();
+    }
+  });
+
   it("opens peer wake activity from the board and shows the author and recipient of a blocker", async () => {
     const { mount, board, props, addMessage } = dashboardScenario();
     addMessage();

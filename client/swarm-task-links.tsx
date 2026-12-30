@@ -19,6 +19,7 @@ import {
 } from "./swarm-board-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import {
+  describeSwarmTaskNote,
   isSwarmTaskOwnerInteractive,
   type SwarmPoolDetailState,
 } from "./swarm-dashboard-model.ts";
@@ -568,7 +569,9 @@ export function SwarmTaskMetaBadges({ task, theme }: SwarmTaskMetaBadgesProps) {
 
       {blockerSummary ? (
         <Text style={styles.blockerText}>
-          {t("panel.blockerSummaryPrefix", { summary: blockerSummary })}
+          {t("panel.blockerSummaryPrefix", {
+            summary: describeSwarmTaskNote(blockerSummary, t),
+          })}
         </Text>
       ) : null}
     </View>
@@ -980,7 +983,12 @@ function ParticipationEntry({
           />
         ) : null}
       </View>
-      {summary ? <Text style={styles.entrySummary}>{summary}</Text> : null}
+      {/* Without a reason, the server repeats the status, which is there already. */}
+      {summary && summary !== status ? (
+        <Text style={styles.entrySummary}>
+          {describeSwarmTaskNote(summary, t)}
+        </Text>
+      ) : null}
     </View>
   );
 }

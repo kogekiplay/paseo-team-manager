@@ -27,6 +27,16 @@
     "fileClaimsCountBadge": "{{count}} files",
     "contractReviewNeededBadge": "Contract review",
     "blockerSummaryPrefix": "Blocker: {{summary}}",
+    "taskNote": {
+      "awaitingReview": "Waiting for your review",
+      "dependencyFailed": "A task it depends on didn't finish",
+      "workspaceRetired": "Its workspace is no longer in use",
+      "quorumMissed": "Can't reach the quorum",
+      "failed": "Failed without giving a reason",
+      "rejected": "Not approved",
+      "reassigned": "Reassigned to someone else",
+      "cancelled": "Cancelled"
+    },
     "showFinishedTasksAction": "Show {{count}} finished tasks",
     "hideFinishedTasksAction": "Hide {{count}} finished tasks"
   },

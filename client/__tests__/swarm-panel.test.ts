@@ -5086,6 +5086,23 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
     assert.ok(!readFeed([stalled])[0]!.includes("A worker failed to start."));
   });
 
+  it("words the status of a task in both languages, and says when it was cancelled", () => {
+    const change = {
+      kind: "status_changed",
+      taskId: "api",
+      fromStatus: "in_progress",
+      toStatus: "failed",
+    } as const;
+    const events = [
+      makeActivity(1, change),
+      makeActivity(2, { ...change, summary: "drop_task" }),
+    ];
+    const readChanges = (locale: ViewLocale) =>
+      readFeed(events, {}, locale).map((card) => card[2]);
+    assert.deepEqual(readChanges("zh-CN"), ["已取消", "进行中 → 失败"]);
+    assert.deepEqual(readChanges("en"), ["Cancelled", "In Progress → Failed"]);
+  });
+
   it("recognizes a handoff from the unfiltered events", () => {
     const commit = { revision: 7 };
     const submitted = claimEvent(1, "submitted", { ...commit, taskId: "web" });
@@ -5187,12 +5204,12 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
       [
         "Status Changed",
         "#2 · rev 2",
-        "in_progress → done",
+        "In Progress → Done",
         "Task api",
         "Actor: Backend",
         "#b1",
       ],
-      ["Task Created", "#1 · rev 1", "pending", "Task api", "Actor: Commander"],
+      ["Task Created", "#1 · rev 1", "Pending", "Task api", "Actor: Commander"],
     ];
     assert.deepEqual(readFeed(events), expected);
     assert.deepEqual(

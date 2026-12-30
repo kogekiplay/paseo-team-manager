@@ -2013,6 +2013,51 @@ export function describePeerWakeSummary(
   return /^\w+$/.test(summary) ? t("events.wakeDetail.unknown") : summary;
 }
 
+/** What each code says that the server writes where someone would explain a task. */
+const TASK_NOTE_BY_CODE = {
+  AWAITING_REVIEW: "awaitingReview",
+  DEPENDENCY_FAILED: "dependencyFailed",
+  WORKSPACE_RETIRED: "workspaceRetired",
+  INSUFFICIENT_PARTICIPANTS: "quorumMissed",
+  CLAIM_FAILED: "failed",
+  REJECTED: "rejected",
+  REASSIGNED: "reassigned",
+  CANCELLED: "cancelled",
+  DROPPED: "cancelled",
+  drop_task: "cancelled",
+} as const;
+
+type TaskNoteCode = keyof typeof TASK_NOTE_BY_CODE;
+
+export type SwarmTaskNoteKey =
+  `panel.taskNote.${(typeof TASK_NOTE_BY_CODE)[TaskNoteCode]}`;
+
+function isTaskNoteCode(note: string): note is TaskNoteCode {
+  return Object.hasOwn(TASK_NOTE_BY_CODE, note);
+}
+
+/**
+ * Puts a code into words that says why a task is held or closed, or why a participant
+ * left it. Any other note was written by someone and stays as it is.
+ */
+export function describeSwarmTaskNote(
+  note: string,
+  t: (key: SwarmTaskNoteKey) => string,
+): string {
+  return isTaskNoteCode(note)
+    ? t(`panel.taskNote.${TASK_NOTE_BY_CODE[note]}`)
+    : note;
+}
+
+export const SWARM_TASK_STATUS_LABEL_KEYS = {
+  pending: "dashboard.taskStatusPending",
+  claimed: "dashboard.taskStatusClaimed",
+  in_progress: "dashboard.taskStatusInProgress",
+  blocked: "dashboard.taskStatusBlocked",
+  done: "dashboard.taskStatusDone",
+  failed: "dashboard.taskStatusFailed",
+} as const satisfies Record<WorkspaceSwarmTaskSummary["status"], string>;
+
 export const SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS: Readonly<
   Record<
     WorkspaceSwarmMessageSummary["kind"],

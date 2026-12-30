@@ -31,9 +31,11 @@ import {
 import {
   buildPeerWakeDisplayModel,
   describePeerWakeSummary,
+  describeSwarmTaskNote,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
   PEER_WAKE_REASON_LABEL_KEYS,
   resolveSwarmEventActorDisplay,
+  SWARM_TASK_STATUS_LABEL_KEYS,
   type SwarmAgentDisplayParts,
 } from "./swarm-dashboard-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
@@ -539,7 +541,7 @@ const SwarmEventItem = memo(function SwarmEventItem({
   const eventSummary =
     item.kind === "watchdog_flagged" && item.workerId && item.summary
       ? t("events.workerStartFailed")
-      : item.summary;
+      : item.summary && describeSwarmTaskNote(item.summary, t);
   const summaryText = peerWake
     ? describePeerWakeSummary(peerWake.summary, t)
     : (poolEvent?.text ??
@@ -549,7 +551,11 @@ const SwarmEventItem = memo(function SwarmEventItem({
         : item.contractKey
           ? `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`
           : item.toStatus
-            ? `${item.fromStatus ? `${item.fromStatus} → ` : ""}${item.toStatus}`
+            ? [item.fromStatus, item.toStatus]
+                .flatMap((status) =>
+                  status ? t(SWARM_TASK_STATUS_LABEL_KEYS[status]) : [],
+                )
+                .join(" → ")
             : kindLabel));
 
   // A note already names the worker. Without its own actor, such an event comes from the
