@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
+import { swarmDeliveryKey } from "../../shared/swarm-runtime-state.ts";
 import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
@@ -413,6 +414,150 @@ test("A20 a third posting generation is denied after restarting with a depth-two
 regression("A19 A20 A21 posting depth 2, run limit 128, pending quota and unified wait cycles", "../../shared/__tests__/swarm-task-pool", [
   "persistent quotas cap batch", "pending proposals cap at 32", "post and wait validates",
 ]);
+
+for (const peerWake of [false, true]) {
+  for (const next of [false, true]) {
+    test("final resident completion wakes the Commander once without Stall, peerWake=" + peerWake + ", next=" + next, async t => {
+      const f = await fixture(t);
+      f.settings.swarmMode.peerWake = peerWake;
+      await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("final")] });
+      const claim = await f.pull();
+      await f.done(claim, next);
+      assert.equal(f.worker().state, "idle");
+      assert.equal(f.worker().assignment, null);
+      assert.equal(f.state().board.claims?.length, 0);
+      assert.equal(f.state().reservations.length, 0);
+      const pending = f.state().pendingNotifications?.filter(item => !item.needsResync && item.wakeReason === "completion");
+      assert.partialDeepStrictEqual(pending, [{ actorAgentId: claim.agentId, taskId: "final", attempt: 1, peerWakeRequired: false }]);
+      const deadline = Date.now() + 3_000;
+      while (!f.queue.size && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      assert.equal(f.queue.size, 1, JSON.stringify(f.state().journal?.events.slice(-5)));
+      const [wake] = f.queue.values();
+      assert.equal(wake.recipient, f.root.id);
+      assert.match(wake.text, /final.*done/);
+      await f.runtime.flush();
+      const replay = await f.done(claim, next);
+      assert.ok("replayed" in replay && replay.replayed);
+      const events = f.state().journal!.events.filter(event => event.wakeReason === "completion");
+      assert.equal(events.length, 1);
+      assert.partialDeepStrictEqual(events[0], {
+        actorAgentId: claim.agentId, targetAgentId: f.root.id, taskId: "final", deliveryStatus: "queued",
+      });
+      assert.ok(!f.state().journal!.events.some(event => event.wakeReason === "stall"));
+      assert.ok(!f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "completion"));
+    });
+  }
+}
+
+test("pool completion immediately assigns an unlocked dependency to another idle resident during handoff", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan({ operationId: "fork", pool: pool(2), tasks: [
+    task("origin"), { ...task("next"), dependsOn: ["origin"] }, { ...task("parallel"), dependsOn: ["origin"] },
+  ] });
+  const first = await f.pull();
+  f.agent(1).status = "idle";
+  const receipt = await f.done(first, true);
+  assert.ok("next" in receipt && receipt.next?.taskId === "next");
+  const deadline = Date.now() + 3_000;
+  const queued = () => f.state().journal!.events.find(event => event.wakeReason === "dependency" &&
+    event.taskId === "parallel" && event.deliveryStatus === "queued");
+  while (!queued() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(f.worker(1).assignment?.taskId, "parallel");
+  assert.equal(queued()?.targetAgentId, f.agent(1).id);
+  assert.equal(f.queue.size, 0);
+});
+
+test("an atomic dependency handoff wakes the parent only when its final sibling settles", async t => {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = false;
+  await f.plan({ operationId: "chain", pool: pool(1), tasks: [task("origin"), { ...task("downstream"), dependsOn: ["origin"] }] });
+  const receipt = await f.done(await f.pull(), true);
+  assert.ok("next" in receipt && receipt.next?.taskId === "downstream");
+  assert.ok(!f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "completion"));
+  await f.done(receipt.next, true);
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  assert.deepEqual(f.state().journal!.events.filter(event => event.wakeReason === "completion")
+    .map(event => [event.taskId, event.deliveryStatus]), [["downstream", "queued"]]);
+  assert.equal(f.queue.size, 1);
+});
+
+async function directedRequests(t: TestContext) {
+  const f = await fixture(t);
+  f.settings.swarmMode.peerWake = true;
+  await f.plan({ operationId: "launch", pool: pool(2), tasks: [task("first"), task("second")] });
+  const claims = [await f.pull(0), await f.pull(1)];
+  const requests: number[] = [];
+  for (const [index, claim] of claims.entries()) {
+    success(await f.board({
+      action: "post", messageKind: "mention", toAgentId: f.root.id, taskId: claim.taskId,
+      operationId: "mention-" + index, expectedVersion: f.state().board.tasks.find(row => row.taskId === claim.taskId)!.version,
+      body: "Please check " + claim.taskId,
+    }, f.agent(index)));
+    requests.push(f.state().journal!.events.findLast(event => event.kind === "message_posted")!.seq);
+  }
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  const { runId, generation } = f.state().board;
+  const key = swarmDeliveryKey({ runId, generation, rootCommanderId: f.root.id });
+  const cursor = () => f.state().deliveryState![key];
+  assert.deepEqual(cursor().unreadRequestSeqs, requests);
+  return { f, claims, requests, cursor };
+}
+
+test("paged events acknowledge only returned requests across gaps, not a kind filter or the journal head", async t => {
+  const { f, requests, cursor } = await directedRequests(t);
+  const [first, second] = requests;
+  success(await f.board({ action: "events", kind: "message_posted", afterSeq: first - 1 }));
+  assert.deepEqual(cursor().unreadRequestSeqs, [first, second]);
+  const page = success(await f.board({ action: "events", afterSeq: first - 1, limit: 1 }));
+  assert.ok("events" in page);
+  assert.deepEqual(page.events.map(event => event.seq), [first]);
+  assert.ok(cursor().lastReadSeq <= first);
+  assert.deepEqual(cursor().unreadRequestSeqs, [second]);
+  assert.equal(cursor().firstUnreadRequestSeq, second);
+  success(await f.board({ action: "events", afterSeq: first }));
+  assert.equal(cursor().firstUnreadRequestSeq, undefined);
+  assert.equal(cursor().unreadRequestSeqs, undefined);
+});
+
+for (const next of [false, true]) {
+  test("read receipts follow the selected task and completion clears the remaining request, next=" + next, async t => {
+    const { f, claims, requests, cursor } = await directedRequests(t);
+    success(await f.board({ action: "read", taskId: claims[1].taskId }));
+    assert.deepEqual(cursor().unreadRequestSeqs, [requests[0]]);
+    assert.equal(cursor().firstUnreadRequestSeq, requests[0]);
+    await f.done(claims[0], next);
+    assert.equal(cursor().firstUnreadRequestSeq, undefined);
+    assert.equal(cursor().unreadRequestSeqs, undefined);
+    assert.notEqual(f.state().board.tasks.find(task => task.taskId === claims[1].taskId)?.status, "done");
+  });
+}
+
+test("resolved blockers retire the busy Commander's indexed alert, fallback and directed request before idle", async t => {
+  const { f, claims, requests, cursor } = await directedRequests(t);
+  const [claim] = claims;
+  f.queue.clear();
+  await f.runtime.onAgentTurnBefore(f.paseo, f.root, "busy");
+  success(await f.board({
+    action: "update", operationId: "block", taskId: claim.taskId, status: "blocked", claimId: claim.claimId,
+    expectedVersion: claim.version, blocker: "Waiting for the Commander",
+  }, f.agent()));
+  const alert = f.state().criticalAlerts?.find(alert => alert.taskId === claim.taskId);
+  assert.ok(alert);
+  assert.equal(f.state().journal!.events.find(event => event.seq === alert.eventSeq)?.summary, "TASK_BLOCKED");
+  const blocked = f.state().board.tasks.find(task => task.taskId === claim.taskId)!;
+  success(await f.board({ action: "resolve", operationId: "resume", taskId: claim.taskId,
+    resolution: "unblock_task", expectedVersion: blocked.version }));
+  assert.equal(f.state().board.tasks.find(task => task.taskId === claim.taskId)?.status, "in_progress");
+  assert.deepEqual(cursor().unreadRequestSeqs, [requests[1]]);
+  assert.equal(cursor().firstUnreadRequestSeq, requests[1]);
+  assert.deepEqual(f.state().criticalAlerts, []);
+  assert.ok(!f.state().pendingNotifications?.some(item => !item.needsResync && item.escalation === "TASK_BLOCKED"));
+  assert.ok(f.state().journal!.events.some(event => event.taskId === claim.taskId && event.summary === "STALE_INTENT"));
+  await f.runtime.onAgentTurnAfter(f.paseo, f.root, "busy", "completed");
+  await f.runtime["bells"].get(scope.serverId)!.flush(f.root.id, f.root.id);
+  assert.ok(!f.sent.some(text => text.includes("TASK_BLOCKED")));
+});
 
 for (const trigger of ["drop_task", "archive", "root-archive", "read"]) {
   test("A22 queued TURN_FAILED is withdrawn on " + trigger, async t => {

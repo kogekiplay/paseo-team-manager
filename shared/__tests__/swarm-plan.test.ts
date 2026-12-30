@@ -217,26 +217,15 @@ test("contact text cannot hide a password or use an unmatched URL closer", () =>
   }
 });
 
-test("unclosed URL delimiters cannot mask host roots following an ASCII word", () => {
-  for (const opener of ["(", "[", "{", "（"]) {
-    const prefix = "https://example.test/report" + opener;
-    for (const path of ["section/Users/fixture/private.txt", "x/etc/passwd", "sectionC:/Users/fixture", "sectionfile:///tmp/key"]) {
-      assert.equal(redactSwarmReadableText(prefix + path), "[REDACTED]", path);
-      assert.equal(sanitizeSwarmReadableMessage(prefix + path, 300), "[REDACTED]", path);
-    }
-    for (const path of ["./Users/fixture/private.txt", "../Users/fixture/private.txt", "section/sub/file.ts"]) {
-      assert.equal(sanitizeSwarmReadableMessage(prefix + path, 300), prefix + path);
-    }
-    assert.equal(redactSwarmReadableText(prefix + "未闭合/Users/fixture/private.txt"), prefix + "未闭合[REDACTED_PATH]");
-  }
-});
-
-test("adjacent host paths are private while localized text and relative path components remain readable", () => {
+test("same-host board text keeps routes and local paths while public identifiers and summaries stay strict", () => {
   for (const path of ["/Users/fixture/private.txt", "/etc/private", "C:\\Users\\fixture", "file:///tmp/private", "\\\\server\\share"]) {
     for (const prefix of ["请检查", "é", "確認"]) {
       assert.equal(isSafeSwarmPublicId(prefix + path), false);
-      assert.equal(redactSwarmReadableText(prefix + path), prefix + "[REDACTED_PATH]");
-      assert.equal(redactSwarmReadableText(prefix + path + " now"), "[REDACTED]");
+      assert.equal(sanitizeSwarmPublicSummary(prefix + path), "[REDACTED]");
+      const instruction = prefix + path + " now";
+      assert.equal(redactSwarmReadableText(instruction), instruction);
+      assert.equal(redactSwarmReadableText(instruction, false), instruction);
+      assert.equal(sanitizeSwarmReadableMessage(instruction, 300), instruction);
     }
   }
   for (const text of [
@@ -247,12 +236,36 @@ test("adjacent host paths are private while localized text and relative path com
     assert.equal(isSafeSwarmPublicId(text), true, text);
     assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
   }
-  assert.equal(redactSwarmReadableText("请检查/Users/测试/私有.txt"), "请检查[REDACTED_PATH]");
-  assert.equal(redactSwarmReadableText("请检查/etc/hosts"), "请检查[REDACTED_PATH]");
-  for (const text of [" /custom/secret.txt", "请检查 /secret/private.txt", "请检查：/custom/secret.txt"]) {
-    assert.equal(redactSwarmReadableText(text), "[REDACTED]");
-    assert.equal(sanitizeSwarmReadableMessage(text, 300), "[REDACTED]");
+  for (const text of [
+    "请检查/Users/测试/私有.txt", "请检查 /secret/private.txt", "请检查：/custom/secret.txt", " /custom/secret.txt",
+    "GET /updates", "打开（/digital-twin 和 /reports/m4/factory-twin）", "/api/v1/admin/meal-tv-poster",
+    "https://example.test/report（section/Users/fixture/private.txt", "Validate nonce binding in src/nonce.ts",
+  ]) {
+    assert.equal(redactSwarmReadableText(text), text);
+    assert.equal(sanitizeSwarmReadableMessage(text, 300), text);
   }
+});
+
+test("readable text detects secrets before truncation and message projections also guard diagnostics", () => {
+  const prefix = "打开 /updates";
+  for (const secret of [
+    "api_key=example", "Bearer example", "Authorization: Basic example", "password=example", "ptm_swarm=example",
+    "-----BEGIN PRIVATE KEY-----\nexample", "https://user:pass@example.test", "https://user@example.test",
+    'createNonce: "abc"', "nonce=example", "swarm-create-nonce = example", "\x00", "\x01", "\x02", "\x03",
+  ]) {
+    const text = prefix + "\n" + secret;
+    assert.equal(redactSwarmReadableText(text), "[REDACTED]", secret);
+    assert.equal(sanitizeSwarmReadableMessage(text, prefix.length), "[REDACTED]", secret);
+  }
+  for (const diagnostic of [
+    "stackTrace", "process.env", "ticketDigest", "ptm_swarm", "diff --git a/src b/src",
+    "at run (/tmp/app.ts:1:2)", "\x04", "\u202e", "\ud800",
+  ]) {
+    const text = prefix + "\t" + diagnostic;
+    assert.equal(sanitizeSwarmReadableMessage(text, prefix.length), "[REDACTED]", diagnostic);
+  }
+  assert.equal(sanitizeSwarmReadableMessage(prefix + "🧪", prefix.length + 1), prefix);
+  assert.equal(sanitizeSwarmReadableMessage(prefix + "🧪", prefix.length + 2), prefix + "🧪");
 });
 
 const work = { roleId: "backend", title: "校验依赖", goal: "拒绝环和缺失依赖" };

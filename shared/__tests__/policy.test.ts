@@ -10,6 +10,42 @@ test("extracts the canonical role from parallel and qualified titles", () => {
   assert.equal(extractRoleIdFromTitle("[backend.rpc] task"), null);
 });
 
+test("Paseo skill prefixes leave child roles unset and allow either commander signal", () => {
+  for (const title of ["[Handoff] 项目", "[Committee] 评审", "  [HANDOFF #2] 继续", "[Committee/review] 复核",
+    "[handoff#3]", "[coMMittee|qa]", "[Handoff:backend]"]) {
+    assert.equal(extractRoleIdFromTitle(title), null, title);
+    const child = { parentAgentId: "A", title };
+    assert.partialDeepStrictEqual(resolveSessionIdentity(child), {
+      kind: "unmanaged-child", roleId: null, roleSource: null, conflictReason: null,
+    });
+    for (const source of ["label", "metadata"] as const) {
+      const signal = source === "label" ? { labels: { [LABEL_KEYS.kind]: SESSION_KIND_COMMANDER } }
+        : { metadata: { [METADATA_KEYS.kind]: SESSION_KIND_COMMANDER } };
+      assert.partialDeepStrictEqual(resolveSessionIdentity({ ...child, ...signal }), {
+        kind: "nested-commander", isNestedCommander: true, commanderSource: source, conflictReason: null,
+        roleId: null, roleSource: null, protectedFromParentArchive: true,
+      });
+    }
+  }
+  assert.equal(extractRoleIdFromTitle("[handoff-qa] task"), "handoff-qa");
+  assert.equal(extractRoleIdFromTitle("[committee_helper] task"), "committee_helper");
+});
+
+test("explicit roles on skill titles retain their priority and conflict with commander signals", () => {
+  for (const [title, labels, metadata, roleId, roleSource] of [
+    ["[Handoff]", { [LABEL_KEYS.role]: "Handoff" }, { [METADATA_KEYS.roleId]: "qa" }, "handoff", "label"],
+    ["[Committee]", null, { [METADATA_KEYS.roleId]: "Committee", "paseo-team-manager.roleId": "qa" }, "committee", "metadata"],
+    ["[Handoff #2]", null, { "paseo-team-manager.roleId": "QA" }, "qa", "metadata"],
+  ] as const) {
+    const child = { parentAgentId: "A", title, labels, metadata };
+    assert.partialDeepStrictEqual(resolveSessionIdentity(child), { kind: "team-member", roleId, roleSource });
+    const commander = { ...child, metadata: { ...metadata, [METADATA_KEYS.kind]: SESSION_KIND_COMMANDER } };
+    assert.partialDeepStrictEqual(resolveSessionIdentity(commander), {
+      kind: "conflict", conflictReason: "role-and-commander-conflict", roleId, roleSource, isCommander: false,
+    });
+  }
+});
+
 test("session identity resolves parent precedence, quoted labels, sources and explicit conflicts", () => {
   const nested = { [PARENT_AGENT_ID_LABEL]: " A ", [LABEL_KEYS.kind]: " CoMMander " };
   const role = { [METADATA_KEYS.roleId]: " QA " };
@@ -32,6 +68,7 @@ test("session identity resolves parent precedence, quoted labels, sources and ex
   const quotedParent = { ['"' + PARENT_AGENT_ID_LABEL + '"']: " A " };
   for (const child of [
     { labels: nested, metadata: role }, { labels: nested, title: "[commander] task" },
+    { labels: nested, title: "[qa] test" }, { labels: nested, title: "[backend/rpc] task" },
     { labels: { ...quotedParent, [LABEL_KEYS.role]: "advisor" }, metadata },
   ]) {
     assert.partialDeepStrictEqual(resolveSessionIdentity(child), {

@@ -23,7 +23,7 @@ import { PoolWorkerStateSchema } from "./swarm-worker-pool.ts";
 import { SwarmWatchdogSummarySchema } from "./swarm-watchdog.ts";
 import {
   detectSensitiveSwarmUrlUserinfo, isSafeSwarmPublicId, isSafeSwarmPublicText, redactSwarmReadableText,
-  sanitizeSwarmReadableMessage, SwarmCollaborativeSlotInputSchema, SwarmPlanRequestSchema, SwarmPlanTaskSchema,
+  sanitizeSwarmReadableSummary, SwarmCollaborativeSlotInputSchema, SwarmPlanRequestSchema, SwarmPlanTaskSchema,
   SwarmPoolTargetSchema, swarmUtf8ByteLength, validSwarmWorkspaceTargets,
 } from "./swarm-plan.ts";
 import { SwarmBriefFieldsSchema, SwarmBriefSummarySchema } from "./swarm-brief.ts";
@@ -382,14 +382,15 @@ export type SendBackOutput = z.infer<typeof SendBackOutputSchema>;
 export type SetBriefInput = z.input<typeof SetBriefInputSchema>;
 
 const publicSummary = swarmSummaryText.min(1).max(300).refine(isSafeSwarmPublicText);
+const readableSummary = z.string().min(1).max(300).refine(value => sanitizeSwarmReadableSummary(value) === value);
 export const SwarmWaitingRefSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("task"), taskId: swarmId }),
   z.strictObject({ kind: z.literal("contract"), contractKey: swarmId, version: z.int().positive().nullable() }),
-  z.strictObject({ kind: z.literal("external"), label: publicSummary }),
+  z.strictObject({ kind: z.literal("external"), label: readableSummary }),
 ]);
 export type SwarmWaitingRef = z.infer<typeof SwarmWaitingRefSchema>;
 export const SwarmReviewSummarySchema = z.strictObject({
-  returnedBy: swarmId, reviewedBy: swarmId, feedback: publicSummary,
+  returnedBy: swarmId, reviewedBy: swarmId, feedback: readableSummary,
   attempt: z.int().positive(), returnedAtMs: swarmCount,
 });
 export type SwarmReviewSummary = z.infer<typeof SwarmReviewSummarySchema>;
@@ -409,10 +410,7 @@ export function createSwarmWaitingRefResolver(
       if (value !== self && taskIds.has(value)) ref = { kind: "task", taskId: value };
       else if (value !== self && keys.has(value)) ref = { kind: "contract", contractKey: value, version: null };
       else if (value !== self && contract) ref = { kind: "contract", contractKey: contract.contractKey, version: contract.version };
-      else {
-        const label = sanitizeSwarmReadableMessage(value, 300).replace(/[\r\n\t]+/g, " ").trim();
-        ref = { kind: "external", label: label && isSafeSwarmPublicText(label) ? label : "[REDACTED]" };
-      }
+      else ref = { kind: "external", label: sanitizeSwarmReadableSummary(value) };
       if (ref.kind !== "external" && (!isSafeSwarmPublicId(value) || redactSwarmReadableText(value, false) !== value)) {
         ref = { kind: "external", label: "[REDACTED]" };
       }
@@ -444,7 +442,7 @@ export const WorkspaceSwarmTaskSummarySchema = z.strictObject({
   participantCount: participantCount.optional(), submittedCount: participantCount.optional(),
   pendingReason: SwarmPendingReasonSchema.optional(), participants: participants.optional(),
   attempt: z.int().positive().optional(), waitingRefs: z.array(SwarmWaitingRefSchema).max(512).optional(),
-  blockerSummary: publicSummary.nullish(), needsContractReview: z.boolean().optional(),
+  blockerSummary: readableSummary.nullish(), needsContractReview: z.boolean().optional(),
   ownerWorkspaceId: swarmId.nullish(), ownerNavigable: z.boolean().optional(),
   claimCount: swarmCount.max(64).optional(), reviewSummary: SwarmReviewSummarySchema.nullish(),
   taskId: swarmId,

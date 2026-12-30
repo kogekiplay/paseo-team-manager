@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { PLUGIN_ID } from "../../shared/settings.ts";
 import { buildSwarmWorkerMarkers } from "../../shared/swarm-scope.ts";
-import { claimSwarmPoolTask } from "../../shared/swarm-assignment.ts";
+import { claimSwarmPoolTask, updateSwarmClaim } from "../../shared/swarm-assignment.ts";
 import {
   SWARM_SNAPSHOT_RETENTION_MS, claimSwarmTask, createSwarmBoard, parseSwarmBoardSnapshot, postSwarmMessage, registerSwarmTasks,
   resolveSwarmItem, serializeSwarmBoardSnapshot, type SwarmBoardError,
@@ -14,7 +14,7 @@ import {
 } from "../../shared/swarm-routing.ts";
 import { initialSwarmDeliveryState, SwarmRuntimePrivateStateSchema } from "../../shared/swarm-runtime-state.ts";
 import { enqueueSwarmTasks } from "../../shared/swarm-task-pool.ts";
-import type { PoolWorker } from "../../shared/swarm-worker-pool.ts";
+import { transitionPoolWorker, type PoolWorker } from "../../shared/swarm-worker-pool.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
   stageSwarmParentAlert, SwarmDoorbell, type SwarmDoorbellDependencies, type SwarmDoorbellRoot,
@@ -154,6 +154,126 @@ function archiveAndDrop(root: SwarmDoorbellRoot) {
     resolution: { kind: "drop_task", taskId: spec.taskId, attempt: 1, ownerExited: true, expectedVersion: 2 },
   })).board;
 }
+
+function deferBlocker(root: SwarmDoorbellRoot) {
+  const deliveryKey = swarmMemberDeliveryKey(parent);
+  const scope = { taskId: spec.taskId, attempt: 1 };
+  root.journal = appendSwarmEvents(readSwarmJournal(root), [{
+    ...scope, kind: "peer_wake", actorAgentId: "a", targetAgentId: parent.agentId,
+    wakeReason: "blocker", summary: "TASK_BLOCKED", deliveryStatus: "deferred",
+  }], { atMs: 7, revision: root.board.revision });
+  const eventSeq = root.journal.seq;
+  root.criticalAlerts = [{
+    ...scope, deliveryKey, eventSeq, revision: root.board.revision, kind: "TASK_BLOCKED",
+    senderAgentId: "a", recipientAgentId: parent.agentId, peerWakeRequired: false,
+  }];
+  root.pendingNotifications = [{
+    ...scope, deliveryKey, actorAgentId: "a", fromSeq: eventSeq, throughSeq: eventSeq,
+    wakeReason: "blocker", escalation: "TASK_BLOCKED", peerWakeRequired: false,
+  }];
+  return { deliveryKey, eventSeq };
+}
+
+test("an old TASK_BLOCKED is suppressed at flush even when its task attempt did not change", async t => {
+  for (const status of ["in_progress", "done", "failed", "dropped"] as const) {
+    const root = pool();
+    const { bell, queue } = host(t, root);
+    const { deliveryKey, eventSeq } = deferBlocker(root);
+    const task = root.board.tasks[0];
+    task.status = status === "dropped" ? "failed" : status;
+    if (status === "dropped") task.dropped = true;
+    root.deliveryState = { [deliveryKey]: { ...initialSwarmDeliveryState(0),
+      firstUnreadRequestSeq: eventSeq, unreadRequestSeqs: [eventSeq] } };
+    await bell.flush("root", "root");
+    assert.equal(queue.size, 0, status);
+    assert.deepEqual(root.pendingNotifications, []);
+    assert.deepEqual(root.criticalAlerts, []);
+    assert.equal(root.deliveryState[deliveryKey].firstUnreadRequestSeq, undefined);
+    assert.equal(root.deliveryState[deliveryKey].unreadRequestSeqs, undefined);
+    assert.partialDeepStrictEqual(root.journal!.events.at(-1), { deliveryStatus: "suppressed", summary: "STALE_INTENT" });
+  }
+});
+
+test("one active blocked seat keeps the parent wake valid, with a second state check after freeze", async t => {
+  for (const resumed of [false, true]) {
+    const root = pool();
+    const { bell, queue, deps } = host(t, root);
+    deferBlocker(root);
+    root.board.tasks[0].status = "in_progress";
+    const seat = root.board.claims![0];
+    seat.status = "blocked";
+    const inspect = deps.inspectAgentState;
+    let checks = 0;
+    deps.inspectAgentState = async id => {
+      if (++checks === 2 && resumed) seat.status = "in_progress";
+      return inspect(id);
+    };
+    await bell.flush("root", "root");
+    assert.equal(queue.size, resumed ? 0 : 1);
+    if (resumed) {
+      assert.deepEqual(root.pendingNotifications, []);
+      assert.deepEqual(root.criticalAlerts, []);
+      assert.equal(root.journal!.events.at(-1)?.summary, "STALE_INTENT");
+    } else assert.match([...queue.values()][0].text, /TASK_BLOCKED/);
+  }
+});
+
+test("a compacted blocker and a detached parent fallback cannot revive after unblocking", async t => {
+  const root = legacy();
+  root.peerWakeEnabled = true;
+  root.board = structuredClone(root.board);
+  const { bell, queue } = host(t, root);
+  const { eventSeq } = deferBlocker(root);
+  const alert = stageSwarmParentAlert(root, root, {
+    ticket: root.reservations[0], kind: "task_stalled", progressEpoch: eventSeq, lastErrorCode: "TASK_BLOCKED",
+  }, 8)!;
+  root.criticalAlerts = [];
+  root.pendingNotifications = [{ fromSeq: eventSeq, throughSeq: eventSeq, needsResync: true }];
+  root.board.tasks[0].status = "in_progress";
+  await bell.flush("root", "root");
+  await bell.flush("root", "root");
+  assert.equal(queue.size, 0);
+  assert.deepEqual(root.pendingNotifications, []);
+  assert.partialDeepStrictEqual(root.parentAlerts![0], {
+    digest: alert.digest, status: "suppressed", lastErrorCode: "STALE_INTENT",
+  });
+});
+
+test("a queued blocker is withdrawn if the task resumes before the Commander consumes it", async t => {
+  const root = pool();
+  const { bell, queue, withdrawals } = host(t, root);
+  deferBlocker(root);
+  const task = root.board.tasks[0];
+  task.status = "blocked";
+  await bell.flush("root", "root");
+  assert.equal(queue.size, 1);
+  const [id] = queue.keys();
+  task.status = "in_progress";
+  await bell.withdrawStaleQueuedMessages("root");
+  assert.deepEqual(withdrawals, [id]);
+  assert.equal(queue.size, 0);
+});
+
+test("a restored frozen blocker cannot retry after unblocking and journal eviction", async t => {
+  const root = pool();
+  const { bell, deps, queue, restart } = host(t, root);
+  const { deliveryKey, eventSeq } = deferBlocker(root);
+  root.board.tasks[0].status = "blocked";
+  const send = deps.sendAgentMessage;
+  deps.sendAgentMessage = async () => { throw new Error("TIMEOUT"); };
+  await bell.flush("root", "root");
+  assert.ok(root.deliveryState![deliveryKey].inFlightMessageId);
+  deps.sendAgentMessage = send;
+  const restored = await restart();
+  root.board.tasks[0].status = "in_progress";
+  root.journal = { seq: eventSeq, evictedThroughSeq: eventSeq, events: [] };
+  root.criticalAlerts = [];
+  root.pendingNotifications = [];
+  await restored.flush("root", "root");
+  assert.equal(queue.size, 0);
+  assert.equal(root.deliveryState![deliveryKey].inFlightMessageId, null);
+  assert.partialDeepStrictEqual(root.journal.events.at(-1), { deliveryStatus: "suppressed", summary: "STALE_INTENT" });
+});
 
 for (const end of ["drop_task", "read", "drop_during_send", "read_during_send", "close_during_send"] as const) {
   test("TURN_FAILED cannot surface after the commander's turn ends: " + end, async t => {
@@ -314,6 +434,56 @@ for (const outcome of ["not_found", "expired"]) {
     assert.deepEqual(ids, outcome === "expired" ? [] : [messageId]);
   });
 }
+
+function submitSeat(root: SwarmDoorbellRoot, agentId: string) {
+  const previousBoard = root.board;
+  const worker = root.workerPool!.workers.find(worker => worker.agentId === agentId)!;
+  const claim = previousBoard.claims!.find(claim => claim.agentId === agentId)!;
+  const actor = { ...scope, agentId, roleId: worker.roleId, bound: true };
+  root.board = ok(updateSwarmClaim(previousBoard, {
+    actor, operationId: "done-" + agentId, nowMs: 6, status: "done", evidence: "Verified",
+    claimId: claim.claimId, claimVersion: claim.version,
+  }, { worker, workerEpoch: claim.workerEpoch })).board;
+  const released = transitionPoolWorker(worker, { expectedWorkerVersion: worker.workerVersion, state: "idle", nowMs: 6 });
+  assert.ok(released.ok);
+  Object.assign(worker, released.worker);
+  root.members = root.members.map(member => member.agentId === agentId ? {
+    ...member, taskId: undefined, attempt: undefined, claimId: undefined, slotAttempt: undefined,
+  } : member);
+  return previousBoard;
+}
+
+test("resident completion routes survive release of the last seat and reject stale or unrelated workers", async t => {
+  const root = pool();
+  submitSeat(root, "a");
+  const previousBoard = submitSeat(root, "b");
+  const update = { ...root, previousBoard, actorAgentId: "b", action: "update" as const, taskId: spec.taskId };
+  assert.equal(root.board.tasks[0].status, "done");
+  assert.equal(memberFor(root, "b")?.claimId, undefined);
+  const result = computeSwarmWakeRoutes(update);
+  assert.ok(result.ok);
+  assert.equal(result.routes.length, 1);
+  assert.partialDeepStrictEqual(result.routes[0], {
+    targetAgentId: parent.agentId, taskId: spec.taskId, attempt: 1, wakeReason: "completion", peerWakeRequired: false,
+  });
+  for (const actorAgentId of ["idle", "a"]) {
+    assert.equal(computeSwarmWakeRoutes({ ...update, actorAgentId }).ok, false);
+  }
+  const { bell, queue, restart } = host(t, root);
+  root.journal = appendSwarmEvents(readSwarmJournal(root), [{
+    kind: "status_changed", taskId: spec.taskId, attempt: 1, toStatus: "done", actorAgentId: "b",
+  }], { atMs: 6, revision: root.board.revision });
+  const { deliveryKey, taskId, attempt, wakeReason, peerWakeRequired } = result.routes[0];
+  const intent = { deliveryKey, taskId, attempt, wakeReason, peerWakeRequired, actorAgentId: "b", fromSeq: 1, throughSeq: 1 };
+  root.pendingNotifications = [{ ...intent, actorAgentId: "idle" }];
+  await bell.flush("root", "root");
+  assert.equal(queue.size, 0);
+  root.pendingNotifications = [intent];
+  const restored = await restart();
+  await restored.flush("root", "root");
+  assert.deepEqual([...queue.values()].map(item => item.recipient), ["root"]);
+  assert.deepEqual(root.pendingNotifications, []);
+});
 
 test("peerWake off admits authenticated assignments for resident and idle workers only", async t => {
   const root = pool();

@@ -123,6 +123,47 @@ test("single-session RPCs confirm historical children, preserve kind on off/auto
   assert.deepEqual(f.scans, []);
 });
 
+test("Handoff and Committee children can become independent commanders and survive parent cleanup", async () => {
+  for (const title of ["[Handoff] 接续工作", "[Committee] 评审"]) {
+    const target = row("B", child("A"), { title });
+    const f = cascadingHost(row("A"), target, row("labeled", nested("A"), { title, status: "closed" }),
+      row("stale", role("A"), { status: "closed" }));
+    assert.partialDeepStrictEqual(await f.state("B"), {
+      sessionKind: "unmanaged-child", roleId: null, roleSource: null, conflictReason: null, effectiveEnabled: false,
+    });
+    assert.partialDeepStrictEqual(await f.state("labeled"), {
+      sessionKind: "nested-commander", commanderSource: "label", conflictReason: null, protectedFromParentArchive: true,
+    });
+    const cleanup = () => autoArchiveCommanderSubagents(f.paseo, "A", settings, home);
+    assert.equal((await cleanup()).archivedCount, 1);
+    assert.deepEqual(f.archived, ["stale"]);
+
+    assert.equal((await f.change("B", "enable_nested_commander", base.id)).ok, true);
+    assert.partialDeepStrictEqual(await f.state("B"), {
+      sessionKind: "nested-commander", commanderSource: "metadata", conflictReason: null, effectiveEnabled: true,
+      protectedFromParentArchive: true, roleId: null, parentAgentId: "A",
+    });
+    target.status = "closed";
+    assert.equal((await cleanup()).archivedCount, 0);
+    assert.deepEqual(f.archived, ["stale"]);
+  }
+});
+
+test("session mode rejects commanders with explicit roles or role titles", async () => {
+  const f = host(row("A"),
+    row("role-label", role("A"), { title: "[Handoff #2]", metadata: { [METADATA_KEYS.kind]: "commander" } }),
+    row("role-metadata", nested("A"), { title: "[Committee/review]", metadata: { [METADATA_KEYS.roleId]: "qa" } }),
+    row("qa", nested("A"), { title: "[qa] test" }),
+    row("backend", child("A"), { title: "[backend] task", metadata: { [METADATA_KEYS.kind]: "commander" } }));
+  for (const id of ["role-label", "role-metadata", "qa", "backend"]) {
+    assert.partialDeepStrictEqual(await f.state(id), {
+      sessionKind: "conflict", conflictReason: "role-and-commander-conflict", effectiveEnabled: false,
+    });
+    assert.equal((await f.change(id, "enable_nested_commander")).reason, "conflict");
+  }
+  assert.deepEqual(f.writes, []);
+});
+
 test("invalid targets, actions and presets fail without writing, racing turns defer reload", async () => {
   const b = row("B", nested("A"));
   const f = host(row("A"), b, row("C", role("B", "commander")), row("D", nested("A"), { title: "[qa]" }),

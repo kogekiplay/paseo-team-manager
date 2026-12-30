@@ -2,41 +2,55 @@ import { defineAgentTool } from "@getpaseo/plugin/server";
 import {
   swarmBoardV022InputSchema, swarmPlanV022InputSchema, type SwarmBoardV022Input, type SwarmPlanV022Input,
 } from "../shared/contracts.ts";
-import { MAX_SWARM_PLAN_BATCH, redactSwarmReadableText, sanitizeSwarmHint } from "../shared/swarm-plan.ts";
+import {
+  isSafeSwarmPublicId, MAX_SWARM_PLAN_BATCH, sanitizeSwarmHint, sanitizeSwarmReadableMessage, SWARM_TICKET_LABEL_KEY,
+} from "../shared/swarm-plan.ts";
 import { SWARM_METADATA_KEYS } from "../shared/swarm-scope.ts";
-import type { SwarmRuntimeService } from "./swarm-runtime.ts";
+import type { SwarmDispatch, SwarmRuntimeService } from "./swarm-runtime.ts";
 
 export const swarmBoardInputSchema = swarmBoardV022InputSchema;
 export const swarmPlanInputSchema = swarmPlanV022InputSchema;
 export type SwarmBoardInput = SwarmBoardV022Input;
 export type SwarmPlanToolInput = SwarmPlanV022Input;
 
-// Older boards can contain host paths in evidence or messages. Strip private
-// storage fields even if a future projection accidentally passes them through.
+// Strip private storage fields even if a future projection passes them through.
 const privateFields = new Set([
   "stack", "nonce", "ticket", "ledger", "createNonce", SWARM_METADATA_KEYS.createNonce, "consumedWorkspaceId",
+  "stackTrace", "rawError", "rawInput", "toolInput", "providerOptions", "sdkOptions", "process.env", "swarm-create-nonce",
   "workerDispatchJobs", "workerPool", "poolOperationDigests", "executionLeases", "assignmentOutbox", "recipientBindings",
   "dispatchJobs", "manualBindings", "pendingNotifications", "deliveryState", "ticketDigest", "configDigest",
   "reservations", "operationReceipts", "planOperationDigests", "postOperationDigests",
 ]);
 const readableFields = new Set([
   "goal", "title", "body", "summary", "evidence", "blocker", "progressNote", "handoff", "initialPrompt",
-  "decisions", "acceptance", "forbidden", "blueprintRefs", "feedback", "brief",
+  "decisions", "acceptance", "forbidden", "blueprintRefs", "feedback", "brief", "nonGoals", "waitingOn",
+  "briefAcceptance", "briefNonGoals", "blockerSummary",
 ]);
 
-function publicWireValue(key: string, value: unknown) {
-  if (privateFields.has(key)) return undefined;
-  // JSON.stringify passes numeric keys for array entries. Scope the grant to direct strings only.
-  if (Array.isArray(value) && readableFields.has(key)) {
-    return value.map(item => typeof item === "string" ? redactSwarmReadableText(item) : item);
-  }
-  return typeof value === "string" ? redactSwarmReadableText(value, readableFields.has(key)) : value;
+function publicWireValue(dispatches: readonly SwarmDispatch[]) {
+  const readableArrays = new WeakSet<object>();
+  return function (this: object, key: string, value: unknown) {
+    if (privateFields.has(key)) return undefined;
+    // Only a fresh manual dispatch needs a ticket label for create_agent.
+    if (key === SWARM_TICKET_LABEL_KEY && !dispatches.some(spec => spec.createAgentParams.labels === this)) return undefined;
+    // JSON.stringify uses numeric keys for array items. Tag a copy so an array
+    // reused as both acceptance and writePaths gets each field's own policy.
+    if (Array.isArray(value) && readableFields.has(key)) {
+      const items = value.slice();
+      readableArrays.add(items);
+      return items;
+    }
+    if (typeof value !== "string") return value;
+    const readable = readableFields.has(key) || readableArrays.has(this);
+    if (!readable && !isSafeSwarmPublicId(value.replace(/[\r\n\t]+/g, " "))) return "[REDACTED]";
+    return sanitizeSwarmReadableMessage(value, value.length);
+  };
 }
 
 // Some MCP hosts forward only text to the model, including on tool errors.
-function swarmResponse(summary: string, result: object) {
+function swarmResponse(summary: string, result: object, dispatches: readonly SwarmDispatch[] = []) {
   const singleLine = summary.replace(/[\r\n]+/g, " ").trim();
-  const json = JSON.stringify(result, publicWireValue);
+  const json = JSON.stringify(result, publicWireValue(dispatches));
   if (typeof json !== "string") throw new Error("Missing Swarm JSON payload");
   const safePayload: unknown = JSON.parse(json);
   if (!safePayload || typeof safePayload !== "object" || Array.isArray(safePayload) || !Object.keys(safePayload).length) {
@@ -124,13 +138,13 @@ export function createSwarmPlanTool(runtime: SwarmRuntimeService, isReady = () =
               createAgentParams: spec.createAgentParams, subscribeAgentParams: spec.subscribeAgentParams,
             })),
             ...(result.fallbackReason && { fallbackReason: result.fallbackReason, hint: result.hint }),
-          });
+          }, result.dispatches);
         }
         const text = "**蜂群计划** · 待派发 " + result.dispatches.length +
           " 项。按 dispatches 顺序执行。需要工作树时先调用 `create_workspace`，将返回的 workspaceId 填进 createAgentParams。" +
           "用 `create_agent` 创建，再把 $createdAgentId 替换为返回的 agentId 调用 `subscribe_agent`。" +
           "禁传 null。过期或已创建的任务跳过，勿重复预留。";
-        return swarmResponse(text, result);
+        return swarmResponse(text, result, result.dispatches);
       } catch {
         return failure({ ok: false, code: "HOST_UNAVAILABLE" });
       }

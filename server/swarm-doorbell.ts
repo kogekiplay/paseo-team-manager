@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { SWARM_SNAPSHOT_RETENTION_MS, type SwarmBoard, type SwarmClaim } from "../shared/swarm-board.ts";
+import { SWARM_SNAPSHOT_RETENTION_MS, type SwarmBoard, type SwarmClaim, type SwarmTask } from "../shared/swarm-board.ts";
 import type { SwarmReservation } from "../shared/swarm-capacity.ts";
 import { isSafeSwarmPublicText, swarmUtf8ByteLength } from "../shared/swarm-plan.ts";
 import {
@@ -8,7 +8,7 @@ import {
 } from "../shared/swarm-events.ts";
 import {
   computeSwarmWakeRoutes, projectVisibleSwarmEvents, renderDoorbellWakeMessage,
-  memberFor, requiresSwarmParentAlert, swarmClaimTicket, swarmMemberDeliveryKey, swarmRoutingDirectory,
+  isSwarmResident, memberFor, requiresSwarmParentAlert, submittedSwarmTask, swarmClaimTicket, swarmMemberDeliveryKey, swarmRoutingDirectory,
   SWARM_DOORBELL_LIMITS as limits, type SwarmRoutingContext, type SwarmRoutingMember as SwarmRunMember,
 } from "../shared/swarm-routing.ts";
 import {
@@ -126,6 +126,42 @@ interface ActiveTurn extends SwarmDoorbellTurn {
 }
 
 type Intent = Exclude<SwarmPendingNotification, { needsResync: true }> & { revision?: number };
+type WakeScope = Pick<Intent, "taskId" | "attempt" | "escalation" | "revision">;
+
+function stillBlocked(board: SwarmBoard, task: SwarmTask) {
+  return task.status === "blocked" || (task.claimMode === "collaborative" && board.claims?.some(claim =>
+    claim.taskId === task.taskId && claim.taskAttempt === task.attempt && claim.status === "blocked"));
+}
+
+function staleTaskWake(board: SwarmBoard, scope: WakeScope, reason: SwarmWakeReason) {
+  if (!scope.taskId) return false;
+  const task = board.tasks.find(item => item.taskId === scope.taskId);
+  if (!task || (scope.attempt && task.attempt !== scope.attempt)) return true;
+  if (reason !== "blocker" && reason !== "mention") return false;
+  if (task.dropped || task.cancelRequested || task.status === "done") return true;
+  if (scope.escalation === "TASK_FAILED") return false;
+  if (task.status === "failed") return true;
+  if (scope.escalation !== "TASK_BLOCKED" || stillBlocked(board, task)) return false;
+  // A worker can post a directed blocker before starting work. Its separate
+  // parent escalation describes the post, not a prior blocked status.
+  return !(task.status === "claimed" && board.messages.some(message =>
+    message.taskId === task.taskId && message.kind === "blocker" && message.revision === scope.revision));
+}
+
+function staleCriticalAlert(board: SwarmBoard, alert: NonNullable<SwarmRuntimePrivateState["criticalAlerts"]>[number]) {
+  return staleTaskWake(board, { ...alert, escalation: alert.kind }, "blocker");
+}
+
+function staleIntent(root: { board: SwarmBoard; journal?: SwarmJournal }, intent: Intent) {
+  if (intent.wakeReason === "stall" && root.journal?.events.some(event =>
+    event.seq === intent.throughSeq && event.summary === "directed_request")) {
+    return root.board.tasks.every(task => task.dropped || task.status === "done" || task.status === "failed");
+  }
+  const revision = intent.revision ?? (intent.escalation === "TASK_BLOCKED"
+    ? root.journal?.events.find(event => event.seq === intent.fromSeq)?.revision : undefined);
+  return staleTaskWake(root.board, { ...intent, revision }, intent.wakeReason);
+}
+
 type Outcome = "completed" | "canceled" | "failed";
 type Failure = "retryable" | "permanent" | "ambiguous";
 type Target = { root: SwarmDoorbellRoot; member: SwarmRunMember; key: string; cursor: SwarmDeliveryState };
@@ -232,6 +268,9 @@ function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage) {
   const offset = parts.length === 4 ? 1 : 0;
   if (parts[offset] !== board.runId || parts[offset + 1] !== board.generation) return true;
   if ((root.deliveryState?.[message.deliveryKey]?.lastReadSeq ?? 0) >= message.throughSeq) return true;
+  const event = root.journal?.events.find(event => event.seq === message.throughSeq);
+  if (event?.kind === "peer_wake" && event.summary === "TASK_BLOCKED" && event.targetAgentId === message.recipientId &&
+      staleTaskWake(board, { ...event, escalation: "TASK_BLOCKED" }, "blocker")) return true;
   // A cold close may have the local snapshot before the first verified directory.
   if (message.recipientId !== message.rootId && root.members.length) {
     const recipient = memberFor(root, message.recipientId);
@@ -313,7 +352,8 @@ function parentAlertEvent(alert: SwarmParentAlertRecord): SwarmEventDraft {
   return {
     kind: "peer_wake", actorAgentId: alert.sourceAgentId, targetAgentId: alert.recipientId,
     wakeReason: "blocker", taskId: alert.taskId, attempt: alert.attempt, count: 1,
-    deliveryStatus: alert.status === "settled" ? "queued" : "suppressed", summary: alert.kind.toUpperCase(),
+    deliveryStatus: alert.status === "settled" ? "queued" : "suppressed",
+    summary: alert.lastErrorCode === "STALE_INTENT" ? "STALE_INTENT" : alert.kind.toUpperCase(),
   };
 }
 
@@ -564,6 +604,14 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
       child.status !== "done" && child.status !== "failed");
   }
   if (task.status === "done" || (task.status === "failed" && alert.kind !== "task_failed")) return false;
+  if (alert.kind === "task_stalled") {
+    const indexed = indexedParentAlert(root, alert);
+    if (indexed?.kind === "TASK_BLOCKED" || alert.lastErrorCode === "TASK_BLOCKED" ||
+        /(?:^|\s)TASK_BLOCKED\s/.test(alert.frozenText ?? "")) {
+      const revision = indexed?.revision ?? root.journal?.events.find(event => event.seq === alert.progressEpoch)?.revision;
+      if (staleTaskWake(board, { ...alert, revision, escalation: "TASK_BLOCKED" }, "blocker")) return false;
+    }
+  }
   if (alert.kind === "dispatch_outcome_unknown" || alert.kind === "dispatch_failed") {
     return job?.phase === (alert.kind === "dispatch_failed" ? "failed" : "outcome_unknown");
   }
@@ -634,7 +682,7 @@ function parentThroughSeq(root: SwarmDoorbellRoot, alert: SwarmParentAlertRecord
   return deferred?.seq ?? journal.seq + 1;
 }
 
-function indexedParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertRecord) {
+function indexedParentAlert(root: Pick<SwarmRuntimePrivateState, "criticalAlerts">, alert: SwarmParentAlertRecord) {
   if (alert.kind !== "task_failed" && alert.kind !== "task_stalled") return;
   return root.criticalAlerts?.find(item => item.eventSeq === alert.progressEpoch && item.taskId === alert.taskId &&
     item.attempt === alert.attempt && item.senderAgentId === alert.sourceAgentId);
@@ -731,10 +779,12 @@ function clearDeferral(root: SwarmDoorbellRoot, key: string) {
 
 function prune(
   root: SwarmDoorbellRoot, key: string, through: number, delivered?: Authorizations | "read",
-  unsentFrozen?: ReadonlySet<string>,
+  unsentFrozen?: ReadonlySet<string>, readSeqs?: ReadonlySet<number>,
 ) {
+  const coveredSeq = (seq: number) => seq <= through || readSeqs?.has(seq);
   const pendingNotifications = (root.pendingNotifications ?? []).filter(item => {
-    if (!item.needsResync) return item.deliveryKey !== key || item.throughSeq > through;
+    if (!item.needsResync) return item.deliveryKey !== key ||
+      (!coveredSeq(item.throughSeq) && !staleIntent(root, item));
     // A range represents only the recoverable directed intents in the
     // retained window. A receipt from one recipient cannot retire another's.
     const events = readSwarmJournal(root).events.filter(event =>
@@ -748,16 +798,18 @@ function prune(
         target.cursor.retiredThroughSeq ?? 0, target.key === key ? through : 0);
       if (covered >= item.throughSeq) return false;
       return recoverRange(target, events).some(intent => intent.throughSeq > covered &&
+        !(target.key === key && readSeqs?.has(intent.throughSeq)) && !staleIntent(root, intent) &&
         intent.actorAgentId && memberFor(root, intent.actorAgentId));
     });
   });
-  const criticalAlerts = root.criticalAlerts?.filter(alert => alert.deliveryKey !== key || alert.eventSeq > through);
+  const criticalAlerts = root.criticalAlerts?.filter(alert => alert.deliveryKey !== key ||
+    (!coveredSeq(alert.eventSeq) && !staleCriticalAlert(root.board, alert)));
   const parentAlerts = delivered && root.parentAlerts?.map(alert => {
     // A board read or a batched wake covers the indexed event only. The
     // separate frozen message keeps its ID until its own receipt is known.
     if (!pendingParentAlert(alert) || needsParentReceipt(alert, unsentFrozen)) return alert;
     const index = indexedParentAlert(root, alert);
-    if (index?.deliveryKey !== key || index.recipientAgentId !== alert.recipientId || index.eventSeq > through ||
+    if (index?.deliveryKey !== key || index.recipientAgentId !== alert.recipientId || !coveredSeq(index.eventSeq) ||
         (delivered !== "read" && !delivered.some(item => item.seq === index.eventSeq &&
           item.senderAgentId === alert.sourceAgentId))) return alert;
     return { ...alert, status: "settled" as const, nextRetryAtMs: undefined };
@@ -768,11 +820,70 @@ function prune(
     ...(!remaining && clearDeferral(root, key)) };
 }
 
-function unreadRequests(cursor: SwarmDeliveryState, through: number, items: Authorizations = []) {
+function unreadRequests(cursor: SwarmDeliveryState, through: number, items: Authorizations = [], retired?: ReadonlySet<number>) {
   const prior = cursor.unreadRequestSeqs ?? (cursor.firstUnreadRequestSeq ? [cursor.firstUnreadRequestSeq] : []);
   const delivered = items.filter(item => item.reason === "mention").map(item => item.seq);
-  const seqs = [...new Set([...prior, ...delivered])].filter(seq => seq > through).sort((a, b) => a - b);
+  const seqs = [...new Set([...prior, ...delivered])].filter(seq => seq > through && !retired?.has(seq)).sort((a, b) => a - b);
   return { firstUnreadRequestSeq: seqs[0], unreadRequestSeqs: seqs.length ? seqs : undefined };
+}
+
+// Task transitions and their notification receipts must be committed together,
+// including a resident's atomic done + next assignment.
+export function retireSwarmTaskWakes(
+  state: SwarmRuntimePrivateState & { board: SwarmBoard; journal?: SwarmJournal },
+  board: SwarmBoard, events: SwarmEventDraft[],
+) {
+  const patch: SwarmRuntimePrivateState = {};
+  const retired = new Set<string>();
+  const before = new Map(state.board.tasks.map(task => [task.taskId, task]));
+  for (const task of board.tasks) {
+    const prior = before.get(task.taskId);
+    if (prior && (task.attempt !== prior.attempt || (task.dropped && !prior.dropped) ||
+        (task.status !== prior.status && (task.status === "done" || task.status === "failed")) ||
+        (stillBlocked(state.board, prior) && !stillBlocked(board, task)))) retired.add(task.taskId);
+  }
+  if (!retired.size) return patch;
+  const allEnded = board.tasks.every(task => task.dropped || task.status === "done" || task.status === "failed");
+  const retiredSeqs = new Set<number>();
+  for (const event of readSwarmJournal(state).events) {
+    if ((event.taskId && retired.has(event.taskId)) || (event.toTaskId && retired.has(event.toTaskId))) retiredSeqs.add(event.seq);
+  }
+  const stale = new Set<number>();
+  if (state.criticalAlerts) {
+    patch.criticalAlerts = state.criticalAlerts.filter(alert => {
+      if (!staleCriticalAlert(board, alert)) return true;
+      stale.add(alert.eventSeq);
+      retiredSeqs.add(alert.eventSeq);
+      events.push(peerWake({ agentId: alert.recipientAgentId }, {
+        fromSeq: alert.eventSeq, throughSeq: alert.eventSeq, count: 1, reason: "blocker",
+        taskId: alert.taskId, attempt: alert.attempt,
+      }, "suppressed", "STALE_INTENT"));
+      return false;
+    });
+  }
+  if (state.pendingNotifications) {
+    patch.pendingNotifications = state.pendingNotifications.filter(item => {
+      if (item.needsResync) return true;
+      const resolved = item.taskId && retired.has(item.taskId) && item.wakeReason === "mention";
+      if (!resolved && !staleIntent({ board, journal: state.journal }, item)) return true;
+      retiredSeqs.add(item.throughSeq);
+      return false;
+    });
+  }
+  if (state.parentAlerts && stale.size) {
+    patch.parentAlerts = state.parentAlerts.map(alert => {
+      // Frozen receipts and overflow counts have their own settlement path.
+      if (alert.kind !== "task_stalled" || !stale.has(alert.progressEpoch) || !indexedParentAlert(state, alert) ||
+          !pendingParentAlert(alert) || needsParentReceipt(alert) || alert.overflowCount || alert.frozenOverflowCount) return alert;
+      return { ...alert, status: "suppressed", lastErrorCode: "STALE_INTENT", nextRetryAtMs: undefined };
+    });
+  }
+  for (const [key, cursor] of Object.entries(state.deliveryState ?? {})) {
+    if (!cursor.firstUnreadRequestSeq && !cursor.unreadRequestSeqs?.length) continue;
+    const unread = unreadRequests(cursor, allEnded ? Infinity : cursor.lastReadSeq, [], retiredSeqs);
+    (patch.deliveryState ??= { ...state.deliveryState })[key] = { ...cursor, ...unread };
+  }
+  return patch;
 }
 
 function peerWake(member: { agentId: string; roleId?: string }, batch: WakeDetails, deliveryStatus: SwarmDeliveryStatus, summary: string): SwarmEventDraft {
@@ -805,7 +916,8 @@ function recoverRange(target: Target, events: readonly SwarmEvent[]): Intent[] {
     }
     const message = event.messageId && messages.get(event.messageId);
     if (!message || !message.toAgentIds.includes(member.agentId)) continue;
-    intents.push({ deliveryKey: key, actorAgentId: message.authorAgentId, wakeReason: message.kind === "blocker" ? "blocker" : "mention",
+    intents.push({ deliveryKey: key, actorAgentId: message.authorAgentId, taskId: message.taskId ?? event.taskId,
+      attempt: event.attempt, wakeReason: message.kind === "blocker" ? "blocker" : "mention",
       fromSeq: event.seq, throughSeq: event.seq });
   }
   return intents;
@@ -818,7 +930,8 @@ function authorization(
   if (sender.agentId === recipient.agentId && !(reason === "stall" && sender.roleKind === "commander")) return;
   const ticket = root.reservations.find(item => item.dispatchId === sender.dispatchId);
   const parent = sender.parentAgentId === recipient.agentId;
-  const managed = ticket?.deliveryOwner === "doorbell" || (!ticket && !!sender.claimId);
+  const resident = isSwarmResident(root, sender);
+  const managed = ticket?.deliveryOwner === "doorbell" || (!ticket && (!!sender.claimId || resident));
   // The existing journal encodes pool handoffs as exempt dependency intents.
   // Only a verified parent may authorize one, including for an unassigned resident.
   if (reason === "dependency" && required === false) {
@@ -828,7 +941,14 @@ function authorization(
     return { senderAgentId: sender.agentId, reason, peerWakeRequired: false };
   }
   if (recipient.workerId && !recipient.claimId) return;
-  if (reason === "completion" && (!managed || !parent)) return;
+  if (reason === "completion") {
+    if (!managed || !parent) return;
+    if (resident) {
+      const task = root.board.tasks.find(item => item.taskId === taskId);
+      if (!task || task.attempt !== attempt || !submittedSwarmTask(task, sender)) return;
+      if (!required) return { senderAgentId: sender.agentId, reason, peerWakeRequired: false };
+    }
+  }
   const peerWakeRequired = required || !(managed && (parent || recipient.roleKind === "commander") && reason === "blocker");
   if (!peerWakeRequired || root.peerWakeEnabled) return { senderAgentId: sender.agentId, reason, peerWakeRequired };
 }
@@ -880,8 +1000,7 @@ function collect(target: Target, history: readonly Stamp[]) {
     event.seq > after && event.seq <= last && event.kind !== "watchdog_flagged"));
   for (const item of ordered) {
     const { wakeReason, taskId, attempt } = item;
-    const task = taskId && root.board.tasks.find(t => t.taskId === taskId);
-    if (taskId && (!task || (attempt && task.attempt !== attempt))) continue;
+    if (staleIntent(root, item)) continue;
     // A private blocker never grants its parent access to the original message.
     const events: SwarmEvent[] = item.escalation ? [{
       seq: item.fromSeq, revision: item.revision ?? root.board.revision, atMs: root.board.updatedAtMs, kind: "peer_wake",
@@ -962,6 +1081,26 @@ function frozenReceipt(cursor: SwarmDeliveryState): WakeDetails | undefined {
   return { fromSeq, throughSeq, count, reason, taskId, attempt, authorizations };
 }
 
+function staleGrant(target: Target, item: Authorizations[number]) {
+  const { root, cursor, key } = target;
+  if (item.reason !== "blocker" && item.reason !== "stall") return staleTaskWake(root.board, item, item.reason);
+  const alert = root.criticalAlerts?.find(alert => alert.eventSeq === item.seq && alert.deliveryKey === key);
+  if (alert) return staleCriticalAlert(root.board, alert);
+  const pending = root.pendingNotifications?.find(intent =>
+    !intent.needsResync && intent.deliveryKey === key && intent.throughSeq === item.seq);
+  if (pending && !pending.needsResync) return staleIntent(root, pending);
+  const event = root.journal?.events.find(event => event.seq === item.seq);
+  // A transition may have already removed the index while the frozen ID
+  // was being probed. Never replay that payload after the blocker cleared.
+  const summary = event?.kind === "peer_wake" ? event.summary : undefined;
+  const escalation = summary === "TASK_BLOCKED" || summary === "TASK_FAILED" ? summary : undefined;
+  if (!event && cursor.inFlightPayload?.text.includes("TASK_BLOCKED") && item.reason === "blocker") {
+    return staleTaskWake(root.board, { ...item, escalation: "TASK_BLOCKED" }, item.reason);
+  }
+  return staleIntent(root, { ...item, deliveryKey: key, fromSeq: item.seq, throughSeq: item.seq,
+    wakeReason: item.reason, escalation, revision: event?.revision });
+}
+
 function frozenBatch(target: Target): Batch | undefined {
   const { cursor, root, member } = target;
   const payload = cursor.inFlightPayload;
@@ -981,8 +1120,8 @@ function frozenBatch(target: Target): Batch | undefined {
   for (const item of payload.authorizations) {
     const sender = directory.get(item.senderAgentId);
     if (!sender || !senders.has(item.senderAgentId) || (item.peerWakeRequired && !root.peerWakeEnabled) ||
-        !authorization(root, sender, member, item.reason, item.peerWakeRequired, item.taskId, item.attempt) || (item.taskId && !root.board.tasks.some(task =>
-          task.taskId === item.taskId && (!item.attempt || task.attempt === item.attempt)))) return;
+        !authorization(root, sender, member, item.reason, item.peerWakeRequired, item.taskId, item.attempt) ||
+        staleGrant(target, item)) return;
   }
   return { ...payload, authorizations: payload.authorizations, actor, senders,
     mentions: new Set(payload.mentions), throughSeq: cursor.inFlightThroughSeq!,
@@ -1508,7 +1647,7 @@ export class SwarmDoorbell {
   }
 
   async markAgentRead(rootId: string, agentId: string, upToSeq: number, deliveryKey?: string,
-    covered?: (event: SwarmEvent) => boolean): Promise<void> {
+    covered?: (event: SwarmEvent) => boolean, taskId?: string): Promise<void> {
     if (this.disposed || !Number.isSafeInteger(upToSeq) || upToSeq < 0) return;
     await this.deps.withRootLock(rootId, async () => {
       const target = targetFor(await this.deps.readRootState(rootId), agentId, deliveryKey);
@@ -1516,26 +1655,38 @@ export class SwarmDoorbell {
       const { cursor, root, key } = target;
       const journal = readSwarmJournal(root);
       let lastReadSeq = Math.min(upToSeq, journal.seq);
+      const readSeqs = new Set<number>();
       if (covered) {
         const visible = projectVisibleSwarmEvents(root, agentId, journal.events);
+        // An event page can acknowledge a delivered request even when an
+        // earlier gap still prevents advancing the contiguous cursor.
+        for (const event of visible) {
+          if (event.seq <= lastReadSeq && covered(event)) readSeqs.add(event.seq);
+        }
         // An evicted prefix is covered only when the retained window is read
         // from its first visible event. A tail page alone cannot bridge it.
         if (cursor.lastReadSeq < journal.evictedThroughSeq &&
             (lastReadSeq <= journal.evictedThroughSeq || (visible.length &&
-              (visible[0].seq > lastReadSeq || !covered(visible[0]))))) return;
+              !readSeqs.has(visible[0].seq)))) lastReadSeq = cursor.lastReadSeq;
         // An evicted escalation is not included on a retained page.
         const hidden = root.criticalAlerts?.find(alert => alert.deliveryKey === key &&
           alert.eventSeq > cursor.lastReadSeq && alert.eventSeq <= journal.evictedThroughSeq);
         if (hidden) lastReadSeq = Math.min(lastReadSeq, hidden.eventSeq - 1);
         const gap = visible.find(event =>
-          event.seq > cursor.lastReadSeq && event.seq <= lastReadSeq && !covered(event));
+          event.seq > cursor.lastReadSeq && event.seq <= lastReadSeq && !readSeqs.has(event.seq));
         if (gap) lastReadSeq = gap.seq - 1;
       }
-      if (lastReadSeq <= cursor.lastReadSeq) return;
+      lastReadSeq = Math.max(lastReadSeq, cursor.lastReadSeq);
+      const unread = unreadRequests(cursor, lastReadSeq, [], readSeqs);
+      const remaining = !cursor.inFlightMessageId && prune(root, key, lastReadSeq, "read", this.unsentFrozen,
+        taskId ? readSeqs : undefined);
+      if (lastReadSeq === cursor.lastReadSeq && unread.firstUnreadRequestSeq === cursor.firstUnreadRequestSeq &&
+          unread.unreadRequestSeqs?.length === cursor.unreadRequestSeqs?.length &&
+          (!remaining || (remaining.pendingNotifications.length === (root.pendingNotifications?.length ?? 0) &&
+            remaining.criticalAlerts?.length === root.criticalAlerts?.length))) return;
       await this.commitParentChanges(root, {
-        deliveryState: { ...root.deliveryState, [key]: { ...cursor, lastReadSeq,
-          ...unreadRequests(cursor, lastReadSeq) } },
-        ...(!cursor.inFlightMessageId && prune(root, key, lastReadSeq, "read", this.unsentFrozen)),
+        deliveryState: { ...root.deliveryState, [key]: { ...cursor, lastReadSeq, ...unread } },
+        ...remaining,
       });
     });
     await this.withdrawStaleQueuedMessages(rootId);
@@ -1779,7 +1930,7 @@ export class SwarmDoorbell {
     if (recipient) lane.redirect = recipient;
   }
 
-  private async deferUnsent(lane: Lane, target: Target, flight: Flight) {
+  private async deferUnsent(lane: Lane, target: Target, flight: Flight, stale = false) {
     const { root, key, cursor } = target;
     // The freeze reserved a rate slot to serialize concurrent recipients.
     // Only this recipient's most recent reservation belongs to this flight.
@@ -1790,8 +1941,10 @@ export class SwarmDoorbell {
       ({ at, target, senders: [...senders], mentions: [...mentions], progress }));
     const next = flight.prior.inFlightMessageId ? { ...cursor, nextRetryAtMs: flight.prior.nextRetryAtMs }
       : { ...cursor, ...clearFlight };
-    await this.commit(lane.rootId, { deliveryState: { ...root.deliveryState, [key]: next }, wakeAttempts },
-      peerWake(target.member, flight.batch, "deferred", "BUSY"));
+    await this.commit(lane.rootId, {
+      ...(stale && prune(root, key, cursor.lastReadSeq)), deliveryState: { ...root.deliveryState, [key]: next }, wakeAttempts,
+    }, stale ? peerWake(target.member, flight.batch, "suppressed", "STALE_INTENT")
+      : peerWake(target.member, flight.batch, "deferred", "BUSY"));
   }
 
   private async deliver(lane: Lane, options: SwarmDoorbellRingOptions, flush: boolean) {
@@ -1922,7 +2075,13 @@ export class SwarmDoorbell {
         return;
       }
       if (intercepted || accepted) {
-        await this.deferUnsent(lane, target, flight);
+        const stale = !accepted && !flight.prior.inFlightMessageId && flight.batch.authorizations.some(item => staleGrant(target, item));
+        await this.deferUnsent(lane, target, flight, stale);
+        if (stale) {
+          this.clear(lane);
+          this.schedule(lane, this.now() + limits.mergeWindowMs);
+          return;
+        }
         if (!accepted) {
           if (lane.canceled || this.isStopped(agentId)) return;
           if (full) {
@@ -2379,18 +2538,23 @@ export class SwarmDoorbell {
         const throughSeq = cursor.inFlightThroughSeq!;
         // A shared resync range can survive for other recipients. Retire this
         // member's slice even if their original authorization returns later.
+        const stale = cursor.inFlightPayload?.authorizations?.some(item => staleGrant(target, item));
         const next = { ...cursor, ...clearFlight, ...resetRetry, retiredThroughSeq: throughSeq };
         const remaining = prune(root, key, throughSeq);
+        const details = frozenReceipt(cursor) ?? {
+          fromSeq: intents[0]?.fromSeq ?? throughSeq, throughSeq, count: intents.length,
+          reason: intents[0]?.wakeReason ?? "mention",
+        };
         await this.commit(rootId, { deliveryState: { ...root.deliveryState, [key]: next }, ...remaining },
-          peerWake(member, { fromSeq: intents[0]?.fromSeq ?? throughSeq, throughSeq, count: intents.length,
-            reason: intents[0]?.wakeReason ?? "mention" }, "failed", "DELIVERY_UNKNOWN"));
+          peerWake(member, details, stale ? "suppressed" : "failed", stale ? "STALE_INTENT" : "DELIVERY_UNKNOWN"));
         if (remaining.pendingNotifications.length || remaining.criticalAlerts?.length) this.schedule(lane, now + limits.mergeWindowMs);
         return;
       }
       if (!intents.length) {
         const remaining = prune(root, key, Math.max(cursor.lastReadSeq, cursor.lastNudgedSeq));
         const retired = clearDeferral(root, key);
-        if (retired.capacityDeferrals || remaining.pendingNotifications.length !== (root.pendingNotifications?.length ?? 0)) {
+        if (retired.capacityDeferrals || remaining.pendingNotifications.length !== (root.pendingNotifications?.length ?? 0) ||
+            remaining.criticalAlerts?.length !== root.criticalAlerts?.length) {
           await this.commit(rootId, { ...remaining, ...retired });
         }
         return;
@@ -2399,10 +2563,14 @@ export class SwarmDoorbell {
       const throughSeq = Math.max(...intents.map(i => i.throughSeq));
       const remaining = prune(root, key, throughSeq);
       const retained = remaining.pendingNotifications.some(item => item.needsResync && item.fromSeq <= throughSeq);
+      const stale = new Set(intents.filter(item => staleIntent(root, item)).map(item => item.throughSeq));
+      const next = { ...cursor, ...unreadRequests(cursor, cursor.lastReadSeq, [], stale),
+        ...(retained && { retiredThroughSeq: throughSeq }) };
       await this.commit(rootId, { ...remaining,
-        ...(retained && { deliveryState: { ...root.deliveryState, [key]: { ...cursor, retiredThroughSeq: throughSeq } } }),
+        ...((retained || stale.size) && { deliveryState: { ...root.deliveryState, [key]: next } }),
       }, peerWake(member, {
         fromSeq: first.fromSeq, throughSeq, count: intents.length, reason: first.wakeReason,
+        taskId: first.taskId, attempt: first.attempt,
       }, "suppressed", suppressed ?? "STALE_INTENT"));
       return;
     }
@@ -2512,7 +2680,9 @@ export class SwarmDoorbell {
       next.lastNudgedSeq = Math.max(next.lastNudgedSeq, batch.throughSeq);
       next.lastWakeAtMs = now;
       this.saveQueuedWake(next, messageId);
-      Object.assign(next, unreadRequests(cursor, cursor.lastReadSeq, batch.authorizations));
+      // A terminal transition can commit while the host is accepting a send.
+      const current = batch.authorizations?.filter(item => !staleTaskWake(root.board, item, item.reason));
+      Object.assign(next, unreadRequests(cursor, cursor.lastReadSeq, current));
       remaining = prune(root, key, batch.throughSeq, batch.authorizations);
     } else if (failure === "permanent") {
       Object.assign(next, clearFlight, resetRetry);

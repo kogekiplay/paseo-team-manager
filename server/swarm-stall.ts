@@ -112,6 +112,8 @@ function chooseActor(
   const byAgent = new Map(eligible.map(member => [member.agentId, member]));
   const live = board.tasks.filter(task => !terminal(task) && !task.dropped);
   const requests = eligible.flatMap(member => {
+    // A recovered cursor can outlive every task that generated its mentions.
+    if (!live.length) return [];
     const cursor = deliveryState?.[swarmMemberDeliveryKey(member)];
     if (!cursor) return [];
     const seq = cursor.unreadRequestSeqs?.find(seq => seq > cursor.lastReadSeq) ?? cursor.firstUnreadRequestSeq;

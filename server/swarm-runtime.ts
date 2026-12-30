@@ -39,7 +39,7 @@ import {
 import {
   hasSwarmBatchConflict, buildSwarmNativeDispatchSpec, detectSensitiveSwarmUrlUserinfo, expandSwarmPlanInput, isSwarmMemberDispatchable,
   SWARM_TICKET_LABEL_KEY, type SwarmDispatchResultItem, type SwarmPoolTarget,
-  isSafeSwarmPublicText, redactSwarmReadableText, sanitizeSwarmHint, sanitizeSwarmReadableMessage,
+  isSafeSwarmPublicText, sanitizeSwarmHint, sanitizeSwarmReadableMessage, sanitizeSwarmReadableSummary,
   serializeSwarmPlanRequest, validateSwarmTaskDag, type ExpandedSwarmTask, type SwarmNativeDispatchSpec,
 } from "../shared/swarm-plan.ts";
 import {
@@ -90,10 +90,10 @@ import {
   stageSwarmWorkerDispatch, type SwarmWorkerDispatchState, type SwarmWorkerDispatchJob, type SwarmWorkerOpenRequest,
 } from "./swarm-worker-dispatch.ts";
 import {
-  rankSwarmWorkerSeats, SwarmPoolScheduler, type SwarmRotationSeat, type SwarmSchedulerHost, type SwarmSchedulerRoot,
+  rankSwarmWorkerSeats, SwarmPoolScheduler, type SwarmRotationSeat, type SwarmSchedulerHost, type SwarmSchedulerPatch, type SwarmSchedulerRoot,
 } from "./swarm-scheduler.ts";
 import { verifyExistingSwarmWorkspace, verifySwarmCheckoutIdentity } from "./swarm-workspace.ts";
-import { pendingParentAlert, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
+import { pendingParentAlert, retireSwarmTaskWakes, stageSwarmParentAlert, SwarmDoorbell, swarmMemberDeliveryKey,
   type SwarmDoorbellAgentState } from "./swarm-doorbell.ts";
 import { detectSwarmTurnErrorOutput, type SwarmTurnErrorCode } from "./swarm-turn-error.ts";
 import {
@@ -351,9 +351,8 @@ type DispatchWindow = { activatedAt: number | null; expiresAt: number | null };
 type DispatchStatusListener = (status: SwarmAutoDispatchRuntimeStatusOutput | null) => void;
 
 export function safeSessionTitle(raw?: string | null) {
-  if (typeof raw !== "string" || detectSensitiveSwarmSecret(raw) || detectSensitiveSwarmUrlUserinfo(raw) ||
-      /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(raw.replace(/[\t\r\n]/g, ""))) return null;
-  const line = redactSwarmReadableText(raw).replace(/\s+/gu, " ").trim();
+  if (typeof raw !== "string") return null;
+  const line = sanitizeSwarmReadableMessage(raw, raw.length).replace(/\s+/gu, " ").trim();
   if (!line || line === "[REDACTED]" || detectSensitiveSwarmSecret(line)) return null;
   return sanitizeSwarmText(line, 160).trimEnd() || null;
 }
@@ -378,8 +377,8 @@ function journalPosition(state: SwarmRootRuntimeState) {
 }
 
 function publicSummary(text: string) {
-  const line = sanitizeSwarmReadableMessage(text, 300).replace(/[\r\n\t]+/g, " ").trim();
-  return line && isSafeSwarmPublicText(line) ? line : "[REDACTED]";
+  const line = sanitizeSwarmReadableSummary(text);
+  return isSafeSwarmPublicText(line) ? line : "[REDACTED]";
 }
 
 function publicBriefSummary(brief: SwarmBrief) {
@@ -1543,10 +1542,25 @@ function workspaceDashboard(view: RootView, state: SwarmRootRuntimeState | null)
   for (const job of state?.dispatchJobs ?? []) {
     if (holdsSwarmDispatchSlot(job)) bindingAgentIds.add(job.preallocatedAgentId);
   }
-  return buildSwarmDashboardProjection({
+  const projection = buildSwarmDashboardProjection({
     rootCommanderId, localServerId, agentsById, pendingWakeupAgentIds, bindingAgentIds, directoryComplete,
     routing: state ? routingContext(context, state) : null,
   });
+  if (!state) return projection;
+
+  // The public graph selects visible rows and applies its byte budget. Only the
+  // same-Root panel can show routes in an independently authored summary.
+  const messages = new Map(state.board.messages.map(message => [message.messageId, message]));
+  for (const row of projection.recentMessages) {
+    if (row.body !== "[REDACTED]") continue;
+    const message = messages.get(row.messageId);
+    if (!message || requiresSwarmMessageRedaction(message)) continue;
+    const summary = sanitizeSwarmReadableSummary(message.summary);
+    if (/\b(?:systemPrompt|initialPrompt|prompt|contractValue|handoff)["']?\s*[:=]/i.test(summary) ||
+        message.body.replace(/[\r\n\t]+/g, " ").trim().startsWith(summary)) continue;
+    row.body = summary;
+  }
+  return projection;
 }
 
 function deliveryReady(state: SwarmRootRuntimeState, member: SwarmRunMember) {
@@ -1790,18 +1804,23 @@ function syncPoolClaims(state: SwarmRootRuntimeState, board: SwarmBoard, nowMs: 
 }
 
 function notificationPatch(
-  root: PreparedRoot, state: SwarmRootRuntimeState, actor: SwarmActor, input: SwarmBoardInput,
-  result: Extract<SwarmBoardWriteResult, { ok: true }>, reservations: SwarmReservationLedger, nowMs: number,
+  context: LiveSwarmContext, state: SwarmRootRuntimeState, actor: Pick<SwarmActor, "agentId" | "roleId">, input: SwarmBoardInput,
+  result: { board: SwarmBoard; receipt: SwarmOperationReceipt }, reservations: SwarmReservationLedger, nowMs: number,
+  scheduled?: SwarmSchedulerPatch,
 ): SwarmRootPatch {
   const { board, receipt } = result;
-  const explicitEvents: SwarmEventDraft[] = [];
-  const { context } = root;
+  const explicitEvents = [...scheduled?.context.explicitEvents ?? []];
   const { action, taskId, contractKey } = input;
+  const pool = scheduled ? { workerPool: scheduled.workerPool } : syncPoolClaims(state, board, nowMs);
   const directory = routingContext(context, state);
-  const pausedAgentIds = new Set(directory.members.filter(member =>
+  // Verify the sender against the committed assignment, which can be idle
+  // or a different seat. Retire the previous delivery keys below.
+  const routing = action === "update" && input.status === "done" && pool.workerPool
+    ? routingContext(context, { ...state, board, ...pool }) : directory;
+  const pausedAgentIds = new Set(routing.members.filter(member =>
     state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason).map(member => member.agentId));
   const common = {
-    ...directory, board, previousBoard: state.board, actorAgentId: actor.agentId, pausedAgentIds,
+    ...routing, board, previousBoard: state.board, actorAgentId: actor.agentId, pausedAgentIds,
     swarmActive: context.swarm.active, peerWakeEnabled: context.swarm.peerWakeEnabled,
   };
   let routes: SwarmWakeResult | undefined;
@@ -1820,8 +1839,9 @@ function notificationPatch(
       routes = computeSwarmWakeRoutes({ ...common, action, resolution: "unblock_task", taskId });
     }
   }
-  const patch: SwarmRuntimePrivateState = {};
-  const pending = state.pendingNotifications ?? [];
+  const suppressed: SwarmEventDraft[] = [];
+  const patch = retireSwarmTaskWakes(state, board, suppressed);
+  const pending = patch.pendingNotifications ?? state.pendingNotifications ?? [];
   const retired = new Set(directory.members.filter(member => member.claimId
     ? !board.claims?.some(claim => claim.claimId === member.claimId)
     : member.taskId && !board.tasks.some(task =>
@@ -1830,18 +1850,18 @@ function notificationPatch(
   const remaining = pending.filter(item => item.needsResync || (!retired.has(item.deliveryKey) &&
     (!item.taskId || !item.attempt || board.tasks.some(t => t.taskId === item.taskId && t.attempt === item.attempt))));
   if (state.criticalAlerts) {
-    patch.criticalAlerts = state.criticalAlerts.filter(alert => !retired.has(alert.deliveryKey) &&
+    patch.criticalAlerts = (patch.criticalAlerts ?? state.criticalAlerts).filter(alert => !retired.has(alert.deliveryKey) &&
       board.tasks.some(task => task.taskId === alert.taskId && task.attempt === alert.attempt && !task.dropped));
   }
   if (state.capacityDeferrals) {
     patch.capacityDeferrals = state.capacityDeferrals.filter(item => !retired.has(item.deliveryKey) &&
       (remaining.some(intent => intent.needsResync || intent.deliveryKey === item.deliveryKey) ||
         patch.criticalAlerts?.some(alert => alert.deliveryKey === item.deliveryKey) ||
-        state.parentAlerts?.some(alert => pendingParentAlert(alert) &&
+        (patch.parentAlerts ?? state.parentAlerts)?.some(alert => pendingParentAlert(alert) &&
           directory.members.some(member => member.agentId === alert.recipientId && swarmMemberDeliveryKey(member) === item.deliveryKey))));
   }
   if (retired.size && state.deliveryState) {
-    patch.deliveryState = Object.fromEntries(Object.entries(state.deliveryState)
+    patch.deliveryState = Object.fromEntries(Object.entries(patch.deliveryState ?? state.deliveryState)
       .filter(([key, cursor]) => !retired.has(key) || cursor.queuedWithdrawals?.length));
   }
   if (state.dispatchJobs && (action === "send_back" || action === "resolve" || action === "update" || action === "claim")) {
@@ -1857,12 +1877,12 @@ function notificationPatch(
       return job;
     });
   }
-  const next = deriveSwarmEvents(state, { board, reservations }, { action, atMs: nowMs });
+  const next = deriveSwarmEvents(state, { board, reservations, ...pool }, scheduled?.context ?? { action, atMs: nowMs });
   const fromSeq = readSwarmJournal(state).seq + 1;
   const throughSeq = fromSeq + next.length - 1;
   if (routes?.ok && next.length) {
     for (const route of routes.routes) {
-      const target = directory.members.find(member => member.agentId === route.targetAgentId);
+      const target = routing.members.find(member => member.agentId === route.targetAgentId);
       if (!target || !deliveryReady(state, target)) continue;
       const { deliveryKey, wakeReason, taskId, attempt, peerWakeRequired } = route;
       if (wakeReason === "blocker" && route.deduplicationKey) {
@@ -1907,7 +1927,9 @@ function notificationPatch(
     patch.stallState = { lastProgressAtMs: nowMs, lastProgressEventSeq: throughSeq,
       reminderCount: 0, lastReminderAtMs: null, paused: false };
   }
-  return { ...patch, context: { action, actorAgentId: actor.agentId, actorRoleId: actor.roleId, explicitEvents } };
+  explicitEvents.push(...suppressed);
+  return { ...pool, ...patch, context: { action, actorAgentId: actor.agentId, actorRoleId: actor.roleId,
+    ...scheduled?.context, explicitEvents } };
 }
 
 function boardResult(board: SwarmBoard, replayed: boolean) {
@@ -4610,8 +4632,14 @@ export class SwarmRuntimeService {
             if (pull && pull.operationId === operationId && (pull.workerId !== worker.workerId ||
                 pull.workerVersion !== worker.workerVersion || pull.signal?.aborted)) return fail("VERSION_CONFLICT");
             const receipt = findSwarmOperation(patch.board, actorAgentId, operationId!);
-            const wake = !pull && receipt?.claimId && patch.context.action === "claim_next";
-            const notification = wake ? this.assignmentNotification(state, patch.board, worker, receipt.claimId!) : {};
+            let notification: SwarmRootPatch = {};
+            if (patch.context.action === "update_claim" && receipt?.taskId) {
+              notification = notificationPatch(view.context, state, { agentId: actorAgentId, roleId: worker.roleId },
+                { action: "update", status: "done", taskId: receipt.taskId }, { board: patch.board, receipt },
+                state.reservations, patch.context.atMs, patch);
+            } else if (!pull && receipt?.claimId && patch.context.action === "claim_next") {
+              notification = this.assignmentNotification(state, patch.board, worker, receipt.claimId);
+            }
             const saved = await this.store.saveState(state, {
               ...patch, ...notification,
               shouldCommit: () => !this.disposed && !pull?.signal?.aborted && !this.isClosed(serverId, actorAgentId) &&
@@ -5468,6 +5496,9 @@ export class SwarmRuntimeService {
         }
       }
       await this.doorbell(paseo, localServerId).withdrawStaleQueuedMessages(rootCommanderId);
+      if (input.action === "update" && state.pendingNotifications?.length) {
+        await this.recoverWork(root.view, state, signal);
+      }
       void this.watchdog.notifyRootActivity(key).catch(() => {});
     }
     const { receipt, claim, status } = result;
@@ -5541,8 +5572,7 @@ export class SwarmRuntimeService {
         const reservations = "reservations" in result && Array.isArray(result.reservations) ? result.reservations : state.reservations;
         const save = () => this.store.saveState(state, {
           board: result.board, reservations,
-          ...syncPoolClaims(state, result.board, nowMs),
-          ...notificationPatch(root, state, actor, input, result, reservations, nowMs),
+          ...notificationPatch(context, state, actor, input, result, reservations, nowMs),
           shouldCommit: () => shouldCommit() && (resolution !== "drop_task" || exitsStillValid(state, root.view, reservations, nowMs)),
         });
         const saved = lease ? await lease.commit(projectWorkspaceClaimRoot({
@@ -5626,20 +5656,22 @@ export class SwarmRuntimeService {
     if (action === "read" || action === "events") {
       if ((context.swarm.peerWakeEnabled || current.deliveryState || current.pendingNotifications) && current.reconciled) {
         const member = routingContext(context, current).members.find(member => member.agentId === caller.id);
-        if (member && "eventSeq" in result && result.eventSeq && !("needsResync" in result && result.needsResync)) {
+        if (member && !input.kind && "eventSeq" in result && result.eventSeq && !("needsResync" in result && result.needsResync)) {
           const events = new Set("events" in result ? result.events.map(event => event.seq) : []);
           const messages = new Set("messages" in result ? result.messages.map(message => message.messageId) : []);
           const tasks = new Set("tasks" in result ? result.tasks.map(task => task.taskId) : []);
           const contracts = new Set("contracts" in result ? result.contracts.map(contract => contract.contractKey) : []);
-          await this.doorbell(paseo, localServerId).markAgentRead(rootCommanderId, caller.id, result.eventSeq,
+          const through = "events" in result ? result.events.at(-1)?.seq : result.eventSeq;
+          if (through) await this.doorbell(paseo, localServerId).markAgentRead(rootCommanderId, caller.id, through,
             swarmMemberDeliveryKey(member), event => {
               if (action === "events") return events.has(event.seq);
               if (event.messageId) return messages.has(event.messageId);
               if (event.contractKey) return contracts.has(event.contractKey);
+              if (input.taskId) return input.taskId === event.taskId && tasks.has(input.taskId);
               if (event.kind === "peer_wake") return event.deliveryStatus !== "deferred" ||
                 (event.wakeReason !== "stall" && !["TASK_FAILED", "TASK_BLOCKED"].includes(event.summary ?? ""));
               return event.taskId ? tasks.has(event.taskId) : event.kind === "brief" || event.kind === "run_status_changed";
-            });
+            }, input.taskId);
         }
       }
     }
@@ -5906,11 +5938,11 @@ export class SwarmRuntimeService {
       return {
         ...taskSummary(task, refs, ownerWorkspaceId ?? workspaces.get(task.taskId) ?? task.workspaceId),
         waitingRefs: refs, attempt: task.attempt,
-        blockerSummary: task.blocker ? publicSummary(task.blocker) : null,
+        blockerSummary: task.blocker ? sanitizeSwarmReadableSummary(task.blocker) : null,
         needsContractReview: task.needsContractReview, ownerWorkspaceId, ownerNavigable: !!ownerWorkspaceId && !ownerExited(context, task),
         claimCount: claimCounts.get(task.taskId) ?? 0,
         reviewSummary: review ? {
-          returnedBy: review.returnedBy, reviewedBy: review.reviewedBy, feedback: publicSummary(review.feedback),
+          returnedBy: review.returnedBy, reviewedBy: review.reviewedBy, feedback: sanitizeSwarmReadableSummary(review.feedback),
           attempt: review.attempt, returnedAtMs: review.returnedAtMs,
         } : null,
       };
@@ -5924,7 +5956,9 @@ export class SwarmRuntimeService {
       path: claim.path, taskId: claim.taskId, ownerAgentId: claim.ownerAgentId, ownerRoleId: claim.roleId,
       isolation: isolation.get(claim.taskId), workspaceId: claim.workspaceId, claimedAtMs: claim.claimedAtMs,
     }));
-    const recentMessages = projection?.recentMessages ?? projectVisibleSwarmMessages(routingContext(context, state), rootCommanderId).slice(-50).map(message => ({
+    const recentMessages = projection?.recentMessages ?? projectVisibleSwarmMessages(
+      routingContext(context, state), rootCommanderId, "board",
+    ).slice(-50).map(message => ({
       messageId: message.messageId, kind: message.kind, fromAgentId: message.authorAgentId,
       fromRoleId: message.authorRoleId, toAgentId: message.toAgentIds[0] ?? null, toRoleId: message.toRoleIds[0] ?? null,
       ...(message.toTaskId && { toTaskId: message.toTaskId }),

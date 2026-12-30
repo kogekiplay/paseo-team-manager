@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { extractRoleIdFromTitle, resolveEffectiveTeamConfig, resolveWorkspaceOverride } from "./policy.ts";
+import { extractSessionTitlePrefix, resolveEffectiveTeamConfig, resolveWorkspaceOverride } from "./policy.ts";
 import { METADATA_KEYS, type TeamSettingsValues } from "./settings.ts";
 
 export const MAX_SESSION_TITLE_CHARS = 200;
@@ -61,6 +61,6 @@ export function sanitizeCommanderSessionTitle(rawTitle: unknown) {
   const title = singleLine.trim().replace(/\s+/g, " ");
   if (!title) return fail("empty-title", "会话标题不能为空。");
   if (title.length > MAX_SESSION_TITLE_CHARS) return fail("title-too-long", "会话标题不能超过 200 个字符。");
-  if (extractRoleIdFromTitle(title)) return fail("role-prefix", "指挥会话标题不能带角色前缀。");
+  if (extractSessionTitlePrefix(title)) return fail("role-prefix", "指挥会话标题不能带角色前缀。");
   return { ok: true as const, title };
 }

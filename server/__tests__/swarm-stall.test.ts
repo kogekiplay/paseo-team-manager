@@ -253,6 +253,21 @@ test("a newer progress event restarts silence even without a timestamp, while an
   quiet(blocked);
 });
 
+test("historical requests cannot wake the Commander for directed work after every task is terminal", () => {
+  for (const status of ["done", "failed"] as const) {
+    for (const unread of [{ firstUnreadRequestSeq: 2 }, { firstUnreadRequestSeq: 2, unreadRequestSeqs: [2, 3] }]) {
+      const input = fixture();
+      input.board.tasks[0].status = status;
+      input.deliveryState = { [swarmMemberDeliveryKey(input.members[0])]: {
+        ...initialSwarmDeliveryState(0), lastNudgedSeq: 3, ...unread,
+      } };
+      const result = evaluateSwarmStall(input);
+      assert.partialDeepStrictEqual(result.actor, { agentId: "root", reason: "review" });
+      if (status === "done") assert.equal(result.stallState.paused, true);
+    }
+  }
+});
+
 test("delivered requests take priority over a bound pending worker, an idle owner and UI-only fallback", () => {
   const input = fixture();
   const worker = bind(input);

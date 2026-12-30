@@ -4,9 +4,14 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.22.0 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.22.1 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
-v0.21.2 在黑板协作文本（含数组项及 `post -> read` 消息投影中的摘要和正文）中用 `[REDACTED_PATH]` 内联替换边界清晰的宿主机路径。未加引号的路径存在模糊残尾，或字段含密钥、私有票据时，整字段替换为 `[REDACTED]`。合法相对路径、白名单内的公共 API HTTP 路由，以及主机名合法、不含用户信息或凭据且无本地文件或 UNC 前缀的完整公开 HTTP(S) URL 原样保留。冷恢复在锁外查询宿主，仅将 `null` 或资源类型与目标 ID 精确匹配的未找到错误作为缺失依据。经两轮核验，确认旧工作区缺失、旧 Root 已归档或缺失、全部关联成员和祖先 Lead 已归档、关闭或缺失，且无关联的未过期预留或未结算派发后，系统将该 Root 在缺失工作区上的认领退役并持久化，保留其他工作区的认领，再从磁盘重建索引。目标工作区缺失、宿主查询结果模糊或异常、持久化失败时，均返回 `CLAIM_INDEX_UNAVAILABLE`。
+自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
+
+阻塞解除后，Doorbell 抑制迟到的 `TASK_BLOCKED` 告警。不按事件类型过滤时，`events` 读取按实际返回的连续可见事件推进已读游标。
+由 Doorbell 负责完成通知时，常驻工人池中同一父任务下最后一项活跃任务完成便立即为父级安排 `completion` 唤醒，投递仍须通过常规检查。
+
+冷恢复在锁外查询宿主，仅将 `null` 或资源类型与目标 ID 精确匹配的未找到错误作为缺失依据。经两轮核验，确认旧工作区缺失、旧 Root 已归档或缺失、全部关联成员和祖先 Lead 已归档、关闭或缺失，且无关联的未过期预留或未结算派发后，系统将该 Root 在缺失工作区上的认领退役并持久化，保留其他工作区的认领，再从磁盘重建索引。目标工作区缺失、宿主查询结果模糊或异常、持久化失败时，均返回 `CLAIM_INDEX_UNAVAILABLE`。
 
 冷恢复在两轮宿主查验期间和提交完成前，通过生命周期钩子、`agents.subscribe`、`workspaces.subscribe` 和 `observeEvents` 监听会话恢复、工作区变化与连接重建，收到相关信号立即撤销退役许可。提交守卫在锁内仅同步读取已刷新句柄的 `current()` 缓存及本地生命周期记录。由于 `@getpaseo/plugin@0.22.3` 缺少跨资源宿主提交锁，未触发钩子或宿主事件、也未反映在同步缓存中的静默外部回写超出插件侧原子事务的覆盖范围。
 
@@ -14,7 +19,7 @@ v0.21.2 在黑板协作文本（含数组项及 `post -> read` 消息投影中�
 
 ## 2. 会话身份与持久订阅
 
-1. **身份判定**。共享纯函数 `resolveSessionIdentity` 优先排除后台会话。非空 `parentAgentId` 与 `paseo.parent-agent-id` 冲突时返回 `parent-mismatch`。读取标签兼容带成对引号的键。无父级为顶层指挥。有父级时，角色依次取 role 标签、role 元数据、标题的 `[role]` 前缀。指挥信号取 kind 标签或元数据，去掉首尾空白并忽略大小写。两种信号并存时返回 `role-and-commander-conflict`。冲突一律停用团队权限。
+1. **身份判定**。共享纯函数 `resolveSessionIdentity` 优先排除后台会话。非空 `parentAgentId` 与 `paseo.parent-agent-id` 冲突时返回 `parent-mismatch`。读取标签兼容带成对引号的键。无父级为顶层指挥。有父级时，角色依次取 role 标签、role 元数据、标题的 `[role]` 前缀。自 v0.22.1 起，标题角色识别排除 Paseo 内置技能前缀 `[Handoff]` 和 `[Committee]`。`paseo-handoff` 或 `paseo-committee` 创建的子会话若无显式角色或指挥标记，按无管理子会话处理。显式指挥标记可将其识别为下级指挥，避免仅因标题前缀误报 `role-and-commander-conflict`。指挥信号取 kind 标签或元数据，去掉首尾空白并忽略大小写。两种信号并存时返回 `role-and-commander-conflict`。冲突一律停用团队权限。
 2. **显式创建下级指挥**。父指挥用原生 `create_agent`，传入 `{"title":"发布协调","labels":{"paseo-team-manager.kind":"commander","paseo-team-manager.preset":"default-fullstack"}}`。父 ID 由宿主写入，模板标签可省略。禁止同时指定角色或角色标题前缀。自定义成员角色 `commander` 仍有效。跨工作区、标题含“指挥”、单独的启用标志均不能晋升无角色子会话。历史无角色子会话同时带有显式启用和模板时保留，等待用户确认。
 3. **单向持久订阅**。仅父订阅直属子会话，挂接默认 `subscribe=true`，复用先调用 `subscribe_agent`，`send_agent_prompt` 发信不改订阅。同批连派后结束本轮，等待 Paseo 通知已订阅的指挥。禁止轮询、反向订阅和另发回执。子会话仅在报告进度、阻塞或询问时主动联系指挥。派发以注入名册和 `team_get_roster` 为准，无需查询 `list_profiles`。`recommendedTitlePrefix` 仅用于拼装标题，不能原样传整个模板给 `create_agent`。
 4. **插件热更新与防卡死约束**：

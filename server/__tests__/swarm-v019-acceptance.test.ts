@@ -1437,7 +1437,7 @@ test("v0.19 SDK create, pre-consumed open, send, turn, replay and close use one 
   assert.equal(f.state().reservations[0].status, "released");
 });
 
-test("automatic MCP plans persist private path and nonce notes without publishing them", async t => {
+test("automatic MCP plans restore handoff paths for authorized board readers only", async t => {
   const f = await fixture(t);
   const tool = createSwarmPlanTool(f.runtime);
   const context = {
@@ -1475,9 +1475,15 @@ test("automatic MCP plans persist private path and nonce notes without publishin
   assert.doesNotMatch(publicData, /handoffs|blueprintRefs|contract\.md|Users|outside|nonce binding|nonce rotation/);
   const read = await createSwarmBoardTool(f.runtime).execute({ action: "read" }, context);
   assert.ok(read.text && !read.isError);
-  assert.doesNotMatch(read.text, /handoffs|contract\.md|Users|worktree|private|\/tmp/);
-  assert.match(read.text, /"Do NOT edit anything outside \[REDACTED_PATH\]"/);
-  assert.match(read.text, /"\[REDACTED_PATH\]"/);
+  assert.doesNotMatch(read.text, /handoffs/);
+  assert.partialDeepStrictEqual(read.structuredContent, { tasks: [notes] });
+  assert.deepEqual(JSON.parse(read.text.split("\n\n")[1]), read.structuredContent);
+  const child = f.agent(work.taskId);
+  const worker = await createSwarmBoardTool(f.runtime).execute({ action: "read" }, {
+    ...context, agent: { ...child, parentAgentId: f.root.id, background: false, title: child.title ?? null,
+      metadata: f.creates[0].metadata ?? {} },
+  });
+  assert.partialDeepStrictEqual(worker.structuredContent, { tasks: [notes] });
 });
 
 test("a directed blocker has an independent parent event and survives a board read before delivery", async t => {
@@ -2386,7 +2392,7 @@ test("turn failure and task failure consume one persisted parent escalation per 
   assert.equal(f.state().pendingNotifications?.some(item => !item.needsResync && item.wakeReason === "blocker") ?? false, false);
 });
 
-test("dashboard, changes and board use the same redaction for message summaries", async t => {
+test("dashboard, changes and board preserve local paths and redact private diagnostics", async t => {
   const f = await fixture(t);
   const { runId, generation } = await f.plan([task("api")]);
   for (const [i, body] of ["/Users/local/private", "providerOptions: debug", "rawError: detail"].entries()) {
@@ -2396,10 +2402,11 @@ test("dashboard, changes and board use the same redaction for message summaries"
   const snapshot = await f.runtime.getWorkspaceBoardSnapshot(f.paseo, f.root.id);
   const changes = await f.runtime.changes(f.paseo, { runId, generation, rootCommanderId: f.root.id, workspaceId: "main", afterSeq: 0 });
   const board = await f.board({ action: "read" });
-  for (const view of [snapshot?.summary.recentMessages, changes?.recentMessages, "messages" in board && board.messages]) {
-    assert.doesNotMatch(JSON.stringify(view), /local\/private|debug|detail/);
-    assert.match(JSON.stringify(view), /REDACTED/);
+  assert.ok("messages" in board);
+  for (const view of [snapshot?.summary.recentMessages, changes?.recentMessages, board.messages]) {
+    assert.deepEqual(view?.map(message => message.body), ["/Users/local/private", "[REDACTED]", "[REDACTED]"]);
   }
+  assert.deepEqual(board.messages.map(message => message.summary), ["/Users/local/private", "[REDACTED]", "[REDACTED]"]);
 });
 
 test("caller downgrade after create.before stops the initial open before registration", async t => {

@@ -143,7 +143,7 @@ async function fixture(t: TestContext, cap = 5, overrides: Partial<SwarmRuntimeS
   };
 }
 
-test("waiting refs preserve nonce-named tasks and contracts and redact external text on the Dashboard", async t => {
+test("waiting refs preserve nonce-named IDs and same-host paths while redacting private assignments", async t => {
   const { dispatch, attach, board, runtime, paseo } = await fixture(t);
   const created = success(await dispatch({ operationId: "waiting", tasks: [
     { ...task, taskId: "target-nonce" }, { ...task, taskId: "blocked" },
@@ -155,9 +155,12 @@ test("waiting refs preserve nonce-named tasks and contracts and redact external 
     contractKey: "api-nonce", contractValue: "Shape",
   }, worker));
   success(await board({ action: "update", taskId: "blocked", status: "in_progress", operationId: "go", expectedVersion: 2 }, worker));
+  const blockerPrefix = "等待 /updates 和 /api/v1".padEnd(299, "。");
   success(await board({
     action: "update", taskId: "blocked", status: "blocked", operationId: "block", expectedVersion: 3,
-    waitingOn: ["target-nonce", "api-nonce", "api-nonce@1", "请检查/Users/fixture/private.txt", "external-nonce"],
+    blocker: blockerPrefix + " more details",
+    waitingOn: ["target-nonce", "api-nonce", "api-nonce@1", "请检查/Users/fixture/private.txt", "external-nonce",
+      "/reports/m4/factory-twin", "createNonce:abc"],
   }, worker));
   const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, { dashboardVersion: 1 });
   const blocked = snapshot?.summary?.tasks.find(item => item.taskId === "blocked");
@@ -165,10 +168,14 @@ test("waiting refs preserve nonce-named tasks and contracts and redact external 
     { kind: "task", taskId: "target-nonce" },
     { kind: "contract", contractKey: "api-nonce", version: null },
     { kind: "contract", contractKey: "api-nonce", version: 1 },
-    { kind: "external", label: "请检查[REDACTED_PATH]" },
+    { kind: "external", label: "请检查/Users/fixture/private.txt" },
+    { kind: "external", label: "external-nonce" },
+    { kind: "external", label: "/reports/m4/factory-twin" },
     { kind: "external", label: "[REDACTED]" },
   ]);
-  assert.equal(blocked?.waitingOn, "target-nonce, api-nonce, api-nonce@1, 请检查[REDACTED_PATH], [REDACTED]");
+  assert.equal(blocked?.blockerSummary, blockerPrefix);
+  assert.equal(blocked?.waitingOn,
+    "target-nonce, api-nonce, api-nonce@1, 请检查/Users/fixture/private.txt, external-nonce, /reports/m4/factory-twin, [REDACTED]");
   const result = success(await board({ action: "read" }));
   assert.ok("tasks" in result);
   assert.equal(result.tasks.find(item => item.taskId === "blocked")?.waitingOn, blocked?.waitingOn);
@@ -180,7 +187,9 @@ test("waiting links check the resolved ID and all external labels before project
     [{ contractKey: "nonce=value", version: 1 }]);
   assert.deepEqual(resolve([...unsafe, "nonce=value@1", "https://example.test contact user@example.test,@final.test/a",
     "https://example.test/report（section/Users/fixture/private.txt", "資料/界面/组件.ts"]), [
-    { kind: "external", label: "[REDACTED]" }, { kind: "external", label: "資料/界面/组件.ts" },
+    { kind: "external", label: "[REDACTED]" },
+    { kind: "external", label: "https://example.test/report（section/Users/fixture/private.txt" },
+    { kind: "external", label: "資料/界面/组件.ts" },
   ]);
 });
 
@@ -2180,9 +2189,9 @@ test("detail and changes opt into the same verified membership and public messag
   const agent = await attach(batch.dispatches[0], "worker");
   rows.push({ ...root, id: "forged", parentAgentId: root.id, labels: agent.labels });
   for (const [i, post] of [
-    { body: "Hidden body" }, { body: "Hidden details", summary: "Published" },
-    { body: "Hidden note", summary: "Hidden direct summary", toAgentId: agent.id },
-    { contractKey: "api", contractValue: "Hidden contract value", messageKind: "contract" },
+    { body: "Hidden body /updates" }, { body: "Hidden details", summary: "Published /updates" },
+    { body: "Hidden note", summary: "Hidden direct summary /updates", toAgentId: agent.id },
+    { contractKey: "api", contractValue: "Hidden contract value", summary: "Hidden /api", messageKind: "contract" },
   ].entries()) {
     success(await board({ action: "post", operationId: "post-" + i, expectedVersion: state().board.revision,
       messageKind: "finding", ...post }));
@@ -2196,7 +2205,7 @@ test("detail and changes opt into the same verified membership and public messag
   assert.equal(dashboard.otherAgentsTotal, 0);
   assert.equal(summary.tasks[0].status, "pending");
   assert.deepEqual(summary.recentMessages.map(message => message.body), [
-    "[REDACTED]", "Published", "[REDACTED]", "[REDACTED]",
+    "[REDACTED]", "Published /updates", "[REDACTED]", "[REDACTED]",
   ]);
   assert.deepEqual(dashboard.messageRoutes.map(route => route.messageId), summary.recentMessages.map(item => item.messageId));
   assert.equal(dashboard.graph.rootAnnouncementCount, 2);
@@ -2213,7 +2222,7 @@ test("detail and changes opt into the same verified membership and public messag
   assert.equal(Object.hasOwn(legacy, "dashboard"), false);
   assert.equal(Object.hasOwn(previous, "dashboard"), false);
   assert.deepEqual(legacy.summary.recentMessages.map(message => message.body), [
-    "Hidden body", "Hidden details", "[REDACTED]", "[REDACTED]",
+    "Hidden body /updates", "Hidden details", "[REDACTED]", "[REDACTED]",
   ]);
   assert.equal(legacy.summary.contracts?.[0].summary, "[REDACTED]");
   assert.doesNotMatch(JSON.stringify([legacy.summary, previous]), /Hidden contract value|Hidden note/);

@@ -649,6 +649,7 @@ test("native suppresses generic completion but allows collaboration, doorbell ow
     assert.equal(f.sent.length, Number(owner === "doorbell"));
     if (owner === "native") {
       assert.equal(f.events[0].deliveryStatus, "suppressed");
+      f.root.board.tasks[0].status = "in_progress";
       f.intent();
       await f.bell.flush("root", "w1");
       assert.equal(f.sent[0].agentId, "w1");
@@ -957,6 +958,7 @@ test("busy deferrals recheck on a deadline and a canceled run invalidates its ti
 
 test("a separate parent escalation conveys the blocker without exposing the private thread", async () => {
   const f = fixture(3);
+  f.root.board.tasks[1].status = "blocked";
   const seq = f.intent("w2", "w1", "private thread", "blocker");
   f.root.pendingNotifications!.push({ fromSeq: seq, throughSeq: seq, deliveryKey: f.key("w0"),
     actorAgentId: "w1", wakeReason: "blocker", taskId: "T1", attempt: 1, escalation: "TASK_BLOCKED" });
@@ -966,6 +968,20 @@ test("a separate parent escalation conveys the blocker without exposing the priv
   assert.doesNotMatch(f.sent[0].text, /private thread/);
   assert.equal(f.root.pendingNotifications?.length, 1);
   f.bell.dispose();
+});
+
+test("a delayed batch drops terminal mentions and blockers without retiring another task's request", async t => {
+  const f = fixture(3);
+  t.after(() => f.bell.dispose());
+  f.intent("root", "w0", "old mention");
+  const current = f.intent("root", "w1", "current request");
+  f.intent("root", "w2", "old blocker", "blocker");
+  f.root.board.tasks[0].status = "done";
+  f.root.board.tasks[2].status = "failed";
+  await f.bell.flush("root", "root");
+  assert.deepEqual(f.sent.map(message => message.sourceAgentId), ["w1"]);
+  assert.deepEqual(f.cursor("root").unreadRequestSeqs, [current]);
+  assert.deepEqual(f.root.pendingNotifications, []);
 });
 
 test("evicted prefix resumes at the first retained event without acknowledging a tail page", async () => {
@@ -1085,6 +1101,7 @@ test("reading just the first delivered mention keeps the next directed request e
 
 test("compacted parent blocker survives without messageId and retires after the other recipient reads", async () => {
   const f = fixture(3);
+  f.root.board.tasks[1].status = "blocked";
   const direct = f.intent("w2", "w1", "private text", "blocker");
   const alert = f.append({ kind: "peer_wake", targetAgentId: "w0", deliveryStatus: "deferred",
     wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T1", attempt: 1 });
@@ -1225,6 +1242,7 @@ test("queue-confirmed frozen mentions retain Stall priority across disabling and
 test("evicted alert batches freeze only the authorized prefix that fits the UTF-8 body", async () => {
   const f = fixture(4);
   const alerts = f.root.board.tasks.map((task, index) => {
+    task.status = "blocked";
     const taskId = "任务-" + index + "界".repeat(130);
     task.taskId = taskId;
     f.members[index + 1].taskId = taskId;
@@ -1355,6 +1373,7 @@ test("a compacted blocker requires explicit peer exemption even for a managed pa
     const f = fixture();
     t.after(() => f.bell.dispose());
     f.root.peerWakeEnabled = false;
+    f.root.board.tasks[0].status = "blocked";
     const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0", deliveryStatus: "deferred",
       wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
     f.root.pendingNotifications = [{ fromSeq: eventSeq, throughSeq: eventSeq, needsResync: true }];
@@ -1777,6 +1796,7 @@ test("a legacy native blocker still reaches its parent when only its batch index
   f.root.peerWakeEnabled = false;
   const ticket = f.root.reservations[0];
   ticket.deliveryOwner = "native";
+  f.root.board.tasks[0].status = "blocked";
   const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
     deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
   f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
@@ -1817,6 +1837,7 @@ for (const completion of ["batch", "read"]) {
   test("a " + completion + " receipt preserves overflow added after the original blocker", async t => {
     const f = fixture();
     t.after(() => f.bell.dispose());
+    f.root.board.tasks[0].status = "blocked";
     const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
       deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
     f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
@@ -1884,6 +1905,7 @@ for (const gated of [true, false]) {
 test("reading the indexed blocker during an accepted send keeps the attempted frozen summary ID", async t => {
   const f = fixture();
   t.after(() => f.bell.dispose());
+  f.root.board.tasks[0].status = "blocked";
   const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
     deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
   f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,
@@ -1937,6 +1959,7 @@ for (const accepted of [true, false]) {
 test("reading between freeze and send returns both overflow counts and retires the unsent marker", async t => {
   const f = fixture();
   t.after(() => f.bell.dispose());
+  f.root.board.tasks[0].status = "blocked";
   const eventSeq = f.append({ kind: "peer_wake", targetAgentId: "root", actorAgentId: "w0",
     deliveryStatus: "deferred", wakeReason: "blocker", summary: "TASK_BLOCKED", taskId: "T0", attempt: 1 });
   f.root.criticalAlerts = [{ kind: "TASK_BLOCKED", taskId: "T0", attempt: 1, eventSeq, revision: 1,

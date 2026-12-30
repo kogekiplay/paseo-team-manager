@@ -83,8 +83,15 @@ export function isSubagentLabels(labels: AgentContext["labels"]): boolean {
   return Boolean(readLabelValue(labels, PARENT_AGENT_ID_LABEL));
 }
 
-export function extractRoleIdFromTitle(title: string | null | undefined): string | null {
+const PASEO_SKILL_PREFIXES = new Set(["handoff", "committee"]);
+
+export function extractSessionTitlePrefix(title: string | null | undefined): string | null {
   return title?.match(/^\s*\[([a-z0-9][a-z0-9_-]*)(?:[\s#/|:][^\]]*)?\]/i)?.[1].toLowerCase() ?? null;
+}
+
+export function extractRoleIdFromTitle(title: string | null | undefined): string | null {
+  const prefix = extractSessionTitlePrefix(title);
+  return prefix && PASEO_SKILL_PREFIXES.has(prefix) ? null : prefix;
 }
 
 export interface SessionIdentity {
@@ -107,7 +114,10 @@ function normalizedString(value: unknown) {
 function roleSignal({ labels, metadata, title }: AgentContext): Pick<SessionIdentity, "roleId" | "roleSource"> {
   const label = normalizedString(readLabelValue(labels, LABEL_KEYS.role));
   if (label) return { roleId: label, roleSource: "label" };
-  const role = normalizedString(readLabelValue(metadata, METADATA_KEYS.roleId));
+  // The persisted metadata key is ".role". Prefer it when both spellings are present.
+  const role = normalizedString(
+    readLabelValue(metadata, METADATA_KEYS.roleId) ?? readLabelValue(metadata, "paseo-team-manager.roleId"),
+  );
   if (role) return { roleId: role, roleSource: "metadata" };
   const roleId = extractRoleIdFromTitle(title);
   return { roleId, roleSource: roleId ? "title" : null };
