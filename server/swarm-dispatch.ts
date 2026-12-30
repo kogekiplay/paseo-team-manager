@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, resolve } from "node:path";
-import { LABEL_KEYS, METADATA_KEYS } from "../shared/settings.ts";
+import { LABEL_KEYS, METADATA_KEYS, PLUGIN_ID } from "../shared/settings.ts";
 import { isSwarmTaskReady, type SwarmBoard, type SwarmTask } from "../shared/swarm-board.ts";
 import { computeSwarmGeneration, type SwarmGenerationInput, type SwarmModeSettings } from "../shared/swarm-mode.ts";
 import { checkSwarmBriefPlan } from "../shared/swarm-brief.ts";
@@ -25,6 +25,7 @@ import {
   verifySpawnedAgentAgainstPolicy, type SwarmLaunchApproval, type SwarmLaunchDecision, type SwarmLaunchPolicyInput,
 } from "./swarm-launch-policy.ts";
 import { boundedRead } from "./swarm-scope.ts";
+import { queueCommanderWrite } from "./tools.ts";
 import type { SwarmRootPatch, SwarmRootRuntimeState, SwarmStore } from "./swarm-store.ts";
 import { provisionSwarmWorktree, verifyExistingSwarmWorkspace, type VerifiedSwarmWorkspace } from "./swarm-workspace.ts";
 import { workspaceClaimIds, type WorkspaceClaimCoordinator, type WorkspaceClaimLease } from "./workspace-claim-coordinator.ts";
@@ -39,6 +40,46 @@ export { matchesSwarmDispatchGeneration, SWARM_LAUNCH_DIGEST_KEY };
 export const SWARM_DISPATCH_LIMITS = Object.freeze({ perRoot: 8, perHost: 16 });
 export const SWARM_WORKTREE_LIMITS = Object.freeze({ perRoot: 4, perHost: 8 });
 export const MAX_DISPATCH_WORKSPACE_SET_RETRIES = 3;
+const worktreeTitleKey = PLUGIN_ID + ".swarm-workspace-title";
+
+// The host checks the complete create request on replay. Rename only after the worktree exists.
+export async function setSwarmWorktreeTitle(
+  paseo: HostPaseoApi, serverId: string, rootWorkspaceId: string | null | undefined, workspaceId: string,
+  getTargetTitle: () => string | undefined, signal: AbortSignal,
+) {
+  if (!rootWorkspaceId || workspaceId === rootWorkspaceId) return;
+  const key = JSON.stringify(["worktree", serverId, workspaceId]);
+  return queueCommanderWrite(key, async hold => {
+    if (signal.aborted || !getTargetTitle()) return;
+    const handle = paseo.workspaces.ref(workspaceId);
+    const readWorktree = async () => {
+      const workspace = await boundedRead(() => handle.refresh(), signal, 2_000);
+      if (workspace?.id !== workspaceId || workspace.workspaceKind !== "worktree" ||
+          !Object.hasOwn(workspace.metadata ?? {}, SWARM_WORKSPACE_RECEIPT_KEY)) return;
+      return workspace;
+    };
+    const workspace = await readWorktree();
+    if (!workspace) return;
+    const title = getTargetTitle();
+    const current = workspace.title;
+    if (!title || current === title) return;
+    const managed = workspace.metadata?.[worktreeTitleKey];
+    if (current && (!Array.isArray(managed) || managed.length > 2 ||
+        !managed.every(value => typeof value === "string") || !managed.includes(current))) return;
+
+    // Timeouts release the caller, but the queue must wait for the actual host write.
+    const write = (start: () => Promise<unknown>) => boundedRead(() => {
+      const pending = start();
+      hold(pending);
+      return pending;
+    }, signal, 2_000);
+    // Either title can be visible after a failed response or a restart.
+    await write(() => handle.setMetadata({ [worktreeTitleKey]: current ? [current, title] : [title] }));
+    const latest = await readWorktree();
+    if (!latest || latest.title !== current || getTargetTitle() !== title) return;
+    await write(() => handle.setTitle(title));
+  });
+}
 
 export interface SwarmDispatchGenerations {
   configGeneration: string;
@@ -69,6 +110,7 @@ export interface SwarmDispatchContext extends SwarmDispatchGenerations,
   Pick<SwarmLaunchPolicyInput, "member" | "configured" | "getAgentCapabilities"> {
   presetId: string;
   projectId: string;
+  rootWorkspaceId?: string | null;
   callerCwd: string;
   workspaceDirectory?: string;
   getDesktopProtectedAgentIds(): ReadonlySet<string>;
@@ -1187,9 +1229,24 @@ export class SwarmDispatchCoordinator {
     });
     try {
       this.live(job, signal);
+      const title = formatSwarmAgentTitle(job.roleId, current.task.title);
+      if (current.task.isolation === "worktree") {
+        const rootWorkspaceId = job.parentAgentId === job.rootCommanderId ? current.ticket.workspaceId : context.rootWorkspaceId;
+        const dispatchKey = this.key(job);
+        const getTargetTitle = () => {
+          const state = this.deps.store.getState(job.serverId, job.rootCommanderId);
+          const latest = state?.dispatchJobs?.find(row => this.key(row) === dispatchKey);
+          if (!latest || latest.targetWorkspaceId !== job.targetWorkspaceId ||
+              latest.phase === "failed" || latest.phase === "cancelled") return;
+          this.live(latest, signal);
+          return title;
+        };
+        void setSwarmWorktreeTitle(this.deps.paseo, job.serverId, rootWorkspaceId, job.targetWorkspaceId!,
+          getTargetTitle, signal).catch(() => {});
+      }
       handle = await boundedRead(() => trackCall(signal, this.deps.paseo.workspaces.ref(job.targetWorkspaceId!).agents.create({
         agentId: job.preallocatedAgentId, idempotencyKey: job.agentIdempotencyKey,
-        parent: job.parentAgentId, title: formatSwarmAgentTitle(job.roleId, current.task.title),
+        parent: job.parentAgentId, title,
         config: approval.launchConfig, ...markers(current, context.presetId),
         onEvent(event) {
           if (event.idempotencyKey !== job.agentIdempotencyKey) return;

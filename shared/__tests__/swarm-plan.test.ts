@@ -686,7 +686,9 @@ test("worktree creation uses branchName and local refs, then binds the destinati
     const pending = dispatch(item);
     assert.ok(pending.ok && pending.kind === "worktree");
     assertDefined(pending);
-    assert.deepEqual(pending.createWorkspaceParams, { isolation: "worktree", branchName: "swarm/feature", baseBranch });
+    assert.deepEqual(pending.createWorkspaceParams, {
+      isolation: "worktree", branchName: "swarm/feature", baseBranch, title: pending.createAgentParams.title,
+    });
     assert.ok(!Object.hasOwn(pending.createWorkspaceParams, "branch"));
     const bound = dispatch(item, { workspaceId: "worktree-id" });
     assert.ok(bound.ok && bound.kind === "create");

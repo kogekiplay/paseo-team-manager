@@ -212,7 +212,7 @@ test("12-task plans and fanout enforce DAG admission and isolate conflicting wri
   const pending = buildSwarmNativeDispatchSpec(input);
   assert.ok(pending.ok && pending.kind === "worktree");
   assert.deepEqual(pending.createWorkspaceParams, {
-    isolation: "worktree", branchName: "swarm/api", baseBranch: "refs/heads/main",
+    isolation: "worktree", branchName: "swarm/api", baseBranch: "refs/heads/main", title: pending.createAgentParams.title,
   });
   assert.equal(Object.hasOwn(pending.createWorkspaceParams, "branch"), false);
   const created = buildSwarmNativeDispatchSpec({ ...input, workspaceId: "isolated" });

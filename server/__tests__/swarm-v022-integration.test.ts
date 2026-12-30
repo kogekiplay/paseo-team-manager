@@ -4,12 +4,13 @@ import { mkdir, mkdtemp, rename, rm, rmdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL, type TeamSettingsValues } from "../../shared/settings.ts";
+import { setImmediate } from "node:timers/promises";
+import { computeTeamSyncFingerprint, DEFAULT_TEAM_SETTINGS, PARENT_AGENT_ID_LABEL, PLUGIN_ID, type TeamSettingsValues } from "../../shared/settings.ts";
 import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState } from "../../shared/swarm-mode.ts";
 import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
-import { digest } from "../swarm-dispatch-recovery.ts";
+import { digest, SWARM_WORKSPACE_RECEIPT_KEY } from "../swarm-dispatch-recovery.ts";
 import { capabilities } from "./test-helpers.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
@@ -21,6 +22,7 @@ const task = (taskId: string) => ({ roleId, taskId, title: "Review " + taskId, g
 const pool = (count: number) => [{ roleId, count }];
 const scope = { serverId: "local", rootCommanderId: "root", workspaceId: "main" };
 const rootKey = JSON.stringify([scope.serverId, scope.rootCommanderId]);
+const titleKey = PLUGIN_ID + ".swarm-workspace-title";
 
 function success<T extends { ok: boolean }>(result: T) {
   if (!result.ok) assert.fail(JSON.stringify(result));
@@ -50,7 +52,10 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
   const options: SwarmRuntimeServiceOptions = {
     directory: join(directory, "state"), homeDir: directory, getSettings: () => settings, isReady: () => true,
     renameWorkerTitle,
-    getAgentCapabilities: () => ({ tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true }),
+    getAgentCapabilities: () => ({
+      tools: true, disabledTools: [], limited: false, reasons: [], appendSystemPrompt: true,
+      workspaceManage: typeof paseo.workspaces.create === "function",
+    }),
     catalogCache: { ensureFreshDetailed: async () => ({
       fresh: true, version: catalog.version, providers: [{ provider: "codex", status: "ready" as const, label: "Codex",
         enabled: true, defaultModeId: "plan", modes, controls: [],
@@ -89,8 +94,15 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
     };
   }
   const workspace = { id: workspaceId, workspaceDirectory: directory, workspaceKind: "directory",
-    projectId: "project", parentWorkspaceId: "", branch: "main", metadata: {} };
-  const workspaces = new Map([[workspaceId, workspace]]);
+    projectId: "project", parentWorkspaceId: "", branch: "main", metadata: {} as Record<string, unknown> };
+  const workspaces = new Map<string, typeof workspace & { title?: string | null }>([[workspaceId, workspace]]);
+  const setMetadata = t.mock.fn(async (id: string, patch: Record<string, unknown>) => {
+    Object.assign(workspaces.get(id)!.metadata, patch);
+  });
+  const setTitle = t.mock.fn(async (id: string, title: string) => {
+    workspaces.get(id)!.title = title;
+    return { title };
+  });
   const paseo = {
     hosts: { list: async () => ({ self: { serverId } }) },
     agents: { ref, list: async () => ({ entries: [...rows.values()].map(agent => ({ agent })), pageInfo: { nextCursor: null } }) },
@@ -100,7 +112,9 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
     },
     workspaces: {
       list: async () => ({ entries: [...workspaces.values()], pageInfo: { nextCursor: null } }),
-      ref: (workspaceId: string) => ({ refresh: async () => workspaces.get(workspaceId), agents: { async create(input: Create) {
+      ref: (workspaceId: string) => ({ id: workspaceId, refresh: async () => workspaces.get(workspaceId),
+        setMetadata: (patch: Record<string, unknown>) => setMetadata(workspaceId, patch),
+        setTitle: (title: string) => setTitle(workspaceId, title), agents: { async create(input: Create) {
         try {
           assert.equal(store.isRootLockHeld(), false);
           const cwd = workspaces.get(workspaceId)!.workspaceDirectory;
@@ -145,7 +159,7 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
     expectedVersion: claim.version, evidence: "verified " + claim.taskId, next,
   }, rows.get(claim.agentId)!));
   return {
-    state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo, workspaces, catalog,
+    state, plan, board, worker, agent, pull, done, rows, queue, withdrawals, root, settings, paseo, workspaces, catalog, setTitle, setMetadata,
     get runtime() { return runtime; },
     async restart() {
       await runtime.dispose();
@@ -153,6 +167,301 @@ async function fixture(t: TestContext, maxWorkerPosts = 16, renameWorkerTitle?: 
       runtime = new SwarmRuntimeService({ ...options, store });
     },
   };
+}
+
+async function worktreeFixture(t: TestContext) {
+  const sessions: string[] = [];
+  const f = await fixture(t, 16, async (paseo, serverId, agentId, title, previousTitle) => {
+    sessions.push(title);
+    f.runtime.rememberAgentTitle(paseo, serverId, agentId, title, previousTitle);
+  });
+  const tree = join(f.root.cwd, "tree");
+  execFileSync("git", ["init", "-q", "-b", "main", f.root.cwd]);
+  const create = t.mock.fn(async (input: Parameters<HostPaseoApi["workspaces"]["create"]>[0]) => {
+    assert.ok(input.source.kind === "worktree" && input.source.branchName);
+    const branch = input.source.branchName;
+    execFileSync("git", ["worktree", "add", "--orphan", "-b", branch, tree], { cwd: f.root.cwd, stdio: "pipe" });
+    f.workspaces.set("tree", { id: "tree", workspaceDirectory: tree, workspaceKind: "worktree", projectId: "project",
+      parentWorkspaceId: scope.workspaceId, branch, metadata: input.metadata ?? {}, title: null });
+    return f.paseo.workspaces.ref("tree");
+  });
+  f.paseo.workspaces.create = create;
+  const start = async (taskId = "fix-resume", branchName?: string, extraTasks: string[] = []) => {
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [
+      { ...task(taskId), priority: 9, isolation: "worktree", branchName },
+      { ...task("next"), isolation: "worktree" },
+      ...extraTasks.map(id => ({ ...task(id), isolation: "worktree", priority: 1 })),
+    ] });
+    f.agent().status = "running";
+    const first = f.state().board.claims?.[0] ?? await f.pull();
+    assert.equal(first.taskId, taskId);
+    await setImmediate();
+    return first;
+  };
+  async function handoff(first: SwarmClaim) {
+    await f.done(first);
+    const next = await f.pull();
+    assert.equal(next.taskId, "next");
+    await setImmediate();
+    return next;
+  }
+  return Object.assign(f, { start, handoff, create, sessions, tree: () => f.workspaces.get("tree")! });
+}
+
+test("a resident titles its worktree even when the session already matches, then follows claims and keeps the last idle title", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start();
+  assert.equal(first.workspaceId, "tree");
+  assert.deepEqual(f.sessions, []);
+  assert.equal(f.tree().title, f.agent().title);
+  assert.deepEqual(f.tree().metadata[titleKey], [f.agent().title]);
+  assert.equal(f.tree().branch, "swarm-fix-resume-" + first.workerId.slice(0, 8));
+  assert.equal(Object.hasOwn(f.create.mock.calls[0].arguments[0], "title"), false);
+  const next = await f.handoff(first);
+  await f.done(next);
+  await setImmediate();
+  assert.deepEqual(f.sessions, ["[backend] Review next"]);
+  assert.deepEqual(f.setTitle.mock.calls.map(call => call.arguments), [
+    ["tree", "[backend] Review fix-resume"], ["tree", f.sessions[0]],
+  ]);
+  assert.equal(f.tree().title, f.sessions[0]);
+});
+
+for (const [taskId, slug] of [
+  ["a".repeat(80), "a".repeat(35)],
+  ["b".repeat(34) + "-end", "b".repeat(34)],
+  ["__Fix___API--V2_", "fix-api-v2"],
+  ["修复恢复", "backend"],
+]) {
+  test("resident branch preserves the worker suffix for " + taskId, async t => {
+    const f = await worktreeFixture(t);
+    const claim = await f.start(taskId);
+    assert.equal(f.tree().branch, "swarm-" + slug + "-" + claim.workerId.slice(0, 8));
+    assert.ok(f.tree().branch.length <= 50);
+  });
+}
+
+test("restart recovers the generated branch after losing the create response without creating a second tree", async t => {
+  const f = await worktreeFixture(t);
+  f.paseo.workspaces.create = async input => {
+    await f.create(input);
+    throw new Error("response lost");
+  };
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [{ ...task("fix-resume"), isolation: "worktree" }] });
+  const job = f.state().workerDispatchJobs![0];
+  assert.equal(job.phase, "outcome_unknown");
+  assert.equal(job.branchName, f.tree().branch);
+  await f.restart();
+  success(await f.board({ action: "read" }));
+  await f.runtime["dispatcher"](f.paseo, scope.serverId).recoverWorkers(f.state());
+  const recovered = f.state().workerDispatchJobs![0];
+  assert.equal(recovered.phase, "queued");
+  assert.equal(recovered.branchName, job.branchName);
+  assert.equal(recovered.targetWorkspaceId, "tree");
+  assert.equal(f.create.mock.callCount(), 1);
+});
+
+for (const title of ["[backend] Review next", "[backend] 我的清单", "Personal notes", "[frontend] Other", null]) {
+  test("resident skips a matching or protected worktree title " + (title ?? "without a receipt"), async t => {
+    const f = await worktreeFixture(t);
+    const first = await f.start("one", "feature/Custom_Name");
+    assert.equal(f.tree().branch, "feature/Custom_Name");
+    f.tree().title = title;
+    if (title === null) f.tree().metadata = {};
+    f.setTitle.mock.resetCalls();
+    f.setMetadata.mock.resetCalls();
+    await f.handoff(first);
+    assert.deepEqual(f.sessions, ["[backend] Review next"]);
+    assert.equal(f.setTitle.mock.callCount(), 0);
+    assert.equal(f.setMetadata.mock.callCount(), 0);
+  });
+}
+
+for (const manual of [true, false]) {
+  test("worktree title ownership survives restart, custom title=" + manual, async t => {
+    const f = await worktreeFixture(t);
+    const first = await f.start("one");
+    if (manual) f.tree().title = "[backend] 我的清单";
+    await f.restart();
+    success(await f.board({ action: "read" }));
+    await f.handoff(first);
+    assert.equal(f.tree().title, manual ? "[backend] 我的清单" : "[backend] Review next");
+    assert.deepEqual(f.tree().metadata[titleKey], manual
+      ? ["[backend] Review one"] : ["[backend] Review one", "[backend] Review next"]);
+    assert.equal(f.setMetadata.mock.callCount(), manual ? 1 : 2);
+    assert.equal(f.setTitle.mock.callCount(), manual ? 1 : 2);
+  });
+}
+
+for (const restart of [false, true]) {
+  test("a manual rename during the metadata write survives later claims, restart=" + restart, async t => {
+    const f = await worktreeFixture(t);
+    const first = await f.start("one", undefined, ["last"]);
+    if (restart) {
+      await f.restart();
+      success(await f.board({ action: "read" }));
+    }
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    f.setMetadata.mock.mockImplementationOnce(async (_, patch) => {
+      Object.assign(f.tree().metadata, patch);
+      await pending;
+    });
+    const second = await f.handoff(first);
+    assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review one", "[backend] Review next"]);
+    await f.paseo.workspaces.ref("tree").setTitle("[backend] 我的清单");
+    release();
+    await setImmediate();
+    assert.equal(f.tree().title, "[backend] 我的清单");
+    await f.done(second);
+    await f.pull();
+    await setImmediate();
+    assert.equal(f.tree().title, "[backend] 我的清单");
+    assert.equal(f.setTitle.mock.callCount(), 2);
+  });
+}
+
+for (const failure of ["throws", "times out"]) {
+  test("the next claim retries when the worktree title recheck " + failure, async t => {
+    const f = await worktreeFixture(t);
+    const first = await f.start("one", undefined, ["last"]);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ref = f.paseo.workspaces.ref;
+    f.paseo.workspaces.ref = id => {
+      const handle = ref(id);
+      const setMetadata = handle.setMetadata;
+      handle.setMetadata = async patch => {
+        await setMetadata(patch);
+        handle.refresh = async () => {
+          if (failure === "throws") throw new Error("workspace unavailable");
+          return new Promise<never>(() => {});
+        };
+      };
+      return handle;
+    };
+    const second = await f.handoff(first);
+    f.paseo.workspaces.ref = ref;
+    t.mock.timers.tick(2_001);
+    await setImmediate();
+    assert.equal(f.setMetadata.mock.callCount(), 2);
+    assert.equal(f.setTitle.mock.callCount(), 1);
+    assert.equal(f.tree().title, "[backend] Review one");
+    await f.done(second);
+    await f.pull();
+    await setImmediate();
+    assert.equal(f.tree().title, "[backend] Review last");
+  });
+}
+
+test("clearing a worktree title lets the next claim name it again", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start("one");
+  f.tree().title = "";
+  await f.handoff(first);
+  assert.equal(f.tree().title, "[backend] Review next");
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review next"]);
+});
+
+test("a failed worktree title record prevents the title write and allows a later claim", async t => {
+  const f = await worktreeFixture(t);
+  f.setMetadata.mock.mockImplementationOnce(async () => { throw new Error("metadata unavailable"); });
+  const first = await f.start();
+  assert.equal(f.setTitle.mock.callCount(), 0);
+  assert.equal(f.tree().title, null);
+  await f.handoff(first);
+  assert.equal(f.tree().title, "[backend] Review next");
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review next"]);
+});
+
+test("a failed worktree rename leaves the previous title eligible for the following claim", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start("one", undefined, ["last"]);
+  f.setTitle.mock.mockImplementationOnce(async () => { throw new Error("title unavailable"); });
+  const second = await f.handoff(first);
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review one", "[backend] Review next"]);
+  assert.equal(f.tree().title, "[backend] Review one");
+  await f.done(second);
+  await f.pull();
+  await setImmediate();
+  assert.equal(f.tree().title, "[backend] Review last");
+  assert.deepEqual(f.tree().metadata[titleKey], ["[backend] Review one", "[backend] Review last"]);
+});
+
+for (const stalled of ["setTitle", "setMetadata"]) {
+  test("a timed out " + stalled + " holds the worktree queue while claims and session titles advance", async t => {
+    const f = await worktreeFixture(t);
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    if (stalled === "setMetadata") {
+      f.setMetadata.mock.mockImplementationOnce(async (_, patch) => {
+        await pending;
+        Object.assign(f.tree().metadata, patch);
+      });
+    } else {
+      f.setTitle.mock.mockImplementationOnce(async (_, title) => {
+        await pending;
+        f.tree().title = title;
+        return { title };
+      });
+    }
+    const first = await f.start("one", undefined, ["last"]);
+    t.mock.timers.tick(2_001);
+    await setImmediate();
+    const second = await f.handoff(first);
+    await f.done(second);
+    const last = await f.pull();
+    await setImmediate();
+    assert.equal(last.taskId, "last");
+    assert.deepEqual(f.sessions, ["[backend] Review next", "[backend] Review last"]);
+    assert.equal(f.setTitle.mock.callCount(), stalled === "setTitle" ? 1 : 0);
+    assert.equal(f.setMetadata.mock.callCount(), 1);
+    const ref = t.mock.method(f.paseo.workspaces, "ref");
+    release();
+    await setImmediate();
+    assert.equal(ref.mock.calls.filter(call => call.arguments[0] === "tree").length, 1);
+    assert.equal(f.setMetadata.mock.callCount(), 2);
+    assert.equal(f.setTitle.mock.callCount(), stalled === "setTitle" ? 2 : 1);
+    assert.equal(f.tree().title, "[backend] Review last");
+  });
+}
+
+test("the main checkout stays untouched even with receipt metadata", async t => {
+  const f = await worktreeFixture(t);
+  const first = await f.start();
+  f.tree().workspaceKind = "directory";
+  f.tree().title = null;
+  f.setTitle.mock.resetCalls();
+  f.runtime["syncWorkerTitle"](f.paseo, scope.serverId, f.root.id, first);
+  await setImmediate();
+  assert.equal(f.setTitle.mock.callCount(), 0);
+});
+
+test("the Root workspace stays untouched even if it is a Swarm worktree", async t => {
+  const f = await fixture(t, 16, async () => {});
+  Object.assign(f.workspaces.get(scope.workspaceId)!, {
+    workspaceKind: "worktree", metadata: { [SWARM_WORKSPACE_RECEIPT_KEY]: "receipt" },
+  });
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("one")] });
+  await f.pull();
+  await setImmediate();
+  assert.equal(f.setTitle.mock.callCount(), 0);
+});
+
+for (const failure of ["throws", "never settles"]) {
+  test("claim and session rename proceed when worktree setTitle " + failure, async t => {
+    const f = await worktreeFixture(t);
+    f.setTitle.mock.mockImplementation((_, title) => {
+      if (failure === "throws") throw new Error("host unavailable");
+      return new Promise<{ title: string }>(resolve => { t.after(() => resolve({ title })); });
+    });
+    const first = await f.start();
+    await f.handoff(first);
+    assert.deepEqual(f.sessions, ["[backend] Review next"]);
+    assert.ok(f.setTitle.mock.callCount() > 0);
+  });
 }
 
 test("done+next renames after commit once, even when the title writer throws and the request is replayed", async t => {

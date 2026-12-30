@@ -179,7 +179,9 @@ test("a text-only MCP host can dispatch, subscribe, retry and complete a worktre
   assert.equal(first.authoritativeCapacity.totalReserved, 1);
   const [spec] = first.dispatches;
   assert.equal(spec.kind, "worktree");
-  assert.deepEqual(spec.createWorkspaceParams, { isolation: "worktree", branchName: "swarm/api", baseBranch: "refs/heads/main" });
+  assert.deepEqual(spec.createWorkspaceParams, {
+    isolation: "worktree", branchName: "swarm/api", baseBranch: "refs/heads/main", title: spec.createAgentParams.title,
+  });
   assert.partialDeepStrictEqual(await failure(planTool, plan), {
     code: "CAPACITY_EXCEEDED", authoritativeCapacity: first.authoritativeCapacity,
   });
@@ -1302,7 +1304,9 @@ test("Commander plans a worktree Lead, Lead delegates, Helper reports, Commander
   });
   const [spec] = first.dispatches;
   assert.equal(spec.kind, "worktree");
-  assert.deepEqual(spec.createWorkspaceParams, { isolation: "worktree", branchName: "swarm/backend", baseBranch: "refs/heads/main" });
+  assert.deepEqual(spec.createWorkspaceParams, {
+    isolation: "worktree", branchName: "swarm/backend", baseBranch: "refs/heads/main", title: spec.createAgentParams.title,
+  });
   assert.equal(spec.createAgentParams.labels[SWARM_LABEL_KEYS.lead], "true");
   const lead = await createAgent(commander, spec, "developer");
   const claim = { action: "claim", operationId: "claim", taskId: "lead", expectedVersion: 1 };

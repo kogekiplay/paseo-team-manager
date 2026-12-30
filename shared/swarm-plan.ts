@@ -1001,9 +1001,10 @@ function automaticBranchName(taskId: string, dispatchId: string) {
   return branch.slice(0, MAX_BRANCH_CHARS - tail.length) + tail;
 }
 
-function workspaceParams(task: ExpandedSwarmTask, dispatchId: string) {
+function workspaceParams(task: ExpandedSwarmTask, dispatchId: string, title: string) {
   return {
     isolation: "worktree" as const,
+    title,
     branchName: task.branchName ?? automaticBranchName(task.taskId, dispatchId),
     ...(task.baseRef && { baseBranch: baseBranch(task.baseRef) }),
   };
@@ -1087,7 +1088,8 @@ export function buildSwarmNativeDispatchSpec(input: SwarmNativeDispatchInput) {
   // Bind the returned workspaceId and rebuild before issuing create_agent.
   if (task.isolation === "worktree" && !workspaceId) {
     return {
-      ...target, kind: "worktree" as const, createWorkspaceParams: workspaceParams(task, identity.dispatchId),
+      ...target, kind: "worktree" as const,
+      createWorkspaceParams: workspaceParams(task, identity.dispatchId, createAgentParams.title),
       createAgentParams,
     };
   }

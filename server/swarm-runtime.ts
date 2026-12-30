@@ -73,7 +73,7 @@ import { hasUnsettledParentAlerts, hasUnsettledSwarmDispatch, swarmPrivateFields
 import {
   buildSwarmDispatchJob, consumeSwarmCreate, matchesSwarmDispatchGeneration, swarmDispatchGenerations, swarmOpenReceipt,
   SwarmDispatchCoordinator, stageSwarmDispatch, stageSwarmDispatchAlert, swarmDispatchRecoveryDeadline,
-  swarmDispatchResult, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchGenerations,
+  setSwarmWorktreeTitle, swarmDispatchResult, SWARM_LAUNCH_DIGEST_KEY, type SwarmDispatchGenerations,
 } from "./swarm-dispatch.ts";
 import { withSwarmReceiptProbe, swarmDispatchDeadline, currentSwarmDispatch } from "./swarm-dispatch-recovery.ts";
 import { evaluateSwarmLaunchPolicy, verifySpawnedAgentAgainstPolicy,
@@ -377,6 +377,13 @@ export function safeSessionTitle(raw?: string | null) {
 
 function rootKey(serverId: string, rootCommanderId: string) {
   return JSON.stringify([serverId, rootCommanderId]);
+}
+
+function workerBranchName(taskId: string, roleId: string, workerId: string) {
+  // The host truncates directory names at 50 characters. Reserve "swarm-" and the worker suffix.
+  const slug = (id: string) => id.toLowerCase().replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-/, "").slice(0, 35).replace(/-$/, "");
+  return "swarm-" + (slug(taskId) || slug(roleId)) + "-" + workerId.slice(0, 8);
 }
 
 function briefFields(input: SwarmBoardInput | SwarmPlanToolInput): SwarmBriefFields | undefined {
@@ -4903,6 +4910,7 @@ export class SwarmRuntimeService {
       member: candidate.member, configured: candidate.configured, configGeneration: root.configGeneration,
       legacyDefaultGeneration: root.legacyDefaultGeneration, stableGeneration: root.stableGeneration,
       presetId: team.presetId, projectId: workspace.projectId, callerCwd, workspaceDirectory: workspace.workspaceDirectory,
+      rootWorkspaceId: root.view.workspaceId,
       getAgentCapabilities: (id: string) => this.options.getAgentCapabilities?.(id),
       getDesktopProtectedAgentIds: () => this.options.getDesktopProtectedAgentIds?.() ?? new Set<string>(),
     };
@@ -5079,18 +5087,23 @@ export class SwarmRuntimeService {
   }
 
   private syncWorkerTitle(paseo: HostPaseoApi, serverId: string, rootId: string, claim: SwarmClaim) {
-    const rename = this.options.renameWorkerTitle;
-    if (!rename) return;
-    const { agentId } = claim;
-    // Serialize host writes per session, and skip claims superseded while a previous rename was running.
-    void queueCommanderWrite(agentId, async () => {
+    const { agentId, workspaceId } = claim;
+    const getTargetTitle = () => {
       if (this.disposed || this.isClosed(serverId, agentId)) return;
       const state = this.store.getState(serverId, rootId);
       if (!state?.board.claims?.some(row =>
         row.claimId === claim.claimId && row.agentId === agentId && isActiveSwarmClaim(row))) return;
       const task = state.board.tasks.find(row => row.taskId === claim.taskId && row.attempt === claim.taskAttempt);
-      if (!task) return;
-      const title = formatSwarmWorkerTitle(state, claim, task.title);
+      if (task) return formatSwarmWorkerTitle(state, claim, task.title);
+    };
+    // Serialize worktree writes independently so a stalled host cannot delay session renames.
+    const rootWorkspaceId = this.views.get(rootKey(serverId, rootId))?.workspaceId;
+    void setSwarmWorktreeTitle(paseo, serverId, rootWorkspaceId, workspaceId, getTargetTitle, this.signal).catch(() => {});
+    const rename = this.options.renameWorkerTitle;
+    if (!rename) return;
+    void queueCommanderWrite(agentId, async () => {
+      const title = getTargetTitle();
+      if (!title) return;
       const previousTitle = this.cachedAgentTitle(serverId, agentId) ?? null;
       if (title !== previousTitle) await rename(paseo, serverId, agentId, title, previousTitle);
     }).catch(() => {});
@@ -5218,7 +5231,7 @@ export class SwarmRuntimeService {
             board, state: stage, expectedPoolVersion: stage.workerPool.poolVersion, workerEpoch: 1,
             provider: member.member.provider, model: member.member.model, presetId: view.context.team.presetId,
             callerWorkspaceId, nowMs,
-            ...(worktree && { branchName: task.branchName ?? "swarm-" + workerId,
+            ...(worktree && { branchName: task.branchName ?? workerBranchName(task.taskId, roleId, workerId),
               baseBranch: task.baseRef ?? undefined, targetWorkspaceId: task.workspaceId }),
             lease: { serverId, rootCommanderId, runId, generation, roleId, workerId, agentId: null,
               parentAgentId: rootId, leaseId: randomUUID(), status: "active", createdAtMs: nowMs,

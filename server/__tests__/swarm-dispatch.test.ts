@@ -9,7 +9,7 @@ import { claimSwarmTask, registerSwarmTasks, updateSwarmTask, type SwarmTaskInpu
 import { computeSwarmAuthoritativeCapacity, type SwarmReservation } from "../../shared/swarm-capacity.ts";
 import { buildSwarmModeTogglePatch, computeSwarmGeneration, resolveSwarmModeState, SwarmModeSettingsSchema } from "../../shared/swarm-mode.ts";
 import type { SwarmDispatchJob } from "../../shared/swarm-runtime-state.ts";
-import { DEFAULT_TEAM_SETTINGS } from "../../shared/settings.ts";
+import { DEFAULT_TEAM_SETTINGS, PLUGIN_ID } from "../../shared/settings.ts";
 import { SWARM_LABEL_KEYS, SWARM_METADATA_KEYS } from "../../shared/swarm-scope.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
@@ -79,9 +79,12 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
   const sends: { text: string; id: string; options: { messageId: string; sourceAgentId: string; activeTurnBehavior: string } }[] = [];
   const queues = new Map<string, string[]>();
   const probes: string[] = [];
-  const worktreeRequests: { idempotencyKey: string; source: { branchName: string } }[] = [];
+  const worktreeRequests: { idempotencyKey: string; source: { branchName: string }; metadata: Record<string, unknown> }[] = [];
+  const titles: { id: string; title: string }[] = [];
+  const titleRecords: Record<string, unknown>[] = [];
   const faults = {
     beforeWorkspaceCreate: async () => {},
+    beforeSetTitle: async () => {},
     beforeCreate: async (_input: Create) => {},
     afterCreate: async (_input: Create, _agent: Record<string, unknown>) => {},
     send: async (id: string, messageId: string) => { queues.set(id, [messageId]); },
@@ -118,6 +121,16 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
   function workspace(id: string) {
     return {
       id, async refresh() { checkLock("workspace.refresh"); return workspaces.get(id); },
+      async setMetadata(patch: Record<string, unknown>) {
+        checkLock("workspace.setMetadata");
+        titleRecords.push(patch);
+      },
+      async setTitle(title: string) {
+        checkLock("workspace.setTitle");
+        titles.push({ id, title });
+        await faults.beforeSetTitle();
+        return { title };
+      },
       agents: { async create(input: Create) {
         checkLock("agents.create");
         requests.push(input);
@@ -165,6 +178,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
         await faults.beforeWorkspaceCreate();
         if (faults.workspaceError) throw Object.assign(new Error("rejected"), { code: faults.workspaceError });
         tree("created", faults.returnBranch || input.source.branchName);
+        Object.assign(workspaces.get("created")!, { metadata: input.metadata });
         return workspace("created");
       },
     },
@@ -223,7 +237,7 @@ async function fixture(t: TestContext, callerMode: "plan" | "default" | "full-ac
     return { service, load };
   }
   return { path, main, state, store, directory, agents, faults, tree, context, stage, claims, coordinator, deps, restart, workspaces, codex,
-    sends, requests, queues, probes, worktreeRequests };
+    sends, requests, queues, probes, worktreeRequests, titles, titleRecords };
 }
 
 for (const [label, original, prior, flags, expected] of [
@@ -585,6 +599,19 @@ test("concurrent siblings retain their versioned claims across separate worktree
   const jobs = await stage(ids.map(id => ({ existingWorkspaceId: id, isolation: "worktree", branchName: id })));
   const results = await coordinator.dispatchAll(jobs);
   assert.deepEqual(results.map(result => result.errorCode ?? result.state), ids.map(() => "queued"));
+});
+
+test("ticket dispatch titles the provisioned worktree once without waiting or changing the create request", async t => {
+  const f = await fixture(t);
+  f.faults.beforeSetTitle = () => new Promise<void>(resolve => { t.after(() => resolve()); });
+  execFileSync("git", ["init", "-q", "-b", "main", f.main]);
+  const [job] = await f.stage([{ isolation: "worktree", branchName: "topic" }]);
+  const result = await f.coordinator.dispatch(job);
+  assert.equal(result.state, "queued", JSON.stringify(result));
+  assert.equal(Object.hasOwn(f.worktreeRequests[0], "title"), false);
+  assert.equal(f.requests[0].title, "[backend] Implement");
+  assert.deepEqual(f.titleRecords, [{ [PLUGIN_ID + ".swarm-workspace-title"]: [f.requests[0].title] }]);
+  assert.deepEqual(f.titles, [{ id: "created", title: f.requests[0].title }]);
 });
 
 test("pre-existing and newly provisioned trees use the exact checkout, retaining created trees on explicit rejection", async t => {
