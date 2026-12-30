@@ -1904,7 +1904,7 @@ test("TURN_FAILED reaches the host queue and drop_task withdraws the exact messa
   assert.deepEqual(f.withdrawals, [queued.id]);
 });
 
-for (const trigger of ["drop_task", "read", "worker-close", "root-close"]) {
+for (const trigger of ["drop_task", "read", "worker-close", "root-archive", "root-delete"]) {
   test("cold restart recovers a queued TURN_FAILED and withdraws it once on " +
     (trigger === "read" ? "its event after read" : trigger), async t => {
     const f = await fixture(t);
@@ -1935,9 +1935,15 @@ for (const trigger of ["drop_task", "read", "worker-close", "root-close"]) {
       const page = success(await f.board({ action: "events", afterSeq: alert.throughSeq - 1 }));
       assert.ok("events" in page && page.events.some(event => event.seq === alert.throughSeq && event.summary === "TURN_FAILED"));
     } else {
-      const closing = trigger === "root-close" ? f.root : agent;
+      const closing = trigger === "worker-close" ? agent : f.root;
       closing.status = "closed";
-      await f.runtime.onAgentEnded(f.paseo, closing);
+      if (closing === f.root) {
+        await f.runtime.onAgentEnded(f.paseo, closing);
+        assert.ok(f.queue.has(queued.id));
+        assert.deepEqual(f.withdrawals, []);
+        if (trigger === "root-delete") f.rows.delete(f.root.id);
+      }
+      await f.runtime.onAgentEnded(f.paseo, closing, trigger === "root-archive");
     }
     const restored = f.runtime["bells"].get(scope.serverId);
     assert.ok(restored && restored !== original);

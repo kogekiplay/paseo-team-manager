@@ -1653,6 +1653,8 @@ export function SwarmDashboardPanel({
           // confirm and cancel so `brief` and `run_status_changed` events arrive
           // and empty-run cancellations immediately transition board status.
           void opController?.syncIncremental();
+        } else if (result.error === "COMMANDER_WAKE_FAILED") {
+          toast.error(t("pool.error.COMMANDER_WAKE_FAILED"));
         } else {
           const errText = result.error ?? "unknown error";
           const isConflict = /version|conflict|stale|mismatch/i.test(errText);

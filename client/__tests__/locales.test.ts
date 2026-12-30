@@ -2736,6 +2736,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     // Failure copy is keyed by server code. A misspelled code would never be displayed.
     const failureCodes = new Set<string>([
       ...SwarmBoardErrorCodeSchema.options,
+      "COMMANDER_WAKE_FAILED",
       "INVALID_REQUEST",
       "unknown",
     ]);
@@ -2749,6 +2750,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
 
     const v022Keys: ReadonlyArray<readonly [string, string, string]> = [
+      ["pool.error.COMMANDER_WAKE_FAILED", "The commander session is asleep and couldn't be woken up. Open the session, send a message, then try again.", "指挥会话已休眠，没能唤醒。请打开会话发一条消息，再重试。"],
       // Overview: task pool, claim readiness, approvals and collaborative progress
       ["overview.taskPoolTitle", "Task Pool", "任务池"],
       ["pool.pendingReason.ready", "Ready to claim", "可领取"],

@@ -649,6 +649,7 @@
       "CLAIM_NOT_FOUND": "This claim has already ended.",
       "TASK_LIMIT_EXCEEDED": "The board has reached its task limit.",
       "UNAUTHORIZED": "You don't have permission to do this.",
+      "COMMANDER_WAKE_FAILED": "The commander session is asleep and couldn't be woken up. Open the session, send a message, then try again.",
       "INVALID_TRANSITION": "The task's current state doesn't allow this.",
       "INVALID_REQUEST": "Some details are missing or invalid.",
       "UNMET_DEPENDENCY": "Its dependencies or contract review aren't finished.",

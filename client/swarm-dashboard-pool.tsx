@@ -140,6 +140,7 @@ export function describePoolWriteResult(
       return { kind: "proposed", text: t("pool.result.proposed") };
     case "rejected": {
       const { code, message } = result.receipt;
+      if (code === "COMMANDER_WAKE_FAILED") return { kind: "failed", text: t("pool.error.COMMANDER_WAKE_FAILED") };
       if (code === "ROLE_REMOVED") return { kind: "rejected", text: t("pool.approval.roleRemoved") };
       if (code === "UNRESOLVED_MODEL") return { kind: "rejected", text: t("pool.approval.missingModel") };
       const reason = code ? describeSwarmPoolError(code, t) : message;
@@ -454,6 +455,7 @@ interface PoolFormPartProps {
 }
 
 interface PoolButtonProps extends PoolFormPartProps {
+  readonly busy?: boolean;
   readonly testID: string;
   readonly label: string;
   readonly icon?: string;
@@ -465,6 +467,7 @@ interface PoolButtonProps extends PoolFormPartProps {
 }
 
 function PoolButton({
+  busy,
   testID,
   label,
   icon,
@@ -487,7 +490,7 @@ function PoolButton({
     <Pressable
       testID={testID}
       accessibilityRole="button"
-      accessibilityState={{ disabled, expanded }}
+      accessibilityState={{ disabled, expanded, busy }}
       disabled={disabled}
       onPress={onPress}
       style={[
@@ -1052,6 +1055,7 @@ const PoolApprovals = memo(function PoolApprovals({
         <View style={styles.actions}>
           <PoolButton
             testID={`swarm-pool-approve-${taskId}`}
+            busy={isDeciding}
             tone="primary"
             icon="Check"
             label={
@@ -1094,6 +1098,7 @@ const PoolApprovals = memo(function PoolApprovals({
         <View style={styles.actions}>
           <PoolButton
             testID={`swarm-pool-reject-confirm-${taskId}`}
+            busy={isDeciding}
             tone="danger"
             label={
               isDeciding

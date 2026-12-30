@@ -29,6 +29,7 @@ export { swarmMemberDeliveryKey };
 
 export interface SwarmDoorbellAgentState {
   status: string;
+  sleepingCommander?: boolean;
   id?: string;
   archived?: boolean;
   archivedAt?: string | null;
@@ -56,6 +57,8 @@ export function isSwarmAgentBusy(state: SwarmDoorbellAgentState): boolean {
 
 export interface SwarmDoorbellRoot extends SwarmRoutingContext, SwarmRuntimePrivateState {
   journal?: SwarmJournal;
+  resumingOwners?: ReadonlySet<string>;
+  isLiveOwner?: (agentId: string) => boolean;
   swarmActive: boolean;
   peerWakeEnabled: boolean;
   isModelMissing?: (roleId: string, dispatchId: string) => boolean;
@@ -283,11 +286,16 @@ function* persistedQueuedMessages(root: SwarmDoorbellRoot): Generator<QueuedMess
   }
 }
 
+function residentExit(alert: SwarmParentAlertRecord) {
+  return !!alert.claimId && (alert.kind === "agent_exited_unsubmitted" || alert.kind === "lead_exited_with_children");
+}
+
 function staleQueuedMessage(root: SwarmDoorbellRoot, message: QueuedMessage, alert?: SwarmParentAlertRecord) {
   const { board } = root;
   const parts = JSON.parse(message.deliveryKey);
   const offset = parts.length === 4 ? 1 : 0;
   if (parts[offset] !== board.runId || parts[offset + 1] !== board.generation) return true;
+  if (alert && residentExit(alert)) return !currentParentAlert(root, alert);
   if (!message.carriesOverflow && (root.deliveryState?.[message.deliveryKey]?.lastReadSeq ?? 0) >=
       (alert?.throughSeq ?? message.throughSeq)) return true;
   const event = root.journal?.events.find(event => event.seq === message.throughSeq);
@@ -711,6 +719,7 @@ function currentParentAlert(root: SwarmDoorbellRoot, alert: SwarmParentAlertReco
     return other.claimId === claim.claimId || other.boundAgentId === claim.agentId;
   });
   if (superseded) return false;
+  if (residentExit(alert) && root.isLiveOwner?.(alert.sourceAgentId)) return false;
   if (alert.kind === "lead_exited_with_children") {
     return board.tasks.some(child => child.parentTaskId === task.taskId && !child.dropped && !child.awaitingRedispatch &&
       child.status !== "done" && child.status !== "failed");
@@ -1428,7 +1437,8 @@ export class SwarmDoorbell {
         // cancelRoot stops the live lanes on drain. A frozen parent ID still belongs
         // to the receipt probe unless a close, read or task/claim change invalidates it.
         const probing = root?.board.status === "draining" && pending && hasPendingParentReceipt(alert);
-        const retired = !probing && (this.disposed || message.stale || (root && root.board.status !== "active") ||
+        const keepExit = alert && residentExit(alert) && alert.status === "settled";
+        const retired = !probing && ((this.disposed && !keepExit) || message.stale || (root && root.board.status !== "active") ||
           this.now() - message.enqueuedAtMs >= SWARM_SNAPSHOT_RETENTION_MS);
         if (!retired && !matches?.(message) && (!root || !staleQueuedMessage(root, message, alert))) continue;
         message.stale = true;
@@ -1994,6 +2004,24 @@ export class SwarmDoorbell {
       peerWake(member ?? { agentId }, batch, failure ? "failed" : "queued", summary), true);
   }
 
+  private stopLanes(rootId: string, matches?: (key?: string) => boolean) {
+    for (const [id, lane] of this.lanes) {
+      if (lane.rootId !== rootId || (matches && !matches(lane.key))) continue;
+      lane.canceled = true;
+      this.clear(lane);
+      this.lanes.delete(id);
+    }
+  }
+
+  suspendRoot(rootId: string) {
+    // Timers depend on the live directory. The queue and its durable receipts
+    // belong to the run and are reconciled when the commander returns.
+    this.stopLanes(rootId);
+    for (const message of this.queued.values()) {
+      if (message.rootId === rootId && !message.stale) this.forgetQueued(message);
+    }
+  }
+
   cancelRoot(rootId: string, runId?: string, generation?: number) {
     const matches = (key?: string) => {
       if (!runId || !key) return true;
@@ -2001,12 +2029,7 @@ export class SwarmDoorbell {
       const offset = parts.length === 4 ? 1 : 0;
       return parts[offset] === runId && parts[offset + 1] === generation;
     };
-    for (const [id, lane] of this.lanes) {
-      if (lane.rootId !== rootId || !matches(lane.key)) continue;
-      lane.canceled = true;
-      this.clear(lane);
-      this.lanes.delete(id);
-    }
+    this.stopLanes(rootId, matches);
     for (const [id, turn] of this.active) {
       if (turn.rootId === rootId && matches(turn.deliveryKey)) this.active.delete(id);
     }
@@ -2072,7 +2095,8 @@ export class SwarmDoorbell {
       const host = await this.deps.inspectAgentState(agentId);
       if (!host) return missing;
       if (host.id !== undefined && host.id !== agentId) return "ambiguous";
-      if (host.archived || host.archivedAt || host.background || closed.has(host.status)) return "permanent";
+      if (host.archived || host.archivedAt || host.background ||
+          (closed.has(host.status) && !host.sleepingCommander)) return "permanent";
       if (typeof host.queue?.held !== "boolean" || !Array.isArray(host.queue.items)) return "ambiguous";
       return host;
     } catch (error) {
@@ -2175,7 +2199,8 @@ export class SwarmDoorbell {
         root = await this.deps.readRootState(rootId);
       }
       const target = targetFor(root, agentId, options.deliveryKey);
-      const pending = root?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item));
+      const pending = root?.parentAlerts?.filter(item => item.recipientId === agentId && pendingParentAlert(item) &&
+        !(residentExit(item) && root?.resumingOwners?.has(item.sourceAgentId)));
       const alert = pending?.find(item => item.status === "queued" || receipts?.has(item.messageId)) ??
         pending?.find(item => root && !peerGateClosed(root, item)) ?? pending?.[0];
       if (!this.disposed && !lane.canceled && root?.swarmActive && root.board.status === "active" && alert) {

@@ -142,6 +142,7 @@ const recovery: Record<string, Recovery> = {
   WRITE_FAILED: ["read", "写入结果待确认，请 read 核实是否已提交，重放时保留原 operationId。"],
   ABORTED: ["read", "操作已中止，请先 read 核实提交结果。"],
   HOST_UNAVAILABLE: ["same", "宿主暂时不可用，请稍后原样重试，operationId 不变。"],
+  COMMANDER_WAKE_FAILED: ["same", "指挥会话已休眠，没能唤醒。请打开会话发一条消息，再重试。"],
 } satisfies Record<SwarmRuntimeFailure["code"] | DispatchFailureCode, Recovery>;
 
 function failure(result: SwarmFailure & Pick<SwarmRuntimeFailure, "latestTask">) {

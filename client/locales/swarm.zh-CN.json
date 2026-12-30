@@ -649,6 +649,7 @@
       "CLAIM_NOT_FOUND": "该认领已结束。",
       "TASK_LIMIT_EXCEEDED": "任务数已达上限。",
       "UNAUTHORIZED": "没有权限执行此操作。",
+      "COMMANDER_WAKE_FAILED": "指挥会话已休眠，没能唤醒。请打开会话发一条消息，再重试。",
       "INVALID_TRANSITION": "任务当前状态不支持此操作。",
       "INVALID_REQUEST": "信息不完整或有误。",
       "UNMET_DEPENDENCY": "前置任务或契约复核尚未完成。",

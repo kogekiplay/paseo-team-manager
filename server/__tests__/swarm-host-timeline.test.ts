@@ -16,10 +16,14 @@ async function history(t: TestContext) {
 test("a provider echo folds into the projected SDK delivery and remains visible after its first sequence", async t => {
   const host = await swarmHost(t, { timers: t.mock.timers });
   await host.start();
-  await host.before(host.root, "turn");
-  await host.after(host.root, "turn", "completed", 0, {
+  await host.before(host.root, "turn", {
     id: "message", text: "Example", sourceAgentId: "sender", sourceAgentServerId: "local",
   });
+  const pending = await host.timeline.refetch({ direction: "tail", limit: 1 });
+  assert.equal(pending.entries.at(-1)?.turnId, "turn");
+  assert.ok(pending.agent && "lastSettledTurnId" in pending.agent);
+  assert.equal(pending.agent.lastSettledTurnId, null);
+  await host.after(host.root, "turn", "completed", 0);
   const page = await host.timeline.refetch({
     requestId: "request", direction: "after", cursor: { epoch: sample.epoch, seq: 0 }, limit: 1, projection: "canonical",
   });

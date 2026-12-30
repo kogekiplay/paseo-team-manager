@@ -595,6 +595,7 @@ const SwarmBriefBanner = memo(function SwarmBriefBanner({
         <Pressable
           accessibilityRole="button"
           disabled={busy}
+          accessibilityState={{ disabled: busy, busy: busyAction === "confirm" }}
           onPress={() => onDecide("confirm")}
           style={[
             styles.btn,
@@ -613,6 +614,7 @@ const SwarmBriefBanner = memo(function SwarmBriefBanner({
         <Pressable
           accessibilityRole="button"
           disabled={busy}
+          accessibilityState={{ disabled: busy, busy: busyAction === "cancel" }}
           onPress={() => onDecide("cancel")}
           style={[styles.btn, busy ? styles.btnDisabled : null]}
         >
