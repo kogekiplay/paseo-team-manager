@@ -1238,6 +1238,14 @@ test("cold board reads wake an idle matching slot once per snapshot and authoriz
   assert.equal(f.state().board.claims?.[0]?.slotId, "slot-1");
 });
 
+test("a resident keeps its assignment eligibility when its model becomes a catalog alias", async t => {
+  const f = await fixture(t);
+  await f.plan({ operationId: "start", pool: pool(1), tasks: [task("review")] });
+  Object.assign(f.catalog.models[0], { id: "renamed", aliases: ["main"] });
+  assert.equal((await f.pull()).taskId, "review");
+  assert.equal(f.rows.size, 2);
+});
+
 test("a changed resident model or preset requires verification and a retry can claim after restoration", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "start", pool: pool(1), tasks: [task("review")] });
@@ -2506,6 +2514,27 @@ test("manager scaling refreshes the generation atomically with a fresh resize un
     ...scale, operationId: "shrink", pool: pool(0), expectedVersion: f.state().workerPool!.poolVersion,
   })).mode, "applied");
   assert.equal(f.state().configGeneration, approved);
+});
+
+test("pending approval accepts a former catalog ID now published as an alias and dispatches the canonical ID", async t => {
+  const f = await fixture(t);
+  const backend = f.settings.presets[0].members.find(member => member.roleId === roleId)!;
+  backend.model = "legacy";
+  f.catalog.models[0].id = backend.model;
+  const controls = t.mock.method(f.paseo.providers, "listControls", async () => { throw new Error("unavailable"); });
+  await f.plan({ operationId: "legacy", tasks: [task("a")], pool: pool(1) });
+  const job = f.state().workerDispatchJobs![0];
+  assert.equal(job.phase, "awaiting_authorization");
+  assert.equal(job.model, "legacy");
+  controls.mock.restore();
+  Object.assign(f.catalog.models[0], { id: "main", aliases: ["legacy"] });
+  const decision = { ...scope, decision: "approve_authorization" as const, authorizationId: job.workerId,
+    operationId: "approve", expectedVersion: f.state().workerPool!.poolVersion };
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).mode, "applied");
+  assert.partialDeepStrictEqual(f.state().workerDispatchJobs![0], { phase: "queued", model: "main" });
+  assert.equal(f.worker().model, "main");
+  assert.equal((await f.runtime.decideSwarmPool(f.paseo, f.root, decision)).replayed, true);
+  assert.equal(f.rows.size, 2);
 });
 
 test("restart recovers a staged sibling without creating the worker waiting for approval", async t => {

@@ -3,7 +3,7 @@ import { isValidSwarmTicket, SWARM_TICKET_LABEL_KEY } from "../shared/swarm-plan
 import { isDeepStrictEqual } from "node:util";
 import { resolveDesktopQaSettings } from "../shared/desktop-qa-settings.ts";
 import type { AgentToolDefinition, PluginHookRequests } from "@getpaseo/plugin/server";
-import { resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
+import { resolveMemberModelId, resolvePresetMembers, resolveTeamMember } from "../shared/catalog-defaults.ts";
 import type { HostPaseoApi } from "./paseo-types.ts";
 import type { ProviderCatalogReadResult } from "./provider-catalog-cache.ts";
 import type { ProviderCatalogEntry, SessionCapabilitiesSummary } from "../shared/contracts.ts";
@@ -246,7 +246,8 @@ export function applyAgentCreateBefore(
   const provider = config.provider.trim().toLowerCase();
   const providerPool = resolved.resolvedPool.filter((spec) => spec.provider.trim().toLowerCase() === provider);
   const model = config.model?.trim();
-  const candidate = model ? providerPool.find((spec) => spec.model === model) : providerPool[0];
+  const modelId = model && resolveMemberModelId(resolved, provider, model);
+  const candidate = modelId ? providerPool.find((spec) => spec.model === modelId) : providerPool[0];
   if (!candidate) return;
 
   const { member, preset } = match;
@@ -258,7 +259,7 @@ export function applyAgentCreateBefore(
     ...request,
     config: {
       ...config,
-      ...(!model && candidate.model ? { model: candidate.model } : {}),
+      ...(model !== candidate.model && candidate.model ? { model: candidate.model } : {}),
       ...(config.modeId === undefined && candidate.modeId ? { modeId: candidate.modeId } : {}),
       ...(config.thinkingOptionId === undefined && candidate.thinkingOptionId ? { thinkingOptionId: candidate.thinkingOptionId } : {}),
       ...(missingFeatures.length ? { providerOptions: { ...providerOptions, ...Object.fromEntries(missingFeatures) } } : {}),

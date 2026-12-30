@@ -4142,6 +4142,7 @@ export function buildCatalogPreviewContextKey(
           model.isSelectable !== false,
           model.isDefault === true,
           model.defaultThinkingOptionId ?? null,
+          model.aliases ?? [],
         ]),
     ]);
   return JSON.stringify([

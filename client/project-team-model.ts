@@ -1,4 +1,5 @@
 import {
+  findSelectableModel,
   hasConcreteProviderModel,
   isHighCostModelId,
   resolveTeamMember,
@@ -1050,8 +1051,8 @@ export function isCatalogModelSelectable(
   if (!normalizedProvider || normalizedProvider === AUTO_PROVIDER || !normalizedModel) return false;
   const entry = providers.find((item) => item.provider.toLowerCase() === normalizedProvider);
   if (!entry || !entry.enabled || entry.status !== "ready") return false;
-  const model = entry.models.find((item) => item.id === normalizedModel);
-  if (!model || model.isSelectable === false) return false;
+  const model = findSelectableModel(entry.models, normalizedModel);
+  if (!model) return false;
   return hasConcreteProviderModel({ provider: entry.provider, model: model.id }, true);
 }
 

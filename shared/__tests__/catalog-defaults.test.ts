@@ -60,6 +60,57 @@ const claude = catalogEntry("claude", [
   { id: "claude-haiku", label: "Haiku", thinkingOptions: [thinking("low", true)] },
 ], { modes: [{ id: "default", label: "Default" }, { id: "bypassPermissions", label: "Bypass" }, { id: "plan", label: "Plan" }] });
 
+test("explicit aliases resolve to the canonical model before family fallback and preserve valid options", () => {
+  const alias = "claude-fable-5[1m]";
+  const canonical = { id: "claude-fable-5", aliases: [alias, "claude-sonnet-3"], label: "Fable 5", thinkingOptions: [thinking("high")] };
+  const host = catalogEntry("claude", [
+    { id: alias, label: alias, isSelectable: false, thinkingOptions: [] },
+    { id: "claude-sonnet-4", label: "Sonnet", thinkingOptions: [] },
+    canonical,
+  ]);
+  const [preset] = createDefaultPresets();
+  const slot = { provider: "claude", model: alias, modeId: "plan", thinkingOptionId: "high", features: { fast_mode: true } };
+  const member = TeamMemberSchema.parse({ ...preset.members[0], ...slot, additionalModels: [
+    { ...slot, model: "claude-sonnet-3" }, { ...slot, model: canonical.id },
+  ] });
+  const checked: boolean[] = [];
+  const resolved = resolveTeamMember(member, [host], undefined, undefined, {
+    onModelChecked: (_, available) => checked.push(available),
+  });
+  assert.deepEqual(checked, [true, true, true]);
+  assert.equal(resolved.status, "explicit");
+  assert.equal(resolved.fallbackReason, null);
+  assert.equal(resolved.configured.model, alias);
+  assert.equal(isSwarmMemberDispatchable(resolved), true);
+  assert.deepEqual(resolved.resolvedPool, [{ ...slot, model: canonical.id }]);
+  const secondary = resolveTeamMember({ ...member, model: "claude-sonnet-4", additionalModels: [slot] }, [host]);
+  for (const model of [alias, canonical.id, "claude-sonnet-3"]) {
+    const agent = { agentId: "child", roleId: member.roleId, provider: "CLAUDE", model, thinkingOptionId: "high" };
+    assert.equal(evaluateSubagentSync(agent, resolved, preset.id).syncStatus, "in-sync");
+    assert.equal(evaluateSubagentSync(agent, secondary, preset.id).syncStatus, "in-sync");
+    assert.deepEqual(evaluateSubagentSync({ ...agent, thinkingOptionId: "low" }, secondary, preset.id).updateAgentParams,
+      { agentId: "child", settings: { thinkingOptionId: "high" } });
+  }
+});
+
+test("catalog aliases respect selectable IDs, provider boundaries, ambiguity and legacy catalogs", () => {
+  const [preset] = createDefaultPresets();
+  const member = { ...preset.members[0], provider: "codex", model: "legacy", additionalModels: [] };
+  const exact = { id: member.model, label: "Exact", thinkingOptions: [] };
+  const first = { ...exact, id: "one", aliases: ["legacy"] };
+  const second = { ...first, id: "two" };
+  const resolve = (...models: ProviderCatalogEntry["models"]) =>
+    resolveTeamMember(member, [catalogEntry("codex", models), catalogEntry("other", [first])]);
+  assert.equal(resolve(first, exact).member.model, exact.id);
+  assert.equal(resolve(first).status, "explicit");
+  assert.equal(resolve(exact).status, "explicit");
+  for (const result of [resolve(first, second), resolve({ ...first, isSelectable: false }),
+    resolve({ ...first, aliases: ["Legacy"] }), resolve({ ...exact, id: "other" })]) {
+    assert.equal(result.configuredModelsMissing, true);
+    assert.equal(isSwarmMemberDispatchable(result), false);
+  }
+});
+
 test("sync plans preserve context and include only changed settings for the same provider", () => {
   const preset = createDefaultPresets()[0];
   const configured = {

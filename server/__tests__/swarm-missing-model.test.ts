@@ -35,7 +35,7 @@ async function fixture(t: TestContext, poolEnabled = true) {
   };
   const env = {
     now: Date.now(), models: ["main"], refreshes: 0, sent: [] as string[], busy: false,
-    provider: "codex", empty: false, offline: false, reads: 0,
+    provider: "codex", empty: false, offline: false, reads: 0, aliases: new Map<string, string[]>(),
     messages: new Set<string>(), withdrawals: [] as string[],
     refresh: async () => {}, invalidate: () => {},
   };
@@ -67,7 +67,7 @@ async function fixture(t: TestContext, poolEnabled = true) {
         env.reads++;
         if (env.offline) throw new Error("offline");
         return { generatedAt: String(env.now), entries: env.empty ? [] : [{ provider: env.provider, status: "ready",
-          models: env.models.map(id => ({ id, label: id })) }] };
+          models: env.models.map(id => ({ id, label: id, aliases: env.aliases.get(id) })) }] };
       },
       listControls: async () => ({ controls: [] }),
     },
@@ -112,6 +112,23 @@ for (const pool of [false, true]) {
     assert.ok(!state());
   });
 }
+
+test("a host alias dispatches the canonical model without a missing-model refresh or alert", async t => {
+  const { env, runtime, root, paseo } = await fixture(t);
+  env.aliases.set("main", [model]);
+  const dispatched: string[] = [];
+  t.mock.method(runtime["dispatcher"](paseo, "local"), "dispatchWorkers", async (jobs: readonly SwarmWorkerDispatchJob[]) => {
+    dispatched.push(...jobs.map(job => job.model));
+    return [];
+  });
+  const result = await runtime.planSwarm(paseo, root, {
+    operationId: "aliased", tasks: [task("backend")], pool: [{ roleId: "backend", count: 1 }],
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(dispatched, ["main"]);
+  assert.equal(env.refreshes, 0);
+  assert.deepEqual(env.sent, []);
+});
 
 test("a forced host refresh that publishes a new epoch restores the requested model before dispatch", async t => {
   const { env, plan, state } = await fixture(t);
@@ -368,19 +385,22 @@ for (const empty of ["directory", "model list"]) {
   });
 }
 
-test("a fresh exact match clears a missing ID even while the preset uses a different model", async t => {
-  const { env, settings, plan } = await fixture(t);
-  const { members } = settings.presets[0];
-  assert.partialDeepStrictEqual((await plan("missing")).structuredContent, { code: "UNRESOLVED_MODEL" });
-  members.find(member => member.roleId === "backend")!.model = "main";
-  env.models.push(model);
-  env.invalidate();
-  assert.partialDeepStrictEqual((await plan("other")).structuredContent, { ok: true });
-  members.find(member => member.roleId === "frontend")!.model = model;
-  env.models = [];
-  env.invalidate();
-  assert.partialDeepStrictEqual((await plan("reuse", "frontend")).structuredContent, { ok: true });
-});
+for (const match of ["exact", "alias"]) {
+  test("a fresh " + match + " match clears a missing ID even while the preset uses a different model", async t => {
+    const { env, settings, plan } = await fixture(t);
+    const { members } = settings.presets[0];
+    assert.partialDeepStrictEqual((await plan("missing")).structuredContent, { code: "UNRESOLVED_MODEL" });
+    members.find(member => member.roleId === "backend")!.model = "main";
+    if (match === "alias") env.aliases.set("main", [model]);
+    else env.models.push(model);
+    env.invalidate();
+    assert.partialDeepStrictEqual((await plan("other")).structuredContent, { ok: true });
+    members.find(member => member.roleId === "frontend")!.model = model;
+    env.models = [];
+    env.invalidate();
+    assert.partialDeepStrictEqual((await plan("reuse", "frontend")).structuredContent, { ok: true });
+  });
+}
 
 test("a confirmed miss applies to the configured model only and expires with the runtime", async t => {
   const f = await fixture(t);

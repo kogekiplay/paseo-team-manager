@@ -1,5 +1,7 @@
 import {
+  findSelectableModel,
   pickCatalogDefaultModel,
+  resolveMemberModelId,
   resolvePresetMembers,
   type ResolvedTeamMember,
 } from "../shared/catalog-defaults.ts";
@@ -840,8 +842,9 @@ export function resolveCatalogModelLabel(
   }
   for (const entry of providers) {
     if (entry.provider.trim().toLowerCase() !== providerLower) continue;
+    const canonicalId = findSelectableModel(entry.models, modelTrimmed)?.id ?? modelTrimmed;
     for (const model of entry.models) {
-      if (model.id !== modelTrimmed) continue;
+      if (model.id !== canonicalId) continue;
       const labelTrimmed = (model.label ?? "").trim();
       if (labelTrimmed) return labelTrimmed;
     }
@@ -932,15 +935,26 @@ export function removePoolSlot(
   return [...cloned.slice(0, index), ...cloned.slice(index + 1)];
 }
 
+function catalogPoolKey(
+  providers: readonly ProviderCatalogEntry[],
+  provider: Str,
+  model: Str,
+): Str {
+  const entry = providers.find(item => item.provider.trim().toLowerCase() === provider);
+  const canonicalId = entry && findSelectableModel(entry.models, model)?.id;
+  return `${provider}/${canonicalId ?? model}`;
+}
+
 export function hasDuplicatePoolModel(
   slots: readonly Pick<MemberModelSpec, "provider" | "model">[],
+  providers: readonly ProviderCatalogEntry[] = [],
 ): Bool {
   const seen = new Set<Str>();
   for (const slot of slots) {
     const provider = slot.provider.trim().toLowerCase();
     const model = slot.model.trim();
     if (!provider || !model) continue;
-    const key = `${provider}/${model}`;
+    const key = catalogPoolKey(providers, provider, model);
     if (seen.has(key)) return true;
     seen.add(key);
   }
@@ -957,7 +971,7 @@ export interface ModelPickerItem {
 }
 
 export interface BuildModelPickerItemsInput {
-  readonly selectableModels: readonly Pick<ProviderCatalogModel, "id" | "label">[];
+  readonly selectableModels: readonly Pick<ProviderCatalogModel, "id" | "label" | "aliases">[];
   readonly activeSlotModel: Str;
   readonly activeSlotProvider: Str;
   readonly allSlots: readonly Pick<MemberModelSpec, "provider" | "model">[];
@@ -981,6 +995,7 @@ export function buildModelPickerItems({
   formatUnavailableLabel,
 }: BuildModelPickerItemsInput): ModelPickerItem[] {
   const normalizedProvider = activeSlotProvider.trim().toLowerCase();
+  const selectedId = findSelectableModel(selectableModels, activeSlotModel.trim())?.id ?? activeSlotModel;
   const occupiedByModel = new Map<Str, number>();
 
   if (normalizedProvider) {
@@ -989,8 +1004,10 @@ export function buildModelPickerItems({
       const slotProvider = allSlots[i].provider.trim().toLowerCase();
       const slotModel = allSlots[i].model.trim();
       if (!slotProvider || !slotModel) continue;
-      if (slotProvider === normalizedProvider && !occupiedByModel.has(slotModel)) {
-        occupiedByModel.set(slotModel, i);
+      if (slotProvider !== normalizedProvider) continue;
+      const id = findSelectableModel(selectableModels, slotModel)?.id ?? slotModel;
+      if (!occupiedByModel.has(id)) {
+        occupiedByModel.set(id, i);
       }
     }
   }
@@ -1015,12 +1032,12 @@ export function buildModelPickerItems({
       label,
       secondaryId,
       isUnavailable: false,
-      isSelected: model.id === activeSlotModel,
+      isSelected: model.id === selectedId,
       occupiedBySlotIndex: resolveOccupiedSlotIndex(model.id),
     });
   }
 
-  if (activeSlotModel.trim() && !seenIds.has(activeSlotModel)) {
+  if (activeSlotModel.trim() && !seenIds.has(selectedId)) {
     items.unshift({
       value: activeSlotModel,
       label: formatUnavailableLabel(activeSlotModel),
@@ -1062,7 +1079,7 @@ export function applyModelSelectionToSlot(
   nextModelId: Str,
   selectableModels: readonly ProviderCatalogModel[],
 ): MemberModelSpec {
-  const nextModel = selectableModels.find((item) => item.id === nextModelId);
+  const nextModel = findSelectableModel(selectableModels, nextModelId);
   const validThinking =
     Boolean(slot.thinkingOptionId) &&
     Boolean(
@@ -1072,7 +1089,7 @@ export function applyModelSelectionToSlot(
     );
   return {
     ...slot,
-    model: nextModelId,
+    model: nextModel?.id ?? nextModelId,
     thinkingOptionId: validThinking
       ? slot.thinkingOptionId
       : (nextModel?.defaultThinkingOptionId ?? ""),
@@ -1175,7 +1192,7 @@ export function findNextCandidateSpec(
     if (provider && provider !== AUTO_PROVIDER) {
       usedProviders.add(provider);
       if (model) {
-        usedPairs.add(`${provider}/${model}`);
+        usedPairs.add(catalogPoolKey(providers, provider, model));
       }
     }
   }
@@ -1367,7 +1384,8 @@ export function inspectManualPoolAvailability(
 
   for (let i = 0; i < configuredSpecs.length; i += 1) {
     const spec = configuredSpecs[i];
-    const key = `${spec.provider.trim().toLowerCase()}/${spec.model.trim()}`;
+    const id = resolveMemberModelId(resolved, spec.provider, spec.model.trim());
+    const key = `${spec.provider.trim().toLowerCase()}/${id}`;
     if (!readyKeys.has(key)) {
       unavailableIndices.push(i);
       unavailableLabels.push(formatProviderModel(spec.provider, spec.model));

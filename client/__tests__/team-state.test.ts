@@ -2714,6 +2714,34 @@ describe("model picker helpers and multi-model pool selection", () => {
     }
   });
 
+  it("shows canonical labels, selection and occupied slots for aliases without a missing-pool warning", () => {
+    const provider = "codex";
+    const models = [
+      { id: "primary", aliases: ["legacy"], label: "Current Model", thinkingOptions: [] },
+      { id: "secondary", aliases: ["previous"], label: "Second Model", thinkingOptions: [] },
+    ];
+    const providers: ProviderCatalogEntry[] = [{
+      provider, label: "Codex", enabled: true, status: "ready", defaultModeId: null, modes: [], controls: [], models,
+    }];
+    const slot = { provider, model: "legacy", modeId: "", thinkingOptionId: "", features: {} };
+    const slots = [slot, { ...slot, model: "previous" }];
+    assert.equal(resolveCatalogModelLabel(provider, slot.model, providers), "Current Model");
+    assert.equal(buildModelSpecPills(slot, "en", providers).find(pill => pill.kind === "model")?.label, "Current Model");
+    const items = buildModelPickerItems({
+      selectableModels: models, activeSlotModel: slot.model, activeSlotProvider: provider,
+      allSlots: slots, activeSlotIndex: 0, formatUnavailableLabel: () => "missing",
+    });
+    assert.equal(items.length, 2);
+    assert.partialDeepStrictEqual(items[0], { value: "primary", isSelected: true, isUnavailable: false });
+    assert.equal(items[1].occupiedBySlotIndex, 1);
+    assert.equal(findNextCandidateSpec(providers, slots), null);
+    assert.equal(hasDuplicatePoolModel([slot, { ...slot, model: "primary" }], providers), true);
+    const [preset] = DEFAULT_TEAM_SETTINGS.presets;
+    const member = { ...preset.members[0], ...slot, additionalModels: slots.slice(1) };
+    const { resolved } = resolvePresetMembers({ ...preset, members: [member] }, providers);
+    assert.equal(inspectManualPoolAvailability(slots, resolved[0], true), null);
+  });
+
   it("buildModelPickerItems tracks active slot selection, occupied slots, cross-provider coexistence, and unavailable top entry", () => {
     const codexModels = [
       { id: "auto/gpt-6.2-sol", label: "GPT-6.2 Sol" },

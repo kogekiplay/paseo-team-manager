@@ -81,6 +81,26 @@ test("create fills promoted Astra defaults and role metadata while leaving auto 
   assert.deepEqual(request.config, { provider: "codex", cwd, title: "[BACKEND] 新建接口" });
 });
 
+test("create and session overrides match aliases and sync an existing session by its canonical candidate", async () => {
+  const [preset] = createDefaultPresets();
+  const [codex] = codexCatalog;
+  const model = { ...codex.models[0], id: "sol", aliases: ["legacy", codex.models[0].id] };
+  const catalog = [{ ...codex, models: [astra, model] }];
+  const backend = { ...preset.members[0], provider: "codex", model: model.id, modeId: "full-access", thinkingOptionId: "xhigh" };
+  const values = parseTeamSettings({ presets: [{ ...preset, members: [backend] }] });
+  const request = { ...createScope, config: { provider: "codex", model: "legacy", cwd }, metadata: { [METADATA_KEYS.roleId]: "backend" } };
+  assert.partialDeepStrictEqual(applyAgentCreateBefore(request, values, homeDir, catalog)?.config, {
+    model: "sol", modeId: "full-access", thinkingOptionId: "xhigh",
+  });
+  const fixture = setupSyncTools(values, {}, catalog);
+  const result = readSyncResult(await fixture.update({ roleId: "backend", provider: "codex/legacy" }));
+  assert.equal(result.sessionMemberOverrides.backend.model, "sol");
+  assert.equal(result.resolvedMembers[0].modeId, "full-access");
+  assert.partialDeepStrictEqual(result.affectedAgents[0], {
+    syncStatus: "in-sync", targetProviderModel: "codex/sol", updateAgentParams: null,
+  });
+});
+
 test("create fills an explicit permission mode for a ready model and omits it on fallback", () => {
   const [preset] = createDefaultPresets();
   const backend = { ...preset.members[0], provider: "codex", model: "auto/gpt-6.2-sol", modeId: "full-access" };

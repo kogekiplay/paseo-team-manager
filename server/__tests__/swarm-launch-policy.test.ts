@@ -250,6 +250,17 @@ test("only unconfined modes may cross providers and both Root and Lead must qual
   }
 });
 
+test("launch revalidates an alias against the target catalog before honoring its explicit mode", async () => {
+  const { evaluate, entries } = fixture();
+  const configured = spec({ model: "legacy", modeId: "plan" });
+  Object.assign(entries[0].models[0], { aliases: ["legacy"] });
+  const member = spec({ modeId: "plan" });
+  assert.equal(approved(await evaluate(member, { configured })).launchConfig.provider, selection);
+  denied(await evaluate(spec(), { configured }), "MODE_REAPPROVAL_REQUIRED", true);
+  Object.assign(entries[0].models[1], { aliases: ["legacy"] });
+  denied(await evaluate(member, { configured }), "MODE_REAPPROVAL_REQUIRED", true);
+});
+
 test("provider override, model downgrade, pool promotion and session overrides are revalidated", async () => {
   const { evaluate } = fixture("full-access");
   const configured = spec({ modeId: "plan" });

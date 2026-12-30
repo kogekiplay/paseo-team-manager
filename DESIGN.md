@@ -265,7 +265,8 @@ v0.20.0 注册 **28 个 RPC/订阅**（24 个请求和 4 个订阅）、**9 个 
   - 同一 `cwd`、同一 `epoch` 的普通重试通过 `shouldReplaceSnapshot` 按提供商 ID 逐项比较状态、错误、模型、模式与控件等完整字段。仅抓取时间或提供商排列顺序变化时，等价的不完整快照复用原对象及 `snapshotVersion`。任何一项降级或能力变化都会推进版本，使依赖旧目录的限定范围计划返回 `CATALOG_STALE`。迟到的不完整结果无法覆盖已完成的并发读取。显式强刷与跨代失效仍走更新路径。
 - `shared/catalog-defaults.ts` 按顺位解析自动或手动模型池。`resolveRoleFromCatalog` 先按模型池顺序查找可用目标，再调用 `chooseEntry` 选择常规默认模型。单模型解析始终排除 Fable、低于 6.3 或版本不明的 Astra。旧版 Astra 例外仅适用于顾问角色的自动池。
 - 自动匹配在直连和 `auto/` 路由中按数字版本择新，同版本优先精确 ID。Helium 先匹配 `gemini-helium`，再按 `gemini-4-helium` 匹配版本化家族。`explorer`、`scene-scout`、`exporter` 在 Antigravity 上均优先匹配 Helium，其次 `gemini-4-argon`。`pickCatalogDefaultModel` 与 `isAntigravityNativeModel` 均排除 `gemini-3.8-flash` 和所有 Gemini Hydrogen 版本（包括 `gemini-4-hydrogen`、`gemini-hydrogen`）。目录仍提供的显式固定模型继续生效。
-- 显式模型在同一就绪提供方缺失或不可选时，按家族匹配可用版本。自定义路由优先本前缀，其次尝试直连和 `auto/`。替换槽位清空 `modeId`，仅保留新模型支持的思考等级。目录控件只校验实际采集的默认模型，其他模型保留显式特性。重复目标优先保留精确槽位，多个替换目标相同时保留第一个。有效池包含替换时返回 `fallback-host`，通过 `fallbackReason` 说明原模型与替换模型。仅丢弃不可用槽位且仍有精确匹配时返回 `explicit`。
+- 显式模型在同一就绪提供方的可选项中先精确匹配 `id`，再匹配唯一的 `aliases` 别名，均区分大小写。命中别名时保留预设原文，以正式 ID 派发、核对权限和同步会话，沿用有效的模式、思考等级与特性。编辑器与面板显示正式名称。多个槽位指向同一正式 ID 时保留第一个精确匹配的槽位。
+- 显式模型缺失、不可选或别名有歧义时，按家族匹配可用版本。自定义路由优先本前缀，其次尝试直连和 `auto/`。替换槽位清空 `modeId`，仅保留新模型支持的思考等级。目录控件只校验实际采集的默认模型，其他模型保留显式特性。重复目标优先保留精确槽位，多个替换目标相同时保留第一个。有效池包含替换时返回 `fallback-host`，通过 `fallbackReason` 说明原模型与替换模型。仅丢弃不可用槽位且仍有精确匹配时返回 `explicit`。
 - `server.addHook("agent.create.before", ...)`:
   - 直接读取请求 `workspaceId` 判定策略，排除显式指挥和冲突身份。策略生效且新会话显式携带 `paseo-team-manager.role` metadata 时才查询目录。指定模型时精确匹配候选，模型缺省时选同提供方的第一项，再补齐缺省字段。
 - `server.addHook("agent.open.before", ...)`:

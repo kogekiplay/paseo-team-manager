@@ -34,7 +34,7 @@ import {
   workspaceBadgesSubscription, getWorkspaceBadgesSnapshotRpc, listProjectTeamsRpc, previewProjectTeamRpc, exportProjectTeamRpc,
   prepareTeamPlanningRpc, validateTeamProposalRpc, type SwarmEventsOutput, type SwarmChangesOutput, type SwarmBriefDecisionOutput,
 } from "../shared/contracts.ts";
-import { pickCatalogDefaultModel, resolvePresetMembers, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
+import { pickCatalogDefaultModel, resolvePresetMembers, selectableModelAliases, summarizeResolvedMember } from "../shared/catalog-defaults.ts";
 import { resolveEffectiveTeamConfig, resolveSessionIdentity } from "../shared/policy.ts";
 import { isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, resolveSessionTitleManagementState } from "../shared/session-title.ts";
 import {
@@ -144,7 +144,7 @@ export async function fetchProviderCatalogSnapshot(
       label: entry.label ?? provider,
       error: entry.error ?? result?.error ?? undefined,
       modes: entry.modes ?? [],
-      // The editor filters non-selectable models. Retain those flags so validation can distinguish an empty catalog from a disabled model list.
+      // Keep aliases and compatibility rows. Only selectable rows participate in ID and alias lookup.
       models: (entry.models ?? []).map((model) => ({ ...model, thinkingOptions: model.thinkingOptions ?? [] })),
       controls: result?.controls ?? [],
     });
@@ -1226,8 +1226,10 @@ export function registerTeamRpcs(
           2000, swarmRuntime?.signal);
         if (!catalog?.fresh) return undefined;
         return catalog.providers.filter(entry => entry.enabled && entry.status === "ready")
-          .flatMap(entry => entry.models.filter(item => item.isSelectable !== false)
-            .map(item => ({ provider: entry.provider, model: item.id })));
+          .flatMap(entry => entry.models.filter(item => item.isSelectable !== false).flatMap(item => {
+            const aliases = selectableModelAliases(entry.models, item);
+            return [item.id, ...aliases].map(model => ({ provider: entry.provider, model }));
+          }));
       },
     });
     if (files.size >= 64) files.delete(files.keys().next().value!);

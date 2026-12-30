@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { resolvePresetMembers, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
+import { findSelectableModel, resolveMemberModelId, resolvePresetMembers, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
 import {
   swarmPoolMutateInputSchema, swarmPoolDecideInputSchema, swarmPoolDetailInputSchema, swarmPoolDetailOutputSchema,
   type SwarmPoolMutateInput, type SwarmPoolMutateOutput, type SwarmPoolDecideInput, type SwarmPoolDecideOutput,
@@ -4518,7 +4518,7 @@ export class SwarmRuntimeService {
         const [provider, model] = JSON.parse(key) as [string, string];
         if (catalog.providers.some(entry => entry.enabled && entry.status === "ready" &&
             entry.provider.trim().toLowerCase() === provider &&
-            entry.models.some(item => item.isSelectable !== false && item.id === model))) missing.delete(key);
+            findSelectableModel(entry.models, model))) missing.delete(key);
       }
     }
     const { resolved } = resolvePresetMembers(team.preset, catalog.providers, root.provider, swarm, {
@@ -5229,7 +5229,8 @@ export class SwarmRuntimeService {
       const capabilities = this.options.getAgentCapabilities?.(agentId);
       const allowed = (!capabilities || (capabilities.tools && !capabilities.disabledTools.includes("team_swarm_board"))) &&
         resolved && isSwarmMemberDispatchable(resolved) && resolved.member.provider === worker.provider &&
-        resolved.member.model === worker.model && job.presetId === prepared.context.team.presetId &&
+        resolved.member.model === resolveMemberModelId(resolved, worker.provider, worker.model) &&
+        job.presetId === prepared.context.team.presetId &&
         !this.options.getDesktopProtectedAgentIds?.().has(agentId) && !this.bells.get(serverId)?.isStopped(agentId) &&
         !state.deliveryState?.[swarmMemberDeliveryKey(member)]?.pausedReason;
       const desired = workerPool.desiredByRole[roleId] ?? 0;

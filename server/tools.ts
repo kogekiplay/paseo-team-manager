@@ -11,7 +11,10 @@ import {
   reloadIdleSessionsOutputSchema, type ClearSessionOverridesInput, type ClearSessionOverridesOutput, type ProviderCatalogEntry,
   type ReloadIdleSessionsOutput, type WorkspaceTeamAgent, type WorkspaceTeamAgentSchema,
 } from "../shared/contracts.ts";
-import { getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember, summarizeResolvedMember, type ResolvedTeamMember } from "../shared/catalog-defaults.ts";
+import {
+  findSelectableModel, getCatalogControlDefaults, resolvePresetMembers, resolveTeamMember,
+  summarizeResolvedMember, type ResolvedTeamMember,
+} from "../shared/catalog-defaults.ts";
 import { resolveSessionIdentity, normalizeDirectoryPath, readLabelValue, resolveEffectiveTeamConfig, resolveSubagentRoleId } from "../shared/policy.ts";
 import {
   isSessionTitleTeamEnabled, MAX_SESSION_TITLE_CHARS, normalizeStoredSessionTitle, parseManagedSessionTitle,
@@ -1141,7 +1144,10 @@ function resolveModelOverride(
     if (current.provider !== AUTO_PROVIDER) {
       provider = current.provider;
     } else {
-      const candidates = ready.filter((entry) => entry.models.some(({ id, isSelectable }) => id === model && isSelectable !== false));
+      const requested = model;
+      const matches = ready.filter(entry => findSelectableModel(entry.models, requested));
+      const exact = matches.filter(entry => entry.models.some(item => item.isSelectable !== false && item.id === requested));
+      const candidates = exact.length ? exact : matches;
       if (candidates.length !== 1) return { error: `无法为模型 \`${model}\` 确定唯一的提供方，请指定 \`provider/model\`。` };
       provider = candidates[0].provider;
     }
@@ -1150,17 +1156,20 @@ function resolveModelOverride(
     return { error: "请指定 `provider/model`、具体 `model` 或 `provider: auto`。" };
   }
 
+  let previousModel = previous?.model;
   if (provider !== AUTO_PROVIDER && providers.length > 0) {
     const entry = ready.find((item) => item.provider.toLowerCase() === provider?.toLowerCase());
     if (!entry) {
       return { error: `提供方 \`${provider}\` 不可用。当前可用提供方：${ready.map((item) => item.provider).join("、") || "无"}。` };
     }
     provider = entry.provider;
-    const selectable = entry.models.filter(({ isSelectable }) => isSelectable !== false);
-    const catalogModel = selectable.find(({ id }) => id === model);
+    const catalogModel = findSelectableModel(entry.models, model ?? "");
     if (entry.models.length > 0 && !catalogModel) {
+      const selectable = entry.models.filter(({ isSelectable }) => isSelectable !== false);
       return { error: `模型 \`${model}\` 不可用。\`${provider}\` 可用模型：${selectable.map(({ id }) => id).join("、") || "无"}。` };
     }
+    if (catalogModel) model = catalogModel.id;
+    if (previousModel) previousModel = findSelectableModel(entry.models, previousModel)?.id ?? previousModel;
     if (input.thinkingOptionId) {
       const options = new Set(catalogModel?.thinkingOptions.map(({ id }) => id));
       if (catalogModel?.defaultThinkingOptionId) options.add(catalogModel.defaultThinkingOptionId);
@@ -1170,7 +1179,7 @@ function resolveModelOverride(
     }
   }
 
-  const prior = previous?.provider.toLowerCase() === provider.toLowerCase() && previous.model === model ? previous : undefined;
+  const prior = previous?.provider.toLowerCase() === provider.toLowerCase() && previousModel === model ? previous : undefined;
   const thinkingOptionId = input.thinkingOptionId === undefined ? prior?.thinkingOptionId : input.thinkingOptionId ?? undefined;
   const features = input.features === undefined ? prior?.features : input.features ?? undefined;
   const parsed = SessionMemberOverrideSchema.safeParse({

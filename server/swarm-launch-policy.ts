@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { hasConcreteProviderModel } from "../shared/catalog-defaults.ts";
+import { findSelectableModel, hasConcreteProviderModel } from "../shared/catalog-defaults.ts";
 import type { SessionCapabilitiesSummary } from "../shared/contracts.ts";
 import { readLabelValue } from "../shared/policy.ts";
 import { formatProviderModel, PARENT_AGENT_ID_LABEL, type MemberModelSpec } from "../shared/settings.ts";
@@ -341,13 +341,6 @@ export async function evaluateSwarmLaunchPolicy(
           "Cross-provider launches are disabled for this swarm.");
       }
     }
-    const candidates = [configured, ...(configured.additionalModels ?? [])];
-    const original = candidates.find(item => item.provider === member.provider && item.model === member.model);
-    if ((configured.modeId && configured.provider !== member.provider && !member.modeId) ||
-        (original?.modeId && member.modeId !== original.modeId) ||
-        (!original && candidates.some(item => item.modeId))) {
-      return deny("MODE_REAPPROVAL_REQUIRED", "Provider or model selection invalidated an explicit mode.");
-    }
     let config = buildConfig(member, principals[0].agent);
     if ("allowed" in config) return config;
     // A planning batch shares a signal. A later create/open hook must probe again.
@@ -386,8 +379,17 @@ export async function evaluateSwarmLaunchPolicy(
         }
       }
     }
-    if (!entry || ((entry.models?.length || member.model === "auto") &&
-        !entry.models?.some(model => model.id === member.model && model.isSelectable !== false))) {
+    const models = entry?.models ?? [];
+    const candidates = [configured, ...(configured.additionalModels ?? [])];
+    const original = candidates.find(item => item.provider === member.provider &&
+      (item.model === member.model || findSelectableModel(models, item.model)?.id === member.model));
+    if ((configured.modeId && configured.provider !== member.provider && !member.modeId) ||
+        (original?.modeId && member.modeId !== original.modeId) ||
+        (!original && candidates.some(item => item.modeId))) {
+      return deny("MODE_REAPPROVAL_REQUIRED", "Provider or model selection invalidated an explicit mode.");
+    }
+    if (!entry || ((models.length || member.model === "auto") &&
+        !findSelectableModel(models, member.model))) {
       return deny("PROVIDER_UNAVAILABLE", "Target provider or model unavailable.");
     }
     const effectiveModeId = config.modeId ?? entry.defaultModeId ?? null;

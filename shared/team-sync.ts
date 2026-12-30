@@ -27,6 +27,10 @@ export interface SubagentSyncPlan {
   createAgentParams: ReturnType<typeof buildMemberCreateAgentParams> | null;
 }
 
+export function resolveMemberModelId(target: ResolvedTeamMember, provider: string, model: string): string {
+  return target.modelAliases?.get(`${provider.trim().toLowerCase()}/${model}`) ?? model;
+}
+
 export function selectSubagentTargetSpec(
   { provider, model }: Pick<SubagentSnapshot, "provider" | "model">,
   target: ResolvedTeamMember | undefined,
@@ -35,7 +39,8 @@ export function selectSubagentTargetSpec(
   const pool = target.resolvedPool?.length ? target.resolvedPool
     : target.member.provider.trim().toLowerCase() !== AUTO_PROVIDER ? [target.member] : [];
   const sameProvider = pool.filter((spec) => spec.provider.trim().toLowerCase() === provider.trim().toLowerCase());
-  return sameProvider.find((spec) => spec.model === model) ?? sameProvider[0] ?? pool[0];
+  const modelId = model && resolveMemberModelId(target, provider, model);
+  return sameProvider.find((spec) => spec.model === modelId) ?? sameProvider[0] ?? pool[0];
 }
 
 export function evaluateSubagentSync(
@@ -62,7 +67,7 @@ export function evaluateSubagentSync(
   }
 
   const settings: SyncSettings = {};
-  const matched = spec.model === agent.model;
+  const matched = agent.model !== null && spec.model === resolveMemberModelId(target, agent.provider, agent.model);
   if (!matched) settings.model = spec.model;
   const thinking = matched && spec.thinkingOptionId
     ? agent.thinkingOptionId ?? agent.effectiveThinkingOptionId

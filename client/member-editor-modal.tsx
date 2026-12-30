@@ -16,6 +16,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  findSelectableModel,
   pickCatalogDefaultModel,
   resolveRoleFromCatalog,
   resolveTeamMember,
@@ -440,7 +441,7 @@ export function MemberEditorModal({
   ]);
 
   const selectedModelEntry = useMemo(
-    () => selectableModels.find((item) => item.id === effectiveModelId),
+    () => findSelectableModel(selectableModels, effectiveModelId.trim()),
     [selectableModels, effectiveModelId],
   );
 
@@ -466,7 +467,7 @@ export function MemberEditorModal({
 
     void fetchProviderControls({
       provider: activeSlot.provider,
-      model: activeSlot.model.trim() || undefined,
+      model: selectedModelEntry?.id ?? (activeSlot.model.trim() || undefined),
       modeId: activeSlot.modeId.trim() || undefined,
     })
       .then((result) => {
@@ -495,6 +496,7 @@ export function MemberEditorModal({
     activeSlot.modeId,
     fetchProviderControls,
     selectedProviderEntry,
+    selectedModelEntry,
   ]);
 
   const providerOptions = useMemo(() => {
@@ -713,7 +715,7 @@ export function MemberEditorModal({
       }
       if (
         shouldApplyModelPickerSelection(
-          activeSlot.model,
+          selectedModelEntry?.id ?? activeSlot.model,
           item.value,
           item.occupiedBySlotIndex,
         )
@@ -727,6 +729,7 @@ export function MemberEditorModal({
       safeActiveIndex,
       activeSlot.provider,
       activeSlot.model,
+      selectedModelEntry,
       handleModelChange,
       closeModelPicker,
     ],
@@ -906,7 +909,7 @@ export function MemberEditorModal({
       setModelError(null);
     }
 
-    if (!isAuto && hasDuplicatePoolModel(trimmedSlots)) {
+    if (!isAuto && hasDuplicatePoolModel(trimmedSlots, providers)) {
       setPoolError(t("memberModal.duplicatePoolModelError"));
       hasError = true;
     } else {
@@ -962,7 +965,7 @@ export function MemberEditorModal({
     } finally {
       setSubmitting(false);
     }
-  }, [submitting, draft, maxConcurrencyInput, existingMembers, initialMember, onSave, t]);
+  }, [submitting, draft, maxConcurrencyInput, existingMembers, initialMember, onSave, providers, t]);
 
   const styles = useMemo(
     () =>

@@ -550,6 +550,20 @@ function swarmCatalogHost() {
   return host;
 }
 
+test("catalog RPC preserves host aliases, hidden compatibility rows and providers without aliases", async () => {
+  const host = swarmCatalogHost();
+  const [entry, legacy] = swarmCatalog;
+  const alias = "claude-fable-5[1m]";
+  const models = [
+    { id: "claude-fable-5", aliases: [alias], label: "Fable 5", thinkingOptions: [] },
+    { id: alias, isSelectable: false, label: "Fable 5", thinkingOptions: [] },
+  ];
+  host.read = async () => [{ ...entry, provider: "claude", models }, legacy];
+  const catalog = getProviderCatalogRpc.output.parse({ homeDir, ...await fetchProviderCatalogSnapshot(host.paseo) });
+  assert.deepEqual(catalog.providers[0].models, models);
+  assert.deepEqual(catalog.providers[1].models, legacy.models);
+});
+
 test("discovery failures fall back to a second snapshot or the initial ready providers", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const host = swarmCatalogHost();

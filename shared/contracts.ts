@@ -77,6 +77,7 @@ export const ProviderCatalogThinkingOptionSchema = ProviderCatalogModeSchema.ext
   isDefault: z.boolean().optional(),
 });
 export const ProviderCatalogModelSchema = ProviderCatalogModeSchema.extend({
+  aliases: z.array(z.string()).optional(),
   isSelectable: z.boolean().optional(),
   isDefault: z.boolean().optional(),
   defaultThinkingOptionId: z.string().optional(),

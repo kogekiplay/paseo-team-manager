@@ -21,12 +21,14 @@ import type {
 } from "./contracts.ts";
 
 export type MemberResolutionStatus = "explicit" | "auto-matched" | "fallback-host" | "fallback-caller" | "unresolved";
-export { evaluateSubagentSync } from "./team-sync.ts";
+export { evaluateSubagentSync, resolveMemberModelId } from "./team-sync.ts";
 
 export interface ResolvedTeamMember<Configured extends TeamMember = TeamMember> {
   member: TeamMember & { additionalModels: ResolvedModelSpec[]; maxConcurrency: number };
   configured: Configured;
   resolvedPool: ResolvedModelSpec[];
+  /** Only unambiguous aliases of models in the resolved pool, scoped to their provider. */
+  modelAliases?: ReadonlyMap<string, string>;
   catalogVerifiedProvider: string | null;
   catalogVerifiedModel?: boolean;
   /** No explicit slot (including a same-family replacement) survived catalog resolution. */
@@ -218,6 +220,41 @@ function canonicalProvider(provider: string): string {
   return provider.trim().toLowerCase();
 }
 
+export function findSelectableModel<Model extends Pick<ProviderCatalogModel, "id" | "aliases" | "isSelectable">>(
+  models: readonly Model[], modelId: string,
+): Model | undefined {
+  // The host can publish an unselectable compatibility row with the alias as its ID.
+  const exact = models.find(model => model.isSelectable !== false && model.id === modelId);
+  if (exact) return exact;
+  if (!modelId) return;
+  let match: Model | undefined;
+  for (const model of models) {
+    if (model.isSelectable === false || !model.aliases?.includes(modelId)) continue;
+    if (match && match.id !== model.id) return;
+    match = model;
+  }
+  return match;
+}
+
+export function selectableModelAliases(models: readonly ProviderCatalogModel[], model: ProviderCatalogModel): string[] {
+  return model.aliases?.filter(alias => alias !== model.id && findSelectableModel(models, alias)?.id === model.id) ?? [];
+}
+
+function poolAliases(pool: readonly ResolvedModelSpec[], providers: readonly ProviderCatalogEntry[]) {
+  const aliases = new Map<string, string>();
+  for (const spec of pool) {
+    const provider = canonicalProvider(spec.provider);
+    const entry = providers.find(item => isReady(item) && canonicalProvider(item.provider) === provider);
+    if (!entry) continue;
+    const model = findSelectableModel(entry.models, spec.model);
+    if (!model) continue;
+    for (const alias of selectableModelAliases(entry.models, model)) {
+      aliases.set(`${provider}/${alias}`, spec.model);
+    }
+  }
+  return aliases.size ? aliases : undefined;
+}
+
 export function isAntigravityNativeModel(model: Pick<ProviderCatalogModel, "id">): boolean {
   return /gemini/i.test(model.id) && !RETIRED_ANTIGRAVITY_MODEL.test(model.id) && !/claude/i.test(model.id);
 }
@@ -307,7 +344,9 @@ export function getCatalogControlDefaults(
   providers: readonly ProviderCatalogEntry[],
 ): Readonly<Record<string, FeatureValue>> | undefined {
   const entry = providers.find((item) => isReady(item) && canonicalProvider(item.provider) === canonicalProvider(spec.provider));
-  if (!entry || pickCatalogDefaultModel(entry)?.id !== spec.model) return;
+  if (!entry) return;
+  const model = findSelectableModel(entry.models, spec.model);
+  if (!model || pickCatalogDefaultModel(entry)?.id !== model.id) return;
   return Object.fromEntries(entry.controls.flatMap(({ key, defaultValue }) =>
     defaultValue === undefined ? [] : [[key, defaultValue] as const]));
 }
@@ -428,14 +467,16 @@ function resolveExplicitModel(
   if (providers.length === 0) return knownMissing ? null : { spec, fallbackReason: null };
   const entry = providers.find((candidate) => canonicalProvider(candidate.provider) === canonicalProvider(spec.provider) && isReady(candidate));
   if (!entry) return null;
-  const models = entry.models.filter(({ isSelectable }) => isSelectable !== false);
-  const model = models.find(({ id }) => id === spec.model) ?? findPreferredModel(models, spec.model, "explicit-fallback");
+  const direct = findSelectableModel(entry.models, spec.model);
+  const model = direct ?? findPreferredModel(
+    entry.models.filter(({ isSelectable }) => isSelectable !== false), spec.model, "explicit-fallback",
+  );
   if (entry.models.length && options.catalogFresh !== false) {
-    if (key !== undefined && hasConcreteProviderModel(spec)) options.onModelChecked?.(key, model?.id === spec.model);
+    if (key !== undefined && hasConcreteProviderModel(spec)) options.onModelChecked?.(key, !!direct);
   }
   if (!model && (entry.models.length > 0 || knownMissing)) return null;
   const modelId = model?.id ?? spec.model;
-  const replaced = modelId !== spec.model;
+  const replaced = !direct && !!model;
   const validThinking = !model || model.defaultThinkingOptionId === spec.thinkingOptionId ||
     model.thinkingOptions.some(({ id }) => id === spec.thinkingOptionId);
   return {
@@ -471,7 +512,7 @@ function isCatalogModelVerified(spec: ResolvedModelSpec | undefined, providers: 
   if (!spec) return false;
   const provider = canonicalProvider(spec.provider);
   return providers.some(entry => isReady(entry) && canonicalProvider(entry.provider) === provider &&
-    entry.models.some(model => model.isSelectable !== false && model.id === spec.model));
+    !!findSelectableModel(entry.models, spec.model));
 }
 
 function isSwarmConcreteSpec(spec: ResolvedModelSpec, providers: readonly ProviderCatalogEntry[]): boolean {
@@ -506,6 +547,7 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
       },
       configured: member,
       resolvedPool,
+      modelAliases: poolAliases(resolvedPool, providers),
       catalogVerifiedProvider: verifiedPoolProvider(resolvedPool, providers),
       catalogVerifiedModel: isCatalogModelVerified(resolvedPool[0], providers),
       ...(configuredModelsMissing && { configuredModelsMissing }),
@@ -531,16 +573,15 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
 
   const slots = getMemberModelSpecs(member).map(spec => resolveExplicitModel(spec, providers, resolution)).filter(slot => slot !== null);
   // Reserve exact matches before considering replacements in configured order.
-  const seenModels = new Set(slots.filter(({ fallbackReason }) => !fallbackReason).map(({ spec }) => modelSpecKey(spec)));
+  const exactModels = new Set(slots.filter(({ fallbackReason }) => !fallbackReason).map(({ spec }) => modelSpecKey(spec)));
+  const seenModels = new Set<string>();
   const readyPool: ResolvedModelSpec[] = [];
   const fallbackReasons: string[] = [];
   for (const { spec, fallbackReason } of slots) {
-    if (fallbackReason) {
-      const key = modelSpecKey(spec);
-      if (seenModels.has(key)) continue;
-      seenModels.add(key);
-      fallbackReasons.push(fallbackReason);
-    }
+    const key = modelSpecKey(spec);
+    if (seenModels.has(key) || (fallbackReason && exactModels.has(key))) continue;
+    seenModels.add(key);
+    if (fallbackReason) fallbackReasons.push(fallbackReason);
     readyPool.push(spec);
   }
   if (fallbackReasons.length > 0) return withPool(readyPool, "fallback-host", fallbackReasons.join(" "));
@@ -600,6 +641,7 @@ export function resolveTeamMember<Configured extends TeamMember>(
       ...base,
       member: { ...base.member, ...resolvedPool[0], additionalModels: resolvedPool.slice(1) },
       resolvedPool,
+      modelAliases: poolAliases(resolvedPool, providers),
       catalogVerifiedProvider: catalogFresh ? verifiedPoolProvider(resolvedPool, providers) : null,
       catalogVerifiedModel: isCatalogModelVerified(resolvedPool[0], providers),
     };
