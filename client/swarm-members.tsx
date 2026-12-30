@@ -2827,27 +2827,11 @@ export const SwarmMembersView = memo(function SwarmMembersView({
       : undefined,
   );
 
+  // The dashboard already says why there is nothing to see.
   if (directoryRevoked) {
     return (
       <View testID="swarm-members-view" style={styles.root}>
-        <View
-          testID="swarm-members-revoked-empty"
-          style={styles.sectionCard}
-        >
-          <View style={styles.sectionHeaderLeft}>
-            <Icon
-              name="ShieldAlert"
-              size={15}
-              color={theme.colors.statusWarning}
-            />
-            <Text style={styles.emptyTitle}>
-              {t("dashboard.unresolvedRootTitle")}
-            </Text>
-          </View>
-          <Text style={styles.emptyBody}>
-            {t("dashboard.unresolvedRootBody")}
-          </Text>
-        </View>
+        <View testID="swarm-members-revoked-empty" />
       </View>
     );
   }

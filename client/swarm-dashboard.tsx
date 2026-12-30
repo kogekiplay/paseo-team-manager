@@ -2252,7 +2252,6 @@ export function SwarmDashboardPanel({
         <SwarmDashboardNotices
           controller={controller}
           directoryRevoked={directoryRevoked}
-          error={activity.error}
           syncProblem={activity.syncProblem}
           degradation={degradation}
           theme={theme}

@@ -728,6 +728,53 @@ describe("dashboard that cannot get current", () => {
 });
 
 // ---------------------------------------------------------------------------
+// What it says when it may no longer show the team
+// ---------------------------------------------------------------------------
+
+const TABS = ["Overview", "MessagesBoard", "Members", "Graph"];
+
+describe("dashboard that may no longer show its team", () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    it(`gives one reason on every tab, and returns with a refresh: ${locale}`, async (t) => {
+      const { host, dashboard } = await openDashboard(t, { locale });
+      const { say } = dashboard;
+      host.break("unavailable");
+      host.revoke();
+      await dashboard.advance(1_000);
+
+      // The notice is above the tabs, so a tab with a reason of its own would differ.
+      const [page = [], ...others] = TABS.map((tab) => {
+        dashboard.press(`dashboard.tab${tab}`);
+        return dashboard.readTexts();
+      });
+      for (const key of ["revokedBadge", "revokedTitle", "revokedBody"]) {
+        const text = say(`dashboard.${key}`);
+        assert.deepEqual(page.filter((shown) => shown === text), [text]);
+      }
+      assert.ok(!page.includes(OLD_TITLE), "The board is still there");
+      for (const other of others) assert.deepEqual(other, page);
+
+      const refresh = async () => {
+        dashboard.press("dashboard.refreshAction");
+        await dashboard.advance(1_000);
+      };
+      await refresh();
+      assert.deepEqual(dashboard.readTexts(), page);
+      host.break("noResponse");
+      await refresh();
+      const noResponse = say("dashboard.syncProblem.noResponse");
+      assert.deepEqual(dashboard.readTexts().filter((shown) => !page.includes(shown)), [noResponse]);
+
+      host.repair();
+      await refresh();
+      dashboard.press("dashboard.tabOverview");
+      dashboard.assertCurrent(OLD_TITLE);
+      assert.ok(!dashboard.readTexts().includes(say("dashboard.revokedTitle")));
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Older events
 // ---------------------------------------------------------------------------
 

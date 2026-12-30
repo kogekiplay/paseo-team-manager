@@ -1633,20 +1633,9 @@ export const SwarmMessageBoard = memo(function SwarmMessageBoard({
     [compact, theme],
   );
 
+  // The dashboard already says why there is nothing to see.
   if (directoryRevoked) {
-    return (
-      <View style={styles.root} testID="swarm-message-board-revoked">
-        <View style={styles.stateCard}>
-          <Icon name="ShieldAlert" size={22} color={theme.colors.statusWarning} />
-          <Text style={styles.stateTitle}>
-            {translate("dashboard.unresolvedRootTitle")}
-          </Text>
-          <Text style={styles.stateBody}>
-            {translate("dashboard.unresolvedRootBody")}
-          </Text>
-        </View>
-      </View>
-    );
+    return <View style={styles.root} testID="swarm-message-board-revoked" />;
   }
 
   if (emptyRun && index.entries.length === 0) {

@@ -399,7 +399,6 @@ export const SwarmDashboardHeader = memo(function SwarmDashboardHeader({
 
 export interface SwarmDashboardNoticesProps extends ActivityPartProps {
   readonly directoryRevoked: boolean;
-  readonly error: string | null;
   readonly syncProblem: SwarmSyncProblem | null;
   readonly degradation: SwarmDashboardDegradationNotices;
 }
@@ -408,7 +407,6 @@ export interface SwarmDashboardNoticesProps extends ActivityPartProps {
 export const SwarmDashboardNotices = memo(function SwarmDashboardNotices({
   controller,
   directoryRevoked,
-  error,
   syncProblem,
   degradation,
   theme,
@@ -442,7 +440,11 @@ export const SwarmDashboardNotices = memo(function SwarmDashboardNotices({
               <Text style={styles.revokedBannerBody}>
                 {t("dashboard.revokedBody")}
               </Text>
-              {error ? <Text style={styles.errorText}>{error}</Text> : null}
+              {syncProblem === "noResponse" ? (
+                <Text style={styles.errorText}>
+                  {t("dashboard.syncProblem.noResponse")}
+                </Text>
+              ) : null}
             </View>
           </View>
           <RefreshButton

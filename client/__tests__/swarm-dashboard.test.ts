@@ -4396,9 +4396,10 @@ describe("dashboard navigation and live updates", () => {
       const banner = textContent(get("swarm-dashboard-revoked-banner"));
       assert.match(banner, /dashboard.revokedTitle/);
       assert.match(banner, /dashboard.revokedBody/);
-      assert.doesNotMatch(banner, /dashboard.unresolvedRootTitle/);
-      assert.match(textContent(view.tree), /dashboard.revokedBadge/);
-      assert.doesNotMatch(textContent(view.tree), /Review changes/);
+      const page = textContent(view.tree);
+      assert.doesNotMatch(page, /dashboard.unresolvedRoot/);
+      assert.match(page, /dashboard.revokedBadge/);
+      assert.doesNotMatch(page, /Review changes/);
     }
   });
 });

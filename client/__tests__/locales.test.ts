@@ -2427,16 +2427,16 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
 
     // Wave 6B/6C frozen dashboard revoked & directory sync locale keys
     const wave6DashboardKeys: ReadonlyArray<readonly [string, string, string]> = [
-      ["dashboard.revokedBadge", "Revoked", "授权已撤销"],
+      ["dashboard.revokedBadge", "Unavailable", "不可用"],
       [
         "dashboard.revokedTitle",
-        "Swarm directory access revoked or window ended",
-        "Swarm 目录授权已撤销或窗口已结束",
+        "This dashboard isn't available right now",
+        "看板暂时不可用",
       ],
       [
         "dashboard.revokedBody",
-        "Live directory access for this dashboard is no longer active. Refresh to re-verify access, or start a new Swarm window.",
-        "当前看板的实时目录授权已失效。可点击刷新重新核验权限，或重新开启 Swarm 窗口。",
+        "Swarm mode may be off or expired, team mode may be off, or the commander session may be archived. Once that's fixed, select Refresh.",
+        "可能是 Swarm 模式已关闭或到期、团队模式已关闭，或指挥会话已归档。恢复后点「刷新」。",
       ],
       [
         "dashboard.directoryReconnectingBadge",
