@@ -1912,7 +1912,7 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
     assert.match(textOf(mounted.tree, "swarm-member-row-agent-w2"), /暂无任务/);
   });
 
-  it("shows the state of the worker in place of the session, but not over a failed session", () => {
+  it("shows the state of the worker in place of the session", () => {
     const states = [
       ["provisioning", "Preparing", "准备中"],
       ["opening", "Starting", "启动中"],
@@ -1928,19 +1928,11 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
       ...poolView,
       dashboard: makeDashboard({
         members: states.map(([state]) =>
-          makeMember({
-            agentId: `agent-${state}`,
-            status: state === "paused" ? "error" : "idle",
-          }),
+          makeMember({ agentId: `agent-${state}`, status: "idle" }),
         ),
       }),
       pool: makePool({
-        workerSummaries: states.map(([state]) =>
-          makeWorker(state, {
-            state,
-            ...(state === "paused" && { pauseReason: "turn_failed" }),
-          }),
-        ),
+        workerSummaries: states.map(([state]) => makeWorker(state, { state })),
       }),
     };
     const en = renderView(props, "en");
@@ -1949,18 +1941,305 @@ describe("SwarmMembersView worker pool (v0.22.0)", () => {
       const testID = `swarm-member-status-agent-${state}`;
       assert.equal(textOf(en, testID), enLabel);
       assert.equal(textOf(zh, testID), zhLabel);
-      assert.equal(
-        Boolean(findByTestId(zh, `swarm-member-session-error-agent-${state}`)),
-        state === "paused",
-      );
     }
-    assert.equal(textOf(zh, "swarm-member-session-error-agent-paused"), "异常");
-    assert.equal(
-      textOf(zh, "swarm-member-pause-reason-agent-paused"),
-      "暂停原因：turn_failed",
-    );
     // Nobody is missing from the member list, so the card has no worker rows of its own.
     assert.equal(findByTestId(zh, "swarm-pool-unlisted-workers"), null);
+  });
+
+  it("shows a worker as stopped after a failed turn, although the server still calls it working", () => {
+    const props: SwarmMembersModule.SwarmMembersViewProps = {
+      ...poolView,
+      dashboard: makeDashboard({
+        members: [makeMember({ agentId: "agent-w1", status: "error" })],
+      }),
+      pool: makePool({
+        workerSummaries: [
+          makeWorker("w1", { state: "working", pauseReason: "turn_failed" }),
+        ],
+      }),
+      onOpenAgent: () => {},
+    };
+    for (const [locale, expected] of [
+      [
+        "en",
+        [
+          "Stopped",
+          "Error",
+          "Its last turn failed. " +
+            "Open the session to see why, then send a message so it can continue.",
+          "backend Target 2 Working 0 Idle 0 Starting 0 Stopped 1",
+        ],
+      ],
+      [
+        "zh-CN",
+        [
+          "已停止",
+          "异常",
+          "上一轮运行失败。 打开会话查看原因，再发条消息让它继续。",
+          "backend 目标 2 工作中 0 空闲 0 启动中 0 已停止 1",
+        ],
+      ],
+    ] as const) {
+      const tree = renderView(props, locale);
+      assert.deepEqual(
+        [
+          "swarm-member-status-agent-w1",
+          "swarm-member-session-error-agent-w1",
+          "swarm-member-stopped-agent-w1",
+          "swarm-pool-role-backend",
+        ].map((testID) => textOf(tree, testID)),
+        expected,
+      );
+      // The notice has the reason, so the line for other pauses stays away.
+      assert.equal(
+        findByTestId(tree, "swarm-member-pause-reason-agent-w1"),
+        null,
+      );
+    }
+  });
+
+  it("names the next step for each stop, and shows no button for a session that can't be opened", () => {
+    const cases = [
+      [
+        "user_canceled",
+        true,
+        "Its last turn was interrupted by the user. " +
+          "It won't continue until you open the session and send a message.",
+        "上一轮被用户中断。 需要你打开会话发条消息，它才会继续。",
+      ],
+      [
+        "user_canceled",
+        false,
+        "Its last turn was interrupted by the user. " +
+          "Its session can't be opened here. Ask the commander to have another worker take over.",
+        "上一轮被用户中断。 这里打不开它的会话，请让指挥安排其他工人接手。",
+      ],
+      [
+        "turn_failed",
+        false,
+        "Its last turn failed. " +
+          "Its session can't be opened here. Ask the commander to have another worker take over.",
+        "上一轮运行失败。 这里打不开它的会话，请让指挥安排其他工人接手。",
+      ],
+      // A message can't bring this one back, even while its session still opens.
+      ...([true, false] as const).map(
+        (navigable) =>
+          [
+            "closed",
+            navigable,
+            "Its session is closed and can't be reached. " +
+              "Ask the commander to have another worker take over.",
+            "会话已关闭，联系不上。 请让指挥安排其他工人接手。",
+          ] as const,
+      ),
+    ] as const;
+    for (const [pauseReason, navigable, en, zh] of cases) {
+      const opened: string[] = [];
+      const props: SwarmMembersModule.SwarmMembersViewProps = {
+        ...poolView,
+        dashboard: makeDashboard({
+          members: [makeMember({ agentId: "agent-w1", navigable })],
+        }),
+        pool: makePool({ workerSummaries: [makeWorker("w1", { pauseReason })] }),
+        onOpenAgent: (agentId) => {
+          opened.push(agentId);
+        },
+      };
+      const mounted = mountMembersView(props, "en");
+      const notice = "swarm-member-stopped-agent-w1";
+      assert.equal(textOf(mounted.tree, notice), en);
+      assert.equal(textOf(renderView(props, "zh-CN"), notice), zh);
+
+      const openButton = "swarm-member-open-agent-w1";
+      assert.equal(Boolean(findByTestId(mounted.tree, openButton)), navigable);
+      if (navigable) {
+        press(mounted, openButton);
+        assert.deepEqual(opened, ["agent-w1"]);
+      }
+    }
+  });
+
+  it("lists stopped workers first and only once, with or without a member row", () => {
+    const tree = renderView(
+      {
+        ...poolView,
+        dashboard: makeDashboard({
+          members: [
+            makeMember({
+              agentId: "cmd-root",
+              roleKind: "commander",
+              parentAgentId: null,
+            }),
+            makeMember({ agentId: "agent-w-busy" }),
+            makeMember({ agentId: "agent-w-failed" }),
+          ],
+        }),
+        pool: makePool({
+          workerSummaries: [
+            makeWorker("w-busy", { state: "working" }),
+            makeWorker("w-closed", { state: "working", pauseReason: "closed" }),
+            makeWorker("w-failed", {
+              state: "working",
+              pauseReason: "turn_failed",
+            }),
+            makeWorker("w-new", { agentId: null, state: "provisioning" }),
+          ],
+        }),
+      },
+      "zh-CN",
+    );
+    const childIds = (node: VirtualNode | null) =>
+      node?.children.map((child) => (child as VirtualNode).props.testID);
+
+    assert.deepEqual(childIds(tree), [
+      "swarm-members-stopped-section",
+      "swarm-pool-card",
+      "swarm-members-official-section",
+      "swarm-members-other-section",
+    ]);
+    assert.equal(textOf(tree, "swarm-members-stopped-title"), "2 个工人已停止");
+    assert.deepEqual(childIds(findByTestId(tree, "swarm-members-stopped-list")), [
+      "swarm-member-row-agent-w-failed",
+      "swarm-pool-worker-row-w-closed",
+    ]);
+    assert.equal(textOf(tree, "swarm-pool-worker-status-w-closed"), "已停止");
+    assert.equal(
+      textOf(tree, "swarm-pool-worker-stopped-w-closed"),
+      "会话已关闭，联系不上。 请让指挥安排其他工人接手。",
+    );
+    assert.deepEqual(
+      findNodes(tree, ({ props }) =>
+        /^swarm-(?:member|pool-worker)-row-/.test(String(props.testID)),
+      ).map(({ props }) => props.testID),
+      [
+        "swarm-member-row-agent-w-failed",
+        "swarm-pool-worker-row-w-closed",
+        "swarm-pool-worker-row-w-new",
+        "swarm-member-row-cmd-root",
+        "swarm-member-row-agent-w-busy",
+      ],
+    );
+  });
+
+  it("mentions any other pause in passing, and never shows its code", () => {
+    for (const [state, pauseReason, en, zh] of [
+      [
+        "working",
+        "circuit_breaker",
+        "Notifications are on hold and will retry automatically.",
+        "通知暂缓，稍后自动重试。",
+      ],
+      [
+        "opening",
+        "MODE_CEILING_UNVERIFIED",
+        "Waiting for authorization.",
+        "等待授权。",
+      ],
+      [
+        "paused",
+        "BRAND_NEW_CODE",
+        "It can't continue right now, for an unknown reason.",
+        "暂时不能继续，原因未知。",
+      ],
+      // This one is leaving the pool, so there is nothing left to do about it.
+      ["retiring", "turn_failed", "Its last turn failed.", "上一轮运行失败。"],
+    ] as const) {
+      const props: SwarmMembersModule.SwarmMembersViewProps = {
+        ...poolView,
+        dashboard: makeDashboard({
+          members: [makeMember({ agentId: "agent-w1" })],
+        }),
+        pool: makePool({
+          workerSummaries: [
+            makeWorker("w1", { state, pauseReason }),
+            makeWorker("w2", { state, pauseReason }),
+          ],
+        }),
+      };
+      for (const [locale, reason] of [
+        ["en", en],
+        ["zh-CN", zh],
+      ] as const) {
+        const tree = renderView(props, locale);
+        assert.equal(textOf(tree, "swarm-member-pause-reason-agent-w1"), reason);
+        assert.equal(textOf(tree, "swarm-pool-worker-pause-reason-w2"), reason);
+        assert.equal(findByTestId(tree, "swarm-members-stopped-section"), null);
+        assert.doesNotMatch(collectText(tree), /Stopped|已停止/);
+        assert.ok(!collectText(tree).includes(pauseReason));
+      }
+    }
+  });
+
+  it("shows the reason and next step in full, in the text color, on every layout and theme", () => {
+    for (const mode of ["dark", "light"] as const) {
+      const theme = makeTheme(mode);
+      for (const layoutMode of ["narrow", "medium", "wide"] as const) {
+        const tree = renderView({
+          ...poolView,
+          dashboard: makeDashboard({
+            members: [makeMember({ agentId: "agent-w1" })],
+          }),
+          pool: makePool({
+            workerSummaries: [
+              makeWorker("w1", { pauseReason: "turn_failed" }),
+              makeWorker("w2", { pauseReason: "closed" }),
+            ],
+          }),
+          theme,
+          layoutMode,
+        });
+        for (const testID of [
+          "swarm-member-stopped-agent-w1",
+          "swarm-pool-worker-stopped-w2",
+        ]) {
+          const notice = findByTestId(tree, testID);
+          const lines = findNodes(notice, ({ type }) => type === "Text");
+          assert.equal(lines.length, 2);
+          for (const { props } of lines) {
+            assert.equal(props.numberOfLines, undefined);
+            assert.equal(
+              flattenStyle(props.style).color,
+              theme.colors.foreground,
+            );
+          }
+          // The copy takes the rest of the row and wraps in it.
+          const [, copy] = notice?.children as readonly VirtualNode[];
+          const { flex, minWidth } = flattenStyle(copy.props.style);
+          assert.deepEqual([flex, minWidth], [1, 0]);
+        }
+      }
+    }
+  });
+
+  it("scrolls to a stopped member", () => {
+    const offsets: number[] = [];
+    const mounted = mountMembersView({
+      ...poolView,
+      dashboard: makeDashboard({
+        members: [makeMember({ agentId: "agent-w1" })],
+      }),
+      pool: makePool({
+        workerSummaries: [makeWorker("w1", { pauseReason: "turn_failed" })],
+      }),
+      scrollTargetMemberId: "agent-w1",
+      scrollRequestSeq: 1,
+      onRequestExternalScroll: (offsetY) => {
+        offsets.push(offsetY);
+        return true;
+      },
+    });
+    for (const [testID, y] of [
+      ["swarm-member-row-agent-w1", 200],
+      ["swarm-members-stopped-list", 30],
+      ["swarm-members-stopped-section", 10],
+    ] as const) {
+      assert.deepEqual(offsets, []);
+      const node = findByTestId(mounted.tree, testID);
+      (node?.props.onLayout as (event: unknown) => void)({
+        nativeEvent: { layout: { y } },
+      });
+    }
+    assert.deepEqual(offsets, [240]);
   });
 
   it("lists workers without a member row in the pool card, outside the member count", () => {
@@ -2381,6 +2660,23 @@ describe("SwarmModeCard worker pool summary (v0.22.0)", () => {
     assert.equal(
       summaryOf(null, pool, "en"),
       "Worker Pool · On Target 4 · Working 2 · Idle 1",
+    );
+  });
+
+  it("adds the workers that have stopped, if there are any", () => {
+    const pool = makePool({
+      workerSummaries: [
+        makeWorker("w1", { state: "working", pauseReason: "turn_failed" }),
+        makeWorker("w2", { state: "idle", pauseReason: "circuit_breaker" }),
+      ],
+    });
+    assert.equal(
+      summaryOf(null, pool),
+      "工人池 · 开启 目标 2 · 工作中 0 · 空闲 1 · 已停止 1",
+    );
+    assert.equal(
+      summaryOf(null, pool, "en"),
+      "Worker Pool · On Target 2 · Working 0 · Idle 1 · Stopped 1",
     );
   });
 });

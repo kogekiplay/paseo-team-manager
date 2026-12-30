@@ -66,6 +66,7 @@ import {
 import {
   buildPeerWakeDisplayModel,
   buildSwarmPoolMetrics,
+  describePeerWakeSummary,
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
@@ -2945,12 +2946,30 @@ export function SwarmPanelSection({
       {poolMetrics ? (
         <View style={styles.pillRow} testID="swarm-panel-pool">
           <View
-            style={[styles.pill, styles.poolPill]}
+            style={[
+              styles.pill,
+              styles.poolPill,
+              poolMetrics.stoppedWorkers > 0 ? styles.pillWarning : null,
+            ]}
             testID="swarm-panel-worker-pool"
           >
-            <Text style={[styles.pillTextMuted, styles.poolPillText]}>
+            <Text
+              style={[
+                poolMetrics.stoppedWorkers > 0
+                  ? styles.pillTextWarning
+                  : styles.pillTextMuted,
+                styles.poolPillText,
+              ]}
+            >
               {[
                 ts("members.workerPool.title"),
+                ...(poolMetrics.stoppedWorkers > 0
+                  ? [
+                      ts("members.workerPool.stopped", {
+                        count: poolMetrics.stoppedWorkers,
+                      }),
+                    ]
+                  : []),
                 ts("members.workerPool.working", {
                   count: poolMetrics.workingWorkers,
                 }),
@@ -3484,6 +3503,10 @@ export function SwarmPanelSection({
                       agentTitleById,
                     );
                     if (!wakeModel) return null;
+                    const wakeSummary = describePeerWakeSummary(
+                      wakeModel.summary,
+                      ts,
+                    );
                     const timeStr = formatSwarmMessageTime(wakeEvent.atMs);
                     const deliveryStyle =
                       wakeModel.deliveryStatus === "failed"
@@ -3542,10 +3565,8 @@ export function SwarmPanelSection({
                             <Text style={styles.mutedText}>{timeStr}</Text>
                           ) : null}
                         </View>
-                        {wakeModel.summary ? (
-                          <Text style={styles.bodyText}>
-                            {wakeModel.summary}
-                          </Text>
+                        {wakeSummary ? (
+                          <Text style={styles.bodyText}>{wakeSummary}</Text>
                         ) : null}
                         <View style={styles.pillRow}>
                           <View style={styles.pill}>

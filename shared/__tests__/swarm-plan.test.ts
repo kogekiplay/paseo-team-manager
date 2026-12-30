@@ -699,6 +699,40 @@ test("worktree creation uses branchName and local refs, then binds the destinati
   assert.ok(!Object.hasOwn(pending.createWorkspaceParams, "baseBranch"));
 });
 
+test("Swarm rejects unrelated host replacements but allows configured candidates, family upgrades and overrides", () => {
+  const item = task();
+  const configured = { ...member(item.roleId).configured, model: "auto/gpt-6.2-astra" };
+  const entry = (provider: string, id: string) => ({
+    provider, label: provider, enabled: true, status: "ready" as const, defaultModeId: null, modes: [], controls: [],
+    models: [{ id, label: id, thinkingOptions: [] }],
+  });
+  const codex = entry("codex", "gpt-5.4");
+  const other = entry("other", "alternative");
+  const active = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, { durationHours: null }));
+  for (const catalog of [[codex], [other]]) {
+    const resolvedMember = resolveTeamMember(configured, catalog, "codex", active);
+    assert.equal(resolvedMember.status, "fallback-host");
+    assert.equal(isSwarmMemberDispatchable(resolvedMember), false);
+    for (const reuseAgentId of [undefined, "idle"]) {
+      assert.partialDeepStrictEqual(dispatch(item, { resolvedMember, reuseAgentId }), { ok: false, reason: "unresolved-model" });
+    }
+  }
+  const family = resolveTeamMember(configured, [entry("codex", "gpt-6.3-astra")], null, active);
+  assert.equal(family.status, "fallback-host");
+  const backup = TeamMemberSchema.parse({ ...configured, additionalModels: [{ provider: "other", model: "alternative" }] });
+  const scoped = resolveSwarmModeState(buildSwarmModeTogglePatch(undefined, true, {
+    durationHours: null, providers: ["other"], providerPolicy: "override",
+  }));
+  for (const resolvedMember of [
+    family, resolveTeamMember(backup, [other], null, active),
+    resolveTeamMember({ ...configured, provider: "auto", model: "" }, [codex], null, active),
+    resolveTeamMember(configured, [codex, other], null, scoped), resolveTeamMember(configured, [other], null, scoped),
+  ]) {
+    assert.equal(isSwarmMemberDispatchable(resolvedMember), true);
+    assert.equal(dispatch(item, { resolvedMember }).ok, true);
+  }
+});
+
 test("a selectable claude/auto is a concrete model for creation, reuse and Swarm provider overrides", () => {
   const item = task();
   const configured = member(item.roleId).configured;

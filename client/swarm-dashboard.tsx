@@ -142,6 +142,7 @@ import {
 } from "./swarm-task-links.tsx";
 import {
   buildSwarmTaskCardModel,
+  canOpenSwarmAgentSession,
   clearTaskHighlightIfMatching,
   INITIAL_TASK_HIGHLIGHT_STATE,
   navigateToSwarmAgent,
@@ -2233,6 +2234,20 @@ export function SwarmDashboardPanel({
     ],
   );
 
+  /** Whether `handleOpenAgentById` would open the session of a navigable member. */
+  const canOpenAgentById = useCallback(
+    (agentId: string, targetWorkspaceId: string | null) =>
+      canOpenSwarmAgentSession(
+        {
+          agentId,
+          ownerWorkspaceId: targetWorkspaceId,
+          currentWorkspaceId: workspaceId,
+        },
+        navCapabilities,
+      ),
+    [navCapabilities, workspaceId],
+  );
+
   const clearScrollRetryTimer = useCallback(() => {
     if (scrollRetryTimerRef.current !== null) {
       clearTimeout(scrollRetryTimerRef.current);
@@ -2544,7 +2559,7 @@ export function SwarmDashboardPanel({
       ...tabState,
       activeTab: "members",
     });
-    // The pool comes first on Members, above any focused member.
+    // Stopped workers and the pool come first on Members, above any focused member.
     scrollViewRef.current?.scrollTo({ y: 0, animated: true });
   }, [setTabState, tabState]);
 
@@ -3479,10 +3494,60 @@ export function SwarmDashboardPanel({
         poolMetricGroup: {
           flexShrink: 1,
         },
+        stoppedNotice: {
+          borderColor: `${theme.colors.statusWarning}80`,
+          backgroundColor: `${theme.colors.statusWarning}18`,
+        },
+        stoppedNoticeCopy: {
+          flex: 1,
+          minWidth: 0,
+          gap: 2,
+        },
+        stoppedNoticeTitle: {
+          color: theme.colors.foreground,
+          fontSize: 12.5,
+          lineHeight: 17,
+          fontWeight: "700",
+        },
+        stoppedNoticeReason: {
+          color: theme.colors.foreground,
+          fontSize: 11.5,
+          lineHeight: 16,
+        },
       }),
     [theme, layoutMode],
   );
   const poolStyles = useMemo(() => createPoolFormStyles(theme), [theme]);
+
+  /** A warning about stopped workers that leads to their rows on Members. */
+  const renderStoppedNotice = ({
+    testID,
+    title,
+    reason,
+    onPress,
+  }: {
+    readonly testID: string;
+    readonly title: string;
+    readonly reason?: string;
+    readonly onPress: () => void;
+  }) => (
+    <Pressable
+      key={testID}
+      testID={testID}
+      accessibilityRole="button"
+      onPress={onPress}
+      style={[styles.noticeBanner, styles.stoppedNotice]}
+    >
+      <Icon name="AlertTriangle" size={14} color={theme.colors.statusWarning} />
+      <View style={styles.stoppedNoticeCopy}>
+        <Text style={styles.stoppedNoticeTitle}>{title}</Text>
+        {reason ? (
+          <Text style={styles.stoppedNoticeReason}>{reason}</Text>
+        ) : null}
+      </View>
+      <Icon name="ChevronRight" size={14} color={theme.colors.statusWarning} />
+    </Pressable>
+  );
 
   const renderTaskCard = (
     task: WorkspaceSwarmTaskSummary,
@@ -3516,6 +3581,9 @@ export function SwarmDashboardPanel({
         }
       : task;
     const poolCard = pool ? buildSwarmTaskCardModel(task) : null;
+    const taskWorkers = (officialMembers.pool?.workers ?? []).filter(
+      (worker) => worker.currentTaskId === task.taskId,
+    );
 
     return (
       <View
@@ -3665,6 +3733,22 @@ export function SwarmDashboardPanel({
               </Text>
             )}
           </View>
+        )}
+
+        {taskWorkers.map(({ workerId, agentId, display, stopReason }) =>
+          stopReason
+            ? renderStoppedNotice({
+                testID: `swarm-task-stopped-${task.taskId}-${workerId}`,
+                title: t("overview.taskWorkerStopped", {
+                  worker: display.fullLabel,
+                }),
+                reason: t(`members.workerPool.pauseReason.${stopReason}`),
+                onPress: () =>
+                  agentId && officialMemberIds.has(agentId)
+                    ? handleViewMemberInMembers(agentId)
+                    : handleOpenWorkerPool(),
+              })
+            : null,
         )}
       </View>
     );
@@ -4352,6 +4436,17 @@ export function SwarmDashboardPanel({
     />
   );
 
+  const renderStoppedWorkersNotice = () => {
+    const count = buildSwarmPoolMetrics(board, pool)?.stoppedWorkers ?? 0;
+    return count > 0
+      ? renderStoppedNotice({
+          testID: "swarm-overview-stopped-workers",
+          title: t("members.workerPool.stoppedTitle", { count }),
+          onPress: handleOpenWorkerPool,
+        })
+      : null;
+  };
+
   /** The run's task pool and workers. Renders nothing for a run without a pool. */
   const renderPoolSection = () => {
     const metrics = buildSwarmPoolMetrics(board, pool);
@@ -4421,6 +4516,16 @@ export function SwarmDashboardPanel({
               count: metrics.idleWorkers,
             }),
           },
+          ...(metrics.stoppedWorkers > 0
+            ? [
+                {
+                  label: t("members.workerPool.stopped", {
+                    count: metrics.stoppedWorkers,
+                  }),
+                  isWarning: true,
+                },
+              ]
+            : []),
         ],
       },
     ];
@@ -4600,6 +4705,7 @@ export function SwarmDashboardPanel({
     if (layoutMode === "wide") {
       return (
         <>
+          {renderStoppedWorkersNotice()}
           {renderPoolSection()}
           <View
             style={styles.wideSplit}
@@ -4639,6 +4745,7 @@ export function SwarmDashboardPanel({
           flushPendingContractScroll();
         }}
       >
+        {renderStoppedWorkersNotice()}
         {renderPoolSection()}
         {renderOtherAgentsSummaryCard()}
         {renderTaskBoard(board)}
@@ -5093,6 +5200,7 @@ export function SwarmDashboardPanel({
               onOpenAgent={(agentId, targetWorkspaceId) =>
                 handleOpenAgentById(agentId, targetWorkspaceId)
               }
+              canOpenAgent={canOpenAgentById}
               onJumpToTask={handleJumpToTask}
               onFilterBoardByMember={handleFilterBoardByMember}
               onFocusMemberInGraph={handleFocusMemberInGraph}

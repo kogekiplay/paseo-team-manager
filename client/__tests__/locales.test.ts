@@ -1223,7 +1223,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
     }
   });
 
-  it("interpolates all 147 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
+  it("interpolates all 149 swarm locale placeholder keys cleanly via Paseo SDK PluginTranslationRuntime in en and zh-CN", () => {
     const swarmEnRaw = JSON.parse(
       fs.readFileSync(path.join(LOCALES_DIR, "swarm.en.json"), "utf8"),
     ) as Record<string, unknown>;
@@ -1375,6 +1375,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "members.workerPool.target": { count: 3 },
       "members.workerPool.working": { count: 3 },
       "members.workerPool.idle": { count: 3 },
+      "members.workerPool.stopped": { count: 3 },
       "members.workerPool.starting": { count: 3 },
       "members.workerPool.blocked": { count: 3 },
       "members.workerPool.paused": { count: 3 },
@@ -1383,12 +1384,13 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       "members.workerPool.currentTask": { taskId: "T-12" },
       "members.workerPool.idleFor": { duration: "3m" },
       "members.workerPool.lastActive": { time: "09:41" },
-      "members.workerPool.pauseReason": { reason: "access denied" },
+      "members.workerPool.stoppedTitle": { count: 3 },
       "members.scale.increaseA11y": { role: "frontend" },
       "members.scale.decreaseA11y": { role: "frontend" },
       "members.scale.change": { role: "frontend", from: 2, to: 5 },
       "members.scale.upNotice": { count: 3 },
       "members.scale.downNotice": { count: 3 },
+      "overview.taskWorkerStopped": { worker: "backend-2" },
       "overview.queue.ready": { count: 3 },
       "overview.queue.waitingDependency": { count: 3 },
       "overview.queue.waitingResource": { count: 3 },
@@ -1419,13 +1421,13 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       );
       assert.equal(
         interpolatedKeys.length,
-        147,
-        "Expected all 147 interpolated swarm locale keys to be covered",
+        149,
+        "Expected all 149 interpolated swarm locale keys to be covered",
       );
       assert.deepEqual(
         Object.keys(explicitParamsByKey).sort(),
         interpolatedKeys.map(([key]) => key).sort(),
-        "Explicit swarm interpolation test table must match all 147 interpolated keys exactly",
+        "Explicit swarm interpolation test table must match all 149 interpolated keys exactly",
       );
 
       for (const locale of ["en", "zh-CN"] as const) {
@@ -2655,6 +2657,7 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
   it("v0.22.0 W4F: covers every pool enum, dashboard surface, and proposal fallback hint in both locales", async () => {
     const { SWARM_EVENT_KINDS } = await import("../../shared/swarm-events.ts");
     const { PoolWorkerStateSchema } = await import("../../shared/swarm-worker-pool.ts");
+    const { SwarmDeliveryStateSchema } = await import("../../shared/swarm-runtime-state.ts");
     const { SwarmBoardErrorCodeSchema, SwarmClaimStatusSchema, SwarmTaskSchema } = await import(
       "../../shared/swarm-board.ts"
     );
@@ -2685,6 +2688,15 @@ describe("client locale resources (en.json & zh-CN.json)", () => {
       ["events.kind", SWARM_EVENT_KINDS],
       // A worker_changed event reports "removed" once the worker leaves the pool.
       ["pool.workerState", [...PoolWorkerStateSchema.options, "removed"]],
+      [
+        "members.workerPool.pauseReason",
+        [
+          ...SwarmDeliveryStateSchema.shape.pausedReason.unwrap().options,
+          // The worker waits for approval, or for a reason that has no wording yet.
+          "awaiting_authorization",
+          "unknown",
+        ],
+      ],
       ["pool.participantStatus", SwarmClaimStatusSchema.options],
       ["board.claimEvent", SwarmClaimStatusSchema.options],
       ["pool.pendingReason", SwarmPendingReasonSchema.options],

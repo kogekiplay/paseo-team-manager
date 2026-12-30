@@ -16,6 +16,11 @@ import {
   type WorkspaceSwarmTaskSummary,
 } from "../../shared/contracts.ts";
 import {
+  SwarmDeliveryStateSchema,
+  SwarmParentAlertKindSchema,
+} from "../../shared/swarm-runtime-state.ts";
+import { PoolWorkerStateSchema } from "../../shared/swarm-worker-pool.ts";
+import {
   createSwarmDashboardPresenceRegistry,
   createSwarmScrollReconciler,
   SWARM_SCROLL_RECONCILE_WINDOW_MS,
@@ -42,6 +47,7 @@ import {
   createSwarmPoolOperationId,
   deduplicateSwarmAgentLabelMap,
   DEFAULT_SWARM_DASHBOARD_TAB_STATE,
+  describePeerWakeSummary,
   formatSwarmCollaborationMessageRoute,
   formatSwarmMessageRouteText,
   isSwarmTaskOwnerInteractive,
@@ -2373,8 +2379,74 @@ describe("v0.22.0 W4B: worker pool projection model", () => {
       desiredWorkers: 5,
       workingWorkers: 3,
       idleWorkers: 2,
+      stoppedWorkers: 0,
       pendingProposals: 1,
     });
+  });
+
+  it("counts a stopped worker only as stopped, whatever state the server still reports", () => {
+    const countWorkers = (
+      state: SwarmPoolWorkerSummary["state"],
+      pauseReason: string,
+    ) => {
+      const metrics = buildSwarmPoolMetrics(
+        makeRunBoard(),
+        makePool({ workerSummaries: [makePoolWorker({ state, pauseReason })] }),
+      );
+      return [
+        metrics?.workingWorkers,
+        metrics?.idleWorkers,
+        metrics?.stoppedWorkers,
+      ];
+    };
+
+    for (const pauseReason of ["turn_failed", "user_canceled", "closed"]) {
+      for (const state of PoolWorkerStateSchema.options) {
+        const isLeaving = state === "retiring" || state === "retired";
+        assert.deepEqual(
+          countWorkers(state, pauseReason),
+          [0, 0, isLeaving ? 0 : 1],
+          `${state} with ${pauseReason}`,
+        );
+      }
+    }
+    for (const pauseReason of [
+      "circuit_breaker",
+      "MODE_CEILING_UNVERIFIED",
+      "BRAND_NEW_CODE",
+    ]) {
+      assert.deepEqual(countWorkers("working", pauseReason), [1, 0, 0]);
+      assert.deepEqual(countWorkers("idle", pauseReason), [0, 1, 0]);
+    }
+  });
+
+  it("puts the code of a wake event into words, and leaves any other summary as it is", () => {
+    const wordingOf = (summary: string | null) =>
+      describePeerWakeSummary(summary, (key) => key);
+
+    for (const code of [
+      ...SwarmDeliveryStateSchema.shape.pausedReason.unwrap().options,
+      ...SwarmParentAlertKindSchema.options.map((kind) => kind.toUpperCase()),
+    ]) {
+      assert.match(
+        wordingOf(code) ?? "",
+        /^events\.wakeDetail\.(?!unknown$)/,
+        `${code} needs wording of its own`,
+      );
+    }
+    // A pause is about the recipient, an alert about the sender.
+    assert.equal(
+      wordingOf("turn_failed"),
+      "events.wakeDetail.recipientTurnFailed",
+    );
+    assert.equal(wordingOf("TURN_FAILED"), "events.wakeDetail.senderTurnFailed");
+
+    assert.equal(wordingOf("BRAND_NEW_CODE"), "events.wakeDetail.unknown");
+    assert.equal(wordingOf("Please review"), "Please review");
+    // The delivery status already says that these were accepted.
+    for (const summary of [null, "", "ACCEPTED"]) {
+      assert.equal(wordingOf(summary), null);
+    }
   });
 
   it("has no pool metrics without a pool, and zero tasks before the first run", () => {

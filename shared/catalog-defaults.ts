@@ -29,6 +29,8 @@ export interface ResolvedTeamMember<Configured extends TeamMember = TeamMember> 
   resolvedPool: ResolvedModelSpec[];
   catalogVerifiedProvider: string | null;
   catalogVerifiedModel?: boolean;
+  /** No explicit slot (including a same-family replacement) survived catalog resolution. */
+  configuredModelsMissing?: boolean;
   status: MemberResolutionStatus;
   fallbackReason: string | null;
   swarmProviderOverridden?: boolean;
@@ -409,15 +411,29 @@ function sanitizeExplicitFeatures(features: ResolvedModelSpec["features"], entry
   }));
 }
 
-function resolveExplicitModel(spec: ResolvedModelSpec, providers: readonly ProviderCatalogEntry[]): {
+interface MemberResolutionOptions {
+  catalogFresh?: boolean;
+  /** Swarm can retain a confirmed miss when the host omits a provider's model list. */
+  knownMissingModels?: ReadonlySet<string>;
+  onModelChecked?: (key: string, available: boolean) => void;
+}
+
+function resolveExplicitModel(
+  spec: ResolvedModelSpec, providers: readonly ProviderCatalogEntry[], options: MemberResolutionOptions,
+): {
   spec: ResolvedModelSpec; fallbackReason: string | null;
 } | null {
-  if (providers.length === 0) return { spec, fallbackReason: null };
+  const key = options.knownMissingModels || options.onModelChecked ? modelSpecKey(spec) : undefined;
+  const knownMissing = key !== undefined && options.knownMissingModels?.has(key);
+  if (providers.length === 0) return knownMissing ? null : { spec, fallbackReason: null };
   const entry = providers.find((candidate) => canonicalProvider(candidate.provider) === canonicalProvider(spec.provider) && isReady(candidate));
   if (!entry) return null;
   const models = entry.models.filter(({ isSelectable }) => isSelectable !== false);
   const model = models.find(({ id }) => id === spec.model) ?? findPreferredModel(models, spec.model, "explicit-fallback");
-  if (!model && entry.models.length > 0) return null;
+  if (entry.models.length && options.catalogFresh !== false) {
+    if (key !== undefined && hasConcreteProviderModel(spec)) options.onModelChecked?.(key, model?.id === spec.model);
+  }
+  if (!model && (entry.models.length > 0 || knownMissing)) return null;
   const modelId = model?.id ?? spec.model;
   const replaced = modelId !== spec.model;
   const validThinking = !model || model.defaultThinkingOptionId === spec.thinkingOptionId ||
@@ -473,8 +489,10 @@ function verifiedPoolProvider(pool: readonly ResolvedModelSpec[], providers: rea
 function resolveBaseTeamMember<Configured extends TeamMember>(
   member: Configured,
   providers: readonly ProviderCatalogEntry[],
-  fallbackProvider?: string | null,
+  fallbackProvider: string | null | undefined,
+  resolution: MemberResolutionOptions,
 ): ResolvedTeamMember<Configured> {
+  let configuredModelsMissing = false;
   function withPool(
     resolvedPool: ResolvedModelSpec[],
     status: MemberResolutionStatus,
@@ -490,6 +508,7 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
       resolvedPool,
       catalogVerifiedProvider: verifiedPoolProvider(resolvedPool, providers),
       catalogVerifiedModel: isCatalogModelVerified(resolvedPool[0], providers),
+      ...(configuredModelsMissing && { configuredModelsMissing }),
       status,
       fallbackReason,
     };
@@ -510,7 +529,7 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
     return withPool([], "unresolved", `No ready provider model matched role ${member.roleId}.`, { modeId: "" });
   }
 
-  const slots = getMemberModelSpecs(member).map((spec) => resolveExplicitModel(spec, providers)).filter((slot) => slot !== null);
+  const slots = getMemberModelSpecs(member).map(spec => resolveExplicitModel(spec, providers, resolution)).filter(slot => slot !== null);
   // Reserve exact matches before considering replacements in configured order.
   const seenModels = new Set(slots.filter(({ fallbackReason }) => !fallbackReason).map(({ spec }) => modelSpecKey(spec)));
   const readyPool: ResolvedModelSpec[] = [];
@@ -526,6 +545,7 @@ function resolveBaseTeamMember<Configured extends TeamMember>(
   }
   if (fallbackReasons.length > 0) return withPool(readyPool, "fallback-host", fallbackReasons.join(" "));
   if (readyPool.length > 0) return withPool(readyPool, "explicit");
+  configuredModelsMissing = hasConcreteProviderModel(member);
   const entry = providers.find((candidate) => canonicalProvider(candidate.provider) === canonicalProvider(member.provider) && isReady(candidate));
   const sameProvider = entry ? resolveRoleFromCatalog(member.roleId, [entry], options) : null;
   const resolved = sameProvider ?? resolveRoleFromCatalog(member.roleId, providers, options);
@@ -567,9 +587,10 @@ export function resolveTeamMember<Configured extends TeamMember>(
   providers: readonly ProviderCatalogEntry[],
   fallbackProvider?: string | null,
   swarmMode?: ResolvedSwarmModeState | null,
-  { catalogFresh = true }: { catalogFresh?: boolean } = {},
+  options: MemberResolutionOptions = {},
 ): ResolvedTeamMember<Configured> {
-  const base = resolveBaseTeamMember(member, providers, fallbackProvider);
+  const { catalogFresh = true } = options;
+  const base = resolveBaseTeamMember(member, providers, fallbackProvider, options);
   // An earlier catalog can resolve the normal model, but cannot authorize scoped Swarm.
   const original = catalogFresh ? base : { ...base, catalogVerifiedProvider: null };
   if (!swarmMode?.active) return original;
@@ -591,6 +612,8 @@ export function resolveTeamMember<Configured extends TeamMember>(
       member, providers.filter(entry => isProviderIncludedInSwarm(entry.provider, swarmMode)),
     );
     if (resolvedPool.length) {
+      // Explicit provider overrides authorize a catalog choice even without a matching configured slot.
+      delete base.configuredModelsMissing;
       const switchedPrimary = resolvedPool[0] !== base.resolvedPool[0];
       if (!switchedPrimary && resolvedPool.length === base.resolvedPool.length) return base;
       return {
@@ -612,7 +635,7 @@ export function resolvePresetMembers(
   providers: readonly ProviderCatalogEntry[],
   fallbackProvider?: string | null,
   swarmMode?: ResolvedSwarmModeState | null,
-  options?: { catalogFresh?: boolean },
+  options?: MemberResolutionOptions,
 ) {
   const resolved = preset.members.map(member => resolveTeamMember(member, providers, fallbackProvider, swarmMode, options));
   return { preset, resolved };

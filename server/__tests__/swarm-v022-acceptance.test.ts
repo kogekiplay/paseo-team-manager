@@ -736,7 +736,8 @@ test("resolved blockers retire the busy Commander's indexed alert, fallback and 
 });
 
 for (const trigger of ["drop_task", "archive", "root-archive", "read"]) {
-  test("A22 queued TURN_FAILED is withdrawn on " + trigger, async t => {
+  test(trigger === "read" ? "A22 queued TURN_FAILED survives read and is withdrawn on its event"
+    : "A22 queued TURN_FAILED is withdrawn on " + trigger, async t => {
     const f = await fixture(t);
     await f.plan({ operationId: "launch", pool: pool(1), tasks: [task("fault")] });
     const agent = f.agent();
@@ -758,6 +759,13 @@ for (const trigger of ["drop_task", "archive", "root-archive", "read"]) {
       await f.runtime.onAgentEnded(f.paseo, archived, true);
     } else {
       success(await f.board({ action: "read" }));
+      const alert = f.state().parentAlerts?.find(item => item.messageId === queued.id);
+      assert.ok(alert?.queuedReceiptPending && alert.throughSeq);
+      assert.equal(f.queue.has(queued.id), true);
+      assert.deepEqual(f.withdrawals, []);
+      const page = success(await f.board({ action: "events", afterSeq: alert.throughSeq - 1 }));
+      assert.ok("events" in page && page.events.some(event =>
+        event.seq === alert.throughSeq && event.summary === "TURN_FAILED" && event.taskId === claim.taskId));
     }
     const withdrawnBy = Date.now() + 2000;
     while (f.queue.has(queued.id) && Date.now() < withdrawnBy) await new Promise(resolve => setTimeout(resolve, 10));

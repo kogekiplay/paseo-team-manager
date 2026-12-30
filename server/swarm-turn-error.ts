@@ -13,6 +13,7 @@ export interface SwarmTurnErrorContext {
 export type SwarmTurnErrorProbeResult = SwarmTurnErrorContext & { detected: boolean; code?: SwarmTurnErrorCode };
 
 const MAX_DIAGNOSTIC_LENGTH = 64 * 1024;
+const MAX_TURN_PAGES = 4;
 const requestError = /^request failed \(code ([45]\d\d)\)(?:\.?$|[:：][ \t]*)/i;
 const proxyError = /^(?:acp-proxy failure|upstream circuit open)(?:\.?$|[:：][ \t]*)/i;
 const providerError = /^(?:(?:API|Provider|Upstream) Error|(?:\*\*)?Codex System Error(?:\*\*)?)(?:[:：]\s*| (?=[45]\d\d\b)|\r?\n|$)/i;
@@ -306,7 +307,7 @@ export function classifyAssistantTurnError(text: string): SwarmTurnErrorCode | n
   return code;
 }
 
-export async function detectSwarmTurnErrorOutput(input: SwarmTurnErrorContext & {
+interface SwarmTurnProbe extends SwarmTurnErrorContext {
   /** Revalidate the captured assignment across the asynchronous timeline read. */
   isCurrent?: () => boolean;
   paseo: HostPaseoApi;
@@ -316,9 +317,49 @@ export async function detectSwarmTurnErrorOutput(input: SwarmTurnErrorContext & 
   turnStartedAtMs?: number | null;
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<SwarmTurnErrorProbeResult> {
+}
+
+type TimelineCursor = { epoch: string; seq: number };
+type Timeline = ReturnType<HostPaseoApi["agents"]["ref"]>["timeline"];
+
+function cursorBeforeTurn(page: Awaited<ReturnType<Timeline["refetch"]>>, turnId: string) {
+  const { entries, epoch } = page;
+  const first = entries.findIndex(entry => entry.turnId === turnId);
+  // If this page starts inside the turn, its first sequence is not a safe anchor.
+  if (page.hasOlder && !entries.some((entry, index) => entry.turnId != null && (first < 0 || index < first))) return;
+  if (first < 0) return page.endCursor ?? (!entries.length && { epoch, seq: page.window?.maxSeq ?? 0 });
+  const seq = entries[first].seqStart - 1;
+  if (seq >= 0) return { epoch, seq };
+}
+
+interface SwarmTurnOutput {
+  turn: "matched" | "different" | "unavailable";
+  userMessage?: boolean;
+  code?: SwarmTurnErrorCode;
+  endCursor?: TimelineCursor;
+}
+
+// turn.before can run before the host records the prompt. Keep just the
+// origin or a cursor from which to read the start of this turn later.
+export async function captureSwarmTurnOrigin(input: SwarmTurnProbe) {
+  const probe = { ...input, findUserMessage: true, captureOrigin: true, timeoutMs: 500 };
+  const start = await inspectSwarmTurnOutput(probe);
+  if (start.turn !== "unavailable" || start.endCursor) return start;
+  return inspectSwarmTurnOutput(probe);
+}
+
+// Read the prompt and the final output from the same tail. A short turn normally
+// takes one read. Plugin-only pages and split turns share a deadline and page cap.
+export async function inspectSwarmTurnOutput(input: SwarmTurnProbe & {
+  findUserMessage?: boolean;
+  captureOrigin?: boolean;
+  originCursor?: TimelineCursor;
+  /** A cold resident callback must prove that the entire turn belongs to its current claim. */
+  claimedAtMs?: number;
+}): Promise<SwarmTurnOutput> {
   const { paseo, agentId, serverId, turnId, turnStartedAtMs, signal, timeoutMs = 1_500 } = input;
-  const none = { detected: false };
+  const none: SwarmTurnOutput = { turn: "unavailable" };
+  const output: SwarmTurnOutput = { turn: "unavailable" };
   try {
     const { claimId, workerEpoch } = input;
     if (!agentId.trim() || !serverId.trim() || signal?.aborted || input.isCurrent?.() === false) return none;
@@ -329,32 +370,95 @@ export async function detectSwarmTurnErrorOutput(input: SwarmTurnErrorContext & 
     if (turnStartedAtMs != null && !Number.isFinite(turnStartedAtMs)) return none;
     const ref = paseo.agents.ref(agentId);
     if (ref.address.serverId !== serverId) return none;
-    const page = await boundedRead(() => ref.timeline.refetch({
-      direction: "tail", limit: 8, projection: "canonical",
+    const deadline = Date.now() + timeoutMs;
+    const verifyClaim = input.claimedAtMs !== undefined;
+    // After a reload there is no saved cursor to revisit the prompt. Use the
+    // full first page when looking for an origin or a claim boundary.
+    const needStart = verifyClaim || (input.findUserMessage && !input.originCursor);
+    let page = await boundedRead(() => ref.timeline.refetch({
+      direction: "tail", limit: needStart ? 200 : 8, projection: "canonical",
     }), signal, timeoutMs);
-    if (input.isCurrent?.() === false || ref.address.serverId !== serverId || page.agentId !== agentId || page.error ||
-        (page.projection !== "canonical" && page.projection !== "projected") ||
-        page.staleCursor || page.gap || page.hasNewer || !Array.isArray(page.entries)) return none;
-
-    // Never look behind a newer turn, a tool invocation, or a successful reply.
-    const targetTurn = turnId ?? page.entries.at(-1)?.turnId;
-    for (let i = page.entries.length - 1; i >= 0; i--) {
-      const entry = page.entries[i];
-      if (entry.turnId !== targetTurn) return none;
-      const item = entry.item;
-      if (["notification", "turn_completed"].includes(item.type)) continue;
-      if (item.type !== "assistant_message") return none;
-      if (turnStartedAtMs != null) {
-        // Only an explicit matching turn ID can disambiguate overlapping clock ranges.
-        const earliest = turnId == null ? turnStartedAtMs : turnStartedAtMs - 1_000;
-        const timestamp = Date.parse(entry.timestamp);
-        if (!Number.isFinite(timestamp) || timestamp < earliest) return none;
+    const { epoch, projection } = page;
+    if (projection !== "canonical" && projection !== "projected") return none;
+    const findUser = input.findUserMessage && turnId != null && projection === "canonical";
+    // Only an explicit matching turn ID can disambiguate overlapping clock ranges.
+    const earliest = turnStartedAtMs == null ? null : turnStartedAtMs - (turnId == null ? 0 : 1_000);
+    let beforeSeq = Infinity;
+    let targetTurn = turnId;
+    let checkedOutput = false;
+    for (let reads = 1; ; reads++) {
+      if (input.isCurrent?.() === false || ref.address.serverId !== serverId || page.agentId !== agentId) return none;
+      if (page.error || page.projection !== projection || page.epoch !== epoch || page.staleCursor || page.gap ||
+          !Array.isArray(page.entries)) return verifyClaim ? none : output;
+      const activeTurn = page.agent?.activeTurn?.turnId;
+      if (reads === 1 && (page.hasNewer || (turnId && activeTurn && activeTurn !== turnId))) return { turn: "different" };
+      if (input.captureOrigin && findUser && epoch) {
+        const cursor = cursorBeforeTurn(page, turnId);
+        if (cursor && cursor.epoch === epoch && Number.isSafeInteger(cursor.seq) && cursor.seq >= 0) {
+          output.endCursor = { epoch, seq: cursor.seq };
+        }
       }
-      const code = classifyAssistantTurnError(item.text);
-      return code ? { detected: true, code, ...(claimId && { claimId }), ...(workerEpoch && { workerEpoch }) } : none;
+      for (let i = page.entries.length - 1; i >= 0; i--) {
+        const entry = page.entries[i];
+        const item = entry.item;
+        if (entry.turnId == null && item.type === "plugin") continue;
+        if (output.turn !== "matched" && turnId == null) targetTurn = entry.turnId;
+        if (entry.turnId !== targetTurn) {
+          if (output.turn !== "matched") output.turn = "different";
+          return output;
+        }
+        if (input.claimedAtMs !== undefined) {
+          const time = Date.parse(entry.timestamp);
+          if (!Number.isFinite(time) || time < input.claimedAtMs) return none;
+        }
+        output.turn = "matched";
+        if (findUser && item.type === "user_message") {
+          output.userMessage = true;
+          if (!verifyClaim) return output;
+        }
+        if (checkedOutput || ["notification", "turn_completed"].includes(item.type)) continue;
+        // The search for a prompt may continue past a tool call or normal reply.
+        // The search for a terminal error must stop here.
+        checkedOutput = true;
+        if (item.type === "assistant_message" && (earliest == null || Date.parse(entry.timestamp) >= earliest)) {
+          output.code = classifyAssistantTurnError(item.text) ?? undefined;
+        }
+        if (!findUser && !verifyClaim) return output;
+      }
+      if (input.captureOrigin) return output;
+      const cursor = page.startCursor;
+      if (reads >= MAX_TURN_PAGES || !page.hasOlder || !page.entries.length || !cursor || cursor.epoch !== epoch ||
+          !Number.isSafeInteger(cursor.seq) || cursor.seq >= beforeSeq) break;
+      beforeSeq = cursor.seq;
+      page = await boundedRead(() => ref.timeline.refetch({
+        direction: "before", cursor, limit: 200, projection,
+      }), signal, deadline - Date.now());
+    }
+    if (verifyClaim && page.hasOlder) return none;
+    // A large turn can push its prompt out of even the bounded backward scan.
+    const cursor = input.originCursor;
+    if (findUser && output.turn === "matched" && page.hasOlder && cursor && cursor.epoch === epoch) {
+      const first = await boundedRead(() => ref.timeline.refetch({
+        direction: "after", cursor, limit: 200, projection,
+      }), signal, deadline - Date.now());
+      if (input.isCurrent?.() === false || ref.address.serverId !== serverId || first.agentId !== agentId) return none;
+      if (first.error || first.projection !== projection || first.epoch !== epoch || first.staleCursor ||
+          first.reset || first.gap) return output;
+      for (const entry of first.entries) {
+        if (entry.turnId == null && entry.item.type === "plugin") continue;
+        if (entry.turnId !== turnId) break;
+        if (entry.item.type === "user_message") return { ...output, userMessage: true };
+      }
     }
   } catch {
     // Host reads are best-effort. Neither the timeline nor error details leave the probe.
+    if (input.claimedAtMs !== undefined) return none;
   }
-  return none;
+  return output;
+}
+
+export async function detectSwarmTurnErrorOutput(input: SwarmTurnProbe): Promise<SwarmTurnErrorProbeResult> {
+  const { claimId, workerEpoch } = input;
+  const { code } = await inspectSwarmTurnOutput(input);
+  return code ? { detected: true, code, ...(claimId && { claimId }), ...(workerEpoch && { workerEpoch }) } : { detected: false };
 }

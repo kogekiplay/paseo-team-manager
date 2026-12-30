@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
-  classifyAssistantTurnError, detectSwarmTurnErrorOutput, SWARM_TURN_ERROR_CODES, type SwarmTurnErrorCode,
+  captureSwarmTurnOrigin, classifyAssistantTurnError, detectSwarmTurnErrorOutput, SWARM_TURN_ERROR_CODES, type SwarmTurnErrorCode,
 } from "../swarm-turn-error.ts";
 
 // 4c028d5e emitted this as assistant text. Substitute the host and private diagnostic data.
@@ -616,6 +616,53 @@ test("only the last assistant output of the requested tail turn can report a fai
   }
   const paseo = host(async () => page(old, ok, current));
   assert.deepEqual(await detectSwarmTurnErrorOutput({ paseo, ...turn }), { detected: true, code: "upstream_timeout" });
+});
+
+test("unscoped plugin rows do not hide a terminal error or extend the search beyond the last output", async () => {
+  const plugins = [{ item: { type: "plugin" } }, { turnId: null, item: { type: "plugin" } }];
+  const error = assistant(proxyFailure);
+  const probe = (entries: unknown[], turnId: string | null = turn.turnId) => detectSwarmTurnErrorOutput({
+    ...turn, turnId, turnStartedAtMs: started, paseo: host(async () => page(error, ...entries, ...plugins)),
+  });
+  for (const id of [turn.turnId, null]) {
+    assert.deepEqual(await probe(plugins, id), { detected: true, code: "upstream_timeout" });
+    for (const boundary of [
+      assistant("Done"), { item: { type: "assistant_message", text: "Done" } },
+      { item: { type: "tool_call" } }, { turnId: turn.turnId, item: { type: "tool_call" } },
+      { turnId: "next", item: { type: "plugin" } }, { turnId: "next", item: { type: "notification" } },
+    ]) assert.deepEqual(await probe([boundary], id), undetected);
+  }
+});
+
+test("the origin cursor precedes the first observed row of an already active turn", async () => {
+  const epoch = "origin";
+  const entries = [
+    { ...assistant("done", "previous"), seqStart: 21, seqEnd: 22 },
+    { turnId: turn.turnId, seqStart: 23, seqEnd: 25, item: { type: "tool_call" } },
+    { ...assistant("working"), seqStart: 26, seqEnd: 26 },
+  ];
+  const paseo = host(async () => ({ ...page(...entries), epoch, startCursor: { epoch, seq: 21 },
+    endCursor: { epoch, seq: 26 }, hasOlder: true }));
+  const origin = await captureSwarmTurnOrigin({ paseo, ...turn });
+  assert.deepEqual(origin.endCursor, { epoch, seq: 22 });
+});
+
+test("a page full of plugins can be followed back to the last reply in the same timeline", async () => {
+  let reads = 0;
+  const plugin = { item: { type: "plugin" } };
+  let epoch = "one";
+  const paseo = host(async request => {
+    reads++;
+    if (reads === 1) return { ...page(...Array(8).fill(plugin)), epoch: "one", hasOlder: true,
+      startCursor: { epoch: "one", seq: 10 } };
+    assert.partialDeepStrictEqual(request, { direction: "before", cursor: { epoch: "one", seq: 10 } });
+    return { ...page(assistant(proxyFailure), plugin), epoch, hasNewer: true };
+  });
+  assert.deepEqual(await detectSwarmTurnErrorOutput({ paseo, ...turn }), { detected: true, code: "upstream_timeout" });
+  assert.equal(reads, 2);
+  reads = 0;
+  epoch = "reset";
+  assert.deepEqual(await detectSwarmTurnErrorOutput({ paseo, ...turn }), undetected);
 });
 
 test("a missing hook turn ID cannot cross a new turn or user or agent message", async () => {

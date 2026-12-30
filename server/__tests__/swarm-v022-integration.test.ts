@@ -624,7 +624,8 @@ test("TURN_FAILED reaches the host queue and drop_task withdraws the exact messa
 });
 
 for (const trigger of ["drop_task", "read", "worker-close", "root-close"]) {
-  test("cold restart recovers a queued TURN_FAILED and withdraws it once on " + trigger, async t => {
+  test("cold restart recovers a queued TURN_FAILED and withdraws it once on " +
+    (trigger === "read" ? "its event after read" : trigger), async t => {
     const f = await fixture(t);
     const { agent, claim, queued } = await enqueueTurnFailure(f);
     const expectedVersion = f.state().board.tasks[0].version;
@@ -640,7 +641,18 @@ for (const trigger of ["drop_task", "read", "worker-close", "root-close"]) {
       success(await f.board({ action: "resolve", resolution: "drop_task", taskId: claim.taskId,
         expectedVersion, attempt: 1, operationId: "drop-cold" }));
     } else if (trigger === "read") {
-      success(await f.board({ action: "read" }));
+      const read = success(await f.board({ action: "read" }));
+      const alert = f.state().parentAlerts?.find(item => item.messageId === queued.id);
+      assert.ok(alert?.queuedReceiptPending && alert.throughSeq);
+      assert.equal(f.queue.has(queued.id), true);
+      assert.deepEqual(f.withdrawals, []);
+      assert.partialDeepStrictEqual(read, { pausedMembers: [
+        { agentId: agent.id, roleId, taskId: claim.taskId, attempt: claim.taskAttempt, reason: "turn_failed" },
+      ] });
+      success(await f.board({ action: "read", taskId: claim.taskId }));
+      assert.equal(f.queue.has(queued.id), true);
+      const page = success(await f.board({ action: "events", afterSeq: alert.throughSeq - 1 }));
+      assert.ok("events" in page && page.events.some(event => event.seq === alert.throughSeq && event.summary === "TURN_FAILED"));
     } else {
       const closing = trigger === "root-close" ? f.root : agent;
       closing.status = "closed";

@@ -203,7 +203,11 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
   if (board.brief?.status !== "pending" &&
       (!board.tasks.length || !checkSwarmBriefPlan(board.brief, board).ok)) return skip();
   if (stallState.reminderCount >= limits.maxStallReminders) stallState.paused = true;
-  if (stallState.paused) return skip();
+  // A pause without a reminder timestamp records NO_SAFE_ACTOR. Keep checking
+  // for a recovered actor without spending a reminder or relying on journal retention.
+  if (stallState.paused && (stallState.lastReminderAtMs !== null || stallState.reminderCount >= limits.maxStallReminders)) {
+    return skip();
+  }
   const directory = swarmRoutingDirectory(input);
   const members = input.members.flatMap(host => {
     const binding = directory.get(host.agentId);
@@ -268,7 +272,13 @@ export function evaluateSwarmStall(input: SwarmStallInput): SwarmStallResult {
       input.executionLeases?.some(lease => lease.status === "active") || input.workerPool?.leases.some(lease => lease.status === "active") ||
       hasUnsettledPoolWorkers(input) || hasUnsettledParentAlerts(input) || hasUnsettledSwarmDispatch(input))) return retry();
   const actor = chooseActor(input, eligible);
-  if (!actor) return { ...skip(nowMs + limits.stallAfterMs), uiOnly: true };
+  if (!actor) {
+    const next = skip(nowMs + limits.stallAfterMs);
+    if (stallState.paused) return next;
+    stallState.paused = true;
+    stallState.lastReminderAtMs = null;
+    return { ...next, uiOnly: true };
+  }
   stallState.reminderCount++;
   stallState.lastReminderAtMs = nowMs;
   stallState.paused = (settled && actor.reason === "review") || stallState.reminderCount >= limits.maxStallReminders;

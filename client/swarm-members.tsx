@@ -28,6 +28,7 @@ import {
 } from "./swarm-board-model.ts";
 import {
   createSwarmPoolOperationId,
+  resolveSwarmWorkerPauseReason,
   type SwarmDashboardLayoutMode,
 } from "./swarm-dashboard-model.ts";
 import {
@@ -108,6 +109,14 @@ export interface SwarmMembersViewProps {
   } | null;
   readonly theme: PluginTheme;
   readonly onOpenAgent?: (agentId: string, workspaceId: string | null) => void;
+  /**
+   * Whether `onOpenAgent` gets to the session itself here. A stopped worker's row
+   * sends the user there only if so. Without it, every session counts as in reach.
+   */
+  readonly canOpenAgent?: (
+    agentId: string,
+    workspaceId: string | null,
+  ) => boolean;
   readonly onJumpToTask?: (taskId: string) => void;
   readonly onFilterBoardByMember?: (agentId: string) => void;
   readonly onFocusMemberInGraph?: (agentId: string) => void;
@@ -268,6 +277,23 @@ function getWorkerStateColor(
   }
 }
 
+/** The status shown for a worker. A stop outranks the state the server still reports. */
+function describeWorkerStatus(
+  { state, stopReason }: SwarmPoolWorkerItem,
+  theme: PluginTheme,
+  t: SwarmTranslator,
+): { readonly label: string; readonly color: string } {
+  return stopReason
+    ? {
+        label: t("members.workerPool.stoppedStatus"),
+        color: theme.colors.statusWarning,
+      }
+    : {
+        label: t(`pool.workerState.${state}`),
+        color: getWorkerStateColor(state, theme.colors),
+      };
+}
+
 function getHistoryOutcomeColor(
   outcome: SwarmMemberHistoryTask["outcome"],
   colors: PluginTheme["colors"],
@@ -302,6 +328,14 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       borderRadius: 10,
       borderWidth: 1,
       borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+      gap: 10,
+    },
+    stoppedSectionCard: {
+      padding: isNarrow ? 10 : 12,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: `${theme.colors.statusWarning}80`,
       backgroundColor: theme.colors.surface1,
       gap: 10,
     },
@@ -379,6 +413,22 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
       fontSize: 11,
       lineHeight: 15,
       flex: 1,
+    },
+    stopNoticeCopy: {
+      flex: 1,
+      minWidth: 0,
+      gap: 2,
+    },
+    stopReasonText: {
+      color: theme.colors.foreground,
+      fontSize: 11.5,
+      lineHeight: 16,
+      fontWeight: "700",
+    },
+    stopNextStepText: {
+      color: theme.colors.foreground,
+      fontSize: 11.5,
+      lineHeight: 16,
     },
     groupBlock: {
       gap: 6,
@@ -851,7 +901,10 @@ interface WorkerProgressProps extends MemberPartProps {
   readonly rowId: string;
 }
 
-/** The task a pool worker holds now, how many it has completed, and why it is paused. */
+/**
+ * The task a pool worker holds now, how many it has completed, and why it is on
+ * hold. A worker that has stopped gets a `WorkerStopNotice` instead of the last part.
+ */
 function WorkerProgress({
   worker,
   testIdPrefix,
@@ -862,6 +915,9 @@ function WorkerProgress({
   onJumpToTask,
 }: WorkerProgressProps) {
   const { currentTaskId } = worker;
+  const pauseReason = worker.stopReason
+    ? null
+    : resolveSwarmWorkerPauseReason(worker);
   return (
     <>
       {currentTaskId ? (
@@ -894,15 +950,55 @@ function WorkerProgress({
         </Text>
       </View>
 
-      {worker.pauseReason ? (
+      {pauseReason ? (
         <Text
           testID={`${testIdPrefix}-pause-reason-${rowId}`}
           style={styles.mutedText}
         >
-          {t("members.workerPool.pauseReason", { reason: worker.pauseReason })}
+          {t(`members.workerPool.pauseReason.${pauseReason}`)}
         </Text>
       ) : null}
     </>
+  );
+}
+
+interface WorkerStopNoticeProps extends WorkerProgressProps {
+  readonly canOpenSession: boolean;
+}
+
+/** Why a worker has stopped and what to do about it. Renders nothing for any other. */
+function WorkerStopNotice({
+  worker: { stopReason },
+  testIdPrefix,
+  rowId,
+  canOpenSession,
+  theme,
+  styles,
+  t,
+}: WorkerStopNoticeProps) {
+  if (!stopReason) return null;
+  // A closed session can't be opened either, and its reason already says so.
+  const nextStep =
+    canOpenSession || stopReason === "closed" ? stopReason : "unreachable";
+  return (
+    <View
+      testID={`${testIdPrefix}-stopped-${rowId}`}
+      style={styles.noticeBanner}
+    >
+      <Icon
+        name="AlertTriangle"
+        size={13}
+        color={theme.colors.statusWarning}
+      />
+      <View style={styles.stopNoticeCopy}>
+        <Text style={styles.stopReasonText}>
+          {t(`members.workerPool.pauseReason.${stopReason}`)}
+        </Text>
+        <Text style={styles.stopNextStepText}>
+          {t(`members.workerPool.nextStep.${nextStep}`)}
+        </Text>
+      </View>
+    </View>
   );
 }
 
@@ -1121,12 +1217,12 @@ function OfficialMemberRow({
   onIndentLayout,
 }: OfficialMemberRowProps) {
   const { poolWorker, historyTasks = [] } = member;
-  const statusColor = poolWorker
-    ? getWorkerStateColor(poolWorker.state, theme.colors)
-    : getStatusColor(member.statusBadge, theme.colors);
-  const statusLabel = poolWorker
-    ? t(`pool.workerState.${poolWorker.state}`)
-    : t(getStatusLabelKey(member.statusBadge));
+  const { label: statusLabel, color: statusColor } = poolWorker
+    ? describeWorkerStatus(poolWorker, theme, t)
+    : {
+        label: t(getStatusLabelKey(member.statusBadge)),
+        color: getStatusColor(member.statusBadge, theme.colors),
+      };
   const roleKindLabel = t(getRoleKindLabelKey(member.roleKind));
   const showRoleIdPill = Boolean(
     member.roleId &&
@@ -1138,6 +1234,9 @@ function OfficialMemberRow({
       !directoryRevoked &&
       onOpenAgent,
   );
+  // With its session out of reach, a stopped worker gets no dead button or hint,
+  // since its notice names another way on.
+  const offersSession = canOpenSession || !poolWorker?.stopReason;
   const showDegradedStats =
     member.interactions.degraded || isLegacyServer;
   const peerSegment = formatPeerCountSegment(
@@ -1336,7 +1435,7 @@ function OfficialMemberRow({
         </View>
       </View>
 
-      {member.isCrossWorkspace && member.agentWorkspaceId ? (
+      {offersSession && member.isCrossWorkspace && member.agentWorkspaceId ? (
         <Text style={styles.mutedText}>
           {t("members.crossWorkspaceOpenHint", {
             workspaceId: member.agentWorkspaceId,
@@ -1345,56 +1444,71 @@ function OfficialMemberRow({
       ) : null}
 
       {poolWorker ? (
-        <WorkerAuthorization
-          worker={poolWorker}
-          controls={authorization}
-          theme={theme}
-          styles={styles}
-          t={t}
-        />
+        <>
+          <WorkerStopNotice
+            worker={poolWorker}
+            testIdPrefix="swarm-member"
+            rowId={member.agentId}
+            canOpenSession={canOpenSession}
+            theme={theme}
+            styles={styles}
+            t={t}
+          />
+          <WorkerAuthorization
+            worker={poolWorker}
+            controls={authorization}
+            theme={theme}
+            styles={styles}
+            t={t}
+          />
+        </>
       ) : null}
 
       <View style={styles.actionsRow}>
-        <Pressable
-          testID={`swarm-member-open-${member.agentId}`}
-          accessibilityRole="button"
-          accessibilityState={{ disabled: !canOpenSession }}
-          accessibilityLabel={t("members.openSessionAction")}
-          accessibilityHint={
-            !member.navigable
-              ? t("members.sessionNotNavigableHint")
-              : undefined
-          }
-          disabled={!canOpenSession}
-          onPress={
-            canOpenSession
-              ? () => onOpenAgent?.(member.agentId, member.agentWorkspaceId)
-              : undefined
-          }
-          style={[
-            styles.actionBtn,
-            canOpenSession ? styles.actionBtnPrimary : styles.actionBtnDisabled,
-          ]}
-        >
-          <Icon
-            name={member.isCrossWorkspace ? "FolderGit2" : "ExternalLink"}
-            size={11}
-            color={
-              canOpenSession
-                ? theme.colors.accent
-                : theme.colors.foregroundMuted
+        {offersSession ? (
+          <Pressable
+            testID={`swarm-member-open-${member.agentId}`}
+            accessibilityRole="button"
+            accessibilityState={{ disabled: !canOpenSession }}
+            accessibilityLabel={t("members.openSessionAction")}
+            accessibilityHint={
+              !member.navigable
+                ? t("members.sessionNotNavigableHint")
+                : undefined
             }
-          />
-          <Text
-            style={
+            disabled={!canOpenSession}
+            onPress={
               canOpenSession
-                ? styles.actionBtnPrimaryText
-                : styles.actionBtnDisabledText
+                ? () => onOpenAgent?.(member.agentId, member.agentWorkspaceId)
+                : undefined
             }
+            style={[
+              styles.actionBtn,
+              canOpenSession
+                ? styles.actionBtnPrimary
+                : styles.actionBtnDisabled,
+            ]}
           >
-            {t("members.openSessionAction")}
-          </Text>
-        </Pressable>
+            <Icon
+              name={member.isCrossWorkspace ? "FolderGit2" : "ExternalLink"}
+              size={11}
+              color={
+                canOpenSession
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted
+              }
+            />
+            <Text
+              style={
+                canOpenSession
+                  ? styles.actionBtnPrimaryText
+                  : styles.actionBtnDisabledText
+              }
+            >
+              {t("members.openSessionAction")}
+            </Text>
+          </Pressable>
+        ) : null}
 
         <Pressable
           testID={`swarm-member-messages-${member.agentId}`}
@@ -1708,6 +1822,7 @@ const POOL_ROLE_COUNTS = [
   { key: "working", state: "working", rare: false },
   { key: "idle", state: "idle", rare: false },
   { key: "starting", state: "opening", rare: false },
+  { key: "stopped", state: "paused", rare: true },
   { key: "blocked", state: "blocked", rare: true },
   { key: "paused", state: "paused", rare: true },
   { key: "retiring", state: "retiring", rare: true },
@@ -1901,7 +2016,7 @@ function UnlistedWorkerRow({
   onJumpToTask,
 }: UnlistedWorkerRowProps) {
   const { workerId, display, historyTasks } = worker;
-  const stateColor = getWorkerStateColor(worker.state, theme.colors);
+  const status = describeWorkerStatus(worker, theme, t);
   return (
     <View
       testID={`swarm-pool-worker-row-${workerId}`}
@@ -1916,7 +2031,10 @@ function UnlistedWorkerRow({
               color={theme.colors.foreground}
             />
             <View
-              style={[styles.statusDotOverlay, { backgroundColor: stateColor }]}
+              style={[
+                styles.statusDotOverlay,
+                { backgroundColor: status.color },
+              ]}
             />
           </View>
           <View style={styles.nameLine}>
@@ -1936,8 +2054,8 @@ function UnlistedWorkerRow({
         </View>
         <StatusPill
           testID={`swarm-pool-worker-status-${workerId}`}
-          label={t(`pool.workerState.${worker.state}`)}
-          color={stateColor}
+          label={status.label}
+          color={status.color}
           styles={styles}
         />
       </View>
@@ -1953,6 +2071,17 @@ function UnlistedWorkerRow({
           onJumpToTask={onJumpToTask}
         />
       </View>
+
+      {/* The dashboard can only open sessions that have a member row. */}
+      <WorkerStopNotice
+        worker={worker}
+        testIdPrefix="swarm-pool-worker"
+        rowId={workerId}
+        canOpenSession={false}
+        theme={theme}
+        styles={styles}
+        t={t}
+      />
 
       <WorkerAuthorization
         worker={worker}
@@ -2255,7 +2384,13 @@ function WorkerPoolCard({
 
 interface MemberRowLayoutMeta {
   readonly y: number;
-  readonly groupKey: "commander" | "leads" | "workers" | "orphan-helpers" | "other";
+  readonly groupKey:
+    | "stopped"
+    | "commander"
+    | "leads"
+    | "workers"
+    | "orphan-helpers"
+    | "other";
   readonly leadGroupKey?: string;
   readonly indentKey?: string;
 }
@@ -2265,7 +2400,8 @@ interface MemberRowLayoutMeta {
  * Renders two strictly isolated sections:
  * - Section A: Official Swarm members (Root -> Leads + indented Helpers -> Workers -> Orphan Helpers).
  * - Section B: Active subagents outside the current task board (`otherAgents`), with independent counts.
- * With a v0.22 `pool`, a worker pool card comes before both.
+ * With a v0.22 `pool`, a worker pool card comes before both, and above it a section
+ * for stopped workers, if there are any.
  */
 export function SwarmMembersView({
   board,
@@ -2293,6 +2429,7 @@ export function SwarmMembersView({
   poolActionNotice = null,
   theme,
   onOpenAgent,
+  canOpenAgent = () => true,
   onJumpToTask,
   onFilterBoardByMember,
   onFocusMemberInGraph,
@@ -2398,6 +2535,10 @@ export function SwarmMembersView({
   const activeContainerKeys = useMemo(() => {
     const keys = new Set<string>();
     if (directoryRevoked) return keys;
+    if (officialModel.stoppedRows.length > 0) {
+      keys.add("stopped-section");
+      keys.add("stopped-list");
+    }
     keys.add("official-section");
     if (officialModel.orderedRows.length > 0) {
       keys.add("official-groups");
@@ -2442,6 +2583,7 @@ export function SwarmMembersView({
     officialModel.leadGroups,
     officialModel.orderedRows.length,
     officialModel.orphanHelpers,
+    officialModel.stoppedRows.length,
     otherModel.items.length,
   ]);
 
@@ -2479,8 +2621,8 @@ export function SwarmMembersView({
     const containers = containerYRef.current;
     const liveContainers = activeContainerKeysRef.current;
     const requiredKeys: string[] =
-      meta.groupKey === "other"
-        ? ["other-section", "other-list"]
+      meta.groupKey === "other" || meta.groupKey === "stopped"
+        ? [`${meta.groupKey}-section`, `${meta.groupKey}-list`]
         : [
             "official-section",
             "official-groups",
@@ -2645,6 +2787,10 @@ export function SwarmMembersView({
         }
       : null;
   const runActive = !board || board.status === "active";
+  const unlistedStoppedWorkers =
+    officialModel.pool?.unlistedStoppedWorkers ?? [];
+  const stoppedCount =
+    officialModel.stoppedRows.length + unlistedStoppedWorkers.length;
   const authorization =
     onDecideAuthorization && runActive
       ? {
@@ -2681,6 +2827,71 @@ export function SwarmMembersView({
           <Text style={styles.noticeMutedText}>
             {t("dashboard.directoryIncompleteNotice")}
           </Text>
+        </View>
+      ) : null}
+
+      {stoppedCount > 0 ? (
+        <View
+          testID="swarm-members-stopped-section"
+          onLayout={(event: LayoutChangeEvent) =>
+            recordContainerY("stopped-section", event.nativeEvent.layout.y)
+          }
+          style={styles.stoppedSectionCard}
+        >
+          <View style={styles.sectionHeaderLeft}>
+            <Icon
+              name="AlertTriangle"
+              size={14}
+              color={theme.colors.statusWarning}
+            />
+            <Text
+              testID="swarm-members-stopped-title"
+              style={styles.sectionTitle}
+            >
+              {t("members.workerPool.stoppedTitle", { count: stoppedCount })}
+            </Text>
+          </View>
+          <View
+            testID="swarm-members-stopped-list"
+            onLayout={(event: LayoutChangeEvent) =>
+              recordContainerY("stopped-list", event.nativeEvent.layout.y)
+            }
+            style={styles.listGap}
+          >
+            {officialModel.stoppedRows.map((member) => (
+              <OfficialMemberRow
+                key={`stopped-${member.agentId}`}
+                member={member}
+                focused={focusedMemberId === member.agentId}
+                isLegacyServer={effectiveIsLegacyServer}
+                directoryRevoked={directoryRevoked}
+                theme={theme}
+                styles={styles}
+                t={t}
+                onOpenAgent={
+                  canOpenAgent(member.agentId, member.agentWorkspaceId)
+                    ? onOpenAgent
+                    : undefined
+                }
+                onJumpToTask={onJumpToTask}
+                onFilterBoardByMember={onFilterBoardByMember}
+                onFocusMemberInGraph={onFocusMemberInGraph}
+                onRowLayout={(y) =>
+                  recordRowLayout(member.agentId, { y, groupKey: "stopped" })
+                }
+              />
+            ))}
+            {unlistedStoppedWorkers.map((worker) => (
+              <UnlistedWorkerRow
+                key={`stopped-${worker.workerId}`}
+                worker={worker}
+                theme={theme}
+                styles={styles}
+                t={t}
+                onJumpToTask={onJumpToTask}
+              />
+            ))}
+          </View>
         </View>
       ) : null}
 

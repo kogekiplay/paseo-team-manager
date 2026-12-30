@@ -158,7 +158,7 @@ export interface SwarmStoreOptions {
 // An absent second argument denotes the in-memory markReconciled publication.
 // Only committed transitions into a binding count, including SDK recovery.
 type BindingChange = { runId: string; taskId: string; attempt: number };
-type Listener = (event: SwarmStoreChangeEvent, bindings?: readonly BindingChange[]) => void;
+type Listener = (event: SwarmStoreChangeEvent, bindings?: readonly BindingChange[], previous?: SwarmRootRuntimeState) => void;
 type Reason = SwarmStoreChangeEvent["reason"];
 type Queue = Map<string, Promise<void>>;
 
@@ -1252,6 +1252,7 @@ export class SwarmStore {
   }
 
   private publish(key: string, state: SwarmRootRuntimeState, reason: Reason, bindings?: readonly BindingChange[]): SwarmStoreResult {
+    const previous = this.roots.get(key);
     this.cacheRoot(key, state);
     const { serverId, rootCommanderId, runId, generation, revision, status } = state.board;
     const event = Object.freeze({ serverId, rootCommanderId, runId, generation, revision, status,
@@ -1259,7 +1260,7 @@ export class SwarmStore {
     this.lock.exit(() => {
       for (const listener of this.listeners) {
         void Promise.resolve().then(() => {
-          if (this.listeners.has(listener)) return listener(event, bindings);
+          if (this.listeners.has(listener)) return listener(event, bindings, previous);
         }).catch(() => {});
       }
     });

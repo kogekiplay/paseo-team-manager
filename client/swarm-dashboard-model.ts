@@ -5,6 +5,7 @@ import type {
   SwarmDashboardProjectionV1,
   SwarmPoolDetailOutput,
   SwarmPoolProjection,
+  SwarmPoolWorkerSummary,
   SwarmUpdatesEvent,
   WorkspaceSwarmBoardSummary,
   WorkspaceSwarmContractSummary,
@@ -1427,6 +1428,53 @@ export function mergeSwarmPoolIntoBoard(
   };
 }
 
+/** Why a worker has stopped: its turn failed, the user canceled it, or its session is gone. */
+export type SwarmWorkerStopReason = "turn_failed" | "user_canceled" | "closed";
+
+/** A pause that has its own wording. Any other code reads as `unknown`. */
+export type SwarmWorkerPauseReason =
+  | SwarmWorkerStopReason
+  | "circuit_breaker"
+  | "awaiting_authorization"
+  | "unknown";
+
+/** Turns the server's pause code into one the UI has words for. Null without a pause. */
+export function resolveSwarmWorkerPauseReason({
+  pauseReason,
+}: Pick<SwarmPoolWorkerSummary, "pauseReason">): SwarmWorkerPauseReason | null {
+  switch (pauseReason) {
+    case undefined:
+    case "":
+      return null;
+    case "turn_failed":
+    case "user_canceled":
+    case "closed":
+    case "circuit_breaker":
+      return pauseReason;
+    case "MODE_CEILING_UNVERIFIED":
+      return "awaiting_authorization";
+    default:
+      return "unknown";
+  }
+}
+
+/**
+ * The one definition of a stopped worker, for every count, row, and notice. The
+ * server keeps such a worker in its old state, often `working`. Null while the
+ * worker runs, waits for an automatic retry, or is leaving the pool.
+ */
+export function resolveSwarmWorkerStopReason(
+  worker: Pick<SwarmPoolWorkerSummary, "state" | "pauseReason">,
+): SwarmWorkerStopReason | null {
+  if (worker.state === "retiring" || worker.state === "retired") return null;
+  const reason = resolveSwarmWorkerPauseReason(worker);
+  return reason === "turn_failed" ||
+    reason === "user_canceled" ||
+    reason === "closed"
+    ? reason
+    : null;
+}
+
 /** Headline numbers of a run with a worker pool. */
 export interface SwarmPoolMetrics {
   readonly totalTasks: number;
@@ -1439,9 +1487,11 @@ export interface SwarmPoolMetrics {
   readonly pendingTasks: number;
   /** Target headcount over all roles. */
   readonly desiredWorkers: number;
-  /** Workers that hold a task: `assigned` or `working`. */
+  /** Workers that hold a task and have not stopped: `assigned` or `working`. */
   readonly workingWorkers: number;
   readonly idleWorkers: number;
+  /** Workers that have stopped, whatever state the server still reports for them. */
+  readonly stoppedWorkers: number;
   /** Proposals waiting for a decision. They also count as pending tasks. */
   readonly pendingProposals: number;
 }
@@ -1458,8 +1508,11 @@ export function buildSwarmPoolMetrics(
   if (!pool) return null;
   let workingWorkers = 0;
   let idleWorkers = 0;
-  for (const { state } of pool.workerSummaries) {
-    if (state === "assigned" || state === "working") workingWorkers += 1;
+  let stoppedWorkers = 0;
+  for (const worker of pool.workerSummaries) {
+    const { state } = worker;
+    if (resolveSwarmWorkerStopReason(worker)) stoppedWorkers += 1;
+    else if (state === "assigned" || state === "working") workingWorkers += 1;
     else if (state === "idle") idleWorkers += 1;
   }
   const counts = board?.counts;
@@ -1474,6 +1527,7 @@ export function buildSwarmPoolMetrics(
     ),
     workingWorkers,
     idleWorkers,
+    stoppedWorkers,
     pendingProposals: pool.queueSummary.pendingProposals,
   };
 }
@@ -1830,6 +1884,76 @@ export const PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS: Readonly<
   failed: "events.deliveryStatus.failed",
   suppressed: "events.deliveryStatus.suppressed",
 };
+
+/**
+ * What each summary code of a wake event means. A lowercase pause code is about the
+ * recipient, and an uppercase alert code is about the sender.
+ */
+const PEER_WAKE_DETAIL_BY_CODE = {
+  turn_failed: "recipientTurnFailed",
+  user_canceled: "recipientCanceled",
+  closed: "recipientClosed",
+  UNREACHABLE: "recipientClosed",
+  INACTIVE: "recipientInactive",
+  BUSY: "recipientBusy",
+  circuit_breaker: "onHold",
+  CIRCUIT_BREAKER: "onHold",
+  RATE_LIMIT: "onHold",
+  NOT_ENQUEUED: "unconfirmed",
+  DELIVERY_UNKNOWN: "unconfirmed",
+  STALE_INTENT: "unneeded",
+  DUPLICATE: "unneeded",
+  DELIVERY_OWNER: "unneeded",
+  PARENT_ALERT_SUMMARY: "combined",
+  PARENT_ALERT_OVERFLOW: "combined",
+  NO_SAFE_ACTOR: "noRecipient",
+  directed_request: "needsAttention",
+  continue_work: "needsAttention",
+  dispatch_ready: "needsAttention",
+  unblock_task: "needsAttention",
+  review: "needsAttention",
+  stalled_lead: "needsAttention",
+  orphan_task: "needsAttention",
+  TURN_FAILED: "senderTurnFailed",
+  TURN_ERROR_OUTPUT: "senderTurnFailed",
+  TURN_LOST: "senderTurnFailed",
+  TURN_CANCELED: "senderCanceled",
+  AGENT_EXITED_UNSUBMITTED: "senderUnfinished",
+  LEAD_EXITED_WITH_CHILDREN: "senderUnfinished",
+  DISPATCH_FAILED: "dispatchFailed",
+  DISPATCH_OUTCOME_UNKNOWN: "dispatchFailed",
+  RESERVATION_TIMEOUT: "dispatchFailed",
+  TASK_FAILED: "taskFailed",
+  TASK_BLOCKED: "taskBlocked",
+  TASK_STALLED: "taskStalled",
+  ORPHAN_TASK: "taskStalled",
+  CAPACITY_STARVED: "capacityFull",
+} as const;
+
+type PeerWakeCode = keyof typeof PEER_WAKE_DETAIL_BY_CODE;
+
+export type PeerWakeDetailKey =
+  `events.wakeDetail.${(typeof PEER_WAKE_DETAIL_BY_CODE)[PeerWakeCode] | "unknown"}`;
+
+function isPeerWakeCode(code: string): code is PeerWakeCode {
+  return Object.hasOwn(PEER_WAKE_DETAIL_BY_CODE, code);
+}
+
+/**
+ * Puts the summary code of a wake event into words. A code without its own wording
+ * gets a general note, and a summary that is not a code stays as it is. Null when
+ * the event has nothing to add to its delivery status.
+ */
+export function describePeerWakeSummary(
+  summary: string | null,
+  t: (key: PeerWakeDetailKey) => string,
+): string | null {
+  if (!summary || summary === "ACCEPTED") return null;
+  if (isPeerWakeCode(summary)) {
+    return t(`events.wakeDetail.${PEER_WAKE_DETAIL_BY_CODE[summary]}`);
+  }
+  return /^\w+$/.test(summary) ? t("events.wakeDetail.unknown") : summary;
+}
 
 export const SWARM_COLLAB_MESSAGE_KIND_LABEL_KEYS: Readonly<
   Record<

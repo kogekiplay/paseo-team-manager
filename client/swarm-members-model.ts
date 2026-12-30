@@ -16,7 +16,9 @@ import { MAX_MEMBER_CONCURRENCY } from "../shared/member-concurrency.ts";
 import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
 import {
   formatShortAgentIdTag,
+  resolveSwarmWorkerStopReason,
   type SwarmAgentDisplayParts,
+  type SwarmWorkerStopReason,
 } from "./swarm-dashboard-model.ts";
 import {
   resolveSwarmRoleIconName,
@@ -109,6 +111,8 @@ export interface SwarmMemberHistoryTask {
 /** The server's worker summary plus what the board knows about its tasks. */
 export interface SwarmPoolWorkerItem extends Readonly<SwarmPoolWorkerSummary> {
   readonly display: SwarmAgentDisplayParts;
+  /** Why the worker has stopped, or null if it has not. A stop outranks `state`. */
+  readonly stopReason: SwarmWorkerStopReason | null;
   readonly currentTaskTitle: string | null;
   readonly currentTaskStatus: WorkspaceSwarmTaskSummary["status"] | null;
   /** Can be shorter than `completedCount`, which the server counts itself. */
@@ -121,6 +125,8 @@ export interface SwarmPoolRoleStats {
   readonly desired: number;
   /** Every worker that holds a slot. Equals the sum of the counts below. */
   readonly total: number;
+  /** Has stopped. The counts by state leave these workers out. */
+  readonly stopped: number;
   /** Holds a task: `assigned` or `working`. */
   readonly working: number;
   readonly blocked: number;
@@ -136,8 +142,10 @@ export interface SwarmWorkerPoolModel {
   readonly poolVersion: number | null;
   readonly roles: readonly SwarmPoolRoleStats[];
   readonly workers: readonly SwarmPoolWorkerItem[];
-  /** Workers without a member row, such as those still provisioning. Leaves out retired ones. */
+  /** Workers without a member row, such as those still provisioning. Leaves out retired and stopped ones. */
   readonly unlistedWorkers: readonly SwarmPoolWorkerItem[];
+  /** Stopped workers without a member row, such as one whose session is closed. */
+  readonly unlistedStoppedWorkers: readonly SwarmPoolWorkerItem[];
 }
 
 export interface SwarmLeadMemberGroup {
@@ -146,6 +154,8 @@ export interface SwarmLeadMemberGroup {
 }
 
 export interface SwarmOfficialMembersModel {
+  /** Rows of stopped workers. They come first, so none of the groups below has them. */
+  readonly stoppedRows: readonly SwarmMemberItem[];
   readonly commander: SwarmMemberItem | null;
   readonly leadGroups: readonly SwarmLeadMemberGroup[];
   readonly directWorkers: readonly SwarmMemberItem[];
@@ -590,6 +600,7 @@ function buildPoolWorkerItems(
           roleId,
           agentDisplayMap,
         ),
+        stopReason: resolveSwarmWorkerStopReason(summary),
         currentTaskTitle: currentTask?.title ?? null,
         currentTaskStatus: currentTask?.status ?? null,
         historyTasks: listHistoryTasks(
@@ -643,6 +654,7 @@ function buildPoolRoleStats(
         roleId,
         desired: 0,
         total: 0,
+        stopped: 0,
         working: 0,
         blocked: 0,
         idle: 0,
@@ -660,7 +672,9 @@ function buildPoolRoleStats(
     statsFor(role).desired = desired;
   }
   for (const worker of workers) {
-    const key = POOL_STATS_KEY_BY_STATE[worker.state];
+    const key = worker.stopReason
+      ? "stopped"
+      : POOL_STATS_KEY_BY_STATE[worker.state];
     if (!key) continue;
     const stats = statsFor(worker.roleId);
     stats[key] += 1;
@@ -679,7 +693,8 @@ function buildPoolRoleStats(
  * 4. Any orphaned Helpers whose parent Lead is absent remain visible (never dropped).
  *
  * With `params.pool`, finished tasks move from `boundTaskIds` to `historyTasks`
- * and the result gains `pool`.
+ * and the result gains `pool`. Stopped workers then come before the commander, and
+ * the helpers of a stopped lead are listed like orphaned ones.
  */
 export function buildOfficialMembersModel(
   params: BuildOfficialMembersModelParams,
@@ -816,6 +831,7 @@ export function buildOfficialMembersModel(
   };
 
   let commander: SwarmMemberItem | null = null;
+  const stoppedRows: SwarmMemberItem[] = [];
   const rawLeads: SwarmDashboardMember[] = [];
   const rawWorkers: SwarmDashboardMember[] = [];
   const rawHelpers: SwarmDashboardMember[] = [];
@@ -824,6 +840,10 @@ export function buildOfficialMembersModel(
     const id = member.agentId.trim();
     if (effectiveRootId !== null && id === effectiveRootId) {
       commander = toItem(member, 0, false);
+      continue;
+    }
+    if (poolWorkerByAgentId.get(id)?.stopReason) {
+      stoppedRows.push(toItem(member, 0, false));
       continue;
     }
     if (member.roleKind === "lead") {
@@ -867,8 +887,9 @@ export function buildOfficialMembersModel(
     .sort(compareSiblings);
 
   orphanHelpers.sort(compareSiblings);
+  stoppedRows.sort(compareSiblings);
 
-  const orderedRows: SwarmMemberItem[] = [];
+  const orderedRows: SwarmMemberItem[] = [...stoppedRows];
   if (commander) orderedRows.push(commander);
   for (const group of leadGroups) {
     orderedRows.push(group.lead);
@@ -893,7 +914,14 @@ export function buildOfficialMembersModel(
     orderedRows.length,
   );
 
+  const unlistedWorkers = poolWorkers.filter(
+    (worker) =>
+      worker.state !== "retired" &&
+      !(worker.agentId && byAgentId.has(worker.agentId)),
+  );
+
   return {
+    stoppedRows,
     commander,
     leadGroups,
     directWorkers,
@@ -910,10 +938,9 @@ export function buildOfficialMembersModel(
         poolVersion: params.pool?.poolVersion ?? null,
         roles: buildPoolRoleStats(poolWorkers, params.pool?.desiredByRole ?? {}),
         workers: poolWorkers,
-        unlistedWorkers: poolWorkers.filter(
-          (worker) =>
-            worker.state !== "retired" &&
-            !(worker.agentId && byAgentId.has(worker.agentId)),
+        unlistedWorkers: unlistedWorkers.filter((worker) => !worker.stopReason),
+        unlistedStoppedWorkers: unlistedWorkers.filter(
+          (worker) => worker.stopReason,
         ),
       },
     }),

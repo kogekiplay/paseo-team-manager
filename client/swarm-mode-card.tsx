@@ -1271,6 +1271,13 @@ export function SwarmModeCard({
                   ts("members.workerPool.idle", {
                     count: poolMetrics.idleWorkers,
                   }),
+                  ...(poolMetrics.stoppedWorkers > 0
+                    ? [
+                        ts("members.workerPool.stopped", {
+                          count: poolMetrics.stoppedWorkers,
+                        }),
+                      ]
+                    : []),
                 ].join(" · ")}
               </Text>
             ) : null}

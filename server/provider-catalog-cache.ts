@@ -6,11 +6,12 @@ import type { HostPaseoApi } from "./paseo-types.ts";
 
 type CatalogSnapshot = Awaited<ReturnType<typeof fetchProviderCatalogSnapshot>>;
 type DetailedCatalogSnapshot = CatalogSnapshot & { readonly fresh: boolean; readonly version: string | null };
-type RefreshOptions = { cwd?: string; forceRefresh?: boolean };
+type RefreshOptions = { cwd?: string; forceRefresh?: boolean; modelRecovery?: AbortSignal };
 type ReadOptions = { cwd?: string; timeoutMs?: number; waitForReady?: boolean };
 type CatalogRequest = {
   epoch: number;
   forceRefresh: boolean;
+  modelRecovery?: AbortSignal;
   controller: AbortController;
   promise: Promise<CatalogSnapshot>;
 };
@@ -37,10 +38,10 @@ function trackedRead(read: Required<ProviderCatalogReadResult>) {
   return Object.defineProperty(read, "unchanged", { enumerable: false });
 }
 
-function shouldReplaceSnapshot(current: CatalogSnapshot, next: CatalogSnapshot, waitForReady: boolean): boolean {
-  // Neither read mode may downgrade a complete snapshot. Prefer discovery over a late immediate read.
-  if (!current.incomplete) return waitForReady && !next.incomplete;
-  if (!next.incomplete || current.providers.length !== next.providers.length) return true;
+function shouldReplaceSnapshot(current: CatalogSnapshot, next: CatalogSnapshot, waitForReady: boolean, modelRecovery: boolean): boolean {
+  // Ordinary reads cannot downgrade a complete snapshot. A recovery only advances on actual changes.
+  if (!modelRecovery && !current.incomplete) return waitForReady && !next.incomplete;
+  if (current.incomplete !== next.incomplete || current.providers.length !== next.providers.length) return true;
 
   // Ignore generation time and provider order only. Each parsed row includes
   // availability, errors, models, modes and the complete control definitions.
@@ -85,7 +86,7 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
   }
 
   async function refresh(
-    paseo: HostPaseoApi, { cwd, forceRefresh = false, waitForReady = true }: RefreshOptions & { waitForReady?: boolean } = {},
+    paseo: HostPaseoApi, { cwd, forceRefresh = false, waitForReady = true, modelRecovery }: RefreshOptions & { waitForReady?: boolean } = {},
   ) {
     bind(paseo);
     if (disposed) throw new Error("Provider catalog cache is disposed.");
@@ -108,6 +109,8 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
     // Concurrent scoped readers still need their own discovery request.
     const slot = waitForReady ? "pending" : "immediate";
     const pending = entry[slot];
+    // A missing role's recovery must not stall callers that can use the current directory.
+    if (pending?.modelRecovery && !forceRefresh && entry.snapshot && entry.snapshotEpoch === epoch) return entry.snapshot;
     if (pending?.epoch === epoch && !pending.controller.signal.aborted && (!forceRefresh || pending.forceRefresh)) {
       return pending.promise;
     }
@@ -120,31 +123,36 @@ export function createProviderCatalogCache(homeDir = "/"): ProviderCatalogCache 
     }
     const controller = new AbortController();
     activeRequests.add(controller);
+    const abort = () => controller.abort();
+    if (modelRecovery?.aborted) abort();
+    else modelRecovery?.addEventListener("abort", abort, { once: true });
+    const { signal } = controller;
     const promise = fetchProviderCatalogSnapshot(paseo, {
-      cwd: directory, refresh: forceRefresh, homeDir, waitForReady, signal: controller.signal,
+      cwd: directory, refresh: forceRefresh, homeDir, waitForReady, signal,
     })
       .then((snapshot) => {
-        if (controller.signal.aborted || epoch !== startEpoch || entries.get(key) !== entry ||
+        if (signal.aborted || epoch !== startEpoch || entries.get(key) !== entry ||
             entry[slot]?.controller !== controller) return snapshot;
-        if (!forceRefresh && entry.snapshotEpoch === epoch && entry.snapshot &&
-            !shouldReplaceSnapshot(entry.snapshot, snapshot, waitForReady)) return entry.snapshot;
+        if ((!forceRefresh || modelRecovery) && entry.snapshotEpoch === epoch && entry.snapshot &&
+            !shouldReplaceSnapshot(entry.snapshot, snapshot, waitForReady, !!modelRecovery)) return entry.snapshot;
         entry.snapshot = snapshot;
         entry.snapshotEpoch = startEpoch;
         entry.snapshotVersion = `${startEpoch}:${++snapshotSeq}`;
         return snapshot;
       })
       .finally(() => {
+        modelRecovery?.removeEventListener("abort", abort);
         activeRequests.delete(controller);
         if (entry[slot]?.controller === controller) entry[slot] = undefined;
       })
       .catch(error => {
-        if (disposed || !controller.signal.aborted) throw error;
+        if (disposed || modelRecovery?.aborted || !controller.signal.aborted) throw error;
         // A same-epoch force refresh takes over ordinary reads. Invalidated callers
         // can finish independently, without committing a snapshot for the new epoch.
         if (entry.pending?.epoch === startEpoch) return entry.pending.promise;
         return entry.snapshot ?? { fetchedAt: "", providers: [] };
       });
-    entry[slot] = { epoch: startEpoch, forceRefresh, controller, promise };
+    entry[slot] = { epoch: startEpoch, forceRefresh, controller, promise, modelRecovery };
     return promise;
   }
 

@@ -5009,6 +5009,39 @@ describe("v0.22.0 SwarmPanelSection worker pool summary", () => {
     }
   });
 
+  it("puts the workers that have stopped first, in the warning color", () => {
+    const { statusWarning, foregroundMuted } = VIEW_THEME.colors;
+    /** The border of the pill, and its text. */
+    const colorsOf = (tree: unknown) => {
+      const pill = findViewByTestId(tree, "swarm-panel-worker-pool")!;
+      const [pillStyle, textStyle] = [pill, pill.children[0] as ViewNode].map(
+        ({ props }): { borderColor?: string; color?: string } =>
+          Object.assign({}, ...[props.style].flat()),
+      );
+      return [pillStyle!.borderColor, textStyle!.color];
+    };
+    const partlyStopped = makePool({
+      workerSummaries: [
+        { ...makePoolWorker("agent-b1", "working"), pauseReason: "turn_failed" },
+        makePoolWorker("agent-b2", "working"),
+      ],
+    });
+    for (const [locale, expected] of [
+      ["en", "Worker Pool · Stopped 1 · Working 1 · Idle 0 · Target 5"],
+      ["zh-CN", "工人池 · 已停止 1 · 工作中 1 · 空闲 0 · 目标 5"],
+    ] as const) {
+      const tree = renderPanel({ pool: partlyStopped }, locale);
+      assert.deepEqual(
+        readTexts(findViewByTestId(tree, "swarm-panel-worker-pool")),
+        [expected],
+      );
+      assert.deepEqual(colorsOf(tree), [statusWarning, statusWarning]);
+    }
+    const [border, label] = colorsOf(renderPanel({ pool }));
+    assert.notEqual(border, statusWarning);
+    assert.equal(label, foregroundMuted);
+  });
+
   it("highlights the task pool only while something is blocked", () => {
     const borderColors = (board: WorkspaceSwarmBoardSummary) =>
       [
@@ -5059,12 +5092,14 @@ describe("v0.22.0 SwarmPanelSection in use", () => {
     {
       locale = "en",
       readDetail = async () => BOARD_UNAVAILABLE,
+      events = [],
       ...overrides
     }: Partial<SwarmPanelSectionModule.SwarmPanelSectionProps> & {
       readonly locale?: ViewLocale;
       readonly readDetail?: (
         input: SwarmBoardDetailInput,
       ) => Promise<SwarmBoardDetailOutput>;
+      readonly events?: readonly SwarmEvent[];
     },
   ) {
     const view = createLiveView();
@@ -5077,6 +5112,23 @@ describe("v0.22.0 SwarmPanelSection in use", () => {
         "@getpaseo/plugin/client": {
           useRpc: createUseRpc({
             [contractsModule.getSwarmBoardDetailRpc.name]: readDetail,
+            [contractsModule.getSwarmEventsRpc.name]: async () => {
+              const { runId, generation, revision } = props.board!;
+              const eventSeq = events.at(-1)?.seq ?? 0;
+              return {
+                ok: true,
+                runId,
+                generation,
+                revision,
+                eventSeq,
+                evictedThroughSeq: 0,
+                events,
+                nextAfterSeq: eventSeq,
+                nextBeforeSeq: null,
+                hasMore: false,
+                needsResync: false,
+              };
+            },
           }),
         },
       },
@@ -5097,6 +5149,7 @@ describe("v0.22.0 SwarmPanelSection in use", () => {
   }
 
   const isTasksTab = ({ props }: ViewNode) => props.key === "swarm-subtab-tasks";
+  const isFeedTab = ({ props }: ViewNode) => props.key === "swarm-subtab-feed";
   const isRefreshButton = (node: ViewNode) => readPlainText(node) === "Refresh";
 
   it("counts the dependencies of a task in both languages", async (t) => {
@@ -5125,6 +5178,35 @@ describe("v0.22.0 SwarmPanelSection in use", () => {
         expected,
       );
       assert.ok(!texts.some((text) => text.includes("{{")));
+    }
+  });
+
+  it("words what became of a wake, and never shows its code", async (t) => {
+    const summaries = ["turn_failed", "BRAND_NEW_CODE", "ACCEPTED", "Please review"];
+    const events = summaries.map(
+      (summary, index): SwarmEvent => ({
+        seq: index + 1,
+        revision: 1,
+        atMs: 0,
+        kind: "peer_wake",
+        actorAgentId: "cmd-1",
+        targetAgentId: "agent-b1",
+        wakeReason: "mention",
+        deliveryStatus: "deferred",
+        summary,
+      }),
+    );
+    for (const [locale, expected] of [
+      ["en", ["The recipient's last turn failed.", "No further details.", "Please review"]],
+      ["zh-CN", ["接收方上一轮运行失败。", "暂无更多说明。", "Please review"]],
+    ] as const) {
+      const panel = await mountPanel(t, { events, locale });
+      await panel.press(isFeedTab);
+      const texts = panel.readTexts();
+      for (const text of expected) assert.ok(texts.includes(text), text);
+      for (const code of ["turn_failed", "BRAND_NEW_CODE", "ACCEPTED"]) {
+        assert.ok(!texts.some((text) => text.includes(code)), code);
+      }
     }
   });
 
@@ -5623,6 +5705,68 @@ describe("v0.22.0 SwarmEventFeed worker pool activity", () => {
         assert.equal(claimCard![1], locale === "en" ? "#2 · rev 2" : "#2 · 版本 2");
       }
     }
+  });
+
+  it("words why a wake was not delivered, and never shows its code", () => {
+    for (const [summary, en, zh] of [
+      ["turn_failed", "The recipient's last turn failed.", "接收方上一轮运行失败。"],
+      [
+        "user_canceled",
+        "The recipient's last turn was interrupted by the user.",
+        "接收方上一轮被用户中断。",
+      ],
+      [
+        "closed",
+        "The recipient's session is closed and can't be reached.",
+        "接收方的会话已关闭，联系不上。",
+      ],
+      [
+        "circuit_breaker",
+        "Notifications were too frequent or kept failing. They will retry automatically.",
+        "通知发得太密或多次没送达，稍后自动重试。",
+      ],
+      ["BRAND_NEW_CODE", "No further details.", "暂无更多说明。"],
+    ] as const) {
+      const events = [
+        makeActivity(1, {
+          kind: "peer_wake",
+          actorAgentId: "cmd-1",
+          targetAgentId: "agent-qa",
+          wakeReason: "mention",
+          deliveryStatus: "deferred",
+          summary,
+        }),
+      ];
+      assert.deepEqual(readFeed(events), [
+        [
+          "Peer Wake",
+          "Deferred (busy)",
+          "#1 · rev 1",
+          "Commander → QA · Mention",
+          en,
+        ],
+      ]);
+      assert.equal(readFeed(events, {}, "zh-CN")[0]!.at(-1), zh);
+    }
+  });
+
+  it("says that a worker failed to start in place of the error code", () => {
+    const failedStart = makeActivity(1, {
+      kind: "watchdog_flagged",
+      workerId: "worker-agent-b1",
+      summary: "MODE_CEILING_EXCEEDED backend",
+    });
+    for (const [locale, expected] of [
+      ["en", "A worker failed to start."],
+      ["zh-CN", "工人启动失败。"],
+    ] as const) {
+      const [card] = readFeed([failedStart], {}, locale);
+      assert.ok(card!.includes(expected));
+      assert.ok(!card!.join("\n").includes("MODE_CEILING_EXCEEDED"));
+    }
+    // A stalled task is flagged without a worker.
+    const stalled = makeActivity(2, { kind: "watchdog_flagged", taskId: "api" });
+    assert.ok(!readFeed([stalled])[0]!.includes("A worker failed to start."));
   });
 
   it("recognizes a handoff from the unfiltered events", () => {

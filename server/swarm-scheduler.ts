@@ -31,6 +31,8 @@ export interface SwarmSchedulerRoot extends Pick<WorkspaceClaimRoot, "workspaceI
 }
 
 export interface SwarmSchedulerHost extends SwarmSchedulerRoot {
+  /** Recheck missing models after serving the other roles. Returns the next catalog retry deadline. */
+  recoverMissingModels?: () => Promise<number>;
   evidence: ReadonlyMap<string, {
     actor: SwarmActor;
     idle: boolean;
@@ -608,6 +610,7 @@ export class SwarmPoolScheduler {
         if (due > nowMs) deadline = Math.min(deadline, due);
       }
     }
+    if (!this.disposed && root.recoverMissingModels) deadline = Math.min(deadline, await root.recoverMissingModels());
     return deadline;
   }
 

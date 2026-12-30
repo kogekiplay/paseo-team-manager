@@ -969,7 +969,7 @@ export function buildSwarmContextHandoff(spec: SwarmContextHandoffSpec): string 
 
 export interface SwarmNativeDispatchInput {
   task: ExpandedSwarmTask;
-  resolvedMember: Pick<ResolvedTeamMember, "member" | "status" | "catalogVerifiedModel"> | null | undefined;
+  resolvedMember: Pick<ResolvedTeamMember, "member" | "status" | "catalogVerifiedModel" | "configuredModelsMissing"> | null | undefined;
   presetId: string;
   runId: string;
   dispatchId: string;
@@ -1014,7 +1014,9 @@ export type SwarmDispatchRejection =
   | "root-qa-required" | "worktree-required" | "invalid-settings" | "returned-owner-excluded" | "invalid-input";
 
 function checkSwarmDispatchMember(resolvedMember: SwarmNativeDispatchInput["resolvedMember"]) {
-  if (!resolvedMember || resolvedMember.status === "unresolved") return { ok: false, reason: "unresolved-model" } as const;
+  if (!resolvedMember || resolvedMember.status === "unresolved" || resolvedMember.configuredModelsMissing) {
+    return { ok: false, reason: "unresolved-model" } as const;
+  }
   const { member, status } = resolvedMember;
   if (status === "fallback-caller") return { ok: false, reason: "fallback-caller" } as const;
   if (!hasConcreteProviderModel(member, resolvedMember.catalogVerifiedModel)) {

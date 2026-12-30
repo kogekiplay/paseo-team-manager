@@ -25,6 +25,7 @@ import {
 } from "./swarm-board-model.ts";
 import {
   buildPeerWakeDisplayModel,
+  describePeerWakeSummary,
   PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS,
   PEER_WAKE_REASON_LABEL_KEYS,
   resolveSwarmEventActorDisplay,
@@ -551,10 +552,15 @@ export function SwarmEventFeed({
         })
       : null;
 
+    // A worker that fails to start is flagged with an error code.
+    const eventSummary =
+      item.kind === "watchdog_flagged" && item.workerId && item.summary
+        ? t("events.workerStartFailed")
+        : item.summary;
     const summaryText = peerWake
-      ? peerWake.summary
+      ? describePeerWakeSummary(peerWake.summary, t)
       : (poolEvent?.text ??
-        item.summary ??
+        eventSummary ??
         (item.path
           ? item.path
           : item.contractKey

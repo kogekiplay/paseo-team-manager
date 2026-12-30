@@ -1244,6 +1244,7 @@ describe("swarm-members-model worker pool (v0.22.0)", () => {
     const none = {
       desired: 0,
       total: 0,
+      stopped: 0,
       working: 0,
       blocked: 0,
       idle: 0,
@@ -1258,6 +1259,7 @@ describe("swarm-members-model worker pool (v0.22.0)", () => {
         desired: 12,
         // Every state except `retired`.
         total: 9,
+        stopped: 0,
         working: 2,
         blocked: 1,
         idle: 1,
@@ -1291,6 +1293,66 @@ describe("swarm-members-model worker pool (v0.22.0)", () => {
     assert.equal(pool.unlistedWorkers[0]?.pauseReason, "Waiting for approval");
     // Without a session, the worker ID identifies the row.
     assert.equal(pool.unlistedWorkers[1]?.display.fullLabel, "backend · w-new");
+  });
+
+  it("puts stopped workers before the commander, and out of every other list and count", () => {
+    const failed = { pauseReason: "turn_failed" };
+    const model = buildPoolModel({
+      workers: [
+        makeWorker("w-busy", holding("t-1")),
+        makeWorker("w-canceled", { pauseReason: "user_canceled" }),
+        makeWorker("w-closed", { ...holding("t-2"), pauseReason: "closed" }),
+        makeWorker("w-failed", { ...holding("t-3"), ...failed }),
+        makeWorker("w-leaving", { state: "retiring", ...failed }),
+        makeWorker("w-on-hold", { pauseReason: "circuit_breaker" }),
+      ],
+      members: [
+        makeMember({ agentId: "cmd-root", roleKind: "commander", parentAgentId: null }),
+        ...["busy", "canceled", "failed", "leaving", "on-hold"].map((name) =>
+          makeMember({ agentId: `agent-w-${name}` }),
+        ),
+      ],
+    });
+
+    assert.deepEqual(
+      model.orderedRows.map((row) => [row.agentId, row.poolWorker?.stopReason]),
+      [
+        ["agent-w-canceled", "user_canceled"],
+        ["agent-w-failed", "turn_failed"],
+        ["cmd-root", undefined],
+        ["agent-w-busy", null],
+        ["agent-w-leaving", null],
+        ["agent-w-on-hold", null],
+      ],
+    );
+    assert.deepEqual(model.stoppedRows, model.orderedRows.slice(0, 2));
+    assert.deepEqual(model.directWorkers, model.orderedRows.slice(3));
+    assert.deepEqual(
+      model.pool.unlistedStoppedWorkers.map((worker) => worker.workerId),
+      ["w-closed"],
+    );
+    assert.deepEqual(model.pool.unlistedWorkers, []);
+
+    const [{ total, stopped, working, idle, retiring }] = model.pool.roles;
+    assert.deepEqual(
+      { total, stopped, working, idle, retiring },
+      { total: 6, stopped: 3, working: 1, idle: 1, retiring: 1 },
+    );
+  });
+
+  it("still lists the helpers of a lead that has stopped", () => {
+    const model = buildPoolModel({
+      workers: [makeWorker("w1", { pauseReason: "turn_failed" })],
+      members: [
+        makeMember({ agentId: "agent-w1", roleKind: "lead" }),
+        makeMember({ agentId: "helper-1", roleKind: "helper", parentAgentId: "agent-w1" }),
+      ],
+    });
+    assert.deepEqual(
+      model.orderedRows.map((row) => row.agentId),
+      ["agent-w1", "helper-1"],
+    );
+    assert.deepEqual(model.leadGroups, []);
   });
 
   it("returns the v0.21 model when the server sends no pool projection", () => {

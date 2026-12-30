@@ -5501,7 +5501,9 @@ test("an update overtaken by a turn rechecks the member and the task version exa
 for (const operation of ["plan", "post"] as const) {
   test(operation + " stops after three fresh scans when each lock acquisition is overtaken by a commit", async t => {
     const { runtime, dispatch, board, state, paseo } = await fixture(t);
-    const first = success(await dispatch(plan("initial")));
+    const first = success(await dispatch(operation === "plan" ? plan("initial") : {
+      operationId: "initial", tasks: Array.from({ length: 4 }, (_, index) => ({ ...task, taskId: "task-" + index })),
+    }));
     const list = paseo.agents.list.bind(paseo.agents);
     let polling = false;
     let attempts = 0;
@@ -5510,8 +5512,13 @@ for (const operation of ["plan", "post"] as const) {
         attempts++;
         assert.ok(attempts <= 4);
         polling = true;
-        const current = state();
-        success(await runtime["store"].saveState(current, { reservations: [...current.reservations] }));
+        if (operation === "plan") {
+          const current = state();
+          success(await runtime["store"].saveState(current, { reservations: [...current.reservations] }));
+        } else {
+          const open = nativeOpen(first.dispatches[attempts - 1], "worker-" + attempts);
+          assert.ok((await runtime.authorizeOpenBefore(paseo, open, openContext)).authorized);
+        }
         polling = false;
       }
       return list(...args);
@@ -5522,7 +5529,8 @@ for (const operation of ["plan", "post"] as const) {
     assert.deepEqual(result, { ok: false, code: "VERSION_CONFLICT" });
     assert.equal(attempts, 4);
     assert.equal(state().board.revision, first.revision);
-    assert.equal(state().reservations.length, 1);
+    if (operation === "plan") assert.equal(state().reservations.length, 1);
+    else assert.deepEqual(state().reservations.map(ticket => ticket.status), ["bound", "bound", "bound", "bound"]);
   });
 }
 
@@ -5584,7 +5592,7 @@ test("a concurrent post advances the revision and a fresh scan preserves the los
   }, { times: 1 });
   const list = t.mock.method(paseo.agents, "list");
   denied(await board({ ...input, operationId: "loser" }), "VERSION_CONFLICT");
-  assert.equal(list.mock.callCount(), 3);
+  assert.equal(list.mock.callCount(), 2);
   assert.equal(state().board.messages.length, 1);
 });
 

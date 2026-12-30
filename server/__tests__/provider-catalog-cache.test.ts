@@ -42,6 +42,71 @@ test("provider catalog cache reuses snapshots and refreshes on demand", async ()
   cache.dispose();
 });
 
+test("a stalled missing-model refresh leaves the current snapshot readable and can be retried after cancellation", async t => {
+  const { paseo } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const original = await cache.ensureFreshDetailed(paseo);
+  const controller = new AbortController();
+  const hung = t.mock.method(paseo.providers, "refresh", () => new Promise<never>(() => {}));
+  const recovery = cache.refreshDetailed(paseo, { forceRefresh: true, modelRecovery: controller.signal });
+  let version: string | null | undefined;
+  const ordinary = cache.ensureFreshDetailed(paseo).then(result => { version = result.version; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(version, original.version);
+  assert.equal(hung.mock.callCount(), 1);
+  controller.abort();
+  await assert.rejects(recovery, { name: "AbortError" });
+  await ordinary;
+  hung.mock.restore();
+  const next = await cache.refreshDetailed(paseo, { forceRefresh: true });
+  assert.equal(next.fresh, true);
+  assert.notEqual(next.version, original.version);
+});
+
+test("a manual refresh after Swarm recovery can commit an empty host directory", async t => {
+  const { paseo, notify } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  Object.assign(paseo.providers, { listControls: async () => ({ controls: [] }) });
+  const initial = t.mock.method(paseo.providers, "snapshot", async () => ({
+    generatedAt: "before", entries: [{ provider: "codex", status: "ready", models: [{ id: "other", label: "Other" }] }],
+  }));
+  const original = await cache.ensureFreshDetailed(paseo);
+  await cache.refreshDetailed(paseo, { forceRefresh: true, modelRecovery: new AbortController().signal });
+  initial.mock.restore();
+  notify();
+  const manual = await cache.refreshDetailed(paseo, { forceRefresh: true });
+  assert.deepEqual(manual.providers, []);
+  assert.equal(manual.fresh, true);
+  assert.ok(manual.version);
+  assert.equal(original.unchanged, false);
+  assert.deepEqual(cache.getCachedProviders(), []);
+});
+
+test("model recovery preserves a live snapshot across identical directory reads but detects changed content", async t => {
+  const { paseo } = paseoFixture();
+  const cache = createProviderCatalogCache();
+  t.after(() => cache.dispose());
+  const entries = ["codex", "other"].map(provider => ({ provider, status: "ready", models: [{ id: "main", label: "Main" }] }));
+  let reads = 0;
+  Object.assign(paseo.providers, {
+    snapshot: async () => ({ generatedAt: String(++reads), entries }),
+    listControls: async () => ({ controls: [] }),
+  });
+  const original = await cache.ensureFreshDetailed(paseo);
+  const version = original.version;
+  const recover = () => cache.refreshDetailed(paseo, { forceRefresh: true, modelRecovery: new AbortController().signal });
+  entries.reverse();
+  const same = await recover();
+  assert.equal(same.version, version);
+  assert.equal(same.providers, original.providers);
+  assert.equal(original.unchanged, true);
+  entries[0].models[0].id = "other";
+  assert.notEqual((await recover()).version, version);
+  assert.equal(original.unchanged, false);
+});
+
 test("provider catalog cache subscribes lazily, invalidates, and tolerates a slow host", async () => {
   const fixture = paseoFixture();
   const cache = createProviderCatalogCache();

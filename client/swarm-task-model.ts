@@ -513,13 +513,10 @@ export function isCrossWorkspaceOwner(
 }
 
 /**
- * Navigates to a Swarm task owner's agent session using exact SDK 0.22.3
- * `PluginHostNavigationActions` signatures (`{ agentId, serverId?, focusHost? }`
- * for `openAgent` and `{ workspaceId, serverId?, focusHost? }` for `openWorkspace`).
- * Never throws; returns a discriminated result so callers can surface accurate
- * toasts (including when falling back to workspace-only navigation).
+ * Works out where `navigateToSwarmAgent` ends up, without opening anything. Only
+ * a call that throws can still change the outcome.
  */
-export function navigateToSwarmAgent(
+function planSwarmAgentNavigation(
   target: SwarmAgentNavigationTarget,
   capabilities: SwarmNavigationCapabilities,
 ): SwarmAgentNavigationResult {
@@ -534,31 +531,79 @@ export function navigateToSwarmAgent(
       currentWorkspaceId &&
       effectiveWorkspaceId !== currentWorkspaceId,
   );
+  const destination = {
+    agentId,
+    workspaceId: effectiveWorkspaceId,
+    isCrossWorkspace: crossWorkspace,
+  };
+
+  if (!agentId) {
+    return { ok: false, reason: "missing_agent", ...destination };
+  }
+  if (target.ownerNavigable === false) {
+    return { ok: false, reason: "not_navigable", ...destination };
+  }
+  if (typeof capabilities.openAgent === "function") {
+    return {
+      ok: true,
+      method: "navigation.openAgent",
+      degradedToWorkspace: false,
+      ...destination,
+    };
+  }
+  if (crossWorkspace && typeof capabilities.openWorkspace === "function") {
+    return {
+      ok: true,
+      method: "navigation.openWorkspace",
+      degradedToWorkspace: true,
+      ...destination,
+    };
+  }
+  if (
+    !crossWorkspace &&
+    typeof capabilities.workspaceLayout?.open === "function"
+  ) {
+    return {
+      ok: true,
+      method: "workspaceLayout.open",
+      degradedToWorkspace: false,
+      ...destination,
+    };
+  }
+  return { ok: false, reason: "navigation_unavailable", ...destination };
+}
+
+/**
+ * Whether `navigateToSwarmAgent` can open the session itself with the same
+ * arguments. Getting only as far as its workspace doesn't count.
+ */
+export function canOpenSwarmAgentSession(
+  target: SwarmAgentNavigationTarget,
+  capabilities: SwarmNavigationCapabilities,
+): boolean {
+  const plan = planSwarmAgentNavigation(target, capabilities);
+  return plan.ok && !plan.degradedToWorkspace;
+}
+
+/**
+ * Navigates to a Swarm task owner's agent session using exact SDK 0.22.3
+ * `PluginHostNavigationActions` signatures (`{ agentId, serverId?, focusHost? }`
+ * for `openAgent` and `{ workspaceId, serverId?, focusHost? }` for `openWorkspace`).
+ * Never throws; returns a discriminated result so callers can surface accurate
+ * toasts (including when falling back to workspace-only navigation).
+ */
+export function navigateToSwarmAgent(
+  target: SwarmAgentNavigationTarget,
+  capabilities: SwarmNavigationCapabilities,
+): SwarmAgentNavigationResult {
+  const plan = planSwarmAgentNavigation(target, capabilities);
+  if (!plan.ok) return plan;
+
+  const { method, agentId, workspaceId, isCrossWorkspace } = plan;
   const serverId =
     normalizeIdToken(target.serverId) ||
     normalizeIdToken(capabilities.serverId) ||
     undefined;
-
-  if (!agentId) {
-    return {
-      ok: false,
-      reason: "missing_agent",
-      agentId: "",
-      workspaceId: effectiveWorkspaceId,
-      isCrossWorkspace: crossWorkspace,
-    };
-  }
-
-  if (target.ownerNavigable === false) {
-    return {
-      ok: false,
-      reason: "not_navigable",
-      agentId,
-      workspaceId: effectiveWorkspaceId,
-      isCrossWorkspace: crossWorkspace,
-    };
-  }
-
   const hostOptions = {
     ...(serverId ? { serverId } : {}),
     ...(capabilities.focusHost !== undefined
@@ -567,61 +612,12 @@ export function navigateToSwarmAgent(
   };
 
   try {
-    if (crossWorkspace) {
-      if (typeof capabilities.openAgent === "function") {
-        capabilities.openAgent({
-          agentId,
-          ...hostOptions,
-        });
-        return {
-          ok: true,
-          method: "navigation.openAgent",
-          degradedToWorkspace: false,
-          agentId,
-          workspaceId: effectiveWorkspaceId,
-          isCrossWorkspace: true,
-        };
-      }
-      if (typeof capabilities.openWorkspace === "function") {
-        capabilities.openWorkspace({
-          workspaceId: effectiveWorkspaceId,
-          ...hostOptions,
-        });
-        return {
-          ok: true,
-          method: "navigation.openWorkspace",
-          degradedToWorkspace: true,
-          agentId,
-          workspaceId: effectiveWorkspaceId,
-          isCrossWorkspace: true,
-        };
-      }
-      return {
-        ok: false,
-        reason: "navigation_unavailable",
-        agentId,
-        workspaceId: effectiveWorkspaceId,
-        isCrossWorkspace: true,
-      };
-    }
-
-    if (typeof capabilities.openAgent === "function") {
-      capabilities.openAgent({
-        agentId,
-        ...hostOptions,
-      });
-      return {
-        ok: true,
-        method: "navigation.openAgent",
-        degradedToWorkspace: false,
-        agentId,
-        workspaceId: effectiveWorkspaceId,
-        isCrossWorkspace: false,
-      };
-    }
-
-    if (typeof capabilities.workspaceLayout?.open === "function") {
-      capabilities.workspaceLayout.open(
+    if (method === "navigation.openAgent") {
+      capabilities.openAgent?.({ agentId, ...hostOptions });
+    } else if (method === "navigation.openWorkspace") {
+      capabilities.openWorkspace?.({ workspaceId, ...hostOptions });
+    } else {
+      capabilities.workspaceLayout?.open(
         {
           panelId: "paseo/agent",
           params: { agentId },
@@ -631,30 +627,15 @@ export function navigateToSwarmAgent(
           intent: "reveal",
         },
       );
-      return {
-        ok: true,
-        method: "workspaceLayout.open",
-        degradedToWorkspace: false,
-        agentId,
-        workspaceId: effectiveWorkspaceId,
-        isCrossWorkspace: false,
-      };
     }
-
-    return {
-      ok: false,
-      reason: "navigation_unavailable",
-      agentId,
-      workspaceId: effectiveWorkspaceId,
-      isCrossWorkspace: false,
-    };
+    return plan;
   } catch (err) {
     return {
       ok: false,
       reason: "error",
       agentId,
-      workspaceId: effectiveWorkspaceId,
-      isCrossWorkspace: crossWorkspace,
+      workspaceId,
+      isCrossWorkspace,
       detail: err instanceof Error ? err.message : String(err),
     };
   }

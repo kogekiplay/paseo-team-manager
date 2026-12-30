@@ -1430,6 +1430,8 @@ interface DashHarnessState {
   rpcHandler: (rpcDef: unknown, input: unknown) => Promise<unknown>;
   tabStateStore: Map<string, unknown>;
   toastCalls: Array<{ message: string; variant: string | undefined }>;
+  /** What the panel opened through the layout of its workspace. */
+  layoutOpenCalls: unknown[];
   onUpdate: (() => void) | null;
 }
 
@@ -1444,6 +1446,7 @@ function createDashHarnessState(): DashHarnessState {
     rpcHandler: async () => ({}),
     tabStateStore: new Map(),
     toastCalls: [],
+    layoutOpenCalls: [],
     onUpdate: null,
   };
 }
@@ -1701,7 +1704,10 @@ function installDashTestHooks(): void {
                 ],
               };
               if (typeof selector === "function") return selector(state);
-              return { open: () => {} };
+              const open = (target) => {
+                globalThis.__SWARM_DASH_TEST_HARNESS__.layoutOpenCalls.push(target);
+              };
+              return { open };
             }
             export function useTabState(tab, _schema, initial) {
               const key = (tab && tab.id) || "default-tab";
@@ -3354,6 +3360,18 @@ function makeWaitingPoolWorker(
   };
 }
 
+/** One worker still at work, and two that have stopped on the same task. */
+function makePartlyStoppedPool(): SwarmPoolProjection {
+  return makePool({
+    workerSummaries: [
+      { ...makePoolWorker("1", "working"), pauseReason: "turn_failed" },
+      makePoolWorker("2", "working"),
+      // Its session is not in the directory anymore.
+      { ...makePoolWorker("gone", "working"), pauseReason: "closed" },
+    ],
+  });
+}
+
 function makeParticipant(
   id: string,
   overrides: Partial<SwarmTaskParticipantSummary> = {},
@@ -3436,6 +3454,8 @@ interface PoolDashboardOptions {
   readonly events?: readonly SwarmEvent[];
   readonly workspaceState?: Record<string, unknown>;
   readonly transport?: Partial<SwarmActivityTransport>;
+  /** The actions Paseo provides. By default it can open sessions, as in `openedAgents`. */
+  readonly navigation?: Record<string, unknown>;
   readonly tab?: "overview" | "board" | "members" | "graph";
   readonly compact?: boolean;
 }
@@ -3450,12 +3470,14 @@ async function openPoolDashboard({
   events = [],
   workspaceState = { poolProjectionVersion: 1 },
   transport,
+  navigation,
   tab = "overview",
   compact = false,
 }: PoolDashboardOptions = {}) {
   unmountDash();
   dashHarness.onUpdate = null;
   dashHarness.toastCalls = [];
+  dashHarness.layoutOpenCalls = [];
   dashHarness.tabStateStore.set("tab-1", {
     version: 2,
     activeTab: tab,
@@ -3565,7 +3587,9 @@ async function openPoolDashboard({
     theme: createTestTheme(),
     host: { id: "host-1" },
     layout: { compact },
-    navigation: { openAgent: (target: unknown) => openedAgents.push(target) },
+    navigation: navigation ?? {
+      openAgent: (target: unknown) => openedAgents.push(target),
+    },
     transport: fakeTransport,
   };
 
@@ -3805,6 +3829,171 @@ describe("v0.22.0 W4C: worker pool on the four pages", () => {
         'pool.approval.title:{"count":1}',
       );
     }
+  });
+
+  it("points out stopped workers at the top of Overview, and leads to them on Members", async () => {
+    for (const compact of [false, true]) {
+      const ui = await openPoolDashboard({
+        board: makePartlyStoppedPool(),
+        compact,
+      });
+      assert.equal(
+        ui.text("swarm-overview-stopped-workers"),
+        'members.workerPool.stoppedTitle:{"count":2}',
+      );
+      const testIds = ui.testIds();
+      assert.ok(
+        testIds.indexOf("swarm-overview-stopped-workers") <
+          testIds.indexOf("swarm-overview-pool"),
+      );
+      assert.equal(
+        ui.text("swarm-overview-pool-workers"),
+        [
+          "members.workerPool.title",
+          'members.workerPool.target:{"count":2}',
+          'members.workerPool.working:{"count":1}',
+          'members.workerPool.idle:{"count":0}',
+          'members.workerPool.stopped:{"count":2}',
+        ].join(""),
+      );
+
+      await ui.press("swarm-overview-stopped-workers");
+      assert.deepEqual(ui.scrolls, [{ y: 0, animated: true }]);
+      assert.deepEqual(
+        ui
+          .testIds()
+          .filter((testID) => /^swarm-(?:member|pool-worker)-row-/.test(testID)),
+        [
+          "swarm-member-row-a-1",
+          "swarm-pool-worker-row-worker-gone",
+          "swarm-member-row-cmd-1",
+          "swarm-member-row-a-2",
+        ],
+      );
+    }
+  });
+
+  it("says nothing about stopped workers while there are none", async () => {
+    const ui = await openPoolDashboard({
+      board: makePool({
+        workerSummaries: [
+          { ...makePoolWorker("1", "working"), pauseReason: "circuit_breaker" },
+          { ...makePoolWorker("2", "retiring"), pauseReason: "turn_failed" },
+        ],
+      }),
+    });
+    assert.ok(!ui.has("swarm-overview-stopped-workers"));
+    assert.ok(!ui.has("swarm-task-stopped-t-1-worker-1"));
+    assert.doesNotMatch(ui.text("swarm-overview-pool-workers"), /stopped/);
+  });
+
+  it("names the workers that have stopped on their task, and leads to each of them", async () => {
+    const openOverview = () =>
+      openPoolDashboard({
+        board: {
+          ...makePartlyStoppedPool(),
+          tasks: [
+            makeTask({
+              taskId: "t-1",
+              status: "in_progress",
+              claimMode: "collaborative",
+              participants: ["1", "2", "gone"].map((id) => makeParticipant(id)),
+            }),
+            makeTask({ taskId: "t-2" }),
+          ],
+        },
+      });
+    const ui = await openOverview();
+    assert.deepEqual(
+      ui
+        .testIds()
+        .filter((testID) => testID.startsWith("swarm-task-stopped-"))
+        .map((testID) => [testID, ui.text(testID)]),
+      [
+        [
+          "swarm-task-stopped-t-1-worker-1",
+          'overview.taskWorkerStopped:{"worker":"backend · a-1"}' +
+            "members.workerPool.pauseReason.turn_failed",
+        ],
+        [
+          "swarm-task-stopped-t-1-worker-gone",
+          'overview.taskWorkerStopped:{"worker":"backend · a-gone"}' +
+            "members.workerPool.pauseReason.closed",
+        ],
+      ],
+    );
+
+    await ui.press("swarm-task-stopped-t-1-worker-1");
+    const members = ui.components.get("SwarmMembersView");
+    assert.equal(members?.focusedMemberId, "a-1");
+    assert.equal(members?.scrollTargetMemberId, "a-1");
+
+    // Without a member row to focus, the page opens at the top, where this one is listed.
+    const again = await openOverview();
+    await again.press("swarm-task-stopped-t-1-worker-gone");
+    assert.deepEqual(again.scrolls, [{ y: 0, animated: true }]);
+    assert.ok(again.has("swarm-pool-worker-stopped-worker-gone"));
+  });
+
+  it("tells the user to open a stopped worker's session only where Paseo can open it", async () => {
+    const opened: unknown[] = [];
+    const openAgent = (target: unknown) => opened.push(target);
+    const openWorkspace = (target: unknown) => opened.push(target);
+    for (const [id, navigation, session] of [
+      // In another workspace, out of reach for the layout of this one.
+      ["2", { openAgent }, { agentId: "a-2", serverId: "host-1" }],
+      ["2", {}, null],
+      ["2", { openWorkspace }, null],
+      // In the workspace of the panel.
+      ["1", {}, { panelId: "paseo/agent", params: { agentId: "a-1" } }],
+    ] as const) {
+      const ui = await openPoolDashboard({
+        board: makePool({
+          workerSummaries: [
+            { ...makePoolWorker(id, "working"), pauseReason: "turn_failed" },
+          ],
+        }),
+        navigation,
+        tab: "members",
+      });
+      assert.equal(
+        ui.text(`swarm-member-stopped-a-${id}`),
+        "members.workerPool.pauseReason.turn_failed" +
+          `members.workerPool.nextStep.${session ? "turn_failed" : "unreachable"}`,
+      );
+      const openButton = `swarm-member-open-a-${id}`;
+      assert.equal(ui.has(openButton), session !== null);
+      // The line that names the other workspace promises to open the session too.
+      assert.equal(
+        ui
+          .text(`swarm-member-row-a-${id}`)
+          .includes("members.crossWorkspaceOpenHint"),
+        id === "2" && session !== null,
+      );
+
+      if (session) await ui.press(openButton);
+      assert.deepEqual(
+        [...opened.splice(0), ...dashHarness.layoutOpenCalls],
+        session ? [session] : [],
+      );
+      assert.deepEqual(dashHarness.toastCalls, []);
+    }
+  });
+
+  it("leaves the session button of any other worker as it was", async () => {
+    const ui = await openPoolDashboard({
+      board: makePool({ workerSummaries: [makePoolWorker("2", "working")] }),
+      navigation: {},
+      tab: "members",
+    });
+    assert.match(
+      ui.text("swarm-member-row-a-2"),
+      /members\.crossWorkspaceOpenHint/,
+    );
+    await ui.press("swarm-member-open-a-2");
+    assert.deepEqual(dashHarness.toastCalls, [
+      { message: "panel.ownerNavigationUnavailableToast", variant: "warning" },
+    ]);
   });
 
   it("colors P9 as the most urgent priority and P0 as the least", async () => {

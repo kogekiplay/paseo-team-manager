@@ -9,6 +9,7 @@ import {
 import { groupDashboardTasks } from "../swarm-dashboard-model.ts";
 import {
   buildSwarmTaskCardModel,
+  canOpenSwarmAgentSession,
   clearTaskHighlightIfMatching,
   INITIAL_TASK_HIGHLIGHT_STATE,
   navigateToSwarmAgent,
@@ -237,6 +238,66 @@ describe("swarm-task-model (v0.18.0 Wave 2B + Fix Wave 4B)", () => {
     if (!resUnavailable.ok) {
       assert.equal(resUnavailable.reason, "navigation_unavailable");
     }
+  });
+
+  it("knows whether navigateToSwarmAgent will open the session itself, without opening anything", () => {
+    const calls: string[] = [];
+    const openAgent = () => {
+      calls.push("openAgent");
+    };
+    const openWorkspace = () => {
+      calls.push("openWorkspace");
+    };
+    const workspaceLayout = {
+      open: () => {
+        calls.push("workspaceLayout");
+        return { tabId: "tab-agent", paneId: "main" };
+      },
+    };
+    const worker = { agentId: "agent-1", currentWorkspaceId: "ws-main" };
+    const elsewhere = { ...worker, ownerWorkspaceId: "ws-worktree" };
+    for (const [target, capabilities, call, canOpen] of [
+      [elsewhere, { openAgent, openWorkspace, workspaceLayout }, "openAgent", true],
+      [elsewhere, { openWorkspace, workspaceLayout }, "openWorkspace", false],
+      [elsewhere, { workspaceLayout }, null, false],
+      [worker, { openAgent, openWorkspace, workspaceLayout }, "openAgent", true],
+      [worker, { openWorkspace, workspaceLayout }, "workspaceLayout", true],
+      [worker, { openWorkspace }, null, false],
+      [{ ...worker, agentId: " " }, { openAgent }, null, false],
+      [{ ...worker, ownerNavigable: false }, { openAgent }, null, false],
+    ] as const) {
+      assert.equal(canOpenSwarmAgentSession(target, capabilities), canOpen);
+      assert.deepEqual(calls, []);
+      navigateToSwarmAgent(target, capabilities);
+      assert.deepEqual(calls.splice(0), call ? [call] : []);
+    }
+  });
+
+  it("reports a host action that throws, and passes focusHost on to it", () => {
+    const calls: unknown[] = [];
+    const result = navigateToSwarmAgent(
+      {
+        agentId: "agent-1",
+        ownerWorkspaceId: "ws-worktree",
+        currentWorkspaceId: "ws-main",
+      },
+      {
+        openAgent: (input) => {
+          calls.push(input);
+          throw new Error("host is gone");
+        },
+        focusHost: false,
+      },
+    );
+    assert.deepEqual(calls, [{ agentId: "agent-1", focusHost: false }]);
+    assert.deepEqual(result, {
+      ok: false,
+      reason: "error",
+      agentId: "agent-1",
+      workspaceId: "ws-worktree",
+      isCrossWorkspace: true,
+      detail: "host is gone",
+    });
   });
 
   it("P2-5: opens Swarm Dashboard panel via workspaceLayout.open with flat params including contractKey and contractVersion", () => {

@@ -5,6 +5,7 @@ import { evaluateSubagentSync, isAntigravityNativeModel, isHighCostModelId, pick
 import { TEAM_MANAGER_ICON } from "../icon.ts";
 import { applySessionMemberOverridesToPreset, createDefaultPresets, getMemberModelSpecs, TeamMemberSchema } from "../settings.ts";
 import type { ProviderCatalogEntry } from "../contracts.ts";
+import { isSwarmMemberDispatchable } from "../swarm-plan.ts";
 
 function catalogEntry(provider: string, models: ProviderCatalogEntry["models"], options: Partial<ProviderCatalogEntry> = {}): ProviderCatalogEntry {
   return {
@@ -698,6 +699,17 @@ test("an arbitrary ready provider is a valid host fallback", () => {
     { id: "foo-model", label: "Foo", isDefault: true, thinkingOptions: [thinking("medium", true)] },
   ])]);
   assert.deepEqual(resolved, { provider: "opencode", model: "foo-model", thinkingOptionId: "medium", modeId: "", features: {} });
+});
+
+test("an explicit provider with auto selects a host model when no literal auto model is listed", () => {
+  const member = { ...createDefaultPresets()[0].members[0], provider: "codex", model: "auto" };
+  const main = { id: "main", label: "Main", thinkingOptions: [] };
+  const selected = resolveTeamMember(member, [catalogEntry("codex", [main])]);
+  assert.equal(selected.member.model, "main");
+  assert.equal(isSwarmMemberDispatchable(selected), true);
+  const literal = resolveTeamMember(member, [catalogEntry("codex", [main, { ...main, id: "auto" }])]);
+  assert.equal(literal.member.model, "auto");
+  assert.equal(isSwarmMemberDispatchable(literal), true);
 });
 
 test("explicit configurations fall back without mutating the saved member", () => {
