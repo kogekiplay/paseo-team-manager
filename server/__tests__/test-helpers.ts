@@ -8,10 +8,11 @@ export const capabilities: PluginHookRequests["agent.open.before"]["capabilities
 };
 export const createScope = { workspaceId: null } satisfies Pick<PluginHookRequests["agent.create.before"], "workspaceId">;
 
-export function agentMessageItem(messageId: string, senderId: string) {
+export function agentMessageItem(messageId: string, senderId: string, serverId?: string, text = "Continue") {
   return {
     type: "tool_call", name: "agent_message", status: "completed", callId: "paseo-agent-message:" + messageId,
-    agentMessage: { event: "message", sender: { id: senderId } },
+    agentMessage: { event: "message", sender: { id: senderId, ...(serverId && { serverId }) }, text },
+    detail: { type: "plain_text", text, icon: "bot" }, error: null,
   } as const;
 }
 

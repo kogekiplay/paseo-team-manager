@@ -1,0 +1,50 @@
+{
+  "requestId": "request",
+  "agentId": "root",
+  "agent": {
+    "id": "root",
+    "provider": "codex",
+    "cwd": "/workspace",
+    "workspaceId": "main",
+    "status": "idle",
+    "activeTurn": null
+  },
+  "direction": "after",
+  "projection": "projected",
+  "epoch": "epoch-root",
+  "reset": false,
+  "staleCursor": false,
+  "gap": false,
+  "window": { "minSeq": 1, "maxSeq": 3, "nextSeq": 4 },
+  "startCursor": { "epoch": "epoch-root", "seq": 1 },
+  "endCursor": { "epoch": "epoch-root", "seq": 2 },
+  "hasOlder": false,
+  "hasNewer": true,
+  "entries": [
+    {
+      "provider": "codex",
+      "turnId": "turn",
+      "timestamp": "2000-01-01T00:00:00.000Z",
+      "seqStart": 1,
+      "seqEnd": 2,
+      "sourceSeqRanges": [{ "startSeq": 1, "endSeq": 2 }],
+      "collapsed": ["tool_lifecycle"],
+      "item": {
+        "type": "tool_call",
+        "name": "agent_message",
+        "callId": "paseo-agent-message:message",
+        "status": "completed",
+        "error": null,
+        "detail": { "type": "plain_text", "text": "Example", "icon": "bot" },
+        "agentMessage": {
+          "event": "message",
+          "sender": { "id": "sender", "serverId": "local" },
+          "text": "Example"
+        }
+      }
+    }
+  ],
+  "retirements": [],
+  "activeSegmentStartSeq": 0,
+  "error": null
+}
