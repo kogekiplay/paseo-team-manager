@@ -1,9 +1,7 @@
-import {
-  useTranslation,
-  type PluginSurfaceProps,
-} from "@getpaseo/plugin/client";
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -24,11 +22,13 @@ import type {
   SwarmPoolProjection,
   SwarmRoleKind,
   WorkspaceSwarmMessageSummary,
-  WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { compareBy, compareProps } from "./stable-data.ts";
+import { useStableCallback, useStableMemo } from "./stable-hooks.ts";
 import {
   BOARD_MESSAGE_FILTER_KINDS,
   BOARD_MESSAGE_SCOPE_FILTERS,
+  BOARD_TASK_FIELDS,
   buildBoardMessageIndex,
   buildBoardMessagePresentation,
   buildBoardTaskCounts,
@@ -47,19 +47,22 @@ import {
   type BoardMessageScopeFilter,
   type BoardOutOfWindowActivityClue,
   type BoardParticipantDisplay,
+  type BoardTask,
 } from "./swarm-board-model.ts";
-import { swarmMessages } from "./swarm-translations.ts";
+import {
+  createMessageCardStyles,
+  KIND_LABEL_KEY,
+  SwarmMessageCard,
+  useMessageBoardTranslator,
+  type SwarmMessageBoardTranslator,
+  type SwarmMessageCardModel,
+} from "./swarm-message-card.tsx";
 
 type PluginTheme = PluginSurfaceProps["theme"];
 
 export const SWARM_MESSAGE_HIGHLIGHT_DURATION_MS = 2_400;
 const SCROLL_RETRY_TIMEOUT_MS = 600;
 const NO_AGENT_IDS: readonly string[] = [];
-
-export type SwarmMessageBoardTranslator = (
-  key: string,
-  params?: Record<string, string | number>,
-) => string;
 
 export interface SwarmMessageBoardJumpRequest {
   readonly kind: "message" | "messageId";
@@ -140,15 +143,21 @@ export interface SwarmMessageBoardProps {
   /** Multi-recipient routes from dashboard v1 projection (null/undefined on legacy servers). */
   readonly messageRoutes?: readonly SwarmDashboardMessageRoute[] | null;
   /** Current board tasks used to recognize explicit task references in public body text. */
-  readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
+  readonly tasks?: readonly BoardTask[] | null;
   /**
    * The run's worker pool, from the activity store's snapshot. Turns on the participant
    * filter and the seat and file counts next to each task. Without it, the Board stays
    * as in v0.21.
    */
   readonly pool?: SwarmPoolProjection | null;
-  /** Loaded activity events used to look up out-of-window #N clues. */
-  readonly events?: readonly SwarmEvent[] | null;
+  /**
+   * Loaded activity events used to look up out-of-window #N clues. A function reads them at
+   * the time of the jump, so that new events don't draw the board again.
+   */
+  readonly events?:
+    | readonly SwarmEvent[]
+    | (() => readonly SwarmEvent[])
+    | null;
   /** Map of agentId to SwarmAgentDisplayParts or plain label string. */
   readonly agentDisplayMap?: BoardAgentDisplayMap | null;
   /** Optional roleKind lookup by agentId for sender/recipient role icons. */
@@ -227,16 +236,6 @@ type JumpFeedbackBanner =
   | {
       readonly kind: "invalid";
     };
-
-const KIND_LABEL_KEY: Record<BoardMessageKindFilter, string> = {
-  all: "board.filterKindAll",
-  finding: "board.filterKindFinding",
-  evidence: "board.filterKindEvidence",
-  mention: "board.filterKindMention",
-  handoff: "board.filterKindHandoff",
-  contract: "board.filterKindContract",
-  blocker: "board.filterKindBlocker",
-};
 
 const SCOPE_LABEL_KEY: Record<BoardMessageScopeFilter, string> = {
   all: "board.filterScopeAll",
@@ -329,7 +328,312 @@ function isAgentNavigable(
   return navigableByAgentId.get(trimmed) === true;
 }
 
-export function SwarmMessageBoard({
+function createStyles(theme: PluginTheme, compact: boolean) {
+  return StyleSheet.create({
+    root: {
+      flex: 1,
+      gap: 10,
+    },
+    scrollContent: {
+      paddingBottom: 16,
+    },
+    scrollInner: {
+      gap: 10,
+    },
+    toolbarCard: {
+      padding: compact ? 9 : 11,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+      gap: 8,
+    },
+    searchRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingHorizontal: 9,
+      paddingVertical: compact ? 5 : 6,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+    },
+    searchInput: {
+      flex: 1,
+      minWidth: 0,
+      color: theme.colors.foreground,
+      fontSize: 12,
+      paddingVertical: 0,
+    },
+    clearIconButton: {
+      padding: 2,
+      borderRadius: 999,
+    },
+    filterSectionRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 5,
+    },
+    filterGroupLabel: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 10.5,
+      fontWeight: "700",
+      marginRight: 2,
+    },
+    filterPill: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+    },
+    filterPillActive: {
+      borderColor: `${theme.colors.accent}70`,
+      backgroundColor: `${theme.colors.accent}1C`,
+    },
+    filterPillText: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    filterPillTextActive: {
+      color: theme.colors.accent,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    participantFilterRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+    },
+    participantFilterScroll: {
+      flex: 1,
+      minWidth: 0,
+    },
+    participantFilterOptions: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 5,
+    },
+    participantFilterPill: {
+      maxWidth: 220,
+    },
+    participantFilterLabel: {
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    summaryBar: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      flexWrap: "wrap",
+      gap: 6,
+    },
+    activeChipsRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 6,
+      flexShrink: 1,
+    },
+    activeChip: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 7,
+      paddingVertical: 3,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: `${theme.colors.accent}55`,
+      backgroundColor: `${theme.colors.accent}14`,
+    },
+    activeChipText: {
+      color: theme.colors.accent,
+      fontSize: 10.5,
+      fontWeight: "600",
+    },
+    resetButton: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+    },
+    resetButtonText: {
+      color: theme.colors.foreground,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    noticeBanner: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      flexWrap: "wrap",
+      gap: 8,
+      paddingHorizontal: 10,
+      paddingVertical: 7,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+    },
+    noticeBannerAccent: {
+      borderColor: `${theme.colors.accent}55`,
+      backgroundColor: `${theme.colors.accent}14`,
+    },
+    noticeBannerWarning: {
+      borderColor: `${theme.colors.statusWarning}55`,
+      backgroundColor: `${theme.colors.statusWarning}14`,
+    },
+    noticeContentRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      flex: 1,
+      minWidth: 0,
+    },
+    noticeText: {
+      color: theme.colors.foreground,
+      fontSize: 11.5,
+      lineHeight: 16,
+      flexShrink: 1,
+    },
+    noticeActionsRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+    },
+    bannerActionButton: {
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: `${theme.colors.accent}60`,
+      backgroundColor: `${theme.colors.accent}1A`,
+    },
+    bannerActionText: {
+      color: theme.colors.accent,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    messageList: {
+      gap: 8,
+    },
+    disambiguatorTag: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 10,
+      fontWeight: "600",
+      flexShrink: 0,
+    },
+    mutedText: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 11,
+      lineHeight: 15,
+    },
+    stateCard: {
+      padding: 18,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+      alignItems: "center",
+      gap: 8,
+    },
+    stateTitle: {
+      color: theme.colors.foreground,
+      fontSize: 13.5,
+      fontWeight: "700",
+      textAlign: "center",
+    },
+    stateBody: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 12,
+      lineHeight: 17,
+      textAlign: "center",
+    },
+    olderFooterButton: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 6,
+      paddingHorizontal: 12,
+      paddingVertical: 9,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface1,
+    },
+    olderFooterText: {
+      color: theme.colors.accent,
+      fontSize: 12,
+      fontWeight: "600",
+    },
+  });
+}
+
+interface ParticipantFilterPillProps {
+  readonly participant: BoardParticipantDisplay;
+  readonly selected: boolean;
+  readonly theme: PluginTheme;
+  readonly styles: ReturnType<typeof createStyles>;
+  readonly onToggle: (agentId: string) => void;
+}
+
+const ParticipantFilterPill = memo(function ParticipantFilterPill({
+  participant,
+  selected,
+  theme,
+  styles,
+  onToggle,
+}: ParticipantFilterPillProps) {
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: selected }}
+      accessibilityLabel={participant.fullLabel}
+      onPress={() => onToggle(participant.agentId)}
+      style={[
+        styles.filterPill,
+        styles.participantFilterPill,
+        selected ? styles.filterPillActive : null,
+      ]}
+      testID={`board-filter-participant-${participant.agentId}`}
+    >
+      <Icon
+        name={participant.iconName}
+        size={11}
+        color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+      />
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={[
+          selected ? styles.filterPillTextActive : styles.filterPillText,
+          styles.participantFilterLabel,
+        ]}
+      >
+        {participant.label}
+      </Text>
+      {participant.disambiguator ? (
+        <Text numberOfLines={1} style={styles.disambiguatorTag}>
+          {participant.disambiguator}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+});
+
+export const SwarmMessageBoard = memo(function SwarmMessageBoard({
   messages,
   messageRoutes,
   tasks,
@@ -363,17 +667,7 @@ export function SwarmMessageBoard({
   t: customTranslate,
   theme,
 }: SwarmMessageBoardProps) {
-  const { t: sdkTranslate } = useTranslation(swarmMessages);
-  const translate = useCallback<SwarmMessageBoardTranslator>(
-    (key, params) => {
-      if (customTranslate) {
-        return customTranslate(key, params);
-      }
-      const invoke = sdkTranslate as unknown as SwarmMessageBoardTranslator;
-      return invoke(key, params);
-    },
-    [customTranslate, sdkTranslate],
-  );
+  const translate = useMessageBoardTranslator(customTranslate);
 
   const [uncontrolledFilter, setUncontrolledFilter] =
     useState<BoardMessageFilter>(DEFAULT_BOARD_MESSAGE_FILTER);
@@ -390,6 +684,7 @@ export function SwarmMessageBoard({
   const scrollViewRef = useRef<NativeScrollView | null>(null);
   const boardRootRef = useRef<View | null>(null);
   const listContainerRef = useRef<View | null>(null);
+  /** The mounted cards. Each one adds and removes itself, so nothing else may clear this. */
   const cardRefs = useRef<Map<string, View>>(new Map());
   const normalizedScopeKey = scopeKey ?? "";
   const scopeKeyRef = useRef<string>(normalizedScopeKey);
@@ -426,6 +721,9 @@ export function SwarmMessageBoard({
     null,
   );
   const lastHandledJumpNonceRef = useRef<number>(0);
+  /** False until the first effects have run. They have nothing to reset, and setting a state
+   * to what it already is would still draw the board twice on the next update. */
+  const isMountedRef = useRef(false);
 
   const isControlled = controlledFilter !== undefined && controlledFilter !== null;
   const baseFilter = isControlled ? controlledFilter : uncontrolledFilter;
@@ -468,11 +766,12 @@ export function SwarmMessageBoard({
 
   // Reset suppressed external focus whenever the parent focus prop changes.
   useEffect(() => {
-    setSuppressedFocusMemberId(null);
+    if (isMountedRef.current) setSuppressedFocusMemberId(null);
   }, [normalizedFocusProp]);
 
   // Reset transient state when switching workspace/run scope.
   useEffect(() => {
+    if (!isMountedRef.current) return;
     setHighlightState(INITIAL_BOARD_MESSAGE_HIGHLIGHT_STATE);
     setJumpBanner(null);
     setExpandedRecipientIds(new Set());
@@ -482,7 +781,6 @@ export function SwarmMessageBoard({
     listContainerOffsetYRef.current = null;
     measuringListRequestRef.current = null;
     cardOffsetYRef.current.clear();
-    cardRefs.current.clear();
     measuringCardRequestsRef.current.clear();
     pendingScrollMessageIdRef.current = null;
     clearScrollRetryTimer();
@@ -496,7 +794,6 @@ export function SwarmMessageBoard({
     listContainerOffsetYRef.current = null;
     measuringListRequestRef.current = null;
     cardOffsetYRef.current.clear();
-    cardRefs.current.clear();
     measuringCardRequestsRef.current.clear();
     pendingScrollMessageIdRef.current = null;
     clearScrollRetryTimer();
@@ -518,6 +815,7 @@ export function SwarmMessageBoard({
 
   // Clean up any pending scroll retry timer and in-flight measurement identities on unmount.
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
       clearScrollRetryTimer();
       pendingScrollMessageIdRef.current = null;
@@ -587,7 +885,9 @@ export function SwarmMessageBoard({
   const hasPool = pool != null;
   const selectedParticipantIds =
     effectiveFilter.participantAgentIds ?? NO_AGENT_IDS;
-  const participantOptions = useMemo<readonly BoardParticipantDisplay[]>(() => {
+  const participantOptions = useStableMemo<
+    readonly BoardParticipantDisplay[]
+  >(() => {
     const collaborators = hasPool
       ? listBoardCollaborators(tasks, agentDisplayMap)
       : [];
@@ -708,12 +1008,6 @@ export function SwarmMessageBoard({
     if (orderChanged) {
       cardLayoutVersionRef.current += 1;
       measuringCardRequestsRef.current.clear();
-      const visibleIdSet = new Set(visibleMessageIds);
-      for (const id of [...cardRefs.current.keys()]) {
-        if (!visibleIdSet.has(id)) {
-          cardRefs.current.delete(id);
-        }
-      }
     }
     lastVisibleMessageIdsRef.current = visibleMessageIds;
   }
@@ -1000,7 +1294,7 @@ export function SwarmMessageBoard({
         target,
         effectiveFilter,
         index,
-        events,
+        typeof events === "function" ? events() : events,
       );
 
       if (resolution.status === "blocked") {
@@ -1162,7 +1456,15 @@ export function SwarmMessageBoard({
     [effectiveFilter, updateFilter],
   );
 
-  const handleParticipantPress = useCallback(
+  const handleParticipantToggle = useStableCallback((agentId: string) =>
+    handleParticipantSelect(
+      selectedParticipantIds.includes(agentId)
+        ? selectedParticipantIds.filter((id) => id !== agentId)
+        : [...selectedParticipantIds, agentId],
+    ),
+  );
+
+  const handleParticipantPress = useStableCallback(
     (participant: BoardParticipantDisplay) => {
       const navigable = isAgentNavigable(
         participant.agentId,
@@ -1182,48 +1484,50 @@ export function SwarmMessageBoard({
         participantAgentId: nextParticipant,
       });
     },
-    [
-      canNavigateAgent,
-      effectiveFilter,
-      navigableByAgentId,
-      onOpenAgent,
-      updateFilter,
-    ],
   );
 
-  const toggleExpandedRecipients = useCallback(
-    (messageId: string) => {
-      const idx = visibleMessageIds.indexOf(messageId);
-      if (idx >= 0) {
-        cardLayoutVersionRef.current += 1;
-        for (let i = idx + 1; i < visibleMessageIds.length; i += 1) {
-          const id = visibleMessageIds[i];
-          if (id !== undefined) {
-            cardOffsetYRef.current.delete(id);
-          }
+  const toggleExpandedRecipients = useStableCallback((messageId: string) => {
+    const idx = visibleMessageIds.indexOf(messageId);
+    if (idx >= 0) {
+      cardLayoutVersionRef.current += 1;
+      for (let i = idx + 1; i < visibleMessageIds.length; i += 1) {
+        const id = visibleMessageIds[i];
+        if (id !== undefined) {
+          cardOffsetYRef.current.delete(id);
         }
       }
-      setExpandedRecipientIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(messageId)) {
-          next.delete(messageId);
-        } else {
-          next.add(messageId);
-        }
-        return next;
-      });
-    },
-    [visibleMessageIds],
+    }
+    setExpandedRecipientIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) {
+        next.delete(messageId);
+      } else {
+        next.add(messageId);
+      }
+      return next;
+    });
+  });
+
+  const handleJumpToMessage = useStableCallback((revision: number) =>
+    handleJumpToReference({ kind: "message", revision }),
   );
 
-  const handleTaskPress = useCallback(
-    (taskId: string) => {
-      if (onJumpToTask) {
-        onJumpToTask(taskId);
-      }
-    },
-    [onJumpToTask],
-  );
+  const handleCardAttach = useCallback((messageId: string, node: View | null) => {
+    if (node) {
+      cardRefs.current.set(messageId, node);
+    } else {
+      cardRefs.current.delete(messageId);
+    }
+  }, []);
+
+  const handleCardLayout = useStableCallback((messageId: string, y: number) => {
+    if (!Number.isFinite(y)) return;
+    cardOffsetYRef.current.set(messageId, y);
+    measuringCardRequestsRef.current.delete(messageId);
+    if (pendingScrollMessageIdRef.current === messageId) {
+      flushPendingScroll();
+    }
+  });
 
   const focusMemberDisplay = useMemo(() => {
     if (!effectiveFocusMemberId) return null;
@@ -1268,525 +1572,66 @@ export function SwarmMessageBoard({
     );
   }, [effectiveFilter.toAgentId, agentDisplayMap, roleKindByAgentId]);
 
-  // Empty without a pool, which leaves the task pills as they were in v0.21.
-  const pooledTasksById = useMemo(
-    () =>
-      new Map(
-        (hasPool ? (tasks ?? []) : []).map((task) => [task.taskId, task]),
-      ),
-    [hasPool, tasks],
-  );
+  const cards = useStableMemo<readonly SwarmMessageCardModel[]>(() => {
+    const pooledTasksById = new Map(
+      (hasPool ? (tasks ?? []) : []).map((task) => [task.taskId, task]),
+    );
+    const readTaskCounts = (taskId: string | null) => {
+      const task = taskId === null ? undefined : pooledTasksById.get(taskId);
+      if (!task) return null;
+      const counts = buildBoardTaskCounts(task);
+      return {
+        ...counts,
+        seatCount: task.maxParticipants ?? counts.participantCount,
+      };
+    };
+    return filterResult.items.map((entry) => {
+      const presentation = buildBoardMessagePresentation(entry, {
+        agentDisplayMap,
+        roleKindByAgentId,
+      });
+      return {
+        messageId: entry.messageId,
+        presentation,
+        bodyTokens: tokenizeBoardReferences(
+          presentation.displayBody ?? "",
+          index.knownTaskIds,
+        ).map((token) => {
+          const target =
+            token.kind === "message"
+              ? index.byRevision.get(token.revision)
+              : undefined;
+          return target?.isPrivate || target?.isPrivatePlaceholder
+            ? { kind: "text", raw: token.raw }
+            : token;
+        }),
+        openableAgentIds: onOpenAgent
+          ? entry.participantAgentIds.filter((agentId) =>
+              isAgentNavigable(agentId, canNavigateAgent, navigableByAgentId),
+            )
+          : [],
+        sourceTaskCounts: readTaskCounts(entry.taskId),
+        targetTaskCounts: readTaskCounts(entry.toTaskId),
+      };
+    });
+  }, [
+    agentDisplayMap,
+    canNavigateAgent,
+    filterResult.items,
+    hasPool,
+    index,
+    navigableByAgentId,
+    onOpenAgent,
+    roleKindByAgentId,
+    tasks,
+  ]);
 
   const compact = layoutMode === "compact";
-
-  const styles = useMemo(
-    () =>
-      StyleSheet.create({
-        root: {
-          flex: 1,
-          gap: 10,
-        },
-        scrollContent: {
-          paddingBottom: 16,
-        },
-        scrollInner: {
-          gap: 10,
-        },
-        toolbarCard: {
-          padding: compact ? 9 : 11,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 8,
-        },
-        searchRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 9,
-          paddingVertical: compact ? 5 : 6,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        searchInput: {
-          flex: 1,
-          minWidth: 0,
-          color: theme.colors.foreground,
-          fontSize: 12,
-          paddingVertical: 0,
-        },
-        clearIconButton: {
-          padding: 2,
-          borderRadius: 999,
-        },
-        filterSectionRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 5,
-        },
-        filterGroupLabel: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10.5,
-          fontWeight: "700",
-          marginRight: 2,
-        },
-        filterPill: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 8,
-          paddingVertical: 3,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        filterPillActive: {
-          borderColor: `${theme.colors.accent}70`,
-          backgroundColor: `${theme.colors.accent}1C`,
-        },
-        filterPillText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          fontWeight: "600",
-        },
-        filterPillTextActive: {
-          color: theme.colors.accent,
-          fontSize: 11,
-          fontWeight: "700",
-        },
-        participantFilterRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-        },
-        participantFilterScroll: {
-          flex: 1,
-          minWidth: 0,
-        },
-        participantFilterOptions: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-        },
-        participantFilterPill: {
-          maxWidth: 220,
-        },
-        participantFilterLabel: {
-          flexShrink: 1,
-          minWidth: 0,
-        },
-        summaryBar: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 6,
-        },
-        activeChipsRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 6,
-          flexShrink: 1,
-        },
-        activeChip: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 7,
-          paddingVertical: 3,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: `${theme.colors.accent}55`,
-          backgroundColor: `${theme.colors.accent}14`,
-        },
-        activeChipText: {
-          color: theme.colors.accent,
-          fontSize: 10.5,
-          fontWeight: "600",
-        },
-        resetButton: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 8,
-          paddingVertical: 3,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        resetButtonText: {
-          color: theme.colors.foreground,
-          fontSize: 11,
-          fontWeight: "600",
-        },
-        noticeBanner: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          flexWrap: "wrap",
-          gap: 8,
-          paddingHorizontal: 10,
-          paddingVertical: 7,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-        },
-        noticeBannerAccent: {
-          borderColor: `${theme.colors.accent}55`,
-          backgroundColor: `${theme.colors.accent}14`,
-        },
-        noticeBannerWarning: {
-          borderColor: `${theme.colors.statusWarning}55`,
-          backgroundColor: `${theme.colors.statusWarning}14`,
-        },
-        noticeContentRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          flex: 1,
-          minWidth: 0,
-        },
-        noticeText: {
-          color: theme.colors.foreground,
-          fontSize: 11.5,
-          lineHeight: 16,
-          flexShrink: 1,
-        },
-        noticeActionsRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-        },
-        bannerActionButton: {
-          paddingHorizontal: 8,
-          paddingVertical: 3,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: `${theme.colors.accent}60`,
-          backgroundColor: `${theme.colors.accent}1A`,
-        },
-        bannerActionText: {
-          color: theme.colors.accent,
-          fontSize: 11,
-          fontWeight: "700",
-        },
-        messageList: {
-          gap: 8,
-        },
-        messageCard: {
-          padding: compact ? 10 : 12,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-          gap: 7,
-        },
-        messageCardBlocker: {
-          borderColor: `${theme.colors.statusDanger}55`,
-        },
-        messageCardContract: {
-          borderColor: `${theme.colors.accent}45`,
-        },
-        messageCardHighlighted: {
-          borderColor: theme.colors.accent,
-          backgroundColor: `${theme.colors.accent}18`,
-        },
-        cardHeader: {
-          flexDirection: "row",
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-        },
-        routeCluster: {
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 5,
-          flex: 1,
-          minWidth: 0,
-        },
-        metaCluster: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          flexShrink: 0,
-        },
-        participantChip: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 6,
-          paddingVertical: 2,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          maxWidth: "100%",
-          flexShrink: 1,
-        },
-        participantChipInteractive: {
-          borderColor: `${theme.colors.accent}45`,
-          backgroundColor: `${theme.colors.accent}10`,
-        },
-        participantLabel: {
-          color: theme.colors.foreground,
-          fontSize: 11.5,
-          fontWeight: "700",
-          flexShrink: 1,
-          minWidth: 0,
-        },
-        disambiguatorTag: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10,
-          fontWeight: "600",
-          flexShrink: 0,
-        },
-        arrowText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
-          fontWeight: "700",
-        },
-        pill: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 3,
-          paddingHorizontal: 6,
-          paddingVertical: 2,
-          borderRadius: 999,
-          borderWidth: 1,
-        },
-        pillMuted: {
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-        },
-        pillAccent: {
-          borderColor: `${theme.colors.accent}50`,
-          backgroundColor: `${theme.colors.accent}16`,
-        },
-        pillSuccess: {
-          borderColor: `${theme.colors.statusSuccess}50`,
-          backgroundColor: `${theme.colors.statusSuccess}16`,
-        },
-        pillWarning: {
-          borderColor: `${theme.colors.statusWarning}50`,
-          backgroundColor: `${theme.colors.statusWarning}16`,
-        },
-        pillDanger: {
-          borderColor: `${theme.colors.statusDanger}55`,
-          backgroundColor: `${theme.colors.statusDanger}18`,
-        },
-        pillTextMuted: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10.5,
-          fontWeight: "600",
-        },
-        pillTextAccent: {
-          color: theme.colors.accent,
-          fontSize: 10.5,
-          fontWeight: "700",
-        },
-        pillTextSuccess: {
-          color: theme.colors.statusSuccess,
-          fontSize: 10.5,
-          fontWeight: "700",
-        },
-        pillTextWarning: {
-          color: theme.colors.statusWarning,
-          fontSize: 10.5,
-          fontWeight: "700",
-        },
-        pillTextDanger: {
-          color: theme.colors.statusDanger,
-          fontSize: 10.5,
-          fontWeight: "700",
-        },
-        numberLabel: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          fontWeight: "700",
-        },
-        timeLabel: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10.5,
-        },
-        bodyText: {
-          color: theme.colors.foreground,
-          fontSize: 12.5,
-          lineHeight: 18,
-        },
-        inlineReferenceLink: {
-          color: theme.colors.accent,
-          fontWeight: "700",
-          textDecorationLine: "underline",
-        },
-        privatePlaceholderBox: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 9,
-          paddingVertical: 7,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-        },
-        privatePlaceholderText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
-          fontStyle: "italic",
-          flexShrink: 1,
-        },
-        footerRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 6,
-        },
-        mutedText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          lineHeight: 15,
-        },
-        stateCard: {
-          padding: 18,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          alignItems: "center",
-          gap: 8,
-        },
-        stateTitle: {
-          color: theme.colors.foreground,
-          fontSize: 13.5,
-          fontWeight: "700",
-          textAlign: "center",
-        },
-        stateBody: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 12,
-          lineHeight: 17,
-          textAlign: "center",
-        },
-        olderFooterButton: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 6,
-          paddingHorizontal: 12,
-          paddingVertical: 9,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-        },
-        olderFooterText: {
-          color: theme.colors.accent,
-          fontSize: 12,
-          fontWeight: "600",
-        },
-      }),
+  const styles = useMemo(() => createStyles(theme, compact), [compact, theme]);
+  const cardStyles = useMemo(
+    () => createMessageCardStyles(theme, compact),
     [compact, theme],
   );
-
-  const renderParticipantChip = (
-    participant: BoardParticipantDisplay,
-    keyPrefix: string,
-  ) => {
-    const navigable = isAgentNavigable(
-      participant.agentId,
-      canNavigateAgent,
-      navigableByAgentId,
-    );
-    const interactive = Boolean(onOpenAgent && navigable);
-
-    return (
-      <Pressable
-        key={`${keyPrefix}-${participant.agentId}`}
-        accessibilityRole="button"
-        accessibilityLabel={participant.fullLabel}
-        onPress={() => handleParticipantPress(participant)}
-        style={[
-          styles.participantChip,
-          interactive ? styles.participantChipInteractive : null,
-        ]}
-        testID={`board-participant-${keyPrefix}-${participant.agentId}`}
-      >
-        <Icon
-          name={participant.iconName}
-          size={12}
-          color={interactive ? theme.colors.accent : theme.colors.foregroundMuted}
-        />
-        <Text
-          numberOfLines={1}
-          ellipsizeMode="tail"
-          style={styles.participantLabel}
-        >
-          {participant.label}
-        </Text>
-        {participant.disambiguator ? (
-          <Text numberOfLines={1} style={styles.disambiguatorTag}>
-            {participant.disambiguator}
-          </Text>
-        ) : null}
-      </Pressable>
-    );
-  };
-
-  // The server counts both seats and held files as claims, so each gets its own pill.
-  const renderTaskCounts = (taskId: string, messageId: string) => {
-    const task = pooledTasksById.get(taskId);
-    if (!task) return null;
-    const { claimCount, participantCount, submittedCount } =
-      buildBoardTaskCounts(task);
-    const seatCount = task.maxParticipants ?? participantCount;
-
-    return (
-      <>
-        {participantCount !== null && seatCount !== null ? (
-          <View
-            style={[styles.pill, styles.pillMuted]}
-            testID={`board-task-participants-${messageId}-${taskId}`}
-          >
-            <Icon name="Users" size={10} color={theme.colors.foregroundMuted} />
-            <Text style={styles.pillTextMuted}>
-              {`${translate("overview.participantCount", {
-                count: participantCount,
-                max: seatCount,
-              })} · ${translate("overview.submittedProgress", {
-                submitted: submittedCount ?? 0,
-                total: seatCount,
-              })}`}
-            </Text>
-          </View>
-        ) : null}
-        {claimCount ? (
-          <View
-            style={[styles.pill, styles.pillMuted]}
-            testID={`board-task-files-${messageId}-${taskId}`}
-          >
-            <Icon
-              name="FileCode"
-              size={10}
-              color={theme.colors.foregroundMuted}
-            />
-            <Text style={styles.pillTextMuted}>
-              {translate("panel.fileClaimsCountBadge", { count: claimCount })}
-            </Text>
-          </View>
-        ) : null}
-      </>
-    );
-  };
 
   if (directoryRevoked) {
     return (
@@ -1971,61 +1816,18 @@ export function SwarmMessageBoard({
                   {translate("board.filterParticipantAll")}
                 </Text>
               </Pressable>
-              {participantOptions.map((participant) => {
-                const selected = selectedParticipantIds.includes(
-                  participant.agentId,
-                );
-                return (
-                  <Pressable
-                    key={`participant-${participant.agentId}`}
-                    accessibilityRole="checkbox"
-                    accessibilityState={{ checked: selected }}
-                    accessibilityLabel={participant.fullLabel}
-                    onPress={() =>
-                      handleParticipantSelect(
-                        selected
-                          ? selectedParticipantIds.filter(
-                              (id) => id !== participant.agentId,
-                            )
-                          : [...selectedParticipantIds, participant.agentId],
-                      )
-                    }
-                    style={[
-                      styles.filterPill,
-                      styles.participantFilterPill,
-                      selected ? styles.filterPillActive : null,
-                    ]}
-                    testID={`board-filter-participant-${participant.agentId}`}
-                  >
-                    <Icon
-                      name={participant.iconName}
-                      size={11}
-                      color={
-                        selected
-                          ? theme.colors.accent
-                          : theme.colors.foregroundMuted
-                      }
-                    />
-                    <Text
-                      numberOfLines={1}
-                      ellipsizeMode="tail"
-                      style={[
-                        selected
-                          ? styles.filterPillTextActive
-                          : styles.filterPillText,
-                        styles.participantFilterLabel,
-                      ]}
-                    >
-                      {participant.label}
-                    </Text>
-                    {participant.disambiguator ? (
-                      <Text numberOfLines={1} style={styles.disambiguatorTag}>
-                        {participant.disambiguator}
-                      </Text>
-                    ) : null}
-                  </Pressable>
-                );
-              })}
+              {participantOptions.map((participant) => (
+                <ParticipantFilterPill
+                  key={`participant-${participant.agentId}`}
+                  participant={participant}
+                  selected={selectedParticipantIds.includes(
+                    participant.agentId,
+                  )}
+                  theme={theme}
+                  styles={styles}
+                  onToggle={handleParticipantToggle}
+                />
+              ))}
             </ScrollView>
           </View>
         ) : null}
@@ -2346,398 +2148,24 @@ export function SwarmMessageBoard({
           }}
           testID="swarm-message-board-list"
         >
-          {filterResult.items.map((entry) => {
-            const presentation = buildBoardMessagePresentation(entry, {
-              agentDisplayMap,
-              roleKindByAgentId,
-            });
-            const isHighlighted = highlightState.messageId === entry.messageId;
-            const isRecipientsExpanded = expandedRecipientIds.has(
-              entry.messageId,
-            );
-            const displayedRecipients = isRecipientsExpanded
-              ? presentation.recipients
-              : presentation.visibleRecipients;
-            const canExpandLocalRecipients =
-              presentation.recipients.length >
-              presentation.visibleRecipients.length;
-            const showOverflowBadge =
-              !isRecipientsExpanded && presentation.hiddenRecipientCount > 0;
-            const showTruncatedNote =
-              presentation.recipientsTruncated &&
-              presentation.truncatedRecipientCount > 0;
-
-            const kindPillStyle = presentation.isBlocker
-              ? styles.pillDanger
-              : presentation.kind === "evidence"
-                ? styles.pillSuccess
-                : presentation.kind === "mention"
-                  ? styles.pillWarning
-                  : presentation.isContract
-                    ? styles.pillAccent
-                    : styles.pillMuted;
-
-            const kindTextStyle = presentation.isBlocker
-              ? styles.pillTextDanger
-              : presentation.kind === "evidence"
-                ? styles.pillTextSuccess
-                : presentation.kind === "mention"
-                  ? styles.pillTextWarning
-                  : presentation.isContract
-                    ? styles.pillTextAccent
-                    : styles.pillTextMuted;
-
-            const kindLabelKey =
-              KIND_LABEL_KEY[
-                presentation.kind as BoardMessageKindFilter
-              ] ?? "board.filterKindFinding";
-
-            const bodyTokens =
-              !presentation.isPrivatePlaceholder && presentation.displayBody
-                ? tokenizeBoardReferences(
-                    presentation.displayBody,
-                    index.knownTaskIds,
-                  )
-                : [];
-
-            const showSourceTaskPill = Boolean(
-              presentation.sourceTaskId &&
-                presentation.sourceTaskId !== presentation.targetTaskId,
-            );
-            const showTargetTaskPill = Boolean(presentation.targetTaskId);
-            const showContractPill = Boolean(presentation.contractKey);
-
-            return (
-              <View
-                key={entry.messageId}
-                ref={(node: View | null) => {
-                  if (node) {
-                    cardRefs.current.set(entry.messageId, node);
-                  } else {
-                    cardRefs.current.delete(entry.messageId);
-                  }
-                }}
-                onLayout={(event: LayoutChangeEvent) => {
-                  const y = event.nativeEvent.layout.y;
-                  if (!Number.isFinite(y)) return;
-                  cardOffsetYRef.current.set(entry.messageId, y);
-                  measuringCardRequestsRef.current.delete(entry.messageId);
-                  if (pendingScrollMessageIdRef.current === entry.messageId) {
-                    flushPendingScroll();
-                  }
-                }}
-                style={[
-                  styles.messageCard,
-                  presentation.isBlocker ? styles.messageCardBlocker : null,
-                  presentation.isContract ? styles.messageCardContract : null,
-                  isHighlighted ? styles.messageCardHighlighted : null,
-                ]}
-                testID={`board-message-card-${entry.messageId}`}
-              >
-                {/* Header Row: Sender -> Recipients + Kind + #N + HH:mm */}
-                <View style={styles.cardHeader}>
-                  <View style={styles.routeCluster}>
-                    {renderParticipantChip(presentation.from, "from")}
-                    <Text style={styles.arrowText}>→</Text>
-
-                    {presentation.isAnnouncement ? (
-                      <View
-                        style={[styles.pill, styles.pillAccent]}
-                        testID={`board-announcement-badge-${entry.messageId}`}
-                      >
-                        <Icon
-                          name="Megaphone"
-                          size={10}
-                          color={theme.colors.accent}
-                        />
-                        <Text style={styles.pillTextAccent}>
-                          {translate("board.announcementBadge")}
-                        </Text>
-                      </View>
-                    ) : displayedRecipients.length > 0 ? (
-                      <>
-                        {displayedRecipients.map((recipient) =>
-                          renderParticipantChip(
-                            recipient,
-                            `to-${entry.messageId}`,
-                          ),
-                        )}
-                        {showOverflowBadge ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            accessibilityLabel={translate(
-                              "board.recipientsExpandAction",
-                              { count: presentation.totalRecipientCount },
-                            )}
-                            onPress={() => {
-                              if (canExpandLocalRecipients) {
-                                toggleExpandedRecipients(entry.messageId);
-                              }
-                            }}
-                            style={[styles.pill, styles.pillAccent]}
-                            testID={`board-recipients-expand-${entry.messageId}`}
-                          >
-                            <Text style={styles.pillTextAccent}>
-                              {translate("board.recipientsOverflowBadge", {
-                                count: presentation.hiddenRecipientCount,
-                              })}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                        {isRecipientsExpanded && canExpandLocalRecipients ? (
-                          <Pressable
-                            accessibilityRole="button"
-                            onPress={() =>
-                              toggleExpandedRecipients(entry.messageId)
-                            }
-                            style={[styles.pill, styles.pillMuted]}
-                            testID={`board-recipients-collapse-${entry.messageId}`}
-                          >
-                            <Text style={styles.pillTextMuted}>
-                              {translate("board.recipientsCollapseAction")}
-                            </Text>
-                          </Pressable>
-                        ) : null}
-                      </>
-                    ) : presentation.toRoleId ? (
-                      <View style={[styles.pill, styles.pillMuted]}>
-                        <Text style={styles.pillTextMuted}>
-                          {translate("board.roleTargetLabel", {
-                            role: presentation.toRoleId,
-                          })}
-                        </Text>
-                      </View>
-                    ) : presentation.targetTaskId ? (
-                      <View style={[styles.pill, styles.pillAccent]}>
-                        <Text style={styles.pillTextAccent}>
-                          {translate("board.targetTaskBadge", {
-                            taskId: presentation.targetTaskId,
-                          })}
-                        </Text>
-                      </View>
-                    ) : (
-                      <View style={[styles.pill, styles.pillMuted]}>
-                        <Text style={styles.pillTextMuted}>
-                          {translate("collaboration.messageBroadcast")}
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View style={styles.metaCluster}>
-                    <View style={[styles.pill, kindPillStyle]}>
-                      {presentation.isBlocker ? (
-                        <Icon
-                          name="AlertTriangle"
-                          size={10}
-                          color={theme.colors.statusDanger}
-                        />
-                      ) : null}
-                      <Text style={kindTextStyle}>{translate(kindLabelKey)}</Text>
-                    </View>
-                    <Text
-                      style={styles.numberLabel}
-                      testID={`board-message-number-${entry.messageId}`}
-                    >
-                      {presentation.revision !== null
-                        ? translate("board.messageNumber", {
-                            revision: presentation.revision,
-                          })
-                        : presentation.fallbackIdLabel}
-                    </Text>
-                    {presentation.timeLabel ? (
-                      <Text
-                        style={styles.timeLabel}
-                        testID={`board-message-time-${entry.messageId}`}
-                      >
-                        {presentation.timeLabel}
-                      </Text>
-                    ) : null}
-                  </View>
-                </View>
-
-                {/* Truncated Recipients Server Note */}
-                {showTruncatedNote ? (
-                  <Text
-                    style={styles.mutedText}
-                    testID={`board-recipients-truncated-${entry.messageId}`}
-                  >
-                    {translate("board.recipientsTruncatedNote", {
-                      count: presentation.truncatedRecipientCount,
-                    })}
-                  </Text>
-                ) : null}
-
-                {/* Body: Private Placeholder OR Tokenized Public Text */}
-                {presentation.isPrivatePlaceholder ? (
-                  <View
-                    style={styles.privatePlaceholderBox}
-                    testID={`board-message-private-${entry.messageId}`}
-                  >
-                    <Icon
-                      name="Lock"
-                      size={12}
-                      color={theme.colors.foregroundMuted}
-                    />
-                    <Text style={styles.privatePlaceholderText}>
-                      {translate("board.privateMessagePlaceholder")}
-                    </Text>
-                  </View>
-                ) : (
-                  <Text
-                    style={styles.bodyText}
-                    testID={`board-message-body-${entry.messageId}`}
-                  >
-                    {bodyTokens.map((token, idx) => {
-                      if (token.kind === "text") {
-                        return (
-                          <Text key={`txt-${idx}`}>{token.raw}</Text>
-                        );
-                      }
-                      if (token.kind === "message") {
-                        const targetEntry = index.byRevision.get(
-                          token.revision,
-                        );
-                        if (
-                          targetEntry &&
-                          (targetEntry.isPrivate ||
-                            targetEntry.isPrivatePlaceholder)
-                        ) {
-                          return (
-                            <Text key={`msgref-private-${idx}-${token.revision}`}>
-                              {token.raw}
-                            </Text>
-                          );
-                        }
-                        return (
-                          <Text
-                            key={`msgref-${idx}-${token.revision}`}
-                            accessibilityRole="link"
-                            accessibilityLabel={translate(
-                              "board.jumpToMessageHint",
-                              { revision: token.revision },
-                            )}
-                            onPress={() =>
-                              handleJumpToReference({
-                                kind: "message",
-                                revision: token.revision,
-                              })
-                            }
-                            style={styles.inlineReferenceLink}
-                            testID={`board-ref-message-${entry.messageId}-${token.revision}`}
-                          >
-                            {token.raw}
-                          </Text>
-                        );
-                      }
-                      return (
-                        <Text
-                          key={`taskref-${idx}-${token.taskId}`}
-                          accessibilityRole="link"
-                          onPress={() => handleTaskPress(token.taskId)}
-                          style={styles.inlineReferenceLink}
-                          testID={`board-ref-task-${entry.messageId}-${token.taskId}`}
-                        >
-                          {token.raw}
-                        </Text>
-                      );
-                    })}
-                  </Text>
-                )}
-
-                {/* Footer Row: Source Task / Target Task / Contract Pills */}
-                {showSourceTaskPill || showTargetTaskPill || showContractPill ? (
-                  <View style={styles.footerRow}>
-                    {showSourceTaskPill && presentation.sourceTaskId ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() =>
-                          handleTaskPress(presentation.sourceTaskId!)
-                        }
-                        style={[styles.pill, styles.pillMuted]}
-                        testID={`board-source-task-${entry.messageId}-${presentation.sourceTaskId}`}
-                      >
-                        <Icon
-                          name="Tag"
-                          size={10}
-                          color={theme.colors.foregroundMuted}
-                        />
-                        <Text style={styles.pillTextMuted}>
-                          {translate("board.sourceTaskBadge", {
-                            taskId: presentation.sourceTaskId,
-                          })}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    {showSourceTaskPill && presentation.sourceTaskId
-                      ? renderTaskCounts(
-                          presentation.sourceTaskId,
-                          entry.messageId,
-                        )
-                      : null}
-
-                    {showTargetTaskPill && presentation.targetTaskId ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() =>
-                          handleTaskPress(presentation.targetTaskId!)
-                        }
-                        style={[styles.pill, styles.pillAccent]}
-                        testID={`board-target-task-${entry.messageId}-${presentation.targetTaskId}`}
-                      >
-                        <Icon
-                          name="CornerDownRight"
-                          size={10}
-                          color={theme.colors.accent}
-                        />
-                        <Text style={styles.pillTextAccent}>
-                          {translate("board.targetTaskBadge", {
-                            taskId: presentation.targetTaskId,
-                          })}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                    {showTargetTaskPill && presentation.targetTaskId
-                      ? renderTaskCounts(
-                          presentation.targetTaskId,
-                          entry.messageId,
-                        )
-                      : null}
-
-                    {showContractPill && presentation.contractKey ? (
-                      <Pressable
-                        accessibilityRole="button"
-                        onPress={() =>
-                          onJumpToContract?.(
-                            presentation.contractKey!,
-                            presentation.contractVersion,
-                          )
-                        }
-                        style={[styles.pill, styles.pillAccent]}
-                        testID={`board-contract-${entry.messageId}-${presentation.contractKey}`}
-                      >
-                        <Icon
-                          name="FileText"
-                          size={10}
-                          color={theme.colors.accent}
-                        />
-                        <Text style={styles.pillTextAccent}>
-                          {presentation.contractVersion !== null
-                            ? translate("board.contractBadge", {
-                                contractKey: presentation.contractKey,
-                                version: presentation.contractVersion,
-                              })
-                            : translate("board.contractKeyOnlyBadge", {
-                                contractKey: presentation.contractKey,
-                              })}
-                        </Text>
-                      </Pressable>
-                    ) : null}
-                  </View>
-                ) : null}
-              </View>
-            );
-          })}
+          {cards.map((card) => (
+            <SwarmMessageCard
+              key={card.messageId}
+              card={card}
+              isHighlighted={highlightState.messageId === card.messageId}
+              isExpanded={expandedRecipientIds.has(card.messageId)}
+              theme={theme}
+              styles={cardStyles}
+              t={customTranslate}
+              onAttach={handleCardAttach}
+              onCardLayout={handleCardLayout}
+              onPressParticipant={handleParticipantPress}
+              onToggleRecipients={toggleExpandedRecipients}
+              onJumpToMessage={handleJumpToMessage}
+              onJumpToTask={onJumpToTask}
+              onJumpToContract={onJumpToContract}
+            />
+          ))}
         </View>
       )}
 
@@ -2782,4 +2210,9 @@ export function SwarmMessageBoard({
       </View>
     </ScrollView>
   );
-}
+}, compareProps<SwarmMessageBoardProps>({
+  tasks: compareBy((tasks) =>
+    (tasks ?? []).flatMap((task) => BOARD_TASK_FIELDS.map((name) => task[name])),
+  ),
+  pool: compareBy((pool) => [pool != null]),
+}));

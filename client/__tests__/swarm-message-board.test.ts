@@ -2127,6 +2127,35 @@ describe("SwarmMessageBoard rendering and interactions", () => {
   });
 });
 
+describe("SwarmMessageBoard cards that stay mounted", () => {
+  it("can still measure a card after an update that did not draw it", () => {
+    const messages = [makeMessage({ messageId: "message-10", fromAgentId: "agent-a" })];
+    const messageRoutes = [makeRoute({ messageId: "message-10", revision: 10, audience: "scoped" })];
+    const offsets: number[] = [];
+    const mounted = mountBoard(
+      {
+        messages,
+        messageRoutes,
+        scopeKey: "scope-1",
+        scrollable: false,
+        onRequestExternalScroll: (offset) => offsets.push(offset) > 0,
+        theme: TEST_THEME,
+      },
+      {
+        measureListLayout: (_relativeTo, onSuccess) => onSuccess(0, 100, 400, 300),
+        measureCardLayout: (_messageId, _relativeTo, onSuccess) => onSuccess(0, 66, 400, 80),
+      },
+    );
+    renderer.renders.clear();
+
+    // The same messages in another scope: nothing of the card changes, and it stays mounted.
+    mounted.rerender({ scopeKey: "scope-2" });
+    assert.equal(renderer.renders.get("SwarmMessageCard"), undefined);
+    mounted.rerender({ jumpRequest: { kind: "message", revision: 10, nonce: 1 } });
+    assert.deepEqual(offsets, [150]);
+  });
+});
+
 describe("SwarmMessageBoard with a worker pool", () => {
   const displayMap = new Map(
     [

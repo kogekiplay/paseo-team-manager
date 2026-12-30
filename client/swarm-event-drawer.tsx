@@ -5,7 +5,7 @@ import {
 
 type PluginTheme = PluginSurfaceProps["theme"];
 import { FlatList, Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useMemo } from "react";
+import { memo, useCallback, useMemo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type {
   SwarmPoolProjection,
@@ -18,6 +18,8 @@ import type {
   SwarmEvent,
   SwarmEventKind,
 } from "../shared/swarm-events.ts";
+import { compareBy, compareProps } from "./stable-data.ts";
+import { useStableMemo } from "./stable-hooks.ts";
 import type {
   SwarmActivityFilter,
   SwarmSyncProblem,
@@ -180,287 +182,257 @@ export interface SwarmEventFeedProps {
   readonly onJumpToTask?: (taskId: string) => void;
 }
 
-export function SwarmEventFeed({
-  events,
-  allEvents,
-  tasks,
-  pool,
-  totalEventCount,
-  filter,
-  evictedThroughSeq,
-  needsResync,
-  syncProblem,
-  hasMoreOlder,
-  loadingOlder,
-  olderFailed = false,
+function createStyles(theme: PluginTheme, embedded: boolean) {
+  return StyleSheet.create({
+    root: {
+      gap: 10,
+      flex: embedded ? undefined : 1,
+    },
+    filterScroll: {
+      flexGrow: 0,
+    },
+    filterRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingVertical: 2,
+    },
+    filterChip: {
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+    },
+    filterChipActive: {
+      borderColor: theme.colors.accent,
+      backgroundColor: `${theme.colors.accent}20`,
+    },
+    filterChipText: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    filterChipTextActive: {
+      color: theme.colors.accent,
+    },
+    taskBanner: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      paddingHorizontal: 10,
+      paddingVertical: 7,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: `${theme.colors.accent}48`,
+      backgroundColor: `${theme.colors.accent}14`,
+    },
+    taskBannerText: {
+      color: theme.colors.accent,
+      fontSize: 11.5,
+      fontWeight: "600",
+      flexShrink: 1,
+    },
+    noticeWarn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: `${theme.colors.statusWarning}55`,
+      backgroundColor: `${theme.colors.statusWarning}14`,
+    },
+    noticeError: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: `${theme.colors.statusDanger}55`,
+      backgroundColor: `${theme.colors.statusDanger}14`,
+    },
+    noticeText: {
+      color: theme.colors.foreground,
+      fontSize: 11.5,
+      lineHeight: 16,
+      flex: 1,
+    },
+    btn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 5,
+      paddingHorizontal: 9,
+      paddingVertical: 5,
+      borderRadius: 6,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+    },
+    btnDisabled: {
+      opacity: 0.5,
+    },
+    btnText: {
+      color: theme.colors.foreground,
+      fontSize: 11.5,
+      fontWeight: "600",
+    },
+    listGap: {
+      gap: 8,
+    },
+    itemCard: {
+      padding: 10,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+      gap: 5,
+    },
+    itemHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      flexWrap: "wrap",
+    },
+    itemHeaderLeft: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      flexWrap: "wrap",
+      flexShrink: 1,
+    },
+    kindBadge: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 999,
+      borderWidth: 1,
+    },
+    kindBadgeText: {
+      fontSize: 10.5,
+      fontWeight: "700",
+    },
+    wakeRouteText: {
+      color: theme.colors.foreground,
+      fontSize: 12,
+      fontWeight: "600",
+      lineHeight: 17,
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    wakeRouteRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      flexShrink: 1,
+      minWidth: 0,
+      maxWidth: "100%",
+    },
+    actorRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      flexShrink: 1,
+      minWidth: 0,
+      maxWidth: "100%",
+    },
+    truncatableText: {
+      flexShrink: 1,
+      minWidth: 0,
+    },
+    disambiguatorTag: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 10,
+      fontWeight: "600",
+      flexShrink: 0,
+    },
+    metaText: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 11,
+    },
+    summaryText: {
+      color: theme.colors.foreground,
+      fontSize: 12,
+      lineHeight: 17,
+    },
+    itemFooter: {
+      flexDirection: "row",
+      alignItems: "center",
+      flexWrap: "wrap",
+      gap: 8,
+    },
+    taskPill: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: `${theme.colors.accent}48`,
+      backgroundColor: `${theme.colors.accent}14`,
+    },
+    taskPillText: {
+      color: theme.colors.accent,
+      fontSize: 10.5,
+      fontWeight: "600",
+    },
+    emptyText: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 12,
+      paddingVertical: 12,
+      textAlign: "center",
+    },
+    footerWrap: {
+      paddingTop: 6,
+      alignItems: "center",
+      gap: 6,
+    },
+    footerError: {
+      color: theme.colors.statusDanger,
+      fontSize: 11.5,
+    },
+  });
+}
+
+interface SwarmEventItemProps
+  extends Pick<
+    SwarmEventFeedProps,
+    "agentLabelById" | "agentDisplayPartsById" | "theme" | "onJumpToTask"
+  > {
+  readonly item: SwarmEvent;
+  /** What a worker pool event says. Undefined for all other events. */
+  readonly note: BoardActivityNote | undefined;
+  readonly styles: ReturnType<typeof createStyles>;
+}
+
+const SwarmEventItem = memo(function SwarmEventItem({
+  item,
+  note,
   agentLabelById,
   agentDisplayPartsById,
   theme,
-  embedded = false,
-  onChangeFilter,
-  onLoadOlder,
-  onResync,
+  styles,
   onJumpToTask,
-}: SwarmEventFeedProps) {
+}: SwarmEventItemProps) {
   const { t } = useTranslation(swarmMessages);
-
-  const styles = useMemo(
-    () =>
-      StyleSheet.create({
-        root: {
-          gap: 10,
-          flex: embedded ? undefined : 1,
-        },
-        filterScroll: {
-          flexGrow: 0,
-        },
-        filterRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingVertical: 2,
-        },
-        filterChip: {
-          paddingHorizontal: 9,
-          paddingVertical: 4,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        filterChipActive: {
-          borderColor: theme.colors.accent,
-          backgroundColor: `${theme.colors.accent}20`,
-        },
-        filterChipText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          fontWeight: "600",
-        },
-        filterChipTextActive: {
-          color: theme.colors.accent,
-        },
-        taskBanner: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 10,
-          paddingVertical: 7,
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: `${theme.colors.accent}48`,
-          backgroundColor: `${theme.colors.accent}14`,
-        },
-        taskBannerText: {
-          color: theme.colors.accent,
-          fontSize: 11.5,
-          fontWeight: "600",
-          flexShrink: 1,
-        },
-        noticeWarn: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: `${theme.colors.statusWarning}55`,
-          backgroundColor: `${theme.colors.statusWarning}14`,
-        },
-        noticeError: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: `${theme.colors.statusDanger}55`,
-          backgroundColor: `${theme.colors.statusDanger}14`,
-        },
-        noticeText: {
-          color: theme.colors.foreground,
-          fontSize: 11.5,
-          lineHeight: 16,
-          flex: 1,
-        },
-        btn: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 5,
-          paddingHorizontal: 9,
-          paddingVertical: 5,
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        btnDisabled: {
-          opacity: 0.5,
-        },
-        btnText: {
-          color: theme.colors.foreground,
-          fontSize: 11.5,
-          fontWeight: "600",
-        },
-        listGap: {
-          gap: 8,
-        },
-        itemCard: {
-          padding: 10,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-          gap: 5,
-        },
-        itemHeader: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          flexWrap: "wrap",
-        },
-        itemHeaderLeft: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          flexWrap: "wrap",
-          flexShrink: 1,
-        },
-        kindBadge: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 7,
-          paddingVertical: 2,
-          borderRadius: 999,
-          borderWidth: 1,
-        },
-        kindBadgeText: {
-          fontSize: 10.5,
-          fontWeight: "700",
-        },
-        wakeRouteText: {
-          color: theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "600",
-          lineHeight: 17,
-          flexShrink: 1,
-          minWidth: 0,
-        },
-        wakeRouteRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          flexShrink: 1,
-          minWidth: 0,
-          maxWidth: "100%",
-        },
-        actorRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          flexShrink: 1,
-          minWidth: 0,
-          maxWidth: "100%",
-        },
-        truncatableText: {
-          flexShrink: 1,
-          minWidth: 0,
-        },
-        disambiguatorTag: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10,
-          fontWeight: "600",
-          flexShrink: 0,
-        },
-        metaText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-        },
-        summaryText: {
-          color: theme.colors.foreground,
-          fontSize: 12,
-          lineHeight: 17,
-        },
-        itemFooter: {
-          flexDirection: "row",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 8,
-        },
-        taskPill: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 7,
-          paddingVertical: 2,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: `${theme.colors.accent}48`,
-          backgroundColor: `${theme.colors.accent}14`,
-        },
-        taskPillText: {
-          color: theme.colors.accent,
-          fontSize: 10.5,
-          fontWeight: "600",
-        },
-        emptyText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 12,
-          paddingVertical: 12,
-          textAlign: "center",
-        },
-        footerWrap: {
-          paddingTop: 6,
-          alignItems: "center",
-          gap: 6,
-        },
-        footerError: {
-          color: theme.colors.statusDanger,
-          fontSize: 11.5,
-        },
-      }),
-    [theme, embedded],
-  );
-
-  // Display newest events first
-  const orderedEvents = useMemo(
-    () => [...events].sort((a, b) => b.seq - a.seq),
-    [events],
-  );
-
-  const activityNotes = useMemo(
-    () =>
-      buildBoardActivityNotes(allEvents ?? events, {
-        tasks,
-        workerSummaries: pool?.workerSummaries,
-        agentDisplayMap: agentDisplayPartsById ?? agentLabelById,
-      }),
-    [
-      agentDisplayPartsById,
-      agentLabelById,
-      allEvents,
-      events,
-      pool?.workerSummaries,
-      tasks,
-    ],
-  );
 
   /**
    * Words a worker pool event. Its `summary` holds an untranslated state, so it is never
    * shown, not even when the state is unknown here. Null for all other events.
    */
-  const describePoolEvent = (
-    kind: SwarmEventKind,
-    note: BoardActivityNote | undefined,
-  ): PoolEventText | null => {
+  const describePoolEvent = (): PoolEventText | null => {
     switch (note?.kind) {
       case "worker_post":
         return {
@@ -507,7 +479,7 @@ export function SwarmEventFeed({
           }),
         };
     }
-    switch (kind) {
+    switch (item.kind) {
       case "worker_changed":
         return {
           badge: {
@@ -525,213 +497,299 @@ export function SwarmEventFeed({
     }
   };
 
-  const renderEventItem = (item: SwarmEvent) => {
-    const peerWake = buildPeerWakeDisplayModel(item, agentLabelById);
-    const note = activityNotes.get(item.seq);
-    const poolEvent = describePoolEvent(item.kind, note);
-    const toneColor = peerWake
-      ? getPeerWakeDeliveryTone(peerWake.deliveryStatus, theme.colors)
-      : getEventKindTone(item.kind, theme.colors);
-    const kindLabel = t(`events.kind.${item.kind}` as never);
-    const tsLabel = formatEventTimestamp(item.atMs);
-    const actorDisplay = resolveSwarmEventActorDisplay(
-      item,
-      agentDisplayPartsById,
-      agentLabelById,
-    );
-    const actorLabel = actorDisplay.label;
-    const actorDisambiguator = actorDisplay.disambiguator;
-    const wakeSourceParts = item.actorAgentId
-      ? agentDisplayPartsById?.get(item.actorAgentId)
-      : undefined;
-    const wakeTargetParts = item.targetAgentId
-      ? agentDisplayPartsById?.get(item.targetAgentId)
-      : undefined;
+  const peerWake = buildPeerWakeDisplayModel(item, agentLabelById);
+  const poolEvent = describePoolEvent();
+  const toneColor = peerWake
+    ? getPeerWakeDeliveryTone(peerWake.deliveryStatus, theme.colors)
+    : getEventKindTone(item.kind, theme.colors);
+  const kindLabel = t(`events.kind.${item.kind}` as never);
+  const tsLabel = formatEventTimestamp(item.atMs);
+  const actorDisplay = resolveSwarmEventActorDisplay(
+    item,
+    agentDisplayPartsById,
+    agentLabelById,
+  );
+  const actorLabel = actorDisplay.label;
+  const actorDisambiguator = actorDisplay.disambiguator;
+  const wakeSourceParts = item.actorAgentId
+    ? agentDisplayPartsById?.get(item.actorAgentId)
+    : undefined;
+  const wakeTargetParts = item.targetAgentId
+    ? agentDisplayPartsById?.get(item.targetAgentId)
+    : undefined;
 
-    const wakeReasonLabel = peerWake?.wakeReason
-      ? t(PEER_WAKE_REASON_LABEL_KEYS[peerWake.wakeReason])
-      : kindLabel;
-    const statusBadge = peerWake?.deliveryStatus
-      ? {
-          label: t(PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[peerWake.deliveryStatus]),
-          color: toneColor,
-        }
-      : (poolEvent?.badge ?? null);
-    const wakeRouteLine = peerWake
-      ? t("events.peerWakeRoute", {
-          source: peerWake.sourceLabel ?? t("events.peerWakeSystemActor"),
-          target: peerWake.targetLabel ?? t("events.peerWakeSystemActor"),
-          reason: wakeReasonLabel,
-        })
-      : null;
+  const wakeReasonLabel = peerWake?.wakeReason
+    ? t(PEER_WAKE_REASON_LABEL_KEYS[peerWake.wakeReason])
+    : kindLabel;
+  const statusBadge = peerWake?.deliveryStatus
+    ? {
+        label: t(PEER_WAKE_DELIVERY_STATUS_LABEL_KEYS[peerWake.deliveryStatus]),
+        color: toneColor,
+      }
+    : (poolEvent?.badge ?? null);
+  const wakeRouteLine = peerWake
+    ? t("events.peerWakeRoute", {
+        source: peerWake.sourceLabel ?? t("events.peerWakeSystemActor"),
+        target: peerWake.targetLabel ?? t("events.peerWakeSystemActor"),
+        reason: wakeReasonLabel,
+      })
+    : null;
 
-    // A worker that fails to start is flagged with an error code.
-    const eventSummary =
-      item.kind === "watchdog_flagged" && item.workerId && item.summary
-        ? t("events.workerStartFailed")
-        : item.summary;
-    const summaryText = peerWake
-      ? describePeerWakeSummary(peerWake.summary, t)
-      : (poolEvent?.text ??
-        eventSummary ??
-        (item.path
-          ? item.path
-          : item.contractKey
-            ? `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`
-            : item.toStatus
-              ? `${item.fromStatus ? `${item.fromStatus} → ` : ""}${item.toStatus}`
-              : kindLabel));
+  // A worker that fails to start is flagged with an error code.
+  const eventSummary =
+    item.kind === "watchdog_flagged" && item.workerId && item.summary
+      ? t("events.workerStartFailed")
+      : item.summary;
+  const summaryText = peerWake
+    ? describePeerWakeSummary(peerWake.summary, t)
+    : (poolEvent?.text ??
+      eventSummary ??
+      (item.path
+        ? item.path
+        : item.contractKey
+          ? `${item.contractKey}${item.contractVersion ? ` v${item.contractVersion}` : ""}`
+          : item.toStatus
+            ? `${item.fromStatus ? `${item.fromStatus} → ` : ""}${item.toStatus}`
+            : kindLabel));
 
-    // A note already names the worker. Without its own actor, such an event comes from the
-    // scheduler, and `actorDisplay` would credit the worker for it.
-    const showActor =
-      !note ||
-      (note.kind !== "worker_post" &&
-        item.actorAgentId !== undefined &&
-        item.actorAgentId !== item.ownerAgentId);
+  // A note already names the worker. Without its own actor, such an event comes from the
+  // scheduler, and `actorDisplay` would credit the worker for it.
+  const showActor =
+    !note ||
+    (note.kind !== "worker_post" &&
+      item.actorAgentId !== undefined &&
+      item.actorAgentId !== item.ownerAgentId);
 
-    return (
-      <View key={`ev-${item.seq}`} style={styles.itemCard}>
-        <View style={styles.itemHeader}>
-          <View style={styles.itemHeaderLeft}>
+  return (
+    <View style={styles.itemCard}>
+      <View style={styles.itemHeader}>
+        <View style={styles.itemHeaderLeft}>
+          <View
+            style={[
+              styles.kindBadge,
+              {
+                borderColor: `${toneColor}55`,
+                backgroundColor: `${toneColor}18`,
+              },
+            ]}
+          >
+            {peerWake ? (
+              <Icon name="Bell" size={10} color={toneColor} />
+            ) : null}
+            <Text style={[styles.kindBadgeText, { color: toneColor }]}>
+              {kindLabel}
+            </Text>
+          </View>
+          {statusBadge ? (
             <View
               style={[
                 styles.kindBadge,
                 {
-                  borderColor: `${toneColor}55`,
-                  backgroundColor: `${toneColor}18`,
+                  borderColor: `${statusBadge.color}55`,
+                  backgroundColor: `${statusBadge.color}12`,
                 },
               ]}
             >
-              {peerWake ? (
-                <Icon name="Bell" size={10} color={toneColor} />
-              ) : null}
-              <Text style={[styles.kindBadgeText, { color: toneColor }]}>
-                {kindLabel}
+              <Text
+                style={[styles.kindBadgeText, { color: statusBadge.color }]}
+              >
+                {statusBadge.label}
               </Text>
             </View>
-            {statusBadge ? (
-              <View
-                style={[
-                  styles.kindBadge,
-                  {
-                    borderColor: `${statusBadge.color}55`,
-                    backgroundColor: `${statusBadge.color}12`,
-                  },
-                ]}
-              >
-                <Text
-                  style={[styles.kindBadgeText, { color: statusBadge.color }]}
-                >
-                  {statusBadge.label}
-                </Text>
-              </View>
-            ) : null}
-            <Text style={styles.metaText}>
-              {t("events.seqLabel", { seq: item.seq })} ·{" "}
-              {t("events.revLabel", { revision: item.revision })}
-            </Text>
-          </View>
-          {tsLabel ? <Text style={styles.metaText}>{tsLabel}</Text> : null}
+          ) : null}
+          <Text style={styles.metaText}>
+            {t("events.seqLabel", { seq: item.seq })} ·{" "}
+            {t("events.revLabel", { revision: item.revision })}
+          </Text>
         </View>
+        {tsLabel ? <Text style={styles.metaText}>{tsLabel}</Text> : null}
+      </View>
 
-        {wakeRouteLine ? (
-          wakeSourceParts?.disambiguator || wakeTargetParts?.disambiguator ? (
-            <View style={styles.wakeRouteRow}>
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={styles.wakeRouteText}
-              >
-                {wakeSourceParts?.label ??
-                  peerWake?.sourceLabel ??
-                  t("events.peerWakeSystemActor")}
-              </Text>
-              {wakeSourceParts?.disambiguator ? (
-                <Text numberOfLines={1} style={styles.disambiguatorTag}>
-                  {wakeSourceParts.disambiguator}
-                </Text>
-              ) : null}
-              <Text style={styles.wakeRouteText}>→</Text>
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={styles.wakeRouteText}
-              >
-                {wakeTargetParts?.label ??
-                  peerWake?.targetLabel ??
-                  t("events.peerWakeSystemActor")}
-              </Text>
-              {wakeTargetParts?.disambiguator ? (
-                <Text numberOfLines={1} style={styles.disambiguatorTag}>
-                  {wakeTargetParts.disambiguator}
-                </Text>
-              ) : null}
-              <Text numberOfLines={1} style={styles.metaText}>
-                · {wakeReasonLabel}
-              </Text>
-            </View>
-          ) : (
+      {wakeRouteLine ? (
+        wakeSourceParts?.disambiguator || wakeTargetParts?.disambiguator ? (
+          <View style={styles.wakeRouteRow}>
             <Text
-              numberOfLines={2}
+              numberOfLines={1}
               ellipsizeMode="tail"
               style={styles.wakeRouteText}
             >
-              {wakeRouteLine}
+              {wakeSourceParts?.label ??
+                peerWake?.sourceLabel ??
+                t("events.peerWakeSystemActor")}
             </Text>
-          )
-        ) : null}
-
-        {summaryText ? (
-          <Text style={styles.summaryText}>{summaryText}</Text>
-        ) : null}
-
-        <View style={styles.itemFooter}>
-          {item.taskId ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => onJumpToTask?.(item.taskId!)}
-              style={styles.taskPill}
+            {wakeSourceParts?.disambiguator ? (
+              <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                {wakeSourceParts.disambiguator}
+              </Text>
+            ) : null}
+            <Text style={styles.wakeRouteText}>→</Text>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={styles.wakeRouteText}
             >
-              <Icon name="CornerDownRight" size={10} color={theme.colors.accent} />
-              <Text style={styles.taskPillText}>
-                {t("events.taskRefLabel", { taskId: item.taskId })}
-              </Text>
-            </Pressable>
-          ) : null}
-          {peerWake && peerWake.count !== null && peerWake.count > 1 ? (
-            <Text style={styles.metaText}>
-              {t("events.peerWakeMergedCount", { count: peerWake.count })}
+              {wakeTargetParts?.label ??
+                peerWake?.targetLabel ??
+                t("events.peerWakeSystemActor")}
             </Text>
-          ) : null}
-          {peerWake && peerWake.hasSeqRange ? (
-            <Text style={styles.metaText}>
-              {t("events.peerWakeSeqRange", {
-                fromSeq: peerWake.fromSeq!,
-                throughSeq: peerWake.throughSeq!,
-              })}
-            </Text>
-          ) : null}
-          {!peerWake && showActor && actorLabel ? (
-            <View style={styles.actorRow}>
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={[styles.metaText, styles.truncatableText]}
-              >
-                {t("events.actorLabel", { actor: actorLabel })}
+            {wakeTargetParts?.disambiguator ? (
+              <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                {wakeTargetParts.disambiguator}
               </Text>
-              {actorDisambiguator ? (
-                <Text numberOfLines={1} style={styles.disambiguatorTag}>
-                  {actorDisambiguator}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
+            ) : null}
+            <Text numberOfLines={1} style={styles.metaText}>
+              · {wakeReasonLabel}
+            </Text>
+          </View>
+        ) : (
+          <Text
+            numberOfLines={2}
+            ellipsizeMode="tail"
+            style={styles.wakeRouteText}
+          >
+            {wakeRouteLine}
+          </Text>
+        )
+      ) : null}
+
+      {summaryText ? (
+        <Text style={styles.summaryText}>{summaryText}</Text>
+      ) : null}
+
+      <View style={styles.itemFooter}>
+        {item.taskId ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => onJumpToTask?.(item.taskId!)}
+            style={styles.taskPill}
+          >
+            <Icon name="CornerDownRight" size={10} color={theme.colors.accent} />
+            <Text style={styles.taskPillText}>
+              {t("events.taskRefLabel", { taskId: item.taskId })}
+            </Text>
+          </Pressable>
+        ) : null}
+        {peerWake && peerWake.count !== null && peerWake.count > 1 ? (
+          <Text style={styles.metaText}>
+            {t("events.peerWakeMergedCount", { count: peerWake.count })}
+          </Text>
+        ) : null}
+        {peerWake && peerWake.hasSeqRange ? (
+          <Text style={styles.metaText}>
+            {t("events.peerWakeSeqRange", {
+              fromSeq: peerWake.fromSeq!,
+              throughSeq: peerWake.throughSeq!,
+            })}
+          </Text>
+        ) : null}
+        {!peerWake && showActor && actorLabel ? (
+          <View style={styles.actorRow}>
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={[styles.metaText, styles.truncatableText]}
+            >
+              {t("events.actorLabel", { actor: actorLabel })}
+            </Text>
+            {actorDisambiguator ? (
+              <Text numberOfLines={1} style={styles.disambiguatorTag}>
+                {actorDisambiguator}
+              </Text>
+            ) : null}
+          </View>
+        ) : null}
       </View>
-    );
-  };
+    </View>
+  );
+});
+
+/** Whether two sets of props lead to the same feed. The pool only names its workers. */
+export const isSameEventFeed = compareProps<SwarmEventFeedProps>({
+  pool: compareBy((pool) =>
+    (pool?.workerSummaries ?? []).flatMap(({ workerId, agentId, roleId }) => [
+      workerId,
+      agentId,
+      roleId,
+    ]),
+  ),
+});
+
+const getEventKey = ({ seq }: SwarmEvent) => `ev-${seq}`;
+
+export const SwarmEventFeed = memo(function SwarmEventFeed({
+  events,
+  allEvents,
+  tasks,
+  pool,
+  totalEventCount,
+  filter,
+  evictedThroughSeq,
+  needsResync,
+  syncProblem,
+  hasMoreOlder,
+  loadingOlder,
+  olderFailed = false,
+  agentLabelById,
+  agentDisplayPartsById,
+  theme,
+  embedded = false,
+  onChangeFilter,
+  onLoadOlder,
+  onResync,
+  onJumpToTask,
+}: SwarmEventFeedProps) {
+  const { t } = useTranslation(swarmMessages);
+
+  const styles = useMemo(
+    () => createStyles(theme, embedded),
+    [theme, embedded],
+  );
+
+  // Display newest events first
+  const orderedEvents = useMemo(
+    () => [...events].sort((a, b) => b.seq - a.seq),
+    [events],
+  );
+
+  const activityNotes = useStableMemo(
+    () =>
+      buildBoardActivityNotes(allEvents ?? events, {
+        tasks,
+        workerSummaries: pool?.workerSummaries,
+        agentDisplayMap: agentDisplayPartsById ?? agentLabelById,
+      }),
+    [
+      agentDisplayPartsById,
+      agentLabelById,
+      allEvents,
+      events,
+      pool?.workerSummaries,
+      tasks,
+    ],
+  );
+
+  const renderEventItem = useCallback(
+    ({ item }: { readonly item: SwarmEvent }) => (
+      <SwarmEventItem
+        key={getEventKey(item)}
+        item={item}
+        note={activityNotes.get(item.seq)}
+        agentLabelById={agentLabelById}
+        agentDisplayPartsById={agentDisplayPartsById}
+        theme={theme}
+        styles={styles}
+        onJumpToTask={onJumpToTask}
+      />
+    ),
+    [
+      activityNotes,
+      agentDisplayPartsById,
+      agentLabelById,
+      onJumpToTask,
+      styles,
+      theme,
+    ],
+  );
 
   const footer = hasMoreOlder ? (
     <View style={styles.footerWrap}>
@@ -868,16 +926,16 @@ export function SwarmEventFeed({
           </View>
         ) : (
           <View style={styles.listGap}>
-            {orderedEvents.map(renderEventItem)}
+            {orderedEvents.map((item) => renderEventItem({ item }))}
             {footer}
           </View>
         )
       ) : (
         <FlatList
           data={orderedEvents}
-          keyExtractor={(item) => `ev-${item.seq}`}
+          keyExtractor={getEventKey}
           contentContainerStyle={styles.listGap}
-          renderItem={({ item }) => renderEventItem(item)}
+          renderItem={renderEventItem}
           ListEmptyComponent={
             <Text style={styles.emptyText}>{emptyMessage}</Text>
           }
@@ -886,31 +944,35 @@ export function SwarmEventFeed({
       )}
     </View>
   );
-}
+}, isSameEventFeed);
 
 export interface SwarmEventDrawerProps extends SwarmEventFeedProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }
 
-export function SwarmEventDrawer({
-  open,
-  onOpenChange,
-  ...feedProps
-}: SwarmEventDrawerProps) {
-  const { t } = useTranslation(swarmMessages);
-  const { theme } = feedProps;
+/** A closed drawer shows nothing, so it only takes the news in once it opens. */
+export const SwarmEventDrawer = memo(
+  function SwarmEventDrawer({
+    open,
+    onOpenChange,
+    ...feedProps
+  }: SwarmEventDrawerProps) {
+    const { t } = useTranslation(swarmMessages);
+    const { theme } = feedProps;
 
-  return (
-    <Modal
-      open={open}
-      onOpenChange={onOpenChange}
-      title={t("events.drawerTitle")}
-      icon={<Icon name="Activity" size={16} color={theme.colors.accent} />}
-    >
-      <Modal.Content scrollable={false}>
-        <SwarmEventFeed {...feedProps} embedded={false} />
-      </Modal.Content>
-    </Modal>
-  );
-}
+    return (
+      <Modal
+        open={open}
+        onOpenChange={onOpenChange}
+        title={t("events.drawerTitle")}
+        icon={<Icon name="Activity" size={16} color={theme.colors.accent} />}
+      >
+        <Modal.Content scrollable={false}>
+          <SwarmEventFeed {...feedProps} embedded={false} />
+        </Modal.Content>
+      </Modal>
+    );
+  },
+  (prev, next) => (!prev.open && !next.open) || isSameEventFeed(prev, next),
+);

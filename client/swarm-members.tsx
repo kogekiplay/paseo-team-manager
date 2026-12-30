@@ -3,7 +3,14 @@ import {
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Pressable,
   StyleSheet,
@@ -21,6 +28,8 @@ import type {
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import { MAX_MEMBER_CONCURRENCY } from "../shared/member-concurrency.ts";
+import { compareBy, compareFields, compareProps } from "./stable-data.ts";
+import { useStableMemo, useStableValue } from "./stable-hooks.ts";
 import {
   formatLocalTimeHHMM,
   resolveSwarmRoleIconName,
@@ -59,9 +68,35 @@ export type SwarmAuthorizationDecision =
   | "approve_authorization"
   | "reject_authorization";
 
+/** What the members page shows of the board and of the dashboard. */
+const SHOWN_BOARD_FIELDS = [
+  "generation",
+  "recentMessages",
+  "runId",
+  "status",
+  "tasks",
+] as const;
+const SHOWN_DASHBOARD_FIELDS = [
+  "directoryComplete",
+  "graph",
+  "members",
+  "membersTotal",
+  "otherAgents",
+  "otherAgentsActiveCount",
+  "otherAgentsTotal",
+  "rootCommanderId",
+  "truncated",
+] as const;
+
 export interface SwarmMembersViewProps {
-  readonly board?: WorkspaceSwarmBoardSummary | null;
-  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly board?: Pick<
+    WorkspaceSwarmBoardSummary,
+    (typeof SHOWN_BOARD_FIELDS)[number]
+  > | null;
+  readonly dashboard?: Pick<
+    SwarmDashboardProjectionV1,
+    (typeof SHOWN_DASHBOARD_FIELDS)[number]
+  > | null;
   readonly rootCommanderId?: string | null;
   readonly currentWorkspaceId?: string | null;
   readonly agentDisplayPartsById?: BoardAgentDisplayMap | null;
@@ -123,7 +158,15 @@ export interface SwarmMembersViewProps {
 }
 
 export interface SwarmOtherAgentsSummaryCardProps {
-  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly dashboard?: Pick<
+    SwarmDashboardProjectionV1,
+    | "members"
+    | "otherAgents"
+    | "otherAgentsActiveCount"
+    | "otherAgentsTotal"
+    | "rootCommanderId"
+    | "truncated"
+  > | null;
   readonly otherAgents?: readonly SwarmDashboardOtherAgent[] | null;
   readonly otherAgentsTotal?: number;
   readonly otherAgentsActiveCount?: number;
@@ -802,11 +845,15 @@ function createMemberStyles(theme: PluginTheme, isNarrow: boolean) {
 
 type MemberStyles = ReturnType<typeof createMemberStyles>;
 
-interface MemberPartProps {
+/** What a row takes from the page. It gets its own translator, which would not compare equal. */
+interface MemberRowProps {
   readonly theme: PluginTheme;
   readonly styles: MemberStyles;
-  readonly t: SwarmTranslator;
   readonly onJumpToTask?: (taskId: string) => void;
+}
+
+interface MemberPartProps extends MemberRowProps {
+  readonly t: SwarmTranslator;
 }
 
 interface StatusPillProps {
@@ -1022,6 +1069,15 @@ interface WorkerAuthorizationProps extends MemberPartProps {
   readonly controls?: AuthorizationControls;
 }
 
+function awaitsAuthorization(worker: SwarmPoolWorkerItem): boolean {
+  const reason = resolveSwarmWorkerPauseReason(worker);
+  // A worker is already `opening` when the host refuses to create its session.
+  return (
+    (worker.state === "provisioning" || worker.state === "opening") &&
+    (reason === "awaiting_authorization" || reason === "settings_changed")
+  );
+}
+
 /** Approves or rejects a worker that waits for authorization. Renders nothing for any other. */
 function WorkerAuthorization({
   worker,
@@ -1030,17 +1086,9 @@ function WorkerAuthorization({
   styles,
   t,
 }: WorkerAuthorizationProps) {
-  const { workerId, display, state } = worker;
-  const reason = resolveSwarmWorkerPauseReason(worker);
-  // A worker is already `opening` when the host refuses to create its session.
-  if (
-    !controls ||
-    (state !== "provisioning" && state !== "opening") ||
-    (reason !== "awaiting_authorization" && reason !== "settings_changed")
-  ) {
-    return null;
-  }
+  if (!controls || !awaitsAuthorization(worker)) return null;
 
+  const { workerId, display } = worker;
   const { onDecide, locked, submitting } = controls;
   return (
     <View
@@ -1184,39 +1232,55 @@ function TaskHistory({
   );
 }
 
-interface OfficialMemberRowProps {
+/** Which containers a row is in. Together with its own offset, theirs give its place. */
+interface MemberRowPlace {
+  readonly groupKey:
+    | "stopped"
+    | "commander"
+    | "leads"
+    | "workers"
+    | "orphan-helpers"
+    | "other";
+  readonly leadGroupKey?: string;
+  readonly indentKey?: string;
+}
+
+interface MemberRowLayoutMeta extends MemberRowPlace {
+  readonly y: number;
+}
+
+interface OfficialMemberRowProps extends MemberRowProps, MemberRowPlace {
   readonly member: SwarmMemberItem;
   readonly focused: boolean;
   readonly isLegacyServer: boolean;
   readonly directoryRevoked: boolean;
   readonly authorization?: AuthorizationControls;
-  readonly theme: PluginTheme;
-  readonly styles: MemberStyles;
-  readonly t: SwarmTranslator;
   readonly onOpenAgent?: (agentId: string, workspaceId: string | null) => void;
-  readonly onJumpToTask?: (taskId: string) => void;
   readonly onFilterBoardByMember?: (agentId: string) => void;
   readonly onFocusMemberInGraph?: (agentId: string) => void;
-  readonly onRowLayout?: (y: number) => void;
-  readonly onIndentLayout?: (y: number) => void;
+  readonly onRowLayout: (memberId: string, meta: MemberRowLayoutMeta) => void;
+  readonly onContainerLayout: (key: string, y: number) => void;
 }
 
-function OfficialMemberRow({
+const OfficialMemberRow = memo(function OfficialMemberRow({
   member,
   focused,
   isLegacyServer,
   directoryRevoked,
   authorization,
+  groupKey,
+  leadGroupKey,
+  indentKey,
   theme,
   styles,
-  t,
   onOpenAgent,
   onJumpToTask,
   onFilterBoardByMember,
   onFocusMemberInGraph,
   onRowLayout,
-  onIndentLayout,
+  onContainerLayout,
 }: OfficialMemberRowProps) {
+  const t = useSwarmTranslator();
   const { poolWorker, historyTasks = [] } = member;
   const { label: statusLabel, color: statusColor } = poolWorker
     ? describeWorkerStatus(poolWorker, theme, t)
@@ -1268,10 +1332,13 @@ function OfficialMemberRow({
   const rowCard = (
     <View
       testID={`swarm-member-row-${member.agentId}`}
-      onLayout={
-        onRowLayout
-          ? (event: LayoutChangeEvent) => onRowLayout(event.nativeEvent.layout.y)
-          : undefined
+      onLayout={(event: LayoutChangeEvent) =>
+        onRowLayout(member.agentId, {
+          y: event.nativeEvent.layout.y,
+          groupKey,
+          leadGroupKey,
+          indentKey,
+        })
       }
       style={[
         styles.memberCard,
@@ -1602,11 +1669,11 @@ function OfficialMemberRow({
     return (
       <View
         testID={`swarm-member-indent-${member.agentId}`}
-        onLayout={
-          onIndentLayout
-            ? (event: LayoutChangeEvent) =>
-                onIndentLayout(event.nativeEvent.layout.y)
-            : undefined
+        onLayout={(event: LayoutChangeEvent) =>
+          onContainerLayout(
+            `indent:${member.agentId}`,
+            event.nativeEvent.layout.y,
+          )
         }
         style={styles.helperIndentWrapper}
       >
@@ -1616,7 +1683,7 @@ function OfficialMemberRow({
   }
 
   return rowCard;
-}
+});
 
 interface OtherAgentRowProps {
   readonly agent: SwarmOtherAgentItem;
@@ -1626,12 +1693,11 @@ interface OtherAgentRowProps {
   readonly testIdPrefix: string;
   readonly theme: PluginTheme;
   readonly styles: MemberStyles;
-  readonly t: SwarmTranslator;
   readonly onOpenAgent?: (agentId: string, workspaceId: string | null) => void;
-  readonly onRowLayout?: (y: number) => void;
+  readonly onRowLayout?: OfficialMemberRowProps["onRowLayout"];
 }
 
-function OtherAgentRow({
+const OtherAgentRow = memo(function OtherAgentRow({
   agent,
   compact,
   focused = false,
@@ -1639,10 +1705,10 @@ function OtherAgentRow({
   testIdPrefix,
   theme,
   styles,
-  t,
   onOpenAgent,
   onRowLayout,
 }: OtherAgentRowProps) {
+  const t = useSwarmTranslator();
   const statusColor = getStatusColor(agent.statusBadge, theme.colors);
   const statusLabel = t(getStatusLabelKey(agent.statusBadge));
   const canOpenSession = Boolean(
@@ -1657,7 +1723,11 @@ function OtherAgentRow({
       testID={`${testIdPrefix}-row-${agent.agentId}`}
       onLayout={
         onRowLayout
-          ? (event: LayoutChangeEvent) => onRowLayout(event.nativeEvent.layout.y)
+          ? (event: LayoutChangeEvent) =>
+              onRowLayout(agent.agentId, {
+                y: event.nativeEvent.layout.y,
+                groupKey: "other",
+              })
           : undefined
       }
       style={[
@@ -1816,7 +1886,7 @@ function OtherAgentRow({
       </View>
     </View>
   );
-}
+});
 
 /** Worker counts of a role. `state` picks the color, and rare counts are left out at zero. */
 const POOL_ROLE_COUNTS = [
@@ -1902,21 +1972,20 @@ interface PoolRoleRowProps {
   readonly pending: boolean;
   readonly theme: PluginTheme;
   readonly styles: MemberStyles;
-  readonly t: SwarmTranslator;
   /** Left out when the target can't be changed. */
-  readonly onStep?: (delta: 1 | -1) => void;
+  readonly onStep?: (role: SwarmPoolRoleStats, delta: 1 | -1) => void;
 }
 
-function PoolRoleRow({
+const PoolRoleRow = memo(function PoolRoleRow({
   role,
   target,
   isWide,
   pending,
   theme,
   styles,
-  t,
   onStep,
 }: PoolRoleRowProps) {
+  const t = useSwarmTranslator();
   const { roleId } = role;
   return (
     <View
@@ -1950,7 +2019,7 @@ function PoolRoleRow({
               disabled={pending || target <= 0}
               theme={theme}
               styles={styles}
-              onPress={() => onStep(-1)}
+              onPress={() => onStep(role, -1)}
             />
             <Text
               testID={`swarm-pool-next-target-${roleId}`}
@@ -1968,7 +2037,7 @@ function PoolRoleRow({
               disabled={pending || target >= MAX_MEMBER_CONCURRENCY}
               theme={theme}
               styles={styles}
-              onPress={() => onStep(1)}
+              onPress={() => onStep(role, 1)}
             />
           </View>
         ) : null}
@@ -2000,22 +2069,22 @@ function PoolRoleRow({
       </View>
     </View>
   );
-}
+});
 
-interface UnlistedWorkerRowProps extends MemberPartProps {
+interface UnlistedWorkerRowProps extends MemberRowProps {
   readonly worker: SwarmPoolWorkerItem;
   readonly authorization?: AuthorizationControls;
 }
 
 /** A pool worker without a member row, such as one that is still starting. */
-function UnlistedWorkerRow({
+const UnlistedWorkerRow = memo(function UnlistedWorkerRow({
   worker,
   authorization,
   theme,
   styles,
-  t,
   onJumpToTask,
 }: UnlistedWorkerRowProps) {
+  const t = useSwarmTranslator();
   const { workerId, display, historyTasks } = worker;
   const status = describeWorkerStatus(worker, theme, t);
   return (
@@ -2105,7 +2174,7 @@ function UnlistedWorkerRow({
       ) : null}
     </View>
   );
-}
+});
 
 type PoolActionNotice = NonNullable<SwarmMembersViewProps["poolActionNotice"]>;
 
@@ -2152,8 +2221,10 @@ function PoolNoticeBanner({ notice, theme, styles }: PoolNoticeBannerProps) {
   );
 }
 
-interface WorkerPoolCardProps extends MemberPartProps {
-  readonly pool: SwarmWorkerPoolModel;
+const SHOWN_POOL_FIELDS = ["poolVersion", "roles", "unlistedWorkers"] as const;
+
+interface WorkerPoolCardProps extends MemberRowProps {
+  readonly pool: Pick<SwarmWorkerPoolModel, (typeof SHOWN_POOL_FIELDS)[number]>;
   /** Where to send new targets. Null when the pool is read-only. */
   readonly scaleScope: Pick<
     BuildSwarmPoolScaleInputParams,
@@ -2171,7 +2242,7 @@ interface WorkerPoolCardProps extends MemberPartProps {
  * Workers and targets of each role. Needs a new `key` for each run, so that an
  * unsent edit never reaches the next run.
  */
-function WorkerPoolCard({
+const WorkerPoolCard = memo(function WorkerPoolCard({
   pool,
   scaleScope,
   runActive,
@@ -2181,10 +2252,10 @@ function WorkerPoolCard({
   authorization,
   theme,
   styles,
-  t,
   onScalePool,
   onJumpToTask,
 }: WorkerPoolCardProps) {
+  const t = useSwarmTranslator();
   const { roles, unlistedWorkers } = pool;
   const [storedEdits, setEdits] = useState<RoleTargetEdits>({});
   const edits = dropLapsedEdits(storedEdits, roles);
@@ -2212,18 +2283,21 @@ function WorkerPoolCard({
   const actual = sum(roles.map((role) => role.total));
   const target = sum(roles.map((role) => role.desired));
 
-  const step = ({ roleId, desired }: SwarmPoolRoleStats, delta: 1 | -1) => {
-    setEdits((prev) => {
-      const { [roleId]: edit, ...others } = prev;
-      const to = Math.min(
-        MAX_MEMBER_CONCURRENCY,
-        Math.max(0, (edit?.to ?? desired) + delta),
-      );
-      return to === desired
-        ? others
-        : { ...others, [roleId]: { from: desired, to } };
-    });
-  };
+  const step = useCallback(
+    ({ roleId, desired }: SwarmPoolRoleStats, delta: 1 | -1) => {
+      setEdits((prev) => {
+        const { [roleId]: edit, ...others } = prev;
+        const to = Math.min(
+          MAX_MEMBER_CONCURRENCY,
+          Math.max(0, (edit?.to ?? desired) + delta),
+        );
+        return to === desired
+          ? others
+          : { ...others, [roleId]: { from: desired, to } };
+      });
+    },
+    [],
+  );
 
   const submit = () => {
     if (!scaleScope) return;
@@ -2300,8 +2374,7 @@ function WorkerPoolCard({
               pending={pending}
               theme={theme}
               styles={styles}
-              t={t}
-              onStep={canScale ? (delta) => step(role, delta) : undefined}
+              onStep={canScale ? step : undefined}
             />
           ))}
         </View>
@@ -2371,10 +2444,11 @@ function WorkerPoolCard({
             <UnlistedWorkerRow
               key={worker.workerId}
               worker={worker}
-              authorization={authorization}
+              authorization={
+                awaitsAuthorization(worker) ? authorization : undefined
+              }
               theme={theme}
               styles={styles}
-              t={t}
               onJumpToTask={onJumpToTask}
             />
           ))}
@@ -2382,20 +2456,7 @@ function WorkerPoolCard({
       ) : null}
     </View>
   );
-}
-
-interface MemberRowLayoutMeta {
-  readonly y: number;
-  readonly groupKey:
-    | "stopped"
-    | "commander"
-    | "leads"
-    | "workers"
-    | "orphan-helpers"
-    | "other";
-  readonly leadGroupKey?: string;
-  readonly indentKey?: string;
-}
+}, compareProps<WorkerPoolCardProps>({ pool: compareFields(SHOWN_POOL_FIELDS) }));
 
 /**
  * Full Members tab view (Blueprint Sections 4.3, 5.3, 8.1, 8.3).
@@ -2405,7 +2466,7 @@ interface MemberRowLayoutMeta {
  * With a v0.22 `pool`, a worker pool card comes before both, and above it a section
  * for stopped workers, if there are any.
  */
-export function SwarmMembersView({
+export const SwarmMembersView = memo(function SwarmMembersView({
   board,
   dashboard,
   rootCommanderId,
@@ -2454,7 +2515,7 @@ export function SwarmMembersView({
     [agentDisplayPartsById, agentLabelById],
   );
 
-  const officialModel = useMemo(
+  const officialModel = useStableMemo(
     () =>
       buildOfficialMembersModel({
         members: directoryRevoked ? [] : (dashboard?.members ?? []),
@@ -2487,15 +2548,12 @@ export function SwarmMembersView({
     ],
   );
 
-  const officialMemberIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const agentId of officialModel.byAgentId.keys()) {
-      ids.add(agentId);
-    }
-    return ids;
-  }, [officialModel.byAgentId]);
+  const officialMemberIds = useMemo(
+    () => new Set(officialModel.byAgentId.keys()),
+    [officialModel.byAgentId],
+  );
 
-  const otherModel = useMemo(
+  const otherModel = useStableMemo(
     () =>
       buildOtherAgentsModel({
         otherAgents: directoryRevoked ? [] : (dashboard?.otherAgents ?? []),
@@ -2747,6 +2805,28 @@ export function SwarmMembersView({
     tryFlushPendingMemberScroll,
   ]);
 
+  const run =
+    runId != null && generation != null ? { runId, generation } : board;
+  const runActive = !board || board.status === "active";
+  const scaleScope = useStableValue<WorkerPoolCardProps["scaleScope"]>(
+    onScalePool && run && currentWorkspaceId && effectiveRootCommanderId
+      ? {
+          workspaceId: currentWorkspaceId,
+          rootCommanderId: effectiveRootCommanderId,
+          board: { runId: run.runId, generation: run.generation },
+        }
+      : null,
+  );
+  const authorization = useStableValue<AuthorizationControls | undefined>(
+    onDecideAuthorization && runActive
+      ? {
+          onDecide: onDecideAuthorization,
+          locked: poolActionPending,
+          submitting: pendingAuthorization,
+        }
+      : undefined,
+  );
+
   if (directoryRevoked) {
     return (
       <View testID="swarm-members-view" style={styles.root}>
@@ -2778,29 +2858,32 @@ export function SwarmMembersView({
   const showInteractionsDegradedNote = Boolean(
     effectiveIsLegacyServer || officialModel.interactionsDegraded,
   );
-  const run =
-    runId != null && generation != null ? { runId, generation } : board;
-  const scaleScope =
-    onScalePool && run && currentWorkspaceId && effectiveRootCommanderId
-      ? {
-          workspaceId: currentWorkspaceId,
-          rootCommanderId: effectiveRootCommanderId,
-          board: run,
-        }
-      : null;
-  const runActive = !board || board.status === "active";
   const unlistedStoppedWorkers =
     officialModel.pool?.unlistedStoppedWorkers ?? [];
   const stoppedCount =
     officialModel.stoppedRows.length + unlistedStoppedWorkers.length;
-  const authorization =
-    onDecideAuthorization && runActive
-      ? {
-          onDecide: onDecideAuthorization,
-          locked: poolActionPending,
-          submitting: pendingAuthorization,
-        }
-      : undefined;
+  const rowProps = {
+    directoryRevoked,
+    theme,
+    styles,
+    onOpenAgent,
+    onRowLayout: recordRowLayout,
+  };
+  /** Only a row with a decision to make gets the controls, so that the others stay as they are. */
+  const readMemberProps = (member: SwarmMemberItem) => ({
+    ...rowProps,
+    member,
+    focused: focusedMemberId === member.agentId,
+    isLegacyServer: effectiveIsLegacyServer,
+    authorization:
+      member.poolWorker && awaitsAuthorization(member.poolWorker)
+        ? authorization
+        : undefined,
+    onJumpToTask,
+    onFilterBoardByMember,
+    onFocusMemberInGraph,
+    onContainerLayout: recordContainerY,
+  });
 
   return (
     <View testID="swarm-members-view" style={styles.root}>
@@ -2863,23 +2946,13 @@ export function SwarmMembersView({
             {officialModel.stoppedRows.map((member) => (
               <OfficialMemberRow
                 key={`stopped-${member.agentId}`}
-                member={member}
-                focused={focusedMemberId === member.agentId}
-                isLegacyServer={effectiveIsLegacyServer}
-                directoryRevoked={directoryRevoked}
-                theme={theme}
-                styles={styles}
-                t={t}
+                {...readMemberProps(member)}
+                groupKey="stopped"
+                authorization={undefined}
                 onOpenAgent={
                   canOpenAgent(member.agentId, member.agentWorkspaceId)
                     ? onOpenAgent
                     : undefined
-                }
-                onJumpToTask={onJumpToTask}
-                onFilterBoardByMember={onFilterBoardByMember}
-                onFocusMemberInGraph={onFocusMemberInGraph}
-                onRowLayout={(y) =>
-                  recordRowLayout(member.agentId, { y, groupKey: "stopped" })
                 }
               />
             ))}
@@ -2889,7 +2962,6 @@ export function SwarmMembersView({
                 worker={worker}
                 theme={theme}
                 styles={styles}
-                t={t}
                 onJumpToTask={onJumpToTask}
               />
             ))}
@@ -2909,7 +2981,6 @@ export function SwarmMembersView({
           authorization={authorization}
           theme={theme}
           styles={styles}
-          t={t}
           onScalePool={onScalePool}
           onJumpToTask={onJumpToTask}
         />
@@ -2997,23 +3068,8 @@ export function SwarmMembersView({
                   {t("members.commanderGroupTitle")}
                 </Text>
                 <OfficialMemberRow
-                  member={officialModel.commander}
-                  focused={focusedMemberId === officialModel.commander.agentId}
-                  isLegacyServer={effectiveIsLegacyServer}
-                  directoryRevoked={directoryRevoked}
-                  theme={theme}
-                  styles={styles}
-                  t={t}
-                  onOpenAgent={onOpenAgent}
-                  onJumpToTask={onJumpToTask}
-                  onFilterBoardByMember={onFilterBoardByMember}
-                  onFocusMemberInGraph={onFocusMemberInGraph}
-                  onRowLayout={(y) =>
-                    recordRowLayout(officialModel.commander!.agentId, {
-                      y,
-                      groupKey: "commander",
-                    })
-                  }
+                  {...readMemberProps(officialModel.commander)}
+                  groupKey="commander"
                 />
               </View>
             ) : null}
@@ -3052,52 +3108,17 @@ export function SwarmMembersView({
                       style={styles.listGap}
                     >
                       <OfficialMemberRow
-                        member={group.lead}
-                        focused={focusedMemberId === group.lead.agentId}
-                        isLegacyServer={effectiveIsLegacyServer}
-                        directoryRevoked={directoryRevoked}
-                        authorization={authorization}
-                        theme={theme}
-                        styles={styles}
-                        t={t}
-                        onOpenAgent={onOpenAgent}
-                        onJumpToTask={onJumpToTask}
-                        onFilterBoardByMember={onFilterBoardByMember}
-                        onFocusMemberInGraph={onFocusMemberInGraph}
-                        onRowLayout={(y) =>
-                          recordRowLayout(group.lead.agentId, {
-                            y,
-                            groupKey: "leads",
-                            leadGroupKey: group.lead.agentId,
-                          })
-                        }
+                        {...readMemberProps(group.lead)}
+                        groupKey="leads"
+                        leadGroupKey={group.lead.agentId}
                       />
                       {group.helpers.map((helper) => (
                         <OfficialMemberRow
                           key={`helper-${helper.agentId}`}
-                          member={helper}
-                          focused={focusedMemberId === helper.agentId}
-                          isLegacyServer={effectiveIsLegacyServer}
-                          directoryRevoked={directoryRevoked}
-                          authorization={authorization}
-                          theme={theme}
-                          styles={styles}
-                          t={t}
-                          onOpenAgent={onOpenAgent}
-                          onJumpToTask={onJumpToTask}
-                          onFilterBoardByMember={onFilterBoardByMember}
-                          onFocusMemberInGraph={onFocusMemberInGraph}
-                          onIndentLayout={(y) =>
-                            recordContainerY(`indent:${helper.agentId}`, y)
-                          }
-                          onRowLayout={(y) =>
-                            recordRowLayout(helper.agentId, {
-                              y,
-                              groupKey: "leads",
-                              leadGroupKey: group.lead.agentId,
-                              indentKey: helper.agentId,
-                            })
-                          }
+                          {...readMemberProps(helper)}
+                          groupKey="leads"
+                          leadGroupKey={group.lead.agentId}
+                          indentKey={helper.agentId}
                         />
                       ))}
                     </View>
@@ -3130,24 +3151,8 @@ export function SwarmMembersView({
                   {officialModel.directWorkers.map((worker) => (
                     <OfficialMemberRow
                       key={`worker-${worker.agentId}`}
-                      member={worker}
-                      focused={focusedMemberId === worker.agentId}
-                      isLegacyServer={effectiveIsLegacyServer}
-                      directoryRevoked={directoryRevoked}
-                      authorization={authorization}
-                      theme={theme}
-                      styles={styles}
-                      t={t}
-                      onOpenAgent={onOpenAgent}
-                      onJumpToTask={onJumpToTask}
-                      onFilterBoardByMember={onFilterBoardByMember}
-                      onFocusMemberInGraph={onFocusMemberInGraph}
-                      onRowLayout={(y) =>
-                        recordRowLayout(worker.agentId, {
-                          y,
-                          groupKey: "workers",
-                        })
-                      }
+                      {...readMemberProps(worker)}
+                      groupKey="workers"
                     />
                   ))}
                 </View>
@@ -3181,30 +3186,10 @@ export function SwarmMembersView({
                   {officialModel.orphanHelpers.map((orphan) => (
                     <OfficialMemberRow
                       key={`orphan-helper-${orphan.agentId}`}
-                      member={orphan}
-                      focused={focusedMemberId === orphan.agentId}
-                      isLegacyServer={effectiveIsLegacyServer}
-                      directoryRevoked={directoryRevoked}
-                      authorization={authorization}
-                      theme={theme}
-                      styles={styles}
-                      t={t}
-                      onOpenAgent={onOpenAgent}
-                      onJumpToTask={onJumpToTask}
-                      onFilterBoardByMember={onFilterBoardByMember}
-                      onFocusMemberInGraph={onFocusMemberInGraph}
-                      onIndentLayout={(y) =>
-                        recordContainerY(`indent:${orphan.agentId}`, y)
-                      }
-                      onRowLayout={(y) =>
-                        recordRowLayout(orphan.agentId, {
-                          y,
-                          groupKey: "orphan-helpers",
-                          indentKey:
-                            orphan.indentLevel === 1
-                              ? orphan.agentId
-                              : undefined,
-                        })
+                      {...readMemberProps(orphan)}
+                      groupKey="orphan-helpers"
+                      indentKey={
+                        orphan.indentLevel === 1 ? orphan.agentId : undefined
                       }
                     />
                   ))}
@@ -3274,21 +3259,11 @@ export function SwarmMembersView({
             {otherModel.items.map((agent) => (
               <OtherAgentRow
                 key={`other-${agent.agentId}`}
+                {...rowProps}
                 agent={agent}
                 compact={false}
                 focused={focusedMemberId === agent.agentId}
-                directoryRevoked={directoryRevoked}
                 testIdPrefix="swarm-other-agent"
-                theme={theme}
-                styles={styles}
-                t={t}
-                onOpenAgent={onOpenAgent}
-                onRowLayout={(y) =>
-                  recordRowLayout(agent.agentId, {
-                    y,
-                    groupKey: "other",
-                  })
-                }
               />
             ))}
           </View>
@@ -3308,14 +3283,17 @@ export function SwarmMembersView({
       </View>
     </View>
   );
-}
+}, compareProps<SwarmMembersViewProps>({
+  board: compareFields(SHOWN_BOARD_FIELDS),
+  dashboard: compareFields(SHOWN_DASHBOARD_FIELDS),
+}));
 
 /**
  * Compact summary card for active subagents outside the current task board,
  * designed for the Overview tab (Blueprint Sections 2.3, 4.1, 4.3, 5.3).
  * Returns `null` when empty or revoked so no empty placeholder clutter is rendered.
  */
-export function SwarmOtherAgentsSummaryCard({
+export const SwarmOtherAgentsSummaryCard = memo(function SwarmOtherAgentsSummaryCard({
   dashboard,
   otherAgents,
   otherAgentsTotal,
@@ -3370,7 +3348,7 @@ export function SwarmOtherAgentsSummaryCard({
   const effectiveRootCommanderId =
     rootCommanderId ?? dashboard?.rootCommanderId ?? null;
 
-  const otherModel = useMemo(
+  const otherModel = useStableMemo(
     () =>
       buildOtherAgentsModel({
         otherAgents: directoryRevoked ? [] : effectiveOtherAgents,
@@ -3449,7 +3427,6 @@ export function SwarmOtherAgentsSummaryCard({
             testIdPrefix="swarm-other-summary"
             theme={theme}
             styles={styles}
-            t={t}
             onOpenAgent={onOpenAgent}
           />
         ))}
@@ -3494,4 +3471,18 @@ export function SwarmOtherAgentsSummaryCard({
       ) : null}
     </View>
   );
-}
+}, compareProps<SwarmOtherAgentsSummaryCardProps>({
+  // Of the members, it only has to know which agents are not among the others.
+  dashboard: compareBy((dashboard) =>
+    dashboard
+      ? [
+          dashboard.otherAgents,
+          dashboard.otherAgentsActiveCount,
+          dashboard.otherAgentsTotal,
+          dashboard.rootCommanderId,
+          dashboard.truncated,
+          ...dashboard.members.map(({ agentId }) => agentId),
+        ]
+      : [],
+  ),
+}));

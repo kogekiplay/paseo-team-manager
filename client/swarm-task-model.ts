@@ -272,9 +272,20 @@ function hasLeftTask(participant: SwarmTaskParticipantSummary): boolean {
   return participant.status === "failed" || participant.status === "revoked";
 }
 
-function buildCollaborationModel(
-  task: WorkspaceSwarmTaskSummary,
-): SwarmTaskCollaborationModel {
+/** The seats and settlement of a collaborative task. Null for a single-worker task. */
+export function buildSwarmTaskCollaboration(
+  task: Pick<
+    WorkspaceSwarmTaskSummary,
+    | "claimMode"
+    | "participants"
+    | "participantCount"
+    | "submittedCount"
+    | "maxParticipants"
+    | "settlement"
+    | "quorum"
+  >,
+): SwarmTaskCollaborationModel | null {
+  if (task.claimMode !== "collaborative") return null;
   const listed = task.participants ?? [];
   const current = listed.filter((participant) => !hasLeftTask(participant));
   // A failed or revoked seat must not push a working participant into "+N".
@@ -316,8 +327,7 @@ export function buildSwarmTaskCardModel(
       isPending && task.priority !== undefined
         ? { value: task.priority, label: `P${task.priority}` }
         : null,
-    collaboration:
-      task.claimMode === "collaborative" ? buildCollaborationModel(task) : null,
+    collaboration: buildSwarmTaskCollaboration(task),
   };
 }
 

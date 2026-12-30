@@ -797,7 +797,7 @@ v0.21.1 新增两项预检。
 
 `Overview`（总览）、`Board`（消息板）、`Members`（成员）和 `Graph`（关系图）共用当前作用域的投影与标题。旧版任务板入口映射到总览。消息卡片显示发件人和多收件人，用 `+N` 展开更多对象。搜索按字面量匹配，结合消息类型、受众与成员筛选，跳过私密占位符。`#N` 取路由修订号，旧消息仅从精确匹配的 `message-N` 提取正整数。消息与任务可双向定位，成员可聚焦到图中并查看相关消息。成员页独立列出板外会话。
 
-`client/swarm-graph-model.ts` 负责纯函数布局与几何计算，`client/swarm-graph.tsx` 用 React Native 的 `View`、`Text` 和双轴滚动容器绘制。
+`client/swarm-graph-model.ts` 负责纯函数布局与几何计算，`client/swarm-graph.tsx` 整理数据，`client/swarm-graph-canvas.tsx` 用 React Native 的 `View`、`Text` 和双轴滚动容器绘制。
 
 1. **坐标稳定性**。固定布局参数后，坐标只依赖层级、身份和视口宽度。Root 顶部居中，一级成员按结构键稳定排序，二级 Helper 按父级分组换行。视口决定 2–6 列，环、孤儿、缺失父级和越界节点放在底部独立行。改名、状态变化、计数更新、输入乱序和切换焦点均保持节点坐标。节点标题单行截断，重名后缀独立展示，完整名称保留在无障碍标签中。
 2. **裁线与双车道**。对向边按端点 ID 字典序确定统一法向量，分别平移 ±5 像素，再与起终点矩形求交。箭头尖端距目标边界 4 像素，两翼各长 7 像素、与反向主线夹角 28°。自环、零长度或裁剪后空间不足的线段按退化边处理。
@@ -814,6 +814,29 @@ v0.21.1 新增两项预检。
 | Graph | 在层级和有向消息关系之外显示无箭头的共同参与边。节点布局保持稳定，状态与参与次数更新时复用坐标。 |
 
 `team.swarm_pool_mutate` 处理入池、扩缩容、优先级、取消、拆分、结算和退回。`team.swarm_pool_decide` 处理任务提议及授权审批。`team.swarm_pool_detail` 按任务读取参与者、提交和获准查看的迟到提议。服务端在同一宿主内核验工作区、Root 和调用者身份，写入校验运行作用域与版本并使用插件服务句柄。管理账号或合法 Root 调用受相应权限约束，计划任务来源不能代行。成功写入触发匹配目录视图刷新。
+
+#### 仪表盘按区块重绘
+
+一次运行最多有 128 个工人和 512 个任务，而主机每次返回的都是全新的对象。仪表盘拆成区块和行，收到更新时只重绘内容有变化的部分。
+
+| 文件（`client/`） | 内容 |
+| --- | --- |
+| `swarm-dashboard.tsx` | 容器：读取快照，整理各页共用的数据和操作 |
+| `swarm-dashboard-header.tsx` | 页头、连接状态和各类提示 |
+| `swarm-dashboard-overview.tsx`、`swarm-dashboard-tasks.tsx`、`swarm-dashboard-pool.tsx` | 概览、任务板、任务池 |
+| `swarm-collaboration.tsx`、`swarm-event-drawer.tsx` | 协作、活动流和活动抽屉 |
+| `swarm-message-board.tsx`、`swarm-message-card.tsx` | 消息板、单条消息 |
+| `swarm-members.tsx` | 成员、工人池 |
+| `swarm-graph.tsx`、`swarm-graph-canvas.tsx`、`swarm-graph-detail.tsx` | 关系图的数据和工具栏、画布、选中成员的详情 |
+| `swarm-dashboard-parts.tsx`、`swarm-graph-parts.tsx` | 几个文件共用的样式和小部件 |
+
+- **数据沿用旧引用**。`stable-data.ts` 的 `createKeeper` 逐层比较新旧数据，内容一样就返回旧对象，变了也只换变化的部分，列表项按 ID 对应。组件通过 `stable-hooks.ts` 的 `useStableMemo` 和 `useStableValue` 使用它。
+- **区块和行都用 `memo`**。行只接收自己的数据、样式和操作，译文自己取。区块收到完整的 `board` 或 `pool` 时，由 `compareProps` 只比较实际用到的内容。`compareFields` 和属性的 `Pick` 类型共用一份字段名单，用了名单外的字段，类型检查会报错。
+- **操作用 `useStableCallback`**。函数引用不变，调用时执行最近一次渲染的逻辑，因此渲染过程中不能调用。
+- **同步状态单独读取**。连接状态标记和刷新按钮通过 `useSwarmActivity` 自己订阅，同步开始和结束时只重绘它们。
+- **次数由测试把关**。`swarm-dashboard-renders.test.ts` 用上述最大规模的样例，逐页断言每种更新会重绘哪些组件、最多几次。新增区块或行时，在这里补上预期次数。
+
+浏览器独有的接口只在 `client/web.ts` 里读取，目前用于页面重新可见时的刷新。
 
 ---
 

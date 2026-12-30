@@ -2,17 +2,17 @@ import {
   useTranslation,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import {
   Pressable,
-  StyleSheet,
   Text,
   View,
   type LayoutChangeEvent,
 } from "react-native";
 import type {
   SwarmDashboardMember,
+  SwarmDashboardOtherAgent,
   SwarmDashboardProjectionV1,
   SwarmPoolProjection,
   SwarmRoleKind,
@@ -20,11 +20,27 @@ import type {
   WorkspaceSwarmMessageSummary,
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
+import { compareBy, compareFields, compareProps } from "./stable-data.ts";
+import {
+  useStableCallback,
+  useStableMemo,
+  useStableValue,
+} from "./stable-hooks.ts";
 import {
   isLegacySwarmAnnouncementMessage,
   parseBoardMessageRevision,
   type BoardAgentDisplayMap,
 } from "./swarm-board-model.ts";
+import {
+  SwarmGraphCanvas,
+  type SwarmGraphNodeCard,
+} from "./swarm-graph-canvas.tsx";
+import {
+  SwarmGraphDetail,
+  type SwarmGraphDetailEdgeItem,
+  type SwarmGraphSelectedNodeDetail,
+  type SwarmGraphSharedTaskPeer,
+} from "./swarm-graph-detail.tsx";
 import {
   buildSwarmGraphCoParticipationEdges,
   buildSwarmGraphParentEdges,
@@ -42,17 +58,18 @@ import {
   type SwarmGraphCoParticipationEdge,
   type SwarmGraphEdgeInput,
   type SwarmGraphEdgeSelectionResult,
-  type SwarmGraphFocusEdgeRole,
   type SwarmGraphFocusMode,
-  type SwarmGraphFocusNodeRole,
   type SwarmGraphFocusResolution,
   type SwarmGraphLayoutNode,
   type SwarmGraphLayoutResult,
   type SwarmGraphNodeInput,
   type SwarmGraphRelation,
-  type SwarmGraphRotatedSegment,
-  type SwarmGraphSelectedEdge,
 } from "./swarm-graph-model.ts";
+import {
+  createGraphStyles,
+  getCurrentTaskTitle,
+  getRoleKindLabelKey,
+} from "./swarm-graph-parts.tsx";
 import {
   buildOfficialMembersModel,
   type SwarmMemberItem,
@@ -66,7 +83,6 @@ type PluginTheme = PluginSurfaceProps["theme"];
 export const SWARM_GRAPH_DEFAULT_VIEWPORT_WIDTH = 640;
 export const SWARM_GRAPH_DEFAULT_MAX_CANVAS_HEIGHT = 420;
 export const SWARM_GRAPH_HIGH_FREQUENCY_MIN_COUNT = 2;
-const SHARED_TASK_LINE_HEIGHT = 4;
 
 /** Narrows down the messages. Leaves reporting lines and shared tasks alone. */
 export type SwarmGraphRelationFilter = "all" | "high_frequency" | "direct";
@@ -78,16 +94,41 @@ const RELATION_KINDS: readonly SwarmGraphRelationKind[] = [
 ];
 export type SwarmGraphRoleFilter = "all" | SwarmRoleKind;
 
+/** What the graph shows of the board, the dashboard, and the pool. */
+const SHOWN_BOARD_FIELDS = ["recentMessages", "tasks"] as const;
+const SHOWN_DASHBOARD_FIELDS = [
+  "graph",
+  "members",
+  "membersTotal",
+  "rootCommanderId",
+  "truncated",
+] as const;
+const SHOWN_POOL_FIELDS = ["coParticipationEdges", "workerSummaries"] as const;
+
+type ShownDashboard = Pick<
+  SwarmDashboardProjectionV1,
+  (typeof SHOWN_DASHBOARD_FIELDS)[number]
+>;
+type OtherAgentId = Pick<SwarmDashboardOtherAgent, "agentId">;
+
 export interface SwarmGraphProps {
   /** Authoritative v0.20.0 dashboard projection (null/undefined on legacy server or empty run). */
-  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly dashboard?:
+    | (ShownDashboard & { readonly otherAgents: readonly OtherAgentId[] })
+    | null;
   /**
    * The run's worker pool. Pass `pool` from the activity store's snapshot, since
    * the copy on `dashboard` can be older. Without it, the graph stays as in v0.21.
    */
-  readonly pool?: SwarmPoolProjection | null;
+  readonly pool?: Pick<
+    SwarmPoolProjection,
+    (typeof SHOWN_POOL_FIELDS)[number]
+  > | null;
   /** Optional board summary fallback for legacy servers or when tasks/messages are passed via board. */
-  readonly board?: WorkspaceSwarmBoardSummary | null;
+  readonly board?: Pick<
+    WorkspaceSwarmBoardSummary,
+    (typeof SHOWN_BOARD_FIELDS)[number]
+  > | null;
   /** Recent board messages (fallback edge source when dashboard.graph is unavailable). */
   readonly recentMessages?: readonly WorkspaceSwarmMessageSummary[];
   /** Current run tasks (used for member task binding and detail actions). */
@@ -142,37 +183,10 @@ export interface SwarmGraphDerivedData {
   readonly hasMembers: boolean;
 }
 
-export interface SwarmGraphDetailEdgeItem {
-  readonly edgeId: string;
-  readonly direction: "incoming" | "outgoing";
-  readonly peerAgentId: string;
-  readonly peerLabel: string;
-  readonly peerDisambiguator: string | null;
-  readonly count: number;
-  readonly lastSeq: number;
-  readonly isDetailOnlyBadge: boolean;
-  readonly isHiddenByBudget: boolean;
-}
-
-export interface SwarmGraphSelectedNodeDetail {
-  readonly member: SwarmMemberItem;
-  readonly incomingEdges: readonly SwarmGraphDetailEdgeItem[];
-  readonly outgoingEdges: readonly SwarmGraphDetailEdgeItem[];
-  readonly incomingMessageTotal: number;
-  readonly outgoingMessageTotal: number;
-  readonly hasDetailOnlyOverflow: boolean;
-}
-
-/** A member that shares tasks with the selected one. */
-export interface SwarmGraphSharedTaskPeer {
-  readonly member: SwarmMemberItem;
-  readonly taskIds: readonly string[];
-}
-
 export interface DeriveSwarmGraphDataInput {
-  readonly dashboard?: SwarmDashboardProjectionV1 | null;
-  readonly pool?: SwarmPoolProjection | null;
-  readonly board?: WorkspaceSwarmBoardSummary | null;
+  readonly dashboard?: ShownDashboard | null;
+  readonly pool?: SwarmGraphProps["pool"];
+  readonly board?: SwarmGraphProps["board"];
   readonly recentMessages?: readonly WorkspaceSwarmMessageSummary[] | null;
   readonly tasks?: readonly WorkspaceSwarmTaskSummary[] | null;
   readonly agentDisplayMap?: BoardAgentDisplayMap | null;
@@ -238,55 +252,6 @@ function getInlineGraphLabels(locale: string | null | undefined) {
     closeLabel: zh ? "关闭" : "Close",
     messagesUnit: zh ? "条" : "msgs",
   } as const;
-}
-
-function getMemberStatusLabelKey(
-  badge: SwarmMemberStatusBadge,
-):
-  | "members.status.running"
-  | "members.status.initializing"
-  | "members.status.idle"
-  | "members.status.pendingWakeup"
-  | "members.status.error" {
-  switch (badge) {
-    case "running":
-      return "members.status.running";
-    case "initializing":
-      return "members.status.initializing";
-    case "pendingWakeup":
-      return "members.status.pendingWakeup";
-    case "error":
-      return "members.status.error";
-    case "idle":
-    default:
-      return "members.status.idle";
-  }
-}
-
-function getRoleKindLabelKey(
-  roleKind: SwarmRoleKind,
-):
-  | "members.roleKind.commander"
-  | "members.roleKind.lead"
-  | "members.roleKind.worker"
-  | "members.roleKind.helper" {
-  switch (roleKind) {
-    case "commander":
-      return "members.roleKind.commander";
-    case "lead":
-      return "members.roleKind.lead";
-    case "helper":
-      return "members.roleKind.helper";
-    case "worker":
-    default:
-      return "members.roleKind.worker";
-  }
-}
-
-/** The title of the member's current task, unless it only repeats the task ID. */
-function getCurrentTaskTitle(member: SwarmMemberItem): string | null {
-  const title = member.taskTitle?.trim();
-  return title && title !== member.taskId ? title : null;
 }
 
 function synthesizeLegacyMembers(
@@ -721,6 +686,36 @@ export function toggleSwarmGraphFocus(
   return currentFocusId === clickedNodeId ? null : clickedNodeId;
 }
 
+/** Lists what each node shows of its member. */
+function buildSwarmGraphNodeCards(
+  nodes: readonly SwarmGraphLayoutNode[],
+  derived: Pick<
+    SwarmGraphDerivedData,
+    "hasPool" | "officialMembers" | "rootAnnouncementCount"
+  >,
+): readonly SwarmGraphNodeCard[] {
+  const { hasPool, officialMembers, rootAnnouncementCount } = derived;
+  return nodes.flatMap((node) => {
+    const member = officialMembers.byAgentId.get(node.id);
+    if (!member) return [];
+    // The layout ignores a pool worker's task, so all of this comes from the member.
+    const { agentId, display, iconName, roleKind, statusBadge, taskId } = member;
+    return {
+      node,
+      agentId,
+      display,
+      iconName,
+      roleKind,
+      statusBadge,
+      taskId,
+      showsTask: hasPool,
+      taskTitle: hasPool ? getCurrentTaskTitle(member) : null,
+      isIdleWorker: Boolean(member.poolWorker && !taskId),
+      announcementCount: node.isRoot ? rootAnnouncementCount : 0,
+    };
+  });
+}
+
 /**
  * Builds the bottom detail panel model for the selected node, including edges whose
  * canvas badge collided or was collapsed by density budgets so no count is ever lost.
@@ -934,169 +929,13 @@ export function buildSwarmGraphSceneSnapshot(
   };
 }
 
-function resolveStatusDotColor(
-  badge: SwarmMemberStatusBadge,
-  theme: PluginTheme,
-): string {
-  switch (badge) {
-    case "running":
-      return theme.colors.statusSuccess;
-    case "initializing":
-      return theme.colors.accent;
-    case "pendingWakeup":
-      return theme.colors.statusWarning;
-    case "error":
-      return theme.colors.statusDanger;
-    case "idle":
-    default:
-      return theme.colors.foregroundMuted;
-  }
-}
-
-function resolveEdgeStrokeStyle(
-  edge: SwarmGraphSelectedEdge,
-  role: SwarmGraphFocusEdgeRole,
-  theme: PluginTheme,
-): { readonly color: string; readonly opacity: number } {
-  switch (role) {
-    case "outgoing":
-    case "downstream":
-      return { color: theme.colors.statusSuccess, opacity: 0.95 };
-    case "incoming":
-    case "upstream":
-      return { color: theme.colors.statusWarning, opacity: 0.95 };
-    case "co_participation":
-      return { color: theme.colors.foreground, opacity: 0.85 };
-    case "dimmed":
-      return { color: theme.colors.border, opacity: 0.24 };
-    case "normal":
-    default:
-      switch (resolveSwarmGraphRelation(edge.kind)) {
-        case "parent":
-          return { color: theme.colors.foregroundMuted, opacity: 0.35 };
-        case "coParticipation":
-          return { color: theme.colors.foreground, opacity: 0.6 };
-        case "message":
-          return edge.count >= 3
-            ? { color: theme.colors.accent, opacity: 0.85 }
-            : { color: theme.colors.foregroundMuted, opacity: 0.65 };
-      }
-  }
-}
-
-function resolveNodeContainerStyle(
-  role: SwarmGraphFocusNodeRole,
-  isRoot: boolean,
-  theme: PluginTheme,
-): {
-  readonly borderColor: string;
-  readonly backgroundColor: string;
-  readonly borderWidth: number;
-  readonly opacity: number;
-} {
-  switch (role) {
-    case "focused":
-      return {
-        borderColor: theme.colors.accent,
-        backgroundColor: `${theme.colors.accent}1C`,
-        borderWidth: 2,
-        opacity: 1,
-      };
-    case "upstream":
-      return {
-        borderColor: theme.colors.statusWarning,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1.5,
-        opacity: 1,
-      };
-    case "downstream":
-      return {
-        borderColor: theme.colors.statusSuccess,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1.5,
-        opacity: 1,
-      };
-    case "both":
-      return {
-        borderColor: theme.colors.accent,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1.5,
-        opacity: 1,
-      };
-    case "co_participant":
-      return {
-        borderColor: theme.colors.foregroundMuted,
-        backgroundColor: theme.colors.surface1,
-        borderWidth: 1.5,
-        opacity: 1,
-      };
-    case "dimmed":
-      return {
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface0,
-        borderWidth: 1,
-        opacity: 0.36,
-      };
-    case "normal":
-    default:
-      return isRoot
-        ? {
-            borderColor: `${theme.colors.accent}88`,
-            backgroundColor: theme.colors.surface2,
-            borderWidth: 1.5,
-            opacity: 1,
-          }
-        : {
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            borderWidth: 1,
-            opacity: 1,
-          };
-  }
-}
-
-function buildRotatedSegmentStyle(
-  segment: SwarmGraphRotatedSegment,
-  color: string,
-  opacity: number,
-) {
-  return {
-    position: "absolute" as const,
-    left: segment.left,
-    top: segment.top,
-    width: segment.width,
-    height: segment.height,
-    backgroundColor: color,
-    opacity,
-    borderRadius: segment.height / 2,
-    transform: [{ rotate: `${segment.angleDeg}deg` }],
-  };
-}
-
-/** A shared task is a double line, so it differs from a message by more than color. */
-function buildSharedTaskLineStyle(
-  segment: SwarmGraphRotatedSegment,
-  color: string,
-  opacity: number,
-) {
-  return {
-    ...buildRotatedSegmentStyle(segment, "transparent", opacity),
-    top: segment.midpoint.y - SHARED_TASK_LINE_HEIGHT / 2,
-    height: SHARED_TASK_LINE_HEIGHT,
-    borderRadius: 0,
-    borderColor: color,
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
-  };
-}
-
 /**
  * Returns true iff the Members tab actually renders a row for `agentId` under
  * the current dashboard directory projection. On legacy servers (`dashboard == null`)
  * Members renders no directory rows, so Graph hides "View in Members".
  */
 export function canLocateGraphMemberInMembers(
-  dashboard: SwarmDashboardProjectionV1 | null | undefined,
+  dashboard: SwarmGraphProps["dashboard"],
   agentId: string | null | undefined,
 ): boolean {
   if (!dashboard) return false;
@@ -1121,7 +960,7 @@ export function canLocateGraphMemberInMembers(
  * Uses zero HTML, SVG, Canvas, CSS, or timers: every edge, arrowhead, count badge,
  * and member capsule is rendered with standard React Native primitives and Paseo SDK UI.
  */
-export function SwarmGraph({
+export const SwarmGraph = memo(function SwarmGraph({
   dashboard,
   pool,
   board,
@@ -1170,15 +1009,12 @@ export function SwarmGraph({
   const rawFocusId =
     focusedAgentId !== undefined ? focusedAgentId : uncontrolledFocusId;
 
-  const updateFocusId = useCallback(
-    (nextId: string | null) => {
-      if (focusedAgentId === undefined) {
-        setUncontrolledFocusId(nextId);
-      }
-      onFocusAgentChange?.(nextId);
-    },
-    [focusedAgentId, onFocusAgentChange],
-  );
+  const updateFocusId = useStableCallback((nextId: string | null) => {
+    if (focusedAgentId === undefined) {
+      setUncontrolledFocusId(nextId);
+    }
+    onFocusAgentChange?.(nextId);
+  });
 
   const handleContainerLayout = useCallback((event: LayoutChangeEvent) => {
     const nextWidth = Math.floor(event.nativeEvent.layout.width);
@@ -1302,13 +1138,22 @@ export function SwarmGraph({
   );
 
   // Stage 5: Upstream/downstream focus resolution.
-  const focus = useMemo(
+  const focus = useStableMemo(
     () =>
       resolveGraphFocus(layout.nodes, computedEdges, effectiveFocusNodeId, {
         mode: focusMode,
       }),
     [layout.nodes, computedEdges, effectiveFocusNodeId, focusMode],
   );
+
+  // Each update builds all of these anew, although most of them look the same. Those keep
+  // their object, so that the canvas only draws the others again.
+  const cards = useStableMemo(
+    () => buildSwarmGraphNodeCards(layout.nodes, derived),
+    [layout.nodes, derived],
+  );
+  const visibleEdges = useStableValue(edgeSelection.visibleEdges);
+  const badges = useStableValue(badgePlacement.badges);
 
   const visibleEdgeIdSet = useMemo(
     () => new Set(edgeSelection.visibleEdges.map((edge) => edge.id)),
@@ -1319,7 +1164,7 @@ export function SwarmGraph({
     [badgePlacement.detailOnlyEdgeIds],
   );
 
-  const selectedDetail = useMemo(
+  const selectedDetail = useStableMemo(
     () =>
       buildSwarmGraphDetailForNode(
         effectiveFocusNodeId,
@@ -1336,7 +1181,7 @@ export function SwarmGraph({
       detailOnlyEdgeIdSet,
     ],
   );
-  const sharedTaskPeers = useMemo(
+  const sharedTaskPeers = useStableMemo(
     () =>
       buildSwarmGraphSharedTaskPeers(
         effectiveFocusNodeId,
@@ -1352,18 +1197,15 @@ export function SwarmGraph({
     ],
   );
 
-  const handleToggleNodeFocus = useCallback(
-    (nodeId: string) => {
-      updateFocusId(toggleSwarmGraphFocus(effectiveFocusNodeId, nodeId));
-    },
-    [effectiveFocusNodeId, updateFocusId],
-  );
+  const handleToggleNodeFocus = useStableCallback((nodeId: string) => {
+    updateFocusId(toggleSwarmGraphFocus(effectiveFocusNodeId, nodeId));
+  });
 
-  const handleClearFocus = useCallback(() => {
+  const handleClearFocus = useStableCallback(() => {
     updateFocusId(null);
-  }, [updateFocusId]);
+  });
 
-  const handleOpenSelectedAgent = useCallback(
+  const handleOpenSelectedAgent = useStableCallback(
     (member: SwarmMemberItem) => {
       if (!member.navigable) {
         onToast?.(t("members.sessionNotNavigableHint"));
@@ -1371,449 +1213,14 @@ export function SwarmGraph({
       }
       onOpenAgent?.(member);
     },
-    [onOpenAgent, onToast, t],
   );
 
-  const styles = useMemo(
-    () =>
-      StyleSheet.create({
-        root: {
-          gap: 10,
-        },
-        toolbar: {
-          padding: 10,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 8,
-        },
-        toolbarRow: {
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 6,
-        },
-        chip: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 9,
-          paddingVertical: 4,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        chipActive: {
-          borderColor: theme.colors.accent,
-          backgroundColor: `${theme.colors.accent}20`,
-        },
-        chipText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
-          fontWeight: "600",
-        },
-        chipTextActive: {
-          color: theme.colors.accent,
-        },
-        dividerDot: {
-          width: 3,
-          height: 3,
-          borderRadius: 999,
-          backgroundColor: theme.colors.border,
-          marginHorizontal: 2,
-        },
-        metaRow: {
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 6,
-        },
-        scopeRow: {
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 6,
-        },
-        scopeText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          fontWeight: "500",
-        },
-        announcementPill: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 8,
-          paddingVertical: 3,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: `${theme.colors.statusWarning}66`,
-          backgroundColor: `${theme.colors.statusWarning}18`,
-        },
-        announcementPillText: {
-          color: theme.colors.statusWarning,
-          fontSize: 11,
-          fontWeight: "700",
-        },
-        announcementCard: {
-          padding: 9,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: `${theme.colors.statusWarning}55`,
-          backgroundColor: theme.colors.surface0,
-          gap: 6,
-        },
-        announcementTitle: {
-          color: theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "700",
-        },
-        announcementBody: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
-          lineHeight: 16,
-        },
-        noticeRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          paddingHorizontal: 8,
-          paddingVertical: 5,
-          borderRadius: 7,
-          borderWidth: 1,
-          borderColor: `${theme.colors.statusWarning}48`,
-          backgroundColor: `${theme.colors.statusWarning}12`,
-        },
-        noticeText: {
-          flex: 1,
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          lineHeight: 15,
-        },
-        focusBanner: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 9,
-          paddingVertical: 6,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: `${theme.colors.accent}55`,
-          backgroundColor: `${theme.colors.accent}14`,
-        },
-        focusBannerText: {
-          flex: 1,
-          color: theme.colors.foreground,
-          fontSize: 11.5,
-          fontWeight: "600",
-        },
-        clearFocusButton: {
-          paddingHorizontal: 8,
-          paddingVertical: 3,
-          borderRadius: 6,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        clearFocusText: {
-          color: theme.colors.foreground,
-          fontSize: 11,
-          fontWeight: "600",
-        },
-        emptyCard: {
-          padding: 20,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          alignItems: "center",
-          gap: 6,
-        },
-        emptyInlineBanner: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          paddingHorizontal: 10,
-          paddingVertical: 8,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        emptyTitle: {
-          color: theme.colors.foreground,
-          fontSize: 13,
-          fontWeight: "700",
-        },
-        emptyBody: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 12,
-          lineHeight: 17,
-        },
-        canvasFrame: {
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-          overflow: "hidden",
-        },
-        verticalScroll: {
-          maxHeight: maxCanvasHeight,
-        },
-        verticalScrollContent: {
-          flexGrow: 1,
-        },
-        horizontalScrollContent: {
-          flexGrow: 1,
-          justifyContent: "center",
-        },
-        canvas: {
-          position: "relative",
-        },
-        overlayLayer: {
-          position: "absolute",
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-        },
-        badgePill: {
-          position: "absolute",
-          alignItems: "center",
-          justifyContent: "center",
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          paddingHorizontal: 6,
-        },
-        badgePillHighlighted: {
-          borderColor: theme.colors.accent,
-          backgroundColor: theme.colors.surface2,
-        },
-        badgeText: {
-          color: theme.colors.foreground,
-          fontSize: 10.5,
-          fontWeight: "700",
-        },
-        nodeCapsule: {
-          position: "absolute",
-          borderRadius: 12,
-          paddingHorizontal: 10,
-          paddingVertical: 6,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-        },
-        statusDot: {
-          width: 7,
-          height: 7,
-          borderRadius: 999,
-        },
-        nodeTextGroup: {
-          flex: 1,
-          minWidth: 0,
-        },
-        nodeLabelRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-        },
-        nodeLabel: {
-          flexShrink: 1,
-          color: theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "600",
-        },
-        nodeDisambiguator: {
-          flexShrink: 0,
-          color: theme.colors.foregroundMuted,
-          fontSize: 10,
-          fontWeight: "600",
-        },
-        nodeTask: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 10,
-        },
-        rootAnnouncementMini: {
-          flexShrink: 0,
-          paddingHorizontal: 5,
-          paddingVertical: 1,
-          borderRadius: 999,
-          backgroundColor: `${theme.colors.statusWarning}22`,
-        },
-        rootAnnouncementMiniText: {
-          color: theme.colors.statusWarning,
-          fontSize: 9.5,
-          fontWeight: "700",
-        },
-        detailCard: {
-          padding: 12,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 10,
-        },
-        detailHeader: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-        },
-        detailTitleRow: {
-          flex: 1,
-          minWidth: 0,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-        },
-        detailTitle: {
-          flexShrink: 1,
-          color: theme.colors.foreground,
-          fontSize: 13.5,
-          fontWeight: "700",
-        },
-        detailTagRow: {
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 6,
-        },
-        detailTag: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 7,
-          paddingVertical: 2.5,
-          borderRadius: 999,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        detailTagShrinkable: {
-          flexShrink: 1,
-          minWidth: 0,
-        },
-        detailTagText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-          fontWeight: "600",
-        },
-        detailSection: {
-          gap: 5,
-        },
-        detailSectionHeading: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11.5,
-          fontWeight: "700",
-        },
-        detailEdgeRow: {
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 8,
-          paddingVertical: 6,
-          borderRadius: 7,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        detailEdgePeer: {
-          flex: 1,
-          minWidth: 0,
-          color: theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "500",
-        },
-        detailEdgeCountPill: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          paddingHorizontal: 7,
-          paddingVertical: 2,
-          borderRadius: 999,
-          backgroundColor: `${theme.colors.accent}1A`,
-        },
-        detailEdgeCountText: {
-          color: theme.colors.accent,
-          fontSize: 11,
-          fontWeight: "700",
-        },
-        detailSharedPeer: {
-          flex: 1,
-          minWidth: 0,
-          gap: 1,
-        },
-        detailSharedPeerName: {
-          color: theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "500",
-        },
-        detailSharedPill: {
-          paddingHorizontal: 7,
-          paddingVertical: 2,
-          borderRadius: 999,
-          backgroundColor: theme.colors.surface2,
-        },
-        detailSharedPillText: {
-          color: theme.colors.foreground,
-          fontSize: 11,
-          fontWeight: "600",
-        },
-        detailActionsRow: {
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 8,
-        },
-        actionButton: {
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-          paddingHorizontal: 10,
-          paddingVertical: 6,
-          borderRadius: 7,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface0,
-        },
-        actionButtonPrimary: {
-          borderColor: theme.colors.accent,
-          backgroundColor: `${theme.colors.accent}1C`,
-        },
-        actionButtonDisabled: {
-          opacity: 0.45,
-        },
-        actionButtonText: {
-          color: theme.colors.foreground,
-          fontSize: 12,
-          fontWeight: "600",
-        },
-        actionButtonTextPrimary: {
-          color: theme.colors.accent,
-        },
-        detailHintText: {
-          color: theme.colors.foregroundMuted,
-          fontSize: 11,
-        },
-      }),
-    [theme, maxCanvasHeight],
-  );
+  const styles = useMemo(() => createGraphStyles(theme), [theme]);
 
   const focusedMemberDisplay = effectiveFocusNodeId
     ? derived.officialMembers.byAgentId.get(effectiveFocusNodeId)?.display
         .fullLabel ?? effectiveFocusNodeId
     : null;
-  const detailTaskTitle =
-    derived.hasPool && selectedDetail
-      ? getCurrentTaskTitle(selectedDetail.member)
-      : null;
 
   const isEmptyRun = layout.nodes.length === 0;
   const hasZeroEdges = !isEmptyRun && computedEdges.length === 0;
@@ -2229,595 +1636,58 @@ export function SwarmGraph({
             </View>
           ) : null}
 
-          <View style={styles.canvasFrame}>
-            <ScrollView
-              style={styles.verticalScroll}
-              contentContainerStyle={styles.verticalScrollContent}
-              nestedScrollEnabled
-              removeClippedSubviews={false}
-              testID="swarm-graph-vertical-scroll"
-            >
-              <ScrollView
-                horizontal
-                nestedScrollEnabled
-                removeClippedSubviews={false}
-                contentContainerStyle={styles.horizontalScrollContent}
-                testID="swarm-graph-horizontal-scroll"
-              >
-                <View
-                  style={[
-                    styles.canvas,
-                    {
-                      width: layout.canvasWidth,
-                      height: layout.canvasHeight,
-                    },
-                  ]}
-                  removeClippedSubviews={false}
-                  testID="swarm-graph-canvas"
-                >
-                  {/* Layer 1: Edge Shafts */}
-                  <View
-                    pointerEvents="none"
-                    removeClippedSubviews={false}
-                    style={styles.overlayLayer}
-                    testID="swarm-graph-lines-layer"
-                  >
-                    {edgeSelection.visibleEdges.map((edge) => {
-                      if (
-                        edge.geometry.isDegenerate ||
-                        edge.geometry.shaft.length <= 0
-                      ) {
-                        return null;
-                      }
-                      const role = focus.edgeRoles[edge.id] ?? "normal";
-                      const stroke = resolveEdgeStrokeStyle(edge, role, theme);
-                      const buildLineStyle =
-                        edge.kind === "co_participation"
-                          ? buildSharedTaskLineStyle
-                          : buildRotatedSegmentStyle;
-                      return (
-                        <View
-                          key={`line:${edge.id}`}
-                          testID={`swarm-graph-line-${edge.id}`}
-                          style={buildLineStyle(
-                            edge.geometry.shaft,
-                            stroke.color,
-                            stroke.opacity,
-                          )}
-                        />
-                      );
-                    })}
-                  </View>
-
-                  {/* Layer 2: Edge Arrowheads */}
-                  <View
-                    pointerEvents="none"
-                    removeClippedSubviews={false}
-                    style={styles.overlayLayer}
-                    testID="swarm-graph-arrows-layer"
-                  >
-                    {edgeSelection.visibleEdges.map((edge) => {
-                      if (edge.geometry.isDegenerate) return null;
-                      const role = focus.edgeRoles[edge.id] ?? "normal";
-                      const stroke = resolveEdgeStrokeStyle(edge, role, theme);
-                      return edge.geometry.arrowSegments.map((segment, idx) => {
-                        if (segment.length <= 0) return null;
-                        return (
-                          <View
-                            key={`arrow:${edge.id}:${idx}`}
-                            testID={`swarm-graph-arrow-${edge.id}-${idx}`}
-                            style={buildRotatedSegmentStyle(
-                              segment,
-                              stroke.color,
-                              stroke.opacity,
-                            )}
-                          />
-                        );
-                      });
-                    })}
-                  </View>
-
-                  {/* Layer 3: Count Badges */}
-                  <View
-                    pointerEvents="none"
-                    removeClippedSubviews={false}
-                    style={styles.overlayLayer}
-                    testID="swarm-graph-badges-layer"
-                  >
-                    {badgePlacement.badges.map((badge) => {
-                      const role = focus.edgeRoles[badge.edgeId] ?? "normal";
-                      const isDimmed = role === "dimmed";
-                      const isHighlighted =
-                        focus.active && role !== "dimmed" && role !== "normal";
-                      return (
-                        <View
-                          key={`badge:${badge.edgeId}`}
-                          testID={`swarm-graph-badge-${badge.edgeId}`}
-                          style={[
-                            styles.badgePill,
-                            isHighlighted ? styles.badgePillHighlighted : null,
-                            {
-                              left: badge.x,
-                              top: badge.y,
-                              width: badge.width,
-                              height: badge.height,
-                              opacity: isDimmed ? 0.3 : 1,
-                            },
-                          ]}
-                        >
-                          <Text style={styles.badgeText} numberOfLines={1}>
-                            {badge.label}
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-
-                  {/* Layer 4: Interactive Node Capsules */}
-                  <View
-                    style={styles.overlayLayer}
-                    testID="swarm-graph-nodes-layer"
-                  >
-                    {layout.nodes.map((node) => {
-                      const member = derived.officialMembers.byAgentId.get(
-                        node.id,
-                      );
-                      if (!member) return null;
-                      const focusRole = focus.nodeRoles[node.id] ?? "normal";
-                      const isFocused = focusRole === "focused";
-                      const nodeVisual = resolveNodeContainerStyle(
-                        focusRole,
-                        node.isRoot,
-                        theme,
-                      );
-                      const statusColor = resolveStatusDotColor(
-                        member.statusBadge,
-                        theme,
-                      );
-                      const statusLabel = t(
-                        getMemberStatusLabelKey(member.statusBadge),
-                      );
-                      const roleKindLabel = t(
-                        getRoleKindLabelKey(member.roleKind),
-                      );
-                      // The layout ignores a pool worker's task, so read it from the member.
-                      const taskTitle = derived.hasPool
-                        ? getCurrentTaskTitle(member)
-                        : null;
-                      const noTaskLabel =
-                        member.poolWorker && !member.taskId
-                          ? t("members.workerPool.noTask")
-                          : null;
-                      const taskLine = derived.hasPool
-                        ? (taskTitle ?? member.taskId ?? noTaskLabel)
-                        : null;
-                      const a11yParts = [
-                        member.display.fullLabel,
-                        roleKindLabel,
-                        statusLabel,
-                      ];
-                      if (member.taskId) {
-                        a11yParts.push(
-                          t("members.taskBadge", { taskId: member.taskId }),
-                        );
-                      }
-                      if (taskTitle) a11yParts.push(taskTitle);
-                      if (noTaskLabel) a11yParts.push(noTaskLabel);
-                      if (node.isRoot && derived.rootAnnouncementCount > 0) {
-                        a11yParts.push(
-                          t("graph.announcementPill", {
-                            count: derived.rootAnnouncementCount,
-                          }),
-                        );
-                      }
-
-                      return (
-                        <Pressable
-                          key={`node:${node.id}`}
-                          testID={`swarm-graph-node-${node.id}`}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected: isFocused }}
-                          accessibilityLabel={a11yParts.join(", ")}
-                          onPress={() => handleToggleNodeFocus(node.id)}
-                          style={[
-                            styles.nodeCapsule,
-                            {
-                              left: node.x,
-                              top: node.y,
-                              width: node.width,
-                              height: node.height,
-                              borderColor: nodeVisual.borderColor,
-                              backgroundColor: nodeVisual.backgroundColor,
-                              borderWidth: nodeVisual.borderWidth,
-                              opacity: nodeVisual.opacity,
-                            },
-                          ]}
-                        >
-                          <View
-                            style={[
-                              styles.statusDot,
-                              { backgroundColor: statusColor },
-                            ]}
-                          />
-                          <Icon
-                            name={member.iconName}
-                            size={14}
-                            color={
-                              isFocused || node.isRoot
-                                ? theme.colors.accent
-                                : theme.colors.foregroundMuted
-                            }
-                          />
-                          <View style={styles.nodeTextGroup}>
-                            <View style={styles.nodeLabelRow}>
-                              <Text style={styles.nodeLabel} numberOfLines={1}>
-                                {member.display.label}
-                              </Text>
-                              {member.display.disambiguator ? (
-                                <Text
-                                  style={styles.nodeDisambiguator}
-                                  numberOfLines={1}
-                                >
-                                  {member.display.disambiguator}
-                                </Text>
-                              ) : null}
-                            </View>
-                            {taskLine ? (
-                              <Text
-                                style={styles.nodeTask}
-                                numberOfLines={1}
-                                testID={`swarm-graph-node-task-${node.id}`}
-                              >
-                                {taskLine}
-                              </Text>
-                            ) : null}
-                          </View>
-                          {node.isRoot && derived.rootAnnouncementCount > 0 ? (
-                            <View style={styles.rootAnnouncementMini}>
-                              <Text
-                                style={styles.rootAnnouncementMiniText}
-                                numberOfLines={1}
-                              >
-                                {t("graph.announcementPill", {
-                                  count: derived.rootAnnouncementCount,
-                                })}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                </View>
-              </ScrollView>
-            </ScrollView>
-          </View>
+          <SwarmGraphCanvas
+            layout={layout}
+            cards={cards}
+            visibleEdges={visibleEdges}
+            badges={badges}
+            focus={focus}
+            maxHeight={maxCanvasHeight}
+            theme={theme}
+            styles={styles}
+            onToggleFocus={handleToggleNodeFocus}
+          />
         </>
       )}
 
       {/* Selected Node Detail Panel */}
       {selectedDetail ? (
-        <View style={styles.detailCard} testID="swarm-graph-detail">
-          <View style={styles.detailHeader}>
-            <View style={styles.detailTitleRow}>
-              <View
-                style={[
-                  styles.statusDot,
-                  {
-                    backgroundColor: resolveStatusDotColor(
-                      selectedDetail.member.statusBadge,
-                      theme,
-                    ),
-                  },
-                ]}
-              />
-              <Icon
-                name={selectedDetail.member.iconName}
-                size={15}
-                color={theme.colors.accent}
-              />
-              <Text style={styles.detailTitle} numberOfLines={1}>
-                {selectedDetail.member.display.fullLabel}
-              </Text>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={inlineLabels.closeLabel}
-              onPress={handleClearFocus}
-              style={styles.clearFocusButton}
-              testID="swarm-graph-detail-close"
-            >
-              <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          </View>
-
-          <View style={styles.detailTagRow}>
-            <View style={styles.detailTag}>
-              <Text style={styles.detailTagText}>
-                {t(getRoleKindLabelKey(selectedDetail.member.roleKind))}
-              </Text>
-            </View>
-            <View style={styles.detailTag}>
-              <Text style={styles.detailTagText}>
-                {t(getMemberStatusLabelKey(selectedDetail.member.statusBadge))}
-              </Text>
-            </View>
-            {selectedDetail.member.taskId ? (
-              <View
-                style={[
-                  styles.detailTag,
-                  detailTaskTitle ? styles.detailTagShrinkable : null,
-                ]}
-              >
-                <Text
-                  style={styles.detailTagText}
-                  numberOfLines={detailTaskTitle ? 1 : undefined}
-                >
-                  {[
-                    t("members.taskBadge", {
-                      taskId: selectedDetail.member.taskId,
-                    }),
-                    detailTaskTitle,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Text>
-              </View>
-            ) : null}
-            {selectedDetail.member.isCrossWorkspace ? (
-              <View style={styles.detailTag}>
-                <Text style={styles.detailTagText}>
-                  {t("members.crossWorkspaceBadge")}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-
-          {showsMessages &&
-          selectedDetail.incomingEdges.length === 0 &&
-          selectedDetail.outgoingEdges.length === 0 ? (
-            <Text style={styles.detailHintText} testID="swarm-graph-detail-empty">
-              {t("graph.detailNoEdges")}
-            </Text>
-          ) : (
-            <>
-              {selectedDetail.outgoingEdges.length > 0 ? (
-                <View style={styles.detailSection}>
-                  <Text style={styles.detailSectionHeading}>
-                    {t("graph.detailOutgoingLabel", {
-                      count: selectedDetail.outgoingMessageTotal,
-                    })}
-                  </Text>
-                  {selectedDetail.outgoingEdges.map((edgeItem) => (
-                    <Pressable
-                      key={`out:${edgeItem.edgeId}`}
-                      accessibilityRole="button"
-                      onPress={() => updateFocusId(edgeItem.peerAgentId)}
-                      style={styles.detailEdgeRow}
-                      testID={`swarm-graph-detail-outgoing-${edgeItem.peerAgentId}`}
-                    >
-                      <Text style={styles.detailEdgePeer} numberOfLines={1}>
-                        {edgeItem.peerDisambiguator
-                          ? `${edgeItem.peerLabel} ${edgeItem.peerDisambiguator}`
-                          : edgeItem.peerLabel}
-                      </Text>
-                      <View style={styles.detailEdgeCountPill}>
-                        <Text style={styles.detailEdgeCountText}>
-                          {edgeItem.isDetailOnlyBadge ||
-                          edgeItem.isHiddenByBudget
-                            ? t("graph.badgeOverflowSummary", {
-                                count: edgeItem.count,
-                              })
-                            : `${edgeItem.count}`}
-                        </Text>
-                        {edgeItem.isHiddenByBudget ? (
-                          <Text style={styles.detailHintText}>
-                            {inlineLabels.hiddenEdgeBadge}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </Pressable>
-                  ))}
-                </View>
-              ) : null}
-
-              {selectedDetail.incomingEdges.length > 0 ? (
-                <View style={styles.detailSection}>
-                  <Text style={styles.detailSectionHeading}>
-                    {t("graph.detailIncomingLabel", {
-                      count: selectedDetail.incomingMessageTotal,
-                    })}
-                  </Text>
-                  {selectedDetail.incomingEdges.map((edgeItem) => (
-                    <Pressable
-                      key={`in:${edgeItem.edgeId}`}
-                      accessibilityRole="button"
-                      onPress={() => updateFocusId(edgeItem.peerAgentId)}
-                      style={styles.detailEdgeRow}
-                      testID={`swarm-graph-detail-incoming-${edgeItem.peerAgentId}`}
-                    >
-                      <Text style={styles.detailEdgePeer} numberOfLines={1}>
-                        {edgeItem.peerDisambiguator
-                          ? `${edgeItem.peerLabel} ${edgeItem.peerDisambiguator}`
-                          : edgeItem.peerLabel}
-                      </Text>
-                      <View style={styles.detailEdgeCountPill}>
-                        <Text style={styles.detailEdgeCountText}>
-                          {edgeItem.isDetailOnlyBadge ||
-                          edgeItem.isHiddenByBudget
-                            ? t("graph.badgeOverflowSummary", {
-                                count: edgeItem.count,
-                              })
-                            : `${edgeItem.count}`}
-                        </Text>
-                        {edgeItem.isHiddenByBudget ? (
-                          <Text style={styles.detailHintText}>
-                            {inlineLabels.hiddenEdgeBadge}
-                          </Text>
-                        ) : null}
-                      </View>
-                    </Pressable>
-                  ))}
-                </View>
-              ) : null}
-            </>
-          )}
-
-          {sharedTaskPeers.length > 0 ? (
-            <View style={styles.detailSection} testID="swarm-graph-detail-shared">
-              <Text style={styles.detailSectionHeading}>
-                {t("graph.detailSharedTasksLabel", {
-                  count: new Set(sharedTaskPeers.flatMap((peer) => peer.taskIds))
-                    .size,
-                })}
-              </Text>
-              {sharedTaskPeers.map(({ member, taskIds }) => (
-                <Pressable
-                  key={`shared:${member.agentId}`}
-                  accessibilityRole="button"
-                  onPress={() => updateFocusId(member.agentId)}
-                  style={styles.detailEdgeRow}
-                  testID={`swarm-graph-detail-shared-${member.agentId}`}
-                >
-                  <View style={styles.detailSharedPeer}>
-                    <Text style={styles.detailSharedPeerName} numberOfLines={1}>
-                      {member.display.disambiguator
-                        ? `${member.display.label} ${member.display.disambiguator}`
-                        : member.display.label}
-                    </Text>
-                    <Text style={styles.detailHintText} numberOfLines={1}>
-                      {taskIds.join(" · ")}
-                    </Text>
-                  </View>
-                  <View style={styles.detailSharedPill}>
-                    <Text style={styles.detailSharedPillText}>
-                      {t("graph.coParticipationEdge", {
-                        count: taskIds.length,
-                      })}
-                    </Text>
-                  </View>
-                </Pressable>
-              ))}
-            </View>
-          ) : null}
-
-          {/* Action Buttons */}
-          <View style={styles.detailActionsRow}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{
-                disabled: !selectedDetail.member.navigable,
-              }}
-              disabled={!selectedDetail.member.navigable}
-              onPress={() => handleOpenSelectedAgent(selectedDetail.member)}
-              style={[
-                styles.actionButton,
-                selectedDetail.member.navigable
-                  ? styles.actionButtonPrimary
-                  : styles.actionButtonDisabled,
-              ]}
-              testID="swarm-graph-detail-open-session"
-            >
-              <Icon
-                name="ExternalLink"
-                size={13}
-                color={
-                  selectedDetail.member.navigable
-                    ? theme.colors.accent
-                    : theme.colors.foregroundMuted
-                }
-              />
-              <Text
-                style={[
-                  styles.actionButtonText,
-                  selectedDetail.member.navigable
-                    ? styles.actionButtonTextPrimary
-                    : null,
-                ]}
-              >
-                {t("graph.detailOpenSessionAction")}
-              </Text>
-            </Pressable>
-
-            {onFilterBoardByMember ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  onFilterBoardByMember(selectedDetail.member.agentId)
-                }
-                style={styles.actionButton}
-                testID="swarm-graph-detail-view-messages"
-              >
-                <Icon
-                  name="MessageSquare"
-                  size={13}
-                  color={theme.colors.foreground}
-                />
-                <Text style={styles.actionButtonText}>
-                  {t("graph.detailViewMessagesAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {onViewMemberInMembers &&
+        <SwarmGraphDetail
+          detail={selectedDetail}
+          sharedTaskPeers={sharedTaskPeers}
+          hasPool={derived.hasPool}
+          showsMessages={showsMessages}
+          closeLabel={inlineLabels.closeLabel}
+          collapsedLabel={inlineLabels.hiddenEdgeBadge}
+          theme={theme}
+          styles={styles}
+          onClose={handleClearFocus}
+          onFocusMember={updateFocusId}
+          onOpenAgent={handleOpenSelectedAgent}
+          onFilterBoardByMember={onFilterBoardByMember}
+          onViewMemberInMembers={
             canLocateGraphMemberInMembers(
               dashboard,
               selectedDetail.member.agentId,
-            ) ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  onViewMemberInMembers(selectedDetail.member.agentId)
-                }
-                style={styles.actionButton}
-                testID="swarm-graph-detail-view-in-members"
-              >
-                <Icon
-                  name="Users"
-                  size={13}
-                  color={theme.colors.foreground}
-                />
-                <Text style={styles.actionButtonText}>
-                  {t("graph.viewInMembers")}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {selectedDetail.member.taskId && onJumpToTask ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => onJumpToTask(selectedDetail.member.taskId!)}
-                style={styles.actionButton}
-                testID="swarm-graph-detail-locate-task"
-              >
-                <Icon name="Target" size={13} color={theme.colors.foreground} />
-                <Text style={styles.actionButtonText}>
-                  {t("graph.detailLocateTaskAction")}
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-
-          {!selectedDetail.member.navigable ? (
-            <Text
-              style={styles.detailHintText}
-              testID="swarm-graph-detail-not-navigable-hint"
-            >
-              {t("members.sessionNotNavigableHint")}
-            </Text>
-          ) : selectedDetail.member.isCrossWorkspace &&
-            selectedDetail.member.agentWorkspaceId ? (
-            <Text
-              style={styles.detailHintText}
-              testID="swarm-graph-detail-cross-workspace-hint"
-            >
-              {t("members.crossWorkspaceOpenHint", {
-                workspaceId: selectedDetail.member.agentWorkspaceId,
-              })}
-            </Text>
-          ) : null}
-        </View>
+            )
+              ? onViewMemberInMembers
+              : undefined
+          }
+          onJumpToTask={onJumpToTask}
+        />
       ) : null}
     </View>
   );
-}
+}, compareProps<SwarmGraphProps>({
+  board: compareFields(SHOWN_BOARD_FIELDS),
+  // Of the other agents, it only has to know which ones the members page lists.
+  dashboard: compareBy((dashboard) =>
+    dashboard
+      ? [
+          ...SHOWN_DASHBOARD_FIELDS.map((name) => dashboard[name]),
+          ...dashboard.otherAgents.map(({ agentId }) => agentId),
+        ]
+      : [],
+  ),
+  pool: compareFields(SHOWN_POOL_FIELDS),
+}));

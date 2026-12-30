@@ -142,18 +142,6 @@ const rules: Rule[] = [
   },
 ];
 
-// Temporary while visibility handling and its target types move into client/web.ts.
-function visibilityException(file: string, node: ts.Node, violation: string) {
-  if (file !== "settings-layout-model.ts" || !["window", "document"].includes(violation)) return false;
-  if (!(ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) ||
-      !ts.isIdentifier(node.expression) || node.expression.text !== "env") {
-    return false;
-  }
-  const fn = ts.findAncestor(node, ts.isFunctionDeclaration);
-  return fn?.name?.text === "subscribeSwarmVisibilityRefresh" ||
-    (fn?.name?.text === "createSwarmExpiryWakeupController" && violation === "document");
-}
-
 function inspect(files: Map<string, string>) {
   const options = { noLib: true, noResolve: true, jsx: ts.JsxEmit.Preserve, target: ts.ScriptTarget.Latest };
   const errors: string[] = [];
@@ -170,7 +158,7 @@ function inspect(files: Map<string, string>) {
       for (const rule of checks) {
         const violation = rule(node, checker);
         if (file === "web.ts" && violation !== "setInterval") continue;
-        if (violation && !visibilityException(source.fileName, node, violation)) {
+        if (violation) {
           const { line, character } = source.getLineAndCharacterOfPosition(node.getStart(source));
           errors.push(source.fileName + ":" + (line + 1) + ":" + (character + 1) + " " + violation);
         }
@@ -237,6 +225,7 @@ test("client rules identify the source location without scanning comments, strin
     "factory.ts:1:1 <div>", "factory.ts:2:1 <button>", "factory.ts:3:1 <input>", "factory.ts:4:1 <span>",
     "indirect.ts:1:1 window", "indirect.ts:2:1 document", "indirect.ts:2:2 as any", "indirect.ts:3:9 navigator",
     "indirect.ts:4:9 localStorage", "indirect.ts:4:27 as any", "indirect.ts:5:44 sessionStorage",
+    "settings-layout-model.ts:2:3 document", "settings-layout-model.ts:2:17 window",
     "settings-layout-model.ts:3:3 document", "settings-layout-model.ts:4:3 navigator",
     "settings-layout-model.ts:5:3 window",
   ]);
@@ -333,11 +322,12 @@ test("client rules cover direct and string-keyed calls and properties", () => {
   check("team-panel.tsx", 'agent.queue["remove"]()', "queue.remove");
   check("probe.ts", 'const props = { ["onClick"]: fn }', "onClick");
   check("probe.ts", 'const { ["document"]: doc } = globalThis', "document");
+  check("settings-layout-model.ts",
+    'function subscribeSwarmVisibilityRefresh(env = globalThis) { env["window"]; }', "window");
   assert.deepEqual(inspect(new Map([
     ["probe.ts", 'const setInterval = "tick"; host[setInterval](); settings["reload"]();'],
     ["team-panel.tsx", 'agent["queue"]["list"](); cache["clear"]();'],
     ["swarm-panel-section.tsx", 'setDetailsExpanded(true); panel["loadBoardDetail"]();'],
-    ["settings-layout-model.ts", 'function subscribeSwarmVisibilityRefresh(env = globalThis) { env["window"]; }'],
   ])), []);
 });
 
@@ -365,8 +355,11 @@ test("message board rules collect literal keys from translations and filter maps
 });
 
 test("message board translation literals resolve in both languages", () => {
-  const keys = messageBoardKeys(readFileSync(join(client, "swarm-message-board.tsx"), "utf8"));
-  assert.ok(keys.size > 0);
+  const keys = ["swarm-message-board.tsx", "swarm-message-card.tsx"].flatMap(file => {
+    const found = [...messageBoardKeys(readFileSync(join(client, file), "utf8"))];
+    assert.ok(found.length > 0, file);
+    return found;
+  });
   for (const locale of ["en", "zh-CN"]) {
     const resource = JSON.parse(readFileSync(join(client, "locales", "swarm." + locale + ".json"), "utf8"));
     for (const key of keys) {

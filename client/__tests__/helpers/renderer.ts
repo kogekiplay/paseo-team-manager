@@ -76,7 +76,14 @@ export function collectNodesByPredicate(
   return out;
 }
 
+/** A component. One in `memo` that has a comparison is an object around the component itself. */
+type NamedType = { readonly displayName?: string; readonly type?: NamedType };
+interface Instance {
+  readonly type: string | NamedType | null;
+  readonly props: Props;
+}
 interface Root {
+  readonly root: { findAll(match: (instance: Instance) => boolean): readonly Instance[] };
   update(element: React.ReactElement): void;
   unmount(): void;
   toJSON(): VNode | VNode[] | null;
@@ -258,7 +265,9 @@ export function createRenderer(globals?: Props) {
       "Icon", "Loading", "ScrollView", "TextInput", "Modal", "FlatList", "Markdown", "SettingsAction",
       "SettingsCard", "SettingsRow", "SettingsSection", "SettingsSelect", "SettingsSwitch",
     ].map(name => [name, name])),
-    Modal: Object.assign((props: Props) => React.createElement("Modal", props), { Content: "Modal.Content" }),
+    Modal: Object.assign(function Modal(props: Props) {
+      return React.createElement("Modal", props);
+    }, { Content: "Modal.Content" }),
     useToast: () => ({
       show: (message: string, options?: { variant?: string }) =>
         state.toastCalls.push({ message, variant: options?.variant }),
@@ -337,6 +346,19 @@ export function createRenderer(globals?: Props) {
   function readTree() {
     const tree = root?.toJSON();
     return hostTree(Array.isArray(tree) ? { type: "Fragment", props: {}, children: tree } : tree) as VNode;
+  }
+  /**
+   * The props of the mounted components by name, as their parents gave them last. Of several with
+   * the same name, the first on the page counts. `onComponent` only tells of those that rendered.
+   */
+  function readComponents(): ReadonlyMap<string, Props> {
+    const found = new Map<string, Props>();
+    for (const { type, props } of root?.root.findAll(() => true) ?? []) {
+      if (!type || typeof type === "string") continue;
+      const name = (type.type ?? type).displayName;
+      if (name && !found.has(name)) found.set(name, props);
+    }
+    return found;
   }
   function LayoutProbe({ check }: { check: () => void }) {
     React.useLayoutEffect(() => { check(); });
@@ -420,7 +442,7 @@ export function createRenderer(globals?: Props) {
     bindings = refs;
     return render(node.type as Component, node.props);
   }
-  return { state, react, modules, sdk, ui, load, mount, unmount, subscriptions, renders, withHooks, latest, expandTree, onNextLayout };
+  return { state, react, modules, sdk, ui, load, mount, unmount, subscriptions, renders, readComponents, withHooks, latest, expandTree, onNextLayout };
 }
 
 export function byAccessibility(tree: VChild, attributes: Props) {

@@ -2,6 +2,7 @@ import type {
   SwarmBriefDecisionInput,
   SwarmChangesInput,
   SwarmChangesOutput,
+  SwarmDashboardMember,
   SwarmDashboardMessageRoute,
   SwarmDashboardProjectionV1,
   SwarmPoolDetailOutput,
@@ -382,6 +383,32 @@ export function canConsumeSwarmDashboardRetarget(
   return true;
 }
 
+type SwarmAgentPlace = Pick<
+  SwarmDashboardMember,
+  "agentId" | "agentWorkspaceId" | "navigable"
+>;
+
+/** Where every agent is, which is all that opening a session needs from a dashboard. */
+export interface SwarmAgentDirectory {
+  readonly members: readonly SwarmAgentPlace[];
+  readonly otherAgents: readonly SwarmAgentPlace[];
+}
+
+export function readSwarmAgentDirectory({
+  members,
+  otherAgents,
+}: SwarmAgentDirectory): SwarmAgentDirectory {
+  const readPlace = ({
+    agentId,
+    agentWorkspaceId,
+    navigable,
+  }: SwarmAgentPlace) => ({ agentId, agentWorkspaceId, navigable });
+  return {
+    members: members.map(readPlace),
+    otherAgents: otherAgents.map(readPlace),
+  };
+}
+
 export interface SwarmAgentNavigationResolution {
   readonly navigable: boolean;
   readonly workspaceId: string | null;
@@ -390,7 +417,7 @@ export interface SwarmAgentNavigationResolution {
 export interface ResolveSwarmAgentNavigationInput {
   readonly agentId: string | null | undefined;
   readonly directoryRevoked?: boolean;
-  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly dashboard?: SwarmDashboardProjectionV1 | SwarmAgentDirectory | null;
   readonly fallbackOwnerNavigable?: boolean | null;
   readonly fallbackWorkspaceId?: string | null;
 }
@@ -484,7 +511,7 @@ export function resolveSwarmFileClaimOwnerNavigation(params: {
   readonly claimWorkspaceId: string | null | undefined;
   readonly currentWorkspaceId: string;
   readonly directoryRevoked?: boolean;
-  readonly dashboard?: SwarmDashboardProjectionV1 | null;
+  readonly dashboard?: SwarmDashboardProjectionV1 | SwarmAgentDirectory | null;
   readonly isLegacyServer?: boolean;
   readonly hasOpenAgent: boolean;
   readonly hasOpenWorkspace: boolean;

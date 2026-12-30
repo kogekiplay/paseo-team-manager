@@ -12,7 +12,7 @@ import {
   formatShortAgentIdTag,
   type SwarmAgentDisplayParts,
 } from "./swarm-dashboard-model.ts";
-import { buildSwarmTaskCardModel } from "./swarm-task-model.ts";
+import { buildSwarmTaskCollaboration } from "./swarm-task-model.ts";
 
 /**
  * Pure, deterministic Board message indexing, search, filtering, reference
@@ -73,6 +73,24 @@ export type BoardMessageScopeFilter =
 export type BoardAgentDisplayMap = ReadonlyMap<
   string,
   SwarmAgentDisplayParts | string
+>;
+
+/** What the Board reads of a task. A change in any other field leaves it as it is. */
+export const BOARD_TASK_FIELDS = [
+  "taskId",
+  "claimMode",
+  "claimCount",
+  "participants",
+  "participantCount",
+  "submittedCount",
+  "maxParticipants",
+  "settlement",
+  "quorum",
+] as const satisfies readonly (keyof WorkspaceSwarmTaskSummary)[];
+
+export type BoardTask = Pick<
+  WorkspaceSwarmTaskSummary,
+  (typeof BOARD_TASK_FIELDS)[number]
 >;
 
 export interface BoardParticipantDisplay {
@@ -729,7 +747,7 @@ function inferLegacyAudience(
 export function buildBoardMessageIndex(
   messages: readonly WorkspaceSwarmMessageSummary[],
   messageRoutes?: readonly SwarmDashboardMessageRoute[] | null,
-  tasks?: readonly WorkspaceSwarmTaskSummary[] | null,
+  tasks?: readonly BoardTask[] | null,
   agentDisplayMap?: BoardAgentDisplayMap | null,
   rootCommanderId?: string | null,
 ): BoardMessageIndex {
@@ -1712,7 +1730,7 @@ function compareText(a: string, b: string): number {
  * as options for the participant filter. Sorted by role, then agent ID.
  */
 export function listBoardCollaborators(
-  tasks: readonly WorkspaceSwarmTaskSummary[] | null | undefined,
+  tasks: readonly BoardTask[] | null | undefined,
   agentDisplayMap?: BoardAgentDisplayMap | null,
 ): readonly BoardCollaborator[] {
   const members = new Map<string, { roleId: string; taskIds: Set<string> }>();
@@ -1762,10 +1780,10 @@ export function buildBoardFileOccupancy(
 
 /** Counts the files a task holds separately from the seats taken in it. */
 export function buildBoardTaskCounts(
-  task: WorkspaceSwarmTaskSummary,
+  task: BoardTask,
   fileClaims?: readonly WorkspaceSwarmFileClaimSummary[] | null,
 ): BoardTaskCounts {
-  const { collaboration } = buildSwarmTaskCardModel(task);
+  const collaboration = buildSwarmTaskCollaboration(task);
   return {
     claimCount:
       task.claimCount ??

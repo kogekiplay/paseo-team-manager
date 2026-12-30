@@ -36,6 +36,8 @@ import {
   shouldSubscribeSwarmUpdates,
   SWARM_PANEL_SUBTABS,
 } from "../settings-layout-model.ts";
+import * as stableDataModule from "../stable-data.ts";
+import * as stableHooksModule from "../stable-hooks.ts";
 import * as swarmModeModule from "../../shared/swarm-mode.ts";
 import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import * as swarmBoardModelModule from "../swarm-board-model.ts";
@@ -4047,7 +4049,18 @@ function readWording(
   });
 }
 
+/** The component inside a `memo`, or the value itself. */
+function readComponent(value: unknown): unknown {
+  return typeof value === "object" && value && "compare" in value && "type" in value ? value.type : value;
+}
+
 function viewElement(type: unknown, props: Record<string, unknown> | null, ...children: unknown[]): ViewNode {
+  const component = readComponent(type);
+  if (component !== type) {
+    // A memoized row renders in place, so that the tree of a view holds all that it shows.
+    const row = (component as (props: unknown) => ViewNode)(props ?? {});
+    return { ...row, props: { ...row.props, key: props?.key } };
+  }
   return { type, props: props ?? {}, children: children.flat(Number.POSITIVE_INFINITY) };
 }
 
@@ -4088,6 +4101,8 @@ function loadView<Module>(
       getWorktreeBadgePalette: getPalette,
     },
     "./settings-layout-model.ts": settingsLayoutModelModule,
+    "./stable-data.ts": stableDataModule,
+    "./stable-hooks.ts": stableHooksModule,
     "./swarm-board-model.ts": swarmBoardModelModule,
     "./swarm-dashboard-model.ts": swarmDashboardModelModule,
     "./swarm-task-links.tsx": {
@@ -4111,8 +4126,9 @@ function loadView<Module>(
   if (!overrides.react) {
     // Static views intentionally inspect only the first render, before effects run.
     for (const [name, value] of Object.entries(exported)) {
-      if (typeof value === "function" && /^[A-Z]/.test(name)) {
-        exported[name] = (props: unknown) => renderer.withHooks(name, () => value(props));
+      const component = readComponent(value);
+      if (typeof component === "function" && /^[A-Z]/.test(name)) {
+        exported[name] = (props: unknown) => renderer.withHooks(name, () => component(props));
       }
     }
   }

@@ -1161,7 +1161,7 @@ describe("SwarmActivityController (v0.18.0 Wave 2B + Fix Wave 4B)", () => {
 
 const {
   state: dashHarness, load, expandTree: expandDashTree,
-  unmount: unmountDashboard, onNextLayout,
+  readComponents: readDashComponents, unmount: unmountDashboard, onNextLayout,
 } = createRenderer();
 const collaborationModule = load<{ SwarmCollaborationView: (props: Record<string, unknown>) => DashVNode }>(
   "swarm-collaboration.tsx",
@@ -2743,20 +2743,14 @@ async function openPoolDashboard({
   };
 
   let tree: DashVChild = null;
-  /** The props of the first component of each name in the last render. */
-  const components = new Map<string, Record<string, unknown>>();
   const render = async (): Promise<void> => {
     for (let pass = 0; pass < 4; pass += 1) {
-      components.clear();
       tree = expandDashTree(
         createDashVNode(dashboardModule.SwarmDashboardPanel, props),
         "pool-dash",
         {
           onScrollViewRef: (ref) => {
             ref.current = scrollView;
-          },
-          onComponent: (name, componentProps) => {
-            if (!components.has(name)) components.set(name, componentProps);
           },
         },
       );
@@ -2782,7 +2776,10 @@ async function openPoolDashboard({
     sent,
     openedAgents,
     scrolls,
-    components,
+    /** The props of the first component of each name on the page. */
+    get components() {
+      return readDashComponents();
+    },
     render,
     get,
     has: (testID: string) => findNodeByTestId(tree, testID) !== null,
@@ -4284,6 +4281,24 @@ describe("dashboard navigation and live updates", () => {
     for (const node of containers) layout(node, 100);
     clock.advance(100);
     assert.deepEqual(scrolls, []);
+  });
+
+  it("retries a jump to a task once, and leaves no timer behind when it closes", async () => {
+    for (const [params, button] of [
+      [{ taskId: "task" }],
+      [{ tab: "members", viewVersion: 2 }, "swarm-member-task-worker-task"],
+    ] as const) {
+      const { mount, scrolls, clock } = dashboardScenario();
+      const { view, tap } = mount(params);
+      await flushDashMicrotasks();
+      if (button) await tap(button);
+      assert.ok(clock.delays.includes(90));
+      // The retry finds that the page has not reported a layout yet either.
+      clock.advance(90);
+      assert.deepEqual(scrolls, []);
+      view.unmount();
+      assert.equal(clock.size, 0);
+    }
   });
 
   it("waits for fresh board layout on every task message jump", async () => {
