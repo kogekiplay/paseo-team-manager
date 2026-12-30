@@ -395,7 +395,7 @@ function serializeStableJson(value: unknown): string {
     .join(",")}}`;
 }
 
-export function buildPanelAgentGroupKey(agent: {
+interface PanelAgentKeySource {
   readonly id: string;
   readonly status: string;
   readonly workspaceId: string;
@@ -409,7 +409,39 @@ export function buildPanelAgentGroupKey(agent: {
   readonly parentAgentId?: string | null;
   readonly labels?: Readonly<Record<string, string>> | null;
   readonly metadata?: Readonly<Record<string, unknown>> | null;
-}): string {
+}
+
+export function buildPanelAgentGroupKey(agent: PanelAgentKeySource): string {
+  return joinPanelAgentKey(agent, {
+    status: agent.status,
+    modeId: agent.currentModeId ?? agent.modeId ?? "",
+    title: agent.title ?? "",
+  });
+}
+
+/**
+ * Changes only when the host has to look at the team again: a session came, went or moved,
+ * changed its role or its model. The panel can show any other change by itself.
+ */
+export function buildPanelAgentStructureKey(agent: PanelAgentKeySource): string {
+  const { status } = agent;
+  return joinPanelAgentKey(agent, {
+    // A closed session can leave the team, and a new one is only complete once it runs.
+    status: status === "closed" || status === "initializing" ? status : "",
+    modeId: "",
+    // The settings for a commander's title depend on that title.
+    title: resolveSessionIdentity(agent).isCommander ? (agent.title ?? "") : "",
+  });
+}
+
+function joinPanelAgentKey(
+  agent: PanelAgentKeySource,
+  shown: {
+    readonly status: string;
+    readonly modeId: string;
+    readonly title: string;
+  },
+): string {
   const identity = resolveSessionIdentity(agent);
   const meta = agent.metadata ?? {};
   const managedTitle = meta[METADATA_KEYS.managedTitle] ?? null;
@@ -420,11 +452,11 @@ export function buildPanelAgentGroupKey(agent: {
   const presetId = presetFromMeta || presetFromLabel;
   return [
     agent.id,
-    agent.status,
+    shown.status,
     agent.workspaceId,
     agent.provider ?? "",
     agent.model ?? "",
-    agent.currentModeId ?? agent.modeId ?? "",
+    shown.modeId,
     agent.thinkingOptionId ?? "",
     identity.parentAgentId ?? "",
     identity.parentServerId ?? "",
@@ -437,7 +469,7 @@ export function buildPanelAgentGroupKey(agent: {
     identity.protectedFromParentArchive ? "1" : "0",
     String(meta[METADATA_KEYS.teamEnabled] ?? ""),
     overrides ? serializeStableJson(overrides) : "",
-    agent.title ?? "",
+    shown.title,
     managedTitle ? serializeStableJson(managedTitle) : "",
   ].join("|");
 }
@@ -1505,6 +1537,93 @@ export function createScopedPanelLoader<TState>(
         hasPendingRefresh: pendingRefresh !== null,
         state: currentState,
       };
+    },
+  };
+}
+
+/** How long a change that only the host knows about can stay unseen. */
+export const PANEL_WHOLE_READ_DELAY_MS = 120_000;
+
+/** What is left to ask the host for while the team itself stays the same. */
+export type PanelStatePart = "board" | "queues";
+
+export interface PanelStateReaderOptions<TState> {
+  /** Whether the panel can work out by itself everything but the parts. */
+  readonly canReadParts: () => boolean;
+  /** Returns null when it takes the whole state to tell what changed. */
+  readonly readParts: (
+    parts: ReadonlySet<PanelStatePart>,
+  ) => Promise<TState | null>;
+  readonly onWholeReadDue: () => void;
+}
+
+export interface PanelStateReader<TState> {
+  /** Adds to what the next `read` asks for. */
+  require(needed: "whole" | readonly PanelStatePart[]): void;
+  /** Reads what is due. `createScopedPanelLoader` runs one read at a time. */
+  read(readWhole: () => Promise<TState>): Promise<TState>;
+  dispose(): void;
+}
+
+/**
+ * Keeps the panel current with as little as possible. The app knows its sessions, so mostly
+ * only the board and the waiting messages are left to ask for. The whole workspace state,
+ * for which the host goes through every session and catalog, is for all the rest.
+ */
+export function createPanelStateReader<TState>({
+  canReadParts,
+  readParts,
+  onWholeReadDue,
+}: PanelStateReaderOptions<TState>): PanelStateReader<TState> {
+  const dueParts = new Set<PanelStatePart>();
+  let isWholeDue = true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposeCount = 0;
+
+  const clearTimer = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+
+  return {
+    require(needed) {
+      if (needed === "whole") {
+        isWholeDue = true;
+        return;
+      }
+      for (const part of needed) dueParts.add(part);
+    },
+    async read(readWhole) {
+      const parts = new Set(dueParts);
+      dueParts.clear();
+      const startedAt = disposeCount;
+      if (!isWholeDue && canReadParts()) {
+        const state = await readParts(parts);
+        if (state) {
+          // Some changes reach nobody, such as a new session option or model catalog.
+          if (startedAt === disposeCount) {
+            timer ??= setTimeout(() => {
+              timer = null;
+              onWholeReadDue();
+            }, PANEL_WHOLE_READ_DELAY_MS);
+          }
+          return state;
+        }
+      }
+      // Cleared first, so that a request during this read leads to another one.
+      isWholeDue = false;
+      try {
+        const state = await readWhole();
+        clearTimer();
+        return state;
+      } catch (error) {
+        isWholeDue = true;
+        throw error;
+      }
+    },
+    dispose() {
+      disposeCount += 1;
+      clearTimer();
     },
   };
 }

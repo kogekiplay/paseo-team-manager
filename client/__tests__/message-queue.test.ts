@@ -1619,8 +1619,11 @@ it("refreshes tracked worktree children and keeps equal roles under distinct com
   respond(() => ({ agents: [root, other, ...children, { ...worker, title }] }));
   const external = { ...worker, workspaceId: "linked", id: worker.agentId, metadata: {}, labels: {} };
   Object.assign(renderer.sdk, {
-    useAgents: (query: { where?: (row: typeof external) => boolean; groupBy?: unknown }) =>
-      query?.groupBy && query.where?.(external) ? [{ key: title }] : [],
+    useAgents: (query: {
+      where?: (row: typeof external) => boolean;
+      groupBy?: (row: typeof external) => string;
+    }) => query?.groupBy && query.where?.(external)
+      ? [{ key: query.groupBy({ ...external, title }), items: [external] }] : [],
   });
   const view = renderer.mount(panel().TeamWorkspacePanel, props);
   t.after(view.unmount);

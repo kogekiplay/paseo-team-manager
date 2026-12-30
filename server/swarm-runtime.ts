@@ -7915,6 +7915,11 @@ export class SwarmRuntimeService {
     return this.store.getState(serverId, rootCommanderId);
   }
 
+  /** The same set as in `getWorkspaceBoardSnapshot`, without a new scan. */
+  getPendingWakeupAgentIds(serverId: string, rootCommanderId: string): ReadonlySet<string> | undefined {
+    return this.views.get(rootKey(serverId, rootCommanderId))?.pendingWakeupAgentIds;
+  }
+
   async pruneExpired(nowMs = this.now(), limit?: number) {
     const removed = await this.store.pruneExpiredSnapshots(nowMs, limit, async ({ serverId, rootCommanderId }, remove) => {
       const coordinator = this.coordinators.get(serverId);

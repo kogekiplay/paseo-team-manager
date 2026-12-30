@@ -1573,6 +1573,8 @@ export interface SwarmLiveUpdatesBridgeProps {
   readonly workspaceId: Str;
   readonly rootCommanderId?: NullableStr;
   readonly onEvent: (event: SwarmUpdatesEvent) => void;
+  /** Called with false until the host accepts the subscription, and after it ends. */
+  readonly onLiveChange?: (isLive: Bool) => void;
 }
 
 /**
@@ -1583,6 +1585,7 @@ export function SwarmLiveUpdatesBridge({
   workspaceId,
   rootCommanderId,
   onEvent,
+  onLiveChange,
 }: SwarmLiveUpdatesBridgeProps) {
   const normalizedRoot = rootCommanderId?.trim() || undefined;
   const subscriptionInput = useMemo(
@@ -1592,7 +1595,16 @@ export function SwarmLiveUpdatesBridge({
     }),
     [workspaceId, normalizedRoot],
   );
-  useSubscription(swarmUpdatesSubscription, subscriptionInput, onEvent);
+  const subscription = useSubscription(
+    swarmUpdatesSubscription,
+    subscriptionInput,
+    onEvent,
+  );
+  const isLive = subscription?.status === "live";
+  useEffect(() => {
+    onLiveChange?.(isLive);
+    return () => onLiveChange?.(false);
+  }, [isLive, onLiveChange]);
   return null;
 }
 

@@ -793,6 +793,24 @@ export const workspaceTeamStateOutputSchema = z.object({
     availableSlots: z.number().int().nonnegative().optional(),
   })),
   agents: z.array(WorkspaceTeamAgentSchema),
+  // Set by hosts that have `team.member_queues`. The panel then keeps its sessions, slots and
+  // board current by itself, and reads this whole state again only when the team changes.
+  liveRefresh: z.object({
+    totalCap: z.number().int().positive().nullable(),
+    undispatchableMemberIds: z.array(z.string()),
+  }).optional(),
+});
+export const memberQueuesInputSchema = z.strictObject({
+  workspaceId: z.string().min(1),
+  commanderId: z.string().min(1),
+});
+export const memberQueuesOutputSchema = z.object({
+  // False once this session no longer leads a team in the workspace.
+  ok: z.boolean(),
+  members: z.array(WorkspaceTeamAgentSchema.pick({ agentId: true, updatedAt: true, messageQueue: true })),
+  // Everyone in the run who is about to wake up, helpers included. Older hosts leave it out,
+  // and so does a host that has not read the run yet.
+  pendingWakeupAgentIds: z.array(z.string()).optional(),
 });
 export const swarmUpdatesInputSchema = z.strictObject({
   workspaceId: z.string().trim().min(1),
@@ -1117,6 +1135,9 @@ export const setSessionTeamModeRpc = defineRpc({
 export const getWorkspaceTeamStateRpc = defineRpc({
   name: "team.workspace_state", input: workspaceTeamStateInputSchema, output: workspaceTeamStateOutputSchema,
 });
+export const getMemberQueuesRpc = defineRpc({
+  name: "team.member_queues", input: memberQueuesInputSchema, output: memberQueuesOutputSchema,
+});
 export const swarmUpdatesSubscription = defineSubscription({
   name: "team.swarm_updates", input: swarmUpdatesInputSchema, event: swarmUpdatesEventSchema,
 });
@@ -1217,6 +1238,8 @@ export type SetSessionTeamModeInput = z.infer<typeof setSessionTeamModeInputSche
 export type SetSessionTeamModeOutput = z.infer<typeof setSessionTeamModeOutputSchema>;
 export type WorkspaceTeamStateInput = z.infer<typeof workspaceTeamStateInputSchema>;
 export type WorkspaceTeamStateOutput = z.infer<typeof workspaceTeamStateOutputSchema>;
+export type MemberQueuesInput = z.infer<typeof memberQueuesInputSchema>;
+export type MemberQueuesOutput = z.infer<typeof memberQueuesOutputSchema>;
 export type WorkspaceSwarmTaskSummary = z.infer<typeof WorkspaceSwarmTaskSummarySchema>;
 export type WorkspaceSwarmMessageSummary = z.infer<typeof WorkspaceSwarmMessageSummarySchema>;
 export type WorkspaceSwarmContractSummary = z.infer<typeof WorkspaceSwarmContractSummarySchema>;

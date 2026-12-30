@@ -1,5 +1,6 @@
 import type {
   SwarmBriefDecisionInput,
+  SwarmChangesInput,
   SwarmChangesOutput,
   SwarmDashboardMessageRoute,
   SwarmDashboardProjectionV1,
@@ -13,10 +14,12 @@ import type {
   WorkspaceSwarmTaskSummary,
 } from "../shared/contracts.ts";
 import type { SwarmBriefSummary } from "../shared/swarm-brief.ts";
-import type {
-  SwarmDeliveryStatus,
-  SwarmEvent,
-  SwarmWakeReason,
+import {
+  MAX_SWARM_EVENT_PAGE,
+  type SwarmDeliveryStatus,
+  type SwarmEvent,
+  type SwarmEventKind,
+  type SwarmWakeReason,
 } from "../shared/swarm-events.ts";
 import type {
   SwarmDashboardPresenceRegistry,
@@ -1839,6 +1842,68 @@ export function applySwarmChangesToBoard(
       : {}),
   } as WorkspaceSwarmBoardSummary;
   return mergeSwarmPoolIntoBoard(nextBoard, delta);
+}
+
+/** Events that also change the session rows, which only the whole workspace state has. */
+const SESSION_ROW_EVENT_KINDS: ReadonlySet<SwarmEventKind> = new Set([
+  "brief",
+  "reserved",
+  "bound",
+  "reassigned",
+  "review_rejected",
+  "binding_reverted",
+  "reservation_released",
+  "run_status_changed",
+]);
+const MAX_BOARD_CHANGE_PAGES = 3;
+
+export interface SwarmBoardChanges {
+  readonly board: WorkspaceSwarmBoardSummary;
+  /** Whether a member was sent a message, which can now wait for that member. */
+  readonly hasWakes: boolean;
+}
+
+/**
+ * Brings the board of a workspace state up to date with `team.swarm_changes`. Returns null
+ * when it takes the whole state to tell what changed, and also when a request fails.
+ */
+export async function readSwarmBoardChanges(
+  board: WorkspaceSwarmBoardSummary,
+  scope: Pick<
+    SwarmChangesInput,
+    "workspaceId" | "rootCommanderId" | "poolProjectionVersion"
+  >,
+  fetchChanges: (input: SwarmChangesInput) => Promise<SwarmChangesOutput>,
+): Promise<SwarmBoardChanges | null> {
+  const { runId, generation } = board;
+  let next = board;
+  let hasWakes = false;
+  for (let page = 0; page < MAX_BOARD_CHANGE_PAGES; page += 1) {
+    const changes = await fetchChanges({
+      ...scope,
+      runId,
+      generation,
+      afterSeq: next.eventSeq ?? 0,
+      limit: MAX_SWARM_EVENT_PAGE,
+    }).catch(() => null);
+    if (
+      !changes?.ok ||
+      changes.needsResync ||
+      changes.runId !== runId ||
+      changes.generation !== generation ||
+      changes.events.some(({ kind }) => SESSION_ROW_EVENT_KINDS.has(kind))
+    ) {
+      return null;
+    }
+    if (changes.events.some(({ kind }) => kind === "peer_wake")) {
+      // Without a worker pool, the rows also show who is about to wake up.
+      if (!changes.workerSummaries) return null;
+      hasWakes = true;
+    }
+    next = applySwarmChangesToBoard(next, changes) ?? next;
+    if (!changes.hasMore) return { board: next, hasWakes };
+  }
+  return null;
 }
 
 function deriveRunStatusFromDelta(

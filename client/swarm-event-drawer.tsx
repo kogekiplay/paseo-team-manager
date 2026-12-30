@@ -18,7 +18,10 @@ import type {
   SwarmEvent,
   SwarmEventKind,
 } from "../shared/swarm-events.ts";
-import type { SwarmActivityFilter } from "./swarm-activity-store.ts";
+import type {
+  SwarmActivityFilter,
+  SwarmSyncProblem,
+} from "./swarm-activity-store.ts";
 import {
   buildBoardActivityNotes,
   type BoardActivityNote,
@@ -162,8 +165,11 @@ export interface SwarmEventFeedProps {
   readonly filter: SwarmActivityFilter;
   readonly evictedThroughSeq: number;
   readonly needsResync: boolean;
+  /** Why the events are out of date. The page around an embedded feed says it instead. */
+  readonly syncProblem?: SwarmSyncProblem | null;
   readonly hasMoreOlder: boolean;
   readonly loadingOlder: boolean;
+  readonly olderFailed?: boolean;
   readonly agentLabelById?: ReadonlyMap<string, string>;
   readonly agentDisplayPartsById?: ReadonlyMap<string, SwarmAgentDisplayParts>;
   readonly theme: PluginTheme;
@@ -183,8 +189,10 @@ export function SwarmEventFeed({
   filter,
   evictedThroughSeq,
   needsResync,
+  syncProblem,
   hasMoreOlder,
   loadingOlder,
+  olderFailed = false,
   agentLabelById,
   agentDisplayPartsById,
   theme,
@@ -412,6 +420,11 @@ export function SwarmEventFeed({
         footerWrap: {
           paddingTop: 6,
           alignItems: "center",
+          gap: 6,
+        },
+        footerError: {
+          color: theme.colors.statusDanger,
+          fontSize: 11.5,
         },
       }),
     [theme, embedded],
@@ -722,6 +735,11 @@ export function SwarmEventFeed({
 
   const footer = hasMoreOlder ? (
     <View style={styles.footerWrap}>
+      {olderFailed ? (
+        <Text accessibilityRole="alert" style={styles.footerError}>
+          {t("events.loadOlderFailed")}
+        </Text>
+      ) : null}
       <Pressable
         accessibilityRole="button"
         disabled={loadingOlder}
@@ -732,7 +750,9 @@ export function SwarmEventFeed({
         <Text style={styles.btnText}>
           {loadingOlder
             ? t("events.loadingOlderAction")
-            : t("events.loadOlderAction")}
+            : olderFailed
+              ? t("dashboard.retryAction")
+              : t("events.loadOlderAction")}
         </Text>
       </Pressable>
     </View>
@@ -810,16 +830,24 @@ export function SwarmEventFeed({
         })}
       </ScrollView>
 
-      {needsResync ? (
+      {(syncProblem ? !embedded : needsResync) ? (
         <View style={styles.noticeError}>
-          <Text style={styles.noticeText}>{t("events.needsResyncNotice")}</Text>
+          <Text style={styles.noticeText}>
+            {syncProblem
+              ? t(`dashboard.syncProblem.${syncProblem}`)
+              : t("events.needsResyncNotice")}
+          </Text>
           <Pressable
             accessibilityRole="button"
             onPress={onResync}
             style={styles.btn}
           >
             <Icon name="RefreshCw" size={11} color={theme.colors.foreground} />
-            <Text style={styles.btnText}>{t("events.resyncNowAction")}</Text>
+            <Text style={styles.btnText}>
+              {syncProblem
+                ? t("dashboard.retryAction")
+                : t("events.resyncNowAction")}
+            </Text>
           </Pressable>
         </View>
       ) : null}

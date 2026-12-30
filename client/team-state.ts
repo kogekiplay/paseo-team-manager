@@ -7,6 +7,7 @@ import {
 } from "../shared/catalog-defaults.ts";
 import type {
   ArchiveStaleSubagentsOutput,
+  MemberQueuesOutput,
   ProviderCatalogControl,
   ProviderCatalogEntry,
   ProviderCatalogModel,
@@ -32,6 +33,17 @@ import {
   type TeamSettingsValues,
   type WorkspaceOverride,
 } from "../shared/settings.ts";
+import type { SwarmAuthoritativeCapacity } from "../shared/swarm-capacity.ts";
+import {
+  computeSwarmCapacitySummary,
+  isCommanderSwarmPoolChild,
+  type SwarmCapacitySummary,
+} from "../shared/swarm-mode.ts";
+import {
+  detectSensitiveSwarmSecret,
+  sanitizeSwarmReadableMessage,
+  sanitizeSwarmText,
+} from "../shared/swarm-plan.ts";
 
 type Str = string;
 type Bool = boolean;
@@ -2433,4 +2445,225 @@ export function hasEligibleBusyQueueMembers(
   return state.agents.some((agent) =>
     isDirectTeamMemberOfCommander(agent, resolvedCommanderId),
   );
+}
+
+/** What the app itself knows about a session at any moment. */
+export interface LivePanelAgent {
+  readonly status: Str;
+  readonly title: Str | null;
+  readonly modeId: Str | null;
+  readonly updatedAt: Str;
+}
+
+/** `useAgents` hands out live values only through its group keys. */
+export function buildLivePanelAgentKey(agent: {
+  readonly id: Str;
+  readonly status: Str;
+  readonly title?: Str | null;
+  readonly currentModeId?: Str | null;
+  readonly updatedAt: Str;
+}): Str {
+  return JSON.stringify([
+    agent.id,
+    agent.status,
+    agent.title ?? null,
+    agent.currentModeId ?? null,
+    // The time of a busy session moves with every message. The end of its minute also
+    // sorts it among the latest ones, and changes far less often.
+    isBusyAgentStatus(agent.status)
+      ? `${agent.updatedAt.slice(0, 16)}:59.999Z`
+      : agent.updatedAt,
+  ]);
+}
+
+export function readLivePanelAgents(
+  keys: readonly Str[],
+): ReadonlyMap<Str, LivePanelAgent> {
+  return new Map(
+    keys.map((key) => {
+      const [id, status, title, modeId, updatedAt] = JSON.parse(key) as [
+        Str,
+        Str,
+        Str | null,
+        Str | null,
+        Str,
+      ];
+      return [id, { status, title, modeId, updatedAt }] as const;
+    }),
+  );
+}
+
+/** Whether the app knows every open session of a state from a host that supports this. */
+export function canRefreshPanelLive(
+  state: WorkspaceTeamStateOutput | null,
+  liveAgents: ReadonlyMap<Str, LivePanelAgent>,
+): Bool {
+  return Boolean(
+    state?.liveRefresh &&
+      state.agents.every(
+        ({ agentId, background, status }) =>
+          background || status === "closed" || liveAgents.has(agentId),
+      ),
+  );
+}
+
+/** The same check as `safeSessionTitle` on the server. */
+function isSafeSwarmTitle(title: Str | null): Bool {
+  if (title === null) return false;
+  const line = sanitizeSwarmReadableMessage(title, title.length)
+    .replace(/\s+/gu, " ")
+    .trim();
+  return (
+    line !== "" &&
+    line !== "[REDACTED]" &&
+    !detectSensitiveSwarmSecret(line) &&
+    sanitizeSwarmText(line, 160).trimEnd() !== ""
+  );
+}
+
+/**
+ * The workspace state as the host would report it now, from what the app knows about its
+ * sessions and from the board in `state`. Follows `handleWorkspaceTeamState` on the server.
+ */
+export function composeLivePanelState(
+  state: WorkspaceTeamStateOutput,
+  liveAgents: ReadonlyMap<Str, LivePanelAgent>,
+  agentId?: Str | null,
+): WorkspaceTeamStateOutput {
+  const { liveRefresh, swarmBoard } = state;
+  if (!liveRefresh) return state;
+  const tasksById = new Map(
+    swarmBoard?.tasks.map((task) => [task.taskId, task]),
+  );
+  let hasStatusChanged = false;
+  const agents = state.agents.map((row) => {
+    const next = { ...row };
+    const live = liveAgents.get(row.agentId);
+    if (live) {
+      hasStatusChanged ||= live.status !== row.status;
+      next.status = live.status;
+      next.title =
+        swarmBoard && !isSafeSwarmTitle(live.title) ? null : live.title;
+      next.modeId = live.modeId;
+      // A read of the waiting messages also brings the exact time of a busy member.
+      if (!isBusyAgentStatus(live.status) || row.messageQueue === undefined) {
+        next.updatedAt = live.updatedAt;
+      }
+    }
+    const task =
+      row.swarmRunId && row.swarmRunId === swarmBoard?.runId
+        ? tasksById.get(row.swarmTaskId ?? "")
+        : undefined;
+    if (task) {
+      next.swarmWaitingOn = task.waitingOn;
+      next.swarmWorktreeBranch = task.branchName;
+    }
+    if (!isBusyAgentStatus(next.status)) delete next.messageQueue;
+    return next;
+  });
+  const next = { ...state, agents };
+  // The board has the latest count, also of who is about to wake up. Without a board, the
+  // slots that the host counted stay right until a session starts or stops.
+  return swarmBoard || hasStatusChanged
+    ? { ...next, ...countPanelSlots(next, agentId) }
+    : next;
+}
+
+/** Counts the slots again. Nothing to add for a session that does not lead a team. */
+function countPanelSlots(
+  { agents, liveRefresh, resolvedMembers, ...state }: WorkspaceTeamStateOutput,
+  agentId?: Str | null,
+): Partial<
+  Pick<WorkspaceTeamStateOutput, "swarmCapacity" | "resolvedMembers">
+> {
+  const commanderId = agentId?.trim() || state.activeCommanderId;
+  const authoritative = state.swarmBoard?.authoritativeCapacity;
+  const isCounted =
+    authoritative ||
+    state.swarmCapacity?.capacityKnown ||
+    resolvedMembers.some((member) => member.runningCount !== undefined);
+  if (!liveRefresh || !commanderId || !isCounted) return {};
+
+  const { totalCap, undispatchableMemberIds } = liveRefresh;
+  const children = agents.filter(
+    (agent) =>
+      agent.parentAgentId === commanderId && isCommanderSwarmPoolChild(agent),
+  );
+  const busyCount = children.filter(({ status }) =>
+    isBusyAgentStatus(status),
+  ).length;
+  const cap = totalCap ?? Infinity;
+  const freeSlots = Math.max(0, cap - busyCount);
+  const countsByRole = computeRoleSlotCounts(agents, commanderId);
+  return {
+    swarmCapacity: authoritative
+      ? summarizeAuthoritativeCapacity(authoritative)
+      : computeSwarmCapacitySummary(children, totalCap),
+    resolvedMembers: resolvedMembers.map((member) => {
+      const roleKey = member.roleId.toLowerCase();
+      const role = authoritative?.byRole[roleKey];
+      const counts = countsByRole[roleKey];
+      const runningCount = role?.running ?? counts?.runningCount ?? 0;
+      const roleSlots = Math.max(
+        0,
+        Math.min(member.maxConcurrency, cap) - runningCount,
+      );
+      return {
+        ...member,
+        runningCount,
+        idleCount: counts?.idleCount ?? 0,
+        availableSlots: undispatchableMemberIds.includes(member.memberId)
+          ? 0
+          : (role?.available ?? Math.min(roleSlots, freeSlots)),
+      };
+    }),
+  };
+}
+
+function summarizeAuthoritativeCapacity(
+  capacity: SwarmAuthoritativeCapacity,
+): SwarmCapacitySummary | undefined {
+  if (!capacity.totalCap) return undefined;
+  return {
+    totalCap: capacity.totalCap,
+    totalRunning: capacity.totalRunning,
+    totalIdle: capacity.totalStandby,
+    totalAvailableSlots: capacity.totalAvailableSlots,
+    capacityKnown: capacity.capacityKnown,
+    reservedCount: capacity.totalReserved,
+    pendingWakeupCount: capacity.totalPendingWakeup,
+    authoritative: true,
+  };
+}
+
+/**
+ * Takes over from `team.member_queues` the waiting messages of a commander's members, and
+ * who in the run is about to wake up.
+ */
+export function applyMemberQueues(
+  state: WorkspaceTeamStateOutput,
+  commanderId: Str,
+  { members, pendingWakeupAgentIds }: MemberQueuesOutput,
+): WorkspaceTeamStateOutput {
+  const membersById = new Map(members.map((member) => [member.agentId, member]));
+  return {
+    ...state,
+    agents: state.agents.map((previous) => {
+      const row = { ...previous };
+      // The host only says this of a session with a ticket of the run.
+      if (pendingWakeupAgentIds && row.swarmPendingWakeup !== undefined) {
+        row.swarmPendingWakeup = pendingWakeupAgentIds.includes(row.agentId);
+      }
+      if (row.parentAgentId !== commanderId) return row;
+      delete row.messageQueue;
+      const member = membersById.get(row.agentId);
+      if (!member) return row;
+      const { updatedAt, messageQueue } = member;
+      return {
+        ...row,
+        updatedAt,
+        ...(messageQueue !== undefined && { messageQueue }),
+      };
+    }),
+  };
 }

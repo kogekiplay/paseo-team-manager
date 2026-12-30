@@ -21,7 +21,7 @@ import {
   ProviderCatalogEntrySchema, ProviderCatalogControlSchema, reloadIdleSessionsRpc, archiveStaleSubagentsRpc,
   setSessionTitleManagementRpc, type SessionTitleManagementSummary, type SetSessionTitleManagementInput, type SetSessionTitleManagementOutput,
   type ProviderCatalogInput, type ProviderCatalogOutput, type ProviderControlsInput, type ProviderControlsOutput,
-  type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput,
+  type WorkspaceTeamStateInput, type WorkspaceTeamStateOutput, getMemberQueuesRpc, type MemberQueuesInput, type MemberQueuesOutput,
   WorkspaceSwarmAgentTitleSchema, type WorkspaceSwarmAgentTitle, type WorkspaceSwarmBoardSummary, getSwarmRuntimeStatusRpc,
   swarmRuntimeStatusSubscription,
   SWARM_DASHBOARD_PROJECTION_VERSION, SWARM_POOL_PROJECTION_VERSION, SwarmPoolProjectionVersionSchema, swarmDirectoryUpdatesSubscription,
@@ -53,7 +53,7 @@ import type { RosterHistory } from "./roster-history.ts";
 import type { createSettingsCache } from "./settings-cache.ts";
 import {
   clearCommanderSessionOverrides, createRoleCapacityLookup, handleReloadIdleSessions, isActiveCommander, projectSwarmCapacity,
-  listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
+  listCommanderActiveChildren, listCommanderPanelSnapshots, listWorkspaceAgents, planWorkspaceAgentSync,
   handleArchiveStaleSubagents, markConfiguration, queueCommanderWrite, readToolCatalog, reloadGeneration, resolveAgentLiveRosterSnapshot,
   toWorkspaceTeamAgent, type CatalogCache,
 } from "./tools.ts";
@@ -564,6 +564,10 @@ export async function handleWorkspaceTeamState(
     swarmEnforceDispatch: swarmMode.configured.enforceSwarmDispatch !== false,
     ...(swarmBoard ? { swarmBoard } : {}),
     ...(swarmCapacity ? { swarmCapacity } : {}),
+    liveRefresh: {
+      totalCap,
+      undispatchableMemberIds: targetPlan.resolved.filter(item => !dispatchable.includes(item)).map(({ configured }) => configured.id),
+    },
     resolvedMembers: targetPlan.resolved.map((item) => {
       const overridden = Object.hasOwn(effective.sessionMemberOverrides, item.member.roleId.toLowerCase());
       const summary = summarizeResolvedMember(item, overridden, swarmMode);
@@ -591,6 +595,26 @@ export async function handleWorkspaceTeamState(
       }
       return { ...view, syncStatus, syncReason, targetProviderModel };
     }),
+  };
+}
+
+// The message counts change without any notice from the host, so the panel asks for them
+// every few seconds. This leaves out the workspace, the catalogs and the board.
+export async function handleMemberQueues(
+  { workspaceId, commanderId }: MemberQueuesInput, paseo: PaseoApi, homeDir: string, getSettings: QueueSettings,
+  swarmRuntime?: SwarmRuntimeService,
+): Promise<MemberQueuesOutput> {
+  const commander = await readAgentBounded(paseo, commanderId);
+  if (!commander) throw new Error("暂时读不到指挥会话。");
+  if (commander.workspaceId !== workspaceId || !isActiveCommander(commander)) return { ok: false, members: [] };
+  const members = await listCommanderActiveChildren(paseo, commanderId);
+  const queues = await readLiveAgentMessageQueues(paseo, members, commander, homeDir, getSettings);
+  const serverId = swarmRuntime?.isReady() ? swarmServerId(paseo, commanderId) : null;
+  const pendingWakeups = serverId ? swarmRuntime?.getPendingWakeupAgentIds(serverId, commanderId) : undefined;
+  return {
+    ok: true,
+    members: members.map(({ id, updatedAt }) => ({ agentId: id, updatedAt, messageQueue: queues.get(id) })),
+    ...(pendingWakeups && { pendingWakeupAgentIds: [...pendingWakeups] }),
   };
 }
 
@@ -1321,6 +1345,11 @@ export function registerTeamRpcs(
     return handleWorkspaceTeamState(input, paseo, cache.getSettings, homeDir,
       (cwd, options) => readCatalog(serviceHost ?? paseo, cwd, options),
       cache.getStatus?.() === "ready" ? sessionTitleWriter : undefined, liveQueueSettings(cache), swarmRuntime, runtime.loadSwarmRun, serviceHost);
+  });
+  server.handle(getMemberQueuesRpc, async (input, { paseo }) => {
+    observePaseo(paseo);
+    await cache.waitReady();
+    return handleMemberQueues(input, paseo, homeDir, liveQueueSettings(cache), swarmRuntime);
   });
   server.handle(getSwarmBoardDetailRpc, async ({ workspaceId, rootCommanderId, dashboardVersion, poolProjectionVersion }, { paseo }) => {
     observePaseo(paseo);

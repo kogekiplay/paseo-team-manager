@@ -20,6 +20,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AppState,
   Pressable,
   StyleSheet,
   Text,
@@ -29,8 +30,10 @@ import {
 import {
   archiveStaleSubagentsRpc,
   clearSessionOverridesRpc,
+  getMemberQueuesRpc,
   getProviderCatalogRpc,
   getSwarmBoardDetailRpc,
+  getSwarmChangesRpc,
   getWorkspaceTeamStateRpc,
   setSessionTeamModeRpc,
   setSessionTitleManagementRpc,
@@ -92,12 +95,14 @@ import {
   buildAgentDisplaySignature,
   buildPanelActionScopeKey,
   buildPanelAgentGroupKey,
+  buildPanelAgentStructureKey,
   buildPanelCatalogAutoCatchupKey,
   buildPanelCatalogScopeKey,
   buildSwarmProviderOptions,
   classifyResponsiveWidth,
   classifySessionTitleMutationFeedback,
   createPanelActionScopeGuard,
+  createPanelStateReader,
   createScopedCatalogLoader,
   createScopedPanelLoader,
   createWorkspaceQueuePoller,
@@ -139,10 +144,13 @@ import {
   subscribeSwarmVisibilityRefresh,
   type AgentQueueBadge,
   type PanelActionScopeGuard,
+  type PanelStatePart,
+  type PanelStateReader,
   type ScopedCatalogLoader,
   type ScopedCatalogState,
   type ScopedCatalogStatus,
   type ScopedPanelLoader,
+  type ScopedPanelLoadOptions,
   type SessionModeSegment,
   type SwarmModePatchInput,
   type SwarmProviderMutation,
@@ -157,7 +165,11 @@ import {
   readFreshTeamSettings,
   useTeamSettingsStore,
 } from "./settings-store.ts";
-import { readSwarmPoolProjection } from "./swarm-dashboard-model.ts";
+import {
+  classifySwarmUpdateEvent,
+  readSwarmBoardChanges,
+  readSwarmPoolProjection,
+} from "./swarm-dashboard-model.ts";
 import {
   createSwarmUpdateCoalescerLifecycle,
   resolveScopedEffectiveSwarmBoard,
@@ -176,8 +188,12 @@ import {
 } from "./swarm-task-model.ts";
 import { swarmMessages } from "./swarm-translations.ts";
 import {
+  applyMemberQueues,
+  buildLivePanelAgentKey,
+  canRefreshPanelLive,
   classifyArchiveStaleOutcome,
   collectLocalCommanderIds,
+  composeLivePanelState,
   computeRoleSlotCounts,
   formatSessionOverrideTarget,
   formatWorktreeShortPath,
@@ -185,6 +201,7 @@ import {
   hasEligibleBusyQueueMembers,
   localizeModeLabel,
   localizeThinkingLabel,
+  readLivePanelAgents,
   resolveCatalogModelLabel,
   resolveSwarmRootCommanderId,
   updateWorkspaceOverride,
@@ -274,6 +291,22 @@ function shallowEqualSessionIdentity(
     left.conflictReason === right.conflictReason &&
     left.protectedFromParentArchive === right.protectedFromParentArchive
   );
+}
+
+/** Reads back the keys that a `useAgents` query built with `pairAgentKeys`. */
+function splitAgentKeys(groups: readonly { readonly key: Str }[]): {
+  readonly structureKeys: readonly Str[];
+  readonly detailKeys: readonly Str[];
+} {
+  const pairs = groups.map(({ key }) => JSON.parse(key) as [Str, Str]);
+  return {
+    structureKeys: pairs.map(([structureKey]) => structureKey),
+    detailKeys: pairs.map(([, detailKey]) => detailKey),
+  };
+}
+
+function pairAgentKeys(agent: PluginAgentSnapshot, detailKey: Str): Str {
+  return JSON.stringify([buildPanelAgentStructureKey(agent), detailKey]);
 }
 
 function getStatusColor(
@@ -372,7 +405,9 @@ function TeamPanelView({
     };
   }, []);
   const fetchTeamState = useRpc(getWorkspaceTeamStateRpc);
+  const fetchMemberQueues = useRpc(getMemberQueuesRpc);
   const fetchSwarmBoardDetail = useRpc(getSwarmBoardDetailRpc);
+  const fetchSwarmChanges = useRpc(getSwarmChangesRpc);
   const fetchProviderCatalog = useRpc(getProviderCatalogRpc);
   const setSessionTeamMode = useRpc(setSessionTeamModeRpc);
   const clearSessionOverrides = useRpc(clearSessionOverridesRpc);
@@ -402,7 +437,7 @@ function TeamPanelView({
   );
 
   const [panelWidth, setPanelWidth] = useState<number | null>(null);
-  const [state, setState] = useState<NullableState>(null);
+  const [serverState, setServerState] = useState<NullableState>(null);
   const [stateScopeKey, setStateScopeKey] = useState<NullableStr>(null);
   const [loading, setLoading] = useState<Bool>(true);
   const [refreshing, setRefreshing] = useState<Bool>(false);
@@ -529,6 +564,39 @@ function TeamPanelView({
   const [rosterOpen, setRosterOpen] = useState<Bool>(false);
   const [moreInfoOpen, setMoreInfoOpen] = useState<Bool>(false);
   const panelVisible = usePanelTabVisible(workspaceId, tabId);
+  const serverStateRef = useRef<NullableState>(null);
+  serverStateRef.current = serverState;
+
+  const serverAgentIds = useMemo(
+    () => new Set(serverState?.agents.map((item) => item.agentId)),
+    [serverState?.agents],
+  );
+  const liveAgentsQuery = useMemo(
+    () => ({
+      where: (agent: PluginAgentSnapshot) => serverAgentIds.has(agent.id),
+      groupBy: (agent: PluginAgentSnapshot) =>
+        pairAgentKeys(agent, buildLivePanelAgentKey(agent)),
+    }),
+    [serverAgentIds],
+  );
+  const liveAgentGroups = useAgents(liveAgentsQuery);
+  const liveAgentKeys = useMemo(
+    () => splitAgentKeys(liveAgentGroups),
+    [liveAgentGroups],
+  );
+  const liveAgents = useMemo(
+    () => readLivePanelAgents(liveAgentKeys.detailKeys),
+    [liveAgentKeys],
+  );
+  const canRefreshLive = canRefreshPanelLive(serverState, liveAgents);
+  // What the host sent, with everything on top that the app has learned since.
+  const state = useMemo(
+    () =>
+      serverState && canRefreshLive
+        ? composeLivePanelState(serverState, liveAgents, agentId)
+        : serverState,
+    [serverState, canRefreshLive, liveAgents, agentId],
+  );
   const stateRef = useRef<NullableState>(null);
   stateRef.current = state;
   const scopeKeyRef = useRef<Str>("");
@@ -539,6 +607,11 @@ function TeamPanelView({
       buildPanelActionScopeKey(workspaceId, agentId, null),
     );
   }
+  /** The last whole state, and what the team looked like when the panel asked for it. */
+  const wholeReadRef = useRef<{
+    readonly state: WorkspaceTeamStateOutput;
+    readonly teamKey: Str;
+  } | null>(null);
   const loaderRef = useRef<ScopedPanelLoader<WorkspaceTeamStateOutput> | null>(
     null,
   );
@@ -547,18 +620,22 @@ function TeamPanelView({
       currentScopeKey,
       {
         onState: (next, scopeKey) => {
+          serverStateRef.current = next;
           stateRef.current = next;
-          setState(next);
+          setServerState(next);
           const resolvedScope = next
             ? (scopeKey ?? currentScopeKeyRef.current)
             : null;
           setStateScopeKey(resolvedScope);
           if (next && resolvedScope) {
-            const nextSeq = bumpCatalogFreshSeq(resolvedScope);
-            setWorkspaceUpdated({
-              scopeKey: resolvedScope,
-              seq: nextSeq,
-            });
+            // Any other read keeps the catalog facts of the last whole one.
+            if (next === wholeReadRef.current?.state) {
+              const nextSeq = bumpCatalogFreshSeq(resolvedScope);
+              setWorkspaceUpdated({
+                scopeKey: resolvedScope,
+                seq: nextSeq,
+              });
+            }
             setSwarmBoardVersionToken((v) => v + 1);
           } else {
             setWorkspaceUpdated({
@@ -575,9 +652,6 @@ function TeamPanelView({
         },
         onErrorChange: (nextError) => {
           setError(nextError);
-        },
-        onExternalSuccess: () => {
-          pollerRef.current?.noteExternalSuccess();
         },
       },
     );
@@ -868,7 +942,8 @@ function TeamPanelView({
           "";
         return Boolean(parentId && trackedCommanderIdSet.has(parentId));
       },
-      groupBy: (agent: PluginAgentSnapshot) => buildPanelAgentGroupKey(agent),
+      groupBy: (agent: PluginAgentSnapshot) =>
+        pairAgentKeys(agent, buildPanelAgentGroupKey(agent)),
     }),
     [workspaceId, trackedCommanderIdSet],
   );
@@ -882,41 +957,126 @@ function TeamPanelView({
     [panelAgentGroups],
   );
 
+  // Everything the host has to look at again once it changes. The app keeps the rest of the
+  // current session up to date only while it lists that session.
+  const teamKey = useMemo(() => {
+    const isListed = panelAgentGroups.some(({ items }) =>
+      items.some(({ id }) => id === agentId),
+    );
+    const structureKeys = new Set([
+      ...liveAgentKeys.structureKeys,
+      ...splitAgentKeys(panelAgentGroups).structureKeys,
+    ]);
+    return JSON.stringify([
+      currentScopeKey,
+      workspaceDirectory,
+      revision,
+      settingsRevision,
+      isListed ? null : agentDisplaySignature,
+      [...structureKeys].sort(),
+    ]);
+  }, [
+    agentDisplaySignature,
+    agentId,
+    currentScopeKey,
+    liveAgentKeys,
+    panelAgentGroups,
+    revision,
+    settingsRevision,
+    workspaceDirectory,
+  ]);
+  const teamKeyRef = useRef<Str>(teamKey);
+  teamKeyRef.current = teamKey;
+
+  const partReadsRef = useRef<{
+    readonly canReadParts: () => Bool;
+    readonly readParts: (
+      parts: ReadonlySet<PanelStatePart>,
+    ) => Promise<NullableState>;
+  } | null>(null);
+  const readerRef = useRef<PanelStateReader<WorkspaceTeamStateOutput> | null>(
+    null,
+  );
+  if (!readerRef.current) {
+    readerRef.current = createPanelStateReader<WorkspaceTeamStateOutput>({
+      canReadParts: () => partReadsRef.current?.canReadParts() ?? false,
+      readParts: async (parts) =>
+        (await partReadsRef.current?.readParts(parts)) ?? null,
+      onWholeReadDue: () => {
+        void loadStateRef.current({ silent: true, source: "auto" });
+      },
+    });
+  }
+  useEffect(() => () => readerRef.current?.dispose(), []);
+
   const isCurrentScope = useCallback(
     (expectedScopeKey: Str): Bool =>
       Boolean(loaderRef.current?.isScopeActive(expectedScopeKey)),
     [],
   );
 
-  const loadState = useCallback(
-    async (options?: {
-      readonly silent?: Bool;
-      readonly source?: "manual" | "auto" | "poll";
-    }): Promise<WorkspaceQueuePollOutcome> => {
+  const readDueState = useCallback(
+    async (
+      options?: ScopedPanelLoadOptions,
+    ): Promise<WorkspaceQueuePollOutcome> => {
       const loader = loaderRef.current;
-      if (!loader) return "skipped";
+      const reader = readerRef.current;
+      if (!loader || !reader) return "skipped";
       const expectedScope = `${workspaceId}:${agentId ?? ""}`;
-      return loader.load(
-        expectedScope,
-        () =>
-          fetchTeamState({
-            workspaceId,
-            agentId,
-            cwd: workspaceDirectory ?? undefined,
-          }),
-        options,
-      );
+      const readWhole = async () => {
+        const askedTeamKey = teamKeyRef.current;
+        const next = await fetchTeamState({
+          workspaceId,
+          agentId,
+          cwd: workspaceDirectory ?? undefined,
+        });
+        wholeReadRef.current = { state: next, teamKey: askedTeamKey };
+        pollerRef.current?.noteExternalSuccess();
+        return next;
+      };
+      return loader.load(expectedScope, () => reader.read(readWhole), options);
     },
     [fetchTeamState, workspaceId, agentId, workspaceDirectory],
+  );
+
+  /** Reads the whole state again. */
+  const loadState = useCallback(
+    (options?: ScopedPanelLoadOptions): Promise<WorkspaceQueuePollOutcome> => {
+      readerRef.current?.require("whole");
+      return readDueState(options);
+    },
+    [readDueState],
   );
 
   const loadStateRef = useRef(loadState);
   loadStateRef.current = loadState;
 
+  /** Reads only these parts, or the whole state when they are not enough. */
+  const refreshParts = useCallback(
+    (
+      parts: readonly PanelStatePart[],
+      source: "auto" | "poll" = "auto",
+    ): Promise<WorkspaceQueuePollOutcome> => {
+      readerRef.current?.require(parts);
+      return readDueState({ silent: true, source });
+    },
+    [readDueState],
+  );
+  const refreshPartsRef = useRef(refreshParts);
+  refreshPartsRef.current = refreshParts;
+  const isSwarmLiveRef = useRef<Bool>(false);
+  const handleSwarmLiveChange = useCallback((isLive: Bool) => {
+    isSwarmLiveRef.current = isLive;
+  }, []);
+
   useEffect(() => {
     const poller = createWorkspaceQueuePoller({
+      // The host reports changes of the board itself while the subscription is live.
       runSilentRefresh: () =>
-        loadStateRef.current({ silent: true, source: "poll" }),
+        refreshPartsRef.current(
+          isSwarmLiveRef.current ? ["queues"] : ["board", "queues"],
+          "poll",
+        ),
     });
     pollerRef.current = poller;
     return () => {
@@ -945,13 +1105,14 @@ function TeamPanelView({
     }
 
     const timer = setTimeout(() => {
-      void loadState({ silent: true, source: "auto" });
+      void refreshParts(["board", "queues"]);
     }, PANEL_REFRESH_DEBOUNCE_MS);
     return () => {
       clearTimeout(timer);
     };
   }, [
     loadState,
+    refreshParts,
     workspaceId,
     agentId,
     revision,
@@ -964,8 +1125,18 @@ function TeamPanelView({
     () => hasEligibleBusyQueueMembers(state, agentId),
     [state, agentId],
   );
+  const [pageHidden, setPageHidden] = useState<Bool>(false);
+  useEffect(
+    () =>
+      subscribeSwarmVisibilityRefresh(() => setPageHidden(false), undefined, {
+        appState: AppState,
+        onHide: () => setPageHidden(true),
+      }),
+    [],
+  );
+  const isShown = panelVisible && !pageHidden;
   const shouldPollQueues = shouldPollWorkspaceMessageQueues({
-    visible: panelVisible,
+    visible: isShown,
     effectiveEnabled: Boolean(state?.effectiveEnabled),
     hasEligibleBusyMembers,
   });
@@ -973,6 +1144,14 @@ function TeamPanelView({
   useEffect(() => {
     pollerRef.current?.setActive(shouldPollQueues);
   }, [shouldPollQueues, currentScopeKey]);
+
+  // The panel does not poll while nobody sees it, so it catches up first.
+  const wasShownRef = useRef<Bool>(isShown);
+  useEffect(() => {
+    const isBack = isShown && !wasShownRef.current;
+    wasShownRef.current = isShown;
+    if (isBack) void refreshPartsRef.current(["board", "queues"]);
+  }, [isShown]);
 
   const rawSwarmSource = resolveEffectivePanelSwarmSource({
     scopedSwarmMode: scopedState?.swarmMode,
@@ -1151,7 +1330,7 @@ function TeamPanelView({
           shouldSubscribeSwarmRef.current &&
           isCurrentScope(currentScopeKeyRef.current)
         ) {
-          void loadStateRef.current({ silent: true, source: "auto" });
+          void refreshPartsRef.current(["board"]);
         }
       },
     });
@@ -1191,9 +1370,26 @@ function TeamPanelView({
       const accepted = lifecycle.push(event, swarmRootCommanderId);
       if (accepted) {
         setSwarmBoardVersionToken((v) => v + 1);
+        const board = serverStateRef.current?.swarmBoard ?? null;
+        // The state of a session without a team never has a board.
+        if (
+          targetCommanderId &&
+          classifySwarmUpdateEvent(board, event) === "full_refresh"
+        ) {
+          readerRef.current?.require("whole");
+        }
+        // Without a worker pool, the rows also show who is about to wake up, which comes
+        // with the queues. The host reports a change of that only as a change of the slots,
+        // and a `sync` can follow changes that the panel missed.
+        if (
+          (event.reason === "capacity" || event.reason === "sync") &&
+          !readSwarmPoolProjection(board)
+        ) {
+          readerRef.current?.require(["queues"]);
+        }
       }
     },
-    [swarmRootCommanderId],
+    [swarmRootCommanderId, targetCommanderId],
   );
 
   useEffect(() => {
@@ -1290,9 +1486,63 @@ function TeamPanelView({
       ? SWARM_POOL_PROJECTION_VERSION
       : null;
 
+  partReadsRef.current = {
+    canReadParts: () =>
+      canRefreshLive &&
+      wholeReadRef.current?.teamKey === teamKeyRef.current &&
+      // Without these updates, only the whole state tells of a new run.
+      (!targetCommanderId ||
+        Boolean(serverStateRef.current?.swarmBoard) ||
+        !shouldSubscribeSwarmRef.current ||
+        isSwarmLiveRef.current),
+    readParts: async (parts) => {
+      const current = serverStateRef.current;
+      if (!current) return null;
+      const { swarmBoard } = current;
+      let next = current;
+      let needsQueues = parts.has("queues");
+      if (parts.has("board") && swarmBoard && swarmRootCommanderId) {
+        const changes = await readSwarmBoardChanges(
+          swarmBoard,
+          {
+            workspaceId: scopedSwarmWorkspaceId,
+            rootCommanderId: swarmRootCommanderId,
+            ...(swarmPoolVersion && { poolProjectionVersion: swarmPoolVersion }),
+          },
+          fetchSwarmChanges,
+        );
+        if (!changes) return null;
+        needsQueues ||= changes.hasWakes;
+        next = {
+          ...next,
+          swarmBoard: {
+            ...changes.board,
+            // Newer than a board detail that was read earlier at the same event.
+            snapshotUpdatedAtMs:
+              Math.max(
+                swarmBoard.snapshotUpdatedAtMs ?? 0,
+                effectiveSwarmBoard?.snapshotUpdatedAtMs ?? 0,
+              ) + 1,
+          },
+        };
+      }
+      if (needsQueues && targetCommanderId && current.effectiveEnabled) {
+        const queues = await fetchMemberQueues({
+          workspaceId,
+          commanderId: targetCommanderId,
+        }).catch(() => null);
+        if (!queues?.ok) return null;
+        next = applyMemberQueues(next, targetCommanderId, queues);
+        pollerRef.current?.noteExternalSuccess();
+      }
+      return next;
+    },
+  };
+
   // The workspace state only says whether the host has worker pools. The pool itself
-  // comes with the board detail, so read that each time the board moves on. Every
-  // change of a worker or of the pool target moves the board's `eventSeq`.
+  // comes with the board detail or with the changes of a board, so read the detail each
+  // time a board without a pool moves on. Every change of a worker or of the pool target
+  // moves the board's `eventSeq`.
   useEffect(() => {
     const board = scopedState?.swarmBoard;
     if (
@@ -1311,6 +1561,11 @@ function TeamPanelView({
       board.revision,
       board.eventSeq ?? 0,
     ].join(":");
+    if (readSwarmPoolProjection(board)) {
+      requestedSwarmPoolKeyRef.current = poolKey;
+      keepSwarmPoolSource(scopeKey, board);
+      return;
+    }
     if (requestedSwarmPoolKeyRef.current === poolKey) return;
     requestedSwarmPoolKeyRef.current = poolKey;
     // Keeps the last pool. The next refresh of the workspace state asks again.
@@ -4059,6 +4314,7 @@ function TeamPanelView({
           workspaceId={scopedSwarmWorkspaceId}
           rootCommanderId={swarmRootCommanderId}
           onEvent={handleSwarmUpdateEvent}
+          onLiveChange={handleSwarmLiveChange}
         />
       ) : null}
 

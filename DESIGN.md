@@ -563,6 +563,7 @@ Swarm 生效且已核验 Root 尚无运行时，详情返回 `ok: true, found: f
 | `team.swarm_runtime_status`、`team.swarm_runtime_status_updates`（订阅） | 返回当前宿主及激活窗口最近一次实际自动派发的 `manual_fallback` 或 `policy_rejected`、白名单原因码与记录时间。订阅先发送当前值，再推送变更。自动投递成功、关闭、到期或更换窗口时清除，忽略旧窗口的迟到回执。显式手动和操作重放跳过记录。 |
 | `team.swarm_events` | 核验本机 `workspaceId`、`rootCommanderId`、`runId` 与 `generation`，按独立事件游标分页。 |
 | `team.swarm_changes` | 同一运行内按 `afterSeq` 返回事件、变更任务及容量、Watchdog、契约、文件认领和 Brief 摘要。 |
+| `team.member_queues` | 只读，供团队面板轻量刷新。返回 `commanderId` 直属成员的 `updatedAt`，忙碌成员另附 `messageQueue` 摘要。可选的 `pendingWakeupAgentIds` 是整个运行的待唤醒名单，包含二级 Helper，与 `team.workspace_state` 取自运行时的同一份视图，没有视图时省略。不扫描工作区、模型目录和黑板。指挥不属于该工作区、已归档、已关闭或不再是指挥时返回 `ok: false`，读不到指挥会话时报错。 |
 | `team.swarm_brief_decide` | 接收用户的 `confirm` 或 `cancel`。同时校验运行归属、黑板 `expectedVersion` 与 `briefVersion`，通过 `operationId` 处理重试。成功与重放回执均含权威 `boardStatus`。 |
 | `team.workspace_badges`（订阅） | 每个宿主由 `WorkspaceBadgeHub` 共享一个上游，按工作区推送计数。`epoch`、`seq` 标识快照、增量和重置。最后一个订阅者退出时释放上游。 |
 | `team.workspace_badges_snapshot` | 返回该宿主各工作区的计数快照和完整性标记，供客户端在游标不连续时恢复。 |
@@ -580,7 +581,7 @@ Swarm 生效且已核验 Root 尚无运行时，详情返回 `ok: true, found: f
 
 - **调度规则**。指挥合并忙时指令，已有积压时不连发 `steer`。仅在目标作废或紧急止损时考虑中断，先核实桌面锁、外部任务与人类排队，确认能安全切向后再由指挥通过原生 `send_agent_prompt` 发送一次 `activeTurnBehavior: "interrupt"`。成员阶段汇报后同轮不再接长任务，需决策或可能改向时先结束本轮。插件只读取队列，不调用撤回、提升或中断操作，不新增 MCP 工具。
 - **查询范围**。`server/agent-message-queue.ts` 要求团队模式生效、目标指挥有效。仅采样 `resolveSessionIdentity` 判定为 `team-member` 且父级为目标指挥、角色来自标签或元数据的未归档前台成员，状态限于 `running` 和 `initializing`。跳过仅标题匹配、身份冲突、未管理会话、下级指挥及其后代。A → B → C 中只有 B 能查询 C，直属成员可位于其他 worktree。
-- **入口**。`team_get_roster` 在列出成员后补充摘要，`team.roster_call_detail` 命中历史时保留采样值，只有实时回退会重新核验指挥并按相同规则查询。`team.workspace_state` 只对显式有效的本地指挥查询，未提供 ID 时仅允许从本地工作区唯一推断。多指挥未指定目标时不查。`listTeamAgents`、打开钩子、漂移扫描和模型更新均不读取队列。
+- **入口**。`team_get_roster` 在列出成员后补充摘要，`team.roster_call_detail` 命中历史时保留采样值，只有实时回退会重新核验指挥并按相同规则查询。`team.workspace_state` 只对显式有效的本地指挥查询，未提供 ID 时仅允许从本地工作区唯一推断。多指挥未指定目标时不查。`team.member_queues` 必须指明指挥，按相同规则核验。`listTeamAgents`、打开钩子、漂移扫描和模型更新均不读取队列。
 - **时限与隔离**。从宿主插件 API 推导类型，运行时检测 `agents.ref(id)?.queue?.list`。按宿主 API 实例隔离、每实例最多 4 个受管理逻辑槽，单个底层请求悬挂超过 10 秒自动回收逻辑槽（因 SDK 底层 `queue.list` 不可物理取消）。派发前刷新成员并复核身份与状态，返回摘要前再次核验指挥和团队模式。成员刷新及队列读取的单次时限为 250 ms，整批 500 ms，不重试。并发请求按成员、指挥和本地 server ID 合并在途读取。取消或截止时停止派发。只共享投影结果，不缓存原始消息，队列异常不进入日志、名册、RPC 或历史，且不改变 `agentListError`、容量、同步计划或桌面锁保护。
 - **脱敏契约**。`shared/message-queue.ts` 只输出六项。所有待投递消息计入 `queuedCount`，其中 `agent_message` 的发送者 ID 与直属指挥一致且双方 server ID 都存在时相同才计入 `commanderQueuedCount`，`user` 计入 `humanQueuedCount`。通知和变更更新仅计入总数。投递中的消息单列为 `dispatchingCount`。`held` 表示暂停，`oldestWaitMs` 为采样时刻与最早有效待投递时间之差，未来时间按零处理，无有效时间为 `null`。正文、附件、消息 ID、序号、发送者详情、URL 和提供方切换参数均丢弃。
 - **兼容与显示**。`WorkspaceTeamAgent` 和 `RosterSnapshotAgent` 的可选字段 `messageQueue` 缺失表示未查询、不适用或旧数据，`null` 表示应查但宿主不支持、查询失败或超时。对象中 `queuedCount: 0` 表示确认没有待投递消息。无积压且未暂停时省略文本行。名册仅在有忙碌实例时追加一次引导，归档建议仍在末行。面板可用 `buildMessageQueueSignature` 区分三态并按分钟更新，`formatQueueWaitMinutes` 返回不带单位的分钟数、`<1` 或 `null`。`isQueueAttentionNeeded` 在暂停、指挥积压至少 2 条或最早等待至少 2 分钟时返回真。
@@ -771,7 +772,19 @@ v0.21.1 新增两项预检。
    - v0.18.0 的「成员树 / 任务 / 动态」分别展示 Root → Lead → Helper 关系、任务与合入状态、近期脱敏通信。面板读取 `team.workspace_state` 的可选 `swarmBoard` 汇总容量与 Watchdog 状态。
    - 团队启用、面板可见且已选择工作区时，若 Swarm 生效或黑板处于 `active` / `draining`，订阅 `team.swarm_updates`。输入为 `{ workspaceId, rootCommanderId? }`，事件携带运行标识、代次、修订号、变更原因、状态、告警和容量计数。门控条件失效时解除订阅。
    - 展开时缺少详情或手动刷新时，按需调用 `team.swarm_board_detail({ workspaceId, rootCommanderId })`。响应为 `{ found, board }`，`board` 可为 `null`，有值时含任务摘要、权威容量、Watchdog 及最近至多 50 条消息，每条摘要最多 300 字符。面板优先使用 `waitingRefs` 显示可点击依赖，兼容 `dependsOn` 和旧版 `waitingOn`。负责人跳转参考 `ownerNavigable` 和 `ownerWorkspaceId`，支持跨工作树打开会话。
+   - 面板刷新分为全量和轻量两种。全量刷新读取 `team.workspace_state`，服务端每次都要扫描会话、模型目录、黑板和排队消息。响应带有可选的 `liveRefresh` 时，面板平时只做轻量刷新：会话状态、标题、权限模式和更新时间取自 App 的会话列表，黑板和工人池取自 `team.swarm_changes`，排队消息和待唤醒名单取自 `team.member_queues`。轻量刷新失败时立即改为全量刷新。
+   - 支持轻量刷新时，以下情况仍做全量刷新：
+     - 打开面板、切换会话、手动刷新，或在面板中完成操作。
+     - 会话新增、关闭或移动，会话的父级、角色、提供方、模型、思考强度或团队元数据变化，指挥改名，团队设置或工作目录变化。
+     - 票据预留、绑定或释放，任务换人或退回，Brief 或运行状态变化，没有工人池时唤醒成员，增量游标失效。
+     - App 的会话列表缺少面板里的某个会话。
+     - 做过轻量刷新后，最迟 2 分钟补做一次，取得没有通知的变化，例如新的会话选项或模型目录。
+   - 成员启动或停止后，面板先在本地重算空位，下一次全量刷新的结果会覆盖它。黑板带有权威容量时直接采用，否则用 `liveRefresh` 的总上限 `totalCap` 和不可派发成员 `undispatchableMemberIds` 计算。App 给出的忙碌会话更新时间只取到分钟，避免每条消息都触发重绘，直属成员的准确时间随排队消息返回。同时在跑的两个指挥也按整分钟排序，列表不会每来一条消息就换位置。
+   - 有忙碌成员时每 10 秒刷新一次排队消息，`team.swarm_updates` 未连上时一并刷新黑板。面板或页面不可见时停止，重新可见后先刷新一次。旧服务端没有 `liveRefresh`，以上刷新均为全量。
+   - 没有工人池时，成员行会显示“待唤醒”。Doorbell 更新待唤醒名单时只推送 `capacity`，面板收到 `capacity` 或 `sync` 后，会随黑板读一次 `team.member_queues`。响应里没有名单时保留原值，等下一次全量刷新。
    - v0.20.0 全宽 Swarm 仪表盘由一个 `SwarmActivityController` 统一同步四个页签。总览整合任务板、协作视图及事件流，展示尝试次数、阻塞原因、评审摘要、契约版本和文件认领。待确认 Brief 在总览提供确认与取消操作。
+   - 仪表盘断线后依次等待 1、2、5、10、15 秒重连，次数用完即停止。App、网页或窗口回到前台时，若订阅已断、上次读取失败或仍需全量同步，`reconnectIfNeeded` 会清零次数并重新同步。连接正常或正在同步时不发请求。解析指挥失败的页面会重新解析。
+   - 已有黑板而同步失败时，页面用一句话说明原因并提供「重试」，不显示原始错误。原因来自快照的 `syncProblem`，仅在没有待执行的自动重试时设置：`noResponse` 表示主机没有回应，`unavailable` 表示主机读不到任务板，`disconnected` 表示实时更新已断开，`behind` 表示更新太快没跟上。事件抽屉会盖住页面，因此也显示同一原因。加载更早的事件失败时只在按钮旁提示并可重试，不影响同步状态。
    - 左侧 Workspace 行通过 `addWorkspaceRowBadgeItem` 显示实时运行数、待关注项或排空状态。同宿主的行共享计数订阅。
    - v0.11.0 合并团队摘要，优先展示会话状态。指挥会话的授权开关调用 `team.set_session_title_management`，面板根据同一份 `sessionTitleManagement` 摘要同步刷新当前标题与手动改名保护状态。
    - 在当前会话显示团队成员名册、已派发子智能体的实时状态、一键跳转到对应子智能体或打开团队设置。

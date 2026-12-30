@@ -28,6 +28,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
+  AppState,
   Pressable,
   StyleSheet,
   Text,
@@ -64,6 +65,7 @@ import {
 import { MAX_SWARM_CONTRACT_CHARS } from "../shared/swarm-plan.ts";
 import {
   isPanelTabVisible,
+  subscribeSwarmVisibilityRefresh,
   type SwarmDashboardPresenceRegistry,
   type SwarmDashboardWindowRect,
 } from "./settings-layout-model.ts";
@@ -1640,6 +1642,24 @@ export function SwarmDashboardPanel({
       controller.setVisible(false);
     };
   }, [controller, isTabVisible]);
+
+  // Leaving the app does not hide this tab, so a connection lost meanwhile would
+  // stay down once its automatic reconnects are used up.
+  const rootResolveFailed = activeRootResolution.status === "error";
+  useEffect(() => {
+    if (!isTabVisible) return;
+    return subscribeSwarmVisibilityRefresh(
+      () => {
+        if (rootResolveFailed) {
+          setRootResolveNonce((n) => n + 1);
+        } else {
+          controller?.reconnectIfNeeded();
+        }
+      },
+      undefined,
+      { appState: AppState },
+    );
+  }, [controller, isTabVisible, rootResolveFailed]);
 
   // Auto-clear task highlight outside React state updaters; cleans up on unmount or re-trigger.
   useEffect(() => {
@@ -4408,8 +4428,10 @@ export function SwarmDashboardPanel({
               filter={snapshot.filter}
               evictedThroughSeq={snapshot.evictedThroughSeq}
               needsResync={snapshot.needsResync}
+              syncProblem={snapshot.syncProblem}
               hasMoreOlder={snapshot.hasMoreOlder}
               loadingOlder={snapshot.loadingOlder}
+              olderFailed={snapshot.olderFailed}
               agentLabelById={agentLabelById}
               agentDisplayPartsById={agentDisplayPartsById}
               theme={theme}
@@ -4829,7 +4851,7 @@ export function SwarmDashboardPanel({
                 </Pressable>
               ) : null}
 
-              {snapshot.needsResync ? (
+              {snapshot.needsResync && !snapshot.syncProblem ? (
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => void controller?.refreshFull()}
@@ -5054,6 +5076,44 @@ export function SwarmDashboardPanel({
           </View>
         ) : null}
 
+        {snapshot.syncProblem && !directoryRevoked ? (
+          <View
+            testID="swarm-dashboard-sync-problem"
+            accessibilityRole="alert"
+            style={[styles.noticeBanner, styles.pillDanger]}
+          >
+            <Icon
+              name="AlertCircle"
+              size={13}
+              color={theme.colors.statusDanger}
+            />
+            <Text
+              style={[
+                styles.noticeBannerText,
+                { color: theme.colors.foreground },
+              ]}
+            >
+              {t(`dashboard.syncProblem.${snapshot.syncProblem}`)}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              disabled={snapshot.syncing}
+              onPress={() => void controller?.refreshFull()}
+              style={[
+                styles.btn,
+                snapshot.syncing ? styles.btnDisabled : null,
+              ]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={12}
+                color={theme.colors.foreground}
+              />
+              <Text style={styles.btnText}>{t("dashboard.retryAction")}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {degradationNotices.showProjectionDegradedNotice ? (
           <View
             style={styles.noticeBanner}
@@ -5253,8 +5313,10 @@ export function SwarmDashboardPanel({
         filter={snapshot.filter}
         evictedThroughSeq={snapshot.evictedThroughSeq}
         needsResync={snapshot.needsResync}
+        syncProblem={snapshot.syncProblem}
         hasMoreOlder={snapshot.hasMoreOlder}
         loadingOlder={snapshot.loadingOlder}
+        olderFailed={snapshot.olderFailed}
         agentLabelById={agentLabelById}
         agentDisplayPartsById={agentDisplayPartsById}
         theme={theme}

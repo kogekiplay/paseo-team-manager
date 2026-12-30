@@ -339,6 +339,19 @@ export type SwarmSubscriptionState =
   | "connected"
   | "reconnecting";
 
+/**
+ * Why the board on screen can be out of date:
+ * - `noResponse`: the last read got no answer.
+ * - `unavailable`: the host answered that it cannot read the board.
+ * - `disconnected`: live updates stopped, and every automatic reconnect failed.
+ * - `behind`: the reads work, but never caught up with the board.
+ */
+export type SwarmSyncProblem =
+  | "noResponse"
+  | "unavailable"
+  | "disconnected"
+  | "behind";
+
 export interface SwarmActivitySnapshot {
   readonly board: WorkspaceSwarmBoardSummary | null;
   readonly agentTitlesById: ReadonlyMap<string, string>;
@@ -347,7 +360,11 @@ export interface SwarmActivitySnapshot {
   readonly loading: boolean;
   readonly syncing: boolean;
   readonly loadingOlder: boolean;
+  /** True when the last `loadOlder` failed. A sync does not depend on it. */
+  readonly olderFailed: boolean;
   readonly error: string | null;
+  /** Set once nothing is left to retry automatically; null while it still is. */
+  readonly syncProblem: SwarmSyncProblem | null;
   readonly hasMoreOlder: boolean;
   readonly nextBeforeSeq: number | null;
   /** Highest journal event seq actually consumed and applied to board/events. */
@@ -402,7 +419,9 @@ export const EMPTY_SWARM_ACTIVITY_SNAPSHOT: SwarmActivitySnapshot = {
   loading: false,
   syncing: false,
   loadingOlder: false,
+  olderFailed: false,
   error: null,
+  syncProblem: null,
   hasMoreOlder: false,
   nextBeforeSeq: null,
   consumedSeq: 0,
@@ -610,8 +629,9 @@ export interface SwarmActivityControllerOptions {
  *   pagination so live incremental syncs never stall pagination and active
  *   filters never pollute the full history cursor.
  * - Surfaces honest subscription state (`connected`/`reconnecting`/`disconnected`)
- *   with bounded single-shot reconnect on `onClosed`, manual-refresh resubscribe,
- *   and post-reconnect catch-up from `consumedSeq`.
+ *   with bounded single-shot reconnect on `onClosed`, resubscribe on manual refresh
+ *   or return to the foreground, and post-reconnect catch-up from `consumedSeq`.
+ *   Once no automatic retry is left, `syncProblem` says why the board is behind.
  * - Restartable across `setVisible(false)` / `setVisible(true)` for React
  *   Strict Mode double-mount/unmount cycles.
  * - Carries the worker pool on the same board sync, with no polling of its own.
@@ -698,6 +718,8 @@ export class SwarmActivityController {
   private hasCommittedScope = false;
   private syncInFlight = false;
   private queuedSyncAfterFlight: "none" | "incremental" | "full" = "none";
+  /** Why the latest sync could not read the board, or null if it could. */
+  private readFailure: "noResponse" | "unavailable" | null = null;
 
   private snapshot: SwarmActivitySnapshot;
 
@@ -739,7 +761,9 @@ export class SwarmActivityController {
       loading: false,
       syncing: false,
       loadingOlder: false,
+      olderFailed: false,
       error: null,
+      syncProblem: null,
       hasMoreOlder: false,
       nextBeforeSeq: null,
       consumedSeq: 0,
@@ -947,6 +971,7 @@ export class SwarmActivityController {
       this.syncInFlight = false;
       this.queuedSyncAfterFlight = "none";
       this.queuedDirectorySyncAfterFlight = false;
+      this.readFailure = null;
       this.emit({
         subscribed: false,
         subscriptionState: "disconnected",
@@ -954,6 +979,7 @@ export class SwarmActivityController {
         loading: false,
         syncing: false,
         loadingOlder: false,
+        syncProblem: null,
       });
       return;
     }
@@ -981,6 +1007,64 @@ export class SwarmActivityController {
       // Hiding dropped this request's response, so ask again.
       this.reloadPoolDetail();
     }
+  }
+
+  /**
+   * Call when the app returns to the foreground. A connection lost in the
+   * background may have used up its automatic reconnects, so start over with a
+   * fresh count. One return can fire several events, so a working connection and
+   * a sync that is already running are left alone.
+   */
+  reconnectIfNeeded(): void {
+    if (this.disposed || !this.visible) return;
+    const { error, needsResync } = this.snapshot;
+    const isSynced = this.syncInFlight || (error === null && !needsResync);
+    if (isSynced && !this.hasLostSubscription()) return;
+    // The same restart as hiding the tab and showing it again.
+    this.setVisible(false);
+    this.setVisible(true);
+  }
+
+  /** True when a subscription that should be open is closed. */
+  private hasLostSubscription(): boolean {
+    return (
+      !this.unsubscribeUpdates ||
+      (this.directorySubscriptionSupported &&
+        !this.unsubscribeDirectoryUpdates &&
+        this.snapshot.directoryRevoked !== true)
+    );
+  }
+
+  /** True while a sync or a retry that is already under way can still fix the board. */
+  private isRecovering(): boolean {
+    return (
+      this.syncInFlight ||
+      this.coalesceTimer !== null ||
+      this.catchupRetryTimer !== null ||
+      this.reconnectTimer !== null ||
+      this.directoryReconnectTimer !== null
+    );
+  }
+
+  /**
+   * Clears `syncProblem` as soon as the board is up to date again, but sets it
+   * only once no automatic retry is left, so a short outage never flashes it.
+   */
+  private updateSyncProblem(): void {
+    let syncProblem: SwarmSyncProblem | null = this.readFailure;
+    if (!syncProblem && this.hasLostSubscription()) {
+      syncProblem = "disconnected";
+    }
+    if (!syncProblem && this.snapshot.needsResync) {
+      syncProblem = "behind";
+    }
+    if (
+      syncProblem === this.snapshot.syncProblem ||
+      (syncProblem !== null && this.isRecovering())
+    ) {
+      return;
+    }
+    this.emit({ syncProblem });
   }
 
   dispose(): void {
@@ -1159,6 +1243,7 @@ export class SwarmActivityController {
     this.syncInFlight = true;
     this.queuedSyncAfterFlight = "none";
     this.queuedDirectorySyncAfterFlight = false;
+    this.readFailure = null;
     let loadSucceeded = false;
 
     this.emit({
@@ -1177,6 +1262,7 @@ export class SwarmActivityController {
       }
 
       if (detail.ok === false) {
+        this.readFailure = "unavailable";
         this.emit({
           loading: false,
           syncing: false,
@@ -1345,6 +1431,10 @@ export class SwarmActivityController {
         return;
       }
 
+      if (!eventsResult.ok) {
+        this.readFailure = "unavailable";
+      }
+
       // Check run-fence failure / needsResync BEFORE publishing anything.
       // Never commit a stale `detailBoard` when `getEvents` reports resync or failure.
       const eventsRunMismatch =
@@ -1425,12 +1515,17 @@ export class SwarmActivityController {
             if (this.disposed || epoch !== this.requestEpoch) {
               return;
             }
+            this.readFailure = "noResponse";
             catchupError = err instanceof Error ? err.message : String(err);
             break;
           }
 
           if (this.disposed || epoch !== this.requestEpoch) {
             return;
+          }
+
+          if (!delta.ok) {
+            this.readFailure = "unavailable";
           }
 
           // Check needsResync & run identity BEFORE `!delta.ok` so run switches
@@ -1869,6 +1964,7 @@ export class SwarmActivityController {
         loading: false,
         syncing: false,
         loadingOlder: historyInvalidated ? false : this.snapshot.loadingOlder,
+        olderFailed: historyInvalidated ? false : this.snapshot.olderFailed,
         error: null,
         hasMoreOlder: nextHasMoreOlder,
         nextBeforeSeq,
@@ -1889,6 +1985,7 @@ export class SwarmActivityController {
       if (this.disposed || epoch !== this.requestEpoch) {
         return;
       }
+      this.readFailure = "noResponse";
       this.emit({
         loading: false,
         syncing: false,
@@ -1945,6 +2042,7 @@ export class SwarmActivityController {
             this.scheduleCatchupRetry(retryKind);
           }
         }
+        this.updateSyncProblem();
       }
     }
   }
@@ -1969,6 +2067,7 @@ export class SwarmActivityController {
     const stateVersionAtStart = this.announcedStateVersion;
     const directoryVersionAtStart = this.directoryDirtyVersion;
     const directoryRevisionAtStart = this.latestDirectoryEventRevision;
+    this.readFailure = null;
     let syncSucceeded = false;
 
     this.emit({ syncing: true, error: null });
@@ -1998,6 +2097,7 @@ export class SwarmActivityController {
       }
 
       if (!delta.ok) {
+        this.readFailure = "unavailable";
         this.emit({
           syncing: false,
           error: delta.error ?? "Failed to sync Swarm changes",
@@ -2193,6 +2293,7 @@ export class SwarmActivityController {
       if (this.disposed || epoch !== this.requestEpoch) {
         return;
       }
+      this.readFailure = "noResponse";
       this.emit({
         syncing: false,
         error: err instanceof Error ? err.message : String(err),
@@ -2246,6 +2347,7 @@ export class SwarmActivityController {
             this.scheduleCatchupRetry(retryKind);
           }
         }
+        this.updateSyncProblem();
       }
     }
   }
@@ -2434,7 +2536,7 @@ export class SwarmActivityController {
     const histToken = ++this.historyEpoch;
     const targetRunId = board.runId;
     const targetGeneration = board.generation;
-    this.emit({ loadingOlder: true, error: null });
+    this.emit({ loadingOlder: true });
 
     try {
       const result = await this.transport.getEvents({
@@ -2458,10 +2560,7 @@ export class SwarmActivityController {
       }
 
       if (!result.ok) {
-        this.emit({
-          loadingOlder: false,
-          error: result.error ?? "Failed to load older Swarm events",
-        });
+        this.emit({ loadingOlder: false, olderFailed: true });
         return;
       }
 
@@ -2496,6 +2595,7 @@ export class SwarmActivityController {
       this.emit({
         events: merged,
         loadingOlder: false,
+        olderFailed: false,
         hasMoreOlder: nextHasMoreOlder,
         nextBeforeSeq: nextHasMoreOlder
           ? (result.nextBeforeSeq ?? oldestSeq)
@@ -2503,14 +2603,12 @@ export class SwarmActivityController {
         evictedThroughSeq: nextEvicted,
         needsResync: this.snapshot.needsResync || result.needsResync,
       });
-    } catch (err) {
+      this.updateSyncProblem();
+    } catch {
       if (this.disposed || histToken !== this.historyEpoch) {
         return;
       }
-      this.emit({
-        loadingOlder: false,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      this.emit({ loadingOlder: false, olderFailed: true });
     } finally {
       if (
         !this.disposed &&
@@ -2893,6 +2991,7 @@ export class SwarmActivityController {
         syncing: false,
         loadingOlder: false,
         error: null,
+        syncProblem: null,
         hasMoreOlder: false,
         nextBeforeSeq: null,
         consumedSeq: 0,
@@ -3234,13 +3333,11 @@ export class SwarmActivityController {
   }
 
   private scheduleReconnect(): void {
-    if (
-      this.disposed ||
-      !this.visible ||
-      this.reconnectTimer !== null ||
-      this.reconnectDelaysMs.length === 0 ||
-      this.reconnectAttempt >= this.reconnectDelaysMs.length
-    ) {
+    if (this.disposed || !this.visible || this.reconnectTimer !== null) {
+      return;
+    }
+    if (this.reconnectAttempt >= this.reconnectDelaysMs.length) {
+      this.updateSyncProblem();
       return;
     }
 
@@ -3553,10 +3650,12 @@ export class SwarmActivityController {
       !this.directorySubscriptionSupported ||
       this.disposed ||
       !this.visible ||
-      this.directoryReconnectTimer !== null ||
-      this.reconnectDelaysMs.length === 0 ||
-      this.directoryReconnectAttempt >= this.reconnectDelaysMs.length
+      this.directoryReconnectTimer !== null
     ) {
+      return;
+    }
+    if (this.directoryReconnectAttempt >= this.reconnectDelaysMs.length) {
+      this.updateSyncProblem();
       return;
     }
 

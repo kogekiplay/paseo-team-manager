@@ -83,6 +83,12 @@
     "liveReconnecting": "Reconnecting",
     "liveDisconnected": "Disconnected",
     "liveStale": "Resync needed",
+    "syncProblem": {
+      "noResponse": "The host didn't respond, so this may be out of date.",
+      "unavailable": "The host can't read the board right now, so this may be out of date.",
+      "disconnected": "Live updates stopped, so this may be out of date.",
+      "behind": "Updates came in too fast to keep up, so this may be out of date."
+    },
     "filterAll": "All ({{count}})",
     "filterActive": "Active ({{count}})",
     "filterPending": "Pending ({{count}})",
@@ -139,6 +145,7 @@
     "resyncNowAction": "Resync Now",
     "loadOlderAction": "Load Older Events",
     "loadingOlderAction": "Loading...",
+    "loadOlderFailed": "Couldn't load older events.",
     "empty": "No Swarm events recorded yet.",
     "emptyFiltered": "No events match the current filter.",
     "seqLabel": "#{{seq}}",
