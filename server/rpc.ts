@@ -213,6 +213,14 @@ async function getSessionTitleManagementSummary(
 
 const SWARM_SYNC_RETRY_MS = [250, 500, 1000, 2000, 4000];
 
+function isArchivedSession(agent: HostAgent & { archived?: boolean }) {
+  return agent.archived === true || !!agent.archivedAt;
+}
+
+function isUnarchivedCommander(agent: HostAgent) {
+  return !isArchivedSession(agent) && !agent.background && resolveSessionIdentity(agent).isCommander;
+}
+
 async function scanWorkspaceCommanders(
   paseo: PaseoApi, workspaceId: string, homeDir: string, agentId?: string | null, signal?: AbortSignal,
 ) {
@@ -271,13 +279,19 @@ async function scanWorkspaceCommanders(
     const active = target && isActiveCommander(target) ? target : undefined;
     const { aborted } = scanAbort.signal;
     const listFailed = !aborted && listed === null;
-    return { agents, visibleAgents, merged, commanders, childLists, refreshed, inferred, target, active, listFailed, aborted };
+    let closedFallback: HostAgent | undefined;
+    if (!active && !aborted && !listFailed) {
+      const closed = merged.filter(item => item.workspaceId === workspaceId && item.status === "closed" && isUnarchivedCommander(item));
+      if (agentId) closedFallback = closed.find(item => item.id === agentId);
+      else if (closed.length === 1) closedFallback = closed[0];
+    }
+    return { agents, visibleAgents, merged, commanders, childLists, refreshed, inferred, target, active, closedFallback, listFailed, aborted };
   } finally {
     signal?.removeEventListener("abort", abort);
   }
 }
 
-type TitleSource = { readonly id: string; readonly title?: string | null };
+type TitleSource = { readonly id: string; readonly title?: string | null; readonly status?: string };
 type TitleDirectory = ReadonlyMap<string, TitleSource>;
 type TitleSnapshot = TitleSource | { agent: TitleSource } | null | undefined;
 type TitleHandle = ReturnType<PaseoApi["agents"]["ref"]> & {
@@ -367,8 +381,10 @@ async function swarmAgentTitles(
   }
 
   // Even a same-daemon move invalidates the whole staged board, including its titles.
+  const allowClosedRootRead = agents.get(rootCommanderId)?.status === "closed";
   if (signal.aborted || !runtime.isReady() || swarmServerId(paseo, rootCommanderId) !== serverId ||
-      !await runtime.verifyWorkspaceCommander(paseo, serverId, rootCommanderId, workspaceId, signal).catch(() => false)) return null;
+      !await runtime.verifyWorkspaceCommander(paseo, serverId, rootCommanderId, workspaceId, signal, allowClosedRootRead)
+        .catch(() => false)) return null;
 
   return () => {
     const agentTitles: WorkspaceSwarmAgentTitle[] = [];
@@ -627,6 +643,8 @@ function modeFailure(reason: string, error: string, reloadRequired = false): Set
   return { ok: false, reason, error, reloaded: false, reloadRequired };
 }
 
+const isReloadableAgentStatus = (status: string) => status === "idle" || status === "closed";
+
 export async function handleSetSessionTeamMode(
   input: SetSessionTeamModeInput, paseo: PaseoApi, getSettings: () => TeamSettingsValues, homeDir: string,
   runtime?: SessionRuntime, ready: () => boolean = () => true,
@@ -637,10 +655,10 @@ export async function handleSetSessionTeamMode(
   return queueCommanderWrite(agentId, async (): Promise<SetSessionTeamModeOutput> => {
     const handle = paseo.agents.ref(agentId);
     const current = (await handle.refresh())?.agent;
-    if (!current || current.id !== agentId || current.archivedAt) return modeFailure("not-found", "当前会话不可用。");
+    if (!current || current.id !== agentId || isArchivedSession(current)) return modeFailure("not-found", "当前会话不可用。");
     if (current.background) return modeFailure("background", "后台会话不能切换或重载团队模式。");
     if (action === "reload_if_idle") {
-      if (current.status !== "idle") return modeFailure("agent-busy", "会话当前正在运行，请等待空闲后再重载。", true);
+      if (!isReloadableAgentStatus(current.status)) return modeFailure("agent-busy", "会话当前正在运行，请等待空闲后再重载。", true);
       try {
         await reloadGeneration(handle, current, runtime);
       } catch {
@@ -688,7 +706,7 @@ export async function handleSetSessionTeamMode(
     let reloaded = false;
     try {
       const latest = (await handle.refresh())?.agent;
-      if (latest?.id === agentId && !latest.archivedAt && latest.status === "idle") {
+      if (latest?.id === agentId && !isArchivedSession(latest) && isReloadableAgentStatus(latest.status)) {
         const live = resolveSessionIdentity(latest);
         if (live.kind === expected.kind && live.parentAgentId === expected.parentAgentId) {
           await reloadGeneration(handle, latest, runtime);
@@ -723,7 +741,7 @@ export async function handleSetSessionTitleManagement(
     if (getStatus() !== "ready") return fail("团队设置尚未就绪。");
     const handle = paseo.agents.ref(agentId);
     const current = (await handle.refresh())?.agent;
-    if (!current || current.id !== agentId || !isActiveCommander(current)) return fail("当前团队指挥会话不可用。");
+    if (!current || current.id !== agentId || !isUnarchivedCommander(current)) return fail("当前团队指挥会话不可用。");
     const allowByDefault = getSettings?.().allowCommanderSessionRename === true;
     state = resolveSessionTitleManagementState(current.title, current.metadata, agentId, { allowByDefault });
     const teamEnabled = (target: HostAgent) => getSettings !== undefined && homeDir !== undefined &&
@@ -735,7 +753,7 @@ export async function handleSetSessionTitleManagement(
       if (!capability.available) return fail(sessionTitleFailureMessage(capability.reason));
       // A cold CLI probe may outlive the caller's identity or its team authorization.
       const live = (await handle.refresh())?.agent;
-      if (live?.id !== agentId || !isActiveCommander(live) ||
+      if (live?.id !== agentId || !isUnarchivedCommander(live) ||
           resolveSessionIdentity(live).parentAgentId !== resolveSessionIdentity(current).parentAgentId ||
           live.title !== current.title) return fail("当前指挥身份或标题已变化，请刷新后重试。");
       if (!teamEnabled(live)) return teamDisabled();
@@ -756,12 +774,12 @@ export async function handleSetSessionTitleManagement(
     markConfiguration(runtime, agentId, sessionModeKey(current.metadata));
     let reloaded = false;
     let currentTitle = current.title;
-    if (current.status === "idle") {
+    if (isReloadableAgentStatus(current.status)) {
       try {
         // A turn may have started during the probe or metadata write. Reload interrupts running turns.
         const latest = (await handle.refresh())?.agent;
         if (latest?.id === agentId) currentTitle = latest.title;
-        if (latest?.id === agentId && latest.status === "idle" && isActiveCommander(latest)) {
+        if (latest?.id === agentId && isReloadableAgentStatus(latest.status) && isUnarchivedCommander(latest)) {
           await reloadGeneration(handle, latest, runtime);
           reloaded = true;
         }
@@ -1311,19 +1329,23 @@ export function registerTeamRpcs(
       const titleReadSeq = swarmRuntime.beginAgentTitleRead();
       const active = resolveSwarmModeState(cache.getSettings().swarmMode).active;
       let workspaceAgents: TitleDirectory | undefined;
+      let closedFallback = false;
       if (!rootCommanderId || !active) {
         const scan = await scanWorkspaceCommanders(paseo, workspaceId, homeDir, rootCommanderId);
-        if (scan.aborted || !scan.active) return missing;
-        rootCommanderId = scan.active.id;
+        const commander = scan.active ?? scan.closedFallback;
+        if (scan.aborted || !commander) return missing;
+        rootCommanderId = commander.id;
+        closedFallback = !!scan.closedFallback;
         workspaceAgents = scan.visibleAgents;
       }
       const serverId = swarmServerId(paseo, rootCommanderId);
       if (!serverId) return missing;
-      if (!active && runtime.loadSwarmRun && (await runtime.loadSwarmRun(paseo, rootCommanderId))?.board.status !== "draining") {
+      if (!active && !closedFallback && runtime.loadSwarmRun &&
+          (await runtime.loadSwarmRun(paseo, rootCommanderId))?.board.status !== "draining") {
         return missing;
       }
       const snapshot = await swarmRuntime.getWorkspaceBoardSnapshot(serviceHost ?? paseo, rootCommanderId, {
-        workspaceId, dashboardVersion, publicMessagesOnly: poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION,
+        workspaceId, dashboardVersion, allowClosedRootRead: true, publicMessagesOnly: poolProjectionVersion === SWARM_POOL_PROJECTION_VERSION,
       });
       if (!snapshot || (snapshot.state ? snapshot.state.serverId : snapshot.serverId) !== serverId) return missing;
       const { summary, dashboard } = snapshot.state
@@ -1401,7 +1423,7 @@ export function registerTeamRpcs(
           const scan = await scanWorkspaceCommanders(paseo, workspaceId, homeDir, undefined, signal);
           if (scan.aborted || !isActive() || receivedRoot) return;
           if (scan.listFailed) return scheduleRetry(attempt);
-          id = scan.active?.id;
+          id = scan.active?.id ?? scan.closedFallback?.id;
         }
         if (id) {
           const sync = await swarmRuntime.subscriptionSync(paseo, resolvedServerId, workspaceId, id, signal);
@@ -1455,10 +1477,16 @@ export function registerTeamRpcs(
         if (!host) return null;
         if (host !== serverId) return false;
         if (!windowState().active) {
-          const state = await boundedRead(() => swarmRuntime.loadRun(serverId, rootCommanderId), abort, 1000);
+          const agent = await readAgentBounded(paseo, rootCommanderId, abort);
+          if (!agent) return null;
+          const state = await boundedRead(async () => {
+            if (agent.status !== "closed") return swarmRuntime.loadRun(serverId, rootCommanderId);
+            const saved = await swarmRuntime.ensureRootProtectionLoaded(serverId, rootCommanderId);
+            return saved.ok ? saved.state : null;
+          }, abort, 1000);
           if (!state || state.corrupted || (state.board.status !== "active" && state.board.status !== "draining")) return false;
         }
-        return swarmRuntime.verifyWorkspaceCommander(paseo, serverId, rootCommanderId, workspaceId, abort);
+        return swarmRuntime.verifyWorkspaceCommander(paseo, serverId, rootCommanderId, workspaceId, abort, true);
       };
       const openedInWindow = windowState().active;
       if (!await verify(opening).catch(() => false) || opening.aborted) throw unavailable();

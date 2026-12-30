@@ -4,7 +4,7 @@
 
 让 Paseo 顶层会话与显式指定的下级指挥（「指挥 / Commander」）**自动知道**自己需要统筹当前工作区项目、如何组建并调度子智能体团队，同时坚持**指挥只负责规划、拆解、派发与验收，不直接修改业务代码**。
 
-v0.22.6 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
+v0.22.7 使用开发 SDK `@getpaseo/plugin@0.22.3`，daemon 和 app 均要求 Paseo `>=0.22.0`。插件由宿主提供运行环境，零运行时第三方依赖，兼容桌面端、Web 与移动端（iOS/Android）及明暗主题、中英文界面。
 
 自 v0.22.1 起，同一 Paseo 宿主的黑板协作文本保留 Web/API 路由和本机文件路径。密钥、密码、带凭据的 URL 和内部票据仍须脱敏。共享投影继续省略私有字段，黑板可见性在同一宿主上仍严格按 Root 隔离。
 
@@ -234,7 +234,7 @@ v0.8.1 新建全栈预设的 `maxConcurrency` 按 `backend`、`frontend`、`advi
   - 插件 RPC 契约（`defineRpc`）：
     - `getProviderCatalogRpc`：读取当前 host 可用 providers / models / modes / features，供设置页下拉选择，避免手写 model ID。
     - `getSessionTeamStateRpc`（`team.session_state`）按 `agentId` 直接刷新，可带 `workspaceId` 和 `cwd` 作为缺省值。返回扁平的 `sessionKind`、角色和指挥来源、冲突原因、归档保护、父 ID、有效策略与显式设置、模板、历史确认、待重载及能力摘要。读直接父标题限 500 ms，失败为 `null`。目标不存在或已归档时读取失败。无打开记录时 `capabilities` 为 `null`。
-    - `setSessionTeamModeRpc`（`team.set_session_mode`）按会话串行，直接刷新后验证身份。合法指挥可选 `auto` 清除会话开关与模板、`off` 关闭、`preset` 启用指定有效模板，均保留身份。无管理子会话仅可 `enable_nested_commander`，同时写入 kind、启用和指定或当前有效模板。`disable_nested_commander` 清除这三项，标签管理返回 `label-managed` 并建议关闭。失败返回 `ok: false`、`reason` 与 `error`。写后复核，仍为空闲且身份符合预期才重载单一目标，其他情形保留 `pendingReload` 和 `reloadRequired`。前端单会话重载统一传 `{ agentId, action: "reload_if_idle" }`。队列内刷新，非空闲返回 `agent-busy`，重载失败返回 `reload-failed`，均保留 `reloadRequired: true`。此操作不写 metadata。两个 RPC 都不扫描工作区或拉取模型目录。
+    - `setSessionTeamModeRpc`（`team.set_session_mode`）按会话串行，直接刷新后验证身份。合法指挥可选 `auto` 清除会话开关与模板、`off` 关闭、`preset` 启用指定有效模板，均保留身份。无管理子会话仅可 `enable_nested_commander`，同时写入 kind、启用和指定或当前有效模板。`disable_nested_commander` 清除这三项，标签管理返回 `label-managed` 并建议关闭。失败返回 `ok: false`、`reason` 与 `error`。v0.22.7 起，写后复核会话身份和归档状态，目标未归档且状态为 `idle` 或 `closed` 时可以重载。前端对这两种状态提供单会话重载，统一传 `{ agentId, action: "reload_if_idle" }`。手动重载在队列内刷新状态，不写 metadata。忙碌时返回 `agent-busy`，重载失败时返回 `reload-failed`，均保留 `reloadRequired: true`。两个 RPC 都不扫描工作区或拉取模型目录。
     - `getWorkspaceTeamStateRpc` 返回工作区有效预设。若请求指定本工作区活跃指挥，合并该指挥在外部 worktree 的存活直属子智能体，否则合并本工作区全部活跃指挥的外部直属子智能体。按 agent ID 去重，按对应父指挥的有效配置计算偏移。无本地目标父指挥的外部会话排除在结果之外。指定会话时优先使用自身目录。工作区视图仅按本地活跃指挥推断，唯一时返回 `activeCommanderId`、完整生效模板、覆盖和解析后的成员。下级指挥保留真实父 ID，归属独立。
     - `clearSessionOverridesRpc`（`team.clear_session_overrides`）接收指挥 `agentId`，以 `roleId` 清除单角色，或以 `clearAll: true` 清除全部。返回 `ok`、最新生效的 `sessionMemberOverrides` 和可空 `error`。
     - `setSessionTitleManagementRpc`（`team.set_session_title_management`）只接收 `{ agentId, enabled }`，返回授权状态、当前标题、管理基准、能力可用性、`ok`、`error`、`reloaded` 与 `reloadRequired`。`team.workspace_state` 在能确定活跃指挥时提供可选的 `sessionTitleManagement` 摘要，并用 `capabilityReason` 解释不可用的原因。
@@ -479,6 +479,8 @@ Root 可随首批计划提交 `brief`，Root 黑板持久保存 `briefMode`，�
 #### v0.20.0 看板只读投影与目录失效
 
 `team.workspace_state` 声明 `dashboardVersion: 1` 后，客户端才在 `team.swarm_board_detail` 和 `team.swarm_changes` 中请求该版本并订阅目录变化。旧服务端沿用原输入和黑板订阅。V1 由 `server/swarm-dashboard.ts` 的 `buildSwarmDashboardProjection` 基于同次 Root 扫描、绑定和可见消息创建，只读 DTO `SwarmDashboardProjectionV1` 随响应返回，运行快照仍为 v1。客户端按 Root、`runId`、`generation` 和 `revision` 核对投影与黑板。
+
+v0.22.7 起，已关闭但未归档的工作区顶层指挥仍可作为仪表盘的读取目标。通过宿主和工作区归属校验后，V1 详情返回空看板或该 Root 的已有运行快照。
 
 | 数据 | 来源、边界与排序 |
 | --- | --- |

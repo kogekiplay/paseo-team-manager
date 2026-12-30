@@ -1881,7 +1881,8 @@ function TeamPanelView({
     return state.agents.find((item) => item.agentId === agentId)?.status ?? null;
   }, [agentStatus, agentId, state]);
 
-  const canReloadSession = effectiveAgentStatus === "idle";
+  const canReloadSession =
+    effectiveAgentStatus === "idle" || effectiveAgentStatus === "closed";
 
   const canArchiveStaleForCommander = useMemo(() => {
     const trimmedId = agentId?.trim();

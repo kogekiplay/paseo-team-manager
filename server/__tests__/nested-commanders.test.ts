@@ -9,7 +9,9 @@ import { DesktopQaCoordinator } from "../desktop-qa-lock.ts";
 import { createDesktopQaLockTool } from "../desktop-qa-tool.ts";
 import type { HostAgent, HostAgentListOptions, HostPaseoApi } from "../paseo-types.ts";
 import type { SessionRuntime } from "../hooks.ts";
-import { handleRosterCallDetail, handleSessionTeamState, handleSetSessionTeamMode, handleWorkspaceTeamState } from "../rpc.ts";
+import {
+  handleRosterCallDetail, handleSessionTeamState, handleSetSessionTeamMode, handleSetSessionTitleManagement, handleWorkspaceTeamState,
+} from "../rpc.ts";
 import {
   autoArchiveCommanderSubagents, clearCommanderSessionOverrides, createRosterTool, createUpdateMemberModelTool,
   handleArchiveStaleSubagents, listCommanderDriftedSubagents, resolveAgentLiveRosterSnapshot,
@@ -475,7 +477,7 @@ test("reload_if_idle refreshes one target, refuses live turns and remembers fail
   const a = row("A");
   const f = host(a, row("archived", {}, { archivedAt: "2026-01-01" }), row("bg", {}, { background: true }));
   const reload = (id = "A") => f.change(id, "reload_if_idle");
-  for (const status of ["running", "initializing", "closed", "error"] as const) {
+  for (const status of ["running", "initializing", "error"] as const) {
     a.status = status;
     assert.deepEqual(await reload(), { ok: false, reason: "agent-busy", error: "会话当前正在运行，请等待空闲后再重载。",
       reloaded: false, reloadRequired: true });
@@ -492,6 +494,31 @@ test("reload_if_idle refreshes one target, refuses live turns and remembers fail
   assert.deepEqual(f.reloaded, ["A"]);
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.scans, []);
+});
+
+test("a closed session reloads manually and after mode or title changes unless a turn starts", async () => {
+  const a = row("A", {}, { status: "closed" });
+  const f = host(a);
+  const reloaded = { ok: true, reloaded: true, reloadRequired: false };
+  assert.partialDeepStrictEqual(await f.change("A", "reload_if_idle"), reloaded);
+  assert.partialDeepStrictEqual(await f.change("A", "preset", alternate.id), reloaded);
+  assert.partialDeepStrictEqual(await f.state("A"), { explicitPresetId: alternate.id, pendingReload: false });
+  f.hooks.serverId = "local";
+  const toggleTitle = (enabled: boolean) => handleSetSessionTitleManagement({ agentId: a.id, enabled }, f.paseo, () => "ready", {
+    probe: async () => ({ available: true }), rename: async () => assert.fail("unexpected rename"), clearCache() {},
+  }, () => settings, home);
+  assert.partialDeepStrictEqual(await toggleTitle(true), reloaded);
+  assert.deepEqual(f.reloaded, ["A", "A", "A"]);
+  f.hooks.onWrite = () => { a.status = "running"; };
+  const deferred = { ok: true, reloaded: false, reloadRequired: true };
+  assert.partialDeepStrictEqual(await toggleTitle(false), deferred);
+  a.status = "closed";
+  assert.partialDeepStrictEqual(await f.change("A", "off"), deferred);
+  assert.equal((await f.state("A")).pendingReload, true);
+  Object.assign(a, { status: "closed", archived: true });
+  assert.equal((await f.change("A", "reload_if_idle")).reason, "not-found");
+  assert.equal((await toggleTitle(true)).ok, false);
+  assert.deepEqual(f.reloaded, ["A", "A", "A"]);
 });
 
 test("roster discards a catalog if the commander becomes conflicting or disabled during lookup", async () => {

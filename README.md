@@ -1,6 +1,6 @@
 # Paseo Team Manager
 
-Paseo Team Manager v0.22.6 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
+Paseo Team Manager v0.22.7 gives top-level and nested Commanders independent team rosters. Both the Paseo daemon and app require `>=0.22.0`. The plugin pins the development SDK to `0.22.3` and declares zero third-party runtime dependencies. It supports Paseo desktop, web, iOS, and Android clients, including light and dark themes and English and Simplified Chinese interfaces.
 
 Starting in v0.22.1, collaboration text on the same Paseo host's Swarm board preserves web and API routes and local file paths. Swarm still redacts secrets such as keys, passwords, URLs with embedded credentials and internal tickets. Private fields remain outside shared projections, and board visibility still enforces strict isolation between Roots on the same host.
 
@@ -59,7 +59,7 @@ Starting in v0.22.1, title-based role detection skips the built-in `[Handoff]` a
 
 Each Commander uses its own workspace, directory and model overrides. The global switch gates all teams. A session choice takes priority over workspace ID, directory overrides and exclusions. Otherwise nested Commanders default to enabled and roots follow `autoApplyToNewTopLevelAgents`. The Commander checks session metadata, the preset label, the workspace override and the default in order, using the first valid preset. If A delegates to Commander B and B dispatches C, only B counts C in capacity, drift and cleanup.
 
-For a single session, `team.session_state` refreshes the target and may read its direct parent's title. `team.set_session_mode` accepts `auto`, `off`, `preset`, `enable_nested_commander`, `disable_nested_commander` and `reload_if_idle`. Confirm an unmanaged child with `enable_nested_commander`. Turning it off preserves its identity. Only metadata-managed Commanders can relinquish that identity. Use `off` for label-managed Commanders. A change reloads only the affected idle session after a fresh check. For a busy session, `pendingReload` stays set until the matching configuration opens. To apply it later, call `team.set_session_mode` with `{ agentId, action: "reload_if_idle" }`. The server checks the current status without changing metadata. A busy session returns `agent-busy`. A failed launch returns `reload-failed` and preserves the pending change even if the open hook ran. Providers can limit tools or prompt injection independently.
+For a single session, `team.session_state` refreshes the target and may read its direct parent's title. `team.set_session_mode` accepts `auto`, `off`, `preset`, `enable_nested_commander`, `disable_nested_commander` and `reload_if_idle`. Confirm an unmanaged child with `enable_nested_commander`. Turning it off preserves its identity. Only metadata-managed Commanders can relinquish that identity. Use `off` for label-managed Commanders. Starting in v0.22.7, a team mode change or a manual reload can reopen the affected session after a fresh check confirms that it is idle or closed and unarchived. The Reload button is available for both states. For a busy session, `pendingReload` stays set until the matching configuration opens. To apply it later, call `team.set_session_mode` with `{ agentId, action: "reload_if_idle" }`. The server checks the current status without changing metadata. A busy session returns `agent-busy`. A failed launch returns `reload-failed` and preserves the pending change even if the open hook ran. Providers can limit tools or prompt injection independently.
 
 Only a parent subscribes to its direct children. Attaching a child defaults to `subscribe=true`. Before reusing a child, call `subscribe_agent`. Sending a message leaves subscriptions unchanged. Dispatch a batch, end the turn and wait for Paseo to deliver final reports. Children may use `send_agent_prompt` for progress, blockers or questions. Avoid polling, reverse subscriptions and acknowledgement messages.
 
@@ -603,7 +603,7 @@ Two Roots on the same host cannot claim overlapping paths in the same physical w
 
 #### Follow a run
 
-Open `/team dashboard` for the full-width, Antigravity-style Swarm Dashboard. In v0.22.0 its four tabs share a live view of the selected Root’s task and worker pools.
+Open `/team dashboard` for the full-width, Antigravity-style Swarm Dashboard. In v0.22.0 its four tabs share a live view of the selected Root’s task and worker pools. Starting in v0.22.7, the dashboard shows an empty board or the existing run snapshot even when the workspace's unarchived Root session is closed.
 
 | Tab | What you can do |
 | --- | --- |

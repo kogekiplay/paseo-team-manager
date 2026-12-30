@@ -1380,11 +1380,24 @@ test("workspace state only probes enabled teams with an unambiguous active comma
   assert.deepEqual(calls.probes, []);
 });
 
+test("an unarchived closed commander reloads when title authorization is granted or revoked", async (t) => {
+  const { dispose, current, toggle, calls } = setupSessionTitleEntry();
+  t.after(dispose);
+  current.status = "closed";
+  const reloaded = { ok: true, reloaded: true, reloadRequired: false };
+  assert.partialDeepStrictEqual(await toggle(true), { ...reloaded, status: "active" });
+  assert.ok(current.metadata[METADATA_KEYS.managedTitle]);
+  assert.equal(calls.reloads, 1);
+  assert.partialDeepStrictEqual(await toggle(false), { ...reloaded, status: "disabled" });
+  assert.equal(current.metadata[METADATA_KEYS.managedTitle], undefined);
+  assert.equal(calls.reloads, 2);
+});
+
 test("authorization fails closed on invalid settings, unavailable sessions, host mismatch or metadata errors", async (t) => {
   const f = setupSessionTitleEntry();
   t.after(f.dispose);
   for (const fields of [
-    { status: "closed" }, { archivedAt: snapshotDate }, { parentAgentId: "parent" },
+    { status: "closed", archivedAt: snapshotDate }, { archivedAt: snapshotDate }, { parentAgentId: "parent" },
     { labels: { [PARENT_AGENT_ID_LABEL]: "parent" } }, { background: true }, { id: "other" },
   ]) {
     const original = f.handle.refresh;

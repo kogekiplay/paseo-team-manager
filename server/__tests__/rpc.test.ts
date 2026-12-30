@@ -2263,6 +2263,79 @@ for (const stage of ["empty", "active", "draining"]) {
   });
 }
 
+test("v1 detail and sync can read a sleeping commander without making it active", async t => {
+  const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const scope = { workspaceId: root.workspaceId };
+  const detail = async (rootCommanderId?: string) => getSwarmBoardDetailRpc.output.parse(
+    await handlers.get(getSwarmBoardDetailRpc.name)!({ ...scope, rootCommanderId, dashboardVersion: 1 }, { paseo }));
+  const sleeping = { ...root, status: "closed" as const, title: "Sleeping" };
+  rows[0] = sleeping;
+  const empty = await detail();
+  assert.partialDeepStrictEqual(empty, {
+    ok: true, found: false, board: null, dashboard: { rootCommanderId: root.id, runId: null },
+    agentTitles: [{ agentId: root.id, title: sleeping.title }],
+  });
+  const panel = getWorkspaceTeamStateRpc.output.parse(await handlers.get(getWorkspaceTeamStateRpc.name)!(scope, { paseo }));
+  assert.equal(panel.activeCommanderId, null);
+  const events: SwarmUpdatesEvent[] = [];
+  const stop = await handlers.get(swarmUpdatesSubscription.name)!(scope, {
+    paseo, signal: t.signal, push: async event => { events.push(swarmUpdatesSubscription.event.parse(event)); },
+  });
+  assert.ok(typeof stop === "function");
+  await t.waitFor(() => assert.equal(events.length, 1));
+  stop();
+  assert.partialDeepStrictEqual(events[0], { reason: "sync", rootCommanderId: root.id, runId: null });
+
+  rows.push({ ...sleeping, id: "second" });
+  const unavailable = { ok: false, found: false, board: null, error: "swarm-board-unavailable" };
+  assert.deepEqual(await detail(), unavailable);
+  assert.deepEqual(await detail(root.id), empty);
+  rows[1] = { ...root, id: "live" };
+  assert.equal((await detail()).dashboard?.rootCommanderId, "live");
+  rows.length = 0;
+  assert.deepEqual(await detail(), unavailable);
+  for (const patch of [
+    { archivedAt: recordedAt }, { background: true }, { workspaceId: "other" },
+    { metadata: { [METADATA_KEYS.teamEnabled]: false } },
+    { parentAgentId: "parent", labels: { [LABEL_KEYS.kind]: "commander", [LABEL_KEYS.role]: "backend" } },
+  ]) {
+    rows[0] = { ...sleeping, ...patch };
+    assert.deepEqual(await detail(), unavailable);
+    assert.deepEqual(await detail(root.id), unavailable);
+  }
+});
+
+test("a sleeping commander's saved board, history and changes load at the same revision", async t => {
+  const { values, runtime, store, root, rows, paseo } = await swarmRpcFixture(t);
+  const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
+  t.after(() => handlers.services.dispose());
+  const plan = await runtime.planDispatch(paseo, root, {
+    operationId: "plan", tasks: [{ taskId: "api", roleId: "backend", title: "API", goal: "Test" }],
+  });
+  if (!plan.ok) assert.fail(plan.code);
+  rows[0] = { ...root, status: "closed" };
+  const saved = store.getState("local", root.id)!;
+  const scope = { workspaceId: root.workspaceId, rootCommanderId: root.id };
+  const detail = getSwarmBoardDetailRpc.output.parse(await handlers.get(getSwarmBoardDetailRpc.name)!({
+    ...scope, dashboardVersion: 1, poolProjectionVersion: 1,
+  }, { paseo }));
+  assert.ok(detail.ok && detail.board);
+  assert.equal(detail.board.runId, plan.runId);
+  const cursor = { ...scope, runId: detail.board.runId, generation: detail.board.generation };
+  const history = getSwarmEventsRpc.output.parse(await handlers.get(getSwarmEventsRpc.name)!(cursor, { paseo }));
+  const delta = getSwarmChangesRpc.output.parse(await handlers.get(getSwarmChangesRpc.name)!({
+    ...cursor, afterSeq: 0, dashboardVersion: 1, poolProjectionVersion: 1,
+  }, { paseo }));
+  for (const page of [history, delta]) {
+    assert.partialDeepStrictEqual(page, { ok: true, needsResync: false, revision: saved.board.revision, runId: plan.runId });
+    assert.equal(page.eventSeq, detail.board.eventSeq);
+  }
+  assert.equal(delta.dashboard?.rootCommanderId, root.id);
+  assert.equal(store.getState("local", root.id), saved);
+});
+
 test("v1 detail distinguishes an empty run, scopes titles to the Root and refreshes them at a fixed cursor", async t => {
   const { values, runtime, root, rows, paseo } = await swarmRpcFixture(t);
   const handlers = registeredHandlers(undefined, undefined, () => values, undefined, runtime);
@@ -2479,6 +2552,19 @@ async function liveDirectory(t: TestContext, durationMs?: number) {
     agent: { ...root, id: "child", parentAgentId: root.id } } });
   return { ...f, tick, events, start, change, release, detach, controller, handlers };
 }
+
+test("directory updates follow a sleeping commander until archive", async t => {
+  const { start, change, tick, root, events } = await liveDirectory(t);
+  Object.assign(root, { status: "closed" });
+  await start();
+  change();
+  await tick(350);
+  assert.deepEqual(events, ["sync", "dirty"]);
+  Object.assign(root, { archivedAt: recordedAt });
+  change();
+  await tick(350);
+  assert.deepEqual(events, ["sync", "dirty", "revoked"]);
+});
 
 test("a merged directory change survives host lookup errors and an independent AbortError without another update", async t => {
   const { start, change, tick, events, paseo, root, controller, release } = await liveDirectory(t);

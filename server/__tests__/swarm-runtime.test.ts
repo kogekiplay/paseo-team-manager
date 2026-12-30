@@ -2167,6 +2167,46 @@ test("legacy snapshots and changes redact historical plural targets before dropp
   assert.deepEqual(page?.recentMessages, summary.recentMessages);
 });
 
+test("closed Root dashboards read the saved revision without recovery or write access", async t => {
+  const { runtime, paseo, rows, dispatch, board, state, directory, options } = await fixture(t);
+  const planned = success(await dispatch(plan("sleeping")));
+  success(await board({ action: "post", messageKind: "finding", operationId: "progress",
+    expectedVersion: planned.revision, body: "Private progress", summary: "Work started" }));
+  rows[0] = { ...root, status: "closed" };
+  await runtime.onAgentEnded(paseo, { id: root.id });
+  const saved = state();
+  const path = join(directory, fileName("local", root.id));
+  const disk = await readFile(path);
+  const scope = { dashboardVersion: 1, workspaceId: root.workspaceId } as const;
+  assert.equal(await runtime.getWorkspaceBoardSnapshot(paseo, root.id, scope), null);
+  const load = t.mock.method(runtime["store"], "ensureLoaded");
+  const recover = t.mock.fn(runtime["recoverWork"].bind(runtime));
+  runtime["recoverWork"] = recover;
+  const read = { ...scope, allowClosedRootRead: true };
+  const snapshot = await runtime.getWorkspaceBoardSnapshot(paseo, root.id, read);
+  assert.ok(snapshot?.state);
+  assert.equal(snapshot.agentsById.get(root.id)?.status, "closed");
+  assert.equal(snapshot.state, saved);
+  assert.equal(snapshot.dashboard.runId, planned.runId);
+  assert.equal(snapshot.summary.revision, saved.board.revision);
+  assert.equal(snapshot.summary.tasks[0].taskId, "sleeping");
+  assert.equal(snapshot.summary.recentMessages[0]?.body, "Work started");
+  assert.ok(load.mock.callCount() > 0);
+  assert.ok(load.mock.calls.every(call => call.arguments[2]?.readOnly === true));
+  assert.equal(recover.mock.callCount(), 0);
+  assert.equal(state(), saved);
+  denied(await dispatch(plan("forbidden")), "FORBIDDEN_ROLE");
+  denied(await board({ action: "post", operationId: "forbidden", messageKind: "finding",
+    expectedVersion: saved.board.revision, body: "Blocked" }), "FORBIDDEN_ROLE");
+  assert.equal(state(), saved);
+  const cold = new SwarmRuntimeService(options);
+  t.after(() => cold.dispose());
+  const restored = await cold.getWorkspaceBoardSnapshot(paseo, root.id, read);
+  assert.deepEqual(restored?.dashboard, snapshot.dashboard);
+  assert.equal(restored?.state?.reconciled, false);
+  assert.deepEqual(await readFile(path), disk);
+});
+
 test("dashboard absence is authoritative only after an active Root and its workspace are revalidated", async t => {
   const { env, runtime, paseo, rows } = await fixture(t);
   const options = { workspaceId: root.workspaceId, dashboardVersion: 1 } as const;

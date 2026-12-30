@@ -655,7 +655,7 @@ export function deriveComposerTeamPillView(
 
   const effectiveGlobalEnabled = input.globalEnabled && s.globalEnabled;
   const showPendingReload = s.pendingReload === true;
-  const canReloadNow = showPendingReload && liveStatus === "idle";
+  const canReloadNow = showPendingReload && (liveStatus === "idle" || liveStatus === "closed");
   const capabilitiesLimited = s.capabilities?.limited === true;
   const capabilityReasons = s.capabilities?.reasons ?? [];
   const disabledTools = s.capabilities?.disabledTools ?? [];

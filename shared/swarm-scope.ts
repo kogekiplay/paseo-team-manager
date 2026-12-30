@@ -1,4 +1,4 @@
-import { matchesParentAddress, normalizeLabelKey, readLabelValue, resolveSessionIdentity, type SessionIdentity } from "./policy.ts";
+import { normalizeLabelKey, readLabelValue, resolveSessionIdentity, type SessionIdentity } from "./policy.ts";
 import { METADATA_KEYS, PLUGIN_ID } from "./settings.ts";
 import { isCommanderSwarmPoolChild, type SwarmMaxDepth } from "./swarm-mode.ts";
 import type { SwarmBoard } from "./swarm-board.ts";
@@ -218,6 +218,7 @@ interface SwarmScopeOptions {
   localServerId: string | null | undefined;
   maxDepth: SwarmMaxDepth;
   authorizedLeadAgentIds?: ReadonlySet<string>;
+  allowClosedRootRead?: boolean;
 }
 
 export interface SwarmScopedAgent {
@@ -261,13 +262,12 @@ export interface SwarmRootTree {
 }
 
 // Same host checks as the server's hasLocalParent, with the address supplied by the caller.
-function hasLocalParent(
+function hasLocalParentServer(
   agent: SwarmScopeAgentRecord, identity: SessionIdentity, localServerId: SwarmScopeOptions["localServerId"],
 ) {
   const local = localServerId?.trim() || undefined;
   const explicit = agent.parentServerId?.trim();
-  return !!identity.parentAgentId && (!explicit || explicit === local) &&
-    matchesParentAddress(identity, identity.parentAgentId, local);
+  return (!explicit || explicit === local) && (identity.parentServerId === null || identity.parentServerId === local);
 }
 
 const activeStatuses = new Set(["initializing", "idle", "running", "error"]);
@@ -281,7 +281,7 @@ function hasCommanderCycle(
   for (;;) {
     const identity = resolveSessionIdentity(current);
     const parentId = identity.parentAgentId;
-    if (!parentId || !hasLocalParent(current, identity, localServerId)) return false;
+    if (!parentId || !hasLocalParentServer(current, identity, localServerId)) return false;
     if (visited.has(parentId)) return true;
     const parent = lookup(parentId);
     if (!parent || parent.id !== parentId) return false;
@@ -290,10 +290,15 @@ function hasCommanderCycle(
   }
 }
 
-function membershipFailure(agent: SwarmScopeAgentRecord, identity: SessionIdentity): SwarmScopeFailure | null {
+function membershipFailure(
+  agent: SwarmScopeAgentRecord, identity: SessionIdentity, rootRead?: SwarmScopeOptions,
+): SwarmScopeFailure | null {
   if (agent.archived || agent.archivedAt) return "archived";
   if (agent.background) return "background";
-  if (!activeStatuses.has(agent.status)) return "inactive";
+  if (!activeStatuses.has(agent.status)) {
+    if (agent.status !== "closed" || !identity.isCommander || rootRead?.allowClosedRootRead !== true) return "inactive";
+    if (!hasLocalParentServer(agent, identity, rootRead.localServerId)) return "cross-host";
+  }
   if (identity.kind === "conflict") return "role-conflict";
   if (agent.metadata?.[METADATA_KEYS.teamEnabled] === false) return "team-disabled";
   // Title prefixes and historical presets are display hints, not proof of membership.
@@ -341,7 +346,8 @@ export function resolveSwarmMemberRoot(input: SwarmScopeOptions & {
     if (!agent || agent.id !== currentId) return fail("orphan-parent");
     visited.add(currentId);
     const identity = resolveSessionIdentity(agent);
-    const failure = membershipFailure(agent, identity);
+    // A closed Commander can inspect its own board, never authorize a descendant.
+    const failure = membershipFailure(agent, identity, depth === 0 ? input : undefined);
     if (failure === "unmanaged-child") unmanaged = true;
     else if (failure) return fail(failure);
     const markers = parseSwarmAgentMarkers(agent.labels, agent.metadata);
@@ -354,7 +360,7 @@ export function resolveSwarmMemberRoot(input: SwarmScopeOptions & {
       return { ok: true, reason: null, ...hierarchyNode(scoped, member.markers, depth, input) };
     }
     if (!parentId) return fail("orphan-parent");
-    if (!hasLocalParent(agent, identity, localServerId)) return fail("cross-host");
+    if (!hasLocalParentServer(agent, identity, localServerId)) return fail("cross-host");
     if (visited.has(parentId)) return fail("cycle");
     if (knownRunId != null && markers.runId !== knownRunId.trim()) return fail("run-mismatch");
     currentId = parentId;
@@ -386,14 +392,14 @@ export function buildSwarmRootTree(input: SwarmScopeOptions & {
     const identity = resolveSessionIdentity(agent);
     directory.set(agent.id, { agent, identity });
     const parentId = identity.parentAgentId;
-    if (!parentId || !hasLocalParent(agent, identity, localServerId)) continue;
+    if (!parentId || !hasLocalParentServer(agent, identity, localServerId)) continue;
     const siblings = children.get(parentId) ?? new Set<string>();
     siblings.add(agent.id);
     children.set(parentId, siblings);
   }
 
   const root = directory.get(rootCommanderId);
-  if (!root?.identity.isCommander || membershipFailure(root.agent, root.identity)) return tree;
+  if (!root?.identity.isCommander || membershipFailure(root.agent, root.identity, input)) return tree;
   if (root.identity.parentAgentId &&
       hasCommanderCycle(root.agent, new Set([rootCommanderId]), localServerId, id => directory.get(id)?.agent)) return tree;
   const commander = scopedAgent(root.agent, root.identity, rootCommanderId, localServerId);

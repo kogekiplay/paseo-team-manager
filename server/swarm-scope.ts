@@ -266,6 +266,8 @@ export interface ResolveLiveSwarmContextInput {
   homeDir?: string;
   signal?: AbortSignal;
   scanResult?: SwarmHostScanResult;
+  /** The dashboard may inspect a closed Commander only as that Commander. */
+  allowClosedRootRead?: boolean;
   /** Runtime discovery distinguishes failed lookups from missing members. Standalone scope checks deny both as orphans. */
   reportRefreshFailures?: boolean;
   normalizeBindings?: (serverId: string, rootCommanderId: string, directory: Map<string, SwarmHostAgentRecord>) => Promise<void>;
@@ -357,8 +359,8 @@ async function completeRootAncestors(
 }
 
 async function completeChain(
-  paseo: HostPaseoApi, agents: Map<string, SwarmHostAgentRecord>, actorAgentId: string,
-  localServerId: string, signal?: AbortSignal,
+  paseo: HostPaseoApi, agents: Map<string, SwarmHostAgentRecord>, localServerId: string,
+  { actorAgentId, signal, allowClosedRootRead }: ResolveLiveSwarmContextInput,
 ) {
   let id = actorAgentId;
   const visited = new Set<string>();
@@ -380,7 +382,8 @@ async function completeChain(
       agents.set(id, record);
     }
     const identity = resolveSessionIdentity(record);
-    if (record.archived || record.archivedAt || record.background || record.status === "closed" ||
+    if (record.status === "closed" && !(allowClosedRootRead === true && depth === 0 && identity.isCommander)) return;
+    if (record.archived || record.archivedAt || record.background ||
         !identity.parentAgentId || identity.kind === "conflict" ||
         hasForeignParent(record, localServerId)) return;
     if (identity.isCommander) {
@@ -454,7 +457,7 @@ export async function resolveLiveSwarmContext(
   if (source?.paseo !== paseo || (source.serverId && source.serverId !== localServerId)) return fail("cross-host");
   const directory = new Map(scan.agentsById);
   try {
-    const failure = await completeChain(paseo, directory, actorAgentId, localServerId, signal);
+    const failure = await completeChain(paseo, directory, localServerId, input);
     if (failure) return fail(failure);
   } catch (error) {
     if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return fail("aborted");
@@ -466,7 +469,6 @@ export async function resolveLiveSwarmContext(
   if (currentServerId !== localServerId) return fail("cross-host");
 
   const swarm = resolveSwarmModeState(settings.swarmMode, input.nowMs);
-  const scope = { localServerId, maxDepth: swarm.maxDepth, authorizedLeadAgentIds };
   if (input.normalizeBindings) {
     let ancestor = directory.get(actorAgentId);
     for (let depth = 0; ancestor && depth <= 2; depth++) {
@@ -478,6 +480,10 @@ export async function resolveLiveSwarmContext(
       ancestor = identity.parentAgentId ? directory.get(identity.parentAgentId) : undefined;
     }
   }
+  const actor = directory.get(actorAgentId);
+  const allowClosedRootRead = input.allowClosedRootRead === true && actor?.status === "closed" &&
+    resolveSessionIdentity(actor).isCommander;
+  const scope = { localServerId, maxDepth: swarm.maxDepth, authorizedLeadAgentIds, allowClosedRootRead };
   const resolution = resolveSwarmMemberRoot({ ...scope, agentId: actorAgentId, agentsById: directory, knownRunId });
   if (!resolution.ok) return fail(resolution.reason);
   const { rootCommanderId } = resolution;
@@ -490,7 +496,7 @@ export async function resolveLiveSwarmContext(
   const capabilities = resolveSwarmCapabilities({
     roleKind: member.roleKind, maxDepth: swarm.maxDepth, swarmActive: swarm.active,
     allowLeadSpawn: input.allowLeadSpawn === true && !tree.frozenBranchAgentIds.has(actorAgentId),
-    hasNativeCreate: input.hasNativeCreate === true, isReadOnlyRole: input.isReadOnlyRole === true,
+    hasNativeCreate: input.hasNativeCreate === true, isReadOnlyRole: input.isReadOnlyRole === true || root.status === "closed",
   });
 
   // Capacity includes overflow and unmanaged rows. Only verified members can satisfy a reservation.

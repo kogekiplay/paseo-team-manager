@@ -320,7 +320,7 @@ describe("v0.12.0 ComposerTeamPill view-model derivation", () => {
     assert.equal(labelManaged.disableNestedCommanderBlockedByLabel, true);
   });
 
-  it("handles team-member, conflict, pendingReload idle gating, and capabilities.limited accurately", () => {
+  it("handles team-member, conflict, pendingReload status gating, and capabilities.limited accurately", () => {
     const member = deriveComposerTeamPillView({
       globalEnabled: true,
       settingsLoaded: true,
@@ -360,30 +360,24 @@ describe("v0.12.0 ComposerTeamPill view-model derivation", () => {
     assert.equal(conflict.conflictReason, "role-and-commander-conflict");
     assert.equal(conflict.tone, "danger");
 
-    // pendingReload: only allows immediate reload when live status is strictly idle
-    const pendingIdle = deriveComposerTeamPillView({
+    const pendingReload = (liveStatus: string) => deriveComposerTeamPillView({
       globalEnabled: true,
       settingsLoaded: true,
       agentReady: true,
-      liveStatus: "idle",
+      liveStatus,
       sessionState: makeSessionState({ pendingReload: true, status: "idle" }),
       loading: false,
       error: null,
     });
-    assert.equal(pendingIdle.showPendingReload, true);
-    assert.equal(pendingIdle.canReloadNow, true);
-    assert.equal(pendingIdle.tone, "warning");
+    for (const status of ["idle", "closed"]) {
+      const pending = pendingReload(status);
+      assert.equal(pending.showPendingReload, true);
+      assert.equal(pending.canReloadNow, true);
+      assert.equal(pending.tone, "warning");
+    }
 
-    for (const busyStatus of ["running", "initializing", "error", "closed"]) {
-      const pendingBusy = deriveComposerTeamPillView({
-        globalEnabled: true,
-        settingsLoaded: true,
-        agentReady: true,
-        liveStatus: busyStatus,
-        sessionState: makeSessionState({ pendingReload: true, status: "idle" }),
-        loading: false,
-        error: null,
-      });
+    for (const busyStatus of ["running", "initializing", "error"]) {
+      const pendingBusy = pendingReload(busyStatus);
       assert.equal(pendingBusy.showPendingReload, true);
       assert.equal(
         pendingBusy.canReloadNow,
@@ -969,6 +963,7 @@ describe("v0.12.0 agent-context /team slash command and toggle command planning"
     assert.ok(teamPanel.includes("resolveSessionIdentity"));
     assert.ok(teamPanel.includes("collectLocalCommanderIds"));
     assert.ok(teamPanel.includes('effectiveAgentStatus === "idle"'));
+    assert.ok(teamPanel.includes('effectiveAgentStatus === "closed"'));
     assert.ok(
       teamPanel.includes(
         'key={`role-group:${entry.parentAgentId ?? "none"}:${entry.roleId}`}',
