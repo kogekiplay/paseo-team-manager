@@ -126,7 +126,7 @@ async function fixture(t: TestContext, faults: {
       },
       timeline: { refetch: async () => {
         if (store.isRootLockHeld()) failures.push("timeline under lock");
-        return { agentId: id, projection: "canonical", entries: timeline.get(id) ?? [] };
+        return { agentId: id, projection: "projected", entries: timeline.get(id) ?? [] };
       } },
       async send(text: string, options: typeof sends[number]["options"]) {
         if (store.isRootLockHeld()) failures.push("send under lock");
@@ -3193,7 +3193,7 @@ test("v0.21.1 stale timeline reads cannot pause a successor, a reopened session 
       if (actor.id === id && !started) Object.assign(handle.timeline, { refetch: async () => {
         started = true;
         await wait;
-        return { agentId: id, projection: "canonical", entries: [
+        return { agentId: id, projection: "projected", entries: [
           { turnId, timestamp: new Date().toISOString(), item: { type: "assistant_message", text: "request failed (code 503)" } },
         ] };
       } });

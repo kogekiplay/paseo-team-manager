@@ -15,7 +15,8 @@ import {
   consumeSwarmCreate, swarmDispatchGenerations, swarmOpenReceipt, SwarmDispatchCoordinator, SWARM_LAUNCH_DIGEST_KEY,
   type SwarmDispatchContext,
 } from "../swarm-dispatch.ts";
-import { digest, SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
+import { digest, probeSwarmDispatch, SWARM_WORKSPACE_RECEIPT_KEY, workspaceRequestDigest } from "../swarm-dispatch-recovery.ts";
+import { agentMessageItem } from "./test-helpers.ts";
 import { modeCapabilityProfile, type SwarmCrossProviderOptions } from "../swarm-mode-ceiling.ts";
 import { SwarmStore, type SwarmRootRuntimeState } from "../swarm-store.ts";
 import {
@@ -103,9 +104,9 @@ function fixture(t: TestContext, directory = process.cwd()) {
         return { items: [...queues].map(id => ({ id })) };
       } },
       timeline: { refetch: async () => ({
-        projection: "canonical", agentId: id, entries: [...confirmed].map(callId => ({ item: {
-          type: "tool_call", status: "completed", callId, agentMessage: { event: "message", sender: { id: "root", serverId } },
-        } })),
+        projection: "projected", agentId: id, entries: [...confirmed].map(messageId => ({
+          item: agentMessageItem(messageId, rootCommanderId),
+        })),
       }) },
       async send(_text: string, { messageId }: { messageId: string }) {
         const job = state.workerDispatchJobs.find(item => item.preallocatedAgentId === id)!;
@@ -449,6 +450,41 @@ test("cold creation with a durable open receipt binds after refresh and sends on
   assert.equal(result.state, "queued", JSON.stringify(result));
   assert.deepEqual(f.sends, [job.initialMessageId]);
   assert.equal(f.requests.length, 1);
+});
+
+test("welcome receipts require a completed delivery from the expected sender on the same timeline", async () => {
+  const job = { serverId, preallocatedAgentId: "worker", parentAgentId: rootCommanderId, initialMessageId: "welcome" };
+  const agentId = job.preallocatedAgentId;
+  const delivery = agentMessageItem(job.initialMessageId, rootCommanderId);
+  const tail = { agentId, projection: "projected", epoch: "one", hasOlder: true, window: { minSeq: 1 }, entries: [] };
+  const check = async (item: unknown, overrides = {}) => {
+    const requests: unknown[] = [];
+    const paseo = { agents: { ref: () => ({
+      address: { serverId }, refresh: async () => ({ agent: { id: agentId } }), queue: { list: async () => ({ items: [] }) },
+      timeline: { refetch: async (request: { direction: string }) => {
+        requests.push(request);
+        return request.direction === "tail" ? tail : { ...tail, entries: [{ item }], ...overrides };
+      } },
+    }) } } as unknown as HostPaseoApi;
+    const result = await probeSwarmDispatch(paseo, job);
+    assert.equal(result.status, "found");
+    assert.equal(requests.length, 2);
+    assert.partialDeepStrictEqual(requests[1], { direction: "after", cursor: { epoch: tail.epoch, seq: 0 }, projection: "projected" });
+    return result.queued;
+  };
+  assert.ok(await check(delivery));
+  assert.ok(await check({ ...delivery, callId: "legacy", messageId: job.initialMessageId }));
+  assert.ok(await check({ ...delivery, callId: job.initialMessageId }));
+  assert.ok(await check({ type: "user_message", clientMessageId: "local", messageId: job.initialMessageId }));
+  for (const invalid of [
+    { status: "running" }, { callId: "paseo-change-request:welcome" }, { name: "other" },
+    { agentMessage: { event: "message", sender: { id: "other" } } },
+    { agentMessage: { event: "message", sender: { id: rootCommanderId, serverId: "other" } } },
+  ]) assert.equal(await check({ ...delivery, ...invalid }), false);
+  for (const invalid of [
+    { epoch: "two" }, { projection: "canonical" }, { agentId: "other" }, { staleCursor: true }, { gap: true },
+    { reset: true }, { error: "unavailable" },
+  ]) assert.equal(await check(delivery, invalid), false);
 });
 
 for (const receipt of ["queue", "timeline", "missing"]) {

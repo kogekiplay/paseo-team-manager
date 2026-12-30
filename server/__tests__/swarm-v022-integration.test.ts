@@ -11,7 +11,7 @@ import type { SwarmClaim } from "../../shared/swarm-board.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { resolveSwarmWorkerBinding } from "../hooks.ts";
 import { digest, SWARM_WORKSPACE_RECEIPT_KEY } from "../swarm-dispatch-recovery.ts";
-import { capabilities } from "./test-helpers.ts";
+import { agentMessageItem, capabilities } from "./test-helpers.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
 
@@ -598,6 +598,33 @@ test("a changed resident model or preset requires verification and a retry can c
   assert.ok("claim" in result && result.claim?.taskId === "review");
 });
 
+for (const projection of ["projected", "canonical"]) {
+  test(projection + " welcome consumed before a send timeout lets the resident claim without resending", async t => {
+    const f = await fixture(t);
+    const ref = f.paseo.agents.ref;
+    const sent: string[] = [];
+    f.paseo.agents.ref = agentId => {
+      const handle = ref(agentId);
+      if (agentId === f.root.id) return handle;
+      return Object.assign(handle, {
+        async send(_text: string, options: { messageId: string }) {
+          sent.push(options.messageId);
+          throw new Error("reply timed out after delivery");
+        },
+        timeline: { refetch: async () => ({
+          projection, agentId, entries: sent.map(messageId => ({ item: agentMessageItem(messageId, f.root.id) })),
+        }) },
+      });
+    };
+    await f.plan({ operationId: "start", pool: pool(1), tasks: [task("review")] });
+    const job = f.state().workerDispatchJobs![0];
+    assert.equal(job.phase, "queued");
+    assert.equal(job.inFlightMessageId, null);
+    assert.equal((await f.pull()).taskId, "review");
+    assert.deepEqual(sent, [job.initialMessageId]);
+  });
+}
+
 test("a stable pool survives catalog recovery and restart through worker launch and assignment", async t => {
   const f = await fixture(t);
   await f.plan({ operationId: "enqueue", pool: [], tasks: [task("review")] });
@@ -1047,7 +1074,7 @@ test("an overlapping anonymous failure needs the host's current turn and claim b
   const ref = f.paseo.agents.ref.bind(f.paseo.agents);
   let turnId = "old";
   t.mock.method(f.paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
-    timeline: { refetch: async () => ({ agentId: id, projection: "canonical",
+    timeline: { refetch: async () => ({ agentId: id, projection: "projected",
       entries: [{ turnId, timestamp, item: { type: "assistant_message", text: "API Error: 503" } }] }) },
   }));
   await f.runtime.onAgentTurnAfter(f.paseo, agent, null, "failed");

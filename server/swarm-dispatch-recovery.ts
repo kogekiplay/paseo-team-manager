@@ -204,23 +204,41 @@ export type SwarmDispatchProbe =
 
 type DispatchReceipt = Pick<SwarmDispatchJob, "serverId" | "parentAgentId" | "preallocatedAgentId" | "initialMessageId">;
 
-/** A consumed message may have left the queue before the transport reports a timeout.
- * Only the canonical host page for this recipient can supply the missing receipt. */
-async function confirmedOnTimeline(handle: HostHandle, job: DispatchReceipt, signal: AbortSignal | undefined, timeoutMs: number) {
-  if (!handle.timeline?.refetch) return false;
-  const page = await withSwarmReceiptProbe(job.serverId, () => handle.timeline.refetch({
-    direction: "tail", projection: "canonical", limit: 100,
-  }), signal, timeoutMs);
-  if (page.agentId !== job.preallocatedAgentId || page.projection !== "canonical" || page.staleCursor || page.gap) return false;
+type TimelinePage = Awaited<ReturnType<HostHandle["timeline"]["refetch"]>>;
+
+function hasDispatchReceipt(page: TimelinePage, job: DispatchReceipt) {
+  const { initialMessageId } = job;
   return page.entries.some(({ item }) => {
     if (item.type === "user_message") {
-      return (item.clientMessageId ?? item.messageId) === job.initialMessageId;
+      return item.clientMessageId === initialMessageId || item.messageId === initialMessageId;
     }
-    if (item.type !== "tool_call" || item.status !== "completed" || item.agentMessage?.event !== "message") return false;
+    if (item.type !== "tool_call" || item.status !== "completed" || item.agentMessage?.event !== "message" ||
+        (item.name != null && item.name !== "agent_message")) return false;
     const sender = item.agentMessage.sender;
-    return sender.id === job.parentAgentId && (!sender.serverId || sender.serverId === job.serverId) &&
-      (item.messageId ?? item.callId) === job.initialMessageId;
+    return sender?.id === job.parentAgentId && (!sender.serverId || sender.serverId === job.serverId) &&
+      (item.callId === "paseo-agent-message:" + initialMessageId || (item.messageId ?? item.callId) === initialMessageId);
   });
+}
+
+/** A consumed welcome may have left both the queue and the tail by the time recovery runs. */
+async function confirmedOnTimeline(handle: HostHandle, job: DispatchReceipt, signal: AbortSignal | undefined, timeoutMs: number) {
+  if (!handle.timeline?.refetch) return false;
+  const deadline = Date.now() + timeoutMs;
+  const valid = (page: TimelinePage) => handle.address.serverId === job.serverId && page.agentId === job.preallocatedAgentId &&
+    !page.error && !page.staleCursor && !page.gap && !page.reset;
+  const tail = await withSwarmReceiptProbe(job.serverId, () => handle.timeline.refetch({
+    direction: "tail", projection: "canonical", limit: 100,
+  }), signal, timeoutMs);
+  const { projection, epoch } = tail;
+  if (!valid(tail) || (projection !== "projected" && projection !== "canonical")) return false;
+  if (hasDispatchReceipt(tail, job)) return true;
+  if (!tail.hasOlder || !epoch) return false;
+  // Jump to the first retained page instead of walking an arbitrarily long session.
+  const cursor = { epoch, seq: Math.max(0, (tail.window?.minSeq ?? 1) - 1) };
+  const first = await withSwarmReceiptProbe(job.serverId, () => handle.timeline.refetch({
+    direction: "after", cursor, projection, limit: 100,
+  }), signal, deadline - Date.now());
+  return valid(first) && first.projection === projection && first.epoch === epoch && hasDispatchReceipt(first, job);
 }
 
 /** A missing queue item does not establish non-delivery: it may already have run. */

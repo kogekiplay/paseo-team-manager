@@ -9,6 +9,7 @@ import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
+import { agentMessageItem } from "./test-helpers.ts";
 
 type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
 function createdModel(input: Create) {
@@ -94,7 +95,7 @@ async function fixture(t: { after(cleanup: () => Promise<void>): void }, model =
     return {
       address: { serverId, agentId: id },
       refresh: async () => rows.has(id) ? { agent: rows.get(id) } : null,
-      timeline: { refetch: async () => ({ agentId: id, projection: "canonical", entries: timeline.get(id) ?? [] }) },
+      timeline: { refetch: async () => ({ agentId: id, projection: "projected", entries: timeline.get(id) ?? [] }) },
       queue: {
         list: async () => ({ held: false, items: [...queue.values()].filter(item => item.recipient === id) }),
         async withdraw(messageId: string) {
@@ -184,7 +185,7 @@ async function fixture(t: { after(cleanup: () => Promise<void>): void }, model =
     await before(actor, turnId);
     const timestamp = new Date().toISOString();
     timeline.set(actor.id, [
-      { turnId, timestamp, item: peer ? { type: "tool_call", name: "agent_message" } : { type: "user_message", text: "Continue" } },
+      { turnId, timestamp, item: peer ? agentMessageItem(turnId, root.id) : { type: "user_message", text: "Continue" } },
       { turnId, timestamp, item: { type: "assistant_message", text } },
       ...Array.from({ length: tail }, (_, i) => ({
         timestamp, item: { type: "plugin", id: "row-" + i, pluginId: "team", kind: "status", version: 1, data: {} },
@@ -200,7 +201,7 @@ async function fixture(t: { after(cleanup: () => Promise<void>): void }, model =
     await before(root, turnId);
     const timestamp = new Date().toISOString();
     timeline.set(root.id, [
-      { turnId, timestamp, item: { type: "tool_call", name: "agent_message", text: message.text } },
+      { turnId, timestamp, item: agentMessageItem(message.id, agent().id) },
       { turnId, timestamp, item: { type: "assistant_message", text: "Received" } },
     ]);
     await after(root, turnId, "completed");

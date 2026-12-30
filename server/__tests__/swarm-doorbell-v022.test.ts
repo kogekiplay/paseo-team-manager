@@ -972,7 +972,7 @@ test("a stale turn probe and failed after cannot pause the next resident assignm
   const paseo = { agents: { ref: () => ({ address: { serverId: "local" }, timeline: {
     async refetch() {
       same = false;
-      return { agentId: "a", projection: "canonical", entries: [
+      return { agentId: "a", projection: "projected", entries: [
         { turnId: "turn", item: { type: "assistant_message", text: "API Error: 503" } },
       ] };
     },

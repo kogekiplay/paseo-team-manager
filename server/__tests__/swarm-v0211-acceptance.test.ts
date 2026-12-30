@@ -215,7 +215,7 @@ async function pluginFixture(t: TestContext) {
       refresh: async () => rows.has(id) ? { agent: rows.get(id) } : null,
       queue: { list: async () => ({ held: false, items: [] }) },
       setMetadata: async (patch: object) => Object.assign(rows.get(id)!.metadata, patch),
-      timeline: { refetch: async () => ({ agentId: id, projection: "canonical", entries: [
+      timeline: { refetch: async () => ({ agentId: id, projection: "projected", entries: [
         { turnId, timestamp: new Date().toISOString(), item: { type: "assistant_message", text: raw } },
         { turnId, item: { type: "turn_completed" } },
       ] }) },

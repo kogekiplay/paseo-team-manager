@@ -3012,7 +3012,7 @@ test("dashboard reads leave a failed Root's pending wake untouched until a new u
   t.mock.method(paseo.agents, "ref", (id: string) => Object.assign(ref(id), {
     queue: { list: queue },
     send: async () => { sent.push(id); },
-    timeline: { refetch: async () => ({ agentId: id, projection: "canonical",
+    timeline: { refetch: async () => ({ agentId: id, projection: "projected",
       entries: [{ turnId: "resume", item: { type: "user_message" } }] }) },
   }));
   await runtime.onAgentTurnBefore(paseo, root, "interrupted");
@@ -3222,7 +3222,7 @@ for (const status of ["idle", "missing", "overlapping hooks", "failure first", "
           if (missing) Object.assign(handle, { refresh: async () => null });
           Object.assign(handle, { timeline: { refetch: async () => {
             reads++;
-            return { agentId: id, projection: "canonical", entries: [
+            return { agentId: id, projection: "projected", entries: [
               { turnId: "anonymous", timestamp: new Date(env.now).toISOString(),
                 item: { type: "assistant_message", text: "request failed (code 503)" } },
             ] };

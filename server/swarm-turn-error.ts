@@ -380,15 +380,16 @@ export async function inspectSwarmTurnOutput(input: SwarmTurnProbe & {
     }), signal, timeoutMs);
     const { epoch, projection } = page;
     if (projection !== "canonical" && projection !== "projected") return none;
-    const findUser = input.findUserMessage && turnId != null && projection === "canonical";
+    const findUser = input.findUserMessage && turnId != null;
     // Only an explicit matching turn ID can disambiguate overlapping clock ranges.
     const earliest = turnStartedAtMs == null ? null : turnStartedAtMs - (turnId == null ? 0 : 1_000);
     let beforeSeq = Infinity;
     let targetTurn = turnId;
-    let checkedOutput = false;
+    let lastOutputSeq = -1;
+    let tailSeq = projection === "projected" ? page.endCursor?.seq : undefined;
     for (let reads = 1; ; reads++) {
       if (input.isCurrent?.() === false || ref.address.serverId !== serverId || page.agentId !== agentId) return none;
-      if (page.error || page.projection !== projection || page.epoch !== epoch || page.staleCursor || page.gap ||
+      if (page.error || page.projection !== projection || page.epoch !== epoch || page.staleCursor || page.gap || page.reset ||
           !Array.isArray(page.entries)) return verifyClaim ? none : output;
       const activeTurn = page.agent?.activeTurn?.turnId;
       if (reads === 1 && (page.hasNewer || (turnId && activeTurn && activeTurn !== turnId))) return { turn: "different" };
@@ -401,7 +402,10 @@ export async function inspectSwarmTurnOutput(input: SwarmTurnProbe & {
       for (let i = page.entries.length - 1; i >= 0; i--) {
         const entry = page.entries[i];
         const item = entry.item;
-        if (entry.turnId == null && item.type === "plugin") continue;
+        const plugin = entry.turnId == null && item.type === "plugin";
+        const ignored = plugin || ["notification", "turn_completed"].includes(item.type);
+        if (ignored && tailSeq !== undefined && entry.seqEnd === tailSeq) tailSeq--;
+        if (plugin) continue;
         if (output.turn !== "matched" && turnId == null) targetTurn = entry.turnId;
         if (entry.turnId !== targetTurn) {
           if (output.turn !== "matched") output.turn = "different";
@@ -412,20 +416,19 @@ export async function inspectSwarmTurnOutput(input: SwarmTurnProbe & {
           if (!Number.isFinite(time) || time < input.claimedAtMs) return none;
         }
         output.turn = "matched";
-        if (findUser && item.type === "user_message") {
-          output.userMessage = true;
-          if (!verifyClaim) return output;
-        }
-        if (checkedOutput || ["notification", "turn_completed"].includes(item.type)) continue;
-        // The search for a prompt may continue past a tool call or normal reply.
-        // The search for a terminal error must stop here.
-        checkedOutput = true;
-        if (item.type === "assistant_message" && (earliest == null || Date.parse(entry.timestamp) >= earliest)) {
-          output.code = classifyAssistantTurnError(item.text) ?? undefined;
-        }
-        if (!findUser && !verifyClaim) return output;
+        if (findUser && item.type === "user_message") output.userMessage = true;
+        if (ignored) continue;
+        // Projected rows stay at their first sequence even when a later chunk
+        // or tool update finishes after another row. Only the last output counts.
+        const seq = entry.seqEnd ?? entry.seqStart ?? Infinity;
+        if (seq <= lastOutputSeq) continue;
+        lastOutputSeq = seq;
+        output.code = item.type === "assistant_message" && (earliest == null || Date.parse(entry.timestamp) >= earliest)
+          ? classifyAssistantTurnError(item.text) ?? undefined : undefined;
       }
       if (input.captureOrigin) return output;
+      // An update at the tail can belong to a row anchored on the previous page.
+      if (!verifyClaim && lastOutputSeq >= (tailSeq ?? 0) && (!findUser || output.userMessage)) return output;
       const cursor = page.startCursor;
       if (reads >= MAX_TURN_PAGES || !page.hasOlder || !page.entries.length || !cursor || cursor.epoch !== epoch ||
           !Number.isSafeInteger(cursor.seq) || cursor.seq >= beforeSeq) break;
@@ -445,6 +448,8 @@ export async function inspectSwarmTurnOutput(input: SwarmTurnProbe & {
       if (first.error || first.projection !== projection || first.epoch !== epoch || first.staleCursor ||
           first.reset || first.gap) return output;
       for (const entry of first.entries) {
+        // An after page can replay an updated row anchored before the cursor.
+        if (entry.seqStart <= cursor.seq) continue;
         if (entry.turnId == null && entry.item.type === "plugin") continue;
         if (entry.turnId !== turnId) break;
         if (entry.item.type === "user_message") return { ...output, userMessage: true };

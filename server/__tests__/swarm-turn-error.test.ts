@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import {
-  captureSwarmTurnOrigin, classifyAssistantTurnError, detectSwarmTurnErrorOutput, SWARM_TURN_ERROR_CODES, type SwarmTurnErrorCode,
+  captureSwarmTurnOrigin, classifyAssistantTurnError, detectSwarmTurnErrorOutput, inspectSwarmTurnOutput,
+  SWARM_TURN_ERROR_CODES, type SwarmTurnErrorCode,
 } from "../swarm-turn-error.ts";
 
 // 4c028d5e emitted this as assistant text. Substitute the host and private diagnostic data.
@@ -33,7 +34,7 @@ function host(refetch: (request: unknown) => unknown, address = { serverId: turn
 }
 
 function page(...entries: unknown[]) {
-  return { agentId: turn.agentId, projection: "canonical", entries };
+  return { agentId: turn.agentId, projection: "projected", entries };
 }
 
 test("4c028d5e: classify the embedded upstream timeout and return only the fixed result", async () => {
@@ -632,6 +633,56 @@ test("unscoped plugin rows do not hide a terminal error or extend the search bey
       { turnId: "next", item: { type: "plugin" } }, { turnId: "next", item: { type: "notification" } },
     ]) assert.deepEqual(await probe([boundary], id), undetected);
   }
+});
+
+test("folded rows use the last update to distinguish a terminal error from an earlier one", async () => {
+  const user = { turnId: turn.turnId, seqStart: 5, seqEnd: 5, item: { type: "user_message" } };
+  const error = { ...assistant(proxyFailure), seqStart: 3, seqEnd: 7 };
+  const tool = { turnId: turn.turnId, seqStart: 1, seqEnd: 8, item: { type: "tool_call", status: "completed" } };
+  const read = (...entries: unknown[]) => inspectSwarmTurnOutput({
+    ...turn, findUserMessage: true, paseo: host(async () => page(...entries)),
+  });
+  const failed = await read(error, user);
+  assert.equal(failed.userMessage, true);
+  assert.equal(failed.code, "upstream_timeout");
+  assert.equal((await read(tool, error, user)).code, undefined);
+  assert.equal((await read({ ...error, seqEnd: 4 }, user)).code, undefined);
+  assert.equal((await read(error, user, { ...assistant("Done"), seqStart: 8, seqEnd: 9 })).code, undefined);
+});
+
+test("a folded reply anchored on an older page can end after a user prompt on the tail", async () => {
+  const epoch = "one";
+  const user = { turnId: turn.turnId, seqStart: 18, seqEnd: 18, item: { type: "user_message" } };
+  const paseo = host(async raw => {
+    const request = raw as { direction: string };
+    if (request.direction === "tail") return {
+      ...page(user), epoch, startCursor: { epoch, seq: 18 }, endCursor: { epoch, seq: 21 }, hasOlder: true,
+    };
+    return { ...page({ ...assistant(proxyFailure), seqStart: 15, seqEnd: 21 }), epoch, hasNewer: true };
+  });
+  const output = await inspectSwarmTurnOutput({ ...turn, paseo, findUserMessage: true });
+  assert.equal(output.userMessage, true);
+  assert.equal(output.code, "upstream_timeout");
+});
+
+test("a projected origin skips updates anchored before the cursor when revisiting a long turn", async () => {
+  const epoch = "one";
+  const originCursor = { epoch, seq: 50 };
+  const cursors: number[] = [];
+  const paseo = host(async raw => {
+    const request = raw as { direction: string; cursor?: { seq: number } };
+    if (request.cursor) cursors.push(request.cursor.seq);
+    if (request.direction === "after") return {
+      ...page({ turnId: "old", seqStart: 37, seqEnd: 60, item: { type: "tool_call" } },
+        { turnId: turn.turnId, seqStart: 51, seqEnd: 51, item: { type: "user_message" } }), epoch,
+    };
+    const seq = (request.cursor?.seq ?? 501) - 100;
+    return { ...page({ ...assistant("Done"), seqStart: seq, seqEnd: seq + 99 }),
+      epoch, startCursor: { epoch, seq }, hasOlder: true };
+  });
+  const output = await inspectSwarmTurnOutput({ ...turn, paseo, originCursor, findUserMessage: true });
+  assert.deepEqual(cursors, [401, 301, 201, 50]);
+  assert.equal(output.userMessage, true);
 });
 
 test("the origin cursor precedes the first observed row of an already active turn", async () => {

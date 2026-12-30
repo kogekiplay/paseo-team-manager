@@ -8,12 +8,12 @@ import { buildSwarmModeTogglePatch } from "../../shared/swarm-mode.ts";
 import { swarmDeliveryKey } from "../../shared/swarm-runtime-state.ts";
 import type { HostPaseoApi } from "../paseo-types.ts";
 import { SwarmRuntimeService, type SwarmCaller } from "../swarm-runtime.ts";
-import { capabilities } from "./test-helpers.ts";
+import { agentMessageItem, capabilities } from "./test-helpers.ts";
 
 type Entry = { turnId?: string; timestamp?: string; item: { type: string; name?: string; text?: string } };
 const plugin = { item: { type: "plugin" } };
 const user: Entry["item"] = { type: "user_message" };
-const peer = { type: "tool_call", name: "agent_message" };
+const peer = agentMessageItem("peer-message", "peer");
 const schedule = { type: "tool_call", name: "scheduled_task" };
 const done = { type: "assistant_message", text: "Done" };
 const error = { type: "assistant_message", text: "API Error: 503 Service Unavailable" };
@@ -98,7 +98,7 @@ async function fixture(t: TestContext, target: "root" | "worker" | "resident", g
           if (after) timeline.afterReads++;
           const end = after ? Math.min(entries.length, cursor!.seq + count) : cursor ? cursor.seq - 1 : entries.length;
           const start = after ? cursor!.seq : Math.max(0, end - count);
-          return { agentId: id, projection: "canonical", epoch, startCursor: { epoch, seq: start + 1 }, endCursor: { epoch, seq: end },
+          return { agentId: id, projection: "projected", epoch, startCursor: { epoch, seq: start + 1 }, endCursor: { epoch, seq: end },
             entries: entries.slice(start, end).map((entry, i) => ({ ...entry, seqStart: start + i + 1, seqEnd: start + i + 1 })),
             hasOlder: start > 0, hasNewer: end < entries.length };
         } },

@@ -11,7 +11,7 @@ import type { HostPaseoApi } from "../paseo-types.ts";
 import { stageSwarmParentAlert, type SwarmDoorbellPatch } from "../swarm-doorbell.ts";
 import { SwarmRuntimeService, type SwarmCaller, type SwarmRuntimeServiceOptions } from "../swarm-runtime.ts";
 import { SwarmStore } from "../swarm-store.ts";
-import { capabilities } from "./test-helpers.ts";
+import { agentMessageItem, capabilities } from "./test-helpers.ts";
 
 type Create = Parameters<ReturnType<HostPaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
 const serverId = "local";
@@ -60,18 +60,21 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
   const state = () => store.getState(serverId, rootId)!;
   const queue = new Map<string, string>();
   const sends: string[] = [];
+  const workerWakes: string[] = [];
   const leadAlerts: string[] = [];
   const timeline = new Map<string, { turnId: string; timestamp: string; item: { type: string; name?: string; text?: string } }[]>();
+  let projection = "projected";
   function ref(id: string) {
     return {
       address: { serverId, agentId: id },
       refresh: async () => rows.has(id) ? { agent: rows.get(id) } : null,
-      timeline: { refetch: async () => ({ agentId: id, projection: "canonical", entries: timeline.get(id) ?? [] }) },
+      timeline: { refetch: async () => ({ agentId: id, projection, entries: timeline.get(id) ?? [] }) },
       queue: {
         list: async () => ({ held: false, items: id === rootId ? [...queue.keys()].map(id => ({ id })) : [] }),
         withdraw: async (messageId: string) => ({ withdrawn: queue.delete(messageId) }),
       },
       async send(text: string, { messageId }: { messageId: string }) {
+        if (id !== rootId && text.includes("message_posted")) workerWakes.push(messageId);
         if (mode === "lead" && id !== rootId && messageId.startsWith("swarm-parent-")) leadAlerts.push(text);
         if (id !== rootId) return;
         if (mode === "dispatch-failure") {
@@ -138,7 +141,8 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
     })));
   }
   return {
-    root, worker, state, board, bell, queue, sends, pause, setPause, leadAlerts,
+    root, worker, state, board, bell, queue, sends, pause, setPause, leadAlerts, workerWakes,
+    setProjection(value: string) { projection = value; },
     async addTask(id: string, parent = root) {
       success(await runtime.planDispatch(paseo, parent, { operationId: "add-" + id,
         tasks: [{ taskId: id, roleId, title: "Follow-up", goal: "Check result" }], ...(poolEnabled && { pool: [] }) }));
@@ -146,7 +150,8 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
     },
     async turn(agent: SwarmCaller, turnId: string, outcome: "failed" | "canceled" | "completed", user = false) {
       const timestamp = new Date(now).toISOString();
-      timeline.set(agent.id, [{ turnId, timestamp, item: user ? { type: "user_message" } : { type: "tool_call", name: "agent_message" } }]);
+      const source = user ? { type: "user_message" } : agentMessageItem(turnId, agent === root ? worker.id : rootId);
+      timeline.set(agent.id, [{ turnId, timestamp, item: source }]);
       await runtime.onAgentTurnBefore(paseo, agent, turnId);
       if (outcome === "completed") timeline.get(agent.id)!.push({ turnId, timestamp, item: { type: "assistant_message", text: "Done" } });
       await runtime.onAgentTurnAfter(paseo, agent, turnId, outcome);
@@ -173,9 +178,9 @@ async function fixture(t: TestContext, mode: "legacy" | "lead" | "pool" | "colla
       assert.ok("claim" in taken && taken.claim);
       return taken.claim;
     },
-    async flush(elapsed = 0) {
+    async flush(elapsed = 0, recipient = rootId) {
       now += elapsed;
-      await bell().flush(rootId, rootId);
+      await bell().flush(rootId, recipient);
     },
     async restart() {
       await runtime.dispose();
@@ -644,6 +649,48 @@ test("a clean Root turn releases a completion, a new worker question and a faile
   assert.equal(text.match(/message_posted/g)?.length, 1, text);
   assert.equal(text.match(/\bdone\b/g)?.length, 1, text);
 });
+
+for (const projection of ["projected", "canonical"]) {
+  test(projection + " resumes a canceled commander once on user input after an automatic turn", async t => {
+    const f = await fixture(t, "pool");
+    f.setProjection(projection);
+    await f.take();
+    const key = swarmDeliveryKey(f.state().board);
+    await f.turn(f.root, "stop", "canceled", true);
+    await f.turn(f.worker, "failure", "failed");
+    await f.turn(f.root, "auto", "completed");
+    assert.equal(f.state().deliveryState?.[key].pausedReason, "user_canceled");
+    assert.deepEqual(f.sends, []);
+    await f.turn(f.root, "user", "completed", true);
+    assert.equal(f.state().deliveryState?.[key].pausedReason, null);
+    await f.flush();
+    f.queue.clear();
+    await f.flush(limits.minRecipientIntervalMs);
+    assert.equal(f.sends.length, 1);
+    assert.match(f.sends[0], /TURN_FAILED/);
+  });
+
+  test(projection + " resumes a canceled resident once on user input after an automatic turn", async t => {
+    const f = await fixture(t, "pool");
+    f.setProjection(projection);
+    const claim = await f.take();
+    const key = swarmDeliveryKey({ ...f.state().board, agentId: claim.agentId,
+      dispatchId: claim.claimId, attempt: claim.workerEpoch });
+    // Stage the wake while the worker is busy. Paused workers are excluded from new routes.
+    await f.board({ ...question(), toAgentId: claim.agentId });
+    assert.equal(f.state().pendingNotifications?.length, 1);
+    await f.turn(f.worker, "stop", "canceled", true);
+    f.worker.status = "idle";
+    await f.turn(f.worker, "auto", "completed");
+    assert.equal(f.state().deliveryState?.[key].pausedReason, "user_canceled");
+    assert.deepEqual(f.workerWakes, []);
+    await f.turn(f.worker, "user", "completed", true);
+    assert.equal(f.state().deliveryState?.[key].pausedReason, null);
+    await f.flush(limits.minRecipientIntervalMs, claim.agentId);
+    await f.flush(limits.minRecipientIntervalMs, claim.agentId);
+    assert.equal(f.workerWakes.length, 1);
+  });
+}
 
 test("after user cancellation a clean automatic turn keeps notifications paused until a user turn", async t => {
   const f = await fixture(t);
